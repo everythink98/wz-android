@@ -1,4 +1,4 @@
-import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
+import { captureDiagnosticEvents, eventPayload } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CredentialSummary } from '@/platform/storage/credentialVault';
 import type { CredentialSite } from '@/domain/session/sessionContracts';
@@ -28,7 +28,7 @@ describe('account credential diagnostics', () => {
         expect.objectContaining({ phase: 'finish', outcome: 'success', count: 3, validCount: 1 })
       ])
     );
-    expect(JSON.stringify(events)).not.toMatch(/account|password|cookie|key/i);
+    expect(JSON.stringify(events.map(eventPayload))).not.toMatch(/account|password|cookie|key/i);
   });
 
   const failedSummary = (error: Error) => async (site: CredentialSite) => {

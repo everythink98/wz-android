@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { expectUnsignedEnvironment, stubSigningEnvironment } from './proofEnvironment';
 import { expectProofCauses, type ProofOutcome } from './proofErrors';
 
 afterEach(() => {
@@ -17,6 +18,9 @@ async function runFixture(
     build?: boolean;
     pair?: boolean;
     blocked?: boolean;
+    oracle?: string;
+    uid?: string;
+    installedAt?: string;
   } = {}
 ) {
   const originalArgv = process.argv;
@@ -24,12 +28,13 @@ async function runFixture(
   const source = path.resolve('scripts/run-composer-device-proof.mjs');
   const apk = path.resolve('.codex-tmp/composer-lifecycle-fixture.apk');
   const bytes = Buffer.from('synthetic fixture bytes');
+  const artifact = { buildId: 'fixture-build', sha256: createHash('sha256').update(bytes).digest('hex') };
   const image = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4AWMAAQAABQABNtCI3QAAAABJRU5ErkJggg==',
     'base64'
   );
   const launchFailure = new Error('fixture launch failed');
-  let summary: { status: string; failed: string[]; skipped: string[] } | undefined;
+  let summary: { status: string; failed: string[]; skipped: string[]; inputs: Record<string, unknown> } | undefined;
   if (failures.blocked) Object.assign(launchFailure, { code: 'DEVICE_OFFLINE' });
   let report: { results: { error?: string }[] } | undefined;
   let animation = '1';
@@ -42,7 +47,7 @@ async function runFixture(
     if (args.includes('screencap')) return image;
     if (command === 'emu avd name') return 'WZ_ComposerInsets_0916\nOK\n';
     if (command === 'shell dumpsys package com.wz.reader')
-      return 'firstInstallTime=2026-01-01 00:00:00\nappId=10123\nUser 0: installed=true\n';
+      return `firstInstallTime=${failures.installedAt ?? '2026-01-01 00:00:00'}\nappId=${failures.uid ?? '10123'}\nUser 0: installed=true\n`;
     if (command === 'shell settings get secure default_input_method') return 'fixture.RealIME';
     if (command === 'shell settings get global window_animation_scale') return animation;
     if (command === 'shell pm path com.wz.reader') return 'package:/data/app/fixture/base.apk';
@@ -62,12 +67,18 @@ async function runFixture(
   });
   vi.resetModules();
   vi.doMock('node:child_process', () => ({ execFileSync: exec }));
+  vi.doMock('../../scripts/release-environment.mjs', async (original) => ({
+    ...(await original<typeof import('../../scripts/release-environment.mjs')>()),
+    listDependencyPatches: () => ['patches/fixture.patch']
+  }));
   vi.doMock('node:fs', async (importOriginal) => ({
     ...(await importOriginal<typeof import('node:fs')>()),
     mkdirSync: vi.fn(),
-    readdirSync: (directory: string, options?: { withFileTypes?: boolean }) =>
-      !options?.withFileTypes && directory.endsWith('patches') ? ['fixture.patch'] : [],
-    readFileSync: (_file: string, encoding?: string) => (encoding ? bytes.toString() : bytes),
+    readFileSync: (file: string | URL, encoding?: string) => {
+      if (String(file).endsWith('composer-expression-geometry.mjs'))
+        return Buffer.from(failures.oracle ?? 'original oracle');
+      return encoding ? bytes.toString() : bytes;
+    },
     writeFileSync: (file: string, value: string) => {
       if (file.endsWith('summary.json')) summary = JSON.parse(value);
       if (file.endsWith('results.json')) {
@@ -82,10 +93,14 @@ async function runFixture(
     runAgentDevice: agent
   }));
   vi.doMock('../../scripts/android-artifact.mjs', () => ({
-    checkAndroidArtifact: () => ({ buildId: 'fixture-build' })
+    checkAndroidArtifact: () => artifact,
+    withCandidate: (_root: string, file: string, sha256: string, action: (candidate: string) => unknown) => {
+      expect(sha256).toBe(artifact.sha256);
+      return action(file);
+    }
   }));
   vi.doMock('../../scripts/device-proof-build.mjs', () => ({
-    buildDeviceProof: () => ({ apk, buildId: 'fixture-build' })
+    buildDeviceProof: () => ({ apk, buildId: artifact.buildId, artifact })
   }));
   vi.doMock('../../scripts/device-apk-signer.mjs', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../scripts/device-apk-signer.mjs')>()),
@@ -96,10 +111,8 @@ async function runFixture(
   let outcome: ProofOutcome = { kind: 'passed' };
   let exitCode: typeof process.exitCode;
   try {
-    process.argv = [process.execPath, 'inactive-fixture'];
     const subject = await import('../../scripts/run-composer-device-proof.mjs');
     const scenario = subject.composerCases.find((value) => 'stress' in value && value.stress === 'ime-fast')!;
-    vi.resetModules();
     process.argv = [
       process.execPath,
       source,
@@ -116,8 +129,7 @@ async function runFixture(
             .join(',')
         : scenario.id
     ];
-    const { runComposerDeviceProof } = await import('../../scripts/run-composer-device-proof.mjs');
-    await runComposerDeviceProof();
+    await subject.runComposerDeviceProof();
     exitCode = process.exitCode;
   } catch (error) {
     outcome = { kind: 'failed', error };
@@ -126,6 +138,7 @@ async function runFixture(
     process.exitCode = originalExitCode;
     log.mockRestore();
     vi.doUnmock('node:child_process');
+    vi.doUnmock('../../scripts/release-environment.mjs');
     vi.doUnmock('node:fs');
     vi.doUnmock('../../scripts/agent-device-runtime.mjs');
     vi.doUnmock('../../scripts/device-proof-build.mjs');
@@ -136,21 +149,28 @@ async function runFixture(
   return { outcome, exec, agent, animation, report, summary, exitCode, launchFailure };
 }
 
+it('binds composer evidence to the geometry oracle and the retained installation', async () => {
+  const inputs = async (changes = {}) => {
+    const { summary, outcome } = await runFixture(changes);
+    if (outcome.kind === 'failed') throw outcome.error;
+    expect(summary?.inputs).toBeDefined();
+    return summary!.inputs;
+  };
+  const original = await inputs();
+  expect(await inputs()).toEqual(original);
+  expect(await inputs({ oracle: 'changed geometry' })).not.toEqual(original);
+  expect(await inputs({ uid: '10456' })).not.toEqual(original);
+  expect(await inputs({ installedAt: '2026-01-02 00:00:00' })).not.toEqual(original);
+});
+
 it('keeps signing inputs out of the composer build, inspection and device commands (RELEASE-01)', async () => {
-  vi.stubEnv('WZ_ANDROID_KEY_PASSWORD', 'fixture');
-  vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH', 'fixture');
-  vi.stubEnv('JAVA_TOOL_OPTIONS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
-  vi.stubEnv('JAVA_OPTS', '-Xmx1g');
+  stubSigningEnvironment();
   const { exec, agent, outcome } = await runFixture({ build: true });
   expect(outcome.kind).toBe('passed');
-  expect(exec.mock.calls.map(([command]) => command)).toEqual(expect.arrayContaining(['adb', 'git', process.execPath]));
+  expect(exec.mock.calls.map(([command]) => command)).toEqual(expect.arrayContaining(['adb', 'git']));
   expect(agent).toHaveBeenCalledOnce();
   for (const options of [...exec.mock.calls.map((call) => call[2]), ...agent.mock.calls.map((call) => call[1])]) {
-    const env = options?.env ?? process.env;
-    expect(env.WZ_ANDROID_KEY_PASSWORD).toBeUndefined();
-    expect(env.ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH).toBeUndefined();
-    expect(env.JAVA_TOOL_OPTIONS).toBeUndefined();
-    expect(env.JAVA_OPTS).toBe('-Xmx1g');
+    expectUnsignedEnvironment(options?.env);
   }
 });
 
@@ -162,7 +182,6 @@ it('restores window animation even when restoring the real IME fails', async () 
       ([, args]) => args.slice(2).join(' ') === 'shell settings put global window_animation_scale 1'
     )
   ).toBe(true);
-  expect(result.outcome).toEqual({ kind: 'failed', error: failure });
   if (result.outcome.kind !== 'failed') throw new Error('Expected IME restoration failure');
   expect(result.outcome.error).toBe(failure);
 });

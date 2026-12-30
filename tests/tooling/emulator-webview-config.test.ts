@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { configureEmulatorWebView } from '../../scripts/configure-emulator-webview.mjs';
 
 const owned = '_ --use-cmd-decoder=validating --use-gl=egl\n';
+const flagPath = '/data/local/tmp/webview-command-line';
 const packageDump = (uid = '10214', version = '157', firstInstall = '2026-07-26 16:51:37') => `
   userId=${uid}
   versionCode=${version} minSdk=24
@@ -44,15 +45,22 @@ function device({
       }
       return dump;
     }
-    if (command.startsWith('shell if [ -L ')) return kind ?? (file === null ? 'absent' : 'file');
-    if (command === 'exec-out cat /data/local/tmp/webview-command-line') return file ?? '';
+    if (command.startsWith(`shell if [ -L ${flagPath} ]`)) return kind ?? (file === null ? 'absent' : 'file');
+    if (command === `exec-out cat ${flagPath}`) return file ?? '';
     mutations.push(args);
-    if (command.startsWith('shell set -C;')) {
+    const write = /^shell set -C; printf '%s\n' '([^']*)' > (\S+)$/.exec(command);
+    const compare = /^shell printf '%s\n' '([^']*)' \| cmp - (\S+)(?: && rm (\S+))?$/.exec(command);
+    if (write) {
+      expect(write[2]).toBe(flagPath);
       if (file !== null) throw new Error('Already exists');
-      file = owned;
-    } else if (command.includes(' | cmp - ')) {
-      if (file !== owned) throw new Error('Changed file');
-      file = null;
+      file = write[1] + '\n';
+    } else if (compare) {
+      expect(compare[2]).toBe(flagPath);
+      if (file !== compare[1] + '\n') throw new Error('Changed file');
+      if (compare[3]) {
+        expect(compare[3]).toBe(flagPath);
+        file = null;
+      }
     } else if (!['shell sync', 'shell am force-stop com.wz.reader'].includes(command))
       throw new Error(`Unexpected ADB: ${command}`);
     return '';

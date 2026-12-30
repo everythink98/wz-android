@@ -12,20 +12,23 @@ import {
   lastReplyPage,
   renderTopicController,
   waitForTopicDetail,
-  expectStableQuotesAfterRerender,
   setupTopicReads
 } from './topicReadFixture';
 import { describe, expect, it, jest } from '@jest/globals';
 import { act, waitFor } from '@testing-library/react-native';
-import { waitForState, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
+import { waitForState, actStart, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { useTopicController } from '@/features/topic/useTopicController';
-import { commitReplyDeletion } from '@/features/topic/model/topicReplyViews';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import { commitReplyDeletion, commitReplyEdit } from '@/features/topic/model/topicReplyViews';
+import type { RequestReadVerification } from '@/forum/readRecovery';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { type ReadGateway } from '@/sources/readGateway';
-import * as quotedPosts from '@/domain/forum/quotedPosts';
+import {
+  quotedPostReferenceKey,
+  topicQuotedPostInstanceKey,
+  replyQuotedPostInstanceKey
+} from '@/domain/forum/quotedPosts';
+import { replyKey } from '@/domain/forum/feed';
 import type { Reply, Topic, TopicDetail } from '@/domain/forum/models';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { createTestReply } from '../../helpers/topicFixtures';
@@ -45,11 +48,11 @@ async function prefetchAnswer(
   {
     detail = { replyCompleteness: 'complete', replyCount: 0, replyHasMore: false },
     getReplies,
-    showLinuxDoVerification
+    requestReadVerification
   }: {
     detail?: Partial<TopicDetail>;
     getReplies?: TestGetReplies;
-    showLinuxDoVerification?: Parameters<typeof useTopicController>[0]['showLinuxDoVerification'];
+    requestReadVerification?: RequestReadVerification;
   } = {}
 ) {
   const topic: Topic = { ...firstTopic, source: 'linuxdo', id: topicId, url: 'https://linux.do/t/topic/' + topicId };
@@ -57,10 +60,9 @@ async function prefetchAnswer(
   const notify = jest.fn();
   const readGateway = singleReplyGateway(solved, getReply);
   if (getReplies) readGateway.getReplies = getReplies;
-  const hook = await renderTopicController({ topic, notify, readGateway, showLinuxDoVerification });
-  const instanceKey = 'accepted-answer:linuxdo:' + topicId + ':9';
+  const hook = await renderTopicController({ topic, notify, readGateway, requestReadVerification });
+  const instanceKey = 'accepted-answer';
   const reference = { source: 'linuxdo' as const, topicId, postNumber: 9 };
-  await actAndWait(() => hook.result.current.controller.openTopic(topic));
   await waitForTopicDetail(hook, solved);
   notify.mockClear();
   await actAndWait(() =>
@@ -68,24 +70,21 @@ async function prefetchAnswer(
   );
   return { hook, notify, instanceKey, reference };
 }
-async function openLinuxDoQuote(
-  getReply: TestGetReply,
-  showLinuxDoVerification?: Parameters<typeof useTopicController>[0]['showLinuxDoVerification']
-) {
+const secondPost = { source: 'linuxdo', topicId: '1', postNumber: 2 } as const;
+async function openLinuxDoQuote(getReply: TestGetReply, requestReadVerification?: RequestReadVerification) {
   const linuxTopic = siteTopic('linuxdo');
   const linuxDetail = { ...firstDetail, ...linuxTopic };
   const hook = await renderTopicController({
-    showLinuxDoVerification,
+    requestReadVerification,
     topic: linuxTopic,
     readGateway: singleReplyGateway(linuxDetail, getReply)
   });
 
-  await actAndWait(() => hook.result.current.controller.openTopic(linuxTopic));
   await waitForTopicDetail(hook, linuxDetail);
   await actAndWait(() =>
     hook.result.current.controller.toggleTopicBodyQuote({
-      instanceKey: 'topic:1:linuxdo:1:2',
-      reference: { source: 'linuxdo', topicId: '1', postNumber: 2 }
+      instanceKey: topicQuotedPostInstanceKey('1', secondPost),
+      reference: secondPost
     })
   );
   return hook;
@@ -94,12 +93,32 @@ async function openLinuxDoQuote(
 describe('topic quote reads', () => {
   setupTopicReads();
 
-  it('keeps a loaded quoted post stable across an unrelated rerender', async () => {
-    const quoted: Reply = createTestReply(2, 'carol', '<p>quoted</p>');
-    const getReply = jest.fn<TestGetReply>(async () => quoted);
+  it('opens a delayed quote with the latest confirmed body and its own reactions (WRITE-02)', async () => {
+    const old = { ...createTestReply(2, 'carol', '<p>old</p>'), commentId: 101, likeCount: 9 };
+    const response = Promise.withResolvers<Reply>();
+    const getReply = jest.fn<TestGetReply>(() => response.promise);
     const hook = await openLinuxDoQuote(getReply);
-    await waitForState(() => expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:1:2']).toEqual(quoted));
-    await expectStableQuotesAfterRerender(hook);
+    await waitFor(() => expect(getReply).toHaveBeenCalledTimes(1));
+    const plan = queryPlan('linuxdo', 'reply', 'authenticated:0');
+    const scope = {
+      detailKey: hook.result.current.controller.topicQueryKey,
+      repliesReadPlanScope: plan.cacheScope,
+      quotedReplyKey: forumQueryKeys.reply(plan, '1', 2)
+    };
+    await act(async () => {
+      response.resolve({ ...old, quotedPosts: [], polls: [] });
+      for (const contentMarkdown of ['first', 'second']) {
+        const reply = { ...old, contentMarkdown, contentHtml: '<p>' + contentMarkdown + '</p>', likeCount: 1 };
+        commitReplyEdit(appQueryClient, scope, { submitted: reply, reply }, () => true);
+      }
+    });
+    const key = quotedPostReferenceKey(secondPost);
+    await waitFor(() => expect(hook.result.current.controller.loadedQuotedReplies[key]).toBeDefined());
+    expect(hook.result.current.controller.loadedQuotedReplies[key]).toEqual({
+      ...old,
+      contentMarkdown: 'second',
+      contentHtml: '<p>second</p>'
+    });
     expect(getReply).toHaveBeenCalledTimes(1);
   });
 
@@ -107,7 +126,9 @@ describe('topic quote reads', () => {
     const quoted = { ...createTestReply(2, 'carol', '<p>quoted</p>'), commentId: 101 };
     const getReply = jest.fn<TestGetReply>(async () => quoted);
     const hook = await openLinuxDoQuote(getReply);
-    await waitForState(() => expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:1:2']).toEqual(quoted));
+    await waitForState(() =>
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(secondPost)]).toEqual(quoted)
+    );
     const plan = queryPlan('linuxdo', 'reply', 'authenticated:0');
     const detailKey = forumQueryKeys.topic(queryPlan('linuxdo', 'topic', plan.cacheScope), '1');
     const scope = {
@@ -128,6 +149,70 @@ describe('topic quote reads', () => {
     expect(getReply).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['manual', 'accepted-answer'] as const)(
+    'retains a %s quote on a child visit but discards it on an account change',
+    async (mode) => {
+      let epochs = initialForumSessionEpochs;
+      let active = true;
+      const topic = siteTopic('linuxdo');
+      const detail = { ...firstDetail, ...topic };
+      const getReply = jest.fn<TestGetReply>(async ({ floor }) => createTestReply(floor, '昵称', '<p>正文</p>'));
+      const hook = await renderTopicController({
+        topic,
+        getActive: () => active,
+        getSessionEpochs: () => epochs,
+        readGateway: {
+          getReply,
+          getTopic: async () => {
+            if (epochs.linuxdo === 1) throw new Error('主题不可见');
+            return detail;
+          }
+        }
+      });
+      await waitForTopicDetail(hook, detail);
+      const topicId = mode === 'manual' ? '200' : topic.id;
+      const reference = { source: 'linuxdo' as const, topicId, postNumber: 9 };
+      const key = quotedPostReferenceKey(reference);
+      const request = {
+        instanceKey: mode === 'manual' ? topicQuotedPostInstanceKey(topic.id, reference) : 'answer',
+        prefetch: mode === 'manual' ? undefined : mode,
+        reference
+      };
+      const load = () => hook.result.current.controller.toggleTopicBodyQuote(request);
+      await actAndWait(load);
+      await waitFor(() => expect(hook.result.current.controller.loadedQuotedReplies[key]).toBeDefined());
+      active = false;
+      await hook.rerender(undefined);
+      active = true;
+      await hook.rerender(undefined);
+      expect(hook.result.current.controller.loadedQuotedReplies[key]).toBeDefined();
+      if (mode === 'manual') expect(hook.result.current.session.state.expandedQuotes[request.instanceKey]).toBe(true);
+      const previous = hook.result.current.controller.toggleTopicBodyQuote;
+      active = false;
+      await hook.rerender(undefined);
+      epochs = { ...epochs, linuxdo: 1 };
+      await hook.rerender(undefined);
+      active = true;
+      await hook.rerender(undefined);
+      await waitFor(() => expect(hook.result.current.controller.topicError).toBeTruthy());
+      expect(hook.result.current.session.state.expandedQuotes).toEqual({});
+      expect(hook.result.current.controller.loadedQuotedReplies).toEqual({});
+      await expect(load()).resolves.toBe('stale');
+      expect(getReply).toHaveBeenCalledTimes(1);
+      epochs = { ...epochs, linuxdo: 2 };
+      await hook.rerender(undefined);
+      await waitForTopicDetail(hook, detail);
+      await expect(previous(request)).resolves.toBe('stale');
+      expect(getReply).toHaveBeenCalledTimes(1);
+      await actAndWait(load);
+      await waitFor(() => expect(hook.result.current.controller.loadedQuotedReplies[key]).toBeDefined());
+      expect(getReply.mock.calls.map(([, context]) => context?.plan?.cacheScope)).toEqual([
+        'authenticated:0',
+        'authenticated:2'
+      ]);
+    }
+  );
+
   it('only prefetches currently visible quote authors after an account change', async () => {
     let epochs = initialForumSessionEpochs;
     let active = true;
@@ -146,16 +231,12 @@ describe('topic quote reads', () => {
         getReply
       }
     });
-    const readAuthor = (postNumber: number) =>
-      hook.result.current.controller.toggleTopicBodyQuote({
-        instanceKey: 'author:linuxdo:200:' + postNumber,
-        prefetch: 'author',
-        reference: { source: 'linuxdo', topicId: '200', postNumber }
-      });
+    const author = (postNumber: number) => ({ source: 'linuxdo' as const, topicId: '200', postNumber });
     await waitForTopicDetail(hook, detail);
-    const earlierViewport = hook.result.current.controller.toggleTopicBodyQuote;
-    await act(async () => {
-      for (const floor of [2, 3, 4]) await readAuthor(floor);
+    const earlierViewport = hook.result.current.controller.showVisibleQuoteAuthors;
+    const earlierToggle = hook.result.current.controller.toggleReplyQuote;
+    await act(() => {
+      expect(earlierViewport([2, 3, 4].map(author))).toBe(true);
     });
     await waitFor(() => expect(Object.keys(hook.result.current.controller.loadedQuotedReplies)).toHaveLength(3));
     active = false;
@@ -170,26 +251,82 @@ describe('topic quote reads', () => {
     epochs = { ...epochs, linuxdo: epochs.linuxdo + 1 };
     await hook.rerender(undefined);
     await waitForTopicDetail(hook, detail);
-    await act(() => readAuthor(4));
+    await act(() => {
+      expect(hook.result.current.controller.showVisibleQuoteAuthors([author(4)])).toBe(true);
+    });
     await waitFor(() =>
-      expect(Object.keys(hook.result.current.controller.loadedQuotedReplies)).toEqual(['linuxdo:200:4'])
+      expect(Object.keys(hook.result.current.controller.loadedQuotedReplies)).toEqual([
+        quotedPostReferenceKey(author(4))
+      ])
     );
+    expect(earlierViewport([author(5)])).toBe(false);
     await actAndWait(() =>
-      earlierViewport({
-        instanceKey: 'author:linuxdo:200:5',
-        prefetch: 'author',
-        reference: { source: 'linuxdo', topicId: '200', postNumber: 5 }
+      earlierToggle({
+        replyKey: 'comment:10',
+        reference: author(3),
+        quotedReply: createTestReply(3, '甲', '<p>甲</p>')
       })
     );
-    expect(Object.keys(hook.result.current.controller.loadedQuotedReplies)).toEqual(['linuxdo:200:4']);
+    expect(Object.keys(hook.result.current.controller.loadedQuotedReplies)).toEqual([
+      quotedPostReferenceKey(author(4))
+    ]);
     expect(getReply).toHaveBeenCalledTimes(4);
+  });
+
+  it('releases offscreen authors, keeps opened quotes and answers, and reuses cached authors on return', async () => {
+    const topic = siteTopic('linuxdo');
+    const detail = { ...firstDetail, ...topic, acceptedAnswerFloor: 9 };
+    const getReply = jest.fn<TestGetReply>(async ({ floor }) => createTestReply(floor, '昵称', '<p>正文</p>'));
+    const hook = await renderTopicController({ topic, readGateway: singleReplyGateway(detail, getReply) });
+    await waitForTopicDetail(hook, detail);
+    const reference = (postNumber: number) => ({ source: 'linuxdo' as const, topicId: topic.id, postNumber });
+    const visible = (...floors: number[]) =>
+      act(() => {
+        expect(hook.result.current.controller.showVisibleQuoteAuthors(floors.map(reference))).toBe(true);
+      });
+    const plan = queryPlan('linuxdo', 'reply', 'authenticated:0');
+    const key = (floor: number) => forumQueryKeys.reply(plan, topic.id, floor);
+    const observers = (floor: number) =>
+      appQueryClient
+        .getQueryCache()
+        .find({ queryKey: key(floor) })
+        ?.getObserversCount();
+    const toggle = () =>
+      hook.result.current.controller.toggleTopicBodyQuote({ instanceKey: 'open', reference: reference(3) });
+    await visible(2, 2, 3);
+    await waitFor(() => expect(Object.keys(hook.result.current.controller.loadedQuotedReplies)).toHaveLength(2));
+    await actAndWait(toggle);
+    await actAndWait(() =>
+      hook.result.current.controller.toggleTopicBodyQuote({
+        instanceKey: 'answer',
+        reference: reference(9),
+        prefetch: 'accepted-answer'
+      })
+    );
+    await visible(4);
+    await waitFor(() =>
+      expect(new Set(Object.keys(hook.result.current.controller.loadedQuotedReplies))).toEqual(
+        new Set([3, 4, 9].map(reference).map(quotedPostReferenceKey))
+      )
+    );
+    expect([2, 3, 4, 9].map(observers)).toEqual([0, 1, 1, 1]);
+    expect(appQueryClient.getQueryData(key(2))).toMatchObject({ floor: 2 });
+    await actAndWait(toggle);
+    await visible();
+    expect([2, 3, 4, 9].map(observers)).toEqual([0, 0, 0, 1]);
+    await visible(2, 2);
+    await waitFor(() =>
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference(2))]).toBeDefined()
+    );
+    expect([2, 3, 4, 9].map(observers)).toEqual([1, 0, 0, 1]);
+    expect(getReply.mock.calls.map(([request]) => request.floor).sort()).toEqual([2, 3, 4, 9]);
   });
 
   it('keeps a nickname-only floor out of image previews until the reader opens its quote', async () => {
     const linuxTopic = siteTopic('linuxdo');
     const linuxDetail = { ...firstDetail, ...linuxTopic };
     const reference = { source: 'linuxdo' as const, topicId: '200', postNumber: 7 };
-    const referenceKey = 'linuxdo:200:7';
+    const referenceKey = quotedPostReferenceKey(reference);
     const quoted: Reply = createTestReply(7, '昵称', '<img src="https://img.example/foreign.png">');
     const getReply = jest.fn<TestGetReply>(async () => quoted);
     const hook = await renderTopicController({
@@ -197,17 +334,12 @@ describe('topic quote reads', () => {
       readGateway: singleReplyGateway(linuxDetail, getReply)
     });
     await waitForTopicDetail(hook, linuxDetail);
-    await act(() =>
-      hook.result.current.controller.toggleTopicBodyQuote({
-        instanceKey: 'author:' + referenceKey,
-        prefetch: 'author',
-        reference
-      })
-    );
+    await act(() => {
+      expect(hook.result.current.controller.showVisibleQuoteAuthors([reference])).toBe(true);
+    });
     await waitForState(() => expect(hook.result.current.controller.loadedQuotedReplies[referenceKey]).toEqual(quoted));
     expect(hook.result.current.controller.authorOnlyQuotedReferences?.has(referenceKey)).toBe(true);
-    const openQuote = () =>
-      hook.result.current.controller.toggleTopicBodyQuote({ instanceKey: 'reply:1:' + referenceKey, reference });
+    const openQuote = () => hook.result.current.controller.toggleTopicBodyQuote({ instanceKey: 'opening', reference });
     await act(openQuote);
     expect(hook.result.current.controller.authorOnlyQuotedReferences?.has(referenceKey)).toBeFalsy();
     await act(openQuote);
@@ -218,13 +350,15 @@ describe('topic quote reads', () => {
   it('prefetches an accepted answer without expanding a quote or notifying', async () => {
     const acceptedReply = acceptedAnswer(99, '<p>解决方案</p>');
     const getReply = jest.fn<TestGetReply>(async () => acceptedReply);
-    const { hook, notify, instanceKey } = await prefetchAnswer('206', getReply, {
+    const { hook, notify, instanceKey, reference } = await prefetchAnswer('206', getReply, {
       detail: { acceptedAnswerFloor: 9 },
       getReplies: jest.fn<TestGetReplies>(async () => ({ ...lastReplyPage([], 1), completeness: 'partial' }))
     });
 
     await waitForState(() =>
-      expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:206:9']).toEqual(acceptedReply)
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toEqual(
+        acceptedReply
+      )
     );
     expect(getReply).toHaveBeenCalledTimes(1);
     expect(hook.result.current.session.state.expandedQuotes[instanceKey]).toBeUndefined();
@@ -232,16 +366,16 @@ describe('topic quote reads', () => {
   });
 
   it('keeps a failed accepted-answer prefetch silent', async () => {
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
     const getReply = jest.fn<TestGetReply>(async () => {
       throw new LinuxDoCloudflareError();
     });
-    const { hook, notify, instanceKey } = await prefetchAnswer('207', getReply, { showLinuxDoVerification });
+    const { hook, notify, instanceKey } = await prefetchAnswer('207', getReply, { requestReadVerification });
     await waitFor(() => expect(getReply).toHaveBeenCalledTimes(1));
     await actAndWait(() => Promise.resolve());
 
     expect(hook.result.current.session.state.expandedQuotes[instanceKey]).toBeUndefined();
-    expectNoCalls({ notify, showLinuxDoVerification });
+    expectNoCalls({ notify, requestReadVerification });
   });
 
   it.each([
@@ -260,7 +394,7 @@ describe('topic quote reads', () => {
         return prepareReplyContent(acceptedReply, 'linuxdo', 'quoted-reply');
       });
       const { hook, notify, reference } = await prefetchAnswer('208', getReply);
-      const quoteInstanceKey = 'topic:208:linuxdo:208:9';
+      const quoteInstanceKey = topicQuotedPostInstanceKey('208', reference);
       await waitFor(() => expect(getReply).toHaveBeenCalledTimes(1));
 
       await actAndWait(() =>
@@ -272,7 +406,7 @@ describe('topic quote reads', () => {
       );
 
       await waitFor(() =>
-        expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:208:9']).toMatchObject({
+        expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toMatchObject({
           ...acceptedReply,
           preparedContent: { contentHtml: acceptedReply.contentHtml }
         })
@@ -321,12 +455,11 @@ describe('topic quote reads', () => {
       readGateway: { getReply, getReplies, getTopic }
     });
 
-    await actAndWait(() => hook.result.current.controller.openTopic(firstTopic));
     await waitForTopicDetail(hook, firstDetail);
     await act(async () => {
       await hook.result.current.controller.toggleTopicBodyQuote({
-        instanceKey: 'topic:1:linuxdo:1:2',
-        reference: { source: 'linuxdo', topicId: '1', postNumber: 2 }
+        instanceKey: topicQuotedPostInstanceKey('1', secondPost),
+        reference: secondPost
       });
       void hook.result.current.controller.refreshWholeTopic();
       void hook.result.current.controller.refreshTopicReplies();
@@ -415,10 +548,9 @@ describe('topic quote reads', () => {
     const getReply = jest.fn<TestGetReply>(() => pending.promise);
     const linuxTopic = siteTopic('linuxdo');
     const child = { ...linuxTopic, id: '2', url: 'https://linux.do/t/2' };
-    const getTopic = jest.fn<TestGetTopic>(async ({ id }) => ({
-      ...firstDetail,
-      ...(id === child.id ? child : linuxTopic)
-    }));
+    const firstPage = { ...firstDetail, ...linuxTopic };
+    const secondPage = { ...firstDetail, ...child };
+    const getTopic = jest.fn<TestGetTopic>(async ({ id }) => (id === child.id ? secondPage : firstPage));
     const first = await renderTopicController({
       getActive: () => focused,
       topic: linuxTopic,
@@ -426,6 +558,8 @@ describe('topic quote reads', () => {
     });
     const second = await renderTopicController({ topic: child, readGateway: { getTopic, getReply } });
     try {
+      await waitForTopicDetail(first, firstPage);
+      await waitForTopicDetail(second, secondPage);
       await actAndWait(() => first.result.current.controller.toggleTopicBodyQuote({ instanceKey: 'first', reference }));
       await waitFor(() => expect(getReply).toHaveBeenCalledTimes(1));
       await actAndWait(() =>
@@ -438,7 +572,9 @@ describe('topic quote reads', () => {
       expect(signal?.aborted).toBe(false);
       await act(() => pending.resolve(quoted));
       await waitFor(() =>
-        expect(second.result.current.controller.loadedQuotedReplies['linuxdo:2679944:2']?.author).toBe('carol')
+        expect(second.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]?.author).toBe(
+          'carol'
+        )
       );
     } finally {
       await act(() => pending.resolve(quoted));
@@ -447,38 +583,35 @@ describe('topic quote reads', () => {
     }
   });
 
-  it('looks through replies only to recover an expanded quote missing its request', async () => {
+  it('restores the second occurrence of a quote when its read request is missing', async () => {
     const topic = siteTopic('linuxdo');
     const reference = { source: 'linuxdo' as const, topicId: '100', postNumber: 7 };
     const restored = { ...reference, postNumber: 9 };
-    const replies = Array.from({ length: 1000 }, (_, index) => ({
-      ...firstReply,
-      floor: index + 2,
-      commentId: index + 10,
-      ...(index === 0 ? { quotedPosts: [{ reference }, { reference: restored }, { reference: restored }] } : {})
-    }));
+    const replies = [
+      {
+        ...firstReply,
+        floor: 2,
+        commentId: 10,
+        quotedPosts: [{ reference }, { reference: restored }, { reference: restored }]
+      }
+    ];
     const detail = { ...firstDetail, ...topic, replyCount: replies.length, replies };
     const getReply = jest.fn<TestGetReply>(async ({ floor }) => ({ ...firstReply, floor }));
-    const readQuotes = jest.spyOn(quotedPosts, 'quotedPostsForSource');
-    try {
-      const hook = await renderTopicController({ topic, readGateway: { getTopic: async () => detail, getReply } });
-      await waitForState(() => expect(hook.result.current.controller.topicReplies).toHaveLength(replies.length));
-      await act(() => hook.result.current.controller.toggleReplyQuote({ replyKey: 'comment:10', reference }));
-      await waitForState(() =>
-        expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:100:7']).toBeDefined()
-      );
-      expect(readQuotes).not.toHaveBeenCalled();
+    const key = replyKey(replies[0]);
+    const hook = await renderTopicController({ topic, readGateway: { getTopic: async () => detail, getReply } });
+    await waitForState(() => expect(hook.result.current.controller.topicReplies).toHaveLength(replies.length));
+    await act(() => hook.result.current.controller.toggleReplyQuote({ replyKey: key, reference }));
+    await waitForState(() =>
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toBeDefined()
+    );
 
-      await act(() =>
-        hook.result.current.session.commands.quotes.changeExpanded('reply:comment:10:linuxdo:100:9:occurrence-1', true)
-      );
-      await waitForState(() =>
-        expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:100:9']).toBeDefined()
-      );
-      expect(getReply.mock.calls.map(([request]) => request.floor)).toEqual([7, 9]);
-    } finally {
-      readQuotes.mockRestore();
-    }
+    await act(() =>
+      hook.result.current.session.commands.quotes.changeExpanded(replyQuotedPostInstanceKey(key, restored, 1), true)
+    );
+    await waitForState(() =>
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(restored)]).toBeDefined()
+    );
+    expect(getReply.mock.calls.map(([request]) => request.floor)).toEqual([7, 9]);
   });
 
   it('deduplicates cross-topic reply quotes by their complete reference', async () => {
@@ -493,7 +626,6 @@ describe('topic quote reads', () => {
     });
     const reference = { source: 'linuxdo' as const, topicId: '2679944', postNumber: 2 };
 
-    await actAndWait(() => hook.result.current.controller.openTopic(linuxTopic));
     await waitForTopicDetail(hook, linuxDetail);
     await actAndWait(() =>
       Promise.all([
@@ -513,11 +645,11 @@ describe('topic quote reads', () => {
     await actResolveAndWait(pending, () => pending.promise, quoted);
 
     await waitForState(() =>
-      expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:2679944:2']).toEqual(quoted)
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toEqual(quoted)
     );
     expect(hook.result.current.session.state.expandedQuotes).toMatchObject({
-      'reply:comment:30:linuxdo:2679944:2': true,
-      'reply:comment:80:linuxdo:2679944:2': true
+      [replyQuotedPostInstanceKey('comment:30', reference)]: true,
+      [replyQuotedPostInstanceKey('comment:80', reference)]: true
     });
     expect(getReply).toHaveBeenCalledTimes(1);
   });
@@ -547,19 +679,20 @@ describe('topic quote reads', () => {
     });
     const reference = { source: 'linuxdo' as const, topicId: cachedTarget.id, postNumber: 1 };
 
-    await actAndWait(() => hook.result.current.controller.openTopic(linuxTopic));
     await waitForTopicDetail(hook, linuxDetail);
     await actAndWait(() => hook.result.current.controller.toggleReplyQuote({ replyKey: 'comment:22', reference }));
 
     await waitForState(() =>
-      expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:342888:1']).toMatchObject({
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toMatchObject({
         author: 'Jenhy',
         authorAvatar: cachedTarget.authorAvatar,
         contentHtml: cachedTarget.contentHtml,
         floor: 1
       })
     );
-    expect(hook.result.current.session.state.expandedQuotes['reply:comment:22:linuxdo:342888:1']).toBe(true);
+    expect(hook.result.current.session.state.expandedQuotes[replyQuotedPostInstanceKey('comment:22', reference)]).toBe(
+      true
+    );
     expect(getReply).not.toHaveBeenCalled();
   });
 
@@ -593,24 +726,25 @@ describe('topic quote reads', () => {
       readGateway: singleReplyGateway(parentDetail, getReply)
     });
 
-    await actAndWait(() => hook.result.current.controller.openTopic(parentTopic));
     await waitForTopicDetail(hook, parentDetail);
     await actAndWait(() =>
       hook.result.current.controller.toggleReplyQuote({
-        replyKey: 'comment:44',
+        replyKey: replyKey(quotingReply),
         reference
       })
     );
     await waitForState(() =>
-      expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:342888:2']).toEqual(quoted)
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toEqual(quoted)
     );
     await actAndWait(() => hook.result.current.controller.openTopic(targetTopic));
 
     await waitForTopicDetail(hook, parentDetail);
     await waitForState(() =>
-      expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:342888:2']).toEqual(quoted)
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toEqual(quoted)
     );
-    expect(hook.result.current.session.state.expandedQuotes['reply:comment:44:linuxdo:342888:2']).toBe(true);
+    expect(
+      hook.result.current.session.state.expandedQuotes[replyQuotedPostInstanceKey(replyKey(quotingReply), reference)]
+    ).toBe(true);
     expect(onOpenTopic).toHaveBeenCalledWith(targetTopic);
     expect(getReply).toHaveBeenCalledTimes(1);
   });
@@ -619,12 +753,10 @@ describe('topic quote reads', () => {
     let focused = true;
     const linuxTopic = siteTopic('linuxdo');
     const linuxDetail = { ...firstDetail, ...linuxTopic };
-    const quote = {
-      instanceKey: 'topic:1:linuxdo:2:9',
-      reference: { source: 'linuxdo' as const, topicId: '2', postNumber: 9 }
-    };
+    const reference = { source: 'linuxdo', topicId: '2', postNumber: 9 } as const;
+    const quote = { instanceKey: topicQuotedPostInstanceKey(linuxTopic.id, reference), reference };
     const notify = jest.fn();
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
     const getReply = jest
       .fn<TestGetReply>()
       .mockRejectedValueOnce(new Error('引用读取失败'))
@@ -632,7 +764,7 @@ describe('topic quote reads', () => {
     const hook = await renderTopicController({
       getActive: () => focused,
       notify,
-      showLinuxDoVerification,
+      requestReadVerification,
       topic: linuxTopic,
       readGateway: { getTopic: async () => linuxDetail, getReply }
     });
@@ -650,16 +782,96 @@ describe('topic quote reads', () => {
     focused = true;
     await act(() => hook.rerender(undefined));
     expect(getReply).toHaveBeenCalledTimes(1);
-    expect(showLinuxDoVerification).not.toHaveBeenCalled();
+    expect(requestReadVerification).not.toHaveBeenCalled();
 
     await toggle();
-    await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
-    const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
-    expect(recovery?.isCurrent?.()).toBe(true);
+    await waitFor(() => expect(requestReadVerification).toHaveBeenCalledTimes(1));
+    const [site, , recovery] = requestReadVerification.mock.calls[0];
+    expect(site).toBe('linuxdo');
+    expect(recovery.isCurrent()).toBe(true);
     await toggle();
     expect(recovery?.isCurrent?.()).toBe(false);
     await expect(recovery?.resume()).resolves.toBe('stale');
     expect(getReply).toHaveBeenCalledTimes(2);
+    await toggle();
+    await waitForState(() => expect(requestReadVerification).toHaveBeenCalledTimes(2));
+    await expect(recovery?.resume()).resolves.toBe('stale');
+    expect(getReply).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not retry a failed collapsed quote on author scroll-back before an explicit reopen', async () => {
+    const topic = siteTopic('linuxdo');
+    const detail = { ...firstDetail, ...topic };
+    const reference = { source: 'linuxdo' as const, topicId: '200', postNumber: 7 };
+    const quote = { instanceKey: topicQuotedPostInstanceKey(topic.id, reference), reference };
+    const reply = createTestReply(7, '昵称', '<p>正文</p>');
+    const getReply = jest.fn<TestGetReply>().mockRejectedValueOnce(new Error('引用读取失败')).mockResolvedValue(reply);
+    const notify = jest.fn();
+    const hook = await renderTopicController({ topic, notify, readGateway: singleReplyGateway(detail, getReply) });
+    await waitForTopicDetail(hook, detail);
+    const toggle = () => actAndWait(() => hook.result.current.controller.toggleTopicBodyQuote(quote));
+    const visible = (show: boolean) =>
+      act(() => {
+        hook.result.current.controller.showVisibleQuoteAuthors(show ? [reference] : []);
+      });
+    await toggle();
+    await waitFor(() => expect(notify).toHaveBeenCalledWith('引用读取失败'));
+    await toggle();
+    await visible(true);
+    await visible(false);
+    await visible(true);
+    expect(getReply).toHaveBeenCalledTimes(1);
+    await toggle();
+    await waitFor(() =>
+      expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toEqual(reply)
+    );
+    expect(getReply).toHaveBeenCalledTimes(2);
+  });
+
+  it('discards a quote returned after verification was canceled (ACCOUNT-02)', async () => {
+    const page = Promise.withResolvers<Reply>();
+    const getReply = jest
+      .fn<TestGetReply>()
+      .mockRejectedValueOnce(new LinuxDoCloudflareError())
+      .mockReturnValueOnce(page.promise);
+    const verify = jest.fn<RequestReadVerification>().mockResolvedValue(true);
+    const hook = await openLinuxDoQuote(getReply, verify);
+    await waitForState(() => expect(verify).toHaveBeenCalledTimes(1));
+    const gate = new AbortController();
+    const [site, , recovery] = verify.mock.calls[0];
+    expect(site).toBe('linuxdo');
+    const { pending } = await actStart(() => recovery.resume(gate.signal));
+    await waitForState(() => expect(getReply).toHaveBeenCalledTimes(2));
+    await act(() => gate.abort());
+    await actResolveAndWait(page, () => pending, createTestReply(2, '甲', '<p>迟到</p>'));
+    expect(await pending).toBe('stale');
+    expect(getReply.mock.calls[1][0].signal?.aborted).toBe(true);
+    expect(hook.result.current.controller.loadedQuotedReplies).toEqual({});
+  });
+
+  it('keeps a confirmed edit when a delayed quote tap carries the old row (WRITE-02)', async () => {
+    const topic = siteTopic('linuxdo');
+    const getReply = jest.fn<TestGetReply>();
+    const hook = await renderTopicController({
+      topic,
+      readGateway: singleReplyGateway({ ...firstDetail, ...topic }, getReply)
+    });
+    await waitForTopicDetail(hook, { ...firstDetail, ...topic });
+    const toggle = hook.result.current.controller.toggleReplyQuote;
+    const reference = { source: 'linuxdo' as const, topicId: '2', postNumber: 9 };
+    const old = { ...createTestReply(9, '甲', '<p>旧</p>'), commentId: 109 };
+    const edited = { ...old, contentHtml: '<p>新</p>', contentMarkdown: '新' };
+    const plan = queryPlan('linuxdo', 'reply', 'authenticated:0');
+    const detailKey = forumQueryKeys.topic(queryPlan('linuxdo', 'topic', plan.cacheScope), '2');
+    const quotedReplyKey = forumQueryKeys.reply(plan, '2', 9);
+    const scope = { detailKey, repliesReadPlanScope: plan.cacheScope, quotedReplyKey };
+    appQueryClient.setQueryData(quotedReplyKey, old);
+    expect(commitReplyEdit(appQueryClient, scope, { submitted: edited, reply: edited }, () => true)).toBe(true);
+    await actAndWait(() => toggle({ replyKey: 'comment:10', reference, quotedReply: old }));
+    expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]?.contentHtml).toBe(
+      edited.contentHtml
+    );
+    expect(appQueryClient.getQueryData<Reply>(quotedReplyKey)?.contentHtml).toBe(edited.contentHtml);
   });
 
   it('reports an ordinary exact-quote recovery failure', async () => {
@@ -668,15 +880,16 @@ describe('topic quote reads', () => {
       .mockRejectedValueOnce(new LinuxDoCloudflareError())
       .mockRejectedValueOnce(new LinuxDoCloudflareError())
       .mockRejectedValueOnce(new Error('引用恢复网络失败'));
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    await openLinuxDoQuote(getReply, showLinuxDoVerification);
-    await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
-    const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
+    await openLinuxDoQuote(getReply, requestReadVerification);
+    await waitFor(() => expect(requestReadVerification).toHaveBeenCalledTimes(1));
+    const [site, , recovery] = requestReadVerification.mock.calls[0];
+    expect(site).toBe('linuxdo');
 
     await actAndWait(() => expect(recovery?.resume()).resolves.toBe('verification-required'));
-    expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
+    expect(requestReadVerification).toHaveBeenCalledTimes(1);
     await actAndWait(() => expect(recovery?.resume()).resolves.toBe('failed'));
-    expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
+    expect(requestReadVerification).toHaveBeenCalledTimes(1);
     expect(getReply).toHaveBeenCalledTimes(3);
   });
 });

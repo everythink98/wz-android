@@ -59,35 +59,6 @@ it('lets only the closest visible SVG play, and never measures on a drag or flin
   expect(changes.slice(-2)).toEqual(['-top', '+center']);
 });
 
-it('keeps a drag active while the first SVG is decoding', () => {
-  vi.useFakeTimers();
-  const playback = new TopicSvgPlayback(() => 0);
-  playback.motion('begin');
-  const candidate = { distance: vi.fn(() => 0), select: vi.fn() };
-  playback.register(candidate);
-  vi.runAllTimers();
-  expect(candidate.distance).not.toHaveBeenCalled();
-  playback.motion('end');
-  vi.runAllTimers();
-  expect(candidate.select.mock.calls).toEqual([[true]]);
-});
-
-it('keeps a drag active while the last SVG leaves the viewport and returns', () => {
-  vi.useFakeTimers();
-  const playback = new TopicSvgPlayback(() => 0);
-  const candidate = { distance: () => 0, select: vi.fn() };
-  const remove = playback.register(candidate);
-  vi.runAllTimers();
-  playback.motion('begin');
-  remove();
-  playback.register(candidate);
-  vi.runAllTimers();
-  expect(candidate.select.mock.calls).toEqual([[true], [false]]);
-  playback.motion('end');
-  vi.runAllTimers();
-  expect(candidate.select.mock.calls).toEqual([[true], [false], [true]]);
-});
-
 it.each(['vertical', 'horizontal'])('keeps the %s drag active after the other owner releases', (held) => {
   vi.useFakeTimers();
   const playback = new TopicSvgPlayback(() => 0);

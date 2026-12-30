@@ -3,32 +3,25 @@ import type { ImageURISource } from 'react-native';
 import { compatibleImageRequestIdentity } from './compatibleImageSources';
 
 const OriginalImageUpgradeContext = createContext(true);
-const MAX_DISPLAY_REVISIONS = 512;
-// A count can restart at one after eviction. The record identifies the actual successful display.
-const displayRevisions = new Map<string, Readonly<{ revision: number }>>();
+const MAX_DISPLAY_RECORDS = 512;
+// Each successful display stays distinguishable even after its previous record was evicted.
+const displays = new Map<string, symbol>();
 const displayListeners = new Map<string, Set<() => void>>();
 
-function pruneDisplayRevisions() {
-  while (displayRevisions.size > MAX_DISPLAY_REVISIONS) {
-    let removableIdentity = '';
-    for (const identity of displayRevisions.keys()) {
-      if (!displayListeners.has(identity)) {
-        removableIdentity = identity;
-        break;
-      }
-    }
-    if (!removableIdentity) {
-      return;
-    }
-    displayRevisions.delete(removableIdentity);
+function pruneDisplays() {
+  if (displays.size <= MAX_DISPLAY_RECORDS) return;
+  for (const identity of displays.keys()) {
+    if (displayListeners.has(identity)) continue;
+    displays.delete(identity);
+    return;
   }
 }
 
-function promoteDisplayRevision(identity: string) {
-  const display = displayRevisions.get(identity);
+function promoteDisplay(identity: string) {
+  const display = displays.get(identity);
   if (display) {
-    displayRevisions.delete(identity);
-    displayRevisions.set(identity, display);
+    displays.delete(identity);
+    displays.set(identity, display);
   }
 }
 
@@ -53,32 +46,27 @@ export function markOriginalImageDisplayed(identity: string) {
   if (!identity) {
     return;
   }
-  const alreadyOverCapacity = displayRevisions.size > MAX_DISPLAY_REVISIONS;
-  const revision = originalImageDisplayRevision(identity) + 1;
-  displayRevisions.delete(identity);
-  displayRevisions.set(identity, { revision });
+  const alreadyOverCapacity = displays.size > MAX_DISPLAY_RECORDS;
+  displays.delete(identity);
+  displays.set(identity, Symbol());
   // An over-capacity map contains only subscribed identities; only this update can introduce an unprotected one.
   if (alreadyOverCapacity) {
-    if (!displayListeners.has(identity)) displayRevisions.delete(identity);
+    if (!displayListeners.has(identity)) displays.delete(identity);
   } else {
-    pruneDisplayRevisions();
+    pruneDisplays();
   }
   displayListeners.get(identity)?.forEach((listener) => listener());
 }
 
 export function lastOriginalImageDisplay(identity: string) {
-  return displayRevisions.get(identity);
-}
-
-export function originalImageDisplayRevision(identity: string) {
-  return lastOriginalImageDisplay(identity)?.revision ?? 0;
+  return displays.get(identity);
 }
 
 export function subscribeOriginalImageIdentity(identity: string, listener: () => void) {
   if (!identity) {
     return () => {};
   }
-  promoteDisplayRevision(identity);
+  promoteDisplay(identity);
   const listeners = displayListeners.get(identity) || new Set<() => void>();
   listeners.add(listener);
   displayListeners.set(identity, listeners);
@@ -89,16 +77,16 @@ export function subscribeOriginalImageIdentity(identity: string, listener: () =>
     listeners.delete(listener);
     if (!listeners.size) {
       displayListeners.delete(identity);
-      if (displayRevisions.size > MAX_DISPLAY_REVISIONS) displayRevisions.delete(identity);
+      if (displays.size > MAX_DISPLAY_RECORDS) displays.delete(identity);
     }
   };
 }
 
-export function useOriginalImageDisplayRevision(identity: string) {
+export function useLastOriginalImageDisplay(identity: string) {
   const subscribe = useCallback(
     (listener: () => void) => subscribeOriginalImageIdentity(identity, listener),
     [identity]
   );
-  const snapshot = useCallback(() => originalImageDisplayRevision(identity), [identity]);
-  return useSyncExternalStore(subscribe, snapshot, () => 0);
+  const snapshot = useCallback(() => lastOriginalImageDisplay(identity), [identity]);
+  return useSyncExternalStore(subscribe, snapshot, () => undefined);
 }

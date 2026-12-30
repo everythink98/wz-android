@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import expo.modules.documentpicker.DocumentInfo
 import expo.modules.documentpicker.DocumentPickerCopyLimits
 import expo.modules.documentpicker.DocumentPickerFileSizeOverride
 import expo.modules.documentpicker.DocumentPickerModule
@@ -22,6 +23,7 @@ import expo.modules.documentpicker.DocumentPickerResult
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.events.EventName
 import expo.modules.kotlin.events.OnActivityResultPayload
+import expo.modules.kotlin.exception.CodedException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -30,6 +32,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
@@ -150,11 +153,11 @@ class DocumentPickerThreadingTest {
         assertEquals("Do not resolve before the cache copy completes", 0, promise.settlements)
 
         val overlapping = RecordingPromise()
-        assertThrows(Exception::class.java) { pick(promise = overlapping) }
+        val busy = assertThrows(CodedException::class.java) { pick(promise = overlapping) }
+        assertEquals("ERR_PICKING_IN_PROGRESS", busy.code)
         assertEquals(0, overlapping.settlements)
         provider.release.countDown()
         awaitSettlement(promise)
-        assertEquals(1, promise.settlements)
         assertNull(promise.errorCause?.stackTraceToString(), promise.error)
         assertSame(Looper.getMainLooper().thread, promise.settledOn)
         val asset = requireNotNull(promise.value?.assets).single()
@@ -173,15 +176,11 @@ class DocumentPickerThreadingTest {
     @Test
     fun multipleSelectionPreservesAssetOrderAndCopiesEveryFile() {
         val promise = pick(multiple = true)
-        result(Intent().apply {
-            clipData = ClipData.newUri(reactContext.contentResolver, "images", uri("first")).apply {
-                addItem(ClipData.Item(uri("second")))
-            }
-        })
+        result(multipleSelection("first", "second"))
         awaitSettlement(promise)
         val assets = requireNotNull(promise.value?.assets)
         assertEquals(listOf("first.png", "second.png"), assets.map { it.name })
-        assets.forEach { assertArrayEquals(provider.bytes, File(requireNotNull(it.uri.path)).readBytes()) }
+        assertCopiedPair(assets)
     }
 
     @Test
@@ -191,9 +190,14 @@ class DocumentPickerThreadingTest {
         result(multipleSelection("first", "second"))
         awaitSettlement(promise)
         assertNull(promise.error)
-        val assets = requireNotNull(promise.value?.assets)
-        assertEquals(2, assets.size)
-        assets.forEach { assertArrayEquals(provider.bytes, File(requireNotNull(it.uri.path)).readBytes()) }
+        assertCopiedPair(requireNotNull(promise.value?.assets))
+    }
+
+    private fun assertCopiedPair(assets: List<DocumentInfo>) {
+        assertEquals(listOf("file", "file"), assets.map { it.uri.scheme })
+        assertNotEquals(assets[0].uri, assets[1].uri)
+        assertArrayEquals(provider.bytes, File(requireNotNull(assets[0].uri.path)).readBytes())
+        assertArrayEquals(provider.secondBytes, File(requireNotNull(assets[1].uri.path)).readBytes())
     }
 
     @Test
@@ -227,10 +231,14 @@ class DocumentPickerThreadingTest {
     fun selectionCountIsCheckedBeforeAnyProviderReadOrCopy() {
         val before = pickerCacheFiles()
         val promise = pick(multiple = true, limits = DocumentPickerCopyLimits(maxBytes = 5, maxFiles = 1))
-        result(multipleSelection("first", "second"))
+        val selection = multipleSelection("first", "second")
+        val typeReads = provider.typeReads
+        result(selection)
         awaitSettlement(promise)
         assertEquals("ERR_PICKER_FILE_COUNT", promise.error)
         assertEquals(0, provider.reads)
+        assertEquals(typeReads, provider.typeReads)
+        assertTrue(provider.opened.isEmpty())
         assertEquals(before, pickerCacheFiles())
     }
 
@@ -270,10 +278,9 @@ class DocumentPickerThreadingTest {
         assertEquals(listOf(uri("known"), uri("unknown")), assets.take(2).map { it.uri })
         assertEquals(listOf(5L, 5L, 5L), assets.map { it.size })
         assertEquals(listOf("unknown", "accepted"), provider.opened)
-        val copied = pickerCacheFiles() - before
-        assertEquals(1, copied.size)
-        assertEquals(Uri.fromFile(copied.single()), assets.last().uri)
-        assertArrayEquals(provider.bytes, copied.single().readBytes())
+        val copied = (pickerCacheFiles() - before).single()
+        assertEquals(Uri.fromFile(copied), assets.last().uri)
+        assertArrayEquals(provider.bytes, copied.readBytes())
     }
 
     @Test
@@ -395,7 +402,8 @@ class DocumentPickerThreadingTest {
         assertFalse("Module destruction must not wait for provider I/O", destruction.isAlive)
         assertEquals(1, promise.settlements)
         assertNotNull(promise.error)
-        assertThrows(Exception::class.java) { pick() }
+        val destroyed = assertThrows(CodedException::class.java) { pick() }
+        assertEquals("ERR_APP_CONTEXT_LOST", destroyed.code)
         provider.release.countDown()
         awaitCondition("Cancelled I/O must finish without a second settlement") {
             appContext.mainQueue.coroutineContext[Job]!!.children.none()
@@ -409,7 +417,6 @@ class DocumentPickerThreadingTest {
         val first = pick()
         result(Intent().setData(uri("bad")))
         awaitSettlement(first)
-        assertEquals(1, first.settlements)
         assertNotNull(first.error)
         provider.failRead = false
         val next = pick(copy = false)
@@ -492,7 +499,9 @@ class DocumentPickerThreadingTest {
         var types: Map<String, String> = emptyMap()
         val opened = mutableListOf<String>()
         var reads = 0
+        var typeReads = 0
         val bytes = byteArrayOf(1, 2, 3, 4, 5)
+        val secondBytes = bytes.reversedArray()
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         @Volatile var timedOut = false
@@ -520,14 +529,17 @@ class DocumentPickerThreadingTest {
                 addRow(arrayOf<Any?>(names[name] ?: "$name.$extension", bytes.size.toLong().takeUnless { name == unknownSize }, 123L))
             }
         }
-        override fun getType(uri: Uri) = types[uri.lastPathSegment] ?: "image/png"
+        override fun getType(uri: Uri): String {
+            typeReads++
+            return types[uri.lastPathSegment] ?: "image/png"
+        }
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
             blockAt(BlockAt.OPEN)
             val name = requireNotNull(uri.lastPathSegment)
             opened.add(name)
             if (name == failOpen) throw IOException("Provider could not open this document")
             val file = File(requireNotNull(context).cacheDir, "picker-provider-${uri.lastPathSegment}.png")
-            file.writeBytes(bytes)
+            file.writeBytes(if (name == "second") secondBytes else bytes)
             return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         }
         override fun insert(uri: Uri, values: ContentValues?): Uri? = null

@@ -1,5 +1,5 @@
 import { ActivityIndicator } from 'react-native-paper';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import { createListenerSet } from '@/domain/shared/listenerSet';
 import { LinuxDoPacketCover } from '@/ui/content/LinuxDoPacketCover';
@@ -64,7 +64,7 @@ import { forumMediaTargetClass, type ForumMediaRequestContext } from '@/platform
 import {
   markOriginalImageDisplayed,
   originalImageDisplayIdentity,
-  originalImageDisplayRevision
+  lastOriginalImageDisplay
 } from '@/platform/media/originalImageLoading';
 import {
   previewBitmapDecodeTarget,
@@ -75,7 +75,7 @@ import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnost
 import { diagnosticRef, type DiagnosticFields, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { useReadNetworkRuntimeGeneration } from '@/platform/network/readNetworkRuntime';
 import { CompatibleSvgDocumentView, useSvgForeground } from '@/ui/content/CompatibleSvgDocumentView';
-import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { PreviewPageLoadLayer } from './PreviewPageLoadLayer';
 import { PreviewRegionImage, type PreviewRegion } from './PreviewRegionImage';
 import { createImagePreviewModalStyles, previewStyles as componentStyles } from './styles';
@@ -114,97 +114,138 @@ type PreviewImageLoadMetrics = {
   totalBytes?: number;
 };
 
-type PreviewLoadState = 'pending' | 'recovering' | 'loaded' | 'failed' | 'retired';
-
+// Slot reuse ends an image request. A change of the selected page only ends its visible wait.
 class PreviewLoadOwner {
-  private state: PreviewLoadState = 'pending';
-  private listeners = createListenerSet();
-  private poster: 'idle' | 'running' | 'finished' = 'idle';
-  private generation = 0;
-  readonly sourceIdentity: string;
-  private nativeFailure = false;
-  readonly loadMetricsRef: { current: PreviewImageLoadMetrics };
-  readonly previewDiagnosticRef: { current: { fallback: boolean; trace: DiagnosticTrace } | null } = { current: null };
+  metrics: PreviewImageLoadMetrics = { startedAt: 0 };
   readonly svgArtifactConsumer = new AbortController();
+  readonly sourceIdentity: string;
+  private readonly changes = createListenerSet();
+  readonly subscribe = this.changes.subscribe;
+  private state: PreviewStatus | 'unsupported' | 'retired' | { recovery: symbol } = 'loading';
+  private poster: 'unused' | 'working' | 'done' = 'unused';
+  private diagnostic?: { trace: DiagnosticTrace; fallback: boolean };
+  private timer?: ReturnType<typeof setTimeout>;
+  private expires = 0;
 
   constructor(
     readonly requestIdentity: string,
-    readonly retryVersion = 0,
-    startedAt = 0
+    public runtimeGeneration: number,
+    readonly retryVersion = 0
   ) {
-    this.sourceIdentity = `${requestIdentity}\u0000${retryVersion}`;
-    this.loadMetricsRef = { current: { startedAt } };
+    this.sourceIdentity = requestIdentity + ':' + retryVersion;
   }
-
   get retired() {
     return this.state === 'retired';
   }
   get settled() {
-    return this.state === 'loaded' || this.state === 'failed' || this.retired;
+    return this.state === 'loaded' || this.state === 'failed';
   }
   get nativeFailed() {
-    return this.nativeFailure;
+    return this.state === 'unsupported' || typeof this.state === 'object';
   }
-  get requestGeneration() {
-    return this.generation;
+  get recovery() {
+    return typeof this.state === 'object' ? this.state.recovery : undefined;
   }
-  get recovering() {
-    return this.state === 'recovering';
-  }
-
   getStatus = (): PreviewStatus => (this.state === 'loaded' || this.state === 'failed' ? this.state : 'loading');
-  subscribe = (listener: () => void) => this.listeners.subscribe(listener);
-
-  private commit(state: PreviewLoadState) {
-    this.state = state;
-    this.listeners.notify();
-  }
-
   settle(outcome: 'loaded' | 'failed') {
-    if (outcome === 'failed') this.nativeFailure = true;
-    this.commit(outcome);
+    if (this.retired || this.state === outcome) return;
+    this.state = outcome;
+    this.changes.notify();
   }
-
   nativeError() {
-    this.nativeFailure = true;
+    if (this.state === 'loading') this.state = 'unsupported';
   }
-
   beginRecovery() {
-    if (this.settled || this.recovering) return null;
-    this.commit('recovering');
-    return this.generation;
+    if (this.state !== 'unsupported') return null;
+    const recovery = Symbol();
+    this.state = { recovery };
+    return recovery;
   }
-
-  finishRecovery(generation: number) {
-    if (this.state === 'recovering' && this.generation === generation) this.commit('pending');
-  }
-
   invalidateRecovery() {
-    this.generation += 1;
-    if (this.state === 'recovering') this.commit('pending');
+    if (this.recovery) this.state = 'unsupported';
   }
-
   claimPosterRefresh() {
-    if (this.poster === 'running') return 'busy';
-    if (this.poster === 'finished') return 'already-attempted';
-    this.poster = 'running';
+    if (this.poster === 'working') return 'busy';
+    if (this.retired || this.poster === 'done') return 'already-attempted';
+    this.poster = 'working';
     return 'started';
   }
-
   finishPosterRefresh() {
-    if (this.poster === 'running') this.poster = 'finished';
+    this.poster = 'done';
   }
-
   reopenSettled() {
     if (!this.settled) return false;
-    this.commit('pending');
+    this.state = 'loading';
+    this.changes.notify();
     return true;
+  }
+  begin(uri: string, source: ForumMediaRequestContext['contentSource'], fallback = false) {
+    if (this.settled || this.retired) return;
+    if (this.diagnostic) {
+      if (fallback) this.diagnostic.fallback = true;
+      return;
+    }
+    this.metrics = { startedAt: Date.now() };
+    const trace = beginDiagnosticTrace(
+      'media',
+      'load',
+      {
+        source: source ?? 'unknown',
+        surface: 'preview',
+        mediaRole: 'preview-active',
+        candidateKind: 'lightbox',
+        mediaRef: diagnosticRef('media', uri),
+        mediaClass: forumMediaTargetClass(uri, source)
+      },
+      this.metrics.startedAt
+    );
+    this.diagnostic = { trace, fallback };
+  }
+  finish(reason: 'stale' | 'loaded' | 'timeout' | 'native-error' | 'fallback-error', fallback = false) {
+    if (!this.diagnostic) return;
+    const svg = fallback || this.diagnostic.fallback;
+    const success = reason === 'loaded';
+    const now = Date.now();
+    finishDiagnosticTrace(
+      this.diagnostic.trace,
+      success ? 'success' : reason === 'stale' ? 'stale' : 'failure',
+      {
+        ...previewImageMetricFields(this.metrics, now, success),
+        fallback: svg ? 'svg' : 'none',
+        terminalReason: svg && success ? 'fallback-loaded' : reason
+      },
+      now
+    );
+    this.diagnostic = undefined;
+  }
+  progress(loaded: number, total: number) {
+    if (this.retired || this.settled) return;
+    const metrics = this.metrics;
+    if (!Number.isFinite(loaded) || loaded < 0) return;
+    metrics.loadedBytes = loaded;
+    metrics.totalBytes = total;
+    if (loaded <= (metrics.maxLoadedBytes ?? 0)) return;
+    const now = Date.now();
+    metrics.firstProgressAt ??= now;
+    metrics.maxLoadedBytes = loaded;
+    this.expires = now + IMAGE_LOAD_TIMEOUT_MS;
+  }
+  watch(timeout: () => void) {
+    this.expires = Date.now() + IMAGE_LOAD_TIMEOUT_MS;
+    const check = () => {
+      if (this.retired || this.settled) return;
+      const remaining = this.expires - Date.now();
+      if (remaining > 0) this.timer = setTimeout(check, remaining);
+      else timeout();
+    };
+    check();
+    return () => clearTimeout(this.timer);
   }
 
   dispose() {
-    if (this.retired) return;
-    this.commit('retired');
-    this.invalidateRecovery();
+    clearTimeout(this.timer);
+    this.finish('stale');
+    this.state = 'retired';
     this.svgArtifactConsumer.abort();
   }
 }
@@ -213,8 +254,7 @@ type ImagePreviewModalProps = {
   preview: ImagePreviewList | null;
   nodeSeekMediaUserAgent?: string;
   onClose: () => void;
-  onSave?: (displayedCover?: DisplayedPacketCover) => void;
-  onSelect: (index: number) => void;
+  onSave?: (index: number, displayedCover?: DisplayedPacketCover) => void;
   onVisibleImageChange?: (item: ImagePreviewItem | null) => void;
   onInteraction?: () => void;
 };
@@ -265,15 +305,9 @@ type PreviewRingSlot = {
 
 type PreviewRingState = {
   centerIndex: number;
-  centerSlot: number;
   selectedIndex: number;
   slots: PreviewRingSlot[];
 };
-
-type PreviewRingTransition =
-  | { phase: 'idle' }
-  | { phase: 'animating'; stepId: number; zoomReset: boolean }
-  | { phase: 'committing'; ring: PreviewRingState; stepId: number };
 
 type PreviewPageMotion =
   | { phase: 'idle' }
@@ -288,243 +322,149 @@ type PreviewPan =
 
 function clampIndex(index: number, count: number) {
   'worklet';
-  return Math.max(0, Math.min(index, Math.max(0, count - 1)));
+  return Math.max(0, Math.min(count - 1, index));
 }
-
 function unresistedPage(page: number, count: number) {
   'worklet';
-  const last = count - 1;
-  if (page < 0) return page * 4;
-  return page > last ? last + (page - last) * 4 : page;
+  const edge = clampIndex(page, count);
+  return edge + (page - edge) * 4;
 }
-
 function dragOffset(page: number, current: number, count: number, width: number, motion: PreviewPageMotion) {
   'worklet';
-  const last = count - 1;
-  const displayed = page < 0 ? page / 4 : page > last ? last + (page - last) / 4 : page;
-  // Until React publishes the recycled slot it still contains the image from the other end.
-  const recycling = motion.phase === 'publishing' ? motion.direction : 0;
-  const firstVisible = recycling === -1 ? current : current === 0 ? -0.25 : current - 1;
-  const lastVisible = recycling === 1 ? current : current === last ? last + 0.25 : current + 1;
-  return (current - Math.max(firstVisible, Math.min(lastVisible, displayed))) * width;
+  const edge = clampIndex(page, count);
+  const distance = current - edge - (page - edge) / 4;
+  return width * (motion.phase === 'publishing' ? Math.min(1, Math.max(-1, distance)) : distance);
 }
-
 function pageAtRelease(
   origin: number,
-  {
-    translationX,
-    translationY,
-    velocityX,
-    velocityY
-  }: { translationX: number; translationY: number; velocityX: number; velocityY: number },
+  event: { translationX: number; translationY: number; velocityX: number; velocityY: number },
   width: number,
   count: number
 ) {
   'worklet';
-  const end = origin - translationX / width;
-  let target = Math.round(end);
-  if (Math.abs(translationX) > Math.abs(translationY)) {
-    if (Math.abs(velocityX) >= PAGE_SWIPE_VELOCITY && Math.abs(velocityX) > Math.abs(velocityY)) {
-      target = velocityX < 0 ? Math.ceil(end) : Math.floor(end);
-    } else if (Math.abs(translationX) >= width * PAGE_SWIPE_DISTANCE_RATIO) {
-      target =
-        translationX < 0
-          ? Math.floor(end + 1 - PAGE_SWIPE_DISTANCE_RATIO)
-          : Math.ceil(end - 1 + PAGE_SWIPE_DISTANCE_RATIO);
-    }
-  }
-  const grabbed = clampIndex(Math.round(origin), count);
-  return clampIndex(Math.min(grabbed + 1, Math.max(grabbed - 1, target)), count);
+  const { translationX, translationY, velocityX, velocityY } = event;
+  const fling = Math.abs(velocityX) >= PAGE_SWIPE_VELOCITY && Math.abs(velocityX) > Math.abs(velocityY);
+  const drag =
+    Math.abs(translationX) >= width * PAGE_SWIPE_DISTANCE_RATIO && Math.abs(translationX) > Math.abs(translationY);
+  const delta = fling ? Math.sign(velocityX) : drag ? Math.sign(translationX) : 0;
+  return clampIndex(Math.round(origin) - delta, count);
 }
 
-/** Owns the JS ring and queued destination; UI-thread animation is a separate physical receipt. */
-class PreviewRingController {
-  private currentRing: PreviewRingState;
-  private transition: PreviewRingTransition = { phase: 'idle' };
-  private pendingExternalRebuild = false;
-  private requestedIndex: number;
-  private destination: number;
-  private currentEpoch = 1;
-  private active = true;
-  private lastAppliedRevision = 0;
-  private lastSettledStepId = 0;
+function windowAt(
+  preview: ImagePreviewList,
+  centerIndex: number,
+  centerSlot = centerIndex % 3,
+  selectedIndex = centerIndex
+): PreviewRingState {
+  const slots: PreviewRingSlot[] = [];
+  for (const role of [-1, 0, 1] as const) {
+    const index = centerIndex + role;
+    const slot = (centerSlot + role + 3) % 3;
+    const page =
+      index >= 0 && index < preview.items.length ? { index, item: imagePreviewItemAt(preview, index) } : null;
+    slots[slot] = { page, role, slot };
+  }
+  return { centerIndex, selectedIndex, slots };
+}
 
+type PageTurn =
+  { phase: 'inactive' | 'idle' | 'publishing'; step: number } | { phase: 'moving'; step: number; zoomReset: boolean };
+
+class PreviewRingController {
+  ring: PreviewRingState;
+  epoch = 0;
+  private turn: PageTurn = { phase: 'inactive', step: -1 };
+  private target: number;
+  private revision = -1;
+  private external?: number;
   constructor(
     private preview: ImagePreviewList,
     index: number
   ) {
-    this.currentRing = createPreviewRingState(preview, index);
-    this.requestedIndex = this.currentRing.selectedIndex;
-    this.destination = this.currentRing.selectedIndex;
-  }
-
-  get ring() {
-    return this.currentRing;
+    this.ring = windowAt(preview, index);
+    this.target = index;
   }
   get activeIndex() {
-    return this.currentRing.selectedIndex;
+    return this.ring.selectedIndex;
   }
   get desiredIndex() {
-    return this.destination;
-  }
-  get epoch() {
-    return this.currentEpoch;
+    return this.external ?? this.target;
   }
   get itemCount() {
     return this.preview.items.length;
   }
   get transitioning() {
-    return this.transition.phase !== 'idle';
+    return this.turn.phase === 'moving' || this.turn.phase === 'publishing';
   }
   get needsRebuild() {
-    return this.pendingExternalRebuild;
+    return this.external !== undefined;
   }
-
-  private resetTransition() {
-    this.currentEpoch += 1;
-    this.transition = { phase: 'idle' };
-    this.pendingExternalRebuild = false;
-    this.lastAppliedRevision = 0;
-  }
-
   activate() {
-    if (!this.active) this.resetTransition();
-    this.active = true;
-    return this.currentEpoch;
+    this.turn = { phase: 'idle', step: -1 };
+    this.revision = -1;
+    this.target = this.activeIndex;
+    if (this.ring.centerIndex !== this.activeIndex) this.ring = windowAt(this.preview, this.activeIndex);
+    return ++this.epoch;
   }
-
   deactivate() {
-    this.active = false;
-    this.resetTransition();
-    return this.currentEpoch;
+    this.turn = { phase: 'inactive', step: -1 };
+    return ++this.epoch;
   }
-
   isCurrentEpoch(epoch: number) {
-    return this.active && epoch === this.currentEpoch;
+    return this.epoch === epoch && this.turn.phase !== 'inactive';
   }
-
   commitPublished(ring: PreviewRingState) {
-    if (this.transition.phase !== 'committing' || this.transition.ring !== ring) return null;
-    const stepId = this.transition.stepId;
-    this.transition = { phase: 'idle' };
-    return { epoch: this.currentEpoch, stepId };
+    if (this.turn.phase !== 'publishing' || this.ring !== ring) return null;
+    const stepId = this.turn.step;
+    this.turn = { phase: 'idle', step: stepId };
+    return { epoch: this.epoch, stepId };
   }
-
   rebuild(index: number) {
-    this.resetTransition();
-    this.currentRing = createPreviewRingState(this.preview, index);
-    this.destination = this.currentRing.selectedIndex;
-    return { count: this.itemCount, epoch: this.currentEpoch, ring: this.currentRing };
+    this.external = undefined;
+    this.ring = windowAt(this.preview, index);
+    return { count: this.itemCount, epoch: this.activate(), ring: this.ring };
   }
-
-  requestExternal(preview: ImagePreviewList, index: number, pageIsBusy: () => boolean) {
-    const catalogChanged =
-      this.preview.items !== preview.items || this.preview.displayOverride !== preview.displayOverride;
-    if (!catalogChanged && this.requestedIndex === index) return 'unchanged';
+  requestExternal(preview: ImagePreviewList, index: number, busy: () => boolean) {
+    const previous = this.preview;
     this.preview = preview;
-    this.requestedIndex = index;
-    this.destination = clampIndex(index, this.itemCount);
-    if (catalogChanged) {
+    if (
+      previous.items !== preview.items ||
+      previous.contentSource !== preview.contentSource ||
+      previous.displayOverride !== preview.displayOverride
+    )
       return 'rebuild';
-    }
-    if (this.transitioning || pageIsBusy()) {
-      this.pendingExternalRebuild = true;
-      return 'deferred';
-    }
-    return 'rebuild';
+    if (index === previous.index || (!this.needsRebuild && index === this.activeIndex)) return 'unchanged';
+    this.external = index;
+    return this.transitioning || busy() ? 'deferred' : 'rebuild';
   }
-
-  syncTarget(epoch: number, targetIndex: number, revision: number) {
-    if (!this.isCurrentEpoch(epoch) || revision <= this.lastAppliedRevision) {
-      return false;
-    }
-    this.lastAppliedRevision = revision;
-    this.destination = clampIndex(targetIndex, this.itemCount);
-    this.pendingExternalRebuild = false;
+  syncTarget(epoch: number, target: number, revision: number) {
+    if (!this.isCurrentEpoch(epoch) || revision < this.revision || this.needsRebuild) return false;
+    this.target = clampIndex(target, this.itemCount);
+    this.revision = revision;
+    return !this.transitioning && this.target !== this.ring.centerIndex;
+  }
+  beginStep(epoch: number, step: number, target: number, revision: number, zoomReset: boolean) {
+    if (!this.isCurrentEpoch(epoch) || step <= this.turn.step) return false;
+    this.syncTarget(epoch, target, revision);
+    this.turn = { phase: 'moving', step, zoomReset };
+    return zoomReset;
+  }
+  cancelStep(epoch: number, step: number, current: number, revision: number) {
+    if (!this.isCurrentEpoch(epoch) || step < this.turn.step) return false;
+    this.turn = { phase: 'idle', step };
+    this.syncTarget(epoch, current, revision);
     return true;
   }
-
-  private shouldIgnoreStep(epoch: number, stepId: number) {
-    return (
-      !this.isCurrentEpoch(epoch) ||
-      stepId <= this.lastSettledStepId ||
-      this.transition.phase === 'committing' ||
-      (this.transition.phase === 'animating' && this.transition.stepId > stepId)
-    );
-  }
-
-  beginStep(epoch: number, stepId: number, targetIndex: number, revision: number, resetZoomNow: boolean) {
-    if (this.shouldIgnoreStep(epoch, stepId)) return false;
-    if (this.transition.phase === 'animating' && this.transition.stepId === stepId) return false;
-    const zoomReset = this.transition.phase === 'animating' && this.transition.zoomReset;
-    this.transition = { phase: 'animating', stepId, zoomReset: zoomReset || resetZoomNow };
-    if (revision > this.lastAppliedRevision) {
-      this.lastAppliedRevision = revision;
-      if (!this.pendingExternalRebuild) this.destination = clampIndex(targetIndex, this.itemCount);
-    }
-    return resetZoomNow && !zoomReset;
-  }
-
-  cancelStep(epoch: number, stepId: number, activeIndex: number, revision: number) {
-    if (this.shouldIgnoreStep(epoch, stepId)) return false;
-    this.lastSettledStepId = stepId;
-    this.transition = { phase: 'idle' };
-    if (!this.pendingExternalRebuild && revision > this.lastAppliedRevision) {
-      this.lastAppliedRevision = revision;
-      this.destination = clampIndex(activeIndex, this.itemCount);
-    }
-    return true;
-  }
-
-  commitStep(
-    epoch: number,
-    stepId: number,
-    kind: 'prepare' | 'select',
-    direction: PreviewRingRole,
-    targetIndex: number,
-    targetSlot: number,
-    recycleSlot: number
-  ) {
-    if (this.shouldIgnoreStep(epoch, stepId)) return null;
-    const currentRing = this.currentRing;
-    const target = currentRing.slots.find(({ slot }) => slot === targetSlot);
-    if (target?.page?.index !== targetIndex || targetIndex !== currentRing.centerIndex + direction) {
-      this.lastSettledStepId = stepId;
-      this.transition = { phase: 'idle' };
-      return { kind: 'rebuild' as const, index: currentRing.selectedIndex };
-    }
-    const recycledIndex = targetIndex + direction;
-    const recycledItem = imagePreviewItemAt(this.preview, recycledIndex);
-    const nextSlots =
-      direction === 0
-        ? currentRing.slots
-        : currentRing.slots.map((slot): PreviewRingSlot => {
-            if (slot.slot === currentRing.centerSlot) return { ...slot, role: direction === 1 ? -1 : 1 };
-            if (slot.slot === targetSlot) return { ...slot, role: 0 };
-            if (slot.slot === recycleSlot)
-              return {
-                ...slot,
-                page: recycledItem ? { index: recycledIndex, item: recycledItem } : null,
-                role: direction
-              };
-            return slot;
-          });
-    const selectedIndex = kind === 'select' ? targetIndex : currentRing.selectedIndex;
-    const selectionChanged = currentRing.selectedIndex !== selectedIndex;
-    const shouldResetZoom = selectionChanged && !(this.transition.phase === 'animating' && this.transition.zoomReset);
-    const nextRing = { centerIndex: targetIndex, centerSlot: targetSlot, selectedIndex, slots: nextSlots };
-    const notifySelection = selectionChanged && !this.pendingExternalRebuild;
-    if (notifySelection) this.requestedIndex = targetIndex;
-    this.lastSettledStepId = stepId;
-    this.currentRing = nextRing;
-    this.transition = { phase: 'committing', ring: nextRing, stepId };
-    return {
-      kind: 'published' as const,
-      leavingIndex: currentRing.selectedIndex,
-      notifySelection,
-      ring: nextRing,
-      shouldResetZoom
-    };
+  commitStep(epoch: number, step: number, kind: 'prepare' | 'select', index: number, slot: number) {
+    if (!this.isCurrentEpoch(epoch) || step < this.turn.step) return null;
+    if (step === this.turn.step && this.turn.phase !== 'moving') return null;
+    if (this.external !== undefined) return { kind: 'rebuild', index: this.external } as const;
+    const leavingIndex = this.activeIndex;
+    const selected = kind === 'select' ? index : leavingIndex;
+    const shouldResetZoom = selected !== leavingIndex && !(this.turn.phase === 'moving' && this.turn.zoomReset);
+    this.ring = windowAt(this.preview, index, slot, selected);
+    this.turn = { phase: 'publishing', step };
+    return { kind: 'published', leavingIndex, ring: this.ring, shouldResetZoom } as const;
   }
 }
 
@@ -561,11 +501,25 @@ export function ImagePreviewModal({ preview, ...props }: ImagePreviewModalProps)
     [preview?.referrer, sessionContext]
   );
   if (!preview?.items.length) return null;
+  return <PreviewGallery {...props} preview={preview} mediaContext={mediaContext} />;
+}
+
+type PreviewGalleryProps = ImagePreviewModalProps & {
+  mediaContext: ForumMediaRequestContext;
+  preview: ImagePreviewList;
+};
+
+function PreviewGallery({ preview, mediaContext, ...props }: PreviewGalleryProps) {
+  // 同一图库切换线路时重建图片请求和手势，保留已提交页。关闭预览才释放图库。
+  const requestedIndex = clampIndex(preview.index, preview.items.length);
+  const [previewRing] = useState(() => new PreviewRingController(preview, requestedIndex));
   return (
     <ImagePreviewModalContent
       key={mediaContext.sessionIdentity}
       {...props}
       preview={preview}
+      previewRing={previewRing}
+      requestedIndex={requestedIndex}
       mediaContext={mediaContext}
     />
   );
@@ -573,20 +527,19 @@ export function ImagePreviewModal({ preview, ...props }: ImagePreviewModalProps)
 
 function ImagePreviewModalContent({
   preview,
+  previewRing,
+  requestedIndex,
   nodeSeekMediaUserAgent,
   mediaContext,
   onClose,
   onSave,
-  onSelect,
   onVisibleImageChange,
   onInteraction
-}: ImagePreviewModalProps & { mediaContext: ForumMediaRequestContext; preview: ImagePreviewList }) {
+}: PreviewGalleryProps & { previewRing: PreviewRingController; requestedIndex: number }) {
   const { styles, theme } = useReaderThemeStyles(createImagePreviewModalStyles);
   const { width, height, scale: windowScale } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const previewCount = preview.items.length;
-  const requestedIndex = clampIndex(preview.index ?? 0, previewCount);
-  const [previewRing] = useState(() => new PreviewRingController(preview, requestedIndex));
   const [ring, setRing] = useState(() => previewRing.ring);
   const activeIndex = ring.selectedIndex;
   const [activeZoomed, setActiveZoomed] = useState(false);
@@ -606,10 +559,10 @@ function ImagePreviewModalContent({
   const activeZoomScale = useSharedValue(1);
   const zoomGestureActive = useSharedValue(false);
   const lastInteractionAt = useSharedValue(0);
-  const activeIndexOnUI = useSharedValue(requestedIndex);
-  const windowCenterOnUI = useSharedValue(requestedIndex);
-  const fingerPageOnUI = useSharedValue(requestedIndex);
-  const stepTargetOnUI = useSharedValue(requestedIndex);
+  const activeIndexOnUI = useSharedValue(activeIndex);
+  const windowCenterOnUI = useSharedValue(activeIndex);
+  const fingerPageOnUI = useSharedValue(activeIndex);
+  const stepTargetOnUI = useSharedValue(activeIndex);
   const targetRevisionOnUI = useSharedValue(0);
   const itemCountOnUI = useSharedValue(previewCount);
   const ringEpochOnUI = useSharedValue(previewRing.epoch);
@@ -649,6 +602,7 @@ function ImagePreviewModalContent({
     mountedRef.current = true;
     const epoch = previewRing.activate();
     const currentRing = previewRing.ring;
+    setRing(currentRing);
     const currentIndex = currentRing.selectedIndex;
     const centerIndex = currentRing.centerIndex;
     const roles = currentRing.slots.map(({ role }) => role);
@@ -919,16 +873,8 @@ function ImagePreviewModalContent({
   );
 
   const commitRingStep = useCallback(
-    (
-      epoch: number,
-      stepId: number,
-      kind: 'prepare' | 'select',
-      direction: PreviewRingRole,
-      targetIndex: number,
-      targetSlot: number,
-      recycleSlot: number
-    ) => {
-      const committed = previewRing.commitStep(epoch, stepId, kind, direction, targetIndex, targetSlot, recycleSlot);
+    (epoch: number, stepId: number, kind: 'prepare' | 'select', targetIndex: number, targetSlot: number) => {
+      const committed = previewRing.commitStep(epoch, stepId, kind, targetIndex, targetSlot);
       if (!committed) return;
       if (committed.kind === 'rebuild') {
         rebuildRing(committed.index);
@@ -936,9 +882,8 @@ function ImagePreviewModalContent({
       }
       if (committed.shouldResetZoom) resetZoomForIndex(committed.leavingIndex);
       setRing(committed.ring);
-      if (committed.notifySelection) onSelect(targetIndex);
     },
-    [onSelect, previewRing, rebuildRing, resetZoomForIndex]
+    [previewRing, rebuildRing, resetZoomForIndex]
   );
 
   const slotWithRole = useCallback(
@@ -971,7 +916,7 @@ function ImagePreviewModalContent({
         // The slot positions change origin together; the images stay at the same screen coordinates.
         ringTranslateX.value += direction * width;
       }
-      scheduleOnRN(commitRingStep, ringEpochOnUI.value, stepId, kind, direction, target, targetSlot, recycleSlot);
+      scheduleOnRN(commitRingStep, ringEpochOnUI.value, stepId, kind, target, targetSlot);
     },
     [
       activeIndexOnUI,
@@ -1130,15 +1075,15 @@ function ImagePreviewModalContent({
     setSaving(true);
     try {
       const packet = displayedPacket.current;
-      if (packet && packet.cover === activeItem?.originalUri) await onSave(packet);
-      else await onSave();
+      // 手指可先移到下一张。保存跟随已提交的页码，阅读计时仍等实际显示。
+      await onSave(activeIndex, packet && packet.cover === activeItem?.originalUri ? packet : undefined);
     } finally {
       savePending.current = false;
       if (mountedRef.current) {
         setSaving(false);
       }
     }
-  }, [activeItem?.originalUri, onSave]);
+  }, [activeIndex, activeItem?.originalUri, onSave]);
 
   const closePreview = useCallback(() => {
     if (mountedRef.current) onClose();
@@ -1148,7 +1093,8 @@ function ImagePreviewModalContent({
     'worklet';
     pullTranslateY.value = withTiming(0);
     overlayOpacity.value = withTiming(1);
-  }, [overlayOpacity, pullTranslateY]);
+    if (!closing.value && stepTargetOnUI.value !== activeIndexOnUI.value) settlePageOnUI(true);
+  }, [activeIndexOnUI, closing, overlayOpacity, pullTranslateY, settlePageOnUI, stepTargetOnUI]);
 
   const handleVerticalPull = useCallback(
     ({ released, translateY, velocityY }: VerticalPullState) => {
@@ -1298,7 +1244,6 @@ function ImagePreviewModalContent({
         );
       } else if (gesture.phase === 'vertical') {
         handleVerticalPull({ released: true, translateY: event.translationY, velocityY: event.velocityY });
-        if (!closing.value && stepTargetOnUI.value !== activeIndexOnUI.value) settlePageOnUI(true);
       }
     },
     onFinalize: () => {
@@ -1330,7 +1275,7 @@ function ImagePreviewModalContent({
         <GestureHandlerRootView
           onTouchStart={recordUserInteraction}
           onTouchMove={recordUserInteraction}
-          style={[styles.imagePreviewOverlay, componentStyles.transparentOverlay]}
+          style={styles.imagePreviewOverlay}
         >
           <View style={StyleSheet.absoluteFill}>
             <NavigationBackdropTarget active={chromeVisible} testID="image-preview-glass-content">
@@ -1516,24 +1461,26 @@ function PreviewPage({
   const { cachedArtifact, displayedBeforeMount } = useMemo(() => {
     return {
       cachedArtifact: cachedCompatibleSvgArtifactForIdentity(requestIdentity),
-      displayedBeforeMount: originalImageDisplayRevision(requestIdentity) > 0
+      displayedBeforeMount: lastOriginalImageDisplay(requestIdentity) !== undefined
     };
   }, [requestIdentity]);
   // Reuse the native view, but release the previous image's resources when its
   // slot changes hands. Only the shared cache can supply a poster on a return visit.
-  const [image, setImage] = useState<PreviewImageState>(() => ({ owner: new PreviewLoadOwner(requestIdentity) }));
+  const [image, setImage] = useState<PreviewImageState>(() => ({
+    owner: new PreviewLoadOwner(requestIdentity, runtimeGeneration)
+  }));
   const { owner: logicalLoadOwner, resolution, regionEligible, cachedOriginalPath, svgView, svgPoster } = image;
   if (logicalLoadOwner.requestIdentity !== requestIdentity) {
-    setImage({ owner: new PreviewLoadOwner(requestIdentity) });
+    setImage({ owner: new PreviewLoadOwner(requestIdentity, runtimeGeneration) });
   }
-  const { loadMetricsRef, previewDiagnosticRef, retryVersion, sourceIdentity, svgArtifactConsumer } = logicalLoadOwner;
+  const { retryVersion, sourceIdentity, svgArtifactConsumer } = logicalLoadOwner;
   const updateImage = useCallback(
     (result: Omit<PreviewImageState, 'owner'>) => {
       setImage((current) => (current.owner === logicalLoadOwner ? { ...current, ...result } : current));
     },
     [logicalLoadOwner]
   );
-  const progressDeadline = useRef(0);
+
   const publishResolution = useCallback(
     (value: PreviewResolution) => {
       updateImage({ resolution: value });
@@ -1542,11 +1489,8 @@ function PreviewPage({
     [onResolution, requestIdentity, updateImage]
   );
   const zoomRef = useRef<ResumableZoomRefType>(null);
-  const activeRef = useRef(active);
-  useCommitRefValue(activeRef, active);
-  useLayoutEffect(() => {
-    if (!loadMetricsRef.current.startedAt) loadMetricsRef.current.startedAt = Date.now();
-  }, [loadMetricsRef]);
+  const activeRef = useCommittedRef(active);
+
   const status = useSyncExternalStore(
     logicalLoadOwner.subscribe,
     logicalLoadOwner.getStatus,
@@ -1621,107 +1565,34 @@ function PreviewPage({
     onZoomGestureSettled(index, syncPreviewRegion());
   }, [index, onZoomGestureSettled, syncPreviewRegion]);
 
-  const finishActiveDiagnostic = useCallback(
-    (
-      outcome: 'failure' | 'stale' | 'success',
-      fallback: boolean,
-      terminalReason: NonNullable<DiagnosticFields['terminalReason']>,
-      fields: DiagnosticFields = {},
-      finishedAt = Date.now()
-    ) => {
-      const diagnostic = previewDiagnosticRef.current;
-      if (!diagnostic) {
-        return;
-      }
-      finishDiagnosticTrace(
-        diagnostic.trace,
-        outcome,
-        {
-          ...fields,
-          fallback: fallback || diagnostic.fallback ? 'svg' : 'none',
-          terminalReason
-        },
-        finishedAt
-      );
-      previewDiagnosticRef.current = null;
-    },
-    [previewDiagnosticRef]
-  );
-
+  const isCurrentLoad = useCallback(() => !logicalLoadOwner.retired, [logicalLoadOwner]);
+  const isActiveLoad = useCallback(() => activeRef.current && isCurrentLoad(), [activeRef, isCurrentLoad]);
   const currentDiagnostic = useCallback(
     (fallback = false) => {
-      if (!activeRef.current) {
-        return null;
-      }
-      if (!previewDiagnosticRef.current) {
-        previewDiagnosticRef.current = {
-          fallback,
-          trace: beginDiagnosticTrace(
-            'media',
-            'load',
-            {
-              candidateKind: 'lightbox',
-              mediaClass: forumMediaTargetClass(item.originalUri, mediaContext.contentSource),
-              mediaRef: diagnosticRef('media', item.originalUri),
-              mediaRole: 'preview-active',
-              source: mediaContext.contentSource || 'unknown',
-              surface: 'preview'
-            },
-            loadMetricsRef.current.startedAt
-          )
-        };
-      } else if (fallback) {
-        previewDiagnosticRef.current.fallback = true;
-      }
-      return previewDiagnosticRef.current;
+      if (isActiveLoad()) logicalLoadOwner.begin(item.originalUri, mediaContext.contentSource, fallback);
     },
-    [item.originalUri, loadMetricsRef, mediaContext.contentSource, previewDiagnosticRef]
+    [isActiveLoad, logicalLoadOwner, item.originalUri, mediaContext.contentSource]
   );
-
-  const startLoadDiagnostics = useCallback(() => {
-    if (!previewDiagnosticRef.current) loadMetricsRef.current = { startedAt: Date.now() };
-    currentDiagnostic();
-  }, [currentDiagnostic, loadMetricsRef, previewDiagnosticRef]);
-
-  const isCurrentLoad = useCallback(() => !logicalLoadOwner.retired, [logicalLoadOwner]);
-  const isActiveLoad = useCallback(() => activeRef.current && isCurrentLoad(), [isCurrentLoad]);
-
   const settleLoaded = useCallback(
     (fallback: boolean) => {
       if (!isCurrentLoad() || logicalLoadOwner.settled) return;
+      markOriginalImageDisplayed(logicalLoadOwner.requestIdentity);
+      logicalLoadOwner.finish('loaded', fallback);
       logicalLoadOwner.settle('loaded');
-      if (activeRef.current) {
-        const displayedAt = Date.now();
-        finishActiveDiagnostic(
-          'success',
-          fallback,
-          fallback ? 'fallback-loaded' : 'loaded',
-          previewImageMetricFields(loadMetricsRef.current, displayedAt, true),
-          displayedAt
-        );
-      }
-      markOriginalImageDisplayed(requestIdentity);
     },
-    [requestIdentity, finishActiveDiagnostic, isCurrentLoad, loadMetricsRef, logicalLoadOwner]
+    [isCurrentLoad, logicalLoadOwner]
   );
-
   const settleFailure = useCallback(
-    (fallback: boolean, terminalReason: 'fallback-error' | 'native-error' | 'timeout') => {
+    (fallback: boolean, reason: 'native-error' | 'timeout' | 'fallback-error') => {
       if (!isCurrentLoad()) return;
+      logicalLoadOwner.finish(reason, fallback);
       logicalLoadOwner.settle('failed');
-      if (activeRef.current) {
-        finishActiveDiagnostic('failure', fallback, terminalReason, previewImageMetricFields(loadMetricsRef.current));
-      }
     },
-    [finishActiveDiagnostic, isCurrentLoad, loadMetricsRef, logicalLoadOwner]
+    [isCurrentLoad, logicalLoadOwner]
   );
-
   const waitForSvgPoster = useCallback(() => {
-    if (logicalLoadOwner.reopenSettled()) {
-      loadMetricsRef.current = { startedAt: Date.now() };
-    }
-    currentDiagnostic(true);
-  }, [currentDiagnostic, loadMetricsRef, logicalLoadOwner]);
+    if (logicalLoadOwner.reopenSettled()) currentDiagnostic(true);
+  }, [logicalLoadOwner, currentDiagnostic]);
 
   useEffect(() => {
     if (svgView !== 'exited' || !activeAnimatedArtifact || status === 'failed') return;
@@ -1732,31 +1603,31 @@ function PreviewPage({
   const recoverSvgArtifact = useCallback(
     async (diagnosticSource = originalSource) => {
       if (!isActiveLoad()) return;
-      const generation = logicalLoadOwner.beginRecovery();
-      if (generation === null) return;
+      const recovery = logicalLoadOwner.beginRecovery();
+      if (recovery === null) return;
       currentDiagnostic(true);
       try {
         const artifact = await recoverCompatibleSvgArtifact(diagnosticSource, {
           signal: svgArtifactConsumer.signal
         });
-        if (!isActiveLoad() || logicalLoadOwner.settled || generation !== logicalLoadOwner.requestGeneration) {
+        if (!isActiveLoad() || recovery !== logicalLoadOwner.recovery) {
           return;
         }
-        logicalLoadOwner.finishRecovery(generation);
+        logicalLoadOwner.invalidateRecovery();
         if (!artifact) {
           settleFailure(true, 'native-error');
           return;
         }
         updateImage({ artifact, svgView: undefined, svgPoster: undefined });
-        loadMetricsRef.current = {
-          ...loadMetricsRef.current,
+        logicalLoadOwner.metrics = {
+          ...logicalLoadOwner.metrics,
           loadedAt: Date.now(),
           sourceHeight: artifact.dimensions.height,
           sourceWidth: artifact.dimensions.width
         };
         publishResolution(artifact.dimensions);
       } catch {
-        if (generation === logicalLoadOwner.requestGeneration) {
+        if (recovery === logicalLoadOwner.recovery) {
           settleFailure(true, 'fallback-error');
         }
       }
@@ -1764,7 +1635,6 @@ function PreviewPage({
     [
       currentDiagnostic,
       isActiveLoad,
-      loadMetricsRef,
       originalSource,
       logicalLoadOwner,
       publishResolution,
@@ -1775,16 +1645,12 @@ function PreviewPage({
   );
 
   useLayoutEffect(() => {
-    if (svgArtifactConsumer.signal.aborted) {
-      const owner = new PreviewLoadOwner(requestIdentity, retryVersion, loadMetricsRef.current.startedAt);
+    if (logicalLoadOwner.retired) {
+      const owner = new PreviewLoadOwner(requestIdentity, logicalLoadOwner.runtimeGeneration, retryVersion);
       setImage((current) => (current.owner === logicalLoadOwner ? { ...current, owner } : current));
-      return;
     }
-    return () => {
-      logicalLoadOwner.dispose();
-      finishActiveDiagnostic('stale', false, 'stale', previewImageMetricFields(loadMetricsRef.current));
-    };
-  }, [finishActiveDiagnostic, loadMetricsRef, logicalLoadOwner, requestIdentity, retryVersion, svgArtifactConsumer]);
+    return () => logicalLoadOwner.dispose();
+  }, [logicalLoadOwner, requestIdentity, retryVersion]);
 
   useEffect(() => {
     if (activeArtifact) publishResolution(activeArtifact.dimensions);
@@ -1793,39 +1659,17 @@ function PreviewPage({
   useEffect(() => {
     if (!active) {
       logicalLoadOwner.invalidateRecovery();
-      finishActiveDiagnostic('stale', false, 'stale', previewImageMetricFields(loadMetricsRef.current));
+      logicalLoadOwner.finish('stale');
       return;
     }
-    if (!logicalLoadOwner.settled) {
-      startLoadDiagnostics();
-      if (logicalLoadOwner.nativeFailed && !knownArtifact) void recoverSvgArtifact();
-    }
-  }, [
-    active,
-    finishActiveDiagnostic,
-    knownArtifact,
-    loadMetricsRef,
-    logicalLoadOwner,
-    recoverSvgArtifact,
-    startLoadDiagnostics
-  ]);
+    currentDiagnostic(!!knownArtifact);
+    if (logicalLoadOwner.nativeFailed && !knownArtifact) void recoverSvgArtifact();
+  }, [active, logicalLoadOwner, knownArtifact, currentDiagnostic, recoverSvgArtifact]);
 
-  // In the background Chromium is unmounted. It cannot deliver the first frame until resume.
-  const waitingForDisplay = active && (foreground || !activeAnimatedArtifact) && status === 'loading';
   useEffect(() => {
-    if (!waitingForDisplay || logicalLoadOwner.settled) {
-      return undefined;
-    }
-    progressDeadline.current = Date.now() + IMAGE_LOAD_TIMEOUT_MS;
-    const checkProgress = () => {
-      if (!activeRef.current) return;
-      const remaining = progressDeadline.current - Date.now();
-      if (remaining > 0) timeout = setTimeout(checkProgress, remaining);
-      else settleFailure(false, 'timeout');
-    };
-    let timeout = setTimeout(checkProgress, IMAGE_LOAD_TIMEOUT_MS);
-    return () => clearTimeout(timeout);
-  }, [waitingForDisplay, retryVersion, settleFailure, logicalLoadOwner]);
+    if (active && foreground && status === 'loading')
+      return logicalLoadOwner.watch(() => settleFailure(false, 'timeout'));
+  }, [active, foreground, status, logicalLoadOwner, settleFailure]);
 
   useEffect(() => {
     if (!active) {
@@ -1865,19 +1709,15 @@ function PreviewPage({
   }, [height, item.displaySize, knownArtifact?.dimensions, resolution, width]);
 
   const retry = useCallback(() => {
-    if (!isActiveLoad()) {
-      return;
-    }
-
-    finishActiveDiagnostic('stale', false, 'stale', previewImageMetricFields(loadMetricsRef.current));
+    if (!isActiveLoad()) return;
     logicalLoadOwner.dispose();
-    const owner = new PreviewLoadOwner(requestIdentity, retryVersion + 1, Date.now());
+    const owner = new PreviewLoadOwner(requestIdentity, runtimeGeneration, retryVersion + 1);
     setImage((current) =>
       current.owner === logicalLoadOwner
-        ? { owner, artifact: current.artifact, resolution: current.resolution }
+        ? { owner, resolution: current.resolution, artifact: current.artifact }
         : current
     );
-  }, [finishActiveDiagnostic, isActiveLoad, loadMetricsRef, logicalLoadOwner, requestIdentity, retryVersion]);
+  }, [logicalLoadOwner, isActiveLoad, requestIdentity, retryVersion, runtimeGeneration]);
 
   useEffect(() => {
     if (!active) {
@@ -1903,25 +1743,11 @@ function PreviewPage({
     setRegionSuspended(false);
     syncPreviewRegion(maxScale);
   }, [active, index, maxScale, onZoomClamped, syncPreviewRegion]);
-  const handledRuntimeGenerationRef = useRef({ generation: runtimeGeneration, requestIdentity });
   useEffect(() => {
-    if (handledRuntimeGenerationRef.current.requestIdentity !== requestIdentity) {
-      handledRuntimeGenerationRef.current = { generation: runtimeGeneration, requestIdentity };
-      return;
-    }
-    if (runtimeGeneration <= handledRuntimeGenerationRef.current.generation) {
-      return;
-    }
-    if (status === 'loaded') {
-      handledRuntimeGenerationRef.current.generation = runtimeGeneration;
-      return;
-    }
-    if (!active) {
-      return;
-    }
-    handledRuntimeGenerationRef.current.generation = runtimeGeneration;
-    retry();
-  }, [active, requestIdentity, retry, runtimeGeneration, status]);
+    if (runtimeGeneration <= logicalLoadOwner.runtimeGeneration) return;
+    if (status === 'loaded') logicalLoadOwner.runtimeGeneration = runtimeGeneration;
+    else if (active) retry();
+  }, [active, logicalLoadOwner, retry, runtimeGeneration, status]);
 
   function isCurrentPoster() {
     return (
@@ -2031,8 +1857,8 @@ function PreviewPage({
                     height: source.height,
                     svg: source.mediaType === 'image/svg+xml' ? true : undefined
                   };
-                  loadMetricsRef.current = {
-                    ...loadMetricsRef.current,
+                  logicalLoadOwner.metrics = {
+                    ...logicalLoadOwner.metrics,
                     cacheType: event.cacheType,
                     loadedAt: Date.now(),
                     sourceHeight: source.height,
@@ -2042,25 +1868,9 @@ function PreviewPage({
                 }
               }}
               onLoadStart={() => {
-                if (isCurrentLoad() && !logicalLoadOwner.settled) startLoadDiagnostics();
+                if (isCurrentLoad() && !logicalLoadOwner.settled) currentDiagnostic();
               }}
-              onProgress={(event) => {
-                if (!isCurrentLoad() || logicalLoadOwner.settled) return;
-                const loadedBytes = Number(event.loaded);
-                const totalBytes = Number(event.total);
-                const previousMaximum = loadMetricsRef.current.maxLoadedBytes ?? 0;
-                const advanced = Number.isFinite(loadedBytes) && loadedBytes > previousMaximum;
-                loadMetricsRef.current = {
-                  ...loadMetricsRef.current,
-                  maxLoadedBytes: advanced ? loadedBytes : previousMaximum,
-                  ...(loadMetricsRef.current.firstProgressAt === undefined ? { firstProgressAt: Date.now() } : {}),
-                  ...(Number.isFinite(loadedBytes) && loadedBytes >= 0 ? { loadedBytes } : {}),
-                  ...(Number.isFinite(totalBytes) && totalBytes >= 0 ? { totalBytes } : {})
-                };
-                if (advanced) {
-                  progressDeadline.current = Date.now() + IMAGE_LOAD_TIMEOUT_MS;
-                }
-              }}
+              onProgress={({ loaded, total }) => logicalLoadOwner.progress(loaded, total)}
             />
           ) : null}
           {active && status === 'loaded' && !knownArtifact && regionEligible && cachedOriginalPath ? (
@@ -2122,45 +1932,6 @@ function PreviewPage({
       ) : null}
     </View>
   );
-}
-
-function createPreviewRingState(preview: ImagePreviewList, activeIndex: number): PreviewRingState {
-  const { items } = preview;
-  const clampedActiveIndex = clampIndex(activeIndex, items.length);
-  if (items.length === 0) {
-    return { selectedIndex: clampedActiveIndex, centerIndex: clampedActiveIndex, centerSlot: 0, slots: [] };
-  }
-  const activeSlot =
-    items.length <= 2
-      ? clampedActiveIndex
-      : clampedActiveIndex === 0
-        ? 0
-        : clampedActiveIndex === items.length - 1
-          ? 2
-          : 1;
-  const slots: PreviewRingSlot[] = Array.from({ length: Math.min(3, items.length) }, (_, slot) => ({
-    page: null,
-    role: 0,
-    slot
-  }));
-  const assignedRoles = new Set<PreviewRingRole>();
-  for (let role = -1 as PreviewRingRole; role <= 1; role += 1) {
-    const index = clampedActiveIndex + role;
-    const item = imagePreviewItemAt(preview, index);
-    if (item) {
-      const slot = activeSlot + role;
-      slots[slot] = { page: { index, item }, role, slot };
-      assignedRoles.add(role);
-    }
-  }
-  const unassignedRole = ([-1, 1] as const).find((role) => !assignedRoles.has(role));
-  if (unassignedRole !== undefined) {
-    const emptySlot = slots.find(({ page }) => page === null);
-    if (emptySlot) {
-      emptySlot.role = unassignedRole;
-    }
-  }
-  return { selectedIndex: clampedActiveIndex, centerIndex: clampedActiveIndex, centerSlot: activeSlot, slots };
 }
 
 function previewOriginal(item: ImagePreviewItem, mediaContext: ForumMediaRequestContext, nodeSeekUserAgent?: string) {

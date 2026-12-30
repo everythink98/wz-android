@@ -7,32 +7,27 @@ import {
 import type { NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
 
 export const UNKNOWN_STARDUST_PAYMENT = '付款结果未知，请打开「付款记录」核对，切勿直接重复付款。';
-
 export type PaymentOutcome = 'submitted' | 'canceled' | 'failed' | 'unknown';
-type PaymentReview = { oneTime: boolean };
 type Payment =
-  | { phase: 'paying'; closed: boolean }
-  | { phase: 'unknown'; closed: boolean; review: PaymentReview }
-  | { phase: 'closed'; closed: true };
-type StatusRead = 'initial' | 'refresh' | 'after-payment';
-type PaymentRecords = {
-  status: NodeSeekStardustStatus | null;
-  pending?: { kind: StatusRead; operation: AbortController; result: Promise<NodeSeekStardustStatus | null> };
-};
-type CardSubscriber = {
+  | { phase: 'paying'; oneTime: boolean; closed: boolean }
+  | { phase: 'unknown'; review: symbol; oneTime: boolean; closed: boolean }
+  | { phase: 'closed'; oneTime: true; closed: true };
+type Card = {
   current: () => boolean;
   notify: () => void;
   read: (signal: AbortSignal) => Promise<NodeSeekStardustStatus>;
 };
-type OpenCards = {
+type Snapshot = { status: NodeSeekStardustStatus | null; pending?: AbortController };
+type Records = {
   paymentKey: string;
-  listeners: Set<CardSubscriber>;
-  records: PaymentRecords;
-  page?: AbortController;
-  evidence?: 'one-time' | 'payment';
+  cards: Set<Card>;
+  snapshot: Snapshot;
+  oneTime: boolean;
+  received: boolean;
+  refresh?: AbortController;
 };
-const emptyRecords: PaymentRecords = { status: null };
-const closedPayment: Payment = { phase: 'closed', closed: true };
+const idle: Snapshot = { status: null };
+const closed: Payment = { phase: 'closed', oneTime: true, closed: true };
 
 export function stardustTransfer(
   payer: string | undefined,
@@ -40,136 +35,132 @@ export function stardustTransfer(
   { receiverMemberId, refId, oneTime }: NodeSeekStardustReceive
 ) {
   const paymentKey = JSON.stringify([payer, receiverMemberId.replace(/^0+(?=\d)/, ''), refId]);
-  return { paymentKey, recordsKey: scope && JSON.stringify([scope, paymentKey]), payer, oneTime };
+  return { paymentKey, payer, oneTime, recordsKey: scope && JSON.stringify([scope, paymentKey]) };
 }
 
+// 付款结果随进程保留。查到的记录只属于仍在查看它们的登录会话。
 export function createStardustPayments() {
-  // Guards follow the transfer across visits. Records live only while this session has a card open.
-  const receipts = new Map<string, Payment>();
+  const payments = new Map<string, Payment>();
   const listeners = new Map<string, Set<() => void>>();
-  const openCards = new Map<string, OpenCards>();
-  const publish = (key: string, payment?: Payment) => {
-    if (payment) receipts.set(key, payment);
-    else receipts.delete(key);
-    listeners.get(key)?.forEach((listener) => listener());
-  };
-  // A marker and a receipt may arrive in either order, including from different copies of the card.
-  const observe = (group: OpenCards, evidence: 'one-time' | 'payment') => {
-    if (!group.evidence) group.evidence = evidence;
-    if (group.evidence === evidence) return;
-    const payment = receipts.get(group.paymentKey);
-    if (!payment?.closed) publish(group.paymentKey, payment ? { ...payment, closed: true } : closedPayment);
-  };
-  const updateRecords = (group: OpenCards, records: PaymentRecords) => {
-    group.records = records;
-    if (records.status?.paymentCount || records.status?.paid) observe(group, 'payment');
-    group.listeners.forEach((listener) => {
-      if (listener.current()) listener.notify();
-    });
-  };
-  const replaceFirstPage = (group: OpenCards, status: NodeSeekStardustStatus) => {
-    group.page?.abort();
-    group.page = undefined;
-    updateRecords(group, { status: reconcileNodeSeekStardustStatus(group.records.status, status) });
-  };
-  const loadStatus = async (key: string | null, kind: StatusRead, oneTime = false) => {
-    const group = key && openCards.get(key);
-    if (!group) return;
-    if (oneTime) observe(group, 'one-time');
-    const { pending, status } = group.records;
-    if (kind === 'initial' && status) return;
-    if (kind !== 'after-payment' && pending) return;
-    let owner: CardSubscriber | undefined;
-    for (const card of group.listeners) if (card.current()) owner = card;
-    if (!owner) return;
-    pending?.operation.abort();
-    group.page?.abort();
-    group.page = undefined;
+  const views = new Map<string, Records>();
+  const recordsFor = (key: string | null) => (key ? views.get(key) : undefined);
+  function update(key: string, value?: Payment) {
+    if (value) payments.set(key, value);
+    else payments.delete(key);
+    listeners.get(key)?.forEach((notify) => notify());
+  }
+  function publish(view: Records, snapshot: Snapshot) {
+    view.snapshot = snapshot;
+    for (const card of view.cards) if (card.current()) card.notify();
+  }
+  // 卡片只持有本次读取。付款或核对期间获知的一次性限制随该笔付款保留。
+  function observe(view: Records, evidence: { oneTime?: boolean; received?: boolean }) {
+    const payment = payments.get(view.paymentKey);
+    view.received ||= !!evidence.received;
+    view.oneTime ||= !!evidence.oneTime || !!payment?.oneTime;
+    if (!view.oneTime || payment?.closed) return;
+    if (payment) {
+      if (!payment.oneTime || view.received)
+        update(view.paymentKey, { ...payment, oneTime: true, closed: view.received });
+    } else if (view.received) update(view.paymentKey, closed);
+  }
+  function accept(view: Records, next: NodeSeekStardustStatus, pending?: AbortController) {
+    const status = reconcileNodeSeekStardustStatus(view.snapshot.status, next);
+    if (status.paymentCount || status.paid || status.closed) observe(view, { received: true });
+    publish(view, { status, pending });
+  }
+  async function loadStatus(key: string | null, kind: 'initial' | 'refresh' | 'after-payment', oneTime = false) {
+    const view = recordsFor(key);
+    if (!view) return;
+    observe(view, { oneTime });
+    const { status, pending } = view.snapshot;
+    if (kind === 'initial' && (status || pending)) return;
+    const card = Array.from(view.cards).find((c) => c.current());
+    if (!card) return;
     const operation = new AbortController();
-    const result = owner.read(operation.signal).catch(() => null);
-    updateRecords(group, { status, pending: { kind, operation, result } });
-    const next = await result;
-    if (operation.signal.aborted) return;
-    if (next) replaceFirstPage(group, next);
-    else updateRecords(group, { status: group.records.status });
-  };
-  const refreshAfterPayment = async (key: string, origin: OpenCards | undefined) => {
-    const group = openCards.get(key);
-    if (!group) return;
-    // Keep the later visit's first page as a fallback. A prior payment cannot confirm this transfer.
-    const pending = group.records.pending;
-    if (group !== origin && pending) {
-      await pending.result;
-      if (pending.operation.signal.aborted || openCards.get(key) !== group || group.records.pending) return;
+    view.refresh?.abort();
+    view.refresh = undefined;
+    publish(view, { status, pending: operation });
+    operation.signal.addEventListener('abort', () => pending?.abort(), { once: true });
+    try {
+      const next = await card.read(operation.signal);
+      if (operation.signal.aborted || !Array.from(view.cards).some((c) => c.current())) return;
+      // 付款前的在途结果可补空白，但不能覆盖更新的记录。
+      if (view.snapshot.pending === operation) {
+        pending?.abort();
+        accept(view, next);
+      } else if (!view.snapshot.status) accept(view, next, view.snapshot.pending);
+    } catch {
+      // 读取失败保留已确认的记录和付款占用。
+    } finally {
+      if (view.snapshot.pending === operation) publish(view, { status: view.snapshot.status });
     }
-    await loadStatus(key, 'after-payment');
-  };
+  }
   return {
-    subscribe(key: string, listener: () => void) {
-      const group = listeners.get(key) ?? new Set<() => void>();
-      listeners.set(key, group);
-      group.add(listener);
+    snapshot: (key: string) => payments.get(key),
+    subscribe(key: string, notify: () => void) {
+      const callbacks = listeners.get(key) ?? new Set<() => void>();
+      callbacks.add(notify);
+      listeners.set(key, callbacks);
       return () => {
-        group.delete(listener);
-        if (!group.size && listeners.get(key) === group) listeners.delete(key);
+        callbacks.delete(notify);
+        if (!callbacks.size) listeners.delete(key);
       };
     },
-    snapshot: (key: string) => receipts.get(key),
-    subscribeRecords(key: string | null, paymentKey: string, listener: CardSubscriber) {
+    records: (key: string | null) => recordsFor(key)?.snapshot ?? idle,
+    subscribeRecords(key: string | null, paymentKey: string, card: Card) {
       if (!key) return () => {};
-      const group: OpenCards = openCards.get(key) ?? { paymentKey, listeners: new Set(), records: emptyRecords };
-      openCards.set(key, group);
-      group.listeners.add(listener);
+      const view = views.get(key) ?? {
+        paymentKey,
+        cards: new Set<Card>(),
+        snapshot: idle,
+        oneTime: false,
+        received: false
+      };
+      views.set(key, view);
+      view.cards.add(card);
       return () => {
-        group.listeners.delete(listener);
-        if (group.listeners.size || openCards.get(key) !== group) return;
-        openCards.delete(key);
-        group.records.pending?.operation.abort();
-        group.page?.abort();
+        view.cards.delete(card);
+        if (!view.cards.size) {
+          views.delete(key);
+          view.snapshot.pending?.abort();
+          view.refresh?.abort();
+        }
       };
     },
-    records: (key: string | null) => (key && openCards.get(key)?.records) || emptyRecords,
     loadStatus,
-    beginPage(key: string, operation: AbortController, beforeId?: number) {
-      const group = openCards.get(key);
-      if (!group) return;
-      const { pending, status } = group.records;
-      // Only a fresh first page can supersede an initial read. A cursor belongs to the old first page.
-      if (beforeId === undefined && pending?.kind === 'initial') {
-        pending.operation.abort();
-        updateRecords(group, { status });
-      }
-      group.page?.abort();
-      group.page = operation;
+    refreshRecords(key: string, operation: AbortController) {
+      const view = views.get(key);
+      if (!view) return operation.abort();
+      view.snapshot.pending?.abort();
+      view.refresh?.abort();
+      view.refresh = operation;
     },
     observePayment(key: string | null) {
-      const group = key && openCards.get(key);
-      if (group) observe(group, 'payment');
+      const view = recordsFor(key);
+      if (view) observe(view, { received: true });
     },
     acceptPages(
       { paymentKey, recordsKey, payer, oneTime }: ReturnType<typeof stardustTransfer>,
       pages: readonly NodeSeekStardustPaymentPage[],
-      review?: PaymentReview
+      review?: symbol
     ) {
-      const group = recordsKey && openCards.get(recordsKey);
-      if (!group || group.paymentKey !== paymentKey) return;
-      const status = nodeSeekStardustStatus({ pages, currentMemberId: payer, oneTime: review?.oneTime ?? oneTime });
-      if (!review) {
-        group.page = undefined;
-        // Keep a successful continuation visible if the newer first page fails. Its read retains ownership.
-        updateRecords(group, {
-          ...group.records,
-          status: reconcileNodeSeekStardustStatus(group.records.status, status)
-        });
+      const view = recordsFor(recordsKey);
+      if (!view || view.paymentKey !== paymentKey || !pages.length) return;
+      const payment = payments.get(paymentKey);
+      if (
+        review &&
+        (payment?.phase !== 'unknown' || payment.review !== review || pages.at(-1)?.continuation.kind !== 'end')
+      )
         return;
-      }
-      const payment = receipts.get(paymentKey);
-      if (payment?.phase !== 'unknown' || payment.review !== review || pages.at(-1)?.continuation.kind !== 'end')
-        return;
-      group.records.pending?.operation.abort();
-      replaceFirstPage(group, status);
-      const closed = receipts.get(paymentKey)?.closed || (review.oneTime && status.closed);
-      publish(paymentKey, closed ? closedPayment : undefined);
+      observe(view, { oneTime });
+      if (review) view.snapshot.pending?.abort();
+      accept(
+        view,
+        nodeSeekStardustStatus({ pages, currentMemberId: payer, oneTime: view.oneTime }),
+        review ? undefined : view.snapshot.pending
+      );
+      if (review) update(paymentKey, payments.get(paymentKey)?.closed ? closed : undefined);
     },
     paymentCommand(
       payer: string | undefined,
@@ -177,23 +168,19 @@ export function createStardustPayments() {
       send: (receive: NodeSeekStardustReceive) => Promise<PaymentOutcome>
     ) {
       return async (input: NodeSeekStardustReceive): Promise<PaymentOutcome> => {
-        const receive = { ...input };
-        const { paymentKey: key, recordsKey, oneTime } = stardustTransfer(payer, scope, receive);
-        if (!scope || receipts.has(key)) return 'canceled';
-        const origin = recordsKey ? openCards.get(recordsKey) : undefined;
-        const singleUse = oneTime || origin?.evidence === 'one-time';
-        publish(key, { phase: 'paying', closed: false });
-        let outcome: PaymentOutcome | undefined;
+        const { paymentKey: key, recordsKey, oneTime } = stardustTransfer(payer, scope, input);
+        if (payments.has(key)) return 'canceled';
+        const single = oneTime || Array.from(views.values()).some((view) => view.paymentKey === key && view.oneTime);
+        update(key, { phase: 'paying', oneTime: single, closed: false });
+        let result: PaymentOutcome = 'failed';
         try {
-          outcome = await send(receive);
-          return outcome;
+          return (result = await send(input));
         } finally {
-          const group = recordsKey && openCards.get(recordsKey);
-          if (group && outcome === 'submitted') observe(group, 'payment');
-          const closed = Boolean(receipts.get(key)?.closed) || (outcome === 'submitted' && singleUse);
-          if (outcome === 'unknown') publish(key, { phase: 'unknown', closed, review: { oneTime: singleUse } });
-          else publish(key, closed ? closedPayment : undefined);
-          if (recordsKey && outcome && outcome !== 'canceled') void refreshAfterPayment(recordsKey, origin);
+          const paid = result === 'submitted';
+          const attempt = payments.get(key)!;
+          if (result === 'unknown') update(key, { ...attempt, phase: 'unknown', review: Symbol() });
+          else update(key, attempt.closed || (paid && attempt.oneTime) ? closed : undefined);
+          if (paid || result === 'unknown') void loadStatus(recordsKey, 'after-payment', attempt.oneTime);
         }
       };
     }

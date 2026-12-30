@@ -8,20 +8,16 @@ describe('Cookie header diagnostics', () => {
     );
 
     expect(names).toEqual(['cf_clearance', 'session']);
-    expect(JSON.stringify(names)).not.toContain('private');
   });
 
-  it('keeps Cookie diagnostics name-only and does not infer identity', () => {
-    expect(summarizeCookieHeader('unrecognized=value; session=private; cf_clearance=private')).toEqual({
-      count: 3,
-      names: ['cf_clearance', 'session', 'unrecognized']
-    });
-  });
-
-  it('records Cookie names without treating sidyaohuo as identity proof', () => {
-    expect(summarizeCookieHeader('sidyaohuo=private; ASP.NET_SessionId=private-session; other=value')).toEqual({
-      count: 3,
-      names: ['ASP.NET_SessionId', 'other', 'sidyaohuo']
+  it('reports only names, including forum session cookies, without inferring identity', () => {
+    expect(
+      summarizeCookieHeader(
+        'sidyaohuo=private; ASP.NET_SessionId=private-session; session=private; cf_clearance=private; unrecognized=value'
+      )
+    ).toStrictEqual({
+      count: 5,
+      names: ['ASP.NET_SessionId', 'cf_clearance', 'session', 'sidyaohuo', 'unrecognized']
     });
   });
 });

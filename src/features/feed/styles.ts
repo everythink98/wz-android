@@ -79,7 +79,6 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     linuxDoFilterButtonText: { flexShrink: 1, ...ui.weightedText('500', theme.accent, 12, 17) },
     linuxDoFilterMenu: {
       ...floatingMenu(theme, 3),
-      top: (NativeStatusBar.currentHeight ?? 0) + 96,
       right: 16,
       minWidth: 132
     },

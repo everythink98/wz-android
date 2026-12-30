@@ -61,15 +61,19 @@ class DiagnosticProcessExitTest {
     return JSONObject(handoff().previousExit().fields)
   }
 
+  private fun snapshot(): Map<String, Any> {
+    val result = CompletableFuture<Map<String, Any>>()
+    DiagnosticJournal.snapshot { result.complete(it) }
+    return result.get(10, TimeUnit.SECONDS)
+  }
+
   private fun installAndReadExit(afterInstall: () -> Unit = {}): JSONObject {
     file.writeText(marker.toString())
     val handler = Thread.getDefaultUncaughtExceptionHandler()
     try {
       DiagnosticJournal.install(app, "d".repeat(32), "1.0", 1)
       afterInstall()
-      val snapshot = CompletableFuture<Map<String, Any>>()
-      DiagnosticJournal.snapshot { snapshot.complete(it) }
-      val lines = snapshot.get(10, TimeUnit.SECONDS).getValue("nativeLines") as String
+      val lines = snapshot().getValue("nativeLines") as String
       return lines.lineSequence().filter(String::isNotBlank).map(::JSONObject)
         .single { it.optString("operation") == "previous-exit" }
     } finally {
@@ -128,15 +132,31 @@ class DiagnosticProcessExitTest {
     val failure = IllegalStateException("synthetic")
     val delivered = mutableListOf<Throwable>()
     exit(900, prior)
-    assertTrue(File(directory, "crash.jsonl").mkdirs())
+    val crash = File(directory, "crash.jsonl")
+    assertTrue(crash.mkdirs())
+    fun failures() = (snapshot().getValue("health") as Map<*, *>)["crashWriteFailureCount"] as Long
     try {
       Thread.setDefaultUncaughtExceptionHandler { _, error -> delivered.add(error) }
       val event = installAndReadExit {
-        Thread.getDefaultUncaughtExceptionHandler()!!.uncaughtException(Thread.currentThread(), failure)
+        val handler = checkNotNull(Thread.getDefaultUncaughtExceptionHandler())
+        val before = failures()
+        handler.uncaughtException(Thread.currentThread(), failure)
+        assertEquals(before + 1, failures())
+        assertSame(failure, delivered.single())
+        assertFalse(File(directory, "crash.jsonl.pending").exists())
+
+        assertTrue(crash.delete())
+        val next = IllegalArgumentException("second")
+        handler.uncaughtException(Thread.currentThread(), next)
+        assertEquals(listOf(failure, next), delivered)
+        assertEquals(before + 1, failures())
+        val saved = JSONObject(crash.readText())
+        assertEquals("native-crash", saved.getString("operation"))
+        assertEquals(DiagnosticJournal.context()["processSessionId"], saved.getString("processSessionId"))
+        assertTrue(saved.getString("stack").contains(next.javaClass.name))
       }
       assertEquals(prior, event.getString("previousProcessSessionId"))
       assertEquals("native-crash", event.getString("exitReason"))
-      assertSame(failure, delivered.single())
       assertFalse(File(directory, "crash.jsonl.pending").exists())
     } finally {
       Thread.setDefaultUncaughtExceptionHandler(original)

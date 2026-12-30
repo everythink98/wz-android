@@ -2,12 +2,7 @@ import type { WritableSessionTicket } from '@/domain/session/writableSessionGate
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
-import {
-  type Fetcher,
-  rejectUnauthorizedResponse,
-  withFetchGuard,
-  withRequestBeforeSend
-} from '@/platform/network/request';
+import { type Fetcher, withFetchGuard, withRequestBeforeSend } from '@/platform/network/request';
 import {
   fetchLinuxDoTemplates,
   resolveLinuxDoUpload as fetchLinuxDoUploadUrl,
@@ -34,9 +29,9 @@ export function useTopicEditorTools(
   }: Pick<TopicActionsRuntime, 'linuxDoUserAgent' | 'openLogin' | 'ensureWritableSession' | 'fetcher'> &
     Pick<TopicWriteControls, 'assertWritableTicket' | 'reject401Fetcher' | 'ownsActionVisit' | 'reportAccountError'> &
     Pick<TopicActionScope, 'actionTopic'>,
-  editor: Pick<Parameters<typeof linuxDoComposerServices>[0], 'queryClient' | 'getSignal' | 'pollQuery' | 'onError'>
+  editor: Pick<Parameters<typeof linuxDoComposerServices>[0], 'getSignal' | 'loadPollCapabilities' | 'onError'>
 ) {
-  const actionSource = actionTopic?.source;
+  const actionSource = actionTopic.source;
   const onLoadYaohuoEmoji = useCallback(
     (category: string, signal?: AbortSignal) => loadYaohuoEmoji(category, fetcher, signal),
     [fetcher]
@@ -45,12 +40,10 @@ export function useTopicEditorTools(
   const onLoadYaohuoMentions = useCallback(
     async (query: string, signal?: AbortSignal) => {
       const ticket = await ensureWritableSession('yaohuo');
-      const mentionFetcher =
-        actionSource === 'yaohuo' ? reject401Fetcher : rejectUnauthorizedResponse('yaohuo', fetcher);
       try {
         const result = await loadYaohuoMentions(
           query,
-          withRequestBeforeSend(mentionFetcher, () => assertWritableTicket(ticket)),
+          withRequestBeforeSend(reject401Fetcher, () => assertWritableTicket(ticket)),
           signal
         );
         assertWritableTicket(ticket);
@@ -60,7 +53,7 @@ export function useTopicEditorTools(
         throw error;
       }
     },
-    [actionSource, assertWritableTicket, reject401Fetcher, ensureWritableSession, fetcher, reportAccountError]
+    [assertWritableTicket, reject401Fetcher, ensureWritableSession, reportAccountError]
   );
 
   const runDiscourseEditorRequest = useCallback(
@@ -72,7 +65,7 @@ export function useTopicEditorTools(
       const image = operation === 'image-load';
       const write = operation === 'use-template';
       if (image && actionSource !== 'linuxdo') throw new Error('当前入口不支持图片地址解析');
-      const trace = beginDiagnosticTrace('reply', operation, actionSource ? { source: actionSource } : {});
+      const trace = beginDiagnosticTrace('reply', operation, { source: actionSource });
       if (actionSource !== 'linuxdo') {
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         throw new Error('当前入口不支持 LinuxDo 模板');

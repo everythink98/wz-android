@@ -9,6 +9,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
@@ -96,11 +97,14 @@ class ImageDownloadTest {
     assertThrows(IOException::class.java) { early.start() }
   }
 
-  private fun withDownload(path: String, response: MockResponse, test: MockWebServer.(Call, File) -> Unit) {
+  private fun withDownload(
+    path: String, response: MockResponse, listener: EventListener = EventListener.NONE,
+    test: MockWebServer.(Call, File) -> Unit
+  ) {
     val directory = temporary.newFolder()
     MockWebServer().use { server ->
       server.enqueue(response)
-      val client = OkHttpClient()
+      val client = OkHttpClient.Builder().eventListener(listener).build()
       try {
         val call = client.newCall(Request.Builder().url(server.url(path)).build())
         server.test(call, directory)
@@ -130,6 +134,15 @@ class ImageDownloadTest {
       assertArrayEquals(bytes, result.file.readBytes())
       assertEquals(listOf(result.file), directory.listFiles()!!.toList())
     }
+  }
+
+  @Test fun rejectsAPartialImageEvenWhenTheHeaderAndSegmentLengthMatch() {
+    val prefix = ByteArray(1024).apply { pngSignature.copyInto(this) }
+    val response = MockResponse().setResponseCode(206)
+      .setHeader("Content-Type", "image/png")
+      .setHeader("Content-Range", "bytes 0-1023/4096")
+      .setBody(Buffer().write(prefix))
+    assertRejectedDownload("/original.png", response)
   }
 
   @Test fun inlineImageRequiresTheSameRecognizedFormatAsItsDeclaredExtension() {
@@ -193,12 +206,24 @@ class ImageDownloadTest {
 
   @Test fun cancellationBetweenChunksClosesResponseAndDeletesPartialFile() {
     val bytes = ByteArray(100000).apply { pngSignature.copyInto(this) }
-    withDownload("/image.png", MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(bytes))) { call, directory ->
-      var chunks = 0
-      assertThrows(IOException::class.java) {
-        streamImageDownload(call, directory) { if (++chunks == 3) throw IOException("canceled") }
+    val response = MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(bytes))
+    var bodyEnds = 0
+    val listener = object : EventListener() {
+      override fun responseBodyEnd(call: Call, byteCount: Long) { bodyEnds++ }
+    }
+    withDownload("/image.png", response, listener) { call, directory ->
+      var partial: File? = null
+      var written = 0L
+      val cancelled = IOException("canceled")
+      val error = assertThrows(IOException::class.java) {
+        streamImageDownload(call, directory, openOutput = { partial = it; it.outputStream() }) {
+          written = partial?.length() ?: 0L
+          if (written > 0) throw cancelled
+        }
       }
-      assertEquals(3, chunks)
+      assertSame(cancelled, error)
+      assertTrue(written in 1L until bytes.size.toLong())
+      assertEquals(1, bodyEnds)
       assertEquals(0, directory.listFiles()!!.size)
     }
   }

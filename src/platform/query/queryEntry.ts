@@ -1,12 +1,5 @@
 import { mapChanged } from '@/domain/forum/mapChanged';
-import {
-  hashKey,
-  replaceEqualDeep,
-  type InfiniteData,
-  type Query,
-  type QueryClient,
-  type QueryKey
-} from '@tanstack/react-query';
+import { isCancelledError, type Query, type QueryClient, type QueryKey } from '@tanstack/react-query';
 
 /** Use the same hash as getQueryState when the caller needs the entry itself. */
 export function getQueryEntry<Data = unknown>(client: QueryClient, queryKey: QueryKey) {
@@ -14,67 +7,107 @@ export function getQueryEntry<Data = unknown>(client: QueryClient, queryKey: Que
   return client.getQueryCache().get<Data>(queryHash);
 }
 
-/** Invalidate one exact key without refetching or scanning the rest of the cache. */
-export function markQueryStale(client: QueryClient, queryKey: QueryKey) {
-  getQueryEntry(client, queryKey)?.invalidate();
+// A confirmed change belongs to the one read it overlaps. The same entry can be
+// retried immediately, so an old read must never finish work for a newer one.
+type Update = (data: unknown) => unknown;
+type Overlap = {
+  request: Promise<unknown>;
+  updates: Map<string, Update>;
+  cancelled?: Pick<Query['state'], 'dataUpdateCount' | 'error' | 'status' | 'isInvalidated'>;
+};
+const overlaps = new WeakMap<Query, Overlap>();
+
+function apply<Data>(read: Overlap, data: Data) {
+  for (const update of read.updates.values()) data = update(data) as Data;
+  return data;
 }
 
-// Only an overlapping fetch can deliver data older than a confirmed write. A replacement
-// fetch, even under the same key, has a different promise and inherits no changes.
-type Projection = (incoming: unknown) => unknown;
-const pendingChanges = new WeakMap<Promise<unknown>, Map<string, Projection>>();
+function overlap(query: Query, request: Promise<unknown>) {
+  const current = overlaps.get(query);
+  if (current?.request === request) return current;
+  const read: Overlap = { request, updates: new Map() };
+  overlaps.set(query, read);
+  void request.then(
+    () => {
+      if (overlaps.get(query) !== read) return;
+      overlaps.delete(query);
+      const { data, fetchStatus } = query.state;
+      if (fetchStatus !== 'idle' || data == null) return;
+      const next = apply(read, data);
+      if (next !== data) query.setState({ data: next });
+    },
+    (reason) => {
+      if (overlaps.get(query) !== read) return;
+      overlaps.delete(query);
+      const saved = read.cancelled;
+      if (
+        !saved ||
+        !isCancelledError(reason) ||
+        !reason.revert ||
+        saved.dataUpdateCount !== query.state.dataUpdateCount
+      )
+        return;
+      query.setState(saved);
+      // An immediate retry can already be using this same revision as its fallback.
+      // It inherits the failed page, never the previous request's edits.
+      if (query.promise && query.promise !== request) overlap(query, query.promise).cancelled = saved;
+    }
+  );
+  return read;
+}
+
+// A manual update keeps corrected rows across cancellation but it is not a
+// successful retry. Preserve only the failure associated with that revision.
+function preserveReadStatus(query: Query, request: Promise<unknown>) {
+  const { dataUpdateCount, error, status, isInvalidated } = query.state;
+  overlap(query, request).cancelled = { dataUpdateCount, error, status, isInvalidated };
+}
+
+export function markQueryStale(client: QueryClient, queryKey: QueryKey) {
+  const query = getQueryEntry(client, queryKey);
+  if (!query) return;
+  query.invalidate();
+  if (query.promise && query.state.fetchStatus !== 'idle') preserveReadStatus(query, query.promise);
+}
 
 export function projectReadResult<Data>(client: QueryClient, key: QueryKey, incoming: Data): Data {
-  if (incoming == null) return incoming;
-  const request = client.getQueryCache().get(hashKey(key))?.promise;
-  const changes = request && pendingChanges.get(request);
-  if (changes) for (const update of changes.values()) incoming = update(incoming) as Data;
-  return incoming;
+  const query = getQueryEntry(client, key);
+  const read = query && overlaps.get(query);
+  return read && read.request === query?.promise ? apply(read, incoming) : incoming;
 }
 
-export function shareReadResult(client: QueryClient, key: QueryKey, share: boolean) {
-  return (previous: unknown, incoming: unknown) => {
-    const result = projectReadResult(client, key, incoming);
-    return share ? replaceEqualDeep(previous, result) : result;
-  };
-}
-
-// A projection changes the data without completing a read or clearing a failed page.
 export function projectQueryData<Data>(
   client: QueryClient,
   key: QueryKey,
   update: (data: Data) => Data,
-  confirmedTarget?: string
+  confirmedTarget?: string,
+  invalidatedRead: 'cancel' | 'finish' = 'cancel'
 ) {
-  const query = getQueryEntry<Data>(client, key);
+  const query = getQueryEntry(client, key);
   if (!query) return;
-  const { data, fetchStatus, fetchMeta } = query.state;
-  let next = data == null ? data : update(data);
-  const request = query.promise;
-  if (confirmedTarget && request && fetchStatus !== 'idle') {
-    if (next !== data && query.state.isInvalidated && !fetchMeta?.fetchMore) {
-      // Keep an explicitly invalidated snapshot stale. Appends can also contain
-      // unrelated rows, so let them complete and project the change at publication.
+  const { data, fetchStatus, fetchMeta, isInvalidated, error, status, dataUpdatedAt } = query.state;
+  const request = fetchStatus === 'idle' ? undefined : query.promise;
+  const next = data == null ? data : update(data as Data);
+  if (confirmedTarget && request) {
+    if (next !== data && isInvalidated && !fetchMeta?.fetchMore && invalidatedRead === 'cancel') {
       void query.cancel({ revert: true });
-      if (query.state.data !== data && query.state.data != null) next = update(query.state.data);
-    } else {
-      let changes = pendingChanges.get(request);
-      if (!changes) {
-        changes = new Map();
-        pendingChanges.set(request, changes);
-      }
-      changes.set(confirmedTarget, (incoming) => update(incoming as Data));
+      const current = query.state.data;
+      if (current != null) query.setState({ data: current === data ? next : update(current as Data) });
+      return;
     }
+    overlap(query, request).updates.set(confirmedTarget, update as Update);
+  } else if (confirmedTarget) {
+    // The response may already be available while its receipts are settling.
+    // A newer confirmation supersedes the pending one for this target only.
+    overlaps.get(query)?.updates.delete(confirmedTarget);
   }
-  const state = query.state;
-  if (state.data == null || next == null || next === state.data) return;
-  if (state.fetchStatus === 'idle') {
-    query.setState({ data: next });
-    return;
+  if (next == null || next === data) return;
+  if (!request) return query.setState({ data: next });
+  client.setQueryData(key, next, { updatedAt: dataUpdatedAt });
+  if (isInvalidated || status === 'error') {
+    query.setState({ isInvalidated, status, error });
+    preserveReadStatus(query, request);
   }
-  // During a fetch, a manual write also updates the snapshot restored on cancellation.
-  client.setQueryData(key, next, { updatedAt: state.dataUpdatedAt });
-  if (state.isInvalidated) markQueryStale(client, key);
 }
 
 // Match additional fields inside a key, never descendant requests such as refreshes.
@@ -91,7 +124,7 @@ export function projectQueryViews<Data>(
 }
 
 export function mapQueryPages<Page>(update: (page: Page) => Page) {
-  return (data: InfiniteData<Page>) => {
+  return (data: { pages: Page[] }) => {
     const pages = mapChanged(data.pages, update);
     return pages === data.pages ? data : { ...data, pages };
   };

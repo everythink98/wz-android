@@ -3,7 +3,7 @@ import packageConfig from '../../../package.json';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 
 export const UPDATE_APK_NAME = 'app-arm64-v8a-release.apk';
-export const UPDATE_MANIFEST_NAME = 'release-manifest.json';
+const UPDATE_MANIFEST_NAME = 'release-manifest.json';
 export const GITHUB_LATEST_RELEASE_URL = 'https://api.github.com/repos/everythink98/wz-android/releases/latest';
 export const CURRENT_APP_VERSION = String(appConfig.expo.version);
 export const CURRENT_ANDROID_PACKAGE = String(appConfig.expo.android.package);
@@ -71,10 +71,7 @@ function versionParts(value: string) {
   return parts.every(Number.isSafeInteger) ? parts : null;
 }
 
-function cleanReleaseVersion(tagName: unknown) {
-  if (typeof tagName !== 'string') {
-    return null;
-  }
+function cleanReleaseVersion(tagName: string) {
   if (!tagName.trim().startsWith('v')) {
     return null;
   }
@@ -99,7 +96,7 @@ function isExpectedReleaseAssetUrl(value: string, tagName: string, assetName: st
   }
 }
 
-export function compareAppVersions(left: string, right: string) {
+function compareAppVersions(left: string, right: string) {
   const leftParts = versionParts(left);
   const rightParts = versionParts(right);
   if (!leftParts || !rightParts) {
@@ -114,8 +111,7 @@ export function compareAppVersions(left: string, right: string) {
   return 0;
 }
 
-function formatDownloadBytes(value: number) {
-  const bytes = Number.isFinite(value) ? Math.max(0, value) : 0;
+function formatDownloadBytes(bytes: number) {
   if (bytes >= 1024 * 1024) {
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   }
@@ -132,7 +128,9 @@ export function formatAppUpdateDownloadProgress(
 ): AppUpdateDownloadProgress {
   const downloaded = Number.isFinite(downloadedBytes) ? Math.max(0, downloadedBytes) : 0;
   const total = Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : null;
-  const percent = total === null ? null : Math.min(100, Math.max(0, Math.round((downloaded / total) * 100)));
+  // Rounding the last few bytes must not announce a completed transfer.
+  const percent =
+    total === null ? null : downloaded >= total ? 100 : Math.min(99, Math.round((downloaded / total) * 100));
   return {
     title: `正在下载 ${version}`,
     downloadedBytes: downloaded,
@@ -194,9 +192,11 @@ function parseReleaseManifest(value: unknown, version: string): ReleaseManifest 
 }
 
 function newerRelease(currentVersion: string, { tag_name: tag }: GitHubRelease) {
-  const version = cleanReleaseVersion(tag);
-  if (!version || typeof tag !== 'string') throw new Error('GitHub Release 版本格式不正确。');
-  return compareAppVersions(version, currentVersion) > 0 ? { version, tag } : null;
+  if (typeof tag === 'string') {
+    const version = cleanReleaseVersion(tag);
+    if (version) return compareAppVersions(version, currentVersion) > 0 ? { version, tag } : null;
+  }
+  throw new Error('GitHub Release 版本格式不正确。');
 }
 
 export function getReleaseManifestUrlFromRelease(currentVersion: string, release: GitHubRelease) {
@@ -233,8 +233,7 @@ function appUpdateInfo(version: string, apkUrl: string, notes: string, manifest:
 function assertDownloadedApkMatchesUpdate(update: AppUpdateInfo, inspection: ApkInspection) {
   const sha256 = cleanSha256(inspection.sha256);
   const signerSha256 = cleanSha256(inspection.signerSha256);
-  const versionCode =
-    typeof inspection.versionCode === 'number' ? inspection.versionCode : Number(inspection.versionCode);
+  const versionCode = Number(inspection.versionCode);
   if (inspection.packageName !== update.packageName) {
     throw new ApkVerificationError('APK 包名不匹配。');
   }

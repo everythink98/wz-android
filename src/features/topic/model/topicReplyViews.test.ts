@@ -3,7 +3,7 @@ import type { Reply } from '@/domain/forum/models';
 import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { queryPlan, plansFor } from '../../../../tests/helpers/readPlans';
 import { createTestReply } from '../../../../tests/helpers/topicFixtures';
-import { commitReplyEdit, replyViewKeys } from './topicReplyViews';
+import { commitReplyEdit, replyQuoteKey } from './topicReplyViews';
 import { replyCursor, type ReplyWindow } from './replyPagination';
 
 const original = {
@@ -20,7 +20,13 @@ const access = plansFor((site, operation) => queryPlan(site, operation, 'authent
   'replies',
   'reply'
 );
-const scope = replyViewKeys(access, '42', false, { order: 'oldest' }, original.floor);
+const detailKey = forumQueryKeys.topic(access.topic, '42');
+const scope = {
+  detailKey,
+  repliesKey: forumQueryKeys.replies(detailKey, 'oldest', access.replies.cacheScope),
+  repliesReadPlanScope: access.replies.cacheScope,
+  quotedReplyKey: replyQuoteKey(access, '42', original.floor)
+};
 
 function confirm(client: ReturnType<typeof createAppQueryClient>, content = 'new') {
   const submitted = { commentId: original.commentId, floor: original.floor, contentMarkdown: content };
@@ -28,34 +34,21 @@ function confirm(client: ReturnType<typeof createAppQueryClient>, content = 'new
   expect(commitReplyEdit(client, scope, { submitted, reply }, () => true)).toBe(true);
 }
 
-function page(reply: Reply): ReplyWindow {
-  return {
-    pages: [{ items: [reply], requestedPage: 3, requestedOffset: null, hasMore: true, nextPage: 4 }],
-    pageParams: [replyCursor(3, null)]
-  };
-}
-
-const cases = (['quote', 'window'] as const).flatMap((view) =>
+it.each(
   ['hit', 'miss'].flatMap((seed) =>
     ['read first', 'receipt first'].flatMap((order) =>
-      ['target', 'other reply', 'other access'].map((relationship) => ({ view, seed, order, relationship }))
+      ['target', 'other reply', 'other access'].map((relationship) => ({ seed, order, relationship }))
     )
   )
-);
-it.each(cases)(
-  'publishes $view with $seed, $order and $relationship (TOPIC-01, WRITE-03)',
-  async ({ view, seed, order, relationship }) => {
+)(
+  'publishes a quote with $seed, $order and $relationship (TOPIC-01, WRITE-02)',
+  async ({ seed, order, relationship }) => {
     const client = createAppQueryClient();
     const incoming = relationship === 'other reply' ? other : original;
     const plan = relationship === 'other access' ? queryPlan('linuxdo', 'reply', 'public:omit', 4) : access.reply;
-    const key =
-      view === 'quote'
-        ? forumQueryKeys.reply(plan, '42', incoming.floor)
-        : forumQueryKeys.replies(scope.detailKey, 'newest', plan.cacheScope, 'other route');
-    const pack = (row: Reply) => (view === 'quote' ? row : page(row));
-    if (seed === 'hit') client.setQueryData(key, pack(incoming));
-    else if (view === 'window') client.setQueryData(key, page({ ...original, commentId: 999 }));
-    const result = Promise.withResolvers<Reply | ReplyWindow>();
+    const key = forumQueryKeys.reply(plan, '42', incoming.floor);
+    if (seed === 'hit') client.setQueryData(key, incoming);
+    const result = Promise.withResolvers<Reply>();
     const abort = vi.fn();
     const read = vi.fn(({ signal }: { signal: AbortSignal }) => {
       signal.addEventListener('abort', abort);
@@ -63,12 +56,12 @@ it.each(cases)(
     });
     const pending = client.fetchQuery({ queryKey: key, queryFn: read, staleTime: 0 });
     if (order === 'receipt first') confirm(client);
-    result.resolve(pack(incoming));
+    result.resolve(incoming);
     await pending;
     if (order === 'read first') confirm(client);
 
     expect(client.getQueryData(key)).toEqual(
-      pack(relationship === 'target' ? { ...original, contentHtml: '<p>new</p>', contentMarkdown: 'new' } : incoming)
+      relationship === 'target' ? { ...original, contentHtml: '<p>new</p>', contentMarkdown: 'new' } : incoming
     );
     expect(read).toHaveBeenCalledTimes(1);
     expect(abort).not.toHaveBeenCalled();
@@ -76,30 +69,16 @@ it.each(cases)(
   }
 );
 
-it('merges only the latest confirmed body before the first observer sees a parsed response', async () => {
+it('clears missing poll data even when the edited text is unchanged', () => {
   const client = createAppQueryClient();
   const key = scope.quotedReplyKey!;
-  const seen: string[] = [];
-  const stop = client.getQueryCache().subscribe(() => {
-    const body = client.getQueryData<Reply>(key)?.contentHtml;
-    if (body) seen.push(body);
-  });
-  const result = Promise.withResolvers<Reply>();
-  const pending = client.fetchQuery({ queryKey: key, queryFn: () => result.promise });
-  result.resolve({ ...original, quotedPosts: [], polls: [] });
-  confirm(client, 'first');
-  confirm(client, 'second');
-  await pending;
-  expect(seen).toEqual(['<p>second</p>']);
-  expect(client.getQueryData<Reply>(key)?.quotedPosts).toBeUndefined();
-  expect(client.getQueryData<Reply>(key)?.polls).toBeUndefined();
-  await client.fetchQuery({ queryKey: key, queryFn: async () => original, staleTime: 0 });
-  expect(client.getQueryData(key)).toEqual(original);
-  stop();
+  client.setQueryData(key, { ...original, polls: [] });
+  confirm(client, 'old');
+  expect(client.getQueryData<Reply>(key)).toMatchObject({ ...original, polls: undefined });
   client.clear();
 });
 
-it.each(['canceled', 'replaced', 'failed'] as const)(
+it.each(['canceled', 'replaced', 'failed', 'completed'] as const)(
   'retires an edit with a %s read even if the next read uses the same key',
   async (end) => {
     const client = createAppQueryClient();
@@ -112,7 +91,8 @@ it.each(['canceled', 'replaced', 'failed'] as const)(
     if (end === 'failed') result.reject(new Error('offline'));
     else result.resolve(original);
     await pending;
-    await client.fetchQuery({ queryKey: key, queryFn: async () => original });
+    if (end === 'completed') expect(client.getQueryData<Reply>(key)?.contentMarkdown).toBe('new');
+    await client.fetchQuery({ queryKey: key, queryFn: async () => original, staleTime: 0 });
     expect(client.getQueryData(key)).toEqual(original);
     client.clear();
   }
@@ -120,17 +100,17 @@ it.each(['canceled', 'replaced', 'failed'] as const)(
 
 it('updates a pending staged page while preserving its cursor and other rows', async () => {
   const client = createAppQueryClient();
-  const key = forumQueryKeys.replyRefresh(scope.repliesKey, 3, null, 30);
+  const position = replyCursor(3, 60, 75);
+  const key = forumQueryKeys.replyRefresh(scope.repliesKey, position, 30);
   const result = Promise.withResolvers<ReplyWindow>();
   const pending = client.fetchQuery({ queryKey: key, queryFn: () => result.promise });
   confirm(client);
-  const data = page(original);
-  data.pages[0].items.push(other);
-  result.resolve(data);
+  result.resolve({
+    pages: [{ position, items: [original, other], currentPage: 3, currentOffset: 60, hasMore: true, nextPage: 4 }]
+  });
   await pending;
   const published = client.getQueryData<ReplyWindow>(key)!;
   expect(published.pages[0].items[0].contentMarkdown).toBe('new');
-  expect(published.pages[0].items[1]).toBe(other);
-  expect(published.pageParams).toBe(data.pageParams);
+  expect(published.pages[0]).toMatchObject({ position, items: [{ likeCount: original.likeCount }, other] });
   client.clear();
 });

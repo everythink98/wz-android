@@ -1,127 +1,114 @@
-import { useCallback } from 'react';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { accountSessionAccess, type SessionSite } from '@/domain/session/siteSessionState';
 import type { Source } from '@/domain/forum/sourceCatalog';
+import type { ForumReadSession } from '@/domain/forum/readPlan';
+import {
+  accountCheck,
+  accountSessionAccess,
+  notificationCandidateCurrent,
+  type SessionSite
+} from '@/domain/session/siteSessionState';
 import {
   allowsForegroundReadDuringHandoff,
-  type createAuthSurfaceRegistry,
-  hasAuthSurfaceBarrierForSource
+  hasAuthSurfaceBarrierForSource,
+  type createAuthSurfaceRegistry
 } from '@/domain/session/authSurfaceCoordinator';
 import type { NotificationSessionAccess } from '@/domain/session/sessionContracts';
-import type { ForumReadSession } from '@/domain/forum/readPlan';
-import { isConfirmedSession, type SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
+import { isConfirmedWritableSnapshot, type SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
+import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import type { ReadAccountSnapshot } from './accountSessionSnapshot';
 import type { useNodeSeekRecoveryIntent } from './useNodeSeekRecoveryIntent';
-import { readAccountSessionSnapshot, getCachedAccountSnapshot } from './accountSessionSnapshot';
 
 export type AccountSessionScope = {
+  readAccountSessionSnapshot: ReadAccountSnapshot;
   getVisibleContentSources: () => readonly Source[];
   enabledSessionSources: readonly SessionSite[];
   isLoggingOut: (source: SessionSite) => boolean;
   registry: ReturnType<typeof createAuthSurfaceRegistry>;
   isSourceIdentityReady: (source: SessionSite) => boolean;
+  isSiteRestoreFailed: (source: SessionSite) => boolean;
+  isSiteReady: (source: SessionSite) => boolean;
   forumSessionEpochsRef: { readonly current: ForumSessionEpochs };
 };
-
-type SessionAccessInputs = {
+type Inputs = {
   scope: AccountSessionScope;
   verificationAppActiveRef: { readonly current: boolean };
   nodeSeekRecoveryResumeScope: ReturnType<typeof useNodeSeekRecoveryIntent>['resumeScope'];
 };
 
-export function useAccountSessionAccess({
-  scope: {
-    getVisibleContentSources,
-    enabledSessionSources,
-    isLoggingOut,
-    registry,
-    isSourceIdentityReady,
-    forumSessionEpochsRef
-  },
-  verificationAppActiveRef,
-  nodeSeekRecoveryResumeScope
-}: SessionAccessInputs) {
-  const readAccount = useCallback(
-    (source: SessionSite) => {
-      const account = readAccountSessionSnapshot(source);
-      return {
-        identity: accountSessionAccess(account),
-        restored: isSourceIdentityReady(source),
-        sessionTransitionPending:
-          isLoggingOut(source) || account.handoffPending === true || hasAuthSurfaceBarrierForSource(registry, source)
-      };
-    },
-    [isLoggingOut, isSourceIdentityReady, registry]
+export function useAccountSessionAccess({ scope, verificationAppActiveRef, nodeSeekRecoveryResumeScope }: Inputs) {
+  function session(source: SessionSite, sourceEnabled: boolean): SessionRuntimeSnapshot {
+    const record = scope.readAccountSessionSnapshot(source);
+    const identityReady = scope.isSourceIdentityReady(source);
+    const { authenticated, identityKey, identityTrust } = accountSessionAccess(record);
+    return {
+      source,
+      sourceEnabled,
+      identityKey,
+      identityTrust: identityReady ? identityTrust : 'unknown',
+      authenticated: identityReady && authenticated,
+      sessionEpoch: scope.forumSessionEpochsRef.current[source],
+      sessionTransitionPending: !!(
+        record.handoffPending ||
+        record.logoutPending ||
+        record.restoreFailed ||
+        scope.isLoggingOut(source) ||
+        hasAuthSurfaceBarrierForSource(scope.registry, source)
+      )
+    };
+  }
+  const sessionForRender = (site: SessionSite) => session(site, scope.enabledSessionSources.includes(site));
+  const readSessionRuntimeSnapshot = useLatestCallback((site: SessionSite) =>
+    session(site, scope.getVisibleContentSources().includes(site))
   );
-  const snapshotFor = useCallback(
-    (source: SessionSite, sourceEnabled: boolean): SessionRuntimeSnapshot => {
-      const { identity, restored, sessionTransitionPending } = readAccount(source);
-      return {
-        source,
-        authenticated: identity.authenticated,
-        sessionTransitionPending: sourceEnabled && sessionTransitionPending,
-        identityKey: identity.identityKey,
-        identityTrust: restored ? identity.identityTrust : 'unknown',
-        sessionEpoch: forumSessionEpochsRef.current[source],
-        sourceEnabled
-      };
-    },
-    [forumSessionEpochsRef, readAccount]
-  );
-  const readSessionRuntimeSnapshot = useCallback(
-    (source: SessionSite) => snapshotFor(source, getVisibleContentSources().includes(source)),
-    [getVisibleContentSources, snapshotFor]
-  );
-  // Events follow the last rendered selection, which may still be a settings preview.
-  const sessionForRender = (source: SessionSite) => snapshotFor(source, enabledSessionSources.includes(source));
-  const canReadDuringHandoff = useCallback(
-    (snapshot: SessionRuntimeSnapshot) =>
-      allowsForegroundReadDuringHandoff(
-        registry,
-        snapshot,
-        verificationAppActiveRef.current,
-        snapshot.source === 'nodeseek' ? nodeSeekRecoveryResumeScope() : undefined
-      ),
-    [nodeSeekRecoveryResumeScope, verificationAppActiveRef, registry]
-  );
-  const readForegroundSessionSnapshot = useCallback(
-    (source: SessionSite): ForumReadSession => {
-      const snapshot = readSessionRuntimeSnapshot(source);
-      return canReadDuringHandoff(snapshot) ? { ...snapshot, foregroundReadDuringHandoff: true } : snapshot;
-    },
-    [canReadDuringHandoff, readSessionRuntimeSnapshot]
-  );
-  const notificationSessionMatches = useCallback(
-    (source: SessionSite, identityKey: string, access: NotificationSessionAccess) => {
-      if (access === 'background-registration') {
-        // Notifications selects the persisted sources. Only check account identity and handoff here.
-        const { identity, restored, sessionTransitionPending } = readAccount(source);
+  const getLinuxDoRecoveryScope = useLatestCallback(() => {
+    const current = readSessionRuntimeSnapshot('linuxdo');
+    const record = scope.readAccountSessionSnapshot('linuxdo');
+    // A handoff may withhold access to an unchanged account while its marker is being saved.
+    return record.handoffPending ? { ...current, identityTrust: record.identityTrust } : current;
+  });
+  const readForegroundSessionSnapshot = useLatestCallback((site: SessionSite): ForumReadSession => {
+    const now = readSessionRuntimeSnapshot(site);
+    if (site === 'yaohuo' && now.identityTrust === 'unknown') {
+      const record = scope.readAccountSessionSnapshot(site);
+      if (scope.isSiteRestoreFailed(site)) return { ...now, identityBlock: 'identity-unavailable' };
+      if (!scope.isSiteReady(site) || record.isVerifying || accountCheck(record).action === 'initial')
+        return { ...now, identityBlock: 'identity-pending' };
+      if (!now.sessionTransitionPending && !now.authenticated && !record.lastError)
+        return { ...now, identityBlock: 'login-required' };
+    }
+    return allowsForegroundReadDuringHandoff(
+      scope.registry,
+      now,
+      verificationAppActiveRef.current,
+      nodeSeekRecoveryResumeScope()
+    )
+      ? { ...now, foregroundReadDuringHandoff: true }
+      : now;
+  });
+  const notificationSessionMatches = useLatestCallback(
+    (site: SessionSite, identityKey: string, purpose: NotificationSessionAccess) => {
+      const now = readForegroundSessionSnapshot(site);
+      if (purpose === 'background-registration')
         return (
-          restored && identity.hasConfirmedAccount && identity.identityKey === identityKey && !sessionTransitionPending
+          scope.isSourceIdentityReady(site) &&
+          !now.sessionTransitionPending &&
+          notificationCandidateCurrent(scope.readAccountSessionSnapshot(site), identityKey)
         );
-      }
-      const snapshot = readSessionRuntimeSnapshot(source);
+      if (!now.sourceEnabled || now.identityKey !== identityKey) return false;
       return (
-        isConfirmedSession(snapshot) &&
-        snapshot.identityKey === identityKey &&
-        (!snapshot.sessionTransitionPending || (access === 'foreground-read' && canReadDuringHandoff(snapshot)))
+        isConfirmedWritableSnapshot(now) ||
+        (purpose === 'foreground-read' &&
+          now.foregroundReadDuringHandoff === true &&
+          now.authenticated &&
+          now.identityTrust === 'confirmed')
       );
-    },
-    [canReadDuringHandoff, readAccount, readSessionRuntimeSnapshot]
+    }
   );
-  const getLinuxDoRecoveryScope = useCallback(() => {
-    const runtime = readSessionRuntimeSnapshot('linuxdo');
-    const surface = registry.active['linuxdo-login'];
-    if (surface?.phase !== 'open' || surface.identityKey !== runtime.identityKey) return runtime;
-    // Holding private access after a failed write does not retire a retry for the same identity.
-    const snapshot = getCachedAccountSnapshot('linuxdo');
-    return snapshot?.handoffPending ? { ...runtime, identityTrust: snapshot.identityTrust } : runtime;
-  }, [readSessionRuntimeSnapshot, registry]);
-
   return {
-    readSessionRuntimeSnapshot,
     sessionForRender,
+    readSessionRuntimeSnapshot,
+    getLinuxDoRecoveryScope,
     readForegroundSessionSnapshot,
-    notificationSessionMatches,
-    getLinuxDoRecoveryScope
+    notificationSessionMatches
   };
 }

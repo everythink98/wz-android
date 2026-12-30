@@ -8,7 +8,7 @@ import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/q
 import { useTopicController } from '@/features/topic/useTopicController';
 import { type TopicEntryPrefetch } from '@/features/topic/model/topicEntryQuery';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { RequestReadVerification } from '@/forum/readRecovery';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { type ReadGateway } from '@/sources/readGateway';
@@ -17,7 +17,7 @@ import { createSessionReadPlan } from '../sessionReadPlan';
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
+import { createDiscourseReadingRuntime } from '../../../src/sources/discourseReadingRuntime';
 import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
 import { createTestTopic, createTestReply } from '../../helpers/topicFixtures';
 
@@ -42,14 +42,8 @@ export const firstDetail: TopicDetail = {
   replies: [firstReply]
 };
 
-const siteUrls = {
-  linuxdo: 'https://linux.do/t/1',
-  yaohuo: 'https://www.yaohuo.me/bbs-1.html',
-  v2ex: 'https://www.v2ex.com/t/1'
-};
-
-export function siteTopic<S extends keyof typeof siteUrls>(source: S) {
-  return { ...firstTopic, source, url: siteUrls[source] };
+export function siteTopic<S extends Exclude<Source, 'nodeseek'>>(source: S) {
+  return { ...firstTopic, source, url: createTestTopic(source, firstTopic.id, {}).url };
 }
 
 export function replyAt(floor: number, commentId = floor + 100) {
@@ -109,7 +103,7 @@ export function tenReplyPage(
 }
 
 export function v2exOpeningPage(replies: Reply[], replyCount: number, contentHtml = firstDetail.contentHtml) {
-  const topic = { ...firstTopic, source: 'v2ex' as const, url: 'https://www.v2ex.com/t/1', replyCount };
+  const topic = { ...siteTopic('v2ex'), replyCount };
   const detail: TopicDetail = {
     ...firstDetail,
     ...topic,
@@ -161,14 +155,13 @@ export function renderTopicController({
   getSourceEnabled = () => true,
   isSoleTopicRoute = () => true,
   getSessionEpochs = () => initialForumSessionEpochs,
+  getAccountScope,
   notify = jest.fn(),
   onRetryIdentityStatus = jest.fn(),
-  onNodeSeekTopicVerificationRequired = jest.fn(),
   onOpenTopic = jest.fn(),
   onReplyLocationResolved = jest.fn(),
   readGateway,
-  showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
-  requestYaohuoVerification = jest.fn(() => true),
+  requestReadVerification = async () => true,
   showYaohuoLogin = jest.fn<(message?: string) => void>(),
   location,
   getLocation = () => location,
@@ -186,14 +179,13 @@ export function renderTopicController({
   getSourceEnabled?: (source: Source) => boolean;
   isSoleTopicRoute?: () => boolean;
   getSessionEpochs?: () => ForumSessionEpochs;
+  getAccountScope?: () => string;
   notify?: (message: string) => void;
   onRetryIdentityStatus?: (source: Source) => Promise<unknown> | unknown;
-  onNodeSeekTopicVerificationRequired?: (message: string, recovery: ReadRecovery) => void;
   onOpenTopic?: (topic: Topic) => void;
   onReplyLocationResolved?: (location: TopicLocationTarget) => void;
   readGateway: TestReadGateway;
-  showLinuxDoVerification?: Parameters<typeof useTopicController>[0]['showLinuxDoVerification'];
-  requestYaohuoVerification?: Parameters<typeof useTopicController>[0]['requestYaohuoVerification'];
+  requestReadVerification?: RequestReadVerification;
   showYaohuoLogin?: (message?: string) => void;
   location?: TopicLocationTarget;
   getLocation?: () => TopicLocationTarget | undefined;
@@ -205,7 +197,7 @@ export function renderTopicController({
   return renderNativeHook(
     () => {
       const currentTopic = getTopicInput();
-      const session = useTopicSessionController({ notify, topic: currentTopic });
+      const session = useTopicSessionController({ notify, topic: currentTopic, accountScope: getAccountScope?.() });
       const gateway = useMemo(() => {
         const getReadPlan =
           readGateway.getReadPlan ??
@@ -232,18 +224,14 @@ export function renderTopicController({
         commitReaderData,
         notify,
         onRetryIdentityStatus,
-        onNodeSeekTopicVerificationRequired,
         onOpenTopic,
         onReplyLocationResolved,
         readerData,
-
-        showLinuxDoVerification,
-        requestYaohuoVerification,
+        requestReadVerification,
         showYaohuoLogin,
         readGateway: gateway,
         location: getLocation(),
         locationRequestId: getLocationRequestId(),
-        topic: currentTopic,
         topicSession: session
       });
       return { controller, session };
@@ -264,14 +252,6 @@ export function waitForFloors(hook: TopicHook, expected: number[]) {
 
 export function waitForTopicDetail(hook: TopicHook, expected: TopicDetail) {
   return waitFor(() => expect(hook.result.current.controller.topicDetail).toEqual(expected));
-}
-
-export async function expectStableQuotesAfterRerender(hook: TopicHook) {
-  const { loadedQuotedReplies, loadingQuotedFloors } = hook.result.current.controller;
-  await act(async () => hook.rerender(undefined));
-
-  expect(hook.result.current.controller.loadedQuotedReplies).toBe(loadedQuotedReplies);
-  expect(hook.result.current.controller.loadingQuotedFloors).toBe(loadingQuotedFloors);
 }
 
 export function setupTopicReads() {

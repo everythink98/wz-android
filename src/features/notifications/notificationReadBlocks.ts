@@ -24,6 +24,7 @@ export function createNotificationReadBlocks() {
       const previous = blocks.get(source);
       if (
         previous?.epoch === next.epoch &&
+        previous.verifiedAt === next.verifiedAt &&
         previous.error.kind === next.error.kind &&
         previous.error.message === next.error.message
       )

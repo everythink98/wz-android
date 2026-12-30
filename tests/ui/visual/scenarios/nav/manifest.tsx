@@ -1,24 +1,20 @@
-import { useMemo } from 'react';
-import { DefaultTheme } from '@react-navigation/native';
-import { Text, View } from 'react-native';
+import { Text, useWindowDimensions, View } from 'react-native';
 
 import { placeholderRoutes } from '../../../app/placeholderRoutes';
 import { AppNavigator } from '@/app/AppNavigator';
 import { AppExitHint } from '@/app/AppComposition';
-import { createAppStyles } from '@/app/styles';
+import { useAppTheme } from '@/app/useAppTheme';
 import type { Topic } from '@/domain/forum/models';
+import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { TopicCard } from '@/ui/topic/TopicCard';
 import { TopicTitleEmojiQueryContext } from '@/ui/topic/TopicTitleEmoji';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { fontFamilyValue } from '@/ui/theme/tokens';
+import { noop, noStyles, VISUAL_FIXED_TIME as FIXED_TIME } from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
 
-const noop = () => undefined;
-const FIXED_TIME = '2026-08-29T08:00:00.000Z';
-
 function PlaceholderSurface({ label = '导航目标页' }: { label?: string }) {
-  const { theme } = useReaderThemeStyles(() => null);
+  const { theme } = useReaderThemeStyles(noStyles);
   return (
     <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.background }}>
       <Text style={{ color: theme.ink }}>{label}</Text>
@@ -47,31 +43,18 @@ function MoreRoute() {
 }
 
 function NavShellScenario({ exitHint = false }: { exitHint?: boolean }) {
-  const { theme, settings } = useReaderThemeStyles(() => null);
-  const styles = useMemo(
-    () => createAppStyles(theme, fontFamilyValue(settings.uiFontFamily), settings.uiFontScale),
-    [settings, theme]
-  );
-  const navigationTheme = useMemo(
-    () => ({
-      ...DefaultTheme,
-      dark: theme.dark,
-      colors: {
-        ...DefaultTheme.colors,
-        background: theme.background,
-        border: theme.line,
-        card: theme.surface,
-        notification: theme.primary,
-        primary: theme.primary,
-        text: theme.ink
-      }
-    }),
-    [theme]
-  );
+  const { settings } = useReaderThemeStyles(noStyles);
+  const { width } = useWindowDimensions();
+  const {
+    appStyles: styles,
+    navigationTheme,
+    theme
+  } = useAppTheme({ ...createEmptyReaderData().settings, ...settings }, width);
   return (
     <>
       <AppNavigator
-        moreBadgeState="messages"
+        hasUpdateBadge={false}
+        hasUnreadNotifications
         navigationTheme={navigationTheme}
         FeedRouteComponent={FeedTabSurface}
         loaders={{

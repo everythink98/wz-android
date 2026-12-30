@@ -1,23 +1,15 @@
 import { AuthenticatedMedia, authenticatedMediaLanes } from '../../helpers/media';
 import { nativeHostMocks } from '../nativeHostMocks';
-import {
-  createLoggedInSession,
-  projectTestAccountSessions,
-  createSiteSessionStates
-} from '../../helpers/accountSessions';
+import { projectTestAccountSessions, createSiteSessionStates } from '../../helpers/accountSessions';
 import { composerHostMessages } from '../composerHostMessages';
 import { describe, expect, it, jest } from '@jest/globals';
 import React from 'react';
 import { Image, StyleSheet } from 'react-native';
-import { NavigationContext, NavigationRouteContext } from '@react-navigation/native';
-import { StartupPageLayoutProvider } from '@/ui/navigation/startupPageLayout';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import { formatDateTime } from '@/domain/forum/presentation';
 import { createEmptyReaderData, type ReaderSettings } from '@/domain/reader/readerData';
 import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
-import type { NotificationState } from '@/platform/notifications/notificationStore';
-import { NotificationDetailScreen as NotificationDetailScreenView } from '@/features/notifications/NotificationDetailScreen';
-import { NotificationSettingsScreen } from '@/features/notifications/NotificationSettingsScreen';
+import { NotificationDetailScreen } from '@/features/notifications/NotificationDetailScreen';
 import { NotificationsScreen } from '@/features/notifications/NotificationScreens';
 import { pressLabels, act, fireEvent, render, waitFor, within } from '../render';
 import { resolveReaderStyleSettings, createTheme, lineHeightMultiplier } from '@/ui/theme/tokens';
@@ -25,33 +17,9 @@ import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import * as notificationPresentation from '@/features/notifications/notificationPresentation';
-import * as notificationStyles from '@/features/notifications/styles';
-import * as forumHtmlStyles from '@/ui/content/forumHtmlStyles';
 import { webViewMessage, layoutEvent } from '../../helpers/nativeEvents';
-import { expectLabels, expectNoCalls, expectNoTexts, expectTexts } from '../checks';
-import { testForumUser } from '../../helpers/topicFixtures';
+import { expectNoCalls, expectNoTexts, expectTexts } from '../checks';
 import { informationNotification } from '../../helpers/notificationFixtures';
-
-jest.mock('@/ui/media/ImagePreviewModal', () => {
-  const ReactModule = require('react') as typeof React;
-  const { Pressable, Text, View } = require('react-native') as typeof import('react-native');
-  return {
-    ImagePreviewModal: ({
-      preview,
-      onClose,
-      onSelect
-    }: React.ComponentProps<typeof import('@/ui/media/ImagePreviewModal').ImagePreviewModal>) =>
-      preview
-        ? ReactModule.createElement(
-            View,
-            { testID: 'message-image-preview' },
-            ReactModule.createElement(Text, { testID: 'message-preview-data' }, JSON.stringify(preview)),
-            ReactModule.createElement(Pressable, { accessibilityLabel: '关闭图片预览', onPress: onClose }),
-            ReactModule.createElement(Pressable, { accessibilityLabel: '预览切到第一张', onPress: () => onSelect(0) })
-          )
-        : null
-  };
-});
 
 // Metro uses the source entry and React 19's JSX runtime. The CommonJS entry
 // uses createElement, which still applies defaultProps and hides missing styles.
@@ -59,22 +27,13 @@ jest.mock('react-native-render-html', () => jest.requireActual('react-native-ren
 
 const ignoreExternalUrl = () => undefined;
 
-function NotificationDetailScreen({
-  onOpenExternalUrl = ignoreExternalUrl,
-  ...props
-}: Omit<React.ComponentProps<typeof NotificationDetailScreenView>, 'onOpenExternalUrl'> & {
-  onOpenExternalUrl?: (url: string) => void;
-}) {
-  return <NotificationDetailScreenView {...props} onOpenExternalUrl={onOpenExternalUrl} />;
-}
-
 type DetailScreenProps = React.ComponentProps<typeof NotificationDetailScreen>;
-type SettingsScreenProps = React.ComponentProps<typeof NotificationSettingsScreen>;
 
 function detailProps(overrides: Partial<DetailScreenProps> = {}): DetailScreenProps {
   return {
     contentWidth: 360,
     loading: false,
+    onOpenExternalUrl: ignoreExternalUrl,
     onOpenTopic: jest.fn(),
     onRetry: jest.fn(),
     ...overrides
@@ -95,22 +54,6 @@ function privateMessageDetail(
     messages: [],
     reply: { format: 'markdown' },
     ...rest
-  };
-}
-
-function settingsProps(overrides: Partial<SettingsScreenProps> = {}): SettingsScreenProps {
-  return {
-    backgroundEnabled: false,
-    backgroundError: '',
-    busy: false,
-    enabledSources: ['nodeseek', 'linuxdo', 'yaohuo'],
-    permission: 'granted',
-    sessions: projectTestAccountSessions(createSiteSessionStates()),
-    state: notificationState(),
-    onOpenSystemSettings: jest.fn(),
-    onToggleGlobal: jest.fn(),
-    onToggleSource: jest.fn(),
-    ...overrides
   };
 }
 
@@ -154,56 +97,7 @@ function composerSnapshot(
   };
 }
 
-let mockSafeAreaBottom = 0;
-let mockSafeAreaTop = 0;
-let mockNotificationFlashListExtraData: unknown;
-let mockNotificationFlashListData: unknown;
-let mockNotificationFlashListInstance: object;
-let mockNotificationNestedScrollEnabled: boolean | undefined;
-const mockNotificationScrollToOffset = jest.fn();
-
-jest.mock('react-native-safe-area-context', () => ({
-  ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
-  useSafeAreaInsets: () => ({ bottom: mockSafeAreaBottom, left: 0, right: 0, top: mockSafeAreaTop })
-}));
-
-jest.mock('@shopify/flash-list', () => {
-  const ReactModule = require('react') as typeof React;
-  const { Pressable } = require('react-native') as typeof import('react-native');
-  return require('../flashListMock').createFlashListMock({
-    afterFooter: (props: { onEndReached?: () => void; refreshControl?: React.ReactNode }) => {
-      const refreshHandler = ReactModule.isValidElement<{ onRefresh?: () => void }>(props.refreshControl)
-        ? props.refreshControl.props.onRefresh
-        : undefined;
-      return ReactModule.createElement(
-        ReactModule.Fragment,
-        null,
-        refreshHandler
-          ? ReactModule.createElement(Pressable, { testID: 'notification-list-refresh', onPress: refreshHandler })
-          : null,
-        props.onEndReached
-          ? ReactModule.createElement(Pressable, {
-              testID: 'notification-list-end-reached',
-              onPress: props.onEndReached
-            })
-          : null
-      );
-    },
-    containerProps: (props: { testID?: string }) => ({ testID: props.testID }),
-    getHandle: () => ({ scrollToOffset: mockNotificationScrollToOffset }),
-    getItemKey: (item: unknown, index: number, props: { keyExtractor?: (item: unknown, index: number) => string }) =>
-      props.keyExtractor?.(item, index) || index,
-    includeMappingHelper: false,
-    includeRefreshControl: true,
-    onRender: (props: Record<string, any>) => {
-      const [instance] = ReactModule.useState({});
-      mockNotificationFlashListInstance = instance;
-      mockNotificationFlashListExtraData = props.extraData;
-      mockNotificationFlashListData = props.data ?? [];
-      mockNotificationNestedScrollEnabled = props.nestedScrollEnabled;
-    }
-  });
-});
+jest.mock('@shopify/flash-list', () => require('../flashListMock').createFlashListMock());
 
 const notification: ForumNotification = informationNotification({
   source: 'nodeseek',
@@ -225,7 +119,7 @@ function listProps(unknownSite?: NotificationSource, isVerifying = false) {
     hasMore: false,
     items: [notification],
     loading: false,
-    markAllBusy: false,
+    sourceAvailable: true,
     refreshing: false,
     sessions,
     source: 'all' as const,
@@ -234,26 +128,10 @@ function listProps(unknownSite?: NotificationSource, isVerifying = false) {
     onChangeUnreadOnly: jest.fn(),
     onItemPress: jest.fn(),
     onLoadMore: jest.fn(),
-    onMarkAll: jest.fn(),
     onRefresh: jest.fn(),
     onRetryAccountStatus: jest.fn(),
     onLoginSource: jest.fn(),
     onRetrySource: jest.fn()
-  };
-}
-
-function notificationState(globalEnabled = true): NotificationState {
-  const sourceState = { intentEnabled: false, baselineReady: false, deliveredIds: [] };
-  return {
-    version: 1,
-    globalEnabled,
-    hasOptedIn: globalEnabled,
-    androidPermissionRequestStarted: globalEnabled,
-    sources: {
-      nodeseek: { ...sourceState },
-      linuxdo: { ...sourceState },
-      yaohuo: { ...sourceState }
-    }
   };
 }
 
@@ -333,47 +211,6 @@ describe('notification screens', () => {
       jest.useRealTimers();
     }
   });
-
-  it('shares presentation styles across HTML messages and recalculates when the theme changes', async () => {
-    const screenStyles = jest.spyOn(notificationStyles, 'createNotificationStyles');
-    const htmlStyles = jest.spyOn(forumHtmlStyles, 'buildHtmlRenderingStyles');
-    const messages = Array.from({ length: 6 }, (_, index) => ({
-      id: String(index),
-      author: 'alice',
-      createdAt: null,
-      contentHtml: `<p>消息 ${index}</p>`,
-      mine: false
-    }));
-    const detail: NotificationDetail = {
-      notification: { ...notification, kind: 'private-message' },
-      title: '私信',
-      messages
-    };
-    const screen = detailScreen(detail);
-    const settings = resolveReaderStyleSettings(createEmptyReaderData().settings);
-    const scene = (dark: boolean) => (
-      <ReaderStyleProvider value={{ settings, theme: createTheme({ theme: dark ? 'dark' : 'light' }) }}>
-        {screen}
-      </ReaderStyleProvider>
-    );
-    try {
-      const view = await render(scene(false));
-      expect(view.queryAllByText('归属未知')).toHaveLength(0);
-      expect({ screen: screenStyles.mock.calls.length, html: htmlStyles.mock.calls.length }).toEqual({
-        screen: 1,
-        html: 1
-      });
-      await view.rerender(scene(true));
-      expect({ screen: screenStyles.mock.calls.length, html: htmlStyles.mock.calls.length }).toEqual({
-        screen: 2,
-        html: 2
-      });
-      expect(view.getByText('消息 5')).toBeTruthy();
-    } finally {
-      screenStyles.mockRestore();
-      htmlStyles.mockRestore();
-    }
-  });
   it('keeps conversation message work idle while the draft and reply status change', async () => {
     const formatTime = jest.spyOn(notificationPresentation, 'formatNotificationTime');
     let messageIdReads = 0;
@@ -428,20 +265,6 @@ describe('notification screens', () => {
     }
   });
 
-  it('renders a NodeSeek system message summary without repeating raw Markdown', async () => {
-    const preview = '您的帖子『[标题](https://www.nodeseek.com/post-1-1)』被星辰点赞';
-    const item: ForumNotification = {
-      ...notification,
-      kind: 'private-message',
-      actor: { name: '系统通知' },
-      title: '系统通知',
-      preview
-    };
-    const view = await render(<NotificationsScreen {...listProps()} items={[item]} />);
-    expect(view.getByText('您的帖子『标题』被星辰点赞')).toBeTruthy();
-    expect(view.queryByText(preview)).toBeNull();
-  });
-
   it('keeps unchanged message rows idle while pagination settles and updates only changed messages', async () => {
     const title = jest.spyOn(notificationPresentation, 'notificationTitleText');
     try {
@@ -450,7 +273,15 @@ describe('notification screens', () => {
       const view = await render(<NotificationsScreen {...props} items={items} hasMore />);
       title.mockClear();
       await view.rerender(<NotificationsScreen {...props} items={items} hasMore fetchingMore />);
-      await view.rerender(<NotificationsScreen {...props} items={items} hasMore />);
+      await view.rerender(
+        <NotificationsScreen
+          {...props}
+          items={items}
+          hasMore
+          refreshing
+          activeSources={['yaohuo', 'linuxdo', 'nodeseek']}
+        />
+      );
       expect(title).not.toHaveBeenCalled();
 
       const changed = { ...items[3], title: '已更新的主题' };
@@ -464,6 +295,8 @@ describe('notification screens', () => {
       expect(title).not.toHaveBeenCalled();
       await fireEvent.press(view.getByText('已更新的主题'));
       expect(onItemPress).toHaveBeenCalledWith(changed);
+      await view.rerender(<NotificationsScreen {...props} items={updated} activeSources={['linuxdo']} />);
+      expect(view.queryByText('已更新的主题')).toBeNull();
     } finally {
       title.mockRestore();
     }
@@ -556,8 +389,8 @@ describe('notification screens', () => {
     expectNoCalls({ oldOpenExternalUrl, oldOpenTopic });
   });
 
-  it('displays message bitmaps from their real load when native size probing rejects the image scheme', async () => {
-    jest.spyOn(Image, 'getSize').mockImplementation((_uri, _success, failure) => {
+  it('displays message bitmaps using the actual load dimensions without a native size probe', async () => {
+    const getSize = jest.spyOn(Image, 'getSize').mockImplementation((_uri, _success, failure) => {
       failure?.(new Error('Unsupported uri scheme for encoded image fetch!'));
     });
     const detail = {
@@ -572,15 +405,22 @@ describe('notification screens', () => {
         }
       ]
     };
-    const view = await render(detailScreen(detail));
-    expect(view.queryByTestId('image-error')).toBeNull();
-    await fireEvent(view.getByLabelText('嵌入图片'), 'load', { nativeEvent: { source: { width: 960, height: 640 } } });
-    expect(StyleSheet.flatten(view.getByLabelText('嵌入图片').props.style)).toMatchObject({
-      width: 259,
-      height: (259 * 640) / 960
-    });
-    await fireEvent.press(view.getByLabelText('预览图片：嵌入图片'));
-    expect(view.getByTestId('message-image-preview')).toBeTruthy();
+    try {
+      const view = await render(detailScreen(detail));
+      expect(view.queryByTestId('image-error')).toBeNull();
+      await fireEvent(view.getByLabelText('嵌入图片'), 'load', {
+        nativeEvent: { source: { width: 960, height: 640 } }
+      });
+      expect(StyleSheet.flatten(view.getByLabelText('嵌入图片').props.style)).toMatchObject({
+        width: 259,
+        height: (259 * 640) / 960
+      });
+      await fireEvent.press(view.getByLabelText('预览图片：嵌入图片'));
+      expect(view.getByLabelText('图片预览，第 1 张，共 1 张')).toBeTruthy();
+      expect(getSize).not.toHaveBeenCalled();
+    } finally {
+      getSize.mockRestore();
+    }
   });
 
   it('preserves small photos, bounds portrait height without cropping, and keeps failed photos previewable', async () => {
@@ -608,7 +448,7 @@ describe('notification screens', () => {
     await fireEvent(view.getByLabelText('竖图片'), 'error', { nativeEvent: { error: 'decode failed' } });
     expect(view.getByText('图片加载失败：竖图片')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('预览图片：竖图片'));
-    expect(JSON.parse(view.getByTestId('message-preview-data').props.children).index).toBe(1);
+    expect(view.getByLabelText('图片预览，第 2 张，共 2 张')).toBeTruthy();
   });
 
   it('suspends pending and new automatic scrolling while a photo preview is open and resumes the existing follow state', async () => {
@@ -652,25 +492,22 @@ describe('notification screens', () => {
       expect(imageHeaders?.Referer).toBeUndefined();
       await fireEvent(scroll, 'scrollBeginDrag');
       await fireEvent.press(view.getByLabelText('预览图片：第一张'));
-      const first = JSON.parse(view.getByTestId('message-preview-data').props.children);
-      expect(first).toMatchObject({
-        contentSource: 'nodeseek',
-        index: 0,
-        referrer: { documentUrl: 'https://www.nodeseek.com' }
-      });
-      expect(first.items).toHaveLength(2);
-      expect(first.items[0]).toMatchObject({
-        originalUri: 'https://www.nodeseek.com/photo-original.png',
-        referrerPolicy: 'no-referrer'
-      });
+      expect(view.getByLabelText('图片预览，第 1 张，共 2 张')).toBeTruthy();
+      expect(view.queryByLabelText('保存图片')).toBeNull();
+      const first = view.getByTestId('preview-image-0').props.source[0];
+      expect(first.uri).toBe('https://www.nodeseek.com/photo-original.png');
+      expect(first.headers).toMatchObject(imageHeaders);
+      expect(first.headers.Referer).toBeUndefined();
       await fireEvent.press(view.getByLabelText('关闭图片预览'));
-      expect(view.queryByTestId('message-image-preview')).toBeNull();
+      expect(view.queryByLabelText('关闭图片预览')).toBeNull();
       await fireEvent.press(view.getByLabelText('预览图片：ac04'));
-      expect(JSON.parse(view.getByTestId('message-preview-data').props.children).index).toBe(1);
-      await fireEvent.press(view.getByLabelText('预览切到第一张'));
-      expect(JSON.parse(view.getByTestId('message-preview-data').props.children).index).toBe(0);
+      await fireEvent(view.getByLabelText('图片预览，第 2 张，共 2 张'), 'accessibilityAction', {
+        nativeEvent: { actionName: 'decrement' }
+      });
+      await view.findByLabelText('图片预览，第 1 张，共 2 张');
+      expect(view.getByTestId('preview-image-0').props.source[0].uri).toBe(first.uri);
       await pressLabels(view, '关闭图片预览', ':smile:');
-      expect(view.queryByTestId('message-image-preview')).toBeNull();
+      expect(view.queryByLabelText('关闭图片预览')).toBeNull();
       await fireEvent.press(view.getByText('外部链接'));
       expect(onOpenExternalUrl).toHaveBeenCalledTimes(1);
       expect(onOpenExternalUrl).toHaveBeenCalledWith('https://example.com/page');
@@ -708,12 +545,13 @@ describe('notification screens', () => {
       };
       const view = await render(detailScreen(detail));
       await fireEvent.press(view.getByLabelText('预览图片：第一张'));
-      const firstPreview = JSON.parse(view.getByTestId('message-preview-data').props.children);
-      expect(firstPreview.items.map((item: { originalUri: string }) => item.originalUri)).toEqual([first, second]);
-      expect(firstPreview.items[firstPreview.index]).toMatchObject({ displayUri: display, originalUri: first });
+      expect(view.getByLabelText('图片预览，第 1 张，共 2 张')).toBeTruthy();
+      expect(view.getByTestId('preview-image-0').props.source[0].uri).toBe(first);
+      expect(view.getByTestId('preview-display-underlay-0').props.source[0].uri).toBe(display);
       await pressLabels(view, '关闭图片预览', '预览图片：第二张');
-      const secondPreview = JSON.parse(view.getByTestId('message-preview-data').props.children);
-      expect(secondPreview.items[secondPreview.index]).toMatchObject({ displayUri: display, originalUri: second });
+      expect(view.getByLabelText('图片预览，第 2 张，共 2 张')).toBeTruthy();
+      expect(view.getByTestId('preview-image-1').props.source[0].uri).toBe(second);
+      expect(view.getByTestId('preview-display-underlay-1').props.source[0].uri).toBe(display);
     }
   );
 
@@ -740,25 +578,11 @@ describe('notification screens', () => {
       );
       const view = await render(tree(false));
       await fireEvent.press(view.getByLabelText('预览图片：第一张'));
-      expect(view.getByTestId('message-image-preview')).toBeTruthy();
+      expect(view.getByLabelText('关闭图片预览')).toBeTruthy();
       await view.rerender(tree(true));
-      expect(view.queryByTestId('message-image-preview')).toBeNull();
+      expect(view.queryByLabelText('关闭图片预览')).toBeNull();
     }
   );
-
-  it('shows a source history limit without inventing a next page', async () => {
-    const view = await render(
-      <NotificationsScreen
-        {...listProps()}
-        source="linuxdo"
-        historyNotices={{ linuxdo: '仅显示近期私信' }}
-        hasMore={false}
-      />
-    );
-    expect(view.getByText('仅显示近期私信')).toBeTruthy();
-    expect(view.queryByRole('button', { name: '继续加载消息' })).toBeNull();
-    expect(view.queryByTestId('notification-list-end-reached')).toBeNull();
-  });
 
   it('explains independent source pagination without treating a failed site as complete', async () => {
     const onLoadMore = jest.fn();
@@ -785,23 +609,6 @@ describe('notification screens', () => {
       />
     );
     expectNoTexts(view, 'NodeSeek · 还有更多消息', 'linux.do · 已到当前末尾');
-  });
-
-  it('keeps an empty filtered page in place while only its pagination control loads', async () => {
-    const props = { ...listProps(), source: 'nodeseek' as const, items: [], unreadOnly: true };
-    const view = await render(<NotificationsScreen {...props} loading />);
-    expect(view.getByRole('status', { name: '加载中' })).toBeTruthy();
-    await view.rerender(<NotificationsScreen {...props} hasMore />);
-    expect(view.getByText('当前页没有匹配消息')).toBeTruthy();
-    await fireEvent.press(view.getByRole('button', { name: '继续加载消息' }));
-    expect(props.onLoadMore).toHaveBeenCalledTimes(1);
-    await view.rerender(<NotificationsScreen {...props} hasMore fetchingMore />);
-    expect(view.getByText('当前页没有匹配消息')).toBeTruthy();
-    expect(view.queryByRole('status', { name: '加载中' })).toBeNull();
-    expect(view.getByRole('button', { name: '继续加载消息', busy: true })).toBeDisabled();
-    await view.rerender(<NotificationsScreen {...props} />);
-    expect(view.getByText('暂无未读消息')).toBeTruthy();
-    expect(view.queryByRole('button', { name: '继续加载消息' })).toBeNull();
   });
 
   it('offers the chat directory when linux.do has no chat notifications and renders conversations as such', async () => {
@@ -835,27 +642,6 @@ describe('notification screens', () => {
     expect(view.getByText('最近一条消息')).toBeTruthy();
     await fireEvent.press(view.getByRole('button', { name: 'linux.do，已读，Bob，私聊' }));
     expect(props.onItemPress).toHaveBeenCalledWith(chat);
-    expect(view.queryByRole('button', { name: /全部标记为已读/ })).toBeNull();
-  });
-
-  it('keeps the list mounted while filters reset its position and manual refresh suppresses pagination', async () => {
-    const props = listProps();
-    const view = await render(<NotificationsScreen {...props} hasMore />);
-    const instance = mockNotificationFlashListInstance;
-    mockNotificationScrollToOffset.mockClear();
-    await view.rerender(<NotificationsScreen {...props} hasMore refreshing />);
-    expect(view.queryByTestId('notification-list-end-reached')).toBeNull();
-    expect(mockNotificationScrollToOffset).not.toHaveBeenCalled();
-    await view.rerender(<NotificationsScreen {...props} hasMore unreadOnly />);
-    expect(mockNotificationFlashListInstance).toBe(instance);
-    expect(mockNotificationScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
-    expect(view.getByTestId('notification-list-end-reached')).toBeTruthy();
-    for (const filter of [{ source: 'nodeseek' as const }, { source: 'nodeseek' as const, categoryId: 'messages' }]) {
-      mockNotificationScrollToOffset.mockClear();
-      await view.rerender(<NotificationsScreen {...props} {...filter} hasMore unreadOnly />);
-      expect(mockNotificationFlashListInstance).toBe(instance);
-      expect(mockNotificationScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
-    }
   });
 
   it('opens the selected Yaohuo bubble once without scrolling to the end of its conversation', async () => {
@@ -917,6 +703,9 @@ describe('notification screens', () => {
       const nearBottom = {
         nativeEvent: { ...position.nativeEvent, contentOffset: { x: 0, y: 520 } }
       };
+      const away = {
+        nativeEvent: { ...position.nativeEvent, contentOffset: { x: 0, y: 519 } }
+      };
       async function expectFollow() {
         await fireEvent.scroll(scroll, position);
         await fireEvent(scroll, 'contentSizeChange', 360, 1200);
@@ -932,34 +721,23 @@ describe('notification screens', () => {
       await fireEvent.scroll(scroll, nearBottom);
       await flushFrames();
       expect(scrollToEnd).not.toHaveBeenCalled();
+      expect(view.queryByRole('button', { name: '回到最新消息' })).toBeNull();
 
       await fireEvent(scroll, 'contentSizeChange', 360, 1200);
       await flushFrames();
       expect(scrollToEnd).toHaveBeenCalledTimes(1);
-      await fireEvent.scroll(scroll, position);
-      await fireEvent(scroll, 'contentSizeChange', 360, 1200);
-      await flushFrames();
-      expect(scrollToEnd).toHaveBeenCalledTimes(1);
-
-      const returnToLatest = view.getByRole('button', { name: '回到最新消息' }).props.onClick;
-      await fireEvent(scroll, 'scroll', {
-        nativeEvent: {
-          ...position.nativeEvent,
-          contentSize: {
-            width: 360,
-            get height() {
-              returnToLatest({ nativeEvent: {} });
-              return 1200;
-            }
-          }
-        }
-      });
-      scrollToEnd.mockClear();
-      await fireEvent.scroll(scroll, nearBottom);
-      await fireEvent(scroll, 'contentSizeChange', 360, 1200);
-      await flushFrames();
-      expect(scrollToEnd).not.toHaveBeenCalled();
+      await fireEvent.scroll(scroll, away);
       expect(view.getByRole('button', { name: '回到最新消息' })).toBeTruthy();
+      await fireEvent(scroll, 'contentSizeChange', 360, 1200);
+      await flushFrames();
+      expect(scrollToEnd).toHaveBeenCalledTimes(1);
+
+      await fireEvent.scroll(scroll, nearBottom);
+      expect(view.queryByRole('button', { name: '回到最新消息' })).toBeNull();
+      await fireEvent(scroll, 'contentSizeChange', 360, 1200);
+      await fireEvent.scroll(scroll, away);
+      await flushFrames();
+      expect(scrollToEnd).toHaveBeenCalledTimes(1);
       await fireEvent.press(view.getByRole('button', { name: '回到最新消息' }));
       scrollToEnd.mockClear();
       await expectFollow();
@@ -1008,6 +786,7 @@ describe('notification screens', () => {
 
   it('loads earlier messages explicitly, preserves readable messages on failure and stops following the bottom', async () => {
     const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
+    const frames = createAnimationFrameQueue();
     const onLoadEarlierMessages = jest.fn();
     const onResetMessageHistory = jest.fn();
     const message = { id: '31', author: '张三', contentText: '已看到的消息', createdAt: null, mine: false };
@@ -1020,6 +799,10 @@ describe('notification screens', () => {
     const props = detailProps({ detail, onLoadEarlierMessages, onResetMessageHistory });
     try {
       const view = await render(<NotificationDetailScreen {...props} />);
+      await fireEvent(view.getByTestId('notification-detail-scroll'), 'contentSizeChange', 360, 640);
+      await frames.flush();
+      expect(scrollToEnd).toHaveBeenCalledWith({ animated: false });
+      scrollToEnd.mockClear();
       await fireEvent.press(view.getByRole('button', { name: '加载更早消息' }));
       expect(onLoadEarlierMessages).toHaveBeenCalledTimes(1);
       await view.rerender(<NotificationDetailScreen {...props} historyBusy />);
@@ -1041,6 +824,7 @@ describe('notification screens', () => {
         />
       );
       await fireEvent(view.getByTestId('notification-detail-scroll'), 'contentSizeChange', 360, 1300);
+      await frames.flush();
       expect(scrollToEnd).not.toHaveBeenCalled();
       expect(view.getByText('已到最早消息')).toBeTruthy();
       await view.rerender(
@@ -1055,144 +839,23 @@ describe('notification screens', () => {
       expect(view.queryByRole('button', { name: '加载更早消息' })).toBeNull();
       expect(view.getByText('已看到的消息')).toBeTruthy();
     } finally {
+      frames.restore();
       scrollToEnd.mockRestore();
     }
   });
 
-  it('distinguishes a failed empty list from an empty inbox and offers unread recovery', async () => {
-    const onChangeUnreadOnly = jest.fn();
-    const onRetrySource = jest.fn();
-    const view = await render(
-      <NotificationsScreen
-        {...listProps()}
-        items={[]}
-        errors={{ nodeseek: { kind: 'ordinary', message: '网络中断' } }}
-        onRetrySource={onRetrySource}
-      />
-    );
-    expect(view.getByText('网络中断')).toBeTruthy();
-    expectNoTexts(view, '消息暂未加载成功', 'NodeSeek · 读取中断，可重试');
-    await fireEvent.press(view.getByRole('button', { name: '重试 NodeSeek' }));
-    expect(onRetrySource).toHaveBeenCalledWith('nodeseek');
-    expect(view.queryByText('暂无消息')).toBeNull();
-    await view.rerender(
-      <NotificationsScreen {...listProps()} items={[]} unreadOnly onChangeUnreadOnly={onChangeUnreadOnly} />
-    );
-    await fireEvent.press(view.getByRole('button', { name: '查看全部消息' }));
-    expect(onChangeUnreadOnly).toHaveBeenCalledWith(false);
-  });
-
-  it('announces restoring the message list as progress and keeps a storage failure actionable', async () => {
-    const props = { ...listProps(), storageReady: false, onRetryInitialization: jest.fn() };
-    const view = await render(<NotificationsScreen {...props} />);
-    expect(view.getByRole('status', { name: '正在恢复通知' }).props.accessibilityState.busy).toBe(true);
-    await view.rerender(<NotificationsScreen {...props} initializationError="本机读取失败" />);
-    expect(view.queryByRole('status')).toBeNull();
-    expect(view.getByText('本机读取失败')).toBeTruthy();
-    await fireEvent.press(view.getByRole('button', { name: '重试通知初始化' }));
-    expect(props.onRetryInitialization).toHaveBeenCalledTimes(1);
-  });
-
-  it('reports the active message page layout while notification storage recovers', async () => {
-    const report = jest.fn();
-    const navigation = { isFocused: () => true } as React.ComponentProps<typeof NavigationContext.Provider>['value'];
-    const screen = await render(
-      <NavigationContext.Provider value={navigation}>
-        <NavigationRouteContext.Provider value={{ key: 'notifications-current', name: 'notifications' }}>
-          <StartupPageLayoutProvider value={report}>
-            <NotificationsScreen {...listProps()} storageReady={false} />
-          </StartupPageLayoutProvider>
-        </NavigationRouteContext.Provider>
-      </NavigationContext.Provider>
-    );
-    await fireEvent(screen.getByRole('status'), 'layout', layoutEvent(360, 600));
-    expect(report).toHaveBeenCalledWith('notifications-current');
-  });
-
-  it('keeps account confirmation distinct from login actions', async () => {
-    const view = await render(
-      <NotificationsScreen {...listProps('nodeseek')} activeSources={[]} items={[]} source="nodeseek" />
-    );
-    expect(view.getAllByRole('button', { name: '重试账号核对' })).toHaveLength(1);
-    expect(view.queryByRole('button', { name: '去登录 NodeSeek' })).toBeNull();
-    await view.rerender(
-      <NotificationsScreen {...listProps('nodeseek', true)} activeSources={[]} items={[]} source="nodeseek" />
-    );
-    expect(view.queryByRole('button', { name: '去登录 NodeSeek' })).toBeNull();
-  });
-
-  it('retains a loaded conversation and exposes refresh failure and the saved draft', async () => {
-    const onRetry = jest.fn();
-    const onOpenReply = jest.fn();
-    const view = await render(
-      detailScreen(
-        {
-          notification,
-          title: '会话',
-          messages: [{ id: 'm1', author: '张三', contentText: '已有消息', createdAt: null, mine: false }],
-          reply: { format: 'plain-text' }
-        },
-        { error: '会话刷新失败', replyContent: '还没写完的回复', onOpenReply, onRetry }
-      )
-    );
-    expectTexts(view, '已有消息', '会话刷新失败');
-    expect(
-      within(view.getByTestId('notification-detail-scroll')).queryByRole('button', { name: '重试读取消息' })
-    ).toBeNull();
-    await fireEvent.press(view.getByRole('button', { name: '重试读取消息' }));
-    expect(onRetry).toHaveBeenCalledTimes(1);
-    expectTexts(view, '草稿', '还没写完的回复');
-    await fireEvent.press(view.getByRole('button', { name: '继续编辑私信草稿' }));
-    expect(onOpenReply).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    { uploading: true, status: '上传中' },
-    { uploading: false, status: '发送中' }
-  ])('shows $status in the collapsed private reply launcher', async ({ uploading, status }) => {
-    const view = await render(
-      detailScreen(
-        { notification, title: '会话', messages: [], reply: { format: 'plain-text' } },
-        { replyBusy: true, replyUploading: uploading, replyContent: '还没写完的回复' }
-      )
-    );
-    expect(view.getByText(status)).toBeTruthy();
-  });
-
-  it('reuses visible items across loading changes and equivalent source membership', async () => {
-    const props = listProps();
-    const view = await render(<NotificationsScreen {...props} />);
-    const visible = mockNotificationFlashListData;
-    await view.rerender(
-      <NotificationsScreen {...props} refreshing activeSources={['yaohuo', 'linuxdo', 'nodeseek']} />
-    );
-    expect(mockNotificationFlashListData).toBe(visible);
-    await view.rerender(<NotificationsScreen {...props} activeSources={['linuxdo']} />);
-    expect(mockNotificationFlashListData).toEqual([]);
-  });
-  it('invalidates the mounted message list when reader appearance changes', async () => {
-    const darkSettings = resolveReaderStyleSettings<ReaderSettings>({
-      ...createEmptyReaderData().settings,
-      theme: 'dark'
-    });
-    const lightSettings = { ...darkSettings, theme: 'light' as const };
-    const themedScreen = (settings: typeof darkSettings) => (
-      <ReaderStyleProvider value={{ settings, theme: createTheme(settings) }}>
-        <NotificationsScreen {...listProps()} />
-      </ReaderStyleProvider>
-    );
-    const view = await render(themedScreen(darkSettings));
-
-    expect(mockNotificationFlashListExtraData).toBe(darkSettings);
-    await view.rerender(themedScreen(lightSettings));
-    expect(mockNotificationFlashListExtraData).toBe(lightSettings);
-  });
-
   it('uses the enabled content-source order for tabs and hides disabled-source rows and errors', async () => {
+    const disabled: ForumNotification = {
+      ...notification,
+      source: 'yaohuo',
+      kind: 'private-message',
+      id: 'disabled',
+      title: '禁用来源的私信'
+    };
     const view = await render(
       <NotificationsScreen
         {...listProps()}
-        activeSources={['linuxdo', 'nodeseek']}
+        items={[notification, disabled]}
         enabledSources={['linuxdo', 'nodeseek']}
         errors={{
           linuxdo: { kind: 'ordinary', message: '暂不可用' },
@@ -1211,107 +874,9 @@ describe('notification screens', () => {
       'notification-source-nodeseek'
     ]);
     expect(view.getByText('暂不可用')).toBeTruthy();
-    expect(view.queryByText('妖火：不应展示')).toBeNull();
+    expectNoTexts(view, '不应展示', disabled.title);
+    expect(view.queryByRole('button', { name: '重试 妖火' })).toBeNull();
     expect(view.queryByTestId('notification-source-yaohuo')).toBeNull();
-  });
-
-  it('shows content-source management guidance and no cached rows when every source is disabled', async () => {
-    const view = await render(
-      <NotificationsScreen {...listProps()} activeSources={[]} enabledSources={[]} errors={{}} source="all" />
-    );
-
-    expect(view.getByText('尚未启用内容源')).toBeTruthy();
-    expect(view.getByTestId('notification-source-all')).toBeTruthy();
-    expect(view.queryByTestId('notification-source-nodeseek')).toBeNull();
-    expect(view.queryByLabelText('NodeSeek，未读，张三，回复了你，一个主题')).toBeNull();
-  });
-
-  it('groups signed-out sites with their login actions and omits unusable list controls', async () => {
-    const props = listProps();
-    const view = await render(<NotificationsScreen {...props} items={[]} activeSources={[]} />);
-    expect(view.getByRole('header', { name: '登录后查看消息' })).toBeTruthy();
-    expect(view.queryByLabelText('只看未读')).toBeNull();
-    await fireEvent.press(view.getByRole('button', { name: '去登录 NodeSeek' }));
-    expect(props.onLoginSource).toHaveBeenCalledWith('nodeseek');
-    await view.rerender(
-      <NotificationsScreen
-        {...props}
-        items={[]}
-        source="nodeseek"
-        errors={{ nodeseek: { kind: 'ordinary', message: '连接超时' } }}
-      />
-    );
-    expect(view.getByRole('header', { name: '消息加载失败' })).toBeTruthy();
-    expect(view.queryByText('暂无消息')).toBeNull();
-    await fireEvent.press(view.getByRole('button', { name: '重试 NodeSeek' }));
-    expect(props.onRetrySource).toHaveBeenCalledWith('nodeseek');
-  });
-
-  it('renders one compact retry action for each failed source', async () => {
-    const onItemPress = jest.fn();
-    const onRetrySource = jest.fn();
-    const view = await render(
-      <NotificationsScreen
-        {...listProps()}
-        errors={{
-          linuxdo: { kind: 'ordinary', message: '暂不可用' },
-          yaohuo: { kind: 'ordinary', message: '读取失败' }
-        }}
-        onItemPress={onItemPress}
-        onRetrySource={onRetrySource}
-      />
-    );
-
-    await fireEvent.press(view.getByLabelText('NodeSeek，未读，张三，回复了你，一个主题'));
-    expect(onItemPress).toHaveBeenCalledWith(notification);
-    expectTexts(view, '暂不可用', '读取失败');
-    expect(view.getByTestId('notification-outcome-partial-all')).toBeTruthy();
-    await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-    expect(onRetrySource).toHaveBeenCalledWith('linuxdo');
-    expect(view.queryByText('重试暂不可用的站点')).toBeNull();
-  });
-
-  it('keeps retry reachable without scrolling back after single-site pagination fails', async () => {
-    const props = { ...listProps(), source: 'nodeseek' as const };
-    const view = await render(<NotificationsScreen {...props} hasMore fetchingMore />);
-    await view.rerender(
-      <NotificationsScreen {...props} errors={{ nodeseek: { kind: 'ordinary', message: '读取下一页失败' } }} />
-    );
-
-    const list = within(view.getByTestId('notification-outcome-partial-nodeseek'));
-    expect(list.getByLabelText('NodeSeek，未读，张三，回复了你，一个主题')).toBeTruthy();
-    expect(list.queryByRole('button', { name: '重试 NodeSeek' })).toBeNull();
-    await fireEvent.press(view.getByRole('button', { name: '重试 NodeSeek' }));
-    expect(props.onRetrySource).toHaveBeenCalledWith('nodeseek');
-  });
-
-  it('shows mark-all only where the source protocol supports it', async () => {
-    const categories = [{ id: 'inbox', label: '全部' }];
-    const view = await render(
-      <NotificationsScreen {...listProps()} categories={categories} categoryId="inbox" source="nodeseek" />
-    );
-    expect(view.getByLabelText('将 NodeSeek 全部标记为已读')).toBeTruthy();
-
-    await view.rerender(
-      <NotificationsScreen {...listProps()} categories={categories} categoryId="inbox" source="yaohuo" />
-    );
-    expect(view.queryByText('全部已读')).toBeNull();
-    expect(view.queryByTestId('notification-mark-all')).toBeNull();
-  });
-
-  it('keeps the category strip in place while a selected source loads its categories', async () => {
-    const props = listProps();
-    const view = await render(<NotificationsScreen {...props} source="nodeseek" categories={[]} loading />);
-    const strip = view.getByTestId('notification-category-strip');
-    const categories = [{ id: 'all', label: '所有通知' }];
-    await view.rerender(<NotificationsScreen {...props} source="nodeseek" categories={categories} categoryId="all" />);
-    expect(view.getByTestId('notification-category-strip')).toBe(strip);
-    expect(view.getByTestId('notification-category-all')).toBeTruthy();
-    await view.rerender(<NotificationsScreen {...props} source="linuxdo" categories={[]} loading />);
-    expect(view.getByTestId('notification-category-strip')).toBe(strip);
-    expect(view.queryByTestId('notification-category-all')).toBeNull();
-    await view.rerender(<NotificationsScreen {...props} source="all" />);
-    expect(view.queryByTestId('notification-category-strip')).toBeNull();
   });
 
   it('renders adapter-owned categories only for a selected source', async () => {
@@ -1346,7 +911,6 @@ describe('notification screens', () => {
         onChangeCategory={onChangeCategory}
       />
     );
-    expect(view.queryByText('全部已读')).toBeNull();
 
     await view.rerender(
       <NotificationsScreen
@@ -1360,113 +924,20 @@ describe('notification screens', () => {
     expect(view.queryByTestId('notification-category-mentions')).toBeNull();
   });
 
-  it('forwards source, unread, refresh, and pagination interactions', async () => {
-    const onChangeSource = jest.fn();
-    const onChangeUnreadOnly = jest.fn();
-    const onLoadMore = jest.fn();
-    const onRefresh = jest.fn();
-    const view = await render(
-      <NotificationsScreen
-        {...listProps()}
-        hasMore
-        onChangeSource={onChangeSource}
-        onChangeUnreadOnly={onChangeUnreadOnly}
-        onLoadMore={onLoadMore}
-        onRefresh={onRefresh}
-      />
-    );
-
-    expect(mockNotificationNestedScrollEnabled).toBe(false);
-    await fireEvent.press(view.getByTestId('notification-source-linuxdo'));
-    expect(onChangeSource).toHaveBeenCalledWith('linuxdo');
-    await fireEvent(view.getByLabelText('只看未读'), 'valueChange', true);
-    expect(onChangeUnreadOnly).toHaveBeenCalledWith(true);
-    await fireEvent.press(view.getByTestId('notification-list-refresh'));
-    expect(onRefresh).toHaveBeenCalledTimes(1);
-    await fireEvent.press(view.getByTestId('notification-list-end-reached'));
-    expect(onLoadMore).toHaveBeenCalledTimes(1);
-
-    await view.rerender(<NotificationsScreen {...listProps()} hasMore={false} onLoadMore={onLoadMore} />);
-    expect(view.queryByTestId('notification-list-end-reached')).toBeNull();
-  });
-
-  it('keeps unavailable-source status out of an otherwise useful overview', async () => {
-    const props = listProps();
-    const view = await render(<NotificationsScreen {...props} activeSources={['nodeseek']} />);
-
-    const message = view.getByLabelText('NodeSeek，未读，张三，回复了你，一个主题');
-    expect(message).toBeVisible();
-    await fireEvent.press(message);
-    expect(props.onItemPress.mock.calls).toEqual([[notification]]);
-    expect(view.queryByText(/暂停：/)).toBeNull();
-  });
-
   async function unresolvedInbox(source: NotificationSource, verifying: boolean, items: ForumNotification[] = []) {
     const props = listProps(source, verifying);
-    const view = await render(<NotificationsScreen {...props} activeSources={[]} items={items} source={source} />);
+    const view = await render(
+      <NotificationsScreen {...props} activeSources={[]} sourceAvailable={false} items={items} source={source} />
+    );
+    expect(view.queryByRole('header', { name: '登录后查看消息' })).toBeNull();
+    expect(view.queryAllByRole('button', { name: /^去登录 / })).toHaveLength(0);
     return { view, onRetryAccountStatus: props.onRetryAccountStatus };
   }
-
-  it('shows a signed-in source as confirming while its identity is pending', async () => {
-    const { view } = await unresolvedInbox('linuxdo', true);
-    expectTexts(view, '账号确认中', '正在确认linux.do账号身份；完成后会自动加载消息。');
-    expect(view.queryByText(/请先登录/)).toBeNull();
-    expect(view.queryByLabelText('重试账号核对')).toBeNull();
-  });
-
-  it('presents a terminal unknown message source as retryable instead of logged out', async () => {
-    const { view, onRetryAccountStatus } = await unresolvedInbox('yaohuo', false);
-    expectTexts(view, '账号状态暂不可确认', '本次账号核对失败；消息请求已暂停，可在账号中心重试核对。');
-    expect(view.queryByText('请先登录 妖火，并确认账号身份。')).toBeNull();
-    await fireEvent.press(view.getByLabelText('重试账号核对'));
-    expect(onRetryAccountStatus).toHaveBeenCalledTimes(1);
-  });
 
   it('never renders cached private rows for a pending source', async () => {
     const { view } = await unresolvedInbox('nodeseek', true, [notification]);
     expect(view.getByText('账号确认中')).toBeTruthy();
     expect(view.queryByLabelText('NodeSeek，未读，张三，回复了你，一个主题')).toBeNull();
-  });
-
-  it('keeps the full-topic escape hatch when notification detail fails', async () => {
-    const onOpenTopic = jest.fn();
-    const view = await render(
-      <NotificationDetailScreen {...detailProps({ canOpenTopic: true, error: '帖子内容未找到', onOpenTopic })} />
-    );
-
-    expect(view.getByText('帖子内容未找到')).toBeTruthy();
-    await fireEvent.press(view.getByText('查看完整主题'), { nativeEvent: { pageX: 120, pageY: 300 } });
-    expect(onOpenTopic).toHaveBeenCalledWith();
-    expect(onOpenTopic).toHaveBeenCalledTimes(1);
-    expect(view.getByText('重试')).toBeTruthy();
-  });
-
-  it('renders detail content and keeps read failure visible without blocking the topic', async () => {
-    const onOpenTopic = jest.fn();
-    const view = await render(
-      detailScreen(
-        { notification, title: '消息详情', contentText: '这里是完整正文' },
-        { canOpenTopic: true, markMessage: '原站未确认已读，请稍后重试', onOpenTopic }
-      )
-    );
-
-    expectTexts(view, '这里是完整正文', '原站未确认已读，请稍后重试');
-    await fireEvent.press(view.getByText('前往主题回复'));
-    expect(onOpenTopic).toHaveBeenCalledTimes(1);
-  });
-
-  it('gives rich notification links the app accent affordance', async () => {
-    const view = await render(
-      detailScreen({
-        notification: { ...notification, kind: 'system' },
-        title: '消息详情',
-        contentHtml: '<p>正文 <a href="https://example.com/topic">查看链接</a></p>'
-      })
-    );
-
-    expect(StyleSheet.flatten(view.getByText('查看链接').props.style).color).toBe(
-      createTheme(createEmptyReaderData().settings).primary
-    );
   });
 
   it('keeps a Topic audio fallback link in notification detail without adding player controls', async () => {
@@ -1521,100 +992,6 @@ describe('notification screens', () => {
       kind: 'reply',
       target: { floor: 90 }
     });
-  });
-
-  it('distinguishes topic replies from notifications that are read-only at the source', async () => {
-    const view = await render(
-      detailScreen(
-        { notification: { ...notification, kind: 'mention' }, title: '消息详情', contentText: '正文' },
-        { canOpenTopic: true }
-      )
-    );
-
-    expect(view.getByText('前往主题回复')).toBeTruthy();
-    await view.rerender(
-      detailScreen({
-        notification: { ...notification, kind: 'system', target: { type: 'information' } },
-        title: '系统消息',
-        contentText: '正文'
-      })
-    );
-    expect(view.getByText('系统通知由原站提供为只读。')).toBeTruthy();
-  });
-
-  it('keeps fixed detail actions above the bottom safe area', async () => {
-    mockSafeAreaBottom = 24;
-    const view = await render(detailScreen(privateMessageDetail()));
-
-    expect(StyleSheet.flatten(view.getByTestId('notification-reply-dock').props.style).paddingBottom).toBe(33);
-    await view.rerender(detailScreen({ notification, title: '消息详情', contentText: '正文' }, { canOpenTopic: true }));
-    expect(StyleSheet.flatten(view.getByTestId('notification-topic-action-dock').props.style).paddingBottom).toBe(33);
-    mockSafeAreaBottom = 0;
-  });
-
-  it('keeps the fixed message editor flexible with its fullscreen and submit actions accessible', async () => {
-    mockSafeAreaBottom = 24;
-    mockSafeAreaTop = 24;
-    const view = await render(
-      detailScreen(privateMessageDetail(), {
-        replyBusy: false,
-        replyContent: '',
-        replyVisible: true,
-        onOpenReply: jest.fn(),
-        onReplyClose: jest.fn(),
-        onReplyContentChange: jest.fn(),
-        onSubmitReply: jest.fn()
-      })
-    );
-
-    expect(view.getByTestId('composer-bottom-sheet')).toHaveProp('pointerEvents', 'auto');
-    expect(StyleSheet.flatten(view.getByTestId('composer-bottom-sheet-content').props.style).flex).toBe(1);
-    expectLabels(view, '全屏', '发送回复');
-    mockSafeAreaBottom = 0;
-    mockSafeAreaTop = 0;
-  });
-
-  it.each(['linuxdo', 'nodeseek'] as const)(
-    'does not show sending during a %s private reply upload',
-    async (source) => {
-      const view = await render(
-        detailScreen(privateMessageDetail({ source }), {
-          replyBusy: true,
-          replyUploading: true,
-          replyContent: '待发送的私信',
-          replyVisible: true
-        })
-      );
-      const send = view.getByLabelText('发送回复');
-      expect(send).toBeDisabled();
-      expect(send.props.accessibilityState.busy).toBe(false);
-      expect(view.getByText('发送回复')).toBeTruthy();
-    }
-  );
-
-  it('accepts chat reply text in a native editor and submits the current draft', async () => {
-    const onReplyContentChange = jest.fn();
-    const onSubmitReply = jest.fn();
-    const detail: NotificationDetail = {
-      notification: {
-        ...notification,
-        source: 'linuxdo',
-        id: 'chat-channel:71',
-        kind: 'chat',
-        target: { type: 'chat-channel', channelType: 'direct', channelId: '71' }
-      },
-      title: 'Bob',
-      messages: [],
-      reply: { format: 'plain-text' }
-    };
-    const props = detailProps({ detail, replyVisible: true, onReplyContentChange, onSubmitReply });
-    const view = await render(<NotificationDetailScreen {...props} replyContent="" />);
-    expect(view.getByLabelText('发送回复')).toBeDisabled();
-    await fireEvent.changeText(view.getByLabelText('聊天回复内容'), '收到 🙂');
-    expect(onReplyContentChange).toHaveBeenCalledWith('收到 🙂');
-    await view.rerender(<NotificationDetailScreen {...props} replyContent="收到 🙂" />);
-    await fireEvent.press(view.getByLabelText('发送回复'));
-    expect(onSubmitReply).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a chat draft read-only while the conversation is being checked', async () => {
@@ -1723,11 +1100,8 @@ describe('notification screens', () => {
   });
 
   it('renders ordered conversation bubbles and the site-format reply composer', async () => {
-    const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
     const onOpenReply = jest.fn();
     const onReplyContentChange = jest.fn();
-    const onReplyClose = jest.fn();
-    const onReplySnapshot = jest.fn();
     const onSubmitReply = jest.fn();
     const detail = {
       notification: { ...notification, kind: 'private-message' as const },
@@ -1755,9 +1129,7 @@ describe('notification screens', () => {
       canOpenTopic: false,
       detail,
       onOpenReply,
-      onReplyClose,
       onReplyContentChange,
-      onReplySnapshot,
       onSubmitReply,
       onUploadReplyImage: jest.fn(),
       replyBusy: false,
@@ -1775,8 +1147,13 @@ describe('notification screens', () => {
     });
     expect(view.getByText(formatDateTime('2026-08-03T10:00:00Z'))).toBeTruthy();
     expect(view.getByText(formatDateTime('2026-08-03T10:01:00Z'))).toBeTruthy();
-    await fireEvent(view.getByTestId('notification-detail-scroll'), 'contentSizeChange', 360, 640);
-    await waitFor(() => expect(scrollToEnd).toHaveBeenCalledWith({ animated: false }));
+    const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
+    try {
+      await fireEvent(view.getByTestId('notification-detail-scroll'), 'contentSizeChange', 360, 640);
+      await waitFor(() => expect(scrollToEnd).toHaveBeenCalledWith({ animated: false }));
+    } finally {
+      scrollToEnd.mockRestore();
+    }
     expect(view.getByText('原站仅提供最近 20 条聊天记录。')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('继续编辑私信草稿'));
     expect(onOpenReply).toHaveBeenCalledTimes(1);
@@ -1788,12 +1165,7 @@ describe('notification screens', () => {
     await fireEvent(webView, 'loadEnd');
     await waitFor(() =>
       expect(
-        webView.props.postMessageMock.mock.calls
-          .map(([message]: [string]) => JSON.parse(message))
-          .some(
-            (message: { type: string; payload?: { markdown?: string } }) =>
-              message.type === 'INIT' && message.payload?.markdown === '保留草稿'
-          )
+        composerHostMessages(view).some((message) => message.type === 'INIT' && message.payload.markdown === '保留草稿')
       ).toBe(true)
     );
     await emitComposerMessage(webView, { type: 'READY', payload: { revision: 0 } });
@@ -1810,50 +1182,6 @@ describe('notification screens', () => {
     const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
     await emitComposerMessage(webView, composerSnapshot('新草稿', { requestId: request?.payload.requestId }));
     await waitFor(() => expect(onSubmitReply).toHaveBeenCalledTimes(1));
-
-    onReplyClose.mockClear();
-    onReplySnapshot.mockClear();
-    await fireEvent.press(view.getByLabelText('取消'));
-    const closeRequest = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
-    await emitComposerMessage(webView, composerSnapshot('关闭前草稿', { requestId: closeRequest?.payload.requestId }));
-    await waitFor(() => expect(onReplyClose).toHaveBeenCalledTimes(1));
-    expect(onReplySnapshot).toHaveBeenCalledTimes(1);
-
-    await view.unmount();
-    const linuxDoView = await render(
-      <NotificationDetailScreen
-        {...props}
-        detail={{ ...detail, notification: { ...detail.notification, source: 'linuxdo' } }}
-        discourseEmojiUrls={{ party_parrot: 'https://example.com/party.png' }}
-        replyVisible
-      />
-    );
-    const linuxDoWebView = linuxDoView.getByTestId('structured-composer-webview');
-    await fireEvent(linuxDoWebView, 'loadEnd');
-    await waitFor(() =>
-      expect(
-        linuxDoWebView.props.postMessageMock.mock.calls
-          .map(([message]: [string]) => JSON.parse(message))
-          .find((message: { type: string }) => message.type === 'INIT')?.payload.discourseEmoji
-      ).toEqual([{ name: 'party_parrot', url: 'https://example.com/party.png' }])
-    );
-
-    await linuxDoView.unmount();
-    const yaohuoView = await render(
-      <NotificationDetailScreen
-        {...props}
-        detail={{
-          ...detail,
-          notification: { ...detail.notification, source: 'yaohuo' },
-          reply: { format: 'plain-text' }
-        }}
-        replyVisible
-      />
-    );
-    expect(yaohuoView.getByLabelText('私信回复内容')).toBeTruthy();
-    expect(yaohuoView.queryByLabelText('表情')).toBeNull();
-    expect(yaohuoView.getByLabelText('图片')).toBeTruthy();
-    scrollToEnd.mockRestore();
   });
 
   it.each(['snapshot', 'error', 'unmount', 'reopen', 'retry', 'confirmed-draft', 'edited-after-failure'] as const)(
@@ -1862,7 +1190,7 @@ describe('notification screens', () => {
       const onReplyClose = jest.fn();
       const backAfterClose = jest.fn();
       const closeRequest = React.createRef<() => void>();
-      const onReplySnapshot = jest.fn();
+      const onReplyContentChange = jest.fn();
       const detail = privateMessageDetail();
       const screen = (visible: boolean) =>
         detailScreen(detail, {
@@ -1872,7 +1200,7 @@ describe('notification screens', () => {
           onReplyClose,
           replyCloseRequestRef: closeRequest,
           onBackAfterReplyClose: backAfterClose,
-          onReplySnapshot
+          onReplyContentChange
         });
       const view = await render(screen(true));
       const webView = view.getByTestId('structured-composer-webview');
@@ -1933,7 +1261,7 @@ describe('notification screens', () => {
         }
         await reply(oldRequest, outcome === 'error');
       }
-      expectNoCalls({ onReplySnapshot, onReplyClose });
+      expectNoCalls({ onReplyContentChange, onReplyClose });
       await fireEvent.press(view.getByLabelText('取消'));
       expect(requests()).toHaveLength(2);
       const currentRequest = requests()[1]!.payload.requestId;
@@ -1950,7 +1278,7 @@ describe('notification screens', () => {
   it('snapshots exactly once before route blur closes the structured composer', async () => {
     const onCancelReplyUpload = jest.fn();
     const onReplyClose = jest.fn();
-    const onReplySnapshot = jest.fn();
+    const onReplyContentChange = jest.fn();
     const closeRequest = React.createRef<() => void>();
     const detail = privateMessageDetail();
     const view = await render(
@@ -1961,7 +1289,7 @@ describe('notification screens', () => {
         replyVisible: true,
         routeActive: true,
         onReplyClose,
-        onReplySnapshot
+        onReplyContentChange
       })
     );
     const webView = view.getByTestId('structured-composer-webview');
@@ -1983,15 +1311,14 @@ describe('notification screens', () => {
         replyVisible: true,
         routeActive: false,
         onReplyClose,
-        onReplySnapshot
+        onReplyContentChange
       })
     );
-    const requests = composerHostMessages(view).filter((message) => message.type === 'REQUEST_SNAPSHOT');
+    const messages = composerHostMessages(view);
+    const requests = messages.filter((message) => message.type === 'REQUEST_SNAPSHOT');
     expect(requests).toHaveLength(1);
     expect(onReplyClose).not.toHaveBeenCalled();
-    const snapshotCall = webView.props.postMessageMock.mock.calls.findIndex(
-      ([raw]: [string]) => JSON.parse(raw).type === 'REQUEST_SNAPSHOT'
-    );
+    const snapshotCall = messages.findIndex((message) => message.type === 'REQUEST_SNAPSHOT');
     expect(onCancelReplyUpload).toHaveBeenCalledTimes(1);
     expect(onCancelReplyUpload.mock.invocationCallOrder[0]).toBeLessThan(
       webView.props.postMessageMock.mock.invocationCallOrder[snapshotCall]
@@ -2003,7 +1330,7 @@ describe('notification screens', () => {
     );
 
     await waitFor(() => expect(onReplyClose).toHaveBeenCalledTimes(1));
-    expect(onReplySnapshot).toHaveBeenCalledTimes(1);
+    expect(onReplyContentChange).toHaveBeenCalledTimes(1);
   });
 
   it.each(
@@ -2099,104 +1426,5 @@ describe('notification screens', () => {
 
     expect(StyleSheet.flatten(view.getByText('WZ-NS-RENDER').props.style).fontWeight).toBe('700');
     expect(view.getByLabelText('ac04')).toBeTruthy();
-  });
-
-  function renderSettings(overrides: Partial<SettingsScreenProps>) {
-    return render(<NotificationSettingsScreen {...settingsProps(overrides)} />);
-  }
-
-  it('shows notification settings only for enabled sources in user order', async () => {
-    const view = await renderSettings({ enabledSources: ['linuxdo', 'nodeseek'] });
-
-    const sourceToggles = view
-      .getAllByRole('switch')
-      .map((element) => element.props.accessibilityLabel as string)
-      .filter((label) => label !== 'Android 消息通知');
-    expect(sourceToggles).toEqual(['linux.do 消息通知', 'NodeSeek 消息通知']);
-    expect(view.queryByLabelText('妖火 消息通知')).toBeNull();
-  });
-
-  it('forwards every source toggle', async () => {
-    const onToggleSource = jest.fn();
-    const view = await renderSettings({ onToggleSource });
-
-    for (const [label, source] of [
-      ['NodeSeek', 'nodeseek'],
-      ['linux.do', 'linuxdo'],
-      ['妖火', 'yaohuo']
-    ] as const) {
-      await fireEvent(view.getByLabelText(`${label} 消息通知`), 'valueChange', true);
-      expect(onToggleSource).toHaveBeenLastCalledWith(source, true);
-    }
-  });
-
-  it('keeps a signed-in LinuxDo notification source available while its account check runs', async () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        linuxdo: createLoggedInSession('linuxdo', {
-          isVerifying: true,
-          currentUser: testForumUser('linuxdo', '7', 'temple-user')
-        })
-      })
-    );
-    const view = await renderSettings({ sessions });
-
-    expect(view.getByTestId('notification-source-switch-linuxdo').props.disabled).toBe(false);
-    expect(view.queryByText('账号状态暂不可确认')).toBeNull();
-    expect(view.getAllByText('未登录')).toHaveLength(2);
-  });
-
-  it('shows terminal unknown as retryable instead of logged out', async () => {
-    const sessions = projectTestAccountSessions(createSiteSessionStates());
-    sessions.yaohuo = { ...sessions.yaohuo, identityTrust: 'unknown' };
-    const view = await renderSettings({ sessions });
-
-    expect(view.getByText('账号状态暂不可确认')).toBeTruthy();
-    expect(view.getAllByText('未登录')).toHaveLength(2);
-  });
-
-  it('keeps denied permission intent visible and offers system settings', async () => {
-    const onOpenSystemSettings = jest.fn();
-    const view = await renderSettings({ permission: 'denied', onOpenSystemSettings });
-
-    expect(view.getByText('系统通知权限未开启')).toBeTruthy();
-    expect(view.getByText(/开启应用通知和「消息通知」类别/)).toBeTruthy();
-    await fireEvent.press(view.getByText('打开系统设置'));
-    expect(onOpenSystemSettings).toHaveBeenCalledTimes(1);
-  });
-
-  it('distinguishes system permission read failure from user denial in notification settings', async () => {
-    const onRetryInitialization = jest.fn();
-    const view = await renderSettings({
-      permission: 'unavailable',
-      state: { ...notificationState(), globalEnabled: true },
-      onRetryInitialization
-    });
-
-    expect(view.getByText('系统通知权限读取失败')).toBeTruthy();
-    expectNoTexts(view, '系统通知权限未开启', '打开系统设置');
-    await fireEvent.press(view.getByText('重试通知初始化'));
-    expect(onRetryInitialization).toHaveBeenCalledTimes(1);
-  });
-
-  it('offers continue requesting permission while enabled intent has not started Android permission prompt and switches to system settings once started', async () => {
-    const onOpenSystemSettings = jest.fn();
-    const onRequestPermission = jest.fn();
-    const props = settingsProps({ permission: 'denied', onOpenSystemSettings, onRequestPermission });
-    const settings = (androidPermissionRequestStarted: boolean) => (
-      <NotificationSettingsScreen {...props} state={{ ...notificationState(true), androidPermissionRequestStarted }} />
-    );
-    const view = await render(settings(false));
-    expectTexts(view, '系统通知权限未开启', '继续申请权限');
-    expect(view.queryByText('打开系统设置')).toBeNull();
-    await fireEvent.press(view.getByText('继续申请权限'));
-    expect(onRequestPermission).toHaveBeenCalledTimes(1);
-    expect(onOpenSystemSettings).not.toHaveBeenCalled();
-
-    await view.rerender(settings(true));
-    expect(view.queryByText('继续申请权限')).toBeNull();
-    expect(view.getByText('打开系统设置')).toBeTruthy();
-    await fireEvent.press(view.getByText('打开系统设置'));
-    expect(onOpenSystemSettings).toHaveBeenCalledTimes(1);
   });
 });

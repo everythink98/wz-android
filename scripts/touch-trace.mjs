@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { prepareDeviceEvidence, withAndroidGestures } from './agent-device-runtime.mjs';
@@ -13,7 +14,10 @@ export function withScrollBoundarySession(action) {
   const evidence = path.resolve(output);
   prepareDeviceEvidence(evidence);
   const adb = (...args) =>
-    execFileSync(path.join(sdk, 'platform-tools/adb'), ['-s', serial, ...args], { encoding: 'utf8' });
+    execFileSync(path.join(sdk, 'platform-tools/adb'), ['-s', serial, ...args], {
+      env: unsignedReleaseChildEnv(process.env, {}),
+      encoding: 'utf8'
+    });
   return withAndroidGestures(serial, ({ run: device }) => action({ sdk, serial, evidence, adb, device }), {
     sessionName
   });
@@ -22,17 +26,22 @@ export function withScrollBoundarySession(action) {
 export function compileTouchTrace(sdk, evidence) {
   const java = (name) => (process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', name) : name);
   const androidJar = path.join(sdk, 'platforms/android-35/android.jar');
-  execFileSync(java('javac'), ['-cp', androidJar, '-d', evidence, 'tests/device/TouchTrace.java']);
-  execFileSync(java('java'), [
-    '-cp',
-    path.join(sdk, 'build-tools/36.0.0/lib/d8.jar'),
-    'com.android.tools.r8.D8',
-    '--lib',
-    androidJar,
-    '--output',
-    path.join(evidence, 'touch.jar'),
-    path.join(evidence, 'TouchTrace.class')
-  ]);
+  const env = unsignedReleaseChildEnv(process.env, {});
+  execFileSync(java('javac'), ['-cp', androidJar, '-d', evidence, 'tests/device/TouchTrace.java'], { env });
+  execFileSync(
+    java('java'),
+    [
+      '-cp',
+      path.join(sdk, 'build-tools/36.0.0/lib/d8.jar'),
+      'com.android.tools.r8.D8',
+      '--lib',
+      androidJar,
+      '--output',
+      path.join(evidence, 'touch.jar'),
+      path.join(evidence, 'TouchTrace.class')
+    ],
+    { env }
+  );
 }
 
 export function touchTraceTimes(delivered, points, driftMessage, countMessage) {

@@ -22,26 +22,26 @@ vi.mock('@/sources/nodeseek/accountStatus', () => ({
 import { acceptForumReadResponse, registerForumReadResponseEvidence } from './forumSourceReadAttempt';
 import { readAccountStatus } from './accountRead';
 import { createTestSiteSession } from '../../tests/helpers/accountSessions';
+import { htmlResponse, withResponseUrl } from '../../tests/helpers/jsonResponse';
+import { yaohuoLoginWithTurnstile } from '../../tests/helpers/yaohuoLogin';
 
 describe('forum Account read-attempt ownership', () => {
-  it('turns only a raw Account HTTP 401 into terminal anonymous evidence', async () => {
-    accountStatusMocks.nodeseek.mockRejectedValueOnce(
-      Object.assign(new Error('登录状态已失效'), { status: 401, reason: 'http-401' })
-    );
-    const options = {
-      fetcher: vi.fn<Fetcher>(),
-      linuxDoUserAgent: 'LinuxDo UA',
-      nodeSeekUserAgent: 'NodeSeek UA',
-      readManagedCookieHeader: async () => ({ status: 'ok' as const, header: '' }),
-      signal: new AbortController().signal
-    };
+  it('expires a Yaohuo account only for a same-origin 401 without a challenge', async () => {
+    const login = 'https://www.yaohuo.me/waplogin.aspx?siteid=1000';
+    const read = (status: number, url = login, extra = '') =>
+      readAccountStatus('yaohuo', {
+        fetcher: async () => withResponseUrl(htmlResponse(yaohuoLoginWithTurnstile + extra, { status }), url),
+        linuxDoUserAgent: 'LinuxDo UA',
+        nodeSeekUserAgent: 'NodeSeek UA',
+        readManagedCookieHeader: async () => ({ status: 'ok', header: '' }),
+        signal: new AbortController().signal
+      });
 
-    await expect(readAccountStatus('nodeseek', options)).resolves.toMatchObject({
-      session: { site: 'nodeseek', status: 'expired' }
-    });
-
-    accountStatusMocks.nodeseek.mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
-    await expect(readAccountStatus('nodeseek', options)).rejects.toMatchObject({ status: 403 });
+    await expect(read(401)).resolves.toMatchObject({ session: { status: 'expired' } });
+    await expect(read(200)).resolves.toMatchObject({ session: { status: 'anonymous' } });
+    await expect(read(403)).rejects.toMatchObject({ status: 403 });
+    await expect(read(401, login, '<form id="challenge-form"></form>')).rejects.toMatchObject({ reason: 'cloudflare' });
+    await expect(read(401, 'https://other.example/waplogin.aspx')).rejects.toThrow();
   });
 
   it.each(['linuxdo', 'nodeseek'] as const)(

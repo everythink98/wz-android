@@ -1,7 +1,9 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback } from 'react';
+import { useDraftState } from '@/ui/hooks/useDraftState';
 import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { useIsFocused, useNavigation } from '@react-navigation/native';
 import { errorMessage } from '@/platform/network/errors';
+import { accountCheck } from '@/domain/session/siteSessionState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { NotificationSettingsScreen } from './NotificationSettingsScreen';
@@ -12,8 +14,7 @@ export function NotificationSettingsRoute() {
   const navigation = useNavigation();
   const runtime = useNotificationSettingsRuntime();
   const latestRuntimeRef = useCommittedRef(runtime);
-  const [busy, setBusy] = useState(false);
-  const operation = useRef<{ phase: 'idle' | 'confirming' | 'running' }>({ phase: 'idle' });
+  const [operation, currentOperation, setOperation] = useDraftState<{ phase: 'confirming' | 'running' } | null>(null);
   const focused = useIsFocused();
   const visit = useScopedVisit(focused ? 'settings' : null);
   const current = useCallback(() => visit.isCurrent() && navigation.isFocused(), [navigation, visit]);
@@ -21,29 +22,22 @@ export function NotificationSettingsRoute() {
   const confirmationSignal = useDialogSignal(focused ? visit : null);
   const run = useCallback(
     (task: (current: () => boolean) => Promise<unknown>) => {
-      if (!current() || operation.current.phase !== 'idle') return;
-      operation.current = { phase: 'running' };
-      setBusy(true);
+      if (!current() || currentOperation.current) return;
+      setOperation({ phase: 'running' });
       void task(current)
         .catch((error) => {
           if (current()) latestRuntimeRef.current.notify(errorMessage(error));
         })
-        .finally(() => {
-          operation.current = { phase: 'idle' };
-          setBusy(false);
-        });
+        .finally(() => setOperation(null));
     },
-    [current, latestRuntimeRef]
+    [current, latestRuntimeRef, currentOperation, setOperation]
   );
   const notifyPermissionOutcome = useCallback(
     (outcome: NotificationOperationOutcome, enabled: boolean) => {
       if (!enabled) return;
-      if (outcome.status === 'invalidated') return;
-      if (outcome.status === 'permission-read-failed') {
+      if (outcome === 'unavailable') {
         latestRuntimeRef.current.notify('系统通知权限读取失败，已保留你的设置，请重试通知初始化');
-        return;
-      }
-      if (!outcome.granted) {
+      } else if (outcome === 'denied') {
         latestRuntimeRef.current.notify('系统通知权限未开启，已保留你的设置');
       }
     },
@@ -58,12 +52,12 @@ export function NotificationSettingsRoute() {
         });
       if (enabled && !runtime.state.hasOptedIn) {
         const signal = confirmationSignal();
-        if (!signal || !current() || operation.current.phase !== 'idle') return;
+        if (!signal || !current() || currentOperation.current) return;
         const confirmation = { phase: 'confirming' } as const;
-        operation.current = confirmation;
+        setOperation(confirmation);
         const retire = () => {
-          if (operation.current !== confirmation) return false;
-          operation.current = { phase: 'idle' };
+          if (currentOperation.current !== confirmation) return false;
+          setOperation(null);
           return true;
         };
         AppDialog.confirm(
@@ -81,7 +75,7 @@ export function NotificationSettingsRoute() {
       }
       apply();
     },
-    [confirmationSignal, current, notifyPermissionOutcome, run, runtime]
+    [confirmationSignal, current, notifyPermissionOutcome, run, runtime, currentOperation, setOperation]
   );
   return (
     <NotificationSettingsScreen
@@ -89,7 +83,7 @@ export function NotificationSettingsRoute() {
       onRetryInitialization={() => run(runtime.retryInitialization)}
       backgroundEnabled={runtime.backgroundEnabled}
       backgroundError={runtime.backgroundError}
-      busy={busy || !runtime.ready}
+      busy={operation?.phase === 'running' || !runtime.ready}
       enabledSources={runtime.visibleNotificationSources}
       permission={runtime.permission}
       sessions={runtime.sessions}
@@ -104,7 +98,19 @@ export function NotificationSettingsRoute() {
         })
       }
       onToggleGlobal={toggleGlobal}
-      onToggleSource={(source, enabled) => run(() => runtime.setSourceEnabled(source, enabled))}
+      onToggleSource={(source, enabled) =>
+        run(async (current) => {
+          if (enabled && accountCheck(runtime.sessions[source]).required) {
+            const result = await runtime.reconcileAccountStatus(source);
+            if (!current() || !latestRuntimeRef.current.visibleNotificationSources.includes(source)) return;
+            if (result.status !== 'same') {
+              if (result.status === 'unknown') runtime.notify(result.error);
+              return;
+            }
+          }
+          await runtime.setSourceEnabled(source, enabled);
+        })
+      }
     />
   );
 }

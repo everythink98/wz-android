@@ -8,7 +8,7 @@ import {
   getReplyKey
 } from '@/features/topic/model/replyListModel';
 import { prepareReplyContent, type CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
-import type { Reply, Source } from '@/domain/forum/models';
+import type { Reply } from '@/domain/forum/models';
 import type { TopicActionDecision, TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
 
 const readerData = createEmptyReaderData();
@@ -21,10 +21,7 @@ function buildVirtualizedReplyItems(options: Parameters<typeof buildVirtualizedR
   return buildVirtualizedReplyItemsFromPlan({
     ...options,
     loadedQuotedReplies: Object.fromEntries(
-      Object.entries(options.loadedQuotedReplies).map(([key, reply]) => [
-        key,
-        prepareReplyContent(reply, key.split(':')[0] as Source)
-      ])
+      Object.entries(options.loadedQuotedReplies).map(([key, reply]) => [key, prepareReplyContent(reply, source)])
     ),
     replies: options.replies.map((reply) => prepareReplyContent(reply, source)),
     repliesByFloor: new Map(

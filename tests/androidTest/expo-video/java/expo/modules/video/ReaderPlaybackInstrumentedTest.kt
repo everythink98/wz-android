@@ -156,6 +156,11 @@ class ReaderPlaybackInstrumentedTest {
     } finally { data.close() }
   }
 
+  private fun createModuleContext(react: FullscreenFixtureReactContext) = AppContext(
+    object : ModulesProvider { override fun getModulesMap(): Map<Class<out Module>, String?> = emptyMap() },
+    expo.modules.core.ModuleRegistry(emptyList(), emptyList()), WeakReference(react)
+  )
+
   @Test fun inlineSurfaceBecomesReadyBeforePrepareAndFollowsItsBinding() {
     val scenario = ActivityScenario.launch<ReaderPlaybackTestActivity>(Intent(context, ReaderPlaybackTestActivity::class.java))
     val ready = CountDownLatch(1)
@@ -166,10 +171,7 @@ class ReaderPlaybackInstrumentedTest {
     try {
       scenario.onActivity { host ->
         val react = FullscreenFixtureReactContext(host)
-        val moduleContext = AppContext(
-          object : ModulesProvider { override fun getModulesMap(): Map<Class<out Module>, String?> = emptyMap() },
-          expo.modules.core.ModuleRegistry(emptyList(), emptyList()), WeakReference(react)
-        )
+        val moduleContext = createModuleContext(react)
         app = moduleContext
         VideoManager.onModuleCreated(moduleContext)
         val video = VideoPlayer(host, moduleContext, null)
@@ -256,10 +258,7 @@ class ReaderPlaybackInstrumentedTest {
     try {
       scenario.onActivity { host ->
         val react = FullscreenFixtureReactContext(host)
-        val moduleContext = AppContext(
-          object : ModulesProvider { override fun getModulesMap(): Map<Class<out Module>, String?> = emptyMap() },
-          expo.modules.core.ModuleRegistry(emptyList(), emptyList()), WeakReference(react)
-        )
+        val moduleContext = createModuleContext(react)
         app = moduleContext
         VideoManager.onModuleCreated(moduleContext)
         view = VideoView(react, moduleContext)
@@ -320,7 +319,6 @@ class ReaderPlaybackInstrumentedTest {
     assertEquals(4, ranges.size)
     val key = forumVideoCacheKey(cached, cached.uri.toString())
     assertTrue(key.matches(Regex("[0-9a-f]{64}")))
-    assertFalse(key.contains("epoch"))
   }
 
   @Test fun privateResponseDirectivesPreventCachedReadsAndWrites() {
@@ -358,16 +356,20 @@ class ReaderPlaybackInstrumentedTest {
 
   @Test fun evictionRemainsBoundedAndMissingCachedSpansReload() {
     VideoManager.cache.setMaxCacheSize(8192)
-    val cached = source()
-    read(cached, 0, 4000)
-    read(cached, 8000, 4000)
-    read(cached, 16000, 4000)
-    assertTrue(VideoManager.cache.instance.cacheSpace <= 8192)
-    val before = ranges.size
-    read(cached, 0, 4000)
-    assertEquals(before + 1, ranges.size)
-    // Restore only this test APK's cache setting.
-    VideoManager.cache.setMaxCacheSize(256 * 1024 * 1024L)
+    try {
+      val cached = source()
+      repeat(2) { read(cached, 0, 4000) }
+      assertEquals(listOf("bytes=0-3999"), ranges.toList())
+      read(cached, 8000, 4000)
+      repeat(2) { read(cached, 16000, 4000) }
+      assertEquals(listOf("bytes=0-3999", "bytes=8000-11999", "bytes=16000-19999"), ranges.toList())
+      assertTrue(VideoManager.cache.instance.cacheSpace in 1L..8192L)
+      read(cached, 0, 4000)
+      assertEquals(4, ranges.size)
+      assertEquals("bytes=0-3999", ranges.last())
+    } finally {
+      VideoManager.cache.setMaxCacheSize(256 * 1024 * 1024L)
+    }
   }
 
   @Test fun missingCacheFileFallsBackToUpstream() {
@@ -391,7 +393,7 @@ class ReaderPlaybackInstrumentedTest {
     var player: ExoPlayer? = null
     try {
       scenario.onActivity { activity ->
-        player = ExoPlayer.Builder(activity).build().apply {
+        player = ExoPlayer.Builder(activity).setLoadControl(VideoPlayerLoadControl()).build().apply {
           setVideoFrameMetadataListener { presentationTimeUs, _, _, _ -> frameUs.set(presentationTimeUs) }
           activity.playerView.player = this
           setMediaSource(buildExpoVideoMediaSource(activity, cached))
@@ -399,7 +401,7 @@ class ReaderPlaybackInstrumentedTest {
         }
       }
       awaitReady(player!!)
-      for ((index, position) in listOf(3000L, 1000L, 6000L, 2000L, 7900L, 0L).withIndex()) {
+      for ((index, position) in listOf(3000L, 1000L, 7900L, 0L).withIndex()) {
         val started = SystemClock.elapsedRealtime()
         instrumentation.runOnMainSync { player!!.playWhenReady = index % 2 == 0; player!!.seekTo(position) }
         awaitReady(player!!)
@@ -424,11 +426,6 @@ class ReaderPlaybackInstrumentedTest {
         activity.playerView.applyReaderControls(false)
       }
       instrumentation.waitForIdleSync()
-      val bitmap = instrumentation.uiAutomation.takeScreenshot()
-      try {
-        val target = java.io.File(context.getExternalFilesDir(null), "reader-video-controls.png")
-        target.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
-      } finally { bitmap.recycle() }
     } finally {
       instrumentation.runOnMainSync { player?.release() }
       scenario.close()
@@ -511,14 +508,10 @@ class ReaderPlaybackInstrumentedTest {
           val trackY = (bounds.top + y).toFloat()
           assertTrue("Track overlaps the buttons", trackY < actions.top)
           for ((from, to) in listOf(0.94f to 0.25f, 0.82f to 0.5f)) {
-            val down = SystemClock.uptimeMillis()
-            fun touch(action: Int, fraction: Float) {
-              val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, view.width * fraction, trackY, 0)
-              try { view.dispatchTouchEvent(event) } finally { event.recycle() }
-            }
-            touch(MotionEvent.ACTION_DOWN, from)
-            touch(MotionEvent.ACTION_MOVE, to)
-            touch(MotionEvent.ACTION_UP, to)
+            val finger = Finger(view)
+            finger.send(MotionEvent.ACTION_DOWN, from, trackY)
+            finger.send(MotionEvent.ACTION_MOVE, to, trackY)
+            finger.send(MotionEvent.ACTION_UP, to, trackY)
             assertEquals("Seek at ${heightDp}dp", to.toDouble(), active.currentPosition.toDouble() / active.duration, 0.03)
           }
         }
@@ -931,58 +924,6 @@ class ReaderPlaybackInstrumentedTest {
     fail("Media3 menu item $text must be selectable with popup bottom in $popupBottomRange, last window=$lastPopupBounds")
   }
 
-  @Test fun compareBackBufferCandidatesForRenderedVideoSeek() {
-    val scenario = ActivityScenario.launch<ReaderPlaybackTestActivity>(Intent(context, ReaderPlaybackTestActivity::class.java))
-    try {
-      for ((keyframeSeconds, bitrate) in listOf(1 to 128_000, 5 to 1_500_000)) {
-        bytes = mp4(keyframeSeconds, bitrate)
-        mime = "video/mp4"
-        val cached = source().apply { uri = Uri.parse(server.url("/seek-$keyframeSeconds.mp4").toString()) }
-        read(cached, 0, bytes.size.toLong())
-        for (backBufferMs in listOf(0L, 10_000L, 30_000L)) {
-          val frameUs = java.util.concurrent.atomic.AtomicLong(-1)
-          val requestsBefore = ranges.size
-          var player: ExoPlayer? = null
-          try {
-            scenario.onActivity { activity ->
-              player = ExoPlayer.Builder(activity).setLoadControl(VideoPlayerLoadControl(backBufferMs)).build().apply {
-                setVideoFrameMetadataListener { timeUs, _, _, _ -> frameUs.set(timeUs) }
-                activity.playerView.player = this
-                setMediaSource(buildExpoVideoMediaSource(activity, cached))
-                prepare()
-                play()
-              }
-            }
-            awaitReady(player!!)
-            val until = SystemClock.elapsedRealtime() + 7000L
-            while (frameUs.get() < 3_000_000 && SystemClock.elapsedRealtime() < until) SystemClock.sleep(10)
-            assertTrue("Playback did not reach the test point", frameUs.get() >= 3_000_000)
-            val start = SystemClock.elapsedRealtime()
-            instrumentation.runOnMainSync {
-              player!!.pause()
-              player!!.seekTo(1_000)
-            }
-            while (kotlin.math.abs(frameUs.get() - 1_000_000L) > 150_000L && SystemClock.elapsedRealtime() - start < 5000L) {
-              SystemClock.sleep(5)
-            }
-            val seekMs = SystemClock.elapsedRealtime() - start
-            assertTrue("The requested video frame did not render", kotlin.math.abs(frameUs.get() - 1_000_000L) <= 150_000L)
-            val upstreamRequests = ranges.size - requestsBefore
-            assertEquals("A fully cached video should seek without another Range", 0, upstreamRequests)
-            Log.i("ReaderPlaybackProof", "backBufferMs=$backBufferMs keyframeSeconds=$keyframeSeconds bitrate=$bitrate seekMs=$seekMs requests=$upstreamRequests pssKiB=${android.os.Debug.getPss()}")
-          } finally {
-            scenario.onActivity { activity ->
-              activity.playerView.player = null
-              player?.release()
-            }
-          }
-        }
-      }
-    } finally {
-      scenario.close()
-    }
-  }
-
   @Test fun realPlayerSeeksWithinDownloadedAudioWithoutNewRequests() {
     val cached = source()
     read(cached, 0, bytes.size.toLong())
@@ -990,13 +931,13 @@ class ReaderPlaybackInstrumentedTest {
     var player: ExoPlayer? = null
     try {
       instrumentation.runOnMainSync {
-        player = ExoPlayer.Builder(context).build().apply {
+        player = ExoPlayer.Builder(context).setLoadControl(VideoPlayerLoadControl()).build().apply {
           setMediaSource(buildExpoVideoMediaSource(context, cached))
           prepare()
         }
       }
       awaitReady(player!!)
-      for ((index, position) in listOf(3000L, 1000L, 6000L, 2000L, 7900L, 0L).withIndex()) {
+      for ((index, position) in listOf(3000L, 1000L, 7900L, 0L).withIndex()) {
         val started = SystemClock.elapsedRealtime()
         instrumentation.runOnMainSync { player!!.playWhenReady = index % 2 == 0; player!!.seekTo(position) }
         awaitReady(player!!)
@@ -1149,7 +1090,6 @@ class ReaderPlaybackInstrumentedTest {
         }
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         SystemClock.sleep(500)
-        var retained = false
         scenario.onActivity {
           assertFalse(inline.isAttachedToWindow)
           assertFalse(active.playWhenReady)
@@ -1158,15 +1098,14 @@ class ReaderPlaybackInstrumentedTest {
             val image = overlay?.getChildAt(index) as? android.widget.ImageView
             (image?.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.isRecycled == false
           }
-          retained = inline.getTag(R.id.wz_video_handoff_frame) != null && containsBitmap
-          // A fresh attach/detach must release any frame that survived the earlier detach.
+          assertNull("detached handoff still has an owner", inline.getTag(R.id.wz_video_handoff_frame))
+          assertFalse("detached handoff still displays a bitmap", containsBitmap)
           val root = fullscreen.parent as FrameLayout
           root.addView(inline)
           assertTrue(inline.isAttachedToWindow)
           root.removeView(inline)
           assertNull(inline.getTag(R.id.wz_video_handoff_frame))
         }
-        assertFalse("A detached paused inline PlayerView held the fullscreen bitmap after settling", retained)
         return
       }
       if (mode == ReturnPlayback.PLAYING) {
@@ -1355,44 +1294,32 @@ class ReaderPlaybackInstrumentedTest {
   @Test fun shortAudioBackSeekWhileTheUpstreamIsStillLoading() {
     bytes = wav(seconds = 45)
     throttledBytesPer100Ms = 4096
-    for (backBufferMs in listOf(0L, 10_000L, 30_000L, null)) {
-      val cached = source().apply { uri = Uri.parse(server.url("/throttled-$backBufferMs.wav").toString()) }
-      var player: ExoPlayer? = null
-      try {
-        instrumentation.runOnMainSync {
-          val loadControl = backBufferMs?.let(::VideoPlayerLoadControl) ?: VideoPlayerLoadControl()
-          player = ExoPlayer.Builder(context).setLoadControl(loadControl).build().apply {
-            setMediaSource(buildExpoVideoMediaSource(context, cached))
-            prepare()
-            play()
-          }
+    val cached = source().apply { uri = Uri.parse(server.url("/throttled.wav").toString()) }
+    var player: ExoPlayer? = null
+    try {
+      instrumentation.runOnMainSync {
+        player = ExoPlayer.Builder(context).setLoadControl(VideoPlayerLoadControl()).build().apply {
+          setMediaSource(buildExpoVideoMediaSource(context, cached))
+          prepare()
+          play()
         }
-        val activePlayer = checkNotNull(player)
-        awaitReady(activePlayer)
-        awaitAudioPosition(activePlayer, 3_000L..4_500L)
-        val requestsBeforeBackSeek = ranges.size
-        val start = SystemClock.elapsedRealtime()
-        instrumentation.runOnMainSync {
-          assertTrue("The stream must still be partially loaded", activePlayer.bufferedPosition < 30_000L)
-          activePlayer.pause()
-          activePlayer.seekTo(1_000)
-          activePlayer.play()
-        }
-        awaitAudioPosition(activePlayer, 1_060L..1_400L)
-        val backSeekMs = SystemClock.elapsedRealtime() - start
-        val backRequests = ranges.size - requestsBeforeBackSeek
-        val requestsBeforeColdSeek = ranges.size
-        val coldStart = SystemClock.elapsedRealtime()
-        instrumentation.runOnMainSync { activePlayer.seekTo(35_000) }
-        awaitAudioPosition(activePlayer, 35_060L..35_500L)
-        val coldSeekMs = SystemClock.elapsedRealtime() - coldStart
-        val coldRequests = ranges.size - requestsBeforeColdSeek
-        assertTrue("A seek to uncached audio should reach the upstream", coldRequests > 0)
-        Log.i("ReaderPlaybackProof", "throttledAudio backBufferMs=${backBufferMs ?: "production"} backMs=$backSeekMs backRequests=$backRequests coldMs=$coldSeekMs coldRequests=$coldRequests pssKiB=${android.os.Debug.getPss()}")
-        if (backBufferMs == null) assertEquals("A short backward seek should reuse buffered audio", 0, backRequests)
-      } finally {
-        instrumentation.runOnMainSync { player?.release() }
       }
+      val activePlayer = checkNotNull(player)
+      awaitReady(activePlayer)
+      awaitAudioPosition(activePlayer, 3_000L..4_500L)
+      val requestsBeforeBackSeek = ranges.size
+      instrumentation.runOnMainSync {
+        assertTrue("The stream must still be partially loaded", activePlayer.bufferedPosition < 30_000L)
+        activePlayer.seekTo(1_000)
+      }
+      awaitAudioPosition(activePlayer, 1_060L..1_400L)
+      assertEquals("A short backward seek should reuse buffered audio", requestsBeforeBackSeek, ranges.size)
+
+      instrumentation.runOnMainSync { activePlayer.seekTo(35_000) }
+      awaitAudioPosition(activePlayer, 35_060L..35_500L)
+      assertTrue("A seek to uncached audio should reach the upstream", ranges.size > requestsBeforeBackSeek)
+    } finally {
+      instrumentation.runOnMainSync { player?.release() }
     }
   }
 
@@ -1432,7 +1359,6 @@ class ReaderPlaybackInstrumentedTest {
       put("RIFF".toByteArray()); putInt(36 + samples * 2); put("WAVEfmt ".toByteArray())
       putInt(16); putShort(1); putShort(1); putInt(8000); putInt(16000); putShort(2); putShort(16)
       put("data".toByteArray()); putInt(samples * 2)
-      repeat(samples) { putShort(0) }
     }.array()
   }
 

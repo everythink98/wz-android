@@ -122,7 +122,11 @@ export async function persistTopicDraftAttachment({
     };
   } catch (error) {
     // This function created only this destination; never delete a picker original or another draft.
-    if (target.exists) target.delete();
+    try {
+      if (target.exists) target.delete();
+    } catch (cleanupError) {
+      recordDiagnosticError('media', 'delete', cleanupError);
+    }
     throw error;
   }
 }

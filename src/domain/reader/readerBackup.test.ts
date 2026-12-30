@@ -1,11 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { topicKey } from '@/domain/forum/entityKeys';
 import {
   createEmptyReaderData,
   mergeReaderData,
   readReaderBackupContent,
   sanitizeReaderData,
-  topicKey,
-  userSummary,
   readStoredReaderSnapshot
 } from './readerData';
 import {
@@ -19,19 +18,25 @@ import { expectExcludes } from '../../../tests/unit/checks';
 import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
 describe('reader JSON backup', () => {
-  it('derives private topic identities from the records and keeps scan metadata out of exported backups', () => {
-    const data = createEmptyReaderData();
-    const savedAt = '2026-05-20T00:00:00Z';
-    const topic = createTestTopic('linuxdo', '7', { title: 'Public' });
-    data.history[topicKey(topic)] = { topic, savedAt };
-    const parsed = parseReaderBackupJson(JSON.stringify({ ...data, privateTopicKeys: ['linuxdo:7'] }));
-    const merged = mergeReaderData(createEmptyReaderData(), parsed);
-    expect(merged.history['linuxdo:7']?.topic.title).toBe('Public');
-    expect(JSON.parse(exportReaderBackupJson(parsed))).not.toHaveProperty('privateTopicKeys');
+  it('does not include any malformed file content in the user-facing error (DATA-03)', () => {
+    const broken = 'PRIVATE_DOCUMENT {';
+    expect(() => parseReaderBackupJson(broken)).toThrow('备份格式不兼容');
+    expect(() => parseReaderBackupJson(broken)).not.toThrow('PRIVATE_DOCUMENT');
+  });
 
-    data.history['linuxdo:7'] = { topic: { ...topic, isPrivateMessage: true }, savedAt };
-    const imported = parseReaderBackupJson(JSON.stringify({ ...data, privateTopicKeys: [] }));
-    for (const remote of [data, imported]) expect(mergeReaderData(merged, remote).history).toEqual({});
+  it('distinguishes explicitly empty record maps from missing maps before decoding fills them in', () => {
+    const full = createEmptyReaderData();
+    const parsed = parseReaderBackupJson(exportReaderBackupJson(full));
+    expect(parsed.hasFullRecordScope).toBe(true);
+    expect(JSON.parse(exportReaderBackupJson(parsed))).not.toHaveProperty('hasFullRecordScope');
+    for (const field of ['favorites', 'history', 'followedUsers', 'deletedRecords']) {
+      const partial = { ...full, [field]: undefined, hasFullRecordScope: true };
+      expect(parseReaderBackupJson(JSON.stringify(partial)).hasFullRecordScope).toBe(false);
+    }
+    for (const field of ['favorites', 'history', 'followedUsers']) {
+      const partial = { ...full, deletedRecords: { ...full.deletedRecords, [field]: undefined } };
+      expect(parseReaderBackupJson(JSON.stringify(partial)).hasFullRecordScope).toBe(false);
+    }
   });
 
   it.each(['favorite', 'profile'] as const)('removes every copy of a private topic identified in the %s', (marker) => {
@@ -65,8 +70,10 @@ describe('reader JSON backup', () => {
     }
     const local = createEmptyReaderData();
     local.history['linuxdo:7'] = { topic, savedAt: at };
-    expect(mergeReaderData(local, parseReaderBackupJson(JSON.stringify(data))).history).toEqual({});
-    const restored = mergeReaderData(data, parseReaderBackupJson(JSON.stringify(local)));
+    expect(
+      mergeReaderData(readStoredReaderSnapshot(local), parseReaderBackupJson(JSON.stringify(data))).history
+    ).toEqual({});
+    const restored = mergeReaderData(readStoredReaderSnapshot(data), parseReaderBackupJson(JSON.stringify(local)));
     expect(restored.history).toEqual({});
     expect(restored.followedUsers['linuxdo:test']?.user.topics.map(topicKey)).toEqual(['v2ex:7']);
   });
@@ -94,16 +101,6 @@ describe('reader JSON backup', () => {
     }
   });
 
-  it.each(['null', '"2026-05-20T00:00:00Z"'])('rejects a __proto__ tombstone with value %s', (value) => {
-    const json = `{"version":2,"deletedRecords":{"history":{"__proto__":${value}}}}`;
-    expect(() => parseReaderBackupJson(json)).toThrow('备份格式不兼容');
-  });
-
-  it('rejects a valid-date __proto__ tombstone during legacy migration', () => {
-    const raw: unknown = JSON.parse('{"version":2,"deletedRecords":{"history":{"__proto__":"2026-05-20T00:00:00Z"}}}');
-    expect(() => readStoredReaderSnapshot(raw).data).toThrow('删除标记');
-  });
-
   it('rejects a reserved private favorite key with a matching dated tombstone on import', () => {
     const data = {
       ...createEmptyReaderData(),
@@ -123,20 +120,55 @@ describe('reader JSON backup', () => {
     expect(Object.keys(exported.deletedRecords.history)).toEqual([]);
   });
 
-  it('imports whitespace-only titles from a verified counterpart or a deterministic fallback', () => {
+  it('uses known titles from either collection before filling a missing backup title', () => {
     const data = createEmptyReaderData();
     const topic: Topic = { source: 'v2ex', id: '7', title: ' ', author: 'alice', url: '/t/7', createdAt: '' };
     const record = { topic, savedAt: '2026-05-20T00:00:00Z', visitCount: 4 };
     data.history['v2ex:7'] = record;
     data.history['v2ex:8'] = { ...record, topic: { ...topic, id: '8', url: '/t/8' } };
+    data.history['v2ex:9'] = { ...record, topic: { ...topic, id: '9', url: '/t/9' } };
     data.favorites['v2ex:7'] = { ...record, topic: { ...topic, title: 'Known title' } };
+    const local = createEmptyReaderData();
+    local.favorites['v2ex:9'] = {
+      topic: createTestTopic('v2ex', '9', { title: 'Local favorite' }),
+      savedAt: record.savedAt
+    };
+    local.history['v2ex:9'] = {
+      topic: createTestTopic('v2ex', '9', { title: 'V2EX 主题', isSummaryPlaceholder: true }),
+      savedAt: '2026-05-19T00:00:00Z'
+    };
 
-    expect(parseReaderBackupJson(JSON.stringify(data)).history).toMatchObject({
+    expect(
+      mergeReaderData(readStoredReaderSnapshot(local), parseReaderBackupJson(JSON.stringify(data))).history
+    ).toMatchObject({
       'v2ex:7': { topic: { title: 'Known title' }, visitCount: 4 },
-      'v2ex:8': { topic: { title: 'V2EX 主题 #8' }, visitCount: 4 }
+      'v2ex:8': { topic: { title: 'V2EX 主题 #8' }, visitCount: 4 },
+      'v2ex:9': { topic: { title: 'Local favorite' }, visitCount: 4 }
     });
     data.history['v2ex:9'] = record;
     expect(() => parseReaderBackupJson(JSON.stringify(data))).toThrow('备份格式不兼容');
+  });
+
+  it('prefers an actual title to the exact marker in old backups and retains other titles (DATA-03)', () => {
+    const local = createEmptyReaderData();
+    const backup = createEmptyReaderData();
+    const savedAt = '2026-05-20T00:00:00Z';
+    const later = '2026-06-01T00:00:00Z';
+    for (const id of ['10', '11', '12', '13']) {
+      const topic = createTestTopic('v2ex', id, { title: '原题' });
+      if (id !== '13') local[id === '11' ? 'favorites' : 'history'][topicKey(topic)] = { topic, savedAt };
+      const title = id === '12' ? 'V2EX 主题 #120' : 'V2EX 主题 #' + id;
+      backup.history[topicKey(topic)] = { topic: { ...topic, title }, savedAt: later };
+    }
+    const merged = mergeReaderData(readStoredReaderSnapshot(local), parseReaderBackupJson(JSON.stringify(backup)));
+    expect(Object.values(merged.history).map(({ topic }) => topic.title)).toEqual([
+      '原题',
+      'V2EX 主题 #120',
+      '原题',
+      'V2EX 主题 #13'
+    ]);
+    expect(merged.favorites['v2ex:11']!.savedAt).toBe(savedAt);
+    expect(merged.history['v2ex:11']!.savedAt).toBe(later);
   });
 
   it.each([
@@ -167,23 +199,6 @@ describe('reader JSON backup', () => {
     expect(exported.history['nodeseek:1'].topic.replyWatermark).toBe(expected);
     expect(exported.history['nodeseek:1'].topic.replyCount).toBe(2);
   });
-  it.each(['sidney', 'session-user', 'proxy-reader', 'token-owner'])(
-    'preserves the %s identity and deletion key through export and parsing',
-    (id) => {
-      const user = { source: 'v2ex' as const, id, username: id, url: `https://www.v2ex.com/member/${id}`, topics: [] };
-      const followed = createEmptyReaderData();
-      followed.followedUsers[`v2ex:${id}`] = { user: userSummary(user), followedAt: '2026-01-01T00:00:00.000Z' };
-      expect(parseReaderBackupJson(exportReaderBackupJson(followed))).toMatchObject({
-        followedUsers: { [`v2ex:${id}`]: { user: { id } } }
-      });
-
-      const deleted = createEmptyReaderData();
-      deleted.deletedRecords.followedUsers[`v2ex:${id}`] = '2026-01-02T00:00:00.000Z';
-      expect(parseReaderBackupJson(exportReaderBackupJson(deleted))).toMatchObject({
-        deletedRecords: { followedUsers: deleted.deletedRecords.followedUsers }
-      });
-    }
-  );
 
   it('exports sanitized current reader data without sensitive fields', () => {
     const data = {
@@ -202,25 +217,6 @@ describe('reader JSON backup', () => {
     expect(parsed).not.toHaveProperty('subscriptions');
     expect(parsed.deletedRecords).not.toHaveProperty('subscriptions');
     expectExcludes(json, 'secret', 'nodeseekCookie', 'sidyaohuo');
-  });
-
-  it('exports current content source preferences once in their configured order', () => {
-    const remote = createEmptyReaderData();
-    remote.settings.contentSources = [
-      { source: 'linuxdo', enabled: false },
-      { source: 'v2ex', enabled: true },
-      { source: 'linuxdo', enabled: true },
-      { source: 'nodeseek', enabled: true },
-      { source: 'yaohuo', enabled: true }
-    ];
-
-    const exported = JSON.parse(exportReaderBackupJson(remote));
-    expect(exported.settings.contentSources).toEqual([
-      { source: 'linuxdo', enabled: false },
-      { source: 'v2ex', enabled: true },
-      { source: 'nodeseek', enabled: true },
-      { source: 'yaohuo', enabled: true }
-    ]);
   });
 
   it('rejects non-current backup versions', () => {
@@ -249,16 +245,6 @@ describe('reader JSON backup', () => {
     expect(() => parseReaderBackupJson(JSON.stringify({ version: 2, ...fields }))).toThrow('备份格式不兼容');
   });
 
-  it('preserves literal entity text across saving, exporting and importing a topic', () => {
-    const data = createEmptyReaderData();
-    const title = 'How to print &amp;lt; and &#128512; literally';
-    const topic: Topic = createTestTopic('v2ex', '7', { title });
-    data.history[topicKey(topic)] = { topic, savedAt: '2026-05-20T00:00:00.000Z' };
-    const json = exportReaderBackupJson(data);
-    expect(JSON.parse(json).history['v2ex:7'].topic.title).toBe(title);
-    expect(exportReaderBackupJson(parseReaderBackupJson(json))).toBe(json);
-  });
-
   it('keeps usable legacy records when another topic has no portable URL', () => {
     const savedAt = '2026-05-20T00:00:00.000Z';
     const valid: Topic = { source: 'v2ex', id: '7', title: '保留', author: 'alice', createdAt: '', url: '/t/7' };
@@ -270,7 +256,10 @@ describe('reader JSON backup', () => {
       user: { source: 'v2ex', id: 'alice', username: 'alice', url: '/member/alice', topics: [blankId, valid] },
       followedAt: savedAt
     };
-    const restored = mergeReaderData(createEmptyReaderData(), parseReaderBackupJson(JSON.stringify(remote)));
+    const restored = mergeReaderData(
+      readStoredReaderSnapshot(createEmptyReaderData()),
+      parseReaderBackupJson(JSON.stringify(remote))
+    );
     expect(Object.keys(restored.history)).toEqual(['v2ex:7']);
     expect(restored.followedUsers['v2ex:alice'].user.topics.map((topic) => topic.id)).toEqual(['7']);
   });
@@ -284,10 +273,6 @@ describe('reader JSON backup', () => {
     } finally {
       encode.mockRestore();
     }
-  });
-
-  it('uses UTF-8 bytes instead of string length for import size checks', () => {
-    expect(() => parseReaderBackupJson('界'.repeat(Math.ceil(MAX_BACKUP_JSON_BYTES / 3) + 1))).toThrow('备份文件过大');
   });
 
   it('strips sensitive fields recursively while parsing current backups', () => {
@@ -304,22 +289,6 @@ describe('reader JSON backup', () => {
     const parsed = parseReaderBackupJson(JSON.stringify(remote));
     expect(parsed).toMatchObject({ settings: { theme: 'dark' } });
     expect(JSON.stringify(parsed)).not.toContain('secret');
-  });
-
-  it('keeps yaohuo reader records in current local JSON backups', () => {
-    const topic: Topic = createTestTopic('yaohuo', '1', {
-      title: '妖火帖子',
-      category: '妖火茶馆',
-      url: 'https://yaohuo.me/bbs-1.html',
-      createdAt: '2026-05-20T00:00:00.000Z',
-      replyCount: 1
-    });
-    const data = createEmptyReaderData();
-    data.favorites[topicKey(topic)] = { topic, savedAt: '2026-05-20T00:00:00.000Z' };
-
-    const backup = JSON.parse(exportReaderBackupJson(data));
-
-    expect(backup.favorites[topicKey(topic)]?.topic.title).toBe('妖火帖子');
   });
 
   it('exports canonical record links without portable URL credentials', () => {

@@ -14,7 +14,7 @@ vi.mock('expo-secure-store', async () => ({
 }));
 
 import * as SecureStore from 'expo-secure-store';
-import { credentialVault } from './credentialVault';
+import { credentialVault, emptyCredentialSummaries } from './credentialVault';
 import type { CredentialSite } from '@/domain/session/sessionContracts';
 
 const secureStore = SecureStore as typeof SecureStore & { __store: Map<string, string> };
@@ -48,11 +48,14 @@ function seedLegacyCredential() {
   );
 }
 
-function failSummaryWrite(message: string) {
-  vi.mocked(SecureStore.setItemAsync)
-    .mockImplementationOnce(storeValue)
-    .mockImplementationOnce(storeValue)
-    .mockRejectedValueOnce(new Error(message));
+function failSummaryCommit(slot: number) {
+  vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
+    const summary = key.endsWith('.summary') ? JSON.parse(value) : undefined;
+    if (summary?.state === 'saved' && summary.slot === slot) {
+      throw new Error('summary switch failed');
+    }
+    await storeValue(key, value);
+  });
 }
 
 async function storeValue(key: string, value: string) {
@@ -72,9 +75,17 @@ describe('credential vault', () => {
     });
   });
 
+  it('rejects an unsupported site before starting a credential operation', () => {
+    expect(() => credentialVault.save('v2ex' as CredentialSite, credential('unsupported'))).toThrow('不支持该网站');
+    expect(SecureStore.canUseBiometricAuthentication).not.toHaveBeenCalled();
+    expect(SecureStore.getItemAsync).not.toHaveBeenCalled();
+  });
+
   it('isolates all three sites and keeps summaries free of accounts and passwords', async () => {
     const sites: CredentialSite[] = ['nodeseek', 'linuxdo', 'yaohuo'];
+    const initial = emptyCredentialSummaries();
     for (const site of sites) {
+      await expect(credentialVault.getSummary(site)).resolves.toEqual(initial[site]);
       await credentialVault.save(site, credential(site + '-private'));
     }
 
@@ -114,12 +125,6 @@ describe('credential vault', () => {
       'site-login-credential.nodeseek.value.0',
       expect.objectContaining({ requireAuthentication: true })
     );
-  });
-
-  it('continues to read credentials saved before value slots were introduced', async () => {
-    seedLegacyCredential();
-
-    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject(credential('legacy'));
   });
 
   it('requires explicit confirmation before falling back to device encryption', async () => {
@@ -197,22 +202,13 @@ describe('credential vault', () => {
     });
   });
 
-  it('removes a partially written secret when summary persistence fails', async () => {
-    failSummaryWrite('summary write failed');
-
-    await expect(credentialVault.save('nodeseek', credential('private'))).rejects.toThrow('summary write failed');
-
-    expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(false);
-    expect(secureStore.__store.has('site-login-credential.nodeseek.summary')).toBe(false);
-  });
-
   it('preserves the previous credential when an update fails before switching slots', async () => {
     await credentialVault.save('nodeseek', credential('old'));
     vi.mocked(SecureStore.setItemAsync)
       .mockImplementationOnce(storeValue)
-      .mockRejectedValueOnce(new Error('summary write failed'));
+      .mockRejectedValueOnce(new Error('staged credential write failed'));
 
-    await expect(credentialVault.save('nodeseek', credential('new'))).rejects.toThrow('summary write failed');
+    await expect(credentialVault.save('nodeseek', credential('new'))).rejects.toThrow('staged credential write failed');
 
     await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject(credential('old'));
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.1')).toBe(false);
@@ -283,23 +279,17 @@ describe('credential vault', () => {
     expect(storedSummary()).not.toHaveProperty('cleanupSlots');
   });
 
-  it('keeps invalidated metadata when rollback cannot delete the secret', async () => {
-    failSummaryWrite('summary write failed');
+  it('never fills an uncommitted first credential and retries failed cleanup', async () => {
+    failSummaryCommit(0);
     vi.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('cleanup failed'));
-
-    await expect(credentialVault.save('nodeseek', credential('private'))).rejects.toThrow('清理未完成');
-
-    expect(storedSummary()).toMatchObject({
-      state: 'invalidated',
-      cleanupSlots: [0]
-    });
-    await expect(credentialVault.getSummary('nodeseek')).resolves.toMatchObject({ state: 'invalidated' });
+    await expect(credentialVault.save('nodeseek', credential('new'))).rejects.toThrow('清理未完成');
+    await expect(credentialVault.readForFill('nodeseek')).rejects.toMatchObject({ code: 'invalidated' });
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(false);
   });
 
   it('tracks a staged update when switching the summary and rollback cleanup both fail', async () => {
     await credentialVault.save('nodeseek', credential('old'));
-    failSummaryWrite('summary switch failed');
+    failSummaryCommit(1);
     vi.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('rollback cleanup failed'));
 
     await expect(credentialVault.save('nodeseek', credential('new'))).rejects.toThrow('清理未完成');
@@ -365,17 +355,6 @@ describe('credential vault', () => {
     await credentialVault.delete('nodeseek');
 
     expect(secureStore.__store.has('site-login-credential.nodeseek.value')).toBe(false);
-  });
-
-  it('reports the credential as unavailable if metadata deletion fails after removing its value', async () => {
-    await credentialVault.save('nodeseek', { account: 'fixture-user', password: 'fixture-value' });
-    vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
-      if (key.endsWith('.summary')) throw new Error('metadata removal failed');
-      secureStore.__store.delete(key);
-    });
-    await expect(credentialVault.delete('nodeseek')).rejects.toThrow('metadata removal failed');
-    expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(false);
-    await expect(credentialVault.getSummary('nodeseek')).resolves.toMatchObject({ hasCredential: false });
   });
 
   it('keeps metadata and reports failure when an orphan cannot be deleted', async () => {

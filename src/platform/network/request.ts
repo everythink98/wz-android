@@ -15,9 +15,9 @@ export type RequestDispatchState = { mayHaveSent: boolean };
 export const UPLOAD_SINGLE_SHOT_HEADER = 'X-WZ-Upload-Single-Shot';
 // The Android interceptor consumes this flag before sending the request. Applies
 // the same redirect/retry guard to JSON transactions as to multipart uploads.
-export function withSingleShotRequest(init: RequestInit): RequestInit {
+export function withSingleShotRequest(init: RequestInit, readTimeoutMs?: number): RequestInit {
   const headers = new Headers(init.headers);
-  headers.set(UPLOAD_SINGLE_SHOT_HEADER, '1');
+  headers.set(UPLOAD_SINGLE_SHOT_HEADER, readTimeoutMs ? '1;read-ms=' + readTimeoutMs : '1');
   return { ...init, headers };
 }
 export const DEFAULT_UPLOAD_STALL_TIMEOUT_MS = 20_000;
@@ -278,16 +278,12 @@ function createRequestTimeoutRace(
   const rejectAborted = () => rejectAbort(timedOut ? timeoutError() : canceledError());
   if (controller.signal.aborted) rejectAborted();
   else controller.signal.addEventListener('abort', rejectAborted, { once: true });
-  const timeoutPromise =
-    timeoutMs > 0
-      ? new Promise<never>((_resolve, reject) => {
-          cancelTimer = scheduleRequestTimeout(() => {
-            timedOut = true;
-            controller.abort();
-            reject(timeoutError());
-          }, timeoutMs);
-        })
-      : undefined;
+  if (timeoutMs > 0) {
+    cancelTimer = scheduleRequestTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
   const cancelTimeout = () => {
     cancelTimer?.();
     cancelTimer = undefined;
@@ -298,8 +294,7 @@ function createRequestTimeoutRace(
     isTimedOut: () => timedOut,
     cancelTimeout,
     detachParents: () => signals.forEach((item) => item.removeEventListener('abort', abortFromParent)),
-    race: <T>(operation: Promise<T>) =>
-      Promise.race<T>(timeoutPromise ? [operation, abortPromise, timeoutPromise] : [operation, abortPromise]),
+    race: <T>(operation: Promise<T>) => Promise.race<T>([operation, abortPromise]),
     dispose: () => {
       cancelTimeout();
       controller.signal.removeEventListener('abort', rejectAborted);
@@ -356,6 +351,11 @@ export async function withAbortableTimeout<T>(
   } finally {
     race.dispose();
   }
+}
+
+// Pass as the response consumer so cancellation and deadlines also cover the body.
+export async function readTextResponse(response: Response) {
+  return { response, text: await response.text() };
 }
 
 export function fetchWithTimeout(input: string, init?: RequestInit, options?: RequestOptions): Promise<Response>;

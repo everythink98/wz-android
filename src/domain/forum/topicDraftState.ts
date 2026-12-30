@@ -16,7 +16,12 @@ export function isUnresolvedSubmission(attempt: TopicSubmissionAttempt | null) {
   return attempt?.status === 'sending' || attempt?.status === 'unknown';
 }
 
-export function isAcceptedCreation(status: TopicSubmissionAttempt['status']) {
+export function manualSubmissionOutcome(attempt: TopicSubmissionAttempt | null) {
+  if (attempt?.status !== 'unknown' || attempt.additionalReward) return;
+  return !attempt.target || attempt.target === 'create' ? 'posted' : 'saved';
+}
+
+function isAcceptedCreation(status: TopicSubmissionAttempt['status']) {
   return status === 'posted' || status === 'enqueued';
 }
 
@@ -46,7 +51,7 @@ export function draftDisposition(draft: TopicDraft | null, attempt: TopicSubmiss
   return 'consume';
 }
 
-export function savedThisRevision(draft: TopicDraft | null, attempt: TopicSubmissionAttempt | null) {
+function savedThisRevision(draft: TopicDraft | null, attempt: TopicSubmissionAttempt | null) {
   if (attempt?.status !== 'saved') return false;
   const disposition = draftDisposition(draft, attempt);
   return disposition === 'consume' || disposition === 'keep-files';
@@ -81,7 +86,7 @@ export function applyTopicDraftSnapshot(
     ...(changedBody && { body: snapshot.markdown, pendingNodeSeekPolls: snapshot.pendingNodeSeekPolls }),
     mode: snapshot.mode,
     revision: current.revision + 1,
-    updatedAt: Date.now()
+    updatedAt: changedBody ? Date.now() : current.updatedAt
   };
   const draft = receipt && savedThisRevision(current, receipt) ? applyTopicEditReceipt(next, receipt) : next;
   return { draft, changedBody };

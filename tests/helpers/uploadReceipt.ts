@@ -1,4 +1,4 @@
-import type { createUploadReceiptAttempt } from '@/platform/query/forumReplyUpload';
+import type { createUploadReceiptAttempt } from '../../src/forum/forumReplyUpload';
 
 export async function interruptDispatchedUpload(attempt: ReturnType<typeof createUploadReceiptAttempt>) {
   const transport = new AbortController();

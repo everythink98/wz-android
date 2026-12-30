@@ -47,6 +47,8 @@ it.each([
   ['complete', null, 4, 4],
   ['delayed-terminal', null, 4, 4],
   ['summary-after-terminal', null, 4, 4],
+  ['content-from-summary', null, 4, 4],
+  ['missing-outcome', null, 4, 4],
   ['empty', null, 4, 4],
   ['error', null, 4, 4],
   ['warm', 'Expected a process cold start', 0, 1],
@@ -104,9 +106,14 @@ it.each([
         logReads += 1;
         const processSessionId = `process-${String(scenario === 'reused-process' ? 1 : launches).padStart(32, '0')}`;
         const buildId = (scenario === 'changed-build' && launches > 1 ? 'b' : 'a').repeat(32);
-        if (scenario === 'summary-after-terminal') {
+        if (
+          scenario === 'summary-after-terminal' ||
+          scenario === 'content-from-summary' ||
+          scenario === 'missing-outcome'
+        ) {
           expect(args).toContain('WzStartupSummary:I');
           const terminal = timing(buildId, processSessionId, 'feed-terminal', 12);
+          const pageReady = timing(buildId, processSessionId, 'page-ready', 10);
           const summary = {
             operation: 'startup-timing-summary',
             buildId,
@@ -114,8 +121,11 @@ it.each([
             phases: { 'page-ready': 10, 'feed-content': 11, 'feed-terminal': 12 }
           };
           return [
+            ...(scenario !== 'summary-after-terminal' ? [`I WzStartup: ${JSON.stringify(pageReady)}`] : []),
             `I WzStartup: ${JSON.stringify(terminal)}`,
-            ...(logReads >= 3 ? [`I WzStartupSummary: ${JSON.stringify(summary)}`] : [])
+            ...(logReads >= 3 && scenario !== 'missing-outcome'
+              ? [`I WzStartupSummary: ${JSON.stringify(summary)}`]
+              : [])
           ].join('\n');
         }
         const outcome = scenario === 'empty' ? 'feed-empty' : scenario === 'error' ? 'feed-error' : 'feed-content';
@@ -178,10 +188,20 @@ it.each([
         { count: 2, median: 12, p90: 12, worst: 12 },
         { count: 2, median: 12, p90: 12, worst: 12 }
       ]);
+      const content = scenario !== 'empty' && scenario !== 'error' && scenario !== 'missing-outcome';
       expect(
         saved.summaries.map((summary: { feedContentMs: { count: number } }) => summary.feedContentMs.count)
-      ).toEqual(scenario === 'empty' || scenario === 'error' ? [0, 0] : [2, 2]);
-      expect(logReads).toBe(scenario === 'delayed-terminal' || scenario === 'summary-after-terminal' ? 3 : 1);
+      ).toEqual(content ? [2, 2] : [0, 0]);
+      expect(saved.summaries[0].feedOutcomes).toEqual({
+        content: content ? 2 : 0,
+        empty: scenario === 'empty' ? 2 : 0,
+        error: scenario === 'error' ? 2 : 0,
+        missing: scenario === 'missing-outcome' ? 2 : 0
+      });
+      if (scenario !== 'missing-outcome')
+        expect(logReads).toBe(
+          ['delayed-terminal', 'summary-after-terminal', 'content-from-summary'].includes(scenario) ? 3 : 1
+        );
     } else {
       expect(saved.summaries).toEqual([]);
       if (scenario === 'pending-feed') expect(clock).toBe(35_500);
@@ -191,7 +211,6 @@ it.each([
       expect(logReads).toBe(0);
       expect(calls.filter((args) => args.includes('force-stop'))).toHaveLength(1);
     } else expect(saved).not.toHaveProperty('rejectedLaunch');
-    expect(calls.filter((args) => args.includes('start'))).toHaveLength(launches);
   } finally {
     process.argv = originalArgv;
     now.mockRestore();

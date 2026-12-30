@@ -2,27 +2,27 @@ import type { Source, SessionSource } from '@/domain/forum/sourceCatalog';
 import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import type { ReaderView, ReaderCommand } from '@/domain/reader/readerRecordState';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { RequestReadVerification } from '@/forum/readRecovery';
 import type { UserReadGateway } from '@/sources/readGateway';
+import type { AccountCheckAction, SiteSessionViewModel } from '@/domain/session/siteSessionState';
 
 export type UserRouteRuntimeValue = {
   enabledSources: Source[];
   account: {
     readGateway: UserReadGateway;
-    reconcileAccountStatus: (source: SessionSource) => Promise<unknown>;
+    yaohuoSession?: Pick<SiteSessionViewModel, 'restoredAccountPending'>;
+    reconcileAccountStatus: (source: SessionSource, action?: AccountCheckAction) => Promise<unknown>;
     openLogin: (site: SessionSource, message?: string) => void;
-    requestNodeSeekVerification: (message: string, recovery: ReadRecovery) => void;
-    showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
+    requestReadVerification: RequestReadVerification;
     showYaohuoLogin: (message?: string) => void;
-    requestYaohuoVerification: (message: string, recovery: ReadRecovery) => boolean | void;
   };
   nodeSeekMessaging: { identityKey: string | undefined; available: boolean };
   notify: (message: string) => void;
   topicStateIndex: TopicListItemStateSource;
   reader: {
     commit: (command: ReaderCommand) => void;
-    data: ReaderView;
-    dataRef: { current: ReaderView };
+    data: Pick<ReaderView, 'followedUsers'>;
+    dataRef: { current: Pick<ReaderView, 'followedUsers'> };
   };
 };
 

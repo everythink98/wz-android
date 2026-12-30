@@ -30,7 +30,6 @@ export function createEditedReplyUpdater(
 
 export { loadLinuxDoReplyEditSource } from '@/sources/linuxdo/actionClient';
 export {
-  cachedLinuxDoCategoryMinPostLength,
   linuxDoEditedReplyFromAction,
   readLinuxDoReplyEditTarget,
   readLinuxDoReplyTarget

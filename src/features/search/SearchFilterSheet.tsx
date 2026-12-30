@@ -129,13 +129,13 @@ export function SearchFilterSheet(props: SearchFilterSheetProps) {
     () => searchFilterSummary(source, applied, summaryCategories, appliedAuthorName),
     [applied, appliedAuthorName, source, summaryCategories]
   );
-  const hasAppliedFilter = summary !== '默认';
+  const hasAppliedFilter = Boolean(summary);
   return (
     <>
       <Pressable
         testID="search-filter-trigger"
         accessibilityRole="button"
-        accessibilityLabel={`打开搜索筛选，当前${summary}`}
+        accessibilityLabel={`打开搜索筛选，当前${summary || '默认'}`}
         accessibilityState={{ expanded: visible, selected: hasAppliedFilter }}
         style={[styles.searchFilterTrigger, hasAppliedFilter && styles.searchFilterTriggerActive]}
         onPress={() => {
@@ -280,6 +280,12 @@ function SearchFilterEditor({
   const onMainPage = page === 'main';
   const secondaryActionLabel = onMainPage ? '重置' : '取消';
   const hasCandidateInput = page === 'category' || page === 'tags' || page === 'author';
+  const candidateLabels = {
+    category: source === 'yaohuo' ? '搜索版块' : '搜索分类',
+    nodes: '搜索节点',
+    tags: '搜索标签',
+    author: '搜索作者'
+  };
   const categoryTitle = source === 'yaohuo' ? '选择版块' : filterPageTitles.category;
   const title = onMainPage ? '筛选' : page === 'category' ? categoryTitle : filterPageTitles[page];
   const appearance = { styles, theme };
@@ -344,20 +350,11 @@ function SearchFilterEditor({
         </View>
         <IconButton icon={X} iconOnly label="关闭筛选" testID="search-filter-close" onPress={close} />
       </View>
-      {page === 'category' || page === 'nodes' ? (
+      {hasCandidateInput || page === 'nodes' ? (
         <FilterCandidateInput
           {...appearance}
-          id={page === 'nodes' ? 'search-filter-node-query' : 'search-filter-input-category'}
-          label={page === 'nodes' ? '搜索节点' : source === 'yaohuo' ? '搜索版块' : '搜索分类'}
-          value={pickerQuery}
-          onChange={changePickerQuery}
-        />
-      ) : null}
-      {page === 'tags' || page === 'author' ? (
-        <FilterCandidateInput
-          {...appearance}
-          id={page === 'tags' ? 'search-filter-input-tags' : 'search-filter-input-author'}
-          label={page === 'tags' ? '搜索标签' : '搜索作者'}
+          id={page === 'nodes' ? 'search-filter-node-query' : `search-filter-input-${page}`}
+          label={candidateLabels[page]}
           value={pickerQuery}
           onChange={changePickerQuery}
         />

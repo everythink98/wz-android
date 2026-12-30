@@ -1,22 +1,16 @@
 import { sourceLabel } from '@/domain/forum/presentation';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
-import type { CredentialSummaries, CredentialProtection } from '@/platform/storage/credentialVault';
+import type { CredentialSummaries, CredentialSummary } from '@/platform/storage/credentialVault';
 import { sessionSources } from '@/domain/forum/sourceCatalog';
 import type { IdentityTrust, SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { UserIdentity } from '@/domain/forum/models';
-
-type SiteAccountCredentialView = {
-  state: 'missing' | 'invalidated' | 'saved';
-  hasCredential: boolean;
-  protection: CredentialProtection | null;
-};
 
 export type SiteAccountView = {
   site: SessionSite;
   label: string;
   identityLabel: string;
   statusLabel: string;
-  credential: SiteAccountCredentialView;
+  credential: CredentialSummary;
   isLoggedIn: boolean;
   identityTrust: IdentityTrust;
   primaryCommand: Extract<
@@ -62,7 +56,7 @@ export function createSiteAccountViews(
 ): SiteAccountView[] {
   return sessionSources.map((site) => {
     const session = sessions[site];
-    const credential: SiteAccountCredentialView = credentials[site];
+    const credential = credentials[site];
     const user = session.currentUser;
     const identityLabel =
       user?.displayName ||

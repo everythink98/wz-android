@@ -48,62 +48,69 @@ export type AuthSurfaceTicket = {
   sessionEpoch: number;
 };
 
-export type AuthSurfaceHandoff = { handoffOwner?: number };
-
-type AuthSurfaceLifecycle = AuthSurfaceTicket &
-  ({ phase: 'open' } | ({ phase: 'reconciling' | 'awaiting-retry' } & AuthSurfaceHandoff));
-
-type ClosedAuthSurfaceTicket = AuthSurfaceTicket & {
-  closeReason: AuthSurfaceCloseReason;
-  shouldReconcile: boolean;
-};
+type AuthSurfaceLifecycle = AuthSurfaceTicket & { phase: 'open' | 'reconciling' | 'awaiting-retry' };
 
 export type AccountSurfacePreparation = AuthSurfacePreparation & {
   ticket: AuthSurfaceTicket;
   preserveOnCancel: boolean;
 };
 
+export type AuthSurfaceSnapshot = {
+  visible: AuthSurface | null;
+  active: Partial<Record<AuthSurface, AuthSurfaceLifecycle>>;
+};
+
 type AuthSurfaceRegistry = {
+  snapshot: () => AuthSurfaceSnapshot;
+  subscribe: (listener: () => void) => () => void;
+  publish: () => void;
   generation: number;
   active: Partial<Record<AuthSurface, AuthSurfaceLifecycle>>;
   // Remains owned after closing until the authoritative account result has been saved.
   preparations: Partial<Record<SessionSite, AccountSurfacePreparation>>;
   reconciliations: Map<Promise<unknown>, SessionSite>;
   visible: AuthSurface | null;
-  nextVisibleInstance: number;
-  visibleInstance?: number;
-  pendingVisibleInstance?: number;
+  loginCompanions: AuthSurfaceLifecycle[];
 };
 
 const accountSurfaceNames = Object.keys(accountSurfaces) as AccountSurface[];
-const linuxDoCompanions = accountSurfaceNames.filter(
+const linuxDoCompanions: readonly AuthSurface[] = accountSurfaceNames.filter(
   (surface) => accountSurfaceSource(surface) === 'linuxdo' && surface !== 'linuxdo-login'
 );
 const AUTH_SURFACES: readonly AuthSurface[] = ['site-verification', ...accountSurfaceNames];
 
 export function createAuthSurfaceRegistry(): AuthSurfaceRegistry {
-  return {
+  const listeners = new Set<() => void>();
+  let snapshot: AuthSurfaceSnapshot = { visible: null, active: {} };
+  const registry: AuthSurfaceRegistry = {
+    snapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    publish() {
+      snapshot = { visible: registry.visible, active: { ...registry.active } };
+      listeners.forEach((notify) => notify());
+    },
     generation: 0,
     active: {},
     preparations: {},
     reconciliations: new Map(),
     visible: null,
-    nextVisibleInstance: 0
+    loginCompanions: []
   };
+  return registry;
 }
 
 // Failed reconciliations keep their ticket for a later check. Only unfinished work
 // must exclude a verification document, including the final handoff save.
-export function trackAuthReconciliation<T>(
-  registry: AuthSurfaceRegistry,
-  source: SessionSite,
-  work: Promise<T>,
-  onUnresolved?: () => void
-) {
+export function trackAuthReconciliation<T>(registry: AuthSurfaceRegistry, source: SessionSite, work: Promise<T>) {
   registry.reconciliations.set(work, source);
   return work.finally(() => {
     registry.reconciliations.delete(work);
-    if (promoteUnresolvedReconciliations(registry, source)) onUnresolved?.();
+    promoteUnresolvedReconciliations(registry, source);
   });
 }
 
@@ -114,9 +121,10 @@ export function promoteUnresolvedReconciliations(registry: AuthSurfaceRegistry, 
   let changed = false;
   for (const ticket of Object.values(registry.active)) {
     if (ticket?.source !== source || ticket.phase !== 'reconciling') continue;
-    ticket.phase = 'awaiting-retry';
+    registry.active[ticket.surface] = { ...ticket, phase: 'awaiting-retry' };
     changed = true;
   }
+  if (changed) registry.publish();
   return changed;
 }
 
@@ -142,17 +150,13 @@ export function pendingAuthHandoff(registry: AuthSurfaceRegistry, source: Sessio
   if (work.length) return Promise.allSettled(work);
 }
 
-export function prepareLinuxDoSurfaceOpen(registry: AuthSurfaceRegistry) {
-  return registry.visibleInstance ?? (registry.pendingVisibleInstance ??= ++registry.nextVisibleInstance);
-}
-
 export function showAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSurface) {
-  registry.visibleInstance = surface === 'linuxdo-login' ? prepareLinuxDoSurfaceOpen(registry) : undefined;
-  if (surface === 'linuxdo-login') delete registry.pendingVisibleInstance;
+  if (surface !== 'linuxdo-login') registry.loginCompanions = [];
   registry.visible = surface;
+  registry.publish();
 }
 
-type CloseAuthSurface = (surface: AuthSurface, reason: AuthSurfaceCloseReason, handoff?: AuthSurfaceHandoff) => void;
+type CloseAuthSurface = (surface: AuthSurface, reason: AuthSurfaceCloseReason) => void;
 
 export function closeDisabledSourceSurfaces(source: SessionSite, close: CloseAuthSurface) {
   // The read-only verification page owns cancellation when its read plan becomes stale.
@@ -168,35 +172,20 @@ export function closeAccountNavigationSurfaces(close: CloseAuthSurface) {
   }
 }
 
-export function closeOtherAuthSurfaces(
-  openingSurface: AuthSurface,
-  close: CloseAuthSurface,
-  handoff?: AuthSurfaceHandoff
-) {
+export function closeOtherAuthSurfaces(registry: AuthSurfaceRegistry, opening: AuthSurface, close: CloseAuthSurface) {
   for (const surface of AUTH_SURFACES) {
-    if (surface === openingSurface) continue;
-    if (handoff) close(surface, 'switch-surface', handoff);
-    else close(surface, 'switch-surface');
+    if (surface === opening) continue;
+    const before = registry.active[surface];
+    close(surface, 'switch-surface');
+    // The host closes synchronously. Only the documents this switch actually retired belong to the login.
+    if (opening !== 'linuxdo-login' || before?.phase !== 'open' || !linuxDoCompanions.includes(surface)) continue;
+    const closed = registry.active[surface];
+    if (closed?.generation === before.generation && closed.phase !== 'open') registry.loginCompanions.push(closed);
   }
-}
-
-export function takeLinuxDoCompanionHandoffs(registry: AuthSurfaceRegistry) {
-  const closingInstance = registry.visibleInstance;
-  if (closingInstance === undefined) return [];
-  return linuxDoCompanions.flatMap((surface) => {
-    const ticket = registry.active[surface];
-    if (!ticket || ticket.phase === 'open' || ticket.handoffOwner !== closingInstance) return [];
-    delete ticket.handoffOwner;
-    return [ticket];
-  });
 }
 
 export function discardLinuxDoHandoffs(registry: AuthSurfaceRegistry) {
-  delete registry.pendingVisibleInstance;
-  for (const surface of linuxDoCompanions) {
-    const ticket = registry.active[surface];
-    if (ticket && ticket.phase !== 'open') delete ticket.handoffOwner;
-  }
+  registry.loginCompanions = [];
 }
 
 export function isAuthSurfaceVisible(registry: AuthSurfaceRegistry, surface: AuthSurface) {
@@ -233,15 +222,25 @@ export function beginAccountSurface(
   const newlyOpened = registry.active[surface]?.phase !== 'open';
   const ticket = beginAuthSurface(registry, { surface, source, identityKey, sessionEpoch }, visible);
   const marker = prepare(account, ticket, newlyOpened);
-  const preparation = Object.assign(createAuthSurfacePreparation(!!existing?.reusable && existing.ready, marker), {
-    ticket,
-    preserveOnCancel:
-      (surface === source + '-login' || surface === 'linuxdo-store') &&
-      !account.sessionTransitionPending &&
-      account.identityTrust !== 'unknown'
-  });
+  const preparation = Object.assign(
+    createAuthSurfacePreparation(marker, () => {
+      if (registry.preparations[source] === preparation) registry.publish();
+    }),
+    {
+      ticket,
+      preserveOnCancel:
+        (surface === source + '-login' || surface === 'linuxdo-store') &&
+        !account.sessionTransitionPending &&
+        account.identityTrust !== 'unknown'
+    }
+  );
   registry.preparations[source] = preparation;
+  registry.publish();
   return { ticket, preparation };
+}
+
+export function advanceAuthSurfaceGeneration(registry: AuthSurfaceRegistry) {
+  return ++registry.generation;
 }
 
 export function beginAuthSurface(
@@ -255,58 +254,42 @@ export function beginAuthSurface(
     const { phase: _phase, ...ticket } = active;
     return ticket;
   }
-  const ticket = {
-    ...input,
-    generation: registry.generation + 1
-  };
-  registry.generation = ticket.generation;
+  const ticket = { ...input, generation: advanceAuthSurfaceGeneration(registry) };
   registry.active[input.surface] = { ...ticket, phase: 'open' };
   if (visible) showAuthSurface(registry, input.surface);
+  else registry.publish();
   return ticket;
 }
 
-export function finishAuthSurface(
-  registry: AuthSurfaceRegistry,
-  surface: AuthSurface,
-  closeReason: AuthSurfaceCloseReason,
-  handoff?: AuthSurfaceHandoff
-): ClosedAuthSurfaceTicket | null {
-  if (registry.visible === surface) {
-    registry.visible = null;
-    delete registry.visibleInstance;
+export function finishAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSurface, reason: AuthSurfaceCloseReason) {
+  const visible = registry.visible === surface;
+  const active = registry.active[surface];
+  const ticket = active?.phase === 'open' ? active : undefined;
+  if (!ticket && !visible) return null;
+  if (visible) registry.visible = null;
+  // A reading challenge can own companion documents without owning a login ticket.
+  const companions =
+    visible && surface === 'linuxdo-login'
+      ? registry.loginCompanions.splice(0).filter((entry) => registry.active[entry.surface] === entry)
+      : [];
+  const shouldReconcile =
+    !!ticket &&
+    reason !== 'authoritative-recovery' &&
+    reason !== 'source-disabled' &&
+    (reason !== 'initialization-incomplete' || surface === 'linuxdo-packet');
+  if (ticket) {
+    if (reason === 'authoritative-recovery') delete registry.active[surface];
+    else registry.active[surface] = { ...ticket, phase: shouldReconcile ? 'reconciling' : 'awaiting-retry' };
   }
-  const lifecycle = registry.active[surface];
-  if (!lifecycle || lifecycle.phase !== 'open') {
-    return null;
-  }
-  const { phase: _phase, ...ticket } = lifecycle;
-  const closed = {
-    ...ticket,
-    closeReason,
-    shouldReconcile:
-      closeReason !== 'authoritative-recovery' &&
-      closeReason !== 'source-disabled' &&
-      (closeReason !== 'initialization-incomplete' || surface === 'linuxdo-packet')
-  };
-  // Disabling a source does not confirm any session changes made by its open page.
-  if (closeReason !== 'authoritative-recovery') {
-    registry.active[surface] = {
-      ...lifecycle,
-      phase: closed.shouldReconcile ? 'reconciling' : 'awaiting-retry',
-      ...(closeReason === 'switch-surface' && linuxDoCompanions.some((companion) => companion === surface)
-        ? handoff
-        : undefined)
-    };
-  } else {
-    delete registry.active[surface];
-  }
-  return closed;
+  registry.publish();
+  return { ticket, shouldReconcile, companions };
 }
 
 export function releaseAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSurface, generation: number) {
   const lifecycle = registry.active[surface];
   if (lifecycle?.generation !== generation || lifecycle.phase === 'open') return false;
   delete registry.active[surface];
+  registry.publish();
   return true;
 }
 
@@ -328,14 +311,16 @@ export function hasOpenAuthDocument(registry: AuthSurfaceRegistry, source: Sessi
   );
 }
 
+export type AuthReconciliationOrigin =
+  | { kind: 'closed'; ticket: AuthSurfaceTicket; untouchedLogin?: boolean }
+  | { kind: 'companions'; tickets: readonly AuthSurfaceTicket[] }
+  | { kind: 'verification'; generation?: number }
+  | { kind: 'custom-login' };
+
 export function claimAuthSurfaceReconciliation(
   registry: AuthSurfaceRegistry,
   source: SessionSite,
-  options: {
-    onlyTickets?: readonly AuthSurfaceTicket[];
-    open?: { surface?: AuthSurface; generation?: number };
-    untouchedLogin?: boolean;
-  }
+  origin?: AuthReconciliationOrigin
 ) {
   const contains = (tickets: readonly AuthSurfaceTicket[], ticket: AuthSurfaceTicket) =>
     tickets.some((candidate) => candidate.surface === ticket.surface && candidate.generation === ticket.generation);
@@ -343,45 +328,53 @@ export function claimAuthSurfaceReconciliation(
     Object.values(registry.active).filter(
       (ticket): ticket is AuthSurfaceLifecycle => ticket?.source === source && ticket.phase !== 'open'
     );
-  const { onlyTickets, open } = options;
   const preparation = registry.preparations[source];
-  const tickets = onlyTickets ? reconciling().filter((ticket) => contains(onlyTickets, ticket)) : reconciling();
+  const tickets = reconciling();
+  const companions = origin?.kind === 'companions';
+  if (origin?.kind === 'closed' && !contains(tickets, origin.ticket)) return null;
+  if ((companions || origin?.kind === 'closed') && hasOpenAuthDocument(registry, source)) return null;
+  const claimed = companions ? tickets.filter((ticket) => contains(origin.tickets, ticket)) : tickets;
+  if (companions && claimed.length !== origin.tickets.length) return null;
   const openHandoff =
-    open &&
-    Object.values(registry.active).find(
-      (ticket) =>
-        ticket?.source === source &&
-        ticket.phase === 'open' &&
-        (!open.surface || ticket.surface === open.surface) &&
-        (open.generation === undefined || ticket.generation === open.generation)
-    );
+    origin?.kind === 'verification' || origin?.kind === 'custom-login'
+      ? Object.values(registry.active).find(
+          (ticket) =>
+            ticket?.source === source &&
+            ticket.phase === 'open' &&
+            (origin.kind === 'custom-login'
+              ? ticket.surface === source + '-login'
+              : origin.generation === undefined || ticket.generation === origin.generation)
+        )
+      : undefined;
+  if (origin?.kind === 'custom-login' && !openHandoff) return null;
   const isCurrent = () =>
     registry.preparations[source] === preparation &&
     (!openHandoff || registry.active[openHandoff.surface] === openHandoff) &&
-    tickets.every((ticket) => {
+    claimed.every((ticket) => {
       const current = registry.active[ticket.surface];
       return !current || current.generation === ticket.generation;
     });
   return {
-    tickets,
+    tickets: claimed,
     openHandoff,
     preparation,
     untouchedTicket:
-      options.untouchedLogin &&
+      origin?.kind === 'closed' &&
+      origin.untouchedLogin &&
       preparation?.preserveOnCancel &&
-      tickets.length === 1 &&
-      contains(tickets, preparation.ticket)
+      claimed.length === 1 &&
+      contains(claimed, preparation.ticket)
         ? preparation.ticket
         : undefined,
-    needsLinuxDoHandoff: source === 'linuxdo' && (tickets.length > 0 || Boolean(openHandoff)),
+    needsLinuxDoHandoff: source === 'linuxdo' && (claimed.length > 0 || Boolean(openHandoff)),
     unmountLogin:
-      source !== 'linuxdo' && tickets.some((ticket) => ticket.surface === source + '-login') ? source : undefined,
+      source !== 'linuxdo' && claimed.some((ticket) => ticket.surface === source + '-login') ? source : undefined,
     isCurrent,
     ownsDocuments: () => isCurrent() && !hasOpenAuthDocument(registry, source, openHandoff),
     canComplete: () =>
       isCurrent() &&
       !hasOpenAuthSurfaceTicket(registry, source, openHandoff) &&
-      reconciling().every((ticket) => contains(tickets, ticket))
+      reconciling().every((ticket) => contains(claimed, ticket))
   };
 }
 

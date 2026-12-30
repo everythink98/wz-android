@@ -3,7 +3,6 @@ package expo.modules.forumcontentselection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -140,7 +139,7 @@ class ForumSelectionDocumentTest {
     document.cancel()
     assertTrue(document.isEnabled)
     assertNull(document.selection())
-    assertSame(definition, document.rowForNativeId("native"))
+    assertEquals(definition, document.rowForNativeId("native"))
     assertTrue(document.selectAll("reply:42"))
     document.reset()
     assertFalse(document.isEnabled)
@@ -150,7 +149,7 @@ class ForumSelectionDocumentTest {
   }
 
   @Test
-  fun `revision change clears logical selection`() {
+  fun `equivalent rows keep the selection only within the same revision`() {
     val document = ForumSelectionDocument()
     val first = row("row", "native", "text", "")
     assertEquals(ForumSelectionUpdate.Applied, document.replace("r1", listOf(first)))
@@ -160,21 +159,14 @@ class ForumSelectionDocumentTest {
         ForumSelectionAnchor("reply:42", "r1", "row", 0, 4, ForumSelectionAffinity.Upstream)
       )
     )
+    val selection = requireNotNull(document.selection())
+    assertEquals(ForumSelectionUpdate.Unchanged, document.replace("r1", listOf(first.copy())))
+    assertEquals(selection, document.selection())
     assertEquals("text", document.copySelection())
 
-    assertEquals(ForumSelectionUpdate.Applied, document.replace("r2", listOf(first)))
+    assertEquals(ForumSelectionUpdate.Applied, document.replace("r2", listOf(first.copy())))
     assertNull(document.copySelection())
-  }
-
-  @Test
-  fun `identical revision and manifest retain compiled row identity`() {
-    val document = ForumSelectionDocument()
-    val definition = row("row", "native", "text", "")
-    assertEquals(ForumSelectionUpdate.Applied, document.replace("r1", listOf(definition)))
-    val compiledRow = requireNotNull(document.rowForNativeId("native"))
-
-    assertEquals(ForumSelectionUpdate.Applied, document.replace("r1", listOf(definition.copy())))
-    assertSame(compiledRow, document.rowForNativeId("native"))
+    assertFalse(document.select(selection.start, selection.end))
   }
 
   @Test
@@ -251,17 +243,6 @@ class ForumSelectionDocumentTest {
   }
 
   @Test
-  fun `identical selection is a no-op and preserves select all copy semantics`() {
-    val document = documentWithLeadingMedia()
-    assertTrue(document.selectAll("reply:42"))
-    val selection = requireNotNull(document.selection())
-
-    assertFalse(document.select(selection.start, selection.end))
-    assertEquals(selection, document.selection())
-    assertEquals("[leading sticker]\nbody", document.copySelection())
-  }
-
-  @Test
   fun `select all upgrades an identical manual range to full document copy semantics`() {
     val document = documentWithLeadingMedia()
     assertTrue(
@@ -275,6 +256,10 @@ class ForumSelectionDocumentTest {
     assertTrue(document.selectAll("reply:42"))
     assertEquals("[leading sticker]\nbody", document.copySelection())
     assertFalse(document.selectAll("reply:42"))
+    val selection = requireNotNull(document.selection())
+    assertFalse(document.select(selection.start, selection.end))
+    assertEquals(selection, document.selection())
+    assertEquals("[leading sticker]\nbody", document.copySelection())
   }
 
   @Test
@@ -474,7 +459,7 @@ class ForumSelectionDocumentTest {
   }
 
   @Test
-  fun `compareOwnerOrder matches document row and owner ordering without anchor allocation`() {
+  fun `owner comparisons respect row order and document boundaries`() {
     val document = ForumSelectionDocument()
     assertNull(document.compareOwnerOrder("doc:1", "r1", 0, "r2", 0))
     val twoOwners = """{"version":1,"prefix":[],"owners":[{"text":"first","tape":[],"trailing":[]},{"text":"second","tape":[],"trailing":[]}]}"""

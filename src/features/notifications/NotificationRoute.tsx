@@ -7,19 +7,20 @@ import {
   type NotificationListReadTicket,
   type NotificationListScopeAccess,
   type NotificationSourceAccessCheck,
+  type NotificationSourceConfirmation,
   type NotificationSourceAuthority
 } from './notificationListReads';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
+import { subscribeBackground, useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { useFocusEffect, useIsFocused, type CompositeScreenProps } from '@react-navigation/native';
 import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import { focusManager, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { SourceErrorInfo } from '@/domain/forum/models';
+import { accountCheck } from '@/domain/session/siteSessionState';
 import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
-import { notificationSources } from '@/domain/forum/sourceCatalog';
+import type { ReadRecovery } from '@/forum/readRecovery';
 import type { ForumNotification, NotificationCategory, NotificationPage } from '@/domain/notifications/models';
 import { notificationPageError } from '@/domain/notifications/notificationQuality';
 import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
@@ -46,11 +47,7 @@ import {
 import { NotificationsScreen } from './NotificationScreens';
 import { useNotificationRouteRuntime } from './NotificationRouteRuntime';
 
-type ConfirmedSourceRetryAdmission = {
-  key: readonly unknown[];
-  epoch: number;
-  baselineSeq: number;
-};
+const NOTIFICATION_PAGE_SIZE = 30;
 
 function selectedNotificationSources(source: NotificationListSource, enabled: readonly NotificationSource[]) {
   if (source === 'all') return enabled;
@@ -78,7 +75,10 @@ export function NotificationsRoute({
   const refreshSnapshots = runtime.refreshSnapshots;
   const queryClient = useQueryClient();
   const enabledSourcesKey = runtime.visibleNotificationSources.join('|');
-  const requested = route.params?.source;
+  const { notificationOpen } = runtime;
+  const receipt = route.params?.openReceiptId;
+  const requested =
+    receipt && !notificationOpen.isCurrent(receipt, route.params?.source) ? undefined : route.params?.source;
   const [source, setSource] = useState<NotificationListSource>(() =>
     requestedNotificationSource(requested, runtime.visibleNotificationSources)
   );
@@ -88,27 +88,36 @@ export function NotificationsRoute({
   const refreshing = useSyncExternalStore(listReads.subscribeRefresh, listReads.getRefreshing);
   const [listRecoveries] = useState(createNotificationRecoveryOwner);
   const latestRuntimeRef = useCommittedRef(runtime);
-  const [confirmedSourceRetries] = useState(() => new Map<NotificationSource, ConfirmedSourceRetryAdmission>());
-  const observedAggregateActiveRef = useRef<{
-    key: readonly unknown[] | null;
-    active: NotificationSource[];
-  }>({ key: null, active: [] });
-  const previousSourceAuthRef = useRef<
-    Partial<
-      Record<
-        NotificationSource,
-        { identityKey: string | undefined; sessionEpoch: number; active: boolean; enabled: boolean }
-      >
-    >
-  >({});
   const accountRetryRunRef = useRef<object | null>(null);
   useEffect(() => {
-    if (!requested) return;
+    if (!requested || (receipt && !notificationOpen.isCurrent(receipt, requested))) return;
     setSource(requestedNotificationSource(requested, latestRuntimeRef.current.visibleNotificationSources));
     setCategoryId('');
+    if (receipt) return;
     const frame = requestAnimationFrame(() => navigation.setParams({ source: undefined }));
     return () => cancelAnimationFrame(frame);
-  }, [latestRuntimeRef, navigation, requested]);
+  }, [latestRuntimeRef, navigation, notificationOpen, receipt, requested]);
+  useEffect(() => {
+    if (!receipt || !requested || source !== requested || !isFocused || !appFocused || !runtime.ready) return;
+    if (!runtime.visibleNotificationSources.includes(requested)) return;
+    const frame = requestAnimationFrame(() => {
+      if (!navigation.isFocused() || !focusManager.isFocused() || !notificationOpen.isCurrent(receipt, requested))
+        return;
+      navigation.setParams({ source: undefined, openReceiptId: undefined });
+      notificationOpen.arrived(receipt, requested);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [
+    appFocused,
+    isFocused,
+    navigation,
+    notificationOpen,
+    receipt,
+    requested,
+    runtime.ready,
+    runtime.visibleNotificationSources,
+    source
+  ]);
   useEffect(() => {
     if (source === 'all' || runtime.visibleNotificationSources.includes(source)) return;
     setCategoryId('');
@@ -117,9 +126,8 @@ export function NotificationsRoute({
   useFocusEffect(
     useCallback(() => {
       setCenterVisible(true);
-      void refreshSnapshots(undefined, { ifStale: true });
       return () => setCenterVisible(false);
-    }, [refreshSnapshots, setCenterVisible])
+    }, [setCenterVisible])
   );
   const identityKey = source === 'all' ? runtime.identitySignature : runtime.identityKeys[source] || `${source}:none`;
   const selectedSourceEpoch = source === 'all' ? 0 : runtime.sessionEpochs[source];
@@ -173,15 +181,9 @@ export function NotificationsRoute({
     [categoryId, identityKey, source, unreadOnly]
   );
   const listReadFilter = useMemo<NotificationListReadFilter>(
-    () => ({
-      source,
-      categoryId,
-      unreadOnly,
-      queryKey: listQueryKey
-    }),
-    [categoryId, listQueryKey, source, unreadOnly]
+    () => ({ source, queryKey: listQueryKey }),
+    [listQueryKey, source]
   );
-  const listReadFilterRef = useCommittedRef(listReadFilter);
   const { selectedSessionEpochsKey, accountRetryAccessKey } = useMemo(() => {
     const epochs: string[] = [];
     const access = [enabledSourcesKey, identityKey];
@@ -215,7 +217,7 @@ export function NotificationsRoute({
   ]);
   const activeListRef = useCommittedRef(
     isFocused && runtime.ready
-      ? { queryKey: listQueryKey, categoriesKey: source === 'all' ? null : categoriesQueryKey, sourceAvailable }
+      ? { ...listReadFilter, categoriesKey: source === 'all' ? null : categoriesQueryKey, sourceAvailable }
       : null
   );
   const interactive = isFocused && runtime.ready && appFocused;
@@ -239,7 +241,7 @@ export function NotificationsRoute({
       visit.isCurrent() && isRouteFocused?.() !== false && focusManager.isFocused() ? activeListRef.current : null,
     [activeListRef, isRouteFocused, listVisit]
   );
-  const { markAll, markAllBusy } = useNotificationMarkAll(markAllSource, listVisit, isRouteFocused);
+  const markAll = useNotificationMarkAll(markAllSource, listVisit, isRouteFocused);
   const readScopeAccess = useCallback((): NotificationListScopeAccess => {
     const currentActive = activeListRef.current;
     return {
@@ -279,36 +281,8 @@ export function NotificationsRoute({
     ]
   );
   useLayoutEffect(() => {
-    const prev = previousSourceAuthRef.current;
-    const next: typeof prev = {};
-    for (const candidate of notificationSources) {
-      const current = {
-        identityKey: runtime.identityKeys[candidate],
-        sessionEpoch: runtime.sessionEpochs[candidate],
-        active: runtime.activeSources.includes(candidate),
-        enabled: runtime.visibleNotificationSources.includes(candidate)
-      };
-      const before = prev[candidate];
-      if (
-        before &&
-        (before.identityKey !== current.identityKey ||
-          before.sessionEpoch !== current.sessionEpoch ||
-          (before.active && !current.active) ||
-          (before.enabled && !current.enabled))
-      ) {
-        listReads.invalidateSource(candidate);
-      }
-      next[candidate] = current;
-    }
-    previousSourceAuthRef.current = next;
-  }, [
-    enabledSourcesKey,
-    listReads,
-    runtime.activeSources,
-    runtime.visibleNotificationSources,
-    runtime.identityKeys,
-    runtime.sessionEpochs
-  ]);
+    if (interactive) listReads.updateSources(listReadFilter, runtime);
+  }, [interactive, listReadFilter, listReads, runtime]);
   useEffect(
     () => () => {
       accountRetryRunRef.current = null;
@@ -318,20 +292,17 @@ export function NotificationsRoute({
   );
   useEffect(
     () =>
-      focusManager.subscribe((focused) => {
-        if (!focused) {
-          accountRetryRunRef.current = null;
-          confirmedSourceRetries.clear();
-          listReads.invalidateScope();
-          if (listRecoveries.pending) listRecoveries.cancel();
-          const visit = activeListRef.current;
-          if (visit) {
-            void queryClient.cancelQueries({ queryKey: visit.queryKey, exact: true });
-            if (visit.categoriesKey) void queryClient.cancelQueries({ queryKey: visit.categoriesKey, exact: true });
-          }
+      subscribeBackground(() => {
+        accountRetryRunRef.current = null;
+        listReads.invalidateScope();
+        if (listRecoveries.pending) listRecoveries.cancel();
+        const visit = activeListRef.current;
+        if (visit) {
+          void queryClient.cancelQueries({ queryKey: visit.queryKey, exact: true });
+          if (visit.categoriesKey) void queryClient.cancelQueries({ queryKey: visit.categoriesKey, exact: true });
         }
       }),
-    [activeListRef, confirmedSourceRetries, listReads, listRecoveries, queryClient]
+    [activeListRef, listReads, listRecoveries, queryClient]
   );
   const listQuery = useInfiniteQuery<
     NotificationRefreshPage,
@@ -349,8 +320,8 @@ export function NotificationsRoute({
       isFocused &&
       (query.state.data?.pages.length || 0) <= 1 &&
       (source === 'all'
-        ? runtime.activeSources.some((candidate) => !runtime.getReadBlock(candidate))
-        : !runtime.getReadBlock(source))
+        ? runtime.activeSources.some((candidate) => !runtime.readBlocks[candidate])
+        : !runtime.readBlocks[source])
         ? 60_000
         : false,
     refetchIntervalInBackground: false,
@@ -400,7 +371,7 @@ export function NotificationsRoute({
         });
         const page = await launchRuntime.gateway.listAllPage({
           cursors: paginationCursors,
-          limit: 30,
+          limit: NOTIFICATION_PAGE_SIZE,
           signal,
           sources: querySources,
           unreadOnly
@@ -456,6 +427,8 @@ export function NotificationsRoute({
             commitRuntime.reportReadError(candidate, error, ticket.sourceAuthorities[candidate]!.sessionEpoch);
           }
           if (error && (!retainingFault || reportError)) mergedErrors[candidate] = error;
+          const notice = page.historyNotices?.[candidate];
+          if (notice) mergedHistoryNotices[candidate] = notice;
           if (retainingFault) {
             retaining.add(candidate);
             if (reportError) failures[candidate] = error;
@@ -467,8 +440,8 @@ export function NotificationsRoute({
             quality === 'invalid' ? previousAggregateSourcePage(previous, pageParam, candidate) : undefined;
           const rows = quality === 'invalid' ? (previousPage?.items ?? []) : page.items;
           mergedItems.push(...rows.filter((item) => item.source === candidate));
-          const notice = previousPage?.historyNotices?.[candidate];
-          if (notice) mergedHistoryNotices[candidate] = notice;
+          const previousNotice = previousPage?.historyNotices?.[candidate];
+          if (previousNotice) mergedHistoryNotices[candidate] = previousNotice;
           nextCursors[candidate] = page.nextCursors[candidate] ?? null;
         }
         return {
@@ -504,7 +477,7 @@ export function NotificationsRoute({
           categoryId,
           cursor: pageParam.sourceCursor,
           expectedIdentityKey: identityKey,
-          limit: 30,
+          limit: NOTIFICATION_PAGE_SIZE,
           signal,
           unreadOnly
         });
@@ -519,7 +492,8 @@ export function NotificationsRoute({
       if (ticket) assertCurrentPage(ticket);
       const commitRuntime = latestRuntimeRef.current;
       const owned = !ticket || listReads.ownsSourceRead(ticket, source, readSourceAccess(source));
-      const previous = !page || !owned ? queryClient.getQueryData<NotificationListData>(listQueryKey) : undefined;
+      const previous =
+        !owned || (!page && !ticket) ? queryClient.getQueryData<NotificationListData>(listQueryKey) : undefined;
       const previousPage =
         previous?.pages[
           isInitialPage ? 0 : previous.pageParams.findIndex((param) => param.sourceCursor === pageParam.sourceCursor)
@@ -560,12 +534,11 @@ export function NotificationsRoute({
             };
       }
       return ticket && mode === 'full-chain'
-        ? { ...result, [refreshPage]: { ticket, retaining: new Set(), failures: {} } }
+        ? { ...result, [refreshPage]: { ticket, retaining: new Set(), failures: result.errors } }
         : result;
     },
     getNextPageParam: (lastPage, pages, _pageParam, allPageParams) =>
       resolveNotificationNextPage({ source, ...lastPage, consumedPages: allPageParams, retainedFailures: pages })
-        .nextPage
   });
   const cancelInactiveQueries = useCallback(() => {
     void queryClient.cancelQueries({ queryKey: listQueryKey, exact: true, type: 'inactive' });
@@ -621,13 +594,14 @@ export function NotificationsRoute({
     () => notificationPageFeedback(listQuery.data, source),
     [listQuery.data, source]
   );
+  const { readBlocks, sourceCleanupFailures, visibleNotificationSources } = runtime;
   const errors = useMemo(() => {
     const result: NotificationListPage['errors'] = {};
-    for (const candidate of runtime.visibleNotificationSources) {
+    for (const candidate of visibleNotificationSources) {
       let error = pageErrors[candidate];
       if (source === 'all' || source === candidate) {
-        const block = runtime.getReadBlock(candidate);
-        const cleanup = runtime.sourceCleanupFailures[candidate];
+        const block = readBlocks[candidate];
+        const cleanup = sourceCleanupFailures[candidate];
         if (cleanup) error = { kind: 'ordinary', message: cleanup.message };
         else if (block) error = block;
         else if (source === candidate && categoriesQuery.error)
@@ -636,15 +610,11 @@ export function NotificationsRoute({
       if (error) result[candidate] = error;
     }
     return result;
-  }, [categoriesQuery.error, pageErrors, runtime, source]);
+  }, [categoriesQuery.error, pageErrors, readBlocks, source, sourceCleanupFailures, visibleNotificationSources]);
   const pagination = useMemo(() => {
     const lastPage = listQuery.data?.pages.at(-1);
     const result: Partial<Record<NotificationSource, 'more' | 'complete'>> = {};
-    if (!lastPage) return result;
-    if (source !== 'all') {
-      if (!errors[source]) result[source] = lastPage.hasMore ? 'more' : 'complete';
-      return result;
-    }
+    if (!lastPage || source !== 'all') return result;
     for (const candidate of runtime.activeSources) {
       const cursor = lastPage.nextPage.allCursors?.[candidate];
       if (!errors[candidate] && cursor !== undefined) result[candidate] = cursor === null ? 'complete' : 'more';
@@ -661,19 +631,6 @@ export function NotificationsRoute({
     const listRead = source !== 'all' && !categoryId ? refetchCategories() : refetch();
     void Promise.allSettled([listRead, refreshSnapshots()]).finally(() => listReads.finishRefresh(request));
   }, [categoryId, currentList, listReads, refetch, refetchCategories, refreshSnapshots, source]);
-  const aggregateSourceCovered = useCallback(
-    (candidate: NotificationSource, baselineSeq: number) => {
-      const latestRuntime = latestRuntimeRef.current;
-      const expectedIdentityKey = latestRuntime.identityKeys[candidate];
-      if (!expectedIdentityKey) return false;
-      const authority: NotificationSourceAuthority = {
-        identityKey: expectedIdentityKey,
-        sessionEpoch: latestRuntime.sessionEpochs[candidate]
-      };
-      return listReads.sourceReadSeq(candidate, authority, listReadFilterRef.current) > baselineSeq;
-    },
-    [latestRuntimeRef, listReadFilterRef, listReads]
-  );
   const retryReadSource = useCallback(
     async (candidate: NotificationSource, resumeSignal?: AbortSignal): Promise<ReadResumeOutcome> => {
       const launchRuntime = latestRuntimeRef.current;
@@ -734,9 +691,10 @@ export function NotificationsRoute({
             }
           } else {
             const page = await launchRuntime.gateway.listPage(candidate, {
-              ...(source === 'all' ? { cursor: expectedCursor } : { categoryId, cursor: expectedCursor }),
+              categoryId: source === 'all' ? 'all' : categoryId,
+              cursor: expectedCursor,
               expectedIdentityKey,
-              limit: 30,
+              limit: NOTIFICATION_PAGE_SIZE,
               signal,
               unreadOnly
             });
@@ -784,90 +742,25 @@ export function NotificationsRoute({
     ]
   );
   const retryReadSourceRef = useCommittedRef(retryReadSource);
-  const settleConfirmedAggregateSource = useCallback(
-    async (candidate: NotificationSource, epoch: number, baselineSeq: number) => {
-      const latestRuntime = latestRuntimeRef.current;
-      const currentKey = activeListRef.current?.queryKey;
-      if (
-        !currentKey ||
-        !focusManager.isFocused() ||
-        !latestRuntime.visibleNotificationSources.includes(candidate) ||
-        latestRuntime.sessionEpochs[candidate] !== epoch
-      ) {
-        return;
-      }
-      const query = queryClient.getQueryState<NotificationListData>(currentKey);
-      if (
-        !latestRuntime.activeSources.includes(candidate) ||
-        query?.fetchStatus === 'fetching' ||
-        !query?.data?.pages[0]
-      ) {
-        confirmedSourceRetries.set(candidate, {
-          key: currentKey,
-          epoch,
-          baselineSeq
-        });
-        return;
-      }
-      if (aggregateSourceCovered(candidate, baselineSeq)) return;
-      await retryReadSourceRef.current(candidate);
+  const retryConfirmedSources = useCallback(
+    async (confirmation?: NotificationSourceConfirmation, fetching = false) => {
+      const filter = activeListRef.current;
+      if (!filter || !focusManager.isFocused()) return;
+      const query = queryClient.getQueryState<NotificationListData>(filter.queryKey);
+      const firstPageReady = !fetching && query?.fetchStatus !== 'fetching' && Boolean(query?.data?.pages[0]);
+      const sources = listReads.takeConfirmedSources(filter, latestRuntimeRef.current, firstPageReady, confirmation);
+      await Promise.all(sources.map((source) => retryReadSourceRef.current(source)));
     },
-    [activeListRef, aggregateSourceCovered, confirmedSourceRetries, latestRuntimeRef, queryClient, retryReadSourceRef]
+    [activeListRef, latestRuntimeRef, listReads, queryClient, retryReadSourceRef]
   );
   useEffect(() => {
-    if (!isFocused || !runtime.ready || source !== 'all') {
-      observedAggregateActiveRef.current = { key: null, active: [] };
-    } else if (!sameNotificationList(observedAggregateActiveRef.current.key, listQueryKey)) {
-      observedAggregateActiveRef.current = { key: listQueryKey, active: [...runtime.activeSources] };
-    } else {
-      const previousActive = observedAggregateActiveRef.current.active;
-      if (previousActive.length > 0 && focusManager.isFocused()) {
-        for (const candidate of runtime.activeSources) {
-          if (
-            !previousActive.includes(candidate) &&
-            !runtime.getReadBlock(candidate) &&
-            !confirmedSourceRetries.has(candidate) &&
-            !aggregateSourceCovered(candidate, 0)
-          ) {
-            confirmedSourceRetries.set(candidate, {
-              key: listQueryKey,
-              epoch: runtime.sessionEpochs[candidate],
-              baselineSeq: 0
-            });
-          }
-        }
-      }
-      observedAggregateActiveRef.current.active = [...runtime.activeSources];
-    }
-    if (!confirmedSourceRetries.size) return;
-    const query = queryClient.getQueryState<NotificationListData>(listQueryKey);
-    const fetching = listQuery.isFetching || query?.fetchStatus === 'fetching';
-    for (const [candidate, admission] of confirmedSourceRetries) {
-      if (
-        !isFocused ||
-        !focusManager.isFocused() ||
-        !runtime.ready ||
-        !sameNotificationList(admission.key, listQueryKey) ||
-        runtime.sessionEpochs[candidate] !== admission.epoch ||
-        !runtime.visibleNotificationSources.includes(candidate)
-      ) {
-        confirmedSourceRetries.delete(candidate);
-      } else if (runtime.activeSources.includes(candidate) && !fetching) {
-        if (source === 'all' && !query?.data?.pages[0]) continue;
-        confirmedSourceRetries.delete(candidate);
-        if (source === 'all' && aggregateSourceCovered(candidate, admission.baselineSeq)) continue;
-        void retryReadSource(candidate);
-      }
-    }
+    if (source === 'all' && interactive) void retryConfirmedSources(undefined, listQuery.isFetching);
   }, [
-    aggregateSourceCovered,
-    confirmedSourceRetries,
-    isFocused,
+    interactive,
     listQuery.dataUpdatedAt,
     listQuery.isFetching,
-    listQueryKey,
-    queryClient,
-    retryReadSource,
+    listReadFilter,
+    retryConfirmedSources,
     runtime,
     source
   ]);
@@ -910,15 +803,15 @@ export function NotificationsRoute({
         recovery,
         failureLabel: errors[candidate]?.message || '消息读取失败',
         reportVerification: (info) => runtime.reportReadError(candidate, info, epoch),
-        read: (reconciled) => {
-          if (reconciled && source === 'all' && !wasActive) {
+        read: () => {
+          if (source === 'all' && !wasActive) {
             const currentKey = activeListRef.current?.queryKey;
             if (currentKey)
-              return settleConfirmedAggregateSource(
-                candidate,
+              return retryConfirmedSources({
+                source: candidate,
                 epoch,
-                sameNotificationList(currentKey, startKey) ? baselineSeq : 0
-              );
+                baselineSeq: sameNotificationList(currentKey, startKey) ? baselineSeq : 0
+              });
           } else if (
             !wasActive ||
             !expectedIdentityKey ||
@@ -951,7 +844,7 @@ export function NotificationsRoute({
       listReads,
       retryReadSourceRef,
       runtime,
-      settleConfirmedAggregateSource,
+      retryConfirmedSources,
       source,
       listRecoveries
     ]
@@ -993,7 +886,7 @@ export function NotificationsRoute({
     let baselineKey = latestRetryStateRef.current.listQueryKey;
     let baselineSeq = listReads.currentSeq;
     const candidates = selectedNotificationSources(startSource, startRuntime.visibleNotificationSources)
-      .filter((candidate) => startRuntime.sessions[candidate].identityTrust === 'unknown')
+      .filter((candidate) => accountCheck(startRuntime.sessions[candidate]).required)
       .map((candidate) => ({
         candidate,
         epoch: startRuntime.sessionEpochs[candidate],
@@ -1024,24 +917,20 @@ export function NotificationsRoute({
           baselineSeq = 0;
         }
         const session = latestRuntime.sessions[candidate];
-        if (session.identityTrust === 'unknown') {
+        if (accountCheck(session).required) {
           await latest.retrySource(candidate, baselineSeq);
-        } else if (startSource === 'all' && session.identityTrust === 'confirmed' && session.isLoggedIn) {
-          await settleConfirmedAggregateSource(candidate, latestRuntime.sessionEpochs[candidate], baselineSeq);
+        } else if (startSource === 'all' && session.hasConfirmedAccount) {
+          await retryConfirmedSources({
+            source: candidate,
+            epoch: latestRuntime.sessionEpochs[candidate],
+            baselineSeq
+          });
         }
       }
     } finally {
       if (accountRetryRunRef.current === run) accountRetryRunRef.current = null;
     }
-  }, [
-    accountBatch,
-    accountRetry,
-    source,
-    latestRetryStateRef,
-    latestRuntimeRef,
-    listReads,
-    settleConfirmedAggregateSource
-  ]);
+  }, [accountBatch, accountRetry, source, latestRetryStateRef, latestRuntimeRef, listReads, retryConfirmedSources]);
   return (
     <NotificationsScreen
       active={isFocused}
@@ -1057,7 +946,7 @@ export function NotificationsRoute({
       hasMore={Boolean(listQuery.hasNextPage)}
       items={items}
       loading={(listQuery.isLoading || (source !== 'all' && categoriesQuery.isLoading)) && sourceAvailable}
-      markAllBusy={markAllBusy}
+      sourceAvailable={sourceAvailable}
       historyNotices={historyNotices}
       pagination={pagination}
       refreshing={refreshing}
@@ -1080,7 +969,7 @@ export function NotificationsRoute({
             .catch((error) => runtime.notify(errorMessage(error)));
         }
       }}
-      onMarkAll={markAll}
+      markAll={markAll}
       onRefresh={refresh}
       onRetryAccountStatus={retryAccountStatus}
       onRetrySource={(candidate) => {

@@ -1,5 +1,9 @@
-import { accountUserIdentityKey } from '@/domain/session/siteSessionState';
-/* eslint-disable @typescript-eslint/no-require-imports -- Defer detail/upload module evaluation across Metro, Jest, and Vitest. */
+import { forumSessionFailure, linuxDoRecheck, reportForumSessionFailure } from './sessionFailure';
+import {
+  accountUserIdentityKey,
+  confirmedAccountIdentityKey,
+  type SiteSessionViewModel
+} from '@/domain/session/siteSessionState';
 import type { SourceErrorInfo } from '@/domain/forum/models';
 import type { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
 import { nextPageCursor } from '@/domain/forum/pagination';
@@ -30,45 +34,25 @@ import {
   type DiagnosticTrace
 } from '@/platform/diagnostics/diagnosticPolicy';
 import type { NotificationAdapter, NotificationAdapterAccess } from './notificationAdapter';
-import { errorRequiresAccountRecheck, sourceErrorFromUnknown } from './sourceErrors';
+import { sourceErrorFromUnknown } from './sourceErrors';
+import { isWriteRejected } from '@/platform/network/writeOutcome';
 import { notificationAdapters } from './notificationAdapters';
 import type { NormalizedReplyImageAsset } from './imageUpload';
 import type { YaohuoImageBed } from '@/sources/yaohuo/imageUpload';
-import { lazyModule } from './readAggregation';
 import {
   rejectUnauthorizedResponse,
-  withAbortableTimeout,
-  withFetchGuard,
   withRequestBeforeSend,
   type Fetcher,
   type RequestDispatchState,
   type UploadProgressEvent
 } from '@/platform/network/request';
 
-const loadImageUpload = lazyModule(
-  () => require('./imageUpload'),
-  () => import('./imageUpload')
-);
-const loadComposerMedia = lazyModule(
-  () => require('./composerMedia'),
-  () => import('./composerMedia')
-);
-const loadLinuxDoPolicy = lazyModule(
-  () => require('@/sources/linuxdo/policy'),
-  () => import('@/sources/linuxdo/policy')
-);
-const loadLinuxDoUploadUrls = lazyModule(
-  () => require('@/sources/linuxdo/uploadUrls'),
-  () => import('@/sources/linuxdo/uploadUrls')
-);
-const loadLinuxDoPollCapabilitiesModule = lazyModule(
-  () => require('@/sources/linuxdo/pollCapabilities'),
-  () => import('@/sources/linuxdo/pollCapabilities')
-);
-const loadLinuxDoTemplatesModule = lazyModule(
-  () => require('@/sources/linuxdo/templates'),
-  () => import('@/sources/linuxdo/templates')
-);
+const loadImageUpload = () => import('./imageUpload');
+const loadComposerMedia = () => import('./composerMedia');
+const loadLinuxDoPolicy = () => import('@/sources/linuxdo/policy');
+const loadLinuxDoUploadUrls = () => import('@/sources/linuxdo/uploadUrls');
+const loadLinuxDoPollCapabilitiesModule = () => import('@/sources/linuxdo/pollCapabilities');
+const loadLinuxDoTemplatesModule = () => import('@/sources/linuxdo/templates');
 
 export type NotificationAccessReader = (
   source: NotificationSource
@@ -84,7 +68,34 @@ interface NotificationBatchResult {
 interface NotificationBatchPage extends NotificationBatchResult {
   qualities: Partial<Record<NotificationSource, NotificationPage['quality']>>;
   nextCursors: Partial<Record<NotificationSource, string | null>>;
+  historyNotices?: Partial<Record<NotificationSource, string>>;
   hasMore: boolean;
+}
+
+export function readForegroundNotificationAccess({
+  fetcher,
+  session,
+  source,
+  userAgent
+}: {
+  fetcher: Fetcher;
+  session: SiteSessionViewModel;
+  source: NotificationSource;
+  userAgent?: string;
+}): NotificationAdapterAccess {
+  const identityKey = session.site === source ? confirmedAccountIdentityKey(session) : undefined;
+  const userId = session.currentUser?.id.trim();
+  const username = String(session.currentUser?.username || '').trim();
+  if (!identityKey || !userId) {
+    throw Object.assign(new Error('账号身份尚未确认'), { source, loginRequired: true });
+  }
+  return {
+    fetcher,
+    identityKey,
+    userId,
+    ...(username ? { username } : {}),
+    ...(userAgent ? { userAgent } : {})
+  };
 }
 
 function assertConfirmedAccess(source: NotificationSource, access: NotificationAdapterAccess) {
@@ -190,27 +201,35 @@ export function createNotificationGateway({
   const runWithAccess = async <T, Operation extends keyof typeof notificationAccess>(
     source: NotificationSource,
     operation: Operation,
-    {
-      signal,
-      expectedIdentityKey,
-      expectedSessionEpoch
-    }: (typeof notificationAccess)[Operation] extends 'write'
+    request: (typeof notificationAccess)[Operation] extends 'write'
       ? NotificationWriteRequest
       : { signal?: AbortSignal; expectedIdentityKey?: string; expectedSessionEpoch?: number },
-    run: (access: NotificationAdapterAccess, adapter: NotificationAdapter) => Promise<T>,
+    run: (access: NotificationAdapterAccess, adapter: NotificationAdapter, assertCurrent: () => void) => Promise<T>,
     summarize: (result: T) => DiagnosticFields = () => ({}),
     parentTrace?: DiagnosticTrace
   ) => {
+    const { signal, expectedIdentityKey, expectedSessionEpoch } = request;
+    const receiptMethod =
+      operation === 'notification-reply' ? 'POST' : operation === 'notification-policy' ? 'PUT' : undefined;
+    const receiptDispatch = receiptMethod && 'dispatchState' in request ? request.dispatchState : undefined;
     const trace = beginDiagnosticTrace('source', operation, { source, parentTraceId: parentTrace?.traceId });
     const read = notificationAccess[operation] === 'read';
     const requestEpoch = read ? (expectedSessionEpoch ?? requestSessionEpoch(source)) : expectedSessionEpoch;
     const accessAllowed = read ? privateAccessAllowed : privateWriteAllowed;
     let identityKey = expectedIdentityKey;
-    const assertCurrent = () => {
+    const accessError = () => {
       assertNotAborted(signal);
-      if (!sourceAllowed(source)) throw Object.assign(new Error('内容源已停用'), { reason: 'source-disabled', source });
+      if (!sourceAllowed(source))
+        return Object.assign(new Error('内容源已停用'), { reason: 'source-disabled', source });
       if (requestSessionEpoch(source) !== requestEpoch || (identityKey && !accessAllowed(source, identityKey)))
-        throw staleNotificationAccess(source);
+        return staleNotificationAccess(source);
+    };
+    const assertCurrent = (failure?: unknown) => {
+      const error = accessError();
+      if (!error) return;
+      // Retain only the rejection verdict, never the previous account's message.
+      if (receiptDispatch?.mayHaveSent && isWriteRejected(failure)) Object.assign(error, { serverRejected: true });
+      throw error;
     };
     try {
       if (requestEpoch === undefined || (!read && !expectedIdentityKey)) throw staleNotificationAccess(source);
@@ -220,47 +239,45 @@ export function createNotificationGateway({
       identityKey = access.identityKey;
       assertCurrent();
       const authenticatedTransport = rejectUnauthorizedResponse(source, access.fetcher);
-      let accountRecheck: Promise<boolean | void> | undefined;
+      const accountRecheck = linuxDoRecheck(() => requestAccountRecheck(source, requestEpoch, trace.traceId));
       const linuxDoTransport: Fetcher = async (input, init) => {
         try {
           return await authenticatedTransport(input, init);
         } catch (error) {
-          if (sourceErrorFromUnknown(source, error).reason !== 'http-401') throw error;
-          assertCurrent();
-          accountRecheck ??= Promise.resolve(requestAccountRecheck(source, requestEpoch, trace.traceId));
-          if (/^(GET|HEAD)$/i.test(init?.method ?? 'GET')) {
-            const confirmed = await withAbortableTimeout(accountRecheck, { signal: init?.signal ?? signal });
-            if (confirmed) {
-              assertCurrent();
-              return authenticatedTransport(input, init);
-            }
+          if (forumSessionFailure(error) !== 'http-401' || accessError()) throw error;
+          if (await accountRecheck.canResume(init?.method, init?.signal ?? signal)) {
+            assertCurrent();
+            return authenticatedTransport(input, init);
           }
           throw error;
         }
       };
-      const fetcher = withFetchGuard(
-        withDiagnosticFetcher(
-          trace,
-          withRequestBeforeSend(source === 'linuxdo' ? linuxDoTransport : authenticatedTransport, assertCurrent)
-        ),
-        assertCurrent
+      const transport = withDiagnosticFetcher(
+        trace,
+        withRequestBeforeSend(source === 'linuxdo' ? linuxDoTransport : authenticatedTransport, assertCurrent)
       );
+      const fetcher: Fetcher = async (input, init) => {
+        const response = await transport(input, init);
+        // Keep the original delivery receipt even when the session closes while the write is in flight.
+        if (!receiptDispatch?.mayHaveSent || init?.method !== receiptMethod) assertCurrent();
+        return response;
+      };
       let result: T;
       try {
-        result = await run({ ...access, fetcher, ...(signal ? { signal } : {}) }, adapters[source]);
+        result = await run({ ...access, fetcher, ...(signal ? { signal } : {}) }, adapters[source], assertCurrent);
       } catch (error) {
-        assertCurrent();
-        if (!accountRecheck) {
-          if ((source === 'linuxdo' || source === 'nodeseek') && errorRequiresAccountRecheck(error)) {
-            requestAccountRecheck(source, requestEpoch, trace.traceId);
-          } else if (sourceErrorFromUnknown(source, error).reason === 'http-401') {
-            onSessionExpired(source, requestEpoch);
-          }
+        assertCurrent(error);
+        if (!accountRecheck.requested) {
+          reportForumSessionFailure(
+            forumSessionFailure(error),
+            { source, sessionEpoch: requestEpoch },
+            { onSessionExpired, requestAccountRecheck },
+            trace.traceId
+          );
         }
         throw error;
       }
-      // Stale views cannot consume private data. Receipts still belong to the original write.
-      if (operation !== 'notification-reply' && operation !== 'notification-policy') assertCurrent();
+      if (!receiptDispatch?.mayHaveSent) assertCurrent();
 
       const summary = sourceDiagnosticSummary(result);
       const fields = summarize(result);
@@ -360,6 +377,7 @@ export function createNotificationGateway({
       const settled = await Promise.allSettled(
         requests.map(({ source, epoch }) =>
           listPage(source, {
+            categoryId: 'all',
             cursor: options.cursors?.[source],
             expectedSessionEpoch: epoch,
             limit: options.limit,
@@ -374,6 +392,7 @@ export function createNotificationGateway({
         options.sources.map((source) => [source, null])
       );
       const qualities: NotificationBatchPage['qualities'] = {};
+      const historyNotices: Partial<Record<NotificationSource, string>> = {};
       settled.forEach((result, index) => {
         const { source, epoch } = requests[index]!;
         if (requestSessionEpoch(source) !== epoch) {
@@ -383,7 +402,10 @@ export function createNotificationGateway({
         }
         if (result.status === 'fulfilled') {
           qualities[source] = result.value.quality;
-          if (result.value.quality !== 'invalid') pages[source] = result.value;
+          if (result.value.quality !== 'invalid') {
+            pages[source] = result.value;
+            if (result.value.historyNotice) historyNotices[source] = result.value.historyNotice;
+          }
           const error = notificationPageError(result.value.quality);
           if (error) errors[source] = sourceErrorFromUnknown(source, error);
           nextCursors[source] = !error && result.value.hasMore ? result.value.cursor : null;
@@ -398,6 +420,7 @@ export function createNotificationGateway({
         errors,
         qualities,
         nextCursors,
+        ...(Object.keys(historyNotices).length ? { historyNotices } : {}),
         hasMore: Object.values(nextCursors).some((cursor) => cursor !== null)
       };
     },
@@ -542,7 +565,6 @@ export function createNotificationGateway({
         request,
         async (access, adapter) => {
           if (!content.trim()) throw new Error('请输入回复内容');
-          assertNotAborted(request.signal);
           return adapter.replyToConversation(item, content, trackNotificationWrite(access, request.dispatchState));
         },
         (receipt) => ({ isConfirmed: receipt.kind === 'confirmed' || receipt.kind === 'enqueued' })
@@ -560,8 +582,7 @@ export function createNotificationGateway({
         onProgress?: (event: UploadProgressEvent) => void;
       }
     ) {
-      return runWithAccess(source, 'notification-upload', options, async (access) => {
-        assertNotAborted(options.signal);
+      return runWithAccess(source, 'notification-upload', options, async (access, _adapter, assertCurrent) => {
         const fetcher: Fetcher = (input, init) =>
           withRequestBeforeSend(
             access.fetcher,
@@ -587,7 +608,8 @@ export function createNotificationGateway({
               ...transport,
               userAgent: access.userAgent,
               expectedIdentityKey: access.identityKey,
-              sessionEpoch: options.expectedSessionEpoch
+              sessionEpoch: options.expectedSessionEpoch,
+              assertCurrent
             },
             { kind: 'private-conversation', conversationId: options.privateConversationId }
           );

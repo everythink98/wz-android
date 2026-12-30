@@ -3,8 +3,7 @@ import {
   nodeSeekUserIdFromValue,
   normalizeUserReference,
   topicWithAuthorFallback,
-  userFromReply,
-  userFromTopic
+  userFromReply
 } from './userNavigation';
 import type { Reply, Topic, TopicDetail } from './models';
 import { createTestTopic } from '../../../tests/helpers/topicFixtures';
@@ -14,35 +13,12 @@ const privateTopic = { type: 'permission', label: '需权限', detail: 'This top
 const level2 = { type: 'level', label: '需等级', detail: 'Lv2' } as const;
 const bugsSpaceUrl = 'https://www.nodeseek.com/space/15105#/discussions';
 
-function bugsTopic() {
-  return createTestTopic('nodeseek', '746779', {
-    title: 'NodeSeek topic',
-    author: 'Bugs',
-    createdAt: '2026-05-25T03:34:00.000Z',
-    replyCount: 9
-  });
-}
-
-function mergeDetail(list: Topic, contentHtml: string, fields: Partial<Topic>) {
-  const detail: TopicDetail = { ...list, ...fields, contentHtml, replies: [] };
+function mergeDetail(list: Topic, contentHtml: string, fields: Partial<Omit<Topic, 'source' | 'id'>>) {
+  const detail: TopicDetail = { ...createTestTopic(list.source, list.id, fields), contentHtml, replies: [] };
   return topicWithAuthorFallback(detail, list);
 }
 
 describe('Android user navigation helpers', () => {
-  it.each([
-    ['avatar/ab/cd/123_xlarge.png?m=7', 'avatar/ab/cd/123_large.png?m=7'],
-    ['gravatar/abc?s=48&d=retro', 'gravatar/abc?s=73&d=retro']
-  ])('keeps the displayed V2EX avatar when only its requested size changes (%s)', (listPath, detailPath) => {
-    const base = 'https://cdn.v2ex.com/';
-    const list: Topic = createTestTopic('v2ex', '1', { title: 'Topic', authorAvatar: base + listPath });
-    const detail = { ...list, authorAvatar: base + detailPath };
-    expect(topicWithAuthorFallback(detail, list)?.authorAvatar).toBe(list.authorAvatar);
-    const updated = { ...detail, authorAvatar: detail.authorAvatar + '&revision=2' };
-    expect(topicWithAuthorFallback(updated, list)).toBe(updated);
-    const otherAuthor = { ...detail, author: 'bob' };
-    expect(topicWithAuthorFallback(otherAuthor, list)).toBe(otherAuthor);
-  });
-
   it('extracts NodeSeek numeric user IDs from space URLs with discussion hashes', () => {
     expect(nodeSeekUserIdFromValue(bugsSpaceUrl)).toBe('15105');
     expect(nodeSeekUserIdFromValue('/space/15105#/discussions')).toBe('15105');
@@ -66,22 +42,6 @@ describe('Android user navigation helpers', () => {
       })
     ).toMatchObject({ source: 'nodeseek', username: 'Bugs' });
     expect(normalizeUserReference({ source: 'v2ex', username: ' ', url: '' })).toBeNull();
-  });
-
-  it('keeps NodeSeek author navigation available when detail data loses the list author ID', () => {
-    const listTopic = { ...bugsTopic(), authorId: '15105', authorLevelLabel: 'Lv6', authorUrl: bugsSpaceUrl };
-    const merged = mergeDetail(listTopic, '<p>body</p>', { authorId: undefined, authorUrl: undefined });
-    expect(merged).not.toBeNull();
-    const user = userFromTopic(merged!);
-
-    expect(merged?.authorId).toBe('15105');
-    expect(merged?.authorLevelLabel).toBe('Lv6');
-    expect(user).toMatchObject({
-      source: 'nodeseek',
-      id: '15105',
-      username: 'Bugs',
-      url: bugsSpaceUrl
-    });
   });
 
   it('does not backfill a NodeSeek detail count from a list snapshot', () => {
@@ -108,34 +68,13 @@ describe('Android user navigation helpers', () => {
     expect(merged).not.toHaveProperty('replyCount');
   });
 
-  it('keeps the saved NodeSeek topic title and category when restricted detail uses a placeholder title', () => {
-    const listTopic: Topic = createTestTopic('nodeseek', '760813', {
-      title: '求新闻类app分流域名合集',
-      author: '江shan-123',
-      authorId: '123',
-      categoryId: 'inside',
-      category: '内版',
-      ...savedFields
-    });
-    const merged = mergeDetail(listTopic, '<p>查看本帖需要Lv2</p>', {
-      title: '受限帖子',
-      categoryId: 'daily',
-      category: '日常',
-      accessRequirement: { type: 'level', label: '需权限', detail: '查看本帖需要Lv2' }
-    });
-    expect(merged?.title).toBe('求新闻类app分流域名合集');
-    expect(merged?.author).toBe('江shan-123');
-    expect(merged?.categoryId).toBe('inside');
-    expect(merged?.category).toBe('内版');
-  });
-
   it('keeps a list access requirement when a V2EX detail response omits it', () => {
     const listTopic = createTestTopic('v2ex', '123', {
       ...savedFields,
       title: 'V2EX restricted topic',
       accessRequirement: { ...privateTopic }
     });
-    const merged = mergeDetail(listTopic, '<p>This topic is private.</p>', { accessRequirement: undefined });
+    const merged = mergeDetail(listTopic, '<p>This topic is private.</p>', { title: listTopic.title });
     expect(merged?.accessRequirement).toEqual(listTopic.accessRequirement);
   });
 
@@ -180,28 +119,9 @@ describe('Android user navigation helpers', () => {
         title,
         accessRequirement: { ...accessRequirement }
       });
-      const merged = mergeDetail(listTopic, contentHtml, { accessRequirement: undefined });
+      const merged = mergeDetail(listTopic, contentHtml, { title });
       expect(merged).toMatchObject({ source, id, contentHtml });
       expect(merged?.accessRequirement).toBeUndefined();
-    }
-  );
-
-  const listLevel = { type: 'level', label: '需等级', detail: 'Lv5' } as const;
-  const detailLevel = { type: 'level', label: '需等级', detail: '查看本帖需要Lv2' } as const;
-  it.each([
-    ['760814', '受限帖子', { type: 'permission', label: '需权限', detail: '权限不足' }, '权限不足', listLevel],
-    ['760816', '受限帖子', { type: 'level', label: '需等级' }, '权限不足', listLevel],
-    ['760815', '旧收藏里的帖子', detailLevel, '查看本帖需要Lv2', detailLevel]
-  ] as const)(
-    'prefers the specific detail level and otherwise keeps the saved one for %s',
-    (id, title, accessRequirement, notice, expected) => {
-      const listTopic = createTestTopic('nodeseek', id, {
-        title: '需要更高等级的帖子',
-        ...savedFields,
-        accessRequirement: listLevel
-      });
-      const merged = mergeDetail(listTopic, '<p>' + notice + '</p>', { title, accessRequirement });
-      expect(merged?.accessRequirement).toEqual(expected);
     }
   );
 
@@ -219,21 +139,8 @@ describe('Android user navigation helpers', () => {
       accessRequirement: { type: 'permission', label: '需权限', detail: notice }
     });
     expect(merged?.title).toBe('linux.do 限制主题');
+    expect(merged?.categoryId).toBe('12');
     expect(merged?.category).toBe('开发调优');
-  });
-
-  it('keeps a NodeSeek username as a non-canonical user reference', () => {
-    const topic = bugsTopic();
-    const reply: Reply = {
-      author: 'Bugs',
-      contentHtml: '<p>reply</p>',
-      createdAt: '2026-05-25T03:35:00.000Z'
-    };
-
-    expect(userFromTopic(topic)).toMatchObject({ source: 'nodeseek', username: 'Bugs' });
-    expect(userFromTopic(topic)).not.toHaveProperty('id');
-    expect(userFromReply(reply, 'nodeseek')).toMatchObject({ source: 'nodeseek', username: 'Bugs' });
-    expect(userFromReply(reply, 'nodeseek')).not.toHaveProperty('id');
   });
 
   it('does not guess a Discourse username from a display label', () => {

@@ -22,9 +22,13 @@
         "src/app/AppNavigator.tsx",
         "src/app/AppRoutes.tsx",
         "src/app/AppComposition.tsx",
-        "src/app/useAppRuntime.tsx"
+        "src/app/useAppRuntime.ts"
       ],
-      "tests": ["tests/ui/app/app-navigation.test.tsx", "tests/ui/app/app-runtime-startup.test.tsx"]
+      "tests": [
+        "tests/ui/app/app-navigation.test.tsx",
+        "tests/ui/app/app-navigator.test.tsx",
+        "tests/ui/app/app-runtime-startup.test.tsx"
+      ]
     },
     "FEED-01": {
       "title": "首页聚合与来源切换",
@@ -33,13 +37,15 @@
         "src/features/feed/useFeedSelection.ts",
         "src/features/feed/useFeedController.ts",
         "src/sources/feedRead.ts",
-        "src/app/routes/useReadingRoutes.ts"
+        "src/app/routes/useReadingRoutes.ts",
+        "src/sources/feedPageReads.ts"
       ],
       "tests": [
         "tests/ui/feed/feed-controller-session.test.tsx",
         "tests/ui/feed/feed-navigation-motion.test.tsx",
         "tests/ui/feed/feed-screen.test.tsx",
-        "tests/ui/app/app-runtime-startup.test.tsx"
+        "tests/ui/app/app-runtime-startup.test.tsx",
+        "src/sources/readGateway.test.ts"
       ],
       "aliases": ["帖子流", "首页切换"]
     },
@@ -48,11 +54,15 @@
       "owners": [
         "src/features/feed/FeedScreen.tsx",
         "src/features/feed/useFeedController.ts",
+        "src/features/feed/useLinuxDoNewTopics.ts",
+        "src/forum/topicViews.ts",
         "src/ui/avatar/Avatar.tsx",
         "patches/expo-image+58.0.19.patch"
       ],
       "tests": [
         "tests/ui/feed/feed-screen.test.tsx",
+        "tests/ui/feed/feed-controller-session.test.tsx",
+        "src/forum/topicViews.test.ts",
         "tests/ui/shared/avatar.test.tsx",
         "tests/androidUnit/expo-image/expo/modules/image/ExpoImageViewWrapperTest.kt",
         "modules/forum-platform/android/src/hostTest/java/com/wz/reader/svg/SvgRendererInstrumentedTest.kt"
@@ -67,11 +77,20 @@
       "title": "分类排序、刷新与分页",
       "owners": [
         "src/features/feed/useFeedController.ts",
+        "src/features/feed/useLinuxDoNewTopics.ts",
+        "src/features/feed/newTopicBatch.ts",
+        "src/features/feed/newTopicLifecycle.ts",
+        "src/sources/linuxdo/newTopics.ts",
         "src/features/feed/useFeedSelection.ts",
         "src/sources/feedRead.ts",
         "src/app/useForumCatalogRuntime.ts"
       ],
-      "tests": ["tests/ui/feed/feed-controller-session.test.tsx", "tests/ui/feed/feed-navigation-motion.test.tsx"],
+      "tests": [
+        "tests/ui/feed/feed-controller-session.test.tsx",
+        "tests/ui/feed/feed-navigation-motion.test.tsx",
+        "src/sources/feedRead.test.ts",
+        "src/sources/linuxdo/newTopics.test.ts"
+      ],
       "aliases": ["首页分页", "列表刷新"]
     },
     "SEARCH-01": {
@@ -84,7 +103,7 @@
         "src/features/search/SearchRoute.tsx",
         "src/app/routes/useReadingRoutes.ts"
       ],
-      "tests": ["tests/ui/search/search-screen.test.tsx"],
+      "tests": ["tests/ui/search/search-screen.test.tsx", "tests/ui/search/search-controller-ai.test.tsx"],
       "aliases": ["全站搜索"]
     },
     "SEARCH-02": {
@@ -94,16 +113,24 @@
         "src/features/search/useSearchController.ts",
         "src/sources/searchRead.ts"
       ],
-      "tests": ["tests/ui/search/search-controller-history.test.tsx", "tests/ui/search/search-controller-v2ex.test.tsx"]
+      "tests": [
+        "tests/ui/search/search-controller-history.test.tsx",
+        "tests/ui/search/search-controller-sov2ex.test.tsx"
+      ]
     },
     "SEARCH-03": {
       "title": "作者、节点、时间筛选与高级搜索",
       "owners": [
         "src/features/search/SearchFilterForm.tsx",
         "src/features/search/useSearchController.ts",
-        "src/platform/android/forumSearchCustomTab.ts"
+        "src/platform/android/forumSearchCustomTab.ts",
+        "src/domain/forum/searchFilters.ts"
       ],
-      "tests": ["tests/ui/search/search-screen.test.tsx", "tests/ui/search/search-controller-sov2ex.test.tsx"]
+      "tests": [
+        "tests/ui/search/search-screen.test.tsx",
+        "tests/ui/search/search-controller-sov2ex.test.tsx",
+        "src/domain/forum/searchFilters.test.ts"
+      ]
     },
     "SEARCH-04": {
       "title": "结果分页、失败与验证恢复",
@@ -119,7 +146,7 @@
         "src/features/topic/rendering/TopicBodyRenderer.tsx",
         "src/sources/readGateway.ts",
         "src/sources/readingDelivery.ts",
-        "src/platform/query/discourseReadingRuntime.ts",
+        "src/sources/discourseReadingRuntime.ts",
         "src/features/topic/TopicRoute.tsx",
         "src/app/routes/useTopicRoutes.ts"
       ],
@@ -128,7 +155,8 @@
         "tests/ui/topic/topic-components.test.tsx",
         "tests/ui/topic/topic-rich-text-selection.test.tsx",
         "src/domain/forum/topicContentSplit.test.ts",
-        "src/platform/query/discourseReadingRuntime.test.ts"
+        "src/sources/discourseReadingRuntime.test.ts",
+        "tests/ui/topic/topic-reply-pagination.test.tsx"
       ],
       "aliases": ["阅读恢复", "进度恢复", "主题详情", "阅读进度", "跳楼", "断点续读", "评论区"]
     },
@@ -222,6 +250,9 @@
     "TOPIC-03": {
       "title": "楼层定位、排序、筛选与页内查找",
       "owners": [
+        "src/features/topic/components/ReplyFloorMenu.tsx",
+        "src/features/topic/useTopicController.ts",
+        "src/sources/nodeseek/reader.ts",
         "src/features/topic/components/TopicContentList.tsx",
         "src/features/topic/useTopicLocationRequest.ts",
         "src/features/topic/useTopicViewportPosition.ts",
@@ -231,6 +262,8 @@
         "src/sources/replyWindows.ts"
       ],
       "tests": [
+        "src/sources/nodeseek/reader.test.ts",
+        "tests/ui/topic/topic-reply-location.test.tsx",
         "tests/ui/topic/topic-reply-pagination.test.tsx",
         "tests/ui/topic/topic-reply-filters.test.tsx",
         "tests/ui/shared/flash-list-scroll-correction.test.tsx",
@@ -242,6 +275,9 @@
       "title": "主题收藏、分享与刷新",
       "owners": [
         "src/features/topic/TopicScreen.tsx",
+        "src/features/topic/topicWindowReads.ts",
+        "src/features/topic/useTopicReplyWindow.ts",
+        "src/features/topic/model/replyPagination.ts",
         "src/features/topic/actions/useTopicActionsController.ts",
         "src/features/topic/shareTopic.ts",
         "src/features/topic/topicShareContent.ts",
@@ -251,7 +287,9 @@
         "src/platform/media/topicShareCapture.ts"
       ],
       "tests": [
-        "tests/ui/topic/topic-share-options.test.tsx",
+        "tests/ui/topic/topic-reply-pagination.test.tsx",
+        "tests/ui/topic/topic-route-verification.test.tsx",
+        "tests/ui/topic/topic-route-external-links.test.tsx",
         "src/features/topic/topicShareContent.test.ts",
         "tests/ui/topic/topic-share-sheet.test.tsx",
         "tests/ui/topic/topic-action-bar.test.tsx"
@@ -269,7 +307,11 @@
     },
     "USER-02": {
       "title": "用户关注、资料与返回",
-      "owners": ["src/features/user/UserScreen.tsx", "src/features/user/useUserController.ts"],
+      "owners": [
+        "src/features/user/UserScreen.tsx",
+        "src/features/user/useUserController.ts",
+        "src/features/user/UserRoute.tsx"
+      ],
       "tests": ["tests/ui/user/user-screen.test.tsx", "tests/ui/user/user-route.test.tsx"]
     },
     "LIBRARY-01": {
@@ -284,13 +326,33 @@
     },
     "LIBRARY-02": {
       "title": "关注列表",
-      "owners": ["src/features/library/LibraryScreen.tsx", "src/features/library/LibraryRouteRuntime.tsx"],
-      "tests": ["tests/ui/library/library-route.test.tsx", "tests/ui/library/library-screen.test.tsx"]
+      "owners": [
+        "src/features/library/LibraryScreen.tsx",
+        "src/features/library/LibraryRouteRuntime.tsx",
+        "src/domain/reader/readerData.ts",
+        "src/platform/storage/readerDatabase.ts"
+      ],
+      "tests": [
+        "tests/ui/library/library-route.test.tsx",
+        "tests/ui/library/library-screen.test.tsx",
+        "src/domain/reader/readerData.test.ts",
+        "src/platform/storage/readerDataStore.test.ts"
+      ]
     },
     "LIBRARY-03": {
       "title": "浏览历史与删除",
-      "owners": ["src/features/library/LibraryScreen.tsx", "src/features/library/useReaderDataActionsController.ts"],
-      "tests": ["tests/ui/library/history-initial-layout.test.tsx", "tests/ui/library/reader-data-controller.test.tsx"]
+      "owners": [
+        "src/features/library/LibraryScreen.tsx",
+        "src/features/library/useReaderDataActionsController.ts",
+        "src/domain/reader/readerRecordState.ts",
+        "src/platform/storage/readerDatabase.ts"
+      ],
+      "tests": [
+        "tests/ui/library/history-initial-layout.test.tsx",
+        "tests/ui/library/reader-data-controller.test.tsx",
+        "tests/ui/library/library-route.test.tsx",
+        "src/platform/storage/readerDataStore.test.ts"
+      ]
     },
     "ACCOUNT-01": {
       "title": "账号状态与会话隔离",
@@ -306,9 +368,22 @@
         "src/features/account/useAccountStatusController.ts",
         "src/features/account/useAccountReconciliation.ts",
         "src/features/account/useAccountCenterCommands.ts",
-        "src/features/account/useSiteLogout.ts"
+        "src/features/account/useSiteLogout.ts",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewLogout.kt",
+        "src/features/account/components/CleanAuthSubmitWebView.tsx",
+        "src/platform/storage/accountSessionStore.ts"
       ],
-      "tests": ["tests/ui/account/account-runtime.test.tsx", "tests/ui/account/account-status-controller.test.tsx"],
+      "tests": [
+        "tests/ui/account/account-runtime.test.tsx",
+        "tests/ui/account/account-status-controller.test.tsx",
+        "tests/ui/account/unified-login-modal.test.tsx",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/WebViewGatewayTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/ForumNetworkSitesTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohVerificationTest.kt",
+        "tests/live/webview-gateway.mjs",
+        "src/features/account/customLoginScripts.test.ts",
+        "src/platform/storage/accountSessionStore.test.ts"
+      ],
       "aliases": ["登录态", "账号恢复", "账号核对", "退出登录", "退出站点"]
     },
     "ACCOUNT-02": {
@@ -317,7 +392,11 @@
         {
           "aliases": ["账号登录", "站点登录", "浏览器交接"],
           "owners": [
+            "plugins/withDiscourseAuthRedirect.js",
             "src/features/account/useCustomLoginController.ts",
+            "src/features/account/components/CleanAuthSubmitWebView.tsx",
+            "src/features/account/customLoginScripts.ts",
+            "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewGateway.kt",
             "src/domain/session/customLoginMachine.ts",
             "src/features/account/useAccountRuntime.ts",
             "src/platform/android/androidWebViewUserAgent.ts",
@@ -327,7 +406,11 @@
           ],
           "tests": [
             "tests/ui/account/account-runtime.test.tsx",
+            "tests/tooling/discourse-auth-redirect-plugin.test.ts",
             "src/domain/session/customLoginMachine.test.ts",
+            "src/features/account/customLoginScripts.test.ts",
+            "modules/forum-platform/android/src/test/java/com/wz/reader/network/WebViewGatewayTest.kt",
+            "modules/forum-platform/android/src/test/java/com/wz/reader/network/ForumNetworkSitesTest.kt",
             "tests/ui/account/unified-login-modal.test.tsx",
             "tests/ui/account/session-controller-browser-flow.test.tsx",
             "tests/ui/account/account-controller.test.tsx"
@@ -346,8 +429,13 @@
             "src/sources/linuxdo/browserFallback.ts",
             "src/sources/webViewFallback.ts",
             "src/features/account/components/LinuxDoVerifyModal.tsx",
-            "modules/forum-platform/android/src/main/java/com/wz/reader/network/LinuxDoVerificationRequests.kt",
-            "src/platform/query/readRecovery.ts",
+            "src/features/account/components/useLinuxDoVerificationPage.ts",
+            "src/sources/loginWebViewScripts.ts",
+            "src/features/account/linuxDoLoginInitialization.ts",
+            "src/sources/verificationBrowserScripts.ts",
+            "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewGateway.kt",
+            "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewUpload.kt",
+            "src/forum/readRecovery.ts",
             "src/domain/session/sessionContracts.ts",
             "src/features/account/components/AccountVerificationPage.tsx"
           ],
@@ -355,10 +443,13 @@
             "tests/ui/account/account-runtime.test.tsx",
             "src/features/account/verificationRecovery.test.ts",
             "tests/ui/account/verification-handoff.test.tsx",
+            "tests/live/webview-gateway.mjs",
             "tests/integration/source-read-contracts/gateway.test.ts",
             "tests/ui/account/account-site-panels.test.tsx",
             "tests/native/CustomLoginWebViewLockTest.kt",
             "src/features/account/useVerificationController.test.ts",
+            "src/sources/loginWebViewScripts.test.ts",
+            "src/features/account/linuxDoLoginInitialization.test.ts",
             "tests/ui/account/linuxdo-reading-runtime.test.tsx"
           ]
         }
@@ -369,12 +460,15 @@
       "owners": [
         "src/features/account/credentialFillSession.ts",
         "src/features/account/useAccountCredentialController.ts",
+        "src/platform/storage/credentialVault.ts",
         "src/platform/storage/credentialWriteGate.ts",
         "src/features/account/useAccountCenterCommands.ts"
       ],
       "tests": [
-        "src/features/account/useAccountCredentialController.test.ts",
+        "tests/ui/account/account-runtime.test.tsx",
         "src/platform/storage/credentialWriteGate.test.ts",
+        "tests/ui/account/account-center.test.tsx",
+        "src/platform/storage/credentialVault.test.ts",
         "tests/ui/account/unified-login-modal.test.tsx"
       ],
       "aliases": ["账号密码", "可信登录", "填充"]
@@ -383,6 +477,8 @@
       "title": "站点服务与签到",
       "owners": [
         "src/features/account/useLinuxDoCreditAuthController.ts",
+        "src/features/account/components/LinuxDoCreditAuthModal.tsx",
+        "src/features/account/components/connectNavigation.ts",
         "src/features/account/useNodeSeekCheckInController.ts",
         "src/sources/accountAttendance.ts",
         "src/features/more/NodeSeekCreditsRoute.tsx",
@@ -393,17 +489,25 @@
       "tests": [
         "tests/ui/account/account-runtime.test.tsx",
         "tests/ui/account/nodeseek-check-in-controller.test.tsx",
+        "tests/ui/more/nodeseek-credits.test.tsx",
+        "tests/ui/account/linuxdo-credit-auth-modal.test.tsx",
         "tests/ui/account/account-site-panels.test.tsx"
       ],
       "aliases": ["LDC", "信用分"]
     },
     "ACCOUNT-05": {
       "title": "系统身份认证与本机凭据保护",
-      "owners": ["src/features/account/useAccountCredentialController.ts", "src/platform/storage/credentialVault.ts"],
+      "owners": [
+        "src/features/account/useAccountCredentialController.ts",
+        "src/platform/storage/credentialVault.ts",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/security/CredentialDeletionModule.kt"
+      ],
       "tests": [
-        "src/features/account/useAccountCredentialController.test.ts",
+        "tests/ui/account/account-runtime.test.tsx",
         "tests/ui/account/account-controller.test.tsx",
         "tests/ui/account/unified-login-modal.test.tsx",
+        "tests/ui/account/account-center.test.tsx",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/security/CredentialDeletionModuleTest.kt",
         "src/platform/storage/credentialVault.test.ts"
       ],
       "aliases": ["生物识别", "指纹"]
@@ -412,27 +516,46 @@
       "title": "士多游客目录与商品详情",
       "owners": [
         "src/features/store/CatalogScreen.tsx",
+        "src/features/store/ProductList.tsx",
+        "src/features/store/storeList.tsx",
         "src/sources/storeGateway.ts",
         "src/features/store/ProductScreen.tsx",
-        "src/features/store/MerchantScreen.tsx"
+        "src/features/store/MerchantScreen.tsx",
+        "src/features/store/StoreImage.tsx",
+        "src/features/store/useCatalogListing.ts",
+        "src/features/store/productStock.ts"
       ],
-      "tests": ["tests/ui/store/catalog.test.tsx"]
+      "tests": [
+        "tests/ui/store/catalog.test.tsx",
+        "tests/ui/store/store-route.test.tsx",
+        "src/sources/linuxdo/storeCatalog.test.ts"
+      ]
     },
     "STORE-02": {
       "title": "士多连接与身份隔离",
       "owners": [
         "src/features/store/useStoreConnection.ts",
+        "src/features/account/components/StoreWebViewModal.tsx",
+        "src/features/account/components/connectNavigation.ts",
         "src/sources/storeAuthorization.ts",
+        "src/sources/linuxdo/storeAuth.ts",
+        "src/sources/linuxdo/storeRequest.ts",
         "src/features/store/ConnectSheet.tsx",
         "src/app/routes/useMoreRoutes.ts",
         "src/features/account/useLinuxDoCookieBarrier.ts"
       ],
-      "tests": ["tests/ui/store/store-route.test.tsx", "tests/ui/account/store-access.test.tsx"]
+      "tests": [
+        "src/sources/storeAuthorization.test.ts",
+        "src/sources/linuxdo/storeRequest.test.ts",
+        "tests/ui/store/store-route.test.tsx",
+        "tests/ui/account/store-access.test.tsx"
+      ]
     },
     "STORE-03": {
       "title": "我的士多与商品互动",
       "owners": [
         "src/features/store/personalWrite.ts",
+        "src/features/store/ProductActions.tsx",
         "src/sources/linuxdo/storeCollections.ts",
         "src/features/store/PersonalScreen.tsx",
         "src/features/store/StoreMessagesScreen.tsx",
@@ -440,7 +563,11 @@
         "src/features/store/CouponsScreen.tsx",
         "src/features/store/CouponScreen.tsx"
       ],
-      "tests": ["tests/ui/store/personal.test.tsx"]
+      "tests": [
+        "tests/ui/store/personal.test.tsx",
+        "src/sources/linuxdo/storeCatalog.test.ts",
+        "tests/ui/store/store-route.test.tsx"
+      ]
     },
     "STORE-04": {
       "title": "核价、兑换与订单",
@@ -449,18 +576,33 @@
         "src/features/store/useOrderDetail.ts",
         "src/sources/linuxdo/storeOrders.ts",
         "src/features/store/OrdersScreen.tsx",
-        "src/features/store/OrderDetailScreen.tsx"
+        "src/features/store/OrderDetailScreen.tsx",
+        "src/features/store/offer.ts",
+        "src/features/store/useOrderVisit.ts",
+        "src/platform/storage/storeOrderJournal.ts"
       ],
-      "tests": ["tests/ui/store/checkout.test.tsx", "tests/ui/store/orders.test.tsx"]
+      "tests": [
+        "tests/ui/store/checkout.test.tsx",
+        "tests/ui/store/orders.test.tsx",
+        "src/sources/linuxdo/storeOrders.test.ts",
+        "src/platform/storage/storeOrderJournal.test.ts",
+        "tests/ui/store/store-route.test.tsx"
+      ]
     },
     "STORE-05": {
       "title": "收银台与支付核对",
       "owners": [
         "src/features/store/useOrderDetail.ts",
         "src/features/store/useCheckout.ts",
-        "src/features/store/CheckoutScreen.tsx"
+        "src/features/store/CheckoutScreen.tsx",
+        "src/features/store/useOrderVisit.ts"
       ],
-      "tests": ["tests/ui/store/orders.test.tsx", "tests/ui/store/checkout.test.tsx"]
+      "tests": [
+        "tests/ui/store/orders.test.tsx",
+        "tests/ui/store/checkout.test.tsx",
+        "src/sources/linuxdo/storeOrders.test.ts",
+        "tests/ui/store/store-route.test.tsx"
+      ]
     },
     "NOTIFY-01": {
       "title": "消息列表与已读",
@@ -474,19 +616,22 @@
       ],
       "tests": [
         "tests/ui/notifications/notifications-route.test.tsx",
-        "tests/ui/notifications/notification-read-lifecycle.test.tsx"
+        "tests/ui/notifications/notification-read-lifecycle.test.tsx",
+        "tests/ui/notifications/notifications-runtime.test.tsx"
       ],
       "aliases": ["通知列表", "未读", "消息恢复"]
     },
     "NOTIFY-02": {
       "title": "消息详情与私信",
       "owners": [
+        "src/sources/nodeseek/notifications.ts",
         "src/features/notifications/NotificationDetailRoute.tsx",
         "src/features/notifications/useNotificationConversationReply.tsx",
         "src/features/notifications/useNotificationReplyOperation.ts",
         "src/sources/notificationGateway.ts"
       ],
       "tests": [
+        "src/sources/nodeseek/notifications.test.ts",
         "tests/ui/notifications/notification-detail-route.test.tsx",
         "tests/ui/notifications/private-reply-handoff.test.tsx",
         "tests/ui/notifications/notification-reply-route.test.tsx"
@@ -500,13 +645,15 @@
         "src/platform/notifications/notificationWorker.ts",
         "src/app/notificationBackgroundTask.ts",
         "src/features/account/useAccountSessionAccess.ts",
-        "src/app/routes/useNotificationRoute.ts"
+        "src/app/routes/useNotificationRoute.ts",
+        "src/domain/notifications/chatDelivery.ts"
       ],
       "tests": [
         "tests/ui/notifications/notification-settings-route.test.tsx",
         "tests/ui/notifications/notifications-route.test.tsx",
         "src/platform/notifications/notificationWorker.test.ts",
-        "tests/ui/notifications/notifications-runtime.test.tsx"
+        "tests/ui/notifications/notifications-runtime.test.tsx",
+        "src/domain/notifications/chatDelivery.test.ts"
       ],
       "aliases": ["推送", "后台通知"]
     },
@@ -519,10 +666,10 @@
         "src/sources/composerGateway.ts",
         "src/features/topic/actions/useTopicActionMutations.ts",
         "src/features/topic/actions/topicActionDelivery.ts",
-        "src/platform/query/forumReplySubmission.ts",
+        "src/forum/forumReplySubmission.ts",
         "src/platform/network/writeOutcome.ts"
       ],
-      "tests": ["tests/ui/topic/topic-reply-submission.test.tsx", "src/platform/query/forumReplySubmission.test.ts"],
+      "tests": ["tests/ui/topic/topic-reply-submission.test.tsx", "src/forum/forumReplySubmission.test.ts"],
       "aliases": ["评论", "回复评论", "楼层回复", "评论发送", "回复回执"]
     },
     "WRITE-02": {
@@ -533,9 +680,16 @@
         "src/sources/topicActionGateway.ts",
         "src/ui/controls/YaohuoTopicOperationSheet.tsx",
         "src/features/topic/actions/useTopicActionMutations.ts",
-        "src/features/topic/actions/useDiscoursePostActions.ts"
+        "src/features/topic/actions/useDiscoursePostActions.ts",
+        "src/features/topic/model/topicReplyViews.ts"
       ],
-      "tests": ["tests/ui/topic/topic-actions-controller.test.tsx", "tests/ui/topic/topic-reply-changes.test.tsx"],
+      "tests": [
+        "tests/ui/topic/topic-actions-controller.test.tsx",
+        "tests/ui/topic/topic-reply-changes.test.tsx",
+        "src/forum/topicViews.test.ts",
+        "tests/ui/feed/feed-controller-session.test.tsx",
+        "src/features/topic/model/topicReplyViews.test.ts"
+      ],
       "aliases": ["删帖", "修改帖子", "删除楼层"]
     },
     "WRITE-03": {
@@ -550,6 +704,7 @@
       "tests": [
         "tests/ui/topic/topic-polls.test.tsx",
         "tests/ui/topic/topic-actions-controller.test.tsx",
+        "tests/ui/topic/topic-route-verification.test.tsx",
         "tests/ui/topic/topic-discourse-reactions.test.tsx"
       ],
       "aliases": ["点赞", "打赏"]
@@ -582,20 +737,16 @@
       ],
       "tests": [
         "tests/ui/topic/composer-keyboard-viewport.test.tsx",
+        "src/ui/composer/editorRuntime.test.ts",
         "tests/ui/topic/structured-reply-composer.test.tsx",
-        "tests/ui/topic/composer-keyboard-host.test.tsx",
-        "tests/ui/topic/composer-keyboard-handoff.test.tsx"
+        "tests/ui/topic/composer-keyboard-host.test.tsx"
       ],
       "aliases": ["编辑器", "富文本", "输入法", "拼音"]
     },
     "WRITE-06": {
       "title": "星尘支付",
       "owners": ["src/features/topic/actions/stardustPayments.ts", "src/features/topic/actions/useTopicStardust.ts"],
-      "tests": [
-        "tests/ui/topic/stardust-reads.test.tsx",
-        "tests/ui/topic/topic-stardust.test.tsx",
-        "src/features/topic/actions/stardustPayments.test.ts"
-      ]
+      "tests": ["tests/ui/topic/topic-stardust.test.tsx", "src/features/topic/actions/stardustPayments.test.ts"]
     },
     "WRITE-07": {
       "title": "发帖、草稿与核对",
@@ -637,12 +788,16 @@
       "title": "备份、导入与恢复",
       "owners": [
         "src/domain/reader/readerBackup.ts",
+        "src/domain/reader/readerData.ts",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/storage/BackupExportModule.kt",
         "src/features/more/useBackupStatusController.ts",
         "src/platform/storage/backupImportFile.ts",
         "src/platform/storage/backupExport.ts"
       ],
       "tests": [
         "src/domain/reader/readerBackup.test.ts",
+        "src/platform/storage/readerDataStore.test.ts",
+        "tests/native/DocumentPickerThreadingTest.kt",
         "tests/ui/more/backup-status-controller.test.tsx",
         "src/platform/storage/backupImportFile.test.ts"
       ],
@@ -651,26 +806,117 @@
     "MORE-01": {
       "title": "代理与网络设置",
       "owners": [
+        "src/ui/AppWebView.tsx",
+        "src/features/account/HiddenBrowserHost.tsx",
+        "src/platform/network/browserFetchIntent.ts",
         "src/platform/network/useNetworkProxyRuntime.ts",
         "src/platform/network/networkProxySession.ts",
         "src/features/more/NetworkSettingsRoute.tsx",
         "src/features/more/components/NetworkProxyScreen.tsx",
         "src/platform/network/networkProxy.ts",
         "src/platform/diagnostics/networkLog.ts",
+        "src/platform/diagnostics/nativeDiagnosticJournal.ts",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/diagnostics/DiagnosticJournal.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/diagnostics/DiagnosticsModule.kt",
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/NetworkProxyRuntime.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/NetworkProxyModule.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewStartup.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/ForumNetworkSites.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewayCertificateIdentity.java",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewCertificateTrust.java",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewTlsGateway.kt",
+        "src/platform/network/dohSettings.ts",
+        "src/sources/forumConnectivity.ts",
+        "src/features/more/components/DohServiceSheet.tsx",
+        "src/features/more/components/SettingsControls.tsx",
+        "src/features/more/networkStyles.ts",
+        "src/platform/network/networkProxyAuthority.ts",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/OkHttpSingleExchange.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/SingleShotUpload.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewayTransport.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/YuetanExchange.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/YuetanMessage.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/YuetanUpload.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/YuetanWebView.kt",
+        "modules/forum-platform/transport/android/src/com/yuetan/net/WebViewCapabilities.java",
+        "modules/forum-platform/transport/core/webview_capabilities.hpp",
+        "modules/forum-platform/transport/core/survey.cpp",
+        "modules/forum-platform/transport/core/dial.hpp",
+        "modules/forum-platform/transport/core/dial.cpp",
+        "modules/forum-platform/transport/core/session.hpp",
+        "modules/forum-platform/transport/core/session.cpp",
+        "modules/forum-platform/transport/core/protocol.hpp",
+        "modules/forum-platform/transport/core/h1.cpp",
+        "modules/forum-platform/transport/core/h2.cpp",
+        "modules/forum-platform/transport/core/exchange.cpp",
+        "modules/forum-platform/transport/core/tls.cpp",
+        "modules/forum-platform/transport/core/bindings.cpp",
+        "modules/forum-platform/transport/scripts/boringssl-signature-grease.patch",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewayChain.java",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewayDispatch.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewaySessions.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/BrowserExchange.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/LocalNetworkProxyServer.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/RouteConnections.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/ReadNetworkRuntimeGeneration.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/ManagedCookieResponses.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewayHttp1.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewayHttp2.java",
+        "src/features/account/components/useLinuxDoPageLifecycle.ts",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/LinuxDoNavigation.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohQueries.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohMeasurement.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohRanking.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohSiteProbe.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohPairCheck.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohConnectionPolicy.kt",
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohCallScope.kt",
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohResolver.kt",
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohMessage.kt",
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/EchSocketFactory.kt",
-        "modules/forum-platform/android/src/main/java/com/wz/reader/network/LinuxDoVerificationRequests.kt"
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewTransport.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewGateway.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewLogout.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewUpload.kt",
+        "modules/forum-platform/android/src/main/assets/webview-request-body.js",
+        "src/sources/verificationBrowserScripts.ts"
       ],
       "tests": [
         "tests/ui/more/network-proxy-controller.test.tsx",
+        "tests/ui/account/hidden-browser-host.test.tsx",
         "tests/ui/more/network-proxy-modal.test.tsx",
         "tests/ui/more/more-screen.test.tsx",
         "src/platform/network/networkProxy.test.ts",
         "src/platform/network/networkProxyAuthority.test.ts",
+        "src/platform/diagnostics/networkLog.test.ts",
+        "src/platform/diagnostics/diagnosticFileStore.test.ts",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/diagnostics/DiagnosticNetworkSnapshotTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/diagnostics/DiagnosticLogStoreTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/diagnostics/NativeNetworkDiagnosticsTest.kt",
+        "src/sources/verificationBrowserScripts.test.ts",
+        "tests/live/webview-gateway.mjs",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/WebViewGatewayTest.kt",
         "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohRouteTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/ForumNetworkSitesTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohProfileTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohMeasurementTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohRankingTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohSiteProbeTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohPairCheckTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/GatewayDispatchTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/GatewayAdmissionTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/GatewayBodyDiagnosticsTest.kt",
+        "modules/forum-platform/transport/tests/dial/dial_test.cpp",
+        "modules/forum-platform/transport/tests/h2/upload_test.cpp",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/YuetanMessageTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/YuetanUploadTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/YuetanExchangeTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/NetworkUserAgentTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/ManagedCookieResponsesTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/NetworkProxyRuntimeTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/GatewayHttpTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/GatewayCertificateTest.java",
+        "modules/forum-platform/android/src/test/java/com/yuetan/net/PlatformTrustTest.java",
         "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohConnectionTest.kt",
         "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohLifecycleTest.kt",
         "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohVerificationTest.kt",
@@ -683,9 +929,20 @@
       "owners": [
         "src/features/more/useDiagnosticLogController.ts",
         "src/platform/diagnostics/diagnosticBootstrap.ts",
+        "src/platform/diagnostics/diagnosticFileStore.ts",
+        "src/platform/diagnostics/nativeReadNetworkDiagnostics.ts",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/diagnostics/DiagnosticJournal.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/ReadNetworkDiagnostics.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohRanking.kt",
+        "tests/fixtures/native-network-diagnostics.json",
         "src/app/useAppDiagnosticsRuntime.ts"
       ],
-      "tests": ["tests/ui/more/more-screen.test.tsx"]
+      "tests": [
+        "tests/ui/more/more-screen.test.tsx",
+        "src/platform/diagnostics/diagnosticFileStore.test.ts",
+        "tests/contracts/native-network-diagnostics.test.ts",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/diagnostics/NativeNetworkDiagnosticsTest.kt"
+      ]
     },
     "MORE-03": {
       "title": "外观与阅读偏好",
@@ -694,8 +951,14 @@
     },
     "MORE-04": {
       "title": "更新、下载与断点续传",
-      "owners": ["src/platform/update/useAppUpdateRuntime.ts", "src/features/more/components/MoreUpdatePanel.tsx"],
+      "owners": [
+        "src/platform/update/useAppUpdateRuntime.ts",
+        "src/platform/update/appUpdate.ts",
+        "src/features/more/components/MoreUpdatePanel.tsx"
+      ],
       "tests": [
+        "src/platform/update/appUpdate.test.ts",
+        "tests/ui/more/more-screen.test.tsx",
         "tests/ui/more/app-update-runtime.test.tsx",
         "tests/androidUnit/expo-file-system/expo/modules/filesystem/DownloadResponseTest.kt"
       ]
@@ -737,13 +1000,17 @@
         "scripts/test-plan.mjs",
         "scripts/run-visual-device.mjs",
         "src/app/useAppStartupRuntime.ts",
-        "src/app/useInitialForegroundRuntime.ts"
+        "src/app/useInitialForegroundRuntime.ts",
+        "scripts/android-artifact.mjs"
       ],
       "tests": [
         "tests/tooling/android-smoke-guard.test.ts",
         "scripts/gesture-session.test.mjs",
         "scripts/replay-batch.test.mjs",
-        "scripts/test-plan.test.mjs"
+        "scripts/test-plan.test.mjs",
+        "tests/ui/dev/proof-entry-lifecycle.test.tsx",
+        "tests/tooling/visual-device.test.ts",
+        "scripts/android-artifact.test.mjs"
       ],
       "aliases": ["视觉验收", "设备占用", "会话冲突"]
     }

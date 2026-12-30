@@ -120,7 +120,6 @@ it('keeps dispatching queued callbacks after an uncertain transaction while bloc
   const blocked: unknown = await queued;
   await maintenance;
   expect(failure).toBeInstanceOf(AggregateError);
-  expect(blocked).toBeInstanceOf(Error);
   if (!(blocked instanceof Error)) throw new Error('Missing frozen-owner failure');
   expect(blocked.cause).toBe(failure);
   expect(events).toEqual(['queued callback', 'maintenance']);

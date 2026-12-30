@@ -1,11 +1,9 @@
-import { LayoutGrid, List, ShoppingBag } from 'lucide-react-native';
+import { ShoppingBag } from 'lucide-react-native';
 import { useState } from 'react';
 import { Text, View } from 'react-native';
 import type { StoreMerchantPage, StoreMerchantRef } from '@/domain/store/catalog';
-import { IconButton } from '@/ui/controls/ButtonControls';
-import { EmptyText } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { ProductList, useCanGrid } from './ProductList';
+import { ProductGridToggle, ProductList, useCanGrid } from './ProductList';
 import { useStore } from './StoreContext';
 import { StoreImage } from './StoreImage';
 import { StoreEmpty } from './StoreEmpty';
@@ -47,14 +45,7 @@ function MerchantHeader({
         <Text accessibilityRole="header" style={styles.title}>
           在售商品{stats.onlineCount !== undefined ? ' ' + stats.onlineCount : ''}
         </Text>
-        {onToggleGrid ? (
-          <IconButton
-            icon={grid ? List : LayoutGrid}
-            iconOnly
-            label={grid ? '切换为单列' : '切换为双列'}
-            onPress={onToggleGrid}
-          />
-        ) : null}
+        <ProductGridToggle grid={grid} onToggleGrid={onToggleGrid} />
       </View>
     </View>
   );
@@ -70,7 +61,6 @@ export function MerchantScreen({ merchant }: { merchant: StoreMerchantRef }) {
     readable,
     ({ pageParam, signal }) => gateway.merchant(merchant, pageParam, signal)
   );
-  if (!readable) return <EmptyText text={status?.message || '商家主页暂时不可用'} />;
   const grid = canGrid && (gridChoice ?? (list.items.length > 1 || list.query.hasNextPage));
   return (
     <ProductList

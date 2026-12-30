@@ -210,7 +210,6 @@ export function CustomLoginFormView({
   const isInlineSolved = state.phase === 'custom_form' && state.inlineCaptcha !== null;
   const primaryLabel = getCustomLoginPrimaryButtonLabel(state);
   const canPressSubmit =
-    !isBusy &&
     !form.credentialFillBusy &&
     !webViewBlockMessage &&
     canSubmitCustomLoginForm(state) &&
@@ -264,7 +263,6 @@ export function CustomLoginFormView({
               icon={CheckCircle2}
               variant="primary"
               style={styles.ambiguousAction}
-              disabled={isBusy}
               onPress={form.onConfirmAmbiguousAccount}
             />
             <AppButton
@@ -272,7 +270,6 @@ export function CustomLoginFormView({
               label="重新登录"
               variant="default"
               style={styles.ambiguousAction}
-              disabled={isBusy}
               onPress={form.onRetryAmbiguousAccount}
             />
           </View>
@@ -375,11 +372,8 @@ export function CustomLoginFormView({
                   provider="turnstile"
                   nonce={inlineCaptchaNonce}
                   theme={theme.dark ? 'dark' : 'light'}
-                  locale="zh-cn"
                   containerWidth={inlineContainerWidth}
-                  action={state.site === 'yaohuo' ? 'login' : undefined}
                   resetTrigger={localResetTrigger}
-                  height={72}
                   testID="inline-turnstile-webview"
                   onStatus={(status) => {
                     setInlineStatus({ kind: status });

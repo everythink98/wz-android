@@ -162,10 +162,11 @@ it.each([
   const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
   const sidecar = storage(namespace.sidecar);
   const key = 'reader-storage-proof-sidecar-challenge';
+  const original = rows(harness.root);
   await sidecar.setMany({ [key]: value });
   await expect(seedReaderProof(createEmptyReaderData(), '9'.repeat(32))).rejects.toThrow('Unowned or active');
   expect(await sidecar.getItem(key)).toBe(value);
-  expect(rows(harness.root)).toHaveLength(55);
+  expect(rows(harness.root)).toEqual(original);
 });
 it.each(['empty', 'stale marker'])('refuses an occupied private database with %s', async (mode) => {
   const { seedReaderProof, ownerKey } = await import('../../dev/reader-storage-proof/seed');
@@ -226,12 +227,15 @@ it.each(['empty', 'stale marker'])(
   'preserves every existing record with %s in the production sidecar',
   async (mode) => {
     const { seedReaderProof, ownerKey } = await import('../../dev/reader-storage-proof/seed');
-    if (mode === 'stale marker') await storage('default').setMany({ [ownerKey]: 'isolated', 'keep-me': 'original' });
+    const sidecar = storage('default');
+    const records: Record<string, string> =
+      mode === 'stale marker' ? { [ownerKey]: 'isolated', 'keep-me': 'original' } : {};
+    await sidecar.setMany(records);
     const previous = rows(harness.root);
-    const previousKeys = await storage('default').getAllKeys();
     await seedReaderProof(createEmptyReaderData(), '1'.repeat(32));
     expect(rows(harness.root)).toEqual(previous);
-    expect(await storage('default').getAllKeys()).toEqual(previousKeys);
+    expect(await sidecar.getAllKeys()).toEqual(Object.keys(records).sort());
+    for (const [key, value] of Object.entries(records)) expect(await sidecar.getItem(key)).toBe(value);
   }
 );
 it('rejects a mixed build before the first probe can create the default database', async () => {
@@ -256,11 +260,12 @@ it('does not accept a stored binding value in place of a live private connection
 });
 it('rejects a mixed build even with stale private and default sidecar markers', async () => {
   const { seedReaderProof, ownerKey } = await import('../../dev/reader-storage-proof/seed');
+  const original = rows(harness.root);
   await storage(namespace.sidecar).setMany({ [ownerKey]: 'isolated' });
   harness.nativeSidecar = 'default';
   await storage('default').setMany({ [ownerKey]: 'isolated', 'reader-data': 'user-sidecar' });
   await expect(seedReaderProof(createEmptyReaderData(), '9'.repeat(32))).rejects.toThrow('outside the private');
   expect(await storage('default').getItem('reader-data')).toBe('user-sidecar');
   expect(await storage(namespace.sidecar).getAllKeys()).toEqual([ownerKey]);
-  expect(rows(harness.root)).toHaveLength(55);
+  expect(rows(harness.root)).toEqual(original);
 });

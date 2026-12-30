@@ -1,5 +1,6 @@
 import { prepareRequestToSend } from '@/platform/network/request';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { deferredTextResponse } from '../../../tests/helpers/pendingFetch';
 import { createRequire } from 'node:module';
 import {
   managementHtml,
@@ -41,9 +42,10 @@ function scenario(...responses: Response[]) {
   };
   return {
     calls,
-    run: (target: YaohuoTopicOperation, password?: string) =>
+    run: (target: YaohuoTopicOperation, password?: string, signal?: AbortSignal) =>
       submitYaohuoTopicOperation(target, password, {
         fetcher,
+        signal,
         userAgent: 'test',
         authorId: '42',
         assertCurrent: () => {}
@@ -108,6 +110,35 @@ describe('Yaohuo native owner actions (WRITE-07)', () => {
       expect(await flow.run(del)).toBe('unknown');
       expect(flow.calls).toHaveLength(1);
     }
+  });
+  it.each([false, true])('keeps deletion unknown after canceling a response body (redirect %s)', async (redirect) => {
+    const body = deferredTextResponse();
+    const controller = new AbortController();
+    const flow = redirect
+      ? scenario(reply(del.action.url + '&pwdStatus=success'), body.response)
+      : scenario(body.response);
+    const result = flow.run(del, redirect ? 'test' : undefined, controller.signal);
+    await body.reading;
+    controller.abort();
+    body.release(deleted);
+    expect(await result).toBe('unknown');
+    expect(flow.calls.map(({ init }) => init.method)).toEqual(redirect ? ['POST', 'GET'] : ['GET']);
+  });
+
+  it('reports not-sent when the session changes before dispatch', async () => {
+    const fetcher = vi.fn<Fetcher>();
+    const assertCurrent = vi.fn(() => {
+      throw new Error('会话已变化');
+    });
+    const result = await submitYaohuoTopicOperation(del, undefined, {
+      fetcher,
+      userAgent: 'test',
+      authorId: '42',
+      assertCurrent
+    });
+    expect(result).toBe('not-sent');
+    expect(assertCurrent).toHaveBeenCalledTimes(1);
+    expect(fetcher).not.toHaveBeenCalled();
   });
   it('does not retry uncertain writes, follow arbitrary redirects or treat password status as deletion', async () => {
     for (const res of [

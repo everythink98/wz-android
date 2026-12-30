@@ -77,7 +77,7 @@ function enabledNodeSeek(identityKey = 'nodeseek:7') {
 function presentDigest(identifier: string) {
   return presentSourceNotification(
     'nodeseek',
-    { title: 'NodeSeek', body: '张三回复了你的主题', data: { source: 'nodeseek' } },
+    { title: 'NodeSeek', body: '张三回复了你的主题' },
     identifier,
     async () => undefined
   );
@@ -90,14 +90,15 @@ function syncNodeSeek(state: NotificationState, granted = true) {
 }
 
 describe('Android notification system', () => {
-  it('reads permission silently and prepares the channel before requesting permission', async () => {
+  it('checks permission silently and leaves channel setup to the caller when requesting', async () => {
     await expect(notificationPermissionGranted()).resolves.toBe(false);
     expect(getPermissionsAsync).toHaveBeenCalledTimes(1);
     expect(requestPermissionsAsync).not.toHaveBeenCalled();
     expect(mocks.setChannel).not.toHaveBeenCalled();
 
     await expect(requestNotificationPermission()).resolves.toBe(false);
-    expect(mocks.setChannel).toHaveBeenCalledBefore(vi.mocked(requestPermissionsAsync));
+    expect(requestPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(mocks.setChannel).not.toHaveBeenCalled();
   });
 
   it('shares a single in-flight OS permission request across concurrent callers and resets after settlement', async () => {
@@ -107,7 +108,6 @@ describe('Android notification system', () => {
     const callerA = requestNotificationPermission();
     const callerB = requestNotificationPermission();
     await vi.waitFor(() => expect(requestPermissionsAsync).toHaveBeenCalledTimes(1));
-    expect(requestPermissionsAsync).toHaveBeenCalledTimes(1);
 
     firstPending.resolve({ granted: true });
     await expect(Promise.all([callerA, callerB])).resolves.toEqual([true, true]);
@@ -310,7 +310,7 @@ describe('Android notification system', () => {
       'message-notifications',
       expect.objectContaining({ lockscreenVisibility: 'private', lightColor: '#1677FF' })
     );
-    expect(mocks.dismiss).not.toHaveBeenCalled();
+    expect(mocks.nativeDismiss).not.toHaveBeenCalled();
     expect(mocks.nativePresent).toHaveBeenCalledWith(
       `${identityIdentifier}-a`,
       'NodeSeek',
@@ -349,21 +349,24 @@ describe('Android notification system', () => {
     }
   );
 
-  it('resolves presentation only after native notify acknowledges the exact identifier', async () => {
+  it.each(['resolve', 'reject'])('waits for native notify to %s before settling presentation', async (outcome) => {
+    const identifier = 'wz-message-nodeseek-nodeseek%3A7-a';
     const nativeAcknowledgement = Promise.withResolvers<string>();
     mocks.nativePresent.mockReturnValueOnce(nativeAcknowledgement.promise);
-    let settled = false;
+    const settled = vi.fn();
+    const presentation = presentDigest(identifier).finally(settled);
 
-    const presentation = presentDigest('wz-message-nodeseek-nodeseek%3A7-a').finally(() => {
-      settled = true;
-    });
+    await vi.waitFor(() => expect(mocks.nativePresent).toHaveBeenCalledOnce(), { interval: 1 });
+    expect(settled).not.toHaveBeenCalled();
 
-    await vi.waitFor(() => expect(mocks.setChannel).toHaveBeenCalled());
-    await Promise.resolve();
-    expect(settled).toBe(false);
-
-    nativeAcknowledgement.resolve('wz-message-nodeseek-nodeseek%3A7-a');
-    await expect(presentation).resolves.toBe('wz-message-nodeseek-nodeseek%3A7-a');
+    if (outcome === 'resolve') {
+      nativeAcknowledgement.resolve(identifier);
+      await expect(presentation).resolves.toBe(identifier);
+    } else {
+      const failure = new Error('notify failed');
+      nativeAcknowledgement.reject(failure);
+      await expect(presentation).rejects.toBe(failure);
+    }
   });
 
   it('dismisses only the exact transactional identifier and surfaces native failure', async () => {
@@ -371,8 +374,7 @@ describe('Android notification system', () => {
 
     await dismissSourceNotificationExact(exactIdentifier);
 
-    expect(mocks.nativeDismiss).toHaveBeenCalledWith(exactIdentifier);
-    expect(mocks.nativeDismiss).not.toHaveBeenCalledWith('wz-message-nodeseek');
+    expect(mocks.nativeDismiss).toHaveBeenCalledExactlyOnceWith(exactIdentifier);
     expect(mocks.dismiss).not.toHaveBeenCalled();
 
     mocks.nativeDismiss.mockRejectedValueOnce(new Error('cancel failed'));
@@ -389,6 +391,5 @@ describe('Android notification system', () => {
       'wz-message-nodeseek-nodeseek%3A7-b',
       'wz-message-nodeseek'
     ]);
-    expect(mocks.nativeDismiss).not.toHaveBeenCalledWith(currentIdentifier);
   });
 });

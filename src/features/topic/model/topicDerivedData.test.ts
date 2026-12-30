@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import * as forumHtml from '@/domain/forum/html';
 import { filterRepliesWithImages } from './topicDerivedData';
 import type { Reply } from '@/domain/forum/models';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
@@ -14,12 +15,17 @@ const replyWithoutImage: Reply = createTestReply(2, 'bob', '<p>plain text</p>', 
 
 describe('Android topic derived data', () => {
   it('filters image replies without re-extracting their HTML', () => {
+    const parse = vi.spyOn(forumHtml, 'parseForumContentHtml');
+    onTestFinished(() => parse.mockRestore());
     const replies = [replyWithImage, replyWithoutImage].map((reply) => prepareReplyContent(reply, 'linuxdo'));
+    expect(parse).toHaveBeenCalled();
+    parse.mockClear();
     const first = filterRepliesWithImages(replies, 'linuxdo');
     const second = filterRepliesWithImages(replies, 'linuxdo');
 
     expect(first.map(({ floor }) => floor)).toEqual([1]);
     expect(second.map(({ floor }) => floor)).toEqual([1]);
+    expect(parse).not.toHaveBeenCalled();
   });
 
   it('rejects non-empty image-filter content without a prepared plan', () => {

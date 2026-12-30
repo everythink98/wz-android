@@ -138,7 +138,7 @@ class TopicShareCaptureInstrumentedTest {
     val directory = File(context.cacheDir, "topic-share-pixels-proof-${System.nanoTime()}")
     fun color(y: Int): Int = (0xff000000L or ((y - y % 12).toLong() shl 8) or 0x31L).toInt()
     try {
-      for ((sourceWidth, sourceHeight) in listOf(360 to 10_001, 720 to 20_001,
+      for ((sourceWidth, sourceHeight) in listOf(360 to 1200, 1080 to 3600, 360 to 10_001, 720 to 20_001,
         1080 to 30_002, 1440 to 40_000, 1440 to 40_001, 1920 to 53_333)) {
         lateinit var scroll: ScrollView
         val width = 1440
@@ -197,7 +197,7 @@ class TopicShareCaptureInstrumentedTest {
           }
         } finally { decoder.recycle() }
         instrumentation.runOnMainSync {
-          assertEquals(4096, scroll.scrollY)
+          assertEquals(minOf(4096, sourceHeight - 200), scroll.scrollY)
           assertEquals(sourceWidth, scroll.getChildAt(0).width)
           assertEquals(sourceHeight, scroll.getChildAt(0).height)
         }

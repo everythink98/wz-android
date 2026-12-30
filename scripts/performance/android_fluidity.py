@@ -4,6 +4,7 @@ import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import csv
+from fnmatch import fnmatchcase
 import io
 import json
 import math
@@ -43,6 +44,14 @@ def query(processor, trace, sql, *, full_sort=False):
     return list(csv.DictReader(io.StringIO(result.stdout)))
 
 
+def trace_errors(processor, trace):
+    return query(processor, trace, "SELECT name,value,severity FROM stats WHERE value>0 AND severity IN ('data_loss','error')")
+
+
+def frame_data_lost(errors):
+    return any(row["severity"] == "data_loss" or fnmatchcase(row["name"].lower(), "*frame*timeline*") for row in errors)
+
+
 def target_cadence(samples, period):
     targets = sorted({ts for ts, _ in samples})
     deltas = [b-a for a, b in zip(targets, targets[1:])]
@@ -54,6 +63,12 @@ def target_cadence(samples, period):
     verified = singles >= 3 and off_grid == 0 and len(budgets) == 1
     return {"intervals": len(deltas), "nominalSinglePeriods": singles, "shortOffGridPeriods": off_grid,
             "intervalMsCounts": dict(counts), "expectedBudgetMsCounts": dict(budgets), "fixedPeriodVerified": verified}
+
+
+def fixed_target_cadence(cadence, period):
+    # A settled app can stop submitting frames. The display must cover the entire measured window.
+    return (all(channel["fixedPeriodVerified"] for channel in cadence.values())
+            and cadence["display"]["maxTargetGapNs"] <= 1.5 * period)
 
 
 def measured_cadence(processor, trace, bounds, period, *, window_ns=1_100_000_000):
@@ -235,8 +250,7 @@ def return_round(frames, period, action=None):
     }
 
 
-def analyze_returns(data, period, trace, processor):
-    records = data["records"]
+def recorded_returns(records, period, trace, processor):
     markers = ",".join(f"({n},{integer(row['commandMarkerNs'])},{integer(row['pid'])})"
                        for n, row in enumerate(records, 1))
     sql = Path(__file__).with_name("android_return_frames.sql").read_text(encoding="utf-8")
@@ -254,7 +268,7 @@ def analyze_returns(data, period, trace, processor):
         result = return_round(frames, period, record)
         if n in cadence:
             result["targetCadence"] = cadence[n]
-            result["eligibleForFixedHzGate"] = result["valid"] and all(d["fixedPeriodVerified"] for d in cadence[n].values())
+            result["eligibleForFixedHzGate"] = result["valid"] and fixed_target_cadence(cadence[n], period)
         if isinstance(record.get("searchVisibleAfterTap"), bool):
             first = frames[0]
             if int(first["inputs"]) != 1 or int(first["touch_ups"]) != 1:
@@ -264,13 +278,33 @@ def analyze_returns(data, period, trace, processor):
                 result["interaction"] = {"valid": True, "searchVisibleAfterTap": record["searchVisibleAfterTap"],
                                          "testedTapAfterBackMs": round(after, 3)}
         rounds.append(result)
+    return rounds
+
+
+def first_presentation_summary(rounds):
+    known, upper_bounds = [], []
+    for row in rounds:
+        samples = upper_bounds if row["firstMayBeCensored"] else known
+        samples.append(row["firstMainActivityDeltaNs"] / 1e6)
+    return {"firstSampleCount": len(known), "censoredFirstUpperBoundsMs": upper_bounds,
+            "firstP50Ms": round(statistics.median(known), 2) if known else None,
+            "firstP95Ms": percentile(known, .95)}
+
+
+def analyze_returns(data, period, trace, processor, *, errors=None):
+    if errors is None:
+        errors = trace_errors(processor, trace)
+    if frame_data_lost(errors):
+        rounds = [{"valid": False, "reason": "FrameTimeline data loss", "eligibleForFixedHzGate": False}
+                  for _ in data["records"]]
+    else:
+        rounds = recorded_returns(data["records"], period, trace, processor)
     batches = []
     for offset in range(0, len(rounds), 10):
         batch = rounds[offset:offset + 10]
         valid = [row for row in batch if row["valid"]]
-        firsts = [row["firstMainActivityDeltaNs"] / 1e6 for row in valid]
-        result = {"rounds": len(batch), "valid": len(valid), "firstP50Ms": round(statistics.median(firsts), 2) if firsts else None,
-                  "firstP95Ms": percentile(firsts, .95), "fixedHzVerifiedRounds": sum(r.get("eligibleForFixedHzGate", False) for r in batch)}
+        result = {"rounds": len(batch), "valid": len(valid), **first_presentation_summary(valid),
+                  "fixedHzVerifiedRounds": sum(r.get("eligibleForFixedHzGate", False) for r in batch)}
         for metric in ("legacyAdjacentMissPairs", "expectedAdjacentPresentedMissPairs", "expectedAdjacentAllAppMissPairs",
                        "droppedFrames", "unfinishedFrames", "firstMayBeCensored", "surfaceLatePairsAmongLegacyMisses"):
             result[metric] = sum(row[metric] for row in valid) if valid and all(row[metric] is not None for row in valid) else None
@@ -279,7 +313,7 @@ def analyze_returns(data, period, trace, processor):
             result["expectedAdjacentPresentedMissPairs"] = None
             result["expectedAdjacentAllAppMissPairs"] = None
         batches.append(result)
-    return {"batches": batches, "rounds": rounds}
+    return {"batches": batches, "rounds": rounds, "traceErrors": errors}
 
 
 def gesture_events(processor, trace, pid):
@@ -530,8 +564,8 @@ def main():
         report = analyze_returns(data, period, args.trace, processor)
     else:
         report = analyze_scroll(data, period, args.trace, processor)
-    if args.trace:
-        report["traceErrors"] = query(processor, args.trace, "SELECT name,value FROM stats WHERE value>0 AND severity IN ('data_loss','error')")
+    if args.trace and "traceErrors" not in report:
+        report["traceErrors"] = trace_errors(processor, args.trace)
     print(json.dumps({"apkSha256": data["apkSha256"], "refreshHz": data["hz"], **report}, indent=2))
 
 

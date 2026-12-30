@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { forumTopicIdentity } from '../../src/domain/forum/topicLinkIdentity.cjs';
 import { resolveNewScratchOutput } from '../scratch-output.mjs';
-import { startupEvents, timingSummary } from '../check-cold-start.mjs';
+import { startupEvents, startupTimings, timingSummary } from '../check-cold-start.mjs';
+import { verifyAndroidInstrumentation } from '../native-test-plan.mjs';
 import {
   assertRetainedInstallation,
   assertSameInstalledApk,
@@ -40,6 +41,7 @@ function command(executable, args, options = {}) {
     encoding: 'utf8',
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
+    env: unsignedReleaseChildEnv(process.env, {}),
     ...options
   });
 }
@@ -219,6 +221,7 @@ export function measureAndroidBenchmark(adb, serial, output, flags, heavyTopicRu
   assertSameInstalledApk(readInstalledDeviceApk(adb, reader), identity);
 
   const remote = `/sdcard/Android/media/${testPackage}/wz-measure-${Date.now()}`;
+  const testMethod = `${testPackage}.ReaderBenchmark#${scenario}`;
   const args = [
     'shell',
     'am',
@@ -227,7 +230,7 @@ export function measureAndroidBenchmark(adb, serial, output, flags, heavyTopicRu
     '-r',
     '-e',
     'class',
-    `${testPackage}.ReaderBenchmark#${scenario}`,
+    testMethod,
     '-e',
     'wzCompilation',
     compilation,
@@ -266,10 +269,14 @@ export function measureAndroidBenchmark(adb, serial, output, flags, heavyTopicRu
     )
   ].map(([, pid, validity, log]) => {
     const events = startupEvents(Buffer.from(log, 'base64').toString('utf8'));
-    const sessions = new Set(events.map((event) => event.processSessionId));
-    const phases = sessions.size === 1 ? Object.fromEntries(events.map((event) => [event.state, event.elapsedMs])) : {};
     const invalidReason = validity && validity !== 'valid' ? validity : undefined;
-    return { pid, buildId: events[0]?.buildId, processSessionId: events[0]?.processSessionId, phases, invalidReason };
+    return {
+      pid,
+      buildId: events[0]?.buildId,
+      processSessionId: events[0]?.processSessionId,
+      ...startupTimings(events),
+      invalidReason
+    };
   });
   const startupSummary = Object.fromEntries(
     ['page-ready', 'feed-content', 'feed-terminal'].map((phase) => [
@@ -304,12 +311,10 @@ export function measureAndroidBenchmark(adb, serial, output, flags, heavyTopicRu
     rejectedPreparations > 0 ||
     startup.some((sample) => sample.invalidReason === 'verification-blocked') ||
     transcript.includes('Site verification overlay blocked the Reader journey');
-  const testPassed = !verificationBlocked && /\bOK \(1 test\)/u.test(transcript);
   const heavyTopicEvidence = heavyTopicRun && {
     heavyTopic: heavyTopicRun.topic,
     heavyTopicVerified: hasHeavyTopicEvidence(transcript, heavyTopicRun.topic)
   };
-  const passed = testPassed && heavyTopicEvidence?.heavyTopicVerified !== false;
   const result = {
     serial,
     scenario,
@@ -346,14 +351,18 @@ export function measureAndroidBenchmark(adb, serial, output, flags, heavyTopicRu
     process.exitCode = 2;
     return;
   }
-  if (!passed) {
-    if (testPassed)
-      throw new Error('The device did not confirm the selected heavy topic. Check the instrumentation APK and report.');
+  try {
+    verifyAndroidInstrumentation(transcript, [testMethod]);
+  } catch (error) {
     if (transcript.includes('UiAutomationService') && transcript.includes('already registered!')) {
-      throw new Error('Android UiAutomation is occupied. Close the UI inspection session before retrying.');
+      throw new Error('Android UiAutomation is occupied. Close the UI inspection session before retrying.', {
+        cause: error
+      });
     }
-    throw new Error('Macrobenchmark failed. Check the local instrumentation report');
+    throw new Error('Macrobenchmark failed. Check the local instrumentation report', { cause: error });
   }
+  if (heavyTopicEvidence?.heavyTopicVerified === false)
+    throw new Error('The device did not confirm the selected heavy topic. Check the instrumentation APK and report.');
   adb('pull', remote, output);
   if (observedFilter !== (compilation === 'none' ? 'verify' : 'speed-profile'))
     throw new Error('ART compilation changed during the run');

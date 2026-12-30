@@ -2,7 +2,7 @@ import { useRef } from 'react';
 import { Pressable, Text, TextInput, View, type TextInputProps, type TextInputInstance } from 'react-native';
 import { Check, ChevronRight, Search, X } from 'lucide-react-native';
 import Animated, { ReduceMotion, useAnimatedStyle, withTiming } from 'react-native-reanimated';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import type { ReaderTheme } from '@/ui/theme/tokens';
 import type { SearchStyles } from './styles';

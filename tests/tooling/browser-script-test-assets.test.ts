@@ -79,6 +79,10 @@ describe('Android browser-script test assets', () => {
     expect(prepared.scriptSha256).toBe(digest(asset));
     expect(prepared.manifestSha256).toBe(digest(manifestBytes));
     expect(manifest.scriptSha256).toBe(prepared.scriptSha256);
+    expect(manifest.sourceEntry).toBe('src/sources/nodeseek/browserDocument.ts');
+    expect(manifest.inputs.filter(({ file }) => file === manifest.sourceEntry)).toEqual([
+      { file: manifest.sourceEntry, sha256: manifest.sourceSha256 }
+    ]);
     expect(manifest.sourceSha256).toBe(digest(readFileSync(path.join(root, manifest.sourceEntry))));
     expect(manifest.inputs.map((input) => input.file)).toContain('src/domain/forum/accessRequirements.ts');
     for (const input of manifest.inputs) {

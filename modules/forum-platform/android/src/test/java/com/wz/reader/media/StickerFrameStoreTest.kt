@@ -168,5 +168,6 @@ class StickerFrameStoreTest {
       release()
     }
     assertEquals(listOf(false, false, false, false, true, true), results)
+    assertEquals(6, tries)
   }
 }

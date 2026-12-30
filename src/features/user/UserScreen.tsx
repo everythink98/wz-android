@@ -17,7 +17,7 @@ import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
-import { AuthNoticeBox, EmptyText } from '@/ui/controls/FeedbackStates';
+import { AuthNoticeBox, EmptyText, LoadingState } from '@/ui/controls/FeedbackStates';
 import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentLoadingPlaceholder';
 import { TOUCH_HIT_SLOP } from '@/ui/controls/touchTarget';
 import { ScreenTopBar, ScreenTopBarActions, ScreenTopBarTitle } from '@/ui/controls/ScreenTopBar';
@@ -240,12 +240,8 @@ export const UserScreen = memo(function UserScreen({
       cancelAnimationFrame(frame);
     };
   }, [completePendingScrollReset, userIdentity, userTab, listInteraction]);
-  const armAutoLoad = useCallback(() => {
-    listInteraction.dragged();
-  }, [listInteraction]);
   const changeUserTab = useCallback(
-    (value: string) => {
-      const nextTab: UserActivityTab = value === 'replies' ? 'replies' : 'topics';
+    (nextTab: UserActivityTab) => {
       if (nextTab === userTab) {
         return;
       }
@@ -323,9 +319,7 @@ export const UserScreen = memo(function UserScreen({
           </View>
           {!isNodeSeek ? actions : null}
         </View>
-        {profile?.bio ? (
-          <UserBio key={userIdentity} bio={profile.bio} styles={styles} themeColor={theme.accent} />
-        ) : null}
+        {profile?.bio ? <UserBio bio={profile.bio} styles={styles} themeColor={theme.accent} /> : null}
         {profileDetails ? <Text style={styles.meta}>{profileDetails}</Text> : null}
         {isNodeSeek ? (
           <View style={styles.profileFooter}>
@@ -336,14 +330,26 @@ export const UserScreen = memo(function UserScreen({
           stats
         )}
         {error ? (
-          userAuthNotice ? (
+          user?.source === 'yaohuo' && error.reason === 'identity-pending' ? (
+            <LoadingState compact text={error.message} animating={active} />
+          ) : userAuthNotice ? (
             <AuthNoticeBox notice={userAuthNotice}>
-              <AppButton compact label="重试" disabled={busy} onPress={onRetryProfile || onRefresh} />
+              <AppButton
+                compact
+                label={user?.source === 'yaohuo' && error.loginRequired ? '登录妖火' : '重试'}
+                disabled={busy}
+                onPress={onRetryProfile || onRefresh}
+              />
             </AuthNoticeBox>
           ) : (
             <View style={styles.errorBox}>
               <Text style={styles.errorText}>{error.message}</Text>
-              <AppButton compact label="重试资料" disabled={busy} onPress={onRetryProfile || onRefresh} />
+              <AppButton
+                compact
+                label={user?.source === 'yaohuo' && error.reason === 'identity-unavailable' ? '重试' : '重试资料'}
+                disabled={busy}
+                onPress={onRetryProfile || onRefresh}
+              />
             </View>
           )
         ) : null}
@@ -380,7 +386,6 @@ export const UserScreen = memo(function UserScreen({
     theme,
     user,
     userAuthNotice,
-    userIdentity,
     userSubtitle
   ]);
 
@@ -530,8 +535,8 @@ export const UserScreen = memo(function UserScreen({
             onContentSizeChange={completePendingScrollReset}
             onEndReached={handleEndReached}
             onEndReachedThreshold={0.5}
-            onMomentumScrollBegin={armAutoLoad}
-            onScrollBeginDrag={armAutoLoad}
+            onMomentumScrollBegin={listInteraction.dragged}
+            onScrollBeginDrag={listInteraction.dragged}
             renderItem={renderItem}
           />
         </NavigationBackdropTarget>

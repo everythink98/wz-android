@@ -1,7 +1,13 @@
 import { File, type FileHandle, Paths } from 'expo-file-system';
+import { createDiagnosticExport, discardDiagnosticExport } from './diagnosticExportFiles';
 import { androidShareDidNotStart } from '@/platform/android/shareChooserError';
-import { createDiagnosticExport } from './diagnosticExportFiles';
-import type { DiagnosticEvent } from './diagnosticPolicy';
+import {
+  safeScreen,
+  safeSessionStatus,
+  type DiagnosticEvent,
+  type DiagnosticScreen,
+  type DiagnosticSessionStatus
+} from './diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace, setDiagnosticWriter } from './diagnostics';
 import {
   normalizeNativeReadNetworkDiagnosticEvents,
@@ -23,20 +29,10 @@ const PREVIOUS_LOG_NAME = 'forum-reader-diagnostic-previous.jsonl';
 const encoder = new TextEncoder();
 const MAX_PENDING_BYTES = 128 * 1024;
 
-type DiagnosticSessionStatus =
-  | 'anonymous'
-  | 'verified'
-  | 'logged-in'
-  | 'verification-required'
-  | 'verifying'
-  | 'authorizing'
-  | 'expired'
-  | 'unknown';
-
 export type DiagnosticExportMetadata = {
   androidApiLevel?: number;
   appVersion: string;
-  currentScreen?: 'feed' | 'search' | 'library' | 'more' | 'notifications' | 'topic' | 'user';
+  currentScreen?: DiagnosticScreen;
   deviceModel?: string;
   expoVersion?: string;
   fontScale?: number;
@@ -52,19 +48,11 @@ export type DiagnosticExportMetadata = {
 };
 
 let writerInstalled = false;
-type NativeDiagnosticBatch = { readonly lines: string; readonly byteLength: number; watchdog: 'armed' | 'expired' };
 type DiagnosticFlushState = {
-  pending: { phase: 'empty' } | { phase: 'waiting' | 'scheduled'; lines: string[]; byteLength: number };
-  native: { phase: 'idle' } | { phase: 'occupied'; batch: NativeDiagnosticBatch };
-  tail: Promise<void>;
-  queuedNativeBytes: number;
+  pending?: { lines: string[]; byteLength: number; appendBatch?: (lines: string) => Promise<void> };
+  writing?: { lines: string; byteLength: number; done: Promise<void> };
 };
-const diagnosticFlush: DiagnosticFlushState = {
-  pending: { phase: 'empty' },
-  native: { phase: 'idle' },
-  tail: Promise.resolve(),
-  queuedNativeBytes: 0
-};
+const diagnosticFlush: DiagnosticFlushState = {};
 let droppedCount = 0;
 let writeFailureCount = 0;
 let rotationCount = 0;
@@ -141,42 +129,34 @@ function utf8ByteLength(text: string) {
   return bytes;
 }
 
-function bufferedDiagnosticLines() {
-  const pending = diagnosticFlush.pending;
-  return (
-    (diagnosticFlush.native.phase === 'occupied' ? diagnosticFlush.native.batch.lines : '') +
-    (pending.phase === 'empty' ? '' : pending.lines.join(''))
-  );
+export function bufferedDiagnosticLines() {
+  return (diagnosticFlush.writing?.lines ?? '') + (diagnosticFlush.pending?.lines.join('') ?? '');
 }
 
 function flushPendingDiagnosticLines() {
-  if (diagnosticFlush.pending.phase === 'scheduled') diagnosticFlush.pending.phase = 'waiting';
-  if (diagnosticFlush.native.phase === 'occupied' || diagnosticFlush.pending.phase === 'empty') return;
-  const { lines: pending, byteLength } = diagnosticFlush.pending;
-  diagnosticFlush.pending = { phase: 'empty' };
-  const native = nativeDiagnosticJournal();
-  if (native?.appendBatch) {
+  if (diagnosticFlush.writing || !diagnosticFlush.pending) return;
+  const { lines: pending, byteLength, appendBatch } = diagnosticFlush.pending;
+  diagnosticFlush.pending = undefined;
+  if (appendBatch) {
     const lines = pending.join('');
-    const batch: NativeDiagnosticBatch = { lines, byteLength, watchdog: 'armed' };
-    diagnosticFlush.queuedNativeBytes += byteLength;
-    diagnosticFlush.native = { phase: 'occupied', batch };
+    let timedOut = false;
     const timeout = setTimeout(() => {
-      batch.watchdog = 'expired';
+      timedOut = true;
       writeFailureCount += 1;
     }, 5_000);
     // A watchdog cannot cancel the bridge call; only its real settlement releases this slot.
-    diagnosticFlush.tail = Promise.resolve()
-      .then(() => native.appendBatch!(lines))
+    const done = Promise.resolve()
+      .then(() => appendBatch(lines))
       .catch(() => {
-        if (batch.watchdog === 'armed') writeFailureCount += 1;
+        if (!timedOut) writeFailureCount += 1;
         droppedCount += pending.length;
       })
       .finally(() => {
         clearTimeout(timeout);
-        diagnosticFlush.queuedNativeBytes -= batch.byteLength;
-        diagnosticFlush.native = { phase: 'idle' };
-        if (diagnosticFlush.pending.phase !== 'empty') flushPendingDiagnosticLines();
+        diagnosticFlush.writing = undefined;
+        flushPendingDiagnosticLines();
       });
+    diagnosticFlush.writing = { lines, byteLength, done };
     return;
   }
   try {
@@ -210,18 +190,6 @@ function flushPendingDiagnosticLines() {
   }
 }
 
-function scheduleDiagnosticFlush() {
-  if (diagnosticFlush.pending.phase !== 'waiting') {
-    return;
-  }
-  diagnosticFlush.pending.phase = 'scheduled';
-  if (typeof queueMicrotask === 'function') {
-    queueMicrotask(flushPendingDiagnosticLines);
-  } else {
-    setTimeout(flushPendingDiagnosticLines, 0);
-  }
-}
-
 export function appendDiagnosticEvent(event: DiagnosticEvent) {
   let contextual = event;
   try {
@@ -244,20 +212,26 @@ export function appendDiagnosticEvent(event: DiagnosticEvent) {
 function enqueueDiagnosticLine(line: string) {
   try {
     const lineBytes = utf8ByteLength(line);
-    // Keep the JS->Native queue bounded even while native storage is unavailable.
-    const limit = nativeDiagnosticJournal()?.appendBatch ? MAX_PENDING_BYTES : 3 * MAX_LOG_BYTES;
-    const pending = diagnosticFlush.pending;
-    if (lineBytes + (pending.phase === 'empty' ? 0 : pending.byteLength) + diagnosticFlush.queuedNativeBytes > limit) {
+    // Resolve the writer before taking any queue state. Looking up a bridge module may reenter logging.
+    const native = nativeDiagnosticJournal();
+    const append = native?.appendBatch;
+    const { pending, writing } = diagnosticFlush;
+    const writer = pending ? pending.appendBatch : append;
+    const limit = writer ? MAX_PENDING_BYTES : 3 * MAX_LOG_BYTES;
+    if (lineBytes + (pending?.byteLength ?? 0) + (writing?.byteLength ?? 0) > limit) {
       droppedCount += 1;
       return;
     }
-    if (pending.phase === 'empty') {
-      diagnosticFlush.pending = { phase: 'waiting', lines: [line], byteLength: lineBytes };
-    } else {
+    if (pending) {
       pending.lines.push(line);
       pending.byteLength += lineBytes;
+      return;
     }
-    scheduleDiagnosticFlush();
+    diagnosticFlush.pending = { lines: [line], byteLength: lineBytes, appendBatch: append?.bind(native) };
+    // An active write already drains the next batch when it settles.
+    if (writing) return;
+    if (typeof queueMicrotask === 'function') queueMicrotask(flushPendingDiagnosticLines);
+    else setTimeout(flushPendingDiagnosticLines, 0);
   } catch {
     // Diagnostic persistence must never change app behavior.
   }
@@ -285,30 +259,6 @@ function safeDimension(value: number | undefined) {
 
 function safeFontScale(value: number | undefined) {
   return Number.isFinite(value) && Number(value) >= 0.5 && Number(value) <= 3 ? Number(value) : 1;
-}
-
-function safeSessionStatus(value: DiagnosticSessionStatus | undefined): DiagnosticSessionStatus {
-  return value === 'anonymous' ||
-    value === 'verified' ||
-    value === 'logged-in' ||
-    value === 'verification-required' ||
-    value === 'verifying' ||
-    value === 'authorizing' ||
-    value === 'expired'
-    ? value
-    : 'unknown';
-}
-
-function safeScreen(value: DiagnosticExportMetadata['currentScreen']) {
-  return value === 'feed' ||
-    value === 'search' ||
-    value === 'library' ||
-    value === 'more' ||
-    value === 'notifications' ||
-    value === 'topic' ||
-    value === 'user'
-    ? value
-    : 'unknown';
 }
 
 function metadataLine(metadata: DiagnosticExportMetadata) {
@@ -436,7 +386,7 @@ export async function exportDiagnosticLog(metadata: DiagnosticExportMetadata) {
   flushPendingDiagnosticLines();
   closeActiveLogHandle();
   const writer = beforeDiagnosticDeadline(async () => {
-    while (diagnosticFlush.native.phase === 'occupied') await diagnosticFlush.tail;
+    while (diagnosticFlush.writing) await diagnosticFlush.writing.done;
   }, deadline).then(
     () => 'settled',
     () => 'timeout'
@@ -537,33 +487,9 @@ export async function exportDiagnosticLog(metadata: DiagnosticExportMetadata) {
       check?.processSessionId && check.processSessionId === diagnosticBuildContext().processSessionId
     )
   });
-  const file = await createDiagnosticExport(
+  await shareDiagnosticExport(
     `${metadataLine(metadata)}\n${coverage}\n${accountSummary}\n${lines.join('\n')}${lines.length ? '\n' : ''}`
   );
-  let preserveForReceiver = false;
-  try {
-    const Sharing = await import('expo-sharing');
-    if (!(await Sharing.isAvailableAsync())) {
-      throw new Error('当前设备不支持分享诊断日志。');
-    }
-    preserveForReceiver = true;
-    await Sharing.shareAsync(file.uri, {
-      dialogTitle: '分享诊断日志',
-      mimeType: 'text/plain'
-    });
-  } catch (error) {
-    // An unknown rejection can follow handoff and the receiving app may still need the file.
-    if (androidShareDidNotStart(error)) preserveForReceiver = false;
-    throw error;
-  } finally {
-    try {
-      if (!preserveForReceiver && file.exists) {
-        file.delete();
-      }
-    } catch {
-      // A failed cleanup must not replace the actual export result.
-    }
-  }
 }
 
 export function initializeDiagnosticFileLogging() {
@@ -578,4 +504,24 @@ export function initializeDiagnosticFileLogging() {
     }
   }
   installDiagnosticExceptionHandlers(flushPendingDiagnosticLines);
+}
+
+async function shareDiagnosticExport(content: string) {
+  const file = await createDiagnosticExport(content);
+  const sharing = await import('expo-sharing')
+    .then(async (module) => {
+      if (!(await module.isAvailableAsync())) throw new Error('当前设备不支持分享诊断日志');
+      return module;
+    })
+    .catch((error) => {
+      discardDiagnosticExport(file);
+      throw error;
+    });
+  // Android recipients can still open the file after the chooser returns.
+  try {
+    await sharing.shareAsync(file.uri, { mimeType: 'text/plain', dialogTitle: '分享诊断日志' });
+  } catch (error) {
+    if (androidShareDidNotStart(error)) discardDiagnosticExport(file);
+    throw error;
+  }
 }

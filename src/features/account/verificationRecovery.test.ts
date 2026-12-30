@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { ReadRecovery } from '@/forum/readRecovery';
 import {
   continueWebsiteVerification,
   linuxDoReadDecision,

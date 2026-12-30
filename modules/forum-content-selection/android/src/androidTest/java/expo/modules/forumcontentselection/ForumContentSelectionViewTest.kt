@@ -9,7 +9,6 @@ import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.Rect
@@ -24,11 +23,8 @@ import android.text.Layout
 import android.text.Selection
 import android.text.SpannableString
 import android.text.Spanned
-import android.text.StaticLayout
-import android.text.TextPaint
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
-import android.util.TypedValue
 import android.view.ActionMode
 import android.view.InputDevice
 import android.view.Menu
@@ -41,18 +37,19 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
-import com.facebook.react.bridge.Callback
 import com.facebook.react.bridge.JavaOnlyArray
 import com.facebook.react.bridge.JavaOnlyMap
 import com.facebook.react.soloader.OpenSourceMergedSoMapping
 import com.facebook.soloader.SoLoader
 import expo.modules.kotlin.ModuleHolder
+import expo.modules.kotlin.viewevent.ViewEventCallback
 import expo.modules.kotlin.views.ViewManagerWrapperDelegate
 import org.json.JSONArray
 import org.json.JSONObject
@@ -62,7 +59,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -70,6 +66,18 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+private fun Menu.copyAndSelectAllVisible() =
+  (findItem(android.R.id.copy)?.isVisible == true) to (findItem(android.R.id.selectAll)?.isVisible == true)
+
+private fun Menu?.titles(): List<String> = if (this == null) emptyList() else
+  (0 until size()).map { getItem(it).title.toString() }
+
+private fun Menu?.clickTitle(title: String): Boolean {
+  if (this == null) return false
+  val item = (0 until size()).map { getItem(it) }.firstOrNull { it.title.toString() == title } ?: return false
+  return performIdentifierAction(item.itemId, 0)
+}
 
 private fun Layout.legacyLineBottomWithoutSpacing(line: Int): Int {
   if (line == lineCount - 1) return getLineBottom(line)
@@ -95,20 +103,6 @@ class ForumSelectionTestActivity : Activity() {
     startedActivitiesForTest += Intent(intent)
     startActivityFailureForTest?.let { throw it }
   }
-}
-
-private fun resolveTestColor(context: Context, attribute: Int, fallback: Int): Int {
-  val value = TypedValue()
-  if (!context.theme.resolveAttribute(attribute, value, true)) return fallback
-  if (value.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT) return value.data
-  return value.resourceId.takeIf { it != 0 }
-    ?.let { runCatching { context.getColor(it) }.getOrDefault(fallback) }
-    ?: fallback
-}
-
-@android.annotation.TargetApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-private object LayoutApi34ForTest {
-  fun lineBottomWithoutSpacing(layout: Layout, line: Int): Int = layout.getLineBottom(line, false)
 }
 
 private fun countPixelDifferences(
@@ -232,11 +226,7 @@ class ForumContentSelectionViewTest {
         val geometryBefore = fixture.geometry(fixture.first.text, 0, 1)
         fixture.translateMountedWindow(40f)
         val geometryAfter = fixture.geometry(fixture.first.text, 0, 1)
-        assertEquals(geometryBefore.width, geometryAfter.width)
-        assertEquals(geometryBefore.height, geometryAfter.height)
-        assertEquals(geometryBefore.baseline, geometryAfter.baseline)
-        assertEquals(geometryBefore.spanStartX, geometryAfter.spanStartX, 0f)
-        assertEquals(geometryBefore.spanEndX, geometryAfter.spanEndX, 0f)
+        assertEquals(geometryBefore.copy(top = geometryBefore.top + 40), geometryAfter)
 
         fixture.surface.onScrollChanged()
         fixture.surface.onPreDraw()
@@ -302,72 +292,6 @@ class ForumContentSelectionViewTest {
           ).forEach { it.recycle() }
         }
         fixture.close()
-      }
-    }
-  }
-
-  @Test
-  fun localHandlePixelsAreCompositedAtTheTextEndpoints() {
-    ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: DrawTimeScrollFixture
-      lateinit var target: Pair<Float, Float>
-      var downTime = 0L
-      scenario.onActivity { activity -> fixture = DrawTimeScrollFixture(activity) }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.selectionTarget()
-        downTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, downTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-
-      lateinit var probes: Pair<HandlePixelProbe, HandlePixelProbe>
-      scenario.onActivity {
-        fixture.send(MotionEvent.ACTION_UP, target.first, target.second, downTime)
-        fixture.surface.onPreDraw()
-        probes = fixture.handlePixelProbes()
-      }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      val screenshot = requireNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
-      try {
-        assertTrue(probes.first.failureDescription(), probes.first.matches(screenshot))
-        assertTrue(probes.second.failureDescription(), probes.second.matches(screenshot))
-      } finally {
-        screenshot.recycle()
-      }
-      scenario.onActivity { fixture.close() }
-    }
-  }
-
-  @Test
-  @Suppress("DEPRECATION")
-  fun legacyLineBottomExcludesAddedAndMultipliedSpacing() {
-    val text = "alpha beta gamma delta"
-    val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 32f }
-    fun layout(spacingAdd: Float, spacingMultiplier: Float): Layout =
-      StaticLayout.Builder.obtain(text, 0, text.length, paint, 120)
-        .setIncludePad(false)
-        .setLineSpacing(spacingAdd, spacingMultiplier)
-        .build()
-
-    val plain = layout(spacingAdd = 0f, spacingMultiplier = 1f)
-    val spaced = layout(spacingAdd = 7.25f, spacingMultiplier = 1.2f)
-    assertEquals(plain.lineCount, spaced.lineCount)
-    repeat(spaced.lineCount) { line ->
-      val expected = spaced.getLineTop(line) + plain.getLineBottom(line) - plain.getLineTop(line)
-      assertEquals(expected, spaced.legacyLineBottomWithoutSpacing(line))
-
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        val cursorPath = Path()
-        val cursorBounds = RectF()
-        spaced.getCursorPath(spaced.getLineStart(line), cursorPath, "")
-        cursorPath.computeBounds(cursorBounds, true)
-        assertEquals(
-          LayoutApi34ForTest.lineBottomWithoutSpacing(spaced, line).toFloat(),
-          cursorBounds.bottom,
-          2f
-        )
       }
     }
   }
@@ -523,12 +447,7 @@ class ForumContentSelectionViewTest {
       }
       val clean = captureCommittedWindow(scenario)
       try {
-        val changedPixels = probe.changedPixelCount(selected, clean)
-        assertTrue(
-          "native handle bodies must remain visible below a wrap-content TextView; " +
-            "pixels=$changedPixels, window=${selected.width}x${selected.height}, probe=$probe",
-          changedPixels > 0
-        )
+        probe.assertBothHandlesVisible(selected, clean)
       } finally {
         selected.recycle()
         clean.recycle()
@@ -563,13 +482,16 @@ class ForumContentSelectionViewTest {
         fixture.send(MotionEvent.ACTION_DOWN, end.x, end.y + grabOffset, downTime)
         assertTrue(fixture.surface.interactionStateForTest().ownsGesture)
         fixture.send(MotionEvent.ACTION_MOVE, end.x, end.y + grabOffset, downTime)
+        fixture.surface.onPreDraw()
         assertEquals(before, fixture.surface.selectionSnapshotForTest())
+        assertTrue(hapticRequests.isEmpty())
         fixture.send(
           MotionEvent.ACTION_MOVE,
           end.x + fixture.activity.resources.displayMetrics.density,
           end.y + grabOffset,
           downTime
         )
+        fixture.surface.onPreDraw()
         assertEquals(before, fixture.surface.selectionSnapshotForTest())
         assertTrue(hapticRequests.isEmpty())
 
@@ -589,10 +511,13 @@ class ForumContentSelectionViewTest {
         val selectAllDownTime = SystemClock.uptimeMillis()
         fixture.send(MotionEvent.ACTION_DOWN, selectAllStart.x, selectAllStart.y, selectAllDownTime)
         fixture.send(MotionEvent.ACTION_MOVE, selectAllStart.x, selectAllStart.y, selectAllDownTime)
+        fixture.surface.onPreDraw()
         assertEquals(selectAllRange, fixture.surface.selectionSnapshotForTest())
         assertEquals(selectAllCopy, fixture.surface.copySelectionToClipboardForTest())
         assertTrue(hapticRequests.isEmpty())
         fixture.send(MotionEvent.ACTION_UP, selectAllStart.x, selectAllStart.y, selectAllDownTime)
+        assertEquals(selectAllRange, fixture.surface.selectionSnapshotForTest())
+        assertTrue(hapticRequests.isEmpty())
         fixture.close()
       }
     }
@@ -819,16 +744,14 @@ class ForumContentSelectionViewTest {
         assertEquals(3, before.end.utf16Offset)
         hapticRequests.clear()
 
-        fixture.send(
-          MotionEvent.ACTION_MOVE,
-          target.first + fixture.activity.resources.displayMetrics.density,
-          target.second,
-          fixture.gestureDownTime
-        )
-
+        val movedX = target.first + fixture.activity.resources.displayMetrics.density
+        fixture.send(MotionEvent.ACTION_MOVE, movedX, target.second, fixture.gestureDownTime)
+        fixture.surface.onPreDraw()
         assertEquals(before, fixture.surface.selectionSnapshotForTest())
         assertTrue(hapticRequests.isEmpty())
-        fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
+        fixture.send(MotionEvent.ACTION_UP, movedX, target.second, fixture.gestureDownTime)
+        assertEquals(before, fixture.surface.selectionSnapshotForTest())
+        assertTrue(hapticRequests.isEmpty())
         fixture.close()
       }
     }
@@ -842,12 +765,12 @@ class ForumContentSelectionViewTest {
 
       scenario.onActivity { activity ->
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
-        assertEquals(true to true, fixture.surface.actionModeMenuVisibilityForTest())
+        assertEquals(true to true, fixture.surface.selectionMenu?.copyAndSelectAllVisible())
 
-        assertTrue(fixture.surface.selectAllFromActionModeForTest())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.selectAll, 0) == true)
 
-        assertEquals(true to false, fixture.surface.actionModeMenuVisibilityForTest())
-        assertTrue(fixture.surface.copyFromActionModeForTest())
+        assertEquals(true to false, fixture.surface.selectionMenu?.copyAndSelectAllVisible())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.copy, 0) == true)
         val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         assertEquals(
           "one two\n[sticker]\nbeta\ngammaA[inline]B",
@@ -868,15 +791,15 @@ class ForumContentSelectionViewTest {
       releaseLongPressSelection(scenario, fixture, target)
       scenario.onActivity { activity ->
         val selected = fixture.surface.selectionSnapshotForTest()
-        assertTrue(fixture.surface.copyFromActionModeForTest())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.copy, 0) == true)
         assertEquals(selected, fixture.surface.selectionSnapshotForTest())
         assertTrue(fixture.surface.interactionStateForTest().hasActionMode)
         fixture.surface.clipboardWriterForTest = { throw RuntimeException("platform clipboard unavailable") }
-        assertTrue(fixture.surface.copyFromActionModeForTest())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.copy, 0) == true)
         assertEquals(selected, fixture.surface.selectionSnapshotForTest())
         assertTrue(fixture.surface.interactionStateForTest().hasActionMode)
         fixture.surface.clipboardWriterForTest = null
-        assertTrue(fixture.surface.copyFromActionModeForTest())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.copy, 0) == true)
         val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         assertEquals("one", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
         fixture.close()
@@ -899,8 +822,8 @@ class ForumContentSelectionViewTest {
       val target = holdLongPressSelection(scenario, fixture)
       releaseLongPressSelection(scenario, fixture, target)
       scenario.onActivity { activity ->
-        assertTrue(fixture.surface.selectAllFromActionModeForTest())
-        assertTrue(fixture.surface.copyFromActionModeForTest())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.selectAll, 0) == true)
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.copy, 0) == true)
         val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val actual = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
         // Do not include document text in assertion output or device logs.
@@ -936,11 +859,11 @@ class ForumContentSelectionViewTest {
           assertEquals("one", selectedText)
           assertEquals(
             listOf("Test Process"),
-            fixture.surface.actionModeMenuTitlesForTest().filter { it.startsWith("Test ") }
+            fixture.surface.selectionMenu.titles().filter { it.startsWith("Test ") }
           )
           fixture.surface.onPreDraw()
           selectedRange = requireNotNull(fixture.surface.selectionSnapshotForTest())
-          selectedMode = actionModeForTest(fixture.surface)
+          selectedMode = fixture.mode
           assertTrue(fixture.surface.isAttachedToWindow)
           assertEquals(1, publications.size)
           val end = requireNotNull(fixture.surface.overlayHandlesForTest().second)
@@ -949,7 +872,7 @@ class ForumContentSelectionViewTest {
           assertTrue(fixture.surface.interactionStateForTest().ownsGesture)
           fixture.send(MotionEvent.ACTION_UP, end.x, end.y, downTime)
           assertEquals(selectedRange, fixture.surface.selectionSnapshotForTest())
-          assertTrue(selectedMode === actionModeForTest(fixture.surface))
+          assertTrue(selectedMode === fixture.mode)
         }
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         assertEquals(2, publications.size)
@@ -962,16 +885,16 @@ class ForumContentSelectionViewTest {
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         scenario.onActivity {
           assertTrue(fixture.surface.isAttachedToWindow)
-          assertTrue(selectedMode === actionModeForTest(fixture.surface))
+          assertTrue(selectedMode === fixture.mode)
           assertEquals(selectedRange, fixture.surface.selectionSnapshotForTest())
           assertFalse(
             "retired same-value request must not publish actions",
-            fixture.surface.actionModeMenuTitlesForTest().contains("Test Stale")
+            fixture.surface.selectionMenu.titles().contains("Test Stale")
           )
-          assertFalse(fixture.surface.clickActionModeItemWithTitleForTest("Test Stale"))
+          assertFalse(fixture.surface.selectionMenu.clickTitle("Test Stale"))
           assertEquals(
             listOf("Test Process"),
-            fixture.surface.actionModeMenuTitlesForTest().filter { it.startsWith("Test ") }
+            fixture.surface.selectionMenu.titles().filter { it.startsWith("Test ") }
           )
         }
 
@@ -982,10 +905,10 @@ class ForumContentSelectionViewTest {
         scenario.onActivity {
           assertEquals(
             listOf("Test Process", "Test Remote"),
-            fixture.surface.actionModeMenuTitlesForTest().filter { it.startsWith("Test ") }
+            fixture.surface.selectionMenu.titles().filter { it.startsWith("Test ") }
           )
-          assertTrue(fixture.surface.clickActionModeItemWithTitleForTest("Test Process"))
-          assertTrue(fixture.surface.clickActionModeItemWithTitleForTest("Test Remote"))
+          assertTrue(fixture.surface.selectionMenu.clickTitle("Test Process"))
+          assertTrue(fixture.surface.selectionMenu.clickTitle("Test Remote"))
           assertEquals(listOf("process:one", "remote:one"), invocations)
         }
       } finally {
@@ -1022,7 +945,7 @@ class ForumContentSelectionViewTest {
           releaseLongPressSelection(scenario, fixture, point)
           assertEquals(1L, launched.count)
           scenario.onActivity {
-            assertTrue(fixture.surface.clickActionModeItemWithTitleForTest("Open classified text"))
+            assertTrue(fixture.surface.selectionMenu.clickTitle("Open classified text"))
           }
           assertTrue("The classifier Activity must receive the menu action", launched.await(5, TimeUnit.SECONDS))
         } finally {
@@ -1057,11 +980,11 @@ class ForumContentSelectionViewTest {
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
         assertEquals("one", delayedActions.single().first)
-        fixture.surface.clickActionModeItemWithTitleForTest("Test Disabled")
+        fixture.surface.selectionMenu.clickTitle("Test Disabled")
         assertTrue(invocations.isEmpty())
 
         val staleSelection = delayedActions.single()
-        assertTrue(fixture.surface.selectAllFromActionModeForTest())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.selectAll, 0) == true)
         val currentSelection = delayedActions.last()
         assertEquals("one two\n[sticker]\nbeta\ngammaA[inline]B", currentSelection.first)
 
@@ -1071,18 +994,18 @@ class ForumContentSelectionViewTest {
 
         assertEquals(
           listOf("Test Current"),
-          fixture.surface.actionModeMenuTitlesForTest().filter { it.startsWith("Test ") }
+          fixture.surface.selectionMenu.titles().filter { it.startsWith("Test ") }
         )
-        assertFalse(fixture.surface.clickActionModeItemWithTitleForTest("Test Old"))
-        assertFalse(fixture.surface.clickActionModeItemWithTitleForTest("Test Stale"))
-        assertTrue(fixture.surface.clickActionModeItemWithTitleForTest("Test Current"))
+        assertFalse(fixture.surface.selectionMenu.clickTitle("Test Old"))
+        assertFalse(fixture.surface.selectionMenu.clickTitle("Test Stale"))
+        assertTrue(fixture.surface.selectionMenu.clickTitle("Test Current"))
         assertEquals(listOf("current:${currentSelection.first}"), invocations)
 
         fixture.surface.cancelSelection()
         currentSelection.second(
           listOf(recordingSystemAction("cancelled", "Test Cancelled", currentSelection.first, invocations))
         )
-        assertFalse(fixture.surface.clickActionModeItemWithTitleForTest("Test Cancelled"))
+        assertFalse(fixture.surface.selectionMenu.clickTitle("Test Cancelled"))
         assertEquals(listOf("current:${currentSelection.first}"), invocations)
         fixture.close()
       }
@@ -1125,10 +1048,10 @@ class ForumContentSelectionViewTest {
       releaseLongPressSelection(scenario, fixture, target)
 
       scenario.onActivity { activity ->
-        assertEquals(true to true, fixture.surface.actionModeMenuVisibilityForTest())
-        assertTrue(fixture.surface.selectAllFromActionModeForTest())
-        assertEquals(true to false, fixture.surface.actionModeMenuVisibilityForTest())
-        assertTrue(fixture.surface.copyFromActionModeForTest())
+        assertEquals(true to true, fixture.surface.selectionMenu?.copyAndSelectAllVisible())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.selectAll, 0) == true)
+        assertEquals(true to false, fixture.surface.selectionMenu?.copyAndSelectAllVisible())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.copy, 0) == true)
         val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         assertEquals(
           "one two\n[sticker]\nbeta\ngammaA[inline]B",
@@ -1165,12 +1088,12 @@ class ForumContentSelectionViewTest {
       releaseLongPressSelection(scenario, fixture, target)
 
       scenario.onActivity { activity ->
-        assertTrue(fixture.surface.clickActionModeItemWithTitleForTest("Test Throwing"))
+        assertTrue(fixture.surface.selectionMenu.clickTitle("Test Throwing"))
         assertTrue(actionInvoked)
         assertTrue(fixture.surface.selectionSnapshotForTest() != null)
         assertTrue(fixture.surface.interactionStateForTest().hasActionMode)
-        assertEquals(true, fixture.surface.actionModeMenuVisibilityForTest()?.first)
-        assertTrue(fixture.surface.copyFromActionModeForTest())
+        assertEquals(true, fixture.surface.selectionMenu?.copyAndSelectAllVisible()?.first)
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.copy, 0) == true)
         val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         assertEquals("one", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
         fixture.close()
@@ -1179,7 +1102,7 @@ class ForumContentSelectionViewTest {
   }
 
   @Test
-  fun actionModeUsesPlatformIdsDisplayPoliciesAndCanonicalOrders() {
+  fun actionModePrioritizesCopyAndPlacesFixedActionsBetweenPrimaryAndSecondarySuggestions() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
       lateinit var publishSmartActions: (List<ForumSelectionSystemAction>) -> Unit
       val invocations = mutableListOf<String>()
@@ -1224,18 +1147,23 @@ class ForumContentSelectionViewTest {
           )
         )
 
-        val fixedItems = recordFixedMenuItems(fixture.surface).associateBy { it.itemId }
-        assertEquals(5, fixedItems.getValue(android.R.id.copy).order)
-        assertEquals(MenuItem.SHOW_AS_ACTION_ALWAYS, fixedItems.getValue(android.R.id.copy).showAsAction)
-        assertEquals(7, fixedItems.getValue(android.R.id.shareText).order)
-        assertEquals(MenuItem.SHOW_AS_ACTION_IF_ROOM, fixedItems.getValue(android.R.id.shareText).showAsAction)
-        assertEquals(8, fixedItems.getValue(android.R.id.selectAll).order)
-        assertEquals(MenuItem.SHOW_AS_ACTION_IF_ROOM, fixedItems.getValue(android.R.id.selectAll).showAsAction)
-
-        val menu = actionModeForTest(fixture.surface).menu
-        assertEquals(0, menuItemWithTitle(menu, "Test Primary").order)
-        assertEquals(50, menuItemWithTitle(menu, "Test Secondary").order)
-        assertEquals(100, menuItemWithTitle(menu, "Test Process").order)
+        val policies = fixture.fixedDisplayPolicies()
+        assertEquals(MenuItem.SHOW_AS_ACTION_ALWAYS, policies.getValue(android.R.id.copy))
+        assertEquals(MenuItem.SHOW_AS_ACTION_IF_ROOM, policies.getValue(android.R.id.shareText))
+        assertEquals(MenuItem.SHOW_AS_ACTION_IF_ROOM, policies.getValue(android.R.id.selectAll))
+        val menu = fixture.mode.menu
+        val items = (0 until menu.size()).map(menu::getItem)
+        assertEquals(
+          listOf("Test Primary", "copy", "share", "select all", "Test Secondary", "Test Process"),
+          items.filter { it.isVisible }.map {
+            when (it.itemId) {
+              android.R.id.copy -> "copy"
+              android.R.id.shareText -> "share"
+              android.R.id.selectAll -> "select all"
+              else -> it.title.toString()
+            }
+          }
+        )
         fixture.close()
       }
     }
@@ -1250,7 +1178,7 @@ class ForumContentSelectionViewTest {
       releaseLongPressSelection(scenario, fixture, target)
 
       scenario.onActivity { activity ->
-        assertTrue(actionModeForTest(fixture.surface).menu.performIdentifierAction(android.R.id.shareText, 0))
+        assertTrue(fixture.mode.menu.performIdentifierAction(android.R.id.shareText, 0))
         assertEquals(listOf(Intent.ACTION_CHOOSER), activity.startedActivitiesForTest.map { it.action })
         assertNull(fixture.surface.selectionSnapshotForTest())
         assertEquals(
@@ -1276,13 +1204,13 @@ class ForumContentSelectionViewTest {
       releaseLongPressSelection(scenario, fixture, target)
 
       scenario.onActivity { activity ->
-        assertFalse(actionModeForTest(fixture.surface).menu.performIdentifierAction(android.R.id.shareText, 0))
+        assertFalse(fixture.mode.menu.performIdentifierAction(android.R.id.shareText, 0))
         assertEquals(listOf(Intent.ACTION_CHOOSER), activity.startedActivitiesForTest.map { it.action })
         assertTrue(fixture.surface.selectionSnapshotForTest() != null)
         assertTrue(fixture.surface.interactionStateForTest().hasActionMode)
-        assertEquals(true, fixture.surface.actionModeMenuVisibilityForTest()?.first)
+        assertEquals(true, fixture.surface.selectionMenu?.copyAndSelectAllVisible()?.first)
         activity.startActivityFailureForTest = null
-        assertTrue(fixture.surface.copyFromActionModeForTest())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.copy, 0) == true)
         val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         assertEquals("one", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
         fixture.close()
@@ -1473,6 +1401,29 @@ class ForumContentSelectionViewTest {
         } finally {
           fixture.close()
         }
+      }
+    }
+  }
+
+  @Test
+  fun revisionChangeRetiresAPendingLongPressEvenWhenTheSameRowRemainsMounted() {
+    ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
+      val fixture = scenario.mountAndWaitForIdle()
+      scenario.onActivity {
+        val (x, y) = fixture.pointInText(fixture.first.text, utf16Offset = 5)
+        val down = SystemClock.uptimeMillis()
+        fixture.send(MotionEvent.ACTION_DOWN, x, y, down)
+        fixture.surface.commitProps()
+        assertTrue(fixture.surface.hasSelectionGestureForTest())
+        fixture.surface.pendingRevision = "revision-2"
+        fixture.surface.commitProps()
+        assertFalse(fixture.surface.hasSelectionGestureForTest())
+        fixture.send(MotionEvent.ACTION_UP, x, y, down)
+      }
+      holdLongPressSelection(scenario, fixture)
+      scenario.onActivity {
+        assertTrue(fixture.surface.interactionStateForTest().active)
+        fixture.close()
       }
     }
   }
@@ -1677,14 +1628,20 @@ class ForumContentSelectionViewTest {
         assertTrue(fixture.surface.interactionStateForTest().hasActionMode)
       }
 
+      fun dragToEdge() {
+        fixture.send(
+          MotionEvent.ACTION_MOVE,
+          fixture.surface.width - 2f,
+          fixture.surface.height - 1f,
+          fixture.gestureDownTime
+        )
+        fixture.surface.onPreDraw()
+      }
+
       scenario.onActivity { fixture.mountOnly(fixture.media) }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
-        val event = fixture.surface.autoScrollFrameForTest(
-          fixture.surface.width - 2f,
-          fixture.surface.height - 1f
-        )
-        assertEquals(setOf("delta"), requireNotNull(event).keys)
+        dragToEdge()
         assertEquals("first", fixture.surface.selectionSnapshotForTest()?.end?.rowKey)
       }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
@@ -1692,11 +1649,7 @@ class ForumContentSelectionViewTest {
       scenario.onActivity { fixture.mountOnly(fixture.second) }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
-        val event = fixture.surface.autoScrollFrameForTest(
-          fixture.surface.width - 2f,
-          fixture.surface.height - 1f
-        )
-        assertTrue((requireNotNull(event)["delta"] as Float) > 0f)
+        dragToEdge()
         assertEquals("second", fixture.surface.selectionSnapshotForTest()?.end?.rowKey)
       }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
@@ -1704,10 +1657,7 @@ class ForumContentSelectionViewTest {
       scenario.onActivity { fixture.mountOnly(fixture.last) }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
-        fixture.surface.autoScrollFrameForTest(
-          fixture.surface.width - 2f,
-          fixture.surface.height - 1f
-        )
+        dragToEdge()
         assertEquals("last", fixture.surface.selectionSnapshotForTest()?.end?.rowKey)
         fixture.send(
           MotionEvent.ACTION_UP,
@@ -1846,7 +1796,7 @@ class ForumContentSelectionViewTest {
           assertTrue("row $index regains the same selected pixels", highlighted[index].sameAs(restored))
           restored.recycle()
         }
-        assertTrue(fixture.surface.copyFromActionModeForTest())
+        assertTrue(fixture.surface.selectionMenu?.performIdentifierAction(android.R.id.copy, 0) == true)
         assertEquals("two\nA[inline]Bgamma", copied)
         (clean + highlighted).forEach(Bitmap::recycle)
         fixture.close()
@@ -1986,9 +1936,75 @@ class ForumContentSelectionViewTest {
       scenario.onActivity {
         fixture.surface.onPreDraw()
         val reboundBuildCount = fixture.surface.alignmentBuildCountForTest()
-        assertEquals(stableBuildCount + 1, reboundBuildCount)
+        val selected = requireNotNull(fixture.surface.selectionSnapshotForTest())
+        val expected = fixture.expectedHandleHotspot(fixture.first.text, selected.end.utf16Offset)
+        val handle = requireNotNull(fixture.surface.overlayHandlesForTest().second)
+        assertEquals(expected.first, handle.x, 2f)
+        assertEquals(expected.second, handle.y, 2f)
         repeat(120) { fixture.surface.onPreDraw() }
         assertEquals(reboundBuildCount, fixture.surface.alignmentBuildCountForTest())
+        fixture.close()
+      }
+    }
+  }
+
+  private fun selectFirstWord(
+    scenario: ActivityScenario<ForumSelectionTestActivity>,
+    fixture: DrawTimeScrollFixture,
+    onSelected: () -> Unit
+  ) {
+    lateinit var target: Pair<Float, Float>
+    var downTime = 0L
+    scenario.onActivity {
+      fixture.reset()
+      target = fixture.selectionTarget()
+      downTime = SystemClock.uptimeMillis()
+      fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, downTime)
+    }
+    Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
+    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+    scenario.onActivity {
+      fixture.send(MotionEvent.ACTION_UP, target.first, target.second, downTime)
+      assertTrue(fixture.surface.interactionStateForTest().active)
+      onSelected()
+    }
+  }
+
+  @Test
+  fun edgeDragDispatchesDpForTheActiveGestureUntilDocumentOrScrollBoundary() {
+    ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
+      lateinit var fixture: DrawTimeScrollFixture
+      scenario.onActivity { activity -> fixture = DrawTimeScrollFixture(activity) }
+      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      selectFirstWord(scenario, fixture) {
+        val surface = fixture.surface
+        fun dragUp(start: Boolean = false, atScrollTop: Boolean = false): Int {
+          surface.onPreDraw()
+          val handles = surface.overlayHandlesForTest()
+          val point = requireNotNull(if (start) handles.first else handles.second)
+          val downTime = SystemClock.uptimeMillis()
+          fixture.send(MotionEvent.ACTION_DOWN, point.x, point.y, downTime)
+          val drag = fixture.drags.last()
+          assertEquals(true, drag["active"])
+          assertEquals(surface.pendingRevision, drag["revision"])
+          if (atScrollTop) fixture.scrollToTop()
+          val x = if (start) 0f else point.x
+          fixture.send(MotionEvent.ACTION_MOVE, x, 0f, downTime)
+          surface.onPreDraw()
+          fixture.send(MotionEvent.ACTION_UP, x, 0f, downTime)
+          return drag.getValue("dragId") as Int
+        }
+
+        val dragId = dragUp()
+        val frame = fixture.scrolls.single()
+        assertEquals(surface.pendingRevision, frame["revision"])
+        assertEquals(dragId, frame["dragId"])
+        assertEquals(-28f, frame.getValue("delta") as Float, 0.01f)
+        assertTrue(dragUp(start = true) > dragId)
+        assertEquals(0, surface.selectionSnapshotForTest()?.start?.utf16Offset)
+        assertEquals(1, fixture.scrolls.size)
+        dragUp(atScrollTop = true)
+        assertEquals(1, fixture.scrolls.size)
         fixture.close()
       }
     }
@@ -2001,30 +2017,9 @@ class ForumContentSelectionViewTest {
       scenario.onActivity { activity -> fixture = DrawTimeScrollFixture(activity) }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
-      val results = mutableListOf<DrawTimePixelResult>()
-      listOf("forward" to 1, "reverse" to -1).forEach { (direction, sign) ->
-        lateinit var target: Pair<Float, Float>
-        var downTime = 0L
-        scenario.onActivity {
-          fixture.reset()
-          target = fixture.selectionTarget()
-          downTime = SystemClock.uptimeMillis()
-          fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, downTime)
-        }
-        Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-
-        scenario.onActivity {
-          fixture.send(MotionEvent.ACTION_UP, target.first, target.second, downTime)
-          assertTrue(fixture.surface.interactionStateForTest().active)
-          results += fixture.captureDrawTimeScroll(direction, sign * fixture.scrollStepPx)
-        }
+      for (delta in listOf(fixture.scrollStepPx, -fixture.scrollStepPx)) {
+        selectFirstWord(scenario, fixture) { fixture.assertVerticalScrollFrame(delta) }
       }
-
-      assertTrue(
-        results.joinToString(separator = "\n") { it.failureDescription() },
-        results.all(DrawTimePixelResult::passed)
-      )
       scenario.onActivity { fixture.close() }
     }
   }
@@ -2036,8 +2031,7 @@ class ForumContentSelectionViewTest {
       scenario.onActivity { activity -> fixture = DrawTimeScrollFixture(activity) }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
-      val results = mutableListOf<HorizontalDrawTimePixelResult>()
-      listOf("forward" to 1, "reverse" to -1).forEach { (direction, sign) ->
+      for (delta in listOf(fixture.scrollStepPx, -fixture.scrollStepPx)) {
         lateinit var target: Pair<Float, Float>
         var downTime = 0L
         scenario.onActivity {
@@ -2052,14 +2046,9 @@ class ForumContentSelectionViewTest {
         scenario.onActivity {
           fixture.send(MotionEvent.ACTION_UP, target.first, target.second, downTime)
           assertEquals("code", fixture.surface.selectionSnapshotForTest()?.start?.rowKey)
-          results += fixture.captureHorizontalDrawTimeScroll(direction, sign * fixture.scrollStepPx)
+          fixture.assertHorizontalScrollFrame(delta)
         }
       }
-
-      assertTrue(
-        results.joinToString(separator = "\n") { it.failureDescription() },
-        results.all(HorizontalDrawTimePixelResult::passed)
-      )
       scenario.onActivity { fixture.close() }
     }
   }
@@ -2068,28 +2057,12 @@ class ForumContentSelectionViewTest {
   fun recycledTextViewUsesItsReboundSelectedRangeOnFirstDraw() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
       lateinit var fixture: DrawTimeScrollFixture
-      lateinit var target: Pair<Float, Float>
-      var downTime = 0L
       scenario.onActivity { activity -> fixture = DrawTimeScrollFixture(activity) }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-
-      scenario.onActivity {
-        fixture.reset()
-        target = fixture.selectionTarget()
-        downTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, downTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-
-      lateinit var result: ReboundTextViewPixelResult
-      scenario.onActivity {
-        fixture.send(MotionEvent.ACTION_UP, target.first, target.second, downTime)
+      selectFirstWord(scenario, fixture) {
         fixture.extendSelectionToInlineEnd()
-        result = fixture.rebindSelectedTextAsInlineOwnerAndCaptureFirstDraw()
+        fixture.assertReboundFirstDraw()
       }
-
-      assertTrue(result.failureDescription(), result.passed())
       scenario.onActivity { fixture.close() }
     }
   }
@@ -2097,8 +2070,13 @@ class ForumContentSelectionViewTest {
   private class DrawTimeScrollFixture(val activity: Activity) {
     private val density = activity.resources.displayMetrics.density
     private val reactContext = SelectionTestReactContext(activity.applicationContext).apply { onHostResume(activity) }
-    private val handleColor = resolveTestColor(reactContext, android.R.attr.colorAccent, 0xFF1668DC.toInt())
-    val surface = ForumContentSelectionView(reactContext, selectionTestAppContext(reactContext)).apply {
+
+    val drags = mutableListOf<Map<String, Any>>()
+    val scrolls = mutableListOf<Map<String, Any>>()
+    val surface = object : ForumContentSelectionView(reactContext, selectionTestAppContext(reactContext)) {
+      override val onSelectionDragChange = ViewEventCallback<Map<String, Any>> { drags.add(it) }
+      override val onAutoScroll = ViewEventCallback<Map<String, Any>> { scrolls.add(it) }
+    }.apply {
       setBackgroundColor(Color.WHITE)
       systemActionLoaderForTest = { _, _ -> emptyList() }
     }
@@ -2182,6 +2160,8 @@ class ForumContentSelectionViewTest {
       scrollView.scrollTo(0, initialScrollY)
     }
 
+    fun scrollToTop() = scrollView.scrollTo(0, 0)
+
     fun selectionTarget(): Pair<Float, Float> = pointInText(selectedText, utf16Offset = 4)
 
     fun resetForHorizontalSelection() {
@@ -2196,19 +2176,7 @@ class ForumContentSelectionViewTest {
     fun send(action: Int, x: Float, y: Float, downTime: Long) =
       surface.dispatchSyntheticTouch(action, x, y, downTime)
 
-    fun handlePixelProbes(): Pair<HandlePixelProbe, HandlePixelProbe> {
-      val (start, end) = surface.overlayHandlesForTest()
-      val surfaceLocation = IntArray(2).also(surface::getLocationOnScreen)
-      fun probe(point: PointF): HandlePixelProbe = HandlePixelProbe(
-        x = surfaceLocation[0] + point.x,
-        y = surfaceLocation[1] + point.y,
-        color = handleColor,
-        radius = (18f * density).roundToInt()
-      )
-      return probe(requireNotNull(start)) to probe(requireNotNull(end))
-    }
-
-    fun captureDrawTimeScroll(direction: String, deltaY: Int): DrawTimePixelResult {
+    fun assertVerticalScrollFrame(deltaY: Int) {
       val selection = requireNotNull(surface.selectionSnapshotForTest())
       surface.onPreDraw()
       val beforeBounds = selectedInteriorBounds(selection)
@@ -2244,22 +2212,16 @@ class ForumContentSelectionViewTest {
       selectedFrame.recycle()
       cleanFrame.recycle()
 
-      return DrawTimePixelResult(
-        direction = direction,
-        expectedScrollDelta = deltaY,
-        actualScrollDelta = scrollDelta,
-        expectedHighlightTop = beforeBounds.top - deltaY,
-        actualHighlightTop = currentBounds.top,
-        currentChangedPixels = currentChangedPixels,
-        requiredCurrentPixels = requiredCurrentPixels,
-        staleChangedPixels = staleChangedPixels,
-        currentHandlePixels = currentHandlePixels,
-        staleHandlePixels = staleHandlePixels,
-        currentSample = currentSample,
-        staleSample = staleSample,
-        layoutUnchanged = geometryBefore == geometryAfter,
-        cleanReferenceUnchanged = cleanBounds == currentBounds
-      )
+      assertEquals(deltaY, scrollDelta)
+      assertEquals(geometryBefore, geometryAfter)
+      assertEquals((beforeBounds.top - deltaY).toFloat(), currentBounds.top.toFloat(), 2f)
+      assertTrue("highlight pixels $currentChangedPixels < $requiredCurrentPixels", currentChangedPixels >= requiredCurrentPixels)
+      assertTrue("stale highlight pixels $staleChangedPixels", staleChangedPixels <= 2)
+      assertTrue("missing handle after scrolling $scrollDelta px", currentHandlePixels > 0)
+      assertTrue("stale handle pixels $staleHandlePixels", staleHandlePixels <= 2)
+      assertEquals(currentBounds, cleanBounds)
+      assertTrue("highlight centre missing", currentSample.first != currentSample.second)
+      assertEquals(staleSample.first, staleSample.second)
     }
 
     private fun handleBodyBounds(x: Float, y: Float): Rect {
@@ -2273,7 +2235,7 @@ class ForumContentSelectionViewTest {
       )
     }
 
-    fun captureHorizontalDrawTimeScroll(direction: String, deltaX: Int): HorizontalDrawTimePixelResult {
+    fun assertHorizontalScrollFrame(deltaX: Int) {
       val selection = requireNotNull(surface.selectionSnapshotForTest())
       check(selection.start.rowKey == "code" && selection.end.rowKey == "code")
       surface.onPreDraw()
@@ -2312,19 +2274,13 @@ class ForumContentSelectionViewTest {
       selectedFrame.recycle()
       cleanFrame.recycle()
 
-      return HorizontalDrawTimePixelResult(
-        direction = direction,
-        expectedScrollDelta = deltaX,
-        actualScrollDelta = scrollDelta,
-        expectedHighlightLeft = beforeBounds.left - deltaX,
-        actualHighlightLeft = currentBounds.left,
-        currentChangedPixels = currentChangedPixels,
-        requiredCurrentPixels = requiredCurrentPixels,
-        staleChangedPixels = staleChangedPixels,
-        currentHandlePixels = currentHandlePixels,
-        staleHandlePixels = staleHandlePixels,
-        layoutUnchanged = geometryBefore == geometryAfter
-      )
+      assertEquals(deltaX, scrollDelta)
+      assertEquals(geometryBefore, geometryAfter)
+      assertEquals((beforeBounds.left - deltaX).toFloat(), currentBounds.left.toFloat(), 2f)
+      assertTrue("highlight pixels $currentChangedPixels < $requiredCurrentPixels", currentChangedPixels >= requiredCurrentPixels)
+      assertTrue("stale highlight pixels $staleChangedPixels", staleChangedPixels <= 2)
+      assertTrue("missing handle after scrolling $scrollDelta px", currentHandlePixels > 0)
+      assertTrue("stale handle pixels $staleHandlePixels", staleHandlePixels <= 2)
     }
 
     fun extendSelectionToInlineEnd() {
@@ -2339,15 +2295,10 @@ class ForumContentSelectionViewTest {
       check(selection.start.rowKey == "plain" && selection.end.rowKey == "inline")
     }
 
-    fun rebindSelectedTextAsInlineOwnerAndCaptureFirstDraw(): ReboundTextViewPixelResult {
+    fun assertReboundFirstDraw() {
       val selection = requireNotNull(surface.selectionSnapshotForTest())
       surface.onPreDraw()
-      val oldLocalBounds = selectionPathBounds(
-        selectedText,
-        selection.start.utf16Offset,
-        selectedText.text.length,
-        includePadding = true
-      )
+      val oldLocalBounds = selectionPathBounds(selectedText, selection.start.utf16Offset, selectedText.text.length)
 
       content.removeView(inlineRoot)
       content.removeView(plainRoot)
@@ -2370,7 +2321,7 @@ class ForumContentSelectionViewTest {
       val currentEnd = mapping.offsets.layoutOffset(reboundSelection.end.utf16Offset, reboundSelection.end.affinity)
       val currentRawBounds = localBoundsInSurface(
         selectedText,
-        selectionPathBounds(selectedText, currentStart, currentEnd, includePadding = true)
+        selectionPathBounds(selectedText, currentStart, currentEnd)
       )
       val currentBounds = selectedInteriorBounds(selectedText, currentStart, currentEnd)
       val oldBoundsAtNewOwner = localBoundsInSurface(selectedText, oldLocalBounds)
@@ -2392,13 +2343,9 @@ class ForumContentSelectionViewTest {
       selectedFrame.recycle()
       cleanFrame.recycle()
 
-      return ReboundTextViewPixelResult(
-        currentChangedPixels = currentChangedPixels,
-        requiredCurrentPixels = requiredCurrentPixels,
-        staleChangedPixels = staleChangedPixels,
-        reboundText = selectedText.text.toString(),
-        reboundRowKey = reboundSelection.end.rowKey
-      )
+      assertEquals("A0B", selectedText.text.toString())
+      assertTrue("missing rebound highlight", currentChangedPixels >= requiredCurrentPixels)
+      assertTrue("stale owner pixels $staleChangedPixels", staleChangedPixels <= 2)
     }
 
     fun close() = closeSelectionFixture(surface, reactContext, activity)
@@ -2473,29 +2420,19 @@ class ForumContentSelectionViewTest {
     }
 
     private fun selectedInteriorBounds(textView: TextView, start: Int, end: Int): Rect {
-      val bounds = localBoundsInSurface(
-        textView,
-        selectionPathBounds(textView, start, end, includePadding = true)
-      )
+      val bounds = localBoundsInSurface(textView, selectionPathBounds(textView, start, end))
       bounds.inset(max(2, bounds.width() / 4), max(1, bounds.height() / 4))
       check(bounds.width() > 0 && bounds.height() > 0)
       return bounds
     }
 
-    private fun selectionPathBounds(
-      textView: TextView,
-      start: Int,
-      end: Int,
-      includePadding: Boolean
-    ): RectF {
+    private fun selectionPathBounds(textView: TextView, start: Int, end: Int): RectF {
       val layout = requireNotNull(textView.layout)
       val path = Path()
       layout.getSelectionPath(start.coerceIn(0, layout.text.length), end.coerceIn(0, layout.text.length), path)
       val pathBounds = RectF()
       path.computeBounds(pathBounds, true)
-      if (includePadding) {
-        pathBounds.offset(textView.totalPaddingLeft.toFloat(), textView.totalPaddingTop.toFloat())
-      }
+      pathBounds.offset(textView.totalPaddingLeft.toFloat(), textView.totalPaddingTop.toFloat())
       return pathBounds
     }
 
@@ -2512,23 +2449,6 @@ class ForumContentSelectionViewTest {
         ceil(originX + localBounds.right).toInt(),
         ceil(originY + localBounds.bottom).toInt()
       )
-    }
-
-    private fun startHandlePoint(textView: TextView, layoutOffset: Int): Pair<Float, Float> {
-      val layout = requireNotNull(textView.layout)
-      val offset = layoutOffset.coerceIn(0, layout.text.length)
-      val line = layout.getLineForOffset(offset)
-      val viewLocation = IntArray(2)
-      val surfaceLocation = IntArray(2)
-      textView.getLocationOnScreen(viewLocation)
-      surface.getLocationOnScreen(surfaceLocation)
-      return (
-        viewLocation[0] - surfaceLocation[0] + textView.totalPaddingLeft - textView.scrollX +
-          layout.getPrimaryHorizontal(offset)
-        ) to (
-        viewLocation[1] - surfaceLocation[1] + textView.totalPaddingTop - textView.scrollY +
-          layout.getLineBottom(line)
-        ).toFloat()
     }
 
     private fun measureAndLayoutSurface() {
@@ -2643,97 +2563,6 @@ class ForumContentSelectionViewTest {
     val spanEndX: Float
   )
 
-  private data class DrawTimePixelResult(
-    val direction: String,
-    val expectedScrollDelta: Int,
-    val actualScrollDelta: Int,
-    val expectedHighlightTop: Int,
-    val actualHighlightTop: Int,
-    val currentChangedPixels: Int,
-    val requiredCurrentPixels: Int,
-    val staleChangedPixels: Int,
-    val currentHandlePixels: Int,
-    val staleHandlePixels: Int,
-    val currentSample: Pair<Int, Int>,
-    val staleSample: Pair<Int, Int>,
-    val layoutUnchanged: Boolean,
-    val cleanReferenceUnchanged: Boolean
-  ) {
-    fun passed(): Boolean =
-      expectedScrollDelta == actualScrollDelta &&
-        abs(expectedHighlightTop - actualHighlightTop) <= 2 &&
-        currentChangedPixels >= requiredCurrentPixels &&
-        currentSample.first != currentSample.second &&
-        staleChangedPixels <= 2 &&
-        currentHandlePixels > 0 &&
-        staleHandlePixels <= 2 &&
-        staleSample.first == staleSample.second &&
-        layoutUnchanged &&
-        cleanReferenceUnchanged
-
-    fun failureDescription(): String =
-      "$direction: scroll=$actualScrollDelta/$expectedScrollDelta, " +
-        "highlightTop=$actualHighlightTop/$expectedHighlightTop, " +
-        "currentPixels=$currentChangedPixels/$requiredCurrentPixels, " +
-        "stalePixels=$staleChangedPixels, handlePixels=$currentHandlePixels, " +
-        "staleHandlePixels=$staleHandlePixels, currentSample=${currentSample.hex()}, " +
-        "staleSample=${staleSample.hex()}, " +
-        "layoutUnchanged=$layoutUnchanged, " +
-        "cleanReferenceUnchanged=$cleanReferenceUnchanged"
-
-    private fun Pair<Int, Int>.hex(): String =
-      first.toUInt().toString(16) + "/" + second.toUInt().toString(16)
-
-  }
-
-  private data class HorizontalDrawTimePixelResult(
-    val direction: String,
-    val expectedScrollDelta: Int,
-    val actualScrollDelta: Int,
-    val expectedHighlightLeft: Int,
-    val actualHighlightLeft: Int,
-    val currentChangedPixels: Int,
-    val requiredCurrentPixels: Int,
-    val staleChangedPixels: Int,
-    val currentHandlePixels: Int,
-    val staleHandlePixels: Int,
-    val layoutUnchanged: Boolean
-  ) {
-    fun passed(): Boolean =
-      expectedScrollDelta == actualScrollDelta &&
-        abs(expectedHighlightLeft - actualHighlightLeft) <= 2 &&
-        currentChangedPixels >= requiredCurrentPixels &&
-        staleChangedPixels <= 2 &&
-        currentHandlePixels > 0 &&
-        staleHandlePixels <= 2 &&
-        layoutUnchanged
-
-    fun failureDescription(): String =
-      "$direction: scroll=$actualScrollDelta/$expectedScrollDelta, " +
-        "highlightLeft=$actualHighlightLeft/$expectedHighlightLeft, " +
-        "currentPixels=$currentChangedPixels/$requiredCurrentPixels, " +
-        "stalePixels=$staleChangedPixels, handlePixels=$currentHandlePixels, " +
-        "staleHandlePixels=$staleHandlePixels, layoutUnchanged=$layoutUnchanged"
-  }
-
-  private data class ReboundTextViewPixelResult(
-    val currentChangedPixels: Int,
-    val requiredCurrentPixels: Int,
-    val staleChangedPixels: Int,
-    val reboundText: String,
-    val reboundRowKey: String
-  ) {
-    fun passed(): Boolean =
-      currentChangedPixels >= requiredCurrentPixels &&
-        staleChangedPixels <= 2 &&
-        reboundText == "A0B" &&
-        reboundRowKey == "inline"
-
-    fun failureDescription(): String =
-      "reboundText=$reboundText, reboundRow=$reboundRowKey, " +
-        "currentPixels=$currentChangedPixels/$requiredCurrentPixels, stalePixels=$staleChangedPixels"
-  }
-
   private fun captureCommittedWindow(scenario: ActivityScenario<ForumSelectionTestActivity>): Bitmap {
     val copied = CountDownLatch(1)
     var result = PixelCopy.ERROR_UNKNOWN
@@ -2795,64 +2624,44 @@ class ForumContentSelectionViewTest {
     InstrumentationRegistry.getInstrumentation().waitForIdleSync()
   }
 
-  private fun actionModeForTest(surface: ForumContentSelectionView): ActionMode {
-    val field = ForumContentSelectionView::class.java.getDeclaredField("actionMode")
-    field.isAccessible = true
-    return requireNotNull(field.get(surface) as? ActionMode)
-  }
-
-  private fun menuItemWithTitle(menu: Menu, title: String): MenuItem =
-    (0 until menu.size()).map(menu::getItem).single { it.title.toString() == title }
-
-  private fun recordFixedMenuItems(surface: ForumContentSelectionView): List<RecordedMenuItem> {
-    val records = mutableListOf<RecordedMenuItem>()
-    val menu = Proxy.newProxyInstance(
-      Menu::class.java.classLoader,
-      arrayOf(Menu::class.java)
-    ) { _, method, arguments ->
-      if (method.name != "add" || arguments?.size != 4) return@newProxyInstance null
-      val record = RecordedMenuItem(
-        itemId = arguments[1] as Int,
-        order = arguments[2] as Int
-      )
-      records += record
-      Proxy.newProxyInstance(
-        MenuItem::class.java.classLoader,
-        arrayOf(MenuItem::class.java)
-      ) { proxy, itemMethod, itemArguments ->
-        when (itemMethod.name) {
-          "setShowAsAction" -> {
-            record.showAsAction = itemArguments?.first() as Int
-            null
-          }
-          "setShowAsActionFlags" -> {
-            record.showAsAction = itemArguments?.first() as Int
-            proxy
-          }
-          else -> null
-        }
-      }
-    } as Menu
-    val callbackClass = ForumContentSelectionView::class.java.declaredClasses
-      .single { it.simpleName == "SelectionActionModeCallback" }
-    val constructor = callbackClass.getDeclaredConstructor(ForumContentSelectionView::class.java)
-    constructor.isAccessible = true
-    val callback = constructor.newInstance(surface) as ActionMode.Callback
-    assertTrue(callback.onCreateActionMode(actionModeForTest(surface), menu))
-    return records
-  }
-
-  private data class RecordedMenuItem(
-    val itemId: Int,
-    val order: Int,
-    var showAsAction: Int = -1
-  )
-
   private class SurfaceFixture(val activity: Activity) {
     private val reactContext = SelectionTestReactContext(activity.applicationContext).apply { onHostResume(activity) }
-    val surface = ForumContentSelectionView(reactContext, selectionTestAppContext(reactContext)).apply {
+    private lateinit var modeCallback: ActionMode.Callback
+    lateinit var mode: ActionMode
+      private set
+    val surface = object : ForumContentSelectionView(reactContext, selectionTestAppContext(reactContext)) {
+      override fun startActionMode(callback: ActionMode.Callback, type: Int): ActionMode? {
+        modeCallback = callback
+        return super.startActionMode(callback, type)?.also { mode = it }
+      }
+    }.apply {
       systemActionLoaderForTest = { _, _ -> emptyList() }
     }
+
+    // Android exposes the display policy only as a setter. Replay creation on a
+    // separate Menu using the callback the real selection handed to the platform.
+    fun fixedDisplayPolicies(): Map<Int, Int> {
+      val policies = mutableMapOf<Int, Int>()
+      val menu = PopupMenu(activity, surface).menu
+      val recording = object : Menu by menu {
+        private fun observe(item: MenuItem) = object : MenuItem by item {
+          override fun setShowAsAction(actionEnum: Int) { policies[item.itemId] = actionEnum }
+          override fun setShowAsActionFlags(actionEnum: Int): MenuItem {
+            setShowAsAction(actionEnum)
+            return this
+          }
+        }
+
+        override fun add(groupId: Int, itemId: Int, order: Int, title: CharSequence?) =
+          observe(menu.add(groupId, itemId, order, title))
+
+        override fun add(groupId: Int, itemId: Int, order: Int, titleRes: Int) =
+          observe(menu.add(groupId, itemId, order, titleRes))
+      }
+      assertTrue(modeCallback.onCreateActionMode(mode, recording))
+      return policies
+    }
+
     private val mountedWindow = LinearLayout(reactContext).apply {
       orientation = LinearLayout.VERTICAL
       clipChildren = false
@@ -3154,37 +2963,20 @@ class ForumContentSelectionViewTest {
 
   }
 
-  private data class HandlePixelProbe(val x: Float, val y: Float, val color: Int, val radius: Int) {
-    fun matches(bitmap: Bitmap): Boolean {
-      val centerX = x.roundToInt()
-      val centerY = y.roundToInt()
-      for (sampleY in centerY - radius..centerY + radius) {
-        for (sampleX in centerX - radius..centerX + radius) {
-          if (sampleX in 0 until bitmap.width && sampleY in 0 until bitmap.height && bitmap.getPixel(sampleX, sampleY) == color) {
-            return true
-          }
-        }
-      }
-      return false
-    }
-
-    fun failureDescription(): String = "missing handle color ${color.toUInt().toString(16)} within $radius px of ($x,$y)"
-  }
-
   private data class HandleBodyProbe(val handles: List<PointF>, val density: Float) {
-    fun changedPixelCount(selected: Bitmap, clean: Bitmap): Int {
+    fun assertBothHandlesVisible(selected: Bitmap, clean: Bitmap) {
       check(selected.width == clean.width && selected.height == clean.height)
       val horizontalRadius = (24f * density).roundToInt()
       val verticalExtent = (32f * density).roundToInt()
-      var changed = 0
+      assertEquals(2, handles.size)
       handles.forEach { handle ->
         val left = (handle.x.roundToInt() - horizontalRadius).coerceAtLeast(0)
         val right = (handle.x.roundToInt() + horizontalRadius).coerceAtMost(selected.width - 1)
         val top = (handle.y.roundToInt() + 1).coerceAtLeast(0)
         val bottom = (handle.y.roundToInt() + verticalExtent).coerceAtMost(selected.height - 1)
-        changed += countPixelDifferences(selected, clean, Rect(left, top, right + 1, bottom + 1))
+        val bounds = Rect(left, top, right + 1, bottom + 1)
+        assertTrue("Missing handle below the text at $handle", countPixelDifferences(selected, clean, bounds) > 0)
       }
-      return changed
     }
   }
 

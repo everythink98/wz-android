@@ -1,89 +1,85 @@
 import type { DownloadTask } from 'expo-file-system';
-import { createListenerSet } from '@/domain/shared/listenerSet';
 import type { AppUpdateDownloadProgress, AppUpdateInfo } from './appUpdate';
 import type { AppUpdateArtifact } from './appUpdateDownload';
 
-export function createAppUpdateProgress(initial: AppUpdateDownloadProgress | null = null) {
-  let current = initial;
-  const listeners = createListenerSet();
-  return {
-    getSnapshot: () => current,
-    subscribe: listeners.subscribe,
-    set(next: AppUpdateDownloadProgress | null) {
-      if (
-        current?.title === next?.title &&
-        current?.downloadedBytes === next?.downloadedBytes &&
-        current?.totalBytes === next?.totalBytes
-      )
-        return;
-      current = next;
-      listeners.notify();
-    }
-  };
-}
-export type AppUpdateProgressSource = Pick<ReturnType<typeof createAppUpdateProgress>, 'getSnapshot' | 'subscribe'>;
-
 export type AppUpdatePhase = 'restoring' | 'idle' | 'checking' | 'downloading' | 'pausing' | 'verifying' | 'installing';
-type ActivePhase = Exclude<AppUpdatePhase, 'idle'>;
-type Operation = { pauseRequested: boolean; task?: DownloadTask };
-type UpdateSnapshot = {
+type Snapshot = {
   phase: AppUpdatePhase;
-  appUpdateInfo: AppUpdateInfo | null;
   artifact: AppUpdateArtifact | null;
   restoreFailed: boolean;
   appUpdateMessage: string;
+  appUpdateInfo: AppUpdateInfo | null;
 };
 
+function observable<T>(value: T) {
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => value,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    set(next: T) {
+      if (Object.is(next, value)) return;
+      value = next;
+      listeners.forEach((send) => send());
+    }
+  };
+}
+
+export function createAppUpdateProgress(initial: AppUpdateDownloadProgress | null = null) {
+  return observable(initial);
+}
+export type AppUpdateProgressSource = Pick<ReturnType<typeof createAppUpdateProgress>, 'getSnapshot' | 'subscribe'>;
+
 export function createAppUpdateOperations() {
-  const listeners = createListenerSet();
-  let snapshot: UpdateSnapshot = {
+  const { set, getSnapshot, subscribe } = observable<Snapshot>({
     phase: 'restoring',
-    appUpdateInfo: null,
     artifact: null,
     restoreFailed: false,
-    appUpdateMessage: ''
-  };
-  let active: Operation | 'idle' | 'detached' = 'detached';
-  let automaticCheckStarted = false;
+    appUpdateMessage: '',
+    appUpdateInfo: null
+  });
+  const publish = (patch: Partial<Snapshot>) => set({ ...getSnapshot(), ...patch });
+  let automatic = true;
+  type Attempt = { task?: DownloadTask; pauseRequested: boolean; allowInstall: boolean };
+  let owner: Attempt | null = null;
 
-  function publish(changes: Partial<UpdateSnapshot>) {
-    if ((Object.keys(changes) as (keyof UpdateSnapshot)[]).every((key) => snapshot[key] === changes[key])) return;
-    snapshot = { ...snapshot, ...changes };
-    listeners.notify();
-  }
-
-  function start(phase: ActivePhase, silent = false) {
-    const operation: Operation = { pauseRequested: false };
-    active = operation;
-    publish(silent ? { phase } : { phase, appUpdateMessage: '' });
+  function start(phase: AppUpdatePhase, silent = false, allowInstall = false) {
+    const attempt: Attempt = { pauseRequested: false, allowInstall };
+    owner = attempt;
+    const current = () => owner === attempt;
+    const update = (patch: Partial<Snapshot>) => {
+      if (current()) publish(patch);
+    };
+    update(silent ? { phase } : { phase, appUpdateMessage: '' });
     return {
-      current: () => active === operation,
+      current,
+      update,
+      canInstall: () => current() && attempt.allowInstall,
       get pauseRequested() {
-        return operation.pauseRequested;
+        return attempt.pauseRequested;
       },
       stage(next: 'downloading' | 'verifying' | 'installing') {
-        if (active === operation) publish({ phase: next });
-      },
-      update(changes: Partial<Omit<UpdateSnapshot, 'phase'>>) {
-        if (active === operation) publish(changes);
+        update({ phase: next });
       },
       restored(artifact: AppUpdateArtifact | null) {
-        if (active === operation) publish({ artifact, restoreFailed: false, appUpdateMessage: '' });
+        update({ artifact, restoreFailed: false });
       },
       created(task: DownloadTask) {
-        operation.task = task;
-      },
-      acceptsProgress(task: DownloadTask) {
-        return active === operation && snapshot.phase === 'downloading' && operation.task === task;
+        if (current()) attempt.task = task;
       },
       released(task: DownloadTask) {
-        if (operation.task === task) operation.task = undefined;
-        task.release();
+        if (attempt.task === task) delete attempt.task;
+      },
+      acceptsProgress(task: DownloadTask) {
+        return current() && task === attempt.task && getSnapshot().phase === 'downloading';
       },
       finished() {
-        if (active !== operation) return false;
-        operation.task?.release();
-        active = 'idle';
+        if (!current()) return false;
+        owner = null;
         publish({ phase: 'idle' });
         return true;
       }
@@ -91,37 +87,47 @@ export function createAppUpdateOperations() {
   }
 
   return {
-    getSnapshot: () => snapshot,
-    subscribe: listeners.subscribe,
+    getSnapshot,
+    subscribe,
     restore: () => start('restoring'),
     retire() {
-      const task = typeof active === 'object' ? active.task : undefined;
-      active = 'detached';
+      const task = owner?.task;
+      owner = null;
       return task;
     },
     claimAutomaticCheck() {
-      if (active !== 'idle' || automaticCheckStarted) return false;
-      automaticCheckStarted = true;
-      return true;
+      const available = automatic;
+      automatic = false;
+      return available;
     },
-    begin(kind: 'check' | 'download' | 'install', silent: boolean) {
-      if (active !== 'idle') return null;
-      return start(kind === 'check' ? 'checking' : kind === 'download' ? 'downloading' : 'verifying', silent);
+    leaveForeground() {
+      if (owner) owner.allowInstall = false;
+    },
+    begin(kind: 'check' | 'download' | 'install', silent: boolean, foreground: boolean) {
+      if (getSnapshot().phase !== 'idle') return null;
+      if (kind === 'check') automatic = false;
+      return start(
+        ({ check: 'checking', download: 'downloading', install: 'verifying' } as const)[kind],
+        silent,
+        foreground && kind !== 'check'
+      );
     },
     pause() {
-      if (typeof active !== 'object' || snapshot.phase !== 'downloading') return null;
-      const operation = active;
-      // A failed native pause leaves a running task, but still rules out automatic installation.
-      operation.pauseRequested = true;
+      if (!owner || getSnapshot().phase !== 'downloading') return null;
+      const target = owner;
+      // 即使原生暂停失败，用户也已经撤销了下载结束后打开安装器的意图。
+      target.pauseRequested = true;
+      target.allowInstall = false;
       publish({ phase: 'pausing' });
       return {
-        task: operation.task,
+        task: target.task,
         failed(appUpdateMessage: string) {
-          if (active === operation && snapshot.phase === 'pausing') publish({ phase: 'downloading', appUpdateMessage });
+          if (owner === target && getSnapshot().phase === 'pausing')
+            publish({ phase: 'downloading', appUpdateMessage });
         }
       };
     }
   };
 }
 
-export type AppUpdateOperation = NonNullable<ReturnType<ReturnType<typeof createAppUpdateOperations>['begin']>>;
+export type AppUpdateOperation = ReturnType<ReturnType<typeof createAppUpdateOperations>['restore']>;

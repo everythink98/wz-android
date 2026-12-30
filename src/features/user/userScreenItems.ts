@@ -1,4 +1,5 @@
 import type { Topic, UserReplyActivity, SourceErrorInfo, UserActivityTab } from '@/domain/forum/models';
+import { topicKey } from '@/domain/forum/entityKeys';
 
 // Missing items means no trustworthy page yet. A successful empty page has items: [].
 export type UserActivityView<Item> = {
@@ -20,17 +21,11 @@ export function createUserListItems(
   topics: Topic[],
   replies: UserReplyActivity[]
 ): UserListItem[] {
-  const seen = new Map<string, number>();
-  const key = (base: string) => {
-    const count = (seen.get(base) ?? 0) + 1;
-    seen.set(base, count);
-    return count === 1 ? base : `${base}:${count}`;
-  };
   const items: UserListItem[] = [{ type: 'tabs', key: 'user-activity-tabs' }];
   if (tab === 'replies') {
-    for (const reply of replies) items.push({ type: 'reply', key: key(`${reply.source}:reply:${reply.id}`), reply });
+    for (const reply of replies) items.push({ type: 'reply', key: `${reply.source}:reply:${reply.id}`, reply });
   } else {
-    for (const topic of topics) items.push({ type: 'topic', key: key(`${topic.source}:${topic.id}`), topic });
+    for (const topic of topics) items.push({ type: 'topic', key: topicKey(topic), topic });
   }
   return items;
 }

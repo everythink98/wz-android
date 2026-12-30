@@ -108,12 +108,12 @@ internal class ForumReadClearanceInterceptor(
       if (clearance.isNotEmpty()) sanitized.header("Cookie", clearance)
     }
     // Clearance-only reads never own authenticated response-cookie writes or fallback.
-    responses.observed(url.toString(), null, null)
+    responses.observed(url.toString(), null)
     return chain.proceed(sanitized.build())
   }
 }
 
-private fun forumMediaRequestSource(request: Request): String? =
+internal fun forumMediaRequestSource(request: Request): String? =
   request.header(FORUM_MEDIA_SOURCE_HEADER) ?: request.tag(ForumMediaRequestTag::class.java)?.source
 
 internal fun isForumReadChannelRequest(source: String, request: Request): Boolean {

@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { deferredTextResponse } from '../../../tests/helpers/pendingFetch';
+import { DEFAULT_REQUEST_TIMEOUT_MS, RequestTimeoutError } from '@/platform/network/request';
 import { fetchNodeSeekStardustPaymentPage, nodeSeekStardustReceiverName } from './stardust';
 import { fetchNodeSeekStardustStatus } from '@/sources/stardustPayments';
 import { summarizeNodeSeekStardustPaymentPages } from '@/domain/forum/nodeSeekStardust';
@@ -212,6 +214,27 @@ describe('NodeSeek composer write protocols', () => {
       partial: true
     });
   });
+
+  it('times out a delayed payment list without acknowledging the late payment', async () => {
+    vi.useFakeTimers();
+    try {
+      const body = deferredTextResponse();
+      const fetcher = vi.fn(async () => body.response);
+      const onPayment = vi.fn();
+      const read = fetchNodeSeekStardustPaymentPage({ ...payment, fetcher, onPayment }).catch(
+        (error: unknown) => error
+      );
+      await body.reading;
+      await vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS);
+      body.release(JSON.stringify(lastPage([{ id: 2, diff: 5 }])));
+      expect(await read).toBeInstanceOf(RequestTimeoutError);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(onPayment).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('reports an HTTP failure when the status endpoint returns a plain error page', async () => {
     await expect(
       fetchNodeSeekStardustStatus({

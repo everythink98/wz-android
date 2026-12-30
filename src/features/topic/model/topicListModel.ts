@@ -1,10 +1,15 @@
 import type { QuotedPostReference, Reply, Source } from '@/domain/forum/models';
+import { discourseReplyReadingFloor } from '@/domain/forum/discourseReading';
 import type { CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
 import type { TopicContentItem, TopicRenderableContentRow } from './topicOpeningPresentation';
 import { getReplyKey, type TopicReplyListItem } from './replyListModel';
-import type { TopicSelectionItem } from '../selection/TopicSelectionSurface';
 import { stableTextHash } from './contentIdentity';
-import { stripHtml } from '@/domain/forum/text';
+
+export type TopicSelectionItem = Readonly<{
+  documentId: 'opening' | 'title';
+  rowKey: string;
+  selectionToken: string;
+}>;
 
 type TopicQuoteSummaryItem = Extract<TopicContentItem, { type: 'quoteSummary' }>;
 
@@ -42,6 +47,8 @@ export function topicListViewportFloor(item: TopicListItem): TopicViewportFloor 
   if (item.type.startsWith('topic')) return 'opening';
 }
 
+export const ACCEPTED_ANSWER_QUOTE_LIMIT = 3;
+
 export function unresolvedLinuxDoAuthorReferences(
   item: TopicListItem,
   topicId: string,
@@ -60,7 +67,7 @@ export function unresolvedLinuxDoAuthorReferences(
       : item.type === 'topicQuoteSummary'
         ? [item.content.quote]
         : item.type === 'topicAcceptedAnswer'
-          ? expandedAnswer?.quotedPosts?.slice(0, 3)
+          ? expandedAnswer?.quotedPosts?.slice(0, ACCEPTED_ANSWER_QUOTE_LIMIT)
           : undefined;
   const references: QuotedPostReference[] = [];
   for (const { reference, author } of quotes ?? []) {
@@ -83,25 +90,15 @@ export function topicListReadingFloor(item: TopicListItem): number | undefined {
     item.content.some((content) => content.type !== 'accessNotice')
   )
     return item.readingFloor;
-  if (item.type === 'reply' || item.type === 'replyContent' || item.type === 'replyQuoteContent') {
-    if (item.reply.hidden || item.reply.systemAction || item.reply.postType === 4) return;
-    return item.reply.floor;
-  }
+  if (item.type === 'reply' || item.type === 'replyContent' || item.type === 'replyQuoteContent')
+    return discourseReplyReadingFloor(item.reply);
 }
 
 const readingRevisions = new WeakMap<CompiledForumContentRow | TopicContentItem[], string>();
-const mediaOnlyRows = new WeakMap<CompiledForumContentRow | TopicContentItem[], boolean>();
+const mediaOnlyRows = new WeakMap<TopicContentItem[], boolean>();
 
 function isMediaOnlyRow(row: CompiledForumContentRow) {
-  let mediaOnly = mediaOnlyRows.get(row);
-  if (mediaOnly === undefined) {
-    mediaOnly =
-      row.type === 'video' ||
-      row.type === 'imageGallery' ||
-      (row.type === 'richText' && !stripHtml(row.html, { imageLabels: false }).trim());
-    mediaOnlyRows.set(row, mediaOnly);
-  }
-  return mediaOnly;
+  return row.type === 'video' || row.type === 'imageGallery' || (row.type === 'richText' && !!row.mediaOnly);
 }
 
 function topicListBodyRow(item: TopicListItem) {
@@ -131,28 +128,53 @@ export function topicListReadingNeedsDisplayedMedia(item: TopicListItem) {
   return row ? isMediaOnlyRow(row) : false;
 }
 
-export function topicListReadingRevision(item: TopicListItem) {
+// Only layout-relevant content belongs to a reading anchor. The native selection payload
+// may change independently and omits image dimensions.
+function rowContent(row: CompiledForumContentRow) {
+  switch (row.type) {
+    case 'richText':
+    case 'table':
+    case 'video':
+      return row.html;
+    case 'imageGallery':
+      return row.slides;
+    case 'codeBlock':
+      return [row.variant, row.text];
+    case 'disclosureHeader':
+      return [row.disclosureKind, row.titleHtml, row.titleLabel, row.hasBody];
+    case 'terminalReportHeader':
+      return row.tabs.map((tab) => [tab.id, tab.title]);
+    case 'poll':
+      return [row.poll.title, row.poll.voted, row.poll.closed, row.poll.options.map((o) => [o.id, o.label, o.count])];
+    case 'quote':
+      return [row.quote.topicTitle, row.quote.author?.label, row.quote.preview];
+  }
+}
+
+function rowRevision(row: CompiledForumContentRow): string {
+  let revision = readingRevisions.get(row);
+  if (!revision) {
+    const frames = row.ancestorFrames.map((frame) => [frame.kind, frame.part]);
+    revision = stableTextHash(JSON.stringify([row.type, row.part, frames, rowContent(row)]));
+    readingRevisions.set(row, revision);
+  }
+  return revision;
+}
+
+export function topicListReadingRevision(item: TopicListItem, layout = '') {
   if (item.type === 'topicAcceptedAnswer') {
     if (!item.content.length) return;
     let revision = readingRevisions.get(item.content);
     if (!revision) {
       revision = stableTextHash(
-        JSON.stringify(
-          item.content.flatMap((content) => (content.type === 'accessNotice' ? [] : [content.row.selectionToken]))
-        )
+        item.content.flatMap((content) => (content.type === 'accessNotice' ? [] : [rowRevision(content.row)])).join('|')
       );
       readingRevisions.set(item.content, revision);
     }
-    return revision;
+    return layout + revision;
   }
   const row = topicListBodyRow(item);
-  if (!row) return;
-  let revision = readingRevisions.get(row);
-  if (!revision) {
-    revision = stableTextHash(row.selectionToken);
-    readingRevisions.set(row, revision);
-  }
-  return revision;
+  if (row) return layout + rowRevision(row);
 }
 
 function isReplyContentRow(item: TopicListItem) {
@@ -253,8 +275,7 @@ export function projectTopicListItems(items: readonly TopicListItem[], isVisible
         if (content.type !== 'accessNotice') networkMediaCount += content.row.networkMediaCount;
       }
     } else if (item.type === 'topicQuoteSummary') {
-      if (item.previewVisible && item.content.quote.preview)
-        selectOpeningRow(item.key, item.content.row.selectionToken);
+      if (item.previewVisible) selectOpeningRow(item.key, item.content.row.selectionToken);
     } else if ((item.type === 'topicContent' || item.type === 'topicQuoteContent') && item.content.type === 'content') {
       selectOpeningRow(item.key, item.content.row.selectionToken);
       networkMediaCount += item.content.row.networkMediaCount;

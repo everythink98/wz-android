@@ -2,40 +2,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSyn
 import path from 'node:path';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 
-const selectionClasses = [
-  'ForumTextOffsetMapTest',
-  'ForumSelectionSystemActionsTest',
-  'ForumSelectionGesturePolicyTest',
-  'ForumSelectionDocumentTest',
-  'ForumReplacementRangeMatcherTest'
-].map((name) => `expo.modules.forumcontentselection.${name}`);
-const appClasses = [
-  'ComposerKeyboardTest',
-  'ComposerKeyboardHostTest',
-  'ComposerWebViewInsetsTest',
-  'ComposerWebViewPrewarmTest',
-  'CreditWebViewNavigationTest',
-  'CustomLoginWebViewLockTest',
-  'DocumentPickerThreadingTest',
-  'SharingModuleTest'
-]
-  .map((name) => `com.wz.reader.${name}`)
-  .concat('com.reactnativecommunity.slider.ReaderSliderGestureTest');
-const reactClasses = [
-  'com.facebook.react.views.scroll.MaintainVisibleScrollPositionHelperTest',
-  'com.facebook.react.modules.fresco.ReactOkHttpNetworkFetcherTest',
-  'com.facebook.react.views.swiperefresh.ReactSwipeRefreshLayoutTest',
-  'com.facebook.react.views.image.ReactImageViewEventTest',
-  'com.facebook.react.views.textinput.ReactTextInputUnderlineBackgroundTest',
-  'com.facebook.react.views.text.TextLayoutManagerInlineViewSizeTest',
-  'com.facebook.react.views.text.InlineEmojiLayoutTest',
-  'com.facebook.react.views.text.internal.span.CustomLineHeightSpanTest'
-];
-const screensClasses = ['FeedPopAnimationTest', 'RetainedFeedStackTest'].map(
-  (name) => `com.swmansion.rnscreens.${name}`
-);
 const dependencySuiteScript = 'tests/androidUnit/dependencies.gradle';
-function dependencyUnitTests(name, classes, related = () => false) {
+function dependencyUnitTests(name, related = () => false) {
   const root = `tests/androidUnit/${name}`;
   const project = name === 'react-native' ? 'ReactAndroid' : 'android';
   return {
@@ -45,10 +13,13 @@ function dependencyUnitTests(name, classes, related = () => false) {
       file.startsWith(root + '/') ||
       file.startsWith(`patches/${name}+`) ||
       related(file),
-    args: ['-I', '../' + dependencySuiteScript],
-    reports: `node_modules/${name}/${project}/build/test-results/testDebugUnitTest`,
-    classes
+    initScript: '../' + dependencySuiteScript,
+    reports: `node_modules/${name}/${project}/build/test-results/testDebugUnitTest`
   };
+}
+
+function affectsAppNetwork(file) {
+  return file === 'src/ui/AppWebView.tsx' || file.startsWith('src/platform/network/');
 }
 
 export const nativeTestTasks = {
@@ -56,11 +27,16 @@ export const nativeTestTasks = {
     sourceRoots: ['modules/forum-platform/android/src/test/java', 'modules/forum-platform/android/src/testShared/java'],
     related: (file) =>
       file.startsWith('modules/forum-platform/') ||
+      file.startsWith('tests/fixtures/') ||
+      file === 'scripts/build-composer-editor.mjs' ||
+      (file.startsWith('src/platform/web/') && file.endsWith('.less')) ||
+      file === 'src/domain/forum/sourceCatalog.ts' ||
+      file === 'src/domain/forum/topicLinkIdentity.cjs' ||
       file.startsWith('patches/expo-image+') ||
       file.startsWith('patches/expo-video+') ||
       file.startsWith('patches/react-native-webview+') ||
       file.startsWith('plugins/') ||
-      file.startsWith('src/platform/network/') ||
+      affectsAppNetwork(file) ||
       file.startsWith('src/platform/diagnostics/') ||
       file.startsWith('src/platform/media/') ||
       file.startsWith('src/platform/update/') ||
@@ -79,49 +55,7 @@ export const nativeTestTasks = {
       file === 'src/platform/storage/storeOrderJournal.ts' ||
       file === 'src/domain/reader/readerFonts.ts' ||
       file === 'src/features/more/useBackupStatusController.ts',
-    args: [],
-    reports: 'modules/forum-platform/android/build/test-results/testDebugUnitTest',
-    classes: [
-      'DiagnosticLogStoreTest',
-      'DiagnosticProcessExitTest',
-      'CredentialDeletionModuleTest',
-      'ManagedCookieClearTest',
-      'ManagedCookieResponsesTest',
-      'MediaProxyAdmissionTest',
-      'DohRouteTest',
-      'DohConnectionTest',
-      'DohLifecycleTest',
-      'DohVerificationTest',
-      'YaohuoVerificationCookiesTest',
-      'NetworkProxyRuntimeTest',
-      'NetworkProxyProfileTest',
-      'NetworkUserAgentTest',
-      'UserApiKeyCryptoBridgeTest',
-      'UserApiKeyCryptoModuleTest',
-      'StoreOrderJournalTest',
-      'SvgRendererPolicyTest',
-      'SvgPosterWebViewTest',
-      'BackupExportTest',
-      'ReaderFontsModuleTest',
-      'ReaderFontRenderingTest',
-      'ImageDownloadTest',
-      'WebmStickerTest',
-      'StickerFrameStoreTest',
-      'FullscreenPlayerActivityEarlyExitTest',
-      'ForumPlayerCacheTest',
-      'TopicShareCaptureTest',
-      'TopicShareImageTest',
-      'ApkInstallerSignerTest',
-      'ForumSearchCustomTabUrlTest',
-      'ForumSearchCustomTabModuleTest',
-      'NotificationDigestExecutorTest',
-      'NotificationDigestReceiptTest',
-      'PreviewRegionImageMathTest',
-      'ForumPlatformPackageTest',
-      'ForumTerminalTextTest',
-      'RetainedTabSceneTest',
-      'SearchHistoryArtworkTest'
-    ].map((name) => `com.wz.reader.${name}`)
+    reports: 'modules/forum-platform/android/build/test-results/testDebugUnitTest'
   },
   ':forum-content-selection:testDebugUnitTest': {
     sourceRoots: ['modules/forum-content-selection/android/src/test/java'],
@@ -131,9 +65,7 @@ export const nativeTestTasks = {
       file === 'src/features/topic/useTopicRouteBeforeRemove.ts' ||
       file === 'scripts/run-forum-selection-native-tests.mjs' ||
       file.startsWith('patches/react-native+'),
-    args: [],
-    reports: 'modules/forum-content-selection/android/build/test-results/testDebugUnitTest',
-    classes: selectionClasses
+    reports: 'modules/forum-content-selection/android/build/test-results/testDebugUnitTest'
   },
   ':app:testReleaseUnitTest': {
     sourceRoots: ['tests/native'],
@@ -156,16 +88,15 @@ export const nativeTestTasks = {
       file.startsWith('src/platform/update/') ||
       file.startsWith('plugins/') ||
       file.startsWith('patches/') ||
-      file.startsWith('src/platform/network/') ||
+      affectsAppNetwork(file) ||
       file.startsWith('src/platform/media/svgPosterRenderer') ||
       file.startsWith('src/platform/diagnostics/'),
-    args: ['-I', '../tests/native/composer-keyboard.gradle', '-PreactNativeArchitectures=x86_64'],
-    reports: 'android/app/build/test-results/testReleaseUnitTest',
-    classes: appClasses
+    initScript: '../tests/native/composer-keyboard.gradle',
+    projectArgs: ['-PreactNativeArchitectures=x86_64'],
+    reports: 'android/app/build/test-results/testReleaseUnitTest'
   },
   ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest': dependencyUnitTests(
     'react-native',
-    reactClasses,
     (file) =>
       file.startsWith('modules/forum-platform/') ||
       file === 'plugins/withForumPlatform.js' ||
@@ -179,33 +110,45 @@ export const nativeTestTasks = {
       file.startsWith('tests/native/screens/') ||
       file === 'src/features/topic/media/TopicSvgOverlay.tsx' ||
       file === 'src/features/topic/rendering/previewRenderers.tsx',
-    args: ['-I', '../tests/native/screens/animation.gradle', ...screensClasses.flatMap((name) => ['--tests', name])],
-    reports: 'node_modules/react-native-screens/android/build/test-results/testDebugUnitTest',
-    classes: screensClasses
+    initScript: '../tests/native/screens/animation.gradle',
+    reports: 'node_modules/react-native-screens/android/build/test-results/testDebugUnitTest'
   },
-  ':expo-file-system:testDebugUnitTest': dependencyUnitTests(
-    'expo-file-system',
-    ['expo.modules.filesystem.DownloadResponseTest'],
-    (file) => file.startsWith('src/platform/update/')
+  ':expo-file-system:testDebugUnitTest': dependencyUnitTests('expo-file-system', (file) =>
+    file.startsWith('src/platform/update/')
   ),
-  ':expo-blur:testDebugUnitTest': dependencyUnitTests('expo-blur', [
-    'expo.modules.blur.ExpoBlurTargetViewTest',
-    'expo.modules.blur.ExpoBlurViewTest'
-  ]),
+  ':expo-blur:testDebugUnitTest': dependencyUnitTests('expo-blur'),
   ':expo-image:testDebugUnitTest': dependencyUnitTests(
     'expo-image',
-    [
-      'expo.modules.image.AnimationProbeTest',
-      'expo.modules.image.ImageDiskCacheTest',
-      'expo.modules.image.events.GlideRequestListenerTest',
-      'expo.modules.image.ExpoImageViewWrapperTest'
-    ],
     (file) =>
       file === 'src/features/topic/rendering/previewRenderers.tsx' ||
       file === 'src/ui/avatar/Avatar.tsx' ||
       file === 'src/ui/media/PreviewPageLoadLayer.tsx'
   )
 };
+
+// Init scripts select their own projects. Project properties apply to the entire Gradle invocation.
+export function nativeTestBatches(tasks) {
+  const batches = new Map();
+  for (const task of tasks) {
+    const { projectArgs = [] } = nativeTestTasks[task];
+    const key = JSON.stringify(projectArgs);
+    if (!batches.has(key)) batches.set(key, { tasks: [], projectArgs });
+    batches.get(key).tasks.push(task);
+  }
+  return [...batches.values()].map(({ tasks, projectArgs }) => {
+    const scripts = new Set(tasks.map((task) => nativeTestTasks[task].initScript).filter(Boolean));
+    return {
+      tasks,
+      args: [
+        ...projectArgs,
+        ...[...scripts].flatMap((script) => ['-I', script]),
+        ...tasks.flatMap((task) => [task, '--rerun']),
+        '--no-daemon',
+        '--console=plain'
+      ]
+    };
+  });
+}
 
 function configuredSdks(annotations, file) {
   const config = /@(?:org\.robolectric\.annotation\.)?Config\s*\(([^)]*)\)/u.exec(annotations)?.[1];
@@ -216,10 +159,11 @@ function configuredSdks(annotations, file) {
   return values.map(Number).sort((left, right) => left - right);
 }
 
-export function junitSourceCases(source, file, selected) {
+export function junitSourceCases(source, file) {
   // Keep Kotlin backtick method names. Comments and string literals can contain example declarations or braces.
+  // A Kotlin raw string can end in literal quotes. Consume the whole closing run.
   const code = source.replace(
-    /"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*|`[^`\n]+`/gu,
+    /"""[\s\S]*?"{3,}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*|`[^`\n]+`/gu,
     (token) => (token.startsWith('`') ? token : token.replace(/[^\n]/gu, ' '))
   );
   const testAnnotation = /@(?:org\.junit\.)?Test\b/gu;
@@ -227,7 +171,6 @@ export function junitSourceCases(source, file, selected) {
   if (!count) return [];
   const pkg = /^\s*package\s+([\w.]+)/mu.exec(code)?.[1];
   const prefix = pkg ? `${pkg}.` : '';
-  if (selected && ![...selected].some((name) => name.slice(0, name.lastIndexOf('.') + 1) === prefix)) return [];
   const declarations =
     /((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)(?:(?:public|private|protected|internal|open|final|static|abstract|suspend|override)\s+)*(?<![\w:.$])(class|fun|void)\s+(`[^`]+`|\w+)|[{}]/gu;
   const cases = [];
@@ -248,7 +191,6 @@ export function junitSourceCases(source, file, selected) {
     } else if (/@(?:org\.junit\.)?Test\b/u.test(annotations)) {
       found++;
       if (!owner) throw new Error(`JUnit method without its test class in ${file}`);
-      if (selected && !selected.has(owner.name)) continue;
       const id = `${owner.name}#${name.replaceAll('`', '')}`;
       cases.push(id);
       // Robolectric keeps the last SDK unqualified and appends [sdk] to each earlier execution.
@@ -260,62 +202,34 @@ export function junitSourceCases(source, file, selected) {
   return cases;
 }
 
-export function nativeUnitTestCases(projectRoot, plan) {
-  const filters = plan.args.flatMap((arg, index) => (arg === '--tests' ? [plan.args[index + 1]] : []));
-  const selected = filters.length ? new Set(filters) : undefined;
+function junitCases(directories, excluded = []) {
   const cases = new Set();
-  const present = new Set();
-  for (const sourceRoot of plan.sourceRoots) {
-    const directory = path.join(projectRoot, sourceRoot);
+  for (const directory of directories) {
     for (const file of readdirSync(directory, { recursive: true })) {
-      if (!/\.(?:java|kt)$/u.test(file) || plan.excludedSourceDirs?.includes(file.split(path.sep)[0])) continue;
+      if (!/\.(?:java|kt)$/u.test(file) || excluded.includes(file.split(path.sep)[0])) continue;
       const filename = path.join(directory, file);
-      for (const id of junitSourceCases(readFileSync(filename, 'utf8'), filename, selected)) {
+      const methods = junitSourceCases(readFileSync(filename, 'utf8'), filename);
+      if (!methods.length && /Test\.(?:java|kt)$/u.test(file))
+        throw new Error(`No JUnit test declarations in ${filename}`);
+      for (const id of methods) {
         if (cases.has(id)) throw new Error(`Duplicate JUnit source case: ${id}`);
         cases.add(id);
-        present.add(id.split('#')[0]);
       }
     }
   }
-  for (const owner of selected ?? plan.classes) {
-    if (!present.has(owner)) throw new Error(`Missing JUnit test source or methods for ${owner}`);
-  }
+  if (!cases.size) throw new Error(`No JUnit cases in ${directories.join(', ')}`);
   return [...cases];
 }
 
-export function relatedNativeTasks(files) {
-  const changed = files.map((file) => file.replaceAll('\\', '/'));
-  const shared = changed.some((file) =>
-    [
-      'app.json',
-      'package.json',
-      'package-lock.json',
-      '.github/workflows/ci.yml',
-      'scripts/native-test-plan.mjs',
-      'scripts/run-related-native-tests.mjs',
-      'scripts/related-native-plan.mjs',
-      'tests/tooling/native-test-plan.test.ts',
-      'tests/tooling/native-unit-cases.test.ts',
-      'gradle.properties'
-    ].includes(file)
+export function nativeUnitTestCases(projectRoot, plan) {
+  return junitCases(
+    plan.sourceRoots.map((dir) => path.join(projectRoot, dir)),
+    plan.excludedSourceDirs
   );
-  return Object.keys(nativeTestTasks).filter((task) => shared || changed.some(nativeTestTasks[task].related));
 }
 
 export function androidInstrumentationCases(sourceRoot) {
-  const cases = new Set();
-  for (const file of readdirSync(sourceRoot, { recursive: true })) {
-    if (!/\.(?:java|kt)$/u.test(file)) continue;
-    const filename = path.join(sourceRoot, file);
-    const methods = junitSourceCases(readFileSync(filename, 'utf8'), filename);
-    if (!methods.length && /Test\.(?:java|kt)$/u.test(file)) throw new Error(`No JUnit test declarations in ${file}`);
-    for (const id of methods) {
-      if (cases.has(id)) throw new Error(`Duplicate JUnit source case: ${id}`);
-      cases.add(id);
-    }
-  }
-  if (!cases.size) throw new Error(`No Android instrumentation cases in ${sourceRoot}`);
-  return [...cases];
+  return junitCases([sourceRoot]);
 }
 
 export function selectedAndroidInstrumentationCases(cases, selectors) {
@@ -333,19 +247,23 @@ export function verifyAndroidInstrumentation(output, expected) {
   const wanted = new Set(expected);
   const started = new Set();
   const finished = new Set();
-  const summaries = [];
-  const finalCodes = [];
+  let stage = 'methods';
   const fields = new Map();
   const junitFields = ['class', 'test', 'id', 'current', 'numtests', 'stack', 'Error', 'error', 'shortMsg'];
   for (const raw of output.split('\n')) {
     const line = raw.trimEnd();
+    if (stage === 'complete' && line.startsWith('INSTRUMENTATION_'))
+      throw new Error('Unexpected Android instrumentation output after final code');
+    if (stage !== 'methods' && line.startsWith('INSTRUMENTATION_STATUS')) {
+      throw new Error('Unexpected Android instrumentation status after summary');
+    }
     const field = /^INSTRUMENTATION_STATUS: ([^=]+)=(.*)$/u.exec(line);
     if (field) fields.set(field[1], field[2]);
     const status = /^INSTRUMENTATION_STATUS_CODE: (-?\d+)$/u.exec(line);
     if (status) {
       // Tests may publish arbitrary Bundle values via sendStatus. Only a named JUnit frame completes a method.
       if (
-        status[1] === '0' &&
+        (status[1] === '0' || status[1] === '2') &&
         started.size > finished.size &&
         fields.size > 0 &&
         !junitFields.some((key) => fields.has(key))
@@ -360,21 +278,21 @@ export function verifyAndroidInstrumentation(output, expected) {
       fields.clear();
     }
     const summary = /^OK \((\d+) tests?\)$/u.exec(line);
-    if (summary) summaries.push(Number(summary[1]));
+    if (summary) {
+      if (stage !== 'methods' || fields.size || Number(summary[1]) !== finished.size)
+        throw new Error('Unexpected Android instrumentation summary');
+      stage = 'summary';
+    }
     const final = /^INSTRUMENTATION_CODE: (-?\d+)$/u.exec(line);
-    if (final) finalCodes.push(final[1]);
+    if (final) {
+      if (stage !== 'summary' || final[1] !== '-1') throw new Error('Unexpected Android instrumentation final code');
+      stage = 'complete';
+    }
     if (/^INSTRUMENTATION_(?:FAILED:|ABORTED:|RESULT: shortMsg=)/u.test(line)) {
       throw new Error('Android instrumentation failed before completion');
     }
   }
-  if (
-    !wanted.size ||
-    finished.size !== wanted.size ||
-    summaries.length !== 1 ||
-    summaries[0] !== finished.size ||
-    finalCodes.length !== 1 ||
-    finalCodes[0] !== '-1'
-  )
+  if (!wanted.size || finished.size !== wanted.size || stage !== 'complete')
     throw new Error(`Incomplete Android instrumentation result: ${finished.size}/${wanted.size} methods`);
   return finished.size;
 }

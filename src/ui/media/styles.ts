@@ -19,10 +19,9 @@ export function createImagePreviewModalStyles(theme: ReaderTheme, settings: Read
     borderColor: 'rgba(255, 255, 255, 0.18)'
   };
   return StyleSheet.create({
-    imagePreviewOverlay: { flex: 1, ...centered, backgroundColor: '#000000' },
+    imagePreviewOverlay: { flex: 1, ...centered, ...transparentBackground },
     imagePreviewTopBar: {
       position: 'absolute',
-      top: 10,
       right: 14,
       left: 14,
       zIndex: 2,
@@ -68,10 +67,5 @@ export const previewStyles = StyleSheet.create({
   page: fillSpace,
   previewPage: centered,
   ringSlot: StyleSheet.absoluteFill,
-  ringViewport: { flex: 1, overflow: 'hidden' },
-  transparentOverlay: transparentBackground
-});
-
-export const previewLoadStyles = StyleSheet.create({
-  hiddenMedia: invisible
+  ringViewport: { flex: 1, overflow: 'hidden' }
 });

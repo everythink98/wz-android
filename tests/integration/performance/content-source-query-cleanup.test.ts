@@ -1,11 +1,11 @@
-import { aggregateQueryPlan } from '../../helpers/readPlans';
-import type { Source } from '@/domain/forum/models';
+import { queryPlan } from '../../helpers/readPlans';
 import { describe, expect, it } from 'vitest';
-import { accountQueryKeys, forumQueryKeys } from '@/platform/query/serverState';
+import { isNotificationSource } from '@/domain/forum/sourceCatalog';
+import { readerLibraryQueryKeys, forumQueryKeys } from '@/platform/query/serverState';
 import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
 import { sources, sourceSelection, topicKey, feedKey } from '../../helpers/contentSourceQueries';
 import { createQueryScope } from '../../helpers/pendingQueries';
-import { expectCalledOnce, expectNoCalls } from '../../unit/checks';
+import { expectNoCalls } from '../../unit/checks';
 
 describe('content source query cleanup', () => {
   it('bounds cached queries and pending reads across repeated source disable and enable cycles', async () => {
@@ -13,46 +13,60 @@ describe('content source query cleanup', () => {
     const allSources = sourceSelection();
     const siteCaches = sources.map((source) => ({
       source,
-      accountKey: accountQueryKeys.snapshot(source),
-      entries: Array.from({ length: 100 }, (_, index) => ({
-        key: topicKey(source, `pressure-${index}`),
-        data: `${source} cached topic ${index}`
-      }))
+      libraryKey: readerLibraryQueryKeys.categories('history', [source]),
+      entries: [
+        { key: forumQueryKeys.categories(queryPlan(source, 'categories')), data: `${source} categories` },
+        ...(isNotificationSource(source)
+          ? [{ key: forumQueryKeys.notifications(source), data: `${source} notifications` }]
+          : []),
+        ...Array.from({ length: 100 }, (_, index) => ({
+          key: topicKey(source, `pressure-${index}`),
+          data: `${source} cached topic ${index}`
+        }))
+      ]
     }));
-    const aggregateKeys = (enabledSources: readonly Source[]) => [
-      feedKey(enabledSources),
-      forumQueryKeys.categories(aggregateQueryPlan('categories', enabledSources))
-    ];
-    const fullAggregate = aggregateKeys(allSources.enabledSources);
+    const cacheSize = siteCaches.reduce((size, site) => size + site.entries.length + 1, 0);
+    const fullAggregate = feedKey(allSources.enabledSources);
     for (let round = 0; round < 20; round++) {
       const disabled = siteCaches[round % sources.length];
       const nextSources = sourceSelection(disabled.source);
-      const nextAggregate = aggregateKeys(nextSources.enabledSources);
-      siteCaches.forEach(({ source, accountKey, entries }) => {
-        client.setQueryData(accountKey, `${source} canonical account`);
+      const nextAggregate = feedKey(nextSources.enabledSources);
+      siteCaches.forEach(({ source, libraryKey, entries }) => {
+        client.setQueryData(libraryKey, `${source} history`);
         entries.forEach(({ key, data }) => client.setQueryData(key, data));
       });
-      fullAggregate.forEach((key) => client.setQueryData(key, 'all sources'));
-      nextAggregate.forEach((key) => client.setQueryData(key, 'next sources'));
+      client.setQueryData(fullAggregate, 'all sources');
+      client.setQueryData(nextAggregate, 'next sources');
       const sourceReads = siteCaches.flatMap(({ source, entries }) =>
-        entries.slice(0, 2).map(({ key }) => ({ source, key, abort: start(key, 0) }))
+        [entries[0], entries.at(-1)!].map(({ key }) => ({ source, key, abort: start(key, 0) }))
       );
-      const previousAggregateAbort = start(fullAggregate[0], 0);
-      const nextAggregateAbort = start(nextAggregate[0], 0);
-      const reads = [...sourceReads.map(({ abort }) => abort), previousAggregateAbort, nextAggregateAbort];
+      const coldTopic = topicKey(disabled.source, 'not-cached');
+      const coldAbort = start(coldTopic);
+      const previousAggregateAbort = start(fullAggregate, 0);
+      const nextAggregateAbort = start(nextAggregate, 0);
+      const reads = [...sourceReads.map(({ abort }) => abort), coldAbort, previousAggregateAbort, nextAggregateAbort];
       await Promise.resolve();
-      expect(client.isFetching()).toBe(10);
-      expect(client.getQueryCache().getAll()).toHaveLength(408);
+      expect(client.isFetching()).toBe(reads.length);
+      expect(client.getQueryCache().getAll()).toHaveLength(cacheSize + 3);
 
-      const beforeReorder = client.getQueryCache().getAll();
+      const cachedKeys = () =>
+        new Set(
+          client
+            .getQueryCache()
+            .getAll()
+            .map((query) => query.queryHash)
+        );
+      const beforeReorder = cachedKeys();
       cleanupContentSourceQueries(client, allSources.enabledSources, [...sources].reverse());
-      expect(client.getQueryCache().getAll()).toEqual(beforeReorder);
+      await Promise.resolve();
+      expect(cachedKeys()).toEqual(beforeReorder);
+      expect(client.isFetching()).toBe(reads.length);
       reads.forEach((abort) => expect(abort).not.toHaveBeenCalled());
 
       cleanupContentSourceQueries(client, allSources.enabledSources, nextSources.enabledSources);
       await Promise.resolve();
-      siteCaches.forEach(({ source, accountKey, entries }) => {
-        expect(client.getQueryData(accountKey)).toBe(`${source} canonical account`);
+      siteCaches.forEach(({ source, libraryKey, entries }) => {
+        expect(client.getQueryData(libraryKey)).toBe(`${source} history`);
         entries.forEach(({ key, data }) => {
           expect(client.getQueryData(key)).toBe(source === disabled.source ? undefined : data);
         });
@@ -61,77 +75,34 @@ describe('content source query cleanup', () => {
         expect(abort).toHaveBeenCalledTimes(source === disabled.source ? 1 : 0);
         if (source !== disabled.source) expect(client.getQueryState(key)?.fetchStatus).toBe('fetching');
       });
-      fullAggregate.forEach((key) => expect(client.getQueryData(key)).toBeUndefined());
-      nextAggregate.forEach((key) => expect(client.getQueryData(key)).toBe('next sources'));
+      expect(coldAbort).toHaveBeenCalledOnce();
+      expect(client.getQueryState(coldTopic)).toBeUndefined();
+      expect(client.getQueryData(fullAggregate)).toBeUndefined();
+      expect(client.getQueryData(nextAggregate)).toBe('next sources');
       expect(previousAggregateAbort).toHaveBeenCalledTimes(1);
       expect(nextAggregateAbort).not.toHaveBeenCalled();
-      expect(client.getQueryCache().getAll()).toHaveLength(306);
+      expect(client.getQueryCache().getAll()).toHaveLength(cacheSize - disabled.entries.length + 1);
 
       cleanupContentSourceQueries(client, nextSources.enabledSources, allSources.enabledSources);
       await Promise.resolve();
       expect(nextAggregateAbort).toHaveBeenCalledTimes(1);
-      nextAggregate.forEach((key) => expect(client.getQueryData(key)).toBeUndefined());
+      expect(client.getQueryData(nextAggregate)).toBeUndefined();
       sourceReads.forEach(({ source, abort }) => {
         expect(abort).toHaveBeenCalledTimes(source === disabled.source ? 1 : 0);
       });
-      expect(client.isFetching()).toBe(6);
-      expect(client.getQueryCache().getAll()).toHaveLength(304);
+      expect(client.isFetching()).toBe(sourceReads.filter(({ source }) => source !== disabled.source).length);
+      expect(client.getQueryCache().getAll()).toHaveLength(cacheSize - disabled.entries.length);
       disabled.entries.forEach(({ key, data }) => client.setQueryData(key, data));
-      fullAggregate.forEach((key) => client.setQueryData(key, 'all sources'));
+      client.setQueryData(fullAggregate, 'all sources');
       await cancelAll();
       reads.forEach((abort) => expect(abort).toHaveBeenCalledTimes(1));
-      siteCaches.forEach(({ source, accountKey, entries }) => {
-        expect(client.getQueryData(accountKey)).toBe(`${source} canonical account`);
+      siteCaches.forEach(({ source, libraryKey, entries }) => {
+        expect(client.getQueryData(libraryKey)).toBe(`${source} history`);
         entries.forEach(({ key, data }) => expect(client.getQueryData(key)).toBe(data));
       });
       expect(client.isFetching()).toBe(0);
-      expect(client.getQueryCache().getAll()).toHaveLength(406);
+      expect(client.getQueryCache().getAll()).toHaveLength(cacheSize + 1);
     }
-  });
-
-  it('removes only disabled business queries and the previous aggregate snapshot', async () => {
-    const { client, start } = createQueryScope();
-    const disabledTopic = topicKey('nodeseek', 'disabled');
-    const disabledNotifications = forumQueryKeys.notifications('nodeseek');
-    const enabledTopic = topicKey('v2ex', 'enabled');
-    const oldAllFeed = feedKey(['v2ex', 'nodeseek']);
-    const oldAllCategories = forumQueryKeys.categories(aggregateQueryPlan('categories', ['v2ex', 'nodeseek']));
-    const newAllFeed = feedKey(['v2ex']);
-    const accountStatus = accountQueryKeys.snapshot('nodeseek');
-    const disabledAbort = start(disabledTopic);
-    const enabledAbort = start(enabledTopic);
-    const oldAllAbort = start(oldAllFeed);
-    const newAllAbort = start(newAllFeed);
-    client.setQueryData(disabledNotifications, 'disabled notifications');
-    client.setQueryData(oldAllCategories, 'old categories');
-    client.setQueryData(accountStatus, 'canonical account');
-    await Promise.resolve();
-
-    cleanupContentSourceQueries(client, ['v2ex', 'nodeseek'], ['v2ex']);
-    await Promise.resolve();
-
-    expectCalledOnce({ disabledAbort, oldAllAbort });
-    expectNoCalls({ enabledAbort, newAllAbort });
-    expect(client.getQueryData(disabledTopic)).toBeUndefined();
-    expect(client.getQueryData(disabledNotifications)).toBeUndefined();
-    expect(client.getQueryData(oldAllFeed)).toBeUndefined();
-    expect(client.getQueryData(oldAllCategories)).toBeUndefined();
-    expect(client.getQueryState(enabledTopic)?.fetchStatus).toBe('fetching');
-    expect(client.getQueryState(newAllFeed)?.fetchStatus).toBe('fetching');
-    expect(client.getQueryData(accountStatus)).toBe('canonical account');
-  });
-
-  it('leaves queries untouched when only source order changes', async () => {
-    const { client, start } = createQueryScope();
-    const sourceKey = topicKey('v2ex', 'ordered');
-    const abort = start(sourceKey);
-    await Promise.resolve();
-
-    cleanupContentSourceQueries(client, ['v2ex', 'nodeseek'], ['nodeseek', 'v2ex']);
-    await Promise.resolve();
-
-    expect(abort).not.toHaveBeenCalled();
-    expect(client.getQueryState(sourceKey)?.fetchStatus).toBe('fetching');
   });
 
   it('enabling a source removes only the previous aggregate snapshot', async () => {
@@ -140,12 +111,10 @@ describe('content source query cleanup', () => {
     const nodeSeekTopic = topicKey('nodeseek', 'warm-nodeseek');
     const oldAllFeed = feedKey(['v2ex']);
     const newAllFeed = feedKey(['v2ex', 'nodeseek']);
-    const accountStatus = accountQueryKeys.snapshot('nodeseek');
     client.setQueryData(v2exTopic, 'warm v2ex');
     client.setQueryData(nodeSeekTopic, 'warm nodeseek');
     client.setQueryData(oldAllFeed, 'old all');
     client.setQueryData(newAllFeed, 'new all');
-    client.setQueryData(accountStatus, 'canonical account');
     const v2exAbort = start(v2exTopic, 0);
     const nodeSeekAbort = start(nodeSeekTopic, 0);
     const oldAllAbort = start(oldAllFeed, 0);
@@ -161,6 +130,5 @@ describe('content source query cleanup', () => {
     expect(client.getQueryData(v2exTopic)).toBe('warm v2ex');
     expect(client.getQueryData(nodeSeekTopic)).toBe('warm nodeseek');
     expect(client.getQueryData(newAllFeed)).toBe('new all');
-    expect(client.getQueryData(accountStatus)).toBe('canonical account');
   });
 });

@@ -205,115 +205,8 @@ index 6d2ac97..cb148e6 100644
  };
  
  // This function needs to be non-inline to avoid problems with dynamic_cast on
-diff --git a/node_modules/react-native-worklets/lib/module/runLoop/uiRuntime/requestAnimationFrame.js b/node_modules/react-native-worklets/lib/module/runLoop/uiRuntime/requestAnimationFrame.js
-index a96bbed..ab3b1d7 100644
---- a/node_modules/react-native-worklets/lib/module/runLoop/uiRuntime/requestAnimationFrame.js
-+++ b/node_modules/react-native-worklets/lib/module/runLoop/uiRuntime/requestAnimationFrame.js
-@@ -10,30 +10,45 @@ export function setupRequestAnimationFrame() {
-   let flushedCallbacksBegin = 0;
-   let flushedCallbacksEnd = 0;
-   let queuedFinalizers = [];
-+  let frameRequested = false;
-+  let isFlushing = false;
-   function executeQueue(timestamp) {
-     flushedCallbacks = queuedCallbacks;
-     queuedCallbacks = [];
-     flushedCallbacksBegin = queuedCallbacksBegin;
-     flushedCallbacksEnd = queuedCallbacksEnd;
-     queuedCallbacksBegin = queuedCallbacksEnd;
--    if (flushedCallbacks.length > 0) {
--      for (const callback of flushedCallbacks) {
--        callback(timestamp);
-+    try {
-+      if (flushedCallbacks.length > 0) {
-+        for (const callback of flushedCallbacks) {
-+          callback(timestamp);
-+          globalThis.__drainMicrotasks();
-+        }
-+      } else {
-         globalThis.__drainMicrotasks();
-       }
--    } else {
--      globalThis.__drainMicrotasks();
-+    } finally {
-+      flushedCallbacksBegin = flushedCallbacksEnd;
-+      flushedCallbacks = [];
-     }
--    flushedCallbacksBegin = flushedCallbacksEnd;
-     const finalizers = queuedFinalizers;
-     queuedFinalizers = [];
--    for (const finalizer of finalizers) {
--      finalizer();
-+    let finalizerIndex = 0;
-+    try {
-+      for (; finalizerIndex < finalizers.length; finalizerIndex++) {
-+        finalizers[finalizerIndex]();
-+      }
-+    } finally {
-+      if (finalizerIndex < finalizers.length) {
-+        queuedFinalizers = finalizers.slice(finalizerIndex + 1).concat(queuedFinalizers);
-+      }
-     }
-+    globalThis.__drainMicrotasks();
-   }
-   function requestAnimationFrame(callback) {
-     const handle = queuedCallbacksEnd++;
-     queuedCallbacks.push(callback);
-+    requestFrame();
-     return handle;
-   }
-   function cancelAnimationFrame(handle) {
-@@ -46,25 +61,37 @@ export function setupRequestAnimationFrame() {
-       queuedCallbacks[handle - queuedCallbacksBegin] = () => {};
-     }
-   }
-+  function requestAnimationFrameFinalizer(callback) {
-+    queuedFinalizers.push(callback);
-+    requestFrame();
-+  }
-+  function requestFrame() {
-+    if (frameRequested || isFlushing) {
-+      return;
-+    }
-+    frameRequested = true;
-+    globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
-+  }
-   function nativeFlushQueue(timestamp) {
-+    frameRequested = false;
-     flushQueue(timestamp);
--
--    /* Schedule next frame */
--    globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
-   }
-   function flushQueue(timestamp) {
-+    isFlushing = true;
-     globalThis.__frameTimestamp = timestamp;
--    executeQueue(timestamp);
--    globalThis.__frameTimestamp = undefined;
-+    try {
-+      executeQueue(timestamp);
-+    } finally {
-+      globalThis.__frameTimestamp = undefined;
-+      isFlushing = false;
-+      if (queuedCallbacks.length > 0 || queuedFinalizers.length > 0) {
-+        requestFrame();
-+      }
-+    }
-   }
-   globalThis.requestAnimationFrame = requestAnimationFrame;
-   globalThis.cancelAnimationFrame = cancelAnimationFrame;
--  globalThis.requestAnimationFrameFinalizer = callback => {
--    queuedFinalizers.push(callback);
--  };
--
--  /* Start the loop */
--  globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
-+  globalThis.requestAnimationFrameFinalizer = requestAnimationFrameFinalizer;
- 
-   // TODO: Remove it after support for Reanimated 4.3 is dropped.
-   globalThis.__flushAnimationFrame = eventTimestamp => {
 diff --git a/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts b/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts
-index f9a439a..3ab80aa 100644
+index f9a439a..9a6eef1 100644
 --- a/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts
 +++ b/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts
 @@ -13,6 +13,9 @@ export function setupRequestAnimationFrame() {
@@ -326,16 +219,18 @@ index f9a439a..3ab80aa 100644
    function executeQueue(timestamp: number) {
      flushedCallbacks = queuedCallbacks;
      queuedCallbacks = [];
-@@ -21,22 +24,35 @@ export function setupRequestAnimationFrame() {
+@@ -21,22 +24,43 @@ export function setupRequestAnimationFrame() {
      flushedCallbacksEnd = queuedCallbacksEnd;
      queuedCallbacksBegin = queuedCallbacksEnd;
  
 -    if (flushedCallbacks.length > 0) {
 -      for (const callback of flushedCallbacks) {
 -        callback(timestamp);
++    let started = 0;
 +    try {
 +      if (flushedCallbacks.length > 0) {
 +        for (const callback of flushedCallbacks) {
++          started++;
 +          callback(timestamp);
 +          globalThis.__drainMicrotasks();
 +        }
@@ -345,6 +240,12 @@ index f9a439a..3ab80aa 100644
 -    } else {
 -      globalThis.__drainMicrotasks();
 +    } finally {
++      if (started < flushedCallbacks.length) {
++        // Preserve pending handles and run older work before callbacks queued during this frame.
++        queuedCallbacks = flushedCallbacks.slice(started).concat(queuedCallbacks);
++        queuedCallbacksBegin = flushedCallbacksBegin + started;
++        flushedCallbacksEnd = queuedCallbacksBegin;
++      }
 +      flushedCallbacksBegin = flushedCallbacksEnd;
 +      flushedCallbacks = [];
      }
@@ -371,7 +272,7 @@ index f9a439a..3ab80aa 100644
    }
  
    function requestAnimationFrame(
-@@ -44,6 +60,7 @@ export function setupRequestAnimationFrame() {
+@@ -44,6 +68,7 @@ export function setupRequestAnimationFrame() {
    ): number {
      const handle = queuedCallbacksEnd++;
      queuedCallbacks.push(callback);
@@ -379,7 +280,7 @@ index f9a439a..3ab80aa 100644
      return handle;
    }
  
-@@ -59,28 +76,42 @@ export function setupRequestAnimationFrame() {
+@@ -59,28 +84,42 @@ export function setupRequestAnimationFrame() {
      }
    }
  

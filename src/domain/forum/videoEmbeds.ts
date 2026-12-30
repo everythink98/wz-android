@@ -1,3 +1,4 @@
+import { parseUrl } from './safeUrls';
 import { sourceCatalog } from './sourceCatalog';
 
 type NsVideoEmbed =
@@ -7,16 +8,10 @@ type NsVideoEmbed =
 const BILIBILI_PLAYER_HOST = 'player.bilibili.com';
 const BILIBILI_VIDEO_HOSTS = new Set(['www.bilibili.com', 'm.bilibili.com', 'bilibili.com']);
 
-function safeUrl(value: unknown, baseUrl = `${sourceCatalog.nodeseek.baseUrl}/`) {
+function safeUrl(value: unknown, baseUrl: string) {
   const text = String(value || '').trim();
-  if (!text) {
-    return undefined;
-  }
-  try {
-    return new URL(text.startsWith('//') ? `https:${text}` : text, baseUrl);
-  } catch {
-    return undefined;
-  }
+  const url = parseUrl(text.startsWith('//') ? `https:${text}` : text, baseUrl);
+  return url?.protocol === 'http:' || url?.protocol === 'https:' ? url : undefined;
 }
 
 function videoIdFromPath(pathname: string) {
@@ -32,9 +27,10 @@ function hasBilibiliPlayerId(url: URL) {
 
 export function bilibiliEmbedUrlFromUrl(value: unknown, baseUrl = `${sourceCatalog.nodeseek.baseUrl}/`) {
   const url = safeUrl(value, baseUrl);
-  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
-    return undefined;
-  }
+  return url ? bilibiliEmbedUrl(url) : undefined;
+}
+
+function bilibiliEmbedUrl(url: URL) {
   const host = url.hostname.toLowerCase();
   if (host === BILIBILI_PLAYER_HOST && url.pathname === '/player.html') {
     url.protocol = 'https:';
@@ -65,11 +61,9 @@ export function nsEmbedFromUrl(
   baseUrl = `${sourceCatalog.nodeseek.baseUrl}/`
 ): NsVideoEmbed | undefined {
   const url = safeUrl(value, baseUrl);
-  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
-    return undefined;
-  }
+  if (!url) return undefined;
   const sourceUrl = url.toString();
-  const embedUrl = bilibiliEmbedUrlFromUrl(sourceUrl, baseUrl);
+  const embedUrl = bilibiliEmbedUrl(url);
   if (embedUrl) {
     return { type: 'bilibili', sourceUrl, embedUrl };
   }

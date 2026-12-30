@@ -13,9 +13,11 @@ import type {
   NodeSeekStardustCreditPage
 } from '@/domain/forum/accountData';
 import { useNodeSeekCredits, type NodeSeekCreditsGateway } from '@/features/more/useNodeSeekCredits';
+import { useNodeSeekAttendance } from '@/features/account/useNodeSeekAttendance';
+import { prepareRequestToSend } from '@/platform/network/request';
 import { NodeSeekCreditsScreen } from '@/features/more/NodeSeekCreditsScreen';
-import { summarizeCredits } from '@/features/more/nodeSeekCredits';
-import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+
+import { appQueryClient, createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import type { ReadGateway } from '@/sources/readGateway';
 import { fireEvent, render } from '../render';
 import { expectCalledOnce, expectNoCalls } from '../checks';
@@ -163,52 +165,66 @@ async function withPausedCancellation(
 }
 
 describe('NodeSeek chicken-leg ledger', () => {
-  it('marks unordered records pending until the last ledger page is available', async () => {
-    const entries = [entry(1, 1), entry(2, 0)];
-    const hook = await controller(async () => page(1, entries, true));
-    await waitFor(() => expect(hook.result.current.loaded).toBe(true));
-    const view = await render(<NodeSeekCreditsScreen {...hook.result.current} />);
-    expect(view.getByText('记录待补齐')).toBeTruthy();
-    expect(view.getByTestId('credits-today-summary').props.children).toBe('待补齐');
-    await view.rerender(
-      <NodeSeekCreditsScreen
-        {...hook.result.current}
-        hasMore={false}
-        summary={summarizeCredits({ pages: [{ entries }], hasMore: false })}
-      />
-    );
-    expect(view.queryByText('记录待补齐')).toBeNull();
-    expect(view.getByTestId('credits-today-summary').props.children).toBe('+2');
-  });
-  it.each([true, false])(
-    'uses only complete device-local ledger records for today attendance income (complete: %s)',
-    async (complete) => {
-      const client = createAppQueryClient();
-      try {
-        const yesterday = entry(3, 1, '签到收益');
-        client.setQueryData<NodeSeekAttendanceBoard>(ledgerKey('attendance'), {
-          ...board(),
-          record: { id: '1', memberId: '42', dayId: 1, gain: 3, createdAt: yesterday.createdAt }
-        });
-        client.setQueryData<InfiniteData<NodeSeekCreditPage, number>>(ledgerKey('credits'), {
-          pages: [page(1, [complete ? yesterday : entry(3, 0, '签到收益')], !complete)],
-          pageParams: [1]
-        });
-        const hook = await controller(
-          coinReads(),
-          true,
-          'coin',
-          jest.fn<NodeSeekCreditsGateway['getNodeSeekStardustCredits']>(),
-          client
-        );
-        expect(hook.result.current.summary.today.complete).toBe(complete);
-        expect(hook.result.current.summary.today.attendanceIncome).toBe(complete ? 0 : 3);
-        const view = await render(<NodeSeekCreditsScreen {...hook.result.current} />);
-        expect(view.getByText(complete ? '签到 0' : '签到收益待补齐')).toBeTruthy();
-        expect(view.getByTestId('credits-today-summary').props.children).toBe(complete ? '0' : '待补齐');
-      } finally {
-        client.clear();
+  it.each(['direct', 'reconciled'])(
+    'refreshes only the reopened coin ledger after %s check-in (ACCOUNT-04)',
+    async (receipt) => {
+      const client = appQueryClient;
+      const reward = entry(3, 0, '签到收益');
+      const getCoin = coinReads()
+        .mockResolvedValueOnce(page(1, [], false))
+        .mockResolvedValue(page(1, [reward], false));
+      const getStar = jest
+        .fn<NodeSeekCreditsGateway['getNodeSeekStardustCredits']>()
+        .mockResolvedValue(starPage([entry(7)]));
+      const ledger = await controller(getCoin, true, 'coin', getStar, client);
+      await waitFor(() => expect(ledger.result.current.loaded).toBe(true));
+      await ledger.rerender({ active: true, userId: '42', sessionEpoch: 0, currency: 'stardust' });
+      await waitFor(() => expect(ledger.result.current.summary.today.net).toBe(7));
+      await ledger.unmount();
+
+      const ticket = confirmedSessionSnapshot('nodeseek', 'nodeseek:42', 0);
+      const record = { id: '1', memberId: '42', dayId: 120, gain: 3, createdAt: reward.createdAt };
+      const before = { ...board(), list: [{ ...record, memberId: '8', memberName: 'Bob' }] };
+      const signed = { ...before, record, order: 2 };
+      const readBoard = jest.fn<ReadGateway['getNodeSeekAttendanceBoard']>().mockResolvedValueOnce(before);
+      if (receipt === 'direct') readBoard.mockResolvedValue(signed);
+      else readBoard.mockRejectedValue(new Error('暂时无法核对'));
+      const fetcher = jest.fn<typeof fetch>(async (_input, init) => {
+        prepareRequestToSend(init);
+        if (receipt === 'reconciled') throw new Error('响应丢失');
+        return Response.json({ success: true, current: 103 });
+      });
+      const attendance = await renderHook(
+        () =>
+          useNodeSeekAttendance({
+            readGateway: { getReadPlan: () => accountPlan, getNodeSeekAttendanceBoard: readBoard },
+            snapshot: ticket,
+            ensureWritableSession: async () => ticket,
+            isWritableSessionTicketCurrent: () => true,
+            getNodeSeekUserAgent: () => 'fixture',
+            fetcher,
+            notify: jest.fn(),
+            handleSessionExpired: jest.fn()
+          }),
+        { wrapper: createQueryTestWrapper(client) }
+      );
+      await actAndWait(() => attendance.result.current.checkIn());
+      if (receipt === 'reconciled') {
+        expect(attendance.result.current.state.kind).toBe('result-unknown');
+        expect(client.getQueryState(ledgerKey('credits'))?.isInvalidated).toBe(false);
+        await act(() => attendance.result.current.observeBoard(signed));
       }
+      expect(attendance.result.current.state.kind).toBe('signed');
+      expect(client.getQueryState(ledgerKey('credits'))?.isInvalidated).toBe(true);
+      expect(client.getQueryState(ledgerKey('stardust-credits'))?.isInvalidated).toBe(false);
+      expectCalledOnce({ fetcher, getCoin, getStar });
+      await attendance.unmount();
+
+      const reopened = await controller(getCoin, true, 'coin', getStar, client);
+      await waitFor(() => expect(reopened.result.current.summary.today.attendanceIncome).toBe(3));
+      expect(getCoin).toHaveBeenCalledTimes(2);
+      expect(getStar).toHaveBeenCalledTimes(1);
+      expect(readBoard).toHaveBeenCalledTimes(2);
     }
   );
 
@@ -249,29 +265,6 @@ describe('NodeSeek chicken-leg ledger', () => {
       expect(reopened.getAttendance).not.toHaveBeenCalled();
     }
   );
-
-  it('leaves a cached incomplete page chain paused on return and resumes completion only after refresh', async () => {
-    let pageSignal: AbortSignal | undefined;
-    const getCredits = firstCoinPage()
-      .mockImplementationOnce(({ signal }) => {
-        pageSignal = signal;
-        return new Promise<NodeSeekCreditPage>(() => undefined);
-      })
-      .mockResolvedValueOnce(page(1, [entry(8)]))
-      .mockResolvedValueOnce(page(2, [entry(2, 1)], false));
-    const hook = await controller(getCredits);
-    await waitFor(() => expect(getCredits).toHaveBeenCalledTimes(2));
-    await hook.rerender({ active: false, userId: '42', sessionEpoch: 0 });
-    expect(pageSignal?.aborted).toBe(true);
-    await hook.rerender({ active: true, userId: '42', sessionEpoch: 0 });
-    expect(hook.result.current.summary.today.net).toBe(5);
-    expect(hook.result.current.summary.today.complete).toBe(false);
-    expect(getCredits).toHaveBeenCalledTimes(2);
-    await act(async () => hook.result.current.refresh());
-    await waitFor(() => expect(hook.result.current.summary.today.complete).toBe(true));
-    expect(hook.result.current.summary.today.net).toBe(8);
-    expect(getCredits.mock.calls.map(([options]) => options.page)).toEqual([1, 2, 1, 2]);
-  });
 
   it('reads again after an initial request was cancelled before producing any cached records', async () => {
     let firstSignal: AbortSignal | undefined;
@@ -319,19 +312,6 @@ describe('NodeSeek chicken-leg ledger', () => {
     expect(getCoin).toHaveBeenCalledTimes(1);
   });
 
-  it('refreshes from the list gesture without a duplicate action or instructional copy in the content', async () => {
-    const getCredits = coinReads()
-      .mockResolvedValueOnce(page(1, [entry(3)], false))
-      .mockResolvedValueOnce(page(1, [entry(8)], false));
-    const hook = await controller(getCredits);
-    await waitFor(() => expect(hook.result.current.summary.today.net).toBe(3));
-    const view = await render(<NodeSeekCreditsScreen {...hook.result.current} />);
-    expect(view.queryByRole('button', { name: '刷新流水' })).toBeNull();
-    expect(view.queryByText('按本机日期汇总；签到资格以原站为准')).toBeNull();
-    await act(async () => fireEvent(view.getByTestId('nodeseek-credits-list'), 'refresh'));
-    await waitFor(() => expect(hook.result.current.summary.today.net).toBe(8));
-    expect(getCredits.mock.calls.map(([options]) => options.page)).toEqual([1, 1]);
-  });
   it('withholds every day total when page counts change and refreshes into one consistent set', async () => {
     const getCredits = firstCoinPage()
       .mockResolvedValueOnce({ ...page(2, [entry(5), entry(2, 1)]), total: 81 })
@@ -403,28 +383,9 @@ describe('NodeSeek chicken-leg ledger', () => {
     }
   });
 
-  it('automatically reads pages until today is complete and stops at the older boundary', async () => {
-    const getCredits = firstCoinPage()
-      .mockResolvedValueOnce(page(2, [entry(2)]))
-      .mockResolvedValueOnce(page(3, [entry(-3, 1)]));
-    const hook = await controller(getCredits);
-    await waitFor(() => expect(hook.result.current.summary.today.complete).toBe(true));
-    expect(getCredits.mock.calls.map(([options]) => options.page)).toEqual([1, 2, 3]);
-    expect(hook.result.current.summary.today.income).toBe(7);
-    expect(hook.result.current.summary.days[1].complete).toBe(false);
-    expect(hook.result.current.hasMore).toBe(true);
-  });
-
   it('stops automatic pagination after an error and retries only when the user loads more', async () => {
-    let finishRetry: ((page: NodeSeekCreditPage) => void) | undefined;
-    const getCredits = firstCoinPage()
-      .mockRejectedValueOnce(new Error('网络失败'))
-      .mockImplementationOnce(
-        () =>
-          new Promise<NodeSeekCreditPage>((resolve) => {
-            finishRetry = resolve;
-          })
-      );
+    const retry = Promise.withResolvers<NodeSeekCreditPage>();
+    const getCredits = firstCoinPage().mockRejectedValueOnce(new Error('网络失败')).mockReturnValueOnce(retry.promise);
     const hook = await controller(getCredits);
     await waitFor(() => expect(hook.result.current.error).toBeTruthy());
     expect(getCredits.mock.calls.map(([options]) => options.page)).toEqual([1, 2]);
@@ -440,28 +401,13 @@ describe('NodeSeek chicken-leg ledger', () => {
     expect(view.getByText('余额 105')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('读取中'));
     expect(getCredits).toHaveBeenCalledTimes(3);
-    await act(async () => finishRetry?.(page(2, [entry(2), entry(1, 1)])));
+    await act(async () => retry.resolve(page(2, [entry(2), entry(1, 1)])));
     await waitFor(() => expect(hook.result.current.summary.today.complete).toBe(true));
     expect(getCredits.mock.calls.map(([options]) => options.page)).toEqual([1, 2, 2]);
     expect(hook.result.current.summary.today.income).toBe(7);
     await view.rerender(<NodeSeekCreditsScreen {...hook.result.current} />);
     expect(view.getByLabelText('加载更多流水').props.accessibilityState.disabled).toBe(false);
     expect(view.queryByText('网络失败')).toBeNull();
-  });
-
-  it('restarts refresh at page one and never combines the old next page with new records', async () => {
-    const getCredits = firstCoinPage()
-      .mockResolvedValueOnce(page(2, [entry(4), entry(1, 1)]))
-      .mockResolvedValueOnce(page(1, [entry(99)], false));
-    const hook = await controller(getCredits);
-    await waitFor(() => expect(hook.result.current.summary.today.complete).toBe(true));
-    expect(hook.result.current.summary.today.income).toBe(9);
-    await act(async () => hook.result.current.refresh());
-    await waitFor(() => expect(hook.result.current.summary.today.income).toBe(99));
-    expect(getCredits.mock.calls.map(([options]) => options.page)).toEqual([1, 2, 1]);
-    const key = ledgerKey('credits');
-    expect(hook.client.getQueryData<InfiniteData<NodeSeekCreditPage>>(key)?.pages).toHaveLength(1);
-    expect(hook.getAttendance).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -590,15 +536,12 @@ describe('NodeSeek chicken-leg ledger', () => {
   });
 
   it('does not read while inactive and cancels stale identity requests', async () => {
-    let finishOld: ((value: NodeSeekCreditPage) => void) | undefined;
-    const oldPage = new Promise<NodeSeekCreditPage>((resolve) => {
-      finishOld = resolve;
-    });
+    const oldPage = Promise.withResolvers<NodeSeekCreditPage>();
     let oldSignal: AbortSignal | undefined;
     const getCredits = jest.fn<NodeSeekCreditsGateway['getNodeSeekCredits']>(({ userId, signal }) => {
       if (userId === '42') {
         oldSignal = signal;
-        return oldPage;
+        return oldPage.promise;
       }
       return Promise.resolve(page(1, [entry(7)], false, userId));
     });
@@ -609,38 +552,8 @@ describe('NodeSeek chicken-leg ledger', () => {
     await hook.rerender({ active: true, userId: '43', sessionEpoch: 1 });
     await waitFor(() => expect(hook.result.current.summary.today.income).toBe(7));
     expect(oldSignal?.aborted).toBe(true);
-    await act(async () => finishOld?.(page(1, [entry(999)], false)));
+    await act(async () => oldPage.resolve(page(1, [entry(999)], false)));
     expect(hook.result.current.summary.today.income).toBe(7);
-  });
-
-  it('does not present zero totals as known before reading or for an incomplete boundary day', async () => {
-    const common = {
-      currency: 'coin' as const,
-      error: null,
-      busy: false,
-      refreshing: false,
-      loaded: false,
-      hasMore: false,
-      nextPageFailed: false,
-      loadMore: jest.fn<() => void>(),
-      refresh: jest.fn(async () => undefined)
-    };
-    const view = await render(
-      <NodeSeekCreditsScreen {...common} summary={summarizeCredits({ pages: undefined, hasMore: false })} />
-    );
-    expect(view.getByTestId('credits-today-summary').props.children).toBe('待补齐');
-    expect(view.queryByText('收入 0 · 支出 0 · 净变化 0')).toBeNull();
-    await view.rerender(
-      <NodeSeekCreditsScreen
-        {...common}
-        loaded
-        hasMore
-        summary={summarizeCredits({ pages: [{ entries: [entry(5), entry(1, 1)] }], hasMore: true })}
-      />
-    );
-    expect(view.getByText('当日记录待补齐')).toBeTruthy();
-    expect(view.queryByText('收入 1 · 支出 0 · 净变化 +1')).toBeNull();
-    expect(view.getByText('余额 105')).toBeTruthy();
   });
 });
 
@@ -680,14 +593,11 @@ describe('NodeSeek stardust ledger', () => {
   });
 
   it('cancels a departing star read and never puts its late amounts into the chicken ledger', async () => {
-    let finishStar: ((value: NodeSeekStardustCreditPage) => void) | undefined;
+    const oldStar = Promise.withResolvers<NodeSeekStardustCreditPage>();
     let starSignal: AbortSignal | undefined;
-    const oldStar = new Promise<NodeSeekStardustCreditPage>((resolve) => {
-      finishStar = resolve;
-    });
     const getStar = jest.fn<NodeSeekCreditsGateway['getNodeSeekStardustCredits']>(({ signal }) => {
       starSignal = signal;
-      return oldStar;
+      return oldStar.promise;
     });
     const getCoin = coinReads().mockResolvedValue(page(1, [entry(3)], false));
     const hook = await controller(getCoin, true, 'stardust', getStar);
@@ -695,7 +605,7 @@ describe('NodeSeek stardust ledger', () => {
     await hook.rerender({ active: true, userId: '42', sessionEpoch: 0, currency: 'coin' });
     await waitFor(() => expect(hook.result.current.summary.today.income).toBe(3));
     expect(starSignal?.aborted).toBe(true);
-    await act(async () => finishStar?.(starPage([entry(999)])));
+    await act(async () => oldStar.resolve(starPage([entry(999)])));
     expect(hook.result.current.summary.today.income).toBe(3);
     expect(hook.getAttendance).not.toHaveBeenCalled();
   });

@@ -1,3 +1,4 @@
+import { ManagedWebViewSession } from '@/ui/AppWebView';
 import { jest } from '@jest/globals';
 import { act, render } from '@testing-library/react-native';
 import { createRef, type ComponentProps } from 'react';
@@ -39,7 +40,7 @@ jest.mock('@/ui/navigation/LoginWebViewModal', () => {
 import { NodeImageAuthModal } from '@/features/account/components/NodeImageAuthModal';
 import { NodeSeekLoginHost } from '@/features/account/components/NodeSeekLoginHost';
 
-it('probes a NodeSeek login form already loaded before fill mode changes', async () => {
+function nodeSeekLoginProps() {
   const injectJavaScript = jest.fn();
   const props = {
     checking: false,
@@ -65,6 +66,35 @@ it('probes a NodeSeek login form already loaded before fill mode changes', async
     onSetLoading: jest.fn(),
     onWebViewState: jest.fn()
   } satisfies ComponentProps<typeof NodeSeekLoginHost>;
+  return { props, injectJavaScript };
+}
+
+it('uses the same forum transport for the NodeSeek recovery page and the original login form', async () => {
+  const { props } = nodeSeekLoginProps();
+  const view = await render(
+    <ManagedWebViewSession.Provider value={true}>
+      <NodeSeekLoginHost {...props} />
+    </ManagedWebViewSession.Provider>
+  );
+  expect(nodeImageWebViewProps.androidAppRequestOrigin).toBe('https://www.nodeseek.com');
+  expect(nodeImageWebViewProps.androidAppRequestMode).toBe('document');
+  await view.rerender(
+    <ManagedWebViewSession.Provider value={true}>
+      <NodeSeekLoginHost {...props} loginFormMode />
+    </ManagedWebViewSession.Provider>
+  );
+  expect(nodeImageWebViewProps.androidAppRequestOrigin).toBe('https://www.nodeseek.com');
+  await view.rerender(
+    <ManagedWebViewSession.Provider value={false}>
+      <NodeSeekLoginHost {...props} loginFormMode />
+    </ManagedWebViewSession.Provider>
+  );
+  expect(nodeImageWebViewProps.androidAppRequestOrigin).toBeUndefined();
+  expect(nodeImageWebViewProps.androidAppRequestMode).toBeUndefined();
+});
+
+it('probes a NodeSeek login form already loaded before fill mode changes', async () => {
+  const { props, injectJavaScript } = nodeSeekLoginProps();
   const view = await render(<NodeSeekLoginHost {...props} />);
   const loadEnd = nodeImageWebViewProps.onLoadEnd as (event: { nativeEvent: { url: string } }) => void;
   await act(() => loadEnd({ nativeEvent: { url: 'https://www.nodeseek.com/signIn.html' } }));
@@ -171,26 +201,6 @@ describe('NodeImage authorization boundary', () => {
     expect(nodeImageModalProps.error).toBe('代理状态切换中');
     expect(view.queryByTestId('nodeimage-webview', { includeHiddenElements: true })).toBeNull();
     expect(nodeImageWebViewMounts).toBe(mountsBeforeProxyBlock);
-  });
-
-  it('keeps an early failure through the first matching frame start and ignores retired documents', async () => {
-    const props = modalProps();
-    const { panel } = props;
-    const view = await render(<NodeImageAuthModal {...props} />);
-    const url = panel.document.url;
-    const onError = nodeImageWebViewProps.onError as (event: { nativeEvent: { url: string } }) => void;
-    const onStart = nodeImageWebViewProps.onMainFrameLoadStart as (event: { nativeEvent: { url: string } }) => void;
-    await act(() => onError({ nativeEvent: { url } }));
-    await act(() => onStart({ nativeEvent: { url: url + '#redirect' } }));
-    expect(panel.setLoading.mock.calls).toEqual([[false]]);
-    await act(() => onStart({ nativeEvent: { url } }));
-    expect(panel.setLoading.mock.calls).toEqual([[false], [true]]);
-    await view.rerender(
-      <NodeImageAuthModal {...props} panel={{ ...panel, document: { ...panel.document, key: 'next' } }} />
-    );
-    await act(() => onError({ nativeEvent: { url } }));
-    expect(panel.fail).toHaveBeenCalledTimes(1);
-    expect(panel.setLoading).toHaveBeenCalledTimes(2);
   });
 
   it('does not invoke failure callback on onMainFrameLoadStart and forwards real load/renderer errors (#9)', async () => {

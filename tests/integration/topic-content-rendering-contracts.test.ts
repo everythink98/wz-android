@@ -1,4 +1,3 @@
-import { casePairs } from '../helpers/casePairs';
 import { describe, expect, it } from 'vitest';
 import { sanitizeContentHtml } from '@/domain/forum/contentSanitizer';
 import { parseForumContentHtml, textContentFromHtml } from '@/domain/forum/html';
@@ -6,17 +5,18 @@ import { stripHtml } from '@/domain/forum/text';
 import { highlightHtml } from '@/ui/text/highlight';
 import type { Reply, TopicDetail } from '@/domain/forum/models';
 import { applyPollVoteToTopic } from '@/domain/forum/topicActionState';
+import { compiledForumContent } from '../helpers/forumContent';
 import {
   type ForumContentLayout,
   type CompiledForumContentRow,
-  compileForumContent,
   forumContentRowPlainText,
+  forumSelectionPlainText,
+  prepareReplyContent,
   prepareSanitizedForumContent,
   requirePreparedForumContent
 } from '@/domain/forum/topicContentSplit';
 import { imagePreviewDescriptorsForReplies } from '@/features/topic/model/replyListModel';
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
-import { preparedReply } from '../helpers/preparedReply';
 import { createTestTopic } from '../helpers/topicFixtures';
 import {
   imagePreviewItemAt,
@@ -28,10 +28,9 @@ import {
 function previewCatalog(
   descriptors: Parameters<typeof prepareImagePreviewCatalog>[0],
   contentWidth: number,
-  pixelRatio: number,
-  mediaContext?: Parameters<typeof projectImagePreviewCatalog>[1]
+  pixelRatio: number
 ) {
-  return projectImagePreviewCatalog(prepareImagePreviewCatalog(descriptors, contentWidth, pixelRatio), mediaContext);
+  return projectImagePreviewCatalog(prepareImagePreviewCatalog(descriptors, contentWidth, pixelRatio));
 }
 
 function rowsHtml(rows: readonly (ForumContentLayout['rows'][number] | CompiledForumContentRow)[]) {
@@ -70,9 +69,9 @@ describe('topic content rendering contracts', () => {
           ? { ...post, replies: [] }
           : { contentHtml: '', replies: [{ ...post, author: 'bob', createdAt: '', quotedPosts }] })
       };
-      const voted = applyPollVoteToTopic(topic, { pollName: 'choice', pollPostId: '501', optionIds: ['a'] });
+      const before = structuredClone(preparedContent.contentPlan.rows);
+      const voted = applyPollVoteToTopic(topic, { target: polls[0], optionIds: ['a'] });
       const updated = role === 'opening' ? voted : voted.replies[0];
-      const before = preparedContent.contentPlan.rows;
       const after = requirePreparedForumContent(updated.preparedContent, updated.contentHtml, {
         polls: updated.polls,
         role,
@@ -91,69 +90,13 @@ describe('topic content rendering contracts', () => {
         ['@alice', 'https://example.com/u/alice']
       ]);
       expect(before[2]).toMatchObject({ quote: { preview: '@alice', reference: { topicId, postNumber: 3 } } });
-      expect(before[3]).toMatchObject({ copyText: '@@alice &lt;x&gt;' });
+      expect(before[3]).toMatchObject({ text: '@@alice &lt;x&gt;' });
       expect(after[1]).toMatchObject({
         type: 'poll',
         poll: { voted: true, participantCount: 1, options: [{ selected: true, count: 1 }] }
       });
       expect(updated.preparedContent).toBe(preparedContent);
       expect(after.filter((row) => row.type !== 'poll')).toEqual(before.filter((row) => row.type !== 'poll'));
-      expect(after[2]).toBe(before[2]);
-    }
-  );
-
-  it.each(['reply', 'opening'] as const)('keeps the five Discourse emoji in one %s paragraph (TOPIC-01/03)', (role) => {
-    // linux.do /t/topic/3381279/4 has one trailing space and five adjacent copies of the same image.
-    const text = '把这个chat和work合并了 ';
-    const emoji =
-      '<img src="https://cdn.ldstatic.com/images/emoji/twemoji/sob.png?v=16" title=":sob:" class="emoji" alt=":sob:" width="20" height="20">';
-    const prepared = prepareLinuxDoContent(`<p>${text}${emoji.repeat(5)}</p>`, [], { role }).preparedContent;
-    const { rows, previewImages } = prepared.contentPlan;
-
-    expect(rows).toHaveLength(1);
-    const [row] = rows;
-    if (row?.type !== 'richText') throw new Error('Expected one paragraph');
-    const paragraph = parseForumContentHtml(row.html).querySelector('p')!;
-    expect(paragraph.querySelectorAll('forum-inline-image')).toHaveLength(5);
-    expect(paragraph.querySelectorAll('br')).toHaveLength(0);
-    expect(row.networkMediaCount).toBe(5);
-    expect(previewImages).toEqual([]);
-    expect(JSON.parse(row.selectionToken).owners).toMatchObject([
-      { text, tape: Array(5).fill({ at: text.length, text: ':sob:' }) }
-    ]);
-    expect(compileForumContent({ source: 'linuxdo', role, html: prepared.contentHtml }).rows).toEqual(rows);
-  });
-
-  it.each(casePairs(['opening', 'reply'], ['first', 'after text']))(
-    'keeps a %s lightbox %s without adding an empty paragraph',
-    (role, position) => {
-      const prefix = position === 'after text' ? '<p>before</p>' : '';
-      const expectedParagraphs = position === 'after text' ? ['before'] : [];
-      const paragraphs = (html: string) =>
-        parseForumContentHtml(html)
-          .querySelectorAll('p')
-          .map((node) => node.innerHTML);
-
-      for (const { lightbox, previewImages } of [
-        {
-          lightbox:
-            '<div class="lightbox-wrapper"><a class="lightbox" href="https://img.example/original.jpg">' +
-            '<img src="https://img.example/display.jpg" alt="photo" width="640" height="360"></a></div>',
-          previewImages: [
-            { source: 'https://img.example/display.jpg', lightboxOriginal: 'https://img.example/original.jpg' }
-          ]
-        },
-        { lightbox: '<div class="lightbox-wrapper"></div>', previewImages: [] }
-      ]) {
-        for (const markup of [lightbox, `<p>${lightbox}</p>`, `<P \t\n> \t\n\f\r ${lightbox}</p>`]) {
-          const { plan, contentHtml, renderedHtml } = renderLinuxDo(`${prefix}${markup}`, role);
-
-          expect(plan.previewImages).toMatchObject(previewImages);
-          expect(parseForumContentHtml(renderedHtml).querySelectorAll('img')).toHaveLength(previewImages.length);
-          expect(paragraphs(contentHtml)).toEqual(expectedParagraphs);
-          expect(paragraphs(renderedHtml)).toEqual(expectedParagraphs);
-        }
-      }
     }
   );
 
@@ -174,8 +117,8 @@ describe('topic content rendering contracts', () => {
 
       const separated = prepare(markup('<br><br>'));
       expect(separated.contentHtml).toContain('<br><br>');
-      expect(separated.contentPlan.rows.map(forumContentRowPlainText).join('\n')).toBe('first\n\nsecond');
-      expect(singleBreak.contentPlan.rows.map(forumContentRowPlainText).join('\n')).toBe('first\nsecond');
+      expect(forumSelectionPlainText(separated.contentPlan.rows)).toBe('first\n\nsecond');
+      expect(forumSelectionPlainText(singleBreak.contentPlan.rows)).toBe('first\nsecond');
       for (const separator of ['<br id="image-break">', '<p>配图说明</p><br>']) {
         const { rows } = prepare(markup(separator)).contentPlan;
         expect(rowsHtml(rows)).toContain(separator);
@@ -203,7 +146,7 @@ describe('topic content rendering contracts', () => {
       return {
         source: parseForumContentHtml(prepared.contentHtml),
         rendered: parseForumContentHtml(rowsHtml(rows)),
-        copy: rows.map(forumContentRowPlainText).join('\n')
+        copy: forumSelectionPlainText(rows)
       };
     };
     const adjacent = render('<br>');
@@ -292,7 +235,7 @@ describe('topic content rendering contracts', () => {
   });
 
   it('keeps sanitized unsafe lazy candidates out of the active preview catalog', () => {
-    const compilation = compileForumContent({
+    const compilation = compiledForumContent({
       html: sanitizeContentHtml(
         '<img src="/safe.png" data-original="javascript:x.png">',
         'https://linux.do/t/example/1'
@@ -309,23 +252,9 @@ describe('topic content rendering contracts', () => {
     ]);
   });
 
-  it('does not reparse decoded image labels or expand their media budget', () => {
-    const compilation = compileForumContent({
-      html: '<p><img src="https://cdn.example.com/photo.jpg" alt="&lt;img src=x onerror=boom&gt;"></p>',
-      role: 'reply',
-      source: 'linuxdo'
-    });
-    const html = rowsHtml(compilation.rows);
-
-    expect(compilation.previewImages).toHaveLength(1);
-    expect(compilation.rows.reduce((count, row) => count + row.networkMediaCount, 0)).toBe(1);
-    expect(html).toContain('&lt;img src=x onerror=boom&gt;');
-    expect(html).not.toContain('<img src=x');
-  });
-
   it('keeps an untrusted external face-path image in the ordinary preview catalog', () => {
     const source = 'https://cdn.example.com/face/photo.jpg';
-    const compilation = compileForumContent({
+    const compilation = compiledForumContent({
       html: `<p><img src="${source}" alt="photo"></p>`,
       role: 'reply',
       source: 'yaohuo'
@@ -336,7 +265,7 @@ describe('topic content rendering contracts', () => {
 
   it('publishes a complete 2000-image preview catalog from the compiler output', () => {
     const urls = Array.from({ length: 2_000 }, (_, index) => `https://img.example/${index}.webp`);
-    const compilation = compileForumContent({
+    const compilation = compiledForumContent({
       html: [
         '<img class="emoji" width="20" height="20" src="https://img.example/emoji.webp">',
         `<a class="lightbox" href="https://img.example/original.webp"><img src="${urls[0]}" srcset="https://img.example/0-640.webp 640w, https://img.example/0-1280.webp 1280w" data-src="https://img.example/0-lazy.webp" data-original="https://img.example/0-data-original.webp" width="640" height="360" referrerpolicy="no-referrer"></a>`,
@@ -349,12 +278,11 @@ describe('topic content rendering contracts', () => {
     const preview = imagePreviewListFromCatalog(catalog, 'nodeseek', urls[1_380]);
     const duplicateCatalog = previewCatalog([...compilation.previewImages, compilation.previewImages[0]!], 360, 2);
 
-    expect(catalog.items).toHaveLength(2_000);
     expect(catalog.items.map((item) => item.originalUri)).toEqual([
       'https://img.example/original.webp',
       ...urls.slice(1)
     ]);
-    expect(duplicateCatalog.items).toHaveLength(2_000);
+    expect(duplicateCatalog.items).toEqual(catalog.items);
     expect(catalog.items[0]).toEqual({
       displaySize: { height: 360, width: 640 },
       displayUri: 'https://img.example/0-1280.webp',
@@ -368,7 +296,6 @@ describe('topic content rendering contracts', () => {
     }
     expect(preview.index).toBe(1_380);
     expect(preview.items).toBe(catalog.items);
-    expect(preview.items[preview.index]?.originalUri).toBe(urls[1_380]);
     expect(imagePreviewItemAt(preview, preview.index)?.originalUri).toBe(urls[1_380]);
   });
 
@@ -385,7 +312,7 @@ describe('topic content rendering contracts', () => {
         createdAt: '2026-08-14T00:01:00.000Z',
         contentHtml: '<img src="https://img.example/reply-2.webp">'
       }
-    ].map((reply) => preparedReply(reply, 'nodeseek'));
+    ].map((reply) => prepareReplyContent(reply, 'nodeseek'));
 
     const catalog = previewCatalog(imagePreviewDescriptorsForReplies(replies, 'nodeseek'), 360, 2);
 

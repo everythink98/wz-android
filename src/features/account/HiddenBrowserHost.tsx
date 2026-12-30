@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useRef, type RefObject } from 'react';
 import { View } from 'react-native';
-import { WebView, type WebViewMessageEvent, type WebViewProps } from 'react-native-webview';
+import type { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import type { WebViewHttpError } from 'react-native-webview/lib/WebViewTypes';
+import { isAccountBrowserRead } from '@/platform/network/browserFetchIntent';
 import { linuxDoBrowserDocument, nodeSeekBrowserDocument } from '@/sources/browserDocuments';
 import { isBrowserReadPair } from '@/sources/browserReadGateway';
 import { hiddenBrowserStyles } from './accountHostStyles';
@@ -30,6 +32,7 @@ type HiddenBrowserDocumentProps = {
 const HiddenBrowserDocument = memo(function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
   const { site, browserRef, fail } = props;
   const { id, owner, url: requestUrl } = props.request;
+  const accountRead = isAccountBrowserRead(owner);
   const siteName = site === 'nodeseek' ? 'NodeSeek' : 'linux.do';
   const script = site === 'nodeseek' ? nodeSeekBrowserDocument(id, owner) : linuxDoBrowserDocument(id, owner);
   const documentRef = useRef<WebView | null>(null);
@@ -62,7 +65,7 @@ const HiddenBrowserDocument = memo(function HiddenBrowserDocument(props: HiddenB
       ? (event) => {
           const loadedUrl = event?.nativeEvent?.url;
           if (
-            (owner === 'account' || owner === 'account-overview') &&
+            accountRead &&
             loadedUrl &&
             isAllowedUrl(loadedUrl) &&
             new URL(requestUrl).pathname === '/' &&
@@ -74,7 +77,8 @@ const HiddenBrowserDocument = memo(function HiddenBrowserDocument(props: HiddenB
       : undefined;
 
   return (
-    <WebView
+    <AppWebView
+      intent={accountRead ? { purpose: 'read', site } : undefined}
       ref={bindDocument}
       source={{ uri: requestUrl }}
       javaScriptEnabled

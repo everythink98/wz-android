@@ -57,6 +57,7 @@ internal enum class ForumSelectionFailure(val eventCode: String) {
 }
 
 internal sealed interface ForumSelectionUpdate {
+  data object Unchanged : ForumSelectionUpdate
   data object Applied : ForumSelectionUpdate
   data class Invalid(val failure: ForumSelectionFailure) : ForumSelectionUpdate
 }
@@ -188,7 +189,7 @@ internal class ForumSelectionDocument {
   fun replace(nextRevision: String, nextDefinitions: List<ForumSelectionRowDefinition>): ForumSelectionUpdate {
     val current = (state as? DocumentState.Ready)?.document
     if (current != null && current.revision == nextRevision && current.matches(nextDefinitions)) {
-      return ForumSelectionUpdate.Applied
+      return ForumSelectionUpdate.Unchanged
     }
 
     if (nextRevision.isBlank()) return invalidate(ForumSelectionFailure.BlankIdentity)

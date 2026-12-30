@@ -22,11 +22,7 @@ export function queryPlan(source: Source, operation: ForumReadOperation, cacheSc
   return { ...resolveForumReadPlan(source, operation, true, session), cacheScope };
 }
 
-export function aggregateQueryPlan(
-  operation: 'feed' | 'categories',
-  sources: readonly Source[] = sourceValues,
-  cacheScope?: string
-) {
+export function aggregateQueryPlan(operation: 'feed', sources: readonly Source[] = sourceValues, cacheScope?: string) {
   const plan = aggregateForumReadPlan(
     operation,
     sources.map((source) => queryPlan(source, operation))

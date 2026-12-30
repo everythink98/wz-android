@@ -2,6 +2,18 @@
 
 接手时先看 `git status --short` 和对应文件的差异。2026-12-20 的重构包含工作区内的新增文件，已安装的同版本 APK 可能来自不同构建。在安装前校验构建用途、入口、源码和依赖指纹，安装后核对 APK 摘要与设备身份。提交、发布、设备操作和真站写入沿用[本项目权限边界](../AGENTS.md)，历史授权不延续。
 
+## 2026-12-30 行为调整
+
+聚合搜索限定在用户上次提交后始终启用的站点内。linux.do 普通搜索需要 JSON 请求头，慢请求按原来的 15 秒上限直读。站点明确要求验证时仍保留验证交接。妖火主帖的「加载更多」独立于评论翻页，入口与现场对照见 [LIVE-READ-06](../tests/live/agent-live.md#live-read-06-逻辑节点连续性与长图像素稳定)。
+
+合并关注时先匹配备份原有的删除键，再按存活资料归并。重复导入不会根据剩下的同名用户补造删除编号。历史备份已写入的明确删除键无法区分误删和用户主动取消，恢复时不猜测。详见[资料与关注身份](domain-contracts.md#3-核心语义)。
+
+首页恢复由可见入口按站发起。先用已有系统会话试读普通首页，身份通过且请求归属仍匹配才接纳。公开帖子可以先显示。聚合读取按站保留有效首批和在途请求，首次预览保护已出现的帖子，主动刷新从第一屏开始交错。核对顺序、公共分页、同名重新登录、过期回执和切换分栏可从 `feed-controller-session`、`feed-screen`、`readGateway` 和 `unified-login-modal` 的行为用例复验。
+
+手动刷新主题时分别维护眼前的阅读窗口和重进时的首批缓存。跨页时同时核对可见首尾与页边界，慢请求结束后保留已经确认的互动。NodeSeek 签到单独核对本次操作的榜单，取消面板读取不会用历史榜单放行。投票回读按原票和原账号判定，订单与补货提醒按原操作回查。资料库维持 SQLite v4 和 JSON v2。跨版本转移用 JSON，旧端直接打开新版写入的个别 L 站关注记录可能无法分页和导出。产品规则及验收入口见[领域契约](domain-contracts.md)和[现场场景](../tests/live/agent-live.md)。
+
+系统线路的分段事件可用于区分本机排队、系统解析、连接复用与等待响应头。按调用计数，分段事件不另算一次请求。执行至响应头耗时包含多段工作，不能单独归因为 TLS。历史握手或建连失败仍按 `REG-FEED-041` 和 `REG-NAV-010` 留待取证。
+
 ## 先确定要做的事
 
 - [领域契约](domain-contracts.md)记录当前行为。主题阅读由定位决策、列表确认和媒体生命周期各自负责。恢复读取必须检查原请求是否仍有效，写入结果不明时保留待核对状态。原生持久改动遵守 [AGENTS.md](../AGENTS.md) 的生成边界。
@@ -27,14 +39,21 @@
 
 | 入口 | 能证明的范围 |
 | --- | --- |
-| `npm run verify` | 离线门禁。`test:tooling:node` 运行测试工具目录的 Node 测试，`test:scripts` 运行脚本目录的 Node 测试。`test:stress:offline` 单独提供压力采样，与离线门禁有重合。 |
-| `npm run test:native:related -- --plan` | 预览工作区的原生单测组。去掉 `--plan` 才执行。`--base <revision>` 仅比较提交到 HEAD，排除工作区。零项不算通过。 |
+| `npm run verify` | 离线门禁。核验 Jest 和 Vitest 逐例执行结果，空跑、跳过或报告不完整均失败。`test:scripts` 运行 `scripts/` 与 `tests/tooling/` 的 Node 测试，两个目录均须有用例。`test:stress:offline` 另做压力采样。 |
+| `npm run test:native:related -- --plan` | 预览工作区的原生单测组。加 `--all` 选择全部任务，无需 Git。去掉 `--plan` 才执行。`--base <revision>` 仅比较提交到 HEAD，排除工作区，不能和 `--all` 混用。零项不算通过。 |
 | `npm run smoke:android` | 安装、启动并回放所选目录。同一批通过后无需单独再跑 `test:device`。游客、视觉比对和[现场验收](../tests/live/agent-live.md)各自独立。 |
 | `release:android` | 默认包含 verify、应用模块 Release 原生单测、构建签名和 Smoke。清单中 `verificationScope` 的 `full` 仅指默认发布范围，实际分项看 `verification`。现场 `full` 仍按 Agent Live 执行。 |
 
+### 日常开发提速
+
+- 小范围修改可直接执行 `npm run check:fast -- src/features/more/components/DohServiceSheet.tsx`，在路径前加 `--plan` 预览。源文件和界面测试夹具按实际导入关系选测，包含经过专项入口的引用。原生模块还会按能力清单选择调用它的宿主测试。修改共用测试环境或其依赖时扩大检查范围，直接传测试文件时只跑指定文件。没有可靠映射时扩大到完整离线检查。选测不会写入 `verify` 的通过记录，交付前仍执行完整检查与相关原生测试。原生 JVM 测试使用锁定的传输库 AAR。修改传输库或其锁文件时，选测按影响范围标明 `NOT_VERIFIED`，请按[传输库构建说明](../modules/forum-platform/transport/README.md)另行重建和运行 CTest。
+- 工作区已有其他改动时，先运行 `npm run check:fast -- --start`，之后用 `npm run check:fast` 比较本轮起点与当前内容，包括已修改文件的再次编辑和删除。起点保留到重新记录或运行 `npm run check:fast -- --clear`。没有起点时默认比较整个工作区与 HEAD。也可运行 `npm run check:watch`，从启动时开始监听，按 Ctrl+C 停止。
+- `npm run test:native:related -- --forks 3` 可手动设置 forum-platform 的并发上限，范围 1 到 6。默认在非 CI、至少 24 个逻辑处理器、30 GiB 总内存且至少 8 GiB 可用时启用 6 个进程，其他情况沿用 Gradle 原上限。每个测试类仍使用独立进程。
+- 设备上已有匹配的开发客户端时，改 JS 或界面可用 `npm start`。需要独立运行的预览包时用 `npm run build:android:dev`，默认 x86_64，ARM64 加 `-- --abi arm64-v8a`。按架构复用 `.build-cache/android-dev`，每次使用新的构建标识，校验主入口和 DEX 后更新 `dist/android/dev` 下的预览包。命令不安装应用，也不生成验收记录。需要冒烟验收时使用 `npm run build:android:test`。
+
 ### 测试迁移与独立包
 
-精简测试前运行 `npm run test:coverage -- before`，变更后运行 `npm run test:coverage -- after before`。每轮换新名称。命令分别检查 Jest 的 Babel 覆盖和 Vitest 的 V8 覆盖，按源码位置和模块对比语句、行、函数和分支。缺失位置和未观测文件见本机 `coverage/<轮次>/*-comparison.json`。产品源码、采集配置或环境变化后重新建基线。运行中不要改工作区。PR 的 CI 采集单次基线，同源前后对照和故障反例另验。
+大批迁移测试时，可在变更前后分别运行 `npm run test:coverage -- before` 和 `npm run test:coverage -- after before` 辅助排查遗漏。每轮换新名称，采集时保持工作区不变。产品源码、生成物、采集配置和环境须匹配，报告须完整。Jest 的 Babel 与 Vitest 的 V8 插桩不同，分别在 `coverage/<轮次>/*-comparison.json` 列出新增、减少的命中和未观测文件。命中减少会提示 `REVIEW`，按受影响的行为和故障反例核实，允许在测试层之间迁移。日常与 PR 运行 `verify`。
 
 只在可见的主模拟器 `WZ_Pixel_API_35` 上运行 `com.wz.reader.e2e`。用 `npm run test:offline-device -- build` 构建，记录输出的 APK 和当前设备序列号。先用 `npm run test:plan -- test:offline-device --serial <serial> --apk <apk>` 预览，再依次执行以下命令。
 
@@ -43,7 +62,7 @@ npm run test:offline-device -- install <apk> --serial <serial>
 npm run test:offline-device -- check <apk> --serial <serial>
 ```
 
-首次安装须单独获准，再给安装命令加 `--first-install`。已有数据时只覆盖安装。安装器核对成品包名、权限、回调入口、构建和安装身份。独立包没有联网权限。预览和执行均可指定 `--scenario` 单独复跑。默认四项按下表依次执行。
+首次安装须单独获准，再给安装命令加 `--first-install`。已有数据时只覆盖安装。安装器核对成品包名、权限、回调入口、构建和安装身份。独立包没有联网权限。预览和执行均可指定 `--scenario` 单独复跑。额外场景 `--scenario new-topics` 会切到模拟器桌面再返回，使用本地消息检查后台收到的 31 个新帖和补查结果合计显示 55 个，点击一次插入最新的 30 个，清除整批提示。`--scenario ns-floors` 从只含前 10 楼的 NodeSeek 主题首页打开楼层菜单，直达第四页的第 32 楼。`--scenario download` 用模拟下载检查暂停、继续、未知大小和校验时的按钮位置，并切换到深色大字模拟失败，不会真正下载安装。默认四项按下表依次执行。
 
 | 场景 | 检查的结果 |
 | --- | --- |
@@ -51,6 +70,12 @@ npm run test:offline-device -- check <apk> --serial <serial>
 | `private` | linux.do 已有私信丢回执，清掉独立包读取缓存后从主题页取消重发，草稿仍在，发送一次。请求仍在途的竞态另跑 [私信交接测试](../tests/ui/notifications/private-reply-handoff.test.tsx)。 |
 | `gallery` | 深色、应用内 140% 字号的上传确认框可取消、全屏重新打开。 |
 | `upload` | 从正式编辑器打开 API 35 英文系统选图器，只选择临时复制到下载目录的应用图标，核对摘要后清理。跨页取消两次，警告、草稿保留，本机只接收一次图片。 |
+
+单独运行 `--scenario edit-upload`，用本机图片模拟延迟回填。富文本和源码各跑两次。未改动的选区应被图片替换，已修改的文字应保留在图片前，撤销插图后都能恢复回填前的正文。
+
+`--scenario notification-open` 用 Expo 的 JS 监听器接收两次模拟点击。第一次由主题回复框拦截，重开应保留草稿。收起后再次点击，消息页应选中 linux.do 并显示列表，合计一次拦截、一次抵达。系统通知栏需另验。
+
+在独立包首页打开「音轨切换」，用两段本机静音文件依次播放 A、B、A，再暂停。检查总时长分别为 30、45 秒、同一时刻只有一轨计时、切回 A 能续播，暂停后两轨计时都停止。
 
 额外指定 `--scenario frames` 复验同一独立包内的 14 帧能否稳定重复三轮。该结果不能批准视觉基线。发布清单单列现场、独立包和视觉基线结果。独立包不能替代日常版 Smoke 或真站回执。
 

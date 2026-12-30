@@ -1,5 +1,6 @@
 import { projectRegionRows, sameMediaSequence } from './mediaSequence';
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { FlashListRef } from '@shopify/flash-list';
 import {
   isTopicMediaGroup,
   topicListCompiledRow,
@@ -80,7 +81,6 @@ function createViewportItemMetadata(items: readonly TopicListItem[]): ViewportIt
 }
 
 function sameSnapshot(left: ViewportSnapshot, right: ViewportSnapshot) {
-  if (left === right) return true;
   return (
     left.sessionIdentity === right.sessionIdentity &&
     left.scrollingForward === right.scrollingForward &&
@@ -181,9 +181,11 @@ function reconcileSnapshot(
 
 export function useTopicBodyMediaViewport({
   items,
+  list,
   sessionIdentity
 }: {
   items: readonly TopicListItem[];
+  list?: RefObject<Pick<FlashListRef<TopicListItem>, 'recomputeViewableItems'> | null>;
   sessionIdentity: string;
 }) {
   const [snapshot, setSnapshot] = useState<ViewportSnapshot>(() => emptySnapshot(sessionIdentity));
@@ -199,12 +201,14 @@ export function useTopicBodyMediaViewport({
   useLayoutEffect(() => {
     const previous = observation.current;
     if (previous.snapshot !== snapshot || reconciledSnapshot === snapshot) return;
-    observation.current =
-      snapshot.sessionIdentity === reconciledSnapshot.sessionIdentity
-        ? { ...previous, snapshot: reconciledSnapshot }
-        : { snapshot: reconciledSnapshot, firstKey: '', firstIndex: -1 };
+    const sessionChanged = snapshot.sessionIdentity !== reconciledSnapshot.sessionIdentity;
+    observation.current = sessionChanged
+      ? { snapshot: reconciledSnapshot, firstKey: '', firstIndex: -1 }
+      : { ...previous, snapshot: reconciledSnapshot };
     setSnapshot(reconciledSnapshot);
-  }, [reconciledSnapshot, snapshot]);
+    // FlashList only reports changed indices. A stationary list still needs a fresh media window.
+    if (sessionChanged) list?.current?.recomputeViewableItems?.();
+  }, [list, reconciledSnapshot, snapshot]);
 
   const observeViewableItems = useCallback(
     ({ viewableItems }: { viewableItems: readonly ViewableTopicListItem[] }) => {

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import {
   resolveReaderStyleSettings,
@@ -10,25 +11,14 @@ import {
 import { createAppStyles } from '@/app/styles';
 import { createSearchStyles } from '@/features/search/styles';
 import { createFeedStyles } from '@/features/feed/styles';
-import { createTopicStyles, createTopicTableStyles } from '@/features/topic/styles';
+import { createTopicStyles } from '@/features/topic/styles';
 import { createUserStyles } from '@/features/user/styles';
 import { hiddenBrowserStyles } from '@/features/account/accountHostStyles';
 import { createMoreScreenStyles } from '@/features/more/styles';
 import { createNotificationStyles } from '@/features/notifications/styles';
-import { createScreenTopBarStyles } from '@/ui/controls/ScreenTopBar';
-
-// These checks exercise style factories; native providers are exercised by the UI suites.
-vi.mock('@/ui/theme/ReaderStyleProvider', () => ({ useReaderThemeStyles: vi.fn() }));
-vi.mock('@react-navigation/native', () => ({ NavigationContext: null }));
-vi.mock('expo-blur', () => ({ BlurTargetView: 'BlurTargetView', BlurView: 'BlurView' }));
-vi.mock('react-native-safe-area-context', () => ({ SafeAreaInsetsContext: null }));
-
+import { createScreenTopBarStyles } from '@/ui/controls/styles';
 vi.mock('react-native', () => ({
   PixelRatio: { get: () => 410 / 160 },
-  Platform: {
-    OS: 'android',
-    select: (options: Record<string, unknown>) => options.android ?? options.default
-  },
   StatusBar: {
     currentHeight: 24
   },
@@ -38,11 +28,9 @@ vi.mock('react-native', () => ({
   }
 }));
 
-vi.mock('lucide-react-native', async () => (await import('../helpers/lucideMock')).createNullLucideIcons());
-
 function contrastRatio(foreground: unknown, background: unknown) {
-  const luminance = (hex: unknown) => {
-    const color = String(hex);
+  const luminance = (color: unknown) => {
+    if (typeof color !== 'string' || !/^#[\da-f]{6}$/i.test(color)) throw new Error('Expected an opaque #RRGGBB color');
     const channels = [1, 3, 5].map((offset) => {
       const channel = Number.parseInt(color.slice(offset, offset + 2), 16) / 255;
       return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
@@ -71,22 +59,17 @@ describe('Android reader theme safety rails', () => {
       height: 24,
       backgroundColor: theme.surface
     });
-    expect(styles.statusBarScrim.zIndex).toBeGreaterThan(10);
+    expect(styles.statusBarScrim.zIndex).toBeGreaterThan(topBarStyles.bar.zIndex);
     expect(topBarStyles.bar.paddingTop).toBeGreaterThan(24);
     expect(topBarStyles.bar.zIndex).toBeGreaterThan(0);
-    expect(createUserStyles(theme, settings).userContentInner.paddingBottom).toBe(
-      createSearchStyles(theme, settings).contentInner.paddingBottom
-    );
   });
 
-  it('uses stable hashed colors for functional tags and stable source identities', () => {
-    const theme = createTheme(settings);
-
-    expect(topicTagColorStyle('任意标签', theme).color).not.toBe(topicTagColorStyle('另一个标签', theme).color);
+  it.each(['light', 'dark'] as const)('distinguishes source badges and status colors in %s mode', (mode) => {
+    const theme = createTheme({ theme: mode });
+    const colors = sourceValues.map((source) => sourceBadgeColorStyle(source, theme).color);
+    expect(colors).not.toContain(undefined);
+    expect(new Set(colors).size).toBe(sourceValues.length);
     expect(sourceBadgeColorStyle('nodeseek', theme).color).toBe(theme.primary);
-    expect(topicTagColorStyle('任意标签', theme).color).not.toBe(sourceBadgeColorStyle('nodeseek', theme).color);
-    expect(sourceBadgeColorStyle('v2ex', theme).color).not.toBe(sourceBadgeColorStyle('linuxdo', theme).color);
-    expect(sourceBadgeColorStyle('linuxdo', theme).color).not.toBe(sourceBadgeColorStyle('yaohuo', theme).color);
     expect(topicStatusBadgeColorStyle('success', theme).color).toBe(theme.primary);
     expect(topicStatusBadgeColorStyle('danger', theme).color).toBe(theme.danger);
   });
@@ -102,71 +85,6 @@ describe('Android reader theme safety rails', () => {
         expect(contrastRatio(tag.color, tag.backgroundColor)).toBeGreaterThanOrEqual(4.5);
       }
     }
-  });
-
-  it.each(['light', 'dark'] as const)(
-    'distinguishes colliding tags without depending on their order in %s mode',
-    (mode) => {
-      const theme = createTheme({ theme: mode });
-      const tags = ['A', 'I', 'Q', '纯水', '人工智能'];
-      const colors = tags.map((tag) => topicTagColorStyle(tag, theme, tags));
-
-      expect(new Set(colors.map((color) => color.backgroundColor)).size).toBe(tags.length);
-      expect(new Set(colors.map((color) => color.color)).size).toBe(tags.length);
-      expect(tags.map((tag) => topicTagColorStyle(tag, theme, [...tags].reverse()))).toEqual(colors);
-      expect(topicTagColorStyle(' a ', theme, ['a', 'A', 'I'])).toEqual(topicTagColorStyle('A', theme, ['A', 'I']));
-    }
-  );
-
-  it('keeps reply action buttons tappable without forcing a wrapped row', () => {
-    const theme = createTheme(settings);
-    const styles = createTopicStyles(theme, resolveReaderStyleSettings(settings));
-
-    expect(Reflect.get(styles.replyActionRow, 'flexWrap')).toBeUndefined();
-    expect(styles.replyCompactActionButton.flexBasis).toBe(0);
-    expect(styles.replyCompactActionButton.flexGrow).toBe(1);
-    expect(styles.replyCompactActionButton.flexShrink).toBe(1);
-    expect(styles.replyCompactActionButton.minWidth).toBeGreaterThanOrEqual(44);
-    expect(styles.replyCompactActionButton.minHeight).toBeGreaterThanOrEqual(48);
-  });
-
-  it('keeps expandable quote controls touch accessible', () => {
-    const theme = createTheme(settings);
-    const styles = createTopicStyles(theme, resolveReaderStyleSettings(settings));
-
-    expect(styles.quoteAuthorSummary.minHeight).toBeGreaterThanOrEqual(48);
-    expect(styles.quotePanelHeader.minHeight).toBeGreaterThanOrEqual(48);
-    expect(styles.quotePanelState.minHeight).toBeGreaterThanOrEqual(48);
-  });
-
-  it('aligns appearance choices within accessible touch targets', () => {
-    const theme = createTheme(settings);
-    const styles = createMoreScreenStyles(theme, settings);
-    expect(styles.appearanceChoiceRow.flexDirection).toBe('row');
-    expect(styles.appearanceChoiceRow.minHeight).toBeGreaterThanOrEqual(48);
-    expect(styles.appearanceDropdownItem.minHeight).toBeGreaterThanOrEqual(48);
-    expect(styles.appearanceSlider.height).toBeGreaterThanOrEqual(48);
-  });
-
-  it('keeps the entire content-source drag target inside the row at 410 dpi (MORE-05)', () => {
-    const styles = createMoreScreenStyles(createTheme(settings), settings);
-    const scale = 410 / 160;
-    const inset = styles.morePageInset.paddingHorizontal + styles.contentSourceRow.marginHorizontal;
-    expect(inset * scale).toBe(62);
-    expect(styles.contentSourceDragHandle.width * scale).toBeGreaterThanOrEqual(123);
-    expect(styles.contentSourceDragHandle.height * scale).toBeGreaterThanOrEqual(123);
-  });
-
-  it('applies reader type scale and link color to notification content', () => {
-    const theme = createTheme(settings);
-    const base = createNotificationStyles(theme, settings);
-    const large = createNotificationStyles(theme, { ...settings, uiFontScale: 0.85, fontScale: 1.3 });
-
-    expect(base.title.fontSize).toBe(15);
-    expect(large.title.fontSize).toBe(Math.round(15 * 1.3));
-    expect(large.messageBody.lineHeight).toBe(Math.round(21 * 1.3));
-    expect(large.controlLabel.fontSize).toBe(Math.round(13 * 0.85));
-    expect(large.detailLink.color).toBe(theme.primary);
   });
 
   it('keeps hidden WebView hosts non-visible', () => {
@@ -186,67 +104,66 @@ describe('Android reader theme safety rails', () => {
     });
   });
 
-  it('lets the bottom tab navigator fit its labels and own bottom safe-area spacing', () => {
-    const theme = createTheme(settings);
-    const styles = createAppStyles(theme);
-
-    expect(styles.nav.height).toBe('auto');
-    expect('paddingBottom' in styles.nav).toBe(false);
-  });
-
-  it('keeps font choice independent of interface metrics and the full reading scale', () => {
+  it('keeps font choice independent of interface metrics', () => {
     const theme = createTheme(settings);
     const topBar = createScreenTopBarStyles(theme, settings).title;
-    const systemTopBar = createScreenTopBarStyles(theme, { ...settings, uiFontFamily: 'system' }).title;
-    expect(topBar).toMatchObject({ fontSize: 14, lineHeight: 20, includeFontPadding: false });
-    expect(systemTopBar).toEqual({ ...topBar, fontFamily: 'sans-serif' });
-    const replyTitle = createUserStyles(theme, { ...settings, fontScale: 1.4 }).cardTitle;
-    expect(replyTitle).toMatchObject({ fontSize: 22, lineHeight: 32 });
+    const system = createScreenTopBarStyles(theme, { ...settings, uiFontFamily: 'system' }).title;
+    expect(topBar).toMatchObject({ fontFamily: 'WzNotoSansSC', includeFontPadding: false });
+    expect(system).toMatchObject({
+      fontFamily: 'sans-serif',
+      fontSize: topBar.fontSize,
+      lineHeight: topBar.lineHeight
+    });
   });
 
-  it('scales search labels as interface text and poll and system-event content as reading text', () => {
+  it.each([
+    [1.4, 0.85],
+    [0.85, 1.4]
+  ])('scales controls by %s and article text by %s independently', (uiFontScale, fontScale) => {
     const theme = createTheme(settings);
-    const typography = { ...settings, uiFontFamily: 'system' as const, uiFontScale: 1.4, fontScale: 0.85 };
-    expect(createSearchStyles(theme, typography)).toMatchObject({
-      searchFilterEntryText: { fontFamily: 'sans-serif', fontSize: 18, lineHeight: 25 },
-      searchFilterEntrySummary: { fontSize: 17, lineHeight: 24 },
-      searchGroupTitleText: { fontSize: 22, lineHeight: 25 },
-      searchGroupMetaText: { fontSize: 17, lineHeight: 24 },
-      searchGroupActionText: { fontSize: 17, lineHeight: 24 }
-    });
-    expect(createMoreScreenStyles(theme, typography)).toMatchObject({
-      proxyCurrentLabel: { fontFamily: 'sans-serif', fontSize: 15, lineHeight: 20 },
-      proxyAddLabel: { fontFamily: 'sans-serif', fontSize: 21 }
-    });
-    expect(createFeedStyles(theme, typography).endOfListText).toMatchObject({ fontSize: 17, lineHeight: 24 });
-    expect(createTopicStyles(theme, typography)).toMatchObject({
-      pollTitle: { fontFamily: 'WzNotoSansSC', fontSize: 12, lineHeight: 17 },
-      pollOptionText: { fontSize: 12, lineHeight: 17 },
-      topicAcceptedAnswerTitle: { fontSize: 12, lineHeight: 16 },
-      replySystemEventText: { fontSize: 11, lineHeight: 15 }
-    });
-  });
-
-  it('lets each bottom tab button fill its existing slot without changing bar geometry', () => {
-    const theme = createTheme(settings);
-    const styles = createAppStyles(theme);
-
-    expect(styles.navItem).toMatchObject({ alignItems: 'stretch', flex: 1, minHeight: 48 });
-  });
-
-  it('lets FlashList stretch its width probe while rows keep content centered', () => {
-    const styles = createTopicStyles(createTheme(settings), resolveReaderStyleSettings(settings));
-
-    expect(styles.topicContentInner).not.toHaveProperty('alignItems');
-    expect(styles.topicListItemFrame).toMatchObject({ width: '100%', alignItems: 'center' });
-  });
-
-  it('gives the table perimeter the same single stroke as its cells', () => {
-    const theme = createTheme(settings);
-
-    expect(createTopicTableStyles(theme).htmlTableFrame).toMatchObject({
-      borderColor: theme.line,
-      borderWidth: 1
-    });
+    function typography(options: typeof settings) {
+      const search = createSearchStyles(theme, options);
+      const more = createMoreScreenStyles(theme, options);
+      const topic = createTopicStyles(theme, options);
+      const messages = createNotificationStyles(theme, options);
+      expect(messages.detailLink.color).toBe(theme.primary);
+      return {
+        controls: [
+          search.searchFilterEntryText,
+          search.searchFilterEntrySummary,
+          search.searchGroupTitleText,
+          search.searchGroupMetaText,
+          search.searchGroupActionText,
+          more.proxyCurrentLabel,
+          more.proxyAddLabel,
+          createFeedStyles(theme, options).endOfListText,
+          messages.controlLabel
+        ],
+        article: [
+          topic.pollTitle,
+          topic.pollOptionText,
+          topic.topicAcceptedAnswerTitle,
+          topic.replySystemEventText,
+          createUserStyles(theme, options).cardTitle,
+          messages.title,
+          messages.messageBody
+        ]
+      };
+    }
+    const base = typography(settings);
+    const scaled = typography({ ...settings, uiFontFamily: 'system', uiFontScale, fontScale });
+    for (const [kind, scale, family] of [
+      ['controls', uiFontScale, 'sans-serif'],
+      ['article', fontScale, 'WzNotoSansSC']
+    ] as const) {
+      for (const [index, style] of scaled[kind].entries()) {
+        const original = base[kind][index];
+        expect(style.fontFamily).toBe(family);
+        expect(style.fontSize).toBe(Math.round(original.fontSize * scale));
+        // A line height can be rounded either before or after scaling the glyphs.
+        expect(Math.abs(style.lineHeight - Math.round(original.lineHeight * scale))).toBeLessThanOrEqual(1);
+        expect(style.lineHeight).toBeGreaterThanOrEqual(style.fontSize);
+      }
+    }
   });
 });

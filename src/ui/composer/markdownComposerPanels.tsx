@@ -315,9 +315,7 @@ export function TableContextMenu({ editor }: { editor: TiptapEditor }) {
         disabled={!tableState?.actions[command]}
         label={label}
         onSelect={() => editor.chain().focus()[command]().run()}
-      >
-        {label}
-      </EditorDropdownItem>
+      />
     );
   }
   const getTableReference = useCallback(() => {

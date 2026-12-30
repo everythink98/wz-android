@@ -17,10 +17,11 @@ export type { CurrentNetworkProxyStatus, NetworkReads } from './networkProxySess
 
 export function useNetworkProxyRuntime({
   notify,
-  baseFetcher = fetch,
+  baseFetcher,
   decorateTransport
 }: {
   notify: (message: string) => void;
+  /** An isolated transport handles uploads too. Never escape it through a native XHR. */
   baseFetcher?: Fetcher;
   decorateTransport?: (transport: Fetcher) => Fetcher;
 }) {
@@ -32,10 +33,8 @@ export function useNetworkProxyRuntime({
   }, [notify]);
   useLayoutEffect(() => session.start(), [session]);
 
-  const defaultTransport = useMemo(
-    () => (baseFetcher === fetch && decorateTransport ? decorateTransport(baseFetcher) : baseFetcher),
-    [baseFetcher, decorateTransport]
-  );
+  const transport = baseFetcher ?? fetch;
+  const defaultTransport = useMemo(() => decorateTransport?.(transport) ?? transport, [transport, decorateTransport]);
 
   const networkProxyFetcher: Fetcher = useCallback(
     async (input, init) => {
@@ -44,7 +43,7 @@ export function useNetworkProxyRuntime({
       assertActive();
       const requestInit = Platform.OS === 'android' ? withNativeDiagnosticRequest(init) : init;
       const withReadIntent = withNativeForumReadIntent(input, requestInit);
-      const uploadSpec = baseFetcher === fetch ? uploadTransportFromInit(withReadIntent) : undefined;
+      const uploadSpec = baseFetcher ? undefined : uploadTransportFromInit(withReadIntent);
       if (uploadSpec) {
         const prepared = prepareDeferredRequestToSend(withReadIntent);
         const uploadTransport: Fetcher = (url, transportInit) =>

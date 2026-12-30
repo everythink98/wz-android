@@ -7,6 +7,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Delayed
+import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
@@ -15,7 +16,61 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
+internal fun DiagnosticJournal.safeNetworkFields(fields: Map<String, Any>) =
+  buildMap<String, Any> { forEachSafeNetworkField(fields) { key, value -> put(key, value) } }
+
 class DiagnosticLogStoreTest {
+  @Test fun rejectsReadAndBridgeFailuresOnTheWorkerAndContinuesServingSnapshots() {
+    val tasks = ArrayDeque<Runnable>()
+    val failures = mutableListOf<String>()
+    val completed = mutableListOf<Map<String, Any>>()
+    var reads = 0
+    val snapshots = DiagnosticSnapshots(Executor { tasks.addLast(it) }, { 0L }) { network, _ ->
+      if (reads++ == 0) error("read failed")
+      mapOf("network" to network)
+    }
+    snapshots.submit(null, { failures.add(it) }) { completed.add(it) }
+    snapshots.submit(100.0, { failures.add(it) }) { error("bridge conversion failed") }
+    snapshots.submit(null, { failures.add(it) }) { completed.add(it) }
+    assertTrue(failures.isEmpty())
+    while (tasks.isNotEmpty()) tasks.removeFirst().run()
+    assertEquals(listOf("diagnostic_read_failed", "diagnostic_read_failed"), failures)
+    assertEquals(listOf(mapOf("network" to false)), completed)
+    val stopped = DiagnosticSnapshots(Executor { throw RejectedExecutionException() }, { 0L }) { _, _ -> error("unexpected read") }
+    stopped.submit(50.0, { failures.add(it) }) { fail("unexpected delivery") }
+    assertEquals(3, failures.size)
+    assertEquals("diagnostic_read_failed", failures.last())
+  }
+
+  @Test fun boundsQueuedNetworkReadsAndSkipsExpiredDeliveryWithoutDroppingExports() {
+    val tasks = ArrayDeque<Runnable>()
+    val outcomes = mutableListOf<String>()
+    val reads = mutableListOf<Boolean>()
+    var now = 0L
+    val snapshots = DiagnosticSnapshots(Executor { tasks.addLast(it) }, { now }) { network, _ ->
+      reads.add(network)
+      now += 5
+      emptyMap()
+    }
+    fun request(timeoutMs: Double?, label: String) =
+      snapshots.submit(timeoutMs, { outcomes.add(it) }) { outcomes.add(label) }
+    repeat(10) { request(10.0, "superseded") }
+    request(null, "export")
+    now = 7
+    request(10.0, "latest")
+    assertEquals(2, tasks.size)
+    assertEquals(List(10) { "diagnostic_read_superseded" }, outcomes)
+    while (tasks.isNotEmpty()) tasks.removeFirst().run()
+    assertEquals(listOf("latest", "export"), outcomes.takeLast(2))
+    request(2.0, "expired in queue")
+    now += 2
+    tasks.removeFirst().run()
+    request(5.0, "expired during read")
+    tasks.removeFirst().run()
+    assertEquals(List(2) { "diagnostic_read_timeout" }, outcomes.takeLast(2))
+    assertEquals(listOf(true, false, true), reads)
+  }
+
   @Test
   fun nativeFatalSummarySurvivesWhenPreviousDiagnosticContextFillsTheByteBudget() {
     val latest = """{"operation":"native-crash"}""" + "\n"
@@ -86,14 +141,11 @@ class DiagnosticLogStoreTest {
       "cookie" to "PRIVATE_COOKIE", "cookieHash" to "PRIVATE_HASH", "userAgent" to "PRIVATE_UA",
       "cfClearanceHash" to "1234abcd", "cfClearanceValues" to listOf("PRIVATE_CLEARANCE")
     ))
-    assertEquals(17, fields.size)
-    expected.forEach { (key, value) -> assertEquals(key, value, fields[key]) }
+    assertEquals(expected, fields)
     for (result in listOf("unsupported", "failed")) {
       assertEquals(result, DiagnosticJournal.safeNetworkFields(mapOf("cfClearanceInfoResult" to result))["cfClearanceInfoResult"])
     }
     assertTrue(DiagnosticJournal.safeNetworkFields(mapOf("cfClearanceInfoResult" to "PRIVATE_RESULT")).isEmpty())
-    assertFalse(fields.containsKey("cfClearanceHash"))
-    assertFalse(fields.toString().contains("PRIVATE"))
     for (key in listOf("cfClearanceCount", "storedCfClearanceCount", "cfClearanceDistinctCount", "storedCfClearanceDistinctCount",
       "cfClearancePartitionedCount", "cfClearanceUnpartitionedCount")) {
       for (value in listOf(-1, Double.NaN, 1_000_000_001L, "PRIVATE_COUNT")) {
@@ -214,27 +266,27 @@ class DiagnosticLogStoreTest {
     assertTrue(failed.writeFailureCount >= 1L)
     assertEquals("", failed.read())
   }
-  @Test fun retainsQueuedDataAndSchedulingObligationAfterSchedulerRejection() {
+  @Test fun schedulesBothEventsAfterTheFirstFlushWasRejected() {
     val directory = temporary.newFolder()
     val stores = RecordingDiagnosticStores(directory)
     val scheduler = CapturingJournalScheduler()
-    val queue = PendingDiagnosticBatch(scheduler, Any(), { directory.isDirectory }, stores::drain)
+    val queue = PendingDiagnosticBatch(scheduler, { directory.isDirectory }, stores::drain)
     try {
       scheduler.rejectNext = true
       queue.enqueue("js", "before-rejection")
       queue.enqueue("native", "coalesced-after-rejection")
-      assertEquals(1, scheduler.attempts)
-      assertEquals(1L, queue.droppedCount)
+      assertEquals(2, scheduler.attempts)
+      assertEquals(0L, queue.droppedCount)
       assertEquals("", stores.js.read())
-      queue.flush()
+      scheduler.runScheduled(0)
       assertEquals(listOf("js" to "before-rejection", "native" to "coalesced-after-rejection"), stores.batches.single())
       assertEquals("before-rejection\n", stores.js.read())
       assertEquals("coalesced-after-rejection\n", stores.native.read())
       queue.enqueue("js", "rearmed")
-      assertEquals(2, scheduler.attempts)
-      scheduler.runScheduled(0)
+      assertEquals(3, scheduler.attempts)
+      scheduler.runScheduled(1)
       assertEquals("before-rejection\nrearmed\n", stores.js.read())
-      assertEquals(1L, queue.droppedCount)
+      assertEquals(0L, queue.droppedCount)
     } finally { scheduler.shutdownNow() }
   }
 
@@ -242,7 +294,7 @@ class DiagnosticLogStoreTest {
     val directory = temporary.newFolder()
     val stores = RecordingDiagnosticStores(directory)
     val scheduler = CapturingJournalScheduler()
-    val queue = PendingDiagnosticBatch(scheduler, Any(), { directory.isDirectory }, stores::drain)
+    val queue = PendingDiagnosticBatch(scheduler, { directory.isDirectory }, stores::drain)
     try {
       queue.enqueue("js", "first")
       queue.flush()
@@ -267,7 +319,7 @@ class DiagnosticLogStoreTest {
     var producer: Thread? = null
     var firstDrain = true
     lateinit var queue: PendingDiagnosticBatch
-    queue = PendingDiagnosticBatch(scheduler, Any(), { directory.isDirectory }, { batch ->
+    queue = PendingDiagnosticBatch(scheduler, { directory.isDirectory }, { batch ->
       if (firstDrain) {
         firstDrain = false
         queue.enqueue("native", "from-callback")

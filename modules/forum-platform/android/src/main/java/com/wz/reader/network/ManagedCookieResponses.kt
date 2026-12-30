@@ -56,13 +56,10 @@ internal class CookieResponseScope(val epoch: Long) {
   val url: String? get() = access.url
   val managedRead: Boolean get() = access is Access.Managed
 
+  fun readOnlyMedia(request: Request): Boolean = !managedRead && request.tag(ForumMediaRequestTag::class.java) != null
+
   fun observe(url: String, source: String?) {
     access = if (source != "linuxdo" || access is Access.Downgraded) Access.Downgraded(url) else Access.Managed(url)
-  }
-
-  fun revokeManagedRead() {
-    val current = access
-    if (current is Access.Managed) access = Access.Unmanaged(current.url)
   }
 }
 
@@ -152,60 +149,17 @@ internal class ManagedCookieResponses(
   }
 
   fun isMediaRechecking(): Boolean = mediaRecheck.get() != null
-  private var writeSequence = 0L
-  private sealed interface Handoff {
-    data object Open : Handoff
-    class OpenWithBaseline(val values: List<String>) : Handoff
-    data object Blocked : Handoff
-    class BlockedWithBaseline(val values: List<String>) : Handoff
+  @Volatile private var writeSequence = 0L // Media can report the latest sequence without taking the writer lock.
+  private data class Handoff(val blocked: Boolean, val surfaceClearance: List<String>? = null)
+  private class Persistence(val pending: PendingCookieWrite?, val dirty: Map<String, Any>?) {
+    companion object { val Clean = Persistence(null, null) }
   }
-  private sealed interface Persistence {
-    data object Clean : Persistence
-    class Dirty(val fields: Map<String, Any>) : Persistence
-    class Awaiting(val write: PendingCookieWrite) : Persistence
-    class AwaitingDirty(val write: PendingCookieWrite, val fields: Map<String, Any>) : Persistence
-  }
-  private var handoff: Handoff = Handoff.Open
-  private var persistence: Persistence = Persistence.Clean
+  private var handoff = Handoff(blocked = false)
+  private var persistence = Persistence.Clean
   private val local = ThreadLocal<CookieResponseScope?>()
 
-  private val blocked: Boolean
-    get() = handoff is Handoff.Blocked || handoff is Handoff.BlockedWithBaseline
-  private val surfaceClearance: List<String>?
-    get() = when (val current = handoff) {
-      is Handoff.OpenWithBaseline -> current.values
-      is Handoff.BlockedWithBaseline -> current.values
-      Handoff.Open, Handoff.Blocked -> null
-    }
-  private val pending: PendingCookieWrite?
-    get() = when (val current = persistence) {
-      is Persistence.Awaiting -> current.write
-      is Persistence.AwaitingDirty -> current.write
-      Persistence.Clean, is Persistence.Dirty -> null
-    }
-  private val dirty: Map<String, Any>?
-    get() = when (val current = persistence) {
-      is Persistence.Dirty -> current.fields
-      is Persistence.AwaitingDirty -> current.fields
-      Persistence.Clean, is Persistence.Awaiting -> null
-    }
-
-  private fun updateHandoff(nextBlocked: Boolean, baseline: List<String>?) {
-    handoff = when {
-      nextBlocked && baseline != null -> Handoff.BlockedWithBaseline(baseline)
-      nextBlocked -> Handoff.Blocked
-      baseline != null -> Handoff.OpenWithBaseline(baseline)
-      else -> Handoff.Open
-    }
-  }
-
-  private fun updatePersistence(nextPending: PendingCookieWrite?, nextDirty: Map<String, Any>?) {
-    persistence = when {
-      nextPending != null && nextDirty != null -> Persistence.AwaitingDirty(nextPending, nextDirty)
-      nextPending != null -> Persistence.Awaiting(nextPending)
-      nextDirty != null -> Persistence.Dirty(nextDirty)
-      else -> Persistence.Clean
-    }
+  private fun updatePersistence(pending: PendingCookieWrite?, dirty: Map<String, Any>?) {
+    persistence = if (pending == null && dirty == null) Persistence.Clean else Persistence(pending, dirty)
   }
 
   private fun emit(fields: Map<String, Any>) = emitEvent { putAll(fields) }
@@ -227,25 +181,27 @@ internal class ManagedCookieResponses(
     }
   }
 
-  fun observed(url: String, source: String?, @Suppress("UNUSED_PARAMETER") header: String?) {
+  internal fun connectionEpoch(): Long = local.get()?.epoch ?: epoch
+
+  fun observed(url: String, source: String?) {
     local.get()?.observe(url, source)
   }
 
-  fun sending(request: Request, call: Call?, transport: String = "okhttp") {
+  fun sending(request: Request, call: Call?) {
     val scope = local.get() ?: return
     if (request.url.host != "linux.do" && !request.url.host.endsWith(".linux.do")) return
     val cookieHeader = request.header("Cookie")
     val clearance = cfClearanceValues(cookieHeader)
     val login = loginCookieValues(cookieHeader)
-    val stored = runCatching { reader(request.url.toString()) }
+    val stored = if (scope.readOnlyMedia(request)) null else runCatching { reader(request.url.toString()) }
     emitEvent {
       putRequestFields(request, call, this)
-      put("operation", "cookie-request"); put("cookieTransport", transport)
+      put("operation", "cookie-request"); put("cookieTransport", request.cookieTransport())
       put("requestCookieEpoch", scope.epoch); put("cookieEpoch", epoch)
       put("hasCfClearance", clearance.any { it.isNotEmpty() })
       put("cfClearanceCount", clearance.size); put("cfClearanceDistinctCount", clearance.distinct().size)
       put("loginCookieCount", login.size); put("hasLoginCookie", login.any { it.isNotEmpty() })
-      if (stored.isSuccess) {
+      if (stored?.isSuccess == true) {
         val storedHeader = stored.getOrNull()
         val storedClearance = cfClearanceValues(storedHeader)
         val storedLogin = loginCookieValues(storedHeader)
@@ -270,23 +226,10 @@ internal class ManagedCookieResponses(
   private fun requestFields(request: Request, call: Call?): Map<String, Any> =
     LinkedHashMap<String, Any>(10).also { putRequestFields(request, call, it) }
 
-  fun fallbackRequest(request: Request): Request = synchronized(lock) {
-    val scope = local.get() ?: return request
-    if (!scope.managedRead) return request
-    val next = request.newBuilder().removeHeader("Cookie")
-    if (blocked || scope.epoch != epoch || scope.url != request.url.toString()) {
-      scope.revokeManagedRead()
-    } else {
-      val header = reader(request.url.toString())
-      if (!header.isNullOrEmpty()) next.header("Cookie", header)
-    }
-    next.build()
-  }
-
   private fun settlePending(waitMs: Long): Boolean {
-    val write = pending ?: return true
+    val write = persistence.pending ?: return true
     if (!write.batch.await(waitMs)) return false
-    persistence = Persistence.Dirty(write.fields)
+    updatePersistence(null, write.fields)
     write.items.forEachIndexed { index, item ->
       emit(write.fields + item + mapOf("operation" to "cookie-response", "cookieResult" to "settled",
         "cookieAccepted" to write.batch.result(index),
@@ -301,11 +244,11 @@ internal class ManagedCookieResponses(
   }
 
   private fun flushDirty(): Boolean {
-    val fields = dirty ?: return true
+    val fields = persistence.dirty ?: return true
     val start = System.nanoTime()
     try {
       flusher()
-      updatePersistence(pending, null)
+      updatePersistence(persistence.pending, null)
       emit(fields + mapOf("operation" to "cookie-persist", "cookieResult" to "persisted",
         "elapsedMs" to TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)))
       return true
@@ -318,10 +261,10 @@ internal class ManagedCookieResponses(
 
   fun setBarrier(value: Boolean, reason: String = "identity-change", diagnostics: Map<String, Any> = emptyMap()) = synchronized(lock) {
     require(reason in BARRIER_REASONS)
-    if (reason != "startup" || blocked != value) epoch++
-    updateHandoff(true, surfaceClearance)
+    if (reason != "startup" || handoff.blocked != value) epoch++
+    handoff = handoff.copy(blocked = true)
     val clearance = if (reason == "startup") null else runCatching { cfClearanceValues(reader("https://linux.do/")) }
-    if (reason == "surface-open") updateHandoff(blocked, clearance?.getOrNull())
+    if (reason == "surface-open") handoff = handoff.copy(surfaceClearance = clearance?.getOrNull())
     val fields = buildMap<String, Any> {
       for ((key, entryValue) in diagnostics) if (key in BARRIER_DIAGNOSTIC_KEYS) put(key, entryValue)
       put("operation", "cookie-barrier")
@@ -338,13 +281,13 @@ internal class ManagedCookieResponses(
       if (clearance?.isSuccess == true) {
         val values = clearance.getOrThrow()
         put("hasCfClearance", values.any { it.isNotEmpty() })
-        if (reason == "surface-close" && surfaceClearance != null) {
-          put("didCfClearanceChange", surfaceClearance != values)
+        if (reason == "surface-close" && handoff.surfaceClearance != null) {
+          put("didCfClearanceChange", handoff.surfaceClearance != values)
         }
       }
     }
     if (reason == "surface-close" || reason == "identity-change" || reason == "explicit-clear") {
-      updateHandoff(blocked, null)
+      handoff = handoff.copy(surfaceClearance = null)
     }
     emit(fields + mapOf("phase" to "intent", "cookieBarrierBlocked" to true))
     if (!settlePending(timeoutMs)) {
@@ -352,9 +295,9 @@ internal class ManagedCookieResponses(
       throw IOException("Cookie response barrier unavailable")
     }
     // WebView owns its internal responses; its handoff still needs an explicit durable flush.
-    if (reason == "surface-close") updatePersistence(pending, fields)
+    if (reason == "surface-close") updatePersistence(persistence.pending, fields)
     if (!flushDirty()) throw IOException("Cookie persistence unavailable")
-    updateHandoff(value, surfaceClearance)
+    handoff = handoff.copy(blocked = value)
     emit(fields + mapOf("cookieBarrierBlocked" to value))
   }
 
@@ -377,19 +320,26 @@ internal class ManagedCookieResponses(
     val url = response.request.url.toString()
     val host = response.request.url.host
     if (!scope.managedRead && host != "linux.do" && !host.endsWith(".linux.do")) return
+    fun fields() = requestFields(response.request, call) + mapOf("cookieCount" to values.size,
+      "status" to response.code, "requestCookieEpoch" to scope.epoch, "cookieEpoch" to epoch)
+    val items = values.mapIndexed { index, value -> cookieResponseItem(response.request, value, index) }
+    fun record(reason: String, outcome: String = "noop", observed: List<Map<String, Any>> = items) {
+      val event = fields() + mapOf("operation" to "cookie-response", "cookieResult" to reason,
+        "cookieWriteSequence" to writeSequence, "outcome" to outcome)
+      (observed.ifEmpty { listOf(emptyMap()) }).forEach { item -> emit(event + item) }
+    }
+    val denied = when {
+      scope.downgraded -> "redirect_denied"
+      !scope.managedRead || scope.url != url -> "source_denied"
+      else -> null
+    }
+    if (denied != null && scope.readOnlyMedia(response.request)) {
+      record(denied)
+      return
+    }
     synchronized(lock) {
-      val fields = requestFields(response.request, call) + mapOf("cookieCount" to values.size,
-        "status" to response.code, "requestCookieEpoch" to scope.epoch, "cookieEpoch" to epoch)
-      val items = values.mapIndexed { index, value -> cookieResponseItem(response.request, value, index) }
-      fun record(reason: String, outcome: String = "noop", observed: List<Map<String, Any>> = items) {
-        (observed.ifEmpty { listOf(emptyMap()) }).forEach { item ->
-          emit(fields + item + mapOf("operation" to "cookie-response", "cookieResult" to reason,
-            "cookieWriteSequence" to writeSequence, "outcome" to outcome))
-        }
-      }
-      if (scope.downgraded) { record("redirect_denied"); return }
-      if (!scope.managedRead || scope.url != url) { record("source_denied"); return }
-      if (blocked) { record("barrier_blocked"); return }
+      if (denied != null) { record(denied); return }
+      if (handoff.blocked) { record("barrier_blocked"); return }
       if (scope.epoch != epoch) { record("epoch_changed"); return }
       if (!settlePending(timeoutMs)) { record("pending_write", "failure"); return }
       if (values.isEmpty()) { flushDirty(); record("absent"); return }
@@ -407,18 +357,18 @@ internal class ManagedCookieResponses(
       try {
         val batch = writer(url, acceptedIndices.map(values::get))
         writeSequence++
-        val writeFields = fields + mapOf("cookieWriteSequence" to writeSequence)
+        val writeFields = fields() + mapOf("cookieWriteSequence" to writeSequence)
         val checkingDeletion = before.getOrNull()?.isNotEmpty() == true &&
           acceptedItems.any { it["cookieKind"] == "login" && it["cookieAction"] == "delete" }
         updatePersistence(PendingCookieWrite(batch, writeFields, acceptedItems, System.nanoTime(),
-          url.takeIf { checkingDeletion }), dirty)
+          url.takeIf { checkingDeletion }), persistence.dirty)
         if (!settlePending(timeoutMs)) {
           batch.abandoned.set(true)
           batch.whenSettled {
             // Never acquire this lock from a platform callback: the caller may be waiting for it.
             background {
               synchronized(lock) {
-                if (pending?.batch === batch && settlePending(0)) flushDirty()
+                if (persistence.pending?.batch === batch && settlePending(0)) flushDirty()
               }
             }
           }

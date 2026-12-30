@@ -13,7 +13,7 @@ export class ComposerNotReadyError extends Error {
   }
 }
 
-export type SnapshotPurpose = { submit: string } | { close: AbortSignal } | 'draft';
+export type SnapshotPurpose = { submit: string } | { close: AbortSignal };
 type SnapshotResponse = Extract<ComposerEditorMessage, { type: 'SNAPSHOT' | 'SNAPSHOT_METADATA' }>;
 type SnapshotFailure = 'timeout' | 'canceled' | 'renderer_gone' | 'superseded' | 'stale' | 'invalid_response';
 type SnapshotRequest = {
@@ -29,9 +29,7 @@ type DocumentInit = { intentKey: string; replacement?: Replacement; payload: Com
 type Reload = { kind: 'reload'; intentKey: string; draft: Draft };
 type EditorProperties = Pick<ComposerInitPayload, 'nodeSeekMemberId' | 'yaohuoFace' | 'theme' | 'discourseEmoji'>;
 type InstalledDocument = Omit<DocumentInit, 'payload'> & {
-  intentKind: ComposerInitPayload['intentKind'];
   properties: EditorProperties;
-  lastSent: string;
   confirmed: Draft;
   confirmedRequestId?: string;
   revision: number;
@@ -61,9 +59,7 @@ function editorProperties({
 function install({ payload, ...identity }: DocumentInit): InstalledDocument {
   return {
     ...identity,
-    intentKind: payload.intentKind,
     properties: editorProperties(payload),
-    lastSent: payload.markdown,
     confirmed: { markdown: payload.markdown, pendingNodeSeekPolls: payload.pendingNodeSeekPolls },
     revision: 0
   };
@@ -204,7 +200,7 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
         isReady: ready(),
         revision: installed?.revision ?? 0
       });
-      const signal = typeof purpose === 'object' && 'close' in purpose ? purpose.close : undefined;
+      const signal = purpose && 'close' in purpose ? purpose.close : undefined;
       // During INIT the editor can already accept input before READY reaches the host.
       if (
         !installed ||
@@ -214,7 +210,7 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         return Promise.reject(new ComposerNotReadyError());
       }
-      const submission = typeof purpose === 'object' && 'submit' in purpose ? purpose.submit : undefined;
+      const submission = purpose && 'submit' in purpose ? purpose.submit : undefined;
       const requestId = submission ?? nextComposerRequestId('native');
       // A metadata response must refer to this request's original text, even if another response arrived first.
       const base =
@@ -264,7 +260,7 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
       const request = requests.get(requestId);
       if (!request) return false;
       request.reject('invalid_response', message);
-      return !(typeof request.purpose === 'object' && 'close' in request.purpose);
+      return !(request.purpose && 'close' in request.purpose);
     },
     receiveSnapshot(response: SnapshotResponse, publish: (body: ComposerSnapshot) => void) {
       if (!installed) return;
@@ -284,9 +280,9 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
       }
       installed.confirmedRequestId = requestId;
       installed.confirmed = { markdown: body.markdown, pendingNodeSeekPolls: body.pendingNodeSeekPolls };
-      installed.lastSent = body.markdown;
       installed.revision = body.revision;
-      if (request?.purpose !== 'draft') publish(body);
+      // Publish in document revision order before waking any caller waiting to save or submit.
+      publish(body);
       request?.resolve(body);
       return body;
     },
@@ -294,15 +290,12 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
       if (recovery?.intentKey !== intentKey) return payload;
       return { ...payload, ...(recovery.content === payload.markdown ? recovery.confirmed : {}), mode: preferredMode };
     },
-    externalContent(content: string): { kind: 'replace' } | { kind: 'insert'; markdown: string } | undefined {
-      if (!installed || installed.content === content) return;
-      installed.content = content;
-      const confirmed = installed.confirmed.markdown;
-      if (content === confirmed || content === installed.lastSent) return;
-      if (!content || installed.intentKind === 'create-topic' || installed.intentKind === 'edit-topic')
-        return { kind: 'replace' };
-      installed.lastSent = content;
-      return { kind: 'insert', markdown: content.startsWith(confirmed) ? content.slice(confirmed.length) : content };
+    syncContent({ markdown, intentKind }: ComposerInitPayload) {
+      if (!installed || installed.content === markdown) return;
+      installed.content = markdown;
+      if (markdown === installed.confirmed.markdown) return;
+      // Reply props can echo an older snapshot. Only a reset or a topic draft replaces the live document.
+      if (!markdown || intentKind === 'create-topic' || intentKind === 'edit-topic') return 'replace' as const;
     },
     syncProps(intentKey: string, next: ComposerInitPayload, send: (message: ComposerHostMessage) => void) {
       if (phase !== 'ready' || !installed || !belongsTo(intentKey)) return;

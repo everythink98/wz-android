@@ -3,20 +3,21 @@
 from collections import defaultdict
 from importlib.util import find_spec
 from pathlib import Path
+import json
 import sqlite3
 import struct
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "performance"))
 import android_fluidity
 from android_fluidity import analyze_scroll, deadline_windows, gesture_events, phase_boundaries, return_round, target_cadence
-from android_baseline_frames import hardware_vsync, search_summary
+from android_baseline_frames import hardware_vsync, heavy_topic_returns, search_summary
 from android_return_pixels import first_feed_frame, frame_times_ns
-from android_scroll_pixels import classify, counts, present_gaps, vertical_offset
+from android_scroll_pixels import analyze as analyze_pixels, classify, counts, present_gaps, vertical_offset
 import verify_android_baseline_profile as verify_profile
 
 
@@ -325,6 +326,78 @@ class FluidityTests(unittest.TestCase):
         self.assertFalse(target_cadence(steady + [(6*fps90 + fps60, 15_666_667)], fps90)["fixedPeriodVerified"])
         self.assertFalse(target_cadence([(i*fps60, 15_666_667) for i in range(9)], fps90)["fixedPeriodVerified"])
 
+    def return_measurement(self, *, display=99, unfinished=None, errors=(), heavy=False):
+        period = 1e9 / 90
+        frames = [dict(frame(1, 10_000_000, 10_000_000, 25_000_000), round=1)]
+        if unfinished is not None:
+            frames.append(dict(frame(2, unfinished, unfinished, 0), round=1, app_duration=-1))
+        # App content can settle after four frames while display targets continue.
+        targets = [dict(n=1, kind=kind, ts=1_000_000_000 + round(i * period), dur=11_100_000)
+                   for kind, count in (("display", display), ("app", 4)) for i in range(count)]
+
+        def query(_processor, _trace, sql):
+            if "FROM metadata" in sql:
+                return [{"int_value": "6"}]
+            if "FROM stats" in sql:
+                return errors
+            return targets if "expected_frame_timeline_slice" in sql and "actual_frame_timeline_slice" not in sql else frames
+
+        actions = [dict(commandMarkerNs=0, pid=1)]
+        with patch("android_fluidity.query", query), patch("android_baseline_frames.query", query):
+            if heavy:
+                return heavy_topic_returns(None, [None], actions, 90)
+            return android_fluidity.analyze_returns({"records": actions}, period, None, None)["batches"][0]
+
+    def test_missing_display_targets_disqualify_nominal_rate_but_sparse_app_can_settle(self):
+        self.assertEqual(self.return_measurement()["fixedHzVerifiedRounds"], 1)
+        short = self.return_measurement(display=4)
+        self.assertEqual((short["fixedHzVerifiedRounds"], short["expectedAdjacentAllAppMissPairs"]), (0, None))
+
+    def test_only_known_first_presentations_contribute_to_return_percentiles(self):
+        for heavy in (False, True):
+            with self.subTest(heavy=heavy):
+                early = self.return_measurement(unfinished=0, heavy=heavy)
+                late = self.return_measurement(unfinished=60_000_000, heavy=heavy)
+                self.assertEqual((early["firstP50Ms"], early["firstP95Ms"]), (None, None))
+                self.assertEqual((early["firstSampleCount"], early["censoredFirstUpperBoundsMs"]), (0, [25]))
+                self.assertEqual((late["firstP50Ms"], late["firstP95Ms"], late["firstSampleCount"]), (25, 25, 1))
+
+    def test_loss_disqualifies_trace_timing_but_keeps_independent_pixel_observations(self):
+        ms = 1_000_000
+        times = [i * 10 * ms for i in range(14)]
+        events = dict(down=[0], up=[45 * ms], scroll=[21 * ms, 35 * ms, 110 * ms], cancel=[], coverage=(0, times[-1]))
+        info = dict(hz=100, pid=1, apkSha256="test", clips=[dict(video="clip", trace="trace",
+                    actions=[dict(direction="down", commandMarkerNs=0)])])
+        for name, severity, valid in (("traced_buf_trace_writer_packet_loss", "data_loss", False),
+                                      ("frame_timeline_event_parser", "error", False),
+                                      ("power_rail_empty_packet", "error", True)):
+            errors = [dict(name=name, severity=severity, value=1)]
+
+            def query(_processor, _trace, sql):
+                if "FROM metadata" in sql:
+                    return [dict(int_value="6")]
+                if "FROM stats" in sql:
+                    return errors
+                return [dict(ts=t, dur=10 * ms) for t in times]
+
+            with (self.subTest(name=name), TemporaryDirectory() as root,
+                  patch.dict(sys.modules, {"cv2": Mock(), "numpy": Mock()}),
+                  patch("android_fluidity.query", query), patch("android_scroll_pixels.query", query),
+                  patch("android_scroll_pixels.gesture_events", return_value=events),
+                  patch("android_scroll_pixels.app_presentations", return_value=([times[1], times[9]], [])),
+                  patch("android_scroll_pixels.frame_times_ns", return_value=times),
+                  patch("android_scroll_pixels.clip_offsets", return_value=[-3] * 13)):
+                manifest = Path(root) / "manifest.json"
+                manifest.write_text(json.dumps(info), encoding="utf-8")
+                (Path(root) / "clip").touch()
+                scroll = analyze_pixels(manifest, None, None, None)
+                self.assertEqual(scroll["total"]["noObserved"], 1)
+                self.assertEqual(scroll["displayPacing"]["observed"], int(valid))
+                self.assertEqual(scroll["displayPacing"]["unknown"], int(not valid))
+                returned = self.return_measurement(errors=errors)
+                self.assertEqual(returned["fixedHzVerifiedRounds"], int(valid))
+                self.assertEqual(returned["firstP50Ms"], 25 if valid else None)
+
     def test_open_late_frame_does_not_erase_the_first_presentation(self):
         samples = [frame(1, 10, 10, 20), dict(frame(2, 100, 100, 150), app_duration=-1)]
         metrics = return_round(samples, 10)
@@ -360,6 +433,11 @@ class FluidityTests(unittest.TestCase):
         topic, feed = bytes(64), bytes([255]) * 64
         metrics = first_feed_frame(topic, feed, topic + topic + feed + feed, times, 1_800_000)
         self.assertEqual(metrics["firstRecognizableFeedMs"], 1.2)
+        unrelated = bytes([128]) * 64
+        with self.assertRaises(ValueError):
+            first_feed_frame(topic, feed, unrelated + unrelated + feed + feed, times, 1_800_000)
+        with self.assertRaises(ValueError):
+            first_feed_frame(topic, feed, topic + unrelated + feed + feed, times, 2_800_000)
         with self.assertRaises(ValueError):
             first_feed_frame(topic, feed, topic + feed + topic + feed, times, 1_800_000)
         with self.assertRaises(ValueError):
@@ -423,9 +501,9 @@ class FluidityTests(unittest.TestCase):
             def make_apk(name, profile=b"pro\0abc", metadata=b"prm\0abc", bundle=hermes_magic):
                 apk = root / name
                 with zipfile.ZipFile(apk, "w") as archive:
-                    archive.writestr(verify_profile.PROFILE, profile)
-                    archive.writestr(verify_profile.METADATA, metadata)
-                    archive.writestr(verify_profile.BUNDLE, bundle)
+                    archive.writestr("assets/dexopt/baseline.prof", profile)
+                    archive.writestr("assets/dexopt/baseline.profm", metadata)
+                    archive.writestr("assets/index.android.bundle", bundle)
                     archive.writestr("classes.dex", b"dex\n039\0")
                 return apk
 
@@ -434,21 +512,35 @@ class FluidityTests(unittest.TestCase):
             profgen = root / "profgen.jar"
             profgen.write_bytes(b"")
 
-            with self.assertRaises(ValueError):
-                verify_profile.inspect(make_apk("bad-profile.apk", profile=b"bad\0"), mapping, profgen)
-            with self.assertRaises(ValueError):
-                verify_profile.inspect(make_apk("bad-bundle.apk", bundle=b"console.log(1)"), mapping, profgen)
+            unexpected = AssertionError("Invalid APK reached profgen")
+            with patch.object(verify_profile.subprocess, "run", side_effect=unexpected):
+                with self.assertRaisesRegex(ValueError, "binary ART Profile"):
+                    verify_profile.inspect(make_apk("bad-profile.apk", profile=b"bad\0"), mapping, profgen)
+                with self.assertRaisesRegex(ValueError, "binary ART Profile"):
+                    verify_profile.inspect(make_apk("bad-metadata.apk", metadata=b"bad\0"), mapping, profgen)
+                with self.assertRaisesRegex(ValueError, "Hermes bytecode"):
+                    verify_profile.inspect(make_apk("bad-bundle.apk", bundle=b"console.log(1)"), mapping, profgen)
+
+            apk = make_apk("valid.apk")
+            rules = "HSPLcom/wz/reader/MainActivity;->onCreate()V\n"
 
             def fake_profgen(cmd, check):
                 self.assertTrue(check)
+                self.assertEqual(cmd[cmd.index("-cp") + 1], str(profgen))
+                self.assertEqual(cmd[cmd.index("--apk") + 1], str(apk))
+                self.assertEqual(cmd[cmd.index("--map") + 1], str(mapping))
+                self.assertEqual(Path(cmd[cmd.index("--profile") + 1]).read_bytes(), b"pro\0abc")
                 out_path = Path(cmd[cmd.index("--output") + 1])
-                out_path.write_text("HSPLcom/wz/reader/MainActivity;->onCreate()V\n", encoding="utf-8")
+                out_path.write_text(rules, encoding="utf-8")
 
             with patch.object(verify_profile.subprocess, "run", side_effect=fake_profgen):
-                code, decoded, size = verify_profile.inspect(make_apk("valid.apk"), mapping, profgen)
+                code, decoded, size = verify_profile.inspect(apk, mapping, profgen)
+                rules = ""
+                with self.assertRaisesRegex(ValueError, "no decodable rules"):
+                    verify_profile.inspect(apk, mapping, profgen)
             self.assertEqual(size, 7)
             self.assertIn("classes.dex", code)
-            self.assertIn(verify_profile.BUNDLE, code)
+            self.assertIn("assets/index.android.bundle", code)
             self.assertEqual(decoded, {"Lcom/wz/reader/MainActivity;->onCreate()V"})
 
     def test_reader_font_check_finds_renamed_bytes_and_rejects_compressed_or_missing_resources(self):

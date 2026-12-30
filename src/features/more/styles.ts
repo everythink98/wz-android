@@ -78,6 +78,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     updateHeaderRow: { ...row(8, 'space-between'), marginRight: -8, minHeight: 48 },
     updateIdentity: { ...row(12), ...flexBody, minHeight: 48 },
     updateIconBadge: centeredSquare(20),
+    updateCheckSlot: centeredSquare(48),
     updateVersionMeta: ui.numericText(theme.muted, 12, 17),
     updateNotes: ui.text(theme.ink, 13, 20),
     updateNotesHeading: {
@@ -92,31 +93,40 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     updateNotesLink: { color: accent },
     updateNotesCode: { backgroundColor: theme.surface2 },
     updateIntegratedBar: {
-      backgroundColor: theme.primarySoft,
-      borderRadius: readerRadii.control,
       ...actionTarget,
+      // Keep space for both lines before the first byte arrives; larger system text can still wrap.
+      minHeight: Math.max(48, ui.size(26) + ui.size(17) + 21),
+      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.1 : 0.055),
+      borderRadius: readerRadii.control,
       overflow: 'hidden',
-      position: 'relative',
+      paddingHorizontal: 14,
+      paddingVertical: 10,
       width: '100%'
     },
-    updateIntegratedContent: {
-      ...centeredRow,
-      columnGap: 10,
-      justifyContent: 'space-between',
-      paddingHorizontal: 16,
-      paddingVertical: 8
+    updatePressed: { backgroundColor: theme.primarySoft },
+    updateTrack: StyleSheet.absoluteFill,
+    updateIntegratedFill: { ...StyleSheet.absoluteFill, backgroundColor: alphaColor(theme.primary, 0.08) },
+    updateProgressEdge: {
+      position: 'absolute',
+      left: 0,
+      bottom: 0,
+      height: 3,
+      width: '100%',
+      borderRadius: readerRadii.badge,
+      backgroundColor: theme.primary
     },
-    updateCentered: { justifyContent: 'center' },
-    updateIntegratedFill: {
-      ...StyleSheet.absoluteFill,
-      backgroundColor: alphaColor(theme.primary, 0.46),
-      transformOrigin: 'left center'
+    updateSweep: { width: '25%' },
+    updateIntegratedContent: row(10, 'space-between'),
+    updateIntegratedLeft: bodyColumn(1),
+    updateIntegratedRight: { ...row(6, 'flex-end'), maxWidth: '50%' },
+    updateIntegratedActionText: {
+      flexShrink: 1,
+      textAlign: 'right',
+      ...ui.weightedText('600', accent, 14, 20)
     },
-    updateIntegratedLeft: { ...row(8), flexShrink: 1, maxWidth: '100%' },
-    updateIntegratedActionText: { flexShrink: 1, ...ui.weightedText('600', theme.ink, 14, 20) },
-    updateIntegratedRight: { alignItems: 'flex-end', flexShrink: 1, maxWidth: '100%' },
-    updateProgressPercent: { flexShrink: 0, textAlign: 'right', ...ui.numericText(theme.ink, 14, 19, '600') },
-    updateProgressMeta: { flexShrink: 1, textAlign: 'right', ...ui.numericText(alphaColor(theme.ink, 0.9), 11, 16) },
+    updateStatus: ui.weightedText('500', theme.ink, 14, 22),
+    updateProgressPercent: ui.numericText(theme.ink, 21, 26, '600'),
+    updateProgressMeta: ui.numericText(theme.muted, 12, 17),
     backupActions: { gap: 8, paddingBottom: 8 },
     backupButtons: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 8 },
     backupButton: { flexGrow: 1, flexBasis: Math.max(142, ui.size(146)) },

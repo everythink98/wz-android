@@ -1,9 +1,10 @@
+import { measuredTopicRow } from './useTopicListViewport';
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { PixelRatio } from 'react-native';
 import type { FlashListRef } from '@shopify/flash-list';
 import type { PositionCommand, useTopicLocationRequest } from './useTopicLocationRequest';
 import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
-import { topicListReadingRevision, type TopicListItem } from './model/topicListModel';
+import { topicListReadingFloor, topicListReadingRevision, type TopicListItem } from './model/topicListModel';
 
 type RecordScroll = (
   reason: NonNullable<DiagnosticFields['scrollReason']>,
@@ -12,6 +13,7 @@ type RecordScroll = (
 
 type PositionRequest = {
   topicKey: string;
+  mediaSessionIdentity: string | undefined;
   command: PositionCommand;
   rowKey?: string;
   offset: number;
@@ -33,7 +35,8 @@ function listDestination(
   command: PositionCommand | undefined,
   location: ReadingEntry['location'],
   targetReplyKey: string | undefined,
-  anchor: ReadingEntry['anchor']
+  anchor: ReadingEntry['anchor'],
+  readingLayout: string
 ) {
   const order = command?.kind === 'order';
   const opening = location?.kind === 'opening';
@@ -45,10 +48,25 @@ function listDestination(
       (row) => (row.type === 'reply' || row.type === 'replyStart') && (order || row.key === targetReplyKey)
     );
   }
-  // A saved fragment cannot stand in for an absent reply or a new revision.
-  if (anchor?.rowKey && (opening || (resume && index >= 0))) {
+  if (command?.kind === 'refresh' && index >= 0) {
+    const saved = command.anchor;
     const fragment = items.findIndex(
-      (row) => row.key === anchor.rowKey && topicListReadingRevision(row) === anchor.revision
+      (row) =>
+        row.key === saved.rowKey &&
+        'reply' in row &&
+        (saved.commentId != null ? row.reply.commentId === saved.commentId : row.reply.floor === saved.floor) &&
+        topicListReadingRevision(row, readingLayout) === saved.revision
+    );
+    if (fragment >= 0) index = fragment;
+    if (fragment >= 0 || !saved.rowKey) offset = saved.offset;
+  }
+  // A saved fragment cannot stand in for an absent reply or a new revision.
+  if (anchor?.rowKey && anchor.revision && (opening || (resume && index >= 0))) {
+    const fragment = items.findIndex(
+      (row) =>
+        row.key === anchor.rowKey &&
+        topicListReadingFloor(row) === anchor.floor &&
+        topicListReadingRevision(row, readingLayout) === anchor.revision
     );
     if (fragment >= 0) {
       index = fragment;
@@ -78,6 +96,7 @@ export function useTopicViewportPosition({
   filtersActive,
   clearFilters,
   readingEntry,
+  readingLayout,
   items,
   mediaSessionIdentity,
   viewport,
@@ -92,6 +111,7 @@ export function useTopicViewportPosition({
   filtersActive: boolean;
   clearFilters: () => void;
   readingEntry: ReadingEntry;
+  readingLayout: string;
   items: readonly TopicListItem[];
   mediaSessionIdentity: string | undefined;
   viewport: RefObject<{ topicKey: string; offset: number; height: number }>;
@@ -103,8 +123,8 @@ export function useTopicViewportPosition({
   const anchor = readingEntry?.anchor;
   const targetReplyKey = readingEntry?.targetReplyKey;
   const destination = useMemo(
-    () => listDestination(items, command, location, targetReplyKey, anchor),
-    [items, command, location, targetReplyKey, anchor]
+    () => listDestination(items, command, location, targetReplyKey, anchor, readingLayout),
+    [items, command, location, targetReplyKey, anchor, readingLayout]
   );
   const { index: targetIndex, offset: targetOffset, rowKey, reason, opening } = destination;
   // FlashList can start at the very same destination we later verify. Never
@@ -130,22 +150,34 @@ export function useTopicViewportPosition({
       ? initial
       : null;
   const position = useRef<PositionState>({ phase: 'idle' });
-  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [highlightedKey, setHighlightedKey] = useState<string>();
+  const [highlight, setHighlight] = useState<PositionRequest>();
+  // Confirmation releases the command, possibly in the same batch as momentum end.
+  // Keep the tint for that request only, never for a replacement with the same row key.
+  if (
+    highlight &&
+    (highlight.topicKey !== topicKey ||
+      highlight.mediaSessionIdentity !== mediaSessionIdentity ||
+      (command && highlight.command !== command))
+  ) {
+    setHighlight(undefined);
+  }
+  useEffect(() => {
+    if (!highlight) return;
+    const timer = setTimeout(() => setHighlight((current) => (current === highlight ? undefined : current)), 1800);
+    return () => clearTimeout(timer);
+  }, [highlight]);
   useEffect(() => {
     // Visibility can be confirmed before an animated scroll ends.
     const current = position.current;
-    if (!command && current.phase === 'positioned' && current.request.topicKey === topicKey) return;
+    if (
+      !command &&
+      current.phase === 'positioned' &&
+      current.request.topicKey === topicKey &&
+      current.request.mediaSessionIdentity === mediaSessionIdentity
+    )
+      return;
     position.current = { phase: 'idle' };
-    if (highlightTimer.current) clearTimeout(highlightTimer.current);
-    setHighlightedKey(undefined);
-  }, [topicKey, command]);
-  useEffect(
-    () => () => {
-      if (highlightTimer.current) clearTimeout(highlightTimer.current);
-    },
-    []
-  );
+  }, [topicKey, mediaSessionIdentity, command]);
   const confirm = useCallback(() => {
     const pending = position.current;
     const native = viewport.current;
@@ -154,6 +186,7 @@ export function useTopicViewportPosition({
       loadedDetailKey !== topicKey ||
       (pending.phase !== 'awaiting-viewport' && pending.phase !== 'interrupted') ||
       pending.request.topicKey !== topicKey ||
+      pending.request.mediaSessionIdentity !== mediaSessionIdentity ||
       pending.request.command !== command ||
       native.topicKey !== topicKey ||
       native.height <= 0
@@ -166,10 +199,10 @@ export function useTopicViewportPosition({
       const index = positionRowIndex(items, targetIndex, request.rowKey);
       if (index < 0) return;
       const host = list.current;
-      const layout = host?.getLayout(index);
-      if (!layout?.isHeightMeasured || layout.height <= 0) return;
+      const layout = measuredTopicRow(host, index, native);
+      if (!layout) return;
       const offset = Math.min(request.offset, Math.max(0, layout.height - 1));
-      pixel = (host?.getFirstItemOffset() || 0) + layout.y + offset - native.offset;
+      pixel = layout.top + offset;
       if (request.offset > layout.height && PixelRatio.roundToNearestPixel(pixel) < topBoundary) {
         // A saved offset can be past the end of the row after it is measured at a new height.
         position.current = { ...pending, request: { ...request, offset } };
@@ -180,12 +213,20 @@ export function useTopicViewportPosition({
     const rounded = PixelRatio.roundToNearestPixel(pixel);
     if (rounded < topBoundary || rounded >= PixelRatio.roundToNearestPixel(native.height)) return;
     position.current = { phase: 'positioned', request };
-    if (request.highlight) {
-      setHighlightedKey(request.rowKey);
-      highlightTimer.current = setTimeout(() => setHighlightedKey(undefined), 1800);
-    }
+    if (request.highlight) setHighlight(request);
     readingEntry?.onViewportConfirmed();
-  }, [active, command, items, list, loadedDetailKey, readingEntry, targetIndex, topicKey, viewport]);
+  }, [
+    active,
+    command,
+    items,
+    list,
+    loadedDetailKey,
+    mediaSessionIdentity,
+    readingEntry,
+    targetIndex,
+    topicKey,
+    viewport
+  ]);
   const cancel = useCallback(() => {
     position.current = { phase: 'handled' };
   }, []);
@@ -211,7 +252,7 @@ export function useTopicViewportPosition({
     if (loadedDetailKey !== topicKey || !command) return;
     const ordering = reason === 'reply-order';
     if (ordering ? !orderReady : !canShowReplies) return;
-    const blockedByFilters = filtersActive && !ordering;
+    const blockedByFilters = filtersActive && !ordering && command.kind !== 'refresh';
     const pendingRow = current.phase === 'awaiting-viewport' ? current.request.rowKey : undefined;
     const lostRow = pendingRow && !blockedByFilters && positionRowIndex(items, targetIndex, pendingRow) < 0;
     if (current.phase !== 'idle' && !lostRow) {
@@ -223,16 +264,26 @@ export function useTopicViewportPosition({
       return;
     }
     if (targetIndex < 0 && !opening) {
-      if (ordering || (lostRow && readingEntry.canResolveTarget)) {
+      if (ordering || (command.kind === 'refresh' && targetReplyKey) || (lostRow && readingEntry.canResolveTarget)) {
         position.current = { phase: 'handled' };
         readingEntry.failed();
       }
       return;
     }
-    const highlight = reason === 'reply-location';
+    if (command.kind === 'refresh' && viewport.current.topicKey === topicKey) {
+      const layout = measuredTopicRow(list.current, targetIndex, viewport.current);
+      // A command would suspend FlashList's own offset correction during the
+      // next layout pass. Leave an already aligned, measured anchor in place.
+      if (layout && Math.abs(PixelRatio.roundToNearestPixel(layout.top + targetOffset)) <= 1) {
+        position.current = { phase: 'handled' };
+        readingEntry.onViewportConfirmed();
+        return;
+      }
+    }
+    const highlight = reason === 'reply-location' && command.kind !== 'refresh';
     position.current = {
       phase: 'awaiting-viewport',
-      request: { topicKey, command, rowKey, offset: targetOffset, highlight }
+      request: { topicKey, mediaSessionIdentity, command, rowKey, offset: targetOffset, highlight }
     };
     recordScroll(reason, { ...(rowKey ? { targetIndex } : {}), offset: targetOffset });
     void list.current?.scrollToIndex({
@@ -253,15 +304,17 @@ export function useTopicViewportPosition({
     items,
     list,
     loadedDetailKey,
+    mediaSessionIdentity,
     readingEntry,
     recordScroll,
     targetIndex,
     targetOffset,
+    viewport,
     opening,
     reason,
     rowKey,
     targetReplyKey,
     topicKey
   ]);
-  return { confirm, cancel, ownsScroll, endScroll, highlightedKey, directStart };
+  return { confirm, cancel, ownsScroll, endScroll, highlightedKey: highlight?.rowKey, directStart };
 }

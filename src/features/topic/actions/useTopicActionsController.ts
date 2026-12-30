@@ -3,13 +3,14 @@ import {
   submitDiscoursePolicy,
   selectDiscoursePolicyWriteBlock,
   useDiscoursePolicyState
-} from '@/platform/query/discoursePolicyCache';
+} from '@/forum/discoursePolicyCache';
 import { loadLinuxDoEditorPollRules } from '@/sources/composerGateway';
+import { nodeSeekInteractionFields } from '@/domain/forum/topicActionState';
 import { useDiscoursePolicyOperation } from '@/ui/hooks/useDiscoursePolicyOperation';
 import { useQuery, useQueryClient, type Query } from '@tanstack/react-query';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
-import { forumWrites } from '@/platform/query/forumWrites';
+import { forumWrites, pendingPostVote, type ForumWrites } from '@/forum/forumWrites';
 import { useDiscoursePostActions } from './useDiscoursePostActions';
 import { useTopicEditorTools } from './useTopicEditorTools';
 import { useTopicInteractions } from './useTopicInteractions';
@@ -19,9 +20,11 @@ import { useTopicStardust } from './useTopicStardust';
 
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import { canToggleDiscourseLike } from '@/domain/forum/discourseReactions';
-import type { Topic } from '@/domain/forum/models';
+import type { Topic, TopicPoll } from '@/domain/forum/models';
+import { authenticatedReadAt, sameReadAccess } from '@/domain/forum/readPlan';
+import { strictPositiveInteger } from '@/domain/forum/numericValues';
 import { isDiscourseSource, isSessionSource } from '@/domain/forum/sourceCatalog';
-import { topicKey } from '@/domain/reader/readerData';
+import { topicKey } from '@/domain/forum/entityKeys';
 import {
   confirmedNodeSeekUserId,
   accountSessionIdentityKey,
@@ -29,33 +32,23 @@ import {
 } from '@/domain/session/siteSessionState';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { type DiagnosticTrace, normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import {
-  beginDiagnosticTrace,
-  finishDiagnosticTrace,
-  markDiagnosticStage,
-  withDiagnosticFetcher
-} from '@/platform/diagnostics/diagnostics';
+import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
-import {
-  type RequestDispatchState,
-  rejectUnauthorizedResponse,
-  RequestCanceledError
-} from '@/platform/network/request';
+import { rejectUnauthorizedResponse, RequestCanceledError } from '@/platform/network/request';
 import { claimReadError } from '@/platform/query/queryEntry';
-import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
+import { forumQueryKeys } from '@/platform/query/serverState';
+import { linuxDoPollCapabilitiesQuery, readLinuxDoPollCapabilities } from '@/forum/linuxDoPollCapabilities';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
-import { errorRequiresAccountRecheck } from '@/sources/sourceErrors';
+import { forumSessionFailure, reportForumSessionFailure } from '@/sources/sessionFailure';
 import { setLinuxDoPolicyAcceptance } from '@/sources/topicInteractions';
-import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
+import { subscribeBackground, useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import type { LinuxDoEditorErrorHandler } from '@/ui/composer/linuxDoComposerServices';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import type { ReplyRefreshCommand } from '../model/types';
 import { canEditNodeSeekReply, canSubmitReplyToTopic } from './actionHelpers';
 import { decideTopicAction, type TopicActionDecisionFor, topicActionDecisionMessage } from './topicActionDecision';
-import { isRawUnauthorized, writeFailureOutcome } from '@/platform/network/writeOutcome';
 import { HandledMutationError, isLoginRequiredError, TopicWriteFailure } from './topicActionDelivery';
-import type { ActionCacheKeys, TopicActionsRuntime, TopicMutationTools, ReplyEditingTools } from './topicActionRuntime';
-import { replyViewKeys, retireSharedTopic } from '../model/topicReplyViews';
+import type { TopicActionsRuntime, TopicMutationTools, ReplyEditingTools } from './topicActionRuntime';
+import { replyQuoteKey } from '../model/topicReplyViews';
 import { canDeleteTopicReply } from './replyTarget';
 import { useTopicActionMutations } from './useTopicActionMutations';
 import { useTopicPollActions } from './useTopicPollActions';
@@ -78,7 +71,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     onSessionExpired,
     requestAccountRecheck,
     readGateway,
-    replyWindowOwner,
+    replyView,
     refreshTopicReplies,
     refreshWholeTopic,
     siteSessionViewModels,
@@ -88,50 +81,47 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
   } = runtime;
   const queryClient = useQueryClient();
 
-  const writableTicketCurrentRef = useCommittedRef(isWritableSessionTicketCurrent);
-  const {
-    state: { replyComposerIntent, replyOrder, selectedTopic },
-    commands: { topic: topicCommands }
-  } = topicSession;
-  const replyWindow = useCommittedRef({ order: replyOrder, owner: replyWindowOwner });
-  const refreshTopicRepliesRef = useCommittedRef(refreshTopicReplies);
-  const refreshWholeTopicRef = useCommittedRef(refreshWholeTopic);
-  const replyComposerIntentRef = useCommittedRef(replyComposerIntent);
-  const getReplyComposerIntent = useCallback(() => replyComposerIntentRef.current, [replyComposerIntentRef]);
-  const currentWritableTicket = useCallback(
-    (ticket: WritableSessionTicket) => writableTicketCurrentRef.current(ticket),
-    [writableTicketCurrentRef]
-  );
+  const { replyComposerIntent, selectedTopic } = topicSession.state;
   const actionTopic = topicDetail || selectedTopic;
   const policyIdentityKey = accountSessionIdentityKey(siteSessionViewModels.linuxdo);
-  const policyScope = `${actionTopic?.source}:${actionTopic?.id}:${sessionEpochs.linuxdo}:${policyIdentityKey}`;
-  const currentViewRef = useCommittedRef({ active, topicDetail, topicReplies, scope: policyScope });
-  const actionSource = actionTopic?.source;
-  const reject401Fetcher = useMemo(
-    () => (actionSource ? rejectUnauthorizedResponse(actionSource, fetcher) : fetcher),
-    [actionSource, fetcher]
+  const policyScope = `${actionTopic.source}:${actionTopic.id}:${sessionEpochs.linuxdo}:${policyIdentityKey}`;
+  const currentViewRef = useCommittedRef({
+    active,
+    topicDetail,
+    topicReplies,
+    selectedTopicKey: topicKey(selectedTopic),
+    replyView,
+    replyComposerIntent,
+    refreshTopicReplies,
+    refreshWholeTopic,
+    isWritableSessionTicketCurrent,
+    scope: policyScope
+  });
+  const currentWritableTicket = useCallback(
+    (ticket: WritableSessionTicket) => currentViewRef.current.isWritableSessionTicketCurrent(ticket),
+    [currentViewRef]
   );
+  const actionSource = actionTopic.source;
+  const reject401Fetcher = useMemo(() => rejectUnauthorizedResponse(actionSource, fetcher), [actionSource, fetcher]);
   const reportAccountError = useCallback(
     (error: unknown, ticket: WritableSessionTicket | undefined, trace?: DiagnosticTrace, ownsRoute?: () => boolean) => {
       // Session observations outlive a page. Only presenting a challenge requires the originating visit.
       if (!ticket || !currentWritableTicket(ticket)) return;
-      if (isRawUnauthorized(error)) onSessionExpired(ticket.source, ticket.sessionEpoch);
-      else if (ticket.source === 'linuxdo') {
-        if (errorRequiresAccountRecheck(error))
-          requestAccountRecheck(ticket.source, ticket.sessionEpoch, trace?.traceId);
-        else if (isLinuxDoCloudflareError(error) && currentViewRef.current.active && ownsRoute?.())
-          showLinuxDoVerification(errorMessage(error), { kind: 'website', isCurrent: ownsRoute });
-      }
+      const reason = forumSessionFailure(error);
+      if (ticket.source !== 'linuxdo' && reason !== 'http-401') return;
+      reportForumSessionFailure(reason, ticket, { onSessionExpired, requestAccountRecheck }, trace?.traceId);
+      if (reason === 'verification-required' && currentViewRef.current.active && ownsRoute?.())
+        showLinuxDoVerification(errorMessage(error), { kind: 'website', isCurrent: ownsRoute });
     },
     [currentViewRef, currentWritableTicket, onSessionExpired, requestAccountRecheck, showLinuxDoVerification]
   );
   const nodeSeekUserId = confirmedNodeSeekUserId(siteSessionViewModels.nodeseek);
 
-  const confirmationSource = actionTopic && isSessionSource(actionTopic.source) ? actionTopic.source : undefined;
+  const confirmationSource = isSessionSource(actionTopic.source) ? actionTopic.source : undefined;
   const confirmationSession = confirmationSource ? siteSessionViewModels[confirmationSource] : undefined;
   const confirmationIdentity = confirmationSession && confirmedAccountIdentityKey(confirmationSession);
   const confirmationEpoch = confirmationSource ? sessionEpochs[confirmationSource] : undefined;
-  const confirmationTopic = active && actionTopic ? topicKey(actionTopic) : undefined;
+  const confirmationTopic = active ? topicKey(actionTopic) : undefined;
   const writes =
     confirmationSource && confirmationTopic && confirmationIdentity && confirmationEpoch !== undefined
       ? forumWrites(queryClient, {
@@ -140,7 +130,10 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
           sessionEpoch: confirmationEpoch
         })
       : undefined;
-  const actionVisit = useScopedVisit(writes ? JSON.stringify([writes.owner, confirmationTopic]) : null);
+  const actionVisit = useScopedVisit(
+    writes ? JSON.stringify([writes.owner, confirmationTopic]) : null,
+    subscribeBackground
+  );
   const actionDialogSignal = useDialogSignal(writes ? actionVisit : null);
   const ownsActionVisit = useCallback(
     () => actionVisit.isCurrent() && isRouteFocused() && writes?.active === true && currentWritableTicket(writes.owner),
@@ -156,9 +149,17 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     writes?.interactions.snapshot()
   );
   const polls = useSyncExternalStore(writes?.subscribe ?? (() => () => {}), () => writes?.polls);
-  const needsActionCheck = useCallback(
-    (actionKey: string) => Boolean(pending?.has(actionKey) || polls?.get(actionKey)?.phase === 'awaiting-read'),
-    [pending, polls]
+  const actionPhase = useCallback(
+    (key: string, live?: ForumWrites, poll?: TopicPoll) => {
+      const checks = live?.interactions.snapshot() ?? pending;
+      if (poll && actionTopic.source !== 'nodeseek') {
+        const vote = pendingPostVote(checks, key, actionTopic.id, poll);
+        if (vote) return vote.check.accepted ? 'accepted' : 'awaiting-read';
+      }
+      if (checks?.has(key)) return 'awaiting-read';
+      return (live?.polls ?? polls)?.get(key)?.phase;
+    },
+    [pending, polls, actionTopic.id, actionTopic.source]
   );
   const pollRulesQuery = linuxDoPollCapabilitiesQuery(confirmationIdentity, confirmationEpoch, async ({ signal }) => {
     const ticket = await ensureWritableSession('linuxdo');
@@ -230,7 +231,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     () => ({ identityKey: policyIdentityKey, sessionEpoch: sessionEpochs.linuxdo }),
     [policyIdentityKey, sessionEpochs.linuxdo]
   );
-  const policyState = useDiscoursePolicyState(actionTopic?.source === 'linuxdo' ? policyAccount : undefined);
+  const policyState = useDiscoursePolicyState(actionTopic.source === 'linuxdo' ? policyAccount : undefined);
   const policySubmissions = useMemo(() => {
     const blocked: [string, NonNullable<ReturnType<typeof selectDiscoursePolicyWriteBlock>>][] = [];
     if (Object.keys(policyState).length) {
@@ -248,12 +249,11 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
   useLayoutEffect(() => {
     policies.cancel();
     return policies.cancel;
-  }, [active, policyScope, siteSessionViewModels.linuxdo.hasConfirmedAccount, policies]);
+  }, [actionVisit, policyScope, policies]);
 
   const baseDecisionFor = useCallback<TopicActionDecisionFor>(
     (request) => {
-      const account =
-        actionTopic && isSessionSource(actionTopic.source) ? siteSessionViewModels[actionTopic.source] : undefined;
+      const account = isSessionSource(actionTopic.source) ? siteSessionViewModels[actionTopic.source] : undefined;
       let objectAllowed = request.objectAllowed;
       let targetPresent = request.targetPresent;
       let alreadyComplete = request.alreadyComplete;
@@ -262,30 +262,27 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
         objectAllowed ??= Boolean(request.reply?.canEdit) || canSubmitReplyToTopic(actionTopic);
       } else if (request.action === 'edit-reply') {
         objectAllowed ??=
-          request.reply && actionTopic?.source === 'nodeseek'
+          request.reply && actionTopic.source === 'nodeseek'
             ? canEditNodeSeekReply(request.reply, nodeSeekUserId)
             : request.reply?.canEdit === true;
         targetPresent ??= Boolean(
-          request.reply?.commentId && (request.reply.contentMarkdown || actionTopic?.source === 'linuxdo')
+          request.reply?.commentId && (request.reply.contentMarkdown || actionTopic.source === 'linuxdo')
         );
       } else if (request.action === 'delete-reply') {
-        objectAllowed ??= canDeleteTopicReply(actionTopic?.source, request.reply, siteSessionViewModels.yaohuo);
+        objectAllowed ??= canDeleteTopicReply(actionTopic.source, request.reply, siteSessionViewModels.yaohuo);
         targetPresent ??= Boolean(request.reply?.commentId || request.reply?.deletePath || request.reply?.floor);
       } else if (request.action === 'like' && interactionTarget) {
-        objectAllowed ??= isDiscourseSource(actionTopic?.source)
-          ? !actionTopic?.archived && canToggleDiscourseLike(interactionTarget)
+        objectAllowed ??= isDiscourseSource(actionTopic.source)
+          ? !actionTopic.archived && canToggleDiscourseLike(interactionTarget)
           : interactionTarget.canLike !== false;
         targetPresent ??= Boolean(interactionTarget.commentId);
-        if (actionTopic?.source === 'nodeseek' && request.interaction) {
-          const completedField = {
-            upvote: 'upvoted',
-            like: 'liked',
-            dislike: 'disliked'
-          }[request.interaction] as 'upvoted' | 'liked' | 'disliked';
+        if (actionTopic.source === 'nodeseek' && request.interaction) {
+          const [completedField] = nodeSeekInteractionFields[request.interaction];
           alreadyComplete ??= interactionTarget[completedField] === true;
         }
       } else if (request.action === 'boost' && interactionTarget) {
         objectAllowed ??=
+          !actionTopic.archived &&
           interactionTarget.siteExtension?.canBoost === true &&
           !('systemAction' in interactionTarget && interactionTarget.systemAction);
         targetPresent ??= Boolean(interactionTarget.commentId);
@@ -301,6 +298,10 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
         targetPresent ??= Boolean(request.poll?.id);
         alreadyComplete ??= request.poll?.closed === true;
       }
+      if (actionTopic.source === 'nodeseek' && (request.action === 'vote' || request.action === 'manage-poll')) {
+        targetPresent = targetPresent !== false && Boolean(strictPositiveInteger(request.poll?.id));
+        if (request.poll?.readonly) objectAllowed = false;
+      }
       return decideTopicAction({
         account,
         action: request.action,
@@ -315,20 +316,26 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     [actionTopic, nodeSeekUserId, pollRules, siteSessionViewModels]
   );
 
-  const cacheKeys = useCallback(
-    (topic: Topic, ticket?: WritableSessionTicket, quotedFloor?: number): ActionCacheKeys => {
+  const writeTarget = useCallback(
+    (topic: Topic, ticket: WritableSessionTicket, quotedFloor?: number) => {
+      const { replyView, selectedTopicKey } = currentViewRef.current;
       const access = readGateway.getReadPlans(topic.source, 'topic', 'replies', 'reply');
       if (
-        ticket &&
-        (topic.source !== ticket.source ||
-          access.topic.sessionEpoch !== ticket.sessionEpoch ||
-          access.topic.state !== 'ready' ||
-          access.topic.lane !== 'authenticated')
+        topic.source !== ticket.source ||
+        topicKey(topic) !== selectedTopicKey ||
+        !authenticatedReadAt(access.topic, ticket.sessionEpoch) ||
+        !sameReadAccess(replyView.access.topic, access.topic) ||
+        !sameReadAccess(replyView.access.replies, access.replies)
       )
         throw new RequestCanceledError();
-      return replyViewKeys(access, topic.id, selectedTopic?.isPrivateMessage, replyWindow.current, quotedFloor);
+      return {
+        detailKey: replyView.detailKey,
+        repliesKey: replyView.repliesKey,
+        repliesReadPlanScope: replyView.access.replies.cacheScope,
+        quotedReplyKey: replyQuoteKey(access, topic.id, quotedFloor)
+      };
     },
-    [readGateway, replyWindow, selectedTopic?.isPrivateMessage]
+    [readGateway, currentViewRef]
   );
   const assertWritableTicket = useCallback(
     (ticket: WritableSessionTicket, serverConfirmed = false) => {
@@ -351,9 +358,9 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     actionTopic,
     assertWritableTicket,
     baseDecisionFor,
-    needsActionCheck,
+    actionPhase,
     ownsActionVisit,
-    cacheKeys,
+    writeTarget,
     currentViewRef,
     detachReplyEdit: topicSession.commands.composer.detachEdit,
     currentWritableTicket,
@@ -371,27 +378,11 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     }
   }, [decisionForRef]);
 
-  const refreshRepliesAfterWrite = useCallback(
-    async (topic: Topic, trace: DiagnosticTrace, command: ReplyRefreshCommand) => {
-      if (!currentViewRef.current.active) {
-        markDiagnosticStage(trace, 'apply', { source: topic.source, state: 'inactive-route' });
-        return 'stale' as const;
-      }
-      if (topicCommands.getCurrentKey() !== topicKey(topic)) {
-        retireSharedTopic(queryClient, cacheKeys(topic));
-        markDiagnosticStage(trace, 'apply', { source: topic.source, state: 'cache-removed' });
-        return 'stale' as const;
-      }
-      return refreshTopicRepliesRef.current(command, trace);
-    },
-    [currentViewRef, cacheKeys, queryClient, refreshTopicRepliesRef, topicCommands]
-  );
-
   const { runLinuxDoRequest, runNodeSeekRequest, runYaohuoRequest, materializeNodeSeekPolls } = useTopicSiteRequests(
     { getNodeSeekUserAgent, linuxDoUserAgent, openLogin, notify },
-    { assertWritableTicket, reject401Fetcher, assertReplyNotEnded }
+    { assertWritableTicket, currentWritableTicket, reject401Fetcher, assertReplyNotEnded }
   );
-  const cachedMutation: TopicMutationTools = { notify, queryClient, cacheKeys, executeMutation };
+  const cachedMutation: TopicMutationTools = { notify, queryClient, writeTarget, executeMutation };
   const replyEditing: ReplyEditingTools = {
     active,
     sessionEpochs,
@@ -405,7 +396,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     currentWritableTicket,
     actionTopic,
     assertCurrentReplyEdit,
-    getReplyComposerIntent
+    currentViewRef
   };
   const siteActions: SiteActionRequests = { runNodeSeekRequest, runLinuxDoRequest, runYaohuoRequest };
   const discoursePosts = useDiscoursePostActions({
@@ -446,10 +437,10 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     topicDetail,
     topicReplies,
     assertWritableTicket,
-
+    actionDialogSignal,
     currentWritableTicket,
     actionTopic,
-    needsActionCheck
+    actionPhase
   });
   const stardust = useTopicStardust(
     {
@@ -479,12 +470,16 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       reportAccountError,
       actionTopic
     },
-    { queryClient, getSignal: actionDialogSignal, pollQuery: () => pollRulesQuery, onError: showEditorVerification }
+    {
+      getSignal: actionDialogSignal,
+      loadPollCapabilities: (signal) => readLinuxDoPollCapabilities(queryClient, pollRulesQuery, signal),
+      onError: showEditorVerification
+    }
   );
 
   const setPolicyAcceptance = useCallback(
     async (policy: DiscoursePostPolicy, accepted: boolean) => {
-      if (!currentViewRef.current.active || actionTopic?.source !== 'linuxdo' || policies.hasRequest()) return;
+      if (!currentViewRef.current.active || actionTopic.source !== 'linuxdo' || policies.hasRequest()) return;
       const scope = policyScope;
       if (scope !== policyScopeRef.current) return;
       if (readDiscoursePolicyWriteBlock(queryClient, policyAccount, policy)) {
@@ -500,18 +495,14 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
         notify(topicActionDecisionMessage(decision));
         return;
       }
+      if (!ownsActionVisit()) return;
       const run = policies.claim({ scope, busyDuringConfirmation: true });
       if (!run) return;
       const controller = run.controller;
-      const isCurrent = () =>
-        policies.owns(run) &&
-        !controller.signal.aborted &&
-        currentViewRef.current.active &&
-        policyScopeRef.current === scope;
-      const assertCurrent = (ticket: WritableSessionTicket, beforeSend = false) => {
+      const isCurrent = () => policies.owns(run) && ownsActionVisit();
+      const assertCurrent = (ticket: WritableSessionTicket) => {
         if (!isCurrent()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
         assertWritableTicket(ticket);
-        if (!beforeSend) return;
         const { topicDetail, topicReplies } = currentViewRef.current;
         const opening = topicDetail?.policy;
         const current =
@@ -542,56 +533,33 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
           trace,
           isCurrent,
           task: async (ticket) => {
-            assertCurrent(ticket, true);
-            let dispatch: RequestDispatchState | undefined;
-            try {
-              const result = await submitDiscoursePolicy(
-                queryClient,
-                ticket,
-                policy,
-                accepted,
-                (assertOwner, dispatchState) => {
-                  dispatch = dispatchState;
-                  return setLinuxDoPolicyAcceptance({
-                    policy,
-                    accepted,
-                    signal: controller.signal,
-                    userAgent: linuxDoUserAgent(),
-                    fetcher: withDiagnosticFetcher(trace, reject401Fetcher),
-                    dispatchState,
-                    assertCurrent: () => {
-                      assertOwner();
-                      assertCurrent(ticket, true);
-                    }
-                  });
-                }
-              );
-              if (!result.confirmed) {
-                const message = result.message || '操作结果尚未确认，请刷新公告核对';
-                if (isCurrent() && currentWritableTicket(ticket)) notify(message);
-                throw new TopicWriteFailure(
-                  'uncertain',
-                  new HandledMutationError(message, 'failure', 'invalid_response')
-                );
-              }
-              return {
-                receipt: 'confirmed',
-                refresh: () => refreshWholeTopicRef.current(),
-                successMessage: (sync) =>
-                  sync === 'refresh-failed'
-                    ? '提交已由原站确认，但阅读状态刷新失败，请刷新公告核对'
-                    : '提交已由原站确认，阅读状态以刷新后的公告为准'
-              };
-            } catch (error) {
-              if (error instanceof TopicWriteFailure) throw error;
-              const receipt = dispatch ? writeFailureOutcome({ dispatchState: dispatch }, error) : 'not-sent';
+            assertCurrent(ticket);
+            const result = await submitDiscoursePolicy(
+              queryClient,
+              ticket,
+              policy,
+              accepted,
+              (assertOwner, dispatchState) =>
+                setLinuxDoPolicyAcceptance({
+                  policy,
+                  accepted,
+                  signal: controller.signal,
+                  userAgent: linuxDoUserAgent(),
+                  fetcher: withDiagnosticFetcher(trace, reject401Fetcher),
+                  dispatchState,
+                  assertCurrent: () => {
+                    assertOwner();
+                    assertCurrent(ticket);
+                  }
+                })
+            );
+            if ('error' in result) {
+              const { outcome: receipt, error } = result;
               if (
                 !isCurrent() ||
                 !currentWritableTicket(ticket) ||
                 error instanceof HandledMutationError ||
-                isRawUnauthorized(error) ||
-                errorRequiresAccountRecheck(error) ||
-                isLinuxDoCloudflareError(error)
+                forumSessionFailure(error)
               )
                 throw new TopicWriteFailure(receipt, error);
               const message = receipt === 'uncertain' ? '操作结果尚未确认，请刷新公告核对' : errorMessage(error);
@@ -602,6 +570,22 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
                 new HandledMutationError(message, 'failure', normalizeDiagnosticReason(error))
               );
             }
+            if (result.outcome === 'uncertain') {
+              const message = result.message || '操作结果尚未确认，请刷新公告核对';
+              if (isCurrent() && currentWritableTicket(ticket)) notify(message);
+              throw new TopicWriteFailure(
+                result.outcome,
+                new HandledMutationError(message, 'failure', 'invalid_response')
+              );
+            }
+            return {
+              receipt: result.outcome,
+              refresh: () => currentViewRef.current.refreshWholeTopic(),
+              successMessage: (sync) =>
+                sync === 'refresh-failed'
+                  ? '提交已由原站确认，但阅读状态刷新失败，请刷新公告核对'
+                  : '提交已由原站确认，阅读状态以刷新后的公告为准'
+            };
           }
         });
       } finally {
@@ -621,8 +605,8 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       policyAccount,
       policyScope,
       policyScopeRef,
+      ownsActionVisit,
       queryClient,
-      refreshWholeTopicRef,
       openLogin,
       policies
     ]
@@ -637,13 +621,15 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     reportAccountError,
     readGateway,
     actionDialogSignal,
+    actionVisit,
     ownsActionVisit,
     decisionFor,
-    refreshRepliesAfterWrite,
     materializeNodeSeekPolls
   });
   const { votePoll, lockNodeSeekPoll } = useTopicPollActions({
     ...cachedMutation,
+    currentViewRef,
+    writes,
     readGateway,
     ...siteActions,
     getNodeSeekUserAgent,

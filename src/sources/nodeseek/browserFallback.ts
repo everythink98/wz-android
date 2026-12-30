@@ -7,7 +7,11 @@ import {
   type DiagnosticFields,
   type DiagnosticTrace
 } from '@/platform/diagnostics/diagnosticPolicy';
-import { browserFetchIntentFromInit, type BrowserFallbackPolicy } from '@/platform/network/browserFetchIntent';
+import {
+  browserFetchIntentFromInit,
+  isAccountBrowserRead,
+  type BrowserFallbackPolicy
+} from '@/platform/network/browserFetchIntent';
 import { canContainCloudflareChallengePage } from '@/platform/network/cloudflareChallenge';
 import { currentReadNetworkRuntimeGeneration } from '@/platform/network/readNetworkRuntime';
 import { hasNodeSeekAccountEvidence, nodeSeekCurrentUserFromConfig } from './userParser';
@@ -73,14 +77,12 @@ async function fetchNodeSeekDirectly(
 export function createNodeSeekWebViewFallbackFetcher({
   allowWebViewFallback = () => true,
   defaultFetcher = fetch,
-  readNetworkRuntimeGeneration = currentReadNetworkRuntimeGeneration,
   recoveryThreshold = 1,
   recoverReadChannel,
   webViewFetcher
 }: {
   allowWebViewFallback?: BrowserFallbackPolicy;
   defaultFetcher?: Fetcher;
-  readNetworkRuntimeGeneration?: () => number;
   recoveryThreshold?: number;
   recoverReadChannel?: (expectedGeneration: number, trace: DiagnosticTrace) => Promise<unknown>;
   webViewFetcher: Fetcher;
@@ -155,15 +157,19 @@ export function createNodeSeekWebViewFallbackFetcher({
     const recoveryFields = forumRecoveryDiagnosticFields(init);
     const url = String(input);
     const method = String(init?.method || 'GET').toUpperCase();
-    const isIdempotentRead = method === 'GET' || method === 'HEAD';
     const ordinal = ++requestOrdinal;
     const owner = browserFetchIntentFromInit(init)?.owner;
-    const accountProbe = owner === 'account' || owner === 'account-overview';
     if (!isNodeSeekRequestUrl(url)) {
       return defaultFetcher(input, init);
     }
-    if (!isIdempotentRead) return defaultFetcher(input, init);
-    const requestStartGeneration = readNetworkRuntimeGeneration();
+    if (method === 'HEAD') {
+      return withAbortableTimeout((signal) => defaultFetcher(input, { ...init, signal }), {
+        signal: init?.signal,
+        timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
+      });
+    }
+    if (method !== 'GET') return defaultFetcher(input, init);
+    const requestStartGeneration = currentReadNetworkRuntimeGeneration();
     let direct: Awaited<ReturnType<typeof fetchNodeSeekDirectly>>;
     try {
       direct = await fetchNodeSeekDirectly(defaultFetcher, url, init, allowWebViewFallback(url, 'transport'));
@@ -190,7 +196,7 @@ export function createNodeSeekWebViewFallbackFetcher({
     const challenge = isNodeSeekChallengeResponse(response, text, url, document);
     const missingAccount =
       !challenge &&
-      accountProbe &&
+      isAccountBrowserRead(owner) &&
       response.ok &&
       document &&
       !(owner === 'account-overview'

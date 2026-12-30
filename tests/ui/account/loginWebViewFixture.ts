@@ -1,17 +1,12 @@
-import type { jest } from '@jest/globals';
+import type { WebViewMountRecord } from '../webViewMock';
 import { act, fireEvent, type render } from '@testing-library/react-native';
-import { LOGIN_FORM_ADAPTERS } from '@/domain/session/loginFormAdapters';
+import { LOGIN_FORM_ADAPTERS } from '../../../src/features/account/loginFormAdapters';
 import type { SessionSite } from '@/domain/session/siteSessionState';
 
-type MockWebViewRecord = {
-  props: Record<string, unknown>;
-  injectJavaScript: jest.Mock<(script: string) => void>;
-};
-
 export function createLoginWebViewFixture() {
-  const views = new Map<string, MockWebViewRecord>();
+  const views = new Map<string, WebViewMountRecord>();
 
-  function mount(testID: string, record: MockWebViewRecord) {
+  function mount(testID: string, record: WebViewMountRecord) {
     views.set(testID, record);
     return () => {
       if (views.get(testID) === record) views.delete(testID);
@@ -75,6 +70,7 @@ export function createLoginWebViewFixture() {
       })
     );
     if (site !== 'linuxdo') await fireEvent.press(view.getByTestId('custom-login-submit-button'));
+    await view.findByTestId('stage2-clean-submit-webview', { includeHiddenElements: true });
     const attemptId = extractStage2AttemptId();
     return async (result: Record<string, unknown>) =>
       act(async () =>

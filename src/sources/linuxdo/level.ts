@@ -5,32 +5,34 @@ import {
 } from '@/domain/forum/discourseLevel';
 import { sha256Hex } from '@/domain/network/sha256';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { readLinuxDoLevelSnapshot, saveLinuxDoLevelSnapshot } from '@/platform/storage/linuxDoLevelSnapshot';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import { isCloudflareChallengeResponse, LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { readConnectLevelSnapshot, saveConnectLevelSnapshot } from '@/platform/storage/connectLevelSnapshot';
 import { acceptForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import {
+  activityFromSummary,
   buildDiscourseLevelProfileFromSummary,
-  discourseAccountCount,
   displayDiscourseLevelChange,
   trustLevelFromRecord,
   type DiscourseSummaryInput
 } from '@/sources/discourse/level';
-import { isRecord } from '@/domain/forum/html';
-import { fetchWithTimeout, RequestCanceledError, type Fetcher, type RequestOptions } from '@/platform/network/request';
+import { isRecord } from '@/domain/shared/record';
+import {
+  fetchWithTimeout,
+  readTextResponse,
+  RequestCanceledError,
+  type Fetcher,
+  type RequestOptions
+} from '@/platform/network/request';
 import { ConnectLevelError, LINUXDO_CONNECT_HOME, parseLinuxDoConnectProgress } from './connectLevel';
 import { assertLinuxDoCurrentSession, linuxDoAccountRecheckError, LINUXDO_BASE_URL } from './protocol';
 
-const SNAPSHOT_KEY_PREFIX = 'linuxdo-level-snapshot:';
 const snapshotOperations = createKeyedSerialRunner<string>();
 
-type LinuxDoLevelRequirement = DiscourseLevelRequirement;
-
-type LinuxDoSummaryInput = DiscourseSummaryInput;
 type LinuxDoSnapshot = {
   username: string;
-  values: Partial<Record<LinuxDoLevelRequirement['key'], number>>;
+  values: Partial<Record<DiscourseLevelRequirement['key'], number>>;
 };
 type LevelBaseline = { kind: 'unseen' } | { kind: 'observed'; values: Record<string, unknown> };
 type LinuxDoCurrentUser = {
@@ -73,7 +75,7 @@ async function readConnectLevelSessionFingerprint() {
   return (await cookies?.readConnectLevelSessionFingerprint()) ?? null;
 }
 
-async function saveSnapshot(profile: LinuxDoLevelProfile, baseline: LevelBaseline) {
+async function saveSnapshot(username: string, profile: LinuxDoLevelProfile, baseline: LevelBaseline) {
   const isConnect = profile.source === 'connect';
   const previousOtherSource =
     baseline.kind === 'observed'
@@ -89,7 +91,7 @@ async function saveSnapshot(profile: LinuxDoLevelProfile, baseline: LevelBaselin
       ...currentRequirementValues(profile)
     }
   };
-  await AsyncStorage.setItem(`${SNAPSHOT_KEY_PREFIX}${profile.username}`, JSON.stringify(snapshot));
+  await saveLinuxDoLevelSnapshot(username, JSON.stringify(snapshot));
 }
 
 function connectSessionTokenFingerprint(token: string) {
@@ -206,19 +208,9 @@ function normalizeSummaryPayload(data: unknown) {
     user,
     username: summary.username || user.username
   };
-  const counts = [
-    'days_visited',
-    'topics_entered',
-    'posts_read_count',
-    'time_read',
-    'likes_given',
-    'likes_received',
-    'post_count',
-    'topic_count'
-  ];
   if (
     !(hasUsername(result) && hasTrustLevel(result)) &&
-    !counts.some((key) => discourseAccountCount(summary[key]) !== undefined)
+    !Object.values(activityFromSummary(summary)).some((count) => count !== undefined)
   ) {
     throw new Error('linux.do 等级数据格式不正确');
   }
@@ -235,7 +227,7 @@ function forumLevelResponseUrl(response: Response) {
 }
 
 async function fetchLinuxDoJson(path: string, options: LinuxDoRequestOptions) {
-  const response = await fetchWithTimeout(
+  const { response, text } = await fetchWithTimeout(
     `${LINUXDO_BASE_URL}${path}`,
     {
       headers: {
@@ -246,17 +238,15 @@ async function fetchLinuxDoJson(path: string, options: LinuxDoRequestOptions) {
         'User-Agent': await resolveWebViewUserAgent(options.userAgent, options.signal)
       }
     },
-    {
-      fetcher: options.fetcher,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs
+    options,
+    async (response) => {
+      if (path === '/session/current.json') {
+        const url = forumLevelResponseUrl(response);
+        if (url && url.pathname !== path) throw new Error('linux.do 当前会话接口返回了其他页面');
+      }
+      return readTextResponse(response);
     }
   );
-  if (path === '/session/current.json') {
-    const url = forumLevelResponseUrl(response);
-    if (url && url.pathname !== path) throw new Error('linux.do 当前会话接口返回了其他页面');
-  }
-  const text = await response.text();
   if (isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText: text })) {
     throw new LinuxDoCloudflareError(response);
   }
@@ -330,7 +320,7 @@ async function fetchCurrentUser(options: LinuxDoRequestOptions) {
   return { ...currentUser, response };
 }
 
-function mergeCurrentUser(summary: LinuxDoSummaryInput, currentUser: LinuxDoCurrentUser) {
+function mergeCurrentUser(summary: DiscourseSummaryInput, currentUser: LinuxDoCurrentUser) {
   const summaryUser = isRecord(summary.user) ? summary.user : {};
   const sessionTrustLevel = trustLevelFromRecord(currentUser.user);
   const mergedUser: Record<string, unknown> = {
@@ -348,12 +338,12 @@ function mergeCurrentUser(summary: LinuxDoSummaryInput, currentUser: LinuxDoCurr
   };
 }
 
-function hasTrustLevel(summary: LinuxDoSummaryInput) {
+function hasTrustLevel(summary: DiscourseSummaryInput) {
   const summaryUser = isRecord(summary.user) ? summary.user : {};
   return trustLevelFromRecord(summary) !== null || trustLevelFromRecord(summaryUser) !== null;
 }
 
-function hasUsername(summary: LinuxDoSummaryInput) {
+function hasUsername(summary: DiscourseSummaryInput) {
   return Boolean(usernameValue(summary.username));
 }
 
@@ -511,13 +501,13 @@ export async function getLinuxDoLevelProfile({
   }
   if (!username || !profile.requirements.length) return profile;
 
-  return snapshotOperations.run(username.toLowerCase(), async () => {
+  return snapshotOperations.run('profile:' + username.toLowerCase(), async () => {
     assertCurrent();
-    const raw = await AsyncStorage.getItem(`${SNAPSHOT_KEY_PREFIX}${username}`);
+    const raw = await readLinuxDoLevelSnapshot(username);
     assertCurrent();
     const snapshot = parseLevelBaseline(raw, username);
     const updated = withSnapshotChange(profile, snapshot);
-    await saveSnapshot(profile, snapshot);
+    await saveSnapshot(username, profile, snapshot);
     assertCurrent();
     return updated;
   });

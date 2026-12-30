@@ -7,12 +7,16 @@ import type { VideoPlayer } from 'expo-video';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Linking, Text, View } from 'react-native';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { TopicAudioSessionProvider, useTopicAudioControl } from '@/features/topic/media/TopicAudioSession';
+import {
+  TopicAudioSessionProvider,
+  useTopicAudioControl,
+  useTopicAudioSelection
+} from '@/features/topic/media/TopicAudioSession';
 import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJournal';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { MediaPlaybackSession, MediaPlaybackSessionContext } from '@/platform/media/mediaPlaybackSession';
 import { applyNetworkProxy } from '@/platform/network/networkProxy';
-import { getReadNetworkRuntimeSnapshot } from '@/platform/network/readNetworkRuntime';
+import { currentReadNetworkRuntimeGeneration } from '@/platform/network/readNetworkRuntime';
 import { ForumContentAudio } from '@/ui/content/ForumContentAudio';
 import { ForumContentVideo } from '@/ui/content/ForumContentVideo';
 import { createTheme } from '@/ui/theme/tokens';
@@ -222,18 +226,19 @@ function Audio({ id, uri, observation }: { id: string; uri: string; observation:
   const admission = useMemo(
     () => ({
       admitted: true,
-      attachmentKey: id,
       attemptId: id,
+      canRetry: false,
       failure: null,
       progress: () => {},
-      retry: () => {},
+      retry: () => false,
       settle: (outcome: 'displayed' | 'error') => {
         if (outcome === 'error') observation.errors.push(`${id} admission failed`);
       }
     }),
     [id, observation]
   );
-  const control = useTopicAudioControl({ admission, id, mediaContext: context, src: uri });
+  const audio = useTopicAudioSelection(id, context, true);
+  const control = useTopicAudioControl({ admission, audio, mediaContext: context, src: uri });
   useLayoutEffect(() => {
     observation.controls.set(id, control);
     observation.changed();
@@ -277,11 +282,7 @@ function Route({
   }, [observation, videoVisible]);
   return (
     <MediaPlaybackSessionContext.Provider value={session}>
-      <TopicAudioSessionProvider
-        active
-        paused={!foreground}
-        runtimeGeneration={getReadNetworkRuntimeSnapshot().generation}
-      >
+      <TopicAudioSessionProvider active paused={!foreground} runtimeGeneration={currentReadNetworkRuntimeGeneration()}>
         <Audio id="audio-a" uri={uris[1]!} observation={observation} />
         {audioVisible && <Audio id="audio-b" uri={uris[2]!} observation={observation} />}
         {videoVisible && (
@@ -323,8 +324,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
         playing: control.playing,
         playWhenReady: control.playWhenReady,
         position: control.position,
-        duration: control.duration,
-        error: control.error
+        duration: control.duration
       })),
       livePlayers: observation.live.size,
       players: [...observation.live.values()].map(({ player, ...record }) => ({
@@ -674,14 +674,12 @@ function Proof({ scenario }: { scenario: Scenario }) {
         );
         c.player.play();
         current(await until('C evicts only A', () => c.player.playing && !observation.live.has(back.player)));
+        const cDuration = c.player.duration;
+        const atEnd = () => Math.abs(c.player.currentTime - cDuration) <= 0.1;
         if (index === 0) {
-          c.player.currentTime = c.player.duration - 0.8;
-          current(
-            await until(
-              'C plays to the end',
-              () => c.player.status === 'idle' && c.player.currentTime >= c.player.duration - 0.1
-            )
-          );
+          check(Math.abs(cDuration - 18) < 0.5, 'Unexpected duration for the 18-second C clip');
+          c.player.currentTime = cDuration - 0.8;
+          current(await until('C plays to the end', () => c.player.status === 'idle' && atEnd()));
         }
         const hlsReturn = await switchTo(3);
         check(
@@ -705,10 +703,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
         if (index === 0) {
           setClip(4);
           current(await until('ended C reattaches', () => video() === c));
-          check(
-            !c.player.playing && c.loads === 1 && c.player.currentTime >= c.player.duration - 0.1,
-            'C lost the end position'
-          );
+          check(!c.player.playing && c.loads === 1 && atEnd(), 'C lost the end position');
           write.current('ended-rebound', { round: index });
           // Hold the paused frame for the host to check the displayed pattern.
           current(await delay(2_000));

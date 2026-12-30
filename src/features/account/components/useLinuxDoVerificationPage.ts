@@ -1,31 +1,34 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { AppState } from 'react-native';
+import type { LinuxDoVerificationEntry } from '../linuxDoOperation';
+import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
 import { LINUXDO_URL } from '@/domain/forum/sourceUrls';
 import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
-import { LOGIN_FORM_ADAPTERS } from '@/domain/session/loginFormAdapters';
-import { shouldOpenLinuxDoLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
+import { LOGIN_FORM_ADAPTERS } from '../loginFormAdapters';
 import {
+  LINUXDO_DOH_CHALLENGE_START_SCRIPT,
+  LINUXDO_DOH_FORUM_START_SCRIPT,
   LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT,
   LINUXDO_SESSION_INIT_OBSERVER_SCRIPT,
   LINUXDO_WEBVIEW_PROBE_SCRIPT
-} from '@/platform/network/loginWebViewScripts';
+} from '@/sources/loginWebViewScripts';
 import { useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import type { LinuxDoForumDocumentEvent, LinuxDoVerificationPageEvent } from '../useVerificationController';
 import type { LoginFormMessageHandler } from '../credentialFillSession';
 import { useLoginFormProbe } from './useLoginFormProbe';
 import { useWebViewLoadDeadline } from './useWebViewLoadDeadline';
+import { useLinuxDoPageLifecycle } from './useLinuxDoPageLifecycle';
 import {
   createLinuxDoVerificationDocument,
+  isMainChallenge,
+  LINUXDO_MAIN_CHALLENGE_URL,
   LINUXDO_CHALLENGE_URL as CHALLENGE_URL
 } from './linuxDoVerificationDocument';
 
 const FORUM_URL = LINUXDO_URL + '/latest';
-const GITHUB_AUTH_URL = LINUXDO_URL + '/auth/github';
-type Entry = 'account' | 'verification' | 'challenge' | 'returning';
+type Entry = 'account' | 'challenge' | 'returning';
 
 function isForumDocument(url: string) {
-  return url === LINUXDO_URL || url.startsWith(LINUXDO_URL + '/');
+  return url === LINUXDO_URL || (url.startsWith(LINUXDO_URL + '/') && !isMainChallenge(url));
 }
 
 function verificationPage(url: string): LinuxDoVerificationPageEvent['verificationPage'] {
@@ -43,10 +46,8 @@ function verificationPage(url: string): LinuxDoVerificationPageEvent['verificati
 }
 
 export type LinuxDoVerificationPageProps = {
-  appActive?: boolean;
   encryptedDns?: boolean;
   credentialAttempt: number;
-  githubAuthMode?: boolean;
   loginFormMode: boolean;
   linuxDoWebViewKey: number;
   linuxDoWebViewRef: RefObject<WebView | null>;
@@ -55,16 +56,15 @@ export type LinuxDoVerificationPageProps = {
   showLinuxDoPanel: boolean;
   webViewBlockMessage: string;
   handleLinuxDoNavigation: (request: LoginNavigationRequest) => boolean;
-  handleLinuxDoOAuthNavigation?: (request: LoginNavigationRequest) => boolean;
   onCheckLinuxDoCookie: () => void;
   onHandleLinuxDoMessage: (event: WebViewMessageEvent, webViewKey?: number) => void;
   onLoginFormMessage: LoginFormMessageHandler;
   onLoginFormDocumentRetired?: (attempt: number) => void;
-  onResetLinuxDoWebView: () => void;
-  onRetryRecovery?: () => void;
+  onResetLinuxDoWebView: (entry?: LinuxDoVerificationEntry) => void;
+  onRetryRecovery?: (entry?: LinuxDoVerificationEntry) => void;
   onSetLinuxDoWebViewError: (
     value: string,
-    webViewKey?: number,
+    webViewKey: number,
     credentialAttempt?: number,
     recoverableHttpStatus?: 429
   ) => void;
@@ -75,21 +75,19 @@ export type LinuxDoVerificationPageProps = {
 };
 
 export function useLinuxDoVerificationPage({
-  appActive,
   encryptedDns = false,
+  verificationEntry = 'cdk',
   dedicated,
   mountLinuxDoWebView,
   webViewBlockMessage,
   web,
   credentialAttempt,
-  githubAuthMode = false,
   loginFormMode,
   linuxDoWebViewKey: key,
   linuxDoWebViewRef,
   loadingLinuxDoPage,
   showLinuxDoPanel: visible,
   handleLinuxDoNavigation,
-  handleLinuxDoOAuthNavigation,
   onCheckLinuxDoCookie,
   onHandleLinuxDoMessage,
   onLoginFormMessage,
@@ -101,21 +99,22 @@ export function useLinuxDoVerificationPage({
   onVerificationPageEvent,
   onForumDocument,
   onDocumentNavigation
-}: LinuxDoVerificationPageProps & { dedicated: boolean; web: boolean }) {
-  // The panel outlives individual WebViews. Resolve the default entry with the network in effect at mount.
-  const [entry, setEntry] = useState<Entry>(dedicated ? 'verification' : 'account');
-  const account = loginFormMode || githubAuthMode;
-  const stage = account ? 'account' : entry === 'verification' ? (encryptedDns ? 'forum' : 'challenge') : entry;
+}: LinuxDoVerificationPageProps & { dedicated: boolean; web: boolean; verificationEntry?: LinuxDoVerificationEntry }) {
+  const [entry, setEntry] = useState<Entry>(dedicated ? 'challenge' : 'account');
+  const stage = loginFormMode ? 'account' : entry;
+  const mainSite = verificationEntry === 'main';
+  const mainChallenge = stage === 'challenge' && mainSite;
+  const challengeUrl = mainSite ? LINUXDO_MAIN_CHALLENGE_URL : CHALLENGE_URL;
   const [document] = useState(createLinuxDoVerificationDocument);
-  const [renderer, setRenderer] = useState<'usable' | 'slow' | 'remount-required'>('usable');
+  const [renderer, setRenderer] = useState<'usable' | 'slow' | 'remount-required' | 'no-challenge' | 'denied'>(
+    'usable'
+  );
   const needsRemount = renderer === 'remount-required';
-  const [observedAppActive, setObservedAppActive] = useState(() => AppState.currentState === 'active');
-  const effectiveAppActive = appActive ?? observedAppActive;
   // A network block can unmount the WebView and later reuse the same key.
   const mounted = mountLinuxDoWebView && !webViewBlockMessage;
   const active = visible && web && mounted && !needsRemount;
+  const trackPage = useLinuxDoPageLifecycle(active && stage !== 'account', key, mainSite ? 'forum-page' : 'cdk-page');
   const blocked = visible && web && mountLinuxDoWebView && !!webViewBlockMessage;
-  const openingForum = visible && web && stage === 'forum';
   const mount = useMemo(() => (active ? { key } : null), [active, key]);
   const currentMount = useRef(mount);
   const loadingRef = useRef(loadingLinuxDoPage);
@@ -124,7 +123,7 @@ export function useLinuxDoVerificationPage({
   const isCurrent = () => mount !== null && currentMount.current === mount;
   const form = useLoginFormProbe({
     adapter: LOGIN_FORM_ADAPTERS.linuxdo,
-    enabled: active && loginFormMode && !githubAuthMode,
+    enabled: active && loginFormMode,
     webViewKey: key,
     webViewRef: linuxDoWebViewRef,
     onRetired: onLoginFormDocumentRetired
@@ -136,43 +135,32 @@ export function useLinuxDoVerificationPage({
   ) =>
     onVerificationPageEvent?.({ ...fields, verificationAction: action, verificationPage: verificationPage(url) }, key);
 
-  useEffect(() => {
-    if (!githubAuthMode || !visible || appActive !== undefined) return;
-    setObservedAppActive(AppState.currentState === 'active');
-    const subscription = AppState.addEventListener('change', (nextState) => {
-      setObservedAppActive(nextState === 'active');
-    });
-    return () => subscription.remove();
-  }, [appActive, githubAuthMode, visible]);
-
   useLayoutEffect(() => {
     currentMount.current = mount;
     // Retire blocked documents without interrupting intentional cookie handoffs.
     if (blocked) onDocumentNavigation?.(key);
-    // Android can wait for DNS before reporting the initial navigation.
-    else if (openingForum) onForumDocument?.(key, 'navigation');
     return () => {
       currentMount.current = null;
     };
-  }, [blocked, key, mount, onDocumentNavigation, onForumDocument, openingForum]);
+  }, [blocked, key, mount, onDocumentNavigation]);
 
   useLayoutEffect(() => {
     lastProbeUrl.current = '';
     document.reset();
     setRenderer('usable');
-    if (!visible || account) setEntry(dedicated ? 'verification' : 'account');
-  }, [account, dedicated, document, key, mounted, visible, web]);
+    if (!visible || loginFormMode) setEntry(dedicated ? 'challenge' : 'account');
+  }, [dedicated, document, key, loginFormMode, mounted, visible, web]);
 
   // Both CDK and the forum can wait on DoH and ECH before WebView reports progress.
   const dohVerification = encryptedDns && stage !== 'account';
-  const waitForForum = dohVerification && stage !== 'challenge';
+  const waitForForum = dohVerification && stage === 'returning';
   const updateDeadline = useWebViewLoadDeadline({
-    enabled: active && (!githubAuthMode || effectiveAppActive),
+    enabled: active,
     loading: loadingLinuxDoPage,
     timeoutMs: dohVerification ? 30_000 : undefined,
     webViewKey: key,
     onTimeout: () => {
-      if (waitForForum) {
+      if (dohVerification) {
         setRenderer('slow');
         return;
       }
@@ -197,14 +185,16 @@ export function useLinuxDoVerificationPage({
     setLoading(false);
     onSetLinuxDoWebViewError(error, key, credentialAttempt);
   };
-  const restart = (next: Entry) => {
+  const restart = (next: Entry, target?: LinuxDoVerificationEntry) => {
+    currentMount.current = null;
     lastProbeUrl.current = '';
     updateDeadline(key, false);
     form.retire();
     setEntry(next);
-    onResetLinuxDoWebView();
+    onResetLinuxDoWebView(target);
   };
   const showHttpFailure = (statusCode: number, url: string) => {
+    if (mainChallenge && isMainChallenge(url) && statusCode === 404) return;
     // A 403 may be the interactive challenge itself; keep the site's page usable.
     if (statusCode === 429 && (stage === 'returning' || isForumDocument(url))) {
       form.retire();
@@ -216,32 +206,30 @@ export function useLinuxDoVerificationPage({
   };
 
   const probeScript = dohVerification ? LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT : LINUXDO_WEBVIEW_PROBE_SCRIPT;
+  const returnToForum = () => {
+    record('return-to-forum', mainSite ? challengeUrl : challengeUrl + 'login');
+    trackPage('page-return', challengeUrl);
+    onForumDocument?.(key, 'challenge-return');
+    updateDeadline(key, false);
+    setRenderer('usable');
+    setEntry('returning');
+    setLoading(true);
+  };
   const webViewProps = {
-    androidUseAppRequestHandler: stage !== 'account',
-    injectedJavaScriptBeforeContentLoaded: LINUXDO_SESSION_INIT_OBSERVER_SCRIPT,
-    injectedJavaScript: stage === 'challenge' ? probeScript : undefined,
+    injectedJavaScriptBeforeContentLoaded: waitForForum
+      ? LINUXDO_DOH_FORUM_START_SCRIPT
+      : dohVerification && !mainChallenge
+        ? LINUXDO_DOH_CHALLENGE_START_SCRIPT
+        : LINUXDO_SESSION_INIT_OBSERVER_SCRIPT,
+    injectedJavaScript: stage === 'challenge' && !mainSite ? probeScript : undefined,
     source: {
-      uri: githubAuthMode
-        ? GITHUB_AUTH_URL
-        : loginFormMode
-          ? LOGIN_FORM_ADAPTERS.linuxdo.loginUrl
-          : stage === 'challenge'
-            ? CHALLENGE_URL
-            : FORUM_URL
+      uri: loginFormMode ? LOGIN_FORM_ADAPTERS.linuxdo.loginUrl : stage === 'challenge' ? challengeUrl : FORUM_URL
     },
     onShouldStartLoadWithRequest: (request) => {
       if (!isCurrent()) return false;
-      const allowGitHubOAuth =
-        githubAuthMode &&
-        !dedicated &&
-        stage === 'account' &&
-        shouldOpenLinuxDoLoginWebViewUrl(request.url, 'github-oauth') &&
-        !shouldOpenLinuxDoLoginWebViewUrl(request.url, 'default');
-      const allowed =
-        githubAuthMode && handleLinuxDoOAuthNavigation
-          ? handleLinuxDoOAuthNavigation(request)
-          : allowGitHubOAuth || handleLinuxDoNavigation(request);
+      const allowed = handleLinuxDoNavigation(request);
       if (allowed && request.isTopFrame !== false) {
+        trackPage('page-nav', request.url);
         form.retire();
         onDocumentNavigation?.(key, request.url);
         if (isForumDocument(request.url)) onForumDocument?.(key, 'navigation');
@@ -251,6 +239,7 @@ export function useLinuxDoVerificationPage({
     onMainFrameLoadStart: () => {
       if (!isCurrent()) return;
       document.mainFrameStarted();
+      if (mainChallenge) setRenderer('usable');
       lastProbeUrl.current = '';
       form.retire();
     },
@@ -263,9 +252,11 @@ export function useLinuxDoVerificationPage({
       const isLoading = event?.nativeEvent.loading !== false;
       if (isLoading || (url && url.split('#', 1)[0] !== lastProbeUrl.current)) lastProbeUrl.current = '';
       if (isForumDocument(url)) onForumDocument?.(key, 'navigation');
+      if (mainChallenge && isLoading) setRenderer('usable');
       const started = document.started(url, isLoading, stage === 'challenge');
-      if (started.logChallengeEntry) record('challenge-open', CHALLENGE_URL);
+      if (started.logChallengeEntry) record('challenge-open', challengeUrl);
       record('load-start', url);
+      trackPage('page-start', url);
       if (started.httpStatus !== undefined) showHttpFailure(started.httpStatus, url);
       else if (!started.hasLoadError) onSetLinuxDoWebViewError('', key, credentialAttempt);
       setLoading(isLoading && !started.hasLoadError);
@@ -276,11 +267,16 @@ export function useLinuxDoVerificationPage({
       const syntheticError = 'code' in event.nativeEvent;
       const { hasLoadError, httpStatus } = document.finished(url, syntheticError);
       record('load-end', url, { hasLoadError });
+      trackPage(hasLoadError ? 'page-error' : 'page-end', url);
       setLoading(false);
       if (httpStatus !== undefined) showHttpFailure(httpStatus, url);
       else if (!hasLoadError) onSetLinuxDoWebViewError('', key, credentialAttempt);
-      // CDK relies on native success-only injection, not Android's synthetic error finish.
-      if (stage === 'challenge') return;
+      if (stage === 'challenge') {
+        // WebView can report a normal main-site 404 through onHttpError before this finish.
+        if (mainChallenge && !syntheticError && document.documentUrl === url && isMainChallenge(url))
+          linuxDoWebViewRef.current?.injectJavaScript(probeScript);
+        return;
+      }
       if (!syntheticError && isForumDocument(url)) {
         const normalizedUrl = url.split('#', 1)[0];
         if (lastProbeUrl.current !== normalizedUrl) {
@@ -296,12 +292,23 @@ export function useLinuxDoVerificationPage({
       const result =
         isForumDocument(document.documentUrl) && isForumDocument(url)
           ? 'unrelated'
-          : document.challengeMessage(event.nativeEvent.data, url, stage === 'challenge');
+          : document.challengeMessage(
+              event.nativeEvent.data,
+              url,
+              stage === 'challenge' && verificationEntry,
+              linuxDoWebViewRef.current
+            );
       if (result === 'returned') {
-        record('return-to-forum', CHALLENGE_URL + 'login');
-        onForumDocument?.(key, 'challenge-return');
-        setEntry('returning');
-        setLoading(true);
+        returnToForum();
+        return;
+      }
+      if (
+        result === 'challenge' ||
+        result === 'no-challenge' ||
+        result === 'denied' ||
+        (mainChallenge && result === 'checking')
+      ) {
+        setRenderer(result === 'no-challenge' || result === 'denied' ? result : 'usable');
         return;
       }
       if (result === 'ignored-first') record('message-ignored', url);
@@ -335,7 +342,7 @@ export function useLinuxDoVerificationPage({
         hasLoadError: true,
         isDocumentUrlMatch: document.documentUrl === url
       });
-      if (!document.httpFailed(url, statusCode)) return;
+      if (!document.httpFailed(url, statusCode, event.nativeEvent.hasCfMitigatedChallenge)) return;
       setLoading(false);
       showHttpFailure(statusCode, url);
     },
@@ -346,6 +353,10 @@ export function useLinuxDoVerificationPage({
     }
   } satisfies WebViewProps;
   const check = () => {
+    if (mainChallenge) {
+      if (renderer === 'no-challenge' && isCurrent()) returnToForum();
+      return;
+    }
     // The user can request verification while subresources are still loading.
     // Keep load-end injection armed in case the document wasn't ready yet.
     if (waitForForum && isCurrent() && !lastProbeUrl.current && isForumDocument(document.documentUrl)) {
@@ -357,16 +368,24 @@ export function useLinuxDoVerificationPage({
     active,
     check,
     stage,
+    mainSite,
+    mainChallenge,
+    noChallenge: renderer === 'no-challenge',
+    denied: renderer === 'denied',
     needsRemount,
-    slow: waitForForum && renderer === 'slow',
-    openWebsite: () => restart('verification'),
-    openAlternate: () => {
-      record('alternate-manual', CHALLENGE_URL);
-      restart('challenge');
-    },
+    slow: dohVerification && renderer === 'slow',
+    openWebsite: () => restart('challenge'),
     refresh: () => restart(entry === 'returning' ? 'challenge' : entry),
+    switchEntry: () => {
+      const target = mainSite ? 'cdk' : 'main';
+      if (web) restart('challenge', target);
+      else {
+        setEntry('challenge');
+        onRetryRecovery?.(target);
+      }
+    },
     retryRecovery: () => {
-      setEntry('verification');
+      setEntry('challenge');
       onRetryRecovery?.();
     },
     webViewProps

@@ -1,4 +1,5 @@
 import { resolveNewScratchOutput } from './scratch-output.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { assertSameInstalledApk, readInstalledDeviceApk } from './device-apk-install.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -56,6 +57,16 @@ export function startupEvents(log) {
   return events;
 }
 
+export function startupTimings(events) {
+  if (new Set(events.map((event) => event.processSessionId)).size !== 1)
+    return { phases: {}, timingError: 'Process evidence is missing, mixed or reused' };
+  if (new Set(events.map((event) => event.state)).size !== events.length)
+    return { phases: {}, timingError: 'A startup phase was recorded more than once' };
+  if (events.some((event) => event.buildId !== events[0].buildId))
+    return { phases: {}, timingError: 'Build changed during benchmark' };
+  return { phases: Object.fromEntries(events.map((event) => [event.state, event.elapsedMs])) };
+}
+
 export function timingSummary(values) {
   const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
   if (!sorted.length) return { count: 0 };
@@ -66,6 +77,16 @@ export function timingSummary(values) {
     p90: sorted[Math.ceil(sorted.length * 0.9) - 1],
     worst: sorted.at(-1)
   };
+}
+
+function feedOutcome(events) {
+  return (
+    ['content', 'empty', 'error'].find((kind) => events.some(({ state }) => state === `feed-${kind}`)) ?? 'missing'
+  );
+}
+
+function hasStartupEvidence(events) {
+  return events.some(({ state }) => state === 'feed-terminal') && events.some(({ state }) => state === 'page-ready');
 }
 
 export async function checkColdStart() {
@@ -84,8 +105,10 @@ export async function checkColdStart() {
   if (![batches, runs].every((n) => Number.isSafeInteger(n) && n > 0 && n <= 30)) throw new Error('Invalid run count');
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const output = resolveNewScratchOutput(path.join(root, '.codex-tmp'), values.output);
+  const env = unsignedReleaseChildEnv(process.env, {});
   const adb = (...args) =>
     execFileSync('adb', ['-s', values.serial, ...args], {
+      env,
       encoding: 'utf8',
       timeout: 60_000,
       maxBuffer: 8 * 1024 * 1024
@@ -125,26 +148,25 @@ export async function checkColdStart() {
       if (!/^\d+$/u.test(pid)) throw new Error('Missing single app PID');
       if (pids.has(pid)) throw new Error('App PID was reused during the benchmark');
       pids.add(pid);
-      let events;
+      let events = [];
       const deadline = performance.now() + 35_000;
       do {
-        events = startupEvents(adb('logcat', '-d', `--pid=${pid}`, '-s', 'WzStartup:I', 'WzStartupSummary:I', '*:S'));
-        if (
-          events.some((event) => event.state === 'feed-terminal') &&
-          events.some((event) => event.state === 'page-ready')
-        )
+        const observed = startupEvents(
+          adb('logcat', '-d', `--pid=${pid}`, '-s', 'WzStartup:I', 'WzStartupSummary:I', '*:S')
+        );
+        // The native summary can follow both mandatory markers. Keep their evidence
+        // if logcat rotates while waiting for a missing content, empty or error phase.
+        if (hasStartupEvidence(observed) || !hasStartupEvidence(events)) events = observed;
+        if (hasStartupEvidence(events) && (feedOutcome(events) !== 'missing' || startupTimings(events).timingError))
           break;
         await delay(500);
       } while (performance.now() < deadline);
-      const processIds = new Set(events.map((event) => event.processSessionId));
-      if (processIds.size !== 1 || processes.has(events[0]?.processSessionId))
-        throw new Error('Process evidence is missing, mixed or reused');
+      const { phases, timingError } = startupTimings(events);
+      if (timingError) throw new Error(timingError);
+      if (processes.has(events[0].processSessionId)) throw new Error('Process evidence is missing, mixed or reused');
       processes.add(events[0].processSessionId);
-      if (new Set(events.map((event) => event.state)).size !== events.length)
-        throw new Error('A startup phase was recorded more than once');
       buildId ??= events[0].buildId;
-      if (events.some((event) => event.buildId !== buildId)) throw new Error('Build changed during benchmark');
-      const phases = Object.fromEntries(events.map((event) => [event.state, event.elapsedMs]));
+      if (events[0].buildId !== buildId) throw new Error('Build changed during benchmark');
       if (!Number.isFinite(phases['page-ready'])) throw new Error('Page never became ready');
       if (adb('shell', 'pidof', packageName).trim() !== pid) throw new Error('App exited during startup');
       if (!Number.isFinite(phases['feed-terminal'])) throw new Error('Feed never reached its terminal state');
@@ -155,6 +177,7 @@ export async function checkColdStart() {
         buildId,
         processSessionId: events[0].processSessionId,
         systemDisplayMs: Number(launch.match(/TotalTime:\s*(\d+)/u)?.[1]),
+        feedOutcome: feedOutcome(events),
         phases
       };
       result.samples.push(sample);
@@ -166,8 +189,11 @@ export async function checkColdStart() {
       await delay(5_000);
     }
     const samples = result.samples.filter((sample) => sample.batch === batch);
+    const feedOutcomes = { content: 0, empty: 0, error: 0, missing: 0 };
+    for (const sample of samples) feedOutcomes[sample.feedOutcome]++;
     result.summaries.push({
       batch,
+      feedOutcomes,
       systemDisplayMs: timingSummary(samples.map((s) => s.systemDisplayMs)),
       pageReadyMs: timingSummary(samples.map((s) => s.phases['page-ready'])),
       feedContentMs: timingSummary(samples.map((s) => s.phases['feed-content'])),

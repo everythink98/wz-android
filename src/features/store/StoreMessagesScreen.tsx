@@ -17,6 +17,11 @@ function messageKey(item: StoreMessage) {
   return item.id;
 }
 
+function mergeMessage(previous: StoreMessage | undefined, next: StoreMessage) {
+  // A duplicate on a later page can predate a confirmed read on this list.
+  return previous?.isRead === true && next.isRead !== true ? { ...next, isRead: true } : next;
+}
+
 function messageDestination({ link, messageType }: StoreMessage): StoreDestination | undefined {
   if (!link) return;
   const url = link.startsWith('/') ? STORE_ORIGIN + link : link;
@@ -36,7 +41,8 @@ export function StoreMessagesScreen() {
     'messages',
     'system',
     (page, signal) => gateway.messages(page, signal),
-    messageKey
+    messageKey,
+    mergeMessage
   );
   const { applyReceipt } = collection;
   const refreshFailed = collection.query.isRefetchError;

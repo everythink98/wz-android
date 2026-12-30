@@ -4,7 +4,8 @@ import * as Clipboard from 'expo-clipboard';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { forumSelectionTokenForInlineText } from '@/domain/forum/topicContentSplit';
 import { linuxDoEmojiParts, LinuxDoTitleParts } from '@/ui/text/LinuxDoEmoji';
-import { type TopicSelectionItem, useTopicSelectionRowRef } from '../selection/TopicSelectionSurface';
+import type { TopicSelectionItem } from '../model/topicListModel';
+import { useTopicSelectionRowRef } from '../selection/TopicSelectionSurface';
 import type { TopicStyles } from '../styles';
 
 export function useOpeningTitle(

@@ -93,13 +93,13 @@ export function validateOperations(entries = operations) {
   }
 }
 
-export function impactIndex() {
+export function impactIndex(cleanup = source('docs/code-cleanup-map.md')) {
   validateRoutes();
   validateOperations();
   const index = new Map(
     Object.entries(routes).map(([id, { title, owners, tests, aliases = [] }]) => [
       id,
-      { id, title, owners, tests, aliases, siteOwners: [], visual: [], live: [], issues: [], offline: [] }
+      { id, title, owners, tests: [...tests], aliases, siteOwners: [], visual: [], live: [], issues: [], offline: [] }
     ])
   );
   function add(id, field, value) {
@@ -109,6 +109,7 @@ export function impactIndex() {
   for (const op of operations)
     for (const id of op.capabilityIds) {
       for (const owner of op.owners) add(id, 'siteOwners', owner);
+      for (const file of op.tests) add(id, 'tests', file);
     }
   visualReferences(add);
   for (const [name, { ids }] of Object.entries(offlineCapabilities)) {
@@ -126,7 +127,7 @@ export function impactIndex() {
     }
   }
   let group = '';
-  for (const row of source('docs/code-cleanup-map.md').split(/\r?\n/)) {
+  for (const row of cleanup.split(/\r?\n/)) {
     if (row.startsWith('## ')) group = row.slice(3);
     if (group.includes('M-13') && row.startsWith('| ')) {
       const [, name, , , owners] = row.split('|');
@@ -134,7 +135,7 @@ export function impactIndex() {
     }
     if (row.startsWith('### ')) group = row.slice(4).split('（')[0];
     const [, entry, title, , , related] = row.split('|');
-    if (!entry?.trim().startsWith('`REG-') || !related) continue;
+    if (!entry?.trim().startsWith('`REG-') || !/\b(OPEN|EVIDENCE_GAP)\b/.test(entry) || !related) continue;
     for (const { id } of capabilityReferences(related))
       add(id, 'issues', `${entry.replaceAll('`', '').trim()} ${title.trim()} · ${group}`);
   }
@@ -146,7 +147,9 @@ export function sourceLookup(index, graph = analyzeArchitecture(path.join(root, 
   return (target) => {
     const { paths, missing } = lookup([target]);
     const related = [];
+    const testFor = [];
     for (const route of index) {
+      if (route.tests?.includes(target)) testFor.push(route.id);
       let shortest;
       for (const owner of [...route.owners, ...(route.siteOwners || [])]) {
         if (!owner.startsWith('src/')) continue;
@@ -158,15 +161,18 @@ export function sourceLookup(index, graph = analyzeArchitecture(path.join(root, 
     }
     related.sort((a, b) => a.distance - b.distance);
     const tests = [...paths]
-      .filter(([file, chain]) => chain.length <= 2 && /\.test\.tsx?$/.test(file))
+      .filter(([file, chain]) => chain.length <= 2 && 'src/' + file !== target && /\.test\.tsx?$/.test(file))
       .map(([file]) => 'src/' + file);
+    const unmapped = related.length === 0 && testFor.length === 0;
     return {
       target,
       missing,
       tests,
+      ...(testFor.length ? { testFor } : {}),
       direct: related.filter((r) => r.distance <= 1),
       indirect: related.filter((r) => r.distance > 1),
-      unmapped: related.length === 0
+      unmapped,
+      ...(unmapped || missing.length ? { fallback: 'npm run verify' } : {})
     };
   };
 }
@@ -208,7 +214,9 @@ if (import.meta.main) {
         if (statusOnly) continue;
         console.log(row.check);
         console.log('实现', ...row.owners);
-        console.log('npm test --', ...row.tests);
+        for (const [ui, files] of Map.groupBy(row.tests, (file) => file.startsWith('tests/ui/'))) {
+          console.log(ui ? 'npm run test:ui -- --runTestsByPath' : 'npm test --', ...files);
+        }
       }
     }
     if (!matches.length) {
@@ -219,14 +227,9 @@ if (import.meta.main) {
     const index = impactIndex();
     const relative = path.relative(root, path.resolve(root, query)).replaceAll('\\', '/');
     const impact = relative.startsWith('src/') ? sourceLookup(index)(relative) : undefined;
-    const relatedOperations = operations.filter((row) => row.owners.includes(relative));
+    const relatedOperations = operations.filter((row) => row.owners.includes(relative) || row.tests.includes(relative));
     if (impact) impact.operations = relatedOperations;
     const results = impact ? [] : findImpact(index, relative.startsWith('../') ? query : relative);
-    const byTest = impact ? index.filter((row) => row.tests.includes(relative)).map((row) => row.id) : [];
-    if (byTest.length) {
-      impact.testFor = byTest;
-      impact.unmapped = false;
-    }
     if (values.json) console.log(JSON.stringify(impact || results, null, 2));
     else {
       if (impact) {
@@ -240,8 +243,8 @@ if (import.meta.main) {
           ['间接引用', impact.indirect]
         ])
           if (links.length) console.log(label, links.map((link) => link.route.id).join(' '));
-        if (byTest.length) console.log('对应测试', ...byTest);
-        else if (impact.unmapped) console.log('尚未建立能力关联，不能据此判定没有测试。');
+        if (impact.testFor) console.log('对应测试', ...impact.testFor);
+        if (impact.fallback) console.log('范围未完整映射，请扩大到完整离线验收', impact.fallback);
       } else if (results.length === 1) {
         const [{ id, title, live, issues }] = results;
         const actions = routes[id].actions?.filter((action) =>

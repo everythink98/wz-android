@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CurrentNetworkProxyStatus } from '@/platform/network/useNetworkProxyRuntime';
 import { cookieNamesFromHeader } from '@/platform/network/cookieHeaderNames';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
-import { buildSiteLogoutScript, type Stage2ResultMessage } from '@/platform/network/customLoginScripts';
+import { buildSiteLogoutScript, type Stage2ResultMessage } from './customLoginScripts';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
+import { AccountSessionWritePendingError } from '@/platform/storage/accountSessionStore';
 import type { SessionSite } from '@/domain/session/siteSessionState';
 import { sourceCatalog, type Source } from '@/domain/forum/sourceCatalog';
 import {
@@ -19,7 +20,7 @@ import {
 import type { useAccountStatusController } from './useAccountStatusController';
 import type { useSessionController } from './useSessionController';
 import type { CleanAuthSubmitRequest } from './components/CleanAuthSubmitWebView';
-import { readAccountSessionSnapshot, nodeSeekLoginCookies } from './accountSessionSnapshot';
+import { nodeSeekLoginCookies } from './accountSessionSnapshot';
 import { isVerificationRequiredResult } from './useAccountReconciliation';
 
 type SiteLogout = {
@@ -36,11 +37,14 @@ async function readNodeSeekSessionNames() {
 }
 
 type LogoutInputs = {
-  status: Pick<ReturnType<typeof useAccountStatusController>, 'beginAccountSessionClear' | 'setLogoutPending'>;
+  status: Pick<
+    ReturnType<typeof useAccountStatusController>,
+    'beginAccountSessionClear' | 'setLogoutPending' | 'readAccountSessionSnapshot'
+  >;
   readSessionRuntimeSnapshot: (source: SessionSite) => SessionRuntimeSnapshot;
   registry: ReturnType<typeof createAuthSurfaceRegistry>;
   owner: AbortSignal;
-  ensureNetworkProxyReadyForAuth: () => Promise<void>;
+  acquireLogoutRoute: () => Promise<AbortSignal | void>;
   cancelLinuxDoBrowserHandoff: () => void;
   clearManagedLoginState: ReturnType<typeof useSessionController>['clearManagedLoginState'];
   setLinuxDoBarrier: (blocked: true, reason: 'explicit-clear') => Promise<void>;
@@ -88,7 +92,7 @@ export function useSiteLogout({
       readSessionRuntimeSnapshot,
       registry,
       owner,
-      ensureNetworkProxyReadyForAuth,
+      acquireLogoutRoute,
       cancelLinuxDoBrowserHandoff,
       clearManagedLoginState,
       setLinuxDoBarrier,
@@ -99,7 +103,7 @@ export function useSiteLogout({
       offerAccountVerification
     }: LogoutInputs
   ) => {
-    const { beginAccountSessionClear, setLogoutPending } = status;
+    const { beginAccountSessionClear, setLogoutPending, readAccountSessionSnapshot } = status;
     if (notifyIfLoggingOut(site)) return;
     if (readAccountSessionSnapshot(site).logoutPending) {
       const result = await checkSiteAccount(site);
@@ -125,9 +129,19 @@ export function useSiteLogout({
     const ownsIdentity = (current: SessionRuntimeSnapshot) =>
       !owner.aborted && siteLogoutRef.current[site]?.request === request && isSameSessionScope(current, snapshot);
     const ownsLogoutIdentity = () => ownsIdentity(readSessionRuntimeSnapshot(site));
+    let route: AbortSignal | void = undefined;
+    const onRouteChange = () => {
+      const current = siteLogoutRef.current[site];
+      if (current?.request === request) interruptLogout(current, 'stale');
+    };
     const isCurrent = () => {
       const current = readSessionRuntimeSnapshot(site);
-      return ownsIdentity(current) && current.sourceEnabled === true && registry.preparations[site] === preparation;
+      return (
+        !route?.aborted &&
+        ownsIdentity(current) &&
+        current.sourceEnabled === true &&
+        registry.preparations[site] === preparation
+      );
     };
     const submission = Promise.withResolvers<Stage2ResultMessage | undefined>();
     const trace = beginDiagnosticTrace('credential', 'site-logout', { source: site });
@@ -140,7 +154,8 @@ export function useSiteLogout({
     setSiteLogout(site, { ...operation, phase: 'preparing' });
     try {
       try {
-        await ensureNetworkProxyReadyForAuth();
+        route = await acquireLogoutRoute();
+        route?.addEventListener('abort', onRouteChange, { once: true });
         if (site === 'linuxdo' && isCurrent()) {
           cancelLinuxDoBrowserHandoff();
           await setLinuxDoBarrier(true, 'explicit-clear');
@@ -150,15 +165,20 @@ export function useSiteLogout({
         if (isCurrent() && !(await setLogoutPending(site, true, ownsLogoutIdentity)))
           throw new Error('本机退出记录未保存');
         if (!isCurrent()) {
+          finishDiagnosticTrace(trace, 'stale', { source: site, didAttemptWrite: false });
           await rollback();
           return;
         }
         const blockMessage = readLiveNetworkProxyStatus().blockMessage;
         if (blockMessage) throw new Error(blockMessage);
-      } catch {
+      } catch (error) {
         finishDiagnosticTrace(trace, 'failure', { source: site, didAttemptWrite: false });
-        await rollback().catch(() => undefined);
-        notify('未能打开原站的退出会话，请稍后重试。');
+        if (error instanceof AccountSessionWritePendingError) {
+          notify('本机记录仍在保存，未向原站发送退出请求，请稍后核对账号。');
+          return;
+        }
+        if (readAccountSessionSnapshot(site).logoutPending) await rollback().catch(() => undefined);
+        notify('未向原站发送退出请求，请稍后重试。');
         return;
       }
       setSiteLogout(site, { ...operation, phase: 'awaiting-dispatch' });
@@ -208,6 +228,7 @@ export function useSiteLogout({
       if (isCurrent())
         notify(remotelySignedOut ? '原站已退出，本机登录状态清理未完成。' : '暂时无法确认原站是否已退出。');
     } finally {
+      route?.removeEventListener('abort', onRouteChange);
       const shouldOffer = verifyAfterClose && isCurrent();
       if (!owner.aborted && siteLogoutRef.current[site]?.request === request) {
         try {
@@ -252,7 +273,15 @@ export function useSiteLogout({
       finishDiagnosticTrace(current.trace, result.outcome === 'logout-submit' ? 'success' : 'partial', {
         source: result.site,
         didAttemptWrite: result.writeSent,
-        reason: 'reason' in result && result.reason === 'cf-challenge' ? 'verification_required' : undefined,
+        reason: !('reason' in result)
+          ? undefined
+          : result.reason === 'cf-challenge'
+            ? 'verification_required'
+            : result.reason === 'network-error'
+              ? 'network_error'
+              : result.reason === 'timeout'
+                ? 'timeout'
+                : undefined,
         status: 'status' in result ? result.status : undefined,
         accountEvidence: result.outcome === 'logout-submit' ? result.receipt : undefined
       });
@@ -260,17 +289,10 @@ export function useSiteLogout({
     },
     [setSiteLogout]
   );
-  const logoutProxyBlocked = Boolean(webViewBlockMessage || readLiveNetworkProxyStatus().blockMessage);
-  useEffect(() => {
-    for (const current of Object.values(siteLogouts)) {
-      if (siteLogoutRef.current[current.request.site] !== current) continue;
+  const interruptLogout = useCallback(
+    (current: SiteLogout, reason: 'source_disabled' | 'stale') => {
       const { site, attemptId } = current.request;
-      if (current.phase === 'checking') {
-        current.resolve(current.result);
-        continue;
-      }
-      const disabled = !enabledSessionSources.includes(site);
-      if (!disabled && !logoutProxyBlocked) continue;
+      // Preparation checks its route after saving. Once dispatched, only a receipt can settle a write.
       if (current.phase === 'awaiting-dispatch') {
         onSiteLogoutResult({
           type: 'stage2-result',
@@ -281,14 +303,24 @@ export function useSiteLogout({
           writeSent: false
         });
       } else if (current.phase === 'submitting') {
-        finishDiagnosticTrace(current.trace, 'stale', {
-          source: current.request.site,
-          reason: disabled ? 'source_disabled' : 'stale'
-        });
+        finishDiagnosticTrace(current.trace, 'stale', { source: site, reason });
         setSiteLogout(site, { ...current, phase: 'checking' });
       }
+    },
+    [onSiteLogoutResult, setSiteLogout]
+  );
+  const logoutProxyBlocked = Boolean(webViewBlockMessage || readLiveNetworkProxyStatus().blockMessage);
+  useEffect(() => {
+    for (const current of Object.values(siteLogouts)) {
+      if (siteLogoutRef.current[current.request.site] !== current) continue;
+      if (current.phase === 'checking') {
+        current.resolve(current.result);
+        continue;
+      }
+      const disabled = !enabledSessionSources.includes(current.request.site);
+      if (disabled || logoutProxyBlocked) interruptLogout(current, disabled ? 'source_disabled' : 'stale');
     }
-  }, [enabledSessionSources, logoutProxyBlocked, onSiteLogoutResult, siteLogouts, setSiteLogout]);
+  }, [enabledSessionSources, logoutProxyBlocked, interruptLogout, siteLogouts]);
 
   const logouts = logoutProxyBlocked
     ? []

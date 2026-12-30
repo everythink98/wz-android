@@ -8,50 +8,45 @@ import {
   useState,
   useSyncExternalStore
 } from 'react';
-import { CancelledError, isCancelledError } from '@tanstack/react-query';
 import type { WebView } from 'react-native-webview';
 import { type Fetcher } from '@/platform/network/request';
 import type { CurrentNetworkProxyStatus, NetworkReads } from '@/platform/network/useNetworkProxyRuntime';
-import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
 import { createReadGateway } from '@/sources/readGateway';
-import { type ScopedSiteSessionEvent, type SessionSite } from '@/domain/session/siteSessionState';
+import type { AccountCheckAction, SessionSite } from '@/domain/session/siteSessionState';
 import { sessionSources, sourceCatalog, sourcesInCatalogOrder, type Source } from '@/domain/forum/sourceCatalog';
 import {
   accountSurfaceSource,
-  trackAuthReconciliation,
+  advanceAuthSurfaceGeneration,
   closeAccountNavigationSurfaces,
   closeDisabledSourceSurfaces,
   closeOtherAuthSurfaces,
   createAuthSurfaceRegistry,
   discardLinuxDoHandoffs,
-  finishAuthSurface,
-  hasOpenAuthDocument,
   isAuthSurfaceVisible,
   needsAccountHandoff,
+  openSurfacePreparation,
   pendingAuthHandoff,
-  prepareLinuxDoSurfaceOpen,
   promoteUnresolvedReconciliations,
   showAuthSurface,
-  takeLinuxDoCompanionHandoffs,
   type AccountSurface,
   type AuthSurface,
-  type AuthSurfaceCloseReason,
-  type AuthSurfaceHandoff,
-  type AuthSurfaceTicket
+  type AuthSurfaceCloseReason
 } from '@/domain/session/authSurfaceCoordinator';
 import type { AccountReconcileResult, CredentialSite, LinuxDoReadingRecovery } from '@/domain/session/sessionContracts';
-import type { LinuxDoVerificationRequest, ReadRecovery } from '@/platform/query/readRecovery';
+import type { LinuxDoVerificationRequest, RequestReadVerification } from '@/forum/readRecovery';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import type { NodeSeekAccountOverview } from '@/domain/forum/accountData';
 import { isSameSessionScope } from '@/domain/session/writableSessionGate';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { subscribeBackground } from '@/ui/hooks/useScopedVisit';
 import { initializeRef } from '@/ui/hooks/initializeRef';
 import { RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
-import { useAccountStatusController } from './useAccountStatusController';
+import { useAccountOwner, useAccountStatusController } from './useAccountStatusController';
 import { useLocalIdentityRestore } from './useLocalIdentityRestore';
 import { createLinuxDoCookieHandoff } from './linuxDoCookieHandoff';
 import { useLinuxDoPacketAuthorization } from './useLinuxDoPacketAuthorization';
@@ -59,24 +54,29 @@ import { useLinuxDoLevel } from './useLinuxDoLevel';
 import { useLoginClearCommands } from './useLoginClearCommands';
 import { useNodeSeekLoginPanel } from './useNodeSeekLoginPanel';
 import { useAccountCredentialController } from './useAccountCredentialController';
-import { useCustomLoginController, type DiscourseAuthRedirectInput } from './useCustomLoginController';
-import type { LoginWebViewFailureReason } from './credentialDiagnostics';
+import {
+  createCustomLoginSession,
+  useCustomLoginController,
+  type DiscourseAuthRedirectInput
+} from './useCustomLoginController';
 import { useNodeImageAuthController } from './useNodeImageAuthController';
 import { invalidateLinuxDoCreditQueries, useLinuxDoCreditAuthController } from './useLinuxDoCreditAuthController';
 import { useStoreAccess } from './useStoreAccess';
 import { useNodeSeekRecoveryIntent } from './useNodeSeekRecoveryIntent';
 import { useSessionController } from './useSessionController';
 import { useLinuxDoReadingRuntime } from './useLinuxDoReadingRuntime';
-import { useVerificationController, type LinuxDoRecoveryPanel } from './useVerificationController';
+import { recoveryStatus } from './linuxDoReadRecovery';
+import { useLinuxDoOperation } from './linuxDoOperation';
+import { useVerificationController } from './useVerificationController';
 import { useAccountVerification } from './useAccountVerification';
 import { beginVerificationDocument } from './verificationDocument';
 import type { AccountRuntime } from './accountCapabilities';
 import { AccountHosts, type AccountHostsProps } from './AccountHosts';
-import { readAccountSessionSnapshot } from './accountSessionSnapshot';
+import { useQueryClient } from '@tanstack/react-query';
 import { useAccountSessionAccess } from './useAccountSessionAccess';
 import { useAccountSessionRequests } from './useAccountSessionRequests';
 import { useNodeSeekAttendance } from './useNodeSeekAttendance';
-import { useAccountReconciliation, unknownReconcileResult } from './useAccountReconciliation';
+import { useAccountReconciliation } from './useAccountReconciliation';
 import { useAccountCenterCommands } from './useAccountCenterCommands';
 import { useSiteLogout } from './useSiteLogout';
 import { useAuthSurfacePreparation } from './useAuthSurfacePreparation';
@@ -84,6 +84,7 @@ import { useLinuxDoCookieBarrier } from './useLinuxDoCookieBarrier';
 
 type LinuxDoRecoveryRoute = { key: string; tab: boolean; reading: boolean };
 type LinuxDoRecoveryNavigation = {
+  // Stable throughout one visit. Returning to the same key publishes a new snapshot.
   getPublishedRoute: () => LinuxDoRecoveryRoute | undefined;
   getRoute: () => LinuxDoRecoveryRoute | undefined;
   hasRoute: (key: string) => boolean;
@@ -109,6 +110,7 @@ export function useAccountRuntime({
   proxyEnabled,
   readCurrentNetworkProxyStatus,
   networkReads,
+  restoreNetwork,
   readerDataLoaded,
   recoveryNavigation,
   hasCommittedSourceSettings,
@@ -136,6 +138,7 @@ export function useAccountRuntime({
   proxyEnabled: boolean;
   readCurrentNetworkProxyStatus: () => CurrentNetworkProxyStatus;
   networkReads?: NetworkReads;
+  restoreNetwork?: string | null;
   readerDataLoaded: boolean;
   recoveryNavigation: LinuxDoRecoveryNavigation;
   moreSectionActive: boolean;
@@ -154,9 +157,8 @@ export function useAccountRuntime({
   const nodeSeekBrowserWebViewRef = useRef<WebView>(null);
   const linuxDoBrowserWebViewRef = useRef<WebView>(null);
   const verificationAppActiveRef = useCommittedRef(appActive);
-  const linuxDoWebViewSessionRef = useRef(0);
-  const linuxDoWebViewMountTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const getActiveLogin = useLatestCallback(readActiveLogin);
+  const [login] = useState(createCustomLoginSession);
+  const { getActiveLogin } = login;
   const onInitialAuthDeepLinkSettledRef = useCommittedRef(onInitialAuthDeepLinkSettled);
   const readLiveNetworkProxyStatus = useLatestCallback(readCurrentNetworkProxyStatus);
   const ensureNetworkProxyReadyForAuth = useLatestCallback(beforeRequest);
@@ -183,15 +185,9 @@ export function useAccountRuntime({
     [commitUserAgent]
   );
   const [loadingLoginPage, setLoadingLoginPage] = useState(true);
-  const [loadingLinuxDoPage, setLoadingLinuxDoPage] = useState(true);
-  const [linuxDoWebViewError, setLinuxDoWebViewError] = useState('');
-  const [linuxDoWebViewKey, setLinuxDoWebViewKey] = useState(0);
-  const [mountLinuxDoWebView, setMountLinuxDoWebView] = useState(false);
-  const [recoveryPanel, setRecoveryPanel] = useState<LinuxDoRecoveryPanel>(() => ({
-    phase: 'idle',
-    dedicated: false,
-    results: []
-  }));
+  const client = useQueryClient();
+  const { operation, recoveryPanel, browser } = useLinuxDoOperation(client);
+  const mountLinuxDoWebView = browser.phase === 'loading' || browser.phase === 'ready';
   const [linuxDoCookies] = useState(createLinuxDoCookieHandoff);
   useEffect(
     () => () => {
@@ -199,13 +195,14 @@ export function useAccountRuntime({
     },
     [linuxDoCookies]
   );
-  // These callbacks connect controllers that call one another after commit.
-  // Each handler is defined alongside the controller that owns the operation.
-  const handleCredentialLoginWebViewFailure = useLatestCallback(finishFailedCredentialFill);
-  const clearCredentialLoginIntent = useLatestCallback(clearPendingCredentialFill);
   const forumSessionEpochsRef = useRef<ForumSessionEpochs>(initialForumSessionEpochs);
-  const authSurfaceRegistryRef = useRef<ReturnType<typeof createAuthSurfaceRegistry>>(null);
-  initializeRef(authSurfaceRegistryRef, createAuthSurfaceRegistry);
+  const accounts = useAccountOwner(client);
+  const {
+    readAccountSessionSnapshot,
+    beginAccountIdentityCheck,
+    applyAccountSessionEvent: handleSiteSessionEvent
+  } = accounts.commands;
+  const [registry] = useState(createAuthSurfaceRegistry);
   const authSurfaceLifetimeRef = useRef<AbortController>(null);
   initializeRef(authSurfaceLifetimeRef, () => new AbortController());
   const {
@@ -220,24 +217,11 @@ export function useAccountRuntime({
   const linuxDoLogout = isLoggingOutForRender('linuxdo');
   const isSiteRestoreFailed = useCallback(
     (source: SessionSite) => readAccountSessionSnapshot(source).restoreFailed || isSourceIdentityFailed(source),
-    [isSourceIdentityFailed]
+    [isSourceIdentityFailed, readAccountSessionSnapshot]
   );
-  const authSurfaceBlockReason = useCallback(
-    (source: SessionSite) => {
-      if (isLoggingOut(source)) return `正在退出 ${sourceCatalog[source].label}，请稍候。`;
-      if (authSurfaceRegistryRef.current.active['site-verification']) return '网站验证尚未结束，请稍后重试。';
-      if (isSiteRestoreFailed(source)) return `${sourceCatalog[source].label} 本地账号读取失败，请到账号中心重试读取。`;
-      return null;
-    },
-    [isSiteRestoreFailed, isLoggingOut]
-  );
-  const canOpenAuthSurface = useCallback(
-    (source: SessionSite) => !authSurfaceBlockReason(source),
-    [authSurfaceBlockReason]
-  );
-  const [authSurfaceRevision, refreshAuthSurfaces] = useState(0);
-  const bumpAuthSurfaces = useCallback(() => refreshAuthSurfaces((revision) => revision + 1), []);
-  const visibleAuthSurface = authSurfaceRegistryRef.current.visible;
+
+  const surfaces = useSyncExternalStore(registry.subscribe, registry.snapshot);
+  const visibleAuthSurface = surfaces.visible;
   const showLoginPanel = visibleAuthSurface === 'nodeseek-login';
   const showYaohuoLoginPanel = visibleAuthSurface === 'yaohuo-login';
   const showLinuxDoPanel = visibleAuthSurface === 'linuxdo-login';
@@ -268,11 +252,10 @@ export function useAccountRuntime({
     [loginUnmountWaiters]
   );
   useLayoutEffect(() => {
-    if (!showLoginPanel || authSurfaceRegistryRef.current.active['nodeseek-login']?.phase === 'open')
-      releaseLoginUnmountWaiters('nodeseek');
-    if (!showYaohuoLoginPanel || authSurfaceRegistryRef.current.active['yaohuo-login']?.phase === 'open')
+    if (!showLoginPanel || surfaces.active['nodeseek-login']?.phase === 'open') releaseLoginUnmountWaiters('nodeseek');
+    if (!showYaohuoLoginPanel || surfaces.active['yaohuo-login']?.phase === 'open')
       releaseLoginUnmountWaiters('yaohuo');
-  }, [authSurfaceRevision, releaseLoginUnmountWaiters, showLoginPanel, showYaohuoLoginPanel]);
+  }, [surfaces, releaseLoginUnmountWaiters, showLoginPanel, showYaohuoLoginPanel]);
   useEffect(
     () => () => {
       releaseLoginUnmountWaiters('nodeseek');
@@ -287,10 +270,7 @@ export function useAccountRuntime({
         : Promise.resolve(),
     [loginUnmountWaiters, webViewRef, yaohuoDocumentRef]
   );
-  const authSurfaceVisible = useCallback(
-    (surface: AuthSurface) => isAuthSurfaceVisible(authSurfaceRegistryRef.current, surface),
-    []
-  );
+  const authSurfaceVisible = useCallback((surface: AuthSurface) => isAuthSurfaceVisible(registry, surface), [registry]);
   const {
     checking: nodeSeekChecking,
     pending: hasPendingNodeSeekRecovery,
@@ -300,14 +280,15 @@ export function useAccountRuntime({
     interrupt: interruptNodeSeekCheck,
     clear: clearNodeSeekRecovery
   } = useNodeSeekRecoveryIntent();
-  const beginAccountIdentityCheck = useLatestCallback(startIdentityCheck);
-  const handleSiteSessionEvent = useLatestCallback(applySessionEvent);
   const sessionScope = {
+    readAccountSessionSnapshot,
     getVisibleContentSources,
     enabledSessionSources,
     isLoggingOut,
-    registry: authSurfaceRegistryRef.current,
+    registry,
     isSourceIdentityReady,
+    isSiteReady: accounts.commands.isSiteReady,
+    isSiteRestoreFailed,
     forumSessionEpochsRef
   };
   const {
@@ -321,14 +302,19 @@ export function useAccountRuntime({
     verificationAppActiveRef,
     nodeSeekRecoveryResumeScope
   });
+  const canPrepareCredentialFill = (site: CredentialSite) =>
+    enabledSourcesRef.current.includes(site) && !openSurfacePreparation(registry, site)?.error;
+  const credentials = useAccountCredentialController({ canPrepareCredentialFill, notify, webViewBlockMessage });
+  const { clearCredentialLoginIntent, finishCredentialFillForLoginFailure, requestWebViewCredentialFill, cancelFill } =
+    credentials;
   const preparation = useAuthSurfacePreparation({
+    readAccountSessionSnapshot,
     getUserAgent,
     commitUserAgent,
     getVisibleContentSources,
     forumSessionEpochsRef,
-    registry: authSurfaceRegistryRef.current,
+    registry,
     authSurfaceLifetimeRef,
-    bumpAuthSurfaces,
     clearCredentialLoginIntent,
     notifyRef,
     linuxDoCookies,
@@ -341,11 +327,10 @@ export function useAccountRuntime({
     prepareAnonymousBrowser,
     getWebViewPreparation,
     authSurfaceBlockMessage,
-    beginAuthSurfaceTicket,
-    releaseAuthSurfaceTickets,
-    showUnresolvedHandoff
+    beginAuthSurfaceTicket
   } = preparation;
   const session = useSessionController({
+    client,
     refreshAnonymousUserAgent,
     commitLinuxDoWebViewUserAgent,
     commitNodeSeekWebViewUserAgent,
@@ -364,7 +349,7 @@ export function useAccountRuntime({
     linuxDoSourceEnabled,
     hasCommittedSourceSettings,
     releaseDocuments: releaseLinuxDoDocuments,
-    registry: authSurfaceRegistryRef.current,
+    registry,
     authSurfaceLifetimeRef,
     getVisibleContentSources,
     linuxDoCookies,
@@ -405,32 +390,52 @@ export function useAccountRuntime({
     if (isSourceIdentityRetrying(source)) return 'restore-retrying';
     if (isSourceIdentityFailed(source)) return 'restore-failed';
     if (isLoggingOutForRender(source)) return 'logout';
-    if (needsAccountHandoff(authSurfaceRegistryRef.current, source)) return 'handoff';
+    // A probe may already identify the user while the login document still owns the handoff.
+    if (getActiveLogin() === source || needsAccountHandoff(registry, source)) return 'handoff';
   };
-  const status = useAccountStatusController({
-    accountActivity,
-    isSessionTransitionPending: (source) => readSessionRuntimeSnapshot(source).sessionTransitionPending,
-    isSourceIdentityReady,
-    onNodeSeekHomepage: useCallback((overview: NodeSeekAccountOverview) => {
-      appQueryClient.setQueryData(
-        forumQueryKeys.nodeSeekHomepage(overview.userId, forumSessionEpochsRef.current.nodeseek),
-        overview
-      );
-    }, []),
-    enabledSources: enabledSessionSources,
-    enabledSourcesReady: sessionIdentityReady,
-    fetcher: session.forumFetchWithWebViewFallback,
-    getLinuxDoUserAgent,
-    getNodeSeekUserAgent,
-    notify,
-    onAccountStatusChanged: handleAccountStatusChanged
-  });
-  function startIdentityCheck(source: SessionSite, generation: number): void {
-    status.beginAccountIdentityCheck(source, generation);
-  }
-  function applySessionEvent(event: ScopedSiteSessionEvent) {
-    return status.applyAccountSessionEvent(event);
-  }
+  const status = useAccountStatusController(
+    {
+      accountActivity,
+      appActive,
+      restoreNetwork,
+      isSessionTransitionPending: (source) => readSessionRuntimeSnapshot(source).sessionTransitionPending,
+      isSourceIdentityReady,
+      onNodeSeekHomepage: useCallback(
+        (overview: NodeSeekAccountOverview) => {
+          client.setQueryData(
+            forumQueryKeys.nodeSeekHomepage(overview.userId, forumSessionEpochsRef.current.nodeseek),
+            overview
+          );
+        },
+        [client]
+      ),
+      enabledSources: enabledSessionSources,
+      enabledSourcesReady: readerDataLoaded,
+      initialIdentitiesReady: sessionIdentityReady,
+      fetcher: session.forumFetchWithWebViewFallback,
+      getLinuxDoUserAgent,
+      getNodeSeekUserAgent,
+      notify,
+      onAccountStatusChanged: handleAccountStatusChanged
+    },
+    accounts
+  );
+  const { isSiteReady } = status;
+  const authSurfaceBlockReason = useCallback(
+    (source: SessionSite) => {
+      if (isLoggingOut(source)) return `正在退出 ${sourceCatalog[source].label}，请稍候。`;
+      if (registry.active['site-verification']) return '网站验证尚未结束，请稍后重试。';
+      if (isSiteRestoreFailed(source)) return `${sourceCatalog[source].label} 本地账号读取失败，请到账号中心重试读取。`;
+      if (!isSiteReady(source)) return `${sourceCatalog[source].label} 本地账号正在读取，请稍后重试。`;
+      return null;
+    },
+    [registry, isSiteRestoreFailed, isLoggingOut, isSiteReady]
+  );
+  const canOpenAuthSurface = useCallback(
+    (source: SessionSite) => !authSurfaceBlockReason(source),
+    [authSurfaceBlockReason]
+  );
+
   const startupRestoreError = sessionRestoreError || (status.restoreFailed ? '本机账号记录读取失败，请重试' : '');
   const { retryStoredAccounts, retryStoredSite } = status;
   const retryStartupRestore = useCallback(() => {
@@ -438,12 +443,13 @@ export function useAccountRuntime({
     retryStoredAccounts();
   }, [retrySessionRestore, retryStoredAccounts]);
   const {
+    finishAuthSurfaceTicket,
     reconcileAccountStatus,
-    reconcileForRead,
     reconcileAuthSurfaceAccountStatus,
     reconcileCustomLogin,
     probeAfterLogout
   } = useAccountReconciliation({
+    notify,
     scope: sessionScope,
     session,
     status,
@@ -455,51 +461,26 @@ export function useAccountRuntime({
     awaitLoginUnmount,
     initialAuthDeepLinkSettled,
     appActive,
-    authSurfaceRevision
+    surfaces
   });
-  const finishAuthSurfaceTicket = useLatestCallback(
-    (
-      surface: AuthSurface,
-      reason: AuthSurfaceCloseReason,
-      options?: AuthSurfaceHandoff & {
-        parentTraceId?: string;
-        onVerificationRequired?: (ticket: AuthSurfaceTicket) => boolean;
-        untouchedLogin?: boolean;
-        recheckPrevious?: true;
+  const checkRestoredAccount = useLatestCallback((site: SessionSite, action: AccountCheckAction = 'initial') => {
+    if (status.restoredAccountAction(site) === action)
+      return reconcileAccountStatus(site, { initialRestore: action === 'initial' });
+  });
+  const retrySiteRestore = useCallback(
+    async (source: SessionSite) => {
+      if (isSourceIdentityFailed(source)) retrySessionRestore(source);
+      if (readAccountSessionSnapshot(source).restoreFailed) await retryStoredSite(source);
+    },
+    [isSourceIdentityFailed, retrySessionRestore, retryStoredSite, readAccountSessionSnapshot]
+  );
+  const reconcileForRead = useLatestCallback(
+    async (site: SessionSite, action?: AccountCheckAction): Promise<AccountReconcileResult> => {
+      if (isSiteRestoreFailed(site)) {
+        if (action !== 'initial') await retrySiteRestore(site);
+        return { status: 'stale' };
       }
-    ) => {
-      const wasVisible = isAuthSurfaceVisible(authSurfaceRegistryRef.current, surface);
-      const ticket = finishAuthSurface(authSurfaceRegistryRef.current, surface, reason, {
-        handoffOwner: options?.handoffOwner
-      });
-      if (!ticket && !wasVisible) return null;
-      bumpAuthSurfaces();
-      if (!ticket?.shouldReconcile) {
-        if (surface !== 'site-verification' && accountSurfaceSource(surface) === 'linuxdo')
-          void handoffLinuxDoCookies(options?.parentTraceId).catch(notifyLinuxDoHandoffError);
-        return null;
-      }
-      const reconciliation = reconcileAccountStatus(ticket.source, {
-        afterClose: ticket,
-        surfaceGeneration: ticket.generation,
-        ...(options?.recheckPrevious && { previousLinuxDoAccount: ticket.identityKey }),
-        untouchedLogin: options?.untouchedLogin
-      }).catch((error): AccountReconcileResult =>
-        isCancelledError(error) ? { status: 'stale' } : unknownReconcileResult(ticket.source, error)
-      );
-      void reconciliation.then((result) => {
-        if (result.status === 'changed') {
-          const username =
-            result.session?.currentUser?.displayName || result.session?.currentUser?.username || '新账号';
-          notify(`已切换为 ${username}，正在刷新该站数据`);
-        } else if (result.status === 'anonymous' && ticket.identityKey !== `${ticket.source}:anonymous`) {
-          notify('已退出登录，已切换为匿名模式');
-        } else if (result.status === 'unknown') {
-          if (result.errorInfo.kind === 'verification-required' && options?.onVerificationRequired?.(ticket)) return;
-          notify('登录状态暂时无法确认；写入已暂停，可稍后重试账号核对');
-        }
-      });
-      return reconciliation;
+      return action ? (checkRestoredAccount(site, action) ?? { status: 'stale' }) : reconcileAccountStatus(site);
     }
   );
   const {
@@ -513,16 +494,20 @@ export function useAccountRuntime({
   } = useAccountSessionRequests({
     readSessionRuntimeSnapshot,
     reconcileAccountStatus,
-    registry: authSurfaceRegistryRef.current,
-    notify,
+    registry,
     handleSiteSessionEvent
   });
   const requestReadingVerification = useLatestCallback(promptReadingVerification);
   const reading = useLinuxDoReadingRuntime({
     appActive,
-    verificationVisible: linuxDoPanelOpen,
+    verificationVisible: linuxDoPanelVisible,
     fetcher: session.forumFetchWithWebViewFallback,
     snapshot: linuxDoReadingSnapshot,
+    getReadingOrigin: () => {
+      const visit = getPublishedRecoveryRoute();
+      const focused = recoveryNavigation.getRoute();
+      return visit?.reading && focused?.reading && visit.key === focused.key ? visit : null;
+    },
     userAgent: getLinuxDoUserAgent,
     onSessionExpired: linuxDoReadingExpired,
     requestAccountRecheck,
@@ -534,6 +519,8 @@ export function useAccountRuntime({
         reading,
         anonymousFetcher: fetcher,
         beforeRequest,
+        getReadRouteSignal: networkReads?.signal,
+        getRestoringFeedSession: accounts.commands.getRestoringFeedSession,
         fetcher: session.forumFetchWithWebViewFallback,
         getVisibleContentSources,
         linuxDoUserAgent: getLinuxDoUserAgent,
@@ -545,8 +532,10 @@ export function useAccountRuntime({
       }),
     [
       reading,
+      accounts,
       fetcher,
       beforeRequest,
+      networkReads,
       session.forumFetchWithWebViewFallback,
       getVisibleContentSources,
       getLinuxDoUserAgent,
@@ -567,11 +556,7 @@ export function useAccountRuntime({
   const closeAuthSurface = useLatestCallback(dispatchSurfaceClose);
   const prepareAuthSurfaceOpen = useLatestCallback((openingSurface: AccountSurface): boolean => {
     if (!canOpenAuthSurface(accountSurfaceSource(openingSurface))) return false;
-    const handoff =
-      openingSurface === 'linuxdo-login'
-        ? { handoffOwner: prepareLinuxDoSurfaceOpen(authSurfaceRegistryRef.current) }
-        : undefined;
-    closeOtherAuthSurfaces(openingSurface, closeAuthSurface, handoff);
+    closeOtherAuthSurfaces(registry, openingSurface, closeAuthSurface);
     return true;
   });
   const prepareNodeImageSurface = useCallback(() => prepareAuthSurfaceOpen('nodeimage-auth'), [prepareAuthSurfaceOpen]);
@@ -580,8 +565,9 @@ export function useAccountRuntime({
     (surfaceGeneration: number) => reconcileAccountStatus('nodeseek', { surfaceGeneration, publishAnonymous: false }),
     [reconcileAccountStatus]
   );
+  const nodeSeekSession = sessionForRender('nodeseek');
   const nodeImage = useNodeImageAuthController({
-    access: sessionForRender('nodeseek'),
+    access: nodeSeekSession,
     beginSurface: beginNodeImageSurface,
     finishSurface: finishNodeImageSurface,
     notify,
@@ -622,39 +608,39 @@ export function useAccountRuntime({
     [authSurfaceVisible, getActiveLogin]
   );
   const getLinuxDoSurfaceGeneration = useCallback(() => {
-    const ticket = authSurfaceRegistryRef.current.active['linuxdo-login'];
+    const ticket = registry.active['linuxdo-login'];
     return ticket?.phase === 'open' ? ticket.generation : undefined;
-  }, []);
+  }, [registry]);
   const handleLinuxDoSurfaceOpened = useCallback(
     ({ accountBarrier }: { accountBarrier: boolean }) => {
       if (accountBarrier) {
         beginAuthSurfaceTicket('linuxdo-login');
         return;
       }
-      if (!isAuthSurfaceVisible(authSurfaceRegistryRef.current, 'linuxdo-login')) {
-        authSurfaceRegistryRef.current.generation++;
+      if (!isAuthSurfaceVisible(registry, 'linuxdo-login')) {
+        advanceAuthSurfaceGeneration(registry);
         linuxDoCookies.invalidateBarrier();
       }
-      showAuthSurface(authSurfaceRegistryRef.current, 'linuxdo-login');
-      bumpAuthSurfaces();
+      showAuthSurface(registry, 'linuxdo-login');
     },
-    [beginAuthSurfaceTicket, bumpAuthSurfaces, linuxDoCookies]
+    [registry, beginAuthSurfaceTicket, linuxDoCookies]
   );
   const prepareLinuxDoVerificationBrowser = useCallback(() => {
     const barrier = prepareLinuxDoCookieResponseBarrier();
     // A dedicated reading challenge owns a WebView session without opening a login ticket.
-    const session = linuxDoWebViewSessionRef.current;
+    const session = operation.key;
     const generation = linuxDoCookies.barrierGeneration;
     return prepareAnonymousBrowser(
       readSessionRuntimeSnapshot('linuxdo'),
       barrier,
       () =>
-        linuxDoWebViewSessionRef.current === session &&
+        operation.key === session &&
         linuxDoCookies.barrierGeneration === generation &&
         isLinuxDoPanelVisible() &&
         !readSessionRuntimeSnapshot('linuxdo').sessionTransitionPending
     );
   }, [
+    operation,
     isLinuxDoPanelVisible,
     linuxDoCookies,
     prepareAnonymousBrowser,
@@ -678,8 +664,8 @@ export function useAccountRuntime({
     [beginAuthSurfaceTicket]
   );
   const canStartLinuxDoCreditSilent = useCallback(
-    () => canOpenAuthSurface('linuxdo') && authSurfaceRegistryRef.current.visible === null,
-    [canOpenAuthSurface]
+    () => canOpenAuthSurface('linuxdo') && registry.visible === null,
+    [registry, canOpenAuthSurface]
   );
   const prepareLinuxDoCreditSurface = useCallback(
     () => prepareAuthSurfaceOpen('linuxdo-credit'),
@@ -689,72 +675,15 @@ export function useAccountRuntime({
     () => readSessionRuntimeSnapshot('linuxdo'),
     [readSessionRuntimeSnapshot]
   );
-  const finishLoginSurfaceTicket = useLatestCallback(
-    (
-      surface: AuthSurface,
-      reason: AuthSurfaceCloseReason,
-      options?: AuthSurfaceHandoff & {
-        parentTraceId?: string;
-        untouchedLogin?: boolean;
-        recheckPrevious?: true;
-        fromVerificationPage?: boolean;
-      }
-    ) => {
-      if (surface !== 'linuxdo-login') return finishAuthSurfaceTicket(surface, reason, options);
-      const initializationIncomplete = reason === 'initialization-incomplete';
-      const registry = authSurfaceRegistryRef.current;
-      const login = registry.active['linuxdo-login'];
-      const companions =
-        initializationIncomplete || options?.fromVerificationPage ? takeLinuxDoCompanionHandoffs(registry) : [];
-      if (initializationIncomplete && (login?.phase === 'open' || companions.length)) {
-        beginAccountIdentityCheck('linuxdo', ++registry.generation);
-        handleSiteSessionEvent({
-          site: 'linuxdo',
-          type: 'check-failed',
-          message: '网站登录初始化尚未完成，请重新打开登录页后检测登录。'
-        });
-      }
-      const reconciliation = finishAuthSurfaceTicket(surface, reason, options);
-      let companionWork: Promise<void> | undefined;
-      if (initializationIncomplete && companions.length) {
-        companionWork = handoffLinuxDoCookies(options?.parentTraceId).then(() => releaseAuthSurfaceTickets(companions));
-      } else if (!reconciliation && companions.length && enabledSourcesRef.current.includes('linuxdo')) {
-        // Dedicated reading verification has no account ticket. Settle the companion surfaces it replaced.
-        companionWork = linuxDoCookies.reconcileCompanions(async () => {
-          if (
-            !companions.every(
-              (ticket) =>
-                registry.active[ticket.surface]?.generation === ticket.generation &&
-                registry.active[ticket.surface]?.phase !== 'open'
-            ) ||
-            hasOpenAuthDocument(registry, 'linuxdo')
-          )
-            throw new CancelledError();
-          const result = await reconcileAccountStatus('linuxdo', {
-            surfaceGeneration: Math.max(...companions.map((ticket) => ticket.generation)),
-            onlyTickets: companions
-          });
-          if (result.status === 'unknown') throw new Error(result.error);
-          if (result.status === 'stale') throw new CancelledError();
-        });
-      }
-      if (companionWork) {
-        // The reading controller observes the original failure through linuxDoCookies.settled().
-        void trackAuthReconciliation(registry, 'linuxdo', companionWork, showUnresolvedHandoff).catch(() => undefined);
-      } else if (!reconciliation && promoteUnresolvedReconciliations(registry, 'linuxdo')) {
-        showUnresolvedHandoff();
-      }
-      if (reason === 'authoritative-recovery')
-        void linuxDoCookies.settled().then(
-          () => reading.verified(),
-          () => undefined
-        );
-      return reconciliation;
-    }
-  );
   const getRecoveryRoute = recoveryNavigation.getRoute;
   const hasRecoveryRoute = recoveryNavigation.hasRoute;
   const isRecoveryRouteFocused = useCallback((key: string) => getRecoveryRoute()?.key === key, [getRecoveryRoute]);
+  const captureVerificationOrigin = useCallback(() => {
+    const visit = getPublishedRecoveryRoute();
+    const key = getRecoveryRoute()?.key;
+    return () =>
+      visit === getPublishedRecoveryRoute() && (key ? isRecoveryRouteFocused(key) : isAccountCenterFocused());
+  }, [getPublishedRecoveryRoute, getRecoveryRoute, isAccountCenterFocused, isRecoveryRouteFocused]);
   // Route callbacks may arrive together, before React has painted the first verification.
   const activeVerification = useLatestCallback(() => {
     if (getActiveLogin()) return null;
@@ -765,13 +694,14 @@ export function useAccountRuntime({
   const verification = useVerificationController({
     fetcher,
     getLinuxDoSurfaceGeneration,
-    onRecoveryStateChanged: setRecoveryPanel,
+    operation,
     getRecoveryScope: getLinuxDoRecoveryScope,
     awaitLinuxDoWebViewUnmount: linuxDoCookies.awaitUnmount,
     awaitLinuxDoCookieHandoff: linuxDoCookies.settled,
+    capturePausedVerification: reading.capturePausedVerification,
     handoffLinuxDoCookies,
     canRecheckPreviousAccount: () => {
-      const ticket = authSurfaceRegistryRef.current.active['linuxdo-login'];
+      const ticket = registry.active['linuxdo-login'];
       const current = readSessionRuntimeSnapshot('linuxdo');
       return (
         ticket?.phase === 'open' &&
@@ -789,9 +719,7 @@ export function useAccountRuntime({
     changeNodeSeekLoginPanel,
     closeYaohuoLoginPanel,
     commitLinuxDoWebViewUserAgent,
-    linuxDoWebViewMountTimerRef,
     linuxDoWebViewRef,
-    linuxDoWebViewSessionRef,
     isLinuxDoSurfaceVisible: isLinuxDoPanelVisible,
     isRecoveryRouteFocused,
     notify,
@@ -802,13 +730,12 @@ export function useAccountRuntime({
       }
       prepareAuthSurfaceOpen('linuxdo-login');
     },
-    onLoginWebViewFailure: handleCredentialLoginWebViewFailure,
+    onLoginWebViewFailure: finishCredentialFillForLoginFailure,
     onLinuxDoSurfaceClosed: ({ reason, parentTraceId, handoff, recheckPrevious }) => {
       if (!handoff) clearCredentialLoginIntent('linuxdo');
       if (!handoff?.keepTicket)
-        finishLoginSurfaceTicket('linuxdo-login', reason, {
+        finishAuthSurfaceTicket('linuxdo-login', reason, {
           parentTraceId,
-          fromVerificationPage: true,
           recheckPrevious
         });
     },
@@ -819,31 +746,25 @@ export function useAccountRuntime({
         ...options,
         surfaceGeneration: getLinuxDoSurfaceGeneration()
       }),
-    setLinuxDoWebViewError,
-    setLinuxDoWebViewKey,
-    setLoadingLinuxDoPage,
-    setMountLinuxDoWebView,
     updateLinuxDoSession: session.updateLinuxDoSession,
     updateNodeSeekSession: session.updateNodeSeekSession
   });
   const changeLinuxDoPanelRef = useCommittedRef(verification.changeLinuxDoPanel);
   const moreSectionActiveRef = useCommittedRef(moreSectionActive);
   const finishLinuxDoCreditSurface = useCallback(
-    (reason: AuthSurfaceCloseReason, handoff?: AuthSurfaceHandoff) => {
-      const registry = authSurfaceRegistryRef.current;
+    (reason: AuthSurfaceCloseReason) => {
       const owner = authSurfaceLifetimeRef.current.signal;
-      const routeKey = getRecoveryRoute()?.key;
+      const originIsCurrent = captureVerificationOrigin();
       const manualSuccess = reason === 'success' && isAuthSurfaceVisible(registry, 'linuxdo-credit');
       return (
         finishAuthSurfaceTicket('linuxdo-credit', reason, {
-          ...handoff,
           onVerificationRequired: (ticket) => {
             const current = readLinuxDoCreditRuntime();
             if (
               !manualSuccess ||
               owner.aborted ||
               !moreSectionActiveRef.current ||
-              routeKey !== getRecoveryRoute()?.key ||
+              !originIsCurrent() ||
               registry.visible !== null ||
               registry.generation !== ticket.generation ||
               registry.active['linuxdo-credit']?.generation !== ticket.generation ||
@@ -853,22 +774,25 @@ export function useAccountRuntime({
             )
               return false;
             // The account barrier keeps these queries paused until the verified identity is saved.
-            invalidateLinuxDoCreditQueries('none');
+            invalidateLinuxDoCreditQueries(client, 'none');
             return true;
           }
         }) ?? handoffLinuxDoCookies().then(() => ({ status: 'stale' }) as const)
       );
     },
     [
+      registry,
       changeLinuxDoPanelRef,
+      client,
       finishAuthSurfaceTicket,
-      getRecoveryRoute,
+      captureVerificationOrigin,
       handoffLinuxDoCookies,
       readLinuxDoCreditRuntime,
       moreSectionActiveRef
     ]
   );
   const linuxDoCredit = useLinuxDoCreditAuthController({
+    client,
     appActive,
     beginSurface: beginLinuxDoCreditSurface,
     canStartSilent: canStartLinuxDoCreditSilent,
@@ -882,22 +806,31 @@ export function useAccountRuntime({
     screenActive: moreSectionActive,
     surfaceVisible: showLinuxDoCreditPanel
   });
+  const openCredit = linuxDoCredit.open;
+  const openLinuxDoCredit = useCallback(
+    (originIsFocused?: () => boolean) => {
+      const originIsCurrent = captureVerificationOrigin();
+      return openCredit(() => originIsCurrent() && originIsFocused?.() !== false);
+    },
+    [captureVerificationOrigin, openCredit]
+  );
   const {
     access: store,
     panel: storePanel,
     close: closeStorePanel
   } = useStoreAccess({
+    client,
     appActive,
     fetcher,
     gateway: readGateway,
     currentUser: () => readAccountSessionSnapshot('linuxdo').currentUser,
     runtime: readLinuxDoCreditRuntime,
-    pendingHandoff: () => pendingAuthHandoff(authSurfaceRegistryRef.current, 'linuxdo'),
+    pendingHandoff: () => pendingAuthHandoff(registry, 'linuxdo'),
     beginSurface: () => {
-      if (authSurfaceRegistryRef.current.visible || !prepareAuthSurfaceOpen('linuxdo-store')) return null;
+      if (registry.visible || !prepareAuthSurfaceOpen('linuxdo-store')) return null;
       return beginAuthSurfaceTicket('linuxdo-store');
     },
-    finishSurface: (reason, handoff) => finishAuthSurfaceTicket('linuxdo-store', reason, handoff),
+    finishSurface: (reason, options) => finishAuthSurfaceTicket('linuxdo-store', reason, options),
     getUserAgent: getLinuxDoUserAgent,
     prepareCookieBarrier: prepareLinuxDoCookieResponseBarrier,
     ensureProxyReady: ensureNetworkProxyReadyForAuth,
@@ -933,13 +866,15 @@ export function useAccountRuntime({
   }
   useEffect(() => {
     const pending = deferredReadingRecovery.current;
-    if (pending && !linuxDoLogout && appActive && recoveryRoute?.reading) {
+    if (!pending) return;
+    if (!pending.isCurrent()) deferredReadingRecovery.current = null;
+    else if (!linuxDoLogout && appActive && recoveryRoute?.reading) {
       deferredReadingRecovery.current = null;
       requestReadingVerification(pending);
     }
   }, [
     appActive,
-    authSurfaceRevision,
+    surfaces,
     getRecoveryRoute,
     recoveryRoute,
     requestReadingVerification,
@@ -956,15 +891,21 @@ export function useAccountRuntime({
   const closeLinuxDoPanel = verification.closeLinuxDoPanel;
   useEffect(() => {
     const origin = recoveryPanel.routeKey;
-    if (origin && recoveryRoute?.key !== origin && hasRecoveryRoute(origin) === false)
+    if (!origin || recoveryRoute?.key === origin) return;
+    // Ordinary page reads can keep their panel on the navigation stack. A
+    // timings-only panel expires with the visit that collected those timings.
+    if (hasRecoveryRoute(origin) === false || !recoveryStatus(recoveryPanel.results).hasPage)
       closeLinuxDoPanel(true, 'navigation-away');
-  }, [closeLinuxDoPanel, hasRecoveryRoute, recoveryPanel.routeKey, recoveryRoute]);
+  }, [closeLinuxDoPanel, hasRecoveryRoute, recoveryPanel.results, recoveryPanel.routeKey, recoveryRoute]);
   const showNodeSeekVerification = verification.showNodeSeekVerification;
   const cancelLinuxDoCheckForInactiveApp = verification.cancelLinuxDoCheckForInactiveApp;
-  useEffect(() => {
-    if (appActive) return;
-    interruptNodeSeekCheck();
-    cancelLinuxDoCheckForInactiveApp();
+  useLayoutEffect(() => {
+    const interrupt = () => {
+      interruptNodeSeekCheck();
+      cancelLinuxDoCheckForInactiveApp();
+    };
+    if (appActive) return subscribeBackground(interrupt);
+    interrupt();
   }, [appActive, interruptNodeSeekCheck, cancelLinuxDoCheckForInactiveApp]);
   const closeNodeImageAuthPanel = nodeImage.panel.close;
   const closeLinuxDoCreditPanel = linuxDoCredit.close;
@@ -975,7 +916,7 @@ export function useAccountRuntime({
     showReadVerification,
     cancel: cancelVerificationPage
   } = useAccountVerification(
-    (source) => {
+    (source, requestIsCurrent) => {
       if (
         !verificationAppActiveRef.current ||
         !enabledSourcesRef.current.includes(source) ||
@@ -984,28 +925,26 @@ export function useAccountRuntime({
       )
         return null;
       return beginVerificationDocument(source, {
-        registry: authSurfaceRegistryRef.current,
+        registry,
+        requestIsCurrent,
         readSessionRuntimeSnapshot,
         prepareLinuxDoCookieResponseBarrier,
         linuxDoCookies,
         prepareAnonymousBrowser,
         isLoggingOut,
-        handoffLinuxDoCookies,
-        onClosed: () => {
-          if (!authSurfaceLifetimeRef.current.signal.aborted) bumpAuthSurfaces();
-        }
+        handoffLinuxDoCookies
       });
     },
     () =>
       !!(
         webViewBlockMessage ||
         readLiveNetworkProxyStatus().blockMessage ||
-        authSurfaceRegistryRef.current.visible ||
+        registry.visible ||
         recoveryPanel.phase !== 'idle'
       ),
     notify
   );
-  function dispatchSurfaceClose(surface: AuthSurface, reason: AuthSurfaceCloseReason, handoff?: AuthSurfaceHandoff) {
+  function dispatchSurfaceClose(surface: AuthSurface, reason: AuthSurfaceCloseReason) {
     // Navigation and source removal also retire the underlying recovery document.
     const retireAll = reason === 'source-disabled' || reason === 'navigation-away';
     switch (surface) {
@@ -1016,13 +955,13 @@ export function useAccountRuntime({
         if (!closeCustomLoginForSurface(surface, reason) || retireAll) closeLinuxDoPanel(true, reason);
         return 'linuxdo-panel-closed' as const;
       case 'linuxdo-credit':
-        closeLinuxDoCreditPanel(reason, handoff);
+        closeLinuxDoCreditPanel(reason);
         return 'linuxdo-panel-closed' as const;
       case 'linuxdo-store':
-        closeStorePanel(reason, handoff);
+        closeStorePanel(reason);
         return 'linuxdo-panel-closed' as const;
       case 'linuxdo-packet':
-        closeLinuxDoPacket(reason, handoff);
+        closeLinuxDoPacket(reason);
         return 'linuxdo-panel-closed' as const;
       case 'nodeimage-auth':
         closeNodeImageAuthPanel(reason);
@@ -1050,7 +989,7 @@ export function useAccountRuntime({
     pending?.cancel();
     closeDisabledSourceSurfaces('linuxdo', closeAuthSurface);
     discardLinuxDoHandoffs(registry);
-    if (promoteUnresolvedReconciliations(registry, 'linuxdo')) showUnresolvedHandoff();
+    promoteUnresolvedReconciliations(registry, 'linuxdo');
   }
   const clearLoginState = async (source: SessionSite, isAttemptCurrent = () => true) => {
     const surface = `${source}-login` as const;
@@ -1081,7 +1020,7 @@ export function useAccountRuntime({
     }
     return clearManagedLoginState(source, isCurrent);
   };
-  const verificationSource = authSurfaceRegistryRef.current.active['site-verification']?.source;
+  const verificationSource = surfaces.active['site-verification']?.source;
   const mountedLinuxDoVerification = !!verificationPage && verificationSource === 'linuxdo';
   const mountedAccountDocument =
     mountLinuxDoWebView ||
@@ -1090,23 +1029,24 @@ export function useAccountRuntime({
   useLayoutEffect(() => {
     linuxDoCookies.observeMount('account', mountedAccountDocument);
   }, [linuxDoCookies, mountedAccountDocument]);
-  const nodeSeekPanelGeneration = showLoginPanel
-    ? authSurfaceRegistryRef.current.active['nodeseek-login']?.generation
-    : undefined;
+  const nodeSeekPanelGeneration = showLoginPanel ? surfaces.active['nodeseek-login']?.generation : undefined;
   const { level: linuxDoLevel, resetLinuxDoLevelState } = useLinuxDoLevel({
     isAccountCenterFocused,
+    subscribeNavigation: recoveryNavigation.subscribe,
     notify,
     linuxDoLevelPlan: resolveForumReadPlan('linuxdo', 'level', linuxDoSourceEnabled, sessionForRender('linuxdo')),
     moreSectionActive,
+    forumVerificationActive: recoveryPanel.phase !== 'idle',
     showLinuxDoVerification: verification.showLinuxDoVerification,
     showConnectVerification,
+    reconcileAccount: () => reconcileAccountStatus('linuxdo', { foreground: true }),
     readGateway
   });
   const nodeSeekLogin = useNodeSeekLoginPanel({
     commitNodeSeekWebViewUserAgent,
     nodeSeekPanelGeneration,
     notify,
-    onLoginWebViewFailure: handleCredentialLoginWebViewFailure,
+    onLoginWebViewFailure: finishCredentialFillForLoginFailure,
     reconcileAccountStatus: reconcileAuthSurfaceAccountStatus
   });
   const loginClear = useLoginClearCommands({
@@ -1116,29 +1056,22 @@ export function useAccountRuntime({
     resetLinuxDoWebView: verification.resetLinuxDoWebView,
     webViewRef
   });
-  const openCustomLogin = useLatestCallback(openSiteLogin);
-  const canPrepareCredentialFill = (site: CredentialSite) =>
-    enabledSourcesRef.current.includes(site) && !getWebViewPreparation(site)?.error;
-  const credentials = useAccountCredentialController({
-    changeLinuxDoPanel: verification.changeLinuxDoPanel,
-    changeNodeSeekLoginPanel,
-    canPrepareCredentialFill,
-    notify,
-    openCustomLogin,
-    webViewBlockMessage
-  });
-  function finishFailedCredentialFill(site: CredentialSite, attempt: number, reason: LoginWebViewFailureReason): void {
-    credentials.finishCredentialFillForLoginFailure(site, attempt, reason);
-  }
-  function clearPendingCredentialFill(site: CredentialSite, reason?: 'storage_error'): void {
-    credentials.clearCredentialLoginIntent(site, reason);
-  }
+  const { changeLinuxDoPanel } = verification;
+  const openWebLogin = useCallback(
+    (site: 'linuxdo' | 'nodeseek', fill: boolean, websiteOnly?: boolean) => {
+      if (site === 'linuxdo') {
+        if (!changeLinuxDoPanel(true, websiteOnly)) return;
+      } else changeNodeSeekLoginPanel(true);
+      if (fill) requestWebViewCredentialFill(site);
+      else cancelFill();
+    },
+    [changeLinuxDoPanel, changeNodeSeekLoginPanel, requestWebViewCredentialFill, cancelFill]
+  );
   const prepareCustomLoginSurfaceOpen = useCallback(
     (surface: AccountSurface) => {
       prepareAuthSurfaceOpen(surface);
       if (surface === 'linuxdo-login') {
-        const handOverOpenTicket =
-          isLinuxDoPanelVisible() && authSurfaceRegistryRef.current.active['linuxdo-login']?.phase === 'open';
+        const handOverOpenTicket = isLinuxDoPanelVisible() && registry.active['linuxdo-login']?.phase === 'open';
         closeLinuxDoPanel(true, 'switch-surface', { keepTicket: handOverOpenTicket });
       } else if (surface === 'nodeseek-login') {
         if (authSurfaceVisible('nodeseek-login') && getActiveLogin() !== 'nodeseek') {
@@ -1147,6 +1080,7 @@ export function useAccountRuntime({
       }
     },
     [
+      registry,
       authSurfaceVisible,
       changeNodeSeekLoginPanel,
       closeLinuxDoPanel,
@@ -1156,12 +1090,14 @@ export function useAccountRuntime({
     ]
   );
   const customLogin = useCustomLoginController({
+    login,
     appActive,
     authSurfaceBlockMessage,
     beginAuthSurfaceTicket,
     canOpenAuthSurface,
     canPrepareCredentialFill,
-    clearCredentialLoginIntent: credentials.clearCredentialLoginIntent,
+    clearCredentialLoginIntent,
+    prepareNativeFill: credentials.prepareNativeFill,
     clearLoginState,
     commitLinuxDoWebViewUserAgent,
     commitNodeSeekWebViewUserAgent,
@@ -1170,13 +1106,14 @@ export function useAccountRuntime({
     ensureNetworkProxyReady: ensureNetworkProxyReadyForAuth,
     fetcher,
     fillNativeForm: credentials.fillNativeForm,
-    finishAuthSurfaceTicket: finishLoginSurfaceTicket,
+    finishAuthSurfaceTicket,
     getWebViewPreparation,
     handoffLinuxDoCookies,
     isNativeFillPending: credentials.isNativeFillPending,
     loginNavigation,
     nativeFillPendingSite: credentials.nativeFillPendingSite,
     notify,
+    onConfirmedReauthentication: commitAccountStatusChange,
     onLinuxDoWebViewMountChange: handleCustomLoginLinuxDoMountChange,
     openBrowserUrl,
     prepareAuthSurfaceOpen: prepareCustomLoginSurfaceOpen,
@@ -1188,23 +1125,19 @@ export function useAccountRuntime({
     webViewBlockMessage
   });
   const { handleDiscourseAuthRedirect } = customLogin;
-  function readActiveLogin(): SessionSite | null {
-    return customLogin.getActiveLogin();
-  }
-  function openSiteLogin(site: SessionSite, fill: boolean = false, message?: string): boolean {
-    return customLogin.openCustomLogin(site, fill, { notice: message ? { tone: 'info', message } : null });
-  }
   function closeMatchingLogin(surface: AuthSurface, reason: AuthSurfaceCloseReason): boolean {
     const activeSite = getActiveLogin();
     if (!activeSite || `${activeSite}-login` !== surface) return false;
     customLogin.closeCustomLogin(reason);
     return true;
   }
+  const waitForLoginIdentity = linuxDoSourceEnabled && !isSiteReady('linuxdo');
   const handledAuthRedirectIdRef = useRef(0);
   useLayoutEffect(() => {
     if (
       linuxDoLogout ||
       !hasCommittedSourceSettings ||
+      waitForLoginIdentity ||
       !discourseAuthRedirect ||
       discourseAuthRedirect.id <= handledAuthRedirectIdRef.current
     )
@@ -1219,6 +1152,7 @@ export function useAccountRuntime({
     });
   }, [
     hasCommittedSourceSettings,
+    waitForLoginIdentity,
     discourseAuthRedirect,
     handleDiscourseAuthRedirect,
     initialAuthDeepLinkSettled,
@@ -1228,24 +1162,22 @@ export function useAccountRuntime({
   const checkSiteAccount = (site: SessionSite) =>
     reconcileAccountStatus(site, { foreground: true, yaohuoIdentityOnly: true });
   const offerAccountVerification = useLatestCallback(
-    (
-      site: SessionSite,
-      purpose: 'account' | 'logout',
-      originIsCurrent: (() => boolean) | undefined = isAccountCenterFocused
-    ) => {
+    (site: SessionSite, purpose: 'account' | 'logout', origin?: () => boolean) => {
+      if (!origin && !isAccountCenterFocused()) return false;
+      const originIsCurrent = origin ?? captureVerificationOrigin();
       const scope = readSessionRuntimeSnapshot(site);
-      const preparation = authSurfaceRegistryRef.current.preparations[site];
+      const preparation = registry.preparations[site];
       const owner = authSurfaceLifetimeRef.current.signal;
       const isCurrent = () => {
         const active = readSessionRuntimeSnapshot(site);
         return (
           !owner.aborted &&
-          originIsCurrent?.() !== false &&
+          originIsCurrent() &&
           active.sourceEnabled === true &&
           isSameSessionScope(active, scope) &&
-          authSurfaceRegistryRef.current.preparations[site] === preparation &&
+          registry.preparations[site] === preparation &&
           !isLoggingOut(site) &&
-          authSurfaceRegistryRef.current.visible === null
+          registry.visible === null
         );
       };
       return openVerificationPage({
@@ -1257,7 +1189,7 @@ export function useAccountRuntime({
         recheck: async () => {
           if (!isCurrent() || !verificationAppActiveRef.current) return;
           const result = await checkSiteAccount(site);
-          if (result.status === 'stale') return;
+          if (result.status === 'stale' || !originIsCurrent()) return;
           if (result.status === 'unknown') {
             notify(
               result.errorInfo.kind === 'verification-required'
@@ -1274,17 +1206,12 @@ export function useAccountRuntime({
       });
     }
   );
-  const retrySiteRestore = useCallback(
-    async (source: SessionSite) => {
-      if (isSourceIdentityFailed(source)) retrySessionRestore(source);
-      if (readAccountSessionSnapshot(source).restoreFailed) await retryStoredSite(source);
-    },
-    [isSourceIdentityFailed, retrySessionRestore, retryStoredSite]
-  );
   const handleAccountCenterCommand = useAccountCenterCommands({
     notify,
-    credentials,
-    openLogin: (site, message) => openCustomLogin(site, false, message),
+    writeCredential: credentials.writeCredential,
+    openLogin: (site, fill, message) =>
+      customLogin.openCustomLogin(site, fill, { notice: message ? { tone: 'info', message } : null }),
+    openChallenge: () => openWebLogin('linuxdo', false, true),
     openUser,
     getActiveLogin,
     activeVerification,
@@ -1295,26 +1222,26 @@ export function useAccountRuntime({
     notifyIfLoggingOut,
     isSiteRestoreFailed,
     retrySiteRestore,
-    getCheckOrigin: () => {
-      const origin = getRecoveryRoute()?.key;
-      return origin ? () => isRecoveryRouteFocused(origin) : isAccountCenterFocused;
-    },
-    logout: (site) =>
-      startSiteLogout(site, {
+    getCheckOrigin: captureVerificationOrigin,
+    logout: (site) => {
+      const originIsCurrent = captureVerificationOrigin();
+      return startSiteLogout(site, {
         probeAfterLogout,
         status,
         readSessionRuntimeSnapshot,
-        registry: authSurfaceRegistryRef.current,
+        registry,
         owner: authSurfaceLifetimeRef.current.signal,
-        ensureNetworkProxyReadyForAuth,
+        acquireLogoutRoute: networkReads?.signal ?? ensureNetworkProxyReadyForAuth,
         cancelLinuxDoBrowserHandoff,
         clearManagedLoginState,
         setLinuxDoBarrier,
         handoffLinuxDoCookies,
         getVisibleContentSources,
         checkSiteAccount,
-        offerAccountVerification
-      }),
+        offerAccountVerification: (source, purpose) =>
+          isAccountCenterFocused() && offerAccountVerification(source, purpose, originIsCurrent)
+      });
+    },
     refresh: async (onSiteChecked) => {
       const blocked = sessionSources.filter(
         (source) => enabledSourcesRef.current.includes(source) && isSiteRestoreFailed(source)
@@ -1334,47 +1261,28 @@ export function useAccountRuntime({
       });
     }
   });
-  const rejectReadVerification = useLatestCallback((recovery: ReadRecovery) => {
-    if (verificationAppActiveRef.current && recovery.explicit && recovery.isCurrent())
-      notify('暂时无法打开网站验证，请稍后重试。');
-    recovery.cancel?.();
-  });
   const showYaohuoLogin = useLatestCallback((message: string = '请先登录妖火。') => {
     void handleAccountCenterCommand({ type: 'open-login', site: 'yaohuo', message, origin: 'route' });
   });
-  const requestYaohuoVerification = useLatestCallback((_message: string | undefined, recovery: ReadRecovery) => {
-    const accepted = showReadVerification('yaohuo', recovery);
-    if (!accepted) rejectReadVerification(recovery);
-    return accepted;
-  });
-  const requestNodeSeekVerification = useCallback(
-    (message = 'NodeSeek 需要完成 Cloudflare 验证', recovery?: ReadRecovery) => {
+  const requestReadVerification: RequestReadVerification = useLatestCallback(async (site, message, recovery) => {
+    if (site === 'linuxdo') return showLinuxDoVerification(message, recovery);
+    if (site === 'nodeseek') {
       const allowed =
-        (!recovery || (verificationAppActiveRef.current && !getActiveLogin() && activeVerification() !== 'linuxdo')) &&
-        canOpenAuthSurface('nodeseek') &&
-        enabledSourcesRef.current.includes('nodeseek');
-      if (recovery) {
-        const result = requestNodeSeekRecovery(recovery, allowed);
-        if (result === 'duplicate') return true;
-        if (result === 'rejected') {
-          rejectReadVerification(recovery);
-          return false;
-        }
-      }
-      if (allowed) showNodeSeekVerification(message);
-      return allowed;
-    },
-    [
-      activeVerification,
-      canOpenAuthSurface,
-      enabledSourcesRef,
-      rejectReadVerification,
-      getActiveLogin,
-      requestNodeSeekRecovery,
-      verificationAppActiveRef,
-      showNodeSeekVerification
-    ]
-  );
+        verificationAppActiveRef.current &&
+        !getActiveLogin() &&
+        activeVerification() !== 'linuxdo' &&
+        canOpenAuthSurface(site) &&
+        enabledSourcesRef.current.includes(site);
+      const result = requestNodeSeekRecovery(recovery, allowed);
+      if (result === 'duplicate') return true;
+      if (result === 'accepted') return showNodeSeekVerification(message);
+    } else if (showReadVerification(site, recovery)) return true;
+
+    if (verificationAppActiveRef.current && recovery.explicit && recovery.isCurrent())
+      notify('暂时无法打开网站验证，请稍后重试。');
+    recovery.cancel?.();
+    return false;
+  });
   const checkNodeSeekLoginAndRetry = () =>
     checkNodeSeekRecovery({
       currentSurface: () => {
@@ -1384,7 +1292,7 @@ export function useAccountRuntime({
           !enabledSourcesRef.current.includes('nodeseek')
         )
           return null;
-        const surface = authSurfaceRegistryRef.current.active['nodeseek-login'];
+        const surface = registry.active['nodeseek-login'];
         return surface?.phase === 'open' && surface.generation === nodeSeekPanelGeneration ? surface : null;
       },
       readSessionRuntimeSnapshot,
@@ -1401,14 +1309,14 @@ export function useAccountRuntime({
       closeLinuxDoPanel(true, 'hardware-back');
       return 'linuxdo-panel-closed';
     }
-    const surface = authSurfaceRegistryRef.current.visible;
+    const surface = registry.visible;
     if (!surface) return null;
     return closeAuthSurface(surface, 'hardware-back');
   });
 
   const nodeSeek = useNodeSeekAttendance({
     readGateway,
-    readSessionRuntimeSnapshot,
+    snapshot: nodeSeekSession,
     ensureWritableSession,
     isWritableSessionTicketCurrent,
     fetcher,
@@ -1425,6 +1333,7 @@ export function useAccountRuntime({
       sessionSources.map((source) => [source, authSurfaceBlockMessage(source)])
     ),
     credentials,
+    openWebLogin,
     customLogin,
     verificationPage:
       visibleAuthSurface || recoveryPanel.phase !== 'idle' || logoutProxyBlocked ? undefined : verificationPage,
@@ -1442,13 +1351,13 @@ export function useAccountRuntime({
       hasPendingNodeSeekRecovery,
       changeNodeSeekLoginPanel,
       linuxDoBrowserWebViewRef,
-      linuxDoWebViewError,
-      linuxDoWebViewKey,
+      linuxDoWebViewError: browser.error,
+      linuxDoWebViewKey: browser.key,
       linuxDoWebViewRef,
       linuxDoWebViewUserAgent,
       commitLinuxDoWebViewUserAgent,
       commitNodeSeekWebViewUserAgent,
-      loadingLinuxDoPage,
+      loadingLinuxDoPage: browser.phase === 'preparing' || browser.phase === 'loading',
       loadingLoginPage,
       mountLinuxDoWebView,
       nodeSeekBrowserWebViewRef,
@@ -1473,6 +1382,8 @@ export function useAccountRuntime({
       notificationSessionMatches,
       readGateway,
       reconcileAccountStatus: reconcileForRead,
+      checkRestoredAccount,
+      retrySiteRestore,
       sessionsReady: status.hydrated,
       statusBusy: status.statusBusy
     },
@@ -1486,7 +1397,7 @@ export function useAccountRuntime({
     center: {
       store,
       linuxDoCredit: {
-        open: linuxDoCredit.open,
+        open: openLinuxDoCredit,
         connectSilently: linuxDoCredit.connectSilently,
         busy: linuxDoCredit.busy
       },
@@ -1513,12 +1424,10 @@ export function useAccountRuntime({
       element: hostElement,
       linuxDoVerificationVisible: linuxDoPanelVisible,
       showYaohuoLogin,
-      requestYaohuoVerification,
-      requestNodeSeekVerification,
+      requestReadVerification,
       showLinuxDoVerification,
       surfaces: {
         linuxdo: linuxDoPanelVisible || showLinuxDoCreditPanel || showStorePanel || verificationSource === 'linuxdo',
-        linuxdoCredit: showLinuxDoCreditPanel,
         nodeseek: showLoginPanel || verificationSource === 'nodeseek',
         yaohuo: showYaohuoLoginPanel || verificationSource === 'yaohuo'
       }

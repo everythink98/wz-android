@@ -55,6 +55,7 @@ export const MoreScreen = memo(function MoreScreen({
             keyboardShouldPersistTaps="always"
           >
             <View>
+              {account.startupRecovery}
               <MemoizedMoreAccountPanel
                 headerHostName="more-account-header"
                 nodeSeekRecoveryThreshold={utilities.settings.value.nodeSeekRecoveryThreshold}
@@ -67,7 +68,7 @@ export const MoreScreen = memo(function MoreScreen({
                   contentSourcesExpanded={contentSourcesExpanded}
                   onContentSourcesExpandedChange={onContentSourcesExpandedChange}
                 />
-                <MoreUpdatePanel runtime={update} />
+                <MoreUpdatePanel active={account.active} runtime={update} />
               </View>
             </View>
           </ScrollView>

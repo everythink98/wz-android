@@ -105,9 +105,10 @@ class ForumSelectionPlatformActionsTest {
     )
     val disabled = RemoteAction(icon, "Disabled", "Disabled", sharedIntent).apply { setEnabled(false) }
     val enabled = RemoteAction(icon, "Enabled", "Enabled", sharedIntent)
+    val duplicate = RemoteAction(icon, "Duplicate", "Duplicate", sharedIntent)
     val secondary = RemoteAction(icon, "Secondary", "Secondary", secondaryIntent)
 
-    val actions = TextClassifierApi28.fromRemoteActions(View(context), listOf(disabled, enabled, secondary))
+    val actions = TextClassifierApi28.fromRemoteActions(View(context), listOf(disabled, enabled, duplicate, secondary))
 
     assertEquals(listOf("Enabled", "Secondary"), actions.map { it.title.toString() })
     assertEquals(listOf(0, 50), actions.map { it.order })

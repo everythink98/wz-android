@@ -26,6 +26,7 @@ describe('native media diagnostic lifecycle', () => {
       expect.objectContaining({ operation: 'player-error', outcome: 'failure', mediaFailure: 'decode_error' }),
       expect.objectContaining({ operation: 'media-budget', reason: 'timeout' })
     ]);
+    expect(load.mediaRef).toMatch(/^media-\d+$/);
     expect(new Set(events.map((event) => event.mediaRef)).size).toBe(1);
     expect(JSON.stringify(events)).not.toMatch(/SECRET|private/);
   });

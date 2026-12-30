@@ -1,7 +1,8 @@
+import { forumTopicUrl } from '@/domain/forum/links';
 import type { HTMLElement } from 'node-html-parser';
 import { parseUrl } from '@/domain/forum/safeUrls';
-import { isForumHost } from '@/domain/forum/topicLinkIdentity.cjs';
-import { sourceCatalog } from '@/domain/forum/sourceCatalog';
+import { forumTopicIdentity } from '@/domain/forum/topicLinkIdentity.cjs';
+import { sourceCatalog, forumUserUrl } from '@/domain/forum/sourceCatalog';
 
 export const V2EX_BASE_URL: string = sourceCatalog.v2ex.baseUrl;
 export const SOV2EX_URL = 'https://www.sov2ex.com';
@@ -15,18 +16,17 @@ export function isV2exCalendarDate(year: string, month: string, day: string) {
   );
 }
 
+export function v2exTopicId(url: URL | null) {
+  if (!url || url.username || url.password) return;
+  const identity = forumTopicIdentity(url);
+  return identity?.source === 'v2ex' ? identity.id : undefined;
+}
 export function safeV2exTopicUrl(id: string, raw?: unknown) {
-  const fallback = `${V2EX_BASE_URL}/t/${id}`;
-  const url = parseUrl(raw, V2EX_BASE_URL);
-  if (!url) return fallback;
-  const { protocol, hostname, username, password } = url;
-  return (protocol === 'https:' || protocol === 'http:') && isForumHost(hostname, 'v2ex.com') && !username && !password
-    ? url.toString()
-    : fallback;
+  return forumTopicUrl('v2ex', id, raw);
 }
 
-export function v2exMemberUrl(username: string) {
-  return `${V2EX_BASE_URL}/member/${encodeURIComponent(username)}`;
+export function v2exMemberUrl(id: string) {
+  return forumUserUrl('v2ex', id);
 }
 
 export function v2exNodeIdFromHref(href?: string) {
@@ -57,4 +57,15 @@ export function v2exPageControlHref(control: HTMLElement) {
   return control.rawTagName.toLowerCase() === 'a'
     ? control.getAttribute('href') || ''
     : v2exPageHrefFromOnclick(control.getAttribute('onclick'));
+}
+
+export function v2exLinkedPage(href: string, expected: URL) {
+  const url = parseUrl(href, expected.href);
+  if (!url || url.origin !== expected.origin || url.pathname !== expected.pathname || url.username || url.password) {
+    return;
+  }
+  const values = url.searchParams.getAll('p');
+  if (values.length !== 1 || !/^\d+$/.test(values[0])) return;
+  const page = Number(values[0]);
+  return Number.isSafeInteger(page) && page > 0 ? page : undefined;
 }

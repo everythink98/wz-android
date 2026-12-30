@@ -1,4 +1,5 @@
 import { resolveNewScratchOutput } from './scratch-output.mjs';
+import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -14,6 +15,28 @@ export function backgroundProofLimits(values) {
   if (!Number.isInteger(minutes) || minutes < 1 || minutes > 180 || (values.natural && minutes < cycles * 15))
     throw new Error('--timeout-minutes must be 1..180 and allow at least fifteen minutes per natural cycle');
   return { cycles, timeoutMs: minutes * 60000 };
+}
+
+/** @param {{ buildId: string }} [ready] */
+export function assertBackgroundReceipt(receipt, mode, ready) {
+  if (
+    receipt.mode !== mode ||
+    receipt.isHermes !== true ||
+    receipt.isDev !== false ||
+    typeof receipt.buildId !== 'string' ||
+    !/^[a-f0-9]{32}$/u.test(receipt.buildId) ||
+    typeof receipt.processSessionId !== 'string' ||
+    !/^process-[a-f0-9]{32}$/u.test(receipt.processSessionId)
+  )
+    throw new Error('Background proof receipt identity mismatch');
+  if (
+    ready &&
+    (receipt.buildId !== ready.buildId ||
+      !Array.isArray(receipt.states) ||
+      !receipt.states.length ||
+      receipt.states.some((state) => state !== 'background'))
+  )
+    throw new Error('Proof identity or full-background evidence differs');
 }
 
 export function backgroundCycleReceipt(value, token, run) {
@@ -64,7 +87,6 @@ export function nativeCompletion(log, processId, cutoff, done) {
   if (
     ![done.startedAt, done.finishedAt, done.elapsedMs].every((value) => Number.isSafeInteger(value) && value >= 0) ||
     done.startedAt < cutoff ||
-    done.finishedAt < done.startedAt ||
     done.finishedAt - done.startedAt < done.elapsedMs
   )
     throw new Error('Invalid JS completion timestamps');
@@ -104,10 +126,8 @@ export function nativeCompletion(log, processId, cutoff, done) {
   if (
     workerStarts[0].at > started.at ||
     started.at > done.startedAt ||
-    task.at < started.at ||
     finished.at < task.at ||
     worker.at < task.at ||
-    done.startedAt < cutoff ||
     done.finishedAt > task.at
   )
     throw new Error('JS/task/headless/worker completion order differs');
@@ -132,15 +152,18 @@ export function nativeCompletion(log, processId, cutoff, done) {
       : null;
   return { taskId, workerStarted: workerStarts[0], started, task, finished, worker, handoff };
 }
-export function verifyJobHistory(snapshot, jobId, registration, native, done, natural = false) {
+function assertJobAnchor({ deviceEpochMs, deviceEpochAfterMs }, message) {
   if (
-    !Number.isSafeInteger(snapshot.deviceEpochMs) ||
-    snapshot.deviceEpochMs <= 0 ||
-    !Number.isSafeInteger(snapshot.deviceEpochAfterMs) ||
-    snapshot.deviceEpochAfterMs < snapshot.deviceEpochMs ||
-    snapshot.deviceEpochAfterMs - snapshot.deviceEpochMs > 5000
+    !Number.isSafeInteger(deviceEpochMs) ||
+    deviceEpochMs <= 0 ||
+    !Number.isSafeInteger(deviceEpochAfterMs) ||
+    deviceEpochAfterMs < deviceEpochMs ||
+    deviceEpochAfterMs - deviceEpochMs > 5000
   )
-    throw new Error('Job history time anchor is not bounded');
+    throw new Error(message);
+}
+export function verifyJobHistory(snapshot, jobId, registration, native, done, natural = false) {
+  assertJobAnchor(snapshot, 'Job history time anchor is not bounded');
   const history = /\bJob history:\s*\r?\n([\s\S]*?)\r?\nPending queue:/u.exec(snapshot.jobs)?.[1];
   if (!history) throw new Error('Missing completed job history');
   const events = history
@@ -274,13 +297,8 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
   function save(value) {
     writeFileSync(output, JSON.stringify({ ...evidence, ...value }, null, 2));
   }
-  function currentReceipt() {
-    try {
-      return JSON.parse(adb('shell', 'run-as', pkg, 'cat', 'cache/background-proof.json'));
-    } catch {
-      return null;
-    }
-  }
+  const currentReceipt = () =>
+    readDeviceProofReceipt(() => adb('shell', 'run-as', pkg, 'cat', 'cache/background-proof.json'));
   function pid() {
     try {
       return adb('shell', 'pidof', pkg).trim();
@@ -328,14 +346,7 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
     const uptime = adb('shell', 'cat', '/proc/uptime').trim();
     const jobs = adb('shell', 'dumpsys', 'jobscheduler');
     const deviceEpochAfterMs = Number(adb('shell', 'date', '+%s%3N').trim());
-    if (
-      !Number.isSafeInteger(deviceEpochMs) ||
-      deviceEpochMs <= 0 ||
-      !Number.isSafeInteger(deviceEpochAfterMs) ||
-      deviceEpochAfterMs < deviceEpochMs ||
-      deviceEpochAfterMs - deviceEpochMs > 5000
-    )
-      throw new Error('JobScheduler device epoch anchor is invalid');
+    assertJobAnchor({ deviceEpochMs, deviceEpochAfterMs }, 'JobScheduler device epoch anchor is invalid');
     const file = `${output}.${label}.jobs.txt`;
     writeFileSync(file, jobs);
     timeline.push({ stage: label, hostBefore, deviceEpochMs, deviceEpochAfterMs, uptime, hostAfter: Date.now(), file });
@@ -414,7 +425,7 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
             const token = randomUUID().replaceAll('-', '');
             registered = true;
             const ready = await open(mode, token, 'ready');
-            if (!ready.isHermes || ready.isDev !== false) throw new Error('Not a Release Hermes proof');
+            assertBackgroundReceipt(ready, mode);
             const oldPid = pid();
             const registeredUtc = new Date().toISOString();
             adb('shell', 'input', 'keyevent', 'KEYCODE_HOME');
@@ -503,17 +514,13 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
               const processId = pid();
               if (!processId || (!values.cold && processId !== oldPid))
                 throw new Error('Missing process or warm process identity changed');
-              if (
-                done.buildId !== ready.buildId ||
-                !done.isHermes ||
-                done.isDev !== false ||
-                done.states.some((state) => state !== 'background')
-              )
-                throw new Error('Proof identity or full-background evidence differs');
+              assertBackgroundReceipt(done, mode, ready);
+              if (!values.cold && done.processSessionId !== ready.processSessionId)
+                throw new Error('Warm process identity changed');
               if (values.cold && (processId === oldPid || done.processSessionId === ready.processSessionId))
                 throw new Error('Cold task did not create a new process');
               results.push({ ...done, pid: processId, oldPid, jobId, registeredUtc, nativeFinished: false });
-              save({ identity: device.identity(), results, passed: false });
+              save({ identity: device.identity(), passed: false });
               let completion = null;
               for (let attempt = 0; attempt < 20 && !completion; attempt += 1) {
                 completion = nativeCompletion(nativeLog(processId), processId, registration.deviceEpochMs, done);
@@ -541,7 +548,7 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
                 done,
                 values.natural
               );
-              save({ identity: device.identity(), results, passed: false });
+              save({ identity: device.identity(), passed: false });
               console.log(
                 `${mode} cycle ${cycle}/${limits.cycles}: ${done.elapsedMs} ms, fully background, native headless finished`
               );
@@ -590,12 +597,11 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
         }
       }
     });
-    save({ identity: device.identity(), results, restoration: outcome.checkpoint, passed: true });
+    save({ identity: device.identity(), restoration: outcome.checkpoint, passed: true });
   } catch (error) {
     const checkpoint = error !== null && typeof error === 'object' ? error.checkpoint : undefined;
     try {
       save({
-        results,
         passed: false,
         restoration: checkpoint,
         error: String(error),

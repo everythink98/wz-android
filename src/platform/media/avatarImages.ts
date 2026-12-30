@@ -5,8 +5,7 @@ import type { ForumMediaRequestContext } from './mediaRequestContext';
 import { fetchWithTimeout, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
 import { decodeResponseUtf8 } from '@/platform/network/responseBytes';
 import { isNodeSeekHost } from '@/domain/forum/sourceCatalog';
-import { fetchBoundedSvgDocument } from './svgPosterRenderer';
-import { MAX_AVATAR_SVG_BYTES } from './svgPosterRendererResult';
+import { fetchBoundedSvgDocument, MAX_AVATAR_SVG_BYTES } from './svgPosterRenderer';
 import { SharedSvgRequest } from './sharedSvgRequest';
 
 type AvatarLoadOptions = {
@@ -104,14 +103,13 @@ async function loadRemoteAvatarSvgTextUncached(
   const requestHeaders = { ...headers, Accept: 'image/svg+xml,image/*,*/*;q=0.8' };
   const remaining = deadline - performance.now();
   if (remaining <= 0 || signal.aborted) return RETRY_LATER_AVATAR_RESULT;
-  const document = await fetchBoundedSvgDocument(uri, requestHeaders, remaining, signal, 'avatar', fetcher);
+  const document = await fetchBoundedSvgDocument(uri, requestHeaders, remaining, signal, 'avatar');
   if (!document || signal.aborted) return RETRY_LATER_AVATAR_RESULT;
   const canCache = cacheable && !document.noStore;
   return 'bitmap' in document ? { text: null, cacheable: canCache } : avatarSvgText(document.bytes, canCache);
 }
 
 function avatarSvgText(bytes: Uint8Array, cacheable: boolean) {
-  if (bytes.length > MAX_AVATAR_SVG_BYTES) return RETRY_LATER_AVATAR_RESULT;
   const text = decodeResponseUtf8(bytes);
   let root = text.trimStart();
   while (root.startsWith('<?') || root.startsWith('<!--')) {

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { formFields } from '../../../tests/helpers/formFields';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import {
   buildDiscourseActionRequest,
@@ -54,22 +55,15 @@ describe('Discourse action requests', () => {
       replyToPostNumber: 3
     });
 
-    expect(request).toEqual({
+    expect(request).toMatchObject({
       path: '/posts.json',
-      replyTopicId: '42',
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'topic_id=42&raw=++++hello+forum++%0A&reply_to_post_number=3'
+      headers: { 'content-type': 'application/x-www-form-urlencoded' }
     });
+    expect(formFields(request.body)).toEqual({ topic_id: '42', raw: '    hello forum  \n', reply_to_post_number: '3' });
   });
 
-  it('builds standard like and unlike requests', () => {
-    expect(buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true })).toEqual({
-      path: '/post_actions',
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'id=101&post_action_type_id=2'
-    });
+  it('removes a like from the specified post', () => {
     expect(buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: false })).toEqual({
       path: '/post_actions/101?post_action_type_id=2',
       method: 'DELETE',
@@ -79,14 +73,18 @@ describe('Discourse action requests', () => {
   });
 
   it('builds edit and delete requests with shared validation', () => {
-    expect(
-      buildDiscourseActionRequest({ type: 'edit-post', postId: 1002, content: '  edited  ', originalContent: ' old\n' })
-    ).toEqual({
+    const edit = buildDiscourseActionRequest({
+      type: 'edit-post',
+      postId: 1002,
+      content: '  edited  ',
+      originalContent: ' old\n'
+    });
+    expect(edit).toMatchObject({
       path: '/posts/1002.json',
       method: 'PUT',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'post%5Braw%5D=++edited++&post%5Boriginal_text%5D=+old%0A'
+      headers: { 'content-type': 'application/x-www-form-urlencoded' }
     });
+    expect(formFields(edit.body)).toEqual({ 'post[raw]': '  edited  ', 'post[original_text]': ' old\n' });
     expect(buildDiscourseActionRequest({ type: 'delete-post', postId: 1002 })).toEqual({
       path: '/posts/1002.json',
       method: 'DELETE',
@@ -98,12 +96,13 @@ describe('Discourse action requests', () => {
 
   it('builds standard bookmark and unbookmark requests', () => {
     const bookmark = { type: 'set-bookmark', targetId: 42, targetType: 'Topic' } as const;
-    expect(buildDiscourseActionRequest({ ...bookmark, active: true })).toEqual({
+    const request = buildDiscourseActionRequest({ ...bookmark, active: true });
+    expect(request).toMatchObject({
       path: '/bookmarks.json',
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'bookmarkable_id=42&bookmarkable_type=Topic'
+      headers: { 'content-type': 'application/x-www-form-urlencoded' }
     });
+    expect(formFields(request.body)).toEqual({ bookmarkable_id: '42', bookmarkable_type: 'Topic' });
     expect(buildDiscourseActionRequest({ ...bookmark, active: false, bookmarkId: 900 })).toEqual({
       path: '/bookmarks/900.json',
       method: 'DELETE',
@@ -119,36 +118,30 @@ describe('Discourse action requests', () => {
       pollName: 'poll',
       optionIds: ['a1', 'b2']
     });
-    const params = new URLSearchParams(String(request.body));
 
     expect(request).toMatchObject({
       path: '/polls/vote',
       method: 'PUT',
       headers: { 'content-type': 'application/x-www-form-urlencoded' }
     });
-    expect(params.get('post_id')).toBe('1001');
-    expect(params.get('poll_name')).toBe('poll');
-    expect(params.getAll('options[]')).toEqual(['a1', 'b2']);
+    expect(formFields(request.body)).toEqual({ post_id: '1001', poll_name: 'poll', 'options[]': ['a1', 'b2'] });
   });
 
   it('builds a Discourse composer upload request without forcing a multipart boundary', () => {
-    const request = buildDiscourseActionRequest({
-      type: 'upload',
-      file: {
-        uri: 'file:///cache/demo.png',
-        name: 'demo.png',
-        mimeType: 'image/png'
-      }
-    });
+    const file = { uri: 'file:///cache/demo.png', name: 'demo.png', mimeType: 'image/png' };
+    const append = vi.spyOn(FormData.prototype, 'append');
+    onTestFinished(() => append.mockRestore());
+    const request = buildDiscourseActionRequest({ type: 'upload', file });
 
-    expect(request).toMatchObject({ path: '/uploads.json', method: 'POST', headers: {} });
-    expect(request.body).toBeInstanceOf(FormData);
-    const entries = Array.from((request.body as FormData & { entries(): Iterable<[string, unknown]> }).entries());
-    expect(entries.map(([key, value]) => [key, String(value)])).toEqual([
-      ['type', 'composer'],
-      ['synchronous', 'true'],
-      ['file', '[object Object]']
-    ]);
+    expect(request).toEqual({ path: '/uploads.json', method: 'POST', headers: {}, body: expect.any(FormData) });
+    // Node stringifies React Native file descriptors when they enter FormData.
+    const parts = append.mock.calls.filter((_, index) => append.mock.contexts[index] === request.body);
+    expect(parts).toHaveLength(3);
+    expect(Object.fromEntries(parts)).toEqual({
+      type: 'composer',
+      synchronous: 'true',
+      file: { uri: file.uri, name: file.name, type: file.mimeType }
+    });
   });
 
   function linuxDoImage(payload: unknown) {

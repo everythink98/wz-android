@@ -3,12 +3,13 @@ import { z } from 'zod';
 export const topicDraftSourceSchema = z.enum(['nodeseek', 'linuxdo', 'yaohuo']);
 const identifier = z.string().min(1).max(256);
 const counter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const topicTagsSchema = z.array(z.object({ id: counter.optional(), name: z.string() }));
 export const editableTopicFieldsSchema = z.object({
   title: z.string(),
   body: z.string(),
   categoryId: z.string(),
   rank: counter.optional(),
-  tags: z.array(z.object({ id: counter.optional(), name: z.string() })).optional()
+  tags: topicTagsSchema.optional()
 });
 export const topicDraftTargetSchema = z.string().regex(/^(create|edit:\d+)$/);
 const draftBase = {
@@ -60,7 +61,7 @@ export const topicDraftSchema = z.discriminatedUnion('source', [
   z.object({
     ...draftBase,
     source: z.literal('linuxdo'),
-    tags: z.array(z.object({ id: counter.optional(), name: z.string() })),
+    tags: topicTagsSchema,
     postVoting: z.boolean(),
     onlyPostVoting: z.boolean().optional(),
     appliedTemplate: z.string()
@@ -90,6 +91,9 @@ export const topicSubmissionResultSchema = z.object({
   verificationRequired: z.literal(true).optional(),
   topic: z.object({ id: identifier, source: topicDraftSourceSchema, title: z.string() }).passthrough().optional()
 });
+export const normalizedTopicEditInputSchema = editableTopicFieldsSchema.partial().extend({
+  polls: z.array(z.object({ localId: identifier, fingerprint: z.string() })).optional()
+});
 export const topicSubmissionAttemptSchema = z
   .object({
     canResumeRemovedDraft: z.literal(true).optional(),
@@ -97,7 +101,8 @@ export const topicSubmissionAttemptSchema = z
     additionalReward: z.string().optional(),
     target: topicDraftTargetSchema.optional(),
     confirmed: editableTopicFieldsSchema.partial().optional(),
-    normalizedFrom: editableTopicFieldsSchema.partial().optional(),
+    normalizedFrom: normalizedTopicEditInputSchema.optional(),
+    submitted: editableTopicFieldsSchema.partial().optional(),
     id: identifier,
     source: topicDraftSourceSchema,
     identityKey: identifier,

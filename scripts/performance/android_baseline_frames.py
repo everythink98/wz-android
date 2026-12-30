@@ -6,9 +6,9 @@ import io
 import json
 from pathlib import Path
 import re
-from statistics import median
 
-from android_fluidity import analyze_returns, integer, measured_cadence, optional_int, percentile, query
+from android_fluidity import (analyze_returns, first_presentation_summary, fixed_target_cadence, integer,
+                              measured_cadence, optional_int, percentile, query, trace_errors)
 
 TRANSITION_WINDOW_NS = 3_000_000_000
 
@@ -117,16 +117,20 @@ def surfaceflinger_vsync(processor, trace, up, period, display_tokens):
     bins = [0] * 12
     for ts, *_ in pulses:
         bins[(ts - up) // 250_000_000] += 1
-    # Each quarter-second bin can straddle a boundary and one delayed HAL notification.
-    # Counting short intervals separately rejects a mid-window mode change hidden by a 3s mean.
+    # Match live dispatch's 1 ms tolerance. One late HAL notification can disturb two adjacent intervals.
+    off_grid = [0] * len(bins)
+    for delta, (ts, *_) in zip(intervals, pulses[1:]):
+        if abs(delta - period) > 1_000_000:
+            off_grid[(ts - up) // 250_000_000] += 1
     fixed = (verified_tokens == len(display_tokens) and display is not None and rate and abs(float(rate[1]) - hz) < .05
              and max_gap < 4 * period and len(tracks) == 1 and pulses[0][2] == f"HW_VSYNC_{display}"
              and {p[3] for p in pulses} == {0., 1.} and all(a[3] != b[3] for a, b in zip(pulses, pulses[1:]))
              and all(delta > 0 for delta in intervals) and abs(len(pulses) - 3 * hz) <= max(2, .01 * 3 * hz)
-             and all(abs(n - .25 * hz) <= 2 for n in bins))
+             and all(abs(n - .25 * hz) <= 2 for n in bins) and max(off_grid) <= 2)
     return {"fixedPeriodVerified": bool(fixed), "physicalDisplayId": display, "verifiedCompositeTokens": verified_tokens,
             "targetObservations": len(scheduler), "schedulerRates": sorted(rates), "maxUnmarkedTargetGapMs": round(max_gap/1e6, 3),
             "displayPulseCount": len(pulses), "pulseIntervals": len(intervals), "quarterSecondPulseCounts": bins,
+            "quarterSecondOffGridCounts": off_grid,
             "meanPulseIntervalMs": round(sum(intervals)/len(intervals)/1e6, 3) if intervals else None}
 
 
@@ -167,8 +171,7 @@ def transition_frames(processor, trace, action, hz):
                  and optional_int(row["presented"]) is not None and up <= int(row["presented"]) <= end
                  and "Dropped" not in row["present_type"] and "Dropped" not in row["display_type"]}
     cadence = measured_cadence(processor, trace, [(0, up, pid)], period, window_ns=TRANSITION_WINDOW_NS)[0]
-    expected_fixed = (all(value["fixedPeriodVerified"] for value in cadence.values())
-                      and cadence["display"]["maxTargetGapNs"] <= 1.5 * period)
+    expected_fixed = fixed_target_cadence(cadence, period)
     source = "expectedFrameTimeline" if expected_fixed else None
     if not source and "direction" in action and delivered and not any(
             value["shortOffGridPeriods"] or len(value["expectedBudgetMsCounts"]) > 1 for value in cadence.values()):
@@ -223,17 +226,15 @@ def heavy_topic_returns(processor, traces, actions, hz):
     rounds = []
     for trace, action in zip(traces, actions):
         clock = query(processor, trace, "SELECT int_value FROM metadata WHERE name='trace_time_clock_id'")
-        errors = query(processor, trace, "SELECT name,value FROM stats WHERE value>0 AND severity IN ('data_loss','error')")
+        errors = trace_errors(processor, trace)
         if [row["int_value"] for row in clock] != ["6"] or any(row["name"] != "power_rail_empty_packet" for row in errors):
             rounds.append({"valid": False, "invalid": "Trace clock or data loss", "traceErrors": errors})
             continue
-        report = analyze_returns({"records": [action]}, 1e9 / hz, trace, processor)
+        report = analyze_returns({"records": [action]}, 1e9 / hz, trace, processor, errors=errors)
         rounds.append(report["rounds"][0])
     verified = [row for row in rounds if row.get("eligibleForFixedHzGate")]
-    firsts = [row["firstMainActivityDeltaNs"] / 1e6 for row in verified]
     miss_pairs = [row["expectedAdjacentAllAppMissPairs"] for row in verified]
-    return {"validRounds": len(verified), "firstP50Ms": round(median(firsts), 2) if firsts else None,
-            "firstP95Ms": percentile(firsts, .95),
+    return {"validRounds": len(verified), **first_presentation_summary(verified),
             "expectedAdjacentAllAppMissPairs": sum(miss_pairs) if miss_pairs and None not in miss_pairs else None,
             "rounds": rounds}
 

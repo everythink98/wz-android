@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Topic, TopicDetail, TopicLocationTarget } from '@/domain/forum/models';
-import { topicKey } from '@/domain/reader/readerData';
+import { topicKey } from '@/domain/forum/entityKeys';
 import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
 import type { ReaderCommand } from '@/domain/reader/readerRecordState';
 import { readingResumeAnchor } from '@/domain/forum/discourseReading';
@@ -36,14 +36,13 @@ export function useTopicReadingEntry({
   const visibility = topicEntryVisibility(topic, detail);
   const ordinaryTopic = topic.source === 'linuxdo' && visibility.kind !== 'private';
   const readerTopic = visibility.kind === 'public' ? visibility.topic : undefined;
-  const enabled = ordinaryTopic && reading !== undefined;
   const key = topicKey(topic);
   const [baseline, setBaseline] = useState<{ key: string } & Pick<Topic, 'replyCount' | 'replyWatermark'>>();
   const recorded = useRef<{ key: string; revision?: string } | null>(null);
   const [decisionReleased, releaseDecision] = useState<TopicEntryVisit>();
   const canRegister = visit.cached || Boolean(detail);
   function choose(): EntryChoice | undefined {
-    if (!enabled) return { location };
+    if (!ordinaryTopic) return { location };
     const current = reading.state()[topic.id];
     const cached =
       visit.cached && detail && current?.anchor && (current.anchor.floor <= 1 || hasCachedFloor(current.anchor.floor));
@@ -95,7 +94,7 @@ export function useTopicReadingEntry({
   }, [active, baseline, commit, detail, key, ordinaryTopic, readerTopic, updatedAt]);
 
   useEffect(() => {
-    if (!focused || !enabled || !canRegister) return;
+    if (!focused || !ordinaryTopic || !canRegister) return;
     // Another consumer may have supplied the in-flight Query without registering this entry.
     const controller = new AbortController();
     if (!visit.claimVisit(controller.signal, 'cached')) return;
@@ -107,13 +106,13 @@ export function useTopicReadingEntry({
         releaseDecision(visit);
       });
     return () => controller.abort();
-  }, [focused, canRegister, enabled, getTopicReading, topic.id, visit]);
+  }, [focused, canRegister, ordinaryTopic, getTopicReading, topic.id, visit]);
 
   useEffect(() => {
-    if (!active || !enabled || !canRegister || location || visit.settled || decisionReleased === visit) return;
+    if (!active || !ordinaryTopic || !canRegister || location || visit.settled || decisionReleased === visit) return;
     const timer = setTimeout(() => releaseDecision(visit), 1000);
     return () => clearTimeout(timer);
-  }, [active, canRegister, decisionReleased, enabled, location, visit]);
+  }, [active, canRegister, decisionReleased, ordinaryTopic, location, visit]);
 
   return { choose, baseline: baseline?.key === key ? baseline : undefined };
 }

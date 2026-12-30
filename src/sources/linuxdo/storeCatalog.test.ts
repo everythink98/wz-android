@@ -162,6 +162,48 @@ describe('LD 士多目录', () => {
     expect(storePurchaseBlock(await gateway.product('7'), buyer, normal)).toBe('已售罄');
   });
 
+  it('caps unlimited or abundant stock at the checkout quantity limit', async () => {
+    const { request, gateway } = setup();
+    for (const availableStock of [-1, 5001]) {
+      request.mockResolvedValueOnce({ product: { ...listing, availableStock } });
+      expect((await gateway.product('7')).maxQuantity).toBe(5000);
+    }
+  });
+
+  it('does not substitute a different merchant when a link has no stable user id', async () => {
+    const { request, gateway } = setup();
+    const merchant = { username: 'other', site: 'linux.do', userId: '21' };
+    request.mockResolvedValue({ merchant, stats: {} });
+    await expect(gateway.merchant({ username: 'seller' })).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    await expect(gateway.merchant({ username: 'seller', site: 'linux.do' }, 2)).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE'
+    });
+  });
+
+  it('accepts a renamed merchant by stable identity and rejects a different account or site', async () => {
+    const { request, gateway } = setup();
+    const merchant = { username: 'Seller', site: 'linux.do', userId: '21' };
+    request.mockResolvedValue({ merchant, stats: {} });
+    await expect(gateway.merchant({ username: 'seller' })).resolves.toMatchObject({ merchant });
+    await expect(gateway.merchant({ ...merchant, username: 'before' })).resolves.toMatchObject({ merchant });
+    await expect(gateway.merchant({ ...merchant, userId: '22' })).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    await expect(gateway.merchant({ ...merchant, site: 'idcflare.com' })).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE'
+    });
+  });
+
+  it('accepts the historical product alias direction and rejects an unrelated UUID', async () => {
+    const { request, gateway } = setup();
+    const current = { ...listing, id: uuid };
+    request.mockResolvedValueOnce({ product: listing }).mockResolvedValue({ product: current });
+    await expect(gateway.product(uuid)).resolves.toHaveProperty('id', '7');
+    await expect(gateway.product(uuid)).resolves.toHaveProperty('id', uuid);
+    await expect(gateway.product('7')).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    await expect(gateway.product('bbbbbbbb-1111-4111-8111-111111111111')).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE'
+    });
+  });
+
   it('pages merchant inventory by site and userId and keeps comment replies separate from preview', async () => {
     const { request, gateway } = setup();
     const merchant = { username: 'seller', userId: '21', site: 'linux.do' };
@@ -242,7 +284,7 @@ describe('LD 士多目录', () => {
     const { request, gateway } = setup();
     await expect(gateway.product('../orders')).rejects.toThrow();
     await expect(gateway.merchant({ username: '..' })).rejects.toThrow();
-    await expect(gateway.claimCoupon('../orders')).rejects.toThrow();
+    await expect(gateway.claimCoupon('../orders', '6')).rejects.toThrow();
     expect(request).not.toHaveBeenCalled();
     request
       .mockResolvedValueOnce({ product: listing })
@@ -306,6 +348,17 @@ describe('LD 士多收藏、优惠券与系统消息', () => {
     );
   });
 
+  it('同一领券链接收到另一活动的有效回执，仅允许核对（STORE-03）', async () => {
+    const { request, gateway } = setup();
+    request.mockResolvedValueOnce(normal).mockResolvedValueOnce({
+      campaign: { ...campaign, id: 7 },
+      claim: { id: uuid, status: 'available' },
+      alreadyClaimed: false
+    });
+    await expect(gateway.claimCoupon('sample', '6')).rejects.toMatchObject({ mayHaveSent: true });
+    expect(request.mock.calls.filter(([path]) => path === '/coupons/sample/claim')).toHaveLength(1);
+  });
+
   it('rechecks maintenance before each claim and does not retry an unconfirmed claim', async () => {
     const { request, gateway } = setup();
     request
@@ -314,10 +367,10 @@ describe('LD 士多收藏、优惠券与系统消息', () => {
       .mockResolvedValueOnce({ campaign, claim: { id: uuid, status: 'available' }, alreadyClaimed: true })
       .mockResolvedValueOnce(normal)
       .mockResolvedValueOnce({});
-    await expect(gateway.claimCoupon('sample')).rejects.toMatchObject({ mayHaveSent: false });
+    await expect(gateway.claimCoupon('sample', '6')).rejects.toMatchObject({ mayHaveSent: false });
     expect(request).toHaveBeenCalledTimes(1);
-    expect(await gateway.claimCoupon('sample')).toEqual({ alreadyClaimed: true });
-    await expect(gateway.claimCoupon('sample')).rejects.toMatchObject({ mayHaveSent: true });
+    expect(await gateway.claimCoupon('sample', '6')).toEqual({ alreadyClaimed: true });
+    await expect(gateway.claimCoupon('sample', '6')).rejects.toMatchObject({ mayHaveSent: true });
     expect(request).toHaveBeenLastCalledWith(
       '/coupons/sample/claim',
       expect.objectContaining({ method: 'POST', private: true })

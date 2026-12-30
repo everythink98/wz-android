@@ -102,7 +102,12 @@ class PlatformExportInstrumentedTest {
       override fun onReceive(context: android.content.Context?, intent: Intent?) { receiverResult.set(intent?.getStringExtra("result")) }
     }
     context.registerReceiver(receiver, android.content.IntentFilter("com.wz.reader.PLATFORM_DIAGNOSTIC_RECEIVED"), android.content.Context.RECEIVER_EXPORTED)
-    var ownedDiagnosticExport: File? = null
+    val exportDirectory = File(context.filesDir, "diagnostic-exports")
+    var beforeExports: Set<String>? = null
+    fun newExports(): List<File> {
+      val previous = beforeExports ?: return emptyList()
+      return exportDirectory.listFiles().orEmpty().filter { it.name !in previous }
+    }
     val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
       .setAction(Intent.ACTION_VIEW).setData(Uri.parse("wzreviewproof://exports/$token"))
       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
@@ -228,14 +233,12 @@ class PlatformExportInstrumentedTest {
         newImage?.let { context.contentResolver.delete(android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it), null, null) }
         worker.shutdownNow()
       }
-      val exportDirectory = File(context.filesDir, "diagnostic-exports")
-      val beforeExports = exportDirectory.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+      beforeExports = if (exportDirectory.exists()) checkNotNull(exportDirectory.list()).toSet() else emptySet()
       click("Platform share diagnostic")
       click("Delayed diagnostic proof")
       awaitNode("diagnostic-passed")
-      val exported = exportDirectory.listFiles()!!.filter { it.name !in beforeExports }
+      val exported = newExports()
       assertEquals(1, exported.size)
-      ownedDiagnosticExport = exported.single()
       context.sendBroadcast(Intent("com.wz.reader.PLATFORM_DIAGNOSTIC_READ").setPackage("com.wz.reader.test"))
       val deadline = SystemClock.elapsedRealtime() + 10000
       while (receiverResult.get() == null && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
@@ -268,9 +271,8 @@ class PlatformExportInstrumentedTest {
       // Use the actual provider URI (Downloads may use a different authority), and only
       // documents returned to this case's private request-code range are eligible.
       ownedBackupUris.forEach { assertTrue("owned backup cleanup failed", DocumentsContract.deleteDocument(context.contentResolver, it)) }
-      ownedDiagnosticExport?.delete()
-      // Older failed runs of this new fixture identify their own exports in the header.
-      File(context.filesDir, "diagnostic-exports").listFiles()?.forEach { file ->
+      // Prior runs share the same fixture header, including after a failed share.
+      newExports().forEach { file ->
         val header = runCatching { file.bufferedReader().use { it.readLine() }?.let { org.json.JSONObject(it) } }.getOrNull()
         if (header != null && header.optString("appVersion") == "isolated-proof" && header.optInt("versionCode") == 1) {
           assertTrue("owned diagnostic cleanup failed", file.delete())

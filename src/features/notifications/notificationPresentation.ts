@@ -14,17 +14,14 @@ export function notificationErrorAction(error?: SourceErrorInfo) {
 function orderNotifications(items: Iterable<ForumNotification>) {
   const known: { item: ForumNotification; time: number }[] = [];
   const unknown: ForumNotification[] = [];
-  let validTimes = true;
   for (const item of items) {
-    if (item.createdAt === null) unknown.push(item);
-    else {
-      const time = Date.parse(item.createdAt);
-      if (!Number.isFinite(time)) validTimes = false;
-      known.push({ item, time });
-    }
+    const { createdAt } = item;
+    const time = createdAt ? Date.parse(createdAt) : Number.NaN;
+    if (Number.isFinite(time)) known.push({ item, time });
+    else unknown.push(item);
   }
   known.sort((left, right) => right.time - left.time);
-  return { known, unknown, validTimes };
+  return { known, unknown };
 }
 
 // Equal times keep the older page's order. Missing dates always follow known times.
@@ -67,9 +64,8 @@ export function createNotificationPageProjection() {
     }
     pages = next;
     // Map replacement keeps the first position but can change the date and all other fields.
-    const incoming = !replaced && sorted.validTimes ? orderNotifications(added) : undefined;
-    if (incoming?.validTimes) appendNotifications(sorted, incoming);
-    else sorted = orderNotifications(unique.values());
+    if (replaced) sorted = orderNotifications(unique.values());
+    else appendNotifications(sorted, orderNotifications(added));
     return sorted.known.map(({ item }) => item).concat(sorted.unknown);
   };
 }

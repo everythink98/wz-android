@@ -21,11 +21,13 @@ import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { describe, expect, it, jest } from '@jest/globals';
 import { act, waitFor } from '@testing-library/react-native';
 import { waitForState, actStart, actAndWait } from '../../helpers/actAndWait';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { RequestReadVerification } from '@/forum/readRecovery';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import type { RepliesResponse, Reply, TopicLocationTarget, TopicDetail } from '@/domain/forum/models';
 import { prepareReplyContent, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { getNodeSeekReplies } from '@/sources/nodeseek/reader';
+import { getTopic as readTopic } from '@/sources/readGateway';
+import { appQueryClient } from '@/platform/query/serverState';
 import { createTestReply } from '../../helpers/topicFixtures';
 import { expectCalledOnce } from '../checks';
 
@@ -41,6 +43,34 @@ function lastPageAtOffsetOne(reply: Reply, page: number) {
 }
 describe('topic reply refresh', () => {
   setupTopicReads();
+
+  it.each(['', '<head><title>示例 - 妖火网</title></head>'])(
+    '[TOPIC-04] keeps a readable Yaohuo opening and replies after a malformed whole refresh (%s)',
+    async (head) => {
+      const topic = siteTopic('yaohuo');
+      const before = { ...firstDetail, ...topic, replyCount: 2, replies: [replyAt(1), replyAt(2)] };
+      const getTopic = jest
+        .fn<TestGetTopic>()
+        .mockResolvedValueOnce(before)
+        .mockImplementationOnce((input) =>
+          readTopic({ ...input, fetcher: async () => new Response(`<html>${head}<body></body></html>`) })
+        )
+        .mockResolvedValue(before);
+      const getReplies = jest.fn<TestGetReplies>(async () => lastReplyPage(before.replies, 1));
+      const hook = await renderTopicController({ topic, readGateway: { getTopic, getReplies } });
+      await waitForReplies(hook, before.replies);
+      await actAndWait(() => expect(hook.result.current.controller.refreshWholeTopic()).resolves.toBe('failed'));
+      await waitForTopicDetail(hook, before);
+      expect(hook.result.current.controller.topicReplies).toEqual(before.replies);
+      expect(hook.result.current.controller.topicError?.message).toContain('解析');
+      expect(hook.result.current.controller.repliesError).toBeNull();
+      expect(appQueryClient.getQueryData(hook.result.current.controller.topicQueryKey)).toMatchObject(before);
+      expect(getReplies).not.toHaveBeenCalled();
+      await actAndWait(() => expect(hook.result.current.controller.retryReplies()).resolves.toBe('completed'));
+      await waitFor(() => expect(hook.result.current.controller.topicError).toBeNull());
+      expect(getTopic).toHaveBeenCalledTimes(3);
+    }
+  );
 
   it('resets stale reply pages and cursors after a whole-topic refresh', async () => {
     const oldSecondReply: Reply = createTestReply(2, 'carol', '<p>old second</p>', {
@@ -79,15 +109,16 @@ describe('topic reply refresh', () => {
     );
     const hook = await renderTopicController({ readGateway: { getReplies, getTopic } });
 
-    await actAndWait(() => hook.result.current.controller.openTopic(firstTopic));
-    await waitForState(() => expect(hook.result.current.controller.replyHasMore).toBe(true));
+    await waitForState(() =>
+      expect(hook.result.current.controller.replyNextCursor).toEqual({ kind: 'cursor', page: 2, offset: 1 })
+    );
     await actAndWait(() => hook.result.current.controller.loadMoreReplies());
     await waitForReplies(hook, [firstReply, oldSecondReply]);
 
     await actAndWait(() => expect(hook.result.current.controller.refreshWholeTopic()).resolves.toBe('completed'));
     await waitFor(() => {
       expect(hook.result.current.controller.topicReplies).toEqual([refreshedFirstReply]);
-      expect(hook.result.current.controller.replyHasMore).toBe(true);
+      expect(hook.result.current.controller.replyNextCursor).toEqual({ kind: 'cursor', page: 5, offset: 1 });
     });
 
     await actAndWait(() => hook.result.current.controller.loadMoreReplies());
@@ -112,28 +143,59 @@ describe('topic reply refresh', () => {
       .fn<TestGetReplies>()
       .mockRejectedValueOnce(new LinuxDoCloudflareError())
       .mockResolvedValueOnce(lastPageAtOffsetOne(secondReply, 1));
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
     const hook = await renderTopicController({
-      showLinuxDoVerification,
+      requestReadVerification,
       topic: linuxTopic,
       readGateway: replyPageGateway(linuxDetail, getReplies)
     });
 
-    await actAndWait(() => hook.result.current.controller.openTopic(linuxTopic));
-    await waitForState(() => expect(hook.result.current.controller.replyHasMore).toBe(true));
+    const cursor = { kind: 'cursor', page: 1, offset: 1 };
+    await waitForState(() => expect(hook.result.current.controller.replyNextCursor).toEqual(cursor));
     await actAndWait(() =>
       expect(hook.result.current.controller.loadMoreReplies()).resolves.toBe('verification-required')
     );
-    await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
-    const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
+    await waitFor(() => expect(requestReadVerification).toHaveBeenCalledTimes(1));
+    const [site, , recovery] = requestReadVerification.mock.calls[0];
+    expect(site).toBe('linuxdo');
 
     await actAndWait(() => expect(recovery?.resume()).resolves.toBe('completed'));
 
-    expect(getReplies.mock.calls.map(([request]) => replyRequestPage(request))).toEqual([1, 1]);
+    expect(getReplies.mock.calls.map(([request]) => request.position)).toEqual([cursor, cursor]);
     await waitFor(() => {
       expect(hook.result.current.controller.topicReplies).toEqual([firstReply, secondReply]);
-      expect(hook.result.current.controller.replyHasMore).toBe(false);
+      expect(hook.result.current.controller.replyNextCursor).toBeUndefined();
     });
+  });
+
+  it('finishes the pending refresh trace as stale without notifying after the route loses focus', async () => {
+    let focused = true;
+    const pending = Promise.withResolvers<RepliesResponse>();
+    const getReplies = jest.fn<TestGetReplies>(() => pending.promise);
+    const notify = jest.fn();
+    const hook = await renderTopicController({
+      getActive: () => focused,
+      notify,
+      readGateway: { getTopic: async () => firstDetail, getReplies }
+    });
+    await waitForReplies(hook, [firstReply]);
+    const events = captureDiagnosticEvents();
+    const { pending: refresh } = await actStart(() => hook.result.current.controller.refreshTopicReplies());
+    await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
+    const starts = events.filter(
+      (event) => event.area === 'reply' && event.operation === 'refresh' && event.phase === 'intent'
+    );
+    expect(starts).toHaveLength(1);
+
+    focused = false;
+    await hook.rerender(undefined);
+    expect(getReplies.mock.calls[0][0].signal?.aborted).toBe(true);
+    pending.reject(new Error('late page failure'));
+    await actAndWait(() => expect(refresh).resolves.toBe('stale'));
+    expect(events.filter((event) => event.traceId === starts[0].traceId && event.phase === 'finish')).toEqual([
+      expect.objectContaining({ outcome: 'stale', reason: 'stale' })
+    ]);
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it('keeps the current reply window when a linux.do comments refresh is canceled during verification', async () => {
@@ -148,10 +210,10 @@ describe('topic reply refresh', () => {
       .mockReturnValueOnce(pending.promise)
       .mockRejectedValueOnce(new LinuxDoCloudflareError())
       .mockResolvedValueOnce(page(freshReply));
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
     const hook = await renderTopicController({
       topic: linuxTopic,
-      showLinuxDoVerification,
+      requestReadVerification,
       readGateway: { getTopic: async () => ({ ...firstDetail, ...linuxTopic }), getReplies }
     });
     try {
@@ -162,9 +224,10 @@ describe('topic reply refresh', () => {
         );
       };
       await refresh();
+      expect(requestReadVerification.mock.lastCall?.[0]).toBe('linuxdo');
       const verification = new AbortController();
       const { pending: recovering } = await actStart(() =>
-        showLinuxDoVerification.mock.lastCall?.[1]?.resume(verification.signal)
+        requestReadVerification.mock.lastCall?.[2]?.resume(verification.signal)
       );
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(2));
       const resumedSignal = getReplies.mock.lastCall?.[0].signal;
@@ -178,7 +241,7 @@ describe('topic reply refresh', () => {
 
       await refresh();
       await actAndWait(() =>
-        expect(showLinuxDoVerification.mock.lastCall?.[1]?.resume(new AbortController().signal)).resolves.toBe(
+        expect(requestReadVerification.mock.lastCall?.[2]?.resume(new AbortController().signal)).resolves.toBe(
           'completed'
         )
       );
@@ -275,8 +338,8 @@ describe('topic reply refresh', () => {
       expect(hook.result.current.session.state.replyOrder).toBe(order);
       for (const page of [3, 2, 1]) {
         const retainedReplies = hook.result.current.controller.topicReplies;
-        const retainedContent = retainedReplies.map((reply) =>
-          requirePreparedForumContent(reply.preparedContent, reply.contentHtml)
+        const retainedRows = retainedReplies.map(
+          (reply) => requirePreparedForumContent(reply.preparedContent, reply.contentHtml).rows
         );
         await actAndWait(() =>
           order === 'oldest'
@@ -293,9 +356,8 @@ describe('topic reply refresh', () => {
         retainedReplies.forEach((reply, index) => {
           const current = currentReplies.get(reply.commentId);
           expect(current).toBe(reply);
-          expect(current?.preparedContent).toBe(reply.preparedContent);
           expect(requirePreparedForumContent(current?.preparedContent, current?.contentHtml).rows).toBe(
-            retainedContent[index]?.rows
+            retainedRows[index]
           );
         });
       }
@@ -303,9 +365,9 @@ describe('topic reply refresh', () => {
       expect(onReplyLocationResolved).toHaveBeenCalledTimes(1);
       expect(
         order === 'oldest'
-          ? hook.result.current.controller.replyHasPrevious
-          : hook.result.current.controller.replyHasMore
-      ).toBe(false);
+          ? hook.result.current.controller.replyPreviousCursor
+          : hook.result.current.controller.replyNextCursor
+      ).toBeUndefined();
     }
   );
 
@@ -334,7 +396,6 @@ describe('topic reply refresh', () => {
     );
     const detail = { ...firstDetail, ...topic, replies: [original], replyCount: 1, replyHasMore: false };
     const hook = await renderTopicController({ topic, readGateway: replyPageGateway(detail, getReplies) });
-    await actAndWait(() => hook.result.current.controller.openTopic(topic));
     await waitForFloors(hook, [2]);
     await expectChangeRefresh(
       hook,
@@ -362,58 +423,30 @@ describe('topic reply refresh', () => {
     expect(getReplies).toHaveBeenCalledTimes(1);
   });
 
-  it('reanchors after deleting the only reply in the current tail window', async () => {
-    const topic = siteTopic('linuxdo');
-    const detail: TopicDetail = {
-      ...firstDetail,
-      ...topic,
-      replies: [],
-      replyCount: 31,
-      replyHasMore: true,
-      replyNextPage: 2,
-      replyNextOffset: 10
-    };
+  it('reads the initial empty Yaohuo window after the last deletion', async () => {
+    const topic = siteTopic('yaohuo');
+    const detail = { ...firstDetail, ...topic, replyCount: 1 };
     const getTopic = jest
       .fn<TestGetTopic>()
       .mockResolvedValueOnce(detail)
-      .mockResolvedValue({ ...detail, replyCount: 30 });
+      .mockResolvedValue({ ...detail, replies: [], replyCount: 0 });
     const getReplies = jest.fn<TestGetReplies>(async (request) => {
-      if (request.position.kind === 'cursor') throw new Error('Discourse 回复游标已失效');
-      const floor = request.replyCount === 31 ? 31 : 30;
-      return {
-        items: [replyAt(floor)],
-        currentPage: floor === 31 ? 2 : 1,
-        currentOffset: floor === 31 ? 30 : 0,
-        hasMore: floor === 31,
-        nextPage: floor === 31 ? 1 : null,
-        nextOffset: floor === 31 ? 0 : null,
-        totalCount: floor
-      };
+      if (request.position.kind !== 'start' || request.replyCount !== 0) throw new Error('no numbered page');
+      return { ...lastReplyPage([], 1), totalCount: 0 };
     });
-    const hook = await renderTopicController({ readGateway: { getReplies, getTopic }, topic });
-
-    await waitForFloors(hook, [31]);
-    await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
-    await waitForFloors(hook, [31]);
+    const hook = await renderTopicController({ topic, readGateway: { getTopic, getReplies } });
+    await waitForTopicDetail(hook, detail);
     await expectChangeRefresh(
       hook,
       {
         kind: 'deleted',
-        silent: true,
-        target: { kind: 'comment-id', commentId: 131 },
-        countAtSend: detail.replyCount,
-        position: { kind: 'cursor', page: 2, offset: 30 }
+        target: { kind: 'delete-path', deletePath: '/delete' },
+        countAtSend: 1,
+        position: { kind: 'cursor', page: 1, offset: null }
       },
       'completed'
     );
-
-    expect(getTopic).toHaveBeenCalledTimes(2);
-    expect(getReplies.mock.calls.map(([request]) => [request.order, request.position, request.replyCount])).toEqual([
-      ['oldest', { kind: 'start' }, 31],
-      ['newest', { kind: 'start' }, 31],
-      ['newest', { kind: 'start' }, 30]
-    ]);
-    await waitForFloors(hook, [30]);
+    await waitForReplies(hook, []);
   });
 
   it('keeps a failed write refresh visible and retries its exact tail window', async () => {
@@ -463,6 +496,8 @@ describe('topic reply refresh', () => {
     await waitForFloors(hook, [21]);
     expect(hook.result.current.controller.repliesError).toBeNull();
     expect(getReplies.mock.calls.map(([request]) => request.replyCount)).toEqual([20, 20, 20]);
+    const tail = { order: 'newest', position: { kind: 'target', target: { floor: 21 } } };
+    expect(getReplies.mock.calls.slice(1).map(([{ order, position }]) => ({ order, position }))).toEqual([tail, tail]);
   });
 
   it('retries a missing edit page from the start without replacing the readable window on failure (TOPIC-03)', async () => {
@@ -501,6 +536,7 @@ describe('topic reply refresh', () => {
 
   it('retries a failed whole-topic rebuild from a fresh authoritative start', async () => {
     const detail = pagedFirstDetail(20, 10);
+    const notify = jest.fn();
     const getTopic = jest
       .fn<TestGetTopic>()
       .mockResolvedValueOnce(detail)
@@ -531,7 +567,7 @@ describe('topic reply refresh', () => {
         totalCount: floor
       };
     });
-    const hook = await renderTopicController({ readGateway: { getReplies, getTopic } });
+    const hook = await renderTopicController({ readGateway: { getReplies, getTopic }, notify });
 
     await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
     await waitForFloors(hook, [20]);
@@ -540,8 +576,8 @@ describe('topic reply refresh', () => {
         'window-ready'
       )
     );
-    await actAndWait(() => expect(hook.result.current.controller.refreshWholeTopic()).resolves.toBe('failed'));
-
+    await actAndWait(() => expect(hook.result.current.controller.refreshFromMenu('topic')).resolves.toBe('failed'));
+    expect(notify.mock.calls).toEqual([['正文已刷新，评论未更新']]);
     expect(hook.result.current.controller.topicReplies.map(({ floor }) => floor)).toEqual([50]);
     await waitFor(() => expect(hook.result.current.controller.repliesError?.message).toBe('offline'));
     await actAndWait(() => expect(hook.result.current.controller.retryReplies()).resolves.toBe('completed'));
@@ -575,7 +611,6 @@ describe('topic reply refresh', () => {
     const recordedEvents = captureDiagnosticEvents();
     const hook = await renderTopicController({ readGateway: { getTopic, getReplies }, topic: v2exTopic });
 
-    await actAndWait(() => hook.result.current.controller.openTopic(v2exTopic));
     await waitForTopicDetail(hook, v2exDetail);
     await actAndWait(() => expect(hook.result.current.controller.refreshTopicReplies()).resolves.toBe('failed'));
 

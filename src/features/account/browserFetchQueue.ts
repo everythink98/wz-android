@@ -44,25 +44,14 @@ export function forumBrowserResponse(html: string, challenge: boolean, httpError
   if (challenge) {
     headerValues['cf-mitigated'] = 'challenge';
   }
-  if (typeof Response !== 'undefined') {
-    const response = new Response(body, {
-      status,
-      headers: headerValues
-    });
-    if (responseUrl) {
-      Object.defineProperty(response, 'url', { value: responseUrl });
-    }
-    return response;
-  }
-  return {
-    ok: status >= 200 && status < 300,
+  const response = new Response(body, {
     status,
-    url: responseUrl || '',
-    headers: {
-      get: (headerName: string) => headerValues[headerName.toLowerCase()] || null
-    },
-    text: () => Promise.resolve(body)
-  } as Response;
+    headers: headerValues
+  });
+  if (responseUrl) {
+    Object.defineProperty(response, 'url', { value: responseUrl });
+  }
+  return response;
 }
 
 export function shouldHandleBrowserHttpError(

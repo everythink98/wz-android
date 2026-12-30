@@ -9,7 +9,7 @@ press id="main-tab-more"
 wait text="我的" 10000
 wait stable 1500 15000
 wait id="account-site-nodeseek" 10000
-wait "id=\"account-site-nodeseek\" label=\"NodeSeek，已登录，已选择\" || id=\"account-site-nodeseek\" label=\"NodeSeek，本次核对失败，可重试，已选择\"" 60000
+wait "id=\"account-site-nodeseek\" label=\"NodeSeek，已登录，已选择\" || id=\"account-site-nodeseek\" label=\"NodeSeek，暂时无法确认，已选择\"" 60000
 
 press id="account-site-nodeseek"
 press label="站点设置"
@@ -17,22 +17,22 @@ wait id="account-site-settings" 10000
 wait text="登录信息" 10000
 wait "label=\"核对当前账号\" || label=\"核对账号\" || label=\"核对退出结果\" || label=\"重试读取\" || label=\"去验证\" || label=\"重新登录\" || label=\"登录\"" 10000
 press label="站点设置"
-wait label="站点设置" 10000
+wait id="account-site-settings-collapsed" 10000
 
 press id="account-site-linuxdo"
-wait "id=\"account-site-linuxdo\" label=\"linux.do，已登录，已选择\" || id=\"account-site-linuxdo\" label=\"linux.do，本次核对失败，可重试，已选择\"" 60000
+wait "id=\"account-site-linuxdo\" label=\"linux.do，已登录，已选择\" || id=\"account-site-linuxdo\" label=\"linux.do，暂时无法确认，已选择\"" 60000
 wait "text=\"linux.do 等级\"" 10000
 press label="站点设置"
 wait id="account-site-settings" 10000
 press label="站点设置"
-wait label="站点设置" 10000
+wait id="account-site-settings-collapsed" 10000
 
 press id="account-site-yaohuo"
-wait "id=\"account-site-yaohuo\" label=\"妖火，已登录，已选择\" || id=\"account-site-yaohuo\" label=\"妖火，本次核对失败，可重试，已选择\"" 60000
+wait "id=\"account-site-yaohuo\" label=\"妖火，已登录，已选择\" || id=\"account-site-yaohuo\" label=\"妖火，暂时无法确认，已选择\"" 60000
 press label="站点设置"
 wait id="account-site-settings" 10000
 press label="站点设置"
-wait label="站点设置" 10000
+wait id="account-site-settings-collapsed" 10000
 press id="account-site-nodeseek"
 
 press "label=\"展开内容源\""

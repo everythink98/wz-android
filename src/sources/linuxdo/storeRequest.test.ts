@@ -29,7 +29,7 @@ describe('商城请求', () => {
     );
     await expect(setup(fetcher).request('/products?page=1')).resolves.toEqual({ products: [] });
     const [url, init] = fetcher.mock.calls[0];
-    expect(url).toBe('https://api2.ldspro.qzz.io/api/shop/products?page=1');
+    expect(url).toBe('https://api2.ldcstore.com/api/shop/products?page=1');
     expect(init?.credentials).toBe('omit');
     expect(init?.cache).toBeUndefined();
     expect(new Headers(init?.headers).get('cache-control')).toBe('no-store');

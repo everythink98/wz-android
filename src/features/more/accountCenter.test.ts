@@ -69,11 +69,13 @@ describe('account center view', () => {
 
   it('opens an empty login form from each site even with protected credentials saved', () => {
     const credentials = emptyCredentialSummaries();
-    for (const site of ['nodeseek', 'linuxdo', 'yaohuo'] as const) {
+    const sites = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
+    for (const site of sites) {
       credentials[site] = { site, state: 'saved', hasCredential: true, protection: 'biometric' };
     }
-    const sessions = sessionsFor();
-    for (const view of createSiteAccountViews(sessions, credentials)) {
+    const views = createSiteAccountViews(sessionsFor(), credentials);
+    expect(views.map((view) => view.site)).toEqual(sites);
+    for (const view of views) {
       expect(view.primaryCommand).toEqual({ type: 'open-login', site: view.site });
       expect(view.primaryLabel).toBe('登录');
     }
@@ -131,7 +133,7 @@ describe('account center view', () => {
       ...sessions.nodeseek,
       hasConfirmedAccount: false,
       identityTrust: 'unknown',
-      summaryLabel: '本次核对失败，可重试'
+      summaryLabel: '暂时无法确认'
     };
 
     const views = createSiteAccountViews(sessions, emptyCredentialSummaries());
@@ -170,6 +172,6 @@ describe('account center view', () => {
     });
 
     expect(createSiteAccountViews(loggedIn, emptyCredentialSummaries(), 48872)[0].identityLabel).toBe('用户 48872');
-    expect(createSiteAccountViews(expired, emptyCredentialSummaries(), 48872)[0].identityLabel).toBe('已失效');
+    expect(createSiteAccountViews(expired, emptyCredentialSummaries(), 48872)[0].identityLabel).toBe('登录已失效');
   });
 });

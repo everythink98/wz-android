@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.22)
+project(yuetan_transport_tests LANGUAGES C CXX)
+
+enable_testing()
+add_subdirectory(dial)
+add_subdirectory(h2)
+add_subdirectory(timeout)
+add_subdirectory(proxy)
+add_custom_target(transport_tests DEPENDS dial_test h2_upload_test timeout_test)
+if(TARGET proxy_test)
+  add_dependencies(transport_tests proxy_test)
+endif()

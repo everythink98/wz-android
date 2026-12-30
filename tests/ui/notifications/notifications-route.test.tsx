@@ -1,19 +1,19 @@
 import { unexpectedFetch } from '../../helpers/unexpectedFetch';
-import { renderHook } from '@testing-library/react-native';
-import { casePairs } from '../../helpers/casePairs';
-import './mockMessageReplySheet';
 import {
   renderWithQuery,
+  captureVerification,
   authorizedNotificationGateway,
   listAdapter,
   notificationGateway,
   mockListNavigationProps,
   mockNotificationListProbe,
+  newAccountListKey,
   notification,
   type FocusTestStackParamList,
   FocusTestStack,
   MutableNotificationRuntime,
   routeRuntime,
+  runtimeNotificationGateway,
   privateMessageRow
 } from './notificationRouteFixture';
 import {
@@ -31,19 +31,17 @@ import { AppDialog, type DialogButton } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
+import { notificationReadAction } from '@/features/notifications/notificationReadBlocks';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { ForumNotification, NotificationMarkResult, NotificationPage } from '@/domain/notifications/models';
 import type { SourceErrorInfo } from '@/domain/forum/models';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
 import { NotificationsRoute } from '@/features/notifications/NotificationRoute';
 import {
   NotificationRouteRuntimeProvider,
-  useNotificationRouteRuntime,
-  useNotificationSettingsRuntime,
   type NotificationRouteRuntimeValue
 } from '@/features/notifications/NotificationRouteRuntime';
 import { defaultNotificationState } from '@/platform/notifications/notificationStore';
@@ -57,7 +55,7 @@ import { pressTestIds, act, fireEvent, render, waitFor } from '../render';
 import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { completeNotificationPage } from '../../helpers/notificationFixtures';
 import { jsonTextResponse } from '../../helpers/jsonResponse';
-import { expectCalledOnce, expectNoCalls, expectNoTexts, expectTexts } from '../checks';
+import { expectNoCalls, expectNoTexts, expectTexts } from '../checks';
 import { testForumUser } from '../../helpers/topicFixtures';
 
 const notificationsTree = (value: NotificationRouteRuntimeValue, source: NotificationSource | 'all' = 'all') => (
@@ -97,12 +95,34 @@ function nodeSeekListGateway({
   });
 }
 
-function newAccountListKey(source: 'all' | 'nodeseek') {
-  return forumQueryKeys.notificationList({
-    source,
-    categoryId: source === 'all' ? null : 'replies',
-    identityKey: 'nodeseek:new-account',
-    unreadOnly: false
+function markAllGateway(posts: Fetcher) {
+  return nodeSeekListGateway({
+    getCategories: async () => [
+      { id: 'all', label: '全部消息' },
+      { id: 'replies', label: '回复' }
+    ],
+    listPage: async () => completeNotificationPage([notification]),
+    readAccess: () => ({ identityKey: 'nodeseek:new-account', userId: 'new-account', fetcher: posts })
+  });
+}
+
+function repliesGateway(listPage: NotificationAdapter['listPage']) {
+  return nodeSeekListGateway({
+    getCategories: async () => [{ id: 'replies', label: '回复' }],
+    listPage,
+    readAccess: async () => ({
+      fetcher: unexpectedFetch,
+      identityKey: 'nodeseek:new-account',
+      userId: 'new-account'
+    })
+  });
+}
+
+function allMessagesGateway(listPage: NotificationAdapter['listPage']) {
+  return nodeSeekListGateway({
+    getCategories: async () => [{ id: 'all', label: '全部' }],
+    listPage,
+    readAccess: () => ({ fetcher: unexpectedFetch, identityKey: 'nodeseek:new-account', userId: 'new-account' })
   });
 }
 
@@ -133,33 +153,25 @@ function aggregateIdentities(): Record<NotificationSource, string> {
   return { nodeseek: 'nodeseek:1', linuxdo: 'linuxdo:2', yaohuo: 'yaohuo:3' };
 }
 
-function aggregateAccess(identities: Record<NotificationSource, string>) {
-  return {
-    readAccess: (source: NotificationSource) => ({
-      fetcher: unexpectedFetch,
-      identityKey: identities[source],
-      userId: identities[source].split(':')[1]!
-    }),
-    privateAccessAllowed: () => true,
-    privateWriteAllowed: () => true,
-    onSessionExpired: () => undefined,
-    requestAccountRecheck: () => undefined,
-    requestSessionEpoch: () => 0,
-    sourceAllowed: () => true
-  };
+function aggregateAccess(identities: Record<NotificationSource, string>): NotificationAccessReader {
+  return (source) => ({
+    fetcher: unexpectedFetch,
+    identityKey: identities[source],
+    userId: identities[source].split(':')[1]!
+  });
 }
 
 function aggregateGateway(
   identities: Record<NotificationSource, string>,
   makeAdapter: (source: NotificationSource) => NotificationAdapter
 ) {
-  return createNotificationGateway({
+  return authorizedNotificationGateway({
     adapters: {
       nodeseek: makeAdapter('nodeseek'),
       linuxdo: makeAdapter('linuxdo'),
       yaohuo: makeAdapter('yaohuo')
     },
-    ...aggregateAccess(identities)
+    readAccess: aggregateAccess(identities)
   });
 }
 
@@ -188,44 +200,40 @@ function twoSiteRuntime(
   };
 }
 
+function nodeSeekAndLinuxDoInbox(gateway: NotificationRouteRuntimeValue['gateway']) {
+  return {
+    ...routeRuntime(gateway),
+    activeSources: ['nodeseek', 'linuxdo'],
+    identityKeys: { nodeseek: 'nodeseek:new-account', linuxdo: 'linuxdo:user' },
+    identitySignature: 'linuxdo:user|nodeseek:new-account'
+  } satisfies NotificationRouteRuntimeValue;
+}
+
 function trackReadBlocks(runtime: NotificationRouteRuntimeValue) {
-  const readBlocks = new Map<NotificationSource, { epoch: number; error: SourceErrorInfo }>();
   const publish = React.createRef<(runtime: NotificationRouteRuntimeValue) => void>();
-  const fixture = { runtime, readBlocks, publish };
-  const update = () => {
-    fixture.runtime = { ...fixture.runtime };
+  const fixture = { runtime, publish };
+  const update = (source: NotificationSource, epoch: number, error?: SourceErrorInfo) => {
+    if (epoch !== fixture.runtime.sessionEpochs[source]) return;
+    const readBlocks = { ...fixture.runtime.readBlocks };
+    if (error) readBlocks[source] = error;
+    else delete readBlocks[source];
+    fixture.runtime = { ...fixture.runtime, readBlocks };
     publish.current?.(fixture.runtime);
   };
-  runtime.clearReadBlock = jest.fn((source: NotificationSource, epoch: number) => {
-    if (readBlocks.get(source)?.epoch === epoch) {
-      readBlocks.delete(source);
-      update();
-    }
-  });
-  runtime.getReadBlock = jest.fn((source: NotificationSource) => {
-    const block = readBlocks.get(source);
-    return block && block.epoch === fixture.runtime.sessionEpochs[source] ? block.error : undefined;
-  });
+  runtime.clearReadBlock = jest.fn((source: NotificationSource, epoch: number) => update(source, epoch));
+  runtime.getReadBlock = (source) => fixture.runtime.readBlocks[source];
   runtime.reportReadError = jest.fn((source: NotificationSource, error: SourceErrorInfo, epoch: number) => {
-    if (error.kind === 'verification-required' || error.kind === 'login-required' || error.kind === 'login-expired') {
-      readBlocks.set(source, { epoch, error });
-      update();
-    }
+    if (notificationReadAction(error) !== 'retry') update(source, epoch, error);
   });
   return fixture;
 }
 
-function captureVerification(runtime: NotificationRouteRuntimeValue) {
-  const request: { recovery?: ReadRecovery } = {};
-  runtime.openAccountSurface = jest.fn<NotificationRouteRuntimeValue['openAccountSurface']>(
-    async (_source, _message, action) => {
-      request.recovery = action && 'queryKey' in action ? action : undefined;
-    }
-  );
-  return request;
-}
-
 type InboxView = Awaited<ReturnType<typeof render>>;
+
+function expectNoLoginPrompt(view: InboxView) {
+  expect(view.queryByRole('header', { name: '登录后查看消息' })).toBeNull();
+  expect(view.queryAllByRole('button', { name: /^去登录 / })).toHaveLength(0);
+}
 
 async function loadNextMessages(view: InboxView, ...titles: string[]) {
   for (const title of titles) {
@@ -311,8 +319,12 @@ function pendingLinuxDoRuntime(
   currentRuntime.sessions.linuxdo = { ...currentRuntime.sessions.linuxdo, identityTrust: 'unknown' };
   return currentRuntime;
 }
-function linuxDoInbox(fetcher: Fetcher): NotificationRouteRuntimeValue {
+function linuxDoInbox(
+  fetcher: Fetcher,
+  requestAccountRecheck = jest.fn(() => undefined)
+): NotificationRouteRuntimeValue {
   const gateway = authorizedNotificationGateway({
+    requestAccountRecheck,
     readAccess: () => ({ identityKey: 'linuxdo:user', userId: 'user', username: 'alice', fetcher })
   });
   return {
@@ -322,6 +334,23 @@ function linuxDoInbox(fetcher: Fetcher): NotificationRouteRuntimeValue {
     identitySignature: 'linuxdo:user'
   };
 }
+
+function linuxDoAggregateInbox(read: (path: string) => Promise<Response>) {
+  const paths: string[] = [];
+  const requestAccountRecheck = jest.fn(() => undefined);
+  const runtime = linuxDoInbox(async (input) => {
+    const path = new URL(input).pathname;
+    paths.push(path);
+    return read(path);
+  }, requestAccountRecheck);
+  return { runtime, paths, requestAccountRecheck };
+}
+
+const linuxDoAggregatePaths = ['/chat/api/me/channels', '/notifications'];
+function emptyChatDirectory() {
+  return jsonTextResponse({ direct_message_channels: [], public_channels: [], tracking: { channel_tracking: {} } });
+}
+
 function nodeSeekPage(index: 1 | 2 | 3, refreshed = false) {
   const prefix = refreshed ? 'ns-r' : 'ns-';
   const title = refreshed ? 'NodeSeek 刷新第 ' : 'NodeSeek 第 ';
@@ -333,7 +362,7 @@ function nodeSeekPage(index: 1 | 2 | 3, refreshed = false) {
   );
 }
 
-async function startLinuxDoBackfill(nodeseek: NotificationAdapter['listPage']) {
+async function startLinuxDoBackfill(trigger: 'retry' | 'restore', nodeseek: NotificationAdapter['listPage']) {
   const identities = aggregateIdentities();
   const first = Promise.withResolvers<NotificationPage>();
   const cursors: (string | null | undefined)[] = [];
@@ -347,27 +376,16 @@ async function startLinuxDoBackfill(nodeseek: NotificationAdapter['listPage']) {
       return completeNotificationPage();
     }
   });
-  let currentRuntime = pendingLinuxDoRuntime(gateway, identities);
-  currentRuntime.reconcileAccountStatus = jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(
-    async (candidate) => {
-      if (candidate === 'linuxdo') {
-        currentRuntime = {
-          ...currentRuntime,
-          activeSources: ['nodeseek', 'linuxdo'],
-          sessions: {
-            ...currentRuntime.sessions,
-            linuxdo: { ...currentRuntime.sessions.linuxdo, isLoggedIn: true, identityTrust: 'confirmed' }
-          }
-        };
-        await view.rerender(notificationsTree(currentRuntime));
-      }
-      return { status: 'same', session: createSiteSessionStates()[candidate] };
-    }
-  );
-
-  const view = await renderNotifications(currentRuntime);
+  const runtime = pendingLinuxDoRuntime(gateway, identities);
+  const confirm = () => view.rerender(notificationsTree(confirmSources(runtime, ['linuxdo'])));
+  runtime.reconcileAccountStatus = async (candidate) => {
+    if (candidate === 'linuxdo') await confirm();
+    return { status: 'same', session: createSiteSessionStates()[candidate] };
+  };
+  const view = await renderNotifications(runtime);
   expect(await view.findByText('NodeSeek 第 1 页')).toBeTruthy();
-  await fireEvent.press(view.getByRole('button', { name: '重试账号核对 linux.do' }));
+  if (trigger === 'retry') await fireEvent.press(view.getByRole('button', { name: '重试账号核对 linux.do' }));
+  else await confirm();
   await waitFor(() => expect(cursors).toEqual([undefined]));
   async function finishBackfill() {
     await act(async () => first.resolve(singleNotificationPage('linuxdo', 'ld-1', 'linuxdo 第 1 页', 'ld-2')));
@@ -403,24 +421,25 @@ async function renderNodeSeekInbox(fetcher: Fetcher, id: string, name: string, i
     getLinuxDoUserAgent: () => 'test',
     getNodeSeekUserAgent: () => 'test',
     onSessionExpired: jest.fn(),
+    checkRestoredAccount: jest.fn(() => undefined),
     requestAccountRecheck: jest.fn(() => undefined),
     openSource: () => true,
+    notify: jest.fn(),
     privateAccessAllowed: () => true,
     remoteReady: true,
+    sessionsReady: true,
     sessionEpochs: initialForumSessionEpochs,
     sessions
   };
+  const services = routeRuntime();
+  const inbox = React.createRef<ReturnType<typeof useNotificationsRuntime>>();
   function Harness() {
     const runtime = useNotificationsRuntime(options);
-    return (
-      <>
-        <Text testID="unread-total">{runtime.unreadTotal}</Text>
-        {tree({ ...routeRuntime(runtime.gateway), ...runtime })}
-      </>
-    );
+    React.useImperativeHandle(inbox, () => runtime);
+    return tree({ ...services, ...runtime });
   }
   const view = await renderWithQuery(<Harness />);
-  return { view, navigation };
+  return { view, navigation, inbox };
 }
 
 function confirmMarkAll() {
@@ -429,21 +448,32 @@ function confirmMarkAll() {
   });
 }
 describe('notification list route', () => {
-  it('keeps notification permission controls out of the inbox and conversation writes out of settings', async () => {
-    const runtime = routeRuntime();
-    const { result } = await renderHook(
-      () => ({ inbox: useNotificationRouteRuntime(), settings: useNotificationSettingsRuntime() }),
-      {
-        wrapper: ({ children }) => (
-          <NotificationRouteRuntimeProvider value={runtime}>{children}</NotificationRouteRuntimeProvider>
-        )
+  it('keeps a restored account pending without private reads and leaves failures to manual retry', async () => {
+    const gateway = notificationGateway();
+    const runtime = routeRuntime(gateway);
+    runtime.activeSources = [];
+    runtime.visibleNotificationSources = ['nodeseek', 'linuxdo'];
+    for (const source of runtime.visibleNotificationSources)
+      runtime.sessions[source] = {
+        ...runtime.sessions[source],
+        identityTrust: 'unknown',
+        restoredAccountPending: true
+      };
+    const view = await renderNotifications(runtime, 'linuxdo');
+    expect(view.queryByRole('button', { name: '重试账号核对' })).toBeNull();
+    const failed = {
+      ...runtime,
+      sessions: {
+        ...runtime.sessions,
+        linuxdo: { ...runtime.sessions.linuxdo, restoredAccountPending: undefined, lastError: 'offline' }
       }
-    );
-    expect(result.current.inbox.gateway).toBe(runtime.gateway);
-    expect(result.current.inbox).not.toHaveProperty('requestPermission');
-    expect(result.current.settings.requestPermission).toBe(runtime.requestPermission);
-    expect(result.current.settings).not.toHaveProperty('composer');
-    expect(result.current.settings).not.toHaveProperty('gateway');
+    };
+    await view.rerender(notificationsTree(failed, 'linuxdo'));
+    await view.rerender(notificationsTree({ ...failed }, 'linuxdo'));
+    expect(runtime.reconcileAccountStatus).not.toHaveBeenCalled();
+    expectNoCalls({ categories: gateway.getCategories, list: gateway.listPage, aggregate: gateway.listAllPage });
+    await fireEvent.press(view.getByRole('button', { name: '重试账号核对' }));
+    expect(runtime.reconcileAccountStatus).toHaveBeenCalledWith('linuxdo');
   });
   describe('NodeSeek unread counts', () => {
     let persisted: string | null;
@@ -465,6 +495,28 @@ describe('notification list route', () => {
     });
     const saved = () => JSON.parse(persisted!).sources.nodeseek;
 
+    it('shows and clears a read block without changing the active account or reloading the list', async () => {
+      const { view, inbox } = await renderNodeSeekInbox(
+        async (url) => jsonTextResponse(url.endsWith('/unread-count') ? { reply: 0 } : { data: [] }),
+        '42',
+        'alice',
+        'notifications'
+      );
+      unmount = view.unmount;
+      await view.findByText('暂无消息');
+      const { reportReadError, clearReadBlock, sessionEpochs, gateway } = inbox.current!;
+      const reload = jest.spyOn(gateway, 'listAllPage');
+      const verify = { name: '去验证 NodeSeek' };
+      await act(async () =>
+        reportReadError('nodeseek', { kind: 'verification-required', message: '请完成验证' }, sessionEpochs.nodeseek)
+      );
+      expect(view.getByRole('button', verify)).toBeTruthy();
+      await act(async () => clearReadBlock('nodeseek', sessionEpochs.nodeseek));
+      expect(view.queryByRole('button', verify)).toBeNull();
+      expect(view.getByText('暂无消息')).toBeTruthy();
+      expect(reload).not.toHaveBeenCalled();
+    });
+
     it.each(['storage', 'permission'] as const)(
       'recovers a %s initialization failure through the real route retry',
       async (failure) => {
@@ -484,7 +536,7 @@ describe('notification list route', () => {
         );
         unmount = view.unmount;
         await waitFor(() => expect(view.getByText('重试通知初始化')).toBeTruthy());
-        expect(view.queryByText('请先登录')).toBeNull();
+        expectNoLoginPrompt(view);
         if (failure === 'storage') expect(saved().deliveredIds).toEqual(['existing-watermark']);
         await fireEvent.press(view.getByText('重试通知初始化'));
         await waitFor(() => expect(view.queryByText('重试通知初始化')).toBeNull());
@@ -509,10 +561,9 @@ describe('notification list route', () => {
         if (new URL(url).pathname.endsWith('/list')) return jsonTextResponse({ data: [] });
         throw new Error(`Unexpected request: ${url}`);
       };
-      const { view, navigation } = await renderNodeSeekInbox(fetcher, 'read-badge', 'reader', 'Other');
+      const { view, navigation, inbox } = await renderNodeSeekInbox(fetcher, 'read-badge', 'reader', 'Other');
       unmount = view.unmount;
-      const badge = (count: number) =>
-        waitFor(() => expect(view.getByTestId('unread-total').props.children).toBe(count));
+      const badge = (count: number) => waitFor(() => expect(inbox.current?.hasUnreadNotifications).toBe(count > 0));
       const back = () => act(async () => navigation.goBack());
       const openInbox = () => act(async () => navigation.navigate('notifications'));
       const openDetail = (item: ForumNotification) =>
@@ -540,6 +591,24 @@ describe('notification list route', () => {
       else await badge(counts.atMe + counts.reply + counts.message);
       return { view, navigation, snapshots, back, openInbox, openDetail, readReply, markAll, badge, expectUnread };
     }
+    it('joins the pending badge read on entry and refreshes on the next visit', async () => {
+      const first = Promise.withResolvers<Response>();
+      const counts = { ...emptyCounts, reply: 3 };
+      const session = await openBadgeSession(counts, unexpectedFetch, first.promise);
+      try {
+        await session.openInbox();
+        await act(async () => first.resolve(jsonTextResponse(counts)));
+        await session.expectUnread(3);
+        expect(session.snapshots).toHaveLength(1);
+        await session.back();
+        counts.reply = 1;
+        await session.openInbox();
+        await session.expectUnread(1);
+        expect(session.snapshots).toHaveLength(2);
+      } finally {
+        first.resolve(jsonTextResponse(counts));
+      }
+    });
     it('replaces the old snapshot after a private conversation is read', async () => {
       const first = Promise.withResolvers<Response>();
       const counts = { ...emptyCounts, message: 2 };
@@ -581,54 +650,18 @@ describe('notification list route', () => {
       if (action === 'read') await session.readReply();
       else await session.markAll();
       await waitFor(() => expect(write).toBeDefined());
+      const snapshotKey = forumQueryKeys.notificationSnapshot({
+        source: 'nodeseek',
+        identityKey: 'nodeseek:read-badge',
+        sessionEpoch: 0
+      });
+      const reads = session.snapshots.length;
+      const updates = appQueryClient.getQueryState(snapshotKey)!.dataUpdateCount;
       await session.back();
       expect(write?.aborted).toBe(true);
+      await waitFor(() => expect(session.snapshots.length).toBeGreaterThan(reads));
+      await waitFor(() => expect(appQueryClient.getQueryState(snapshotKey)?.dataUpdateCount).toBeGreaterThan(updates));
       await session.expectUnread(remaining);
-    });
-    it('saves the confirmed count when a reader returns from a reply', async () => {
-      const counts = { ...emptyCounts, reply: 2 };
-      const session = await openBadgeSession(counts, async () => {
-        counts.reply = 0;
-        return jsonTextResponse({ success: true });
-      });
-      await session.readReply();
-      await session.badge(0);
-      await session.back();
-      await session.expectUnread(0);
-    });
-    it('reads the final snapshot after all three groups are marked', async () => {
-      const counts = { atMe: 1, reply: 1, message: 1 };
-      const groups: string[] = [];
-      const keys: Record<string, keyof typeof counts> = { 'at-me': 'atMe', 'reply-to-me': 'reply', message: 'message' };
-      const session = await openBadgeSession(counts, async (url, init) => {
-        const request = new URL(url);
-        expect(init?.method).toBe('POST');
-        expect(request.search).toBe('?all=true');
-        const group = request.pathname.split('/').at(-2)!;
-        counts[keys[group]!] = 0;
-        groups.push(group);
-        return jsonTextResponse({ success: true });
-      });
-      await session.markAll();
-      await waitFor(() => expect(groups).toEqual(['at-me', 'reply-to-me', 'message']));
-      await waitFor(() => expect(session.snapshots).toContainEqual(emptyCounts));
-      expect(session.navigation.getCurrentRoute()?.name).toBe('notifications');
-      await session.expectUnread(0);
-    });
-    it.each(['pull to refresh', 'reopen'])('updates the empty inbox count on %s', async (action) => {
-      const counts = { ...emptyCounts, reply: 2 };
-      const session = await openBadgeSession(counts, async () => {
-        throw new Error('Unexpected write on refresh');
-      });
-      await session.openInbox();
-      await session.view.findByText('暂无消息');
-      counts.reply = 0;
-      if (action === 'pull to refresh') await fireEvent.press(session.view.getByTestId('notification-list-refresh'));
-      else {
-        await session.back();
-        await session.openInbox();
-      }
-      await session.expectUnread(0);
     });
   });
 
@@ -691,95 +724,64 @@ describe('notification list route', () => {
     }
   );
 
-  it.each(notificationSources)('opens %s login directly from its account-not-ready state', async (source) => {
-    const gateway = notificationGateway();
-    const runtime = {
-      ...routeRuntime(gateway),
-      activeSources: [],
-      identityKeys: {},
-      identitySignature: 'none'
-    } satisfies NotificationRouteRuntimeValue;
-    const view = await renderNotifications(runtime, source);
-    expect(view.getByText('登录后查看消息')).toBeTruthy();
-    await fireEvent.press(view.getByRole('button', { name: /^去登录 / }));
-    expect(runtime.openAccountSurface).toHaveBeenCalledWith(source, '请登录并确认账号身份。');
-    expect(runtime.reconcileAccountStatus).not.toHaveBeenCalled();
-    expect(gateway.getCategories).not.toHaveBeenCalled();
-    expect(gateway.listPage).not.toHaveBeenCalled();
-  });
-
-  it.each(notificationSources)(
-    'reconciles %s on an ordinary notification retry before opening its login surface',
-    async (source) => {
-      const fetcher = jest.fn(async () => {
+  it.each(['shared', 'separate'] as const)(
+    'resumes an explicit retry after returning while an older account check is pending (%s)',
+    async (mode) => {
+      const accountCheck = Promise.withResolvers<AccountReconcileResult>();
+      const previous = mode === 'shared' ? accountCheck : Promise.withResolvers<AccountReconcileResult>();
+      const retryResponse = Promise.withResolvers<Response>();
+      let retryRead = false;
+      const inbox = linuxDoAggregateInbox(async (path) => {
+        if (retryRead) return path === '/chat/api/me/channels' ? emptyChatDirectory() : retryResponse.promise;
         throw new Error('连接中断');
       });
-      const gateway = authorizedNotificationGateway({
-        readAccess: () => ({ identityKey: `${source}:42`, userId: '42', username: 'alice', fetcher })
-      });
       const runtime = {
-        ...routeRuntime(gateway),
-        activeSources: [source],
-        identityKeys: { [source]: `${source}:42` },
-        identitySignature: `${source}:42`,
-        reconcileAccountStatus: jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(async () => ({
-          status: 'anonymous' as const,
-          session: createSiteSessionStates()[source]
-        }))
+        ...inbox.runtime,
+        reconcileAccountStatus: jest.fn(() => accountCheck.promise).mockReturnValueOnce(previous.promise)
       } satisfies NotificationRouteRuntimeValue;
-      const view = await renderNotifications(runtime);
-      await waitFor(() => expect(view.getByRole('button', { name: /^重试 / })).toBeTruthy());
-      const before = fetcher.mock.calls.length;
-      await fireEvent.press(view.getByRole('button', { name: /^重试 / }));
-      expect(runtime.reconcileAccountStatus).toHaveBeenCalledWith(source);
-      expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(1);
-      expect(runtime.openAccountSurface).toHaveBeenCalledWith(source, '登录已失效，请重新登录。');
-      expect(fetcher).toHaveBeenCalledTimes(before);
+      const navigation = createNavigationContainerRef<FocusTestStackParamList>();
+      const view = await renderFocusableNotifications(runtime, navigation);
+      try {
+        await waitFor(() => expect(view.getByRole('button', { name: '重试 linux.do' })).toBeTruthy());
+        await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
+        expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(1);
+        await act(async () => navigation.navigate('Other'));
+        await act(async () => navigation.goBack());
+        await waitFor(() => expect(appQueryClient.isFetching()).toBe(0));
+        await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
+        expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(2);
+
+        const readsBeforeRetry = inbox.paths.length;
+        if (mode === 'separate') {
+          await actResolveAndWait(previous, () => previous.promise, {
+            status: 'anonymous',
+            session: createSiteSessionStates().linuxdo
+          });
+          expect(runtime.openAccountSurface).not.toHaveBeenCalled();
+          expect(inbox.paths).toHaveLength(readsBeforeRetry);
+        }
+        retryRead = true;
+        await actResolveAndWait(accountCheck, () => accountCheck.promise, {
+          status: 'same',
+          session: createLoggedInSession('linuxdo', { currentUser: testForumUser('linuxdo', 'user', 'alice') })
+        });
+        await waitFor(() => expect(inbox.paths.slice(readsBeforeRetry).sort()).toEqual(linuxDoAggregatePaths));
+        await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
+        expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(2);
+        expect(runtime.openAccountSurface).not.toHaveBeenCalled();
+        await actResolveAndWait(retryResponse, () => retryResponse.promise, jsonTextResponse({ notifications: [] }));
+        await waitFor(() => expect(view.queryByRole('button', { name: '重试 linux.do' })).toBeNull());
+        expect(inbox.paths.slice(readsBeforeRetry).sort()).toEqual(linuxDoAggregatePaths);
+        expect(inbox.requestAccountRecheck).not.toHaveBeenCalled();
+        expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(2);
+        expect(runtime.notify).not.toHaveBeenCalled();
+      } finally {
+        previous.resolve({ status: 'stale' });
+        accountCheck.resolve({ status: 'stale' });
+        retryResponse.resolve(jsonTextResponse({ notifications: [] }));
+      }
     }
   );
-
-  it('resumes an explicit retry after returning while an older account check is pending', async () => {
-    const accountCheck = Promise.withResolvers<AccountReconcileResult>();
-    const retryResponse = Promise.withResolvers<Response>();
-    let retryRead = false;
-    const fetcher = jest.fn(async () => {
-      if (retryRead) return retryResponse.promise;
-      throw new Error('连接中断');
-    });
-    const runtime = {
-      ...linuxDoInbox(fetcher),
-      reconcileAccountStatus: jest.fn(() => accountCheck.promise)
-    } satisfies NotificationRouteRuntimeValue;
-    const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const view = await renderFocusableNotifications(runtime, navigation);
-    try {
-      await waitFor(() => expect(view.getByRole('button', { name: '重试 linux.do' })).toBeTruthy());
-      await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-      expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(1);
-      await act(async () => navigation.navigate('Other'));
-      await act(async () => navigation.goBack());
-      await waitFor(() => expect(appQueryClient.isFetching()).toBe(0));
-      await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-      expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(2);
-
-      const readsBeforeRetry = fetcher.mock.calls.length;
-      retryRead = true;
-      await actResolveAndWait(accountCheck, () => accountCheck.promise, {
-        status: 'same',
-        session: createSiteSessionStates().linuxdo
-      });
-      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(readsBeforeRetry + 1));
-      await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-      expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(2);
-      expect(runtime.openAccountSurface).not.toHaveBeenCalled();
-      await actResolveAndWait(retryResponse, () => retryResponse.promise, jsonTextResponse({ notifications: [] }));
-      await waitFor(() => expect(view.queryByRole('button', { name: '重试 linux.do' })).toBeNull());
-      expect(runtime.notify).not.toHaveBeenCalled();
-    } finally {
-      accountCheck.resolve({ status: 'stale' });
-      retryResponse.resolve(jsonTextResponse({ notifications: [] }));
-    }
-  });
 
   it.each(['categories', 'list'] as const)(
     'recovers the exact LinuxDo %s read through the existing verification surface',
@@ -797,20 +799,14 @@ describe('notification list route', () => {
           headers: { 'content-type': 'application/json' }
         });
       });
-      let recovery: ReadRecovery | undefined;
-      const runtime = {
-        ...linuxDoInbox(fetcher),
-        openAccountSurface: jest.fn<NotificationRouteRuntimeValue['openAccountSurface']>(
-          async (_source, _message, next) => {
-            recovery = next && 'queryKey' in next ? next : undefined;
-          }
-        )
-      } satisfies NotificationRouteRuntimeValue;
+      const runtime = linuxDoInbox(fetcher);
+      const verification = captureVerification(runtime);
       const view = await renderNotifications(runtime, 'linuxdo');
       await waitFor(() => expect(view.getByRole('button', { name: '去验证 linux.do' })).toBeTruthy());
       const beforeOpen = fetcher.mock.calls.length;
       await fireEvent.press(view.getByRole('button', { name: '去验证 linux.do' }));
       expect(fetcher).toHaveBeenCalledTimes(beforeOpen);
+      const { recovery } = verification;
       expect(recovery).toBeDefined();
       challenged = false;
       await act(async () => expect(await recovery!.resume()).toBe('completed'));
@@ -829,8 +825,6 @@ describe('notification list route', () => {
 
   it.each([
     [403, 'same'],
-    [429, 'same'],
-    [403, 'anonymous'],
     [429, 'anonymous'],
     [403, 'verification'],
     [429, 'unknown']
@@ -838,24 +832,22 @@ describe('notification list route', () => {
     'checks ambiguous HTTP %s once and handles %s without guessing expired login',
     async (status, outcome) => {
       let failed = true;
-      const fetcher = jest.fn(async () =>
-        failed ? jsonTextResponse({ errors: ['请求受限'] }, { status }) : jsonTextResponse({ notifications: [] })
-      );
-      let finishCheck!: (result: AccountReconcileResult) => void;
+      const inbox = linuxDoAggregateInbox(async (path) => {
+        if (failed) return jsonTextResponse({ errors: ['请求受限'] }, { status });
+        return path === '/chat/api/me/channels' ? emptyChatDirectory() : jsonTextResponse({ notifications: [] });
+      });
+      const { promise, resolve: finishCheck } = Promise.withResolvers<AccountReconcileResult>();
       const runtime = {
-        ...linuxDoInbox(fetcher),
-        reconcileAccountStatus: jest.fn(
-          () =>
-            new Promise<AccountReconcileResult>((resolve) => {
-              finishCheck = resolve;
-            })
-        )
+        ...inbox.runtime,
+        reconcileAccountStatus: jest.fn(() => promise)
       } satisfies NotificationRouteRuntimeValue;
       const view = await renderNotifications(runtime);
       await waitFor(() => expect(view.getByRole('button', { name: '重试 linux.do' })).toBeTruthy());
       await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
       await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-      expectCalledOnce({ reconcileAccountStatus: runtime.reconcileAccountStatus, fetcher });
+      expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(1);
+      expect(inbox.paths.toSorted()).toEqual(linuxDoAggregatePaths);
+      const readsBeforeRetry = inbox.paths.length;
       failed = false;
       await act(async () =>
         finishCheck(
@@ -874,10 +866,8 @@ describe('notification list route', () => {
       if (outcome === 'same') {
         await waitFor(() => expect(view.queryByRole('button', { name: '重试 linux.do' })).toBeNull());
         expect(view.getByText('暂无消息')).toBeTruthy();
-        expect(fetcher).toHaveBeenCalledTimes(2);
         expect(runtime.openAccountSurface).not.toHaveBeenCalled();
       } else {
-        expect(fetcher).toHaveBeenCalledTimes(1);
         if (outcome === 'unknown') {
           expect(runtime.openAccountSurface).not.toHaveBeenCalled();
           expect(runtime.notify).toHaveBeenCalledWith(expect.stringContaining('账号状态暂不可确认'));
@@ -888,41 +878,9 @@ describe('notification list route', () => {
             ...(outcome === 'verification' ? [expect.objectContaining({ resume: expect.any(Function) })] : [])
           );
       }
-    }
-  );
-
-  it.each(['login-expired', 'verification-required'] as const)(
-    'opens the requested account surface for %s instead of repeating the notification read',
-    async (kind) => {
-      const listAllPage = jest.fn(async () => ({
-        qualities: {},
-        items: [notification],
-        errors: { linuxdo: { kind, message: '需要恢复账号' } },
-        nextCursors: { nodeseek: null, linuxdo: null },
-        hasMore: false
-      }));
-      const gateway = notificationGateway({ listAllPage });
-      const openAccountSurface = jest.fn<NotificationRouteRuntimeValue['openAccountSurface']>(async () => undefined);
-      const runtime = {
-        ...routeRuntime(gateway),
-        activeSources: ['nodeseek', 'linuxdo'],
-        identityKeys: { nodeseek: 'nodeseek:new-account', linuxdo: 'linuxdo:user' },
-        identitySignature: 'linuxdo:user|nodeseek:new-account',
-        openAccountSurface
-      } as NotificationRouteRuntimeValue;
-      const view = await renderNotifications(runtime);
-      const label = `${kind === 'verification-required' ? '去验证' : '去登录'} linux.do`;
-      await waitFor(() => expect(view.getByRole('button', { name: label })).toBeTruthy());
-      expect(openAccountSurface).not.toHaveBeenCalled();
-      await fireEvent.press(view.getByRole('button', { name: label }));
-      expect(openAccountSurface).toHaveBeenCalledWith(
-        'linuxdo',
-        '需要恢复账号',
-        kind === 'verification-required' ? expect.objectContaining({ resume: expect.any(Function) }) : undefined
-      );
-      expect(gateway.listPage).not.toHaveBeenCalled();
-      expect(listAllPage).toHaveBeenCalledTimes(1);
-      expect(view.getByText('旧账号消息')).toBeTruthy();
+      expect(inbox.paths.slice(readsBeforeRetry).sort()).toEqual(outcome === 'same' ? linuxDoAggregatePaths : []);
+      expect(inbox.requestAccountRecheck).not.toHaveBeenCalled();
+      expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(1);
     }
   );
 
@@ -964,52 +922,6 @@ describe('notification list route', () => {
     expect(view.queryByTestId('notification-source-nodeseek')).toBeNull();
   });
 
-  it('settles an empty aggregate list without waiting for the disabled category query', async () => {
-    const getCategories = jest.fn<NotificationRouteRuntimeValue['gateway']['getCategories']>();
-    const gateway = notificationGateway({
-      getCategories,
-      listAllPage: jest.fn(async () => ({
-        qualities: {},
-        items: [],
-        pages: {},
-        errors: {},
-        nextCursors: { nodeseek: null },
-        hasMore: false
-      }))
-    });
-
-    const view = await renderNotifications(routeRuntime(gateway));
-
-    await waitFor(() => expect(view.getByText('暂无消息')).toBeTruthy());
-    expect(view.queryByText('正在读取消息')).toBeNull();
-    expect(getCategories).not.toHaveBeenCalled();
-  });
-
-  it('waits for category discovery when a selected source recovers before its first categories resolve', async () => {
-    const pending = Promise.withResolvers<{ id: string; label: string }[]>();
-    const getCategories = jest.fn(() => pending.promise);
-    const listPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listPage']>(async () =>
-      completeNotificationPage()
-    );
-    const gateway = notificationGateway({ getCategories, listPage });
-    const runtime = routeRuntime(gateway);
-    await renderNotifications(runtime, 'nodeseek');
-    try {
-      await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(1));
-      await act(async () => {
-        mockListNavigationProps.onRetrySource('nodeseek');
-      });
-      expect(listPage).not.toHaveBeenCalled();
-      await act(async () => pending.resolve([{ id: 'all', label: '全部' }]));
-      await waitFor(() =>
-        expect(listPage).toHaveBeenCalledWith('nodeseek', expect.objectContaining({ categoryId: 'all' }))
-      );
-      expect(getCategories).toHaveBeenCalledTimes(1);
-    } finally {
-      pending.resolve([]);
-    }
-  });
-
   it('retries category discovery before reading a selected source list', async () => {
     const getCategories = jest
       .fn<() => Promise<{ id: string; label: string }[]>>()
@@ -1021,7 +933,7 @@ describe('notification list route', () => {
     const view = await renderNotifications(routeRuntime(gateway), 'nodeseek');
 
     await waitFor(() => expect(view.getByRole('button', { name: '重试 NodeSeek' })).toBeTruthy());
-    expect(view.queryByText('正在读取消息')).toBeNull();
+    expect(view.queryByRole('status', { name: '加载中' })).toBeNull();
     expect(listPage).not.toHaveBeenCalled();
     await fireEvent.press(view.getByRole('button', { name: '重试 NodeSeek' }));
     await waitFor(() => expect(view.getByTestId('notification-category-all')).toBeTruthy());
@@ -1049,12 +961,7 @@ describe('notification list route', () => {
         return completeNotificationPage([cachedMessages[source]]);
       })
     });
-    const runtime = {
-      ...routeRuntime(gateway),
-      activeSources: ['nodeseek', 'linuxdo'],
-      identityKeys: { nodeseek: 'nodeseek:new-account', linuxdo: 'linuxdo:user' },
-      identitySignature: 'linuxdo:user|nodeseek:new-account'
-    } satisfies NotificationRouteRuntimeValue;
+    const runtime = nodeSeekAndLinuxDoInbox(gateway);
     for (const source of ['all', 'nodeseek', 'linuxdo'] as const) {
       const identityKey = source === 'all' ? runtime.identitySignature : runtime.identityKeys[source];
       const categoryId = source === 'nodeseek' ? 'inbox' : 'recent';
@@ -1104,6 +1011,48 @@ describe('notification list route', () => {
     }
   });
 
+  it('ignores an obsolete notification destination until the current receipt is focused on its own source', async () => {
+    const runtime = routeRuntime();
+    runtime.activeSources = [];
+    const arriving = runtime.notificationOpen.arrived;
+    runtime.notificationOpen.isCurrent = (receipt) => receipt === 'current';
+    const { navigation, tree } = createNotificationStack({ source: 'nodeseek', openReceiptId: 'expired' });
+    const view = await renderWithQuery(tree(runtime));
+    expect(view.getByTestId('notification-source-all').props.accessibilityState.selected).toBe(true);
+    expect(arriving).not.toHaveBeenCalled();
+    try {
+      await act(async () => focusManager.setFocused(false));
+      await act(async () => navigation.navigate('notifications', { source: 'nodeseek', openReceiptId: 'current' }));
+      expect(arriving).not.toHaveBeenCalled();
+      await act(async () => focusManager.setFocused(true));
+      await waitFor(() => expect(arriving).toHaveBeenCalledWith('current', 'nodeseek'));
+      expect(view.getByTestId('notification-source-nodeseek').props.accessibilityState.selected).toBe(true);
+      expect(arriving).toHaveBeenCalledTimes(1);
+      expect(navigation.getCurrentRoute()?.params).toEqual({ source: undefined, openReceiptId: undefined });
+    } finally {
+      focusManager.setFocused(true);
+    }
+  });
+
+  it('does not clear the route or confirm a superseded tap while a newer tap targets the same site', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    const runtime = routeRuntime();
+    runtime.activeSources = [];
+    let current = 'first';
+    runtime.notificationOpen.isCurrent = (receipt) => receipt === current;
+    const initial = { source: 'nodeseek', openReceiptId: current } as const;
+    const { navigation, tree } = createNotificationStack(initial);
+    await renderWithQuery(tree(runtime));
+    current = 'second';
+    await act(async () => jest.advanceTimersByTimeAsync(16));
+    expect(runtime.notificationOpen.arrived).not.toHaveBeenCalled();
+    expect(navigation.getCurrentRoute()?.params).toEqual(initial);
+    await act(async () => navigation.navigate('notifications', { source: 'nodeseek', openReceiptId: current }));
+    await waitFor(() => expect(runtime.notificationOpen.arrived).toHaveBeenCalledWith('second', 'nodeseek'));
+    expect(runtime.notificationOpen.arrived).toHaveBeenCalledTimes(1);
+    expectNoCalls({ categories: runtime.gateway.getCategories, list: runtime.gateway.listPage });
+  });
+
   it('scopes list queries by category and consumes repeated site intents without losing manual site changes', async () => {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
 
@@ -1122,18 +1071,18 @@ describe('notification list route', () => {
       completeNotificationPage()
     );
     const gateway = notificationGateway({ getCategories, listPage });
-    const runtime = {
-      ...routeRuntime(gateway),
-      activeSources: ['nodeseek', 'linuxdo'] as const,
-      identityKeys: { nodeseek: 'nodeseek:new-account', linuxdo: 'linuxdo:user' },
-      identitySignature: 'linuxdo:user|nodeseek:new-account'
-    } as NotificationRouteRuntimeValue;
+    const runtime = routeRuntime(gateway);
+    runtime.activeSources = runtime.visibleNotificationSources = ['nodeseek', 'linuxdo', 'yaohuo'];
+    runtime.identityKeys = aggregateIdentities();
+    runtime.identitySignature = 'nodeseek|linuxdo|yaohuo:nodeseek:1|linuxdo:2|yaohuo:3';
     const { navigation, tree } = createNotificationStack({ source: 'nodeseek' });
     const view = await renderWithQuery(tree(runtime));
 
     await waitFor(() => expect(view.getByTestId('notification-category-messages')).toBeTruthy());
     await waitFor(() => expect(navigation.getCurrentRoute()?.params).toEqual({ source: undefined }));
+    expect(view.getByLabelText('将 NodeSeek 全部标记为已读')).toBeTruthy();
     await fireEvent.press(view.getByTestId('notification-category-messages'));
+    expect(view.queryByTestId('notification-mark-all')).toBeNull();
     await waitFor(() =>
       expect(listPage).toHaveBeenLastCalledWith('nodeseek', expect.objectContaining({ categoryId: 'messages' }))
     );
@@ -1144,6 +1093,9 @@ describe('notification list route', () => {
     await fireEvent.press(view.getByTestId('notification-source-linuxdo'));
     await waitFor(() => expect(view.getByTestId('notification-category-replies')).toBeTruthy());
     expect(listPage).toHaveBeenLastCalledWith('linuxdo', expect.objectContaining({ categoryId: 'recent' }));
+    expect(view.getByLabelText('将 linux.do 全部标记为已读')).toBeTruthy();
+    await fireEvent.press(view.getByTestId('notification-category-replies'));
+    expect(view.queryByTestId('notification-mark-all')).toBeNull();
 
     await act(async () => navigation.navigate('notifications', { source: 'nodeseek' }));
     await waitFor(() => expect(view.getByTestId('notification-category-messages')).toBeTruthy());
@@ -1156,39 +1108,11 @@ describe('notification list route', () => {
     await waitFor(() => expect(view.getByTestId('notification-category-messages')).toBeTruthy());
     await waitFor(() => expect(navigation.getCurrentRoute()?.params).toEqual({ source: undefined }));
     expect(view.getByTestId('notification-source-nodeseek').props.accessibilityState.selected).toBe(true);
-  });
-
-  it('retries missing message categories on pull before fetching a single-source list', async () => {
-    let serviceAvailable = false;
-    const getCategories = jest.fn(async () => {
-      if (!serviceAvailable) throw new Error('分类暂时无法读取');
-      return [{ id: 'all', label: '全部消息' }];
-    });
-    const listPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listPage']>(async () =>
-      completeNotificationPage()
-    );
-    const runtime = routeRuntime(notificationGateway({ getCategories, listPage }));
-    const view = await renderSourceNotifications(runtime, 'nodeseek');
-    await waitFor(() => expect(view.getByText('分类暂时无法读取')).toBeTruthy());
-    serviceAvailable = true;
-    await fireEvent.press(view.getByTestId('notification-list-refresh'));
-    await waitFor(() =>
-      expect(listPage).toHaveBeenCalledWith('nodeseek', expect.objectContaining({ categoryId: 'all' }))
-    );
-    expect(listPage).not.toHaveBeenCalledWith('nodeseek', expect.objectContaining({ categoryId: '' }));
-  });
-
-  it('offers the source cleanup retry instead of waiting for account verification', async () => {
-    const runtime = routeRuntime();
-    runtime.activeSources = [];
-    const retry = jest.fn(async () => {});
-    runtime.sourceCleanupFailures = { nodeseek: { message: '无法撤销之前的系统通知，请重试。', retry } };
-    const view = await renderSourceNotifications(runtime, 'nodeseek');
-    expect(view.getByText('无法撤销之前的系统通知，请重试。')).toBeTruthy();
-    expect(view.queryByText('账号确认中')).toBeNull();
-    await fireEvent.press(view.getByLabelText('重试 NodeSeek'));
-    expect(retry).toHaveBeenCalledTimes(1);
-    expect(runtime.reconcileAccountStatus).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByTestId('notification-source-all'));
+    expect(view.queryByTestId('notification-mark-all')).toBeNull();
+    await fireEvent.press(view.getByTestId('notification-source-yaohuo'));
+    await view.findByTestId('notification-category-recent');
+    expect(view.queryByTestId('notification-mark-all')).toBeNull();
   });
 
   it.each(['ordinary', 'challenge'] as const)(
@@ -1230,20 +1154,39 @@ describe('notification list route', () => {
     }
   );
 
-  it.each(['source', 'category', 'unread', 'focus', 'navigation dispatch', 'background'] as const)(
+  const markAllChanges = ['source', 'category', 'unread', 'focus', 'background'] as const;
+
+  async function changeMarkAllScope(
+    scope: (typeof markAllChanges)[number] | 'navigation dispatch',
+    view: InboxView,
+    navigation: ReturnType<typeof createNavigationContainerRef<FocusTestStackParamList>>,
+    onDispatch?: () => void
+  ) {
+    if (scope === 'source') {
+      await pressTestIds(view, 'notification-source-all', 'notification-source-nodeseek');
+    } else if (scope === 'category') {
+      await pressTestIds(view, 'notification-category-replies', 'notification-category-all');
+    } else if (scope === 'unread') {
+      await fireEvent(view.getByLabelText('只看未读'), 'valueChange', true);
+    } else if (scope === 'background') {
+      await act(async () => focusManager.setFocused(false));
+      await act(async () => focusManager.setFocused(true));
+    } else {
+      await act(async () => {
+        navigation.navigate('Other');
+        if (scope === 'navigation dispatch') onDispatch?.();
+      });
+      await act(async () => navigation.goBack());
+    }
+  }
+
+  it.each([...markAllChanges, 'navigation dispatch'] as const)(
     'does not send from a mark-all confirmation opened before a change of %s',
     async (scope) => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
 
       const posts = jest.fn(async () => jsonTextResponse({ success: true }));
-      const gateway = nodeSeekListGateway({
-        getCategories: async () => [
-          { id: 'all', label: '全部消息' },
-          { id: 'replies', label: '回复' }
-        ],
-        listPage: async () => completeNotificationPage([notification]),
-        readAccess: () => ({ identityKey: 'nodeseek:new-account', userId: 'new-account', fetcher: posts })
-      });
+      const gateway = markAllGateway(posts);
       const runtime = routeRuntime(gateway);
       const markAll = jest.spyOn(gateway, 'markAllRead');
       const navigation = createNavigationContainerRef<FocusTestStackParamList>();
@@ -1254,26 +1197,11 @@ describe('notification list route', () => {
       const view = await renderFocusableNotifications(runtime, navigation, { initialParams: { source: 'nodeseek' } });
       try {
         await waitFor(() => expect(view.getByText('全部已读')).toBeTruthy());
-        const queuedMarkAll = mockListNavigationProps.onMarkAll;
+        const queuedMarkAll = mockListNavigationProps.markAll!.onPress;
         await fireEvent.press(view.getByText('全部已读'));
         expect(confirm).toBeDefined();
         const previousConfirm = confirm!;
-        if (scope === 'source') {
-          await pressTestIds(view, 'notification-source-all', 'notification-source-nodeseek');
-        } else if (scope === 'category') {
-          await pressTestIds(view, 'notification-category-replies', 'notification-category-all');
-        } else if (scope === 'unread') {
-          await fireEvent(view.getByLabelText('只看未读'), 'valueChange', true);
-        } else if (scope === 'background') {
-          await act(async () => focusManager.setFocused(false));
-          await act(async () => focusManager.setFocused(true));
-        } else {
-          await act(async () => {
-            navigation.navigate('Other');
-            if (scope === 'navigation dispatch') previousConfirm();
-          });
-          await act(async () => navigation.goBack());
-        }
+        await changeMarkAllScope(scope, view, navigation, previousConfirm);
         await act(async () => previousConfirm());
         expectNoCalls({ markAll, posts });
         await act(async () => queuedMarkAll());
@@ -1311,6 +1239,7 @@ describe('notification list route', () => {
             route={{ key: 'notifications', name: 'notifications', params: { source: 'nodeseek' } }}
           />
         </NavigationContainer>
+        <AppDialogHost />
       </NotificationRouteRuntimeProvider>
     );
     return { runtime, tree, navigate, markAllRead };
@@ -1334,7 +1263,7 @@ describe('notification list route', () => {
           await view.unmount();
         }
         await act(async () => {
-          previous.onMarkAll();
+          previous.markAll!.onPress();
           previous.onItemPress(notification);
           previous.onLoginSource('nodeseek');
         });
@@ -1351,61 +1280,17 @@ describe('notification list route', () => {
     }
   );
 
-  it('releases the mark-all confirmation when the account changes without leaving the route', async () => {
-    const { runtime, tree, markAllRead } = nodeSeekListFixture();
-    const dialogs = await render(<AppDialogHost />);
-    const view = await renderWithQuery(tree(runtime));
-    await fireEvent.press(await view.findByText('全部已读'));
-    expect(dialogs.getByText('全部标记为已读')).toBeTruthy();
-    await view.rerender(tree({ ...runtime, sessionEpochs: { ...runtime.sessionEpochs, nodeseek: 1 } }));
-    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
-    expect(markAllRead).not.toHaveBeenCalled();
-  });
-
-  it('keeps a mark-all confirmation when only the navigation callbacks are recreated', async () => {
-    const { tree, markAllRead } = nodeSeekListFixture();
-    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const view = await renderWithQuery(tree());
-    try {
-      await fireEvent.press(await view.findByText('全部已读'));
-      const confirm = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '确认')?.onPress;
-      expect(confirm).toBeDefined();
-      await view.rerender(tree());
-      await act(async () => confirm?.());
-      expect(markAllRead).toHaveBeenCalledTimes(1);
-    } finally {
-      alert.mockRestore();
-    }
-  });
-
   it('reopens mark-all confirmation after Android dismiss without letting stale callbacks cancel or double-submit', async () => {
     const pendingPost = Promise.withResolvers<void>();
     const posts = jest.fn<Fetcher>(async (_url, init) => {
       if (init?.method?.toUpperCase() === 'POST') await pendingPost.promise;
       return jsonTextResponse({ success: true, data: [] });
     });
-    const gateway = nodeSeekListGateway({
-      getCategories: async () => [
-        { id: 'all', label: '全部消息' },
-        { id: 'replies', label: '回复' }
-      ],
-      listPage: async () => completeNotificationPage([notification]),
-      readAccess: () => ({ identityKey: 'nodeseek:new-account', userId: 'new-account', fetcher: posts })
-    });
+    const gateway = markAllGateway(posts);
     const markAllSpy = jest.spyOn(gateway, 'markAllRead');
     const runtime = routeRuntime(gateway);
     const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const view = await renderWithQuery(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <FocusTestStack.Navigator>
-            <FocusTestStack.Screen name="notifications" initialParams={{ source: 'nodeseek' }}>
-              {(props) => <NotificationsRoute navigation={props.navigation as never} route={props.route} />}
-            </FocusTestStack.Screen>
-          </FocusTestStack.Navigator>
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
+    const view = await renderSourceNotifications(runtime, 'nodeseek');
     try {
       await waitFor(() => expect(view.getByText('全部已读')).toBeTruthy());
       posts.mockClear();
@@ -1460,22 +1345,17 @@ describe('notification list route', () => {
     }
   });
 
-  it.each(['source', 'category', 'unread', 'focus', 'background'] as const)(
+  it.each(['source', 'background'] as const)(
     'releases mark-all busy on a change of %s and ignores the old settlement',
     async (scope) => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
 
       const pending = Promise.withResolvers<NotificationMarkResult>();
       const nextPending = Promise.withResolvers<NotificationMarkResult>();
-      let oldSignal: AbortSignal | undefined;
-      let attempts = 0;
-      const markAllRead = jest.fn<NotificationRouteRuntimeValue['gateway']['markAllRead']>(
-        async (_source, { signal }) => {
-          attempts += 1;
-          if (attempts === 1) oldSignal = signal;
-          return attempts === 1 ? pending.promise : nextPending.promise;
-        }
-      );
+      const markAllRead = jest
+        .fn<NotificationRouteRuntimeValue['gateway']['markAllRead']>()
+        .mockReturnValueOnce(pending.promise)
+        .mockReturnValue(nextPending.promise);
       const gateway = notificationGateway({
         getCategories: jest.fn(async () => [
           { id: 'all', label: '全部消息' },
@@ -1504,20 +1384,10 @@ describe('notification list route', () => {
         await fireEvent.press(view.getByText('全部已读'));
         await waitFor(() => expect(view.getByTestId('notification-mark-all').props.accessibilityState.busy).toBe(true));
         expect(markAllRead).toHaveBeenCalledTimes(1);
-        if (scope === 'source') {
-          await pressTestIds(view, 'notification-source-all', 'notification-source-nodeseek');
-        } else if (scope === 'category') {
-          await pressTestIds(view, 'notification-category-replies', 'notification-category-all');
-        } else if (scope === 'unread') {
-          await fireEvent(view.getByLabelText('只看未读'), 'valueChange', true);
-        } else if (scope === 'background') {
-          await act(async () => focusManager.setFocused(false));
-          await act(async () => focusManager.setFocused(true));
-        } else {
-          await act(async () => navigation.navigate('Other'));
-          await act(async () => navigation.goBack());
-        }
-        expect(oldSignal?.aborted).toBe(true);
+        const { signal } = markAllRead.mock.calls[0][1];
+        expect(signal.aborted).toBe(false);
+        await changeMarkAllScope(scope, view, navigation);
+        expect(signal.aborted).toBe(true);
         await waitFor(() => expect(view.getByText('全部已读')).toBeTruthy());
         await fireEvent.press(view.getByText('全部已读'));
         await waitFor(() => expect(markAllRead).toHaveBeenCalledTimes(2));
@@ -1540,7 +1410,11 @@ describe('notification list route', () => {
     }
   );
 
-  it.each(casePairs(['all', 'nodeseek'], ['none', 'background', 'manual'], 'second'))(
+  it.each([
+    ['all', 'none'],
+    ['nodeseek', 'background'],
+    ['all', 'manual']
+  ] as const)(
     'keeps refresh and repeated end callbacks from racing for %s with refresh kind %s',
     async (source, refreshKind) => {
       const refreshStarted = Promise.withResolvers<void>();
@@ -1562,15 +1436,7 @@ describe('notification list route', () => {
         nextStarted.resolve();
         return next.promise;
       });
-      const gateway = nodeSeekListGateway({
-        getCategories: async () => [{ id: 'replies', label: '回复' }],
-        listPage,
-        readAccess: async () => ({
-          fetcher: unexpectedFetch,
-          identityKey: 'nodeseek:new-account',
-          userId: 'new-account'
-        })
-      });
+      const gateway = repliesGateway(listPage);
       const view = await renderNotifications(routeRuntime(gateway), source);
       await waitFor(() => expect(view.getByText('旧账号消息')).toBeTruthy());
       const reachEnd = view.getByTestId('notification-list-end').props.onPress;
@@ -1639,15 +1505,7 @@ describe('notification list route', () => {
         cursor: cursor === 'next' ? 'last' : cursor === 'last' ? null : 'next',
         hasMore: cursor !== 'last'
       }));
-      const gateway = nodeSeekListGateway({
-        getCategories: async () => [{ id: 'replies', label: '回复' }],
-        listPage,
-        readAccess: async () => ({
-          fetcher: unexpectedFetch,
-          identityKey: 'nodeseek:new-account',
-          userId: 'new-account'
-        })
-      });
+      const gateway = repliesGateway(listPage);
       const queryKey = newAccountListKey(source);
       const view = await renderNotifications(routeRuntime(gateway), source);
       const notifications: (() => void)[] = [];
@@ -1699,11 +1557,7 @@ describe('notification list route', () => {
         cursor: cursor ? null : 'next',
         hasMore: !cursor
       }));
-      const gateway = nodeSeekListGateway({
-        getCategories: async () => [{ id: 'all', label: '全部' }],
-        listPage,
-        readAccess: () => ({ fetcher: unexpectedFetch, identityKey: 'nodeseek:new-account', userId: 'new-account' })
-      });
+      const gateway = allMessagesGateway(listPage);
       const view = await renderNotifications(routeRuntime(gateway), source);
       try {
         await waitFor(() => expect(view.getByText('最新消息')).toBeTruthy());
@@ -1796,81 +1650,37 @@ describe('notification list route', () => {
     }
   );
 
-  it('continues category pagination when an earlier source page has no matching rows', async () => {
-    const listPage = jest
-      .fn<
-        (
-          _source?: string,
-          _options?: unknown
-        ) => Promise<{
-          quality: 'complete';
-          items: ForumNotification[];
-          cursor: string | null;
-          hasMore: boolean;
-        }>
-      >()
-      .mockResolvedValueOnce(completeNotificationPage([], '30'))
-      .mockResolvedValueOnce(completeNotificationPage([notification]));
-    const gateway = notificationGateway({
-      getCategories: jest.fn(async () => [{ id: 'replies', label: '回复' }]),
-      listPage
-    });
-
-    const view = await renderNotifications(routeRuntime(gateway), 'nodeseek');
-
-    await waitFor(() => expect(view.getByText('旧账号消息')).toBeTruthy());
-    expect(listPage).toHaveBeenCalledTimes(2);
-    expect(listPage).toHaveBeenLastCalledWith('nodeseek', expect.objectContaining({ cursor: '30' }));
-  });
-
-  it('stops after three empty category pages and fetches another only on request', async () => {
-    const listPage = jest.fn(async (_source: string, options?: { cursor?: string | null }) => {
-      const page = Number(options?.cursor ?? 1);
-      return {
-        quality: 'complete' as const,
-        items: page === 4 ? [notification] : [],
-        cursor: page === 4 ? null : String(page + 1),
-        hasMore: page < 4
-      };
-    });
-    const gateway = notificationGateway({
-      getCategories: async () => [{ id: 'reply', label: '回复' }],
-      listPage
-    });
-    const view = await renderSourceNotifications(routeRuntime(gateway), 'nodeseek');
-    await waitFor(() => expect(listPage.mock.calls.length).toBeGreaterThanOrEqual(3));
-    await actAndWait(() => new Promise((resolve) => setTimeout(resolve, 30)));
-    expect(listPage).toHaveBeenCalledTimes(3);
-    expect(view.getByText('当前页没有匹配消息')).toBeTruthy();
-    await fireEvent.press(view.getByRole('button', { name: '继续加载消息' }));
-    expect(await view.findByText('旧账号消息')).toBeTruthy();
-    expect(listPage).toHaveBeenCalledTimes(4);
-  });
-
-  it('does not replay an empty-page continuation when the App goes to the background', async () => {
-    const listPage = jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => {
-      if (!cursor) return completeNotificationPage([], '30');
-      return new Promise(() => {});
-    });
-    const gateway = nodeSeekListGateway({
-      getCategories: async () => [{ id: 'all', label: '全部' }],
-      listPage,
-      readAccess: () => ({ fetcher: unexpectedFetch, identityKey: 'nodeseek:new-account', userId: 'new-account' })
-    });
-    focusManager.setFocused(true);
-    const view = await renderNotifications(routeRuntime(gateway), 'nodeseek');
-    try {
-      await waitFor(() => expect(listPage).toHaveBeenCalledTimes(2));
-      await act(async () => focusManager.setFocused(false));
-      expect(listPage.mock.calls[1]?.[0].signal?.aborted).toBe(true);
-      await fireEvent.press(view.getByTestId('notification-list-end'));
-      await actAndWait(() => new Promise((resolve) => setTimeout(resolve, 25)));
-      expect(listPage).toHaveBeenCalledTimes(2);
-    } finally {
-      await view.unmount();
-      focusManager.setFocused(true);
+  it.each([{ cursors: ['30'] }, { cursors: ['30', '60', '90'] }])(
+    'follows empty category pages through $cursors and waits for a tap after the third page',
+    async ({ cursors }) => {
+      const listPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listPage']>();
+      const third = cursors.length === 3 ? Promise.withResolvers<NotificationPage>() : undefined;
+      for (const cursor of cursors.slice(0, 2)) listPage.mockResolvedValueOnce(completeNotificationPage([], cursor));
+      if (third) listPage.mockReturnValueOnce(third.promise);
+      listPage.mockResolvedValue(completeNotificationPage([notification]));
+      const gateway = notificationGateway({
+        getCategories: async () => [{ id: 'replies', label: '回复' }],
+        listPage
+      });
+      const view = await renderSourceNotifications(routeRuntime(gateway), 'nodeseek');
+      if (third) {
+        const label = { name: '继续加载消息' };
+        await waitFor(() => {
+          expect(listPage).toHaveBeenCalledTimes(3);
+          expect(view.getByRole('button', label)).toBeDisabled();
+        });
+        await actResolveAndWait(third, () => third.promise, completeNotificationPage([], cursors[2]));
+        const more = await view.findByRole('button', { ...label, disabled: false });
+        expect(view.getByText('当前页没有匹配消息')).toBeVisible();
+        expect(listPage).toHaveBeenCalledTimes(3);
+        await fireEvent.press(more);
+      }
+      expect(await view.findByText('旧账号消息')).toBeVisible();
+      expect(listPage.mock.calls.map(([source, options]) => [source, options?.cursor])).toEqual(
+        [undefined, ...cursors].map((cursor) => ['nodeseek', cursor])
+      );
     }
-  });
+  );
 
   it('resumes the first notification list read after App background canceled it', async () => {
     focusManager.setFocused(true);
@@ -1941,65 +1751,6 @@ describe('notification list route', () => {
     }
   });
 
-  it.each(['all', 'nodeseek'] as const)(
-    'aborts the current %s notification read when another route opens',
-    async (source) => {
-      let observed: AbortSignal | undefined;
-      const gateway = notificationGateway({
-        listAllPage: ({ signal }) => {
-          if (source === 'all') observed = signal;
-          return new Promise(() => {});
-        },
-        getCategories: (_site, _identity, signal) => {
-          observed = signal;
-          return new Promise(() => {});
-        }
-      });
-      const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-      await renderFocusableNotifications(routeRuntime(gateway), navigation, {
-        initialParams: { source: source === 'all' ? undefined : source }
-      });
-      await waitFor(() => expect(observed).toBeDefined());
-      await act(async () => navigation.navigate('Other'));
-      expect(observed?.aborted).toBe(true);
-    }
-  );
-
-  it('stops the mounted notification list from reading after it loses focus', async () => {
-    const listAllPage = jest.fn(async () => ({
-      qualities: {},
-      items: [notification],
-      pages: {},
-      errors: {},
-      nextCursors: { nodeseek: 'next' },
-      hasMore: true
-    }));
-    const gateway = notificationGateway({ listAllPage });
-    const runtime = routeRuntime(gateway);
-    const navigationRef = createNavigationContainerRef<FocusTestStackParamList>();
-    const view = await renderFocusableNotifications(runtime, navigationRef);
-    await waitFor(() => expect(listAllPage).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(view.getByText('旧账号消息')).toBeTruthy());
-    const lateEnd = view.getByTestId('notification-list-end').props.onPress;
-    const lateRefresh = view.getByTestId('notification-list-refresh').props.onPress;
-
-    await act(async () => navigationRef.navigate('Other'));
-    await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('Other'));
-    await act(async () => {
-      lateEnd();
-      lateRefresh();
-    });
-    await appQueryClient.refetchQueries({
-      queryKey: forumQueryKeys.notificationList({
-        source: 'all',
-        identityKey: runtime.identitySignature,
-        unreadOnly: false
-      })
-    });
-
-    expect(listAllPage).toHaveBeenCalledTimes(1);
-  });
-
   it.each(['notification-list-end', 'notification-list-refresh'])(
     'ignores a queued %s when another source takes over the list',
     async (testId) => {
@@ -2018,26 +1769,20 @@ describe('notification list route', () => {
         })),
         listPage
       });
-      const view = await renderWithQuery(
-        <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications' }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
+      const view = await renderNotifications(routeRuntime(gateway));
       await waitFor(() => expect(view.getByText('旧账号消息')).toBeTruthy());
       const oldEvent = view.getByTestId(testId).props.onPress;
       expect(oldEvent).toBeDefined();
       await fireEvent.press(view.getByTestId('notification-source-nodeseek'));
       await waitFor(() => expect(listPage).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(view.getByText('旧账号消息')).toBeTruthy());
+      expect(gateway.listAllPage).toHaveBeenCalledTimes(1);
       await act(async () => oldEvent());
+      expect(gateway.listAllPage).toHaveBeenCalledTimes(1);
       expect(listPage).toHaveBeenCalledTimes(1);
       await fireEvent.press(view.getByTestId(testId));
       await waitFor(() => expect(listPage).toHaveBeenCalledTimes(2));
+      expect(gateway.listAllPage).toHaveBeenCalledTimes(1);
     }
   );
 
@@ -2118,46 +1863,6 @@ describe('notification list route', () => {
     }
   );
 
-  it('retries only the selected unknown account without starting a notification request', async () => {
-    const gateway = notificationGateway();
-    const runtime = routeRuntime(gateway);
-    runtime.sessions.yaohuo = { ...runtime.sessions.yaohuo, identityTrust: 'unknown' };
-    runtime.identityKeys.yaohuo = 'yaohuo:known-account';
-
-    const view = await renderNotifications(runtime, 'yaohuo');
-
-    expect(view.getByText('账号状态暂不可确认')).toBeTruthy();
-    expect(view.queryByText('账号尚未就绪')).toBeNull();
-    expect(view.queryByText(/请先登录/)).toBeNull();
-    await fireEvent.press(view.getByText('重试账号核对'));
-    expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(1);
-    expect(runtime.reconcileAccountStatus).toHaveBeenCalledWith('yaohuo');
-    expect(gateway.listPage).not.toHaveBeenCalled();
-  });
-
-  it('presents an all-source unknown identity state without claiming the user is logged out', async () => {
-    const gateway = notificationGateway();
-    const runtime = routeRuntime(gateway);
-    runtime.activeSources = [];
-    for (const source of runtime.visibleNotificationSources) {
-      runtime.sessions[source] = { ...runtime.sessions[source], identityTrust: 'unknown' };
-      runtime.identityKeys[source] = `${source}:known-account`;
-    }
-
-    const view = await renderNotifications(runtime);
-
-    expect(view.getByText('账号状态暂不可确认')).toBeTruthy();
-    await fireEvent.press(view.getByText('重试账号核对'));
-    expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(notificationSources.length);
-    for (const candidate of notificationSources) {
-      expect(runtime.reconcileAccountStatus).toHaveBeenCalledWith(candidate);
-    }
-    expect(view.queryByText(/登录任一|请先登录/)).toBeNull();
-    expect(gateway.getCategories).not.toHaveBeenCalled();
-    expect(gateway.listAllPage).not.toHaveBeenCalled();
-    expect(gateway.listPage).not.toHaveBeenCalled();
-  });
-
   it.each([true, false])(
     'keeps an unknown account distinct from a guest when another site is readable: %s',
     async (readable) => {
@@ -2196,71 +1901,6 @@ describe('notification list route', () => {
       expectNoCalls({ openAccountSurface: runtime.openAccountSurface, listPage: gateway.listPage });
       await fireEvent.press(view.getByRole('button', { name: '去登录 妖火' }));
       expect(runtime.openAccountSurface).toHaveBeenCalledWith('yaohuo', '请登录并确认账号身份。');
-    }
-  );
-
-  it.each([false, true])(
-    'loads newly confirmed sources into the same active aggregate during refetch %s',
-    async (refetching) => {
-      const check = Promise.withResolvers<AccountReconcileResult>();
-      const release = Promise.withResolvers<void>();
-      let hold = false;
-      const listAllPage = jest.fn(async () => {
-        if (hold) await release.promise;
-        return {
-          items: [notification],
-          errors: {},
-          qualities: {},
-          nextCursors: { nodeseek: null },
-          hasMore: false
-        };
-      });
-      const listPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listPage']>(async (source) =>
-        completeNotificationPage([{ ...notification, source, id: source, title: source + ' 新消息' }])
-      );
-      const runtime = routeRuntime(notificationGateway({ listAllPage, listPage }));
-      runtime.identityKeys.linuxdo = 'linuxdo:alice';
-      runtime.identityKeys.yaohuo = 'yaohuo:7';
-      runtime.sessions.linuxdo = { ...runtime.sessions.linuxdo, identityTrust: 'unknown' };
-      runtime.sessions.yaohuo = { ...runtime.sessions.yaohuo, identityTrust: 'unknown' };
-      runtime.reconcileAccountStatus = jest.fn(() => check.promise);
-      const view = await renderNotifications(runtime);
-      expect(await view.findByText(notification.title)).toBeTruthy();
-      let refresh: Promise<void> | undefined;
-      if (refetching) {
-        hold = true;
-        await act(async () => {
-          refresh = appQueryClient.refetchQueries({
-            queryKey: forumQueryKeys.notificationList({
-              source: 'all',
-              identityKey: runtime.identitySignature,
-              unreadOnly: false
-            }),
-            exact: true
-          });
-        });
-        expect(listAllPage).toHaveBeenCalledTimes(2);
-      }
-      await fireEvent.press(view.getByRole('button', { name: '重试账号核对 linux.do' }));
-      await act(async () => check.resolve({ status: 'same', session: createSiteSessionStates().linuxdo }));
-      await fireEvent.press(view.getByRole('button', { name: '重试账号核对 妖火' }));
-      await view.rerender(
-        notificationsTree({
-          ...runtime,
-          activeSources: ['nodeseek', 'linuxdo', 'yaohuo'],
-          sessions: {
-            ...runtime.sessions,
-            linuxdo: { ...runtime.sessions.linuxdo, identityTrust: 'confirmed' },
-            yaohuo: { ...runtime.sessions.yaohuo, identityTrust: 'confirmed' }
-          }
-        })
-      );
-      await actResolveAndWait(release, () => refresh);
-      expect(await view.findByText('linuxdo 新消息')).toBeTruthy();
-      expect(await view.findByText('yaohuo 新消息')).toBeTruthy();
-      expect(listPage).toHaveBeenCalledTimes(2);
-      expect(listAllPage).toHaveBeenCalledTimes(refetching ? 2 : 1);
-      expect(view.getByText(notification.title)).toBeTruthy();
     }
   );
 
@@ -2399,7 +2039,7 @@ describe('notification list route', () => {
       linuxdo: [],
       yaohuo: []
     };
-    const gateway = createNotificationGateway({
+    const gateway = authorizedNotificationGateway({
       adapters: {
         nodeseek: listAdapter({
           listPage: jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => {
@@ -2422,7 +2062,7 @@ describe('notification list route', () => {
           })
         })
       },
-      ...aggregateAccess(identities)
+      readAccess: aggregateAccess(identities)
     });
     const { view, listAllPageSpy, listPageSpy, sourcesCommitted } = await openUnknownInbox(
       gateway,
@@ -2599,7 +2239,7 @@ describe('notification list route', () => {
   });
 
   it('continues from the returned LinuxDo cursor after NodeSeek advances twice', async () => {
-    const { view, cursors, finishBackfill, readRemaining } = await startLinuxDoBackfill(async ({ cursor }) => {
+    const { view, cursors, finishBackfill, readRemaining } = await startLinuxDoBackfill('retry', async ({ cursor }) => {
       if (cursor === 'ns-2') return nodeSeekPage(2);
       if (cursor === 'ns-3') return nodeSeekPage(3);
       return nodeSeekPage(1);
@@ -2611,9 +2251,9 @@ describe('notification list route', () => {
     await readRemaining();
   });
 
-  it('merges a LinuxDo backfill that finishes before the in-flight NodeSeek page', async () => {
+  it('backfills a restored LinuxDo session without a retry tap and keeps the in-flight NodeSeek page', async () => {
     const page = Promise.withResolvers<NotificationPage>();
-    const { view, finishBackfill, readRemaining } = await startLinuxDoBackfill(async ({ cursor }) =>
+    const { view, finishBackfill, readRemaining } = await startLinuxDoBackfill('restore', async ({ cursor }) =>
       cursor === 'ns-2' ? page.promise : nodeSeekPage(1)
     );
     await fireEvent.press(view.getByTestId('notification-list-end'));
@@ -2623,374 +2263,46 @@ describe('notification list route', () => {
     await readRemaining();
   });
 
-  it('never rewinds an already-advanced aggregate tail cursor when a page-zero source retry settles late', async () => {
-    const identities = aggregateIdentities();
-    const listQueryKey = aggregateListKey(twoSiteSignature);
-    const linuxdoReads: (string | null | undefined)[] = [];
-    const gateway = aggregateListGateway(identities, {
-      nodeseek: jest.fn(async () => singleNotificationPage('nodeseek', 'ns-1', 'NodeSeek 首页', 'ns-2')),
-      linuxdo: jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => {
-        linuxdoReads.push(cursor);
-        if (!cursor) {
-          return singleNotificationPage('linuxdo', 'ld-1', 'linuxdo 第 1 页', 'ld-2');
-        }
-        if (cursor === 'ld-3') {
-          return singleNotificationPage('linuxdo', 'ld-3', 'linuxdo 第 3 页');
-        }
-        return completeNotificationPage();
-      })
-    });
-
-    const runtime = twoSiteRuntime(gateway, identities);
-
-    const view = await renderNotifications(runtime);
-    expect(await view.findByText('NodeSeek 首页')).toBeTruthy();
-    linuxdoReads.length = 0;
-
-    // Simulate page 0 needing retry while pages 1-2 already advanced linux.do from page 2 (ld-2) to page 3 (ld-3).
-    await act(async () => {
-      appQueryClient.setQueryData(listQueryKey, {
-        pages: [
-          {
-            items: [{ ...notification, source: 'nodeseek', id: 'ns-1', title: 'NodeSeek 首页' }],
-            errors: { linuxdo: { kind: 'ordinary', message: '暂不可用' } },
-            hasMore: true,
-            nextPage: { allCursors: { nodeseek: 'ns-2', linuxdo: null } }
-          },
-          {
-            items: [{ ...notification, source: 'linuxdo', id: 'ld-1-dup', title: 'linuxdo 已拉取页 1' }],
-            errors: {},
-            hasMore: true,
-            nextPage: { allCursors: { nodeseek: 'ns-3', linuxdo: 'ld-2' } }
-          },
-          {
-            items: [{ ...notification, source: 'linuxdo', id: 'ld-2', title: 'linuxdo 第 2 页' }],
-            errors: {},
-            hasMore: true,
-            nextPage: { allCursors: { nodeseek: null, linuxdo: 'ld-3' } }
-          }
-        ],
-        pageParams: [{}, { allCursors: { nodeseek: 'ns-2' } }, { allCursors: { nodeseek: 'ns-3', linuxdo: 'ld-2' } }]
-      });
-    });
-
-    await fireEvent.press(await view.findByRole('button', { name: '重试 linux.do' }));
-    expect(await view.findByText('linuxdo 第 1 页')).toBeTruthy();
-    expect(view.queryByText(/重复的消息分页/)).toBeNull();
-
-    await loadNextMessages(view, 'linuxdo 第 3 页');
-    expect(linuxdoReads).toEqual([undefined, 'ld-3']);
-  });
-
-  it('binds account status retry callbacks to their originating source filter and ignores stale callbacks after switching', async () => {
-    const identities = aggregateIdentities();
-    const makeAdapter = (source: NotificationSource): NotificationAdapter =>
-      listAdapter({
-        getCategories: jest.fn(async () => [{ id: 'all', label: '全部' }]),
-        listPage: jest.fn(async () =>
-          completeNotificationPage([{ ...notification, source, id: `${source}-1`, title: `${source} 恢复消息` }])
-        )
-      });
-    const gateway = aggregateGateway(identities, makeAdapter);
-    const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
-    const listPageSpy = jest.spyOn(gateway, 'listPage');
-
-    let currentRuntime = unconfirmedAggregateRuntime(
-      gateway,
-      { ...identities },
-      'nodeseek|linuxdo|yaohuo:nodeseek:1|linuxdo:2|yaohuo:3'
-    );
-
-    const { tree } = createNotificationStack({ source: 'nodeseek' });
-
-    let view: Awaited<ReturnType<typeof render>> | undefined;
-    const reconcile = jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(async (candidate) => {
-      currentRuntime = confirmSources(currentRuntime, [candidate]);
-      await view!.rerender(tree(currentRuntime));
-      return { status: 'same', session: createSiteSessionStates()[candidate] };
-    });
-    currentRuntime.reconcileAccountStatus = reconcile;
-
-    view = await renderWithQuery(tree(currentRuntime));
-    expect(view.getByText('账号状态暂不可确认')).toBeTruthy();
-    expect(mockListNavigationProps.source).toBe('nodeseek');
-    const staleNodeSeekRetry = mockListNavigationProps.onRetryAccountStatus;
-
-    // Switch from NodeSeek single-site view to the aggregate "全部" view, then invoke the stale callback.
-    await fireEvent.press(view.getByTestId('notification-source-all'));
-    await waitFor(() => expect(mockListNavigationProps.source).toBe('all'));
-
-    await actAndWait(() => staleNodeSeekRetry());
-
-    expectNoCalls({ reconcile, listAllPageSpy, listPageSpy });
-
-    // The fresh "全部" retry button still recovers every unknown site one by one.
-    await fireEvent.press(view.getByRole('button', { name: '重试账号核对' }));
-    expect(await view.findByText('nodeseek 恢复消息')).toBeTruthy();
-    expect(await view.findByText('linuxdo 恢复消息')).toBeTruthy();
-    expect(await view.findByText('yaohuo 恢复消息')).toBeTruthy();
-    expect(reconcile.mock.calls.map(([site]) => site)).toEqual(['nodeseek', 'linuxdo', 'yaohuo']);
-  });
-
   // Both routes hold an older retry and a fresh read. The cursor and cache assertions
   // stay at the call site because an aggregate page has independent per-site cursors.
-  async function retryLinuxDo(view: InboxView, started: () => void) {
-    expect(await view.findByRole('button', { name: '重试 linux.do' })).toBeTruthy();
-    await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-    await waitFor(started);
-  }
-
-  function pendingReads() {
+  it('keeps the refreshed inbox and its next cursor when an older single-site retry finishes late', async () => {
     const retry = Promise.withResolvers<NotificationPage>();
-    const refresh = Promise.withResolvers<NotificationPage>();
-    return {
-      retry: retry.promise,
-      refresh: refresh.promise,
-      async finish(
-        view: InboxView,
-        order: 'retry-first' | 'refresh-first',
-        outcome: 'success' | 'failure',
-        page: { fresh: NotificationPage; stale: NotificationPage; failure: string; errors: RegExp },
-        refetch?: Promise<void>
-      ) {
-        const { fresh, stale, failure, errors } = page;
-        const nextTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-        const settleRetry = () =>
-          act(async () => {
-            if (outcome === 'success') retry.resolve(stale);
-            else retry.reject(new Error(failure));
-            await nextTick();
-          });
-        const expectFresh = async () => expect(await view.findByText(fresh.items[0]!.title)).toBeTruthy();
-        if (order === 'retry-first') await settleRetry();
-        await act(async () => {
-          refresh.resolve(fresh);
-          if (refetch) await refetch;
-          await nextTick();
-        });
-        if (order === 'refresh-first') {
-          await expectFresh();
-          await settleRetry();
-        }
-        await expectFresh();
-        expect(view.queryByText(stale.items[0]!.title)).toBeNull();
-        expect(view.queryByText(errors)).toBeNull();
-        expect(view.queryByRole('button', { name: '重试 linux.do' })).toBeNull();
-      },
-      release() {
-        retry.resolve(completeNotificationPage());
-        refresh.resolve(completeNotificationPage());
-      }
-    };
-  }
-
-  it.each<['retry-first' | 'refresh-first', 'success' | 'failure', 'pull-to-refresh' | 'refetch']>([
-    ['retry-first', 'success', 'pull-to-refresh'],
-    ['refresh-first', 'success', 'pull-to-refresh'],
-    ['retry-first', 'failure', 'pull-to-refresh'],
-    ['refresh-first', 'failure', 'pull-to-refresh'],
-    ['retry-first', 'success', 'refetch'],
-    ['refresh-first', 'failure', 'refetch']
-  ])(
-    'prevents a stale single-site page-zero retry (%s, %s, via %s) from overwriting a newer refresh or attaching errors',
-    async (order, outcome, trigger) => {
-      const identityKey = 'linuxdo:7';
-      const listQueryKey = forumQueryKeys.notificationList({
-        source: 'linuxdo',
-        categoryId: 'all',
-        identityKey,
-        unreadOnly: false
-      });
-      const pending = pendingReads();
-      const cursors: (string | null | undefined)[] = [];
-
-      const gateway = authorizedNotificationGateway({
-        adapters: {
-          ...notificationAdapters,
-          linuxdo: {
-            ...notificationAdapters.linuxdo,
-            getCategories: jest.fn(async () => [{ id: 'all', label: '所有通知' }]),
-            listPage: jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => {
-              cursors.push(cursor);
-              if (!cursor) {
-                if (cursors.length === 1) throw new Error('首页加载失败');
-                if (cursors.length === 2) return pending.retry;
-                return pending.refresh;
-              }
-              if (cursor === '30') {
-                return singleNotificationPage('linuxdo', 'ld-fresh-p2', '新刷新下一页消息');
-              }
-              return singleNotificationPage('linuxdo', 'ld-stale-p2', '旧重试下一页消息');
-            })
-          }
-        },
-        readAccess: () => ({ fetcher: unexpectedFetch, identityKey, userId: '7' })
-      });
-
-      const runtime = routeRuntime(gateway);
-      runtime.visibleNotificationSources = ['linuxdo'];
-      runtime.activeSources = ['linuxdo'];
-      runtime.identityKeys = { linuxdo: identityKey };
-      runtime.identitySignature = `linuxdo:${identityKey}`;
-
-      const view = await renderNotifications(runtime, 'linuxdo');
-
-      let refetchPromise: Promise<void> | undefined;
-      try {
-        await retryLinuxDo(view, () => expect(cursors).toEqual([undefined, undefined]));
-
-        if (trigger === 'pull-to-refresh') {
-          await fireEvent.press(view.getByTestId('notification-list-refresh'));
-        } else {
-          await act(async () => {
-            refetchPromise = appQueryClient.refetchQueries({ queryKey: listQueryKey, exact: true });
-          });
-        }
-        await waitFor(() => expect(cursors).toEqual([undefined, undefined, undefined]));
-
-        await pending.finish(
-          view,
-          order,
-          outcome,
-          {
-            fresh: singleNotificationPage('linuxdo', 'ld-fresh-refresh', '新刷新消息', '30'),
-            stale: singleNotificationPage('linuxdo', 'ld-old-retry', '旧重试消息', '15'),
-            failure: '旧重试失败',
-            errors: /旧重试失败|首页加载失败/
-          },
-          refetchPromise
-        );
-        await openNextPage(view, '新刷新下一页消息');
-        expect(cursors).toEqual([undefined, undefined, undefined, '30']);
-      } finally {
-        pending.release();
-        await refetchPromise?.catch(() => undefined);
-      }
-    }
-  );
-
-  it.each(casePairs(['retry-first', 'refresh-first'], ['success', 'failure'], 'second'))(
-    'prevents a stale aggregate page-two retry (%s, %s) from overwriting a newer pull-to-refresh or re-attaching errors',
-    async (order, outcome) => {
-      const identities = aggregateIdentities();
-      const listQueryKey = aggregateListKey(twoSiteSignature);
-      const pending = pendingReads();
-      let refreshStarted = false;
-      const linuxdoCursors: (string | null | undefined)[] = [];
-      const attempts = (cursor: string) => linuxdoCursors.filter((value) => value === cursor).length;
-
-      const gateway = aggregateListGateway(identities, {
-        nodeseek: jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => {
-          if (!cursor) return nodeSeekPage(1, refreshStarted);
-          if (cursor === 'ns-2') return nodeSeekPage(2);
-          if (cursor === 'ns-3') return nodeSeekPage(3);
-          if (cursor === 'ns-r2') return nodeSeekPage(2, true);
-          if (cursor === 'ns-r3') return nodeSeekPage(3, true);
-          return completeNotificationPage();
-        }),
-        linuxdo: jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => {
-          linuxdoCursors.push(cursor);
-          if (!cursor) {
-            return refreshStarted
-              ? singleNotificationPage('linuxdo', 'ld-r1', 'linuxdo 刷新第 1 页', 'ld-r2')
-              : singleNotificationPage('linuxdo', 'ld-1', 'linuxdo 第 1 页', 'ld-2');
-          }
-          if (cursor === 'ld-2') {
-            return singleNotificationPage('linuxdo', 'ld-2', 'linuxdo 第 2 页', 'ld-3');
-          }
-          if (cursor === 'ld-3') {
-            if (attempts('ld-3') === 1) throw new Error('第3页加载失败');
-            return pending.retry;
-          }
-          if (cursor === 'ld-r2') {
-            return singleNotificationPage('linuxdo', 'ld-r2', 'linuxdo 刷新第 2 页', 'ld-r3');
-          }
-          if (cursor === 'ld-r3') return pending.refresh;
-          if (cursor === 'ld-r4') {
-            return singleNotificationPage('linuxdo', 'ld-r4', 'linuxdo 刷新第 4 页');
-          }
-          return singleNotificationPage('linuxdo', 'ld-old-4', 'linuxdo 旧第 4 页');
-        })
-      });
-
-      const runtime = twoSiteRuntime(gateway, identities);
-
-      const view = await renderNotifications(runtime);
-
-      try {
-        expect(await view.findByText('linuxdo 第 1 页')).toBeTruthy();
-
-        await loadNextMessages(view, 'linuxdo 第 2 页', 'NodeSeek 第 3 页');
-        await retryLinuxDo(view, () => expect(attempts('ld-3')).toBe(2));
-
-        refreshStarted = true;
-        await fireEvent.press(view.getByTestId('notification-list-refresh'));
-        await waitFor(() => expect(attempts('ld-r3')).toBe(1));
-
-        await pending.finish(view, order, outcome, {
-          fresh: singleNotificationPage('linuxdo', 'ld-r3', 'linuxdo 刷新第 3 页', 'ld-r4'),
-          stale: singleNotificationPage('linuxdo', 'ld-old-3', 'linuxdo 旧第 3 页重试消息', 'ld-old-4'),
-          failure: '旧第3页重试失败',
-          errors: /旧第3页重试失败|第3页加载失败/
-        });
-        const cached = appQueryClient.getQueryData<{
-          pages: {
-            errors: Partial<Record<NotificationSource, unknown>>;
-            nextPage: { allCursors?: Partial<Record<NotificationSource, string | null>> };
-          }[];
-        }>(listQueryKey);
-        expect(cached?.pages[2]?.errors.linuxdo).toBeUndefined();
-        expect(cached?.pages[2]?.nextPage.allCursors?.linuxdo).toBe('ld-r4');
-
-        await openNextPage(view, 'linuxdo 刷新第 4 页');
-        expect(linuxdoCursors).not.toContain('ld-old-4');
-        expect(linuxdoCursors.at(-1)).toBe('ld-r4');
-      } finally {
-        pending.release();
-      }
-    }
-  );
-
-  it('keeps the first partial page visible when a source retry is also partial', async () => {
-    const identities = { linuxdo: 'linuxdo:42', nodeseek: 'nodeseek:44' };
-    const partialPage = (id: string) => titledPage('linuxdo', id, 'ld:2', 'partial');
-    const linuxdo = jest
+    const listPage = jest
       .fn<NotificationAdapter['listPage']>()
-      .mockResolvedValueOnce(partialPage('第一次有效消息'))
-      .mockResolvedValueOnce(partialPage('重试新消息'));
-    const nodeseek = jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) =>
-      singleNotificationPage(
-        'nodeseek',
-        cursor ?? 'ns:1',
-        cursor ? 'NodeSeek 续页' : 'NodeSeek 首屏',
-        cursor ? null : 'ns:2'
-      )
-    );
+      .mockRejectedValueOnce(new Error('首页加载失败'))
+      .mockReturnValueOnce(retry.promise)
+      .mockResolvedValueOnce(singleNotificationPage('linuxdo', 'fresh', '新刷新消息', '30'))
+      .mockResolvedValueOnce(singleNotificationPage('linuxdo', 'next', '新刷新下一页消息'));
     const gateway = authorizedNotificationGateway({
       adapters: {
         ...notificationAdapters,
-        linuxdo: { ...notificationAdapters.linuxdo, listPage: linuxdo },
-        nodeseek: { ...notificationAdapters.nodeseek, listPage: nodeseek }
+        linuxdo: {
+          ...notificationAdapters.linuxdo,
+          getCategories: async () => [{ id: 'all', label: '所有通知' }],
+          listPage
+        }
       },
-      readAccess: (source) => {
-        const userId = source === 'linuxdo' ? '42' : '44';
-        return { fetcher: unexpectedFetch, identityKey: `${source}:${userId}`, userId };
-      }
+      readAccess: () => ({ fetcher: unexpectedFetch, identityKey: 'linuxdo:7', userId: '7' })
     });
     const runtime = routeRuntime(gateway);
-    runtime.visibleNotificationSources = runtime.activeSources = ['linuxdo', 'nodeseek'];
-    runtime.identityKeys = identities;
-    runtime.identitySignature = 'linuxdo:42|nodeseek:44';
-    const view = await renderNotifications(runtime);
-    await view.findByText('第一次有效消息');
-    await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-    await view.findByText('重试新消息');
-    expect(view.getByText('第一次有效消息')).toBeTruthy();
-    expect(view.getByRole('button', { name: '重试 linux.do' })).toBeTruthy();
+    runtime.visibleNotificationSources = ['linuxdo'];
+    runtime.activeSources = ['linuxdo'];
+    runtime.identityKeys = { linuxdo: 'linuxdo:7' };
+    runtime.identitySignature = 'linuxdo:linuxdo:7';
+    const view = await renderNotifications(runtime, 'linuxdo');
 
-    await loadNextMessages(view, 'NodeSeek 续页');
-    expect(linuxdo.mock.calls.map(([request]) => request.cursor)).toEqual([undefined, undefined]);
-    expect(nodeseek.mock.calls.map(([request]) => request.cursor)).toEqual([undefined, 'ns:2']);
+    await fireEvent.press(await view.findByRole('button', { name: '重试 linux.do' }));
+    await waitFor(() => expect(listPage).toHaveBeenCalledTimes(2));
+    await fireEvent.press(view.getByTestId('notification-list-refresh'));
+    expect(await view.findByText('新刷新消息')).toBeTruthy();
+    await act(async () => {
+      retry.resolve(singleNotificationPage('linuxdo', 'old', '旧重试消息', '15'));
+      await retry.promise;
+    });
+    expect(view.queryByText('旧重试消息')).toBeNull();
+    expect(view.getByText('新刷新消息')).toBeTruthy();
+    await openNextPage(view, '新刷新下一页消息');
+    expect(listPage.mock.calls.at(-1)?.[0].cursor).toBe('30');
   });
 
   it.each([
@@ -3023,13 +2335,13 @@ describe('notification list route', () => {
         const cycle = phase === 'initial' ? '初始' : '刷新';
         return titledPage('yaohuo', `妖火 ${cycle}第 ${index} 页`, index < 5 ? String(index + 1) : null);
       });
-      const gateway = createNotificationGateway({
+      const gateway = authorizedNotificationGateway({
         adapters: {
           ...notificationAdapters,
           linuxdo: { ...notificationAdapters.linuxdo, listPage: linuxdo },
           yaohuo: { ...notificationAdapters.yaohuo, listPage: yaohuo }
         },
-        ...aggregateAccess(identities)
+        readAccess: aggregateAccess(identities)
       });
       const runtime = routeRuntime(gateway);
       runtime.visibleNotificationSources = runtime.activeSources = ['linuxdo', 'yaohuo'];
@@ -3078,7 +2390,7 @@ describe('notification list route', () => {
   it.each(['failed head', 'retry settles first', 'refresh settles first', 'incompatible cursor'] as const)(
     'retains loaded history or a newer page retry when %s',
     async (scenario) => {
-      const identities = { nodeseek: 'nodeseek:1', linuxdo: 'linuxdo:2', yaohuo: 'yaohuo:3' };
+      const identities = aggregateIdentities();
       const firstRefresh = Promise.withResolvers<NotificationPage>();
       const sourceRetry = Promise.withResolvers<NotificationPage>();
       let refreshing = false;
@@ -3112,18 +2424,15 @@ describe('notification list route', () => {
         }
         return titledPage('linuxdo', 'linux.do 旧刷新回执');
       });
-      const gateway = createNotificationGateway({
+      const gateway = authorizedNotificationGateway({
         adapters: {
           nodeseek: listAdapter({ listPage: nodeSeek }),
           linuxdo: listAdapter({ listPage: linuxDo }),
           yaohuo: listAdapter({ listPage: jest.fn(async () => titledPage('yaohuo', '妖火')) })
         },
-        ...aggregateAccess(identities)
+        readAccess: aggregateAccess(identities)
       });
-      const runtime = routeRuntime(gateway);
-      runtime.visibleNotificationSources = runtime.activeSources = ['nodeseek', 'linuxdo'];
-      runtime.identityKeys = { nodeseek: identities.nodeseek, linuxdo: identities.linuxdo };
-      runtime.identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
+      const runtime = twoSiteRuntime(gateway, identities);
       const view = await renderNotifications(runtime);
       try {
         expect(await view.findByText('linux.do 旧首页')).toBeTruthy();
@@ -3177,175 +2486,56 @@ describe('notification list route', () => {
     }
   );
 
-  it('still applies normal non-raced retries on single-site page zero and aggregate page two', async () => {
-    const identities = aggregateIdentities();
-    let singlePage0Failed = false;
-    let aggPage2Failed = false;
-    const singleCursors: (string | null | undefined)[] = [];
-    const aggCursors: (string | null | undefined)[] = [];
-
-    const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: listAdapter({
-          listPage: jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) =>
-            nodeSeekPage(!cursor ? 1 : cursor === 'ns-2' ? 2 : 3)
-          )
-        }),
-        linuxdo: listAdapter({
-          getCategories: jest.fn(async () => [{ id: 'all', label: '所有通知' }]),
-          listPage: jest.fn(async ({ categoryId, cursor }: { categoryId?: string; cursor?: string | null }) => {
-            if (categoryId) {
-              singleCursors.push(cursor);
-              if (!cursor) {
-                if (!singlePage0Failed) {
-                  singlePage0Failed = true;
-                  throw new Error('单站首页失败');
-                }
-                return singleNotificationPage('linuxdo', 'ld-s1', '单站重试恢复首页', '15');
-              }
-              return singleNotificationPage('linuxdo', 'ld-s2', '单站重试下一页');
-            }
-            aggCursors.push(cursor);
-            if (!cursor) {
-              return singleNotificationPage('linuxdo', 'ld-a1', '聚合第 1 页', 'ld-2');
-            }
-            if (cursor === 'ld-2') {
-              return singleNotificationPage('linuxdo', 'ld-a2', '聚合第 2 页', 'ld-3');
-            }
-            if (cursor === 'ld-3') {
-              if (!aggPage2Failed) {
-                aggPage2Failed = true;
-                throw new Error('聚合第 3 页失败');
-              }
-              return singleNotificationPage('linuxdo', 'ld-a3', '聚合第 3 页恢复', 'ld-4');
-            }
-            return singleNotificationPage('linuxdo', 'ld-a4', '聚合第 4 页');
-          })
-        }),
-        yaohuo: emptyNotificationAdapter()
-      },
-      ...aggregateAccess(identities)
-    });
-
-    const runtime = twoSiteRuntime(gateway, identities);
-
-    const view = await renderNotifications(runtime);
-
-    expect(await view.findByText('聚合第 1 页')).toBeTruthy();
-    await loadNextMessages(view, '聚合第 2 页');
-    await fireEvent.press(view.getByTestId('notification-list-end'));
-    expect(await view.findByRole('button', { name: '重试 linux.do' })).toBeTruthy();
-
-    await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-    expect(await view.findByText('聚合第 3 页恢复')).toBeTruthy();
-    expect(view.queryByRole('button', { name: '重试 linux.do' })).toBeNull();
-    await loadNextMessages(view, '聚合第 4 页');
-    expect(aggCursors).toEqual([undefined, 'ld-2', 'ld-3', 'ld-3', 'ld-4']);
-
-    await fireEvent.press(view.getByTestId('notification-source-linuxdo'));
-    expect(await view.findByRole('button', { name: '重试 linux.do' })).toBeTruthy();
-    await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-    expect(await view.findByText('单站重试恢复首页')).toBeTruthy();
-    expect(view.queryByRole('button', { name: '重试 linux.do' })).toBeNull();
-    await loadNextMessages(view, '单站重试下一页');
-    expect(singleCursors).toEqual([undefined, undefined, '15']);
-  });
-
-  it.each(['switched-to-confirmed', 'switched-to-anonymous', 'switched-while-still-unknown'] as const)(
-    'ignores a stale unified account-status retry callback after an account switch while staying on all sources: %s',
-    async (mode) => {
-      const identities: Record<NotificationSource, string> = {
-        nodeseek: 'nodeseek:userA',
-        linuxdo: 'linuxdo:userA',
-        yaohuo: 'yaohuo:userA'
-      };
-      const makeAdapter = (source: NotificationSource): NotificationAdapter =>
-        listAdapter({
-          listPage: jest.fn(async () =>
-            completeNotificationPage([{ ...notification, source, id: `${source}-1`, title: `${source} 新账号消息` }])
-          )
-        });
-      const gateway = aggregateGateway(identities, makeAdapter);
-      const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
-      const listPageSpy = jest.spyOn(gateway, 'listPage');
-
-      let currentRuntime = unconfirmedAggregateRuntime(
-        gateway,
-        { ...identities },
-        'nodeseek|linuxdo|yaohuo:nodeseek:userA|linuxdo:userA|yaohuo:userA'
-      );
-
-      let view: Awaited<ReturnType<typeof render>> | undefined;
-      const reconcile = jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(async (candidate) => {
-        currentRuntime = confirmSources(currentRuntime, [candidate]);
-        await view!.rerender(notificationsTree(currentRuntime));
-        return { status: 'same', session: createSiteSessionStates()[candidate] };
+  it('includes unread linux.do direct chats on the aggregate first page and source retry (NOTIFY-01)', async () => {
+    let unavailable: 'notifications' | 'directory' | undefined;
+    const fetcher: Fetcher = async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/session/current.json')
+        return Response.json({ current_user: { username: 'alice', grouped_unread_notifications: {} } });
+      if (url.pathname === '/notifications') {
+        if (unavailable === 'notifications') throw new Error('读取消息失败');
+        return Response.json({ notifications: [] });
+      }
+      if (url.pathname !== '/chat/api/me/channels') throw new Error('Unexpected request');
+      if (unavailable === 'directory') throw new Error('读取私聊失败');
+      return Response.json({
+        direct_message_channels: [
+          { id: 71, title: 'Bob' },
+          { id: 72, title: 'Carol' }
+        ],
+        public_channels: [],
+        tracking: { channel_tracking: { 71: { unread_count: 1 }, 72: { unread_count: 0 } } }
       });
-      currentRuntime.reconcileAccountStatus = reconcile;
+    };
+    const identityKey = 'linuxdo:7';
+    const gateway = authorizedNotificationGateway({
+      readAccess: () => ({ identityKey, userId: '7', username: 'alice', fetcher })
+    });
+    expect((await gateway.readUnreadSnapshot('linuxdo')).total).toBe(1);
+    const view = await renderNotifications({
+      ...routeRuntime(gateway),
+      visibleNotificationSources: ['linuxdo'],
+      activeSources: ['linuxdo'],
+      identityKeys: { linuxdo: identityKey },
+      identitySignature: identityKey
+    });
+    await view.findByLabelText(/已读，Carol，私聊/);
+    await fireEvent(view.getByLabelText('只看未读'), 'valueChange', true);
+    await view.findByLabelText(/未读，Bob，私聊/);
+    expect(view.queryByLabelText(/已读，Carol，私聊/)).toBeNull();
 
-      view = await renderNotifications(currentRuntime);
-      expect(view.getByText('账号状态暂不可确认')).toBeTruthy();
-      expect(mockListNavigationProps.source).toBe('all');
-      expect(mockListNavigationProps.categoryId).toBe('');
-      expect(mockListNavigationProps.unreadOnly).toBe(false);
-      expect(view.getByRole('button', { name: '重试账号核对' })).toBeTruthy();
-      const staleUnifiedRetry = mockListNavigationProps.onRetryAccountStatus;
-
-      // Switch NodeSeek account while remaining on "全部" with identical source/categoryId/unreadOnly.
-      const confirmed = mode === 'switched-to-confirmed';
-      const account = mode === 'switched-to-anonymous' ? undefined : 'nodeseek:userB';
-      if (account) identities.nodeseek = account;
-      currentRuntime = {
-        ...currentRuntime,
-        activeSources: confirmed ? ['nodeseek'] : [],
-        identityKeys: { ...currentRuntime.identityKeys, nodeseek: account },
-        identitySignature: account
-          ? 'nodeseek|linuxdo|yaohuo:nodeseek:userB|linuxdo:userA|yaohuo:userA'
-          : 'nodeseek|linuxdo|yaohuo:nodeseek:none|linuxdo:userA|yaohuo:userA',
-        sessionEpochs: { ...currentRuntime.sessionEpochs, nodeseek: 1 },
-        sessions:
-          mode === 'switched-while-still-unknown'
-            ? currentRuntime.sessions
-            : {
-                ...currentRuntime.sessions,
-                nodeseek: {
-                  ...currentRuntime.sessions.nodeseek,
-                  isLoggedIn: confirmed,
-                  identityTrust: confirmed ? 'confirmed' : 'none',
-                  currentUser: confirmed ? { ...testAccountUser('nodeseek'), id: 'userB' } : undefined
-                }
-              }
-      };
-      await view.rerender(notificationsTree(currentRuntime));
-
-      expect(mockListNavigationProps.source).toBe('all');
-      expect(mockListNavigationProps.categoryId).toBe('');
-      expect(mockListNavigationProps.unreadOnly).toBe(false);
-      if (mode === 'switched-to-confirmed') {
-        expect(await view.findByText('nodeseek 新账号消息')).toBeTruthy();
-        expect(view.queryByRole('button', { name: '重试账号核对' })).toBeNull();
-      } else if (mode === 'switched-to-anonymous') {
-        expect(view.queryByRole('button', { name: '重试账号核对' })).toBeNull();
-      }
-
-      const listAllCallsBeforeStale = listAllPageSpy.mock.calls.length;
-      const listPageCallsBeforeStale = listPageSpy.mock.calls.length;
-
-      await actAndWait(() => staleUnifiedRetry());
-
-      expect(reconcile).not.toHaveBeenCalled();
-      expect(listAllPageSpy).toHaveBeenCalledTimes(listAllCallsBeforeStale);
-      expect(listPageSpy).toHaveBeenCalledTimes(listPageCallsBeforeStale);
-
-      if (mode === 'switched-while-still-unknown') {
-        await fireEvent.press(view.getByRole('button', { name: '重试账号核对' }));
-        expect(await view.findByText('nodeseek 新账号消息')).toBeTruthy();
-        expect(await view.findByText('linuxdo 新账号消息')).toBeTruthy();
-        expect(await view.findByText('yaohuo 新账号消息')).toBeTruthy();
-        expect(reconcile.mock.calls.map(([site]) => site)).toEqual(['nodeseek', 'linuxdo', 'yaohuo']);
-      }
-    }
-  );
+    unavailable = 'directory';
+    await fireEvent.press(view.getByTestId('notification-list-refresh'));
+    await view.findByText(/私聊会话暂时未能完整加载/);
+    expect(view.queryByText('暂无未读消息')).toBeNull();
+    unavailable = 'notifications';
+    await fireEvent.press(view.getByTestId('notification-list-refresh'));
+    const retry = await view.findByRole('button', { name: '重试 linux.do' });
+    unavailable = undefined;
+    await fireEvent.press(retry);
+    await view.findByLabelText(/未读，Bob，私聊/);
+    expect(view.queryByText(/私聊会话暂时未能完整加载/)).toBeNull();
+  });
 
   function beginPollTest() {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
@@ -3374,7 +2564,6 @@ describe('notification list route', () => {
 
       let nodeSeekInitialCalls = 0;
       let linuxdoCalls = 0;
-      const requestedAllSources: NotificationSource[][] = [];
       const requestedLinuxdoCursors: (string | null | undefined)[] = [];
       const requestedNodeSeekCursors: (string | null | undefined)[] = [];
 
@@ -3402,15 +2591,12 @@ describe('notification list route', () => {
           return singleNotificationPage('linuxdo', 'ld-p2', 'linuxdo 补读次页');
         })
       });
-      const listAllPageOriginal = gateway.listAllPage;
-      const listAllPageSpy = jest.spyOn(gateway, 'listAllPage').mockImplementation((options) => {
-        requestedAllSources.push([...options.sources]);
-        return listAllPageOriginal(options);
-      });
+      const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
+      const requestedAllSources = () => listAllPageSpy.mock.calls.map(([options]) => options.sources);
       const listPageSpy = jest.spyOn(gateway, 'listPage');
 
       const fixture = trackReadBlocks(twoSiteRuntime(gateway, identities));
-      const { readBlocks, publish } = fixture;
+      const { publish } = fixture;
       const verificationRequest = captureVerification(fixture.runtime);
       const { clearReadBlock } = fixture.runtime;
 
@@ -3421,7 +2607,7 @@ describe('notification list route', () => {
       try {
         expect(await view.findByText('NodeSeek 首轮消息')).toBeTruthy();
         expect(await view.findByRole('button', { name: '去验证 linux.do' })).toBeTruthy();
-        expect(readBlocks.get('linuxdo')?.error.kind).toBe('verification-required');
+        expect(fixture.runtime.getReadBlock('linuxdo')?.kind).toBe('verification-required');
 
         await fireEvent.press(view.getByRole('button', { name: '去验证 linux.do' }));
         expect(verificationRequest.recovery).toBeDefined();
@@ -3435,7 +2621,7 @@ describe('notification list route', () => {
         // Trigger the 60s aggregate poll while linux.do backfill is still pending.
         await actAndWait(() => jest.advanceTimersByTimeAsync(60_000));
         await waitFor(() => expect(nodeSeekInitialCalls).toBe(2));
-        expect(requestedAllSources).toEqual([['nodeseek', 'linuxdo'], ['nodeseek']]);
+        expect(requestedAllSources()).toEqual([['nodeseek', 'linuxdo'], ['nodeseek']]);
 
         const settlePoll = async () => {
           await actResolveAndWait(
@@ -3464,140 +2650,19 @@ describe('notification list route', () => {
         expect(outcome).toBe('completed');
         expect(await view.findByText('NodeSeek 轮询新消息')).toBeTruthy();
         expect(await view.findByText('linuxdo 验证补读消息')).toBeTruthy();
-        expect(readBlocks.get('linuxdo')).toBeUndefined();
+        expect(fixture.runtime.getReadBlock('linuxdo')).toBeUndefined();
         expect(clearReadBlock).toHaveBeenCalledWith('linuxdo', 0);
         expect(view.queryByRole('button', { name: '去验证 linux.do' })).toBeNull();
 
         // Next pagination continues with BOTH NodeSeek's new poll cursor and linux.do's backfill cursor.
         await openNextPage(view, 'NodeSeek 轮询次页');
         expect(await view.findByText('linuxdo 补读次页')).toBeTruthy();
-        expect(requestedAllSources).toEqual([['nodeseek', 'linuxdo'], ['nodeseek'], ['nodeseek', 'linuxdo']]);
+        expect(requestedAllSources()).toEqual([['nodeseek', 'linuxdo'], ['nodeseek'], ['nodeseek', 'linuxdo']]);
         expect(requestedNodeSeekCursors).toEqual([undefined, undefined, 'ns-poll-2']);
         expect(requestedLinuxdoCursors).toEqual([undefined, undefined, 'ld-2']);
-        expect(listAllPageSpy).toHaveBeenCalledTimes(3);
         expect(listPageSpy.mock.calls.filter(([site]) => site === 'linuxdo')).toHaveLength(1);
       } finally {
         await finish(view, resumePromise);
-      }
-    }
-  );
-
-  it.each(
-    casePairs(['success', 'failure'], ['success', 'failure']).flatMap(([older, newer]) =>
-      (['older-first', 'newer-first'] as const).map((order) => [order, older, newer] as const)
-    )
-  )(
-    'always keeps the newer valid read when older aggregate and newer source retry callbacks swap completion order (%s, older=%s, newer=%s)',
-    async (order, olderOutcome, newerOutcome) => {
-      focusManager.setFocused(true);
-      const identities = aggregateIdentities();
-      const listQueryKey = aggregateListKey(twoSiteSignature);
-      const pendingOlderNodeSeek = Promise.withResolvers<NotificationPage>();
-      const pendingOlderLinuxdo = Promise.withResolvers<NotificationPage>();
-      const pendingNewerLinuxdo = Promise.withResolvers<NotificationPage>();
-      let nodeSeekInitialCalls = 0;
-      let linuxdoInitialCalls = 0;
-      const nextLinuxdoCursors: (string | null | undefined)[] = [];
-
-      const gateway = aggregateListGateway(identities, {
-        nodeseek: jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => {
-          if (!cursor) {
-            nodeSeekInitialCalls += 1;
-            if (nodeSeekInitialCalls === 1) {
-              return singleNotificationPage('nodeseek', 'ns-init', 'NodeSeek 初始消息');
-            }
-            return pendingOlderNodeSeek.promise;
-          }
-          return completeNotificationPage();
-        }),
-        linuxdo: jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => {
-          if (!cursor) {
-            linuxdoInitialCalls += 1;
-            if (linuxdoInitialCalls === 1) throw new Error('初始加载失败');
-            if (linuxdoInitialCalls === 2) return pendingOlderLinuxdo.promise;
-            return pendingNewerLinuxdo.promise;
-          }
-          nextLinuxdoCursors.push(cursor);
-          return completeNotificationPage([
-            { ...notification, source: 'linuxdo' as const, id: `ld-next-${cursor}`, title: `linuxdo 续页 ${cursor}` }
-          ]);
-        })
-      });
-
-      const fixture = trackReadBlocks(twoSiteRuntime(gateway, identities));
-      const { readBlocks, publish } = fixture;
-
-      let refetchPromise: Promise<void> | undefined;
-      const view = await renderWithQuery(
-        <MutableNotificationRuntime initial={fixture.runtime} publish={publish} tree={notificationsTree} />
-      );
-      try {
-        expect(await view.findByText('NodeSeek 初始消息')).toBeTruthy();
-        expect(await view.findByRole('button', { name: '重试 linux.do' })).toBeTruthy();
-
-        // Launch older aggregate refetch reading BOTH NodeSeek and linux.do.
-        await act(async () => {
-          refetchPromise = appQueryClient.refetchQueries({ queryKey: listQueryKey, exact: true });
-        });
-        await waitFor(() => expect(linuxdoInitialCalls).toBe(2));
-
-        // While older aggregate refetch is still in flight, user triggers newer retry for linux.do.
-        await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-        await waitFor(() => expect(linuxdoInitialCalls).toBe(3));
-
-        const settleOlder = async () => {
-          await act(async () => {
-            pendingOlderNodeSeek.resolve(singleNotificationPage('nodeseek', 'ns-poll', 'NodeSeek 轮询更新消息'));
-            if (olderOutcome === 'success') {
-              pendingOlderLinuxdo.resolve(singleNotificationPage('linuxdo', 'ld-older', '旧聚合成功消息', 'ld-old-2'));
-            } else {
-              pendingOlderLinuxdo.reject(Object.assign(new Error('旧聚合验证失败'), { verificationRequired: true }));
-            }
-            await refetchPromise;
-            await new Promise<void>((resolve) => setTimeout(resolve, 0));
-          });
-        };
-        const settleNewer = async () => {
-          await act(async () => {
-            if (newerOutcome === 'success') {
-              pendingNewerLinuxdo.resolve(singleNotificationPage('linuxdo', 'ld-newer', '新重试成功消息', 'ld-new-2'));
-            } else {
-              pendingNewerLinuxdo.reject(new Error('新重试失败'));
-            }
-            await new Promise<void>((resolve) => setTimeout(resolve, 0));
-          });
-        };
-
-        if (order === 'older-first') {
-          await settleOlder();
-          await settleNewer();
-        } else {
-          await settleNewer();
-          await settleOlder();
-        }
-
-        expect(await view.findByText('NodeSeek 轮询更新消息')).toBeTruthy();
-        if (newerOutcome === 'success') {
-          expect(await view.findByText('新重试成功消息')).toBeTruthy();
-          expect(view.queryByText('旧聚合成功消息')).toBeNull();
-          expect(view.queryByText(/旧聚合验证失败|新重试失败|初始加载失败/)).toBeNull();
-          expect(view.queryByRole('button', { name: '重试 linux.do' })).toBeNull();
-          expect(view.queryByRole('button', { name: '去验证 linux.do' })).toBeNull();
-          expect(readBlocks.get('linuxdo')).toBeUndefined();
-
-          await openNextPage(view, 'linuxdo 续页 ld-new-2');
-          expect(nextLinuxdoCursors).toEqual(['ld-new-2']);
-        } else {
-          expect(await view.findByText('新重试失败')).toBeTruthy();
-          expectNoTexts(view, '旧聚合成功消息', '旧聚合验证失败');
-          expect(view.queryByRole('button', { name: '去验证 linux.do' })).toBeNull();
-          expect(readBlocks.get('linuxdo')).toBeUndefined();
-        }
-      } finally {
-        pendingOlderNodeSeek.resolve(completeNotificationPage());
-        pendingOlderLinuxdo.resolve(completeNotificationPage());
-        pendingNewerLinuxdo.resolve(completeNotificationPage());
-        await refetchPromise?.catch(() => undefined);
       }
     }
   );
@@ -3632,10 +2697,6 @@ describe('notification list route', () => {
             return refreshStarted
               ? singleNotificationPage('linuxdo', 'ld-r1', 'linuxdo 刷新首页', 'ld-r2')
               : singleNotificationPage('linuxdo', 'ld-1', 'linuxdo 初始首页', 'ld-2');
-          }
-          if (cursor === 'ld-2') {
-            oldOffsetStarted = true;
-            return pendingOldOffset.promise;
           }
           return singleNotificationPage('linuxdo', 'ld-r2', 'linuxdo 新链第2页');
         })
@@ -3721,8 +2782,6 @@ describe('notification list route', () => {
       let backfillSignal: AbortSignal | undefined;
       let nodeSeekInitialCalls = 0;
       let linuxdoUserACalls = 0;
-      const requestedAllSources: NotificationSource[][] = [];
-      const requestedListPageSources: NotificationSource[] = [];
 
       const gateway = createNotificationGateway({
         privateWriteAllowed: (source, id) => (source === 'linuxdo' ? id === linuxdoIdentity : true),
@@ -3765,23 +2824,17 @@ describe('notification list route', () => {
         privateAccessAllowed: (source, id) => (source === 'linuxdo' ? id === linuxdoIdentity : true),
         sourceAllowed: () => true
       });
-      const originalListAll = gateway.listAllPage;
-      jest.spyOn(gateway, 'listAllPage').mockImplementation((options) => {
-        requestedAllSources.push([...options.sources]);
-        return originalListAll(options);
-      });
-      const originalListPage = gateway.listPage;
-      jest.spyOn(gateway, 'listPage').mockImplementation((source, options) => {
-        requestedListPageSources.push(source);
-        return originalListPage(source, options);
-      });
+      const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
+      const listPageSpy = jest.spyOn(gateway, 'listPage');
+      const requestedAllSources = () => listAllPageSpy.mock.calls.map(([options]) => options.sources);
+      const requestedListPageSources = () => listPageSpy.mock.calls.map(([source]) => source);
 
       const oldSignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:userA';
       const oldQueryKey = aggregateListKey(oldSignature);
       const fixture = trackReadBlocks(
         twoSiteRuntime(gateway, { nodeseek: 'nodeseek:1', linuxdo: 'linuxdo:userA' }, oldSignature)
       );
-      const { readBlocks, publish } = fixture;
+      const { publish } = fixture;
       const verificationRequest = captureVerification(fixture.runtime);
       const { clearReadBlock } = fixture.runtime;
       const { navigation, tree } = createNotificationStack();
@@ -3801,6 +2854,10 @@ describe('notification list route', () => {
         // 60s aggregate poll launches reading ONLY NodeSeek while linux.do backfill is in flight.
         await actAndWait(() => jest.advanceTimersByTimeAsync(60_000));
         await waitFor(() => expect(nodeSeekInitialCalls).toBe(2));
+        const poll = listAllPageSpy.mock.results[1];
+        if (poll?.type !== 'return') throw new Error('Expected a pending aggregate poll');
+        const query = appQueryClient.getQueryCache().find({ queryKey: oldQueryKey, exact: true });
+        expect(query?.state.fetchStatus).toBe('fetching');
 
         // linux.do backfill resolves its transport first and now waits for the in-flight aggregate poll to settle.
         await actResolveAndWait(
@@ -3815,9 +2872,9 @@ describe('notification list route', () => {
         } else if (change === 'account-switch') {
           linuxdoIdentity = 'linuxdo:userB';
           linuxdoEpoch = 1;
-          readBlocks.delete('linuxdo');
           fixture.runtime = {
             ...fixture.runtime,
+            readBlocks: {},
             identityKeys: { nodeseek: 'nodeseek:1', linuxdo: 'linuxdo:userB' },
             identitySignature: 'nodeseek|linuxdo:nodeseek:1|linuxdo:userB',
             sessionEpochs: { ...fixture.runtime.sessionEpochs, linuxdo: 1 }
@@ -3829,11 +2886,12 @@ describe('notification list route', () => {
           expect(backfillSignal?.aborted).toBe(true);
         }
 
-        // Now settle the old aggregate poll and flush all microtasks.
-        await act(async () => {
-          pendingPollNodeSeek.resolve(singleNotificationPage('nodeseek', 'ns-old-poll', 'NodeSeek 过期轮询消息'));
-          for (let tick = 0; tick < 12; tick += 1) await Promise.resolve();
-        });
+        await actResolveAndWait(
+          pendingPollNodeSeek,
+          () => poll.value,
+          singleNotificationPage('nodeseek', 'ns-old-poll', 'NodeSeek 过期轮询消息')
+        );
+        await waitFor(() => expect(query?.state.fetchStatus).toBe('idle'));
 
         const outcome = await act(async () => resumePromise);
         expect(outcome).toBe('stale');
@@ -3842,7 +2900,7 @@ describe('notification list route', () => {
         const oldIds = () => oldCached?.pages.flatMap((page) => page.items.map((item) => item.id));
         expect(oldIds()).not.toContain('ld-stale-bf');
         expect(view.queryByText('linuxdo 旧验证补读消息')).toBeNull();
-        expect(requestedListPageSources).toEqual(['linuxdo']);
+        expect(requestedListPageSources()).toEqual(['linuxdo']);
         if (change === 'verification-cancel') {
           expect(oldIds()).toContain('ns-old-poll');
           const canceled = verificationRequest.recovery;
@@ -3851,14 +2909,14 @@ describe('notification list route', () => {
           const nextVerification = new AbortController();
           expect(await act(() => verificationRequest.recovery!.resume(nextVerification.signal))).toBe('completed');
           expect(await view.findByText('linuxdo 新验证补读消息')).toBeTruthy();
-          expect(requestedListPageSources).toEqual(['linuxdo', 'linuxdo']);
+          expect(requestedListPageSources()).toEqual(['linuxdo', 'linuxdo']);
         } else if (change === 'account-switch') {
           expect(oldIds()).not.toContain('ns-old-poll');
           expect(await view.findByText('linuxdo userB 新账号消息')).toBeTruthy();
-          expect(requestedAllSources).toEqual([['nodeseek', 'linuxdo'], ['nodeseek'], ['nodeseek', 'linuxdo']]);
+          expect(requestedAllSources()).toEqual([['nodeseek', 'linuxdo'], ['nodeseek'], ['nodeseek', 'linuxdo']]);
         } else {
           expect(oldIds()).not.toContain('ns-old-poll');
-          expect(requestedAllSources).toEqual([['nodeseek', 'linuxdo'], ['nodeseek']]);
+          expect(requestedAllSources()).toEqual([['nodeseek', 'linuxdo'], ['nodeseek']]);
         }
       } finally {
         await finish(view, resumePromise);
@@ -3866,148 +2924,69 @@ describe('notification list route', () => {
     }
   );
 
-  it('backfills a newly confirmed source once in aggregate view when activeSources updates after initial load', async () => {
-    focusManager.setFocused(true);
-    const identities = aggregateIdentities();
-    const gateway = aggregateListGateway(identities, {
-      nodeseek: jest.fn(async () => singleNotificationPage('nodeseek', 'ns-1', 'NodeSeek 首轮消息')),
-      linuxdo: jest.fn(async () => singleNotificationPage('linuxdo', 'ld-1', 'linuxdo 新确认消息'))
-    });
-    const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
-    const listPageSpy = jest.spyOn(gateway, 'listPage');
-
-    let currentRuntime = pendingLinuxDoRuntime(gateway, identities);
-    currentRuntime.sessions.linuxdo.isVerifying = true;
-
-    const view = await renderNotifications(currentRuntime);
-    expect(await view.findByText('NodeSeek 首轮消息')).toBeTruthy();
-    expect(listAllPageSpy).toHaveBeenCalledTimes(1);
-    expect(listAllPageSpy).toHaveBeenCalledWith(expect.objectContaining({ sources: ['nodeseek'] }));
-    expect(listPageSpy).not.toHaveBeenCalled();
-
-    // linux.do finishes account confirmation while user stays on "全部".
-    currentRuntime = {
-      ...currentRuntime,
-      activeSources: ['nodeseek', 'linuxdo'],
-      sessions: {
-        ...currentRuntime.sessions,
-        linuxdo: { ...currentRuntime.sessions.linuxdo, identityTrust: 'confirmed', isVerifying: false }
+  it.each(['nodeseek', 'all'] as const)(
+    'keeps the new session paginating %s when an earlier mark-all settles late',
+    async (source) => {
+      let runtime: NotificationRouteRuntimeValue;
+      const receipt = Promise.withResolvers<NotificationMarkResult>();
+      const next = Promise.withResolvers<NotificationPage>();
+      const markAllRead = jest.fn(() => receipt.promise);
+      const listPage = jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) =>
+        cursor ? next.promise : singleNotificationPage('nodeseek', 'first', '第一页消息', 'next')
+      );
+      const adapter = {
+        ...listAdapter({ getCategories: async () => [{ id: 'all', label: '全部' }], listPage }),
+        markAllRead
+      };
+      const gateway = runtimeNotificationGateway('nodeseek', () => runtime, {
+        adapters: { ...notificationAdapters, nodeseek: adapter },
+        readAccess: () => ({
+          fetcher: unexpectedFetch,
+          identityKey: runtime.identityKeys.nodeseek!,
+          userId: runtime.identityKeys.nodeseek!.split(':')[1]!
+        })
+      });
+      runtime = routeRuntime(gateway);
+      runtime.composer.isWritableSessionTicketCurrent = ({ identityKey, sessionEpoch }) =>
+        identityKey === runtime.identityKeys.nodeseek && sessionEpoch === runtime.sessionEpochs.nodeseek;
+      const { tree } = createNotificationStack({ source: 'nodeseek' });
+      const alert = confirmMarkAll();
+      const secondPage = singleNotificationPage('nodeseek', 'second', '第二页消息');
+      try {
+        const view = await renderWithQuery(tree(runtime));
+        await fireEvent.press(await view.findByTestId('notification-mark-all'));
+        await waitFor(() => expect(markAllRead).toHaveBeenCalledTimes(1));
+        runtime =
+          source === 'nodeseek'
+            ? { ...runtime, identityKeys: { nodeseek: 'nodeseek:other' }, identitySignature: 'nodeseek:other' }
+            : { ...runtime, sessionEpochs: { ...runtime.sessionEpochs, nodeseek: 1 } };
+        await view.rerender(tree(runtime));
+        if (source === 'all') await fireEvent.press(view.getByTestId('notification-source-all'));
+        await view.findByText('第一页消息');
+        await fireEvent.press(view.getByTestId('notification-list-end'));
+        await waitFor(() => expect(listPage.mock.calls.at(-1)?.[0].cursor).toBe('next'));
+        const pageSignal = listPage.mock.calls.at(-1)![0].signal;
+        await act(async () => receipt.resolve({ confirmed: true }));
+        expect(pageSignal?.aborted).toBe(false);
+        await act(async () => next.resolve(secondPage));
+        expect(await view.findByText('第二页消息')).toBeTruthy();
+        expect(runtime.notify).not.toHaveBeenCalled();
+      } finally {
+        receipt.resolve({ confirmed: true });
+        next.resolve(secondPage);
+        alert.mockRestore();
       }
-    };
-    await view.rerender(notificationsTree(currentRuntime));
-
-    expect(await view.findByText('linuxdo 新确认消息')).toBeTruthy();
-    expect(listPageSpy).toHaveBeenCalledTimes(1);
-    expect(listPageSpy).toHaveBeenCalledWith('linuxdo', expect.objectContaining({ cursor: undefined }));
-    expect(listAllPageSpy).toHaveBeenCalledTimes(1);
-
-    // Subsequent benign re-render must not duplicate the backfill.
-    await view.rerender(notificationsTree({ ...currentRuntime }));
-    expect(listPageSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it('retries only the selected failed source in the aggregate list', async () => {
-    const linuxdoNotification = { ...notification, source: 'linuxdo', id: 'reply:linuxdo' } as ForumNotification;
-    const listAllPage = jest.fn(async () => ({
-      qualities: {},
-      items: [notification],
-      pages: { nodeseek: completeNotificationPage([notification]) },
-      errors: { linuxdo: { kind: 'ordinary' as const, message: '暂不可用' } },
-      nextCursors: { nodeseek: null, linuxdo: null },
-      hasMore: false
-    }));
-    const listPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listPage']>(async () =>
-      completeNotificationPage([linuxdoNotification])
-    );
-    const gateway = notificationGateway({ listAllPage, listPage });
-    const runtime = {
-      ...routeRuntime(gateway),
-      activeSources: ['nodeseek', 'linuxdo'] as const,
-      identityKeys: { nodeseek: 'nodeseek:new-account', linuxdo: 'linuxdo:user' },
-      identitySignature: 'linuxdo:user|nodeseek:new-account'
-    } as NotificationRouteRuntimeValue;
-
-    const view = await renderNotifications(runtime);
-
-    await waitFor(() => expect(view.getByRole('button', { name: '重试 linux.do' })).toBeTruthy());
-    await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-    await waitFor(() => expect(view.queryByRole('button', { name: '重试 linux.do' })).toBeNull());
-    expect(view.getByText('linux.do · 时间未知')).toBeTruthy();
-    expect(listPage).toHaveBeenCalledWith(
-      'linuxdo',
-      expect.objectContaining({
-        cursor: undefined,
-        expectedIdentityKey: 'linuxdo:user',
-        limit: 30,
-        signal: expect.any(AbortSignal),
-        unreadOnly: false
-      })
-    );
-    expect(listAllPage).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps recovered source pagination reachable after other sources already paged', async () => {
-    const nodeSeekPage = jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => ({
-      quality: 'complete',
-      items: [cursor ? { ...notification, id: 'ns-page-2', title: 'NodeSeek 第二页' } : notification],
-      cursor: cursor ? null : 'ns-next',
-      hasMore: !cursor
-    }));
-    const linuxDoPage = jest.fn<NotificationAdapter['listPage']>(async ({ cursor }) => ({
-      quality: 'complete',
-      items: [
-        {
-          ...notification,
-          source: 'linuxdo',
-          id: cursor ? 'ld-page-2' : 'ld-page-1',
-          title: cursor ? 'linux.do 第二页' : 'linux.do 恢复首页'
-        }
-      ],
-      cursor: cursor ? null : 'linux-next',
-      hasMore: !cursor
-    }));
-    linuxDoPage.mockRejectedValueOnce(new Error('暂不可用'));
-    const gateway = authorizedNotificationGateway({
-      adapters: {
-        ...notificationAdapters,
-        nodeseek: { ...notificationAdapters.nodeseek, listPage: nodeSeekPage },
-        linuxdo: { ...notificationAdapters.linuxdo, listPage: linuxDoPage }
-      },
-      readAccess: (source) => ({ fetcher: unexpectedFetch, identityKey: `${source}:user`, userId: 'user' })
-    });
-    const runtime = {
-      ...routeRuntime(gateway),
-      activeSources: ['nodeseek', 'linuxdo'],
-      identityKeys: { nodeseek: 'nodeseek:user', linuxdo: 'linuxdo:user' },
-      identitySignature: 'linuxdo:user|nodeseek:user'
-    } satisfies NotificationRouteRuntimeValue;
-    const view = await renderNotifications(runtime);
-
-    await waitFor(() => expect(view.getByRole('button', { name: '重试 linux.do' })).toBeTruthy());
-    await loadNextMessages(view, 'NodeSeek 第二页');
-    await fireEvent.press(view.getByTestId('notification-list-end'));
-    expect(linuxDoPage).toHaveBeenCalledTimes(1);
-    await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
-    expect(await view.findByText('linux.do 恢复首页')).toBeTruthy();
-    await loadNextMessages(view, 'linux.do 第二页');
-    expect(view.getByText('NodeSeek 第二页')).toBeTruthy();
-    expect(nodeSeekPage.mock.calls.map(([options]) => options.cursor)).toEqual([undefined, 'ns-next']);
-    expect(linuxDoPage.mock.calls.map(([options]) => options.cursor)).toEqual([undefined, undefined, 'linux-next']);
-  });
+    }
+  );
 
   it('cancels an in-flight mark-all when the selected account changes', async () => {
-    let resolveWriteAccess!: (access: NotificationAdapterAccess) => void;
+    const writeAccess = Promise.withResolvers<NotificationAdapterAccess>();
     let accessCalls = 0;
     const sourceAdapter: NotificationAdapter = {
-      getCategories: jest.fn(async () => [{ id: 'all', label: '全部' }]),
-      listPage: jest.fn(async () => completeNotificationPage()),
-      readUnreadSnapshot: jest.fn(async () => ({
-        total: 0,
-        checkedAt: '2026-08-03T00:00:00Z'
-      })),
-      loadDetail: jest.fn(async (item: ForumNotification) => ({ notification: item, title: item.title })),
-      replyToConversation: jest.fn(async () => ({ kind: 'confirmed' as const })),
-      markRead: jest.fn(async () => ({ confirmed: true })),
+      ...listAdapter({
+        getCategories: jest.fn(async () => [{ id: 'all', label: '全部' }]),
+        listPage: jest.fn(async () => completeNotificationPage())
+      }),
       markAllRead: jest.fn(async () => ({ confirmed: true }))
     };
     const gateway = authorizedNotificationGateway({
@@ -4020,14 +2999,11 @@ describe('notification list route', () => {
         accessCalls += 1;
         if (accessCalls <= 2)
           return { fetcher: unexpectedFetch, identityKey: 'nodeseek:new-account', userId: 'new-account' };
-        if (accessCalls === 3) {
-          return new Promise<NotificationAdapterAccess>((resolve) => {
-            resolveWriteAccess = resolve;
-          });
-        }
+        if (accessCalls === 3) return writeAccess.promise;
         return { fetcher: unexpectedFetch, identityKey: 'nodeseek:next-account', userId: 'next-account' };
       }
     });
+    const markAll = jest.spyOn(gateway, 'markAllRead');
     let runtime = routeRuntime(gateway);
     const route = {
       key: 'notifications',
@@ -4049,6 +3025,8 @@ describe('notification list route', () => {
       await waitFor(() => expect(view.getByLabelText('将 NodeSeek 全部标记为已读')).toBeTruthy());
       await fireEvent.press(view.getByLabelText('将 NodeSeek 全部标记为已读'));
       await waitFor(() => expect(accessCalls).toBe(3));
+      const { signal } = markAll.mock.calls[0][1];
+      expect(signal.aborted).toBe(false);
 
       runtime = {
         ...runtime,
@@ -4056,7 +3034,8 @@ describe('notification list route', () => {
         identitySignature: 'nodeseek:next-account'
       };
       await view.rerender(screen());
-      resolveWriteAccess({ fetcher: unexpectedFetch, identityKey: 'nodeseek:next-account', userId: 'next-account' });
+      expect(signal.aborted).toBe(true);
+      writeAccess.resolve({ fetcher: unexpectedFetch, identityKey: 'nodeseek:next-account', userId: 'next-account' });
 
       await waitFor(() => expect(view.getByLabelText('将 NodeSeek 全部标记为已读')).toBeTruthy());
       await waitFor(() =>

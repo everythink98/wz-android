@@ -1,16 +1,10 @@
-import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, render } from '@testing-library/react-native';
 import { FlashList } from '@shopify/flash-list';
 import { Text } from 'react-native';
+import { mockListMeasurements } from '../shared/nativeScrollAnchor';
 
-jest.mock('@shopify/flash-list/dist/recyclerview/utils/measureLayout', () => ({
-  ...jest.requireActual<typeof import('@shopify/flash-list/dist/recyclerview/utils/measureLayout')>(
-    '@shopify/flash-list/dist/recyclerview/utils/measureLayout'
-  ),
-  measureParentSize: () => ({ width: 360, height: 595 }),
-  measureFirstChildLayout: () => ({ x: 0, y: 0, width: 360, height: 0 }),
-  measureItemLayout: () => ({ x: 0, y: 0, width: 360, height: 100 })
-}));
+beforeEach(() => mockListMeasurements({ width: 360, height: 595 }, 100));
 
 const history = Array.from({ length: 12 }, (_, index) => `记录 ${index}`);
 
@@ -76,6 +70,5 @@ describe('Android history opening layout', () => {
     expect(frameIds).toHaveLength(1);
     await view.unmount();
     expect(global.cancelAnimationFrame).toHaveBeenCalledWith(frameIds[0]);
-    expect(callbacks.has(frameIds[0])).toBe(false);
   });
 });

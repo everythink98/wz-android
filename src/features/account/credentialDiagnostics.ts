@@ -51,10 +51,10 @@ export async function loadCredentialSummariesWithTrace(
   }
   const current = results.filter(({ site }) => options.isSiteCurrent?.(site) !== false);
   const failures = current.filter((result) => !result.ok);
+  const summaries = Object.fromEntries(
+    current.flatMap((result) => (result.ok ? [[result.site, result.summary] as const] : []))
+  );
   if (failures.length || current.length !== results.length) {
-    const summaries = Object.fromEntries(
-      current.flatMap((result) => (result.ok ? [[result.site, result.summary] as const] : []))
-    ) as Partial<CredentialSummaries>;
     if (!failures.length) {
       finishDiagnosticTrace(trace, 'stale', { source: 'all', reason: 'stale', generation });
       return { ok: false, stale: true, summaries };
@@ -66,18 +66,12 @@ export async function loadCredentialSummariesWithTrace(
     });
     return { ok: false, error: failures[0].error, summaries };
   }
-  const summaries = Object.fromEntries(
-    results.map((result) => {
-      const summary = result.ok ? result.summary : null;
-      return [summary!.site, summary!];
-    })
-  ) as CredentialSummaries;
   finishDiagnosticTrace(trace, 'success', {
     source: 'all',
     count: results.length,
     validCount: results.filter((result) => result.ok && result.summary.hasCredential).length
   });
-  return { ok: true, summaries };
+  return { ok: true, summaries: summaries as CredentialSummaries };
 }
 
 export function finishCredentialFillTraceForWebViewFailure(

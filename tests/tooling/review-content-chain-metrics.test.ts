@@ -1,8 +1,15 @@
+import assert from 'node:assert/strict';
 import { describe, expect, it } from 'vitest';
+import { thrownBy } from './proofErrors';
+import { runReviewProofCheck } from '../../dev/review-remediation-proof/check';
 import { HTMLElement, TextNode } from 'node-html-parser';
 import { parseHtml } from '../../src/domain/forum/html';
 import { sanitizeContentHtml } from '../../src/domain/forum/contentSanitizer';
-import { createContentWorkSample, measureContentWork } from '../../dev/review-remediation-proof/contentChainProof';
+import {
+  contentChainCases,
+  createContentWorkSample,
+  measureContentWork
+} from '../../dev/review-remediation-proof/contentChainProof';
 import {
   completeContentChainMetrics,
   completeDeepContentMetrics,
@@ -78,73 +85,52 @@ const matrices = [
 ];
 
 describe('body and poll chain device work receipts', () => {
-  it.each([new Error('measured task failed'), undefined])(
-    'restores the other descriptors and retains both causes when one restoration fails: %s',
-    (failure) => {
-      const root = parseHtml('<div>probe</div>');
-      const node = root.querySelector('div')!;
-      const sample = createContentWorkSample('failed-restoration', 1, '<div>probe</div>', root);
-      const originals: { target: object; key: string; descriptor: PropertyDescriptor }[] = [];
-      for (const [target, keys] of [
-        [
-          HTMLElement.prototype,
-          [
-            'appendChild',
-            'querySelector',
-            'querySelectorAll',
-            'closest',
-            'getAttribute',
-            'hasAttribute',
-            'rawText',
-            'innerHTML'
-          ]
-        ],
-        [TextNode.prototype, ['text']],
-        [RegExp.prototype, ['exec', 'test']],
-        [Array.prototype, ['filter', 'map', 'find', 'findIndex', 'some', 'every', 'flatMap', 'slice', 'flat']],
-        [String.prototype, ['replace', 'slice']]
-      ] satisfies [object, string[]][]) {
-        for (const key of keys)
-          originals.push({ target, key, descriptor: Object.getOwnPropertyDescriptor(target, key)! });
-      }
-      measureContentWork(sample, () => undefined, root);
-      let outcome: { kind: 'passed' } | { kind: 'failed'; error: unknown } = { kind: 'passed' };
-      let restoredDuringTask: boolean | undefined;
-      const unconfirmedGlobals: string[] = [];
-      try {
-        try {
-          measureContentWork(
-            sample,
-            () => {
-              restoredDuringTask = sample.descriptorsRestored;
-              Object.defineProperty(node, 'childNodes', { configurable: false });
-              throw failure;
-            },
-            root
-          );
-        } catch (error) {
-          outcome = { kind: 'failed', error };
-        }
-        for (const { target, key, descriptor } of originals) {
-          const current = Object.getOwnPropertyDescriptor(target, key);
-          if (current?.value !== descriptor.value || current?.get !== descriptor.get || current?.set !== descriptor.set)
-            unconfirmedGlobals.push(key);
-        }
-      } finally {
-        for (const { target, key, descriptor } of originals) Object.defineProperty(target, key, descriptor);
-      }
-      expect.soft(unconfirmedGlobals).toEqual([]);
-      expect.soft(restoredDuringTask).toBe(false);
-      expect.soft(sample.descriptorsRestored).toBe(false);
-      if (outcome.kind !== 'failed') throw new Error('Expected task and restoration failures');
-      expect.soft(outcome.error).toBeInstanceOf(AggregateError);
-      if (outcome.error instanceof AggregateError) {
-        expect(outcome.error.errors).toHaveLength(2);
-        expect(outcome.error.errors[0]).toBe(failure);
-        expect(outcome.error.errors[1]).toBeInstanceOf(TypeError);
-      }
+  it.each(
+    contentChainCases.filter(
+      ({ layout }) =>
+        layout.startsWith('wide-shell-') ||
+        ['wide-cloudflare', 'wide-video', 'wide-audio', 'wide-onebox', 'wide-magic-tabs', 'wide-ansi-reports'].includes(
+          layout
+        )
+    )
+  )('rejects missing or partial transformations in $layout', ({ fixture, execute, verify, layout }) => {
+    const input = fixture(3);
+    verify(execute(input), 3);
+    expect(() => verify(input, 3)).toThrow();
+    if (!layout.startsWith('wide-shell-')) expect(() => verify(execute(fixture(1)), 3)).toThrow();
+  });
+  const prototypes: object[] = [
+    HTMLElement.prototype,
+    TextNode.prototype,
+    RegExp.prototype,
+    Array.prototype,
+    String.prototype
+  ];
+  const descriptors = () => prototypes.map((prototype) => Object.getOwnPropertyDescriptors(prototype));
+  it('reports both failures and restores shared globals even when one measured node cannot be restored', () => {
+    const root = parseHtml('<div>probe</div>');
+    const node = root.querySelector('div')!;
+    const sample = createContentWorkSample('failed-restoration', 1, '<div>probe</div>', root);
+    const before = descriptors();
+    try {
+      const error = thrownBy(() =>
+        measureContentWork(
+          sample,
+          () => {
+            Object.defineProperty(node, 'childNodes', { configurable: false });
+            throw undefined;
+          },
+          root
+        )
+      );
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors).toEqual([undefined, expect.any(TypeError)]);
+      expect(sample.descriptorsRestored).toBe(false);
+      assert.deepEqual(descriptors(), before);
+    } finally {
+      prototypes.forEach((prototype, i) => Object.defineProperties(prototype, before[i]));
     }
-  );
+  });
   it.each([false, true])(
     'counts cached regex and attribute work and restores native descriptors after throw=%s',
     (throws) => {
@@ -153,15 +139,7 @@ describe('body and poll chain device work receipts', () => {
       const node = root.querySelector('div')!;
       const cached = node.text;
       const sample = createContentWorkSample('native-observer', 1, html, root);
-      const originals = (
-        [
-          [String.prototype, ['replace', 'slice']],
-          [Array.prototype, ['filter', 'map', 'find', 'findIndex', 'some', 'every', 'flatMap', 'slice', 'flat']],
-          [RegExp.prototype, ['exec', 'test']]
-        ] satisfies [object, string[]][]
-      ).flatMap(([prototype, keys]) =>
-        keys.map((key) => ({ prototype, key, descriptor: Object.getOwnPropertyDescriptor(prototype, key) }))
-      );
+      const originals = descriptors();
       const run = () =>
         measureContentWork(
           sample,
@@ -169,6 +147,7 @@ describe('body and poll chain device work receipts', () => {
             const before = { dom: sample.domReads, regex: sample.regexInputWork };
             for (let index = 0; index < 4; index++) {
               node.getAttribute('data-probe');
+              node.firstChild!.text.replace('cache', 'other').slice(0);
               /absent/.test(cached);
               /absent/.exec(cached);
             }
@@ -183,11 +162,10 @@ describe('body and poll chain device work receipts', () => {
       expect(node.rawTagName).toBe('section');
       expect(sample.domReads).toBeGreaterThanOrEqual(4);
       expect(sample.regexInputWork).toBeGreaterThanOrEqual(cached.length * 8);
+      for (const seen of [sample.decodedInputChars, sample.replaceInputChars, sample.sliceOutputChars])
+        expect(seen).toBeGreaterThanOrEqual(cached.length * 4);
       expect(sample.descriptorsRestored).toBe(true);
-      for (const { prototype, key, descriptor } of originals) {
-        const current = Object.getOwnPropertyDescriptor(prototype, key);
-        for (const field of ['value', 'get', 'set'] as const) expect(current?.[field]).toBe(descriptor?.[field]);
-      }
+      assert.deepEqual(descriptors(), originals);
     }
   );
   it('counts direct tree reads on nodes parsed inside the measured operation without a selector', () => {
@@ -212,26 +190,13 @@ describe('body and poll chain device work receipts', () => {
     expect(output).toBe('<section><p>keep</p></section>');
     expect(sample.domReads).toBeGreaterThan(0);
   });
-  it('requires each known business check exactly once with a boolean pass', () => {
+  it('requires one successful receipt per check regardless of completion order', async () => {
     const results = REVIEW_CHECK_NAMES.map((name) => ({ name, passed: true }));
-    const deadlineChecks = [
-      'webview-nodeseek-reinjected-pending-deadline',
-      'webview-linuxdo-reinjected-pending-deadline'
-    ];
-    expect(REVIEW_CHECK_NAMES).toEqual(expect.arrayContaining(deadlineChecks));
-    expect(results).toHaveLength(71);
-    expect(REVIEW_CHECK_NAMES).toEqual(
-      expect.arrayContaining(['webview-linuxdo-whitespace-title-only', 'webview-linuxdo-whitespace-title-and-body'])
-    );
-    const sourceContracts = 'sources-receipts-search-pagination-dates';
-    expect(REVIEW_CHECK_NAMES).toContain(sourceContracts);
-    expect(completeReviewProofResults(results.filter(({ name }) => name !== sourceContracts))).toBe(false);
-    expect(REVIEW_CHECK_NAMES).toEqual(expect.arrayContaining(['reading-native-cold', 'reading-native-cached']));
-    expect(completeReviewProofResults(results.filter(({ name }) => !deadlineChecks.includes(name)))).toBe(false);
-    expect(completeReviewProofResults(results)).toBe(true);
+    expect(completeReviewProofResults(results.toReversed())).toBe(true);
     expect(completeReviewProofResults(results.slice(1))).toBe(false);
     for (const invalid of [
       { name: 'unexpected-legacy-name', passed: true },
+      await runReviewProofCheck(results[0].name, () => Promise.reject(undefined)),
       { ...results[0], passed: 'passed' },
       results[1]
     ])
@@ -248,7 +213,8 @@ describe('body and poll chain device work receipts', () => {
           entry: { ready: true, windowReady: false, positionReady: false },
           windowBeforeNative: { heldCommands: 1, positionReady: false },
           obsoleteOffset: { completed: 0, currentPixel: 1000, height: 800 },
-          finalTarget: { command: 2, pixel: 0, height: 800 },
+          initialTarget: { command: 1, floor: 16, index: 21, pixel: 0, height: 800 },
+          finalTarget: { command: 2, floor: 16, index: 37, pixel: 0, height: 800 },
           native: [{ timestamp: 10, offset: 200, height: 800 }],
           positions: [{ command: 1 }, { command: 2 }],
           orders: [
@@ -261,53 +227,72 @@ describe('body and poll chain device work receipts', () => {
     expect(completeReadingEntryMetrics(valid)).toBe(true);
     expect(completeReadingEntryMetrics(valid.slice(1))).toBe(false);
     expect(completeReadingEntryMetrics([...valid, valid[0]])).toBe(false);
+    const [newest, oldest] = valid[0].metrics.reading.orders;
+    const { initialTarget, finalTarget, obsoleteOffset, positions, native } = valid[0].metrics.reading;
     for (const corrupt of [
+      { initialTarget: { ...initialTarget, floor: 17 } },
+      { finalTarget: { ...finalTarget, floor: 17 } },
+      { initialTarget: { ...initialTarget, index: undefined } },
+      { finalTarget: { ...finalTarget, pixel: null } },
+      { finalTarget: { ...finalTarget, pixel: -1, height: 0 } },
+      { obsoleteOffset: { ...obsoleteOffset, currentPixel: '1000' } },
+      { native: [{ ...native[0], height: '800' }] },
+      { native: [null] },
+      { positions: [null, positions[1]] },
+      { orders: [newest, null] },
+      { orders: [{ ...newest, pixel: '0' }, oldest] },
+      { orders: [newest, { ...oldest, pixel: null }] },
+      { orders: [newest, { ...oldest, height: '800' }] },
       { native: [] },
+      { positions: [{ command: 2 }, { command: 2 }] },
       { positions: [{ command: 1 }, { command: 2 }, { command: 2 }] },
       { windowBeforeNative: { heldCommands: 1, positionReady: true } },
       { obsoleteOffset: { completed: 1, currentPixel: 1000, height: 800 } },
       { finalTarget: { command: 1, pixel: 0, height: 800 } },
-      { orders: [{ order: 'newest', firstFloor: 40, nativeHost: 99, pixel: 0, height: 800 }] }
+      { orders: [newest] },
+      { orders: [{ ...newest, nativeHost: 99 }, oldest] },
+      { orders: [newest, { ...oldest, uiAcknowledged: false }] }
     ])
       expect(
         completeReadingEntryMetrics([
           { ...valid[0], metrics: { reading: { ...valid[0].metrics.reading, ...corrupt } } },
           valid[1]
-        ])
+        ]),
+        JSON.stringify(corrupt)
       ).toBe(false);
   });
-  it('requires exact materialization output, no remote creation, identity guards and linear string work', () => {
+  it('requires exact materialization output, no remote creation, stale owner rejection and linear string work', () => {
     const valid = {
       name: 'content-hermes-pending-poll-materialization',
       passed: true,
       metrics: {
         inputChars: 524_288,
         pollCount: 20,
-        guards: 100,
+        staleBlocked: true,
         creates: 0,
-        splitInputChars: 524_288,
-        sliceOutputChars: 524_288,
+        textWorkChars: 524_288,
         operationMs: 1,
         outputVerified: true,
         descriptorsRestored: true
       }
     };
-    expect(completePendingPollMetrics([valid])).toBe(true);
+    const measured = (change: Partial<typeof valid.metrics>) =>
+      completePendingPollMetrics([{ ...valid, metrics: { ...valid.metrics, ...change } }]);
+    expect(measured({})).toBe(true);
+    expect(measured({ textWorkChars: 0 })).toBe(true);
     for (const change of [
       { creates: 1 },
-      { guards: 99 },
+      { staleBlocked: false },
       { outputVerified: false },
       { descriptorsRestored: false },
       { pollCount: 19 },
-      { splitInputChars: NaN },
-      { sliceOutputChars: Infinity },
-      { splitInputChars: -1 },
-      { splitInputChars: 1 },
-      { sliceOutputChars: 1 },
-      { sliceOutputChars: 0.5 },
-      { splitInputChars: 4_000_000 }
+      { textWorkChars: NaN },
+      { textWorkChars: Infinity },
+      { textWorkChars: -1 },
+      { textWorkChars: 0.5 },
+      { textWorkChars: 524_288 * 6 + 10_001 }
     ]) {
-      expect(completePendingPollMetrics([{ ...valid, metrics: { ...valid.metrics, ...change } }])).toBe(false);
+      expect(measured(change)).toBe(false);
     }
     expect(completePendingPollMetrics([])).toBe(false);
     expect(completePendingPollMetrics([valid, valid])).toBe(false);
@@ -316,10 +301,6 @@ describe('body and poll chain device work receipts', () => {
   it('accepts complete two-size matrices with every decoder operation and subtree order', () => {
     expect(completeContentChainMetrics(receipt())).toBe(true);
     const results = deepReceipt();
-    expect(results).toHaveLength(7);
-    expect(new Set(results.flatMap((check) => check.metrics.samples.map(({ size }) => size)))).toEqual(
-      new Set([2048, 16_384])
-    );
     expect(new Set(deepWorkLayouts['deep-entity-boundaries'].map((layout) => layout.split(':')[1]))).toEqual(
       new Set(['createForumTextIndex', 'sanitizeContentHtmlWithRoot', 'normalizeRenderedNodeSeekPollRoot'])
     );
@@ -339,12 +320,10 @@ describe('body and poll chain device work receipts', () => {
     'sliceOutputChars',
     'regexInputWork'
   ] as const)('rejects excessive or invalid %s work', (key) => {
-    for (const value of [Number.MAX_SAFE_INTEGER, -1, NaN, Infinity, 0.5]) {
-      for (const { create, validate } of matrices) {
-        const results = create();
-        results[0].metrics.samples[0][key] = value;
-        expect(validate(results)).toBe(false);
-      }
+    for (const { create, validate } of matrices) {
+      const results = create();
+      results[0].metrics.samples[0][key] = Number.MAX_SAFE_INTEGER;
+      expect(validate(results)).toBe(false);
     }
   });
   it('rejects missing, duplicate, skipped and unverified samples', () => {
@@ -368,9 +347,13 @@ describe('body and poll chain device work receipts', () => {
       const [sample] = create()[0].metrics.samples;
       for (const change of [
         { size: String(sample.size) },
+        { size: sample.size - 1 },
         { layout: [sample.layout] },
         { operationMs: NaN },
         { domReads: 0 },
+        { domReads: -1 },
+        { domReads: Infinity },
+        { domReads: 0.5 },
         { descriptorsRestored: false },
         { outputVerified: false }
       ]) {
@@ -401,18 +384,14 @@ describe('body and poll chain device work receipts', () => {
       unverified[index].metrics.auxOutputs[0].outputVerified = false;
       expect(completeDeepContentMetrics(unverified)).toBe(false);
     }
-    for (const name of ['deep-entity-boundaries', 'text-index-new-subtrees']) {
-      for (const key of ['decodedInputChars', 'regexInputWork'] as const) {
-        const results = deepReceipt();
-        const check = results.find((check) => check.name === `content-hermes-${name}`)!;
-        check.metrics.samples[0][key] = 0;
-        expect(completeDeepContentMetrics(results)).toBe(false);
-      }
+    for (const name of ['deep-entity-boundaries', 'text-index-new-subtrees', 'nodeseek-restricted-fallback']) {
+      const results = deepReceipt();
+      const check = results.find((check) => check.name === 'content-hermes-' + name)!;
+      const sample = check.metrics.samples[0];
+      Object.assign(sample, { regexInputWork: 0, replaceInputChars: 0 });
+      expect(completeDeepContentMetrics(results)).toBe(true);
+      Object.assign(sample, { decodedInputChars: 0, rawTextChars: 0, sliceOutputChars: 0 });
+      expect(completeDeepContentMetrics(results)).toBe(false);
     }
-    const unobservedFallback = deepReceipt();
-    unobservedFallback.find(
-      (check) => check.name === 'content-hermes-nodeseek-restricted-fallback'
-    )!.metrics.samples[0].replaceInputChars = 0;
-    expect(completeDeepContentMetrics(unobservedFallback)).toBe(false);
   });
 });

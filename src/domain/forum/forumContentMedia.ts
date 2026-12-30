@@ -84,27 +84,6 @@ export type ForumImagePreviewDescriptor = {
   readonly width?: string;
 };
 
-type ParsedForumImageNode = {
-  tagName: string;
-  rawTagName?: string | null;
-  rawAttrs?: string;
-  attributes: Record<string, string | undefined>;
-  rawAttributes?: Record<string, string | null>;
-  classNames?: string;
-  innerHTML?: string;
-  getAttribute?: (name: string) => string | undefined;
-  set_content?: (content: string) => void;
-  setAttribute?: (name: string, value: string) => void;
-  removeAttribute?: (name: string) => void;
-  replaceWith?: (content: string) => void;
-  querySelectorAll?: (selector: string) => ParsedForumImageNode[];
-  childNodes?: unknown[];
-  parentNode?: unknown;
-  parent?: unknown;
-};
-
-type ForumContentMediaRoot = ReturnType<typeof parseHtml>;
-
 export const STICKER_JOIN_ATTR = 'data-forum-sticker-join';
 export const STICKER_SPACE_ATTR = 'data-forum-sticker-space';
 const STICKER_ROW_ATTR = 'data-forum-sticker-row';
@@ -129,7 +108,7 @@ type ForumImageUrlAnalysis = {
 };
 
 export type ForumImageUrlResolver = (value: string) => ForumImageUrlAnalysis;
-type ForumImageNodeAttributeResolver = (node: ParsedForumImageNode) => Record<string, string | undefined>;
+type ForumImageNodeAttributeResolver = (node: HTMLElement) => Record<string, string | undefined>;
 
 const EMPTY_FORUM_IMAGE_URL_ANALYSIS: ForumImageUrlAnalysis = {
   allowed: false,
@@ -139,6 +118,15 @@ const EMPTY_FORUM_IMAGE_URL_ANALYSIS: ForumImageUrlAnalysis = {
   pathname: '',
   placeholder: false
 };
+
+export function isForumImagePlaceholder(normalized: string, pathname?: string) {
+  if (/^data:image\/(?:gif;base64,R0lGODlhAQABA|png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB)/i.test(normalized))
+    return true;
+  if (!/(?:blank|spacer|transparent)/i.test(normalized)) return false;
+  const path = pathname ?? normalized.split(/[?#]/, 1)[0];
+  const basename = path.slice(path.lastIndexOf('/') + 1);
+  return /^(?:blank|spacer|transparent)(?:[-_.@].*)?\.(?:gif|png|webp)$/i.test(basename);
+}
 
 function analyzeNormalizedForumImageUrl(normalized: string): ForumImageUrlAnalysis {
   if (!normalized) return EMPTY_FORUM_IMAGE_URL_ANALYSIS;
@@ -151,17 +139,13 @@ function analyzeNormalizedForumImageUrl(normalized: string): ForumImageUrlAnalys
   const protocol = parsed?.protocol.toLowerCase() || '';
   const hostname = parsed?.hostname.toLowerCase() || '';
   const pathname = parsed?.pathname || normalized.split(/[?#]/, 1)[0];
-  const basename = pathname.slice(pathname.lastIndexOf('/') + 1);
   return {
     allowed: isAllowedDataImageUrl(normalized) || protocol === 'http:' || protocol === 'https:',
     hostname,
     inline: hostname.includes('twemoji') || INLINE_FORUM_IMAGE_PATH.test(pathname),
     normalized,
     pathname,
-    placeholder:
-      /^data:image\/gif;base64,R0lGODlhAQABA/i.test(normalized) ||
-      /^data:image\/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB/i.test(normalized) ||
-      /^(?:blank|spacer|transparent)(?:[-_.@].*)?\.(?:gif|png|webp)$/i.test(basename)
+    placeholder: isForumImagePlaceholder(normalized, pathname)
   };
 }
 
@@ -184,7 +168,7 @@ export function createForumImageUrlResolver(): ForumImageUrlResolver {
 }
 
 function createForumImageNodeAttributeResolver(): ForumImageNodeAttributeResolver {
-  const attributesByNode = new Map<ParsedForumImageNode, Record<string, string | undefined>>();
+  const attributesByNode = new Map<HTMLElement, Record<string, string | undefined>>();
   return (node) => {
     const cached = attributesByNode.get(node);
     if (cached) return cached;
@@ -195,41 +179,39 @@ function createForumImageNodeAttributeResolver(): ForumImageNodeAttributeResolve
 }
 
 type IndexedForumImage = {
-  readonly node: ParsedForumImageNode;
+  readonly node: HTMLElement;
   readonly attributes: Record<string, string | undefined>;
   readonly kind: 'body' | 'inline' | 'emoji' | 'sticker';
   readonly lightboxHref: string;
 };
 
 function collectForumContentMediaIndex(
-  root: ParsedForumImageNode,
+  root: HTMLElement,
   resolveImageUrl: ForumImageUrlResolver,
   resolveNodeAttributes: ForumImageNodeAttributeResolver
 ) {
   const index = {
-    divsByAside: new Map<ParsedForumImageNode, ParsedForumImageNode[]>(),
-    explicitImages: new Set<ParsedForumImageNode>(),
-    flowImagesByContainer: new Map<ParsedForumImageNode, Set<ParsedForumImageNode>>(),
+    divsByAside: new Map<HTMLElement, HTMLElement[]>(),
+    explicitImages: new Set<HTMLElement>(),
+    flowImagesByContainer: new Map<HTMLElement, Set<HTMLElement>>(),
     images: [] as IndexedForumImage[],
-    quoteAsides: [] as ParsedForumImageNode[],
-    stickerParagraphs: new Set<ParsedForumImageNode>()
+    quoteAsides: [] as HTMLElement[],
+    stickerParagraphs: new Set<HTMLElement>()
   };
   const pending: {
-    node: unknown;
+    node: HTMLElement;
     context: {
-      aside: ParsedForumImageNode | null;
+      aside: HTMLElement | null;
       explicit: boolean;
-      flowContainer: ParsedForumImageNode;
+      flowContainer: HTMLElement;
       lightboxHref: string;
-      paragraph: ParsedForumImageNode | null;
+      paragraph: HTMLElement | null;
     };
   }[] = [
     { node: root, context: { aside: null, explicit: false, flowContainer: root, lightboxHref: '', paragraph: null } }
   ];
   while (pending.length) {
-    const { node, context } = pending.pop()!;
-    if (!node || typeof node !== 'object') continue;
-    const element = node as ParsedForumImageNode;
+    const { node: element, context } = pending.pop()!;
     const tagName = nodeTagName(element);
     if (tagName === 'aside') index.quoteAsides.push(element);
     if (tagName === 'div' && context.aside) {
@@ -240,11 +222,11 @@ function collectForumContentMediaIndex(
     if (tagName === 'img') {
       const attributes = resolveNodeAttributes(element);
       if (LEGACY_INLINE_SIZED_IMAGE_ATTRIBUTE in attributes) {
-        element.removeAttribute?.(LEGACY_INLINE_SIZED_IMAGE_ATTRIBUTE);
+        element.removeAttribute(LEGACY_INLINE_SIZED_IMAGE_ATTRIBUTE);
         delete attributes[LEGACY_INLINE_SIZED_IMAGE_ATTRIBUTE];
       }
       if (FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE in attributes) {
-        element.removeAttribute?.(FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE);
+        element.removeAttribute(FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE);
         delete attributes[FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE];
       }
       const kind = forumImageKind(attributes, resolveImageUrl);
@@ -269,12 +251,11 @@ function collectForumContentMediaIndex(
     if (context.paragraph && (tagName === FORUM_STICKER_TAG || tagName === FORUM_VIDEO_STICKER_TAG)) {
       index.stickerParagraphs.add(context.paragraph);
     }
-    const children = element.childNodes || [];
+    const children = element.childNodes;
     const childCount = children.length;
     // Text is inspected when deciding if a flow image stands alone, not while indexing media.
     if (!childCount || (childCount === 1 && children[0] instanceof TextNode)) continue;
-    const classes = tagName ? element.classNames : '';
-    const className = String(classes === undefined ? resolveNodeAttributes(element).class || '' : classes || '');
+    const className = tagName ? element.classNames : '';
     const lightbox = tagName === 'a' && /(^|\s)lightbox(\s|$)/i.test(className);
     const lightboxWrapper = /(^|\s)lightbox-wrapper(\s|$)/i.test(className);
     const imageCarousel =
@@ -298,19 +279,19 @@ function collectForumContentMediaIndex(
     };
     for (let index = childCount - 1; index >= 0; index--) {
       const child = children[index];
-      if (!(child instanceof TextNode)) pending.push({ node: child, context: nextContext });
+      if (child instanceof HTMLElement) pending.push({ node: child, context: nextContext });
     }
   }
   return index;
 }
 
 function markStandaloneForumFlowImages(
-  container: ParsedForumImageNode,
-  candidates: ReadonlySet<ParsedForumImageNode>,
+  container: HTMLElement,
+  candidates: ReadonlySet<HTMLElement>,
   resolveNodeAttributes: ForumImageNodeAttributeResolver
 ) {
   // A line can still be empty, contain just one image, or already have other visible content.
-  let line: 'empty' | 'mixed' | ParsedForumImageNode = 'empty';
+  let line: 'empty' | 'mixed' | HTMLElement = 'empty';
   const breakLine = () => {
     if (typeof line !== 'string' && candidates.has(line)) {
       const attributes = resolveNodeAttributes(line);
@@ -319,18 +300,20 @@ function markStandaloneForumFlowImages(
     }
     line = 'empty';
   };
-  const pending: unknown[] = [container];
+  const pending: Node[] = [container];
   while (pending.length) {
-    const node = pending.pop();
-    if (!node || typeof node !== 'object') continue;
-    const element = node as ParsedForumImageNode & { rawText?: unknown; text?: unknown };
-    const tagName = nodeTagName(element);
+    const node = pending.pop()!;
+    if (!(node instanceof HTMLElement)) {
+      if (line !== 'mixed' && node instanceof TextNode && /\S/.test(node.text)) line = 'mixed';
+      continue;
+    }
+    const tagName = nodeTagName(node);
     if (tagName === 'br') {
       breakLine();
       continue;
     }
     if (tagName === 'img') {
-      line = line === 'empty' ? element : 'mixed';
+      line = line === 'empty' ? node : 'mixed';
       continue;
     }
     if (tagName.startsWith('forum-') || ['audio', 'canvas', 'iframe', 'svg', 'video'].includes(tagName)) {
@@ -341,21 +324,13 @@ function markStandaloneForumFlowImages(
       breakLine();
       continue;
     }
-    const children = element.childNodes || [];
-    const childCount = children.length;
-    if (!childCount) {
-      if (!tagName && line !== 'mixed') {
-        const text = node instanceof TextNode ? node.text : String(element.rawText ?? element.text ?? '');
-        if (/\S/.test(text)) line = 'mixed';
-      }
-      continue;
-    }
-    for (let index = childCount - 1; index >= 0; index--) pending.push(children[index]);
+    const children = node.childNodes;
+    for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]);
   }
   breakLine();
 }
 
-function normalizeBlockImageFlow(root: ForumContentMediaRoot) {
+function normalizeBlockImageFlow(root: HTMLElement) {
   const changes = createForumElementReplacements();
   const breaks: HTMLElement[] = [];
   type FlowPosition = 'block' | 'text' | 'paragraph' | HTMLElement;
@@ -416,13 +391,10 @@ function normalizeBlockImageFlow(root: ForumContentMediaRoot) {
   changes.applyAll();
 }
 
-export function normalizeForumContentMediaNodes(
-  root: ForumContentMediaRoot,
-  resolveImageUrl = createForumImageUrlResolver()
-) {
+export function normalizeForumContentMediaNodes(root: HTMLElement, resolveImageUrl = createForumImageUrlResolver()) {
   const resolveNodeAttributes = createForumImageNodeAttributeResolver();
   const { images, divsByAside, explicitImages, flowImagesByContainer, quoteAsides, stickerParagraphs } =
-    collectForumContentMediaIndex(root as ParsedForumImageNode, resolveImageUrl, resolveNodeAttributes);
+    collectForumContentMediaIndex(root, resolveImageUrl, resolveNodeAttributes);
   for (const [container, candidates] of flowImagesByContainer) {
     markStandaloneForumFlowImages(container, candidates, resolveNodeAttributes);
   }
@@ -435,10 +407,8 @@ export function normalizeForumContentMediaNodes(
     if (image.kind === 'sticker') stickers.push(image);
     else flowForumImageNode(image.node, image.attributes);
   }
-  upgradeForumStickerParagraphs(
-    root,
-    [...stickerParagraphs].filter((node) => node instanceof HTMLElement),
-    (image) => flowForumImageNode(image, resolveNodeAttributes(image))
+  upgradeForumStickerParagraphs(root, [...stickerParagraphs], (image) =>
+    flowForumImageNode(image, resolveNodeAttributes(image))
   );
   for (const sticker of stickers) flowForumImageNode(sticker.node, sticker.attributes);
   if (images.length) normalizeBlockImageFlow(root);
@@ -739,11 +709,11 @@ export function parseSrcsetCandidates(srcset: string) {
 }
 
 function quoteTitleTextNode(
-  title: ParsedForumImageNode,
+  title: HTMLElement,
   resolveNodeAttributes: ForumImageNodeAttributeResolver = htmlElementAttributes
 ) {
   return (
-    title.querySelectorAll?.('div').find((node) => {
+    title.querySelectorAll('div').find((node) => {
       const className = String(resolveNodeAttributes(node).class || '');
       return /(^|\s)quote-title__text-content(\s|$)/i.test(className);
     }) || title
@@ -751,16 +721,16 @@ function quoteTitleTextNode(
 }
 
 function quoteTitleAvatarUsername(
-  title: ParsedForumImageNode,
+  title: HTMLElement,
   resolveNodeAttributes: ForumImageNodeAttributeResolver = htmlElementAttributes
 ) {
-  const avatar = title.querySelectorAll?.('img').find((node) => isForumAvatarImage(resolveNodeAttributes(node)));
+  const avatar = title.querySelectorAll('img').find((node) => isForumAvatarImage(resolveNodeAttributes(node)));
   return avatar ? usernameFromForumAvatarUrl(forumImageAttributeValue(resolveNodeAttributes(avatar), 'src')) : '';
 }
 
 function addQuoteTitleUsername(
-  aside: ParsedForumImageNode,
-  title: ParsedForumImageNode,
+  aside: HTMLElement,
+  title: HTMLElement,
   resolveNodeAttributes: ForumImageNodeAttributeResolver = htmlElementAttributes
 ) {
   const attributes = resolveNodeAttributes(aside);
@@ -776,18 +746,16 @@ function addQuoteTitleUsername(
     textContentFromHtml(html).trim().toLowerCase().startsWith(`${username.toLowerCase()}:`)
   )
     return;
-  if (target instanceof HTMLElement) {
-    target.insertAdjacentHTML(
-      'afterbegin',
-      `<strong class="quote-title__username">${escapeHtmlFully(username)}</strong><span class="quote-title__separator"> · </span>`
-    );
-  }
+  target.insertAdjacentHTML(
+    'afterbegin',
+    `<strong class="quote-title__username">${escapeHtmlFully(username)}</strong><span class="quote-title__separator"> · </span>`
+  );
 }
 
 function flowQuoteTitleAvatars(
-  asides: readonly ParsedForumImageNode[],
-  divsByAside: ReadonlyMap<ParsedForumImageNode, readonly ParsedForumImageNode[]>,
-  explicitImages: ReadonlySet<ParsedForumImageNode>,
+  asides: readonly HTMLElement[],
+  divsByAside: ReadonlyMap<HTMLElement, readonly HTMLElement[]>,
+  explicitImages: ReadonlySet<HTMLElement>,
   resolveNodeAttributes: ForumImageNodeAttributeResolver = htmlElementAttributes
 ) {
   asides.forEach((aside) => {
@@ -798,9 +766,8 @@ function flowQuoteTitleAvatars(
       if (/(^|\s)quote-title__text-content(\s|$)/i.test(containerClass)) container.tagName = 'span';
       if (/(^|\s)title(\s|$)/i.test(containerClass)) {
         addQuoteTitleUsername(aside, container, resolveNodeAttributes);
-        (container.childNodes || []).forEach((child) => {
-          if (!child || nodeTagName(child) !== 'img') return;
-          const image = child as ParsedForumImageNode;
+        container.childNodes.forEach((image) => {
+          if (!(image instanceof HTMLElement) || nodeTagName(image) !== 'img') return;
           const attributes = resolveNodeAttributes(image);
           if (!explicitImages.has(image) && isForumAvatarImage(attributes)) flowForumImageNode(image, attributes);
         });
@@ -815,17 +782,15 @@ function escapedMediaLabel(attributes: Record<string, string | undefined>, fallb
   );
 }
 
-function flowForumImageNode(image: ParsedForumImageNode, attributes: Record<string, string | undefined>) {
+function flowForumImageNode(image: HTMLElement, attributes: Record<string, string | undefined>) {
   const label = escapedMediaLabel(attributes, forumImageAttributeValue(attributes, 'src') || 'image');
   image.tagName = INLINE_FORUM_IMAGE_TAG;
   // An escaped label is a single text node. Preserve its local source range without reparsing HTML.
-  if (image instanceof HTMLElement) image.set_content(new TextNode(label, null, [0, label.length]));
-  else if (typeof image.set_content === 'function') image.set_content(label);
-  else image.innerHTML = label;
+  image.set_content(new TextNode(label, null, [0, label.length]));
 }
 
 function upgradeForumStickerParagraphs(
-  root: ForumContentMediaRoot,
+  root: HTMLElement,
   paragraphs: readonly HTMLElement[],
   flowRemainingSticker?: (image: HTMLElement) => void
 ) {

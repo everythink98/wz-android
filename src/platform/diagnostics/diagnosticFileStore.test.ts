@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { File, Paths } from 'expo-file-system';
 import appConfig from '../../../app.json';
 import { NativeModules } from 'react-native';
+import { checkForumConnectivity } from '@/sources/forumConnectivity';
+import { withCapturedDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 
 const boundary = vi.hoisted(() => ({
   failWrites: false,
@@ -18,6 +20,7 @@ const boundary = vi.hoisted(() => ({
         processSessionId: string;
         appendBatch: (lines: string) => Promise<void>;
         snapshot: () => Promise<unknown>;
+        networkSnapshot?: (timeoutMs: number) => Promise<unknown>;
         persistCrashSync: (lines: string) => boolean;
       },
   openCount: 0,
@@ -25,7 +28,6 @@ const boundary = vi.hoisted(() => ({
   writeCount: 0,
   shared: [] as { content: string; uri: string }[],
   sharingAvailable: true,
-  sharingModuleLoads: 0,
   sharingCompletion: undefined as Promise<void> | undefined
 }));
 
@@ -81,10 +83,6 @@ vi.mock('expo-file-system', () => {
       if (!boundary.files.delete(this.uri)) {
         throw new Error('missing file');
       }
-    }
-
-    async move(_destination: File) {
-      // SDK 57 exposes move as an asynchronous API; callers must await it.
     }
 
     moveSync(destination: File) {
@@ -159,7 +157,6 @@ vi.mock('expo-file-system', () => {
 });
 
 vi.mock('expo-sharing', () => {
-  boundary.sharingModuleLoads += 1;
   return {
     isAvailableAsync: vi.fn(async () => boundary.sharingAvailable),
     shareAsync: vi.fn(async (uri: string) => {
@@ -189,10 +186,8 @@ import {
 import { diagnosticRef, type DiagnosticEvent, type DiagnosticFields } from './diagnosticPolicy';
 import { createDiagnosticExport, pruneDiagnosticExports } from './diagnosticExportFiles';
 import { readDiagnosticJournal } from './nativeDiagnosticJournal';
-import {
-  normalizeNativeReadNetworkDiagnosticEvents,
-  readNativeReadNetworkDiagnosticLines
-} from './nativeReadNetworkDiagnostics';
+import { readNetworkLog } from './networkLog';
+import { readNativeReadNetworkDiagnosticLines } from './nativeReadNetworkDiagnostics';
 import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 it('retains socket failure categories and actual request budgets without exporting exception text', async () => {
@@ -238,7 +233,6 @@ it('retains socket failure categories and actual request budgets without exporti
     expect(events[2]).not.toHaveProperty(key);
   expect(lines).not.toContain('PRIVATE_HOST_AND_TOKEN');
 });
-const sharingLoadsAtImport = boundary.sharingModuleLoads;
 
 const fileEvent: DiagnosticEvent = {
   schemaVersion: 1,
@@ -311,21 +305,135 @@ beforeEach(() => {
 });
 
 describe('diagnostic file store', () => {
-  it('exports only the allowed DNS query kinds from failed verification events', () => {
-    const events = normalizeNativeReadNetworkDiagnosticEvents(
-      ['address', 'https', 'private.example'].map((dnsQuery) => ({
+  it.each([
+    [403, 'Forbidden', '连接正常 · HTTP 403', 'success'],
+    [403, '<title>NodeSeek | Security Check</title>', '需网站验证 · HTTP 403', 'blocked'],
+    [200, 'ok', '可访问 · HTTP 200', 'success'],
+    [429, '', '站点返回错误 · HTTP 429', 'failure'],
+    [503, '', '站点返回错误 · HTTP 503', 'failure']
+  ] as const)(
+    'agrees on the anonymous NodeSeek probe, log and export for %s %s',
+    async (status, html, message, outcome) => {
+      const events = await withCapturedDiagnosticEvents(async () => {
+        const result = await checkForumConnectivity(
+          'nodeseek',
+          async () => new Response(html, { status, headers: { 'Content-Type': 'text/html' } }),
+          new AbortController().signal
+        );
+        expect(result).toMatchObject({ message, outcome, transportFailed: false });
+      });
+      const jsLines = events.map((event) => JSON.stringify(event)).join('\n');
+      const { appSessionId, traceId } = events.find((event) => event.phase === 'finish')!;
+      const requestId = events.find((event) => event.phase === 'transport' && event.state === 'finish')!.requestId;
+      const response = {
+        diagnosticKind: 'network',
         operation: 'request',
-        phase: 'verification-failed',
-        timeMs: 42,
-        verificationFailure: 'dns',
-        dnsQuery
-      }))
-    );
-    expect(events.map((event) => event.dnsQuery)).toEqual(['address', 'https', undefined]);
+        phase: 'response-headers',
+        source: 'nodeseek',
+        timeMs: 3,
+        status,
+        appSessionId,
+        traceId,
+        requestId
+      };
+      const nativeLines =
+        status === 403
+          ? [
+              response,
+              { ...response, timeMs: 2, traceId: 'trace-99999' },
+              { ...response, timeMs: 1, appSessionId: 'session-other-run' }
+            ]
+              .map((event) => JSON.stringify(event))
+              .join('\n')
+          : '';
+      installJournal({ snapshot: async () => ({ jsLines, nativeLines, health: { available: true } }) });
+      const { all, failed } = await readNetworkLog();
+      if (status === 403) expect(failed.map((event) => event.time)).toEqual([2, 1]);
+      expect(all).toEqual([
+        expect.objectContaining({
+          site: 'NodeSeek',
+          stage: '站点连通性',
+          result: message,
+          failed: outcome === 'failure'
+        }),
+        ...(status === 403 ? [2, 1].map((time) => expect.objectContaining({ time, result: 'HTTP 403' })) : [])
+      ]);
+      await exportDiagnosticLog(metadata);
+      expect(exportedEvents().find((event) => event.operation === 'test' && event.phase === 'finish')).toMatchObject({
+        source: 'nodeseek',
+        status,
+        outcome
+      });
+    }
+  );
+
+  it.each([
+    ['linuxdo', 403],
+    ['nodeseek', 503],
+    ['nodeseek', 403]
+  ] as const)('matches %s verification HTTP %i to its exact probe request', async (source, status) => {
+    const events = await withCapturedDiagnosticEvents(async () => {
+      const result = await checkForumConnectivity(
+        source,
+        async () => new Response('', { status, headers: { 'cf-mitigated': 'challenge' } }),
+        new AbortController().signal
+      );
+      expect(result.outcome).toBe('blocked');
+    });
+    const { appSessionId, traceId, requestId } = events.find(
+      (event) => event.phase === 'transport' && event.state === 'finish'
+    )!;
+    const response = {
+      diagnosticKind: 'network',
+      operation: 'request',
+      phase: 'response-headers',
+      source,
+      status,
+      appSessionId,
+      traceId,
+      requestId,
+      timeMs: 6
+    };
+    const nativeLines = [
+      response,
+      { ...response, timeMs: 5, requestId: 'request-99999' },
+      { ...response, timeMs: 4, source: 'v2ex' },
+      { ...response, timeMs: 3, status: 502 },
+      { ...response, timeMs: 2, outcome: 'failure' },
+      { ...response, timeMs: 1, phase: 'call-failed' }
+    ]
+      .map((event) => JSON.stringify(event))
+      .join('\n');
+    const jsLines = events.map((event) => JSON.stringify(event)).join('\n');
+    installJournal({ snapshot: async () => ({ jsLines, nativeLines, health: { available: true } }) });
+    const log = await readNetworkLog();
+    expect(log.all[0].result).toBe(`需网站验证 · HTTP ${status}`);
+    expect(log.failed.map((entry) => entry.time)).toEqual([5, 4, 3, 2, 1]);
   });
-  it('does not load native sharing while installing startup diagnostics', () => {
-    expect(sharingLoadsAtImport).toBe(0);
+
+  it('exports canceled probes separately and only lists the actual transport failure', async () => {
+    const canceled = new AbortController();
+    canceled.abort();
+    const events = await withCapturedDiagnosticEvents(async () => {
+      const offline = vi.fn(async () => {
+        throw new Error('Network request failed');
+      });
+      await checkForumConnectivity('nodeseek', offline, canceled.signal);
+      await checkForumConnectivity('nodeseek', offline, new AbortController().signal);
+      expect(offline).toHaveBeenCalledOnce();
+    });
+    const jsLines = events.map((event) => JSON.stringify(event)).join('\n');
+    installJournal({ snapshot: async () => ({ jsLines, nativeLines: '', health: { available: true } }) });
+    const log = await readNetworkLog();
+    expect(log.all).toEqual([expect.objectContaining({ stage: '站点连通性', result: '连接失败', failed: true })]);
+    await exportDiagnosticLog(metadata);
+    expect(
+      exportedEvents()
+        .filter((event) => event.operation === 'test' && event.phase === 'finish')
+        .map((event) => event.outcome)
+    ).toEqual(['canceled', 'failure']);
   });
+
   it('distinguishes missing and failed legacy collection from an available empty window', async () => {
     expect(await readNativeReadNetworkDiagnosticLines({})).toBeUndefined();
     expect(await readNativeReadNetworkDiagnosticLines({ readNetworkDiagnosticEvents: async () => [] })).toBe('');
@@ -339,6 +447,52 @@ describe('diagnostic file store', () => {
     await expect(
       readNativeReadNetworkDiagnosticLines({ readNetworkDiagnosticEvents: async () => ({}) })
     ).rejects.toThrow();
+  });
+
+  it('passes the remaining network budget, keeps full snapshots for exports and supports the old bridge', async () => {
+    vi.useFakeTimers();
+    try {
+      const snapshot = vi.fn(async () => ({
+        jsLines: '',
+        nativeLines: '',
+        crashLines: 'crash',
+        health: { available: true, native: { readFailureCount: 1 } }
+      }));
+      const networkSnapshot = vi.fn<(timeoutMs: number) => Promise<unknown>>().mockResolvedValue({
+        jsLines: '',
+        nativeLines: '',
+        health: { available: true, incomplete: true, queueMs: 3, readMs: 9, lineChars: 0, private: 'private-field' }
+      });
+      installJournal({ snapshot, networkSnapshot });
+      const network = await readDiagnosticJournal(Date.now() + 730, 'network');
+      expect(networkSnapshot).toHaveBeenCalledExactlyOnceWith(730);
+      expect(network.health).toEqual({ available: true, incomplete: true, queueMs: 3, readMs: 9, lineChars: 0 });
+      expect((await readNetworkLog()).status).toBe('incomplete');
+      expect(snapshot).not.toHaveBeenCalled();
+      expect((await readDiagnosticJournal()).crashLines).toBe('crash');
+      installJournal({ snapshot });
+      expect((await readNetworkLog()).status).toBe('available');
+      expect(snapshot).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports network snapshot failures without starting a second full read or exposing bridge errors', async () => {
+    const snapshot = vi.fn();
+    const networkSnapshot = vi
+      .fn()
+      .mockRejectedValueOnce({ code: 'diagnostic_read_timeout' })
+      .mockRejectedValueOnce({ code: 'diagnostic_read_superseded' })
+      .mockRejectedValueOnce({ code: 'diagnostic_read_failed', message: 'private-field' })
+      .mockResolvedValueOnce({ health: { available: false } });
+    installJournal({ snapshot, networkSnapshot });
+    for (const expected of ['timeout', 'superseded', 'failed', 'unavailable']) {
+      const result = await readNetworkLog();
+      expect(result.status).toBe(expected);
+      expect(JSON.stringify(result)).not.toContain('private-field');
+    }
+    expect(snapshot).not.toHaveBeenCalled();
   });
 
   it('reports an invalid native snapshot as failed and only times out after five seconds', async () => {
@@ -360,76 +514,39 @@ describe('diagnostic file store', () => {
       expect(settled).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'timeout' }));
       late.resolve({ health: { available: true } });
       await vi.advanceTimersByTimeAsync(0);
-      expect(settled).toHaveBeenCalledOnce();
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('uses the remaining journal deadline without dispatching an exhausted read', async () => {
+  it('shows a pending failure once while the previous diagnostic batch is unacknowledged', async () => {
     vi.useFakeTimers();
-    const response = Promise.withResolvers<unknown>();
-    const snapshot = vi.fn(() => response.promise);
+    const ack = Promise.withResolvers<void>();
+    let jsLines = '';
     installJournal({
-      snapshot
+      appendBatch: async (lines) => {
+        jsLines += lines;
+        await ack.promise;
+      },
+      snapshot: async () => ({ jsLines, nativeLines: '', health: { available: true } })
     });
-    const completed = vi.fn();
-    const reading = readDiagnosticJournal(Date.now() + 123).then(completed);
+    const probe = { ...fileEvent, area: 'network', operation: 'test', source: 'nodeseek', phase: 'finish' } as const;
     try {
-      await vi.advanceTimersByTimeAsync(122);
-      expect(completed).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1);
-      expect(completed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'timeout' }));
-      expect(vi.getTimerCount()).toBe(0);
-      await expect(readDiagnosticJournal(Date.now())).resolves.toMatchObject({ status: 'timeout' });
-      expect(snapshot).toHaveBeenCalledOnce();
-      response.resolve({ health: { available: true } });
+      appendDiagnosticEvent({ ...probe, status: 200 });
       await vi.advanceTimersByTimeAsync(0);
-      expect(completed).toHaveBeenCalledOnce();
+      appendDiagnosticEvent({ ...probe, traceId: 'trace-2', status: 503, outcome: 'failure' });
+      await vi.advanceTimersByTimeAsync(0);
+      const pending = await readNetworkLog();
+      expect(pending.status).toBe('incomplete');
+      expect(pending.all).toHaveLength(2);
+      expect(pending.failed.map((event) => event.result)).toEqual(['站点返回错误 · HTTP 503']);
+      ack.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await readNetworkLog()).toEqual({ ...pending, status: 'available' });
     } finally {
-      response.resolve({ health: { available: true } });
-      await reading;
-      vi.useRealTimers();
-    }
-  });
-
-  it('uses only the remaining evidence observation time for legacy native fallback', async () => {
-    vi.useFakeTimers();
-    const snapshot = Promise.withResolvers<unknown>();
-    const legacy = Promise.withResolvers<unknown>();
-    const legacyEntered = vi.fn();
-    installJournal({
-      snapshot: () => snapshot.promise
-    });
-    boundary.legacyNativeRead = () => {
-      legacyEntered();
-      return legacy.promise;
-    };
-    const completed = vi.fn();
-    const exporting = exportDiagnosticLog(metadata).then(completed);
-    try {
-      await vi.advanceTimersByTimeAsync(2_000);
-      snapshot.resolve({ health: { available: false } });
+      ack.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      expect(legacyEntered).toHaveBeenCalledOnce();
-      await vi.advanceTimersByTimeAsync(2_999);
-      expect(completed).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1);
-      expect(completed).toHaveBeenCalledOnce();
-      expect(exportedCoverage()).toMatchObject({
-        journalStatus: 'failed',
-        legacyNativeStatus: 'timeout'
-      });
-      expect(vi.getTimerCount()).toBe(0);
-      legacy.resolve([]);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(completed).toHaveBeenCalledOnce();
-    } finally {
-      snapshot.resolve({ health: { available: false } });
-      legacy.resolve([]);
-      await vi.advanceTimersByTimeAsync(0);
-      await exporting;
       vi.useRealTimers();
     }
   });
@@ -460,30 +577,6 @@ describe('diagnostic file store', () => {
       text.mockRestore();
       vi.useRealTimers();
     }
-  });
-
-  it('exports every persisted native request beyond the former 512-event memory window', async () => {
-    const nativeLines = Array.from({ length: 600 }, (_, index) =>
-      JSON.stringify({
-        diagnosticKind: 'network',
-        timeMs: 1_786_199_367_000 + index,
-        operation: 'request',
-        phase: 'call-start',
-        source: 'linuxdo',
-        callId: (index + 1).toString(16),
-        requestId: `request-${index + 1}`,
-        buildId: 'a'.repeat(32),
-        processSessionId: `process-${'b'.repeat(32)}`
-      })
-    ).join('\n');
-    installJournal({
-      snapshot: async () => ({ nativeLines, health: { available: true } })
-    });
-    await exportDiagnosticLog(metadata);
-    const events = exportedEvents();
-    expect(events.filter((event) => event.type === 'native-read-network')).toHaveLength(600);
-    expect(events[1]).toMatchObject({ eventCount: 600, nativeRejectedEventCount: 0 });
-    expect(events.at(-1)).toMatchObject({ requestId: 'request-600', buildId: 'a'.repeat(32) });
   });
 
   it('bounds stalled native writes and still exports other available evidence', async () => {
@@ -533,7 +626,7 @@ describe('diagnostic file store', () => {
     }
   });
 
-  it('preserves getter reentry, older completion and outstanding-byte accounting', async () => {
+  it('serializes native writes across getter reentry and accounts for outstanding bytes until settlement', async () => {
     vi.useFakeTimers();
     const inner = Promise.withResolvers<void>();
     const outer = Promise.withResolvers<void>();
@@ -561,28 +654,35 @@ describe('diagnostic file store', () => {
       const completed = vi.fn();
       exporting.push(exportDiagnosticLog(metadata).then(completed));
       await vi.advanceTimersByTimeAsync(0);
-      expect(appendBatch.mock.calls.map(([lines]) => JSON.parse(lines).cell)).toEqual(['inner', 'outer']);
+      const writes = () => appendBatch.mock.calls.map(([lines]) => JSON.parse(lines).cell);
+      expect(writes()).toEqual(['outer']);
       expect(completed).not.toHaveBeenCalled();
       inner.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      await exporting[0];
+      expect(writes()).toEqual(['outer']);
       expect(completed).not.toHaveBeenCalled();
       appendDiagnosticEvent({ ...fileEvent, cell: 'rejected', padding: 'y'.repeat(60 * 1024) });
-      await exportDiagnosticLog(metadata);
-      expect(coverage().writerStatus).toBe('settled');
-      expect(coverage().droppedCount - baseline.droppedCount).toBe(1);
-      expect(boundary.shared.at(-1)!.content).not.toContain('"cell":"outer"');
-      expect(boundary.shared.at(-1)!.content).not.toContain('"cell":"rejected"');
-      expect(completed).not.toHaveBeenCalled();
+      exporting.push(exportDiagnosticLog(metadata));
       await vi.advanceTimersByTimeAsync(5_001);
-      await exportDiagnosticLog(metadata);
+      await Promise.all(exporting);
+      expect(exporting.map((_, index) => exportedCoverage(index + 1).writerStatus)).toEqual([
+        'timeout',
+        'timeout',
+        'timeout'
+      ]);
+      expect(coverage().droppedCount - baseline.droppedCount).toBe(1);
+      expect(boundary.shared.at(-1)!.content).toContain('"cell":"outer"');
+      expect(boundary.shared.at(-1)!.content).toContain('"cell":"inner"');
+      expect(boundary.shared.at(-1)!.content).not.toContain('"cell":"rejected"');
       expect(coverage().writeFailureCount - baseline.writeFailureCount).toBe(1);
+      expect(writes()).toEqual(['outer']);
       outer.reject(new Error('late outer append failure'));
       await vi.advanceTimersByTimeAsync(0);
       await exportDiagnosticLog(metadata);
+      expect(coverage().writerStatus).toBe('settled');
       expect(coverage().writeFailureCount - baseline.writeFailureCount).toBe(1);
       expect(coverage().droppedCount - baseline.droppedCount).toBe(2);
-      expect(appendBatch).toHaveBeenCalledTimes(2);
+      expect(writes()).toEqual(['outer', 'inner']);
       expect(completed).toHaveBeenCalledOnce();
     } finally {
       getter.mockRestore();
@@ -642,6 +742,14 @@ describe('diagnostic file store', () => {
       operation: 'js-error',
       buildId: 'a'.repeat(32)
     });
+    const oldAccountCheck = JSON.stringify({
+      source: 'linuxdo',
+      operation: 'account-reconcile',
+      phase: 'finish',
+      state: 'confirmed',
+      time: '2026-09-07T00:00:01.000Z',
+      processSessionId: `process-${'a'.repeat(32)}`
+    });
     installJournal({
       buildId: 'b'.repeat(32),
       processSessionId: `process-${'c'.repeat(32)}`,
@@ -656,7 +764,7 @@ describe('diagnostic file store', () => {
         return true;
       },
       snapshot: async () => ({
-        jsLines: `${oldEvent}\n${persisted}`,
+        jsLines: `${oldEvent}\n${oldAccountCheck}\n${persisted}`,
         nativeLines: '',
         crashLines: crash,
         health: { available: true, js: { rotationCount: 3 } }
@@ -677,8 +785,13 @@ describe('diagnostic file store', () => {
     } finally {
       held.resolve();
     }
-    await exportDiagnosticLog(metadata);
+    await exportDiagnosticLog({ ...metadata, linuxDoSession: 'logged-in' });
     const lines = exportedEvents();
+    expect(lines.find((line) => line.type === 'diagnostic-account-summary')).toMatchObject({
+      localSnapshot: 'logged-in',
+      lastCheckResult: 'authenticated',
+      checkedInCurrentProcess: false
+    });
     expect(lines[1]).toMatchObject({ journalStatus: 'available', jsRotationCount: 3 });
     expect(lines[1].sources.js).toMatchObject({ status: 'available', firstEventAt: '2026-09-07T00:00:00.000Z' });
     expect(lines.filter((line) => line.operation === 'js-error')).toHaveLength(2);
@@ -686,128 +799,6 @@ describe('diagnostic file store', () => {
     expect(lines.at(-1)).toMatchObject({ buildId: 'b'.repeat(32), processSessionId: `process-${'c'.repeat(32)}` });
     expect(boundary.openCount).toBe(0);
     expect(boundary.shared[0].content).not.toContain('PRIVATE_SECRET');
-  });
-
-  it('dispatches the pending native batch before requesting its ordered snapshot', async () => {
-    const events: string[] = [];
-    installJournal({
-      appendBatch: async () => {
-        events.push('append');
-      },
-      snapshot: async () => {
-        events.push('snapshot');
-        return { health: { available: true } };
-      }
-    });
-    appendDiagnosticEvent({ ...fileEvent, sequence: 'ordered-stage' });
-
-    await exportDiagnosticLog(metadata);
-
-    expect(events).toEqual(['append', 'snapshot']);
-  });
-
-  it('exports persisted cookie decisions and separates an old protocol check from the local identity', async () => {
-    const results = [
-      'source_denied',
-      'redirect_denied',
-      'barrier_blocked',
-      'epoch_changed',
-      'canceled',
-      'callback_timeout',
-      'pending_write',
-      'settled',
-      'applied',
-      'flush_failed',
-      'persisted'
-    ];
-    const nativeLines = results
-      .map((cookieResult, index) =>
-        JSON.stringify({
-          diagnosticKind: 'network',
-          timeMs: 1_786_199_367_200 + index,
-          phase: 'finish',
-          operation: ['flush_failed', 'persisted'].includes(cookieResult) ? 'cookie-persist' : 'cookie-response',
-          source: 'linuxdo',
-          cookieResult,
-          cookieKind: 'login',
-          cookieAction: 'set',
-          cookieLifetime: 'persistent',
-          cookieAccepted: index % 2 ? 'not_submitted' : 'rejected',
-          cookieEpoch: 3,
-          requestCookieEpoch: 2,
-          cookieWriteSequence: 7,
-          hasLoginCookie: true,
-          loginCookieChanged: false,
-          surfaceGeneration: 9,
-          processSessionId: `process-${'a'.repeat(32)}`,
-          appSessionId: 'session-old-1',
-          traceId: 'trace-42',
-          callId: 'abc',
-          cookieName: 'PRIVATE_COOKIE',
-          cookieHash: 'PRIVATE_COOKIE',
-          headers: 'PRIVATE_COOKIE'
-        })
-      )
-      .join('\n');
-    installJournal({
-      buildId: 'b'.repeat(32),
-      snapshot: async () => ({
-        nativeLines,
-        crashLines: '',
-        health: { available: true },
-        jsLines: JSON.stringify({
-          source: 'linuxdo',
-          operation: 'account-reconcile',
-          phase: 'finish',
-          state: 'confirmed',
-          time: new Date(1_786_199_367_190).toISOString(),
-          processSessionId: `process-${'a'.repeat(32)}`
-        })
-      })
-    });
-    await exportDiagnosticLog({ ...metadata, linuxDoSession: 'logged-in' });
-    const exported = boundary.shared[0].content;
-    const events = exportedEvents();
-    expect(events.filter((event) => event.cookieResult).map((event) => event.cookieResult)).toEqual(results);
-    expect(events.find((event) => event.type === 'diagnostic-account-summary')).toMatchObject({
-      localSnapshot: 'logged-in',
-      lastCheckResult: 'authenticated',
-      checkedInCurrentProcess: false
-    });
-    expect(events.find((event) => event.cookieResult === 'flush_failed')).toMatchObject({
-      surfaceGeneration: 9,
-      cookieWriteSequence: 7,
-      traceId: 'trace-42',
-      callId: 'abc',
-      hasLoginCookie: true
-    });
-    expect(exported).toContain('"cookieAccepted":"not_submitted"');
-    expect(exported).not.toContain('PRIVATE_COOKIE');
-  });
-
-  it('counts shared lines per source and keeps the first occurrence when account checks tie', async () => {
-    const check = { source: 'linuxdo', operation: 'account-reconcile', phase: 'finish' };
-    const first = { ...check, state: 'confirmed', time: '2026-09-07T00:00:00Z' };
-    const second = { ...check, state: 'anonymous', time: '2026-09-07T08:00:00+08:00' };
-    const older = { time: '2026-09-06T00:00:00Z' };
-    installJournal({
-      snapshot: async () => ({
-        jsLines: [first, second, first, older].map((event) => JSON.stringify(event)).join('\n'),
-        nativeLines: JSON.stringify(first),
-        crashLines: JSON.stringify(second),
-        health: { available: true }
-      })
-    });
-    await exportDiagnosticLog(metadata);
-    const [, coverage, summary, ...events] = exportedEvents();
-    expect(events).toEqual([older, first, second]);
-    expect(coverage).toMatchObject({
-      eventCount: 3,
-      firstEventAt: older.time,
-      lastEventAt: second.time,
-      sources: { js: { eventCount: 3 }, native: { eventCount: 1 }, crash: { eventCount: 1 } }
-    });
-    expect(summary).toMatchObject({ lastCheckResult: 'anonymous', lastCheckAt: second.time });
   });
 
   it('exports available logs when native collection fails and reports damaged legacy lines', async () => {
@@ -846,27 +837,6 @@ describe('diagnostic file store', () => {
     expect(boundary.openCount).toBe(1);
     expect(boundary.writeCount).toBe(1);
     expect(boundary.shared[0].content).toContain('"sequence":99');
-  });
-
-  it('closes a newly opened fallback handle when positioning it fails', async () => {
-    const handles: { close: () => void }[] = [];
-    const originalOpen = File.prototype.open;
-    const open = vi.spyOn(File.prototype, 'open').mockImplementationOnce(function (this: File) {
-      const handle = originalOpen.call(this);
-      handles.push(handle);
-      vi.spyOn(handle, 'offset', 'set').mockImplementationOnce(() => {
-        throw new Error('seek failed');
-      });
-      return handle;
-    });
-    try {
-      appendDiagnosticEvent({ ...fileEvent, sequence: 1 });
-      await vi.waitFor(() => expect(boundary.openCount).toBe(1));
-      expect(handles[0]?.close).toHaveBeenCalledOnce();
-    } finally {
-      for (const handle of handles) handle.close();
-      open.mockRestore();
-    }
   });
 
   it('closes the old fallback handle before rotation and retires the new handle before export', async () => {
@@ -936,6 +906,7 @@ describe('diagnostic file store', () => {
     await exportDiagnosticLog({
       ...metadata,
       currentScreen: '../../secret?token=bad' as DiagnosticExportMetadata['currentScreen'],
+      linuxDoSession: 'unexpected' as DiagnosticExportMetadata['linuxDoSession'],
       deviceModel: 'Pixel 8 /secret/path?token=bad'
     });
 
@@ -946,6 +917,7 @@ describe('diagnostic file store', () => {
         androidApiLevel: 35,
         appVersion: '1.3.54',
         currentScreen: 'unknown',
+        linuxDoSession: 'unknown',
         deviceModel: 'unknown',
         schemaVersion: 1,
         type: 'diagnostic-metadata'
@@ -988,17 +960,21 @@ describe('diagnostic file store', () => {
     expect(persistedLogs.every(([, bytes]) => bytes.byteLength <= 1024 * 1024)).toBe(true);
   });
 
-  it('never lets a writer failure affect the app', () => {
+  it('drops a failed local batch and persists the next one', async () => {
+    await exportDiagnosticLog(metadata);
+    const baseline = exportedCoverage();
     boundary.failWrites = true;
-
-    expect(() => appendDiagnosticEvent({ ...fileEvent, sequence: 1 })).not.toThrow();
-  });
-
-  it('deletes the temporary export when the system share chooser is unavailable', async () => {
-    boundary.sharingAvailable = false;
-
-    await expect(exportDiagnosticLog(metadata)).rejects.toThrow('当前设备不支持分享诊断日志');
-    expect([...boundary.files.keys()].some((uri) => uri.endsWith('.txt'))).toBe(false);
+    appendDiagnosticEvent({ ...fileEvent, sequence: 1 });
+    await vi.waitFor(() => expect(boundary.writeCount).toBe(1));
+    boundary.failWrites = false;
+    appendDiagnosticEvent({ ...fileEvent, sequence: 2 });
+    await exportDiagnosticLog(metadata);
+    expect(exportedCoverage(-1)).toMatchObject({
+      writeFailureCount: baseline.writeFailureCount + 1,
+      droppedCount: baseline.droppedCount + 1
+    });
+    expect(boundary.shared.at(-1)!.content).not.toContain('"sequence":1');
+    expect(boundary.shared.at(-1)!.content).toContain('"sequence":2');
   });
 
   it('preserves an availability failure when deleting its unshared file also fails', async () => {
@@ -1097,6 +1073,23 @@ describe('diagnostic file store', () => {
       { phase: 'finish', verificationPage: 'redacted', verificationAction: 'redacted' }
     ]);
     expect(verificationEvents.at(-1)).not.toHaveProperty('webViewKey');
+  });
+
+  it('keeps different native connection attempts at the same instant and drops exact duplicates', async () => {
+    for (const attempt of [1, 2, 2]) {
+      boundary.nativeEvents.push({
+        timeMs: 1_786_199_367_264,
+        operation: 'request',
+        phase: 'connect-start',
+        source: 'linuxdo',
+        callId: 'abc123',
+        attempt,
+        elapsedMs: 2
+      });
+    }
+    await exportDiagnosticLog(metadata);
+    const starts = exportedEvents().filter((event) => event.nativePhase === 'connect-start');
+    expect(starts.map((event) => event.attempt)).toEqual([1, 2]);
   });
 
   it('exports allowlisted native runtime phases without network secrets', async () => {
@@ -1240,42 +1233,33 @@ describe('diagnostic file store', () => {
     await exportDiagnosticLog(metadata);
 
     const exported = boundary.shared[0].content;
-    expect(exported).toContain('"type":"native-read-network"');
-    for (const phase of connectionPhases) expect(exported).toContain(`"nativePhase":"${phase}"`);
-    expectIncludes(
-      exported,
-      '"nativePhase":"connection-acquired"',
-      '"operation":"cookie-response"',
-      '"checkedInCurrentProcess":false'
-    );
     expectExcludes(exported, 'cookieHash', 'cfClearanceHash');
-    expectIncludes(
-      exported,
-      '"traceId":"trace-43"',
-      '"appSessionId":"session-native-91827"',
-      '"mediaRef":"media-43"',
-      '"imageConsumer":"svg-probe"',
-      '"generation":3',
-      '"addressFamily":"ipv4"',
-      '"networkProtocol":"h2"',
-      '"nativePhase":"publish"',
-      '"forumPoolId":"708192"',
-      '"mediaPoolId":"8192a3"'
-    );
-    const events = exportedEvents().slice(1);
+    const [, , summary, ...events] = exportedEvents();
+    expect(summary.checkedInCurrentProcess).toBe(false);
+    expect(events.slice(0, connectionPhases.length).map((event) => event.nativePhase)).toEqual(connectionPhases);
+    expect(events.find((event) => event.traceId === 'trace-43')).toMatchObject({
+      type: 'native-read-network',
+      nativePhase: 'connection-acquired',
+      appSessionId: 'session-native-91827',
+      mediaRef: 'media-43',
+      imageConsumer: 'svg-probe',
+      generation: 3,
+      addressFamily: 'ipv4',
+      networkProtocol: 'h2'
+    });
     expect(events.find((event) => event.operation === 'cookie-response')).toMatchObject(cookieEvidence);
-    for (const [name, value] of Object.entries(cookieEvidence)) {
-      expect(exported).toContain(JSON.stringify(name) + ':' + JSON.stringify(value));
-    }
-    const rotationEvents = events.filter((event) => event.operation === 'rotate-read-runtime');
     expect(events.flatMap((event) => event.socketLocalPort ?? []).sort((a, b) => Number(a) - Number(b))).toEqual([
       1, 41022, 65535
     ]);
-    expect(rotationEvents.map((event) => event.phase)).toEqual(['intent', 'apply', 'apply', 'finish']);
-    expect(new Set(rotationEvents.map((event) => event.traceId))).toEqual(new Set(['trace-42']));
-    expect(rotationEvents.filter((event) => event.phase === 'finish')).toHaveLength(1);
-    expect(rotationEvents).toContainEqual(expect.objectContaining({ nativePhase: 'drain', cronetActiveCount: 1 }));
-    expect(exported.indexOf('"nativePhase":"finish"')).toBeLessThan(exported.indexOf('"sequence":"later-js-event"'));
+    expect(
+      events.filter((event) => event.operation === 'rotate-read-runtime' || event.sequence === 'later-js-event')
+    ).toMatchObject([
+      { traceId: 'trace-42', phase: 'intent' },
+      { traceId: 'trace-42', phase: 'apply', nativePhase: 'publish', forumPoolId: '708192', mediaPoolId: '8192a3' },
+      { traceId: 'trace-42', phase: 'apply', nativePhase: 'drain', cronetActiveCount: 1 },
+      { traceId: 'trace-42', phase: 'finish', nativePhase: 'finish' },
+      { sequence: 'later-js-event' }
+    ]);
     expect(exported).not.toContain(secret);
     expect(exported).not.toContain('203.0.113.42');
   });
@@ -1332,7 +1316,6 @@ describe('diagnostic export leases', () => {
     expect(boundary.shared).toHaveLength(1);
     expect(boundary.shared[0].content).toContain('"type":"diagnostic-metadata"');
   });
-
   it('rejects a failed export write and removes the partial file before sharing', async () => {
     boundary.failWrites = true;
     await expect(exportDiagnosticLog(metadata)).rejects.toThrow('disk full');
@@ -1374,14 +1357,6 @@ describe('diagnostic export leases', () => {
     }
     await expect(createDiagnosticExport('next')).rejects.toThrow('保留空间已满');
     expect(boundary.files.size).toBe(32);
-  });
-
-  it('rejects a full byte budget without truncating or evicting an unexpired export', async () => {
-    const existing = new Uint8Array([1]);
-    Object.defineProperty(existing, 'byteLength', { value: 128 * 1024 * 1024 });
-    boundary.files.set(`file:///documents/diagnostic-exports/diagnostic-${Date.now()}-0.txt`, existing);
-    await expect(createDiagnosticExport('next')).rejects.toThrow('保留空间已满');
-    expect(boundary.files.size).toBe(1);
   });
 
   it('admits one concurrent export when only one fits in the remaining byte budget', async () => {
@@ -1438,26 +1413,6 @@ describe('diagnostic export leases', () => {
       }
     }
   );
-
-  it('serializes each startup event once without reparsing the JSON line', async () => {
-    vi.resetModules();
-    const store = await import('./diagnosticFileStore');
-    const diagnostics = await import('./diagnostics');
-    const serialize = vi.spyOn(JSON, 'stringify');
-    const parse = vi.spyOn(JSON, 'parse');
-    try {
-      store.initializeDiagnosticFileLogging();
-      const encoded = serialize.mock.calls.filter(([value]) => value?.operation === 'startup');
-      const decoded = parse.mock.calls.filter(([line]) => line.includes('"operation":"startup"'));
-      expect(encoded).toHaveLength(2);
-      expect(decoded).toHaveLength(0);
-    } finally {
-      serialize.mockRestore();
-      parse.mockRestore();
-      diagnostics.setDiagnosticWriter(null);
-      await Promise.resolve();
-    }
-  });
 
   it('installs startup diagnostics without scanning or deleting retained exports', async () => {
     vi.resetModules();

@@ -1,10 +1,11 @@
 import { evidence, evidenceKey } from './verification-evidence.mjs';
-import { checkAndroidArtifact } from './android-artifact.mjs';
+import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
+import { checkAndroidArtifact, checkReplayInputs, recordReplayInput } from './android-artifact.mjs';
 import { runProofCleanup } from './proof-cleanup.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -12,13 +13,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { PNG } from 'pngjs';
 import { assertAgentDeviceVersion, deviceBlockCode, runAgentDevice } from './agent-device-runtime.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
-import { unsignedReleaseChildEnv } from './release-environment.mjs';
+import { listDependencyPatches, unsignedReleaseChildEnv } from './release-environment.mjs';
 import {
   captureComposerExpressionGeometry,
   assertComposerExpressionGeometry,
   assertComposerExpressionInsets
 } from './composer-expression-geometry.mjs';
-import { installDeviceApk, readInstalledDeviceApk } from './device-apk-install.mjs';
+import { installCheckedDeviceApk, readInstalledDeviceApk } from './device-apk-install.mjs';
 import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -111,11 +112,58 @@ function hasVisibleComposerFrame(nodes) {
   const frame = nodes.find((node) => node.identifier === 'structured-composer-webview');
   return frame?.rect?.width > 0 && frame.rect.height > 0 && frame.visibleToUser !== false;
 }
-export function assertReopenedDraft(nodes, { editors }, expected) {
-  if (!hasVisibleComposerFrame(nodes)) throw new Error('Reopened editor is hidden');
+export function assertComposerInputMode({ editors }, mode) {
   const visible = editors.filter((editor) => editor.visible);
-  if (visible.length !== 1 || !visible[0].editable || visible[0].text !== expected)
+  const classes = visible[0]?.className?.split(/\s+/) ?? [];
+  if (
+    visible.length !== 1 ||
+    visible[0].editable !== true ||
+    !['rich', 'source'].includes(mode) ||
+    classes.includes('ProseMirror') !== (mode === 'rich') ||
+    classes.includes('cm-content') !== (mode === 'source')
+  )
+    throw new Error(`Expected one editable draft in ${mode} mode`);
+  return visible[0];
+}
+
+/** @param {{ requestId: string, mode?: 'rich' | 'source', markdown?: string, plainText?: string }} expected */
+export function assertComposerDocument(nodes, observation, reply, expected) {
+  const { requestId, mode, markdown, plainText } = expected;
+  if (!hasVisibleComposerFrame(nodes)) throw new Error('Composer editor is hidden');
+  const snapshot = reply?.payload?.snapshot;
+  if (
+    reply?.type !== 'SNAPSHOT' ||
+    reply.payload?.requestId !== requestId ||
+    typeof snapshot?.markdown !== 'string' ||
+    (mode !== undefined && snapshot.mode !== mode)
+  )
+    throw new Error('Missing or mismatched composer snapshot');
+  const editor = assertComposerInputMode(observation, snapshot.mode);
+  // Only short plain drafts have an exact DOM text representation. Source views can be virtualized.
+  if (
+    (markdown !== undefined && snapshot.markdown !== markdown) ||
+    (plainText !== undefined && (editor.text !== plainText || snapshot.markdown !== plainText)) ||
+    (plainText === '' && snapshot.isEmpty !== true)
+  )
     throw new Error('Reopened editor did not restore the editable draft');
+  return snapshot;
+}
+
+export function assertNativeMessageDraft(nodes, expected) {
+  const fields = nodes.filter((node) => node.type === 'android.widget.EditText' && node.visibleToUser);
+  const field = fields[0];
+  if (fields.length !== 1 || !field.enabled || !field.focused || !(field.rect?.width > 0 && field.rect.height > 0))
+    throw new Error('Expected one visible editable private message');
+  // Android can expose the placeholder as the text. A typed copy would enable Send.
+  const placeholder = field.value === '输入回复内容' && field.label === '输入回复内容';
+  if (expected === '') {
+    if (
+      ((field.value === '' && field.label === '私信回复内容') || placeholder) &&
+      nodes.some((node) => node.label === '发送回复' && node.visibleToUser && node.enabled === false)
+    )
+      return;
+  } else if (field.value === expected) return;
+  throw new Error('Unexpected reopened private message draft');
 }
 export function assertComposerImeDom(value) {
   if (
@@ -129,6 +177,11 @@ export function assertComposerImeDom(value) {
 export function captureComposerImeDom(document, phase) {
   const key = '__wzComposerImeObservation';
   const roots = () => [...document.querySelectorAll('.ProseMirror, .cm-content')];
+  const bodyText = (node) => {
+    const text = node.textContent;
+    const placeholder = node.querySelector('.cm-placeholder[aria-hidden="true"]');
+    return node.classList.contains('cm-content') && placeholder?.textContent === text ? '' : text;
+  };
   const selection = () => {
     const value = document.getSelection();
     const root = roots().find((node) => node.contains(value?.anchorNode) && node.contains(value?.focusNode));
@@ -257,8 +310,11 @@ export function captureComposerImeDom(document, phase) {
     editors: roots().map((node) => ({
       className: node.className,
       editable: node.isContentEditable,
-      visible: node.getClientRects().length > 0,
-      text: node.textContent,
+      visible:
+        node.getClientRects().length > 0 &&
+        !node.closest('[aria-hidden="true"]') &&
+        document.defaultView.getComputedStyle(node).visibility === 'visible',
+      text: bodyText(node),
       html: node.innerHTML
     })),
     events: previous
@@ -440,12 +496,7 @@ export async function connectComposerImeDom(adb) {
     try {
       if (cleanupState.kind === 'socket-and-forward' || cleanupState.kind === 'socket-only') {
         cleanupState.releaseSocket();
-        cleanupState =
-          cleanupState.kind === 'socket-and-forward'
-            ? { kind: 'forward-only' }
-            : cleanupState.kind === 'socket-only'
-              ? { kind: 'released' }
-              : cleanupState;
+        cleanupState = cleanupState.kind === 'socket-and-forward' ? { kind: 'forward-only' } : { kind: 'released' };
       }
     } catch (error) {
       failures.push(error);
@@ -456,9 +507,7 @@ export async function connectComposerImeDom(adb) {
         cleanupState =
           cleanupState.kind === 'socket-and-forward'
             ? { kind: 'socket-only', releaseSocket: cleanupState.releaseSocket }
-            : cleanupState.kind === 'forward-only'
-              ? { kind: 'released' }
-              : cleanupState;
+            : { kind: 'released' };
       }
     } catch (error) {
       failures.push(error);
@@ -578,10 +627,17 @@ export async function connectComposerImeDom(adb) {
     throw error;
   }
 }
+function composerFailureMessages(error) {
+  return error instanceof AggregateError
+    ? error.errors.flatMap(composerFailureMessages)
+    : [error?.message || String(error)];
+}
+
 export function recordComposerFailure({ result, error, persist, evidence }) {
   result.passed = false;
   result.error = error?.message || String(error);
   result.detail = error?.stderr || error?.stdout;
+  if (error instanceof AggregateError) result.causes = composerFailureMessages(error);
   persist();
   const failures = [];
   for (const [name, collect] of Object.entries(evidence)) {
@@ -611,7 +667,9 @@ export function composerReplayArgs({ name, avd, submitLabel, launcher = '打开�
 }
 export function isTopicEditorReady(nodes, title) {
   return (
-    nodes.some((node) => node.type === 'android.widget.EditText' && node.value === title) &&
+    nodes.some(
+      (node) => node.type === 'android.widget.EditText' && node.value === title && node.enabled && node.visibleToUser
+    ) &&
     nodes.some((node) => node.label === '发帖常用工具栏') &&
     nodes.some(
       (node) => node.type === 'android.widget.Button' && node.label === '输入正文' && node.visibleToUser && node.enabled
@@ -620,14 +678,13 @@ export function isTopicEditorReady(nodes, title) {
     !/正在初始化编辑器|编辑器初始化中|正在恢复草稿|正在读取原站发帖规则/.test(JSON.stringify(nodes))
   );
 }
+function settledTopicRoute(status) {
+  return status === 'posted' ? 'Topic' : status === 'enqueued' ? 'MainTabs' : 'TopicComposer';
+}
+
 export function isTopicCreationReceiptSettled(receipt, source, status) {
   const value = receipt.topic;
-  const accepted = ['posted', 'enqueued'].includes(status);
-  return (
-    value?.writes > 0 &&
-    value.attempts?.[source] === status &&
-    (accepted ? value.route !== 'TopicComposer' : value.route === 'TopicComposer')
-  );
+  return value?.writes > 0 && value.attempts?.[source] === status && value.route === settledTopicRoute(status);
 }
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 export const topicCreationCases = [
@@ -795,6 +852,74 @@ export const composerCases = [
   }))
 ];
 
+export async function withComposerDomEvidence(dom, writeEvidence, run) {
+  let failure;
+  try {
+    return await run(dom);
+  } catch (error) {
+    failure = { error };
+    throw error;
+  } finally {
+    runProofCleanup(failure, 'Composer observation and cleanup failed', [() => dom.close(), writeEvidence]);
+  }
+}
+
+function readImeSubtype(adb) {
+  return adb('shell', 'settings', 'get', 'secure', 'selected_input_method_subtype');
+}
+
+function knownImeSubtype(subtype) {
+  return /^-?\d+$/.test(subtype) && String(subtype) !== '-1';
+}
+
+export async function withPinyinLanguage({ adb, ime, original, subtype, languageSwitch, taps, checkKeyboard }, run) {
+  const target = String(subtype);
+  const current = () => {
+    if (adb('shell', 'settings', 'get', 'secure', 'default_input_method') !== ime)
+      throw new Error('BLOCKED_BY_ENV: the keyboard changed during Pinyin verification');
+    return readImeSubtype(adb);
+  };
+  const verifyKeyboard = (from, points) => {
+    checkKeyboard(points);
+    if (current() !== from) throw new Error('BLOCKED_BY_ENV: the active keyboard language changed');
+  };
+  if (!knownImeSubtype(original) || !knownImeSubtype(target))
+    throw new Error('BLOCKED_BY_ENV: cannot establish the original or requested keyboard language');
+  verifyKeyboard(original, original === target ? taps : [languageSwitch]);
+  if (target === original) return run();
+  const switchLanguage = async (desired) => {
+    adb('shell', 'input', 'tap', ...languageSwitch.map(String));
+    const deadline = Date.now() + 2000;
+    while (current() !== desired) {
+      if (Date.now() >= deadline) throw new Error('The requested keyboard language was not selected');
+      await delay(100);
+    }
+  };
+  let failure;
+  try {
+    await switchLanguage(target);
+    verifyKeyboard(target, taps);
+    return await run();
+  } catch (error) {
+    failure = { error };
+    throw error;
+  } finally {
+    try {
+      const active = current();
+      if (active !== original) {
+        if (active !== target) throw new Error('Keyboard language changed outside this proof');
+        verifyKeyboard(target, [languageSwitch]);
+        await switchLanguage(original);
+      }
+    } catch (error) {
+      throw new AggregateError(
+        failure ? [failure.error, error] : [error],
+        'BLOCKED_BY_ENV: could not verify restoration of the original keyboard language'
+      );
+    }
+  }
+}
+
 export function composerPinyinInput(values, scenarios) {
   if (!scenarios.some((c) => c.stress === 'pinyin')) return undefined;
   if (!values['pinyin-taps'])
@@ -807,7 +932,7 @@ export function composerPinyinInput(values, scenarios) {
     !Array.isArray(taps) ||
     taps.length < 2 ||
     !taps.every(point) ||
-    !/^-?\d+$/.test(subtype) ||
+    !knownImeSubtype(subtype) ||
     !point(languageSwitch)
   )
     throw new Error('Invalid Pinyin candidate or screen coordinates');
@@ -850,12 +975,11 @@ export function assertTopicCreationReceipt(receipt, expected) {
   if (value.writes !== 1 || value.attempts[expected.source] !== expected.status)
     throw new Error('Topic submission count or durable attempt status mismatch');
   const accepted = ['posted', 'enqueued'].includes(expected.status);
-  if (accepted ? !value.drafts[expected.source]?.empty : !value.drafts[expected.source]?.retained)
+  if (accepted ? value.drafts[expected.source]?.exists !== false : !value.drafts[expected.source]?.retained)
     throw new Error('Topic outcome did not preserve/clear the correct draft');
   if (sources.filter((source) => source !== expected.source).some((source) => !value.drafts[source]?.retained))
     throw new Error('Topic outcome changed another site draft');
-  if (accepted ? value.route === 'TopicComposer' : value.route !== 'TopicComposer')
-    throw new Error('Topic outcome route mismatch');
+  if (value.route !== settledTopicRoute(expected.status)) throw new Error('Topic outcome route mismatch');
   if (expected.source === 'yaohuo') {
     const fields = value.lastWrite?.fields || {};
     const kind = expected.kind || 'normal';
@@ -908,6 +1032,8 @@ export function assertTopicEditReceipt(receipt, expected) {
     Object.keys(value.attempts).length
   )
     throw new Error('Editing changed raw text, another draft or used an unmatched request');
+  if (!expected.title || (edit.status === 'saved' ? edit.savedTitle : edit.title) !== expected.title)
+    throw new Error('Edited topic title mismatch');
   if (expected.newerDraft) {
     if (
       edit.status !== 'saved' ||
@@ -919,8 +1045,7 @@ export function assertTopicEditReceipt(receipt, expected) {
     )
       throw new Error('The older edit receipt lost or dismissed a newer persisted revision');
   } else if (expected.noWrites) {
-    if (edit.writes !== 0 || edit.status || edit.title !== expected.title)
-      throw new Error('Editing draft was not retained without writes');
+    if (edit.writes !== 0 || edit.status) throw new Error('Editing draft was not retained without writes');
   } else if (
     edit.writes !== (expected.writes ?? 1) ||
     edit.status !== expected.status ||
@@ -978,6 +1103,8 @@ export function assertComposerSnapshotLimit(reply, expected) {
     reply?.type !== 'ERROR' ||
     reply.payload.requestId !== expected.requestId ||
     reply.payload.documentEpoch !== expected.documentEpoch ||
+    !Number.isSafeInteger(expected.beforeRevision) ||
+    !Number.isSafeInteger(reply.payload.revision) ||
     reply.payload.revision <= expected.beforeRevision ||
     reply.payload.code !== 'too-long'
   )
@@ -1013,19 +1140,38 @@ export function composerSafeTop(windowInsets, requireCutout = false) {
   return Math.max(Number(bar[1]), cutout);
 }
 
-export function assertTopicCreationKeyboardGeometry(nodes, windowInsets, keyboardShown) {
+function topicKeyboardWindow(windowInsets) {
   const display = windowInsets.match(/mDisplayFrame=Rect\(0, 0 - (\d+), (\d+)\)/);
   const ime = windowInsets.match(/type=ime[^\r\n]*?\bframe=\[0,(\d+)\]\[(\d+),(\d+)\][^\r\n]*?\bvisible=(true|false)/);
-  const navigation = windowInsets.match(/type=navigationBars[^\r\n]*?\bframe=\[0,(\d+)\]\[(\d+),(\d+)\]/);
-  if (!display || !ime || !navigation) throw new Error('Topic native window geometry unavailable');
+  if (!display || !ime) throw new Error('Topic native window geometry unavailable');
   if (!/mCurrentFocus=Window\{[^\r\n]*com\.wz\.reader\/com\.wz\.reader\.MainActivity\}/.test(windowInsets))
     throw new Error('Topic activity has not regained window focus');
   const width = Number(display[1]);
   const height = Number(display[2]);
   const imeVisible = ime[4] === 'true';
+  return { width, height, imeVisible, imeTop: Number(ime[1]), imeRight: Number(ime[2]), imeBottom: Number(ime[3]) };
+}
+
+export function assertPinyinKeyboard(windowInsets, keyboardSize, points) {
+  const { width, height, imeVisible, imeTop, imeRight, imeBottom } = topicKeyboardWindow(windowInsets);
+  if (
+    !imeVisible ||
+    width !== keyboardSize.width ||
+    height !== keyboardSize.height ||
+    imeRight !== width ||
+    imeBottom > height ||
+    points.some(([x, y]) => x >= imeRight || y < imeTop || y >= imeBottom)
+  )
+    throw new Error('BLOCKED_BY_ENV: cannot confirm the active Pinyin keyboard geometry');
+}
+
+export function assertTopicCreationKeyboardGeometry(nodes, windowInsets, keyboardShown) {
+  const { width, height, imeVisible, imeTop } = topicKeyboardWindow(windowInsets);
+  const navigation = windowInsets.match(/type=navigationBars[^\r\n]*?\bframe=\[0,(\d+)\]\[(\d+),(\d+)\]/);
+  if (!navigation) throw new Error('Topic native window geometry unavailable');
   if (imeVisible !== keyboardShown) throw new Error('Topic native IME visibility did not settle');
   const navigationTop = Number(navigation[1]);
-  const footerBottom = imeVisible ? Number(ime[1]) : navigationTop;
+  const footerBottom = imeVisible ? imeTop : navigationTop;
   const safeAreaBottom = footerBottom + height - navigationTop;
   const safeArea = nodes.find((node) => node.identifier === 'create-topic-safe-area')?.rect;
   const footer = nodes.find((node) => node.label === '发帖常用工具栏')?.rect;
@@ -1105,33 +1251,43 @@ export async function runComposerDeviceProof() {
   const before = readInstalledDeviceApk(adb, pkg);
   const ime = adb('shell', 'settings', 'get', 'secure', 'default_input_method');
   if (ime.includes('imehelper')) throw new Error('Select a real keyboard on the isolated device before running');
+  const originalSubtype = pinyin ? readImeSubtype(adb) : undefined;
+  if (pinyin && !knownImeSubtype(originalSubtype))
+    throw new Error('BLOCKED_BY_ENV: cannot establish the original keyboard language');
+  const restoreIme = () => {
+    if (pinyin) {
+      const active = adb('shell', 'settings', 'get', 'secure', 'default_input_method');
+      if (active === ime) return;
+      if (active !== 'com.callstack.agentdevice.imehelper/.TestInputMethodService')
+        throw new Error('BLOCKED_BY_ENV: keyboard changed outside the proof');
+    }
+    adb('shell', 'ime', 'set', ime);
+  };
   const windowAnimationScale = adb('shell', 'settings', 'get', 'global', 'window_animation_scale');
   const setWindowAnimationScale = (value) =>
     value === 'null'
       ? adb('shell', 'settings', 'delete', 'global', 'window_animation_scale')
       : adb('shell', 'settings', 'put', 'global', 'window_animation_scale', value);
-  for (const patch of readdirSync(path.join(root, 'patches')).filter((name) => name.endsWith('.patch')))
-    execFileSync('git', ['apply', '--reverse', '--check', '--whitespace=nowarn', path.join(root, 'patches', patch)], {
+  for (const patch of listDependencyPatches(root))
+    execFileSync('git', ['apply', '--reverse', '--check', '--whitespace=nowarn', '--', patch], {
       cwd: root,
       env,
       windowsHide: true
     });
   if (values.build) {
-    execFileSync(process.execPath, ['scripts/build-composer-editor.mjs'], {
-      cwd: root,
-      env,
-      stdio: 'inherit',
-      windowsHide: true
-    });
     const config = buildDeviceProof(root, {
       name: 'composer-proof',
       entryFile: entry,
       scheme: 'wzcomposerproof'
     });
     apk = config.apk;
-    artifact = checkAndroidArtifact(root, apk, { entry });
+    artifact = { ...config.artifact, scope: 'current' };
   }
-  const { certificate, firstInstallTime: installedAt } = installDeviceApk({
+  const {
+    certificate,
+    uid,
+    firstInstallTime: installedAt
+  } = installCheckedDeviceApk(root, artifact, {
     adb,
     pkg,
     apk,
@@ -1142,11 +1298,13 @@ export async function runComposerDeviceProof() {
     artifact,
     runnerHash: hash(readFileSync(fileURLToPath(import.meta.url))),
     expressionOracleHash: hash(readFileSync(path.join(root, 'scripts/composer-expression-geometry.mjs'))),
+    replays: {},
     apk,
     avd,
     serial: values.serial,
     installedAt,
     ime,
+    originalSubtype,
     windowAnimationScale,
     certificate,
     webView: adb('shell', 'dumpsys', 'webviewupdate'),
@@ -1174,10 +1332,13 @@ export async function runComposerDeviceProof() {
         '--state-dir',
         path.join(output, 'agent')
       ],
-      { capture, echoCapture: false, env }
+      { capture, echoCapture: false, env, cwd: root }
     );
-  const replay = (name, submitLabel, launcher = '打开测试回复', close = '收起回复') =>
-    agent(composerReplayArgs({ name, avd, submitLabel, launcher, close }));
+  const replay = (name, submitLabel, launcher = '打开测试回复', close = '收起回复') => {
+    const args = composerReplayArgs({ name, avd, submitLabel, launcher, close });
+    recordReplayInput(root, report.replays, path.resolve(root, args[1]));
+    return agent(args);
+  };
   const launch = (url) => {
     adb('shell', 'am', 'force-stop', pkg);
     adb('shell', 'am', 'start', '-n', `${pkg}/.MainActivity`, '-a', 'android.intent.action.VIEW', '-d', url);
@@ -1191,14 +1352,13 @@ export async function runComposerDeviceProof() {
     writeFileSync(path.join(directory, `${name}.png`), image);
     return PNG.sync.read(image);
   };
+  const readReceipt = () =>
+    readDeviceProofReceipt(() => adb('shell', 'run-as', pkg, 'cat', 'cache/composer-proof.json'));
   async function receipt(token, condition = () => true, timeout = 20000) {
     const deadline = Date.now() + timeout;
     let lastReceipt;
     while (Date.now() < deadline) {
-      let value;
-      try {
-        value = JSON.parse(adb('shell', 'run-as', pkg, 'cat', 'cache/composer-proof.json'));
-      } catch {}
+      const value = readReceipt();
       if (value?.token === token) lastReceipt = value;
       if (value?.token === token && condition(value)) {
         assertComposerReceipt(value, { token, buildId: artifact.buildId });
@@ -1214,10 +1374,13 @@ export async function runComposerDeviceProof() {
     if (!result.success || !Array.isArray(result.data?.nodes)) throw new Error('Native snapshot unavailable');
     return result.data.nodes;
   };
-  const verifyReopenedDraft = async (nodes, expected) => {
+  const readComposerDocument = async (nodes, requestId, expected = {}) => {
     const dom = await connectComposerImeDom(adb);
     try {
-      assertReopenedDraft(nodes, await dom.capture('read'), expected);
+      return assertComposerDocument(nodes, await dom.capture('read'), await dom.snapshot(requestId), {
+        requestId,
+        ...expected
+      });
     } finally {
       dom.close();
     }
@@ -1262,7 +1425,6 @@ export async function runComposerDeviceProof() {
     }
     replay('manual-close', submitLabel, launcher, closeLabel);
     const closed = await receipt(token, (value) => !value.visible && !value.keyboardShown);
-    assertComposerReceipt(closed, { token, buildId: artifact.buildId });
     if (closed.content !== expected || closed.requests !== 0 || closed.confirmations !== 0)
       throw new Error('Closing the long draft changed its content or sent it');
     replay('open-editor', submitLabel, launcher);
@@ -1332,12 +1494,17 @@ export async function runComposerDeviceProof() {
     agent(['wait', 'label="关闭"']);
     const dom = await connectComposerImeDom(adb);
     try {
-      const imageDeadline = Date.now() + 30000;
-      while ((await dom.expressions()).loadedImages === 0) {
-        if (Date.now() >= imageDeadline) throw new Error('Expression images did not load in the visible picker');
-        await delay(100);
-      }
-      const opened = assertComposerExpressionGeometry(await dom.expressions());
+      const waitForVisibleImage = async (category, previous) => {
+        const imageDeadline = Date.now() + 30000;
+        do {
+          const geometry = await dom.expressions();
+          if ((!category || geometry.category === category) && geometry.visibleLoadedImages > 0)
+            return assertComposerExpressionGeometry(geometry, previous);
+          await delay(100);
+        } while (Date.now() < imageDeadline);
+        throw new Error('Expression images did not load in the selected category');
+      };
+      const opened = await waitForVisibleImage();
       writeFileSync(path.join(directory, 'expressions-opened-geometry.json'), JSON.stringify(opened));
       const nativeNodes = verifyInsets('expressions-opened', false);
       capture(directory, 'expressions-opened');
@@ -1348,7 +1515,7 @@ export async function runComposerDeviceProof() {
         writeFileSync(path.join(directory, 'expressions-scrolled.json'), JSON.stringify(scrolled));
         capture(directory, 'expressions-scrolled');
         agent(['press', 'label="洋葱头"']);
-        const switched = assertComposerExpressionGeometry(await dom.expressions(), opened);
+        const switched = await waitForVisibleImage('洋葱头', opened);
         if (switched.scrollTop !== 0) throw new Error('Changed category did not start at the top');
         agent(['press', 'label="AC娘"']);
       } else {
@@ -1508,11 +1675,13 @@ export async function runComposerDeviceProof() {
           if (!editedInput?.ref) throw new Error('Chinese title input was not retained');
           agent(['press', `@${editedInput.ref}`]);
           await receipt(token, (value) => value.keyboardShown === true && value.topic?.edit?.title === title);
-          snapshot(directory, 'keyboard-shown');
+          const focusedEditor = snapshot(directory, 'keyboard-shown');
           capture(directory, 'keyboard-shown');
           adb('shell', 'input', 'keyevent', 'KEYCODE_ESCAPE');
           await receipt(token, (value) => value.keyboardShown === false);
           if (scenario.stress === 'restart') {
+            const before = await readComposerDocument(focusedEditor, `${token}-before-restart`);
+            if (!before.markdown.includes('原始正文')) throw new Error('Original topic body is missing');
             agent(['press', 'label="返回"']);
             await receipt(token, (value) => value.topic?.route === 'MainTabs');
             launch(`'wzcomposerproof://${token}?source=${scenario.source}&entry=topic-edit&stress=restart'`);
@@ -1523,6 +1692,8 @@ export async function runComposerDeviceProof() {
               (value) => value.topic?.route === 'TopicComposer' && value.topic?.edit?.title === title
             );
             assertTopicEditReceipt(restored, { token, buildId: artifact.buildId, noWrites: true, title });
+            const editor = await waitForTopicEditor(directory, 'restored-editor', scenario.source, { title });
+            await readComposerDocument(editor, `${token}-after-restart`, { markdown: before.markdown });
             writeFileSync(path.join(directory, 'restored.json'), JSON.stringify(restored));
           } else if (scenario.stress === 'newer-draft') {
             agent(['press', 'label="保存修改"']);
@@ -1538,7 +1709,9 @@ export async function runComposerDeviceProof() {
             );
             assertTopicEditReceipt(resumed, { token, buildId: artifact.buildId, newerDraft: true, title });
             const editor = await waitForTopicEditor(directory, 'reopened-editor', scenario.source, { title });
-            await verifyReopenedDraft(editor, '另一页在旧回执返回前保存的新正文');
+            await readComposerDocument(editor, `${token}-newer-draft`, {
+              plainText: '另一页在旧回执返回前保存的新正文'
+            });
             writeFileSync(path.join(directory, 'reopened-newer-body.json'), JSON.stringify(resumed));
           } else {
             agent(['press', 'label="保存修改"']);
@@ -1549,7 +1722,7 @@ export async function runComposerDeviceProof() {
                 value.topic?.edit?.status === status &&
                 (status === 'saved' ? value.topic.route === 'MainTabs' : value.topic.route === 'TopicComposer')
             );
-            assertTopicEditReceipt(settled, { token, buildId: artifact.buildId, status });
+            assertTopicEditReceipt(settled, { token, buildId: artifact.buildId, status, title });
             writeFileSync(path.join(directory, 'settled.json'), JSON.stringify(settled));
             if (status === 'saved') {
               agent(['press', 'text="编辑测试主帖"']);
@@ -1580,7 +1753,13 @@ export async function runComposerDeviceProof() {
                   value.topic?.edit?.status === 'saved' &&
                   value.topic.route === 'MainTabs'
               );
-              assertTopicEditReceipt(repeated, { token, buildId: artifact.buildId, status, writes: 2 });
+              assertTopicEditReceipt(repeated, {
+                token,
+                buildId: artifact.buildId,
+                status,
+                writes: 2,
+                title: nextTitle
+              });
               writeFileSync(path.join(directory, 'repeated.json'), JSON.stringify(repeated));
             }
           }
@@ -1726,16 +1905,17 @@ export async function runComposerDeviceProof() {
           } else if (scenario.stress === 'pinyin') {
             // The coordinates come from the current device's Pinyin keyboard, including the candidate tap.
             const { expected, taps, subtype, languageSwitch } = pinyin;
-            if (adb('shell', 'settings', 'get', 'secure', 'default_input_method') !== ime)
-              adb('shell', 'ime', 'set', ime);
+            restoreIme();
             replay('topic-focus-body', '发布');
             await receipt(token, (value) => value.keyboardShown);
             // The RN keyboard receipt can precede Gboard's final on-screen button positions.
             let previousKeys;
+            let keyboardSize;
             let stableSince = Date.now();
             const keyboardDeadline = stableSince + 5000;
             do {
               const screen = capture(directory, 'pinyin-keyboard');
+              keyboardSize = { width: screen.width, height: screen.height };
               const rowBytes = screen.width * 4;
               const keys = hash(
                 screen.data.subarray(
@@ -1750,36 +1930,41 @@ export async function runComposerDeviceProof() {
               if (Date.now() >= keyboardDeadline) throw new Error('Gboard key rows did not stop moving');
               await delay(100);
             } while (true);
-            const readSubtype = () => adb('shell', 'settings', 'get', 'secure', 'selected_input_method_subtype');
-            if (readSubtype() !== String(subtype)) {
-              adb('shell', 'input', 'tap', ...languageSwitch.map(String));
-              const deadline = Date.now() + 2000;
-              while (Date.now() < deadline && readSubtype() !== String(subtype)) await delay(100);
-            }
-            if (readSubtype() !== String(subtype)) throw new Error('The configured Pinyin language is not selected');
-            const dom = await connectComposerImeDom(adb);
-            const evidence = { ime, subtype: readSubtype(), expected };
-            try {
-              const original = await dom.snapshot(`${token}-before-pinyin`);
-              const before = original.payload.snapshot.markdown;
-              await dom.capture('start');
-              for (const [x, y] of taps) {
-                adb('shell', 'input', 'tap', String(x), String(y));
-                await delay(180);
+            const checkKeyboard = (points) => {
+              const state = readReceipt();
+              assertComposerReceipt(state, { token, buildId: artifact.buildId });
+              if (!state.keyboardShown || state.topic?.route !== 'TopicComposer')
+                throw new Error('BLOCKED_BY_ENV: cannot confirm the active composer keyboard');
+              assertPinyinKeyboard(adb('shell', 'dumpsys', 'window'), keyboardSize, points);
+            };
+            await withPinyinLanguage(
+              { adb, ime, original: originalSubtype, subtype, languageSwitch, taps, checkKeyboard },
+              async () => {
+                const evidence = { ime, subtype: readImeSubtype(adb), expected };
+                await withComposerDomEvidence(
+                  await connectComposerImeDom(adb),
+                  () => writeFileSync(path.join(directory, 'pinyin.json'), JSON.stringify(evidence, null, 2)),
+                  async (dom) => {
+                    const original = await dom.snapshot(`${token}-before-pinyin`);
+                    const before = original.payload.snapshot.markdown;
+                    await dom.capture('start');
+                    for (const [x, y] of taps) {
+                      adb('shell', 'input', 'tap', String(x), String(y));
+                      await delay(180);
+                    }
+                    const reply = await dom.snapshot(`${token}-after-pinyin`);
+                    const after = reply.payload.snapshot.markdown;
+                    const observation = await dom.capture('stop');
+                    evidence.events = observation.events;
+                    if (adb('shell', 'settings', 'get', 'secure', 'default_input_method') !== ime)
+                      throw new Error('Input method changed during candidate selection');
+                    assertChineseImeCommit(before, after, expected, observation.events);
+                    await receipt(token, (value) => value.topic?.drafts[scenario.source]?.body === after);
+                    result.chineseCandidate = expected;
+                  }
+                );
               }
-              const reply = await dom.snapshot(`${token}-after-pinyin`);
-              const after = reply.payload.snapshot.markdown;
-              const observation = await dom.capture('stop');
-              evidence.events = observation.events;
-              if (adb('shell', 'settings', 'get', 'secure', 'default_input_method') !== ime)
-                throw new Error('Input method changed during candidate selection');
-              assertChineseImeCommit(before, after, expected, observation.events);
-              await receipt(token, (value) => value.topic?.drafts[scenario.source]?.body === after);
-              result.chineseCandidate = expected;
-            } finally {
-              dom.close();
-              writeFileSync(path.join(directory, 'pinyin.json'), JSON.stringify(evidence, null, 2));
-            }
+            );
           }
           if (scenario.stress === 'image-gestures') {
             const dom = await connectComposerImeDom(adb);
@@ -1887,48 +2072,52 @@ export async function runComposerDeviceProof() {
             await verifyGeometry('keyboard-restored', true);
             replay('topic-panel-close', '发布');
             await verifyGeometry('after-panel-close', false);
-            const longDom = await connectComposerImeDom(adb);
             const evidence = {
               input: '100 ASCII lines with the automation input method',
               originalIme: ime,
               phase: 'input'
             };
-            try {
-              await longDom.capture('start');
-              agent(['open', pkg, '--test-ime']);
-              replay('topic-focus-body', '发布');
-              agent(['type', 'Long draft line\n'.repeat(100)]);
-              adb('shell', 'ime', 'set', ime);
-              const reply = await longDom.snapshot(`${token}-long`);
-              const retainedLines =
-                reply.type === 'SNAPSHOT'
-                  ? reply.payload.snapshot.markdown.split(/\r?\n/).filter((line) => line.includes('Long draft line'))
-                      .length
-                  : 0;
-              evidence.retainedLines = retainedLines;
-              if (retainedLines !== 100) throw new Error(`Long editor retained ${retainedLines} of 100 input lines`);
-              evidence.phase = 'hide-keyboard';
-              agent(['press', 'label="文字格式"']);
-              await receipt(token, (value) => value.keyboardShown === false);
-              evidence.phase = 'hit-format-control';
-              await verifyTopicFormatPanel(directory, 'long-format-panel', true, longDom);
-              evidence.phase = 'ready';
-            } finally {
-              try {
-                const observed = await longDom.capture('stop');
-                evidence.events = observed.events;
-                evidence.selection = observed.selection;
-                evidence.panel = await longDom.evaluate(`(${captureTopicFormatPanel.toString()})(document)`);
-                evidence.ime = adb('shell', 'settings', 'get', 'secure', 'default_input_method');
-                const windowState = adb('shell', 'dumpsys', 'window');
-                evidence.imeVisible = windowState.match(/type=ime[^\r\n]*?\bvisible=(true|false)/)?.[1] ?? null;
-              } catch (captureError) {
-                evidence.captureError = captureError.message;
-              } finally {
-                writeFileSync(path.join(directory, 'long-panel-input.json'), JSON.stringify(evidence, null, 2));
-                longDom.close();
+            await withComposerDomEvidence(
+              await connectComposerImeDom(adb),
+              () => writeFileSync(path.join(directory, 'long-panel-input.json'), JSON.stringify(evidence, null, 2)),
+              async (longDom) => {
+                try {
+                  await longDom.capture('start');
+                  agent(['open', pkg, '--test-ime']);
+                  replay('topic-focus-body', '发布');
+                  agent(['type', 'Long draft line\n'.repeat(100)]);
+                  adb('shell', 'ime', 'set', ime);
+                  const reply = await longDom.snapshot(`${token}-long`);
+                  const retainedLines =
+                    reply.type === 'SNAPSHOT'
+                      ? reply.payload.snapshot.markdown
+                          .split(/\r?\n/)
+                          .filter((line) => line.includes('Long draft line')).length
+                      : 0;
+                  evidence.retainedLines = retainedLines;
+                  if (retainedLines !== 100)
+                    throw new Error(`Long editor retained ${retainedLines} of 100 input lines`);
+                  evidence.phase = 'hide-keyboard';
+                  agent(['press', 'label="文字格式"']);
+                  await receipt(token, (value) => value.keyboardShown === false);
+                  evidence.phase = 'hit-format-control';
+                  await verifyTopicFormatPanel(directory, 'long-format-panel', true, longDom);
+                  evidence.phase = 'ready';
+                } finally {
+                  try {
+                    const observed = await longDom.capture('stop');
+                    evidence.events = observed.events;
+                    evidence.selection = observed.selection;
+                    evidence.panel = await longDom.evaluate(`(${captureTopicFormatPanel.toString()})(document)`);
+                    evidence.ime = adb('shell', 'settings', 'get', 'secure', 'default_input_method');
+                    const windowState = adb('shell', 'dumpsys', 'window');
+                    evidence.imeVisible = windowState.match(/type=ime[^\r\n]*?\bvisible=(true|false)/)?.[1] ?? null;
+                  } catch (captureError) {
+                    evidence.captureError = captureError instanceof Error ? captureError.message : String(captureError);
+                  }
+                }
               }
-            }
+            );
             const longFormatNodes = snapshot(directory, 'long-format-panel');
             capture(directory, 'long-format-panel');
             if (!longFormatNodes.some((node) => String(node.value || node.label || '').includes('Long draft line')))
@@ -2186,7 +2375,6 @@ export async function runComposerDeviceProof() {
                 assertComposerSnapshotLimit(reply, { ...expected, requestId });
               }
               const settled = await receipt(token);
-              assertComposerReceipt(settled, { token, buildId: artifact.buildId });
               if (settled.requests !== 0 || settled.confirmations !== 0)
                 throw new Error('Snapshot limit proof unexpectedly dispatched a POST');
               result.snapshotLimit = {
@@ -2260,6 +2448,7 @@ export async function runComposerDeviceProof() {
                 dom = await connectComposerImeDom(adb);
                 evidence.beforeDom = await dom.capture('start');
                 saveEvidence();
+                assertComposerInputMode(evidence.beforeDom, mode);
                 phase('native-input');
                 inputStarted = Date.now();
                 evidence.batches = injectComposerImeInput(adb, input);
@@ -2267,6 +2456,7 @@ export async function runComposerDeviceProof() {
                 // Collect immediately after key injection, before polling can hide selection changes.
                 evidence.afterInputDom = await dom.capture('read');
                 saveEvidence();
+                assertComposerInputMode(evidence.afterInputDom, mode);
                 phase('wait-edited-receipt');
                 edited = await imeReceipt(
                   (value) => value.content.length === imeContent.length + input.length && value.content.includes(input)
@@ -2275,6 +2465,7 @@ export async function runComposerDeviceProof() {
                 evidence.diff = composerImeEditEvidence(imeContent, edited.content, input);
                 evidence.settledDom = await dom.capture('stop');
                 saveEvidence();
+                assertComposerInputMode(evidence.settledDom, mode);
                 assertComposerImeEdit(imeContent, edited.content, input);
               } catch (error) {
                 evidence.error = error.message;
@@ -2333,7 +2524,6 @@ export async function runComposerDeviceProof() {
               checkpoint.elapsedMs = Date.now() - started;
               result.ime.completedCycles = cycle;
               phase('cycle-complete');
-              persist();
               console.log(`${scenario.id}: cycle ${cycle}/${imeLimits.cycles}, ${imeContent.length} document chars`);
             }
           }
@@ -2363,8 +2553,11 @@ export async function runComposerDeviceProof() {
           const windowInsets = adb('shell', 'dumpsys', 'window');
           writeFileSync(path.join(directory, 'window-insets.txt'), windowInsets);
           const opened = snapshot(directory, 'opened');
+          if (!scenario.stress && scenario.entry === 'reply') {
+            const document = await readComposerDocument(opened, `${token}-before-submit`, { mode: scenario.mode });
+            result.submissionMode = document.mode;
+          }
           if (scenario.presentation === 'fullscreen') {
-            result.fullscreenError = undefined;
             try {
               result.safeTop = composerSafeTop(windowInsets, values['require-cutout']);
               assertComposerFullscreen(opened, capture(directory, 'fullscreen'), result.safeTop);
@@ -2404,12 +2597,10 @@ export async function runComposerDeviceProof() {
             replay('open-editor', submitLabel, message ? '继续编辑私信草稿' : launcher);
             await receipt(token, (value) => value.keyboardShown);
             const retained = snapshot(directory, 'retained');
-            if (message && scenario.source === 'yaohuo') {
-              if (!retained.some((node) => node.label?.includes('Local mock reply; never sent.')))
-                throw new Error('Reopened failed draft is missing');
-            } else {
-              await verifyReopenedDraft(retained, 'Local mock reply; never sent.');
-            }
+            if (message && scenario.source === 'yaohuo')
+              assertNativeMessageDraft(retained, 'Local mock reply; never sent.');
+            else
+              await readComposerDocument(retained, `${token}-retained`, { plainText: 'Local mock reply; never sent.' });
             replay('submit', submitLabel);
           }
           const settled = await receipt(
@@ -2439,8 +2630,8 @@ export async function runComposerDeviceProof() {
           );
           await receipt(token, (value) => value.keyboardShown);
           const reopened = snapshot(directory, 'reopened');
-          if (reopened.some((node) => node.label?.includes('Local mock reply; never sent.')))
-            throw new Error('Sent document returned on reopen');
+          if (message && scenario.source === 'yaohuo') assertNativeMessageDraft(reopened, '');
+          else await readComposerDocument(reopened, `${token}-reopened`, { plainText: '' });
           replay('manual-close', submitLabel, launcher, scenario.entry === 'edit' ? '收起回复' : closeLabel);
           result.reopenedEmpty = true;
           if (result.fullscreenError) throw new Error(result.fullscreenError);
@@ -2462,11 +2653,11 @@ export async function runComposerDeviceProof() {
           evidence: blocked
             ? {}
             : {
-                receipt: () =>
-                  writeFileSync(
-                    path.join(directory, 'failure-receipt.json'),
-                    adb('shell', 'run-as', pkg, 'cat', 'cache/composer-proof.json')
-                  ),
+                receipt: () => {
+                  const failure = readReceipt();
+                  assertComposerReceipt(failure, { token, buildId: artifact.buildId });
+                  writeFileSync(path.join(directory, 'failure-receipt.json'), JSON.stringify(failure));
+                },
                 screenshot: () => capture(directory, 'failure')
               }
         });
@@ -2489,7 +2680,15 @@ export async function runComposerDeviceProof() {
           if (!String(error?.stderr).includes('SESSION_NOT_FOUND')) throw error;
         }
       },
-      () => adb('shell', 'ime', 'set', ime),
+      restoreIme,
+      () => {
+        if (!pinyin) return;
+        report.restoredIme = adb('shell', 'settings', 'get', 'secure', 'default_input_method');
+        report.restoredSubtype = readImeSubtype(adb);
+        writeFileSync(path.join(output, 'results.json'), JSON.stringify(report, null, 2));
+        if (report.restoredIme !== ime || report.restoredSubtype !== originalSubtype)
+          throw new Error('BLOCKED_BY_ENV: original keyboard and language restoration unconfirmed');
+      },
       () => setWindowAnimationScale(windowAnimationScale)
     ]);
   }
@@ -2497,6 +2696,7 @@ export async function runComposerDeviceProof() {
   const checks = chosen.map((scenario) => scenario.id);
   const skipped = checks.slice(report.results.length);
   const status = blocked ? 'BLOCKED_BY_ENV' : failed.length || skipped.length ? 'FAIL' : 'PASS';
+  if (status === 'PASS') checkReplayInputs(root, report.replays);
   writeFileSync(
     path.join(output, 'summary.json'),
     JSON.stringify(
@@ -2511,7 +2711,10 @@ export async function runComposerDeviceProof() {
           artifact,
           imeLimits,
           runnerHash: report.runnerHash,
+          expressionOracleHash: report.expressionOracleHash,
+          replays: report.replays,
           toolVersion,
+          installation: evidenceKey([uid, installedAt]),
           device: evidenceKey([report.serial, report.avd, report.ime, report.webView, report.fontScale, report.size])
         }
       }),

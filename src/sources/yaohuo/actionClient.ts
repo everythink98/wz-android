@@ -1,13 +1,17 @@
 import { YAOHUO_REPLY_DELETE_PATH, type YaohuoActionRequest } from './actionRequest';
+import { isCanceledRequest } from '@/platform/network/errors';
+import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import {
   fetchWithTimeout,
+  readTextResponse,
   withSingleShotRequest,
   withUploadTransport,
   type Fetcher,
   type RequestOptions
 } from '@/platform/network/request';
-import { elementText, isRecord, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import {
   parseYaohuoFavoriteRecordId,
@@ -17,12 +21,7 @@ import {
 } from './topicParser';
 import { getYaohuoFavoriteState } from './reader';
 import { yaohuoCount } from './normalization';
-import {
-  checkYaohuoChallenge,
-  ensureYaohuoHtmlLoggedIn,
-  yaohuoLoginRequiredError,
-  yaohuoLoginRequirementReason
-} from './sessionParser';
+import { checkYaohuoChallenge, yaohuoLoginRequiredError, yaohuoLoginRequirementReason } from './sessionParser';
 import {
   YAOHUO_BASE_URL,
   YAOHUO_BBS_REFERER,
@@ -33,7 +32,7 @@ import {
   matchesYaohuoParameter,
   requireYaohuoRequestUrl,
   yaohuoFavoriteForm,
-  yaohuoReceiptTip,
+  yaohuoReceiptTips,
   yaohuoReplyForm
 } from './protocol';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
@@ -91,7 +90,7 @@ function actionLoginError(reason: 'expired' | 'verification') {
 
 function actionMessage(html: string, action?: 'reply' | 'vote'): YaohuoActionResult {
   const root = parseHtml(html);
-  const tip = yaohuoReceiptTip(root);
+  const [tip] = yaohuoReceiptTips(root);
   const text = tip
     ? elementText(tip)
     : root.querySelector('.bbscontent, .recontent, .post-content, .list-reply, blockquote, form, nav, a[href]')
@@ -121,7 +120,7 @@ function messageReplyResult(html: string, ajax: boolean): YaohuoActionResult {
     if (rejection) throw Object.assign(new Error(rejection), { serverRejected: true });
   }
   const root = parseHtml(html);
-  const tip = yaohuoReceiptTip(root);
+  const [tip] = yaohuoReceiptTips(root);
   const message = elementText(tip);
   assertYaohuoActionSuccess(message, Boolean(tip));
   return message === '发送信息成功！'
@@ -249,9 +248,8 @@ function actionJsonResult(
     throw Object.assign(new Error(message || '收藏验证已过期，请刷新后重试'), { serverRejected: true });
   }
   if (record.ok === true) {
-    const payload = record.data && typeof record.data === 'object' ? (record.data as Record<string, unknown>) : null;
-    const rawFavId = payload && 'favId' in payload && payload.favId != null ? String(payload.favId) : undefined;
-    const favoriteId = yaohuoCount(rawFavId);
+    const value = isRecord(record.data) ? record.data.favId : undefined;
+    const favoriteId = typeof value === 'string' || typeof value === 'number' ? yaohuoCount(String(value)) : undefined;
     return {
       status: 'confirmed',
       message: message || (code === 'REPEAT' ? '已收藏' : '收藏成功'),
@@ -292,6 +290,8 @@ async function reconcileYaohuoFavoriteId({
       if (state?.bookmarked && state.bookmarkId) return state.bookmarkId;
     } catch (error) {
       if (signal?.aborted) throw error;
+      // The write already returned without an ID. A stopped lookup leaves the result unconfirmed.
+      if (isCanceledRequest(error) || sourceErrorFromUnknown('yaohuo', error).kind !== 'ordinary') return undefined;
     }
   }
   try {
@@ -313,21 +313,11 @@ function isFavoriteDeleteRequest(request: YaohuoActionRequest, url: URL) {
 }
 
 function favoriteDeleteMessage(text: string) {
-  let result: unknown;
-  try {
-    result = JSON.parse(text);
-  } catch {
-    throw new Error('取消收藏结果无法确认，请刷新原帖核对');
-  }
-  if (!result || typeof result !== 'object' || !('success' in result))
-    throw new Error('取消收藏结果无法确认，请刷新原帖核对');
+  const result = actionJson(text);
+  if (!result || !('success' in result)) throw new Error('取消收藏结果无法确认，请刷新原帖核对');
   if (result.success !== true) {
     throw Object.assign(
-      new Error(
-        'message' in result && typeof result.message === 'string' && result.message.trim()
-          ? result.message.trim()
-          : '取消收藏失败'
-      ),
+      new Error(typeof result.message === 'string' && result.message.trim() ? result.message.trim() : '取消收藏失败'),
       { serverRejected: result.success === false }
     );
   }
@@ -373,8 +363,12 @@ async function fetchYaohuoActionHtml({
     : multipart
       ? withUploadTransport(init, {})
       : init;
-  const response = await fetchWithTimeout(url, transport, { fetcher, signal, timeoutMs });
-  const html = await response.text();
+  const { response, text: html } = await fetchWithTimeout(
+    url,
+    transport,
+    { fetcher, signal, timeoutMs },
+    readTextResponse
+  );
   checkYaohuoChallenge(response, html);
   const responseUrl = response.url || '';
   const contentType = response.headers.get('content-type') || '';
@@ -405,40 +399,52 @@ async function fetchYaohuoActionHtml({
   return { html, responseUrl, contentType, status: response.status };
 }
 
+function floorPage(topicId: string, classId: string, floor: string) {
+  const path = `/bbs/book_re.aspx?${new URLSearchParams({ id: topicId, classid: classId, tofloor: floor })}`;
+  function resolve(responseUrl: string) {
+    const href = requireYaohuoRequestUrl(responseUrl || path);
+    const url = new URL(href);
+    if (
+      YAOHUO_REPLY_PATH_PATTERN.test(url.pathname) &&
+      matchesYaohuoParameter(url.searchParams, 'id', topicId) &&
+      matchesYaohuoParameter(url.searchParams, 'classid', classId, true) &&
+      matchesYaohuoParameter(url.searchParams, 'tofloor', floor, true)
+    )
+      return href;
+  }
+  return { path, resolve };
+}
+
 export async function runYaohuoAction({
   request,
   fetcher = fetch,
+  submit = fetcher,
   signal,
   timeoutMs,
   trace
 }: RequestOptions & {
   request: YaohuoActionRequest;
+  submit?: Fetcher;
   trace?: DiagnosticTrace;
 }): Promise<YaohuoActionResult> {
   const requestUrl = new URL(request.path, YAOHUO_BASE_URL);
   const access = { fetcher, signal, timeoutMs };
+  // Form reads and receipt lookups must not change the submission's delivery evidence.
+  const submission = { fetcher: submit, signal, timeoutMs };
   if (YAOHUO_REPLY_DELETE_PATH_PATTERN.test(requestUrl.pathname) || request.replyDeletion) {
     const target = request.replyDeletion;
     if (!target || request.method !== 'POST' || request.path !== YAOHUO_REPLY_DELETE_PATH)
       throw new Error('妖火删除目标不正确');
     const { topicId, classId, floor } = target;
-    const query = new URLSearchParams({ id: topicId, classid: classId, tofloor: String(floor) });
-    const path = `/bbs/book_re.aspx?${query}`;
-    const page = await readUncachedActionPage(path, access);
-    const location = new URL(requireYaohuoRequestUrl(page.responseUrl || path));
-    if (
-      !YAOHUO_REPLY_PATH_PATTERN.test(location.pathname) ||
-      !matchesYaohuoParameter(location.searchParams, 'id', topicId) ||
-      !matchesYaohuoParameter(location.searchParams, 'classid', classId, true) ||
-      !matchesYaohuoParameter(location.searchParams, 'tofloor', String(floor), true)
-    )
-      throw new Error('妖火目标楼层已变化，请刷新后重试');
+    const location = floorPage(topicId, classId, String(floor));
+    const page = await readUncachedActionPage(location.path, access);
+    if (!location.resolve(page.responseUrl)) throw new Error('妖火目标楼层已变化，请刷新后重试');
     const root = parseHtml(page.html);
     if (hasYaohuoRequiresCaptchaScript(root)) throw actionLoginError('verification');
-    const referer = YAOHUO_BASE_URL + path;
+    const referer = YAOHUO_BASE_URL + location.path;
     const body = yaohuoReplyDeletionBody(root, referer, target);
     const response = await fetchYaohuoActionHtml({
-      ...access,
+      ...submission,
       request: { ...request, body, headers: { ...request.headers, referer } }
     });
     if (response.responseUrl && response.responseUrl !== requestUrl.href)
@@ -498,7 +504,7 @@ export async function runYaohuoAction({
       });
     if (!multipart) throw new Error('无法确认妖火文件回复表单，请刷新后重试');
     const { html, responseUrl, contentType } = await fetchYaohuoActionHtml({
-      ...access,
+      ...submission,
       request: { ...request, path: YAOHUO_FILE_REPLY_PATH, headers: { ...request.headers, referer } },
       multipart
     });
@@ -540,17 +546,10 @@ export async function runYaohuoAction({
     if (expectedBoard && classId && expectedBoard !== classId) throw new Error('妖火主题版块已变化，请刷新后重试');
     if (floor || authorId) {
       if (!isSameOrigin || !classId || !floor || !authorId) throw new Error('无法确认妖火定向回复目标');
-      const pagePath = `/bbs/book_re.aspx?${new URLSearchParams({ id: topicId, classid: classId, tofloor: floor })}`;
-      const page = await readForm(pagePath);
-      const pageUrl = requireYaohuoRequestUrl(page.responseUrl || pagePath);
-      const pageLocation = new URL(pageUrl);
-      if (
-        !YAOHUO_REPLY_PATH_PATTERN.test(pageLocation.pathname) ||
-        !matchesYaohuoParameter(pageLocation.searchParams, 'id', topicId) ||
-        !matchesYaohuoParameter(pageLocation.searchParams, 'classid', classId, true) ||
-        !matchesYaohuoParameter(pageLocation.searchParams, 'tofloor', floor, true)
-      )
-        throw new Error('妖火定向回复楼层页面不一致');
+      const location = floorPage(topicId, classId, floor);
+      const page = await readForm(location.path);
+      const pageUrl = location.resolve(page.responseUrl);
+      if (!pageUrl) throw new Error('妖火定向回复楼层页面不一致');
       const links = parseHtml(page.html)
         .querySelectorAll('a.replyicon[href]')
         .flatMap((link) => {
@@ -716,20 +715,18 @@ export async function runYaohuoAction({
     const topic = await readUncachedActionPage(path, access);
     const url = topic.responseUrl || `${YAOHUO_BASE_URL}${path}`;
     const isSameOrigin = !topic.responseUrl || isYaohuoRequestUrl(topic.responseUrl);
-    ensureYaohuoHtmlLoggedIn(topic.html, url);
     const root = parseHtml(topic.html);
     if (extractYaohuoTopicParts(url).id !== id || yaohuoTopicCategoryId(root, id, url) !== classId)
       throw new Error('原站未确认妖火收藏目标或版块，请刷新主题后重试');
     favoriteTopicTitle = yaohuoTopicHeader(root).title;
     const favForm = yaohuoFavoriteForm(root, id, classId, url);
-    const token = favForm?.fields.get('__CSRFToken')?.trim();
     if (trace)
       markDiagnosticStage(trace, 'credential', {
         source: 'yaohuo',
-        hasCsrfToken: Boolean(token),
+        hasCsrfToken: Boolean(favForm),
         isSameOrigin
       });
-    if (!favForm || !token || !isSameOrigin) {
+    if (!favForm || !isSameOrigin) {
       throw new Error('无法读取妖火收藏验证信息，请刷新后重试');
     }
     const actionUrl = new URL(favForm.action.href);
@@ -750,22 +747,8 @@ export async function runYaohuoAction({
     const tokenPath = '/bbs/favlist.aspx?action=csrftoken&siteid=1000';
     const tokenResponse = await readUncachedActionPage(tokenPath, access, { accept: 'application/json' });
     const isSameOrigin = !tokenResponse.responseUrl || isFavoriteSuccessUrl(tokenResponse.responseUrl);
-    let token = '';
-    try {
-      const data: unknown = JSON.parse(tokenResponse.html);
-      if (
-        data &&
-        typeof data === 'object' &&
-        'success' in data &&
-        data.success === true &&
-        'token' in data &&
-        typeof data.token === 'string'
-      ) {
-        token = data.token.trim();
-      }
-    } catch {
-      token = '';
-    }
+    const data = actionJson(tokenResponse.html);
+    const token = data?.success === true && typeof data.token === 'string' ? data.token.trim() : '';
     if (trace)
       markDiagnosticStage(trace, 'credential', { source: 'yaohuo', hasCsrfToken: Boolean(token), isSameOrigin });
     if (!token || !isSameOrigin) throw new Error('无法读取妖火收藏验证信息，请刷新后重试');
@@ -773,7 +756,7 @@ export async function runYaohuoAction({
     body.set('__CSRFToken', token);
     request = { ...request, body: body.toString() };
   }
-  const { html, responseUrl, contentType, status } = await fetchYaohuoActionHtml({ ...access, request });
+  const { html, responseUrl, contentType, status } = await fetchYaohuoActionHtml({ ...submission, request });
 
   if (isFavoriteDelete) {
     if (responseUrl && !isFavoriteSuccessUrl(responseUrl))

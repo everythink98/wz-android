@@ -16,7 +16,7 @@ const require = createRequire(import.meta.url);
 const { SourceMapGenerator } = require('source-map');
 const plugin = require('../../plugins/withDiagnosticJournal');
 
-function archivedFixture(isolated = false) {
+function archivedFixture(isolated = false, variant = '') {
   const root = temporaryDirectory('wz-diagnostic-symbols-');
   const androidDir = path.join(root, 'android');
   mkdirSync(androidDir, { recursive: true });
@@ -37,7 +37,7 @@ function archivedFixture(isolated = false) {
   map.addMapping({
     generated: { line: 1, column: 91827 },
     original: { line: 12, column: 4 },
-    source: 'app.ts',
+    source: `app${variant}.ts`,
     name: 'loadTopic'
   });
   writeFileSync(path.join(sourceMapDirectory, 'index.android.bundle.map'), map.toString());
@@ -45,7 +45,7 @@ function archivedFixture(isolated = false) {
     path.join(mappingDirectory, 'mapping.txt'),
     [
       '# compiler: R8',
-      'com.wz.reader.CrashOrigin -> a.b:',
+      `com.wz.reader.CrashOrigin${variant} -> a.b:`,
       '# {"id":"sourceFile","fileName":"CrashOrigin.kt"}',
       '    1:1:void cause():42:42 -> a',
       '    1:1:void outer():99 -> a',
@@ -53,7 +53,7 @@ function archivedFixture(isolated = false) {
     ].join('\n')
   );
   const apk = path.join(root, 'test.apk');
-  writeFileSync(apk, 'apk');
+  writeFileSync(apk, 'apk' + variant);
   const options = {
     rootDir: root,
     appBuildDir,
@@ -113,18 +113,24 @@ describe('diagnostic build evidence', () => {
 
   it('publishes a single consistent artifact set when conflicting archives race for a new build ID', async () => {
     const first = archivedFixture();
-    const second = archivedFixture();
-    writeFileSync(path.join(second.root, 'test.apk'), 'different APK');
+    const second = archivedFixture(false, 'Other');
     const rootDir = temporaryDirectory('wz-symbol-publish-');
+    const published = path.join(rootDir, 'diagnostic-symbols', first.buildId);
     const barrier = new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT);
     const workerCode = `
       const { workerData, parentPort } = require('node:worker_threads');
       const fs = require('node:fs');
       const slots = new Int32Array(workerData.barrier);
       function meet(index) {
-        if (Atomics.add(slots, index, 1) === 0) Atomics.wait(slots, index, 1, 5000);
-        else Atomics.notify(slots, index);
+        if (Atomics.add(slots, index, 1) === 0) {
+          if (Atomics.wait(slots, index, 1, 5000) === 'timed-out') throw Error('Missing competing publisher');
+        } else Atomics.notify(slots, index);
       }
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (to === workerData.published) meet(0);
+        return rename(from, to);
+      };
       const exists = fs.existsSync;
       fs.existsSync = (file) => {
         const found = exists(file);
@@ -133,7 +139,6 @@ describe('diagnostic build evidence', () => {
       };
       require('node:module').syncBuiltinESMExports();
       import(workerData.module).then(({ archiveDiagnosticSymbols }) => {
-        meet(0);
         archiveDiagnosticSymbols(workerData.options);
         parentPort.postMessage('published');
       }).catch((error) => parentPort.postMessage(error.message));
@@ -145,7 +150,8 @@ describe('diagnostic build evidence', () => {
           workerData: {
             barrier,
             module: pathToFileURL(path.resolve('scripts/diagnostic-symbols.mjs')).href,
-            manifest: path.join(rootDir, 'diagnostic-symbols', first.buildId, 'manifest.json'),
+            published,
+            manifest: path.join(published, 'manifest.json'),
             options: { ...source.options, rootDir, buildId: first.buildId }
           }
         });
@@ -153,16 +159,21 @@ describe('diagnostic build evidence', () => {
         worker.on('error', reject);
       });
     const results = await Promise.all([archive(first), archive(second)]);
-    expect(results.sort()).toEqual(['Diagnostic build identity already has different artifacts.', 'published']);
+    expect(new Int32Array(barrier)[0]).toBe(2);
+    expect([...results].sort()).toEqual(['Diagnostic build identity already has different artifacts.', 'published']);
+    const winner = results[0] === 'published' ? first : second;
+    for (const file of ['manifest.json', 'index.android.bundle.map', 'mapping.txt']) {
+      expect(readFileSync(path.join(published, file), 'utf8')).toBe(
+        readFileSync(path.join(winner.directory, file), 'utf8')
+      );
+    }
   });
-  it('registers before application initialization and keeps the build identity stable on repeated injection', () => {
-    const template =
-      'PackageList(this).packages.apply {\n}\noverride fun onCreate() {\n super.onCreate()\n loadReactNative(this)\n}';
-    const first = plugin.injectDiagnosticStartup(template);
-    expect(plugin.injectDiagnosticStartup(first)).toBe(first);
-    expect(first.indexOf('DiagnosticJournal.install(this,')).toBeLessThan(first.indexOf('loadReactNative(this)'));
-    const gradle = plugin.injectDiagnosticBuildId('android { defaultConfig { } }', 'a'.repeat(32));
-    expect(plugin.injectDiagnosticBuildId(gradle, 'a'.repeat(32))).toBe(gradle);
+  it('sets a single Gradle build identity and replaces it on the next build', () => {
+    const id = 'a'.repeat(32);
+    const gradle = plugin.injectDiagnosticBuildId('android { defaultConfig { } }', id);
+    expect(gradle).toContain(`'DIAGNOSTIC_BUILD_ID', '"${id}"'`);
+    expect(plugin.injectDiagnosticBuildId(gradle, id)).toBe(gradle);
+    expect(plugin.injectDiagnosticBuildId(gradle, 'b'.repeat(32))).toBe(gradle.replace(id, 'b'.repeat(32)));
     expect(() => plugin.injectDiagnosticBuildId('defaultConfig {}', 'PRIVATE_INVALID')).toThrow();
   });
 

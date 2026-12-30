@@ -35,5 +35,5 @@ back --system
 wait id="notification-source-all" 10000
 back --system
 # Returning to the Feed can briefly show a site verification page.
-wait id="main-tab-feed" 60000
+wait id="feed-primary-header" 60000
 wait id="main-tab-notifications" 10000

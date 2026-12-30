@@ -1,23 +1,7 @@
 import type { AppStyles } from './styles';
-import {
-  forwardRef,
-  memo,
-  useContext,
-  type ComponentPropsWithoutRef,
-  type ComponentRef,
-  type ComponentType,
-  type ReactNode
-} from 'react';
+import { memo, useContext, type ComponentType, type ReactNode } from 'react';
 import { HeaderHeightContext } from '@react-navigation/elements';
-import {
-  Platform,
-  requireNativeComponent,
-  StyleSheet,
-  useWindowDimensions,
-  View,
-  type LayoutChangeEvent,
-  type ViewProps
-} from 'react-native';
+import { Platform, StyleSheet, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import {
   NavigationContainer,
@@ -28,50 +12,21 @@ import {
 } from '@react-navigation/native';
 import { createBottomTabNavigator, type BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator, type NativeStackScreenProps } from '@react-navigation/native-stack';
-import { InnerScreen, ScreenContext } from 'react-native-screens';
-import NativeScreens from 'react-native-screens/src/fabric/NativeScreensModule';
-import DelayedFreeze from 'react-native-screens/src/components/helpers/DelayedFreeze';
+import { ScreenContext } from 'react-native-screens';
+import { MainTabScreen, startRetainedFeedReturn } from '@/ui/navigation/RetainedTabScene';
 import { MainTabButton, tabNavItems } from '@/ui/navigation/NavBar';
 import { IconButton } from '@/ui/controls/ButtonControls';
-import { goBackFromFocusedRoute } from '@/ui/navigation/appRouteActions';
+import { goBackFromFocusedRoute, NotificationOpenGuardContext } from '@/ui/navigation/appRouteActions';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import type { ReaderTheme } from '@/ui/theme/tokens';
 import type { Screen } from '@/ui/navigation/types';
-import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
+import type { MainTabParamList, NotificationOpenGuard, RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { currentAppRoute, navigationRef } from './appNavigation';
 import { ChevronLeft, Settings } from 'lucide-react-native';
-import { moreBadgeAccessibilityLabel, type MoreBadgeState } from '@/ui/navigation/moreBadge';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 const Tab = createBottomTabNavigator<MainTabParamList>();
 const MIN_TAB_BAR_BOTTOM_PADDING = 8;
-const RetainedTabScene = requireNativeComponent<ViewProps & { sceneState?: 'active' | 'retained' | 'hidden' }>(
-  'WzRetainedTabScene'
-);
-const MainTabScreen = forwardRef<ComponentRef<typeof InnerScreen>, ComponentPropsWithoutRef<typeof InnerScreen>>(
-  function MainTabScreen(props, ref) {
-    if (Platform.OS !== 'android' || props.enabled !== false || typeof props.activityState !== 'number') {
-      return <InnerScreen {...props} ref={ref} />;
-    }
-    const inactive = props.activityState === 0;
-    const sceneState = !inactive ? 'active' : props.freezeOnBlur ? 'hidden' : 'retained';
-    return (
-      <RetainedTabScene
-        ref={ref}
-        style={props.style}
-        sceneState={sceneState}
-        pointerEvents={inactive ? 'none' : props.pointerEvents}
-        importantForAccessibility={inactive ? 'no-hide-descendants' : 'auto'}
-      >
-        {props.freezeOnBlur ? (
-          <DelayedFreeze freeze={props.shouldFreeze ?? inactive}>{props.children}</DelayedFreeze>
-        ) : (
-          props.children
-        )}
-      </RetainedTabScene>
-    );
-  }
-);
 export type RouteLoaders = {
   [Name in Exclude<keyof MainTabParamList, 'feed'>]: () => ComponentType<
     CompositeScreenProps<BottomTabScreenProps<MainTabParamList, Name>, NativeStackScreenProps<RootStackParamList>>
@@ -92,14 +47,22 @@ function RouteBackdrop({ children }: { children: ReactNode }) {
 }
 
 type MainTabsProps = {
-  moreBadgeState: MoreBadgeState;
+  hasUpdateBadge: boolean;
+  hasUnreadNotifications: boolean;
   FeedRouteComponent: ComponentType;
   loaders: RouteLoaders;
   styles: AppStyles;
   onBottomTabBarLayout?: (event: LayoutChangeEvent) => void;
 };
 
-function MainTabsHost({ moreBadgeState, FeedRouteComponent, loaders, styles, onBottomTabBarLayout }: MainTabsProps) {
+function MainTabsHost({
+  hasUpdateBadge,
+  hasUnreadNotifications,
+  FeedRouteComponent,
+  loaders,
+  styles,
+  onBottomTabBarLayout
+}: MainTabsProps) {
   const bottom = useContext(SafeAreaInsetsContext)?.bottom;
   const { scale } = useWindowDimensions();
   // Fractional pixel insets can leave a dead pixel between adjacent buttons.
@@ -116,9 +79,7 @@ function MainTabsHost({ moreBadgeState, FeedRouteComponent, loaders, styles, onB
         screenOptions={({ route }) => {
           const item = tabNavItems.find((entry) => entry.value === route.name) || tabNavItems[0];
           const showBadge =
-            item.value === 'more'
-              ? moreBadgeState === 'update' || moreBadgeState === 'both'
-              : item.value === 'notifications' && (moreBadgeState === 'messages' || moreBadgeState === 'both');
+            item.value === 'more' ? hasUpdateBadge : item.value === 'notifications' && hasUnreadNotifications;
           return {
             freezeOnBlur: route.name !== 'feed' && route.name !== 'search',
             headerShown: false,
@@ -135,12 +96,11 @@ function MainTabsHost({ moreBadgeState, FeedRouteComponent, loaders, styles, onB
             tabBarItemStyle: styles.navItem,
             tabBarButton: (props) => <MainTabButton {...props} item={item} showBadge={showBadge} />,
             tabBarButtonTestID: `main-tab-${item.value}`,
-            tabBarAccessibilityLabel:
-              item.value === 'more'
-                ? moreBadgeAccessibilityLabel(moreBadgeState)
-                : item.value === 'notifications' && (moreBadgeState === 'messages' || moreBadgeState === 'both')
-                  ? '消息，有新消息'
-                  : item.label,
+            tabBarAccessibilityLabel: showBadge
+              ? item.value === 'more'
+                ? '我的，有可用更新'
+                : '消息，有新消息'
+              : item.label,
             tabBarIcon: undefined
           };
         }}
@@ -185,13 +145,14 @@ function handleTopicBack(event: EventArg<'beforeRemove', true, { action: Navigat
     const routes = navigationRef.getRootState()?.routes;
     const root = routes?.length === 1 ? routes[0] : undefined;
     if (root?.name === 'MainTabs' && navigationRef.getCurrentRoute()?.name === 'feed') {
-      NativeScreens?.startRetainedFeedReturn?.(topicKey, root.key);
+      startRetainedFeedReturn(topicKey, root.key);
     }
   });
 }
 
 export const AppNavigator = memo(function AppNavigator({
   navigationTheme,
+  notificationOpen,
   styles,
   theme,
   onReady,
@@ -199,6 +160,7 @@ export const AppNavigator = memo(function AppNavigator({
   ...tabs
 }: MainTabsProps & {
   navigationTheme: Theme;
+  notificationOpen?: NotificationOpenGuard;
   theme: ReaderTheme;
   onReady: () => void;
   onScreenChange: (screen: Screen, routeKey: string) => void;
@@ -208,7 +170,7 @@ export const AppNavigator = memo(function AppNavigator({
     const route = currentAppRoute();
     onScreenChange(route.screen, route.routeKey);
   };
-  return (
+  const navigator = (
     <NavigationBackdropProvider>
       <NavigationContainer
         ref={navigationRef}
@@ -301,5 +263,10 @@ export const AppNavigator = memo(function AppNavigator({
         </Stack.Navigator>
       </NavigationContainer>
     </NavigationBackdropProvider>
+  );
+  return (
+    <NotificationOpenGuardContext.Provider value={notificationOpen ?? null}>
+      {navigator}
+    </NotificationOpenGuardContext.Provider>
   );
 });

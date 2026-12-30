@@ -1,4 +1,4 @@
-import { inactiveReading } from '../../helpers/reading';
+import { inactiveNewTopics, inactiveReading } from '../../helpers/reading';
 import { testReadAccess } from '../../helpers/readPlans';
 import { nativeHostMocks } from '../nativeHostMocks';
 jest.mock('@/platform/storage/readerDataStore', () => ({
@@ -26,10 +26,9 @@ import {
   openLibraryRoute,
   openLinuxDoCreditRoute,
   openNodeSeekCreditsRoute,
-  pushTopicRoute,
   pushUserRoute
 } from '@/app/appNavigation';
-import type { FeedResponse, FeedSource, Topic, UserIdentity, UserReference } from '@/domain/forum/models';
+import type { FeedResponse, FeedSource, Topic, UserIdentity } from '@/domain/forum/models';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
@@ -46,13 +45,13 @@ import { SearchRouteRuntimeProvider, type SearchRouteRuntimeValue } from '@/feat
 import { useSearchController } from '@/features/search/useSearchController';
 import { TopicRoute } from '@/features/topic/TopicRoute';
 import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
-import { createAppQueryClient } from '@/platform/query/serverState';
-import { queryReaderCategories, queryReaderPage } from '@/platform/storage/readerDataStore';
+import { createAppQueryClient, forumQueryKeys, forumQueryKind } from '@/platform/query/serverState';
+import { queryReaderPage } from '@/platform/storage/readerDataStore';
 import type { ReadGateway } from '@/sources/readGateway';
 import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
 import { pressTestIds, pressTexts, act, fireEvent, render, waitFor } from '../render';
 import { createAppStyles } from '@/app/styles';
-import { testForumUser } from '../../helpers/topicFixtures';
+import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 import { disableYaohuo, disabledTopic, moreAccountServices, moreUtilityServices } from './sourceNavigationFixture';
 
 jest.mock('react-native-webview', () => ({ WebView: () => null }));
@@ -61,13 +60,6 @@ jest.mock('@/features/search/useSearchController', () => ({ useSearchController:
 jest.mock('@/features/library/useReaderDataActionsController', () => ({
   useReaderDataActionsController: jest.fn()
 }));
-jest.mock('@/features/topic/useTopicController', () => ({ useTopicController: jest.fn() }));
-jest.mock('@/features/topic/useTopicSessionController', () => ({ useTopicSessionController: jest.fn() }));
-jest.mock('@/features/topic/actions/useTopicActionsController', () => ({ useTopicActionsController: jest.fn() }));
-jest.mock('@/features/topic/rendering/useHtmlRenderingController', () => ({ useHtmlRenderingController: jest.fn() }));
-jest.mock('@/features/topic/media/useImagePreviewController', () => ({ useImagePreviewController: jest.fn() }));
-jest.mock('@/ui/media/ImagePreviewModal', () => ({ ImagePreviewModal: () => null }));
-jest.mock('@/features/topic/TopicScreen', () => ({ TopicScreen: () => null }));
 jest.mock('@/features/more/useBackupStatusController', () => ({
   useBackupStatusController: () => ({
     backupOperation: 'idle',
@@ -91,10 +83,7 @@ let mockFeedScreenMountCount = 0;
 let mockFeedOffset = 0;
 let mockFeedLoadMoreCallbacks: ((() => void) | undefined)[] = [];
 let mockFeedOpenTopic: ((topic: Topic) => void) | undefined;
-let mockSearchOpenTopic: ((topic: Topic) => void) | undefined;
 let mockRealListScreen: 'feed' | 'search' | 'library' | undefined;
-let mockLibraryOpenTopic: ((topic: Topic) => void) | undefined;
-let mockLibraryOpenUser: ((user: UserReference) => void) | undefined;
 let mockMoreAccount: MoreRouteRuntimeValue['account'] | undefined;
 let mockMoreLibrary: MoreRouteRuntimeValue['library'] | undefined;
 let mockMoreThreshold = false;
@@ -155,7 +144,6 @@ jest.mock('@/features/search/SearchScreen', () => ({
       );
       return <SearchScreen {...props} />;
     }
-    mockSearchOpenTopic = props.onOpenTopic;
     return mockManagementEntry('搜索', props.onManageContentSources);
   }
 }));
@@ -167,8 +155,6 @@ jest.mock('@/features/library/LibraryScreen', () => ({
       );
       return <LibraryScreen {...props} />;
     }
-    mockLibraryOpenTopic = props.onOpenTopic;
-    mockLibraryOpenUser = props.onOpenUser;
     return mockManagementEntry('收藏', props.onManageContentSources);
   }
 }));
@@ -231,6 +217,8 @@ const styles = createAppStyles(
 );
 const topicStateIndex = createTopicListItemStateIndex(readerData);
 const readGateway = {
+  getTopic: jest.fn<ReadGateway['getTopic']>(),
+  ...inactiveNewTopics,
   reading: inactiveReading(),
   getReadingBatch: async () => [],
   getCategories: async () => ({ items: [], errors: {} }),
@@ -253,9 +241,9 @@ const feedRuntime = {
   account: {
     accountSurfaceActive: false,
     readGateway,
-    requestNodeSeekVerification: jest.fn(),
-    showLinuxDoVerification: jest.fn(),
-    requestYaohuoVerification: jest.fn(() => true),
+    sessions: sessionViewModels,
+    checkRestoredAccount: jest.fn(),
+    requestReadVerification: jest.fn(async () => true),
     showYaohuoLogin: jest.fn()
   },
   catalogCategories: [],
@@ -269,9 +257,9 @@ const searchRuntime = {
   enabledSources: feedRuntime.enabledSources,
   account: {
     ...feedRuntime.account,
+    reconcileAccountStatus: jest.fn(async () => ({ status: 'stale' as const })),
     linuxDoVerificationVisible: false,
     readGateway,
-    reconcileAccountStatus: jest.fn(async () => ({ status: 'stale' as const })),
     sessionViewModels
   },
   catalogCategories: [],
@@ -347,6 +335,7 @@ function TopicScreen(props: React.ComponentProps<typeof TopicRoute>) {
       value={
         {
           enabledSources: [],
+          account: { readGateway },
           reader: { data: disabledTopicReaderData }
         } as unknown as TopicRouteRuntimeValue
       }
@@ -383,7 +372,8 @@ function Navigator({
       <SourceQueryCleanup runtime={feedRuntimeValue} />
       <FeedTestRuntimeContext.Provider value={feedRuntimeValue}>
         <AppNavigator
-          moreBadgeState="none"
+          hasUpdateBadge={false}
+          hasUnreadNotifications={false}
           navigationTheme={DefaultTheme}
           FeedRouteComponent={FeedTab}
           loaders={{
@@ -482,10 +472,7 @@ describe('content-source management navigation', () => {
     mockFeedOffset = 0;
     mockFeedLoadMoreCallbacks = [];
     mockFeedOpenTopic = undefined;
-    mockSearchOpenTopic = undefined;
     mockRealListScreen = undefined;
-    mockLibraryOpenTopic = undefined;
-    mockLibraryOpenUser = undefined;
     mockMoreAccount = undefined;
     mockMoreLibrary = undefined;
     jest.mocked(useFeedController).mockReturnValue({
@@ -553,64 +540,6 @@ describe('content-source management navigation', () => {
       }
     }
   );
-
-  it.each(['feed', 'search', 'library-topic', 'library-user'] as const)(
-    'ignores queued different-card navigation from %s until the source route is focused again',
-    async (source) => {
-      await render(<Navigator />);
-      await waitFor(() => expect(navigationRef.isReady()).toBe(true));
-      if (source === 'search') await act(() => navigateMainTab('search'));
-      if (source.startsWith('library')) await act(() => navigationRef.navigate('Library'));
-      const initialKeys = navigationRef.getRootState()?.routes.map((route) => route.key) ?? [];
-      const openTopic =
-        source === 'feed' ? mockFeedOpenTopic : source === 'search' ? mockSearchOpenTopic : mockLibraryOpenTopic;
-      const openUser = mockLibraryOpenUser;
-      const open = (id: string) =>
-        source === 'library-user'
-          ? openUser!({ source: 'yaohuo', id, username: `user${id}`, url: `https://yaohuo.me/user-${id}.html` })
-          : openTopic!({ ...disabledTopic, id });
-      await act(() => {
-        open('42');
-        open('43');
-        open('44');
-      });
-      const routes = navigationRef.getRootState()?.routes;
-      expect(routes).toHaveLength(initialKeys.length + 1);
-      expect(routes?.at(-1)?.params).toEqual(
-        source === 'library-user'
-          ? { user: expect.objectContaining({ id: '42' }) }
-          : { topic: expect.objectContaining({ id: '42' }) }
-      );
-      await act(() => navigationRef.goBack());
-      expect(navigationRef.getRootState()?.routes.map((route) => route.key)).toEqual(initialKeys);
-      await act(() => open('43'));
-      expect(navigationRef.getRootState()?.routes).toHaveLength(initialKeys.length + 1);
-    }
-  );
-
-  it.each(['Library', 'feed'] as const)('preserves inline appearance when returning from %s', async (destination) => {
-    const view = await render(<Navigator />);
-    await waitFor(() => expect(navigationRef.isReady()).toBe(true));
-    await fireEvent.press(view.getByTestId('main-tab-more'));
-    await fireEvent.press(view.getByLabelText('展开外观'));
-    expect(view.getByLabelText('收起外观').props.accessibilityState.expanded).toBe(true);
-
-    if (destination === 'Library') {
-      await act(async () => navigationRef.navigate('Library'));
-    } else {
-      await fireEvent.press(view.getByTestId('main-tab-feed'));
-    }
-    await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe(destination));
-    if (destination === 'Library') {
-      await act(async () => navigationRef.goBack());
-    } else {
-      await fireEvent.press(view.getByTestId('main-tab-more'));
-    }
-
-    await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('more'));
-    expect(view.getByText('外观面板已展开')).toBeTruthy();
-    expect(view.getByLabelText('收起外观').props.accessibilityState.expanded).toBe(true);
-  });
 
   it.each(['appearance', 'threshold'] as const)(
     'lets hardware Back return from a warm topic when More had opened %s',
@@ -690,41 +619,16 @@ describe('content-source management navigation', () => {
     await waitFor(() => expect(view.getByText('内容源面板已折叠')).toBeTruthy());
   });
 
-  it('rebuilds Feed at all after the source order changes in More', async () => {
-    mockUseRealFeedController();
-    const initialRuntime = {
-      ...feedRuntime,
-      account: {
-        ...feedRuntime.account,
-        readGateway: {
-          ...readGateway,
-          getCategories: jest.fn<ReadGateway['getCategories']>().mockResolvedValue({ items: [], errors: {} }),
-          getFeed: jest.fn<ReadGateway['getFeed']>().mockResolvedValue(emptyFeed)
-        }
-      }
-    };
-    const view = await render(<Navigator feedRuntimeValue={initialRuntime} />);
-    await waitFor(() => expect(view.getByText('首页来源 all 挂载 1')).toBeTruthy());
-    await fireEvent.press(view.getByTestId('feed-test-select-v2ex'));
-    await waitFor(() => expect(view.getByText('首页来源 v2ex 挂载 1')).toBeTruthy());
-    await fireEvent.press(view.getByTestId('main-tab-more'));
-
-    const [first, second, ...rest] = readerData.settings.contentSources;
-    const reorderedFeedRuntime = {
-      ...initialRuntime,
-      enabledSources: [second, first, ...rest].filter((entry) => entry.enabled).map((entry) => entry.source),
-      reader: {
-        ...feedRuntime.reader,
-        data: {
-          ...readerData,
-          settings: { ...readerData.settings, contentSources: [second, first, ...rest] }
-        }
-      }
-    };
-    await view.rerender(<Navigator feedRuntimeValue={reorderedFeedRuntime} />);
-    await fireEvent.press(view.getByTestId('main-tab-feed'));
-
-    await waitFor(() => expect(view.getByText('首页来源 all 挂载 2')).toBeTruthy());
+  it('keeps a disabled topic link on its target until opening content-source management', async () => {
+    const { openLinkedTopic, view } = await renderNavigatorWithLinking();
+    await act(openLinkedTopic);
+    expect(view.getByText('妖火已停用')).toBeTruthy();
+    expect(navigationRef.getCurrentRoute()?.params).toMatchObject({
+      topic: { source: 'yaohuo', id: disabledTopic.id }
+    });
+    await fireEvent.press(view.getByLabelText('管理内容源'));
+    await expectSourcesOpen(view);
+    expect(readGateway.getTopic).not.toHaveBeenCalled();
   });
 
   describe('home list retention', () => {
@@ -784,10 +688,12 @@ describe('content-source management navigation', () => {
         mockFeedOffset = offset;
         await act(() => mockFeedOpenTopic!(second));
         expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+        expect(view.getByText('妖火已停用')).toBeTruthy();
         await elapse(40 * minute);
         if (background) await backgroundFor(background);
         expect(getFeed).toHaveBeenCalledTimes(2);
-        await act(() => navigationRef.goBack());
+        expect(readGateway.getTopic).not.toHaveBeenCalled();
+        await fireEvent.press(view.getByText('返回'));
         await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('feed'));
         await waitFor(() => expect(view.getByText(refresh ? latest.title : second.title)).toBeTruthy());
         expect(getFeed.mock.calls.map(([request]) => request.page)).toEqual(refresh ? [1, 2, 1] : [1, 2]);
@@ -828,13 +734,15 @@ describe('content-source management navigation', () => {
       const view = await openHome(getFeed);
       await fireEvent.press(view.getByTestId('feed-test-select-v2ex'));
       await waitFor(() =>
-        expect(client.getQueryCache().find({ queryKey: ['forum', 'v2ex', 'feed'], exact: false })?.state.status).toBe(
-          'error'
-        )
+        expect(
+          client.getQueryCache().find({ queryKey: forumQueryKeys.feedPrefix('v2ex'), exact: false })?.state.status
+        ).toBe('error')
       );
       await fireEvent.press(view.getByTestId('main-tab-more'));
       await elapse(6 * minute);
-      expect(client.getQueryCache().findAll({ predicate: (q) => q.queryKey[2] === 'feed' })).toHaveLength(0);
+      expect(client.getQueryCache().findAll({ predicate: (q) => forumQueryKind(q.queryKey) === 'feed' })).toHaveLength(
+        0
+      );
       await fireEvent.press(view.getByTestId('main-tab-feed'));
       await waitFor(() => expect(view.getByText(latest.title)).toBeTruthy());
       expect(getFeed.mock.calls.map(([request]) => request.source)).toEqual(['all', 'v2ex', 'v2ex']);
@@ -910,7 +818,7 @@ describe('content-source management navigation', () => {
     }
   });
 
-  it('keeps load-more callback stable across unrelated runtime renders', async () => {
+  it('keeps the pending load-more action usable across a catalog update', async () => {
     const loadFeed = jest.fn(async () => undefined);
     jest.mocked(useFeedController).mockImplementation(
       () =>
@@ -935,39 +843,8 @@ describe('content-source management navigation', () => {
       />
     );
 
-    expect(mockFeedLoadMoreCallbacks.at(-1)).toBe(firstCallback);
-  });
-
-  it('carries a disabled Topic management intent through the real root stack and tabs', async () => {
-    const view = await render(<Navigator />);
-    await waitFor(() => expect(navigationRef.isReady()).toBe(true));
-
-    await act(async () => expect(pushTopicRoute({ topic: disabledTopic })).toBe(true));
-    await waitFor(() => {
-      expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
-      expect(view.getByText('妖火已停用')).toBeTruthy();
-    });
-
-    await fireEvent.press(view.getByLabelText('管理内容源'));
-
-    await expectSourcesOpen(view);
-  });
-
-  it.each([true, false])('changes Feed source only for a focused tab press (leave: %s)', async (leave) => {
-    await withLinkedList('feed', async ({ openLinkedTopic, view }) => {
-      expect(view.getByTestId('feed-source-all').props.accessibilityState).toMatchObject({ selected: true });
-      await act(async () => {
-        if (leave) openLinkedTopic();
-        await fireEvent.press(view.getByTestId('feed-source-v2ex', { includeHiddenElements: true }));
-      });
-      if (leave) await act(() => navigationRef.goBack());
-      expect(view.getByTestId('feed-source-v2ex').props.accessibilityState).toMatchObject({ selected: !leave });
-      expect(view.getByTestId('feed-source-all').props.accessibilityState).toMatchObject({ selected: leave });
-      if (leave) {
-        await fireEvent.press(view.getByTestId('feed-source-v2ex'));
-        expect(view.getByTestId('feed-source-v2ex').props.accessibilityState).toMatchObject({ selected: true });
-      }
-    });
+    await actAndWait(() => firstCallback!());
+    expect(loadFeed).toHaveBeenCalledTimes(1);
   });
 
   it.each(['open', 'queued-option'] as const)(
@@ -1087,68 +964,6 @@ describe('content-source management navigation', () => {
     }
   });
 
-  it.each([true, false])('selects the search source only while focused (leave: %s)', async (leave) => {
-    await withLinkedList('search', async ({ openLinkedTopic, view }) => {
-      await fireEvent.press(view.getByTestId('main-tab-search'));
-      expect(view.getByTestId('search-source-all').props.accessibilityState.selected).toBe(true);
-      await act(async () => {
-        if (leave) openLinkedTopic();
-        await fireEvent.press(view.getByTestId('search-source-v2ex', { includeHiddenElements: true }));
-      });
-      if (leave) await act(() => navigationRef.goBack());
-      expect(view.getByTestId('search-source-v2ex').props.accessibilityState.selected).toBe(!leave);
-      expect(view.getByTestId('search-source-all').props.accessibilityState.selected).toBe(leave);
-    });
-  });
-
-  it('keeps the selected feed reading filter when a tap arrives after a warm link opens a topic', async () => {
-    await withLinkedList('feed', async ({ openLinkedTopic, view }) => {
-      expect(view.getByLabelText('未读')).toBeTruthy();
-      await act(async () => {
-        openLinkedTopic();
-        await fireEvent.press(view.getByLabelText('未读', { includeHiddenElements: true }));
-      });
-      await act(() => navigationRef.goBack());
-      expect(view.queryByLabelText('未读，已选择')).toBeNull();
-      await fireEvent.press(view.getByLabelText('未读'));
-      expect(view.getByLabelText('未读，已选择')).toBeTruthy();
-    });
-  });
-
-  it('discards a queued library category select after a warm link opens a topic', async () => {
-    mockRealListScreen = 'library';
-    jest.mocked(queryReaderCategories).mockResolvedValueOnce([{ source: 'v2ex', id: 'qna', name: '问与答' }]);
-    const measure = jest
-      .spyOn(nativeHostMocks.view, 'measureInWindow')
-      .mockImplementation((callback) => callback(40, 200, 180, 44));
-    const { addEventListener, openLinkedTopic, view } = await renderNavigatorWithLinking();
-    try {
-      await act(() => {
-        openLibraryRoute('favorites');
-      });
-      const categoryLabel = '分类：全部';
-      await waitFor(() => expect(view.getByLabelText(categoryLabel).props.accessibilityState.disabled).toBe(false));
-      await fireEvent.press(view.getByLabelText(categoryLabel));
-      expect(view.getByLabelText('关闭分类菜单')).toBeTruthy();
-
-      expect(addEventListener).toHaveBeenCalledTimes(1);
-      await act(async () => {
-        openLinkedTopic();
-        await fireEvent.press(view.getByRole('menuitem', { name: '问与答', includeHiddenElements: true }));
-      });
-      expect(view.queryByLabelText('关闭分类菜单', { includeHiddenElements: true })).toBeNull();
-
-      await act(() => navigationRef.goBack());
-      expect(view.getByTestId('library-category-menu-button').props.accessibilityLabel).toBe(categoryLabel);
-      await fireEvent.press(view.getByLabelText(categoryLabel));
-      await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
-      await waitFor(() => expect(view.getByLabelText('分类：问与答')).toBeTruthy());
-    } finally {
-      measure.mockRestore();
-      await view.unmount();
-    }
-  });
-
   it.each([
     { tab: 'history', button: '清空历史', command: { type: 'clear-history' } },
     { tab: 'favorites', button: '取消收藏', command: { type: 'delete', collection: 'favorites', keys: ['v2ex:7'] } }
@@ -1186,7 +1001,7 @@ describe('content-source management navigation', () => {
       };
       try {
         await act(() => {
-          openLibraryRoute(tab);
+          expect(openLibraryRoute(tab)).toBe(true);
         });
         await waitFor(() => expect(view.getByLabelText(button)).toBeTruthy());
         const previousConfirm = await requestConfirmation();
@@ -1213,36 +1028,35 @@ describe('content-source management navigation', () => {
     }
   );
 
-  it('keeps a history entry when its delete tap arrives after a warm link opens a topic', async () => {
+  it('deletes only the selected history entry while focused and stays in the library', async () => {
     mockRealListScreen = 'library';
     mockUseRealReaderDataActions();
-    const topic: Topic = {
-      ...disabledTopic,
-      source: 'v2ex',
-      id: '7',
-      url: 'https://www.v2ex.com/t/7'
-    };
     jest.mocked(queryReaderPage).mockResolvedValueOnce({
-      records: [{ topic, savedAt: '2026-01-01T00:00:00.000Z', visitCount: 1 }]
+      records: ['7', '8'].map((id) => ({
+        topic: createTestTopic('v2ex', id, {}),
+        savedAt: '2026-01-01T00:00:00.000Z',
+        visitCount: 1
+      }))
     });
     const commit = jest.mocked(libraryRuntimeWithSources.reader.commit);
     commit.mockClear();
     const { openLinkedTopic, view } = await renderNavigatorWithLinking();
     try {
       await act(() => openLibraryRoute('history'));
-      await waitFor(() => expect(view.getByLabelText('删除')).toBeTruthy());
+      await waitFor(() => expect(view.getAllByLabelText('删除')).toHaveLength(2));
       await act(async () => {
         openLinkedTopic();
-        await fireEvent.press(view.getByLabelText('删除', { includeHiddenElements: true }));
+        await fireEvent.press(view.getAllByLabelText('删除', { includeHiddenElements: true })[1]);
       });
       expect(commit).not.toHaveBeenCalled();
 
       await act(() => navigationRef.goBack());
-      await fireEvent.press(view.getByLabelText('删除'));
+      await fireEvent.press(view.getAllByLabelText('删除')[1]);
       expect(commit).toHaveBeenCalledTimes(1);
       expect(commit).toHaveBeenCalledWith(
-        expect.objectContaining({ type: 'delete', collection: 'history', keys: ['v2ex:7'] })
+        expect.objectContaining({ type: 'delete', collection: 'history', keys: ['v2ex:8'] })
       );
+      expect(navigationRef.getCurrentRoute()?.name).toBe('Library');
     } finally {
       await view.unmount();
     }

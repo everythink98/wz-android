@@ -14,8 +14,12 @@ import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 type MoreInputs = {
   appActive: boolean;
   enabledSessionSources: MoreRouteRuntimeValue['account']['enabledSessionSources'];
-  read: Pick<Account['read'], 'readGateway' | 'accountSessionViewModels' | 'statusBusy' | 'forumSessionEpochs'>;
+  read: Pick<
+    Account['read'],
+    'readGateway' | 'accountSessionViewModels' | 'statusBusy' | 'forumSessionEpochs' | 'checkRestoredAccount'
+  >;
   center: Account['center'];
+  startupRecovery: Account['hosts']['startupRecovery'];
   closePanels: Account['hosts']['closePanels'];
   surfaces: Account['hosts']['surfaces'];
   networkRuntime: MoreRouteRuntimeValue['proxy'];
@@ -46,10 +50,12 @@ function useMoreProxy(networkRuntime: MoreRouteRuntimeValue['proxy']) {
       canResetDamagedConfiguration: networkRuntime.canResetDamagedConfiguration,
       confirmedState: networkRuntime.confirmedState,
       effectiveMode: networkRuntime.effectiveMode,
-      systemNetworkLabel: networkRuntime.systemNetworkLabel,
+      systemNetwork: networkRuntime.systemNetwork,
+      readSignal: networkRuntime.readSignal,
       proxyState: networkRuntime.proxyState,
       summary: networkRuntime.summary,
       deleteProxyProfile: networkRuntime.deleteProxyProfile,
+      readNetworkSettingsForEdit: networkRuntime.readNetworkSettingsForEdit,
       selectProxyProfile: networkRuntime.selectProxyProfile,
       setNetworkMode: networkRuntime.setNetworkMode,
       networkProxyFetcher,
@@ -62,10 +68,12 @@ function useMoreProxy(networkRuntime: MoreRouteRuntimeValue['proxy']) {
       networkRuntime.canResetDamagedConfiguration,
       networkRuntime.confirmedState,
       networkRuntime.effectiveMode,
-      networkRuntime.systemNetworkLabel,
+      networkRuntime.systemNetwork,
+      networkRuntime.readSignal,
       networkRuntime.proxyState,
       networkRuntime.summary,
       networkRuntime.deleteProxyProfile,
+      networkRuntime.readNetworkSettingsForEdit,
       networkRuntime.selectProxyProfile,
       networkRuntime.setNetworkMode,
       networkProxyFetcher,
@@ -77,8 +85,9 @@ function useMoreProxy(networkRuntime: MoreRouteRuntimeValue['proxy']) {
 export function useMoreRoutes({
   appActive,
   enabledSessionSources,
-  read: { readGateway, accountSessionViewModels, statusBusy, forumSessionEpochs },
+  read: { readGateway, accountSessionViewModels, checkRestoredAccount, statusBusy, forumSessionEpochs },
   center,
+  startupRecovery,
   closePanels,
   surfaces,
   networkRuntime,
@@ -113,11 +122,13 @@ export function useMoreRoutes({
   const moreAccountRuntime = useMemo<MoreRouteRuntimeValue['account']>(
     () => ({
       active: appActive,
+      startupRecovery,
       enabledSessionSources,
       read: {
         gateway,
         sessions: accountSessionViewModels,
-        statusBusy: statusBusy
+        checkRestoredAccount,
+        statusBusy
       },
       center: {
         linuxDoCredit: {
@@ -156,9 +167,11 @@ export function useMoreRoutes({
     }),
     [
       appActive,
+      startupRecovery,
       enabledSessionSources,
       gateway,
       accountSessionViewModels,
+      checkRestoredAccount,
       statusBusy,
       accountCommand,
       center.linuxDoCredit.open,
@@ -221,6 +234,7 @@ export function useMoreRoutes({
       session: accountSessionViewModels.linuxdo,
       sessionEpoch: forumSessionEpochs.linuxdo,
       access: center.store,
+      readSignal: networkRuntime.readSignal,
       fetcher: networkProxyFetcher,
       notify,
       accountCommand
@@ -231,6 +245,7 @@ export function useMoreRoutes({
       accountSessionViewModels.linuxdo,
       forumSessionEpochs.linuxdo,
       center.store,
+      networkRuntime.readSignal,
       networkProxyFetcher,
       notify,
       accountCommand

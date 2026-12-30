@@ -62,14 +62,6 @@ private class PendingReadRuntimeFinish(
   }
 }
 
-internal fun forumReadChannelHostSuffix(source: String): String = when (source) {
-  "nodeseek" -> "nodeseek.com"
-  "linuxdo" -> "linux.do"
-  "yaohuo" -> "yaohuo.me"
-  "v2ex" -> "v2ex.com"
-  else -> throw IllegalArgumentException("不支持的论坛读取通道")
-}
-
 internal val READ_NETWORK_TRACE_ID_PATTERN = Regex("^(?:trace-[1-9][0-9]{0,9}|[0-9a-f]{1,16})$")
 
 internal fun requireReadNetworkTraceIdentity(value: String): String {
@@ -93,8 +85,8 @@ object NetworkProxyRuntime {
   private val selector = NetworkProxySelector()
   @Volatile internal var routeConnections: RouteConnections = RouteConnections.Blocked()
     private set
-  private val cronetLifecycleExecutor = ScheduledThreadPoolExecutor(1) { runnable ->
-    Thread(runnable, "WzMediaCronetLifecycle").apply { isDaemon = true }
+  private val gatewayLifecycleExecutor = ScheduledThreadPoolExecutor(1) { runnable ->
+    Thread(runnable, "WzGatewayLifecycle").apply { isDaemon = true }
   }.apply { removeOnCancelPolicy = true }
   private val runtimeLifecycleExecutor = ScheduledThreadPoolExecutor(1) { runnable ->
     Thread(runnable, "WzReadRuntimeLifecycle").apply { isDaemon = true }
@@ -110,12 +102,7 @@ object NetworkProxyRuntime {
     ManagedForumCookies.jar,
     selector
   )
-  private sealed class ContextBinding(val value: Context?) {
-    data object Unavailable : ContextBinding(null)
-    class Bound(value: Context) : ContextBinding(value)
-  }
-  @Volatile private var contextBinding: ContextBinding = ContextBinding.Unavailable
-  private val applicationContext: Context? get() = contextBinding.value
+  @Volatile private var applicationContext: Context? = null
   private val imageCalls = mutableMapOf<Call, ReadNetworkRuntimeGeneration>()
   internal val frescoCallFactory = Call.Factory { request -> RuntimeImageCall(request, false) }
   internal val imageCallFactory = Call.Factory { request -> RuntimeImageCall(request, true) }
@@ -266,18 +253,26 @@ object NetworkProxyRuntime {
         previous.generation,
         baseClientTemplate,
         ManagedForumCookies.jar,
-        selector
+        selector, ::gatewaySender
       )
       currentGeneration = installedGeneration
       nextGenerationNumber = maxOf(nextGenerationNumber, installedGeneration.generation + 1L)
-      contextBinding = appContext?.let { ContextBinding.Bound(it) } ?: ContextBinding.Unavailable
+      applicationContext = appContext
       OkHttpClientProvider.setOkHttpClientFactory { currentGeneration.mediaClient }
       NetworkingModule.setCustomClientBuilder { builder ->
         configureManagedClient(builder)
       }
       installAdmission = InstallAdmission.CLOSED
     }
-    com.reactnativecommunity.webview.RNCWebView.setResourceHandlerFactory(LinuxDoVerificationRequests::create)
+    (appContext as? android.app.Application)?.let(YuetanWebView::install)
+    com.reactnativecommunity.webview.RNCWebView.setResourceHandlerFactory(WebViewTransport::create)
+    com.reactnativecommunity.webview.RNCWebViewClient.setClientCertHandler(WebViewCertificateTrust::handleClientCertificate)
+    try {
+      WebViewCertificateTrust.install()
+    } catch (_: Exception) {
+      // Platform networking remains available. DoH activation checks this again and fails closed.
+      Log.w(NETWORK_PROXY_LOG_TAG, "WebView gateway certificate verifier unavailable")
+    }
     installNetworkImageLoaders(appContext, frescoCallFactory, imageCallFactory)
     DiagnosticJournal.recordStartupPhase("network-ready")
     previous.finishRetirement()
@@ -289,12 +284,15 @@ object NetworkProxyRuntime {
     )
   }
 
-  internal fun setLocalProxyPort(port: Int?, ech: EchTransport? = null) = synchronized(rotationLock) {
-    val next = port?.let { RouteConnections.LocalRelay(it, ech) } ?: RouteConnections.NoAppOverride()
+  internal fun setLocalProxyPort(
+    port: Int?, ech: EchTransport? = null, upstream: NetworkProxyProfile? = null
+  ) = synchronized(rotationLock) {
+    require(port != null || upstream == null && ech == null)
+    val next = port?.let { RouteConnections.LocalRelay(it, ech, upstream) } ?: RouteConnections.NoAppOverride()
     val previous = routeConnections
     val retired = synchronized(lock) {
       routeConnections = next
-      allGenerationsLocked().mapNotNull { generation -> generation.resetCronetMediaTransport() }
+      allGenerationsLocked().mapNotNull { generation -> generation.resetGatewayTransport() }
     }
     previous.retire()
     retired.forEach { transport -> transport.retire() }
@@ -303,12 +301,12 @@ object NetworkProxyRuntime {
 
   fun blockNetworkRequests() = synchronized(rotationLock) {
     val generations: List<ReadNetworkRuntimeGeneration>
-    val retired: List<CronetMediaTransportHandle>
+    val retired: List<GatewayTransport>
     val previous = routeConnections
     synchronized(lock) {
       routeConnections = RouteConnections.Blocked()
       generations = allGenerationsLocked()
-      retired = generations.mapNotNull { generation -> generation.resetCronetMediaTransport() }
+      retired = generations.mapNotNull { generation -> generation.resetGatewayTransport() }
     }
     retired.forEach { transport -> transport.retire() }
     val calls = synchronized(lock) { imageCalls.keys.toList() }
@@ -336,6 +334,25 @@ object NetworkProxyRuntime {
 
   internal fun currentReadNetworkGeneration(): Long = currentGeneration.generation
 
+  internal fun activeNetworkHandle(): Long {
+    val context = applicationContext ?: return 0L
+    return context.getSystemService(android.net.ConnectivityManager::class.java)?.activeNetwork?.networkHandle ?: 0L
+  }
+
+  // All published generations use the same default network. Read its handle
+  // under the publication lock so a delayed onLost cannot retire a replacement.
+  @Volatile private var gatewayNetwork = 0L
+  internal fun refreshGatewayNetwork(current: () -> Long = ::activeNetworkHandle) {
+    val (retired, resolver) = synchronized(lock) {
+      val next = current()
+      if (next == gatewayNetwork) return
+      gatewayNetwork = next
+      allGenerationsLocked().mapNotNull { it.resetGatewayTransport() } to routeConnections.dns
+    }
+    resolver?.evictConnections()
+    retired.forEach { it.retire() }
+  }
+
   internal fun readDefaultMediaUserAgent(): String = readProcessDefaultWebViewUserAgent(
     applicationContext ?: throw IllegalStateException("网络运行时尚未安装")
   )
@@ -344,28 +361,33 @@ object NetworkProxyRuntime {
     runtimeGeneration: Long = currentGeneration.generation
   ): Long = generation(runtimeGeneration)?.currentMediaTransportGeneration() ?: runtimeGeneration
 
-  internal fun executeCronetMediaFallback(
-    runtimeGeneration: Long,
-    request: Request,
-    outerCall: Call
-  ): Response? {
-    if (currentEchTransport() != null) return null
-    val context = applicationContext ?: throw IllegalStateException("网络运行时尚未安装")
-    return cronetMediaTransport(runtimeGeneration) { revision, proxy ->
-      createCronetMediaTransport(context, revision, proxy, cronetLifecycleExecutor)
-    }.execute(LinuxDoCookieResponses.store.fallbackRequest(request).also {
-      LinuxDoCookieResponses.store.sending(it, outerCall, "cronet")
-    }, outerCall)?.also {
-      LinuxDoCookieResponses.store.receive(it, outerCall)
+  internal fun probeTransport(owner: RouteConnections, handshake: (String, String) -> Unit) =
+    GatewaySessions(0L, owner, gatewayLifecycleExecutor, handshake)
+
+  internal fun siteProbe(resolver: DohResolver?, check: () -> Unit, phase: DohProbePhase) =
+    DohSiteProbe(resolver, check, phase) { owner -> probeTransport(owner) { _, _ -> } }
+
+  internal fun gatewaySender(runtimeGeneration: Long) = GatewaySender { request, plan, outer ->
+    if (applicationContext == null) throw IOException("网络运行时尚未安装")
+    // Callback registration can fail or notification can lag the first request.
+    if (plan.network != gatewayNetwork) refreshGatewayNetwork()
+    val transport = gatewayTransport(runtimeGeneration) { revision, _ ->
+      // Capture the published owner inside the generation's transport lock.
+      GatewaySessions(revision, routeConnections, gatewayLifecycleExecutor)
     }
+    // The operation rechecks the live network before selecting a proxy. A
+    // duplicate Binder query here would run before it has even been admitted.
+    if (plan.network != gatewayNetwork) throw IOException("默认网络已切换")
+    transport.execute(request, outer)
+      ?: throw IOException("网络线路已停止")
   }
 
-  internal fun cronetMediaTransport(
+  internal fun gatewayTransport(
     runtimeGeneration: Long,
-    create: (Long, Proxy?) -> CronetMediaTransportHandle
-  ): CronetMediaTransportHandle {
+    create: (Long, Proxy?) -> GatewayTransport
+  ): GatewayTransport {
     val generation = generation(runtimeGeneration) ?: throw IllegalStateException("媒体网络 generation 已退休")
-    return generation.currentCronetMediaTransport { revision -> create(revision, routeConnections.proxy) }
+    return generation.currentGatewayTransport { revision -> create(revision, routeConnections.proxy) }
   }
 
   internal fun imageClientForTests(): OkHttpClient = currentGeneration.imageClient
@@ -376,7 +398,7 @@ object NetworkProxyRuntime {
     traceIdentity: String = java.lang.Integer.toHexString(System.identityHashCode(Any()))
   ): ForumReadChannelRecovery = synchronized(rotationLock) {
     requireReadNetworkTraceIdentity(traceIdentity)
-    val supportedSource = runCatching { forumReadChannelHostSuffix(source) }.isSuccess
+    val supportedSource = source in forumSites.sources
     val diagnosticSource = source.takeIf { supportedSource }
     var terminalRecorded = false
     fun recordTerminal(outcome: String, generation: Long, error: Throwable? = null) {
@@ -410,7 +432,7 @@ object NetworkProxyRuntime {
       val rotation = synchronized(lock) {
         val previous = currentGeneration
         if (expectedGeneration != previous.generation) null else {
-          val next = ReadNetworkRuntimeGeneration(nextGenerationNumber++, baseClientTemplate, ManagedForumCookies.jar, selector)
+          val next = ReadNetworkRuntimeGeneration(nextGenerationNumber++, baseClientTemplate, ManagedForumCookies.jar, selector, previous.gateway)
           previous.markRetiring(traceIdentity, source)
           retiredGenerations[previous.generation] = previous
           pendingRotationFinishes[traceIdentity] = PendingReadRuntimeFinish(
@@ -501,11 +523,11 @@ object NetworkProxyRuntime {
     return true
   }
 
-  internal fun installCronetMediaTransportForTests(
+  internal fun installGatewayTransportForTests(
     generation: Long,
-    transport: CronetMediaTransportHandle
+    transport: GatewayTransport
   ): Boolean = synchronized(lock) {
-    generationLocked(generation)?.installCronetMediaTransportForTests(transport) ?: false
+    generationLocked(generation)?.installGatewayTransportForTests(transport) ?: false
   }
 
   private fun generation(generation: Long): ReadNetworkRuntimeGeneration? = synchronized(lock) {
@@ -537,20 +559,19 @@ object NetworkProxyRuntime {
     val queued = generation.dispatcher.queuedCallsCount()
     val running = generation.dispatcher.runningCallsCount()
     val leases = generation.externalLeases()
-    val cronetActive = generation.activeCronetCalls()
+    val transportActive = generation.activeTransportCalls()
     val traceIdentity = generation.retirementTraceIdentity
       ?: java.lang.Long.toHexString(generation.generation)
     val source = generation.retirementSource
-    val diagnosticsEnabled = generation.retirementDiagnosticsEnabled
-    if (diagnosticsEnabled && generation.shouldRecordDrainState(queued, running, leases, cronetActive)) {
+    if (generation.shouldRecordDrainState(queued, running, leases, transportActive)) {
       Log.i(
         NETWORK_PROXY_LOG_TAG,
-        "rotate-read-runtime phase=drain generation=${generation.generation} queued=$queued running=$running leases=$leases cronetActive=$cronetActive"
+        "rotate-read-runtime phase=drain generation=${generation.generation} queued=$queued running=$running leases=$leases transportActive=$transportActive"
       )
       ReadNetworkDiagnostics.record(linkedMapOf<String, Any>(
         "operation" to "rotate-read-runtime", "phase" to "drain", "traceIdentity" to traceIdentity,
         "generation" to generation.generation, "queuedCount" to queued, "runningCount" to running,
-        "leaseCount" to leases, "cronetActiveCount" to cronetActive
+        "leaseCount" to leases, "transportActiveCount" to transportActive
       ).apply { source?.let { put("source", it) } })
     }
     val shouldFinish = synchronized(lock) {
@@ -568,10 +589,6 @@ object NetworkProxyRuntime {
       return
     }
     generation.finishRetirement()
-    if (!diagnosticsEnabled) {
-      Log.i(NETWORK_PROXY_LOG_TAG, "discarded unpublished read runtime generation=" + generation.generation)
-      return
-    }
     markReadNetworkRuntimeDrained(traceIdentity, generation.generation, source)
   }
 

@@ -1,6 +1,7 @@
 import { expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor } from '../render';
 import { actStart } from '../../helpers/actAndWait';
+import { acceptSubmission } from './replySnapshot';
 import {
   cachedTopic,
   detailFor,
@@ -35,8 +36,10 @@ it.each(['receipt first', 'quote first', 'wrong topic', 'different floor'] as co
       readPlanScope: 'authenticated:0'
     });
     const text = 'new edited reply';
-    await editReplyDraft(hook, original, text);
-    const { pending: sending } = await actStart(() => hook.result.current.actions.submitReply());
+    const snapshot = await editReplyDraft(hook, original, text);
+    const { pending: sending } = await actStart(() =>
+      hook.result.current.actions.submitReply(snapshot, acceptSubmission)
+    );
     await waitFor(() => expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1));
     await act(async () => rerenderActive(hook, false));
 

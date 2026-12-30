@@ -42,8 +42,7 @@ function nearestCenterIndex(centers: number[], value: number) {
   return nearest;
 }
 
-function hasValidRowCenters(centers: number[], expectedCount: number) {
-  if (centers.length !== expectedCount) return false;
+function hasValidRowCenters(centers: number[]) {
   for (let index = 0; index < centers.length; index += 1) {
     const center = centers[index]!;
     if (!Number.isFinite(center) || (index > 0 && center <= centers[index - 1]!)) return false;
@@ -155,7 +154,7 @@ export function ContentSourcesPanel({
         const layout = rowLayouts.get(source);
         return layout ? layout.y + layout.height / 2 : Number.NaN;
       });
-      rowCenters.value = hasValidRowCenters(centers, order.length) ? centers : [];
+      rowCenters.value = hasValidRowCenters(centers) ? centers : [];
     },
     [rowCenters, rowLayouts]
   );

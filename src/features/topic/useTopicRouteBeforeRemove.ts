@@ -1,5 +1,6 @@
 import { usePreventRemove } from '@react-navigation/native';
 import { createContext, createElement, type ReactNode, useCallback, useContext, useState } from 'react';
+import { NotificationOpenGuardContext, notificationOpenReceipt } from '@/ui/navigation/appRouteActions';
 
 const InteractionBackContext = createContext<(close: (() => void) | null) => void>(() => undefined);
 const SelectionBackContext = createContext<(cancel: (() => void) | null) => void>(() => undefined);
@@ -46,16 +47,17 @@ function useTopicRouteBeforeRemove({
   cancelSelection?: (() => void) | null;
   closeInteraction?: (() => void) | null;
 }) {
+  const notificationOpen = useContext(NotificationOpenGuardContext);
   usePreventRemove(
     imagePreviewOpen || replyComposerOpen || Boolean(closeInteraction) || Boolean(cancelSelection),
-    () => {
-      if (imagePreviewOpen) {
-        closeImagePreview();
-        return;
-      }
-      if (replyComposerOpen) closeReplyComposer();
-      else if (closeInteraction) closeInteraction();
+    ({ data }) => {
+      const receipt = notificationOpenReceipt(data.action);
+      if (imagePreviewOpen) closeImagePreview();
+      else if (replyComposerOpen) {
+        if (!receipt) closeReplyComposer();
+      } else if (closeInteraction) closeInteraction();
       else cancelSelection?.();
+      if (receipt) notificationOpen?.blocked(receipt);
     }
   );
 }

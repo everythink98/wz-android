@@ -36,12 +36,13 @@ function userTopic(index: number, source: UserProfile['source']): Topic {
     replyCount: index * 4,
     source,
     tags: ['Android', '体验'],
-    title: `用户发布的主题 ${index}`,
-    url: `https://visual.invalid/linuxdo/user-topic-${index}`
+    title: `用户发布的主题 ${index}`
   });
 }
 
 function profile(empty: boolean, source: UserProfile['source']): UserProfile {
+  const topics = empty ? [] : Array.from({ length: 8 }, (_, index) => userTopic(index + 1, source));
+  const replyTopicUrl = `https://visual.invalid/${source}/reply-topic-1`;
   return {
     bio: '固定简介用于检查长文本、统计信息和活动列表之间的视觉层级。',
     displayName: '示例用户 Alice',
@@ -63,15 +64,15 @@ function profile(empty: boolean, source: UserProfile['source']): UserProfile {
             source,
             topicId: 'reply-topic-1',
             topicTitle: '回复所在主题',
-            topicUrl: 'https://visual.invalid/linuxdo/reply-topic-1',
-            url: 'https://visual.invalid/linuxdo/reply-topic-1/8'
+            topicUrl: replyTopicUrl,
+            url: `${replyTopicUrl}/8`
           }
         ],
     replyCount: empty ? 0 : 12,
     source,
-    topicCount: empty ? 0 : 3,
-    topics: empty ? [] : Array.from({ length: 8 }, (_, index) => userTopic(index + 1, source)),
-    url: 'https://visual.invalid/linuxdo/users/visual-user-7',
+    topicCount: empty ? 0 : topics.length + 1,
+    topics,
+    url: `https://visual.invalid/${source}/users/visual-user-7`,
     username: 'visual-user'
   };
 }

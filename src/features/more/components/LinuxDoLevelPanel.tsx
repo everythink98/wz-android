@@ -9,6 +9,7 @@ import {
   type LinuxDoLevelProfile
 } from '@/domain/forum/discourseLevel';
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
+import { formatDateTime } from '@/domain/forum/presentation';
 import { SettingsAction } from './SettingsControls';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { LoadingState } from '@/ui/controls/FeedbackStates';
@@ -103,6 +104,7 @@ export function LinuxDoLevelPanel({
               </View>
             </View>
           </View>
+          <Text style={styles.meta}>更新于 {formatDateTime(profile.fetchedAt)}</Text>
           <View style={styles.levelTabRail}>
             {LINUXDO_LEVEL_TABS.map((item) => {
               const selected = tab === item.value;

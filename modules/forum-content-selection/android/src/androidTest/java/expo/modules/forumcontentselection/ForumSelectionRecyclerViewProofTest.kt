@@ -71,27 +71,22 @@ class ForumSelectionRecyclerViewProofTest {
 
       scenario.onActivity {
         val targetFirstVisible = minOf(fixture.rows.lastIndex - 1, (initialLastVisible + 1) * 2)
+        val edgeY = fixture.surface.height - 2f
+        val deltaPx = forumEdgeScrollDeltaPx(edgeY, fixture.surface.height, fixture.density).roundToInt()
+        fun dragToEdge() {
+          fixture.send(MotionEvent.ACTION_MOVE, fixture.surface.width - 4f, edgeY, downTime)
+          fixture.surface.onPreDraw()
+        }
         var frames = 0
         while (fixture.layoutManager.findFirstVisibleItemPosition() < targetFirstVisible && frames < 240) {
-          val payload = requireNotNull(
-            fixture.surface.autoScrollFrameForTest(
-              fixture.surface.width - 4f,
-              fixture.surface.height - 2f
-            )
-          )
-          assertEquals(setOf("delta"), payload.keys)
-          val deltaPx = ((payload.getValue("delta") as Float) * fixture.density).roundToInt()
+          dragToEdge()
           fixture.recycler.scrollBy(0, deltaPx)
           frames += 1
         }
         assertTrue(frames < 240)
         assertTrue(fixture.layoutManager.findFirstVisibleItemPosition() >= targetFirstVisible)
 
-        fixture.surface.autoScrollFrameForTest(
-          fixture.surface.width - 4f,
-          fixture.surface.height - 2f
-        )
-        fixture.surface.onPreDraw()
+        dragToEdge()
         assertNull(fixture.recycler.findViewHolderForAdapterPosition(0))
         assertTrue(fixture.adapter.recycledPositions.contains(0))
         assertNull(fixture.surface.overlayHandlesForTest().first)

@@ -1,20 +1,15 @@
 import { evidence, evidenceKey } from './verification-evidence.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { spawnSync } from 'node:child_process';
 import { apkDigest, checkAndroidArtifact } from './android-artifact.mjs';
 import { isWithinCanonicalDirectory, selectReplayFiles } from './replay-selection.mjs';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
-import {
-  parseAndroidPackageInfo,
-  parseInstalledBaseApkPath,
-  projectRootFromScript,
-  readAndroidAppConfig,
-  runAdbCommand
-} from './adb-runtime.mjs';
+import { parseAndroidPackageInfo, projectRootFromScript, readAndroidAppConfig, runAdbCommand } from './adb-runtime.mjs';
+import { readInstalledDeviceApk, recheckInstalledDeviceApk } from './device-apk-install.mjs';
 import {
   assertAgentDeviceVersion,
   assertCompleteDeviceReplay,
@@ -22,6 +17,7 @@ import {
   runAgentDevice,
   selectedDeviceName
 } from './agent-device-runtime.mjs';
+import { runProofCleanup } from './proof-cleanup.mjs';
 import { isSensitiveReplay, runSensitiveReplay } from './sensitive-replay.mjs';
 
 export { isLoggedOutReplay, listReplayFiles, selectReplayFiles } from './replay-selection.mjs';
@@ -41,27 +37,18 @@ function runAdb(args) {
   return runAdbCommand(args, { cwd: rootDir });
 }
 
-function parseAndroidAgentDeviceRecorders(output) {
+function hasAgentDeviceRecorder(deviceId) {
+  const output = runAdb(['-s', deviceId, 'shell', 'ps', '-A', '-o', 'pid=,args=']);
+  const recorder = /^\d+\s+.*\bscreenrecord\b.*\/(?:sdcard|data\/local\/tmp)\/agent-device-recording-\d+\.mp4(?:\s|$)/;
   return String(output)
     .split(/\r?\n/)
-    .flatMap((line) => {
-      const match = line
-        .trim()
-        .match(/^(\d+)\s+.*\bscreenrecord\b.*(\/(?:sdcard|data\/local\/tmp)\/agent-device-recording-\d+\.mp4)(?:\s|$)/);
-      return match ? [{ pid: match[1], remotePath: match[2] }] : [];
-    });
+    .some((line) => recorder.test(line.trim()));
 }
 
-function agentDeviceRecorders(deviceId) {
-  return parseAndroidAgentDeviceRecorders(runAdb(['-s', deviceId, 'shell', 'ps', '-A', '-o', 'pid=,args=']));
-}
-
-const androidRecordingManifestPaths = [
-  '/sdcard/agent-device-recording-active.json',
-  '/data/local/tmp/agent-device-recording-active.json'
-];
 const androidRecordingScratchRoots = ['/sdcard', '/data/local/tmp'];
-
+const androidRecordingManifestPaths = androidRecordingScratchRoots.map(
+  (root) => `${root}/agent-device-recording-active.json`
+);
 export function parseAndroidRecordingScratchPaths(output, root) {
   if (!androidRecordingScratchRoots.includes(root)) {
     throw new Error(`不受支持的录屏 scratch 根目录：${root}`);
@@ -82,6 +69,7 @@ function androidRecordingScratchPaths(deviceId) {
 function readAndroidRecordingManifests(deviceId) {
   return androidRecordingManifestPaths.flatMap((manifestPath) => {
     const result = spawnSync('adb', ['-s', deviceId, 'shell', 'cat', manifestPath], {
+      env: unsignedReleaseChildEnv(process.env, {}),
       cwd: rootDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe']
@@ -127,27 +115,28 @@ export function replayRecordingRecoverySession(manifestText, deviceId, replaySes
 function assertNoExistingAgentDeviceRecording(deviceId) {
   if (
     readAndroidRecordingManifests(deviceId).length > 0 ||
-    agentDeviceRecorders(deviceId).length > 0 ||
+    hasAgentDeviceRecorder(deviceId) ||
     androidRecordingScratchPaths(deviceId).length > 0
   ) {
     throw new Error('BLOCKED_BY_ENV：设备已有无法归属于本次任务的 agent-device 录屏；未终止进程或删除 scratch。');
   }
 }
 
-function recoverOwnedReplayRecording(device, replaySession) {
+function recoverOwnedReplayRecording(device, replaySession, checkInstallation) {
   const manifests = readAndroidRecordingManifests(device.id);
   const recoverySessions = manifests.map(({ text }) => replayRecordingRecoverySession(text, device.id, replaySession));
   if (recoverySessions.some((sessionName) => !sessionName)) {
     throw new Error('设备存在不属于本次 Replay 的录屏 manifest；已保留进程和 scratch。');
   }
   for (const sessionName of new Set(recoverySessions)) {
+    checkInstallation();
     runAgentDevice(['record', 'stop', '--session', sessionName, '--platform', 'android', '--serial', device.id], {
       cwd: rootDir
     });
   }
   if (
     readAndroidRecordingManifests(device.id).length > 0 ||
-    agentDeviceRecorders(device.id).length > 0 ||
+    hasAgentDeviceRecorder(device.id) ||
     androidRecordingScratchPaths(device.id).length > 0
   ) {
     throw new Error('本次 Replay 的录屏恢复后仍有设备残留；已停止后续 Replay。');
@@ -184,7 +173,7 @@ function reserveReplayOutputSlot(artifactsDir, replayName) {
         throw new Error(`Replay 拒绝覆盖已有结果目录：${path.join(sub, 'result.json')}`);
     }
   } catch (error) {
-    release();
+    runProofCleanup({ error }, 'Replay 预占和释放槽位均失败', [release]);
     throw error;
   }
   return release;
@@ -217,9 +206,7 @@ export function matchingAndroidDevices(devices, selectedDevice) {
   return devices.filter(
     (device) =>
       device.platform === 'android' &&
-      (device.id === selectedDevice ||
-        device.name === selectedDevice ||
-        normalizedAndroidDeviceName(device.name) === normalizedSelectedDevice)
+      (device.id === selectedDevice || normalizedAndroidDeviceName(device.name) === normalizedSelectedDevice)
   );
 }
 
@@ -251,28 +238,17 @@ export function resolveLoggedOutDevice(environment = process.env, resolveDevice 
   return device;
 }
 
-function verifyInstalledApk({ expectedSha256, deviceId }) {
-  const packageInfo = parseAndroidPackageInfo(runAdb(['-s', deviceId, 'shell', 'dumpsys', 'package', appPackage]));
+function verifyInstalledApk(adb, expectedSha256) {
+  const packageInfo = parseAndroidPackageInfo(adb('shell', 'dumpsys', 'package', appPackage));
   if (packageInfo.versionName !== expectedVersionName || packageInfo.versionCode !== expectedVersionCode) {
     throw new Error(
       `设备 App 身份不匹配：期望 ${expectedVersionName}/${expectedVersionCode}，实际 ${packageInfo.versionName}/${packageInfo.versionCode}。`
     );
   }
 
-  const installedApkPath = parseInstalledBaseApkPath(runAdb(['-s', deviceId, 'shell', 'pm', 'path', appPackage]));
-
-  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'wz-device-identity-'));
-  const localInstalledApk = path.join(tempDir, 'base.apk');
-  try {
-    runAdb(['-s', deviceId, 'pull', installedApkPath, localInstalledApk]);
-    const installedSha256 = apkDigest(localInstalledApk);
-    if (expectedSha256 !== installedSha256) {
-      throw new Error(`设备 APK SHA-256 不匹配：期望 ${expectedSha256}，实际 ${installedSha256}。`);
-    }
-    return { ...packageInfo, sha256: installedSha256 };
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
+  const installed = readInstalledDeviceApk(adb, appPackage);
+  if (expectedSha256 !== installed.apkSha256) throw new Error('BLOCKED_BY_ENV：设备 APK SHA-256 不匹配。');
+  return installed;
 }
 
 export class ReplayCleanupError extends Error {
@@ -316,10 +292,14 @@ export async function runDeviceReplay(options = {}) {
   /** @type {Array<() => void>} */
   const slotReleases = [];
   let completed;
+  let failure;
   try {
     completed = await runDeviceReplayCore(options, slotReleases);
+  } catch (error) {
+    failure = { error };
+    throw error;
   } finally {
-    for (const release of slotReleases.reverse()) release();
+    runProofCleanup(failure, 'Replay 槽位清理失败', slotReleases.reverse());
   }
   writeReplayReport(completed.artifactsDir, completed.report);
   console.log(`DEVICE_REPLAY_PASS scope=${completed.scope} files=${completed.files}`);
@@ -356,30 +336,33 @@ async function runDeviceReplayCore(options, slotReleases) {
     ? path.resolve(rootDir, options.artifactsDir)
     : singleId
       ? path.join(baseDir, 'single-runs', singleId)
-      : baseDir;
+      : path.join(baseDir, 'batch-runs', randomUUID());
   const inAllowedTmp = ['tmp', '.codex-tmp'].some((d) =>
     isWithinCanonicalDirectory(path.join(rootDir, d), artifactsDir)
   );
   if (isWithinCanonicalDirectory(rootDir, artifactsDir) && !inAllowedTmp)
     throw new Error(`Replay 产物目录必须位于被忽略的 tmp/、.codex-tmp/ 或仓库外临时目录：${artifactsDir}`);
-  if (singlePath || options.artifactsDir) {
-    mkdirSync(artifactsDir, { recursive: true });
-    for (const file of replayFiles)
-      slotReleases.push(reserveReplayOutputSlot(artifactsDir, path.basename(file, path.extname(file))));
-  }
-  const identity = verifyInstalledApk({ expectedSha256: build.sha256, deviceId: device.id });
-  assertNoExistingAgentDeviceRecording(device.id);
   mkdirSync(artifactsDir, { recursive: true });
+  for (const file of replayFiles)
+    slotReleases.push(reserveReplayOutputSlot(artifactsDir, path.basename(file, path.extname(file))));
+  const adb = (...args) => runAdb(['-s', device.id, ...args]);
+  const identity = verifyInstalledApk(adb, build.sha256);
+  assertNoExistingAgentDeviceRecording(device.id);
+  console.log(`Replay artifacts: ${artifactsDir}`);
 
   console.log(
-    `Replay identity: scope=${build.scope} buildId=${build.buildId} revision=${build.revision} dirty=${build.dirty} version=${identity.versionName} versionCode=${identity.versionCode} apkSha256=${identity.sha256} device=${device.name}(${device.id})`
+    `Replay identity: scope=${build.scope} buildId=${build.buildId} revision=${build.revision} dirty=${build.dirty} version=${expectedVersionName} versionCode=${expectedVersionCode} apkSha256=${identity.apkSha256} device=${device.name}(${device.id})`
   );
   const checks = replayFiles.map((file) => ({ name: path.basename(file), digest: apkDigest(file) }));
   const context = {
     scope: 'replay/' + scope,
     startedAt,
     checks,
-    inputs: { build, device: evidenceKey(device.id) },
+    inputs: {
+      build,
+      device: evidenceKey(device.id),
+      installation: evidenceKey([identity.uid, identity.firstInstallTime])
+    },
     historical: build.scope === 'historical'
   };
   const failed = [];
@@ -437,9 +420,22 @@ async function runDeviceReplayCore(options, slotReleases) {
     } catch (error) {
       replayOutcome = { kind: 'failed', error };
     }
+    // Hash once per journey, plus before each recording recovery that would change the device.
+    const checkInstallation = () => {
+      try {
+        recheckInstalledDeviceApk(adb, appPackage, identity);
+      } catch (error) {
+        const prior = [replayOutcome, cleanupOutcome].flatMap((outcome) =>
+          outcome.kind === 'failed' ? [outcome.error] : []
+        );
+        if (prior.length) throw new AggregateError([...prior, error], error.message);
+        throw error;
+      }
+    };
     try {
-      recoverOwnedReplayRecording(device, replaySession);
+      recoverOwnedReplayRecording(device, replaySession, checkInstallation);
     } catch (error) {
+      if (deviceBlockCode(error)) throw error;
       cleanupOutcome = {
         kind: 'failed',
         error:
@@ -448,6 +444,7 @@ async function runDeviceReplayCore(options, slotReleases) {
             : error
       };
     }
+    checkInstallation();
     if (cleanupOutcome.kind === 'failed') {
       const cause =
         replayOutcome.kind === 'failed'

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import packageConfig from '../../package.json';
 import { analyzeArchitecture, ROOT_MODULES } from '../../scripts/check-architecture.mjs';
-import { collectStaticStartupViolations, diagnosticProofImports } from '../../scripts/startup-imports.mjs';
+import { collectStaticStartupViolations, testOnlyImports } from '../../scripts/startup-imports.mjs';
 import { temporaryDirectory } from './temporaryDirectory';
 
 const rootDir = path.resolve(__dirname, '../..');
@@ -31,21 +31,23 @@ describe('production imports', () => {
     expect(analyzeArchitecture(srcDir).issues).toEqual([]);
     write('src/app/panel.android.ts', "export const open = () => import('../../dev/diagnostics-proof');");
     expect(analyzeArchitecture(srcDir).issues).toEqual([
-      { code: 'diagnostic-proof-import', message: expect.stringContaining('dev/diagnostics-proof/index.tsx') }
+      { code: 'test-only-import', message: expect.stringContaining('dev/diagnostics-proof/index.tsx') }
     ]);
   });
 
-  it('follows deferred imports through local modules but ignores comments and type references', () => {
+  it('excludes gallery, test fixtures and colocated suites even when loaded lazily', () => {
     const { fixtureRoot, write } = startupFixture('wz-production-imports-');
-    const proof = 'dev/diagnostics-proof/index.tsx';
-    write(proof, 'export type Proof = string;');
-    write('index.ts', "// import './dev/diagnostics-proof';\nimport type { Proof } from './dev/diagnostics-proof';");
-    expect(diagnosticProofImports(fixtureRoot, 'index.ts')).toEqual([]);
-    write('index.ts', "import './dev/diagnostics-proof';");
-    expect(diagnosticProofImports(fixtureRoot, 'index.ts')).toEqual([proof]);
-    write('index.ts', "export const open = () => require('@/panel');");
-    write('src/panel.ts', "export const load = () => import('../dev/diagnostics-proof');");
-    expect(diagnosticProofImports(fixtureRoot, 'index.ts')).toEqual([proof]);
+    write('dev/visual-gallery/index.ts', "export { gallery } from '../../tests/ui/visual/gallery';");
+    write('tests/ui/visual/gallery.tsx', "export const gallery = require('@/app/example.test');");
+    write('src/app/example.test.ts', 'export const fixture = true;');
+    write('index.ts', "// require('./dev/visual-gallery');\nexport type { Gallery } from './tests/ui/visual/gallery';");
+    expect(testOnlyImports(fixtureRoot, 'index.ts')).toEqual([]);
+    write('index.ts', "export const open = () => import('./dev/visual-gallery');");
+    expect(testOnlyImports(fixtureRoot, 'index.ts')).toEqual([
+      'dev/visual-gallery/index.ts',
+      'src/app/example.test.ts',
+      'tests/ui/visual/gallery.tsx'
+    ]);
   });
 });
 
@@ -93,6 +95,23 @@ describe('lazy startup static import graph', () => {
     writeFileSync(path.join(fixtureRoot, 'index.ts'), `${keyword} {} from 'expo-sharing';`);
 
     expect(collectStaticStartupViolations(fixtureRoot)).toEqual(['eager startup external import: expo-sharing']);
+  });
+
+  it('follows direct calls to local functions at module scope without confusing shadowed names or recursing', () => {
+    const { fixtureRoot, write } = startupFixture('wz-startup-called-');
+    const helpers = [
+      "function start() { return require('expo-sharing'); }",
+      "const lazy = () => require('@mathjax/src');",
+      'function wrapper() { if (false) wrapper(); start(); lazy(); }',
+      'function *deferred() { yield require("expo-sharing"); }'
+    ];
+    write('index.ts', [...helpers, '{ const start = () => 0; start(); } deferred();'].join('\n'));
+    expect(collectStaticStartupViolations(fixtureRoot)).toEqual([]);
+    write('index.ts', [...helpers, 'wrapper();'].join('\n'));
+    expect(collectStaticStartupViolations(fixtureRoot)).toEqual([
+      'eager startup external import: @mathjax/src',
+      'eager startup external import: expo-sharing'
+    ]);
   });
 
   it('catches eager module-top-level require calls while allowing deferred callbacks and lazy route getters', () => {

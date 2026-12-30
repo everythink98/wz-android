@@ -1,7 +1,7 @@
 import { normalizeTopicId } from '@/domain/forum/numericValues';
 import { discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
-import { withBrowserFetchIntent, withDefaultBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import { fetchWithTimeout } from '@/platform/network/request';
+import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
+import { fetchWithTimeout, readTextResponse } from '@/platform/network/request';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { isCanceledRequest } from '@/platform/network/errors';
 import { isCloudflareChallengeResponse, LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
@@ -14,20 +14,19 @@ import type {
   UserReplyActivity
 } from '@/domain/forum/models';
 import {
-  isRecord,
   parsePositiveInteger,
-  recordText,
   sortTopicsByCreatedAt,
   textContentFromHtml,
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
+import { isRecord, recordText } from '@/domain/shared/record';
 import { stripDiscourseCalloutMarkersFromExcerpt } from '@/domain/forum/callouts';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import { activityFromSummary } from '@/sources/discourse/level';
-import { discourseDisplayName } from '@/sources/discourse/model';
+import { discourseDisplayName, discoursePostId } from '@/sources/discourse/model';
 import {
   LINUXDO_BASE_URL as BASE_URL,
   linuxDoAvatarUrl as avatarUrl,
@@ -49,6 +48,10 @@ interface LinuxDoCurrentUserOptions extends LinuxDoOptions {
   linuxDoUserAgent?: string;
 }
 
+function userActionFloor(action: Record<string, unknown>) {
+  return discoursePostId(action.post_number ?? action.postNumber);
+}
+
 function normalizeUserActionReply(
   raw: unknown,
   categoryMap: Map<string, { name: string; accessRequirement?: Topic['accessRequirement'] }>,
@@ -64,7 +67,7 @@ function normalizeUserActionReply(
   if (!topicId || !topicTitle) {
     return null;
   }
-  const floor = Number(raw.post_number || raw.postNumber || 0) || undefined;
+  const floor = userActionFloor(raw);
   const postId = String(raw.post_id || raw.id || '').trim();
   const category = raw.category_id ? categoryMap.get(String(raw.category_id)) : undefined;
   const topicUrl = BASE_URL + discourseTopicPath(topicId, raw.slug);
@@ -97,7 +100,6 @@ export async function getLinuxDoUserDetails(
   username: string,
   options: LinuxDoOptions = {}
 ): Promise<UserDetails> {
-  options = withDefaultBrowserFetchIntent(options, 'user', 'foreground');
   const name = (username || id).trim();
   if (!name) throw new Error('linux.do 用户信息不完整');
   const data = await fetchLinuxDoJson<Record<string, unknown>>(
@@ -112,6 +114,13 @@ export async function getLinuxDoUserDetails(
   const userId = summaryUser.id ?? dataUser.id;
   const matchesAccount = (row: Record<string, unknown>) =>
     recordText(row, 'username').toLowerCase() === name.toLowerCase();
+  // Match each id to its own username before combining optional profile fields.
+  const ids = new Set<number>();
+  function noteIdentity(row: Record<string, unknown>) {
+    if (matchesAccount(row) && typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0)
+      ids.add(row.id);
+  }
+  for (const row of [summaryUser, dataUser, ...listedUsers]) noteIdentity(row);
   const listedUser =
     listedUsers.find(matchesAccount) ?? listedUsers.find((row) => userId != null && String(row.id) === String(userId));
   let user = { ...listedUser, ...dataUser, ...summaryUser };
@@ -128,7 +137,10 @@ export async function getLinuxDoUserDetails(
       if (options.signal?.aborted || isCanceledRequest(error)) throw error;
       return null;
     });
-    if (isRecord(profile?.user) && matchesAccount(profile.user)) user = { ...user, ...profile.user };
+    if (isRecord(profile?.user) && matchesAccount(profile.user)) {
+      noteIdentity(profile.user);
+      user = { ...user, ...profile.user };
+    }
   }
   const resolvedUsername = recordText(user, 'username') || name;
   const displayName = discourseDisplayName(user) || resolvedUsername;
@@ -139,6 +151,7 @@ export async function getLinuxDoUserDetails(
     {
       source: 'linuxdo',
       id: resolvedUsername,
+      linuxDoUserId: matchesAccount(user) && ids.size === 1 ? [...ids][0]! : null,
       username: resolvedUsername,
       displayName,
       avatar,
@@ -174,7 +187,6 @@ export async function getLinuxDoUserTopics(
   profile: UserDetails,
   options: LinuxDoOptions = {}
 ): Promise<UserTopicsPage> {
-  options = withDefaultBrowserFetchIntent(options, 'user', 'foreground');
   const page = parsePositiveInteger(options.cursor);
   const path = `/topics/created-by/${encodeURIComponent(profile.username)}.json`;
   const data = await fetchLinuxDoJson<Record<string, unknown>>(path, { page, per_page: LIST_PAGE_SIZE }, options);
@@ -206,7 +218,6 @@ export async function getLinuxDoUserTopics(
       parserVariant: 'discourse-user',
       candidateCount: rawTopics.length,
       validCount: topics.length,
-      droppedCount: rawTopics.length - topics.length,
       isExpectedEmpty: rawTopics.length === 0
     }
   );
@@ -216,7 +227,6 @@ export async function getLinuxDoUserReplies(
   profile: UserDetails,
   options: LinuxDoOptions = {}
 ): Promise<UserRepliesPage> {
-  options = withDefaultBrowserFetchIntent(options, 'user', 'foreground');
   const offset = parsePositiveInteger(options.cursor);
   const data = await fetchLinuxDoJson<Record<string, unknown>>(
     '/user_actions.json',
@@ -243,9 +253,8 @@ export async function getLinuxDoUserReplies(
       parserVariant: 'discourse-user',
       candidateCount: raw.length,
       validCount: replies.length,
-      droppedCount: raw.length - replies.length,
       isExpectedEmpty: raw.length === 0,
-      missingFloorCount: raw.filter((action) => isRecord(action) && !parsePositiveInteger(action.post_number)).length
+      missingFloorCount: raw.filter((action) => isRecord(action) && !userActionFloor(action)).length
     }
   );
 }
@@ -264,9 +273,8 @@ export class LinuxDoLoggedOutError extends Error {
 export async function fetchLinuxDoCurrentUser(
   options: LinuxDoCurrentUserOptions = {}
 ): Promise<Record<string, unknown> & { username: string }> {
-  options = withDefaultBrowserFetchIntent(options, 'account', 'background');
   const currentSessionUrl = `${BASE_URL}/session/current.json`;
-  const response = await fetchWithTimeout(
+  const { response, text } = await fetchWithTimeout(
     currentSessionUrl,
     withBrowserFetchIntent(
       {
@@ -280,9 +288,9 @@ export async function fetchLinuxDoCurrentUser(
       },
       options.browserFetchIntent || { owner: 'account', priority: 'background' }
     ),
-    options
+    options,
+    readTextResponse
   );
-  const text = await response.text();
   const accountTrace = beginDiagnosticTrace('session', 'check', { source: 'linuxdo', status: response.status });
   const accountEvidence = (
     evidence:
@@ -329,7 +337,7 @@ export async function fetchLinuxDoCurrentUser(
   const currentUser = isRecord(data) && isRecord(data.current_user) ? data.current_user : {};
   const user = isRecord(data) && isRecord(data.user) ? data.user : {};
   const merged = { ...user, ...currentUser };
-  const username = String(merged.username || '').trim();
+  const username = typeof merged.username === 'string' ? merged.username.trim() : '';
   if (!username) {
     accountEvidence('invalid-response');
     throw new Error('无法读取当前 linux.do 用户名，请重新检测 linux.do 登录状态。');

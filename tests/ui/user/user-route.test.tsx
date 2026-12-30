@@ -1,316 +1,182 @@
-import { beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
-import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { Linking, Text } from 'react-native';
-import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
-import type { Topic, UserProfile } from '@/domain/forum/models';
-import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { UserRoute } from '@/features/user/UserRoute';
-import { UserRouteRuntimeProvider, type UserRouteRuntimeValue } from '@/features/user/UserRouteRuntime';
-import { UserScreen } from '@/features/user/UserScreen';
-import { useUserController } from '@/features/user/useUserController';
-import { act, fireEvent, render } from '../render';
-import { createTestTopic } from '../../helpers/topicFixtures';
-import { userDisplay } from './userDisplay';
+import { describe, expect, it, jest } from '@jest/globals';
+import { createEmptyReaderState, projectReaderCommand } from '@/domain/reader/readerRecordState';
+import { act, fireEvent } from '../render';
+import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
+import { renderUserRoute } from './renderUserRoute';
+import { userActivityFixture } from './userActivityFixture';
 
-jest.mock('@/features/user/useUserController');
-let mockUseRealUserScreen = false;
-jest.mock('@/features/user/UserScreen', () => ({
-  UserScreen: jest.fn((props: React.ComponentProps<typeof import('@/features/user/UserScreen').UserScreen>) => {
-    if (!mockUseRealUserScreen) return null;
-    const { UserScreen } =
-      jest.requireActual<typeof import('@/features/user/UserScreen')>('@/features/user/UserScreen');
-    return <UserScreen {...props} />;
-  })
-}));
+const recipient = testForumUser('nodeseek', '7', 'alice');
+const byName = { source: 'nodeseek', username: 'alice', url: 'https://www.nodeseek.com/member?t=alice' } as const;
+const press = { target: 1, currentTarget: 1, nativeEvent: {} };
 
-const profile: UserProfile = {
-  source: 'nodeseek',
-  id: '23042',
-  username: 'recipient',
-  displayName: '收件人',
-  url: 'https://www.nodeseek.com/space/23042',
-  topics: []
-};
-const data = createEmptyReaderData();
-
-function runtime(identityKey: string | undefined = 'nodeseek:123', available = true): UserRouteRuntimeValue {
-  return {
-    enabledSources: ['nodeseek'],
-    account: {
-      readGateway: {} as UserRouteRuntimeValue['account']['readGateway'],
-      reconcileAccountStatus: jest.fn(async () => undefined),
-      openLogin: jest.fn(),
-      requestNodeSeekVerification: jest.fn(),
-
-      showLinuxDoVerification: jest.fn(() => undefined),
-      requestYaohuoVerification: jest.fn(() => true),
-      showYaohuoLogin: jest.fn()
-    },
-    nodeSeekMessaging: { identityKey, available },
-    notify: jest.fn(),
-    reader: { data, dataRef: { current: data }, commit: jest.fn() },
-    topicStateIndex: createTopicListItemStateIndex(data)
-  };
-}
-
-function setProfile(value: UserProfile | null) {
-  const { profile: details, activity } = userDisplay(value);
-  jest.mocked(useUserController).mockReturnValue({
-    currentUserFollowed: false,
-    userProfile: details,
-    activity,
-    selectedUser: profile,
-    userBusy: false,
-    userError: null,
-    refreshUser: jest.fn(),
-    loadMoreActivity: jest.fn()
-  } as unknown as ReturnType<typeof useUserController>);
-}
-
-const screenProps = () => jest.mocked(UserScreen).mock.calls.at(-1)![0];
-const Stack = createNativeStackNavigator<RootStackParamList>();
-
-describe('NodeSeek profile private conversation', () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-    mockUseRealUserScreen = false;
-    setProfile(profile);
+describe('User route actions', () => {
+  it('checks a restored Yaohuo session only while focused and after local recovery', async () => {
+    const { runtime } = userActivityFixture('yaohuo');
+    const reconcileAccountStatus = jest.fn<typeof runtime.account.reconcileAccountStatus>(async () => undefined);
+    runtime.account.reconcileAccountStatus = reconcileAccountStatus;
+    const { update, navigation, view } = await renderUserRoute(testForumUser('yaohuo', '7', 'alice'), runtime);
+    await view.findByTestId('user-topic-first');
+    expect(reconcileAccountStatus).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByTestId('user-topic-first'));
+    expect(navigation.getCurrentRoute()?.name).toBe('Topic');
+    const account = { ...runtime.account, yaohuoSession: { restoredAccountPending: true as const } };
+    await update({ ...runtime, account });
+    expect(reconcileAccountStatus).not.toHaveBeenCalled();
+    await act(() => navigation.goBack());
+    await update({ ...runtime, account });
+    expect(reconcileAccountStatus).toHaveBeenCalledTimes(1);
+    expect(reconcileAccountStatus).toHaveBeenCalledWith('yaohuo', 'initial');
+    expect(account.showYaohuoLogin).not.toHaveBeenCalled();
   });
 
-  it('ignores a queued original profile link after a warm link opens a topic', async () => {
-    mockUseRealUserScreen = true;
-    const navigation = createNavigationContainerRef<RootStackParamList>();
-    const subscription = Linking.addEventListener('url', () => {});
-    const addEventListener = jest.fn<typeof Linking.addEventListener>(() => subscription);
-    const linking = { addEventListener, getInitialURL: async () => null };
-    const openOriginal = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
-    const pushTopic = (destination: RootStackParamList['Topic']) => {
-      navigation.navigate('Topic', destination);
-      return true;
-    };
-    function Routes() {
-      useAppDeepLinkNavigation(linking, pushTopic, {
-        onDiscourseAuthRedirect: () => undefined,
-        onInitialUrlRead: () => undefined
-      });
-      return (
-        <NavigationContainer ref={navigation}>
-          <Stack.Navigator initialRouteName="User" screenOptions={{ headerShown: false }}>
-            <Stack.Screen name="User" component={UserRoute} initialParams={{ user: profile }} />
-            <Stack.Screen name="Topic">{() => <Text>链接主题</Text>}</Stack.Screen>
-          </Stack.Navigator>
-        </NavigationContainer>
-      );
+  it.each([
+    { disabled: false, label: '返回' },
+    { disabled: false, label: '关注' },
+    { disabled: true, label: '返回' },
+    { disabled: true, label: '管理内容源' }
+  ])('ignores queued $label after leaving the profile (disabled: $disabled)', async ({ disabled, label }) => {
+    const { runtime, urls } = userActivityFixture('nodeseek');
+    if (disabled) runtime.enabledSources = ['v2ex'];
+    const { navigation, view } = await renderUserRoute(recipient, runtime);
+    const click = (await view.findByLabelText(label)).props.onClick;
+    const topic = createTestTopic('nodeseek', '42', {});
+    await act(() => navigation.navigate('Topic', { topic }));
+    const topicKey = navigation.getCurrentRoute()?.key;
+    expect(navigation.getCurrentRoute()?.name).toBe('Topic');
+    await act(() => click(press));
+    expect(navigation.getCurrentRoute()?.key).toBe(topicKey);
+    expect(runtime.reader.commit).not.toHaveBeenCalled();
+
+    await act(() => navigation.goBack());
+    expect(navigation.getCurrentRoute()?.name).toBe('User');
+    if (disabled) {
+      expect(navigation.getCurrentRoute()?.params).toEqual({ user: recipient });
+      expect(view.getByText('NodeSeek已停用')).toBeTruthy();
+      expect(view.getByText('该内容源已停用，启用后才能查看此内容。')).toBeTruthy();
+      expect(urls).toEqual([]);
     }
-    const view = await render(
-      <UserRouteRuntimeProvider value={runtime()}>
-        <Routes />
-      </UserRouteRuntimeProvider>
-    );
-    try {
-      expect(view.getByLabelText('原站')).toBeTruthy();
-      const [[, openLink]] = addEventListener.mock.calls;
-      await act(async () => {
-        openLink({ url: 'https://linux.do/t/topic/123' });
-        expect(navigation.getCurrentRoute()?.name).toBe('Topic');
-        await fireEvent.press(view.getByLabelText('原站', { includeHiddenElements: true }));
-      });
-      expect(openOriginal).not.toHaveBeenCalled();
-      await act(() => navigation.goBack());
-      await fireEvent.press(view.getByLabelText('原站'));
-      expect(openOriginal).toHaveBeenCalledTimes(1);
-      expect(openOriginal).toHaveBeenCalledWith(profile.url);
-    } finally {
-      openOriginal.mockRestore();
-      await view.unmount();
+    await fireEvent.press(await view.findByLabelText(label));
+    if (label === '关注') {
+      expect(runtime.reader.commit).toHaveBeenCalledTimes(1);
+      expect(runtime.reader.commit).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'follow', enabled: true, user: expect.objectContaining({ id: '7' }) })
+      );
+      await fireEvent.press(view.getByLabelText('返回'));
+    }
+    expect(navigation.getCurrentRoute()?.name).toBe('MainTabs');
+    if (disabled) {
+      expect(navigation.getCurrentRoute()?.params).toEqual(
+        label === '管理内容源' ? { screen: 'more', params: { intent: 'manage-content-sources' } } : undefined
+      );
+      expect(urls).toEqual([]);
     }
   });
 
-  it.each(['profile-back', 'profile-follow', 'disabled-back', 'disabled-manage'] as const)(
-    'keeps the active Topic when the previous User route receives a queued %s action',
-    async (action) => {
-      const navigationRef = createNavigationContainerRef<RootStackParamList>();
-      const disabled = action === 'disabled-back' || action === 'disabled-manage';
-      const value = runtime();
-      const view = await render(
-        <UserRouteRuntimeProvider value={disabled ? { ...value, enabledSources: [] } : value}>
-          <NavigationContainer ref={navigationRef}>
-            <Stack.Navigator initialRouteName="MainTabs" screenOptions={{ headerShown: false }}>
-              <Stack.Screen name="MainTabs">{() => null}</Stack.Screen>
-              <Stack.Screen name="User" component={UserRoute} />
-              <Stack.Screen name="Topic">{() => null}</Stack.Screen>
-            </Stack.Navigator>
-          </NavigationContainer>
-        </UserRouteRuntimeProvider>
-      );
-      await act(() => navigationRef.navigate('User', { user: profile }));
-      const label = action === 'disabled-manage' ? '管理内容源' : '返回';
-      const click = disabled ? view.getByLabelText(label).props.onClick : undefined;
-      const actions = disabled ? undefined : screenProps();
-      const topic: Topic = createTestTopic('nodeseek', '42', {
-        title: 'Reply target',
-        author: 'writer',
-        createdAt: '2026-10-24T00:00:00Z'
-      });
-
-      await act(() => navigationRef.navigate('Topic', { topic }));
-      const topicKey = navigationRef.getCurrentRoute()?.key;
-      expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
-      await act(() => {
-        if (disabled) click({ target: 1, currentTarget: 1, nativeEvent: {} });
-        else if (action === 'profile-follow') actions?.onToggleFollow(profile);
-        else actions?.onBack();
-      });
-      expect(navigationRef.getCurrentRoute()?.key).toBe(topicKey);
-      expect(value.reader.commit).not.toHaveBeenCalled();
-
-      await act(() => navigationRef.goBack());
-      expect(navigationRef.getCurrentRoute()?.name).toBe('User');
-      if (disabled) await fireEvent.press(view.getByLabelText(label));
-      else {
-        if (action === 'profile-follow') {
-          await act(() => screenProps().onToggleFollow(profile));
-          expect(value.reader.commit).toHaveBeenCalledTimes(1);
-          expect(value.reader.commit).toHaveBeenCalledWith(expect.objectContaining({ type: 'follow', enabled: true }));
-        }
-        await act(() => screenProps().onBack());
-      }
-      expect(navigationRef.getCurrentRoute()?.name).toBe('MainTabs');
-    }
-  );
-
-  it.each(['topic', 'private-message'] as const)(
-    'ignores queued %s navigation after leaving the profile and permits revisiting after return',
+  it.each(['Topic', 'NotificationDetail'] as const)(
+    'opens one %s per visit even if another press is already queued',
     async (destination) => {
-      const navigationRef = createNavigationContainerRef<RootStackParamList>();
-      await render(
-        <UserRouteRuntimeProvider value={runtime()}>
-          <NavigationContainer ref={navigationRef}>
-            <Stack.Navigator initialRouteName="User">
-              <Stack.Screen name="User" component={UserRoute} initialParams={{ user: profile }} />
-              <Stack.Screen name="Topic">{() => null}</Stack.Screen>
-              <Stack.Screen name="NotificationDetail">{() => null}</Stack.Screen>
-            </Stack.Navigator>
-          </NavigationContainer>
-        </UserRouteRuntimeProvider>
-      );
-      const props = screenProps();
-      const topic: Topic = createTestTopic('nodeseek', '42', {
-        title: 'Reply target',
-        author: 'writer',
-        createdAt: '2026-10-24T00:00:00Z'
-      });
-      const open = destination === 'topic' ? () => props.onOpenTopic(topic) : props.onPrivateMessage!;
-      const expectedRoute = destination === 'topic' ? 'Topic' : 'NotificationDetail';
+      const { runtime } = userActivityFixture('nodeseek');
+      const { navigation, view } = await renderUserRoute(recipient, runtime);
+      const button = () =>
+        destination === 'Topic' ? view.getByTestId('user-topic-first') : view.getByLabelText('私信');
+      const other = () =>
+        destination === 'Topic' ? view.getByLabelText('私信') : view.getByTestId('user-topic-first');
+      await view.findByTestId('user-topic-first');
+      const click = button().props.onClick;
+      const queued = other().props.onClick;
+      const expectDestination = () => {
+        expect(navigation.getRootState()?.routes.map((route) => route.name)).toEqual(['MainTabs', 'User', destination]);
+        expect(navigation.getCurrentRoute()?.params).toMatchObject(
+          destination === 'Topic'
+            ? { topic: { source: 'nodeseek', id: '101' } }
+            : { notification: { target: { type: 'private-conversation', conversationId: '7' } } }
+        );
+      };
       await act(() => {
-        open();
-        open();
-        props.onOpenTopic({ ...topic, id: '43' });
+        click(press);
+        click(press);
+        queued(press);
       });
-      expect(navigationRef.getRootState()?.routes.map((route) => route.name)).toEqual(['User', expectedRoute]);
-      await act(() => navigationRef.goBack());
-      await act(() => open());
-      expect(navigationRef.getRootState()?.routes.map((route) => route.name)).toEqual(['User', expectedRoute]);
+      expectDestination();
+      await act(() => navigation.goBack());
+      const clock = jest.spyOn(performance, 'now').mockReturnValue(performance.now() + 1000);
+      try {
+        await fireEvent.press(button());
+        expectDestination();
+      } finally {
+        clock.mockRestore();
+      }
     }
   );
 
-  it('passes the requested reply activity from the profile route to its screen', async () => {
-    await render(
-      <UserRouteRuntimeProvider value={runtime()}>
-        <NavigationContainer>
-          <UserRoute
-            navigation={{ goBack: jest.fn() } as never}
-            route={{ key: 'user', name: 'User', params: { user: profile, initialTab: 'replies' } }}
-          />
-        </NavigationContainer>
-      </UserRouteRuntimeProvider>
-    );
-    expect(screenProps().initialTab).toBe('replies');
+  it('removes only the verified Linux.do follow after a name change, using the latest local records', async () => {
+    const { runtime } = userActivityFixture('linuxdo');
+    let latest = createEmptyReaderState();
+    runtime.reader.commit = (command) => {
+      latest = projectReaderCommand(latest, command);
+    };
+    const { view } = await renderUserRoute(testForumUser('linuxdo', 'alice', 'alice'), runtime);
+    const toggle = await view.findByLabelText('关注');
+    expect(view.queryByLabelText('私信')).toBeNull();
+    latest = {
+      ...latest,
+      followedUsers: { 'linuxdo:7': 'linuxdo:old-name', 'linuxdo:8': 'linuxdo:alice' },
+      counts: { ...latest.counts, followedUsers: 2 }
+    };
+    runtime.reader.dataRef.current = latest;
+    await fireEvent.press(toggle);
+    expect(latest.followedUsers).toEqual({ 'linuxdo:8': 'linuxdo:alice' });
   });
+});
 
-  it('does not open a login surface from a captured private-message action after losing focus', async () => {
-    const value = runtime('', false);
-    let focused = true;
-    await render(
-      <UserRouteRuntimeProvider value={value}>
-        <NavigationContainer>
-          <UserRoute
-            navigation={{ goBack: jest.fn(), isFocused: () => focused } as never}
-            route={{ key: 'user', name: 'User', params: { user: profile } }}
-          />
-        </NavigationContainer>
-      </UserRouteRuntimeProvider>
-    );
-    const open = screenProps().onPrivateMessage!;
-    focused = false;
-    open();
-    expect(value.account.openLogin).not.toHaveBeenCalled();
-    focused = true;
-    open();
-    expect(value.account.openLogin).toHaveBeenCalledWith('nodeseek', '登录 NodeSeek 后可发送私信');
-    expect(value.account.requestNodeSeekVerification).not.toHaveBeenCalled();
-  });
-
-  it('opens a transient conversation with the resolved UID and latest account, preserving the profile stack', async () => {
-    const push = jest.fn();
-    const firstRuntime = runtime();
-    const tree = (value: UserRouteRuntimeValue) => (
-      <UserRouteRuntimeProvider value={value}>
-        <NavigationContainer>
-          <UserRoute
-            navigation={{ push, goBack: jest.fn(), isFocused: () => true } as never}
-            route={{ key: 'user', name: 'User', params: { user: { ...profile, id: undefined } } }}
-          />
-        </NavigationContainer>
-      </UserRouteRuntimeProvider>
-    );
-    const view = await render(tree(firstRuntime));
-    screenProps().onPrivateMessage!();
-    expect(push).toHaveBeenLastCalledWith('NotificationDetail', {
+describe('NodeSeek private conversation', () => {
+  it('uses the resolved UID and current account, keeping the profile on the stack', async () => {
+    const { runtime } = userActivityFixture('nodeseek', false, (url) => {
+      if (new URL(url).pathname === '/api/account/find/alice')
+        return Response.json({ success: true, memberList: [{ member_id: 7, member_name: 'alice' }] });
+    });
+    const { view, navigation, update } = await renderUserRoute(byName, runtime);
+    await fireEvent.press(await view.findByLabelText('私信'));
+    expect(navigation.getCurrentRoute()?.params).toMatchObject({
       identityKey: 'nodeseek:123',
-      notification: expect.objectContaining({
-        id: 'conversation:23042',
+      notification: {
+        id: 'conversation:7',
         source: 'nodeseek',
         kind: 'private-message',
         unread: false,
         createdAt: null,
-        actor: expect.objectContaining({ id: '23042', name: '收件人' }),
-        target: { type: 'private-conversation', conversationId: '23042' }
-      })
+        actor: { id: '7', name: 'alice' },
+        target: { type: 'private-conversation', conversationId: '7' }
+      }
     });
-    expect(firstRuntime.reader.commit).not.toHaveBeenCalled();
-    await view.rerender(tree(runtime('nodeseek:456')));
-    screenProps().onPrivateMessage!();
-    expect(push.mock.calls.at(-1)![1]).toEqual(expect.objectContaining({ identityKey: 'nodeseek:456' }));
-    const loggedOut = runtime('', false);
-    await view.rerender(tree(loggedOut));
-    screenProps().onPrivateMessage!();
-    expect(loggedOut.account.openLogin).toHaveBeenCalledTimes(1);
-    expect(loggedOut.account.requestNodeSeekVerification).not.toHaveBeenCalled();
-    expect(push).toHaveBeenCalledTimes(2);
+    await act(() => navigation.goBack());
+    await update({ ...runtime, nodeSeekMessaging: { identityKey: 'nodeseek:456', available: true } });
+    await fireEvent.press(view.getByLabelText('私信'));
+    expect(navigation.getCurrentRoute()?.params).toMatchObject({ identityKey: 'nodeseek:456' });
+    await act(() => navigation.goBack());
+    await update({ ...runtime, nodeSeekMessaging: { identityKey: undefined, available: false } });
+    await fireEvent.press(view.getByLabelText('私信'));
+    expect(navigation.getCurrentRoute()?.name).toBe('User');
+    expect(runtime.account.openLogin).toHaveBeenCalledTimes(1);
+    expect(runtime.account.requestReadVerification).not.toHaveBeenCalled();
+    expect(runtime.reader.commit).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['own profile', profile, 'nodeseek:23042'],
-    ['unresolved profile', null, 'nodeseek:123'],
-    ['username instead of UID', { ...profile, id: 'recipient' }, 'nodeseek:123'],
-    ['unsafe UID', { ...profile, id: '9007199254740992' }, 'nodeseek:123'],
-    ['another source', { ...profile, source: 'linuxdo' as const }, 'nodeseek:123']
-  ])('hides messaging for %s', async (_name, value, identityKey) => {
-    setProfile(value);
-    await render(
-      <UserRouteRuntimeProvider value={runtime(identityKey)}>
-        <NavigationContainer>
-          <UserRoute
-            navigation={{ goBack: jest.fn() } as never}
-            route={{ key: 'user', name: 'User', params: { user: profile } }}
-          />
-        </NavigationContainer>
-      </UserRouteRuntimeProvider>
-    );
-    expect(screenProps().onPrivateMessage).toBeUndefined();
+  it.each(['7', '9007199254740992'])('hides messaging for the current or unsafe UID %s', async (id) => {
+    const { runtime } = userActivityFixture('nodeseek', false, (url) => {
+      if (new URL(url).pathname === '/api/account/getInfo/' + id)
+        return Response.json({ success: true, detail: { member_id: id, member_name: 'alice' } });
+    });
+    runtime.nodeSeekMessaging.identityKey = 'nodeseek:7';
+    const { view } = await renderUserRoute(testForumUser('nodeseek', id, 'alice'), runtime);
+    await view.findByLabelText('关注');
+    expect(view.queryByLabelText('私信')).toBeNull();
+  });
+
+  it('does not address messages to an unresolved username', async () => {
+    const { runtime } = userActivityFixture('nodeseek', false, () => Response.json({ success: true, memberList: [] }));
+    const { view } = await renderUserRoute(byName, runtime);
+    await view.findByLabelText('重试资料');
+    expect(view.queryByLabelText('私信')).toBeNull();
   });
 });

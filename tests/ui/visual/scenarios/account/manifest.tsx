@@ -2,7 +2,11 @@ import { useRef, useState } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { WebView } from 'react-native-webview';
-import { projectTestAccountSessions, createSiteSessionStates } from '../../../../helpers/accountSessions';
+import {
+  createTestSiteSessionViewModel,
+  projectTestAccountSessions,
+  createSiteSessionStates
+} from '../../../../helpers/accountSessions';
 import { linuxDoConnectHtml } from '../../../../fixtures/linuxDoConnectEvidence';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import {
@@ -28,10 +32,8 @@ import { parseLinuxDoConnectProgress } from '@/sources/linuxdo/connectLevel';
 import type { LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import type { VisualScenarioDefinition } from '../../types';
+import { createSafeAreaMetrics, noop, noopAsync, VISUAL_FIXED_TIME as FIXED_TIME } from '../../scenarioFixtures';
 
-const FIXED_TIME = '2026-08-29T08:00:00.000Z';
-const noop = () => undefined;
-const noopAsync = async () => undefined;
 const loginScenarioStyles = StyleSheet.create({ surface: { flex: 1 } });
 
 function createAnonymousSessions() {
@@ -78,36 +80,13 @@ function createLoggedInSessions() {
 }
 
 function createMixedSessions() {
-  return projectTestAccountSessions(
-    createSiteSessionStates({
-      nodeseek: {
-        site: 'nodeseek',
-        status: 'logged-in',
-        cookieSummary: [],
-        isVerifying: false,
-        currentUser: {
-          source: 'nodeseek',
-          id: '42',
-          username: 'visual-user',
-          displayName: '示例用户',
-          url: 'https://account.visual.invalid/nodeseek/users/42'
-        }
-      },
-      linuxdo: {
-        site: 'linuxdo',
-        status: 'verification-required',
-        cookieSummary: [],
-        isVerifying: false,
-        lastError: '需要完成站点验证'
-      },
-      yaohuo: {
-        site: 'yaohuo',
-        status: 'expired',
-        cookieSummary: [],
-        isVerifying: false
-      }
+  return {
+    ...createLoggedInSessions(),
+    linuxdo: createTestSiteSessionViewModel('linuxdo', {
+      status: 'verification-required',
+      lastError: '需要完成站点验证'
     })
-  );
+  };
 }
 
 function deviceProtectedSummaries(): CredentialSummaries {
@@ -126,25 +105,26 @@ function AccountCenterScenario({
   credentials = emptyCredentialSummaries(),
   enabledSessionSources = ['nodeseek', 'linuxdo', 'yaohuo'],
   nodeSeekUserId = null,
-  sessions = createAnonymousSessions(),
-  statusBusy = false
+  sessions = createAnonymousSessions()
 }: {
   credentials?: CredentialSummaries;
   enabledSessionSources?: readonly SessionSite[];
   nodeSeekUserId?: number | null;
   sessions?: SiteSessionViewModels;
-  statusBusy?: boolean;
 }) {
   const { styles, theme } = useReaderThemeStyles(createMoreScreenStyles);
+  const [selectedSite, setSelectedSite] = useState<SessionSite>(enabledSessionSources[0] ?? 'nodeseek');
   return (
     <AccountCenterPanel
       credentials={credentials}
       enabledSessionSources={enabledSessionSources}
       active
       nodeSeekUserId={nodeSeekUserId}
+      selectedSite={selectedSite}
+      onSelectedSiteChange={setSelectedSite}
       sessions={sessions}
       siteContent={{}}
-      statusBusy={statusBusy}
+      statusBusy={false}
       styles={styles}
       theme={theme}
       onCommand={noopAsync}
@@ -220,12 +200,7 @@ function LinuxDoVerificationScenario({ state }: { state: 'checking' | 'result' |
   const webViewRef = useRef<WebView | null>(null);
   const [visible, setVisible] = useState(true);
   return (
-    <SafeAreaProvider
-      initialMetrics={{
-        frame: { x: 0, y: 0, width: 390, height: 844 },
-        insets: { top: 0, right: 0, bottom: 0, left: 0 }
-      }}
-    >
+    <SafeAreaProvider initialMetrics={createSafeAreaMetrics()}>
       <LinuxDoVerifyModal
         recoveryPanel={{
           phase: state === 'checking' ? 'checking' : 'result',
@@ -300,12 +275,7 @@ function LoginBlockedScenario({ site }: { site: 'nodeseek' | 'yaohuo' }) {
     onWebViewState: noop
   };
   return (
-    <SafeAreaProvider
-      initialMetrics={{
-        frame: { x: 0, y: 0, width: 390, height: 844 },
-        insets: { top: 0, right: 0, bottom: 0, left: 0 }
-      }}
-    >
+    <SafeAreaProvider initialMetrics={createSafeAreaMetrics()}>
       {site === 'nodeseek' ? (
         <NodeSeekLoginHost {...props} />
       ) : visible ? (

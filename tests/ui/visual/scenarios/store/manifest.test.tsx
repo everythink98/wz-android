@@ -1,6 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { QueryClientProvider } from '@tanstack/react-query';
-import { appQueryClient } from '@/platform/query/serverState';
+import { QueryTestWrapper } from '../../../QueryTestWrapper';
 import { render } from '../../../render';
 import { storeVisualScenarios } from './manifest';
 
@@ -21,7 +20,7 @@ describe('store visual scenarios', () => {
     const scene = storeVisualScenarios.find((entry) => entry.id === id);
     if (scene?.kind !== 'rendered') throw new Error(`Missing store scene ${id}`);
     expect(scene.capabilityIds).toEqual(capabilities);
-    const view = await render(<QueryClientProvider client={appQueryClient}>{scene.render()}</QueryClientProvider>);
+    const view = await render(<QueryTestWrapper>{scene.render()}</QueryTestWrapper>);
     expect(await view.findByText(content)).toBeVisible();
     expect(view.queryByTestId('mock-webview', { includeHiddenElements: true })).toBeNull();
   });

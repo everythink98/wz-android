@@ -70,8 +70,9 @@ function collectFiles(directory: string, pattern: RegExp): string[] {
   });
 }
 
-function collectReplayFiles(directory: string): string[] {
-  return execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ':(icase)*.ad'], {
+function collectJourneysAndDevScripts(directory: string): string[] {
+  const patterns = [':(icase)*.ad', ...['js', 'mjs', 'cjs'].map((suffix) => ':(glob,icase)dev/**/*.' + suffix)];
+  return execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...patterns], {
     cwd: directory,
     encoding: 'utf8'
   })
@@ -85,7 +86,7 @@ function collectDeviceSafetyTargets(directory: string): string[] {
   return [
     ...new Set([
       ...collectFiles(path.join(directory, 'scripts'), /\.(?:js|mjs|cjs)$/u),
-      ...collectReplayFiles(directory)
+      ...collectJourneysAndDevScripts(directory)
     ])
   ].sort();
 }
@@ -95,7 +96,6 @@ describe('device safety guards for scripts and replay journeys', () => {
     const targets = collectDeviceSafetyTargets(rootDir);
     const relativeTargets = targets.map((filePath) => path.relative(rootDir, filePath).replaceAll('\\', '/'));
 
-    expect(targets.length).toBeGreaterThan(0);
     expect(relativeTargets.some((relativeFile) => relativeFile.startsWith('scripts/'))).toBe(true);
     for (const directory of ['dev/', 'tests/']) {
       expect(relativeTargets.some((file) => file.startsWith(directory) && file.toLowerCase().endsWith('.ad'))).toBe(
@@ -141,7 +141,7 @@ describe('device safety guards for scripts and replay journeys', () => {
     ).toEqual([]);
   });
 
-  it('checks tracked and new replay scripts across directories while excluding ignored local files', () => {
+  it('checks tracked and new journeys and dev scripts while excluding ignored local files', () => {
     const fixtureRoot = temporaryDirectory('wz-device-safety-');
     const write = (relativeFile: string, content: string) => {
       const target = path.join(fixtureRoot, relativeFile);
@@ -150,6 +150,8 @@ describe('device safety guards for scripts and replay journeys', () => {
     };
 
     write('dev/composer-proof/safe.ad', 'open com.wz.reader\nclose\n');
+    write('dev/certificate-trust-proof/check.mjs', "adb('shell', 'pm', 'clear', pkg)");
+    write('dev/local-only/ignored.mjs', "adb('shell', 'pm', 'clear', pkg)");
     write('tests/device/new.AD', 'uninstall com.wz.reader\n');
     write('.gitignore', 'local-only/\n');
     write('local-only/ignored.ad', 'uninstall com.wz.reader\n');
@@ -166,6 +168,7 @@ describe('device safety guards for scripts and replay journeys', () => {
     const targets = collectDeviceSafetyTargets(fixtureRoot);
     const relativeTargets = targets.map((filePath) => path.relative(fixtureRoot, filePath).replaceAll('\\', '/'));
     expect(relativeTargets).toEqual([
+      'dev/certificate-trust-proof/check.mjs',
       'dev/composer-proof/safe.ad',
       'dev/visual-gallery/dangerous.ad',
       'tests/device/new.AD'
@@ -177,6 +180,7 @@ describe('device safety guards for scripts and replay journeys', () => {
     });
 
     expect(violations).toEqual([
+      'dev/certificate-trust-proof/check.mjs: forbidden destructive device command (pm-clear)',
       'dev/visual-gallery/dangerous.ad: forbidden destructive device command (pm-clear)',
       'dev/visual-gallery/dangerous.ad: forbidden destructive device command (agent-device-reinstall)',
       'tests/device/new.AD: forbidden destructive device command (agent-device-uninstall)'

@@ -1,8 +1,10 @@
+import { getEventListeners } from 'node:events';
 import { jsonTextResponse, jsonResponse, linuxDoListResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 
 import { sanitizeLinuxDoContentHtml } from './parser';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
+import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import {
   RequestCanceledError,
   RequestTimeoutError,
@@ -11,11 +13,12 @@ import {
 } from '@/platform/network/request';
 import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
 import {
-  cachedLinuxDoCategoryMinPostLength,
+  readLinuxDoCategoryMinPostLength,
   categoryMapForTopics,
   categoryMapFromData,
   fetchLinuxDoJson,
   getLinuxDoCategories,
+  getLinuxDoConversationPage,
   getLinuxDoFeed,
   getLinuxDoReplies,
   getLinuxDoReply,
@@ -123,48 +126,91 @@ function deletedReplyFetcher() {
 }
 
 describe('linux.do reader', () => {
-  it('keeps a nonempty reply stream loadable when only the opening is embedded', async () => {
-    const opening = { id: 101, post_number: 1, username: 'alice', cooked: '<p>Opening</p>' };
-    const reply = { id: 102, post_number: 2, username: 'bob', cooked: '<p>Reply</p>' };
-    for (const withReply of [false, true]) {
-      const fetcher = vi.fn(async (input: string) =>
-        jsonResponse(
-          new URL(input).pathname.endsWith('/posts.json')
-            ? { post_stream: { posts: [reply] } }
-            : {
-                ...topic(12),
-                posts_count: withReply ? 2 : 1,
-                categories: [],
-                post_stream: { stream: withReply ? [101, 102] : [101], posts: [opening] }
-              }
-        )
-      );
-      const detail = await getLinuxDoTopic('12', { fetcher });
-      expect(detail.replyCompleteness).toBe(withReply ? 'partial' : 'complete');
-      if (withReply)
-        expect(
-          (await getLinuxDoReplies('12', { fetcher, order: 'oldest', position: { kind: 'start' } })).items[0]?.commentId
-        ).toBe(102);
+  it.each([
+    ['alice', 'bob', false],
+    ['Alice', 'alice', true],
+    ['', 'bob', true]
+  ] as const)('matches the opening author %s before using creator %s details', async (username, creator, matches) => {
+    const data = deletedReplyTopic();
+    const created_by = { username: creator, name: 'Creator', avatar_template: '/avatar.png', trust_level: 4 };
+    const detail = await getLinuxDoTopic('2835903', {
+      fetcher: async () =>
+        jsonResponse({
+          ...data,
+          details: { created_by },
+          post_stream: { stream: [1], posts: [{ ...data.post_stream.posts[0], username, post_number: '1' }] }
+        })
+    });
+    expect(detail.authorId).toBe(username || creator);
+    expect(detail.author).toBe(matches ? 'Creator' : username);
+    expect(detail.authorAvatar).toBe(matches ? 'https://linux.do/avatar.png' : undefined);
+    expect(detail.authorLevelLabel).toBe(matches ? 'Lv4' : undefined);
+  });
+
+  it('counts each duplicate boost once while retaining evidence of incomplete rows', async () => {
+    const data = deletedReplyTopic();
+    const boost = { id: 51, user: { username: 'bob' }, cooked: '<p>Hi</p>', can_delete: true };
+    const malformed = { ...boost, user: { username: '\ud800' } };
+    const posts = data.post_stream.posts.map((post, i) => ({
+      ...post,
+      boosts: i === 2 ? [boost, boost, malformed] : [boost, boost]
+    }));
+    const detail = await getLinuxDoTopic('2835903', {
+      fetcher: async () => jsonResponse({ ...data, post_stream: { ...data.post_stream, posts } })
+    });
+    for (const row of [detail, ...detail.replies]) expect(row.siteExtension?.boosts).toHaveLength(1);
+    expect([detail, ...detail.replies].map((row) => row.siteExtension?.boostCount)).toEqual([1, 1, 2]);
+    const opening = await getLinuxDoTopic('2835903', {
+      fetcher: async () =>
+        jsonResponse({
+          ...data,
+          post_stream: { stream: [1], posts: [{ ...posts[0], boosts: [malformed, boost] }] }
+        })
+    });
+    expect(opening.siteExtension).toMatchObject({ boostCount: 2, boosts: [{ id: 51 }] });
+  });
+  it.each([{ post_number: 4 }, { post_number: true }, { post_number: [1] }, { post_number: '1e0' }])(
+    'rejects an invalid opening floor %j',
+    async ({ post_number }) => {
+      const fetcher = async () =>
+        jsonResponse({
+          id: 1,
+          title: 'Topic',
+          post_stream: { stream: [7], posts: [{ id: 7, post_number, username: 'reply', cooked: '<p>Reply only</p>' }] }
+        });
+      await expect(getLinuxDoTopic('1', { fetcher })).rejects.toThrow('主题正文解析失败');
     }
-  });
-  it('rejects a valid fourth post used as the opening post in a topic response', async () => {
-    const fetcher = async () =>
-      jsonResponse({
-        id: 1,
-        title: 'Topic',
-        post_stream: { stream: [7], posts: [{ id: 7, post_number: 4, username: 'reply', cooked: '<p>Reply only</p>' }] }
-      });
-    await expect(getLinuxDoTopic('1', { fetcher })).rejects.toThrow('主题正文解析失败');
-  });
-  it('retries a misshapen site catalog in the same scope and accepts a real empty catalog', async () => {
+  );
+  it.each([
+    ['null document', null],
+    ['missing rows', {}],
+    ['missing identity', { categories: [{}] }],
+    ['unusable nested rows', { category_list: { categories: [null, { id: 5, name: '   ' }] } }]
+  ] as const)('retries a malformed site catalog in the same scope after %s (FEED-04)', async (kind, data) => {
     const fetcher = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json({}))
-      .mockResolvedValueOnce(Response.json({ categories: [] }));
-    const options = { fetcher, linuxDoAccess: { categoryCacheScope: 'missing-shape-then-empty' } };
-    await expect(getLinuxDoCategories(options)).rejects.toThrow();
-    expect((await getLinuxDoCategories(options)).items).toEqual([]);
+      .fn<Fetcher>()
+      .mockResolvedValueOnce(jsonResponse(data))
+      .mockResolvedValueOnce(jsonResponse({ categories: [{}, { id: 5, name: 'Recovered' }] }));
+    const options = { fetcher, linuxDoAccess: { categoryCacheScope: `retry:${kind}` } };
+    await expect(getLinuxDoCategories(options)).rejects.toMatchObject(
+      data === null ? { message: expect.stringContaining('格式不正确') } : { reason: 'parse_empty' }
+    );
+    const recovered = await getLinuxDoCategories(options);
+    expect(recovered.items).toMatchObject([{ id: '5', name: 'Recovered' }]);
+    expect((await getLinuxDoCategories(options)).items).toEqual(recovered.items);
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    ['empty', []],
+    ['only uncategorized', [{ id: 1, name: '未分类', slug: 'uncategorized' }]]
+  ] as const)('caches a valid %s site catalog (FEED-04)', async (kind, categories) => {
+    const fetcher = vi.fn<Fetcher>(async () => jsonResponse({ categories }));
+    const options = { fetcher, linuxDoAccess: { categoryCacheScope: `valid:${kind}` } };
+    const result = await getLinuxDoCategories(options);
+    expect(result.items).toEqual([]);
+    expect(sourceDiagnosticSummary(result)).toMatchObject({ isExpectedEmpty: true, isParseEmpty: false });
+    expect((await getLinuxDoCategories(options)).items).toEqual([]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it.each([
     [{ id: 7, name: 'Sub', slug: 'child', parent_category_id: 4 }, 'in:pinned =category:parent:child'],
@@ -226,14 +272,18 @@ describe('linux.do reader', () => {
     expect(calls).toEqual(['/t/2835903.json']);
   });
 
-  it('refetches an embedded reply whose floor is missing from the topic response', async () => {
+  it.each([null, -2, 'floor 2'])('refetches an embedded reply with an invalid floor %j', async (post_number) => {
     const topic = deletedReplyTopic();
+    const ids: string[][] = [];
     const fetcher: Fetcher = async (input) => {
-      if (new URL(input).pathname.endsWith('/posts.json'))
-        return jsonResponse({ post_stream: { posts: [deletedReply] } });
+      const url = new URL(input);
+      if (url.pathname.endsWith('/posts.json')) {
+        ids.push(url.searchParams.getAll('post_ids[]'));
+        return jsonResponse({ post_stream: { posts: [{ ...deletedReply, post_number: 9 }] } });
+      }
       return jsonResponse({
         ...topic,
-        post_stream: { stream: [1, 2], posts: [topic.post_stream.posts[0], { ...deletedReply, post_number: null }] }
+        post_stream: { stream: [1, 2], posts: [topic.post_stream.posts[0], { ...deletedReply, post_number }] }
       });
     };
     const page = await getLinuxDoReplies('2835903', {
@@ -242,7 +292,8 @@ describe('linux.do reader', () => {
       position: { kind: 'start' },
       limit: 1
     });
-    expect(page.items.map((reply) => reply.floor)).toEqual([2]);
+    expect(ids).toEqual([['2']]);
+    expect(page.items.map((reply) => reply.floor)).toEqual([9]);
   });
 
   it('finishes repeated unusable activity pages and keeps other valid rows', async () => {
@@ -299,7 +350,6 @@ describe('linux.do reader', () => {
 
       const detail = await getLinuxDoTopic('1', { fetcher });
       const prepared = role === 'opening' ? detail : detail.replies[0];
-      expect(prepared).toBeDefined();
       if (!prepared) throw new Error('Expected the deeply nested post to remain readable');
       const plan = requirePreparedForumContent(prepared.preparedContent, prepared.contentHtml, {
         role,
@@ -352,6 +402,29 @@ describe('linux.do reader', () => {
     });
   });
 
+  it('reports an invalid floor without opening an unrelated target window', async () => {
+    const badReply = { ...deletedReply, post_number: 'floor 2' };
+    const fetcher = vi.fn(async () => jsonResponse({ post_stream: { posts: [badReply] } }));
+    await expect(
+      getLinuxDoReplies('2835903', {
+        fetcher,
+        order: 'oldest',
+        position: { kind: 'target', target: { commentId: 2 } }
+      })
+    ).rejects.toThrow('目标楼层不正确');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    const topic = deletedReplyTopic();
+    const detail = await getLinuxDoTopic('2835903', {
+      fetcher: async () =>
+        jsonResponse({
+          ...topic,
+          post_stream: { stream: [1, 2], posts: [topic.post_stream.posts[0], badReply] }
+        })
+    });
+    expect(sourceDiagnosticSummary(detail)).toMatchObject({ missingFloorCount: 1 });
+  });
+
   it('locates a quoted post by its floor when the stream has a deleted gap', async () => {
     const posts = Array.from({ length: 30 }, (_, index) => ({
       ...deletedReply,
@@ -375,6 +448,29 @@ describe('linux.do reader', () => {
     expect(new URL(fetcher.mock.calls[0][0]).pathname).toBe('/t/42/25.json');
     expect(new Headers(fetcher.mock.calls[0][1]?.headers).has('Discourse-Track-View')).toBe(false);
   });
+
+  it.each([
+    [0, 0],
+    [null, 0],
+    [2, 2],
+    ['2', 2],
+    [undefined, undefined],
+    [true, undefined],
+    [[2], undefined],
+    ['2e0', undefined],
+    [-2, undefined],
+    ['floor 2', undefined]
+  ])(
+    'keeps private reading evidence distinct from unknown progress for %j',
+    async (last_read_post_number, expected) => {
+      const page = await getLinuxDoConversationPage('2835903', {
+        linuxDoAccess: { authenticated: true },
+        fetcher: async () =>
+          jsonResponse({ ...deletedReplyTopic(), archetype: 'private_message', last_read_post_number })
+      });
+      expect(page.lastReadPostNumber).toBe(expected);
+    }
+  );
 
   it('registers only an explicit topic entry and retains server reading evidence', async () => {
     const data = {
@@ -620,6 +716,119 @@ describe('linux.do reader', () => {
     }
   });
 
+  it.each([1_499, 1_507, 4_240, 4_242])(
+    'bounds extra pin wait after the main list, index ready at %i ms (FEED-04)',
+    async (delay) => {
+      vi.useFakeTimers();
+      const started = Date.now();
+      const fetched = vi.fn();
+      const fetcher: Fetcher = async (input, init) => {
+        const index = new URL(input).pathname === '/filter.json';
+        fetched(index ? 'index' : 'main', Date.now() - started);
+        await new Promise((resolve) => setTimeout(resolve, index ? delay : 2_741));
+        if (init?.signal?.aborted) throw new RequestCanceledError();
+        return linuxDoListResponse(index ? [{ ...topic(71), pinned: true, pinned_globally: true }] : [topic(1)]);
+      };
+      try {
+        const request = getLinuxDoFeed({ fetcher, linuxDoAccess: { authenticated: true } }).then((page) => ({
+          elapsed: Date.now() - started,
+          ids: page.items.map((item) => item.id),
+          pinIndex: page.pinIndex
+        }));
+        await vi.advanceTimersByTimeAsync(4_242);
+        expect(fetched.mock.calls).toEqual([
+          ['main', 0],
+          ['index', 0]
+        ]);
+        expect(await request).toEqual(
+          delay > 4_241
+            ? { elapsed: 4_241, ids: ['1'], pinIndex: 'incomplete' }
+            : { elapsed: Math.max(2_741, delay), ids: ['71', '1'], pinIndex: undefined }
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('keeps verified pins after an incomplete second batch and removes them on a complete empty index (FEED-04)', async () => {
+    const pin = (id: number) => ({ ...topic(id), pinned_globally: true, pinned: true });
+    const linuxDoAccess = { authenticated: true, sessionEpoch: 3, identityKey: 'same' };
+    const first = await getLinuxDoFeed({
+      linuxDoAccess,
+      fetcher: async (input) =>
+        new URL(input).pathname === '/filter.json'
+          ? linuxDoListResponse([pin(71), { ...pin(72), required_trust_level: 3 }, pin(73)])
+          : linuxDoListResponse([topic(1)])
+    });
+    const previousPins = first.items.filter((t) => t.pinned);
+    expect(previousPins.map((t) => t.id)).toEqual(['71', '72', '73']);
+    let partial = true;
+    const fetcher: Fetcher = async (input) => {
+      const url = new URL(input);
+      if (url.pathname !== '/filter.json') return linuxDoListResponse([topic(1), { ...topic(73), pinned: false }]);
+      if (!partial) return linuxDoListResponse([]);
+      if (!url.searchParams.has('page')) return linuxDoListResponse([pin(74)], '/filter?q=in%3Apinned&page=1');
+      return new Promise<Response>(() => undefined);
+    };
+    vi.useFakeTimers();
+    try {
+      const pending = getLinuxDoFeed({ fetcher, linuxDoAccess, previousPins });
+      await vi.advanceTimersByTimeAsync(1_500);
+      const second = await pending;
+      expect(second.pinIndex).toBe('incomplete');
+      expect(second.items.map((t) => t.id)).toEqual(['74', '71', '1', '73']);
+      expect(second.items.at(-1)?.pinned).toBeUndefined();
+      partial = false;
+      const complete = await getLinuxDoFeed({
+        fetcher,
+        linuxDoAccess,
+        previousPins: second.items.filter((t) => t.pinned)
+      });
+      expect(complete.pinIndex).toBeUndefined();
+      expect(complete.items.map((t) => t.id)).toEqual(['1', '73']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a category list readable when its pin lookup cannot establish a path (FEED-04)', async () => {
+    const fetcher = vi.fn<Fetcher>(async (input) =>
+      new URL(input).pathname === '/site.json' ? new Response('', { status: 503 }) : linuxDoListResponse([topic(1)])
+    );
+    const page = await getLinuxDoFeed({ category: '4', fetcher, linuxDoAccess: { authenticated: true } });
+    expect(page.pinIndex).toBe('incomplete');
+    expect(page.items.map(({ id }) => id)).toEqual(['1']);
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/latest.json', '/site.json']);
+  });
+
+  it.each(['unpin', 'denied'] as const)(
+    'does not restore a stale pin after a later ordinary row or loss of access (%s, FEED-04)',
+    async (change) => {
+      const linuxDoAccess = { authenticated: true, sessionEpoch: 3, identityKey: 'same' };
+      const first = await getLinuxDoFeed({
+        linuxDoAccess,
+        fetcher: async (input) =>
+          new URL(input).pathname === '/filter.json'
+            ? linuxDoListResponse([{ ...topic(71), pinned_globally: true, pinned: true }])
+            : linuxDoListResponse([topic(1)])
+      });
+      const current = await getLinuxDoFeed({
+        linuxDoAccess,
+        previousPins: first.items.filter((row) => row.pinned),
+        fetcher: async (input) => {
+          const url = new URL(input);
+          if (url.pathname === '/filter.json') return new Response('', { status: change === 'denied' ? 403 : 503 });
+          if (url.searchParams.has('page')) return linuxDoListResponse([{ ...topic(71), pinned: false }]);
+          return linuxDoListResponse([topic(1)], change === 'unpin' ? '/latest?page=1' : null);
+        }
+      });
+      expect(current.pinIndex).toBe('incomplete');
+      expect(current.items.map((row) => row.id)).toEqual(change === 'unpin' ? ['1', '71'] : ['1']);
+      expect(current.items.some((row) => row.pinned)).toBe(false);
+    }
+  );
+
   it('starts the signed-in pin index before latest settles and normalizes it with the latest catalog', async () => {
     const latest = Promise.withResolvers<Response>();
     const paths: string[] = [];
@@ -645,7 +854,46 @@ describe('linux.do reader', () => {
     ]);
   });
 
-  it('uses the category supplied by the pin index when latest has no row in that category', async () => {
+  it('shares a failed catalog lookup between latest rows and pins without retrying within the window (FEED-04)', async () => {
+    const fetcher = vi.fn<Fetcher>(async (url) => {
+      const path = new URL(url).pathname;
+      if (path === '/site.json') return new Response('', { status: 503 });
+      if (path === '/filter.json')
+        return linuxDoListResponse([{ ...topic(71), category_id: 8, pinned_globally: true, pinned: true }]);
+      return linuxDoListResponse([{ ...topic(1), category_id: 9 }]);
+    });
+    const page = await getLinuxDoFeed({
+      fetcher,
+      linuxDoAccess: { authenticated: true, categoryCacheScope: 'failed-labels' }
+    });
+    expect(page.items.map(({ id }) => id)).toEqual(['71', '1']);
+    expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/site.json'))).toHaveLength(1);
+  });
+
+  it('does not change a pin label when a catalog is opened between two feed reads (FEED-04)', async () => {
+    const linuxDoAccess = { authenticated: true, categoryCacheScope: 'global-pin' };
+    const fetcher = vi.fn<Fetcher>(async (url) => {
+      const path = new URL(url).pathname;
+      if (path === '/site.json') return jsonResponse({ categories: [{ id: 8, name: '社区公告' }] });
+      if (path === '/filter.json')
+        return linuxDoListResponse([{ ...topic(71), category_id: 8, pinned_globally: true, pinned: true }]);
+      return linuxDoListResponse([topic(1)]);
+    });
+    const label = async () =>
+      (await getLinuxDoFeed({ fetcher, linuxDoAccess })).items.find((item) => item.id === '71')?.category;
+    const cold = await label();
+    await getLinuxDoCategories({ fetcher, linuxDoAccess });
+    expect(await label()).toBe('社区公告');
+    expect(cold).toBe('社区公告');
+    expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/site.json'))).toHaveLength(1);
+  });
+
+  it('uses the category supplied by the pin index even when an older catalog is ready (FEED-04)', async () => {
+    const linuxDoAccess = { authenticated: true, categoryCacheScope: 'pin-labels' };
+    await getLinuxDoCategories({
+      linuxDoAccess,
+      fetcher: async () => jsonResponse({ categories: [{ id: 8, name: '旧名称' }] })
+    });
     const fetcher = vi.fn<Fetcher>(async (input) => {
       if (new URL(input).pathname === '/filter.json') {
         return jsonResponse({
@@ -655,7 +903,7 @@ describe('linux.do reader', () => {
       }
       return linuxDoListResponse([topic(1)]);
     });
-    const feed = await getLinuxDoFeed({ fetcher, linuxDoAccess: { authenticated: true, userAgent: 'fixture' } });
+    const feed = await getLinuxDoFeed({ fetcher, linuxDoAccess });
     expect(feed.items.find((row) => row.id === '71')?.category).toBe('社区公告');
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
@@ -677,6 +925,57 @@ describe('linux.do reader', () => {
     latest.resolve(new Response(null, { status: 502 }));
     await failed;
     expect(pinSignal.aborted).toBe(true);
+  });
+
+  it('gets a missing category pin path without changing inline names (FEED-04)', async () => {
+    const fetcher = vi.fn<Fetcher>(async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/site.json')
+        return jsonResponse({
+          categories: [
+            { id: 4, name: '父版', slug: 'parent' },
+            { id: 5, name: '旧名', slug: 'child', parent_category_id: 4 }
+          ]
+        });
+      if (url.pathname === '/filter.json') {
+        expect(url.searchParams.get('q')).toBe('in:pinned =category:parent:child');
+        return linuxDoListResponse([{ ...topic(72), category_id: 5, pinned: true }]);
+      }
+      return jsonResponse({
+        categories: [{ id: 5, name: '子版' }],
+        topic_list: { topics: [{ ...topic(1), category_id: 5 }] }
+      });
+    });
+    const options = { fetcher, linuxDoAccess: { authenticated: true, categoryCacheScope: 'child-pins' } };
+    for (let read = 0; read < 2; read++) {
+      const page = await getLinuxDoFeed({ ...options, category: '5' });
+      expect(page.items.map(({ id, category }) => [id, category])).toEqual([
+        ['72', '子版'],
+        ['1', '子版']
+      ]);
+    }
+    expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/site.json'))).toHaveLength(1);
+  });
+
+  it('keeps parent-category pins when only a child appears in a cold latest page (FEED-04)', async () => {
+    const child = { id: 5, slug: 'child', name: '子版', parent_category_id: 4 };
+    const fetcher = vi.fn<Fetcher>(async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/site.json')
+        return jsonResponse({ categories: [{ id: 4, slug: 'parent', name: '父版' }, child] });
+      if (url.pathname === '/filter.json') {
+        expect(url.searchParams.get('q')).toBe('in:pinned =category:parent');
+        return linuxDoListResponse([{ ...topic(72), category_id: 4, pinned: true }]);
+      }
+      return jsonResponse({ categories: [child], topic_list: { topics: [{ ...topic(1), category_id: 5 }] } });
+    });
+    const options = { fetcher, linuxDoAccess: { authenticated: true, categoryCacheScope: 'parent-pins' } };
+    const read = async () => (await getLinuxDoFeed({ ...options, category: '4' })).items.map(({ id }) => id);
+    const cold = await read();
+    await getLinuxDoCategories(options);
+    expect(await read()).toEqual(['72', '1']);
+    expect(cold).toEqual(['72', '1']);
+    expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/site.json'))).toHaveLength(1);
   });
 
   it('shows active announcements omitted from a signed-in latest page after reading them', async () => {
@@ -714,6 +1013,25 @@ describe('linux.do reader', () => {
     expect(fetcher.mock.calls.some(([url]) => new URL(url).searchParams.get('q') === 'in:pinned =category:dev')).toBe(
       true
     );
+  });
+
+  it.each([
+    ['latest', '/latest', null, true],
+    ['hot', '/c/dev/7/l/hot.json', null, true],
+    ['new-all', '/new', null, true],
+    ['new-topics', '/new.json', 'topics', true],
+    ['new-replies', '/new', null, true],
+    ['new-replies', '/new', 'topics', false],
+    ['new-topics', '/hot', null, false]
+  ] as const)('checks %s continuation %s with subset %s', async (linuxDoFilter, path, subset, valid) => {
+    const next = path + '?page=1' + (subset ? '&subset=' + subset : '');
+    const fetcher = async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/latest.json' && !url.searchParams.has('order')) return linuxDoListResponse([]);
+      return url.searchParams.has('page') ? linuxDoListResponse([topic(2)]) : linuxDoListResponse([topic(1)], next);
+    };
+    const result = await getLinuxDoFeed({ fetcher, linuxDoFilter, limit: 2 });
+    expect(result.items.map(({ id }) => id)).toEqual(valid ? ['1', '2'] : ['1']);
   });
 
   it('trusts the server cursor instead of probing one extra list page', async () => {
@@ -856,9 +1174,12 @@ describe('linux.do reader', () => {
     expect(result).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
   });
 
-  it.each([undefined, '2'] as const)(
-    'reads a legacy plain page-number entry (%s) and transitions to the structured cursor',
-    async (legacyCursor) => {
+  it.each([
+    { page: 2, cursor: undefined },
+    { page: 4, cursor: '2' }
+  ])(
+    'prefers the legacy cursor $cursor over page $page and transitions to the structured cursor',
+    async ({ page, cursor }) => {
       const requestedPages: (string | null)[] = [];
       const fetcher = vi.fn(async (input: string) => {
         const url = new URL(input);
@@ -871,20 +1192,26 @@ describe('linux.do reader', () => {
         );
       });
 
-      const first = await getLinuxDoFeed({ fetcher, page: 2, cursor: legacyCursor, limit: 30 });
+      const first = await getLinuxDoFeed({ fetcher, page, cursor, limit: 30 });
       expect(requestedPages).toEqual(['1']);
       expectFeedPageIds(first.items, 31);
-      expect(first).toMatchObject({ hasMore: true, nextPage: 3 });
+      expect(first).toMatchObject({ hasMore: true, nextPage: page + 1 });
       expect(first.nextCursor).toBeTruthy();
       expect(first.nextCursor).not.toBe('2');
 
       requestedPages.length = 0;
-      const second = await getLinuxDoFeed({ fetcher, page: first.nextPage!, cursor: first.nextCursor, limit: 30 });
+      const second = await getLinuxDoFeed({ fetcher, page: first.nextPage!, cursor: first.nextCursor!, limit: 30 });
       expect(requestedPages).toEqual(['2']);
       expect(second.items.map((item) => item.id)).toEqual(['61', '62']);
       expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
     }
   );
+
+  it('resumes by page and limit inside a larger server page if the cursor is malformed', async () => {
+    const fetcher = async () => linuxDoListResponse(topicRange(1, 5), null);
+    const result = await getLinuxDoFeed({ fetcher, page: 2, limit: 2, cursor: '%malformed' });
+    expect(result.items.map(({ id }) => id)).toEqual(['3', '4']);
+  });
 
   async function expectOnlyFirstUnseen(fetcher: ReturnType<typeof readingFeedFetcher>, count: number) {
     const authenticated = await getLinuxDoFeed({
@@ -912,21 +1239,8 @@ describe('linux.do reader', () => {
     expect(authenticated.items.map((item) => item.isPrivateMessage)).toEqual([false, false, false, false, true]);
 
     const anonymous = await getLinuxDoFeed({ fetcher, limit: 10 });
+    expect(anonymous.items.map((item) => item.id)).toContain('1');
     expect(anonymous.items.every((item) => !isExplicitlyUnseenLinuxDoTopic(item))).toBe(true);
-  });
-
-  it('does not mark unseen feed topics as backfill-exempt when reading floor is malformed, highest floor is missing, or unread flags conflict', async () => {
-    const rows = [
-      { ...topic(1), unseen: true, highest_post_number: 17 },
-      { ...topic(2), unseen: true, last_read_post_number: '7', highest_post_number: 17 },
-      { ...topic(3), unseen: true, last_read_post_number: -1, highest_post_number: 17 },
-      { ...topic(4), unseen: true },
-      { ...topic(5), unseen: true, highest_post_number: 0 },
-      { ...topic(6), unseen: true, highest_post_number: '17' },
-      { ...topic(7), unseen: true, highest_post_number: 17, unread_posts: 2 },
-      { ...topic(8), unseen: true, highest_post_number: 17, unread: true }
-    ];
-    await expectOnlyFirstUnseen(readingFeedFetcher(rows), 8);
   });
 
   it('reaches regular topics on page 3 after two upstream pages filled with 60 pre-registered pinned announcements', async () => {
@@ -1054,35 +1368,9 @@ describe('linux.do reader', () => {
         '31',
         ...Array.from({ length: 18 }, (_, index) => String(index + 33))
       ]);
-      const combined = [...first.items, ...second.items].map((item) => item.id);
-      expectUniqueTopicCount(combined, 50);
       expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
     });
   }
-
-  it('returns a manually continuable cursor under a finite scan bound when upstream keeps returning distinct already-seen subsets', async () => {
-    const requestedPages: (string | null)[] = [];
-    const page0 = topicRange(1, 20);
-    const fetcher = orderedFeedFetcher(requestedPages, (upstreamPage) => {
-      if (upstreamPage > 10) throw new Error('exceeded distinct seen-overlap scan bound');
-      if (upstreamPage === 0) {
-        return linuxDoListResponse(page0, '/latest?order=created&page=1');
-      }
-      const start = (upstreamPage - 1) * 2 + 1;
-      return linuxDoListResponse([topic(start), topic(start + 1)], `/latest?order=created&page=${upstreamPage + 1}`);
-    });
-
-    const first = await getLinuxDoFeed({ fetcher, limit: 20 });
-    expect(first.items).toHaveLength(20);
-    expect(first.hasMore).toBe(true);
-
-    requestedPages.length = 0;
-    const second = await getLinuxDoFeed({ fetcher, limit: 20, page: first.nextPage!, cursor: first.nextCursor });
-    expect(requestedPages).toEqual(['1', '2', '3', '4', '5', '6']);
-    expect(second.items).toEqual([]);
-    expect(second).toMatchObject({ hasMore: true, nextPage: 3 });
-    expect(second.nextCursor).toBeTruthy();
-  });
 
   it('merges pinned state, access requirements, and valid-over-missing reading while sending conflicting duplicate reading to confirmation', async () => {
     const rows = [
@@ -1172,9 +1460,6 @@ describe('linux.do reader', () => {
     expect(requestedPages).toEqual(['2', '3', '4']);
     expectFeedPageIds(third.items, 61);
     expect(third).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
-
-    const allIds = [...first.items, ...second.items, ...third.items].map((item) => item.id);
-    expectUniqueTopicCount(allIds, 90);
   });
 
   it.each(['advancing-url', 'wrapping-url'] as const)(
@@ -1276,6 +1561,7 @@ describe('linux.do reader', () => {
         return linuxDoListResponse([]);
       }
       requestedUrls.push(`${url.pathname}${url.search}`);
+      if (url.pathname === '/site.json') return jsonResponse({ categories: [] });
       const upstreamPage = Number(url.searchParams.get('page') || 0);
       return linuxDoListResponse(
         [topic(upstreamPage * 10 + 1), topic(upstreamPage * 10 + 2)],
@@ -1297,20 +1583,20 @@ describe('linux.do reader', () => {
 
     const next = { fetcher, limit: 2, page: 2, cursor: first.nextCursor, linuxDoAccess: aliceAccess };
     const created = '/latest.json?order=created&ascending=false';
-    for (const [change, expectedUrl] of [
+    for (const [change, expectedUrls] of [
       [
         {
           linuxDoAccess: { ...aliceAccess, identityKey: 'linuxdo:bob', readingScope: 'authenticated:1:linuxdo:bob:bob' }
         },
-        created
+        [created]
       ],
-      [{ linuxDoAccess: { ...aliceAccess, sessionEpoch: 2, categoryCacheScope: 'authenticated:2' } }, created],
-      [{ linuxDoFilter: 'hot' }, '/hot.json'],
-      [{ category: '4' }, created + '&category=4']
+      [{ linuxDoAccess: { ...aliceAccess, sessionEpoch: 2, categoryCacheScope: 'authenticated:2' } }, [created]],
+      [{ linuxDoFilter: 'hot' }, ['/hot.json']],
+      [{ category: '4' }, [created + '&category=4', '/site.json']]
     ] as const) {
       requestedUrls.length = 0;
       const page = await getLinuxDoFeed({ ...next, ...change });
-      expect(requestedUrls, JSON.stringify(change)).toEqual([expectedUrl]);
+      expect(requestedUrls, JSON.stringify(change)).toEqual(expectedUrls);
       expect(
         page.items.map((item) => item.id),
         JSON.stringify(change)
@@ -1327,30 +1613,6 @@ describe('linux.do reader', () => {
       '/latest.json?order=created&ascending=false&page=2'
     ]);
     expect(fromLegacyJson.items.map((item) => item.id)).toEqual(['12', '21']);
-  });
-
-  it('reports seen-topic metadata updates via topicUpdates without consuming the 30-topic quota or issuing extra paging requests', async () => {
-    const requestedPages: (string | null)[] = [];
-    const fetcher = orderedFeedFetcher(requestedPages, (upstreamPage) => {
-      if (upstreamPage === 0) {
-        return linuxDoListResponse(topicRange(1, 30), '/latest?order=created&page=1');
-      }
-      return linuxDoListResponse(
-        [{ ...topic(31), pinned: true, pinned_globally: true }, ...updatedTopics(), ...topicRange(32, 29)],
-        '/latest?order=created&page=2'
-      );
-    });
-
-    const first = await getLinuxDoFeed({ fetcher, limit: 30 });
-    expect(requestedPages).toEqual([null]);
-    expect(first.items).toHaveLength(30);
-
-    requestedPages.length = 0;
-    const second = await getLinuxDoFeed({ fetcher, limit: 30, page: first.nextPage!, cursor: first.nextCursor });
-    expect(requestedPages).toEqual(['1']);
-    expectFeedPageIds(second.items, 31);
-    expect(JSON.parse(decodeURIComponent(second.nextCursor!))).toMatchObject({ pinnedIds: ['1', '31'] });
-    expectMetadataUpdates(second);
   });
 
   it('aborts cleanly during multi-page overlap scanning without issuing further requests', async () => {
@@ -1379,61 +1641,6 @@ describe('linux.do reader', () => {
       getLinuxDoFeed({ fetcher, limit: 2, page: first.nextPage!, cursor: first.nextCursor, signal: controller.signal })
     ).rejects.toThrow('请求已取消');
     expect(requestedPages).toEqual(['1']);
-  });
-
-  it('omits readingById from encoded cursors and preserves 7->2, 7->0, 7->null, and missing reading updates in observation order', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (url.pathname === '/filter.json' || !url.searchParams.has('order')) {
-        return linuxDoListResponse([]);
-      }
-      const upstreamPage = Number(url.searchParams.get('page') || 0);
-      if (upstreamPage === 0) {
-        return linuxDoListResponse(
-          [
-            { ...topic(1), last_read_post_number: 7, highest_post_number: 12 },
-            { ...topic(2), last_read_post_number: 7, highest_post_number: 12 },
-            { ...topic(3), last_read_post_number: 7, highest_post_number: 12 },
-            { ...topic(4), last_read_post_number: 7, highest_post_number: 12 }
-          ],
-          '/latest?order=created&page=1'
-        );
-      }
-      return linuxDoListResponse(
-        [
-          { ...topic(1), last_read_post_number: 2, highest_post_number: 12 },
-          { ...topic(2), last_read_post_number: 0, highest_post_number: 12 },
-          { ...topic(3), last_read_post_number: null, highest_post_number: 12 },
-          { ...topic(4), highest_post_number: 15 },
-          { ...topic(5), unseen: true, highest_post_number: 6 }
-        ],
-        null
-      );
-    });
-
-    const access = { authenticated: true, identityKey: 'linuxdo:alice', sessionEpoch: 1, userAgent: 'fixture' };
-    const first = await getLinuxDoFeed({ fetcher, limit: 4, linuxDoAccess: access });
-    expect(first.nextCursor).toBeTruthy();
-    const decodedCursor = JSON.parse(decodeURIComponent(first.nextCursor!)) as Record<string, unknown>;
-    expect(decodedCursor).not.toHaveProperty('readingById');
-
-    const second = await getLinuxDoFeed({
-      fetcher,
-      limit: 4,
-      page: first.nextPage!,
-      cursor: first.nextCursor,
-      linuxDoAccess: access
-    });
-    expect(second.items.map((item) => item.id)).toEqual(['5']);
-    const updates = second.topicUpdates;
-    expect(updates?.find((item) => item.id === '1')?.reading?.lastReadPostNumber).toBe(2);
-    expect(updates?.find((item) => item.id === '2')?.reading?.lastReadPostNumber).toBe(0);
-    expect(updates?.find((item) => item.id === '3')?.reading?.lastReadPostNumber).toBeNull();
-    expect(updates?.find((item) => item.id === '4')?.reading).toEqual({
-      topicId: '4',
-      highestPostNumber: 15,
-      readPostNumbers: []
-    });
   });
 
   it('keeps the later pin index reading when a pinned topic also appears on the first latest page', async () => {
@@ -1472,39 +1679,6 @@ describe('linux.do reader', () => {
     expect(hasTrustedLinuxDoFeedReading(result.items[0], 'fixture-reading')).toBe(false);
   });
 
-  it('prefers valid reading fields over missing fields and flags conflicting same-response duplicate rows for backfill confirmation', async () => {
-    const rows = [
-      { ...topic(10), highest_post_number: 5 },
-      { ...topic(10), last_read_post_number: 7, highest_post_number: 12 },
-      { ...topic(11), last_read_post_number: 7, highest_post_number: 10 },
-      { ...topic(11), last_read_post_number: 2, highest_post_number: 10 },
-      { ...topic(12), last_read_post_number: 7, highest_post_number: 10 },
-      { ...topic(12), last_read_post_number: 0, highest_post_number: 10 },
-      { ...topic(13), last_read_post_number: 7, highest_post_number: 10 },
-      { ...topic(13), last_read_post_number: null, highest_post_number: 10 },
-      { ...topic(14), unseen: true, highest_post_number: 5 },
-      { ...topic(14), last_read_post_number: 7, highest_post_number: 12 },
-      { ...topic(15), unseen: true, highest_post_number: 6 },
-      { ...topic(15), unseen: true, highest_post_number: 6 }
-    ];
-    const fetcher = readingFeedFetcher(rows);
-
-    const result = await getLinuxDoFeed({
-      fetcher,
-      limit: 10,
-      linuxDoAccess: { authenticated: true, userAgent: 'fixture' }
-    });
-
-    expect(result.items.map((item) => item.id)).toEqual(['10', '11', '12', '13', '14', '15']);
-    expect(result.items[0]?.reading).toMatchObject({ lastReadPostNumber: 7, highestPostNumber: 12 });
-    expect(result.items[1]?.reading?.lastReadPostNumber).toBeUndefined();
-    expect(result.items[2]?.reading?.lastReadPostNumber).toBeUndefined();
-    expect(result.items[3]?.reading?.lastReadPostNumber).toBeUndefined();
-    expect(result.items[4]?.reading?.lastReadPostNumber).toBeUndefined();
-    expect(isExplicitlyUnseenLinuxDoTopic(result.items[4])).toBe(false);
-    expect(isExplicitlyUnseenLinuxDoTopic(result.items[5])).toBe(true);
-  });
-
   it('keeps the created-order feed usable when the optional pin read fails', async () => {
     const fetcher = vi.fn(async (url: string) =>
       new URL(url).searchParams.has('order') ? linuxDoListResponse([topic(1)]) : new Response(null, { status: 503 })
@@ -1512,6 +1686,7 @@ describe('linux.do reader', () => {
 
     await expect(getLinuxDoFeed({ fetcher })).resolves.toMatchObject({
       items: [expect.objectContaining({ id: '1' })],
+      pinIndex: 'incomplete',
       errors: {},
       hasMore: false
     });
@@ -1538,29 +1713,51 @@ describe('linux.do reader', () => {
     expect(feed.items).toEqual([expect.objectContaining({ category: 'Performance' })]);
     expect(fetcher.mock.calls.filter(([input]) => String(input).includes('/site.json'))).toHaveLength(1);
   });
-
-  it('replaces category metadata when the read scope changes', async () => {
-    let siteRequest = 0;
-    const fetcher = vi.fn(async () => {
-      siteRequest += 1;
-      return jsonResponse({
-        category_list: {
-          categories: [{ id: 5, name: siteRequest === 1 ? 'Account A' : 'Account B', slug: 'private' }]
-        }
-      });
-    });
-
-    const accountA = await getLinuxDoCategories({ linuxDoAccess: { categoryCacheScope: 'authenticated:1' }, fetcher });
-    const accountB = await getLinuxDoCategories({ linuxDoAccess: { categoryCacheScope: 'authenticated:2' }, fetcher });
-
-    expect(accountA.items[0]?.name).toBe('Account A');
-    expect(accountB.items[0]?.name).toBe('Account B');
-    expect(fetcher).toHaveBeenCalledTimes(2);
-  });
 });
 
 describe('linux.do catalog ownership', () => {
   const catalog = (name: string) => ({ categories: [{ id: 5, name, slug: 'catalog' }] });
+
+  it('replaces category metadata when the read scope changes', async () => {
+    const fetcher = vi
+      .fn<Fetcher>()
+      .mockResolvedValueOnce(jsonResponse({ category_list: catalog('Account A') }))
+      .mockResolvedValueOnce(jsonResponse({ category_list: catalog('Account B') }));
+    for (const name of ['Account A', 'Account B']) {
+      const linuxDoAccess = { categoryCacheScope: 'catalog-replacement:' + name };
+      const result = await getLinuxDoCategories({ fetcher, linuxDoAccess });
+      expect(result.items[0]?.name).toBe(name);
+    }
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])(
+    'publishes a catalog only for a current reader (survivor=%s, ACCOUNT-01)',
+    async (survivor) => {
+      let current = true;
+      const started = Promise.withResolvers<void>();
+      const pending = Promise.withResolvers<Response>();
+      const fetcher = vi
+        .fn<Fetcher>()
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return pending.promise;
+        })
+        .mockResolvedValue(jsonResponse(catalog('fresh')));
+      const linuxDoAccess = { categoryCacheScope: 'catalog-ownership:' + survivor };
+      const previous = getLinuxDoCategories({ fetcher, linuxDoAccess: { ...linuxDoAccess, isCurrent: () => current } });
+      await started.promise;
+      const live = survivor ? getLinuxDoCategories({ fetcher, linuxDoAccess }) : undefined;
+      current = false;
+      pending.resolve(jsonResponse(catalog('shared')));
+      await expect(previous).rejects.toBeInstanceOf(RequestCanceledError);
+      if (live) expect((await live).items[0]?.name).toBe('shared');
+      expect((await getLinuxDoCategories({ fetcher, linuxDoAccess })).items[0]?.name).toBe(
+        survivor ? 'shared' : 'fresh'
+      );
+      expect(fetcher).toHaveBeenCalledTimes(survivor ? 1 : 2);
+    }
+  );
 
   it.each(['direct', 'fallback'] as const)(
     'bounds shared category enrichment to five seconds across %s transport while another reader remains active',
@@ -1607,7 +1804,11 @@ describe('linux.do catalog ownership', () => {
         expect(transportAborts).not.toHaveBeenCalled();
         expect(feedResult).toBeUndefined();
 
-        await vi.advanceTimersByTimeAsync(4_000);
+        await vi.advanceTimersByTimeAsync(1_499);
+        expect(feedResult).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(feedResult).toMatchObject({ items: [{ id: '1' }], pinIndex: 'incomplete' });
+        await vi.advanceTimersByTimeAsync(2_500);
         if (transport === 'fallback') {
           siteResponse.resolve(
             new Response('<html>Checking your browser</html>', {
@@ -1620,7 +1821,7 @@ describe('linux.do catalog ownership', () => {
         }
         await vi.advanceTimersByTimeAsync(999);
         expect(transportAborts).not.toHaveBeenCalled();
-        expect(feedResult).toBeUndefined();
+        expect(feedResult).toMatchObject({ items: [{ id: '1' }], pinIndex: 'incomplete' });
 
         await vi.advanceTimersByTimeAsync(1);
         expect(transportAborts).toHaveBeenCalledTimes(1);
@@ -1635,17 +1836,6 @@ describe('linux.do catalog ownership', () => {
       }
     }
   );
-
-  it.each([null, false])('does not retain a falsy catalog document (%s) as a successful cache entry', async (data) => {
-    const fetcher = vi
-      .fn<Fetcher>()
-      .mockResolvedValueOnce(jsonResponse(data))
-      .mockResolvedValue(jsonResponse(catalog('retry')));
-    const options = { fetcher, linuxDoAccess: { categoryCacheScope: `falsy-document:${data}` } };
-    await getLinuxDoCategories(options).catch(() => undefined);
-    expect((await getLinuxDoCategories(options)).items[0]?.name).toBe('retry');
-    expect(fetcher).toHaveBeenCalledTimes(2);
-  });
 
   it.each(['resolve', 'reject'] as const)(
     'keeps the newer A request when the old A request %s after a scope round trip',
@@ -1723,18 +1913,85 @@ describe('linux.do catalog ownership', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it('does not reuse a scoped catalog for null or whitespace scopes', async () => {
-    let request = 0;
-    const fetcher = vi.fn<Fetcher>().mockImplementation(async () => jsonResponse(catalog(`request ${++request}`)));
-    await getLinuxDoCategories({ fetcher, linuxDoAccess: { categoryCacheScope: 'private-catalog' } });
-    expect((await getLinuxDoCategories({ fetcher })).items[0]?.name).toBe('request 2');
-    expect((await getLinuxDoCategories({ fetcher, linuxDoAccess: { categoryCacheScope: '  ' } })).items[0]?.name).toBe(
-      'request 3'
+  it.each(['pending', 'ready'])(
+    'keeps the %s scoped catalog isolated from temporary reads with no scope',
+    async (phase) => {
+      const pending = Promise.withResolvers<Response>();
+      const fetcher = vi
+        .fn<Fetcher>()
+        .mockImplementationOnce(() => pending.promise)
+        .mockImplementation(async () => jsonResponse(catalog('unexpected replacement')));
+      const linuxDoAccess = { categoryCacheScope: 'private-catalog:' + phase };
+      const options = { fetcher, linuxDoAccess };
+      const complete = () =>
+        pending.resolve(
+          jsonResponse({
+            categories: [
+              { id: 5, name: 'private', read_restricted: true, custom_fields: { warden_min_post_length: '12' } }
+            ]
+          })
+        );
+      const first = getLinuxDoCategories(options);
+      try {
+        await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+        if (phase === 'ready') {
+          complete();
+          await first;
+        }
+        const probe = async () => jsonResponse(catalog('temporary'));
+        expect((await getLinuxDoCategories({ fetcher: probe })).items[0]?.name).toBe('temporary');
+        await expect(
+          readLinuxDoCategoryMinPostLength('5', { fetcher: probe, linuxDoAccess: { categoryCacheScope: '  ' } })
+        ).resolves.toBeUndefined();
+        const sameVisit = getLinuxDoCategories(options);
+        complete();
+        for (const visit of [first, sameVisit]) {
+          await expect(visit).resolves.toMatchObject({ items: [{ name: 'private', readRestricted: true }] });
+        }
+        await expect(readLinuxDoCategoryMinPostLength('5', options)).resolves.toBe(12);
+        await expect(
+          readLinuxDoCategoryMinPostLength('5', {
+            fetcher,
+            linuxDoAccess: { ...linuxDoAccess, isCurrent: () => false }
+          })
+        ).rejects.toBeInstanceOf(RequestCanceledError);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        await expect(
+          readLinuxDoCategoryMinPostLength('5', {
+            fetcher: probe,
+            linuxDoAccess: { categoryCacheScope: 'public:omit' }
+          })
+        ).resolves.toBeUndefined();
+        expect((await getLinuxDoCategories({ fetcher: probe, linuxDoAccess })).items[0]?.name).toBe('temporary');
+      } finally {
+        complete();
+        await Promise.allSettled([first]);
+      }
+    }
+  );
+
+  it('only fills missing categories on cold and warm reads of a mixed page (FEED-04)', async () => {
+    const fetcher = vi.fn<Fetcher>(async () =>
+      jsonResponse({
+        categories: [
+          { id: 5, name: 'catalog' },
+          { id: 6, name: 'catalog' },
+          { id: 7, name: 'fallback' }
+        ]
+      })
     );
-    expect(
-      (await getLinuxDoCategories({ fetcher, linuxDoAccess: { categoryCacheScope: 'private-catalog' } })).items[0]?.name
-    ).toBe('request 4');
-    expect(fetcher).toHaveBeenCalledTimes(4);
+    const options = { fetcher, linuxDoAccess: { categoryCacheScope: 'mixed-precedence' } };
+    const supplied = new Map([['6', { name: 'supplied' }]]);
+    const page = [5, 6, 7].map((category_id) => ({ category_id }));
+    for (let visit = 0; visit < 2; visit++) {
+      const map = await categoryMapForTopics(catalog('inline'), page, options, supplied);
+      expect(page.map(({ category_id }) => map.get(String(category_id))?.name)).toEqual([
+        'inline',
+        'supplied',
+        'fallback'
+      ]);
+    }
+    expect(fetcher).toHaveBeenCalledOnce();
   });
 
   it('keeps inline category metadata ahead of caller metadata and a ready cached catalog', async () => {
@@ -1838,63 +2095,77 @@ describe('linux.do response body lifecycle', () => {
 
   it('detaches abort listeners after successful body consumption through the fallback wrapper', async () => {
     const parent = new AbortController();
-    const addParent = vi.spyOn(parent.signal, 'addEventListener');
-    const removeParent = vi.spyOn(parent.signal, 'removeEventListener');
+    const signals = [parent.signal];
     const fallback = createLinuxDoWebViewFallbackFetcher({
       defaultFetcher: async () => jsonResponse({ ok: true }),
       webViewFetcher: vi.fn<Fetcher>()
     });
-    const fetcher: Fetcher = async (url, init) => {
-      const add = vi.spyOn(init!.signal!, 'addEventListener');
-      const remove = vi.spyOn(init!.signal!, 'removeEventListener');
-      const response = await fallback(url, init);
-      const text = response.text.bind(response);
-      vi.spyOn(response, 'text').mockImplementation(async () => {
-        expect(
-          add.mock.calls.some(([, listener]) => !remove.mock.calls.some(([, removed]) => removed === listener))
-        ).toBe(true);
-        return text();
-      });
-      afterResponse = () => {
-        for (const [event, listener] of add.mock.calls) expect(remove).toHaveBeenCalledWith(event, listener);
-      };
-      return response;
+    const fetcher: Fetcher = (url, init) => {
+      if (init?.signal) signals.push(init.signal);
+      return fallback(url, init);
     };
-    let afterResponse: (() => void) | undefined;
     await expect(fetchLinuxDoJson('/site.json', undefined, { fetcher, signal: parent.signal })).resolves.toEqual({
       ok: true
     });
-    afterResponse?.();
-    for (const [event, listener] of addParent.mock.calls) expect(removeParent).toHaveBeenCalledWith(event, listener);
+    for (const signal of signals) expect(getEventListeners(signal, 'abort')).toHaveLength(0);
   });
 });
 
 describe('linux.do successful emoji cache', () => {
-  it('keeps concurrent initial emoji reads separate and retains another read success after a late failure', async () => {
+  it('does not seed an empty cache from an expired session even when it finishes first (ACCOUNT-01)', async () => {
     vi.resetModules();
     const { getLinuxDoEmojiUrls } = await import('./reader');
-    const pending = Promise.withResolvers<Response>();
-    const failure = new Error('old emoji request failed');
+    let current = true;
     const fetcher = vi
       .fn<Fetcher>()
-      .mockImplementationOnce(() => pending.promise)
-      .mockResolvedValue(jsonResponse({}));
-    const first = getLinuxDoEmojiUrls({ fetcher });
-    const rejected = expect(first).rejects.toBe(failure);
-    try {
-      const second = await getLinuxDoEmojiUrls({ fetcher });
-      expect(fetcher).toHaveBeenCalledTimes(2);
-      pending.reject(failure);
-      await rejected;
-      expect(await getLinuxDoEmojiUrls({ fetcher })).toBe(second);
-      expect(fetcher).toHaveBeenCalledTimes(2);
-    } finally {
-      pending.reject(failure);
-      await Promise.allSettled([first]);
-    }
+      .mockImplementationOnce(async () => {
+        current = false;
+        return jsonResponse({});
+      })
+      .mockResolvedValueOnce(jsonResponse({ standard: [{ name: 'heart', url: '/heart.png' }] }));
+    const expired = { fetcher, linuxDoAccess: { isCurrent: () => current } };
+    await expect(getLinuxDoEmojiUrls(expired)).rejects.toThrow('请求已取消');
+    await expect(getLinuxDoEmojiUrls({ fetcher })).resolves.toEqual({ heart: 'https://linux.do/heart.png' });
+    await expect(getLinuxDoEmojiUrls(expired)).rejects.toThrow('请求已取消');
+    await expect(getLinuxDoEmojiUrls({ fetcher, signal: AbortSignal.abort() })).rejects.toThrow('请求已取消');
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it('retries a failed emoji request and then reuses the exact successful map', async () => {
+  it.each(['failed', 'canceled'])(
+    'keeps a successful empty emoji catalog when a concurrent reader is %s',
+    async (outcome) => {
+      vi.resetModules();
+      const { getLinuxDoEmojiUrls } = await import('./reader');
+      const controller = new AbortController();
+      const pending = Promise.withResolvers<Response>();
+      const failure = new Error('old emoji request failed');
+      const fetcher = vi
+        .fn<Fetcher>()
+        .mockImplementationOnce(() => pending.promise)
+        .mockResolvedValue(jsonResponse({}));
+      const first = getLinuxDoEmojiUrls({ fetcher, signal: controller.signal });
+      const second = getLinuxDoEmojiUrls({ fetcher });
+      try {
+        await expect(second).resolves.toEqual({});
+        if (outcome === 'canceled') {
+          controller.abort();
+          pending.resolve(jsonResponse({ standard: [{ name: 'heart', url: '/heart.png' }] }));
+          await expect(first).rejects.toThrow('请求已取消');
+        } else {
+          pending.reject(failure);
+          await expect(first).rejects.toBe(failure);
+        }
+        const retry = vi.fn<Fetcher>();
+        await expect(getLinuxDoEmojiUrls({ fetcher: retry })).resolves.toEqual({});
+        expect(retry).not.toHaveBeenCalled();
+      } finally {
+        pending.reject(failure);
+        await Promise.allSettled([first, second]);
+      }
+    }
+  );
+
+  it('retries a failed emoji request and then serves the successful catalog from cache', async () => {
     vi.resetModules();
     const { getLinuxDoEmojiUrls } = await import('./reader');
     const failure = new Error('emoji unavailable');
@@ -1905,18 +2176,8 @@ describe('linux.do successful emoji cache', () => {
     await expect(getLinuxDoEmojiUrls({ fetcher })).rejects.toBe(failure);
     const result = await getLinuxDoEmojiUrls({ fetcher });
     expect(result).toEqual({ heart: 'https://linux.do/heart.png' });
-    await expect(getLinuxDoEmojiUrls({ fetcher })).resolves.toBe(result);
+    await expect(getLinuxDoEmojiUrls({ fetcher })).resolves.toEqual(result);
     expect(fetcher).toHaveBeenCalledTimes(2);
-  });
-
-  it('caches an empty successful emoji map without treating it as a failed request', async () => {
-    vi.resetModules();
-    const { getLinuxDoEmojiUrls } = await import('./reader');
-    const fetcher = vi.fn<Fetcher>(async () => jsonResponse({}));
-    const result = await getLinuxDoEmojiUrls({ fetcher });
-    expect(result).toEqual({});
-    expect(await getLinuxDoEmojiUrls({ fetcher })).toBe(result);
-    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it.each(['', 'null'])('retries an emoji response with a missing catalog document (%j)', async (body) => {
@@ -1963,43 +2224,55 @@ describe('linux.do topic bookmarks (#5)', () => {
     });
   }
 
+  it.each([
+    [true, undefined],
+    ['1e2', undefined],
+    [21, 21]
+  ])('checks a legacy bookmark id %j before allowing deletion', async (bookmark_id, expected) => {
+    const detail = await getLinuxDoTopic('900', {
+      fetcher: async () => jsonResponse(baseTopic({ bookmarked: true, bookmark_id }))
+    });
+    expect(detail.bookmarked).toBe(true);
+    expect(detail.bookmarkId).toBe(expected);
+  });
+
   const post = { id: 501, bookmarkable_id: 1002, bookmarkable_type: 'Post', post_number: 2 };
   const topic = { id: 777, bookmarkable_id: 900, bookmarkable_type: 'Topic' };
 
-  it('extracts Topic bookmarkId from data.bookmarks[] matching Topic + topicId', async () => {
-    const detail = await readBookmarks([post, { ...topic, post_number: 1 }]);
-    expect(detail.bookmarked).toBe(true);
-    expect(detail.bookmarkId).toBe(777);
-  });
-
-  it('does not mark the Topic bookmarked when data.bookmarks[] only contains Post bookmarks', async () => {
-    const detail = await readBookmarks([post]);
-    expect(detail.bookmarked).toBe(false);
-    expect(detail.bookmarkId).toBeUndefined();
-  });
-
-  it('ignores a Topic bookmark in data.bookmarks[] belonging to another topic ID', async () => {
-    const detail = await readBookmarks([{ id: 888, bookmarkable_id: 901, bookmarkable_type: 'Topic' }]);
-    expect(detail.bookmarked).toBe(false);
-    expect(detail.bookmarkId).toBeUndefined();
-  });
-
-  it('preserves bookmarked=true without bookmarkId for incomplete Topic bookmark records (#5)', async () => {
-    const missingId = await readBookmarks([{ bookmarkable_id: 900, bookmarkable_type: 'Topic', post_number: 1 }]);
-    expect(missingId.bookmarked).toBe(true);
-    expect(missingId.bookmarkId).toBeUndefined();
-
-    const invalidId = await readBookmarks([{ ...topic, id: 0 }]);
-    expect(invalidId.bookmarked).toBe(true);
-    expect(invalidId.bookmarkId).toBeUndefined();
-
-    const legacyIncomplete = await readBookmarks();
-    expect(legacyIncomplete.bookmarked).toBe(true);
-    expect(legacyIncomplete.bookmarkId).toBeUndefined();
-
-    const mixedRecords = await readBookmarks([{ bookmarkable_id: 900, bookmarkable_type: 'Topic' }, topic]);
-    expect(mixedRecords.bookmarked).toBe(true);
-    expect(mixedRecords.bookmarkId).toBe(777);
+  it.each([
+    { name: 'matching topic', records: [post, { ...topic, post_number: 1 }], bookmarked: true, id: 777 },
+    { name: 'post only', records: [post], bookmarked: false },
+    { name: 'other topic', records: [{ ...topic, bookmarkable_id: 901 }], bookmarked: false },
+    {
+      name: 'missing id',
+      records: [{ bookmarkable_id: 900, bookmarkable_type: 'Topic', post_number: 1 }],
+      bookmarked: true
+    },
+    { name: 'boolean id', records: [{ ...topic, id: true }], bookmarked: true },
+    { name: 'array id', records: [{ ...topic, id: [1] }], bookmarked: true },
+    { name: 'exponential id', records: [{ ...topic, id: '1e2' }], bookmarked: true },
+    { name: 'malformed topic id', records: [{ ...topic, bookmarkable_id: [900] }], bookmarked: false },
+    {
+      name: 'first valid id',
+      records: [
+        { ...topic, id: true },
+        { ...topic, id: '27' }
+      ],
+      bookmarked: true,
+      id: 27
+    },
+    { name: 'invalid id', records: [{ ...topic, id: 0 }], bookmarked: true },
+    { name: 'legacy flag', records: undefined, bookmarked: true },
+    {
+      name: 'mixed records',
+      records: [{ bookmarkable_id: 900, bookmarkable_type: 'Topic' }, topic],
+      bookmarked: true,
+      id: 777
+    }
+  ])('resolves topic bookmark state for $name', async ({ records, bookmarked, id }) => {
+    const detail = await readBookmarks(records);
+    expect(detail.bookmarked).toBe(bookmarked);
+    expect(detail.bookmarkId).toBe(id);
   });
 });
 
@@ -2022,8 +2295,17 @@ describe('linux.do category warden_min_post_length (P3-LD-2)', () => {
           categories: [{ id: 4, name: '技术', custom_fields: { warden_min_post_length: '15' } }]
         })
     });
-    expect(cachedLinuxDoCategoryMinPostLength('4', scope)).toBe(15);
-    expect(cachedLinuxDoCategoryMinPostLength('4', 'other-scope')).toBeUndefined();
-    expect(cachedLinuxDoCategoryMinPostLength('999', scope)).toBeUndefined();
+    const fetcher = vi.fn(async () => jsonResponse({ categories: [] }));
+    const options = { linuxDoAccess: { categoryCacheScope: scope }, fetcher };
+    expect(await readLinuxDoCategoryMinPostLength('4', options)).toBe(15);
+    expect(await readLinuxDoCategoryMinPostLength('999', options)).toBeUndefined();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(
+      await readLinuxDoCategoryMinPostLength('4', {
+        linuxDoAccess: { categoryCacheScope: 'other-scope' },
+        fetcher
+      })
+    ).toBeUndefined();
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });

@@ -21,12 +21,7 @@ export type WebViewMockOptions = {
   defaultTestID?: string;
   exposeMethodProps?: boolean;
   forwardProps?: boolean;
-  handle?:
-    | false
-    | ((context: {
-        injectJavaScript: JestGlobals.Mock<InjectScript>;
-        testID: string | undefined;
-      }) => WebViewMockHandle);
+  handle?: false | (() => WebViewMockHandle);
   onInjectJavaScript?: (script: string, testID: string) => void;
   onLayoutSync?: (testID: string, record: WebViewMountRecord) => void | (() => void);
   onMount?: (props: WebViewProps, testID: string | undefined) => void | (() => void);
@@ -62,7 +57,7 @@ export function createWebViewMock(options: WebViewMockOptions = {}) {
         options.handle === false
           ? null
           : options.handle
-            ? options.handle({ injectJavaScript, testID: resolvedTestID })
+            ? options.handle()
             : { injectJavaScript, postMessage, reload, requestFocus, stopLoading },
       [injectJavaScript, postMessage, reload, requestFocus, resolvedTestID, stopLoading]
     );

@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Button, Text, View } from 'react-native';
+import { PortalHost } from '@gorhom/portal';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { QueryClientProvider } from '@tanstack/react-query';
@@ -23,6 +24,7 @@ import {
   projectTestAccountSessions
 } from '../../tests/helpers/accountSessions';
 import { createTestTopic } from '../../tests/helpers/topicFixtures';
+import { NotificationArrival } from './NotificationArrival';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 const source = 'linuxdo';
@@ -57,10 +59,16 @@ const composer = {
 
 type Routes = NonNullable<ReturnType<typeof useAppRuntime>['routes']>;
 // Share the real write session between the two routes. Count dispatches outside of either editor.
-function ConversationRoutes({ routes }: { routes: Routes }) {
+function ConversationRoutes({
+  routes,
+  forumCatalog
+}: {
+  routes: Routes;
+  forumCatalog: ReturnType<typeof useAppRuntime>['forumCatalog'];
+}) {
   const [replies, setReplies] = useState(0);
   const [uploads, setUploads] = useState(0);
-  const [screen, setScreen] = useState<'NotificationDetail' | 'Topic'>('NotificationDetail');
+  const [screen, setScreen] = useState<'NotificationDetail' | 'Topic' | 'arrival'>('NotificationDetail');
   const values = useMemo(() => {
     const { notificationRouteRuntime: messages, topicRouteRuntime: topics } = routes;
     const sessionEpochs = { ...messages.sessionEpochs, linuxdo: 0 };
@@ -149,6 +157,15 @@ function ConversationRoutes({ routes }: { routes: Routes }) {
     };
     return { notifications, detail };
   }, [routes]);
+  if (screen === 'arrival')
+    return (
+      <NotificationArrival
+        routes={{ ...routes, topicRouteRuntime: values.detail, notificationRouteRuntime: values.notifications }}
+        forumCatalog={forumCatalog}
+        topic={topic}
+        notification={notification}
+      />
+    );
   return (
     <NotificationRouteRuntimeProvider value={values.notifications}>
       <TopicRouteRuntimeProvider value={values.detail}>
@@ -163,6 +180,7 @@ function ConversationRoutes({ routes }: { routes: Routes }) {
               setScreen(screen === 'Topic' ? 'NotificationDetail' : 'Topic');
             }}
           />
+          {screen === 'NotificationDetail' && <Button title="通知抵达" onPress={() => setScreen('arrival')} />}
         </View>
         <NavigationContainer key={screen}>
           <Stack.Navigator initialRouteName={screen}>
@@ -180,11 +198,11 @@ function ConversationRoutes({ routes }: { routes: Routes }) {
 }
 
 function Frame() {
-  const { routes, readerStyleContext, appStyles, theme } = useAppRuntime();
+  const { routes, readerStyleContext, appStyles, theme, forumCatalog } = useAppRuntime();
   return (
     <ReaderStyleProvider value={readerStyleContext}>
-      <AppFrame styles={appStyles} dark={theme.dark}>
-        {routes && <ConversationRoutes routes={routes} />}
+      <AppFrame styles={appStyles} dark={theme.dark} accountHost={<PortalHost name="notification-tap" />}>
+        {routes && <ConversationRoutes routes={routes} forumCatalog={forumCatalog} />}
       </AppFrame>
     </ReaderStyleProvider>
   );

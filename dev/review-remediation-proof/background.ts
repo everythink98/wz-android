@@ -117,7 +117,7 @@ TaskManager.defineTask(taskName, async () => {
     write(config, 'running', { startedAt, states });
     const before = JSON.stringify(await loadNotificationState());
     const worker = runNotificationBackgroundWorker({
-      privateAccessAllowed: () => true,
+      candidateCurrent: () => true,
       sources: ['nodeseek'],
       sourceAllowed: () => true,
       network: {

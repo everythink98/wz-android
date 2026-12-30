@@ -1,7 +1,7 @@
 import { useLayoutEffect, useState } from 'react';
 import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { attachDialogHost, type DialogButton, type DialogRequest } from './appDialog';
 import { AppButton } from './ButtonControls';
@@ -27,30 +27,44 @@ function AppDialogView({ dialog }: { dialog: DialogRequest }) {
   const { styles } = useReaderThemeStyles(createDialogStyles);
   const { title, message, buttons, dismiss, press } = dialog;
   const stacked = buttons.length > 2;
+  const notice = buttons.length === 1 && !buttons[0].style;
   const actions = stacked ? [...buttons].sort((a, b) => buttonOrder(a) - buttonOrder(b)) : buttons;
   return (
     <Modal transparent statusBarTranslucent navigationBarTranslucent visible onRequestClose={dismiss}>
       <SafeAreaView style={styles.layer} onTouchStart={recordUserInteraction}>
         <Pressable testID="app-dialog-backdrop" accessible={false} style={styles.backdrop} onPress={dismiss} />
         <View testID="app-dialog" style={styles.card} accessibilityViewIsModal>
-          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
-            <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={styles.title}>
-              {title}
-            </Text>
-            {message ? <Text style={styles.message}>{message}</Text> : null}
-            <View style={stacked ? styles.stack : styles.row}>
-              {actions.map((button, index) => (
-                <AppButton
-                  key={`${index}:${button.text}`}
-                  label={button.text}
-                  size="lg"
-                  style={stacked ? styles.action : styles.rowAction}
-                  variant={buttonVariant(button, index, actions)}
-                  onPress={() => press(button)}
-                />
-              ))}
-            </View>
-          </ScrollView>
+          <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={styles.title}>
+            {title}
+          </Text>
+          {message ? (
+            <ScrollView style={styles.body} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
+              {typeof message === 'string' ? (
+                <Text style={styles.message}>{message}</Text>
+              ) : (
+                message.map(({ heading, body }) => (
+                  <View key={heading} style={styles.section}>
+                    <Text accessibilityRole="header" style={styles.heading}>
+                      {heading}
+                    </Text>
+                    <Text style={styles.message}>{body}</Text>
+                  </View>
+                ))
+              )}
+            </ScrollView>
+          ) : null}
+          <View style={notice ? styles.notice : stacked ? styles.stack : styles.row}>
+            {actions.map((button, index) => (
+              <AppButton
+                key={`${index}:${button.text}`}
+                label={button.text}
+                size="lg"
+                style={notice ? styles.dismiss : stacked ? styles.action : styles.rowAction}
+                variant={notice ? 'primary' : buttonVariant(button, index, actions)}
+                onPress={() => press(button)}
+              />
+            ))}
+          </View>
         </View>
       </SafeAreaView>
     </Modal>

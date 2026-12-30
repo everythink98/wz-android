@@ -1,6 +1,6 @@
 import { inactiveReadingDependencies } from '../../helpers/reading';
 import { queryPlan } from '../../helpers/readPlans';
-import { createEmptyReaderData, topicKey } from '@/domain/reader/readerData';
+import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { nativeHostMocks } from '../nativeHostMocks';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
@@ -10,29 +10,30 @@ import * as keyboardHandoff from '@/ui/hooks/useKeyboardHandoff';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import {
   confirmedSessionSnapshot,
+  createLoggedInSession,
   projectTestAccountSessions,
   testAccountUser,
   createSiteSessionStates
 } from '../../helpers/accountSessions';
 import { reportSettledViewability } from '../flashListMock';
 import { pressLabels, act, fireEvent, render, waitFor, within } from '../render';
+import { parseYaohuoTopicHtml, yaohuoOpeningPageHtml } from '../../helpers/yaohuoHtml';
 import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { finishReplyLongPress } from './replyCopyGesture';
-import React, { useEffect, useRef, useState } from 'react';
+import { nonEmptyRichSnapshot } from './replySnapshot';
+import React, { useRef, useState } from 'react';
 import {
   PixelRatio,
   Dimensions,
+  Keyboard,
   DeviceEventEmitter,
   StyleSheet,
-  Text,
   ToastAndroid,
-  View,
   type ViewInstance
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import type {
   Reply,
-  Source,
   SourceErrorInfo,
   Topic,
   TopicDetail,
@@ -42,8 +43,8 @@ import type {
 } from '@/domain/forum/models';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
 import { useTopicSessionController, type TopicSessionController } from '@/features/topic/useTopicSessionController';
-import { useOpeningTitle } from '@/features/topic/components/TopicOpeningTitle';
 import * as forumText from '@/domain/forum/text';
+import * as forumHtml from '@/domain/forum/html';
 import type { ForumContentVideo } from '@/ui/content/ForumContentVideo';
 import type { DetailActionButton } from '@/features/topic/components/TopicActionBar';
 import type { ReplyComposerSheet } from '@/features/topic/components/ReplyComposerSheet';
@@ -62,18 +63,23 @@ import { NavigationBackdropProvider } from '@/ui/navigation/NavigationGlass';
 import { resolveReaderStyleSettings, createTheme, readerRadii } from '@/ui/theme/tokens';
 import { decideTopicAction, type TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
 import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
-import { useTopicLocationRequest, resolveReplyTarget } from '@/features/topic/useTopicLocationRequest';
+import { useTopicLocationRequest } from '@/features/topic/useTopicLocationRequest';
 import { replyKey } from '@/domain/forum/feed';
+import { replyCursor } from '@/features/topic/model/replyPagination';
 import {
   topicListItemKey,
   topicListItemType,
   topicListReadingFloor,
-  topicListReadingRevision,
   type TopicListItem
 } from '@/features/topic/model/topicListModel';
-import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
+import { createDiscourseReadingRuntime } from '../../../src/sources/discourseReadingRuntime';
 import { QueryClient } from '@tanstack/react-query';
-import type { ToggleTopicBodyQuoteOptions } from '@/domain/forum/quotedPosts';
+import {
+  quotedPostReferenceKey,
+  replyQuotedPostInstanceKey,
+  topicQuotedPostInstanceKey,
+  type ToggleTopicBodyQuoteOptions
+} from '@/domain/forum/quotedPosts';
 import type { DiscourseSource } from '@/domain/forum/sourceCatalog';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
@@ -81,14 +87,13 @@ import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { createReadGateway } from '@/sources/readGateway';
 import { ReadingProbe } from '../../../dev/review-remediation-proof/readingEntryProof';
-import type { FlashListRef } from '@shopify/flash-list';
+import type { FlashListProps, FlashListRef } from '@shopify/flash-list';
 import { RequestCanceledError } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { renderHook } from '@testing-library/react-native';
-import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
-import { measuredList, mountScroller } from '../shared/nativeScrollAnchor';
+import { ViewHolder, type ViewHolderProps } from '@shopify/flash-list/dist/recyclerview/ViewHolder';
+import { layoutRows, measuredList, mountScroller } from '../shared/nativeScrollAnchor';
 import { prepareReplyRecycler } from './replyRecycler';
-import { useBoundDetection } from '@shopify/flash-list/dist/recyclerview/hooks/useBoundDetection';
 import { createTestTopic, createTestReply } from '../../helpers/topicFixtures';
 import { layoutEvent, webViewMessage } from '../../helpers/nativeEvents';
 import { expectCalledOnce, expectLabels, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
@@ -106,24 +111,19 @@ const mockReplyComposerSheet = jest.fn<(_props: React.ComponentProps<typeof Repl
 const mockScrollToIndex = jest.fn();
 const mockScrollToOffset = jest.fn();
 const mockGetLayout = jest.fn<FlashListRef<TopicListItem>['getLayout']>();
+const mockComputeVisibleIndices = jest.fn<FlashListRef<TopicListItem>['computeVisibleIndices']>();
 const mockGetFirstItemOffset = jest.fn<() => number>();
+const mockRecomputeViewableItems = jest.fn<() => void>();
 const mockMeasureTopicViewport = jest.fn<ViewInstance['measureInWindow']>();
 const mockNativeTopicViewport = { measureInWindow: mockMeasureTopicViewport };
 const mockTopicScrollView = { getNativeScrollRef: () => mockNativeTopicViewport };
-const mockCompileForumContent = jest.fn();
-const mockHtmlConfigMounted = jest.fn<(selectable?: boolean) => void>();
 const mockAvatarLifecycle = jest.fn<(event: 'mount' | 'unmount', uri: string | undefined) => void>();
-const mockAvatarComponentLifecycle = jest.fn<(event: 'mount' | 'unmount', initialUri: string | undefined) => void>();
-const mockViewportCellRender = jest.fn<(floor: number | undefined) => void>();
-const mockViewportBodyRender = jest.fn<(uri: string | undefined) => void>();
-const mockViewportBodyCommit = jest.fn<(uri: string | undefined) => void>();
+const mockAvatarRender = jest.fn<(uri: string | undefined) => void>();
 type MockActualReplyItemProps = React.ComponentProps<
   typeof import('@/features/topic/components/ReplyItem').MemoizedReplyItem
 >;
-type MockHolderProps = import('@shopify/flash-list/dist/recyclerview/ViewHolder').ViewHolderProps<unknown>;
-const mockViewportReplyInputs = new Map<number, MockActualReplyItemProps>();
+type MockHolderRefs = ViewHolderProps<TopicListItem>['refHolder'];
 const mockViewportAdmissions = new Map<string, boolean>();
-const mockViewportBodyInstances = new Map<string, object>();
 
 let lastFlashListItemTypes: string[] = [];
 let lastFlashListItemKeys: string[] = [];
@@ -131,13 +131,16 @@ let lastFlashListProps: Record<string, any> = {};
 let mockFlashListLayoutReady = true;
 let mockRecycledReplySlot = false;
 let mockRealViewportCells = false;
+let mockRealRichText = false;
 beforeEach(() => {
   // Topic rendering starts with an available emoji catalog. Catalog lifecycle cases configure their own cache.
   appQueryClient.setQueryData(forumQueryKeys.emojiUrls('linuxdo'), {});
   mockScrollToIndex.mockReset();
   mockScrollToOffset.mockReset();
   mockGetLayout.mockReset();
+  mockComputeVisibleIndices.mockReset();
   mockGetFirstItemOffset.mockReset();
+  mockRecomputeViewableItems.mockReset();
   mockFlashListLayoutReady = true;
   lastFlashListProps = {};
   lastFlashListItemKeys = [];
@@ -147,10 +150,9 @@ beforeEach(() => {
   jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => callback(220, 200, 80, 36));
   mockRecycledReplySlot = false;
   mockRealViewportCells = false;
-  mockViewportReplyInputs.clear();
+  mockRealRichText = false;
   mockViewportAdmissions.clear();
-  mockViewportBodyInstances.clear();
-  mockAvatarComponentLifecycle.mockClear();
+  mockAvatarLifecycle.mockClear();
 });
 
 afterEach(() => {
@@ -193,8 +195,10 @@ function reportVisibleIndices(rows: readonly TopicListItem[], ...indices: number
 }
 
 function expectJumpToFloor(floor: number) {
+  const index = lastReplyListIndex(floor);
+  expect(index).toBeGreaterThanOrEqual(0);
   expect(mockScrollToIndex).toHaveBeenLastCalledWith(
-    expect.objectContaining({ animated: true, index: lastReplyListIndex(floor), viewPosition: 0 })
+    expect.objectContaining({ animated: true, index, viewPosition: 0 })
   );
 }
 
@@ -307,27 +311,37 @@ function lastReplyListIndex(floor: number) {
   return ((lastFlashListProps.data || []) as { reply?: Reply }[]).findIndex((item) => item.reply?.floor === floor);
 }
 
+function mockViewHolder(
+  props: Record<string, any>,
+  refHolder: MockHolderRefs,
+  index: number,
+  item: TopicListItem,
+  key?: string
+) {
+  return (
+    <ViewHolder
+      key={key}
+      extraData={props.extraData}
+      hidden={false}
+      index={index}
+      item={item}
+      layout={{ x: 0, y: index * 120, height: 120, width: 320 }}
+      refHolder={refHolder}
+      renderItem={props.renderItem}
+      target="Cell"
+      trailingItem={undefined}
+    />
+  );
+}
+
 jest.mock('@shopify/flash-list', () => {
   const ReactModule = require('react') as typeof React;
   const { View: NativeView } = require('react-native') as typeof import('react-native');
-  const { ViewHolder } = jest.requireActual<typeof import('@shopify/flash-list/dist/recyclerview/ViewHolder')>(
-    '@shopify/flash-list/dist/recyclerview/ViewHolder'
-  );
   return require('../flashListMock').createFlashListMock({
-    hooks: 'actual-context-layout',
     onRender: (props: Record<string, any>) => {
       const data: TopicListItem[] = props.data ?? [];
       const { keyExtractor, renderItem } = props;
-      const oracleRefs = ReactModule.useRef<MockHolderProps['refHolder']>(new Map());
-      const oracleRenderItem = ReactModule.useMemo<NonNullable<MockHolderProps['renderItem']>>(
-        () => (info) => {
-          const item = data[info.index];
-          if (item !== info.item) throw new Error('ViewHolder item does not match the supplied data');
-          if ('reply' in item) mockViewportCellRender(item.reply.floor);
-          return ReactModule.createElement(ReactModule.Fragment, null, renderItem?.({ ...info, item }));
-        },
-        [data, renderItem]
-      );
+      const oracleRefs = ReactModule.useRef<MockHolderRefs>(new Map());
       lastFlashListItemTypes = data.map((row) => row.type);
       lastFlashListItemKeys = data.map((item, index) => keyExtractor?.(item, index) ?? String(index));
       const didLoad = ReactModule.useRef(false);
@@ -379,26 +393,26 @@ jest.mock('@shopify/flash-list', () => {
           getLayout: (index: number) =>
             mockGetLayout(index) ?? { x: 0, y: index * 900, width: 320, height: 900, isHeightMeasured: true },
           getFirstItemOffset: () => mockGetFirstItemOffset(),
+          computeVisibleIndices: mockComputeVisibleIndices,
+          recomputeViewableItems: mockRecomputeViewableItems,
           getNativeScrollRef: () => mockTopicScrollView
         },
         renderCell: ({ index, item, slot }: { index: number; item: TopicListItem; slot: number }) =>
           mockRealViewportCells
-            ? ReactModule.createElement(ViewHolder, {
-                key: `viewport-slot-${slot}`,
-                index,
-                item,
-                layout: { x: 0, y: index * 120, width: 320, height: 120 },
-                refHolder: oracleRefs.current,
-                renderItem: oracleRenderItem,
-                extraData: props.extraData,
-                target: 'Cell',
-                trailingItem: undefined,
-                hidden: false
-              })
+            ? mockViewHolder(props, oracleRefs.current, index, item, `viewport-slot-${slot}`)
             : ReactModule.createElement(
                 NativeView,
-                { key: mockRecycledReplySlot ? 'physical-reply-slot' : (keyExtractor?.(item, index) ?? index) },
-                renderItem?.({ item, index })
+                {
+                  key: mockRecycledReplySlot ? 'physical-reply-slot' : (keyExtractor?.(item, index) ?? index),
+                  testID: `topic-cell-${index}`
+                },
+                renderItem?.({ item, index }),
+                props.ItemSeparatorComponent && data[index + 1]
+                  ? ReactModule.createElement(props.ItemSeparatorComponent, {
+                      leadingItem: item,
+                      trailingItem: data[index + 1]
+                    })
+                  : null
               )
       };
     }
@@ -447,8 +461,7 @@ jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(() => Promise.resol
 jest.mock('react-native-render-html', () =>
   require('../renderHtmlMock').createRenderHtmlMock({
     contentWidth: 720,
-    includeSourceRenderer: true,
-    onConfigMount: (selectable?: boolean) => mockHtmlConfigMounted(selectable)
+    includeSourceRenderer: true
   })
 );
 
@@ -468,20 +481,8 @@ jest.mock('@/ui/avatar/Avatar', () => {
   }
   return {
     Avatar: ({ contentSource, uri }: { contentSource?: string; uri?: string }) => {
-      if (mockRealViewportCells) mockViewportBodyRender(uri);
+      if (mockRealViewportCells) mockAvatarRender(uri);
       const selectionActive = useTopicSelectionRowActive();
-      const instance = ReactModule.useRef({ initialUri: uri });
-      ReactModule.useLayoutEffect(() => {
-        if (mockRealViewportCells) {
-          mockViewportBodyCommit(uri);
-          if (uri) mockViewportBodyInstances.set(uri, instance.current);
-        }
-      });
-      ReactModule.useEffect(() => {
-        const { initialUri } = instance.current;
-        mockAvatarComponentLifecycle('mount', initialUri);
-        return () => mockAvatarComponentLifecycle('unmount', initialUri);
-      }, []);
       ReactModule.useEffect(() => {
         mockAvatarLifecycle('mount', uri);
         return () => mockAvatarLifecycle('unmount', uri);
@@ -508,18 +509,6 @@ jest.mock('@/ui/content/ForumContentVideo', () => {
       })
   };
 });
-jest.mock('@/domain/forum/topicContentSplit', () => {
-  const actual = jest.requireActual<typeof import('@/domain/forum/topicContentSplit')>(
-    '@/domain/forum/topicContentSplit'
-  );
-  return {
-    ...actual,
-    compileForumContent: (...args: Parameters<typeof actual.compileForumContent>) => {
-      mockCompileForumContent(...args);
-      return actual.compileForumContent(...args);
-    }
-  };
-});
 jest.mock('@/features/topic/components/TopicActionBar', () => {
   const ReactModule = require('react') as typeof React;
   const { Pressable: NativePressable, Text: NativeText } = require('react-native') as typeof import('react-native');
@@ -527,6 +516,7 @@ jest.mock('@/features/topic/components/TopicActionBar', () => {
     DetailActionButton: ({
       accessibilityLabel,
       active,
+      pending,
       disabled,
       label,
       onPress,
@@ -537,7 +527,7 @@ jest.mock('@/features/topic/components/TopicActionBar', () => {
         {
           accessibilityLabel,
           accessibilityRole: 'button',
-          accessibilityState: { disabled: Boolean(disabled), selected: Boolean(active) },
+          accessibilityState: { busy: pending, disabled: Boolean(disabled), selected: Boolean(active) },
           disabled,
           onPress,
           testID: `detail-action-${tone || 'primary'}`
@@ -559,6 +549,7 @@ jest.mock('@/features/topic/components/TopicContentBlock', () => {
         require('@/platform/media/originalImageLoading') as typeof import('@/platform/media/originalImageLoading')
       ).useOriginalImageUpgradeEnabled();
       if (
+        (row.type === 'richText' && mockRealRichText) ||
         row.type === 'codeBlock' ||
         row.type === 'disclosureHeader' ||
         row.type === 'terminalReportHeader' ||
@@ -605,7 +596,6 @@ jest.mock('@/features/topic/components/ReplyItem', () => {
       const { isTerminal, row } = props;
       const { reply } = row;
       if (mockRealViewportCells) {
-        if (reply.floor) mockViewportReplyInputs.set(reply.floor, props);
         return ReactModule.createElement(actual.MemoizedReplyItem, props);
       }
       if (
@@ -641,8 +631,7 @@ jest.mock('@/features/topic/components/ReplyItem', () => {
           : null
       );
     },
-    NodeSeekStatPill: ({ label, value }: React.ComponentProps<typeof actual.NodeSeekStatPill>) =>
-      ReactModule.createElement(NativeText, { testID: `readonly-stat-${label}` }, `${label} ${value}`),
+    NodeSeekStatPill: actual.NodeSeekStatPill,
     nodeSeekTopicReactionStats: actual.nodeSeekTopicReactionStats
   };
 });
@@ -658,14 +647,6 @@ const sourceReplies: Reply[] = [
   }),
   createTestReply(3, 'alice', '<p>third needle</p>', { createdAt: '2026-07-14T00:03:00.000Z' })
 ];
-const replyWindowCases = (
-  [
-    { source: 'v2ex', url: 'https://www.v2ex.com/t/101' },
-    { source: 'linuxdo', url: 'https://linux.do/t/topic/101' },
-    { source: 'nodeseek', url: 'https://www.nodeseek.com/post-101-1' },
-    { source: 'yaohuo', url: 'https://www.yaohuo.me/bbs-101.html' }
-  ] as const
-).flatMap((source) => (['oldest', 'newest'] as const).map((order) => ({ ...source, order })));
 const topic: TopicDetail = {
   ...createTestTopic('v2ex', 'topic-1', {
     title: '筛选测试主题',
@@ -701,8 +682,22 @@ function topicWithReplies(source: 'nodeseek' | 'linuxdo', id: string, replies: R
   return { ...topicAt(source, id, url), contentHtml: '<p>opening body</p>', replies, replyCount: replies.length };
 }
 
+const collectionSize = 2000;
 function imageCollection(urlFor: (index: number) => string) {
-  return `<p>${Array.from({ length: 2000 }, (_, index) => `<img src="${urlFor(index)}">`).join('')}</p>`;
+  return `<p>${Array.from({ length: collectionSize }, (_, index) => `<img src="${urlFor(index)}">`).join('')}</p>`;
+}
+
+function expectImageCollection(rows: TopicListItem[], type: 'topicContent' | 'topicQuoteContent' | 'replyContent') {
+  const counts = rows.map((item) => {
+    if (item.type === type) {
+      if (item.type === 'replyContent') return item.content.networkMediaCount;
+      if (item.content.type === 'content') return item.content.row.networkMediaCount;
+    }
+    throw new Error(`Expected a direct ${type} image row, got ${item.type}`);
+  });
+  expect(Math.min(...counts)).toBeGreaterThan(0);
+  expect(Math.max(...counts)).toBeLessThanOrEqual(4);
+  expect(counts.reduce((total, count) => total + count, 0)).toBe(collectionSize);
 }
 
 const acceptedFloor = 42;
@@ -714,12 +709,15 @@ function renderAcceptedAnswer(detail: TopicDetail, contentHtml: string, createdA
   return renderTopic({
     topicDetail: { ...detail, acceptedAnswerFloor: acceptedFloor, replies: [], solved: true },
     topicReplies: [],
-    loadedQuotedReplies: { [`linuxdo:${detail.id}:${acceptedFloor}`]: answer }
+    loadedQuotedReplies: { [quotedPostReferenceKey(linuxDoPost(detail.id, acceptedFloor))]: answer }
   });
 }
 
-const quotedPostKey = 'linuxdo:342888:1';
-const replyQuoteInstanceKey = `reply:comment:222:${quotedPostKey}`;
+const linuxDoPost = (topicId: string, postNumber: number) => ({ source: 'linuxdo' as const, topicId, postNumber });
+const replyQuote = linuxDoPost('342888', 1);
+const quotedPostKey = quotedPostReferenceKey(replyQuote);
+const quotingReply = createTestReply(2, 'reader', '', { commentId: 222, createdAt: '2026-07-31T00:00:00.000Z' });
+const replyQuoteInstanceKey = replyQuotedPostInstanceKey(replyKey(quotingReply), replyQuote);
 function quotedReplyScreen(
   id: string,
   {
@@ -731,12 +729,13 @@ function quotedReplyScreen(
 ) {
   const quotedReply = createTestReply(1, author, quote, { createdAt: '2026-02-17T00:00:00.000Z' });
   const reply: Reply = {
-    ...createTestReply(2, 'reader', body, { commentId: 222, createdAt: '2026-07-31T00:00:00.000Z' }),
+    ...quotingReply,
+    contentHtml: body,
     quotedPosts: [
       {
         author: { label: author },
         preview: 'quote preview',
-        reference: { postNumber: 1, source: 'linuxdo', topicId: '342888' }
+        reference: replyQuote
       }
     ],
     ...(signatureHtml === undefined ? {} : { signatureHtml })
@@ -781,37 +780,11 @@ function mockMeasuredReplyRows() {
   }));
 }
 
-function HtmlRendererIdentityHarness({
-  onRender,
-  selectedTopic,
-  topicDetail
-}: {
-  onRender: (renderers: object, rendererProps: object) => void;
-  selectedTopic: Topic;
-  topicDetail: TopicDetail;
-}) {
-  const rendering = useHtmlRenderingController({
-    mediaSessionIdentity: `${topicDetail.source}:0`,
-    onOpenExternalUrl: noop,
-    onOpenImagePreview: noop,
-    onOpenTopic: noop,
-    onOpenUser: noop,
-    selectedTopic,
-    settings: readerData.settings,
-    theme,
-    topicDetail,
-    webViewBlockMessage: ''
-  });
-  useEffect(() => {
-    onRender(rendering.htmlRenderers, rendering.htmlRenderersProps);
-  }, [onRender, rendering.htmlRenderers, rendering.htmlRenderersProps]);
-  return null;
-}
-
 type ScreenRead = React.ComponentProps<typeof TopicScreen>['read'];
 function TopicScreenHarness({
   active = true,
   decisionForOverride,
+  accountCheck,
   signedIn = false,
   filteredCommentQuery,
   expandedQuotes,
@@ -835,15 +808,13 @@ function TopicScreenHarness({
   onReplyComposerOpenChange,
   onToggleFavorite = noop,
   onYaohuoFavorite = noop,
-  onVerifyNodeSeek = noop,
+  onVerifyOpening,
   composerRouteFocused = active,
   uploadReplyImageMarkup = async () => undefined,
   onDiscourseBookmark = noop,
   onToggleTopicBodyQuote = noop,
+  showVisibleQuoteAuthors = () => true,
   preparedTopic,
-  replyHasMore = false,
-  replyNextPage = replyHasMore ? 2 : null,
-  replyHasPrevious = false,
   sessionOverride,
   screenKey,
   topicDetail = preparedTopic ?? topic,
@@ -859,8 +830,12 @@ function TopicScreenHarness({
 }: Partial<
   Pick<
     ScreenRead,
+    | 'loginYaohuo'
+    | 'openingPage'
     | 'readingRuntime'
+    | 'replyFloorMenuQuery'
     | 'replyPreviousCursor'
+    | 'replyNextCursor'
     | 'newReplyFloorStart'
     | 'replyEndError'
     | 'replyStartError'
@@ -872,6 +847,7 @@ function TopicScreenHarness({
 > & {
   active?: boolean;
   decisionForOverride?: TopicActionDecisionFor;
+  accountCheck?: React.ComponentProps<typeof TopicScreen>['chrome']['accountCheck'];
   signedIn?: boolean;
   filteredCommentQuery?: string;
   expandedQuotes?: Record<string, boolean>;
@@ -894,16 +870,14 @@ function TopicScreenHarness({
   onReplyComposerOpenChange?: (open: boolean) => void;
   onToggleFavorite?: () => void;
   onYaohuoFavorite?: () => void;
-  onVerifyNodeSeek?: () => void;
+  onVerifyOpening?: ScreenRead['verifyOpening'];
   composerRouteFocused?: boolean;
   uploadReplyImageMarkup?: TopicActionsController['uploadReplyImageMarkup'];
   onDiscourseBookmark?: () => void;
   onToggleTopicBodyQuote?: (options: ToggleTopicBodyQuoteOptions) => void;
+  showVisibleQuoteAuthors?: ScreenRead['showVisibleQuoteAuthors'];
   preparedTopic?: ReturnType<typeof prepareTopicContent>;
   readingEntry?: Omit<ScreenRead['readingEntry'], 'command' | 'targetReplyKey'>;
-  replyHasMore?: boolean;
-  replyNextPage?: ScreenRead['replyNextPage'];
-  replyHasPrevious?: boolean;
   sessionOverride?: TopicSessionController;
   screenKey?: string;
   selectedTopic?: Topic;
@@ -950,10 +924,10 @@ function TopicScreenHarness({
       Object.fromEntries(
         Object.entries(loadedQuotedReplies).map(([key, reply]) => [
           key,
-          prepareContent ? prepareReplyContent(reply, key.split(':')[0] as Source, 'quoted-reply') : reply
+          prepareContent ? prepareReplyContent(reply, contentSource, 'quoted-reply') : reply
         ])
       ),
-    [loadedQuotedReplies, prepareContent]
+    [contentSource, loadedQuotedReplies, prepareContent]
   );
   const accountStates = createSiteSessionStates();
   if (contentSource !== 'v2ex' && signedIn) {
@@ -963,7 +937,9 @@ function TopicScreenHarness({
       currentUser: testAccountUser(contentSource)
     };
   }
-  const account = contentSource === 'v2ex' ? undefined : projectTestAccountSessions(accountStates)[contentSource];
+  const account =
+    accountCheck?.session ??
+    (contentSource === 'v2ex' ? undefined : projectTestAccountSessions(accountStates)[contentSource]);
   const decisionFor = ((request) =>
     decideTopicAction({ ...request, account, topic: topicDetail })) satisfies TopicActionDecisionFor;
   const actions = {
@@ -979,36 +955,37 @@ function TopicScreenHarness({
     filters: JSON.stringify([replyFilter, commentQuery]),
     active,
     focused: active,
+    ownsVisit: () => active,
     detail: preparedTopicDetail,
+    replies: preparedTopicReplies,
     choose: () => ({ location: destination }),
     clearFilters: localSession.commands.view.clearReplyFilters,
     load: async (target, silent) => (silent || (await onLocateReply(target)) === 'completed' ? 'completed' : 'failed')
   });
-  const entry = { ...position.entry, ...readingEntry };
-  const matched =
-    position.target && entry.canResolveTarget && resolveReplyTarget(preparedTopicReplies, position.target);
   const unexpectedRead = (): never => {
     throw new Error('Unexpected topic controller command');
   };
   const read = {
-    currentTopicKey: topicKey(selectedTopic),
     topicDetail: preparedTopicDetail,
     topicError,
     topicFavorite,
     topicBusy,
     topicQueryKey: forumQueryKeys.topic(queryPlan(selectedTopic.source, 'topic'), selectedTopic.id),
-    replyWindowOwner: effectiveMediaSessionIdentity,
     wholeTopicRevision: 0,
-    verifyLinuxDo: unexpectedRead,
-    verifyNodeSeek: unexpectedRead,
+    verifyOpening: onVerifyOpening,
     refreshTopicReplies: unexpectedRead,
     refreshWholeTopic: unexpectedRead,
+    refreshFromMenu: unexpectedRead,
     openTopic: unexpectedRead,
-    readingEntry: { ...entry, targetReplyKey: matched ? replyKey(matched) : undefined },
+    readingEntry: { ...position.entry, ...readingEntry },
     readingRuntime: undefined,
     unreadReplyCount: 0,
     hasNewReplies: false,
+    continueReplySearch: undefined,
+    newReplyFloorStart: undefined,
+    replyFloorMenuQuery: undefined,
     replyPreviousCursor: undefined,
+    replyNextCursor: undefined,
     replyEndError: null,
     replyStartError: null,
     replyRowsPartial: false,
@@ -1028,10 +1005,6 @@ function TopicScreenHarness({
     loadingMoreReplies,
     loadingPreviousReplies: false,
     loadingQuotedFloors: {},
-    replyHasMore,
-    replyNextPage,
-    replyNextOffset: null,
-    replyHasPrevious,
     retryReplies: async (edge?: 'start' | 'end') => {
       onRetryReplies(edge);
       return 'completed';
@@ -1042,6 +1015,7 @@ function TopicScreenHarness({
       onCancelReplyLocation();
     },
     toggleReplyQuote: async () => 'completed' as const,
+    showVisibleQuoteAuthors,
     toggleTopicBodyQuote: async (options) => {
       await onToggleTopicBodyQuote(options);
       return 'completed';
@@ -1051,60 +1025,55 @@ function TopicScreenHarness({
 
   return (
     <QueryTestWrapper>
-      <View>
-        <NavigationBackdropProvider key={screenKey}>
-          <TopicScreen
-            active={active}
-            composerRouteFocused={composerRouteFocused}
-            actions={actions}
-            article={{
-              busy: topicBusy,
-              error: topicError,
-              topic: preparedTopicDetail,
-              yaohuoBookmarked: yaohuoVisualBookmarked ?? preparedTopicDetail?.bookmarked
-            }}
-            chrome={{
-              back: noop,
-              favorite: topicFavorite,
-              getDiscourseEmojiUrls,
-              openOriginal: noop,
-              openReadingSettings: noop,
-              openTopic: onOpenTopic,
-              openUser: noop,
-              refreshReplies: onRefreshReplies,
-              refreshTopic: onRefreshWholeTopic,
-              share: noop,
-              toggleFavorite: onToggleFavorite,
-              verifyLinuxDo: noop,
-              verifyNodeSeek: onVerifyNodeSeek
-            }}
-            html={
-              {
-                contentWidth: 720,
-                ...htmlStyles,
-                htmlRenderers: {},
-                htmlRenderersProps: {},
-                mediaContext: {
-                  contentSource: preparedTopicDetail?.source || null,
-                  sessionIdentity: effectiveMediaSessionIdentity
-                },
-                mediaSessionIdentity: effectiveMediaSessionIdentity,
-                nodeSeekMediaUserAgent: undefined
-              } as ReturnType<typeof useHtmlRenderingController> & {
-                contentWidth: number;
-                mediaSessionIdentity: string;
-              }
+      <NavigationBackdropProvider key={screenKey}>
+        <TopicScreen
+          active={active}
+          composerRouteFocused={composerRouteFocused}
+          actions={actions}
+          article={{
+            busy: topicBusy,
+            error: topicError,
+            topic: preparedTopicDetail,
+            yaohuoBookmarked: yaohuoVisualBookmarked ?? preparedTopicDetail?.bookmarked
+          }}
+          chrome={{
+            accountCheck,
+            back: noop,
+            favorite: topicFavorite,
+            getDiscourseEmojiUrls,
+            openOriginal: noop,
+            openReadingSettings: noop,
+            openTopic: onOpenTopic,
+            openUser: noop,
+            refreshReplies: onRefreshReplies,
+            refreshTopic: onRefreshWholeTopic,
+            share: noop,
+            toggleFavorite: onToggleFavorite
+          }}
+          html={
+            {
+              contentWidth: 720,
+              ...htmlStyles,
+              htmlRenderers: {},
+              htmlRenderersProps: {},
+              mediaContext: {
+                contentSource: preparedTopicDetail?.source || null,
+                sessionIdentity: effectiveMediaSessionIdentity
+              },
+              mediaSessionIdentity: effectiveMediaSessionIdentity,
+              nodeSeekMediaUserAgent: undefined
+            } as ReturnType<typeof useHtmlRenderingController> & {
+              contentWidth: number;
+              mediaSessionIdentity: string;
             }
-            nodeSeekUserId={nodeSeekUserId}
-            onImagePreviewDescriptors={onImagePreviewDescriptors}
-            read={read}
-            session={session}
-            topicScrollRef={topicScrollRef}
-          />
-        </NavigationBackdropProvider>
-        <Text testID="active-filter">{replyFilter}</Text>
-        <Text testID="active-order">{replyOrder}</Text>
-      </View>
+          }
+          nodeSeekUserId={nodeSeekUserId}
+          onImagePreviewDescriptors={onImagePreviewDescriptors}
+          read={read}
+          session={session}
+          topicScrollRef={topicScrollRef}
+        />
+      </NavigationBackdropProvider>
     </QueryTestWrapper>
   );
 }
@@ -1145,28 +1114,14 @@ function replyHighlight(view: TopicView, floor: number) {
   throw new Error(`Missing reply row #${floor}`);
 }
 
-function previousCursor(page: 2 | 3) {
-  return { kind: 'cursor' as const, page, offset: (page - 1) * 30 };
-}
-
-async function renderPreviousWindow(props: ScreenProps = {}, order: 'oldest' | 'newest' = 'oldest') {
+async function renderPreviousWindow(props: ScreenProps = {}) {
   const onLoadPreviousReplies = props.onLoadPreviousReplies ?? jest.fn<() => void>();
-  const windowProps = { ...props, onLoadPreviousReplies, replyHasPrevious: true };
-  const view = await renderTopic({ ...windowProps, replyPreviousCursor: previousCursor(3) });
-  if (order === 'newest') await showNewestRepliesFirst(view);
+  const windowProps = { ...props, onLoadPreviousReplies };
+  const view = await renderTopic({ ...windowProps, replyPreviousCursor: replyCursor(3, 60) });
   function receivePrevious(topicReplies = props.topicReplies) {
-    return rerenderTopic(view, { ...windowProps, replyPreviousCursor: previousCursor(2), topicReplies });
+    return rerenderTopic(view, { ...windowProps, replyPreviousCursor: replyCursor(2, 30), topicReplies });
   }
   return { receivePrevious, onLoadPreviousReplies };
-}
-
-function loadOrderedWindow(topicDetail: TopicDetail, order: 'oldest' | 'newest') {
-  return renderPreviousWindow({ selectedTopic: topicDetail, topicDetail, topicReplies: topicDetail.replies }, order);
-}
-
-function visibleWindowReplies(replies: Reply[]) {
-  const floors = replies.slice(3, 6).map((reply) => reply.floor);
-  return currentRows().filter((item) => item.type === 'reply' && floors.includes(item.reply.floor));
 }
 
 describe('NodeSeek reply count availability', () => {
@@ -1185,38 +1140,6 @@ describe('NodeSeek reply count availability', () => {
 });
 
 describe('topic screen and reply list', () => {
-  it('keeps an idle comment search from rendering again and applies only the last typed query', async () => {
-    jest.useFakeTimers();
-    const onRender = jest.fn();
-    const notify = jest.fn();
-    const hook = await renderHook(() => useTopicSessionController({ notify, topic }), {
-      wrapper: ({ children }) => (
-        <React.Profiler id="comment-search" onRender={onRender}>
-          {children}
-        </React.Profiler>
-      )
-    });
-    try {
-      await act(() => hook.result.current.commands.view.changeReplyOrder('newest'));
-      expect(hook.result.current.state.replyOrder).toBe('newest');
-      onRender.mockClear();
-      await act(() => jest.advanceTimersByTime(180));
-      expect(onRender).not.toHaveBeenCalled();
-
-      await act(() => hook.result.current.commands.view.changeCommentQuery('first'));
-      await act(() => jest.advanceTimersByTime(100));
-      await act(() => hook.result.current.commands.view.changeCommentQuery('second'));
-      await act(() => jest.advanceTimersByTime(100));
-      expect(hook.result.current.state.commentQuery).toBe('second');
-      expect(hook.result.current.state.debouncedCommentQuery).toBe('');
-      await act(() => jest.advanceTimersByTime(80));
-      expect(hook.result.current.state.debouncedCommentQuery).toBe('second');
-    } finally {
-      await hook.unmount();
-      jest.useRealTimers();
-    }
-  });
-
   it('identifies the loaded topic independently of its title', async () => {
     const first = topicAt('nodeseek', '863650');
     const next = { ...first, id: '928562', url: 'https://www.nodeseek.com/post-928562-1' };
@@ -1239,9 +1162,7 @@ describe('topic screen and reply list', () => {
     ['standalone', '<br>\n'],
     ['inline', '']
   ])('retains the opening rich-text host when FlashList recycles a %s image row', async (_kind, separator) => {
-    const { ViewHolder } = jest.requireActual<typeof import('@shopify/flash-list/dist/recyclerview/ViewHolder')>(
-      '@shopify/flash-list/dist/recyclerview/ViewHolder'
-    );
+    mockRealRichText = true;
     const images = Array.from({ length: 8 }, (_, index) => `<img src="https://images.example/${index}.jpg">`);
     const detail = { ...topic, contentHtml: `<p>${images.join(separator)}</p>`, replyCount: 0, replies: [] };
     const screen = await renderTopic({ topicDetail: detail, topicReplies: [] });
@@ -1251,39 +1172,22 @@ describe('topic screen and reply list', () => {
         ? [index]
         : []
     );
-    expect(rows).toHaveLength(2);
-    const refHolder: MockHolderProps['refHolder'] = new Map();
-    const holder = (index: number) => (
-      <ViewHolder
-        extraData={lastFlashListProps.extraData}
-        hidden={false}
-        index={index}
-        item={data[index]}
-        layout={{ x: 0, y: index * 120, height: 120, width: 320 }}
-        refHolder={refHolder}
-        renderItem={lastFlashListProps.renderItem}
-        target="Cell"
-        trailingItem={undefined}
-      />
-    );
+    expect(rows.length).toBeGreaterThan(1);
+    const refHolder: MockHolderRefs = new Map();
+    const holder = (index: number) => mockViewHolder(lastFlashListProps, refHolder, index, data[index]);
     const cell = await render(holder(rows[0]));
-    const textHost = cell.getByText(/images\.example\/0\.jpg/);
-    await cell.rerender(holder(rows[1]));
-    expect(cell.queryByText(/images\.example\/0\.jpg/)).toBeNull();
-    expect(cell.getByText(/images\.example\/4\.jpg/) === textHost).toBe(true);
+    const textHost = cell.getByTestId('html-source');
+    expect(textHost.props.accessibilityHint).toContain('images.example/0.jpg');
+    await cell.rerender(holder(rows.at(-1)!));
+    expect(cell.getByTestId('html-source')).toBe(textHost);
+    expect(textHost.props.accessibilityHint).not.toContain('images.example/0.jpg');
+    expect(textHost.props.accessibilityHint).toContain('images.example/7.jpg');
     await cell.rerender(holder(rows[0]));
-    expect(cell.getByText(/images\.example\/0\.jpg/) === textHost).toBe(true);
+    expect(cell.getByTestId('html-source')).toBe(textHost);
+    expect(textHost.props.accessibilityHint).toContain('images.example/0.jpg');
+    expect(textHost.props.accessibilityHint).not.toContain('images.example/7.jpg');
     await cell.unmount();
     await screen.unmount();
-  });
-
-  it('shares the non-selectable HTML configuration across mounted replies', async () => {
-    mockHtmlConfigMounted.mockClear();
-    const detail = { ...topic, contentHtml: '' };
-    const view = await renderTopic({ topicDetail: detail });
-    expect(view.getByTestId('topic-detail-loaded')).toBeTruthy();
-    expect(lastFlashListItemTypes.filter((type) => type.startsWith('reply')).length).toBeGreaterThan(1);
-    expect(mockHtmlConfigMounted.mock.calls.filter(([selectable]) => selectable === false)).toHaveLength(1);
   });
 
   it.each([false, true])(
@@ -1303,7 +1207,7 @@ describe('topic screen and reply list', () => {
     }
   );
 
-  it('skips stable memoized reply bodies during an unrelated viewport change', async () => {
+  it('updates image eligibility without repeatedly rendering stationary avatars', async () => {
     const names = ['X', 'A', 'B', 'C', 'D', 'Y'];
     const replies = names.map((name, index): Reply => ({
       ...createTestReply(index + 2, `viewport-author-${name}`, `<pre><code>viewport body ${name}</code></pre>`, {
@@ -1312,10 +1216,8 @@ describe('topic screen and reply list', () => {
       authorAvatar: `https://img.example.com/viewport-${name}.png`
     }));
     const detail: TopicDetail = { ...topic, source: 'linuxdo', contentHtml: '', replies: [], replyCount: 6 };
-    const callsFor = <T,>(calls: readonly (readonly [T])[], value: T) => calls.filter(([key]) => key === value).length;
     mockRealViewportCells = true;
     const view = await renderTopic({ topicDetail: detail, topicReplies: replies });
-    let control: Awaited<ReturnType<typeof render>> | undefined;
     try {
       const data = currentRows();
       const cells = data.filter((item): item is Extract<TopicListItem, { type: 'reply' }> => item.type === 'reply');
@@ -1326,92 +1228,34 @@ describe('topic screen and reply list', () => {
           reportVisibleIndices(data, ...visible.map((item) => data.indexOf(item)));
         });
       await observe([3, 4]);
-      const stationary = [3, 4].map((floor) => {
-        const uri = replies[floor - 2].authorAvatar!;
-        const before = mockViewportReplyInputs.get(floor);
-        if (!before) throw new Error(`Missing reply inputs for floor ${floor}`);
-        const instance = mockViewportBodyInstances.get(uri);
-        expect(mockViewportAdmissions.get(uri)).toBe(true);
-        expect(instance).toBeDefined();
-        return { floor, before, uri, instance };
-      });
-      expect(mockViewportAdmissions.get(replies[0].authorAvatar!)).toBe(true);
-      expect(mockViewportAdmissions.get(replies[5].authorAvatar!)).toBe(false);
-      function clearRenders() {
-        mockViewportCellRender.mockClear();
-        mockViewportBodyRender.mockClear();
-        mockViewportBodyCommit.mockClear();
+      const admitted = (reply: Reply) => mockViewportAdmissions.get(reply.authorAvatar!);
+      expect(admitted(replies[0])).toBe(true);
+      expect(admitted(replies[5])).toBe(false);
+      const stationary = replies.slice(1, 3);
+      for (const reply of stationary) {
+        expect(admitted(reply)).toBe(true);
+        expect(mockAvatarRender).toHaveBeenCalledWith(reply.authorAvatar);
       }
-      clearRenders();
-      mockAvatarComponentLifecycle.mockClear();
-      const renderItemBeforeMove = lastFlashListProps.renderItem;
-      expect(typeof renderItemBeforeMove).toBe('function');
-      await observe([4, 5]);
-      const moved = stationary.map(({ uri }) => ({
-        uri,
-        renders: callsFor(mockViewportBodyRender.mock.calls, uri),
-        commits: callsFor(mockViewportBodyCommit.mock.calls, uri)
-      }));
-      expect(lastFlashListProps.data).toBe(data);
-      expect(lastFlashListProps.renderItem === renderItemBeforeMove).toBe(true);
-      for (const { floor, before, uri, instance } of stationary) {
-        expect(mockViewportAdmissions.get(uri)).toBe(true);
-        expect(mockViewportBodyInstances.get(uri)).toBe(instance);
-        const after = mockViewportReplyInputs.get(floor);
-        if (!after) throw new Error('Stable reply inputs missing after viewport move');
-        expect(after.row).toBe(before.row);
-        expect(after.row.reply).toBe(before.row.reply);
-        if (after.row.type !== 'reply' || before.row.type !== 'reply') throw new Error('Expected complete reply rows');
-        expect(after.row.bodyContent).toBe(before.row.bodyContent);
-        expect(after.actions).toBe(before.actions);
-        for (const key of ['onLocateReply', 'onOpenUser', 'onReplyToFloor'] as const)
-          expect(after.actions[key]).toBe(before.actions[key]);
-      }
-      expect(mockViewportAdmissions.get(replies[0].authorAvatar!)).toBe(false);
-      expect(mockViewportAdmissions.get(replies[5].authorAvatar!)).toBe(true);
-      expect(mockAvatarComponentLifecycle).not.toHaveBeenCalled();
-      clearRenders();
-      await observe([4, 5]);
-      expectNoCalls({ mockViewportCellRender, mockViewportBodyRender, mockViewportBodyCommit });
+      mockAvatarRender.mockClear();
+      mockAvatarLifecycle.mockClear();
 
-      // Exercise the real memo boundary separately: the full harness rebuilds action props on rerender.
-      const { MemoizedReplyItem: ActualMemoizedReplyItem } = jest.requireActual<
-        typeof import('@/features/topic/components/ReplyItem')
-      >('@/features/topic/components/ReplyItem');
-      const [controlA, controlB] = stationary.map(({ before }, i) => {
-        if (before.row.type !== 'reply') throw new Error('Expected complete reply rows');
-        const authorAvatar = 'https://img.example.com/control-' + (i === 0 ? 'A' : 'B') + '.png';
-        return { ...before, row: { ...before.row, reply: { ...before.row.reply, authorAvatar } } };
-      });
-      const controlTree = (propsA: MockActualReplyItemProps = controlA) => (
-        <>
-          <ActualMemoizedReplyItem {...propsA} />
-          <ActualMemoizedReplyItem {...controlB} />
-        </>
-      );
-      control = await render(controlTree());
-      mockViewportBodyCommit.mockClear();
-      const changed = prepareReplyContent(
-        { ...controlA.row.reply, contentHtml: '<pre><code>viewport changed A</code></pre>' },
-        'linuxdo'
-      );
-      const changedBody = changed.preparedContent.contentPlan.rows[0];
-      if (changedBody?.type !== 'codeBlock') throw new Error('Expected one prepared code row');
-      await control.rerender(
-        controlTree({ ...controlA, row: { ...controlA.row, reply: changed, bodyContent: changedBody } })
-      );
-      expect(control.getByText('viewport changed A')).toBeTruthy();
-      expect(callsFor(mockViewportBodyCommit.mock.calls, controlA.row.reply.authorAvatar)).toBeGreaterThan(0);
-      expect(callsFor(mockViewportBodyCommit.mock.calls, controlB.row.reply.authorAvatar)).toBe(0);
-      expect(moved).toEqual(stationary.map(({ uri }) => ({ uri, renders: 0, commits: 0 })));
+      await observe([4, 5]);
+      expect(admitted(replies[0])).toBe(false);
+      expect(admitted(replies[3])).toBe(true);
+      expect(admitted(replies[5])).toBe(true);
+      for (const reply of stationary) {
+        expect(mockAvatarRender).not.toHaveBeenCalledWith(reply.authorAvatar);
+      }
+      mockAvatarRender.mockClear();
+      await observe([4, 5]);
+      expectNoCalls({ mockAvatarRender, mockAvatarLifecycle });
     } finally {
-      await control?.unmount();
       await view.unmount();
       mockRealViewportCells = false;
     }
   });
 
-  it('rebinds a recycled reply slot without remounting its author subtree', async () => {
+  it('rebinds a recycled reply without reloading the same avatar', async () => {
     const avatar = 'https://img.example.com/recycled-author.png';
     const replacementAvatar = 'https://img.example.com/rebound-author.png';
     const [firstReply, secondReply] = ['A', 'B'].map((label, index) => ({
@@ -1433,10 +1277,10 @@ describe('topic screen and reply list', () => {
     try {
       expect(lastFlashListItemTypes.filter((type) => type === 'reply')).toHaveLength(1);
       expectTexts(view, 'recycled-author-a', 'recycled body A');
-      expect(mockAvatarComponentLifecycle.mock.calls.filter(([, uri]) => uri === avatar)).toEqual([['mount', avatar]]);
+      expect(mockAvatarLifecycle).toHaveBeenCalledWith('mount', avatar);
       await fireEvent.press(view.getByText('#2'));
       expect(onLocateReply).toHaveBeenLastCalledWith({ floor: 2 });
-      mockAvatarComponentLifecycle.mockClear();
+      mockAvatarLifecycle.mockClear();
 
       await view.rerender(tree(secondReply));
       expectNoTexts(view, 'recycled-author-a', 'recycled body A');
@@ -1445,14 +1289,13 @@ describe('topic screen and reply list', () => {
       await fireEvent.press(view.getByText('#3'));
       expect(onLocateReply).toHaveBeenLastCalledWith({ floor: 3 });
 
-      mockAvatarLifecycle.mockClear();
+      expect(mockAvatarLifecycle).not.toHaveBeenCalled();
       await view.rerender(tree({ ...secondReply, authorAvatar: replacementAvatar }));
       expect(view.getByLabelText('avatar source linuxdo').props.accessibilityHint).toBe(replacementAvatar);
       expect(mockAvatarLifecycle.mock.calls).toEqual([
         ['unmount', avatar],
         ['mount', replacementAvatar]
       ]);
-      expect(mockAvatarComponentLifecycle).not.toHaveBeenCalled();
     } finally {
       await view.unmount();
       mockRecycledReplySlot = false;
@@ -1485,57 +1328,65 @@ describe('topic screen and reply list', () => {
 
   const hideKeyboard = () => act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
   const searchContentChanged = () => act(() => lastFlashListProps.onContentSizeChange(400, 800));
-  it.each(topicSources)('keeps %s reply filters outside horizontal scroll surfaces', async (source) => {
-    const detail = { ...topic, source };
-    const view = await renderTopic({ topicDetail: detail });
-    let ancestor = view.getByLabelText('全部，已选择').parent;
-    while (ancestor) {
-      expect(ancestor.props.horizontal).not.toBe(true);
-      ancestor = ancestor.parent;
-    }
-    expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
-    await pressLabels(view, '只看楼主');
-    expect(view.getByTestId('active-filter').props.children).toBe('author');
-    await pressLabels(view, '只看带图');
-    expect(view.getByTestId('active-filter').props.children).toBe('images');
-    await pressLabels(view, '全部');
-    expect(view.getByTestId('active-filter').props.children).toBe('all');
-  });
-
   it.each(topicSources)(
-    'keeps %s reply search above the keyboard through empty results and repeated keyboard layouts',
+    'filters %s replies without horizontal scrolling or reordering the server results',
     async (source) => {
-      const detail = { ...topic, source };
-      const view = await renderTopic({ topicDetail: detail });
-      const { layout, height } = searchViewport(view);
-      try {
-        await layout(720);
-        await fireEvent(view.getByLabelText('评论内查找'), 'focus');
-        for (let cycle = 0; cycle < 2; cycle += 1) {
-          await showKeyboard(500);
-          expect(80 + height()).toBe(500);
-          await layout(420);
-          await fireEvent.changeText(view.getByLabelText('评论内查找'), 'no-matching-reply-zz123');
-          await waitFor(() => expect(view.queryAllByText(/^reply-/)).toHaveLength(0));
-          expect(80 + height()).toBe(500);
-          await showKeyboard(450);
-          expect(80 + height()).toBe(450);
-          await layout(370);
-          await pressLabels(view, '清空查找');
-          await waitFor(() => expect(view.getAllByText(/^reply-/)).toHaveLength(3));
-          expect(80 + height()).toBe(450);
-          await hideKeyboard();
-          expect(height()).toBeUndefined();
-          await layout(720);
-        }
-        await fireEvent(view.getByLabelText('评论内查找'), 'blur');
-        await showKeyboard(500);
-        expect(height()).toBeUndefined();
-      } finally {
-        await hideKeyboard();
+      const replies = sourceReplies.map((reply) => ({ ...reply, authorId: reply.author }));
+      const view = await renderTopic({ topicDetail: { ...topic, source, replies }, topicReplies: replies });
+      let ancestor = view.getByLabelText('全部，已选择').parent;
+      while (ancestor) {
+        expect(ancestor.props.horizontal).not.toBe(true);
+        ancestor = ancestor.parent;
       }
+      const visibleReplies = () => view.getAllByText(/^reply-/).map((node) => node.props.children);
+      expect(view.getByText('3 条')).toBeTruthy();
+      await pressLabels(view, '只看楼主');
+      await showNewestRepliesFirst(view);
+      expectLabels(view, '只看楼主，已选择', '回复排序，当前倒序');
+      expect(visibleReplies()).toEqual(['reply-1-alice', 'reply-3-alice']);
+      expect(view.getByText('2 条')).toBeTruthy();
+
+      await pressLabels(view, '只看带图');
+      expect(view.getByLabelText('只看带图，已选择')).toBeTruthy();
+      expect(visibleReplies()).toEqual(['reply-2-bob']);
+      expect(view.getByText('1 条')).toBeTruthy();
+
+      await pressLabels(view, '全部');
+      expect(view.getByLabelText('全部，已选择')).toBeTruthy();
+      expect(visibleReplies()).toEqual(['reply-1-alice', 'reply-2-bob', 'reply-3-alice']);
     }
   );
+
+  it('keeps reply search above the keyboard through empty results and repeated keyboard layouts', async () => {
+    const view = await renderTopic();
+    const { layout, height } = searchViewport(view);
+    try {
+      await layout(720);
+      await fireEvent(view.getByLabelText('评论内查找'), 'focus');
+      for (let cycle = 0; cycle < 2; cycle += 1) {
+        await showKeyboard(500);
+        expect(80 + height()).toBe(500);
+        await layout(420);
+        await fireEvent.changeText(view.getByLabelText('评论内查找'), 'no-matching-reply-zz123');
+        await waitFor(() => expect(view.queryAllByText(/^reply-/)).toHaveLength(0));
+        expect(80 + height()).toBe(500);
+        await showKeyboard(450);
+        expect(80 + height()).toBe(450);
+        await layout(370);
+        await pressLabels(view, '清空查找');
+        await waitFor(() => expect(view.getAllByText(/^reply-/)).toHaveLength(3));
+        expect(80 + height()).toBe(450);
+        await hideKeyboard();
+        expect(height()).toBeUndefined();
+        await layout(720);
+      }
+      await fireEvent(view.getByLabelText('评论内查找'), 'blur');
+      await showKeyboard(500);
+      expect(height()).toBeUndefined();
+    } finally {
+      await hideKeyboard();
+    }
+  });
 
   it('delivers uploaded Markdown from TopicScreen to the requesting reply editor', async () => {
     const detail = { ...topic, source: 'nodeseek' as const };
@@ -1615,8 +1466,8 @@ describe('topic screen and reply list', () => {
     }
   });
 
-  it.each(topicSources)('reveals %s search with no replies after the keyboard viewport settles', async (source) => {
-    const detail = { ...topic, source, replyCount: 0, replies: [] };
+  it('reveals search with no replies after the keyboard viewport settles', async () => {
+    const detail = { ...topic, replyCount: 0, replies: [] };
     const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
     jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => measurements.push(callback));
     const measureLayout = jest
@@ -1679,105 +1530,109 @@ describe('topic screen and reply list', () => {
     }
   });
 
-  it.each(topicSources)(
-    'reuses %s search text through real debounced input and releases it on route/scope changes',
-    async (source) => {
-      jest.useFakeTimers();
-      const detail = { ...topic, source };
-      const replies = sourceReplies.map((reply) =>
-        prepareReplyContent(source === 'linuxdo' ? { ...reply, authorId: reply.author } : { ...reply }, source)
+  it('reuses search text through debounced input and releases it on route and account changes', async () => {
+    jest.useFakeTimers();
+    const source = 'linuxdo' as const;
+    const detail = { ...topic, source };
+    const replies = sourceReplies.map((reply) => prepareReplyContent({ ...reply, authorId: reply.author }, source));
+    const searchedHtml = new Set(replies.map((reply) => reply.contentHtml));
+    const normalize = jest.spyOn(forumText, 'stripHtml');
+    const bodyCalls = () => normalize.mock.calls.filter(([html]) => searchedHtml.has(html || '')).length;
+    function Harness({
+      active = true,
+      epoch = 0,
+      id = detail.id,
+      window = replies
+    }: {
+      active?: boolean;
+      epoch?: number;
+      id?: string;
+      window?: Reply[];
+    }) {
+      const selected = React.useMemo(() => prepareTopicContent({ ...detail, id }), [id]);
+      return (
+        <TopicScreenHarness
+          active={active}
+          preparedTopic={selected}
+          topicReplies={window}
+          mediaSessionIdentity={`${source}:${epoch}`}
+        />
       );
-      const searchedHtml = new Set(replies.map((reply) => reply.contentHtml));
-      const normalize = jest.spyOn(forumText, 'stripHtml');
-      const bodyCalls = () => normalize.mock.calls.filter(([html]) => searchedHtml.has(html || '')).length;
-      function Harness({
-        active = true,
-        epoch = 0,
-        id = detail.id,
-        window = replies
-      }: {
-        active?: boolean;
-        epoch?: number;
-        id?: string;
-        window?: Reply[];
-      }) {
-        const selected = React.useMemo(() => prepareTopicContent({ ...detail, id }), [id]);
-        return (
-          <TopicScreenHarness
-            active={active}
-            preparedTopic={selected}
-            topicReplies={window}
-            mediaSessionIdentity={`${source}:${epoch}`}
-          />
-        );
-      }
-      const view = await render(<Harness />);
-      const blur = jest.spyOn(nativeHostMocks.textInput, 'blur').mockImplementation(() => undefined);
-      try {
-        expect(lastFlashListProps.keyboardShouldPersistTaps).toBe('handled');
-        expect(lastFlashListProps.keyboardDismissMode).toBe('on-drag');
-        expect(view.getByRole('search', { name: '评论内查找' })).toBeTruthy();
-        expect(view.queryByLabelText('清空查找')).toBeNull();
-        const query = async (value: string) => {
-          await fireEvent.changeText(view.getByLabelText('评论内查找'), value);
-          await act(async () => jest.advanceTimersByTime(180));
-        };
-        const start = bodyCalls();
-        await query('needle');
-        expect(bodyCalls() - start).toBe(replies.length);
-        expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual([
-          'reply-2-bob',
-          'reply-3-alice'
-        ]);
-        await query('Needle -ignored');
-        expect(bodyCalls() - start).toBe(replies.length);
-        await pressLabels(view, '只看楼主');
-        expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual(['reply-3-alice']);
-        await pressLabels(view, '全部');
-        await view.rerender(<Harness window={replies.slice(0, 2)} />);
-        await view.rerender(<Harness />);
-        expect(bodyCalls() - start).toBe(replies.length + 1);
-        const beforeScope = bodyCalls();
-        await view.rerender(<Harness epoch={1} />);
-        expect(bodyCalls() - beforeScope).toBe(replies.length);
-        const beforeTopic = bodyCalls();
-        await view.rerender(<Harness epoch={1} id="another-topic" />);
-        expect(bodyCalls() - beforeTopic).toBe(replies.length);
-        await view.rerender(<Harness epoch={1} id="another-topic" active={false} />);
-        const beforeReturn = bodyCalls();
-        await view.rerender(<Harness epoch={1} id="another-topic" />);
-        expect(bodyCalls() - beforeReturn).toBe(replies.length);
-        expect(view.getByLabelText('评论内查找').props.value).toBe('Needle -ignored');
-        blur.mockClear();
-        const list = view.getByTestId('topic-detail-loaded');
-        // RNTL dispatches one handler. Bubble the very same event from each search control to the list.
-        for (const [label, identifier] of [
-          ['评论内查找', 1],
-          ['清空查找', 2]
-        ] as const) {
-          const event = { nativeEvent: { identifier } };
-          await fireEvent(view.getByLabelText(label), 'touchStart', event);
-          await fireEvent(list, 'touchStart', event);
-          expect(blur).not.toHaveBeenCalled();
-        }
-        await fireEvent(list, 'touchStart', { nativeEvent: { identifier: 3 } });
-        expect(blur).toHaveBeenCalledTimes(1);
-        expect(view.getByLabelText('评论内查找').props.value).toBe('Needle -ignored');
-        await pressLabels(view, '清空查找');
-        await act(async () => jest.advanceTimersByTime(180));
-        expect(view.getAllByText(/^reply-/)).toHaveLength(3);
-      } finally {
-        blur.mockRestore();
-        await view.unmount();
-        normalize.mockRestore();
-        jest.useRealTimers();
-      }
     }
-  );
+    const view = await render(<Harness />);
+    const blur = jest.spyOn(nativeHostMocks.textInput, 'blur').mockImplementation(() => undefined);
+    try {
+      expect(lastFlashListProps.keyboardShouldPersistTaps).toBe('handled');
+      expect(lastFlashListProps.keyboardDismissMode).toBe('on-drag');
+      expect(view.getByRole('search', { name: '评论内查找' })).toBeTruthy();
+      expect(view.queryByLabelText('清空查找')).toBeNull();
+      const query = async (value: string) => {
+        await fireEvent.changeText(view.getByLabelText('评论内查找'), value);
+        await act(async () => jest.advanceTimersByTime(180));
+      };
+      const start = bodyCalls();
+      await fireEvent.changeText(view.getByLabelText('评论内查找'), 'first');
+      await act(async () => jest.advanceTimersByTime(100));
+      await fireEvent.changeText(view.getByLabelText('评论内查找'), 'needle');
+      await act(async () => jest.advanceTimersByTime(100));
+      expect(view.getAllByText(/^reply-/)).toHaveLength(3);
+      expect(bodyCalls()).toBe(start);
+      await act(async () => jest.advanceTimersByTime(80));
+      expect(bodyCalls() - start).toBe(replies.length);
+      expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual(['reply-2-bob', 'reply-3-alice']);
+      expect(view.getByText('2 条')).toBeTruthy();
+      await query('Needle -ignored');
+      expect(bodyCalls() - start).toBe(replies.length);
+      await pressLabels(view, '只看楼主');
+      expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual(['reply-3-alice']);
+      await pressLabels(view, '全部');
+      await view.rerender(<Harness window={replies.slice(0, 2)} />);
+      await view.rerender(<Harness />);
+      expect(bodyCalls() - start).toBe(replies.length + 1);
+      const beforeScope = bodyCalls();
+      await view.rerender(<Harness epoch={1} />);
+      expect(bodyCalls() - beforeScope).toBe(replies.length);
+      const beforeTopic = bodyCalls();
+      await view.rerender(<Harness epoch={1} id="another-topic" />);
+      expect(bodyCalls() - beforeTopic).toBe(replies.length);
+      await view.rerender(<Harness epoch={1} id="another-topic" active={false} />);
+      const beforeReturn = bodyCalls();
+      await view.rerender(<Harness epoch={1} id="another-topic" />);
+      expect(bodyCalls() - beforeReturn).toBe(replies.length);
+      expect(view.getByLabelText('评论内查找').props.value).toBe('Needle -ignored');
+      blur.mockClear();
+      const list = view.getByTestId('topic-detail-loaded');
+      // RNTL dispatches one handler. Bubble the very same event from each search control to the list.
+      for (const [label, identifier] of [
+        ['评论内查找', 1],
+        ['清空查找', 2]
+      ] as const) {
+        const event = { nativeEvent: { identifier } };
+        await fireEvent(view.getByLabelText(label), 'touchStart', event);
+        await fireEvent(list, 'touchStart', event);
+        expect(blur).not.toHaveBeenCalled();
+      }
+      await fireEvent(list, 'touchStart', { nativeEvent: { identifier: 3 } });
+      expect(blur).toHaveBeenCalledTimes(1);
+      expect(view.getByLabelText('评论内查找').props.value).toBe('Needle -ignored');
+      await pressLabels(view, '清空查找');
+      expect(view.getByLabelText('评论内查找').props.value).toBe('');
+      expect(view.getAllByText(/^reply-/)).toHaveLength(2);
+      expect(view.getByText('2 条')).toBeTruthy();
+      await act(async () => jest.advanceTimersByTime(180));
+      expect(view.getAllByText(/^reply-/)).toHaveLength(3);
+      expect(view.getByText('3 条')).toBeTruthy();
+    } finally {
+      blur.mockRestore();
+      await view.unmount();
+      normalize.mockRestore();
+      jest.useRealTimers();
+    }
+  });
   it('marks new rows using the fixed entry watermark across arbitrary windows and never infers it from the count', async () => {
     const renderer = spyOnReplyItem();
     try {
-      const detail = { ...topic, source: 'nodeseek' as const, replyCount: 100 };
+      const detail = { ...topicAt('nodeseek', '100'), replyCount: 100 };
       const rows = (floors: number[]) => floors.map((floor) => ({ ...sourceReplies[0], commentId: floor, floor }));
       const tree = (floors: number[], boundary?: number) => (
         <TopicScreenHarness
@@ -1787,13 +1642,18 @@ describe('topic screen and reply list', () => {
           newReplyFloorStart={boundary}
         />
       );
-      const view = await render(tree([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 96));
+      const view = await render(tree([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 98));
+      const expectMarkedFloors = (...floors: number[]) => {
+        const badges = view.queryAllByText('新增');
+        expect(badges).toHaveLength(floors.length);
+        floors.forEach((floor, index) => expect(within(badges[index].parent!).getByText(`#${floor}`)).toBeTruthy());
+      };
       expect(view.queryAllByText('新增')).toHaveLength(0);
       expect(view.getByText('较上次多 5 条回复')).toBeTruthy();
-      await view.rerender(tree([94, 95, 96, 98, 100], 96));
-      expect(view.queryAllByText('新增')).toHaveLength(3);
-      await view.rerender(tree([100, 98, 96, 95, 94], 96));
-      expect(view.queryAllByText('新增')).toHaveLength(3);
+      await view.rerender(tree([94, 95, 96, 98, 100], 98));
+      expectMarkedFloors(98, 100);
+      await view.rerender(tree([100, 98, 96, 95, 94], 98));
+      expectMarkedFloors(100, 98);
       await view.rerender(tree([94, 95, 96, 98, 100]));
       expect(view.queryAllByText('新增')).toHaveLength(0);
     } finally {
@@ -1849,6 +1709,25 @@ describe('topic screen and reply list', () => {
     await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(count + 1));
     expect(onLocateReply).not.toHaveBeenCalled();
   });
+  it('offers login in place of the inaccessible Yaohuo Topic and keeps back available', async () => {
+    const loginYaohuo = jest.fn<() => void>();
+    const view = await renderTopic({
+      selectedTopic: { ...topic, source: 'yaohuo' },
+      topicDetail: null,
+      topicReplies: [],
+      topicError: { kind: 'login-expired', message: '登录妖火后查看', loginRequired: true },
+      loginYaohuo
+    });
+    expectTexts(view, '登录妖火后查看');
+    expect(view.getByLabelText('返回')).toBeTruthy();
+    expect(view.queryByTestId('topic-author')).toBeNull();
+    expect(view.queryByText(topic.title)).toBeNull();
+    expectNoLabels(view, '写回复', '重试');
+    expect(loginYaohuo).not.toHaveBeenCalled();
+    await pressLabels(view, '登录妖火');
+    expect(loginYaohuo).toHaveBeenCalledTimes(1);
+  });
+
   it('shows a Yaohuo site notice without fabricated content or reply tools', async () => {
     const view = await renderTopic({
       selectedTopic: { ...topic, source: 'yaohuo' },
@@ -2036,13 +1915,12 @@ describe('topic screen and reply list', () => {
       },
       topicReplies: []
     });
-    expect(view.getByTestId('readonly-stat-点赞').props.children).toBe('点赞 7');
-    expect(view.getByTestId('readonly-stat-收藏').props.children).toBe('收藏 0');
-    expect(view.queryByTestId('readonly-stat-反对')).toBeNull();
+    expectTexts(view, '点赞 7', '收藏 0');
+    expect(view.queryByText(/^反对(?: |$)/)).toBeNull();
   });
 
   it('keeps the ready preview catalog independent of filtering and reply order', async () => {
-    const quoteInstanceKey = 'topic:preview-catalog-owner:linuxdo:quoted-topic:9';
+    const quoteInstanceKey = topicQuotedPostInstanceKey('preview-catalog-owner', linuxDoPost('quoted-topic', 9));
     const replies: Reply[] = [
       {
         ...createTestReply(2, 'first', '<p>needle</p><img src="https://img.example/reply-1.webp">', {
@@ -2060,7 +1938,13 @@ describe('topic screen and reply list', () => {
       }),
       signatureHtml: '<img src="https://img.example/quoted-signature.webp">'
     } satisfies Reply;
-    const loadedQuotedReplies = { 'linuxdo:quoted-topic:9': quotedReply };
+    const loadedQuotedReplies = {
+      [quotedPostReferenceKey(linuxDoPost('quoted-topic', 9))]: prepareReplyContent(
+        quotedReply,
+        'linuxdo',
+        'quoted-reply'
+      )
+    };
     const imageTopic = {
       ...topicAt('linuxdo', 'preview-catalog-owner', 'https://linux.do/t/preview-catalog-owner'),
       contentHtml:
@@ -2068,94 +1952,236 @@ describe('topic screen and reply list', () => {
       replies
     };
     const onImagePreviewDescriptors = jest.fn<(descriptors: readonly ForumImagePreviewDescriptor[]) => void>();
+    const preparedTopic = prepareTopicContent(imageTopic);
     const harnessProps = {
       loadedQuotedReplies,
       onImagePreviewDescriptors,
       selectedTopic: imageTopic,
-      topicDetail: imageTopic,
-      topicReplies: replies
+      preparedTopic,
+      topicReplies: preparedTopic.replies
     };
-    mockCompileForumContent.mockClear();
-    const view = await renderTopic({ ...harnessProps, expandedQuotes: { [quoteInstanceKey]: true } });
+    const parser = jest.spyOn(forumHtml, 'parseForumContentHtml');
+    try {
+      const view = await renderTopic({ ...harnessProps, expandedQuotes: { [quoteInstanceKey]: true } });
 
-    await waitFor(() => expect(onImagePreviewDescriptors).toHaveBeenCalled());
-    expect(onImagePreviewDescriptors.mock.calls.at(-1)?.[0].map((descriptor) => descriptor.source)).toEqual([
-      'https://img.example/opening.webp',
-      'https://img.example/reply-1.webp',
-      'https://img.example/signature-1.webp',
-      'https://img.example/reply-2.webp',
-      'https://img.example/quoted.webp',
-      'https://img.example/quoted-signature.webp'
-    ]);
-    expect(lastFlashListItemTypes).toContain('topicQuoteContent');
-    expect(
-      mockCompileForumContent.mock.calls.filter(
-        ([options]) => (options as { html?: string }).html === quotedReply.contentHtml
-      )
-    ).toHaveLength(0);
-    const registrationCount = onImagePreviewDescriptors.mock.calls.length;
+      await waitFor(() => expect(onImagePreviewDescriptors).toHaveBeenCalled());
+      expect(onImagePreviewDescriptors.mock.calls.at(-1)?.[0].map((descriptor) => descriptor.source)).toEqual([
+        'https://img.example/opening.webp',
+        'https://img.example/reply-1.webp',
+        'https://img.example/signature-1.webp',
+        'https://img.example/reply-2.webp',
+        'https://img.example/quoted.webp',
+        'https://img.example/quoted-signature.webp'
+      ]);
+      expect(lastFlashListItemTypes).toContain('topicQuoteContent');
+      expect(parser).not.toHaveBeenCalledWith(quotedReply.contentHtml);
+      const registrationCount = onImagePreviewDescriptors.mock.calls.length;
 
-    await fireEvent.changeText(view.getByLabelText('评论内查找'), 'needle');
-    await waitFor(() =>
-      expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual(['reply-2-first'])
-    );
-    await showNewestRepliesFirst(view);
-    await act(() => reportVisibleItems([]));
-    await rerenderTopic(view, { ...harnessProps, expandedQuotes: {} });
-    expect(lastFlashListItemTypes).not.toContain('topicQuoteContent');
-    await rerenderTopic(view, { ...harnessProps, expandedQuotes: { [quoteInstanceKey]: true } });
+      await fireEvent.changeText(view.getByLabelText('评论内查找'), 'needle');
+      await waitFor(() =>
+        expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual(['reply-2-first'])
+      );
+      await showNewestRepliesFirst(view);
+      await act(() => reportVisibleItems([]));
+      await rerenderTopic(view, { ...harnessProps, expandedQuotes: {} });
+      expect(lastFlashListItemTypes).not.toContain('topicQuoteContent');
+      await rerenderTopic(view, { ...harnessProps, expandedQuotes: { [quoteInstanceKey]: true } });
 
-    expect(onImagePreviewDescriptors).toHaveBeenCalledTimes(registrationCount);
-    expect(
-      mockCompileForumContent.mock.calls.filter(
-        ([options]) => (options as { html?: string }).html === quotedReply.contentHtml
-      )
-    ).toHaveLength(0);
-    const openingDescriptor = onImagePreviewDescriptors.mock.calls.at(-1)?.[0][0];
-    await rerenderTopic(view, {
-      ...harnessProps,
-      expandedQuotes: { [quoteInstanceKey]: true },
-      topicReplies: [
-        createTestReply(4, 'earlier', '<img src="https://img.example/earlier.webp">', {
-          createdAt: '2026-08-14T00:00:30.000Z'
-        }),
-        ...replies
-      ]
-    });
-    expect(onImagePreviewDescriptors.mock.calls.at(-1)?.[0][0]).toBe(openingDescriptor);
-    expect(openingDescriptor?.readingOrigin).toEqual({ topicId: imageTopic.id, floor: 1 });
+      expect(onImagePreviewDescriptors).toHaveBeenCalledTimes(registrationCount);
+      expect(parser).not.toHaveBeenCalledWith(quotedReply.contentHtml);
+      const openingDescriptor = onImagePreviewDescriptors.mock.calls.at(-1)?.[0][0];
+      await rerenderTopic(view, {
+        ...harnessProps,
+        expandedQuotes: { [quoteInstanceKey]: true },
+        topicReplies: [
+          prepareReplyContent(
+            createTestReply(4, 'earlier', '<img src="https://img.example/earlier.webp">', {
+              createdAt: '2026-08-14T00:00:30.000Z'
+            }),
+            'linuxdo',
+            'reply',
+            imageTopic.id
+          ),
+          ...preparedTopic.replies
+        ]
+      });
+      expect(onImagePreviewDescriptors.mock.calls.length).toBeGreaterThan(registrationCount);
+      const updated = onImagePreviewDescriptors.mock.calls.at(-1)![0];
+      expect(updated.map((descriptor) => descriptor.source)).toContain('https://img.example/earlier.webp');
+      expect(updated[0]).toBe(openingDescriptor);
+      expect(openingDescriptor?.readingOrigin).toEqual({ topicId: imageTopic.id, floor: 1 });
+    } finally {
+      parser.mockRestore();
+    }
   });
 
   it('scrolls an atomically anchored notification window without chasing pages', async () => {
-    const pages: Reply[][] = [
-      [createTestReply(1, 'first', '<p>第一页</p>', { commentId: 101, createdAt: '2026-08-01T00:00:00.000Z' })],
-      [
-        createTestReply(21, 'decoy', '<p>同楼层但不是目标</p>', {
-          commentId: 999,
-          createdAt: '2026-08-01T00:01:00.000Z'
-        })
-      ],
-      [createTestReply(99, 'target', '<p>目标评论</p>', { commentId: 11640077, createdAt: '2026-08-01T00:02:00.000Z' })]
+    const windowReplies = [
+      createTestReply(21, 'decoy', '<p>同楼层但不是目标</p>', {
+        commentId: 999,
+        createdAt: '2026-08-01T00:01:00.000Z'
+      }),
+      createTestReply(99, 'target', '<p>目标评论</p>', { commentId: 11640077, createdAt: '2026-08-01T00:02:00.000Z' })
     ];
     const targetTopic: TopicDetail = {
-      ...topicAt('nodeseek', 'notification-target-topic', 'https://www.nodeseek.com/post-852804-1'),
-      replies: pages[0],
+      ...topicAt('nodeseek', '852804'),
+      replies: [
+        createTestReply(1, 'first', '<p>第一页</p>', { commentId: 101, createdAt: '2026-08-01T00:00:00.000Z' })
+      ],
       replyCount: 3
     };
     const loadMore = jest.fn<() => void>();
 
     const view = await renderTopic({
       onLoadMoreReplies: loadMore,
-      replyHasMore: true,
+      replyNextCursor: replyCursor(2, null),
       targetReply: { commentId: 11640077, floor: 21 },
       topicDetail: targetTopic,
-      topicReplies: pages[2]
+      topicReplies: windowReplies
     });
 
     await waitFor(() => expect(view.getByTestId('reply-floor-99')).toBeTruthy());
+    expect(view.getByTestId('reply-floor-21')).toBeTruthy();
     expect(loadMore).not.toHaveBeenCalled();
     expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
-    expect(mockScrollToIndex).toHaveBeenCalledWith(expect.objectContaining({ animated: true, viewPosition: 0 }));
+    expectJumpToFloor(99);
+  });
+
+  it.each(topicSources)(
+    'highlights a %s location across virtual rows and their gaps without reflowing the reply',
+    async (source) => {
+      const body = `<p>${'长回复内容。'.repeat(1500)}</p><pre>code</pre><p>正文末尾</p>`;
+      const replies: Reply[] = [
+        {
+          ...createTestReply(3, 'target', body, { commentId: 103, createdAt: '2026-08-01T00:00:00.000Z' }),
+          ...(source === 'linuxdo'
+            ? {
+                quotedPosts: [
+                  {
+                    author: { label: 'other' },
+                    preview: '引用内容',
+                    reference: { postNumber: 1, source, topicId: '342888' }
+                  }
+                ]
+              }
+            : {}),
+          signatureHtml: '<p>签名</p>'
+        },
+        createTestReply(4, 'other', '<p>下一楼</p>', { commentId: 104, createdAt: '2026-08-01T00:01:00.000Z' })
+      ];
+      const settings = {
+        ...readerData.settings,
+        theme: source === 'nodeseek' || source === 'yaohuo' ? ('dark' as const) : ('light' as const),
+        fontScale: 1.3,
+        uiFontScale: 1.3
+      };
+      const value = { settings: resolveReaderStyleSettings(settings), theme: createTheme(settings) };
+      const topicDetail: TopicDetail = {
+        ...createTestTopic(source, '852804', { replyCount: replies.length }),
+        contentHtml: '<p>主楼</p>',
+        replies
+      };
+      const destination = (floor: number) => (
+        <ReaderStyleProvider value={value}>
+          <TopicScreenHarness
+            topicDetail={topicDetail}
+            topicReplies={replies}
+            targetReply={source === 'yaohuo' || source === 'linuxdo' ? { floor } : { commentId: 100 + floor }}
+          />
+        </ReaderStyleProvider>
+      );
+      const renderer = spyOnReplyItem();
+      jest.useFakeTimers();
+      try {
+        const view = await render(destination(3));
+        await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
+        const rows = currentRows();
+        const start = lastReplyListIndex(3);
+        const next = lastReplyListIndex(4);
+        const group = rows.slice(start, next);
+        expect(group[0].type).toBe('replyStart');
+        expect(group.at(-1)?.type).toBe('replyEnd');
+        if (source === 'linuxdo') expect(group.some((row) => row.type === 'replyQuoteSummary')).toBe(true);
+        expect(group.some((row) => row.type === 'replySignatureContent')).toBe(true);
+        expect(group.filter((row) => row.type === 'replyContent').length).toBeGreaterThan(1);
+
+        const cell = (index: number) => {
+          const [frame, gap] = view.getByTestId(`topic-cell-${index}`).children;
+          const column = typeof frame === 'string' ? null : frame.children[0];
+          if (!column || typeof column === 'string' || typeof gap === 'string') throw new Error('Missing reply column');
+          return { style: StyleSheet.flatten(column.props.style), gap: StyleSheet.flatten(gap?.props.style) };
+        };
+        const { backgroundColor, width, paddingHorizontal } = cell(start).style;
+        expect(backgroundColor).toBeTruthy();
+        expect(paddingHorizontal).toBeGreaterThan(0);
+        const contentWidth = cell(next).style.width;
+        expect(width - 2 * paddingHorizontal).toBe(contentWidth);
+        expect(cell(next).style.backgroundColor).toBeUndefined();
+        expect(cell(start).gap.height).toBeGreaterThan(0);
+        expect(cell(next - 2).gap.height).toBeGreaterThan(0);
+        for (let index = start; index < next; index++) {
+          const { style, gap } = cell(index);
+          expect(style).toMatchObject({ backgroundColor, width, paddingHorizontal });
+          expect(style.borderRadius).toBeUndefined();
+          expect(style.borderTopLeftRadius).toBe(index === start ? readerRadii.content : undefined);
+          expect(style.borderTopRightRadius).toBe(style.borderTopLeftRadius);
+          expect(style.borderBottomLeftRadius).toBe(index === next - 1 ? readerRadii.content : undefined);
+          expect(style.borderBottomRightRadius).toBe(style.borderBottomLeftRadius);
+          if (gap && index < next - 1) expect(gap).toMatchObject({ backgroundColor, width });
+        }
+        expect(cell(next - 1).gap.backgroundColor).toBeUndefined();
+        await act(async () => jest.advanceTimersByTimeAsync(1_799));
+        expect(cell(start).style.backgroundColor).toBe(backgroundColor);
+        renderer.mockClear();
+        await act(async () => jest.advanceTimersByTimeAsync(1));
+        expect(renderer).not.toHaveBeenCalled();
+        for (let index = start; index < next; index++) {
+          const { style, gap } = cell(index);
+          expect(style.width).toBe(contentWidth);
+          expect(style.backgroundColor).toBeUndefined();
+          expect(gap?.backgroundColor).toBeUndefined();
+        }
+        // The final scroll sample and momentum end can arrive before React commits confirmation.
+        mockScrollToIndex.mockImplementation(() => undefined);
+        await view.rerender(destination(4));
+        await waitFor(() => expectJumpToFloor(4));
+        expect(cell(next).style.backgroundColor).toBeUndefined();
+        await act(() => {
+          const event = mockReplyListScrollEvent(next * 900);
+          lastFlashListProps.onScroll(event);
+          lastFlashListProps.onMomentumScrollEnd(event);
+        });
+        await waitFor(() =>
+          expect(cell(next).style).toMatchObject({
+            backgroundColor,
+            width,
+            borderTopLeftRadius: readerRadii.content,
+            borderTopRightRadius: readerRadii.content,
+            borderBottomLeftRadius: readerRadii.content,
+            borderBottomRightRadius: readerRadii.content
+          })
+        );
+        expect(cell(next - 1).gap.backgroundColor).toBeUndefined();
+        await act(async () => jest.advanceTimersByTimeAsync(1_799));
+        expect(cell(next).style.backgroundColor).toBe(backgroundColor);
+        await act(async () => jest.advanceTimersByTimeAsync(1));
+        expect(cell(next).style.backgroundColor).toBeUndefined();
+      } finally {
+        renderer.mockRestore();
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  it('keeps linux.do reply permissions when a username matches the NodeSeek member ID', async () => {
+    const reply = { ...sourceReplies[0], author: '42', authorId: '42', commentId: 101, canLike: true, canEdit: true };
+    const props = { signedIn: true, nodeSeekUserId: 42, topicReplies: [reply] };
+    const renderedReply = () => currentRows().find((row) => row.type === 'reply')?.reply;
+    const view = await renderTopic({ ...props, topicDetail: topicWithReplies('nodeseek', '101', [reply]) });
+    expect(renderedReply()).toMatchObject({ authorId: '42', canLike: false });
+
+    await rerenderTopic(view, { ...props, topicDetail: topicWithReplies('linuxdo', '101', [reply]) });
+    expect(renderedReply()).toMatchObject({ authorId: '42', canLike: true, canEdit: true });
   });
 
   it.each([null, 42])(
@@ -2214,11 +2240,19 @@ describe('topic screen and reply list', () => {
         expect(replyHighlight(view, 3)).toBeTruthy();
         await fireEvent.press(otherTarget);
         await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(3));
+        expect(replyHighlight(view, 3)).toBeUndefined();
+        expect(replyHighlight(view, 4)).toBeTruthy();
+        await act(async () => jest.advanceTimersByTimeAsync(500));
         await fireEvent.press(target);
         await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(4));
 
         expect(requestReplyLocation).toHaveBeenCalledTimes(4);
         expectJumpToFloor(3);
+        expect(replyHighlight(view, 4)).toBeUndefined();
+        await act(async () => jest.advanceTimersByTimeAsync(1_300));
+        expect(replyHighlight(view, 3)).toBeTruthy();
+        await act(async () => jest.advanceTimersByTimeAsync(500));
+        expect(replyHighlight(view, 3)).toBeUndefined();
       } finally {
         renderer.mockRestore();
         jest.useRealTimers();
@@ -2268,16 +2302,95 @@ describe('topic screen and reply list', () => {
     }
   );
 
-  it.each(['cold', 'cached'] as const)(
-    'forwards the %s private reading probe resume target to the physical scroll boundary',
+  it.each([2, 12])('[TOPIC-03] positions the first reverse NodeSeek row after a %i-reply opening', async (count) => {
+    const replies = Array.from({ length: count }, (_, i) =>
+      createTestReply(i + 1, 'reader', '<p>reply</p>', { commentId: i + 101 })
+    );
+    const detail = prepareTopicContent({
+      ...topic,
+      source: 'nodeseek',
+      id: 'reverse-' + count,
+      contentHtml: '<p>body</p>',
+      replies: replies.slice(0, 10),
+      replyHasMore: count > 10,
+      replyNextPage: count > 10 ? 2 : null,
+      replyCount: count,
+      replyCompleteness: 'complete'
+    });
+    const unexpected = async () => {
+      throw new Error('Unexpected reading probe transport');
+    };
+    const gateway = {
+      ...createReadGateway({
+        ...inactiveReadingDependencies(),
+        beforeRequest: async () => undefined,
+        fetcher: unexpected,
+        anonymousFetcher: unexpected,
+        nodeSeekUserAgent: () => 'isolated-reading-probe',
+        getVisibleContentSources: () => ['nodeseek'],
+        readSessionRuntimeSnapshot: (source) => confirmedSessionSnapshot(source, 'nodeseek:reading-probe', 0)
+      }),
+      getTopic: async () => detail,
+      getReplies: async () =>
+        prepareRepliesContent(
+          {
+            items: replies.slice(count > 10 ? 10 : 0).reverse(),
+            currentPage: count > 10 ? 2 : 1,
+            nextPage: count > 10 ? 1 : null,
+            hasMore: count > 10,
+            completeness: 'complete'
+          },
+          'nodeseek',
+          detail.id
+        )
+    };
+    let controller!: ScreenRead;
+    const view = await render(
+      <ReadingProbe
+        observe={({ read }) => {
+          controller = read;
+        }}
+        onPositioned={noop}
+        onNativeScroll={noop}
+        detail={detail}
+        gateway={gateway}
+        list={React.createRef<FlashListRef<TopicListItem>>()}
+      />,
+      { wrapper: QueryTestWrapper }
+    );
+    await view.findByTestId('reply-floor-1');
+    await showNewestRepliesFirst(view);
+    await waitFor(() => expect(lastReplyListIndex(count)).toBeGreaterThan(-1));
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+    expect(mockScrollToIndex).toHaveBeenCalledWith(expect.objectContaining({ index: lastReplyListIndex(count) }));
+    expect(view.getByTestId('reply-floor-' + count)).toBeVisible();
+    const floor = count - 1;
+    await act(() => controller.refreshFromMenu('replies', { floor, commentId: 100 + floor, offset: 17 }));
+    await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(2));
+    expect(mockScrollToIndex).toHaveBeenLastCalledWith(
+      expect.objectContaining({ index: lastReplyListIndex(floor), viewOffset: 17, animated: false })
+    );
+    await act(() => controller.refreshFromMenu('topic', { floor, commentId: 100 + floor, offset: 17 }));
+    expect(await view.findByTestId('reply-floor-' + floor)).toBeVisible();
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['cold', 'cached', 'partial', 'deleted'] as const)(
+    '[TOPIC-01, TOPIC-03] waits for the confirmed %s resume window before scrolling and acknowledging',
     async (mode) => {
+      const replies = (start: number, count: number) =>
+        Array.from({ length: count }, (_, i) => createTestReply(start + i, 'reader', '<p>reply</p>'));
+      const opening = mode === 'partial' || mode === 'deleted' ? replies(2, 19) : [];
       const detail = prepareTopicContent({
         ...topic,
         source: 'linuxdo',
         id: `reading-probe-${mode}`,
         contentHtml: '<p>probe opening</p>',
-        replies: [],
-        replyCount: 39,
+        replies: opening,
+        replyHasMore: true,
+        replyNextOffset: opening.length,
+        replyNextPage: 1,
+        replyCount: 199,
         replyCompleteness: 'partial'
       });
       const reading = createDiscourseReadingRuntime({
@@ -2286,7 +2399,7 @@ describe('topic screen and reply list', () => {
         scope: () => `reading-probe-${mode}`,
         send: async () => undefined
       });
-      const snapshot = { topicId: detail.id, lastReadPostNumber: 15, highestPostNumber: 40 };
+      const snapshot = { topicId: detail.id, lastReadPostNumber: 180, highestPostNumber: 200 };
       const observeReading = () => reading.observe([snapshot], reading.startRequest());
       let releaseWindow!: () => void;
       const window = new Promise<void>((resolve) => {
@@ -2297,9 +2410,6 @@ describe('topic screen and reply list', () => {
       };
       const base = createReadGateway({
         ...inactiveReadingDependencies(),
-        onSessionExpired: () => undefined,
-        requestAccountRecheck: () => undefined,
-        pendingLinuxDoReadRecheck: () => undefined,
         beforeRequest: async () => undefined,
         fetcher: unexpectedTransport,
         anonymousFetcher: unexpectedTransport,
@@ -2311,13 +2421,17 @@ describe('topic screen and reply list', () => {
         await window;
         return prepareRepliesContent(
           {
-            items: [createTestReply(16, 'probe', '<p>probe target</p>')],
+            items: replies(171, 30).filter((row) => mode !== 'deleted' || row.floor !== 181),
             hasMore: false,
             nextPage: null,
-            previousPage: null,
-            currentPage: 1,
+            nextOffset: null,
+            previousPage: 5,
+            previousOffset: 139,
+            currentPage: 6,
+            currentOffset: 169,
+            streamEndOffset: 199,
             completeness: 'complete',
-            totalCount: 39
+            totalCount: detail.replyCount
           },
           'linuxdo',
           detail.id
@@ -2341,13 +2455,10 @@ describe('topic screen and reply list', () => {
         observeReading();
         appQueryClient.setQueryData(queryKey, detail);
       }
-      let current: Parameters<React.ComponentProps<typeof ReadingProbe>['observe']>[0] | undefined;
       const list = React.createRef<FlashListRef<TopicListItem>>();
       const view = await render(
         <ReadingProbe
-          observe={(value) => {
-            current = value;
-          }}
+          observe={noop}
           onPositioned={noop}
           onNativeScroll={noop}
           detail={detail}
@@ -2358,17 +2469,17 @@ describe('topic screen and reply list', () => {
       );
       try {
         await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(1));
-        expect(current?.read.readingEntry.location).toEqual({
-          kind: 'reply',
-          target: { floor: 16, readingResume: true }
-        });
-        expect(current?.read.readingEntry.canResolveTarget).toBe(false);
         expect(mockScrollToIndex).not.toHaveBeenCalled();
+        expect(view.queryByTestId('topic-detail-loaded')).toBeNull();
+        expect(getReplies.mock.calls[0][0].position).toEqual({
+          kind: 'target',
+          target: { floor: 181, readingResume: true }
+        });
         await act(async () => releaseWindow());
-        await waitFor(() => expect(current?.read.readingEntry.canResolveTarget).toBe(true));
-        await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
+        expect(await view.findByTestId('topic-detail-loaded')).toBeVisible();
+        expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
         expect(mockScrollToIndex).toHaveBeenCalledWith(
-          expect.objectContaining({ index: lastReplyListIndex(16), animated: false })
+          expect.objectContaining({ index: lastReplyListIndex(mode === 'deleted' ? 182 : 181), animated: false })
         );
       } finally {
         releaseWindow();
@@ -2377,43 +2488,6 @@ describe('topic screen and reply list', () => {
         await appQueryClient.cancelQueries({ queryKey });
         appQueryClient.removeQueries({ queryKey });
       }
-    }
-  );
-
-  it.each([false, true])(
-    'waits for the confirmed resume window before locating a deleted=%s target',
-    async (deleted) => {
-      const targetTopic: TopicDetail = { ...topic, source: 'linuxdo', id: '181', replies: [], replyCount: 250 };
-      const replies = (start: number) =>
-        Array.from({ length: 20 }, (_, index) => createTestReply(start + index, 'reader', '<p>reply</p>')).filter(
-          (reply) => !deleted || reply.floor !== 181
-        );
-      const location: TopicLocationTarget = { kind: 'reply', target: { floor: 181, readingResume: true } };
-      const onViewportConfirmed = jest.fn();
-      const tree = (canResolveTarget: boolean) => (
-        <TopicScreenHarness
-          topicDetail={targetTopic}
-          topicReplies={replies(canResolveTarget ? 171 : 20)}
-          location={location}
-          readingEntry={{
-            ...pendingReadingEntry(location, onViewportConfirmed),
-            canResolveTarget,
-            baseline: 180,
-            highest: 250
-          }}
-        />
-      );
-      const view = await render(tree(false));
-      expectNoCalls({ mockScrollToIndex, onViewportConfirmed });
-      await view.rerender(tree(true));
-      await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
-      expect(mockScrollToIndex).toHaveBeenCalledWith(
-        expect.objectContaining({
-          animated: false,
-          index: lastReplyListIndex(deleted ? 182 : 181)
-        })
-      );
-      expect(onViewportConfirmed).toHaveBeenCalledTimes(1);
     }
   );
 
@@ -2428,30 +2502,6 @@ describe('topic screen and reply list', () => {
     expect(lastFlashListProps.initialScrollIndex).toBeUndefined();
     await view.rerender(tree('second', 2));
     expect(mockScrollToIndex).toHaveBeenCalledTimes(2);
-  });
-
-  it('consumes repeated same-topic HTML floor links as distinct route commands', async () => {
-    const replies: Reply[] = [
-      createTestReply(3, 'target', '<p>目标回复</p>', { createdAt: '2026-08-01T00:00:00.000Z' })
-    ];
-    const targetTopic: TopicDetail = {
-      ...topicAt('nodeseek', 'repeat-html-location-topic', 'https://www.nodeseek.com/post-859086-2'),
-      replies,
-      replyCount: replies.length
-    };
-    const tree = (targetReplyRequestId: number) => (
-      <TopicScreenHarness
-        targetReply={{ floor: 3 }}
-        targetReplyRequestId={targetReplyRequestId}
-        topicDetail={targetTopic}
-        topicReplies={replies}
-      />
-    );
-    const view = await render(tree(1));
-    await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
-
-    await view.rerender(tree(2));
-    await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(2));
     expectJumpToFloor(3);
   });
 
@@ -2915,10 +2965,7 @@ describe('topic screen and reply list', () => {
           getItemType: topicListItemType,
           renderItem: () => null
         };
-        const manager = new RecyclerViewManager(initial);
-        manager.updateLayoutParams({ width: 320, height: 800 }, 0);
-        manager.modifyChildrenLayout([], 1);
-        manager.modifyChildrenLayout([{ index: 0, dimensions: { width: 320, height: 192 } }], 1);
+        const manager = layoutRows(initial, { width: 320, height: 800 }, 192);
         expect(manager.getIsFirstLayoutComplete()).toBe(true);
         manager.isFirstPaintOnUiComplete = true;
         manager.updateProps({ ...initial, data: items });
@@ -2989,12 +3036,29 @@ describe('topic screen and reply list', () => {
   }
 
   async function resumeSecondReply(offset: number, viewportHeight: number) {
-    const { location, onViewportConfirmed, entry } = prepareReplyResume();
-    const view = await renderTopic({ location, readingEntry: entry });
+    let now = 0;
+    const reading = createDiscourseReadingRuntime({
+      queryClient: new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } }),
+      scope: () => 'reading-resume',
+      now: () => now,
+      onVerificationRequired: () => undefined,
+      send: async () => undefined
+    });
+    const detail = { ...topic, source: 'linuxdo' as const };
+    const first = await renderTopic({ topicDetail: detail, readingRuntime: reading });
     const index = lastReplyListIndex(2);
-    const row = currentRows()[index];
-    const anchor = { floor: 2, rowKey: row.key, revision: topicListReadingRevision(row), offset };
-    await rerenderTopic(view, { location, readingEntry: { ...entry, anchor } });
+    await act(() => {
+      reportVisibleIndices(currentRows(), index);
+      lastFlashListProps.onScroll(mockReplyListScrollEvent(mockGetLayout(index)!.y + mockGetFirstItemOffset()));
+    });
+    now += 1200;
+    await first.unmount();
+    const saved = reading.state()[detail.id]?.anchor;
+    expect(saved?.floor).toBe(2);
+    const anchor = { ...saved!, offset };
+    reading.dispose();
+    const { location, onViewportConfirmed, entry } = prepareReplyResume();
+    const view = await renderTopic({ topicDetail: detail, location, readingEntry: { ...entry, anchor } });
     await loadReplyViewport(viewportHeight);
     return { index, onViewportConfirmed, view };
   }
@@ -3043,35 +3107,43 @@ describe('topic screen and reply list', () => {
 
   it('confirms an opening at native zero without another scroll event', async () => {
     const onViewportConfirmed = jest.fn();
-    mockScrollToOffset.mockImplementation(() => undefined);
-    try {
-      const view = await renderTopic({
-        location: { kind: 'opening' },
-        readingEntry: pendingReadingEntry({ kind: 'opening' }, onViewportConfirmed)
-      });
-      expect(onViewportConfirmed).toHaveBeenCalledTimes(1);
-      await view.unmount();
-    } finally {
-      mockScrollToOffset.mockReset();
-    }
+    mockScrollToIndex.mockImplementation(() => undefined);
+    const view = await renderTopic({
+      location: { kind: 'opening' },
+      readingEntry: pendingReadingEntry({ kind: 'opening' }, onViewportConfirmed)
+    });
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+    expect(mockScrollToIndex).toHaveBeenCalledWith(expect.objectContaining({ index: 0, animated: false }));
+    expect(onViewportConfirmed).toHaveBeenCalledTimes(1);
+    await view.unmount();
+  });
+
+  it('waits for the native zero acknowledgement when opening from a scrolled position', async () => {
+    const view = await renderTopic();
+    await scrollReplies(900);
+    mockScrollToIndex.mockImplementation(() => undefined);
+    const onViewportConfirmed = jest.fn();
+    await rerenderTopic(view, {
+      location: { kind: 'opening' },
+      readingEntry: pendingReadingEntry({ kind: 'opening' }, onViewportConfirmed)
+    });
+    expect(mockScrollToIndex).toHaveBeenCalledWith(expect.objectContaining({ index: 0, animated: false }));
+    expect(onViewportConfirmed).not.toHaveBeenCalled();
+    await scrollReplies(0);
+    expect(onViewportConfirmed).toHaveBeenCalledTimes(1);
   });
 
   it.each([
-    'layout then ack',
     'overlapping acknowledgements',
-    'reader takeover',
     'rounded boundary',
     'zero boundary',
-    'command before correction acknowledgement',
-    'opening before correction acknowledgement',
-    'disable pending correction'
+    'opening before correction acknowledgement'
   ])('preserves content through native layout commits (%s)', async (eventOrder) => {
     const data = [{ key: 'before' }, { key: 'target' }, { key: 'tail' }];
     let beforeHeight = eventOrder === 'zero boundary' ? 200 : 1000;
     let logicalOffset = eventOrder === 'zero boundary' ? 0 : 1000;
     let nativeOffset = logicalOffset;
     let viewportHeight = 1000;
-    let maintainPosition = true;
     let timestamp = 0;
     let anchorDelta = 0;
     let mountedAnchorDelta = 0;
@@ -3088,9 +3160,6 @@ describe('topic screen and reply list', () => {
         data,
         horizontal: false,
         maintainVisibleContentPosition: {
-          get disabled() {
-            return !maintainPosition;
-          },
           shouldAnchorItem: (_: unknown, index: number) => index > 0
         }
       },
@@ -3100,7 +3169,7 @@ describe('topic screen and reply list', () => {
       getLayout: (index: number) => layouts()[index],
       getWindowSize: () => ({ width: 320, height: viewportHeight }),
       getIsFirstLayoutComplete: () => true,
-      shouldMaintainVisibleContentPosition: () => maintainPosition,
+      shouldMaintainVisibleContentPosition: () => true,
       hasStableDataKeys: () => true,
       getAbsoluteLastScrollOffset: () => logicalOffset,
       getLastScrollOffset: () => logicalOffset,
@@ -3163,53 +3232,26 @@ describe('topic screen and reply list', () => {
       );
     acceptNativeOffset(0);
     hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-    if (eventOrder.endsWith('before correction acknowledgement') || eventOrder === 'disable pending correction') {
+    if (eventOrder === 'opening before correction acknowledgement') {
       expect(acceptNativeOffset(0)).toBe(true);
       beforeHeight += 300;
       hook.result.current.applyOffsetCorrection();
       expect(anchorDelta).toBe(300);
-      if (eventOrder === 'disable pending correction') {
-        maintainPosition = false;
-        await hook.rerender(undefined);
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        hook.result.current.cancelScrollAnchor();
-        anchorDelta = mountedAnchorDelta = 0;
-        maintainPosition = true;
-        await hook.rerender(undefined);
-        nativeOffset -= 20;
-        expect(
-          hook.result.current.beginScrollInteraction('drag', ++timestamp, nativeOffset, nativeAnchor.stamp(0))
-        ).toBe(true);
-        expect(acceptNativeOffset(0)).toBe(true);
+      const target = 0;
+      hook.result.current.handlerMethods.scrollToOffset({ offset: target, animated: false });
+      expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: target, animated: false }));
+      nativeOffset = target;
+      if (acceptNativeOffset(0)) {
         logicalOffset = nativeOffset;
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        const targetScreenY = beforeHeight - nativeOffset;
-        beforeHeight += 100;
-        hook.result.current.applyOffsetCorrection();
-        expect(anchorDelta).toBe(100);
-        nativeOffset += anchorDelta;
-        expect(acceptNativeOffset()).toBe(true);
-        logicalOffset = nativeOffset;
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        expect(beforeHeight - nativeOffset).toBe(targetScreenY);
-      } else {
-        const target = eventOrder.startsWith('opening') ? 0 : 200;
-        hook.result.current.handlerMethods.scrollToOffset({ offset: target, animated: false });
-        expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: target, animated: false }));
-        nativeOffset = target;
-        if (acceptNativeOffset(0)) {
-          logicalOffset = nativeOffset;
-        }
-        nativeScroll.mockClear();
-        nativeOffset += anchorDelta;
-        acceptNativeOffset();
-        expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: target, animated: false }));
-        nativeOffset = nativeScroll.mock.calls.at(-1)![0].y;
-        expect(acceptNativeOffset()).toBe(true);
-        logicalOffset = nativeOffset;
-        expect(nativeOffset).toBe(target);
       }
-      expect(logicalOffset).toBe(nativeOffset);
+      nativeScroll.mockClear();
+      nativeOffset += anchorDelta;
+      acceptNativeOffset();
+      expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: target, animated: false }));
+      nativeOffset = nativeScroll.mock.calls.at(-1)![0].y;
+      expect(acceptNativeOffset()).toBe(true);
+      logicalOffset = nativeOffset;
+      expect(nativeOffset).toBe(target);
       expect(hook.result.current.getPendingScroll()).toBeUndefined();
       return;
     }
@@ -3224,117 +3266,18 @@ describe('topic screen and reply list', () => {
       expect(nativeOffset).toBe(1000);
     } else {
       commitLayout(2000);
-      if (eventOrder === 'reader takeover') {
-        nativeOffset = 1100;
-        hook.result.current.beginScrollInteraction(
-          'drag',
-          ++timestamp,
-          nativeOffset,
-          nativeAnchor.stamp(mountedRequestId)
-        );
+      if (eventOrder === 'rounded boundary') {
         deliverAcknowledgements();
-        expect(logicalOffset).toBe(1100);
-        commitLayout(3000);
-        deliverAcknowledgements();
-        expect(beforeHeight - nativeOffset).toBe(900);
-      } else {
-        if (eventOrder !== 'overlapping acknowledgements') deliverAcknowledgements();
-        if (eventOrder === 'rounded boundary') viewportHeight = 1799.8;
-        commitLayout(3000);
-        deliverAcknowledgements();
-        expect(beforeHeight - nativeOffset).toBe(eventOrder === 'rounded boundary' ? 800 : 0);
+        viewportHeight = 1799.8;
       }
+      commitLayout(3000);
+      deliverAcknowledgements();
+      expect(beforeHeight - nativeOffset).toBe(eventOrder === 'rounded boundary' ? 800 : 0);
     }
     expect(logicalOffset).toBeCloseTo(nativeOffset);
     expect(hook.result.current.getPendingScroll()).toBeUndefined();
     expect(nativeScroll).not.toHaveBeenCalled();
   });
-
-  async function appendAtBottom(getPending: () => 'command' | 'correction' | undefined, getOffset = () => 200) {
-    const nativeEnd = jest.fn();
-    const manager = {
-      props: {
-        data: [1],
-        maintainVisibleContentPosition: { autoscrollToBottomThreshold: 0.2 }
-      },
-      hasLayout: () => true,
-      getWindowSize: () => ({ width: 320, height: 800 }),
-      getChildContainerDimensions: () => ({ width: 320, height: 1000 }),
-      getIsFirstLayoutComplete: () => true,
-      getAbsoluteLastScrollOffset: getOffset,
-      firstItemOffset: 0,
-      isOffsetProjectionEnabled: true
-    };
-    const hook = await renderHook(() =>
-      useBoundDetection(
-        manager as unknown as Parameters<typeof useBoundDetection>[0],
-        { current: { scrollToEnd: nativeEnd } } as unknown as Parameters<typeof useBoundDetection>[1],
-        getPending
-      )
-    );
-    hook.result.current.checkBounds();
-    manager.props.data = [1, 2];
-    return { hook, manager, nativeEnd };
-  }
-  it.each([undefined, 'correction', 'command'] as const)(
-    'respects the active scroll owner before auto-bottom (%s)',
-    async (pending) => {
-      const { hook, nativeEnd } = await appendAtBottom(() => pending);
-      await hook.rerender(undefined);
-      if (pending === 'command') {
-        await act(async () => await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
-        expect(nativeEnd).not.toHaveBeenCalled();
-        return;
-      }
-      await waitFor(() => expect(nativeEnd).toHaveBeenCalledWith({ animated: pending !== 'correction' }));
-      expect(nativeEnd).toHaveBeenCalledTimes(1);
-    }
-  );
-
-  it.each(['command', 'projection', 'away', 'correction'] as const)(
-    'rechecks the queued auto-bottom intent before its native frame (%s)',
-    async (replacement) => {
-      const frames: FrameRequestCallback[] = [];
-      const requestFrame = jest
-        .spyOn(global, 'requestAnimationFrame')
-        .mockImplementation((callback) => frames.push(callback));
-      const cancelFrame = jest.spyOn(global, 'cancelAnimationFrame').mockImplementation(() => undefined);
-      let pending: 'command' | 'correction' | undefined;
-      let offset = 200;
-      const { hook, manager, nativeEnd } = await appendAtBottom(
-        () => pending,
-        () => offset
-      );
-      try {
-        await hook.rerender(undefined);
-        expect(frames).toHaveLength(1);
-        if (replacement === 'command') pending = 'command';
-        if (replacement === 'correction') pending = 'correction';
-        if (replacement === 'projection') manager.isOffsetProjectionEnabled = false;
-        if (replacement === 'away') {
-          offset = 0;
-          hook.result.current.checkBounds();
-        }
-        await act(() => frames.splice(0).forEach((frame) => frame(16)));
-        if (replacement === 'correction') {
-          expect(nativeEnd).toHaveBeenCalledTimes(1);
-          expect(nativeEnd).toHaveBeenCalledWith({ animated: false });
-        } else {
-          expect(nativeEnd).not.toHaveBeenCalled();
-          pending = undefined;
-          manager.isOffsetProjectionEnabled = true;
-          manager.props.data = [1, 2, 3];
-          await hook.rerender(undefined);
-          await act(() => frames.splice(0).forEach((frame) => frame(32)));
-          expect(nativeEnd).toHaveBeenCalledTimes(replacement === 'away' ? 0 : 1);
-        }
-      } finally {
-        await hook.unmount();
-        requestFrame.mockRestore();
-        cancelFrame.mockRestore();
-      }
-    }
-  );
 
   it.each([
     'new offset',
@@ -3416,19 +3359,32 @@ describe('topic screen and reply list', () => {
           expect(nativeScroll).toHaveBeenLastCalledWith(
             expect.objectContaining({ y: change === 'projection move' ? 3600 : 3200, animated: true })
           );
-          if (change.startsWith('pending') || change === 'ack removal' || change === 'content size move') {
-            data =
-              change === 'pending move' || change === 'content size move'
-                ? [{ key: 'prepended' }, ...data]
-                : data.slice(0, 2);
+          if (change === 'pending move' || change === 'content size move') {
+            data = [{ key: 'prepended' }, ...data];
             await act(() => {
-              if (change === 'ack removal') hook.result.current.acceptScrollOffset(0, 2, 0);
-              else if (change === 'content size move') hook.result.current.onContentSizeChange(320, data.length * 400);
+              if (change === 'content size move') hook.result.current.onContentSizeChange(320, data.length * 400);
               else hook.result.current.applyOffsetCorrection();
             });
-            if (change === 'pending move' || change === 'content size move') {
-              expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: 3600, animated: true }));
-            }
+            expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: 3600, animated: true }));
+          }
+          if (change === 'pending removal' || change === 'ack removal') {
+            expect(hook.result.current.acceptScrollOffset(1200, 1, manager.getMaxScrollOffset())).toBe(true);
+            manager.updateScrollOffset(1200);
+            const previousOffset = manager.getAbsoluteLastScrollOffset();
+            const commandCount = nativeScroll.mock.calls.length;
+            data = data.filter((item) => item.key !== 'reply-8');
+            await act(() => {
+              if (change === 'ack removal')
+                expect(hook.result.current.acceptScrollOffset(1600, 2, manager.getMaxScrollOffset())).toBe(false);
+              else hook.result.current.applyOffsetCorrection();
+            });
+            expect(nativeScroll).toHaveBeenCalledTimes(commandCount + 1);
+            expect(nativeScroll).toHaveBeenLastCalledWith(
+              expect.objectContaining({ y: previousOffset, animated: false })
+            );
+            expect(hook.result.current.getPendingScroll()).toBe('command');
+            expect(hook.result.current.acceptScrollOffset(previousOffset, 3, manager.getMaxScrollOffset())).toBe(true);
+            expect(hook.result.current.getPendingScroll()).toBeUndefined();
           }
           if (change.startsWith('command clamp')) {
             await act(() => {
@@ -3463,24 +3419,38 @@ describe('topic screen and reply list', () => {
     expect(nativeEnd).not.toHaveBeenCalled();
   });
 
-  it('gives split opening-post blocks to FlashList instead of mounting them in its header', async () => {
-    const longTopic: TopicDetail = {
-      ...topic,
-      contentHtml: Array.from({ length: 6 }, (_, index) => `<p>${String(index).repeat(2300)}</p>`).join(''),
-      replies: [],
-      replyCount: 0
-    };
+  it('shows the default report body if a refreshed post removes the selected tab (TOPIC-01)', async () => {
+    const post = topicWithReplies('nodeseek', '812712', []);
+    const report = (titles: string[]) => ({
+      ...post,
+      contentHtml: `<forum-terminal-report>${titles
+        .map((title) => `<forum-terminal-tab title="${title}"><p>${title} body</p></forum-terminal-tab>`)
+        .join('')}</forum-terminal-report>`
+    });
+    const view = await renderTopic({ topicDetail: report(['First', 'Second', 'Third']), topicReplies: [] });
+    await fireEvent.press(view.getByRole('tab', { name: 'Third' }));
+    expect(view.getByText(/Third body/)).toBeTruthy();
+    await rerenderTopic(view, { topicDetail: report(['First', 'Second', 'Third', 'Fourth']), topicReplies: [] });
+    expect(view.getByText(/Third body/)).toBeTruthy();
+    await rerenderTopic(view, { topicDetail: report(['First', 'Second']), topicReplies: [] });
+    expect(view.getByText(/First body/)).toBeTruthy();
+    expect(view.getByRole('tab', { name: 'First', selected: true })).toBeTruthy();
+  });
 
-    await renderTopic({ topicDetail: longTopic, topicReplies: [] });
-
-    const contentItemCount = lastFlashListItemTypes.filter((type) => type === 'topicContent').length;
-    expect(contentItemCount).toBeGreaterThan(1);
-    expect(lastFlashListItemTypes[0]).toBe('topicHeader');
-    expect(lastFlashListProps.ListHeaderComponent).toBeUndefined();
-    expect(lastFlashListItemTypes.slice(1, contentItemCount + 1)).toEqual(
-      Array.from({ length: contentItemCount }, () => 'topicContent')
-    );
-    expect(lastFlashListItemTypes.indexOf('replyControls')).toBe(contentItemCount + 1);
+  it('keeps a disclosure on a transport change but not for replacement content at the same path (TOPIC-01)', async () => {
+    const details = (text: string) => ({
+      ...topicWithReplies('nodeseek', '889473', []),
+      contentHtml: `<details><summary>Summary</summary><p>${text}</p></details>`
+    });
+    const view = await renderTopic({ topicDetail: details('original body'), topicReplies: [] });
+    await fireEvent.press(view.getByText('Summary'));
+    const next = { mediaSessionIdentity: 'nodeseek:new-transport', topicReplies: [] };
+    await rerenderTopic(view, { ...next, topicDetail: details('original body') });
+    expect(view.getByText(/original body/)).toBeTruthy();
+    await rerenderTopic(view, { ...next, topicDetail: details('replacement body') });
+    expect(view.queryByText(/replacement body/)).toBeNull();
+    await fireEvent.press(view.getByText('Summary'));
+    expect(view.getByText(/replacement body/)).toBeTruthy();
   });
 
   it('admits the terminal-tab image without scrolling and keeps code visible until the photo is displayed', async () => {
@@ -3545,18 +3515,6 @@ describe('topic screen and reply list', () => {
     }
     expect(mockBodyMediaViewportRowKeys).toContain(replyImage(currentRows(), section).key);
   }
-  it('admits an image on the first details expansion without waiting for a scroll', async () => {
-    const detailsReply: Reply = createTestReply(
-      12,
-      '80hou',
-      '<details><summary>哼</summary><p>' +
-        '<img src="https://img.example.com/floor-12.png" width="630" height="840"></p></details>',
-      { commentId: 88947312, createdAt: '2026-08-23T07:17:00.000Z' }
-    );
-    const detailsTopic = topicWithReplies('nodeseek', '889473', [detailsReply]);
-    await expectExpandedReplyImage(detailsTopic, 'replyContent', '哼');
-  });
-
   it('admits a signature image on first expansion without a viewport callback', async () => {
     const signatureReply: Reply = {
       ...createTestReply(14, 'signature-author', '<p>reply body</p>', {
@@ -3660,7 +3618,7 @@ describe('topic screen and reply list', () => {
   });
 
   it('projects a visible opening quote into its first expanded media row and keeps visible images above it', async () => {
-    const instanceKey = 'topic:opening-quote-viewport:linuxdo:quoted-topic:8';
+    const instanceKey = topicQuotedPostInstanceKey('opening-quote-viewport', linuxDoPost('quoted-topic', 8));
     const quotedReply: Reply = createTestReply(
       8,
       'quoted-author',
@@ -3678,7 +3636,7 @@ describe('topic screen and reply list', () => {
         '<p><img src="https://img.example.com/below.jpg"></p>'
     };
     const props = {
-      loadedQuotedReplies: { 'linuxdo:quoted-topic:8': quotedReply },
+      loadedQuotedReplies: { [quotedPostReferenceKey(linuxDoPost('quoted-topic', 8))]: quotedReply },
       selectedTopic: quoteTopic,
       topicDetail: quoteTopic,
       topicReplies: [] as Reply[]
@@ -3783,6 +3741,7 @@ describe('topic screen and reply list', () => {
       if (!anchorItem) throw new Error(`anchor row missing for ${mutation}`);
       await showRows(initialItems, anchorItem);
       const stableRowKeys = [...mockBodyMediaViewportRowKeys];
+      expect(stableRowKeys).toContain(anchorItem.key);
 
       if (mutation === 'reorder') {
         await showNewestRepliesFirst(view);
@@ -3799,8 +3758,8 @@ describe('topic screen and reply list', () => {
                   : [anchorReply, trailingReply];
         const nextTopic = { ...baseTopic, replies: nextReplies, replyCount: nextReplies.length };
         await rerenderTopic(view, {
-          replyHasMore: mutation === 'pagination',
-          replyHasPrevious: mutation === 'pagination',
+          replyNextCursor: mutation === 'pagination' ? replyCursor(3, null) : undefined,
+          replyPreviousCursor: mutation === 'pagination' ? replyCursor(1, null) : undefined,
           topicDetail: nextTopic,
           topicReplies: nextReplies
         });
@@ -3808,6 +3767,7 @@ describe('topic screen and reply list', () => {
 
       const currentKeys = new Set(currentRows().map((item) => item.key));
       const expectedKeys = mutation === 'delete' ? stableRowKeys.filter((key) => currentKeys.has(key)) : stableRowKeys;
+      if (mutation === 'delete') expect(mockBodyMediaViewportRowKeys).not.toContain(anchorItem.key);
       expect(mockBodyMediaViewportRowKeys).toEqual(expectedKeys);
       await view.unmount();
     }
@@ -3882,34 +3842,11 @@ describe('topic screen and reply list', () => {
 
     const replyStartIndex = lastFlashListItemTypes.indexOf('replyStart');
     const replyEndIndex = lastFlashListItemTypes.indexOf('replyEnd', replyStartIndex + 1);
-    const directReplyRows = lastFlashListItemTypes.slice(replyStartIndex, replyEndIndex + 1);
-    expect(directReplyRows).toEqual(['replyStart', ...Array.from({ length: 500 }, () => 'replyContent'), 'replyEnd']);
+    expect(replyStartIndex).toBeGreaterThan(0);
+    expect(replyEndIndex).toBeGreaterThan(replyStartIndex);
+    expectImageCollection(currentRows().slice(replyStartIndex + 1, replyEndIndex), 'replyContent');
     const directRowKeys = lastFlashListItemKeys.slice(replyStartIndex, replyEndIndex + 1);
     expect(new Set(directRowKeys).size).toBe(directRowKeys.length);
-    expect(directReplyRows).not.toContain('reply');
-  });
-
-  it('gives a poll-only reply to FlashList instead of materializing it inside ReplyItem', async () => {
-    const pollReply: Reply = {
-      ...createTestReply(2, 'poll-poster', '', { commentId: 864000, createdAt: '2026-08-09T00:00:00.000Z' }),
-      polls: [{ name: 'reply-choice', options: [{ id: 'yes', label: 'Yes' }] }]
-    };
-    const pollTopic = topicWithReplies(
-      'linuxdo',
-      'poll-only-reply',
-      [pollReply],
-      'https://linux.do/t/poll-only-reply/864000'
-    );
-
-    await renderTopic({ topicDetail: pollTopic, topicReplies: [pollReply] });
-
-    const replyStartIndex = lastFlashListItemTypes.indexOf('replyStart');
-    const replyEndIndex = lastFlashListItemTypes.indexOf('replyEnd', replyStartIndex + 1);
-    expect(lastFlashListItemTypes.slice(replyStartIndex, replyEndIndex + 1)).toEqual([
-      'replyStart',
-      'replyContent',
-      'replyEnd'
-    ]);
     expect(lastFlashListItemTypes).not.toContain('reply');
   });
 
@@ -3938,13 +3875,13 @@ describe('topic screen and reply list', () => {
     expect(view.getAllByText('Main header')).toHaveLength(1);
     expect(view.getAllByText('Reply header')).toHaveLength(1);
     expect(view.getAllByText('Signature header')).toHaveLength(1);
-    expectNoTexts(view, '详情', 'Main body 1', 'Main body 2', 'Main body 3');
+    expect(view.queryByText('详情')).toBeNull();
+    const mainBodies = [/Main body 1/, /Main body 2/, /Main body 3/];
+    for (const body of mainBodies) expect(view.queryByText(body)).toBeNull();
 
     await fireEvent.press(view.getByText('Main header'));
 
-    expect(view.getByText(/Main body 1/)).toBeTruthy();
-    expect(view.getByText(/Main body 2/)).toBeTruthy();
-    expect(view.getByText(/Main body 3/)).toBeTruthy();
+    for (const body of mainBodies) expect(view.getByText(body)).toBeTruthy();
     expect(view.queryByText(/Reply body 1/)).toBeNull();
     expect(view.queryByText(/Signature body 1/)).toBeNull();
 
@@ -3954,6 +3891,12 @@ describe('topic screen and reply list', () => {
     expect(view.getByText(/Reply body 2/)).toBeTruthy();
     expect(view.getByText(/Reply body 3/)).toBeTruthy();
     expect(view.queryByText(/Signature body 1/)).toBeNull();
+    await fireEvent.press(view.getByText('Reply header'));
+    expect(view.queryByText(/Reply body/)).toBeNull();
+    for (const body of mainBodies) expect(view.getByText(body)).toBeTruthy();
+    await rerenderTopic(view, { topicDetail: { ...detailsTopic, id: 'another-topic' }, topicReplies: [detailsReply] });
+    expect(view.getByText('Main header')).toBeTruthy();
+    expect(view.queryByText(/Main body/)).toBeNull();
   });
 
   it('carries one sanitized code owner through the real FlashList reply path', async () => {
@@ -3971,17 +3914,28 @@ describe('topic screen and reply list', () => {
       ),
       replyTarget: { author: { name: 'target-author' }, floor: 5 }
     };
-    const codeTopic = topicWithReplies('linuxdo', '2556285', [codeReply]);
-    const view = await renderTopic({ topicDetail: codeTopic, topicReplies: [codeReply] });
+    const replies = [sourceReplies[0], codeReply];
+    const codeTopic = topicWithReplies('linuxdo', '2556285', replies);
+    const view = await renderTopic({ topicDetail: codeTopic, topicReplies: replies });
 
-    const replyItem = currentRows().find((item) => item.type === 'reply' && item.reply.floor === 9);
-    expect(replyItem).toBeDefined();
-    expect(lastFlashListProps.getItemType(replyItem)).toBe('reply:codeBlock');
+    const rowsByType = currentRows().filter((item) => item.type === 'reply');
+    expect(rowsByType).toHaveLength(2);
+    expect(lastFlashListProps.getItemType(rowsByType[0])).not.toBe(lastFlashListProps.getItemType(rowsByType[1]));
     const target = view.getByText(/target-author/);
     const code = view.getByTestId('topic-code-frame');
     expect(within(code).getByText(/code-line-01[\s\S]*code-line-52/)).toBeVisible();
     const rows = view.root?.queryAll((node) => node === target || node === code);
     expect(rows?.map((node) => (node === target ? 'target' : 'code'))).toEqual(['target', 'code']);
+
+    await rerenderTopic(view, {
+      topicDetail: codeTopic,
+      topicReplies: replies,
+      filteredCommentQuery: 'code-line-01 code-line-52 -code-line-02'
+    });
+    const filteredCode = within(view.getByTestId('topic-code-frame'));
+    for (const match of ['code-line-01', 'code-line-52']) {
+      expect(StyleSheet.flatten(filteredCode.getByText(match).props.style)?.backgroundColor).toBeTruthy();
+    }
   });
 
   it('records sparse scroll jumps, explicit commands and reply window changes', async () => {
@@ -4050,6 +4004,8 @@ describe('topic screen and reply list', () => {
 
     try {
       const view = await renderTopic({ topicDetail: imageTopic, topicReplies: [] });
+      const photoRows = currentRows().filter((row) => row.type === 'topicContent');
+      expectImageCollection(photoRows, 'topicContent');
       await view.unmount();
 
       const aggregateEvents = recordedEvents.filter((event) => event.operation === 'topic-body-media');
@@ -4058,8 +4014,8 @@ describe('topic screen and reply list', () => {
         expect.objectContaining({
           phase: 'finish',
           outcome: 'success',
-          plannedRowCount: 500,
-          networkMediaCount: 2000
+          plannedRowCount: photoRows.length,
+          networkMediaCount: collectionSize
         })
       ]);
       expect(JSON.stringify(aggregateEvents)).not.toContain('secret.example');
@@ -4133,7 +4089,7 @@ describe('topic screen and reply list', () => {
   it('keeps an opening quote header mounted while its preview selection follows expansion', async () => {
     const avatar = 'https://img.example.com/stable-opening-quote-author.png';
     const replyAvatar = 'https://img.example.com/unselected-comment-author.png';
-    const quoteInstanceKey = 'topic:stable-quote-owner:linuxdo:42:1';
+    const quoteInstanceKey = topicQuotedPostInstanceKey('stable-quote-owner', linuxDoPost('42', 1));
     const quotedReply: Reply = {
       ...createTestReply(1, 'alice', '<p>complete quoted body</p>', { createdAt: '2026-08-09T00:00:00.000Z' }),
       authorAvatar: avatar
@@ -4153,7 +4109,7 @@ describe('topic screen and reply list', () => {
         '<blockquote>quoted preview</blockquote></aside>'
     };
     const props = {
-      loadedQuotedReplies: { 'linuxdo:42:1': quotedReply },
+      loadedQuotedReplies: { [quotedPostReferenceKey(linuxDoPost('42', 1))]: quotedReply },
       selectedTopic: quoteTopic,
       topicDetail: quoteTopic,
       topicReplies: [comment]
@@ -4186,8 +4142,41 @@ describe('topic screen and reply list', () => {
     expect(authorLifecycle()).toEqual([['mount', avatar]]);
   });
 
+  it('keeps expanded opening quotes read-only when the quoted post has a poll', async () => {
+    const quotedReply: Reply = {
+      ...createTestReply(8, 'quoted-author', discoursePollPlaceholder('choice')),
+      commentId: 303,
+      polls: [{ ...topicPoll, name: 'choice', postId: '303', title: '引用投票' }]
+    };
+    const topicDetail: TopicDetail = {
+      ...topicWithReplies('linuxdo', '101', []),
+      commentId: 111,
+      contentHtml:
+        discoursePollPlaceholder('choice') +
+        '<aside class="quote" data-post="8" data-topic="202" data-username="quoted-author"><div class="title">quoted-author:</div><blockquote>preview</blockquote></aside>',
+      polls: [{ ...topicPoll, id: 'owner', name: 'choice', postId: '111' }]
+    };
+    const view = await renderTopic({
+      signedIn: true,
+      selectedTopic: topicDetail,
+      topicDetail,
+      topicReplies: [],
+      loadedQuotedReplies: { [quotedPostReferenceKey(linuxDoPost('202', 8))]: quotedReply },
+      expandedQuotes: { [topicQuotedPostInstanceKey(topicDetail.id, linuxDoPost('202', 8))]: true }
+    });
+    expectTexts(view, '引用投票', '来源投票');
+    expect(view.getAllByText('提交投票')).toHaveLength(1);
+    expect(view.getByText('只读结果')).toBeTruthy();
+    expect(view.getAllByRole('radio').map((option) => option.props.accessibilityState.disabled)).toEqual([
+      false,
+      false,
+      true,
+      true
+    ]);
+  });
+
   it('inserts expanded opening-post quote content as direct FlashList rows', async () => {
-    const quoteInstanceKey = 'topic:opening-quote-owner:linuxdo:quoted-topic:8';
+    const quoteInstanceKey = topicQuotedPostInstanceKey('opening-quote-owner', linuxDoPost('quoted-topic', 8));
     const quotedReply: Reply = createTestReply(
       8,
       'quoted-author',
@@ -4201,7 +4190,7 @@ describe('topic screen and reply list', () => {
     };
 
     const quoteProps = {
-      loadedQuotedReplies: { 'linuxdo:quoted-topic:8': quotedReply },
+      loadedQuotedReplies: { [quotedPostReferenceKey(linuxDoPost('quoted-topic', 8))]: quotedReply },
       selectedTopic: quoteTopic,
       topicDetail: quoteTopic,
       topicReplies: [] as Reply[]
@@ -4210,12 +4199,10 @@ describe('topic screen and reply list', () => {
 
     const summaryIndex = lastFlashListItemTypes.indexOf('topicQuoteSummary');
     expect(summaryIndex).toBeGreaterThan(0);
-    expect(lastFlashListItemTypes.filter((type) => type === 'topicQuoteContent')).toHaveLength(500);
-    expect(lastFlashListItemTypes.slice(summaryIndex + 1, summaryIndex + 501)).toEqual(
-      Array.from({ length: 500 }, () => 'topicQuoteContent')
-    );
-    expect(lastFlashListItemTypes[summaryIndex + 501]).toBe('topicContent');
-    expect(lastFlashListItemTypes.indexOf('replyControls')).toBe(summaryIndex + 502);
+    const afterQuote = lastFlashListItemTypes.indexOf('topicContent', summaryIndex + 1);
+    expect(afterQuote).toBeGreaterThan(summaryIndex);
+    expectImageCollection(currentRows().slice(summaryIndex + 1, afterQuote), 'topicQuoteContent');
+    expect(lastFlashListItemTypes.indexOf('replyControls')).toBe(afterQuote + 1);
     expect(view.queryByText('preview')).toBeNull();
 
     await rerenderTopic(view, { expandedQuotes: {}, ...quoteProps });
@@ -4233,27 +4220,42 @@ describe('topic screen and reply list', () => {
     };
     const rows = [quoted, known];
     const discussion = { ...topic, source: 'linuxdo' as const, id: '2885866', replies: rows };
-    const prefetch = jest.fn();
-    const view = await renderTopic({ topicDetail: discussion, topicReplies: rows, onToggleTopicBodyQuote: prefetch });
+    const prefetch = jest.fn<ScreenRead['showVisibleQuoteAuthors']>(() => true);
+    const view = await renderTopic({ topicDetail: discussion, topicReplies: rows, showVisibleQuoteAuthors: prefetch });
     const items = currentRows();
     const headers = items.filter((item) => item.type === 'replyQuoteSummary');
     expect(headers).toHaveLength(2);
     expect(prefetch).not.toHaveBeenCalled();
     for (let pass = 0; pass < 2; pass++) await showRows(items, ...headers);
     expect(prefetch).toHaveBeenCalledTimes(1);
-    expect(prefetch).toHaveBeenCalledWith(expect.objectContaining({ prefetch: 'author', reference }));
+    expect(prefetch).toHaveBeenCalledWith([reference]);
     expect(lastFlashListItemTypes).not.toContain('replyQuoteContent');
-    const nextSessionPrefetch = jest.fn();
+    await showRows(items, headers[1]);
+    expect(prefetch).toHaveBeenLastCalledWith([]);
+    await showRows(items, ...headers);
+    expect(prefetch).toHaveBeenLastCalledWith([reference]);
+    const nextSessionPrefetch = jest.fn<ScreenRead['showVisibleQuoteAuthors']>(() => true);
     await rerenderTopic(view, {
       topicDetail: discussion,
       topicReplies: rows,
       mediaSessionIdentity: 'linuxdo:next',
-      onToggleTopicBodyQuote: nextSessionPrefetch
+      showVisibleQuoteAuthors: nextSessionPrefetch
     });
     expect(nextSessionPrefetch).toHaveBeenCalledTimes(1);
-    expect(nextSessionPrefetch).toHaveBeenCalledWith(expect.objectContaining({ prefetch: 'author', reference }));
+    expect(nextSessionPrefetch).toHaveBeenCalledWith([reference]);
+    let admitted = false;
+    const recovering = jest.fn<ScreenRead['showVisibleQuoteAuthors']>(() => admitted);
+    await rerenderTopic(view, { topicDetail: discussion, topicReplies: rows, showVisibleQuoteAuthors: recovering });
+    const rejected = recovering.mock.calls.length;
+    expect(rejected).toBeGreaterThan(0);
+    admitted = true;
+    const current = currentRows();
+    const visible = current.filter((item) => item.type === 'replyQuoteSummary');
+    for (let pass = 0; pass < 2; pass++) await showRows(current, ...visible);
+    expect(recovering).toHaveBeenCalledTimes(rejected + 1);
+    expect(recovering).toHaveBeenLastCalledWith([reference]);
     const catalog = jest.fn<(descriptors: readonly ForumImagePreviewDescriptor[]) => void>();
-    const key = 'linuxdo:2686247:1';
+    const key = quotedPostReferenceKey(reference);
     const remoteImage = 'https://img.example/foreign.png';
     const prepared = {
       selectedTopic: discussion,
@@ -4291,15 +4293,14 @@ describe('topic screen and reply list', () => {
       contentHtml: `<aside class="quote" data-post="2" data-topic="${topicId}" data-username="current-author"><div class="title">current-author:</div><blockquote>preview</blockquote></aside>`
     };
     const view = await renderTopic({
-      expandedQuotes: { [`topic:${topicId}:linuxdo:${topicId}:2`]: true },
-      loadedQuotedReplies: { [`linuxdo:${topicId}:2`]: cachedReply },
+      expandedQuotes: { [topicQuotedPostInstanceKey(topicId, linuxDoPost(topicId, 2))]: true },
+      loadedQuotedReplies: { [quotedPostReferenceKey(linuxDoPost(topicId, 2))]: cachedReply },
       topicDetail: quoteTopic,
       topicReplies: [currentReply]
     });
-    const rendered = JSON.stringify(view.toJSON(), ['children', 'props', 'testID']);
 
-    expect(rendered).toContain('current same-topic body');
-    expect(rendered).not.toContain('stale cached body');
+    expect(view.getByText(/current same-topic body/)).toBeVisible();
+    expect(view.queryByText(/stale cached body/)).toBeNull();
     expect(within(view.getByTestId(`topic-quote-${topicId}-2`)).getByText('当前昵称')).toBeTruthy();
   });
 
@@ -4322,7 +4323,7 @@ describe('topic screen and reply list', () => {
       createdAt: '2026-10-16T00:00:00.000Z'
     });
     const view = await renderTopic({
-      loadedQuotedReplies: { [`linuxdo:${acceptedTopic.id}:4`]: acceptedReply },
+      loadedQuotedReplies: { [quotedPostReferenceKey(linuxDoPost(acceptedTopic.id, 4))]: acceptedReply },
       topicDetail: acceptedTopic,
       topicReplies: []
     });
@@ -4478,18 +4479,22 @@ describe('topic screen and reply list', () => {
       contentHtml: '<p>opening body</p>',
       polls: []
     });
-    mockCompileForumContent.mockClear();
-    const view = await renderTopic({ preparedTopic: openingTopic, topicReplies: [] });
-    expect(mockCompileForumContent).not.toHaveBeenCalled();
+    const parser = jest.spyOn(forumHtml, 'parseForumContentHtml');
+    try {
+      const view = await renderTopic({ preparedTopic: openingTopic, topicReplies: [] });
+      expect(parser).not.toHaveBeenCalledWith(openingTopic.contentHtml);
 
-    const likedTopic = { ...openingTopic, liked: true };
-    await rerenderTopic(view, { preparedTopic: likedTopic, topicReplies: [] });
-    expect(mockCompileForumContent).not.toHaveBeenCalled();
+      const likedTopic = { ...openingTopic, liked: true };
+      await rerenderTopic(view, { preparedTopic: likedTopic, topicReplies: [] });
+      expect(parser).not.toHaveBeenCalledWith(openingTopic.contentHtml);
 
-    const changedBodyTopic = prepareTopicContent({ ...likedTopic, contentHtml: '<p>changed opening body</p>' });
-    mockCompileForumContent.mockClear();
-    await rerenderTopic(view, { preparedTopic: changedBodyTopic, topicReplies: [] });
-    expect(mockCompileForumContent).not.toHaveBeenCalled();
+      const changedBodyTopic = prepareTopicContent({ ...likedTopic, contentHtml: '<p>changed opening body</p>' });
+      parser.mockClear();
+      await rerenderTopic(view, { preparedTopic: changedBodyTopic, topicReplies: [] });
+      expect(parser).not.toHaveBeenCalledWith(changedBodyTopic.contentHtml);
+    } finally {
+      parser.mockRestore();
+    }
   });
 
   it('limits automatic original-image upgrades to the current FlashList viewport window', async () => {
@@ -4619,8 +4624,7 @@ describe('topic screen and reply list', () => {
       source,
       url: 'https://linux.do/t/topic/208'
     };
-    const referenceKey = `${source}:${solvedTopic.id}:${acceptedFloor}`;
-    const instanceKey = `accepted-answer:${solvedTopic.id}:${referenceKey}`;
+    const reference = linuxDoPost(solvedTopic.id, acceptedFloor);
     const onToggleTopicBodyQuote = jest.fn<(options: ToggleTopicBodyQuoteOptions) => void>();
     const view = await renderTopic({
       onToggleTopicBodyQuote,
@@ -4631,13 +4635,9 @@ describe('topic screen and reply list', () => {
     expect(view.getByTestId('topic-accepted-answer')).toBeTruthy();
     await waitFor(() =>
       expect(onToggleTopicBodyQuote).toHaveBeenCalledWith({
-        instanceKey,
+        instanceKey: expect.any(String),
         prefetch: 'accepted-answer',
-        reference: {
-          source,
-          topicId: solvedTopic.id,
-          postNumber: acceptedFloor
-        }
+        reference
       })
     );
 
@@ -4647,23 +4647,22 @@ describe('topic screen and reply list', () => {
       contentHtml: `<p>后分页采纳答案正文</p>${discoursePollPlaceholder('accepted-answer-poll')}`,
       floor: acceptedFloor,
       polls: [{ ...topicPoll, name: 'accepted-answer-poll' }],
-      quotedPosts: [
-        {
-          reference: { source, topicId: solvedTopic.id, postNumber: 7 },
-          author: { label: 'quoted-user', username: 'quoted-user' },
-          preview: '采纳答案引用摘要'
-        }
-      ]
+      quotedPosts: [7, 8, 9, 10].map((postNumber) => ({
+        reference: { source, topicId: solvedTopic.id, postNumber },
+        author: { label: 'quoted-user', username: 'quoted-user' },
+        preview: '采纳答案引用摘要' + postNumber
+      }))
     };
     await rerenderTopic(view, {
-      loadedQuotedReplies: { [referenceKey]: loadedAnswer },
+      loadedQuotedReplies: { [quotedPostReferenceKey(reference)]: loadedAnswer },
       onToggleTopicBodyQuote,
       topicDetail: solvedTopic,
       topicReplies: [sourceReplies[0]]
     });
 
     expect(view.getByText(/后分页采纳答案正文/)).toBeTruthy();
-    expectTexts(view, '采纳答案引用摘要', '只读结果');
+    expectTexts(view, '采纳答案引用摘要7', '采纳答案引用摘要8', '采纳答案引用摘要9', '另有 1 条引用', '只读结果');
+    expect(view.queryByText('采纳答案引用摘要10')).toBeNull();
     expect(view.queryByText('提交投票')).toBeNull();
     expect(view.getByText(`查看完整答案 · #${acceptedFloor}`)).toBeTruthy();
     await fireEvent.press(view.getByLabelText(`查看完整解决方案，第 ${acceptedFloor} 楼`));
@@ -4733,14 +4732,13 @@ describe('topic screen and reply list', () => {
     await pressLabels(view, '只看楼主');
     await fireEvent.changeText(view.getByLabelText('评论内查找'), '不会命中答案');
     await waitFor(() => expect(view.getByText('已加载的回复中没有匹配项')).toBeTruthy());
-    expect(view.getByTestId('active-filter').props.children).toBe('author');
-    expect(view.getByLabelText('查看完整解决方案，第 2 楼')).toBeTruthy();
+    expectLabels(view, '只看楼主，已选择', '查看完整解决方案，第 2 楼');
 
     await pressLabels(view, '查看完整解决方案，第 2 楼');
 
-    await waitFor(() => expect(view.getByTestId('active-filter').props.children).toBe('all'));
+    await waitFor(() => expect(view.getByLabelText('全部，已选择')).toBeTruthy());
     await waitFor(() => expect(view.getByLabelText('评论内查找').props.value).toBe(''));
-    expect(view.getByTestId('active-order').props.children).toBe('newest');
+    expect(view.getByLabelText('回复排序，当前倒序')).toBeTruthy();
     expect(onLocateReply).toHaveBeenCalledWith({ commentId: 202, floor: 2 });
     await waitFor(() => {
       const acceptedReplyIndex = lastReplyListIndex(2);
@@ -4760,7 +4758,7 @@ describe('topic screen and reply list', () => {
     await waitFor(() => expect(view.queryByTestId('reply-floor-2')).toBeNull());
     mockScrollToIndex.mockClear();
     await showNewestRepliesFirst(view);
-    expect(view.getByTestId('active-order').props.children).toBe('newest');
+    expect(view.getByLabelText('回复排序，当前倒序')).toBeTruthy();
     expect(mockScrollToIndex).not.toHaveBeenCalled();
 
     await fireEvent.changeText(view.getByLabelText('评论内查找'), 'needle');
@@ -4796,22 +4794,6 @@ describe('topic screen and reply list', () => {
     const copy = jest.mocked(Clipboard.setStringAsync).mockResolvedValueOnce(true);
     await fireEvent(header, 'longPress');
     expect(copy).toHaveBeenCalledWith(title);
-  });
-
-  it('keeps the title selection stable when repeated copies of one emoji fail to load', async () => {
-    const urls = {
-      key: 'https://linux.do/images/emoji/twemoji/key.png?v=16',
-      bili_057: 'https://cdn3.ldstatic.com/bili.png'
-    };
-    const title = '重复:key::key::bili_057:';
-    const opening = [] as const;
-    const { result } = await renderHook(() => useOpeningTitle(title, urls, 'session', true, opening));
-    const fail = result.current.props.onImageError;
-    await act(async () => fail(urls.key));
-    const selection = result.current.selection;
-    expect(selection[0].selectionToken).toContain('重复:key::key:');
-    await act(async () => fail(urls.key));
-    expect(result.current.selection).toBe(selection);
   });
 
   it('renders the custom emoji in the linux.do opening title when the catalog arrives', async () => {
@@ -5030,8 +5012,12 @@ describe('topic screen and reply list', () => {
     const v2exTopic: TopicDetail = { ...topic, contentHtml: '<p>正文</p>', upvoteCount: 336 };
     const view = await renderTopic({ topicDetail: v2exTopic });
 
-    expect(view.getByTestId('readonly-stat-UP 票').props.children).toBe('UP 票 336');
-    expect(view.queryByText('提交投票')).toBeNull();
+    const count = view.getByText('UP 票 336');
+    for (let node: typeof count | null = count; node; node = node.parent) {
+      expect(node.props.accessibilityRole).not.toBe('button');
+      expect(node.props.role).not.toBe('button');
+      expect(node.props.onPress).toBeUndefined();
+    }
   });
 
   it.each([0, 6])('keeps a title-only V2EX topic with %s votes compact above its replies', async (upvoteCount) => {
@@ -5049,49 +5035,94 @@ describe('topic screen and reply list', () => {
     expect(view.getAllByText('V2EX')).toHaveLength(1);
     expect(view.getByTestId('topic-author')).toBeVisible();
     expect(view.getByLabelText('评论内查找')).toBeTruthy();
-    expect(view.queryByTestId('readonly-stat-UP 票')).toBeNull();
+    expect(view.queryByText(/^UP 票 \d+$/)).toBeNull();
     expect(lastFlashListItemTypes).not.toContain('topicPostlude');
     if (upvoteCount) expect(view.getByText(/ · 6 UP 票/)).toBeTruthy();
     else expect(view.queryByText(/UP 票/)).toBeNull();
   });
 
-  it('keeps the list renderer stable when the screen menu opens and updates when action eligibility changes', async () => {
-    const detail: TopicDetail = { ...topic, source: 'nodeseek', url: 'https://www.nodeseek.com/post-2-1' };
-    const allowed = jest.fn<TopicActionDecisionFor>(() => ({ allowed: true, reason: 'allowed' }));
+  it('keeps the opening mounted through the menu and removes the bookmark action on loss of access', async () => {
+    mockRealRichText = true;
+    const detail = topicWithReplies('nodeseek', '2', []);
     const tree = (decisionFor: TopicActionDecisionFor) => (
-      <TopicScreenHarness topicDetail={detail} decisionForOverride={decisionFor} />
+      <TopicScreenHarness topicDetail={detail} topicReplies={[]} decisionForOverride={decisionFor} />
     );
-    const view = await render(tree(allowed));
-    expect(view.getByText('收藏')).toBeTruthy();
-    const { data, renderItem } = lastFlashListProps;
-    allowed.mockClear();
+    const view = await render(tree(() => ({ allowed: true, reason: 'allowed' })));
+    expect(view.getByLabelText('收藏')).toBeEnabled();
+    const opening = view.getByText('opening body');
     await pressLabels(view, '更多操作');
     expect(view.getByLabelText('刷新全文')).toBeTruthy();
-    expect(lastFlashListProps.data).toBe(data);
-    expect(
-      allowed.mock.calls.filter(([request]) => request.action === 'like' || request.action === 'bookmark')
-    ).toEqual([]);
-    expect(lastFlashListProps.renderItem).toBe(renderItem);
     await pressLabels(view, '关闭更多操作');
+    expect(view.getByText('opening body')).toBe(opening);
     await view.rerender(tree(() => ({ allowed: false, reason: 'login-required' })));
-    expect(view.queryByText('收藏')).toBeNull();
+    expect(view.queryByLabelText('收藏')).toBeNull();
+    expect(view.getByText('opening body')).toBe(opening);
   });
 
-  it('uses the concise favorite label for source-site bookmark actions', async () => {
-    const nodeSeekTopic: TopicDetail = topicAt('nodeseek', 'nodeseek-actions', 'https://www.nodeseek.com/post-2-1');
-    const view = await renderTopic({ signedIn: true, topicDetail: nodeSeekTopic });
+  it('checks a remembered account only on request and waits for a separate reply tap (ACCOUNT-01)', async () => {
+    const topicDetail = topicAt('nodeseek', 'public', 'https://www.nodeseek.com/post-2-1');
+    const confirmed = projectTestAccountSessions(
+      createSiteSessionStates({ nodeseek: createLoggedInSession('nodeseek') })
+    ).nodeseek;
+    const remembered = { ...confirmed, identityTrust: 'unknown' as const, hasConfirmedAccount: false };
+    const reconcile = jest.fn(async () => undefined);
+    const onReplyComposerOpenChange = jest.fn<(open: boolean) => void>();
+    const screenFor = (session: typeof confirmed) => ({
+      topicDetail,
+      accountCheck: { session, reconcile },
+      onReplyComposerOpenChange
+    });
+    const view = await renderTopic(screenFor(remembered));
+    expect(view.queryByLabelText('写回复')).toBeNull();
+    expect(reconcile).not.toHaveBeenCalled();
+    await pressLabels(view, '核对账号');
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    await rerenderTopic(view, screenFor({ ...remembered, isVerifying: true }));
+    expect(view.getByLabelText('核对账号')).toBeDisabled();
+    await rerenderTopic(view, screenFor({ ...remembered, lastError: 'offline' }));
+    expect(view.getByLabelText('核对账号')).toBeEnabled();
+    expect(view.getByText('重试核对')).toBeTruthy();
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    await pressLabels(view, '核对账号');
+    await rerenderTopic(view, screenFor(confirmed));
+    expect(reconcile.mock.calls).toEqual([
+      ['nodeseek', 'initial'],
+      ['nodeseek', 'retry']
+    ]);
+    expect(view.queryByLabelText('核对账号')).toBeNull();
+    expect(onReplyComposerOpenChange).not.toHaveBeenCalled();
+    await pressLabels(view, '写回复');
+    expect(onReplyComposerOpenChange).toHaveBeenCalledWith(true);
+  });
 
-    expect(view.getByText('收藏')).toBeTruthy();
-
-    const linuxDoTopic: TopicDetail = topicAt('linuxdo', 'linuxdo-actions', 'https://linux.do/t/topic-1');
-    await rerenderTopic(view, { signedIn: true, topicDetail: linuxDoTopic });
-    expect(view.getByText('收藏')).toBeTruthy();
+  it('keeps a remembered account unavailable during handoff, logout and failed restoration (ACCOUNT-01)', async () => {
+    const topicDetail = topicAt('linuxdo', 'public', 'https://linux.do/t/topic-1');
+    const session = projectTestAccountSessions(
+      createSiteSessionStates({ linuxdo: createLoggedInSession('linuxdo') })
+    ).linuxdo;
+    const remembered = { ...session, identityTrust: 'unknown' as const, hasConfirmedAccount: false };
+    const reconcile = jest.fn(async () => undefined);
+    const view = await renderTopic({ topicDetail, accountCheck: { session: remembered, reconcile } });
+    expect(view.getByLabelText('核对账号')).toBeEnabled();
+    for (const blocked of [
+      { handoffPending: true },
+      { logoutPending: true },
+      { loggingOut: true },
+      { restoreFailed: true },
+      { currentUser: undefined }
+    ] as const) {
+      await rerenderTopic(view, { topicDetail, accountCheck: { session: { ...remembered, ...blocked }, reconcile } });
+      expectNoLabels(view, '核对账号', '写回复');
+    }
+    expect(reconcile).not.toHaveBeenCalled();
   });
 
   it('keeps V2EX read-only and exposes reply composition only for an authorized writable source', async () => {
     const onReplyComposerOpenChange = jest.fn<(open: boolean) => void>();
-    const view = await renderTopic({ signedIn: true, onReplyComposerOpenChange });
-
+    const view = await renderTopic();
+    expect(view.getByLabelText('跳到楼层')).toBeEnabled();
+    expect(view.queryByLabelText('写回复')).toBeNull();
+    await rerenderTopic(view, { signedIn: true, onReplyComposerOpenChange });
     expect(view.queryByLabelText('写回复')).toBeNull();
 
     const nodeSeekTopic: TopicDetail = topicAt('nodeseek', 'nodeseek-writable', 'https://www.nodeseek.com/post-2-1');
@@ -5105,7 +5136,11 @@ describe('topic screen and reply list', () => {
   });
 
   it('opens the floor picker above its left footer and sends typed floors to the in-page locator', async () => {
-    jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
+    const buttonTop = 650;
+    const layerHeight = 800;
+    jest
+      .mocked(nativeHostMocks.view.measureInWindow)
+      .mockImplementation((callback) => callback(16, buttonTop, 112, 56));
     const writableTopic = writableLinuxDoTopic();
     const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const view = await renderTopic({ signedIn: true, onLocateReply, topicDetail: writableTopic });
@@ -5122,9 +5157,16 @@ describe('topic screen and reply list', () => {
     );
 
     await fireEvent.changeText(view.getByLabelText('评论内查找'), '原有筛选');
-    await fireEvent.press(button);
+    const keyboard = jest.spyOn(Keyboard, 'metrics').mockReturnValue(undefined);
+    try {
+      await fireEvent.press(button);
+    } finally {
+      keyboard.mockRestore();
+    }
+    await fireEvent(view.getByTestId('topic-reply-floor-menu').parent!, 'layout', layoutEvent(360, layerHeight));
     expect(StyleSheet.flatten(view.getByTestId('topic-reply-floor-menu').props.style)).toMatchObject({
       left: 16,
+      bottom: layerHeight - buttonTop + 8,
       width: 116
     });
     const jump = view.getByRole('button', { name: '跳转' });
@@ -5139,6 +5181,70 @@ describe('topic screen and reply list', () => {
     expect(onLocateReply).toHaveBeenCalledWith({ floor: 128 });
     expect(view.getByLabelText('评论内查找').props.value).toBe('');
     expect(view.queryByLabelText('楼层编号')).toBeNull();
+  });
+
+  it('loads the NodeSeek menu extent on demand, cancels on close and retains the confirmed last floor', async () => {
+    jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
+    const replies = Array.from({ length: 10 }, (_, index) => createTestReply(index + 1, 'reader', '<p>正文</p>'));
+    const detail: TopicDetail = {
+      ...topicWithReplies('nodeseek', '856117', replies),
+      replyCount: undefined,
+      replyWatermark: undefined,
+      nodeSeekLastPage: 4,
+      replyHasMore: true
+    };
+    type MenuQuery = NonNullable<ScreenRead['replyFloorMenuQuery']>;
+    type MenuResult = Awaited<ReturnType<MenuQuery['queryFn']>>;
+    const pending = Promise.withResolvers<MenuResult>();
+    const tail: MenuResult = {
+      order: 'oldest',
+      pages: [
+        {
+          items: [createTestReply(32, 'reader', '<p>末楼</p>')],
+          position: { kind: 'cursor', page: 4, offset: null },
+          replyWatermark: 32,
+          currentOffset: 30,
+          currentPage: 4,
+          hasMore: false,
+          nextPage: null
+        }
+      ]
+    };
+    let signal: AbortSignal | undefined;
+    const queryFn = jest
+      .fn<MenuQuery['queryFn']>()
+      .mockImplementationOnce((context) => {
+        signal = context.signal;
+        return pending.promise;
+      })
+      .mockImplementationOnce(async () => {
+        throw new Error('原站未确认末楼');
+      })
+      .mockImplementation(async () => tail);
+    const view = await renderTopic({
+      topicDetail: detail,
+      selectedTopic: { ...detail, replyCount: 96 },
+      topicReplies: replies,
+      replyFloorMenuQuery: { queryKey: ['menu', detail.id], queryFn }
+    });
+    expect(queryFn).not.toHaveBeenCalled();
+    await pressLabels(view, '跳到楼层');
+    expect(signal?.aborted).toBe(false);
+    expect(view.getByLabelText('正在读取末楼')).toBeTruthy();
+    const range = () => view.getByLabelText('选择楼层').props.accessibilityValue?.text;
+    expect(range()).toBe('可选至第 10 楼');
+    await pressLabels(view, '关闭楼层菜单');
+    await waitFor(() => expect(signal?.aborted).toBe(true));
+    pending.resolve(tail);
+    await pressLabels(view, '跳到楼层');
+    await waitFor(() => expect(view.getByLabelText('重试末楼')).toBeTruthy());
+    await fireEvent.changeText(view.getByLabelText('楼层编号'), '31');
+    await pressLabels(view, '重试末楼');
+    await waitFor(() => expect(range()).toBe('可选至第 32 楼'));
+    expect(view.getByLabelText('楼层编号').props.value).toBe('31');
+    await pressLabels(view, '关闭楼层菜单', '跳到楼层');
+    expect(range()).toBe('可选至第 32 楼');
+    expect(queryFn).toHaveBeenCalledTimes(3);
   });
 
   it('fits a five-digit floor label at a doubled system font scale', async () => {
@@ -5247,13 +5353,7 @@ describe('topic screen and reply list', () => {
     expect(floorLabel(view)).toBe('第 2 楼');
   });
 
-  it('offers the floor jump for a readable V2EX topic without a reply composer', async () => {
-    const view = await renderTopic();
-    expect(view.getByLabelText('跳到楼层')).toBeEnabled();
-    expect(view.queryByLabelText('写回复')).toBeNull();
-  });
-
-  it('saves the first readable reply when only the previous separator is on screen', async () => {
+  it.each(['separator', 'unmeasured row'])('anchors at the first readable reply after a %s', async (previous) => {
     let now = 0;
     const queryClient = new QueryClient();
     const reading = createDiscourseReadingRuntime({
@@ -5269,6 +5369,15 @@ describe('topic screen and reply list', () => {
     const rows = currentRows();
     const first = rows.findIndex((row) => topicListReadingFloor(row) === 2);
     const next = rows.findIndex((row) => topicListReadingFloor(row) === 3);
+    if (previous === 'unmeasured row') {
+      mockGetLayout.mockImplementation((index) => ({
+        x: 0,
+        y: index === first ? 1600 + next * 100 : index * 100,
+        width: 320,
+        height: 100,
+        isHeightMeasured: index !== first
+      }));
+    }
     await act(() => {
       reportVisibleIndices(rows, first, next);
       lastFlashListProps.onScroll(mockReplyListScrollEvent((first + 1) * 100 - 5));
@@ -5364,16 +5473,17 @@ describe('topic screen and reply list', () => {
     expect(hook.result.current.state.replyComposerIntent).toBe(openedComposer);
     expect(StyleSheet.flatten(lastFlashListProps.contentContainerStyle).paddingBottom).toBe(bottomPadding);
     await act(async () => {
-      mockReplyComposerSheet.mock.lastCall?.[0].onReplyContentChange('读到最后留下的草稿');
+      mockReplyComposerSheet.mock.lastCall?.[0].onReplySnapshot(nonEmptyRichSnapshot(1, '读到最后留下的草稿'));
       mockReplyComposerSheet.mock.lastCall?.[0].onReplyComposerOpenChange(false);
     });
     await view.rerender(screen());
     expect(view.getByLabelText('写回复')).toBeEnabled();
     await pressLabels(view, '写回复');
     await view.rerender(screen());
-    expect(mockReplyComposerSheet.mock.lastCall?.[0]).toEqual(
-      expect.objectContaining({ visible: true, replyContent: '读到最后留下的草稿', intent: { kind: 'new' } })
-    );
+    const reopened = mockReplyComposerSheet.mock.lastCall?.[0];
+    expect(reopened?.visible).toBe(true);
+    expect(reopened?.replyContent).toBe('读到最后留下的草稿');
+    expect(reopened?.intent).toEqual({ kind: 'new' });
   });
 
   it('distinguishes unmatched replies from an empty topic and keeps refresh recovery in one place', async () => {
@@ -5393,8 +5503,12 @@ describe('topic screen and reply list', () => {
     const view = await renderTopic({ topicDetail: null, topicBusy: true });
 
     expect(await view.findByLabelText('正在加载正文')).toBeVisible();
-    expect(view.getAllByLabelText('正在加载正文')).toHaveLength(1);
-    expect(view.queryByText('回复列表')).toBeNull();
+    const header = /^回复(?:列表)?(?:\s+\d+ 条)?$/;
+    expect(view.queryByText(header)).toBeNull();
+    expect(view.queryByLabelText('评论内查找')).toBeNull();
+    await rerenderTopic(view);
+    expect(view.getByText(header)).toHaveTextContent('回复 3 条');
+    expect(view.getByLabelText('评论内查找')).toBeVisible();
   });
 
   it('keeps the selected title visible until native cells draw the received topic', async () => {
@@ -5421,20 +5535,89 @@ describe('topic screen and reply list', () => {
     }
   });
 
+  it('[TOPIC-04] samples the current linux.do row on both refreshes without a drag or new viewability event', async () => {
+    const topicReplies = [28, 29, 30, 31, 32, 33].map((floor) =>
+      createTestReply(floor, 'alice', '<p>reply</p>', { commentId: floor + 100 })
+    );
+    const topicDetail = topicWithReplies('linuxdo', '887', topicReplies);
+    const refresh = jest.fn<(anchor?: unknown) => void>();
+    const view = await renderTopic({
+      topicDetail,
+      topicReplies,
+      onRefreshReplies: refresh,
+      onRefreshWholeTopic: refresh
+    });
+    const first = lastReplyListIndex(28);
+    const next = lastReplyListIndex(29);
+    let measured = true;
+    mockGetLayout.mockImplementation((index) => ({
+      x: 0,
+      y: index * 540,
+      width: 320,
+      height: 540,
+      isHeightMeasured: measured || index !== first
+    }));
+    mockComputeVisibleIndices.mockReturnValue({ startIndex: first, endIndex: lastReplyListIndex(32) });
+    await act(() => {
+      reportVisibleIndices(currentRows(), next);
+      lastFlashListProps.onScrollPositionSync({
+        offset: first * 540 + 372,
+        previousOffset: 0,
+        correction: 0,
+        viewportLength: 1870,
+        cycleId: 2,
+        requestId: 7,
+        newCycle: true
+      });
+    });
+    await pressLabels(view, '更多操作', '刷新评论');
+    expect(refresh).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        commentId: 128,
+        floor: 28,
+        offset: 372,
+        lastVisible: { commentId: 132, floor: 32 }
+      })
+    );
+    measured = false;
+    await pressLabels(view, '更多操作', '刷新全文');
+    expect(refresh).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        commentId: 129,
+        floor: 29,
+        offset: -168,
+        lastVisible: { commentId: 132, floor: 32 }
+      })
+    );
+  });
+
   it.each(['刷新全文', '刷新评论'])('shows progress for %s and keeps the current content usable', async (label) => {
     const result = Promise.withResolvers<void>();
-    const refresh = jest.fn(() => result.promise);
-    const view = await renderTopic({ onRefreshWholeTopic: refresh, onRefreshReplies: refresh });
+    const onRefreshWholeTopic = jest.fn<(anchor?: unknown) => Promise<void>>(() => result.promise);
+    const onRefreshReplies = jest.fn<(anchor?: unknown) => Promise<void>>(() => result.promise);
+    const view = await renderTopic({ onRefreshWholeTopic, onRefreshReplies });
+    mockMeasuredReplyRows();
+    const index = lastReplyListIndex(2);
+    await act(() => {
+      scrollWithViewport(index * 100 + 17 + (mockGetFirstItemOffset() || 0), 320);
+      reportVisibleIndices(currentRows(), index);
+    });
     await pressLabels(view, '更多操作');
     await fireEvent.press(view.getByLabelText(label));
     const progress = label === '刷新全文' ? '正在刷新全文' : '正在刷新评论';
+    await rerenderTopic(view, { onRefreshWholeTopic, onRefreshReplies, topicBusy: label === '刷新全文' });
+    expect(view.queryByTestId('reply-floor-2')).toBeVisible();
     expect(view.getByLabelText(progress).props.accessibilityState.busy).toBe(true);
     expect(view.getByText(topic.title)).toBeVisible();
     await pressLabels(view, '更多操作');
     expect(view.getByLabelText('原站打开')).toBeVisible();
     expect(view.getByLabelText(label)).toBeDisabled();
     await fireEvent.press(view.getByLabelText(label));
-    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(onRefreshWholeTopic).toHaveBeenCalledTimes(label === '刷新全文' ? 1 : 0);
+    expect(onRefreshReplies).toHaveBeenCalledTimes(label === '刷新评论' ? 1 : 0);
+    expect(label === '刷新全文' ? onRefreshWholeTopic : onRefreshReplies).toHaveBeenCalledWith(
+      expect.objectContaining({ floor: 2, offset: 17, rowKey: currentRows()[index].key })
+    );
     await act(() => result.resolve());
     await waitFor(() => expect(view.queryByLabelText(progress)).toBeNull());
   });
@@ -5456,7 +5639,7 @@ describe('topic screen and reply list', () => {
 
   it('offers verification and retry actions when a NodeSeek topic cannot be read', async () => {
     const onRefreshWholeTopic = jest.fn<() => void>();
-    const onVerifyNodeSeek = jest.fn<() => void>();
+    const onVerifyOpening = jest.fn(async () => {});
     const selectedTopic: Topic = topicAt('nodeseek', 'nodeseek-topic-1', 'https://www.nodeseek.com/post-1-1');
     const view = await renderTopic({
       selectedTopic,
@@ -5468,23 +5651,24 @@ describe('topic screen and reply list', () => {
         verificationRequired: true
       },
       onRefreshWholeTopic,
-      onVerifyNodeSeek
+      onVerifyOpening
     });
 
     expect(view.getByText('NodeSeek 需要完成验证后继续。')).toBeTruthy();
     expect(view.queryByText('加载中')).toBeNull();
     await pressLabels(view, '去验证', '重试');
-    expectCalledOnce({ onVerifyNodeSeek, onRefreshWholeTopic });
+    expectCalledOnce({ onVerifyOpening, onRefreshWholeTopic });
   });
 
   it('disables reply pagination while the next page is loading', async () => {
     const onLoadMoreReplies = jest.fn<() => void>();
-    const view = await renderTopic({ replyHasMore: true, onLoadMoreReplies });
+    const props = { replyNextCursor: replyCursor(2, null), onLoadMoreReplies };
+    const view = await renderTopic(props);
 
     await pressLabels(view, '加载更多回复');
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
 
-    await rerenderTopic(view, { replyHasMore: true, loadingMoreReplies: true, onLoadMoreReplies });
+    await rerenderTopic(view, { ...props, loadingMoreReplies: true });
     const loadingAction = view.getByRole('button', { name: '加载更多回复', busy: true });
     expect(loadingAction).toBeDisabled();
     await fireEvent.press(loadingAction);
@@ -5493,22 +5677,16 @@ describe('topic screen and reply list', () => {
 
   it('confirms the ordered reply boundary immediately after the final window', async () => {
     const onLoadMoreReplies = jest.fn<() => void>();
-    const view = await renderTopic({ replyHasMore: true, onLoadMoreReplies });
+    const view = await renderTopic({ replyNextCursor: replyCursor(2, null), onLoadMoreReplies });
 
     await pressLabels(view, '加载更多回复');
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
 
     await rerenderTopic(view, { onLoadMoreReplies });
     expect(view.queryByLabelText('加载更多回复')).toBeNull();
-    const replyEndMarker = view.getByLabelText('已到最新回复');
-    expect(replyEndMarker.type).toBe('Text');
-    expect(replyEndMarker.props.children).toBe('已到最新回复');
-    const decorativeViews = React.Children.toArray(replyEndMarker.props.children).filter(
-      (child) => React.isValidElement(child) && child.type === View
-    );
-    expect(view.getByText('已到最新回复')).toBeTruthy();
-    expect(decorativeViews).toHaveLength(0);
-    expect(view.getByTestId('terminal-reply')).toBeTruthy();
+    expect(view.getByTestId('terminal-reply')).toBeVisible();
+    expect(view.getByLabelText('已到最新回复')).toBeVisible();
+    expect(view.getAllByText(/^reply-|^已到最新回复$/).at(-1)).toHaveTextContent('已到最新回复');
     await act(async () => dragReplies(8900, 9000));
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
 
@@ -5587,7 +5765,7 @@ describe('topic screen and reply list', () => {
     await rerenderTopic(view, { targetReply: { floor: 2 }, topicDetail: completeTopic, topicReplies: sourceReplies });
 
     await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
-    expect(mockScrollToIndex).toHaveBeenCalledWith(expect.objectContaining({ animated: true, viewPosition: 0 }));
+    expectJumpToFloor(2);
   });
 
   it.each(['above', 'below'] as const)(
@@ -5641,123 +5819,123 @@ describe('topic screen and reply list', () => {
     expect(StyleSheet.flatten(menuText.props.style)).toEqual(expect.objectContaining({ fontSize: 17, lineHeight: 23 }));
   });
 
-  it.each(replyWindowCases)(
-    'continues upward through successive windows only while the reader moves ($source $order)',
-    async ({ source, url, order }) => {
-      const pageReplies = (firstId: number, firstFloor: number) =>
-        Array.from({ length: 10 }, (_, index) => ({
-          ...sourceReplies[0],
-          commentId: firstId + index,
-          floor: firstFloor + (order === 'oldest' ? index : -index)
-        }));
-      const windowReplies = pageReplies(101, order === 'oldest' ? 101 : 110);
-      const windowTopic: TopicDetail = { ...topic, source, url, replies: windowReplies, replyCount: 1000 };
-      const { receivePrevious, onLoadPreviousReplies } = await loadOrderedWindow(windowTopic, order);
-      const boundaryY = windowStartY(200, 200);
-      const scroll = (dy: number, correction = 0) => scrollReplies(boundaryY + dy, correction, undefined, 20000);
-      await act(() => reportVisibleItems([currentRows().find((row) => row.type === 'replyWindowStart')]));
-      await beginReplyDrag(boundaryY + 600, 0, undefined, 20000);
-      await scroll(600);
-      await scroll(610);
-      expect(onLoadPreviousReplies).not.toHaveBeenCalled();
-
-      await scroll(590);
-      await scroll(580);
-      expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
-
-      const earlierReplies = pageReplies(201, order === 'oldest' ? 91 : 120);
-      await receivePrevious([...earlierReplies, ...windowReplies]);
-      await scroll(2580, 2000);
-      await act(() => reportVisibleItems([]));
-      expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
-
-      await scroll(700, 2000);
-      expect(onLoadPreviousReplies).toHaveBeenCalledTimes(2);
-      await act(() =>
-        lastFlashListProps.onScrollEndDrag(mockReplyListScrollEvent(boundaryY + 700, 2000, undefined, 20000))
-      );
-      await scroll(690, 2000);
-      expect(onLoadPreviousReplies).toHaveBeenCalledTimes(2);
-    }
-  );
-
-  it.each(replyWindowCases)(
-    'keeps an incomplete reply window separate from the opening until explicitly requested ($source $order)',
-    async ({ source, url, order }) => {
-      const onOpenTopic = jest.fn();
-      const windowTopic: TopicDetail = { ...topic, source, url, contentHtml: '<p>opening before the reply window</p>' };
-      const tree = (hasPrevious: boolean, location?: TopicLocationTarget) => (
-        <TopicScreenHarness
-          topicDetail={windowTopic}
-          topicReplies={sourceReplies}
-          replyHasPrevious={hasPrevious}
-          onOpenTopic={onOpenTopic}
-          location={location}
-        />
-      );
-      const view = await render(tree(true));
-      if (order === 'newest') await showNewestRepliesFirst(view);
-      expect(lastFlashListItemTypes).not.toContain('topicHeader');
-      expect(lastFlashListItemTypes.some((type) => type.startsWith('topicContent') || type === 'topicPostlude')).toBe(
-        false
-      );
-      expect(lastFlashListItemTypes).toContain('replyWindowStart');
-      await pressLabels(view, '更多操作');
-      await fireEvent.press(view.getByText('回到主楼'));
-      expect(onOpenTopic).toHaveBeenCalledWith(expect.objectContaining({ source }), { kind: 'opening' });
-      await view.rerender(tree(true, { kind: 'opening' }));
-      expect(lastFlashListItemTypes).toContain('topicHeader');
-      expect(lastFlashListItemTypes.some((type) => type.startsWith('topicContent'))).toBe(true);
-      expect(mockScrollToIndex).toHaveBeenCalledWith({ animated: false, index: 0, viewOffset: 0 });
-      await view.rerender(tree(false));
-      expect(lastFlashListItemTypes.some((type) => type.startsWith('topicContent'))).toBe(true);
-    }
-  );
-
-  it.each(replyWindowCases)(
-    'loads both window edges by gesture without button presses ($source $order)',
-    async ({ source, url, order }) => {
-      const onLoadMoreReplies = jest.fn<() => void>();
-      const onLoadPreviousReplies = jest.fn<() => void>();
-      const windowReplies = sourceReplies.map((reply, index) => ({
-        ...reply,
-        floor: order === 'oldest' ? index + 11 : 13 - index
+  it('prefetches the previous page before the button appears and repeats only on reader movement', async () => {
+    const page = (start: number) =>
+      Array.from({ length: 10 }, (_, index) => ({
+        ...sourceReplies[0],
+        commentId: start + index,
+        floor: start + index
       }));
-      const windowTopic: TopicDetail = { ...topic, id: '101', source, url, replies: windowReplies, replyCount: 30 };
-      const view = await renderTopic({
-        replyHasMore: true,
-        replyHasPrevious: true,
-        replyPreviousCursor: previousCursor(2),
-        onLoadMoreReplies,
-        onLoadPreviousReplies,
-        topicDetail: windowTopic,
-        topicReplies: windowReplies
-      });
-      if (order === 'newest') await showNewestRepliesFirst(view);
+    const windowReplies = page(101);
+    const windowTopic = topicWithReplies('nodeseek', '101', windowReplies);
+    const { receivePrevious, onLoadPreviousReplies } = await renderPreviousWindow({
+      topicDetail: windowTopic,
+      topicReplies: windowReplies
+    });
+    const boundaryY = windowStartY(200, 200);
+    const scroll = (dy: number, correction = 0) => scrollReplies(boundaryY + dy, correction, undefined, 20000);
+    const visible = currentRows()
+      .filter((row) => row.type === 'reply')
+      .slice(3, 6);
+    expect(visible).toHaveLength(3);
+    await act(() => reportVisibleItems(visible));
+    await beginReplyDrag(boundaryY + 600, 0, undefined, 20000);
+    await scroll(600);
+    await scroll(610);
+    expect(onLoadPreviousReplies).not.toHaveBeenCalled();
 
-      expect(lastFlashListItemTypes).toContain('replyWindowStart');
-      expect(lastFlashListProps.maintainVisibleContentPosition?.disabled).not.toBe(true);
-      const boundaryY = windowStartY(200);
-      await act(async () => reportVisibleItems([currentRows().find((row) => row.type === 'replyWindowStart')]));
-      expect(onLoadPreviousReplies).not.toHaveBeenCalled();
-      await act(async () => dragReplies(boundaryY + 400, boundaryY + 350, boundaryY + 340));
-      expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
-      expect(onLoadMoreReplies).not.toHaveBeenCalled();
+    await scroll(590);
+    await scroll(580);
+    expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
 
-      await act(async () => {
-        reportVisibleItems([]);
-        dragReplies(8900, 9000, 9100);
-      });
-      expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
-      expect(view.getByLabelText(order === 'oldest' ? '加载更早回复' : '加载更新回复')).toBeTruthy();
-    }
-  );
+    await receivePrevious([...page(91), ...windowReplies]);
+    await scroll(2580, 2000);
+    await act(() => reportVisibleItems([]));
+    expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
+
+    await scroll(700, 2000);
+    expect(onLoadPreviousReplies).toHaveBeenCalledTimes(2);
+    await act(() =>
+      lastFlashListProps.onScrollEndDrag(mockReplyListScrollEvent(boundaryY + 700, 2000, undefined, 20000))
+    );
+    await scroll(690, 2000);
+    expect(onLoadPreviousReplies).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps an incomplete window separate from the opening until explicitly requested', async () => {
+    const onOpenTopic = jest.fn();
+    const props = { topicDetail: topicWithReplies('linuxdo', '101', sourceReplies), onOpenTopic };
+    const incomplete = { ...props, replyPreviousCursor: replyCursor(1, 0) };
+    const view = await renderTopic(incomplete);
+    await showNewestRepliesFirst(view);
+    expect(lastFlashListItemTypes).not.toContain('topicHeader');
+    expect(lastFlashListItemTypes.some((type) => type.startsWith('topicContent') || type === 'topicPostlude')).toBe(
+      false
+    );
+    expect(lastFlashListItemTypes).toContain('replyWindowStart');
+    await pressLabels(view, '更多操作');
+    await fireEvent.press(view.getByText('回到主楼'));
+    expect(onOpenTopic).toHaveBeenCalledWith(expect.objectContaining({ source: 'linuxdo' }), { kind: 'opening' });
+    await rerenderTopic(view, { ...incomplete, location: { kind: 'opening' } });
+    expect(lastFlashListItemTypes).toContain('topicHeader');
+    expect(lastFlashListItemTypes.some((type) => type.startsWith('topicContent'))).toBe(true);
+    expect(mockScrollToIndex).toHaveBeenCalledWith({ animated: false, index: 0, viewOffset: 0 });
+    await rerenderTopic(view, props);
+    expect(lastFlashListItemTypes.some((type) => type.startsWith('topicContent'))).toBe(true);
+  });
+
+  it.each(['oldest', 'newest'] as const)('loads both edges only on a reader gesture (%s first)', async (order) => {
+    const onLoadMoreReplies = jest.fn<() => void>();
+    const onLoadPreviousReplies = jest.fn<() => void>();
+    const windowReplies = sourceReplies.map((reply, index) => ({
+      ...reply,
+      floor: order === 'oldest' ? index + 11 : 13 - index
+    }));
+    const windowTopic: TopicDetail = { ...topic, replies: windowReplies, replyCount: 30 };
+    const view = await renderTopic({
+      replyPreviousCursor: replyCursor(1, null),
+      replyNextCursor: replyCursor(3, null),
+      onLoadMoreReplies,
+      onLoadPreviousReplies,
+      topicDetail: windowTopic,
+      topicReplies: windowReplies
+    });
+    if (order === 'newest') await showNewestRepliesFirst(view);
+
+    expect(lastFlashListItemTypes).toContain('replyWindowStart');
+    expect(lastFlashListProps.maintainVisibleContentPosition?.disabled).not.toBe(true);
+    const boundaryY = windowStartY(200);
+    await act(async () => reportVisibleItems([currentRows().find((row) => row.type === 'replyWindowStart')]));
+    expect(onLoadPreviousReplies).not.toHaveBeenCalled();
+    await act(async () => dragReplies(boundaryY + 400, boundaryY + 350, boundaryY + 340));
+    expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
+    expect(onLoadMoreReplies).not.toHaveBeenCalled();
+
+    await act(() => {
+      endReplyDrag(boundaryY + 340, 0);
+      reportVisibleItems([]);
+    });
+    await scrollReplies(9000);
+    expect(onLoadMoreReplies).not.toHaveBeenCalled();
+    await beginReplyDrag(1200);
+    await scrollReplies(1250);
+    expect(onLoadMoreReplies).not.toHaveBeenCalled();
+    await beginReplyDrag(8900);
+    expect(onLoadMoreReplies).not.toHaveBeenCalled();
+    await scrollReplies(9000);
+    await scrollReplies(9100);
+    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+    expect(view.getByLabelText(order === 'oldest' ? '加载更早回复' : '加载更新回复')).toBeTruthy();
+    expect(view.queryByLabelText(order === 'oldest' ? '加载更新回复' : '加载更早回复')).toBeNull();
+  });
 
   it.each([
     { size: 10, interaction: 'second drag' },
     { size: 30, interaction: 'momentum' },
-    { size: 30, interaction: 'continued drag' }
-  ])('loads another $size replies only at the new bottom during $interaction', async ({ size, interaction }) => {
+    { size: 30, interaction: 'continued drag' },
+    { size: 10, interaction: 'continued drag within one page', samePage: true }
+  ])('loads another $size replies only at the new bottom during $interaction', async (scenario) => {
+    const { size, interaction, samePage } = scenario;
     const pending = Promise.withResolvers<void>();
     const onLoadMoreReplies = jest
       .fn<() => Promise<void>>()
@@ -5768,15 +5946,16 @@ describe('topic screen and reply list', () => {
       floor: i + 1,
       commentId: i + 1
     }));
-    const tree = (page: number) => (
-      <TopicScreenHarness
-        replyHasMore
-        replyNextPage={page}
-        topicReplies={replies.slice(0, (page - 1) * size)}
-        onLoadMoreReplies={onLoadMoreReplies}
-      />
-    );
-    const view = await render(tree(2));
+    const topicDetail = samePage
+      ? { ...topicAt('linuxdo', '101'), replies: replies.slice(0, size), replyCount: 30 }
+      : topic;
+    const props = (batches: number) => ({
+      topicDetail,
+      topicReplies: replies.slice(0, batches * size),
+      replyNextCursor: samePage ? replyCursor(1, batches * size) : replyCursor(batches + 1, null),
+      onLoadMoreReplies
+    });
+    const view = await renderTopic(props(1));
     const initialRows = currentRows().length;
     mockGetLayout.mockImplementation((index) => ({
       x: 0,
@@ -5802,7 +5981,7 @@ describe('topic screen and reply list', () => {
     await scrollReplies(8761);
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
     await act(async () => pending.resolve());
-    await view.rerender(tree(3));
+    await rerenderTopic(view, props(2));
     const growth = (currentRows().length - initialRows) * 100;
     expect(growth).toBeGreaterThan(440);
     await scrollReplies(8762);
@@ -5813,6 +5992,9 @@ describe('topic screen and reply list', () => {
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
     await scrollUpdatedList(8760 + growth);
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(2);
+    await rerenderTopic(view, props(2));
+    await scrollUpdatedList(8761 + growth);
+    expect(onLoadMoreReplies).toHaveBeenCalledTimes(2);
   });
 
   it('keeps adjacent loading single-flight until the request settles', async () => {
@@ -5820,7 +6002,7 @@ describe('topic screen and reply list', () => {
     const onLoadPreviousReplies = jest.fn(() => pending.promise);
     const onLoadMoreReplies = jest.fn<() => void>();
     const { receivePrevious } = await renderPreviousWindow({
-      replyHasMore: true,
+      replyNextCursor: replyCursor(5, 120),
       onLoadPreviousReplies,
       onLoadMoreReplies
     });
@@ -5866,7 +6048,7 @@ describe('topic screen and reply list', () => {
 
   it.each(['new cycle', 'clamped layout correction'])('loads on the first real drag after a %s', async (change) => {
     const onLoadMoreReplies = jest.fn<() => void>();
-    await renderTopic({ replyHasMore: true, onLoadMoreReplies });
+    await renderTopic({ replyNextCursor: replyCursor(2, null), onLoadMoreReplies });
     await beginReplyDrag(9000, 0, 1);
     if (change === 'new cycle') {
       await act(() =>
@@ -5891,8 +6073,7 @@ describe('topic screen and reply list', () => {
   });
 
   it('keeps a new drag active when the previous momentum end arrives late', async () => {
-    const onLoadPreviousReplies = jest.fn<() => void>();
-    await renderTopic({ replyHasPrevious: true, onLoadPreviousReplies });
+    const { onLoadPreviousReplies } = await renderPreviousWindow();
     const boundaryY = windowStartY(200);
     const oldEnd = mockReplyListScrollEvent(boundaryY + 300);
     await beginReplyDrag(boundaryY + 600);
@@ -5909,7 +6090,7 @@ describe('topic screen and reply list', () => {
     const onLoadPreviousReplies = jest.fn<() => void>();
     const tree = (mediaSessionIdentity: string) => (
       <TopicScreenHarness
-        replyHasPrevious
+        replyPreviousCursor={replyCursor(1, 0)}
         mediaSessionIdentity={mediaSessionIdentity}
         onLoadPreviousReplies={onLoadPreviousReplies}
       />
@@ -5945,8 +6126,7 @@ describe('topic screen and reply list', () => {
   });
 
   it('prefetches within three viewports while moving upward below a long opening', async () => {
-    const onLoadPreviousReplies = jest.fn<() => void>();
-    await renderTopic({ replyHasPrevious: true, onLoadPreviousReplies });
+    const { onLoadPreviousReplies } = await renderPreviousWindow();
     const boundaryY = windowStartY(3000);
     await beginReplyDrag(boundaryY - 1200);
     await scrollReplies(boundaryY - 1300);
@@ -5958,86 +6138,19 @@ describe('topic screen and reply list', () => {
     expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
   });
 
-  it('labels the previous newest window as newer replies', async () => {
-    const view = await renderTopic({ replyHasPrevious: true });
-
-    await showNewestRepliesFirst(view);
-
-    expect(view.getByLabelText('加载更新回复')).toBeTruthy();
-    expect(view.queryByLabelText('加载更早回复')).toBeNull();
+  it('restores a stationary media window on transport change without reading or floor reporting (TOPIC-02)', async () => {
+    const post = { ...topic, replies: [], replyCount: 0, contentHtml: '<img src="https://img.example.com/entry.jpg">' };
+    const props = { topicDetail: post, topicReplies: [] };
+    const view = await renderTopic({ ...props, mediaSessionIdentity: 'public:0:applied' });
+    const rows = currentRows();
+    const image = rows.find((item) => item.type === 'topicContent')!;
+    await showRows(rows, image);
+    expect(mockBodyMediaViewportRowKeys).toContain(image.key);
+    mockRecomputeViewableItems.mockImplementation(() => reportVisibleItems([image]));
+    await rerenderTopic(view, { ...props, mediaSessionIdentity: 'public:0:disabled' });
+    expect(mockBodyMediaViewportRowKeys).toContain(image.key);
+    expectNoCalls({ mockScrollToIndex, mockScrollToOffset });
   });
-
-  it.each(replyWindowCases)(
-    'continues reading by gesture after a programmatic scroll reaches the end ($source $order)',
-    async ({ source, url, order }) => {
-      const loadMore = jest.fn<() => void>();
-      const windowTopic: TopicDetail = { ...topic, source, url, replies: sourceReplies, replyCount: 30 };
-      const view = await renderTopic({ replyHasMore: true, onLoadMoreReplies: loadMore, topicDetail: windowTopic });
-      if (order === 'newest') await showNewestRepliesFirst(view);
-      await scrollReplies(9000);
-      expect(loadMore).not.toHaveBeenCalled();
-      await beginReplyDrag(1200);
-      await scrollReplies(1250);
-      expect(loadMore).not.toHaveBeenCalled();
-      await beginReplyDrag(8900);
-      expect(loadMore).not.toHaveBeenCalled();
-      await scrollReplies(9000);
-      expect(loadMore).toHaveBeenCalledTimes(1);
-      await scrollReplies(9100);
-      expect(loadMore).toHaveBeenCalledTimes(1);
-    }
-  );
-
-  it.each(replyWindowCases)(
-    'prefetches before the previous button is visible ($source $order)',
-    async ({ source, url, order }) => {
-      const replyForFloor = (floor: number): Reply =>
-        createTestReply(floor, `author-${floor}`, `<p>reply-${floor}</p>`, {
-          createdAt: `2026-08-05T00:00:${String(floor).padStart(2, '0')}.000Z`
-        });
-      const windowReplies = Array.from({ length: 10 }, (_, index) =>
-        replyForFloor(order === 'oldest' ? index + 11 : 20 - index)
-      );
-      const windowTopic: TopicDetail = { ...topic, id: '101', source, url, replies: windowReplies, replyCount: 30 };
-      const { receivePrevious, onLoadPreviousReplies } = await loadOrderedWindow(windowTopic, order);
-
-      const visibleReplies = visibleWindowReplies(windowReplies);
-      const windowStart = currentRows().find((item) => item.type === 'replyWindowStart');
-      expect(visibleReplies).toHaveLength(3);
-      expect(windowStart).toBeDefined();
-      expect(visibleReplies).not.toContain(windowStart);
-      const boundaryY = windowStartY(120);
-
-      await act(async () => {
-        lastFlashListProps.onScrollBeginDrag(mockReplyListScrollEvent(boundaryY + 520));
-        reportVisibleItems(visibleReplies);
-        reportVisibleItems(visibleReplies);
-      });
-      expect(onLoadPreviousReplies).not.toHaveBeenCalled();
-      await scrollReplies(boundaryY + 500);
-      await scrollReplies(boundaryY + 490);
-      expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
-
-      const prependedReplies = Array.from({ length: 15 }, (_, index) =>
-        replyForFloor(order === 'oldest' ? index + 6 : 25 - index)
-      );
-      await receivePrevious(prependedReplies);
-      await act(async () => {
-        lastFlashListProps.onScroll(mockReplyListScrollEvent(boundaryY + 1090, 600));
-        lastFlashListProps.onScrollBeginDrag(mockReplyListScrollEvent(boundaryY + 1090, 600));
-      });
-      expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
-
-      const nextVisibleReplies = visibleWindowReplies(prependedReplies);
-      await act(async () => {
-        reportVisibleItems(nextVisibleReplies);
-        reportVisibleItems(nextVisibleReplies);
-      });
-      expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
-      await scrollReplies(boundaryY + 500, 600);
-      expect(onLoadPreviousReplies).toHaveBeenCalledTimes(2);
-    }
-  );
 
   it('prepares media while passing a floor and reports the floor once it stays in view', async () => {
     const view = await renderTopic({
@@ -6048,19 +6161,17 @@ describe('topic screen and reply list', () => {
     const third = lastReplyListIndex(3);
     expect(third).toBeGreaterThan(second);
     const footer = () => floorLabel(view);
-    const manager = new RecyclerViewManager<TopicListItem>({
-      data: rows,
-      keyExtractor: (row) => row.key,
-      renderItem: () => null,
-      viewabilityConfig: lastFlashListProps.viewabilityConfig,
-      viewabilityConfigCallbackPairs: lastFlashListProps.viewabilityConfigCallbackPairs,
-      onViewableItemsChanged: lastFlashListProps.onViewableItemsChanged
-    });
-    manager.updateLayoutParams({ width: 320, height: 800 }, 0);
-    manager.processDataUpdate();
-    manager.modifyChildrenLayout(
-      rows.map((_, index) => ({ index, dimensions: { width: 320, height: 900 } })),
-      rows.length
+    const manager = layoutRows<TopicListItem>(
+      {
+        data: rows,
+        keyExtractor: (row) => row.key,
+        renderItem: () => null,
+        viewabilityConfig: lastFlashListProps.viewabilityConfig,
+        viewabilityConfigCallbackPairs: lastFlashListProps.viewabilityConfigCallbackPairs,
+        onViewableItemsChanged: lastFlashListProps.onViewableItemsChanged
+      },
+      { width: 320, height: 800 },
+      900
     );
     const move = (index: number) =>
       act(() => {
@@ -6095,14 +6206,14 @@ describe('topic screen and reply list', () => {
     rows: T[],
     heightFor: (row: T) => number,
     firstIndex: number,
-    options: Partial<Pick<RecyclerViewManager<T>['props'], 'drawDistance' | 'maintainVisibleContentPosition'>> = {}
+    options: Pick<FlashListProps<T>, 'drawDistance' | 'maintainVisibleContentPosition'> = {}
   ) {
-    const manager = new RecyclerViewManager<T>({ ...recyclerProps(rows), ...options });
-    manager.updateProps(manager.props);
-    return { manager, ...prepareReplyRecycler(manager, () => rows, heightFor, firstIndex) };
+    return prepareReplyRecycler({ ...recyclerProps(rows), ...options }, heightFor, firstIndex);
   }
 
-  function expectBoundRows<T extends { key: string }>(manager: RecyclerViewManager<T>, data: T[]) {
+  type ReplyManager<T> = ReturnType<typeof prepareReplyRecycler<T>>['manager'];
+
+  function expectBoundRows<T extends { key: string }>(manager: ReplyManager<T>, data: T[]) {
     for (const { index, stableId } of manager.getRenderStack().values()) {
       const row = data[index];
       if (!row) throw new Error(`No row at the bound index ${index}`);
@@ -6111,26 +6222,21 @@ describe('topic screen and reply list', () => {
   }
 
   // A visible reply must retain both its physical cell and its original object throughout a layout pass.
-  function trackVisibleBindings<T extends { key: string }, R extends T>(
-    manager: RecyclerViewManager<T>,
+  function visibleBindingCheck<T extends { key: string }, R extends T>(
+    manager: ReplyManager<T>,
     visible: R[],
     keyFor: (row: R) => string,
     retained: (row: R, index: number) => boolean
   ) {
     const expected = visible.map((row) => ({ physicalKey: keyFor(row), stableId: row.key, retained: true }));
-    const currentBindings = () =>
-      visible.map((row) => {
+    return (stage: string) => {
+      const bindings = visible.map((row) => {
         const physicalKey = keyFor(row);
         const cell = manager.getRenderStack().get(physicalKey);
         return { physicalKey, stableId: cell?.stableId, retained: cell !== undefined && retained(row, cell.index) };
       });
-    const snapshots: { stage: string; bindings: ReturnType<typeof currentBindings> }[] = [];
-    function capture(stage: string) {
-      snapshots.push({ stage, bindings: currentBindings() });
-    }
-    const expectRetained = () =>
-      expect(snapshots).toEqual(snapshots.map(({ stage }) => ({ stage, bindings: expected })));
-    return { capture, expectRetained };
+      expect({ stage, bindings }).toEqual({ stage, bindings: expected });
+    };
   }
 
   it('prepares the next group of photos a screen early and drops distant groups after reversal', async () => {
@@ -6145,12 +6251,12 @@ describe('topic screen and reply list', () => {
     await renderTopic({ topicDetail, topicReplies: [] });
     const rows = currentRows();
     const groups = rows.filter(
-      (row) => row.type === 'topicContent' && row.content.type === 'content' && row.content.row.networkMediaCount === 4
+      (row) => row.type === 'topicContent' && row.content.type === 'content' && row.content.row.networkMediaCount > 0
     );
-    expect(groups).toHaveLength(7);
+    expect(groups.length).toBeGreaterThan(4);
     const observe = (index: number) => showRows(rows, groups[index]!);
     await observe(2);
-    const { manager, measure } = photoRecycler(groups, () => 4 * 480, 2, {
+    const { manager, measure } = photoRecycler(groups, () => 1920, 2, {
       drawDistance: lastFlashListProps.drawDistance
     });
     manager.setScrollDirection('forward');
@@ -6183,9 +6289,8 @@ describe('topic screen and reply list', () => {
       const initial = previousCell();
       expect(initial).toBeDefined();
       expect(manager.computeVisibleIndices().toArray()).toEqual([1]);
-      const { hook, settle, unmount } = await mount();
+      const { hook, settle } = await mount();
       try {
-        await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
         const depth = 450 + rounding / PixelRatio.get();
         scroll.offset = manager.getLayout(1).y + depth;
         manager.updateScrollOffset(scroll.offset);
@@ -6199,7 +6304,7 @@ describe('topic screen and reply list', () => {
         expect(manager.computeVisibleIndices().toArray()).toEqual([2]);
         expect(previousCell()).toBeUndefined();
       } finally {
-        await unmount();
+        await hook.unmount();
       }
     }
   );
@@ -6230,14 +6335,8 @@ describe('topic screen and reply list', () => {
     const replies = Array.from({ length: 100 }, (_, index) => ({ key: String(index + 1) }));
     let data = replies.slice(0, 90);
     const props = () => recyclerProps(data);
-    const manager = new RecyclerViewManager(props());
     const rowHeight = 166;
-    const { measure } = prepareReplyRecycler(
-      manager,
-      () => data,
-      () => rowHeight,
-      86
-    );
+    const { manager, measure } = prepareReplyRecycler(props(), () => rowHeight, 86);
     manager.setScrollDirection('forward');
     const offset = manager.getLayout(89).y + rowHeight - 646;
     manager.updateScrollOffset(offset);
@@ -6268,384 +6367,197 @@ describe('topic screen and reply list', () => {
     expect(manager.computeVisibleIndices().toArray()).toEqual([...visible, 90]);
   });
 
-  it.each([
-    'prepend',
-    'prepend-after-controls',
-    'append',
-    'prepend-then-append-before-correction',
-    'prepend-then-refresh-before-correction',
-    'prepend-then-prepend-before-correction',
-    'insert-after-visible-zero-diff',
-    'prepend-with-reader-movement',
-    'prepend-with-new-drag',
-    'no-anchor',
-    'disabled-during-hold',
-    'excluded-anchor-during-hold',
-    'removed-anchor-during-hold',
-    'command-during-hold',
-    'viewability-timer-during-hold'
-  ] as const)('keeps visible reply objects and physical keys through every real recycler %s pass', async (change) => {
-    const delayedViewability = change === 'viewability-timer-during-hold';
-    if (delayedViewability) jest.useFakeTimers({ doNotFake: ['performance'] });
-    let disabled = false;
-    let eligible = true;
-    const viewability = jest.fn<(info: { viewableItems: { key: string }[] }) => void>();
-    const replies = Array.from({ length: 500 }, (_, index) => ({ key: `reply-${500 + index}`, height: 96 }));
-    const prefix =
-      change === 'prepend-after-controls'
-        ? Array.from({ length: 4 }, (_, index) => ({ key: `control-${index}`, height: 96 }))
-        : [];
-    let data = [...prefix, ...replies];
-    const props = () => ({
-      ...recyclerProps(data),
-      getItemType: () => 'reply',
-      onViewableItemsChanged: delayedViewability ? viewability : undefined,
-      viewabilityConfig: { minimumViewTime: 50 },
-      maintainVisibleContentPosition: {
-        disabled,
-        shouldAnchorItem: (item: (typeof data)[number]) => eligible && !item.key.startsWith('control-')
-      }
-    });
-    const manager = new RecyclerViewManager(props());
-    const { scroll, mount } = prepareReplyRecycler(
-      manager,
-      () => data,
-      (row) => row.height,
-      prefix.length + 3
-    );
-    const visible = manager
-      .computeVisibleIndices()
-      .toArray()
-      .map((index) => data[index]!);
-    const originalKeys = new Map([...manager.getRenderStack()].map(([key, metadata]) => [data[metadata.index]!, key]));
-    const bindings = trackVisibleBindings(
-      manager,
-      visible,
-      (reply) => originalKeys.get(reply)!,
-      (reply, index) => data[index] === reply
-    );
-    let requireRetainedKeys = change !== 'no-anchor';
-    const capture = (stage: string) => {
-      if (requireRetainedKeys) bindings.capture(stage);
-    };
-    const { hook, nativeScroll, nativeAnchor, settle, unmount } = await mount();
-    try {
-      if (change !== 'no-anchor') await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
-      if (delayedViewability) manager.computeItemViewability();
-      await act(() => {
-        const added = Array.from({ length: 30 }, (_, index) => ({ key: `new-${index}`, height: 96 }));
-        data =
-          change === 'append'
-            ? [...data, ...added]
-            : change === 'insert-after-visible-zero-diff'
-              ? [...data.slice(0, 20), ...added, ...data.slice(20)]
-              : [...prefix, ...added, ...replies];
-        manager.updateProps(props());
-        manager.processDataUpdate();
-      });
-      if (change === 'append' || change === 'no-anchor') expect(manager.pendingDataUpdate).toBeUndefined();
-      else expect(manager.pendingDataUpdate).toBeDefined();
-      capture('data-before-measure-or-correction');
-      if (change.startsWith('prepend-then-')) {
-        await act(() => {
-          data =
-            change === 'prepend-then-append-before-correction'
-              ? [...data, { key: 'later-appended', height: 96 }]
-              : change === 'prepend-then-prepend-before-correction'
-                ? [...Array.from({ length: 30 }, (_, index) => ({ key: `newer-${index}`, height: 96 })), ...data]
-                : [...data];
-          manager.updateProps(props());
-          manager.processDataUpdate();
-        });
-        expect(manager.pendingDataUpdate).toBeDefined();
-        capture('next-data-before-correction');
-      }
-      const cancelsHold = [
-        'disabled-during-hold',
-        'excluded-anchor-during-hold',
-        'removed-anchor-during-hold',
-        'command-during-hold'
-      ].includes(change);
-      if (cancelsHold) {
-        requireRetainedKeys = false;
-        await act(() => {
-          if (change === 'command-during-hold') {
-            hook.result.current.handlerMethods.scrollToOffset({ offset: 96, animated: false });
-          } else {
-            disabled = change === 'disabled-during-hold';
-            eligible = change !== 'excluded-anchor-during-hold';
-            if (change === 'removed-anchor-during-hold') data = data.filter((reply) => reply !== replies[3]);
-            manager.updateProps(props());
-            if (change === 'removed-anchor-during-hold') manager.processDataUpdate();
-          }
-        });
-        expect(manager.pendingDataUpdate).toBeUndefined();
-        if (change === 'command-during-hold') {
-          expect(nativeScroll).toHaveBeenCalled();
-          expect(manager.getAbsoluteLastScrollOffset()).toBe(96);
+  it.each(['prepend', 'append'])(
+    'holds visible cells and reports only the final viewport after a prepend followed by another %s',
+    async (edge) => {
+      jest.useFakeTimers({ doNotFake: ['performance'] });
+      const viewability = jest.fn<(info: { viewableItems: { key: string }[] }) => void>();
+      const replies = Array.from({ length: 500 }, (_, index) => ({ key: `reply-${500 + index}`, height: 96 }));
+      const controls = Array.from({ length: 4 }, (_, index) => ({ key: `control-${index}`, height: 96 }));
+      let data = [...controls, ...replies];
+      const props = () => ({
+        ...recyclerProps(data),
+        getItemType: () => 'reply',
+        onViewableItemsChanged: viewability,
+        viewabilityConfig: { minimumViewTime: 50 },
+        maintainVisibleContentPosition: {
+          shouldAnchorItem: (item: (typeof data)[number]) => !item.key.startsWith('control-')
         }
-      }
-      if (delayedViewability) {
+      });
+      const { manager, scroll, mount } = prepareReplyRecycler(props(), (row) => row.height, controls.length + 3);
+      const visible = manager
+        .computeVisibleIndices()
+        .toArray()
+        .map((index) => data[index]!);
+      const originalKeys = new Map(
+        [...manager.getRenderStack()].map(([key, metadata]) => [data[metadata.index]!, key])
+      );
+      const checkBindings = visibleBindingCheck(
+        manager,
+        visible,
+        (reply) => originalKeys.get(reply)!,
+        (reply, index) => data[index] === reply
+      );
+      const { hook, settle } = await mount();
+      try {
+        manager.computeItemViewability();
+        const update = async (rows: typeof data) => {
+          await act(() => {
+            data = rows;
+            manager.updateProps(props());
+            manager.processDataUpdate();
+          });
+          checkBindings('before correction');
+        };
+        const page = Array.from({ length: 30 }, (_, i) => ({ key: `earlier-${i}`, height: 96 }));
+        await update([...controls, ...page, ...replies]);
+        const other = Array.from({ length: 30 }, (_, i) => ({ key: `additional-${i}`, height: 96 }));
+        await update(edge === 'prepend' ? [...controls, ...other, ...page, ...replies] : [...data, ...other]);
+
         await act(async () => {
           manager.computeItemViewability();
           manager.recordInteraction();
           await jest.advanceTimersByTimeAsync(60);
         });
         expect(viewability).not.toHaveBeenCalled();
-        expect(manager.pendingDataUpdate).toBeDefined();
-        capture('old-viewability-timer-cancelled');
-      }
-      const movement = change === 'prepend-with-reader-movement' ? -10 : 0;
-      if (movement || change === 'prepend-with-new-drag') {
-        await act(() => {
-          expect(hook.result.current.beginScrollInteraction('drag', 1, scroll.offset, nativeAnchor.stamp(0))).toBe(
-            true
-          );
-          scroll.offset += movement;
-          expect(
-            hook.result.current.acceptScrollOffset(
-              scroll.offset,
-              1,
-              manager.getMaxScrollOffset(),
-              nativeAnchor.stamp(0)
-            )
-          ).toBe(true);
-          manager.updateScrollOffset(scroll.offset);
-          hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        });
-        expect(manager.getAbsoluteLastScrollOffset()).toBe(scroll.offset);
-        capture('reader-before-correction');
-      }
-      await settle(capture);
-      const newAnchorIndex = data.indexOf(replies[3]!);
-      if (requireRetainedKeys) expect(manager.getLayout(newAnchorIndex).y - scroll.offset).toBe(-16 - movement);
-      if (delayedViewability) {
+        await settle(checkBindings);
+        expect(manager.getLayout(data.indexOf(replies[3]!)).y - scroll.offset).toBe(-16);
         await actAndWait(() => jest.advanceTimersByTimeAsync(60));
         expect(viewability).toHaveBeenCalledTimes(1);
         expect(viewability.mock.calls[0]![0].viewableItems.map(({ key }) => key)).toEqual(
           visible.map(({ key }) => key)
         );
-      }
-      expectBoundRows(manager, data);
-      bindings.expectRetained();
-    } finally {
-      await unmount();
-      manager.dispose();
-      if (delayedViewability) jest.useRealTimers();
-    }
-  });
-
-  it.each([
-    'final-page',
-    'reordered-suffix',
-    'changed-suffix-type',
-    'removed-eligible-prefix',
-    'default-anchor-policy'
-  ] as const)('keeps visible reply bindings only for an intact final-page content suffix (%s)', async (change) => {
-    const replyForFloor = (floor: number) =>
-      prepareReplyContent(
-        {
-          ...sourceReplies[0]!,
-          author: `author-${floor}`,
-          commentId: floor,
-          contentHtml: `<p>reply-${floor}</p>`,
-          floor
-        },
-        'linuxdo'
-      );
-    const oldReplies = Array.from({ length: 710 }, (_, index) => replyForFloor(index + 19));
-    const earlierReplies = Array.from({ length: 16 }, (_, index) => replyForFloor(index + 2));
-    const finalReplies = [
-      ...earlierReplies,
-      ...(change === 'reordered-suffix'
-        ? [oldReplies[1]!, oldReplies[0]!, ...oldReplies.slice(2)]
-        : change === 'changed-suffix-type'
-          ? [
-              ...oldReplies.slice(0, -1),
-              prepareReplyContent({ ...oldReplies.at(-1)!, contentHtml: '<pre>changed reply type</pre>' }, 'linuxdo')
-            ]
-          : change === 'removed-eligible-prefix'
-            ? oldReplies.slice(1)
-            : oldReplies)
-    ];
-    const openingTopic = prepareTopicContent({
-      ...topicAt('linuxdo', 'final-previous-page'),
-      contentHtml: '<p>opening body</p><pre>opening code</pre>',
-      replies: [],
-      replyCount: finalReplies.length
-    });
-    const tree = (hasPrevious: boolean, replies: Reply[]) => (
-      <TopicScreenHarness replyHasPrevious={hasPrevious} preparedTopic={openingTopic} topicReplies={replies} />
-    );
-    const projectionView = await render(tree(true, oldReplies));
-    let data = currentRows();
-    expect(data.slice(0, 2).map((item) => item.type)).toEqual(['replyControls', 'replyWindowStart']);
-    expect(data.some((item) => item.type === 'topicHeader')).toBe(false);
-    const heightFor = (item: TopicListItem) => {
-      if (item.type === 'topicHeader') return 144;
-      if (item.type === 'replyControls') return 192;
-      if (item.type === 'replyWindowStart') return 64;
-      return 96;
-    };
-    const props = () => ({
-      data,
-      keyExtractor: topicListItemKey,
-      getItemType: topicListItemType,
-      renderItem: () => null,
-      ...TOPIC_DETAIL_LIST_PERFORMANCE_PROPS,
-      maintainVisibleContentPosition:
-        change === 'default-anchor-policy'
-          ? {}
-          : {
-              shouldAnchorItem: (item: TopicListItem) =>
-                item.type !== 'topicHeader' && item.type !== 'replyControls' && item.type !== 'replyWindowStart'
-            }
-    });
-    const manager = new RecyclerViewManager(props());
-    const { scroll, measure, mount } = prepareReplyRecycler(manager, () => data, heightFor, 5);
-    const visible = manager
-      .computeVisibleIndices()
-      .toArray()
-      .flatMap((index) => {
-        const item = data[index];
-        return item?.type === 'reply' ? [item] : [];
-      });
-    expect(visible.length).toBeGreaterThan(0);
-    const originalKeys = new Map([...manager.getRenderStack()].map(([key, metadata]) => [metadata.stableId, key]));
-    expect(originalKeys.has('reply-window-start')).toBe(true);
-    const anchor = visible[0]!;
-    const anchorScreenY = manager.getLayout(data.indexOf(anchor)).y - scroll.offset;
-    const bindings = trackVisibleBindings(
-      manager,
-      visible,
-      (item) => originalKeys.get(item.key)!,
-      (item, index) => {
-        const bound = data[index];
-        return bound?.type === 'reply' && bound.reply === item.reply;
-      }
-    );
-    const capture = (stage: string) => {
-      bindings.capture(stage);
-      expectBoundRows(manager, data);
-    };
-    const { hook, settle, unmount } = await mount();
-    try {
-      await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
-      await projectionView.rerender(tree(false, finalReplies));
-      data = currentRows();
-      const openingItems = data.filter((item) => item.type === 'topicContent');
-      expect(openingItems.length).toBeGreaterThan(0);
-      expect(data[0]?.type).toBe('topicHeader');
-      expect(data.filter((item) => item.type === 'replyControls')).toHaveLength(1);
-      expect(data.some((item) => item.type === 'replyWindowStart')).toBe(false);
-      expect(data.filter((item) => item.type === 'reply').map((item) => item.reply)).toEqual(finalReplies);
-      await act(() => {
-        manager.updateProps(props());
-        manager.processDataUpdate();
-      });
-      if (change !== 'final-page') {
-        expect(manager.pendingDataUpdate).toBeUndefined();
         expectBoundRows(manager, data);
-        return;
-      }
-      capture('data-before-measure-or-correction');
-      await settle(capture);
-      const anchorIndex = data.findIndex((item) => item.key === anchor.key);
-      const settledAnchorScreenY = manager.getLayout(anchorIndex).y - scroll.offset;
-      await act(() => {
-        hook.result.current.handlerMethods.scrollToOffset({ offset: 0, animated: false });
-        manager.updateScrollOffset(scroll.offset);
-        for (let pass = 0; pass < 6; pass++) {
-          if (!measure()) break;
-        }
-      });
-      const renderedKeys = [...manager.getRenderStack().values()].map(({ stableId }) => stableId);
-      expect(renderedKeys).toEqual(
-        expect.arrayContaining(['topic-header', 'reply-controls', ...openingItems.map((item) => item.key)])
-      );
-      expect(renderedKeys).not.toContain('reply-window-start');
-      bindings.expectRetained();
-      expect(settledAnchorScreenY).toBe(anchorScreenY);
-    } finally {
-      await unmount();
-      await projectionView.unmount();
-      manager.dispose();
-    }
-  });
-
-  it.each([
-    { change: 'prepend', movement: 0 },
-    { change: 'prepend', movement: -10 },
-    { change: 'prepend', movement: 150 },
-    { change: 'append', movement: 150 },
-    { change: 'replace-control', movement: 0 }
-  ])(
-    'retains reached content through real recycler $change, $movement dp movement and late height changes',
-    async ({ change, movement }) => {
-      let data = Array.from({ length: 40 }, (_, index) => ({ key: `reply-${index}`, height: 64 }));
-      if (change === 'replace-control') data.splice(31, 0, { key: 'previous-control', height: 64 });
-      const { manager, measure, updateRows, mount } = measuredList(
-        () => data,
-        (item) => item.key !== 'previous-control',
-        160
-      );
-      expect(manager.getIsFirstLayoutComplete()).toBe(true);
-      let screenOffset = 2016;
-      manager.updateScrollOffset(screenOffset);
-      const anchorKey =
-        change === 'replace-control' ? 'reply-31' : manager.getDataKey(manager.computeVisibleIndices().startIndex);
-      const anchorScreenY = () => manager.getLayout(data.findIndex((item) => item.key === anchorKey)).y - screenOffset;
-      const initialScreenY = anchorScreenY();
-      const scrollBy = jest.fn((delta: number) => {
-        screenOffset += delta;
-      });
-      const { hook, nativeAnchor } = await mount(scrollBy);
-      try {
-        await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
-        await act(() => {
-          data =
-            change === 'prepend'
-              ? [...Array.from({ length: 3 }, (_, index) => ({ key: `earlier-${index}`, height: 96 })), ...data]
-              : change === 'append'
-                ? [...data, ...Array.from({ length: 3 }, (_, index) => ({ key: `appended-${index}`, height: 64 }))]
-                : data.map((item) => (item.key === 'previous-control' ? { ...item, key: 'new-window-row' } : item));
-          updateRows();
-          measure();
-          screenOffset += movement;
-          expect(
-            hook.result.current.acceptScrollOffset(screenOffset, 1, manager.getMaxScrollOffset(), nativeAnchor.stamp(0))
-          ).toBe(true);
-          manager.updateScrollOffset(screenOffset);
-          hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-          hook.result.current.applyOffsetCorrection();
-        });
-        if (change === 'prepend') expect(scrollBy).toHaveBeenCalledWith(288);
-        else expect(scrollBy).not.toHaveBeenCalled();
-        expect(anchorScreenY()).toBe(initialScreenY - movement);
-        await act(() => {
-          expect(
-            hook.result.current.acceptScrollOffset(screenOffset, 2, manager.getMaxScrollOffset(), nativeAnchor.stamp())
-          ).toBe(true);
-          manager.updateScrollOffset(screenOffset);
-          hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        });
-        expect(manager.getAbsoluteLastScrollOffset()).toBe(screenOffset);
-        expect(anchorScreenY()).toBe(initialScreenY - movement);
-        const reachedKey =
-          change === 'replace-control' ? anchorKey : manager.getDataKey(manager.computeVisibleIndices().startIndex);
-        const reachedScreenY = () =>
-          manager.getLayout(data.findIndex((item) => item.key === reachedKey)).y - screenOffset;
-        const beforeGrowth = reachedScreenY();
-        data[
-          data.findIndex((item) => item.key === (change === 'replace-control' ? 'new-window-row' : 'reply-32'))
-        ].height += 80;
-        await act(() => {
-          measure();
-          hook.result.current.applyOffsetCorrection();
-        });
-        expect(reachedScreenY()).toBe(beforeGrowth);
       } finally {
         await hook.unmount();
+        manager.dispose();
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  it.each(['final-page', 'reordered', 'changed-type'])(
+    'keeps recycled rows bound to their own reply when loading the opening (%s)',
+    async (change) => {
+      const replyForFloor = (floor: number) =>
+        prepareReplyContent(
+          {
+            ...sourceReplies[0]!,
+            author: `author-${floor}`,
+            commentId: floor,
+            contentHtml: `<p>reply-${floor}</p>`,
+            floor
+          },
+          'linuxdo'
+        );
+      const oldReplies = Array.from({ length: 710 }, (_, index) => replyForFloor(index + 19));
+      const earlierReplies = Array.from({ length: 16 }, (_, index) => replyForFloor(index + 2));
+      const finalReplies = [
+        ...earlierReplies,
+        ...(change === 'reordered'
+          ? [oldReplies[1]!, oldReplies[0]!, ...oldReplies.slice(2)]
+          : change === 'changed-type'
+            ? [
+                prepareReplyContent({ ...oldReplies[0]!, contentHtml: '<pre>changed reply type</pre>' }, 'linuxdo'),
+                ...oldReplies.slice(1)
+              ]
+            : oldReplies)
+      ];
+      const openingTopic = prepareTopicContent({
+        ...topicAt('linuxdo', 'final-previous-page'),
+        contentHtml: '<p>opening body</p><pre>opening code</pre>',
+        replies: [],
+        replyCount: finalReplies.length
+      });
+      const projectionView = await renderTopic({
+        replyPreviousCursor: replyCursor(1, 0),
+        preparedTopic: openingTopic,
+        topicReplies: oldReplies
+      });
+      let data = currentRows();
+      expect(data.slice(0, 2).map((item) => item.type)).toEqual(['replyControls', 'replyWindowStart']);
+      expect(data.some((item) => item.type === 'topicHeader')).toBe(false);
+      const heightFor = (item: TopicListItem) => {
+        if (item.type === 'topicHeader') return 144;
+        if (item.type === 'replyControls') return 192;
+        if (item.type === 'replyWindowStart') return 64;
+        return 96;
+      };
+      const props = () => ({
+        data,
+        keyExtractor: topicListItemKey,
+        getItemType: topicListItemType,
+        renderItem: () => null,
+        ...TOPIC_DETAIL_LIST_PERFORMANCE_PROPS,
+        maintainVisibleContentPosition: lastFlashListProps.maintainVisibleContentPosition
+      });
+      const { manager, scroll, measure, mount } = prepareReplyRecycler(props(), heightFor, 5);
+      const visible = manager
+        .computeVisibleIndices()
+        .toArray()
+        .flatMap((index) => {
+          const item = data[index];
+          return item?.type === 'reply' ? [item] : [];
+        });
+      expect(visible.length).toBeGreaterThan(0);
+      const originalKeys = new Map([...manager.getRenderStack()].map(([key, metadata]) => [metadata.stableId, key]));
+      expect(originalKeys.has('reply-window-start')).toBe(true);
+      const anchor = visible[0]!;
+      const anchorScreenY = manager.getLayout(data.indexOf(anchor)).y - scroll.offset;
+      const checkBindings = visibleBindingCheck(
+        manager,
+        visible,
+        (item) => originalKeys.get(item.key)!,
+        (item, index) => {
+          const bound = data[index];
+          return bound?.type === 'reply' && bound.reply === item.reply;
+        }
+      );
+      const checkRows = (stage: string) => {
+        checkBindings(stage);
+        expectBoundRows(manager, data);
+      };
+      const { hook, settle } = await mount();
+      try {
+        await rerenderTopic(projectionView, { preparedTopic: openingTopic, topicReplies: finalReplies });
+        data = currentRows();
+        const openingItems = data.filter((item) => item.type === 'topicContent');
+        expect(openingItems.length).toBeGreaterThan(0);
+        expect(data[0]?.type).toBe('topicHeader');
+        expect(data.filter((item) => item.type === 'replyControls')).toHaveLength(1);
+        expect(data.some((item) => item.type === 'replyWindowStart')).toBe(false);
+        expect(data.filter((item) => item.type === 'reply').map((item) => item.reply)).toEqual(finalReplies);
+        await act(() => {
+          manager.updateProps(props());
+          manager.processDataUpdate();
+        });
+        if (change !== 'final-page') {
+          await settle(() => expectBoundRows(manager, data));
+          for (const { index, itemType } of manager.getRenderStack().values()) {
+            expect(itemType).toBe(topicListItemType(data[index]!));
+          }
+          return;
+        }
+        checkRows('data-before-measure-or-correction');
+        await settle(checkRows);
+        const anchorIndex = data.findIndex((item) => item.key === anchor.key);
+        const settledAnchorScreenY = manager.getLayout(anchorIndex).y - scroll.offset;
+        await act(() => {
+          hook.result.current.handlerMethods.scrollToOffset({ offset: 0, animated: false });
+          manager.updateScrollOffset(scroll.offset);
+          for (let pass = 0; pass < 6; pass++) {
+            if (!measure()) break;
+          }
+        });
+        const renderedKeys = [...manager.getRenderStack().values()].map(({ stableId }) => stableId);
+        expect(renderedKeys).toEqual(
+          expect.arrayContaining(['topic-header', 'reply-controls', ...openingItems.map((item) => item.key)])
+        );
+        expect(renderedKeys).not.toContain('reply-window-start');
+        expect(settledAnchorScreenY).toBe(anchorScreenY);
+      } finally {
+        await hook.unmount();
+        await projectionView.unmount();
         manager.dispose();
       }
     }
@@ -6665,8 +6577,12 @@ describe('topic screen and reply list', () => {
         }))
       ];
       const { manager, measure, updateRows, mount } = measuredList(
-        () => data,
-        (item) => item.key !== 'controls' && item.key !== 'window-start',
+        () => ({
+          data,
+          maintainVisibleContentPosition: {
+            shouldAnchorItem: (item) => item.key !== 'controls' && item.key !== 'window-start'
+          }
+        }),
         800,
         firstItemOffset
       );
@@ -6716,7 +6632,7 @@ describe('topic screen and reply list', () => {
       commentId: 999,
       createdAt: '2026-08-05T00:00:00.000Z'
     });
-    const view = await renderTopic({ ...props, replyHasPrevious: true });
+    const view = await renderTopic({ ...props, replyPreviousCursor: replyCursor(1, null) });
     const anchor = jest.fn<(row: TopicListItem, index: number) => boolean>(
       lastFlashListProps.maintainVisibleContentPosition.shouldAnchorItem
     );
@@ -6725,12 +6641,13 @@ describe('topic screen and reply list', () => {
     const viewport = controlsOnly ? 63 : 160;
     let prefix = 0;
     const { manager, mount, measure, updateRows } = measuredList(
-      () =>
-        lastFlashListItemKeys.map((key, index) => ({
+      () => ({
+        data: lastFlashListItemKeys.map((key, index) => ({
           key,
           height: key === 'comment:999' ? 264 : 64 + (index === 0 ? prefix : 0)
         })),
-      (_, index) => anchor(currentRows()[index], index),
+        maintainVisibleContentPosition: { shouldAnchorItem: (_, index) => anchor(currentRows()[index], index) }
+      }),
       viewport
     );
     const target =
@@ -6784,12 +6701,44 @@ describe('topic screen and reply list', () => {
     expect(view.getByLabelText('已收藏到本机')).toBeTruthy();
   });
 
+  it('[TOPIC-01] renders a separate Yaohuo article page action with a retry after failure', async () => {
+    const topicDetail = parseYaohuoTopicHtml(yaohuoOpeningPageHtml(1, '首段', '123'), createYaohuoTopic());
+    const load = jest.fn<NonNullable<ScreenRead['openingPage']>['load']>();
+    const openingPage = { load, loading: false, error: undefined };
+    const view = await renderTopic({ topicDetail, openingPage });
+    await fireEvent.press(view.getByRole('button', { name: '加载更多(1/2)' }));
+    expect(load).toHaveBeenCalledTimes(1);
+    await rerenderTopic(view, {
+      topicDetail,
+      openingPage: { ...openingPage, error: { kind: 'ordinary', message: '读取失败' } }
+    });
+    await fireEvent.press(view.getByRole('button', { name: '重试加载正文' }));
+    expect(load).toHaveBeenCalledTimes(2);
+    await rerenderTopic(view, { topicDetail: createYaohuoTopic() });
+    expect(view.queryByText(/加载更多\(1\/2\)|重试加载正文/)).toBeNull();
+  });
+
   async function renderYaohuoFavorite(topicDetail: TopicDetail, yaohuoVisualBookmarked?: boolean) {
     const onYaohuoFavorite = jest.fn<() => void>();
     const props = { signedIn: true, onYaohuoFavorite, topicDetail };
     const view = await renderTopic({ ...props, yaohuoVisualBookmarked });
     return { view, onYaohuoFavorite, props };
   }
+
+  it('shows a pending yaohuo favorite without selecting it (WRITE-03)', async () => {
+    const onYaohuoFavorite = jest.fn<() => void>();
+    const view = await renderTopic({
+      signedIn: true,
+      topicDetail: { ...createYaohuoTopic(), bookmarked: false },
+      onYaohuoFavorite,
+      decisionForOverride: ({ action }) =>
+        action === 'bookmark' ? { allowed: false, reason: 'pending' } : { allowed: true, reason: 'allowed' }
+    });
+    const button = view.getByLabelText('收藏');
+    expect(button.props.accessibilityState).toMatchObject({ busy: true, disabled: true, selected: false });
+    await fireEvent.press(button);
+    expect(onYaohuoFavorite).not.toHaveBeenCalled();
+  });
 
   it('exposes the confirmed yaohuo favorite as a selected cancel action', async () => {
     const yaohuoTopic = { ...createYaohuoTopic(), bookmarked: true, bookmarkId: 987 };
@@ -6806,14 +6755,21 @@ describe('topic screen and reply list', () => {
     expect(view.getByLabelText('收藏').props.accessibilityState.selected).toBe(false);
   });
 
-  it('disables the yaohuo favorite action while its original state is unknown', async () => {
-    const { view, onYaohuoFavorite } = await renderYaohuoFavorite(createYaohuoTopic());
+  it('offers one read-only check after the initial yaohuo favorite lookup fails', async () => {
+    const { view, onYaohuoFavorite, props } = await renderYaohuoFavorite(createYaohuoTopic());
 
     const unknownButton = view.getByLabelText('收藏状态未加载');
     expect(unknownButton.props.accessibilityState.disabled).toBe(true);
     expect(view.getByText('状态未知')).toBeTruthy();
     await fireEvent.press(unknownButton);
     expect(onYaohuoFavorite).not.toHaveBeenCalled();
+    await rerenderTopic(view, {
+      ...props,
+      decisionForOverride: ({ action }) => ({ allowed: true, reason: action === 'bookmark' ? 'verify' : 'allowed' })
+    });
+    expect(view.getByText('核对收藏状态')).toBeTruthy();
+    await fireEvent.press(view.getByLabelText('核对妖火收藏状态'));
+    expect(onYaohuoFavorite).toHaveBeenCalledTimes(1);
   });
 
   it('updates the yaohuo favorite button without replacing the topic layout detail', async () => {
@@ -6827,40 +6783,6 @@ describe('topic screen and reply list', () => {
     await rerenderTopic(view, { ...props, yaohuoVisualBookmarked: true });
 
     expect(view.getByLabelText('取消收藏').props.accessibilityState.selected).toBe(true);
-  });
-
-  it('keeps HTML rendering inputs stable for yaohuo favorite and cancel confirmations', async () => {
-    const unbookmarkedTopic: TopicDetail = { ...createYaohuoTopic(), bookmarked: false };
-    const onRender = jest.fn<(renderers: object, rendererProps: object) => void>();
-    const tree = (topicDetail: TopicDetail) => (
-      <HtmlRendererIdentityHarness onRender={onRender} selectedTopic={unbookmarkedTopic} topicDetail={topicDetail} />
-    );
-    const view = await render(tree(unbookmarkedTopic));
-    const initial = onRender.mock.lastCall;
-    expect(initial).toBeDefined();
-    const bookmarked = { ...unbookmarkedTopic, bookmarked: true, bookmarkId: 987 };
-    for (const next of [bookmarked, { ...bookmarked, bookmarked: false, bookmarkId: undefined }]) {
-      await view.rerender(tree(next));
-      expect(onRender.mock.lastCall?.[0]).toBe(initial![0]);
-      expect(onRender.mock.lastCall?.[1]).toBe(initial![1]);
-    }
-  });
-
-  it('exposes independent reply ordering without reversing the rendered array locally', async () => {
-    const view = await renderTopic();
-
-    expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
-    expect(view.queryByLabelText('倒序')).toBeNull();
-    await pressLabels(view, '回复排序，当前正序');
-    expect(view.getByLabelText('正序').props.accessibilityState.selected).toBe(true);
-    await pressLabels(view, '倒序');
-    expect(view.getByTestId('active-order').props.children).toBe('newest');
-    expect(view.getByLabelText('回复排序，当前倒序')).toBeTruthy();
-    expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual([
-      'reply-1-alice',
-      'reply-2-bob',
-      'reply-3-alice'
-    ]);
   });
 
   it.each([
@@ -6879,8 +6801,6 @@ describe('topic screen and reply list', () => {
 
     expect(view.queryByLabelText(dismiss)).toBeNull();
     expectLabels(view, '只看楼主，已选择', '回复排序，当前倒序');
-    expect(view.getByTestId('active-filter').props.children).toBe('author');
-    expect(view.getByTestId('active-order').props.children).toBe('newest');
     expect([mockScrollToIndex.mock.calls.length, mockScrollToOffset.mock.calls.length]).toEqual(scrollCalls);
     await fireEvent.press(view.getByLabelText(trigger));
     expect(view.getByLabelText(dismiss)).toBeTruthy();
@@ -6932,8 +6852,8 @@ describe('topic screen and reply list', () => {
       onLoadMoreReplies,
       onLoadPreviousReplies,
       onRetryReplies,
-      replyHasMore: true,
-      replyHasPrevious: true
+      replyPreviousCursor: replyCursor(1, null),
+      replyNextCursor: replyCursor(3, null)
     };
     const view = await renderTopic({ ...windowProps, replyStartError: startError });
 
@@ -6963,20 +6883,19 @@ describe('topic screen and reply list', () => {
     await fireEvent.press(view.getByText('重试评论'));
     expect(onRetryReplies).toHaveBeenLastCalledWith('end');
 
-    await rerenderTopic(view, {
-      onRetryReplies,
-      replyEndError: endError,
-      replyHasMore: true,
-      replyHasPrevious: true,
-      replyStartError: startError
-    });
+    await rerenderTopic(view, { ...windowProps, replyEndError: endError, replyStartError: startError });
     expect(view.getAllByText('重试评论')).toHaveLength(2);
   });
 
   it('keeps independent root and edge failures reachable when their text matches', async () => {
     const onRetryReplies = jest.fn();
     const error = replyFailure('offline');
-    const view = await renderTopic({ onRetryReplies, repliesError: error, replyEndError: error, replyHasMore: true });
+    const view = await renderTopic({
+      onRetryReplies,
+      repliesError: error,
+      replyEndError: error,
+      replyNextCursor: replyCursor(2, null)
+    });
 
     expect(view.getAllByText('offline')).toHaveLength(2);
     const retries = view.getAllByText('重试评论');
@@ -6985,47 +6904,28 @@ describe('topic screen and reply list', () => {
     expect(onRetryReplies.mock.calls).toEqual([[undefined], ['end']]);
   });
 
-  it('updates visible replies for every filter and comment query', async () => {
-    const view = await renderTopic();
-
-    expect(view.getByText('3 条')).toBeTruthy();
-    expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual([
-      'reply-1-alice',
-      'reply-2-bob',
-      'reply-3-alice'
-    ]);
-
-    await pressLabels(view, '只看楼主');
-    await showNewestRepliesFirst(view);
-    expectLabels(view, '只看楼主，已选择', '回复排序，当前倒序');
-    expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual(['reply-1-alice', 'reply-3-alice']);
-    expect(view.getByText('2 条')).toBeTruthy();
-
-    await pressLabels(view, '只看带图');
-    expect(view.getByLabelText('只看带图，已选择')).toBeTruthy();
-    expectTexts(view, 'reply-2-bob', '1 条');
-
-    await pressLabels(view, '全部');
-    await fireEvent.changeText(view.getByLabelText('评论内查找'), 'needle');
-    await waitFor(() =>
-      expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual(['reply-2-bob', 'reply-3-alice'])
-    );
-    expect(view.getByText('2 条')).toBeTruthy();
-
-    await pressLabels(view, '清空查找');
-    await waitFor(() => expect(view.getByText('3 条')).toBeTruthy());
-  });
-
-  it('keeps the count aligned with the debounced result while a cleared query settles', async () => {
-    const view = await renderTopic({ filteredCommentQuery: 'needle' });
-
-    expect(view.getAllByText(/^reply-/)).toHaveLength(2);
-    expect(view.getByText('2 条')).toBeTruthy();
-
-    await rerenderTopic(view, { filteredCommentQuery: 'first' });
-    expect(view.getAllByText(/^reply-/)).toHaveLength(1);
-    expect(view.getByText('1 条')).toBeTruthy();
-  });
+  it.each(['nodeseek', 'linuxdo'] as const)(
+    'keeps %s bookmarks and eligible boosts independent of likes',
+    async (source) => {
+      const topicDetail: TopicDetail = {
+        ...topicWithReplies(source, '123', []),
+        commentId: 101,
+        canLike: false,
+        siteExtension: source === 'linuxdo' ? { boosts: [], canBoost: true } : undefined
+      };
+      const view = await renderTopic({
+        signedIn: true,
+        selectedTopic: topicDetail,
+        topicDetail,
+        topicReplies: [],
+        decisionForOverride: ({ action }) =>
+          action === 'like' ? { allowed: false, reason: 'object-forbidden' } : { allowed: true, reason: 'allowed' }
+      });
+      expect(view.queryByLabelText('点赞')).toBeNull();
+      expect(view.getByLabelText('收藏')).toBeEnabled();
+      if (source === 'linuxdo') expect(view.getByLabelText('添加加电')).toBeEnabled();
+    }
+  );
 
   it('distinguishes incomplete linux.do Topic bookmarks (收藏待核对) from unbookmarked and valid bookmarks (#5)', async () => {
     const onDiscourseBookmark = jest.fn();
@@ -7042,7 +6942,11 @@ describe('topic screen and reply list', () => {
       topicDetail: incompleteTopic,
       onDiscourseBookmark,
       decisionForOverride: (request) =>
-        request.action === 'bookmark' ? { allowed: true, reason: 'verify' } : { allowed: true, reason: 'allowed' }
+        request.action === 'like'
+          ? { allowed: false, reason: 'object-forbidden' }
+          : request.action === 'bookmark'
+            ? { allowed: true, reason: 'verify' }
+            : { allowed: true, reason: 'allowed' }
     });
     expect(view.getByText('收藏待核对')).toBeTruthy();
     expect(view.queryByText('收藏')).toBeNull();

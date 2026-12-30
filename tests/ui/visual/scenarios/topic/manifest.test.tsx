@@ -33,8 +33,6 @@ jest.mock('@shopify/flash-list', () =>
       accessibilityLabel: props.accessibilityLabel,
       testID: props.testID
     }),
-    hooks: 'state',
-    includeMappingHelper: (value: string) => value,
     renderTarget: 'Cell'
   })
 );
@@ -49,6 +47,10 @@ import { expectLabels, expectTexts } from '../../../checks';
 function renderScenario(id: string) {
   const scenario = topicVisualScenarios.find((candidate) => candidate.id === id);
   if (!scenario || scenario.kind !== 'rendered') throw new Error(`Missing rendered scenario: ${id}`);
+  if (id.startsWith('topic.actions.')) {
+    expect(scenario.tags).toContain('main-post-actions');
+    expect(scenario.capabilityIds).toContain('WRITE-03');
+  }
   return render(<QueryTestWrapper>{scenario.render()}</QueryTestWrapper>);
 }
 
@@ -59,27 +61,7 @@ describe('topic visual scenarios', () => {
     expect(preview.getByRole('image', { name: '原帖二维码' })).toBeTruthy();
   });
 
-  it('keeps every required four-site state addressable', () => {
-    expect(topicVisualScenarios.filter(({ tags }) => tags.includes('main-post-actions')).map(({ id }) => id)).toEqual([
-      'topic.actions.nodeseek.default',
-      'topic.actions.nodeseek.selected',
-      'topic.actions.nodeseek.success',
-      'topic.actions.nodeseek.upvote-pending',
-      'topic.actions.nodeseek.failure-rollback',
-      'topic.actions.nodeseek.disabled',
-      'topic.actions.linuxdo.default',
-      'topic.actions.linuxdo.selected',
-      'topic.actions.linuxdo.like-pending',
-      'topic.actions.yaohuo.default',
-      'topic.actions.yaohuo.selected',
-      'topic.actions.yaohuo.unknown',
-      'topic.actions.v2ex.readonly'
-    ]);
-    expect(
-      topicVisualScenarios
-        .filter(({ tags }) => tags.includes('main-post-actions'))
-        .every(({ capabilityIds }) => capabilityIds.includes('WRITE-03'))
-    ).toBe(true);
+  it('maps topic previews to the supported topic and write capabilities', () => {
     expect(new Set(topicVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).toEqual(
       new Set(['TOPIC-01', 'TOPIC-02', 'TOPIC-03', 'TOPIC-04', 'WRITE-01', 'WRITE-02', 'WRITE-03', 'WRITE-06'])
     );
@@ -148,6 +130,10 @@ describe('topic visual scenarios', () => {
   });
 
   it('renders linux.do, Yaohuo, and V2EX through their production source branches', async () => {
+    const initial = await renderScenario('topic.actions.linuxdo.default');
+    expect(initial.getByLabelText('点赞').props.accessibilityState).toMatchObject({ selected: false, disabled: false });
+    await initial.unmount();
+
     const linuxdo = await renderScenario('topic.actions.linuxdo.selected');
     expect(linuxdo.getByLabelText('取消赞').props.accessibilityState.selected).toBe(true);
     expect(linuxdo.getByLabelText('取消收藏').props.accessibilityState.selected).toBe(true);
@@ -164,6 +150,18 @@ describe('topic visual scenarios', () => {
       disabled: false
     });
     await linuxdoPending.unmount();
+
+    for (const [state, label] of [
+      ['default', '收藏'],
+      ['selected', '取消收藏']
+    ]) {
+      const page = await renderScenario(`topic.actions.yaohuo.${state}`);
+      expect(page.getByLabelText(label).props.accessibilityState).toMatchObject({
+        selected: state === 'selected',
+        disabled: false
+      });
+      await page.unmount();
+    }
 
     const yaohuoUnknown = await renderScenario('topic.actions.yaohuo.unknown');
     expect(yaohuoUnknown.getByLabelText('收藏状态未加载').props.accessibilityState.disabled).toBe(true);
@@ -186,7 +184,7 @@ describe('topic visual scenarios', () => {
     await structured.unmount();
 
     const replies = await renderScenario('topic.replies.populated');
-    expect(replies.getAllByText(/回复列表/)).not.toHaveLength(0);
+    expect(replies.getByText(/^回复列表(?: \d+ 条)?$/)).toBeVisible();
     expect(replies.getByText('第一条纯文本回复。')).toBeTruthy();
     expectLabels(replies, '编辑回复', '删除回复');
     await replies.unmount();
@@ -213,8 +211,8 @@ describe('topic visual scenarios', () => {
     await favorite.unmount();
 
     const menu = await renderScenario('topic.menu.open');
-    for (const label of ['分享', '刷新评论', '刷新全文', '阅读设置', '原站打开']) {
-      expect(menu.getByLabelText(label)).toBeTruthy();
+    for (const label of ['分享', '回到主楼', '刷新评论', '刷新全文', '阅读设置', '原站打开']) {
+      expect(menu.getByRole('menuitem', { name: label })).toBeVisible();
     }
     await menu.unmount();
   });
@@ -227,7 +225,6 @@ describe('topic visual scenarios', () => {
     ]) {
       const scenario = topicVisualScenarios.find((candidate) => candidate.id === id);
       expect(scenario).toMatchObject({ id, kind: 'device-only' });
-      expect(scenario?.note).toBeTruthy();
     }
   });
 

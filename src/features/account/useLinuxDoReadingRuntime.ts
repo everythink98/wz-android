@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
+import { isConfirmedSession, type SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { LinuxDoReadingRecovery, RequestAccountRecheck } from '@/domain/session/sessionContracts';
-import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
+import { createDiscourseReadingRuntime } from '@/sources/discourseReadingRuntime';
 import { createLinuxDoReadingSender } from '@/sources/readingDelivery';
 import type { Fetcher } from '@/platform/network/request';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
@@ -19,6 +19,7 @@ export function useLinuxDoReadingRuntime({
   verificationVisible,
   fetcher,
   snapshot,
+  getReadingOrigin,
   userAgent,
   onSessionExpired,
   requestAccountRecheck,
@@ -28,6 +29,7 @@ export function useLinuxDoReadingRuntime({
   verificationVisible: boolean;
   fetcher: Fetcher;
   snapshot: () => ReadingSnapshot;
+  getReadingOrigin?: () => object | null;
   userAgent: () => string;
   onSessionExpired: (epoch: number) => void;
   requestAccountRecheck: RequestAccountRecheck;
@@ -37,6 +39,7 @@ export function useLinuxDoReadingRuntime({
   const dependencies = useCommittedRef({
     fetcher,
     snapshot,
+    getReadingOrigin,
     userAgent,
     onSessionExpired,
     requestAccountRecheck,
@@ -46,12 +49,7 @@ export function useLinuxDoReadingRuntime({
     const lifetime = new AbortController();
     const scope = () => {
       const value = dependencies.current.snapshot();
-      return value.sourceEnabled === true &&
-        value.authenticated &&
-        value.identityTrust === 'confirmed' &&
-        value.identityKey
-        ? `${value.identityKey}:${value.sessionEpoch}`
-        : null;
+      return isConfirmedSession(value) && value.identityKey ? `${value.identityKey}:${value.sessionEpoch}` : null;
     };
     const send = createLinuxDoReadingSender({
       fetcher: (input, init) => dependencies.current.fetcher(input, init),
@@ -61,6 +59,7 @@ export function useLinuxDoReadingRuntime({
     const runtime = createDiscourseReadingRuntime({
       queryClient,
       scope,
+      getReadingOrigin: () => dependencies.current.getReadingOrigin?.(),
       onVerificationRequired: (recovery) => dependencies.current.requestVerification(recovery),
       send: async (batch, identity, signal, context) => {
         const { beforePost, ...diagnostics } = context;

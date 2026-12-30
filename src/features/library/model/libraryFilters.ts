@@ -1,94 +1,93 @@
-import type { Category, FeedSource } from '@/domain/forum/models';
+import type { FeedSource } from '@/domain/forum/models';
 import { sourceCatalog, type Source } from '@/domain/forum/sourceCatalog';
 import type { TopicRecord } from '@/domain/reader/readerData';
-
-interface LibrarySection {
-  label: string;
-  records: TopicRecord[];
-}
+import {
+  readerCategoryFilterValue,
+  parseReaderCategoryFilter,
+  type ReaderCategory
+} from '@/domain/reader/readerRecordState';
 
 interface LibraryFilters {
   source: FeedSource;
   category: string;
+  legacyCategoryKey?: string;
 }
-
 export const allLibraryFilters: LibraryFilters = { source: 'all', category: 'all' };
 
-export function scopeLibraryFilters(selection: LibraryFilters, enabledSources: readonly Source[]) {
-  return selection.source === 'all' || enabledSources.includes(selection.source) ? selection : allLibraryFilters;
+export function scopeLibraryFilters(selection: LibraryFilters, enabledSources: readonly Source[]): LibraryFilters {
+  const { source, category } = selection;
+  if (source !== 'all' && !enabledSources.includes(source)) return allLibraryFilters;
+  const { key } = parseReaderCategoryFilter(category);
+  if (
+    category !== 'all' &&
+    !enabledSources.some((site) => key.startsWith(site + ':') && (source === 'all' || source === site))
+  )
+    return { source, category: 'all' };
+  return selection;
+}
+
+interface LibraryCategoryItem {
+  value: string;
+  label: string;
+  legacyCategoryKey?: string;
+}
+
+export function libraryCategoryFilterItems(categories: ReaderCategory[], source: FeedSource): LibraryCategoryItem[] {
+  const options = categories.filter((item) => source === 'all' || item.source === source);
+  const names = new Map<string, Set<Source>>();
+  const localCounts = new Map<string, number>();
+  for (const item of options) {
+    const sites = names.get(item.name) ?? new Set<Source>();
+    names.set(item.name, sites.add(item.source));
+    const local = item.source + ':' + item.name;
+    localCounts.set(local, (localCounts.get(local) ?? 0) + 1);
+  }
+  const items: LibraryCategoryItem[] = [{ value: 'all', label: '全部' }];
+  for (const item of options) {
+    const parts = [];
+    if (names.get(item.name)!.size > 1) parts.push(sourceCatalog[item.source].label);
+    if (localCounts.get(item.source + ':' + item.name)! > 1)
+      parts.push(item.match === 'name' ? '仅名称' : 'ID ' + item.id);
+    parts.push(item.name);
+    items.push({
+      value: readerCategoryFilterValue(item),
+      label: parts.join(' · '),
+      legacyCategoryKey: item.legacyCategoryKey
+    });
+  }
+  return items;
 }
 
 export function resolveLibraryFilters(
   selection: LibraryFilters,
   enabledSources: readonly Source[],
-  categories: Category[],
+  categories: ReaderCategory[],
   categoriesReady: boolean
 ) {
-  const { source, category: requestedCategory } = scopeLibraryFilters(selection, enabledSources);
+  const scoped = scopeLibraryFilters(selection, enabledSources);
   const categoryItems = libraryCategoryFilterItems(
     categories.filter((item) => enabledSources.includes(item.source)),
-    source
+    scoped.source
   );
-  const category =
-    !categoriesReady || categoryItems.some((item) => item.value === requestedCategory) ? requestedCategory : 'all';
-  return { source, category, categoryItems };
+  const item = categoryItems.find((item) => item.value === scoped.category);
+  return {
+    source: scoped.source,
+    category: categoriesReady ? (item?.value ?? 'all') : scoped.category,
+    legacyCategoryKey: categoriesReady ? item?.legacyCategoryKey : scoped.legacyCategoryKey,
+    categoryItems
+  };
 }
 
-function libraryCategoryLabel(category: Category) {
-  if (category.source === 'linuxdo' && category.id === 'uncategorized') {
-    return '未分类';
-  }
-  return category.name || category.id;
-}
+export const libraryTimeGroups = ['今天', '近 7 天', '更早'] as const;
 
-export function libraryCategoryFilterItems(categories: Category[], source: FeedSource) {
-  const options = new Map<string, { source: Source; label: string }>();
-  const labelSources = new Map<string, Source | 'shared'>();
-  for (const category of categories) {
-    if (source !== 'all' && category.source !== source) continue;
-    const value = `${category.source}:${category.id}`;
-    if (options.has(value)) continue;
-    const label = libraryCategoryLabel(category);
-    options.set(value, { source: category.source, label });
-    const previousSource = labelSources.get(label);
-    labelSources.set(label, previousSource && previousSource !== category.source ? 'shared' : category.source);
-  }
-  return [
-    { value: 'all', label: '全部' },
-    ...Array.from(options, ([value, option]) => ({
-      value,
-      label:
-        labelSources.get(option.label) === 'shared'
-          ? `${sourceCatalog[option.source].label} · ${option.label}`
-          : option.label
-    }))
-  ];
-}
-
-const savedTimes = new WeakMap<TopicRecord, { savedAt: string; time: number }>();
-
-export function groupLibraryRecordsByTime(records: TopicRecord[], now = new Date()): LibrarySection[] {
-  const todayStart = new Date(now);
-  todayStart.setHours(0, 0, 0, 0);
-  const weekStart = new Date(todayStart);
-  weekStart.setDate(weekStart.getDate() - 6);
-  const todayTime = todayStart.getTime();
-  const weekTime = weekStart.getTime();
-  const groups: LibrarySection[] = [
-    { label: '今天', records: [] },
-    { label: '近 7 天', records: [] },
-    { label: '更早', records: [] }
-  ];
+export function groupLibraryRecordsByTime(records: readonly TopicRecord[], now = new Date()) {
+  const date = new Date(now);
+  const today = date.setHours(0, 0, 0, 0);
+  const week = date.setDate(date.getDate() - 6);
+  const groups = libraryTimeGroups.map((label) => ({ label, records: [] as TopicRecord[] }));
   for (const record of records) {
-    let cached = savedTimes.get(record);
-    if (cached?.savedAt !== record.savedAt) {
-      cached = { savedAt: record.savedAt, time: Date.parse(record.savedAt) };
-      savedTimes.set(record, cached);
-    }
-    const { time } = cached;
-    if (time >= todayTime) groups[0].records.push(record);
-    else if (time >= weekTime) groups[1].records.push(record);
-    else groups[2].records.push(record);
+    const time = Date.parse(record.savedAt);
+    groups[time >= today ? 0 : time >= week ? 1 : 2]!.records.push(record);
   }
   return groups.filter((group) => group.records.length > 0);
 }

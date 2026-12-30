@@ -1,9 +1,5 @@
 import React from 'react';
 
-jest.mock('@shopify/flash-list', () => ({
-  useMappingHelper: () => ({ getMappingKey: (value: string | number) => String(value) })
-}));
-
 jest.mock('react-native-gesture-handler', () => {
   const { ScrollView } = require('react-native') as typeof import('react-native');
   return { ScrollView };
@@ -83,19 +79,17 @@ describe('write visual scenarios', () => {
     await readonly.unmount();
   });
 
-  it('keeps native and non-visual boundaries documented instead of rendering substitutes', () => {
-    const classified = writeVisualScenarios.filter(({ kind }) => kind !== 'rendered');
-    expect(classified).not.toHaveLength(0);
-    expect(classified.every(({ note }) => Boolean(note))).toBe(true);
-    expect(classified.map(({ id }) => id)).toEqual(
-      expect.arrayContaining([
-        'write.reply.delete-confirmation',
-        'write.interactions.outcome-transition',
-        'write.upload.file-picker',
-        'write.composer.device-interaction',
-        'write.stardust.reader-payment',
-        'write.mutation.session-ownership'
-      ])
-    );
+  it('separates native interactions from non-visual mutations', () => {
+    const kind = (id: string) => writeVisualScenarios.find((scenario) => scenario.id === id)?.kind;
+    for (const id of [
+      'write.reply.delete-confirmation',
+      'write.interactions.native-confirmation',
+      'write.upload.file-picker',
+      'write.composer.device-interaction',
+      'write.stardust.reader-payment'
+    ])
+      expect(kind(id)).toBe('device-only');
+    expect(kind('write.interactions.outcome-transition')).toBe('non-visual');
+    expect(kind('write.mutation.session-ownership')).toBe('non-visual');
   });
 });

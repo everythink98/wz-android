@@ -16,11 +16,7 @@ import {
   Zap
 } from 'lucide-react-native';
 
-import {
-  DISCOURSE_CALLOUT_REGISTRY,
-  type DiscourseCalloutTone,
-  type DiscourseCalloutType
-} from '@/domain/forum/callouts';
+import { DISCOURSE_CALLOUT_REGISTRY, type DiscourseCalloutType } from '@/domain/forum/callouts';
 import { alphaColor, type ReaderTheme } from '@/ui/theme/tokens';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { calloutStyles } from './styles';
@@ -41,16 +37,8 @@ const CALLOUT_ICONS = {
   quote: Quote
 } satisfies Record<DiscourseCalloutType, typeof SquarePen>;
 
-function toneColor(tone: DiscourseCalloutTone, theme: ReaderTheme) {
-  if (tone === 'success') return theme.success;
-  if (tone === 'warning') return theme.warning;
-  if (tone === 'danger') return theme.danger;
-  if (tone === 'muted') return theme.muted;
-  return theme.primary;
-}
-
 export function forumCalloutPalette(type: DiscourseCalloutType, theme: ReaderTheme) {
-  const color = toneColor(DISCOURSE_CALLOUT_REGISTRY[type].tone, theme);
+  const color = theme[DISCOURSE_CALLOUT_REGISTRY[type].tone];
   return {
     backgroundColor: alphaColor(color, theme.dark ? 0.12 : 0.08),
     borderColor: alphaColor(color, theme.dark ? 0.28 : 0.22),

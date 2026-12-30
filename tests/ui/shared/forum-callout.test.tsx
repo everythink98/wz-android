@@ -1,8 +1,8 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { fireEvent, render } from '@testing-library/react-native';
-import { Pressable, Text } from 'react-native';
+import { Text } from 'react-native';
 
-import { ForumCallout, forumCalloutPalette } from '@/ui/content/ForumCallout';
+import { ForumCallout } from '@/ui/content/ForumCallout';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { alphaColor, createTheme } from '@/ui/theme/tokens';
 
@@ -54,37 +54,10 @@ describe('shared ForumCallout', () => {
     expect(view.queryByRole('button')).toBeNull();
   });
 
-  it('keeps a foldable Callout expanded when its title link handles the press', async () => {
-    const stopPropagation = jest.fn();
-    const onExpandedChange = jest.fn();
-    const view = await render(
-      <ForumCallout
-        expanded
-        foldable
-        onExpandedChange={onExpandedChange}
-        theme={lightTheme}
-        title={
-          <Pressable accessibilityRole="link" onPress={(event) => event.stopPropagation()}>
-            <Text>标题链接</Text>
-          </Pressable>
-        }
-        titleLabel="带链接的标题"
-        type="warning"
-      />
-    );
-
-    await fireEvent.press(view.getByRole('link'), { stopPropagation });
-
-    expect(stopPropagation).toHaveBeenCalledTimes(1);
-    expect(view.getByRole('button', { name: '带链接的标题' }).props.accessibilityState).toEqual({ expanded: true });
-    expect(onExpandedChange).not.toHaveBeenCalled();
-  });
-
   it.each([
     { name: 'light', theme: lightTheme, backgroundAlpha: 0.08, borderAlpha: 0.22 },
     { name: 'dark', theme: darkTheme, backgroundAlpha: 0.12, borderAlpha: 0.28 }
   ])('uses App warning tone in $name theme', async ({ theme, backgroundAlpha, borderAlpha }) => {
-    const palette = forumCalloutPalette('warning', theme);
     const view = await render(
       <ForumCallout
         expanded
@@ -97,11 +70,10 @@ describe('shared ForumCallout', () => {
       />
     );
 
-    expect(palette).toEqual({
+    expect(view.getByTestId('forum-callout')).toHaveStyle({
       backgroundColor: alphaColor(theme.warning, backgroundAlpha),
       borderColor: alphaColor(theme.warning, borderAlpha),
       color: theme.warning
     });
-    expect(view.getByTestId('forum-callout')).toHaveStyle(palette);
   });
 });

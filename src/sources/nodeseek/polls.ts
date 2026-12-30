@@ -1,10 +1,10 @@
-import { escapeHtmlText, forumNodeText, isRecord, nodeTagName, parseHtml } from '@/domain/forum/html';
+import { escapeHtmlText, forumNodeText, nodeTagName, parseHtml } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import type { TopicPoll, TopicPollOption } from '@/domain/forum/models';
 import { FORUM_NODESEEK_POLL_TAG } from '@/domain/forum/contentTags';
 import type { HTMLElement, Node } from 'node-html-parser';
 import { replaceNodeSeekMarkers } from './markerMarkup';
 import { optionalBoolean, optionalInteger, optionalNonNegativeInteger } from './protocol';
-import { NODESEEK_STARDUST_PLACEHOLDER_TAG } from './stardustMarkup';
 
 export const NODESEEK_VOTE_API_HEADERS = {
   accept: 'application/json, text/plain, */*',
@@ -23,8 +23,7 @@ const NODESEEK_NON_POLL_CONTENT_TAGS = new Set([
   'canvas',
   'input',
   'textarea',
-  'select',
-  NODESEEK_STARDUST_PLACEHOLDER_TAG
+  'select'
 ]);
 export function nodeSeekPollPlaceholderHtml(id: string) {
   return `<${FORUM_NODESEEK_POLL_TAG} id="${encodeURIComponent(id)}"></${FORUM_NODESEEK_POLL_TAG}>`;
@@ -71,7 +70,6 @@ type PollMarkupNode = {
   div: HTMLElement | null;
   polls: number;
   protected: boolean;
-  protectedChildren: boolean;
 };
 type PollSibling = {
   parent: HTMLElement;
@@ -96,8 +94,7 @@ function pollMarkupSnapshot(root: HTMLElement) {
       div: tag === 'div' ? node : div,
       polls: Number(tag === FORUM_NODESEEK_POLL_TAG),
       protected:
-        NODESEEK_NON_POLL_CONTENT_TAGS.has(tag) || (tag.startsWith('forum-') && tag !== FORUM_NODESEEK_POLL_TAG),
-      protectedChildren: false
+        NODESEEK_NON_POLL_CONTENT_TAGS.has(tag) || (tag.startsWith('forum-') && tag !== FORUM_NODESEEK_POLL_TAG)
     };
     nodes.set(node, record);
     let previous: Node | null = null;
@@ -122,7 +119,6 @@ function pollMarkupSnapshot(root: HTMLElement) {
     const parentRecord = parent && nodes.get(parent);
     if (parentRecord) {
       parentRecord.polls += record.polls;
-      parentRecord.protectedChildren ||= record.protected;
       parentRecord.protected ||= record.protected;
     }
   }
@@ -172,7 +168,7 @@ function collapsePollMarkerContainers(
       (affectedContainers && !affectedContainers.has(container)) ||
       !containerRecord ||
       containerRecord.polls !== 1 ||
-      containerRecord.protectedChildren ||
+      containerRecord.protected ||
       !markerShell(container)
     )
       continue;
@@ -243,7 +239,7 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
     if (changed) snapshot = pollMarkupSnapshot(root);
     for (const node of deferredShells) {
       const record = snapshot.nodes.get(node as HTMLElement);
-      if (record && !record.polls && !record.protectedChildren && snapshot.markerShell(node)) snapshot.remove(node);
+      if (record && !record.polls && !record.protected && snapshot.markerShell(node)) snapshot.remove(node);
     }
     snapshot.flush();
   }

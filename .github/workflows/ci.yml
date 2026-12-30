@@ -30,20 +30,70 @@ jobs:
           cache: npm
       - run: npm ci --engine-strict
       - run: npm run verify
-      - name: Measure Jest and Vitest coverage separately
-        if: github.event_name == 'pull_request'
-        run: npm run test:coverage -- ci
       - run: npx expo export --platform android --output-dir .codex-tmp/ci-export
         env:
           NODE_ENV: production
 
+  transport:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.10'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-37.0 build-tools;37.0.0 ndk;27.1.12297006 cmake;3.30.5'
+      - name: Rebuild and verify the locked transport dependency
+        shell: pwsh
+        run: |
+          $paths = @{
+            BuildRoot = "$env:RUNNER_TEMP/yt"
+            SourceRoot = "$env:RUNNER_TEMP/src"
+          }
+          $version = & ./modules/forum-platform/transport/prepare.ps1 -Rebuild -FetchMissing @paths
+          $nativeTests = "$env:RUNNER_TEMP/yt-tests"
+          $bin = "$env:ANDROID_HOME/cmake/3.30.5/bin"
+          & "$bin/cmake.exe" -S modules/forum-platform/transport/tests -B $nativeTests -G 'Visual Studio 17 2022' -A x64 "-DYT_SOURCE_ROOT=$($paths.SourceRoot)"
+          & "$bin/cmake.exe" --build $nativeTests --config Release --target transport_tests --parallel 4
+          & "$bin/ctest.exe" --test-dir $nativeTests -C Release --output-on-failure --no-tests=error
+          $package = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/yuetan-transport"
+          foreach ($ext in 'aar', 'pom') {
+            $files = @(Get-ChildItem -LiteralPath $version -File -Filter "*.$ext")
+            if ($files.Count -ne 1) { throw "Expected one verified .$ext" }
+            Copy-Item -LiteralPath $files[0].FullName -Destination $package.FullName
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yuetan-transport
+          path: ${{ runner.temp }}/yuetan-transport/
+          if-no-files-found: error
+          retention-days: 1
+
   android:
+    needs: transport
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: yuetan-transport
+          path: ${{ runner.temp }}/yuetan-transport/
+      - name: Verify and import the transport AAR and POM
+        shell: pwsh
+        run: ./modules/forum-platform/transport/prepare.ps1 -From "$env:RUNNER_TEMP/yuetan-transport"
       - uses: actions/setup-node@v4
         with:
           node-version: '24.15.0'
@@ -65,7 +115,7 @@ jobs:
           NODE_ENV: production
       - run: |
           ./gradlew -I ../tests/tooling/hermes-download.gradle :react-native:packages:react-native:ReactAndroid:hermes-engine:checkHermesDownload --no-daemon --console=plain
-          ./gradlew :app:compileReleaseKotlin --no-daemon --console=plain
+          ./gradlew -I ../tests/tooling/release-packaging.gradle :app:compileReleaseKotlin :app:checkReleasePackaging --no-daemon --console=plain
         working-directory: android
         env:
           NODE_ENV: production
@@ -87,7 +137,6 @@ jobs:
           cache: npm
       - run: npm ci --engine-strict
       - run: npm run check:architecture
-      - run: npm run test:tooling:node
       - run: npm run test:scripts
       - run: npm run check:docs
       - run: node scripts/check-version.mjs

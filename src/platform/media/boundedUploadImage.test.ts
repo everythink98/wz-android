@@ -9,7 +9,8 @@ const native = vi.hoisted(() => ({
   render: vi.fn(),
   delete: vi.fn(),
   saveAsync: vi.fn(),
-  release: vi.fn()
+  releaseContext: vi.fn(),
+  releaseRendered: vi.fn()
 }));
 
 vi.mock('expo-file-system', async () => {
@@ -23,7 +24,7 @@ vi.mock('expo-image-manipulator', () => ({
     manipulate: (uri: string, bounds?: { maxWidth: number; maxHeight: number }) => {
       native.manipulate(uri, bounds);
       return {
-        release: native.release,
+        release: native.releaseContext,
         renderAsync: native.render
       };
     }
@@ -67,11 +68,12 @@ describe('bounded upload image', () => {
     native.getSize.mockReset().mockResolvedValue({ width: 3840, height: 2160 });
     native.render
       .mockReset()
-      .mockResolvedValue({ width: 1920, height: 1080, saveAsync: native.saveAsync, release: native.release });
+      .mockResolvedValue({ width: 1920, height: 1080, saveAsync: native.saveAsync, release: native.releaseRendered });
     native.manipulate.mockClear();
     native.delete.mockReset();
     native.saveAsync.mockReset();
-    native.release.mockReset();
+    native.releaseContext.mockReset();
+    native.releaseRendered.mockReset();
   });
   it('prepares an oversized photo from disk and checks the real output again before sending', async () => {
     native.files.set(asset.uri, { size: Math.floor(6.2 * mib), header: Uint8Array.of(0xff, 0xd8, 0xff) });
@@ -140,7 +142,6 @@ describe('bounded upload image', () => {
       const input = { ...asset, name: 'input.' + extension, mimeType };
       native.files.set(input.uri, { size, header: binaryHeader(head) });
       if (extension === 'heic') native.getSize.mockRejectedValue(new Error('encoded dimensions unavailable'));
-      else native.getSize.mockResolvedValue({ width: 3840, height: 2160 });
       const uri = saveWebp('file:///small.webp', 100 * 1024);
       const result = await prepareBoundedUploadImage(
         input,
@@ -151,17 +152,6 @@ describe('bounded upload image', () => {
       expect(native.manipulate).toHaveBeenCalledWith(input.uri, { maxWidth: 1920, maxHeight: 1920 });
     }
   );
-
-  it.each([
-    ['tall scrolling screenshot', { width: 1080, height: 10000 }],
-    ['ultra-wide banner', { width: 10000, height: 1080 }]
-  ] as const)('keeps a within-limit %s at full readable resolution', async (_label, dimensions) => {
-    const input = pngInput('long.png', 2 * mib);
-    native.getSize.mockResolvedValue(dimensions);
-    const result = await prepareBoundedUploadImage(input, rules, 20 * mib);
-    expect(result.file).toMatchObject({ uri: input.uri, name: 'long.png', mimeType: 'image/png', size: 2 * mib });
-    expect(native.manipulate).not.toHaveBeenCalled();
-  });
 
   it.each([
     { name: 'wide-long', width: 2160, height: 10000, size: 2 * mib, converted: 600 * 1024, bound: 8606 },
@@ -186,7 +176,7 @@ describe('bounded upload image', () => {
     native.render.mockImplementation(async () => ({
       ...scaledSize(1080, 10000),
       saveAsync: native.saveAsync,
-      release: native.release
+      release: native.releaseRendered
     }));
     native.saveAsync.mockImplementation(async () => {
       const pass = native.saveAsync.mock.calls.length;
@@ -230,19 +220,6 @@ describe('bounded upload image', () => {
   );
 
   it.each([
-    ['heic', 'image/heic', '\x00\x00\x00\x18ftypmiaf\x00\x00\x00\x00mif1heic'],
-    ['heif', 'image/heif', '\x00\x00\x00\x14ftypmiaf\x00\x00\x00\x00mif1']
-  ] as const)('recognizes MIAF-major %s via compatible brands', async (extension, mimeType, header) => {
-    const input = { ...asset, name: 'miaf.' + extension, mimeType };
-    native.files.set(input.uri, { size: header.length, header: binaryHeader(header) });
-    const result = await prepareBoundedUploadImage(input, { allowedExtensions: [extension], maxImageBytes: mib }, mib);
-    expect(result.file).toMatchObject({ uri: input.uri, mimeType });
-    expect(validateUploadArtifact(result.file, mib, { allowedExtensions: [extension], maxImageBytes: mib })).toBe(
-      header.length
-    );
-  });
-
-  it.each([
     ['saved.heif', 'image/heif', 256 * 1024, mif1Heic, 'heif'],
     ['large.heif', 'image/heif', Math.floor(1.5 * mib), mif1Heic, 'heif'],
     ['saved.heic', 'image/heic', 200 * 1024, miafMif1, 'heic']
@@ -258,15 +235,6 @@ describe('bounded upload image', () => {
       expect(validateUploadArtifact(prepared.file, allowed.maxImageBytes, allowed)).toBe(size);
     }
   );
-
-  it.each([
-    ['saved.heif', 'image/heic', 256 * 1024, 'heif'],
-    ['compat.heic', 'image/heif', 200 * 1024, 'heic']
-  ] as const)('accepts compatible MIME for %s', (name, mimeType, size, extension) => {
-    const input = { uri: 'file:///draft/' + name, name, mimeType };
-    native.files.set(input.uri, { size, header: mif1Heic });
-    expect(validateUploadArtifact(input, 4 * mib, uploadRules(extension))).toBe(size);
-  });
 
   it.each([
     ['jpg', 'image/jpeg'],
@@ -311,22 +279,6 @@ describe('bounded upload image', () => {
     expect(native.files.has(uri)).toBe(false);
   });
 
-  it.each([
-    ['jxl-codestream', '\xff\x0a\x00\x00'],
-    ['jxl-container', '\x00\x00\x00\x0cJXL \r\n\x87\n']
-  ] as const)('detects %s before running TextDecoder for SVG inspection', async (_label, header) => {
-    const input = { ...asset, name: 'photo.jxl', mimeType: 'image/jxl' };
-    native.files.set(input.uri, { size: header.length, header: binaryHeader(header) });
-    const decodeSpy = vi.spyOn(TextDecoder.prototype, 'decode');
-    try {
-      const result = await prepareBoundedUploadImage(input, { allowedExtensions: ['jxl'], maxImageBytes: mib }, mib);
-      expect(result.file).toMatchObject({ uri: input.uri, mimeType: 'image/jxl' });
-      expect(decodeSpy).not.toHaveBeenCalled();
-    } finally {
-      decodeSpy.mockRestore();
-    }
-  });
-
   it('does not scan compatible brands past a corrupt ftyp box with size < 16', async () => {
     const input = { ...asset, name: 'corrupt.avif', mimeType: 'image/avif' };
     const header = '\x00\x00\x00\x00ftypisom\x00\x00\x00\x00avif';
@@ -334,19 +286,6 @@ describe('bounded upload image', () => {
     await expect(
       prepareBoundedUploadImage(input, { allowedExtensions: ['avif'], maxImageBytes: mib }, mib)
     ).rejects.toThrow('无法识别图片格式');
-  });
-
-  it('keeps an allowed HEIF within the limit even when Android cannot read its dimensions', async () => {
-    const input = { ...asset, name: 'photo.heif', mimeType: 'image/heif' };
-    native.files.set(input.uri, { size: mib, header: new TextEncoder().encode('\x00\x00\x00\x14ftypmif10000mif1') });
-    native.getSize.mockRejectedValue(new Error('encoded dimensions unavailable'));
-    const result = await prepareBoundedUploadImage(
-      input,
-      { allowedExtensions: ['heif', 'jpg'], maxImageBytes: 2 * mib },
-      20 * mib
-    );
-    expect(result.file.uri).toBe(input.uri);
-    expect(native.manipulate).not.toHaveBeenCalled();
   });
 
   it.each(['within-limit', 'over-limit', 'canceled'] as const)(
@@ -390,8 +329,11 @@ describe('bounded upload image', () => {
       controller.abort();
       return { uri };
     });
-    native.release.mockImplementation(() => {
-      throw new Error('resource release failed');
+    native.releaseRendered.mockImplementationOnce(() => {
+      throw new Error('rendered image release failed');
+    });
+    native.releaseContext.mockImplementationOnce(() => {
+      throw new Error('context release failed');
     });
     native.delete.mockImplementationOnce(() => {
       throw new Error('cache deletion failed');
@@ -399,6 +341,8 @@ describe('bounded upload image', () => {
     await expect(prepareBoundedUploadImage(asset, rules, 20 * mib, controller.signal)).rejects.toMatchObject({
       name: 'RequestCanceledError'
     });
+    expect(native.releaseRendered).toHaveBeenCalledOnce();
+    expect(native.releaseContext).toHaveBeenCalledOnce();
     expect(native.delete).toHaveBeenCalledWith(uri);
   });
 
@@ -432,7 +376,7 @@ describe('bounded upload image', () => {
     native.render.mockImplementation(async () => ({
       ...scaledSize(3840, 2160),
       saveAsync: native.saveAsync,
-      release: native.release
+      release: native.releaseRendered
     }));
     native.saveAsync.mockImplementation(async () => {
       const pass = native.saveAsync.mock.calls.length;

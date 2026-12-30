@@ -178,7 +178,7 @@ export function NodeSeekStardustCard({
           waitingForStatus={!review && refreshingStatus && !status?.pages}
           readPage={(beforeId, operation) => {
             if (!visit.isCurrent()) operation.abort();
-            else if (!review) stardustPayments.beginPage(recordsKey, operation, beforeId);
+            else if (!review && beforeId === undefined) stardustPayments.refreshRecords(recordsKey, operation);
             return loadNodeSeekStardustPaymentPage(receive, beforeId, operation.signal);
           }}
           requiresReview={paymentUnknown}

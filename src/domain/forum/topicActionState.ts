@@ -1,17 +1,16 @@
+import { yaohuoChoice, chosenYaohuoOption } from './topicPollDisplay';
 import { mapChanged } from './mapChanged';
-import { positiveInteger } from './numericValues';
 import type { Reply, Source, TopicDetail, TopicPoll } from './models';
 import { prepareReplyContent, prepareTopicContent } from './topicContentSplit';
 
 export type InteractionType = 'upvote' | 'like' | 'dislike';
-type InteractionMode = 'add' | 'remove';
 type TopicActionStateKind = InteractionType | 'boost' | 'collection' | 'bookmark';
 
 type InteractionPatch = {
   commentId: number;
   type: InteractionType;
-  mode: InteractionMode;
-  confirmed?: { active: boolean | undefined; count: number | undefined };
+  active: boolean;
+  count: number | undefined;
 };
 
 export const nodeSeekInteractionFields = {
@@ -45,17 +44,8 @@ function applyInteractionFields<T extends TopicDetail | Reply>(item: T, patch: I
     return item;
   }
   const [activeField, countField] = nodeSeekInteractionFields[patch.type];
-  if (patch.confirmed) {
-    return { ...item, [activeField]: patch.confirmed.active, [countField]: patch.confirmed.count };
-  }
-  const active = Boolean(item[activeField]);
-  const nextActive = patch.mode === 'add';
-  const delta = nextActive === active ? 0 : nextActive ? 1 : -1;
-  return {
-    ...item,
-    [activeField]: nextActive,
-    [countField]: nextCount(item[countField], delta)
-  };
+  if (item[activeField] === patch.active && item[countField] === patch.count) return item;
+  return { ...item, [activeField]: patch.active, [countField]: patch.count };
 }
 
 export function applyInteractionToTopic<T extends TopicDetail | null>(topic: T, patch: InteractionPatch): T {
@@ -85,73 +75,88 @@ export function applyBookmarkToTopic<T extends TopicDetail | null>(
 
 export function applyNodeSeekCollectionToTopic<T extends TopicDetail | null>(
   topic: T,
-  patch: { collected: boolean | undefined; count?: number }
+  patch: { collected: boolean; count: number | undefined }
 ): T {
-  if (!topic) {
-    return topic;
-  }
-  const active = Boolean(topic.collected);
-  const delta = patch.collected === active ? 0 : patch.collected ? 1 : -1;
-  return {
-    ...topic,
-    collected: patch.collected,
-    collectionCount: 'count' in patch ? patch.count : nextCount(topic.collectionCount, delta)
-  } as T;
+  if (!topic || (topic.collected === patch.collected && topic.collectionCount === patch.count)) return topic;
+  return { ...topic, collected: patch.collected, collectionCount: patch.count } as T;
 }
 
-type PollVotePatch = {
-  pollId?: string;
-  pollName?: string;
-  pollPostId?: string;
-  optionIds: string[];
-  confirmedPoll?: TopicPoll;
+export type NodeSeekPollPatch = {
+  kind: 'vote' | 'lock';
+  pollId: string;
+  optionIds?: readonly string[];
+  poll?: TopicPoll;
 };
 
-function applyPollVoteToPolls(polls: TopicDetail['polls'], patch: PollVotePatch) {
-  if (!polls?.length) {
-    return polls;
+// A vote and a lock can settle in either order. Neither receipt owns the card's
+// title, option layout or the other action's result.
+export function mergeNodeSeekPoll(current: TopicPoll, patch: NodeSeekPollPatch): TopicPoll {
+  if (current.id !== patch.pollId) return current;
+  if (patch.kind === 'lock') return current.closed ? current : { ...current, closed: true };
+  const options = mapChanged(current.options, (option) => {
+    const observed = patch.poll?.options.find(({ id }) => id === option.id);
+    const selected = patch.poll ? Boolean(observed?.selected) : Boolean(patch.optionIds?.includes(option.id));
+    const count = observed?.count ?? option.count;
+    if (selected === option.selected && count === option.count) return option;
+    return { ...option, selected, ...(count !== undefined && { count }) };
+  });
+  const participantCount = patch.poll?.participantCount ?? current.participantCount;
+  if (current.voted && options === current.options && participantCount === current.participantCount) return current;
+  return { ...current, voted: true, options, ...(participantCount !== undefined && { participantCount }) };
+}
+
+export type PostVote = {
+  target: TopicPoll;
+  optionIds: readonly string[];
+  confirmedPoll?: TopicPoll;
+  yaohuo?: { topicId: string; identityKey: string };
+};
+export type PollVotePatch = PostVote | NodeSeekPollPatch;
+
+function mergePostVote(poll: TopicPoll, patch: PostVote) {
+  const { target, confirmedPoll, yaohuo } = patch;
+  if (target.postId && target.postId !== poll.postId) return poll;
+  if (target.name && target.name !== poll.name) return poll;
+  if (target.id ? target.id !== poll.id : !target.name || target.name !== poll.name) return poll;
+  if (yaohuo && poll.viewerId && yaohuo.identityKey !== 'yaohuo:' + poll.viewerId) return poll;
+  if (yaohuo && confirmedPoll?.viewerId && yaohuo.identityKey !== 'yaohuo:' + confirmedPoll.viewerId) return poll;
+
+  // A read can already include this vote. Keep its newer totals, closure and
+  // option order. Supply only the choice when the site did not return it.
+  if (poll.voted && poll.options.some((option) => option.selected)) return poll;
+  let ids = confirmedPoll
+    ? confirmedPoll.options.filter((option) => option.selected).map((option) => option.id)
+    : patch.optionIds;
+  if (poll.voted && yaohuo) {
+    const choice = yaohuoChoice(confirmedPoll ?? target, ids);
+    const selected = choice && chosenYaohuoOption(yaohuo.topicId, poll, choice);
+    if (selected) ids = [selected.id];
   }
-  return mapChanged(polls, (poll) => {
-    if (patch.pollPostId && poll.postId !== patch.pollPostId) {
-      return poll;
-    }
-    const matchesPoll = patch.pollId
-      ? poll.id === patch.pollId
-      : patch.pollName
-        ? poll.name === patch.pollName
-        : polls.length === 1;
-    if (!matchesPoll) {
-      return poll;
-    }
-    if (patch.confirmedPoll) {
-      return {
-        ...poll,
-        ...patch.confirmedPoll
-      };
-    }
-    const selectedIds = new Set(patch.optionIds.map(String));
-    const participantCount =
-      typeof poll.participantCount === 'number' && !poll.voted
-        ? nextCount(poll.participantCount, 1)
-        : poll.participantCount;
+  // A verified Yaohuo result page replaces the ballot's numeric option IDs with result row IDs.
+  const resultPage = yaohuo && confirmedPoll?.voted && confirmedPoll.id === poll.id && !poll.voted;
+  if (!resultPage && !ids.every((id) => poll.options.some((option) => option.id === id))) return poll;
+  if (confirmedPoll && !poll.voted) return { ...poll, ...confirmedPoll, ...(poll.closed && { closed: true }) };
+  if (!ids.length) return poll;
+  const options = mapChanged(poll.options, (option) => {
+    const selected = ids.includes(option.id);
+    if (option.selected === selected) return option;
     return {
-      ...poll,
-      ...(participantCount !== undefined ? { participantCount } : {}),
-      voted: true,
-      options: poll.options.map((option) => {
-        const selected = selectedIds.has(option.id);
-        const wasSelected = option.selected === true;
-        const nextOption = {
-          ...option,
-          selected
-        };
-        if (selected && !wasSelected && typeof option.count === 'number') {
-          nextOption.count = nextCount(option.count, 1);
-        }
-        return nextOption;
-      })
+      ...option,
+      selected,
+      ...(selected && !poll.voted && typeof option.count === 'number' && { count: nextCount(option.count, 1) })
     };
   });
+  return {
+    ...poll,
+    voted: true,
+    options,
+    ...(!poll.voted &&
+      typeof poll.participantCount === 'number' && { participantCount: nextCount(poll.participantCount, 1) })
+  };
+}
+function applyPollVoteToPolls(polls: TopicDetail['polls'], patch: PollVotePatch) {
+  if (!polls?.length) return polls;
+  return mapChanged(polls, (poll) => ('kind' in patch ? mergeNodeSeekPoll(poll, patch) : mergePostVote(poll, patch)));
 }
 
 export function applyPollVoteToTopic<T extends TopicDetail | null>(topic: T, patch: PollVotePatch): T {
@@ -167,14 +172,4 @@ export function applyPollVoteToReplies(replies: Reply[], patch: PollVotePatch, s
     const polls = applyPollVoteToPolls(reply.polls, patch);
     return polls === reply.polls ? reply : prepareReplyContent({ ...reply, polls }, source);
   });
-}
-
-export function discourseBookmarkIdFromActionResult(value: unknown): number | undefined {
-  if (!value || typeof value !== 'object') {
-    return undefined;
-  }
-  const record = value as Record<string, unknown>;
-  const nested =
-    record.bookmark && typeof record.bookmark === 'object' ? (record.bookmark as Record<string, unknown>) : {};
-  return positiveInteger(record.id) ?? positiveInteger(record.bookmark_id) ?? positiveInteger(nested.id);
 }

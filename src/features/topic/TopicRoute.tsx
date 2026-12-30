@@ -1,10 +1,11 @@
 import { fillSpace } from '@/ui/theme/layout';
+import { useReaderStyle } from '@/ui/theme/ReaderStyleProvider';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ImagePreviewItem } from '@/platform/media/imagePreviewCatalog';
 import { AppState, Platform, Share, View } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { useQueryClient } from '@tanstack/react-query';
-import { removeDeletedYaohuoTopic } from '@/platform/query/topicViews';
+import { removeDeletedYaohuoTopic } from '@/forum/topicViews';
 import { NavigationBackdropProvider } from '@/ui/navigation/NavigationGlass';
 import { YaohuoTopicOperationSheet } from '@/ui/controls/YaohuoTopicOperationSheet';
 import type { YaohuoManagementAction } from '@/domain/forum/yaohuoTopicManagement';
@@ -21,12 +22,14 @@ import { isLinuxDoPacketPage } from '@/domain/forum/linuxDoPacket';
 import { TopicPacketPage, type TopicPacketPageHandle } from './components/LinuxDoPacketPage';
 import { OriginalImageUpgradeBoundary } from '@/platform/media/originalImageLoading';
 
-import { topicKey, topicSummary } from '@/domain/reader/readerData';
+import { topicKey } from '@/domain/forum/entityKeys';
+import { topicSummary } from '@/domain/reader/readerData';
 import type { TopicLocationTarget, Topic, TopicDetail, UserReference } from '@/domain/forum/models';
 import { confirmedAccountIdentityKey } from '@/domain/session/siteSessionState';
 
 import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { useYaohuoReadRestore } from '@/ui/yaohuoReadAccess';
 import { dispatchTopicRoute, goBackFromFocusedRoute } from '@/ui/navigation/appRouteActions';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { ContentSourceDisabledState } from '@/ui/controls/FeedbackStates';
@@ -39,7 +42,8 @@ import { TopicScreen } from './TopicScreen';
 import { TopicShareSheet } from './components/TopicShareSheet';
 import { TopicShareOptions, type TopicShareCopyResult } from './components/TopicShareOptions';
 import type { TopicListItem } from './model/topicListModel';
-import { hasStandalonePolls, isTopicAccessNotice } from './model/topicOpeningPresentation';
+import { standaloneTopicPolls } from '@/domain/forum/topicContentSplit';
+import { isTopicAccessNotice } from './model/topicOpeningPresentation';
 import { topicEntryVisibility } from './model/topicEntryVisit';
 import { hasSameYaohuoTopicLayout } from './model/topicContentIdentity';
 import { useTopicController } from './useTopicController';
@@ -109,10 +113,15 @@ export function TopicRoute({ navigation, route }: TopicRouteProps) {
 }
 
 function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { runtime: TopicRouteRuntimeValue }) {
+  const { settings, theme } = useReaderStyle();
   const queryClient = useQueryClient();
   const focused = useIsFocused();
   const active = focused && runtime.appActive;
   const topic = route.params.topic;
+  useYaohuoReadRestore(
+    active && topic.source === 'yaohuo' && !!runtime.account.sessionViewModels.yaohuo.restoredAccountPending,
+    runtime.account.reconcileAccountStatus
+  );
   const topicScrollRef = useRef<FlashListRef<TopicListItem> | null>(null);
   const locationRequestIdRef = useRef(route.params.locationRequestId ?? 0);
   const accountScope =
@@ -194,25 +203,20 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     linuxDoIdentityKey: confirmedAccountIdentityKey(linuxDoSession),
     notify: runtime.notify,
     onRetryIdentityStatus: runtime.account.reconcileAccountStatus,
-    onNodeSeekTopicVerificationRequired: runtime.account.requestNodeSeekVerification,
     onOpenTopic: openTopicRoute,
     onReplyLocationResolved: requestTopicLocation,
     readerData: runtime.reader.data,
-    showLinuxDoVerification: runtime.account.showLinuxDoVerification,
-    requestYaohuoVerification: runtime.account.requestYaohuoVerification,
+    requestReadVerification: runtime.account.requestReadVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway,
     location: route.params.location,
     locationRequestId: route.params.locationRequestId,
-    topic,
     topicSession
   });
   const {
     openTopic,
     refreshTopicReplies,
     refreshWholeTopic,
-    verifyNodeSeek,
-    verifyLinuxDo,
     topicBusy,
     topicDetail,
     topicError,
@@ -238,8 +242,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   const mediaSessionIdentity = useForumMediaSessionIdentity(topic.source);
   const packetScope = JSON.stringify([topic.source, topic.id, runtime.account.sessionEpochs.linuxdo]);
   const packetPage = useRef<TopicPacketPageHandle>(null);
-  const packetAccount = runtime.account.sessionViewModels.linuxdo;
-  const packetUsername = packetAccount?.isLoggedIn ? packetAccount.currentUser?.username || '' : '';
+  const packetUsername = linuxDoSession?.isLoggedIn ? linuxDoSession.currentUser?.username || '' : '';
   const packetViewer = useMemo(
     () => ({
       active: active && !runtime.networkProxyWebViewBlockMessage,
@@ -314,24 +317,27 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     onOpenUser: stableOpenUser,
     nodeSeekMediaUserAgent: runtime.nodeSeekMediaUserAgent,
     selectedTopic,
-    settings: runtime.readerStyle.settings,
-    theme: runtime.readerStyle.theme,
+    settings,
+    theme,
     topicDetail: topicLayoutDetail,
     webViewBlockMessage: runtime.networkProxyWebViewBlockMessage
   });
   const [displayedPreview, setDisplayedPreview] = useState<ImagePreviewItem | null>(null);
-  const canShareTopic = !topic.isPrivateMessage && !currentDetail?.isPrivateMessage && currentDetail?.postType !== 4;
+  const visibility = topicEntryVisibility(topic, currentDetail).kind;
+  const canShareTopic = visibility !== 'private';
   const shareScope =
     focused && canShareTopic ? JSON.stringify([topic.source, topic.id, readScope, mediaSessionIdentity]) : null;
   const [shareSelection, setShareSelection] = useState<TopicShareState | null>(null);
   const imageShareDetail =
-    readableDetail && (readableDetail.contentHtml.trim() || hasStandalonePolls(readableDetail)) ? readableDetail : null;
+    readableDetail && (readableDetail.contentHtml.trim() || standaloneTopicPolls(readableDetail))
+      ? readableDetail
+      : null;
   const canShareImage = Boolean(imageShareDetail);
   const sharingTopic =
     shareSelection?.scope === shareScope && (shareSelection.kind === 'options' || canShareImage)
       ? shareSelection
       : null;
-  const canFavoriteLocally = topicEntryVisibility(topic, currentDetail).kind === 'public';
+  const canFavoriteLocally = visibility === 'public';
   const toggleTopicFavorite = useCallback(() => {
     if (!navigation.isFocused() || !canFavoriteLocally) return;
     runtime.reader.commit({
@@ -383,7 +389,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     onSessionExpired: runtime.account.onSessionExpired,
     requestAccountRecheck: runtime.account.requestAccountRecheck,
     readGateway: runtime.account.readGateway,
-    replyWindowOwner: topicController.replyWindowOwner,
+    replyView: topicController.replyView,
     refreshTopicReplies,
     siteSessionViewModels: runtime.account.sessionViewModels,
     refreshWholeTopic,
@@ -425,7 +431,13 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     if (shareScope) setShareSelection({ kind: 'options', topic: currentDetail || topic, scope: shareScope });
   };
   const stableOpenTopic = useLatestCallback(openTopicDestination);
-  const stableRefreshReplies = useLatestCallback(refreshTopicReplies);
+  type RefreshPosition = Parameters<typeof topicController.refreshFromMenu>[1];
+  const stableRefreshReplies = useLatestCallback((anchor?: RefreshPosition) =>
+    topicController.refreshFromMenu('replies', anchor)
+  );
+  const stableMenuTopic = useLatestCallback((anchor?: RefreshPosition) =>
+    topicController.refreshFromMenu('topic', anchor)
+  );
   const stableRefreshWholeTopic = useLatestCallback(refreshWholeTopic);
   return (
     <TopicRouteBackBoundary
@@ -466,6 +478,13 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                   ...(topicDetail?.source === 'yaohuo' ? { yaohuoBookmarked: topicDetail.bookmarked } : {})
                 }}
                 chrome={{
+                  accountCheck:
+                    visibility === 'public' && currentDetail && !privateOwner && topic.source !== 'v2ex'
+                      ? {
+                          session: runtime.account.sessionViewModels[topic.source],
+                          reconcile: runtime.account.reconcileAccountStatus
+                        }
+                      : undefined,
                   ...(managementScope && management && authorId
                     ? {
                         yaohuo: {
@@ -496,11 +515,9 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                   openTopic: stableOpenTopic,
                   openUser: stableOpenUser,
                   refreshReplies: stableRefreshReplies,
-                  refreshTopic: stableRefreshWholeTopic,
+                  refreshTopic: stableMenuTopic,
                   share: canShareTopic ? openTopicShare : undefined,
-                  toggleFavorite: canFavoriteLocally ? toggleTopicFavorite : undefined,
-                  verifyLinuxDo,
-                  verifyNodeSeek
+                  toggleFavorite: canFavoriteLocally ? toggleTopicFavorite : undefined
                 }}
                 bodyMediaPaused={Boolean(imagePreviewController.imagePreview || sharingTopic)}
                 html={{ ...html, contentWidth: runtime.contentWidth, mediaSessionIdentity }}
@@ -515,7 +532,6 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                 nodeSeekMediaUserAgent={runtime.nodeSeekMediaUserAgent}
                 onClose={imagePreviewController.closeImagePreview}
                 onSave={imagePreviewController.savePreviewImage}
-                onSelect={imagePreviewController.selectPreviewImage}
                 onVisibleImageChange={setDisplayedPreview}
                 onInteraction={interactWithPreview}
               />

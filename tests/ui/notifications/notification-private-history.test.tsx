@@ -1,8 +1,11 @@
 import { jsonTextResponse } from '../../helpers/jsonResponse';
-import './mockMessageReplySheet';
+import { bridge, readyEditor } from '../topic/composerEvents';
+import { nonEmptyRichSnapshot } from '../topic/replySnapshot';
 import {
   renderWithQuery,
+  runtimeNotificationGateway,
   mockHistoricalHtmlRender,
+  mockDetailNavigationProps,
   type FocusTestStackParamList,
   linuxDoDetailTree,
   routeRuntime
@@ -15,7 +18,6 @@ import type { ForumNotification } from '@/domain/notifications/models';
 import { type NotificationRouteRuntimeValue } from '@/features/notifications/NotificationRouteRuntime';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { type Fetcher } from '@/platform/network/request';
-import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { act, fireEvent, waitFor } from '../render';
 import { actAndWait } from '../../helpers/actAndWait';
@@ -27,6 +29,7 @@ describe('notification private history', () => {
     let size = 65;
     let failRead = false;
     const missingIds = new Set<string>();
+    const deletedIds = new Set<string>();
     let pendingRead: Promise<void> | undefined;
     let malformedCursor: 'repeat' | 'empty-advance' | undefined;
     let runtime: NotificationRouteRuntimeValue;
@@ -49,6 +52,7 @@ describe('notification private history', () => {
         id: 1000 + index,
         post_number: index + 1,
         username: index % 2 ? 'alice' : 'bob',
+        ...(deletedIds.has(String(1000 + index)) ? { deleted_at: '2026-10-02T00:00:00Z' } : {}),
         cooked: `<p>历史消息 ${index + 1}</p>`,
         created_at: new Date(Date.UTC(2026, 9, 1, 0, index)).toISOString()
       })).filter((post) => !missingIds.has(String(post.id)));
@@ -68,14 +72,7 @@ describe('notification private history', () => {
         post_stream: { stream: posts.map((post) => post.id), posts: posts.slice(0, 20) }
       });
     };
-    const gateway = createNotificationGateway({
-      privateWriteAllowed: (source, identityKey) =>
-        source === 'linuxdo' &&
-        runtime.identityKeys.linuxdo === identityKey &&
-        runtime.activeSources.includes('linuxdo'),
-      requestSessionEpoch: (source) => runtime.sessionEpochs[source],
-      onSessionExpired: () => undefined,
-      requestAccountRecheck: () => undefined,
+    const gateway = runtimeNotificationGateway('linuxdo', () => runtime, {
       adapters: {
         ...notificationAdapters,
         linuxdo: {
@@ -90,12 +87,7 @@ describe('notification private history', () => {
           }
         }
       },
-      privateAccessAllowed: (source, identityKey) =>
-        source === 'linuxdo' &&
-        runtime.identityKeys.linuxdo === identityKey &&
-        runtime.activeSources.includes('linuxdo'),
-      readAccess: async () => ({ identityKey: 'linuxdo:7', userId: '7', username: 'alice', fetcher }),
-      sourceAllowed: (source) => source === 'linuxdo'
+      readAccess: async () => ({ identityKey: 'linuxdo:7', userId: '7', username: 'alice', fetcher })
     });
     const readEarlier = gateway.loadEarlierMessages.bind(gateway);
     const loadEarlier = jest.spyOn(gateway, 'loadEarlierMessages');
@@ -156,6 +148,9 @@ describe('notification private history', () => {
       removeAnchor(value: string) {
         missingIds.add(value);
       },
+      markDeleted(value: string) {
+        deletedIds.add(value);
+      },
       malformedCursor(value: typeof malformedCursor) {
         malformedCursor = value;
       }
@@ -172,15 +167,15 @@ describe('notification private history', () => {
       await waitFor(() => expect(owner.view.getByText('历史消息 1')).toBeTruthy());
       expect(new Set(mockHistoricalHtmlRender.mock.calls.map(([html]) => html)).size).toBe(65);
       await fireEvent.press(owner.view.getByLabelText('回复私信'));
-      await waitFor(() => expect(owner.view.getByLabelText('私信回复内容')).toBeTruthy());
+      await readyEditor(owner.view);
       const requestCount = owner.requests.length;
       mockHistoricalHtmlRender.mockClear();
 
       for (let index = 1; index <= 3; index += 1) {
-        await fireEvent.changeText(owner.view.getByLabelText('私信回复内容'), `本机草稿 ${index}`);
+        await bridge(owner.view, 'SNAPSHOT', { snapshot: nonEmptyRichSnapshot(index, `本机草稿 ${index}`) });
       }
 
-      expect(owner.view.getByLabelText('私信回复内容').props.value).toBe('本机草稿 3');
+      expect(mockDetailNavigationProps.replyContent).toBe('本机草稿 3');
       expect(owner.requests).toHaveLength(requestCount);
       expect(owner.requests.every(({ method }) => method === 'GET')).toBe(true);
       expect(mockHistoricalHtmlRender).not.toHaveBeenCalled();
@@ -189,7 +184,7 @@ describe('notification private history', () => {
       await owner.refresh();
       await waitFor(() => expect(owner.view.getByText('历史消息 66')).toBeTruthy());
       expect(mockHistoricalHtmlRender.mock.calls.some(([html]) => html.includes('历史消息 66'))).toBe(true);
-      expect(owner.view.getByLabelText('私信回复内容').props.value).toBe('本机草稿 3');
+      expect(mockDetailNavigationProps.replyContent).toBe('本机草稿 3');
       expect(owner.requests.every(({ method }) => method === 'GET')).toBe(true);
     } finally {
       await owner.view.unmount();
@@ -279,6 +274,47 @@ describe('notification private history', () => {
     expect(owner.loadEarlier.mock.calls.at(-1)?.[1]).toBe('1005');
   });
 
+  it.each([false, true])(
+    'drops deleted posts at the same private window boundary (earlier page loaded: %s, NOTIFY-02)',
+    async (earlier) => {
+      const owner = await renderLinuxDoHistory();
+      if (earlier) {
+        await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
+        await owner.view.findByText('历史消息 6');
+      }
+      owner.markDeleted('1035');
+      owner.markDeleted('1049');
+      await owner.refresh();
+      expect(owner.view.queryByText('历史消息 36')).toBeNull();
+      expect(owner.view.queryByText('历史消息 50')).toBeNull();
+      expect(owner.view.getAllByText(/^历史消息 \d+$/)).toHaveLength(earlier ? 58 : 28);
+      owner.markDeleted('1036');
+      await owner.refresh();
+      expect(owner.view.queryByText('历史消息 37')).toBeNull();
+      expect(owner.view.getByText('历史消息 38')).toBeTruthy();
+      if (earlier) expect(owner.view.getByText('历史消息 35')).toBeTruthy();
+      await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
+      await owner.view.findByText(earlier ? '历史消息 1' : '历史消息 6');
+      expect(owner.loadEarlier.mock.calls.at(-1)?.[1]).toBe(earlier ? '1005' : '1035');
+    }
+  );
+
+  it('drops a removed boundary when a new private post arrives in the same refresh (NOTIFY-02)', async () => {
+    const owner = await renderLinuxDoHistory();
+    owner.removeAnchor('1035');
+    owner.setSize(66);
+    await owner.refresh();
+    await owner.view.findByText('历史消息 66');
+    expect(owner.view.queryByText('历史消息 36')).toBeNull();
+    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
+    await owner.view.findByText('历史消息 6');
+    expect(owner.view.getAllByText(/^历史消息 \d+$/).map((message) => message.props.children)).toEqual(
+      Array.from({ length: 61 }, (_, index) => index + 6)
+        .filter((number) => number !== 36)
+        .map((number) => `历史消息 ${number}`)
+    );
+  });
+
   it('rebuilds an overlapping latest window when its new boundary cannot preserve the previous prefix safely', async () => {
     const owner = await renderLinuxDoHistory();
     owner.removeAnchor('1035');
@@ -314,16 +350,19 @@ describe('notification private history', () => {
   it('discards an older response after a concurrent latest read rebuilds the conversation window', async () => {
     const owner = await renderLinuxDoHistory();
     const read = Promise.withResolvers<void>();
+    const requestIndex = owner.requests.length;
     owner.holdRead(read.promise);
     await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
     await waitFor(() => expect(owner.loadEarlier).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(owner.requests[requestIndex]?.signal).toBeDefined());
     const pending = owner.loadEarlier.mock.results[0].value;
     owner.setSize(105);
     await owner.refresh();
     expect(owner.loadEarlier.mock.calls[0][3]?.aborted).toBe(true);
+    expect(owner.requests[requestIndex].signal?.aborted).toBe(true);
     await act(async () => {
       read.resolve();
-      await Promise.resolve(pending).catch(() => undefined);
+      await expect(pending).rejects.toThrow(/取消|abort/i);
     });
     expect(owner.view.queryByText('历史消息 6')).toBeNull();
     expect(owner.view.getByText('历史消息 105')).toBeTruthy();

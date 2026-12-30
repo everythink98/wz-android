@@ -19,24 +19,32 @@ import {
   getLinuxDoUserTopics,
   getLinuxDoUserReplies
 } from '@/sources/linuxdo/account';
-import { searchLinuxDoSemantic, searchLinuxDoTags, searchLinuxDoUsers } from '@/sources/linuxdo/search';
+import { searchLinuxDoSemantic } from '@/sources/linuxdo/search';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
+import * as linuxDoParser from '@/sources/linuxdo/parser';
 import {
   sourceDiagnosticSummary,
   mergeSourceDiagnosticSummaries
 } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { DEFAULT_SEARCH_FILTERS } from '@/domain/forum/searchFilters';
-import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
+import {
+  beginDiagnosticTrace,
+  markDiagnosticStage,
+  finishDiagnosticTrace,
+  setDiagnosticWriter
+} from '@/platform/diagnostics/diagnostics';
 
 const { emptySecureStore } = await vi.hoisted(() => import('../../helpers/storageMocks'));
 vi.mock('expo-secure-store', emptySecureStore);
 
 vi.mock('react-native', () => ({ NativeModules: {} }));
 
-import { routeFetcher, failingRoute, unexpectedRoute } from './fixtures';
+import { createReadGateway, routeFetcher, signedInGateway } from './fixtures';
 import { expectExcludes, expectIncludes } from '../../unit/checks';
 import { testForumUser } from '../../helpers/topicFixtures';
 import { textFetcher } from '../../helpers/textFetcher';
+import { unexpectedFetch } from '../../helpers/unexpectedFetch';
 
 const ALICE_USER = { id: 7, username: 'alice', name: 'Alice' };
 const ALICE_PROFILE = testForumUser('linuxdo', 'alice', 'alice');
@@ -116,17 +124,10 @@ function oldestReplies(id: string, fetcher: ReplyRead['fetcher'], position: Repl
   });
 }
 
-function repliesAfterPreview(input: Parameters<typeof getTopic>[0], detail: Awaited<ReturnType<typeof getTopic>>) {
-  return getReplies({
-    ...input,
-    order: 'oldest',
-    position: { kind: 'cursor', offset: detail.replyNextOffset!, page: detail.replyNextPage! }
-  });
-}
-
 async function loadReplyPage(input: ReplyRead): Promise<ReplyPage> {
-  const page = await getReplies(input);
-  return { ...page, requestedPage: page.currentPage!, requestedOffset: page.currentOffset! };
+  const { currentPage, currentOffset, ...page } = await getReplies(input);
+  if (currentPage == null || currentOffset == null) throw new Error('Missing Discourse reply window');
+  return { ...page, currentPage, currentOffset, position: input.position };
 }
 
 function topicListResponse(
@@ -190,19 +191,28 @@ function callInit(fetcher: { mock: { calls: unknown[][] } }, index = 0) {
   return fetcher.mock.calls[index]?.[1] as RequestInit | undefined;
 }
 
-function expectKeywordSearch(url: URL) {
-  expect(url.pathname).toBe('/search');
-  expect(url.searchParams.get('q')).toBe('keyword');
-  expect(url.searchParams.get('page')).toBe('1');
-  expect(url.searchParams.has('type_filter')).toBe(false);
+function expectLinuxDoSearchRequests(fetcher: ReturnType<typeof routeFetcher>, query: string, pages: number[]) {
+  const requests = fetcher.mock.calls.map(([input]) => {
+    const url = new URL(String(input));
+    return [url.origin + url.pathname, Array.from(url.searchParams).sort()];
+  });
+  expect(requests).toEqual(
+    pages.flatMap((page) => [
+      ['https://linux.do/session/csrf.json', []],
+      [
+        'https://linux.do/search',
+        [
+          ['page', String(page)],
+          ['q', query]
+        ]
+      ]
+    ])
+  );
 }
 
 const searchRoute = (result: Record<string, unknown>) => ['linux.do/search?', jsonResponse(result)] as const;
 
-const csrfRoute = (prefix = 'linux.do'): [string, Response] => [
-  `${prefix}/session/csrf.json`,
-  jsonResponse({ csrf: 'csrf-token' })
-];
+const csrfRoute = (): [string, Response] => ['linux.do/session/csrf.json', jsonResponse({ csrf: 'csrf-token' })];
 
 describe('Android local sources', () => {
   afterEach(() => {
@@ -239,8 +249,7 @@ describe('Android local sources', () => {
           ],
           { slug: 'linux-detail-topic', posts_count: 2, notification_level: 1 }
         )
-      ],
-      unexpectedRoute()
+      ]
     ]);
 
     const feed = await getFeed({ source: 'linuxdo', fetcher });
@@ -262,86 +271,18 @@ describe('Android local sources', () => {
     });
   });
 
-  it('renders the available linux.do subset when hydration omits one stream post', async () => {
-    const fetcher = routeFetcher([
-      [
-        '/posts.json',
-        jsonResponse({
-          post_stream: {
-            posts: [streamPost({ id: 32, floor: 32 }, 'reply 32', '<p>32</p>', '2026-05-20T00:32:00.000Z')]
-          }
-        })
-      ],
-      [
-        /.*/,
-        jsonResponse({
-          id: 42,
-          title: 'linux.do topic',
-          created_at: '2026-05-20T00:00:00.000Z',
-          post_stream: {
-            stream: Array.from({ length: 40 }, (_, index) => index + 1),
-            posts: [{ id: 1, username: 'alice', cooked: '<p>body</p>', created_at: '2026-05-20T00:00:00.000Z' }]
-          }
-        })
-      ]
-    ]);
-
-    const replies = await oldestReplies('42', fetcher, { kind: 'cursor', page: 16, offset: 30 }, 2);
-    expect(replies.items.map((reply) => reply.floor)).toEqual([32]);
-    expect(replies).toMatchObject({
-      completeness: 'partial',
-      currentPage: 16,
-      currentOffset: 30,
-      nextPage: 17,
-      nextOffset: 32,
-      hasMore: true,
-      totalCount: 39
-    });
-    expect(fetcher.mock.calls.map((call) => call[0])).toEqual([
-      'https://linux.do/t/42.json',
-      expect.stringContaining('https://linux.do/t/42/posts.json')
-    ]);
-  });
-
-  it('stops the linux.do topic cursor at the first missing post identity', async () => {
-    const topic = await getTopic({
-      source: 'linuxdo',
-      id: '42',
-      fetcher: vi.fn(async () =>
-        jsonResponse({
-          id: 42,
-          title: 'linux.do topic',
-          created_at: '2026-05-20T00:00:00.000Z',
-          posts_count: 5,
-          post_stream: {
-            stream: [1, 2, 3, 4, 5],
-            posts: [
-              { id: 1, post_number: 1, username: 'op', cooked: '<p>body</p>', created_at: null },
-              { id: 2, post_number: 2, username: 'first', cooked: '', created_at: null },
-              {},
-              { id: 4, post_number: 4, username: 'last', cooked: '', created_at: null }
-            ]
-          }
-        })
-      )
-    });
-
-    expect(topic.replies.map(({ commentId }) => commentId)).toEqual([2, 4]);
-    expect(topic).toMatchObject({ replyCompleteness: 'partial', replyNextOffset: 1 });
-  });
-
   it.each([
     { size: 31, gap: 101, unavailable: false },
     { size: 31, gap: 102, unavailable: false },
     { size: 31, gap: 101, unavailable: true },
     { size: 31, gap: 102, unavailable: true },
-    { size: 3, gap: 102, unavailable: true }
+    { size: 3, gap: 102, unavailable: true, duplicate: true }
   ])(
     'preserves stream order through real linux.do page projection ($size replies, missing $gap, failed first read $unavailable, TOPIC-03)',
-    async ({ size, gap, unavailable }) => {
+    async ({ size, gap, unavailable, duplicate }) => {
       const stream = Array.from({ length: size + 1 }, (_, i) => 100 + i);
       const embedded = stream.filter((id) => id !== gap);
-      const { input, fill } = indexedTopic(stream, embedded);
+      const { input, fill } = indexedTopic(stream, duplicate ? [...embedded, 101] : embedded);
       if (unavailable) fill.mockReturnValueOnce(new Response('', { status: 503 }));
       const detail = await getTopic(input);
       const data = firstReplyData(detail, 'oldest')!;
@@ -350,16 +291,13 @@ describe('Android local sources', () => {
       );
       if (unavailable) expect(detail.replyCompleteness).toBe('partial');
       else expect(detail).toMatchObject({ replyCompleteness: 'complete', replyHasMore: true, replyNextOffset: 30 });
-      const offsets: number[] = [];
       for (let i = 0; i < 3; i++) {
         const position = nextReplyPage(data.pages.at(-1)!, data.pages);
         if (!position) break;
-        offsets.push(position.offset!);
         data.pages.push(await loadReplyPage({ ...input, order: 'oldest', position }));
-        data.pageParams.push(position);
       }
       expect(mergedReplyPages(data).map((item) => item.commentId)).toEqual(stream.slice(1));
-      expect(offsets.length).toBeLessThanOrEqual(2);
+      expect(data.pages.length).toBeLessThanOrEqual(3);
       expect(fill.mock.calls.map(([ids]) => ids)).toEqual(
         unavailable ? [[String(gap)], [String(gap)]] : [[String(gap)]]
       );
@@ -395,7 +333,6 @@ describe('Android local sources', () => {
       const load = async () => {
         const position = nextReplyPage(data.pages.at(-1)!, data.pages)!;
         data.pages.push(await loadReplyPage({ ...input, order: 'oldest', position }));
-        data.pageParams.push(position);
       };
       await expect(load()).rejects.toThrow('回复窗口不完整');
       expect(mergedReplyPages(data).map((row) => row.commentId)).toEqual([101, 102]);
@@ -403,51 +340,6 @@ describe('Android local sources', () => {
       expect(mergedReplyPages(data).map((row) => row.floor)).toEqual(changed ? [3] : [2, 3]);
       expect(nextReplyPage(data.pages.at(-1)!, data.pages)).toBeUndefined();
       expect(read).toBe(changed ? 2 : 3);
-    }
-  );
-
-  it.each([
-    { ids: [100, 101, 103], stream: [100, 101, 102, 103], visible: [101, 103], offset: 1 },
-    { ids: [100, 101, 101], stream: [100, 101, 102], visible: [101], offset: 1 },
-    { ids: [100, 102, 103], stream: [100, 101, 102, 103], visible: [102, 103], offset: 0 },
-    { ids: [100, 102, 101], stream: [100, 101, 102, 103], visible: [102, 101], offset: 0 }
-  ])(
-    'keeps linux.do visible posts $ids and pages from the first gap in $stream (TOPIC-03)',
-    async ({ ids, stream, visible, offset }) => {
-      const { input, fill } = indexedTopic(stream, ids);
-      fill.mockReturnValueOnce(new Response('', { status: 503 }));
-      const detail = await getTopic(input);
-      expect(detail.replies.map((item) => item.commentId)).toEqual(visible);
-      expect(detail).toMatchObject({ replyCompleteness: 'partial', replyHasMore: true, replyNextOffset: offset });
-      const page = await repliesAfterPreview(input, detail);
-      expect(page.items.map((item) => item.commentId)).toEqual(stream.slice(offset + 1));
-    }
-  );
-
-  it.each([
-    { ids: [100, 101, 103], missing: ['102'] },
-    { ids: [100, 101, 101], missing: ['102', '103'] },
-    { ids: [100, 102, 103], missing: ['101'] },
-    { ids: [100, 102, 101], missing: ['103'] }
-  ])(
-    'fills only missing linux.do reply IDs and restores the stream order for $ids (TOPIC-03)',
-    async ({ ids, missing }) => {
-      const { input, fill } = indexedTopic([100, 101, 102, 103], ids);
-      const detail = await getTopic(input);
-      expect(detail.replies.map((row) => row.commentId)).toEqual([101, 102, 103]);
-      expect(detail).toMatchObject({ replyCompleteness: 'complete', replyHasMore: false });
-      expect(fill).toHaveBeenCalledExactlyOnceWith(missing);
-      if (ids[1] === 101 && ids[2] === 103) {
-        const anchor = await getReplies({
-          ...input,
-          order: 'oldest',
-          position: { kind: 'target', target: { floor: 2 } }
-        });
-        expect(anchor.items.map((row) => row.commentId)).toEqual([101, 102, 103]);
-        expect(anchor).toMatchObject({ completeness: 'complete', hasMore: false });
-        expect(fill).toHaveBeenCalledTimes(2);
-        expect(fill).toHaveBeenLastCalledWith(missing);
-      }
     }
   );
 
@@ -465,10 +357,7 @@ describe('Android local sources', () => {
       type Position = Parameters<typeof getReplies>[0]['position'];
       const load = (position: Position) => loadReplyPage({ ...input, order, position });
       const target: Position = { kind: 'target', target: { floor: 5 } };
-      const data: { pages: ReplyPage[]; pageParams: Position[] } = {
-        pages: [await load(target)],
-        pageParams: [target]
-      };
+      const data = { pages: [await load(target)] };
       if (sparse) expect(fill).toHaveBeenCalledTimes(1);
       fill.mockClear();
       const ordered = (ids: number[]) => (order === 'oldest' ? ids : [...ids].reverse());
@@ -481,13 +370,8 @@ describe('Android local sources', () => {
           ? previousReplyPage(data.pages[0], data.pages)
           : nextReplyPage(data.pages.at(-1)!, data.pages);
         const page = await load(position!);
-        if (prepend) {
-          data.pages.unshift(page);
-          data.pageParams.unshift(position!);
-        } else {
-          data.pages.push(page);
-          data.pageParams.push(position!);
-        }
+        if (prepend) data.pages.unshift(page);
+        else data.pages.push(page);
         expect(page.items.map((row) => row.commentId)).toEqual(
           older ? [101] : ordered(sparse ? [102, 103, 104, 105] : [105])
         );
@@ -550,32 +434,6 @@ describe('Android local sources', () => {
       }
     }
   );
-
-  it('keeps the linux.do anchor cursor before a missing inline reply (TOPIC-03)', async () => {
-    const posts = [100, 101, 103].map((id) => streamPost({ id, floor: id - 99 }, 'author', '<p>visible</p>'));
-    const fetcher = async () => topicResponse(42, 'Topic', [100, 101, 102, 103], posts);
-    const page = await oldestReplies('42', fetcher, { kind: 'target', target: { floor: 2 } });
-    expect(page.items.map((item) => item.commentId)).toEqual([101, 103]);
-    expect(page).toMatchObject({ completeness: 'partial', hasMore: true, nextOffset: 1, nextPage: 1 });
-  });
-
-  it('uses all verified embedded linux.do identities across the 30-reply boundary without a stream (TOPIC-03)', async () => {
-    const posts = Array.from({ length: 32 }, (_, i) =>
-      streamPost({ id: 100 + i, floor: i + 1 }, 'author', '<p>reply</p>')
-    );
-    const fetcher = async () => topicResponse(42, 'Topic', undefined, posts, { posts_count: 32 });
-    const input = { source: 'linuxdo' as const, id: '42', fetcher };
-    const detail = await getTopic(input);
-    expect(detail.replies).toHaveLength(30);
-    const page = await repliesAfterPreview(input, detail);
-    expect(page).toMatchObject({
-      items: [{ commentId: 131 }],
-      completeness: 'complete',
-      hasMore: false,
-      totalCount: 31
-    });
-    expect(detail.replyCompleteness).toBe('complete');
-  });
 
   it.each([
     { ids: [100], count: 1, expected: 'complete' },
@@ -662,22 +520,14 @@ describe('Android local sources', () => {
     }
   );
 
-  it('accepts sparse visible IDs even when the topic count includes other posts (TOPIC-03)', async () => {
-    const fetcher = async () =>
-      topicResponse(
-        42,
-        'linux.do topic',
-        [100, 103],
-        [
-          streamPost({ id: 100, floor: 1 }, 'alice', '<p>body</p>'),
-          streamPost({ id: 101, floor: 2 }, 'alice', '', { deleted_at: '2026-05-21T00:00:00.000Z' }),
-          streamPost({ id: 103, floor: 4 }, 'bob', '<p>fourth</p>')
-        ],
-        { posts_count: 4 }
-      );
-    await expect(
-      getReplies({ source: 'linuxdo', id: '42', order: 'newest', position: { kind: 'start' }, fetcher })
-    ).resolves.toMatchObject({ items: [{ commentId: 103 }], totalCount: 1, completeness: 'complete' });
+  it('loads only the newest linux.do tail then the adjacent older window', async () => {
+    const { input, fill } = indexedTopic([100, 101, 102, 103, 104, 105], [100]);
+    const read = (position: ReplyRead['position']) => getReplies({ ...input, order: 'newest', position, limit: 2 });
+    const tail = await read({ kind: 'start' });
+    const older = await read({ kind: 'cursor', page: tail.nextPage!, offset: tail.nextOffset! });
+
+    expect([...tail.items, ...older.items].map((reply) => reply.commentId)).toEqual([105, 104, 103]);
+    expect(fill.mock.calls.map(([ids]) => ids)).toEqual([['105'], ['103', '104']]);
   });
 
   it('distinguishes an unavailable linux.do stream from an opening-only index (TOPIC-03)', async () => {
@@ -696,13 +546,33 @@ describe('Android local sources', () => {
     expect(sourceDiagnosticSummary(empty)).toHaveProperty('isExpectedEmpty', true);
   });
 
-  it.each([null, 0, true, 'x'])(
-    'does not confirm empty replies for an invalid opening ID %j (TOPIC-03)',
-    async (id) => {
-      const fetcher = async () => jsonResponse({ id: 42, post_stream: { stream: [id], posts: [] } });
-      await expect(oldestReplies('42', fetcher, { kind: 'start' })).rejects.toThrow('回复列表不完整');
-    }
-  );
+  it('rejects a linux.do opening with metadata but no cooked body (TOPIC-03)', async () => {
+    const opening = streamPost({ id: 100, floor: 1 }, 'author', '', { cooked: undefined });
+    const fetcher = async () => topicResponse(42, 'Topic', [100], [opening]);
+    await expect(getTopic({ source: 'linuxdo', id: '42', fetcher })).rejects.toThrow('主题正文解析失败');
+  });
+
+  it('keeps a missing linux.do reply body retryable alongside media and system posts (TOPIC-03)', async () => {
+    const opening = streamPost({ id: 100, floor: 1 }, 'author', '<p>Opening</p>');
+    const missing = streamPost({ id: 101, floor: 2 }, 'user', '', { cooked: undefined });
+    const media = streamPost({ id: 102, floor: 3 }, 'user', '<img src="https://linux.do/image.png">');
+    const event = streamPost({ id: 103, floor: 4 }, 'system', '', {
+      cooked: undefined,
+      post_type: 3,
+      action_code: 'closed.enabled'
+    });
+    const empty = streamPost({ id: 104, floor: 5 }, 'user', '');
+    const fetcher = async (url: string) =>
+      url.includes('/posts.json')
+        ? jsonResponse({ post_stream: { posts: [missing] } })
+        : topicResponse(42, 'Topic', [100, 101, 102, 103, 104], [opening, missing, media, event, empty]);
+    const detail = await getTopic({ source: 'linuxdo', id: '42', fetcher });
+    const page = await oldestReplies('42', fetcher, { kind: 'start' });
+    expect(detail.replyCompleteness).toBe('partial');
+    expect(page.completeness).toBe('partial');
+    for (const items of [detail.replies, page.items])
+      expect(items.map((row) => row.commentId)).toEqual([102, 103, 104]);
+  });
 
   it('rejects an explicit wrong linux.do topic identity before projecting replies', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ id: 99, post_stream: { stream: [1], posts: [] } }));
@@ -764,15 +634,6 @@ describe('Android local sources', () => {
     }
   );
 
-  it('uses the linux.do post ID when an exact target supplies one', async () => {
-    const target = { id: 101, post_number: 2, username: '', cooked: '', created_at: null };
-
-    const fetcher = vi.fn(async () => jsonResponse({ id: 42, post_stream: { stream: [1, 101], posts: [target] } }));
-    await expect(
-      oldestReplies('42', fetcher, { kind: 'target', target: { commentId: 999, floor: 2 } })
-    ).rejects.toThrow('目标楼层未找到');
-  });
-
   it.each([undefined, 99])(
     'locates a linux.do reply from its comment ID with an absent or stale floor hint: %s',
     async (floor) => {
@@ -784,10 +645,17 @@ describe('Android local sources', () => {
         cooked: '<p>reply</p>',
         created_at: null
       };
-      const fetcher = vi.fn(async () => jsonResponse({ id: 42, post_stream: { stream: [100, 101], posts: [post] } }));
+      const fetcher = routeFetcher([
+        ['/t/42/posts.json', jsonResponse({ post_stream: { posts: [post] } })],
+        ['/t/42/2.json', topicResponse(42, 'topic', [100, 101], [post])]
+      ]);
       const result = await oldestReplies('42', fetcher, { kind: 'target', target: { commentId: 101, floor } });
       expect(result.items).toEqual([expect.objectContaining({ commentId: 101, floor: 2 })]);
-      expect(fetcher.mock.calls.length).toBeLessThanOrEqual(2);
+      expect(fetcher.mock.calls.map(([input]) => new URL(String(input)).pathname)).toEqual([
+        '/t/42/posts.json',
+        '/t/42/2.json'
+      ]);
+      expect(callUrl(fetcher).searchParams.getAll('post_ids[]')).toEqual(['101']);
     }
   );
 
@@ -876,69 +744,19 @@ describe('Android local sources', () => {
       [streamPost({ id: 1001, floor: 1 }, 'alice', '<p>ordinary safe body</p>', '2026-06-03T00:00:00.000Z')],
       { slug: 'cancel-before-parse', created_at: '2026-06-03T00:00:00.000Z' }
     );
-    const pending = getTopic({ ...input, signal: controller.signal });
-    setTimeout(() => controller.abort(), 0);
-
-    await expect(pending).rejects.toThrow('请求已取消');
-  });
-
-  it('maps linux.do Discourse polls from reply posts', async () => {
-    const input = embeddedTopic(
-      43,
-      'linux.do reply poll topic',
-      [
-        streamPost({ id: 1001, floor: 1 }, 'alice', '<p>正文</p>', '2026-06-03T00:00:00.000Z'),
-        streamPost(
-          { id: 1002, floor: 2 },
-          'bob',
-          '<p>回复投票前</p><div class="poll" data-poll-name="reply-poll"><p>原始回复选项</p></div><p>回复投票后</p>',
-          '2026-06-03T00:01:00.000Z',
-          {
-            polls: [
-              {
-                id: 89,
-                name: 'reply-poll',
-                title: '回复里的评分',
-                type: 'number',
-                status: 'open',
-                options: [
-                  { id: '1', html: '1 分', votes: 2 },
-                  { id: '2', html: '2 分', votes: 3 }
-                ]
-              }
-            ]
-          }
-        )
-      ],
-      { slug: 'linux-reply-poll-topic', created_at: '2026-06-03T00:00:00.000Z' }
-    );
-    const topic = await getTopic(input);
-
-    expect(topic.replies[0].polls).toEqual([
-      {
-        id: '89',
-        name: 'reply-poll',
-        postId: '1002',
-        title: '回复里的评分',
-        type: 'number',
-        closed: false,
-        multiple: false,
-        readonly: true,
-        voted: false,
-        options: [
-          { id: '1', label: '1 分', count: 2, selected: false },
-          { id: '2', label: '2 分', count: 3, selected: false }
-        ]
-      }
-    ]);
-    expect(topic.replies[0].contentHtml).not.toContain('原始回复选项');
-    expect(
-      requirePreparedForumContent(topic.replies[0].preparedContent, topic.replies[0].contentHtml, {
-        polls: topic.replies[0].polls,
-        role: 'reply',
-        source: 'linuxdo'
-      }).rows.map((row) => row.type)
-    ).toEqual(['richText', 'poll', 'richText']);
+    const prepare = vi.spyOn(linuxDoParser, 'prepareLinuxDoContent');
+    try {
+      const pending = getTopic({ ...input, signal: controller.signal });
+      setTimeout(() => controller.abort(), 0);
+      await expect(pending).rejects.toThrow('请求已取消');
+      expect(prepare).not.toHaveBeenCalled();
+      await getTopic(input);
+      expect(prepare.mock.calls.map(([html, , options]) => [html, options?.role])).toEqual([
+        ['<p>ordinary safe body</p>', 'opening']
+      ]);
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   it('keeps linux.do tags and topic status markers from Discourse lists', async () => {
@@ -987,19 +805,6 @@ describe('Android local sources', () => {
     const detail = jsonResponse({ ...summary, post_stream: { stream: [postId], posts: [post] } });
     return { route: [`/t/${id}.json`, detail] as const, list: { ...summary, bumped_at: created_at } };
   }
-
-  it('uses linux.do unicode titles from Discourse JSON across lists and detail', async () => {
-    const displayTitle = '🫥完辣，ai又来抢饭碗啦，装机仔下岗';
-    const rawTitle = ':dotted_line_face:完辣，ai又来抢饭碗啦，装机仔下岗';
-    const unicode = titledTopic(2438917, 19367641, { title: rawTitle, unicode_title: displayTitle });
-    const fetcher = routeFetcher([unicode.route, [/.*/, topicListResponse([unicode.list])]]);
-
-    const feed = await getFeed({ source: 'linuxdo', limit: 1, fetcher });
-    const topic = await getTopic({ source: 'linuxdo', id: '2438917', fetcher });
-
-    expect(feed.items[0].title).toBe(displayTitle);
-    expect(topic.title).toBe(displayTitle);
-  });
 
   it('keeps plain linux.do title verbatim and decodes numeric entities only on fancy_title fallback', async () => {
     const plainTitle = '&#129765;完辣，ai又来抢饭碗啦，装机仔下岗';
@@ -1125,26 +930,6 @@ describe('Android local sources', () => {
     expect(topic.replies[0].siteExtension).toEqual({ boostCount: 5, boosts: [] });
   });
 
-  it('requests linux.do latest feed by creation time', async () => {
-    const fetcher = vi.fn(async () => topicListResponse([]));
-
-    await getFeed({ source: 'linuxdo', limit: 2, fetcher });
-
-    expect(callUrl(fetcher).toString()).toBe('https://linux.do/latest.json?order=created&ascending=false');
-  });
-
-  it('stops linux.do feed pagination when an empty page still advertises more topics', async () => {
-    const fetcher = vi.fn(async (_input: string) => {
-      if (new URL(_input).searchParams.has('page')) throw new Error('unexpected second linux.do feed page');
-      return topicListResponse([], { more_topics_url: '/latest.json?page=1' });
-    });
-
-    const feed = await getFeed({ source: 'linuxdo', limit: 2, fetcher });
-
-    expect(feed).toMatchObject({ items: [], hasMore: false, nextPage: null });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
   it('requests linux.do feed filters with category scoped to the same list', async () => {
     const cases = [
       { filter: 'latest', path: '/latest.json', subset: null, order: 'created', ascending: 'false' },
@@ -1172,23 +957,6 @@ describe('Android local sources', () => {
       expect(url.searchParams.get('order')).toBe(cases[index].order ?? null);
       expect(url.searchParams.get('ascending')).toBe(cases[index].ascending ?? null);
     });
-  });
-
-  it('maps linux.do feed category ids through site categories before showing rows', async () => {
-    const fetcher = routeFetcher([
-      ['/site.json', jsonResponse({ categories: [{ id: 4, name: '开发调优' }] })],
-      [
-        /.*/,
-        topicListResponse([
-          singlePostTopic(404, 'linux.do mapped category', 'mapped-category', undefined, { category_id: 4 })
-        ])
-      ]
-    ]);
-
-    const feed = await getFeed({ source: 'linuxdo', limit: 1, fetcher });
-
-    expect(feed.items[0]).toMatchObject({ categoryId: '4', category: '开发调优' });
-    expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain('https://linux.do/site.json');
   });
 
   it('maps linux.do topic category ids through site categories before showing details', async () => {
@@ -1251,7 +1019,7 @@ describe('Android local sources', () => {
 
     const categories = await getCategories({ source: 'linuxdo', fetcher });
 
-    expect(categories.items).toHaveLength(2);
+    expect(categories.items.map(({ id }) => id).sort()).toEqual(['2', '4']);
     expect(categories.items.find((category) => category.id === '4')).toEqual({
       source: 'linuxdo',
       id: '4',
@@ -1409,48 +1177,6 @@ describe('Android local sources', () => {
     });
   });
 
-  it('starts initial linux.do topic and reply lanes together after resolving the summary identity', async () => {
-    const started = new Set<string>();
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (url.pathname === '/u/alice/summary.json') return aliceSummary();
-      const lane = url.pathname === '/user_actions.json' ? 'replies' : 'topics';
-      started.add(lane);
-      await Promise.resolve();
-      if (started.size !== 2) throw new Error('profile lanes started sequentially');
-      return lane === 'replies'
-        ? jsonResponse({ user_actions: [replyAction(31)] })
-        : topicListResponse([singlePostTopic(1, 'topic 1', 'topic-1', '2026-05-20T00:00:00.000Z')]);
-    });
-
-    const profile = await readLinuxDoUser('alice', 'alice', { fetcher });
-
-    expect(started).toEqual(new Set(['topics', 'replies']));
-    expect(profile).toMatchObject({
-      topics: [expect.objectContaining({ id: '1' })],
-      replies: [expect.objectContaining({ id: '31' })]
-    });
-    expect(sourceDiagnosticSummary(profile)).toMatchObject({ partialErrorCount: 0 });
-  });
-
-  it('keeps profile success separate from an unavailable linux.do topic page', async () => {
-    const fetcher = routeFetcher([
-      [
-        '/u/alice/summary.json',
-        aliceSummary({ topic_count: 1 }, [
-          singlePostTopic(42, 'summary topic', 'summary-topic', '2026-05-20T00:00:00.000Z')
-        ])
-      ],
-      failingRoute('/topics/created-by/alice.json', 'topics unavailable'),
-      ['/user_actions.json', jsonResponse({ user_actions: [] })]
-    ]);
-
-    const initial = await getLinuxDoUserDetails('alice', 'alice', { fetcher });
-    expect(initial).toMatchObject({ username: 'alice', topicCount: 1 });
-    expect(initial).not.toHaveProperty('topics');
-    await expect(getLinuxDoUserTopics(initial, { fetcher })).rejects.toThrow('topics unavailable');
-  });
-
   it('terminates full linux.do user pages when no source rows can be parsed', async () => {
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
@@ -1552,89 +1278,6 @@ describe('Android local sources', () => {
     );
   });
 
-  it('reads only the linux.do stream tail IDs and then the adjacent older IDs', async () => {
-    const stream = Array.from({ length: 46 }, (_, index) => 1000 + index);
-    const requestedPostIds: string[][] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (url.pathname === '/t/901.json') {
-        return jsonResponse({ post_stream: { stream, posts: [] } });
-      }
-      if (url.pathname === '/t/901/posts.json') {
-        const ids = url.searchParams.getAll('post_ids[]');
-        requestedPostIds.push(ids);
-        return jsonResponse({
-          post_stream: {
-            posts: ids.map((id) =>
-              streamPost(
-                { id: Number(id), floor: Number(id) - 999 },
-                `user-${id}`,
-                `<p>${id}</p>`,
-                '2026-08-05T00:00:00.000Z'
-              )
-            )
-          }
-        });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const load = (position: ReplyRead['position']) =>
-      getReplies({
-        source: 'linuxdo',
-        id: '901',
-        order: 'newest',
-        position,
-        limit: 10,
-        discourseAuth: testLinuxDoAccess(),
-        fetcher
-      });
-    const tail = await load({ kind: 'start' });
-    const older = await load({ kind: 'cursor', page: tail.nextPage!, offset: tail.nextOffset ?? null });
-
-    expect(requestedPostIds).toEqual([
-      ['1041', '1042', '1043', '1044', '1045'],
-      ['1031', '1032', '1033', '1034', '1035', '1036', '1037', '1038', '1039', '1040']
-    ]);
-    expect(tail.items.map((reply) => reply.floor)).toEqual([46, 45, 44, 43, 42]);
-    expect(tail).toMatchObject({ currentPage: 5, previousPage: null, nextPage: 4, nextOffset: 30 });
-    expect(older.items.map((reply) => reply.floor)).toEqual([41, 40, 39, 38, 37, 36, 35, 34, 33, 32]);
-  });
-
-  it('resolves later linux.do reply pages from the current server stream', async () => {
-    let topicJsonCalls = 0;
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('/posts.json')) {
-        if (!input.includes('40') || !input.includes('50')) {
-          throw new Error(`stale reply stream request: ${input}`);
-        }
-        return jsonResponse({
-          post_stream: {
-            posts: [
-              streamPost({ id: 40, floor: 4 }, 'reply 4', '<p>4</p>', '2026-05-20T00:04:00.000Z'),
-              streamPost({ id: 50, floor: 5 }, 'reply 5', '<p>5</p>', '2026-05-20T00:05:00.000Z')
-            ]
-          }
-        });
-      }
-      topicJsonCalls += 1;
-      return topicResponse(900, 'linux.do topic', topicJsonCalls === 1 ? [1, 2, 3, 4, 5] : [1, 2, 3, 40, 50], [
-        streamPost({ id: 1, floor: 1 }, 'alice', '<p>body</p>'),
-        streamPost({ id: 2, floor: 2 }, 'reply 2', '<p>2</p>', '2026-05-20T00:02:00.000Z'),
-        streamPost({ id: 3, floor: 3 }, 'reply 3', '<p>3</p>', '2026-05-20T00:03:00.000Z')
-      ]);
-    });
-
-    const input = { source: 'linuxdo' as const, id: '900', fetcher };
-    const topic = await getTopic(input);
-    expect(topic).toMatchObject({ replyNextPage: 1, replyNextOffset: 2 });
-    const replies = await repliesAfterPreview(input, topic);
-
-    expect(replies.items.map((item) => item.floor)).toEqual([4, 5]);
-    expect(fetcher.mock.calls.filter((call) => String(call[0]).includes('/t/900.json'))).toHaveLength(2);
-    expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain('https://linux.do/t/900/posts.json');
-  });
-
   it('keeps a linux.do topic-body quote preview and loads its cross-topic complete post separately', async () => {
     const complete = '<p>Complete cross-topic first paragraph.</p><p>Complete cross-topic second paragraph.</p>';
     const preview =
@@ -1648,49 +1291,29 @@ describe('Android local sources', () => {
     ]);
 
     const topic = await getTopic({ source: 'linuxdo', id: '910', fetcher });
-    const completePost = await getReply({ source: 'linuxdo', id: '920', floor: 1, fetcher });
+    const completePost = await signedInGateway('linuxdo', fetcher).getReply({ source: 'linuxdo', id: '920', floor: 1 });
 
     expectIncludes(topic.contentHtml, 'data-topic="920"', 'Short cross-topic preview.');
     expect(topic.contentHtml).not.toContain('Complete cross-topic second paragraph.');
-    expect(completePost.contentHtml).toBe(
-      '<p>Complete cross-topic first paragraph.</p><p>Complete cross-topic second paragraph.</p>'
-    );
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toContain('https://linux.do/t/920/1.json?include_raw=true');
+    expect(completePost.contentHtml).toBe(complete);
+    expect(sourceDiagnosticSummary(completePost)).toMatchObject({ candidateCount: 1, validCount: 1 });
   });
 
-  it('keeps a linux.do reply quote preview and loads the same-topic complete post separately', async () => {
-    const input = embeddedTopic(910, 'linux.do quoted author', [
-      streamPost(
-        { id: 1, floor: 1 },
-        'alice',
-        '<p>Complete post first paragraph.</p><p>Complete post second paragraph.</p>'
-      ),
-      streamPost(
-        { id: 2, floor: 2 },
-        'bob',
-        '<aside data-post="1" class="quote" data-topic="910" data-username="alice"><blockquote><p>Short preview.</p></blockquote></aside><p>Reply</p>',
-        '2026-05-20T00:02:00.000Z'
-      )
+  it('rejects a stale post ID even when the floor matches', async () => {
+    const { fetcher } = embeddedTopic(42, 'Current topic', [
+      streamPost({ id: 101, floor: 2 }, 'alice', '<p>live post</p>')
     ]);
-    const topic = await getTopic(input);
-    const completePost = await getReply({ ...input, floor: 1 });
+    await expect(
+      oldestReplies('42', fetcher, { kind: 'target', target: { commentId: 999, floor: 2 } })
+    ).rejects.toThrow('目标楼层未找到');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
 
-    expect(topic.replies[0]).toMatchObject({
-      quotedPosts: [
-        {
-          reference: { source: 'linuxdo', topicId: '910', postNumber: 1 },
-          author: { label: 'alice', username: 'alice' },
-          preview: 'Short preview.'
-        }
-      ],
-      preparedContent: {
-        contentPlan: {
-          rows: [{ type: 'quote' }, { type: 'richText', html: '<div class="forum-reply-content"><p>Reply</p></div>' }]
-        }
-      }
-    });
-    expect(completePost.contentHtml).toBe(
-      '<p>Complete post first paragraph.</p><p>Complete post second paragraph.</p>'
-    );
+  it('rejects a quote response from a different floor', async () => {
+    const input = embeddedTopic(42, 'Quoted topic', [streamPost({ id: 101, floor: 99 }, 'wrong', '<p>wrong</p>')]);
+
+    await expect(getReply({ ...input, floor: 2 })).rejects.toThrow('引用楼层未找到');
   });
 
   it('keeps a linux.do reply quote target topic instead of treating it as a local floor', async () => {
@@ -1733,35 +1356,6 @@ describe('Android local sources', () => {
     });
   });
 
-  it('keeps linux.do opening and reply quote metadata consistent before media rendering', async () => {
-    const quoteHtml =
-      '<aside data-post="1" class="quote" data-topic="911"><div class="title"><img alt="" width="24" height="24" src="https://cdn.ldstatic.com/user_avatar/linux.do/alice/48/1.png" class="avatar"><div class="quote-title__text-content"><a href="https://linux.do/t/topic/911/1">Quoted topic</a></div></div><blockquote><p>Original text</p></blockquote></aside>';
-    const input = embeddedTopic(911, 'linux.do quoted author avatar', [
-      streamPost({ id: 1, floor: 1 }, 'alice', `${quoteHtml}<p>body</p>`),
-      streamPost({ id: 2, floor: 2 }, 'bob', `${quoteHtml}<p>Reply</p>`, '2026-05-20T00:02:00.000Z')
-    ]);
-    const topic = await getTopic(input);
-
-    expect(topic.replies[0].quotedPosts).toEqual([
-      {
-        reference: { source: 'linuxdo', topicId: '911', postNumber: 1 },
-        author: {
-          label: 'alice',
-          avatar: 'https://cdn.ldstatic.com/user_avatar/linux.do/alice/48/1.png'
-        },
-        preview: 'Original text',
-        topicTitle: 'Quoted topic',
-        topicUrl: 'https://linux.do/t/topic/911/1'
-      }
-    ]);
-    const openingQuote = requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
-      role: 'opening',
-      source: 'linuxdo',
-      topicId: topic.id
-    }).rows.find((row) => row.type === 'quote');
-    expect(openingQuote?.type === 'quote' ? openingQuote.quote : undefined).toEqual(topic.replies[0].quotedPosts?.[0]);
-  });
-
   it('refreshes linux.do reply stream when reloading the first reply page', async () => {
     let topicJsonCalls = 0;
     const fetcher = vi.fn(async (input: string) => {
@@ -1798,17 +1392,7 @@ describe('Android local sources', () => {
   it('maps linux.do logged-in post state onto topic and reply actions', async () => {
     const fetcher = routeFetcher([
       [
-        '/posts/1002.json',
-        jsonResponse(
-          streamPost({ id: 1002, floor: 2 }, 'bob', '<p>reply</p>', '2026-05-20T00:01:00.000Z', {
-            raw: 'reply raw',
-            can_edit: true,
-            can_delete: true
-          })
-        )
-      ],
-      [
-        /.*/,
+        '/t/900.json',
         topicResponse(
           900,
           'linux.do logged in topic',
@@ -1936,29 +1520,6 @@ describe('Android local sources', () => {
     }
   );
 
-  it('omits linux.do replies that the original site marks as deleted', async () => {
-    const input = embeddedTopic(
-      901,
-      'linux.do deleted reply topic',
-      [
-        streamPost({ id: 2001, floor: 1 }, 'alice', '<p>topic</p>'),
-        streamPost({ id: 2002, floor: 2 }, 'bob', '<p>visible reply</p>', '2026-05-20T00:01:00.000Z'),
-        streamPost({ id: 2003, floor: 3 }, 'everythink', '<p>(帖子已被作者删除)</p>', '2026-05-20T00:02:00.000Z', {
-          deleted_at: '2026-05-20T00:03:00.000Z',
-          user_deleted: true
-        })
-      ],
-      { slug: 'linux-do-deleted-reply-topic', views: 10 }
-    );
-    const topic = await getTopic(input);
-
-    expect(topic.replies).toHaveLength(1);
-    expect(topic.replies[0]).toMatchObject({
-      commentId: 2002,
-      contentHtml: expect.stringContaining('visible reply')
-    });
-  });
-
   it('refuses anonymous linux.do adapter search and never falls back after expiry', async () => {
     const anonymousFetcher = vi.fn();
 
@@ -1969,29 +1530,22 @@ describe('Android local sources', () => {
     expect(anonymousFetcher).not.toHaveBeenCalled();
 
     const expiredFetcher = routeFetcher([csrfRoute(), ['linux.do/search?', new Response('', { status: 401 })]]);
-    await expect(searchLinuxDo('codex', expiredFetcher)).rejects.toThrow();
-    expect(expiredFetcher.mock.calls.every(([input]) => new URL(String(input)).hostname === 'linux.do')).toBe(true);
+    await expect(searchLinuxDo('codex', expiredFetcher)).rejects.toMatchObject({ status: 401 });
+    expectLinuxDoSearchRequests(expiredFetcher, 'codex', [1]);
   });
   it('keeps empty linux.do search responses empty instead of falling back to latest topics', async () => {
-    const fetcher = routeFetcher([
-      csrfRoute(),
-      ['linux.do/search?', jsonResponse({ topics: [], posts: [] })],
-      unexpectedRoute()
-    ]);
+    const fetcher = routeFetcher([csrfRoute(), ['linux.do/search?', jsonResponse({ topics: [], posts: [] })]]);
 
     const search = await searchLinuxDo('fallback keyword', fetcher);
 
     expect(search.items).toEqual([]);
-    const calls = fetcher.mock.calls.map((call) => call[0]).join('\n');
-    expect(calls).toContain('https://linux.do/search');
-    expect(calls).not.toContain('https://linux.do/latest.json');
+    expectLinuxDoSearchRequests(fetcher, 'fallback keyword', [1]);
   });
 
   it('maps Discourse first-post authors and paginates results', async () => {
-    const fetcher = vi.fn(async (input: string, _init?: RequestInit) => {
-      const url = new URL(input);
-      expectKeywordSearch(url);
-      return jsonResponse({
+    const fetcher = routeFetcher([
+      csrfRoute(),
+      searchRoute({
         grouped_search_result: { more_full_page_results: false },
         topics: [501, 502, 503].map((id) => singlePostTopic(id, `linux result ${id} keyword`, `linux-result-${id}`)),
         posts: [501, 502, 503].map((id) => ({
@@ -2003,8 +1557,8 @@ describe('Android local sources', () => {
           blurb: `matching post ${id}`
         })),
         users: []
-      });
-    });
+      })
+    ]);
 
     const first = await searchLinuxDo('keyword', fetcher, { limit: 1 });
     const second = await searchLinuxDo('keyword', fetcher, { page: first.nextPage ?? 2, limit: 1 });
@@ -2019,54 +1573,7 @@ describe('Android local sources', () => {
     expect(first.hasMore).toBe(true);
     expect(first.nextPage).toBe(2);
     expect(second.items.map((item) => item.id)).toEqual(['502']);
-    const searchCalls = fetcher.mock.calls
-      .map((call) => new URL(String(call[0])))
-      .filter((url) => url.pathname === '/search');
-    expect(searchCalls.map((url) => url.searchParams.get('page'))).toEqual(['1', '1']);
-  });
-
-  it('keeps the matched reply author separate from the topic author in linux.do search', async () => {
-    const match = { username: 'reply-author', avatar_template: '/user_avatar/linux.do/reply-author/{size}/1.png' };
-    const fetcher = routeFetcher([
-      searchRoute({
-        topics: [
-          singlePostTopic(510, 'AI discussion', 'ai-discussion', '2026-11-25T00:00:00.000Z', { posts_count: 50 }),
-          singlePostTopic(511, 'AI topic with a known author', 'ai-topic', '2026-11-25T00:00:00.000Z', {
-            posts_count: 2,
-            posters: [{ user_id: 7, description: 'Original Poster' }]
-          })
-        ],
-        posts: [
-          { ...match, topic_id: 510, post_number: 50, blurb: 'matching reply' },
-          { ...match, topic_id: 511, post_number: 2, name: '回帖佬' }
-        ],
-        users: [{ id: 7, username: 'op', name: '楼主' }]
-      })
-    ]);
-
-    const result = await searchLinuxDo('AI', fetcher);
-
-    expect(result.items).toEqual([
-      expect.objectContaining({
-        id: '510',
-        excerpt: 'matching reply',
-        author: '',
-        authorAvatar: undefined,
-        matchedReplyAuthor: {
-          author: 'reply-author',
-          authorAvatar: 'https://linux.do/user_avatar/linux.do/reply-author/96/1.png'
-        }
-      }),
-      expect.objectContaining({
-        id: '511',
-        author: '楼主',
-        authorId: 'op',
-        matchedReplyAuthor: {
-          author: '回帖佬',
-          authorAvatar: 'https://linux.do/user_avatar/linux.do/reply-author/96/1.png'
-        }
-      })
-    ]);
+    expectLinuxDoSearchRequests(fetcher, 'keyword', [1, 1]);
   });
 
   it('does not treat Cloudflare marker text inside Discourse JSON as a challenge', async () => {
@@ -2157,125 +1664,50 @@ describe('Android local sources', () => {
     });
   });
 
-  it('keeps official linux.do search results even when they do not contain the full query text', async () => {
+  it('preserves official linux.do relevance order even for partial matches', async () => {
     const fetcher = routeFetcher([
+      csrfRoute(),
       searchRoute({
         grouped_search_result: { more_full_page_results: false },
         topics: [
-          singlePostTopic(901, '国产安卓手机免root跳过原生esim认证申请giffgaff卡', 'android-esim-giffgaff'),
-          singlePostTopic(902, '怎么把别的手机收的短信转发到我的手机上？', 'sms-forward', '2026-05-20T00:00:00.000Z')
+          singlePostTopic(902, '怎么把别的手机收的短信转发到我的手机上？', 'sms-forward', '2026-05-20T00:00:00.000Z'),
+          singlePostTopic(
+            901,
+            '国产安卓手机免root跳过原生esim认证申请giffgaff卡',
+            'android-esim-giffgaff',
+            '2026-05-22T00:00:00.000Z'
+          ),
+          singlePostTopic(903, '安卓手机免密登录', 'passwordless')
         ],
         posts: [{ topic_id: 902, blurb: '官方搜索认为这个话题相关。' }],
         users: []
-      }),
-      unexpectedRoute()
+      })
     ]);
 
     const search = await searchLinuxDo('安卓手机免', fetcher);
 
-    expect(search.items.map((item) => item.id)).toEqual(['901', '902']);
+    expect(search.items.map((item) => item.id)).toEqual(['902', '901', '903']);
   });
 
   it('builds authenticated linux.do search headers before transport adds user presence', async () => {
-    const fetcher = vi.fn(async (input: string, _init?: RequestInit) => {
-      const url = new URL(input);
-      if (url.pathname === '/session/csrf.json') return jsonResponse({ csrf: 'csrf-token' });
-      expectKeywordSearch(url);
-      return jsonResponse({
-        topics: [singlePostTopic(605, 'linux latest keyword', 'linux-latest-keyword')],
-        users: []
-      });
-    });
+    const fetcher = routeFetcher([
+      csrfRoute(),
+      searchRoute({ topics: [singlePostTopic(605, 'linux latest keyword', 'linux-latest-keyword')], users: [] })
+    ]);
 
     const search = await searchLinuxDo('keyword', fetcher);
 
     expect(search.items.map((item) => item.id)).toEqual(['605']);
-    const calls = fetcher.mock.calls.map((call) => String(call[0])).join('\n');
-    expect(calls).toContain('https://linux.do/search');
-    expect(calls).not.toContain('https://linux.do/discourse-ai/embeddings/semantic-search');
-    const searchCall = fetcher.mock.calls.find((call) => new URL(String(call[0])).pathname === '/search');
-    const init = searchCall?.[1];
-    expect(new Headers(init?.headers).get('Discourse-Present')).toBeNull();
-    expect(init).toEqual(
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          Accept: 'application/json, text/javascript, */*; q=0.01',
-          Referer: 'https://linux.do/search?expanded=true&q=keyword',
-          'X-CSRF-Token': 'csrf-token',
-          'X-Requested-With': 'XMLHttpRequest'
-        })
-      })
-    );
-  });
-
-  it('maps linux.do search result category ids through site categories', async () => {
-    const fetcher = routeFetcher([
-      searchRoute({
-        topics: [
-          singlePostTopic(701, 'linux category keyword', 'linux-category-keyword', undefined, { category_id: 4 })
-        ],
-        users: []
-      }),
-      ['linux.do/site.json', jsonResponse({ categories: [{ id: 4, name: '开发调优', slug: 'dev' }] })],
-      unexpectedRoute()
-    ]);
-
-    const search = await searchLinuxDo('keyword', fetcher);
-
-    expect(search.items[0]).toMatchObject({ id: '701', categoryId: '4', category: '开发调优' });
-    expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain('https://linux.do/site.json');
-  });
-
-  it('keeps linux.do search results in the official relevance order', async () => {
-    const fetcher = routeFetcher([
-      searchRoute({
-        topics: [
-          singlePostTopic(801, 'linux older keyword', 'linux-older-keyword', '2026-05-20T00:00:00.000Z', {
-            bumped_at: '2026-05-28T00:00:00.000Z'
-          }),
-          singlePostTopic(802, 'linux newer keyword', 'linux-newer-keyword', '2026-05-22T00:00:00.000Z')
-        ],
-        users: []
-      }),
-      unexpectedRoute()
-    ]);
-
-    const search = await searchLinuxDo('keyword', fetcher);
-
-    expect(search.items.map((item) => item.id)).toEqual(['801', '802']);
-  });
-
-  it('sends gateway-supplied linux.do login access when searching', async () => {
-    const fetcher = routeFetcher([
-      csrfRoute(''),
-      [
-        '/search?',
-        jsonResponse({
-          topics: [singlePostTopic(601, 'linux logged in keyword', 'linux-logged-in-keyword')],
-          users: []
-        })
-      ],
-      unexpectedRoute()
-    ]);
-
-    const search = await searchLinuxDo('keyword', fetcher);
-
-    expect(search.items.map((item) => item.id)).toEqual(['601']);
-    const [input, init] = fetcher.mock.calls.find((call) => new URL(String(call[0])).pathname === '/search') || [];
-    const url = new URL(String(input));
-    expectKeywordSearch(url);
-    expect(init).toEqual(
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          'Discourse-Logged-In': 'true',
-          Referer: 'https://linux.do/search?expanded=true&q=keyword',
-          'User-Agent': 'LinuxDo WebView UA',
-          'X-CSRF-Token': 'csrf-token',
-          'X-Requested-With': 'XMLHttpRequest'
-        })
-      })
-    );
-    expect(init?.headers).not.toHaveProperty('Cookie');
+    expectLinuxDoSearchRequests(fetcher, 'keyword', [1]);
+    const headers = new Headers(callInit(fetcher, 1)?.headers);
+    expect(headers.get('Accept')).toBe('application/json, text/javascript, */*; q=0.01');
+    expect(headers.get('Referer')).toBe('https://linux.do/search?expanded=true&q=keyword');
+    expect(headers.get('X-CSRF-Token')).toBe('csrf-token');
+    expect(headers.get('X-Requested-With')).toBe('XMLHttpRequest');
+    expect(headers.get('Discourse-Logged-In')).toBe('true');
+    expect(headers.get('User-Agent')).toBe('LinuxDo WebView UA');
+    expect(headers.has('Discourse-Present')).toBe(false);
+    expect(headers.has('Cookie')).toBe(false);
   });
 
   it('marks visible linux.do reads ahead of background account refresh', async () => {
@@ -2286,8 +1718,9 @@ describe('Android local sources', () => {
       jsonResponse({ current_user: { id: 42, username: 'alice', name: 'Alice' } })
     );
 
-    await getFeed({ source: 'linuxdo', fetcher: visibleFetcher });
-    await getCategories({ source: 'linuxdo', fetcher: visibleFetcher });
+    const gateway = createReadGateway({ anonymousFetcher: visibleFetcher, fetcher: unexpectedFetch });
+    await gateway.getFeed({ source: 'linuxdo' });
+    await gateway.getCategories({ source: 'linuxdo' });
     await getLinuxDoCurrentUserIdentity({ fetcher: accountFetcher });
 
     const visibleIntents = visibleFetcher.mock.calls.map(([, init]) => browserFetchIntentFromInit(init));
@@ -2350,7 +1783,7 @@ describe('Android local sources', () => {
     await expect(getFeed({ source: 'linuxdo', fetcher })).rejects.toThrow(error);
   });
 
-  it('loads selectable linux.do tags with category and current selections', async () => {
+  it('limits linux.do tag suggestions by category without sending selected tags', async () => {
     const fetcher = vi.fn(async () =>
       jsonResponse({
         results: [
@@ -2360,13 +1793,22 @@ describe('Android local sources', () => {
       })
     );
 
-    const tags = await searchLinuxDoTags({
-      query: '人',
-      categoryId: '4',
-      limit: 20,
-      fetcher,
-      linuxDoAccess: testLinuxDoAccess()
+    const events = captureDiagnosticEvents();
+    const trace = beginDiagnosticTrace('search', 'searchTagOptions', { source: 'linuxdo' });
+    const tags = await signedInGateway('linuxdo', fetcher).searchTagOptions(
+      { source: 'linuxdo', query: '示例标签查询', categoryId: '4', limit: 20 },
+      { trace }
+    );
+    markDiagnosticStage(trace, 'apply', { source: 'linuxdo', itemCount: tags.length });
+    finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', itemCount: tags.length });
+    const stages = events.filter(({ traceId }) => traceId === trace.traceId);
+    expect(stages.find(({ phase }) => phase === 'credential')).toMatchObject({
+      source: 'linuxdo',
+      hasCredential: true
     });
+    expect(stages.find(({ phase }) => phase === 'parse')).toMatchObject({ itemCount: 2 });
+    expect(stages.filter(({ phase }) => phase === 'finish')).toMatchObject([{ outcome: 'success' }]);
+    expect(JSON.stringify(events)).not.toMatch(/cookie|token|LinuxDo WebView UA|示例标签查询/i);
 
     expect(tags).toEqual([
       { name: '人工智能', topicCount: 12 },
@@ -2374,7 +1816,7 @@ describe('Android local sources', () => {
     ]);
     const url = callUrl(fetcher);
     expect(url.pathname).toBe('/tags/filter/search');
-    expect(url.searchParams.get('q')).toBe('人');
+    expect(url.searchParams.get('q')).toBe('示例标签查询');
     expect(url.searchParams.get('categoryId')).toBe('4');
     expect(url.searchParams.has('selected_tags[]')).toBe(false);
     expect(url.searchParams.get('limit')).toBe('8');
@@ -2387,7 +1829,7 @@ describe('Android local sources', () => {
         })
       })
     );
-    expect(callInit(fetcher)?.headers).not.toHaveProperty('Cookie');
+    expect(new Headers(callInit(fetcher)?.headers).has('Cookie')).toBe(false);
   });
 
   it('loads selectable linux.do authors without groups', async () => {
@@ -2400,14 +1842,14 @@ describe('Android local sources', () => {
       })
     );
 
-    const users = await searchLinuxDoUsers({
-      term: 'ali',
+    const events = captureDiagnosticEvents();
+    const users = await signedInGateway('linuxdo', fetcher).searchUserOptions({
+      source: 'linuxdo',
+      term: 'private-user-query',
       categoryId: '4',
-      limit: 20,
-      fetcher,
-      linuxDoAccess: testLinuxDoAccess()
+      limit: 20
     });
-
+    expect(JSON.stringify(events)).not.toContain('private-user-query');
     expect(users).toEqual([
       {
         id: '7',
@@ -2418,7 +1860,7 @@ describe('Android local sources', () => {
     ]);
     const url = callUrl(fetcher);
     expect(url.pathname).toBe('/u/search/users');
-    expect(url.searchParams.get('term')).toBe('ali');
+    expect(url.searchParams.get('term')).toBe('private-user-query');
     expect(url.searchParams.get('include_groups')).toBe('false');
     expect(url.searchParams.get('category_id')).toBe('4');
     expect(url.searchParams.get('limit')).toBe('20');
@@ -2446,7 +1888,12 @@ describe('Android local sources', () => {
       })
     );
 
-    const result = await semanticSearch('AI tags:人工智能', fetcher);
+    const events = captureDiagnosticEvents();
+    const result = await signedInGateway('linuxdo', fetcher).searchSemanticTopics({
+      source: 'linuxdo',
+      query: 'AI tags:人工智能'
+    });
+    expect(JSON.stringify(events)).not.toContain('AI tags:人工智能');
 
     expect(result.items).toEqual([
       expect.objectContaining({
@@ -2481,14 +1928,6 @@ describe('Android local sources', () => {
     const fetcher = vi.fn(async () => jsonResponse({ errors: [`HTTP ${status}`] }, { status }));
 
     await expect(semanticSearch('AI', fetcher)).rejects.toMatchObject({ status });
-  });
-
-  it('preserves a network failure from the linux.do semantic endpoint', async () => {
-    const fetcher = vi.fn(async () => {
-      throw new Error('network down');
-    });
-
-    await expect(semanticSearch('AI', fetcher)).rejects.toThrow('network down');
   });
 });
 

@@ -4,7 +4,7 @@ import { Button, PixelRatio, Pressable, Text, View, useWindowDimensions, type Vi
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import { RenderHTMLConfigProvider, TRenderEngineProvider, type CustomBlockRenderer } from 'react-native-render-html';
-import { compileForumContent } from '@/domain/forum/topicContentSplit';
+import { compiledForumContent } from '../../tests/helpers/forumContent';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
 import { TopicCopySurface } from '@/features/topic/components/TopicCopySurface';
@@ -29,7 +29,7 @@ const htmlStyles = buildHtmlRenderingStyles({ settings, theme });
 const models = createHtmlCustomElementModels(settings.lineHeight);
 const tableRenderers = createTopicTableRenderers({ minColumnWidth: 104, styles: createTopicTableStyles(theme) });
 const listItems = ['intro', 'table', 'end'] as const;
-const intro = compileForumContent({ html: '<p>Intro</p>', role: 'opening', source: 'nodeseek' }).rows[0]!;
+const intro = compiledForumContent({ html: '<p>Intro</p>', role: 'opening', source: 'nodeseek' }).rows[0]!;
 
 function Intro() {
   const marker = useTopicSelectionRowRef('intro');
@@ -49,7 +49,7 @@ function TableRow({
 }: {
   opening: boolean;
   width: number;
-  row: Extract<ReturnType<typeof compileForumContent>['rows'][number], { type: 'table' | 'codeBlock' }>;
+  row: Extract<ReturnType<typeof compiledForumContent>['rows'][number], { type: 'table' | 'codeBlock' }>;
   copy: () => void;
   rowRef: RefObject<ViewInstance | null>;
 }) {
@@ -91,7 +91,7 @@ function TableScene({ opening, wide, code }: { opening: boolean; wide: boolean; 
     const cells = (
       wide ? ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot', 'Golf', 'Hotel'] : ['Alpha', 'Bravo']
     ).map((label, i) => (i === 0 ? '<td><p>Alpha</p></td>' : `<td>${label}</td>`));
-    const compiled = compileForumContent({
+    const compiled = compiledForumContent({
       html: code
         ? `<pre><code>${'const result = read(value); '.repeat(wide ? 12 : 1)}</code></pre>`
         : `<table><tbody><tr>${cells.join('')}</tr></tbody></table>`,

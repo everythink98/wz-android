@@ -4,7 +4,7 @@ import { Text, View } from 'react-native';
 import { TouchableRipple } from 'react-native-paper';
 import { ChevronRight, ReceiptText } from 'lucide-react-native';
 import { formatDateTime } from '@/domain/forum/presentation';
-import type { StoreOrder } from '@/domain/store/commerce';
+import { storeOrderStatus, type StoreOrder } from '@/domain/store/commerce';
 import { formatStorePrice } from '@/domain/store/store';
 import { EmptyText, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import { invisible } from '@/ui/theme/layout';
@@ -22,7 +22,7 @@ function orderKey(item: StoreOrder) {
 function orderLabel(order: StoreOrder) {
   return [
     order.productName,
-    order.statusLabel,
+    storeOrderStatus(order).label,
     order.quantity === undefined ? undefined : `${order.quantity} 件`,
     order.amount === undefined ? undefined : `${formatStorePrice(order.amount)} LDC`,
     formatDateTime(order.createdAt),
@@ -36,15 +36,7 @@ export function OrdersScreen() {
   const { active, gateway, user, status, queryKey, isCurrent, open, scope } = useStore();
   const { styles, theme } = useReaderThemeStyles(createOrderStyles);
   const enabled = Boolean(active && user && status?.features.orderRead);
-  const orders = usePersonalCollection<StoreOrder>(
-    'orders',
-    'buyer',
-    async (page, signal) => {
-      const { orders: items, nextPage } = await gateway.orders(page, signal);
-      return { items, nextPage };
-    },
-    orderKey
-  );
+  const orders = usePersonalCollection('orders', 'buyer', gateway.orders, orderKey);
   const pending = useQuery({
     queryKey: [...queryKey, 'orders', 'pending'],
     enabled,

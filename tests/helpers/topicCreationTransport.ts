@@ -1,6 +1,7 @@
 import { fromByteArray } from 'base64-js';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
+import { withResponseUrl } from './jsonResponse';
 import { mockUploadReceipt } from './uploadReceipt';
 
 export type TopicProofOutcome = 'success' | 'rejected' | 'unconfirmed' | 'network-error' | 'enqueued';
@@ -43,10 +44,7 @@ export function createTopicProofTransport(outcome: TopicProofOutcome, allowUploa
         return new Response(`<script>decode('${config}')</script>`);
       }
       if (url.origin === 'https://linux.do') {
-        const withUrl = (response: Response) => {
-          Object.defineProperty(response, 'url', { value: url.href, configurable: true });
-          return response;
-        };
+        const withUrl = (response: Response) => withResponseUrl(response, url.href);
         if (url.pathname === '/session/csrf') return json({ csrf: 'synthetic-only' });
         if (url.pathname === '/session/current.json')
           return withUrl(
@@ -126,7 +124,7 @@ export function createTopicProofTransport(outcome: TopicProofOutcome, allowUploa
     if (outcome === 'network-error') throw new Error('Mock connection lost after dispatch');
     if (outcome === 'rejected')
       return source === 'yaohuo'
-        ? new Response('<div class="tip">发帖失败：Mock 拒绝</div>', { status: 422 })
+        ? new Response('<div class="tip">妖晶不足</div>', { status: 422 })
         : json({ success: false, errors: ['Mock rejected'], message: 'Mock rejected' }, 422);
     if (outcome === 'unconfirmed')
       return new Response(source === 'linuxdo' ? '{"action":"enqueued"}' : '<html>Unconfirmed result</html>');

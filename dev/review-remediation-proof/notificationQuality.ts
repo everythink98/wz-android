@@ -51,7 +51,7 @@ export async function verifyNotificationQuality(mode: 'partial' | 'invalid' | 'l
     );
   const run = () =>
     runNotificationBackgroundWorker({
-      privateAccessAllowed: () => true,
+      candidateCurrent: () => true,
       sources: ['nodeseek'],
       sourceAllowed: () => true,
       network: {
@@ -116,8 +116,16 @@ export async function verifyNotificationQuality(mode: 'partial' | 'invalid' | 'l
       'Digest did not reach Android'
     );
     check(!presented[0].request.content.body?.includes('另有'), 'Duplicate row inflated the system summary');
-    check((await run()).delivered === 0 && Number(presentations) === 1, 'Repeated scan duplicated native delivery');
     check(saved.unreadCount === 8, 'Scan replaced the authoritative unread count');
+    const repeated = await run();
+    check(
+      repeated.failedSources === 0 && repeated.delivered === 0 && Number(presentations) === 1,
+      'Repeated scan failed or duplicated native delivery'
+    );
+    check(
+      (await loadNotificationState()).sources.nodeseek.unreadCount === 8,
+      'Repeated scan replaced the authoritative unread count'
+    );
   } finally {
     for (const identifier of identifiers) await dismissSourceNotificationExact(identifier);
   }

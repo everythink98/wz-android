@@ -2,8 +2,7 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { FlashListRef, ViewToken } from '@shopify/flash-list';
 import type { Source } from '@/domain/forum/models';
-import type { SearchGroup } from '@/platform/query/searchPages';
-import type { SearchListItem } from './listItems';
+import type { SearchGroup, SearchListItem } from './listItems';
 
 type SearchPageAttempt = {
   phase: 'awaiting' | 'settled';
@@ -90,43 +89,26 @@ export function useSearchPagination({
         pageAuthority.current.permission = 'unarmed';
         return;
       }
-      let firstIndex = Infinity;
-      let firstPage: SearchPageAttempt | undefined;
       for (const token of viewableItems) {
-        if (!token.isViewable || token.item.type !== 'groupLoadMore') {
-          continue;
-        }
-        const index = token.index ?? Number.MAX_SAFE_INTEGER;
-        if (index >= firstIndex) continue;
+        if (!token.isViewable || token.item.type !== 'groupLoadMore') continue;
         const { group, page } = token.item;
         const currentGroup = state.groups.find((candidate) => candidate.source === group.source);
-        if (
-          !currentGroup ||
-          currentGroup.error ||
-          currentGroup.loading ||
-          currentGroup.loadingMore ||
-          !currentGroup.hasMore ||
-          currentGroup.nextPage !== page
-        ) {
-          continue;
-        }
-        firstIndex = index;
-        firstPage = {
+        if (!currentGroup?.hasMore || currentGroup.error || currentGroup.nextPage !== page) continue;
+        const pendingAutoLoad: SearchPageAttempt = {
           source: group.source,
           page,
           previousItemCount: currentGroup.items.length,
           phase: 'awaiting',
           permission: 'unarmed'
         };
+        pageAuthority.current = pendingAutoLoad;
+        const settle = () => {
+          // Keep page feedback until Query commits; only settle this request's lock.
+          if (pageAuthority.current === pendingAutoLoad) pendingAutoLoad.phase = 'settled';
+        };
+        void Promise.resolve(state.onLoadMore(group.source, page)).then(settle, settle);
+        return;
       }
-      if (!firstPage) return;
-      const pendingAutoLoad = firstPage;
-      pageAuthority.current = pendingAutoLoad;
-      const settle = () => {
-        // Keep page feedback until Query commits; only settle this request's lock.
-        if (pageAuthority.current === pendingAutoLoad) pendingAutoLoad.phase = 'settled';
-      };
-      void Promise.resolve(state.onLoadMore(pendingAutoLoad.source, pendingAutoLoad.page)).then(settle, settle);
     },
     [paginationStateRef, visit]
   );

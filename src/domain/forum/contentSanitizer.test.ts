@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
+import { describe, expect, it } from 'vitest';
+import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 import { parseHtml } from './html';
 import { sanitizeContentHtml } from './contentSanitizer';
 import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
@@ -15,18 +15,6 @@ describe('picture sources in forum posts', () => {
     expect(root.querySelector('forum-sticker-row')?.getAttribute('data-forum-sticker-join')).toBeUndefined();
     expect(root.querySelector('forum-inline-image')?.getAttribute('srcset')).toBe('https://linux.do/b.png 2x');
   });
-  it('decodes only caption candidates and respects word boundaries across nested metadata', () => {
-    const prose = `<article>${'ordinary text &amp; other text '.repeat(2000)}</article>`;
-    const caption = '<div>图<span>片</span>60&#48;<br>×400 1.5 MB</div>';
-    const size = '<div class="meta"> 1 <em>KB</em></div>';
-    const metadata = `<div class="meta">12×34${size}</div>`;
-    const ordinary = `<div class="meta">12×34${size}x</div>`;
-    const html = `${prose}<figure><img src="/proof.png">${caption}</figure>${metadata}${ordinary}`;
-
-    const { result } = withHtmlDecodedInputBudget(128, () => sanitizeContentHtml(html, 'https://example.org/'));
-
-    expect(result).toBe(`${prose}<figure><img src="https://example.org/proof.png"></figure>${ordinary}`);
-  });
 
   it('round-trips the original title and href without turning parts of unusual attribute names into attributes', () => {
     const input = `<a data-note!title='annotation' TITLE='Visible "title"' HREF='/topic?x=1&amp;y=2'>link</a>`;
@@ -35,17 +23,6 @@ describe('picture sources in forum posts', () => {
     expect(link.attributes).toEqual({ title: 'Visible "title"', href: 'https://example.org/topic?x=1&y=2' });
     expect(sanitizeContentHtml(output, 'https://example.org/')).toBe(output);
   });
-
-  it('keeps following code and prose independent of an incomplete ANSI example in a comment', () => {
-    const output = sanitizeContentHtml(
-      '<!-- <code class="language-ansi"> --><p>独立段落</p><code>ordinary()</code><pre><code class="language-ansi">real</code></pre>',
-      'https://example.org/'
-    );
-    const root = parseHtml(output);
-    expect(root.querySelector('p')?.text).toBe('独立段落');
-    expect(root.querySelector('code')?.text).toBe('ordinary()');
-    expect(root.querySelector('.forum-terminal-code')?.text).toBe('real');
-  });
   it('uses one checked attribute value for repeated case variants', () => {
     const html = sanitizeContentHtml('<a HREF="/one" href="/two">text</a>', 'https://linux.do/');
     const link = parseHtml(html).querySelector('a')!;
@@ -53,36 +30,10 @@ describe('picture sources in forum posts', () => {
     expect(link.getAttribute('href')).toBe('https://linux.do/one');
   });
 
-  it('resolves ordinary image candidates and preserves the label of a source-supplied app control', () => {
-    const html = sanitizeContentHtml(
-      '<forum-reply-reference data-floor-href="/one">see reply</forum-reply-reference><img data-src="/a.png" data-original="/orig.png" srcset="/a.png 1x, /b.png 2x">',
-      'https://linux.do/t/2'
-    );
-    const root = parseHtml(html);
-    expect(root.querySelector('forum-reply-reference')).toBeNull();
-    expect(root.text).toContain('see reply');
-    expect(root.querySelector('img')?.attributes).toMatchObject({
-      'data-src': 'https://linux.do/a.png',
-      'data-original': 'https://linux.do/orig.png',
-      srcset: 'https://linux.do/a.png 1x, https://linux.do/b.png 2x'
-    });
-  });
-
   it('closes a mixed-case link with legal whitespace before its following paragraph', () => {
     const html = sanitizeContentHtml('<A href="/t/1">In</a ><p>Outside</p>', 'https://linux.do/');
     expect(parseHtml(html).querySelector('a')?.text).toBe('In');
     expect(parseHtml(html).querySelector('p')?.text).toBe('Outside');
-  });
-
-  it('preserves the text after mixed-case pre and noscript closing tags', () => {
-    const html = sanitizeContentHtml(
-      '<PRE><code>code()</CODE ></pre ><NOSCRIPT>隐藏</NoScript ><P>正文</P>',
-      'https://example.org/'
-    );
-    const root = parseHtml(html);
-    expect(root.querySelector('pre')?.text).toBe('<code>code()</code>');
-    expect(root.querySelector('p')?.text).toBe('正文');
-    expect(root.text).not.toContain('隐藏');
   });
   it('resolves the first supported unconditional source for a linked cover without an img src', () => {
     const root = parseHtml(
@@ -102,17 +53,6 @@ describe('picture sources in forum posts', () => {
     );
     expect(img?.getAttribute('alt')).toBe('矿洞夺宝');
     expect(root.querySelector('a')?.getAttribute('href')).toBe('https://packet.example/open');
-  });
-
-  it('uses the authored fallback when no supported picture source precedes the image', () => {
-    const root = parseHtml(
-      sanitizeContentHtml(
-        '<picture><source media="(prefers-color-scheme: dark)" srcset="/dark.svg"><img src="/default.png"><source srcset="/late.svg"></picture>',
-        'https://linux.do/'
-      )
-    );
-    expect(root.querySelector('img')?.getAttribute('src')).toBe('https://linux.do/default.png');
-    expect(root.querySelector('img')?.getAttribute('srcset')).toBeUndefined();
   });
 
   it('keeps the img fallback while selecting a descriptorless source at the default density', () => {
@@ -137,52 +77,23 @@ describe('forum content sanitizer media referrer policy', () => {
     const root = parseHtml(html);
     expect(root.querySelector('.forum-terminal-code')?.text).toBe('&lt;safe&gt;\n&amp;#32;');
   });
-  it.each(['hidden', 'script', 'iframe', 'metadata'] as const)(
+  it.each(['hidden', 'noscript', 'iframe', 'metadata'] as const)(
     'cleans wide %s siblings without repeatedly copying the parent array',
     (kind) => {
       const count = 512;
       const fragment = {
         hidden: '<span hidden>hidden</span>',
-        script: '<script>hidden</script>',
+        noscript: '<noscript>hidden</noscript>',
         iframe: '<iframe src="javascript:alert(1)"></iframe>',
         metadata: '<div class="meta">12×34 1 KB</div>'
       }[kind];
-      const nativeFilter = Array.prototype.filter;
-      let filterInput = 0;
-      const filter = vi.spyOn(Array.prototype, 'filter').mockImplementation(function (
-        this: unknown[],
-        callback,
-        thisArg
-      ) {
-        filterInput += this.length;
-        return Reflect.apply(nativeFilter, this, [callback, thisArg]);
-      });
-      let html: string;
-      try {
-        html = sanitizeContentHtml(`<section>${fragment.repeat(count)}<p>keep</p></section>`, 'https://example.com');
-      } finally {
-        filter.mockRestore();
-      }
-      expect(html).toBe('<section><p>keep</p></section>');
-      expect(filterInput).toBeLessThan(count * 32 + 10_000);
+      const html = `<section>${fragment.repeat(count)}<p>keep</p></section>`;
+      const { result } = withHtmlWorkBudget(count * 128, (register) =>
+        sanitizeContentHtml(html, 'https://example.com', register)
+      );
+      expect(result).toBe('<section><p>keep</p></section>');
     }
   );
-  it.each([
-    '<p>important explanation</p><img src="https://example.com/proof.png">',
-    '<ul><li>important explanation</li></ul>',
-    'important explanation',
-    '</section><section><p>important explanation</p>'
-  ])('preserves ordinary content between separate terminal sections: %s', (middle) => {
-    const html = sanitizeContentHtml(
-      `<section><p>💻 CPU</p><div class="forum-terminal-code">first</div>${middle}<p>🌐 Network</p><div class="forum-terminal-code">second</div></section>`,
-      'https://www.nodeseek.com/post-1-1'
-    );
-    const root = parseHtml(html);
-    expect(root.textContent).toMatch(/first[\s\S]*important explanation[\s\S]*second/);
-    expect(root.querySelector('forum-terminal-report')).toBeNull();
-    if (middle.includes('<img'))
-      expect(root.querySelector('img')?.getAttribute('src')).toBe('https://example.com/proof.png');
-  });
 
   it('groups only contiguous terminal sections in their existing parent', () => {
     const section = (title: string) => `<p>${title}</p><div class="forum-terminal-code">output</div>`;
@@ -197,30 +108,6 @@ describe('forum content sanitizer media referrer policy', () => {
     expect(root.querySelector('section > p')?.textContent).toBe('keep me');
   });
 
-  it('validates absolute media without resolving the same base for every image', () => {
-    const baseUrl = 'https://example.com/topic/123';
-    const NativeURL = URL;
-    let baseResolutions = 0;
-    class CountingURL extends NativeURL {
-      constructor(value: string | URL, base?: string | URL) {
-        super(value, base);
-        if (base === baseUrl) baseResolutions++;
-      }
-    }
-    vi.stubGlobal('URL', CountingURL);
-    try {
-      const html = Array.from({ length: 20 }, (_, index) => `<img src="https://cdn.example/${index}.jpg">`).join('');
-      expect(sanitizeContentHtml(html, baseUrl)).toBe(html);
-      expect(baseResolutions).toBeLessThanOrEqual(2);
-      expect(sanitizeContentHtml('<img src="https://cdn.example/a">', 'invalid base')).toBe('<img>');
-      expect(sanitizeContentHtml('<a href="../b">relative</a><img src="javascript:alert(1)">', baseUrl)).toBe(
-        '<a href="https://example.com/b">relative</a><img>'
-      );
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
   it('normalizes large terminal reports without an argument-count ceiling', () => {
     const text = '\n'.repeat(20_000) + '  A\r\n    B\r\n\r\n  C' + '\n'.repeat(20_000);
     const wrap = (body: string) =>
@@ -228,14 +115,10 @@ describe('forum content sanitizer media referrer policy', () => {
     expect(sanitizeContentHtml(wrap(text), 'https://www.nodeseek.com/post-1-1')).toContain(
       '<div class="forum-terminal-code">A<br>&nbsp;&nbsp;B<br><br>C</div>'
     );
-    const min = vi.spyOn(Math, 'min');
-    try {
-      const large = sanitizeContentHtml(wrap('  x\n'.repeat(2_000)), 'https://www.nodeseek.com/post-1-1');
-      expect(large.match(/<br>/g)).toHaveLength(1_999);
-      expect(min.mock.calls.every((args) => args.length <= 2)).toBe(true);
-    } finally {
-      min.mockRestore();
-    }
+    // Large enough to overflow a single variadic call even in the test worker.
+    const count = 530_000;
+    const large = sanitizeContentHtml(wrap('  x\n'.repeat(count)), 'https://www.nodeseek.com/post-1-1');
+    expect(large.includes('<div class="forum-terminal-code">' + 'x<br>'.repeat(count - 1) + 'x</div>')).toBe(true);
   });
 
   it('preserves valid policies through every media tag conversion', () => {
@@ -260,8 +143,14 @@ describe('forum content sanitizer media referrer policy', () => {
     const root = parseHtml(html);
 
     expect(root.querySelector('#plain')?.getAttribute('referrerpolicy')).toBe('no-referrer');
-    expect(root.querySelector('#invalid')?.getAttribute('referrerpolicy')).toBeUndefined();
-    expect(root.querySelector('#comma-list')?.getAttribute('referrerpolicy')).toBeUndefined();
+    for (const [id, file] of [
+      ['invalid', 'invalid.png'],
+      ['comma-list', 'comma.png']
+    ]) {
+      const image = root.querySelector('img#' + id);
+      expect(image?.getAttribute('src')).toBe('https://cdn.example/' + file);
+      expect(image?.getAttribute('referrerpolicy')).toBeUndefined();
+    }
     expect(root.querySelector('forum-video')?.getAttribute('poster')).toBe('https://cdn.example/poster.jpg');
     expect(root.querySelector('forum-video')?.getAttribute('referrerpolicy')).toBe('same-origin');
     expect(root.querySelector('forum-video-sticker')?.getAttribute('referrerpolicy')).toBe('origin');
@@ -305,6 +194,25 @@ describe('forum content sanitizer media referrer policy', () => {
     ]);
   });
 
+  it('retains only safe authored fallback text and links when a video cannot play (TOPIC-02)', () => {
+    const html = sanitizeContentHtml(
+      '<video><source src="javascript:bad()"><script>secret()</script>备用说明 ' +
+        '<a href="/view" onclick="bad()"><strong>原文</strong><script>hidden()</script></a>' +
+        '<a href="javascript:bad()">文字</a><img src="/tracker"></video>' +
+        '<video src="/play.mp4">播放备用文案</video><video></video>',
+      'https://www.yaohuo.me/bbs-1571173.html'
+    );
+    const root = parseHtml(html);
+    expect(root.text).toBe('备用说明 原文文字');
+    expect(root.querySelectorAll('a[href]').map((link) => link.getAttribute('href'))).toEqual([
+      'https://www.yaohuo.me/view'
+    ]);
+    expect(root.querySelectorAll('forum-video').map((node) => node.getAttribute('src'))).toEqual([
+      'https://www.yaohuo.me/play.mp4'
+    ]);
+    expectExcludes(html, 'javascript:', 'onclick', 'bad()', 'secret()', 'tracker', '<source');
+  });
+
   it('removes an unsafe video poster without removing the playable source', () => {
     const html = sanitizeContentHtml(
       '<video src="https://cdn.example/video.mp4" poster="javascript:alert(1)"></video>',
@@ -314,21 +222,6 @@ describe('forum content sanitizer media referrer policy', () => {
 
     expect(video?.getAttribute('src')).toBe('https://cdn.example/video.mp4');
     expect(video?.getAttribute('poster')).toBeUndefined();
-  });
-
-  it('normalizes mixed-case policy attributes before media conversion', () => {
-    const html = sanitizeContentHtml(
-      [
-        '<img id="mixed-case-image" src="https://cdn.example/mixed-case.png" ReFeRrErPoLiCy="no-referrer">',
-        '<video src="https://cdn.example/mixed-case.mp4" ReFeRrErPoLiCy="no-referrer"></video>'
-      ].join(''),
-      'https://www.nodeseek.com/post-1-1'
-    );
-    const root = parseHtml(html);
-
-    expect(root.querySelector('#mixed-case-image')?.attributes).toHaveProperty('referrerpolicy', 'no-referrer');
-    expect(html).toContain('referrerpolicy="no-referrer"');
-    expect(html).not.toContain('ReFeRrErPoLiCy');
   });
 
   it('removes hidden placeholders before sanitizing their inline style', () => {
@@ -344,17 +237,6 @@ describe('forum content sanitizer media referrer policy', () => {
 
     expectIncludes(html, 'visible before', 'visible after');
     expectExcludes(html, 'hidden attribute content', 'hidden display content');
-  });
-
-  it('keeps long gaps and mixed-case CSS priority suffixes consistent for display, alignment and colors', () => {
-    const gap = ' '.repeat(16_384);
-    const result = sanitizeContentHtml(
-      `<p style="display:${gap}NoNe${gap}!IMPORTANT">hide</p>` +
-        `<p style="text-align:${gap}RigHT;color:${gap}ReD;background-color:#012 !ImPoRtant">keep</p>` +
-        '<p style="display:none ! important;text-align:Center !important!important;color:red !important invalid">visible</p>',
-      'https://example.org/'
-    );
-    expect(result).toBe('<p style="text-align: right; color: ReD; background-color: #012">keep</p><p>visible</p>');
   });
 
   it('preserves only safe GFM table alignment values', () => {

@@ -56,7 +56,11 @@ class NodeSeekBrowserScriptInstrumentedTest {
     assertEquals(scriptHash, manifest.getString("scriptSha256"))
     assertEquals(1, manifest.getInt("schemaVersion"))
     assertEquals(mode, manifest.getString("mode"))
-    assertEquals("src/features/account/useHiddenBrowserFetchController.ts", manifest.getString("sourceEntry"))
+    val sourceEntry = "src/sources/nodeseek/browserDocument.ts"
+    assertEquals(sourceEntry, manifest.getString("sourceEntry"))
+    val inputs = manifest.getJSONArray("inputs")
+    val source = (0 until inputs.length()).map { inputs.getJSONObject(it) }.single { it.getString("file") == sourceEntry }
+    assertEquals(source.getString("sha256"), manifest.getString("sourceSha256"))
     val template = scriptBytes.toString(Charsets.UTF_8)
     assertTrue(template.contains("__NODESEEK_BROWSER_FETCH_ID__"))
     assertTrue(template.contains("__NODESEEK_BROWSER_FETCH_OWNER__"))

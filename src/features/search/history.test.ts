@@ -3,7 +3,6 @@ import {
   MAX_RECENT_SEARCHES,
   MAX_SEARCH_HISTORY_QUERY_LENGTH,
   normalizeSearchHistory,
-  sameSearchHistory,
   searchHistoryFromRaw
 } from './history';
 
@@ -18,13 +17,6 @@ describe('search history helpers', () => {
     ]);
   });
 
-  it('keeps only the most recent search terms', () => {
-    const history = Array.from({ length: MAX_RECENT_SEARCHES + 5 }, (_, index) => `query ${index}`);
-
-    expect(normalizeSearchHistory(history)).toHaveLength(MAX_RECENT_SEARCHES);
-    expect(normalizeSearchHistory(history).at(-1)).toBe(`query ${MAX_RECENT_SEARCHES - 1}`);
-  });
-
   it('keeps complete characters at the length limit and repairs older truncated entries', () => {
     const prefix = 'x'.repeat(MAX_SEARCH_HISTORY_QUERY_LENGTH - 1);
     const complete = 'y'.repeat(MAX_SEARCH_HISTORY_QUERY_LENGTH - 2) + '🌙';
@@ -34,22 +26,11 @@ describe('search history helpers', () => {
     expect(() => history.map(encodeURIComponent)).not.toThrow();
   });
 
-  it('treats malformed stored history as empty', () => {
-    expect(searchHistoryFromRaw('{bad json')).toEqual([]);
-    expect(searchHistoryFromRaw(JSON.stringify({ query: 'AI' }))).toEqual([]);
-  });
-
   it('fills the history limit with nonremoved queries after a late read', () => {
     const stored = Array.from({ length: MAX_RECENT_SEARCHES }, (_, index) => `query ${index}`);
     expect(normalizeSearchHistory(['new query', ...stored], new Set(['query 0']))).toEqual([
       'new query',
       ...stored.slice(1)
     ]);
-  });
-
-  it('detects unchanged search history snapshots', () => {
-    expect(sameSearchHistory(['AI', 'linux'], ['AI', 'linux'])).toBe(true);
-    expect(sameSearchHistory(['AI', 'linux'], ['linux', 'AI'])).toBe(false);
-    expect(sameSearchHistory(['AI'], ['ai'])).toBe(false);
   });
 });

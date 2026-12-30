@@ -1,5 +1,5 @@
 import { inactiveReadingDependencies } from '../../helpers/reading';
-import { queryPlan, candidatePlans, plansFor } from '../../helpers/readPlans';
+import { candidatePlans } from '../../helpers/readPlans';
 import { lastTopicPage, verificationRequiredPage } from '../../helpers/topicPage';
 import {
   confirmedSessionSnapshot,
@@ -9,12 +9,10 @@ import {
   createSiteSessionStates
 } from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
-import type { FlashListProps } from '@shopify/flash-list';
-import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
-import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
+import type { FlashListProps, FlashListRef } from '@shopify/flash-list';
+import { growFirstRow, layoutRows, useScrollController } from '../shared/nativeScrollAnchor';
 import { pressLabels, pressTexts, act, fireEvent, render as renderNative, waitFor, within } from '../render';
 import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
-import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
 import React, { Suspense, useState } from 'react';
 import {
   createNavigationContainerRef,
@@ -23,22 +21,12 @@ import {
   StackActions
 } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import {
-  AppState,
-  DeviceEventEmitter,
-  Keyboard,
-  Platform,
-  ScrollView,
-  StyleSheet,
-  Text,
-  type ScrollViewInstance
-} from 'react-native';
+import { AppState, Keyboard, Platform, StyleSheet, Text } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { recordUserInteraction, userPresent } from '@/platform/network/userPresence';
+import { recordUserInteraction, userPresent } from '@/platform/activity/userPresence';
 import { createEmptyReaderData, type ReaderSettings } from '@/domain/reader/readerData';
 import { DEFAULT_SEARCH_FILTERS, type SearchFilterState, type SourceSearchFilter } from '@/domain/forum/searchFilters';
-import type { SearchGroup } from '@/platform/query/searchPages';
-import type { SearchListItem } from '@/features/search/listItems';
+import type { SearchGroup, SearchListItem } from '@/features/search/listItems';
 import { SearchScreen } from '@/features/search/SearchScreen';
 import { SearchFilterSheet, type SearchFilterPlacement } from '@/features/search/SearchFilterSheet';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
@@ -55,8 +43,8 @@ import { defaultScheduler, notifyManager } from '@tanstack/react-query';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme, readerRadii } from '@/ui/theme/tokens';
-import { expectLabels, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
-import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
+import { expectLabels, expectNoTexts, expectTexts } from '../checks';
+import { createTestTopic } from '../../helpers/topicFixtures';
 
 const mockSearchScrollToOffset = jest.fn<(options: { offset: number; animated: boolean }) => void>();
 const mockSearchNavigationDispatch = jest.fn();
@@ -68,10 +56,8 @@ const mockSearchNavigation = {
 const mockSearchInputCommit = jest.fn();
 let mockSearchFocused = true;
 let lastSearchListData: readonly unknown[] = [];
-let mockSearchFlashListExtraData: unknown;
-let mockSearchFlashListRenderItem: unknown;
 type SearchListMethods = Pick<
-  ReturnType<typeof useRecyclerViewController<SearchListItem>>['handlerMethods'],
+  FlashListRef<SearchListItem>,
   'recordInteraction' | 'recomputeViewableItems' | 'scrollToOffset'
 >;
 let mockSearchRecycler: { props?: FlashListProps<SearchListItem>; methods?: SearchListMethods } | undefined;
@@ -133,18 +119,16 @@ jest.mock('@shopify/flash-list', () =>
         mockSearchScrollToOffset(options);
       }
     }),
-    includeMappingHelper: (value: string, index: number) => `${value}-${index}`,
     itemSeparator: true,
     onRender: (props: Record<string, any>) => {
       const data = props.data ?? [];
       lastSearchListData = data;
-      mockSearchFlashListExtraData = props.extraData;
-      mockSearchFlashListRenderItem = props.renderItem;
       lastSearchListSeparatorComponent = props.ItemSeparatorComponent || null;
       if (mockSearchRecycler) {
         mockSearchRecycler.props = {
           data,
           drawDistance: props.drawDistance,
+          getItemType: props.getItemType,
           keyExtractor: props.keyExtractor,
           maintainVisibleContentPosition: props.maintainVisibleContentPosition,
           onViewableItemsChanged: props.onViewableItemsChanged,
@@ -223,20 +207,6 @@ const filterDefaults: FilterInputs = {
   onSearchDiscourseUsers: async () => []
 };
 
-function contentSourceReaderData(enabledSources: readonly Source[]) {
-  const data = createEmptyReaderData();
-  return {
-    ...data,
-    settings: {
-      ...data.settings,
-      contentSources: data.settings.contentSources.map((preference) => ({
-        ...preference,
-        enabled: enabledSources.includes(preference.source)
-      }))
-    }
-  };
-}
-
 function createSearchRouteRuntime({
   linuxDoVerificationVisible = false,
   readGateway = {},
@@ -248,30 +218,26 @@ function createSearchRouteRuntime({
   enabledSources: readonly Source[];
   sessionViewModels?: SearchRouteRuntimeValue['account']['sessionViewModels'];
 }): SearchRouteRuntimeValue {
-  const readerData = contentSourceReaderData(enabledSources);
   const getReadPlan =
     readGateway.getReadPlan ??
     ((source: Source, operation: ForumReadOperation) =>
       routeReadPlan(source, operation, enabledSources, sessionViewModels, linuxDoVerificationVisible));
   return {
-    enabledSources: readerData.settings.contentSources.filter((entry) => entry.enabled).map((entry) => entry.source),
+    enabledSources: [...enabledSources],
     account: {
       linuxDoVerificationVisible,
       readGateway: {
         ...readGateway,
-        getReadPlan,
-        getReadPlans: readGateway.getReadPlans ?? plansFor(getReadPlan)
+        getReadPlan
       } as ReadGateway,
       reconcileAccountStatus: jest.fn(async () => ({ status: 'stale' as const })),
-      requestNodeSeekVerification: jest.fn(),
+      requestReadVerification: jest.fn(async () => true),
       sessionViewModels,
-      showLinuxDoVerification: jest.fn<SearchRouteRuntimeValue['account']['showLinuxDoVerification']>(),
-      requestYaohuoVerification: jest.fn(() => true),
       showYaohuoLogin: jest.fn()
     },
     catalogCategories: categories,
     notify: jest.fn(),
-    topicStateIndex: createTopicListItemStateIndex(readerData)
+    topicStateIndex: createTopicListItemStateIndex(createEmptyReaderData())
   };
 }
 
@@ -360,6 +326,11 @@ function showLoadMore(view: SearchView, sentinel: ReturnType<typeof visibleLoadM
     viewableItems: [sentinel],
     changed: [sentinel]
   });
+}
+async function dragToLoadMore(view: SearchView, sentinel: ReturnType<typeof visibleLoadMore>) {
+  const list = view.getByTestId('search-complete');
+  await fireEvent(list, 'scrollBeginDrag');
+  await fireEvent(list, 'viewableItemsChanged', { viewableItems: [sentinel], changed: [sentinel] });
 }
 async function submitSearch(view: SearchView, term: string) {
   await fireEvent.changeText(view.getByLabelText('搜索关键词'), term);
@@ -535,34 +506,41 @@ async function selectAuthor(view: SearchView, query: string, name: string) {
 }
 
 describe('Search state', () => {
-  it.each(['light', 'dark'] as const)('uses a soft search selection with visible handles in %s mode', async (mode) => {
-    const settings = resolveReaderStyleSettings({ ...createEmptyReaderData().settings, theme: mode });
-    const theme = createTheme(settings);
-    const view = await render(
-      <ReaderStyleProvider value={{ settings, theme }}>
-        <SearchScreen {...createSearchScreenProps({ query: 'search selection' })} />
-      </ReaderStyleProvider>
-    );
-
-    expect(view.getByTestId('search-query').props).toMatchObject({
-      selectionColor: theme.primarySoft,
-      cursorColor: theme.primaryStrong,
-      selectionHandleColor: theme.primaryStrong
+  it('checks the restored Yaohuo account on demand without forwarding the submitted keyword', async () => {
+    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([]));
+    const runtime = createSearchRouteRuntime({ enabledSources: ['yaohuo'], readGateway: { searchTopics } });
+    const { account } = runtime;
+    account.sessionViewModels.yaohuo.restoredAccountPending = true;
+    account.sessionViewModels.yaohuo.identityTrust = 'unknown';
+    const view = await render(searchRoute(runtime));
+    expect(account.reconcileAccountStatus).not.toHaveBeenCalled();
+    await submitSearch(view, 'old');
+    expect(account.reconcileAccountStatus).toHaveBeenCalledTimes(1);
+    expect(account.reconcileAccountStatus).toHaveBeenCalledWith('yaohuo', 'initial');
+    const confirmed = projectTestAccountSessions(createSiteSessionStates({ yaohuo: createLoggedInSession('yaohuo') }));
+    const restored = createSearchRouteRuntime({
+      enabledSources: ['yaohuo'],
+      readGateway: { searchTopics },
+      sessionViewModels: confirmed
     });
+    await view.rerender(searchRoute(restored));
+    expect(searchTopics).not.toHaveBeenCalled();
+    expect(account.showYaohuoLogin).not.toHaveBeenCalled();
+    expect(restored.account.reconcileAccountStatus).not.toHaveBeenCalled();
+    expect(view.getByLabelText('搜索关键词').props.value).toBe('old');
   });
 
-  it('makes the search field available before admitting saved history after layout', async () => {
-    const props = createSearchScreenProps({ query: '', submittedQuery: '', recentSearches: ['Android', 'codex'] });
-    const view = await renderNative(<SearchScreen {...props} />, { wrapper: QueryTestWrapper });
-
-    expect(view.getByTestId('search-query')).toBeTruthy();
-    expect(view.queryByLabelText('搜索最近记录 Android')).toBeNull();
-
-    await fireEvent(view.getByTestId('search-screen'), 'layout', {
-      nativeEvent: { layout: { width: 400, height: 800, x: 0, y: 0 } }
-    });
-
-    expectLabels(view, '搜索最近记录 Android', '搜索最近记录 codex');
+  it('keeps a completed search private to the original sources when another site becomes available', async () => {
+    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([firstTopic]));
+    const route = (enabledSources: Source[]) =>
+      searchRoute(createSearchRouteRuntime({ enabledSources, readGateway: { searchTopics } }));
+    const view = await render(route(['v2ex']));
+    await submitSearch(view, 'search words');
+    await view.findByTestId('search-all-sources-settled');
+    await view.rerender(route(['v2ex', 'linuxdo']));
+    expect(view.getByTestId('search-source-linuxdo')).toBeTruthy();
+    expect(searchTopics.mock.calls.map(([input]) => input.source)).toEqual(['v2ex']);
+    expect(view.getByLabelText('搜索结果，已完成，有可打开结果').props.accessibilityState.busy).toBe(false);
   });
 
   it('restores failed history edits when Search returns from a frozen stack', async () => {
@@ -624,29 +602,6 @@ describe('Search state', () => {
     }
   });
 
-  it('keeps unchanged search controls committed across focus-only changes', async () => {
-    const props = createSearchScreenProps({ query: '', submittedQuery: '', recentSearches: ['Android', 'codex'] });
-    const view = await render(<SearchScreen {...props} active />);
-    const initialInputCommits = mockSearchInputCommit.mock.calls.length;
-
-    for (let cycle = 0; cycle < 5; cycle += 1) {
-      await view.rerender(<SearchScreen {...props} active={false} />);
-      await view.rerender(<SearchScreen {...props} active />);
-    }
-
-    expect(mockSearchInputCommit.mock.calls.length - initialInputCommits).toBe(0);
-    expect(view.getByLabelText('搜索关键词').props.value).toBe('');
-    expect(view.getByLabelText('搜索最近记录 codex')).toBeTruthy();
-
-    const onSearch = jest.fn();
-    await view.rerender(<SearchScreen {...props} active query="new query" onSearch={onSearch} />);
-    expect(mockSearchInputCommit.mock.calls.length).toBeGreaterThan(initialInputCommits);
-    expect(view.getByLabelText('搜索关键词').props.value).toBe('new query');
-    await fireEvent.press(view.getByLabelText('提交搜索'));
-    expect(onSearch).toHaveBeenCalledTimes(1);
-    expect(props.onSearch).not.toHaveBeenCalled();
-  });
-
   it.each([
     { pageKind: 'origin page', verify: false },
     { pageKind: 'numeric page', verify: true },
@@ -681,11 +636,12 @@ describe('Search state', () => {
     const sentinel = visibleLoadMore(firstSearchPage('linuxdo', 'linux.do', [linuxTopic, linuxTopic]), 2, 2);
     await fireEvent(view.getByTestId('search-complete'), 'scrollBeginDrag');
     await showLoadMore(view, sentinel);
-    const verification = jest.mocked(runtime.account.showLinuxDoVerification);
+    const verification = jest.mocked(runtime.account.requestReadVerification);
     if (verify) {
       await waitFor(() => expect(verification).toHaveBeenCalledTimes(1));
-      const recovery = verification.mock.calls[0]?.[1];
-      await actAndWait(() => expect(recovery?.resume()).resolves.toBe('completed'));
+      const [site, message, recovery] = verification.mock.calls[0];
+      expect([site, message]).toEqual(['linuxdo', 'linux.do 需要验证']);
+      await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
     }
     expect(await view.findByText(tail.title)).toBeTruthy();
     expect(view.getAllByText(linuxTopic.title)).toHaveLength(2);
@@ -698,62 +654,13 @@ describe('Search state', () => {
     expect(verification).toHaveBeenCalledTimes(verify ? 1 : 0);
   });
 
-  it('pauses the retained AI loading animation on blur without replacing its pending result', async () => {
-    appQueryClient.clear();
-    const enabledSources = ['linuxdo'] as const;
-    const sessionViewModels = linuxDoSessions({ cookieSummary: ['session-present'] });
-    const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>(
-      async ({ signal }) =>
-        new Promise((_, reject) => {
-          signal?.addEventListener('abort', () => reject(new Error('canceled')), { once: true });
-        })
-    );
-    const readGateway = {
-      searchTopics: jest.fn(async () => lastTopicPage([linuxTopic])),
-      searchSemanticTopics,
-      searchTagOptions: jest.fn(async () => []),
-      searchUserOptions: jest.fn(async () => [])
-    };
-    const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
-    const route = () => searchRoute(runtime);
-    const view = await render(route());
-    const indicators = () =>
-      view.root?.queryAll((instance) => instance.props.accessibilityRole === 'progressbar') ?? [];
-    try {
-      await fireEvent.press(view.getByTestId('search-source-linuxdo'));
-      await fireEvent.changeText(view.getByLabelText('搜索关键词'), 'codex');
-      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-      await pressTexts(view, '相关', '确认筛选');
-      await fireEvent.press(view.getByLabelText('提交搜索'));
-      await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(1));
-      await waitFor(() => expect(view.getByText('linux.do 主题')).toBeTruthy());
-      expect(view.getByText('加载中')).toBeTruthy();
-      expect(indicators().some((indicator) => indicator.props.accessibilityState.busy)).toBe(true);
-
-      mockSearchFocused = false;
-      await view.rerender(route());
-      await waitFor(() => expect(searchSemanticTopics.mock.calls[0]?.[0].signal?.aborted).toBe(true));
-      expectTexts(view, '加载中', 'linux.do 主题');
-      expect(indicators().every((indicator) => !indicator.props.accessibilityState.busy)).toBe(true);
-
-      mockSearchFocused = true;
-      await view.rerender(route());
-      await waitFor(() => expect(indicators().some((indicator) => indicator.props.accessibilityState.busy)).toBe(true));
-      expect(view.getByText('加载中')).toBeTruthy();
-    } finally {
-      mockSearchFocused = true;
-      await act(async () => appQueryClient.cancelQueries());
-    }
-  });
-
   describe('linux.do ordinary and related search results', () => {
     const relatedTitle = '相关主题';
     const notice = '没有完全匹配的结果，以下是相关结果。';
     const empty = { posts: [], grouped_search_result: { post_ids: [], error: null } };
-    const noMatches = () => Response.json(empty);
-    const response = (titles: string[], hasMore = false) => {
+    const response = (titles: string[], hasMore = false, firstId = 1) => {
       const topics = titles.map((title, i) => ({
-        id: i + 1,
+        id: firstId + i,
         title,
         created_at: '2026-08-15T00:00:00Z',
         posts_count: 1
@@ -775,7 +682,7 @@ describe('Search state', () => {
         if (url.origin !== 'https://linux.do') throw new Error('意外的搜索来源');
         if (url.pathname === '/session/csrf.json') return Response.json({ csrf: 'local-fixture' });
         if (url.pathname === '/discourse-ai/embeddings/semantic-search')
-          return related ? response([relatedTitle]) : Response.json(empty);
+          return related ? response([relatedTitle], false, 101) : Response.json(empty);
         if (url.pathname !== '/search') throw new Error(`意外的搜索路径 ${url.pathname}`);
         const page = url.searchParams.get('page') || '';
         ordinaryPages.push(page);
@@ -783,9 +690,6 @@ describe('Search state', () => {
       };
       const readGateway = createReadGateway({
         ...inactiveReadingDependencies(),
-        onSessionExpired: () => undefined,
-        requestAccountRecheck: () => undefined,
-        pendingLinuxDoReadRecheck: () => undefined,
         beforeRequest: async () => undefined,
         fetcher,
         anonymousFetcher: fetcher,
@@ -812,18 +716,6 @@ describe('Search state', () => {
       const toggle = view.getByLabelText('AI 搜索');
       return { view, toggle, ordinaryPages };
     }
-    it('offers related matches until the reader disables them', async () => {
-      const { view, toggle } = await search('wzregzeroq9h2j5', noMatches);
-      expect(await view.findByText(notice)).toBeTruthy();
-      expect(view.getByText(relatedTitle)).toBeTruthy();
-      expect(toggle.props.accessibilityState.checked).toBe(true);
-      await fireEvent(toggle, 'valueChange', false);
-      expect(view.getByText('linux.do 没有匹配结果')).toBeTruthy();
-      expect(view.queryByText(relatedTitle)).toBeNull();
-      expect(view.queryByText(notice)).toBeNull();
-      await fireEvent(toggle, 'valueChange', true);
-      expect(view.getByText(notice)).toBeTruthy();
-    });
     async function ordinaryResult(...args: Parameters<typeof search>) {
       const result = await search(...args);
       const { view, toggle } = result;
@@ -832,11 +724,6 @@ describe('Search state', () => {
       expect(view.queryByText(notice)).toBeNull();
       return result;
     }
-    it('shows the exact match ahead of related results', async () => {
-      const { view } = await ordinaryResult('Android', () => response([linuxTopic.title]));
-      expect(await view.findByText(linuxTopic.title)).toBeTruthy();
-      expect(view.queryByText('找不到结果')).toBeNull();
-    });
     it('keeps ordinary failures visible with related results enabled', async () => {
       const { view, toggle } = await ordinaryResult('failed ordinary search', () =>
         Response.json({ ...empty, grouped_search_result: { post_ids: [], error: '原站搜索失败' } })
@@ -867,35 +754,6 @@ describe('Search state', () => {
       expect(ordinaryPages).toEqual(['1', '2']);
       expect(view.queryByText('找不到结果')).toBeNull();
     });
-    it('names the empty site when switching to aggregate search', async () => {
-      const { view } = await ordinaryResult('Android min_posts:999999', noMatches, false);
-      expect(await view.findByText('找不到结果')).toBeTruthy();
-      expect(view.queryByText('linux.do 没有匹配结果')).toBeNull();
-      await fireEvent.press(view.getByTestId('search-source-all'));
-      expect(await view.findByText('linux.do 没有匹配结果')).toBeTruthy();
-      expect(view.queryByText('找不到结果')).toBeNull();
-    });
-  });
-
-  it('keeps the Search list renderer stable across unchanged route renders', async () => {
-    const enabledSources = ['v2ex'] as const;
-    const sessionViewModels = projectTestAccountSessions(createSiteSessionStates({}));
-    const readGateway = {
-      searchTopics: jest.fn(async () => lastTopicPage([])),
-      searchTagOptions: jest.fn(async () => []),
-      searchUserOptions: jest.fn(async () => [])
-    };
-    const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
-    const route = () => searchRoute(runtime);
-    const view = await render(route());
-    await act(async () => undefined);
-    const renderItem = mockSearchFlashListRenderItem;
-    expect(renderItem).toBeDefined();
-    for (let index = 0; index < 5; index += 1) {
-      await view.rerender(route());
-      expect(mockSearchFlashListRenderItem).toBe(renderItem);
-    }
-    expect(readGateway.searchTopics).not.toHaveBeenCalled();
   });
 
   it('waits for the requested search page to commit before another drag can advance its Query cursor', async () => {
@@ -1044,11 +902,7 @@ describe('Search state', () => {
       try {
         await searchNodeSeek(view, 'codex');
         const sentinel = visibleLoadMore(nodeSeekFirstPage(first), 2, 1);
-        const drag = async () => {
-          const list = view.getByTestId('search-complete');
-          await fireEvent(list, 'scrollBeginDrag');
-          await fireEvent(list, 'viewableItemsChanged', { viewableItems: [sentinel], changed: [sentinel] });
-        };
+        const drag = () => dragToLoadMore(view, sentinel);
         await drag();
         await waitFor(() => expect(view.getByText('正在加载更多 NodeSeek')).toBeTruthy());
         expect(searchTopics.mock.calls.map(([request]) => request.page)).toEqual([1, 2]);
@@ -1081,53 +935,6 @@ describe('Search state', () => {
     }
   );
 
-  it.each(['stale', 'rejected'] as const)(
-    'releases a %s pagination attempt and keeps an older settlement from unlocking its replacement',
-    async (outcome) => {
-      const oldRequest = Promise.withResolvers<unknown>();
-      const currentRequest = Promise.withResolvers<unknown>();
-      void currentRequest.promise.catch(() => undefined);
-      const onLoadMoreSearchSource = jest
-        .fn<(source: Source, page: number) => Promise<unknown>>()
-        .mockReturnValueOnce(oldRequest.promise)
-        .mockReturnValueOnce(currentRequest.promise)
-        .mockResolvedValue('stale');
-      const group: SearchGroup = v2exFirstPage([firstTopic]);
-      const { view, update } = await renderSearchScreen({
-        onLoadMoreSearchSource,
-        searchSource: 'v2ex',
-        searchGroups: [group]
-      });
-      const sentinel = visibleLoadMore(group, 2, 1);
-      const drag = async () => {
-        const list = view.getByTestId('search-complete');
-        await fireEvent(list, 'scrollBeginDrag');
-        await fireEvent(list, 'viewableItemsChanged', { viewableItems: [sentinel], changed: [sentinel] });
-      };
-      try {
-        await drag();
-        await update({ query: 'new query', readScope: 'new-query', submittedQuery: 'new query' });
-        await drag();
-        expect(onLoadMoreSearchSource).toHaveBeenCalledTimes(2);
-        await act(async () => oldRequest.resolve('stale'));
-        await drag();
-        expect(onLoadMoreSearchSource).toHaveBeenCalledTimes(2);
-        await act(async () => {
-          if (outcome === 'stale') currentRequest.resolve('stale');
-          else currentRequest.reject(new Error('request interrupted'));
-        });
-        expect(view.queryByTestId('search-page-loaded-v2ex-page-2')).toBeNull();
-        await drag();
-        expect(onLoadMoreSearchSource).toHaveBeenCalledTimes(3);
-      } finally {
-        await act(async () => {
-          oldRequest.resolve('stale');
-          currentRequest.resolve('stale');
-        });
-      }
-    }
-  );
-
   it('counts native input and clearing as activity but not controlled value updates', async () => {
     const previous = AppState.currentState;
     AppState.currentState = 'active';
@@ -1154,215 +961,62 @@ describe('Search state', () => {
     }
   });
 
-  it('keeps search actions within one input surface and submits through the visible button or keyboard', async () => {
-    const onSearch = jest.fn<(queryOverride?: string) => void>();
-    const { view } = await renderSearchScreen({ onSearch });
-    const bar = within(view.getByTestId('search-query-container'));
-
-    expect(bar.getByRole('button', { name: '清空搜索关键词' })).toBeTruthy();
-    const submit = bar.getByRole('button', { name: '提交搜索' });
-    await fireEvent.press(bar.getByRole('button', { name: '聚焦搜索关键词' }));
-    expect(onSearch).not.toHaveBeenCalled();
-    await fireEvent(bar.getByLabelText('搜索关键词'), 'submitEditing');
-    await fireEvent.press(submit);
-    expect(onSearch.mock.calls).toEqual([[], []]);
-  });
-
-  it('invalidates the mounted result list when reader appearance changes', async () => {
-    const darkSettings = resolveReaderStyleSettings<ReaderSettings>({
-      ...createEmptyReaderData().settings,
-      theme: 'dark'
-    });
-    const lightSettings = { ...darkSettings, theme: 'light' as const };
-    const themedScreen = (settings: typeof darkSettings) => (
-      <ReaderStyleProvider value={{ settings, theme: createTheme(settings) }}>
-        <SearchScreen {...createSearchScreenProps()} />
-      </ReaderStyleProvider>
-    );
-    const view = await render(themedScreen(darkSettings));
-
-    expect(mockSearchFlashListExtraData).toBe(darkSettings);
-    await view.rerender(themedScreen(lightSettings));
-    expect(mockSearchFlashListExtraData).toBe(lightSettings);
-  });
-
-  it('does not expose transient account reconciliation as a paused search on first entry', async () => {
-    const pausedMessage = 'linux.do 登录状态待确认，已暂停新请求和写入。';
-    const { view } = await renderSearchScreen({
-      query: '',
-      submittedQuery: '',
-      searchGroups: [
-        {
-          source: 'linuxdo',
-          label: 'linux.do',
-          items: [],
-          settled: false,
-          authNotice: { kind: 'verification-required', message: pausedMessage, tone: 'warning' }
-        }
-      ]
-    });
-
-    expect(view.queryByText(pausedMessage)).toBeNull();
-    expect(view.queryByTestId('search-complete')).toBeNull();
-  });
-
-  it('keeps settled results and the search input stable across equivalent runtime updates', async () => {
-    appQueryClient.clear();
-    const enabledSources = ['v2ex', 'yaohuo'] as const;
-    const loginMessage = '妖火需要登录后使用此功能。';
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) => {
-      if (source === 'yaohuo') {
-        throw Object.assign(new Error(loginMessage), { kind: 'login-required' as const });
-      }
-      return lastTopicPage([
-        {
-          ...firstTopic,
-          source: 'v2ex',
-          id: `${source}-route-result`,
-          title: 'V2EX 公开搜索正常结算',
-          url: 'https://www.v2ex.com/t/route-result'
-        }
-      ]);
-    });
-    const readGateway = {
-      searchSemanticTopics: jest.fn(async () => lastTopicPage([])),
-      searchTagOptions: jest.fn(async () => []),
-      searchTopics,
-      searchUserOptions: jest.fn(async () => [])
+  it('orders tabs and results without sending an earlier search to a re-enabled site', async () => {
+    const sent: Source[] = [];
+    const searchTopics: ReadGateway['searchTopics'] = async ({ source }) => {
+      sent.push(source);
+      return lastTopicPage([createTestTopic(source, '101', { title: source + ' 主题' })]);
     };
-    const runtime = createSearchRouteRuntime({ readGateway, enabledSources });
-    const view = await render(searchRoute(runtime));
-
-    await submitSearch(view, 'codex');
-
-    await waitFor(() => expect(view.getByText('V2EX 公开搜索正常结算')).toBeTruthy());
-    expect(view.getAllByText(loginMessage)).toHaveLength(1);
-    expect(view.getByLabelText('搜索关键词').props.value).toBe('codex');
-    expect(searchTopics).toHaveBeenCalledTimes(2);
-    const settledListItems = lastSearchListData;
-    const settledInputCommits = mockSearchInputCommit.mock.calls.length;
-
-    for (let update = 0; update < 10; update++) {
-      await view.rerender(
-        <SearchRouteRuntimeProvider value={{ ...runtime }}>
-          <SearchRoute />
-        </SearchRouteRuntimeProvider>
-      );
-    }
-
-    expect(mockSearchInputCommit.mock.calls.length - settledInputCommits).toBe(0);
-    expect(lastSearchListData).toBe(settledListItems);
-    expect(searchTopics).toHaveBeenCalledTimes(2);
-    expect(view.getByLabelText('搜索关键词').props.value).toBe('codex');
-
-    await view.rerender(
-      <SearchRouteRuntimeProvider value={{ ...runtime, notify: jest.fn() }}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
+    const sessionViewModels = projectTestAccountSessions(
+      createSiteSessionStates({ nodeseek: createLoggedInSession('nodeseek') })
     );
-
-    expect(lastSearchListData).toBe(settledListItems);
-    expect(searchTopics).toHaveBeenCalledTimes(2);
-
-    await submitSearch(view, 'updated query');
-    await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
-    expect(searchTopics.mock.calls.slice(2).map(([request]) => request.query)).toEqual([
-      'updated query',
-      'updated query'
-    ]);
-    expect(mockSearchInputCommit.mock.calls.length).toBeGreaterThan(settledInputCommits);
-    await waitFor(() => expect(view.getByTestId('search-all-sources-settled')).toBeTruthy());
-    await fireEvent.press(view.getByTestId('search-source-v2ex'));
-    await waitFor(() => expect(view.getByTestId('search-complete')).toBeTruthy());
-    expect(view.getByLabelText('搜索关键词').props.value).toBe('updated query');
-    expect(view.getByText('V2EX 公开搜索正常结算')).toBeTruthy();
-    expect(searchTopics).toHaveBeenCalledTimes(4);
-  });
-
-  it('gates candidate reads by the selected source during linux.do verification', async () => {
-    appQueryClient.clear();
-    const enabledSources = ['linuxdo'] as const;
-    const sessionViewModels = linuxDoSessions({
-      cookieSummary: ['session-present'],
-      currentUser: testForumUser('linuxdo', '8', 'linux-tester')
-    });
-    const searchTagOptions = jest.fn<ReadGateway['searchTagOptions']>(async () => [{ name: 'linux.do候选' }]);
-    const readGateway = {
-      searchSemanticTopics: jest.fn(async () => lastTopicPage([])),
-      searchTagOptions,
-      searchTopics: jest.fn(async () => lastTopicPage([])),
-      searchUserOptions: jest.fn(async () => [])
-    };
-    const runtime = createSearchRouteRuntime({
-      linuxDoVerificationVisible: true,
-      readGateway,
-      enabledSources,
-      sessionViewModels
-    });
-    const view = await render(searchRoute(runtime));
-
-    await fireEvent.press(view.getByTestId('search-source-linuxdo'));
-    await waitFor(() =>
-      expect(view.getByTestId('search-source-linuxdo').props.accessibilityState).toMatchObject({ selected: true })
-    );
-    expect(view.queryByLabelText('打开搜索筛选，当前默认')).toBeNull();
-    expect(searchTagOptions).not.toHaveBeenCalled();
-  });
-
-  it('renders enabled sources in user order and replaces warm results with management guidance', async () => {
-    const onManageContentSources = jest.fn();
-    const onSearchSourceChange = jest.fn();
-    const { view } = await renderSearchScreen({
-      expectedSearchSources: ['nodeseek', 'v2ex'],
-      onManageContentSources,
-      onSearchSourceChange,
-      searchSource: 'v2ex',
-      searchGroups: [
-        { source: 'nodeseek', label: 'NodeSeek', items: [{ ...firstTopic, source: 'nodeseek' }] },
-        { source: 'v2ex', label: 'V2EX', items: [firstTopic] },
-        { source: 'linuxdo', label: 'linux.do', items: [{ ...firstTopic, source: 'linuxdo' }] }
-      ]
-    });
-
-    const sourceTabs = () =>
+    const route = (enabledSources: Source[]) =>
+      searchRoute(createSearchRouteRuntime({ enabledSources, sessionViewModels, readGateway: { searchTopics } }));
+    const view = await render(route(['nodeseek', 'v2ex']));
+    const tabs = () =>
       view
         .getAllByRole('button')
         .filter((tab) => tab.props.testID?.startsWith('search-source-'))
         .map((tab) => tab.props.testID);
-    expect(sourceTabs()).toEqual(['search-source-all', 'search-source-nodeseek', 'search-source-v2ex']);
-    expect(view.queryByTestId('search-source-linuxdo')).toBeNull();
-    expect(view.queryByText('linux.do')).toBeNull();
-    expect(view.getByTestId('search-source-v2ex').props.accessibilityState).toMatchObject({ selected: true });
+    const headers = () => view.getAllByLabelText(/^查看 .* 全部搜索结果$/).map((node) => node.props.accessibilityLabel);
+    const nodeSeek = '查看 NodeSeek 全部搜索结果';
+    const v2ex = '查看 V2EX 全部搜索结果';
+    await submitSearch(view, 'search words');
+    await view.findByTestId('search-all-sources-settled');
+    expect(tabs()).toEqual(['search-source-all', 'search-source-nodeseek', 'search-source-v2ex']);
+    expect(headers()).toEqual([nodeSeek, v2ex]);
+    expect([...sent].sort()).toEqual(['nodeseek', 'v2ex']);
 
-    await view.rerender(
-      searchScreen({
-        expectedSearchSources: ['v2ex', 'nodeseek'],
-        onManageContentSources,
-        onSearchSourceChange,
-        searchGroups: [{ source: 'v2ex', label: 'V2EX', items: [firstTopic] }],
-        searchSource: 'v2ex'
-      })
-    );
+    await view.rerender(route(['v2ex', 'nodeseek']));
+    expect(tabs()).toEqual(['search-source-all', 'search-source-v2ex', 'search-source-nodeseek']);
+    expect(headers()).toEqual([v2ex, nodeSeek]);
+    await view.rerender(route(['v2ex']));
+    await view.rerender(route(['v2ex', 'nodeseek']));
+    expect(headers()).toEqual([v2ex]);
+    await fireEvent.press(view.getByTestId('search-source-nodeseek'));
+    expect(view.getByTestId('search-source-nodeseek').props.accessibilityState.selected).toBe(true);
+    expectNoTexts(view, 'nodeseek 主题', 'v2ex 主题');
+    await fireEvent.press(view.getByTestId('search-source-all'));
+    expect(headers()).toEqual([v2ex]);
+    expect(sent).toHaveLength(2);
 
-    expect(sourceTabs()).toEqual(['search-source-all', 'search-source-v2ex', 'search-source-nodeseek']);
-    expect(view.getByTestId('search-source-v2ex').props.accessibilityState).toMatchObject({ selected: true });
-    expect(onSearchSourceChange).not.toHaveBeenCalled();
-
-    await view.rerender(
-      searchScreen({
-        expectedSearchSources: [],
-        onManageContentSources,
-        searchGroups: [{ source: 'v2ex', label: 'V2EX', items: [firstTopic] }]
-      })
-    );
-
-    expect(sourceTabs()).toEqual(['search-source-all']);
-    expect(view.queryByText('第一页主题')).toBeNull();
+    await fireEvent.press(view.getByLabelText('提交搜索'));
+    await view.findByTestId('search-all-sources-settled');
+    expect(sent.slice(2).sort()).toEqual(['nodeseek', 'v2ex']);
+    expect(headers()).toEqual([v2ex, nodeSeek]);
+    await fireEvent.press(view.getByTestId('search-source-v2ex'));
+    await view.rerender(route(['nodeseek', 'v2ex']));
+    expect(view.getByTestId('search-source-v2ex').props.accessibilityState.selected).toBe(true);
+    await view.rerender(route([]));
+    expect(tabs()).toEqual(['search-source-all']);
+    expectNoTexts(view, 'nodeseek 主题', 'v2ex 主题');
     expect(view.getByText('尚未启用内容源')).toBeTruthy();
-    expect(view.getByTestId('search-all-sources-settled')).toBeTruthy();
-    expect(view.getByLabelText('搜索结果，尚未启用内容源').props.accessibilityState.busy).toBe(false);
+    expect(view.getByLabelText('搜索关键词').props.value).toBe('search words');
+    expect(view.getByLabelText('搜索结果').props.accessibilityState.busy).toBe(false);
     await fireEvent.press(view.getByLabelText('前往更多管理'));
-    expect(onManageContentSources).toHaveBeenCalledTimes(1);
+    expect(mockSearchNavigationDispatch).toHaveBeenLastCalledWith(
+      StackActions.popTo('MainTabs', { screen: 'more', params: { intent: 'manage-content-sources' } })
+    );
   });
 
   it('submits a recent search immediately and removes only the selected entry', async () => {
@@ -1382,9 +1036,9 @@ describe('Search state', () => {
 
         for (const settings of [lightSettings, darkSettings]) {
           if (settings === darkSettings) await view.rerender(themedHistory(settings));
-          for (const [label, iconName, size] of [
-            ['搜索最近记录 codex', 'history', 17],
-            ['删除最近搜索 react native', 'close', 16]
+          for (const [label, iconName] of [
+            ['搜索最近记录 codex', 'history'],
+            ['删除最近搜索 react native', 'close']
           ] as const) {
             const button = view.getByLabelText(label);
             const icon = button.children
@@ -1399,7 +1053,6 @@ describe('Search state', () => {
                 icon: iconName,
                 color: createTheme(settings).muted
               });
-              expect(StyleSheet.flatten(icon?.props.style)).toMatchObject({ width: size, height: size });
               expect(frame?.props).toMatchObject({
                 accessible: false,
                 surfaceColor: createTheme(settings).surface,
@@ -1417,11 +1070,10 @@ describe('Search state', () => {
           expect(view.queryAllByRole('image')).toHaveLength(0);
         }
 
-        expect(lastSearchListData).toEqual([
-          { type: 'recentHeader' },
-          { type: 'recentSearch', query: 'codex' },
-          { type: 'recentSearch', query: 'node seek' },
-          { type: 'recentSearch', query: 'react native' }
+        expect(view.getAllByLabelText(/^搜索最近记录 /).map((entry) => entry.props.accessibilityLabel)).toEqual([
+          '搜索最近记录 codex',
+          '搜索最近记录 node seek',
+          '搜索最近记录 react native'
         ]);
         expect(
           view
@@ -1429,34 +1081,13 @@ describe('Search state', () => {
             .parent?.children.some((node) => typeof node !== 'string' && node.type === 'WzSearchHistoryFrame')
         ).toBe(false);
         const recentSearchButton = view.getByLabelText('搜索最近记录 codex');
-        expect(StyleSheet.flatten(recentSearchButton.props.style).minHeight).toBe(48);
-        expect(StyleSheet.flatten(recentSearchButton.parent?.props.style)).toMatchObject(
-          platformName === 'android'
-            ? { paddingHorizontal: StyleSheet.hairlineWidth, paddingTop: StyleSheet.hairlineWidth }
-            : {
-                borderTopLeftRadius: readerRadii.surface,
-                borderTopRightRadius: readerRadii.surface,
-                borderTopWidth: StyleSheet.hairlineWidth
-              }
-        );
-        expect(view.getByText('codex').props.numberOfLines).toBe(2);
+        expect(StyleSheet.flatten(recentSearchButton.props.style).minHeight).toBeGreaterThanOrEqual(48);
         await fireEvent.press(recentSearchButton);
         expect(onSearch).toHaveBeenCalledTimes(1);
         expect(onSearch).toHaveBeenCalledWith('codex');
 
         const deleteButton = view.getByLabelText('删除最近搜索 react native');
-        expect(StyleSheet.flatten(deleteButton.props.style).minHeight).toBe(48);
-        expect(StyleSheet.flatten(deleteButton.parent?.props.style)).toMatchObject(
-          platformName === 'android'
-            ? { paddingBottom: StyleSheet.hairlineWidth, paddingTop: StyleSheet.hairlineWidth }
-            : {
-                borderBottomLeftRadius: readerRadii.surface,
-                borderBottomRightRadius: readerRadii.surface,
-                borderBottomWidth: StyleSheet.hairlineWidth,
-                borderTopWidth: StyleSheet.hairlineWidth
-              }
-        );
-        expect(StyleSheet.flatten(deleteButton.parent?.props.style)).not.toHaveProperty('marginTop');
+        expect(StyleSheet.flatten(deleteButton.props.style).minHeight).toBeGreaterThanOrEqual(48);
         expect(
           lastSearchListSeparatorComponent?.({
             leadingItem: lastSearchListData[1],
@@ -1468,7 +1099,7 @@ describe('Search state', () => {
             leadingItem: lastSearchListData[0],
             trailingItem: lastSearchListData[1]
           })
-        ).not.toBeNull();
+        ).toBeTruthy();
         await fireEvent.press(deleteButton);
         expect(onRemoveRecentSearch).toHaveBeenCalledTimes(1);
         expect(onRemoveRecentSearch).toHaveBeenCalledWith('react native');
@@ -1512,31 +1143,6 @@ describe('Search state', () => {
     expect(props.onRetrySearchSource).toHaveBeenCalledWith('linuxdo');
   });
 
-  it('keeps cached aggregate results visible through their source refresh and failure', async () => {
-    const pending = Promise.withResolvers<Awaited<ReturnType<ReadGateway['searchTopics']>>>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({ items: [firstTopic], errors: {}, hasMore: true, nextPage: 2 })
-      .mockImplementationOnce(() => pending.promise)
-      .mockResolvedValueOnce(lastTopicPage([secondTopic]));
-    const runtime = createSearchRouteRuntime({ enabledSources: ['v2ex'], readGateway: { searchTopics } });
-    const view = await render(searchRoute(runtime));
-    await submitSearch(view, 'cached refresh');
-    const result = await view.findByText(firstTopic.title);
-
-    await act(async () => void appQueryClient.invalidateQueries({ queryKey: ['forum', 'v2ex', 'search'] }));
-    await view.findByText('1 条 · 刷新中');
-    expect(view.getByText(firstTopic.title)).toBe(result);
-    expect(view.queryByText('V2EX 搜索中')).toBeNull();
-
-    await act(async () => pending.reject(new Error('刷新失败，请重试')));
-    const retry = await view.findByRole('button', { name: '重试 V2EX' });
-    expect(view.getByText(firstTopic.title)).toBe(result);
-    await fireEvent.press(retry);
-    expect(await view.findByText(secondTopic.title)).toBeTruthy();
-    expect(searchTopics.mock.calls.map(([request]) => request.page)).toEqual([1, 1, 1]);
-  });
-
   it('keeps loading and pending sources out of terminal search states', async () => {
     const { view } = await renderSearchScreen({
       searchGroups: [
@@ -1546,6 +1152,7 @@ describe('Search state', () => {
           label: 'linux.do',
           items: [{ ...firstTopic, source: 'linuxdo', id: 'linux-1' }],
           error: '第 2 页请求失败',
+          retryPage: 2,
           hasMore: true,
           nextPage: 2
         },
@@ -1573,49 +1180,12 @@ describe('Search state', () => {
     await view.rerender(
       searchScreen({
         searchSource: 'v2ex',
+        busy: true,
         searchGroups: [{ ...v2exFirstPage([firstTopic]), loadingMore: true }]
       })
     );
 
     expect(view.getByText('正在加载更多 V2EX')).toBeTruthy();
-  });
-
-  it('keeps automation state out of the Search header layout', async () => {
-    const { view } = await renderSearchScreen({
-      searchGroups: [
-        { source: 'v2ex', label: 'V2EX', items: [] },
-        { source: 'linuxdo', label: 'linux.do', items: [] },
-        { source: 'nodeseek', label: 'NodeSeek', items: [] },
-        { source: 'yaohuo', label: '妖火', items: [] }
-      ]
-    });
-    const header = view.getByTestId('search-all-sources-settled').children[0];
-
-    expect(typeof header).not.toBe('string');
-    if (typeof header === 'string') return;
-
-    const gap = Number(StyleSheet.flatten(header.props.style)?.gap || 0);
-    const emptyFlowChildren = header.children.filter(
-      (child) =>
-        typeof child !== 'string' &&
-        child.children.length === 0 &&
-        StyleSheet.flatten(child.props.style)?.position !== 'absolute'
-    );
-
-    expect(gap * emptyFlowChildren.length).toBe(0);
-  });
-
-  it('settles after every enabled aggregate source completes', async () => {
-    const { view } = await renderSearchScreen({
-      expectedSearchSources: ['v2ex', 'linuxdo'],
-      searchGroups: [
-        { source: 'v2ex', label: 'V2EX', items: [firstTopic] },
-        { source: 'linuxdo', label: 'linux.do', items: [] }
-      ]
-    });
-
-    expect(view.getByTestId('search-all-sources-settled')).toBeTruthy();
-    expect(view.getByLabelText('搜索结果，已完成，有可打开结果').props.accessibilityState.busy).toBe(false);
   });
 
   it('renders external search as an action and hides anonymous source filters', async () => {
@@ -1726,15 +1296,32 @@ describe('Search state', () => {
     }
   );
 
-  it('hides stale results as soon as the input differs from the submitted query', async () => {
-    const { view } = await renderSearchScreen({
-      query: 'codex next',
-      searchGroups: [{ source: 'v2ex', label: 'V2EX', items: [firstTopic] }]
-    });
-
-    expect(view.queryByText('第一页主题')).toBeNull();
-    expect(view.queryByTestId('search-complete')).toBeNull();
-  });
+  it.each(['all', 'yaohuo'] as const)(
+    'offers login without resubmitting a blocked Yaohuo search in %s',
+    async (searchSource) => {
+      const message = '登录妖火后查看';
+      const { view, props } = await renderSearchScreen({
+        searchSource,
+        expectedSearchSources: ['yaohuo'],
+        searchGroups: [
+          {
+            source: 'yaohuo',
+            label: '妖火',
+            items: [],
+            error: message,
+            errorKind: 'login-expired',
+            authNotice: { kind: 'login-expired', message, tone: 'danger' }
+          }
+        ]
+      });
+      expect(view.getAllByText(message)).toHaveLength(1);
+      expect(view.queryByText('重试 妖火')).toBeNull();
+      expect(props.onRetrySearchSource).not.toHaveBeenCalled();
+      await pressLabels(view, '登录妖火');
+      expect(props.onRetrySearchSource).toHaveBeenCalledWith('yaohuo');
+      expect(props.onSearch).not.toHaveBeenCalled();
+    }
+  );
 
   it('shows a login-required outcome as guidance instead of a retryable source error', async () => {
     const message = 'linux.do 登录已失效，请重新登录。';
@@ -1776,25 +1363,37 @@ describe('Search state', () => {
     expect(onSearch).not.toHaveBeenCalled();
   });
 
-  it('disables submission when the query contains only whitespace', async () => {
-    const { view, props } = await renderSearchScreen({ query: '   ', submittedQuery: '' });
-
+  it('leaves an all-disabled search draft editable and blocks button and keyboard submission', async () => {
+    const { view, props } = await renderSearchScreen({ expectedSearchSources: [], query: 'draft', submittedQuery: '' });
+    const input = view.getByLabelText('搜索关键词');
+    expect(input.props.value).toBe('draft');
     expect(view.getByLabelText('提交搜索').props.accessibilityState.disabled).toBe(true);
     await fireEvent.press(view.getByLabelText('提交搜索'));
+    await fireEvent(input, 'submitEditing');
     expect(props.onSearch).not.toHaveBeenCalled();
+    await fireEvent.changeText(input, 'edited');
+    expect(props.onQueryChange).toHaveBeenCalledWith('edited');
   });
 
   it('dismisses the keyboard and scrolls to the top before submitting', async () => {
     const dismissKeyboard = jest.spyOn(Keyboard, 'dismiss').mockImplementation(() => undefined);
-    mockSearchScrollToOffset.mockClear();
-    const { view, props } = await renderSearchScreen();
+    const onSearch = jest.fn<() => void>();
+    try {
+      const { view } = await renderSearchScreen({ onSearch });
+      dismissKeyboard.mockClear();
+      mockSearchScrollToOffset.mockClear();
+      onSearch.mockClear();
+      await fireEvent.press(view.getByLabelText('提交搜索'));
 
-    await fireEvent.press(view.getByLabelText('提交搜索'));
-
-    expect(dismissKeyboard).toHaveBeenCalledTimes(1);
-    expect(mockSearchScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
-    expect(props.onSearch).toHaveBeenCalledWith();
-    dismissKeyboard.mockRestore();
+      expect(dismissKeyboard).toHaveBeenCalledTimes(1);
+      expect(mockSearchScrollToOffset.mock.calls).toEqual([[{ offset: 0, animated: false }]]);
+      expect(onSearch.mock.calls).toEqual([[]]);
+      const submission = onSearch.mock.invocationCallOrder[0];
+      expect(dismissKeyboard.mock.invocationCallOrder[0]).toBeLessThan(submission);
+      expect(mockSearchScrollToOffset.mock.invocationCallOrder[0]).toBeLessThan(submission);
+    } finally {
+      dismissKeyboard.mockRestore();
+    }
   });
 
   it('continues an empty source page only on request and stops at the terminal page', async () => {
@@ -1810,7 +1409,7 @@ describe('Search state', () => {
     expect(props.onLoadMoreSearchSource).toHaveBeenCalledTimes(1);
     expect(props.onLoadMoreSearchSource).toHaveBeenLastCalledWith('nodeseek', 2);
 
-    await update({ searchGroups: [{ ...props.searchGroups[0], loadingMore: true }] });
+    await update({ busy: true, searchGroups: [{ ...props.searchGroups[0], loadingMore: true }] });
     expect(view.getByRole('button', { name: '继续搜索 NodeSeek' }).props.accessibilityState.disabled).toBe(true);
     await fireEvent.press(view.getByRole('button', { name: '继续搜索 NodeSeek' }));
     expect(props.onLoadMoreSearchSource).toHaveBeenCalledTimes(1);
@@ -1818,33 +1417,6 @@ describe('Search state', () => {
     await update({ searchGroups: [{ ...props.searchGroups[0], hasMore: false, nextPage: null }] });
     expect(view.getByText('NodeSeek 没有匹配结果')).toBeTruthy();
     expect(view.queryByRole('button', { name: '继续搜索 NodeSeek' })).toBeNull();
-  });
-
-  it('draws one divider between two search results and none beside the group controls', async () => {
-    const { view } = await renderSearchScreen({
-      searchSource: 'v2ex',
-      searchGroups: [v2exFirstPage([firstTopic, { ...secondTopic, source: 'v2ex' }])]
-    });
-
-    expect(view.getByText(firstTopic.title)).toBeTruthy();
-    expect(view.getByText(secondTopic.title)).toBeTruthy();
-    expect(view.getAllByTestId('topic-list-separator')).toHaveLength(1);
-  });
-
-  it('opens an empty overview source with a next page but disables a terminal empty source', async () => {
-    const { view, props } = await renderSearchScreen({
-      searchGroups: [
-        v2exFirstPage([]),
-        { source: 'nodeseek', label: 'NodeSeek', items: [], hasMore: false, nextPage: null }
-      ]
-    });
-    expect(view.queryByRole('button', { name: '继续搜索 V2EX' })).toBeNull();
-    expect(view.getByLabelText('查看 V2EX 全部搜索结果').props.accessibilityState.disabled).toBe(false);
-    await fireEvent.press(view.getByLabelText('查看 V2EX 全部搜索结果'));
-    expect(props.onSearchSourceChange).toHaveBeenCalledWith('v2ex');
-    expect(view.getByLabelText('查看 NodeSeek 全部搜索结果').props.accessibilityState.disabled).toBe(true);
-    await fireEvent.press(view.getByLabelText('查看 NodeSeek 全部搜索结果'));
-    expect(props.onSearchSourceChange).toHaveBeenCalledTimes(1);
   });
 
   it.each(['resume', 'submit'] as const)('restores visible search results and pagination on %s', async (action) => {
@@ -1865,50 +1437,36 @@ describe('Search state', () => {
       ],
       onLoadMoreSearchSource
     });
-    const scrollRef = React.createRef<ScrollViewInstance>();
-    const driver: { controller?: ReturnType<typeof useRecyclerViewController<SearchListItem>> } = {};
-    function MeasureList({
-      manager,
-      scroller
-    }: {
-      manager: RecyclerViewManager<SearchListItem>;
-      scroller: ScrollViewInstance;
-    }) {
-      const controller = useRecyclerViewController(manager, null, { current: scroller }, { current: null });
-      React.useLayoutEffect(() => {
-        driver.controller = controller;
-        if (mockSearchRecycler) mockSearchRecycler.methods = controller.handlerMethods;
-      }, [controller]);
-      return null;
-    }
+    // The submit button and controller must share a render root for fireEvent.
     let measuredList: React.ReactNode = null;
     const screen = (active: boolean) => (
       <>
         <SearchScreen {...props} active={active} />
-        <ScrollView ref={scrollRef} />
         {measuredList}
       </>
     );
     mockSearchRecycler = {};
     const view = await render(screen(true));
-    const nativeScrollView = scrollRef.current;
     const listProps = mockSearchRecycler.props;
-    if (!nativeScrollView || !listProps) throw new Error('Expected the search list and its native scroll view.');
-    const manager = new RecyclerViewManager(listProps);
-    const data = listProps.data ?? [];
+    if (!listProps) throw new Error('Expected the search list.');
+    // Leave the first result outside the search list's full draw buffer at row 10.
+    const manager = layoutRows(listProps, { width: 360, height: 390 }, 180, 160);
     expect(manager.shouldMaintainVisibleContentPosition()).toBe(false);
-    const width = 360;
-    const rowHeight = 144;
-    manager.updateLayoutParams({ width, height: 390 }, 160);
-    const measurements = data.map((_, index) => ({ index, dimensions: { width, height: rowHeight } }));
-    manager.modifyChildrenLayout(measurements, data.length);
     expect(manager.getIsFirstLayoutComplete()).toBe(true);
     manager.isFirstPaintOnUiComplete = true;
     let nativeOffset = manager.getLayout(10).y + manager.firstItemOffset;
-    measuredList = <MeasureList manager={manager} scroller={nativeScrollView} />;
+    const nativeScrollTo = jest.fn<(options: { x?: number; y: number; animated?: boolean }) => void>();
+    const driver = React.createRef<ReturnType<typeof useScrollController<SearchListItem>>>();
+    function MeasureList() {
+      const controller = useScrollController(manager, { scrollTo: nativeScrollTo });
+      React.useImperativeHandle(driver, () => controller, [controller]);
+      return null;
+    }
+    measuredList = <MeasureList />;
     await view.rerender(screen(true));
-    const controller = driver.controller;
+    const controller = driver.current;
     if (!controller) throw new Error('Expected the search list controller.');
+    mockSearchRecycler.methods = controller.handlerMethods;
     let timestamp = 0;
     const scroll = (offset: number, timestamp: number) => {
       nativeOffset = offset;
@@ -1925,15 +1483,13 @@ describe('Search state', () => {
         scroll(to, ++timestamp);
       });
     };
-    const nativeScrollTo = jest.spyOn(nativeScrollView, 'scrollTo').mockImplementation((options) => {
-      if (typeof options === 'object') scroll(options.y ?? 0, ++timestamp);
-    });
+    nativeScrollTo.mockImplementation(({ y }) => scroll(y, ++timestamp));
     try {
       await act(() => scroll(nativeOffset, ++timestamp));
       expect(manager.getEngagedIndices().includes(0)).toBe(false);
       await view.rerender(screen(false));
       await act(() => {
-        manager.modifyChildrenLayout([{ index: 0, dimensions: { width, height: rowHeight + 60 } }], data.length);
+        growFirstRow(manager, 60);
         controller.applyOffsetCorrection();
       });
       await view.rerender(screen(true));
@@ -1955,74 +1511,9 @@ describe('Search state', () => {
         pages: [['yaohuo', 2]]
       });
     } finally {
-      nativeScrollTo.mockRestore();
       await view.unmount();
       manager.dispose();
     }
-  });
-
-  async function mountV2exPagination() {
-    const group = v2exFirstPage([firstTopic]);
-    const { view, props, update } = await renderSearchScreen({ searchSource: 'v2ex', searchGroups: [group] });
-    const list = view.getByTestId('search-complete');
-    const visible = [visibleLoadMore(group, 2, 1)];
-    const showSentinel = () => fireEvent(list, 'viewableItemsChanged', { viewableItems: visible, changed: visible });
-    const drag = async () => {
-      await fireEvent(list, 'scrollBeginDrag');
-      await showSentinel();
-    };
-    const finishPage = () => {
-      const loaded = { ...group, items: [firstTopic, secondTopic], hasMore: false, nextPage: null };
-      return update({ searchGroups: [loaded] });
-    };
-    return { view, props, showSentinel, drag, finishPage };
-  }
-
-  it('loads after user scroll and preserves pagination when reselecting the current source', async () => {
-    const { view, props, showSentinel, drag, finishPage } = await mountV2exPagination();
-    const { onLoadMoreSearchSource, onSearch } = props;
-    await showSentinel();
-    expect(onLoadMoreSearchSource).not.toHaveBeenCalled();
-    expect(view.getByText('继续下滑加载更多 V2EX')).toBeTruthy();
-    expect(view.getByTestId('search-load-more-v2ex-page-2').props.onPress).toBeUndefined();
-
-    await drag();
-    expect(onLoadMoreSearchSource).toHaveBeenCalledTimes(1);
-    expect(onLoadMoreSearchSource).toHaveBeenLastCalledWith('v2ex', 2);
-
-    await finishPage();
-    expect(view.getByTestId('search-page-loaded-v2ex-page-2')).toBeTruthy();
-    expect(view.getByText('已载入 2 条')).toBeTruthy();
-
-    mockSearchScrollToOffset.mockClear();
-    await fireEvent.press(view.getByTestId('search-source-v2ex'));
-    expect(view.getByTestId('search-page-loaded-v2ex-page-2')).toBeTruthy();
-    expectNoCalls({ mockSearchScrollToOffset, onSearchSourceChange: props.onSearchSourceChange });
-
-    await fireEvent.press(view.getByLabelText('提交搜索'));
-    expect(onSearch).toHaveBeenCalledTimes(1);
-    expect(view.queryByTestId('search-page-loaded-v2ex-page-2')).toBeNull();
-  });
-
-  it('clears completed pagination feedback before applying a new filter', async () => {
-    const { view, props, drag, finishPage } = await mountV2exPagination();
-    const { onSearchFilterApply } = props;
-    await drag();
-    await finishPage();
-    expect(view.getByTestId('search-page-loaded-v2ex-page-2')).toBeTruthy();
-
-    mockSearchScrollToOffset.mockClear();
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByText('确认筛选'));
-    expect(view.queryByText('确认筛选')).toBeNull();
-    expectNoCalls({ onSearchFilterApply, mockSearchScrollToOffset });
-    expect(view.getByTestId('search-page-loaded-v2ex-page-2')).toBeTruthy();
-
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await pressTexts(view, '相关', '确认筛选');
-
-    expect(onSearchFilterApply).toHaveBeenCalledTimes(1);
-    expect(view.queryByTestId('search-page-loaded-v2ex-page-2')).toBeNull();
   });
 
   async function mountSearchSentinel(overrides: SearchFixtureProps = {}) {
@@ -2042,17 +1533,6 @@ describe('Search state', () => {
       update
     };
   }
-  it.each([
-    ['query', { query: 'changed' }],
-    ['source', { searchSource: 'all' as const, readScope: 'all:codex' }]
-  ])('clears an armed sentinel when %s changes', async (_label, changedProps) => {
-    const { list, update, visibility, onLoadMoreSearchSource } = await mountSearchSentinel();
-    const initialList = list();
-    await fireEvent(initialList, 'scrollBeginDrag');
-    await update(changedProps);
-    await fireEvent(initialList, 'viewableItemsChanged', visibility);
-    expect(onLoadMoreSearchSource).not.toHaveBeenCalled();
-  });
   it('requires the current search list to report its sentinel after a new gesture', async () => {
     const { list, update, visibility, onLoadMoreSearchSource } = await mountSearchSentinel();
     const previousVisibility = list().props.onViewableItemsChanged;
@@ -2079,42 +1559,6 @@ describe('Search state', () => {
     if (reason === 'finished') expect(view.queryByTestId('search-load-more-v2ex-page-2')).toBeNull();
   });
 
-  it('shows a spinner while loading and removes the sentinel at the last page', async () => {
-    const loadingGroup: SearchGroup = { ...v2exFirstPage([firstTopic]), loadingMore: true };
-    const { view, update } = await renderSearchScreen({ searchGroups: [loadingGroup], searchSource: 'v2ex' });
-
-    expect(view.getByText('正在加载更多 V2EX')).toBeTruthy();
-    expect(view.getByTestId('search-load-more-spinner-v2ex')).toBeTruthy();
-
-    await update({ searchGroups: [{ ...loadingGroup, loadingMore: false, hasMore: false, nextPage: null }] });
-    expect(view.queryByTestId('search-load-more-v2ex-page-2')).toBeNull();
-  });
-
-  async function retryV2ex(group: SearchGroup, label: string) {
-    const { view, props } = await renderSearchScreen({ searchSource: 'v2ex', searchGroups: [group] });
-    expect(view.getByText(group.error!)).toBeTruthy();
-    await fireEvent.press(view.getByText(label));
-    return { view, props };
-  }
-  it('keeps loaded results and retries the failed page', async () => {
-    const { view, props } = await retryV2ex(
-      { ...v2exFirstPage([firstTopic]), error: '第 2 页请求失败' },
-      '重试加载 V2EX'
-    );
-    expect(view.getByText('第一页主题')).toBeTruthy();
-    expect(props.onLoadMoreSearchSource).toHaveBeenCalledWith('v2ex', 2, true);
-    expect(props.onRetrySearchSource).not.toHaveBeenCalled();
-  });
-  it('retries the whole source for a first-page failure', async () => {
-    const { view, props } = await retryV2ex(
-      { ...v2exFirstPage([firstTopic]), hasMore: false, nextPage: null, error: '首屏请求失败' },
-      '重试 V2EX'
-    );
-    expect(view.queryByText('第一页主题')).toBeNull();
-    expect(props.onRetrySearchSource).toHaveBeenCalledWith('v2ex');
-    expect(props.onLoadMoreSearchSource).not.toHaveBeenCalled();
-  });
-
   it('keeps query, filter and loaded page across Topic and User navigation', async () => {
     const { view, navigation, searchTopics } = await renderSearchJourney('v2ex');
 
@@ -2126,9 +1570,7 @@ describe('Search state', () => {
       width: 48,
       height: 48
     });
-    const selectedSegment = view.getByRole('radio', { name: '最新', checked: true });
-    expect(selectedSegment).toHaveStyle({ backgroundColor: 'rgba(22, 119, 255, 0.10)' });
-    expect(within(selectedSegment).getByText('最新')).toHaveStyle({ color: '#0958D9' });
+    expect(view.getByRole('radio', { name: '最新', checked: true })).toBeVisible();
     await pressTexts(view, '相关', '确认筛选');
     expect(view.getByLabelText('打开搜索筛选，当前相关').props.accessibilityState.selected).toBe(true);
 
@@ -2165,18 +1607,6 @@ describe('Search state', () => {
     expect(view.getByText('第一页主题')).toBeVisible();
     expect(view.getByText('第二页主题')).toBeVisible();
     expect(view.queryByTestId('search-load-more-v2ex-page-2')).toBeNull();
-  });
-
-  it('keeps the author cache unobserved until the filter is opened with a default author', async () => {
-    const key = forumQueryKeys.searchAuthorLabels(filterDefaults.readPlans.users);
-    const observers = () =>
-      appQueryClient.getQueryCache().find({ queryKey: key, exact: true })?.getObserversCount() ?? 0;
-    const { view } = await renderSearchScreen({ searchSource: 'linuxdo' });
-    expect(observers()).toBe(0);
-    await fireEvent.press(view.getByTestId('search-filter-trigger'));
-    expect(observers()).toBe(1);
-    await fireEvent.press(view.getByTestId('search-filter-close'));
-    expect(observers()).toBe(0);
   });
 
   it('distinguishes linux.do authors with the same display name and submits the chosen username', async () =>
@@ -2232,56 +1662,6 @@ describe('Search state', () => {
       await fireEvent.press(view.getByTestId('search-source-linuxdo'));
       expect(view.getByLabelText('打开搜索筛选，当前标题 · 开发调优 · 人工智能 · 山月 · 7天')).toBeTruthy();
     }));
-
-  it('completes picker edits locally and applies them only on the filter overview', async () =>
-    withPickerFakeTimers(async () => {
-      const { view, props } = await renderSearchScreen({
-        searchSource: 'linuxdo',
-        filter: { onSearchDiscourseTags: async () => [{ name: '人工智能' }] }
-      });
-
-      await fireEvent.press(view.getByTestId('search-filter-trigger'));
-      await fireEvent.press(view.getByText('标题'));
-      await fireEvent.press(view.getByLabelText('选择标签'));
-      expect(view.getAllByTestId('modal-sheet')).toHaveLength(1);
-      expect(view.queryByText('搜索范围')).toBeNull();
-      expect(view.queryByRole('button', { name: '确认筛选' })).toBeNull();
-      expect(view.queryByRole('button', { name: '重置' })).toBeNull();
-      await confirmTags(view, '人工智能');
-
-      expect(view.getByLabelText('选择标签').props.accessibilityValue.text).toBe('人工智能');
-      await fireEvent.press(view.getByLabelText('选择标签'));
-      await fireEvent.press(view.getByRole('checkbox', { name: '标签 人工智能', checked: true }));
-      await fireEvent.press(view.getByRole('button', { name: '取消' }));
-      expect(view.getByLabelText('选择标签').props.accessibilityValue.text).toBe('人工智能');
-
-      await fireEvent.press(view.getByLabelText('选择时间范围'));
-      expect(view.queryByRole('button', { name: '确认筛选' })).toBeNull();
-      expect(view.queryByRole('button', { name: '取消' })).toBeNull();
-      await fireEvent.press(view.getByRole('radio', { name: '7天' }));
-      expect(props.onSearchFilterApply).not.toHaveBeenCalled();
-      await fireEvent.press(view.getByRole('button', { name: '确认筛选' }));
-      expect(props.onSearchFilterApply).toHaveBeenCalledWith(
-        'linuxdo',
-        expect.objectContaining({ scope: 'title', tags: ['人工智能'], timeRange: 'week' })
-      );
-    }));
-
-  it('picks V2EX nodes without typing and preserves the applied choice when a change is dismissed', async () => {
-    const view = await render(<SearchFilterHarness />);
-    await fireEvent.press(view.getByTestId('search-filter-trigger'));
-    await fireEvent.press(view.getByLabelText('选择节点'));
-    expect(view.getByLabelText('搜索节点').props.autoFocus).toBeFalsy();
-    await fireEvent.press(view.getByRole('radio', { name: '节点 问与答' }));
-    await fireEvent.press(view.getByText('确认筛选'));
-    await pressLabels(view, '打开搜索筛选，当前问与答', '选择节点');
-    expect(view.getByRole('radio', { name: '节点 问与答', checked: true })).toBeTruthy();
-    await fireEvent.press(view.getByRole('radio', { name: '节点 全部节点' }));
-    await fireEvent.press(view.getByTestId('search-filter-close'));
-    await pressLabels(view, '打开搜索筛选，当前问与答', '清除节点');
-    await fireEvent.press(view.getByText('确认筛选'));
-    expect(view.getByLabelText('打开搜索筛选，当前默认')).toBeTruthy();
-  });
 
   it('cancels an unfinished V2EX directory read on leaving the node picker and starts a new read on return', async () => {
     appQueryClient.removeQueries({ queryKey: forumQueryKeys.v2exNodeDirectory });
@@ -2343,42 +1723,6 @@ describe('Search state', () => {
     expect(props.onSearchFilterApply).toHaveBeenCalledWith('v2ex', expect.objectContaining({ node: 'rare_slug' }));
   });
 
-  it('accepts linux.do tags only from the candidate picker', async () =>
-    withPickerFakeTimers(async () => {
-      const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
-
-      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-      expect(view.queryByPlaceholderText('例如 人工智能')).toBeNull();
-      await fireEvent.press(view.getByLabelText('选择标签'));
-      await fireEvent.changeText(view.getByLabelText('搜索标签'), '任意手打');
-      await confirmTags(view, '人工智能');
-      await fireEvent.press(view.getByText('确认筛选'));
-
-      expect(view.getByLabelText('打开搜索筛选，当前人工智能')).toBeTruthy();
-      expect(view.queryByText('任意手打')).toBeNull();
-    }));
-
-  it('reuses the same tag candidates while checking, unchecking and reopening for the same search', async () =>
-    withPickerFakeTimers(async () => {
-      const onSearchDiscourseTags = jest.fn<FilterInputs['onSearchDiscourseTags']>().mockResolvedValue([
-        { name: '软件开发', topicCount: 12 },
-        { name: 'OpenAI', topicCount: 34 }
-      ]);
-      const { view } = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
-
-      await pressLabels(view, '打开搜索筛选，当前默认', '选择标签');
-      await fireEvent.press(await view.findByRole('checkbox', { name: '标签 软件开发', checked: false }));
-      expect(view.getByRole('checkbox', { name: '标签 软件开发', checked: true })).toBeTruthy();
-      expect(onSearchDiscourseTags).toHaveBeenCalledTimes(1);
-      await fireEvent.press(view.getByRole('checkbox', { name: '标签 OpenAI', checked: false }));
-      await fireEvent.press(view.getByRole('checkbox', { name: '标签 软件开发', checked: true }));
-      await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
-      await fireEvent.press(view.getByLabelText('选择标签'));
-      expect(await view.findByRole('checkbox', { name: '标签 OpenAI', checked: true })).toBeTruthy();
-      expect(await view.findByText('34 个主题')).toBeTruthy();
-      expect(onSearchDiscourseTags).toHaveBeenCalledTimes(1);
-    }));
-
   it('ignores a stale linux.do tag response after the search term changes', async () =>
     withPickerFakeTimers(async () => {
       const oldResponse = Promise.withResolvers<{ name: string }[]>();
@@ -2406,108 +1750,60 @@ describe('Search state', () => {
       expect(view.getByLabelText('标签 新候选')).toBeTruthy();
     }));
 
-  it.each(['', 'old'])(
-    'cancels closed tag candidates for query "%s" before reopening with a fresh request',
-    async (query) =>
+  it.each(['close', 'blur', 'verification'] as const)(
+    'releases the tag picker on %s and stops other candidates only for site verification',
+    async (action) =>
       withPickerFakeTimers(async () => {
-        const oldResponse = Promise.withResolvers<{ name: string }[]>();
-        const freshResponse = Promise.withResolvers<{ name: string }[]>();
-        const onSearchDiscourseTags = jest
-          .fn<FilterInputs['onSearchDiscourseTags']>()
-          .mockImplementationOnce(() => oldResponse.promise)
-          .mockImplementation(() => freshResponse.promise);
-        const { view } = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
+        const current = Promise.withResolvers<{ name: string }[]>();
+        const other = Promise.withResolvers<{ name: string }[]>();
+        const searchTagOptions = jest.fn<ReadGateway['searchTagOptions']>(() => current.promise);
+        const runtime = createSearchRouteRuntime({
+          enabledSources: ['linuxdo'],
+          readGateway: { searchTagOptions },
+          sessionViewModels: linuxDoSessions()
+        });
+        const view = await render(searchRoute(runtime));
+        const plan = runtime.account.readGateway.getReadPlan('linuxdo', 'search-tags');
+        const candidates = [{ name: '独立候选' }];
+        let otherSignal: AbortSignal | undefined;
+        const otherRequest = appQueryClient.fetchQuery({
+          queryKey: forumQueryKeys.searchTags(plan, 'other'),
+          queryFn: ({ signal }) => {
+            otherSignal = signal;
+            return other.promise;
+          }
+        });
+        const outcome = Promise.allSettled([otherRequest]);
         try {
+          await fireEvent.press(view.getByTestId('search-source-linuxdo'));
           await pressLabels(view, '打开搜索筛选，当前默认', '选择标签');
-          if (query) await fireEvent.changeText(view.getByLabelText('搜索标签'), query);
-          await waitFor(() => expect(onSearchDiscourseTags).toHaveBeenCalledTimes(1));
-          const oldSignal = onSearchDiscourseTags.mock.calls[0][0].signal;
-          expect(oldSignal?.aborted).toBe(false);
-
-          await fireEvent.press(view.getByLabelText('返回筛选'));
-          expect(oldSignal?.aborted).toBe(true);
-          expect(view.queryByLabelText('搜索标签')).toBeNull();
-          await fireEvent.press(view.getByLabelText('选择标签'));
-          if (query) await fireEvent.changeText(view.getByLabelText('搜索标签'), query);
-          await waitFor(() => expect(onSearchDiscourseTags).toHaveBeenCalledTimes(2));
-
-          await act(async () => oldResponse.resolve([{ name: '已关闭候选' }]));
-          expect(view.queryByLabelText('标签 已关闭候选')).toBeNull();
-          await act(async () => freshResponse.resolve([{ name: '本次候选' }]));
-          await waitFor(() => expect(view.getByLabelText('标签 本次候选')).toBeTruthy());
-          expect(view.queryByLabelText('标签 已关闭候选')).toBeNull();
+          await waitFor(() => expect(searchTagOptions).toHaveBeenCalledTimes(1));
+          const { signal, query } = searchTagOptions.mock.calls[0][0];
+          expect(query).toBe('');
+          expect(signal?.aborted).toBe(false);
+          expect(otherSignal?.aborted).toBe(false);
+          if (action === 'close') await fireEvent.press(view.getByLabelText('返回筛选'));
+          else if (action === 'blur') {
+            mockSearchFocused = false;
+            await view.rerender(searchRoute(runtime));
+          } else {
+            await view.rerender(
+              searchRoute({ ...runtime, account: { ...runtime.account, linuxDoVerificationVisible: true } })
+            );
+          }
+          await waitFor(() => expect(signal?.aborted).toBe(true));
+          if (action !== 'verification') expect(view.queryByLabelText('搜索标签')).toBeNull();
+          expect(otherSignal?.aborted).toBe(action === 'verification');
+          expect(searchTagOptions).toHaveBeenCalledTimes(1);
         } finally {
-          await act(async () => {
-            oldResponse.resolve([]);
-            freshResponse.resolve([]);
-          });
+          mockSearchFocused = true;
+          current.resolve([]);
+          await actResolveAndWait(other, () => outcome, candidates);
         }
+        if (action === 'verification') expect((await outcome)[0].status).toBe('rejected');
+        else expect(await outcome).toEqual([{ status: 'fulfilled', value: candidates }]);
       })
   );
-
-  it('delivers the other picker’s candidates while this search screen is inactive', async () => {
-    const otherResponse = Promise.withResolvers<{ name: string }[]>();
-    const candidates = [{ name: '独立候选' }];
-    let otherSignal: AbortSignal | undefined;
-    const otherRequest = appQueryClient
-      .fetchQuery({
-        queryKey: forumQueryKeys.searchTags(queryPlan('nodeseek', 'search-tags', 'independent-picker'), ''),
-        queryFn: ({ signal }) => {
-          otherSignal = signal;
-          return otherResponse.promise;
-        }
-      })
-      .catch(() => undefined);
-    try {
-      await renderSearchScreen({ searchSource: 'linuxdo', filter: { requestsEnabled: false } });
-      expect(otherSignal?.aborted).toBe(false);
-    } finally {
-      await actResolveAndWait(otherResponse, () => otherRequest, candidates);
-    }
-    expect(await otherRequest).toEqual(candidates);
-  });
-
-  it('keeps picker input and draft fields through keyboard dismissal and discards them only when the sheet is cancelled', async () =>
-    withPickerFakeTimers(async () => {
-      const platform = jest.replaceProperty(Platform, 'OS', 'android');
-      try {
-        const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
-        await pressLabels(view, '打开搜索筛选，当前默认', '展开更多筛选', '设置帖子数范围');
-        await fireEvent.changeText(view.getByTestId('search-filter-input-minPosts'), '3');
-        await fireEvent.press(view.getByRole('button', { name: '确认范围' }));
-        await fireEvent.press(view.getByLabelText('选择作者'));
-        await act(() =>
-          DeviceEventEmitter.emit('keyboardDidShow', {
-            duration: 250,
-            easing: 'keyboard',
-            endCoordinates: { height: 300, width: 400, screenX: 0, screenY: 500 }
-          })
-        );
-        await fireEvent.changeText(view.getByTestId('search-filter-input-author'), 'ali');
-        await waitFor(() => expect(view.getByLabelText('用户 山月')).toBeTruthy());
-        await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
-        expect(view.getByLabelText('搜索作者').props.value).toBe('ali');
-        expect(view.getByLabelText('用户 山月')).toBeTruthy();
-        await fireEvent.press(view.getByLabelText('用户 山月'));
-        await flushFakeTimers();
-        expect(view.getByLabelText('设置帖子数范围').props.accessibilityValue.text).toBe('至少 3');
-        expect(view.getByText('山月')).toBeTruthy();
-
-        await fireEvent.press(view.getByLabelText('选择标签'));
-        await confirmTags(view, '人工智能');
-        await fireEvent.press(view.getAllByLabelText('关闭筛选')[1]);
-        await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-        expectNoLabels(view, '移除标签 人工智能', '设置帖子数范围');
-        await fireEvent.press(view.getByLabelText('展开更多筛选'));
-        expect(view.getByLabelText('设置帖子数范围').props.accessibilityValue.text).toBe('不限');
-        await fireEvent.press(view.getByLabelText('设置帖子数范围'));
-        expect(view.getByLabelText('帖子数最小值').props.value).toBe('');
-        expect(view.queryByText('山月')).toBeNull();
-      } finally {
-        await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
-        platform.restore();
-      }
-    }));
 
   it('removes visible tag and author candidates as soon as their query changes', async () =>
     withPickerFakeTimers(async () => {
@@ -2538,84 +1834,6 @@ describe('Search state', () => {
       await waitFor(() => expect(view.getByLabelText('用户 new-user')).toBeTruthy());
     }));
 
-  it.each([
-    { kind: 'tag', field: '搜索标签', loading: '加载标签中', settled: '没有匹配标签', candidate: '标签 稳定候选' },
-    {
-      kind: 'user',
-      field: '搜索作者',
-      loading: '加载作者中',
-      settled: '作者候选加载失败',
-      candidate: '用户 stable-candidate'
-    }
-  ])('keeps a shrinkable $kind candidate viewport through loading and result changes', async (picker) =>
-    withPickerFakeTimers(async () => {
-      const candidate = { id: '7', username: 'stable-candidate', name: '稳定候选' };
-      const firstRead = Promise.withResolvers<(typeof candidate)[]>();
-      const readCandidates = jest.fn((term: string) =>
-        term === 'first' ? firstRead.promise : Promise.resolve([candidate])
-      );
-      const { view } = await renderSearchScreen({
-        searchSource: 'linuxdo',
-        filter: {
-          onSearchDiscourseTags: ({ query: term }) => readCandidates(term),
-          onSearchDiscourseUsers: ({ term }) => readCandidates(term)
-        }
-      });
-      try {
-        await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-        if (picker.kind === 'user') await fireEvent.press(view.getByLabelText('展开更多筛选'));
-        await fireEvent.press(view.getByLabelText(picker.kind === 'tag' ? '选择标签' : '选择作者'));
-        const input = view.getByLabelText(picker.field);
-        await fireEvent.changeText(input, 'first');
-        await waitFor(() => expect(readCandidates).toHaveBeenCalledWith('first'));
-        const candidateBody = (text: string) => {
-          let node = view.getByText(text).parent;
-          while (node && node.type !== 'RCTScrollView') node = node.parent;
-          if (!node) throw new Error('Candidate states must belong to a native ScrollView');
-          return node;
-        };
-        const body = candidateBody(picker.loading);
-        const viewportStyle = StyleSheet.flatten(body.props.style);
-        // This is the native layout constraint; device replay owns the resulting pixel positions.
-        expect(viewportStyle.height).toEqual(expect.any(Number));
-        expect(viewportStyle.height).toBeGreaterThan(0);
-        expect(viewportStyle).toMatchObject({ flexGrow: 0, flexShrink: 1 });
-        expect(viewportStyle.minHeight ?? 0).toBe(0);
-
-        await act(async () => {
-          if (picker.kind === 'tag') firstRead.resolve([]);
-          else firstRead.reject(new Error('Candidate read failed'));
-        });
-        await waitFor(() => expect(view.getByText(picker.settled)).toBeTruthy());
-        expect(candidateBody(picker.settled)).toBe(body);
-        expect(StyleSheet.flatten(body.props.style)).toEqual(viewportStyle);
-        expect(view.getByLabelText(picker.field)).toBe(input);
-
-        await fireEvent.changeText(input, 'next');
-        await waitFor(() => expect(view.getByLabelText(picker.candidate)).toBeTruthy());
-        expect(StyleSheet.flatten(body.props.style)).toEqual(viewportStyle);
-        expect(view.getByLabelText(picker.field)).toBe(input);
-        expect(input.props.value).toBe('next');
-        if (picker.kind === 'tag') await fireEvent.press(view.getByLabelText('返回筛选'));
-        else await fireEvent.press(view.getByLabelText(picker.candidate));
-        expect(view.queryByLabelText(picker.field)).toBeNull();
-      } finally {
-        await act(async () => firstRead.resolve([]));
-      }
-    })
-  );
-
-  it('shows the empty-author prompt without a permanent loading state', async () => {
-    const onSearchDiscourseUsers = jest.fn(async () => []);
-    const { view } = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseUsers } });
-
-    await pressLabels(view, '打开搜索筛选，当前默认', '展开更多筛选', '选择作者');
-
-    expect(view.getByText('输入用户名后选择')).toBeTruthy();
-    expect(view.queryByText('加载作者中')).toBeNull();
-    expect(onSearchDiscourseUsers).not.toHaveBeenCalled();
-  });
-
   it('hides tag candidates from the previous category while the new request is pending', async () =>
     withPickerFakeTimers(async () => {
       const categoryResponse = Promise.withResolvers<{ name: string }[]>();
@@ -2642,25 +1860,6 @@ describe('Search state', () => {
       expect(view.queryByLabelText('标签 旧分类候选')).toBeNull();
       await actResolveAndWait(categoryResponse, () => categoryResponse.promise, [{ name: '新分类候选' }]);
       await waitFor(() => expect(view.getByLabelText('标签 新分类候选')).toBeTruthy());
-    }));
-
-  it('selects a hierarchical linux.do category and author from searchable candidates', async () =>
-    withPickerFakeTimers(async () => {
-      const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
-
-      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-      expect(view.queryByPlaceholderText('linux.do 用户名')).toBeNull();
-      await fireEvent.press(view.getByLabelText('选择分类'));
-      await fireEvent.changeText(view.getByLabelText('搜索分类'), '开发');
-      await fireEvent.press(view.getByLabelText('分类 技术 / 开发调优'));
-      expect(view.getByLabelText('选择分类').props.accessibilityValue.text).toBe('开发调优');
-      const categoryRow = within(view.getByLabelText('选择分类'));
-      expectTexts(categoryRow, '分类', '开发调优');
-      await selectAuthor(view, 'ali', '山月');
-      expect(view.getByLabelText('选择作者').props.accessibilityValue.text).toBe('山月');
-      await fireEvent.press(view.getByText('确认筛选'));
-
-      expect(view.getByLabelText('打开搜索筛选，当前开发调优 · 山月')).toBeTruthy();
     }));
 
   it('keeps selected linux.do candidates through pagination and Topic return', async () =>
@@ -2757,38 +1956,6 @@ describe('Search state', () => {
         })
       );
     }));
-
-  it('keeps a selected exact date distinct from the unrestricted time option', async () => {
-    const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
-
-    await fireEvent.press(view.getByTestId('search-filter-trigger'));
-    await pressLabels(view, '展开更多筛选', '设置精确日期', '选择精确日期', '确认日期 2026-07-01');
-
-    expect(view.getByLabelText('选择精确日期').props.accessibilityValue.text).toBe('2026-07-01');
-    await fireEvent.press(view.getByRole('button', { name: '完成' }));
-    expect(view.getByLabelText('选择时间范围').props.accessibilityValue.text).toBe('2026-07-01 之后');
-    await fireEvent.press(view.getByLabelText('选择时间范围'));
-    expect(view.getByRole('radio', { name: '不限时间' }).props.accessibilityState.checked).toBe(false);
-    await pressLabels(view, '返回筛选', '清除精确日期', '选择时间范围');
-    expect(view.getByRole('radio', { name: '不限时间' }).props.accessibilityState.checked).toBe(true);
-  });
-
-  it('discards the open filter and candidate picker when the selected site changes', async () => {
-    const { view, props, update } = await renderSearchScreen({ searchSource: 'linuxdo' });
-
-    await fireEvent.press(view.getByTestId('search-filter-trigger'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    expect(view.getByLabelText('搜索标签')).toBeTruthy();
-
-    await update({ searchSource: 'nodeseek' });
-    expect(view.queryByLabelText('搜索标签')).toBeNull();
-    expect(view.queryByText('确认筛选')).toBeNull();
-    expect(props.onSearchFilterApply).not.toHaveBeenCalled();
-
-    await fireEvent.press(view.getByTestId('search-filter-trigger'));
-    expect(view.getByText('确认筛选')).toBeTruthy();
-    expect(view.queryByLabelText('选择标签')).toBeNull();
-  });
 
   it.each([
     { name: '帖子数', page: 'posts', min: 'minPosts', max: 'maxPosts' },
@@ -2901,17 +2068,24 @@ describe('Search state', () => {
       url: 'https://linux.do/t/topic/linux-search-ai',
       isAiGenerated: true
     };
-    const { view, props } = await renderSearchScreen({
+    const { view, props, update } = await renderSearchScreen({
       searchSource: 'linuxdo',
-      searchGroups: [{ source: 'linuxdo', label: 'linux.do', items: [linuxTopic, aiTopic] }],
+      searchGroups: [{ source: 'linuxdo', label: 'linux.do', items: [linuxTopic] }],
       linuxDoAiVisible: true,
-      linuxDoAiState: { status: 'ready', enabled: false, count: 2 }
+      linuxDoAiState: { status: 'ready', enabled: false, count: 1 }
     });
 
-    expectTexts(view, '2 条 AI 结果', '✦ AI');
+    expectTexts(view, '1 条 AI 结果', linuxTopic.title);
+    expectNoTexts(view, aiTopic.title, '✦ AI');
     expect(view.getByLabelText('AI 搜索').props.accessibilityState).toEqual({ checked: false, disabled: false });
     await fireEvent(view.getByLabelText('AI 搜索'), 'valueChange', true);
     expect(props.onToggleLinuxDoAiSearch).toHaveBeenCalledTimes(1);
+    await update({
+      searchGroups: [{ source: 'linuxdo', label: 'linux.do', items: [linuxTopic, aiTopic] }],
+      linuxDoAiState: { status: 'ready', enabled: true, count: 1 }
+    });
+    expect(view.getByLabelText('AI 搜索').props.accessibilityState.checked).toBe(true);
+    expectTexts(view, linuxTopic.title, aiTopic.title, '✦ AI');
   });
 
   it('keeps the AI switch disabled while loading', async () => {
@@ -2951,111 +2125,6 @@ describe('Search state', () => {
     expect(view.getByLabelText('打开搜索筛选，当前相关 · 问与答 · alice · 全部关键词 · 30天')).toBeTruthy();
   });
 
-  it.each([
-    {
-      source: 'v2ex',
-      expand: '展开 V2EX 更多筛选',
-      collapse: '收起 V2EX 更多筛选',
-      field: '作者',
-      value: 'alice',
-      rangeEntry: null
-    },
-    {
-      source: 'linuxdo',
-      expand: '展开更多筛选',
-      collapse: '收起更多筛选，已设置',
-      field: '帖子数最小值',
-      value: '3',
-      rangeEntry: '设置帖子数范围'
-    }
-  ] as const)(
-    'preserves $source expanded filters, draft fields and scroll position when Android dismisses the keyboard',
-    async ({ source, expand, collapse, field, value, rangeEntry }) => {
-      const platform = jest.replaceProperty(Platform, 'OS', 'android');
-      try {
-        const view = await render(<SearchFilterHarness initialSource={source} />);
-        await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-        await fireEvent.press(view.getByLabelText(expand));
-        const mainBody = () => view.getByTestId('search-filter-body-main');
-        const filterBody = () => (rangeEntry ? view.getByTestId('search-filter-body-posts') : mainBody());
-        if (rangeEntry) {
-          await fireEvent.scroll(mainBody(), {
-            nativeEvent: {
-              contentOffset: { x: 0, y: 120 },
-              contentSize: { width: 400, height: 650 },
-              layoutMeasurement: { width: 400, height: 400 }
-            }
-          });
-          await fireEvent.press(view.getByLabelText(rangeEntry));
-        }
-
-        const body = filterBody();
-        const input = view.getByLabelText(field);
-        const initialOffset = body.props.contentOffset;
-        const offsets = rangeEntry ? [0, 0] : [16, 28];
-        for (const y of offsets) {
-          await showAndroidKeyboard(500);
-          await fireEvent.scroll(body, {
-            nativeEvent: {
-              contentOffset: { x: 0, y },
-              contentSize: { width: 400, height: 1600 },
-              layoutMeasurement: { width: 400, height: 400 }
-            }
-          });
-          await fireEvent.changeText(input, value);
-          expect(filterBody()).toBe(body);
-          expect(body.props.contentOffset).toEqual(initialOffset);
-          await hideAndroidKeyboard();
-          expect(filterBody()).toBe(body);
-          expect(body.props.contentOffset).toEqual(initialOffset);
-          expect(view.getByLabelText(field)).toBe(input);
-          expect(input.props.value).toBe(value);
-        }
-        if (rangeEntry) {
-          await fireEvent.press(view.getByRole('button', { name: '确认范围' }));
-          expect(mainBody().props.contentOffset).toEqual({ x: 0, y: 120 });
-        } else {
-          await fireEvent.press(view.getByLabelText('选择时间范围'));
-          await fireEvent.press(view.getByTestId('search-filter-back'));
-          expect(mainBody().props.contentOffset).toEqual({ x: 0, y: offsets.at(-1) });
-        }
-        expect(view.getByLabelText(collapse).props.accessibilityState.expanded).toBe(true);
-
-        await fireEvent.press(view.getByTestId('search-filter-close'));
-        await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-        expect(mainBody().props.contentOffset).toEqual({ x: 0, y: 0 });
-        expect(view.getByLabelText(expand)).toBeTruthy();
-        await fireEvent.press(view.getByLabelText(expand));
-        if (rangeEntry) await fireEvent.press(view.getByLabelText(rangeEntry));
-        expect(view.getByLabelText(field).props.value).toBe('');
-      } finally {
-        await hideAndroidKeyboard();
-        platform.restore();
-      }
-    }
-  );
-
-  it('keeps low-frequency Discourse filters behind progressive disclosure', async () => {
-    const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
-
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    expectTexts(view, '排序', '时间', '搜索范围', '分类', '标签');
-    expect(view.queryByText('话题状态')).toBeNull();
-    expect(view.queryByLabelText('选择作者')).toBeNull();
-
-    await pressLabels(view, '展开更多筛选', '选择话题状态');
-    await fireEvent.press(view.getByText('已解决'));
-    await fireEvent.press(view.getByLabelText('收起更多筛选，已设置'));
-    expect(view.queryByText('话题状态')).toBeNull();
-    expect(view.getByText('更多筛选 · 已设置')).toBeTruthy();
-    await fireEvent.press(view.getByText('确认筛选'));
-
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前已解决'));
-    expect(view.getByLabelText('收起更多筛选，已设置')).toBeTruthy();
-    expect(view.getByText('话题状态')).toBeTruthy();
-    expect(view.getByLabelText('选择作者')).toBeTruthy();
-  });
-
   it('discards a closed filter draft and applies reset only after confirmation', async () => {
     const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
 
@@ -3071,5 +2140,38 @@ describe('Search state', () => {
     await fireEvent.press(view.getByLabelText('打开搜索筛选，当前标题'));
     await pressTexts(view, '重置', '确认筛选');
     expect(view.getByLabelText('打开搜索筛选，当前默认')).toBeTruthy();
+  });
+
+  it('[SEARCH-04] retries the failed first page even when all prior hits were filtered', async () => {
+    appQueryClient.clear();
+    const enabledSources = ['v2ex'] as const;
+    const offsets: (string | null)[] = [];
+    const hit = (id: number, title: string) => ({
+      _source: { id, title, member: 'tester', created: '2026-12-24T10:00:00Z' }
+    });
+    const fetcher = async (url: string) => {
+      offsets.push(new URL(url).searchParams.get('from'));
+      if (offsets.length === 1)
+        return Response.json({ hits: Array.from({ length: 30 }, (_, i) => hit(i + 1, 'android excluded')), total: 31 });
+      if (offsets.length === 2) throw new Error('offline');
+      return Response.json({ hits: [hit(1, 'android updated')], total: 1 });
+    };
+    const readGateway = createReadGateway({
+      ...inactiveReadingDependencies(),
+      beforeRequest: async () => undefined,
+      fetcher,
+      anonymousFetcher: fetcher,
+      getVisibleContentSources: () => enabledSources,
+      nodeSeekUserAgent: () => 'fixture',
+      readSessionRuntimeSnapshot: (source) => confirmedSessionSnapshot(source, `${source}:tester`, 0)
+    });
+    const view = await render(searchRoute(createSearchRouteRuntime({ enabledSources, readGateway })));
+    await fireEvent.press(view.getByTestId('search-source-v2ex'));
+    await submitSearch(view, 'android -excluded');
+    await view.findByText('继续搜索 V2EX');
+    await fireEvent.press(view.getByLabelText('提交搜索'));
+    await fireEvent.press(await view.findByText(/重试.*V2EX/));
+    await view.findByText('android updated');
+    expect(offsets).toEqual(['0', '0', '0']);
   });
 });

@@ -1,13 +1,25 @@
 import { describe, expect, it } from 'vitest';
+import { RequestTimeoutError } from '@/platform/network/request';
 import {
-  linuxDoVerificationNavigationMessage,
   siteReadVerificationRequired,
   sourceErrorFromUnknown,
   sourceReadAction,
+  sourceReadRecoveryOutcome,
   yaohuoErrorRequiresLoginPanel
 } from './sourceErrors';
 
 describe('source error navigation helpers', () => {
+  it('preserves read interruptions across projections without promoting business errors', () => {
+    const failed = new TypeError('Network request failed');
+    const failure = sourceErrorFromUnknown('v2ex', failed);
+    expect(failure).toMatchObject({ kind: 'ordinary', reason: 'network_error' });
+    expect(sourceErrorFromUnknown('v2ex', failure)).toEqual(failure);
+    expect(sourceErrorFromUnknown('yaohuo', new RequestTimeoutError()).reason).toBe('timeout');
+    expect(sourceErrorFromUnknown('v2ex', new Error(failed.message)).reason).toBeUndefined();
+    expect(sourceErrorFromUnknown('linuxdo', Object.assign(failed, { reason: 'cloudflare' })).reason).toBe(
+      'cloudflare'
+    );
+  });
   it('preserves structured messages through repeated error projection', () => {
     const error = Object.assign(new Error('请求受限'), { status: 429 });
     const projected = sourceErrorFromUnknown('linuxdo', error);
@@ -21,27 +33,42 @@ describe('source error navigation helpers', () => {
     expect(siteReadVerificationRequired(source, { status: 403 })).toBe(false);
   });
 
-  it('auto-opens linux.do verification for aggregate and single-source feeds', () => {
-    const errors = {
-      linuxdo: {
-        kind: 'verification-required' as const,
-        message: 'linux.do 需要验证',
+  it.each([undefined, 'ordinary', 'login-required'])(
+    'keeps a NodeSeek challenge actionable despite kind=%s',
+    (kind) => {
+      const challenge = {
+        source: 'nodeseek',
+        message: '验证',
+        reason: 'cloudflare',
+        kind,
+        retryable: true,
+        loginRequired: true
+      };
+      const error = sourceErrorFromUnknown('nodeseek', challenge);
+      expect(error).toEqual({
+        kind: 'verification-required',
+        message: '验证',
         reason: 'cloudflare',
         verificationRequired: true
-      }
-    };
+      });
+      expect(siteReadVerificationRequired('nodeseek', challenge)).toBe(true);
+      expect(sourceReadRecoveryOutcome('nodeseek', challenge)).toBe('verification-required');
+      expect(sourceErrorFromUnknown('nodeseek', error)).toEqual(error);
+      expect(sourceReadAction('nodeseek', error)).toMatchObject({ type: 'verify' });
+    }
+  );
 
-    expect(linuxDoVerificationNavigationMessage('all', errors)).toBe('linux.do 需要验证');
-    expect(linuxDoVerificationNavigationMessage('linuxdo', errors)).toBe('linux.do 需要验证');
-    expect(linuxDoVerificationNavigationMessage('nodeseek', errors)).toBe('');
+  it('does not override ordinary errors outside the matching NodeSeek challenge', () => {
+    const ordinary = { kind: 'ordinary', reason: 'cloudflare', source: 'linuxdo' };
+    expect(sourceErrorFromUnknown('linuxdo', ordinary).kind).toBe('ordinary');
+    expect(siteReadVerificationRequired('nodeseek', ordinary)).toBe(false);
+    expect(siteReadVerificationRequired('yaohuo', { ...ordinary, source: 'nodeseek' })).toBe(false);
   });
 
-  it('does not auto-open linux.do verification for ordinary single-source errors', () => {
-    const errors = {
-      linuxdo: sourceErrorFromUnknown('linuxdo', new Error('linux.do 网络失败'))
-    };
-
-    expect(linuxDoVerificationNavigationMessage('linuxdo', errors)).toBe('');
+  it('chooses recovery without coercing an error payload to display text', () => {
+    const challenge = { __proto__: null, source: 'nodeseek', reason: 'cloudflare', kind: 'ordinary' };
+    expect(siteReadVerificationRequired('nodeseek', challenge)).toBe(true);
+    expect(sourceReadRecoveryOutcome('nodeseek', challenge)).toBe('verification-required');
   });
 
   it('classifies login, verification, and permission failures without flattening them', () => {

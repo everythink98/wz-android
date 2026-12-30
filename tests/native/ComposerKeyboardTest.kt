@@ -8,10 +8,8 @@ import androidx.core.graphics.Insets
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import com.facebook.react.bridge.Arguments
-import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.bridge.JavaOnlyArray
 import com.facebook.react.bridge.JavaOnlyMap
-import com.facebook.react.bridge.JavaScriptModule
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
@@ -22,7 +20,6 @@ import com.facebook.react.uimanager.events.RCTEventEmitter
 import com.facebook.react.views.view.ReactViewGroup
 import com.reactnativekeyboardcontroller.listeners.KeyboardAnimationCallback
 import com.reactnativekeyboardcontroller.listeners.KeyboardAnimationCallbackConfig
-import java.lang.reflect.Proxy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -54,10 +51,7 @@ class ComposerKeyboardTest {
     val app = RuntimeEnvironment.getApplication()
     DisplayMetricsHolder.initDisplayMetricsIfNotInitialized(app)
     activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-    val react = object : BridgeReactContext(app) {
-      override fun <T : JavaScriptModule> getJSModule(type: Class<T>): T =
-        requireNotNull(type.cast(Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, _, _ -> null }))
-    }
+    val react = NoOpJsReactContext(app)
     val themed = ThemedReactContext(react, activity.get(), "KeyboardProof", 1)
     val window = object : FrameLayout(themed) {
       override fun getRootWindowInsets(): WindowInsets = requireNotNull(insets(windowHeight).toWindowInsets())

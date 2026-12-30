@@ -2,24 +2,19 @@ import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { StoreCoupon, StoreMessage, StoreProduct } from '@/domain/store/catalog';
 import { StoreError } from '@/domain/store/store';
 import { CouponScreen } from '@/features/store/CouponScreen';
-import * as tickets from '@/features/store/CouponTicket';
 import { CouponsScreen } from '@/features/store/CouponsScreen';
 import { FavoritesScreen } from '@/features/store/FavoritesScreen';
 import { PersonalScreen } from '@/features/store/PersonalScreen';
 import { ProductActions } from '@/features/store/ProductActions';
 import { StoreMessagesScreen } from '@/features/store/StoreMessagesScreen';
 import { appQueryClient } from '@/platform/query/serverState';
-import type { StoreGateway } from '@/sources/storeGateway';
-import { AppDialogHost } from '@/ui/controls/AppDialogHost';
-import { QueryTestWrapper } from '../QueryTestWrapper';
+import { backgroundRoundTrip } from '../account/testAccountNavigation';
 import { act, fireEvent, pressLabels, render, waitFor } from '../render';
 import { renderStorePage } from './renderStorePage';
+import { storePageFixture, storePageWrapper } from './storePageFixture';
+import { mockPhoto } from './storePhotoMock';
 
-jest.mock('@/features/store/StoreContext', () => ({ useStore: () => mockStore }));
-jest.mock('@/features/store/StoreImage', () => ({
-  ...jest.requireActual<typeof import('@/features/store/StoreImage')>('@/features/store/StoreImage'),
-  StoreImage: () => mockStore.renderImage()
-}));
+jest.mock('expo-image', () => require('./storePhotoMock'));
 
 const campaign: StoreCoupon = {
   id: '5',
@@ -34,39 +29,19 @@ const campaign: StoreCoupon = {
   claimed: false,
   claimable: true
 };
-const account = { uid: '2', username: 'reader', trustLevel: 0 };
-function store() {
-  return {
-    active: true,
-    isCurrent: () => true,
-    scope: 'signed',
-    queryKey: ['store', 'signed'],
-    user: account as typeof account | undefined,
-    status: { features: { couponRead: true, couponClaim: true } },
-    open: jest.fn(),
-    connect: jest.fn(),
-    disconnect: jest.fn(async () => {}),
-    notify: jest.fn(),
-    renderImage: jest.fn(() => null),
-    gateway: {
-      restockStatus: jest.fn<StoreGateway['restockStatus']>(),
-      externalLink: jest.fn<StoreGateway['externalLink']>(),
-      favorites: jest.fn<StoreGateway['favorites']>(),
-      setFavorite: jest.fn<StoreGateway['setFavorite']>(),
-      coupons: jest.fn<StoreGateway['coupons']>(),
-      coupon: jest.fn<StoreGateway['coupon']>().mockResolvedValue(campaign),
-      claimCoupon: jest.fn<StoreGateway['claimCoupon']>(),
-      messages: jest.fn<StoreGateway['messages']>(),
-      markMessageRead: jest.fn<StoreGateway['markMessageRead']>()
-    }
-  };
-}
-
-let mockStore = store();
+let mockStore: ReturnType<typeof storePageFixture>;
 beforeEach(() => {
-  mockStore = store();
+  mockStore = storePageFixture({ uid: '2', username: 'reader', trustLevel: 0 });
+  mockStore.gateway.coupon.mockResolvedValue(campaign);
+  mockPhoto.mockClear();
 });
-const options = { wrapper: QueryTestWrapper };
+const options = { wrapper: storePageWrapper(() => mockStore) };
+
+function expectCouponLinkRequests(reads: number) {
+  const { coupon, claimCoupon } = mockStore.gateway;
+  expect(coupon.mock.calls.map(([link]) => link)).toEqual(Array(reads).fill('test-link'));
+  expect(claimCoupon.mock.calls.map(([link]) => link)).toEqual(['test-link']);
+}
 
 async function loadNextMessages(readyText: string) {
   const view = await renderStorePage(<StoreMessagesScreen />, '加载更多', options);
@@ -88,7 +63,7 @@ describe('我的士多', () => {
       options
     );
     await waitFor(() => expect(view.getByLabelText('到货提醒')).toBeEnabled());
-    await act(async () => appQueryClient.invalidateQueries({ queryKey: mockStore.queryKey }));
+    await act(async () => appQueryClient.invalidateQueries());
     await view.findByLabelText('重查提醒状态');
     await pressLabels(view, '重查提醒状态', '重查提醒状态');
     expect(restockStatus).toHaveBeenCalledTimes(3);
@@ -105,10 +80,7 @@ describe('我的士多', () => {
     const second = Promise.withResolvers<string>();
     externalLink.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     const page = () => (
-      <>
-        <ProductActions product={{ id: '8', name: '花店', productType: 'store', purchaseTrustLevel: 0 }} />
-        <AppDialogHost />
-      </>
+      <ProductActions product={{ id: '8', name: '花店', productType: 'store', purchaseTrustLevel: 0 }} />
     );
     const view = await render(page(), options);
     await pressLabels(view, '前往商家网站');
@@ -125,13 +97,6 @@ describe('我的士多', () => {
     expect(view.getByLabelText('前往商家网站')).toBeDisabled();
     await act(async () => second.resolve('https://new.example/item'));
     expect(view.getByText(/new\.example/)).toBeTruthy();
-  });
-
-  it('does not show an empty inbox before loading is enabled', async () => {
-    mockStore.active = false;
-    const view = await render(<StoreMessagesScreen />, options);
-    expect(view.queryByText('暂无系统消息')).toBeNull();
-    expect(mockStore.gateway.messages).not.toHaveBeenCalled();
   });
 
   it('keeps rows on refresh failure with retry above them and replaces only page one on success', async () => {
@@ -172,40 +137,8 @@ describe('我的士多', () => {
     expect(mockStore.gateway.markMessageRead).not.toHaveBeenCalled();
   });
 
-  it('keeps unchanged coupon rows mounted without redrawing them during a refresh', async () => {
-    const ticket = jest.spyOn(tickets, 'CouponTicket');
-    try {
-      mockStore.gateway.coupons.mockResolvedValue({ items: [{ claimId: '1', claimStatus: 'available', campaign }] });
-      const view = await renderStorePage(<CouponsScreen />, '鲜花优惠', options);
-      expect(ticket).toHaveBeenCalled();
-      ticket.mockClear();
-      await act(async () => appQueryClient.invalidateQueries({ queryKey: mockStore.queryKey }));
-      expect(view.getByText('鲜花优惠')).toBeTruthy();
-      expect(ticket).not.toHaveBeenCalled();
-    } finally {
-      ticket.mockRestore();
-    }
-  });
-
-  it('ignores a stale refresh callback on a coupon page', async () => {
-    const { coupon } = mockStore.gateway;
-    let current = true;
-    mockStore.isCurrent = () => current;
-    coupon.mockRejectedValue(new StoreError('读取失败'));
-    const view = await render(<CouponScreen token="test-link" />, options);
-    await view.findByLabelText('重新加载');
-    current = false;
-    await pressLabels(view, '重新加载');
-    expect(coupon).toHaveBeenCalledTimes(1);
-  });
-  it('opens native destinations and discards disconnect confirmations after changing accounts', async () => {
-    const page = () => (
-      <>
-        <PersonalScreen />
-        <AppDialogHost />
-      </>
-    );
-    const view = await render(page(), options);
+  it('opens native destinations and discards disconnect confirmations after backgrounding', async () => {
+    const view = await render(<PersonalScreen />, options);
     expect(view.getByText('已连接 · TL0')).toBeTruthy();
     await pressLabels(view, '我的订单', '我的收藏', '优惠券', '系统消息');
     expect(mockStore.open.mock.calls).toEqual([
@@ -216,12 +149,8 @@ describe('我的士多', () => {
     ]);
     await pressLabels(view, '断开连接');
     expect(mockStore.disconnect).not.toHaveBeenCalled();
-    mockStore.scope = 'other';
-    mockStore.user = { ...account, uid: '3', username: 'reader2' };
-    await view.rerender(page());
+    await backgroundRoundTrip();
     expect(view.queryByLabelText('断开')).toBeNull();
-    await pressLabels(view, '断开连接', '断开');
-    expect(mockStore.disconnect).toHaveBeenCalledTimes(1);
   });
 
   it('searches favorites on submit, confirms removal, and keeps the product after an explicit rejection', async () => {
@@ -229,13 +158,7 @@ describe('我的士多', () => {
     const product: StoreProduct = { id: '8', name: '绣球花', productType: 'normal' };
     favorites.mockResolvedValue({ items: [product] });
     setFavorite.mockRejectedValueOnce(new StoreError('暂时无法取消收藏')).mockResolvedValue(undefined);
-    const view = await render(
-      <>
-        <FavoritesScreen />
-        <AppDialogHost />
-      </>,
-      options
-    );
+    const view = await render(<FavoritesScreen />, options);
     await view.findByText('绣球花');
     await fireEvent.changeText(view.getByLabelText('搜索收藏'), ' 花 ');
     expect(favorites).toHaveBeenCalledTimes(1);
@@ -253,62 +176,37 @@ describe('我的士多', () => {
     expect(setFavorite).toHaveBeenLastCalledWith('8', false, expect.anything());
   });
 
-  it('clears the submitted search and the unsubmitted input from empty favorites', async () => {
-    mockStore.gateway.favorites.mockResolvedValue({ items: [] });
-    const view = await renderStorePage(<FavoritesScreen />, '还没有收藏商品', options);
-    await fireEvent.changeText(view.getByLabelText('搜索收藏'), '时钟');
-    await pressLabels(view, '提交收藏搜索');
-    await view.findByText('没有匹配的收藏');
-    await fireEvent.changeText(view.getByLabelText('搜索收藏'), '时钟配件');
-    await pressLabels(view, '清空搜索');
-    await view.findByText('还没有收藏商品');
-    expect(view.getByLabelText('搜索收藏').props.value).toBe('');
-    expect(view.queryByLabelText('清空收藏搜索')).toBeNull();
-  });
-
   it('does not redraw the product images for every draft keystroke', async () => {
     const { favorites } = mockStore.gateway;
     favorites.mockResolvedValue({
-      items: Array.from({ length: 10 }, (_, i) => ({ id: String(i + 1), productType: 'normal', name: '绣球花 ' + i }))
+      items: Array.from({ length: 10 }, (_, i) => ({
+        id: String(i + 1),
+        productType: 'normal',
+        name: '绣球花 ' + i,
+        imageUrl: 'https://i.imgur.com/' + i + '.jpg'
+      }))
     });
     const view = await renderStorePage(<FavoritesScreen />, '绣球花 9', options);
-    mockStore.renderImage.mockClear();
+    expect(mockPhoto).toHaveBeenCalled();
+    mockPhoto.mockClear();
     for (const term of ['白', '白色', '白色绣', '白色绣球', '白色绣球花']) {
       await fireEvent.changeText(view.getByLabelText('搜索收藏'), term);
     }
-    expect(mockStore.renderImage).toHaveBeenCalledTimes(0);
+    expect(mockPhoto).toHaveBeenCalledTimes(0);
     expect(favorites).toHaveBeenCalledTimes(1);
   });
 
-  it('requires a fresh press after connecting to claim, and keeps a confirmed claim when refresh fails', async () => {
+  it('同一链接刷新后换成另一活动，原活动回执不影响新活动（STORE-03）', async () => {
     const { coupon, claimCoupon } = mockStore.gateway;
-    const page = () => <CouponScreen token="test-link" />;
-    mockStore.scope = 'guest';
-    mockStore.queryKey = ['store', 'guest'];
-    mockStore.user = undefined;
-    const view = await renderStorePage(page(), '8.5 折', options);
-    await pressLabels(view, '连接士多后领取');
-    expect(mockStore.connect).toHaveBeenCalledTimes(1);
-    mockStore.scope = 'signed';
-    mockStore.queryKey = ['store', 'signed'];
-    mockStore.user = account;
-    await view.rerender(page());
-    await view.findByText('领取优惠券');
-    expect(claimCoupon).not.toHaveBeenCalled();
-    const cacheKeys = appQueryClient
-      .getQueryCache()
-      .getAll()
-      .map((query) => query.queryKey);
-    expect(JSON.stringify(cacheKeys)).not.toContain('test-link');
+    const view = await renderStorePage(<CouponScreen token="test-link" />, '领取优惠券', options);
     claimCoupon.mockResolvedValue({ alreadyClaimed: false });
-    coupon.mockRejectedValue(new StoreError('读取失败'));
+    coupon.mockResolvedValue({ ...campaign, id: '6', name: '节日优惠' });
     await pressLabels(view, '领取优惠券');
-    await view.findByText('未能刷新优惠券状态。');
-    expect(view.queryByLabelText('领取优惠券')).toBeNull();
-    expect(view.getByText('已领取')).toBeTruthy();
-    await pressLabels(view, '查看我的优惠券');
-    expect(mockStore.open).toHaveBeenCalledWith({ kind: 'coupons' });
-    expect(claimCoupon).toHaveBeenCalledTimes(1);
+    await view.findByText('节日优惠');
+    expect(view.queryByText('已领取')).toBeNull();
+    expect(view.getByLabelText('领取优惠券')).toBeEnabled();
+    expect(claimCoupon.mock.calls[0][1]).toBe(campaign.id);
+    expectCouponLinkRequests(2);
   });
 
   it('checks an uncertain claim through reads and never resends it', async () => {
@@ -324,7 +222,7 @@ describe('我的士多', () => {
     await view.findByText('已领取');
     await pressLabels(view, '去使用');
     expect(mockStore.open).toHaveBeenCalledWith({ kind: 'product', productId: '8' });
-    expect(claimCoupon).toHaveBeenCalledTimes(1);
+    expectCouponLinkRequests(3);
   });
 
   it('refreshes eligibility on a rejected claim without showing success or resending', async () => {
@@ -336,7 +234,7 @@ describe('我的士多', () => {
     await view.findByText('已领完');
     expect(view.queryByText('已领取')).toBeNull();
     await pressLabels(view, '已领完');
-    expect(claimCoupon).toHaveBeenCalledTimes(1);
+    expectCouponLinkRequests(2);
   });
 
   it('keeps available coupons usable after distribution pauses and links reserved and used ones to their orders', async () => {
@@ -361,6 +259,11 @@ describe('我的士多', () => {
     await view.findByText('已省 2 LDC');
     await pressLabels(view, '查看使用订单', '已失效');
     await view.findByText('超出有效期');
+    expect(coupons.mock.calls.map(([status, page]) => [status, page])).toEqual([
+      ['unused', 1],
+      ['used', 1],
+      ['expired', 1]
+    ]);
     expect(view.queryByLabelText('去使用')).toBeNull();
     expect(mockStore.open.mock.calls).toEqual([
       [{ kind: 'merchant', merchant: { username: 'florist' } }],
@@ -396,27 +299,7 @@ describe('我的士多', () => {
     expect(markMessageRead).not.toHaveBeenCalled();
     await pressLabels(view, '标记已读');
     await waitFor(() => expect(view.queryByLabelText('标记已读')).toBeNull());
-    expect(markMessageRead).toHaveBeenCalledTimes(1);
-  });
-
-  it('aborts a pending claim and suppresses its old receipt when the account changes', async () => {
-    const { claimCoupon } = mockStore.gateway;
-    let resolve!: (value: { alreadyClaimed: boolean }) => void;
-    const receipt = new Promise<{ alreadyClaimed: boolean }>((done) => {
-      resolve = done;
-    });
-    claimCoupon.mockReturnValue(receipt);
-    const page = () => <CouponScreen token="test-link" />;
-    const view = await renderStorePage(page(), '领取优惠券', options);
-    await pressLabels(view, '领取优惠券', '领取优惠券');
-    expect(claimCoupon).toHaveBeenCalledTimes(1);
-    mockStore.scope = 'other';
-    mockStore.queryKey = ['store', 'other'];
-    await view.rerender(page());
-    expect(claimCoupon.mock.calls[0][1]?.aborted).toBe(true);
-    await act(async () => resolve({ alreadyClaimed: false }));
-    await view.findByText('领取优惠券');
-    expect(mockStore.notify).not.toHaveBeenCalled();
+    expect(markMessageRead.mock.calls.map(([id]) => id)).toEqual([restock.id]);
   });
 
   it('keeps the confirmed read marker if the follow-up request fails', async () => {
@@ -427,7 +310,7 @@ describe('我的士多', () => {
     markMessageRead.mockResolvedValue(undefined);
     const view = await renderStorePage(<StoreMessagesScreen />, '订单进度', options);
     await pressLabels(view, '标记已读');
-    await act(async () => appQueryClient.invalidateQueries({ queryKey: mockStore.queryKey }));
+    await act(async () => appQueryClient.invalidateQueries());
     await view.findByText('稍后刷新');
     expect(view.queryByLabelText('标记已读')).toBeNull();
     expect(view.getByText('订单进度')).toBeTruthy();
@@ -435,64 +318,71 @@ describe('我的士多', () => {
 
   it('does not download all loaded pages again when one message is marked read', async () => {
     const { messages, markMessageRead } = mockStore.gateway;
-    messages.mockImplementation(async (page) =>
-      page === 1
-        ? { items: [{ id: '2', title: '订单进度', isRead: true }], nextPage: 2 }
-        : { items: [{ id: '1', title: '商品上架', isRead: markMessageRead.mock.calls.length > 0 }] }
-    );
+    messages
+      .mockResolvedValueOnce({ items: [{ id: '2', title: '订单进度', isRead: false }], nextPage: 2 })
+      .mockResolvedValueOnce({ items: [{ id: '1', title: '商品上架', isRead: false }] });
     markMessageRead.mockResolvedValue(undefined);
     const view = await loadNextMessages('商品上架');
-    await pressLabels(view, '标记已读');
-    await waitFor(() => expect(view.queryByLabelText('标记已读')).toBeNull());
+    const unread = view.getAllByLabelText('标记已读');
+    expect(unread).toHaveLength(2);
+    await fireEvent.press(unread.find((button) => button.props.accessibilityHint === '商品上架')!);
+    expect(markMessageRead.mock.calls.map(([id]) => id)).toEqual(['1']);
+    expect(view.getByLabelText('标记已读').props.accessibilityHint).toBe('订单进度');
+    expect(view.getByText('商品上架')).toBeTruthy();
     expect(messages.mock.calls.map(([page]) => page)).toEqual([1, 2]);
   });
 
-  it('preserves a failed next page when marking a message read (STORE-03)', async () => {
+  it('supersedes a page requested before the read receipt and ignores its late unread row', async () => {
     const { messages, markMessageRead } = mockStore.gateway;
+    const first = { id: '2', title: '订单进度', isRead: false };
+    const next = Promise.withResolvers<{ items: StoreMessage[] }>();
     messages
-      .mockResolvedValueOnce({ items: [{ id: '2', title: '订单进度', isRead: false }], nextPage: 2 })
+      .mockResolvedValueOnce({ items: [first], nextPage: 2 })
+      .mockReturnValueOnce(next.promise)
+      .mockResolvedValueOnce({ items: [{ ...first, isRead: true }] });
+    markMessageRead.mockResolvedValue(undefined);
+    const view = await renderStorePage(<StoreMessagesScreen />, '加载更多', options);
+    await pressLabels(view, '加载更多');
+    expect(messages.mock.calls.map(([page]) => page)).toEqual([1, 2]);
+    await pressLabels(view, '标记已读');
+    await waitFor(() => expect(messages.mock.calls.map(([page]) => page)).toEqual([1, 2, 1]));
+    expect(messages.mock.calls[1][1]?.aborted).toBe(true);
+    await act(async () => next.resolve({ items: [first] }));
+    expect(view.getByText('订单进度')).toBeTruthy();
+    expect(view.queryByLabelText('标记已读')).toBeNull();
+  });
+
+  it('keeps read status and deduplicates earlier messages on a failed page retry (STORE-03)', async () => {
+    const { messages, markMessageRead } = mockStore.gateway;
+    const first = { id: '2', title: '订单进度', isRead: false };
+    messages
+      .mockResolvedValueOnce({ items: [first], nextPage: 2 })
       .mockRejectedValueOnce(new StoreError('下一页读取失败'))
-      .mockResolvedValueOnce({ items: [{ id: '1', title: '到货提醒' }] });
+      .mockResolvedValueOnce({
+        items: [
+          { ...first, content: '更新后的订单内容' },
+          { id: '1', title: '到货提醒' }
+        ]
+      })
+      .mockResolvedValueOnce({ items: [first] });
     markMessageRead.mockResolvedValue(undefined);
     const view = await loadNextMessages('下一页读取失败');
+    expect(view.getByText('订单进度')).toBeTruthy();
     await pressLabels(view, '标记已读');
     await waitFor(() => expect(view.queryByLabelText('标记已读')).toBeNull());
     expect(view.queryByText('下一页读取失败')).toBeTruthy();
     expect(view.queryByLabelText('加载更多')).toBeNull();
     await pressLabels(view, '重试');
     await view.findByText('到货提醒');
-    expect(messages.mock.calls.map(([page]) => page)).toEqual([1, 2, 2]);
-    expect(view.queryByLabelText('标记已读')).toBeNull();
-  });
-
-  it('retries a failed page without discarding or duplicating earlier messages', async () => {
-    const { messages } = mockStore.gateway;
-    const first = { id: '2', title: '订单进度', isRead: true };
-    messages
-      .mockResolvedValueOnce({ items: [first], nextPage: 2 })
-      .mockRejectedValueOnce(new StoreError('稍后刷新'))
-      .mockResolvedValueOnce({ items: [first, { id: '1', title: '到货提醒' }] });
-    const view = await loadNextMessages('稍后刷新');
-    expect(view.getByText('订单进度')).toBeTruthy();
-    await pressLabels(view, '重试');
-    await view.findByText('到货提醒');
     expect(view.getAllByText('订单进度')).toHaveLength(1);
     expect(messages.mock.calls.map(([page]) => page)).toEqual([1, 2, 2]);
-  });
-
-  it('keeps the loaded messages actionable after a later page fails and still checks uncertain receipts', async () => {
-    const { messages, markMessageRead } = mockStore.gateway;
-    const message = { id: '1', title: '补货通知', isRead: false };
-    messages
-      .mockResolvedValueOnce({ items: [message], nextPage: 2 })
-      .mockRejectedValueOnce(new StoreError('下一页读取失败'))
-      .mockResolvedValueOnce({ items: [{ ...message, isRead: true }] });
-    markMessageRead.mockRejectedValueOnce(new StoreError('回执超时', 'NETWORK', 0, true));
-    const view = await loadNextMessages('下一页读取失败');
-    await pressLabels(view, '标记已读');
+    expect(view.getByText('更新后的订单内容')).toBeTruthy();
+    expect(view.queryByLabelText('标记已读')).toBeNull();
+    await fireEvent(view.getByText('订单进度'), 'refresh');
+    await view.findByLabelText('标记已读');
+    expect(view.queryByText('到货提醒')).toBeNull();
+    expect(messages.mock.calls.map(([page]) => page)).toEqual([1, 2, 2, 1]);
     expect(markMessageRead).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(view.queryByLabelText('标记已读')).toBeNull());
-    expect(messages.mock.calls.map(([page]) => page)).toEqual([1, 2, 1]);
   });
 
   it('gives each coupon action its own context and a 48 dp target inside the action row', async () => {

@@ -1,6 +1,6 @@
 import { fillSpace } from '@/ui/theme/layout';
 import { useAndroidModalKeyboard } from './useAndroidModalKeyboard';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { useContext, useLayoutEffect, type ReactNode, type RefObject } from 'react';
 import { Modal, Platform, Pressable, Text, View } from 'react-native';
 import { X } from 'lucide-react-native';
@@ -50,6 +50,7 @@ export function ModalSheetFrame({
   keyboardAvoiding = true,
   keyboardAvoidingEnabled = true,
   keyboardHostRef,
+  useAvailableHeight = false,
   visible,
   onRequestClose
 }: {
@@ -59,6 +60,7 @@ export function ModalSheetFrame({
   keyboardAvoiding?: boolean;
   keyboardAvoidingEnabled?: boolean;
   keyboardHostRef?: RefObject<ComposerKeyboardHostHandle | null>;
+  useAvailableHeight?: boolean;
   visible: boolean;
   onRequestClose: () => void;
 }) {
@@ -91,6 +93,7 @@ export function ModalSheetFrame({
         testID="modal-sheet"
         style={[
           styles.sheet,
+          useAvailableHeight && { maxHeight: '100%', marginTop: safeAreaInsets?.top ?? 0, flexShrink: 1 },
           { paddingBottom: Math.max(18, safeAreaInsets?.bottom ?? 0) },
           bottomInset ? { marginBottom: bottomInset, flexShrink: 1 } : null
         ]}

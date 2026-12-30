@@ -1,6 +1,6 @@
 // @vitest-environment node
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { globSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { temporaryDirectory } from './temporaryDirectory';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -15,8 +15,8 @@ import {
 } from '../../scripts/native-test-plan.mjs';
 
 const owner = 'fixture.KotlinTest';
-const plan = { sourceRoots: ['src'], excludedSourceDirs: ['otherTask'], classes: ['fixture.JavaTest'], args: [] };
-const selected = { ...plan, args: ['--tests', owner] };
+const plan = { sourceRoots: ['src'], excludedSourceDirs: ['otherTask'] };
+const kotlin = { sourceRoots: ['src/kotlin'] };
 const videoSources = 'tests/androidTest/expo-video/java';
 const videoOwner = 'expo.modules.video.ReaderPlaybackInstrumentedTest';
 let root: string;
@@ -28,8 +28,9 @@ beforeEach(() => {
   reports = join(root, 'reports');
   run = beginNativeTestReportRun(reports);
   mkdirSync(join(root, 'src/otherTask'), { recursive: true });
+  mkdirSync(join(root, 'src/kotlin'));
   writeFileSync(
-    join(root, 'src/Behaviors.kt'),
+    join(root, 'src/kotlin/Behaviors.kt'),
     [
       'package fixture',
       '@Config(sdk = [29, 35,])',
@@ -62,38 +63,42 @@ function writeKotlinReport(methods: string[]) {
 }
 
 describe('JVM source methods and Gradle execution reports', () => {
-  it('runs every dependency JVM test in its owning library without relying on installed source copies', () => {
+  it('assigns every JVM test to a single Gradle task, including library overlays', () => {
     const project = process.cwd();
-    const suites = join(project, 'tests/androidUnit');
+    const files = globSync(
+      [
+        'tests/androidUnit/**/*.{kt,java}',
+        'tests/native/**/*.{kt,java}',
+        'modules/*/android/src/{test,testShared}/{java,kotlin}/**/*.{kt,java}'
+      ],
+      { exclude: ['tests/native/reanimated-settlement/**'] }
+    );
+    const declared = files.flatMap((file) => junitSourceCases(readFileSync(file, 'utf8'), file));
     const plans = Object.values(nativeTestTasks);
-    for (const entry of readdirSync(suites, { withFileTypes: true })) {
+    expect(plans.flatMap((task) => nativeUnitTestCases(project, task)).sort()).toEqual(declared.sort());
+    for (const entry of readdirSync('tests/androidUnit', { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const suite = 'tests/androidUnit/' + entry.name;
       const owners = plans.filter((task) => task.sourceRoots.includes(suite));
       expect(owners, suite).toHaveLength(1);
-      const plan = owners[0]!;
-      const declared = readdirSync(join(project, suite), { recursive: true, encoding: 'utf8' })
-        .filter((file) => file.endsWith('.kt') || file.endsWith('.java'))
-        .flatMap((file) => junitSourceCases(readFileSync(join(project, suite, file), 'utf8'), file));
-      expect(declared.length, suite).toBeGreaterThan(0);
-      expect(nativeUnitTestCases(project, plan).sort()).toEqual(declared.sort());
-      expect(plan.related(suite + '/new.kt')).toBe(true);
-      expect(plan.related('tests/androidUnit/dependencies.gradle')).toBe(true);
+      expect(owners[0].related(suite + '/new.kt')).toBe(true);
+      expect(owners[0].related('tests/androidUnit/dependencies.gradle')).toBe(true);
     }
   });
-  it('keeps native tests out of dependency patches', () => {
-    for (const patch of readdirSync('patches').filter((file) => file.endsWith('.patch'))) {
-      const stats = execFileSync('git', ['apply', '--numstat', '-z', join('patches', patch)], { encoding: 'utf8' });
-      const paths = stats
-        .split('\0')
-        .map((stat) => stat.split('\t')[2])
-        .filter(Boolean);
-      expect(
-        paths.filter((file) => file.includes('/src/test/') || file.includes('/src/androidTest/')),
-        patch
-      ).toEqual([]);
-    }
+
+  it('requires all methods after screens tests move into one renamed class, only in the screens task', () => {
+    const directory = join(root, 'tests/native/screens');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+      join(directory, 'UnifiedTest.kt'),
+      'package fixture\nclass UnifiedTest { @Test fun pop() {} @Test fun retain() {} }'
+    );
+    writeFileSync(join(directory, '../AppTest.kt'), 'package fixture\nclass AppTest { @Test fun tap() {} }');
+    const screens = nativeUnitTestCases(root, nativeTestTasks[':react-native-screens:testDebugUnitTest']);
+    expect(screens).toEqual(['fixture.UnifiedTest#pop', 'fixture.UnifiedTest#retain']);
+    expect(nativeUnitTestCases(root, nativeTestTasks[':app:testReleaseUnitTest'])).toEqual(['fixture.AppTest#tap']);
   });
+
   it('discovers Java and Kotlin methods in the selected source set, including a newly added class', () => {
     expect(nativeUnitTestCases(root, plan).sort()).toEqual([
       'fixture.JavaTest#records',
@@ -103,9 +108,20 @@ describe('JVM source methods and Gradle execution reports', () => {
     ]);
   });
 
+  it('keeps tests between Kotlin raw strings that end in a literal quote', () => {
+    const source = `package fixture
+      class KotlinTest {
+        val action = Regex("""action="([^"]+)"""")
+        @Test fun followsRedirect() {}
+        val example = """@Test fun fake() {} "quoted""""
+        @Test fun uploadsOnce() {}
+      }`;
+    expect(junitSourceCases(source, 'KotlinTest.kt')).toEqual([`${owner}#followsRedirect`, `${owner}#uploadsOnce`]);
+  });
+
   it('accepts the selected class when its method and SDK executions are present', () => {
     writeKotlinReport(['loads[29]', 'loads', 'restores state']);
-    expect(verifyNativeTestReports(reports, run, nativeUnitTestCases(root, selected))).toBe(3);
+    expect(verifyNativeTestReports(reports, run, nativeUnitTestCases(root, kotlin))).toBe(3);
   });
 
   it.each([
@@ -117,7 +133,7 @@ describe('JVM source methods and Gradle execution reports', () => {
       join(reports, 'TEST-other.xml'),
       `<testsuite name="unselected.Other" tests="1" skipped="${skipped}"><testcase classname="unselected.Other" name="elsewhere">${body}</testcase></testsuite>`
     );
-    const expected = nativeUnitTestCases(root, selected);
+    const expected = nativeUnitTestCases(root, kotlin);
     expect(() => verifyNativeTestReports(reports, run, [owner])).toThrow(owner);
     expect(() => verifyNativeTestReports(reports, run, [`${owner}#loads`])).toThrow('Unexpected');
     expect(() => verifyNativeTestReports(reports, run, expected)).toThrow('unselected.Other#elsewhere');
@@ -130,15 +146,21 @@ describe('JVM source methods and Gradle execution reports', () => {
     { methods: ['loads[29]', 'restores state'], missing: 'loads' }
   ])('rejects the reported methods $methods when $missing is missing', ({ methods, missing }) => {
     writeKotlinReport(methods);
-    expect(() => verifyNativeTestReports(reports, run, nativeUnitTestCases(root, selected))).toThrow(
+    expect(() => verifyNativeTestReports(reports, run, nativeUnitTestCases(root, kotlin))).toThrow(
       `${owner}#${missing} (`
     );
   });
 
-  it('rejects a Gradle test filter with no matching declarations', () => {
-    expect(() => nativeUnitTestCases(root, { ...plan, args: ['--tests', 'fixture.DeletedTest'] })).toThrow(
-      'fixture.DeletedTest'
-    );
+  it('refuses an empty task, an empty test file among valid tests and duplicate methods', () => {
+    const directory = join(root, 'src/empty');
+    mkdirSync(directory);
+    writeFileSync(join(directory, 'Helper.kt'), 'class Helper {}');
+    expect(() => nativeUnitTestCases(root, { sourceRoots: ['src/empty'] })).toThrow('No JUnit cases');
+    const file = join(directory, 'LostTest.kt');
+    writeFileSync(file, 'class LostTest { /* @Test fun skipped() {} */ }');
+    expect(() => nativeUnitTestCases(root, plan)).toThrow('LostTest.kt');
+    writeFileSync(file, 'package fixture\nclass KotlinTest { @Test fun loads() {} }');
+    expect(() => nativeUnitTestCases(root, plan)).toThrow('Duplicate JUnit source case: fixture.KotlinTest#loads');
   });
 });
 
@@ -146,7 +168,6 @@ it('requires every video test even when a partial instrumentation run reports su
   const declared = androidInstrumentationCases(videoSources);
   const methods = selectedAndroidInstrumentationCases(declared, videoOwner);
   expect(methods).toEqual(declared);
-  expect(methods.length).toBeGreaterThan(1);
   const verify = (executed: string[]) => {
     const frames = executed.flatMap((id) => {
       const [classname, method] = id.split('#');

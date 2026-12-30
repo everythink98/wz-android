@@ -1,7 +1,7 @@
 import 'react-native-gesture-handler/jestSetup';
 import { NativeModules } from 'react-native';
 import { appQueryClient } from '@/platform/query/serverState';
-import { endForumWrites } from '@/platform/query/forumWrites';
+import { endForumWrites } from '../../src/forum/forumWrites';
 
 jest.mock('react-native-keyboard-controller', () => require('./keyboardControllerMock').default);
 
@@ -68,12 +68,13 @@ appQueryClient.setDefaultOptions({
   }
 });
 
+// Resolve once per suite, after its native and scheduler mocks have been registered.
+type NativeTesting = typeof import('@testing-library/react-native/pure');
+let nativeTesting: NativeTesting | undefined;
+
 afterEach(async () => {
-  // Each suite registers its native and scheduler mocks before the renderer loads.
-  const { cleanup } = jest.requireActual<typeof import('@testing-library/react-native/pure')>(
-    '@testing-library/react-native/pure'
-  );
-  await cleanup();
+  nativeTesting ??= jest.requireActual<NativeTesting>('@testing-library/react-native/pure');
+  await nativeTesting.cleanup();
   endForumWrites(appQueryClient);
   appQueryClient.clear();
 });

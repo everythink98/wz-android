@@ -1,6 +1,7 @@
 import { appendFileToFormData, type NormalizedReplyImageAsset } from '@/sources/imageUpload';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { discoursePostId } from './model';
+import { isDiscourseReactionId } from './reactions';
 
 // PostsController can return either a post or a nested result. Check identity
 // independently of success/errors so a conflicting receipt remains visible.
@@ -78,9 +79,8 @@ function declaresFailure(data: Record<string, unknown>) {
   return data.success === false || data.failed === 'FAILED';
 }
 
-export function discourseActionRejected(data: Record<string, unknown>) {
+function hasDiscourseErrorMessage(data: Record<string, unknown>) {
   return (
-    declaresFailure(data) ||
     (typeof data.error === 'string' && Boolean(data.error.trim())) ||
     (Array.isArray(data.errors) && data.errors.some((error) => typeof error === 'string' && error.trim()))
   );
@@ -97,7 +97,7 @@ export function discourseWriteEvidence(data: unknown, receipt?: 'applied' | 'unc
   if (!success && data.success !== undefined && data.success !== false) return 'unknown';
   if (success || receipt === 'applied') return declaresFailure(data) || hasErrors ? 'unknown' : 'success';
   if (declaresFailure(data)) return 'rejected';
-  if (discourseActionRejected(data)) return receipt === 'unchanged' ? 'rejected' : 'errors';
+  if (hasDiscourseErrorMessage(data)) return receipt === 'unchanged' ? 'rejected' : 'errors';
   return hasErrors ? 'unknown' : 'unmarked';
 }
 
@@ -146,7 +146,7 @@ export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseA
   if (action.type === 'get-post')
     return { path: `/posts/${positiveInteger(action.postId, '帖子 id')}.json`, method: 'GET', headers: {} };
   if (action.type === 'toggle-reaction') {
-    if (!/^[a-z0-9_+-]+$/.test(action.reactionId)) throw new Error('表情反应不正确');
+    if (!isDiscourseReactionId(action.reactionId)) throw new Error('表情反应不正确');
     return {
       path: `/discourse-reactions/posts/${positiveInteger(action.postId, '帖子 id')}/custom-reactions/${encodeURIComponent(action.reactionId)}/toggle.json`,
       method: 'PUT',
@@ -163,11 +163,7 @@ export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseA
     );
   }
   if (action.type === 'delete-boost')
-    return {
-      path: `/discourse-boosts/boosts/${positiveInteger(action.boostId, '加电 id')}.json`,
-      method: 'DELETE',
-      headers: {}
-    };
+    return deleteRequest(`/discourse-boosts/boosts/${positiveInteger(action.boostId, '加电 id')}.json`);
   if (action.type === 'upload') {
     const body = new FormData();
     body.append('type', 'composer');

@@ -6,6 +6,7 @@ const globals = require('globals');
 module.exports = defineConfig([
   globalIgnores([
     'android/**',
+    '.build-cache/android-dev/**',
     'dev/android-baseline-profile/build/**',
     'modules/*/android/build/**',
     '.codex-attachments/**',
@@ -64,6 +65,11 @@ module.exports = defineConfig([
     }
   },
   {
+    // WebViewGateway supplies these bindings in the document-start script's enclosing scope.
+    files: ['modules/forum-platform/android/src/main/assets/webview-request-body.js'],
+    languageOptions: { globals: { allowedOrigins: 'readonly', allowWorkerUploads: 'readonly' } }
+  },
+  {
     files: ['**/*.test.{ts,tsx,js,mjs,cjs}', 'tests/**/*.{ts,tsx,js,mjs,cjs}'],
     rules: {
       'import/first': 'off',
@@ -73,38 +79,17 @@ module.exports = defineConfig([
       'no-restricted-syntax': [
         'error',
         {
+          // Match the modifier anywhere in the test chain, excluding arguments and computed keys of other calls.
           selector:
-            "CallExpression[callee.type='MemberExpression'][callee.object.name=/^(?:describe|it|test)$/][callee.property.name=/^(?:only|skip)$/]",
+            'MemberExpression:matches([property.name=/^(?:only|skip)$/], [property.value=/^(?:only|skip)$/])' +
+            ':has(Identifier.object[name=/^(?:describe|suite|it|test)$/]:not(.arguments *, .property *))',
           message: 'Do not commit focused (.only) or skipped (.skip) tests.'
         },
         {
-          selector: "CallExpression[callee.type='Identifier'][callee.name=/^(?:fit|fdescribe)$/]",
-          message: 'Do not commit focused (fit/fdescribe) tests.'
+          selector: ':matches(Identifier.callee, Identifier.object)[name=/^(?:fit|fdescribe|xit|xtest|xdescribe)$/]',
+          message: 'Do not commit focused (fit/fdescribe) or skipped (xit/xtest/xdescribe) tests.'
         }
       ]
-    }
-  },
-  {
-    // Legacy state owners that intentionally pin refs and query objects to preserve
-    // cancellation and screen-lifetime semantics. Keep frozen; new controllers must pass exhaustive-deps.
-    files: [
-      'src/features/account/useAccountStatusController.ts',
-      'src/features/account/useNodeSeekCheckInController.ts',
-      'src/features/account/useSessionController.ts',
-      'src/features/account/useVerificationController.ts',
-      'src/features/feed/useFeedController.ts',
-      'src/features/search/SearchScreen.tsx',
-      'src/features/search/useSearchController.ts',
-      'src/features/topic/TopicScreen.tsx',
-      'src/features/topic/actions/useTopicActionsController.ts',
-      'src/features/topic/media/useImagePreviewController.ts',
-      'src/features/topic/rendering/useHtmlRenderingController.tsx',
-      'src/features/topic/useTopicController.ts',
-      'src/features/user/useUserController.ts',
-      'src/ui/content/ForumContentVideo.tsx'
-    ],
-    rules: {
-      'react-hooks/exhaustive-deps': 'off'
     }
   },
   prettier

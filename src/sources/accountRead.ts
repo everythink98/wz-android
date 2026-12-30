@@ -1,7 +1,8 @@
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import { expiredSiteSession, type AccountStatusObservation } from '@/domain/session/siteSessionState';
 import type { ManagedCookieReadResult } from '@/platform/network/managedCookies';
-import type { Fetcher } from '@/platform/network/request';
+import { rejectUnauthorizedResponse, type Fetcher } from '@/platform/network/request';
+import { isRawUnauthorized } from '@/platform/network/writeOutcome';
 import { readLinuxDoAccountStatus } from '@/sources/linuxdo/accountStatus';
 import { readNodeSeekAccountStatus } from '@/sources/nodeseek/accountStatus';
 import { readYaohuoAccountStatus } from '@/sources/yaohuo/accountStatus';
@@ -10,7 +11,7 @@ import { runForumSourceReadAttempt } from './forumSourceReadAttempt';
 export function readAccountStatus(
   source: SessionSource,
   {
-    fetcher,
+    fetcher: transport,
     linuxDoUserAgent,
     requireLinuxDoInitialization,
     nodeSeekUserAgent,
@@ -29,7 +30,7 @@ export function readAccountStatus(
     foreground?: boolean;
   }
 ): Promise<AccountStatusObservation> {
-  const read = () => {
+  const read = (fetcher: Fetcher) => {
     switch (source) {
       case 'linuxdo':
       case 'nodeseek': {
@@ -55,16 +56,9 @@ export function readAccountStatus(
         return readYaohuoAccountStatus({ fetcher, readManagedCookieHeader, signal, identityOnly: yaohuoIdentityOnly });
     }
   };
-  return read().catch((error) => {
-    if (
-      source === 'linuxdo' ||
-      !error ||
-      typeof error !== 'object' ||
-      (error as { reason?: unknown }).reason !== 'http-401'
-    )
-      throw error;
-    return {
-      session: expiredSiteSession(source)
-    };
+  if (source === 'linuxdo') return read(transport);
+  return read(rejectUnauthorizedResponse(source, transport)).catch((error: unknown) => {
+    if (!isRawUnauthorized(error)) throw error;
+    return { session: expiredSiteSession(source) };
   });
 }

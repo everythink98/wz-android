@@ -1,6 +1,10 @@
 import { HTMLElement, TextNode, type Node } from 'node-html-parser';
 
-export function withHtmlWorkBudget<T>(budget: number, run: () => T, root?: HTMLElement): { result: T; reads: number } {
+export function withHtmlWorkBudget<T>(
+  budget: number,
+  run: (register: (root: HTMLElement) => void) => T,
+  root?: HTMLElement
+): { result: T; reads: number } {
   let reads = 0;
   let registering = false;
   const known = new WeakSet<Node>();
@@ -39,7 +43,6 @@ export function withHtmlWorkBudget<T>(budget: number, run: () => T, root?: HTMLE
         for (const key of ['rawTagName', 'parentNode', 'childNodes']) {
           const descriptor = Object.getOwnPropertyDescriptor(node, key);
           if (!descriptor || !('value' in descriptor)) continue;
-          ownDescriptors.push([node, key, descriptor]);
           Object.defineProperty(node, key, {
             configurable: descriptor.configurable,
             enumerable: descriptor.enumerable,
@@ -54,28 +57,30 @@ export function withHtmlWorkBudget<T>(budget: number, run: () => T, root?: HTMLE
               }
             }
           });
+          ownDescriptors.push([node, key, descriptor]);
         }
       }
     } finally {
       registering = previous;
     }
   };
-  for (const key of ['querySelector', 'querySelectorAll', 'getAttribute']) {
-    const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, key);
-    if (!descriptor || typeof descriptor.value !== 'function') throw new Error(`Missing HTML method ${key}`);
-    prototypeDescriptors.push([key, descriptor]);
-    Object.defineProperty(HTMLElement.prototype, key, {
-      ...descriptor,
-      value(this: HTMLElement, ...args: unknown[]) {
-        if (key === 'getAttribute') tick();
-        else register(this);
-        return Reflect.apply(descriptor.value, this, args);
-      }
-    });
-  }
   try {
+    // Hidden subtrees can be removed by an attribute check before the first selector or root callback.
+    for (const key of ['querySelector', 'querySelectorAll', 'getAttribute', 'hasAttribute']) {
+      const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, key);
+      if (!descriptor || typeof descriptor.value !== 'function') throw new Error(`Missing HTML method ${key}`);
+      Object.defineProperty(HTMLElement.prototype, key, {
+        ...descriptor,
+        value(this: HTMLElement, ...args: unknown[]) {
+          if (key === 'getAttribute') tick();
+          else register(this);
+          return Reflect.apply(descriptor.value, this, args);
+        }
+      });
+      prototypeDescriptors.push([key, descriptor]);
+    }
     if (root) register(root);
-    const result = run();
+    const result = run(register);
     return { result, reads };
   } finally {
     for (const [node, key, descriptor] of ownDescriptors.reverse()) Object.defineProperty(node, key, descriptor);
@@ -86,19 +91,35 @@ export function withHtmlWorkBudget<T>(budget: number, run: () => T, root?: HTMLE
 export function withHtmlDecodedInputBudget<T>(budget: number, run: () => T) {
   const descriptor = Object.getOwnPropertyDescriptor(TextNode.prototype, 'text');
   if (!descriptor?.get) throw new Error('Expected the real TextNode text decoder');
+  const rawDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'rawText');
+  if (!rawDescriptor?.get) throw new Error('Expected the real HTMLElement text reader');
   const decode = descriptor.get;
+  const readRaw = rawDescriptor.get;
   let units = 0;
+  const charge = (text: string) => {
+    units += text.length;
+    if (units > budget) throw new Error(`HTML text processing exceeded ${budget} UTF-16 units`);
+  };
   Object.defineProperty(TextNode.prototype, 'text', {
     ...descriptor,
     get(this: TextNode) {
-      units += this.rawText.length;
-      if (units > budget) throw new Error(`HTML entity decoding exceeded ${budget} UTF-16 units`);
+      charge(this.rawText);
       return decode.call(this);
     }
   });
   try {
+    // A subtree read can flatten every descendant again even without going through TextNode.text.
+    Object.defineProperty(HTMLElement.prototype, 'rawText', {
+      ...rawDescriptor,
+      get(this: HTMLElement) {
+        const raw = readRaw.call(this);
+        charge(raw);
+        return raw;
+      }
+    });
     return { result: run(), units };
   } finally {
     Object.defineProperty(TextNode.prototype, 'text', descriptor);
+    Object.defineProperty(HTMLElement.prototype, 'rawText', rawDescriptor);
   }
 }

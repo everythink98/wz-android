@@ -1,10 +1,15 @@
+import { ManagedWebViewSession } from '@/ui/AppWebView';
 import { Modal } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { AccountVerificationPage, type AccountVerificationPageProps } from './components/AccountVerificationPage';
+import {
+  AccountVerificationPage,
+  type AccountVerificationPageProps,
+  type VerificationBrowser
+} from './components/AccountVerificationPage';
 import { memo, useCallback, type RefObject } from 'react';
 import type { WebView } from 'react-native-webview';
-import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
-import type { Stage2ResultMessage } from '@/platform/network/customLoginScripts';
+import type { LoginNavigationHandlers } from '@/domain/session/loginNavigation';
+import type { Stage2ResultMessage } from './customLoginScripts';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { MemoizedLinuxDoVerifyModal } from './components/LinuxDoVerifyModal';
 import { NodeImageAuthModal } from './components/NodeImageAuthModal';
@@ -31,7 +36,7 @@ const MemoizedLinuxDoCreditAuthModal = memo(LinuxDoCreditAuthModal);
 const MemoizedNodeImageAuthModal = memo(NodeImageAuthModal);
 
 type AccountHostsView = {
-  recoveryPanel: import('./useVerificationController').LinuxDoRecoveryPanel;
+  recoveryPanel: import('./linuxDoOperation').LinuxDoRecoveryPanel;
   inlineRecovery?: import('@/ui/navigation/LoginWebViewModal').InlineLoginWebView;
   nodeSeekChecking: boolean;
   checkNodeSeekLoginAndRetry: () => unknown;
@@ -66,6 +71,7 @@ export type AccountHostsProps = {
   blockedMessage: string;
   encryptedDns?: boolean;
   credentials: ReturnType<typeof useAccountCredentialController>;
+  openWebLogin: (site: 'linuxdo' | 'nodeseek', fill: boolean) => void;
   customLogin?: CustomLoginController;
   verificationPage?: AccountVerificationPageProps;
   logouts?: {
@@ -73,12 +79,7 @@ export type AccountHostsProps = {
     onResult: (result: Stage2ResultMessage) => void;
     canSubmit: () => boolean | 'already-sent';
   }[];
-  loginNavigation: Record<
-    'linuxdo' | 'nodeimage' | 'nodeseek' | 'yaohuo',
-    (request: LoginNavigationRequest) => boolean
-  > & {
-    linuxdoOAuth?: (request: LoginNavigationRequest) => boolean;
-  };
+  loginNavigation: LoginNavigationHandlers;
   nodeImage: ReturnType<typeof useNodeImageAuthController>;
   linuxDoCredit: ReturnType<typeof useLinuxDoCreditAuthController>;
   storePanel?: ReturnType<typeof useStoreAccess>['panel'];
@@ -95,6 +96,7 @@ export function AccountHosts({
   blockedMessage,
   encryptedDns,
   credentials,
+  openWebLogin,
   customLogin,
   verificationPage,
   logouts,
@@ -113,7 +115,7 @@ export function AccountHosts({
   const nodeSeekBlock = blockedMessage || authSurfaceBlockMessages.nodeseek || '';
 
   const { clearLinuxDoCookie, clearLogin } = loginClear;
-  const { openAccountLogin, retireCredentialFillDocument } = credentials;
+  const { retireCredentialFillDocument } = credentials;
   const { changeNodeSeekLoginPanel, checkNodeSeekLoginAndRetry } = view;
 
   const handleClearLinuxDoCookie = useCallback(() => {
@@ -123,7 +125,7 @@ export function AccountHosts({
     (attempt: number) => retireCredentialFillDocument('linuxdo', attempt),
     [retireCredentialFillDocument]
   );
-  const handleRequestLinuxDoCredentialFill = useCallback(() => openAccountLogin('linuxdo', true), [openAccountLogin]);
+  const handleRequestLinuxDoCredentialFill = useCallback(() => openWebLogin('linuxdo', true), [openWebLogin]);
 
   const handleCheckNodeSeekLogin = useCallback(() => {
     void checkNodeSeekLoginAndRetry();
@@ -136,22 +138,24 @@ export function AccountHosts({
     (attempt: number) => retireCredentialFillDocument('nodeseek', attempt),
     [retireCredentialFillDocument]
   );
-  const handleRequestNodeSeekCredentialFill = useCallback(() => openAccountLogin('nodeseek', true), [openAccountLogin]);
+  const handleRequestNodeSeekCredentialFill = useCallback(() => openWebLogin('nodeseek', true), [openWebLogin]);
 
   const browserMessages = useHiddenBrowserFetchController(session);
 
-  const verificationBrowser = (target?: string) =>
-    target === 'yaohuo'
+  const verificationBrowser = (target?: string): VerificationBrowser => ({
+    encryptedDns,
+    ...(target === 'yaohuo'
       ? { activeDocumentRef: view.yaohuoDocumentRef }
       : target === 'nodeseek'
         ? { userAgent: view.nodeSeekWebViewUserAgent, commitUserAgent: view.commitNodeSeekWebViewUserAgent }
-        : { userAgent: view.linuxDoWebViewUserAgent, commitUserAgent: view.commitLinuxDoWebViewUserAgent };
+        : { userAgent: view.linuxDoWebViewUserAgent, commitUserAgent: view.commitLinuxDoWebViewUserAgent })
+  });
   const customLoginLinuxDoActive = Boolean(customLogin?.visible && customLogin.site === 'linuxdo');
   const customLoginNodeSeekActive = Boolean(customLogin?.visible && customLogin.site === 'nodeseek');
   const customLoginSessionSummary = customLogin?.site ? accountSessionViewModels[customLogin.site].summaryLabel : '';
 
   return (
-    <>
+    <ManagedWebViewSession.Provider value={Boolean(encryptedDns)}>
       {customLogin ? (
         <UnifiedLoginModal
           controller={customLogin}
@@ -184,6 +188,7 @@ export function AccountHosts({
         <CleanAuthSubmitWebView
           key={logout.request.attemptId}
           userAgent={verificationBrowser(logout.request.site).userAgent}
+          action="logout"
           request={logout.request}
           onResult={logout.onResult}
           canSubmit={logout.canSubmit}
@@ -285,6 +290,6 @@ export function AccountHosts({
         onSetLoading={view.setLoadingLoginPage}
         onWebViewState={nodeSeekLogin.recordNodeSeekLoginWebViewState}
       />
-    </>
+    </ManagedWebViewSession.Provider>
   );
 }

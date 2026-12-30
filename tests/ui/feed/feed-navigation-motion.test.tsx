@@ -41,15 +41,17 @@ afterEach(() => {
 
 function FeedNavigationHarness({
   onFeedSourceChange,
+  busy = true,
   sources = ['v2ex']
 }: {
   onFeedSourceChange: (source: FeedSource) => void;
+  busy?: boolean;
   sources?: Source[];
 }) {
   const [feedSource, setFeedSource] = useState<FeedSource>('all');
   return (
     <FeedScreen
-      busy
+      busy={busy}
       categories={[{ source: 'v2ex', id: 'qna', name: '问与答' }]}
       categoryFilter=""
       feedHasMore={false}
@@ -79,6 +81,12 @@ function FeedNavigationHarness({
 }
 
 describe('Feed navigation motion', () => {
+  it('exposes the retained feed marker on the scroll view used by Android stack transitions', async () => {
+    const view = await render(<FeedNavigationHarness busy={false} onFeedSourceChange={jest.fn()} />);
+    const marked = view.root?.queryAll((node) => node.props.nativeID === 'wz-retained-feed-scroll');
+    expect(marked?.map((node) => node.type)).toEqual(['RCTScrollView']);
+  });
+
   it('moves the indicator and aligned label emphasis with native progress before committing the source', async () => {
     const onFeedSourceChange = jest.fn();
     const view = await render(<FeedNavigationHarness onFeedSourceChange={onFeedSourceChange} />);

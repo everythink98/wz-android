@@ -1,34 +1,27 @@
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
-import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { elementText } from '@/domain/forum/html';
 import {
   type TopicDraft,
   topicEditConflict,
   validateTopicEdit,
   type TopicEditResult
 } from '@/domain/forum/topicComposer';
-import { fetchWithTimeout, withRequestBeforeSend } from '@/platform/network/request';
+import { fetchWithTimeout, readTextResponse, withRequestBeforeSend } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
-import {
-  extractYaohuoTopicParts,
-  extractYaohuoUserIdFromHref,
-  isYaohuoRequestUrl,
-  queryValue,
-  requireYaohuoRequestUrl,
-  yaohuoBoardFromListLink,
-  yaohuoReceiptTip,
-  yaohuoReplyForm
-} from './protocol';
+import { extractYaohuoUserIdFromHref, isYaohuoRequestUrl, matchesYaohuoParameter, yaohuoEditLink } from './protocol';
 import { yaohuoLoginRequirementReason } from './sessionParser';
 import {
   parseYaohuoEditForm,
+  parseYaohuoTopicReceipt,
   readTopicFormPage,
   setTopicContent,
   yaohuoTopicReceiptTarget,
+  yaohuoTipTopic,
   type TopicFormOptions,
   type TopicFormPage
 } from './topicForm';
-import { yaohuoTopicControls } from './topicParser';
+import { yaohuoTopicControls, yaohuoTopicCategoryId } from './topicParser';
 import { matchesYaohuoPasswordForm } from './topicManagement';
 import {
   parseYaohuoTopicPage,
@@ -39,16 +32,10 @@ export { loadYaohuoTopicManagement } from './topicManagement';
 
 const EDIT_PATH = '/bbs/book_view_mod.aspx';
 
-function editFormPath(topic: TopicFormPage, topicId: string) {
-  const { links } = yaohuoTopicControls(topic.root);
+function editFormPath(topic: TopicFormPage, topicId: string, links: ReturnType<typeof yaohuoTopicControls>['links']) {
   for (const link of links) {
-    try {
-      const href = requireYaohuoRequestUrl(link.getAttribute('href') || '', topic.url);
-      const target = new URL(href);
-      if (target.pathname.toLowerCase() === EDIT_PATH && queryValue(target, 'id') === topicId) return href;
-    } catch {
-      // Only same-site editor links can be followed.
-    }
+    const href = yaohuoEditLink(link.getAttribute('href') || '', topicId, topic.url);
+    if (href) return href;
   }
 
   for (const link of links) {
@@ -56,21 +43,7 @@ function editFormPath(topic: TopicFormPage, topicId: string) {
     const managed = parseYaohuoTopicPage(link.getAttribute('href') || '', 'manage', topicId);
     if (managed) return yaohuoTopicPageUrl({ ...managed, mode: 'edit' });
   }
-  let classId = yaohuoReplyForm(topic.root, topicId, topic.url)?.fields.get('classid');
-  if (!classId) {
-    let board;
-    for (const link of links) {
-      const href = link.getAttribute('href') || '';
-      const parts = extractYaohuoTopicParts(href);
-      if (parts.id === topicId && parts.classId && /^[1-9]\d*$/.test(parts.classId)) {
-        classId = parts.classId;
-        break;
-      }
-      if (!board && link.closest('.Postinfo, .subtitle, .post-navigation'))
-        board = yaohuoBoardFromListLink(href, topic.url);
-    }
-    classId ||= board;
-  }
+  const classId = yaohuoTopicCategoryId(topic.root, topicId, topic.url, links, 'edit');
   return `${EDIT_PATH}?action=go&id=${topicId}&siteid=1000${classId ? `&classid=${classId}` : ''}&lpage=1`;
 }
 
@@ -78,13 +51,10 @@ async function editForm(options: TopicFormOptions & { topicId: string; identityK
   const { topicId, identityKey } = options;
   if (!/^\d+$/.test(topicId)) throw new Error('帖子 ID 不正确');
   const topic = await readTopicFormPage('edit', `/bbs-${topicId}.html`, options);
-  const authorHref =
-    topic.root
-      .querySelector('div.subtitle a[href*="userinfo"], div.subtitle a[href*="touserid"]')
-      ?.getAttribute('href') || '';
-  const authorId = extractYaohuoUserIdFromHref(authorHref);
+  const { links, authorLink } = yaohuoTopicControls(topic.root);
+  const authorId = extractYaohuoUserIdFromHref(authorLink?.getAttribute('href'));
   if (!authorId || identityKey !== `yaohuo:${authorId}`) throw new Error('只能编辑本人主帖');
-  const formPage = await readTopicFormPage('edit', editFormPath(topic, topicId), options);
+  const formPage = await readTopicFormPage('edit', editFormPath(topic, topicId, links), options);
   const page = parseYaohuoTopicPage(formPage.url, 'edit', topicId);
   if (page && matchesYaohuoPasswordForm(formPage.root, formPage.url)) throw new YaohuoEditPasswordRequired(page);
   return parseYaohuoEditForm(formPage, topicId, identityKey);
@@ -107,10 +77,9 @@ export async function editYaohuoTopic(options: TopicFormOptions & { draft: Topic
   if (context.permissions.additionalReward) fields.set('additionalReward', draft.additionalReward || '');
   const unknown = { status: 'unknown', message: '妖火未确认保存结果，请核对最新内容，避免重复追加悬赏' } as const;
   const dispatch = { mayHaveSent: false };
-  let response: Response;
-  let html: string;
+  let receipt;
   try {
-    response = await fetchWithTimeout(
+    receipt = await fetchWithTimeout(
       action,
       withBrowserFetchIntent(
         {
@@ -125,44 +94,46 @@ export async function editYaohuoTopic(options: TopicFormOptions & { draft: Topic
         },
         { owner: 'write', priority: 'write' }
       ),
-      { ...options, fetcher: withRequestBeforeSend(options.fetcher, () => undefined, dispatch) }
+      { ...options, fetcher: withRequestBeforeSend(options.fetcher, () => undefined, dispatch) },
+      readTextResponse
     );
-    html = await response.text();
   } catch (error) {
     if (!dispatch.mayHaveSent) throw error;
     return unknown;
   }
+  const { response, text: html } = receipt;
   if (response.status >= 500) return unknown;
   const receiptUrl = new URL(response.url || action);
   if (!isYaohuoRequestUrl(receiptUrl.href)) return unknown;
   if (yaohuoLoginRequirementReason(html, response.url))
     return { status: 'unknown', message: '妖火返回登录或访问验证页，保存结果待核对；不要重复追加悬赏' };
-  const onEditPage =
-    receiptUrl.pathname.toLowerCase() === EDIT_PATH &&
-    (!receiptUrl.searchParams.has('id') || receiptUrl.searchParams.get('id') === target.topicId);
+  if (!matchesYaohuoParameter(receiptUrl.searchParams, 'id', target.topicId, true)) return unknown;
+  const onEditPage = receiptUrl.pathname.toLowerCase() === EDIT_PATH;
   const onTargetPage = receiptUrl.pathname.toLowerCase() === `/bbs-${target.topicId}.html`;
   if (!onEditPage && !onTargetPage) return unknown;
-  const root = parseHtml(html);
-  const tip = yaohuoReceiptTip(root);
-  if (!tip && response.ok && onEditPage && !root.querySelector('form [name="book_title"]')) {
+  const { root, tip, returnedForm, message: text } = parseYaohuoTopicReceipt(html);
+  if (!tip && response.ok && onEditPage && !returnedForm) {
     const topic = yaohuoTopicReceiptTarget(root, 'edit');
     if (topic) return topic.id === target.topicId ? { status: 'saved', message: '修改已保存' } : unknown;
   }
-  const message =
-    elementText(tip) ||
-    (onEditPage && !root.querySelector('form, a[href], nav, blockquote, article') ? textContentFromHtml(html) : '');
+  const message = tip || onEditPage ? text : '';
   if (
     tip &&
     message.length <= 200 &&
+    !/(?:修改|编辑)(?:帖子|主题)?成功/.test(message) &&
     /失败|权限不足|重复提交|错误|禁止|无权|不允许|不能为空|不足|最少|最多/.test(message)
   )
     return { status: 'rejected', message };
   if (
     response.ok &&
     onEditPage &&
+    !returnedForm &&
     /^(?:修改|编辑)(?:帖子|主题)?成功[！!。\s]*(?:跳转中[.。…]*\s*)?(?:返回|查看帖子|查看主题)?$/.test(message)
-  )
+  ) {
+    const topic = yaohuoTipTopic(tip);
+    if (topic === null || (topic && topic.id !== target.topicId)) return unknown;
     return { status: 'saved', message: '修改已保存' };
+  }
   if (!draft.additionalReward && response.ok) {
     try {
       const latest = await loadYaohuoTopicEditContext(target);

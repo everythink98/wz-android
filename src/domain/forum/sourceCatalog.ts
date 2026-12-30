@@ -1,41 +1,31 @@
-import { isForumHost } from './topicLinkIdentity.cjs';
+import { roots } from './topicLinkIdentity.cjs';
+export { sourceForForumHost, isNodeSeekHost } from './topicLinkIdentity.cjs';
 
-export type TopicActionCapability =
-  | 'create-topic'
-  | 'reply'
-  | 'like'
-  | 'boost'
-  | 'bookmark'
-  | 'edit-topic'
-  | 'edit-reply'
-  | 'delete-topic'
-  | 'delete-reply'
-  | 'vote'
-  | 'manage-poll'
-  | 'upload'
-  | 'pay';
-
+// 站点可以贡献公开阅读，但登录、消息和每种写权限分别声明。
 export const sourceCatalog = {
   v2ex: {
-    baseUrl: 'https://www.v2ex.com',
+    profilePath: '/member/',
+    baseUrl: `https://www.${roots.v2ex}`,
     label: 'V2EX',
     family: 'v2ex',
     feedFilter: 'v2ex',
+    sortOrder: 3,
     managedSession: false,
     notifications: false,
-    searchFilter: 'v2ex',
     replyLookup: 'local',
-    topicActions: [],
-    sortOrder: 3
+    topicActions: []
   },
   linuxdo: {
-    baseUrl: 'https://linux.do',
+    profilePath: '/u/',
+    baseUrl: `https://${roots.linuxdo}`,
     label: 'linux.do',
     family: 'discourse',
     feedFilter: 'discourse',
+    sortOrder: 2,
+    verificationHosts: ['cdk.linux.do', 'connect.linux.do'],
+    cookieHosts: ['www.linux.do', 'connect.linux.do', 'cdk.linux.do', 'credit.linux.do'],
     managedSession: true,
     notifications: true,
-    searchFilter: 'discourse',
     replyLookup: 'remote',
     topicActions: [
       'create-topic',
@@ -48,17 +38,19 @@ export const sourceCatalog = {
       'delete-reply',
       'vote',
       'upload'
-    ],
-    sortOrder: 2
+    ]
   },
   nodeseek: {
-    baseUrl: 'https://www.nodeseek.com',
+    profilePath: '/space/',
+    baseUrl: `https://www.${roots.nodeseek}`,
     label: 'NodeSeek',
     family: 'nodeseek',
     feedFilter: 'nodeseek',
+    sortOrder: 1,
+    verificationHosts: [roots.nodeseek],
+    cookieHosts: [roots.nodeseek],
     managedSession: true,
     notifications: true,
-    searchFilter: 'nodeseek',
     replyLookup: 'local',
     topicActions: [
       'create-topic',
@@ -71,93 +63,70 @@ export const sourceCatalog = {
       'manage-poll',
       'upload',
       'pay'
-    ],
-    sortOrder: 1
+    ]
   },
   yaohuo: {
-    baseUrl: 'https://www.yaohuo.me',
+    profilePath: '/bbs/userinfo.aspx?touserid=',
+    baseUrl: `https://www.${roots.yaohuo}`,
     label: '妖火',
     family: 'yaohuo',
     feedFilter: 'none',
+    sortOrder: 4,
+    verificationHosts: [roots.yaohuo],
+    cookieHosts: [roots.yaohuo],
     managedSession: true,
     notifications: true,
-    searchFilter: 'yaohuo',
     replyLookup: 'local',
-    topicActions: ['create-topic', 'reply', 'bookmark', 'edit-topic', 'delete-topic', 'delete-reply', 'vote', 'upload'],
-    sortOrder: 4
+    topicActions: ['create-topic', 'reply', 'bookmark', 'edit-topic', 'delete-topic', 'delete-reply', 'vote', 'upload']
   }
-} as const;
+} as const satisfies Record<keyof typeof roots, object>;
+type Catalog = typeof sourceCatalog;
+export type Source = keyof Catalog;
+type Where<T> = { [S in Source]: Catalog[S] extends T ? S : never }[Source];
+export type TopicActionCapability = Catalog[Source]['topicActions'][number];
+export type SessionSource = Where<{ managedSession: true }>;
+export type NotificationSource = Where<{ notifications: true }>;
+export type DiscourseSource = Where<{ family: 'discourse' }>;
+export type FeedFilterSource = Exclude<Source, Where<{ feedFilter: 'none' }>>;
+type Creator = { [S in Source]: 'create-topic' extends Catalog[S]['topicActions'][number] ? S : never }[Source];
+type Candidate = Source | null | undefined;
 
-export type Source = keyof typeof sourceCatalog;
-
-type TopicCreationSite = {
-  [Site in Source]: 'create-topic' extends (typeof sourceCatalog)[Site]['topicActions'][number] ? Site : never;
-}[Source];
-
-export function isTopicCreationSource(source: string): source is TopicCreationSite {
-  return sourceValues.some((site) => site === source && sourceSupportsTopicAction(site, 'create-topic'));
+export function forumUserUrl(source: Source, id: string) {
+  const site = sourceCatalog[source];
+  return site.baseUrl + site.profilePath + encodeURIComponent(id);
 }
 
+export function isSessionSource(source: Candidate): source is SessionSource {
+  return !!source && sourceCatalog[source].managedSession;
+}
+export function isNotificationSource(source: Candidate): source is NotificationSource {
+  return !!source && sourceCatalog[source].notifications;
+}
+export function isDiscourseSource(source: Candidate): source is DiscourseSource {
+  return !!source && sourceCatalog[source].family === 'discourse';
+}
+export function isFeedFilterSource(source: Candidate): source is FeedFilterSource {
+  return !!source && sourceCatalog[source].feedFilter !== 'none';
+}
 export function supportsRemoteReply(source: Source) {
   return sourceCatalog[source].replyLookup === 'remote';
 }
-
-export type DiscourseSource = {
-  [Site in Source]: (typeof sourceCatalog)[Site]['family'] extends 'discourse' ? Site : never;
-}[Source];
-export type FeedFilterSource = {
-  [Site in Source]: (typeof sourceCatalog)[Site]['feedFilter'] extends 'none' ? never : Site;
-}[Source];
-export type SessionSource = {
-  [Site in Source]: (typeof sourceCatalog)[Site]['managedSession'] extends true ? Site : never;
-}[Source];
-export type NotificationSource = {
-  [Site in Source]: (typeof sourceCatalog)[Site]['notifications'] extends true ? Site : never;
-}[Source];
-
-export const sourceValues = (Object.keys(sourceCatalog) as Source[]).sort(
-  (left, right) => sourceCatalog[left].sortOrder - sourceCatalog[right].sortOrder
+export function sourceSupportsTopicAction(source: Candidate, action: TopicActionCapability) {
+  return !!source && sourceCatalog[source].topicActions.some((value) => value === action);
+}
+export function supportsTopicEditing(source: Source, isPrivateMessage?: boolean) {
+  return sourceSupportsTopicAction(source, 'edit-topic') && !(source === 'linuxdo' && isPrivateMessage);
+}
+export function isTopicCreationSource(source: string): source is Creator {
+  return Object.hasOwn(sourceCatalog, source) && sourceSupportsTopicAction(source as Source, 'create-topic');
+}
+export const defaultSourceOrder: readonly Source[] = Object.keys(sourceCatalog) as Source[];
+export const sourceValues = [...defaultSourceOrder].sort(
+  (a, b) => sourceCatalog[a].sortOrder - sourceCatalog[b].sortOrder
 );
-
+export const sessionSources = sourceValues.filter(isSessionSource);
+export const notificationSources = sourceValues.filter(isNotificationSource);
+export const topicCreationSources = sourceValues.filter(isTopicCreationSource);
 export function sourcesInCatalogOrder(sources: readonly Source[]) {
-  return sourceValues.filter((source) => sources.includes(source));
-}
-
-const forumHosts = sourceValues.map((source) => ({
-  source,
-  rootHost: new URL(sourceCatalog[source].baseUrl).hostname.replace(/^www\./, '')
-}));
-
-export function sourceForForumHost(hostname: string): Source | null {
-  return forumHosts.find(({ rootHost }) => isForumHost(hostname, rootHost))?.source ?? null;
-}
-
-export const sessionSources = sourceValues.filter(
-  (source): source is SessionSource => sourceCatalog[source].managedSession
-);
-
-export const notificationSources = sourceValues.filter(
-  (source): source is NotificationSource => sourceCatalog[source].notifications
-);
-
-export function isDiscourseSource(source: Source | null | undefined): source is DiscourseSource {
-  return Boolean(source && sourceCatalog[source].family === 'discourse');
-}
-
-export function isFeedFilterSource(source: Source | null | undefined): source is FeedFilterSource {
-  return Boolean(source && sourceCatalog[source].feedFilter !== 'none');
-}
-
-export function isSessionSource(source: Source | null | undefined): source is SessionSource {
-  return Boolean(source && sourceCatalog[source].managedSession);
-}
-
-export function isNotificationSource(source: Source | null | undefined): source is NotificationSource {
-  return Boolean(source && sourceCatalog[source].notifications);
-}
-
-export { isNodeSeekHost } from './topicLinkIdentity.cjs';
-
-export function sourceSupportsTopicAction(source: Source | null | undefined, action: TopicActionCapability) {
-  return Boolean(source && (sourceCatalog[source].topicActions as readonly TopicActionCapability[]).includes(action));
+  return sourceValues.filter((site) => sources.includes(site));
 }

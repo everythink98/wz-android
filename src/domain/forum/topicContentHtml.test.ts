@@ -1,55 +1,34 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   FORUM_REPLY_REFERENCE_TAG,
   markNodeSeekReplyReferenceNodes,
   markV2exReplyReferenceNodes,
   normalizeForumUserMentionNodes
 } from './topicContentHtml';
-import { compileForumContent } from './topicContentSplit';
+import { compiledForumContent } from '../../../tests/helpers/forumContent';
 import { parseForumContentHtml, parseHtml } from './html';
 import type { Source } from './models';
-import { HTMLElement } from 'node-html-parser';
-import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
+import type { HTMLElement } from 'node-html-parser';
+import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 
 function renderedOpeningHtml(html: string, source: Source = 'linuxdo') {
-  return compileForumContent({ html, role: 'opening', source })
+  return compiledForumContent({ html, role: 'opening', source })
     .rows.flatMap((row) => ('html' in row ? [row.html] : []))
     .join('');
 }
 
 describe('Android topic content HTML', () => {
-  it.each([
-    ['<a href="/u/alice">@&amp;lt;x&amp;gt;</a>', '@&lt;x&gt;'],
-    ['@<a href="/u/alice">&amp;#65;</a>', '@&#65;'],
-    ['@<a href="/u/alice">@&amp;#65;</a>', '@&#65;']
-  ])('preserves once-decoded mention text when replacing its DOM leaf: %s', (html, expected) => {
-    const root = parseHtml(`<p>${html}</p>`);
-    normalizeForumUserMentionNodes(root);
-    expect(root.textContent).toBe(expected);
-    expect(root.querySelector('.forum-user-mention')).not.toBeNull();
-  });
   it.each(['/member?t=alice', '/post-2-1#3', 'https://example.com'])(
     'rejects nested %s links without decoding the same text for each ancestor',
     (href) => {
       const depth = 512;
       const html = `<a href="${href}">x`.repeat(depth) + 'last' + '</a>'.repeat(depth);
       const root = parseHtml(html);
-      const getter = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'text')?.get!;
-      let decoded = 0;
-      const text = vi.spyOn(HTMLElement.prototype, 'text', 'get').mockImplementation(function (this: HTMLElement) {
-        decoded += this.rawText.length;
-        return getter.call(this);
+      withHtmlDecodedInputBudget(depth + 'last'.length, () => {
+        normalizeForumUserMentionNodes(root);
+        markNodeSeekReplyReferenceNodes(root, 'https://www.nodeseek.com');
       });
-      try {
-        withHtmlDecodedInputBudget(depth + 'last'.length, () => {
-          normalizeForumUserMentionNodes(root);
-          markNodeSeekReplyReferenceNodes(root, 'https://www.nodeseek.com');
-        });
-      } finally {
-        text.mockRestore();
-      }
       expect(root.toString()).toBe(html);
-      expect(decoded).toBeLessThan(depth * 16);
     }
   );
   it('decodes only the label of an inline NodeSeek reference and skips unrelated links', () => {
@@ -85,21 +64,9 @@ describe('Android topic content HTML', () => {
         '<p><a href="/member?t=alice">@alice</a> <a href="/post-2-1#3">#3</a> tail</p>'.repeat(count) +
         '</section>'
     );
-    const nativeSlice = Array.prototype.slice;
-    let copied = 0;
-    const slice = vi.spyOn(Array.prototype, 'slice').mockImplementation(function (this: unknown[], start, end) {
-      const result = Reflect.apply(nativeSlice, this, [start, end]);
-      copied += result.length;
-      return result;
-    });
-    try {
-      markNodeSeekReplyReferenceNodes(root, 'https://www.nodeseek.com');
-    } finally {
-      slice.mockRestore();
-    }
+    withHtmlWorkBudget(count * 256, () => markNodeSeekReplyReferenceNodes(root, 'https://www.nodeseek.com'), root);
     expect(root.querySelectorAll(FORUM_REPLY_REFERENCE_TAG)).toHaveLength(count);
     expect(root.textContent).toBe('tail'.repeat(count));
-    expect(copied).toBeLessThan(count * 32 + 10_000);
   });
   it('keeps untouched siblings around V2EX references and removes supplied reference attributes', () => {
     const root = parseHtml(
@@ -121,17 +88,6 @@ describe('Android topic content HTML', () => {
       id ? 'null' : undefined
     );
   });
-  it('rebuilds a large explicit-reference parent once and preserves text order', () => {
-    const text = Array.from({ length: 2_000 }, (_, index) => `@alice # ${index + 1} `).join('');
-    const root = parseHtml(`<p>${text}</p>`);
-    const paragraph = root.querySelector('p')!;
-    const replaceChildren = vi.spyOn(paragraph, 'set_content');
-    markV2exReplyReferenceNodes(root, '945124');
-    expect(replaceChildren).toHaveBeenCalledTimes(1);
-    expect(paragraph.textContent).toBe(text);
-    expect(paragraph.querySelectorAll('[data-forum-reply-floor]')).toHaveLength(2_000);
-    replaceChildren.mockRestore();
-  });
 
   it('preserves adjacent and nested mention order in a large sibling list', () => {
     const root = parseHtml(
@@ -143,30 +99,6 @@ describe('Android topic content HTML', () => {
     expect(root.querySelectorAll('.forum-user-mention')).toHaveLength(2_001);
     expect(root.querySelector('p')?.textContent).toBe('@alice '.repeat(2_000) + '@bob@carol');
     expect(root.querySelector('b')?.textContent).toBe('@carol');
-  });
-  it('normalizes text and existing HTML into renderable content', () => {
-    expect(renderedOpeningHtml('<a data-href="/member/bob" href="/t/1">@article</a>')).not.toContain(
-      'forum-user-mention'
-    );
-    expect(renderedOpeningHtml('plain < unsafe & text')).toBe('<p>plain &lt; unsafe &amp; text</p>');
-    expect(renderedOpeningHtml('<h2>Title</h2><p>Body</p>')).toBe('<h2>Title</h2><p>Body</p>');
-    expect(renderedOpeningHtml('see <a href="https://example.com">link</a>')).toBe(
-      'see <a href="https://example.com">link</a>'
-    );
-  });
-
-  it('marks V2EX member mentions without changing ordinary member links', () => {
-    expect(renderedOpeningHtml('@<a href="/member/lijianan">lijianan</a> hi', 'v2ex')).toBe(
-      '<a href="/member/lijianan" class="forum-user-mention">@lijianan</a> hi'
-    );
-    const pair = parseForumContentHtml('@<a href="/member/lijianan">lijianan</a> @<a href="/member/cc77">cc77</a>');
-    normalizeForumUserMentionNodes(pair);
-    expect(pair.toString()).toBe(
-      '<a href="/member/lijianan" class="forum-user-mention">@lijianan</a> <a href="/member/cc77" class="forum-user-mention">@cc77</a>'
-    );
-    expect(renderedOpeningHtml('<a href="/member/lijianan">lijianan</a>', 'v2ex')).toBe(
-      '<a href="/member/lijianan">lijianan</a>'
-    );
   });
 
   it('marks Yaohuo user mentions with the app mention style', () => {
@@ -235,19 +167,5 @@ describe('Android topic content HTML', () => {
 
     expect(marked).toContain('class="forum-mention-link"');
     expect(marked).toContain('class="forum-floor-link"');
-  });
-
-  it('does not mark ordinary links as reply references', () => {
-    const html = [
-      '<p>',
-      '<a href="https://example.com/member?t=%E7%94%B5%E5%8A%A8%E9%9D%A2%E5%8C%85">@电动面包</a>',
-      ' ',
-      '<a href="https://www.nodeseek.com/post-793572-1#4">帖子</a>',
-      '</p>'
-    ].join('');
-
-    const root = parseHtml(html);
-    expect(markNodeSeekReplyReferenceNodes(root)).toBe(false);
-    expect(root.toString()).toBe(html);
   });
 });

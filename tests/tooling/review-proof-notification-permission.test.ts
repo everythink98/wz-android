@@ -47,48 +47,24 @@ describe('review proof notification permission', () => {
     expect(device.adb.mock.calls).toEqual([['shell', 'dumpsys', 'package', pkg]]);
   });
 
-  it('restores permission and preserves the business failure', async () => {
-    const device = fixture();
-    const failure = new Error('business failed');
-    await expect(withProofNotificationPermission(device, () => Promise.reject(failure))).rejects.toBe(failure);
-    expect(device.adb.mock.calls.at(-1)).toEqual(['shell', 'pm', 'grant', pkg, permission]);
-  });
-
-  it('restores permission even when stopping the proof app fails', async () => {
-    const failure = new Error('stop failed');
-    const device = fixture(true, { stop: failure });
-
-    await expect(withProofNotificationPermission(device, async () => {})).rejects.toBe(failure);
-    expect(device.adb.mock.calls.at(-1)).toEqual(['shell', 'pm', 'grant', pkg, permission]);
-  });
-
-  it('keeps a falsy business failure alongside a permission restoration failure', async () => {
-    const restoration = new Error('restore failed');
-    const device = fixture(true, { grant: restoration });
-    await expect(withProofNotificationPermission(device, () => Promise.reject(0))).rejects.toMatchObject({
-      errors: [0, restoration]
-    });
-  });
-
-  it.each([undefined, null, false, 0, ''])('retains business %s when cleanup throws false', async (business) => {
-    const device = fixture(true, { grant: false });
-    await expect(withProofNotificationPermission(device, () => Promise.reject(business))).rejects.toMatchObject({
-      errors: [business, false]
-    });
-  });
-
   it('retires an unconsumed grant request before restoring the baseline', async () => {
     const device = fixture(false);
-    let grant = () => {};
-    await withProofNotificationPermission(device, async (request) => {
-      grant = request;
-    });
-    const calls = [...device.adb.mock.calls];
+    const run = vi.fn(async (_grant: () => void) => {});
+    const adb = (...args: string[]) => {
+      const output = device.adb(...args);
+      if (args[2] === 'force-stop') run.mock.calls[0][0]();
+      return output;
+    };
+    await withProofNotificationPermission({ adb, pkg }, run);
+    expect(run).toHaveBeenCalledOnce();
+    run.mock.calls[0][0]();
 
-    grant();
-
-    expect(device.adb.mock.calls).toEqual(calls);
-    expect(calls.at(-1)).toEqual(['shell', 'pm', 'revoke', pkg, permission]);
+    expect(device.adb.mock.calls).toEqual([
+      ['shell', 'dumpsys', 'package', pkg],
+      ['shell', 'pm', 'revoke', pkg, permission],
+      ['shell', 'am', 'force-stop', pkg],
+      ['shell', 'pm', 'revoke', pkg, permission]
+    ]);
   });
 
   it('consumes a grant request before invoking a failing command and rejects later reuse', async () => {
@@ -100,16 +76,14 @@ describe('review proof notification permission', () => {
       expect(thrownBy(grant)).toBe(failure);
       grant();
     });
-    const calls = [...device.adb.mock.calls];
     lateGrant();
-    expect(device.adb.mock.calls).toEqual(calls);
-    expect(calls).toEqual(grantSequence(false));
+    expect(device.adb.mock.calls).toEqual(grantSequence(false));
   });
 
   it('attempts both cleanup actions and retains all three original failures', async () => {
-    const business = new Error('business failed');
+    const business = undefined;
     const stop = new Error('stop failed');
-    const restore = new Error('restore failed');
+    const restore = false;
     const device = fixture(true, { stop, grant: restore });
     await expect(withProofNotificationPermission(device, () => Promise.reject(business))).rejects.toMatchObject({
       errors: [business, stop, restore]

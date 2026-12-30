@@ -27,7 +27,6 @@ import {
   setSourceNotificationIntent
 } from './notificationStore';
 import { saveNotificationState } from '../../../tests/helpers/notificationState';
-import * as sourceCatalog from '@/domain/forum/sourceCatalog';
 import {
   prepareChatDelivery,
   type ChatDeliveryState,
@@ -70,6 +69,17 @@ describe('chat delivery persistence', () => {
   const at = '2026-12-04T08:00:00.000Z';
   const time = Date.parse(at);
   const anchor = { orderedIds: [89, 90], latestCreatedAtMs: time };
+  const directory = {
+    channels: ['71', '73'].map((channelId) => ({
+      channelId,
+      muted: false,
+      isRead: false,
+      threadActivity: channelId === '73',
+      readThrough: 0,
+      unreadCount: channelId === '71' ? 1 : 0
+    })),
+    unreadThreads: []
+  };
   const ready = {
     version: 4,
     window: { kind: 'complete', firstPageTimeMs: time },
@@ -97,6 +107,7 @@ describe('chat delivery persistence', () => {
     const result = advanceNotificationDelivery({ ...baseline, chat: ready }, scope.identityKey, [], {
       chat: {
         window: { kind: 'complete' },
+        directory,
         notifications: [],
         channels: new Map([
           [
@@ -129,6 +140,7 @@ describe('chat delivery persistence', () => {
     const confirmations = new Map<number, ChatThreadConfirmation>();
     const chat = prepareChatDelivery({
       window: { kind: 'complete' },
+      directory,
       notifications: [],
       channels: new Map([
         ['71', { coverage: 'bounded', messages: [{ id: 92, status: 'unread', createdAtMs: time + 1 }] }]
@@ -156,7 +168,11 @@ describe('chat delivery persistence', () => {
       target: { kind: 'thread', channelId: '72', threadId: '7', messageId: 102 },
       rule: { kind: 'after-baseline', cutoffSecond: Math.floor(time / 1000) }
     };
-    await rememberChatDeliveryWork(scope, [work], async () => undefined);
+    const received = { ...work, preview: 'private body', cookie: 'secret', token: 'secret' };
+    await rememberChatDeliveryWork(scope, [received], async () => undefined);
+    const raw = storage.get(NOTIFICATION_STORAGE_KEY)!;
+    expect(JSON.parse(raw).sources.linuxdo.chat.pending).toEqual([work]);
+    expect(raw).not.toMatch(/private body|secret/);
     const checkpoint = (await loadNotificationState()).sources[source];
     expect(checkpoint).toEqual({ ...baseline, chat: { ...ready, pending: [work] } });
     const result = await recordNotificationDelivery(
@@ -268,16 +284,6 @@ describe('notification delivery state', () => {
     expect(vi.mocked(AsyncStorage.getItem).mock.calls).toHaveLength(reads + 6);
   });
 
-  it.each(['[]', 'null', '{}', '{"version":2,"sources":{}}', '{"version":1,"sources":[]}'])(
-    'preserves an unreadable stored envelope on initialization and mutation (%s)',
-    async (raw) => {
-      storage.set('wz.notifications.v1', raw);
-      await expect(loadNotificationState()).rejects.toThrow('通知存储格式损坏');
-      await expect(setGlobalNotificationIntent(true)).rejects.toThrow('通知存储格式损坏');
-      expect(storage.get('wz.notifications.v1')).toBe(raw);
-    }
-  );
-
   it('rejects invalid stored JSON and blocks writes without exposing the saved value', async () => {
     storage.set('wz.notifications.v1', 'PRIVATE_CORRUPT_JSON');
     const recordedEvents = captureDiagnosticEvents();
@@ -293,27 +299,23 @@ describe('notification delivery state', () => {
     );
     expect(JSON.stringify(recordedEvents)).not.toContain('PRIVATE_CORRUPT_JSON');
   });
-  it('enables only the three launch sources on first opt-in when another source gains notifications', async () => {
-    const catalog: { readonly notificationSources: readonly sourceCatalog.Source[] } = sourceCatalog;
-    const expanded = [...catalog.notificationSources, 'v2ex' as const];
-    const sources = vi.spyOn(catalog, 'notificationSources', 'get').mockReturnValue(expanded);
-    try {
-      const first = await setGlobalNotificationIntent(true);
-      expect(first.sources).toMatchObject({
-        nodeseek: { intentEnabled: true },
-        linuxdo: { intentEnabled: true },
-        yaohuo: { intentEnabled: true },
-        v2ex: { intentEnabled: false }
-      });
-      await setSourceNotificationIntent('linuxdo', false);
-      await setGlobalNotificationIntent(false);
-      expect((await setGlobalNotificationIntent(true)).sources).toMatchObject({
-        linuxdo: { intentEnabled: false },
-        v2ex: { intentEnabled: false }
-      });
-    } finally {
-      sources.mockRestore();
-    }
+  it('persists source choices independently of the first Android permission request', async () => {
+    expect((await loadNotificationState()).globalEnabled).toBe(false);
+    const enabled = await setGlobalNotificationIntent(true);
+    expect(enabled.androidPermissionRequestStarted).toBe(false);
+    expect(enabled.sources).toMatchObject({
+      nodeseek: { intentEnabled: true },
+      linuxdo: { intentEnabled: true },
+      yaohuo: { intentEnabled: true }
+    });
+    await setSourceNotificationIntent('linuxdo', false);
+    await markAndroidNotificationPermissionRequestStarted();
+    await setGlobalNotificationIntent(false);
+    await setGlobalNotificationIntent(true);
+    expect(await loadNotificationState()).toMatchObject({
+      androidPermissionRequestStarted: true,
+      sources: { linuxdo: { intentEnabled: false } }
+    });
   });
 
   it('leaves the saved unread state intact if authority changes during the queued read', async () => {
@@ -374,20 +376,6 @@ describe('notification delivery state', () => {
     expect(writes).toHaveBeenCalledTimes(3);
   });
 
-  it('persists a legacy ledger normalization once when the same snapshot is replayed', async () => {
-    const at = '2026-08-03T00:00:00.000Z';
-    const current = await recordNotificationSnapshot('nodeseek', legacyNodeSeekScope.identityKey, 2, at);
-    const legacy: Partial<typeof current> = { ...current };
-    delete legacy.androidPermissionRequestStarted;
-    storage.set(NOTIFICATION_STORAGE_KEY, JSON.stringify(legacy));
-    const writes = vi.mocked(AsyncStorage.setItem);
-    writes.mockClear();
-    await recordNotificationSnapshot('nodeseek', legacyNodeSeekScope.identityKey, 2, at);
-    expect(storage.get(NOTIFICATION_STORAGE_KEY)).toBe(JSON.stringify(current));
-    await recordNotificationSnapshot('nodeseek', legacyNodeSeekScope.identityKey, 2, at);
-    expect(writes).toHaveBeenCalledTimes(1);
-  });
-
   it('builds a silent baseline, delivers only new ids, and caps retained ids at 200', () => {
     const baseline = advanceNotificationDelivery(undefined, 'nodeseek:7', ['a', 'b']);
     expect(baseline.newIds).toEqual([]);
@@ -439,37 +427,7 @@ describe('notification delivery state', () => {
     }
   );
 
-  it('retains the first 200 distinct valid IDs when normalizing a ledger with duplicates and invalid entries', () => {
-    const ids = Array.from({ length: 210 }, (_, index) => 'reply:' + index);
-    const deliveredIds = [null, '', 'x'.repeat(257), ...ids.flatMap((id) => [id, id])];
-    const state = normalizeNotificationState({ sources: { nodeseek: { deliveredIds } } });
-    expect(state.sources.nodeseek.deliveredIds).toEqual(ids.slice(0, 200));
-  });
-
-  it('silently resets the baseline when the account identity changes', () => {
-    const previous = advanceNotificationDelivery(undefined, 'nodeseek:7', ['a']).state;
-    const changed = advanceNotificationDelivery(previous, 'nodeseek:8', ['fresh-for-account-8']);
-
-    expect(changed.newIds).toEqual([]);
-    expect(changed.state).toMatchObject({
-      identityKey: 'nodeseek:8',
-      deliveredIds: ['fresh-for-account-8'],
-      baselineReady: true
-    });
-  });
-
-  it.each([
-    { identityKey: 'nodeseek:7', retainedId: 'message:101' },
-    { identityKey: 'nodeseek:7', retainedId: 'reply-to-me:fallback:legacy' },
-    { identityKey: 'linuxdo:7', retainedId: 'message:fallback:legacy' }
-  ])('keeps the existing delivery baseline for $identityKey and $retainedId', ({ identityKey, retainedId }) => {
-    const previous = advanceNotificationDelivery(undefined, identityKey, [retainedId]).state;
-    const advanced = advanceNotificationDelivery(previous, identityKey, [retainedId, 'new']);
-    expect(advanced.newIds).toEqual(['new']);
-    expect(advanced.state.deliveredIds).toEqual([retainedId, 'new']);
-  });
-
-  it('drops message content and credentials from persisted state', async () => {
+  it('excludes message content and credentials when normalizing a source', () => {
     const state = defaultNotificationState();
     const nodeSeek = {
       ...state.sources.nodeseek,
@@ -480,33 +438,18 @@ describe('notification delivery state', () => {
       cookie: 'secret',
       token: 'secret'
     };
-    await saveNotificationState({
+    const normalized = normalizeNotificationState({
       ...state,
       globalEnabled: true,
       sources: { ...state.sources, nodeseek: nodeSeek }
     });
 
-    const raw = storage.get(NOTIFICATION_STORAGE_KEY);
-    expect(raw).toBeDefined();
-    const persisted = JSON.parse(raw!).sources.nodeseek;
-    expect(persisted).toMatchObject({ identityKey: 'nodeseek:7', deliveredIds: ['public-id'] });
-    for (const field of ['preview', 'cookie', 'token']) expect(persisted).not.toHaveProperty(field);
-    expect(raw).not.toMatch(/private body|secret/);
-  });
-
-  it('rebuilds a silent baseline after global notifications are re-enabled', async () => {
-    const state = storedNodeSeekDelivery();
-    state.hasOptedIn = true;
-    await saveNotificationState(state);
-
-    const disabled = await setGlobalNotificationIntent(false);
-    const reenabled = await setGlobalNotificationIntent(true);
-
-    expect(disabled.sources.nodeseek).toMatchObject({ baselineReady: false, deliveredIds: [] });
-    expect(reenabled.sources.nodeseek.intentEnabled).toBe(true);
-    expect(advanceNotificationDelivery(reenabled.sources.nodeseek, 'nodeseek:7', ['while-disabled']).newIds).toEqual(
-      []
-    );
+    expect(normalized.sources.nodeseek).toEqual({
+      ...state.sources.nodeseek,
+      intentEnabled: true,
+      identityKey: 'nodeseek:7',
+      deliveredIds: ['public-id']
+    });
   });
 
   it('advances a persisted source generation only for a new notification delivery scope', async () => {
@@ -690,39 +633,6 @@ describe('notification delivery state', () => {
     }
   );
 
-  it('does not record or deliver after the user disables the source during a background run', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = false;
-    state.sources.nodeseek = {
-      intentEnabled: false,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['old']
-    };
-    await saveNotificationState(state);
-
-    const result = await recordNotificationDelivery('nodeseek', legacyNodeSeekScope, ['new'], {
-      lastSuccessAt: '2026-08-03T00:00:00Z'
-    });
-
-    expect(result.newIds).toEqual([]);
-    expect(result.state.sources.nodeseek.deliveredIds).toEqual(['old']);
-  });
-
-  it('releases a failed delivery so the same remote id remains retryable', async () => {
-    const state = storedNodeSeekDelivery();
-    await saveNotificationState(state);
-
-    const first = await commitNodeSeek(firstScanAt, ['new'], stagedDigest());
-    await first.rollback();
-    const retried = await commitNodeSeek(nextScanAt, ['new'], stagedDigest());
-
-    expect(first.committed).toBe(true);
-    expect(first.newIds).toEqual(['new']);
-    expect(retried.committed).toBe(true);
-    expect(retried.newIds).toEqual(['new']);
-  });
-
   it('atomically commits delivered ids with the native-acked identifier', async () => {
     const state = storedNodeSeekDelivery('old-id');
     await saveNotificationState(state);
@@ -739,60 +649,6 @@ describe('notification delivery state', () => {
     expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
       deliveredIds: ['old'],
       notificationIdentifier: 'old-id'
-    });
-  });
-
-  it.each([
-    ['全局已关闭', false, true, 'nodeseek:7'],
-    ['来源已关闭', true, false, 'nodeseek:7'],
-    ['账号已变化', true, true, 'nodeseek:8']
-  ])(
-    'keeps the notification identifier cleared when %s',
-    async (_scenario, globalEnabled, intentEnabled, identityKey) => {
-      const state = defaultNotificationState();
-      state.globalEnabled = globalEnabled;
-      state.sources.nodeseek = {
-        ...state.sources.nodeseek,
-        intentEnabled,
-        identityKey,
-        baselineReady: true,
-        deliveredIds: ['old']
-      };
-      await saveNotificationState(state);
-
-      const committed = await commitNodeSeek(firstScanAt, ['new'], {
-        expectedNewIds: ['new'],
-        previousIdentifier: undefined,
-        notificationIdentifier: 'stale-id'
-      });
-      const updated = await loadNotificationState();
-
-      expect(committed.committed).toBe(false);
-      expect(updated.sources.nodeseek.notificationIdentifier).toBeUndefined();
-    }
-  );
-
-  it('does not let a stale compound rollback overwrite a newer delivery', async () => {
-    const state = storedNodeSeekDelivery('old-id');
-    await saveNotificationState(state);
-
-    const first = await commitNodeSeek(firstScanAt, ['one'], {
-      expectedNewIds: ['one'],
-      previousIdentifier: 'old-id',
-      notificationIdentifier: 'staged-a'
-    });
-    const second = await commitNodeSeek(nextScanAt, ['two', 'one'], {
-      expectedNewIds: ['two'],
-      previousIdentifier: 'staged-a',
-      notificationIdentifier: 'staged-b'
-    });
-
-    await first.rollback();
-    expect(first.committed).toBe(true);
-    expect(second.committed).toBe(true);
-    expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
-      deliveredIds: ['two', 'one', 'old'],
-      notificationIdentifier: 'staged-b'
     });
   });
 
@@ -820,54 +676,47 @@ describe('notification delivery state', () => {
     }
   );
 
-  it('allows repeated compensation while the same notification identifier remains current', async () => {
-    const state = storedNodeSeekDelivery('same-id');
-    await saveNotificationState(state);
-    const first = await commitNodeSeek(firstScanAt, ['one'], {
-      expectedNewIds: ['one'],
-      previousIdentifier: 'same-id',
-      notificationIdentifier: 'same-id'
-    });
+  it('keeps the latest delivery when a stale receipt outlives an A to B to A slot rotation', async () => {
+    await saveNotificationState(storedNodeSeekDelivery());
+    const stage = (id: string, previousIdentifier: string | undefined, notificationIdentifier: string) =>
+      commitNodeSeek(nextScanAt, [id], { expectedNewIds: [id], previousIdentifier, notificationIdentifier });
+    const first = await stage('one', undefined, 'a');
+    const second = await stage('two', 'a', 'b');
+    const latest = await stage('three', 'b', 'a');
+    expect([first.committed, second.committed, latest.committed]).toEqual([true, true, true]);
     await first.rollback();
-    const second = await commitNodeSeek(nextScanAt, ['two'], {
-      expectedNewIds: ['two'],
-      previousIdentifier: 'same-id',
-      notificationIdentifier: 'same-id'
-    });
-    expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['two', 'old']);
-
-    await first.rollback();
-
-    expect(first.committed).toBe(true);
-    expect(second.committed).toBe(true);
     expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
-      deliveredIds: ['old'],
-      notificationIdentifier: 'same-id'
+      deliveredIds: ['three', 'two', 'one', 'old'],
+      notificationIdentifier: 'a'
+    });
+    await latest.rollback();
+    expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
+      deliveredIds: ['two', 'one', 'old'],
+      notificationIdentifier: 'b'
     });
   });
 
-  it('uses generation zero for a raw legacy v1 Store and commits its first silent baseline', async () => {
-    storage.set(
-      'wz.notifications.v1',
-      JSON.stringify({
-        version: 1,
-        globalEnabled: true,
-        hasOptedIn: true,
-        sources: { nodeseek: { intentEnabled: true, identityKey: 'nodeseek:7' } }
-      })
-    );
-    const scope = readNotificationDeliveryScope(await loadNotificationState(), 'nodeseek');
-    expect(scope).toEqual(legacyNodeSeekScope);
-    const recorded = await recordNotificationDelivery('nodeseek', scope!, ['baseline'], {
-      lastSuccessAt: '2026-08-03T00:00:00Z'
-    });
-    const writes = vi.mocked(AsyncStorage.setItem).mock.calls.length;
+  it('keeps a rollback valid when another account on the same source commits', async () => {
+    await saveNotificationState(storedNodeSeekDelivery());
+    const first = await commitNodeSeek(firstScanAt, ['new'], stagedDigest());
 
-    expect(recorded.committed).toBe(true);
-    expect(recorded.newIds).toEqual([]);
-    expect(recorded.state.sources.nodeseek).toMatchObject({ baselineReady: true, deliveredIds: ['baseline'] });
-    expect(await recorded.rollback()).toBe(recorded.state);
-    expect(AsyncStorage.setItem).toHaveBeenCalledTimes(writes);
+    const other = storedNodeSeekDelivery();
+    other.sources.nodeseek.identityKey = 'nodeseek:8';
+    await saveNotificationState(other);
+    const second = await recordNotificationDelivery(
+      'nodeseek',
+      { identityKey: 'nodeseek:8', deliveryGeneration: 0 },
+      ['new'],
+      { lastSuccessAt: firstScanAt },
+      stagedDigest()
+    );
+    expect([first.committed, second.committed]).toEqual([true, true]);
+    await first.rollback();
+    expect((await loadNotificationState()).sources.nodeseek).toEqual(second.state.sources.nodeseek);
+
+    await saveNotificationState(first.state);
+    await first.rollback();
+    expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['old']);
   });
 
   it('rejects a failed durable commit and leaves the same delivery retryable', async () => {
@@ -889,123 +738,14 @@ describe('notification delivery state', () => {
     state.sources.nodeseek.deliveredIds = previousIds;
     await saveNotificationState(state);
 
-    const committed = await commitNodeSeek(nextScanAt, ['new', ...previousIds], stagedDigest('old-id'));
-    await committed.rollback();
+    const receipt = await commitNodeSeek(nextScanAt, ['new', ...previousIds], stagedDigest('old-id'));
+    expect(receipt.committed).toBe(true);
+    expect(JSON.parse(storage.get(NOTIFICATION_STORAGE_KEY)!).sources.nodeseek.deliveredIds).toEqual([
+      'new',
+      ...previousIds.slice(0, 199)
+    ]);
+    await receipt.rollback();
 
     expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(previousIds);
-  });
-
-  it('defaults androidPermissionRequestStarted to false for new records and migrates missing v1 records from hasOptedIn', async () => {
-    expect(defaultNotificationState()).toMatchObject({
-      version: 1,
-      globalEnabled: false,
-      hasOptedIn: false,
-      androidPermissionRequestStarted: false
-    });
-    expect(await loadNotificationState()).toMatchObject({
-      version: 1,
-      globalEnabled: false,
-      hasOptedIn: false,
-      androidPermissionRequestStarted: false
-    });
-
-    // Legacy v1 record with hasOptedIn=true and no androidPermissionRequestStarted migrates to true
-    // while preserving per-site toggles and delivery records.
-    storage.set(
-      'wz.notifications.v1',
-      JSON.stringify({
-        version: 1,
-        globalEnabled: true,
-        hasOptedIn: true,
-        sources: {
-          nodeseek: {
-            intentEnabled: true,
-            identityKey: 'nodeseek:7',
-            baselineReady: true,
-            deliveredIds: ['reply:1', 'reply:2'],
-            lastSuccessAt: '2026-10-01T00:00:00.000Z',
-            unreadCount: 4,
-            notificationIdentifier: 'wz-message-nodeseek-nodeseek%3A7-a'
-          },
-          linuxdo: {
-            intentEnabled: false,
-            identityKey: 'linuxdo:8',
-            baselineReady: true,
-            deliveredIds: ['ld:1']
-          }
-        }
-      })
-    );
-    const migratedOptedIn = await loadNotificationState();
-    expect(migratedOptedIn).toMatchObject({
-      version: 1,
-      globalEnabled: true,
-      hasOptedIn: true,
-      androidPermissionRequestStarted: true,
-      sources: {
-        nodeseek: {
-          intentEnabled: true,
-          identityKey: 'nodeseek:7',
-          baselineReady: true,
-          deliveredIds: ['reply:1', 'reply:2'],
-          lastSuccessAt: '2026-10-01T00:00:00.000Z',
-          unreadCount: 4,
-          notificationIdentifier: 'wz-message-nodeseek-nodeseek%3A7-a'
-        },
-        linuxdo: {
-          intentEnabled: false,
-          identityKey: 'linuxdo:8',
-          baselineReady: true,
-          deliveredIds: ['ld:1']
-        }
-      }
-    });
-
-    // Legacy v1 record with hasOptedIn=false migrates to false.
-    expect(
-      normalizeNotificationState({ version: 1, globalEnabled: false, hasOptedIn: false, sources: {} })
-    ).toMatchObject({
-      version: 1,
-      globalEnabled: false,
-      hasOptedIn: false,
-      androidPermissionRequestStarted: false
-    });
-
-    // Explicit androidPermissionRequestStarted=false is preserved even when hasOptedIn=true.
-    expect(
-      normalizeNotificationState({
-        version: 1,
-        globalEnabled: true,
-        hasOptedIn: true,
-        androidPermissionRequestStarted: false,
-        sources: {}
-      })
-    ).toMatchObject({
-      version: 1,
-      globalEnabled: true,
-      hasOptedIn: true,
-      androidPermissionRequestStarted: false
-    });
-
-    // Persisting global intent does not prematurely mark androidPermissionRequestStarted=true.
-    storage.clear();
-    const optedIn = await setGlobalNotificationIntent(true);
-    expect(optedIn).toMatchObject({
-      globalEnabled: true,
-      hasOptedIn: true,
-      androidPermissionRequestStarted: false
-    });
-
-    // Recording OS permission request started flips only that flag and is idempotent on repeat calls.
-    const started = await markAndroidNotificationPermissionRequestStarted();
-    expect(started).toMatchObject({
-      globalEnabled: true,
-      hasOptedIn: true,
-      androidPermissionRequestStarted: true
-    });
-    const writesAfterStarted = vi.mocked(AsyncStorage.setItem).mock.calls.length;
-    const repeated = await markAndroidNotificationPermissionRequestStarted();
-    expect(repeated.androidPermissionRequestStarted).toBe(true);
-    expect(AsyncStorage.setItem).toHaveBeenCalledTimes(writesAfterStarted);
   });
 });

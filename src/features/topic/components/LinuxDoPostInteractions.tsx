@@ -27,13 +27,18 @@ import {
   type LayoutRectangle
 } from 'react-native';
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
+import { useDraftState } from '@/ui/hooks/useDraftState';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useQuery } from '@tanstack/react-query';
 import { useFlashListContext, useLayoutState } from '@shopify/flash-list';
 import { ChevronDown, Rocket, Smile, X } from 'lucide-react-native';
 import { useReducedMotion } from 'react-native-reanimated';
 import type { DiscourseBoost, Reply, TopicDetail, UserReference } from '@/domain/forum/models';
-import { discourseBoostStats } from '@/domain/forum/discourseInteractions';
+import {
+  discourseBoostStats,
+  DISCOURSE_BOOST_LIMITS,
+  BOOSTS_DISABLED_MESSAGE
+} from '@/domain/forum/discourseInteractions';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { errorMessage } from '@/platform/network/errors';
@@ -345,25 +350,28 @@ export function LinuxDoBoosts({ post }: { post: Post }) {
   );
 }
 
+export function addBoostAction(post: Post, decisionFor: InteractionContext['decisionFor']) {
+  if (!post.commentId || post.siteExtension?.boosts?.length) return;
+  const state = boostControlState(decisionFor({ action: 'boost', target: post }));
+  if (state !== 'hidden') return { postId: post.commentId, pending: state === 'pending' };
+}
+
 export function LinuxDoBoostButton({
-  post,
+  action,
   ...props
 }: Omit<ComponentProps<typeof DetailActionButton>, 'icon' | 'label' | 'accessibilityLabel' | 'onPress'> & {
-  post: Post;
+  action: ReturnType<typeof addBoostAction>;
 }) {
   const context = useContext(Context);
-  const postId = post.commentId;
-  if (!context || !postId || post.siteExtension?.boosts?.length) return null;
-  const boost = boostControlState(context.decisionFor({ action: 'boost', target: post }));
-  if (boost === 'hidden') return null;
+  if (!context || !action) return null;
   return (
     <DetailActionButton
       {...props}
       icon={Rocket}
       label="加电"
       accessibilityLabel="添加加电"
-      disabled={props.disabled || boost === 'pending'}
-      onPress={() => context.openBoostComposer(postId)}
+      disabled={props.disabled || action.pending}
+      onPress={() => context.openBoostComposer(action.postId)}
     />
   );
 }
@@ -372,17 +380,12 @@ type ReactionPickerSelection = { postId: number; x: number; y: number };
 type ReactionPickerRequest = { selection: ReactionPickerSelection };
 type ReactionPickerState = { picker: ReactionPickerSelection | null; request: ReactionPickerRequest | null };
 function useReactionPicker() {
-  const current = useRef<ReactionPickerState>({ picker: null, request: null });
-  const [snapshot, setSnapshot] = useState(current.current);
-  const publish = useCallback((next: ReactionPickerState) => {
-    current.current = next;
-    setSnapshot(next);
-  }, []);
+  const [snapshot, current, publish] = useDraftState<ReactionPickerState>({ picker: null, request: null });
   const open = useCallback(
     (selection: ReactionPickerSelection) => publish({ ...current.current, picker: selection }),
-    [publish]
+    [current, publish]
   );
-  const close = useCallback(() => publish({ ...current.current, picker: null }), [publish]);
+  const close = useCallback(() => publish({ ...current.current, picker: null }), [current, publish]);
   const choose = useCallback(
     async (id: string, react: TopicActionsController['reactToPost']) => {
       const selected = current.current.picker;
@@ -399,7 +402,7 @@ function useReactionPicker() {
         if (current.current.request === request) publish({ ...current.current, request: null });
       }
     },
-    [publish]
+    [current, publish]
   );
   return { picker: snapshot.picker, reactionBusy: snapshot.request !== null, open, close, choose };
 }
@@ -570,6 +573,7 @@ export function LinuxDoPostInteractionsProvider({
   const content = actions.boostComposer?.content ?? presentedBoost?.composer.content ?? '';
   const stats = discourseBoostStats(content, emojiUrls);
   const unknown = boostDecision?.reason === 'verify';
+  const canSendBoost = !unknown && boostDecision?.allowed && config?.boostsEnabled && !error && stats.valid;
   const reactionDecision = currentPost && actions.decisionFor({ action: 'like', target: currentPost });
   const canReact = reactionDecision?.allowed && reactionDecision.reason !== 'verify';
   const chooseReaction = (id: string) => choosePickerReaction(id, actions.reactToPost);
@@ -650,9 +654,7 @@ export function LinuxDoPostInteractionsProvider({
         containerStyle={styles.sheetLayer}
         contentStyle={styles.sheetContent}
         dark={theme.dark}
-        onOpenChange={(open) => {
-          if (!open) actions.closeBoostComposer();
-        }}
+        onOpenChange={() => actions.closeBoostComposer()}
       >
         {() =>
           presentedBoost ? (
@@ -675,11 +677,11 @@ export function LinuxDoPostInteractionsProvider({
                   value={content}
                   onChangeText={actions.changeBoostContent}
                   autoFocus
-                  maxLength={1000}
+                  maxLength={DISCOURSE_BOOST_LIMITS.rawLength}
                   editable={boostDecision?.reason !== 'pending'}
                   returnKeyType="send"
                   onSubmitEditing={() => {
-                    if (stats.valid && boostDecision?.allowed && !unknown) void actions.submitBoost();
+                    if (canSendBoost) void actions.submitBoost();
                   }}
                 />
                 {emojiPickerOpen ? (
@@ -712,7 +714,9 @@ export function LinuxDoPostInteractionsProvider({
                   </View>
                 ) : null}
                 {unknown ? <Text style={styles.error}>提交结果尚未确认，请先核对，勿重复发送。</Text> : null}
-                {!unknown && boostTarget && !boostDecision?.allowed && boostDecision?.reason !== 'pending' ? (
+                {!unknown && !error && config?.boostsEnabled === false ? (
+                  <Text style={styles.muted}>{BOOSTS_DISABLED_MESSAGE}</Text>
+                ) : !unknown && boostTarget && !boostDecision?.allowed && boostDecision?.reason !== 'pending' ? (
                   <Text style={styles.muted}>当前内容无法继续加电</Text>
                 ) : null}
                 <View style={styles.footer}>
@@ -728,10 +732,9 @@ export function LinuxDoPostInteractionsProvider({
                         setEmojiPickerOpen((value) => !value);
                       }}
                     />
-                    <Text
-                      style={[stats.length > 16 || stats.emojiCount > 5 ? styles.error : styles.muted, tabularNumbers]}
-                    >
-                      {stats.length}/16 · 表情 {stats.emojiCount}/5
+                    <Text style={[stats.length && !stats.valid ? styles.error : styles.muted, tabularNumbers]}>
+                      {stats.length}/{DISCOURSE_BOOST_LIMITS.length} · 表情 {stats.emojiCount}/
+                      {DISCOURSE_BOOST_LIMITS.emojiCount}
                     </Text>
                   </View>
                   {unknown && boostTarget?.commentId ? (
@@ -749,7 +752,7 @@ export function LinuxDoPostInteractionsProvider({
                       variant="solid"
                       label={boostDecision?.reason === 'pending' ? '发送中' : '发送加电'}
                       loading={boostDecision?.reason === 'pending'}
-                      disabled={!stats.valid || !boostDecision?.allowed || isPending}
+                      disabled={!canSendBoost}
                       onPress={() => void actions.submitBoost()}
                     />
                   )}

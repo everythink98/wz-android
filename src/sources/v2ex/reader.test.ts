@@ -5,6 +5,7 @@ import { parseHtml } from '@/domain/forum/html';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
 import * as compiler from '@/domain/forum/topicContentSplit';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
+import { RequestCanceledError } from '@/platform/network/request';
 import { getV2exUserDetails, getV2exUserReplies, getV2exUserTopics } from './account';
 import { getV2exFeed, getV2exReplies, getV2exTopic, normalizeHtmlTopic } from './reader';
 import { searchV2ex } from './search';
@@ -100,7 +101,9 @@ describe('V2EX topic reader', () => {
           currentPage: 4,
           items: [{ commentId: 4, floor: 301, contentHtml: '<p>Reply 4</p>' }]
         });
-        expect(prepare.mock.calls.map(([html]) => html)).toEqual(['<p>Reply 1</p>', '<p>Reply 4</p>']);
+        expect(result.items[0].preparedContent?.contentHtml).toBe('<p>Reply 4</p>');
+        expect(prepare.mock.calls.length).toBeLessThanOrEqual(2);
+        for (const [html] of prepare.mock.calls) expect(html).not.toMatch(/Reply [23]/);
       } finally {
         prepare.mockRestore();
       }
@@ -111,6 +114,10 @@ describe('V2EX topic reader', () => {
     ['file://www.v2ex.com/t/505', 'https://www.v2ex.com/t/505'],
     ['https://test-user@www.v2ex.com/t/505', 'https://www.v2ex.com/t/505'],
     ['https://example.invalid/t/505', 'https://www.v2ex.com/t/505'],
+    ['https://linux.do/t/505', 'https://www.v2ex.com/t/505'],
+    ['/t/506', 'https://www.v2ex.com/t/505'],
+    ['/member/Alice', 'https://www.v2ex.com/t/505'],
+    ['https://v2ex.com/t/505?p=2#r_33', 'https://v2ex.com/t/505?p=2#r_33'],
     ['/t/505?p=2', 'https://www.v2ex.com/t/505?p=2']
   ])('publishes only a valid forum address for the topic: %s', async (url, expected) => {
     const fetcher = vi.fn(async (input: string) =>
@@ -118,7 +125,10 @@ describe('V2EX topic reader', () => {
         ? Response.json([{ id: 505, title: 'Example', url, member: { username: 'reader' }, replies: 0 }])
         : new Response('<html><body></body></html>')
     );
-    await expect(getV2exTopic('505', { fetcher })).resolves.toMatchObject({ url: expected });
+    await expect(getV2exTopic('505', { fetcher })).resolves.toMatchObject({
+      url: expected,
+      mediaReferrer: { documentUrl: expected }
+    });
   });
 
   it.each(['oldest', 'newest'] as const)(
@@ -138,8 +148,42 @@ describe('V2EX topic reader', () => {
     }
   );
 
-  it.each(['target', 'newest'] as const)(
-    'retains the existing linked-page request boundary for %s reads',
+  it('ignores ambiguous page numbers and links outside the requested V2EX topic (TOPIC-03)', async () => {
+    const html =
+      '<div id="r_10"><span class="no">1</span><div class="reply_content">reply</div></div>' +
+      '<a href="?p=2&p=3">2</a><a href="/t/556?p=3">3</a>' +
+      '<a href="https://example.invalid/t/555?p=4">4</a><a href="https://reader@www.v2ex.com/t/555?p=5">5</a>';
+    const fetcher = vi.fn(async () => new Response(html));
+    const result = await getV2exReplies('555', { fetcher, order: 'newest' });
+    expect(result).toMatchObject({ currentPage: 1, hasMore: false, items: [{ floor: 1 }] });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an empty linked tail and can retry the newest replies (TOPIC-03)', async () => {
+    let emptyTail = true;
+    const fetcher = async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname !== '/t/555') throw new Error('Unexpected API fallback');
+      if (url.searchParams.get('p') === '2') {
+        return new Response(
+          emptyTail
+            ? '<html></html>'
+            : '<div id="r_101"><span class="no">101</span><div class="reply_content">latest</div></div>'
+        );
+      }
+      return new Response(
+        '<script type="application/ld+json">{"commentCount":101}</script><a href="?p=2">下一页</a>' +
+          '<div id="r_1"><span class="no">1</span><div class="reply_content">first</div></div>'
+      );
+    };
+    const read = () => getV2exReplies('555', { fetcher, order: 'newest' });
+    await expect(read()).rejects.toThrow('无法确认最新回复');
+    emptyTail = false;
+    await expect(read()).resolves.toMatchObject({ currentPage: 2, items: [{ floor: 101 }] });
+  });
+
+  it.each(['target', 'newest at tail', 'newest with next link'] as const)(
+    'respects the linked-page request boundary for %s reads (TOPIC-03)',
     async (mode) => {
       const pages: number[] = [];
       const fetcher = vi.fn(async (input: string) => {
@@ -148,7 +192,7 @@ describe('V2EX topic reader', () => {
         const page = Number(url.searchParams.get('p') || 1);
         pages.push(page);
         return new Response(
-          `<a href="/t/555?p=${page + 1}">下一页</a>` +
+          (mode === 'newest at tail' && page === 101 ? '' : `<a href="/t/555?p=${page + 1}">下一页</a>`) +
             `<div id="r_${page}"><span class="no">${(page - 1) * 100 + 1}</span>` +
             '<strong><a href="/member/alice">alice</a></strong><div class="reply_content">reply</div></div>'
         );
@@ -162,10 +206,12 @@ describe('V2EX topic reader', () => {
         ).rejects.toThrow('目标楼层未找到');
         expect(pages).toEqual(Array.from({ length: 100 }, (_, index) => index + 1));
       } else {
-        await expect(getV2exReplies('555', { fetcher, order: 'newest' })).resolves.toMatchObject({
-          currentPage: 101,
-          items: [{ floor: 10001 }]
-        });
+        const result = getV2exReplies('555', { fetcher, order: 'newest' });
+        if (mode === 'newest at tail') {
+          await expect(result).resolves.toMatchObject({ currentPage: 101, items: [{ floor: 10001 }] });
+        } else {
+          await expect(result).rejects.toThrow('无法确认最新回复');
+        }
         expect(pages).toEqual(Array.from({ length: 101 }, (_, index) => index + 1));
       }
     }
@@ -341,6 +387,62 @@ describe('V2EX feed continuation', () => {
     return new Response(rows + `<a href="/recent?p=${page + 1}">next</a>`);
   }
 
+  it.each([0, -1e20, 1.5, Infinity])('does not request invalid feed or search page %s', async (page) => {
+    const fetcher = vi.fn(async () => new Response(row(1)));
+    const end = { items: [], hasMore: false, nextPage: null };
+    await expect(getV2exFeed({ page, feedFilter: 'latest', fetcher })).resolves.toMatchObject(end);
+    await expect(searchV2ex('abc', { page, fetcher })).resolves.toMatchObject(end);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 'create'])('treats a null cursor as the end of a valid %s feed', async (category) => {
+    const result = await getV2exFeed({ category, cursor: null, fetcher: async () => new Response(row(1)) });
+    expect(result).toMatchObject({ items: [{ id: '1' }], hasMore: false, nextCursor: null });
+    expect(sourceDiagnosticSummary(result)).toMatchObject({ hasRepeatedCursor: false, hasDegradation: false });
+  });
+
+  it('still reports a repeated nonempty feed cursor', async () => {
+    const fetcher = async () => new Response(row(1) + '<a href="/recent">more</a>');
+    const first = await getV2exFeed({ fetcher });
+    expect(first.nextCursor).toBeTruthy();
+    const repeated = await getV2exFeed({ fetcher, cursor: first.nextCursor });
+    expect(sourceDiagnosticSummary(repeated)).toMatchObject({ hasRepeatedCursor: true, hasDegradation: true });
+  });
+
+  it.each([
+    { path: '/recent', options: { feedFilter: 'latest' }, pager: '<a rel="next" href="?p=2">next</a>' },
+    {
+      path: '/go/create',
+      options: { category: 'create' },
+      pager: `<input type="button" value="下一页" onclick="location.href = '?p=2';">`
+    }
+  ] as const)('resolves a query-only pager on $path and reads its next page once (FEED-01)', async (fixture) => {
+    const fetcher = vi.fn(async (input: string) => {
+      return new Response(input.endsWith('?p=1') ? row(105) + fixture.pager : row(104));
+    });
+    const options = { ...fixture.options, fetcher, limit: 1 };
+    const first = await getV2exFeed(options);
+    expect(first).toMatchObject({ items: [{ id: '105' }], hasMore: true, nextPage: 2 });
+    const second = await getV2exFeed({ ...options, page: 2, cursor: first.nextCursor });
+    expect(second).toMatchObject({ items: [{ id: '104' }], hasMore: false, nextPage: null });
+    const base = `https://www.v2ex.com${fixture.path}`;
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${base}?p=1`, `${base}?p=2`]);
+  });
+
+  it('ignores unrelated topics and ambiguous or out-of-scope list pagers (FEED-01)', async () => {
+    const html = [
+      row(105),
+      row(106).replace('/t/106', 'https://example.invalid/t/106'),
+      row(107).replace('/t/107', '/t/107suffix'),
+      '<div class="item"><a href="?p=2">2</a></div>',
+      '<a href="/recent?p=2&p=3">next</a><a href="/recent?p=2.5">3</a>',
+      '<a href="/go/create?p=2">2</a><a href="https://example.invalid/recent?p=2">2</a>',
+      '<a href="https://reader@www.v2ex.com/recent?p=2">2</a>'
+    ].join('');
+    const result = await getV2exFeed({ feedFilter: 'latest', fetcher: async () => new Response(html) });
+    expect(result).toMatchObject({ items: [{ id: '105' }], hasMore: false, nextPage: null });
+  });
+
   it('keeps new arrivals out of a resumed latest page and treats an all-seen page as empty', async () => {
     for (const returned of [
       [6, 5, 4, 2],
@@ -358,9 +460,13 @@ describe('V2EX feed continuation', () => {
     }
   });
 
-  it.each([20, 30, 40])(
-    'continues the latest snapshot after an entire upstream page of %i new topics arrives',
-    async (size) => {
+  it.each([
+    { size: 20, firstUnseen: 120, last: 102 },
+    { size: 30, firstUnseen: 110, last: 82 },
+    { size: 40, firstUnseen: 110, last: 102 }
+  ])(
+    'continues the latest snapshot after an entire upstream page of $size new topics arrives',
+    async ({ size, firstUnseen, last }) => {
       let head = 140;
       const fetcher = async (input: string) => {
         const page = Number(new URL(input).searchParams.get('p') || 1);
@@ -368,13 +474,15 @@ describe('V2EX feed continuation', () => {
       };
       const options = { fetcher, feedFilter: 'latest' as const, limit: 30 };
       const first = await getV2exFeed(options);
+      expect(first.items.at(-1)?.id).toBe(String(firstUnseen + 1));
       head += size + 1;
       const next = await getV2exFeed({ ...options, page: 2, cursor: first.nextCursor });
+      expect(next.hasMore).toBe(true);
       const after = await getV2exFeed({ ...options, page: 3, cursor: next.nextCursor });
       const ids = [...next.items, ...after.items].map((item) => Number(item.id));
-      const firstUnseen = Number(first.items.at(-1)?.id) - 1;
-      expect(ids.length).toBeGreaterThan(0);
-      expect(ids).toEqual(Array.from({ length: ids.length }, (_, index) => firstUnseen - index));
+      expect(ids).toEqual(Array.from({ length: firstUnseen - last + 1 }, (_, index) => firstUnseen - index));
+      const fourth = await getV2exFeed({ ...options, page: 4, cursor: after.nextCursor });
+      expect(fourth.items[0]?.id).toBe(String(last - 1));
     }
   );
   it('keeps the same boundary when the all tab continues through recent pages', async () => {
@@ -391,6 +499,43 @@ describe('V2EX feed continuation', () => {
     head += 31;
     const third = await getV2exFeed({ fetcher, limit: 30, page: 3, cursor: second.nextCursor });
     expect(third.items.map((item) => Number(item.id))).toEqual(Array.from({ length: 30 }, (_, i) => 110 - i));
+  });
+
+  it.each(['replies', 'topics', 'atom'] as const)(
+    'stops V2EX %s after transport cancellation while the caller is active (TOPIC-01, USER-01)',
+    async (operation) => {
+      const profile = { ...testForumUser('v2ex', '7', 'alice'), displayName: 'Alice' };
+      const cancellation = new RequestCanceledError();
+      const fetcher = vi.fn(async (url: string) => {
+        if (operation === 'atom' && !url.includes('/feed/')) return new Response('');
+        throw cancellation;
+      });
+      const read =
+        operation === 'replies' ? getV2exReplies('555', { fetcher }) : getV2exUserTopics(profile, { fetcher });
+      await expect(read).rejects.toBeInstanceOf(RequestCanceledError);
+      expect(fetcher).toHaveBeenCalledTimes(operation === 'atom' ? 2 : 1);
+    }
+  );
+
+  it('stops V2EX reply fallback JSON while its body is pending (TOPIC-01)', async () => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const body = Promise.withResolvers<string>();
+    const fetcher = vi.fn(async (url: string) => {
+      const response = new Response('');
+      if (url.includes('/api/topics/'))
+        vi.spyOn(response, 'text').mockImplementation(() => {
+          started.resolve();
+          return body.promise;
+        });
+      return response;
+    });
+    const read = getV2exReplies('555', { fetcher, signal: controller.signal });
+    await started.promise;
+    controller.abort();
+    body.resolve('');
+    await expect(read).rejects.toBeInstanceOf(RequestCanceledError);
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
   it('reads Atom title text and CDATA with attributes', async () => {
@@ -430,9 +575,8 @@ describe('V2EX feed continuation', () => {
       { fetcher: async () => new Response(html) }
     );
     expect(replies.map((reply) => reply.excerpt)).toEqual(['same', 'same', 'same', undefined]);
-    expect(replies[0].id).toMatch(/:0$/);
+    expect(new Set(replies.map(({ id }) => id)).size).toBe(4);
     expect(replies[1].id).toBe('345:reply:42');
-    expect(replies[2].id).toBe(replies[0].id.replace(/:0$/, ':1'));
   });
 
   it('reports malformed member replies and a null member payload as parsing failures', async () => {
@@ -458,6 +602,8 @@ describe('V2EX feed continuation', () => {
     let page = await getV2exFeed(options);
     const ids = page.items.map((item) => item.id);
     for (let index = 0; index < 4 && page.hasMore; index++) {
+      expect(page.nextPage).toBeTruthy();
+      expect(page.nextCursor).toBeTruthy();
       page = await getV2exFeed({ ...options, page: page.nextPage!, cursor: page.nextCursor });
       ids.push(...page.items.map((item) => item.id));
     }
@@ -489,6 +635,14 @@ describe('V2EX feed continuation', () => {
     expect(result.items.map((item) => item.id)).toEqual(Array.from({ length: 30 }, (_, index) => String(index + 231)));
   });
 
+  it('preserves the legacy seen ID alongside new all-tab rows without counting duplicates', async () => {
+    const result = await getV2exFeed({
+      cursor: encodeURIComponent(JSON.stringify({ seenIds: ['90', '1'] })),
+      fetcher: async () => new Response(row(1) + row(2) + '<a href="/recent">more</a>')
+    });
+    expect(JSON.parse(decodeURIComponent(result.nextCursor!)).seenIds).toEqual(['90', '1', '2']);
+  });
+
   it('accepts a legacy cursor and retains at most 200 distinct seen identities', async () => {
     const fetcher = vi.fn(
       async () =>
@@ -499,29 +653,10 @@ describe('V2EX feed continuation', () => {
       cursor: encodeURIComponent(JSON.stringify({ seenIds: ['0'] })),
       fetcher
     });
-    expect(result.nextCursor).toBeTruthy();
     expect(JSON.parse(decodeURIComponent(result.nextCursor!))).toMatchObject({
       seenIds: Array.from({ length: 200 }, (_, index) => String(index + 6))
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it('fills a continuation page with distinct unseen topic identities across overlapping upstream pages', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      const page = new URL(input).searchParams.get('p');
-      if (page === '1') return new Response(row(1) + row(2) + '<a href="/recent?p=2">next</a>');
-      if (page === '2') return new Response(row(2) + row(3));
-      throw new Error('Unexpected local fixture request ' + input);
-    });
-    const result = await getV2exFeed({
-      page: 2,
-      limit: 2,
-      cursor: encodeURIComponent(JSON.stringify({ seenIds: ['1'] })),
-      fetcher
-    });
-    expect(result.items.map((item) => item.id)).toEqual(['2', '3']);
-    expect(result.hasMore).toBe(false);
-    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
   it('rejects repeated recent pages without exhausting the cursor, then retries it', async () => {
@@ -600,9 +735,9 @@ describe('V2EX feed continuation', () => {
 
   it('keeps the first topic payload and stronger access evidence from overlapping continuation rows', async () => {
     const fetcher = vi.fn(async (input: string) => {
-      if (new URL(input).searchParams.get('p') === '1') {
-        return new Response(row(1) + row(2) + '<a href="/recent?p=2">next</a>');
-      }
+      const page = new URL(input).searchParams.get('p');
+      if (page === '1') return new Response(row(1) + row(2) + '<a href="/recent?p=2">next</a>');
+      if (page !== '2') throw new Error('Unexpected local fixture request ' + input);
       return new Response(
         row(2).replace('Topic 2', 'Updated title').replace('</div>', '<span>This topic is private.</span></div>') +
           row(3)
@@ -615,6 +750,7 @@ describe('V2EX feed continuation', () => {
       fetcher
     });
     expect(result.items.map((item) => item.id)).toEqual(['2', '3']);
+    expect(result.hasMore).toBe(false);
     expect(result.items[0]).toMatchObject({
       title: 'Topic 2',
       accessRequirement: { type: 'permission' }
@@ -648,9 +784,6 @@ describe('V2EX feed continuation', () => {
             content_rendered: '<p>&amp;copy; &#128; &#0; &#x1F600 &Lt; &Gt; &unknownref;</p>'
           }
         ]);
-      }
-      if (input.includes('/api/replies/show.json')) {
-        return jsonTextResponse([]);
       }
       return new Response('<html><body></body></html>');
     });

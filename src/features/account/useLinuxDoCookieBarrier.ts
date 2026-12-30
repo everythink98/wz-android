@@ -115,7 +115,6 @@ export function useLinuxDoCookieBarrier({
     const generation = linuxDoCookies.barrierGeneration;
     void barrier.catch((error) => {
       if (
-        isCancelledError(error) ||
         observation.signal.aborted ||
         owner.aborted ||
         authSurfaceLifetimeRef.current.signal !== owner ||

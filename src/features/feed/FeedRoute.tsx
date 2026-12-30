@@ -2,32 +2,32 @@ import { isTopicCreationSource, type Source } from '@/domain/forum/sourceCatalog
 import { useCallback, useRef } from 'react';
 import { CommonActions, useIsFocused, useNavigation, useScrollToTop } from '@react-navigation/native';
 import type { FlashListRef } from '@shopify/flash-list';
+import { topicKey } from '@/domain/forum/entityKeys';
 import type { Category, Topic } from '@/domain/forum/models';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { RequestReadVerification } from '@/forum/readRecovery';
 import type { FeedReadGateway } from '@/sources/readGateway';
 import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import { dispatchFocusedRoute, useTopicListNavigation } from '@/ui/navigation/appRouteActions';
 import { FeedScreen } from './FeedScreen';
-import { useFeedController } from './useFeedController';
+import { useFeedController, type FeedAccount } from './useFeedController';
 
 export type FeedRouteRuntimeValue = {
   enabledSources: Source[];
-  account: {
+  availableNetwork?: string | null;
+  account: FeedAccount & {
     accountSurfaceActive: boolean;
     readGateway: FeedReadGateway;
-    requestNodeSeekVerification: (message: string, recovery?: ReadRecovery) => void;
-    showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
+    requestReadVerification: RequestReadVerification;
     showYaohuoLogin: (message?: string) => void;
-    requestYaohuoVerification: (message: string, recovery: ReadRecovery) => boolean | void;
   };
   catalogCategories: Category[];
   notify: (message: string) => void;
   onInitialContentReady: () => void;
   topicStateIndex: TopicListItemStateSource;
   reader: {
-    data: ReaderView;
+    data: Pick<ReaderView, 'history' | 'favorites'>;
     loaded: boolean;
   };
 };
@@ -50,16 +50,30 @@ export function FeedRoute() {
   const controller = useFeedController({
     active,
     isAtTop,
+    visibleAnchor(rows) {
+      const list = listRef.current;
+      if (!list) return;
+      const start = list.getFirstItemOffset() - list.getAbsoluteLastScrollOffset();
+      for (let index = 0; index < rows.length; ++index) {
+        const layout = list.getLayout(index);
+        if (!layout || start + layout.y + layout.height <= 0) continue;
+        if (layout.isHeightMeasured) return { key: topicKey(rows[index]), offset: start + layout.y };
+        return;
+      }
+    },
+    restoreAnchor(index, offset) {
+      void listRef.current?.scrollToIndex({ index, viewOffset: offset, viewPosition: 0, animated: false });
+    },
+    availableNetwork: runtime.availableNetwork,
     enabledSources: runtime.enabledSources,
     feedLayoutKey,
     catalogCategories: runtime.catalogCategories,
     accountSurfaceActive: runtime.account.accountSurfaceActive,
+    account: runtime.account,
     notify: runtime.notify,
     readerData: runtime.reader.data,
     readerDataLoaded: runtime.reader.loaded,
-    showLinuxDoVerification: runtime.account.showLinuxDoVerification,
-    showNodeSeekVerification: runtime.account.requestNodeSeekVerification,
-    requestYaohuoVerification: runtime.account.requestYaohuoVerification,
+    requestReadVerification: runtime.account.requestReadVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway
   });
@@ -86,6 +100,8 @@ export function FeedRoute() {
       isRouteFocused={navigation.isFocused}
       onCreateTopic={createTopic}
       busy={controller.feedBusy}
+      accountRecovery={controller.accountRecovery}
+      pinIndex={controller.pinIndex}
       categories={controller.feedCategories}
       categoryFilter={controller.categoryFilter}
       feedHasMore={controller.activeFeedState.hasMore && controller.feedAllowsRemotePagination}
@@ -118,6 +134,7 @@ export function FeedRoute() {
       onOpenTopic={openTopic}
       onReadingFilterChange={controller.setReadingFilter}
       onRefresh={controller.refreshFeed}
+      onRetrySource={controller.retrySource}
       onVerifyLinuxDo={controller.verifyLinuxDoFeed}
     />
   );

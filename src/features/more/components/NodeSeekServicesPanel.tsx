@@ -1,4 +1,4 @@
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { useEffect, useRef, useState } from 'react';
 import { Text, type TextInputInstance, View } from 'react-native';
 import { Activity, CalendarCheck, Check, Dices, Image } from 'lucide-react-native';
@@ -178,7 +178,6 @@ export function NodeSeekServicesPanel({
                 autoComplete="off"
                 autoCorrect={false}
                 placeholder="NodeImage API Key"
-                placeholderTextColor={theme.muted}
                 secureTextEntry
                 value={draft?.value ?? ''}
                 onChange={recordUserInteraction}
@@ -187,7 +186,6 @@ export function NodeSeekServicesPanel({
               <SettingsAction
                 tone="confirm"
                 label={apiKeyBusy ? '保存中' : '保存 Key'}
-                accessibilityLabel={apiKeyBusy ? '保存中' : '保存 Key'}
                 loading={apiKeyBusy}
                 disabled={apiKeyBusy || !draft?.value.trim()}
                 onPress={() => void saveKey(draft)}
@@ -221,11 +219,10 @@ export function NodeSeekAttendancePanel({
 }) {
   const { styles: attendanceStyles, theme } = useReaderThemeStyles(createAttendanceStyles);
   const [pendingMode, setPendingMode] = useState<'normal' | 'random'>('normal');
-  const record = board?.record || (state.kind === 'signed' ? state.record : null);
+  const record = state.kind === 'signed' ? state.record : board?.record;
   const pending = state.kind === 'confirmed-pending' || state.kind === 'result-unknown';
   const working = busy || loading;
   const showCheckInActions = board?.record === null && !record && !pending && !error;
-  const canCheckIn = showCheckInActions && !working;
 
   let status: string;
   if (record) status = `今日已签到 · 获得 ${record.gain} 鸡腿`;
@@ -256,7 +253,7 @@ export function NodeSeekAttendancePanel({
             label="普通签到"
             tone="primary"
             loading={busy && pendingMode === 'normal'}
-            disabled={!canCheckIn}
+            disabled={working}
             onPress={() => {
               setPendingMode('normal');
               onCheckIn(false);
@@ -267,7 +264,7 @@ export function NodeSeekAttendancePanel({
             icon={Dices}
             label="随机签到"
             loading={busy && pendingMode === 'random'}
-            disabled={!canCheckIn}
+            disabled={working}
             onPress={() => {
               setPendingMode('random');
               onCheckIn(true);

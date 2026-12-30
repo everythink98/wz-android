@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 
 import { searchLinuxDo, searchLinuxDoSemantic } from './search';
 
@@ -203,7 +204,6 @@ describe('linux.do search', () => {
 
   async function checkSearchWindows(limit: number, dropped = new Set<number>()) {
     const source = pagedSearch(dropped);
-    const ids: number[] = [];
     let continuation: Awaited<ReturnType<typeof searchLinuxDo>>['continuation'];
     for (const page of [1, 2, 3, 4]) {
       const result = await source.read(page, limit, continuation);
@@ -212,11 +212,8 @@ describe('linux.do search', () => {
       expect(pageIds).toEqual(
         Array.from({ length: limit }, (_, index) => (page - 1) * limit + index + 1).filter((id) => !dropped.has(id))
       );
-      ids.push(...pageIds);
       expect(result).toMatchObject({ hasMore: page * limit < 200, nextPage: page * limit < 200 ? page + 1 : null });
     }
-    expect(ids).toEqual(Array.from({ length: limit * 4 }, (_, index) => index + 1).filter((id) => !dropped.has(id)));
-    expect(new Set(ids).size).toBe(ids.length);
     expect(source.requests).toEqual(limit === 30 ? [1, 2, 3] : [1, 2, 3, 4]);
   }
 
@@ -256,8 +253,9 @@ describe('linux.do search', () => {
     expect(source.requests).toEqual([1, 1]);
   });
 
-  it('retains a nonfinite raw interval without dispatching a search request', async () => {
+  it('stops invalid pages and nonfinite intervals before dispatching a search request', async () => {
     for (const options of [
+      { page: -1e20, limit: 30 },
       { page: Infinity, limit: 30 },
       { page: 1, limit: Infinity }
     ]) {
@@ -271,6 +269,13 @@ describe('linux.do search', () => {
       ).resolves.toMatchObject({ items: [], hasMore: false, nextPage: null });
       expect(fetcher).not.toHaveBeenCalled();
     }
+  });
+
+  it('preserves text that only resembles a callout after removing a marker from a search excerpt', async () => {
+    const data = searchPage([searchTopic(2, true), { ...searchTopic(1), excerpt: '[[!TIP]!note]正文' }], false);
+    const result = await searchLinuxDoSemantic('正文', { fetcher: async () => Response.json(data) });
+    expect(result.items[0]).toMatchObject({ excerpt: '[!note]正文', isAiGenerated: true });
+    expect(sourceDiagnosticSummary(result)).toMatchObject({ candidateCount: 2, validCount: 1, droppedCount: 1 });
   });
 
   it('extracts raw search blurb HTML once while keeping already-normalized topic excerpts and plain titles un-decoded', async () => {

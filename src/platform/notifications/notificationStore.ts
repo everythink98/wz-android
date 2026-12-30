@@ -383,7 +383,7 @@ export function notificationDeliveryAllowed(
   return current !== undefined && ownsNotificationDelivery(current, scope);
 }
 
-export function notificationDeliveryPlanMatches(
+function notificationDeliveryPlanMatches(
   advanced: ReturnType<typeof advanceNotificationDelivery>,
   plan?: Pick<NotificationDeliveryCommit, 'expectedNewIds' | 'previousIdentifier'>
 ) {
@@ -394,6 +394,9 @@ export function notificationDeliveryPlanMatches(
     advanced.newIds.every((id, index) => id === plan.expectedNewIds[index])
   );
 }
+
+// The validated identity includes the source. Android can reuse a slot after two commits.
+const currentDelivery = new Map<string, symbol>();
 
 type DeliveryRecording =
   | { phase: 'uncommitted'; newIds: string[] }
@@ -438,6 +441,11 @@ export function recordNotificationDelivery(
   });
   return operation.then((state) => {
     const receipt = recording;
+    const token = delivery ? Symbol() : undefined;
+    if (receipt.phase === 'committed') {
+      if (token) currentDelivery.set(scope.identityKey, token);
+      else currentDelivery.delete(scope.identityKey);
+    }
     return {
       state,
       newIds: receipt.newIds,
@@ -447,6 +455,7 @@ export function recordNotificationDelivery(
         return updateNotificationState((current) => {
           const sourceState = current.sources[source];
           if (
+            currentDelivery.get(scope.identityKey) !== token ||
             !notificationDeliveryAllowed(current, source, scope) ||
             !sourceState.baselineReady ||
             sourceState.notificationIdentifier !== delivery.notificationIdentifier
@@ -458,6 +467,14 @@ export function recordNotificationDelivery(
             ...receipt.previous,
             notificationIdentifier: delivery.previousIdentifier
           });
+        }).then((restored) => {
+          if (
+            currentDelivery.get(scope.identityKey) === token &&
+            notificationDeliveryAllowed(restored, source, scope)
+          ) {
+            currentDelivery.delete(scope.identityKey);
+          }
+          return restored;
         });
       }
     };

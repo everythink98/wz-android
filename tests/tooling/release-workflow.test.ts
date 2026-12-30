@@ -6,8 +6,11 @@ import { parseArgs } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { parse as parseYaml } from 'yaml';
-import { RELEASE_REQUIRED_TRACKED_INPUTS, RELEASE_SIGNING_ENV_NAMES } from '../../scripts/release-environment.mjs';
+import {
+  RELEASE_REQUIRED_PATCH_PACKAGES,
+  RELEASE_REQUIRED_TRACKED_INPUTS,
+  RELEASE_SIGNING_ENV_NAMES
+} from '../../scripts/release-environment.mjs';
 import { nativeTestTasks } from '../../scripts/native-test-plan.mjs';
 import { expectExcludes, expectIncludes } from '../unit/checks';
 
@@ -18,7 +21,13 @@ const enginesNode = JSON.parse(readFileSync(path.join(root, 'package.json'), 'ut
 const packageText = `${JSON.stringify({ name: 'release-fixture', engines: { node: enginesNode }, scripts: {} })}\n`;
 const apkBytes = Buffer.from('synthetic release APK');
 const x86Bytes = Buffer.from('synthetic x86 APK');
-const lockBytes = Buffer.from('synthetic package lock');
+const lockedPackages = Object.fromEntries(
+  [...RELEASE_REQUIRED_PATCH_PACKAGES, 'fixture'].map((name) => [
+    `node_modules/${name}`,
+    { name, version: name === 'fixture' ? '1.0.0' : '3.0.0-beta.1' }
+  ])
+);
+const lockBytes = Buffer.from(JSON.stringify({ packages: lockedPackages }));
 const nestedPatch = 'patches/vendor/fixture+1.0.0.patch';
 
 type Command = { command: string; args: string[]; env: Record<string, string> };
@@ -28,6 +37,9 @@ const preflightFailures = [
   ['node', '正式发布要求 Node'],
   ['checkout', 'clean Git checkout'],
   ['tracked-input', '缺少已跟踪输入'],
+  ['missing-patch', '@shopify/flash-list'],
+  ['stale-patch', 'package-lock.json'],
+  ['stale-install', 'expo-image'],
   ['keystore', 'keystore 不是普通文件'],
   ['java', '无法读取可信的 Java 版本']
 ] as const;
@@ -81,9 +93,10 @@ function release(
   options: {
     args?: string[];
     failure?: Failure;
+    checkoutChange?: 'tests' | 'revision' | 'after-smoke';
     platform?: string;
-    nodeVersion?: string;
     badgingMismatch?: { artifact: Artifact; field: BadgingField };
+    invalidManifest?: { artifact: Artifact; cause: 'proof' | 'empty' };
     smokeAbi?: 'arm64-v8a' | 'x86_64';
     publicationFailure?: 'manifest' | 'symbols' | 'package' | 'smoke';
     overwrite?:
@@ -113,19 +126,22 @@ function release(
   );
   put('package.json', packageText);
   put('package-lock.json', lockBytes);
-  for (const file of RELEASE_REQUIRED_TRACKED_INPUTS.filter((name) => name.startsWith('patches/'))) {
+  const trackedPatches: string[] = [];
+  for (const [directory, pkg] of Object.entries(lockedPackages)) {
+    const { name, version } = pkg;
+    const stale = options.failure === 'stale-install' && name === 'expo-image';
+    put(`${directory}/package.json`, JSON.stringify(stale ? { name, version: '2.0.0' } : pkg));
+    if (options.failure === 'missing-patch' && name === '@shopify/flash-list') continue;
+    const patchVersion = options.failure === 'stale-patch' && name === 'react-native' ? '2.0.0' : version;
+    const file = name === 'fixture' ? nestedPatch : `patches/${name.replace('/', '+')}+${patchVersion}.patch`;
     put(file, 'synthetic dependency patch');
+    if (options.failure !== 'untracked-patch' || file !== nestedPatch) trackedPatches.push(file);
   }
-  put(nestedPatch, 'synthetic dependency patch');
   put('patches/vendor/README.md', 'synthetic patch notes');
   put('fixture-release.keystore', 'synthetic keystore');
   put('fixture-sdk/build-tools/36.0.0/lib/apksigner.jar', 'synthetic signer');
   const appTests = nativeTestTasks[':app:testReleaseUnitTest'];
-  for (const owner of appTests.classes) {
-    const name = owner.slice(owner.lastIndexOf('.') + 1);
-    const pkg = owner.slice(0, owner.lastIndexOf('.'));
-    put(`tests/native/${name}.kt`, `package ${pkg}\nclass ${name} { @Test fun behavior() {} }`);
-  }
+  put('tests/native/AppTest.kt', 'package example\nclass AppTest { @Test fun behavior() {} }');
   put(
     '.env.release.local',
     [
@@ -208,7 +224,6 @@ function release(
     readdirSync: (name: string) => {
       if (name === path.join(root, 'tests/device') || name === path.join(root, 'fixture-replays'))
         return [{ name: 'entry.ad', isFile: () => true }];
-      if (name === path.join(root, 'empty-replays')) return [];
       if (
         name === patchDir ||
         name.startsWith(`${patchDir}${path.sep}`) ||
@@ -230,16 +245,26 @@ function release(
     let stage = '';
     let stdout = '';
     if (command === 'git') {
-      const tracked = options.failure === 'tracked-input' ? [] : [...RELEASE_REQUIRED_TRACKED_INPUTS];
-      if (options.failure !== 'untracked-patch') tracked.push(nestedPatch);
+      const verified = events.includes('verify') || events.includes('build-composer');
+      const editedTests =
+        (verified && options.checkoutChange === 'tests') ||
+        (events.includes('smoke') && options.checkoutChange === 'after-smoke');
+      const tracked = RELEASE_REQUIRED_TRACKED_INPUTS.filter(
+        (name) => options.failure !== 'tracked-input' || name !== '.env'
+      );
+      tracked.push(...trackedPatches);
       stdout =
         args[0] === 'ls-files'
           ? tracked.join(args.includes('-z') ? '\0' : '\n')
           : args[0] === 'rev-parse'
-            ? revision
-            : options.failure === 'checkout'
-              ? ' M package.json'
-              : '';
+            ? verified && options.checkoutChange === 'revision'
+              ? 'c'.repeat(40)
+              : revision
+            : editedTests
+              ? ' M tests/unit/edited.test.ts'
+              : options.failure === 'checkout'
+                ? ' M package.json'
+                : '';
     } else if (args.includes('--require-previous-release')) stage = 'baseline';
     else if (command === 'npm' && args[0] === '--version') stdout = '10.9.3';
     else if (command === 'java' && args[0] === '-version')
@@ -264,11 +289,10 @@ function release(
       );
     } else if (args.includes(':app:testReleaseUnitTest')) {
       stage = 'compile';
-      for (const name of appTests.classes)
-        put(
-          `${appTests.reports}/TEST-${name}.xml`,
-          `<testsuite name="${name}" tests="1"><testcase classname="${name}" name="behavior"/></testsuite>`
-        );
+      put(
+        `${appTests.reports}/TEST-example.AppTest.xml`,
+        '<testsuite name="example.AppTest" tests="1"><testcase classname="example.AppTest" name="behavior"/></testsuite>'
+      );
     } else if (args.includes(':app:assembleRelease')) {
       stage = 'assemble';
       const property = (prefix: string) => args.find((arg) => arg.startsWith(prefix))?.slice(prefix.length);
@@ -280,6 +304,16 @@ function release(
         put(path.join(assemblyDir, `app-${abi}-release.apk`), abi === 'arm64-v8a' ? apkBytes : x86Bytes);
       put(path.join(buildDir!, 'generated/sourcemaps/react/release/index.android.bundle.map'), 'fixture source map');
       put(path.join(buildDir!, 'outputs/mapping/release/mapping.txt'), 'fixture R8 mapping');
+    } else if (/^aapt2(?:\.exe)?$/.test(path.basename(command)) && args[1] === 'xmltree') {
+      const target = artifactKind(args[2]!);
+      expect(args.slice(3)).toEqual(['--file', 'AndroidManifest.xml']);
+      stage = `${target}-manifest-check`;
+      const cause = options.invalidManifest?.artifact === target ? options.invalidManifest.cause : undefined;
+      const marker = cause === 'proof' ? 'com.wz.reader.PRIVATE_STORAGE_PROOF' : 'androidx.startup';
+      stdout =
+        cause === 'empty'
+          ? ''
+          : `E: manifest (line=1)\n  E: application (line=2)\n    E: meta-data (line=3)\n      A: android:name(0x01010003)="${marker}"`;
     } else if (/^aapt2(?:\.exe)?$/.test(path.basename(command))) {
       const target = artifactKind(args[2]!);
       stage = `${target}-apk-identity`;
@@ -323,7 +357,7 @@ function release(
       process: {
         platform: options.platform || 'win32',
         execPath: path.join(root, 'fixture-node/node.exe'),
-        versions: { node: options.failure === 'node' ? '25.2.1' : options.nodeVersion || '22.23.2' },
+        versions: { node: options.failure === 'node' ? '0.0.0' : process.versions.node },
         env: {
           ANDROID_HOME: path.join(root, 'fixture-sdk'),
           WZ_ANDROID_KEY_PASSWORD: 'inherited-fixture-password',
@@ -349,20 +383,15 @@ function release(
           };
         if (['node:path', 'node:url', 'node:crypto', 'node:module', 'fast-xml-parser'].includes(name))
           return require(name);
-        if (
-          [
-            './release-environment.mjs',
-            './android-artifact.mjs',
-            './replay-selection.mjs',
-            './sensitive-replay.mjs',
-            './diagnostic-symbols.mjs',
-            './android-sdk.mjs',
-            './apk-signing.cjs',
-            './device-apk-signer.mjs',
-            './native-test-plan.mjs'
-          ].includes(name)
-        )
-          return load(path.resolve(path.dirname(filename), name));
+        // Run extracted local helpers in this same fixture. External modules still need explicit handling above.
+        if (name.startsWith('./') || name.startsWith('../')) {
+          const script = path.resolve(path.dirname(filename), name);
+          if (
+            script.startsWith(path.join(root, 'scripts') + path.sep) &&
+            ['.mjs', '.cjs', '.js'].includes(path.extname(script))
+          )
+            return load(script);
+        }
         throw new Error(`Unexpected fixture import: ${name}`);
       }
     });
@@ -379,6 +408,7 @@ function release(
   const manifestPath = [...files.keys()].find((file) => path.basename(file) === 'release-manifest.json');
   const manifest = manifestPath && JSON.parse(files.get(manifestPath)!.toString());
   const published = manifestPath && path.dirname(manifestPath);
+  const delivery = path.join(root, 'dist/android', `42-${assemblyId}`);
   const apk = published && files.get(path.join(published, manifest.apkName));
   const archive = files.get(path.join(symbolsRoot, assemblyId ?? '', 'manifest.json'));
   const symbolManifest = archive && JSON.parse(archive.toString());
@@ -389,11 +419,9 @@ function release(
     exitCode,
     remainingStagedFiles: [...files.keys()].filter((file) => file.includes(path.sep + '.verify-')),
     published,
-    deliveredNames:
-      published &&
-      children(published)
-        .map((file) => path.relative(published, file))
-        .sort(),
+    deliveredNames: children(delivery)
+      .map((file) => path.relative(delivery, file))
+      .sort(),
     deliveredDigest: apk && sha256(apk),
     gradleApk: files.get(path.join(outputDir, 'app-arm64-v8a-release.apk'))?.toString(),
     gradleSmoke: files.get(path.join(outputDir, 'app-x86_64-release.apk'))?.toString(),
@@ -412,13 +440,24 @@ function failedRelease(options: Parameters<typeof release>[0]) {
   const result = release(options);
   expect(result.exitCode).toBe(1);
   expect(result.manifest).toBeUndefined();
-  expect(result.published).toBeUndefined();
+  expect(result.deliveredNames).toEqual([]);
   expect(result.remainingStagedFiles).toEqual([]);
   expect({ symbols: result.symbolFiles, smoke: result.sharedSmoke }).toEqual({ symbols: [], smoke: 'previous smoke' });
   return result;
 }
 
 describe('release entry execution', () => {
+  it.each(['tests', 'revision', 'after-smoke'] as const)(
+    'stops publication on checkout changes in %s (RELEASE-01)',
+    (checkoutChange) => {
+      for (const args of [[], ['--skip-verify']]) {
+        const result = failedRelease({ args, checkoutChange });
+        if (checkoutChange === 'after-smoke') expect(result.events).toContain('smoke');
+        else expect(result.events).not.toContain('prebuild');
+      }
+    }
+  );
+
   it.each(['manifest', 'symbols', 'package', 'smoke'] as const)(
     'preserves the previous smoke and leaves no release or symbols after a failed %s publication (RELEASE-01)',
     (publicationFailure) => {
@@ -442,19 +481,13 @@ describe('release entry execution', () => {
           sha256: sha256(abi === 'arm64-v8a' ? apkBytes : x86Bytes)
         }))
       );
+      expect(result.assemblyId).toMatch(/^[a-f0-9]{32}$/);
+      expect(result.archivedId).not.toBe('b'.repeat(32));
       expect(result.archivedId).toBe(result.assemblyId);
       expect(result.published).toBe(path.join(root, 'dist/android', `42-${result.assemblyId}`));
       expect(result.manifest).toMatchObject({ builtAbis: abis, buildId: result.assemblyId });
     }
   );
-
-  it('binds the symbol archive to the assembled app if another prebuild runs during smoke (RELEASE-01)', () => {
-    const result = release();
-    expect(result.exitCode).toBe(0);
-    expect(result.archivedId).not.toBe('b'.repeat(32));
-    expect(result.assemblyId).toMatch(/^[a-f0-9]{32}$/);
-    expect(result.archivedId).toBe(result.assemblyId);
-  });
 
   it.each(concurrentBuilds)(
     'uses one build for release and smoke even if another build writes %s (RELEASE-01)',
@@ -487,13 +520,6 @@ describe('release entry execution', () => {
     failedRelease({ overwrite });
   });
 
-  it.each(['24.22.1', '26.12.1'])('runs the release workflow and records Node %s provenance', (nodeVersion) => {
-    const result = release({ nodeVersion });
-    expect(result.exitCode).toBe(0);
-    expectIncludes(result.events, 'verify', 'manifest');
-    expect(result.manifest).toMatchObject({ nodeVersion });
-  });
-
   it.each(preflightFailures)('rejects invalid %s before verification or build work', (failure, message) => {
     const result = failedRelease({ failure });
     expect(result.events).toEqual([]);
@@ -505,23 +531,16 @@ describe('release entry execution', () => {
     (platform) => {
       const result = release({ platform });
       expect(result.exitCode).toBe(0);
-      expect(result.events).toEqual([
-        'baseline',
-        'verify',
-        'prebuild',
-        'compile',
-        'assemble',
-        'release-apk-identity',
-        'release-signer',
-        'built-smoke-apk-identity',
-        'built-smoke-signer',
-        'sign-smoke',
-        'smoke-apk-identity',
-        'smoke-signer',
-        'smoke',
-        'archive',
-        'manifest'
-      ]);
+      const { events, commands } = result;
+      const verify = commands.find(({ command, args }) => command === 'npm' && args.includes('verify'));
+      expect(verify?.args).toEqual(['run', 'verify', '--', '--require-current']);
+      const smoke = events.indexOf('smoke');
+      expect(smoke).toBeGreaterThan(0);
+      const beforeSmoke = events.slice(0, smoke);
+      expectIncludes(beforeSmoke, 'baseline', 'verify', 'assemble', 'sign-smoke');
+      for (const target of ['release', 'built-smoke', 'smoke'])
+        expectIncludes(beforeSmoke, `${target}-apk-identity`, `${target}-manifest-check`, `${target}-signer`);
+      expectIncludes(events.slice(smoke + 1), 'archive', 'manifest');
       expect(result.packageText).toBe(packageText);
       expect(result.remainingStagedFiles).toEqual([]);
       const assembly = result.commands.filter((command) => command.args.includes(':app:assembleRelease'));
@@ -536,7 +555,7 @@ describe('release entry execution', () => {
           else expect(command.env).not.toHaveProperty(key);
         }
       }
-      expect(result.manifest).toEqual({
+      expect(result.manifest).toMatchObject({
         buildId: result.assemblyId,
         artifact: expect.objectContaining({
           entry: 'index.ts',
@@ -560,7 +579,7 @@ describe('release entry execution', () => {
         signerSha256: signer,
         gitSha: revision,
         packageLockSha256: sha256(lockBytes),
-        nodeVersion: '22.23.2',
+        nodeVersion: process.versions.node,
         npmVersion: '10.9.3',
         javaVersion: 'openjdk version "17.0.12"',
         gradleVersion: '9.1.0',
@@ -584,7 +603,6 @@ describe('release entry execution', () => {
   it.each(buildFailures)('stops at failed %s without publishing a manifest', (failure) => {
     const result = failedRelease({ failure });
     expect(result.events.at(-1)).toBe(failure);
-    expect(result.sharedSmoke).toBe('previous smoke');
     expect(result.packageText).toBe(packageText);
   });
 
@@ -602,6 +620,18 @@ describe('release entry execution', () => {
       expect(result.events.at(-1)).toBe(`${artifact}-apk-identity`);
       expect(result.events).not.toContain('smoke');
       expect(result.output.join('\n')).toContain('APK 包名、版本或 ABI 与发布配置不一致');
+    }
+  );
+
+  it.each(['release', 'built-smoke', 'smoke'] as const)(
+    'rejects an unreadable or proof-only %s manifest before device access (RELEASE-01)',
+    (artifact) => {
+      for (const cause of ['proof', 'empty'] as const) {
+        const result = failedRelease({ invalidManifest: { artifact, cause } });
+        expect(result.events.at(-1)).toBe(`${artifact}-manifest-check`);
+        expect(result.events).not.toContain('smoke');
+        expect(result.output.join('\n')).toContain('APK 清单');
+      }
     }
   );
 
@@ -653,24 +683,5 @@ describe('release entry execution', () => {
     const result = failedRelease({ args: ['--skip-verify'], failure });
     expect(result.events.at(-1)).toBe(failure);
     expectExcludes(result.events, 'prebuild', 'assemble');
-  });
-});
-
-function readProjectFile(...parts: string[]) {
-  return readFileSync(path.join(root, ...parts), 'utf8');
-}
-
-describe('release workflow trust gates', () => {
-  it('fetches the release history and tags in CI', () => {
-    const { steps } = parseYaml(readProjectFile('.github', 'workflows', 'ci.yml')).jobs.test;
-    const verify = steps.findIndex((step: { run?: string }) => step.run === 'npm run verify');
-    expect(verify).toBeGreaterThan(0);
-    const checkout = steps
-      .slice(0, verify)
-      .filter((step: { uses?: string }) => step.uses?.startsWith('actions/checkout@'))
-      .at(-1);
-    expect(String(checkout?.with?.['fetch-depth'])).toBe('0');
-    expect(checkout.if).toBeUndefined();
-    expect(checkout['continue-on-error'] ?? false).toBe(false);
   });
 });

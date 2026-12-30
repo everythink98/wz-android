@@ -1,5 +1,23 @@
+import type { TopicRecovery } from './readContract';
+import type { Source } from '@/domain/forum/models';
+import {
+  runForumSourceReadAttempt,
+  withForumSourceReadEligibility,
+  type DeferReadRecovery
+} from './forumSourceReadAttempt';
+import type { ReadOwner } from './readSession';
+import { beginDiagnosticTrace, markDiagnosticStage, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
+import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
+import { recoverReadNetworkRuntime } from '@/platform/network/networkProxy';
+import { isNetworkRequestFailure } from '@/platform/network/errors';
+import { currentReadNetworkRuntimeGeneration } from '@/platform/network/readNetworkRuntime';
 import type { ForumReadOperation } from '@/domain/forum/readPlan';
-import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
+import {
+  RequestCanceledError,
+  RequestTimeoutError,
+  withRequestBeforeSend,
+  type Fetcher
+} from '@/platform/network/request';
 import {
   browserFetchIntentFromInit,
   withBrowserFetchIntent,
@@ -28,15 +46,9 @@ const browserFetchOwnerByReadOperation: Record<ForumReadOperation, BrowserFetchI
 
 type ReadAttemptRequests = 'none' | 'foreground-read' | 'unsafe-only' | 'mixed';
 
-export type TopicRecovery = {
-  retainResponse: () => boolean;
-  canRetryInterruption: (error: unknown) => boolean;
-};
-
-export type ReadAttempt = {
+type ReadAttempt = {
   requests: ReadAttemptRequests;
   interruptedRequests: Set<unknown>;
-  retryOwner: 'gateway' | 'source';
 };
 
 function observeReadRequest(requests: ReadAttemptRequests, request: 'foreground-read' | 'unsafe'): ReadAttemptRequests {
@@ -45,7 +57,7 @@ function observeReadRequest(requests: ReadAttemptRequests, request: 'foreground-
   return requests === 'foreground-read' || requests === 'mixed' ? 'mixed' : 'unsafe-only';
 }
 
-export function withManagedReadIntent(fetcher: Fetcher, operation: ForumReadOperation, attempt?: ReadAttempt): Fetcher {
+function withManagedReadIntent(fetcher: Fetcher, operation: ForumReadOperation, attempt?: ReadAttempt): Fetcher {
   const defaultIntent: BrowserFetchIntent = {
     owner: browserFetchOwnerByReadOperation[operation],
     priority: 'foreground'
@@ -65,12 +77,138 @@ export function withManagedReadIntent(fetcher: Fetcher, operation: ForumReadOper
       if (
         request === 'foreground-read' &&
         error instanceof Error &&
-        (error.name === 'AbortError' ||
-          error instanceof RequestCanceledError ||
-          (error instanceof TypeError && error.message === 'Network request failed'))
+        (error.name === 'AbortError' || error instanceof RequestCanceledError || isNetworkRequestFailure(error))
       )
         attempt.interruptedRequests.add(error);
       throw error;
     });
   };
+}
+
+export type ReadTransport = {
+  fetcher: Fetcher;
+  topicRecovery?: TopicRecovery;
+};
+
+function sourceUsesDirectTimeoutRecovery(source: Source) {
+  return source === 'v2ex' || source === 'yaohuo';
+}
+
+// A retained partial response transfers the one retry to its site. Neither an
+// unsafe request nor a replay receives a fresh gateway retry.
+export async function runReadAttempts<T>(
+  source: Source,
+  readOperation: ForumReadOperation,
+  trace: DiagnosticTrace,
+  operationFetcher: Fetcher,
+  eligible: () => boolean,
+  generationAtSend: () => number,
+  execute: (transport: ReadTransport) => Promise<T>,
+  owner: ReadOwner,
+  defer?: DeferReadRecovery
+): Promise<T> {
+  const own = (fetcher: Fetcher, attempt?: ReadAttempt) => {
+    const guarded = withRequestBeforeSend(fetcher, () => {
+      if (!eligible()) throw new RequestCanceledError();
+    });
+    const managed = withManagedReadIntent(withDiagnosticFetcher(trace, guarded), readOperation, attempt);
+    return withForumSourceReadEligibility(managed, eligible);
+  };
+  // A provider in a combined page has its own bounded attempt and recovery.
+  // Retrying it here would give the same site a second transport budget.
+  if (owner === 'provider')
+    return runForumSourceReadAttempt(source, own(operationFetcher), (fetcher) => execute({ fetcher }), eligible, defer);
+  const first: ReadAttempt = { requests: 'none', interruptedRequests: new Set() };
+  let retained = false;
+  const interruptedByRotation = (error: unknown) =>
+    (first.interruptedRequests.has(error) ||
+      (error instanceof RequestCanceledError && first.interruptedRequests.has(error.cause))) &&
+    currentReadNetworkRuntimeGeneration(source) > generationAtSend() &&
+    first.requests === 'foreground-read';
+
+  const topicRecovery = (attempt?: ReadAttempt): TopicRecovery => ({
+    retainResponse() {
+      if (!attempt || !eligible()) return false;
+      retained = true;
+      return true;
+    },
+    canRetryInterruption: (error) => !!attempt && retained && interruptedByRotation(error) && eligible()
+  });
+
+  function run(attempt?: ReadAttempt) {
+    const send = (fetcher: Fetcher) =>
+      execute({
+        fetcher: own(fetcher, attempt),
+        ...(source === 'v2ex' && readOperation === 'topic' && { topicRecovery: topicRecovery(attempt) })
+      });
+    return source === 'linuxdo' || source === 'nodeseek'
+      ? runForumSourceReadAttempt(source, operationFetcher, send, eligible, defer)
+      : send(operationFetcher);
+  }
+
+  try {
+    return await run(first);
+  } catch (error) {
+    const expectedGeneration = generationAtSend();
+    const { requests } = first;
+    const generationAfterFailure = currentReadNetworkRuntimeGeneration();
+    const recoveryEligible = !retained && eligible();
+    const retryAfterRotation = recoveryEligible && interruptedByRotation(error);
+    const recoverAfterTimeout =
+      !retryAfterRotation &&
+      error instanceof RequestTimeoutError &&
+      sourceUsesDirectTimeoutRecovery(source) &&
+      requests === 'foreground-read' &&
+      recoveryEligible;
+    markDiagnosticStage(trace, 'guard', {
+      source,
+      state: retryAfterRotation || recoverAfterTimeout ? 'recovery-qualified' : 'recovery-skipped',
+      recoveryDecision:
+        retryAfterRotation || recoverAfterTimeout ? 'commit' : recoveryEligible ? 'rejected' : 'ineligible',
+      reason: normalizeDiagnosticReason(error),
+      previousGeneration: expectedGeneration,
+      generation: generationAfterFailure,
+      hasContentRequest: requests === 'foreground-read' || requests === 'mixed',
+      isReplayable: requests === 'none' || requests === 'foreground-read',
+      isEligible: recoveryEligible
+    });
+    if (!retryAfterRotation && !recoverAfterTimeout) {
+      throw error;
+    }
+    if (recoverAfterTimeout) {
+      const recoveryTrace = beginDiagnosticTrace('network', 'rotate-read-runtime', {
+        source,
+        parentTraceId: trace.traceId,
+        generation: expectedGeneration,
+        reason: 'timeout'
+      });
+      try {
+        await recoverReadNetworkRuntime(source, expectedGeneration, { trace: recoveryTrace });
+      } catch (recoveryError) {
+        markDiagnosticStage(trace, 'guard', {
+          source,
+          state: 'recovery-failed',
+          recoveryDecision: 'failed',
+          reason: normalizeDiagnosticReason(recoveryError),
+          generation: currentReadNetworkRuntimeGeneration()
+        });
+        if (currentReadNetworkRuntimeGeneration() <= expectedGeneration) {
+          throw error;
+        }
+      }
+    }
+    if (!eligible()) {
+      throw new RequestCanceledError();
+    }
+    const generation = currentReadNetworkRuntimeGeneration();
+    markDiagnosticStage(trace, 'transport', {
+      source,
+      channel: 'direct',
+      state: 'retry',
+      reason: recoverAfterTimeout ? 'timeout' : 'runtime_rotation',
+      retryCount: 1,
+      generation
+    });
+    return run();
+  }
 }

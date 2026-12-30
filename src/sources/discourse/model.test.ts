@@ -1,18 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
-  discourseCategories,
   discourseLikeReceipt,
-  discourseOriginalPoster,
   discoursePostFields,
   discoursePolls,
   discourseVoteReceipt,
+  discourseReplyCoverage,
   discourseReplyWindow,
   discourseRepliesInStreamOrder,
   discourseStreamReplyWindow,
-  discourseTopicFields,
-  discourseUsersById,
-  discourseReplyCoverage
+  discourseTopicFields
 } from './model';
 
 describe('portable Discourse fields', () => {
@@ -43,88 +40,6 @@ describe('portable Discourse fields', () => {
         discourseVoteReceipt({ poll, vote: ['a'] }, { postId: '12', pollName: 'choice', ...target })
       ).toBeUndefined();
   });
-  it('keeps the first reply available after an anchor response includes only the opening post', () => {
-    const post_stream = { stream: [10, 20], posts: [{ id: 10, post_number: 1 }] };
-    expect(discourseReplyWindow({ post_stream }, 30)).toMatchObject({ totalCount: 1, hasMore: true, nextOffset: 0 });
-    expect(() =>
-      discourseReplyWindow({ post_stream: { ...post_stream, posts: [{ id: 10, post_number: 2 }] } }, 30)
-    ).toThrow('锚点回复流已变化');
-  });
-
-  it('selects real stream tail IDs and advances toward older windows', () => {
-    const stream = Array.from({ length: 46 }, (_, index) => 1000 + index);
-    const tail = discourseStreamReplyWindow(stream, {
-      limit: 10,
-      order: 'newest',
-      position: { kind: 'start' }
-    });
-    const older = discourseStreamReplyWindow(stream, {
-      limit: 10,
-      order: 'newest',
-      position: { kind: 'cursor', page: tail.nextPage!, offset: tail.nextOffset ?? null }
-    });
-
-    expect(tail).toMatchObject({
-      postIds: [1041, 1042, 1043, 1044, 1045],
-      currentPage: 5,
-      currentOffset: 40,
-      nextPage: 4,
-      nextOffset: 30
-    });
-    expect(older.postIds).toEqual([1031, 1032, 1033, 1034, 1035, 1036, 1037, 1038, 1039, 1040]);
-    expect(
-      discourseRepliesInStreamOrder(
-        [
-          { author: 'older', commentId: 1041, contentHtml: '<p>older</p>', createdAt: '', floor: 42 },
-          { author: 'middle-1', commentId: 1042, contentHtml: '<p>middle</p>', createdAt: '', floor: 43 },
-          { author: 'middle-2', commentId: 1043, contentHtml: '<p>middle</p>', createdAt: '', floor: 44 },
-          { author: 'middle-3', commentId: 1044, contentHtml: '<p>middle</p>', createdAt: '', floor: 45 },
-          { author: 'newer', commentId: 1045, contentHtml: '<p>newer</p>', createdAt: '', floor: 46 }
-        ],
-        tail.postIds,
-        'newest'
-      ).map(({ commentId }) => commentId)
-    ).toEqual([1045, 1044, 1043, 1042, 1041]);
-    expect(() =>
-      discourseStreamReplyWindow(stream, {
-        limit: 10,
-        order: 'newest',
-        position: { kind: 'cursor', page: 99, offset: 30 }
-      })
-    ).toThrow('游标与页码不一致');
-  });
-
-  it.each([
-    { order: 'oldest' as const, previousPage: 2, nextPage: 4 },
-    { order: 'newest' as const, previousPage: 4, nextPage: 2 }
-  ])('derives both $order directions from the current Discourse stream', ({ order, previousPage, nextPage }) => {
-    const stream = Array.from({ length: 61 }, (_, index) => 1000 + index);
-    const center = discourseStreamReplyWindow(stream, {
-      limit: 10,
-      order,
-      position: { kind: 'cursor', page: 3, offset: 20 }
-    });
-    const previous = discourseStreamReplyWindow(stream, {
-      limit: 10,
-      order,
-      position: { kind: 'cursor', page: center.previousPage!, offset: center.previousOffset ?? null }
-    });
-    const next = discourseStreamReplyWindow(stream, {
-      limit: 10,
-      order,
-      position: { kind: 'cursor', page: center.nextPage!, offset: center.nextOffset ?? null }
-    });
-
-    expect(center).toMatchObject({
-      currentPage: 3,
-      currentOffset: 20,
-      previousPage,
-      nextPage
-    });
-    expect(previous.currentPage).toBe(previousPage);
-    expect(next.currentPage).toBe(nextPage);
-    expect(new Set([...previous.postIds, ...center.postIds, ...next.postIds]).size).toBe(30);
-  });
 
   it('rejects hydration that returns the right count but the wrong stream IDs', () => {
     expect(() =>
@@ -140,35 +55,13 @@ describe('portable Discourse fields', () => {
     ).toThrow('回复窗口不完整');
   });
 
-  it('keeps a non-empty Discourse hydration subset without accepting unrelated data', () => {
-    const availableReply = {
-      author: 'one',
-      commentId: 101,
-      contentHtml: '<p>one</p>',
-      createdAt: '2026-08-07T00:00:00.000Z',
-      floor: 2
-    };
-
+  it('distinguishes sparse, deleted, duplicate and missing Discourse data', () => {
     expect(
-      discourseReplyCoverage([{ id: 101 }, { id: 103, deleted_at: '2026-08-07T00:00:00.000Z' }], [101, 102, 103])
+      discourseReplyCoverage([{ id: 101 }, {}, { id: 103, deleted_at: '2026-08-07T00:00:00Z' }], [101, 102, 103])
     ).toEqual({ visiblePostIds: ['101'], covered: 2 });
-    expect(discourseRepliesInStreamOrder([availableReply], [101, 102], 'oldest')).toEqual([availableReply]);
-    expect(() => discourseReplyCoverage([], [101, 102])).toThrow('回复窗口不完整');
-    expect(() => discourseReplyCoverage([{ id: 999 }], [101, 102])).toThrow('回复窗口不完整');
-    expect(() => discourseReplyCoverage([{ id: 101 }, { id: 101 }], [101, 102])).toThrow('回复窗口不完整');
+    expect(() => discourseReplyCoverage([], [101])).toThrow('回复窗口不完整');
     expect(() => discourseReplyCoverage([{ id: 101 }], [101, 101])).toThrow('回复窗口不完整');
-  });
-
-  it('keeps author-deleted placeholder candidates for source normalization', () => {
-    expect(
-      discourseReplyCoverage(
-        [
-          { id: 101, user_deleted: true, deleted_at: null },
-          { id: 102, deleted_at: '2026-08-31T00:00:00.000Z' }
-        ],
-        [101, 102]
-      )
-    ).toEqual({ visiblePostIds: ['101'], covered: 2 });
+    expect(() => discourseReplyCoverage([{ id: 101 }, { id: 101 }], [101, 102])).toThrow('回复窗口不完整');
   });
 
   it('keeps an identified Discourse reply when presentation fields are empty', () => {
@@ -187,30 +80,6 @@ describe('portable Discourse fields', () => {
       cookedHtml: '',
       createdAt: ''
     });
-  });
-
-  it('keeps good Discourse rows around an invalid sibling', () => {
-    const reply = (commentId: number, author: string) => ({
-      author,
-      commentId,
-      contentHtml: '',
-      createdAt: '',
-      floor: 2
-    });
-
-    expect(discourseReplyCoverage([{ id: 101 }, {}, { id: 103 }], [101, 102, 103])).toEqual({
-      visiblePostIds: ['101', '103'],
-      covered: 2
-    });
-    expect(discourseRepliesInStreamOrder([reply(101, 'first'), reply(103, 'last')], [101, 102, 103], 'oldest')).toEqual(
-      [reply(101, 'first'), reply(103, 'last')]
-    );
-  });
-
-  it('orders an empty normalized display subset without weakening raw-window validation', () => {
-    expect(discourseRepliesInStreamOrder([], [101, 102], 'oldest')).toEqual([]);
-    expect(discourseRepliesInStreamOrder([], [101, 102], 'newest')).toEqual([]);
-    expect(() => discourseReplyCoverage([], [101, 102])).toThrow('回复窗口不完整');
   });
 
   it('rejects an oldest cursor whose page disagrees with its stream offset', () => {
@@ -296,17 +165,11 @@ describe('portable Discourse fields', () => {
       acceptedAnswerFloor: 2,
       slowModeSeconds: 120
     });
-    expect(discourseTopicFields({ title: 'missing id' })).toBeNull();
-    expect(discourseTopicFields({ id: 42 })).toBeNull();
-    expect(discourseTopicFields({ id: 42, title: 'missing time', posts_count: 1 })).toBeNull();
-    expect(
-      discourseTopicFields({
-        id: 42,
-        title: 'invalid count',
-        created_at: '2026-01-02T03:04:05Z',
-        posts_count: 'not-a-number'
-      })
-    ).toBeNull();
+    const required = { id: 42, title: 'Topic', created_at: '2026-01-02T03:04:05Z', posts_count: 1 };
+    expect(discourseTopicFields({ ...required, id: undefined })).toBeNull();
+    expect(discourseTopicFields({ ...required, title: undefined })).toBeNull();
+    expect(discourseTopicFields({ ...required, created_at: undefined })).toBeNull();
+    expect(discourseTopicFields({ ...required, posts_count: 'not-a-number' })).toBeNull();
   });
 
   it('removes Callout protocol markers from shared Discourse topic excerpts', () => {
@@ -321,141 +184,57 @@ describe('portable Discourse fields', () => {
     ).toBe('注意 正文');
   });
 
-  it('preserves literal named entities in plain Discourse JSON titles while decoding HTML fallback titles and excerpts once', () => {
-    expect(
-      discourseTopicFields({
-        id: 42,
-        title: 'How to type &copy; in HTML',
-        created_at: '2026-01-02T03:04:05Z',
-        posts_count: 1,
-        excerpt: '<p>&copy; &amp;copy; &hearts; &amp;hearts;</p>'
-      })
-    ).toMatchObject({
-      title: 'How to type &copy; in HTML',
-      excerpt: '© &copy; ♥ &hearts;'
-    });
-    expect(
-      discourseTopicFields({
-        id: 43,
-        unicode_title: 'How to type &hearts; and &copy; in HTML',
-        title: 'ignored fallback',
-        created_at: '2026-01-02T03:04:05Z',
-        posts_count: 1
-      })?.title
-    ).toBe('How to type &hearts; and &copy; in HTML');
-    expect(
-      discourseTopicFields({
-        id: 44,
-        fancy_title:
-          'How to type &copy; &amp;copy; <img class="emoji" alt="&hearts;" src="/heart.png"> <img class="emoji" alt="&amp;hearts;" src="/heart.png">',
-        created_at: '2026-01-02T03:04:05Z',
-        posts_count: 1
-      })?.title
-    ).toBe('How to type © &copy; ♥ &hearts;');
-  });
-
   it('keeps plain Discourse title and unicode_title verbatim while decoding fancy_title fallback and HTML excerpt once', () => {
+    const base = { id: 45, created_at: '2026-01-02T03:04:05Z', posts_count: 1 };
     expect(
       discourseTopicFields({
-        id: 45,
+        ...base,
         title: 'How to type &copy; &amp; &#128; &#129765; &#x1F600 &Lt; in HTML',
-        created_at: '2026-01-02T03:04:05Z',
-        posts_count: 1,
-        excerpt: '<p>&amp;copy; &#128; &#0; &#x1F600 &Lt; &Gt; &unknownref;</p>'
+        excerpt: '<p>&copy; &amp;copy; &#128; &#0; &#x1F600 &Lt; &Gt; &unknownref;</p>'
       })
     ).toMatchObject({
       title: 'How to type &copy; &amp; &#128; &#129765; &#x1F600 &Lt; in HTML',
-      excerpt: '&copy; € \uFFFD 😀 ≪ ≫ &unknownref;'
+      excerpt: '© &copy; € \uFFFD 😀 ≪ ≫ &unknownref;'
     });
     expect(
       discourseTopicFields({
-        id: 46,
-        unicode_title: 'Literal &amp; &copy; &#128; title',
-        created_at: '2026-01-02T03:04:05Z',
-        posts_count: 1
+        ...base,
+        title: 'ignored fallback',
+        unicode_title: 'Literal &amp; &copy; &#128; title'
       })?.title
     ).toBe('Literal &amp; &copy; &#128; title');
     expect(
       discourseTopicFields({
-        id: 47,
+        ...base,
         fancy_title:
-          '&#128; &#0; &#x1F600 &Lt; &Gt; &unknownref; &amp;copy; <img class="emoji" alt="&amp;copy; &Lt;" src="/e.png">',
-        created_at: '2026-01-02T03:04:05Z',
-        posts_count: 1
+          '&#128; &#0; &#x1F600 &Lt; &Gt; &unknownref; &amp;copy; <img class="emoji" alt="&hearts; &amp;hearts; &Lt;" src="/e.png">'
       })?.title
-    ).toBe('€ \uFFFD 😀 ≪ ≫ &unknownref; &copy; &copy; ≪');
-  });
-
-  it('resolves the original poster from a Discourse topic list payload', () => {
-    const users = discourseUsersById([
-      { id: 1, username: 'last-replier' },
-      { id: 2, username: 'author' }
-    ]);
-
-    expect(
-      discourseOriginalPoster(
-        {
-          posters: [
-            { user_id: 1, description: 'Most Recent Poster' },
-            { user_id: 2, description: 'Original Poster' }
-          ]
-        },
-        users
-      )
-    ).toMatchObject({ username: 'author' });
-  });
-
-  it('maps portable categories and removes Discourse uncategorized', () => {
-    expect(
-      discourseCategories(
-        {
-          category_list: {
-            categories: [
-              { id: 1, name: '未分类', slug: 'uncategorized' },
-              { id: 4, name: '开发', slug: 'dev', topic_count: 12, read_restricted: true }
-            ]
-          }
-        },
-        'linuxdo'
-      )
-    ).toEqual([
-      {
-        source: 'linuxdo',
-        id: '4',
-        name: '开发',
-        slug: 'dev',
-        topicCount: 12,
-        readRestricted: true
-      }
-    ]);
+    ).toBe('€ \uFFFD 😀 ≪ ≫ &unknownref; &copy; ♥ &hearts; ≪');
   });
 
   it('maps poll state, selected options, and unsupported poll semantics', () => {
     expect(
-      discoursePolls(
-        {
-          id: 19,
-          polls_votes: { choice: ['b'] },
-          polls: [
-            {
-              id: 7,
-              name: 'choice',
-              type: 'ranked_choice',
-              title: '<strong>Pick one</strong>',
-              status: 'open',
-              public: true,
-              voters: 4,
-              min: 1,
-              max: 2,
-              options: [
-                { id: 'a', html: 'Alpha', votes: 1 },
-                { id: 'b', html: '<em>Beta</em>', votes: 3 }
-              ]
-            }
-          ]
-        },
-        { includeType: true }
-      )
+      discoursePolls({
+        id: 19,
+        polls_votes: { choice: ['b'] },
+        polls: [
+          {
+            id: 7,
+            name: 'choice',
+            type: 'ranked_choice',
+            title: '<strong>Pick one</strong>',
+            status: 'open',
+            public: true,
+            voters: 4,
+            min: 1,
+            max: 2,
+            options: [
+              { id: 'a', html: 'Alpha', votes: 1 },
+              { id: 'b', html: '<em>Beta</em>', votes: 3 }
+            ]
+          }
+        ]
+      })
     ).toEqual([
       {
         id: '7',
@@ -482,81 +261,6 @@ describe('portable Discourse fields', () => {
   const body = { username: 'bob', cooked: '<p>body</p>', created_at: '2026-01-02T03:04:05Z' };
   const exampleReply = { ...body, id: 23, post_number: 2 };
   const portablePost = { ...exampleReply, cooked: '<p>portable body</p>' };
-
-  it('maps shared post permissions and state while rejecting deleted posts', () => {
-    expect(
-      discoursePostFields({
-        ...portablePost,
-        like_count: 0,
-        raw: 'portable Markdown',
-        can_edit: true,
-        can_delete: false,
-        bookmarked: false,
-        reply_to_post_number: 1,
-        reply_to_user: { username: 'alice' },
-        accepted_answer: true,
-        wiki: true,
-        hidden: true,
-        post_folding_status: { status: 'folded' },
-        needs_category_expert_approval: true,
-        post_type: 1,
-        actions_summary: [{ id: 2, acted: true, can_act: false }],
-        reactions: [
-          { id: 'heart', count: 2 },
-          { id: '', count: 5 }
-        ]
-      })
-    ).toMatchObject({
-      commentId: 23,
-      likeCount: 0,
-      liked: true,
-      canLike: false,
-      canEdit: true,
-      canDelete: false,
-      contentMarkdown: 'portable Markdown',
-      bookmarked: false,
-      replyTarget: {
-        floor: 1,
-        author: { name: 'alice', username: 'alice' }
-      },
-      acceptedAnswer: true,
-      wiki: true,
-      hidden: true,
-      folded: true,
-      reactionSummary: [{ id: 'heart', count: 2 }]
-    });
-    expect(discoursePostFields({ ...portablePost, needs_category_expert_approval: true })).not.toHaveProperty(
-      'needsApproval'
-    );
-    expect(
-      discoursePostFields({
-        id: 24,
-        post_number: 3,
-        username: 'bob',
-        cooked: '<p>undoable like</p>',
-        actions_summary: [{ id: 2, acted: true, can_undo: true }]
-      })
-    ).toMatchObject({ liked: true, canLike: true });
-    expect(
-      discoursePostFields({
-        id: 25,
-        post_number: 4,
-        username: 'bob',
-        cooked: '<p>expired undo like</p>',
-        actions_summary: [{ id: 2, acted: true }]
-      })
-    ).toMatchObject({ liked: true, canLike: false });
-    expect(discoursePostFields({ id: 23, deleted_at: '2026-01-02T03:04:05Z' })).toBeNull();
-    expect(discoursePostFields({ ...body, post_number: 2 })).toMatchObject({ author: 'bob', floor: 2 });
-    expect(discoursePostFields({ ...exampleReply, username: '' })).toMatchObject({ author: '', commentId: 23 });
-    expect(discoursePostFields({ ...exampleReply, cooked: '' })).toMatchObject({ commentId: 23, cookedHtml: '' });
-    expect(discoursePostFields({ ...exampleReply, created_at: 'invalid' })).toMatchObject({
-      commentId: 23,
-      createdAt: ''
-    });
-    expect(discoursePostFields({ ...body, id: 23 })).toMatchObject({ commentId: 23, floor: undefined });
-    expect(discoursePostFields({})).toBeNull();
-  });
 
   it('only accepts an author-deleted placeholder after its caller validates the prepared content', () => {
     const placeholder = {

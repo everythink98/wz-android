@@ -96,7 +96,7 @@ class ExpoBlurViewTest {
   }
 
   @Test
-  fun keepingTheSameTargetAndSettingsRetainsOnlyOneListener() = withFixture { view, host, targets ->
+  fun repeatedSettingsAndRebindingKeepOnlyTheCurrentTargetListener() = withFixture { view, host, targets ->
     view.setBlurMethod(BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS)
     view.setBlurTargetId(1)
     repeat(3) {
@@ -104,17 +104,13 @@ class ExpoBlurViewTest {
       view.setBlurMethod(BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS)
       view.setBlurRadius(40f)
     }
+    assertEquals(listOf(1, 0, 0), locationReads(host, targets))
     repeat(3) {
       view.setBlurTargetId(null)
+      assertEquals(listOf(0, 0, 0), locationReads(host, targets))
       view.setBlurTargetId(1)
+      assertEquals(listOf(1, 0, 0), locationReads(host, targets))
     }
-    assertEquals(listOf(1, 0, 0), locationReads(host, targets))
-  }
-
-  @Test
-  fun clearingTheTargetStopsItsListenerAndANewTargetCanResume() = withFixture { view, host, targets ->
-    view.setBlurMethod(BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS)
-    view.setBlurTargetId(1)
     view.setBlurTargetId(null)
     assertEquals(listOf(0, 0, 0), locationReads(host, targets))
     view.setBlurTargetId(2)
@@ -231,6 +227,7 @@ class ExpoBlurViewTest {
     val canvas = mock(Canvas::class.java)
     `when`(canvas.isHardwareAccelerated).thenReturn(true)
     inner.draw(canvas)
+    verify(canvas).drawRenderNode(any(RenderNode::class.java))
     view.setBlurTargetId(2)
     inner.draw(canvas)
     verify(canvas, times(2)).drawRenderNode(any(RenderNode::class.java))

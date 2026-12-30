@@ -1,21 +1,26 @@
 import { testAccountNavigation } from '../account/testAccountNavigation';
 import { queryPlan, aggregateQueryPlan } from '../../helpers/readPlans';
 import { jsonTextResponse } from '../../helpers/jsonResponse';
-import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
+import { cdkReadyMessages, linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
 import { withResponseUrl } from '../../helpers/linuxDoComposerResponses';
 import { reportLinuxDoWebLogin } from '../reportLinuxDoWebLogin';
 import { createTopicEditTransport } from '../../helpers/topicEditingTransport';
+import { refreshEditedTopic } from '@/features/topic-composer/refreshEditedTopic';
+import { createTestTopic, createTestReply } from '../../helpers/topicFixtures';
+import { prepareTopicContent } from '@/domain/forum/topicContentSplit';
+import { applyBookmarkToTopic } from '@/domain/forum/topicActionState';
 import { createTopicProofTransport } from '../../helpers/topicCreationTransport';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, waitFor } from '@testing-library/react-native';
+import { focusManager } from '@tanstack/react-query';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { Buffer } from 'node:buffer';
 import { AppDialog } from '@/ui/controls/appDialog';
-import { mockDatabases } from './composerSqlite';
+import { readNodeSeekPollJournalEntry } from '@/platform/persistence/nodeSeekPollJournal';
 import { useTopicComposerController } from '@/features/topic-composer/useTopicComposerController';
 import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/TopicComposerRouteRuntime';
-import { createAccountSessionSnapshot, accountSessionIdentityKey } from '@/domain/session/siteSessionState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 import { loadTopicDraft, readTopicSubmissionAttempt } from '@/platform/persistence/topicDrafts';
 import * as topicDraftStore from '@/platform/persistence/topicDrafts';
@@ -29,14 +34,14 @@ import { createAccountSurfaceOpener } from '@/features/account/openAccountSurfac
 import * as SecureStore from 'expo-secure-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { savePendingAccountMigrations, saveAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
-import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { render, fireEvent } from '../render';
 import { mockUploadReceipt } from '../../helpers/uploadReceipt';
 import {
   challengeResponse,
-  composerEditorHandle,
+  attachEditor,
   composerSnapshot,
   createComposerRuntime,
   expectReadRecovery,
@@ -78,29 +83,33 @@ jest.mock('@/platform/network/managedCookies', () => ({
   }))
 }));
 
-let mockSqlFailure = '';
-let mockDraftSaveGate: (() => Promise<void>) | undefined;
-let mockReceiptGate: (() => Promise<void>) | undefined;
+let mockFailNextWrite = false;
 jest.mock('expo-sqlite', () =>
   require('./composerSqlite').composerSqlite({
-    beforeStatement: async (sql: string, operation: string) => {
-      if (mockSqlFailure && sql.includes(mockSqlFailure)) {
-        mockSqlFailure = '';
+    beforeStatement: (_sql: string, operation: string) => {
+      if (mockFailNextWrite && operation === 'run') {
+        mockFailNextWrite = false;
         throw new Error('disk full');
-      }
-      if (operation === 'run' && sql.includes('UPDATE topic_submission_attempts SET payload') && mockReceiptGate) {
-        const gate = mockReceiptGate;
-        mockReceiptGate = undefined;
-        await gate();
-      }
-      if (operation === 'run' && sql.includes('INSERT INTO topic_drafts') && mockDraftSaveGate) {
-        const gate = mockDraftSaveGate;
-        mockDraftSaveGate = undefined;
-        await gate();
       }
     }
   })
 );
+
+function pauseDraftSave(wait: () => Promise<void>) {
+  const save = topicDraftStore.saveTopicDraft;
+  jest.spyOn(topicDraftStore, 'saveTopicDraft').mockImplementationOnce(async (...args) => {
+    await wait();
+    return save(...args);
+  });
+}
+
+function pauseReceipt(wait: () => Promise<void>) {
+  const settle = topicDraftStore.settleTopicSubmissionAttempt;
+  jest.spyOn(topicDraftStore, 'settleTopicSubmissionAttempt').mockImplementationOnce(async (...args) => {
+    await wait();
+    return settle(...args);
+  });
+}
 
 type Controller = ReturnType<typeof useTopicComposerController>;
 type RenderedController = Awaited<
@@ -109,7 +118,6 @@ type RenderedController = Awaited<
 
 function wrapControllerHook(hook: RenderedController) {
   return {
-    result: hook.result,
     rerender: hook.rerender,
     unmount: hook.unmount,
     get current() {
@@ -203,7 +211,7 @@ async function setup(
   });
   const onPosted = jest.fn();
   const closeEditor = jest.fn();
-  const refreshSavedTopic = jest.fn();
+  const routeLeave = createListenerSet();
   const reopen = async ({ runtime: initialRuntime = runtime } = {}) =>
     wrapControllerHook(
       await renderHookWithQuery(
@@ -214,7 +222,7 @@ async function setup(
             active,
             onPosted,
             closeEditor,
-            refreshSavedTopic,
+            subscribeRouteLeave: routeLeave.subscribe,
             isRouteFocused: () => active
           }),
         { initialProps: { value: initialRuntime } }
@@ -224,6 +232,7 @@ async function setup(
   const identity = accountSessionIdentityKey(runtime.sessions[source]);
   const defaultTarget: Parameters<typeof loadTopicDraft>[2] = editing ? 'edit:123' : 'create';
   return Object.assign(initial, {
+    routeLeave,
     identity,
     reopen,
     reopenEdit: async (options?: { runtime?: TopicComposerRouteRuntimeValue }) => {
@@ -232,7 +241,6 @@ async function setup(
       return next;
     },
     editTransport,
-    refreshSavedTopic,
     runtime,
     source,
     fetcher,
@@ -267,12 +275,37 @@ async function setup(
     expireAtDispatch: () => {
       beforeDispatch = () => {
         ticketCurrent = false;
+        beforeDispatch = undefined;
+      };
+      return () => {
+        ticketCurrent = true;
       };
     }
   });
 }
 
 type SubmitTest = Awaited<ReturnType<typeof setup>>;
+
+function retainTopic(test: SubmitTest) {
+  const {
+    source,
+    runtime,
+    editTransport: { state }
+  } = test;
+  const plan = runtime.getReadPlan(source, 'topic');
+  const key = forumQueryKeys.topic(plan, '123');
+  const topic = createTestTopic(source, '123', {});
+  const opening = () => prepareTopicContent({ ...topic, title: state.title, contentHtml: state.body, replies: [] });
+  const previous = {
+    ...opening(),
+    replies: [createTestReply(10, '读者', '原回复')],
+    replyHasMore: true,
+    replyNextOffset: 60
+  };
+  appQueryClient.setQueryData(key, previous);
+  const getTopic = jest.spyOn(runtime, 'getTopic').mockImplementation(async () => opening());
+  return { key, plan, previous, opening, getTopic, cached: () => appQueryClient.getQueryData(key) };
+}
 
 async function setupEdit(
   source: TopicCreationSource = 'nodeseek',
@@ -316,7 +349,7 @@ async function unknownYaohuoPost() {
   return test;
 }
 
-async function expectUnconfirmedPoll(mode: 'edit' | 'create') {
+it.each(['create', 'edit'])('tracks a lost poll receipt independently of the unsent %s (WRITE-07)', async (mode) => {
   const editing = mode === 'edit';
   const test = editing ? await setupEdit() : await setupReady();
   const poll = normalizePendingNodeSeekPoll({
@@ -341,17 +374,17 @@ async function expectUnconfirmedPoll(mode: 'edit' | 'create') {
   expect(test.posts()).toHaveLength(1);
   expect(test.posts()[0]?.[0]).toBe('https://www.nodeseek.com/api/vote/info');
   expect(test.current.attempt?.status).toBe('rejected');
-  const db = mockDatabases.get('composer-journal.db');
-  const rows =
-    db
-      ?.prepare('SELECT local_id, remote_id FROM nodeseek_poll_journal WHERE identity_key = ? AND local_id = ?')
-      .all(test.identity, poll.localId) ?? [];
-  await test.submit();
+  const readPoll = () => readNodeSeekPollJournalEntry(test.identity, poll.localId, poll.fingerprint);
+  const unconfirmed = { localId: poll.localId, remoteId: null };
+  expect(await readPoll()).toMatchObject(unconfirmed);
+  await test.unmount();
+  const reopened = await test.reopen();
+  await waitFor(() => expect(reopened.current.context?.source).toBe('nodeseek'));
+  await reopened.submit();
+  expect(reopened.current.error).toContain('上次创建结果未知');
   expect(test.posts()).toHaveLength(1);
-  expect(test.posts()[0]?.[0]).toBe('https://www.nodeseek.com/api/vote/info');
-  expect(rows).toEqual([{ local_id: poll.localId, remote_id: null }]);
-  expect(test.current.error).toContain('上次创建结果未知');
-}
+  expect(await readPoll()).toMatchObject(unconfirmed);
+});
 
 const linuxDoPublication = {
   posted: { post: { id: 101, topic_id: 123, post_number: 1 } },
@@ -376,33 +409,9 @@ function createOfflineRuntime(test: SubmitTest, isOffline = () => true): TopicCo
   };
 }
 
-async function seedSavedReceiptAndOlderDraft(test: SubmitTest, firstTitle: string) {
-  const firstDraftId = test.current.draft!.id;
-  await test.patch({ title: firstTitle });
-  await test.submit();
-  expect(await test.readAttempt()).toMatchObject({ draftId: firstDraftId, status: 'saved' });
-  await test.unmount();
-
-  test.editTransport.state.body = '旧草稿正文';
-  const olderSession = await test.reopen();
-  let olderDraft!: TopicDraft;
-  try {
-    await waitFor(() => expect(olderSession.current.draft?.body).toBe('旧草稿正文'));
-    olderDraft = olderSession.current.draft!;
-    expect(olderDraft.id).not.toBe(firstDraftId);
-    expect(olderDraft.revision).toBe(0);
-    expect(await topicDraftStore.saveTopicDraft(olderDraft)).toBe(true);
-  } finally {
-    await olderSession.unmount();
-  }
-  test.editTransport.state.body = '原站更新后的正文';
-  return { firstDraftId, olderDraft };
-}
-
 function expectSavedLocally(reopened: ReturnType<typeof wrapControllerHook>, body: string) {
   expect(reopened.current.draft?.body).toBe(body);
   expect(reopened.current.saveStatus).toBe('已保存到本机');
-  expect(reopened.current.saveStatus).not.toBe('已载入原站最新内容');
 }
 
 function expectBodyRetry(test: SubmitTest) {
@@ -413,26 +422,6 @@ function expectBodyRetry(test: SubmitTest) {
   ]);
   expect(test.closeEditor).toHaveBeenCalledTimes(1);
 }
-async function assertPeerConflictOnLeave(
-  reopened: Awaited<ReturnType<SubmitTest['reopen']>>,
-  olderDraft: TopicDraft,
-  localTitle: string
-) {
-  const peerUpdated: TopicDraft = {
-    ...olderDraft,
-    title: '另一页保存的冲突标题',
-    revision: 1,
-    updatedAt: Date.now()
-  };
-  expect(await topicDraftStore.saveTopicDraft(peerUpdated, 0)).toBe(true);
-  await reopened.patch({ title: localTitle });
-  const confirmExit = mockAlertPress({ style: 'cancel' });
-  await act(async () => expect(await reopened.current.leave()).toBe(false));
-  expect(confirmExit).toHaveBeenCalledTimes(1);
-  expect(reopened.current.saveStatus).toContain('其他页面更新');
-  expect(reopened.current.saveStatus).not.toBe('已载入原站最新内容');
-}
-
 async function seedCurrentDraftReceiptAndReopen(status: 'unknown' | 'conflict', message: string) {
   const test = await setupEdit();
   const savedDraft = test.current.draft!;
@@ -479,9 +468,7 @@ function createDeferredAlertTrigger(dialog: jest.SpiedFunction<typeof AppDialog.
 
 beforeEach(async () => {
   await AsyncStorage.clear();
-  mockSqlFailure = '';
-  mockDraftSaveGate = undefined;
-  mockReceiptGate = undefined;
+  mockFailNextWrite = false;
   appQueryClient.clear();
 });
 afterEach(() => {
@@ -505,23 +492,34 @@ it.each(['stardust-ref-invalid', 'stardust-receiver-mismatch'] as const)(
   }
 );
 
-it.each([
-  ['inline code', (marker: string) => `\`${marker}\``],
-  ['fenced code', (marker: string) => `\`\`\`text\n${marker}\n\`\`\``],
-  ['indented code', (marker: string) => `    ${marker}`]
-] satisfies [string, (marker: string) => string][])(
-  'publishes NodeSeek Stardust examples in %s',
-  async (_description, example) => {
-    const test = await setupEdit();
-    const marker = 'nsapp://stardust-receive?member_id=999&diff=1&ref_id=5&onetime=false&description=example';
-    const body = `收款标记语法示例\n\n${example(marker)}`;
-    await test.patch({ body });
-    await test.submit();
-    expect(test.current.error).toBe('');
-    expect(test.editTransport.writes()).toHaveLength(1);
-    expect(test.editTransport.state.body).toBe(body);
-  }
-);
+it('allows documented Stardust examples in NodeSeek code without paying the example recipient', async () => {
+  const test = await setupEdit();
+  const marker = 'nsapp://stardust-receive?member_id=999&diff=1&ref_id=5&onetime=false&description=example';
+  const body = ['收款标记语法示例', '`' + marker + '`', '~~~text\n' + marker + '\n~~~', '    ' + marker].join('\n\n');
+  await test.patch({ body });
+  await test.submit();
+  expect(test.current.error).toBe('');
+  expect(test.editTransport.writes()).toHaveLength(1);
+  expect(test.editTransport.state.body).toBe(body);
+});
+
+it.each(['create', 'edit'] as const)('keeps a NodeSeek %s draft with a fenced poll', async (mode) => {
+  const test = mode === 'edit' ? await setupEdit() : await setupReady();
+  const poll = normalizePendingNodeSeekPoll({
+    localId: 'poll_fenced_topic',
+    title: '代码中的投票',
+    multiple: false,
+    isPublic: true,
+    options: ['A', 'B']
+  });
+  const body = `${readyBody}\n\n~~~text\n${nodeSeekPendingPollToken(poll.localId)}\n~~~`;
+  await test.patch({ body, mode: 'source', pendingNodeSeekPolls: [poll] });
+  await test.submit();
+  expect(test.posts()).toHaveLength(0);
+  expect(test.editTransport.writes()).toHaveLength(0);
+  expect(test.current.error).toContain('本地投票');
+  expect(await test.loadDraft()).toMatchObject({ body, pendingNodeSeekPolls: [poll] });
+});
 
 it.each(['legacy Ref', 'foreign receiver'] as const)(
   'blocks an active NodeSeek Stardust marker with a %s even when the same marker appears in code',
@@ -590,6 +588,23 @@ it.each(['queued', 'failed', 'unknown'] as const)(
   }
 );
 
+it('shares the initial linux.do poll rules but rechecks edit permissions on save (WRITE-07)', async () => {
+  const test = await setupEdit('linuxdo');
+  const rules = test.current.editContext?.rules;
+  if (rules?.source !== 'linuxdo') throw new Error('Expected linux.do edit rules');
+  const key = forumQueryKeys.linuxDoPollCapabilities(test.identity, test.runtime.sessionEpochs.linuxdo);
+  expect(appQueryClient.getQueryData(key)).toEqual(rules.pollCapabilities);
+  const reads = () => test.fetcher.mock.calls.filter(([url]) => url.endsWith('/t/123.json'));
+  expect(reads()).toHaveLength(1);
+  test.editTransport.state.canEditBody = false;
+  await test.patch({ body: readyBody });
+  await test.submit();
+  expect(reads()).toHaveLength(2);
+  expect(test.current.attempt?.status).toBe('rejected');
+  expect(test.editTransport.writes()).toHaveLength(0);
+  expect((await test.loadDraft())?.body).toBe(readyBody);
+});
+
 it('resumes the initial linux.do edit read after verification without dispatching an edit', async () => {
   let challenged = true;
   const test = await setup('linuxdo', true, () => (challenged ? challengeResponse() : undefined));
@@ -632,13 +647,7 @@ it('uses the new account for the edit read after an earlier account verified the
 });
 
 async function mountAccountComposer(source: TopicCreationSource, id: string, fetcher: Fetcher) {
-  appQueryClient.setQueryData(
-    accountQueryKeys.snapshot(source),
-    checkedAccountSnapshot(source, { ...testAccountUser(source), id })
-  );
-  await saveAccountSessionSnapshot(
-    appQueryClient.getQueryData<ReturnType<typeof createAccountSessionSnapshot>>(accountQueryKeys.snapshot(source))!
-  );
+  await saveAccountSessionSnapshot(checkedAccountSnapshot(source, { ...testAccountUser(source), id }));
   await savePendingAccountMigrations([]);
   jest
     .spyOn(SecureStore, 'getItemAsync')
@@ -662,7 +671,6 @@ async function mountAccountComposer(source: TopicCreationSource, id: string, fet
       active: true,
       onPosted: () => {},
       isRouteFocused: () => true,
-      refreshSavedTopic: jest.fn(),
       closeEditor: jest.fn()
     });
     chain = { account, controller, runtime };
@@ -712,11 +720,19 @@ async function mountAccountComposer(source: TopicCreationSource, id: string, fet
   }
   const view = await render(<Harness />, { wrapper: QueryTestWrapper });
   await waitFor(() => expect(chain?.account.read.sessionsReady).toBe(true));
+  await act(async () => {
+    await chain.account.read.checkRestoredAccount(source);
+  });
+  await waitFor(() => expect(chain.account.read.accountSessionViewModels[source].identityTrust).toBe('confirmed'));
   await waitFor(() => expect(chain.controller.context?.source).toBe(source));
   return { view, chain: () => chain, id };
 }
 
-async function setupAccountChain(source: TopicCreationSource, failureStatus: number, probeOutcome = 'same') {
+async function setupAccountChain(
+  source: TopicCreationSource,
+  failureStatus: number | 'challenge' | 'tag-challenge',
+  probeOutcome = 'same'
+) {
   const id = String(50000 + ++sequence);
   const transport = createTopicProofTransport('success', false, id);
   let writeStatus = failureStatus;
@@ -728,20 +744,24 @@ async function setupAccountChain(source: TopicCreationSource, failureStatus: num
       browserFetchIntentFromInit(init)?.owner === 'account' ||
       (source === 'yaohuo' && input.endsWith('/wapindex.aspx?sid=-2'))
     ) {
-      probes++;
-      if (probeOutcome === 'unknown') return new Response('{"errors":["请先登录"]}', { status: 403 });
-      if (source === 'linuxdo' && probeOutcome === 'expired' && probes === 1) return new Response('', { status: 404 });
+      // Verify the restored account first. Only a post-dispatch check sees the simulated login failure.
+      const outcome = writes ? probeOutcome : 'same';
+      if (writes) probes++;
+      if (outcome === 'unknown') return new Response('{"errors":["请先登录"]}', { status: 403 });
+      if (source === 'linuxdo' && outcome === 'expired' && probes === 1) return new Response('', { status: 404 });
       if (source === 'linuxdo')
-        return jsonTextResponse({ current_user: probeOutcome === 'anonymous' ? null : { id, username: id } });
+        return jsonTextResponse({ current_user: outcome === 'anonymous' ? null : { id, username: id } });
       if (source === 'nodeseek') return new Response(`<a class="Username" href="/space/${id}">proof</a>`);
       return new Response(
         `<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=${id}">proof</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>`
       );
     }
+    if (writeStatus === 'tag-challenge' && input.includes('/tags/filter/search')) return challengeResponse();
     if (init?.method === 'POST' && !input.endsWith('/session/csrf')) {
       prepareRequestToSend(init);
       writes++;
-      if (writeStatus)
+      if (writeStatus === 'challenge') return challengeResponse('<html>验证</html>');
+      if (typeof writeStatus === 'number' && writeStatus)
         return new Response(source === 'yaohuo' ? '<div class="tip">请先登录网站</div>' : '{"errors":["请先登录"]}', {
           status: writeStatus
         });
@@ -844,6 +864,51 @@ describe('写入账号恢复接线', () => {
     }
   );
 
+  async function completeLinuxDoVerification({ view, chain }: Awaited<ReturnType<typeof mountAccountComposer>>) {
+    const challenge = await view.findByTestId('login-webview');
+    expect(challenge.props.source.uri).toBe('https://cdk.linux.do/');
+    expect(chain().account.hosts.surfaces.linuxdo).toBe(true);
+
+    await fireEvent(challenge, 'loadStart', { nativeEvent: { url: 'https://cdk.linux.do/login', loading: true } });
+    for (const message of cdkReadyMessages('https://cdk.linux.do/login:9998'))
+      await fireEvent(challenge, 'message', message);
+    await waitFor(() => expect(view.getByTestId('login-webview').props.source.uri).toBe('https://linux.do/latest'));
+    await fireEvent(view.getByTestId('login-webview'), 'loadStart', {
+      nativeEvent: { url: 'https://linux.do/latest', loading: true }
+    });
+    await fireEvent.press(view.getByText('检测并继续'));
+    await fireEvent(
+      view.getByTestId('login-webview'),
+      'message',
+      linuxDoWebViewMessage('https://linux.do', {
+        documentKey: 'https://linux.do/latest:9999',
+        userAgent: 'Saved fixture browser UA',
+        status: 'logged-in',
+        hasChallengeMarker: false,
+        hasSessionInitialization: true
+      })
+    );
+    await waitFor(() => expect(chain().account.hosts.surfaces.linuxdo).toBe(false));
+    await waitFor(() => expect(chain().account.read.accountSessionViewModels.linuxdo.isLoggedIn).toBe(true));
+  }
+
+  it.each(['tag-challenge', 'challenge'] as const)('requires a new submit after a linux.do %s', async (challenge) => {
+    const test = await setupAccountChain('linuxdo', challenge);
+    const writes = challenge === 'tag-challenge' ? 0 : 1;
+    const submit = () => actAndWait(() => test.chain().controller.submit());
+    await submit();
+    expect(test.writes()).toBe(writes);
+    expect(test.chain().controller.attempt?.status).toBe(writes ? 'rejected' : undefined);
+    test.succeed();
+    await completeLinuxDoVerification(test);
+    await waitFor(() => expect(test.chain().controller.context?.source).toBe('linuxdo'));
+    expect(test.writes()).toBe(writes);
+    expect(test.chain().controller.draft?.title).toBe('写入恢复完整标题');
+    await submit();
+    expect(test.writes()).toBe(writes + 1);
+    expect(test.chain().controller.attempt?.status).toBe('posted');
+  });
+
   it('opens verification for a challenged linux.do attachment upload and waits for user decision after verification completes', async () => {
     const id = String(50000 + ++sequence);
     const transport = createTopicProofTransport('success', false, id);
@@ -866,7 +931,8 @@ describe('写入账号恢复接线', () => {
       }
       return transport.fetcher(input, init);
     };
-    const { view, chain } = await mountAccountComposer('linuxdo', id, fetcher);
+    const test = await mountAccountComposer('linuxdo', id, fetcher);
+    const { chain } = test;
     const file = {
       id: 'doc-1',
       uri: 'file:///private/draft/doc-1.pdf',
@@ -882,38 +948,9 @@ describe('写入账号恢复接线', () => {
     });
     await actAndWait(() => chain().controller.uploadFiles([file], 'editor'));
     expect(uploadPosts).toBe(1);
-    const challenge = await view.findByTestId('login-webview');
-    expect(challenge.props.source.uri).toBe('https://cdk.linux.do/');
-    expect(chain().account.hosts.surfaces.linuxdo).toBe(true);
     expect(chain().controller.draft?.attachments[0]?.status).toBe('unknown');
-
     challengeActive = false;
-    await fireEvent(challenge, 'loadStart', { nativeEvent: { url: 'https://cdk.linux.do/login', loading: true } });
-    await fireEvent(
-      challenge,
-      'message',
-      linuxDoWebViewMessage('https://cdk.linux.do', {
-        documentKey: 'https://cdk.linux.do/login:9998',
-        hasChallengeMarker: false
-      })
-    );
-    await waitFor(() => expect(view.getByTestId('login-webview').props.source.uri).toBe('https://linux.do/latest'));
-    await fireEvent(view.getByTestId('login-webview'), 'loadStart', {
-      nativeEvent: { url: 'https://linux.do/latest', loading: true }
-    });
-    await fireEvent.press(view.getByText('检测并继续'));
-    await fireEvent(
-      view.getByTestId('login-webview'),
-      'message',
-      linuxDoWebViewMessage('https://linux.do', {
-        documentKey: 'https://linux.do/latest:9999',
-        userAgent: 'Saved fixture browser UA',
-        status: 'logged-in',
-        hasChallengeMarker: false,
-        hasSessionInitialization: true
-      })
-    );
-    await waitFor(() => expect(chain().account.hosts.surfaces.linuxdo).toBe(false));
+    await completeLinuxDoVerification(test);
     expect(uploadPosts).toBe(1);
     expect(chain().controller.draft?.attachments[0]?.status).toBe('unknown');
 
@@ -930,8 +967,60 @@ describe('写入账号恢复接线', () => {
 });
 
 describe('创建主题发布控制器', () => {
-  it('keeps a child poll dispatch separate from the unsent topic and never repeats an unknown poll creation', () =>
-    expectUnconfirmedPoll('create'));
+  it('[WRITE-07] discards late input with its original draft and saves the next draft', async () => {
+    const test = await setupReady();
+    await test.flush();
+    const draft = test.current.draft!;
+    const gate = writeGate();
+    const discard = topicDraftStore.discardTopicDraft;
+    jest.spyOn(topicDraftStore, 'discardTopicDraft').mockImplementationOnce(async (...args) => {
+      await gate.block();
+      return discard(...args);
+    });
+    mockAlertPress('丢弃');
+    const { pending } = await act(() => ({ pending: test.current.discard() }));
+    await gate.started;
+    try {
+      expect(test.current.traveling).toBe(true);
+      await test.patch({ title: '锁定期间的输入' });
+      expect(test.current.draft?.title).toBe(draft.title);
+      await act(() => test.current.acceptSnapshot(snapshot('丢弃前的最后输入'), draft.id));
+    } finally {
+      await actResolveAndWait(gate.release, () => pending, undefined);
+    }
+    expect(await test.loadDraft()).toBeNull();
+    await test.patch({ title: '全新标题' });
+    await act(() => test.current.acceptSnapshot(snapshot('旧页面延迟回执'), draft.id));
+    await test.flush();
+    expect(await test.loadDraft()).toMatchObject({ title: '全新标题', body: '' });
+  });
+
+  it.each(['app', 'route'])(
+    'requires a fresh publish after the %s leaves and returns during preflight in one render',
+    async (owner) => {
+      const test = await setupReady();
+      const gate = writeGate();
+      test.runtime.ensureNetworkProxyReady = gate.block;
+      const { pending } = await act(() => ({ pending: test.current.submit() }));
+      await gate.started;
+      try {
+        await act(() => {
+          if (owner === 'route') test.routeLeave.notify();
+          else {
+            focusManager.setFocused(false);
+            focusManager.setFocused(true);
+          }
+        });
+        await actResolveAndWait(gate.release, () => pending, undefined);
+        expect(test.posts().length).toBe(0);
+        expect(await test.loadDraft()).toMatchObject({ body: readyBody });
+        await test.submit();
+        expect(test.posts()).toHaveLength(1);
+      } finally {
+        focusManager.setFocused(undefined);
+      }
+    }
+  );
 
   const loginFailures: [TopicCreationSource, number][] = [
     ['linuxdo', 401],
@@ -1009,7 +1098,6 @@ describe('创建主题发布控制器', () => {
     async (status) => {
       const test = await setupReady('linuxdo');
       test.response(async () => {
-        test.expireAtDispatch();
         test.runtime.isWritableSessionTicketCurrent = () => false;
         return loginResponse('linuxdo', status);
       });
@@ -1020,33 +1108,6 @@ describe('创建主题发布控制器', () => {
       expect(test.runtime.requestAccountRecheck).not.toHaveBeenCalled();
     }
   );
-
-  it.each<[TopicCreationSource, number]>([...loginFailures, ['linuxdo', 403]])(
-    'reports a %s publishing login failure HTTP %s and preserves the draft without replaying',
-    async (source, status) => {
-      const test = await setupReady(source);
-      test.response(async () => loginResponse(source, status));
-      await test.submit();
-      expect(test.posts()).toHaveLength(1);
-      expectLoginFailure(test, status);
-      expect(test.current.error).toContain('登录');
-      expect(await test.loadDraft()).toMatchObject({ body: readyBody });
-    }
-  );
-
-  it('retains the draft and blocks duplicate publishing after losing a Yaohuo response (WRITE-07)', async () => {
-    const test = await setupReady('yaohuo');
-    const draft = test.current.draft;
-    test.response(async () => {
-      throw new Error('response lost');
-    });
-    await test.submit();
-    expect((await test.readAttempt())?.status).toBe('unknown');
-    expect((await test.loadDraft())?.body).toBe(draft?.body);
-    await test.submit();
-    expect(test.posts()).toHaveLength(1);
-    expect(test.onPosted).not.toHaveBeenCalled();
-  });
 
   it('sends the selected tea house normal form once and keeps the original draft for an unclear site notice', async () => {
     const test = await setupReady('yaohuo');
@@ -1080,30 +1141,32 @@ describe('创建主题发布控制器', () => {
     expect(test.posts()).toHaveLength(1);
   });
 
-  it.each([false, true])(
-    'settles a manually verified Yaohuo post locally without re-sending or losing later edits (changed=%s)',
-    async (changed) => {
-      const test = await unknownYaohuoPost();
-      if (changed) await test.patch({ body: '这是发布之后新写的正文，不能清除' });
-      mockAlertPress('确认已发布');
-      await actAndWait(() => test.current.acknowledgeUnknown('posted'));
-      expect(test.posts()).toHaveLength(1);
-      expect((await test.readAttempt())?.status).toBe('posted');
-      if (changed) {
-        expect((await test.loadDraft())?.body).toBe('这是发布之后新写的正文，不能清除');
-        expect(test.current.draft?.body).toBe('这是发布之后新写的正文，不能清除');
-      } else {
-        expect(await test.loadDraft()).toBeNull();
-        expect(test.current.draft?.body).toBe('');
-      }
+  it.each([false, true])('reconciles a manually verified post and keeps later edits (changed=%s)', async (changed) => {
+    const test = await setupReady('yaohuo');
+    test.response(async () => {
+      throw new Error('connection lost');
+    });
+    await test.submit();
+    expect(test.current.attempt?.status).toBe('unknown');
+    if (changed) await test.patch({ body: '这是发布之后新写的正文，不能清除' });
+    mockAlertPress('确认已发布');
+    await actAndWait(() => test.current.acknowledgeUnknown('posted'));
+    expect(test.posts()).toHaveLength(1);
+    expect((await test.readAttempt())?.status).toBe('posted');
+    if (changed) {
+      expect((await test.loadDraft())?.body).toBe('这是发布之后新写的正文，不能清除');
+      expect(test.current.draft?.body).toBe('这是发布之后新写的正文，不能清除');
+    } else {
+      expect(await test.loadDraft()).toBeNull();
+      expect(test.current.draft?.body).toBe('');
     }
-  );
+  });
 
   it('retains input arriving while confirming a published Yaohuo draft (WRITE-07)', async () => {
     const test = await unknownYaohuoPost();
     const submitted = test.current.draft!;
     const recording = writeGate();
-    mockReceiptGate = recording.block;
+    pauseReceipt(recording.block);
     mockAlertPress('确认已发布');
     const latest = '手动确认旧帖发布时，编辑器送达的最后一次修改';
     const { pending } = await act(() => ({ pending: test.current.acknowledgeUnknown('posted') }));
@@ -1145,26 +1208,135 @@ describe('创建主题发布控制器', () => {
   });
 
   it.each([
-    { html: '<title>访问验证</title>', status: 403, unknown: true },
-    { html: '<title>维护</title>', status: 200, unknown: true },
-    { html: '<div class="tip">妖晶不足</div>', status: 422, unknown: false }
-  ])(
-    'keeps a Yaohuo draft and permits resubmission only after a definite rejection ($html)',
-    async ({ html, status, unknown }) => {
-      const test = await setupReady('yaohuo');
-      const draft = test.current.draft;
-      test.response(async () => new Response(html, { status }));
+    {
+      source: 'nodeseek',
+      receipt: async () => {
+        throw new Error('connection lost');
+      }
+    },
+    {
+      source: 'linuxdo',
+      receipt: async () => Response.json({ success: true, errors: ['upstream timeout'] }, { status: 499 })
+    },
+    { source: 'yaohuo', receipt: async () => new Response('<div class="tip">发表成功，但发生错误，等待审核</div>') }
+  ] as const)(
+    'blocks duplicate $source posts until verified, including after reopening',
+    async ({ source, receipt }) => {
+      const test = await setupReady(source);
+      test.response(receipt);
+      await actAndWait(() => Promise.all([test.current.submit(), test.current.submit()]));
+      const attempt = await test.readAttempt();
+      expect(attempt?.status).toBe('unknown');
+      expect((await test.loadDraft())?.body).toBe(readyBody);
       await test.submit();
       expect(test.posts()).toHaveLength(1);
-      expect(test.current.attempt?.status).toBe(unknown ? 'unknown' : 'rejected');
-      expect(test.current.draft?.body).toBe(draft?.body);
-      test.response(async () => new Response('<div class="tip">发表成功！<a href="/bbs-123.html">查看帖子</a></div>'));
-      if (!unknown) await test.patch({ title: '修改后重新发布' });
-      await test.submit();
-      expect(test.posts()).toHaveLength(unknown ? 1 : 2);
-      if (!unknown) expect(test.onPosted).toHaveBeenCalledTimes(1);
+      expect(test.onPosted).not.toHaveBeenCalled();
+      await test.unmount();
+      const reopened = await test.reopen();
+      await waitFor(() => expect(reopened.current.context?.source).toBe(source));
+      expect(reopened.current.draft).toMatchObject({ id: attempt?.draftId, body: readyBody });
+      expect(reopened.current.attempt).toMatchObject({ id: attempt?.id, status: 'unknown' });
+      await reopened.submit();
+      expect(test.posts()).toHaveLength(1);
     }
   );
+
+  it('allows a corrected Yaohuo post after a definite rejection', async () => {
+    const test = await setupReady('yaohuo');
+    test.response(async () => new Response('<div class="tip">妖晶不足</div>', { status: 422 }));
+    await test.submit();
+    expect(test.current.attempt?.status).toBe('rejected');
+    expect((await test.loadDraft())?.body).toBe(readyBody);
+    test.response(async () => new Response('<div class="tip">发表成功！<a href="/bbs-123.html">查看帖子</a></div>'));
+    await test.patch({ title: '修改后重新发布' });
+    await test.submit();
+    expect(test.posts()).toHaveLength(2);
+    expect(test.onPosted).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['nodeseek', 'yaohuo'] as const)(
+    'allows a fresh %s save when the edit read failed after dispatch (WRITE-07)',
+    async (source) => {
+      const test = await setupEdit(source);
+      if (source === 'yaohuo') mockAlertPress('确认保存');
+      await test.patch(source === 'yaohuo' ? { additionalReward: '1000' } : { title: '第一次保存的标题' });
+      test.fetcher.mockImplementationOnce(async (_url, init) => {
+        prepareRequestToSend(init);
+        throw new Error('预检断网');
+      });
+      await test.submit();
+      expect(test.editTransport.writes()).toHaveLength(0);
+      expect(await test.readAttempt()).toMatchObject({ status: 'rejected', result: { message: '预检断网' } });
+      await test.unmount();
+      const reopened = await test.reopenEdit();
+      await reopened.patch({ title: '重新保存的标题', additionalReward: '' });
+      await reopened.submit();
+      expect(test.editTransport.writes()).toHaveLength(1);
+      expect(test.editTransport.state.title).toBe('重新保存的标题');
+    }
+  );
+
+  it('only offers website verification for the current linux.do edit preflight (WRITE-07)', async () => {
+    const test = await setupEdit('linuxdo');
+    await test.patch({ body: readyBody });
+    test.fetcher.mockResolvedValueOnce(challengeResponse());
+    await test.submit();
+    const request = jest.mocked(test.runtime.openAccount).mock.calls[0]?.[2];
+    expect(request).toMatchObject({ kind: 'website' });
+    expect(request).not.toHaveProperty('resume');
+    expect(request?.isCurrent()).toBe(true);
+    expect(test.editTransport.writes()).toHaveLength(0);
+    await test.setActive(false);
+    await test.setActive(true);
+    expect(request?.isCurrent()).toBe(false);
+    expect(test.editTransport.writes()).toHaveLength(0);
+    await test.submit();
+    expect(test.editTransport.writes()).toHaveLength(1);
+  });
+
+  it('returns from Yaohuo password verification to the edited draft without replaying a save (WRITE-07)', async () => {
+    const test = await setupEdit('yaohuo');
+    await test.patch({ body: readyBody });
+    test.fetcher
+      .mockImplementationOnce(test.editTransport.fetcher)
+      .mockImplementationOnce(
+        async (url) =>
+          new Response(
+            '<title>请输入密码</title><form method="post" action="' +
+              url +
+              '"><input name="needpassword" type="password"><button type="submit">确认</button></form>'
+          )
+      );
+    await test.submit();
+    expect(test.current.editPasswordPage).toMatchObject({ mode: 'edit', topicId: '123', categoryId: '213' });
+    expect(test.current.error).toContain('密码');
+    expect(test.current.dismissEditPassword).toBeDefined();
+    await act(() => test.current.resumeEditRead(test.current.editContext!));
+    expect(test.current.editPasswordPage).toBeUndefined();
+    expect(test.current.error).toBe('');
+    expect(test.current.draft?.body).toBe(readyBody);
+    expect(test.editTransport.writes()).toHaveLength(0);
+    await test.submit();
+    expect(test.editTransport.writes()).toHaveLength(1);
+    expect(test.editTransport.state.body).toBe(readyBody);
+  });
+
+  it('ignores an edit preflight challenge that arrived after switching accounts (WRITE-07)', async () => {
+    const test = await setupEdit('linuxdo');
+    const read = writeGate();
+    await test.patch({ body: readyBody });
+    test.fetcher.mockImplementationOnce(async () => {
+      await read.block();
+      return challengeResponse();
+    });
+    const { pending } = await act(() => ({ pending: test.current.submit() }));
+    await read.started;
+    await test.switchAccount('next-account');
+    await actResolveAndWait(read.release, () => pending);
+    expect(test.runtime.openAccount).not.toHaveBeenCalled();
+    expect(test.editTransport.writes()).toHaveLength(0);
+    expect(await test.loadDraft()).toMatchObject({ body: readyBody });
+  });
 
   it.each([
     { tag: { id: 12, name: 'Infra', disabled: true }, allowed: false },
@@ -1216,6 +1388,7 @@ describe('创建主题发布控制器', () => {
     'preserves untouched raw body across consecutive %s edits without publishing',
     async (source) => {
       const test = await setupEdit(source);
+      const retained = retainTopic(test);
       const original = test.current.draft!.body;
       expect(original).toBe(test.editTransport.state.body);
       await test.submit();
@@ -1227,7 +1400,15 @@ describe('创建主题发布控制器', () => {
       });
       await test.submit();
       expect(test.current.error).toBe('');
-      expect(test.refreshSavedTopic).toHaveBeenCalledWith(expect.objectContaining({ source }), '123');
+      expect(retained.getTopic).toHaveBeenCalledWith(
+        expect.objectContaining({ source, id: '123', trackVisit: false }),
+        { plan: retained.plan }
+      );
+      expect(retained.cached()).toMatchObject({
+        title: '第一次编辑',
+        contentHtml: original,
+        replies: retained.previous.replies
+      });
       expect(test.closeEditor).toHaveBeenCalledTimes(1);
       expect(test.onPosted).not.toHaveBeenCalled();
       expect(test.editTransport.state.body).toBe(original);
@@ -1245,12 +1426,115 @@ describe('创建主题发布控制器', () => {
     }
   );
 
+  it.each(['current', 'account changed', 'reopened'] as const)(
+    'applies a delayed saved opening only to its existing authenticated topic (%s, WRITE-02)',
+    async (owner) => {
+      const test = await setupEdit('linuxdo');
+      const { plan, previous, key, getTopic, opening, cached } = retainTopic(test);
+      const replyKey = forumQueryKeys.replies(key, 'oldest', plan.cacheScope, 'topic-route');
+      const publicKey = forumQueryKeys.topic(queryPlan('linuxdo', 'topic', 'public:omit'), '123');
+      const list = forumQueryKeys.feed(aggregateQueryPlan('feed', ['linuxdo', 'yaohuo']));
+      const otherSession = forumQueryKeys.feed(queryPlan('linuxdo', 'feed', 'authenticated:1', 1));
+      const unrelated = forumQueryKeys.feed(aggregateQueryPlan('feed', ['yaohuo']));
+      for (const feed of [list, otherSession, unrelated])
+        appQueryClient.setQueryData(feed, { pages: [], pageParams: [] });
+      appQueryClient.setQueryData(publicKey, previous);
+      const read = Promise.withResolvers<ReturnType<typeof opening>>();
+      getTopic.mockReturnValueOnce(read.promise);
+      await test.patch({ title: '改后的标题', body: '改后的正文' });
+      await test.submit();
+      expect(getTopic).toHaveBeenCalledTimes(1);
+      expect(getTopic).toHaveBeenCalledWith(expect.objectContaining({ trackVisit: false, id: '123' }), { plan });
+      expect(test.closeEditor).toHaveBeenCalledTimes(1);
+      expect(appQueryClient.getQueryState(list)?.isInvalidated).toBe(true);
+      for (const feed of [otherSession, unrelated])
+        expect(appQueryClient.getQueryState(feed)?.isInvalidated).toBe(false);
+
+      const next = {
+        ...applyBookmarkToTopic(previous, { bookmarked: true, bookmarkId: 88 }),
+        reading: { topicId: '123', lastReadPostNumber: 22 },
+        replyWatermark: 31,
+        replies: [createTestReply(31, '读者', '新加载的回复')],
+        replyHasMore: false,
+        replyNextPage: null,
+        replyNextOffset: null,
+        replyCompleteness: 'complete'
+      };
+      const window = {
+        pages: [
+          {
+            items: next.replies,
+            currentPage: 3,
+            currentOffset: 60,
+            hasMore: false,
+            nextPage: null,
+            position: { kind: 'cursor', page: 3, offset: 60 }
+          }
+        ]
+      };
+      if (owner === 'account changed') test.runtime.isWritableSessionTicketCurrent = () => false;
+      if (owner === 'reopened') appQueryClient.removeQueries({ queryKey: key, exact: true });
+      appQueryClient.setQueryData(key, next);
+      appQueryClient.setQueryData(replyKey, window);
+      const fresh = { ...opening(), categoryId: '25', category: '开发', tags: ['修复'] };
+      await act(() => read.resolve(fresh));
+      const { title, contentHtml, preparedContent, categoryId, category, tags } = fresh;
+      expect(cached()).toEqual(
+        owner === 'current' ? { ...next, title, contentHtml, preparedContent, categoryId, category, tags } : next
+      );
+      expect(appQueryClient.getQueryData(replyKey)).toBe(window);
+      expect(appQueryClient.getQueryData(publicKey)).toBe(previous);
+      expect(appQueryClient.getQueryState(publicKey)?.isInvalidated).toBe(false);
+    }
+  );
+
+  it.each(['success', 'failure'])(
+    'keeps a newer save when the superseded read ends in %s (WRITE-02)',
+    async (outcome) => {
+      const test = await setupEdit('linuxdo');
+      const { getTopic, opening, cached } = retainTopic(test);
+      const read = Promise.withResolvers<ReturnType<typeof opening>>();
+      getTopic.mockReturnValueOnce(read.promise);
+      await test.patch({ title: '第一次修改' });
+      await test.submit();
+      const first = opening();
+      await test.unmount();
+      const second = await test.reopenEdit();
+      await second.patch({ title: '第二次修改' });
+      await second.submit();
+      expect(getTopic.mock.calls[0][0].signal?.aborted).toBe(true);
+      expect(cached()).toMatchObject({ title: '第二次修改' });
+      await act(() => (outcome === 'success' ? read.resolve(first) : read.reject(new Error('旧回读失败'))));
+      expect(cached()).toMatchObject({ title: '第二次修改' });
+      expect(test.runtime.notify).not.toHaveBeenCalledWith('正文刷新失败，可在主题菜单刷新全文');
+    }
+  );
+
+  it('reports a failed opening without canceling another topic refresh (WRITE-02)', async () => {
+    const test = await setupEdit('linuxdo');
+    const { plan, getTopic, opening, cached } = retainTopic(test);
+    const first = Promise.withResolvers<ReturnType<typeof opening>>();
+    getTopic.mockReturnValueOnce(first.promise).mockRejectedValueOnce(new Error('阅读失败'));
+    await test.patch({ title: '保存后的新标题' });
+    await test.submit();
+    const other = { ...opening(), id: '456', title: '另一主题' };
+    const key = forumQueryKeys.topic(plan, other.id);
+    appQueryClient.setQueryData(key, other);
+    const ticket = await test.runtime.ensureWritableSession('linuxdo');
+    refreshEditedTopic(appQueryClient, () => test.runtime, ticket, other.id, 'saved');
+    await waitFor(() => expect(test.runtime.notify).toHaveBeenCalledWith('正文刷新失败，可在主题菜单刷新全文'));
+    expect(getTopic.mock.calls[0][0].signal?.aborted).toBe(false);
+    await act(() => first.resolve(opening()));
+    expect(cached()).toMatchObject({ title: '保存后的新标题' });
+    expect(appQueryClient.getQueryData(key)).toBe(other);
+  });
+
   it.each(['reviewLatest', 'rebaseEdit'] as const)(
     'keeps the draft and reports a local save failure during %s',
     async (action) => {
       const test = await setupEdit();
       await test.patch({ title: '必须保留的本机标题' });
-      mockSqlFailure = 'INSERT INTO topic_drafts';
+      jest.spyOn(topicDraftStore, 'saveTopicDraft').mockRejectedValueOnce(new Error('disk full'));
       await actAndWait(() => expect(test.current[action]()).resolves.toBe(action === 'rebaseEdit' ? false : undefined));
       expect(test.current.error).toContain('disk');
       expect(test.current.draft?.title).toBe('必须保留的本机标题');
@@ -1361,6 +1645,7 @@ describe('创建主题发布控制器', () => {
     'retains newer input across a successful edit and reopening (%s)',
     async (stage) => {
       const test = await setupEdit();
+      const retained = retainTopic(test);
       const dispatch = writeGate();
       test.editTransport.respond(async (path) => {
         if (path.includes('edit-discussion')) {
@@ -1374,7 +1659,7 @@ describe('创建主题发布控制器', () => {
       const latest = '保存上次修改时继续输入的正文';
       const recording = writeGate();
       if (stage === 'committing receipt') {
-        mockReceiptGate = recording.block;
+        pauseReceipt(recording.block);
         dispatch.release.resolve();
         await recording.started;
       }
@@ -1386,17 +1671,16 @@ describe('创建主题发布控制器', () => {
         await saving;
       });
       expect(test.closeEditor).not.toHaveBeenCalled();
-      expect(test.refreshSavedTopic).toHaveBeenCalledTimes(1);
-      expect(test.refreshSavedTopic).toHaveBeenCalledWith(
-        expect.objectContaining({ source: 'nodeseek', identityKey: test.identity }),
-        '123'
-      );
+      expect(retained.cached()).toMatchObject({
+        title: '第一版提交的标题',
+        contentHtml: retained.previous.contentHtml
+      });
       expect(await test.loadDraft()).toMatchObject({ body: latest, edit: { original: { title: '第一版提交的标题' } } });
       await test.unmount();
       const resumed = await test.reopenEdit();
       expect(test.closeEditor).not.toHaveBeenCalled();
       expect(resumed.current.draft?.body).toBe(latest);
-      expect(test.refreshSavedTopic).toHaveBeenCalledTimes(1);
+      expect(retained.getTopic).toHaveBeenCalledTimes(1);
       expect(test.editTransport.writes()).toHaveLength(1);
       await resumed.submit();
       expect(test.editTransport.state.body).toBe(latest);
@@ -1409,63 +1693,46 @@ describe('创建主题发布控制器', () => {
     const test = await setupReady();
     await test.flush();
     const draft = test.current.draft!;
-    test.current.editorRef.current = composerEditorHandle({
+    await test.unmount();
+    const reopened = await test.reopen();
+    await waitFor(() => expect(reopened.current.context?.source).toBe('nodeseek'));
+    expect(reopened.current.draft).toMatchObject({ id: draft.id, body: draft.body, revision: draft.revision });
+    attachEditor(reopened.current, {
       requestSnapshot: async () => ({
         ...snapshot(draft.body, [{ code: 'poll-invalid', message: '请补充投票选项' }]),
         revision: 0
       })
     });
-    await test.submit();
-    expect(test.current.errors.body).toBe('请补充投票选项');
+    await reopened.submit();
+    expect(reopened.current.errors.body).toBe('请补充投票选项');
     expect(test.posts()).toHaveLength(0);
   });
 
-  it('opens verification after the explicit write rejection and requires a new submit', async () => {
-    const test = await setupReady('linuxdo');
-    test.response(async () => challengeResponse('<html>验证</html>'));
-    await test.submit();
-    expect(test.current.attempt?.status).toBe('rejected');
-    expect(test.runtime.openAccount).toHaveBeenCalledWith(
-      'linuxdo',
-      expect.stringContaining('验证'),
-      expect.objectContaining({ kind: 'website', isCurrent: expect.any(Function) })
-    );
-    expect(test.posts()).toHaveLength(1);
-    expect(test.current.draft?.title).toBe('这是一个完整主题标题');
+  it('reopens an untouched edit from the latest source and saves subsequent changes against that body', async () => {
+    const test = await setupEdit();
+    const draft = test.current.draft!;
+    await topicDraftStore.saveTopicDraft(draft);
+    await test.unmount();
+
+    test.editTransport.state.body = '原站更新后的正文';
+    const reopened = await test.reopen();
+    await waitFor(() => expect(reopened.current.editContext?.original.body).toBe('原站更新后的正文'));
+    expect(reopened.current.draft?.body).toBe('原站更新后的正文');
+    expect(reopened.current.saveStatus).toBe('已载入原站最新内容');
+    expect(reopened.current.draft?.id).toBe(draft.id);
+    expect(reopened.current.draft?.revision).toBe(0);
+    await reopened.flush();
+    expect(reopened.current.saveStatus).toBe('已载入原站最新内容');
+    await reopened.patch({ title: '基于原站最新正文的新标题' });
+    await reopened.flush();
+    expect(reopened.current.saveStatus).toBe('已保存到本机');
+    expect(await test.loadDraft()).toMatchObject({
+      id: draft.id,
+      revision: 1,
+      title: '基于原站最新正文的新标题',
+      body: '原站更新后的正文'
+    });
   });
-
-  it.each(['fresh', 'previously persisted'] as const)(
-    'uses the latest remote body and reports remote source when reopening an untouched %s edit',
-    async (initialState) => {
-      const test = await setupEdit();
-      const draft = test.current.draft!;
-      if (initialState === 'previously persisted') await topicDraftStore.saveTopicDraft(draft);
-      else await test.flush();
-      await test.unmount();
-
-      test.editTransport.state.body = '原站更新后的正文';
-      const reopened = await test.reopen();
-      await waitFor(() => expect(reopened.current.editContext?.original.body).toBe('原站更新后的正文'));
-      expect(reopened.current.draft?.body).toBe('原站更新后的正文');
-      expect(reopened.current.saveStatus).toBe('已载入原站最新内容');
-      expect(reopened.current.saveStatus).not.toContain('已恢复本机草稿');
-      if (initialState === 'previously persisted') {
-        expect(reopened.current.draft?.id).toBe(draft.id);
-        expect(reopened.current.draft?.revision).toBe(0);
-        await reopened.flush();
-        expect(reopened.current.saveStatus).toBe('已载入原站最新内容');
-        await reopened.patch({ title: '基于原站最新正文的新标题' });
-        await reopened.flush();
-        expect(reopened.current.saveStatus).toBe('已保存到本机');
-        expect(await test.loadDraft()).toMatchObject({
-          id: draft.id,
-          revision: 1,
-          title: '基于原站最新正文的新标题',
-          body: '原站更新后的正文'
-        });
-      }
-    }
-  );
 
   it('reports local draft restoration when reopening an edit draft with local modifications', async () => {
     const test = await setupEdit();
@@ -1480,34 +1747,56 @@ describe('创建主题发布控制器', () => {
     expect(await test.loadDraft()).toMatchObject({ revision: 1, body: '本机修改后尚未发布的正文' });
   });
 
-  it('adopts the latest remote body and remote status when an older untouched edit draft coexists with an unrelated prior receipt', async () => {
-    const test = await setupEdit();
-    const { olderDraft } = await seedSavedReceiptAndOlderDraft(test, '第一次已保存的标题');
-    expect(test.closeEditor).toHaveBeenCalledTimes(1);
+  it.each([false, true])(
+    'detects peer changes after restoring a later draft beside an unrelated saved receipt (offline=%s)',
+    async (offline) => {
+      const test = await setupEdit();
+      const firstDraftId = test.current.draft!.id;
+      await test.patch({ title: '第一次已保存的标题' });
+      await test.submit();
+      expect(await test.readAttempt()).toMatchObject({ draftId: firstDraftId, status: 'saved' });
+      await test.unmount();
 
-    const reopened = await test.reopen();
-    await waitFor(() => expect(reopened.current.editContext?.original.body).toBe('原站更新后的正文'));
-    await waitFor(() => expect(reopened.current.loading).toBe(false));
-    expect(reopened.current.draft).toMatchObject({ id: olderDraft.id, revision: 0, body: '原站更新后的正文' });
-    expect(reopened.current.attempt).toBeNull();
-    expect(reopened.current.saveStatus).toBe('已载入原站最新内容');
+      test.editTransport.state.body = '旧草稿正文';
+      const context = await test.runtime.getTopicEditContext({
+        source: 'nodeseek',
+        identityKey: test.identity,
+        topicId: '123',
+        userAgent: 'fixture'
+      });
+      const olderDraft = draftFromTopicEdit(context);
+      expect(await topicDraftStore.saveTopicDraft(olderDraft)).toBe(true);
+      test.editTransport.state.body = '原站更新后的正文';
+      const reopened = await test.reopen({ runtime: offline ? createOfflineRuntime(test) : test.runtime });
+      await waitFor(() => expect(reopened.current.loading).toBe(false));
+      expect(reopened.current.draft).toMatchObject({
+        id: olderDraft.id,
+        revision: 0,
+        body: offline ? olderDraft.body : test.editTransport.state.body
+      });
+      expect(reopened.current.attempt).toBeNull();
+      expect(reopened.current.saveStatus).toBe(offline ? '已恢复本机草稿' : '已载入原站最新内容');
+      const peerUpdated: TopicDraft = {
+        ...olderDraft,
+        title: '另一页保存的冲突标题',
+        revision: 1,
+        updatedAt: Date.now()
+      };
+      expect(await topicDraftStore.saveTopicDraft(peerUpdated, 0)).toBe(true);
+      await reopened.patch({ title: '本页冲突标题' });
+      const confirmExit = mockAlertPress({ style: 'cancel' });
+      await act(async () => expect(await reopened.current.leave()).toBe(false));
+      expect(confirmExit).toHaveBeenCalledTimes(1);
+      expect(reopened.current.saveStatus).toContain('其他页面更新');
+      expect(await test.loadDraft()).toMatchObject({
+        id: olderDraft.id,
+        revision: 1,
+        title: '另一页保存的冲突标题'
+      });
+    }
+  );
 
-    await reopened.flush();
-    expect(reopened.current.draft?.body).toBe('原站更新后的正文');
-    expect(reopened.current.saveStatus).toBe('已载入原站最新内容');
-
-    await reopened.patch({ title: '基于最新正文的标题' });
-    await reopened.flush();
-    expect(reopened.current.saveStatus).toBe('已保存到本机');
-    expect(await test.loadDraft()).toMatchObject({
-      id: olderDraft.id,
-      revision: 1,
-      title: '基于最新正文的标题',
-      body: '原站更新后的正文'
-    });
-  });
-
-  it('preserves the local edit draft, local save status, pending receipt and submit gate when reopening offline with an unknown receipt from a discarded draft', async () => {
+  it('blocks edits and rebase until the previous discarded draft’s unknown receipt is reviewed', async () => {
     const test = await setupEdit();
     const discardedDraftId = test.current.draft!.id;
     await test.patch({ title: '结果未确认的旧提交标题' });
@@ -1548,7 +1837,6 @@ describe('创建主题发布控制器', () => {
     expect(reopened.current.draft).toMatchObject({ id: olderDraft.id, revision: 0, body: '旧本机未改草稿正文' });
     expect(reopened.current.attempt).toMatchObject({ draftId: discardedDraftId, status: 'unknown' });
     expect(reopened.current.saveStatus).toBe('已恢复本机草稿');
-    expect(reopened.current.saveStatus).not.toBe('已载入原站最新内容');
     await waitFor(() => expect(reopened.current.contextError).toContain('网络连接失败'));
 
     await reopened.flush();
@@ -1576,22 +1864,6 @@ describe('创建主题发布控制器', () => {
     expect(reopened.current.draft?.body).toBe('旧本机未改草稿正文');
   });
 
-  it('falls back to the local edit draft and local save status when reopening an untouched edit offline after an unrelated saved receipt', async () => {
-    const test = await setupEdit();
-    const { olderDraft } = await seedSavedReceiptAndOlderDraft(test, '第一次已保存的标题');
-    const reopened = await test.reopen({ runtime: createOfflineRuntime(test) });
-    await waitFor(() => expect(reopened.current.loading).toBe(false));
-    expect(reopened.current.draft).toMatchObject({ id: olderDraft.id, revision: 0, body: '旧草稿正文' });
-    expect(reopened.current.attempt).toBeNull();
-    expect(reopened.current.saveStatus).toBe('已恢复本机草稿');
-    expect(reopened.current.saveStatus).not.toBe('已载入原站最新内容');
-    await waitFor(() => expect(reopened.current.contextError).toContain('网络连接失败'));
-
-    await reopened.flush();
-    expectSavedLocally(reopened, '旧草稿正文');
-    await assertPeerConflictOnLeave(reopened, olderDraft, '本页离线冲突标题');
-  });
-
   it('keeps the local edit draft and local save status when an unsettled receipt belongs to the current draft', async () => {
     const { test, reopened, localBody } = await seedCurrentDraftReceiptAndReopen(
       'unknown',
@@ -1615,23 +1887,6 @@ describe('创建主题发布控制器', () => {
 
     await reopened.flush();
     expectSavedLocally(reopened, localBody);
-  });
-
-  it('keeps SQLite draft version conflict detection after adopting remote body over an older untouched edit draft', async () => {
-    const test = await setupEdit();
-    const { olderDraft } = await seedSavedReceiptAndOlderDraft(test, '较早保存的标题');
-    const reopened = await test.reopen();
-    await waitFor(() => expect(reopened.current.editContext?.original.body).toBe('原站更新后的正文'));
-    await waitFor(() => expect(reopened.current.loading).toBe(false));
-    expect(reopened.current.draft?.body).toBe('原站更新后的正文');
-    expect(reopened.current.saveStatus).toBe('已载入原站最新内容');
-
-    await assertPeerConflictOnLeave(reopened, olderDraft, '本页冲突标题');
-    expect(await test.loadDraft()).toMatchObject({
-      id: olderDraft.id,
-      revision: 1,
-      title: '另一页保存的冲突标题'
-    });
   });
 
   it.each(['reopened', 'still mounted'])(
@@ -1682,7 +1937,7 @@ describe('创建主题发布控制器', () => {
     const accept = await confirm.promise;
     await expect(test.current.rebaseEdit()).resolves.toBe(false);
     await test.patch({ title: '确认期间修改的标题' });
-    mockDraftSaveGate = persist.block;
+    pauseDraftSave(persist.block);
     await act(() => accept());
     await persist.started;
     const latest = '写入新基准期间又输入的正文';
@@ -1744,6 +1999,7 @@ describe('创建主题发布控制器', () => {
     [409, '此帖子已被其他用户编辑，请重新加载后再试。']
   ])('restores a partial edit after HTTP %s and sends only remaining body after remount', async (status, message) => {
     const test = await setupEdit('linuxdo');
+    const retained = retainTopic(test);
     test.editTransport.respond((path) =>
       path === '/posts/789.json' ? jsonTextResponse({ errors: [message] }, { status }) : undefined
     );
@@ -1751,6 +2007,7 @@ describe('创建主题发布控制器', () => {
     await test.submit();
     expect(test.current.attempt?.status).toBe('partial');
     expect(test.current.draft?.edit?.original.title).toBe('已保存标题');
+    expect(retained.cached()).toMatchObject({ title: '已保存标题', contentHtml: retained.previous.contentHtml });
     await test.unmount();
     test.editTransport.respond(undefined);
     const resumed = await test.reopen();
@@ -1768,20 +2025,19 @@ describe('创建主题发布控制器', () => {
       const test = await setupEdit('linuxdo');
       test.editTransport.respond((path) => {
         if (path !== '/posts/789.json') return undefined;
-        mockSqlFailure = 'INSERT INTO topic_drafts';
+        jest.spyOn(topicDraftStore, 'saveTopicDraft').mockRejectedValueOnce(new Error('disk full'));
         return new Response('{"errors":["正文拒绝"]}', { status: 422 });
       });
       await test.patch({ title: '已确认标题', body: '待保存正文' });
       await test.submit();
-      expect(test.current.attempt?.status).toBe('partial');
-      expect(test.current.receiptRecovery?.message).toContain('本机记录保存失败');
+      expect(await test.readAttempt()).toMatchObject({ status: 'partial', confirmed: { title: '已确认标题' } });
+      expect(test.current.receiptRecovery?.message).toContain('最新草稿保存失败');
       await test.patch({ title: '之后继续修改的标题', body: '之后继续修改的正文' });
       let resumed: Awaited<ReturnType<SubmitTest['reopen']>> = test;
       if (recovery === 'retry local save') {
-        mockSqlFailure = 'INSERT INTO topic_drafts';
+        jest.spyOn(topicDraftStore, 'saveTopicDraft').mockRejectedValueOnce(new Error('disk full'));
         await actAndWait(() => test.current.receiptRecovery!.retry());
-        expect(test.current.receiptRecovery?.message).toContain('本机记录保存失败');
-        expect(await test.readAttempt()).toMatchObject({ confirmed: { title: '已确认标题' } });
+        expect(test.current.receiptRecovery?.message).toContain('最新草稿保存失败');
         await actAndWait(() => test.current.receiptRecovery!.retry());
         expect(test.current.receiptRecovery).toBeUndefined();
         expect(await test.loadDraft()).toMatchObject({
@@ -1808,7 +2064,7 @@ describe('创建主题发布控制器', () => {
     const persist = writeGate();
     test.editTransport.respond((path) => {
       if (path !== '/posts/789.json') return undefined;
-      mockDraftSaveGate = persist.block;
+      pauseDraftSave(persist.block);
       return new Response('{"errors":["正文拒绝"]}', { status: 422 });
     });
     await test.patch({ title: '已确认标题', body: '已提交正文' });
@@ -1851,19 +2107,176 @@ describe('创建主题发布控制器', () => {
     }
   });
 
-  it('retains an unknown edit and blocks a second save', async () => {
+  it('keeps confirmed edit content available when its response arrives behind another screen', async () => {
     const test = await setupEdit();
-    await test.patch({ title: '待核对标题' });
+    const dispatch = writeGate();
+    test.editTransport.respond(async () => {
+      await dispatch.block();
+      return undefined;
+    });
+    await test.patch({ body: readyBody });
+    const { saving } = await act(() => ({ saving: test.current.submit() }));
+    await dispatch.started;
+    await test.setActive(false);
+    await actResolveAndWait(dispatch.release, () => saving);
+    await test.setActive(true);
+    expect(test.current.attempt?.status).toBe('saved');
+    expect(await test.loadDraft()).toBeNull();
+    expect(test.current.draft?.body).toBe(readyBody);
+    expect(test.current.hasChanges).toBe(false);
+    expect(test.closeEditor).not.toHaveBeenCalled();
+    await test.patch({ title: '接着编辑的新标题' });
+    await test.flush();
+    expect(await test.loadDraft()).toMatchObject({
+      title: '接着编辑的新标题',
+      edit: { original: { body: readyBody } }
+    });
+    expect(test.editTransport.writes()).toHaveLength(1);
+  });
+
+  async function verifyReopenedEdit(test: Awaited<ReturnType<typeof setupEdit>>, submitted: string) {
+    await test.flush();
+    await test.unmount();
+    const resumed = await test.reopenEdit();
+    const retained = retainTopic(test);
+    mockAlertPress('确认已保存');
+    test.editTransport.state.body = '原站另有改动，与提交不一致';
+    await actAndWait(() => resumed.current.acknowledgeUnknown('saved'));
+    expect((await test.readAttempt())?.status).toBe('unknown');
+    test.editTransport.state.body = submitted;
+    await actAndWait(() => resumed.current.acknowledgeUnknown('saved'));
+    expect(await test.readAttempt()).toMatchObject({ status: 'saved', confirmed: { body: submitted } });
+    expect(retained.getTopic).toHaveBeenCalledTimes(1);
+    expect(retained.cached()).toMatchObject({ contentHtml: submitted });
+    expect(test.closeEditor).not.toHaveBeenCalled();
+    return resumed;
+  }
+
+  it.each(['linuxdo', 'yaohuo'] as const)(
+    'verifies the submitted %s edit without replacing a later body (WRITE-07)',
+    async (source) => {
+      const test = await setupEdit(source);
+      const later = '在本机接着写的下一版正文，还没有保存到原站。';
+      const title = source === 'linuxdo' ? '已确认标题…' : test.editTransport.state.title;
+      await test.patch({ title: source === 'linuxdo' ? '已确认标题...' : title, body: readyBody });
+      test.editTransport.respond((path) => {
+        if (path === '/t/-/123.json') {
+          test.editTransport.state.title = title;
+          return jsonTextResponse({ basic_topic: { id: 123, title } });
+        }
+        throw new Error('connection lost');
+      });
+      await test.submit();
+      test.editTransport.respond(undefined);
+      await test.patch({ body: later });
+      await verifyReopenedEdit(test, readyBody);
+      if (source === 'linuxdo') expect(await test.readAttempt()).toMatchObject({ confirmed: { title } });
+      expect(await test.loadDraft()).toMatchObject({ body: later, edit: { original: { title, body: readyBody } } });
+      expect(test.editTransport.writes()).toHaveLength(source === 'linuxdo' ? 2 : 1);
+    }
+  );
+
+  it.each(['title', 'options'])(
+    'reconciles a lost NodeSeek poll edit after changing its %s locally (WRITE-07)',
+    async (change) => {
+      const test = await setupEdit('nodeseek');
+      const poll = normalizePendingNodeSeekPoll({
+        localId: 'review-poll',
+        title: '选择投票',
+        multiple: false,
+        isPublic: true,
+        options: ['A', 'B']
+      });
+      const body = readyBody + '\n' + nodeSeekPendingPollToken(poll.localId);
+      const submitted = readyBody + '\nnsapp://vote?id=1234';
+      await test.patch({ body, pendingNodeSeekPolls: [poll] });
+      let recordedBody: string | undefined;
+      test.editTransport.respond(async (path) => {
+        if (path === '/api/vote/info') return jsonTextResponse({ id: 1234, success: true });
+        recordedBody = (await test.readAttempt())?.submitted?.body;
+        throw new Error('connection lost');
+      });
+      await test.submit();
+      expect(recordedBody).toBe(submitted);
+      expect(JSON.parse(test.editTransport.writes()[1]!.body!).content).toBe(submitted);
+      test.editTransport.respond(undefined);
+      const title = '回执丢失后在本机改过的标题';
+      const edited = normalizePendingNodeSeekPoll({ ...poll, options: ['A', 'C'] });
+      await test.patch(change === 'title' ? { title } : { pendingNodeSeekPolls: [edited] });
+      const resumed = await verifyReopenedEdit(test, submitted);
+      expect(test.editTransport.writes()).toHaveLength(2);
+      if (change === 'options') {
+        expect(await test.loadDraft()).toMatchObject({
+          body,
+          pendingNodeSeekPolls: [edited],
+          edit: { original: { body: submitted } }
+        });
+        return;
+      }
+      expect(await test.loadDraft()).toMatchObject({ title, body: submitted, pendingNodeSeekPolls: [] });
+      await resumed.submit();
+      expect(test.editTransport.state.title).toBe(title);
+      expect(test.editTransport.writes()).toHaveLength(3);
+    }
+  );
+
+  it('does not unlock a lost Yaohuo reward from a body match or a negative acknowledgement', async () => {
+    const test = await setupEdit('yaohuo');
+    mockAlertPress('确认保存');
+    await test.patch({ additionalReward: '1000' } as Partial<TopicDraft>);
     test.editTransport.respond(() => {
       throw new Error('connection lost');
     });
     await test.submit();
-    expect(test.current.attempt?.status).toBe('unknown');
+    expect(await test.readAttempt()).toMatchObject({ status: 'unknown', additionalReward: '1000' });
+    mockAlertPress('已核对，未保存');
+    await actAndWait(() => test.current.acknowledgeUnknown());
+    await actAndWait(() => test.current.acknowledgeUnknown('saved'));
+    expect(await test.readAttempt()).toMatchObject({ status: 'unknown', additionalReward: '1000' });
     await test.submit();
     expect(test.editTransport.writes()).toHaveLength(1);
-    expect(test.closeEditor).not.toHaveBeenCalled();
-    expect(await test.loadDraft()).toMatchObject({ title: '待核对标题' });
   });
+
+  it.each(['posted', 'saved'] as const)(
+    'settles an earlier %s receipt after discard without consuming or blocking the replacement (WRITE-07)',
+    async (status) => {
+      const edit = status === 'saved';
+      const test = edit ? await setupEdit() : await unknownYaohuoPost();
+      if (edit) {
+        await test.patch({ title: '待核对标题' });
+        test.editTransport.respond(() => {
+          throw new Error('connection lost');
+        });
+        await test.submit();
+        test.editTransport.state.title = '待核对标题';
+        test.editTransport.respond(undefined);
+      }
+      const prior = test.current.attempt!;
+      const writes = edit ? test.editTransport.writes : test.posts;
+      await test.submit();
+      expect(writes()).toHaveLength(1);
+      expect(test.closeEditor).not.toHaveBeenCalled();
+      mockAlertPress('丢弃');
+      await actAndWait(() => test.current.discard());
+      await test.unmount();
+      const reopened = await test.reopen();
+      await waitFor(() => expect(reopened.current.context?.source).toBe(test.source));
+      expect(reopened.current.attempt).toMatchObject({ id: prior.id, status: 'unknown' });
+      await reopened.patch({ title: '新草稿标题', body: readyBody, ...(edit ? {} : { categoryId: '213' }) });
+      const draft = reopened.current.draft!;
+      expect(draft.id).not.toBe(prior.draftId);
+      mockAlertPress(edit ? '确认已保存' : '确认已发布');
+      await actAndWait(() => reopened.current.acknowledgeUnknown(status));
+      expect(await test.readAttempt()).toMatchObject({ id: prior.id, status });
+      expect(reopened.current.attempt).toBeNull();
+      expect(reopened.current.error).toBe('');
+      expect(await test.loadDraft()).toEqual(draft);
+      expect(reopened.current.draft).toEqual(draft);
+      expect(writes()).toHaveLength(1);
+      await reopened.submit();
+      expect(writes()).toHaveLength(2);
+    }
+  );
 
   it('does not submit editing content after the account ticket expires', async () => {
     const test = await setupEdit();
@@ -1879,12 +2292,12 @@ describe('创建主题发布控制器', () => {
     async (status) => {
       const test = await setupReady('linuxdo');
       const previousDraft = test.current.draft!;
-      const scopes = { scope: initialForumSessionEpochs, feedFilter: 'latest' };
+      const filter = { feedFilter: 'latest' };
       const feedKeys = [
-        forumQueryKeys.feed(queryPlan('linuxdo', 'feed'), { feedFilter: scopes.feedFilter }),
-        forumQueryKeys.feed(aggregateQueryPlan('feed', ['linuxdo', 'v2ex']), { feedFilter: scopes.feedFilter }),
-        forumQueryKeys.feed(aggregateQueryPlan('feed', ['nodeseek', 'v2ex']), { feedFilter: scopes.feedFilter }),
-        forumQueryKeys.feed(queryPlan('v2ex', 'feed'), { feedFilter: scopes.feedFilter })
+        forumQueryKeys.feed(queryPlan('linuxdo', 'feed'), filter),
+        forumQueryKeys.feed(aggregateQueryPlan('feed', ['linuxdo', 'v2ex']), filter),
+        forumQueryKeys.feed(aggregateQueryPlan('feed', ['nodeseek', 'v2ex']), filter),
+        forumQueryKeys.feed(queryPlan('v2ex', 'feed'), filter)
       ];
       for (const key of feedKeys) appQueryClient.setQueryData(key, { pages: [], pageParams: [] });
       const response = Promise.withResolvers<Response>();
@@ -2019,7 +2432,7 @@ describe('创建主题发布控制器', () => {
     await test.change((draft) =>
       draft.source === 'linuxdo' ? { ...draft, body: '旧模板', appliedTemplate: '旧模板' } : draft
     );
-    test.current.editorRef.current = composerEditorHandle({
+    attachEditor(test.current, {
       requestSnapshot: async () => snapshot('旧模板\n刚刚输入的最后一个字')
     });
     await actAndWait(() => test.current.changeCategory('5'));
@@ -2028,60 +2441,95 @@ describe('创建主题发布控制器', () => {
 
   it('取得最后输入并落盘后发送一次，成功仅清理提交的草稿版本', async () => {
     const test = await setupReady();
-    test.current.editorRef.current = composerEditorHandle({
-      requestSnapshot: async () => snapshot('最后输入的中文字符字')
+    const draft = test.current.draft!;
+    const body = '最后输入的中文字符字';
+    attachEditor(test.current, {
+      requestSnapshot: async () => snapshot(body)
     });
-    await test.submit();
+    const saving = writeGate();
+    const response = Promise.withResolvers<Response>();
+    const dispatched = jest.fn(() => response.promise);
+    test.response(dispatched);
+    pauseDraftSave(saving.block);
+    const { pending } = await act(() => ({ pending: test.current.submit() }));
+    try {
+      await saving.started;
+      expect(test.posts()).toHaveLength(0);
+      await act(() => saving.release.resolve());
+      await waitFor(() => expect(dispatched).toHaveBeenCalledTimes(1));
+      const stored = await test.loadDraft();
+      expect(stored).toMatchObject({ id: draft.id, body });
+      expect(stored!.revision).toBeGreaterThan(draft.revision);
+      expect(await test.readAttempt()).toMatchObject({
+        draftId: draft.id,
+        revision: stored!.revision,
+        status: 'sending'
+      });
+    } finally {
+      saving.release.resolve();
+      await actResolveAndWait(response, () => pending, jsonTextResponse({ success: true, redirect: '/post-123-1' }));
+    }
     expect(test.posts()).toHaveLength(1);
-    expect(JSON.parse(String(test.posts()[0]![1]?.body))).toHaveProperty('content', '最后输入的中文字符字');
+    expect(JSON.parse(String(test.posts()[0]![1]?.body))).toHaveProperty('content', body);
     expect(test.onPosted).toHaveBeenCalledWith(expect.objectContaining({ id: '123' }));
     expect(await test.loadDraft()).toBeNull();
     expect(await test.readAttempt()).toHaveProperty('status', 'posted');
   });
 
   it.each(['posted', 'enqueued'] as const)(
-    'preserves new input delivered while recording a %s publication',
+    'keeps the latest draft editable when its save fails during %s settlement and retries only local work',
     async (status) => {
       const test = await setupReady('linuxdo');
       const submitted = test.current.draft!.body;
-      const recording = writeGate();
+      const receipt = writeGate();
+      const latest = '编辑器在提交前已产生、延迟送达的快照';
       test.response(async () => jsonTextResponse(linuxDoPublication[status]));
-      mockReceiptGate = recording.block;
+      pauseReceipt(receipt.block);
       const { pending } = await act(() => ({ pending: test.current.submit() }));
-      await recording.started;
-      const latest = '发布结果正在写入时继续输入的新正文';
+      await receipt.started;
+      const save = topicDraftStore.saveTopicDraft;
+      let full = true;
+      jest.spyOn(topicDraftStore, 'saveTopicDraft').mockImplementation(async (...args) => {
+        if (args[0].body === latest && full) throw new Error('disk full');
+        return save(...args);
+      });
       await act(() => test.current.acceptSnapshot(snapshot(latest)));
-      await actResolveAndWait(recording.release, () => pending);
-      expect(test.posts()).toHaveLength(1);
+      await actResolveAndWait(receipt.release, () => pending);
       expect(JSON.parse(String(test.posts()[0]![1]?.body)).raw).toBe(submitted);
+      expectNoCalls({ onPosted: test.onPosted, closeEditor: test.closeEditor });
+      expect((await test.readAttempt())?.status).toBe(status);
+      expect(test.current.draft?.body).toBe(latest);
+      expect(test.current.receiptRecovery?.message).toContain('最新草稿');
+      expect(test.current.canRetrySave).toBe(false);
+      await test.submit();
+      expect(test.posts()).toHaveLength(1);
+      const retry = test.current.receiptRecovery!.retry;
+      await actAndWait(retry);
+      expectNoCalls({ onPosted: test.onPosted, closeEditor: test.closeEditor });
+
+      full = false;
+      await test.patch({ title: '继续编辑的标题' });
+      const resume = test.current.receiptRecovery!.retry;
+      await actAndWait(resume);
+      await actAndWait(resume);
+      expect(test.current.receiptRecovery).toBeUndefined();
+      expect(test.posts()).toHaveLength(1);
+      expect(topicDraftStore.settleTopicSubmissionAttempt).toHaveBeenCalledTimes(1);
       expect(status === 'posted' ? test.onPosted : test.closeEditor).toHaveBeenCalledTimes(1);
       await test.unmount();
-      expect(await test.loadDraft()).toMatchObject({ body: latest });
+      expect(await test.loadDraft()).toMatchObject({ body: latest, title: '继续编辑的标题' });
     }
   );
 
   it('编辑器报告未完成节点时保留完整正文并定位错误，零发布请求', async () => {
     const test = await setupReady();
-    test.current.editorRef.current = composerEditorHandle({
+    attachEditor(test.current, {
       requestSnapshot: async () => snapshot('尚未完成的投票', [{ code: 'poll-invalid', message: '请补充投票选项' }])
     });
     await test.submit();
     expect(test.current.errors.body).toBe('请补充投票选项');
     expect(test.posts()).toHaveLength(0);
     expect(await test.loadDraft()).toHaveProperty('body', '尚未完成的投票');
-  });
-
-  it('发送后连接中断保留未知记录，再次点击不能重复发送', async () => {
-    const test = await setupReady();
-    test.response(async () => {
-      throw new Error('connection lost');
-    });
-    await actAndWait(() => Promise.all([test.current.submit(), test.current.submit()]));
-    expect(test.current.attempt?.status).toBe('unknown');
-    await test.submit();
-    expect(test.posts()).toHaveLength(1);
-    expect(test.current.attempt?.status).toBe('unknown');
-    expect(await test.loadDraft()).not.toBeNull();
   });
 
   it.each([
@@ -2128,11 +2576,20 @@ describe('创建主题发布控制器', () => {
 
   it('发送守卫拒绝过期凭证时记录明确未发送并允许修正后重试', async () => {
     const test = await setupReady();
-    test.expireAtDispatch();
+    const dispatched = jest.fn(async () => jsonTextResponse({ success: true, redirect: '/post-123-1' }));
+    test.response(dispatched);
+    const restoreTicket = test.expireAtDispatch();
     await test.submit();
+    expect(test.posts()).toHaveLength(1);
+    expect(dispatched).not.toHaveBeenCalled();
     expect(test.current.attempt?.status).toBe('rejected');
     expect(test.onPosted).not.toHaveBeenCalled();
     expect(test.current.error).toContain('账号已变化');
+    restoreTicket();
+    await test.submit();
+    expect(dispatched).toHaveBeenCalledTimes(1);
+    expect(test.onPosted).toHaveBeenCalledTimes(1);
+    expect(await test.readAttempt()).toMatchObject({ status: 'posted' });
   });
 
   async function switchToNextAccount(test: SubmitTest) {
@@ -2142,27 +2599,39 @@ describe('创建主题发布控制器', () => {
     return test.current.draft;
   }
 
-  it('retires a journaled attempt without exposing it to the account restored before dispatch', async () => {
-    const test = await setupReady();
-    const record = writeGate();
-    const begin = topicDraftStore.beginTopicSubmissionAttempt;
-    jest.spyOn(topicDraftStore, 'beginTopicSubmissionAttempt').mockImplementationOnce(async (attempt) => {
-      await begin(attempt);
-      await record.block();
-    });
-    const { pending } = await act(() => ({ pending: test.current.submit() }));
-    try {
-      await record.started;
-      const draft = await switchToNextAccount(test);
-      await actResolveAndWait(record.release, () => pending);
-      expect(test.current.draft).toBe(draft);
-      expect(test.current.attempt).toBeNull();
-      expect(test.posts()).toHaveLength(0);
-      expect(await test.readAttempt()).toMatchObject({ status: 'rejected' });
-    } finally {
-      await actResolveAndWait(record.release, () => pending);
+  it.each(['account change', 'blur and failed settlement'])(
+    'retires the recorded attempt before dispatch on %s',
+    async (event) => {
+      const test = await setupReady();
+      const record = writeGate();
+      const begin = topicDraftStore.beginTopicSubmissionAttempt;
+      jest.spyOn(topicDraftStore, 'beginTopicSubmissionAttempt').mockImplementationOnce(async (attempt) => {
+        await begin(attempt);
+        await record.block();
+      });
+      const { pending } = await act(() => ({ pending: test.current.submit() }));
+      try {
+        await record.started;
+        if (event === 'account change') {
+          const draft = await switchToNextAccount(test);
+          await actResolveAndWait(record.release, () => pending);
+          expect(test.current.draft).toBe(draft);
+          expect(test.current.attempt).toBeNull();
+        } else {
+          await test.setActive(false);
+          mockFailNextWrite = true;
+          await actResolveAndWait(record.release, () => pending);
+          await test.setActive(true);
+          expect(test.current.receiptRecovery).toBeDefined();
+          await actAndWait(() => test.current.receiptRecovery!.retry());
+        }
+        expect(test.posts()).toHaveLength(0);
+        expect(await test.readAttempt()).toMatchObject({ status: 'rejected' });
+      } finally {
+        await actResolveAndWait(record.release, () => pending);
+      }
     }
-  });
+  );
 
   it('keeps a restored account draft clear of an older publication adapter failure', async () => {
     const test = await setupReady();
@@ -2225,10 +2694,40 @@ describe('创建主题发布控制器', () => {
     expect(test.runtime.notify).toHaveBeenCalledWith(expect.stringContaining('审核'));
   });
 
+  it.each(['other', 'renewed', 'returned'] as const)(
+    'reconciles a completed publication only for its owner after a login change (%s)',
+    async (kind) => {
+      const test = await setupReady();
+      const response = Promise.withResolvers<Response>();
+      test.response(() => response.promise);
+      const { pending } = await act(() => ({ pending: test.current.submit() }));
+      await waitFor(() => expect(test.posts()).toHaveLength(1));
+      const base = test.runtime.sessionEpochs;
+      if (kind !== 'renewed') {
+        await test.switchAccount('other-account', { sessionEpochs: { ...base, nodeseek: base.nodeseek + 1 } });
+        await waitFor(() => expect(test.current.draft?.identityKey).toBe('nodeseek:other-account'));
+      }
+      if (kind !== 'other') {
+        await test.rerender({ value: { ...test.runtime, sessionEpochs: { ...base, nodeseek: base.nodeseek + 2 } } });
+        await waitFor(() => expect(test.current.draft?.identityKey).toBe(test.identity));
+      }
+      await actResolveAndWait(response, () => pending, jsonTextResponse({ success: true, redirect: '/post-123-1' }));
+      expect((await test.readAttempt())?.status).toBe('posted');
+      await waitFor(() => expect(test.current.attempt?.status).not.toBe('sending'));
+      if (kind === 'other') expect(test.current.attempt).toBeNull();
+      await act(() => test.current.acceptSnapshot(snapshot('切换登录后输入的正文')));
+      await test.flush();
+      const owner = kind === 'other' ? 'nodeseek:other-account' : test.identity;
+      expect((await loadTopicDraft('nodeseek', owner))?.body).toBe('切换登录后输入的正文');
+      expectNoCalls({ onPosted: test.onPosted, closeEditor: test.closeEditor });
+      expect(test.posts()).toHaveLength(1);
+    }
+  );
+
   it('换号后旧页面的本机重试不能清除草稿或再次发送', async () => {
     const test = await setupReady();
     test.response(async () => {
-      mockSqlFailure = 'UPDATE topic_submission_attempts';
+      mockFailNextWrite = true;
       return new Response('{"success":true}');
     });
     await test.submit();
@@ -2244,27 +2743,37 @@ describe('创建主题发布控制器', () => {
     expectNoCalls({ closeEditor: test.closeEditor, onPosted: test.onPosted });
   });
 
-  it('重试保存发布记录时保留尚未自动同步的正文，只发布一次', async () => {
+  it('同账号重新登录后能重试本机结算，保留尚未同步的正文且不重发或跳转', async () => {
     const test = await setupReady();
     test.response(async () => {
-      mockSqlFailure = 'UPDATE topic_submission_attempts';
+      mockFailNextWrite = true;
       return new Response('{"success":true}');
     });
     let body = readyBody;
-    test.current.editorRef.current = composerEditorHandle({ requestSnapshot: async () => snapshot(body) });
+    attachEditor(test.current, { requestSnapshot: async () => snapshot(body) });
     await test.submit();
+    const epochs = test.runtime.sessionEpochs;
+    await test.rerender({ value: { ...test.runtime, sessionEpochs: { ...epochs, nodeseek: epochs.nodeseek + 1 } } });
     body += '新输入的内容';
+    jest.spyOn(topicDraftStore, 'saveTopicDraft').mockRejectedValueOnce(new Error('disk full'));
+    await actAndWait(() => test.current.receiptRecovery!.retry());
+    expect((await test.readAttempt())?.status).toBe('posted');
+    expect(test.current.receiptRecovery?.message).toContain('最新草稿');
+    expect(test.current.draft?.body).toBe(body);
+    expectNoCalls({ onPosted: test.onPosted, closeEditor: test.closeEditor });
     await actAndWait(() => test.current.receiptRecovery!.retry());
 
     expect((await test.loadDraft())?.body).toBe(body);
     expect((await test.readAttempt())?.status).toBe('posted');
+    expect(test.current.receiptRecovery).toBeUndefined();
+    expectNoCalls({ onPosted: test.onPosted, closeEditor: test.closeEditor });
     expect(test.posts()).toHaveLength(1);
   });
 
   it('原站成功后的本机结算失败保留发送门禁，不能再次发布', async () => {
     const test = await setupReady();
     test.response(async () => {
-      mockSqlFailure = 'UPDATE topic_submission_attempts';
+      mockFailNextWrite = true;
       return new Response('{"success":true}');
     });
     await test.submit();
@@ -2278,7 +2787,7 @@ describe('创建主题发布控制器', () => {
     expect(await test.loadDraft()).not.toBeNull();
     await test.setActive(false);
     await test.setActive(true);
-    mockSqlFailure = 'UPDATE topic_submission_attempts';
+    mockFailNextWrite = true;
     await actAndWait(() => test.current.receiptRecovery!.retry());
     expect(test.current.receiptRecovery?.message).toContain('发帖成功');
     const retry = test.current.receiptRecovery!.retry;
@@ -2291,6 +2800,3 @@ describe('创建主题发布控制器', () => {
     expect(test.closeEditor).toHaveBeenCalledTimes(1);
   });
 });
-
-it('keeps a child poll dispatch separate from an unsent main-topic edit and retains its unknown journal', () =>
-  expectUnconfirmedPoll('edit'));

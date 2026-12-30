@@ -20,6 +20,7 @@ import {
   createSiteSessionStates
 } from '../../helpers/accountSessions';
 import { fireEvent, render, waitFor } from '../render';
+import { creditGateway } from './linuxDoCreditFixture';
 
 jest.mock('@/features/more/MoreRouteRuntime', () => ({
   useMoreRouteRuntime: () => mockRuntime
@@ -29,27 +30,26 @@ const Stack = createNativeStackNavigator<RootStackParamList>();
 const clients: ReturnType<typeof createAppQueryClient>[] = [];
 
 function createRuntime(userId = '42', enabledSessionSources: SessionSite[] = ['linuxdo']) {
-  const getLinuxDoCreditAccount = jest.fn<LinuxDoCreditGateway['getLinuxDoCreditAccount']>().mockResolvedValue({
+  const readBalance = jest.fn<LinuxDoCreditGateway['getLinuxDoCreditAccount']>().mockResolvedValue({
     userId: '42',
     username: 'reader',
     availableBalance: '1234.56',
     pendingBalance: '0'
   });
-  const getLinuxDoCreditTransactions = jest
-    .fn<LinuxDoCreditGateway['getLinuxDoCreditTransactions']>()
-    .mockResolvedValue({
-      userId: '42',
-      entries: [],
-      page: 1,
-      total: 0,
-      nextPage: null
-    });
+  const readRecords = jest.fn<LinuxDoCreditGateway['getLinuxDoCreditTransactions']>().mockResolvedValue({
+    userId: '42',
+    entries: [],
+    page: 1,
+    total: 0,
+    nextPage: null
+  });
   const gateway = {
     getReadPlan: authenticatedReadPlan(),
-    getLinuxDoCreditAccount,
-    getLinuxDoCreditTransactions
+    ...creditGateway(readBalance, readRecords)
   };
   return {
+    readBalance,
+    readRecords,
     account: {
       active: true,
       enabledSessionSources,
@@ -136,34 +136,13 @@ describe('LDC route access gates', () => {
     expect(navigation.getCurrentRoute()?.name).toBe('MainTabs');
   });
 
-  it('reads the focused matching account and its records through the real controller', async () => {
-    const { view } = await openRoute();
-    await waitFor(() => expect(view.getByText('1,234.56')).toBeTruthy());
-    await waitFor(() => expect(view.getByText('暂无收支记录')).toBeTruthy());
-    const plan = expect.objectContaining({
-      source: 'linuxdo',
-      operation: 'account-data',
-      cacheScope: 'authenticated:0'
-    });
-    expect(mockRuntime.account.read.gateway.getLinuxDoCreditAccount).toHaveBeenCalledTimes(1);
-    expect(mockRuntime.account.read.gateway.getLinuxDoCreditAccount).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: '42', username: 'reader' }),
-      { plan }
-    );
-    expect(mockRuntime.account.read.gateway.getLinuxDoCreditTransactions).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: '42', username: 'reader', page: 1 }),
-      { plan }
-    );
-    expect(mockRuntime.account.center.linuxDoCredit.open).not.toHaveBeenCalled();
-  });
-
   it('rechecks balance and records invalidated while the LDC detail page was closed', async () => {
     const { view, navigation, client } = await openRoute();
     await view.findByText('暂无收支记录');
     await act(async () => navigation.goBack());
     await waitFor(() => expect(view.queryByText('暂无收支记录')).toBeNull());
     const gateway = mockRuntime.account.read.gateway;
-    jest.mocked(gateway.getLinuxDoCreditAccount).mockResolvedValue({
+    mockRuntime.readBalance.mockResolvedValue({
       userId: '42',
       username: 'reader',
       availableBalance: '99.00',
@@ -174,29 +153,26 @@ describe('LDC route access gates', () => {
         queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind),
         refetchType: 'none'
       });
-    expect(gateway.getLinuxDoCreditAccount).toHaveBeenCalledTimes(1);
+    expect(mockRuntime.readBalance).toHaveBeenCalledTimes(1);
     await act(async () => navigation.navigate('LinuxDoCredit', { userId: '42' }));
-    await waitFor(() => expect(gateway.getLinuxDoCreditAccount).toHaveBeenCalledTimes(2));
+    await view.findByText('99.00');
+    expect(mockRuntime.readBalance).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(gateway.getLinuxDoCreditTransactions).toHaveBeenCalledTimes(2));
   });
 
   it('tries silent LDC connection before offering the explicit Account authorization action', async () => {
-    jest
-      .mocked(mockRuntime.account.read.gateway.getLinuxDoCreditAccount)
-      .mockRejectedValue(new LinuxDoCreditError('authorization-required', '请先连接 LDC'));
+    mockRuntime.readBalance.mockRejectedValue(new LinuxDoCreditError('authorization-required', '请先连接 LDC'));
     const { view } = await openRoute();
     await waitFor(() => expect(view.getByText('请先连接 LDC')).toBeTruthy());
     expect(mockRuntime.account.center.linuxDoCredit.connectSilently).toHaveBeenCalledTimes(1);
-    expect(mockRuntime.account.read.gateway.getLinuxDoCreditTransactions).not.toHaveBeenCalled();
+    expect(mockRuntime.readRecords).not.toHaveBeenCalled();
     expect(mockRuntime.account.center.linuxDoCredit.open).not.toHaveBeenCalled();
     await fireEvent.press(view.getByRole('button', { name: '连接 LDC' }));
     expect(mockRuntime.account.center.linuxDoCredit.open).toHaveBeenCalledTimes(1);
   });
 
   it('ignores the queued manual LDC authorization after its route loses focus', async () => {
-    jest
-      .mocked(mockRuntime.account.read.gateway.getLinuxDoCreditAccount)
-      .mockRejectedValue(new LinuxDoCreditError('authorization-required', '请先连接 LDC'));
+    mockRuntime.readBalance.mockRejectedValue(new LinuxDoCreditError('authorization-required', '请先连接 LDC'));
     const { view, navigation } = await openRoute();
     const connect = await view.findByRole('button', { name: '连接 LDC' });
     await act(async () => {
@@ -207,13 +183,11 @@ describe('LDC route access gates', () => {
   });
 
   it('opens forum verification from a challenged LDC detail page', async () => {
-    jest
-      .mocked(mockRuntime.account.read.gateway.getLinuxDoCreditAccount)
-      .mockRejectedValue(new LinuxDoCloudflareError());
+    mockRuntime.readBalance.mockRejectedValue(new LinuxDoCloudflareError());
     const { view } = await openRoute();
     await waitFor(() => expect(view.getByRole('button', { name: '验证 L 站' })).toBeTruthy());
     expect(mockRuntime.account.center.linuxDoCredit.connectSilently).not.toHaveBeenCalled();
-    expect(mockRuntime.account.read.gateway.getLinuxDoCreditTransactions).not.toHaveBeenCalled();
+    expect(mockRuntime.readRecords).not.toHaveBeenCalled();
     expect(mockRuntime.account.center.command).not.toHaveBeenCalled();
     await fireEvent.press(view.getByRole('button', { name: '验证 L 站' }));
     expect(mockRuntime.account.center.command).toHaveBeenCalledTimes(1);

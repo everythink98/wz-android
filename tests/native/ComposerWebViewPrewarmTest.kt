@@ -5,8 +5,6 @@ import android.graphics.Rect
 import android.os.Looper
 import android.view.View
 import android.webkit.WebView
-import com.facebook.react.bridge.BridgeReactContext
-import com.facebook.react.bridge.JavaScriptModule
 import com.facebook.react.uimanager.ThemedReactContext
 import com.facebook.react.views.view.ReactViewGroup
 import com.reactnativecommunity.webview.RNCWebView
@@ -25,7 +23,6 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import org.robolectric.android.controller.ActivityController
-import java.lang.reflect.Proxy
 import java.time.Duration
 
 /** Real RNCWebView lifecycle owner; only GPU work and its asynchronous completion are controlled. */
@@ -42,10 +39,7 @@ class ComposerWebViewPrewarmTest {
     fun setUp() {
         val application = RuntimeEnvironment.getApplication()
         activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-        val react = object : BridgeReactContext(application) {
-            override fun <T : JavaScriptModule> getJSModule(type: Class<T>): T =
-                requireNotNull(type.cast(Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, _, _ -> null }))
-        }
+        val react = NoOpJsReactContext(application)
         val themedContext = ThemedReactContext(react, activity.get(), "ComposerProof", 1)
         content = ReactViewGroup(themedContext).apply { overflow = "hidden" }
         web = ControlledWebView(themedContext)
@@ -187,14 +181,25 @@ class ComposerWebViewPrewarmTest {
         enable()
         returnToWindow()
         assertTrue(drawCanceled())
-        web.detach()
+        content.removeView(web)
+        assertFalse(web.isAttachedToWindow)
         assertEquals(View.LAYER_TYPE_NONE, web.layerType)
         assertFalse(drawCanceled())
         web.window(View.INVISIBLE)
+        content.addView(web)
+        assertTrue(web.isAttachedToWindow)
         web.window(View.VISIBLE)
-        web.complete(0)
         assertFalse(drawCanceled())
         assertEquals(1, web.warmedLayers.size)
+
+        web.window(View.GONE)
+        web.window(View.VISIBLE)
+        assertTrue(drawCanceled())
+        assertEquals(2, web.warmedLayers.size)
+        web.complete(0)
+        assertTrue(drawCanceled())
+        web.complete(1)
+        assertFalse(drawCanceled())
     }
 
     @Test

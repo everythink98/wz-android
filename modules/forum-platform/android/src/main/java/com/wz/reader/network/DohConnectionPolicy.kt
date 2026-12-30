@@ -6,8 +6,23 @@ import java.util.WeakHashMap
 import okhttp3.Connection
 import okhttp3.internal.connection.RealConnection
 
-internal class DohService(val origin: String, val owner: String, val ech: ByteArray?) {
-  fun matches(other: DohService) = origin == other.origin && owner == other.owner && ech.contentEquals(other.ech)
+internal enum class DohEchStatus { UNKNOWN, ABSENT, CONFIGURED, TIMEOUT }
+
+internal class DohService private constructor(
+  val origin: String, val owner: String, val ech: ByteArray?, val echStatus: DohEchStatus
+) {
+  constructor(origin: String, owner: String, ech: ByteArray?) : this(
+    origin, owner, ech, if (ech == null) DohEchStatus.ABSENT else DohEchStatus.CONFIGURED
+  )
+
+  companion object {
+    fun timedOut(origin: String, owner: String) = DohService(origin, owner, null, DohEchStatus.TIMEOUT)
+  }
+
+  fun matches(other: DohService) = this === other || (
+    echStatus != DohEchStatus.TIMEOUT && echStatus == other.echStatus &&
+      origin == other.origin && owner == other.owner && ech.contentEquals(other.ech)
+    )
 }
 
 // A route has one resolver but separate OkHttp pools. DNS can refresh between selection,
@@ -18,6 +33,15 @@ internal class DohConnectionPolicy {
     var newer: DohService? = null
   }
 
+  // An alias can change and then return to a previous target with the same IPs.
+  // Give every transition a distinct pool scope, including transitions after eviction.
+  // The descriptor must not keep a live selection in the weak registry.
+  private class Binding(service: DohService, val id: Long) {
+    val descriptor = DohService(service.origin, service.owner, service.ech)
+  }
+
+  private val bindings = LinkedHashMap<String, Binding>(64, 0.75f, true)
+  private var lastBinding = 0L
   private val resolving = mutableListOf<Resolution>()
   private val active = WeakHashMap<DohService, Unit>()
   private val connections = WeakHashMap<Connection, DohService>()
@@ -35,9 +59,22 @@ internal class DohConnectionPolicy {
           requireCurrent(it, service)
           return it
         }
+        // A timeout cannot replace an active ECH requirement or alias binding.
+        // Register this hop only, without publishing it to overlapping lookups.
+        if (service.echStatus == DohEchStatus.TIMEOUT) {
+          if (active.keys.any { it.origin == origin && (it.ech != null || it.owner != service.owner) }) {
+            throw ProtocolException("HTTPS 记录超时，不能忽略已有的 ECH 配置或别名")
+          }
+          active[service] = Unit
+          return service
+        }
         for (earlier in resolving) {
           if (earlier === current) break
           if (earlier.origin == origin) earlier.newer = service
+        }
+        if (bindings[origin]?.descriptor?.matches(service) != true) {
+          bindings[origin] = Binding(service, ++lastBinding)
+          if (bindings.size > 256) bindings.remove(bindings.keys.first())
         }
         active.keys.removeAll { it.origin == origin && !it.matches(service) }
         active[service] = Unit
@@ -57,6 +94,14 @@ internal class DohConnectionPolicy {
     if (service !in active || other?.matches(service) == false) {
       throw ProtocolException("本次解析要求的 ECH 配置已更新")
     }
+  }
+
+  @Synchronized
+  fun poolBinding(service: DohService): Long {
+    requireCurrent(service)
+    val binding = bindings[service.origin]
+    // Safe to use once even if a long-running lookup outlived its cache entry.
+    return if (binding?.descriptor?.matches(service) == true) binding.id else ++lastBinding
   }
 
   @Synchronized
@@ -85,7 +130,7 @@ internal class DohConnectionPolicy {
 
   // OkHttp 4.12 exposes no per-connection drain on Connection. Use its own monotonic
   // flag and monitor. Closing the socket here would abort unrelated HTTP/2 streams.
-  private fun drain(connection: Connection) {
+  fun drain(connection: Connection) {
     if (connection is RealConnection) synchronized(connection) { connection.noNewExchanges = true }
   }
 }

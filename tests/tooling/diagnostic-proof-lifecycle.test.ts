@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { expectUnsignedEnvironment, stubSigningEnvironment } from './proofEnvironment';
 import { expectProofCauses, type ProofOutcome } from './proofErrors';
 
 beforeEach(() => {
@@ -26,6 +27,7 @@ async function fixture(
     snapshotBytes?: number;
     snapshotError?: 'ENOBUFS' | 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
     incompleteSnapshotReads?: boolean;
+    pidFailure?: 'offline' | 'timeout' | 'empty' | 'exit';
   } = {}
 ) {
   const project = fileURLToPath(new URL('../../', import.meta.url));
@@ -45,6 +47,7 @@ async function fixture(
   let report: { restorePassed: boolean } | undefined;
   type ExecOptions = { maxBuffer?: number; env?: NodeJS.ProcessEnv };
   const exec = vi.fn((command: string, args: readonly string[], options: ExecOptions = {}) => {
+    if (command === process.execPath && args[0] === 'scripts/build-composer-editor.mjs') return '';
     if (command === 'git') return 'fixture-revision';
     if (args.join(' ') === 'devices') return 'emulator-7777 device\n';
     if (command.endsWith('aapt2') || command.endsWith('aapt2.exe'))
@@ -58,7 +61,15 @@ async function fixture(
         .digest('hex');
     if (operation.startsWith('pull ')) return '';
     if (operation === 'emu avd name') return 'WZ_ImageRuntime_Test_API35\nOK\n';
-    if (operation === 'shell pidof com.wz.reader') return running ? '12345' : '';
+    if (operation === 'shell pidof com.wz.reader') {
+      if (failures.pidFailure === 'empty') return '';
+      if (failures.pidFailure === 'offline')
+        throw Object.assign(new Error('offline'), { status: 1, stderr: 'device offline', stdout: '' });
+      if (failures.pidFailure === 'timeout' || (failures.pidFailure === 'exit' && launchStates.length))
+        throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+      if (running) return '12345';
+      throw Object.assign(new Error('no matching pid'), { status: 1, stdout: '', stderr: '' });
+    }
     if (operation === 'shell dumpsys package com.wz.reader')
       return `firstInstallTime=${(installs && failures.identityChangesAfterInstall) || (proofBuilt && failures.identityChangesDuringBuild) ? '2026-01-02' : '2026-01-01'} 00:00:00\nappId=10123\nUser 0: installed=true\n`;
     if (operation.startsWith('install -r ')) {
@@ -67,11 +78,13 @@ async function fixture(
       return 'Success';
     }
     if (operation.startsWith('shell am start ')) {
+      if (operation.includes('.DiagnosticsProofFaultActivity') && failures.pidFailure === 'exit') return '';
       launchStates.push(running ? 'warm' : 'cold');
       if (operation.includes('/.MainActivity') && (failures.snapshotBytes || failures.snapshotError)) {
         const url = args[args.indexOf('-d') + 1];
         snapshot = JSON.stringify({
           proofToken: url.slice(url.lastIndexOf('/') + 1),
+          mode: new URL(url).hostname,
           checkpoint: 'ready',
           nativeLines: 'x'.repeat(failures.snapshotBytes ?? 0)
         });
@@ -132,12 +145,14 @@ async function fixture(
     findApkSignerJar: () => 'fixture-signer',
     deviceApkSignerSha256: () => 'a'.repeat(64)
   }));
-  vi.doMock('../../scripts/android-artifact.mjs', () => ({
+  vi.doMock('../../scripts/android-artifact.mjs', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../scripts/android-artifact.mjs')>()),
     androidInputs: vi.fn(),
     checkoutIdentity: vi.fn(),
     finishAndroidBuild: vi.fn()
   }));
-  vi.doMock('../../scripts/device-proof-build.mjs', () => ({
+  vi.doMock('../../scripts/device-proof-build.mjs', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../scripts/device-proof-build.mjs')>()),
     deviceProofFixture: () => {
       if (failures.prepare) throw failures.prepare.error;
       return { java: 'fixture', manifest: 'fixture', init: 'fixture', buildId: 'a'.repeat(32) };
@@ -173,21 +188,12 @@ async function fixture(
 }
 
 it('keeps signing inputs out of diagnostic proof commands including aapt2, adb and git (RELEASE-01)', async () => {
-  vi.stubEnv('WZ_ANDROID_KEY_PASSWORD', 'fixture');
-  vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH', 'fixture');
-  vi.stubEnv('JAVA_TOOL_OPTIONS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
-  vi.stubEnv('JAVA_OPTS', '-Xmx1g');
+  stubSigningEnvironment();
   const { exec } = await fixture();
   expect(exec.mock.calls.map(([command]) => command)).toEqual(
-    expect.arrayContaining(['adb', 'git', expect.stringMatching(/aapt2(?:\.exe)?$/)])
+    expect.arrayContaining(['adb', 'git', process.execPath, expect.stringMatching(/aapt2(?:\.exe)?$/)])
   );
-  for (const [, , options] of exec.mock.calls) {
-    const env = options?.env ?? process.env;
-    expect(env.WZ_ANDROID_KEY_PASSWORD).toBeUndefined();
-    expect(env.ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH).toBeUndefined();
-    expect(env.JAVA_TOOL_OPTIONS).toBeUndefined();
-    expect(env.JAVA_OPTS).toBe('-Xmx1g');
-  }
+  for (const [, , options] of exec.mock.calls) expectUnsignedEnvironment(options?.env);
 });
 
 it('leaves the ordinary Android output intact after an isolated diagnostic build fails (RELEASE-01)', async () => {
@@ -228,6 +234,23 @@ it.each(['prepare', 'proofBuild'] as const)(
     expect(result.outcome.error).toBe(failure);
   }
 );
+
+it.each(['offline', 'timeout', 'empty'] as const)(
+  'does not start a diagnostic build when pidof is inconclusive (%s)',
+  async (pidFailure) => {
+    const result = await fixture({ pidFailure });
+    expect(result.outcome).toMatchObject({ kind: 'failed', error: expect.any(Error) });
+    expect(result.installs).toBe(0);
+    expect(result.spawn).not.toHaveBeenCalled();
+  }
+);
+
+it('does not relaunch the exporter after an interrupted process-exit check', async () => {
+  const result = await fixture({ snapshotBytes: 100, pidFailure: 'exit' });
+  expect(result.outcome).toMatchObject({ kind: 'failed', error: expect.objectContaining({ message: 'timeout' }) });
+  expect(result.launchStates).toEqual(['cold']);
+  expect(result.report?.restorePassed).toBe(true);
+});
 
 it('starts the first proof from a cold process even when installation restarted the app', async () => {
   const result = await fixture({ startsAfterInstall: true });
@@ -298,7 +321,7 @@ it('retains the original failure when the ordinary entry cannot be rebuilt', asy
 it('removes only its owned temporary directory when report persistence fails', async () => {
   const report = new Error('Report write failed');
   const result = await fixture({ report: { error: report } });
-  expect(result.remove).toHaveBeenCalledWith(result.temporary, { recursive: true, force: true });
+  expect(result.remove).toHaveBeenCalledExactlyOnceWith(result.temporary, { recursive: true, force: true });
   expect(result.outputLines.some((line) => line.includes('"status":"FAILED"'))).toBe(true);
   expectProofCauses(result.outcome, false, report);
 });

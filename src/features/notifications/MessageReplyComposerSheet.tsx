@@ -14,8 +14,7 @@ import { StructuredReplyComposer, type StructuredReplyComposerHandle } from '@/u
 import type {
   ComposerPresentation,
   ComposerSnapshot,
-  ComposerSubmissionSettlement,
-  PendingNodeSeekPoll
+  ComposerSubmissionSettlement
 } from '@/domain/forum/structuredComposer';
 import type { LinuxDoComposerServices } from '@/ui/composer/useComposerHostActionBridge';
 import type { UploadProgressEvent } from '@/platform/network/request';
@@ -101,7 +100,6 @@ export type MessageReplyProps = LinuxDoComposerServices & {
   replyCloseRequestRef?: Ref<ComposerCloseRequest>;
   replySessionEpoch?: number;
   replyContent?: string;
-  replyPendingNodeSeekPolls?: PendingNodeSeekPoll[];
   replyError?: string;
   replyStatus?: string;
   pendingReplyImageMarkup?: string | null;
@@ -109,7 +107,6 @@ export type MessageReplyProps = LinuxDoComposerServices & {
   onBackAfterReplyClose?: () => void;
   onReplyClose?: () => void;
   onReplyContentChange?: (content: string) => void;
-  onReplySnapshot?: (snapshot: ComposerSnapshot) => void;
   onSubmitReply?: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
   onReplyImageInserted?: () => void;
   onUploadReplyImage?: (selection?: { start: number; end: number }) => unknown;
@@ -127,7 +124,6 @@ export function MessageReplyComposerSheet({
   replyContent: content = '',
   replySessionEpoch: editorEpoch,
   replyError: error,
-  replyPendingNodeSeekPolls: pendingNodeSeekPolls = [],
   pendingReplyImageMarkup: pendingImageMarkup,
   replyStatus: status,
   replyUploadProgress: uploadProgress,
@@ -138,7 +134,6 @@ export function MessageReplyComposerSheet({
   onReplyClose: onClose = () => undefined,
   onDismissPendingReplyImage: onDismissPendingImage,
   onInsertPendingReplyImage: onInsertPendingImage,
-  onReplySnapshot: onSnapshot,
   onSubmitReply: onSubmit = () => undefined,
   onReplyImageInserted,
   onUploadReplyImage: onUploadImage,
@@ -174,9 +169,7 @@ export function MessageReplyComposerSheet({
   useEffect(() => {
     if (!routeActive && visible) close();
   }, [close, openingKey, routeActive, visible]);
-  const handleOpenChange = (open: boolean) => {
-    if (!open) close();
-  };
+  const handleClose = () => close();
   return (
     <ComposerBottomSheet
       active={routeActive}
@@ -189,7 +182,7 @@ export function MessageReplyComposerSheet({
       presentation={presentation}
       visible={visible}
       onBackDuringClose={onBackAfterClose ? backDuringClose : undefined}
-      onOpenChange={handleOpenChange}
+      onOpenChange={handleClose}
       onPresentationChange={setPresentation}
     >
       {(focusSignal, awaitKeyboardSettled) =>
@@ -206,7 +199,7 @@ export function MessageReplyComposerSheet({
             error={closeError ?? error}
             focusSignal={focusSignal}
             intent={{ kind: 'private-message', site: source, conversationId }}
-            pendingNodeSeekPolls={pendingNodeSeekPolls}
+            pendingNodeSeekPolls={[]}
             presentation={presentation}
             status={status}
             uploadProgress={uploadProgress}
@@ -214,14 +207,11 @@ export function MessageReplyComposerSheet({
             submitLabel="发送回复"
             title="回复私信"
             visible={visible && routeActive && !closing}
-            onOpenChange={handleOpenChange}
+            onOpenChange={handleClose}
             onCloseWithConfirmedDraft={closeWithConfirmedDraft}
             onPendingBodyChange={onPendingBodyChange}
             onPresentationChange={setPresentation}
-            onSnapshot={(snapshot) => {
-              onChangeContent(snapshot.markdown);
-              onSnapshot?.(snapshot);
-            }}
+            onSnapshot={(snapshot) => onChangeContent(snapshot.markdown)}
             onSubmit={onSubmit}
             onMediaInserted={onReplyImageInserted}
             onUploadImage={onUploadImage ? () => onUploadImage() : undefined}
@@ -237,7 +227,7 @@ export function MessageReplyComposerSheet({
             focusSignal={focusSignal}
             status={status}
             onChangeContent={onChangeContent}
-            onClose={() => close()}
+            onClose={handleClose}
             onSubmit={() => onSubmit()}
           />
         ) : source === 'yaohuo' && format === 'plain-text' ? (
@@ -257,7 +247,7 @@ export function MessageReplyComposerSheet({
             onContentChange={onChangeContent}
             onDismissPendingImage={onDismissPendingImage}
             onInsertPendingImage={onInsertPendingImage}
-            onClose={() => close()}
+            onClose={handleClose}
             onSubmit={() => onSubmit()}
             onUploadImage={onUploadImage}
             awaitKeyboardSettled={awaitKeyboardSettled}

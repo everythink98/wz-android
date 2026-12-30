@@ -32,8 +32,15 @@ function LayoutCase({ name, prefix, width, wraps, lineHeight, suffix = '' }: Cas
           const density = PixelRatio.get();
           const offset = (childX - x) * density;
           const overflow = (childX + childWidth - x - parentWidth) * density;
-          const pass = overflow <= 1 && (wraps ? Math.abs(offset) <= 1 : offset > 1);
-          setResult(`${pass ? 'PASS' : 'FAIL'} dx=${offset.toFixed(2)}px overflow=${overflow.toFixed(2)}px`);
+          const widthError = (childWidth - width) * density;
+          const pass =
+            childWidth > 0 &&
+            Math.abs(widthError) <= 1 &&
+            overflow <= 1 &&
+            (wraps ? Math.abs(offset) <= 1 : offset > 1);
+          setResult(
+            `${pass ? 'PASS' : 'FAIL'} dx=${offset.toFixed(2)}px overflow=${overflow.toFixed(2)}px widthError=${widthError.toFixed(2)}px`
+          );
         });
       });
     });

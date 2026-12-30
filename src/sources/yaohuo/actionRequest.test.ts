@@ -1,10 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { ownReplyDeletion } from '../../../tests/helpers/yaohuoReplyDelete';
 import {
   buildYaohuoDeleteFavoriteRequest,
   buildYaohuoDeleteReplyRequest,
   buildYaohuoFavoriteRequest,
-  buildYaohuoMessageReplyRequest,
   buildYaohuoReplyRequest,
   buildYaohuoVoteRequest,
   extractYaohuoSid
@@ -21,26 +20,6 @@ function deleteRequest(expectedTopicId: string, deletePath: string) {
 }
 
 describe('yaohuo action request builders', () => {
-  it('requests the original AJAX private-message acknowledgment and preserves the reply form fields', () => {
-    const request = buildYaohuoMessageReplyRequest({
-      content: '  收到\n谢谢  ',
-      fields: { action: 'add', toid: '9', title: '回复内容', ajax: '0' }
-    });
-
-    expect(request).toMatchObject({
-      path: '/bbs/messagelist_add.aspx',
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' }
-    });
-    expect(Object.fromEntries(bodyParams(request.body))).toEqual({
-      action: 'add',
-      toid: '9',
-      title: '回复内容',
-      ajax: '1',
-      content: '收到\r\n谢谢'
-    });
-  });
-
   it('extracts exactly one active sidyaohuo from duplicate Cookie scopes', () => {
     expect(extractYaohuoSid('ASP.NET_SessionId=session; sidyaohuo=abc123; GUID=guid')).toBe('abc123');
     expect(extractYaohuoSid('sidyaohuo=-2; SIDYAOHUO=abc123; sidyaohuo=abc123')).toBe('abc123');
@@ -51,115 +30,8 @@ describe('yaohuo action request builders', () => {
     expect(() => extractYaohuoSid('sidyaohuo=first-session; SIDYAOHUO=second-session')).toThrow('妖火登录状态存在冲突');
   });
 
-  it('does not leak sidyaohuo into reply bodies or reply-delete query strings', () => {
-    const reply = buildYaohuoReplyRequest({ ...topic, content: '正文' });
-    const deletion = deleteRequest(
-      '798458',
-      '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458&sid=old'
-    );
-
-    expect(bodyParams(reply.body).has('sid')).toBe(false);
-    expect(new URLSearchParams(deletion.path.split('?')[1] || '').has('sid')).toBe(false);
-  });
-
-  it('builds a topic reply request using yaohuo form fields', () => {
-    const request = buildYaohuoReplyRequest({ ...topic, content: '  第一行\n$(第二行)  ' });
-    const params = bodyParams(request.body);
-
-    expect(request).toMatchObject({
-      path: '/bbs/book_re.aspx',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded;charset=utf-8;'
-      }
-    });
-    expect(params.get('content')).toBe('第一行[br]$ (第二行)');
-    expect(params.has('face')).toBe(false);
-    expect(params.has('sendmsg')).toBe(false);
-    expect(params.get('action')).toBe('add');
-    expect(params.get('id')).toBe('123');
-    expect(params.get('classid')).toBe('177');
-    expect(params.get('siteid')).toBe('1000');
-    expect(params.get('lpage')).toBe('1');
-    expect(params.has('sid')).toBe(false);
-    expect(params.get('g')).toBe('快速回复');
-  });
-
-  it('builds a floor reply request with reply floor and target user id', () => {
-    const params = bodyParams(
-      buildYaohuoReplyRequest({ ...topic, content: '回复楼层', replyFloor: 4, toUserId: '789' }).body
-    );
-
-    expect(params.get('reply')).toBe('4');
-    expect(params.get('touserid')).toBe('789');
-    expect(params.get('g')).toBe('快速回复');
-  });
-
-  it('keeps yaohuo face as a separate reply field', () => {
-    const params = bodyParams(buildYaohuoReplyRequest({ ...topic, content: '正文', face: '淡定.gif' }).body);
-
-    expect(params.get('content')).toBe('正文');
-    expect(params.get('face')).toBe('淡定.gif');
-  });
-
-  it('builds original favorite and vote requests', () => {
-    expect(buildYaohuoFavoriteRequest({ ...topic })).toMatchObject({
-      path: '/bbs/Share.aspx?format=json',
-      method: 'POST',
-      headers: {
-        accept: 'application/json',
-        'content-type': 'application/x-www-form-urlencoded; charset=UTF-8'
-      },
-      body: 'action=fav&siteid=1000&classid=177&id=123'
-    });
-
-    expect(buildYaohuoVoteRequest({ ...topic, voteId: '55' })).toMatchObject({
-      path: '/bbs/book_view_toVote.aspx',
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-      body: 'siteid=1000&classid=177&vid=55&vpage=1&lpage=2&id=123'
-    });
-  });
-
-  it('posts favorite cancellation fields as the original AJAX form body', () => {
-    expect(buildYaohuoDeleteFavoriteRequest({ favoriteId: '987' })).toEqual({
-      path: '/bbs/favlist.aspx',
-      method: 'POST',
-      headers: { accept: '*/*', 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-      body: 'action=delete&siteid=1000&favtypeid=0&id=987&ajax=1'
-    });
-  });
-
-  it('builds yaohuo multi-choice vote requests with every selected option id', () => {
-    expect(buildYaohuoVoteRequest({ ...topic, voteIds: ['55', '56'] })).toMatchObject({
-      path: '/bbs/book_view_toVote.aspx',
-      method: 'POST',
-      body: 'siteid=1000&classid=177&vid=55&vid=56&vpage=1&lpage=2&id=123'
-    });
-  });
-
-  it('builds a yaohuo own-reply delete request from the original delete link', () => {
-    const request = deleteRequest(
-      '798458',
-      '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458'
-    );
-
-    expect(request.method).toBe('POST');
-    expect(request.path).toBe('/bbs/book_re_del.aspx?format=json');
-    expect(request.replyDeletion).toEqual({
-      ...ownReplyDeletion,
-      classId: '177',
-      topicId: '798458',
-      replyId: '17080475'
-    });
-  });
-
-  it('blocks a cached control for a different topic before calling the isolated transport', () => {
-    const transport = vi.fn();
-    expect(() => transport(deleteRequest('456', '/bbs/book_re_del.aspx?action=go&classid=177&reid=9&id=123'))).toThrow(
-      '目标'
-    );
-    expect(transport).not.toHaveBeenCalled();
+  it('rejects a cached control for a different topic', () => {
+    expect(() => deleteRequest('456', '/bbs/book_re_del.aspx?action=go&classid=177&reid=9&id=123')).toThrow('目标');
   });
 
   it('rejects yaohuo reply delete links outside yaohuo or without required ids', () => {
@@ -185,6 +57,25 @@ describe('yaohuo action request builders', () => {
     expect(() => deleteRequest('123', `/bbs/book_re_del.aspx?${action}classid=177&reid=9&id=123`)).toThrow(
       '妖火删除链接不正确'
     );
+  });
+
+  it('preserves exact decimal IDs across write requests and rejects unsafe numeric IDs', () => {
+    const id = '9007199254740993';
+    const reply = buildYaohuoReplyRequest({
+      topicId: id,
+      classId: '177',
+      content: '回复',
+      replyFloor: 2,
+      toUserId: id
+    });
+    expect(bodyParams(reply.body).get('id')).toBe(id);
+    expect(bodyParams(reply.body).get('touserid')).toBe(id);
+    expect(bodyParams(buildYaohuoFavoriteRequest({ topicId: id, classId: '177' }).body).get('id')).toBe(id);
+    expect(bodyParams(buildYaohuoDeleteFavoriteRequest({ favoriteId: id }).body).get('id')).toBe(id);
+    const vote = bodyParams(buildYaohuoVoteRequest({ topicId: id, voteId: id }).body);
+    expect(vote.get('id')).toBe(id);
+    expect(vote.get('vid')).toBe(id);
+    expect(() => buildYaohuoVoteRequest({ ...topic, voteId: Number(id) })).toThrow('投票 id 不正确');
   });
 
   it('rejects empty reply content and invalid ids', () => {

@@ -1,6 +1,6 @@
 import 'expo-dev-client';
 import { registerRootComponent } from 'expo';
-import { Directory, DownloadTask, File, Paths } from 'expo-file-system';
+import { Directory, type DownloadTask, File, Paths } from 'expo-file-system';
 import { useEffect, useRef, useState } from 'react';
 import { Button, NativeModules, ScrollView, Text, View } from 'react-native';
 import { applyNetworkProxy } from '@/platform/network/networkProxy';
@@ -10,37 +10,52 @@ import {
   openApkInstaller,
   verifyDownloadedApk
 } from '@/platform/update/appUpdate';
+import {
+  type AppUpdateArtifact,
+  appUpdateFiles,
+  createAppUpdateDownload,
+  finishAppUpdateDownload,
+  inspectAppUpdateArtifact
+} from '@/platform/update/appUpdateDownload';
 
 // Separate Metro entry. No production imports this file, and no production URL/signer policy is changed.
 // Only this fixture directory is written; proxy changes are in-memory and normal bootstrap restores the saved profile.
 const folder = new Directory(Paths.document, 'wz-update-proof');
-const partial = new File(folder, 'fixture.part');
-const complete = new File(folder, 'fixture.apk');
+const files = appUpdateFiles(new File(folder, 'fixture.part'), new File(folder, 'fixture.apk'));
+const { partial, complete, replacement } = files;
 const metadata = new File(folder, 'fixture.json');
 const installer = NativeModules.ApkInstallerModule as ApkInstaller | undefined;
 type Fixture = AppUpdateInfo & { size: number };
+
+function proofArtifact(update: Fixture): AppUpdateArtifact {
+  return { kind: 'partial', update, totalBytes: update.size, downloadedBytes: partial.exists ? partial.size : 0 };
+}
 
 function UpdateDownloadProof() {
   const [fixture, setFixture] = useState<Fixture | null>(null);
   const [message, setMessage] = useState('恢复测试文件');
   const [bytes, setBytes] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<'idle' | 'busy' | 'transferring' | 'pausing'>('idle');
+  const busy = phase !== 'idle';
   const task = useRef<DownloadTask | null>(null);
   const running = useRef(false);
 
   useEffect(() => {
-    folder.create({ intermediates: true, idempotent: true });
-    if (metadata.exists) {
-      setFixture(JSON.parse(metadata.textSync()));
-      setBytes(complete.exists ? complete.size : partial.exists ? partial.size : 0);
-    }
-    setMessage('测试文件已恢复；先启用测试代理再传输，已有完整包可离线安装');
+    void run(async () => {
+      folder.create({ intermediates: true, idempotent: true });
+      if (metadata.exists) {
+        const saved: Fixture = JSON.parse(metadata.textSync());
+        await inspectAppUpdateArtifact(proofArtifact(saved), undefined, files);
+        setFixture(saved);
+      } else if (replacement.exists) replacement.delete();
+      setMessage('测试文件已恢复；先启用测试代理再传输，已有完整包可离线安装');
+    });
   }, []);
 
   async function run(action: () => Promise<void>) {
     if (running.current) return;
     running.current = true;
-    setBusy(true);
+    setPhase('busy');
     const failures: unknown[] = [];
     try {
       try {
@@ -55,7 +70,7 @@ function UpdateDownloadProof() {
       }
     } finally {
       running.current = false;
-      setBusy(false);
+      setPhase('idle');
     }
     if (failures.length)
       setMessage(
@@ -81,33 +96,42 @@ function UpdateDownloadProof() {
 
   async function transfer(route: string) {
     if (!fixture || complete.exists) return;
-    const offset = partial.exists ? partial.size : 0;
     const url = `http://update-proof.invalid/${route}`;
-    const options = {
-      headers: { 'Accept-Encoding': 'identity' },
-      onProgress: (progress: { bytesWritten: number }) => setBytes(progress.bytesWritten)
-    };
-    const active =
-      offset > 0
-        ? DownloadTask.fromSavable(
-            { url, fileUri: partial.uri, isDirectory: false, resumeData: String(offset) },
-            options
-          )
-        : File.createDownloadTask(url, partial, options);
+    const artifact = proofArtifact({ ...fixture, apkUrl: url });
+    const { task: active, offset } = createAppUpdateDownload(
+      artifact,
+      (progress) => setBytes(progress.bytesWritten),
+      partial
+    );
     task.current = active;
+    setPhase('transferring');
     setMessage(`请求偏移 ${offset}`);
+    let result;
     try {
-      const result = await (offset > 0 ? active.resumeAsync() : active.downloadAsync());
-      if (!result) {
-        setMessage(`已暂停，磁盘偏移 ${partial.size}`);
-        return;
-      }
-      await verifyDownloadedApk(installer, partial.uri, fixture);
-      await new File(partial.uri).move(complete);
-      setMessage(`SHA-256 校验通过 ${fixture.sha256}`);
+      result = await (offset > 0 ? active.resumeAsync() : active.downloadAsync());
     } finally {
-      active.release();
       task.current = null;
+      setPhase('busy');
+      active.release();
+    }
+    if (!result) {
+      setMessage(`已暂停，磁盘偏移 ${partial.size}`);
+      return;
+    }
+    await finishAppUpdateDownload(artifact, result, undefined, files);
+    setMessage(`SHA-256 校验通过 ${fixture.sha256}`);
+  }
+
+  async function pause() {
+    const active = task.current;
+    if (!active || phase !== 'transferring') return;
+    setPhase('pausing');
+    try {
+      await active.pauseAsync();
+    } catch (error) {
+      if (task.current !== active) return;
+      setMessage(`暂停失败：${error instanceof Error ? error.message : String(error)}`);
+      setPhase('transferring');
     }
   }
 
@@ -158,13 +182,7 @@ function UpdateDownloadProof() {
           />
         </View>
       ))}
-      <Button
-        title="暂停"
-        disabled={!busy}
-        onPress={() => {
-          void task.current?.pauseAsync().catch(() => undefined);
-        }}
-      />
+      <Button title="暂停" disabled={phase !== 'transferring'} onPress={() => void pause()} />
       <Button
         title="校验并打开安装确认"
         disabled={busy || !fixture || !complete.exists}
@@ -181,7 +199,7 @@ function UpdateDownloadProof() {
         disabled={busy}
         onPress={() =>
           void run(async () => {
-            for (const file of [partial, complete, metadata]) if (file.exists) file.delete();
+            for (const file of [partial, replacement, complete, metadata]) if (file.exists) file.delete();
             setFixture(null);
             setMessage('仅清理 wz-update-proof 测试文件');
           })

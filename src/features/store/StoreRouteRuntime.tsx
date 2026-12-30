@@ -11,13 +11,17 @@ export interface StoreRouteRuntimeValue {
   session: SiteSessionViewModel;
   sessionEpoch: number;
   access: StoreAccess;
+  readSignal: AbortSignal | undefined;
   fetcher: Fetcher;
   notify: (message: string) => void;
-  accountCommand: (command: NonNullable<ReturnType<typeof storeAccountAction>['command']>) => void;
+  accountCommand: (command: NonNullable<ReturnType<typeof storeAccountAction>['command']>) => Promise<void>;
 }
+
+export type StorePaymentChecks = Map<string, { phase: 'checking' | 'cashier' | 'lost-receipt' }>;
 
 type StoreRuntime = StoreRouteRuntimeValue & {
   accountAction: ReturnType<typeof storeAccountAction>;
+  paymentChecks: StorePaymentChecks;
   identity: string;
   confirmed: boolean;
   guestFor?: string;
@@ -39,13 +43,24 @@ function storeAccountAction(session: SiteSessionViewModel) {
 // The guest choice lasts for this forum session across both account and post entries.
 export function StoreRouteRuntimeProvider({ value, children }: { value: StoreRouteRuntimeValue; children: ReactNode }) {
   const [guestFor, setGuestFor] = useState<string>();
+  // 账号核对和导航都会卸载订单页。跨页面只保留买家、单号和待核对原因。
+  const [paymentChecks] = useState<StorePaymentChecks>(() => new Map());
   const identity = JSON.stringify([value.sessionEpoch, value.session.currentUser?.id]);
   // A manual disconnect can outlive the route, but never the forum session that requested it.
   const session = useScopedVisit(value.enabled ? identity : null);
   const notify = useVisitCallback(session, value.notify);
   const runtime = useMemo(() => {
     const accountAction = storeAccountAction(value.session);
-    return { ...value, identity, accountAction, confirmed: !accountAction.command, notify, guestFor, setGuestFor };
-  }, [value, identity, notify, guestFor]);
+    return {
+      ...value,
+      identity,
+      accountAction,
+      confirmed: !accountAction.command,
+      notify,
+      guestFor,
+      setGuestFor,
+      paymentChecks
+    };
+  }, [value, identity, notify, guestFor, paymentChecks]);
   return <Provider value={runtime}>{children}</Provider>;
 }

@@ -48,23 +48,14 @@ class ReactOkHttpNetworkFetcherTest {
   }
 
   @Test
-  fun retainedFetcherUsesInjectedFactoryAndIndependentCancellationExecutor() {
+  fun fetcherUsesTheSuppliedClientUntilAnIndependentFactoryIsInjected() {
     val observed = AtomicReference<Request>()
     fun client() = OkHttpClient.Builder().addInterceptor { chain ->
       observed.set(chain.request())
       Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
           .code(200).message("OK").body("image".toResponseBody()).build()
     }.build()
-    val old = client()
-    val current = AtomicReference(old)
-    val cancellations = AtomicInteger()
-    FrescoModule.setNetworkFetcherFactory(
-        Call.Factory { current.get().newCall(it) },
-        Executor { cancellations.incrementAndGet(); it.run() })
-    val fetcher = FrescoModule.createNetworkFetcher(old)
-    current.set(client())
-    old.dispatcher.executorService.shutdown()
-    try {
+    fun fetchImage(fetcher: ReactOkHttpNetworkFetcher): ProducerContextCallbacks {
       val context = mock<ProducerContext>()
       val cancellation = AtomicReference<ProducerContextCallbacks>()
       whenever(context.imageRequest).thenReturn(ReactNetworkImageRequest.fromBuilderWithHeaders(
@@ -82,22 +73,25 @@ class ReactOkHttpNetworkFetcherTest {
       })
       assertTrue(completed.await(5, TimeUnit.SECONDS))
       assertEquals("image", result.get())
-      assertEquals("retained", observed.get().header("X-Test"))
-      assertTrue(observed.get().cacheControl.noCache)
-      cancellation.get().onCancellationRequested()
+      val request = observed.getAndSet(null)
+      assertEquals("retained", request.header("X-Test"))
+      assertTrue(request.cacheControl.noCache)
+      return cancellation.get()
+    }
+
+    val old = client()
+    val current = AtomicReference(old)
+    try {
+      fetchImage(FrescoModule.createNetworkFetcher(old))
+      val cancellations = AtomicInteger()
+      FrescoModule.setNetworkFetcherFactory(
+          Call.Factory { current.get().newCall(it) },
+          Executor { cancellations.incrementAndGet(); it.run() })
+      val retained = FrescoModule.createNetworkFetcher(old)
+      current.set(client())
+      old.dispatcher.executorService.shutdown()
+      fetchImage(retained).onCancellationRequested()
       assertEquals(1, cancellations.get())
     } finally { current.get().dispatcher.executorService.shutdown(); current.get().connectionPool.evictAll() }
-  }
-
-  @Test
-  fun defaultFetcherStillUsesTheSuppliedClient() {
-    val calls = AtomicInteger()
-    val client = OkHttpClient.Builder().eventListenerFactory { calls.incrementAndGet(); okhttp3.EventListener.NONE }.build()
-    val fetcher = FrescoModule.createNetworkFetcher(client)
-    val factory = com.facebook.imagepipeline.backends.okhttp3.OkHttpNetworkFetcher::class.java
-        .getDeclaredField("callFactory").apply { isAccessible = true }.get(fetcher) as Call.Factory
-    factory.newCall(Request.Builder().url("https://example.test/image").build())
-    assertEquals(1, calls.get())
-    assertSame(client, factory)
   }
 }

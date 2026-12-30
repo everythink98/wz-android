@@ -5,24 +5,25 @@ import { AppState, type AppStateStatus, type NativeEventSubscription } from 'rea
 import { useLayoutEffect } from 'react';
 import { useAppLifecycleRuntime } from '@/app/useAppLifecycleRuntime';
 import { fetchWithTimeout, RequestTimeoutError } from '@/platform/network/request';
-import { userPresent } from '@/platform/network/userPresence';
+import { userPresent } from '@/platform/activity/userPresence';
 
 jest.mock('@/app/useAppDeepLinkNavigation', () => ({
   useAppDeepLinkNavigation: () => jest.fn()
 }));
 
-jest.mock('@/app/useInitialForegroundRuntime', () => ({
-  useInitialForegroundRuntime: () => ({
-    initialForegroundReady: true,
-    onCatalogSettled: jest.fn(),
-    onFeedInitialContentReady: jest.fn()
-  })
-}));
-
 describe('App lifecycle request timeout', () => {
   let onAppStateChange: ((state: AppStateStatus) => void) | undefined;
+  let originalState: typeof AppState.currentState;
+
+  async function transitionTo(state: AppStateStatus) {
+    AppState.currentState = state;
+    await act(async () => onAppStateChange?.(state));
+  }
 
   beforeEach(() => {
+    originalState = AppState.currentState;
+    AppState.currentState = 'active';
+    onAppStateChange = undefined;
     jest.useFakeTimers();
     jest.spyOn(AppState, 'addEventListener').mockImplementation((_type, listener) => {
       onAppStateChange = listener;
@@ -31,12 +32,12 @@ describe('App lifecycle request timeout', () => {
   });
 
   afterEach(() => {
+    AppState.currentState = originalState;
     jest.useRealTimers();
     jest.restoreAllMocks();
   });
 
   it('adopts a foreground transition that happens before the lifecycle listener mounts', async () => {
-    const originalState = AppState.currentState;
     AppState.currentState = 'background';
     const runtime = await renderHook(() => {
       const lifecycle = useAppLifecycleRuntime();
@@ -49,13 +50,10 @@ describe('App lifecycle request timeout', () => {
       expect(runtime.result.current.appActive).toBe(true);
     } finally {
       await runtime.unmount();
-      AppState.currentState = originalState;
     }
   });
 
   it('renews presence on foreground startup and resume without letting rerenders renew it', async () => {
-    const originalState = AppState.currentState;
-    AppState.currentState = 'active';
     const runtime = await renderHook(useAppLifecycleRuntime);
     try {
       expect(userPresent()).toBe(true);
@@ -63,13 +61,11 @@ describe('App lifecycle request timeout', () => {
       await runtime.rerender({});
       expect(userPresent()).toBe(false);
       for (const state of ['background', 'unknown', 'active'] as const) {
-        AppState.currentState = state;
-        await act(async () => onAppStateChange?.(state));
+        await transitionTo(state);
         expect(userPresent()).toBe(state === 'active');
       }
     } finally {
       await runtime.unmount();
-      AppState.currentState = originalState;
     }
   });
 
@@ -108,14 +104,16 @@ describe('App lifecycle request timeout', () => {
       await actAndWait(() => Promise.resolve());
       expect(requestSignal?.aborted).toBe(false);
 
-      await act(async () => onAppStateChange?.('background'));
+      await transitionTo('background');
+      expect(runtime.result.current.appActive).toBe(false);
       expect(requestSignal?.aborted).toBe(false);
 
       await act(async () => {
         jest.advanceTimersByTime(1_000);
         await Promise.resolve();
       });
-      await act(async () => onAppStateChange?.('active'));
+      await transitionTo('active');
+      expect(runtime.result.current.appActive).toBe(true);
 
       expect(outcome).toBe('timeout');
       expect(requestSignal?.aborted).toBe(true);
@@ -141,7 +139,8 @@ describe('App lifecycle request timeout', () => {
 
     try {
       await actAndWait(() => Promise.resolve());
-      await act(async () => onAppStateChange?.('background'));
+      await transitionTo('background');
+      expect(runtime.result.current.appActive).toBe(false);
       await act(async () => {
         jest.advanceTimersByTime(500);
         await Promise.resolve();
@@ -150,7 +149,8 @@ describe('App lifecycle request timeout', () => {
       expect(requestSignal?.aborted).toBe(false);
       await act(async () => resolveRequest?.(new Response('ok')));
       await expect(request).resolves.toMatchObject({ ok: true });
-      await act(async () => onAppStateChange?.('active'));
+      await transitionTo('active');
+      expect(runtime.result.current.appActive).toBe(true);
       await act(async () => {
         jest.advanceTimersByTime(1_000);
         await Promise.resolve();

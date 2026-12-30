@@ -9,7 +9,8 @@ import {
   type Ref
 } from 'react';
 import { Text, View, type ViewStyle } from 'react-native';
-import { WebView } from 'react-native-webview';
+import type { WebView } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import {
   MAX_PACKET_PNG_CHARACTERS,
   packetCoverDocument,
@@ -66,12 +67,7 @@ export function LinuxDoPacketCover({
             pending.current = null;
             clearTimeout(timeout);
             signal.removeEventListener('abort', cancel);
-            if (
-              data &&
-              data.length <= MAX_PACKET_PNG_CHARACTERS &&
-              data.startsWith('data:image/png;base64,iVBORw0KGgo')
-            )
-              resolve(data);
+            if (data?.startsWith('data:image/png;base64,iVBORw0KGgo')) resolve(data);
             else reject(failed());
           };
           const cancel = () => finish();
@@ -98,7 +94,7 @@ export function LinuxDoPacketCover({
   return (
     <View testID="topic-image-frame" pointerEvents="none" style={dimensions}>
       {viewer.active ? (
-        <WebView
+        <AppWebView
           ref={webview}
           key={JSON.stringify([cover, viewer.username, viewer.scope])}
           testID="linuxdo-packet-cover"

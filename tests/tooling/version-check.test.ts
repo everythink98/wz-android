@@ -67,16 +67,15 @@ async function commitVersions(repository: string, version: string, versionCode: 
 
 async function runVersionCheck(repository: string, ...args: string[]) {
   try {
-    const { stdout, stderr } = await execFileAsync(process.execPath, ['scripts/check-version.mjs', ...args], {
+    const { stderr } = await execFileAsync(process.execPath, ['scripts/check-version.mjs', ...args], {
       cwd: repository,
       encoding: 'utf8'
     });
-    return { status: 0, stdout, stderr };
+    return { status: 0, stderr };
   } catch (error) {
-    const failure = error as { code?: unknown; stdout?: string; stderr?: string };
+    const failure = error as { code?: unknown; stderr?: string };
     return {
       status: typeof failure.code === 'number' ? failure.code : 1,
-      stdout: failure.stdout ?? '',
       stderr: failure.stderr ?? ''
     };
   }

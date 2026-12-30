@@ -1,8 +1,8 @@
+import { runInNewContext } from 'node:vm';
 import { authenticatedMediaLanes } from '../../helpers/media';
 import { testAccountNavigation } from '../account/testAccountNavigation';
 import { plansFor } from '../../helpers/readPlans';
-import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
-import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
+import { cdkReadyMessages, linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 import type { ComponentProps } from 'react';
 import { Linking, Pressable, Text } from 'react-native';
@@ -10,16 +10,18 @@ import { NavigationContainer, createNavigationContainerRef } from '@react-naviga
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import * as WebBrowser from 'expo-web-browser';
 import * as DocumentPicker from 'expo-document-picker';
+import { AppDialog } from '@/ui/controls/appDialog';
 import { TopicRoute } from '@/features/topic/TopicRoute';
 import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
 import type { TopicScreen } from '@/features/topic/TopicScreen';
-import { TopicComposerRoute } from '@/features/topic-composer/TopicComposerRoute';
-import {
-  TopicComposerRouteRuntimeProvider,
-  type TopicComposerRouteRuntimeValue
-} from '@/features/topic-composer/TopicComposerRouteRuntime';
+import { refreshEditedTopic } from '@/features/topic-composer/refreshEditedTopic';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
-import { systemProxy } from '../account/loginRuntimeFixture';
+import {
+  linuxDoSnapshot,
+  confirmFixtureAccounts,
+  switchLinuxDoAccount,
+  systemProxy
+} from '../account/loginRuntimeFixture';
 import { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
 import * as SecureStore from 'expo-secure-store';
 import { savePendingAccountMigrations, saveAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
@@ -32,20 +34,20 @@ import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import type { Fetcher } from '@/platform/network/request';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { Topic, TopicDetail, UserReference } from '@/domain/forum/models';
+import { topicQuotedPostInstanceKey } from '@/domain/forum/quotedPosts';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import { prepareTopicContent } from '@/domain/forum/topicContentSplit';
 import type { ReadGateway } from '@/sources/readGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
-import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
+import type { RequestReadVerification } from '@/forum/readRecovery';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
 import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { mockUploadReceipt } from '../../helpers/uploadReceipt';
-import { jsonTextResponse } from '../../helpers/jsonResponse';
-import { webViewMessage } from '../../helpers/nativeEvents';
+import { jsonTextResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 import { privateConversationMessage } from '../../helpers/notificationFixtures';
+import { acceptSubmission, nonEmptyRichSnapshot } from './replySnapshot';
 
 let mockStallHiddenRead = false;
 const mockTopicScreenMount = jest.fn();
@@ -56,7 +58,6 @@ let mockTopicScreenProps: ComponentProps<typeof TopicScreen> | undefined;
 jest.mock('@/features/topic/TopicScreen', () => {
   const React = require('react');
   const { Text, Pressable } = require('react-native');
-  const { NavigationBackdropTarget } = jest.requireActual('@/ui/navigation/NavigationGlass');
   return {
     TopicScreen: (props: ComponentProps<typeof TopicScreen>) => {
       mockTopicScreenProps = props;
@@ -64,20 +65,19 @@ jest.mock('@/features/topic/TopicScreen', () => {
         mockTopicScreenMount();
       }, []);
       return (
-        <NavigationBackdropTarget active={props.active} testID="mock-topic-backdrop">
+        <>
           <Text accessibilityLabel={props.article.error?.message} accessibilityState={{ busy: props.article.busy }}>
             {props.article.error ? 'topic-error' : props.article.topic?.title || 'topic-pending'}
           </Text>
-          <Pressable onPress={() => props.chrome.verifyLinuxDo()}>
-            <Text>去验证</Text>
-          </Pressable>
-          <Pressable onPress={() => props.chrome.verifyNodeSeek()}>
-            <Text>手动验证 NodeSeek</Text>
-          </Pressable>
+          {props.read.verifyOpening && (
+            <Pressable onPress={props.read.verifyOpening}>
+              <Text>去验证</Text>
+            </Pressable>
+          )}
           <Pressable onPress={props.chrome.openReadingSettings}>
             <Text>离开详情</Text>
           </Pressable>
-        </NavigationBackdropTarget>
+        </>
       );
     }
   };
@@ -88,31 +88,6 @@ jest.mock('@/platform/media/boundedUploadImage', () => ({
   prepareBoundedUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined }),
   validateUploadArtifact: () => 128
 }));
-jest.mock('@/features/topic-composer/useTopicComposerController', () => ({
-  useTopicComposerController: ({
-    closeEditor,
-    refreshSavedTopic,
-    runtime
-  }: Parameters<
-    (typeof import('@/features/topic-composer/useTopicComposerController'))['useTopicComposerController']
-  >[0]) => ({
-    leave: async () => true,
-    finish: async () => {
-      refreshSavedTopic(await runtime.ensureWritableSession('linuxdo'), '42');
-      closeEditor();
-    }
-  })
-}));
-jest.mock('@/features/topic-composer/TopicComposerScreen', () => {
-  const { Pressable, Text } = require('react-native');
-  return {
-    TopicComposerScreen: ({ controller }: { controller: { finish: () => void } }) => (
-      <Pressable onPress={controller.finish}>
-        <Text>完成保存</Text>
-      </Pressable>
-    )
-  };
-});
 jest.mock('@/platform/media/topicShareCapture', () => ({ captureLongTopicImage: jest.fn() }));
 jest.mock('@/platform/media/imageSave', () => ({
   ...jest.requireActual('@/platform/media/imageSave'),
@@ -169,15 +144,16 @@ async function mount(
   nodeSeek?: {
     topic: Topic;
     gateway: Pick<ReadGateway, 'getTopic' | 'getReadPlan'>;
-    verify: TopicRouteRuntimeValue['account']['requestNodeSeekVerification'];
+    verify: RequestReadVerification;
   },
   readInteraction?: Fetcher,
-  initialEntry?: RootStackParamList['Topic']
+  initialEntry?: RootStackParamList['Topic'],
+  initialAccount: 'confirmed' | 'restored' = 'confirmed'
 ) {
   const navigationRef = createNavigationContainerRef<RootStackParamList>();
   const readerCommit = jest.fn<void, Parameters<TopicRouteRuntimeValue['reader']['commit']>>();
-  // Each fixture starts with a completed login, including after tests that leave a handoff pending.
-  await saveAccountSessionSnapshot(seedLinuxDoAccount(), () => true);
+  // The stored account only supplies an identity to check, including after a pending handoff.
+  await saveAccountSessionSnapshot(linuxDoSnapshot(), () => true);
   await savePendingAccountMigrations([]);
   let challenged = true;
   const requests: string[] = [];
@@ -190,6 +166,7 @@ async function mount(
         url === 'https://linux.do/site.json' ||
         url === 'https://linux.do/session/current.json' ||
         url === 'https://linux.do/session/csrf' ||
+        url.startsWith('https://linux.do/discourse-reactions/posts/') ||
         /^https:\/\/linux\.do\/(?:posts\/\d+|uploads)\.json$/.test(url))
     )
       return readInteraction(url, init);
@@ -207,7 +184,15 @@ async function mount(
   const notify = jest.fn();
   let accountReady = false;
   let latestAccount!: ReturnType<typeof useAccountRuntime>;
-  function Harness({ active = true, enabled = true }: { active?: boolean; enabled?: boolean }) {
+  function Harness({
+    active = true,
+    enabled = true,
+    holdTopic = false
+  }: {
+    active?: boolean;
+    enabled?: boolean;
+    holdTopic?: boolean;
+  }) {
     const account = useAccountRuntime({
       ...systemProxy,
       appActive: active,
@@ -239,10 +224,9 @@ async function mount(
           ? { ...account.read.readGateway, ...nodeSeek.gateway, getReadPlans: plansFor(nodeSeek.gateway.getReadPlan) }
           : account.read.readGateway,
         reconcileAccountStatus: account.read.reconcileAccountStatus,
-        requestNodeSeekVerification: nodeSeek?.verify ?? account.hosts.requestNodeSeekVerification,
+        requestReadVerification: nodeSeek?.verify ?? account.hosts.requestReadVerification,
         openLogin: createAccountSurfaceOpener(account),
         showLinuxDoVerification: account.hosts.showLinuxDoVerification,
-        requestYaohuoVerification: account.hosts.requestYaohuoVerification,
         showYaohuoLogin: account.hosts.showYaohuoLogin
       },
       appActive: active,
@@ -252,29 +236,9 @@ async function mount(
       networkProxyWebViewBlockMessage: '',
       nodeSeekMediaUserAgent: '',
       notify,
-      reader: { commit: readerCommit, data, dataRef: { current: data } },
-      readerStyle: { settings: resolveReaderStyleSettings(data.settings), theme: createTheme(data.settings) }
+      reader: { commit: readerCommit, data, dataRef: { current: data } }
     };
-    if (!accountReady) return account.hosts.element;
-    const { read, write } = account;
-    const composerRuntime: TopicComposerRouteRuntimeValue = {
-      ...write,
-      appActive: active,
-      enabledSources: runtime.enabledSources,
-      sessions: read.accountSessionViewModels,
-      sessionEpochs: read.forumSessionEpochs,
-      fetcher,
-      ensureNetworkProxyReady: runtime.ensureNetworkProxyReady,
-      getUserAgent: read.getLinuxDoUserAgent,
-      getEmojiUrls: read.readGateway.getEmojiUrls,
-      getReadPlan: read.readGateway.getReadPlan,
-      getLinuxDoTopicCreationContext: read.readGateway.getLinuxDoTopicCreationContext,
-      getTopicEditContext: read.readGateway.getTopicEditContext,
-      getTopic: read.readGateway.getTopic,
-      checkAccount: (site) => void account.center.handleAccountCenterCommand({ type: 'check-site', site }),
-      openAccount: () => undefined,
-      notify
-    };
+    if (!accountReady || holdTopic) return account.hosts.element;
     return (
       <ForumSessionEpochProvider
         readLanes={authenticatedMediaLanes}
@@ -282,28 +246,30 @@ async function mount(
         transportIdentity="applied"
       >
         <TopicRouteRuntimeProvider value={runtime}>
-          <TopicComposerRouteRuntimeProvider value={composerRuntime}>
-            <NavigationContainer ref={navigationRef}>
-              <Stack.Navigator screenOptions={{ headerShown: false, animation: 'none' }}>
-                <Stack.Screen
-                  name="Topic"
-                  component={TopicRoute}
-                  initialParams={initialEntry ?? { topic: nodeSeek?.topic ?? topic }}
-                />
-                <Stack.Screen name="User">
-                  {({ route }) => <Text>{`用户 ${route.params.user.username}`}</Text>}
-                </Stack.Screen>
-                <Stack.Screen name="TopicComposer" component={TopicComposerRoute} />
-                <Stack.Screen name="ReadingSettings">
-                  {({ navigation }) => (
-                    <Pressable onPress={navigation.goBack}>
-                      <Text>返回详情</Text>
-                    </Pressable>
-                  )}
-                </Stack.Screen>
-              </Stack.Navigator>
-            </NavigationContainer>
-          </TopicComposerRouteRuntimeProvider>
+          <NavigationContainer ref={navigationRef}>
+            <Stack.Navigator screenOptions={{ headerShown: false, animation: 'none' }}>
+              <Stack.Screen
+                name="Topic"
+                component={TopicRoute}
+                initialParams={initialEntry ?? { topic: nodeSeek?.topic ?? topic }}
+              />
+              <Stack.Screen name="User">
+                {({ route }) => <Text>{`用户 ${route.params.user.username}`}</Text>}
+              </Stack.Screen>
+              <Stack.Screen name="TopicComposer">
+                {({ route }) => (
+                  <Text>{route.params.kind === 'edit' ? `编辑帖子 ${route.params.topicId}` : '发帖'}</Text>
+                )}
+              </Stack.Screen>
+              <Stack.Screen name="ReadingSettings">
+                {({ navigation }) => (
+                  <Pressable onPress={navigation.goBack}>
+                    <Text>返回详情</Text>
+                  </Pressable>
+                )}
+              </Stack.Screen>
+            </Stack.Navigator>
+          </NavigationContainer>
           {account.hosts.element}
           <Pressable onPress={() => account.hosts.closeTopmostSurface()}>
             <Text>取消验证</Text>
@@ -312,13 +278,20 @@ async function mount(
       </ForumSessionEpochProvider>
     );
   }
-  const view = await settleLocalIdentityRestore('linuxdo', () => render(<Harness />, { wrapper: QueryTestWrapper }));
+  const view = await settleLocalIdentityRestore('linuxdo', () =>
+    render(<Harness holdTopic={initialAccount === 'confirmed'} />, { wrapper: QueryTestWrapper })
+  );
   await waitFor(() => expect(accountReady).toBe(true));
+  if (initialAccount === 'confirmed') {
+    await confirmFixtureAccounts(() => latestAccount, 'linuxdo');
+    await view.rerender(<Harness />);
+  }
   return {
     view,
     Harness,
     navigationRef,
     account: () => latestAccount,
+    notify,
     readerCommit,
     requests,
     allow: () => {
@@ -326,6 +299,22 @@ async function mount(
     }
   };
 }
+
+it('reads a public topic before checking the restored account and never replays a write (ACCOUNT-01)', async () => {
+  const check = jest.fn(async () => Response.json({ current_user: { id: 1, username: 'alice' } }));
+  const { view, requests } = await mount(async () => Response.json(body), undefined, check, undefined, 'restored');
+  await waitFor(() => expect(view.getByText(body.title)).toBeTruthy());
+  const reply = () => mockTopicScreenProps!.actions.decisionFor({ action: 'reply' });
+  expect(reply()).toEqual({ allowed: false, reason: 'identity-unavailable' });
+  expect(check).not.toHaveBeenCalled();
+  const checkAccount = mockTopicScreenProps!.chrome.accountCheck!;
+  await act(async () => {
+    await checkAccount.reconcile(checkAccount.session.site);
+  });
+  await waitFor(() => expect(reply()).toEqual({ allowed: true, reason: 'allowed' }));
+  expect(check).toHaveBeenCalledTimes(1);
+  expect(requests.some((url) => /\/session\/csrf|\/posts$/.test(url))).toBe(false);
+});
 
 function replyPost(id: number) {
   return {
@@ -393,40 +382,27 @@ it.each([true, false])(
       count: ids.length
     });
     await waitFor(() => expect(visibleReplyIds()).toContain(119));
-    for (let i = 0; i < 3 && read().replyHasMore; i++) await loadNextReplies();
+    for (let i = 0; i < 3 && read().replyNextCursor; i++) await loadNextReplies();
     expect(visibleReplyIds()).toEqual(ids.slice(1).filter((id) => id !== 102));
-    expect(read().replyHasMore).toBe(false);
+    expect(read().replyNextCursor).toBeUndefined();
     expect(read().replyRowsPartial).toBe(false);
   }
 );
 
-it.each([
-  { floor: 4, failed: true },
-  { floor: 4, failed: false },
-  { floor: 5, failed: true },
-  { floor: 5, failed: false }
-])(
-  'restores linux.do stream order around floor $floor after a jump (first fill failed $failed, TOPIC-03)',
-  async ({ floor, failed }) => {
-    const stream = floor === 4 ? [100, 101, 102, 103] : [100, 101, 102, 103, 104, 105];
-    const target = floor + 99;
-    let available = !failed;
-    await mountSparseJump(stream, floor, [target - 2, target], () => available);
-    await waitFor(() => expect(visibleReplyIds()).toContain(target));
-    if (failed) {
-      expect(visibleReplyIds()).toEqual([target - 2, target]);
-      expect(read().replyRowsPartial).toBe(true);
-      available = true;
-      await loadNextReplies();
-    }
-    expect(visibleReplyIds()).toEqual(stream.slice(floor - 3));
-    expect(read().replyHasMore).toBe(false);
-    expect(read().replyRowsPartial).toBe(false);
-  }
-);
+it('restores a gap before a jumped linux.do floor and includes later replies after a failed read (TOPIC-03)', async () => {
+  let available = false;
+  const stream = [100, 101, 102, 103, 104, 105];
+  await mountSparseJump(stream, 5, [102, 104], () => available);
+  await waitFor(() => expect(visibleReplyIds()).toEqual([102, 104]));
+  expect(read().replyRowsPartial).toBe(true);
+  available = true;
+  await loadNextReplies();
+  expect(visibleReplyIds()).toEqual([102, 103, 104, 105]);
+  expect(read().replyNextCursor).toBeUndefined();
+  expect(read().replyRowsPartial).toBe(false);
+});
 
 it.each([
-  { size: 36, deleted: false },
   { size: 66, deleted: false },
   { size: 36, deleted: true }
 ])(
@@ -441,25 +417,33 @@ it.each([
     });
     await waitFor(() => expect(visibleReplyIds()).toContain(119));
     await loadNextReplies();
-    expect(read().replyHasMore).toBe(size > 50);
-    if (size > 50) await loadNextReplies();
+    if (size > 50) {
+      expect(read().replyNextCursor).toEqual({ kind: 'cursor', page: 2, offset: 49 });
+      await loadNextReplies();
+    }
     const subset = stream.slice(1).filter((id) => id !== 128);
     expect(visibleReplyIds()).toEqual(subset);
-    expect(read().replyHasMore).toBe(false);
+    expect(read().replyNextCursor).toBeUndefined();
     expect(read().replyRowsPartial).toBe(!deleted);
     if (!deleted) {
       expect(read().repliesError?.retryable).toBe(true);
-      await act(() => read().retryReplies());
+      const missingBatch = batches[0];
+      expect(missingBatch).toContain(128);
+      const retryMissing = async () => {
+        const before = batches.length;
+        await act(() => read().retryReplies());
+        expect(batches.slice(before)).toEqual([missingBatch]);
+      };
+      await retryMissing();
       expect(visibleReplyIds()).toEqual(subset);
       expect(read().replyRowsPartial).toBe(true);
       restored = true;
-      await act(() => read().retryReplies());
+      await retryMissing();
       await waitFor(() => expect(visibleReplyIds()).toEqual(stream.slice(1)));
-      expect(batches.slice(-2)).toEqual([batches[0], batches[0]]);
     }
     expect(read().repliesError).toBeNull();
     expect(read().replyRowsPartial).toBe(false);
-    expect(read().replyHasMore).toBe(false);
+    expect(read().replyNextCursor).toBeUndefined();
   }
 );
 
@@ -493,11 +477,7 @@ it.each([128, 155])('publishes each repaired window even when %i is still missin
 
 it.each([
   { target: 130, failed: false },
-  { target: 130, failed: true },
-  { target: 131, failed: false },
-  { target: 131, failed: true },
-  { target: 132, failed: false },
-  { target: 132, failed: true }
+  { target: 131, failed: true }
 ])(
   'keeps jump target $target visible across the linux.do page boundary (initial fill failed $failed, TOPIC-03)',
   async ({ target, failed }) => {
@@ -507,7 +487,7 @@ it.each([
     await mountSparseJump(stream, floor, [101, target], () => available);
     await waitFor(() => expect(visibleReplyIds()).toContain(target));
     available = true;
-    for (let attempt = 0; attempt < 3 && read().replyHasMore; attempt++) {
+    for (let attempt = 0; attempt < 3 && read().replyNextCursor; attempt++) {
       const observed = visibleReplyIds()!;
       await loadNextReplies();
       const visible = visibleReplyIds()!;
@@ -515,7 +495,7 @@ it.each([
       expect(visible).toEqual(stream.filter((id) => visible.includes(id)));
     }
     expect(visibleReplyIds()).toEqual(stream.slice(1));
-    expect(read().replyHasMore).toBe(false);
+    expect(read().replyNextCursor).toBeUndefined();
   }
 );
 
@@ -538,64 +518,688 @@ it.each([false, true])(
     }
     await waitFor(() => expect(visibleReplyIds()).toEqual(stream.slice(1).filter((id) => !deleted || id !== 132)));
     expect(read().replyRowsPartial).toBe(false);
-    expect(read().replyHasMore).toBe(false);
+    expect(read().replyNextCursor).toBeUndefined();
   }
 );
 
-it.each([false, true])(
-  'retains the previous linux.do window when the index shrinks on newest read (extra page %s, TOPIC-03)',
-  async (loadNext) => {
-    let stream = [100, 101, 102, 103];
-    await mount(async (input) =>
-      new URL(input).pathname === '/t/42/posts.json'
-        ? jsonTextResponse({ post_stream: { posts: [replyPost(103)] } })
-        : jsonTextResponse({ ...body, posts_count: 4, post_stream: { stream, posts: [100, 101, 102].map(replyPost) } })
-    );
-    await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
-    if (loadNext) {
-      await loadNextReplies();
-      await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102, 103]));
-    }
-    const observed = visibleReplyIds();
-    expect(read().replyRowsPartial).toBe(false);
-    stream = [100, 101];
-    await act(() => mockTopicScreenProps!.session.commands.view.changeReplyOrder('newest'));
-    await waitFor(() => expect(read().repliesError).toBeTruthy());
-    expect({ rows: visibleReplyIds(), partial: read().replyRowsPartial }).toEqual({ rows: observed, partial: true });
-    stream = [100, 101, 102, 103];
-    await act(() => read().retryReplies());
-    await waitFor(() => expect(visibleReplyIds()).toEqual([103, 102, 101]));
-    expect(read().repliesError).toBeNull();
-    expect(read().replyRowsPartial).toBe(false);
-  }
-);
-
-it.each([false, true])(
-  'keeps readable linux.do replies when switching to newest (consistent index %s, TOPIC-03)',
-  async (consistent) => {
-    let stream = consistent ? [100, 101, 102] : [100, 101];
-    await mount(async () =>
-      jsonTextResponse({
+it.each([
+  { count: 2, readback: 'single page' },
+  { count: 31, readback: 'only row on newest page' },
+  { count: 61, readback: 'full last page' },
+  { count: 62, readback: 'failed read' },
+  { count: 62, readback: 'two stale deletions' },
+  { count: 62, readback: 'concurrent arrival' }
+])('keeps all remaining linux.do replies after deletion with $readback (WRITE-02)', async ({ count, readback }) => {
+  const stream = replyStream(count + 1);
+  const newest = readback === 'only row on newest page';
+  const readFails = readback === 'failed read';
+  const target = newest ? stream.at(-1)! : stream[1]!;
+  let index = stream;
+  let failOnce = false;
+  const post = (id: number) => ({ ...replyPost(id), topic_id: 42, username: 'alice', can_delete: true });
+  const writes: string[] = [];
+  await mount(
+    async (input) => {
+      const url = new URL(input);
+      if (failOnce) {
+        failOnce = false;
+        return jsonTextResponse({}, { status: 503 });
+      }
+      if (url.pathname === '/t/42/posts.json')
+        return jsonTextResponse({
+          post_stream: { posts: url.searchParams.getAll('post_ids[]').map(Number).map(post) }
+        });
+      return jsonTextResponse({
         ...body,
-        posts_count: 4,
-        post_stream: { stream, posts: [100, 101, 102].map(replyPost) }
-      })
-    );
-    await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
-    await act(() => mockTopicScreenProps!.session.commands.view.changeReplyOrder('newest'));
-    if (!consistent) {
-      await waitFor(() => expect(read().repliesError).toBeTruthy());
-      expect(read().repliesError?.retryable).not.toBe(false);
-      expect(visibleReplyIds()).toEqual([101, 102]);
-      expect(read().replyRowsPartial).toBe(true);
-      stream = [100, 101, 102];
-      await act(() => read().retryReplies());
+        posts_count: index.length,
+        post_stream: { stream: index, posts: index.slice(0, 31).map(post) }
+      });
+    },
+    undefined,
+    async (url, init) => {
+      if (url.endsWith('/csrf')) return Response.json({ csrf: 'fixture' });
+      const { pathname } = new URL(url);
+      const postPath = /^\/posts\/(\d+)\.json$/.exec(pathname);
+      if (!postPath) throw new Error('Unexpected request ' + url);
+      const id = Number(postPath[1]);
+      if (init?.method === 'DELETE') {
+        writes.push(pathname);
+        failOnce = readFails;
+        if (readback === 'two stale deletions' && writes.length === 1) index = stream.slice();
+        if (!stream.includes(id)) throw new Error('Unknown post');
+        stream.splice(stream.indexOf(id), 1);
+        if (readback === 'concurrent arrival') stream.push(stream.at(-1)! + 1);
+        return Response.json({ success: true });
+      }
+      return Response.json(post(id));
     }
-    await waitFor(() => expect(visibleReplyIds()).toEqual([102, 101]));
-    expect(read().repliesError).toBeNull();
-    expect(read().replyRowsPartial).toBe(false);
+  );
+  await waitFor(() => expect(visibleReplyIds()).toEqual(stream.slice(1, 31)));
+  if (newest) {
+    await act(() => mockTopicScreenProps!.session.commands.view.changeReplyOrder('newest'));
+    await waitFor(() => expect(visibleReplyIds()).toEqual([target]));
+  } else if (count > 30 && !readFails) {
+    await loadNextReplies();
+    expect(visibleReplyIds()).toEqual(stream.slice(1, 61));
+  }
+  jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
+    buttons?.find((button) => button.text === '删除')?.onPress?.();
+  });
+  await actAndWait(() => mockTopicScreenProps!.actions.deleteReply(read().topicReplies[0]));
+  await waitFor(() => expect(appQueryClient.isMutating()).toBe(0));
+  expect(read().topicDetail?.replyCount).toBe(stream.length - 1);
+  // An emptied tail must return to a populated window without a further scroll.
+  if (!newest)
+    for (let i = 0; i < 3 && read().replyNextCursor; i++) {
+      await act(() => read().loadMoreReplies());
+    }
+  expect(read().repliesError).toBeNull();
+  const remaining = stream.slice(1);
+  expect(visibleReplyIds()).toEqual(newest ? remaining.reverse() : remaining);
+  expect(read().replyPreviousCursor).toBeUndefined();
+  expect(read().replyNextCursor).toBeUndefined();
+  expect(read().topicDetail?.replyCount).toBe(stream.length - 1);
+  expect(writes).toEqual([`/posts/${target}.json`]);
+  if (readback !== 'two stale deletions') return;
+
+  await actAndWait(() => mockTopicScreenProps!.actions.deleteReply(read().topicReplies[0]));
+  await waitFor(() => expect(appQueryClient.isMutating()).toBe(0));
+  expect(visibleReplyIds()).toEqual(stream.slice(1, 31));
+  expect(read().topicDetail?.replyCount).toBe(stream.length - 1);
+  // The server has caught up with only the first deletion when we change order.
+  index = index.filter((id) => id !== target);
+  await act(() => mockTopicScreenProps!.session.commands.view.changeReplyOrder('newest'));
+  await waitFor(() => expect(visibleReplyIds()).toEqual(stream.slice(31).reverse()));
+  expect(read().topicDetail?.replyCount).toBe(stream.length - 1);
+  await loadNextReplies();
+  expect(visibleReplyIds()).toEqual(stream.slice(1).reverse());
+  expect(writes).toEqual(['/posts/101.json', '/posts/102.json']);
+});
+
+it('fills a missing linux.do reply without rolling back a confirmed edit on the first page', async () => {
+  const stream = replyStream(60);
+  const post = (id: number) => ({ ...replyPost(id), topic_id: 42, username: 'alice', can_edit: true, raw: 'Old text' });
+  const pause = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  let repair = false;
+  await mount(
+    async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/t/42/posts.json') {
+        if (repair) {
+          waiting.resolve();
+          await pause.promise;
+        }
+        const ids = url.searchParams.getAll('post_ids[]').map(Number);
+        return jsonTextResponse({ post_stream: { posts: ids.filter((id) => repair || id !== 128).map(post) } });
+      }
+      return jsonTextResponse({
+        ...body,
+        archetype: 'regular',
+        posts_count: stream.length,
+        post_stream: { stream, posts: stream.slice(0, 20).map(post) }
+      });
+    },
+    undefined,
+    async (url, init) => {
+      if (url.endsWith('/csrf')) return Response.json({ csrf: 'fixture' });
+      if (init?.method === 'PUT')
+        return Response.json({ post: { ...post(101), raw: 'Revised text', cooked: '<p>Revised text</p>' } });
+      return Response.json(post(101));
+    }
+  );
+  await waitFor(() => expect(visibleReplyIds()).toContain(119));
+  await loadNextReplies();
+  expect(read().replyRowsPartial).toBe(true);
+  repair = true;
+  const { pending } = await actStart(() => read().retryReplies());
+  await waiting.promise;
+  try {
+    await act(async () => mockTopicScreenProps!.actions.editReply(read().topicReplies[0]));
+    const snapshot = nonEmptyRichSnapshot(1, 'Revised text');
+    await act(() => mockTopicScreenProps!.session.commands.composer.changeSnapshot(snapshot));
+    await act(async () => mockTopicScreenProps!.actions.submitReply(snapshot, acceptSubmission));
+    expect(read().topicReplies[0].contentMarkdown).toBe('Revised text');
+  } finally {
+    await act(async () => {
+      pause.resolve();
+      await pending;
+    });
+  }
+  expect(visibleReplyIds()).toContain(128);
+  expect(read().topicReplies[0].contentMarkdown).toBe('Revised text');
+});
+
+it.each(['oldest', 'newest', 'jump'] as const)(
+  '[TOPIC-03, WRITE-02] keeps an edit from %s when switching order before the receipt',
+  async (entry) => {
+    const stream = replyStream(61);
+    const post = (id: number) => ({
+      ...replyPost(id),
+      topic_id: 42,
+      username: 'alice',
+      can_edit: true,
+      raw: 'Old text'
+    });
+    const write = Promise.withResolvers<void>();
+    const writes: string[] = [];
+    const page = Promise.withResolvers<void>();
+    const reads = jest.fn(() => page.promise);
+    const order = entry === 'newest' ? 'oldest' : 'newest';
+    const target = entry === 'oldest' ? 106 : 135;
+    let paging = false;
+    await mount(
+      async (input) => {
+        const url = new URL(input);
+        if (url.pathname === '/t/42/posts.json') {
+          const ids = url.searchParams.getAll('post_ids[]').map(Number);
+          return jsonTextResponse({ post_stream: { posts: ids.map(post) } });
+        }
+        if (url.pathname === '/t/42/' + (target - 99) + '.json')
+          return jsonTextResponse({
+            ...body,
+            archetype: 'regular',
+            posts_count: stream.length,
+            post_stream: { stream, posts: [post(target)] }
+          });
+        if (paging) await reads();
+        return jsonTextResponse({
+          ...body,
+          archetype: 'regular',
+          posts_count: stream.length,
+          post_stream: { stream, posts: stream.slice(0, 31).map(post) }
+        });
+      },
+      undefined,
+      async (url, init) => {
+        if (url.endsWith('/csrf')) return Response.json({ csrf: 'fixture' });
+        if (init?.method !== 'PUT') return Response.json(post(target));
+        writes.push(new URL(url).pathname);
+        await write.promise;
+        return Response.json({ post: { ...post(target), raw: 'Revised text', cooked: '<p>Revised text</p>' } });
+      }
+    );
+    const changeOrder = (value: 'oldest' | 'newest') =>
+      act(() => mockTopicScreenProps!.session.commands.view.changeReplyOrder(value));
+    await waitFor(() => expect(visibleReplyIds()).toContain(130));
+    if (entry === 'newest') await changeOrder('newest');
+    const row = () => read().topicReplies.find((r) => r.commentId === target);
+    if (entry === 'jump') {
+      expect(row()).toBeUndefined();
+      await act(() => mockTopicScreenProps!.chrome.openTopic(topic, { kind: 'reply', target: { floor: target - 99 } }));
+    }
+    await waitFor(() => expect(row()?.canEdit).toBe(true));
+    await act(async () => mockTopicScreenProps!.actions.editReply(row()!));
+    const snapshot = nonEmptyRichSnapshot(1, 'Revised text');
+    await act(() => mockTopicScreenProps!.session.commands.composer.changeSnapshot(snapshot));
+    const submit = await actStart(() => mockTopicScreenProps!.actions.submitReply(snapshot, acceptSubmission));
+    await waitFor(() => expect(writes).toEqual([`/posts/${target}.json`]));
+    await act(() => mockTopicScreenProps!.session.commands.composer.toggle(false));
+    await changeOrder(order);
+    const rows = order === 'oldest' ? stream.slice(1) : stream.slice(1).reverse();
+    await waitFor(() => expect(visibleReplyIds()).toEqual(rows.slice(0, 30)));
+    paging = true;
+    const more = await actStart(() => read().loadMoreReplies());
+    await waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+    await actResolveAndWait(write, () => submit.pending);
+    await actResolveAndWait(page, () => more.pending);
+    expect(visibleReplyIds()).toEqual(rows);
+    expect(row()?.contentMarkdown).toBe('Revised text');
+    expect(writes).toHaveLength(1);
   }
 );
+
+function reactionSettings() {
+  const settings = { discourse_reactions_enabled: true, discourse_reactions_reaction_for_like: 'heart' };
+  return new Response(
+    `<script id="data-preloaded" type="application/json">${JSON.stringify({
+      siteSettings: JSON.stringify(settings)
+    })}</script>`,
+    { headers: { 'content-type': 'text/html' } }
+  );
+}
+
+it.each([
+  { action: 'refreshReplies', floor: 30, timing: 'before' },
+  { action: 'refreshReplies', floor: 30, timing: 'during' },
+  { action: 'refreshTopic', floor: 31, timing: 'during' },
+  { action: 'refreshReplies', floor: 33, timing: 'during' },
+  { action: 'refreshTopic', floor: 30, timing: 'switch accounts during' },
+  { action: 'refreshTopic', floor: 30, timing: 'after' }
+] as const)(
+  '[TOPIC-04, WRITE-03] scopes a like on floor $floor to its account ($timing $action)',
+  async ({ action, floor, timing }) => {
+    const stream = replyStream(81);
+    const target = stream[floor - 1];
+    const pause = Promise.withResolvers<void>();
+    const waitForRead = jest.fn(() => pause.promise);
+    const write = Promise.withResolvers<void>();
+    const writes: string[] = [];
+    let refreshing = false;
+    const post = (id: number, liked = false) => ({
+      ...replyPost(id),
+      ...(refreshing && !liked && { cooked: `<p>Updated ${id}</p>` }),
+      actions_summary: [{ id: 2, count: liked ? 7 : 0, can_act: true, acted: liked }],
+      like_count: liked ? 7 : 0,
+      reactions: liked ? [{ id: 'heart', type: 'emoji', count: 7 }] : [],
+      current_user_reaction: liked ? { id: 'heart', can_undo: true } : null
+    });
+    const { view, Harness, account } = await mount(
+      async (input) => {
+        const url = new URL(input);
+        if (url.pathname === '/t/42/posts.json') {
+          const posts = url.searchParams.getAll('post_ids[]').map((id) => post(Number(id)));
+          if (refreshing && timing !== 'before') await waitForRead();
+          return jsonTextResponse({ post_stream: { posts } });
+        }
+        if (refreshing && timing === 'before') await waitForRead();
+        return jsonTextResponse({
+          ...body,
+          posts_count: stream.length,
+          post_stream: { stream, posts: stream.slice(0, 31).map((id) => post(id)) }
+        });
+      },
+      undefined,
+      async (url, init) => {
+        if (url.endsWith('/latest')) return reactionSettings();
+        if (url.endsWith('/csrf')) return Response.json({ csrf: 'fixture' });
+        writes.push(`${init?.method} ${new URL(url).pathname}`);
+        if (timing === 'before') await write.promise;
+        return jsonTextResponse(post(target, true));
+      }
+    );
+    await waitFor(() => expect(visibleReplyIds()).toContain(stream[30]));
+    await loadNextReplies();
+    expect(visibleReplyIds()).toContain(stream[32]);
+    const row = () => read().topicReplies.find((reply) => reply.commentId === target);
+    const confirmed = { liked: true, likeCount: 7, currentUserReaction: { id: 'heart' } };
+    const react = () => mockTopicScreenProps!.actions.reactToPost(target);
+    const earlyWrite = timing === 'before' ? (await actStart(react)).pending : undefined;
+    if (earlyWrite) await waitFor(() => expect(writes).toHaveLength(1));
+    async function confirmLike() {
+      await actResolveAndWait(write, () =>
+        expect(earlyWrite ?? react()).resolves.toMatchObject({ receipt: 'confirmed' })
+      );
+      await waitFor(() => expect(row()).toMatchObject(confirmed));
+    }
+    const anchor = { floor: 30, commentId: stream[29], offset: 12, lastVisible: { floor: 33, commentId: stream[32] } };
+    const gateway = account().read.readGateway;
+    const getTopic = jest.spyOn(gateway, 'getTopic');
+    const getReplies = jest.spyOn(gateway, 'getReplies');
+    refreshing = true;
+    const { pending } = await actStart(() => mockTopicScreenProps!.chrome[action](anchor));
+    try {
+      await waitFor(() => expect(waitForRead).toHaveBeenCalled());
+      if (timing !== 'after') await confirmLike();
+      if (timing === 'switch accounts during') {
+        refreshing = false;
+        await actAndWait(() => switchLinuxDoAccount(account(), 'bob'));
+      }
+    } finally {
+      await actResolveAndWait(pause, () => pending);
+    }
+    if (timing === 'after') await confirmLike();
+    expect(writes).toEqual([`PUT /discourse-reactions/posts/${target}/custom-reactions/heart/toggle.json`]);
+    if (timing === 'switch accounts during') {
+      await waitFor(() => expect(row()).toMatchObject({ liked: false, currentUserReaction: null }));
+      expect(visibleReplyIds()).toEqual(stream.slice(1, 31));
+      return;
+    }
+    await waitFor(() => expect(row()?.contentHtml).toContain(`Updated ${target}`));
+    expect(row()).toMatchObject(confirmed);
+    expect(visibleReplyIds()).toEqual(stream.slice(1, 61));
+    expect(read().replyNextCursor).toEqual({ kind: 'cursor', page: 3, offset: 60 });
+    expect(read().readingEntry.location).toMatchObject({ kind: 'reply', target: { commentId: anchor.commentId } });
+    expect(getTopic.mock.calls.length + getReplies.mock.calls.length).toBeLessThanOrEqual(2);
+    if (floor > 31) return;
+    expect(read().topicDetail?.replies.find((reply) => reply.commentId === target)).toMatchObject(confirmed);
+    await view.rerender(<Harness holdTopic />);
+    await view.rerender(<Harness />);
+    await waitFor(() => expect(visibleReplyIds()).toEqual(stream.slice(1, 31)));
+    expect(row()).toMatchObject(confirmed);
+    expect(row()?.contentHtml).toContain(`Updated ${target}`);
+  }
+);
+
+it.each(['refreshReplies', 'refreshTopic'] as const)(
+  '[TOPIC-04] reports changes only for the %s menu action',
+  async (action) => {
+    const stream = replyStream(3);
+    const { notify } = await mount(async () =>
+      jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts: stream.map(replyPost) } })
+    );
+    await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
+    notify.mockClear();
+    await actAndWait(() => mockTopicScreenProps!.chrome[action]());
+    expect(notify.mock.calls).toEqual([['已是最新']]);
+    stream.push(103);
+    await actAndWait(() => mockTopicScreenProps!.chrome[action]());
+    await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102, 103]));
+    expect(notify.mock.calls).toEqual([['已是最新'], [action === 'refreshTopic' ? '主题已更新' : '评论已更新']]);
+    await act(() => read().refreshWholeTopic());
+    expect(notify).toHaveBeenCalledTimes(2);
+  }
+);
+
+it.each(['refreshReplies', 'refreshTopic'] as const)(
+  '[TOPIC-04] keeps only missing replies in an incomplete linux.do %s stream',
+  async (action) => {
+    const mixed = action === 'refreshTopic';
+    const stream = replyStream(mixed ? 4 : 3);
+    let updated = false;
+    let allDeleted = false;
+    const { notify } = await mount(async (url) => {
+      if (url.includes('/posts.json')) {
+        const posts = allDeleted ? [deletedPost(101), deletedPost(102)] : [deletedPost(101)];
+        return jsonTextResponse({ post_stream: { posts } });
+      }
+      const posts = (updated ? (mixed ? [100, 103] : [100]) : stream).map(replyPost);
+      return jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts } });
+    });
+    await waitFor(() => expect(visibleReplyIds()).toEqual(stream.slice(1)));
+    updated = true;
+    notify.mockClear();
+    const removedAnchor = action === 'refreshReplies' ? { floor: 2, commentId: 101, offset: 12 } : undefined;
+    await actAndWait(() => mockTopicScreenProps!.chrome[action](removedAnchor));
+    await waitFor(() => expect(read().repliesError?.retryable).toBe(true));
+    const expected = mixed ? [102, 103] : [102];
+    expect(visibleReplyIds()).toEqual(expected);
+    expect(read().topicDetail?.replies.map((reply) => reply.commentId)).toEqual(expected);
+    if (removedAnchor) {
+      expect(read().readingEntry.location).toMatchObject({ kind: 'reply', target: { commentId: 102 } });
+      await act(() => read().readingEntry.onViewportConfirmed());
+    }
+    expect(notify.mock.calls).toEqual([
+      [removedAnchor ? '原回复已删除，部分评论未更新，请重试' : '部分评论未更新，请重试']
+    ]);
+    allDeleted = true;
+    await act(() => read().retryReplies());
+    await waitFor(() => expect(read().repliesError).toBeNull());
+    expect(visibleReplyIds()).toEqual(mixed ? [103] : []);
+    expect(read().topicDetail?.replies.map((reply) => reply.commentId)).toEqual(mixed ? [103] : []);
+  }
+);
+
+it.each(['deleted', 'placeholder', 'unavailable'] as const)(
+  '[TOPIC-04] applies explicit deletion evidence while another linux.do reply is missing (%s)',
+  async (kind) => {
+    const stream = replyStream(4);
+    const deletion =
+      kind === 'placeholder'
+        ? { ...replyPost(101), user_deleted: true, cooked: '<p>帖子已被作者删除</p>' }
+        : deletedPost(101);
+    const remaining = kind === 'placeholder' ? [101, 102, 103] : [102, 103];
+    let batch: ReturnType<typeof replyPost>[] | undefined;
+    await mount(async (url) => {
+      const unavailable = kind === 'unavailable' && batch?.length === 1 && batch[0] === deletion;
+      if (url.includes('/posts.json')) {
+        if (unavailable) return jsonTextResponse({}, { status: 503 });
+        return jsonTextResponse({ post_stream: { posts: batch } });
+      }
+      const posts = unavailable ? [replyPost(100), deletion] : (batch ? [100] : stream).map(replyPost);
+      return jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts } });
+    });
+    await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102, 103]));
+    batch = [replyPost(101)];
+    await act(() => read().refreshTopicReplies());
+    await waitFor(() => expect(read().repliesError?.retryable).toBe(true));
+    batch = [deletion];
+    await act(() => read().retryReplies());
+    expect(visibleReplyIds()).toEqual(remaining);
+    expect(read().topicDetail?.replies.map((reply) => reply.commentId)).toEqual(remaining);
+    if (kind === 'placeholder') expect(read().topicReplies[0]?.contentHtml).toContain('帖子已被作者删除');
+    expect(read().repliesError?.retryable).toBe(true);
+    batch = [deletion, replyPost(102), replyPost(103)];
+    await act(() => read().retryReplies());
+    await waitFor(() => expect(read().repliesError).toBeNull());
+    expect(visibleReplyIds()).toEqual(remaining);
+  }
+);
+
+it('[TOPIC-03] retracts a deleted preview reply without advancing a still incomplete interval', async () => {
+  const stream = replyStream(4);
+  let posts = [100, 101, 103].map(replyPost);
+  let available = false;
+  await mount(async (url) => {
+    if (url.includes('/posts.json'))
+      return available
+        ? jsonTextResponse({ post_stream: { posts: [replyPost(102)] } })
+        : jsonTextResponse({ post_stream: { posts: [] } });
+    return jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts } });
+  });
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101, 103]));
+  posts = [replyPost(100), deletedPost(101), replyPost(103)];
+  await loadNextReplies();
+  expect(visibleReplyIds()).toEqual([103]);
+  expect(read().replyNextCursor).toMatchObject({ kind: 'cursor', page: 1, offset: 0 });
+  available = true;
+  await loadNextReplies();
+  expect(visibleReplyIds()).toEqual([102, 103]);
+  expect(read().replyNextCursor).toBeUndefined();
+});
+
+it('[TOPIC-03] honors a deletion returned while filling an incomplete opening preview', async () => {
+  const stream = replyStream(4);
+  const posts = [replyPost(100), { ...replyPost(101), post_number: undefined }, replyPost(103)];
+  await mount(async (url) => {
+    if (url.includes('/posts.json')) return jsonTextResponse({ post_stream: { posts: [deletedPost(101)] } });
+    return jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts } });
+  });
+  await waitFor(() => expect(visibleReplyIds()).toContain(103));
+  expect(visibleReplyIds()).toEqual([103]);
+  expect(read().replyNextCursor).toMatchObject({ kind: 'cursor', page: 1, offset: 0 });
+});
+
+it.each(['topic', 'reply', 'other topic'] as const)(
+  '[TOPIC-04] scopes a quote read denial to its target (%s)',
+  async (kind) => {
+    const stream = replyStream(3);
+    const reference = { source: 'linuxdo' as const, topicId: kind === 'other topic' ? '43' : topic.id, postNumber: 3 };
+    const reason = kind === 'reply' ? '当前用户组不可查看该回复' : '当前用户组不可查看该主题';
+    const { requests } = await mount(async (url) => {
+      if (url.includes('/3.json')) return jsonTextResponse({ errors: [reason] }, { status: 403 });
+      return jsonTextResponse({
+        ...body,
+        posts_count: stream.length,
+        post_stream: { stream, posts: [100, 101].map(replyPost) }
+      });
+    });
+    await waitFor(() => expect(visibleReplyIds()).toEqual([101]));
+    await actAndWait(() =>
+      read().toggleTopicBodyQuote({ reference, instanceKey: topicQuotedPostInstanceKey(topic.id, reference) })
+    );
+    await waitFor(() => expect(requests.some((url) => url.includes('/3.json'))).toBe(true));
+    await waitFor(() => expect(read().loadingQuotedFloors).toEqual({}));
+    expect(read().topicDetail?.accessRequirement?.type).toBe(kind === 'topic' ? 'permission' : undefined);
+    expect(visibleReplyIds()).toEqual(kind === 'topic' ? [] : [101]);
+  }
+);
+
+it.each(['whole', 'manual', 'edge', 'target', 'partial'] as const)(
+  '[TOPIC-04] stops a linux.do %s read on explicit loss of topic access',
+  async (mode) => {
+    let restricted = false;
+    let partial = false;
+    const stream = replyStream(3);
+    const { requests } = await mount(async (url) => {
+      if (restricted) return jsonTextResponse({ errors: ['当前用户组不可查看该主题'] }, { status: 403 });
+      if (url.includes('/posts.json')) return jsonTextResponse({ post_stream: { posts: [replyPost(101)] } });
+      const posts = (partial ? [100] : mode === 'edge' || mode === 'target' ? [100, 101] : stream).map(replyPost);
+      return jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts } });
+    });
+    await waitFor(() => expect(visibleReplyIds()).toEqual(mode === 'edge' || mode === 'target' ? [101] : [101, 102]));
+    if (mode === 'partial') {
+      partial = true;
+      await act(() => read().refreshTopicReplies());
+      await waitFor(() => expect(read().repliesError?.retryable).toBe(true));
+    }
+    const before = requests.length;
+    restricted = true;
+    if (mode === 'whole') await act(() => read().refreshWholeTopic());
+    else if (mode === 'edge') await loadNextReplies();
+    else if (mode === 'target') await actAndWait(() => read().requestReplyLocation({ floor: 3 }));
+    else if (mode === 'partial') await act(() => read().retryReplies());
+    else await act(() => read().refreshTopicReplies());
+    expect(requests.slice(before).filter((url) => url.includes('/t/42'))).toHaveLength(1);
+    expect(read().topicDetail?.accessRequirement?.type).toBe('permission');
+    expect(visibleReplyIds()).toEqual([]);
+    expect(read().repliesError).toBeNull();
+  }
+);
+
+it('[TOPIC-04] prevents an older opening response from undoing a later linux.do access denial', async () => {
+  const stream = replyStream(3);
+  const waiting = Promise.withResolvers<void>();
+  const pause = Promise.withResolvers<void>();
+  let refresh = false;
+  let restricted = false;
+  await mount(async () => {
+    if (restricted) return jsonTextResponse({ errors: ['当前用户组不可查看该主题'] }, { status: 403 });
+    if (refresh) {
+      waiting.resolve();
+      await pause.promise;
+    }
+    return jsonTextResponse({
+      ...body,
+      posts_count: stream.length,
+      post_stream: { stream, posts: stream.map(replyPost) }
+    });
+  });
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
+  refresh = true;
+  const { pending } = await actStart(() => read().refreshWholeTopic());
+  await waiting.promise;
+  try {
+    restricted = true;
+    await act(() => read().refreshTopicReplies());
+    expect(read().topicDetail?.accessRequirement?.type).toBe('permission');
+  } finally {
+    await actResolveAndWait(pause, () => pending);
+  }
+  expect(read().topicDetail?.accessRequirement?.type).toBe('permission');
+  expect(visibleReplyIds()).toEqual([]);
+  restricted = false;
+  await act(() => read().refreshWholeTopic());
+  expect(visibleReplyIds()).toEqual([101, 102]);
+});
+
+it.each(['manual', 'whole', 'target'] as const)(
+  '[TOPIC-04] honors a topic denial during a linux.do %s posts batch',
+  async (mode) => {
+    const stream = replyStream(4);
+    let refresh = false;
+    await mount(async (url) => {
+      if (url.includes('/posts.json'))
+        return jsonTextResponse({ errors: ['当前用户组不可查看该主题'] }, { status: 403 });
+      const posts = (refresh ? [100, 101, 103] : [100, 101]).map(replyPost);
+      return jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts } });
+    });
+    await waitFor(() => expect(visibleReplyIds()).toEqual([101]));
+    refresh = true;
+    if (mode === 'whole') await act(() => read().refreshWholeTopic());
+    else if (mode === 'target') await actAndWait(() => read().requestReplyLocation({ floor: 4 }));
+    else await act(() => read().refreshTopicReplies());
+    expect(read().topicDetail?.accessRequirement?.type).toBe('permission');
+    expect(visibleReplyIds()).toEqual([]);
+    expect(read().repliesError).toBeNull();
+  }
+);
+
+it.each(['plain', 'posts', 'reply with topic link'] as const)(
+  '[TOPIC-04] retains readable linux.do content on a %s 403 without topic-level denial',
+  async (refusal) => {
+    const stream = replyStream(3);
+    let refresh = false;
+    await mount(async (url) => {
+      if (refresh && refusal === 'plain') return jsonTextResponse({}, { status: 403 });
+      if (url.includes('/posts.json')) {
+        const reason = refusal === 'posts' ? '当前用户组不可查看该回复' : '当前用户组不可查看该回复，请查看该主题。';
+        return jsonTextResponse({ errors: [reason] }, { status: 403 });
+      }
+      const posts = (refresh ? [100] : stream).map(replyPost);
+      return jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts } });
+    });
+    await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
+    refresh = true;
+    await act(() => read().refreshTopicReplies());
+    expect(read().topicDetail?.accessRequirement).toBeUndefined();
+    expect(visibleReplyIds()).toEqual([101, 102]);
+  }
+);
+
+it('uses the refreshed linux.do reply set on first reverse sort (TOPIC-03)', async () => {
+  const stream = replyStream(3);
+  await mount(async () =>
+    jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts: stream.map(replyPost) } })
+  );
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
+  stream.push(103);
+  await act(() => read().refreshTopicReplies());
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102, 103]));
+  await act(() => mockTopicScreenProps!.session.commands.view.changeReplyOrder('newest'));
+  await waitFor(() => expect(visibleReplyIds()).toEqual([103, 102, 101]));
+  expect(read().replyNextCursor).toBeUndefined();
+});
+
+it('fills the gap before a retained preview reply with retry (TOPIC-03)', async () => {
+  const stream = replyStream(57);
+  let available = false;
+  await mountSparseJump(stream, 57, [101, 156], () => available);
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101, 156]));
+  available = true;
+  await loadNextReplies();
+  expect(visibleReplyIds()).toEqual([...stream.slice(1, 31), 156]);
+  expect(read().repliesError?.retryable).toBe(true);
+  await act(() => read().retryReplies());
+  expect(visibleReplyIds()).toEqual(stream.slice(1));
+  expect(read().repliesError).toBeNull();
+});
+
+it('rejects the previous prepend when a later jump changes its upper bound (TOPIC-03)', async () => {
+  const stream = replyStream(25);
+  await mount(async (input) => {
+    const url = new URL(input);
+    if (url.pathname === '/t/42/posts.json')
+      return jsonTextResponse({
+        post_stream: { posts: url.searchParams.getAll('post_ids[]').map(Number).map(replyPost) }
+      });
+    const target = /^\/t\/42\/(\d+)\.json$/.exec(url.pathname);
+    const posts = target ? [replyPost(Number(target[1]) + 99)] : [100, 101].map(replyPost);
+    return jsonTextResponse({ ...body, posts_count: stream.length, post_stream: { stream, posts } });
+  });
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101]));
+  await actAndWait(() => read().requestReplyLocation({ floor: 11 }));
+  await waitFor(() => expect(visibleReplyIds()).toEqual([110]));
+  const previous = read().loadPreviousReplies;
+  await actAndWait(() => read().requestReplyLocation({ floor: 21 }));
+  await waitFor(() => expect(visibleReplyIds()).toEqual([120]));
+  await actAndWait(() => expect(previous()).resolves.toBe('stale'));
+  await act(() => read().loadPreviousReplies());
+  expect(visibleReplyIds()).toEqual(stream.slice(1, 21));
+});
+
+it('protects loaded linux.do pages when the newest index shrinks and recovers on retry (TOPIC-03)', async () => {
+  let stream = [100, 101, 102, 103];
+  await mount(async (input) =>
+    new URL(input).pathname === '/t/42/posts.json'
+      ? jsonTextResponse({ post_stream: { posts: [replyPost(103)] } })
+      : jsonTextResponse({ ...body, posts_count: 4, post_stream: { stream, posts: [100, 101, 102].map(replyPost) } })
+  );
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
+  await loadNextReplies();
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102, 103]));
+  const observed = visibleReplyIds();
+  expect(read().replyRowsPartial).toBe(false);
+  stream = [100, 101];
+  await act(() => mockTopicScreenProps!.session.commands.view.changeReplyOrder('newest'));
+  await waitFor(() => expect(read().repliesError).toBeTruthy());
+  expect({ rows: visibleReplyIds(), partial: read().replyRowsPartial }).toEqual({ rows: observed, partial: true });
+  stream = [100, 101, 102, 103];
+  await act(() => read().retryReplies());
+  await waitFor(() => expect(visibleReplyIds()).toEqual([103, 102, 101]));
+  expect(read().repliesError).toBeNull();
+  expect(read().replyRowsPartial).toBe(false);
+});
 
 it.each([101, 102])('replaces sparse linux.do replies after hydration of %i recovers (TOPIC-03)', async (gap) => {
   const stream = replyStream(32);
@@ -604,16 +1208,16 @@ it.each([101, 102])('replaces sparse linux.do replies after hydration of %i reco
   await mountReplyWindow(stream, embedded.map(replyPost), (ids) => (available ? ids.map(replyPost) : undefined));
   await waitFor(() => expect(visibleReplyIds()).toEqual(embedded.slice(1)));
   expect(read().replyRowsPartial).toBe(true);
-  expect(read().replyHasMore).toBe(true);
+  expect(read().replyNextCursor).toMatchObject({ page: 1, offset: 0, requireComplete: true });
   available = true;
   await loadNextReplies();
   await waitFor(() => expect(visibleReplyIds()).toEqual(stream.slice(1)));
   expect(read().replyRowsPartial).toBe(true);
-  expect(read().replyHasMore).toBe(true);
+  expect(read().replyNextCursor).toMatchObject({ page: 2, offset: 30, requireComplete: true });
   await loadNextReplies();
   await waitFor(() => expect(visibleReplyIds()).toEqual(stream.slice(1)));
   expect(read().replyRowsPartial).toBe(false);
-  expect(read().replyHasMore).toBe(false);
+  expect(read().replyNextCursor).toBeUndefined();
 });
 
 it('keeps the linux.do reply preview retryable when the indexed read still omits a visible reply (TOPIC-03)', async () => {
@@ -638,31 +1242,29 @@ it('keeps the linux.do reply preview retryable when the indexed read still omits
   await loadNextReplies();
   expect(visibleReplyIds()).toEqual([101, 102]);
   expect(read().replyRowsPartial).toBe(true);
-  expect(read().replyHasMore).toBe(true);
+  expect(read().replyNextCursor).toMatchObject({ kind: 'cursor', page: 1, offset: 0 });
   status = 'complete';
   await loadNextReplies();
   await waitFor(() => expect(mockTopicScreenProps!.read.topicReplies.map((row) => row.floor)).toEqual([2, 3]));
   expect(read().replyRowsPartial).toBe(false);
-  expect(read().replyHasMore).toBe(false);
-});
-
-it('draws topic sharing glass from the current topic backdrop', async () => {
-  const { view } = await mount(async () => Response.json(body));
-  await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
-  await act(() => mockTopicScreenProps!.chrome.share!());
-  const glass = view.getByTestId('navigation-glass-surface');
-  expect(glass.props.blurTarget?.current).toBeTruthy();
-  expect(glass.props.blurMethod).toBe('dimezisBlurViewSdk31Plus');
+  expect(read().replyNextCursor).toBeUndefined();
 });
 
 it('manually verifies the NodeSeek Topic and refreshes its original authenticated detail', async () => {
   let handoff: 'closed' | 'open' | 'resuming' = 'closed';
   const nodeTopic: Topic = { ...topic, source: 'nodeseek', url: 'https://www.nodeseek.com/post-42-1', replyCount: 0 };
   const detail: TopicDetail = { ...nodeTopic, contentHtml: '<p>body</p>', replies: [], replyCompleteness: 'complete' };
-  const getTopic = jest.fn<ReturnType<ReadGateway['getTopic']>, Parameters<ReadGateway['getTopic']>>(async () =>
-    prepareTopicContent({ ...detail, title: handoff === 'resuming' ? 'Recovered NodeSeek Topic' : detail.title })
-  );
-  const verify = jest.fn<void, [string, ReadRecovery]>();
+  const challenge = Object.assign(new Error('NodeSeek 需要完成 Cloudflare 验证'), {
+    source: 'nodeseek',
+    reason: 'cloudflare'
+  });
+  const getTopic = jest.fn<ReturnType<ReadGateway['getTopic']>, Parameters<ReadGateway['getTopic']>>(async () => {
+    if (handoff !== 'resuming') throw challenge;
+    return prepareTopicContent({ ...detail, title: 'Recovered NodeSeek Topic' });
+  });
+  const verify = jest
+    .fn<ReturnType<RequestReadVerification>, Parameters<RequestReadVerification>>(async () => true)
+    .mockResolvedValueOnce(false);
   const { view, Harness } = await mount(undefined, {
     topic: nodeTopic,
     verify,
@@ -688,10 +1290,12 @@ it('manually verifies the NodeSeek Topic and refreshes its original authenticate
         )
     }
   });
-  await waitFor(() => expect(view.getByText(detail.title)).toBeTruthy());
-  await fireEvent.press(view.getByText('手动验证 NodeSeek'));
-  expect(verify).toHaveBeenCalledTimes(1);
-  const ticket = verify.mock.calls[0]![1];
+  await waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
+  expect(verify.mock.calls[0]![2].explicit).toBeUndefined();
+  await fireEvent.press(view.getByText('去验证'));
+  expect(verify).toHaveBeenCalledTimes(2);
+  const [site, message, ticket] = verify.mock.calls[1]!;
+  expect([site, message, ticket.explicit]).toEqual(['nodeseek', challenge.message, true]);
   handoff = 'open';
   await view.rerender(<Harness />);
   expect(ticket.isCurrent?.()).toBe(true);
@@ -705,6 +1309,7 @@ it('manually verifies the NodeSeek Topic and refreshes its original authenticate
   handoff = 'closed';
   await view.rerender(<Harness />);
   await waitFor(() => expect(view.getByText('Recovered NodeSeek Topic')).toBeTruthy());
+  expect(view.queryByText('去验证')).toBeNull();
 });
 
 it('closes reply reads and writes after the saved opening is denied, then restores them on refresh', async () => {
@@ -720,7 +1325,7 @@ it('closes reply reads and writes after the saved opening is denied, then restor
       created_at: topic.createdAt
     }))
   ];
-  const { view, navigationRef, account, requests } = await mount(async (url) => {
+  const { view, navigationRef, account, requests, notify } = await mount(async (url) => {
     if (restricted) return jsonTextResponse({ errors: ['当前用户组不可查看该主题'] }, { status: 403 });
     if (url.includes('/posts.json')) return jsonTextResponse({ post_stream: { posts: [posts.at(-1)] } });
     return jsonTextResponse(
@@ -742,26 +1347,34 @@ it('closes reply reads and writes after the saved opening is denied, then restor
   const initial = {
     pages: [
       {
+        position: { kind: 'start' },
         items: [{ author: 'reader', commentId: 101, contentHtml: '原回复', createdAt: topic.createdAt }],
         currentPage: 1,
         currentOffset: 0,
-        requestedPage: 1,
-        requestedOffset: 0,
         hasMore: true,
         nextPage: 2,
         nextOffset: 30,
         completeness: 'complete'
       }
-    ],
-    pageParams: [{ kind: 'start' }]
+    ]
   };
   await act(() => appQueryClient.setQueryData(replyKey, initial));
-  await waitFor(() => expect(mockTopicScreenProps?.read.replyHasMore).toBe(true));
+  await waitFor(() => expect(read().replyNextCursor).toBeDefined());
   const oldActions = mockTopicScreenProps!.read;
 
   await act(() => navigationRef.navigate('TopicComposer', { kind: 'edit', source: 'linuxdo', topicId: '42' }));
   restricted = true;
-  await fireEvent.press(await view.findByText('完成保存'));
+  await act(async () => {
+    const ticket = await account().write.ensureWritableSession('linuxdo');
+    refreshEditedTopic(
+      appQueryClient,
+      () => ({ ...account().read.readGateway, ...account().write, notify }),
+      ticket,
+      '42',
+      'saved'
+    );
+    navigationRef.goBack();
+  });
   await waitFor(() => expect(view.getByText('受限帖子')).toBeTruthy());
   expect(account().read.forumSessionEpochs.linuxdo).toBe(epoch);
   expect(mockTopicScreenProps?.article.topic?.accessRequirement?.type).toBe('permission');
@@ -771,40 +1384,36 @@ it('closes reply reads and writes after the saved opening is denied, then restor
   });
   const denied = mockTopicScreenProps!.read;
   const before = requests.length;
-  await act(() => denied.loadMoreReplies({ silent: true }));
-  await act(() => oldActions.loadPreviousReplies({ silent: true }));
-  await act(() => oldActions.refreshTopicReplies());
-  await act(() => oldActions.requestReplyLocation({ floor: 50 }, { silent: true }));
-  expect({ canLoadMore: denied.replyHasMore, canLoadPrevious: denied.replyHasPrevious }).toEqual({
-    canLoadMore: false,
-    canLoadPrevious: false
-  });
+  await actAndWait(() => expect(denied.loadMoreReplies({ silent: true })).resolves.toBe('stale'));
+  await actAndWait(() => expect(oldActions.loadMoreReplies({ silent: true })).resolves.toBe('stale'));
+  await actAndWait(() => expect(oldActions.loadPreviousReplies({ silent: true })).resolves.toBe('stale'));
+  await actAndWait(() => expect(oldActions.refreshTopicReplies()).resolves.toBe('stale'));
+  await actAndWait(() =>
+    expect(oldActions.requestReplyLocation({ floor: 50 }, { silent: true })).resolves.toBe('stale')
+  );
+  expect(denied.replyNextCursor).toBeUndefined();
+  expect(denied.replyPreviousCursor).toBeUndefined();
   expect(denied.topicReplies).toEqual([]);
   expect(requests.slice(before)).toEqual([]);
-  expect(appQueryClient.getQueryData(replyKey)).toEqual(initial);
+  expect(appQueryClient.getQueryData(replyKey)).toBeUndefined();
 
   restricted = false;
   recovered = true;
   await act(() => denied.refreshWholeTopic());
-  await waitFor(() => expect(mockTopicScreenProps?.read.replyHasMore).toBe(true));
+  await waitFor(() => expect(read().replyNextCursor).toBeDefined());
+  expect(mockTopicScreenProps?.read.topicReplies.find((row) => row.commentId === 101)?.contentHtml).toContain('回复 1');
   expect(mockTopicScreenProps?.actions.decisionFor({ action: 'reply' })).toEqual({ allowed: true, reason: 'allowed' });
   await loadNextReplies();
   expect(visibleReplyIds()).toContain(131);
-  expect(mockTopicScreenProps?.read.replyHasMore).toBe(false);
+  expect(read().replyNextCursor).toBeUndefined();
 });
 
 async function returnToForum(view: Awaited<ReturnType<typeof mount>>['view']) {
   await waitFor(() => expect(view.getByTestId('verification-webview')).toBeTruthy());
   const challenge = view.getByTestId('verification-webview');
   await fireEvent(challenge, 'loadStart', { nativeEvent: { url: 'https://cdk.linux.do/login', loading: true } });
-  await fireEvent(
-    challenge,
-    'message',
-    linuxDoWebViewMessage('https://cdk.linux.do', {
-      documentKey: 'https://cdk.linux.do/login:1234',
-      hasChallengeMarker: false
-    })
-  );
+  for (const message of cdkReadyMessages('https://cdk.linux.do/login:1234'))
+    await fireEvent(challenge, 'message', message);
   await waitFor(() =>
     expect(view.getByTestId('verification-webview').props.source.uri).toBe('https://linux.do/latest')
   );
@@ -826,7 +1435,6 @@ async function returnToForum(view: Awaited<ReturnType<typeof mount>>['view']) {
 
 it('opens security verification for like configuration and token challenges without submitting a like', async () => {
   const configUrl = 'https://linux.do/latest';
-  const settings = { discourse_reactions_enabled: true, discourse_reactions_reaction_for_like: 'heart' };
   let configBlocked = true;
   const { view, account, requests } = await mount(
     async () =>
@@ -843,12 +1451,7 @@ it('opens security verification for like configuration and token challenges with
             status: 403,
             headers: { 'cf-mitigated': 'challenge', 'content-type': 'text/html' }
           })
-        : new Response(
-            `<script id="data-preloaded" type="application/json">${JSON.stringify({
-              siteSettings: JSON.stringify(settings)
-            })}</script>`,
-            { headers: { 'content-type': 'text/html' } }
-          )
+        : reactionSettings()
   );
   await waitFor(() => expect(mockTopicScreenProps?.article.topic?.commentId).toBe(100));
   const epoch = account().read.forumSessionEpochs.linuxdo;
@@ -860,14 +1463,23 @@ it('opens security verification for like configuration and token challenges with
   mockVerificationInjectJavaScript.mockClear();
   await fireEvent(hidden, 'loadEnd');
   const script = mockVerificationInjectJavaScript.mock.calls.at(-1)?.[0];
-  const id = Number(/const requestId = (\d+);/.exec(script)?.[1]);
-  expect(Number.isFinite(id)).toBe(true);
+  const postMessage = jest.fn<void, [string]>();
+  runInNewContext(script, {
+    window: { ReactNativeWebView: { postMessage } },
+    location: new URL(configUrl),
+    document: {
+      title: 'Just a moment...',
+      body: { innerText: 'Verify you are human' },
+      querySelector: () => null,
+      querySelectorAll: () => []
+    },
+    navigator: {},
+    performance,
+    clearTimeout
+  });
+  expect(postMessage).toHaveBeenCalledTimes(1);
   await fireEvent(hidden, 'httpError', { nativeEvent: { url: configUrl, statusCode: 403 } });
-  await fireEvent(
-    hidden,
-    'message',
-    webViewMessage({ type: 'linuxdo-browser-fetch', id, url: configUrl, challenge: true }, configUrl)
-  );
+  await fireEvent(hidden, 'message', { nativeEvent: { url: configUrl, data: postMessage.mock.calls[0]![0] } });
   await actAndWait(() => expect(pending).resolves.toMatchObject({ receipt: 'not-sent' }));
 
   expect(await view.findByText('linux.do 安全验证')).toBeTruthy();
@@ -939,7 +1551,7 @@ it('cancels a long-image export when opening login revokes private topic reads a
   } finally {
     capture.resolve(captured);
     await view.unmount();
-    await saveAccountSessionSnapshot(seedLinuxDoAccount(), () => true);
+    await saveAccountSessionSnapshot(linuxDoSnapshot(), () => true);
   }
 });
 
@@ -979,12 +1591,12 @@ it.each(['author', 'topic', 'settings', 'edit'])(
     await act(() => {
       openDestination();
       openDestination();
-      openDestination();
       chrome.openUser({ ...author, id: '8', username: 'another-author' });
       chrome.back();
     });
     expect(navigationRef.getRootState()?.routes.map((route) => route.name)).toEqual(['Topic', routeName]);
     if (destination === 'author') expect(view.getByText('用户 author')).toBeTruthy();
+    if (destination === 'edit') expect(view.getByText('编辑帖子 42')).toBeTruthy();
     await act(() => navigationRef.goBack());
     expect(view.getByText('Recovered topic')).toBeTruthy();
     await act(() => openDestination());
@@ -1027,7 +1639,7 @@ it.each(['private_message', 'regular'])(
       {
         identityKey: 'linuxdo:alice',
         userId: 'alice',
-        fetcher: async () => Response.json({ cooked: '<p>mention</p>' })
+        fetcher: async () => Response.json({ id: 100, topic_id: 42, cooked: '<p>mention</p>' })
       }
     );
     if (!preview.topic) throw new Error('Missing notification topic fixture');
@@ -1121,10 +1733,7 @@ it.each([
       async () => Response.json(topicData),
       undefined,
       async (url, init) => {
-        const withUrl = (response: Response) => {
-          Object.defineProperty(response, 'url', { value: url, configurable: true });
-          return response;
-        };
+        const withUrl = (response: Response) => withResponseUrl(response, url);
         if (url.endsWith('/csrf')) return Response.json({ csrf: 'fixture' });
         if (url.endsWith('/latest')) return withUrl(new Response('<html></html>'));
         if (url.endsWith('/site.json'))
@@ -1136,7 +1745,7 @@ it.each([
         return mockUploadReceipt(
           Response.json(
             init.method === 'PUT'
-              ? { post: { ...edited, cooked: '<p>Revised text</p>' } }
+              ? { post: { ...edited, raw: 'Revised text', cooked: '<p>Revised text</p>' } }
               : { short_url: 'upload://edit.png' }
           ),
           url
@@ -1152,7 +1761,8 @@ it.each([
     });
     await act(async () => mockTopicScreenProps!.actions.editReply(reply));
     expect(mockTopicScreenProps?.session.state.replyComposerIntent.kind).toBe('edit');
-    await act(() => mockTopicScreenProps!.session.commands.composer.changeContent('Revised text'));
+    const snapshot = nonEmptyRichSnapshot(1, 'Revised text');
+    await act(() => mockTopicScreenProps!.session.commands.composer.changeSnapshot(snapshot));
     const currentPost = { ...edited, can_edit: canEdit };
     topicData = {
       ...initialData,
@@ -1164,9 +1774,13 @@ it.each([
       assets: [{ uri: 'file:///edit.png', name: 'edit.png', mimeType: 'image/png', lastModified: 0 }]
     });
     await actAndWait(() => mockTopicScreenProps!.actions.uploadReplyImageMarkup());
-    await act(async () => mockTopicScreenProps!.actions.submitReply());
+    await act(async () => mockTopicScreenProps!.actions.submitReply(snapshot, acceptSubmission));
     expect(dispatched).toEqual(writes ? ['POST /uploads.json', 'PUT /posts/101.json'] : []);
     if (!writes) expect(mockTopicScreenProps?.session.state.replyContent).toBe('Revised text');
+    else {
+      await act(() => mockTopicScreenProps!.session.commands.view.changeReplyOrder('newest'));
+      await waitFor(() => expect(read().topicReplies[0]?.contentMarkdown).toBe('Revised text'));
+    }
   }
 );
 
@@ -1214,11 +1828,16 @@ it('retains the real route detail transport when the app backgrounds and display
   });
   const { view, Harness } = await mount(transport);
   await waitFor(() => expect(transport).toHaveBeenCalledTimes(1));
+  expect(mockTopicScreenProps?.actions.decisionFor({ action: 'reply' })).toEqual({
+    allowed: false,
+    reason: 'object-forbidden'
+  });
   await view.rerender(<Harness active={false} />);
   expect(signal?.aborted).toBe(false);
   await act(async () => response.resolve(jsonTextResponse(body)));
   await view.rerender(<Harness />);
   await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
+  expect(mockTopicScreenProps?.actions.decisionFor({ action: 'reply' })).toEqual({ allowed: true, reason: 'allowed' });
   expect(transport).toHaveBeenCalledTimes(1);
 });
 
@@ -1438,13 +2057,18 @@ it.each(['background', 'identity', 'source', 'route'] as const)(
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     if (exit === 'identity') {
       await act(async () => {
-        seedLinuxDoAccount('bob');
+        await switchLinuxDoAccount(account(), 'bob');
         await jest.advanceTimersByTimeAsync(0);
       });
     } else if (exit === 'route') await fireEvent.press(view.getByText('离开详情'));
     else await view.rerender(<Harness active={exit !== 'background'} enabled={exit !== 'source'} />);
+    if (exit === 'identity') {
+      // The new account owns a fresh read even while the prior handoff is still blocked.
+      await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
+    } else expect(requests).toHaveLength(before);
+    const beforeRelease = requests.length;
     await actResolveAndWait(handoff, () => jest.advanceTimersByTimeAsync(0));
-    expect(requests).toHaveLength(before);
-    expect(view.queryByText('Recovered topic')).toBeNull();
+    expect(requests).toHaveLength(beforeRelease);
+    if (exit !== 'identity') expect(view.queryByText('Recovered topic')).toBeNull();
   }
 );

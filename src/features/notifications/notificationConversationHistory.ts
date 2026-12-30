@@ -10,6 +10,7 @@ type History = {
   messages: NotificationMessage[];
   earlier: HistoryEdge;
   later?: HistoryEdge;
+  latestWindow?: { olderCursor: string | null; size: number };
 };
 type PageRequest = Readonly<{
   controller: AbortController;
@@ -20,7 +21,7 @@ type PageRequest = Readonly<{
 type Request = Readonly<{ controller: AbortController; kind: 'reset' }> | PageRequest;
 type Work =
   { kind: 'idle' } | { kind: 'loading'; request: Request } | { kind: 'awaiting-commit'; request: PageRequest };
-type Snapshot = Readonly<{ history: History | undefined; busy: boolean; error: string }>;
+export type ConversationHistoryView = Readonly<{ history: History | undefined; busy: boolean; error: string }>;
 
 function uniqueMessages(...pages: NotificationMessage[][]) {
   const byId = new Map<string, NotificationMessage>();
@@ -40,7 +41,9 @@ function initialHistory(
     sessionEpoch,
     messages,
     earlier: { cursor: olderCursor, consumedCursors: [] },
-    ...(newerCursor !== undefined ? { later: { cursor: newerCursor, consumedCursors: [] } } : {})
+    ...(newerCursor !== undefined
+      ? { later: { cursor: newerCursor, consumedCursors: [] } }
+      : { latestWindow: { olderCursor, size: messages.length } })
   };
 }
 
@@ -49,21 +52,33 @@ function mergeMessageWindow(
   start: number,
   messages: NotificationMessage[],
   olderCursor: string | null,
-  newerCursor?: string | null
+  newerCursor?: string | null,
+  privatePostIds?: ReadonlySet<number>
 ) {
   const end = newerCursor == null ? -1 : current.messages.findIndex((message) => message.id === messages.at(-1)?.id);
   const keepEarlier = start >= 0 && (newerCursor === undefined || olderCursor !== null);
   const keepLater = end >= 0;
   const ids = new Set(messages.map((message) => message.id));
-  const earlier = keepEarlier ? current.messages.slice(0, start).filter((message) => !ids.has(message.id)) : [];
+  // A shifted window can overlap the previous one even when its old first post was removed.
+  const earlier = keepEarlier
+    ? current.messages
+        .slice(0, start)
+        .filter(({ id }) => !ids.has(id) && (!privatePostIds || privatePostIds.has(Number(id))))
+    : [];
   const later = keepLater ? current.messages.slice(end + 1).filter((message) => !ids.has(message.id)) : [];
-  const next = initialHistory(current.sessionEpoch, uniqueMessages(earlier, messages, later), olderCursor, newerCursor);
-  if (keepEarlier && current.earlier.consumedCursors.length) next.earlier = current.earlier;
+  const next = initialHistory(current.sessionEpoch, messages, olderCursor, newerCursor);
+  next.messages = uniqueMessages(earlier, messages, later);
+  if (
+    keepEarlier &&
+    current.earlier.consumedCursors.length &&
+    (!privatePostIds || !current.earlier.cursor || privatePostIds.has(Number(current.earlier.cursor)))
+  )
+    next.earlier = current.earlier;
   if (keepLater && current.later?.consumedCursors.length) next.later = current.later;
   return next;
 }
 
-export function createNotificationConversationHistory() {
+export function createNotificationConversationHistory(render: (view: ConversationHistoryView) => void) {
   let history: History | undefined;
   let committed: History | undefined;
   // Only extend the index for disjoint pages. Overlaps still need first position / last value semantics.
@@ -79,10 +94,13 @@ export function createNotificationConversationHistory() {
   }
   let work: Work = { kind: 'idle' };
   let error = '';
-  let snapshot: Snapshot = { history, busy: false, error };
+  function publish(next: Work = work) {
+    work = next;
+    render({ history, busy: work.kind !== 'idle', error });
+  }
   const owns = (controller: AbortController) =>
     work.kind !== 'idle' && work.request.controller === controller && !controller.signal.aborted;
-  const cancel = () => {
+  const abort = () => {
     if (work.kind !== 'idle') work.request.controller.abort();
     work = { kind: 'idle' };
   };
@@ -97,8 +115,8 @@ export function createNotificationConversationHistory() {
       cursor: edge.cursor,
       consumedCursors: edge.consumedCursors
     };
-    work = { kind: 'loading', request };
     error = '';
+    publish({ kind: 'loading', request });
     return request;
   };
   const receivePage = (
@@ -118,53 +136,58 @@ export function createNotificationConversationHistory() {
       messages: extend(history.messages, messages, kind),
       [kind]: { cursor, consumedCursors, blocked: repeated }
     };
-    work = { kind: 'awaiting-commit', request };
+    publish({ kind: 'awaiting-commit', request });
   };
   return {
     owns,
-    cancel,
+    cancel() {
+      if (work.kind === 'idle') return;
+      abort();
+      publish();
+    },
     beginPage,
     get committed() {
       return committed;
-    },
-    get pending() {
-      return work.kind !== 'idle';
-    },
-    get snapshot() {
-      const busy = work.kind !== 'idle';
-      if (snapshot.history !== history || snapshot.busy !== busy || snapshot.error !== error)
-        snapshot = { history, busy, error };
-      return snapshot;
     },
     observedCommit(value: History | undefined) {
       committed = value;
       if (work.kind === 'awaiting-commit') {
         const cursors = value?.[work.request.kind]?.consumedCursors;
-        if (cursors?.at(-1) === work.request.cursor) work = { kind: 'idle' };
+        if (cursors?.at(-1) === work.request.cursor) publish({ kind: 'idle' });
       }
     },
     resetScope() {
-      cancel();
+      abort();
       messageIds = undefined;
       history = undefined;
       committed = undefined;
       error = '';
+      publish();
     },
     latest(
       sessionEpoch: number,
       messages: NotificationMessage[],
       olderCursor: string | null,
-      newerCursor?: string | null
+      newerCursor?: string | null,
+      privatePostIds?: ReadonlySet<number>
     ) {
       messageIds = undefined;
       const current = history?.sessionEpoch === sessionEpoch ? history : undefined;
       const resetting = work.kind !== 'idle' && work.request.kind === 'reset';
-      const start = current?.messages.findIndex((message) => message.id === messages[0]?.id) ?? -1;
+      // A private-message cursor denotes the raw window, even when deleted posts no longer render.
+      // Prepending older pages changes the visible prefix, but not the size of the previous latest window.
+      const previousWindow = newerCursor === undefined ? current?.latestWindow : undefined;
+      const start =
+        current && previousWindow && previousWindow.olderCursor === olderCursor
+          ? current.messages.length - previousWindow.size
+          : (current?.messages.findIndex(
+              (message) => message.id === messages[0]?.id || (newerCursor === undefined && message.id === olderCursor)
+            ) ?? -1);
       if (current && !resetting && (newerCursor === undefined ? start >= 0 : current.later)) {
-        history = mergeMessageWindow(current, start, messages, olderCursor, newerCursor);
+        history = mergeMessageWindow(current, start, messages, olderCursor, newerCursor, privatePostIds);
       } else {
         if (newerCursor === undefined && current?.messages.length && !resetting) {
-          cancel();
+          abort();
           const ids = new Set(messages.map((message) => message.id));
           error = current.messages.some((message) => ids.has(message.id))
             ? '最新消息范围已变化，已重新从最新消息开始；可继续加载更早消息。'
@@ -180,7 +203,7 @@ export function createNotificationConversationHistory() {
             ? edge?.cursor !== work.request.cursor
             : !edge?.consumedCursors.includes(work.request.cursor))
         )
-          cancel();
+          abort();
       }
       const tail = history.later;
       const lastPage = tail?.consumedCursors.at(-1);
@@ -191,9 +214,10 @@ export function createNotificationConversationHistory() {
           cursor: lastPage,
           consumedCursors: tail.consumedCursors.slice(0, -1)
         };
-        work = { kind: 'loading', request };
+        publish({ kind: 'loading', request });
         return request;
       }
+      publish();
     },
     receivedEarlier(controller: AbortController, page: NotificationMessagePage) {
       receivePage(controller, page.messages, page.olderCursor, 'earlier');
@@ -204,8 +228,8 @@ export function createNotificationConversationHistory() {
     beginReset() {
       if (work.kind !== 'idle') return null;
       const request = { controller: new AbortController(), kind: 'reset' as const };
-      work = { kind: 'loading', request };
       error = '';
+      publish({ kind: 'loading', request });
       return request;
     },
     receivedReset(
@@ -224,7 +248,7 @@ export function createNotificationConversationHistory() {
       if (owns(controller)) error = message;
     },
     finished(controller: AbortController) {
-      if (work.kind === 'loading' && work.request.controller === controller) work = { kind: 'idle' };
+      if (work.kind === 'loading' && work.request.controller === controller) publish({ kind: 'idle' });
     }
   };
 }

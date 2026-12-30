@@ -6,7 +6,8 @@ import type {
   NodeSeekCreditPage,
   NodeSeekStardustCreditPage
 } from '@/domain/forum/accountData';
-import { isRecord, toIsoString } from '@/domain/forum/html';
+import { toIsoString } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import { fetchNodeSeekJson, fetchNodeSeekTextResult, getNodeSeekProfileRecord, type NodeSeekOptions } from './reader';
@@ -42,7 +43,7 @@ function timestamp(value: unknown) {
 
 function accountOptions(options: AccountDataOptions): NodeSeekOptions {
   if (!/^\d+$/.test(options.userId)) throw new Error('NodeSeek 账号数据需要数字用户 ID');
-  return { ...options, browserFetchIntent: { owner: 'user', priority: 'foreground' } };
+  return options;
 }
 
 export async function getNodeSeekAccountOverview(

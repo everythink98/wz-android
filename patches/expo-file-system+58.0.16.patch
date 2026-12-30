@@ -1,21 +1,23 @@
 diff --git a/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/DownloadResponse.kt b/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/DownloadResponse.kt
 new file mode 100644
-index 0000000..85732b9
+index 0000000..e47e92a
 --- /dev/null
 +++ b/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/DownloadResponse.kt
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,102 @@
 +package expo.modules.filesystem
 +
++import android.net.Uri
 +import expo.modules.filesystem.unifiedfile.JavaFile
 +import expo.modules.filesystem.unifiedfile.UnifiedFileInterface
 +import expo.modules.kotlin.exception.CodedException
 +import okhttp3.Response
-+import java.io.FileOutputStream
++import java.io.File
 +import java.io.IOException
 +import java.io.RandomAccessFile
 +
 +internal class DownloadRangeException : CodedException("Invalid download byte range")
 +internal class DownloadRangeNotSatisfiableException : CodedException("Download byte range is no longer available")
++internal data class DownloadResult(val written: Long, val replacement: JavaFile?)
 +
 +/** Validates the response before touching the destination; settles only after both streams close. */
 +internal fun writeDownloadResponse(
@@ -25,7 +27,32 @@ index 0000000..85732b9
 +  offset: Long,
 +  stopped: () -> Boolean,
 +  progress: (Long, Long) -> Unit
-+): Long? = response.use { resp ->
++): DownloadResult? {
++  // A server may ignore Range. Only the caller can verify that a complete 200 is the expected file.
++  var replacement: JavaFile? = null
++  try {
++    val written = response.use { resp ->
++      if (isResume && offset > 0 && resp.code == 200 && destination is JavaFile) {
++        val candidate = JavaFile(Uri.fromFile(File(destination.path + ".replacement")))
++        if (!candidate.createNewFile()) throw IOException("Download replacement already exists")
++        replacement = candidate
++      }
++      writeBody(resp, replacement ?: destination, isResume, offset, stopped, progress)
++    } ?: return null
++    return DownloadResult(written, replacement).also { replacement = null }
++  } finally {
++    replacement?.delete()
++  }
++}
++
++private fun writeBody(
++  resp: Response,
++  destination: UnifiedFileInterface,
++  isResume: Boolean,
++  offset: Long,
++  stopped: () -> Boolean,
++  progress: (Long, Long) -> Unit
++): Long? {
 +  if (resp.code == 416) throw DownloadRangeNotSatisfiableException()
 +  if (!resp.isSuccessful) throw UnableToDownloadException("HTTP ${resp.code}")
 +  if (resp.code != 200 && resp.code != 206) throw DownloadRangeException()
@@ -53,8 +80,6 @@ index 0000000..85732b9
 +    if (append) {
 +      if (offset < 0 || offset > destination.length()) throw DownloadRangeException()
 +      RandomAccessFile(destination, "rw").use { it.setLength(offset) }
-+    } else {
-+      FileOutputStream(destination, false).use { }
 +    }
 +  } else if (append && destination.length() != offset) {
 +    throw DownloadRangeException()
@@ -68,7 +93,10 @@ index 0000000..85732b9
 +        val count = input.read(buffer)
 +        if (count == -1) break
 +        if (stopped()) return null
-+        if (total >= 0 && count.toLong() > total - written) throw DownloadRangeException()
++        if (total >= 0 && count.toLong() > total - written) {
++          if (resp.code == 206) throw DownloadRangeException()
++          throw IOException("Download exceeded the expected length")
++        }
 +        output.write(buffer, 0, count)
 +        written += count
 +        progress(written, total)
@@ -76,13 +104,13 @@ index 0000000..85732b9
 +    }
 +  }
 +  if (total >= 0 && written != total) throw IOException("Download ended before the expected length")
-+  written
++  return written
 +}
 diff --git a/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/FileSystemDownloadTask.kt b/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/FileSystemDownloadTask.kt
-index bbf9712..2c6170f 100644
+index bbf9712..1029b95 100644
 --- a/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/FileSystemDownloadTask.kt
 +++ b/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/FileSystemDownloadTask.kt
-@@ -6,6 +6,7 @@ import com.facebook.react.modules.network.OkHttpClientProvider
+@@ -6,6 +6,7 @@
  import expo.modules.filesystem.unifiedfile.JavaFile
  import expo.modules.filesystem.unifiedfile.SAFDocumentFile
  import expo.modules.filesystem.unifiedfile.UnifiedFileInterface
@@ -90,7 +118,7 @@ index bbf9712..2c6170f 100644
  import expo.modules.kotlin.records.Field
  import expo.modules.kotlin.records.Record
  import expo.modules.kotlin.services.FilePermissionService
-@@ -18,10 +19,7 @@ import okhttp3.Call
+@@ -18,10 +19,7 @@
  import okhttp3.Callback
  import okhttp3.Request
  import okhttp3.Response
@@ -101,7 +129,7 @@ index bbf9712..2c6170f 100644
  import java.net.URI
  import java.net.URLConnection
  import java.util.concurrent.TimeUnit
-@@ -43,31 +41,47 @@ class DownloadTaskOptions : Record {
+@@ -43,31 +41,47 @@
   */
  class FileSystemDownloadTask : SharedObject() {
    companion object {
@@ -115,11 +143,6 @@ index bbf9712..2c6170f 100644
    }
  
 -  private var call: Call? = null
--
--  @Volatile private var isPausing = false
--
--  @Volatile private var isCancelling = false
--  private var destinationFile: UnifiedFileInterface? = null
 +  private enum class StopRequest { NONE, PAUSE, CANCEL }
 +  private class Transfer {
 +    @Volatile var call: Call? = null
@@ -127,13 +150,17 @@ index bbf9712..2c6170f 100644
 +    @Volatile var destinationFile: UnifiedFileInterface? = null
 +    @Volatile var bytesWritten = 0L
 +    var lastProgressTime = 0L
-+
+ 
+-  @Volatile private var isPausing = false
 +    fun stop(request: StopRequest) {
 +      stopRequest = request
 +      call?.cancel()
 +    }
 +  }
  
+-  @Volatile private var isCancelling = false
+-  private var destinationFile: UnifiedFileInterface? = null
+-
 -  @Volatile private var bytesWritten = 0L
 -  private var lastProgressTime: Long = 0
 +  @Volatile private var nextTransfer = Transfer()
@@ -163,7 +190,7 @@ index bbf9712..2c6170f 100644
  
      val requestBuilder = Request.Builder().url(url.toString())
  
-@@ -77,12 +91,12 @@ class FileSystemDownloadTask : SharedObject() {
+@@ -77,12 +91,12 @@
  
      val request = requestBuilder.build()
  
@@ -179,7 +206,7 @@ index bbf9712..2c6170f 100644
      // Use the file's on-disk length rather than the in-memory bytesWritten counter,
      // which may be ahead of what was actually flushed. A too-low offset is safe because
      // resume() truncates the file to the offset before appending — we just re-download
-@@ -90,22 +104,19 @@ class FileSystemDownloadTask : SharedObject() {
+@@ -90,22 +104,19 @@
      // would extend the file with zeros, corrupting the download.
      // For SAF-backed files, DocumentFile.length() metadata may lag behind the actual
      // written bytes, but this is still safe — worst case we re-download a small amount.
@@ -207,7 +234,7 @@ index bbf9712..2c6170f 100644
  
      val requestBuilder = Request.Builder().url(url.toString())
  
-@@ -117,20 +128,19 @@ class FileSystemDownloadTask : SharedObject() {
+@@ -117,20 +128,19 @@
  
      val request = requestBuilder.build()
  
@@ -232,7 +259,7 @@ index bbf9712..2c6170f 100644
      request: Request,
      destination: UnifiedFileInterface,
      isResume: Boolean,
-@@ -151,145 +161,72 @@ class FileSystemDownloadTask : SharedObject() {
+@@ -151,145 +161,79 @@
          }
        }
  
@@ -279,30 +306,35 @@ index bbf9712..2c6170f 100644
 -                safeResumeWithException(DownloadCancelledException())
 -              } else {
 -                safeResumeWithException(UnableToDownloadException(e.message ?: "Download failed"))
++          var replacement: JavaFile? = null
 +          try {
-+            val written = writeDownloadResponse(response, destination, isResume, offset,
++            val result = writeDownloadResponse(response, destination, isResume, offset,
 +              stopped = { transfer.stopRequest != StopRequest.NONE },
 +              progress = { count, total -> emitProgress(transfer, count, total) }
 +            )
-+            when (transfer.stopRequest) {
++            replacement = result?.replacement
++            val stop = transfer.stopRequest
++            if (stop != StopRequest.NONE) replacement?.delete()
++            when (stop) {
 +              StopRequest.CANCEL -> safeResumeWithException(DownloadCancelledException())
 +              StopRequest.PAUSE -> safeResume(null)
 +              StopRequest.NONE -> {
-+                if (written != null) {
++                if (result != null) {
 +                  appendedRange = isResume && offset > 0 && response.code == 206
-+                  emitProgress(transfer, written, written)
++                  emitProgress(transfer, result.written, result.written, completed = true)
 +                }
-+                safeResume(if (written == null) null else destination.uri.toString())
++                safeResume(if (result == null) null else (replacement ?: destination).uri.toString())
                }
 -            } catch (e: Exception) {
 -              safeResumeWithException(UnableToDownloadException(e.message ?: "Download failed"))
-+            }
+             }
 +          } catch (e: Exception) {
++            replacement?.delete()
 +            when (transfer.stopRequest) {
 +              StopRequest.PAUSE -> safeResume(null)
 +              StopRequest.CANCEL -> safeResumeWithException(DownloadCancelledException())
 +              StopRequest.NONE -> safeResumeWithException(if (e is CodedException) e else UnableToDownloadException(e.message ?: "Download failed"))
-             }
++            }
            }
          }
        })
@@ -310,11 +342,13 @@ index bbf9712..2c6170f 100644
        continuation.invokeOnCancellation {
 -        if (!isPausing) {
 -          cancel()
--        }
--      }
--    }
--  }
--
++        if (transfer.stopRequest != StopRequest.PAUSE) {
++          transfer.stop(StopRequest.CANCEL)
+         }
+       }
+     }
+   }
+ 
 -  private inline fun processDownloadResponse(
 -    resp: Response,
 -    destination: UnifiedFileInterface,
@@ -363,11 +397,9 @@ index bbf9712..2c6170f 100644
 -          bytesWritten = totalBytesWritten
 -
 -          emitProgress(totalBytesWritten, totalBytes)
-+        if (transfer.stopRequest != StopRequest.PAUSE) {
-+          transfer.stop(StopRequest.CANCEL)
-         }
-       }
-     }
+-        }
+-      }
+-    }
 -
 -    // Reset throttle to guarantee final progress fires
 -    lastProgressTime = 0
@@ -375,8 +407,8 @@ index bbf9712..2c6170f 100644
 -    emitProgress(bytesWritten, bytesWritten)
 -
 -    onComplete(destination.uri.toString())
-   }
- 
+-  }
+-
 -  private fun prepareDestinationForWrite(
 -    destination: UnifiedFileInterface,
 -    append: Boolean,
@@ -411,11 +443,13 @@ index bbf9712..2c6170f 100644
 -  }
 -
 -  private fun emitProgress(bytesWritten: Long, totalBytes: Long) {
-+  private fun emitProgress(transfer: Transfer, bytesWritten: Long, totalBytes: Long) {
++  private fun emitProgress(transfer: Transfer, bytesWritten: Long, totalBytes: Long, completed: Boolean = false) {
 +    transfer.bytesWritten = bytesWritten
++    // A pause can still read this offset. Only report completion after both streams close.
++    if (!completed && bytesWritten == totalBytes) return
      val currentTime = System.currentTimeMillis()
 -    val shouldEmit = currentTime - lastProgressTime >= progressThrottleInterval.inWholeMilliseconds || bytesWritten == totalBytes
-+    val shouldEmit = currentTime - transfer.lastProgressTime >= progressThrottleInterval.inWholeMilliseconds || bytesWritten == totalBytes
++    val shouldEmit = completed || currentTime - transfer.lastProgressTime >= progressThrottleInterval.inWholeMilliseconds
  
      if (shouldEmit) {
 -      lastProgressTime = currentTime
@@ -423,7 +457,7 @@ index bbf9712..2c6170f 100644
        emit(
          "progress",
          mapOf(
-@@ -310,18 +247,6 @@ val URI.filename: String
+@@ -310,18 +254,6 @@
      return filename.ifBlank { "download" }
    }
  
@@ -493,30 +527,3 @@ index 2a1a22c..11c9259 100644
      /**
       * @hidden
       */
-diff --git a/node_modules/expo-file-system/src/NetworkTasks.ts b/node_modules/expo-file-system/src/NetworkTasks.ts
-index d66946f..f63df9d 100644
---- a/node_modules/expo-file-system/src/NetworkTasks.ts
-+++ b/node_modules/expo-file-system/src/NetworkTasks.ts
-@@ -254,6 +254,10 @@ export class DownloadTask {
-     return this._state;
-   }
- 
-+  get appendedRange(): boolean {
-+    return this._state === 'completed' && this._nativeTask.appendedRange === true;
-+  }
-+
-   /**
-    * Acknowledges that processing this successful download has finished.
-    * Requires `deferBackgroundSessionCompletion`. Call after `downloadAsync()` or `resumeAsync()`
-diff --git a/node_modules/expo-file-system/src/internal/NativeFileSystem.types.ts b/node_modules/expo-file-system/src/internal/NativeFileSystem.types.ts
-index 8d97f46..f9957ef 100644
---- a/node_modules/expo-file-system/src/internal/NativeFileSystem.types.ts
-+++ b/node_modules/expo-file-system/src/internal/NativeFileSystem.types.ts
-@@ -376,6 +376,7 @@ export declare class FileSystemUploadTask extends SharedObject<UploadTaskEvents>
-  * @hidden
-  */
- export declare class FileSystemDownloadTask extends SharedObject<DownloadTaskEvents> {
-+  readonly appendedRange?: boolean;
-   /**
-    * @hidden
-    */

@@ -8,6 +8,7 @@ import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 import {
   topicDraftSourceSchema,
   editableTopicFieldsSchema,
+  normalizedTopicEditInputSchema,
   topicDraftTargetSchema,
   topicDraftSchema,
   topicSubmissionResultSchema,
@@ -80,8 +81,12 @@ async function connect() {
           );
         }
       } else if (version !== 2) throw new Error('草稿数据库版本无法识别，未修改原记录。');
+      await requireSqliteTables(
+        db,
+        [...targetTables, 'topic_creation_preferences'],
+        '草稿数据库不完整，未清理原记录。'
+      );
     });
-    await requireSqliteTables(db, [...targetTables, 'topic_creation_preferences'], '草稿数据库不完整，未清理原记录。');
     return db;
   } catch (error) {
     await db.closeAsync();
@@ -187,6 +192,28 @@ export function loadTopicDraft(source: TopicCreationSource, identityKey: string,
   return enqueue(async () => readDraft(await database(), source, identityKey, target));
 }
 
+// The site picker only needs the edit time. Hydration validates the selected document separately.
+export function readCreationDraftTime(source: TopicCreationSource, identityKey: string) {
+  return enqueue(async () => {
+    account(source, identityKey);
+    const db = await database();
+    const row = await db.getFirstAsync<{ updatedAt: number }>(
+      `SELECT json_extract(payload, '$.updatedAt') AS updatedAt FROM topic_drafts
+       WHERE source=? AND identity_key=? AND target='create'
+         AND json_extract(payload, '$.source')=source AND json_extract(payload, '$.identityKey')=identity_key
+         AND json_extract(payload, '$.edit') IS NULL AND json_extract(payload, '$.revision')>0`,
+      source,
+      identityKey
+    );
+    return row && Number.isSafeInteger(row.updatedAt) && row.updatedAt >= 0 ? row.updatedAt : null;
+  });
+}
+
+function publicAttempt(stored: StoredAttempt): TopicSubmissionAttempt {
+  const { canResumeRemovedDraft: _grant, ...attempt } = stored;
+  return attempt;
+}
+
 async function readCurrentAttempt(
   db: SQLiteDatabase,
   source: TopicCreationSource,
@@ -195,8 +222,8 @@ async function readCurrentAttempt(
 ) {
   const stored = await readStoredAttempt(db, source, identityKey, target);
   if (!stored) return null;
-  const { canResumeRemovedDraft: _grant, ...attempt } = stored;
-  if (attempt?.status !== 'sending' || activeAttempts.has(attemptKey(attempt))) return attempt;
+  const attempt = publicAttempt(stored);
+  if (attempt.status !== 'sending' || activeAttempts.has(attemptKey(attempt))) return attempt;
   return topicSubmissionWithReceipt(attempt, {
     status: 'unknown',
     message: '上次发布结果尚未确认，请先到原站核实。'
@@ -343,12 +370,12 @@ export function settleTopicSubmissionAttempt(
     const db = await database();
     return transaction(db, true, async () => {
       const previous = await readStoredAttempt(db, attempt.source, attempt.identityKey, attempt.target || 'create');
-      if (!previous || !sameTopicSubmission(previous, attempt)) return false;
+      if (!previous || !sameTopicSubmission(previous, attempt)) return null;
       if (
         isCompletedSubmission(previous.status) ||
         (previous.status !== 'sending' && !isCompletedSubmission(savedResult.status))
       )
-        return false;
+        return publicAttempt(previous);
       const updated: StoredAttempt = topicSubmissionWithReceipt(
         { ...previous, ...(attempt.normalizedFrom ? { normalizedFrom: attempt.normalizedFrom } : {}) },
         savedResult
@@ -361,7 +388,7 @@ export function settleTopicSubmissionAttempt(
         updated.canResumeRemovedDraft = true;
       }
       await updateAttempt(db, updated);
-      return true;
+      return publicAttempt(updated);
     });
   }).finally(() => {
     // The remote operation has finished even if its receipt could not be committed.
@@ -393,15 +420,21 @@ export function acknowledgeTopicSubmissionAttempt(
 
 export function checkpointTopicEdit(
   attempt: TopicSubmissionAttempt,
-  confirmed: Partial<TopicEditableFields>,
-  normalizedFrom?: Partial<TopicEditableFields>
+  checkpoint: ({ submitted: Partial<TopicEditableFields> } | { confirmed: Partial<TopicEditableFields> }) & {
+    normalizedFrom?: TopicSubmissionAttempt['normalizedFrom'];
+  }
 ) {
-  const fields = editableTopicFieldsSchema.partial().parse(confirmed);
+  const schema = editableTopicFieldsSchema.partial();
+  const fields =
+    'submitted' in checkpoint
+      ? { submitted: schema.parse(checkpoint.submitted) }
+      : { confirmed: schema.parse(checkpoint.confirmed) };
+  const normalizedFrom = normalizedTopicEditInputSchema.optional().parse(checkpoint.normalizedFrom);
   return draftTransaction(true, async (db) => {
     const current = await readStoredAttempt(db, attempt.source, attempt.identityKey, attempt.target);
     if (!current || !sameTopicSubmission(current, attempt) || current.status !== 'sending')
       throw new Error('保存记录已变化，请先核对原站');
-    await updateAttempt(db, { ...current, confirmed: fields, normalizedFrom });
+    await updateAttempt(db, { ...current, ...fields, normalizedFrom });
   });
 }
 

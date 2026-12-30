@@ -41,7 +41,7 @@ import {
   type LucideIcon
 } from 'lucide-react-native';
 import { isTopicReplyIntent, type ComposerIntent, type ComposerSite } from '@/domain/forum/structuredComposer';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import type { ComposerToolbarAction, ComposerToolbarState } from './structuredComposerBridge';
 import { YAOHUO_FACE_ITEMS } from './expressionCatalogs';

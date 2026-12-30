@@ -1,16 +1,38 @@
 import { readyToolbar } from '../../../tests/helpers/composerToolbar';
 import { describe, expect, it } from 'vitest';
+import { normalizePendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
 import { composerEditorMessageSchema, composerHostMessageSchema } from './structuredComposerBridge';
 
 describe('structured composer bridge schemas', () => {
-  it('accepts prepare-panel through the existing host action channel', () => {
-    expect(
+  it('agrees with the poll builder at 100 options and rejects a 101st option (WRITE-05)', () => {
+    const poll = normalizePendingNodeSeekPoll({
+      localId: 'limit_poll',
+      title: '投票',
+      multiple: false,
+      isPublic: true,
+      options: Array.from({ length: 100 }, (_, index) => `选项 ${index}`)
+    });
+    const accepts = (value: typeof poll) =>
       composerEditorMessageSchema.safeParse({
-        type: 'REQUEST_HOST_ACTION',
-        payload: { requestId: 'panel-1', action: 'prepare-panel', documentEpoch: 7 }
-      }).success
-    ).toBe(true);
+        type: 'SNAPSHOT',
+        payload: {
+          documentEpoch: 1,
+          snapshot: {
+            revision: 1,
+            mode: 'source',
+            isEmpty: false,
+            markdown: '<!-- wz:nodeseek-poll:limit_poll -->',
+            validationIssues: [],
+            pendingNodeSeekPolls: [value]
+          }
+        }
+      }).success;
+    expect(accepts(poll)).toBe(true);
+    const oversized = { ...poll, options: [...poll.options, '额外选项'] };
+    expect(() => normalizePendingNodeSeekPoll(oversized)).toThrow('最多 100 个选项');
+    expect(accepts(oversized)).toBe(false);
   });
+
   it('accepts epoch-scoped native toolbar actions and rejects unknown actions', () => {
     expect(
       composerHostMessageSchema.safeParse({

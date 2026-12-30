@@ -3,11 +3,7 @@ import type { useReaderRuntime } from '../useReaderRuntime';
 import type { AccountRuntime as Account } from '@/features/account/accountCapabilities';
 import type { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
-import {
-  notificationInboxServices,
-  notificationSettingsServices,
-  type NotificationRouteRuntimeValue
-} from '@/features/notifications/NotificationRouteRuntime';
+import type { NotificationRouteRuntimeValue } from '@/features/notifications/NotificationRouteRuntime';
 import { openNotificationsRoute } from '../appNavigation';
 
 type NotificationInputs = {
@@ -23,6 +19,7 @@ type NotificationInputs = {
     | 'getLinuxDoUserAgent'
     | 'getNodeSeekUserAgent'
     | 'readGateway'
+    | 'checkRestoredAccount'
     | 'reconcileAccountStatus'
     | 'forumSessionEpochs'
     | 'accountSessionViewModels'
@@ -45,75 +42,56 @@ type NotificationInputs = {
 export function useNotificationRoute({
   appActive,
   contentSources: { hasCommittedSourceSettings, visibleNotificationSources, persistedNotificationAccess },
-  read: {
-    notificationFetcher,
-    notificationSessionMatches,
-    getLinuxDoUserAgent,
-    getNodeSeekUserAgent,
-    readGateway,
-    reconcileAccountStatus,
-    forumSessionEpochs,
-    accountSessionViewModels,
-    sessionsReady
-  },
-  write: {
-    ensureWritableSession,
-    isWritableSessionTicketCurrent,
-    ensureNodeImageApiKey,
-    onSessionExpired,
-    requestAccountRecheck
-  },
+  read,
+  write,
   initialForegroundReady,
   contentWidth,
   notify,
   openAccountSurface
 }: NotificationInputs) {
-  const notificationsRuntime = useNotificationsRuntime({
+  const { onNavigationReady, hasUnreadNotifications, ...services } = useNotificationsRuntime({
     appActive,
+    notify,
     hasCommittedSourceSettings,
     visibleNotificationSources,
     persistedNotificationAccess,
-    fetcher: notificationFetcher,
-    getLinuxDoUserAgent,
-    getNodeSeekUserAgent,
-    onSessionExpired,
-    requestAccountRecheck,
+    fetcher: read.notificationFetcher,
+    checkRestoredAccount: read.checkRestoredAccount,
+    getLinuxDoUserAgent: read.getLinuxDoUserAgent,
+    getNodeSeekUserAgent: read.getNodeSeekUserAgent,
+    onSessionExpired: write.onSessionExpired,
+    requestAccountRecheck: write.requestAccountRecheck,
     openSource: openNotificationsRoute,
-    privateAccessAllowed: notificationSessionMatches,
-    remoteReady: initialForegroundReady && sessionsReady,
-    sessionEpochs: forumSessionEpochs,
-    sessions: accountSessionViewModels
+    privateAccessAllowed: read.notificationSessionMatches,
+    remoteReady: initialForegroundReady,
+    sessionsReady: read.sessionsReady,
+    sessionEpochs: read.forumSessionEpochs,
+    sessions: read.accountSessionViewModels
   });
-  const notificationRouteRuntime = useMemo<NotificationRouteRuntimeValue>(
+  const { ensureNodeImageApiKey, ensureWritableSession, isWritableSessionTicketCurrent } = write;
+  const getDiscourseEmojiUrls = read.readGateway.getEmojiUrls;
+  const inbox = useMemo<Pick<NotificationRouteRuntimeValue, 'composer' | 'openAccountSurface'>>(
     () => ({
-      ...notificationInboxServices(notificationsRuntime),
-      ...notificationSettingsServices(notificationsRuntime),
-      composer: {
-        ensureNodeImageApiKey,
-        ensureWritableSession,
-        getDiscourseEmojiUrls: readGateway.getEmojiUrls,
-        isWritableSessionTicketCurrent
-      },
-      contentWidth,
-      notify,
-      reconcileAccountStatus,
+      composer: { ensureNodeImageApiKey, ensureWritableSession, getDiscourseEmojiUrls, isWritableSessionTicketCurrent },
       openAccountSurface: async (source, message, request) => openAccountSurface(source, message, request)
     }),
     [
-      contentWidth,
       ensureNodeImageApiKey,
       ensureWritableSession,
+      getDiscourseEmojiUrls,
       isWritableSessionTicketCurrent,
-      notificationsRuntime,
-      notify,
-      readGateway.getEmojiUrls,
-      reconcileAccountStatus,
       openAccountSurface
     ]
   );
   return {
-    notificationRouteRuntime,
-    onNavigationReady: notificationsRuntime.onNavigationReady,
-    hasUnreadNotifications: notificationsRuntime.unreadTotal > 0
+    notificationRouteRuntime: {
+      ...services,
+      ...inbox,
+      contentWidth,
+      notify,
+      reconcileAccountStatus: read.reconcileAccountStatus
+    },
+    onNavigationReady,
+    hasUnreadNotifications
   };
 }

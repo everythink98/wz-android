@@ -1,0 +1,170 @@
+// Run from android/ with -I ../tests/tooling/release-packaging.gradle :app:checkReleasePackaging
+import groovy.json.JsonSlurper
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.type.ArtifactTypeDefinition
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.tree.ClassNode
+import org.objectweb.asm.tree.MethodInsnNode
+import java.security.MessageDigest
+import java.util.jar.JarFile
+import javax.xml.parsers.DocumentBuilderFactory
+
+initscript {
+    dependencies {
+        classpath files(new File(gradle.gradleHomeDir, 'lib').listFiles().findAll { it.name ==~ /asm-(tree-)?[\d.]+\.jar/ })
+    }
+}
+
+static List checkAbis(File script) {
+    // Parse without evaluating the init script. Never read signing properties or configure signing.
+    def release = new GroovyShell(GradleException.classLoader).parse('import org.gradle.api.GradleException\n' + script.getText('UTF-8'))
+    def check = { request, expected ->
+        def names = ['armeabi-v7a']
+        def abi = [enable: false, universalApk: true, reset: { names.clear() }, include: { String... values -> names.addAll(values) }]
+        release.configureReleaseApkAbis([android: [splits: [abi: abi]], findProperty: { key ->
+            assert key == 'releaseApkAbis'
+            request
+        }])
+        assert abi.enable && !abi.universalApk && names == expected
+    }
+    check(null, ['arm64-v8a'])
+    def abis = ['arm64-v8a', 'x86_64']
+    check('arm64-v8a, x86_64', abis)
+    return abis
+}
+
+static void checkPlatform(File jar, File sourceDir) {
+    def groups = ['network', 'svg'].collectEntries { kind ->
+        [kind, new File(sourceDir, kind).list() as Set]
+    }
+    groups.preview = ['PreviewRegionImageView.kt']
+    def calls = [network: [] as Set, preview: [] as Set, svg: [] as Set]
+    new JarFile(jar).withCloseable { zip ->
+        zip.entries().each { entry ->
+            if (!entry.name.endsWith('.class')) return
+            def type = new ClassNode()
+            zip.getInputStream(entry).withCloseable { stream ->
+                new ClassReader(stream).accept(type, ClassReader.SKIP_FRAMES)
+            }
+            def kind = groups.find { it.value.contains(type.sourceFile) }?.key
+            if (kind == null) return
+            type.methods.each { method ->
+                method.instructions.each { insn ->
+                    if (!(insn instanceof MethodInsnNode)) return
+                    calls[kind].add(insn.owner + '.' + insn.name)
+                    if (insn.owner == 'com/bumptech/glide/Registry' && insn.desc.contains('Lcom/bumptech/glide/load/model/ModelLoaderFactory;')) {
+                        calls[kind].add('glide-model-loader')
+                    }
+                }
+            }
+        }
+    }
+    def required = [
+        'com/facebook/react/modules/network/OkHttpClientProvider.setOkHttpClientFactory',
+        'com/facebook/react/modules/network/NetworkingModule$Companion.setCustomClientBuilder',
+        'com/facebook/react/modules/fresco/FrescoModule$Companion.setNetworkFetcherFactory',
+        'glide-model-loader'
+    ]
+    def missing = required - calls.network
+    assert missing.empty
+    def previewCalls = calls.network.findAll { it.startsWith('com/wz/reader/PreviewRegionImage') }
+    assert previewCalls.empty
+    assert calls.preview.contains('android/graphics/BitmapRegionDecoder.decodeRegion') : 'Missing region decoding'
+    def forbidden = calls.preview.findAll { it.startsWith('okhttp3/') ||
+        it.startsWith('com/wz/reader/NetworkProxyRuntime.') || it.startsWith('com/wz/reader/NetworkProxyModule.') ||
+        it.startsWith('android/graphics/BitmapFactory.decode') }
+    assert forbidden.empty
+    assert calls.svg.any { it.startsWith('com/wz/reader/NetworkProxyRuntime.getImageCallFactory') } : 'Missing SVG image transport'
+    def privileged = calls.svg.findAll { it.tokenize('.').last() in ['addJavascriptInterface', 'setAllowFileAccessFromFileURLs',
+                                                       'setAllowUniversalAccessFromFileURLs', 'setDatabaseEnabled'] }
+    assert privileged.empty
+}
+
+static void checkDependencies(deps, runtime, File lock, List abis) {
+    assert deps.count { it.group == 'androidx.browser' && it.name == 'browser' } == 1
+    assert deps.any { it.group == 'androidx.webkit' && it.name == 'webkit' && it.version == '1.17.0' }
+    def transport = new JsonSlurper().parse(lock)
+    def declared = deps.findAll { it.group == transport.group && it.name == transport.artifact }
+    assert declared.size() == 1 && declared.first().versionConstraint.strictVersion == transport.version
+
+    // Inspect the actual release graph as well as the platform module's declaration.
+    def modules = runtime.incoming.resolutionResult.allComponents*.id.findAll { it instanceof ModuleComponentIdentifier }
+    assert !modules.any { it.group in ['org.chromium.net', 'com.google.net.cronet'] && it.module.startsWith('cronet-') }
+    def selected = modules.findAll { it.group == transport.group && it.module == transport.artifact }
+    assert selected*.version == [transport.version]
+    def aar = runtime.incoming.artifactView {
+        componentFilter { selected.contains(it) }
+        attributes { attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, 'aar') }
+    }.files.singleFile
+    assert MessageDigest.getInstance('SHA-256').digest(aar.bytes).encodeHex().toString().equalsIgnoreCase(transport.sha256.aar)
+    new JarFile(aar).withCloseable { zip ->
+        def nativeFiles = zip.entries().findAll { it.name.endsWith('.so') }*.name
+        assert nativeFiles.sort() == abis.collect { 'jni/' + it + '/libyuetan.so' }.sort()
+        assert zip.getEntry('classes.jar')?.size > 0
+        assert zip.getEntry('proguard.txt')?.size > 0
+    }
+}
+
+static boolean hasPrivateStorageProof(org.w3c.dom.Element application) {
+    def metadata = application.getElementsByTagName('meta-data')
+    for (int i = 0; i < metadata.length; i++) {
+        if (metadata.item(i).getAttributeNS('http://schemas.android.com/apk/res/android', 'name') ==
+                'com.wz.reader.PRIVATE_STORAGE_PROOF') return true
+    }
+    return false
+}
+
+static void checkDiscourseCallback(org.w3c.dom.Element application) {
+    def android = 'http://schemas.android.com/apk/res/android'
+    def data = application.getElementsByTagName('data')
+    def callbacks = 0
+    for (int i = 0; i < data.length; i++) {
+        def entry = data.item(i)
+        def scheme = entry.getAttributeNS(android, 'scheme')
+        def host = entry.getAttributeNS(android, 'host')
+        if (scheme != 'discourse' && host != 'auth_redirect') continue
+        assert scheme == 'discourse' && host == 'auth_redirect'
+        assert entry.parentNode.nodeName == 'intent-filter'
+        assert entry.parentNode.getElementsByTagName('data').length == 1 : 'Mixed Discourse callback'
+        callbacks++
+    }
+    assert callbacks == 1 : 'Expected one Discourse callback'
+}
+
+static void checkManifest(File manifest) {
+    def xml = DocumentBuilderFactory.newInstance()
+    xml.namespaceAware = true
+    def application = xml.newDocumentBuilder().parse(manifest).getElementsByTagName('application').item(0)
+    assert !application.hasAttributeNS('http://schemas.android.com/apk/res/android', 'largeHeap')
+    assert !hasPrivateStorageProof(application) : 'Private storage proof metadata in release manifest'
+    checkDiscourseCallback(application)
+
+    // Only the in-memory control contains the test marker.
+    def sample = application.cloneNode(true)
+    def marker = sample.ownerDocument.createElement('meta-data')
+    marker.setAttributeNS('http://schemas.android.com/apk/res/android', 'android:name',
+            'com.wz.reader.PRIVATE_STORAGE_PROOF')
+    sample.appendChild(marker)
+    assert hasPrivateStorageProof(sample)
+}
+
+gradle.projectsEvaluated {
+    if (gradle.parent != null) return
+    def app = gradle.rootProject.project(':app')
+    def platform = gradle.rootProject.project(':forum-platform')
+    def jar = platform.tasks.named('bundleLibCompileToJarRelease')
+    def lock = platform.file('transport-lock.json')
+    def manifest = app.tasks.named('processReleaseMainManifest').flatMap { it.mergedManifest }
+    app.tasks.register('checkReleasePackaging') {
+        inputs.file(manifest)
+        inputs.file(lock)
+        dependsOn(jar)
+        doLast {
+            def deps = ['implementation', 'api'].collectMany { platform.configurations.getByName(it).dependencies.toList() }
+            def abis = checkAbis(app.rootProject.file('../scripts/android-release-apk.gradle'))
+            checkDependencies(deps, app.configurations.getByName('releaseRuntimeClasspath'), lock, abis)
+            checkManifest(manifest.get().asFile)
+            checkPlatform(jar.get().outputs.files.singleFile, platform.file('src/main/java/com/wz/reader'))
+        }
+    }
+}

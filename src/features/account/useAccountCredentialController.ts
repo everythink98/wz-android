@@ -1,555 +1,264 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { errorMessage } from '@/platform/network/errors';
+import { useEffect, useLayoutEffect, useState, type Dispatch, type SetStateAction } from 'react';
+import type { AccountCenterCommand } from '@/domain/session/accountCenter';
+import type { CredentialSite as Site } from '@/domain/session/sessionContracts';
+import { isTrustedLoginFormMessageSource, parseLoginFormMessage } from '@/domain/session/loginForm';
+import { LOGIN_FORM_ADAPTERS } from './loginFormAdapters';
 import {
-  CredentialDeletionIncompleteError,
-  CredentialVaultError,
   credentialVault,
+  CredentialDeletionIncompleteError,
   emptyCredentialSummaries,
   type CredentialSummaries
 } from '@/platform/storage/credentialVault';
-import type { CredentialSite } from '@/domain/session/sessionContracts';
-import type { AccountCenterCommand } from '@/domain/session/accountCenter';
-import {
-  isTrustedLoginFormMessageSource,
-  LOGIN_FORM_ADAPTERS,
-  parseLoginFormMessage
-} from '@/domain/session/loginFormAdapters';
-import type { SessionSite } from '@/domain/session/siteSessionState';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { initializeRef } from '@/ui/hooks/initializeRef';
+import { errorMessage } from '@/platform/network/errors';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import {
   normalizeDiagnosticReason,
-  type DiagnosticFields,
   type DiagnosticOutcome,
-  type DiagnosticTrace
+  type DiagnosticReason
 } from '@/platform/diagnostics/diagnosticPolicy';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { createCredentialFillSession, type LoginFormMessageHandler } from './credentialFillSession';
 import {
   finishCredentialFillTraceForWebViewFailure,
   loadCredentialSummariesWithTrace,
   type LoginWebViewFailureReason
 } from './credentialDiagnostics';
-import { createCredentialFillSession, type LoginFormMessageHandler } from './credentialFillSession';
 
-type CredentialWrite = { owner: AbortSignal };
-
-export function useAccountCredentialController({
-  changeLinuxDoPanel,
-  changeNodeSeekLoginPanel,
-  canPrepareCredentialFill,
-  notify,
-  openCustomLogin,
-  webViewBlockMessage
-}: {
-  changeLinuxDoPanel: (visible: boolean, startAtChallenge?: boolean) => boolean;
-  changeNodeSeekLoginPanel: (visible: boolean) => void;
-  canPrepareCredentialFill: (site: CredentialSite) => boolean;
+type Inputs = {
+  canPrepareCredentialFill: (site: Site) => boolean;
   notify: (message: string) => void;
-  openCustomLogin: (site: SessionSite, fill: boolean, message?: string) => boolean;
   webViewBlockMessage: string;
-}) {
-  const [credentialSummaries, setCredentialSummaries] = useState<CredentialSummaries>(emptyCredentialSummaries);
-  const [fillSession] = useState(createCredentialFillSession);
-  const [fillSnapshot, setFillSnapshot] = useState(fillSession.snapshot);
-  const [nativeFillPendingSite, setNativeFillPendingSite] = useState<CredentialSite | null>(null);
-  const { attempt: credentialFillAttempt, pendingSite: legacyPendingCredentialFillSite } = fillSnapshot;
-  const pendingCredentialFillSite = legacyPendingCredentialFillSite ?? nativeFillPendingSite;
-  const publishFill = useCallback(() => setFillSnapshot(fillSession.snapshot), [fillSession]);
-  const credentialFillAttemptRef = useRef(0);
-  const nativeFillGenerationRef = useRef(0);
-  const nativeFillSiteRef = useRef<CredentialSite | null>(null);
-  const summaryLoadGenerationRef = useRef(0);
-  const summaryRevisionRef = useRef({ nodeseek: 0, linuxdo: 0, yaohuo: 0 });
-  const lifetimeRef = useRef<AbortController>(null);
-  initializeRef(lifetimeRef, () => new AbortController());
-  const [pendingWrites] = useState(() => new Set<CredentialWrite>());
-  const notifyRef = useCommittedRef(notify);
-  const canPrepareCredentialFillRef = useCommittedRef(canPrepareCredentialFill);
-  const openCustomLoginRef = useCommittedRef(openCustomLogin);
+};
+type Command = Extract<AccountCenterCommand, { type: 'save-credential' | 'delete-credential' }>;
 
-  useLayoutEffect(() => {
-    if (lifetimeRef.current.signal.aborted) lifetimeRef.current = new AbortController();
-    const lifetime = lifetimeRef.current;
-    const owner = lifetime.signal;
-    // Strict effect reconstruction keeps the same logical fill and dispatched writes.
-    fillSession.adopt(owner);
-    for (const write of pendingWrites) write.owner = owner;
-    return () => lifetime.abort();
-  }, [fillSession, pendingWrites]);
-
-  const isOwnerCurrent = useCallback(
-    (owner: AbortSignal) => !owner.aborted && lifetimeRef.current.signal === owner,
-    []
-  );
-  const isNativeFillPending = useCallback((site: CredentialSite) => nativeFillSiteRef.current === site, []);
-  const clearNativeFillIfCurrent = useCallback((site: CredentialSite, generation: number) => {
-    if (nativeFillGenerationRef.current === generation && nativeFillSiteRef.current === site) {
-      nativeFillSiteRef.current = null;
-      setNativeFillPendingSite(null);
-    }
-  }, []);
-
-  const reloadCredentialSummaries = useCallback(async () => {
-    const owner = lifetimeRef.current.signal;
-    if (owner.aborted) return false;
-    const generation = ++summaryLoadGenerationRef.current;
-    const revisions = { ...summaryRevisionRef.current };
-    const result = await loadCredentialSummariesWithTrace((site) => credentialVault.getSummary(site), {
-      generation,
-      isCurrent: () => isOwnerCurrent(owner) && summaryLoadGenerationRef.current === generation,
-      isSiteCurrent: (site) => summaryRevisionRef.current[site] === revisions[site]
-    });
-    if (!result.ok) {
-      if (result.summaries) setCredentialSummaries((current) => ({ ...current, ...result.summaries }));
-      if ('stale' in result) return false;
-      notifyRef.current(`读取保存的登录信息失败：${errorMessage(result.error)}`);
-      return false;
-    }
-    setCredentialSummaries(result.summaries);
-    return true;
-  }, [isOwnerCurrent, notifyRef]);
-
-  const finishCredentialFillTrace = useCallback(
-    (
-      site: CredentialSite,
-      outcome: DiagnosticOutcome,
-      fields: DiagnosticFields = {},
-      expectedTrace?: DiagnosticTrace
-    ) => {
-      const current = fillSession.active;
-      if (!current || current.site !== site || (expectedTrace && current.trace !== expectedTrace)) {
-        return;
-      }
-      finishDiagnosticTrace(current.trace, outcome, { site, ...fields });
-      fillSession.finishTrace(current);
-    },
-    [fillSession]
-  );
-
-  const clearCredentialLoginIntent = useCallback(
-    (site: CredentialSite, reason: 'canceled' | 'storage_error' = 'canceled') => {
-      if (nativeFillSiteRef.current === site) {
-        nativeFillGenerationRef.current += 1;
-        nativeFillSiteRef.current = null;
-        setNativeFillPendingSite(null);
-      }
-      finishCredentialFillTrace(site, reason === 'canceled' ? 'canceled' : 'failure', { reason });
-      fillSession.close(site);
-      publishFill();
-    },
-    [fillSession, finishCredentialFillTrace, publishFill]
-  );
-
-  const reportMissingCredential = useCallback(
-    (trace: DiagnosticTrace | null, site: CredentialSite, finish: () => void) => {
-      if (trace) {
-        markDiagnosticStage(trace, 'credential', {
-          site,
-          store: 'secure-store',
-          state: 'empty',
-          reason: 'missing_credential'
-        });
-      }
-      finish();
-      notifyRef.current('没有可用的保存登录信息，请重新保存。');
-      void reloadCredentialSummaries();
-    },
-    [notifyRef, reloadCredentialSummaries]
-  );
-
-  const fillNativeForm = useCallback(
-    async (
-      site: CredentialSite,
-      onFill: (account: string, secret: string, generation: number) => void,
-      isCurrent?: () => boolean
-    ): Promise<boolean> => {
-      const owner = lifetimeRef.current.signal;
-      if (owner.aborted || !canPrepareCredentialFillRef.current(site)) return false;
-      const generation = ++nativeFillGenerationRef.current;
-      nativeFillSiteRef.current = site;
-      setNativeFillPendingSite(site);
-      const stillActive = () =>
-        isOwnerCurrent(owner) &&
-        nativeFillGenerationRef.current === generation &&
-        nativeFillSiteRef.current === site &&
-        isCurrent?.() !== false;
-      const trace = beginDiagnosticTrace('credential', 'load', {
-        site,
-        store: 'secure-store',
-        flow: 'foreground',
-        generation
-      });
-      markDiagnosticStage(trace, 'credential', { site, store: 'secure-store', state: 'pending', generation });
-      try {
-        const credential = await credentialVault.readForFill(site);
-        if (!stillActive()) {
-          finishDiagnosticTrace(trace, 'stale', { site, reason: 'superseded' });
-          return false;
-        }
-        if (!credential) {
-          reportMissingCredential(trace, site, () =>
-            finishDiagnosticTrace(trace, 'blocked', { site, reason: 'missing_credential' })
-          );
-          return false;
-        }
-        markDiagnosticStage(trace, 'credential', { site, store: 'secure-store', state: 'loaded' });
-        onFill(credential.account, credential.password, generation);
-        markDiagnosticStage(trace, 'apply', { site, state: 'success' });
-        finishDiagnosticTrace(trace, 'success', { site });
-        return true;
-      } catch (error) {
-        if (!stillActive()) {
-          finishDiagnosticTrace(trace, 'stale', { site, reason: 'superseded' });
-          return false;
-        }
-        const reason = normalizeDiagnosticReason(error);
-        markDiagnosticStage(trace, 'credential', { site, store: 'secure-store', state: 'error', reason });
-        finishDiagnosticTrace(trace, reason === 'canceled' ? 'canceled' : 'failure', { site, reason });
-        notifyRef.current(`未填入登录信息：${errorMessage(error)}`);
-        void reloadCredentialSummaries();
-        return false;
-      } finally {
-        clearNativeFillIfCurrent(site, generation);
-      }
-    },
-    [
-      canPrepareCredentialFillRef,
-      clearNativeFillIfCurrent,
-      isOwnerCurrent,
-      notifyRef,
-      reloadCredentialSummaries,
-      reportMissingCredential
-    ]
-  );
-
-  const retireCredentialFillDocument = useCallback(
-    (site: CredentialSite, attempt: number) => {
-      const fill = fillSession.active;
-      if (fill?.site !== site || fill.attempt !== attempt) return;
-      finishCredentialFillTrace(site, 'stale', { reason: 'stale' }, fill.trace);
-      fillSession.consumeForm(site);
-      publishFill();
-    },
-    [fillSession, finishCredentialFillTrace, publishFill]
-  );
-
-  const finishCredentialFillForLoginFailure = useCallback(
-    (site: CredentialSite, attempt: number, reason: LoginWebViewFailureReason) => {
-      const fill = fillSession.active;
-      if (!fill || !finishCredentialFillTraceForWebViewFailure(fill, site, attempt, reason)) return;
-      fillSession.finishTrace(fill);
-      fillSession.consumeForm(site);
-      publishFill();
-    },
-    [fillSession, publishFill]
-  );
-
+export function useAccountCredentialController(options: Inputs) {
+  const inputs = useCommittedRef(options);
+  const [fills] = useState(createCredentialFillSession);
+  const [snapshot, display] = useState(fills.snapshot);
+  const [credentialSummaries, setSummaries] = useState<CredentialSummaries>(emptyCredentialSummaries);
+  const [controller] = useState(() => createCredentialActions(() => inputs.current, fills, display, setSummaries));
+  useLayoutEffect(() => controller.connect(), [controller]);
   useEffect(() => {
-    void reloadCredentialSummaries();
-  }, [reloadCredentialSummaries]);
+    void controller.reloadCredentialSummaries();
+  }, [controller]);
+  return {
+    ...snapshot,
+    credentialLoginSite: snapshot.credentialFillAttempt?.site ?? null,
+    credentialSummaries,
+    ...controller.actions
+  };
+}
 
-  const requestWebViewCredentialFill = useCallback(
-    (site: CredentialSite) => {
-      const owner = lifetimeRef.current.signal;
-      if (owner.aborted) return null;
-      if (!canPrepareCredentialFillRef.current(site)) {
-        clearCredentialLoginIntent(site);
-        return null;
-      }
+function createCredentialActions(
+  inputs: () => Inputs,
+  fills: ReturnType<typeof createCredentialFillSession>,
+  display: (next: typeof fills.snapshot) => void,
+  setSummaries: Dispatch<SetStateAction<CredentialSummaries>>
+) {
+  let mounted = true;
+  let load = 0;
+  const versions = new Map<Site, number>();
+  const notify = (message: string) => inputs().notify(message);
+  const allowed = (site: Site) => mounted && inputs().canPrepareCredentialFill(site);
 
-      const previousTrace = fillSession.active;
-      if (previousTrace) {
-        finishCredentialFillTrace(previousTrace.site, 'stale', { reason: 'superseded' }, previousTrace.trace);
-      }
-      const attempt = ++credentialFillAttemptRef.current;
-      const trace = beginDiagnosticTrace('credential', 'load', {
-        site,
-        store: 'secure-store',
-        flow: 'foreground',
-        generation: attempt
-      });
-      markDiagnosticStage(trace, 'guard', { site, state: 'pending', generation: attempt });
-      fillSession.begin({ site, attempt, trace, owner });
-      publishFill();
-      if (webViewBlockMessage) {
-        markDiagnosticStage(trace, 'guard', { site, state: 'failure', reason: 'network_error' });
-        finishCredentialFillTrace(site, 'blocked', { reason: 'network_error' }, trace);
-        fillSession.consumeForm(site);
-        publishFill();
-        return null;
-      }
-      return attempt;
-    },
-    [
-      canPrepareCredentialFillRef,
-      clearCredentialLoginIntent,
-      fillSession,
-      finishCredentialFillTrace,
-      publishFill,
-      webViewBlockMessage
-    ]
-  );
-
-  const openAccountLogin = useCallback(
-    (site: 'nodeseek' | 'linuxdo', fill: boolean, startAtChallenge = false) => {
-      if (lifetimeRef.current.signal.aborted) return;
-      const previousSite = fillSession.site;
-      if (previousSite && previousSite !== site) {
-        clearCredentialLoginIntent(previousSite);
-      }
-      if (!fill) {
-        clearCredentialLoginIntent(site);
-      }
-      let opened = true;
-      if (site === 'nodeseek') {
-        changeNodeSeekLoginPanel(true);
-      } else {
-        opened = changeLinuxDoPanel(true, startAtChallenge);
-      }
-      if (!opened) {
-        clearCredentialLoginIntent(site);
-        return;
-      }
-      if (fill) requestWebViewCredentialFill(site);
-    },
-    [
-      changeLinuxDoPanel,
-      changeNodeSeekLoginPanel,
-      clearCredentialLoginIntent,
-      fillSession,
-      requestWebViewCredentialFill
-    ]
-  );
-
-  const handleCredentialLoginFormMessage = useCallback<LoginFormMessageHandler>(
-    (event, readDocument) => {
-      const message = parseLoginFormMessage(event.nativeEvent.data);
-      if (!message) {
-        return false;
-      }
-      if (lifetimeRef.current.signal.aborted) return true;
-      const site = message.site;
-      if (fillSession.site !== site) {
-        return true;
-      }
-      const trustedSource = isTrustedLoginFormMessageSource(message, event.nativeEvent.url);
-      const fillState = fillSession.active;
-      if (!fillState || fillState.site !== site || fillState.attempt !== message.attempt) {
-        return true;
-      }
-      const webView = readDocument();
-      if (!webView) {
-        retireCredentialFillDocument(site, fillState.attempt);
-        return true;
-      }
-      const fillTrace = fillState.trace;
-      if (message.type === 'login-form-fill') {
-        const filled = message.ok && trustedSource;
-        markDiagnosticStage(fillTrace, 'apply', {
-          site,
-          state: filled ? 'success' : 'failure',
-          ...(filled ? {} : { reason: 'unsupported' })
-        });
-        finishCredentialFillTrace(
-          site,
-          filled ? 'success' : 'blocked',
-          filled ? {} : { reason: 'unsupported' },
-          fillTrace
-        );
-        notifyRef.current(filled ? '已填入保存的登录信息，请完成验证后手动提交。' : '表单已变化，请手动登录。');
-        return true;
-      }
-      if (fillSession.pendingSite !== site) {
-        return true;
-      }
-      if (!message.ok || !trustedSource) {
-        fillSession.consumeForm(site);
-        publishFill();
-        if (fillTrace) {
-          markDiagnosticStage(fillTrace, 'guard', { site, state: 'failure', reason: 'unsupported' });
-          finishCredentialFillTrace(site, 'blocked', { reason: 'unsupported' }, fillTrace);
-        }
-        notifyRef.current('表单已变化，请手动登录。');
-        return true;
-      }
-
-      if (fillTrace) {
-        markDiagnosticStage(fillTrace, 'guard', { site, state: 'confirmed' });
-        markDiagnosticStage(fillTrace, 'credential', { site, store: 'secure-store', state: 'pending' });
-      }
-      fillSession.consumeForm(site);
-      publishFill();
-      const canFinish = () => {
-        if (!isOwnerCurrent(fillState.owner) || fillSession.active !== fillState) return false;
-        if (readDocument() !== webView) {
-          retireCredentialFillDocument(site, fillState.attempt);
-          return false;
-        }
-        return true;
-      };
-      void credentialVault
-        .readForFill(site)
-        .then((credential) => {
-          if (!canFinish()) return;
-          if (!credential) {
-            reportMissingCredential(fillTrace, site, () =>
-              finishCredentialFillTrace(site, 'blocked', { reason: 'missing_credential' }, fillTrace)
-            );
-            return;
-          }
-          if (fillSession.site !== site) {
-            finishCredentialFillTrace(site, 'stale', { reason: 'superseded' }, fillTrace);
-            return;
-          }
-          markDiagnosticStage(fillTrace, 'credential', { site, store: 'secure-store', state: 'loaded' });
-          webView.injectJavaScript(LOGIN_FORM_ADAPTERS[site].fillScript(credential, fillState.attempt));
-          markDiagnosticStage(fillTrace, 'apply', { site, state: 'pending' });
-        })
-        .catch((error) => {
-          if (!canFinish()) return;
-          markDiagnosticStage(fillTrace, 'credential', {
-            site,
-            store: 'secure-store',
-            state: 'error',
-            reason: 'storage_error'
-          });
-          finishCredentialFillTrace(site, 'failure', { reason: 'storage_error' }, fillTrace);
-          notifyRef.current(`未填入登录信息：${errorMessage(error)}`);
-          void reloadCredentialSummaries();
-        });
-      return true;
-    },
-    [
-      fillSession,
-      finishCredentialFillTrace,
-      isOwnerCurrent,
-      notifyRef,
-      publishFill,
-      reloadCredentialSummaries,
-      reportMissingCredential,
-      retireCredentialFillDocument
-    ]
-  );
-
-  const openLoginWithFill = useCallback(
-    (site: CredentialSite) => {
-      if (lifetimeRef.current.signal.aborted) return;
-      if (!canPrepareCredentialFillRef.current(site)) {
-        openCustomLoginRef.current(site, false);
-        return;
-      }
-      const armedGeneration = ++nativeFillGenerationRef.current;
-      nativeFillSiteRef.current = site;
-      setNativeFillPendingSite(site);
-      if (!openCustomLoginRef.current(site, true)) clearNativeFillIfCurrent(site, armedGeneration);
-    },
-    [canPrepareCredentialFillRef, clearNativeFillIfCurrent, openCustomLoginRef]
-  );
-
-  const writeCredential = useCallback(
-    async (command: Extract<AccountCenterCommand, { type: 'save-credential' | 'delete-credential' }>) => {
-      if (lifetimeRef.current.signal.aborted) return;
-      if (command.type !== 'save-credential' && command.type !== 'delete-credential') return;
-      const { site } = command;
-      const generation = ++summaryRevisionRef.current[site];
-      const write = { owner: lifetimeRef.current.signal };
-      const commitSummary = (
-        trace: DiagnosticTrace,
-        summary: CredentialSummaries[CredentialSite],
-        message: string,
-        extraFields: DiagnosticFields = {}
-      ) => {
-        if (!isOwnerCurrent(write.owner)) {
-          finishDiagnosticTrace(trace, 'stale', { site, reason: 'canceled' });
-          return;
-        }
-        setCredentialSummaries((current) => ({ ...current, [site]: summary }));
-        markDiagnosticStage(trace, 'apply', { site, state: 'status-updated' });
-        finishDiagnosticTrace(trace, 'success', { site, ...extraFields });
-        notifyRef.current(message);
-      };
-      pendingWrites.add(write);
-      if (command.type === 'save-credential') {
-        const isAuthenticationRequired = command.allowUnprotected !== true;
-        const trace = beginDiagnosticTrace('credential', 'save', {
-          site,
-          store: 'secure-store',
-          generation,
-          isAuthenticationRequired
-        });
-        markDiagnosticStage(trace, 'guard', { site, state: 'pending', generation });
-        markDiagnosticStage(trace, 'credential', {
-          site,
-          state: isAuthenticationRequired ? 'pending' : 'not-required',
-          isAuthenticationRequired
-        });
-        try {
-          const summary = await credentialVault.save(site, {
+  const reloadCredentialSummaries = async () => {
+    const generation = ++load;
+    const before = new Map(versions);
+    const current = () => mounted && load === generation;
+    const siteCurrent = (site: Site) => current() && before.get(site) === versions.get(site);
+    const result = await loadCredentialSummariesWithTrace(credentialVault.getSummary, {
+      generation,
+      isCurrent: current,
+      isSiteCurrent: siteCurrent
+    });
+    if (!current()) return false;
+    if (result.summaries) {
+      const updates = Object.fromEntries(
+        Object.entries(result.summaries).filter(([site]) => siteCurrent(site as Site))
+      );
+      setSummaries((previous) => ({ ...previous, ...updates }));
+    }
+    if (!result.ok && 'error' in result) notify('读取保存的登录信息失败：' + errorMessage(result.error));
+    return result.ok;
+  };
+  const writeCredential = async (command: Command) => {
+    if (command.type !== 'save-credential' && command.type !== 'delete-credential') return;
+    const { site } = command;
+    const save = command.type === 'save-credential';
+    const version = (versions.get(site) ?? 0) + 1;
+    versions.set(site, version);
+    const current = () => mounted && versions.get(site) === version;
+    const fields = { site, isAuthenticationRequired: save && !command.allowUnprotected };
+    const trace = beginDiagnosticTrace('credential', save ? 'save' : 'delete', fields);
+    try {
+      markDiagnosticStage(trace, 'guard', { site });
+      markDiagnosticStage(trace, 'credential', fields);
+      const summary = save
+        ? await credentialVault.save(site, {
             account: command.account,
             password: command.password,
-            ...(command.allowUnprotected ? { allowUnprotected: true } : {})
-          });
-          const didUseBiometric = summary.protection === 'biometric';
-          markDiagnosticStage(trace, 'persist', { site, store: 'secure-store', state: 'saved', didUseBiometric });
-          commitSummary(trace, summary, '登录信息已安全保存。', { didUseBiometric });
-          return;
-        } catch (error) {
-          const blocked =
-            error instanceof CredentialVaultError &&
-            (error.code === 'biometric-unavailable' || error.code === 'invalid-input');
-          const reason = blocked ? 'unsupported' : normalizeDiagnosticReason(error);
-          markDiagnosticStage(trace, blocked ? 'guard' : 'persist', { site, state: 'failure', reason });
-          finishDiagnosticTrace(trace, blocked ? 'blocked' : reason === 'canceled' ? 'canceled' : 'failure', {
-            site,
-            reason
-          });
-          throw error;
-        } finally {
-          pendingWrites.delete(write);
-          summaryRevisionRef.current[site] += 1;
-        }
+            allowUnprotected: command.allowUnprotected
+          })
+        : (await credentialVault.delete(site),
+          { site, state: 'missing', hasCredential: false, protection: null } as const);
+      markDiagnosticStage(trace, 'persist', { site });
+      if (!current()) {
+        finishDiagnosticTrace(trace, 'stale', { site, reason: 'stale' });
+        return;
       }
+      setSummaries((previous) => ({ ...previous, [site]: summary }));
+      markDiagnosticStage(trace, 'apply', { site });
+      notify(save ? '登录信息已安全保存。' : '已删除保存的登录信息，当前网站登录未受影响。');
+      finishDiagnosticTrace(trace, 'success', { site });
+    } catch (error) {
+      if (current() && error instanceof CredentialDeletionIncompleteError)
+        setSummaries((previous) => ({ ...previous, [site]: error.summary }));
+      const reason = normalizeDiagnosticReason(error);
+      finishDiagnosticTrace(trace, reason === 'canceled' ? 'canceled' : 'failure', { site, reason });
+      throw error;
+    } finally {
+      if (current()) versions.set(site, version + 1);
+    }
+  };
 
-      const trace = beginDiagnosticTrace('credential', 'delete', { site, store: 'secure-store', generation });
-      markDiagnosticStage(trace, 'guard', { site, state: 'confirmed', generation });
-      let deleted = false;
-      try {
-        await credentialVault.delete(site);
-        deleted = true;
-        markDiagnosticStage(trace, 'persist', { site, store: 'secure-store', state: 'cleared' });
-        const summary = await credentialVault.getSummary(site);
-        commitSummary(trace, summary, '已删除保存的登录信息，当前网站登录未受影响。');
-      } catch (error) {
-        if (error instanceof CredentialDeletionIncompleteError && isOwnerCurrent(write.owner)) {
-          setCredentialSummaries((current) => ({ ...current, [site]: error.summary }));
-        }
-        markDiagnosticStage(trace, deleted ? 'apply' : 'persist', { site, state: 'error', reason: 'storage_error' });
-        finishDiagnosticTrace(trace, 'failure', { site, reason: 'storage_error' });
-        throw error;
-      } finally {
-        pendingWrites.delete(write);
-        summaryRevisionRef.current[site] += 1;
+  const finish = (result: DiagnosticOutcome, reason?: DiagnosticReason) => {
+    const active = fills.active;
+    if (active) finishDiagnosticTrace(active.trace, result, { site: active.site, reason });
+    fills.close();
+    if (mounted) display(fills.snapshot);
+  };
+  const clearCredentialLoginIntent = (site: Site, reason: 'canceled' | 'storage_error' = 'canceled') => {
+    if (fills.current?.site === site) finish(reason === 'storage_error' ? 'failure' : 'canceled', reason);
+  };
+  const begin = (site: Site, mode: 'probing' | 'reading-native') => {
+    if (fills.current) finish('stale', 'stale');
+    const trace = beginDiagnosticTrace('credential', 'load', { site });
+    if (!allowed(site) || (mode === 'probing' && inputs().webViewBlockMessage)) {
+      finishDiagnosticTrace(trace, 'blocked', { site });
+      return;
+    }
+    const fill = fills.begin(site, trace, mode);
+    display(fills.snapshot);
+    return fill;
+  };
+  const read = async (
+    fill: NonNullable<typeof fills.active>,
+    current: () => boolean,
+    apply: (value: NonNullable<Awaited<ReturnType<typeof credentialVault.readForFill>>>) => void
+  ) => {
+    const { site, trace } = fill;
+    const valid = () => mounted && fills.active === fill && current() && allowed(site);
+    if (!valid()) return false;
+    try {
+      markDiagnosticStage(trace, 'credential', { site, store: 'secure-store' });
+      const value = await credentialVault.readForFill(site);
+      if (!valid()) return false;
+      if (!value || value.site !== site) {
+        notify('没有可用的保存登录信息，请重新保存。');
+        finish('blocked');
+        void reloadCredentialSummaries();
+        return false;
       }
-    },
-    [isOwnerCurrent, notifyRef, pendingWrites]
-  );
+      apply(value);
+      return true;
+    } catch (error) {
+      if (valid()) {
+        finish('failure', normalizeDiagnosticReason(error));
+        notify('未填入登录信息：' + errorMessage(error));
+        void reloadCredentialSummaries();
+      }
+      return false;
+    } finally {
+      if (mounted && fills.active === fill && !valid()) finish('stale', 'stale');
+    }
+  };
 
+  const fillNativeForm = async (
+    site: Site,
+    onFill: (account: string, secret: string, generation: number) => void,
+    isCurrent: () => boolean = () => true
+  ) => {
+    const fill = begin(site, 'reading-native');
+    if (!fill) return false;
+    return read(fill, isCurrent, (value) => {
+      onFill(value.account, value.password, fill.attempt);
+      finish('success');
+    });
+  };
+  const isNativeFillPending = (site: Site) => fills.active?.phase === 'reading-native' && fills.active.site === site;
+  const prepareNativeFill = (site: Site) => {
+    if (fills.current) finish('stale', 'stale');
+    fills.prepare(site);
+    display(fills.snapshot);
+  };
+
+  const requestWebViewCredentialFill = (site: Site) => begin(site, 'probing')?.attempt ?? null;
+  const cancelFill = () => {
+    if (fills.current) finish('canceled', 'canceled');
+  };
+  const retireCredentialFillDocument = (site: Site, attempt: number) => {
+    if (fills.active?.site === site && fills.active.attempt === attempt) finish('stale', 'stale');
+  };
+  const finishCredentialFillForLoginFailure = (site: Site, attempt: number, reason: LoginWebViewFailureReason) => {
+    if (finishCredentialFillTraceForWebViewFailure(fills.active ?? null, site, attempt, reason)) {
+      fills.close();
+      display(fills.snapshot);
+    }
+  };
+
+  const handleCredentialLoginFormMessage: LoginFormMessageHandler = (event, readDocument) => {
+    const message = parseLoginFormMessage(event.nativeEvent.data);
+    if (!message) return false;
+    const { site, attempt, type } = message;
+    const fill = fills.active;
+    if (!fill || site !== fill.site || attempt !== fill.attempt || fill.phase === 'reading-native') return true;
+    if (!message.ok || !isTrustedLoginFormMessageSource(message, event.nativeEvent.url)) {
+      finish('blocked');
+      notify('表单已变化，请手动登录。');
+      return true;
+    }
+    if (type === 'login-form-fill') {
+      if (fill.phase === 'injected') {
+        finish('success');
+        notify('已填入保存的登录信息，请完成验证后手动提交。');
+      }
+    } else if (fill.phase === 'probing') {
+      const document = readDocument();
+      if (!document) {
+        finish('stale', 'stale');
+        return true;
+      }
+      fill.phase = 'reading-web';
+      void read(
+        fill,
+        () => readDocument() === document,
+        (value) => {
+          fill.phase = 'injected';
+          document.injectJavaScript(LOGIN_FORM_ADAPTERS[site].fillScript(value, attempt));
+        }
+      );
+    }
+    return true;
+  };
   return {
-    clearCredentialLoginIntent,
-    credentialFillAttempt,
-    credentialLoginSite: credentialFillAttempt?.site ?? null,
-    credentialSummaries,
-    fillNativeForm,
-    finishCredentialFillForLoginFailure,
-    openLoginWithFill,
-    writeCredential,
-    handleCredentialLoginFormMessage,
-    isNativeFillPending,
-    nativeFillPendingSite,
-    openAccountLogin,
-    pendingCredentialFillSite,
+    connect() {
+      mounted = true;
+      return () => {
+        mounted = false;
+      };
+    },
     reloadCredentialSummaries,
-    requestWebViewCredentialFill,
-    retireCredentialFillDocument
+    actions: {
+      writeCredential,
+      prepareNativeFill,
+      cancelFill,
+      clearCredentialLoginIntent,
+      fillNativeForm,
+      isNativeFillPending,
+      requestWebViewCredentialFill,
+      handleCredentialLoginFormMessage,
+      retireCredentialFillDocument,
+      finishCredentialFillForLoginFailure
+    }
   };
 }

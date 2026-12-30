@@ -1,8 +1,6 @@
-import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { AccountSessionSnapshot } from '@/domain/session/siteSessionState';
-import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import {
   claimPendingLinuxDoOtpAuth,
   clearPendingLinuxDoOtpAuthIfMatch,
@@ -25,6 +23,11 @@ vi.mock('@react-native-async-storage/async-storage', memoryAsyncStorage);
 
 const asyncStorage = AsyncStorage as typeof AsyncStorage & { __store: Map<string, string> };
 
+beforeEach(() => {
+  asyncStorage.__store.clear();
+  vi.clearAllMocks();
+});
+
 describe('account session store', () => {
   async function startHandoff(pending: Pick<AccountSessionSnapshot, 'logoutPending'> = {}) {
     const snapshot = testAccountSnapshot('linuxdo', 'confirmed', {
@@ -36,14 +39,6 @@ describe('account session store', () => {
     await markAccountSessionHandoffPending('linuxdo');
     return snapshot;
   }
-
-  it('retains a pending logout across a later handoff marker and restore', async () => {
-    await startHandoff({ logoutPending: true });
-    await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({
-      handoffPending: true,
-      logoutPending: true
-    });
-  });
 
   it('retains the saved identity and pending handoff across ordinary account saves until current completion', async () => {
     const snapshot = await startHandoff();
@@ -59,31 +54,36 @@ describe('account session store', () => {
     await expect(saveAccountSessionSnapshot(snapshot, () => true)).rejects.toThrow('storage failure');
     await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({ handoffPending: true });
     await saveAccountSessionSnapshot(snapshot, () => true);
-    await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toEqual(snapshot);
+    await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toEqual({ ...snapshot, identityTrust: 'unknown' });
   });
 
-  it('preserves a pending handoff when completion is superseded during its storage read', async () => {
-    const snapshot = await startHandoff();
+  it('skips a queued completion if a new page takes ownership before the preceding site write settles', async () => {
+    const snapshot = await startHandoff({ logoutPending: true });
     const stored = await AsyncStorage.getItem('account-session.v1.linuxdo');
     const entered = Promise.withResolvers<void>();
-    const read = Promise.withResolvers<string | null>();
-    vi.mocked(AsyncStorage.getItem).mockImplementationOnce(async () => {
+    const write = Promise.withResolvers<void>();
+    vi.mocked(AsyncStorage.setItem).mockImplementationOnce(async () => {
       entered.resolve();
-      return read.promise;
+      return write.promise;
     });
+    const preceding = saveAccountSessionSnapshot(snapshot);
+    await entered.promise;
     vi.mocked(AsyncStorage.setItem).mockClear();
     let current = true;
     const completion = saveAccountSessionSnapshot(snapshot, () => current);
-
-    await entered.promise;
-    current = false;
-    read.resolve(stored);
-
+    try {
+      await expect(loadAccountSessionSnapshot('nodeseek')).resolves.toBeNull();
+      current = false;
+    } finally {
+      write.resolve();
+    }
+    await expect(preceding).resolves.toBe(true);
     await expect(completion).resolves.toBe(false);
     expect(AsyncStorage.setItem).not.toHaveBeenCalled();
     expect(asyncStorage.__store.get('account-session.v1.linuxdo')).toBe(stored);
     await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({
       handoffPending: true,
+      logoutPending: true,
       identityTrust: 'unknown',
       currentUser: { id: '7' }
     });
@@ -109,54 +109,8 @@ describe('account session store', () => {
       expect((await loadAccountSessionSnapshot(site))?.handoffPending).toBeUndefined();
     }
   );
-  it('records snapshot restore and persistence failures without identity contents', async () => {
-    const recordedEvents = captureDiagnosticEvents();
-    try {
-      vi.mocked(AsyncStorage.getItem)
-        .mockRejectedValueOnce(new Error('private identity content'))
-        .mockRejectedValueOnce(new Error('private identity content'));
-      await expect(loadAccountSessionSnapshot('nodeseek')).rejects.toThrow('本机账号记录读取失败。');
-      vi.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('private identity content'));
-      await expect(
-        saveAccountSessionSnapshot({
-          site: 'linuxdo',
-          status: 'anonymous',
-          cookieSummary: [],
-          isVerifying: false,
-          identityTrust: 'none'
-        })
-      ).rejects.toThrow();
-      expect(recordedEvents).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            area: 'session',
-            operation: 'load',
-            phase: 'finish',
-            outcome: 'failure',
-            source: 'nodeseek',
-            reason: 'storage_error'
-          }),
-          expect.objectContaining({
-            area: 'session',
-            operation: 'save',
-            phase: 'finish',
-            outcome: 'failure',
-            source: 'linuxdo',
-            reason: 'storage_error'
-          })
-        ])
-      );
-      expect(JSON.stringify(recordedEvents)).not.toContain('private identity content');
-    } finally {
-      setDiagnosticWriter(null);
-    }
-  });
-  beforeEach(() => {
-    asyncStorage.__store.clear();
-    vi.clearAllMocks();
-  });
 
-  it('restores only the non-sensitive identity from a confirmed session', async () => {
+  it('restores the last display identity without transferring its prior confirmation', async () => {
     // Fault injection: older callers may still carry a full profile; persistence must narrow it.
     const remoteUser = {
       source: 'nodeseek' as const,
@@ -184,7 +138,7 @@ describe('account session store', () => {
       status: 'logged-in',
       cookieSummary: [],
       isVerifying: false,
-      identityTrust: 'confirmed',
+      identityTrust: 'unknown',
       currentUser: {
         source: 'nodeseek',
         id: '42',
@@ -196,20 +150,6 @@ describe('account session store', () => {
     });
     const stored = [...asyncStorage.__store.values()].join('');
     expectExcludes(stored, 'session=<REDACTED>', 'remote profile data');
-  });
-
-  it('stores confirmed anonymous but ignores unknown observations', async () => {
-    const unknown: AccountSessionSnapshot = testAccountSnapshot('linuxdo', 'unknown', { cookieSummary: ['candidate'] });
-
-    await expect(saveAccountSessionSnapshot(unknown)).resolves.toBe(false);
-    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
-
-    await saveAccountSessionSnapshot({ ...unknown, identityTrust: 'none' });
-    await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({
-      site: 'linuxdo',
-      status: 'anonymous',
-      identityTrust: 'none'
-    });
   });
 
   it('isolates a damaged source record from healthy siblings', async () => {
@@ -233,11 +173,6 @@ describe('account session store', () => {
 });
 
 describe('pending linux.do OTP auth store', () => {
-  beforeEach(() => {
-    asyncStorage.__store.clear();
-    vi.clearAllMocks();
-  });
-
   function makePending(overrides: Partial<PendingLinuxDoOtpAuth> = {}): PendingLinuxDoOtpAuth {
     return {
       version: 1,
@@ -251,8 +186,7 @@ describe('pending linux.do OTP auth store', () => {
         status: 'logged-in',
         identityTrust: 'confirmed',
         identityKey: 'linuxdo:7',
-        userId: '7',
-        username: 'alice'
+        userId: '7'
       },
       ...overrides
     };

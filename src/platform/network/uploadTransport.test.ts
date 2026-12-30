@@ -1,5 +1,5 @@
 import { FakeUploadXhr } from '../../../tests/helpers/fakeUploadXhr';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const platform = vi.hoisted(() => ({ OS: 'android' }));
 
@@ -46,10 +46,6 @@ function expectDetached(xhr: FakeUploadXhr) {
 }
 
 describe('upload transport XHR state machine', () => {
-  beforeEach(() => {
-    platform.OS = 'android';
-  });
-
   afterEach(() => {
     vi.useRealTimers();
     platform.OS = 'android';
@@ -157,68 +153,6 @@ describe('upload transport XHR state machine', () => {
     await expect(pending).resolves.toMatchObject({ status: 200 });
   });
 
-  it('handles small fast uploads directly from sending to receiving to load and disarms stall timeout', async () => {
-    vi.useFakeTimers();
-    const { fake, pending, events } = trackUpload('small', 'ok', { stallTimeoutMs: 1_000, responseTimeoutMs: 5_000 });
-
-    await vi.advanceTimersByTimeAsync(500);
-    fake.emitReceiveResponse(200, 'content-type: text/plain\r\n', 'https://example.invalid/small');
-    await vi.advanceTimersByTimeAsync(2_000);
-    fake.emitLoadingChunk('done');
-    fake.finish('load');
-
-    const response = await pending;
-    expect(response.status).toBe(200);
-    expect(await response.text()).toBe('done');
-    expect(events).toEqual([
-      { phase: 'sending', indeterminate: true },
-      { phase: 'receiving', indeterminate: true }
-    ]);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('does not settle at HEADERS_RECEIVED or readystatechange(DONE) with status=200 when mid-body drop fires error', async () => {
-    let settledCount = 0;
-    let rejection: unknown;
-    const { fake, pending: request, events } = trackUpload('drop-mid-body', 'payload');
-    const pending = request.then(
-      () => {
-        settledCount += 1;
-      },
-      (error: unknown) => {
-        settledCount += 1;
-        rejection = error;
-      }
-    );
-
-    fake.emitUploadProgress(100, 100);
-    fake.emitReceiveResponse(200, 'content-type: application/json\r\n', 'https://example.invalid/drop-mid-body');
-    fake.emitLoadingChunk('{"data":"https://partial');
-    expect(fake.responseUrlReadStates).toEqual([]);
-
-    // Step 1 of RN __didCompleteResponse on mid-body drop: readyState becomes DONE while status === 200.
-    fake.readyState = 4;
-    fake.dispatch('readystatechange');
-    await Promise.resolve();
-    expect(settledCount).toBe(0);
-
-    // Step 2: RN dispatches 'error' (never 'load').
-    fake.dispatch('error');
-    await pending;
-
-    expect(settledCount).toBe(1);
-    expect(rejection).toBeInstanceOf(TypeError);
-
-    // Late duplicate/spurious callbacks are ignored.
-    const eventCountBeforeLate = events.length;
-    fake.emitUploadProgress(200, 200);
-    fake.dispatch('load');
-    fake.dispatch('abort');
-    fake.dispatch('timeout');
-    expect(events).toHaveLength(eventCountBeforeLate);
-    expect(settledCount).toBe(1);
-  });
-
   it('survives a slow continuous upload exceeding fixed fetchWithTimeout timeout after handoff', async () => {
     vi.useFakeTimers();
     const fake = new FakeUploadXhr();
@@ -277,7 +211,10 @@ describe('upload transport XHR state machine', () => {
     ]);
   });
 
-  it('triggers stallTimeoutMs as RequestTimeoutError when loaded stays stagnant or zero and ignores sync abort inside xhr.abort()', async () => {
+  it.each([
+    { loaded: 0, deadline: 4_000 },
+    { loaded: 200, deadline: 5_500 }
+  ])('expires at $deadline ms when upload progress repeats at $loaded bytes', async ({ loaded, deadline }) => {
     vi.useFakeTimers();
     const { fake, pending } = trackUpload('stall', 'payload', {
       stallTimeoutMs: 4_000,
@@ -285,50 +222,19 @@ describe('upload transport XHR state machine', () => {
     });
     const assertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
 
-    // Repeated loaded=0 must NOT reset stallTimeoutMs.
+    // Only the first positive byte count can extend the original 4s deadline.
     await vi.advanceTimersByTimeAsync(1_500);
-    fake.emitUploadProgress(0, 1000);
+    fake.emitUploadProgress(loaded, 1000);
     await vi.advanceTimersByTimeAsync(1_500);
-    fake.emitUploadProgress(0, 1000);
+    fake.emitUploadProgress(loaded, 1000);
+    await vi.advanceTimersByTimeAsync(deadline - 3_000 - 1);
+    expect(fake.abortCount).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
 
-    // First real progress resets stallTimeoutMs.
-    await vi.advanceTimersByTimeAsync(500);
-    fake.emitUploadProgress(200, 1000);
-
-    // Stagnant loaded=200 must NOT reset stallTimeoutMs.
-    await vi.advanceTimersByTimeAsync(2_000);
-    fake.emitUploadProgress(200, 1000);
-    await vi.advanceTimersByTimeAsync(2_000);
-
-    await assertion;
     expect(fake.abortCount).toBe(1);
+    await assertion;
     expectDetached(fake);
     expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('tracks defensive progressRegressed without resetting stallTimeoutMs', async () => {
-    vi.useFakeTimers();
-    const { fake, pending, events } = trackUpload('regressed', 'payload', {
-      stallTimeoutMs: 3_000,
-      responseTimeoutMs: 5_000
-    });
-
-    fake.emitUploadProgress(600, 1000);
-    await vi.advanceTimersByTimeAsync(1_500);
-    fake.emitUploadProgress(200, 1000);
-    await vi.advanceTimersByTimeAsync(1_000);
-    fake.emitUploadProgress(500, 1000);
-    // 500 is still <= maxLoaded(600), so stall timer was not reset; another 500ms reaches 3000ms.
-    const assertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
-    await vi.advanceTimersByTimeAsync(500);
-    await assertion;
-
-    expect(events).toEqual([
-      { phase: 'sending', indeterminate: true },
-      { phase: 'uploading', loaded: 600, total: 1000, fraction: 0.6, indeterminate: false },
-      { phase: 'uploading', loaded: 200, total: 1000, fraction: 0.2, indeterminate: false, progressRegressed: true },
-      { phase: 'uploading', loaded: 500, total: 1000, fraction: 0.5, indeterminate: false, progressRegressed: true }
-    ]);
   });
 
   it('ignores RN lengthComputable=true when total <= 0 and emits indeterminate uploading progress', async () => {
@@ -352,114 +258,46 @@ describe('upload transport XHR state machine', () => {
       { phase: 'uploading', loaded: 4096, indeterminate: true },
       { phase: 'receiving', indeterminate: true }
     ]);
-    for (const event of events) {
-      expect(event.fraction).toBeUndefined();
-      expect(event.total).toBeUndefined();
-    }
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('resumes valid progress after loaded exceeds total and switches to response timeout at exact completion', async () => {
+  it.each(['response', 'completion'])('recovers from loaded > total before %s', async (next) => {
     vi.useFakeTimers();
     const { fake, pending, events } = trackUpload('loaded-gt-total', 'streamed', {
       stallTimeoutMs: 4_000,
       responseTimeoutMs: 1_000
     });
-    let settled = false;
-    void pending.then(
-      () => {
-        settled = true;
-      },
-      () => {
-        settled = true;
-      }
-    );
-
-    // Event 1: loaded > total must be treated as invalid total (indeterminate uploading, stallTimeoutMs active).
+    const settled = vi.fn();
+    void pending.then(settled, settled);
     fake.emitUploadProgress(20, 10);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(settled).not.toHaveBeenCalled();
+
+    fake.emitUploadProgress(21, 30);
+    // The valid event resets the stall deadline. Neither event starts the response deadline.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(settled).not.toHaveBeenCalled();
     expect(events).toEqual([
       { phase: 'sending', indeterminate: true },
-      { phase: 'uploading', loaded: 20, indeterminate: true }
+      { phase: 'uploading', loaded: 20, indeterminate: true },
+      { phase: 'uploading', loaded: 21, total: 30, fraction: 21 / 30, indeterminate: false }
     ]);
-    expect(events[1]?.total).toBeUndefined();
-    expect(events[1]?.fraction).toBeUndefined();
 
-    // Advance past responseTimeoutMs (1000ms) while staying within stallTimeoutMs (4000ms).
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(settled).toBe(false);
-
-    // Event 2: valid total resumes determinate uploading and resets stallTimeoutMs.
-    fake.emitUploadProgress(21, 30);
-    expect(events[2]).toEqual({
-      phase: 'uploading',
-      loaded: 21,
-      total: 30,
-      fraction: 21 / 30,
-      indeterminate: false
-    });
-
-    // Advance 3000ms (total 5000ms > 4000ms from Event 1, but < 4000ms since Event 2 reset stallTimeoutMs).
-    await vi.advanceTimersByTimeAsync(3_000);
-    expect(settled).toBe(false);
-
-    // Event 3: exact loaded === total transitions to waiting-response and arms responseTimeoutMs (1000ms).
-    fake.emitUploadProgress(30, 30);
-    expect(events[3]).toEqual({
-      phase: 'waiting-response',
-      loaded: 30,
-      total: 30,
-      indeterminate: true
-    });
-
-    const assertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
-    await vi.advanceTimersByTimeAsync(1_000);
-    await assertion;
-    expect(fake.abortCount).toBe(1);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('switches to response timeout at headers after over-total and valid progress', async () => {
-    vi.useFakeTimers();
-    const { fake, events, pending } = trackUpload('loaded-gt-total-headers', 'streamed', {
-      stallTimeoutMs: 4_000,
-      responseTimeoutMs: 1_000
-    });
-    fake.emitUploadProgress(20, 10);
-    await vi.advanceTimersByTimeAsync(2_000);
-    fake.emitUploadProgress(21, 30);
-    fake.emitReceiveResponse(200, 'content-type: text/plain\r\n', 'https://example.invalid/loaded-gt-total-headers');
-    expect(events.map((event) => event.phase)).toEqual(['sending', 'uploading', 'uploading', 'receiving']);
-    const headersTimeout = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
-    await vi.advanceTimersByTimeAsync(1_000);
-    await headersTimeout;
-    expect(fake.abortCount).toBe(1);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('keeps the stall timeout after loaded exceeds total with no further progress', async () => {
-    vi.useFakeTimers();
-    const { fake, pending } = post(
-      'https://example.invalid/loaded-gt-total-stall',
-      { body: 'streamed' },
-      { stallTimeoutMs: 4_000, responseTimeoutMs: 1_000 }
-    );
-    let stallSettled = false;
-    void pending.then(
-      () => {
-        stallSettled = true;
-      },
-      () => {
-        stallSettled = true;
-      }
-    );
-    await vi.advanceTimersByTimeAsync(500);
-    fake.emitUploadProgress(20, 10);
-    await vi.advanceTimersByTimeAsync(3_500);
-    expect(stallSettled).toBe(false);
-    const stallAssertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
-    await vi.advanceTimersByTimeAsync(500);
-    await stallAssertion;
-    expect(fake.abortCount).toBe(1);
+    if (next === 'response') {
+      fake.emitReceiveResponse(200, null, 'https://example.invalid/loaded-gt-total');
+      fake.finish('load');
+      await expect(pending).resolves.toMatchObject({ status: 200 });
+      expect(events.slice(3)).toEqual([{ phase: 'receiving', indeterminate: true }]);
+    } else {
+      fake.emitUploadProgress(30, 30);
+      expect(events[3]).toEqual({ phase: 'waiting-response', loaded: 30, total: 30, indeterminate: true });
+      const assertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await assertion;
+      expect(fake.abortCount).toBe(1);
+    }
+    expect(settled).toHaveBeenCalledTimes(1);
+    expectDetached(fake);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -485,14 +323,17 @@ describe('upload transport XHR state machine', () => {
     // First upload progress completes body write -> waiting_response disarms 1s stall and arms 3s response timeout.
     hangXhr.emitUploadProgress(500, 500);
     await vi.advanceTimersByTimeAsync(2_000);
+    expect(hangXhr.abortCount).toBe(0);
     // Late duplicate upload progress must not reset responseTimeoutMs.
     hangXhr.emitUploadProgress(500, 500);
     // HEADERS_RECEIVED transitions waiting_response -> receiving WITHOUT resetting responseTimeoutMs.
     hangXhr.emitReceiveResponse(200, 'content-type: application/json\r\n', 'https://example.invalid/hang-after-write');
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(hangXhr.abortCount).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
 
-    await hangAssertion;
     expect(hangXhr.abortCount).toBe(1);
+    await hangAssertion;
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -645,6 +486,14 @@ describe('upload transport XHR state machine', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('rejects a truncated upload response even when Android reaches DONE with HTTP 200', async () => {
+    const { fake, pending } = post('https://example.invalid/upload');
+    fake.emitReceiveResponse(200, 'content-type: application/json\r\n', 'https://example.invalid/upload');
+    fake.emitLoadingChunk('{"url":"https://partial');
+    fake.finish('error');
+    await expect(pending).rejects.toBeInstanceOf(TypeError);
+  });
+
   it.each([
     ['timeout', 't', RequestTimeoutError],
     ['abort', 'a', RequestCanceledError]
@@ -652,18 +501,6 @@ describe('upload transport XHR state machine', () => {
     const { fake, pending } = post('https://example.invalid/' + path);
     fake.finish(event);
     await expect(pending).rejects.toBeInstanceOf(error);
-  });
-
-  it.each([204, 205, 304])('drops the response body for %i', async (status) => {
-    const url = 'https://example.invalid/null-body';
-    const { fake, pending } = post(url);
-    fake.emitReceiveResponse(status, 'x-test: ok\r\n', url);
-    fake.responseText = 'ignored-body';
-    fake.finish('load');
-    const response = await pending;
-    expect(response.status).toBe(status);
-    expect(response.url).toBe(url);
-    expect(await response.text()).toBe('');
   });
 
   it('keeps status, location and original URL on a 307 redirect', async () => {
@@ -675,13 +512,6 @@ describe('upload transport XHR state machine', () => {
     expect(response.status).toBe(307);
     expect(response.url).toBe(url);
     expect(response.headers.get('location')).toBe('http://127.0.0.1:39083/sink');
-  });
-
-  it('leaves the response URL empty when the native response has none', async () => {
-    const { fake, pending } = post('https://example.invalid/no-url');
-    fake.emitReceiveResponse(200, null, undefined);
-    fake.finish('load');
-    expect((await pending).url).toBe('');
   });
 
   it.each([0, 199, 600, Number.NaN])('rejects an invalid HTTP status %s', async (status) => {

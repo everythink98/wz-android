@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { Platform } from 'react-native';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { Screen } from '@/ui/navigation/types';
@@ -8,71 +8,55 @@ import {
   CURRENT_EXPO_VERSION,
   CURRENT_REACT_NATIVE_VERSION
 } from '@/platform/update/appUpdate';
-import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
+import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 
-export function useAppDiagnosticsRuntime({
-  accountSessionViewModels,
-  appUpdateBusy,
-  dimensions,
-  fontScale,
-  getCurrentScreen,
-  proxyEnabled,
-  statusBusy,
-  subscribeNavigation,
-  themeDark
-}: {
+interface AppDiagnostics {
   accountSessionViewModels: SiteSessionViewModels;
   appUpdateBusy: boolean;
   dimensions: { height: number; width: number };
   fontScale: number;
   getCurrentScreen: () => Screen;
+  subscribeNavigation: (listener: () => void) => () => void;
   proxyEnabled: boolean;
   statusBusy: boolean;
-  subscribeNavigation: (listener: () => void) => () => void;
   themeDark: boolean;
-}) {
+}
+export function useAppDiagnosticsRuntime({
+  accountSessionViewModels,
+  appUpdateBusy,
+  dimensions: { width, height },
+  fontScale,
+  getCurrentScreen,
+  subscribeNavigation,
+  proxyEnabled,
+  statusBusy,
+  themeDark
+}: AppDiagnostics) {
+  const screen = useSyncExternalStore(subscribeNavigation, getCurrentScreen);
+  const isBusy = screen === 'more' ? appUpdateBusy || statusBusy : undefined;
+  useEffect(() => {
+    const state = isBusy === undefined ? { emptyReason: 'route-owned' as const } : { isBusy };
+    finishDiagnosticTrace(beginDiagnosticTrace('app', 'page-state', { screen, ...state }), 'success');
+  }, [screen, isBusy]);
+  const { linuxdo, nodeseek, yaohuo } = accountSessionViewModels;
   const metadata = useMemo(
     () => ({
-      androidApiLevel: typeof Platform.Version === 'number' ? Platform.Version : undefined,
+      androidApiLevel: Platform.OS === 'android' ? Platform.Version : undefined,
       appVersion: CURRENT_APP_VERSION,
-      deviceModel: Platform.OS === 'android' ? Platform.constants.Model : undefined,
-      expoVersion: CURRENT_EXPO_VERSION,
-      fontScale,
-      linuxDoSession: accountSessionViewModels.linuxdo.status,
-      nodeSeekSession: accountSessionViewModels.nodeseek.status,
-      proxyEnabled,
-      reactNativeVersion: CURRENT_REACT_NATIVE_VERSION,
-      screenHeight: dimensions.height,
-      screenWidth: dimensions.width,
-      theme: themeDark ? ('dark' as const) : ('light' as const),
       versionCode: CURRENT_ANDROID_VERSION_CODE,
-      yaohuoSession: accountSessionViewModels.yaohuo.status
+      expoVersion: CURRENT_EXPO_VERSION,
+      reactNativeVersion: CURRENT_REACT_NATIVE_VERSION,
+      deviceModel: Platform.OS === 'android' ? Platform.constants.Model : undefined,
+      linuxDoSession: linuxdo.status,
+      nodeSeekSession: nodeseek.status,
+      yaohuoSession: yaohuo.status,
+      fontScale,
+      proxyEnabled,
+      screenHeight: height,
+      screenWidth: width,
+      theme: themeDark ? ('dark' as const) : ('light' as const)
     }),
-    [accountSessionViewModels, dimensions.height, dimensions.width, fontScale, proxyEnabled, themeDark]
+    [width, height, fontScale, proxyEnabled, themeDark, linuxdo.status, nodeseek.status, yaohuo.status]
   );
-  const pageStateRef = useRef('');
-
-  useEffect(() => {
-    const recordPageState = () => {
-      const screen = getCurrentScreen();
-      const isBusy = screen === 'more' && (appUpdateBusy || statusBusy);
-      const emptyReason = screen === 'more' ? 'none' : 'route-owned';
-      const stateKey = `${screen}:${isBusy}:false:1:${emptyReason}`;
-      if (pageStateRef.current === stateKey) return;
-      pageStateRef.current = stateKey;
-      const trace = beginDiagnosticTrace('app', 'page-state', {
-        screen,
-        isBusy,
-        hasError: false,
-        itemCount: 1,
-        emptyReason
-      });
-      markDiagnosticStage(trace, 'apply', { state: 'summary' });
-      finishDiagnosticTrace(trace, 'success');
-    };
-    recordPageState();
-    return subscribeNavigation(recordPageState);
-  }, [appUpdateBusy, getCurrentScreen, statusBusy, subscribeNavigation]);
-
   return { metadata };
 }

@@ -1,14 +1,14 @@
 import type { SourceErrorInfo } from '@/domain/forum/models';
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import type { SiteSessionState } from './siteSessionState';
-import type { AuthSurfaceCloseReason, AuthSurfaceHandoff } from './authSurfaceCoordinator';
+import type { AuthSurfaceCloseReason } from './authSurfaceCoordinator';
 
 export type LinuxDoPacketAuthorization = {
   ready: Promise<void>;
   isActive: () => boolean;
   onRevoked: (listener: () => void) => () => void;
   observeMount: (mounted: boolean) => void;
-  close: (reason: AuthSurfaceCloseReason, handoff?: AuthSurfaceHandoff) => Promise<boolean>;
+  close: (reason: AuthSurfaceCloseReason) => Promise<boolean>;
 };
 
 export type CredentialSite = SessionSource;

@@ -1,7 +1,27 @@
-import { projectQueryData } from '@/platform/query/queryEntry';
-import { type NodeSeekTopicAction, nodeSeekTopicActions, yaohuoTopicActions } from '@/sources/topicActionGateway';
-import { useCallback } from 'react';
+import { replyKey } from '@/domain/forum/feed';
+import type { TopicDetail, TopicPoll } from '@/domain/forum/models';
+import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
+import { beginDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
+import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
+import { isRawUnauthorized } from '@/platform/network/writeOutcome';
+import { pendingPostVote, type ForumWrites } from '@/forum/forumWrites';
+import { reconcileNodeSeekPoll, reconcilePostVote } from '@/forum/topicViews';
+import { rememberYaohuoChoice } from '@/platform/storage/yaohuoPollChoice';
+import { nodeSeekTopicActions, yaohuoTopicActions } from '@/sources/topicActionGateway';
+import { discourseVoteReadback, fetchNodeSeekVoteInfo, isConfirmedNodeSeekAction } from '@/sources/topicInteractions';
+import { mergedReplyPages, type ReplyWindow } from '../model/replyPagination';
+import type { ReplyViewKeys } from '../model/topicReplyViews';
+import {
+  topicPollLockActionKey,
+  topicPollVoteActionKey,
+  nodeSeekVoteMatches,
+  nodeSeekVoteResult
+} from './actionHelpers';
+import { confirmTopicAction } from './topicActionConfirmation';
+import { topicActionDecisionMessage } from './topicActionDecision';
+import { writeDeliveryOutcome, TopicWriteFailure, type TopicWriteDelivery } from './topicActionDelivery';
 import type {
+  MutationCompletion,
   TopicMutationTools,
   TopicActionsRuntime,
   TopicWriteControls,
@@ -9,453 +29,300 @@ import type {
 } from './topicActionRuntime';
 import type { SiteActionRequests } from './useTopicSiteRequests';
 
-import { authenticatedReadAt } from '@/domain/forum/readPlan';
-import { isRecord } from '@/domain/forum/html';
-import type { Topic, TopicDetail, TopicPoll } from '@/domain/forum/models';
-import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
-import { applyPollVoteToReplies, applyPollVoteToTopic } from '@/domain/forum/topicActionState';
-import { topicKey } from '@/domain/reader/readerData';
-import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
-import { type DiagnosticTrace, normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
-import type { RequestDispatchState } from '@/platform/network/request';
-import { forumWrites } from '@/platform/query/forumWrites';
-import { rememberYaohuoChoice } from '@/platform/storage/yaohuoPollChoice';
-import {
-  discoursePolls,
-  discourseVoteReceipt,
-  fetchNodeSeekVoteInfo,
-  isConfirmedNodeSeekAction
-} from '@/sources/topicInteractions';
-import { canVotePollOnTopic, topicPollLockActionKey, topicPollVoteActionKey } from './actionHelpers';
-import { confirmTopicAction } from './topicActionConfirmation';
-import { topicActionDecisionMessage } from './topicActionDecision';
-import { isRawUnauthorized } from '@/platform/network/writeOutcome';
-import {
-  unconfirmedWriteFailure,
-  HandledMutationError,
-  TopicWriteFailure,
-  writeDeliveryOutcome
-} from './topicActionDelivery';
-import { updateReplyWindows } from '../model/topicReplyViews';
-
-type PollResultApplication = {
-  actionKey: string;
-  actionTopic: Topic;
-  confirmedPoll?: TopicPoll;
-  optionIds: string[];
-  poll: TopicPoll;
-};
-
-export function useTopicPollActions({
-  readGateway,
-  getNodeSeekUserAgent,
-  notify,
-  executeMutation,
-  actionDialogSignal,
-  ownsActionVisit,
-  decisionFor,
-  assertWritableTicket,
-  reject401Fetcher,
-  reportAccountError,
-  cacheKeys,
-  runNodeSeekRequest,
-  runLinuxDoRequest,
-  runYaohuoRequest,
-  queryClient,
-  actionTopic
-}: TopicMutationTools &
+type Tools = TopicMutationTools &
   SiteActionRequests &
   Pick<TopicActionsRuntime, 'getNodeSeekUserAgent' | 'readGateway'> &
   Pick<TopicWriteControls, 'assertWritableTicket' | 'reject401Fetcher' | 'reportAccountError' | 'ownsActionVisit'> &
-  Pick<TopicActionScope, 'actionTopic' | 'actionDialogSignal' | 'decisionFor'>) {
-  const applyPollResult = useCallback(
-    ({ actionKey, actionTopic, confirmedPoll, optionIds, poll }: PollResultApplication) => {
-      const patch = {
-        pollId: poll.id,
-        pollName: poll.name,
-        pollPostId: poll.postId,
-        optionIds,
-        ...(confirmedPoll ? { confirmedPoll } : {})
-      };
-      const keys = cacheKeys(actionTopic);
-      projectQueryData<TopicDetail>(
-        queryClient,
-        keys.detailKey,
-        (current) => applyPollVoteToTopic(current, patch),
-        actionKey
-      );
-      updateReplyWindows(
-        queryClient,
-        keys,
-        (replies) => applyPollVoteToReplies(replies, patch, actionTopic.source),
-        actionKey
-      );
-    },
-    [cacheKeys, queryClient]
-  );
+  Pick<TopicActionScope, 'actionTopic' | 'actionDialogSignal' | 'decisionFor' | 'currentViewRef'> & {
+    writes: ForumWrites | undefined;
+  };
+type Attempt = {
+  poll: TopicPoll;
+  optionIds: string[];
+  key: string;
+  verify: boolean;
+  trace: DiagnosticTrace;
+  replyId?: string;
+  lock: boolean;
+};
+const pending = '投票结果待核对，请先核对原站状态';
 
-  const writeNodeSeekPoll = useCallback(
-    async ({
-      kind,
-      dispatchState,
-      key,
-      poll,
-      request,
-      ticket,
-      trace,
-      isCurrent
-    }: {
-      kind: 'vote' | 'lock';
-      dispatchState: RequestDispatchState;
-      poll: TopicPoll;
-      key: string;
-      request: NodeSeekTopicAction<'interaction'> | undefined;
-      ticket: WritableSessionTicket;
-      trace: DiagnosticTrace;
-      isCurrent?: () => boolean;
-    }) => {
-      const pollId = poll.id;
-      if (!pollId) throw new HandledMutationError('投票 id 不正确', 'blocked', 'not_ready');
-      const session = forumWrites(queryClient, ticket);
-      const receipt = session.polls.get(key);
-      if (receipt?.phase === 'sending') {
-        const message = '上次投票操作仍在发送，请等待结果';
-        notify(message);
-        throw new HandledMutationError(message, 'blocked', 'busy');
-      }
-      let confirmedWrite = false;
-      const token = receipt?.token ?? Symbol('poll');
-      const owns = () => session.polls.get(key)?.token === token;
-      const assertCurrent = () => {
-        assertWritableTicket(ticket, confirmedWrite);
-        if (!owns()) throw new HandledMutationError('投票状态已变化', 'stale', 'stale', confirmedWrite);
+function checkTarget(tools: Tools, ticket: WritableSessionTicket, attempt: Attempt) {
+  const { replyId, poll, lock, optionIds } = attempt;
+  const { currentViewRef, actionTopic, queryClient } = tools;
+  const { detailKey, repliesKey } = tools.writeTarget(actionTopic, ticket);
+  const view = currentViewRef.current;
+  const window = queryClient.getQueryData<ReplyWindow>(repliesKey);
+  const opening = queryClient.getQueryData<TopicDetail>(detailKey);
+  const locate = (polls?: TopicPoll[]) => polls?.find((p) => p.id === poll.id);
+  const findReply = (items: typeof view.topicReplies) =>
+    locate(items.find((reply) => replyKey(reply) === replyId)?.polls);
+  const visible = replyId ? findReply(view.topicReplies) : locate(view.topicDetail?.polls);
+  const cached = replyId
+    ? window
+      ? findReply(mergedReplyPages(window))
+      : visible
+    : opening
+      ? locate(opening.polls)
+      : visible;
+  function valid(current?: TopicPoll) {
+    if (!current || current.closed || current.readonly) return false;
+    return lock
+      ? !!current.ownerId && current.ownerId === poll.ownerId && ticket.identityKey === 'nodeseek:' + current.ownerId
+      : nodeSeekVoteMatches(poll, current, optionIds);
+  }
+  if (!tools.ownsActionVisit() || !valid(visible) || !valid(cached)) throw new Error('投票或选项已变化，请重新核对');
+}
+
+// 票号是整个 NodeSeek 会话中的唯一目标。界面离场只终止未发出的操作。
+async function nodeSeek(
+  tools: Tools,
+  ticket: WritableSessionTicket,
+  delivery: TopicWriteDelivery,
+  attempt: Attempt
+): Promise<MutationCompletion> {
+  const { writes, queryClient, assertWritableTicket } = tools;
+  const { poll, optionIds, lock, trace, key, verify } = attempt;
+  const pollId = poll.id;
+  const kind = lock ? 'lock' : 'vote';
+  const previous = writes?.polls.get(key);
+  if (
+    !pollId ||
+    !writes?.active ||
+    writes.owner.identityKey !== ticket.identityKey ||
+    writes.owner.sessionEpoch !== ticket.sessionEpoch ||
+    previous?.phase === 'sending' ||
+    verify !== !!previous
+  )
+    throw new Error('投票状态已变化');
+  const token = Symbol();
+  writes.updatePoll(key, { phase: 'sending', token });
+  let needsCheck = verify;
+  const assertOwner = () => {
+    assertWritableTicket(ticket);
+    if (!writes.active || writes.polls.get(key)?.token !== token) throw new Error('账号状态已变化');
+  };
+  try {
+    let accepted = false;
+    if (!verify) {
+      const beforeSend = () => {
+        assertOwner();
+        checkTarget(tools, ticket, attempt);
       };
-      if (!receipt) {
-        if (!request) throw new HandledMutationError('投票状态已变化', 'stale', 'stale');
-        session.updatePoll(key, { phase: 'sending', token });
-        const awaitRead = () => {
-          if (owns()) session.updatePoll(key, { phase: 'awaiting-read', token });
-        };
-        try {
-          const result = await runNodeSeekRequest(request, trace, ticket, {
-            beforeSend: () => {
-              assertCurrent();
-              if (isCurrent?.() === false) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
-            },
-            dispatchState,
-            notifyFailure: false
-          });
-          confirmedWrite = isConfirmedNodeSeekAction(result);
-        } catch (error) {
-          const outcome = writeDeliveryOutcome({ dispatchState }, error);
-          if (outcome === 'confirmed' || (outcome === 'uncertain' && isRawUnauthorized(error))) {
-            awaitRead();
-            throw new TopicWriteFailure(outcome, error);
-          }
-          if (outcome === 'not-sent' || outcome === 'rejected') {
-            if (owns()) session.updatePoll(key, null);
-            if (error instanceof HandledMutationError && error.outcome === 'failure') notify(error.message);
-            throw new TopicWriteFailure(outcome, error);
-          }
-        }
-        awaitRead();
-      }
+      beforeSend();
+      const request = lock ? nodeSeekTopicActions.lockPoll({ pollId }) : nodeSeekTopicActions.vote({ optionIds });
       try {
-        assertCurrent();
-        const confirmedPoll = await fetchNodeSeekVoteInfo({
-          pollId,
-          fetcher: withDiagnosticFetcher(trace, reject401Fetcher),
-          userAgent: getNodeSeekUserAgent()
+        const response = await tools.runNodeSeekRequest(request, trace, ticket, {
+          beforeSend,
+          dispatchState: delivery.dispatchState
         });
-        assertCurrent();
-        if (kind === 'lock' ? confirmedPoll.closed : confirmedPoll.voted) {
-          session.updatePoll(key, null);
-          return { confirmedPoll, checked: Boolean(receipt), refreshFailed: false };
-        }
+        accepted = isConfirmedNodeSeekAction(response);
+        if (!accepted) throw new TopicWriteFailure('uncertain', new Error(pending));
       } catch (error) {
-        if (error instanceof HandledMutationError && error.reason === 'stale') throw error;
-        if (isRawUnauthorized(error)) {
-          if (!confirmedWrite) throw new TopicWriteFailure(receipt ? 'not-sent' : 'uncertain', error);
-          reportAccountError(error, ticket, trace);
+        needsCheck = writeDeliveryOutcome(delivery, error) === 'uncertain';
+        if (!needsCheck || isRawUnauthorized(error)) throw error;
+      }
+      needsCheck = true;
+    }
+
+    assertOwner();
+    let read: TopicPoll | undefined;
+    try {
+      read = await fetchNodeSeekVoteInfo({
+        pollId,
+        userAgent: tools.getNodeSeekUserAgent(),
+        fetcher: tools.reject401Fetcher
+      });
+    } catch (error) {
+      tools.reportAccountError(error, ticket, trace, tools.ownsActionVisit);
+    }
+    assertOwner();
+    if (!read || read.id !== pollId || !(lock ? read.closed : read.voted)) {
+      if (!accepted) throw new TopicWriteFailure('uncertain', new Error(pending));
+      reconcileNodeSeekPoll(queryClient, ticket, { kind, pollId, optionIds });
+      return {
+        receipt: 'confirmed',
+        refresh: 'failed',
+        successMessage: () => (lock ? '锁定' : '提交') + '成功但结果刷新失败，请手动刷新。'
+      };
+    }
+    reconcileNodeSeekPoll(queryClient, ticket, { kind, pollId, poll: read });
+    needsCheck = false;
+    if (lock) return { receipt: verify ? 'checked' : 'confirmed', successMessage: '投票已锁定' };
+    const result = nodeSeekVoteResult(read, optionIds);
+    return { receipt: result.receipt, successMessage: result.message };
+  } finally {
+    if (writes.active && writes.polls.get(key)?.token === token)
+      writes.updatePoll(key, needsCheck ? { phase: 'awaiting-read', token } : null);
+  }
+}
+
+async function voteInPost(
+  tools: Tools,
+  ticket: WritableSessionTicket,
+  delivery: TopicWriteDelivery,
+  attempt: Attempt,
+  keys: ReplyViewKeys
+): Promise<MutationCompletion> {
+  const { actionTopic: topic, queryClient, writes } = tools;
+  const { poll, optionIds, trace, verify, key } = attempt;
+  const { source, id: topicId } = topic;
+  const previous = verify ? pendingPostVote(writes?.interactions.snapshot(), key, topicId, poll) : undefined;
+  if (verify && !previous) throw new Error('投票状态已变化');
+  const { id: pollId, postId, name: pollName } = previous?.check ?? poll;
+  let confirmedPoll: TopicPoll | undefined;
+  let successMessage = verify ? '原站显示已投' : '投票已提交';
+  if (source === 'linuxdo') {
+    if (!postId || !pollName) throw new Error('投票目标不完整');
+    if (previous) {
+      const post = await tools.runLinuxDoRequest({ type: 'get-post', postId }, trace, ticket);
+      confirmedPoll = discourseVoteReadback(post, { topicId, postId, pollName });
+      if (pollId && pollId !== pollName && confirmedPoll?.id !== pollId) {
+        if (
+          confirmedPoll?.id &&
+          confirmedPoll.id !== pollName &&
+          confirmedPoll.id === poll.id &&
+          confirmedPoll.voted === false &&
+          writes?.active &&
+          writes.interactions.snapshot().get(previous.key) === previous.check
+        ) {
+          writes.interactions.mark(previous.key, { ...previous.check, replacedBy: poll.id });
+          throw new TopicWriteFailure('uncertain', new Error('原投票已更换，请重新选择'));
         }
+        throw new TopicWriteFailure('uncertain', new Error(pending));
       }
-      if (confirmedWrite) {
-        return {
-          confirmedPoll: kind === 'lock' ? { ...poll, closed: true } : undefined,
-          checked: false,
-          refreshFailed: true
-        };
+      if (previous.key !== key || !confirmedPoll) throw new TopicWriteFailure('uncertain', new Error(pending));
+      if (confirmedPoll.voted === false) {
+        if (previous.check.accepted) throw new TopicWriteFailure('confirmed', new Error('已投票，结果暂未更新'));
+        return { receipt: 'checked', successMessage: '原站显示未投，请重新选择' };
       }
-      const message =
-        kind === 'lock'
-          ? '投票锁定结果未知，请刷新原站确认，切勿重复提交。'
-          : '投票结果未知，请刷新原站确认，切勿重复提交。';
-      notify(message);
-      throw new TopicWriteFailure(
-        receipt ? 'not-sent' : 'uncertain',
-        new HandledMutationError(message, 'failure', 'unconfirmed')
+    } else {
+      const receipt = await tools.runLinuxDoRequest(
+        { type: 'vote', postId, pollName, pollId, optionIds },
+        trace,
+        ticket,
+        {
+          delivery
+        }
       );
-    },
-    [
-      assertWritableTicket,
-      reject401Fetcher,
-      getNodeSeekUserAgent,
-      notify,
-      queryClient,
-      reportAccountError,
-      runNodeSeekRequest
-    ]
-  );
+      confirmedPoll = receipt.poll;
+    }
+  } else if (source === 'yaohuo') {
+    const matchesViewer = (target: TopicPoll) => !target.viewerId || ticket.identityKey === 'yaohuo:' + target.viewerId;
+    if (!pollId || !matchesViewer(poll)) throw new Error('投票身份不符，请刷新后核对');
+    if (verify) {
+      const current = await tools.readGateway.getTopic({ source, id: topicId, topic, deferTopicExtras: true });
+      if (current.source === source && current.id === topicId)
+        confirmedPoll = current.polls?.find((p) => p.id === pollId);
+      if (!confirmedPoll?.voted || !matchesViewer(confirmedPoll)) {
+        if (previous?.check.accepted) throw new TopicWriteFailure('confirmed', new Error('已投票，结果暂未更新'));
+        throw new TopicWriteFailure('uncertain', new Error(pending));
+      }
+    } else {
+      await tools.runYaohuoRequest(
+        yaohuoTopicActions.vote({ topicId, classId: topic.categoryId, voteIds: optionIds }),
+        trace,
+        ticket,
+        { delivery }
+      );
+      try {
+        await rememberYaohuoChoice(ticket.identityKey, topicId, poll, optionIds);
+      } catch {
+        successMessage = '投票已提交，本机未能保存所选项。';
+      }
+    }
+  } else throw new Error('当前站点不支持投票');
+  return {
+    receipt: verify ? 'checked' : 'confirmed',
+    successMessage: (sync) => (sync === 'refresh-failed' ? '已投票，结果暂未更新' : successMessage),
+    applyResult() {
+      reconcilePostVote(
+        queryClient,
+        { ...keys, source, actionKey: key },
+        {
+          target: poll,
+          optionIds,
+          confirmedPoll,
+          ...(source === 'yaohuo' && { yaohuo: { topicId, identityKey: ticket.identityKey } })
+        }
+      );
+      // An evicted entry or a replacement card can make a successful projection a no-op.
+      const hasVote = (item?: { polls?: TopicPoll[] }) =>
+        item?.polls?.some(
+          (card) =>
+            card.voted &&
+            topicPollVoteActionKey(topic, card) === key &&
+            (!card.viewerId || ticket.identityKey === 'yaohuo:' + card.viewerId)
+        );
+      const opening = queryClient.getQueryData<TopicDetail>(keys.detailKey);
+      if (hasVote(opening) || opening?.replies.some(hasVote)) return;
+      const replies = queryClient.getQueryData<ReplyWindow>(keys.repliesKey);
+      if (!replies?.pages.some((page) => page.items.some(hasVote))) throw new Error('投票结果暂未更新');
+    }
+  };
+}
 
-  const votePoll = useCallback(
-    async (poll: TopicPoll, optionIds: string[]) => {
-      const trace = beginDiagnosticTrace('topic', 'vote', {
-        ...(actionTopic ? { source: actionTopic.source } : {}),
-        selectedCount: optionIds.length
+export function useTopicPollActions(tools: Tools) {
+  const { actionTopic: topic, executeMutation, decisionFor, notify } = tools;
+  async function request(poll: TopicPoll, selection: string[], lock: boolean, replyId?: string) {
+    const key = lock ? topicPollLockActionKey(poll) : topicPollVoteActionKey(topic, poll);
+    const decision = { action: lock ? ('manage-poll' as const) : ('vote' as const), poll, actionKey: key };
+    const available = decisionFor(decision);
+    if (!available.allowed) return notify(topicActionDecisionMessage(available));
+    const verify = available.reason === 'verify';
+    const optionIds = verify ? [] : selection.slice();
+    const shared = topic.source === 'nodeseek';
+    if (
+      !verify &&
+      !lock &&
+      (!optionIds.length || optionIds.some((id) => !poll.options.some((option) => option.id === id)))
+    )
+      return notify('请选择投票选项');
+    async function submit() {
+      if (!tools.ownsActionVisit()) return;
+      const trace = beginDiagnosticTrace('topic', 'interaction', { source: topic.source });
+      const attempt = { key, trace, verify, optionIds, poll, lock, replyId };
+      await executeMutation(topic, {
+        actionKey: key,
+        decision,
+        trace,
+        busy: true,
+        intent: verify ? 'verify' : 'write',
+        reservation: shared ? 'session' : undefined,
+        postVote:
+          !shared && !verify
+            ? {
+                kind: 'vote',
+                topicId: topic.id,
+                id: poll.id,
+                postId: poll.postId,
+                name: poll.name,
+                optionIds,
+                accepted: false
+              }
+            : undefined,
+        task: (ticket, delivery, keys) =>
+          shared ? nodeSeek(tools, ticket, delivery, attempt) : voteInPost(tools, ticket, delivery, attempt, keys)
       });
-      const checking = decisionFor({ action: 'vote', poll }).reason === 'verify';
-      if (!canVotePollOnTopic(actionTopic) || (!checking && !optionIds.length)) {
-        if (!optionIds.length) notify('请选择投票选项');
-        finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
-        return;
-      }
-      const actionKey = topicPollVoteActionKey(topicKey(actionTopic), poll);
-      const submit = async (isCurrent?: () => boolean) => {
-        await executeMutation(actionTopic, {
-          intent: checking ? 'verify' : 'write',
-          actionKey,
-          busy: true,
-          decision: { action: 'vote', poll, targetPresent: checking || optionIds.length > 0 },
-          trace,
-          isCurrent,
-          task: async (ticket, delivery) => {
-            const result = await (async () => {
-              if (actionTopic.source === 'nodeseek') {
-                return writeNodeSeekPoll({
-                  dispatchState: delivery.dispatchState,
-                  kind: 'vote',
-                  poll,
-                  key: actionKey,
-                  request: checking ? undefined : nodeSeekTopicActions.vote({ optionIds }),
-                  trace,
-                  ticket,
-                  isCurrent
-                });
-              }
-              if (isDiscourseSource(actionTopic.source)) {
-                if (!poll.postId || !poll.name) {
-                  throw new HandledMutationError('当前投票信息不完整，刷新主题后再试。', 'blocked', 'not_ready');
-                }
-                const target = { postId: poll.postId, pollName: poll.name };
-                if (checking) {
-                  const post = await runLinuxDoRequest({ type: 'get-post', postId: target.postId }, trace, ticket);
-                  const current =
-                    isRecord(post) && String(post.id) === target.postId && String(post.topic_id) === actionTopic.id
-                      ? discoursePolls(post)?.find(
-                          (item) =>
-                            item.name === target.pollName && (!poll.id || poll.id === poll.name || item.id === poll.id)
-                        )
-                      : undefined;
-                  if (!current) throw new Error('原站仍未确认该投票状态');
-                  return { confirmedPoll: current, checked: true, refreshFailed: false };
-                }
-                let confirmedPoll: TopicPoll | undefined;
-                await runLinuxDoRequest({ type: 'vote', ...target, optionIds }, trace, ticket, {
-                  interactionReceipt: {
-                    delivery,
-                    accepts: (receipt) => {
-                      confirmedPoll = discourseVoteReceipt(receipt, { ...target, pollId: poll.id, optionIds });
-                      return Boolean(confirmedPoll);
-                    }
-                  }
-                });
-                return { confirmedPoll, checked: false, refreshFailed: false };
-              }
-              if (checking) {
-                if (!authenticatedReadAt(readGateway.getReadPlan('yaohuo', 'topic'), ticket.sessionEpoch))
-                  throw new Error('登录状态暂时无法确认，请稍后核对');
-                const fresh = await readGateway.getTopic({
-                  source: 'yaohuo',
-                  id: actionTopic.id,
-                  topic: actionTopic
-                });
-                assertWritableTicket(ticket);
-                const current =
-                  fresh.source === 'yaohuo' && fresh.id === actionTopic.id && poll.id
-                    ? fresh.polls?.find((item) => item.id === poll.id)
-                    : undefined;
-                if (!current?.voted || (current.viewerId && ticket.identityKey !== 'yaohuo:' + current.viewerId))
-                  throw new Error('妖火尚未确认投票结果，请稍后核对，勿重复提交。');
-                return { confirmedPoll: current, checked: true, refreshFailed: false };
-              }
-              try {
-                await runYaohuoRequest(
-                  yaohuoTopicActions.vote({
-                    topicId: actionTopic.id,
-                    classId: actionTopic.categoryId,
-                    voteIds: optionIds
-                  }),
-                  trace,
-                  ticket,
-                  { delivery }
-                );
-              } catch (error) {
-                const receipt = writeDeliveryOutcome(delivery, error);
-                if (receipt === 'uncertain') {
-                  notify('投票结果待核对。再次点击可读取原站状态。');
-                  throw new TopicWriteFailure(receipt, unconfirmedWriteFailure(error, '投票结果待核对'));
-                } else if (error instanceof HandledMutationError && error.outcome === 'failure') notify(error.message);
-                throw new TopicWriteFailure(receipt, error);
-              }
-              await rememberYaohuoChoice(ticket.identityKey, actionTopic.id, poll, optionIds).catch(() =>
-                notify('投票已提交，本机未能保存所选项。')
-              );
-              return { confirmedPoll: undefined, checked: false, refreshFailed: false };
-            })();
-            return {
-              receipt: result.checked ? 'checked' : 'confirmed',
-              refresh: result.refreshFailed ? 'failed' : undefined,
-              applyResult: () => {
-                applyPollResult({
-                  actionKey,
-                  actionTopic,
-                  confirmedPoll: result.confirmedPoll,
-                  optionIds,
-                  poll
-                });
-              },
-              successMessage: (sync) =>
-                sync === 'refresh-failed'
-                  ? '提交成功但结果刷新失败，请手动刷新。'
-                  : result.checked
-                    ? '已核对原站投票状态'
-                    : '投票已提交'
-            };
-          }
-        });
-      };
-      if (actionTopic.source !== 'nodeseek') {
-        await submit();
-        return;
-      }
-      if (!ownsActionVisit()) {
-        finishDiagnosticTrace(trace, 'canceled', { source: 'nodeseek', reason: 'canceled' });
-        return;
-      }
-      if (checking) return submit(ownsActionVisit);
-      confirmTopicAction(
-        actionDialogSignal(),
-        '确认提交投票？',
-        '提交后不可修改。',
-        '提交',
-        () => void submit(ownsActionVisit),
-        () => finishDiagnosticTrace(trace, 'canceled', { source: actionTopic.source, reason: 'canceled' })
-      );
-    },
-    [
-      applyPollResult,
-      assertWritableTicket,
-      actionDialogSignal,
-      executeMutation,
-      ownsActionVisit,
-      decisionFor,
-      notify,
-      runLinuxDoRequest,
-      runYaohuoRequest,
-      readGateway,
-
-      writeNodeSeekPoll,
-      actionTopic
-    ]
-  );
-  const lockNodeSeekPoll = useCallback(
-    async (poll: TopicPoll) => {
-      const trace = beginDiagnosticTrace('topic', 'manage-poll', {
-        ...(actionTopic ? { source: actionTopic.source } : {})
-      });
-      if (actionTopic?.source !== 'nodeseek' || !poll.id) {
-        finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
-        return;
-      }
-      const pollId = poll.id;
-      const initialDecision = decisionFor({ action: 'manage-poll', poll });
-      if (!initialDecision.allowed) {
-        const message = topicActionDecisionMessage(initialDecision);
-        if (message) notify(message);
-        finishDiagnosticTrace(trace, 'blocked', {
-          source: 'nodeseek',
-          reason: normalizeDiagnosticReason({ reason: initialDecision.reason })
-        });
-        return;
-      }
-      if (!ownsActionVisit()) {
-        finishDiagnosticTrace(trace, 'canceled', { source: 'nodeseek', reason: 'canceled' });
-        return;
-      }
-      const checking = initialDecision.reason === 'verify';
-      const actionKey = topicPollLockActionKey(topicKey(actionTopic), poll);
-      const submit = async () => {
-        await executeMutation(actionTopic, {
-          intent: checking ? 'verify' : 'write',
-          actionKey,
-          busy: true,
-          decision: { action: 'manage-poll', poll },
-          trace,
-          isCurrent: ownsActionVisit,
-          task: async (ticket, delivery) => {
-            const result = await writeNodeSeekPoll({
-              dispatchState: delivery.dispatchState,
-              kind: 'lock',
-              poll,
-              key: actionKey,
-              request: checking ? undefined : nodeSeekTopicActions.lockPoll({ pollId }),
-              trace,
-              ticket,
-              isCurrent: ownsActionVisit
-            });
-            return {
-              receipt: result.checked ? 'checked' : 'confirmed',
-              refresh: result.refreshFailed ? 'failed' : undefined,
-              applyResult: () => {
-                applyPollResult({
-                  actionKey,
-                  actionTopic,
-                  confirmedPoll: result.confirmedPoll,
-                  optionIds: [],
-                  poll
-                });
-              },
-              successMessage: (sync) =>
-                sync === 'refresh-failed'
-                  ? '锁定成功但结果刷新失败，请手动刷新。'
-                  : result.checked
-                    ? '已核对原站锁定状态'
-                    : '投票已锁定'
-            };
-          }
-        });
-      };
-      if (checking) return submit();
-      confirmTopicAction(
-        actionDialogSignal(),
-        '锁定投票？',
-        '锁定后普通作者无法重新开启，且不能继续投票。',
-        '锁定',
-        () => void submit(),
-        () => finishDiagnosticTrace(trace, 'canceled', { source: 'nodeseek', reason: 'canceled' })
-      );
-    },
-    [
-      actionDialogSignal,
-      applyPollResult,
-      decisionFor,
-      executeMutation,
-      ownsActionVisit,
-      notify,
-      writeNodeSeekPoll,
-      actionTopic
-    ]
-  );
-  return { votePoll, lockNodeSeekPoll };
+    }
+    if (!shared || verify) return submit();
+    if (!poll.id || (!lock && !nodeSeekVoteMatches(poll, poll, optionIds))) return notify('投票选项已变化，请重新选择');
+    const caption = lock ? '锁定' : '提交';
+    const labels = poll.options.filter((choice) => optionIds.includes(choice.id)).map((choice) => choice.label);
+    confirmTopicAction(
+      tools.actionDialogSignal(),
+      '确认' + caption + '投票',
+      lock ? '锁定后将不能继续投票，确定锁定？' : '选择「' + labels.join('、') + '」后无法撤销，确定提交？',
+      caption,
+      () => {
+        void submit();
+      },
+      undefined,
+      'destructive'
+    );
+  }
+  return {
+    votePoll: (poll: TopicPoll, choices: string[], replyId?: string) => request(poll, choices, false, replyId),
+    lockNodeSeekPoll: (poll: TopicPoll, replyId?: string) => request(poll, [], true, replyId)
+  };
 }

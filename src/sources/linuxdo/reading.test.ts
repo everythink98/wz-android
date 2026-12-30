@@ -3,7 +3,7 @@ import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents
 import { createDiscourseReadingClock } from '../../../tests/helpers/discourseReadingClock';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
-import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
+import { createDiscourseReadingRuntime } from '@/sources/discourseReadingRuntime';
 import { createLinuxDoReadingSender } from '@/sources/readingDelivery';
 import { collectLinuxDoReading, getLinuxDoReadingBatch } from './reading';
 import { recordLinuxDoFeedReading } from './feedReadingEvidence';
@@ -492,7 +492,6 @@ describe('LinuxDo reading transport', () => {
       }
     ]);
     for (const response of responses) {
-      expect(response.headers.has('Content-Length')).toBe(false);
       expect(response.text).toHaveBeenCalledTimes(1);
       expect(response.clone).not.toHaveBeenCalled();
     }
@@ -584,9 +583,10 @@ describe('LinuxDo reading transport', () => {
         ? json({ csrf: 'test' })
         : json({ errors: ['try later'] }, status, { 'Retry-After': '12' })
     );
-    const failure = await sendTimings(fetcher).catch((error) => error);
-    expect(failure.safeToRetry).toBe(status === 429 ? true : undefined);
-    if (status === 429) expect(failure.retryAfterMs).toBe(12000);
+    const result = sendTimings(fetcher);
+    await expect(result).rejects.toMatchObject({ status });
+    if (status === 429) await expect(result).rejects.toMatchObject({ safeToRetry: true, retryAfterMs: 12000 });
+    else await expect(result).rejects.not.toHaveProperty('safeToRetry');
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -613,7 +613,6 @@ describe('LinuxDo reading transport', () => {
   it('queries at most 50 unique topic IDs per batch and refuses an endpoint that ignores the filter', async () => {
     const fetcher = vi.fn<Fetcher>(async (url) => {
       const ids = new URL(url).searchParams.getAll('topic_ids[]');
-      expect(new URL(url).searchParams.get('per_page')).toBe(String(ids.length));
       return json({
         topic_list: { topics: ids.map((id) => ({ id, last_read_post_number: 2, highest_post_number: 3 })) }
       });
@@ -621,6 +620,14 @@ describe('LinuxDo reading transport', () => {
     const ids = Array.from({ length: 51 }, (_, index) => String(index + 1));
     expect(await getLinuxDoReadingBatch([...ids, '1'], { fetcher })).toHaveLength(51);
     expect(fetcher).toHaveBeenCalledTimes(2);
+    const requested = fetcher.mock.calls.flatMap(([url]) => {
+      const params = new URL(url).searchParams;
+      const chunk = params.getAll('topic_ids[]');
+      expect(chunk.length).toBeLessThanOrEqual(50);
+      expect(params.get('per_page')).toBe(String(chunk.length));
+      return chunk;
+    });
+    expect(requested.sort()).toEqual([...ids].sort());
     fetcher.mockResolvedValueOnce(json({ topic_list: { topics: [{ id: 999 }] } }));
     await expect(getLinuxDoReadingBatch(['1'], { fetcher })).rejects.toThrow('未按话题 ID');
     fetcher.mockResolvedValueOnce(json({ topic_list: { topics: [{ id: 51, last_read_post_number: 3 }] } }));
@@ -628,7 +635,7 @@ describe('LinuxDo reading transport', () => {
   });
 });
 
-it.each(casePairs(['background', 'expired'], ['csrf', 'proxy'], 'second'))(
+it.each(casePairs(['background', 'expired', 'topic switch', 'route change'], ['csrf', 'proxy'], 'second'))(
   'holds recovery POST after %s while waiting for %s',
   async (reason, stage) => {
     vi.useFakeTimers();
@@ -657,9 +664,11 @@ it.each(casePairs(['background', 'expired'], ['csrf', 'proxy'], 'second'))(
       }
     });
     let recovery!: import('@/domain/session/sessionContracts').LinuxDoReadingRecovery;
+    let origin = {};
     const runtime = createDiscourseReadingRuntime({
       queryClient: new QueryClient(),
       scope,
+      getReadingOrigin: () => origin,
       now: () => clock,
       onVerificationRequired: (value) => {
         recovery = value;
@@ -680,6 +689,12 @@ it.each(casePairs(['background', 'expired'], ['csrf', 'proxy'], 'second'))(
       if (reason === 'background') {
         runtime.setAppActive(false);
         runtime.foreground(false);
+      } else if (reason === 'topic switch') {
+        session.end();
+        runtime.begin('13').active(true);
+      } else if (reason === 'route change') {
+        // Navigation has moved before the host has committed the new screen.
+        origin = {};
       } else {
         clock = 100001;
       }

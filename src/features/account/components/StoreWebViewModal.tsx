@@ -1,9 +1,10 @@
 import { useRef, useState } from 'react';
 import { View } from 'react-native';
-import { WebView } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import { ReceiptText } from 'lucide-react-native';
 import { storeDocumentOrigins, storeNavigation, StoreAccessError } from '@/sources/storeAuthorization';
 import { LoginWebViewAction, LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
+import { connectFailure, isConnectApproval } from './connectNavigation';
 import type { AccountHostStyles } from '../accountHostStyles';
 import type { useStoreAccess } from '../useStoreAccess';
 
@@ -12,28 +13,36 @@ type Props = {
   styles: AccountHostStyles;
 };
 
+type StoreFrame = {
+  url: string;
+  pending: { historyUrl: string; retired: Set<string> } | null;
+  deferredHttpError?: { url: string; message: string };
+};
+
 function withoutFragment(url: string) {
   return url.split('#', 1)[0];
 }
 
 export function StoreWebViewModal({ panel, styles }: Props) {
-  const [loading, setLoading] = useState(true);
+  const [phase, setPhase] = useState<'opening' | 'approving' | 'ready'>('opening');
+  const loading = phase !== 'ready';
   const { document } = panel;
-  const mainFrame = useRef({
+  const mainFrame = useRef<StoreFrame>({
     url: document.uri,
-    historyUrl: withoutFragment(document.uri),
-    retired: new Set<string>()
+    pending: { historyUrl: withoutFragment(document.uri), retired: new Set() }
   });
   const start = (url: string) => {
     const frame = mainFrame.current;
-    if (frame.url === url) return;
-    if (loading) {
-      frame.retired.add(withoutFragment(frame.url));
-      frame.retired.add(frame.historyUrl);
+    if (frame.pending && frame.url === url) return;
+    const retired = frame.pending?.retired ?? new Set<string>();
+    if (frame.pending) {
+      retired.add(withoutFragment(frame.url));
+      retired.add(frame.pending.historyUrl);
     }
+    if (document.kind === 'connect' && isConnectApproval(new URL(url).href)) setPhase('approving');
     frame.url = url;
-    frame.historyUrl = withoutFragment(url);
-    frame.retired.delete(frame.historyUrl);
+    frame.pending = { historyUrl: withoutFragment(url), retired };
+    retired.delete(frame.pending.historyUrl);
   };
   const paying = document.kind === 'pay';
   const origins = storeDocumentOrigins(document);
@@ -61,7 +70,7 @@ export function StoreWebViewModal({ panel, styles }: Props) {
       title={paying ? 'LDC 收银台' : '连接 LD 士多'}
       subtitle={paying ? '请核对收款方和金额，付款后返回查单' : '请在 Linux DO Connect 确认授权'}
       loading={loading}
-      loadingText={paying ? '正在打开收银台…' : '正在打开授权页…'}
+      loadingText={paying ? '正在打开收银台…' : phase === 'approving' ? '正在等待授权结果…' : '正在打开授权页…'}
       onClose={() => panel.finish()}
       primaryAction={
         paying ? (
@@ -69,10 +78,12 @@ export function StoreWebViewModal({ panel, styles }: Props) {
         ) : undefined
       }
     >
-      <WebView
+      <AppWebView
+        intent={{ purpose: 'navigation', origins }}
         ref={panel.webViewRef}
         testID={paying ? 'store-payment-webview' : 'store-connect-webview'}
         style={styles.webView}
+        pointerEvents={phase === 'approving' ? 'none' : 'auto'}
         source={{ uri: document.uri }}
         userAgent={panel.userAgent}
         javaScriptEnabled
@@ -89,7 +100,6 @@ export function StoreWebViewModal({ panel, styles }: Props) {
         setSupportMultipleWindows={false}
         javaScriptCanOpenWindowsAutomatically={false}
         originWhitelist={['*']}
-        androidNavigationAllowedOrigins={origins}
         androidNavigationAllowedSubframeOrigins={[
           new URL(document.uri).origin,
           'https://challenges.cloudflare.com',
@@ -98,28 +108,55 @@ export function StoreWebViewModal({ panel, styles }: Props) {
         ]}
         onShouldStartLoadWithRequest={({ url, isTopFrame }) => {
           if (isTopFrame === false || !navigate(url)) return false;
+          if (document.kind === 'connect' && isConnectApproval(new URL(url).href)) {
+            const current = new URL(mainFrame.current.url);
+            // The approved API callback still has to redirect to the store before this handoff ends.
+            if (isConnectApproval(current.href) || current.origin + current.pathname === document.callback)
+              return false;
+          }
+          mainFrame.current.deferredHttpError = undefined;
           start(url);
           return true;
         }}
         onMainFrameLoadStart={({ nativeEvent }) => {
-          if (navigate(nativeEvent.url, true)) start(nativeEvent.url);
+          if (!navigate(nativeEvent.url, true)) return;
+          const deferred = mainFrame.current.deferredHttpError;
+          mainFrame.current.deferredHttpError = undefined;
+          if (deferred && deferred.url === withoutFragment(nativeEvent.url)) {
+            panel.finish(new StoreAccessError(deferred.message));
+            return;
+          }
+          start(nativeEvent.url);
         }}
         onLoadStart={({ nativeEvent: { url } }) => {
           const action = storeNavigation(document, url);
           if (action === 'return') navigate(url);
           // Android reports history.replaceState here without a new main-frame start.
           const frame = mainFrame.current;
-          if (!loading || action !== 'allow' || new URL(url).origin !== new URL(frame.url).origin) return;
+          if (!frame.pending || action !== 'allow' || new URL(url).origin !== new URL(frame.url).origin) return;
           const historyUrl = withoutFragment(url);
-          if (!frame.retired.has(historyUrl)) frame.historyUrl = historyUrl;
+          if (!frame.pending.retired.has(historyUrl)) frame.pending.historyUrl = historyUrl;
         }}
         onLoadEnd={({ nativeEvent }) => {
           const { url } = nativeEvent;
-          if ('code' in nativeEvent || !navigate(url) || !loading) return;
+          if ('code' in nativeEvent || !navigate(url)) return;
           const frame = mainFrame.current;
-          if (url !== frame.url && withoutFragment(url) !== frame.historyUrl) return;
-          frame.retired.clear();
-          setLoading(false);
+          if (!frame.pending || (url !== frame.url && withoutFragment(url) !== frame.pending.historyUrl)) return;
+          frame.pending = null;
+          setPhase('ready');
+        }}
+        onHttpError={({ nativeEvent: { url, statusCode } }) => {
+          if (paying || !panel.isCurrent()) return;
+          const failure = connectFailure(url, statusCode);
+          if (!failure) return;
+          const frame = mainFrame.current;
+          const target = withoutFragment(url);
+          if (frame.pending && target === withoutFragment(frame.url)) {
+            panel.finish(new StoreAccessError(failure.message));
+            return;
+          }
+          // Android can report a POST or redirect error before its main-frame start, without a navigation request.
+          if (!frame.pending?.retired.has(target)) frame.deferredHttpError = { url: target, message: failure.message };
         }}
         onError={(event) => {
           const { url, description } = event.nativeEvent;

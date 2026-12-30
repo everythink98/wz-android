@@ -59,16 +59,21 @@ class TopicShareCaptureTest {
   @Test fun previewDeadlineInterruptsAWaitEvenWithoutNetworkReadTimeout() = runBlocking {
     val loads = ShareImageLoads(timeoutMs = 500L)
     val released = AtomicBoolean()
+    val interrupted = AtomicBoolean()
     val value = withTimeout(5_000L) {
       loads.load(loads.create()) {
         try {
           CountDownLatch(1).await(4, TimeUnit.SECONDS)
+        } catch (error: InterruptedException) {
+          interrupted.set(true)
+          throw error
         } finally {
           released.set(true)
         }
       }
     }
     assertNull(value)
+    assertTrue(interrupted.get())
     assertTrue(released.get())
     assertEquals("ready", loads.load(loads.create()) { "ready" })
   }
@@ -167,7 +172,7 @@ class TopicShareCaptureTest {
       var outputOpened = false
       val failure = try {
         writeTopicShareCapture(directory, 3, 300,
-          checkActive = { if (mode == "cancel" && rows >= 257) throw IOException("canceled") },
+          checkActive = {},
           openOutput = { file ->
             outputOpened = true
             val output = file.outputStream()
@@ -187,11 +192,33 @@ class TopicShareCaptureTest {
         }
         null
       } catch (error: Exception) { error }
-      assertNotNull("$mode must fail", failure)
+      when (mode) {
+        "incomplete" -> assertTrue(failure is IllegalStateException)
+        "cancel" -> assertEquals("canceled", failure?.message)
+        "close" -> assertEquals("close failed", failure?.message)
+        else -> assertEquals("disk full", failure?.message)
+      }
       assertTrue(outputOpened)
       assertEquals(listOf(unrelated), directory.listFiles()!!.toList())
       assertEquals("keep", unrelated.readText())
     }
+  }
+
+  @Test fun cancellationAfterRenderingStopsBeforePngFinalization() = runBlocking {
+    val directory = temporary.newFolder()
+    val output = ByteArrayOutputStream()
+    var renderedBytes = 0
+    val cancelled = IOException("after render")
+    try {
+      writeTopicShareCapture(directory, 1, 1, { if (renderedBytes > 0) throw cancelled }, { output }) { writer ->
+        writer.row(intArrayOf(0))
+        renderedBytes = output.size()
+      }
+      fail("canceled capture succeeded")
+    } catch (error: IOException) { assertSame(cancelled, error) }
+    assertTrue(renderedBytes > 0)
+    assertEquals("no final IDAT or IEND after cancellation", renderedBytes, output.size())
+    assertEquals(0, directory.listFiles()!!.size)
   }
 
   @Test fun cancellationBeforeRenderingDoesNotOpenAnOutput() = runBlocking {

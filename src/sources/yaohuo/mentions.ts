@@ -7,15 +7,15 @@ import { readYaohuoJsonResponse } from './sessionParser';
 export async function loadYaohuoMentions(query: string, fetcher: Fetcher, signal?: AbortSignal) {
   const target = new URL('/bbs/usersuggest.aspx', YAOHUO_BASE_URL);
   target.searchParams.set('q', query.trim().slice(0, 20));
-  const response = await fetchWithTimeout(
+  const payload = await fetchWithTimeout(
     target.href,
     {
       credentials: 'include',
       headers: { accept: 'application/json', 'user-agent': await resolveWebViewUserAgent(undefined, signal) }
     },
-    { fetcher, signal }
+    { fetcher, signal },
+    (response) => readYaohuoJsonResponse(response, target.href, '妖火用户列表格式无效')
   );
-  const payload = await readYaohuoJsonResponse(response, target.href, '妖火用户列表格式无效');
   if (
     !payload ||
     typeof payload !== 'object' ||

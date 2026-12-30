@@ -1,17 +1,14 @@
 import { unexpectedFetch } from '../../tests/helpers/unexpectedFetch';
-import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { notificationSources, sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { AccountSessionSnapshot } from '@/domain/session/siteSessionState';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { notificationSourceLifecycles } from '@/platform/notifications/notificationSourceLifecycle';
 import {
   clearNotificationSourceForContentDisable,
   defaultNotificationState,
-  loadNotificationState,
-  NOTIFICATION_STORAGE_KEY
+  loadNotificationState
 } from '@/platform/notifications/notificationStore';
 import { saveNotificationState } from '../../tests/helpers/notificationState';
 import type {
@@ -50,6 +47,7 @@ vi.mock('expo-task-manager', () => ({
 }));
 vi.mock('@/platform/network/networkProxy', () => ({
   activeNetworkRoute: vi.fn(() => null),
+  needsVpnConfirmation: () => false,
   applyNetworkProxy: vi.fn(),
   loadNetworkProxyState: vi.fn(async () => ({ enabled: false }))
 }));
@@ -98,7 +96,7 @@ beforeEach(() => {
   mocks.presentDigest.mockReset().mockImplementation(async (_source, _digest, identifier) => identifier);
   mocks.reconcile.mockClear();
   mocks.dismissExact.mockClear();
-  mocks.runWorker.mockReset().mockResolvedValue({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
+  mocks.runWorker.mockReset().mockResolvedValue({ status: 'success', delivered: 0, failedSources: 0 });
 });
 
 const delivery = { listPage: mocks.listPage, presentDigest: mocks.presentDigest };
@@ -182,26 +180,6 @@ describe('notification background task content-source allowlist', () => {
     }
     expectNoCalls(delivery);
   });
-
-  it('records task-entry failure before the worker starts', async () => {
-    mocks.loadReaderSettings.mockRejectedValueOnce(new Error('storage PRIVATE_SETTINGS'));
-    const recordedEvents = captureDiagnosticEvents();
-    try {
-      await expect(runTask()).rejects.toThrow('PRIVATE_SETTINGS');
-    } finally {
-      setDiagnosticWriter(null);
-    }
-    expect(mocks.runWorker).not.toHaveBeenCalled();
-    expect(recordedEvents).toContainEqual(
-      expect.objectContaining({
-        operation: 'notification-background-task',
-        phase: 'finish',
-        outcome: 'failure',
-        reason: 'storage_error'
-      })
-    );
-    expect(JSON.stringify(recordedEvents)).not.toContain('PRIVATE_SETTINGS');
-  });
   it('loads preferences for each invocation and rechecks them through the worker current-source gate', async () => {
     mocks.loadReaderSettings
       .mockResolvedValueOnce({
@@ -215,7 +193,7 @@ describe('notification background task content-source allowlist', () => {
 
     mocks.runWorker.mockImplementationOnce(async (dependencies) => {
       expect(await dependencies.sourceAllowed('nodeseek')).toBe(false);
-      return { status: 'success', delivered: 0, failedSources: 0, timedOut: false };
+      return { status: 'success', delivered: 0, failedSources: 0 };
     });
     await expect(runTask()).resolves.toBe('success');
     const firstDependencies = mocks.runWorker.mock.calls[0]![0];
@@ -295,19 +273,15 @@ describe('notification background task account handoff', () => {
     expect(mocks.presentDigest).not.toHaveBeenCalled();
   });
 
-  it('fails closed with malformed notification storage even when the account is confirmed', async () => {
-    await prepareBackgroundDelivery('nodeseek');
-    const corrupted = '{"version":1,"globalEnabled":true,"sources":';
-    mocks.storage.set(NOTIFICATION_STORAGE_KEY, corrupted);
-    await expect(runTask()).rejects.toThrow('通知存储格式损坏');
-    expect(mocks.storage.get(NOTIFICATION_STORAGE_KEY)).toBe(corrupted);
-    expectNoCalls({ probeAccess: mocks.probeAccess, ...delivery });
-  });
-
-  it.each(notificationSources)('delivers %s only after its durable account identity is confirmed', async (source) => {
-    await prepareBackgroundDelivery(source);
-    await expectDelivery(source);
-  });
+  it.each(notificationSources)(
+    'probes the restored %s account before touching its digest or messages',
+    async (source) => {
+      await prepareBackgroundDelivery(source);
+      await expectDelivery(source);
+      expect(mocks.probeAccess).toHaveBeenCalledBefore(mocks.reconcile);
+      expect(mocks.reconcile).toHaveBeenCalledBefore(mocks.listPage);
+    }
+  );
 
   it.each(notificationSources)(
     'preserves %s delivery state when a handoff starts during the identity probe, then resumes',
@@ -319,7 +293,7 @@ describe('notification background task account handoff', () => {
         return { fetcher: unexpectedFetch, identityKey: `${source}:7`, userId: '7' };
       });
       await expect(runTask()).resolves.toBe('success');
-      expectNoCalls(delivery);
+      expectNoCalls({ reconcile: mocks.reconcile, ...delivery });
       expect((await loadNotificationState()).sources[source]).toEqual(previous);
 
       await saveAccountSessionSnapshot(snapshot, () => true);

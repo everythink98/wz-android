@@ -18,6 +18,7 @@ import { hasEmojiShortcode } from '@/ui/text/LinuxDoEmoji';
 import { TopicTitleEmoji } from './TopicTitleEmoji';
 import { sourceBadgeColorStyle, topicTagColorStyles, type ReaderTheme } from '@/ui/theme/tokens';
 import {
+  sameTopicListItemState,
   selectTopicListItemState,
   type TopicListItemState,
   type TopicListItemStateSource
@@ -25,7 +26,7 @@ import {
 import { Avatar } from '@/ui/avatar/Avatar';
 import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentLoadingPlaceholder';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { topicKey } from '@/domain/reader/readerData';
+import { topicKey } from '@/domain/forum/entityKeys';
 import { NativeListIcon } from '@/ui/list/NativeListIcon';
 import { TOPIC_CARD_AVATAR_SIZE, UNREAD_DOT_SIZE, createTopicCardStyles } from './topicCardStyles';
 
@@ -48,14 +49,8 @@ type TopicCardProps = {
 
 function topicCardPropsAreEqual(previous: TopicCardProps, next: TopicCardProps) {
   if (previous.topic !== next.topic || previous.highlightQuery !== next.highlightQuery) return false;
-  const previousState = previous.readerState;
-  const nextState = next.readerState;
   return (
-    (previousState === nextState ||
-      (previousState.favorite === nextState.favorite &&
-        previousState.read === nextState.read &&
-        previousState.hasNewReplies === nextState.hasNewReplies &&
-        previousState.listDensity === nextState.listDensity)) &&
+    sameTopicListItemState(previous.readerState, next.readerState) &&
     previous.carouselLayout === next.carouselLayout &&
     previous.hideReplyCount === next.hideReplyCount &&
     previous.matchedReplyAuthor === next.matchedReplyAuthor &&

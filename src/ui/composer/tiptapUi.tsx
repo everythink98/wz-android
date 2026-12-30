@@ -166,13 +166,11 @@ export function EditorDropdownChoice({
 }
 
 export function EditorDropdownItem({
-  children,
   danger,
   disabled,
   label,
   onSelect
 }: {
-  children: React.ReactNode;
   danger?: boolean;
   disabled?: boolean;
   label: string;
@@ -188,7 +186,7 @@ export function EditorDropdownItem({
         type="button"
         onClick={onSelect}
       >
-        {children}
+        {label}
       </button>
     </PopoverPrimitive.Close>
   );

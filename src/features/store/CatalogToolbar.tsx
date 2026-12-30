@@ -3,8 +3,6 @@ import {
   ArrowUp,
   ArrowUpDown,
   ChevronLeft,
-  LayoutGrid,
-  List,
   ReceiptText,
   Search,
   SlidersHorizontal,
@@ -16,7 +14,7 @@ import { Keyboard, Pressable, ScrollView, Text, View, useWindowDimensions } from
 import { Searchbar } from 'react-native-paper';
 import type { StoreCategory, StoreSort } from '@/domain/store/catalog';
 import { formatStorePrice } from '@/domain/store/store';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { PopupMenu, PopupMenuItem } from '@/ui/controls/PopupMenu';
@@ -24,6 +22,7 @@ import { ScreenTopBar, ScreenTopBarActions } from '@/ui/controls/ScreenTopBar';
 import { verticalPopupPosition } from '@/ui/controls/popupPlacement';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { CatalogFilterSheet, hasCatalogFilters, type CatalogFilters } from './CatalogFilters';
+import { ProductGridToggle } from './ProductList';
 import { useStore } from './StoreContext';
 import { createCatalogStyles } from './catalogStyles';
 
@@ -286,14 +285,7 @@ export function CatalogToolbar({
         <SlidersHorizontal size={compact ? 18 : 15} color={filtered ? theme.accent : theme.ink} accessible={false} />
         {!compact ? <Text style={filtered ? styles.selectedSort : styles.sortText}>筛选</Text> : null}
       </Pressable>
-      {onToggleGrid ? (
-        <IconButton
-          label={grid ? '切换为单列' : '切换为双列'}
-          icon={grid ? List : LayoutGrid}
-          iconOnly
-          onPress={onToggleGrid}
-        />
-      ) : null}
+      <ProductGridToggle grid={grid} onToggleGrid={onToggleGrid} />
       {panel === 'sort' || panel === 'category' ? (
         <PopupMenu
           visible

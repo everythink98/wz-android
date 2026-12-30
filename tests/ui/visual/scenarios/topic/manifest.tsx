@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { inactiveTopicActions } from '../../../topicInteractionFixture';
+import { inactiveTopicActions, inactiveTopicRead } from '../../../topicInteractionFixture';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import { NodeSeekStardustCard } from '@/features/topic/components/NodeSeekStardustCard';
 import { findNodeHandle, Pressable, Text, useWindowDimensions, View, type ViewInstance } from 'react-native';
@@ -8,25 +8,25 @@ import type { FlashListRef } from '@shopify/flash-list';
 
 import type { TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
 import { TopicMenu } from '@/features/topic/components/TopicMenu';
+import { replyCursor } from '@/features/topic/model/replyPagination';
 import { TopicSharePreview } from '@/features/topic/components/TopicShareSheet';
 import type { TopicListItem } from '@/features/topic/model/topicListModel';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
 import { createTopicStyles } from '@/features/topic/styles';
 import { TopicScreen } from '@/features/topic/TopicScreen';
 import { NavigationBackdropProvider } from '@/ui/navigation/NavigationGlass';
-import type { useTopicController } from '@/features/topic/useTopicController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
 import type { InteractionType } from '@/domain/forum/topicActionState';
-import type { Reply, Source, SourceErrorInfo, TopicDetail } from '@/domain/forum/models';
+import type { Reply, Source, TopicDetail } from '@/domain/forum/models';
 import { prepareTopicContent } from '@/domain/forum/topicContentSplit';
 import { parseNodeSeekPageDocument } from '@/sources/nodeseek/protocol';
 import { parseRenderedNodeSeekTopicHtml } from '@/sources/nodeseek/topicParser';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { contentWidthValue } from '@/ui/theme/tokens';
+import { createSafeAreaMetrics, noop, noStyles, VISUAL_FIXED_TIME as FIXED_TIME } from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
 
 type ActionState = 'default' | 'disabled' | 'failure-rollback' | 'pending' | 'selected' | 'success' | 'unknown';
-type PendingTarget = InteractionType | 'bookmark';
 type TopicScene =
   | 'actions'
   | 'favorite'
@@ -42,9 +42,7 @@ type TopicScene =
   | 'carousel-content'
   | 'structured-content';
 
-const FIXED_TIME = '2026-08-29T08:00:00.000Z';
-const noop = () => undefined;
-const noStyles = () => null;
+const completePreviewRead = async () => 'completed' as const;
 const getEmptyDiscourseEmojiUrls = async () => ({});
 
 const STRUCTURED_CONTENT = [
@@ -286,7 +284,7 @@ function decisionForScenario(
   source: Source,
   state: ActionState,
   scene: TopicScene,
-  pendingTarget?: PendingTarget
+  pendingTarget?: InteractionType
 ): TopicActionDecisionFor {
   return ({ action, interaction, reply, target }) => {
     if (scene === 'entities') {
@@ -310,10 +308,7 @@ function decisionForScenario(
     const supported =
       action === 'bookmark' ? source !== 'v2ex' : action === 'like' && (source === 'nodeseek' || source === 'linuxdo');
     if (!supported) return { allowed: false, reason: 'unsupported' };
-    if (
-      state === 'pending' &&
-      ((action === 'bookmark' && pendingTarget === 'bookmark') || (action === 'like' && interaction === pendingTarget))
-    ) {
+    if (state === 'pending' && action === 'like' && interaction === pendingTarget) {
       return { allowed: false, reason: 'pending' };
     }
     if (source === 'nodeseek' && action === 'like' && (state === 'selected' || state === 'success')) {
@@ -333,7 +328,7 @@ function TopicScenarioScreen({
 }: {
   boostReplyId?: number;
   favorite?: boolean;
-  pendingTarget?: PendingTarget;
+  pendingTarget?: InteractionType;
   scene?: TopicScene;
   source: Source;
   state?: ActionState;
@@ -351,33 +346,24 @@ function TopicScenarioScreen({
     }),
     [decisionFor, stardustPayments, state]
   );
-  const replyEndError: SourceErrorInfo | null =
-    scene === 'replies-partial' ? { kind: 'ordinary', message: '更多回复暂时不可用', retryable: true } : null;
-  const read = useMemo(
-    () =>
-      ({
-        loadMoreReplies: async () => true,
-        loadPreviousReplies: async () => true,
-        loadedQuotedReplies: {},
-        loadingMoreReplies: scene === 'replies-loading-more',
-        loadingPreviousReplies: false,
-        loadingQuotedFloors: {},
-        requestReplyLocation: async () => 'completed' as const,
-        cancelReplyLocation: () => undefined,
-        replyEndError,
-        replyHasMore: scene === 'replies-loading-more',
-        replyHasPrevious: false,
-        replyRowsPartial: scene === 'replies-partial',
-        repliesError: null,
-        repliesLoading: scene === 'replies-loading',
-        replyStartError: null,
-        retryReplies: async () => 'completed' as const,
-        toggleReplyQuote: noop,
-        toggleTopicBodyQuote: noop,
-        topicReplies: topic.replies,
-        unreadReplyCount: 0
-      }) as unknown as ReturnType<typeof useTopicController>,
-    [replyEndError, scene, topic.replies]
+  const read = useMemo<ReturnType<typeof inactiveTopicRead>>(
+    () => ({
+      ...inactiveTopicRead(topic),
+      topicFavorite: favorite,
+      loadMoreReplies: completePreviewRead,
+      loadPreviousReplies: completePreviewRead,
+      requestReplyLocation: async () => 'stale' as const,
+      retryReplies: completePreviewRead,
+      toggleReplyQuote: completePreviewRead,
+      toggleTopicBodyQuote: completePreviewRead,
+      loadingMoreReplies: scene === 'replies-loading-more',
+      replyNextCursor: scene === 'replies-loading-more' ? replyCursor(2, null) : undefined,
+      replyRowsPartial: scene === 'replies-partial',
+      replyEndError:
+        scene === 'replies-partial' ? { kind: 'ordinary', message: '更多回复暂时不可用', retryable: true } : null,
+      repliesLoading: scene === 'replies-loading'
+    }),
+    [favorite, scene, topic]
   );
   const session = useTopicSessionController({ notify: noop, topic });
   const { settings, theme } = useReaderThemeStyles(noStyles);
@@ -398,12 +384,7 @@ function TopicScenarioScreen({
   const topicScrollRef = useRef<FlashListRef<TopicListItem> | null>(null);
 
   return (
-    <SafeAreaProvider
-      initialMetrics={{
-        frame: { x: 0, y: 0, width, height },
-        insets: { top: 0, right: 0, bottom: 0, left: 0 }
-      }}
-    >
+    <SafeAreaProvider initialMetrics={createSafeAreaMetrics(width, height)}>
       <NavigationBackdropProvider>
         <TopicScreen
           actions={actions}
@@ -424,9 +405,7 @@ function TopicScenarioScreen({
             refreshReplies: noop,
             refreshTopic: noop,
             share: noop,
-            toggleFavorite: noop,
-            verifyLinuxDo: noop,
-            verifyNodeSeek: noop
+            toggleFavorite: noop
           }}
           html={{
             ...html,
@@ -476,6 +455,7 @@ function TopicMenuOpenScenario() {
   const { styles } = useReaderThemeStyles(createTopicStyles);
   return (
     <TopicMenu
+      onOpenOpening={noop}
       onOpenOriginal={noop}
       onOpenReadingSettings={noop}
       onRefreshTopic={noop}
@@ -496,7 +476,7 @@ function actionScenario(
   source: Source,
   state: ActionState,
   tags: readonly string[],
-  pendingTarget?: PendingTarget
+  pendingTarget?: InteractionType
 ): VisualScenarioDefinition {
   return {
     capabilityIds: ['TOPIC-01', 'WRITE-03'],

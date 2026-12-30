@@ -15,8 +15,8 @@ vi.mock('expo-secure-store', async () => (await import('../../tests/helpers/stor
 vi.mock('@/platform/android/secureRandom', () => ({ nativeSecureRandomHex: async () => 'f'.repeat(64) }));
 
 const store = 'https://ldcstore.com';
-const shop = 'https://api2.ldspro.qzz.io/api/shop/';
-const serviceCallback = 'https://api1.ldspro.qzz.io/api/auth/callback';
+const shop = 'https://api2.ldcstore.com/api/shop/';
+const serviceCallback = 'https://api1.ldcstore.com/api/auth/callback';
 const authorize =
   'https://connect.linux.do/oauth2/authorize?client_id=shop&response_type=code&state=test&redirect_uri=' +
   encodeURIComponent(serviceCallback);
@@ -38,7 +38,7 @@ function setup(pendingHandoff?: StoreAuthorizationOptions['pendingHandoff'], use
   const owner = confirmedSessionSnapshot('linuxdo', 'linuxdo:alice', 4);
   const controller = new AbortController();
   const fetcher = vi.fn<Fetcher>(async (url) => {
-    if (url.startsWith('https://api1.ldspro.qzz.io/api/auth/init?'))
+    if (url.startsWith('https://api1.ldcstore.com/api/auth/init?'))
       return envelope({ auth_url: authorize, state: 'test' });
     if (url === shop + 'auth/exchange') return envelope({ token: token(), user });
     if (url === shop + 'auth/verify') return envelope({ authenticated: true, user });
@@ -162,11 +162,28 @@ describe('LD store authorization', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it('does not open a supplied Connect redirect to a different domain', async () => {
+  it('allows the previous service callback only for the Connect attempt that received it', async () => {
     const { access, present, signal, fetcher } = setup();
-    fetcher.mockResolvedValueOnce(
-      envelope({ auth_url: authorize.replace('api1.ldspro.qzz.io', 'bad.invalid'), state: 'test' })
-    );
+    const legacy = 'https://api1.ldspro.qzz.io/api/auth/callback';
+    const url = new URL(authorize);
+    url.searchParams.set('redirect_uri', legacy);
+    fetcher.mockResolvedValueOnce(envelope({ auth_url: url.href, state: 'test' }));
+    present.mockResolvedValueOnce(null);
+    await expect(access.connect(signal)).resolves.toBeNull();
+    const document = present.mock.calls[0][0];
+    expect(storeNavigation(document, legacy)).toBe('allow');
+    expect(storeNavigation(document, serviceCallback)).toBe('block');
+  });
+
+  it.each([
+    'https://api1.ldcstore.com.invalid/api/auth/callback',
+    'https://other.ldcstore.com/api/auth/callback',
+    'https://api1.ldcstore.com/api/auth/other'
+  ])('rejects an untrusted Connect redirect before opening the page, case %#', async (redirect) => {
+    const { access, present, signal, fetcher } = setup();
+    const url = new URL(authorize);
+    url.searchParams.set('redirect_uri', redirect);
+    fetcher.mockResolvedValueOnce(envelope({ auth_url: url.href, state: 'test' }));
     await expect(access.connect(signal)).rejects.toThrow('授权地址');
     expect(present).not.toHaveBeenCalled();
   });
@@ -178,11 +195,14 @@ describe('LD store authorization', () => {
       .mockRejectedValueOnce(new Error('private detail'));
     await expect(access.connect(signal)).rejects.toThrow('未能确认授权结果');
     expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
+    expect(credentials.size).toBe(0);
     fetcher
       .mockResolvedValueOnce(envelope({ auth_url: authorize, state: 'test' }))
       .mockResolvedValueOnce(envelope({ token: token(), user }))
       .mockResolvedValueOnce(envelope({ authenticated: true, user: { ...user, site: 'idcflare.com' } }));
     await expect(access.connect(signal)).rejects.toThrow('账号不一致');
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
     expect(credentials.size).toBe(0);
   });
 
@@ -302,6 +322,7 @@ describe('LD store authorization', () => {
       shop + '%2f..',
       shop.replace('api2.', 'login@api2.'),
       shop.replace('api2.', 'api1.'),
+      shop.replace('ldcstore.com', 'ldspro.qzz.io'),
       payment
     ]) {
       await expect(session.fetcher(raw)).rejects.toThrow('请求地址');

@@ -1,5 +1,6 @@
 import { NativeModules } from 'react-native';
 import { sourceValues, type Source } from '@/domain/forum/sourceCatalog';
+import { transportErrorStages } from './transportErrors';
 
 type NativeReadNetworkModule = {
   readNetworkDiagnosticEvents?: () => Promise<unknown>;
@@ -19,6 +20,7 @@ const operations = new Set<string>(operationNames);
 const phases = new Set([
   'call-start',
   'request-config',
+  'gateway-exchange',
   'image-lease-released',
   'image-call-failed',
   'response-body-end',
@@ -29,6 +31,7 @@ const phases = new Set([
   'tls-start',
   'tls-end',
   'ech-end',
+  'webview-route',
   'verification-failed',
   'connect-end',
   'connect-failed',
@@ -50,9 +53,51 @@ const phases = new Set([
   'finish'
 ]);
 const outcomes = new Set(['success', 'failure', 'canceled', 'noop', 'rollback', 'retired']);
+const echStatuses = ['plain', 'accepted', 'updated', 'fallback', 'unsupported', 'config_timeout'] as const;
+export type NetworkEchStatus = (typeof echStatuses)[number];
 const eventEnums = Object.entries({
-  resource: new Set(['document', 'script', 'style', 'other']),
+  cancelReason: new Set(['network', 'route', 'caller', 'retired', 'transport', 'interrupted']),
+  transportError: new Set(transportErrorStages.keys()),
+  resource: new Set([
+    'document',
+    'script',
+    'style',
+    'other',
+    'credit-page',
+    'connect-page',
+    'store-api',
+    'store-auth',
+    'cdk-page',
+    'cdk-post',
+    'forum-page',
+    'forum-post',
+    'worker-read',
+    'login-prepare',
+    'login-submit',
+    'logout-csrf',
+    'logout'
+  ]),
   dnsQuery: new Set(['address', 'https']),
+  echStatus: new Set<string>(echStatuses),
+  webRoute: new Set([
+    'form',
+    'fetch',
+    'xhr',
+    'chunks',
+    'cors',
+    'browser',
+    'blocked',
+    'delegated',
+    'gateway-h1',
+    'gateway-h2',
+    'page-open',
+    'page-nav',
+    'page-start',
+    'page-end',
+    'page-error',
+    'page-return',
+    'page-close'
+  ]),
   verificationFailure: new Set(['dns', 'tls', 'redirect', 'response', 'body', 'transport', 'http']),
   socketFailure: new Set(['reset', 'aborted', 'closed', 'refused', 'unreachable', 'timeout', 'broken_pipe', 'other']),
   socketErrno: new Set([
@@ -73,7 +118,7 @@ const eventEnums = Object.entries({
   cookieLifetime: new Set(['session', 'persistent', 'expired', 'unknown']),
   cookieAccepted: new Set(['accepted', 'rejected', 'not_submitted', 'pending']),
   cookieEndpoint: new Set(['auth', 'connect', 'site-config', 'categories', 'notifications', 'topic', 'feed', 'other']),
-  cookieTransport: new Set(['okhttp', 'cronet', 'webview']),
+  cookieTransport: new Set(['yuetan', 'okhttp', 'webview', 'cronet']),
   cookieBarrierReason: new Set([
     'startup',
     'source-change',
@@ -123,6 +168,9 @@ const eventEnums = Object.entries({
   tlsVersion: new Set(['TLSv1.3', 'TLSv1.2', 'TLSv1.1', 'TLSv1', 'SSLv3', 'unknown'])
 });
 const booleanKeys = [
+  'connectionReused',
+  'mayHaveSent',
+  'localGateway502',
   'hasLoginCookie',
   'hasDiscoursePresent',
   'loginCookieChanged',
@@ -145,6 +193,13 @@ const identityKeys = [
   'imageClientId'
 ] as const;
 const countKeys = [
+  'systemDnsQueueMs',
+  'systemDnsMs',
+  'gatewayAdmissionMs',
+  'gatewayPrepareMs',
+  'gatewayExecuteMs',
+  'gatewayBudgetMs',
+  'addressCount',
   'surfaceGeneration',
   'cookieIndex',
   'cookieEpoch',
@@ -162,6 +217,7 @@ const countKeys = [
   'cookieRevision',
   'generation',
   'previousGeneration',
+  'attempt',
   'elapsedMs',
   'connectTimeoutMs',
   'readTimeoutMs',
@@ -170,6 +226,7 @@ const countKeys = [
   'queuedCount',
   'runningCount',
   'leaseCount',
+  'transportActiveCount',
   'cronetActiveCount',
   'status',
   'byteCount'
@@ -235,12 +292,11 @@ function nativeTraceId(operation: NativeReadNetworkOperation, input: Record<stri
   return `native-install-${safeCount(input.generation) || 0}`;
 }
 
-export function normalizeNativeReadNetworkDiagnosticEvents(value: unknown, maximumEvents?: number) {
+export function normalizeNativeReadNetworkDiagnosticEvents(value: unknown) {
   if (!Array.isArray(value)) return [];
-  const candidates = maximumEvents === undefined ? value : value.slice(-maximumEvents);
   const events: Record<string, string | number | boolean>[] = [];
-  for (let index = 0; index < candidates.length; index++) {
-    const input = record(candidates[index]);
+  for (let index = 0; index < value.length; index++) {
+    const input = record(value[index]);
     if (!input) continue;
     const operation = closedString(input.operation, operations) as NativeReadNetworkOperation | undefined;
     const nativePhase = closedString(input.phase, phases);

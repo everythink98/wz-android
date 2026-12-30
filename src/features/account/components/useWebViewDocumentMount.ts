@@ -12,5 +12,9 @@ export function useWebViewDocumentMount(onMount: (() => () => void) | undefined,
       unmount?.();
     };
   }, [generation, mount]);
-  return useCallback(() => active.current === generation, [generation]);
+  const isCurrent = useCallback(() => active.current === generation, [generation]);
+  const retire = () => {
+    if (isCurrent()) active.current = null;
+  };
+  return { isCurrent, retire };
 }

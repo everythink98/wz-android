@@ -22,16 +22,12 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import com.facebook.react.BaseReactPackage
 import com.facebook.react.bridge.Arguments
-import com.facebook.react.bridge.NativeModule
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
-import com.facebook.react.module.model.ReactModuleInfo
-import com.facebook.react.module.model.ReactModuleInfoProvider
 import com.facebook.react.uimanager.UIManagerHelper
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -201,7 +197,7 @@ private class RenderRequest(
   }
 }
 
-private val SVG_VIEWBOX_SPLIT = Regex("[\\s,]+")
+private val SVG_VIEWBOX_SPLIT = Regex("\\s*,\\s*|\\s+")
 private val SVG_LENGTH_PATTERN =
   Regex("^\\s*([+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)\\s*(?:([a-zA-Z%]+)\\s*)?$")
 private val POSTER_HASH_PREFIX = "wz-svg-poster-v1".toByteArray(Charsets.UTF_8)
@@ -321,11 +317,11 @@ internal fun isValidSvgDocument(bytes: ByteArray): Boolean = try {
 private fun positiveFinite(value: Double?): Double? = value?.takeIf { it.isFinite() && it > 0.0 }
 
 private fun parseViewBox(value: String?): Pair<Double, Double>? {
-  val values = value?.split(SVG_VIEWBOX_SPLIT)?.mapNotNull(String::toDoubleOrNull) ?: return null
-  if (values.size != 4) return null
-  val width = positiveFinite(values[2]) ?: return null
-  val height = positiveFinite(values[3]) ?: return null
-  return width to height
+  val parts = value?.trim()?.split(SVG_VIEWBOX_SPLIT, limit = 5) ?: return null
+  if (parts.size != 4) return null
+  val values = parts.map { it.toDoubleOrNull()?.takeIf(Double::isFinite) ?: return null }
+  if (values[2] <= 0.0 || values[3] <= 0.0) return null
+  return values[2] to values[3]
 }
 
 private fun parseSvgLength(value: String?): Double? {
@@ -675,14 +671,19 @@ private object SvgDocumentFetcherRuntime {
       override fun onResponse(call: Call, response: Response) {
         response.use {
           if (!job.isActive) return
-          val contentType = response.header("Content-Type")
-          val unspecified = avatar && (
-            contentType.isNullOrBlank() || contentType.substringBefore(';').trim().equals("application/octet-stream", true)
-          )
           val body = response.body
-          if (!response.isSuccessful || (!isSvgResponseContentType(contentType) && !unspecified) ||
-            body == null || body.contentLength() > maxBytes
-          ) return resolveOnMain(null)
+          if (!response.isSuccessful || body == null || body.contentLength() > maxBytes) return resolveOnMain(null)
+          val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()
+          if (!isSvgResponseContentType(contentType)) {
+            if (!avatar) return resolveOnMain(null)
+            if (!contentType.isNullOrEmpty() && !contentType.equals("application/octet-stream", true)) {
+              // Let the avatar policy recognize bitmap types without reading the response body.
+              return resolveOnMain(Arguments.createMap().apply {
+                putString("contentType", contentType)
+                putBoolean("noStore", response.cacheControl.noStore)
+              })
+            }
+          }
           val bytes = try {
             boundedSvgBytes(body.source(), maxBytes)
           } catch (error: IOException) {
@@ -1201,17 +1202,4 @@ class SvgRendererModule internal constructor(
   @ReactMethod
   fun renderPoster(svgBase64: String, cacheKey: String?, timeoutMs: Double, id: String, promise: Promise) =
     start(id, promise) { renderer.enqueue(reactContext.applicationContext, svgBase64, cacheKey, timeoutMs.toLong(), promise, it) }
-}
-
-class SvgRendererPackage : BaseReactPackage() {
-  override fun getModule(name: String, reactContext: ReactApplicationContext): NativeModule? =
-    if (name == "SvgRendererModule") SvgRendererModule(reactContext) else null
-
-  override fun getReactModuleInfoProvider(): ReactModuleInfoProvider = ReactModuleInfoProvider {
-    mapOf(
-      "SvgRendererModule" to ReactModuleInfo(
-        "SvgRendererModule", SvgRendererModule::class.java.name, false, false, false, false
-      )
-    )
-  }
 }

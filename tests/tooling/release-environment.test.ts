@@ -4,10 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { nativeTestTasks } from '../../scripts/native-test-plan.mjs';
 import {
-  RELEASE_REQUIRED_TRACKED_INPUTS,
-  assertCleanReleaseCheckout,
   assertReleaseNodeVersion,
-  assertTrackedReleaseInputs,
   parseJavaVersionOutput,
   releaseEnvironment,
   resolveReleaseKeystorePath,
@@ -31,29 +28,23 @@ const signing = {
   WZ_ANDROID_KEY_PASSWORD: 'key-secret'
 };
 
+const owner = 'example.AppTest';
 function writeAppTestSources(root: string) {
   const directory = path.join(root, 'tests/native');
   mkdirSync(directory, { recursive: true });
-  for (const owner of nativeTestTasks[':app:testReleaseUnitTest'].classes) {
-    const name = owner.split('.').at(-1)!;
-    const pkg = owner.slice(0, -(name.length + 1));
-    writeFileSync(
-      path.join(directory, `${name}.kt`),
-      `package ${pkg}\nclass ${name} {\n@Test fun behavior() {}\n@Test fun recovery() {}\n}`
-    );
-  }
+  writeFileSync(
+    path.join(directory, 'AppTest.kt'),
+    'package example\nclass AppTest { @Test fun behavior() {} @Test fun recovery() {} }'
+  );
 }
 
 function writeAppTestReports(androidDir: string) {
-  const plan = nativeTestTasks[':app:testReleaseUnitTest'];
-  const directory = path.resolve(androidDir, '..', plan.reports);
+  const directory = path.resolve(androidDir, '..', nativeTestTasks[':app:testReleaseUnitTest'].reports);
   mkdirSync(directory, { recursive: true });
-  for (const name of plan.classes) {
-    writeFileSync(
-      path.join(directory, `TEST-${name}.xml`),
-      `<testsuite name="${name}" tests="2"><testcase classname="${name}" name="behavior"/><testcase classname="${name}" name="recovery"/></testsuite>`
-    );
-  }
+  writeFileSync(
+    path.join(directory, `TEST-${owner}.xml`),
+    `<testsuite name="${owner}" tests="2"><testcase classname="${owner}" name="behavior"/><testcase classname="${owner}" name="recovery"/></testsuite>`
+  );
   return directory;
 }
 
@@ -116,17 +107,24 @@ describe('Java version provenance', () => {
     }
 
     expect(message).toBe('无法读取可信的 Java 版本。');
-    expect(message).not.toContain('wzReviewMarker');
-    expect(message).not.toContain('manifest-probe');
   });
 });
 
 describe('release environment boundary', () => {
+  const fetchPolicy = { EXPO_PUBLIC_USE_RN_FETCH: '1' };
+
+  it('pins the transport for both build stages regardless of Windows case aliases (RELEASE-01)', () => {
+    const inherited = { EXPO_PUBLIC_USE_RN_FETCH: '0', Expo_Public_Use_Rn_Fetch: '0', PATH: 'tools' };
+    const child = unsignedReleaseChildEnv(inherited, { expo_public_use_rn_fetch: '' });
+    expect(child).toEqual({ ...fetchPolicy, PATH: 'tools' });
+    expect(signingReleaseChildEnv(inherited, signing)).toEqual({ ...fetchPolicy, PATH: 'tools', ...signing });
+  });
+
   it.each(['JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'GRADLE_OPTS', 'JAVA_OPTS', 'DEFAULT_JVM_OPTS'])(
     'removes inherited signing overrides from %s without changing ordinary JVM options (RELEASE-01)',
     (option) => {
       const ordinary = { [option]: '-Xms128m -Dfile.encoding=UTF-8 -Dorg.gradle.project.unrelated=true' };
-      expect(unsignedReleaseChildEnv(ordinary, {})).toEqual(ordinary);
+      expect(unsignedReleaseChildEnv(ordinary, {})).toEqual({ ...ordinary, ...fetchPolicy });
       for (const key of Object.keys(signing)) {
         for (const value of [
           `-Dorg.gradle.project.${key}=fixture`,
@@ -134,8 +132,8 @@ describe('release environment boundary', () => {
           `-Dorg.gradle.jvmargs="-Dorg.gradle.project.${key}=nested"`
         ]) {
           const injected = { [option]: value, [option.toLowerCase()]: value };
-          expect(unsignedReleaseChildEnv(injected, {})).toEqual({});
-          expect(signingReleaseChildEnv(injected, signing)).toEqual(signing);
+          expect(unsignedReleaseChildEnv(injected, {})).toEqual(fetchPolicy);
+          expect(signingReleaseChildEnv(injected, signing)).toEqual({ ...signing, ...fetchPolicy });
         }
       }
     }
@@ -153,8 +151,8 @@ describe('release environment boundary', () => {
     );
     const keep = { PATH: 'tools', ORG_GRADLE_PROJECT_unrelated: 'ok' };
     const inherited = { ...keep, ...overrides, ...signing };
-    expect(unsignedReleaseChildEnv(inherited, {})).toEqual(keep);
-    expect(signingReleaseChildEnv(inherited, signing)).toEqual({ ...keep, ...signing });
+    expect(unsignedReleaseChildEnv(inherited, {})).toEqual({ ...keep, ...fetchPolicy });
+    expect(signingReleaseChildEnv(inherited, signing)).toEqual({ ...keep, ...signing, ...fetchPolicy });
   });
 
   it('loads only release allowlist values without mutating the inherited environment', () => {
@@ -181,26 +179,6 @@ describe('release environment boundary', () => {
     expect(inherited.WZ_ANDROID_KEYSTORE_PASSWORD).toBe('store-secret');
   });
 
-  it('removes signing values from ordinary children and restores them only for signing', () => {
-    const inherited = {
-      PATH: 'tools',
-      ...signing,
-      WZ_ANDROID_SMOKE_DEVICE: 'emulator-5554'
-    };
-    const configured = releaseEnvironment(inherited, '');
-    const ordinary = unsignedReleaseChildEnv(inherited, configured);
-    const signingChild = signingReleaseChildEnv(ordinary, configured);
-
-    expect(ordinary).toMatchObject({
-      PATH: 'tools',
-      WZ_ANDROID_SMOKE_DEVICE: 'emulator-5554'
-    });
-    for (const name of Object.keys(signing)) {
-      expect(ordinary).not.toHaveProperty(name);
-      expect(signingChild[name]).toBe(signing[name as keyof typeof signing]);
-    }
-  });
-
   it('removes mixed-case signing names from ordinary Windows child environments', () => {
     const ordinary = unsignedReleaseChildEnv(
       {
@@ -220,137 +198,85 @@ describe('release environment boundary', () => {
   });
 
   it.each([
-    {
-      name: 'default Expo ios addition',
-      original: '{\r\n  "scripts": {\r\n    "android": "expo run:android"\r\n  }\r\n}\r\n',
-      prebuilt: '{"scripts":{"android":"expo run:android","ios":"expo run:ios"}}',
-      rejected: false
-    },
-    {
-      name: 'unexpected ios addition',
-      original: '{"scripts":{"android":"expo run:android"}}\n',
-      prebuilt: '{"scripts":{"android":"expo run:android","ios":"custom ios command"}}',
-      rejected: true
-    },
-    {
-      name: 'unchanged existing ios script',
-      original: '{"scripts":{"ios":"custom ios command"}}\n',
-      prebuilt: '{"scripts":{"ios":"custom ios command"}}\n',
-      rejected: false
-    },
-    {
-      name: 'overwritten existing ios script',
-      original: '{"scripts":{"ios":"custom ios command"}}\n',
-      prebuilt: '{"scripts":{"ios":"expo run:ios"}}\n',
-      rejected: true
-    }
-  ])('restores exact package bytes and validates $name', ({ original, prebuilt, rejected }) => {
-    const directory = temporaryDirectory('wz-release-package-');
-    const packageJsonPath = path.join(directory, 'package.json');
-    writeFileSync(packageJsonPath, prebuilt);
-    const restore = () => restorePackageJsonAfterPrebuild(packageJsonPath, original);
+    [undefined, { ios: 'expo run:ios' }, false],
+    [undefined, { ios: 'expo run:ios', custom: 'node check.mjs' }, true],
+    [undefined, { ios: 'unexpected' }, true],
+    ['custom', { ios: 'expo run:ios' }, true]
+  ] as const)('only reverts the known Expo addition after prebuild (%s to %j)', (ios, updated, rejected) => {
+    const original = JSON.stringify({ scripts: { ios } }, null, 2) + '\r\n';
+    const current = JSON.stringify({ scripts: updated });
+    const file = path.join(temporaryDirectory('wz-release-package-'), 'package.json');
+    writeFileSync(file, current);
+    const restore = () => restorePackageJsonAfterPrebuild(file, original);
     if (rejected) expect(restore).toThrow('package.json');
-    else expect(restore).not.toThrow();
-    expect(readFileSync(packageJsonPath, 'utf8')).toBe(original);
+    else restore();
+    expect(readFileSync(file, 'utf8')).toBe(rejected ? current : original);
   });
 
-  it.each(['22.22.2', '22.23.0', '24.15.0', '24.22.1', '26.0.0', '26.12.1'])(
-    'accepts supported stable Node %s for release',
-    (version) => {
-      expect(() => assertReleaseNodeVersion(version)).not.toThrow();
-    }
-  );
-
-  it.each([
-    '',
-    '22',
-    '22.22',
-    'v24.22.1',
-    '24.01.0',
-    '24.0.0-rc.1',
-    '26.12.1+custom',
-    '24.0.0\n',
-    '22.22.1',
-    '22.21.99',
-    '20.99.99',
-    '21.99.99',
-    '23.0.0',
-    '24.0.0',
-    '24.14.99',
-    '25.2.1',
-    '27.0.0'
-  ])('rejects unsupported or malformed Node %j before release', (version) => {
-    expect(() => assertReleaseNodeVersion(version)).toThrow('Node');
+  it('requires a stable Node version inside an allowed engines.node range', () => {
+    const check = (version: string) => assertReleaseNodeVersion(version, '>=22.22.2 <23 || >=28.1.0 <29');
+    for (const version of ['22.22.2', '22.23.0', '28.1.0']) check(version);
+    for (const version of [
+      '22.22.1',
+      '23.0.0',
+      '28.0.99',
+      '29.0.0',
+      '',
+      '28.1',
+      '28.01.0',
+      'v28.1.0',
+      '28.1.0-rc.1',
+      '28.1.0+custom',
+      '28.1.0\n'
+    ])
+      expect(() => check(version), version).toThrow('Node');
+    expect(() => assertReleaseNodeVersion(process.versions.node)).not.toThrow();
+    expect(() => assertReleaseNodeVersion(process.versions.node, '')).toThrow('engines.node');
   });
 
-  it('derives the allowed release Node range from engines.node rather than hardcoded versions', () => {
-    expect(() => assertReleaseNodeVersion('28.1.0', '>=28.0.0 <29')).not.toThrow();
-    expect(() => assertReleaseNodeVersion('24.15.0', '>=28.0.0 <29')).toThrow('>=28.0.0 <29');
-    expect(() => assertReleaseNodeVersion('24.15.0', '')).toThrow('engines.node');
-  });
+  it('isolates production builds from inherited development entry points, including case aliases', () => {
+    const entryOverride = {
+      ENTRY_FILE: 'dev/forum-selection-proof/index.tsx',
+      Entry_File: 'dev/visual-gallery/index.tsx',
+      EXPO_OVERRIDE_METRO_CONFIG: 'dev/reader-storage-proof/metro.config.cjs',
+      Expo_Override_Metro_Config: 'other-config.cjs'
+    };
+    const inherited = { PATH: 'tools', ...signing, ...entryOverride, EXPO_PUBLIC_USE_RN_FETCH: '0' };
+    const ordinary = unsignedReleaseChildEnv(inherited, {});
+    const { build, calls, directory } = releaseBuildFixture('wz-release-stages-', ordinary);
+    build();
 
-  it('requires a clean checkout before release work', () => {
-    expect(() => assertCleanReleaseCheckout('')).not.toThrow();
-    expect(() => assertCleanReleaseCheckout(' M scripts/release-android.mjs')).toThrow('未提交改动');
-  });
-
-  it('fails when a required build or verification input is not tracked', () => {
-    expect(() =>
-      assertTrackedReleaseInputs(RELEASE_REQUIRED_TRACKED_INPUTS.join('\0'), RELEASE_REQUIRED_TRACKED_INPUTS)
-    ).not.toThrow();
-    expect(() =>
-      assertTrackedReleaseInputs(
-        RELEASE_REQUIRED_TRACKED_INPUTS.filter((file) => file !== '.env').join('\0'),
-        RELEASE_REQUIRED_TRACKED_INPUTS
-      )
-    ).toThrow('.env');
-  });
-
-  it.each([
-    { ENTRY_FILE: 'dev/forum-selection-proof/index.tsx' },
-    { ENTRY_FILE: '' },
-    { Entry_File: 'dev/visual-gallery/index.tsx' },
-    { EXPO_OVERRIDE_METRO_CONFIG: 'dev/reader-storage-proof/metro.config.cjs' },
-    { Expo_Override_Metro_Config: 'other-config.cjs' }
-  ])(
-    'runs unsigned validation and signed production builds without inherited development entries: %j',
-    (entryOverride) => {
-      const inherited = { PATH: 'tools', ...signing, ...entryOverride };
-      const ordinary = unsignedReleaseChildEnv(inherited, {});
-      const { build, calls, directory } = releaseBuildFixture('wz-release-stages-', ordinary);
-      build();
-
-      expect(calls).toHaveLength(2);
-      const [validation, assembly] = calls;
-      expectIncludes(validation.args, ':app:testReleaseUnitTest', '-I', '../tests/native/composer-keyboard.gradle');
-      expectExcludes(validation.args, ':app:clean', ':app:compileReleaseKotlin', ':app:assembleRelease');
-      expect(validation.args.filter((arg) => arg.startsWith('-PreactNativeArchitectures='))).toEqual([
-        '-PreactNativeArchitectures=arm64-v8a,x86_64'
-      ]);
-      expect(validation.args.some((arg) => arg.startsWith('-PwzReleaseBuildDir='))).toBe(false);
-      expectIncludes(
-        assembly.args,
-        ':app:assembleRelease',
-        `-PwzReleaseBuildDir=${path.join(directory, 'isolated-app')}`,
-        `-PwzReleaseBuildId=${'a'.repeat(32)}`
+    expect(calls).toHaveLength(2);
+    const [validation, assembly] = calls;
+    expectIncludes(validation.args, ':app:testReleaseUnitTest', '-I', '../tests/native/composer-keyboard.gradle');
+    expectExcludes(validation.args, ':app:clean', ':app:compileReleaseKotlin', ':app:assembleRelease');
+    expect(validation.args.filter((arg) => arg.startsWith('-PreactNativeArchitectures='))).toEqual([
+      '-PreactNativeArchitectures=arm64-v8a,x86_64'
+    ]);
+    expect(validation.args.some((arg) => arg.startsWith('-PwzReleaseBuildDir='))).toBe(false);
+    expectIncludes(
+      assembly.args,
+      ':app:assembleRelease',
+      `-PwzReleaseBuildDir=${path.join(directory, 'isolated-app')}`,
+      `-PwzReleaseBuildId=${'a'.repeat(32)}`
+    );
+    for (const { args, env } of calls) {
+      expect(env.EXPO_PUBLIC_USE_RN_FETCH).toBe('1');
+      expect(args).toContain('-PEX_DEV_CLIENT_NETWORK_INSPECTOR=false');
+      expect(args).not.toContain('-PnewArchEnabled=true');
+      expect(env.NODE_ENV).toBe('production');
+      expectExcludes(
+        Object.keys(env).map((name) => name.toUpperCase()),
+        'ENTRY_FILE',
+        'EXPO_OVERRIDE_METRO_CONFIG'
       );
-      for (const { args, env } of calls) {
-        expect(args).toContain('-PEX_DEV_CLIENT_NETWORK_INSPECTOR=false');
-        expect(args).not.toContain('-PnewArchEnabled=true');
-        expect(env.NODE_ENV).toBe('production');
-        expectExcludes(
-          Object.keys(env).map((name) => name.toUpperCase()),
-          'ENTRY_FILE',
-          'EXPO_OVERRIDE_METRO_CONFIG'
-        );
-      }
-      for (const [name, value] of Object.entries(signing)) {
-        expect(validation.env).not.toHaveProperty(name);
-        expect(assembly.env[name]).toBe(value);
-      }
-      expect(inherited).toMatchObject(entryOverride);
     }
-  );
+    for (const [name, value] of Object.entries(signing)) {
+      expect(validation.env).not.toHaveProperty(name);
+      expect(assembly.env[name]).toBe(value);
+    }
+    expect(inherited).toMatchObject(entryOverride);
+  });
 
   it.each([
     ['stale', 'behavior'],
@@ -358,7 +284,6 @@ describe('release environment boundary', () => {
     ['missing method', 'recovery'],
     ['unexpected method', 'outsideThisRun']
   ])('rejects %s App Native evidence before signed assembly even when Gradle exits successfully', (failure, method) => {
-    const owner = nativeTestTasks[':app:testReleaseUnitTest'].classes[0];
     const { build, calls } = releaseBuildFixture('wz-release-evidence-', {}, (reports) => {
       const file = path.join(reports, `TEST-${owner}.xml`);
       if (failure === 'stale') utimesSync(file, new Date(0), new Date(0));

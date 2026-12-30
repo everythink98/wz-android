@@ -2,22 +2,30 @@ import { useIsFocused } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useQueryClient } from '@tanstack/react-query';
 import * as WebBrowser from 'expo-web-browser';
-import { useMemo, useCallback, useLayoutEffect } from 'react';
+import { useMemo, useCallback, useLayoutEffect, type ReactNode } from 'react';
 import type { StoreSystemStatus } from '@/domain/store/catalog';
-import { StoreError, type StoreDestination } from '@/domain/store/store';
+import { StoreError, type StoreDestination, type StoreEntry } from '@/domain/store/store';
 import type { StoreAccess, StoreSession } from '@/platform/network/storeAccess';
+import { forumQueryKeys } from '@/platform/query/serverState';
 import { createStoreGateway, type StoreGateway } from '@/sources/storeGateway';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { goBackFromFocusedRoute } from '@/ui/navigation/appRouteActions';
 import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
-import { useStoreRouteRuntime } from './StoreRouteRuntime';
+import { useStoreRouteRuntime, type StorePaymentChecks } from './StoreRouteRuntime';
+import { StoreImages } from './StoreImage';
 
-export type StoreStackParams = { StorePage: { target: StoreDestination } };
+type StoreTarget = StoreEntry | { kind: 'order'; orderNo: string; buyer: string };
+export type StoreStackParams = { StorePage: { target: StoreTarget } };
+
+function orderTarget(target: StoreDestination, session?: StoreSession): StoreTarget | undefined {
+  if (target.kind !== 'order') return target;
+  if (session) return { ...target, buyer: session.uid };
+}
 export type StorePageProps = NativeStackScreenProps<StoreStackParams, 'StorePage'>;
 export type StoreConnection =
-  | { phase: 'restoring' | 'resuming' | 'connecting' | 'guest' }
-  | { phase: 'awaiting-account'; requested: boolean }
+  | { phase: 'restoring' | 'connecting' | 'guest' }
+  | { phase: 'checking-account' | 'awaiting-account' }
   | { phase: 'prompt' }
   | { phase: 'connected'; session: StoreSession }
   | { phase: 'disconnecting' };
@@ -57,19 +65,38 @@ export type StoreContextValue = Pick<StoreOwner, 'scope' | 'status' | 'connect' 
   back: () => void;
   openExternal: (url: string) => void;
   pay: StoreAccess['pay'];
+  paymentChecks: StorePaymentChecks;
   notify: (message: string) => void;
 };
 export const { Provider: StoreOwnerProvider, useRuntime: useStoreOwner } =
   createRouteRuntime<StoreOwner>('StoreOwnerProvider');
-export const { Provider: StorePageProvider, useRuntime: useStore } =
-  createRouteRuntime<StoreContextValue>('StorePageProvider');
+const { Provider: PageProvider, useRuntime: useStore } = createRouteRuntime<StoreContextValue>('StorePageProvider');
+export { useStore };
 
+export function StorePageProvider({
+  value,
+  readSignal,
+  children
+}: {
+  value: StoreContextValue;
+  readSignal?: AbortSignal;
+  children: ReactNode;
+}) {
+  return (
+    <PageProvider value={value}>
+      <StoreImages route={value.active ? readSignal : undefined}>{children}</StoreImages>
+    </PageProvider>
+  );
+}
+
+const storePrefix = [...forumQueryKeys.source('linuxdo'), 'ldc-store'] as const;
+export const storeSystemStatusKey = [...storePrefix, 'system-status'] as const;
 export function storeQueryKey(scope: string) {
-  return ['forum', 'linuxdo', 'ldc-store', scope] as const;
+  return [...storePrefix, scope] as const;
 }
 export function useStorePage(navigation: StorePageProps['navigation']): StoreContextValue {
   const { scope, session, lifetime, status, confirmed, connect, disconnect, expire } = useStoreOwner();
-  const { active: foreground, fetcher, access, notify } = useStoreRouteRuntime();
+  const { active: foreground, fetcher, access, notify, paymentChecks } = useStoreRouteRuntime();
   const focused = useIsFocused();
   const client = useQueryClient();
   // Ownership can outlast a foreground visit. It never grants request permission.
@@ -107,11 +134,14 @@ export function useStorePage(navigation: StorePageProps['navigation']): StoreCon
       connect,
       disconnect,
       notify,
-      open(target) {
-        if (isCurrent()) navigation.push('StorePage', { target });
+      paymentChecks,
+      open(destination) {
+        const target = orderTarget(destination, session);
+        if (target && isCurrent()) navigation.push('StorePage', { target });
       },
-      replace(target) {
-        if (isCurrent()) navigation.replace('StorePage', { target });
+      replace(destination) {
+        const target = orderTarget(destination, session);
+        if (target && isCurrent()) navigation.replace('StorePage', { target });
       },
       back: () => goBackFromFocusedRoute(navigation),
       openExternal(url) {
@@ -132,6 +162,7 @@ export function useStorePage(navigation: StorePageProps['navigation']): StoreCon
       navigation,
       notify,
       owned,
+      paymentChecks,
       queryKey,
       scope,
       session,

@@ -10,20 +10,20 @@ import type {
 import {
   absoluteUrl,
   elementText,
-  isRecord,
   parseHtml,
-  parsePositiveInteger,
   sortTopicsByCreatedAt,
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { accessRequirementFromObject } from '@/domain/forum/accessRequirements';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { nodeSeekGuestControls } from '@/platform/network/nodeSeekGuestControls';
+import { nodeSeekGuestControls } from '@/sources/nodeSeekGuestControls';
 import {
   NODESEEK_BASE_URL,
   type NodeSeekPageDocument,
   nodeSeekCreatedAt,
+  nodeSeekPositiveId,
   nodeSeekSpaceUrl,
   optionalNonNegativeInteger,
   parseViewCount,
@@ -70,13 +70,13 @@ export function parseNodeSeekCurrentUserRoot(
   const uid = allowUidText ? elementText(root).match(/UID\s*[:：]\s*(\d+)/i)?.[1] || '' : '';
   const explicitUserLink =
     root.querySelector('a.Username[href*="/space/"]') || root.querySelector('.Username a[href*="/space/"]');
-  const explicitUserId = explicitUserLink?.getAttribute('href')?.match(/\/space\/(\d+)/i)?.[1] || '';
-  const spaceLink = uid
+  const uidLink = uid
     ? root
         .querySelectorAll('a[href*="/space/"]')
         .find((link) => link.getAttribute('href')?.match(/\/space\/(\d+)/i)?.[1] === uid)
-    : explicitUserLink;
-  const id = (uid && spaceLink ? uid : '') || explicitUserId;
+    : undefined;
+  const spaceLink = uidLink ?? explicitUserLink;
+  const id = spaceLink?.getAttribute('href')?.match(/\/space\/(\d+)/i)?.[1];
   if (!id) {
     return null;
   }
@@ -227,7 +227,7 @@ export function parseNodeSeekUserDetails(requestedId: string, user: Record<strin
       replyCount: optionalNonNegativeInteger(user.nComment),
       ...(levelLabel ? { levelLabel } : {})
     },
-    { parserVariant: 'api-user', candidateCount: 1, validCount: hasIdentity ? 1 : 0, isParseEmpty: !hasIdentity }
+    { parserVariant: 'api-user', candidateCount: 1, validCount: hasIdentity ? 1 : 0 }
   );
 }
 
@@ -241,10 +241,16 @@ function userActivityPage(candidateCount: number, validCount: number, total: num
       parserVariant: 'api-user' as const,
       candidateCount,
       validCount,
-      droppedCount: Math.max(0, candidateCount - validCount),
       isExpectedEmpty: candidateCount === 0
     }
   };
+}
+
+function userActivityTopic(row: Record<string, unknown>) {
+  const id = nodeSeekPositiveId(row.post_id ?? row.postId ?? row.id);
+  const title = row.title ?? row.titleText;
+  if (!id || typeof title !== 'string' || !title.trim()) return;
+  return { topicId: String(id), title: title.trim() };
 }
 
 export function parseNodeSeekUserTopics(
@@ -257,9 +263,9 @@ export function parseNodeSeekUserTopics(
   let authorUrl: string | undefined;
   for (const discussion of discussions) {
     if (!isRecord(discussion)) continue;
-    const topicId = String(discussion.post_id || discussion.postId || discussion.id || '').trim();
-    const title = String(discussion.title || discussion.titleText || '').trim();
-    if (!topicId || !title) continue;
+    const topic = userActivityTopic(discussion);
+    if (!topic) continue;
+    const { topicId, title } = topic;
     const createdAt = nodeSeekCreatedAt(discussion);
     const accessRequirement = accessRequirementFromObject(discussion);
     const categoryId =
@@ -292,7 +298,7 @@ export function parseNodeSeekUserTopics(
       ...(categoryId ? { categoryId } : {}),
       ...(category ? { category } : {}),
       replyCount: optionalNonNegativeInteger(discussion.comments ?? discussion.commentCount ?? discussion.nComment),
-      viewCount: parseViewCount(discussion.views || discussion.viewCount),
+      viewCount: parseViewCount(discussion.views ?? discussion.viewCount),
       ...(excerpt ? { excerpt } : {}),
       ...(accessRequirement ? { accessRequirement } : {})
     });
@@ -311,19 +317,15 @@ export function parseNodeSeekUserReplies(
 ): UserRepliesPage {
   const { id, username, avatar, replyCount } = profile;
   const replies: UserReplyActivity[] = [];
-  const dropped: Record<string, unknown>[] = [];
   let missingFloorCount = 0;
   let authorUrl: string | undefined;
   for (const raw of comments) {
     if (!isRecord(raw)) continue;
-    const topicId = String(raw.post_id || raw.postId || raw.id || '').trim();
-    const topicTitle = String(raw.title || raw.titleText || '').trim();
-    if (!topicId || !topicTitle) {
-      dropped.push(raw);
-      continue;
-    }
-    const floor = parsePositiveInteger(raw.floor_id || raw.floor);
+    const topic = userActivityTopic(raw);
+    const floor = nodeSeekPositiveId(raw.floor_id ?? raw.floor);
     if (!floor) missingFloorCount++;
+    if (!topic) continue;
+    const { topicId, title: topicTitle } = topic;
     const excerpt = textExcerptFromPlainText(raw.text || raw.content || raw.markdown || raw.comment || '');
     const topicUrl = safeNodeSeekTopicUrl(topicId, raw.url || `/post-${topicId}-1`);
     authorUrl ??= nodeSeekSpaceUrl(id);
@@ -341,10 +343,6 @@ export function parseNodeSeekUserReplies(
       ...(floor ? { floor } : {}),
       ...(excerpt ? { excerpt } : {})
     });
-  }
-  // Invalid rows still contribute to diagnostics, after normalizing the visible replies.
-  for (const raw of dropped) {
-    if (!parsePositiveInteger(raw.floor_id || raw.floor)) missingFloorCount++;
   }
   const page = userActivityPage(comments.length, replies.length, replyCount, cursorPage);
   return annotateSourceDiagnosticSummary(

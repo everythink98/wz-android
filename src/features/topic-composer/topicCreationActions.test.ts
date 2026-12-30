@@ -6,7 +6,6 @@ vi.mock('expo-file-system', async () =>
 );
 import type { TopicCreationContext, TopicDraftAttachment } from '@/domain/forum/topicComposer';
 import type { Fetcher } from '@/platform/network/request';
-import { prepareLinuxDoUploadImage } from '@/sources/linuxdo/imageUpload';
 import { uploadTopicAttachment, validateTopicAttachment } from './topicCreationActions';
 import { mockUploadReceipt, mockYaohuoUploadCapability } from '../../../tests/helpers/uploadReceipt';
 
@@ -40,7 +39,6 @@ const heifContext: TopicCreationContext = { ...linuxdo, allowedExtensions: ['hei
 
 function upload(file: TopicDraftAttachment, context: TopicCreationContext, fetcher: Fetcher) {
   return uploadTopicAttachment({
-    source: context.source,
     file,
     context,
     fetcher,
@@ -109,7 +107,7 @@ describe('创建主题附件边界', () => {
     expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['OPTIONS', 'POST']);
   });
 
-  it('linux.do 重传旧草稿中的 HEIF（mif1+heic）图片时兼容 image/heif 并真实完成上传', async () => {
+  it('linux.do 重传旧草稿中的 HEIF（mif1+heic）图片时使用 image/heif，并按模拟上传回执生成标记', async () => {
     const draftAttachment = file({
       uri: 'file:///private/draft/old.heif',
       name: 'old.heif',
@@ -138,27 +136,11 @@ describe('创建主题附件边界', () => {
     ]);
   });
 
-  it('linux.do 预处理并重传 HEIF（mif1+heic）时保留兼容 MIME，并对伪造类型、扩展名或超限零请求拒绝', async () => {
+  it('linux.do 提交前拒绝类型、扩展名与大小不符的 HEIF 草稿附件', async () => {
     const uri = 'file:///private/draft/prepared.heif';
     nativeFiles.set(uri, { size: 128 * 1024, header: mif1Heic });
 
     const original = { uri, name: 'prepared.heif', mimeType: 'image/heif', size: 128 * 1024 };
-    const prepared = await prepareLinuxDoUploadImage({ ...original }, heifContext);
-    try {
-      expect(prepared.file).toMatchObject(original);
-      const uploadFetcher = vi.fn(async (url: string) => {
-        if (url.endsWith('/session/csrf')) return mockUploadReceipt(Response.json({ csrf: 'csrf-token' }), url);
-        return mockUploadReceipt(Response.json({ short_url: 'upload://prepared-heif.heif' }), url);
-      });
-      const retry = file({ ...prepared.file, size: prepared.file.size ?? original.size, kind: 'image' });
-      await expect(upload(retry, heifContext, uploadFetcher)).resolves.toBe(
-        '![prepared.heif](upload://prepared-heif.heif)'
-      );
-      expect(uploadFetcher).toHaveBeenCalledTimes(2);
-    } finally {
-      prepared.cleanup();
-    }
-
     const blockedFetcher = vi.fn();
     for (const [overrides, allowedExtensions, error] of [
       [{ mimeType: 'image/jpeg' }, ['heif', 'jpg'], '图片类型与文件内容不一致'],

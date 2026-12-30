@@ -1,30 +1,15 @@
-/* eslint-disable @typescript-eslint/no-require-imports -- Defer adapter evaluation across Metro, Jest, and Vitest. */
 import type { NotificationAdapter, NotificationAdapterAccess } from './notificationAdapter';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { ChatDeliveryReader } from '@/domain/notifications/chatDelivery';
-import { lazyModule } from './readAggregation';
 
-function lazyAdapter<M, K extends keyof M>(sync: () => unknown, asyncLoad: () => Promise<M>, key: K) {
-  const load = lazyModule(sync, asyncLoad);
+function lazyAdapter<M, K extends keyof M>(load: () => Promise<M>, key: K) {
   let pending: Promise<M[K]> | undefined;
   return () => (pending ??= load().then((mod) => mod[key]));
 }
 
-const loadLinuxDo = lazyAdapter(
-  () => require('./discourseNotifications'),
-  () => import('./discourseNotifications'),
-  'linuxDoNotificationAdapter'
-);
-const loadNodeSeek = lazyAdapter(
-  () => require('@/sources/nodeseek/notifications'),
-  () => import('@/sources/nodeseek/notifications'),
-  'nodeSeekNotificationAdapter'
-);
-const loadYaohuo = lazyAdapter(
-  () => require('@/sources/yaohuo/notifications'),
-  () => import('@/sources/yaohuo/notifications'),
-  'yaohuoNotificationAdapter'
-);
+const loadLinuxDo = lazyAdapter(() => import('@/sources/linuxdo/notifications'), 'linuxDoNotificationAdapter');
+const loadNodeSeek = lazyAdapter(() => import('@/sources/nodeseek/notifications'), 'nodeSeekNotificationAdapter');
+const loadYaohuo = lazyAdapter(() => import('@/sources/yaohuo/notifications'), 'yaohuoNotificationAdapter');
 
 type AsyncMethod = (...args: never[]) => Promise<unknown>;
 

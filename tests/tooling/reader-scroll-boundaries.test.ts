@@ -66,14 +66,20 @@ async function runFixture({
   let offset = 0;
   let released = false;
   let results: unknown[] = [];
+  const terminals: [string, number][] = [];
   const remoteFiles = new Set<string>();
   const exec = vi.fn((_command: string, args: readonly string[]) => {
     if (args.includes('emu')) return `${avd}\nOK\n`;
     if (args.includes('getprop')) return '35';
-    if (sample && args.includes('shell') && !args.includes('rm')) {
+    const trace = args.at(-1)?.match(/ TouchTrace '([^']+)'$/);
+    if (sample && trace) {
+      const actions = trace[1].split(';').map((point) => Number(point.split(',')[1]));
+      terminals.push([surface, actions.at(-1)!]);
       released = true;
       offset = surface === 'rail' ? (sample.movement ?? -81) : -81;
-      return [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 420, 450].map((time) => `${time},0,${time}`).join(';');
+      return [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 420, 450]
+        .map((time, index) => `${time},${actions[index]},${time}`)
+        .join(';');
     }
     if (args.includes('push')) {
       remoteFiles.add(args.at(-1)!);
@@ -141,7 +147,7 @@ async function runFixture({
     vi.doUnmock('../../scripts/agent-device-runtime.mjs');
     vi.resetModules();
   }
-  return { outcome, exec, device, body, remoteFiles, results };
+  return { outcome, exec, device, body, remoteFiles, results, terminals };
 }
 
 it.each([
@@ -153,6 +159,12 @@ it.each([
   async (category, movement) => {
     const result = await runFixture({ sample: { category, movement } });
     expect(result.outcome).toEqual({ kind: 'passed' });
+    expect(result.terminals).toEqual([
+      ['more', 1],
+      ['more', 3],
+      ['rail', 1],
+      ['rail', 3]
+    ]);
     expect(result.results).toMatchObject([
       { surface: 'more', terminal: 'UP', movement: -81 },
       { surface: 'more', terminal: 'CANCEL', movement: -81 },

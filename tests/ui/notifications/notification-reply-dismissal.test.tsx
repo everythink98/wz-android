@@ -8,14 +8,14 @@ import {
   routeRuntime
 } from './notificationRouteFixture';
 import { describe, expect, it, jest } from '@jest/globals';
-import { createNavigationContainerRef } from '@react-navigation/native';
+import { createNavigationContainerRef, StackActions } from '@react-navigation/native';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import type { ForumNotification } from '@/domain/notifications/models';
 import { type NotificationRouteRuntimeValue } from '@/features/notifications/NotificationRouteRuntime';
 import { appQueryClient } from '@/platform/query/serverState';
 import { act, fireEvent, render, waitFor } from '../render';
-import { actAndWait } from '../../helpers/actAndWait';
+import { actAndWait, actStart } from '../../helpers/actAndWait';
 import { composerHostMessages } from '../composerHostMessages';
 import { webViewMessage } from '../../helpers/nativeEvents';
 
@@ -50,7 +50,34 @@ async function openConversationEditor() {
   await fireEvent(webView, 'loadEnd');
   await fireEvent(webView, 'message', webViewMessage({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }));
 
-  return { view, webView, navigation, loadDetail, reply, runtime, item };
+  const onMessage = webView.props.onMessage;
+  async function snapshot(requestId?: string) {
+    await act(() =>
+      onMessage(
+        webViewMessage({
+          type: 'SNAPSHOT',
+          payload: {
+            documentEpoch: 0,
+            requestId,
+            snapshot: {
+              markdown: '离开前的输入',
+              revision: 1,
+              mode: 'rich',
+              isEmpty: false,
+              validationIssues: [],
+              pendingNodeSeekPolls: []
+            }
+          }
+        })
+      )
+    );
+  }
+  async function finishClose() {
+    const request = composerHostMessages(view).findLast((event) => event.type === 'REQUEST_SNAPSHOT');
+    expect(request).toBeDefined();
+    await snapshot(request?.payload.requestId);
+  }
+  return { view, webView, navigation, loadDetail, reply, runtime, item, finishClose, snapshot };
 }
 
 describe('confirmed conversation draft dismissal', () => {
@@ -72,34 +99,57 @@ describe('confirmed conversation draft dismissal', () => {
   });
 
   it('saves the closing snapshot while the conversation is covered and keeps the sheet closed on return', async () => {
-    const { view, webView, navigation, reply } = await openConversationEditor();
-    const onMessage = webView.props.onMessage;
+    const { navigation, reply, finishClose } = await openConversationEditor();
     await act(() => navigation.navigate('Other'));
-    const request = composerHostMessages(view).findLast((event) => event.type === 'REQUEST_SNAPSHOT');
-    expect(request).toBeDefined();
-    await act(() =>
-      onMessage(
-        webViewMessage({
-          type: 'SNAPSHOT',
-          payload: {
-            documentEpoch: 0,
-            requestId: request?.payload.requestId,
-            snapshot: {
-              markdown: '离开前的输入',
-              revision: 1,
-              mode: 'rich',
-              isEmpty: false,
-              validationIssues: [],
-              pendingNodeSeekPolls: []
-            }
-          }
-        })
-      )
-    );
+    await finishClose();
     await act(() => navigation.goBack());
     expect(mockDetailNavigationProps.replyVisible).toBe(false);
     expect(mockDetailNavigationProps.replyContent).toBe('离开前的输入');
     expect(reply).not.toHaveBeenCalled();
+  });
+
+  it.each(['synced', 'pending'] as const)(
+    'blocks a notification without closing the private editor when the draft snapshot is %s',
+    async (state) => {
+      const { view, webView, navigation, runtime, snapshot, finishClose, reply } = await openConversationEditor();
+      await fireEvent(
+        webView,
+        'message',
+        webViewMessage({
+          type: 'STATE_CHANGED',
+          payload: { documentEpoch: 0, revision: 1, mode: 'rich', isEmpty: false, canUndo: true, canRedo: false }
+        })
+      );
+      if (state === 'synced') await snapshot();
+      expect(mockDetailNavigationProps.replyContent).toBe(state === 'synced' ? '离开前的输入' : '');
+      runtime.notificationOpen.isCurrent = (receipt) => receipt === 'first';
+      await act(() =>
+        navigation.dispatch(
+          StackActions.popTo('MainTabs', {
+            screen: 'notifications',
+            params: { source: 'linuxdo', openReceiptId: 'first' }
+          })
+        )
+      );
+      expect(navigation.getCurrentRoute()?.name).toBe('NotificationDetail');
+      expect(runtime.notificationOpen.blocked).toHaveBeenCalledWith('first');
+      expect(composerHostMessages(view).some((event) => event.type === 'REQUEST_SNAPSHOT')).toBe(false);
+      await fireEvent.press(view.getByLabelText('取消'));
+      await finishClose();
+      expect(navigation.getCurrentRoute()?.name).toBe('NotificationDetail');
+      expect(view.getByLabelText('继续编辑私信草稿')).toBeTruthy();
+      expect(mockDetailNavigationProps.replyContent).toBe('离开前的输入');
+      expect(reply).not.toHaveBeenCalled();
+    }
+  );
+
+  it('resumes an ordinary removal only after the private editor closes', async () => {
+    const { navigation, runtime, finishClose } = await openConversationEditor();
+    await act(() => navigation.dispatch(StackActions.popTo('MainTabs', { screen: 'notifications' })));
+    expect(navigation.getCurrentRoute()?.name).toBe('NotificationDetail');
+    await finishClose();
+    expect(navigation.getCurrentRoute()?.name).toBe('MainTabs');
+    expect(runtime.notificationOpen.blocked).not.toHaveBeenCalled();
   });
 
   it.each(['keep', 'cancel', 'epoch', 'new-owner'] as const)(
@@ -110,14 +160,20 @@ describe('confirmed conversation draft dismissal', () => {
       try {
         await act(async () => mockDetailNavigationProps.onReplyContentChange?.('已确认草稿'));
         await actAndWait(() => mockDetailNavigationProps.onSubmitReply?.());
-        await act(async () => void mockDetailNavigationProps.onSubmitReply?.());
-        const buttons = alert.mock.calls.at(-1)?.[2];
+        const { pending } = await actStart(() => mockDetailNavigationProps.onSubmitReply!());
+        expect(alert).toHaveBeenCalledTimes(1);
+        const buttons = alert.mock.calls[0][2];
         expect(buttons?.map((button) => button.text)).toContain('核对会话');
         const reads = loadDetail.mock.calls.length;
-        await act(async () =>
-          buttons?.find((button) => button.text === (outcome === 'cancel' ? '取消' : '核对会话'))?.onPress?.()
-        );
+        const decision = outcome === 'cancel' ? '取消' : '核对会话';
+        const onPress = buttons?.find((button) => button.text === decision)?.onPress;
+        if (!onPress) throw new Error(`Missing reply decision: ${decision}`);
+        await actAndWait(() => {
+          onPress();
+          return pending;
+        });
         if (outcome === 'cancel') {
+          expect(reply).toHaveBeenCalledTimes(1);
           expect(loadDetail).toHaveBeenCalledTimes(reads);
           expect(composerHostMessages(view).filter((event) => event.type === 'REQUEST_SNAPSHOT')).toHaveLength(0);
           return;

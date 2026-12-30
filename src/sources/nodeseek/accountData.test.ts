@@ -38,6 +38,13 @@ function readStardustRecords(records: readonly object[], cursor: number) {
   });
 }
 
+function overflowingNumberResponse(data: unknown) {
+  // Response.json serializes Infinity as null. Let the JSON parser overflow a valid number instead.
+  return new Response(JSON.stringify(data).replace('"1e400"', '1e400'), {
+    headers: { 'content-type': 'application/json' }
+  });
+}
+
 describe('NodeSeek private account data', () => {
   it('uses same-user homepage balances from the identity check after an incomplete profile', async () => {
     const incompleteProfile = () => Response.json({ success: true, detail: { member_id: 7, member_name: 'alice' } });
@@ -192,11 +199,6 @@ describe('NodeSeek private account data', () => {
   it('distinguishes an explicit unsigned board from a missing or mismatched record', async () => {
     const read = (data: unknown) =>
       getNodeSeekAttendanceBoard({ userId: '7', fetcher: async () => Response.json(data) });
-    expect(await read({ list: [leaderboardEntry], record, order: 9, total: 30 })).toMatchObject({
-      record: { id: '91', memberId: '7', dayId: 120, gain: 3 },
-      order: 9,
-      total: 30
-    });
     expect(await read({ list: [], record: null, order: null, total: 0 })).toMatchObject({
       record: null,
       order: null,
@@ -222,6 +224,7 @@ describe('NodeSeek private account data', () => {
       userId: '7',
       fetcher: async () => Response.json({ list: [leaderboardEntry], record, order: 9, total: 30 })
     });
+    expect(board).toMatchObject({ order: 9, total: 30 });
     expect(board.record).toEqual({
       id: '91',
       memberId: '7',
@@ -293,10 +296,19 @@ describe('NodeSeek private account data', () => {
     await expect(
       getNodeSeekCredits({
         userId: '7',
-        fetcher: async () =>
-          Response.json({ success: true, data: [[8, Infinity, '签到', record.created_at]], total: 1 })
+        fetcher: async () => Response.json({ success: true, data: [[8, null, '签到', record.created_at]], total: 1 })
       })
     ).rejects.toThrow('格式不正确');
+  });
+
+  it('rejects a credit balance outside the finite range', async () => {
+    await expect(
+      getNodeSeekCredits({
+        userId: '7',
+        fetcher: async () =>
+          overflowingNumberResponse({ success: true, data: [[8, '1e400', '签到', record.created_at]], total: 1 })
+      })
+    ).rejects.toThrow('账号数据格式不正确');
   });
 
   it.each([1, 2])('rejects an empty credit page %s when the server declares records', async (page) => {
@@ -444,8 +456,18 @@ describe('NodeSeek private account data', () => {
     }
   });
 
+  it.each(['diff', 'result'])('rejects a Stardust %s outside the finite range', async (field) => {
+    const records = [{ ...stardustRecord, [field]: '1e400' }];
+    await expect(
+      getNodeSeekStardustCredits({
+        userId: '7',
+        fetcher: async () => overflowingNumberResponse({ success: true, records, exist_more: false, cursor: 91 })
+      })
+    ).rejects.toThrow('账号数据格式不正确');
+  });
+
   it('rejects mismatched Stardust owners, malformed money and non-ISO dates without inventing values', async () => {
-    for (const fields of [{ member_id: 8 }, { diff: Infinity }, { result: Infinity }, { created_at: '3' }]) {
+    for (const fields of [{ member_id: 8 }, { diff: null }, { result: null }, { created_at: '3' }]) {
       await expect(readStardustRecords([{ ...stardustRecord, ...fields }], 91)).rejects.toThrow();
     }
     await expect(

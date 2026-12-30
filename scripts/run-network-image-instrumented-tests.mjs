@@ -13,40 +13,33 @@ import {
   verifyAndroidInstrumentation
 } from './native-test-plan.mjs';
 
-const usage =
-  'Usage: node scripts/run-network-image-instrumented-tests.mjs [--platform-exports | --platform-export-ui | --platform-file-faults | --topic-share | --svg-only | --hardware-pressure | --registry-settlement]';
-if (process.argv.length === 3 && process.argv[2] === '--help') {
+const modes = {
+  platformExports: '--platform-exports',
+  platformExportUi: '--platform-export-ui',
+  platformFileFaults: '--platform-file-faults',
+  topicShare: '--topic-share',
+  svgOnly: '--svg-only',
+  hardwarePressure: '--hardware-pressure',
+  registrySettlement: '--registry-settlement'
+};
+const flags = Object.values(modes);
+const usage = `Usage: node scripts/run-network-image-instrumented-tests.mjs [${flags.join(' | ')}]`;
+const mode = process.argv[2];
+if (process.argv.length === 3 && mode === '--help') {
   console.log(usage);
   process.exit(0);
 }
+if (process.argv.length > 3 || (mode !== undefined && !flags.includes(mode))) throw new Error(usage);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const android = path.join(root, 'android');
-const svgOnly = process.argv.includes('--svg-only');
-const hardwarePressure = process.argv.includes('--hardware-pressure');
-const platformExportUi = process.argv.includes('--platform-export-ui');
-const platformExports = platformExportUi || process.argv.includes('--platform-exports');
-const platformFileFaults = process.argv.includes('--platform-file-faults');
-const topicShare = process.argv.includes('--topic-share');
-const registrySettlement = process.argv.includes('--registry-settlement');
+const svgOnly = mode === modes.svgOnly;
+const hardwarePressure = mode === modes.hardwarePressure;
+const platformExportUi = mode === modes.platformExportUi;
+const platformExports = platformExportUi || mode === modes.platformExports;
+const platformFileFaults = mode === modes.platformFileFaults;
+const topicShare = mode === modes.topicShare;
+const registrySettlement = mode === modes.registrySettlement;
 const platformProof = platformExports || platformFileFaults;
-if (
-  process.argv.length > 3 ||
-  process.argv
-    .slice(2)
-    .some(
-      (arg) =>
-        ![
-          '--platform-exports',
-          '--platform-export-ui',
-          '--platform-file-faults',
-          '--topic-share',
-          '--svg-only',
-          '--hardware-pressure',
-          '--registry-settlement'
-        ].includes(arg)
-    )
-)
-  throw new Error(usage);
 const proofEnv = unsignedReleaseChildEnv(process.env, { NODE_ENV: 'production' });
 const runAdb = (args, timeout) => execFileSync('adb', args, { encoding: 'utf8', env: proofEnv, timeout });
 const { serial, avd } = selectConnectedProofDevice(
@@ -98,25 +91,8 @@ function runInstrumentation(classes, args, timeout) {
   process.stdout.write(output);
   verifyAndroidInstrumentation(output, expected);
 }
-const scratchRoot = path.join(root, '.codex-tmp');
-mkdirSync(scratchRoot, { recursive: true });
-const fixture = mkdtempSync(path.join(scratchRoot, 'network-image-test-'));
-const buildDir = path.join(fixture, 'build');
-const packages = [
-  { pkg: 'com.wz.reader', apk: path.join(buildDir, 'outputs/apk/release/app-release.apk') },
-  {
-    pkg: 'com.wz.reader.test',
-    apk: path.join(buildDir, 'outputs/apk/androidTest/release/app-release-androidTest.apk')
-  }
-].map((artifact) => ({ ...artifact, expected: readIsolatedDeviceApk(adb, artifact.pkg) }));
-const proofBuildId = randomUUID().replaceAll('-', '');
-const initScript = path.join(fixture, 'init.gradle');
-/** @type {'unchanged' | 'revoke-required'} */
-let imagePermissionPolicy = 'unchanged';
-/** @type {{ error: unknown } | undefined} */
-let businessFailure;
 
-function gradle(args) {
+function gradle(buildDir, args) {
   const wrapper = path.join(android, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
   const result = spawnSync(
     wrapper,
@@ -142,7 +118,24 @@ function gradle(args) {
   if (result.status !== 0) throw new Error(`Gradle failed: ${result.status}`);
 }
 
+/** @type {'unchanged' | 'revoke-required'} */
+let imagePermissionPolicy = 'unchanged';
+/** @type {{ error: unknown } | undefined} */
+let businessFailure;
+const scratchRoot = path.join(root, '.codex-tmp');
+mkdirSync(scratchRoot, { recursive: true });
+const fixture = mkdtempSync(path.join(scratchRoot, 'network-image-test-'));
 try {
+  const buildDir = path.join(fixture, 'build');
+  const packages = [
+    { pkg: 'com.wz.reader', apk: path.join(buildDir, 'outputs/apk/release/app-release.apk') },
+    {
+      pkg: 'com.wz.reader.test',
+      apk: path.join(buildDir, 'outputs/apk/androidTest/release/app-release-androidTest.apk')
+    }
+  ].map((artifact) => ({ ...artifact, expected: readIsolatedDeviceApk(adb, artifact.pkg) }));
+  const proofBuildId = randomUUID().replaceAll('-', '');
+  const initScript = path.join(fixture, 'init.gradle');
   mkdirSync(path.join(fixture, 'res', 'xml'), { recursive: true });
   writeFileSync(
     path.join(fixture, 'res', 'xml', 'image_runtime_test_network_config.xml'),
@@ -202,7 +195,7 @@ ${
 }
 `
   );
-  gradle([
+  gradle(buildDir, [
     '-I',
     process.platform === 'win32' ? `"${initScript}"` : initScript,
     ':app:assembleRelease',
@@ -233,19 +226,12 @@ ${
       adb('shell', 'pm', 'grant', 'com.wz.reader', 'android.permission.READ_MEDIA_IMAGES');
   }
   const primaryClasses = topicShare
-    ? [
-        'com.wz.reader.TopicShareCaptureInstrumentedTest#singleLongPngIncludesAllRowsAndKeepsEveryBitmapUnder256Rows',
-        'com.wz.reader.TopicShareCaptureInstrumentedTest#cancellationDiskFailureAndChangingLayoutDiscardThePartialPng',
-        'com.wz.reader.TopicShareCaptureInstrumentedTest#realFabricScrollViewAndExpoImageCaptureThroughTheJsBridge',
-        'com.wz.reader.TopicShareCaptureInstrumentedTest#realShareSheetPreservesOriginalImageDetailAndExportsOnePng'
-      ].join(',')
+    ? 'com.wz.reader.TopicShareCaptureInstrumentedTest'
     : hardwarePressure
       ? 'com.wz.reader.NetworkImageHardwarePressureInstrumentedTest'
       : platformFileFaults
         ? [
-            'com.wz.reader.PlatformFileFaultInstrumentedTest#backupWriterRejectsProviderIoAndQuotaErrorsAfterPartialWrites',
-            'com.wz.reader.PlatformFileFaultInstrumentedTest#managedImageDownloadPropagatesProviderEnospcAndRemovesItsPart',
-            'com.wz.reader.PlatformFileFaultInstrumentedTest#backupWriterRejectsAnAlreadyReportedReliableDescriptorErrorAtClose',
+            'com.wz.reader.PlatformFileFaultInstrumentedTest',
             'com.wz.reader.PlatformExportInstrumentedTest#realBackupBridgeRejectsProviderWriteFailuresAndReleasesItsPendingOperation'
           ].join(',')
         : platformExports
@@ -265,11 +251,7 @@ ${
                 ),
                 'com.wz.reader.SvgRendererInstrumentedTest'
               ].join(',');
-  const batches = [
-    registrySettlement
-      ? 'com.wz.reader.AnimatedPropsRegistryInstrumentedTest#actualRegistrySettlesEvictsAndRefreshesInvalidatedProps'
-      : primaryClasses
-  ];
+  const batches = [registrySettlement ? 'com.wz.reader.AnimatedPropsRegistryInstrumentedTest' : primaryClasses];
   // The system-export owner deliberately destroys BackupExport. Give it its own RN module registry.
   if (platformExports)
     batches.push(

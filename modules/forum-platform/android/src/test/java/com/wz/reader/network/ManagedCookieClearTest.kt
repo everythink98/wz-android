@@ -10,6 +10,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import okhttp3.Cookie
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.JavaNetCookieJar
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -58,6 +61,32 @@ class ManagedCookieClearTest {
     }
     assertEquals("theme=dark", ManagedForumCookies.readHeader(url))
     assertEquals(listOf(url), observed)
+  }
+
+  @Test
+  fun readOnlyCookieJarLoadsTheExactManagedUrlWithoutPersistingResponses() {
+    val reads = mutableListOf<String>()
+    var writes = 0
+    CookieProvider.cookies = object : RoboCookieManager() {
+      override fun getCookie(url: String): String {
+        reads.add(url)
+        return "cf_clearance=clearance; _cfuvid=visitor; future_cookie=future"
+      }
+      override fun setCookie(url: String, value: String) { writes++ }
+      override fun setCookie(url: String, value: String, callback: ValueCallback<Boolean>?) {
+        writes++
+        callback?.onReceiveValue(true)
+      }
+    }
+    val jar = JavaNetCookieJar(ReadOnlyWebViewCookieHandler())
+    val url = "https://www.nodeseek.com/post-1-1?mode=latest".toHttpUrl()
+    val names = listOf("cf_clearance", "_cfuvid", "future_cookie")
+    assertEquals(names, jar.loadForRequest(url).map { it.name })
+    jar.saveFromResponse(url, listOf(Cookie.Builder()
+      .name("response_cookie").value("must-not-persist").hostOnlyDomain(url.host).build()))
+    assertEquals(names, jar.loadForRequest(url).map { it.name })
+    assertEquals(listOf(url.toString(), url.toString()), reads)
+    assertEquals(0, writes)
   }
 
   @Test

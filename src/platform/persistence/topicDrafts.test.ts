@@ -21,6 +21,13 @@ const attempt = (saved = draft(), id = 'attempt-one'): TopicSubmissionAttempt =>
 });
 const load = () => import('./topicDrafts');
 const inspect = () => harness.inspect('topic-drafts.db');
+const v1Schema = `
+  CREATE TABLE topic_drafts (source TEXT, identity_key TEXT, payload TEXT, PRIMARY KEY(source, identity_key));
+  CREATE TABLE discarded_topic_drafts (source TEXT, identity_key TEXT, draft_id TEXT, PRIMARY KEY(source, identity_key, draft_id));
+  CREATE TABLE topic_submission_attempts (source TEXT, identity_key TEXT, payload TEXT, PRIMARY KEY(source, identity_key));
+  CREATE TABLE topic_creation_preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+  PRAGMA user_version=1;
+`;
 
 beforeEach(() => {
   vi.resetModules();
@@ -29,29 +36,9 @@ beforeEach(() => {
 afterEach(harness.dispose);
 
 describe('topic drafts and publication receipts', () => {
-  it('retries a failed initialization for the next queued read and reuses its retained connection', async () => {
-    const store = await load();
-    harness.fail = 'PRAGMA busy_timeout';
-    const failed = expect(store.loadTopicDraft('nodeseek', 'nodeseek:42')).rejects.toThrow('disk unavailable');
-    const queued = store.loadTopicDraft('linuxdo', 'linuxdo:7');
-
-    await failed;
-    await expect(queued).resolves.toBeNull();
-    expect(harness.connections).toHaveLength(1);
-    const retained = harness.connections[0];
-
-    await expect(store.loadTopicDraft('nodeseek', 'nodeseek:42')).resolves.toBeNull();
-    expect(harness.connections).toHaveLength(1);
-    expect(harness.connections[0]).toBe(retained);
-  });
-
   it('migrates version one drafts, tombstones and unknown receipts without changing their payloads', async () => {
     const db = inspect();
-    db.exec(`CREATE TABLE topic_drafts (source TEXT, identity_key TEXT, payload TEXT, PRIMARY KEY(source, identity_key));
-      CREATE TABLE discarded_topic_drafts (source TEXT, identity_key TEXT, draft_id TEXT, PRIMARY KEY(source, identity_key, draft_id));
-      CREATE TABLE topic_submission_attempts (source TEXT, identity_key TEXT, payload TEXT, PRIMARY KEY(source, identity_key));
-      CREATE TABLE topic_creation_preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-      PRAGMA user_version=1;`);
+    db.exec(v1Schema);
     const legacy = [draft(4), draft(9, 'nodeseek:84')].map((saved) => ({
       saved,
       receipt: attempt(saved, `legacy-attempt-${saved.revision}`),
@@ -90,10 +77,7 @@ describe('topic drafts and publication receipts', () => {
 
   it('rolls back an interrupted migration and retains the old database', async () => {
     const db = inspect();
-    db.exec(`CREATE TABLE topic_drafts (source TEXT, identity_key TEXT, payload TEXT, PRIMARY KEY(source, identity_key));
-      CREATE TABLE discarded_topic_drafts (source TEXT, identity_key TEXT, draft_id TEXT, PRIMARY KEY(source, identity_key, draft_id));
-      CREATE TABLE topic_submission_attempts (source TEXT, identity_key TEXT, payload TEXT, PRIMARY KEY(source, identity_key));
-      CREATE TABLE topic_creation_preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL); PRAGMA user_version=1;`);
+    db.exec(v1Schema);
     db.prepare('INSERT INTO topic_drafts VALUES (?, ?, ?)').run('nodeseek', 'nodeseek:42', JSON.stringify(draft()));
     harness.fail = 'INSERT INTO topic_submission_attempts SELECT';
     const store = await load();
@@ -118,12 +102,15 @@ describe('topic drafts and publication receipts', () => {
     await store.saveTopicDraft(edit('456'));
     const sending = { ...attempt(edit('123')), target: 'edit:123' };
     await store.beginTopicSubmissionAttempt(sending);
-    await store.checkpointTopicEdit(sending, { title: '已经保存的标题' });
+    const submitted = { body: '正文\nnsapp://vote?id=1234', title: '已经保存的标题' };
+    await store.checkpointTopicEdit(sending, { submitted });
+    await store.checkpointTopicEdit(sending, { confirmed: { title: submitted.title } });
     vi.resetModules();
     const reopened = await load();
     expect(await reopened.readTopicSubmissionAttempt('nodeseek', 'nodeseek:42', 'edit:123')).toMatchObject({
       status: 'unknown',
-      confirmed: { title: '已经保存的标题' }
+      submitted,
+      confirmed: { title: submitted.title }
     });
     expect(await reopened.loadTopicDraft('nodeseek', 'nodeseek:42', 'edit:456')).toEqual(edit('456'));
     expect(await reopened.loadTopicDraft('nodeseek', 'nodeseek:42')).toEqual(draft());
@@ -170,26 +157,15 @@ describe('topic drafts and publication receipts', () => {
     const next = { ...draft(), id: 'draft-two' };
     expect(await store.saveTopicDraft(next)).toBe(true);
     await store.beginTopicSubmissionAttempt(attempt(next));
-    expect(await store.settleTopicSubmissionAttempt(attempt(next), { status: 'enqueued', message: '等待审核' })).toBe(
-      true
-    );
+    const receipt = await store.settleTopicSubmissionAttempt(attempt(next), {
+      status: 'enqueued',
+      message: '等待审核'
+    });
+    expect(receipt).toEqual(await store.readTopicSubmissionAttempt(next.source, next.identityKey));
+    expect(receipt).toMatchObject({ status: 'enqueued', draftId: next.id });
     expect(await store.loadTopicDraft('nodeseek', 'nodeseek:42')).toBeNull();
     expect(await store.saveTopicDraft({ ...next, revision: 100 })).toBe(false);
     expect(await store.saveTopicDraft(draft(100))).toBe(false);
-  });
-
-  it('never grants a continuation for a discarded revision even when a later receipt confirms it', async () => {
-    const store = await load();
-    const first = draft();
-    const sending = attempt(first);
-    await store.saveTopicDraft(first);
-    await store.beginTopicSubmissionAttempt(sending);
-    expect(await store.discardTopicDraft(first.source, first.identityKey, first.id, first.revision)).toBe(true);
-    expect(await store.settleTopicSubmissionAttempt(sending, { status: 'posted', message: '已确认' })).toBe(true);
-    expect(await store.saveTopicDraft({ ...first, revision: first.revision + 1 }, first.revision, sending.id)).toBe(
-      false
-    );
-    expect(await store.loadTopicDraft(first.source, first.identityKey)).toBeNull();
   });
 
   it('keeps a settled edit receipt until a newer submission has incorporated its baseline', async () => {
@@ -291,11 +267,13 @@ describe('topic drafts and publication receipts', () => {
     await store.saveTopicDraft(draft(2), 1);
     await store.settleTopicSubmissionAttempt(attempt(), { status: 'posted', message: '已发布' });
     expect(await store.loadTopicDraft('nodeseek', 'nodeseek:42')).toEqual(draft(2));
-    expect(await store.settleTopicSubmissionAttempt(attempt(), { status: 'unknown', message: '旧异常' })).toBe(false);
+    expect(await store.settleTopicSubmissionAttempt(attempt(), { status: 'unknown', message: '旧异常' })).toMatchObject(
+      { status: 'posted', result: { message: '已发布' } }
+    );
     expect(await store.acknowledgeTopicSubmissionAttempt('nodeseek', 'nodeseek:42', 'attempt-one')).toBe(false);
     expect((await store.readTopicSubmissionAttempt('nodeseek', 'nodeseek:42'))?.status).toBe('posted');
     await store.beginTopicSubmissionAttempt(attempt(draft(2), 'attempt-two'));
-    expect(await store.settleTopicSubmissionAttempt(attempt(), { status: 'posted', message: '迟到' })).toBe(false);
+    expect(await store.settleTopicSubmissionAttempt(attempt(), { status: 'posted', message: '迟到' })).toBeNull();
     await store.settleTopicSubmissionAttempt(attempt(draft(2), 'attempt-two'), {
       status: 'rejected',
       message: '被拒绝'

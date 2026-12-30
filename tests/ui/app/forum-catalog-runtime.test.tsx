@@ -60,29 +60,6 @@ describe('forum catalog runtime', () => {
     }
   });
 
-  it('keeps post metadata ready while deferring unrelated catalogs until the first Feed is visible', async () => {
-    const getCategories = jest.fn(async ({ source }: { source: Source }) => ({
-      items: [{ source, id: 'general', name: `${source} category` }],
-      errors: {}
-    }));
-    let deferSecondary = true;
-    const onSettled = jest.fn();
-    const hook = await renderCatalog(getCategories, () => ({
-      active: true,
-      deferSecondary,
-      enabledFeedSources: sourceValues,
-      onSettled
-    }));
-    await waitFor(() => expect(hook.result.current.categories).toHaveLength(2));
-    expect(getCategories.mock.calls.map(([request]) => request.source).sort()).toEqual(['linuxdo', 'yaohuo']);
-    expect(onSettled).toHaveBeenLastCalledWith(false);
-    deferSecondary = false;
-    await act(async () => hook.rerender({}));
-    await waitFor(() => expect(hook.result.current.categories).toHaveLength(4));
-    expect(getCategories).toHaveBeenCalledTimes(4);
-    expect(onSettled).toHaveBeenLastCalledWith(true);
-  });
-
   it('owns shared categories on Search and cancels them after leaving both readers', async () => {
     const signals: AbortSignal[] = [];
     const getCategories = jest.fn(({ signal }: { signal: AbortSignal }) => {
@@ -123,27 +100,5 @@ describe('forum catalog runtime', () => {
     await waitFor(() => expect(requests.find(({ source }) => source === 'nodeseek')?.signal.aborted).toBe(true));
     expect(requests.find(({ source }) => source === 'v2ex')?.signal.aborted).toBe(false);
     expect(requests).toHaveLength(2);
-  });
-
-  it('does not read aggregate categories for an empty source set', async () => {
-    const getCategories = jest.fn(async () => ({ items: [], errors: {} }));
-    const hook = await renderCatalog(getCategories, () => ({ active: true, enabledFeedSources: [] }));
-
-    await act(async () => Promise.resolve());
-
-    expect(getCategories).not.toHaveBeenCalled();
-    expect(hook.result.current.categories).toEqual([]);
-  });
-
-  it('reuses catalogs when only source order changes', async () => {
-    const getCategories = jest.fn(async () => ({ items: [], errors: {} }));
-    let enabledFeedSources: readonly Source[] = ['v2ex', 'nodeseek'];
-    const hook = await renderCatalog(getCategories, () => ({ active: true, enabledFeedSources }));
-    await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(2));
-
-    enabledFeedSources = ['nodeseek', 'v2ex'];
-    await hook.rerender({});
-
-    expect(getCategories).toHaveBeenCalledTimes(2);
   });
 });

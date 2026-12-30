@@ -3,12 +3,10 @@ package expo.modules.forumcontentselection
 import android.content.Context
 import android.graphics.Path
 import android.graphics.drawable.Drawable
-import android.view.View
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import kotlin.math.roundToInt
@@ -16,39 +14,14 @@ import kotlin.math.roundToInt
 @RunWith(AndroidJUnit4::class)
 class ForumSelectionIsolationProofTest {
   @Test
-  fun edgeAutoScrollReportsFlashListCompatibleDpDeltaForThreeScreenViewport() = onMainThread {
+  fun edgeScrollDeltaScalesWithDensity() = onMainThread {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val density = context.resources.displayMetrics.density
     val viewportHeightPx = (200f * density).roundToInt().coerceAtLeast(1)
-    val threeScreenContent = View(context).apply { minimumHeight = viewportHeightPx * 3 }
-    assertEquals(viewportHeightPx * 3, threeScreenContent.minimumHeight)
 
-    val event = requireNotNull(
-      forumAutoScrollPayload(
-        pointerYpx = viewportHeightPx.toFloat(),
-        viewportHeightPx = viewportHeightPx,
-        density = density
-      )
-    )
-    val eventMap = event.asEventMap()
-    assertEquals(28f, eventMap.getValue("delta") as Float, 0.01f)
-    assertEquals(setOf("delta"), eventMap.keys)
-
-    val topEvent = requireNotNull(
-      forumAutoScrollPayload(
-        pointerYpx = 0f,
-        viewportHeightPx = viewportHeightPx,
-        density = density
-      )
-    )
-    assertEquals(-28f, topEvent.deltaDp, 0.01f)
-    assertNull(
-      forumAutoScrollPayload(
-        pointerYpx = viewportHeightPx / 2f,
-        viewportHeightPx = viewportHeightPx,
-        density = density
-      )
-    )
+    assertEquals(28f * density, forumEdgeScrollDeltaPx(viewportHeightPx.toFloat(), viewportHeightPx, density), 0.01f)
+    assertEquals(-28f * density, forumEdgeScrollDeltaPx(0f, viewportHeightPx, density), 0.01f)
+    assertEquals(0f, forumEdgeScrollDeltaPx(viewportHeightPx / 2f, viewportHeightPx, density), 0.01f)
   }
 
   @Test

@@ -6,11 +6,11 @@ import { createReaderCommandQueue } from '@/app/readerCommandQueue';
 import type { Topic } from '@/domain/forum/models';
 import type { ForumNotification } from '@/domain/notifications/models';
 import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
+import { topicKey } from '@/domain/forum/entityKeys';
 import {
   createEmptyReaderData,
   MAX_HISTORY_RECORDS,
   sanitizeReaderData,
-  topicKey,
   type ReaderData
 } from '@/domain/reader/readerData';
 import { MAX_BACKUP_JSON_BYTES } from '@/domain/reader/readerBackup';
@@ -37,7 +37,8 @@ vi.mock('@react-native-async-storage/async-storage', () => ({
 const epoch = Date.UTC(2026, 0, 1);
 const date = (index: number) => new Date(epoch + index * 1000).toISOString();
 const topic = (index: number, title = `压力样本 ${index} 😀`): Topic => {
-  const source = sourceValues[index % sourceValues.length]!;
+  // Rotate by pairs so sampling every second and every tenth record both reach all four sources.
+  const source = sourceValues[Math.floor(index / 2) % sourceValues.length]!;
   return {
     source,
     id: String(index + 1),
@@ -131,8 +132,17 @@ describe('production data stress (host SQLite timings, not Android frame or brid
       await store.importReaderDataBackup(JSON.stringify(data));
       const before = await store.exportReaderDataBackup();
       for (const collection of ['history', 'favorites', 'followedUsers'] as const) {
+        const records = Object.entries(data[collection]).map(([key, record]) => {
+          if ('topic' in record) return record;
+          const storageKey = record.user.source === 'linuxdo' ? 'linuxdo:' + record.user.username : key;
+          return { ...record, storageKey };
+        });
+        if (count >= 100) {
+          const sites = records.map((record) => ('topic' in record ? record.topic.source : record.user.source));
+          expect(new Set(sites)).toEqual(new Set(sourceValues));
+        }
         for (const sources of [sourceValues, ['linuxdo', 'nodeseek'] as const, []]) {
-          const all = Object.values(data[collection]).filter((record) =>
+          const all = records.filter((record) =>
             sources.some((source) => source === ('topic' in record ? record.topic.source : record.user.source))
           );
           for (const filter of [
@@ -152,6 +162,7 @@ describe('production data stress (host SQLite timings, not Android frame or brid
                     filter.category === record.topic.category))
               );
             });
+            if (count >= 100 && sources.length) expect(expected.length).toBeGreaterThan(0);
             const request: ReaderPageRequest = { collection, sources: [...sources], ...filter };
             const actual: typeof expected = [];
             let pages = 0;
@@ -210,7 +221,6 @@ describe('production data stress (host SQLite timings, not Android frame or brid
           request.after = page.next;
         } while (request.after);
         expect(collected).toEqual(expected.map((record) => ('topic' in record ? record.topic.id : record.user.id)));
-        expect(new Set(collected).size).toBe(records.length);
         await measure(`reader.first-page.${collection}.${count}`, () =>
           store.queryReaderPage({ ...request, after: undefined })
         );
@@ -236,15 +246,13 @@ describe('production data stress (host SQLite timings, not Android frame or brid
         const filtered = await measure(`reader.filter.${source}.${count}`, () =>
           store.queryReaderPage({ collection: 'history', sources: sourceValues, source, category: '分区 1' })
         );
-        const expected = Object.values(data.history).filter(
-          (record) => record.topic.source === source && record.topic.category === '分区 1'
+        const expected = Object.values(data.history)
+          .filter((record) => record.topic.source === source && record.topic.category === '分区 1')
+          .toSorted((left, right) => Date.parse(right.savedAt) - Date.parse(left.savedAt))
+          .slice(0, 50);
+        expect(filtered.records).toMatchObject(
+          expected.map(({ topic: { source, id, category } }) => ({ topic: { source, id, category } }))
         );
-        expect(filtered.records).toHaveLength(Math.min(expected.length, 50));
-        expect(
-          filtered.records.every(
-            (record) => 'topic' in record && record.topic.source === source && record.topic.category === '分区 1'
-          )
-        ).toBe(true);
       }
       const exported = await measure(`reader.export.${count}`, () => store.exportReaderDataBackup(), 5);
       const restored: ReaderData = JSON.parse(exported);
@@ -392,13 +400,17 @@ describe('production data stress (host SQLite timings, not Android frame or brid
           unread: true
         });
       });
+      const originalIds = items.map((item) => item.id);
+      const positions = new Map(originalIds.map((id, index) => [id, index]));
+      const unknownIds = items.filter((item) => item.createdAt === null).map((item) => item.id);
       const sorted = await measure(`notifications.sort.${count}`, () =>
         createNotificationPageProjection()([{ items, errors: {}, hasMore: false, nextPage: {} }])
       );
+      expect(items.map((item) => item.id)).toEqual(originalIds);
+      expect(sorted).toHaveLength(count);
       expect(new Set(sorted.map((item) => item.id)).size).toBe(count);
       const known = sorted.filter((item) => item.createdAt !== null);
-      expect(sorted.slice(known.length)).toEqual(items.filter((item) => item.createdAt === null));
-      const positions = new Map(items.map((item, index) => [item.id, index]));
+      expect(sorted.slice(known.length).map((item) => item.id)).toEqual(unknownIds);
       for (let index = 1; index < known.length; index++) {
         const previous = known[index - 1]!;
         const current = known[index]!;

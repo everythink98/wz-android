@@ -66,6 +66,7 @@ export function parseYaohuoUserProfileDocument(
     '.uinfo-topics a[href], .uinfo-posts a[href], [data-activity="topics"] a[href], .user-topic-list a[href]'
   );
   const topics: Topic[] = [];
+  const now = currentYaohuoClock();
   const topicRow = closestInPage(root, '.listdata, .line1, .line2, li, .post-item');
   let previousRow: typeof root | undefined;
   let rowText = '';
@@ -82,7 +83,7 @@ export function parseYaohuoUserProfileDocument(
     }
     const text = rowText.replace(title, ' ');
     const timeText = yaohuoDisplayTimeText(text);
-    const createdAt = parseYaohuoDate(timeText || text);
+    const createdAt = parseYaohuoDate(timeText || text, now);
     topics.push({
       source: 'yaohuo',
       id: topicId,
@@ -92,7 +93,7 @@ export function parseYaohuoUserProfileDocument(
       authorUrl,
       categoryId: classId,
       category: classId ? categoryNames.get(classId) : undefined,
-      url: topicUrl || `${BASE_URL}/bbs-${topicId}.html`,
+      url: topicUrl,
       createdAt,
       ...(timeText ? { displayTimeText: timeText } : {}),
       ...(levelLabel ? { authorLevelLabel: levelLabel } : {})
@@ -109,10 +110,7 @@ export function parseYaohuoUserProfileDocument(
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'html-user',
     candidateCount: 1 + topics.length,
-    validCount: (hasProfileSurface ? 1 : 0) + result.topics.length,
-    droppedCount: Math.max(0, topics.length - result.topics.length) + (hasProfileSurface ? 0 : 1),
-    partialErrorCount: 0,
-    isParseEmpty: !hasProfileSurface && result.topics.length === 0
+    validCount: (hasProfileSurface ? 1 : 0) + result.topics.length
   });
 }
 
@@ -161,7 +159,7 @@ export function parseYaohuoUserRepliesDocument(
   }
   let candidateCount = 0;
   const replies: UserReplyActivity[] = [];
-  const namedAuthor = `(?:${escapedAuthor}|${escapedId})(?=\\s|\\(|#|$)\\s*(?:\\(${escapedId}\\)\\s*)?`;
+  const namedAuthor = `(?:${escapedAuthor}|${escapedId})(?=\\s|\\(|#|$)\\s*(?:\\((${escapedId})\\)\\s*)?`;
   const authorPrefix = new RegExp(
     modern ? `^(?:${namedAuthor}|(?:[^#]+?\\s+)?\\(${escapedId}\\)\\s*)` : `^${namedAuthor}`,
     'i'
@@ -174,7 +172,7 @@ export function parseYaohuoUserRepliesDocument(
     const viewLink = viewLinks.get(meta ?? row);
     if (!viewLink) continue;
     candidateCount++;
-    const { id: topicId, classId, url } = extractTopicParts(viewLink.getAttribute('href'));
+    const { id: topicId, classId, url: topicUrl } = extractTopicParts(viewLink.getAttribute('href'));
     if (!topicId) continue;
 
     const textWithoutLink = () =>
@@ -204,6 +202,8 @@ export function parseYaohuoUserRepliesDocument(
       const authorMatch = bodyWithPrefix.match(authorPrefix);
       if (!authorMatch) continue;
       const body = bodyWithPrefix.slice(authorMatch[0].length);
+      // A parenthesized number alone can be text. Before a floor marker it identifies the author.
+      if (!authorMatch[1] && /^\(\d+\)\s*#\s*\d+\b/.test(body)) continue;
       const floorMatch = body.match(/^#\s*(\d+)\s*/);
       floorNumber = Number(floorMatch?.[1]);
       contentText = body.slice(floorMatch?.[0].length ?? 0).trim();
@@ -215,7 +215,6 @@ export function parseYaohuoUserRepliesDocument(
     if (seen.has(replyIdentity)) continue;
     seen.add(replyIdentity);
     const linkText = elementText(viewLink);
-    const topicUrl = url || `${BASE_URL}/bbs-${topicId}.html`;
     const excerpt = textExcerptFromPlainText(contentText);
     if (createdAt && (floor || excerpt)) populatedTopicDates.add(`${topicId}:${createdAt}`);
     authorUrl ??= userUrl(id);
@@ -254,7 +253,6 @@ export function parseYaohuoUserRepliesDocument(
     parserVariant: 'html-user-replies',
     candidateCount,
     validCount: items.length,
-    droppedCount: Math.max(0, candidateCount - items.length),
     missingFloorCount,
     isExpectedEmpty: candidateCount === 0
   });

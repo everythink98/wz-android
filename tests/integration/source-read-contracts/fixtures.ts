@@ -1,4 +1,7 @@
 import { sourceValues } from '@/domain/forum/sourceCatalog';
+import { confirmedSessionSnapshot, createSessionRuntimeSnapshot } from '../../helpers/accountSessions';
+import { unexpectedFetch } from '../../helpers/unexpectedFetch';
+import { inactiveReadingDependencies } from '../../helpers/reading';
 import { encodeNodeSeekPayload } from '../../helpers/nodeSeekPayload';
 import { withResponseUrl } from '../../helpers/jsonResponse';
 import { vi } from 'vitest';
@@ -8,32 +11,45 @@ import { createReadGateway as createProductionReadGateway } from '@/sources/read
 import type { Fetcher } from '@/platform/network/request';
 
 function publicSessionSnapshot(source: SessionSource): SessionRuntimeSnapshot {
-  return {
-    source,
-    authenticated: false,
-    sessionTransitionPending: false,
-    identityKey: `${source}:anonymous`,
-    identityTrust: 'none',
-    sessionEpoch: 0,
-    sourceEnabled: true
-  };
+  return createSessionRuntimeSnapshot(source, { identityTrust: 'none', sessionEpoch: 0 });
 }
 
-export function createReadGateway(
-  dependencies: Omit<
-    Parameters<typeof createProductionReadGateway>[0],
-    'beforeRequest' | 'readSessionRuntimeSnapshot' | 'getVisibleContentSources'
-  > & {
-    getVisibleContentSources?: () => readonly Source[];
-    readSessionRuntimeSnapshot?: (source: SessionSource) => SessionRuntimeSnapshot;
-  }
-) {
+export function createReadGateway(dependencies: {
+  anonymousFetcher: Fetcher;
+  fetcher: Fetcher;
+  readSessionRuntimeSnapshot?: typeof publicSessionSnapshot;
+  getVisibleContentSources?: () => readonly Source[];
+  linuxDoUserAgent?: () => string;
+  nodeSeekUserAgent?: () => string;
+}) {
   return createProductionReadGateway({
+    ...inactiveReadingDependencies(),
+    nodeSeekUserAgent: () => '',
     getVisibleContentSources: () => sourceValues,
     beforeRequest: async () => undefined,
-    ...dependencies,
-    readSessionRuntimeSnapshot: dependencies.readSessionRuntimeSnapshot || publicSessionSnapshot
+    readSessionRuntimeSnapshot: publicSessionSnapshot,
+    ...dependencies
   });
+}
+
+export function signedInGateway(source: SessionSource, fetcher: Fetcher) {
+  return createReadGateway({
+    fetcher,
+    anonymousFetcher: unexpectedFetch,
+    getVisibleContentSources: () => [source],
+    readSessionRuntimeSnapshot: (site) => confirmedSessionSnapshot(site, site + ':reader', 1),
+    linuxDoUserAgent: () => 'LinuxDo WebView UA',
+    nodeSeekUserAgent: () => 'NodeSeek WebView UA'
+  });
+}
+
+export function abortableHangingFetcher(errorFactory: () => unknown = () => new DOMException('aborted', 'AbortError')) {
+  return vi.fn(
+    (_input: string, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(errorFactory()), { once: true });
+      })
+  );
 }
 
 export function html(value: string) {
@@ -60,15 +76,6 @@ export function failingRoute(match: Route[0], message: string): Route {
     match,
     () => {
       throw new Error(message);
-    }
-  ];
-}
-
-export function unexpectedRoute(): Route {
-  return [
-    /.*/,
-    (input) => {
-      throw new Error(`unexpected ${input}`);
     }
   ];
 }

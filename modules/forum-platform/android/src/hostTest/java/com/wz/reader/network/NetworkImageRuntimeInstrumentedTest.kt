@@ -24,8 +24,9 @@ import com.facebook.react.bridge.PromiseImpl
 import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.modules.fresco.FrescoModule
+import com.facebook.react.modules.network.OkHttpClientProvider
 import expo.modules.image.okhttp.GlideUrlWrapper
-import expo.modules.image.okhttp.GlideUrlWithCustomCacheKey
+import expo.modules.video.ReadNetworkVideoClientRegistry
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.ServerSocket
@@ -56,23 +57,30 @@ internal fun awaitImageRuntimeProof(
   assertTrue("the real RN pipeline must initialize", FrescoModule.hasBeenInitialized())
 }
 
+internal fun awaitDefaultImageProxy() {
+  val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+  while (NetworkProxyRuntime.currentLocalProxy() != null && System.nanoTime() < deadline) Thread.sleep(100)
+  assertNull("the isolated app must finish applying its default proxy state", NetworkProxyRuntime.currentLocalProxy())
+}
+
 @RunWith(AndroidJUnit4::class)
 class NetworkImageRuntimeInstrumentedTest {
+  private fun smallPng() = ByteArrayOutputStream().also { output ->
+    val bitmap = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888)
+    try {
+      bitmap.eraseColor(Color.MAGENTA)
+      assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+    } finally { bitmap.recycle() }
+  }.toByteArray()
+
   @Test
   fun mountedFrescoAndGlideRecoverFromStaleHttp2WithoutRestart() {
     val instrumentation = InstrumentationRegistry.getInstrumentation()
     val context = instrumentation.targetContext
     val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     awaitImageRuntimeProof(instrumentation, activity)
-    val initialized = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
-    while ((!FrescoModule.hasBeenInitialized() || NetworkProxyRuntime.currentLocalProxy() != null) && System.nanoTime() < initialized) Thread.sleep(100)
-    assertTrue(FrescoModule.hasBeenInitialized())
-    assertNull(NetworkProxyRuntime.currentLocalProxy())
-    val png = ByteArrayOutputStream().also { output ->
-      Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply {
-        eraseColor(Color.MAGENTA); compress(Bitmap.CompressFormat.PNG, 100, output); recycle()
-      }
-    }.toByteArray()
+    awaitDefaultImageProxy()
+    val png = smallPng()
     try {
       for (scenario in listOf("drop", "blocked", "retired")) Http2ImageFaultFixture(blockWrites = scenario == "blocked", tls = true, imageBytes = png).use { fixture ->
         val blocked = scenario == "blocked"
@@ -142,11 +150,7 @@ class NetworkImageRuntimeInstrumentedTest {
     val context = instrumentation.targetContext
     val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     awaitImageRuntimeProof(instrumentation, activity)
-    val png = ByteArrayOutputStream().also { output ->
-      Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply {
-        eraseColor(Color.MAGENTA); compress(Bitmap.CompressFormat.PNG, 100, output); recycle()
-      }
-    }.toByteArray()
+    val png = smallPng()
     val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val workers = Executors.newCachedThreadPool()
     val requests = AtomicInteger()
@@ -249,17 +253,9 @@ class NetworkImageRuntimeInstrumentedTest {
     val context = instrumentation.targetContext
     val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     awaitImageRuntimeProof(instrumentation, activity)
-    val initializedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
-    while (!FrescoModule.hasBeenInitialized() && System.nanoTime() < initializedDeadline) Thread.sleep(100)
-    assertTrue("the production RN pipeline must initialize", FrescoModule.hasBeenInitialized())
-    while (NetworkProxyRuntime.currentLocalProxy() != null && System.nanoTime() < initializedDeadline) Thread.sleep(100)
-    assertNull("the isolated app must finish applying its default proxy state", NetworkProxyRuntime.currentLocalProxy())
+    awaitDefaultImageProxy()
     val pipeline = Fresco.getImagePipeline()
-    val png = ByteArrayOutputStream().also { output ->
-      Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply {
-        eraseColor(Color.MAGENTA); compress(Bitmap.CompressFormat.PNG, 100, output); recycle()
-      }
-    }.toByteArray()
+    val png = smallPng()
     val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val workers = Executors.newCachedThreadPool()
     val requests = AtomicInteger()
@@ -331,15 +327,22 @@ class NetworkImageRuntimeInstrumentedTest {
       instrumentation.runOnMainSync { assertNotNull(picture.drawable); assertNotNull(preview.drawable) }
       return cacheSources
     }
+    fun assertInstalledMediaFactory() {
+      val generation = NetworkProxyRuntime.currentReadNetworkGeneration()
+      val current = requireNotNull(ReadNetworkVideoClientRegistry.clientForGeneration(generation.toString()))
+      assertSame("React Native must use the active media client", current, OkHttpClientProvider.createClient())
+    }
     fun rotateAndDrain() {
       val before = NetworkProxyRuntime.imageClientForTests()
       NetworkProxyRuntime.recoverForumReadChannel("linuxdo")
+      assertInstalledMediaFactory()
       val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
       while (!before.dispatcher.executorService.isShutdown && System.nanoTime() < deadline) Thread.sleep(25)
       assertTrue("old executor must close", before.dispatcher.executorService.isShutdown)
       assertSame(pipeline, Fresco.getImagePipeline())
     }
     try {
+      assertInstalledMediaFactory()
       load("/initial")
       rotateAndDrain()
       load("/after-first")

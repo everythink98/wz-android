@@ -3,7 +3,8 @@ import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import {
   MAX_COMPOSER_MARKDOWN_LENGTH,
   MAX_COMPOSER_POLL_COUNT,
-  MAX_COMPOSER_VALIDATION_ISSUES
+  MAX_COMPOSER_VALIDATION_ISSUES,
+  NODESEEK_POLL_LIMITS
 } from '@/domain/forum/structuredComposer';
 
 let requestSequence = 0;
@@ -21,7 +22,9 @@ export function composerEmojiCatalog(urls: DiscourseEmojiUrlMap) {
   for (const name of Object.keys(urls)) {
     const url = urls[name];
     if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) continue;
-    catalog.push({ name, url });
+    const entry = discourseEmojiSchema.safeParse({ name, url });
+    if (!entry.success) continue;
+    catalog.push(entry.data);
     if (catalog.length === MAX_COMPOSER_EMOJI_COUNT) break;
   }
   return catalog;
@@ -104,10 +107,13 @@ const composerToolbarStateSchema = z.strictObject({
 const pendingPollSchema = z.strictObject({
   localId: z.string().regex(/^[A-Za-z0-9_-]{8,80}$/),
   fingerprint: z.string().regex(/^[a-f0-9]{16}$/),
-  title: z.string().max(500),
+  title: z.string().max(NODESEEK_POLL_LIMITS.titleLength),
   multiple: z.boolean(),
   isPublic: z.boolean(),
-  options: z.array(z.string().min(1).max(500)).min(2).max(100),
+  options: z
+    .array(z.string().min(1).max(NODESEEK_POLL_LIMITS.optionLength))
+    .min(NODESEEK_POLL_LIMITS.minOptions)
+    .max(NODESEEK_POLL_LIMITS.maxOptions),
   remoteId: z.string().regex(/^\d+$/).optional()
 });
 const validationIssueSchema = z.strictObject({

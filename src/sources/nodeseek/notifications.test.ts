@@ -1,7 +1,7 @@
 import { unexpectedFetch } from '../../../tests/helpers/unexpectedFetch';
 import { nodeSeekComment, encodeNodeSeekPostData } from '../../../tests/helpers/nodeSeekPayload';
 import type { Fetcher } from '@/platform/network/request';
-import { jsonResponse } from '../../../tests/helpers/jsonResponse';
+import { htmlResponse, jsonResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 
 import { nodeSeekNotificationAdapter } from './notifications';
@@ -10,6 +10,7 @@ import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPoli
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { privateConversationMessage, informationNotification } from '../../../tests/helpers/notificationFixtures';
 import { textFetcher } from '../../../tests/helpers/textFetcher';
+import { deferredTextResponse } from '../../../tests/helpers/pendingFetch';
 
 function privateConversation(conversationId: string, name: string, id = `message:${conversationId}`, title = name) {
   return privateConversationMessage(conversationId, {
@@ -27,14 +28,22 @@ function notificationAccess(fetcher: Fetcher) {
   return { fetcher, ...viewer };
 }
 
-function html(value: string) {
-  return new Response(value, {
-    status: 200,
-    headers: { 'content-type': 'text/html; charset=utf-8' }
-  });
-}
-
 describe('NodeSeek notifications', () => {
+  it('ignores unread counters delivered after cancellation', async () => {
+    const body = deferredTextResponse();
+    const controller = new AbortController();
+    const fetcher = vi.fn(async () => body.response);
+    const read = nodeSeekNotificationAdapter.readUnreadSnapshot({
+      ...notificationAccess(fetcher),
+      signal: controller.signal
+    });
+    await body.reading;
+    controller.abort();
+    body.release(JSON.stringify({ atMe: 1, reply: 2, message: 3 }));
+    await expect(read).rejects.toHaveProperty('name', 'RequestCanceledError');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects explicit list and count errors and prefers valid nested counts over an empty field', async () => {
     const access = {
       ...viewer,
@@ -258,21 +267,15 @@ describe('NodeSeek notifications', () => {
     expect(sourceErrorFromUnknown('nodeseek', error).kind).toBe('ordinary');
   });
 
-  it('rejects malformed notification JSON instead of returning an empty page', async () => {
-    const fetcher = textFetcher('{not-json', { status: 200, headers: { 'content-type': 'application/json' } });
-
-    await expect(nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher))).rejects.toThrow(
-      'NodeSeek 消息返回内容格式不正确'
-    );
-  });
-
-  it('rejects a structurally invalid notification payload instead of treating it as empty', async () => {
-    const fetcher = vi.fn(async () => jsonResponse({ success: true }));
-
-    await expect(nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher))).rejects.toThrow(
-      'NodeSeek 消息返回内容格式不正确'
-    );
-  });
+  it.each(['{not-json', '{"success":true}'])(
+    'rejects invalid notification lists instead of reporting an empty page (%s)',
+    async (body) => {
+      const fetcher = textFetcher(body, { headers: { 'content-type': 'application/json' } });
+      await expect(nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher))).rejects.toThrow(
+        'NodeSeek 消息返回内容格式不正确'
+      );
+    }
+  );
 
   it('preserves an explicit unknown NodeSeek notification type as other', async () => {
     const fetcher = vi.fn(async (input: string) =>
@@ -596,9 +599,11 @@ describe('NodeSeek notifications', () => {
     const first = await load(rows);
     const reordered = await load([...rows].reverse());
     const idsByTitle = (items: typeof first.items) => Object.fromEntries(items.map((item) => [item.title, item.id]));
-
-    expect(idsByTitle(reordered.items)).toEqual(idsByTitle(first.items));
-    expect(first.items.map((item) => item.id).join(' ')).not.toMatch(/private-actor-[12]/);
+    const ids = idsByTitle(first.items);
+    expect(ids).toEqual({ 主题甲: expect.stringMatching(/\S/), 主题乙: expect.stringMatching(/\S/) });
+    expect(ids.主题甲).not.toBe(ids.主题乙);
+    expect(idsByTitle(reordered.items)).toEqual(ids);
+    expect(Object.values(ids).join(' ')).not.toMatch(/private-actor-[12]/);
   });
 
   it('does not derive a persisted fallback id from mutable title or preview content', async () => {
@@ -626,7 +631,12 @@ describe('NodeSeek notifications', () => {
     const beforeEdit = await load('原主题', '原回复');
     const afterEdit = await load('修改后的主题', '修改后的回复');
 
-    expect(afterEdit.items[0]?.id).toBe(beforeEdit.items[0]?.id);
+    for (const page of [beforeEdit, afterEdit]) {
+      expect(page.items).toMatchObject([
+        { id: expect.stringMatching(/\S/), target: { type: 'topic-post', topicId: '101', postNumber: 8 } }
+      ]);
+    }
+    expect(afterEdit.items[0].id).toBe(beforeEdit.items[0].id);
   });
 
   it('merges mention, reply, and conversation rows without inventing an unknown timestamp', async () => {
@@ -781,7 +791,13 @@ describe('NodeSeek notifications', () => {
     };
   }
 
-  function mentionFetcher(lastPage: 2 | 3, first: unknown[], last: unknown[], replyCount?: number) {
+  function mentionFetcher(
+    targetPage: number,
+    first: unknown[],
+    target: unknown[],
+    replyCount?: number,
+    lastPage = targetPage
+  ) {
     const payload = (comments: unknown[], postPage: number) =>
       encodeNodeSeekPostData({
         postId: 703863,
@@ -794,64 +810,79 @@ describe('NodeSeek notifications', () => {
       });
     const next = lastPage === 2 ? '<a href="/post-703863-2">2</a>' : '';
     const start = `<script>${payload(first, 1)}</script>${next}`;
-    const end = `<script>${payload(last, lastPage)}</script>`;
+    const end = `<script>${payload(target, targetPage)}</script>`;
     return vi.fn(async (input: string) =>
-      html(new URL(input).pathname.endsWith(`/post-703863-${lastPage}`) ? end : start)
+      htmlResponse(new URL(input).pathname.endsWith(`/post-703863-${targetPage}`) ? end : start)
     );
   }
 
-  it('loads the exact NodeSeek comment from its origin page', async () => {
+  it.each([1, 11])(
+    'rejects an ambiguous notification floor %i but opens the specified comment on that floor (NOTIFY-02)',
+    async (floor) => {
+      const list = await nodeSeekNotificationAdapter.listPage({
+        ...viewer,
+        categoryId: 'replies',
+        fetcher: async () => jsonResponse({ replyList: [{ id: 7, post_id: 703863, floor_id: floor, viewed: false }] })
+      });
+      const replies = [
+        nodeSeekComment(12, '其他用户', '另一条回复', { floorIndex: floor }),
+        nodeSeekComment(13, '目标用户', '目标回复', { floorIndex: floor })
+      ];
+      const first = [nodeSeekComment(1, '楼主', '正文'), ...(floor === 1 ? replies : [])];
+      const access = notificationAccess(mentionFetcher(2, first, replies));
+      await expect(nodeSeekNotificationAdapter.loadDetail(list.items[0]!, access)).rejects.toThrow('目标楼层未找到');
+      const detail = await nodeSeekNotificationAdapter.loadDetail(mention('13', floor), access);
+      expect(detail.contentHtml).toContain('目标回复');
+      expect(detail.replyPageHint).toBe(floor === 1 ? 1 : 2);
+    }
+  );
+
+  it('reuses the first page when the exact comment is present and skips unrelated polls', async () => {
     const fetcher = mentionFetcher(
       2,
       [
-        nodeSeekComment(1, '楼主', '正文'),
-        ...Array.from({ length: 10 }, (_, index) =>
-          nodeSeekComment(index + 2, `用户 ${index + 1}`, `回复 ${index + 1}`, { floorIndex: index + 1 })
-        )
+        nodeSeekComment(1, '楼主', '主楼 nsapp://vote?id=100'),
+        nodeSeekComment(2, '其他用户', '投票 nsapp://vote?id=200', { floorIndex: 1 }),
+        nodeSeekComment(13, '目标用户', '首页精确回复', { floorIndex: 2 })
       ],
-      [
-        nodeSeekComment(12, '用户 11', '回复 11', { floorIndex: 11 }),
-        nodeSeekComment(13, '目标用户', '目标回复', { floorIndex: 99 })
-      ],
-      2
+      []
     );
+    const detail = await nodeSeekNotificationAdapter.loadDetail(mention('13'), notificationAccess(fetcher));
 
-    const detail = await nodeSeekNotificationAdapter.loadDetail(
-      { ...mention('13', 12), remoteGroup: 'at-me', remoteReadId: '42' },
-      notificationAccess(fetcher)
-    );
-
-    expect(detail.contentHtml).toContain('目标回复');
-    expect(fetcher.mock.calls.map(([input]) => new URL(input).pathname)).toContain('/post-703863-2');
+    expect(detail.contentHtml).toContain('首页精确回复');
+    expect(detail.replyPageHint).toBe(1);
+    expect(fetcher.mock.calls.map(([input]) => new URL(input).pathname)).toEqual(['/post-703863-1']);
   });
 
-  it.each([undefined, 1, 22])('uses comment id when the notification floor is %s', async (postNumber) => {
-    const fetcher = mentionFetcher(
-      2,
-      [nodeSeekComment(1, '楼主', '主楼正文')],
-      [nodeSeekComment(13, '目标用户', '精确回复', { floorIndex: 12 })],
-      12
-    );
-    const detail = await nodeSeekNotificationAdapter.loadDetail(mention('13', postNumber), notificationAccess(fetcher));
+  it.each([21, 22, undefined])(
+    'reads only the opening and the indicated or latest page without a reply count (notification floor %s)',
+    async (floor) => {
+      const list = await nodeSeekNotificationAdapter.listPage({
+        ...viewer,
+        categoryId: 'replies',
+        fetcher: async () =>
+          jsonResponse({ replyList: [{ id: 7, post_id: 703863, comment_id: 31, floor_id: floor, viewed: false }] })
+      });
+      const fetcher = mentionFetcher(
+        3,
+        [nodeSeekComment(1, '楼主', '主楼 nsapp://vote?id=100')],
+        [
+          nodeSeekComment(31, '目标用户', '第三页精确回复', { floorIndex: 21 }),
+          nodeSeekComment(32, '其他用户', '投票 nsapp://vote?id=200', { floorIndex: 22 })
+        ],
+        undefined,
+        floor ? 9 : 3
+      );
+      const detail = await nodeSeekNotificationAdapter.loadDetail(list.items[0]!, notificationAccess(fetcher));
 
-    expect(detail.contentHtml).toContain('精确回复');
-    expect(detail.contentHtml).not.toContain('主楼正文');
-  });
-
-  it('uses the notification floor as a page hint without depending on replyCount', async () => {
-    const fetcher = mentionFetcher(
-      3,
-      [nodeSeekComment(1, '楼主', '主楼正文')],
-      [nodeSeekComment(31, '目标用户', '第三页精确回复', { floorIndex: 21 })]
-    );
-    const detail = await nodeSeekNotificationAdapter.loadDetail(
-      mention('31', 21, 'at-me:31'),
-      notificationAccess(fetcher)
-    );
-
-    expect(detail.contentHtml).toContain('第三页精确回复');
-    expect(fetcher.mock.calls.map(([input]) => new URL(input).pathname)).toContain('/post-703863-3');
-  });
+      expect(detail.contentHtml).toContain('第三页精确回复');
+      expect(detail.replyPageHint).toBe(3);
+      expect(fetcher.mock.calls.map(([input]) => new URL(input).pathname)).toEqual([
+        '/post-703863-1',
+        '/post-703863-3'
+      ]);
+    }
+  );
 
   it('continues a long notification lookup only after a fresh user request and keeps its original topic', async () => {
     const pages: number[] = [];
@@ -860,7 +891,8 @@ describe('NodeSeek notifications', () => {
       pages.push(page);
       const comments = [nodeSeekComment(500 + page, 'bob', 'Reply ' + page, { floorIndex: 10 * (page - 1) + 1 })];
       if (page === 1) comments.unshift(nodeSeekComment(1, 'op', 'Opening', { floorIndex: 0 }));
-      return html(
+      if (page === 9) comments.push(nodeSeekComment(600, 'alice', 'Poll nsapp://vote?id=300', { floorIndex: 82 }));
+      return htmlResponse(
         '<script>' +
           encodeNodeSeekPostData({ postId: 52, title: 'Original topic', postPage: page, postPageCount: 14, comments }) +
           '</script>'
@@ -881,7 +913,7 @@ describe('NodeSeek notifications', () => {
       .loadDetail(item, access)
       .catch((error: import('@/domain/forum/replySearchContinuation').NodeSeekNotificationSearchIncomplete) => error);
     expect(partial).toMatchObject({ cursor: { topicId: '52', commentId: 509 } });
-    expect(pages.length).toBeLessThanOrEqual(8);
+    expect(pages).toEqual([1, 14, 2, 3, 4, 5, 6, 7]);
     if (!('cursor' in partial)) throw new Error('Expected continuation');
     const firstReadCount = pages.length;
     await expect(
@@ -889,8 +921,12 @@ describe('NodeSeek notifications', () => {
     ).rejects.toThrow();
     expect(pages).toHaveLength(firstReadCount);
     const result = await nodeSeekNotificationAdapter.loadDetail(item, { ...access, nodeSeekScan: partial });
-    expect(result).toMatchObject({ title: 'Original topic', contentHtml: expect.stringContaining('Reply 9') });
-    expect(pages.slice(firstReadCount)).not.toContain(1);
+    expect(result).toMatchObject({
+      title: 'Original topic',
+      contentHtml: expect.stringContaining('Reply 9'),
+      replyPageHint: 9
+    });
+    expect(pages.slice(firstReadCount)).toEqual([8, 9]);
   });
 
   it.each([
@@ -922,11 +958,7 @@ describe('NodeSeek notifications', () => {
   );
 
   it('marks mention and reply rows with the exact endpoint field names', async () => {
-    const calls: { url: string; init?: RequestInit }[] = [];
-    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-      calls.push({ url, init });
-      return jsonResponse({ success: true });
-    });
+    const fetcher = vi.fn<Fetcher>(async () => jsonResponse({ success: true }));
     const access = notificationAccess(fetcher);
     const detail = { notification: null as never, title: '' };
 
@@ -963,7 +995,7 @@ describe('NodeSeek notifications', () => {
       access
     );
 
-    expect(calls.map(({ url, init }) => [new URL(url).pathname, init?.method, init?.body])).toEqual([
+    expect(fetcher.mock.calls.map(([url, init]) => [new URL(url).pathname, init?.method, init?.body])).toEqual([
       ['/api/notification/at-me/markViewed', 'POST', JSON.stringify({ atMe: [11] })],
       ['/api/notification/reply-to-me/markViewed', 'POST', JSON.stringify({ replys: [12] })]
     ]);
@@ -972,9 +1004,7 @@ describe('NodeSeek notifications', () => {
   it.each(['notification-list', 'user-profile'] as const)(
     'loads rich private messages from %s and marks only the exact unread incoming message ids',
     async (origin) => {
-      const calls: { url: string; init?: RequestInit }[] = [];
-      const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-        calls.push({ url, init });
+      const fetcher = vi.fn<Fetcher>(async (url) => {
         if (new URL(url).pathname.endsWith('/message/with/9')) {
           return jsonResponse({
             talkTo: { member_name: '丙' },
@@ -1025,8 +1055,9 @@ describe('NodeSeek notifications', () => {
       const access = notificationAccess(fetcher);
 
       const detail = await nodeSeekNotificationAdapter.loadDetail(item, access);
-      expect(calls).toHaveLength(1);
-      expect(calls[0]?.init?.method).toBeUndefined();
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(fetcher.mock.calls[0][1]?.method).toBeUndefined();
+      fetcher.mockClear();
       await nodeSeekNotificationAdapter.markRead(item, detail, access);
 
       expect(detail.messages?.map((message) => [message.id, message.mine])).toEqual([
@@ -1041,18 +1072,51 @@ describe('NodeSeek notifications', () => {
       );
       expect(detail.messages?.[1]).toMatchObject({ contentText: '*我的回复*' });
       expect(detail.unreadMessageIds).toEqual(['20']);
-      expect(calls.at(-1)).toMatchObject({
-        init: { method: 'POST', body: JSON.stringify({ messages: [20] }) }
-      });
-      expect(new URL(calls.at(-1)?.url || '').pathname).toBe('/api/notification/message/markViewed');
-      calls.length = 0;
+      expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+        'https://www.nodeseek.com/api/notification/message/markViewed',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify({ messages: [20] }) })
+      );
+      fetcher.mockClear();
       await expect(
         nodeSeekNotificationAdapter.markRead(item, { ...detail, unreadMessageIds: [] }, access)
       ).resolves.toMatchObject({ confirmed: false });
       await expect(
         nodeSeekNotificationAdapter.markRead(item, { ...detail, unreadMessageIds: ['invalid'] }, access)
       ).resolves.toMatchObject({ confirmed: false });
-      expect(calls).toEqual([]);
+      expect(fetcher).not.toHaveBeenCalled();
+    }
+  );
+
+  it('keeps unsafe unread IDs unresolved and sends only exact message IDs', async () => {
+    const ids = ['9007199254740993', '0', String(Number.MAX_SAFE_INTEGER)];
+    const fetcher = vi
+      .fn<Fetcher>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          success: true,
+          msgArray: ids.map((id) => ({ id, sender_id: '23042', content: 'text', viewed: false }))
+        })
+      )
+      .mockResolvedValueOnce(jsonResponse({ success: true }));
+    const item = privateConversation('23042', 'user');
+    const access = notificationAccess(fetcher);
+    const detail = await nodeSeekNotificationAdapter.loadDetail(item, access);
+    expect(detail.unreadMessageIds).toEqual([ids[2]]);
+    expect(detail.unknownReadMessageIds).toEqual(ids.slice(0, 2));
+    await nodeSeekNotificationAdapter.markRead(item, detail, access);
+    expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body))).toEqual({ messages: [Number.MAX_SAFE_INTEGER] });
+  });
+
+  it.each(['', '0', '9007199254740993', '9'.repeat(400)])(
+    'refuses a mixed read request with invalid ID (case %#)',
+    async (id) => {
+      const fetcher = vi.fn<Fetcher>(async () => jsonResponse({ success: true }));
+      const item = privateConversation('23042', 'user');
+      const detail = { notification: item, title: '', unreadMessageIds: ['1', id] };
+      await expect(
+        nodeSeekNotificationAdapter.markRead(item, detail, notificationAccess(fetcher))
+      ).resolves.toMatchObject({ confirmed: false });
+      expect(fetcher).not.toHaveBeenCalled();
     }
   );
 
@@ -1125,6 +1189,15 @@ describe('NodeSeek notifications', () => {
     }
   );
 
+  it('preserves an explicit private reply refusal after one send', async () => {
+    const fetcher = vi.fn(async () => jsonResponse({ success: false, message: '拒绝私信' }));
+    const item = privateConversation('51153', 'KongB');
+    await expect(
+      nodeSeekNotificationAdapter.replyToConversation(item, '内容', notificationAccess(fetcher))
+    ).rejects.toMatchObject({ serverRejected: true, message: '拒绝私信' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('does not confirm an ambiguous NodeSeek send response', async () => {
     const fetcher = vi.fn(async () => jsonResponse({}));
     const item = privateConversation('51153', 'KongB');
@@ -1171,9 +1244,7 @@ describe('NodeSeek notifications', () => {
   });
 
   it('reads the three unread counters and marks all three groups through their real endpoints', async () => {
-    const calls: { url: string; init?: RequestInit }[] = [];
-    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-      calls.push({ url, init });
+    const fetcher = vi.fn<Fetcher>(async (url) => {
       return new URL(url).pathname.endsWith('/unread-count')
         ? jsonResponse({ reply: 2, atMe: 1, message: 3 })
         : jsonResponse({ success: true });
@@ -1185,19 +1256,16 @@ describe('NodeSeek notifications', () => {
     });
     await expect(nodeSeekNotificationAdapter.markAllRead(access)).resolves.toEqual({ confirmed: true });
 
-    expect(
-      calls
-        .filter(({ init }) => init?.method === 'POST')
-        .map(({ url }) => `${new URL(url).pathname}${new URL(url).search}`)
-    ).toEqual([
+    const posts = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts.map(([url]) => new URL(url).pathname + new URL(url).search)).toEqual([
       '/api/notification/at-me/markViewed?all=true',
       '/api/notification/reply-to-me/markViewed?all=true',
       '/api/notification/message/markViewed?all=true'
     ]);
-    for (const call of calls.filter(({ init }) => init?.method === 'POST')) {
-      expect(call.init?.body).toBeUndefined();
-      expect(call.init?.headers).not.toHaveProperty('content-type');
-      expect(call.init?.headers).not.toHaveProperty('x-csrf-challenge');
+    for (const [, init] of posts) {
+      expect(init?.body).toBeUndefined();
+      expect(init?.headers).not.toHaveProperty('content-type');
+      expect(init?.headers).not.toHaveProperty('x-csrf-challenge');
     }
   });
 });

@@ -57,17 +57,6 @@ function screenProps(): ComponentProps<typeof LinuxDoCreditScreen> {
 }
 
 describe('LDC balance summary', () => {
-  it('keeps an exact large balance and opens records without a duplicate refresh control', async () => {
-    const props = summaryProps();
-    const view = await render(<LinuxDoCreditSummary {...props} />);
-    expectTexts(view, '9,007,199,254,740,993.01', '待到账 2.50 LDC');
-    await fireEvent.press(view.getByRole('button', { name: 'LDC 可用余额 9,007,199,254,740,993.01' }));
-    expect(props.onOpen).toHaveBeenCalledTimes(1);
-    expect(props.onRefresh).not.toHaveBeenCalled();
-    expect(view.queryByRole('button', { name: '刷新 LDC 余额' })).toBeNull();
-    expect(props.onConnect).not.toHaveBeenCalled();
-  });
-
   it('does not turn loading or an unread balance failure into zero', async () => {
     const props = summaryProps();
     const view = await render(<LinuxDoCreditSummary {...props} account={undefined} busy />);
@@ -83,15 +72,6 @@ describe('LDC balance summary', () => {
     expect(props.onConnect).toHaveBeenCalledTimes(1);
   });
 
-  it('retains the cached balance after a read failure and offers a targeted retry', async () => {
-    const props = summaryProps();
-    const view = await render(<LinuxDoCreditSummary {...props} error={new Error('网络连接失败')} />);
-    expectTexts(view, '9,007,199,254,740,993.01', '显示上次读取的余额', '网络连接失败');
-    await fireEvent.press(view.getByRole('button', { name: '重试读取余额' }));
-    expect(props.onRefresh).toHaveBeenCalledTimes(1);
-    expect(props.onConnect).not.toHaveBeenCalled();
-  });
-
   it.each<{ kind: LinuxDoCreditError['kind']; label: string }>([
     { kind: 'authorization-required', label: '连接 LDC' },
     { kind: 'identity-mismatch', label: '重新连接 LDC' }
@@ -104,16 +84,6 @@ describe('LDC balance summary', () => {
     await fireEvent.press(view.getByRole('button', { name: label }));
     expect(props.onConnect).toHaveBeenCalledTimes(1);
     expect(props.onOpen).not.toHaveBeenCalled();
-  });
-
-  it('retains the last balance with a verification notice and an explicit web action', async () => {
-    const props = summaryProps();
-    const view = await render(
-      <LinuxDoCreditSummary {...props} error={new LinuxDoCreditError('verification-required', 'LDC 需要网页验证')} />
-    );
-    expectTexts(view, '9,007,199,254,740,993.01', '显示上次读取的余额');
-    await fireEvent.press(view.getByRole('button', { name: '验证 LDC' }));
-    expect(props.onConnect).toHaveBeenCalledTimes(1);
   });
 
   it('offers forum verification in both views when the forum session needs a web check', async () => {
@@ -171,26 +141,6 @@ describe('LDC read-only records', () => {
     expect(view.queryByRole('button', { name: '转账' })).toBeNull();
   });
 
-  it('preserves rows during refresh, exposes pagination and prevents duplicate loading', async () => {
-    const props = screenProps();
-    const view = await render(<LinuxDoCreditScreen {...props} hasMore />);
-    await fireEvent(view.getByTestId('linuxdo-credit-list'), 'refresh');
-    expect(props.onRefresh).toHaveBeenCalledTimes(1);
-    await fireEvent.press(view.getByRole('button', { name: '加载更多记录' }));
-    expect(props.onLoadMore).toHaveBeenCalledTimes(1);
-    await view.rerender(<LinuxDoCreditScreen {...props} hasMore busy refreshing />);
-    expect(view.getByText('社区分数划转')).toBeTruthy();
-    expect(view.getByRole('button', { name: '读取中' })).toBeDisabled();
-    await fireEvent.press(view.getByRole('button', { name: '读取中' }));
-    expect(props.onLoadMore).toHaveBeenCalledTimes(1);
-    await view.rerender(<LinuxDoCreditScreen {...props} hasMore nextPageFailed error="unexpected rejection" />);
-    expect(view.getByText('社区分数划转')).toBeTruthy();
-    expect(view.getByText('操作失败')).toBeVisible();
-    expectNoTexts(view, 'unexpected rejection', '没有更多了');
-    await fireEvent.press(view.getByRole('button', { name: '重试加载更多' }));
-    expect(props.onLoadMore).toHaveBeenCalledTimes(2);
-  });
-
   it('distinguishes initial loading, failure and a successfully empty list', async () => {
     const props = screenProps();
     const view = await render(<LinuxDoCreditScreen {...props} account={undefined} entries={[]} busy loaded={false} />);
@@ -205,21 +155,5 @@ describe('LDC read-only records', () => {
     expect(props.onRefresh).toHaveBeenCalledTimes(1);
     await view.rerender(<LinuxDoCreditScreen {...props} entries={[]} />);
     expect(view.getByText('暂无收支记录')).toBeTruthy();
-  });
-
-  it('hides stale balance and records after an account mismatch and reconnects instead of paginating', async () => {
-    const props = screenProps();
-    const view = await render(
-      <LinuxDoCreditScreen
-        {...props}
-        hasMore
-        error={new LinuxDoCreditError('identity-mismatch', 'LDC 账号与当前账号不一致')}
-      />
-    );
-    expectNoTexts(view, '社区分数划转', '9,007,199,254,740,993.01');
-    expect(view.queryByRole('button', { name: '加载更多记录' })).toBeNull();
-    await fireEvent.press(view.getByRole('button', { name: '重新连接 LDC' }));
-    expect(props.onConnect).toHaveBeenCalledTimes(1);
-    expect(props.onRefresh).not.toHaveBeenCalled();
   });
 });

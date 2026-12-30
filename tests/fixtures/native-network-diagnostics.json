@@ -1,0 +1,193 @@
+[
+  {
+    "name": "forum request metadata",
+    "input": {
+      "source": "linuxdo",
+      "protocol": "h2",
+      "addressFamily": "ipv4,ipv6",
+      "socketLocalPort": 65535,
+      "hasLoginCookie": true,
+      "cookie": "private",
+      "url": "https://private.invalid/"
+    },
+    "native": {
+      "source": "linuxdo",
+      "protocol": "h2",
+      "addressFamily": "ipv4,ipv6",
+      "socketLocalPort": 65535,
+      "hasLoginCookie": true
+    },
+    "exported": {
+      "source": "linuxdo",
+      "networkProtocol": "h2",
+      "addressFamily": "ipv4,ipv6",
+      "socketLocalPort": 65535,
+      "hasLoginCookie": true
+    }
+  },
+  {
+    "name": "Yuetan request excludes ECH material and peer identity",
+    "input": {
+      "cookieTransport": "yuetan",
+      "echStatus": "accepted",
+      "transportActiveCount": 3,
+      "echConfig": "private",
+      "publicName": "private.invalid",
+      "host": "private.invalid"
+    },
+    "native": { "cookieTransport": "yuetan", "echStatus": "accepted", "transportActiveCount": 3 },
+    "exported": { "cookieTransport": "yuetan", "echStatus": "accepted", "transportActiveCount": 3 }
+  },
+  {
+    "name": "typed transport failures exclude the underlying message",
+    "input": {
+      "transportError": "TLS_READ",
+      "mayHaveSent": true,
+      "localGateway502": true,
+      "message": "private.example"
+    },
+    "native": { "transportError": "TLS_READ", "mayHaveSent": true, "localGateway502": true },
+    "exported": { "transportError": "TLS_READ", "mayHaveSent": true, "localGateway502": true }
+  },
+  {
+    "name": "untrusted transport fields are dropped",
+    "input": { "transportError": "private.example", "mayHaveSent": "false", "localGateway502": 1 },
+    "native": {},
+    "exported": {}
+  },
+  {
+    "name": "gateway timing separates DNS queue, lookup, admission and execution up to headers",
+    "input": {
+      "phase": "gateway-exchange",
+      "proxyType": "direct",
+      "systemDnsQueueMs": 3,
+      "systemDnsMs": 2,
+      "gatewayAdmissionMs": 0,
+      "gatewayPrepareMs": 7,
+      "gatewayExecuteMs": 94,
+      "gatewayBudgetMs": 29988,
+      "addressCount": 3,
+      "addressFamily": "ipv4,ipv6",
+      "connectionReused": false,
+      "host": "private.invalid"
+    },
+    "native": {
+      "phase": "gateway-exchange",
+      "proxyType": "direct",
+      "systemDnsQueueMs": 3,
+      "systemDnsMs": 2,
+      "gatewayAdmissionMs": 0,
+      "gatewayPrepareMs": 7,
+      "gatewayExecuteMs": 94,
+      "gatewayBudgetMs": 29988,
+      "addressCount": 3,
+      "addressFamily": "ipv4,ipv6",
+      "connectionReused": false
+    },
+    "exported": {
+      "nativePhase": "gateway-exchange",
+      "proxyType": "direct",
+      "systemDnsQueueMs": 3,
+      "systemDnsMs": 2,
+      "gatewayAdmissionMs": 0,
+      "gatewayPrepareMs": 7,
+      "gatewayExecuteMs": 94,
+      "gatewayBudgetMs": 29988,
+      "addressCount": 3,
+      "addressFamily": "ipv4,ipv6",
+      "connectionReused": false
+    }
+  },
+  {
+    "name": "canceled gateway attempt without a reply",
+    "input": { "outcome": "canceled", "cancelReason": "route", "gatewayAdmissionMs": 30 },
+    "native": { "outcome": "canceled", "cancelReason": "route", "gatewayAdmissionMs": 30 },
+    "exported": { "outcome": "canceled", "cancelReason": "route", "gatewayAdmissionMs": 30 }
+  },
+  {
+    "name": "gateway diagnostics never accept arbitrary addresses, invalid times or free text",
+    "input": {
+      "systemDnsQueueMs": -1,
+      "systemDnsMs": "private.invalid",
+      "gatewayAdmissionMs": 1.5,
+      "gatewayPrepareMs": 1000000001,
+      "gatewayExecuteMs": false,
+      "gatewayBudgetMs": -1,
+      "addressCount": "private.invalid",
+      "addressFamily": "private.invalid",
+      "proxyType": "http://private.invalid",
+      "connectionReused": 1,
+      "cancelReason": "private.invalid"
+    },
+    "native": {},
+    "exported": {}
+  },
+  {
+    "name": "legacy Cronet journal",
+    "input": { "cookieTransport": "cronet", "cronetActiveCount": 1 },
+    "native": { "cookieTransport": "cronet", "cronetActiveCount": 1 },
+    "exported": { "cookieTransport": "cronet", "cronetActiveCount": 1 }
+  },
+  {
+    "name": "platform request",
+    "input": { "cookieTransport": "okhttp", "echStatus": "plain", "transportActiveCount": 0 },
+    "native": { "cookieTransport": "okhttp", "echStatus": "plain", "transportActiveCount": 0 },
+    "exported": { "cookieTransport": "okhttp", "echStatus": "plain", "transportActiveCount": 0 }
+  },
+  {
+    "name": "refreshed ECH configuration",
+    "input": { "echStatus": "updated" },
+    "native": { "echStatus": "updated" },
+    "exported": { "echStatus": "updated" }
+  },
+  {
+    "name": "authenticated ECH rejection",
+    "input": { "echStatus": "fallback" },
+    "native": { "echStatus": "fallback" },
+    "exported": { "echStatus": "fallback" }
+  },
+  {
+    "name": "unsupported ECH configuration",
+    "input": { "echStatus": "unsupported" },
+    "native": { "echStatus": "unsupported" },
+    "exported": { "echStatus": "unsupported" }
+  },
+  {
+    "name": "ECH configuration timeout",
+    "input": { "echStatus": "config_timeout" },
+    "native": { "echStatus": "config_timeout" },
+    "exported": { "echStatus": "config_timeout" }
+  },
+  {
+    "name": "unknown transport and ECH status or fractional active count",
+    "input": { "cookieTransport": "private.invalid", "echStatus": "accepted private", "transportActiveCount": 1.5 },
+    "native": {},
+    "exported": {}
+  },
+  {
+    "name": "anonymous source and fractional native count",
+    "input": { "source": "anonymous", "byteCount": 1.5, "connectTimeoutMs": 1.5, "addressFamily": "unknown" },
+    "native": { "source": "anonymous", "byteCount": 1.5, "addressFamily": "unknown" },
+    "exported": { "addressFamily": "unknown" }
+  },
+  {
+    "name": "unrecognized fields, mixed unknown address family and out-of-range numbers",
+    "input": {
+      "source": "private.invalid",
+      "socketLocalPort": 0,
+      "addressFamily": "ipv4,unknown",
+      "status": -1,
+      "byteCount": 1000000001,
+      "errorType": "PRIVATE MESSAGE",
+      "cookieHash": "abcd1234"
+    },
+    "native": {},
+    "exported": {}
+  },
+  {
+    "name": "allowed lower and upper bounds",
+    "input": { "socketLocalPort": 1, "byteCount": 1000000000, "connectTimeoutMs": 0, "dnsQuery": "https" },
+    "native": { "socketLocalPort": 1, "byteCount": 1000000000, "connectTimeoutMs": 0, "dnsQuery": "https" },
+    "exported": { "socketLocalPort": 1, "byteCount": 1000000000, "connectTimeoutMs": 0, "dnsQuery": "https" }
+  }
+]

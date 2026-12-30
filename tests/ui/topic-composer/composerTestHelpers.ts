@@ -1,7 +1,6 @@
 import { jest } from '@jest/globals';
 import { focusManager } from '@tanstack/react-query';
 import { act, renderHook as renderNativeHook } from '@testing-library/react-native';
-import type { DatabaseSync } from 'node:sqlite';
 import { AppDialog, type DialogButton } from '@/ui/controls/appDialog';
 import {
   authenticatedReadPlan,
@@ -26,6 +25,7 @@ import { loadLinuxDoTopicCreationContext } from '@/sources/linuxdo/topicCreation
 import { loadLinuxDoTopicEditContext } from '@/sources/linuxdo/topicEditing';
 import { loadNodeSeekTopicEditContext } from '@/sources/nodeseek/topicEditing';
 import { loadYaohuoTopicEditContext } from '@/sources/yaohuo/topicEditing';
+import type { useTopicComposerController } from '@/features/topic-composer/useTopicComposerController';
 import type { StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
 
 export const COMPOSER_SOURCES = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
@@ -111,17 +111,6 @@ export function createComposerRuntime({
   return runtime;
 }
 
-export function clearTopicDraftTables(db: DatabaseSync | undefined) {
-  if (!db) return;
-  try {
-    db.exec(
-      'DELETE FROM topic_drafts; DELETE FROM discarded_topic_drafts; DELETE FROM topic_submission_attempts; DELETE FROM topic_creation_preferences;'
-    );
-  } catch {
-    // Table not created yet for non-draft DBs.
-  }
-}
-
 export function challengeResponse(body = '') {
   return new Response(body, {
     status: 403,
@@ -144,12 +133,20 @@ export function composerSnapshot(markdown: string, overrides: Partial<ComposerSn
   };
 }
 
-export function composerEditorHandle(
-  overrides: Partial<StructuredReplyComposerHandle> = {}
-): StructuredReplyComposerHandle {
-  return {
+export function attachEditor(
+  { acceptSnapshot, editorRef, draft }: ReturnType<typeof useTopicComposerController>,
+  {
+    requestSnapshot = async () => composerSnapshot(draft?.body ?? ''),
+    ...overrides
+  }: Partial<StructuredReplyComposerHandle> = {}
+) {
+  editorRef.current = {
     requestCloseSnapshot: async () => undefined,
-    requestSnapshot: async () => composerSnapshot('保留的正文'),
+    async requestSnapshot() {
+      const snapshot = await requestSnapshot();
+      acceptSnapshot(snapshot, draft?.id);
+      return snapshot;
+    },
     insertMarkup: async () => undefined,
     beginImageUpload: async () => 'upload-placeholder',
     finishImageUpload: async () => undefined,

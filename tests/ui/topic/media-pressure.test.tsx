@@ -51,14 +51,21 @@ it('keeps media permits and timers bounded through eight thousand recycled regis
   );
   let view: Awaited<ReturnType<typeof render>> | undefined;
   try {
-    view = await render(tree(0));
+    const initialTimers = jest.getTimerCount();
+    view = await render(tree(0, false));
+    jest.advanceTimersByTime(0);
+    const inactiveTimers = jest.getTimerCount();
+    await view.rerender(tree(0));
     // Match a recycled list's mounted working set; the full catalog stays offscreen.
     for (const window of [
       ...Array.from({ length: 100 }, (_, i) => i + 1),
       ...Array.from({ length: 100 }, (_, i) => 99 - i)
     ]) {
       const stale = [...leases.values()];
+      // Move the next deadline so recycling must replace the previous timer.
+      jest.advanceTimersByTime(1);
       await view.rerender(tree(window));
+      expect(jest.getTimerCount()).toBe(inactiveTimers + 1);
       const before = [...leases.values()];
       expect(before.filter((lease) => lease.admitted)).toHaveLength(4);
       await view.rerender(tree(window));
@@ -88,8 +95,10 @@ it('keeps media permits and timers bounded through eight thousand recycled regis
     }
     await view.rerender(tree(101, false));
     expect([...leases.values()].every((lease) => !lease.admitted)).toBe(true);
+    expect(jest.getTimerCount()).toBe(inactiveTimers);
     await view.unmount();
     view = undefined;
+    expect(jest.getTimerCount()).toBe(initialTimers);
     expect(finished).toHaveBeenCalledTimes(1);
     const aggregate = finished.mock.calls[0][0];
     expect(aggregate.runningHighWater).toBe(4);

@@ -7,18 +7,27 @@ import {
   type RequestOptions,
   type UploadProgressEvent
 } from '@/platform/network/request';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
+import { positiveInteger } from '@/domain/forum/numericValues';
 import { assertUploadResponseOrigin } from '@/platform/network/uploadOutcome';
 import { withBrowserFetchIntent, type BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import {
+  buildDiscourseActionRequest,
   discourseActionResponseMessage,
   discourseCreatedReplyId,
   discourseWriteEvidence,
+  type DiscourseAction,
   type DiscourseActionRequest
 } from '@/sources/discourse/actionRequest';
-import { discourseCreatedOpeningPost } from '@/sources/discourse/model';
 import {
-  isCloudflareChallengeResponse,
+  discourseCreatedOpeningPost,
+  discourseLikeReceipt,
+  discoursePostFields,
+  discourseVoteReceipt,
+  isEditableDiscourseReply
+} from '@/sources/discourse/model';
+import { linuxDoBoostFromData } from './boosts';
+import {
   LinuxDoCloudflareError,
   cloudflareChallengeDiagnostics,
   responseRetryAfterMs
@@ -62,19 +71,94 @@ export function isLinuxDoActionRejection(error: unknown) {
   );
 }
 
+export type LinuxDoInteraction =
+  | Extract<
+      DiscourseAction,
+      { type: 'set-like' | 'toggle-reaction' | 'create-boost' | 'delete-boost' | 'set-bookmark' }
+    >
+  | (Extract<DiscourseAction, { type: 'vote' }> & { pollId?: string });
+
+function interactionReceipt(action: LinuxDoInteraction, body: unknown, status: number) {
+  const { type } = action;
+  switch (type) {
+    case 'create-boost': {
+      const created = linuxDoBoostFromData(body);
+      if (created) return { type, created };
+      return;
+    }
+    case 'delete-boost':
+      // BoostsController#destroy acknowledges deletion with HTTP 204.
+      return status === 204 ? { type, boostId: action.boostId } : undefined;
+    case 'set-like': {
+      const patch = discourseLikeReceipt(body, Number(action.postId), action.active, status);
+      if (patch) return { type, patch };
+      return;
+    }
+    case 'toggle-reaction': {
+      const post = discoursePostFields(body);
+      if (!post || post.commentId !== Number(action.postId) || !('currentUserReaction' in post)) return;
+      return {
+        type,
+        patch: {
+          currentUserReaction: post.currentUserReaction,
+          reactionSummary: post.reactionSummary || [],
+          likeCount: post.likeCount,
+          liked: post.liked,
+          canLike: post.canLike
+        }
+      };
+    }
+    case 'vote': {
+      const poll = discourseVoteReceipt(body, { ...action, postId: String(action.postId) });
+      if (poll) return { type, poll };
+      return;
+    }
+    case 'set-bookmark': {
+      if (!isRecord(body)) return;
+      if (!action.active)
+        return body.success === 'OK' || body.success === true ? { type, bookmarkId: undefined } : undefined;
+      const bookmarkId =
+        positiveInteger(body.id) ??
+        positiveInteger(body.bookmark_id) ??
+        (isRecord(body.bookmark) ? positiveInteger(body.bookmark.id) : undefined);
+      if (bookmarkId !== undefined) return { type, bookmarkId };
+      return;
+    }
+  }
+}
+
+export type LinuxDoInteractionReceipt = NonNullable<ReturnType<typeof interactionReceipt>>;
+
+export async function runLinuxDoInteraction(
+  action: LinuxDoInteraction,
+  transport: Omit<LinuxDoActionOptions, 'request' | 'openingPostEdit'>
+) {
+  const { data, status } = await sendLinuxDoAction({
+    ...transport,
+    request: buildDiscourseActionRequest(action),
+    interaction: action
+  });
+  const receipt = interactionReceipt(action, data, status);
+  const evidence = discourseWriteEvidence(data, receipt ? 'applied' : undefined);
+  if (receipt && evidence === 'success') return receipt;
+  if (evidence === 'rejected' && isRecord(data))
+    return { type: 'rejected', message: discourseActionResponseMessage(data, '原站拒绝了这次操作') } as const;
+  return { type: 'unconfirmed' } as const;
+}
+
 type LinuxDoReceiptChecks = {
   openingPostEdit?: {
     checksOriginal: boolean;
     evidence: (data: unknown) => ReturnType<typeof discourseWriteEvidence>;
   };
-  interactionAccepted?: (body: unknown, status?: number) => boolean;
+  interaction?: LinuxDoInteraction;
 };
 
 function assessLinuxDoRejection(
   data: Record<string, unknown> | unknown[],
   status: number,
   request?: DiscourseActionRequest,
-  { openingPostEdit, interactionAccepted }: LinuxDoReceiptChecks = {}
+  { openingPostEdit, interaction }: LinuxDoReceiptChecks = {}
 ) {
   const payload = Array.isArray(data) ? { errors: data.filter((value) => typeof value === 'string') } : data;
   const created = request?.replyTopicId
@@ -82,7 +166,10 @@ function assessLinuxDoRejection(
     : request?.method === 'POST' && request.path === '/posts' && discourseCreatedOpeningPost(payload);
   const evidence =
     openingPostEdit?.evidence(payload) ??
-    discourseWriteEvidence(payload, created || interactionAccepted?.(data, status) ? 'applied' : undefined);
+    discourseWriteEvidence(
+      payload,
+      created || (interaction && interactionReceipt(interaction, data, status)) ? 'applied' : undefined
+    );
   const contradictory = evidence === 'success' || evidence === 'unknown';
   const editConflict =
     !contradictory &&
@@ -140,13 +227,10 @@ async function readJsonResponse(
       byteCount: new TextEncoder().encode(text).byteLength
     });
   }
-  if (isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText: text })) {
-    if (diagnostics)
-      markDiagnosticStage(diagnostics.trace, 'guard', {
-        ...diagnostics.fields,
-        ...cloudflareChallengeDiagnostics(response, text)
-      });
-    throw Object.assign(new LinuxDoCloudflareError(response), cloudflareChallengeDiagnostics(response, text));
+  const challenge = cloudflareChallengeDiagnostics(response, text);
+  if (challenge) {
+    if (diagnostics) markDiagnosticStage(diagnostics.trace, 'guard', { ...diagnostics.fields, ...challenge });
+    throw Object.assign(new LinuxDoCloudflareError(), challenge);
   }
   let data: unknown;
   try {
@@ -225,11 +309,7 @@ export async function loadLinuxDoReplyEditSource({
     !isRecord(post) ||
     post.id !== commentId ||
     String(post.topic_id) !== topicId ||
-    typeof post.post_number !== 'number' ||
-    !Number.isSafeInteger(post.post_number) ||
-    post.post_number <= 1 ||
-    (floor !== undefined && post.post_number !== floor) ||
-    post.can_edit !== true ||
+    !isEditableDiscourseReply(post, floor) ||
     typeof post.raw !== 'string' ||
     !post.raw.trim()
   )
@@ -237,7 +317,21 @@ export async function loadLinuxDoReplyEditSource({
   return post.raw;
 }
 
-export async function runLinuxDoAction({
+type LinuxDoActionOptions = RequestOptions &
+  Pick<LinuxDoReceiptChecks, 'openingPostEdit'> & {
+    request: DiscourseActionRequest;
+    userAgent?: string;
+    csrfToken?: string;
+    readingDiagnostics?: { trace: DiagnosticTrace; topicId: string };
+    onUploadProgress?: (event: UploadProgressEvent) => void;
+    browserFetchIntent?: BrowserFetchIntent;
+  };
+
+export async function runLinuxDoAction(options: LinuxDoActionOptions) {
+  return (await sendLinuxDoAction(options)).data;
+}
+
+async function sendLinuxDoAction({
   request,
   fetcher = fetch,
   signal,
@@ -247,18 +341,10 @@ export async function runLinuxDoAction({
   readingDiagnostics,
   onUploadProgress,
   openingPostEdit,
-  interactionAccepted,
+  interaction,
   browserFetchIntent = { owner: 'write', priority: 'write' }
-}: RequestOptions &
-  LinuxDoReceiptChecks & {
-    request: DiscourseActionRequest;
-    userAgent?: string;
-    csrfToken?: string;
-    readingDiagnostics?: { trace: DiagnosticTrace; topicId: string };
-    onUploadProgress?: (event: UploadProgressEvent) => void;
-    browserFetchIntent?: BrowserFetchIntent;
-  }) {
-  const checks = { openingPostEdit, interactionAccepted };
+}: LinuxDoActionOptions & LinuxDoReceiptChecks) {
+  const checks = { openingPostEdit, interaction };
   const upload = request.method === 'POST' && request.path === '/uploads.json';
   if (upload) onUploadProgress?.({ phase: 'preparing', indeterminate: true });
   const csrfToken =
@@ -339,6 +425,7 @@ export async function runLinuxDoAction({
     if (
       upload &&
       response.status === 422 &&
+      isLinuxDoActionRejection(error) &&
       isRecord(data) &&
       Array.isArray(data.errors) &&
       data.errors.some((item) => typeof item === 'string' && item.trim())
@@ -346,5 +433,5 @@ export async function runLinuxDoAction({
       Object.assign(error, { uploadOutcome: 'rejected' });
     throw error;
   }
-  return data;
+  return { data, status: response.status };
 }

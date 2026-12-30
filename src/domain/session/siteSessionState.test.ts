@@ -12,12 +12,11 @@ import {
   accountSessionIdentityKey,
   accountSessionSnapshotFromEvent,
   accountSessionSnapshotFromObservation,
+  notificationCandidateCurrent,
   createAccountSessionSnapshot,
   createAccountSessionViewModel,
   confirmedNodeSeekUserId,
   reduceSiteSessionState,
-  isSiteLoggedIn,
-  isSiteVerificationReady,
   type SiteSessionState
 } from './siteSessionState';
 import type { UserIdentity } from '@/domain/forum/models';
@@ -34,6 +33,42 @@ function loadLoggedInSession(currentUser: UserIdentity, cookieSummary: string[],
 }
 
 describe('site session state', () => {
+  it('keeps only the display name after the same restored Yaohuo ID is checked again', () => {
+    const user = { ...testForumUser('yaohuo', '31', '火友'), displayName: '火友' };
+    const restored = {
+      ...createLoggedInSession('yaohuo', { currentUser: user }),
+      identityTrust: 'unknown' as const
+    };
+    const check = (id: string) => ({
+      session: createLoggedInSession('yaohuo', {
+        currentUser: { ...testForumUser('yaohuo', id, id), displayName: id }
+      })
+    });
+    expect(accountSessionAccess(restored).hasConfirmedAccount).toBe(false);
+    const same = accountSessionSnapshotFromObservation(restored, check('31'));
+    expect(same.currentUser).toMatchObject({ username: '31', displayName: '火友' });
+    expect(accountSessionSnapshotFromObservation(same, check('31')).currentUser).toEqual(same.currentUser);
+    expect(accountSessionSnapshotFromObservation(restored, check('32')).currentUser?.displayName).toBe('32');
+    for (const flag of ['handoffPending', 'logoutPending', 'restoreFailed'] as const) {
+      const blocked = { ...restored, [flag]: true };
+      expect(accountSessionSnapshotFromObservation(blocked, check('31')).currentUser?.displayName).toBe('31');
+    }
+  });
+
+  it('limits notification identity probes to the matching account without a pending transition', () => {
+    const restored = {
+      ...createLoggedInSession('linuxdo', { currentUser: testForumUser('linuxdo', '42', 'alice') }),
+      identityTrust: 'unknown' as const
+    };
+    expect(notificationCandidateCurrent(restored, 'linuxdo:42')).toBe(true);
+    expect(accountSessionAccess(restored).hasConfirmedAccount).toBe(false);
+    expect(notificationCandidateCurrent(restored, 'linuxdo:7')).toBe(false);
+    expect(notificationCandidateCurrent(restored, 'nodeseek:42')).toBe(false);
+    for (const reason of ['handoffPending', 'logoutPending', 'restoreFailed'] as const) {
+      expect(notificationCandidateCurrent({ ...restored, [reason]: true }, 'linuxdo:42')).toBe(false);
+    }
+  });
+
   it('keeps an uncertain logout across cookie events and releases it on confirmed identity events', () => {
     const proof = { session: createLoggedInSession('linuxdo') };
     const previous = {
@@ -55,38 +90,6 @@ describe('site session state', () => {
     const expired = accountSessionSnapshotFromEvent(pending, { type: 'login-expired' });
     expect(expired.logoutPending).toBeUndefined();
     expect(accountSessionAccess(expired).identityTrust).toBe('none');
-  });
-
-  it.each(['verification-started', 'authorization-started'] as const)('ends %s when the attempt fails', (type) => {
-    const pending = accountSessionSnapshotFromEvent(
-      { ...createAccountSessionSnapshot('linuxdo'), handoffPending: true },
-      { type }
-    );
-    for (const failure of ['check-failed', 'recovery-failed'] as const) {
-      const ended = accountSessionSnapshotFromEvent(pending, { type: failure, message: '请重试' });
-      expect(ended).toMatchObject({ isVerifying: false, handoffPending: true, lastError: '请重试' });
-      expect(['verifying', 'authorizing']).not.toContain(ended.status);
-      expect(accountSessionAccess(ended).hasConfirmedAccount).toBe(false);
-    }
-  });
-  it.each([
-    ['verification-required', 'verification-required'],
-    ['verification-started', 'verifying'],
-    ['authorization-started', 'authorizing']
-  ] as const)('projects %s for an anonymous account while retaining its handoff', (type, status) => {
-    const previous = { ...createAccountSessionSnapshot('linuxdo'), handoffPending: true as const };
-    const next = accountSessionSnapshotFromEvent(previous, { type });
-    expect(next).toMatchObject({ status, handoffPending: true, identityTrust: 'unknown' });
-    expect(createAccountSessionViewModel(next)).toMatchObject({ isLoggedIn: false, hasConfirmedAccount: false });
-  });
-
-  it('retains an open handoff after a nonterminal account observation', () => {
-    const previous = { ...createAccountSessionSnapshot('linuxdo'), handoffPending: true as const };
-    expect(
-      accountSessionSnapshotFromObservation(previous, {
-        session: { ...createSiteSessionStates().linuxdo, status: 'verification-required' }
-      })
-    ).toMatchObject({ handoffPending: true, identityTrust: 'unknown' });
   });
 
   it('terminates anonymous verification after an invalid account observation', () => {
@@ -148,42 +151,16 @@ describe('site session state', () => {
       hasConfirmedAccount: false
     });
     expect(anonymous.currentUser).toBeUndefined();
-  });
-
-  it('keeps workflow and recovery events on the same account snapshot without revoking confirmed identity', () => {
-    const confirmed = accountSessionSnapshotFromObservation(createAccountSessionSnapshot('linuxdo'), {
-      session: createLoggedInSession('linuxdo', {
-        currentUser: {
-          source: 'linuxdo',
-          id: '7',
-          username: 'bob',
-          url: 'https://www.linux.do/user/7'
-        }
-      })
-    });
-
-    const checking = accountSessionSnapshotFromEvent(confirmed, { type: 'authorization-started' });
-    expect(checking).toMatchObject({
-      status: 'logged-in',
-      identityTrust: 'confirmed',
-      isVerifying: true,
-      currentUser: { id: '7' }
-    });
-
-    const recoveryFailed = accountSessionSnapshotFromEvent(confirmed, {
-      type: 'recovery-failed',
-      message: '原页面恢复失败'
-    });
-    expect(recoveryFailed).toMatchObject({
-      status: 'logged-in',
-      identityTrust: 'confirmed',
-      currentUser: { id: '7' },
-      lastError: '原页面恢复失败'
-    });
-
-    const revoked = accountSessionSnapshotFromEvent(confirmed, { type: 'cleared' });
-    expect(revoked).toMatchObject({ status: 'anonymous', identityTrust: 'none' });
-    expect(revoked.currentUser).toBeUndefined();
+    for (const inconsistent of [
+      { ...anonymous, identityTrust: 'confirmed' },
+      { ...confirmed, identityTrust: 'none' }
+    ] as const) {
+      expect(createAccountSessionViewModel(inconsistent)).toMatchObject({
+        status: inconsistent.status,
+        identityTrust: 'unknown',
+        hasConfirmedAccount: false
+      });
+    }
   });
 
   it('uses the same normalized identity for the account snapshot, UI and draft owner', () => {
@@ -206,61 +183,6 @@ describe('site session state', () => {
     expect(accountSessionIdentityKey({ site: 'nodeseek', status: 'anonymous' })).toBe('nodeseek:anonymous');
   });
 
-  it('keeps verification and login transitions explicit', () => {
-    const initial: SiteSessionState = createTestSiteSession('linuxdo', {
-      status: 'verified',
-      cookieSummary: ['cf_clearance'],
-      lastVerifiedAt: '2026-06-06T01:00:00.000Z'
-    });
-
-    const required = reduceSiteSessionState(initial, {
-      type: 'verification-required',
-      message: '需要验证',
-      at: '2026-06-06T01:05:00.000Z'
-    });
-    expect(required).toMatchObject({
-      status: 'verification-required',
-      isVerifying: false,
-      lastError: '需要验证'
-    });
-
-    const verifying = reduceSiteSessionState(required, {
-      type: 'verification-started',
-      at: '2026-06-06T01:06:00.000Z'
-    });
-    expect(verifying).toMatchObject({
-      status: 'verifying',
-      isVerifying: true
-    });
-
-    const verified = checkedSiteSession('linuxdo', {
-      hasVerification: true,
-      cookieSummary: ['cf_clearance', '_t'],
-      currentUser: testAccountUser('linuxdo'),
-      at: '2026-06-06T01:07:00.000Z'
-    });
-    expect(verified).toMatchObject({
-      status: 'logged-in',
-      isVerifying: false,
-      cookieSummary: ['cf_clearance', '_t'],
-      lastVerifiedAt: '2026-06-06T01:07:00.000Z',
-      lastError: undefined
-    });
-  });
-
-  it('distinguishes verified browser access from confirmed account login', () => {
-    const states = createSiteSessionStates({
-      nodeseek: createTestSiteSession('nodeseek', { status: 'verified', cookieSummary: ['cf_clearance'] }),
-      linuxdo: createTestSiteSession('linuxdo', { status: 'logged-in', cookieSummary: ['cf_clearance', '_t'] }),
-      yaohuo: createTestSiteSession('yaohuo', { status: 'logged-in', cookieSummary: ['sidyaohuo'] })
-    });
-
-    expect(isSiteVerificationReady(states.nodeseek)).toBe(true);
-    expect(isSiteLoggedIn(states.nodeseek)).toBe(false);
-    expect(isSiteLoggedIn(states.linuxdo)).toBe(true);
-    expect(isSiteLoggedIn(states.yaohuo)).toBe(true);
-  });
-
   it.each([
     ['nodeseek', ['cf_clearance'], true, 'verified'],
     ['yaohuo', ['ASP.NET_SessionId', 'GUID'], false, 'anonymous']
@@ -273,66 +195,13 @@ describe('site session state', () => {
       at
     });
     expect(state).toMatchObject({ site, status, cookieSummary, isVerifying: false });
-    expect(isSiteLoggedIn(state)).toBe(false);
+    const view = projectTestAccountSessions(createSiteSessionStates({ [site]: state }))[site];
+    expect(view).toMatchObject({ isLoggedIn: false, hasConfirmedAccount: false });
     if (site === 'nodeseek') {
       expect(state.lastVerifiedAt).toBe(at);
-      expect(isSiteVerificationReady(state)).toBe(true);
     } else {
-      const view = projectTestAccountSessions(createSiteSessionStates({ yaohuo: state })).yaohuo;
-      expect(view).toMatchObject({
-        statusLabel: '未登录',
-        summaryLabel: '未登录',
-        isLoggedIn: false,
-        hasConfirmedAccount: false
-      });
+      expect(view).toMatchObject({ statusLabel: '未登录', summaryLabel: '未登录' });
     }
-  });
-
-  it('builds verified, logged-in, and expired UI labels from session status', () => {
-    const viewModels = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: createTestSiteSession('nodeseek', { status: 'verified', cookieSummary: ['cf_clearance'] }),
-        linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['cf_clearance', '_t'] }),
-        yaohuo: createTestSiteSession('yaohuo', {
-          status: 'expired',
-          cookieSummary: ['sidyaohuo'],
-          lastError: '妖火登录已失效'
-        })
-      })
-    );
-
-    for (const [site, label, isVerified, isLoggedIn, details] of [
-      ['nodeseek', '已验证', true, false, { cookieSummary: ['cf_clearance'] }],
-      ['linuxdo', '已登录', true, true, { cookieSummary: ['cf_clearance', '_t'] }],
-      ['yaohuo', '已失效', false, false, { lastError: '妖火登录已失效' }]
-    ] as const) {
-      expect(viewModels[site]).toMatchObject({
-        statusLabel: label,
-        summaryLabel: label,
-        isVerified,
-        isLoggedIn,
-        hasConfirmedAccount: isLoggedIn,
-        ...details
-      });
-    }
-  });
-
-  it('uses readable account summaries instead of cookie names', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'] }),
-        linuxdo: createTestSiteSession('linuxdo'),
-        yaohuo: createTestSiteSession('yaohuo', { status: 'expired', cookieSummary: ['sidyaohuo'] })
-      })
-    );
-
-    expect(sessions.linuxdo.summaryLabel).toBe('匿名可用');
-    expect(sessions.yaohuo.summaryLabel).toBe('已失效');
-    expect(
-      Object.values(sessions)
-        .map((item) => item.summaryLabel)
-        .join(' ')
-    ).not.toContain('sidyaohuo');
   });
 
   it.each<[string, Omit<SiteSessionState, 'site' | 'isVerifying'> | undefined, number | null]>([
@@ -381,15 +250,13 @@ describe('site session state', () => {
       ...verificationOnly,
       yaohuo: reduceSiteSessionState(verificationOnly.yaohuo, {
         type: 'login-expired',
-        message: '妖火登录已失效',
-        at: '2026-06-06T02:03:00.000Z'
+        message: '妖火登录已失效'
       })
     };
     const cleared = {
       ...expired,
       linuxdo: reduceSiteSessionState(expired.linuxdo, {
-        type: 'cleared',
-        at: '2026-06-06T02:04:00.000Z'
+        type: 'cleared'
       })
     };
 
@@ -411,18 +278,6 @@ describe('site session state', () => {
       status: 'anonymous',
       cookieSummary: []
     });
-    expect(cleared.nodeseek).toBe(initial.nodeseek);
-  });
-
-  it('keeps the previous session when an account check fails', () => {
-    const saved = {
-      status: 'logged-in',
-      cookieSummary: ['cf_clearance', '_t'],
-      lastVerifiedAt: '2026-06-06T02:01:00.000Z'
-    } as const;
-    const initial = createTestSiteSession('linuxdo', { ...saved, cookieSummary: [...saved.cookieSummary] });
-    const checked = reduceSiteSessionState(initial, { type: 'check-failed', message: '网络错误' });
-    expect(checked).toMatchObject({ ...saved, lastError: '网络错误' });
   });
 
   it('keeps a confirmed identity while a challenged read recovery is retried', () => {

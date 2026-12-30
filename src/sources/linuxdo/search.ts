@@ -1,4 +1,6 @@
-import { withDefaultBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
+import { isCanceledRequest } from '@/platform/network/errors';
+import { pagePosition } from '@/domain/forum/pagination';
+import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import type {
   DiscourseTagOption,
   DiscourseUserOption,
@@ -6,12 +8,8 @@ import type {
   SearchResponse,
   SearchTopic
 } from '@/domain/forum/models';
-import { isRecord, recordText, textContentFromHtml, textExcerptFromPlainText } from '@/domain/forum/html';
-import { stripDiscourseCalloutMarkersFromExcerpt } from '@/domain/forum/callouts';
-import {
-  annotateSourceDiagnosticSummary,
-  sourceDiagnosticSummary
-} from '@/platform/diagnostics/sourceDiagnosticSummary';
+import { isRecord, recordText } from '@/domain/shared/record';
+import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import {
   discourseDisplayName,
   discourseOriginalPoster,
@@ -19,7 +17,7 @@ import {
   discourseUserOptions,
   discourseUsersById
 } from '@/sources/discourse/model';
-import { LINUXDO_BASE_URL as BASE_URL, linuxDoAvatarUrl as avatarUrl, linuxDoRequestError } from './protocol';
+import { LINUXDO_SEARCH_URL, linuxDoAvatarUrl as avatarUrl, linuxDoRequestError } from './protocol';
 import {
   categoryMapForTopics,
   fetchLinuxDoJson,
@@ -41,7 +39,6 @@ export async function searchLinuxDoTags(
     limit?: number;
   } = {}
 ): Promise<DiscourseTagOption[]> {
-  options = withDefaultBrowserFetchIntent(options, 'search', 'foreground');
   const limit = Math.min(8, Math.max(1, Math.floor(options.limit || 8)));
   const data = await fetchLinuxDoJson<Record<string, unknown>>(
     '/tags/filter/search',
@@ -62,7 +59,6 @@ export async function searchLinuxDoUsers(
     limit?: number;
   }
 ): Promise<DiscourseUserOption[]> {
-  options = withDefaultBrowserFetchIntent(options, 'search', 'foreground');
   const term = options.term.trim();
   if (!term) {
     return [];
@@ -88,7 +84,9 @@ async function linuxDoCsrfToken(options: LinuxDoOptions) {
   } catch (error) {
     if (
       options.signal?.aborted ||
-      (typeof error === 'object' && error !== null && 'status' in error && error.status === 429)
+      isCanceledRequest(error) ||
+      sourceErrorFromUnknown('linuxdo', error).kind === 'verification-required' ||
+      (isRecord(error) && error.status === 429)
     )
       throw error;
     return undefined;
@@ -105,7 +103,7 @@ function hasSearchError(value: unknown) {
 async function topicsFromLinuxDoSearchData(
   data: Record<string, unknown>,
   options: LinuxDoOptions
-): Promise<{ items: SearchTopic[]; rawItems: (SearchTopic | null)[]; hasMore: boolean }> {
+): Promise<{ rawItems: (SearchTopic | null)[]; hasMore: boolean }> {
   const grouped = isRecord(data.grouped_search_result) ? data.grouped_search_result : {};
   if ([grouped.error, data.error, data.errors, data.error_type].some(hasSearchError) || data.success === false) {
     const message = linuxDoErrorText(data).trim() || linuxDoErrorText(grouped).trim() || 'linux.do 搜索失败';
@@ -132,34 +130,19 @@ async function topicsFromLinuxDoSearchData(
     const postNumber = Number(post?.post_number);
     const authorData = discourseOriginalPoster(topic, users) || (postNumber === 1 ? post : undefined);
     const blurb = typeof post?.blurb === 'string' && post.blurb.trim() ? post.blurb : '';
-    // A search blurb uses the same HTML conversion as a topic excerpt.
-    const useBlurb = blurb && (topic.excerpt == null || typeof topic.excerpt === 'string');
-    const normalized = normalizeTopic(useBlurb ? { ...topic, excerpt: blurb } : topic, categoryMap, authorData);
+    const normalized = normalizeTopic(blurb ? { ...topic, excerpt: blurb } : topic, categoryMap, authorData);
     if (!normalized) return null;
-    if (!useBlurb)
-      normalized.excerpt = textExcerptFromPlainText(
-        stripDiscourseCalloutMarkersFromExcerpt(blurb ? textContentFromHtml(blurb) : normalized.excerpt)
-      );
     if (!post || !(postNumber > 1)) return normalized;
     const author = discourseDisplayName(post) || recordText(post, 'username');
     const authorAvatar = avatarUrl(post.avatar_template);
     return author || authorAvatar ? { ...normalized, matchedReplyAuthor: { author, authorAvatar } } : normalized;
   });
-  const items = rawItems.filter((topic): topic is SearchTopic => topic !== null);
-  const result = { items, rawItems, hasMore };
-  return annotateSourceDiagnosticSummary(result, {
-    parserVariant: 'discourse-search-page',
-    candidateCount: rows.length,
-    validCount: items.length,
-    droppedCount: Math.max(0, rows.length - items.length),
-    isExpectedEmpty: rows.length === 0
-  });
+  return { rawItems, hasMore };
 }
 
 export async function searchLinuxDo(query: string, options: LinuxDoSearchOptions = {}): Promise<SearchResponse> {
-  options = withDefaultBrowserFetchIntent(options, 'search', 'foreground');
-  const limit = options.limit || 30;
-  const page = options.page || 1;
+  const limit = options.limit;
+  const page = options.page ?? 1;
   const cleanQuery = query.trim();
   if (options.linuxDoAccess?.authenticated !== true) {
     throw Object.assign(new Error('linux.do 匿名搜索由外部浏览器提供'), {
@@ -169,10 +152,12 @@ export async function searchLinuxDo(query: string, options: LinuxDoSearchOptions
       source: 'linuxdo' as const
     });
   }
-  const searchReferer = `${BASE_URL}/search?expanded=true&q=${encodeURIComponent(cleanQuery)}`;
-  const start = Math.max(0, Math.floor((page - 1) * limit));
-  const needed = Math.floor(Math.max(0, (page - 1) * limit) + limit) - start;
-  let originPage = options.continuation?.page ?? 1;
+  if (!pagePosition(page)) return { items: [], errors: {}, hasMore: false, nextPage: null };
+  const searchReferer = `${LINUXDO_SEARCH_URL}?expanded=true&q=${encodeURIComponent(cleanQuery)}`;
+  // 默认整页交付，不跨原站页预取。指定条数的调用方继续按原始条目切窗。
+  const start = limit === undefined ? 0 : Math.max(0, Math.floor((page - 1) * limit));
+  const needed = limit === undefined ? undefined : Math.floor(Math.max(0, (page - 1) * limit) + limit) - start;
+  let originPage = options.continuation?.page ?? (needed === undefined ? page : 1);
   let skip = options.continuation?.offset ?? start;
   let bufferedPage = options.continuation?.bufferedPage;
   let csrfRequest: ReturnType<typeof linuxDoCsrfToken> | undefined;
@@ -180,15 +165,20 @@ export async function searchLinuxDo(query: string, options: LinuxDoSearchOptions
   let consumed = 0;
   let noMatches = false;
   const items: SearchTopic[] = [];
-  while (Number.isFinite(needed) && consumed < needed) {
+  while (needed === undefined || (Number.isFinite(needed) && consumed < needed)) {
     const result =
       bufferedPage ??
       (await topicsFromLinuxDoSearchData(
-        await fetchLinuxDoJson<Record<string, unknown>>('/search', { q: cleanQuery, page: originPage }, options, {
-          referer: searchReferer,
-          csrfToken: await (csrfRequest ??= linuxDoCsrfToken(options)),
-          requireObject: true
-        }),
+        await fetchLinuxDoJson<Record<string, unknown>>(
+          LINUXDO_SEARCH_URL,
+          { q: cleanQuery, page: originPage },
+          options,
+          {
+            referer: searchReferer,
+            csrfToken: await (csrfRequest ??= linuxDoCsrfToken(options)),
+            requireObject: true
+          }
+        ),
         options
       ));
     bufferedPage = undefined;
@@ -199,11 +189,11 @@ export async function searchLinuxDo(query: string, options: LinuxDoSearchOptions
     }
     const offset = Math.min(rawItems.length, skip);
     skip -= offset;
-    const end = Math.min(rawItems.length, offset + needed - consumed);
+    const end = needed === undefined ? rawItems.length : Math.min(rawItems.length, offset + needed - consumed);
     const selected = rawItems.slice(offset, end);
     consumed += selected.length;
     items.push(...selected.filter((topic): topic is SearchTopic => topic !== null));
-    if (consumed === needed) {
+    if (needed === undefined || consumed === needed) {
       if (end < rawItems.length) continuation = { page: originPage, offset: end, bufferedPage: { rawItems, hasMore } };
       else if (hasMore) continuation = { page: originPage + 1, offset: 0 };
       break;
@@ -223,14 +213,11 @@ export async function searchLinuxDo(query: string, options: LinuxDoSearchOptions
     parserVariant: 'discourse-search',
     candidateCount: consumed,
     validCount: items.length,
-    droppedCount: consumed - items.length,
-    isExpectedEmpty: consumed === 0,
-    hasRepeatedCursor: result.nextPage === page
+    isExpectedEmpty: consumed === 0
   });
 }
 
 export async function searchLinuxDoSemantic(query: string, options: LinuxDoOptions = {}): Promise<SearchResponse> {
-  options = withDefaultBrowserFetchIntent(options, 'search', 'foreground');
   const cleanQuery = query.trim();
   if (!cleanQuery) {
     return annotateSourceDiagnosticSummary(
@@ -239,7 +226,6 @@ export async function searchLinuxDoSemantic(query: string, options: LinuxDoOptio
         parserVariant: 'discourse-ai-search',
         candidateCount: 0,
         validCount: 0,
-        droppedCount: 0,
         isExpectedEmpty: true
       }
     );
@@ -250,19 +236,17 @@ export async function searchLinuxDoSemantic(query: string, options: LinuxDoOptio
       q: cleanQuery
     },
     options,
-    { referer: `${BASE_URL}/search?expanded=true&q=${encodeURIComponent(cleanQuery)}`, requireObject: true }
+    { referer: `${LINUXDO_SEARCH_URL}?expanded=true&q=${encodeURIComponent(cleanQuery)}`, requireObject: true }
   );
-  const parsed = await topicsFromLinuxDoSearchData(data, options);
-  const items = parsed.items.map((topic) => ({ ...topic, isAiGenerated: true }));
-  const summary = sourceDiagnosticSummary(parsed);
+  const { rawItems } = await topicsFromLinuxDoSearchData(data, options);
+  const items = rawItems.flatMap((topic) => (topic ? [{ ...topic, isAiGenerated: true }] : []));
   return annotateSourceDiagnosticSummary(
     { items, errors: {}, hasMore: false, nextPage: null },
     {
       parserVariant: 'discourse-ai-search',
-      candidateCount: summary?.candidateCount || items.length,
+      candidateCount: rawItems.length,
       validCount: items.length,
-      droppedCount: summary?.droppedCount || 0,
-      isExpectedEmpty: summary?.isExpectedEmpty === true
+      isExpectedEmpty: rawItems.length === 0
     }
   );
 }

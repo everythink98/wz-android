@@ -8,6 +8,13 @@ export function positiveInteger(value: unknown) {
   return Number.isInteger(number) && number > 0 ? number : undefined;
 }
 
+export function strictPositiveInteger(value: unknown) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return undefined;
+  const id = Number(value);
+  return Number.isSafeInteger(id) ? id : undefined;
+}
+
 export function positiveNumber(value: unknown) {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? number : undefined;

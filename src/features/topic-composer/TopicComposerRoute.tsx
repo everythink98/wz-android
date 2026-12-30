@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as WebBrowser from 'expo-web-browser';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { useIsFocused, usePreventRemove, StackActions, type NavigationAction } from '@react-navigation/native';
@@ -6,8 +6,9 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { Topic } from '@/domain/forum/models';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import {
-  dispatchFocusedRoute,
   goBackFromFocusedRoute,
+  NotificationOpenGuardContext,
+  notificationOpenReceipt,
   openContentSourceSettings
 } from '@/ui/navigation/appRouteActions';
 import { useTopicComposerRouteRuntime } from './TopicComposerRouteRuntime';
@@ -16,18 +17,19 @@ import { TopicComposerScreen } from './TopicComposerScreen';
 import { YaohuoTopicOperationSheet } from '@/ui/controls/YaohuoTopicOperationSheet';
 import { yaohuoTopicOperationHandler } from '@/sources/topicActionGateway';
 import { useQueryClient } from '@tanstack/react-query';
-import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
-import { refreshEditedTopic } from './refreshEditedTopic';
-import { discardYaohuoUserTopics } from '@/platform/query/topicViews';
+import { discardYaohuoUserTopics } from '@/forum/topicViews';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 
 export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps<RootStackParamList, 'TopicComposer'>) {
   const runtime = useTopicComposerRouteRuntime();
+  const notificationOpen = useContext(NotificationOpenGuardContext);
   const queryClient = useQueryClient();
   const runtimeRef = useCommittedRef(runtime);
   const focused = useIsFocused();
   const leaveOwner = useRef({});
+  const [routeLeave] = useState(createListenerSet);
   const getTopRouteKey = useCallback(() => {
     const state = navigation.getState();
     return state.routes[state.index]?.key;
@@ -37,6 +39,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
     const unsubscribe = navigation.addListener('state', ({ data: { state } }) => {
       const next = state.routes[state.index]?.key;
       if (next !== top) {
+        if (top === route.key) routeLeave.notify();
         top = next;
         leaveOwner.current = {};
       }
@@ -45,7 +48,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
       leaveOwner.current = {};
       unsubscribe();
     };
-  }, [getTopRouteKey, navigation]);
+  }, [getTopRouteKey, navigation, route.key, routeLeave]);
   const [entered, setEntered] = useState(() => navigation.getState().routes[0]?.key === route.key);
   useEffect(
     () =>
@@ -64,27 +67,31 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
   );
   const posted = useCallback((topic: Topic) => scheduleExit(StackActions.replace('Topic', { topic })), [scheduleExit]);
   const closeEditor = useCallback(() => scheduleExit(StackActions.pop()), [scheduleExit]);
-  const refreshSavedTopic = useCallback(
-    (ticket: WritableSessionTicket, topicId: string) =>
-      refreshEditedTopic(queryClient, () => runtimeRef.current, ticket, topicId),
-    [queryClient, runtimeRef]
-  );
   const controller = useTopicComposerController({
     runtime,
     intent: route.params,
     active: focused,
+    subscribeRouteLeave: routeLeave.subscribe,
     isRouteFocused: navigation.isFocused,
     onPosted: posted,
-    closeEditor,
-    refreshSavedTopic
+    closeEditor
   });
   usePreventRemove(!exitAction || exitAction.owner !== leaveOwner.current || !focused, ({ data }) => {
     const origin = getTopRouteKey();
     const owner = leaveOwner.current;
+    const receipt = notificationOpenReceipt(data.action);
     void controller.leave().then((allow) => {
-      if (!allow || leaveOwner.current !== owner || getTopRouteKey() !== origin) return;
-      if (origin === route.key) dispatchFocusedRoute(navigation, data.action);
-      else navigation.dispatch(data.action);
+      if (receipt && !notificationOpen?.isCurrent(receipt)) return;
+      if (
+        !allow ||
+        leaveOwner.current !== owner ||
+        getTopRouteKey() !== origin ||
+        (origin === route.key && !navigation.isFocused())
+      ) {
+        if (receipt) notificationOpen?.blocked(receipt);
+        return;
+      }
+      navigation.dispatch(data.action);
     });
   });
   useEffect(() => {

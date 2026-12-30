@@ -4,6 +4,7 @@ import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { createNotificationListReads, NotificationListReadTicket } from './notificationListReads';
 import {
   compatibleNotificationRefreshPrefix,
+  notificationPageCursor,
   retainNotificationSourceChains,
   type NotificationListData,
   type NotificationListPage,
@@ -48,7 +49,7 @@ export function mergeRefreshedNotificationPages(
         failures.set(candidate, {
           pageIndex,
           error,
-          cursor: refreshed.pageParams[pageIndex]?.allCursors?.[candidate] ?? undefined,
+          cursor: notificationPageCursor(refreshed.pageParams[pageIndex], source, candidate) ?? undefined,
           seq: ticket.seq
         });
     }
@@ -64,16 +65,8 @@ export function mergeRefreshedNotificationPages(
       retained.set(candidate, compatibleNotificationRefreshPrefix(cached, fresh, candidate, source === 'all', retry));
     }
   }
-  if (cached && source === 'all' && retained.size) {
-    return replaceEqualDeep(previous, retainNotificationSourceChains(cached, fresh, retained, failures));
-  }
-  if (cached && source !== 'all' && latestRetries.has(source)) {
-    const retainedFrom = retained.get(source) ?? 0;
-    if (!retainedFrom) return cached;
-    return replaceEqualDeep(previous, {
-      pages: [...fresh.pages.slice(0, retainedFrom), ...cached.pages.slice(retainedFrom)],
-      pageParams: [...fresh.pageParams.slice(0, retainedFrom), ...cached.pageParams.slice(retainedFrom)]
-    });
+  if (cached && retained.size) {
+    return replaceEqualDeep(previous, retainNotificationSourceChains(cached, fresh, retained, failures, source));
   }
   return replaceEqualDeep(previous, fresh);
 }

@@ -24,11 +24,14 @@ function matchingQuery(url: URL, expected: URLSearchParams) {
 }
 
 export function yaohuoTopicPageUrl({ mode, topicId, categoryId, page }: YaohuoTopicPage) {
-  if (![topicId, categoryId, page].every((value) => /^[1-9]\d*$/.test(value))) throw new Error('妖火帖子地址无效');
+  // Direct edit links may omit lpage. Keep the same form target when requesting a password.
+  const ids = mode === 'edit' && page === undefined ? [topicId, categoryId] : [topicId, categoryId, page];
+  if (!ids.every((value) => value && /^[1-9]\d*$/.test(value))) throw new Error('妖火帖子地址无效');
   const query: Record<string, string> =
     mode === 'manage'
-      ? { siteid: '1000', classid: categoryId, id: topicId, lpage: page }
-      : { action: 'go', id: topicId, siteid: '1000', classid: categoryId, lpage: page };
+      ? { siteid: '1000', classid: categoryId, id: topicId }
+      : { action: 'go', id: topicId, siteid: '1000', classid: categoryId };
+  if (page !== undefined) query.lpage = page;
   return YAOHUO_URL + routes[mode] + '?' + new URLSearchParams(query).toString();
 }
 
@@ -47,12 +50,11 @@ export function parseYaohuoTopicPage(
       url.pathname.toLowerCase() !== routes[mode].toLowerCase()
     )
       return;
-    const page = {
-      mode,
-      topicId,
-      categoryId: url.searchParams.get('classid') || '',
-      page: url.searchParams.get('lpage') || ''
-    };
+    const categoryId = url.searchParams.get('classid') || '';
+    const index = url.searchParams.get('lpage');
+    if (index === null && mode === 'manage') return;
+    const page: YaohuoTopicPage =
+      index === null ? { mode: 'edit', topicId, categoryId } : { mode, topicId, categoryId, page: index };
     const expected = new URL(yaohuoTopicPageUrl(page)).searchParams;
     if (!matchingQuery(url, expected)) return;
     return page;

@@ -1,5 +1,5 @@
 import type { ReaderMembership } from '@/domain/reader/readerRecordState';
-import { categoryKey, topicKey } from '@/domain/reader/readerData';
+import { categoryKey, topicKey } from './entityKeys';
 import type { Category, FeedResponse, FeedSourcePosition, Reply, Topic } from './models';
 import { shouldUpdateAccessRequirement } from './accessRequirements';
 import { sourceLabel } from './presentation';
@@ -13,7 +13,7 @@ export type SearchSort = 'relevance' | 'time';
 export type LibraryTab = 'favorites' | 'users' | 'history';
 
 export function hasFeedContinuation(states: readonly FeedSourcePosition[]) {
-  return states.some(({ buffer, continuation }) => buffer.length || continuation);
+  return states.some(({ buffer, continuation, failed }) => buffer.length || (continuation && !failed));
 }
 
 export function removeTopic<T extends Topic>(items: T[], target: Pick<Topic, 'source' | 'id'>) {
@@ -79,10 +79,6 @@ function duplicateExternalUrlKey(url: string) {
   return forumTopicPath.test(url) ? '' : url.trim().toLowerCase();
 }
 
-function snapshotUrl(url: string) {
-  return typeof url === 'string' ? url : duplicateExternalUrlKey(url);
-}
-
 // Use a fresh index for one projection. A null position marks a cross-site link
 // folded into another topic: later copies must not change that topic's access.
 export class TopicMerge {
@@ -92,7 +88,7 @@ export class TopicMerge {
 
   constructor(retained: readonly Topic[] = [], pages: readonly (readonly Topic[])[] = []) {
     this.items = [...retained];
-    this.links = retained.map((topic) => snapshotUrl(topic.url));
+    this.links = retained.map((topic) => topic.url);
     // Existing hits keep their positions, including multiple matches for a single topic.
     retained.forEach((topic, index) => {
       const ids = this.idsFor(topic.source);
@@ -143,7 +139,7 @@ export class TopicMerge {
       }
 
       if (this.positions.size === 1 && Array.isArray(this.links)) {
-        this.links.push(snapshotUrl(topic.url));
+        this.links.push(topic.url);
       } else {
         const links = this.indexLinks();
         const url = duplicateExternalUrlKey(topic.url);

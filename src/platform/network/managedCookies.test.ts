@@ -13,6 +13,7 @@ vi.mock('expo-secure-store', () => ({
 
 import {
   clearManagedLoginCookies,
+  observeManagedLogin,
   readManagedCookieHeader,
   setLinuxDoCookieResponseBarrier,
   type ManagedCookieNativeModule
@@ -63,6 +64,68 @@ describe('managed WebView Cookie boundary', () => {
       status: 'error',
       message: 'CookieManager unavailable'
     });
+  });
+
+  it('keeps Yaohuo guests out of parallel account reads and detects a changed second login field', async () => {
+    const account = 'https://www.yaohuo.me/wapindex.aspx?sid=-2';
+    let header = 'sidyaohuo=-2; sidwww=-2; GUID=visitor';
+    const observe = async () => {
+      const session = observeManagedLogin(async () => ({ status: 'ok', header }), 'yaohuo');
+      await session.read(account);
+      return session.ready;
+    };
+    expect(await observe()).toBeUndefined();
+    header = 'sidwww=active';
+    const secondary = await observe();
+    expect(await secondary?.()).toBe(true);
+    header = 'sidyaohuo=-2; SIDYAOHUO=one; sidyaohuo=one';
+    const repeated = await observe();
+    header = 'sidyaohuo=one';
+    expect(await repeated?.()).toBe(true);
+    header = 'sidyaohuo=one; sidwww=two';
+    const matches = await observe();
+    header = 'SIDWWW=two; SIDYAOHUO=one; GUID=renewed';
+    expect(await matches?.()).toBe(true);
+    header = 'sidyaohuo=one; sidwww=renewed';
+    expect(await matches?.()).toBe(false);
+    header = 'sidyaohuo=one; SIDYAOHUO=other';
+    expect(await observe()).toBeUndefined();
+  });
+
+  it('checks the actual feed URL against the original account observation and rejects unrelated origins', async () => {
+    const account = 'https://linux.do/session/current.json';
+    const feed = 'https://linux.do/latest.json';
+    const read = vi.fn(async (url: string) => ({
+      status: 'ok' as const,
+      header: url === feed ? '_t=other' : '_t=first'
+    }));
+    const session = observeManagedLogin(read, 'linuxdo');
+    await session.read(account);
+    const matches = await session.ready;
+    expect(await matches?.()).toBe(true);
+    expect(await matches?.(feed)).toBe(false);
+    expect(read).toHaveBeenLastCalledWith(feed);
+    read.mockResolvedValue({ status: 'ok', header: '_t=first; _forum_session=renewed' });
+    expect(await matches?.(feed)).toBe(true);
+    read.mockResolvedValue({ status: 'ok', header: '_t=first; _t=other' });
+    expect(await matches?.(feed)).toBe(false);
+    read.mockClear();
+    expect(await matches?.('https://example.org/latest.json')).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('requires the whole NodeSeek login to match and fails closed if the exact path cannot be checked', async () => {
+    const account = 'https://www.nodeseek.com/';
+    const read = vi.fn(async () => ({ status: 'ok' as const, header: 'session=one; connect.sid=two==; sid=three' }));
+    const session = observeManagedLogin(read, 'nodeseek');
+    await session.read(account);
+    const matches = await session.ready;
+    read.mockResolvedValue({ status: 'ok', header: 'sid=three; session=one; connect.sid=two==' });
+    expect(await matches?.()).toBe(true);
+    read.mockResolvedValue({ status: 'ok', header: 'session=one; connect.sid=two; sid=three' });
+    expect(await matches?.()).toBe(false);
+    read.mockRejectedValue(new Error('bridge unavailable'));
+    expect(await matches?.()).toBe(false);
   });
 
   it('only exposes an explicit source-scoped login-cookie clear command', async () => {

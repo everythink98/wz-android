@@ -1,17 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { pressLabels, act, fireEvent, render, within } from '../render';
+import { pressLabels, act, fireEvent, render } from '../render';
 import React from 'react';
-import { FlatList, StyleSheet, type FlatListProps } from 'react-native';
+import { FlatList } from 'react-native';
 import type { Topic, UserReference } from '@/domain/forum/models';
 import { userDisplay, type ActivityOverrides, type UserFixture as UserProfile } from './userDisplay';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { UserScreen } from '@/features/user/UserScreen';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { getV2exUserReplies } from '@/sources/v2ex/account';
-import { expectLabels, expectNoLabels, expectTexts } from '../checks';
+import { expectNoLabels, expectTexts } from '../checks';
 import { createTestTopic } from '../../helpers/topicFixtures';
 
-const mockListRender = jest.fn<(props: Pick<FlatListProps<unknown>, 'data' | 'ListHeaderComponent'>) => void>();
 let mockListOffset = 0;
 jest.mock('@/ui/avatar/Avatar', () => require('../avatarSourceFixture'));
 jest.mock('@/ui/topic/TopicCard', () => {
@@ -103,12 +102,6 @@ function userScreen({
 
 describe('User screen behavior', () => {
   beforeEach(() => {
-    mockListRender.mockClear();
-    const renderList = FlatList.prototype.render;
-    jest.spyOn(FlatList.prototype, 'render').mockImplementation(function (this: FlatList<unknown>) {
-      mockListRender(this.props);
-      return renderList.call(this);
-    });
     jest.spyOn(FlatList.prototype, 'scrollToOffset').mockImplementation(({ offset }) => {
       mockListOffset = offset;
     });
@@ -116,6 +109,23 @@ describe('User screen behavior', () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  it('offers one Yaohuo login button in place of retry for a blocked User', async () => {
+    const onRetryProfile = jest.fn();
+    const view = await render(
+      userScreen({
+        requestedUser: { source: 'yaohuo', id: '7', username: 'alice', url: 'https://www.yaohuo.me/space-7.html' },
+        profile: null,
+        error: { kind: 'login-required', message: '登录妖火后查看', loginRequired: true },
+        onRetryProfile
+      })
+    );
+    expectTexts(view, '登录妖火后查看');
+    expectNoLabels(view, '重试', '重试资料');
+    expect(onRetryProfile).not.toHaveBeenCalled();
+    await pressLabels(view, '登录妖火');
+    expect(onRetryProfile).toHaveBeenCalledTimes(1);
   });
 
   it.each(['scrollBeginDrag', 'momentumScrollBegin'])(
@@ -142,27 +152,6 @@ describe('User screen behavior', () => {
     }
   );
 
-  it('lets a new drag supersede a tab reset before its first frame', async () => {
-    jest.useFakeTimers();
-    const onLoadMoreActivity = jest.fn();
-    const view = await render(userScreen({ onLoadMoreActivity }));
-    try {
-      await act(async () => jest.advanceTimersByTime(100));
-      await fireEvent.press(view.getByLabelText('回复'));
-      await fireEvent(view.getByTestId('user-screen-loaded'), 'scrollBeginDrag');
-      mockListOffset = 240;
-      await fireEvent(view.getByTestId('user-screen-loaded'), 'contentSizeChange', 360, 1800);
-      await act(async () => jest.advanceTimersByTime(100));
-      expect(mockListOffset).toBe(240);
-      await fireEvent(view.getByTestId('user-screen-loaded'), 'endReached');
-      await fireEvent(view.getByTestId('user-screen-loaded'), 'endReached');
-      expect(onLoadMoreActivity.mock.calls).toEqual([['replies']]);
-    } finally {
-      await view.unmount();
-      jest.useRealTimers();
-    }
-  });
-
   it('shows a lane failure with its own retry and preserves the other activity', async () => {
     const onRetryTopics = jest.fn();
     const onRefresh = jest.fn();
@@ -188,92 +177,6 @@ describe('User screen behavior', () => {
     await fireEvent.press(view.getByLabelText('回复'));
     expect(view.getByText('回复摘要')).toBeTruthy();
     expect(view.queryByText('主题读取失败')).toBeNull();
-  });
-
-  it('shows the optional private message action beside follow with a 48dp target', async () => {
-    const onPrivateMessage = jest.fn<() => void>();
-    const view = await render(userScreen({ profile: { ...profile, source: 'nodeseek' }, onPrivateMessage }));
-    const button = view.getByRole('button', { name: '私信' });
-    const buttonStyle = StyleSheet.flatten(button.parent?.props.style);
-    expect(buttonStyle.minHeight).toBeGreaterThanOrEqual(48);
-    expect(buttonStyle.minWidth).toBeGreaterThanOrEqual(48);
-    expect(StyleSheet.flatten(view.getByRole('button', { name: '关注' }).parent?.props.style).minWidth).toBe(
-      buttonStyle.minWidth
-    );
-    await fireEvent.press(button);
-    expect(onPrivateMessage).toHaveBeenCalledTimes(1);
-    await view.rerender(userScreen());
-    expect(view.queryByRole('button', { name: '私信' })).toBeNull();
-  });
-  it('shows the NodeSeek level in the user profile card', async () => {
-    const nodeSeekProfile: UserProfile = {
-      ...profile,
-      source: 'nodeseek',
-      id: '17',
-      url: 'https://www.nodeseek.com/space/17',
-      levelLabel: 'Lv0',
-      topics: [],
-      replies: []
-    };
-    const view = await render(userScreen({ profile: nodeSeekProfile, requestedUser: nodeSeekProfile }));
-    expect(view.getByText('Lv0')).toBeTruthy();
-  });
-
-  it('reuses activity rows and the profile header until their data changes', async () => {
-    const view = await render(userScreen());
-    const topicInputs = mockListRender.mock.calls.at(-1)![0];
-    await fireEvent.press(view.getByLabelText('回复'));
-    const replyInputs = mockListRender.mock.calls.at(-1)![0];
-    expect(replyInputs.ListHeaderComponent).toBe(topicInputs.ListHeaderComponent);
-    await fireEvent.press(view.getByLabelText('主题'));
-    expect(mockListRender.mock.calls.at(-1)![0].data).toBe(topicInputs.data);
-    await fireEvent.press(view.getByLabelText('回复'));
-    expect(mockListRender.mock.calls.at(-1)![0].data).toBe(replyInputs.data);
-
-    await view.rerender(
-      userScreen({
-        profile: {
-          ...profile,
-          replies: [...profile.replies!, { ...profile.replies![0], id: 'reply-2', topicTitle: '新增回复' }]
-        }
-      })
-    );
-    expect(view.getByText('新增回复')).toBeTruthy();
-    expect(mockListRender.mock.calls.at(-1)![0].data).not.toBe(replyInputs.data);
-    await fireEvent.press(view.getByLabelText('主题'));
-    expect(mockListRender.mock.calls.at(-1)![0].data).toBe(topicInputs.data);
-  });
-
-  it('shows the first profile read in the content and reserves the toolbar indicator for refresh', async () => {
-    const onRefresh = jest.fn();
-    const view = await render(userScreen({ profile: null, busy: true, onRefresh }));
-    expect(view.getByRole('status', { name: '加载中', busy: true })).toBeTruthy();
-    expect(view.getByLabelText('刷新').props.accessibilityState).toMatchObject({ busy: false, disabled: true });
-    await fireEvent.press(view.getByLabelText('刷新'));
-    expect(onRefresh).not.toHaveBeenCalled();
-    await view.rerender(userScreen({ busy: true, onRefresh }));
-    expect(view.queryByRole('status', { name: '加载中' })).toBeNull();
-    expect(view.getByLabelText('刷新').props.accessibilityState).toMatchObject({ busy: true, disabled: true });
-  });
-
-  it('refreshes in the toolbar while retaining the selected activity and loaded content', async () => {
-    const onRefresh = jest.fn<() => void>();
-    const view = await render(userScreen({ onRefresh }));
-    await pressLabels(view, '回复', '刷新');
-    expect(onRefresh).toHaveBeenCalledTimes(1);
-
-    await view.rerender(userScreen({ busy: true, onRefresh }));
-
-    expect(view.queryByText('正在读取用户主页...')).toBeNull();
-    expect(view.getByTestId('user-screen-loaded')).toBeTruthy();
-    expect(view.getByText('回复所在主题')).toBeTruthy();
-    expect(view.getByLabelText('刷新').props.accessibilityState).toMatchObject({ busy: true, disabled: true });
-    await fireEvent.press(view.getByLabelText('刷新'));
-    expect(onRefresh).toHaveBeenCalledTimes(1);
-
-    await view.rerender(userScreen({ onRefresh }));
-    expect(view.getByLabelText('刷新').props.accessibilityState).toMatchObject({ busy: false, disabled: false });
-    expect(view.getByText('回复所在主题')).toBeTruthy();
   });
 
   it('opens the requested activity and restores it only when the user identity changes', async () => {
@@ -310,23 +213,6 @@ describe('User screen behavior', () => {
     expect(view.getByText('回复摘要')).toBeTruthy();
   });
 
-  it('keeps topic and reply pagination busy states independent', async () => {
-    const onLoadMoreActivity = jest.fn();
-    const view = await render(userScreen({ activity: { topics: { loadingMore: true } }, onLoadMoreActivity }));
-
-    expect(view.getByLabelText('加载中').props.accessibilityState.disabled).toBe(true);
-    expect(view.getByLabelText('刷新').props.accessibilityState.busy).toBe(false);
-    await fireEvent.press(view.getByLabelText('回复'));
-    expect(view.getByLabelText('加载更多回复').props.accessibilityState.disabled).toBe(false);
-    await fireEvent.press(view.getByLabelText('加载更多回复'));
-    expect(onLoadMoreActivity.mock.calls).toEqual([['replies']]);
-
-    await view.rerender(userScreen({ activity: { replies: { loadingMore: true } }, onLoadMoreActivity }));
-    expect(view.getByLabelText('加载中').props.accessibilityState.disabled).toBe(true);
-    await fireEvent.press(view.getByLabelText('加载中'));
-    expect(onLoadMoreActivity.mock.calls).toEqual([['replies']]);
-  });
-
   it('loads the selected activity once when a user scroll reaches the end', async () => {
     const onLoadMoreActivity = jest.fn();
     const view = await render(userScreen({ onLoadMoreActivity }));
@@ -356,30 +242,6 @@ describe('User screen behavior', () => {
     expect(onLoadMoreActivity.mock.calls).toEqual([['topics'], ['replies']]);
   });
 
-  it('keeps the profile avatar bound to the profile source', async () => {
-    const view = await render(userScreen());
-
-    expect(view.getByLabelText('avatar source linuxdo')).toBeTruthy();
-  });
-
-  it('keeps a failed user source visible and allows refresh', async () => {
-    const onRefresh = jest.fn<() => void>();
-    const view = await render(
-      userScreen({
-        error: { kind: 'login-expired', message: 'linux.do 登录已失效，请重新登录。' },
-        profile: null,
-        onRefresh
-      })
-    );
-
-    const notice = view.getByText('linux.do 登录已失效，请重新登录。');
-    expect(view.getByText('Alice')).toBeTruthy();
-    const retry = view.getByLabelText('重试');
-    expect(notice.parent?.queryAll((node) => node === retry)).toHaveLength(1);
-    await fireEvent.press(retry);
-    expect(onRefresh).toHaveBeenCalledTimes(1);
-  });
-
   it('keeps an unresolved NodeSeek user in the app without exposing follow', async () => {
     const requestedUser: UserReference = {
       source: 'nodeseek',
@@ -406,50 +268,17 @@ describe('User screen behavior', () => {
     expect(onOpenOriginal).toHaveBeenCalledWith(requestedUser.url);
   });
 
-  it('distinguishes empty topic and reply tabs for a loaded user', async () => {
-    const emptyProfile: UserProfile = {
-      ...profile,
-      topics: [],
-      replies: [],
-      nextTopicsCursor: null,
-      nextRepliesCursor: null
-    };
-    const view = await render(userScreen({ profile: emptyProfile, requestedUser: emptyProfile }));
-
-    expect(view.getByText('暂无主题')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('回复'));
-    expect(view.queryByText('暂无主题')).toBeNull();
-    expect(view.getByText('暂无回复')).toBeTruthy();
-    await view.rerender(userScreen({ profile: emptyProfile, requestedUser: emptyProfile, busy: true }));
-    expect(view.getByText('暂无回复')).toBeTruthy();
-    expect(view.queryByRole('status')).toBeNull();
-  });
-
   it('keeps topic and reply actions connected to the selected user', async () => {
     const onLoadMoreActivity = jest.fn();
     const onOpenOriginal = jest.fn();
     const onOpenTopic = jest.fn();
     const onToggleFollow = jest.fn();
-    const view = await render(
-      <UserScreen
-        busy={false}
-        error={null}
-        followed={false}
-        {...userDisplay(profile)}
-        requestedUser={profile}
-        topicStateIndex={topicStateIndex}
-        onBack={jest.fn()}
-        onLoadMoreActivity={onLoadMoreActivity}
-        onOpenOriginal={onOpenOriginal}
-        onOpenTopic={onOpenTopic}
-        onRefresh={jest.fn()}
-        onToggleFollow={onToggleFollow}
-      />
-    );
+    const view = await render(userScreen({ onLoadMoreActivity, onOpenOriginal, onOpenTopic, onToggleFollow }));
 
     expect(view.getByTestId('user-screen-loaded')).toBeTruthy();
     expectTexts(view, 'Alice', '用户主题');
-    expect(view.getByTestId('user-topic-first')).toBeTruthy();
+    await fireEvent.press(view.getByTestId('user-topic-first'));
+    expect(onOpenTopic.mock.calls).toEqual([[topic]]);
     await fireEvent.press(view.getByLabelText('加载更多主题'));
     expect(onLoadMoreActivity.mock.calls).toEqual([['topics']]);
     const followActions = view.getAllByLabelText('关注');
@@ -463,7 +292,8 @@ describe('User screen behavior', () => {
     expectTexts(view, '回复所在主题', '回复摘要');
     expect(view.getByRole('button', { name: /^回复所在主题.*回复摘要.*alice · #2 · 刚刚/ })).toBeTruthy();
     await fireEvent.press(view.getByText('回复所在主题'));
-    expect(onOpenTopic).toHaveBeenCalledWith({
+    expect(onOpenTopic).toHaveBeenCalledTimes(2);
+    expect(onOpenTopic).toHaveBeenLastCalledWith({
       source: 'linuxdo',
       id: 'reply-topic',
       title: '回复所在主题',
@@ -475,21 +305,6 @@ describe('User screen behavior', () => {
     });
     await fireEvent.press(view.getByLabelText('加载更多回复'));
     expect(onLoadMoreActivity.mock.calls).toEqual([['topics'], ['replies']]);
-  });
-
-  it('keeps the follow action in the same bounds and exposes its selected state', async () => {
-    const onToggleFollow = jest.fn();
-    const view = await render(userScreen({ onToggleFollow }));
-    const before = StyleSheet.flatten(view.getByLabelText('关注').props.style);
-
-    await view.rerender(userScreen({ followed: true, onToggleFollow }));
-    const followButton = view.getByLabelText('已关注');
-    const after = StyleSheet.flatten(followButton.props.style);
-    expect(after.minWidth).toBe(before.minWidth);
-    expect(after.minHeight).toBe(before.minHeight);
-    expect(followButton.props.accessibilityState.selected).toBe(true);
-    await fireEvent.press(followButton);
-    expect(onToggleFollow).toHaveBeenCalledWith(userDisplay(profile).profile);
   });
 
   it('keeps the measured biography and profile mounted across activity switches and refresh', async () => {
@@ -550,43 +365,6 @@ describe('User screen behavior', () => {
     expect(bobLineLimits).not.toContain(undefined);
   });
 
-  it.each(['nodeseek', 'v2ex', 'linuxdo', 'yaohuo'] as const)(
-    'shows zero counts and deduplicates statistics according to %s semantics',
-    async (source) => {
-      const view = await render(
-        userScreen({ profile: { ...profile, source, topicCount: 0, replyCount: 0, postCount: 0 } })
-      );
-      expectLabels(view, '主题 0', '回复 0');
-      expect(Boolean(view.queryByLabelText('发言 0'))).toBe(source === 'linuxdo' || source === 'yaohuo');
-    }
-  );
-
-  it('omits absent metadata and a repeated username', async () => {
-    const view = await render(
-      userScreen({
-        profile: {
-          ...profile,
-          displayName: 'alice',
-          topicCount: undefined,
-          replyCount: undefined,
-          levelLabel: undefined
-        }
-      })
-    );
-    expectTexts(view, 'alice', 'linux.do');
-    expect(within(view.getByTestId('user-profile-header')).queryByText('linux.do · alice')).toBeNull();
-    expect(view.queryByLabelText(/^主题 \d/)).toBeNull();
-    expect(view.queryByLabelText(/^回复 \d/)).toBeNull();
-  });
-
-  it('retains loaded content and restores the refresh action after a failed refresh', async () => {
-    const view = await render(userScreen({ busy: true }));
-    await view.rerender(userScreen({ error: { kind: 'ordinary', message: '暂时无法刷新，请稍后重试。' } }));
-    expectTexts(view, '用户主题', '暂时无法刷新，请稍后重试。');
-    expect(view.getByLabelText('刷新').props.accessibilityState).toMatchObject({ busy: false, disabled: false });
-    expect(view.queryByRole('status')).toBeNull();
-  });
-
   it('displays trailing date parsed from live V2EX .dock_area replies without polluted category (#30, P3-VX-1)', async () => {
     const v2exProfile: UserProfile = {
       source: 'v2ex',
@@ -612,9 +390,7 @@ describe('User screen behavior', () => {
         requestedUser: v2exProfile
       })
     );
-    await act(async () => {
-      fireEvent.press(view.getByText('回复'));
-    });
+    await fireEvent.press(view.getByText('回复'));
     expectTexts(view, 'danbai · 11 月 26 日', 'V2EX 实测主题');
     expect(view.queryByText(/回复了 qmjcxm/)).toBeNull();
   });

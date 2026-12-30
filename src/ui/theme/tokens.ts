@@ -37,7 +37,7 @@ export interface ReaderTheme {
   favorite: string;
 }
 
-export const LINK_COLOR = '#1677FF';
+const LINK_COLOR = '#1677FF';
 
 export function readerLinkColor(theme: ReaderTheme) {
   return theme.dark ? theme.primary : LINK_COLOR;
@@ -76,9 +76,7 @@ function createTypography(fontFamily: string, size: (points: number) => number) 
     return {
       color,
       fontFamily,
-      fontSize,
-      lineHeight: lineHeight === undefined ? defaultLineHeight(fontSize) : size(lineHeight),
-      includeFontPadding: false
+      ...textSizeStyle(fontSize, lineHeight === undefined ? undefined : size(lineHeight))
     } as const;
   }
 
@@ -205,9 +203,8 @@ function statusToneColor(tone: StatusBadgeTone, theme: ReaderTheme) {
   return theme.primary;
 }
 
-function stableToneIndex(label: string, toneCount: number) {
+function stableToneIndex(text: string, toneCount: number) {
   let hash = 0;
-  const text = label.trim().toLowerCase();
   for (let index = 0; index < text.length; index += 1) {
     hash = (hash * 31 + text.charCodeAt(index)) | 0;
   }

@@ -1,31 +1,59 @@
-import { type FollowedUserRecord, type TopicRecord, userKey } from '@/domain/reader/readerData';
-import { groupLibraryRecordsByTime } from './model/libraryFilters';
+import { topicKey } from '@/domain/forum/entityKeys';
+import type { FollowedUserRow, TopicRecord } from '@/domain/reader/readerData';
+import { groupLibraryRecordsByTime, libraryTimeGroups } from './model/libraryFilters';
 
 export type LibraryListItem =
   | { type: 'section'; key: string; label: string; first: boolean }
   | { type: 'record'; key: string; record: TopicRecord; first: boolean };
-
-export type LibraryDataItem = FollowedUserRecord | LibraryListItem;
-
-function libraryRecordKey(record: TopicRecord) {
-  return `${record.topic.source}:${record.topic.id}`;
+export type LibraryDataItem = FollowedUserRow | LibraryListItem;
+export interface LibraryPage {
+  records: readonly (TopicRecord | FollowedUserRow)[];
 }
 
-export function createLibraryListItems(records: TopicRecord[], now = new Date()): LibraryListItem[] {
+export function libraryDataItemKey(item: LibraryDataItem) {
+  return 'user' in item ? item.storageKey : item.key;
+}
+export function libraryDataItemType(item: LibraryDataItem) {
+  return 'user' in item ? 'user' : item.type;
+}
+
+export function createLibraryListItems(records: TopicRecord[], now = new Date()) {
   const items: LibraryListItem[] = [];
-  for (const section of groupLibraryRecordsByTime(records, now)) {
-    items.push({ type: 'section', key: `section:${section.label}`, label: section.label, first: items.length === 0 });
-    for (const record of section.records) {
-      items.push({ type: 'record', key: libraryRecordKey(record), record, first: items.length === 1 });
-    }
+  for (const { label, records: group } of groupLibraryRecordsByTime(records, now)) {
+    items.push({ type: 'section', key: 'section:' + label, first: !items.length, label });
+    group.forEach((record, index) =>
+      items.push({ type: 'record', record, key: topicKey(record.topic), first: index === 0 })
+    );
   }
   return items;
 }
 
-export function libraryDataItemKey(item: LibraryDataItem) {
-  return 'user' in item ? userKey(item.user) : item.key;
-}
-
-export function libraryDataItemType(item: LibraryDataItem) {
-  return 'user' in item ? 'user' : item.type;
+export function createLibraryPageProjection() {
+  const cache = new WeakMap<LibraryPage, { day: number; items: LibraryListItem[] }>();
+  return (pages: readonly LibraryPage[], localDay: number) => {
+    const groups = new Map<string, LibraryListItem[]>();
+    for (const page of pages) {
+      let saved = cache.get(page);
+      if (saved?.day !== localDay) {
+        saved = {
+          day: localDay,
+          items: createLibraryListItems(
+            page.records.filter((entry): entry is TopicRecord => 'topic' in entry),
+            new Date(localDay)
+          )
+        };
+        cache.set(page, saved);
+      }
+      let group: LibraryListItem[] = [];
+      for (const item of saved.items) {
+        if (item.type === 'section') {
+          group = groups.get(item.label) ?? [];
+          groups.set(item.label, group);
+          if (group.length) continue;
+        }
+        group.push(item.type === 'record' && item.first && group.length > 1 ? { ...item, first: false } : item);
+      }
+    }
+    return libraryTimeGroups.flatMap((label) => groups.get(label) ?? []);
+  };
 }

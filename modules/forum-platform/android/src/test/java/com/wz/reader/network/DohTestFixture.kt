@@ -26,7 +26,37 @@ import okio.ByteString.Companion.decodeBase64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 
+// Exercise the socket dialer independently of browser framing.
+internal abstract class SocketFixtureGateway(host: String = "challenges.cloudflare.com") : DohWebGateway(host) {
+  final override fun serve(
+    target: ProxyTarget, client: Socket, pool: java.util.concurrent.ExecutorService, idleTimeoutMs: Int,
+    accept: () -> Unit, connect: () -> GatewayHandshake
+  ) {
+    val handshake = connect()
+    handshake.first.resolution.currentEch()
+    accept()
+    serve(target, handshake, client, pool, idleTimeoutMs)
+  }
+  abstract fun serve(
+    target: ProxyTarget, connection: GatewayHandshake, client: Socket,
+    pool: java.util.concurrent.ExecutorService, idleTimeoutMs: Int
+  )
+}
+
+internal fun RequestDiagnosticTag.matches(fields: Map<String, Any>) =
+  fields["appSessionId"] == appSessionId && fields["traceId"] == traceId && fields["requestId"] == requestId
+
+internal fun DohResolver.addresses(host: String, port: Int = 80): Sequence<InetAddress> =
+  relayCandidates(host, port, port == 443).map { it.addresses.single() }
+
 abstract class DohTestFixture {
+  // Only the fake challenge host may pass raw tunnel bytes in relay tests.
+  internal val testGateway = object : SocketFixtureGateway("example.invalid") {
+    override fun serve(
+      target: ProxyTarget, connection: GatewayHandshake, client: Socket,
+      pool: java.util.concurrent.ExecutorService, idleTimeoutMs: Int
+    ): Nothing = error("Unexpected connection to a regular site")
+  }
   internal val host = "forum.example"
   internal val profile = EncryptedDnsProfile("https://resolver.example/dns-query".toHttpUrl())
   internal val unknownConfig = byteArrayOf(0, 4, 17, 17, 0, 0)
@@ -96,7 +126,9 @@ abstract class DohTestFixture {
     return HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
   }
 
-  internal fun fixtureSockets(web: MockWebServer, attempts: MutableList<String>, onAttempt: (Int) -> Unit = {}) =
+  internal fun fixtureSockets(
+    web: MockWebServer, attempts: MutableList<String>, firstPort: Int? = null, onAttempt: (Int) -> Unit = {}
+  ) =
     object : SocketFactory() {
       override fun createSocket() = object : Socket(Proxy.NO_PROXY) {
         private var peer: InetAddress? = null
@@ -106,7 +138,8 @@ abstract class DohTestFixture {
           onAttempt(timeout)
           peer = endpoint.address
           if (attempts.last().startsWith("127.")) throw IOException("No relay in fixture")
-          super.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), web.port), timeout)
+          val port = if (firstPort != null && attempts.size == 1) firstPort else web.port
+          super.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), timeout)
         }
       }
       override fun createSocket(host: String, port: Int) = error("unexpected DNS")
@@ -136,4 +169,32 @@ abstract class DohTestFixture {
     (field.get(connection) as okhttp3.internal.http2.Http2Connection)
       .shutdown(okhttp3.internal.http2.ErrorCode.NO_ERROR)
   }
+}
+
+// Isolated OkHttp fixture for socket-level tests with a test CA and a local peer.
+internal fun verificationClient(route: EchTransport): okhttp3.OkHttpClient {
+  val base = OkHttpClient()
+  val tls = EchSocketFactory(base.sslSocketFactory, ::recordEchHandshake) { route }
+  return base.newBuilder()
+    .addInterceptor(DohCallScope)
+    .addInterceptor { chain ->
+      val owner = RouteConnections.ownerOf(chain.call())
+      if (chain.request().url.isHttps && owner.ech === route) DohCallScope.select(owner, chain.request().url)
+      chain.proceed(chain.request())
+    }
+    .addInterceptor(SingleShotUploadInterceptor())
+    .addNetworkInterceptor(SingleShotUploadNetworkGuard())
+    .addNetworkInterceptor(DohCallScope.beforeSend)
+    .sslSocketFactory(tls, requireNotNull(base.x509TrustManager))
+    .hostnameVerifier(DohCallScope.originVerifier(base.hostnameVerifier))
+    .proxy(java.net.Proxy.NO_PROXY)
+    .dns(object : okhttp3.Dns {
+      override fun lookup(hostname: String) = DohCallScope.lookup(route.dns, hostname)
+    })
+    .followRedirects(false)
+    .followSslRedirects(false)
+    // Chromium reads the stream after intercept() returns. A whole-call deadline
+    // cuts off even a progressing script, including time spent queued in WebView.
+    .readTimeout(14, java.util.concurrent.TimeUnit.SECONDS)
+    .build()
 }

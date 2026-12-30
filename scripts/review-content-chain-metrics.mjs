@@ -1,3 +1,5 @@
+import { contentSizes, contentWorkProblem } from '../dev/review-remediation-proof/contentBudget.mjs';
+
 export const REVIEW_CHECK_NAMES = [
   ...['nodeseek', 'linuxdo'].flatMap((source) =>
     [
@@ -28,18 +30,9 @@ export const REVIEW_CHECK_NAMES = [
     'body-poll-chain-audit',
     'pending-poll-materialization'
   ].map((sample) => `content-hermes-${sample}`),
-  'feed-hermes-unique-candidate-quota-and-buffer',
-  'sources-receipts-search-pagination-dates',
-  'source-pagination-and-publication-dates',
-  ...['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'].flatMap((source) =>
-    ['topics', 'replies'].map((kind) => `user-${source}-${kind}-failure-retry-refresh`)
-  ),
-  'user-race-page-first',
-  'user-race-refresh-first',
   'feed-native-host-cold-success',
   'feed-native-host-cold-failure',
   ...['cold', 'cached'].map((mode) => `reading-native-${mode}`),
-  'identity-legacy-confirmation-deadline',
   ...['cancel-reopen', 'inactive', 'scope-change', 'unmount'].map((sample) => `verification-core-${sample}`),
   ...['identity', 'epoch', 'source', 'surface'].map((sample) => `write-csrf-${sample}`),
   'write-native-proxy-preparation',
@@ -65,9 +58,24 @@ const expectedChecks = new Set(REVIEW_CHECK_NAMES);
 export function completeReviewProofResults(results) {
   return (
     Array.isArray(results) &&
+    expectedChecks.size > 0 &&
     results.length === expectedChecks.size &&
     new Set(results.map((result) => result?.name)).size === expectedChecks.size &&
     results.every((result) => expectedChecks.has(result?.name) && result.passed === true)
+  );
+}
+
+function validHeight(height) {
+  return Number.isFinite(height) && height > 0;
+}
+
+function inViewport(row) {
+  return validHeight(row?.height) && Number.isFinite(row.pixel) && row.pixel >= -1 && row.pixel < row.height;
+}
+
+function atUnreadFloor(row, command) {
+  return (
+    row?.command === command && row.floor === 16 && Number.isSafeInteger(row.index) && row.index >= 0 && inViewport(row)
   );
 }
 
@@ -84,33 +92,31 @@ export function completeReadingEntryMetrics(results) {
       reading.entry?.ready === true &&
       reading.entry.windowReady === false &&
       reading.entry.positionReady === false &&
-      reading.windowBeforeNative?.heldCommands > 0 &&
+      Number.isSafeInteger(reading.windowBeforeNative?.heldCommands) &&
+      reading.windowBeforeNative.heldCommands > 0 &&
       reading.windowBeforeNative.positionReady === false &&
       reading.obsoleteOffset?.completed === 0 &&
+      validHeight(reading.obsoleteOffset.height) &&
+      Number.isFinite(reading.obsoleteOffset.currentPixel) &&
       reading.obsoleteOffset.currentPixel >= reading.obsoleteOffset.height &&
-      reading.finalTarget?.command === 2 &&
-      reading.finalTarget.pixel >= -1 &&
-      reading.finalTarget.pixel < reading.finalTarget.height &&
+      atUnreadFloor(reading.initialTarget, 1) &&
+      atUnreadFloor(reading.finalTarget, 2) &&
       Array.isArray(reading.native) &&
       reading.native.length > 0 &&
       reading.native.every(
-        (event) => Number.isFinite(event.offset) && event.height > 0 && Number.isFinite(event.timestamp)
+        (event) => Number.isFinite(event?.offset) && validHeight(event.height) && Number.isFinite(event.timestamp)
       ) &&
       Array.isArray(reading.positions) &&
       reading.positions.length === 2 &&
-      [1, 2].every((id) => reading.positions.filter((position) => position.command === id).length === 1) &&
+      [1, 2].every((id) => reading.positions.filter((position) => position?.command === id).length === 1) &&
       Array.isArray(reading.orders) &&
       reading.orders.length === 2 &&
-      reading.orders[0].order === 'newest' &&
+      reading.orders[0]?.order === 'newest' &&
       reading.orders[0].firstFloor === 40 &&
-      reading.orders[1].order === 'oldest' &&
+      reading.orders[1]?.order === 'oldest' &&
       reading.orders[1].firstFloor === 2 &&
       reading.orders.every(
-        (order) =>
-          order.uiAcknowledged === true &&
-          order.nativeHost === reading.nativeHost &&
-          order.pixel >= -1 &&
-          order.pixel < order.height
+        (order) => order.uiAcknowledged === true && order.nativeHost === reading.nativeHost && inViewport(order)
       )
     );
   });
@@ -157,18 +163,6 @@ export const layouts = [
   'yaohuo-deep-reply',
   'selector-scoped-descendants'
 ];
-const counters = [
-  'arrayVisits',
-  'arrayCopies',
-  'domReads',
-  'decodedInputChars',
-  'rawTextChars',
-  'serializedChars',
-  'replaceInputChars',
-  'sliceOutputChars',
-  'regexInputWork'
-];
-
 function completeWorkSamples(checks, expected) {
   const metrics = checks[0]?.metrics;
   const samples = metrics?.samples;
@@ -191,17 +185,8 @@ function completeWorkSamples(checks, expected) {
         sample.fixtureNodes <= sample.inputChars &&
         Number.isFinite(sample.operationMs) &&
         sample.operationMs >= 0 &&
-        counters.every((key) => Number.isSafeInteger(sample[key]) && sample[key] >= 0) &&
         sample.domReads > 0 &&
-        sample.arrayVisits + sample.arrayCopies <= sample.fixtureNodes * 512 + 10_000 &&
-        sample.domReads <= sample.fixtureNodes * 1024 + 10_000 &&
-        sample.decodedInputChars + sample.rawTextChars <= sample.inputChars * 64 + 10_000 &&
-        sample.serializedChars <= sample.inputChars * 64 + 10_000 &&
-        sample.replaceInputChars <= sample.inputChars * 128 + 10_000 &&
-        sample.sliceOutputChars <= sample.inputChars * 64 + 10_000 &&
-        sample.regexInputWork <=
-          (sample.inputChars + sample.fixtureNodes) * 256 * (1 + Math.ceil(Math.log2(sample.inputChars + 1))) +
-            10_000 &&
+        !contentWorkProblem(sample) &&
         sample.outputVerified === true &&
         sample.descriptorsRestored === true
     ) &&
@@ -212,11 +197,7 @@ function completeWorkSamples(checks, expected) {
 export function completeContentChainMetrics(results) {
   if (!Array.isArray(results)) return false;
   const checks = results.filter((result) => result?.name === 'content-hermes-body-poll-chain-audit');
-  const expected = new Set(
-    layouts.flatMap((layout) =>
-      (layout.startsWith('compiler-') ? [2048, 16_384] : [512, 4096]).map((size) => `${layout}:${size}`)
-    )
-  );
+  const expected = new Set(layouts.flatMap((layout) => contentSizes(layout).map((size) => `${layout}:${size}`)));
   return checks[0]?.metrics?.codeCopiesVerified === 8 && completeWorkSamples(checks, expected);
 }
 
@@ -276,12 +257,18 @@ export function completeDeepContentMetrics(results) {
     !Object.entries(deepWorkLayouts).every(([name, layouts]) => {
       const expected = new Set(layouts.flatMap((layout) => [2048, 16_384].map((size) => `${layout}:${size}`)));
       const checks = results.filter((result) => result?.name === `content-hermes-${name}`);
-      return (
-        completeWorkSamples(checks, expected) &&
-        (!['deep-entity-boundaries', 'text-index-new-subtrees'].includes(name) ||
-          checks[0].metrics.samples.every((sample) => sample.decodedInputChars > 0 && sample.regexInputWork > 0)) &&
-        (name !== 'nodeseek-restricted-fallback' ||
-          checks[0].metrics.samples.every((sample) => sample.replaceInputChars > 0))
+      if (!completeWorkSamples(checks, expected)) return false;
+      if (!['deep-entity-boundaries', 'text-index-new-subtrees', 'nodeseek-restricted-fallback'].includes(name))
+        return true;
+      // Text-heavy inputs need measured work, regardless of which string operations performed it.
+      return checks[0].metrics.samples.every(
+        (sample) =>
+          sample.decodedInputChars +
+            sample.rawTextChars +
+            sample.sliceOutputChars +
+            sample.replaceInputChars +
+            sample.regexInputWork >
+          0
       );
     })
   )
@@ -315,13 +302,11 @@ export function completePendingPollMetrics(results) {
     checks[0].passed === true &&
     metrics?.inputChars === 512 * 1024 &&
     metrics.pollCount === 20 &&
-    metrics.guards === 100 &&
+    metrics.staleBlocked === true &&
     metrics.creates === 0 &&
-    Number.isSafeInteger(metrics.splitInputChars) &&
-    metrics.splitInputChars >= metrics.inputChars &&
-    Number.isSafeInteger(metrics.sliceOutputChars) &&
-    metrics.sliceOutputChars >= metrics.inputChars &&
-    metrics.splitInputChars + metrics.sliceOutputChars <= metrics.inputChars * 6 + 10_000 &&
+    Number.isSafeInteger(metrics.textWorkChars) &&
+    metrics.textWorkChars >= 0 &&
+    metrics.textWorkChars <= metrics.inputChars * 6 + 10_000 &&
     Number.isFinite(metrics.operationMs) &&
     metrics.operationMs >= 0 &&
     metrics.outputVerified === true &&

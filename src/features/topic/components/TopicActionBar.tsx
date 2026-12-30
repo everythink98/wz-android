@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react-native';
 import { alphaColor, type ReaderTheme } from '@/ui/theme/tokens';
 
-export type DetailActionTone = 'danger' | 'favorite' | 'primary' | 'success' | 'warning';
+type DetailActionTone = 'danger' | 'favorite' | 'primary' | 'success' | 'warning';
 
 function topicPrimarySelectedColor(tone: DetailActionTone, theme: ReaderTheme) {
   if (tone === 'danger') return theme.dark ? '#FF5C5C' : '#EB3B3B';

@@ -1,12 +1,16 @@
-import { loginRuntimeDefaults } from './loginRuntimeFixture';
+import { linuxDoSnapshot, confirmFixtureAccounts, loginRuntimeDefaults } from './loginRuntimeFixture';
+import { backgroundRoundTrip } from './testAccountNavigation';
 import * as SecureStore from 'expo-secure-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NavigationContainer, StackActions } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import type { InfiniteData } from '@tanstack/react-query';
+import type { StorePage } from '@/domain/store/catalog';
+import type { StoreOrder } from '@/domain/store/commerce';
 import { navigationRef, pushTopicRoute } from '@/app/appNavigation';
 import { parseTopicOpenLink } from '@/domain/forum/links';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
-import { parseStoreLink, type StoreDestination } from '@/domain/store/store';
+import { parseStoreLink, type StoreEntry } from '@/domain/store/store';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
 import { StoreRoute } from '@/features/store/StoreRoute';
 import { StoreRouteRuntimeProvider } from '@/features/store/StoreRouteRuntime';
@@ -22,13 +26,15 @@ import { actStart } from '../../helpers/actAndWait';
 import { confirmedSessionSnapshot } from '../../helpers/accountSessions';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
-import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 
 jest.mock('react-native-webview', () =>
   require('../webViewMock').createWebViewMock({ defaultTestID: 'reading-webview' })
 );
-jest.mock('@/platform/network/linuxDoLoginInitialization', () => ({
+jest.mock('../../../src/features/account/linuxDoLoginInitialization', () => ({
+  ...jest.requireActual<typeof import('../../../src/features/account/linuxDoLoginInitialization')>(
+    '../../../src/features/account/linuxDoLoginInitialization'
+  ),
   waitForLinuxDoLoginInitialization: async () => true
 }));
 jest.mock('@/platform/android/secureRandom', () => ({
@@ -42,11 +48,11 @@ jest.mock('@/platform/network/managedCookies', () => ({
 }));
 
 const connect =
-  'https://connect.linux.do/oauth2/authorize?client_id=test&state=test&response_type=code&redirect_uri=https%3A%2F%2Fapi1.ldspro.qzz.io%2Fapi%2Fauth%2Fcallback';
+  'https://connect.linux.do/oauth2/authorize?client_id=test&state=test&response_type=code&redirect_uri=https%3A%2F%2Fapi1.ldcstore.com%2Fapi%2Fauth%2Fcallback';
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const callback = 'https://ldcstore.com/auth/callback#ldsp_oauth=' + encode({ c: 'a'.repeat(43), s: 'test', exp: 1 });
 const payment = 'https://credit.linux.do/checkout';
-const shop = 'https://api2.ldspro.qzz.io/api/shop/';
+const shop = 'https://api2.ldcstore.com/api/shop/';
 const user = { id: '7', site: 'linux.do' };
 const token = [
   encode({ alg: 'HS256' }),
@@ -79,7 +85,8 @@ afterEach(() => {
 
 async function mount(
   beforeRequest?: () => Promise<void>,
-  readCurrentNetworkProxyStatus?: () => CurrentNetworkProxyStatus
+  readCurrentNetworkProxyStatus?: () => CurrentNetworkProxyStatus,
+  initialAccount: 'confirmed' | 'restored' = 'confirmed'
 ) {
   const controller = new AbortController();
   const currentUser = jest.fn(async () => forumUser());
@@ -91,7 +98,7 @@ async function mount(
         error_msg: '',
         data: { id: '7', username: 'alice', available_balance: '5', pending_balance: '0' }
       });
-    if (url.startsWith('https://api1.ldspro.qzz.io/api/auth/init?'))
+    if (url.startsWith('https://api1.ldcstore.com/api/auth/init?'))
       return envelope({ auth_url: connect, state: 'test' });
     if (url === shop + 'auth/exchange') return envelope({ token, user });
     if (url === shop + 'auth/verify') return envelope({ authenticated: true, user });
@@ -109,7 +116,8 @@ async function mount(
     throw new Error('unexpected request');
   });
   const notify = jest.fn();
-  await saveAccountSessionSnapshot(seedLinuxDoAccount());
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
+  if (initialAccount === 'restored') appQueryClient.clear();
   let runtime!: ReturnType<typeof useAccountRuntime>;
   function Harness({
     blocked,
@@ -120,7 +128,7 @@ async function mount(
     blocked?: boolean;
     active?: boolean;
     enabled?: boolean;
-    target?: StoreDestination;
+    target?: StoreEntry;
   }) {
     runtime = useAccountRuntime({
       ...loginRuntimeDefaults(),
@@ -146,6 +154,7 @@ async function mount(
               session: runtime.read.accountSessionViewModels.linuxdo,
               sessionEpoch: runtime.read.forumSessionEpochs.linuxdo,
               access: runtime.center.store,
+              readSignal: undefined,
               fetcher,
               notify,
               accountCommand: runtime.center.handleAccountCenterCommand
@@ -169,6 +178,7 @@ async function mount(
   }
   const view = await settleLocalIdentityRestore('linuxdo', () => render(<Harness />, { wrapper: QueryTestWrapper }));
   await waitFor(() => expect(runtime.read.sessionsReady).toBe(true));
+  if (initialAccount === 'confirmed') await confirmFixtureAccounts(() => runtime, 'linuxdo');
   return {
     access: runtime.center.store,
     runtime: () => runtime,
@@ -178,7 +188,7 @@ async function mount(
     readOrder,
     notify,
     view,
-    show: (target?: StoreDestination, active = true) => view.rerender(<Harness target={target} active={active} />),
+    show: (target?: StoreEntry, active = true) => view.rerender(<Harness target={target} active={active} />),
     disable: () => view.rerender(<Harness enabled={false} />),
     block: () => view.rerender(<Harness blocked />)
   };
@@ -217,6 +227,28 @@ async function replaceConnectWithReading() {
 }
 
 describe('LD store windows', () => {
+  it('checks the restored forum account before offering store authorization (STORE-02)', async () => {
+    const { runtime, show, view, currentUser, fetcher } = await mount(undefined, undefined, 'restored');
+    await show({ kind: 'personal' });
+    const check = await view.findByText('核对 L 站账号');
+    expect(runtime().read.accountSessionViewModels.linuxdo).toMatchObject({
+      currentUser: { username: 'alice' },
+      identityTrust: 'unknown',
+      hasConfirmedAccount: false
+    });
+    expect(currentUser).not.toHaveBeenCalled();
+    expect(view.queryByRole('checkbox')).toBeNull();
+
+    currentUser.mockImplementation(async () => Response.json({ current_user: { id: 8, username: 'bob' } }));
+    await fireEvent.press(check);
+    await view.findByText(/使用 L 站账号 @bob/);
+    expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(true);
+    expect(view.getByRole('checkbox', { name: '我已阅读并同意' })).not.toBeChecked();
+    expect(view.getByText('使用 L 站账号连接')).toBeDisabled();
+    expect(fetcher.mock.calls.some(([url]) => url.includes('/auth/') || url.includes('/orders'))).toBe(false);
+    expect(view.queryByTestId('store-connect-webview')).toBeNull();
+  });
+
   it.each([
     { pending: false, disconnect: false },
     { pending: false, disconnect: true },
@@ -269,42 +301,30 @@ describe('LD store windows', () => {
     }
   );
 
-  it('keeps mounted Connect in the background but dismisses it when a topic covers the store', async () => {
-    const app = await mount();
-    const { view, show, fetcher, notify, runtime } = app;
-    const page = await openStoreConnect(app);
-    const lateRedirect = page.props.onMainFrameLoadStart;
-    await show({ kind: 'personal' }, false);
-    expect(view.getByTestId('store-connect-webview', { includeHiddenElements: true })).toBeTruthy();
-    await show({ kind: 'personal' });
-    await openLinkedTopic();
-    expect(view.queryByTestId('store-connect-webview', { includeHiddenElements: true })).toBeNull();
-    await act(async () => lateRedirect({ nativeEvent: { url: callback } }));
-    await waitFor(() => expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('ready'));
-    await act(async () => navigationRef.goBack());
-    await view.findByText('连接士多');
-    expect(fetcher.mock.calls.some(([url]) => url === shop + 'auth/exchange')).toBe(false);
-    expect(notify).not.toHaveBeenCalledWith('请稍后重新连接 LD 士多');
-    await fireEvent.press(view.getByText('连接士多'));
-    await view.findByText('使用 L 站账号连接');
-  });
-
-  it('does not reopen a pending Connect when returning from a linked topic', async () => {
-    const { view, show, currentUser, fetcher } = await mount();
-    await show({ kind: 'personal' });
-    await fireEvent.press(await view.findByRole('checkbox', { name: '我已阅读并同意' }));
-    const identity = Promise.withResolvers<Response>();
-    currentUser.mockImplementationOnce(() => identity.promise);
-    const checks = currentUser.mock.calls.length;
-    await fireEvent.press(view.getByText('使用 L 站账号连接'));
-    await waitFor(() => expect(currentUser).toHaveBeenCalledTimes(checks + 1));
-    await openLinkedTopic();
-    await act(async () => navigationRef.goBack());
-    await act(async () => identity.resolve(forumUser()));
-    expect(fetcher.mock.calls.some(([url]) => url.includes('/auth/init?'))).toBe(false);
-    expect(view.queryByTestId('store-connect-webview', { includeHiddenElements: true })).toBeNull();
-    await view.findByText('连接士多');
-  });
+  it.each(['linked topic', 'background', 'batched background'])(
+    'does not reopen a pending Connect when returning from %s',
+    async (exit) => {
+      const { view, show, currentUser, fetcher } = await mount();
+      await show({ kind: 'personal' });
+      await fireEvent.press(await view.findByRole('checkbox', { name: '我已阅读并同意' }));
+      const identity = Promise.withResolvers<Response>();
+      currentUser.mockImplementationOnce(() => identity.promise);
+      const checks = currentUser.mock.calls.length;
+      await fireEvent.press(view.getByText('使用 L 站账号连接'));
+      await waitFor(() => expect(currentUser).toHaveBeenCalledTimes(checks + 1));
+      if (exit === 'linked topic') {
+        await openLinkedTopic();
+        await act(async () => navigationRef.goBack());
+      } else if (exit === 'background') {
+        await show({ kind: 'personal' }, false);
+        await show({ kind: 'personal' });
+      } else await backgroundRoundTrip();
+      await act(async () => identity.resolve(forumUser()));
+      expect(fetcher.mock.calls.some(([url]) => url.includes('/auth/init?'))).toBe(false);
+      expect(view.queryByTestId('store-connect-webview', { includeHiddenElements: true })).toBeNull();
+      await view.findByText('连接士多');
+    }
+  );
 
   it('lets reading verification take over Connect without an error or a second modal', async () => {
     const { view, notify, resume } = await replaceConnectWithReading();
@@ -382,46 +402,25 @@ describe('LD store windows', () => {
     expect(resume).not.toHaveBeenCalled();
   });
 
-  it('keeps restoration cancelable during the reading handoff after closing an unfinished page', async () => {
-    const { view, release, currentUser, checks, access, controller, resume } = await startReadingHandoff('close');
-    const pending = access.restore(controller.signal);
-    controller.abort();
-    await expect(pending).rejects.toBeInstanceOf(RequestCanceledError);
-    await act(async () => release.resolve());
-    expect(currentUser).toHaveBeenCalledTimes(checks);
-    await fireEvent.press(await view.findByText('核对 L 站账号'));
-    await view.findByText('@alice');
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it('offers a recheck when the source is disabled during reading takeover and enabled again', async () => {
-    const { disable, show, runtime, view, resume } = await replaceConnectWithReading();
-    await disable();
-    jest.mocked(SecureStore.getItemAsync).mockResolvedValueOnce(token);
-    await show({ kind: 'personal' });
-    expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(false);
-    expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('blocked');
-    await fireEvent.press(await view.findByText('核对 L 站账号'));
-    await view.findByText('@alice');
-    expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('ready');
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it('cancels Connect preparation on background without mounting or probing the forum', async () => {
-    const ready = Promise.withResolvers<void>();
-    const { access, controller, runtime, show, currentUser, view } = await mount(() => ready.promise);
-    const ticket = await runtime().write.ensureWritableSession('linuxdo');
-    const { pending } = await actStart(() => access.connect(controller.signal).catch((error: unknown) => error));
-    await waitFor(() => expect(runtime().hosts.surfaces.linuxdo).toBe(true));
-    await show(undefined, false);
-    await act(async () => ready.resolve());
-    expect(view.queryByTestId('store-connect-webview', { includeHiddenElements: true })).toBeNull();
-    await expect(pending).resolves.toBeNull();
-    expect(currentUser).toHaveBeenCalledTimes(1);
-    expect(runtime().write.isWritableSessionTicketCurrent(ticket)).toBe(true);
-    await show();
-    expect(view.queryByTestId('store-connect-webview')).toBeNull();
-  });
+  it.each(['background', 'batched background'])(
+    'cancels Connect preparation on %s without mounting or probing the forum',
+    async (exit) => {
+      const ready = Promise.withResolvers<void>();
+      const { access, controller, runtime, show, currentUser, view } = await mount(() => ready.promise);
+      const ticket = await runtime().write.ensureWritableSession('linuxdo');
+      const { pending } = await actStart(() => access.connect(controller.signal).catch((error: unknown) => error));
+      await waitFor(() => expect(runtime().hosts.surfaces.linuxdo).toBe(true));
+      if (exit === 'batched background') await backgroundRoundTrip();
+      else await show(undefined, false);
+      await act(async () => ready.resolve());
+      expect(view.queryByTestId('store-connect-webview', { includeHiddenElements: true })).toBeNull();
+      await expect(pending).resolves.toBeNull();
+      expect(currentUser).toHaveBeenCalledTimes(1);
+      expect(runtime().write.isWritableSessionTicketCurrent(ticket)).toBe(true);
+      await show();
+      expect(view.queryByTestId('store-connect-webview')).toBeNull();
+    }
+  );
 
   it.each(['online', 'offline', 'background redirect', 'background error'] as const)(
     'checks the original order only after the forum handoff succeeds (cashier exit: %s)',
@@ -433,12 +432,11 @@ describe('LD store windows', () => {
       await fireEvent.press(await view.findByText('陶瓷杯'));
       await fireEvent.press(await view.findByText('继续支付'));
       const page = await view.findByTestId('store-payment-webview');
-      const cachedOrders = () =>
-        appQueryClient.getQueryCache().findAll({
-          queryKey: ['forum', 'linuxdo', 'ldc-store'],
-          predicate: (query) => query.queryKey.includes('orders') && query.queryKey.includes('buyer')
-        });
-      expect(cachedOrders()).toHaveLength(1);
+      const hasOrderList = () =>
+        appQueryClient
+          .getQueriesData<InfiniteData<StorePage<StoreOrder>>>({ queryKey: forumQueryKeys.source('linuxdo') })
+          .some(([, data]) => data?.pages?.some((page) => page.items?.some((item) => item.orderNo === order.orderNo)));
+      expect(hasOrderList()).toBe(true);
       const readsBeforeClose = readOrder.mock.calls.length;
       const handoff = Promise.withResolvers<Response>();
       const checks = currentUser.mock.calls.length;
@@ -454,7 +452,7 @@ describe('LD store windows', () => {
         else await fireEvent(page, 'error', { nativeEvent: { url: payment, code: -11, description: 'SSL error' } });
       }
       await waitFor(() => expect(currentUser).toHaveBeenCalledTimes(checks + 1));
-      expect(cachedOrders()).toHaveLength(1);
+      expect(hasOrderList()).toBe(true);
       expect(view.queryByText('连接 LD 士多')).toBeNull();
       expect(view.queryByText('核对 L 站账号')).toBeNull();
       expect(readOrder).toHaveBeenCalledTimes(readsBeforeClose);
@@ -462,13 +460,13 @@ describe('LD store windows', () => {
         await act(async () => handoff.resolve(forumUser()));
         await view.findByText(/请先核对支付状态/);
         expect(readOrder).toHaveBeenCalledTimes(readsBeforeClose + 1);
-        expect(cachedOrders()).toHaveLength(1);
+        expect(hasOrderList()).toBe(true);
         return;
       }
       await act(async () => handoff.reject(new Error('offline')));
       await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(false));
       if (background) await show(orders);
-      expect(cachedOrders()).toHaveLength(0);
+      expect(hasOrderList()).toBe(false);
       expect(view.queryByText('刷新订单')).toBeNull();
       expect(readOrder).toHaveBeenCalledTimes(readsBeforeClose);
       const retry = Promise.withResolvers<Response>();
@@ -485,21 +483,6 @@ describe('LD store windows', () => {
       expect(view.queryByTestId('store-payment-webview')).toBeNull();
     }
   );
-
-  it('can recheck the forum after Connect closes offline without replaying the authorization', async () => {
-    const { view, show, currentUser, runtime, fetcher } = await mount();
-    await show({ kind: 'catalog' });
-    await fireEvent.press(await view.findByRole('checkbox', { name: '我已阅读并同意' }));
-    await fireEvent.press(view.getByText('使用 L 站账号连接'));
-    await view.findByTestId('store-connect-webview');
-    currentUser.mockRejectedValueOnce(new Error('offline'));
-    await fireEvent.press(view.getByLabelText('关闭'));
-    await fireEvent.press(await view.findByText('核对 L 站账号'));
-    await view.findByText('使用 L 站账号连接');
-    expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(true);
-    expect(fetcher.mock.calls.filter(([url]) => url.includes('/auth/init?'))).toHaveLength(1);
-    expect(fetcher.mock.calls.some(([url]) => url === shop + 'auth/exchange')).toBe(false);
-  });
 
   it.each(['credit', 'packet'] as const)(
     'waits for the closing %s document before restoring the store',
@@ -575,53 +558,13 @@ describe('LD store windows', () => {
       expect(await pending).toBeInstanceOf(reason.startsWith('abort') ? RequestCanceledError : StoreAccessError);
       expect(view.queryByTestId('store-connect-webview')).toBeNull();
       expect(runtime().write.isWritableSessionTicketCurrent(ticket)).toBe(true);
-      expect((await loadAccountSessionSnapshot('linuxdo'))?.identityTrust).toBe('confirmed');
+      const stored = await loadAccountSessionSnapshot('linuxdo');
+      expect(stored).toMatchObject({ identityTrust: 'unknown', currentUser: { username: 'alice' } });
+      expect(stored?.handoffPending).toBeUndefined();
       expect(fetcher.mock.calls.filter(([url]) => url === 'https://linux.do/session/current.json').length).toBe(1);
       expect(barrier.mock.calls.at(-1)?.[0]).toBe(false);
     }
   );
-
-  it.each(['fragment', 'replaceState'] as const)(
-    'settles the current Connect page after a %s change without accepting late finishes from older pages',
-    async (change) => {
-      const { access, controller, view } = await mount();
-      const { pending } = await actStart(() => access.connect(controller.signal).catch((error: unknown) => error));
-      const page = await view.findByTestId('store-connect-webview');
-      const current = 'https://connect.linux.do/login';
-      await fireEvent(page, 'mainFrameLoadStart', { nativeEvent: { url: current } });
-      for (const url of [connect, connect + '#old', 'https://linux.do/login']) {
-        await fireEvent(page, 'loadStart', { nativeEvent: { url } });
-        await fireEvent(page, 'loadEnd', { nativeEvent: { url } });
-        expect(view.getByText('正在打开授权页…')).toBeTruthy();
-      }
-      const url = change === 'fragment' ? current + '#confirm' : 'https://connect.linux.do/login/confirm?step=2';
-      if (change === 'replaceState') await fireEvent(page, 'loadStart', { nativeEvent: { url } });
-      await fireEvent(page, 'loadEnd', { nativeEvent: { url } });
-      expect(view.queryByText('正在打开授权页…')).toBeNull();
-      expect(view.getByTestId('store-connect-webview')).toBe(page);
-      await fireEvent.press(view.getByLabelText('关闭'));
-      await expect(pending).resolves.toBeNull();
-    }
-  );
-
-  it('keeps Connect open after an older navigation is cancelled and rejects a current load error', async () => {
-    const { access, controller, view } = await mount();
-    const { pending } = await actStart(() => access.connect(controller.signal).catch((error: unknown) => error));
-    const page = await view.findByTestId('store-connect-webview');
-    const url = 'https://linux.do/login';
-    await fireEvent(page, 'mainFrameLoadStart', { nativeEvent: { url } });
-    const preventDefault = jest.fn();
-    const event = { nativeEvent: { url: connect, code: -3, description: 'net::ERR_ABORTED' }, preventDefault };
-    await fireEvent(page, 'error', event);
-    expect(preventDefault).toHaveBeenCalledTimes(1);
-    await fireEvent(page, 'error', { nativeEvent: event.nativeEvent });
-    await fireEvent(page, 'loadEnd', event);
-    expect(view.getByText('正在打开授权页…')).toBeTruthy();
-    await fireEvent(page, 'error', { ...event, nativeEvent: { ...event.nativeEvent, url } });
-    expect(preventDefault).toHaveBeenCalledTimes(1);
-    expect(await pending).toBeInstanceOf(StoreAccessError);
-    expect(view.queryByTestId('store-connect-webview')).toBeNull();
-  });
 
   it('reports a cashier failure to the order screen and hands cookies back before returning', async () => {
     const { access, controller, runtime, view } = await mount();
@@ -659,6 +602,74 @@ describe('LD store windows', () => {
     expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('ready');
   });
 
+  it('accepts only one outstanding Connect approval and does not exchange a rejected approval', async () => {
+    const { access, view, controller, fetcher } = await mount();
+    const { pending } = await actStart(() => access.connect(controller.signal).catch((error: unknown) => error));
+    const page = await view.findByTestId('store-connect-webview');
+    const url = 'https://connect.linux.do/oauth2/approve/example';
+    await act(() => page.props.onLoadEnd({ nativeEvent: { url: connect } }));
+    const navigate = page.props.onShouldStartLoadWithRequest;
+    await act(() => {
+      expect(navigate({ url, isTopFrame: true })).toBe(true);
+      expect(navigate({ url, isTopFrame: true })).toBe(false);
+      page.props.onMainFrameLoadStart({ nativeEvent: { url } });
+      expect(navigate({ url, isTopFrame: true })).toBe(false);
+    });
+    expect(view.getByText('正在等待授权结果…')).toBeTruthy();
+    await act(() => page.props.onHttpError({ nativeEvent: { url, statusCode: 400 } }));
+    expect(await pending).toMatchObject({ message: expect.stringContaining('HTTP 400') });
+    expect(fetcher.mock.calls.some(([url]) => url === shop + 'auth/exchange')).toBe(false);
+  });
+
+  it.each(['before', 'after'] as const)(
+    'rejects Connect HTTP 400 %s the main-frame start without a navigation request',
+    async (order) => {
+      const { access, view, controller, fetcher, currentUser } = await mount();
+      const { pending } = await actStart(() => access.connect(controller.signal).catch((error: unknown) => error));
+      const page = await view.findByTestId('store-connect-webview');
+      await fireEvent(page, 'loadEnd', { nativeEvent: { url: connect } });
+      const { onHttpError, onMainFrameLoadStart, onLoadEnd } = page.props;
+      const checks = currentUser.mock.calls.length;
+      const url = 'https://connect.linux.do/oauth2/approve/example';
+      const reject = () => onHttpError({ nativeEvent: { url, statusCode: 400 } });
+      if (order === 'before') {
+        await act(reject);
+        expect(view.getByTestId('store-connect-webview')).toBe(page);
+      }
+      await act(() => {
+        onMainFrameLoadStart({ nativeEvent: { url } });
+        if (order === 'after') reject();
+        onLoadEnd({ nativeEvent: { url } });
+        onMainFrameLoadStart({ nativeEvent: { url: callback } });
+      });
+      expect(view.queryByTestId('store-connect-webview')).toBeNull();
+      expect(await pending).toMatchObject({ message: expect.stringContaining('HTTP 400') });
+      expect(currentUser).toHaveBeenCalledTimes(checks + 1);
+      expect(fetcher.mock.calls.some(([url]) => url === shop + 'auth/exchange')).toBe(false);
+    }
+  );
+
+  it('keeps deferred Connect failures and late callbacks inside the closed authorization', async () => {
+    const { access, view, controller } = await mount();
+    const { pending } = await actStart(() => access.connect(controller.signal));
+    const page = await view.findByTestId('store-connect-webview');
+    const { onHttpError, onMainFrameLoadStart } = page.props;
+    const url = 'https://connect.linux.do/oauth2/approve/example';
+    await act(() => onHttpError({ nativeEvent: { url, statusCode: 400 } }));
+    await fireEvent.press(view.getByLabelText('关闭'));
+    await expect(pending).resolves.toBeNull();
+    const { pending: reopened } = await actStart(() => access.connect(controller.signal));
+    const current = await view.findByTestId('store-connect-webview');
+    await act(() => {
+      onMainFrameLoadStart({ nativeEvent: { url } });
+      onHttpError({ nativeEvent: { url, statusCode: 400 } });
+      current.props.onMainFrameLoadStart({ nativeEvent: { url } });
+    });
+    expect(view.getByText('正在等待授权结果…')).toBeTruthy();
+    await fireEvent.press(view.getByLabelText('关闭'));
+    await expect(reopened).resolves.toBeNull();
+  });
+
   it('holds exchange until the Connect page unmounts and the forum handoff settles, then opens a separate cashier', async () => {
     const { access, runtime, view, controller, fetcher } = await mount();
     const { pending } = await actStart(() => access.connect(controller.signal));
@@ -667,9 +678,21 @@ describe('LD store windows', () => {
     expect(runtime().hosts.surfaces.linuxdo).toBe(true);
     expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('blocked');
     expect(page.props.source.uri).toBe(connect);
+    expect(page.props.androidNavigationAllowedOrigins).toContain('https://api1.ldcstore.com');
     expect(page.props.injectedJavaScript).toBeUndefined();
     expect(page.props.onMessage).toBeUndefined();
     const intercept = page.props.onShouldStartLoadWithRequest;
+    const approval = { url: 'https://connect.linux.do/oauth2/approve/example', isTopFrame: true };
+    const relay = { url: 'https://api1.ldcstore.com:443/api/auth/callback?code=test&state=test', isTopFrame: true };
+    await act(() => {
+      expect(intercept(approval)).toBe(true);
+      expect(intercept(relay)).toBe(true);
+      page.props.onMainFrameLoadStart({ nativeEvent: relay });
+      expect(intercept(approval)).toBe(false);
+    });
+    await fireEvent(page, 'loadEnd', { nativeEvent: relay });
+    expect(intercept(approval)).toBe(false);
+    expect(intercept({ url: 'https://api1.ldcstore.com/api/auth/other', isTopFrame: true })).toBe(false);
     expect(intercept({ url: callback, isTopFrame: false })).toBe(false);
     expect(intercept({ url: payment, isTopFrame: true })).toBe(false);
     const released = Promise.withResolvers<void>();

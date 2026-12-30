@@ -1,10 +1,11 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect } from 'react';
+import { useDraftState } from '@/ui/hooks/useDraftState';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { focusManager, useQueryClient } from '@tanstack/react-query';
 import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import { errorMessage } from '@/platform/network/errors';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
-import type { ScopedVisit } from '@/ui/hooks/useScopedVisit';
+import { subscribeBackground, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { refreshAfterNotificationWrite, useNotificationRouteRuntime } from './NotificationRouteRuntime';
 
 type MarkAllRun = {
@@ -13,26 +14,22 @@ type MarkAllRun = {
 };
 
 export function useNotificationMarkAll(
-  source: NotificationSource | null,
+  source: Exclude<NotificationSource, 'yaohuo'> | null,
   visit: ScopedVisit,
   isRouteFocused: () => boolean
 ) {
   const runtime = useNotificationRouteRuntime();
   const queryClient = useQueryClient();
-  const active = useRef<MarkAllRun | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [operation, active, setOperation] = useDraftState<MarkAllRun | null>(null);
   const cancel = useCallback(() => {
     const run = active.current;
     if (!run) return;
-    active.current = null;
+    setOperation(null);
     run.controller.abort();
-    setBusy(false);
-  }, []);
+  }, [active, setOperation]);
   useLayoutEffect(() => {
     if (!source || !visit.isCurrent()) return;
-    const unsubscribe = focusManager.subscribe((focused) => {
-      if (!focused) cancel();
-    });
+    const unsubscribe = subscribeBackground(cancel);
     return () => {
       unsubscribe();
       cancel();
@@ -45,19 +42,20 @@ export function useNotificationMarkAll(
     const identityKey = runtime.identityKeys[source];
     if (!identityKey) return;
     const sessionEpoch = runtime.sessionEpochs[source];
-    const run: MarkAllRun = { phase: 'confirming', controller: new AbortController() };
-    active.current = run;
+    const controller = new AbortController();
+    const confirmation: MarkAllRun = { phase: 'confirming', controller };
+    setOperation(confirmation);
     const cancelConfirmation = () => {
-      if (active.current === run && run.phase === 'confirming') cancel();
+      if (active.current === confirmation) cancel();
     };
     const submit = async () => {
-      if (active.current !== run || run.phase !== 'confirming' || !current()) return;
-      run.phase = 'submitting';
-      setBusy(true);
+      if (active.current !== confirmation || !current()) return;
+      const run: MarkAllRun = { phase: 'submitting', controller };
+      setOperation(run);
       try {
         const result = await runtime.gateway.markAllRead(source, {
           expectedIdentityKey: identityKey,
-          signal: run.controller.signal,
+          signal: controller.signal,
           expectedSessionEpoch: sessionEpoch,
           dispatchState: { mayHaveSent: false }
         });
@@ -70,12 +68,9 @@ export function useNotificationMarkAll(
           void runtime.openAccountSurface(source, message, { kind: 'website', isCurrent: current });
         } else runtime.notify(message);
       } finally {
-        if (active.current === run) {
-          active.current = null;
-          setBusy(false);
-        }
+        if (active.current === run) setOperation(null);
         // A canceled write may already have reached the site. Reconcile without resubmitting it.
-        await refreshAfterNotificationWrite(queryClient, runtime.refreshSnapshots, {
+        await refreshAfterNotificationWrite(queryClient, runtime, {
           source,
           identityKey,
           sessionEpoch
@@ -86,9 +81,9 @@ export function useNotificationMarkAll(
       '全部标记为已读',
       `将 ${sourceCatalog[source].label} ${source === 'linuxdo' ? '现有通知' : '现有消息'}全部标记为已读？`,
       { text: '确认', onPress: () => void submit() },
-      { onDismiss: cancelConfirmation, signal: run.controller.signal }
+      { onDismiss: cancelConfirmation, signal: controller.signal }
     );
-  }, [cancel, isRouteFocused, queryClient, runtime, source, visit]);
+  }, [active, cancel, isRouteFocused, queryClient, runtime, source, visit, setOperation]);
 
-  return { markAll, markAllBusy: busy };
+  return source ? { source, busy: operation?.phase === 'submitting', onPress: markAll } : undefined;
 }

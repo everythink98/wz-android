@@ -20,6 +20,7 @@ import { recordMediaBudgetTimeout } from '@/platform/media/mediaPlaybackDiagnost
 import { TopicAudioSessionProvider } from './TopicAudioSession';
 import { TopicSvgPlayback } from './TopicSvgPlayback';
 import { MediaPlaybackSession, MediaPlaybackSessionContext } from '@/platform/media/mediaPlaybackSession';
+import { UNMANAGED_MEDIA_ADMISSION } from '@/ui/content/mediaAdmission';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { lastOriginalImageDisplay, OriginalImageUpgradeBoundary } from '@/platform/media/originalImageLoading';
@@ -134,7 +135,6 @@ class TopicBodyMediaCoordinator {
   private active: boolean;
   private automaticallyRetriedIdentities = new Set<string>();
   private cancelCount = 0;
-  private diagnosticFinished = false;
   private diagnosticSession: TopicBodyMediaDiagnosticSession | undefined;
   private displayCount = 0;
   private displayedRows = new Set<string>();
@@ -181,12 +181,10 @@ class TopicBodyMediaCoordinator {
   constructor(
     { active, paused, photoPrefetch, visibleRowKeys, viewportRowKeys }: CoordinatorGate,
     diagnosticSession?: TopicBodyMediaDiagnosticSession,
-    onDiagnosticFinish?: TopicBodyMediaAggregateReporter,
     runtimeGeneration = 0
   ) {
     this.active = active;
     this.diagnosticSession = diagnosticSession;
-    this.onDiagnosticFinish = onDiagnosticFinish;
     this.paused = paused;
     this.runtimeGeneration = runtimeGeneration;
     this.photoPrefetch = photoPrefetch;
@@ -414,23 +412,42 @@ class TopicBodyMediaCoordinator {
     this.firstRowElapsedMs = Math.max(0, Math.floor(elapsedMs));
   }
 
-  private canRetry(entry: TopicBodyMediaEntry) {
-    return entry.state.phase === 'failed' && !this.explicitlyRetriedIdentities.has(entry.requestIdentity);
+  // A playing track can outlive its row. Its failure still uses the same manual retry budget.
+  failDetachedAudio = (requestIdentity: string) => {
+    if (this.disposed) return;
+    this.errorCount += 1;
+    this.updateIdentity(requestIdentity, 'error');
+    this.recompute();
+  };
+
+  failureFor(requestIdentity: string) {
+    return this.failedIdentities.get(requestIdentity)?.failure ?? null;
+  }
+
+  canRetry(requestIdentity: string) {
+    return !this.explicitlyRetriedIdentities.has(requestIdentity);
   }
 
   retry(key: string, attemptId: string) {
     const entry = this.entries.get(key);
-    if (!entry || attemptId !== this.attemptIdFor(entry) || !this.canRetry(entry)) return;
+    if (
+      !entry ||
+      entry.state.phase !== 'failed' ||
+      attemptId !== this.attemptIdFor(entry) ||
+      !this.canRetry(entry.requestIdentity)
+    )
+      return false;
     this.explicitlyRetriedIdentities.add(entry.requestIdentity);
-    this.updateIdentity(entry, 'retry');
+    this.updateIdentity(entry.requestIdentity, 'retry', entry);
     this.recompute();
+    return true;
   }
 
   dispose() {
     if (this.disposed) return;
     this.cancelCount += this.runningByIdentity.size;
-    this.finishDiagnosticAggregate();
     this.disposed = true;
+    this.finishDiagnosticAggregate();
     this.waiting = undefined;
     this.recomputeScheduled = false;
     this.replaceTimer(null);
@@ -454,21 +471,24 @@ class TopicBodyMediaCoordinator {
     const { automaticRetry, requestIdentity } = entry;
     if (automaticRetry && !this.automaticallyRetriedIdentities.has(requestIdentity)) {
       this.automaticallyRetriedIdentities.add(requestIdentity);
-      this.updateIdentity(entry, 'retry');
+      this.updateIdentity(requestIdentity, 'retry', entry);
     } else {
-      this.updateIdentity(entry, failure);
+      this.updateIdentity(requestIdentity, failure, entry);
     }
   }
 
-  private updateIdentity(owner: TopicBodyMediaEntry, outcome: 'retry' | NonNullable<TopicBodyMediaFailure>) {
-    const { requestIdentity } = owner;
+  private updateIdentity(
+    requestIdentity: string,
+    outcome: 'retry' | NonNullable<TopicBodyMediaFailure>,
+    owner?: TopicBodyMediaEntry
+  ) {
     if (outcome === 'retry') {
       this.retryCount += 1;
       this.failedIdentities.delete(requestIdentity);
     } else {
       this.failedIdentities.set(requestIdentity, {
         failure: outcome,
-        lastDisplay: owner.kind === 'original' ? lastOriginalImageDisplay(requestIdentity) : undefined
+        lastDisplay: owner?.kind === 'original' ? lastOriginalImageDisplay(requestIdentity) : undefined
       });
     }
     // One request owns the retry budget. Healthy displayed copies keep their attachments.
@@ -484,8 +504,6 @@ class TopicBodyMediaCoordinator {
   }
 
   private finishDiagnosticAggregate() {
-    if (this.diagnosticFinished) return;
-    this.diagnosticFinished = true;
     const session = this.diagnosticSession;
     const reporter = this.onDiagnosticFinish;
     if (!session || !reporter) return;
@@ -548,7 +566,7 @@ class TopicBodyMediaCoordinator {
     };
     entry.listener({
       admitted,
-      canRetry: this.canRetry(entry),
+      canRetry: !!failure && this.canRetry(entry.requestIdentity),
       playing,
       attachmentKey: `${entry.key}:attachment:${entry.attachmentRevision}`,
       attemptId: this.attemptIdFor(entry),
@@ -888,6 +906,7 @@ export function TopicBodyMediaCoordinatorProvider({
   ...props
 }: Omit<CoordinatorGate, 'visibleRowKeys'> & {
   children: ReactNode;
+  playbackIdentity?: string;
   diagnosticSession?: TopicBodyMediaDiagnosticSession;
   onDiagnosticFinish?: TopicBodyMediaAggregateReporter;
   onDisplayedRowsChange?: (rows: ReadonlySet<string>) => void;
@@ -916,27 +935,34 @@ function TopicBodyMediaCoordinatorSessionProvider({
   onDiagnosticFinish,
   onDisplayedRowsChange,
   paused,
+  playbackIdentity,
   photoPrefetch,
   runtimeGeneration,
   visibleRowKeys,
   viewportRowKeys
 }: CoordinatorGate & {
   children: ReactNode;
+  playbackIdentity?: string;
   diagnosticSession?: TopicBodyMediaDiagnosticSession;
   onDiagnosticFinish?: TopicBodyMediaAggregateReporter;
   onDisplayedRowsChange?: (rows: ReadonlySet<string>) => void;
   runtimeGeneration: number;
 }) {
   const createResources = useLatestCallback(() => ({
+    playbackIdentity,
     playback: new MediaPlaybackSession(),
     coordinator: new TopicBodyMediaCoordinator(
       { active, paused, photoPrefetch, visibleRowKeys, viewportRowKeys },
       diagnosticSession,
-      undefined,
       runtimeGeneration
     )
   }));
-  const [{ playback, coordinator }, setResources] = useState(createResources);
+  const [resources, setResources] = useState(createResources);
+  const { playback, coordinator } = resources;
+  if (resources.playbackIdentity !== playbackIdentity) {
+    // Row recycling keeps players alive, but they belong to a single media identity.
+    setResources({ coordinator, playbackIdentity, playback: new MediaPlaybackSession() });
+  }
   const currentCoordinatorRef = useCommittedRef(coordinator);
   const onDiagnosticFinishRef = useCommittedRef(onDiagnosticFinish);
   const reportCurrentDiagnostic = useCallback(
@@ -974,7 +1000,12 @@ function TopicBodyMediaCoordinatorSessionProvider({
   return (
     <TopicBodyMediaCoordinatorContext.Provider value={coordinator}>
       <MediaPlaybackSessionContext.Provider value={playback}>
-        <TopicAudioSessionProvider active={active} paused={paused} runtimeGeneration={runtimeGeneration}>
+        <TopicAudioSessionProvider
+          active={active}
+          onDetachedError={coordinator.failDetachedAudio}
+          paused={paused}
+          runtimeGeneration={runtimeGeneration}
+        >
           <TopicBodyPlaybackEnabledContext.Provider value={active && !paused}>
             {children}
           </TopicBodyPlaybackEnabledContext.Provider>
@@ -1045,19 +1076,14 @@ export function useTopicSvgPlayback() {
 }
 
 const UNMANAGED_MEDIA_LEASE = {
-  admitted: true,
-  canRetry: false,
+  ...UNMANAGED_MEDIA_ADMISSION,
   playing: true,
-  attachmentKey: 'unmanaged',
-  attemptId: 'unmanaged',
-  failure: null,
-  progress: (_value: number) => undefined,
-  retry: () => undefined,
-  settle: (_outcome: TopicBodyMediaOutcome) => undefined
+  attachmentKey: 'unmanaged'
 } as const;
 
 export function useTopicBodyMediaLease({
   automaticRetry = true,
+  bindAudio,
   enabled = true,
   groupPhotoKey,
   kind,
@@ -1065,6 +1091,7 @@ export function useTopicBodyMediaLease({
   requestIdentity
 }: {
   automaticRetry?: boolean;
+  bindAudio?: (release: () => void) => void;
   enabled?: boolean;
   kind: TopicBodyMediaKind;
   groupPhotoKey?: string;
@@ -1078,20 +1105,34 @@ export function useTopicBodyMediaLease({
     () => `${rowKey}\u0000${kind}\u0000${requestIdentity}\u0000${registrationId}`,
     [kind, registrationId, requestIdentity, rowKey]
   );
+  // Unselected audio cards share the request's retry budget without joining the loading queue.
+  const failure = kind === 'audio' && !enabled ? (coordinator?.failureFor(requestIdentity) ?? null) : null;
+  const canRetry = !!failure && !!coordinator?.canRetry(requestIdentity);
   const idleSnapshot = useMemo<TopicBodyMediaSnapshot>(
     () => ({
       admitted: false,
-      canRetry: false,
+      canRetry,
       playing: false,
       attachmentKey: `${key}:attachment:0`,
       attemptId: `${key}:0`,
-      failure: null
+      failure
     }),
-    [key]
+    [canRetry, failure, key]
   );
   const descriptor = useMemo(
-    () => ({ automaticRetry, coordinator, enabled, groupPhotoKey, key, kind, priority, requestIdentity, rowKey }),
-    [automaticRetry, coordinator, enabled, groupPhotoKey, key, kind, priority, requestIdentity, rowKey]
+    () => ({
+      automaticRetry,
+      bindAudio,
+      coordinator,
+      enabled,
+      groupPhotoKey,
+      key,
+      kind,
+      priority,
+      requestIdentity,
+      rowKey
+    }),
+    [automaticRetry, bindAudio, coordinator, enabled, groupPhotoKey, key, kind, priority, requestIdentity, rowKey]
   );
   const [registeredSnapshot, setRegisteredSnapshot] = useState<{
     descriptor: typeof descriptor;
@@ -1099,28 +1140,29 @@ export function useTopicBodyMediaLease({
     snapshot: TopicBodyMediaSnapshot;
   }>(() => ({ descriptor, registration: null, snapshot: idleSnapshot }));
   const snapshot =
-    !enabled || (coordinator && !rowKey)
-      ? idleSnapshot
-      : registeredSnapshot.descriptor === descriptor && registeredSnapshot.registration?.active
-        ? registeredSnapshot.snapshot
-        : idleSnapshot;
+    registeredSnapshot.descriptor === descriptor && registeredSnapshot.registration?.active
+      ? registeredSnapshot.snapshot
+      : idleSnapshot;
   useEffect(() => {
     if (!coordinator || !rowKey || !enabled) return undefined;
     const registration = { active: true };
     const unregister = coordinator.register(descriptor, (nextSnapshot) => {
       if (registration.active) setRegisteredSnapshot({ descriptor, registration, snapshot: nextSnapshot });
     });
-    return () => {
+    const release = () => {
+      if (!registration.active) return;
       registration.active = false;
       unregister();
     };
+    descriptor.bindAudio?.(release);
+    return release;
   }, [coordinator, descriptor, enabled, rowKey]);
   const { attemptId } = snapshot;
   const actions = useMemo(
     () => ({
       settle: (outcome: TopicBodyMediaOutcome) => coordinator?.settle(key, attemptId, outcome),
       progress: (value: number) => coordinator?.progress(key, attemptId, value),
-      retry: () => coordinator?.retry(key, attemptId)
+      retry: () => coordinator?.retry(key, attemptId) ?? false
     }),
     [coordinator, key, attemptId]
   );

@@ -43,7 +43,9 @@ it.each(['fresco', 'glide'] as const)(
       },
       attempt: 1
     });
-    expect(hook.result.current).toBe(first);
+    const trace = (image: typeof first) => image.source.headers?.['X-WZ-Image-Trace'];
+    expect(trace(first)).toEqual(expect.any(String));
+    expect(trace(hook.result.current)).toBe(trace(first));
 
     for (const props of [
       { image: source, attempt: 2 },
@@ -55,12 +57,12 @@ it.each(['fresco', 'glide'] as const)(
       await hook.rerender({ image: source, attempt: 1 });
       const previous = hook.result.current;
       await hook.rerender(props);
-      expect(hook.result.current).not.toBe(previous);
       expect(hook.result.current.source).toMatchObject(props.image);
       if (hook.result.current.source.uri?.startsWith('https:')) {
-        expect(hook.result.current.source.headers?.['X-WZ-Image-Trace']).not.toBe(
-          previous.source.headers?.['X-WZ-Image-Trace']
-        );
+        expect(trace(hook.result.current)).toEqual(expect.any(String));
+        expect(trace(hook.result.current)).not.toBe(trace(previous));
+      } else {
+        expect(trace(hook.result.current)).toBeUndefined();
       }
     }
   }

@@ -56,15 +56,11 @@ export function buildYaohuoMessageReplyRequest({
 }
 
 function cleanPositiveInteger(value: string | number, name: string) {
-  const text = String(value).trim();
-  if (!/^\d+$/.test(text)) {
+  const text = String(value).trim().replace(/^0+/, '');
+  if ((typeof value === 'number' && !Number.isSafeInteger(value)) || !/^[1-9]\d*$/.test(text)) {
     throw new Error(`${name} 不正确`);
   }
-  const number = Number(text);
-  if (!Number.isInteger(number) || number <= 0) {
-    throw new Error(`${name} 不正确`);
-  }
-  return String(number);
+  return text;
 }
 
 function cleanRequiredText(value: string, message: string) {
@@ -123,8 +119,6 @@ function yaohuoDeleteUrl(deletePath: string, expected?: YaohuoDeleteTarget) {
     throw new Error('妖火删除目标与当前回复不一致');
   }
   url.searchParams.delete('sid');
-  url.protocol = 'https:';
-  url.hostname = 'www.yaohuo.me';
   return { url, topicId, replyId };
 }
 

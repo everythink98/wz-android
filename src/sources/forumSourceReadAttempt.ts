@@ -14,12 +14,11 @@ type ForumReadResponseEvidence = {
   diagnosticFields: DiagnosticFields;
 };
 
-type AcceptedForumReadEvidence = ForumReadResponseEvidence & { state: 'accepted' };
+type AcceptedForumReadEvidence = ForumReadResponseEvidence & { state: 'accepted'; submitted?: Promise<void> };
 
 type CollectingSourceEvidence = {
   phase: 'collecting';
   source: Source;
-  aggregate?: ForumSourceReadAggregateAttempt;
   eligibility: Set<() => boolean>;
   evidence: ForumReadResponseEvidence[];
 };
@@ -28,21 +27,24 @@ type ForumSourceReadAttempt = {
   state: CollectingSourceEvidence | { phase: 'settled' };
 };
 
-type ForumSourceReadAttemptSettlement = {
-  eligibility: readonly (() => boolean)[];
-  evidence: readonly AcceptedForumReadEvidence[];
-};
+type AcceptRead = (current: () => boolean) => Promise<void>;
+export type DeferReadRecovery = (accept: AcceptRead) => void;
+export type PreparedRead<T> = { page: T; accept?: AcceptRead };
 
-type ForumSourceReadAggregateAttempt = {
-  state: { phase: 'collecting'; settlements: ForumSourceReadAttemptSettlement[] } | { phase: 'settled' };
-};
+// The provider page and its recovery travel together, even when a new home
+// request takes over a read that started under an earlier account snapshot.
+export async function prepareForumRead<T>(load: (defer: DeferReadRecovery) => Promise<T>): Promise<PreparedRead<T>> {
+  let accept: AcceptRead | undefined;
+  const page = await load((commit) => {
+    accept = commit;
+  });
+  return { page, accept };
+}
 
 const FORUM_SOURCE_READ_ATTEMPT = Symbol('wz.forumSourceReadAttempt');
-const FORUM_SOURCE_READ_AGGREGATE_ATTEMPT = Symbol('wz.forumSourceReadAggregateAttempt');
 const FORUM_SOURCE_READ_ELIGIBILITY = Symbol('wz.forumSourceReadEligibility');
 
 type ForumSourceReadRequestInit = RequestInit & {
-  [FORUM_SOURCE_READ_AGGREGATE_ATTEMPT]?: ForumSourceReadAggregateAttempt;
   [FORUM_SOURCE_READ_ELIGIBILITY]?: () => boolean;
   [FORUM_SOURCE_READ_ATTEMPT]?: ForumSourceReadAttempt;
 };
@@ -94,13 +96,6 @@ export function registerForumReadResponseEvidence(
         ordinal: evidence.ordinal
       });
     return false;
-  }
-  const aggregate = (init as ForumSourceReadRequestInit | undefined)?.[FORUM_SOURCE_READ_AGGREGATE_ATTEMPT];
-  if (aggregate) {
-    if (collection.aggregate && collection.aggregate !== aggregate) {
-      return false;
-    }
-    collection.aggregate = aggregate;
   }
   const inheritedEligibility = (init as ForumSourceReadRequestInit | undefined)?.[FORUM_SOURCE_READ_ELIGIBILITY];
   if (inheritedEligibility) {
@@ -163,25 +158,13 @@ function safelyCheckEligibility(isEligible: () => boolean) {
   }
 }
 
-async function commitForumReadEvidence(
-  settlement: ForumSourceReadAttemptSettlement,
-  aggregateIsEligible?: () => boolean
-) {
-  for (const evidence of settlement.evidence) {
-    if (
-      (aggregateIsEligible && !safelyCheckEligibility(aggregateIsEligible)) ||
-      !settlement.eligibility.every(safelyCheckEligibility)
-    ) {
-      if (evidence.kind === 'fallback') recordEvidenceDecision(evidence, 'ineligible');
-      break;
-    }
-    try {
-      if (evidence.kind === 'fallback') recordEvidenceDecision(evidence, 'evidence-commit');
-      await evidence.commit();
-    } catch (error) {
-      recordEvidenceDecision(evidence, 'failed', { reason: normalizeDiagnosticReason(error) });
-      // A parsed WebView result remains usable even when runtime recovery fails.
-    }
+async function commitEvidence(evidence: AcceptedForumReadEvidence) {
+  try {
+    if (evidence.kind === 'fallback') recordEvidenceDecision(evidence, 'evidence-commit');
+    await evidence.commit();
+  } catch (error) {
+    recordEvidenceDecision(evidence, 'failed', { reason: normalizeDiagnosticReason(error) });
+    // A parsed WebView result remains usable even when runtime recovery fails.
   }
 }
 
@@ -196,50 +179,12 @@ export function withForumSourceReadEligibility(fetcher: Fetcher, isEligible: () 
   };
 }
 
-export async function runForumSourceReadAggregateAttempt<T>(
-  fetcher: Fetcher,
-  read: (scopedFetcher: Fetcher, scopeFetcher: (sourceFetcher: Fetcher) => Fetcher) => Promise<T>,
-  isEligible: () => boolean
-): Promise<T> {
-  const settlements: ForumSourceReadAttemptSettlement[] = [];
-  const aggregate: ForumSourceReadAggregateAttempt = { state: { phase: 'collecting', settlements } };
-  const scopeFetcher =
-    (sourceFetcher: Fetcher): Fetcher =>
-    (input, init) =>
-      sourceFetcher(input, {
-        ...init,
-        [FORUM_SOURCE_READ_AGGREGATE_ATTEMPT]: aggregate
-      } as ForumSourceReadRequestInit);
-  const scopedFetcher = scopeFetcher(fetcher);
-  let result: T;
-  try {
-    result = await read(scopedFetcher, scopeFetcher);
-  } catch (error) {
-    aggregate.state = { phase: 'settled' };
-    for (const settlement of settlements) {
-      for (const evidence of settlement.evidence)
-        if (evidence.kind === 'fallback')
-          recordEvidenceDecision(evidence, 'aggregate-failed', { reason: normalizeDiagnosticReason(error) });
-    }
-    throw error;
-  }
-  aggregate.state = { phase: 'settled' };
-  for (const settlement of settlements) {
-    if (!safelyCheckEligibility(isEligible)) {
-      for (const evidence of settlement.evidence)
-        if (evidence.kind === 'fallback') recordEvidenceDecision(evidence, 'ineligible');
-      break;
-    }
-    await commitForumReadEvidence(settlement, isEligible);
-  }
-  return result;
-}
-
 export async function runForumSourceReadAttempt<T>(
   source: Source,
   fetcher: Fetcher,
   read: (scopedFetcher: Fetcher) => Promise<T>,
-  isEligible: () => boolean
+  isEligible: () => boolean,
+  defer?: DeferReadRecovery
 ): Promise<T> {
   const collection: CollectingSourceEvidence = {
     phase: 'collecting',
@@ -271,20 +216,27 @@ export async function runForumSourceReadAttempt<T>(
     (evidence): evidence is AcceptedForumReadEvidence => evidence.state === 'accepted'
   );
   const acceptedFallbacks = accepted.filter((evidence) => evidence.kind === 'fallback');
-  const evidenceToCommit = acceptedFallbacks.length
-    ? acceptedFallbacks
-    : accepted.filter((evidence) => evidence.kind === 'direct');
-  const sortedEvidence = evidenceToCommit.sort((left, right) => left.ordinal - right.ordinal);
-  const settlement = { eligibility: [...collection.eligibility], evidence: sortedEvidence };
-  if (collection.aggregate) {
-    const parent = collection.aggregate.state;
-    if (parent.phase === 'collecting') {
-      parent.settlements.push(settlement);
-      for (const evidence of sortedEvidence)
-        if (evidence.kind === 'fallback') recordEvidenceDecision(evidence, 'aggregate-pending');
+  const evidenceToCommit = acceptedFallbacks.length ? acceptedFallbacks : accepted;
+  if (!evidenceToCommit.length) return result;
+  const sorted = evidenceToCommit.sort((left, right) => left.ordinal - right.ordinal);
+  const gates = [...collection.eligibility];
+  const accept: AcceptRead = async (current) => {
+    for (const evidence of sorted) {
+      if (!safelyCheckEligibility(current) || !gates.every(safelyCheckEligibility)) {
+        if (evidence.kind === 'fallback') recordEvidenceDecision(evidence, 'ineligible');
+        return;
+      }
+      // A second consumer may arrive while the first commit is still running.
+      await (evidence.submitted ??= commitEvidence(evidence));
     }
-    return result;
-  }
-  await commitForumReadEvidence(settlement);
+    // A retained first page can outlive the request, route and recovery context.
+    sorted.length = 0;
+    gates.length = 0;
+  };
+  if (defer) {
+    for (const evidence of sorted)
+      if (evidence.kind === 'fallback') recordEvidenceDecision(evidence, 'aggregate-pending');
+    defer(accept);
+  } else await accept(() => true);
   return result;
 }

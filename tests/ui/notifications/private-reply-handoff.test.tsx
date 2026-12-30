@@ -1,4 +1,5 @@
-import './mockMessageReplySheet';
+import { nonEmptyRichSnapshot } from '../topic/replySnapshot';
+import { bridge, readyEditor, answerEditorSnapshot } from '../topic/composerEvents';
 import {
   changeReplyDraft,
   detailFor,
@@ -6,6 +7,7 @@ import {
   mockAlertCancel,
   mockRunLinuxDoAction,
   seedAndRenderReply,
+  submitReplyDraft,
   setupTopicActions
 } from '../topic/topicActionsFixture';
 import { renderNotificationDetail, notification, notificationGateway, routeRuntime } from './notificationRouteFixture';
@@ -18,18 +20,39 @@ import { act, fireEvent, waitFor } from '../render';
 
 setupTopicActions();
 
+async function openPrivateEditor(
+  conversationId: string,
+  overrides: Partial<ReturnType<typeof notificationGateway>>,
+  writableScope?: { identityKey: string; sessionEpoch: number }
+) {
+  const identityKey = writableScope?.identityKey ?? 'linuxdo:123';
+  const item: ForumNotification = {
+    ...notification,
+    id: `private-topic:${conversationId}`,
+    kind: 'private-message',
+    source: 'linuxdo',
+    unread: false,
+    target: { type: 'private-conversation', conversationId }
+  };
+  const runtime = routeRuntime(
+    notificationGateway({
+      loadDetail: async () => ({ notification: item, title: '会话', messages: [], reply: { format: 'markdown' } }),
+      ...overrides
+    })
+  );
+  runtime.activeSources = ['linuxdo'];
+  runtime.identityKeys = { linuxdo: identityKey };
+  runtime.identitySignature = identityKey;
+  if (writableScope) runtime.composer.ensureWritableSession = async () => ({ source: 'linuxdo', ...writableScope });
+  const view = await renderNotificationDetail(runtime, { notification: item, identityKey });
+  await fireEvent.press(await view.findByLabelText('回复私信'));
+  await readyEditor(view);
+  return { view, runtime, item };
+}
+
 it.each(['success', 'challenge'])(
   'delivers a shared poll lookup to the topic after the originating message unmounts (%s)',
   async (outcome) => {
-    const identityKey = 'linuxdo:123';
-    const item: ForumNotification = {
-      ...notification,
-      id: 'private-topic:9',
-      kind: 'private-message',
-      source: 'linuxdo',
-      unread: false,
-      target: { type: 'private-conversation', conversationId: '9' }
-    };
     const pending = Promise.withResolvers<void>();
     const rules = { groups: [], canUseStaffResults: false };
     const loadLinuxDoPollCapabilities = jest.fn(async (_identity: string, signal?: AbortSignal) => {
@@ -38,18 +61,8 @@ it.each(['success', 'challenge'])(
       if (outcome === 'challenge') throw new LinuxDoCloudflareError();
       return rules;
     });
-    const runtime = routeRuntime(
-      notificationGateway({
-        loadDetail: async () => ({ notification: item, title: '会话', messages: [], reply: { format: 'markdown' } }),
-        loadLinuxDoPollCapabilities
-      })
-    );
-    runtime.activeSources = ['linuxdo'];
-    runtime.identityKeys = { linuxdo: identityKey };
-    runtime.identitySignature = identityKey;
-    const view = await renderNotificationDetail(runtime, { notification: item, identityKey });
-    await fireEvent.press(await view.findByLabelText('回复私信'));
-    await fireEvent.press(view.getByLabelText('测试加载投票能力'));
+    const { runtime, view } = await openPrivateEditor('9', { loadLinuxDoPollCapabilities });
+    await bridge(view, 'REQUEST_HOST_ACTION', { requestId: 'poll', action: 'load-linuxdo-poll-capabilities' });
     await waitFor(() => expect(loadLinuxDoPollCapabilities).toHaveBeenCalledTimes(1));
 
     const fetcher = jest.fn<typeof fetch>();
@@ -72,32 +85,14 @@ it.each(['success', 'challenge'])(
 it('sends one linux.do PM across the message and topic entries, even after clearing reads', async () => {
   const scope = { identityKey: 'linuxdo:123', sessionEpoch: 0 };
   const body = '同一私信会话的回复';
-  const item: ForumNotification = {
-    ...notification,
-    id: 'private-topic:42',
-    kind: 'private-message',
-    source: 'linuxdo',
-    unread: false,
-    target: { type: 'private-conversation', conversationId: '42' }
-  };
   const response = Promise.withResolvers<{ kind: 'unconfirmed'; message: string }>();
   const replyToConversation = jest.fn<ReturnType<typeof notificationGateway>['replyToConversation']>(
     () => response.promise
   );
-  const runtime = routeRuntime(
-    notificationGateway({
-      loadDetail: async () => ({ notification: item, title: '会话', messages: [], reply: { format: 'markdown' } }),
-      replyToConversation
-    })
-  );
-  runtime.activeSources = ['linuxdo'];
-  runtime.identityKeys = { linuxdo: scope.identityKey };
-  runtime.identitySignature = scope.identityKey;
-  runtime.composer.ensureWritableSession = async () => ({ source: 'linuxdo', ...scope });
-  const view = await renderNotificationDetail(runtime, { notification: item, identityKey: scope.identityKey });
-  await fireEvent.press(await view.findByLabelText('回复私信'));
-  await fireEvent.changeText(view.getByLabelText('私信回复内容'), body);
-  await fireEvent.press(view.getByLabelText('测试发送私信'));
+  const { item, view } = await openPrivateEditor('42', { replyToConversation }, scope);
+  await bridge(view, 'SNAPSHOT', { snapshot: nonEmptyRichSnapshot(1, body) });
+  await fireEvent.press(view.getByLabelText('发送回复'));
+  await answerEditorSnapshot(view, body);
   await waitFor(() =>
     expect(replyToConversation).toHaveBeenCalledWith(expect.objectContaining({ target: item.target }), body, {
       expectedIdentityKey: scope.identityKey,
@@ -112,8 +107,8 @@ it('sends one linux.do PM across the message and topic entries, even after clear
   const fetcher = jest.fn<typeof fetch>();
   const { hook } = await seedAndRenderReply({ topicDetail, fetcher });
   const alert = mockAlertCancel();
-  await changeReplyDraft(hook, body);
-  await act(() => hook.result.current.actions.submitReply());
+  const snapshot = await changeReplyDraft(hook, body);
+  await submitReplyDraft(hook, snapshot);
   expect(alert).not.toHaveBeenCalled();
   expect(hook.result.current.topicSession.state.replyContent).toBe(body);
   expect(fetcher).not.toHaveBeenCalled();
@@ -121,7 +116,7 @@ it('sends one linux.do PM across the message and topic entries, even after clear
 
   await act(async () => response.resolve({ kind: 'unconfirmed', message: '原站未确认发送成功，请刷新会话后确认。' }));
   await view.unmount();
-  await act(() => hook.result.current.actions.submitReply());
+  await submitReplyDraft(hook, snapshot);
   expect(alert).toHaveBeenCalledWith('上次回复可能已发送', expect.any(String), expect.any(Array), expect.anything());
   expect(replyToConversation).toHaveBeenCalledTimes(1);
   expect(fetcher).not.toHaveBeenCalled();

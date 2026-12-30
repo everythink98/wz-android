@@ -49,17 +49,11 @@ export function AppTextInput({
   );
 }
 
-export function AppSwitch({
-  onValueChange,
-  disabled,
-  ...props
-}: Omit<ComponentProps<typeof Switch>, 'trackColor' | 'thumbColor'>) {
+export function AppSwitch(props: Omit<ComponentProps<typeof Switch>, 'trackColor' | 'thumbColor'>) {
   const { theme } = useReaderThemeStyles(createInputControlsStyles);
   return (
     <Switch
       {...props}
-      disabled={disabled}
-      onValueChange={onValueChange}
       trackColor={{ false: theme.lineStrong, true: theme.primary }}
       thumbColor={theme.dark ? theme.ink : theme.surface}
     />

@@ -7,7 +7,7 @@ type Poll =
   | { phase: 'background'; owner: AbortController; until: number; release: () => void };
 
 export function followNewTopicFocus(
-  start: (poll: { signal: AbortSignal; backgroundUntil: () => number | undefined }) => void
+  start: (poll: { signal: AbortSignal; backgroundWindow: () => 'open' | 'expired' | undefined }) => void
 ) {
   let poll: Poll | undefined;
   function stop() {
@@ -25,11 +25,14 @@ export function followNewTopicFocus(
       poll = { phase: 'foreground', owner };
       start({
         signal: owner.signal,
-        backgroundUntil: () => (poll?.phase === 'background' ? poll.until : undefined)
+        backgroundWindow: () => {
+          if (poll?.phase !== 'background') return;
+          return performance.now() < poll.until ? 'open' : 'expired';
+        }
       });
     } else if (poll?.phase === 'foreground') {
       const { owner } = poll;
-      const until = Date.now() + BACKGROUND_MS;
+      const until = performance.now() + BACKGROUND_MS;
       const release = holdNewTopicSubscription(BACKGROUND_MS, () => {
         if (poll?.owner === owner) stop();
       });

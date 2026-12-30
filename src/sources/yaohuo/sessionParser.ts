@@ -2,7 +2,8 @@ import { isCloudflareChallengeResponse } from '@/platform/network/cloudflareChal
 import type { HTMLElement } from 'node-html-parser';
 import type { UserIdentity } from '@/domain/forum/models';
 import { isYaohuoLoginFormHtml } from '@/domain/session/yaohuoLogin';
-import { elementText, isRecord, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import {
   YAOHUO_BASE_URL as BASE_URL,
   YAOHUO_LOGIN_URL,
@@ -38,13 +39,9 @@ export function yaohuoLoginRequirementReason(html: string, responseUrl = ''): 'e
     return 'expired';
 }
 
-export function yaohuoLoginRequiredError(reason = 'expired') {
+export function yaohuoLoginRequiredError(reason: 'expired' | 'verification' = 'expired') {
   const error = new Error(
-    reason === 'missing_cookie'
-      ? '请先登录妖火'
-      : reason === 'verification'
-        ? '妖火需要完成访问验证，请验证后重试'
-        : '妖火登录已失效，请重新登录'
+    reason === 'verification' ? '妖火需要完成访问验证，请验证后重试' : '妖火登录已失效，请重新登录'
   );
   Object.assign(error, {
     source: 'yaohuo',
@@ -102,13 +99,12 @@ function currentUserFromDocument(root: HTMLElement): UserIdentity | null {
       const href = link.getAttribute('href') || '';
       try {
         return {
-          href,
           path: new URL(href.replace(/&amp;/gi, '&'), BASE_URL).pathname.toLowerCase(),
           text: elementText(link),
           userId: extractUserIdFromHref(href)
         };
       } catch {
-        return { href, path: '', text: elementText(link), userId: undefined };
+        return { path: '', text: elementText(link), userId: undefined };
       }
     });
     const fixedDestinations = [
@@ -126,9 +122,7 @@ function currentUserFromDocument(root: HTMLElement): UserIdentity | null {
         (link.text === '空间' || Boolean(safeYaohuoCurrentUserName(link.text)))
     );
     if (!hasFixedDestinations || !hasSelfProfile) continue;
-    const profiles = links.filter(
-      ({ href, userId }) => userId && new URL(href, BASE_URL).pathname.toLowerCase() === '/bbs/userinfo.aspx'
-    );
+    const profiles = links.filter(({ path, userId }) => userId && path === '/bbs/userinfo.aspx');
     const ownLinks = profiles.filter(({ text }) => /^(空间|我的空间)$/.test(text));
     const candidates = ownLinks.length ? ownLinks : profiles;
     const first = candidates[0];

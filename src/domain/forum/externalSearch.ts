@@ -1,18 +1,18 @@
 import type { Source } from './models';
 
-export type ExternalForumSearchSource = Extract<Source, 'linuxdo' | 'nodeseek'>;
+const externalSearchPrefixes = {
+  linuxdo: 'site:linux.do ',
+  nodeseek: 'site:nodeseek.com '
+} satisfies Partial<Record<Source, string>>;
 
-const externalSearchSites: Record<ExternalForumSearchSource, string> = {
-  linuxdo: 'linux.do',
-  nodeseek: 'nodeseek.com'
-};
+export type ExternalForumSearchSource = keyof typeof externalSearchPrefixes;
 
 export function isExternalForumSearchSource(source: Source): source is ExternalForumSearchSource {
-  return source === 'linuxdo' || source === 'nodeseek';
+  return Object.hasOwn(externalSearchPrefixes, source);
 }
 
 export function buildExternalForumSearchUrl(source: ExternalForumSearchSource, query: string) {
-  const params = new URLSearchParams({ q: `site:${externalSearchSites[source]} ${query.trim()}` });
+  const params = new URLSearchParams({ q: externalSearchPrefixes[source] + query.trim() });
   return `https://www.google.com/search?${params.toString()}`;
 }
 
@@ -20,7 +20,7 @@ export function isExternalForumSearchUrl(input: string) {
   try {
     const url = new URL(input);
     const query = url.searchParams.get('q') || '';
-    const scopedQuery = ['site:linux.do ', 'site:nodeseek.com '].some(
+    const scopedQuery = Object.values(externalSearchPrefixes).some(
       (prefix) => query.startsWith(prefix) && Boolean(query.slice(prefix.length).trim())
     );
     return (

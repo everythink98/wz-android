@@ -13,7 +13,6 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.bumptech.glide.Glide
-import com.caverock.androidsvg.SVG
 import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.bridge.JavaOnlyMap
 import com.facebook.react.bridge.Promise
@@ -335,7 +334,7 @@ class SvgRendererInstrumentedTest {
   @Test
   fun svgBridgeEnforcesDocumentAndAvatarLimitsOnChunkedImageProbes() {
     val context = BridgeReactContext(instrumentation.targetContext)
-    val module = SvgRendererPackage().getModule("SvgRendererModule", context) as SvgRendererModule
+    val module = ForumPlatformPackage().getModule("SvgRendererModule", context) as SvgRendererModule
     val session = "session-svg-" + java.lang.Long.toUnsignedString(System.nanoTime(), 36)
     try {
       MockWebServer().use { server ->
@@ -436,7 +435,9 @@ class SvgRendererInstrumentedTest {
   }
 
   @Test
-  fun rendererAdmissionRejectsThe33rdRequestBeforeMainDispatchAndRecovers() {
+  fun rendererAdmissionRejectsThe33rdRequestBeforeMainDispatchAndRecovers() = assertFullAdmissionCapacity()
+
+  private fun assertFullAdmissionCapacity() {
     val pending = mutableListOf<PendingPoster>()
     val nonce = System.nanoTime().toString()
     val creationsBefore = svgPosterWebViewCreationCount()
@@ -495,11 +496,7 @@ class SvgRendererInstrumentedTest {
       }
       instrumentation.waitForIdleSync()
       assertTrue("expired request settled more than once", pending.all { it.settlements.get() == 1 })
-      // Invalid input proves this retry reached preparation, rather than leaking all 32 permits.
-      val retry = enqueuePoster("<not-svg/>", "dispatch-deadline-$nonce-retry").also { pending += it }
-      assertTrue("reservation was not reusable", retry.settled.await(
-        (deadline - System.nanoTime()).coerceAtLeast(0L), TimeUnit.NANOSECONDS))
-      assertEquals("svg_invalid_input", retry.code)
+      assertFullAdmissionCapacity()
     } finally {
       var drained = true
       pending.forEach { item ->
@@ -514,19 +511,8 @@ class SvgRendererInstrumentedTest {
   }
 
   @Test
-  fun currentAndroidSvgFailsButChromiumPosterIsNonEmptyAndReleasesAfterQueuedWork() {
+  fun complexSvgPosterHasVisiblePixelsAndReleasesTheRendererAfterQueuedWork() {
     val svg = fixture()
-    val legacyBitmap = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)
-    var legacyFailure: Throwable? = null
-    try {
-      SVG.getFromString(svg).renderToCanvas(Canvas(legacyBitmap))
-    } catch (error: Throwable) {
-      legacyFailure = error
-    } finally {
-      legacyBitmap.recycle()
-    }
-    assertTrue("fixture must preserve the AndroidSVG 1.4 failure", legacyFailure is NullPointerException)
-
     val creationsBefore = svgPosterWebViewCreationCount()
     val destructionsBefore = svgPosterWebViewDestructionCount()
     val nonce = System.nanoTime().toString()

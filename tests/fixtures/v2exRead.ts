@@ -6,19 +6,6 @@ function front(avatar: string, id = 121) {
 export const v2exRead = {
   front: front('<a href="/member/neo"><img class="avatar" src="//cdn.v2ex.com/a.png" alt="neo"></a>'),
   offlineFront: (id: number) => front('', id),
-  latest: [
-    {
-      id: 121,
-      title: 'V2EX latest',
-      url: 'https://www.v2ex.com/t/121',
-      created: 1780000000,
-      last_touched: 1780000100,
-      replies: 3,
-      node: { name: 'create', title: '分享创造' },
-      member: { username: 'neo', avatar_normal: '//cdn.v2ex.com/a.png' },
-      content: 'latest body'
-    }
-  ],
   page2:
     '<div class="cell"><a class="topic-link" href="/t/122#reply1">V2EX page 2</a><a class="node" href="/go/create">分享创造</a><a href="/member/bob">bob</a><span title="2026-05-20 10:00:00"></span><a class="count_livid">1</a></div><a href="/recent?p=3">下一页</a>',
   topic: [

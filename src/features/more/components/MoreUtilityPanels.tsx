@@ -145,7 +145,7 @@ export function MoreUtilityPanels({
           </Text>
         ) : readerStatus === 'recovery' ? (
           <Text accessibilityRole="alert" style={styles.meta}>
-            本机资料读取失败，来源访问已暂停。请选择备份文件恢复。恢复会合并备份和仍可读取的收藏、关注、历史及删除记录。备份中明确保存的设置会覆盖对应本机设置，账号凭据和通知开关仍保存在设备上。
+            本机资料读取失败，来源访问已暂停。恢复会合并仍可读取的收藏、关注、历史及删除记录。若旧资料无法解析，需选择完整备份并确认替换原件。备份中明确保存的设置会覆盖对应本机设置，账号凭据和通知开关仍保存在设备上。
           </Text>
         ) : null}
         <ExpandablePanel

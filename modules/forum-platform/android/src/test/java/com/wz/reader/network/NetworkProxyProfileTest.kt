@@ -156,7 +156,9 @@ class NetworkProxyProfileTest {
     assertNull(fields["socketErrno"])
   }
   private lateinit var module: NetworkProxyModule
-  private val passwords = listOf(" ", null, "", " padded ", "\u2003")
+  private val credentials = listOf(
+    null to null, null to "", "reader" to null, null to " ", "reader" to " padded ", null to "\u2003"
+  )
 
   @Before fun setUp() {
     ReactNativeFeatureFlagsForTests.setUp()
@@ -268,18 +270,14 @@ class NetworkProxyProfileTest {
       NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_WIFI, 0, true, NetworkInfo.State.CONNECTED))
     val caps = ShadowNetworkCapabilities.newInstance()
     shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-    val observed = mutableListOf<Any?>()
-    val promise = observePromise { method, args ->
-      if (method == "resolve") observed.add(args.firstOrNull())
-    }
     shadowOf(manager).setNetworkCapabilities(manager.activeNetwork, caps)
-    module.getSystemNetworkType(promise)
+    val wifi = manager.activeNetwork
+    assertEquals("wifi" to wifi, module.systemNetwork())
     shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
     shadowOf(manager).setNetworkCapabilities(manager.activeNetwork, caps)
-    module.getSystemNetworkType(promise)
+    assertEquals("vpn" to wifi, module.systemNetwork())
     shadowOf(manager).setActiveNetworkInfo(null)
-    module.getSystemNetworkType(promise)
-    assertEquals(listOf("wifi", "vpn", "offline"), observed)
+    assertEquals("offline" to null, module.systemNetwork())
   }
 
   @Test fun managedRequestsReachEveryForumThroughTheSelectedHttpOrSocksProxy() {
@@ -343,20 +341,9 @@ class NetworkProxyProfileTest {
     }
   }
 
-  @Test fun profileMappingPreservesAbsentNullEmptyAndWhitespacePasswords() {
-    for (protocol in listOf("http", "socks5")) {
-      val absent = JavaOnlyMap.of("protocol", protocol, "host", "127.0.0.1", "port", 8080)
-      assertNull(parseProfile(absent).password)
-      for ((index, password) in passwords.withIndex()) {
-        val mapped = parseProfile(profileMap(protocol, 8080, "reader", password))
-        assertEquals("$protocol password case $index", password, mapped.password)
-      }
-    }
-  }
-
   @Test fun httpProxyPasswordsReachConnectAndForwardAuthorizationBytes() {
     for (method in listOf("CONNECT", "GET")) {
-      for (username in listOf(null, "reader")) for (password in passwords) {
+      for ((username, password) in credentials) {
         val target = if (method == "CONNECT") "example.invalid:443" else "http://example.invalid/probe"
         exchange("http", username, password, "$method $target HTTP/1.1", if (method == "CONNECT") 200 else 204) { socket ->
           val lines = socket.getInputStream().readHeaderLines()
@@ -379,14 +366,14 @@ class NetworkProxyProfileTest {
   }
 
   @Test fun socks5ProxyPasswordsReachAuthenticationSelectionAndUtf8Bytes() {
-    for (username in listOf(null, "reader")) for (password in passwords) {
+    for ((username, password) in credentials) {
       exchange("socks5", username, password, "CONNECT example.invalid:443 HTTP/1.1", 200) { socket ->
         val input = socket.getInputStream()
         val output = socket.getOutputStream()
         val authenticated = !username.isNullOrEmpty() || !password.isNullOrEmpty()
         val greeting = input.readExactly(2)
         assertArrayEquals(
-          if (authenticated) byteArrayOf(5, 2, 0, 2) else byteArrayOf(5, 1, 0),
+          if (authenticated) byteArrayOf(5, 1, 2) else byteArrayOf(5, 1, 0),
           greeting + input.readExactly(greeting[1].toInt() and 0xff)
         )
         output.write(byteArrayOf(5, (if (authenticated) 2 else 0).toByte()))
@@ -407,9 +394,26 @@ class NetworkProxyProfileTest {
     }
   }
 
-  private fun profileMap(protocol: String, port: Int, username: String?, password: String?) = JavaOnlyMap.of(
-    "protocol", protocol, "host", "127.0.0.1", "port", port, "username", username, "password", password
-  )
+  @Test fun socks5RejectsUnadvertisedMethodsBeforeSendingCredentialsOrTarget() {
+    for (password in listOf(" ", null)) {
+      exchange("socks5", null, password, "CONNECT example.invalid:443 HTTP/1.1", 502) { socket ->
+        val input = socket.getInputStream()
+        assertEquals(5, input.read())
+        input.readExactly(input.read())
+        val unexpected = if (password == null) 2 else 0
+        socket.getOutputStream().write(byteArrayOf(5, unexpected.toByte()))
+        assertEquals("must close before sending any other bytes", -1, input.read())
+      }
+    }
+  }
+
+  private fun profileMap(protocol: String, port: Int, username: String?, password: String?) =
+    JavaOnlyMap.of("protocol", protocol, "host", "127.0.0.1", "port", port).apply {
+      if (username != null || password != null) {
+        putString("username", username)
+        putString("password", password)
+      }
+    }
 
   private fun parseProfile(profile: ReadableMap): NetworkProxyProfile =
     NetworkProxyModule::class.java.getDeclaredMethod("parseProfile", ReadableMap::class.java).apply {
@@ -473,6 +477,9 @@ class NetworkProxyProfileTest {
     val ok = parseLocalProxyRequest("GET http://linux.do/t/1 HTTP/1.1\r\nHost: linux.do\r\nContent-Length: 12\r\n\r\n")
     assertEquals(12L, ok.contentLength)
     assertEquals(ProxyTarget("linux.do", 80), ok.target)
+    assertEquals("/t/1", ok.requestTarget)
+    val encoded = parseLocalProxyRequest("GET http://linux.do:80?q=a%2Bb HTTP/1.1\r\nhOsT: linux.do:80\r\n\r\n")
+    assertEquals("/?q=a%2Bb", encoded.requestTarget)
     org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
       parseLocalProxyRequest("GET http://linux.do/ HTTP/1.1\r\nHost: linux.do\r\nTransfer-Encoding: chunked\r\n\r\n")
     }

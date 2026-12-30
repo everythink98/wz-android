@@ -15,16 +15,19 @@ export function useStoreList<T>(
   enabled: boolean,
   identify: (item: T) => string,
   refreshFirstPage: () => Promise<unknown>,
-  start = 0
+  merge?: (previous: T | undefined, next: T) => T
 ) {
   const { isCurrent } = useStore();
   const items = useMemo(() => {
     const unique = new Map<string, T>();
-    for (const page of query.data?.pages.slice(start) ?? []) {
-      for (const item of page.items) unique.set(identify(item), item);
+    for (const page of query.data?.pages ?? []) {
+      for (const item of page.items) {
+        const id = identify(item);
+        unique.set(id, merge ? merge(unique.get(id), item) : item);
+      }
     }
     return [...unique.values()];
-  }, [query.data, identify, start]);
+  }, [query.data, identify, merge]);
   function onRefresh() {
     // Keep the previous pages until the first page succeeds. The query reports failures.
     if (enabled && isCurrent() && !query.isFetching) void refreshFirstPage().catch(() => {});
@@ -37,12 +40,14 @@ export function useStoreList<T>(
 }
 
 export type StoreList<T> = ReturnType<typeof useStoreList<T>>;
+export type StoreRefreshSource = 'pull' | 'retry';
 
 export function storeListProps<T>(
   { items, identify, query, onRefresh, loadMore }: StoreList<T>,
   empty: ReactElement,
   header: ReactElement | undefined,
-  kind: 'products' | 'collection'
+  kind: 'products' | 'collection',
+  refresh: (source: StoreRefreshSource) => void = onRefresh
 ) {
   const products = kind === 'products';
   const { error, isRefetchError, isFetchingNextPage, isRefetching, isPending } = query;
@@ -51,7 +56,7 @@ export function storeListProps<T>(
     <RecoverableEmptyState
       message={error instanceof StoreError ? error.message : products ? '商品加载失败' : '加载失败'}
       actionLabel="重试"
-      onAction={query.isFetchNextPageError ? loadMore : onRefresh}
+      onAction={query.isFetchNextPageError ? loadMore : () => refresh('retry')}
     />
   ) : null;
   const canLoad = query.hasNextPage && !error && !isRefetching && !isFetchingNextPage && !isPending;
@@ -59,7 +64,7 @@ export function storeListProps<T>(
     data: items,
     keyExtractor: identify,
     refreshing: isRefetching,
-    onRefresh,
+    onRefresh: () => refresh('pull'),
     onEndReached: canLoad ? loadMore : undefined,
     ListHeaderComponent:
       isRefetchError && items.length ? (

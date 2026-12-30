@@ -12,10 +12,11 @@ export function offlineStressSteps() {
   return [
     {
       script: 'test',
+      env: { WZ_OFFLINE_STRESS: '1' },
       args: ['--maxWorkers=1', '--no-file-parallelism', '--silent=false', '--disableConsoleIntercept'],
       files: performance
     },
-    { script: 'test', args: [], files: ['src/platform/query/discourseReadingRuntime.test.ts'] },
+    { script: 'test', args: [], files: ['src/sources/discourseReadingRuntime.test.ts'] },
     {
       script: 'test:ui',
       args: ['--runTestsByPath'],
@@ -39,7 +40,11 @@ export function offlineStressSteps() {
 if (import.meta.main) {
   const npm = process.env.npm_execpath;
   if (!npm) throw new Error('Use npm run test:stress:offline');
-  for (const { script, args, files } of offlineStressSteps()) {
-    execFileSync(process.execPath, [npm, 'run', script, '--', ...args, ...files], { cwd: root, stdio: 'inherit' });
+  for (const { script, args, files, env } of offlineStressSteps()) {
+    execFileSync(process.execPath, [npm, 'run', script, '--', ...args, ...files], {
+      cwd: root,
+      stdio: 'inherit',
+      env: { ...process.env, ...env }
+    });
   }
 }

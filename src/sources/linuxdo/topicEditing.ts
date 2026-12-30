@@ -1,4 +1,5 @@
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
+import { supportsTopicEditing } from '@/domain/forum/sourceCatalog';
 import { discourseActionResponseMessage, discourseWriteEvidence } from '@/sources/discourse/actionRequest';
 import { discoursePostId, discoursePostStream } from '@/sources/discourse/model';
 import { collectForumReadResponses } from '@/sources/forumSourceReadAttempt';
@@ -154,9 +155,9 @@ function readEditResource(options: Options, path: string) {
 async function readEditTopic(options: Options, topicId: string) {
   const data = await readEditResource(options, `/t/${topicId}.json`);
   if (!isRecord(data)) throw new Error('linux.do 未返回主帖身份');
-  if (data.archetype === 'private_message') throw new Error('主帖编辑入口不支持私信');
+  if (!supportsTopicEditing('linuxdo', data.archetype === 'private_message')) throw new Error('主帖编辑入口不支持私信');
   const first = discoursePostStream(data).embeddedPosts.find((post) => isRecord(post) && post.post_number === 1);
-  if (!isRecord(first) || !matchesId(data.id, topicId) || !Number.isSafeInteger(first.id))
+  if (!isRecord(first) || !matchesId(data.id, topicId) || !Number.isSafeInteger(first.id) || Number(first.id) <= 0)
     throw new Error('linux.do 未返回主帖身份');
   return { data, first };
 }
@@ -173,7 +174,7 @@ export async function loadLinuxDoTopicEditContext(
   if (
     !isRecord(post) ||
     post.id !== first.id ||
-    String(post.topic_id) !== topicId ||
+    !matchesId(post.topic_id, topicId) ||
     post.post_number !== 1 ||
     typeof post.username !== 'string' ||
     !post.username.trim() ||
@@ -204,7 +205,7 @@ export async function loadLinuxDoTopicEditContext(
     original: {
       title: data.title,
       body: post.raw,
-      categoryId: /^[1-9]\d*$/.test(String(data.category_id)) ? String(data.category_id) : '',
+      categoryId: String(discoursePostId(data.category_id) ?? ''),
       tags: tags(data.tags)
     }
   };

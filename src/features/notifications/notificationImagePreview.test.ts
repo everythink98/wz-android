@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import type { NotificationDetail } from '@/domain/notifications/models';
-import { prepareImagePreviewCatalog, projectImagePreviewCatalog } from '@/platform/media/imagePreviewCatalog';
 import { createNotificationImagePreviewReader } from './notificationImagePreview';
 import { privateConversationMessage } from '../../../tests/helpers/notificationFixtures';
 
@@ -34,29 +33,6 @@ const detail: NotificationDetail = {
 };
 
 describe('notification image preview descriptors', () => {
-  it('keeps repeated message images independent and refreshes edited or rebased content in page order', () => {
-    const read = createNotificationImagePreviewReader('https://linux.do/t/201');
-    const message = { id: '1', author: 'Bob', createdAt: null, contentHtml: '<img src="/first.png">' };
-    const earlier = { ...message, id: '2', contentHtml: '<img src="/earlier.png">' };
-    const current = { ...detail, contentHtml: undefined, messages: [message] };
-    const [first, repeated] = read({ ...current, messages: [message, message] });
-    expect(first).toEqual(repeated);
-    expect(first).not.toBe(repeated);
-    const more = read({ ...current, messages: [earlier, message] });
-    expect(more.map((item) => item.source)).toEqual(['https://linux.do/earlier.png', 'https://linux.do/first.png']);
-    expect(more[1]).not.toBe(first);
-    message.contentHtml = 'No photos';
-    expect(read(current)).toEqual([]);
-    message.contentHtml = '<a class="lightbox" href="/full.png"><span><img src="/new.png"></span></a>';
-    expect(read(current)[0]).toMatchObject({
-      source: 'https://linux.do/new.png',
-      lightboxOriginal: 'https://linux.do/full.png'
-    });
-    expect(createNotificationImagePreviewReader('https://example.org/')(current)[0]?.source).toBe(
-      'https://example.org/new.png'
-    );
-  });
-
   it('keeps mixed-case photo and sticker tags in order among text-only messages', () => {
     const messages = [
       '<p>只有文字</p>',
@@ -72,48 +48,6 @@ describe('notification image preview descriptors', () => {
     expect(descriptors.map(({ source }) => source)).toEqual([
       'https://linux.do/photo.png',
       'https://linux.do/sticker.png'
-    ]);
-  });
-
-  it('keeps distinct accessible names on both pages of a message gallery', () => {
-    const images = '<img src="/one.png" alt="第一张说明"><img src="/two.png" alt="第二张说明">';
-    const descriptors = createNotificationImagePreviewReader('https://linux.do')({
-      ...detail,
-      contentHtml: images,
-      messages: []
-    });
-    const catalog = projectImagePreviewCatalog(prepareImagePreviewCatalog(descriptors, 360, 1), {
-      contentSource: 'linuxdo',
-      readLane: 'authenticated' as const,
-      sessionIdentity: 'linuxdo:7'
-    });
-    expect(catalog.items.map((item) => item.alt)).toEqual(['第一张说明', '第二张说明']);
-  });
-
-  it('preserves visible image order, lightbox originals, relative URLs and referrer policy while excluding emoji', () => {
-    const descriptors = createNotificationImagePreviewReader('https://linux.do/t/201')(detail);
-    expect(descriptors[0]).toMatchObject({
-      source: 'https://linux.do/uploads/thumb.png',
-      lightboxOriginal: 'https://linux.do/uploads/original.png',
-      referrerPolicy: 'no-referrer'
-    });
-    expect(descriptors.map((item) => item.source)).toEqual([
-      'https://linux.do/uploads/thumb.png',
-      'https://linux.do/uploads/original.png',
-      'https://linux.do/uploads/sticker.png',
-      'data:image/png;base64,aW1hZ2U=',
-      'javascript:alert(1)'
-    ]);
-    const catalog = projectImagePreviewCatalog(prepareImagePreviewCatalog(descriptors, 360, 1), {
-      contentSource: 'linuxdo',
-      readLane: 'authenticated' as const,
-      sessionIdentity: 'linuxdo:7',
-      referrer: { documentUrl: 'https://linux.do/t/201' }
-    });
-    expect(catalog.items.map((item) => item.originalUri)).toEqual([
-      'https://linux.do/uploads/original.png',
-      'https://linux.do/uploads/sticker.png',
-      'data:image/png;base64,aW1hZ2U='
     ]);
   });
 

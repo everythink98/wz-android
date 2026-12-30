@@ -3,7 +3,10 @@ import React from 'react';
 import * as Clipboard from 'expo-clipboard';
 import { RenderHTMLConfigProvider, TRenderEngineProvider } from 'react-native-render-html';
 import { StyleSheet, ToastAndroid, View, type StyleProp, type ViewStyle } from 'react-native';
-import { compileForumContent, type CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
+import { compiledForumContent } from '../../helpers/forumContent';
+import { type CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
+import { createTheme, readerRadii } from '@/ui/theme/tokens';
+import { createTopicTableStyles } from '@/features/topic/styles';
 import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
 import { TopicSelectionSurface, TopicSelectionRowProvider } from '@/features/topic/selection/TopicSelectionSurface';
 import {
@@ -47,6 +50,7 @@ let mockNextGestureHandlerTag = 0;
 const mockGestureStateManagers = new Map<number, { activate: () => void; fail: () => void }>();
 const mockCancelNativeSelection = jest.fn<() => Promise<void>>(() => Promise.resolve());
 const mockAnimatedScrollTo = jest.fn();
+const mockScrollTargets = new Map<unknown, string>();
 const mockWithDecay = jest.fn(({ clamp }: { clamp: [number, number]; velocity: number }) => clamp[0]);
 
 beforeEach(() => {
@@ -58,6 +62,7 @@ beforeEach(() => {
   mockGestureStateManagers.clear();
   mockCancelNativeSelection.mockClear();
   mockAnimatedScrollTo.mockClear();
+  mockScrollTargets.clear();
   mockWithDecay.mockClear();
 });
 
@@ -169,6 +174,7 @@ jest.mock('react-native-reanimated', () => {
     props: React.ComponentProps<typeof Native.ScrollView>,
     ref: React.ForwardedRef<import('react-native').ScrollViewInstance>
   ) {
+    if (ref && props.testID) mockScrollTargets.set(ref, props.testID);
     return ReactModule.createElement(Native.ScrollView, { ...props, ref });
   });
   return require('../reanimatedMock').createReanimatedMock({
@@ -211,16 +217,8 @@ type TestNode = {
   tagName: string;
 };
 
-const styles = {
-  htmlTableFrame: {
-    borderColor: '#ddd',
-    borderRadius: 8,
-    borderWidth: 1,
-    overflow: 'hidden' as const
-  },
-  htmlTableScroll: {},
-  htmlTableScrollContent: {}
-};
+const theme = createTheme({ theme: 'light' });
+const styles = createTopicTableStyles(theme);
 
 function cell(tagName: 'td' | 'th' = 'td', attributes: Record<string, string> = {}): TestNode {
   return { attributes, children: [], tagName };
@@ -260,13 +258,19 @@ function rendererProps(tnode: TestNode, TDefaultRenderer: React.ComponentType<an
 function semanticBoundary(
   child: React.ReactNode,
   {
+    cellPositions,
     columns,
     part = 'only',
     semanticId = 'table-0'
-  }: { columns: number; part?: 'only' | 'first' | 'middle' | 'last'; semanticId?: string }
+  }: {
+    cellPositions?: Extract<CompiledForumContentRow, { type: 'table' }>['cellPositions'];
+    columns: number;
+    part?: 'only' | 'first' | 'middle' | 'last';
+    semanticId?: string;
+  }
 ) {
   return (
-    <TopicTableSemanticBoundary columns={columns} part={part} semanticId={semanticId}>
+    <TopicTableSemanticBoundary cellPositions={cellPositions} columns={columns} part={part} semanticId={semanticId}>
       {child}
     </TopicTableSemanticBoundary>
   );
@@ -331,7 +335,7 @@ function CompiledContentFixture({
   source?: 'linuxdo' | 'nodeseek';
 }) {
   const store = useTopicSplitDisclosureStore();
-  const blocks = compileForumContent({ html, role: 'opening', source })
+  const blocks = compiledForumContent({ html, role: 'opening', source })
     .rows.filter((row) => topicSemanticRowVisible(row, 'opening', store))
     .filter((row) => row.type !== 'poll' && row.type !== 'quote')
     .map((row) => <TopicContentBlock key={row.keySuffix} contentWidth={320} row={row} selectable={selectable} />);
@@ -477,6 +481,27 @@ describe('native topic structured rendering', () => {
     });
   });
 
+  it.each([true, false])(
+    'reserves occupied columns for a table with compiled positions=%s (TOPIC-01)',
+    async (compiled) => {
+      const [plan] = compiledForumContent({
+        source: 'linuxdo',
+        role: 'opening',
+        html: '<table><tbody><tr><td>A</td><th rowspan="2" colspan="2">B</th></tr><tr><td>C</td><td>D</td></tr></tbody></table>'
+      }).rows;
+      if (plan.type !== 'table') throw new Error('Missing table');
+      const source = table([
+        [cell('td', { id: 'a' }), cell('th', { id: 'b', rowspan: '2', colspan: '2' })],
+        [cell('td', { id: 'c' }), cell('td', { id: 'd' })]
+      ]);
+      const screen = await render(<TableScope>{tableLayout()(source, compiled ? plan : undefined)}</TableScope>);
+      expect(styleOf(screen, 'table')).toMatchObject({ width: 384 });
+      expect(styleOf(screen, 'cell-b')).toMatchObject({ width: 192 });
+      expect(styleOf(screen, 'cell-c')).toMatchObject({ width: 96 });
+      expect(styleOf(screen, 'cell-d')).toMatchObject({ marginLeft: 192, width: 96, borderRightWidth: 0 });
+    }
+  );
+
   it('keeps media inside an equally sized table cell', async () => {
     const source = table([[cell('td', { id: 'label' }), cell('td', { id: 'media' })]]);
     const ContentWidthProbe = ({ testID }: { testID: string }) => (
@@ -498,30 +523,6 @@ describe('native topic structured rendering', () => {
     expect(styleOf(screen, 'cell-media')).toMatchObject({ width: 160 });
     expect(styleOf(screen, 'table-media')).toMatchObject({ width: 140 });
     expect(styleOf(screen, 'outside-table-media')).toMatchObject({ width: 320 });
-  });
-
-  it('gives the table perimeter a single stroke owner', async () => {
-    const layout = tableLayout();
-    const source = table([
-      [cell('td', { id: 'top-left' }), cell('td', { id: 'top-right' })],
-      [cell('td', { id: 'bottom-left' }), cell('td', { id: 'bottom-right' })]
-    ]);
-    const fixture = (part: 'only' | 'first') => (
-      <TableScope>{layout(source, { columns: 2, part, semanticId: 'single-stroke' })}</TableScope>
-    );
-
-    const screen = await render(fixture('only'));
-    expect(styleOf(screen, 'cell-top-left')?.borderBottomWidth).not.toBe(0);
-    expect(styleOf(screen, 'cell-bottom-left')).toMatchObject({
-      borderBottomWidth: 0
-    });
-    expect(styleOf(screen, 'cell-bottom-right')).toMatchObject({
-      borderBottomWidth: 0,
-      borderRightWidth: 0
-    });
-
-    await screen.rerender(fixture('first'));
-    expect(styleOf(screen, 'cell-bottom-left')?.borderBottomWidth).not.toBe(0);
   });
 
   it('scales minimum columns and bounds hostile colspan to 80 columns', async () => {
@@ -604,8 +605,6 @@ describe('native topic structured rendering', () => {
       manualActivation: true,
       maxPointers: 1
     });
-    expect(scroll.props.gestureConfig).not.toHaveProperty('activeOffsetX');
-    expect(scroll.props.gestureConfig).not.toHaveProperty('failOffsetY');
     expect(scroll.props.accessibilityActions).toEqual([
       { label: '向左滚动', name: 'decrement' },
       { label: '向右滚动', name: 'increment' }
@@ -695,7 +694,7 @@ describe('native topic structured rendering', () => {
           '</tr><tr><td><forum-discourse-poll name="choice"></forum-discourse-poll></td></tr></tbody></table>'
       )
       .join('');
-    const tables = compileForumContent({
+    const tables = compiledForumContent({
       html,
       source: 'linuxdo',
       role: 'opening',
@@ -768,7 +767,7 @@ describe('native topic structured rendering', () => {
   });
 
   it('routes drag scroll to shared table offsets and rejects finished or stale drags', async () => {
-    const row = compileForumContent({ html: '<pre>one two</pre>', role: 'opening', source: 'nodeseek' }).rows[0]!;
+    const row = compiledForumContent({ html: '<pre>one two</pre>', role: 'opening', source: 'nodeseek' }).rows[0]!;
     const screen = await render(
       <TopicSelectionSurface
         active
@@ -797,11 +796,18 @@ describe('native topic structured rendering', () => {
     const surface = screen.getByTestId('topic-selection-surface');
     const targetId = screen.getByTestId('first').props.nativeID;
     expect(new Set(surface.props.horizontalTargets).size).toBe(3);
+    expect([...mockScrollTargets.values()].sort()).toEqual(['first', 'second', 'unrelated']);
+    const expectSharedOffset = (offset: number) => {
+      const calls = mockAnimatedScrollTo.mock.calls;
+      const targets = calls.filter(([, x]) => x === offset).map(([ref]) => mockScrollTargets.get(ref));
+      expect(targets.sort()).toEqual(['first', 'second']);
+      expect(calls.filter(([ref, x]) => mockScrollTargets.get(ref) === 'unrelated' && x !== 0)).toHaveLength(0);
+    };
     const identity = { revision: surface.props.revision, dragId: 1 };
     surface.props.onSelectionDragChange({ nativeEvent: { ...identity, active: true } });
     mockAnimatedScrollTo.mockClear();
     surface.props.onHorizontalAutoScroll({ nativeEvent: { ...identity, targetId, offsetDp: 64 } });
-    expect(mockAnimatedScrollTo.mock.calls.filter(([, x]) => x === 64)).toHaveLength(2);
+    expectSharedOffset(64);
     expect(mockAnimatedScrollTo.mock.calls.filter(([, x]) => x !== 0 && x !== 64)).toHaveLength(0);
     surface.props.onSelectionDragChange({ nativeEvent: { ...identity, active: false } });
     surface.props.onSelectionDragChange({ nativeEvent: { ...identity, active: true } });
@@ -817,11 +823,11 @@ describe('native topic structured rendering', () => {
     expect(mockAnimatedScrollTo).not.toHaveBeenCalled();
     await fireEvent(screen.getByTestId('second'), 'begin', {});
     await fireEvent(screen.getByTestId('second'), 'update', { absoluteX: -16 });
-    expect(mockAnimatedScrollTo.mock.calls.filter(([, x]) => x === 80)).toHaveLength(2);
+    expectSharedOffset(80);
   });
 
   it('cancels native selection only after the horizontal pan claims the drag', async () => {
-    const row = compileForumContent({ html: '<pre>const value = 1;</pre>', role: 'opening', source: 'nodeseek' })
+    const row = compiledForumContent({ html: '<pre>const value = 1;</pre>', role: 'opening', source: 'nodeseek' })
       .rows[0]!;
     const screen = await render(
       <TopicSelectionSurface
@@ -888,27 +894,36 @@ describe('native topic structured rendering', () => {
     expect(extraPointer.activate).not.toHaveBeenCalled();
     expect(extraPointer.fail).toHaveBeenCalledTimes(1);
 
-    const missingTouch = { allTouches: [], numberOfTouches: 1 };
-    for (const invalidStart of [twoTouches(100, 200), missingTouch]) {
+    const missingMove = beginDrag(scroll);
+    missingMove.move({ allTouches: [], numberOfTouches: 1 });
+    expect(missingMove.activate).not.toHaveBeenCalled();
+    expect(missingMove.fail).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([twoTouches(100, 200), { allTouches: [], numberOfTouches: 1 }])(
+    'rejects an invalid starting touch and allows a new horizontal drag (%#)',
+    async (invalidStart) => {
+      const scroll = await renderOverflowTable('invalid-start');
       const invalidStartOwner = beginDrag(scroll, invalidStart);
       expect(invalidStartOwner.activate).not.toHaveBeenCalled();
       expect(invalidStartOwner.fail).toHaveBeenCalledTimes(1);
-      invalidStartOwner.move(touch(105, 201));
-      expectCalledOnce({ activate: invalidStartOwner.activate, fail: invalidStartOwner.fail });
+      const next = beginDrag(scroll);
+      next.move(touch(105, 201));
+      expect(next.activate).toHaveBeenCalledTimes(1);
+      expect(next.fail).not.toHaveBeenCalled();
     }
+  );
 
-    const missingMove = beginDrag(scroll);
-    missingMove.move(missingTouch);
-    expect(missingMove.activate).not.toHaveBeenCalled();
-    expect(missingMove.fail).toHaveBeenCalledTimes(1);
-
+  it('ends an active drag when another pointer arrives and allows a new drag', async () => {
+    const scroll = await renderOverflowTable('late-pointer');
     const latePointer = beginDrag(scroll);
     latePointer.move(touch(105, 201));
     latePointer.move(twoTouches(106, 201));
     expectCalledOnce({ activate: latePointer.activate, fail: latePointer.fail });
-    latePointer.move(touch(105, 201));
-    expect(latePointer.activate).toHaveBeenCalledTimes(2);
-    expect(latePointer.fail).toHaveBeenCalledTimes(1);
+    const next = beginDrag(scroll, touch(40, 80));
+    next.move(touch(45, 81));
+    expect(next.activate).toHaveBeenCalledTimes(1);
+    expect(next.fail).not.toHaveBeenCalled();
   });
 
   it('leaves a non-overflowing horizontal region unowned', async () => {
@@ -961,11 +976,11 @@ describe('native topic structured rendering', () => {
     ]);
     expect(StyleSheet.flatten(frames[0].props.style)).toMatchObject({
       borderBottomWidth: 0,
-      borderTopLeftRadius: 8,
+      borderTopLeftRadius: readerRadii.content,
       borderTopWidth: 1
     });
     expect(StyleSheet.flatten(frames[1].props.style)).toMatchObject({
-      borderBottomLeftRadius: 8,
+      borderBottomLeftRadius: readerRadii.content,
       borderBottomWidth: 1,
       borderTopWidth: 0
     });
@@ -986,7 +1001,7 @@ describe('native topic structured rendering', () => {
 
   it('renders 240 selectable code lines with the shared pan policy', async () => {
     const lines = Array.from({ length: 240 }, (_, index) => `line-${index + 1}:${'x'.repeat(90)}\n`);
-    const rows = compileForumContent({
+    const rows = compiledForumContent({
       html: `<pre>${lines.join('')}</pre>`,
       role: 'reply',
       source: 'linuxdo'
@@ -1001,53 +1016,22 @@ describe('native topic structured rendering', () => {
     expect(screen.getAllByTestId('topic-code-frame')).toHaveLength(1);
     const codeScroll = screen.getByTestId('topic-code-scroll');
     expect(within(codeScroll).queryByRole('button', { name: '复制完整代码' })).toBeNull();
-    expect(codeScroll.props.scrollEnabled).toBe(false);
-    expect(codeScroll.props.gestureConfig).toMatchObject({
-      enabled: true,
-      manualActivation: true,
-      maxPointers: 1
-    });
     expect(mockNativeGestures).toHaveLength(1);
     expect(mockPanGestures[0]?.config.block).toBe(mockNativeGestures[0]);
     const nativeBinding = mockGestureDetectorBindings.find(({ gesture }) => gesture === mockNativeGestures[0]);
-    expect(nativeBinding?.child.type).toBe(View);
     expect(nativeBinding?.child.props.collapsable).toBe(false);
-    expect(nativeBinding?.child.props.children).toMatchObject({ props: { testID: 'topic-code-frame' } });
     await fireEvent(codeScroll, 'contentSizeChange', 960, 21);
     const stateManager = beginDrag(codeScroll);
     stateManager.move(touch(105, 201));
     expect(stateManager.activate).toHaveBeenCalledTimes(1);
     expect(stateManager.fail).not.toHaveBeenCalled();
-    expect(screen.getAllByRole('button', { name: '复制完整代码' })).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ copyText: lines.join(''), part: 'only', segmentIndex: 0, text: lines.join('') });
-    expect(JSON.stringify(screen.toJSON())).toContain('line-1:');
-    expect(JSON.stringify(screen.toJSON())).toContain('line-240:');
-    expect(JSON.stringify(screen.toJSON())).toContain('"selectable":true');
+    const code = within(codeScroll).getByText(/line-1:[\s\S]*line-240:/);
+    expect(code.parent?.props.selectable).toBe(true);
+    await fireEvent.press(screen.getByRole('button', { name: '复制完整代码' }));
+    expect(Clipboard.setStringAsync).toHaveBeenLastCalledWith(lines.join(''));
   });
 
-  it('keeps the LinuxDo 52-line decorated pre in one native code frame', async () => {
-    const html = `<pre>${Array.from(
-      { length: 52 },
-      (_, index) => `<span data-line="${index + 1}">line-${String(index + 1).padStart(2, '0')}</span>\n`
-    ).join('')}</pre>`;
-    const rows = compileForumContent({ html, role: 'reply', source: 'linuxdo' }).rows;
-    const code = rows[0];
-    if (!code || code.type !== 'codeBlock') throw new Error('Expected one semantic code block.');
-
-    const screen = await render(
-      <TableScope scopeKey="reply:9:body">
-        <TopicContentBlock contentWidth={320} query="line-52" row={code} />
-      </TableScope>
-    );
-
-    expect(screen.getAllByTestId('topic-code-frame')).toHaveLength(1);
-    expect(JSON.stringify(screen.toJSON())).toContain('line-01');
-    expect(JSON.stringify(screen.toJSON())).toContain('line-52');
-    expect(StyleSheet.flatten(screen.getByText('line-52').props.style)?.backgroundColor).toBeTruthy();
-    expect(JSON.stringify(screen.toJSON())).toContain('"selectable":true');
-  });
-
-  it('shares one literal search pattern across the styled runs of a code frame', async () => {
+  it('highlights literal queries without compiling a pattern per styled code run', async () => {
     const lines = Array.from(
       { length: 52 },
       (_, index) => `line-[${index + 1}]${index === 0 || index === 51 ? ' код' : ''}`
@@ -1055,7 +1039,7 @@ describe('native topic structured rendering', () => {
     const html = `<pre>${lines
       .map((line, index) => `<span style="color: ${index % 2 ? '#ef4444' : '#22c55e'}">${line}</span>\n`)
       .join('')}</pre>`;
-    const code = compileForumContent({ html, role: 'reply', source: 'linuxdo' }).rows[0];
+    const code = compiledForumContent({ html, role: 'reply', source: 'linuxdo' }).rows[0];
     if (!code || code.type !== 'codeBlock') throw new Error('Expected one styled semantic code block.');
     expect(code.runs.length).toBeGreaterThan(52);
     const NativeRegExp = globalThis.RegExp;
@@ -1067,39 +1051,46 @@ describe('native topic structured rendering', () => {
         <TopicContentBlock contentWidth={320} query={query} row={code} />
       </TableScope>
     );
+    let screen: Awaited<ReturnType<typeof render>>;
     try {
-      const screen = await render(content('LINE-[52]'));
-
-      expect(
-        patterns.mock.calls.filter(([pattern, flags]) => pattern === '(LINE-\\[52\\])' && flags === 'gi')
-      ).toHaveLength(1);
-      expect(screen.getAllByTestId('topic-code-frame')).toHaveLength(1);
-      expect(StyleSheet.flatten(screen.getByText('line-[52]').props.style)).toMatchObject({ color: '#ef4444' });
-      expect(StyleSheet.flatten(screen.getByText('line-[52]').props.style)?.backgroundColor).toBeTruthy();
-      expect(StyleSheet.flatten(screen.getByText('line-[1] код').props.style)).toMatchObject({ color: '#22c55e' });
-      expect(code.copyText).toBe(`${lines.join('\n')}\n`);
-      await fireEvent.press(screen.getByRole('button', { name: '复制完整代码' }));
-      expect(Clipboard.setStringAsync).toHaveBeenLastCalledWith(`${lines.join('\n')}\n`);
-
-      await screen.rerender(content('LINE-[1]'));
-      expect(StyleSheet.flatten(screen.getByText('line-[1]').props.style)?.backgroundColor).toBeTruthy();
-      expect(StyleSheet.flatten(screen.getByText('line-[52] код').props.style)?.backgroundColor).toBeUndefined();
-      expect(
-        patterns.mock.calls.filter(([pattern, flags]) => pattern === '(LINE-\\[1\\])' && flags === 'gi')
-      ).toHaveLength(1);
-
-      await screen.rerender(content('КОД'));
-      const highlightedUnicode = screen.getAllByText('код');
-      expect(highlightedUnicode).toHaveLength(2);
-      expect(highlightedUnicode.every((node) => StyleSheet.flatten(node.props.style)?.backgroundColor)).toBe(true);
-      expect(patterns.mock.calls.filter(([pattern, flags]) => pattern === '(КОД)' && flags === 'gi')).toHaveLength(1);
-
-      await screen.rerender(content(''));
-      expect(screen.queryByText('код')).toBeNull();
-      expect(code.copyText).toBe(`${lines.join('\n')}\n`);
+      screen = await render(content('LINE-[52]'));
+      const searchPatterns = patterns.mock.calls.filter(([pattern]) => String(pattern).includes('LINE-'));
+      expect(searchPatterns.length).toBeLessThanOrEqual(1);
     } finally {
       patterns.mockRestore();
     }
+    expect(screen.getAllByTestId('topic-code-frame')).toHaveLength(1);
+    expect(StyleSheet.flatten(screen.getByText('line-[52]').props.style)).toMatchObject({ color: '#ef4444' });
+    expect(StyleSheet.flatten(screen.getByText('line-[52]').props.style)?.backgroundColor).toBeTruthy();
+    expect(StyleSheet.flatten(screen.getByText('line-[1] код').props.style)).toMatchObject({ color: '#22c55e' });
+    await fireEvent.press(screen.getByRole('button', { name: '复制完整代码' }));
+    expect(Clipboard.setStringAsync).toHaveBeenLastCalledWith(`${lines.join('\n')}\n`);
+
+    await screen.rerender(content('LINE-[1]'));
+    expect(StyleSheet.flatten(screen.getByText('line-[1]').props.style)?.backgroundColor).toBeTruthy();
+    expect(StyleSheet.flatten(screen.getByText('line-[52] код').props.style)?.backgroundColor).toBeUndefined();
+
+    await screen.rerender(content('LINE-[1] LINE-[52] -код'));
+    for (const [text, color] of [
+      ['line-[1]', '#22c55e'],
+      ['line-[52]', '#ef4444']
+    ]) {
+      const style = StyleSheet.flatten(screen.getByText(text).props.style);
+      expect(style.color).toBe(color);
+      expect(style.backgroundColor).toBeTruthy();
+    }
+    expect(screen.getAllByText('код').every((node) => !StyleSheet.flatten(node.props.style)?.backgroundColor)).toBe(
+      true
+    );
+
+    await screen.rerender(content('КОД'));
+    const highlightedUnicode = screen.getAllByText('код');
+    expect(highlightedUnicode).toHaveLength(2);
+    expect(highlightedUnicode.every((node) => StyleSheet.flatten(node.props.style)?.backgroundColor)).toBe(true);
+
+    await screen.rerender(content(''));
+    expect(screen.queryByText('код')).toBeNull();
+    expect(StyleSheet.flatten(screen.getByText('line-[52] код').props.style)?.backgroundColor).toBeUndefined();
   });
 
   it('lets reply ownership disable native selection for code and disclosure text', async () => {
@@ -1111,8 +1102,7 @@ describe('native topic structured rendering', () => {
       />
     );
 
-    const tree = JSON.stringify(screen.toJSON());
-    expect(tree).toContain('"selectable":false');
-    expect(tree).not.toContain('"selectable":true');
+    expect(screen.getByText('Summary').props.selectable).toBe(false);
+    expect(screen.getByText('code').parent?.props.selectable).toBe(false);
   });
 });

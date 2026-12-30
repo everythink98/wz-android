@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useState } from 'react';
 import { Activity, Store } from 'lucide-react-native';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
+import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import {
   confirmedNodeSeekUserId,
   type SessionSite,
@@ -27,6 +28,7 @@ import { LinuxDoLevelPanel } from './LinuxDoLevelPanel';
 import { NodeSeekAttendancePanel, NodeSeekServicesPanel } from './NodeSeekServicesPanel';
 
 export type MoreAccountCapabilities = {
+  startupRecovery?: React.ReactNode;
   active: boolean;
   enabledSessionSources: readonly SessionSite[];
   read: {
@@ -40,6 +42,7 @@ export type MoreAccountCapabilities = {
         | 'getLinuxDoCreditTransactions'
       >;
     sessions: SiteSessionViewModels;
+    checkRestoredAccount: (site: SessionSite) => Promise<AccountReconcileResult> | undefined;
     statusBusy: boolean;
   };
   center: {
@@ -121,6 +124,10 @@ export function MoreAccountPanel({
   const session = sessions[site];
   const currentUser = session.currentUser;
   const dataActive = runtime.active && runtime.enabledSessionSources.includes(site) && !runtime.surfaces[site];
+  const { checkRestoredAccount } = runtime.read;
+  useEffect(() => {
+    if (dataActive && session.restoredAccountPending) void checkRestoredAccount(site);
+  }, [checkRestoredAccount, dataActive, session.restoredAccountPending, site]);
   const {
     owner: siteOwner,
     visit,
@@ -128,6 +135,7 @@ export function MoreAccountPanel({
     ...data
   } = useAccountOverview({
     active: dataActive,
+    attendance: runtime.center.nodeSeek,
     gateway: runtime.read.gateway,
     session,
     site
@@ -136,13 +144,12 @@ export function MoreAccountPanel({
   const linuxDoLevelContentVisited =
     linuxDoLevelExpanded || (levelDetails.kind === 'collapsed' && levelDetails.owner === siteOwner);
   const credit = useLinuxDoCredit({
-    active: dataActive && linuxDoSession.hasConfirmedAccount && linuxDoSession.identityTrust === 'confirmed',
+    active: dataActive && linuxDoSession.hasConfirmedAccount,
     plan: site === 'linuxdo' ? privatePlan : null,
     gateway: runtime.read.gateway,
     user: linuxDoSession.currentUser,
     center: runtime.center
   });
-  const observeBoard = useLatestCallback(runtime.center.nodeSeek.observeBoard);
   const refreshVisibleSite = useVisitCallback(visit, (checkedSite: SessionSite) => {
     if (site !== checkedSite) return;
     if (site !== 'linuxdo') return data.refresh();
@@ -157,9 +164,6 @@ export function MoreAccountPanel({
     if (command.type !== 'refresh') return runtime.center.command(command);
     await runtime.center.command({ ...command, onSiteChecked: refreshVisibleSite });
   });
-  useEffect(() => {
-    if (dataActive && data.board) observeBoard(data.board);
-  }, [dataActive, data.board, data.boardUpdatedAt, observeBoard]);
   const {
     busy: linuxDoLevelBusy,
     error: linuxDoLevelError,
@@ -171,7 +175,6 @@ export function MoreAccountPanel({
       linuxDoLevelExpanded &&
       dataActive &&
       site === 'linuxdo' &&
-      linuxDoEnabled &&
       linuxDoSession.hasConfirmedAccount &&
       !linuxDoLevelProfile &&
       !linuxDoLevelBusy &&
@@ -185,7 +188,6 @@ export function MoreAccountPanel({
     site,
     linuxDoLevelError,
     linuxDoLevelExpanded,
-    linuxDoEnabled,
     linuxDoLevelProfile,
     linuxDoSession.hasConfirmedAccount,
     refreshLinuxDoLevel
@@ -269,7 +271,7 @@ export function MoreAccountPanel({
       onSelectedSiteChange={setSelectedSite}
       profile={data.profile}
       renderOverview={
-        currentUser && session.hasConfirmedAccount && session.identityTrust === 'confirmed'
+        currentUser && session.hasConfirmedAccount
           ? (settingsAction) => (
               <AccountOverviewPanel
                 data={data}

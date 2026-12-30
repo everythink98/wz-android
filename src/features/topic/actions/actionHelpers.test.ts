@@ -3,11 +3,9 @@ import { createEditedReplyUpdater } from '@/sources/replyContent';
 import { matchesReplyRefreshTarget, removeRepliesForRefresh } from '../model/replyPagination';
 import {
   markCurrentNodeSeekOwnRepliesUnlikable,
+  nodeSeekVoteMatches,
   shouldApplyEditedReplyFallback,
-  topicEditReplyActionKey,
-  topicPollVoteActionKey,
-  topicReplyActionKey,
-  siteBookmarkActionKey
+  topicPollVoteActionKey
 } from './actionHelpers';
 import type { Reply } from '@/domain/forum/models';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
@@ -25,30 +23,32 @@ function ownReply(fields: Partial<Reply> = {}): Reply {
 }
 
 describe('topic action controller helpers', () => {
-  it('uses different request keys for different non-optimistic actions on the same topic', () => {
-    const topicKey = 'yaohuo:123';
-
-    expect(
-      new Set([
-        topicReplyActionKey(topicKey),
-        topicEditReplyActionKey(topicKey, 9),
-        siteBookmarkActionKey({ source: 'yaohuo', id: '123' }),
-        topicPollVoteActionKey(topicKey, { id: 'poll-1' })
-      ]).size
-    ).toBe(4);
+  it('keeps linux.do votes independent across posts and polls within a post', () => {
+    const topic = { source: 'linuxdo' as const, id: '123' };
+    const vote = (poll: Parameters<typeof topicPollVoteActionKey>[1]) => topicPollVoteActionKey(topic, poll);
+    expect(vote({ id: '1' })).not.toBe(vote({ id: '2' }));
+    expect(vote({ name: 'a' })).not.toBe(vote({ name: 'b' }));
+    expect(vote({ postId: '456' })).not.toBe(vote({ postId: '457' }));
+    const named = { id: 'choice', name: 'a', postId: '456' };
+    expect(vote(named)).not.toBe(vote({ ...named, postId: '457' }));
+    expect(vote(named)).not.toBe(vote({ ...named, name: 'b' }));
   });
 
-  it('keeps vote request keys scoped to each poll', () => {
-    const topicKey = 'linuxdo:123';
-
-    expect(topicPollVoteActionKey(topicKey, { id: 'poll-1' })).toBe('vote:linuxdo:123:poll-1');
-    expect(topicPollVoteActionKey(topicKey, { name: 'poll_name' })).toBe('vote:linuxdo:123:poll_name');
-    expect(topicPollVoteActionKey(topicKey, { postId: '456' })).toBe('vote:linuxdo:123:456');
-  });
-
-  it('keeps NodeSeek edit replies separate from new replies', () => {
-    expect(topicEditReplyActionKey('nodeseek:123', 9)).toBe('edit-reply:nodeseek:123:9');
-    expect(topicEditReplyActionKey('nodeseek:123', 9)).not.toBe(topicReplyActionKey('nodeseek:123'));
+  it('keeps a NodeSeek selection only while the same distinct choices are still permitted (WRITE-03)', () => {
+    const options = ['21', '22', '23'].map((id) => ({ id, label: '选项' + id }));
+    const poll = { id: '81', options, multiple: true, min: 2, max: 2 };
+    const valid = ['21', '22'];
+    const refreshed = { ...poll, options: options.map((option) => ({ ...option, count: 5 })).reverse() };
+    expect(nodeSeekVoteMatches(poll, refreshed, valid)).toBe(true);
+    for (const choices of [[], ['21'], ['21', '21'], ['21', '22', '23'], ['21', '24']]) {
+      expect(nodeSeekVoteMatches(poll, poll, choices)).toBe(false);
+    }
+    const single = { id: '81', options };
+    expect(nodeSeekVoteMatches(single, single, valid)).toBe(false);
+    const malformed = { id: '81', options: [{ id: '02', label: '选项' }] };
+    expect(nodeSeekVoteMatches(malformed, malformed, ['02'])).toBe(false);
+    const ambiguous = { ...poll, options: [options[0], options[0], options[2]] };
+    expect(nodeSeekVoteMatches(ambiguous, poll, valid)).toBe(false);
   });
 
   it('matches write refreshes only by their explicit identity kind', () => {
@@ -123,36 +123,6 @@ describe('topic action controller helpers', () => {
     expect(markCurrentNodeSeekOwnRepliesUnlikable(replies, 48872)).toBe(replies);
   });
 
-  it('updates only the edited reply content locally', () => {
-    const replies: Reply[] = [
-      ownReply({ contentMarkdown: '旧回复', contentHtml: '<p>旧回复</p>' }),
-      {
-        author: 'someone',
-        commentId: 10,
-        contentHtml: '<p>其他回复</p>',
-        createdAt: '2026-01-01T00:01:00.000Z'
-      }
-    ];
-
-    const updated = createEditedReplyUpdater(
-      {
-        commentId: 9,
-        contentMarkdown: '新回复 **重点**'
-      },
-      'nodeseek'
-    )(replies);
-
-    expect(updated[0]).toMatchObject({
-      author: '凡想世界',
-      authorId: '48872',
-      commentId: 9,
-      contentMarkdown: '新回复 **重点**'
-    });
-    expect(updated[0].contentHtml).toContain('<strong>重点</strong>');
-    expect(updated[0].preparedContent?.contentHtml).toBe(updated[0].contentHtml);
-    expect(updated[1]).toBe(replies[1]);
-  });
-
   it.each<[string, string[]]>([
     ['纯文本', []],
     ['前文\n\nnsapp://vote?id=3200\n\n后文', ['3200']],
@@ -204,18 +174,6 @@ describe('topic action controller helpers', () => {
     ).toBe(replies);
   });
 
-  it('retains the exact NodeSeek edit and its indented code block in the immediate cache', () => {
-    const original = { author: 'alice', commentId: 9, contentHtml: '<p>旧稿</p>', createdAt: '' };
-    const markdown = '    code()  \n';
-    const [edited] = createEditedReplyUpdater({ commentId: 9, contentMarkdown: markdown }, 'nodeseek')([original]);
-    expect(edited.contentMarkdown).toBe(markdown);
-    expect(edited.contentHtml).toContain('<pre>');
-    expect(edited.preparedContent?.contentHtml).toBe(edited.contentHtml);
-    expect(createEditedReplyUpdater({ commentId: 9, contentMarkdown: ' \n' }, 'nodeseek')([original])[0]).toBe(
-      original
-    );
-  });
-
   it('does not override refreshed edited replies that already came back from the source', () => {
     const refreshed: Reply[] = [
       {
@@ -232,7 +190,6 @@ describe('topic action controller helpers', () => {
   });
 
   it.each([
-    ['uses the saved NodeSeek login user id when the current user profile is not loaded', {}],
     ['disables NodeSeek interactions for current user replies that are already deletable', { canDelete: true }]
   ] as const)('%s', (_name, permissions) => {
     const [marked] = markCurrentNodeSeekOwnRepliesUnlikable([ownReply(permissions)], 48872);

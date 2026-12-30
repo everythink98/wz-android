@@ -68,7 +68,7 @@ export function TopicMenu({
 }: {
   onEditTopic?: () => void;
   yaohuo?: YaohuoTopicMenuProps;
-  onOpenOpening?: () => void;
+  onOpenOpening: () => void;
   onOpenOriginal: (url: string) => void;
   onOpenReadingSettings: () => void;
   onRefreshTopic?: () => void;
@@ -102,9 +102,7 @@ export function TopicMenu({
           onSelect={(action) => runTopicMenuAction(() => yaohuo.onSelect(action))}
         />
       ) : null}
-      {onOpenOpening ? (
-        <PopupMenuItem icon={ArrowUp} label="回到主楼" onPress={() => runTopicMenuAction(onOpenOpening)} />
-      ) : null}
+      <PopupMenuItem icon={ArrowUp} label="回到主楼" onPress={() => runTopicMenuAction(onOpenOpening)} />
       {onRefreshTopic ? (
         <PopupMenuItem
           disabled={refreshing}

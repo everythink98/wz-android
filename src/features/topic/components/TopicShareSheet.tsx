@@ -46,13 +46,14 @@ import {
   recoverCompatibleSvgArtifact,
   refreshCompatibleSvgPoster
 } from '@/platform/media/compatibleImageSources';
-import { captureLongTopicImage, loadTopicShareImage } from '@/platform/media/topicShareCapture';
+import { loadImage } from '@/platform/media/loadImage';
+import { captureLongTopicImage } from '@/platform/media/topicShareCapture';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { errorMessage } from '@/platform/network/errors';
 import { RequestTimeoutError } from '@/platform/network/request';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { buildHtmlRenderingStyles } from '@/ui/content/forumHtmlStyles';
-import { createForumStickerRenderers } from '@/ui/content/ForumStickerContent';
+import { createForumStickerContainerRenderers } from '@/ui/content/ForumStickerContent';
 import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
 import { ReaderStyleScope, useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { readerContentInset } from '@/ui/theme/layout';
@@ -121,7 +122,7 @@ async function decodeShareImage(
   }
   if (!artifact) {
     try {
-      return { image: await loadTopicShareImage(source, decodeSize, signal, packOriginal) };
+      return { image: await loadImage(source, decodeSize, signal, packOriginal) };
     } catch (error) {
       if (signal.aborted || declaredSvg || error instanceof RequestTimeoutError) throw error;
       artifact = await recoverCompatibleSvgArtifact(source, svgOptions);
@@ -144,14 +145,14 @@ async function decodeShareImage(
   }
   try {
     return {
-      image: await loadTopicShareImage(artifact.posterSource, decodeSize, signal),
+      image: await loadImage(artifact.posterSource, decodeSize, signal),
       dimensions: artifact.dimensions
     };
   } catch (error) {
     if (signal.aborted || error instanceof RequestTimeoutError) throw error;
     const refreshed = await refreshCompatibleSvgPoster(artifact, svgOptions);
     return {
-      image: await loadTopicShareImage(refreshed.posterSource, decodeSize, signal),
+      image: await loadImage(refreshed.posterSource, decodeSize, signal),
       dimensions: refreshed.dimensions
     };
   }
@@ -163,6 +164,13 @@ function ShareImage({ tnode }: { tnode: TNode }) {
   const index = Number(tnode.attributes['data-share-image-index']);
   return <ShareImageContent enabled={index < images.limit} index={index} options={images.options} tnode={tnode} />;
 }
+
+const shareMediaRenderers = {
+  ...createForumStickerContainerRenderers(useContentBoundarySpacing),
+  img: ShareImage,
+  [INLINE_FORUM_IMAGE_TAG]: ShareImage,
+  [FORUM_STICKER_TAG]: ShareImage
+};
 
 const ShareImageContent = memo(function ShareImageContent({
   enabled,
@@ -378,10 +386,6 @@ class TopicShareCaptureSession {
     return this.run === run && !run.signal.aborted;
   }
 
-  canCapture(run: AbortController) {
-    return this.owns(run) && this.ready;
-  }
-
   finish(run: AbortController) {
     if (this.run !== run) return;
     this.run = null;
@@ -491,21 +495,7 @@ function TopicShareAttempt({
     () => topicBodyRendererProps({ fontFamily, fontScale, lineHeight }, sharePaper.ink, () => undefined),
     [fontFamily, fontScale, lineHeight]
   );
-  const staticRenderers = useMemo(
-    () => ({
-      ...createForumStickerRenderers({
-        fontScale: settings.fontScale,
-        mediaContext,
-        nodeSeekMediaUserAgent: nodeSeekUserAgent,
-        useContentBoundarySpacing
-      }),
-      img: ShareImage,
-      [INLINE_FORUM_IMAGE_TAG]: ShareImage,
-      [FORUM_STICKER_TAG]: ShareImage
-    }),
-    [mediaContext, nodeSeekUserAgent, settings.fontScale]
-  );
-  const renderers = useTopicBodyRenderers(staticRenderers, sharePaper, htmlBaseStyle.fontSize, 'fit');
+  const renderers = useTopicBodyRenderers(shareMediaRenderers, sharePaper, htmlBaseStyle.fontSize, 'fit');
   const stackActions = windowWidth < 360 || settings.uiFontScale * systemFontScale > 1.3;
   const compactAuthor = windowWidth < 360 || fontScale * systemFontScale > 1.3;
   const scrollRef = useRef<ScrollViewInstance>(null);
@@ -577,7 +567,7 @@ function TopicShareAttempt({
     try {
       // Wait for the layout after the final decoded image before reading native pixels.
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-      if (!capture.canCapture(run)) return;
+      if (!capture.owns(run)) return;
       captured = await captureLongTopicImage(scrollRef.current, run.signal);
       if (!capture.owns(run)) return;
       if (action === 'share') await shareTopicImageFile(captured.uri, topic.title, () => capture.owns(run));

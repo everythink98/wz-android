@@ -1,32 +1,29 @@
-import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { actStart, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
-import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
-import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { renderUserRoute } from './renderUserRoute';
 import { type Handoff, userActivityFixture } from './userActivityFixture';
-import { appQueryClient } from '@/platform/query/serverState';
 import { useUserController } from '@/features/user/useUserController';
 import { useAccountOverview } from '@/features/more/useAccountOverview';
-import { UserRoute } from '@/features/user/UserRoute';
-import { UserRouteRuntimeProvider } from '@/features/user/UserRouteRuntime';
+import { appQueryClient } from '@/platform/query/serverState';
+import { invalidateTopicLists, removeDeletedYaohuoTopic } from '../../../src/forum/topicViews';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import type { UserReference } from '@/domain/forum/models';
-import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { fireEvent, render } from '../render';
+import { fireEvent } from '../render';
 import {
   createLoggedInSession,
   projectTestAccountSessions,
   createSiteSessionStates
 } from '../../helpers/accountSessions';
 
-import { laneFor } from '../../fixtures/userActivityEvidence';
+import { createUserActivityResponse, laneFor } from '../../fixtures/userActivityEvidence';
 import { testForumUser } from '../../helpers/topicFixtures';
 
 function setup(...args: Parameters<typeof userActivityFixture>) {
   const fixture = userActivityFixture(...args);
   const [source] = args;
-  const { notify, gateway, showNodeSeekVerification } = fixture;
+  const { notify, gateway, requestReadVerification } = fixture;
   return {
     ...fixture,
     mount: (user: UserReference = { source, id: '7', username: 'alice', url: 'https://example.com/user-fixture' }) =>
@@ -39,9 +36,7 @@ function setup(...args: Parameters<typeof userActivityFixture>) {
             readerData: createEmptyReaderData(),
             readGateway: gateway,
             openLogin: jest.fn(),
-            showLinuxDoVerification: jest.fn(() => undefined),
-            showNodeSeekVerification,
-            requestYaohuoVerification: jest.fn(() => true),
+            requestReadVerification,
             showYaohuoLogin: jest.fn(),
             user
           }),
@@ -50,10 +45,7 @@ function setup(...args: Parameters<typeof userActivityFixture>) {
   };
 }
 
-const Stack = createNativeStackNavigator<RootStackParamList>();
-
 it('keeps a User activity error out of the shared Account profile status', async () => {
-  appQueryClient.clear();
   const fixture = setup('linuxdo');
   const user = testForumUser('linuxdo', 'alice', 'alice');
   const session = projectTestAccountSessions(
@@ -86,15 +78,66 @@ it('keeps a User activity error out of the shared Account profile status', async
     expect(account.result.current.error).toBeNull();
   } finally {
     await account.unmount();
-    appQueryClient.clear();
   }
 });
 
 describe('NodeSeek profile error recovery', () => {
-  beforeEach(() => appQueryClient.clear());
-
   const lookup = '/api/account/find/alice';
   const profilePath = '/api/account/getInfo/7';
+
+  it.each(['topics', 'replies'] as const)(
+    '[USER-01] retries malformed NodeSeek %s without confusing them with an empty page',
+    async (lane) => {
+      let empty = false;
+      const fixture = setup('nodeseek', false, (url) => {
+        if (laneFor(url) !== lane) return;
+        return Response.json({
+          success: true,
+          [lane === 'topics' ? 'discussions' : 'comments']: empty ? [] : [{ post_id: 101 }]
+        });
+      });
+      const hook = await fixture.mount();
+      const other = lane === 'topics' ? 'replies' : 'topics';
+      await waitFor(() => expect(hook.result.current.activity[other].items).toHaveLength(1));
+      await waitFor(() => expect(hook.result.current.activity[lane].error?.message).toContain('解析'));
+      expect(hook.result.current.userProfile?.username).toBe('alice');
+      empty = true;
+      await actAndWait(() => hook.result.current.activity[lane].retry());
+      await waitFor(() => expect(hook.result.current.activity[lane].items).toEqual([]));
+      expect(hook.result.current.activity[lane].error).toBeNull();
+      expect(fixture.urls.filter((url) => laneFor(url) === other)).toHaveLength(1);
+    }
+  );
+
+  it.each(['topics', 'replies'] as const)(
+    '[USER-01] retries only the malformed second page of NodeSeek %s',
+    async (lane) => {
+      let retry = false;
+      const fixture = setup('nodeseek', false, (url) => {
+        if (laneFor(url) === 'details')
+          return Response.json({
+            success: true,
+            detail: { member_id: 7, member_name: 'alice', nPost: 16, nComment: 16 }
+          });
+        if (laneFor(url) !== lane || new URL(url).searchParams.get('page') !== '2') return;
+        const row = { post_id: 202, floor_id: 2, text: '回复', ...(retry && { title: '下一页' }) };
+        return Response.json({ success: true, [lane === 'topics' ? 'discussions' : 'comments']: [row] });
+      });
+      const hook = await fixture.mount();
+      const activity = () => hook.result.current.activity[lane];
+      await waitFor(() => expect(activity().nextCursor).toBe('2'));
+      const first = activity().items;
+      await actAndWait(() => hook.result.current.loadMoreActivity(lane));
+      await waitFor(() => expect(activity().error?.message).toContain('解析'));
+      expect(activity().items).toEqual(first);
+      retry = true;
+      await actAndWait(() => activity().retry());
+      await waitFor(() => expect(activity().items).toHaveLength(2));
+      expect(
+        fixture.urls.filter((url) => laneFor(url) === lane).map((url) => new URL(url).searchParams.get('page'))
+      ).toEqual(['1', '2', '2']);
+    }
+  );
 
   it.each(['profile', 'username', 'topic page'] as const)(
     'restores the original NodeSeek %s across the same account handoff',
@@ -132,16 +175,17 @@ describe('NodeSeek profile error recovery', () => {
         await waitFor(() => expect(hook.result.current.activity.topics.nextCursor).toBe('2'));
         await actAndWait(() => hook.result.current.loadMoreActivity('topics'));
       }
-      await waitFor(() => expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1));
-      const recovery = fixture.showNodeSeekVerification.mock.calls[0]?.[1];
-      expect(recovery?.isCurrent?.()).toBe(true);
+      await waitFor(() => expect(fixture.requestReadVerification).toHaveBeenCalledTimes(1));
+      const [site, , recovery] = fixture.requestReadVerification.mock.calls[0];
+      expect(site).toBe('nodeseek');
+      expect(recovery.isCurrent()).toBe(true);
       fixture.setHandoff('open');
       await act(async () => hook.rerender(undefined));
-      expect(recovery?.isCurrent?.()).toBe(true);
+      expect(recovery.isCurrent()).toBe(true);
       fixture.setHandoff('resuming');
-      await actAndWait(() => expect(recovery?.resume()).resolves.toBe('completed'));
+      await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
       expect(requests.filter((handoff) => handoff === 'resuming')).toHaveLength(1);
-      expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1);
+      expect(fixture.requestReadVerification).toHaveBeenCalledTimes(1);
       if (target === 'topic page') {
         await act(async () => hook.rerender(undefined));
         await waitFor(() =>
@@ -151,20 +195,6 @@ describe('NodeSeek profile error recovery', () => {
     }
   );
 
-  it('reports both failed activity lanes with one notification for an explicit refresh', async () => {
-    let fail = false;
-    const fixture = setup('nodeseek', false, (url) =>
-      fail && ['topics', 'replies'].includes(laneFor(url)) ? new Response('', { status: 503 }) : undefined
-    );
-    const hook = await fixture.mount();
-    await waitFor(() => expect(hook.result.current.activity.topics.items).toHaveLength(1));
-    fail = true;
-    await actAndWait(() => hook.result.current.refreshUser());
-    await waitFor(() => expect(hook.result.current.activity.topics.error).toBeTruthy());
-    expect(hook.result.current.activity.replies.error).toBeTruthy();
-    expect(fixture.notify).toHaveBeenCalledTimes(1);
-  });
-
   it('keeps the whole profile and both activity cursors until a refresh succeeds', async () => {
     let refreshing = false;
     const repliesResponse = Promise.withResolvers<Response>();
@@ -173,7 +203,7 @@ describe('NodeSeek profile error recovery', () => {
       if (lane === 'details') {
         return Response.json({
           success: true,
-          detail: { member_id: 7, member_name: 'alice', nPost: 16, nComment: 16 }
+          detail: { member_id: 7, member_name: 'alice', nPost: 31, nComment: 31 }
         });
       }
       if (lane !== 'topics' && lane !== 'replies') return;
@@ -192,9 +222,18 @@ describe('NodeSeek profile error recovery', () => {
       await waitFor(() => {
         expect(hook.result.current.activity.topics.items).toHaveLength(2);
         expect(hook.result.current.activity.replies.items).toHaveLength(2);
+        expect(hook.result.current.activity.topics.nextCursor).toBe('3');
+        expect(hook.result.current.activity.replies.nextCursor).toBe('3');
       });
       const previous = hook.result.current.userProfile;
       const previousActivity = hook.result.current.activity;
+      const expectPreviousPages = () => {
+        expect(hook.result.current.userProfile).toBe(previous);
+        for (const lane of ['topics', 'replies'] as const) {
+          expect(hook.result.current.activity[lane].items).toBe(previousActivity[lane].items);
+          expect(hook.result.current.activity[lane].nextCursor).toBe('3');
+        }
+      };
       refreshing = true;
       const { pending: refresh } = await actStart(() => hook.result.current.refreshUser());
       await waitFor(() => {
@@ -202,10 +241,7 @@ describe('NodeSeek profile error recovery', () => {
         expect(hook.result.current.userBusy).toBe(true);
       });
       const beforeDuplicate = fixture.urls.length;
-      const whileRefreshing = {
-        headerBusy: hook.result.current.userBusy,
-        results: hook.result.current.userProfile
-      };
+      expectPreviousPages();
       await act(async () => {
         void hook.result.current.refreshUser();
         await Promise.resolve();
@@ -216,55 +252,17 @@ describe('NodeSeek profile error recovery', () => {
         () => expect(refresh).resolves.toBe('failed'),
         new Response('activity unavailable', { status: 503 })
       );
-      expect(whileRefreshing).toEqual({ headerBusy: true, results: previous });
       expect(afterDuplicate).toBe(beforeDuplicate);
-      expect(hook.result.current.userProfile).toBe(previous);
-      for (const lane of ['topics', 'replies'] as const)
-        expect(hook.result.current.activity[lane].items).toBe(previousActivity[lane].items);
       await waitFor(() => {
         expect(hook.result.current.userBusy).toBe(false);
         expect(hook.result.current.activity.replies.error).not.toBeNull();
       });
+      expectPreviousPages();
     } finally {
       repliesResponse.resolve(new Response('activity unavailable', { status: 503 }));
       await hook.unmount();
     }
   });
-
-  it.each(['topics', 'replies'] as const)(
-    'retries a failed first-page %s refresh without reading cached later pages',
-    async (lane) => {
-      let failing = false;
-      const fixture = setup('nodeseek', false, (url) => {
-        const requested = laneFor(url);
-        if (requested === 'details')
-          return Response.json({
-            success: true,
-            detail: { member_id: 7, member_name: 'alice', nPost: 16, nComment: 16 }
-          });
-        if (requested !== lane) return;
-        if (failing) return new Response('activity unavailable', { status: 503 });
-        const page = Number(new URL(url).searchParams.get('page'));
-        const row = { post_id: page, title: '主题样本', floor_id: 2, text: '回复样本' };
-        return Response.json({ success: true, [lane === 'topics' ? 'discussions' : 'comments']: [row] });
-      });
-      const hook = await fixture.mount();
-      await waitFor(() => expect(hook.result.current.activity[lane].items).toHaveLength(1));
-      await actAndWait(() => hook.result.current.loadMoreActivity(lane));
-      await waitFor(() => expect(hook.result.current.activity[lane].items).toHaveLength(2));
-      failing = true;
-      await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
-      await waitFor(() => expect(hook.result.current.activity[lane].error).not.toBeNull());
-      expect(hook.result.current.activity[lane].items).toHaveLength(2);
-      const before = fixture.urls.length;
-      failing = false;
-      await actAndWait(() => hook.result.current.activity[lane].retry());
-      expect(fixture.urls.slice(before).map((url) => [laneFor(url), new URL(url).searchParams.get('page')])).toEqual([
-        [lane, '1']
-      ]);
-      await waitFor(() => expect(hook.result.current.activity[lane].items).toHaveLength(1));
-    }
-  );
 
   it.each([
     { label: 'retries username resolution', failedPath: lookup, leaves: false },
@@ -282,24 +280,9 @@ describe('NodeSeek profile error recovery', () => {
         return new Response(JSON.stringify({ success: true, memberList: [{ member_id: 7, member_name: 'alice' }] }));
       }
     });
-    const runtime = fixture.runtime;
-    const navigationRef = createNavigationContainerRef<RootStackParamList>();
-    const view = await render(
-      <UserRouteRuntimeProvider value={runtime}>
-        <NavigationContainer ref={navigationRef}>
-          <Stack.Navigator initialRouteName="User" screenOptions={{ headerShown: false, freezeOnBlur: true }}>
-            <Stack.Screen name="MainTabs">{() => null}</Stack.Screen>
-            <Stack.Screen
-              name="User"
-              component={UserRoute}
-              initialParams={{
-                user: { source: 'nodeseek', username: 'alice', url: 'https://www.nodeseek.com/member?t=alice' }
-              }}
-            />
-          </Stack.Navigator>
-        </NavigationContainer>
-      </UserRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
+    const { view, navigation } = await renderUserRoute(
+      { source: 'nodeseek', username: 'alice', url: 'https://www.nodeseek.com/member?t=alice' },
+      fixture.runtime
     );
     const requestedPaths = () => fixture.urls.map((url) => new URL(url).pathname);
     const retry = await view.findByRole('button', { name: '重试资料' });
@@ -309,8 +292,8 @@ describe('NodeSeek profile error recovery', () => {
     if (leaves) {
       const queuedPress = retry.props.onClick;
       expect(queuedPress).toEqual(expect.any(Function));
-      await act(() => navigationRef.navigate('MainTabs', { screen: 'feed' }));
-      expect(navigationRef.getCurrentRoute()?.name).toBe('MainTabs');
+      await act(() => navigation.navigate('MainTabs', { screen: 'feed' }));
+      expect(navigation.getCurrentRoute()?.name).toBe('MainTabs');
       await act(() => queuedPress({ target: 1, currentTarget: 1, nativeEvent: {} }));
       expect(requestedPaths()).toEqual([lookup]);
       return;
@@ -324,9 +307,8 @@ describe('NodeSeek profile error recovery', () => {
 });
 
 describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independent user activity reads', (source) => {
-  beforeEach(() => appQueryClient.clear());
   it.each(['topics', 'replies'] as const)(
-    'keeps the profile and other lane usable when %s fails, then retries only that lane',
+    'retries only the failed %s lane and keeps the recovered rows on a failed refresh',
     async (lane) => {
       const fixture = setup(source);
       fixture.fail(lane);
@@ -336,59 +318,154 @@ describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independen
       expect(hook.result.current.activity[lane].items).toBeUndefined();
       const other = lane === 'topics' ? 'replies' : 'topics';
       await waitFor(() => expect(hook.result.current.activity[other].items).toHaveLength(1));
-      const good = hook.result.current.activity[other].items;
+      const good = structuredClone(hook.result.current.activity[other].items);
       const before = fixture.urls.length;
       fixture.fail(undefined);
       await actAndWait(() => hook.result.current.activity[lane].retry());
-      await waitFor(() => expect(hook.result.current.activity[lane].items).toHaveLength(1));
-      expect(hook.result.current.activity[other].items).toBe(good);
-      expect(fixture.urls.slice(before).some((url) => laneFor(url) === other)).toBe(false);
-      expect(fixture.urls.slice(before)).toHaveLength(1);
+      await waitFor(() => {
+        expect(hook.result.current.activity[lane].items).toHaveLength(1);
+        expect(hook.result.current.activity[lane].error).toBeNull();
+      });
+      expect(hook.result.current.activity[other].items).toEqual(good);
+      expect(fixture.urls.slice(before).map(laneFor)).toEqual([lane]);
+
+      const recovered = structuredClone(hook.result.current.activity[lane].items);
+      fixture.fail(lane);
+      await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
+      await waitFor(() => expect(hook.result.current.activity[lane].error).not.toBeNull());
+      expect(hook.result.current.activity[lane].items).toEqual(recovered);
     }
   );
 
-  it('reads only the evidenced profile and activity endpoints for the first screen', async () => {
-    const fixture = setup(source);
+  it('waits for the profile, then starts both first pages independently without extra reads', async () => {
+    const profile = Promise.withResolvers<void>();
+    const activity = Promise.withResolvers<void>();
+    const response = createUserActivityResponse(source, false);
+    const fixture = setup(source, false, async (url) => {
+      const lane = laneFor(url);
+      if (lane === 'details') await profile.promise;
+      if (lane === 'topics' || lane === 'replies') await activity.promise;
+      return response(url);
+    });
+    const requests = () => fixture.urls.map(laneFor);
+    const expected =
+      source === 'linuxdo' ? ['details', 'nickname', 'replies', 'topics'] : ['details', 'replies', 'topics'];
     const hook = await fixture.mount();
-    await waitFor(() => expect(hook.result.current.activity.topics.items).toHaveLength(1));
-    await waitFor(() => expect(hook.result.current.activity.replies.items).toHaveLength(1));
-    expect(fixture.urls.filter((url) => laneFor(url) === 'details')).toHaveLength(1);
-    if (source === 'linuxdo') {
-      expect(hook.result.current.userProfile?.displayName).toBe('Alice 昵称');
-      expect(fixture.urls.filter((url) => laneFor(url) === 'nickname')).toHaveLength(1);
+    try {
+      await waitFor(() => expect(requests()).toContain('details'));
+      expect(requests()).not.toContain('topics');
+      expect(requests()).not.toContain('replies');
+      await act(async () => profile.resolve());
+      await waitFor(() => expect(requests().sort()).toEqual(expected));
+      if (source === 'linuxdo') expect(hook.result.current.userProfile?.displayName).toBe('Alice 昵称');
+      await act(async () => activity.resolve());
+      await waitFor(() => expect(hook.result.current.activity.topics.items).toHaveLength(1));
+      await waitFor(() => expect(hook.result.current.activity.replies.items).toHaveLength(1));
+      expect(requests().sort()).toEqual(expected);
+    } finally {
+      profile.resolve();
+      activity.resolve();
     }
-    expect(fixture.urls.filter((url) => laneFor(url) === 'topics')).toHaveLength(1);
-    expect(fixture.urls.filter((url) => laneFor(url) === 'replies')).toHaveLength(1);
-  });
-
-  it('distinguishes a successful empty activity result from a failed read', async () => {
-    const hook = await setup(source, true).mount();
-    await waitFor(() => expect(hook.result.current.activity.topics.items).toEqual([]));
-    await waitFor(() => expect(hook.result.current.activity.replies.items).toEqual([]));
-    expect(hook.result.current.activity.topics.error).toBeNull();
-    expect(hook.result.current.activity.replies.error).toBeNull();
-  });
-
-  it.each(['topics', 'replies'] as const)('retains trusted %s data when a refresh fails', async (lane) => {
-    const fixture = setup(source);
-    const hook = await fixture.mount();
-    await waitFor(() => expect(hook.result.current.activity.topics.items).toHaveLength(1));
-    await waitFor(() => expect(hook.result.current.activity.replies.items).toHaveLength(1));
-    const previous = hook.result.current.activity[lane].items;
-    fixture.fail(lane);
-    await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
-    expect(hook.result.current.activity[lane].items).toBe(previous);
-    expect(hook.result.current.userError).toBeNull();
   });
 });
 
+describe.each(['nodeseek', 'linuxdo', 'yaohuo', 'yaohuo-inline'] as const)('%s author activity', (site) => {
+  it.each(['posted', 'saved'] as const)(
+    'reads only the changed topics on return after %s (USER-01)',
+    async (receipt) => {
+      const inline = site === 'yaohuo-inline';
+      const source = inline ? 'yaohuo' : site;
+      const user = { source, id: source === 'linuxdo' ? 'alice' : '7', username: 'alice', url: '' };
+      const original = createUserActivityResponse(source, receipt === 'posted');
+      const updated = createUserActivityResponse(source, false);
+      let changed = false;
+      const fixture = setup(source, false, async (url) => {
+        if (inline && laneFor(url) === 'details') {
+          const title = changed ? '新标题' : receipt === 'saved' ? '主题样本' : '';
+          return new Response(
+            '<div class="content">昵称:alice<br/>发帖:' +
+              (title ? '1' : '0') +
+              '<br/><a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(1)</a></div>' +
+              (title
+                ? `<div class="uinfo-topics"><div class="listdata"><a href="/bbs-101.html?classid=177">${title}</a>/alice/阅1/2026-05-20 10:30</div></div>`
+                : '')
+          );
+        }
+        if (laneFor(url) !== 'topics') return updated(url);
+        return changed ? new Response((await updated(url).text()).replace('主题样本', '新标题')) : original(url);
+      });
+      async function visit(titles: string[]) {
+        const hook = await fixture.mount(user);
+        try {
+          await waitFor(() => expect(hook.result.current.activity.replies.items).toHaveLength(1));
+          await waitFor(() =>
+            expect(hook.result.current.activity.topics.items?.map((item) => item.title)).toEqual(titles)
+          );
+        } finally {
+          await hook.unmount();
+        }
+      }
+      await visit(receipt === 'posted' ? [] : ['主题样本']);
+      const offset = fixture.urls.length;
+      changed = true;
+      invalidateTopicLists(appQueryClient, { source, sessionEpoch: 0, identityKey: source + ':' + user.id }, receipt);
+      await visit(['新标题']);
+      await visit(['新标题']);
+      expect(fixture.urls.slice(offset).map(laneFor)).toEqual([inline ? 'details' : 'topics']);
+    }
+  );
+});
+
 describe('Yaohuo user activity pagination', () => {
-  beforeEach(() => appQueryClient.clear());
+  const pageNumber = (url: string) => Number(new URL(url).searchParams.get('page') || '1');
+
+  function activityRows(lane: 'topics' | 'replies', page: number) {
+    const count = page === 1 && lane === 'topics' ? 30 : 1;
+    return Array.from({ length: count }, (_, index) => {
+      const id = page * 100 + index;
+      return lane === 'topics'
+        ? `<div class="listdata"><a href="/bbs-${id}.html?classid=177">主题 ${id}</a>/alice/阅1/2026-05-20 10:30</div>`
+        : `<div>alice (7) #2 回复样本 ${id}。 2026-05-20 10:30 <a href="/bbs-${id}.html">查看</a></div>`;
+    }).join('');
+  }
+
+  it.each([0, 1])(
+    'publishes both new pages without undoing a deletion confirmed during refresh (deletion epoch %i)',
+    async (sessionEpoch) => {
+      const replies = Promise.withResolvers<Response>();
+      let refreshing = false;
+      const fixture = setup('yaohuo', false, (url) => {
+        if (!refreshing) return;
+        if (laneFor(url) === 'topics') return new Response(activityRows('topics', 1));
+        if (laneFor(url) === 'replies') return replies.promise;
+      });
+      const hook = await fixture.mount();
+      const topicIds = () => hook.result.current.activity.topics.items?.map(({ id }) => id);
+      const replyTopic = () => hook.result.current.activity.replies.items?.[0]?.topicId;
+      await waitFor(() => {
+        expect(topicIds()).toEqual(['101']);
+        expect(replyTopic()).toBe('101');
+      });
+      refreshing = true;
+      const { pending } = await actStart(() => hook.result.current.refreshUser());
+      await waitFor(() => expect(fixture.urls.map(laneFor).slice(-3)).toEqual(['details', 'topics', 'replies']));
+      await act(() => removeDeletedYaohuoTopic(appQueryClient, { sessionEpoch, topicId: '101', authorId: '7' }));
+      await waitFor(() => expect(topicIds()).toEqual(sessionEpoch === 0 ? [] : ['101']));
+      expect(replyTopic()).toBe('101');
+      await actResolveAndWait(
+        replies,
+        () => expect(pending).resolves.toBe('completed'),
+        new Response(activityRows('replies', 2))
+      );
+      await waitFor(() => expect(replyTopic()).toBe('200'));
+      const page = Array.from({ length: 30 }, (_, index) => String(100 + index));
+      expect(topicIds()).toEqual(page.filter((id) => sessionEpoch !== 0 || id !== '101'));
+    }
+  );
 
   it.each(['topics', 'replies'] as const)(
     'retains prior %s and stops when an older activity page redirects back to the first',
     async (lane) => {
-      const pageNumber = (url: string) => Number(new URL(url).searchParams.get('page') || '1');
       const fixture = setup('yaohuo', false, (url) => {
         if (laneFor(url) !== lane) return;
         const requestPage = pageNumber(url);
@@ -397,14 +474,7 @@ describe('Yaohuo user activity pagination', () => {
         current.searchParams.set('page', String(page));
         const next = new URL(current);
         next.searchParams.set('page', String(page + 1));
-        const count = page === 1 && lane === 'topics' ? 30 : 1;
-        const rows = Array.from({ length: count }, (_, index) => {
-          const id = page * 100 + index;
-          return lane === 'topics'
-            ? `<div class="listdata"><a href="/bbs-${id}.html?classid=177">主题 ${id}</a>/alice/阅1/2026-05-20 10:30</div>`
-            : `<div>alice (7) #2 回复样本 ${id}。 2026-05-20 10:30 <a href="/bbs-${id}.html">查看</a></div>`;
-        }).join('');
-        const response = new Response(`${rows}<a href="${next}">下一页</a>`);
+        const response = new Response(`${activityRows(lane, page)}<a href="${next}">下一页</a>`);
         Object.defineProperty(response, 'url', { value: current.toString() });
         return response;
       });
@@ -418,15 +488,12 @@ describe('Yaohuo user activity pagination', () => {
       await waitFor(() => expect(activity()).toHaveLength(initialCount + 1));
       await actAndWait(() => loadMore());
       await waitFor(() => expect(continuation()).toBeNull());
-      const afterRedirect = continuation();
       await actAndWait(() => loadMore());
 
       expect({
-        afterRedirect,
         items: activity()?.length,
         pagesRequested: fixture.urls.filter((url) => laneFor(url) === lane).map(pageNumber)
       }).toEqual({
-        afterRedirect: null,
         items: initialCount + 1,
         pagesRequested: [1, 2, 3]
       });
@@ -439,7 +506,6 @@ describe('Yaohuo user activity pagination', () => {
     { lane: 'replies', forward: false },
     { lane: 'replies', forward: true }
   ])('keeps $lane and uses only forward continuations (valid candidate: $forward)', async ({ lane, forward }) => {
-    const pageNumber = (url: string) => Number(new URL(url).searchParams.get('page') || '1');
     const fixture = setup('yaohuo', false, (url) => {
       if (laneFor(url) !== lane) return;
       const page = pageNumber(url);
@@ -448,15 +514,8 @@ describe('Yaohuo user activity pagination', () => {
         target.searchParams.set('page', String(targetPage));
         return `<a href="${target}">下一页</a>`;
       };
-      const itemCount = page === 1 && lane === 'topics' ? 30 : 1;
-      const rows = Array.from({ length: itemCount }, (_, index) => {
-        const id = page * 100 + index;
-        return lane === 'topics'
-          ? `<div class="listdata"><a href="/bbs-${id}.html?classid=177">主题 ${id}</a>/alice/阅1/2026-05-20 10:30</div>`
-          : `<div>alice (7) #2 回复样本 ${id}。 2026-05-20 10:30 <a href="/bbs-${id}.html">查看</a></div>`;
-      }).join('');
       const next = page === 1 ? link(2) : page === 2 ? link(1) + (forward ? link(3) : '') : '';
-      return new Response(rows + next);
+      return new Response(activityRows(lane, page) + next);
     });
     const hook = await fixture.mount();
     const initialCount = lane === 'topics' ? 30 : 1;

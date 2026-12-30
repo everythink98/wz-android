@@ -1,5 +1,22 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
+function expectDeferred(modules: string[], enter: () => void) {
+  const loaded: string[] = [];
+  try {
+    jest.isolateModules(() => {
+      for (const name of modules)
+        jest.doMock(name, () => {
+          loaded.push(name);
+          return {};
+        });
+      enter();
+    });
+    expect(loaded).toEqual([]);
+  } finally {
+    for (const name of modules) jest.dontMock(name);
+  }
+}
+
 describe('startup module evaluation', () => {
   it('keeps non-home pages, sharing, formulas and editor payloads outside the real App entry import chain', () => {
     const modules = [
@@ -17,7 +34,7 @@ describe('startup module evaluation', () => {
       '@/features/notifications/NotificationSettingsRoute',
       '@/ui/composer/generated/editorDocument.js',
       '@/features/topic/rendering/mathJaxSvg',
-      '@/sources/discourseNotifications',
+      '@/sources/linuxdo/notifications',
       '@/sources/nodeseek/notifications',
       '@/sources/yaohuo/notifications',
       '@/sources/searchRead',
@@ -33,60 +50,35 @@ describe('startup module evaluation', () => {
       '@/sources/yaohuo/user',
       'expo-sharing'
     ];
-    const loads = modules.map(() => jest.fn(() => ({})));
-    jest.isolateModules(() => {
-      modules.forEach((name, index) => jest.doMock(name, loads[index]));
+
+    try {
       jest.doMock('expo', () => ({ ...jest.requireActual<object>('expo'), registerRootComponent: jest.fn() }));
       jest.doMock('expo-dev-client', () => ({}));
-      require('../../../index');
-      const constants = require('expo-constants');
-      expect(constants.default.executionEnvironment).toBe(constants.ExecutionEnvironment.Bare);
-      expect(require('expo').isRunningInExpoGo()).toBe(false);
-      expect(modules.filter((_, index) => loads[index].mock.calls.length > 0)).toEqual([]);
-    });
-    modules.forEach((name) => jest.dontMock(name));
+      expectDeferred(modules, () => {
+        require('../../../index');
+        const constants = require('expo-constants');
+        expect(constants.default.executionEnvironment).toBe(constants.ExecutionEnvironment.Bare);
+        expect(require('expo').isRunningInExpoGo()).toBe(false);
+      });
+    } finally {
+      jest.dontMock('expo');
+      jest.dontMock('expo-dev-client');
+    }
   });
 
-  it('opens the notification list without evaluating its detail, settings, or conversation editor', () => {
-    const modules = [
-      '@/features/notifications/NotificationDetailScreen',
-      '@/features/notifications/NotificationSettingsScreen',
-      '@/features/notifications/useNotificationConversationReply'
-    ];
-    const loads = modules.map(() => jest.fn(() => ({})));
-    jest.isolateModules(() => {
-      modules.forEach((name, index) => jest.doMock(name, loads[index]));
-      require('@/features/notifications/NotificationRoute');
-      expect(modules.filter((_, index) => loads[index].mock.calls.length > 0)).toEqual([]);
-    });
-    modules.forEach((name) => jest.dontMock(name));
-  });
-
-  it('does not evaluate the single-site filter sheet when opening the search route module', () => {
-    const loadFilter = jest.fn(() => ({}));
-    jest.isolateModules(() => {
-      jest.doMock('@/features/search/SearchFilterSheet', loadFilter);
-      require('@/features/search/SearchRoute');
-      expect(loadFilter).not.toHaveBeenCalled();
-    });
-    jest.dontMock('@/features/search/SearchFilterSheet');
-  });
-
-  it('does not evaluate the bundled editor document when importing the editor', () => {
-    const loadDocument = jest.fn(() => ({ html: '<html>editor</html>' }));
-    jest.isolateModules(() => {
-      jest.doMock('@/ui/composer/generated/editorDocument.js', loadDocument);
-      require('@/ui/composer/StructuredReplyComposer');
-      expect(loadDocument).not.toHaveBeenCalled();
-    });
-  });
-
-  it('does not register MathJax or its fonts when importing the formula component', () => {
-    const loadRenderer = jest.fn(() => ({ renderMathJaxSvg: jest.fn() }));
-    jest.isolateModules(() => {
-      jest.doMock('@/features/topic/rendering/mathJaxSvg', loadRenderer);
-      require('@/features/topic/rendering/ForumMath');
-      expect(loadRenderer).not.toHaveBeenCalled();
-    });
+  it.each([
+    {
+      entry: '@/features/notifications/NotificationRoute',
+      deferred: [
+        '@/features/notifications/NotificationDetailScreen',
+        '@/features/notifications/NotificationSettingsScreen',
+        '@/features/notifications/useNotificationConversationReply'
+      ]
+    },
+    { entry: '@/features/search/SearchRoute', deferred: ['@/features/search/SearchFilterSheet'] },
+    { entry: '@/ui/composer/StructuredReplyComposer', deferred: ['@/ui/composer/generated/editorDocument.js'] },
+    { entry: '@/features/topic/rendering/ForumMath', deferred: ['@/features/topic/rendering/mathJaxSvg'] }
+  ])('keeps on-demand modules out of $entry', ({ entry, deferred }) => {
+    expectDeferred(deferred, () => require(entry));
   });
 });

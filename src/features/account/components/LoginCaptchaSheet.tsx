@@ -72,7 +72,6 @@ export function LoginCaptchaSheet({
             {...captcha}
             provider={provider}
             theme={theme.dark ? 'dark' : 'light'}
-            locale="zh-CN"
             containerWidth={contentWidth}
             fillContainer
             testID={`popup-stage1-webview-${provider}`}

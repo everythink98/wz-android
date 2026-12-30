@@ -1,9 +1,51 @@
 import { describe, expect, it, vi } from 'vitest';
-import { installDeviceApk } from '../../scripts/device-apk-install.mjs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { apkDigest } from '../../scripts/android-artifact.mjs';
+import { installCheckedDeviceApk, installDeviceApk } from '../../scripts/device-apk-install.mjs';
+import { temporaryDirectory } from './temporaryDirectory';
 
 const pkg = 'com.wz.reader.test';
 const apk = 'instrumentation.apk';
 const metadata = { package: pkg, versionCode: 0, certificate: 'a'.repeat(64), apkSha256: 'b'.repeat(64) };
+
+it('keeps signer inspection and installation on one private copy when a build replaces its output', () => {
+  const root = temporaryDirectory('checked-device-proof-');
+  const source = path.join(root, apk);
+  writeFileSync(source, 'original');
+  const sha256 = apkDigest(source);
+  let inspected = '';
+  let installed = '';
+  const artifact = { sha256 };
+  const result = installCheckedDeviceApk(root, artifact, {
+    pkg,
+    apk: source,
+    expected: null,
+    allowNew: true,
+    inspectApk(file: string) {
+      inspected = file;
+      writeFileSync(source, 'replacement');
+      return { ...metadata, apkSha256: apkDigest(file) };
+    },
+    adb(...args: string[]) {
+      if (args.join(' ') === 'shell pm list packages -u') return 'package:android';
+      if (args[0] === 'install') {
+        installed = args[2];
+        expect(readFileSync(installed, 'utf8')).toBe('original');
+        return 'Success';
+      }
+      if (args[1] === 'dumpsys') return 'userId=10001\nfirstInstallTime=initial\nUser 0: installed=true';
+      if (args[1] === 'pm') return 'package:/data/app/fixture/base.apk';
+      if (args[1] === 'sha256sum') return apkDigest(installed);
+      throw new Error('Unexpected command');
+    }
+  });
+  expect(result.apkSha256).toBe(sha256);
+  expect(installed).toBe(inspected);
+  expect(installed).not.toBe(source);
+  expect(existsSync(installed)).toBe(false);
+  expect(readFileSync(source, 'utf8')).toBe('replacement');
+});
 
 function fixture(packageList = 'package:android', known = false) {
   let installed = known;

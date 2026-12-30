@@ -1,5 +1,6 @@
 import type { ReaderMembership } from '@/domain/reader/readerRecordState';
-import { topicKey, type ReaderSettings } from '@/domain/reader/readerData';
+import { topicKey } from './entityKeys';
+import type { ReaderSettings } from '@/domain/reader/readerData';
 import { createListenerSet } from '@/domain/shared/listenerSet';
 import type { Topic } from './models';
 import type { DiscourseVisitedState } from './discourseReading';
@@ -48,6 +49,16 @@ type TopicListItemSelection = {
   subscribe(listener: () => void): () => void;
 };
 
+export function sameTopicListItemState(a: TopicListItemState, b: TopicListItemState) {
+  return (
+    a === b ||
+    (a.favorite === b.favorite &&
+      a.read === b.read &&
+      a.hasNewReplies === b.hasNewReplies &&
+      a.listDensity === b.listDensity)
+  );
+}
+
 export function createTopicListItemStateStore(initial: TopicListItemStateIndex) {
   let index = initial;
   const listeners = createListenerSet();
@@ -59,23 +70,19 @@ export function createTopicListItemStateStore(initial: TopicListItemStateIndex) 
         if (currentIndex !== index) {
           currentIndex = index;
           const next = getTopicListItemStateFromIndex(index, topic);
-          if (
-            next.favorite !== snapshot.favorite ||
-            next.read !== snapshot.read ||
-            next.hasNewReplies !== snapshot.hasNewReplies ||
-            next.listDensity !== snapshot.listDensity
-          ) {
-            snapshot = next;
-          }
+          if (!sameTopicListItemState(next, snapshot)) snapshot = next;
         }
         return snapshot;
       };
       return {
         getSnapshot,
         subscribe(listener) {
+          let previous = getSnapshot();
           return listeners.subscribe(() => {
-            const previous = snapshot;
-            if (getSnapshot() !== previous) listener();
+            const next = getSnapshot();
+            if (next === previous) return;
+            previous = next;
+            listener();
           });
         }
       };

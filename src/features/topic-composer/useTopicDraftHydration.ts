@@ -1,7 +1,7 @@
 import { captureTopicDraftInput } from '@/domain/forum/topicDraftSchema';
 import { YaohuoEditPasswordRequired, type YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 import { sameDraftItems } from '@/domain/forum/structuredComposer';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import {
   applyTopicEditReceipt,
   draftFromTopicEdit,
@@ -13,12 +13,13 @@ import {
   type TopicEditContext,
   type TopicSubmissionAttempt
 } from '@/domain/forum/topicComposer';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { ReadRecovery } from '@/forum/readRecovery';
 import { readTopicDraftAndAttempt } from '@/platform/persistence/topicDrafts';
 import { verifyTopicDraftAttachments } from '@/platform/media/topicDraftAttachments';
 import { errorMessage } from '@/platform/network/errors';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useDraftState } from '@/ui/hooks/useDraftState';
 import { isUnresolvedSubmission, restoredSubmission } from '@/domain/forum/topicDraftState';
 import type { TopicDraftBodySource } from './useTopicDraftPersistence';
 
@@ -54,7 +55,6 @@ type RestoredTopicDraft = {
   editing: TopicEditContext | null;
   bodySource: TopicDraftBodySource;
   untouchedEditBaseline: TopicDraft | null;
-  verifiedNow: boolean;
 };
 
 export function useTopicDraftHydration(input: {
@@ -92,12 +92,7 @@ export function useTopicDraftHydration(input: {
     [source, identityKey, target, editTopicId]
   );
   const keyRef = useCommittedRef(key);
-  const [snapshot, setSnapshot] = useState<State>(() => ({ phase: 'waiting', key: '', request: {} }));
-  const current = useRef(snapshot);
-  const publish = useCallback((value: State) => {
-    current.current = value;
-    setSnapshot(value);
-  }, []);
+  const [snapshot, current, publish] = useDraftState<State>(() => ({ phase: 'waiting', key: '', request: {} }));
   const request = snapshot.request;
   const resumeVerifiedEdit = (context: TopicEditContext) => {
     const state = current.current;
@@ -129,7 +124,7 @@ export function useTopicDraftHydration(input: {
     )
       return;
     publish({ phase: 'requested', key, request: {} });
-  }, [key, keyRef, publish, request]);
+  }, [current, key, keyRef, publish, request]);
 
   const recoverInitialEditRead = useCallback(async () => {
     const state = current.current;
@@ -208,7 +203,7 @@ export function useTopicDraftHydration(input: {
       if (isCurrent()) inputRef.current.reportVerificationError(cause);
       cancel();
     }
-  }, [inputRef, key, keyRef, publish]);
+  }, [current, inputRef, key, keyRef, publish]);
 
   useEffect(() => {
     const { source, identityKey, target, editTopicId } = inputRef.current.scope;
@@ -218,11 +213,19 @@ export function useTopicDraftHydration(input: {
     }
     const run: Run = { key, request, controller: new AbortController() };
     publish({ phase: 'running', key, request, run });
-    const owns = () =>
-      current.current.phase === 'running' &&
-      current.current.run === run &&
-      !run.controller.signal.aborted &&
-      keyRef.current === run.key;
+    const currentRequest = () => {
+      const state = current.current;
+      return state.key === key && state.request === request ? state : undefined;
+    };
+    const owns = () => {
+      const pending = currentRequest();
+      return (
+        pending?.phase === 'running' &&
+        pending.run === run &&
+        !run.controller.signal.aborted &&
+        keyRef.current === run.key
+      );
+    };
     inputRef.current.started();
     void (async () => {
       const previous = inputRef.current.getDraft();
@@ -239,9 +242,10 @@ export function useTopicDraftHydration(input: {
       let { stored, attempt } = await readTopicDraftAndAttempt(source, identityKey, target);
       if (!owns()) return;
       let editing: TopicEditContext | null = null;
+      const editEpoch = inputRef.current.sessionEpoch;
       const verified = request.verifiedEdit;
       const verifiedContext =
-        verified?.key === run.key && verified.sessionEpoch === inputRef.current.sessionEpoch ? verified.context : null;
+        verified?.key === run.key && verified.sessionEpoch === editEpoch ? verified.context : null;
       let untouched = isUntouchedEdit(stored, attempt);
       if (editTopicId && (!stored || (untouched && !isUnresolvedSubmission(attempt)))) {
         if (verifiedContext) {
@@ -278,16 +282,15 @@ export function useTopicDraftHydration(input: {
       if (!owns()) return;
       if (stored && attempt?.draftId === stored.id) restored = applyTopicEditReceipt(restored, attempt);
       if (stored && !sameDraftItems(restored.attachments, stored.attachments))
-        restored = { ...restored, revision: stored.revision + 1, updatedAt: Date.now() };
-      if (!owns()) return;
+        restored = { ...restored, revision: stored.revision + 1 };
+      if (editing && inputRef.current.sessionEpoch !== editEpoch) throw new Error('会话已变化，请重新加载编辑内容');
       inputRef.current.restored({
         stored,
         draft: restored,
         attempt: restoredSubmission(restored, attempt),
         editing,
         bodySource,
-        untouchedEditBaseline: stored && untouched && restored.revision === stored.revision ? stored : null,
-        verifiedNow: editing !== null && editing === verifiedContext
+        untouchedEditBaseline: stored && untouched && restored.revision === stored.revision ? stored : null
       });
       if (!owns()) return;
       if (stored && restored.revision !== stored.revision) await inputRef.current.persist(restored);
@@ -308,14 +311,14 @@ export function useTopicDraftHydration(input: {
           ? { phase: 'verification-required', key, request, message: errorMessage(cause) }
           : { phase: 'failed', key, request }
       );
-      if (keyRef.current === run.key && current.current.request === run.request) inputRef.current.failed(cause);
+      if (keyRef.current === run.key && currentRequest()) inputRef.current.failed(cause);
     });
     return () => {
       run.controller.abort();
-      const verification = editVerificationAttempt(current.current);
-      if (verification?.key === key && verification.request === request) verification.controller.abort();
+      const pending = currentRequest();
+      if (pending) editVerificationAttempt(pending)?.controller.abort();
     };
-  }, [inputRef, key, keyRef, publish, request]);
+  }, [current, inputRef, key, keyRef, publish, request]);
   return {
     loading:
       snapshot.key !== key ||

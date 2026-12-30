@@ -1,14 +1,15 @@
 import { useWebViewDocumentMount } from './useWebViewDocumentMount';
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef } from 'react';
 import { View } from 'react-native';
-import { WebView, type WebViewMessageEvent } from 'react-native-webview';
+import type { WebView, WebViewMessageEvent } from 'react-native-webview';
+import { AppWebView, ManagedWebViewSession } from '@/ui/AppWebView';
 import {
   buildStage2ShellHtml,
   getCustomLoginSiteOrigin,
   isTrustedCustomLoginMessageOrigin,
   parseStage2BridgeMessage,
   type Stage2ResultMessage
-} from '@/platform/network/customLoginScripts';
+} from '../customLoginScripts';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { hiddenBrowserStyles } from '../accountHostStyles';
 import type { CustomLoginStage2Request } from '../useCustomLoginController';
@@ -21,6 +22,7 @@ export type CleanAuthSubmitRequest = CustomLoginStage2Request;
 
 type CleanAuthSubmitWebViewProps = {
   userAgent?: string;
+  action: 'credentials' | 'logout';
   request: CleanAuthSubmitRequest;
   testID?: string;
   onResult: (result: Stage2ResultMessage) => void;
@@ -30,6 +32,7 @@ type CleanAuthSubmitWebViewProps = {
 
 export function CleanAuthSubmitWebView({
   userAgent,
+  action,
   request,
   testID,
   onResult,
@@ -42,13 +45,17 @@ export function CleanAuthSubmitWebView({
   const callbacks = useCommittedRef({ onResult, canSubmit });
   const requestRef = useCommittedRef(request);
 
+  const protectedWrite = useContext(ManagedWebViewSession);
   const targetOrigin = getCustomLoginSiteOrigin(request.site);
   const allowedOrigins = useMemo(() => [targetOrigin] as const, [targetOrigin]);
-  const html = useMemo(() => buildStage2ShellHtml(request.site, request.attemptId), [request.site, request.attemptId]);
+  const html = useMemo(
+    () => buildStage2ShellHtml(request.site, request.attemptId, protectedWrite),
+    [protectedWrite, request.site, request.attemptId]
+  );
   const source = useMemo(() => ({ html, baseUrl: `${targetOrigin}/` }), [html, targetOrigin]);
 
-  const generation = `${request.site}:${request.attemptId}`;
-  const isCurrentDocument = useWebViewDocumentMount(onWebViewMount, generation);
+  const generation = `${request.site}:${request.attemptId}:${action}:${protectedWrite}`;
+  const { isCurrent: isCurrentDocument } = useWebViewDocumentMount(onWebViewMount, generation);
 
   const emitOnce = useCallback(
     (result: Stage2ResultMessage) => {
@@ -135,16 +142,15 @@ export function CleanAuthSubmitWebView({
       importantForAccessibility="no-hide-descendants"
       style={hiddenBrowserStyles.host}
     >
-      <WebView
+      <AppWebView
+        intent={{ purpose: action, origins: allowedOrigins, locked: true }}
         userAgent={userAgent || undefined}
         key={generation}
         ref={webViewRef}
         testID={testID ?? 'stage2-clean-submit-webview'}
         source={source}
         originWhitelist={ALLOW_ALL_ORIGINS as unknown as string[]}
-        androidNavigationAllowedOrigins={allowedOrigins}
         androidNavigationAllowedSubframeOrigins={EMPTY_SUBFRAME_ORIGINS}
-        androidBlockAllMainFrameNavigations={true}
         androidLayerType="hardware"
         javaScriptEnabled
         javaScriptCanOpenWindowsAutomatically={false}

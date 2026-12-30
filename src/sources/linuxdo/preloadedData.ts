@@ -1,4 +1,5 @@
-import { htmlElementAttribute, isRecord, parseHtml } from '@/domain/forum/html';
+import { htmlElementAttribute, parseHtml } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { LINUXDO_BASE_URL } from './protocol';
 
 export const LINUXDO_MESSAGE_BUS_ORIGIN = 'https://ping.ldstatic.com';

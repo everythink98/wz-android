@@ -28,19 +28,31 @@ import type { TopicSiteRequests } from './useTopicSiteRequests';
 // A transfer belongs to the payer, receiver and reference, independently of which topic displayed it.
 const { paymentCommand, ...stardustPayments } = createStardustPayments();
 
-type StardustReadContext = Pick<TopicActionsRuntime, 'isRouteFocused' | 'getNodeSeekUserAgent'> &
-  Pick<TopicWriteControls, 'reject401Fetcher'>;
-type StardustContext = StardustReadContext &
-  Pick<TopicActionsRuntime, 'active' | 'sessionEpochs' | 'notify'> &
-  Pick<TopicWriteControls, 'ownsActionVisit' | 'executeMutation'> &
+type StardustContext = Pick<
+  TopicActionsRuntime,
+  'active' | 'sessionEpochs' | 'notify' | 'isRouteFocused' | 'getNodeSeekUserAgent'
+> &
+  Pick<TopicWriteControls, 'ownsActionVisit' | 'executeMutation' | 'reject401Fetcher'> &
   Pick<TopicActionScope, 'actionTopic' | 'actionDialogSignal'> &
   Pick<TopicSiteRequests, 'runNodeSeekRequest'>;
 
-export function useStardustReads(
-  { reject401Fetcher, getNodeSeekUserAgent, isRouteFocused }: StardustReadContext,
-  stardustPayer: string | undefined,
-  stardustReadScope: string | null
-) {
+export function useTopicStardust(context: StardustContext, nodeSeekUserId: number | null) {
+  const {
+    active,
+    sessionEpochs,
+    notify,
+    actionDialogSignal,
+    ownsActionVisit,
+    executeMutation,
+    runNodeSeekRequest,
+    actionTopic,
+    reject401Fetcher,
+    getNodeSeekUserAgent,
+    isRouteFocused
+  } = context;
+  const stardustPayer = nodeSeekUserId ? String(nodeSeekUserId) : undefined;
+  const stardustReadScope =
+    active && actionTopic.source === 'nodeseek' ? JSON.stringify([stardustPayer, sessionEpochs.nodeseek]) : null;
   const visit = useScopedVisit(stardustReadScope);
   const runStardustRead = useCallback(
     async <Result>(
@@ -102,35 +114,12 @@ export function useStardustReads(
       ),
     [runStardustRead]
   );
-  return { loadNodeSeekStardustPaymentPage, loadNodeSeekStardustStatus };
-}
-
-export function useTopicStardust(context: StardustContext, nodeSeekUserId: number | null) {
-  const {
-    active,
-    sessionEpochs,
-    notify,
-    actionDialogSignal,
-    ownsActionVisit,
-    executeMutation,
-    runNodeSeekRequest,
-    actionTopic
-  } = context;
-  const stardustPayer = nodeSeekUserId ? String(nodeSeekUserId) : undefined;
-  const stardustReadScope =
-    active && actionTopic?.source === 'nodeseek' ? JSON.stringify([stardustPayer, sessionEpochs.nodeseek]) : null;
-  const { reject401Fetcher, getNodeSeekUserAgent, isRouteFocused } = context;
-  const reads = useStardustReads(
-    { reject401Fetcher, getNodeSeekUserAgent, isRouteFocused },
-    stardustPayer,
-    stardustReadScope
-  );
   const sendPayment = useCallback(
     async (receive: NodeSeekStardustReceive): Promise<PaymentOutcome> => {
       const trace = beginDiagnosticTrace('topic', 'stardust-payment', {
-        ...(actionTopic ? { source: actionTopic.source } : {})
+        source: actionTopic.source
       });
-      if (actionTopic?.source !== 'nodeseek') {
+      if (actionTopic.source !== 'nodeseek') {
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         notify('当前主题不支持 Stardust');
         return 'failed';
@@ -181,8 +170,7 @@ export function useTopicStardust(context: StardustContext, nodeSeekUserId: numbe
           try {
             const sendResult = await runNodeSeekRequest(sendRequest, trace, ticket, {
               beforeSend,
-              dispatchState,
-              notifyFailure: false
+              dispatchState
             });
             if (!isConfirmedNodeSeekAction(sendResult)) {
               throw new Error('NodeSeek 返回内容格式不正确');
@@ -229,7 +217,8 @@ export function useTopicStardust(context: StardustContext, nodeSeekUserId: numbe
     stardustPayments,
     stardustPayer,
     stardustReadScope,
-    ...reads,
+    loadNodeSeekStardustPaymentPage,
+    loadNodeSeekStardustStatus,
     payNodeSeekStardust
   };
 }

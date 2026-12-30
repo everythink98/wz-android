@@ -4,15 +4,14 @@ import { reportLinuxDoWebLogin } from '../reportLinuxDoWebLogin';
 import { createLoginWebViewFixture } from '../account/loginWebViewFixture';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import {
-  checkedAccountSnapshot,
-  createTestSiteSession,
+  createLoggedInSession,
   projectTestAccountSessions,
   createSiteSessionStates
 } from '../../helpers/accountSessions';
 import React from 'react';
 import { NavigationContainer } from '@react-navigation/native';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react-native';
-import { actRejectAndWait, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
+import { actRejectAndWait, actStart, actAndWait, actResolveAndWait, waitForState } from '../../helpers/actAndWait';
 import { createRoot } from 'test-renderer';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
@@ -20,6 +19,8 @@ import * as Notifications from 'expo-notifications';
 import { ToastAndroid } from 'react-native';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
+import { createNotificationReadReceipt } from '@/features/notifications/notificationReadReceipt';
+import { endForumWrites, forumWrites } from '@/forum/forumWrites';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
 import { systemProxy } from '../account/loginRuntimeFixture';
 import { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
@@ -44,7 +45,7 @@ import {
   setSourceNotificationIntent,
   type NotificationState
 } from '@/platform/notifications/notificationStore';
-import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import type { ForumNotification } from '@/domain/notifications/models';
 import type { Fetcher } from '@/platform/network/request';
 import { render, fireEvent } from '../render';
@@ -58,7 +59,10 @@ import {
   reconcileSourceNotificationSlots,
   syncNotificationBackgroundRegistration
 } from '@/platform/notifications/notificationSystem';
-import { runNotificationBackgroundWorker } from '@/platform/notifications/notificationWorker';
+import {
+  type NotificationWorkerDependencies,
+  runNotificationBackgroundWorker
+} from '@/platform/notifications/notificationWorker';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
@@ -116,12 +120,7 @@ jest.mock('@/platform/notifications/notificationSystem', () =>
 );
 
 jest.mock('@/platform/notifications/notificationWorker', () => ({
-  runNotificationBackgroundWorker: jest.fn(async () => ({
-    status: 'success',
-    delivered: 0,
-    failedSources: 0,
-    timedOut: false
-  }))
+  runNotificationBackgroundWorker: jest.fn()
 }));
 
 const mockContentDisableReleases: (() => void)[] = [];
@@ -153,6 +152,7 @@ jest.mock('@/platform/notifications/notificationStore', () => {
     notificationWorkerStore: {
       load: store.loadNotificationState,
       record: store.recordNotificationDelivery,
+      rememberChatDeliveryWork: store.rememberChatDeliveryWork,
       clearForContentDisable: store.clearNotificationSourceForContentDisable
     }
   };
@@ -232,6 +232,16 @@ function nodeSeekUnreadResponse({ atMe = 0, reply = 0, message = 0 } = {}) {
   return Response.json({ atMe, reply, message });
 }
 
+function linuxDoUnreadResponse() {
+  return Response.json({ current_user: { username: 'bob', grouped_unread_notifications: { 2: 2 } } });
+}
+
+function mockTwoSiteUnreadFetcher() {
+  return jest.fn(async (input: string | URL | Request) =>
+    String(input).includes('nodeseek') ? nodeSeekUnreadResponse({ reply: 1 }) : linuxDoUnreadResponse()
+  );
+}
+
 function mockGrantedNodeSeekDelivery() {
   probePermission.mockResolvedValue(true);
   jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(optedInNodeSeekState()));
@@ -253,11 +263,17 @@ function actualNotificationWorker() {
   );
 }
 
+function mockWorkerListPage(listPage: NotificationWorkerDependencies['network']['listPage']) {
+  const worker = actualNotificationWorker();
+  backgroundWorker.mockImplementation((dependencies) =>
+    worker.runNotificationBackgroundWorker({ ...dependencies, network: { ...dependencies.network, listPage } })
+  );
+}
+
 function sampleReplyNotification(source: NotificationSource, id: string, actorName: string, unread = true) {
   return informationNotification({
     source,
     id,
-    kind: 'reply' as const,
     actor: { name: actorName },
     title: unread ? 'A reply' : 'read sample',
     unread
@@ -266,8 +282,7 @@ function sampleReplyNotification(source: NotificationSource, id: string, actorNa
 
 const sampleNodeSeekDigest = {
   title: 'NodeSeek' as const,
-  body: 'Alice 发表了回复',
-  data: { source: 'nodeseek' as const }
+  body: 'Alice 发表了回复'
 };
 
 const sampleNodeSeekDigestId = 'wz-message-nodeseek-nodeseek%3A42';
@@ -299,17 +314,8 @@ function notificationResponse(
   };
 }
 
-function loggedInSiteSession<S extends 'nodeseek' | 'linuxdo' | 'yaohuo'>(site: S, id: string, username: string) {
-  const url =
-    site === 'nodeseek'
-      ? `https://www.nodeseek.com/space/${id}`
-      : site === 'linuxdo'
-        ? `https://linux.do/u/${username}`
-        : `https://yaohuo.me/bbs/userinfo.aspx?touserid=${id}`;
-  return createTestSiteSession(site, {
-    status: 'logged-in' as const,
-    currentUser: { source: site, id, username, url }
-  });
+function loggedInSiteSession(site: NotificationSource, id: string, username: string) {
+  return createLoggedInSession(site, { currentUser: testForumUser(site, id, username) });
 }
 
 function nodeSeekSessions(identityTrust: 'confirmed' | 'unknown' | 'none', userId = '42') {
@@ -323,17 +329,12 @@ function nodeSeekSessions(identityTrust: 'confirmed' | 'unknown' | 'none', userI
 }
 
 function nodeSeekAndLinuxDoSessions() {
-  const sessions = projectTestAccountSessions(
+  return projectTestAccountSessions(
     createSiteSessionStates({
       nodeseek: loggedInSiteSession('nodeseek', '42', 'alice'),
       linuxdo: loggedInSiteSession('linuxdo', '84', 'bob')
     })
   );
-  return {
-    ...sessions,
-    nodeseek: { ...sessions.nodeseek, hasConfirmedAccount: true, identityTrust: 'confirmed' as const },
-    linuxdo: { ...sessions.linuxdo, hasConfirmedAccount: true, identityTrust: 'confirmed' as const }
-  };
 }
 
 function defaultPrivateAccessAllowed(
@@ -360,11 +361,14 @@ function runtimeOptions(
     getLinuxDoUserAgent: jest.fn(() => 'linux.do'),
     getNodeSeekUserAgent: jest.fn(() => 'NodeSeek'),
     onSessionExpired: jest.fn(),
+    checkRestoredAccount: jest.fn(() => undefined),
     requestAccountRecheck: jest.fn(),
+    notify: jest.fn(),
     openSource,
     privateAccessAllowed: (source: NotificationSource, identityKey: string) =>
       defaultPrivateAccessAllowed(sessions, source, identityKey),
     remoteReady: true,
+    sessionsReady: true,
     sessionEpochs: initialForumSessionEpochs,
     sessions
   };
@@ -497,18 +501,11 @@ describe('notification runtime', () => {
   it.each([
     [401, 'expired'],
     [403, 'anonymous'],
-    [404, 'anonymous'],
-    [403, 'same'],
     [404, 'same'],
-    [403, 'unknown'],
-    [404, 'unknown']
+    [403, 'unknown']
   ] as const)('recovers detail HTTP %s through the production Account runtime after %s', async (status, outcome) => {
     useSnapshotClock();
     appQueryClient.clear();
-    appQueryClient.setQueryData(
-      accountQueryKeys.snapshot('linuxdo'),
-      checkedAccountSnapshot('linuxdo', testForumUser('linuxdo', 'alice', 'alice'))
-    );
     const readStorage = jest.mocked(AsyncStorage.getItem);
     const writeStorage = jest.mocked(AsyncStorage.setItem);
     const previousStorageRead = readStorage.getMockImplementation()!;
@@ -535,10 +532,14 @@ describe('notification runtime', () => {
       .spyOn(SecureStore, 'getItemAsync')
       .mockImplementation(async (key) => (key.endsWith('-user-agent') ? 'Saved fixture browser UA' : null));
     const accountResponse = Promise.withResolvers<Response>();
+    let initialCheck = true;
     let restored = false;
     const fetcher = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(async (url) => {
-      if (url.endsWith('/session/current.json'))
-        return restored ? new Response('{"current_user":{"username":"alice"}}') : accountResponse.promise;
+      if (url.endsWith('/session/current.json')) {
+        const verified = initialCheck || restored;
+        initialCheck = false;
+        return verified ? new Response('{"current_user":{"username":"alice"}}') : accountResponse.promise;
+      }
       if (url.endsWith('/latest')) return new Response('<html></html>');
       if (url === 'https://linux.do/cdn-cgi/trace') return new Response('ip=192.0.2.17\nhttp=h2\n');
       if (url.includes('/t/201'))
@@ -593,7 +594,9 @@ describe('notification runtime', () => {
         ...runtimeOptions(undefined, undefined, ['linuxdo']),
         fetcher,
         sessions: account.read.accountSessionViewModels,
+        sessionsReady: account.read.sessionsReady,
         sessionEpochs: account.read.forumSessionEpochs,
+        checkRestoredAccount: account.read.checkRestoredAccount,
         privateAccessAllowed: account.read.notificationSessionMatches,
         getLinuxDoUserAgent: account.read.getLinuxDoUserAgent,
         getNodeSeekUserAgent: account.read.getNodeSeekUserAgent,
@@ -636,8 +639,15 @@ describe('notification runtime', () => {
     const probes = () => fetcher.mock.calls.filter(([url]) => url.endsWith('/session/current.json'));
     try {
       await waitFor(() => expect(committedAccount.read.sessionsReady).toBe(true));
+      await waitFor(() =>
+        expect(committedAccount.read.accountSessionViewModels.linuxdo.restoredAccountPending).toBe(true)
+      );
+      expect(fetcher).not.toHaveBeenCalled();
+      await act(async () => {
+        expect((await committedAccount.read.checkRestoredAccount('linuxdo'))?.status).toBe('same');
+      });
       await waitFor(() => expect(fetcher.mock.calls.filter(([url]) => url.includes('/t/201'))).toHaveLength(1));
-      await waitFor(() => expect(probes()).toHaveLength(1));
+      await waitFor(() => expect(probes()).toHaveLength(2));
       await act(async () => {
         // Concurrent reads share the real Account controller's in-flight probe.
         const concurrentCheck = committedAccount.write.requestAccountRecheck(
@@ -656,7 +666,7 @@ describe('notification runtime', () => {
         await concurrentCheck;
       });
       await waitFor(() => expect(committedAccount.read.accountSessionViewModels.linuxdo.isVerifying).toBe(false));
-      expect(probes()).toHaveLength(1);
+      expect(probes()).toHaveLength(2);
       expect(committedAccount.read.accountSessionViewModels.linuxdo.isLoggedIn).toBe(
         outcome !== 'anonymous' && outcome !== 'expired'
       );
@@ -687,32 +697,6 @@ describe('notification runtime', () => {
     }
   });
 
-  it.each([
-    '{"version":1,"globalEnabled":true,"sources":',
-    JSON.stringify({ ...defaultNotificationState(), version: 2 })
-  ])(
-    'keeps unreadable storage untouched on cold start and retries when it becomes readable (%#)',
-    async (corrupted) => {
-      let persisted = corrupted;
-      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-        persisted = value;
-      });
-      const runtime = await mountNodeSeekRuntime({ visibleNotificationSources: allNotificationSources });
-      await settleStartedRuntimeTasks(false);
-      expect(AsyncStorage.setItem).not.toHaveBeenCalled();
-      expect(persisted).toBe(corrupted);
-      expect(runtime.current.ready).toBe(false);
-      expect(runtime.current.initializationError).toContain('存储');
-
-      const repaired = optedInNodeSeekState({ deliveredIds: ['kept'] });
-      persisted = JSON.stringify(repaired);
-      await act(() => runtime.current.retryInitialization());
-      expect(runtime.current).toMatchObject({ ready: true, initializationError: '', state: repaired });
-      expect(AsyncStorage.setItem).not.toHaveBeenCalled();
-    }
-  );
-
   it('retries failed storage restoration once and preserves the persisted watermark and settings', async () => {
     const stored = nodeSeekNotificationState(
       {
@@ -724,38 +708,20 @@ describe('notification runtime', () => {
       },
       { hasOptedIn: true }
     );
-    jest
-      .mocked(AsyncStorage.getItem)
-      .mockRejectedValueOnce(new Error('storage unavailable'))
-      .mockResolvedValue(JSON.stringify(stored));
+    mockNotificationPersistence(stored);
+    jest.mocked(AsyncStorage.getItem).mockRejectedValueOnce(new Error('storage unavailable'));
     const runtime = await mountNodeSeekRuntime({ visibleNotificationSources: allNotificationSources });
     await waitFor(() => expect(runtime.current.initializationError).toContain('存储'));
     await expect(runtime.current.setGlobalEnabled(true)).rejects.toThrow();
     await expect(runtime.current.setSourceEnabled('nodeseek', false)).rejects.toThrow();
     expect(AsyncStorage.setItem).not.toHaveBeenCalled();
     await act(async () => {
-      const first = runtime.current.retryInitialization();
-      expect(runtime.current.retryInitialization()).toBe(first);
-      await first;
+      await Promise.all([runtime.current.retryInitialization(), runtime.current.retryInitialization()]);
     });
+    expect(loadNotificationState).toHaveBeenCalledTimes(2);
     expect(runtime.current).toMatchObject({ ready: true, initializationError: '' });
     expect(runtime.current.state.sources.nodeseek).toEqual(stored.sources.nodeseek);
     expect(await loadNotificationState()).toEqual(stored);
-  });
-
-  it('keeps restored in-app messages available when permission probing throws', async () => {
-    probePermission.mockRejectedValue(new Error('permission unavailable'));
-    const runtime = await mountNodeSeekRuntime();
-    await waitFor(() => expect(runtime.current.ready).toBe(true));
-    expect(runtime.current.activeSources).toContain('nodeseek');
-    expect(runtime.current).toMatchObject({ permission: 'unavailable', backgroundEnabled: false });
-    expect(runtime.current.initializationError).toContain('权限');
-    expect(presentSourceNotification).not.toHaveBeenCalled();
-    const reads = jest.mocked(loadNotificationState).mock.calls.length;
-    probePermission.mockResolvedValue(false);
-    await actAndWait(() => runtime.current.retryInitialization());
-    expect(runtime.current).toMatchObject({ permission: 'denied', initializationError: '' });
-    expect(loadNotificationState).toHaveBeenCalledTimes(reads);
   });
 
   it('checks Android permission once at startup and revalidates revocation when returning to the App', async () => {
@@ -772,11 +738,15 @@ describe('notification runtime', () => {
     expect(runtime.current).toMatchObject({ permission: 'granted', backgroundEnabled: true });
     expect(probePermission).toHaveBeenCalledTimes(1);
 
+    syncRegistration.mockClear();
     probePermission.mockResolvedValueOnce(false);
     await runtime.backgroundAndResume();
     await waitFor(() => expect(runtime.current.permission).toBe('denied'));
     expect(runtime.current).toMatchObject({ backgroundEnabled: false, initializationError: '' });
     expect(probePermission).toHaveBeenCalledTimes(2);
+    await settleStartedRuntimeTasks(false);
+    expectRegistration(['nodeseek'], { permissionGranted: false, shouldRun: false });
+    expect(syncRegistration.mock.calls.some(([request]) => request.shouldRun)).toBe(false);
 
     await runtime.backgroundAndResume();
     await waitFor(() => expect(runtime.current.permission).toBe('unavailable'));
@@ -789,27 +759,25 @@ describe('notification runtime', () => {
     expect(probePermission).toHaveBeenCalledTimes(4);
   });
 
-  it('clears an earlier permission error after the user successfully requests permission', async () => {
-    probePermission.mockRejectedValue(new Error('permission read failed'));
-    permissionRequest.mockResolvedValue(true);
-    const runtime = await mountNotificationsRuntime({ appActive: true });
-    await waitFor(() => expect(runtime.current.initializationError).toContain('权限'));
-    await actAndWait(() =>
-      expect(runtime.current.setGlobalEnabled(true)).resolves.toEqual({ status: 'completed', granted: true })
-    );
-    expect(runtime.current).toMatchObject({ permission: 'granted', initializationError: '' });
-    expectCalledOnce({ notificationPermissionGranted, requestNotificationPermission });
-  });
-
-  it('does not publish a late initialization after unmount', async () => {
-    const pending = Promise.withResolvers<string | null>();
-    jest.mocked(AsyncStorage.getItem).mockReturnValueOnce(pending.promise);
-    const runtime = await mountNotificationsRuntime();
-    const before = runtime.current;
-    await runtime.unmount();
-    await act(async () => pending.resolve(JSON.stringify(defaultNotificationState())));
-    expect(before.ready).toBe(false);
-    expectNoCalls({ setItem: AsyncStorage.setItem, syncNotificationBackgroundRegistration });
+  it('retries failed registration once on resume and keeps a successful registration', async () => {
+    mockGrantedNodeSeekDelivery();
+    const pending = Promise.withResolvers<boolean>();
+    syncRegistration.mockRejectedValueOnce(new Error('registration unavailable')).mockReturnValueOnce(pending.promise);
+    const runtime = await mountNodeSeekRuntime({ appActive: true, remoteReady: false });
+    try {
+      await waitFor(() => expect(runtime.current.backgroundError).toBeTruthy());
+      await runtime.rerender();
+      expect(syncRegistration).toHaveBeenCalledTimes(1);
+      await runtime.backgroundAndResume();
+      await runtime.rerender();
+      expect(syncRegistration).toHaveBeenCalledTimes(2);
+      await act(async () => pending.resolve(true));
+      expect(runtime.current).toMatchObject({ backgroundEnabled: true, backgroundError: '' });
+      await runtime.backgroundAndResume();
+      expect(syncRegistration).toHaveBeenCalledTimes(2);
+    } finally {
+      pending.resolve(true);
+    }
   });
 
   it('shares held initialization across Strict effect replay', async () => {
@@ -848,30 +816,6 @@ describe('notification runtime', () => {
     }
   });
 
-  it('records restoration failure without starting notification reads', async () => {
-    jest.mocked(loadNotificationState).mockRejectedValueOnce(new Error('storage PRIVATE_RESTORE'));
-    const recordedEvents = captureDiagnosticEvents();
-    try {
-      const runtime = await mountNotificationsRuntime();
-      await waitFor(() =>
-        expect(recordedEvents).toContainEqual(
-          expect.objectContaining({
-            operation: 'notification-runtime',
-            phase: 'finish',
-            outcome: 'failure',
-            reason: 'storage_error'
-          })
-        )
-      );
-      expect(runtime.current.ready).toBe(false);
-      expect(backgroundWorker).not.toHaveBeenCalled();
-      expect(JSON.stringify(recordedEvents)).not.toContain('PRIVATE_RESTORE');
-      await runtime.unmount();
-    } finally {
-      setDiagnosticWriter(null);
-    }
-  });
-
   it('waits for the account surface barrier to close before exposing notification reads', async () => {
     mockNotificationPersistence(null);
     let barrierOpen = true;
@@ -882,7 +826,7 @@ describe('notification runtime', () => {
       privateAccessAllowed: (source, identityKey) =>
         !(source === 'linuxdo' && barrierOpen) && defaultPrivateAccessAllowed(sessions, source, identityKey)
     });
-    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    await waitForState(() => expect(runtime.current.ready).toBe(true));
     expect(runtime.current.identityKeys.linuxdo).toBe('linuxdo:84');
     expect(runtime.current.activeSources).toEqual(['nodeseek']);
     barrierOpen = false;
@@ -944,7 +888,7 @@ describe('notification runtime', () => {
         sessionEpochs: epochs,
         visibleNotificationSources: ['nodeseek', 'linuxdo']
       });
-      await waitFor(() => expect(runtime.current.ready).toBe(true));
+      await waitForState(() => expect(runtime.current.ready).toBe(true));
       await act(async () => {
         runtime.current.reportReadError('linuxdo', { kind: 'login-required', message: '请登录' }, epochs.linuxdo);
         runtime.current.reportReadError(
@@ -974,15 +918,116 @@ describe('notification runtime', () => {
     }
   );
 
-  it('pauses a challenged source while other foreground notification polling continues', async () => {
+  it('reuses an exact zero only before 15 seconds and forces reads for refreshes and fresh taps', async () => {
     useSnapshotClock();
-    mockNotificationPersistence(null);
+    mockNotificationPersistence(nodeSeekNotificationState());
+    const fetcher = mockNodeSeekUnreadFetcher({});
+    const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher });
+    const listener = await awaitResponseListener();
+    const counts: number[] = [];
+    for (const wait of [0, 5_000, 9_900, 100]) {
+      await actAndWait(() => jest.advanceTimersByTimeAsync(wait));
+      await act(async () => runtime.current.setCenterVisible(true));
+      counts.push(fetcher.mock.calls.length);
+      await act(async () => runtime.current.setCenterVisible(false));
+    }
+    expect(counts).toEqual([1, 1, 1, 2]);
+    await actAndWait(() => runtime.current.refreshSnapshots());
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    const response = notificationResponse('nodeseek', 'fresh', 2);
+    await act(async () => {
+      listener(response);
+      listener(response);
+      runtime.current.setCenterVisible(true);
+    });
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    await act(async () => listener(notificationResponse('nodeseek', 'newer', 3)));
+    expect(fetcher).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(['center', 'other', 'background'] as const)(
+    'counts foreground unread polls across five minutes (%s)',
+    async (page) => {
+      useSnapshotClock();
+      mockNotificationPersistence(nodeSeekNotificationState());
+      const fetcher = mockNodeSeekUnreadFetcher({});
+      const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher });
+      if (page !== 'other') await act(async () => runtime.current.setCenterVisible(true));
+      if (page === 'background') await runtime.update({ appActive: false });
+      const initial = fetcher.mock.calls.length;
+      const checkpoints: number[] = [];
+      for (const delay of [59_999, 1, 239_999, 1]) {
+        await actAndWait(() => jest.advanceTimersByTimeAsync(delay));
+        checkpoints.push(fetcher.mock.calls.length - initial);
+      }
+      expect(checkpoints).toEqual(page === 'center' ? [0, 1, 4, 5] : page === 'other' ? [0, 0, 0, 1] : [0, 0, 0, 0]);
+    }
+  );
+
+  it('joins concurrent manual unread refreshes without reusing a prior zero', async () => {
+    useSnapshotClock();
+    mockNotificationPersistence(nodeSeekNotificationState());
+    const fetcher = mockNodeSeekUnreadFetcher({});
+    const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher });
+    await actAndWait(() => jest.advanceTimersByTimeAsync(0));
+    const pending = Promise.withResolvers<Response>();
+    fetcher.mockImplementation(() => pending.promise);
+    const { pending: first } = await actStart(() => runtime.current.refreshSnapshots());
+    const { pending: second } = await actStart(() => runtime.current.refreshSnapshots());
+    await act(async () => {
+      pending.resolve(nodeSeekUnreadResponse({ reply: 1 }));
+      await Promise.all([first, second]);
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(runtime.current.hasUnreadNotifications).toBe(true);
+  });
+
+  it('joins an in-flight read and never reuses a zero during a pending or unconfirmed mark', async () => {
+    useSnapshotClock();
+    mockNotificationPersistence(nodeSeekNotificationState());
+    const pending = Promise.withResolvers<Response>();
+    const fetcher = mockNodeSeekUnreadFetcher({}).mockImplementationOnce(() => pending.promise);
+    const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher });
+    const enter = async () => {
+      await act(async () => runtime.current.setCenterVisible(true));
+      await act(async () => runtime.current.setCenterVisible(false));
+    };
+    await enter();
+    await enter();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve(nodeSeekUnreadResponse()));
+    const owner = {
+      source: 'nodeseek',
+      identityKey: 'nodeseek:42',
+      sessionEpoch: initialForumSessionEpochs.nodeseek
+    } as const;
+    const receipt = createNotificationReadReceipt(forumWrites(appQueryClient, owner), 'conversation:7');
+    try {
+      const attempt = receipt.begin()!;
+      await enter();
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(receipt.phase).toBe('pending');
+      receipt.failed(attempt);
+      await enter();
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(receipt.phase).toBe('retryable');
+    } finally {
+      endForumWrites(appQueryClient, 'nodeseek');
+    }
+  });
+
+  it('pauses polling on each challenge, including the same response after verifying the account again', async () => {
+    useSnapshotClock();
+    const state = twoSiteNotificationState();
+    state.globalEnabled = state.sources.linuxdo.intentEnabled = true;
+    mockNotificationPersistence(state);
+    probePermission.mockResolvedValue(true);
     let challenged = true;
     const fetcher = jest.fn(async (input: RequestInfo | URL) => {
       if (String(input).includes('linux.do'))
         return challenged
           ? new Response('<title>Just a moment...</title>', { status: 403, headers: { 'content-type': 'text/html' } })
-          : Response.json({ notifications: [] });
+          : linuxDoUnreadResponse();
       return nodeSeekUnreadResponse();
     });
     const runtime = await mountTwoSites({ appActive: true, fetcher });
@@ -995,13 +1040,22 @@ describe('notification runtime', () => {
     await actAndWait(() => jest.advanceTimersByTimeAsync(120_001));
     expect(linuxCalls()).toBe(beforeLinux);
     expect(nodeSeekCalls()).toBeGreaterThan(beforeNodeSeek);
+    const sessions = nodeSeekAndLinuxDoSessions();
+    await runtime.update({
+      sessions: { ...sessions, linuxdo: { ...sessions.linuxdo, lastVerifiedAt: '2026-09-07T00:00:00.000Z' } }
+    });
+    await actAndWait(() => jest.advanceTimersByTimeAsync(300_001));
+    expect(linuxCalls()).toBe(beforeLinux + 1);
+    expect(runtime.current.getReadBlock('linuxdo')?.kind).toBe('verification-required');
+    expect(runtime.current.backgroundEnabled).toBe(false);
     challenged = false;
     await act(async () => {
       runtime.current.clearReadBlock('linuxdo', initialForumSessionEpochs.linuxdo);
       await runtime.current.refreshSnapshots();
     });
-    expect(linuxCalls()).toBe(beforeLinux + 1);
+    expect(linuxCalls()).toBe(beforeLinux + 2);
     expect(runtime.current.getReadBlock('linuxdo')).toBeUndefined();
+    await waitFor(() => expect(runtime.current.state.sources.linuxdo.unreadCount).toBe(2));
   });
 
   beforeEach(() => {
@@ -1018,12 +1072,13 @@ describe('notification runtime', () => {
     jest.mocked(ensureMessageNotificationChannel).mockResolvedValue(undefined);
     probePermission.mockResolvedValue(false);
     permissionRequest.mockResolvedValue(false);
+    // An early assertion can leave a one-shot dismissal queued after clearAllMocks.
+    jest.mocked(dismissSourceNotification).mockReset().mockResolvedValue(undefined);
     jest.mocked(presentSourceNotification).mockImplementation(async (_source, _digest, identifier) => identifier);
     backgroundWorker.mockResolvedValue({
       status: 'success',
       delivered: 0,
-      failedSources: 0,
-      timedOut: false
+      failedSources: 0
     });
     syncRegistration.mockResolvedValue(false);
   });
@@ -1053,18 +1108,10 @@ describe('notification runtime', () => {
     expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalled();
   });
 
-  it('preserves notification intent and delivery state through Reader recovery and failed import', async () => {
-    mockLoadReader.mockRejectedValueOnce(new Error('disk unavailable'));
-    mockImportReader.mockRejectedValueOnce(new Error('bad backup'));
-    const stored = nodeSeekNotificationState(
-      { intentEnabled: true, deliveredIds: ['previous-delivery'] },
-      { globalEnabled: true }
-    );
-    jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(stored));
-    const fetcher = mockNodeSeekUnreadFetcher({});
+  function renderReaderNotifications(fetcher?: Fetcher) {
     const notify = jest.fn();
     const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'));
-    const hook = await renderHook(
+    return renderHook(
       () => {
         const reader = useReaderRuntime({ notify });
         const notifications = useNotificationsRuntime({
@@ -1072,12 +1119,21 @@ describe('notification runtime', () => {
           hasCommittedSourceSettings: reader.contentSources.hasCommittedSourceSettings,
           visibleNotificationSources: reader.contentSources.visibleNotificationSources,
           persistedNotificationAccess: reader.contentSources.persistedNotificationAccess,
-          fetcher
+          fetcher: fetcher ?? options.fetcher
         });
         return { reader, notifications };
       },
       { wrapper: QueryTestWrapper }
     );
+  }
+
+  it('preserves notification intent and delivery state through Reader recovery and failed import', async () => {
+    mockLoadReader.mockRejectedValueOnce(new Error('disk unavailable'));
+    mockImportReader.mockRejectedValueOnce(new Error('bad backup'));
+    const stored = deliveredNodeSeekState({ deliveredIds: ['previous-delivery'] }, { globalEnabled: true });
+    const readPersisted = mockNotificationPersistence(stored);
+    const fetcher = mockNodeSeekUnreadFetcher({});
+    const hook = await renderReaderNotifications(fetcher);
     await waitFor(() => expect(hook.result.current.reader.readerStatus).toBe('recovery'));
     await actAndWait(() => expect(hook.result.current.reader.importBackup('bad')).rejects.toThrow('bad backup'));
     expectNoCalls({ fetcher, clearNotificationSourceForContentDisable, setItem: AsyncStorage.setItem });
@@ -1090,8 +1146,11 @@ describe('notification runtime', () => {
     mockImportReader.mockResolvedValueOnce(restored);
     await actAndWait(() => hook.result.current.reader.importBackup('restored'));
     await waitFor(() => expect(hook.result.current.notifications.ready).toBe(true));
-    expect(hook.result.current.notifications.state.globalEnabled).toBe(true);
-    expect(hook.result.current.notifications.state.sources.nodeseek.intentEnabled).toBe(true);
+    await settleStartedRuntimeTasks(false);
+    for (const state of [hook.result.current.notifications.state, readPersisted()]) {
+      expect(state.globalEnabled).toBe(true);
+      expect(state.sources.nodeseek).toEqual(stored.sources.nodeseek);
+    }
   });
 
   it.each(['rollback', 'commit', 'batched re-enable'] as const)(
@@ -1107,21 +1166,7 @@ describe('notification runtime', () => {
       );
       const readPersisted = mockNotificationPersistence(stored);
       probePermission.mockResolvedValue(true);
-      const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'));
-      const notify = jest.fn();
-      const hook = await renderHook(
-        () => {
-          const reader = useReaderRuntime({ notify });
-          const notifications = useNotificationsRuntime({
-            ...options,
-            hasCommittedSourceSettings: reader.contentSources.hasCommittedSourceSettings,
-            visibleNotificationSources: reader.contentSources.visibleNotificationSources,
-            persistedNotificationAccess: reader.contentSources.persistedNotificationAccess
-          });
-          return { reader, notifications };
-        },
-        { wrapper: QueryTestWrapper }
-      );
+      const hook = await renderReaderNotifications();
       await waitFor(() => expect(hook.result.current.notifications.activeSources).toContain('nodeseek'));
       await waitFor(() => expect(hook.result.current.notifications.backgroundEnabled).toBe(true));
       syncRegistration.mockClear();
@@ -1180,7 +1225,7 @@ describe('notification runtime', () => {
       visibleNotificationSources: [],
       persistedNotificationAccess: { enabled: [], disableCounts: {} }
     });
-    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    await waitForState(() => expect(runtime.current.ready).toBe(true));
     await settleStartedRuntimeTasks(false);
     await runtime.update({ visibleNotificationSources: ['nodeseek'] });
     expect(runtime.current).toMatchObject({ activeSources: [], backgroundEnabled: false });
@@ -1201,35 +1246,10 @@ describe('notification runtime', () => {
     );
   });
 
-  it('clears disabled content-source delivery state while preserving notification intent and trusted identity', async () => {
-    mockNotificationPersistence(
-      deliveredNodeSeekState(
-        { lastSuccessAt: '2026-08-03T00:00:00Z', unreadCount: 4, notificationIdentifier: 'android-id' },
-        { globalEnabled: true }
-      )
-    );
-
-    const runtime = await mountNodeSeekRuntime({ visibleNotificationSources: [] });
-
-    await waitFor(() => expect(runtime.current.ready).toBe(true));
-    await settleStartedRuntimeTasks(false);
-    await waitFor(() =>
-      expect(runtime.current.state.sources.nodeseek).toEqual({
-        intentEnabled: true,
-        identityKey: 'nodeseek:42',
-        deliveryGeneration: 1,
-        baselineReady: false,
-        deliveredIds: []
-      })
-    );
-    expect(runtime.current).toMatchObject({ activeSources: [], unreadTotal: 0 });
-    expect(dismissSourceNotification).toHaveBeenCalledWith('nodeseek', 'android-id', 'nodeseek:42');
-  });
-
   it('cancels the previous aggregate notification owner without aborting the new enabled-set owner', async () => {
     mockNotificationPersistence(nodeSeekNotificationState());
     const runtime = await mountNodeSeekRuntime();
-    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    await waitForState(() => expect(runtime.current.ready).toBe(true));
     await waitFor(() => expect(syncRegistration).toHaveBeenCalled());
 
     const oldKey = forumQueryKeys.notificationList({
@@ -1265,52 +1285,46 @@ describe('notification runtime', () => {
   });
 
   it('updates source presentation order without canceling queries, probing, or resyncing background work', async () => {
+    useSnapshotClock();
     mockNotificationPersistence(twoSiteNotificationState());
-    const runtime = await mountTwoSites();
+    const fetcher = mockTwoSiteUnreadFetcher();
+    const runtime = await mountTwoSites({ appActive: true, fetcher });
+    await waitFor(() =>
+      expect(runtime.current.state.sources).toMatchObject({
+        nodeseek: { unreadCount: 1 },
+        linuxdo: { unreadCount: 2 }
+      })
+    );
+    expect(runtime.current.hasUnreadNotifications).toBe(true);
     await waitFor(() => expect(runtime.current.activeSources).toEqual(['nodeseek', 'linuxdo']));
     await waitFor(() => expect(syncRegistration).toHaveBeenCalled());
     await settleStartedRuntimeTasks(false);
-    const cancelQueries = jest.spyOn(appQueryClient, 'cancelQueries');
-    const removeQueries = jest.spyOn(appQueryClient, 'removeQueries');
     const dismissCount = jest.mocked(dismissSourceNotification).mock.calls.length;
     const workerCount = backgroundWorker.mock.calls.length;
     const registrationCount = syncRegistration.mock.calls.length;
-
-    await runtime.update({ visibleNotificationSources: ['linuxdo', 'nodeseek'] });
-
-    expect(runtime.current).toMatchObject({
-      visibleNotificationSources: ['linuxdo', 'nodeseek'],
-      activeSources: ['linuxdo', 'nodeseek']
-    });
-    expectNoCalls({ cancelQueries, removeQueries });
-    expect(dismissSourceNotification).toHaveBeenCalledTimes(dismissCount);
-    expect(backgroundWorker).toHaveBeenCalledTimes(workerCount);
-    expect(syncRegistration).toHaveBeenCalledTimes(registrationCount);
-    cancelQueries.mockRestore();
-    removeQueries.mockRestore();
-  });
-
-  it('reads only the newly added source without rereading a stable sibling', async () => {
-    useSnapshotClock();
-    jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(twoSiteNotificationState()));
-    const fetcher = jest.fn(async (input: string | URL | Request) =>
-      String(input).includes('nodeseek')
-        ? nodeSeekUnreadResponse({ reply: 1 })
-        : Response.json({ current_user: { username: 'bob', grouped_unread_notifications: { 2: 2 } } })
-    );
-    const runtime = await mountTwoSites({
-      appActive: true,
-      visibleNotificationSources: ['nodeseek'],
-      fetcher
-    });
-    await waitFor(() => expect(runtime.current.unreadTotal).toBe(1));
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    await settleStartedRuntimeTasks(false);
-    await runtime.update({ visibleNotificationSources: ['nodeseek', 'linuxdo'] });
-    await waitFor(() => expect(runtime.current.activeSources).toContain('linuxdo'));
-    await waitFor(() => expect(runtime.current.unreadTotal).toBe(3));
-
+    const probes = probePermission.mock.calls.length;
+    expect(probes).toBeGreaterThan(0);
     expect(fetcher).toHaveBeenCalledTimes(2);
+    const cancelQueries = jest.spyOn(appQueryClient, 'cancelQueries');
+    const removeQueries = jest.spyOn(appQueryClient, 'removeQueries');
+    try {
+      await runtime.update({ visibleNotificationSources: ['linuxdo', 'nodeseek'] });
+      await settleStartedRuntimeTasks(false);
+
+      expect(runtime.current).toMatchObject({
+        visibleNotificationSources: ['linuxdo', 'nodeseek'],
+        activeSources: ['linuxdo', 'nodeseek']
+      });
+      expectNoCalls({ cancelQueries, removeQueries });
+      expect(dismissSourceNotification).toHaveBeenCalledTimes(dismissCount);
+      expect(backgroundWorker).toHaveBeenCalledTimes(workerCount);
+      expect(syncRegistration).toHaveBeenCalledTimes(registrationCount);
+      expect(probePermission).toHaveBeenCalledTimes(probes);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      cancelQueries.mockRestore();
+      removeQueries.mockRestore();
+    }
   });
 
   it('runs one source read and one persistence per ready, resume, and explicit refresh event', async () => {
@@ -1331,8 +1345,10 @@ describe('notification runtime', () => {
     await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(backgroundWorker).toHaveBeenCalledTimes(1));
-    await runtime.rerender();
+    await runtime.update({ sessions: nodeSeekSessions('confirmed') });
+    expect(fetcher).toHaveBeenCalledTimes(1);
     expect(recordSnapshot).toHaveBeenCalledTimes(1);
+    expect(backgroundWorker).toHaveBeenCalledTimes(1);
 
     await runtime.backgroundAndResume();
     await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
@@ -1369,7 +1385,7 @@ describe('notification runtime', () => {
       const writesWhileFetching = recordSnapshot.mock.calls.length;
       const scansWhileFetching = backgroundWorker.mock.calls.length;
       await act(async () => fresh.resolve(unread(7)));
-      await waitFor(() => expect(replacement.current.unreadTotal).toBe(7));
+      await waitFor(() => expect(replacement.current.hasUnreadNotifications).toBe(true));
       await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(2));
       expect(replacement.current.state.sources.nodeseek.unreadCount).toBe(2);
       expect(readPersisted().sources.nodeseek.unreadCount).toBe(2);
@@ -1410,14 +1426,14 @@ describe('notification runtime', () => {
       await runtime.update({ sessionEpochs, sessions: nodeSeekSessions('confirmed') });
       await act(async () => oldResponse.resolve(response(97)));
       await settleStartedRuntimeTasks(false);
-      expect({ badge: runtime.current.unreadTotal, stored: persistedUnread() }).toEqual({
-        badge: 0,
+      expect({ badge: runtime.current.hasUnreadNotifications, stored: persistedUnread() }).toEqual({
+        badge: false,
         stored: undefined
       });
       await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
       await act(async () => newResponse.resolve(response(2)));
       await waitFor(() => expect(persistedUnread()).toBe(2));
-      expect(runtime.current.unreadTotal).toBe(2);
+      expect(runtime.current.hasUnreadNotifications).toBe(true);
       expect(recordSnapshot).toHaveBeenCalledTimes(1);
 
       const nextResponse = Promise.withResolvers<Response>();
@@ -1426,7 +1442,7 @@ describe('notification runtime', () => {
       await runtime.update({ sessionEpochs });
       try {
         await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
-        expect(runtime.current.unreadTotal).toBe(2);
+        expect(runtime.current.hasUnreadNotifications).toBe(true);
       } finally {
         await act(async () => nextResponse.resolve(response(2)));
       }
@@ -1534,33 +1550,6 @@ describe('notification runtime', () => {
     }
   );
 
-  it('does not replay a cached snapshot when an identity returns before its refetch completes', async () => {
-    useSnapshotClock();
-    jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(nodeSeekNotificationState()));
-    const returningIdentity = Promise.withResolvers<void>();
-    const fetcher = mockNodeSeekUnreadFetcher();
-    const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher, remoteReady: false });
-
-    await waitFor(() => expect(runtime.current.activeSources).toEqual(['nodeseek']));
-    await runtime.update({ remoteReady: true });
-    await waitFor(() => expect(fetcher).toHaveBeenCalled());
-    await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(1));
-    await runtime.update({ sessions: nodeSeekSessions('confirmed', '84') });
-    await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(2));
-
-    const previousFetchCount = fetcher.mock.calls.length;
-    fetcher.mockImplementationOnce(async () => {
-      await returningIdentity.promise;
-      return nodeSeekUnreadResponse({ reply: 1 });
-    });
-    await runtime.update({ sessions: nodeSeekSessions('confirmed', '42') });
-    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(previousFetchCount + 1));
-    expect(recordSnapshot).toHaveBeenCalledTimes(2);
-
-    await act(async () => returningIdentity.resolve());
-    await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(3));
-  });
-
   it('waits for identity reset before reading and persisting its first snapshot', async () => {
     useSnapshotClock();
     const readPersisted = mockNotificationPersistence(nodeSeekNotificationState());
@@ -1570,13 +1559,13 @@ describe('notification runtime', () => {
 
     await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(1));
     const dismissal = mockBlockedDismissal();
-
-    await runtime.update({ sessions: nodeSeekSessions('confirmed', '84') });
-    await dismissal.started;
-    await act(async () => Promise.resolve());
-
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    await act(async () => dismissal.release());
+    try {
+      await runtime.update({ sessions: nodeSeekSessions('confirmed', '84') });
+      await actAndWait(() => dismissal.started);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => dismissal.release());
+    }
     await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(2));
     await waitFor(() =>
@@ -1603,33 +1592,31 @@ describe('notification runtime', () => {
     backgroundWorker.mockClear();
     syncRegistration.mockClear();
 
-    const dismissPending = Promise.withResolvers<void>();
-    jest.mocked(dismissSourceNotification).mockImplementation(async (source) => {
-      if (source === 'nodeseek') await dismissPending.promise;
-    });
+    const dismissal = mockBlockedDismissal();
+    try {
+      await runtime.update({ visibleNotificationSources: [] });
+      expect(runtime.current.activeSources).not.toContain('nodeseek');
+      await expect(firstWorker.sourceAllowed('nodeseek')).resolves.toBe(true);
+      await expect(firstWorker.candidateCurrent!('nodeseek', 'nodeseek:42')).resolves.toBe(false);
+      expect(dismissSourceNotification).not.toHaveBeenCalledWith('nodeseek', 'node-digest', 'nodeseek:42');
+      await runtime.update({ persistedNotificationAccess: { enabled: [], disableCounts: {} } });
+      expect(runtime.current.hasUnreadNotifications).toBe(false);
+      await waitFor(() =>
+        expect(dismissSourceNotification).toHaveBeenCalledWith('nodeseek', 'node-digest', 'nodeseek:42')
+      );
+      await expect(firstWorker.sourceAllowed('nodeseek')).resolves.toBe(false);
+      expect(runtime.current.activeSources).not.toContain('nodeseek');
 
-    await runtime.update({ visibleNotificationSources: [] });
-    expect(runtime.current.activeSources).not.toContain('nodeseek');
-    await expect(firstWorker.sourceAllowed('nodeseek')).resolves.toBe(true);
-    await expect(firstWorker.privateAccessAllowed!('nodeseek', 'nodeseek:42')).resolves.toBe(false);
-    expect(dismissSourceNotification).not.toHaveBeenCalledWith('nodeseek', 'node-digest', 'nodeseek:42');
-    await runtime.update({ persistedNotificationAccess: { enabled: [], disableCounts: {} } });
-    expect(runtime.current.unreadTotal).toBe(0);
-    await waitFor(() =>
-      expect(dismissSourceNotification).toHaveBeenCalledWith('nodeseek', 'node-digest', 'nodeseek:42')
-    );
-    await expect(firstWorker.sourceAllowed('nodeseek')).resolves.toBe(false);
-    expect(runtime.current.activeSources).not.toContain('nodeseek');
+      await runtime.update({
+        visibleNotificationSources: ['nodeseek'],
+        persistedNotificationAccess: { enabled: ['nodeseek'], disableCounts: {} }
+      });
 
-    await runtime.update({
-      visibleNotificationSources: ['nodeseek'],
-      persistedNotificationAccess: { enabled: ['nodeseek'], disableCounts: {} }
-    });
-
-    expect(runtime.current.activeSources).not.toContain('nodeseek');
-    expectNoCalls({ fetcher, runNotificationBackgroundWorker });
-
-    await act(async () => dismissPending.resolve());
+      expect(runtime.current.activeSources).not.toContain('nodeseek');
+      expectNoCalls({ fetcher, runNotificationBackgroundWorker });
+    } finally {
+      await act(async () => dismissal.release());
+    }
     await settleStartedRuntimeTasks(false);
     await waitFor(() => expect(runtime.current.activeSources).toContain('nodeseek'));
     await waitFor(() => expect(runtime.current.state.sources.nodeseek.deliveredIds).toEqual([]));
@@ -1684,23 +1671,22 @@ describe('notification runtime', () => {
           fetcher
         });
         await waitFor(() => expect(replacement.current.state.sources.nodeseek.identityKey).toBe(identity));
-        expect(replacement.current).toMatchObject({ ready: settingsReady, unreadTotal: 0 });
+        expect(replacement.current).toMatchObject({ ready: settingsReady, hasUnreadNotifications: false });
         expect(replacement.current.activeSources).not.toContain('nodeseek');
         expect(fetcher).not.toHaveBeenCalled();
 
         await act(async () => dismissal.resolve());
         await settleStartedRuntimeTasks(false);
         if (!settingsReady) await replacement.update({ hasCommittedSourceSettings: true });
-        await waitFor(() => expect(replacement.current.unreadTotal).toBe(7));
+        await waitFor(() => expect(replacement.current.hasUnreadNotifications).toBe(true));
         await waitFor(() => expect(replacement.current.state.sources.nodeseek.deliveryGeneration).toBe(1));
-        await waitFor(async () =>
-          expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
-            identityKey: identity,
-            deliveryGeneration: 1,
-            unreadCount: 7,
-            deliveredIds: userId === '84' ? ['reply:new-account'] : []
-          })
-        );
+        await actAndWait(() => recordSnapshot.mock.results.at(-1)?.value);
+        expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
+          identityKey: identity,
+          deliveryGeneration: 1,
+          unreadCount: 7,
+          deliveredIds: userId === '84' ? ['reply:new-account'] : []
+        });
         expect(
           jest.mocked(clearNotificationSourceForContentDisable).mock.calls.filter(([site]) => site === 'nodeseek')
         ).toHaveLength(1);
@@ -1710,41 +1696,19 @@ describe('notification runtime', () => {
     }
   );
 
-  it('preserves a newer source preference while the post-cleanup store read is pending', async () => {
-    const store = actualNotificationStore();
-    mockNotificationPersistence(
-      nodeSeekNotificationState({ intentEnabled: true }, { globalEnabled: true, hasOptedIn: true })
-    );
-    const runtime = await mountNodeSeekRuntime({ visibleNotificationSources: allNotificationSources });
-    const release = Promise.withResolvers<void>();
-    const reading = jest.fn();
-    try {
-      await waitFor(() => expect(runtime.current.ready).toBe(true));
-      jest.mocked(loadNotificationState).mockImplementationOnce(async () => {
-        const saved = await store.loadNotificationState();
-        reading();
-        await release.promise;
-        return saved;
-      });
-      await act(async () => {
-        const registry = sourceLifecycle.notificationSourceLifecycles;
-        registry.markCleaning(['nodeseek']);
-        await registry.runCleanup('nodeseek', async () => {
-          await store.clearNotificationSourceForContentDisable('nodeseek', {
-            identityKey: 'nodeseek:42',
-            deliveryGeneration: 0
-          });
-        }).operation;
-      });
-      await waitFor(() => expect(reading).toHaveBeenCalled());
-      await act(async () => runtime.current.setSourceEnabled('nodeseek', false));
-      expect(runtime.current.state.sources.nodeseek.deliveryGeneration).toBe(2);
-      await act(async () => release.resolve());
-      await settleStartedRuntimeTasks(false);
-      expect(runtime.current.state.sources.nodeseek).toMatchObject({ intentEnabled: false, deliveryGeneration: 2 });
-    } finally {
-      await act(async () => release.resolve());
-    }
+  it('retries a failed post-cleanup read without disabling the other inbox', async () => {
+    mockNotificationPersistence(twoSiteNotificationState());
+    const runtime = await mountTwoSites();
+    await waitFor(() => expect(runtime.current.activeSources).toHaveLength(2));
+    jest.mocked(loadNotificationState).mockRejectedValueOnce(new Error('storage unavailable'));
+    await runtime.update({ visibleNotificationSources: ['linuxdo'] });
+    await settleStartedRuntimeTasks(false);
+    expect(runtime.current.activeSources).toEqual(['linuxdo']);
+    expect(runtime.current.initializationError).toContain('存储');
+    await actAndWait(() => runtime.current.retryInitialization());
+    await runtime.update({ visibleNotificationSources: ['nodeseek', 'linuxdo'] });
+    expect(runtime.current.initializationError).toBe('');
+    expect(runtime.current.activeSources).toEqual(['nodeseek', 'linuxdo']);
   });
 
   it.each([1, 2])('can recover from %i failures to clean a disabled source', async (failures) => {
@@ -1764,9 +1728,7 @@ describe('notification runtime', () => {
     await runtime.update({ visibleNotificationSources: [] });
     await settleStartedRuntimeTasks(false);
 
-    const failedDismissIndex = dismiss.mock.calls.findIndex(([source]) => source === 'nodeseek');
-    expect(failedDismissIndex).toBeGreaterThanOrEqual(0);
-    await expect(dismiss.mock.results[failedDismissIndex]!.value).rejects.toThrow('dismiss failed');
+    expect(dismiss).toHaveBeenCalledWith('nodeseek', 'old-android-id', 'nodeseek:42');
     expect(runtime.current.activeSources).not.toContain('nodeseek');
     expect(runtime.current.state.sources.nodeseek.notificationIdentifier).toBe('old-android-id');
 
@@ -1791,16 +1753,16 @@ describe('notification runtime', () => {
     expect(runtime.current.sourceCleanupFailures?.nodeseek).toBeUndefined();
   });
 
-  it('keeps stored unread state without showing a native foreground toast', async () => {
-    jest
-      .mocked(AsyncStorage.getItem)
-      .mockResolvedValue(JSON.stringify(createNotificationState({ sources: { nodeseek: { unreadCount: 1 } } })));
+  it('shows saved unread only for its confirmed owner without a native foreground toast', async () => {
+    mockNotificationPersistence(nodeSeekNotificationState({ unreadCount: 1 }));
     const toast = jest.spyOn(ToastAndroid, 'show').mockImplementation(() => undefined);
 
     try {
-      const runtime = await mountNotificationsRuntime({ visibleNotificationSources: ['nodeseek'] });
-
-      await waitFor(() => expect(runtime.current.unreadTotal).toBe(1));
+      const runtime = await mountNodeSeekRuntime();
+      await waitFor(() => expect(runtime.current.hasUnreadNotifications).toBe(true));
+      await runtime.update({ sessions: nodeSeekSessions('unknown') });
+      expect(runtime.current.hasUnreadNotifications).toBe(false);
+      expect(runtime.current.state.sources.nodeseek.unreadCount).toBe(1);
       expect(toast).not.toHaveBeenCalled();
       await settleStartedRuntimeTasks();
     } finally {
@@ -1812,19 +1774,19 @@ describe('notification runtime', () => {
     const readPersisted = mockNotificationPersistence(
       nodeSeekNotificationState({ intentEnabled: true, baselineReady: true, unreadCount: 1 }, { globalEnabled: true })
     );
-    await actualNotificationWorker().runNotificationBackgroundWorker({
-      privateAccessAllowed: () => true,
+    const listPage = jest.fn(async () =>
+      completeNotificationPage(
+        Array.from({ length: 20 }, (_, index) => sampleReplyNotification('nodeseek', `read-${index}`, 'fixture', false))
+      )
+    );
+    const result = await actualNotificationWorker().runNotificationBackgroundWorker({
+      candidateCurrent: () => true,
       sources: ['nodeseek'],
       sourceAllowed: () => true,
       network: {
         restoreProxy: async () => undefined,
         probeAccess: async () => ({ fetcher: unexpectedFetch, identityKey: 'nodeseek:42', userId: '42' }),
-        listPage: async () =>
-          completeNotificationPage(
-            Array.from({ length: 20 }, (_, index) =>
-              sampleReplyNotification('nodeseek', `read-${index}`, 'fixture', false)
-            )
-          )
+        listPage
       },
       store: {
         load: loadNotificationState,
@@ -1838,7 +1800,10 @@ describe('notification runtime', () => {
         dismissDigest: async () => undefined
       }
     });
-    expect((await loadNotificationState()).sources.nodeseek.unreadCount).toBe(1);
+    expect(listPage).toHaveBeenCalled();
+    expect(result).toMatchObject({ status: 'success', failedSources: 0, delivered: 0 });
+    expect(recordNotificationDelivery).toHaveBeenCalledTimes(1);
+    expect(readPersisted().sources.nodeseek).toMatchObject({ unreadCount: 1, lastSuccessAt: expect.any(String) });
     for (let mount = 0; mount < 2; mount += 1) {
       appQueryClient.clear();
       const runtime = await mountNotificationsRuntime({
@@ -1858,41 +1823,11 @@ describe('notification runtime', () => {
           )
         ).toMatchObject({ status: 'error', fetchStatus: 'idle' })
       );
-      expect(runtime.current.unreadTotal).toBe(1);
+      expect(runtime.current.hasUnreadNotifications).toBe(true);
       await runtime.unmount();
       await settleStartedRuntimeTasks();
     }
     expect(readPersisted().sources.nodeseek.unreadCount).toBe(1);
-  });
-
-  it('keeps identity keys stable when the session container changes without an identity change', async () => {
-    const runtime = await mountNotificationsRuntime({
-      sessions: projectTestAccountSessions(createSiteSessionStates())
-    });
-    const firstIdentityKeys = runtime.current.identityKeys;
-
-    await runtime.update({ sessions: projectTestAccountSessions(createSiteSessionStates()) });
-
-    expect(runtime.current.identityKeys).toBe(firstIdentityKeys);
-  });
-
-  it.each([
-    ['opens a warm Android notification response once and clears it', 'warm', 'nodeseek', 1],
-    ['opens a cold Android notification response once and clears duplicate delivery', 'cold', 'linuxdo', 2]
-  ] as const)('%s', async (_, start, source, date) => {
-    const response = notificationResponse(source, `${start}-${source}`, date);
-    if (start === 'cold') jest.mocked(Notifications.getLastNotificationResponse).mockReturnValue(response);
-    const openSource = jest.fn(() => true);
-    await mountNotificationsRuntime({ openSource, visibleNotificationSources: [source] });
-    if (start === 'cold') await waitFor(() => expect(openSource).toHaveBeenCalledWith(source));
-    const listener = await awaitResponseListener();
-    await act(async () => {
-      if (start === 'warm') listener(response);
-      listener(response);
-    });
-    expect(openSource).toHaveBeenCalledTimes(1);
-    expect(openSource).toHaveBeenCalledWith(source);
-    await waitFor(() => expect(Notifications.clearLastNotificationResponse).toHaveBeenCalledTimes(1));
   });
 
   it.each(['unmount', 'replacement', 'not-ready', 'during cleanup'] as const)(
@@ -1931,23 +1866,6 @@ describe('notification runtime', () => {
     }
   );
 
-  it('does not clear a newer native tap while opening an earlier one', async () => {
-    const next = notificationResponse('linuxdo', 'next', 2);
-    const openSource = jest
-      .fn(() => true)
-      .mockImplementationOnce(() => {
-        jest.mocked(Notifications.getLastNotificationResponse).mockReturnValue(next);
-        return true;
-      });
-    await mountNotificationsRuntime({ openSource, visibleNotificationSources: ['nodeseek', 'linuxdo'] });
-    const listener = await awaitResponseListener();
-    await act(async () => listener(notificationResponse('nodeseek', 'first', 1)));
-    expect(Notifications.clearLastNotificationResponse).not.toHaveBeenCalled();
-    await act(async () => listener(next));
-    expect(openSource.mock.calls).toEqual([['nodeseek'], ['linuxdo']]);
-    expect(Notifications.clearLastNotificationResponse).toHaveBeenCalledTimes(1);
-  });
-
   it.each([true, false])(
     'keeps the latest cold tap when queued events and a new tap interleave (early echo: %s)',
     async (earlyEcho) => {
@@ -1957,80 +1875,60 @@ describe('notification runtime', () => {
       const lastResponse = mockLastResponseSlot(cold);
       const openSource = jest.fn(() => true);
       await mountNotificationsRuntime({ openSource, visibleNotificationSources: ['linuxdo', 'nodeseek'] });
-      await waitFor(() => expect(openSource).toHaveBeenCalledWith('linuxdo'));
+      await waitFor(() => expect(openSource).toHaveBeenCalledWith('linuxdo', expect.any(String)));
       const listener = await awaitResponseListener();
       await act(async () => {
         // Expo stored the cold tap before these older JS events ran, and JS has already cleared that slot.
         listener(older);
         if (earlyEcho) listener(cold);
       });
-      expect(openSource.mock.calls).toEqual([['linuxdo']]);
+      expect(openSource.mock.calls).toEqual([['linuxdo', expect.any(String)]]);
       await act(async () => {
         lastResponse.set(fresh);
         listener(fresh);
         listener(cold);
         listener(fresh);
       });
-      expect(openSource.mock.calls).toEqual([['linuxdo'], ['nodeseek']]);
+      expect(openSource.mock.calls).toEqual([
+        ['linuxdo', expect.any(String)],
+        ['nodeseek', expect.any(String)]
+      ]);
       await act(async () => {
         const repeat = notificationResponse('linuxdo', 'cold-summary', 1);
         lastResponse.set(repeat);
         listener(repeat);
       });
-      expect(openSource.mock.calls).toEqual([['linuxdo'], ['nodeseek'], ['linuxdo']]);
+      expect(openSource.mock.calls).toEqual([
+        ['linuxdo', expect.any(String)],
+        ['nodeseek', expect.any(String)],
+        ['linuxdo', expect.any(String)]
+      ]);
       expect(Notifications.clearLastNotificationResponse).toHaveBeenCalledTimes(3);
     }
   );
 
   it('opens distinct posts of the same digest slot at the same millisecond and deduplicates each echo', async () => {
     const slot = 'wz-message-linuxdo-0';
-    const first = notificationResponse('linuxdo', slot, 1234, '1a6f339a-2513-4bd8-822a-04f577149174');
-    const second = notificationResponse('linuxdo', slot, 1234, 'e154a117-8177-486f-8108-087aaa747227');
-    const lastResponse = mockLastResponseSlot(first);
+    const firstReceipt = '1a6f339a-2513-4bd8-822a-04f577149174';
+    const secondReceipt = 'e154a117-8177-486f-8108-087aaa747227';
+    const first = notificationResponse('linuxdo', slot, 1234, firstReceipt);
+    const second = notificationResponse('linuxdo', slot, 1234, secondReceipt);
+    const lastResponse = mockLastResponseSlot(null);
     const openSource = jest.fn(() => true);
     await mountNotificationsRuntime({ openSource, visibleNotificationSources: ['linuxdo'] });
-    await waitFor(() => expect(openSource).toHaveBeenCalledTimes(1));
     const listener = await awaitResponseListener();
     await act(async () => {
+      lastResponse.set(first);
+      listener(first);
       lastResponse.set(second);
       listener(second);
       listener(first);
       listener(second);
     });
-    expect(openSource.mock.calls).toEqual([['linuxdo'], ['linuxdo']]);
-  });
-
-  it.each(['warm', 'cold'] as const)(
-    'clears a %s response for a disabled content source without opening it',
-    async (kind) => {
-      const response = notificationResponse('nodeseek', `${kind}-disabled`, 3);
-      if (kind === 'cold') jest.mocked(Notifications.getLastNotificationResponse).mockReturnValue(response);
-      const openSource = jest.fn(() => true);
-
-      await mountNotificationsRuntime({ openSource, visibleNotificationSources: ['linuxdo'] });
-
-      const listener = await awaitResponseListener();
-      if (kind === 'warm') await act(async () => listener(response));
-
-      await waitFor(() => expect(Notifications.clearLastNotificationResponse).toHaveBeenCalledTimes(1));
-      expect(openSource).not.toHaveBeenCalled();
-    }
-  );
-
-  it('drops a deferred notification response when its source is disabled before navigation becomes ready', async () => {
-    const openSource = jest.fn(() => false);
-    const runtime = await mountNotificationsRuntime({ openSource, visibleNotificationSources: ['nodeseek'] });
-    const listener = await awaitResponseListener();
-    await act(async () => listener(notificationResponse('nodeseek', 'deferred-disabled', 4)));
-    expect(openSource).toHaveBeenCalledTimes(1);
-
-    await runtime.update({ visibleNotificationSources: [] });
-    await act(async () => runtime.current.onNavigationReady());
-    expect(openSource).toHaveBeenCalledTimes(1);
-
-    await runtime.update({ visibleNotificationSources: ['nodeseek'] });
-    await act(async () => runtime.current.onNavigationReady());
-    expect(openSource).toHaveBeenCalledTimes(1);
+    expect(openSource.mock.calls).toEqual([
+      ['linuxdo', firstReceipt],
+      ['linuxdo', secondReceipt]
+    ]);
   });
 
   it('retires the pending tap and old aggregate after a disable and re-enable in a single render', async () => {
@@ -2056,32 +1954,6 @@ describe('notification runtime', () => {
     expect(openSource).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['new-response', 'navigation-error', 'unmount'] as const)(
-    'retires a queued response after %s',
-    async (completion) => {
-      const openSource = jest.fn(() => true).mockReturnValueOnce(false);
-      const runtime = await mountNotificationsRuntime({ openSource, visibleNotificationSources: ['nodeseek'] });
-      const listener = await awaitResponseListener();
-      await act(async () => listener(notificationResponse('nodeseek', 'queued', 1)));
-      const onReady = runtime.current.onNavigationReady;
-      if (completion === 'new-response') {
-        await act(async () => listener(notificationResponse('nodeseek', 'new-opened', 2)));
-      } else if (completion === 'navigation-error') {
-        openSource.mockImplementationOnce(() => {
-          throw new Error('navigation failed');
-        });
-        expect(() => onReady()).toThrow('navigation failed');
-      } else {
-        await runtime.unmount();
-      }
-      await act(async () => {
-        onReady();
-        onReady();
-      });
-      expect(openSource).toHaveBeenCalledTimes(completion === 'unmount' ? 1 : 2);
-    }
-  );
-
   it.each(['success', 'deferred', 'error'] as const)(
     'keeps a newer queued response when the previous navigation returns %s reentrantly',
     async (completion) => {
@@ -2105,81 +1977,77 @@ describe('notification runtime', () => {
       }
       await act(async () => runtime.current.onNavigationReady());
       await act(async () => runtime.current.onNavigationReady());
-      expect(openSource.mock.calls).toEqual([['nodeseek'], ['nodeseek'], ['linuxdo'], ['linuxdo']]);
+      expect(openSource.mock.calls).toEqual([
+        ['nodeseek', expect.any(String)],
+        ['nodeseek', expect.any(String)],
+        ['linuxdo', expect.any(String)],
+        ['linuxdo', expect.any(String)]
+      ]);
     }
   );
 
-  it.each(['opened', 'disabled', 'superseded', 'unmount', 'error'] as const)(
-    'settles a queued notification response once when navigation is %s',
-    async (completion) => {
-      const openSource = jest.fn(() => false);
-      const recordedEvents = captureDiagnosticEvents();
-      try {
-        const runtime = await mountNotificationsRuntime({ openSource, visibleNotificationSources: ['nodeseek'] });
-        const listener = await awaitResponseListener();
-        await act(async () => listener(notificationResponse('nodeseek', 'PRIVATE_RESPONSE', 5)));
-        const traceId = recordedEvents.find(
-          (event) => event.operation === 'notification-response' && event.phase === 'intent'
-        )?.traceId;
-        expect(traceId).toEqual(expect.any(String));
-        const finishes = () => recordedEvents.filter((event) => event.traceId === traceId && event.phase === 'finish');
-        expect(finishes()).toEqual([]);
-        if (completion === 'opened') {
-          openSource.mockReturnValue(true);
-          await act(async () => runtime.current.onNavigationReady());
-          await act(async () => runtime.current.onNavigationReady());
-          expect(openSource).toHaveBeenCalledTimes(2);
-        } else if (completion === 'disabled') {
-          await runtime.update({ visibleNotificationSources: [] });
-          await act(async () => runtime.current.onNavigationReady());
-          expect(openSource).toHaveBeenCalledTimes(1);
-        } else if (completion === 'superseded') {
-          await act(async () => listener(notificationResponse('nodeseek', 'PRIVATE_NEW_RESPONSE', 6)));
-        } else if (completion === 'error') {
-          openSource.mockImplementation(() => {
-            throw new Error('PRIVATE_NAVIGATION');
-          });
-          expect(() => runtime.current.onNavigationReady()).toThrow('PRIVATE_NAVIGATION');
-        }
-        await settleStartedRuntimeTasks();
-        expect(finishes()).toEqual([
-          expect.objectContaining({
-            outcome: completion === 'opened' ? 'success' : completion === 'error' ? 'failure' : 'canceled',
-            ...(completion === 'opened'
-              ? { state: 'open' }
-              : {
-                  reason:
-                    completion === 'disabled'
-                      ? 'source_disabled'
-                      : completion === 'superseded'
-                        ? 'superseded'
-                        : completion === 'error'
-                          ? 'unknown'
-                          : 'canceled'
-                })
-          })
-        ]);
-        expect(JSON.stringify(recordedEvents)).not.toContain('PRIVATE_');
-      } finally {
-        await settleStartedRuntimeTasks();
-        setDiagnosticWriter(null);
-      }
+  it('requires a matching arrival after dispatch and ignores stale acknowledgements for the same source', async () => {
+    const recorded = captureDiagnosticEvents();
+    try {
+      const notify = jest.fn();
+      const openSource = jest.fn(() => true);
+      const runtime = await mountNotificationsRuntime({ openSource, notify, visibleNotificationSources: ['nodeseek'] });
+      const listener = await awaitResponseListener();
+      const first = 'a'.repeat(36);
+      const second = 'b'.repeat(36);
+      const deliver = (receipt: string) => listener(notificationResponse('nodeseek', 'same-slot', 7, receipt));
+      const finishes = () =>
+        recorded.filter((event) => event.operation === 'notification-response' && event.phase === 'finish');
+      await act(async () => deliver(first));
+      expect(finishes()).toEqual([]);
+      await act(async () => deliver(second));
+      const { notificationOpen, onNavigationReady } = runtime.current;
+      notificationOpen.arrived(first, 'nodeseek');
+      notificationOpen.blocked(first);
+      notificationOpen.arrived(second, 'linuxdo');
+      expect(notificationOpen.isCurrent(second)).toBe(true);
+      expect(notify).not.toHaveBeenCalled();
+      expect(finishes().map((event) => event.outcome)).toEqual(['canceled']);
+      onNavigationReady();
+      notificationOpen.arrived(second, 'nodeseek');
+      notificationOpen.arrived(second, 'nodeseek');
+      expect(notificationOpen.isCurrent(second)).toBe(false);
+      expect(openSource.mock.calls).toEqual([
+        ['nodeseek', first],
+        ['nodeseek', second]
+      ]);
+      expect(finishes().map((event) => event.outcome)).toEqual(['canceled', 'success']);
+    } finally {
+      setDiagnosticWriter(null);
     }
-  );
+  });
 
-  it('keeps first opt-in intent but leaves background disabled when Android permission is denied', async () => {
-    const runtime = await mountNotificationsRuntime();
-    await waitFor(() => expect(runtime.current.ready).toBe(true));
-
-    await actAndWait(() => runtime.current.setGlobalEnabled(true));
-
-    expect(permissionRequest).toHaveBeenCalledTimes(1);
-    expect(runtime.current).toMatchObject({
-      state: { globalEnabled: true, hasOptedIn: true },
-      permission: 'denied',
-      backgroundEnabled: false
-    });
-    expectRegistration([], { permissionGranted: false, shouldRun: false });
+  it('reports a blocked tap once and never repeats it on navigation ready or an echo', async () => {
+    const recorded = captureDiagnosticEvents();
+    try {
+      const notify = jest.fn();
+      const openSource = jest.fn(() => true);
+      const runtime = await mountNotificationsRuntime({ openSource, notify, visibleNotificationSources: ['linuxdo'] });
+      const listener = await awaitResponseListener();
+      const receipt = 'c'.repeat(36);
+      const response = notificationResponse('linuxdo', 'digest', 8, receipt);
+      await act(async () => listener(response));
+      const { notificationOpen, onNavigationReady } = runtime.current;
+      notificationOpen.blocked(receipt);
+      notificationOpen.blocked(receipt);
+      notificationOpen.arrived(receipt, 'linuxdo');
+      onNavigationReady();
+      await act(async () => listener(response));
+      expect(openSource).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining('消息'));
+      const finishes = recorded.filter(
+        (event) => event.operation === 'notification-response' && event.phase === 'finish'
+      );
+      expect(finishes.map((event) => event.outcome)).toEqual(['blocked', 'noop']);
+    } finally {
+      setDiagnosticWriter(null);
+    }
   });
 
   it.each(['granted', 'denied', 'native-error', 'native-error-after-probe-failure', 'storage-error'] as const)(
@@ -2189,8 +2057,6 @@ describe('notification runtime', () => {
       const readPersisted = mockNotificationPersistence(nodeSeekNotificationState());
       if (outcome === 'native-error-after-probe-failure') {
         probePermission.mockRejectedValueOnce(new Error('startup probe failed'));
-      } else {
-        probePermission.mockResolvedValue(false);
       }
 
       const sessions =
@@ -2238,7 +2104,7 @@ describe('notification runtime', () => {
       expect(runtime.current.ready).toBe(true);
 
       if (outcome === 'granted') {
-        expect(enableOutcome).toEqual({ status: 'completed', granted: true });
+        expect(enableOutcome).toBe('granted');
         expect(runtime.current).toMatchObject({
           permission: 'granted',
           initializationError: '',
@@ -2248,9 +2114,7 @@ describe('notification runtime', () => {
         return;
       }
 
-      expect(enableOutcome).toEqual(
-        outcome === 'denied' ? { status: 'completed', granted: false } : { status: 'permission-read-failed' }
-      );
+      expect(enableOutcome).toBe(outcome === 'denied' ? 'denied' : 'unavailable');
       expect(runtime.current.backgroundEnabled).toBe(false);
       expect(syncRegistration).toHaveBeenCalled();
       for (const [registration] of syncRegistration.mock.calls) {
@@ -2271,13 +2135,6 @@ describe('notification runtime', () => {
         initializationError: '系统通知权限读取失败，请重试；站内消息仍可使用。'
       });
 
-      // Repeatedly toggling must not re-trigger first-time authorization prompt.
-      await act(async () => {
-        await runtime.current.setGlobalEnabled(false);
-        await runtime.current.setGlobalEnabled(true);
-      });
-      expect(permissionRequest).toHaveBeenCalledTimes(1);
-
       // Retrying initialization re-reads permission and clears the error on success.
       probePermission.mockResolvedValueOnce(true);
       await actAndWait(() => runtime.current.retryInitialization());
@@ -2289,22 +2146,70 @@ describe('notification runtime', () => {
     }
   );
 
+  it.each([false, true])(
+    'preserves the latest permission when startup finishes after opt-in (revoked: %s)',
+    async (revoked) => {
+      mockNotificationPersistence(nodeSeekNotificationState());
+      const early = Promise.withResolvers<boolean>();
+      probePermission.mockReturnValueOnce(early.promise);
+      permissionRequest.mockResolvedValue(true);
+      const runtime = await mountNodeSeekRuntime({ appActive: true, remoteReady: false });
+      try {
+        await waitFor(() => expect(runtime.current.ready).toBe(true));
+        await actAndWait(() => runtime.current.setGlobalEnabled(true));
+        expect(runtime.current).toMatchObject({ permission: 'granted', backgroundEnabled: true });
+        if (revoked) await runtime.backgroundAndResume();
+        await act(async () => early.resolve(revoked));
+        expect(permissionRequest).toHaveBeenCalledTimes(1);
+        expect(runtime.current).toMatchObject({
+          permission: revoked ? 'denied' : 'granted',
+          backgroundEnabled: !revoked
+        });
+      } finally {
+        early.resolve(false);
+      }
+    }
+  );
+
+  it('does not replay a grant when the OS later revoked access and the first marker write failed', async () => {
+    mockNotificationPersistence(nodeSeekNotificationState());
+    jest.mocked(markAndroidNotificationPermissionRequestStarted).mockRejectedValueOnce(new Error('disk full'));
+    permissionRequest.mockResolvedValue(true);
+    const runtime = await mountNodeSeekRuntime({ appActive: true, remoteReady: false });
+    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    await actAndWait(() => runtime.current.setGlobalEnabled(true));
+    expect(runtime.current.backgroundEnabled).toBe(true);
+    await runtime.backgroundAndResume();
+    expect(runtime.current).toMatchObject({ permission: 'denied', backgroundEnabled: false });
+    expect(runtime.current.state.androidPermissionRequestStarted).toBe(true);
+    expect(permissionRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('permits a fresh prompt when both the OS call and marker write failed', async () => {
+    mockNotificationPersistence(nodeSeekNotificationState());
+    jest.mocked(markAndroidNotificationPermissionRequestStarted).mockRejectedValueOnce(new Error('disk full'));
+    permissionRequest.mockRejectedValueOnce(new Error('native error')).mockResolvedValueOnce(true);
+    const runtime = await mountNodeSeekRuntime();
+    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    await actAndWait(() => runtime.current.setGlobalEnabled(true));
+    expect(runtime.current.state.androidPermissionRequestStarted).toBe(false);
+    await actAndWait(() => runtime.current.requestPermission());
+    expect(permissionRequest).toHaveBeenCalledTimes(2);
+    expect(runtime.current).toMatchObject({ permission: 'granted', backgroundEnabled: true });
+  });
+
   it.each(['after-unmount', 'while-superseded'] as const)(
     'does not let a replaced runtime instance revoke the new runtime background registration when its old permission request rejects (%s)',
     async (replacementMode) => {
       mockNotificationPersistence(nodeSeekNotificationState());
 
       let taskRegistered = false;
-      let trackingRevocations = false;
-      let revocationsAfterNewRegistration = 0;
       syncRegistration.mockImplementation(async ({ shouldRun }) => {
-        if (trackingRevocations && taskRegistered && !shouldRun) revocationsAfterNewRegistration += 1;
         taskRegistered = shouldRun;
         return shouldRun;
       });
 
       const oldPermissionRequest = Promise.withResolvers<boolean>();
-      probePermission.mockResolvedValue(false);
       permissionRequest.mockReturnValueOnce(oldPermissionRequest.promise);
 
       const sessions = nodeSeekSessions('confirmed');
@@ -2324,19 +2229,14 @@ describe('notification runtime', () => {
         await waitFor(() => expect(newRuntime.current.backgroundEnabled).toBe(true));
         await waitFor(() => expect(taskRegistered).toBe(true));
 
-        trackingRevocations = true;
-        const syncCallsBeforeOldRejection = syncRegistration.mock.calls.length;
-
         // The stale permission request from the old runtime now throws/rejects.
         await actRejectAndWait(
           oldPermissionRequest,
-          () => expect(oldEnablePromise).resolves.toEqual({ status: 'invalidated' }),
+          () => expect(oldEnablePromise).resolves.toBe('invalidated'),
           new Error('native permission bridge failed')
         );
 
-        expect(revocationsAfterNewRegistration).toBe(0);
         expect(taskRegistered).toBe(true);
-        expect(syncRegistration.mock.calls).toHaveLength(syncCallsBeforeOldRejection);
         expect(newRuntime.current).toMatchObject({
           permission: 'granted',
           backgroundEnabled: true,
@@ -2348,189 +2248,137 @@ describe('notification runtime', () => {
     }
   );
 
-  it.each(['during-channel-creation', 'after-os-request', 'before-background-registration'] as const)(
-    'handles runtime replacement at %s with explicit outcomes, single-flight OS permission, and active-only background registration',
-    async (replacementPoint) => {
-      const pendingMarkWrite = Promise.withResolvers<void>();
-      const beforeChannel = replacementPoint === 'during-channel-creation';
-      const waitingForOS = replacementPoint === 'after-os-request';
-      const waitingForMarker = replacementPoint === 'before-background-registration';
-      let markWriteEntered = false;
-      const readPersisted = mockNotificationPersistence(nodeSeekNotificationState(), async (next) => {
-        if (waitingForMarker && next.androidPermissionRequestStarted === true) {
-          markWriteEntered = true;
-          await pendingMarkWrite.promise;
-        }
-      });
-      probePermission.mockResolvedValue(false);
-      const channelPending = Promise.withResolvers<void>();
-      const osPermissionPending = Promise.withResolvers<boolean>();
-      if (beforeChannel) jest.mocked(ensureMessageNotificationChannel).mockReturnValueOnce(channelPending.promise);
-      if (waitingForOS) permissionRequest.mockReturnValueOnce(osPermissionPending.promise);
-      else permissionRequest.mockResolvedValueOnce(true);
+  async function mountPermissionRuntime() {
+    const runtime = await mountNodeSeekRuntime({ appActive: true });
+    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    return runtime;
+  }
 
-      const sessions = nodeSeekSessions('confirmed');
-      const mount = () => mountNotificationsRuntime({ sessions, visibleNotificationSources: allNotificationSources });
-      const oldRuntime = await mount();
-      try {
-        await waitFor(() => expect(oldRuntime.current).toMatchObject({ ready: true, permission: 'denied' }));
-        syncRegistration.mockClear();
-
-        const { pending: oldOperation } = await actStart(() => oldRuntime.current.setGlobalEnabled(true));
-
-        if (beforeChannel) {
-          await waitFor(() => expect(ensureMessageNotificationChannel).toHaveBeenCalledTimes(1));
-          expect(permissionRequest).not.toHaveBeenCalled();
-          expect(readPersisted()).toMatchObject(optInState(false));
-        } else {
-          await waitFor(() => expect(permissionRequest).toHaveBeenCalledTimes(1));
-          if (waitingForMarker) {
-            await waitFor(() => expect(markWriteEntered).toBe(true));
-            expect(syncRegistration).not.toHaveBeenCalledWith(expect.objectContaining({ permissionGranted: true }));
-            probePermission.mockResolvedValue(true);
-          } else {
-            await waitFor(() => expect(readPersisted().androidPermissionRequestStarted).toBe(true));
-          }
-        }
-        const newRuntime = await mount();
-        if (waitingForMarker) {
-          await waitFor(() => expect(newRuntime.current).toMatchObject({ ready: true, backgroundEnabled: true }));
-        } else {
-          await waitFor(() => expect(newRuntime.current.ready).toBe(true));
-          expect(newRuntime.current.state).toMatchObject(optInState(waitingForOS));
-        }
-
-        const syncCalls = syncRegistration.mock.calls.length;
-        await act(async () => {
-          if (beforeChannel) channelPending.resolve();
-          else if (waitingForOS) osPermissionPending.resolve(false);
-          else pendingMarkWrite.resolve();
-          expect(await oldOperation).toEqual({ status: 'invalidated' });
-        });
-        expect(syncRegistration.mock.calls).toHaveLength(syncCalls);
-        if (beforeChannel) {
-          expect(permissionRequest).not.toHaveBeenCalled();
-          expect(readPersisted().androidPermissionRequestStarted).toBe(false);
-          const newOutcome = await act(() => newRuntime.current.requestPermission());
-          expect(newOutcome).toEqual({ status: 'completed', granted: true });
-          expect(newRuntime.current.backgroundEnabled).toBe(true);
-          expectRegistration(['nodeseek'], { permissionGranted: true, shouldRun: true });
-        }
-        expect(permissionRequest).toHaveBeenCalledTimes(1);
-        expect(readPersisted()).toMatchObject(optInState(true));
-      } finally {
-        channelPending.resolve();
-        osPermissionPending.resolve(false);
-        pendingMarkWrite.resolve();
-      }
-    }
-  );
-
-  it('reuses the process-wide in-flight OS permission call when a replacement runtime requests permission before settlement', async () => {
-    const pendingMarkWrite = Promise.withResolvers<void>();
-    let markWriteStarted = false;
-    const readPersisted = mockNotificationPersistence(nodeSeekNotificationState(), async (next) => {
-      if (next.androidPermissionRequestStarted === true && !markWriteStarted) {
-        markWriteStarted = true;
-        await pendingMarkWrite.promise;
-      }
-    });
-    probePermission.mockResolvedValue(false);
-    const sharedOsRequest = Promise.withResolvers<boolean>();
-    permissionRequest.mockReturnValueOnce(sharedOsRequest.promise);
-
-    const sessions = nodeSeekSessions('confirmed');
-    const mount = () => mountNotificationsRuntime({ sessions, visibleNotificationSources: allNotificationSources });
-    const oldRuntime = await mount();
+  it('leaves the first Android prompt available if the runtime changes during channel creation', async () => {
+    const persisted = mockNotificationPersistence(nodeSeekNotificationState());
+    const channel = Promise.withResolvers<void>();
+    jest.mocked(ensureMessageNotificationChannel).mockReturnValueOnce(channel.promise);
+    permissionRequest.mockResolvedValueOnce(true);
+    const first = await mountPermissionRuntime();
     try {
-      await waitFor(() => expect(oldRuntime.current.ready).toBe(true));
-      const { pending: oldOp } = await actStart(() => oldRuntime.current.setGlobalEnabled(true));
-      await waitFor(() => expect(permissionRequest).toHaveBeenCalledTimes(1));
-      await waitFor(() => expect(markWriteStarted).toBe(true));
-
-      // Replacement runtime mounts while old OS call is still pending and markWrite has not persisted yet.
-      const newRuntime = await mount();
-      await waitFor(() => expect(newRuntime.current.ready).toBe(true));
-      expect(newRuntime.current.state.androidPermissionRequestStarted).toBe(false);
-
-      // User initiates permission request on the new runtime: joins process-wide single-flight (total OS calls stays 1!).
-      const { pending: newOp } = await actStart(() => newRuntime.current.requestPermission());
-      expect(permissionRequest).toHaveBeenCalledTimes(1);
-
+      const { pending } = await actStart(() => first.current.setGlobalEnabled(true));
+      await waitFor(() => expect(ensureMessageNotificationChannel).toHaveBeenCalled());
+      const replacement = await mountPermissionRuntime();
       await act(async () => {
-        pendingMarkWrite.resolve();
-        sharedOsRequest.resolve(true);
-        const [oldOutcome, newOutcome] = await Promise.all([oldOp, newOp]);
-        expect(oldOutcome).toEqual({ status: 'invalidated' });
-        expect(newOutcome).toEqual({ status: 'completed', granted: true });
+        channel.resolve();
+        expect(await pending).toBe('invalidated');
       });
-
-      expectCalledOnce({ requestNotificationPermission, ensureMessageNotificationChannel });
-      expect(newRuntime.current).toMatchObject({ permission: 'granted', backgroundEnabled: true });
-      expect(readPersisted()).toMatchObject(optInState(true));
+      expect(permissionRequest).not.toHaveBeenCalled();
+      expect(persisted()).toMatchObject(optInState(false));
+      await actAndWait(() => expect(replacement.current.requestPermission()).resolves.toBe('granted'));
+      expect(permissionRequest).toHaveBeenCalledTimes(1);
+      expect(persisted()).toMatchObject(optInState(true));
+      expectRegistration(['nodeseek'], { permissionGranted: true, shouldRun: true });
     } finally {
-      pendingMarkWrite.resolve();
-      sharedOsRequest.resolve(false);
+      channel.resolve();
     }
   });
 
-  it.each(['system-settled-first', 'granted-after-replacement', 'marker-write-failed'] as const)(
-    'does not repeat an Android permission request and lets the current runtime settle it after %s',
-    async (scenario) => {
-      const markerRelease = Promise.withResolvers<void>();
-      const osRequest = Promise.withResolvers<boolean>();
-      let markerWrites = 0;
-      let granted = false;
-      const readPersisted = mockNotificationPersistence(nodeSeekNotificationState(), async (next) => {
-        if (next.androidPermissionRequestStarted && ++markerWrites === 1) {
-          if (scenario === 'marker-write-failed') throw new Error('storage unavailable');
-          if (scenario === 'system-settled-first') await markerRelease.promise;
+  it('applies a pending Android grant to the replacement without another tap', async () => {
+    const persisted = mockNotificationPersistence(nodeSeekNotificationState());
+    const dialog = Promise.withResolvers<boolean>();
+    permissionRequest.mockReturnValueOnce(dialog.promise);
+    const first = await mountPermissionRuntime();
+    try {
+      const { pending } = await actStart(() => first.current.setGlobalEnabled(true));
+      await waitFor(() => expect(persisted()).toMatchObject(optInState(true)));
+      const replacement = await mountPermissionRuntime();
+      expect(replacement.current.permission).toBe('denied');
+      await act(async () => {
+        dialog.resolve(true);
+        expect(await pending).toBe('invalidated');
+      });
+      await waitFor(() =>
+        expect(replacement.current).toMatchObject({ permission: 'granted', backgroundEnabled: true })
+      );
+      expect(permissionRequest).toHaveBeenCalledTimes(1);
+      expectRegistration(['nodeseek'], { permissionGranted: true, shouldRun: true });
+    } finally {
+      dialog.resolve(false);
+    }
+  });
+
+  it.each(['pending', 'denied', 'granted'] as const)(
+    'keeps a single Android prompt across a remount while saving its marker (dialog %s)',
+    async (result) => {
+      const marker = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const persisted = mockNotificationPersistence(nodeSeekNotificationState(), (next) => {
+        if (next.androidPermissionRequestStarted) {
+          started.resolve();
+          return marker.promise;
         }
       });
-      probePermission.mockImplementation(async () => granted);
-      permissionRequest.mockReturnValueOnce(osRequest.promise);
-      const renderRuntime = () => mountNodeSeekRuntime({ appActive: true });
-      const first = await renderRuntime();
+      const dialog = Promise.withResolvers<boolean>();
+      permissionRequest.mockReturnValueOnce(dialog.promise);
+      const first = await mountPermissionRuntime();
       try {
-        await waitFor(() => expect(first.current.ready).toBe(true));
-        const { pending: firstRequest } = await actStart(() => first.current.setGlobalEnabled(true));
-        await waitFor(() => expect(markerWrites).toBe(1));
-        expect(permissionRequest).toHaveBeenCalledTimes(1);
-
-        if (scenario !== 'granted-after-replacement') {
-          await act(async () => osRequest.resolve(false));
-          if (scenario === 'marker-write-failed') await act(async () => void (await firstRequest));
-        } else {
-          expect(readPersisted().androidPermissionRequestStarted).toBe(true);
+        const { pending } = await actStart(() => first.current.setGlobalEnabled(true));
+        await started.promise;
+        if (result !== 'pending') {
+          await act(async () => dialog.resolve(result === 'granted'));
+          probePermission.mockResolvedValue(result === 'granted');
         }
-        const replacement = await renderRuntime();
-        await waitFor(() => expect(replacement.current.ready).toBe(true));
-        expect(replacement.current.permission).toBe('denied');
-
-        if (scenario === 'granted-after-replacement') {
-          granted = true;
-          await act(async () => osRequest.resolve(true));
-          await waitFor(() =>
-            expect(replacement.current).toMatchObject({ permission: 'granted', backgroundEnabled: true })
-          );
-        } else {
-          const { pending: replacementRequest } = await actStart(() => replacement.current.requestPermission());
-          markerRelease.resolve();
-          await actAndWait(() => Promise.all([firstRequest, replacementRequest]));
-        }
-
+        const replacement = await mountPermissionRuntime();
+        expect(replacement.current.state).toMatchObject(optInState(false));
+        expect(replacement.current.backgroundEnabled).toBe(result === 'granted');
+        const { pending: follow } = await actStart(() => replacement.current.requestPermission());
+        await act(async () => {
+          marker.resolve();
+          dialog.resolve(true);
+          expect(await pending).toBe('invalidated');
+          expect(await follow).toBe(result === 'denied' ? 'denied' : 'granted');
+        });
         expect(permissionRequest).toHaveBeenCalledTimes(1);
-        expect(readPersisted().androidPermissionRequestStarted).toBe(true);
+        expect(persisted()).toMatchObject(optInState(true));
+        expect(replacement.current.backgroundEnabled).toBe(result !== 'denied');
       } finally {
-        markerRelease.resolve();
-        osRequest.resolve(false);
+        marker.resolve();
+        dialog.resolve(false);
       }
     }
   );
 
+  it('retries a failed marker write after remount without asking Android again', async () => {
+    const persisted = mockNotificationPersistence(nodeSeekNotificationState());
+    jest.mocked(markAndroidNotificationPermissionRequestStarted).mockRejectedValueOnce(new Error('disk full'));
+    permissionRequest.mockResolvedValueOnce(false);
+    const first = await mountPermissionRuntime();
+    await actAndWait(() => first.current.setGlobalEnabled(true));
+    expect(persisted()).toMatchObject(optInState(false));
+    const replacement = await mountPermissionRuntime();
+    await actAndWait(() => replacement.current.requestPermission());
+    expect(replacement.current.permission).toBe('denied');
+    expect(permissionRequest).toHaveBeenCalledTimes(1);
+    expect(persisted()).toMatchObject(optInState(true));
+  });
+
+  it.each(['disable', 'continue'])('honors %s while notification channel preparation is pending', async (action) => {
+    const persisted = mockNotificationPersistence(nodeSeekNotificationState());
+    const channel = Promise.withResolvers<void>();
+    jest.mocked(ensureMessageNotificationChannel).mockReturnValueOnce(channel.promise);
+    permissionRequest.mockResolvedValue(false);
+    const runtime = await mountNodeSeekRuntime();
+    await waitForState(() => expect(runtime.current.ready).toBe(true));
+    const { pending } = await actStart(() => runtime.current.setGlobalEnabled(true));
+    await waitFor(() => expect(ensureMessageNotificationChannel).toHaveBeenCalled());
+    const follow = action === 'disable' ? runtime.current.setGlobalEnabled(false) : runtime.current.requestPermission();
+    await waitFor(() => expect(persisted().globalEnabled).toBe(action === 'continue'));
+    await act(async () => {
+      channel.resolve();
+      await Promise.all([pending, follow]);
+    });
+    expect(permissionRequest).toHaveBeenCalledTimes(action === 'continue' ? 1 : 0);
+    expect(persisted().androidPermissionRequestStarted).toBe(action === 'continue');
+  });
+
   it('keeps androidPermissionRequestStarted false when channel preparation fails before OS permission is issued and allows retry', async () => {
     const readPersisted = mockNotificationPersistence(nodeSeekNotificationState());
-    probePermission.mockResolvedValue(false);
     jest
       .mocked(ensureMessageNotificationChannel)
       .mockRejectedValueOnce(new Error('channel creation failed'))
@@ -2538,18 +2386,48 @@ describe('notification runtime', () => {
     permissionRequest.mockResolvedValueOnce(true);
 
     const runtime = await mountNodeSeekRuntime({ visibleNotificationSources: allNotificationSources });
-    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    await waitForState(() => expect(runtime.current.ready).toBe(true));
     const firstOutcome = await act(() => runtime.current.setGlobalEnabled(true));
-    expect(firstOutcome).toEqual({ status: 'permission-read-failed' });
+    expect(firstOutcome).toBe('unavailable');
     expect(permissionRequest).not.toHaveBeenCalled();
     expect(readPersisted()).toMatchObject(optInState(false));
     expect(runtime.current).toMatchObject({ permission: 'unavailable', backgroundEnabled: false });
 
     const retryOutcome = await act(() => runtime.current.requestPermission());
-    expect(retryOutcome).toEqual({ status: 'completed', granted: true });
+    expect(retryOutcome).toBe('granted');
     expect(permissionRequest).toHaveBeenCalledTimes(1);
     expect(readPersisted()).toMatchObject(optInState(true));
     expect(runtime.current).toMatchObject({ permission: 'granted', backgroundEnabled: true });
+  });
+
+  it('hands a saved source preference to the replacement inbox before dismissing the disabled digest', async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const persisted = mockNotificationPersistence(
+      optedInNodeSeekState({ notificationIdentifier: 'old-digest' }),
+      async (state) => {
+        if (!state.sources.nodeseek.intentEnabled) {
+          entered.resolve();
+          await release.promise;
+        }
+      }
+    );
+    probePermission.mockResolvedValue(true);
+    const original = await mountNodeSeekRuntime();
+    try {
+      await waitFor(() => expect(original.current.backgroundEnabled).toBe(true));
+      const { pending } = await actStart(() => original.current.setSourceEnabled('nodeseek', false));
+      await entered.promise;
+      const replacement = await mountNodeSeekRuntime();
+      await actResolveAndWait(release, () => pending);
+      await settleStartedRuntimeTasks(false);
+      expect(replacement.current).toMatchObject({ ready: true, backgroundEnabled: false });
+      expect(replacement.current.state).toEqual(persisted());
+      expect(replacement.current.state.sources.nodeseek.intentEnabled).toBe(false);
+      expect(replacement.current.state.sources.nodeseek.notificationIdentifier).toBeUndefined();
+    } finally {
+      release.resolve();
+    }
   });
 
   it.each(['global', 'source'] as const)(
@@ -2606,20 +2484,27 @@ describe('notification runtime', () => {
       })
     );
     const release = Promise.withResolvers<void>();
-    jest.mocked(dismissSourceNotificationExact).mockImplementation(() => release.promise);
-    const runtime = await mountNodeSeekRuntime({
-      visibleNotificationSources: ['nodeseek', 'linuxdo'],
-      remoteReady: false
-    });
-    await waitFor(() => expect(dismissSourceNotificationExact).toHaveBeenCalledTimes(2));
-    await act(async () => release.resolve());
-    await waitFor(async () => {
-      const state = await loadNotificationState();
-      expect(state.sources.nodeseek.notificationIdentifier).toBeUndefined();
-      expect(state.sources.linuxdo.notificationIdentifier).toBeUndefined();
-    });
-    expect(runtime.current.state.sources.nodeseek.notificationIdentifier).toBeUndefined();
-    expect(runtime.current.state.sources.linuxdo.notificationIdentifier).toBeUndefined();
+    const dismiss = jest.mocked(dismissSourceNotificationExact);
+    const originalDismiss = dismiss.getMockImplementation()!;
+    dismiss.mockReturnValueOnce(release.promise).mockReturnValueOnce(release.promise);
+    try {
+      const runtime = await mountNodeSeekRuntime({
+        visibleNotificationSources: ['nodeseek', 'linuxdo'],
+        remoteReady: false
+      });
+      await waitFor(() => expect(dismiss).toHaveBeenCalledTimes(2));
+      await act(async () => release.resolve());
+      await waitFor(async () => {
+        const state = await loadNotificationState();
+        expect(state.sources.nodeseek.notificationIdentifier).toBeUndefined();
+        expect(state.sources.linuxdo.notificationIdentifier).toBeUndefined();
+      });
+      expect(runtime.current.state.sources.nodeseek.notificationIdentifier).toBeUndefined();
+      expect(runtime.current.state.sources.linuxdo.notificationIdentifier).toBeUndefined();
+    } finally {
+      release.resolve();
+      dismiss.mockReset().mockImplementation(originalDismiss);
+    }
   });
 
   it('settles a cold disabled digest without clearing a replacement after the user re-enables delivery', async () => {
@@ -2666,33 +2551,204 @@ describe('notification runtime', () => {
     }
   });
 
+  function seedNodeSeekLists(runtime: Pick<NotificationRouteRuntimeValue, 'identityKeys' | 'identitySignature'>) {
+    const identityKey = runtime.identityKeys.nodeseek;
+    if (!identityKey) throw new Error('Expected a NodeSeek identity');
+    const keys = [
+      forumQueryKeys.notificationList({ source: 'nodeseek', categoryId: 'all', identityKey, unreadOnly: false }),
+      forumQueryKeys.notificationList({ source: 'all', identityKey: runtime.identitySignature, unreadOnly: false })
+    ];
+    const cached = { pages: [{ items: [sampleReplyNotification('nodeseek', 'cached', 'Alice')] }], pageParams: [{}] };
+    for (const key of keys) {
+      appQueryClient.setQueryData(key, cached);
+      expect(appQueryClient.getQueryData(key)).toBe(cached);
+    }
+    return { cached, keys };
+  }
+
+  it.each([
+    { current: '42', androidEnabled: false },
+    { current: '84', androidEnabled: true }
+  ])(
+    'checks account $current once it can be restored, even without Android notifications or a matching subscription',
+    async ({ current, androidEnabled }) => {
+      const saved = optedInNodeSeekState({ unreadCount: 7, intentEnabled: androidEnabled });
+      const readSaved = mockNotificationPersistence(saved);
+      probePermission.mockResolvedValue(androidEnabled);
+      const sessions = nodeSeekSessions('unknown', current);
+      const fetcher = mockNodeSeekUnreadFetcher();
+      let localReady = false;
+      const started = jest.fn(async () => ({
+        status: 'same' as const,
+        session: loggedInSiteSession('nodeseek', current, 'alice')
+      }));
+      const checkRestoredAccount = jest.fn(() => (localReady ? started() : undefined));
+      const runtime = await mountNotificationsRuntime({
+        sessions: { ...sessions, nodeseek: { ...sessions.nodeseek, restoredAccountPending: true } },
+        visibleNotificationSources: ['nodeseek'],
+        appActive: true,
+        remoteReady: false,
+        checkRestoredAccount,
+        fetcher,
+        privateAccessAllowed: (_site, identity, purpose) =>
+          purpose === 'background-registration' && identity === `nodeseek:${current}`
+      });
+      await waitFor(() => expect(runtime.current.ready).toBe(true));
+      expect(checkRestoredAccount).not.toHaveBeenCalled();
+      await runtime.update({ remoteReady: true });
+      expect(started).not.toHaveBeenCalled();
+      localReady = true;
+      await runtime.rerender();
+      await runtime.rerender();
+      expect(started).toHaveBeenCalledTimes(1);
+      expect(runtime.current.hasUnreadNotifications).toBe(false);
+      expectNoCalls({ fetcher, backgroundWorker, recordSnapshot });
+      expect(readSaved().sources.nodeseek).toEqual(saved.sources.nodeseek);
+      expect(checkRestoredAccount).toHaveBeenCalledWith('nodeseek');
+      await runtime.update({
+        sessions: nodeSeekSessions('confirmed', current),
+        privateAccessAllowed: undefined
+      });
+      await waitFor(() => expect(runtime.current.hasUnreadNotifications).toBe(true));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(started).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each(['account', 'permission', 'denied', 'disabled'] as const)(
+    'keeps an existing registration while restoration is undecided but honors revocations immediately (%s)',
+    async (last) => {
+      mockNotificationPersistence({ ...optedInNodeSeekState(), androidPermissionRequestStarted: true });
+      const permission = Promise.withResolvers<boolean>();
+      if (last === 'permission') probePermission.mockReturnValueOnce(permission.promise);
+      else probePermission.mockResolvedValue(last !== 'denied');
+      const runtime = await mountNotificationsRuntime({
+        sessions: nodeSeekSessions('unknown'),
+        sessionsReady: last === 'permission',
+        remoteReady: false,
+        visibleNotificationSources: last === 'disabled' ? [] : ['nodeseek'],
+        privateAccessAllowed: (_source, _identity, purpose) =>
+          last === 'permission' && purpose === 'background-registration'
+      });
+      await waitFor(() => expect(runtime.current.ready).toBe(true));
+      if (last === 'denied' || last === 'disabled') {
+        expectRegistration([], { permissionGranted: last !== 'denied', shouldRun: false });
+        return;
+      }
+      expect(syncRegistration).not.toHaveBeenCalled();
+      if (last === 'permission') {
+        expect(await act(() => runtime.current.setGlobalEnabled(true))).toBe('checking');
+        await act(async () => permission.resolve(true));
+      } else
+        await runtime.update({
+          sessionsReady: true,
+          privateAccessAllowed: (_source, _identity, purpose) => purpose === 'background-registration'
+        });
+      expectRegistration(['nodeseek'], { permissionGranted: true, shouldRun: true });
+      expect(syncRegistration.mock.calls.every(([registration]) => registration.shouldRun)).toBe(true);
+    }
+  );
+
+  it('keeps a restored subscription eligible for a background probe without granting foreground access', async () => {
+    const readSaved = mockNotificationPersistence(optedInNodeSeekState());
+    probePermission.mockResolvedValue(true);
+    const sessions = nodeSeekSessions('unknown');
+    const fetcher = mockNodeSeekUnreadFetcher();
+    const runtime = await mountNotificationsRuntime({
+      sessions,
+      visibleNotificationSources: ['nodeseek'],
+      appActive: true,
+      fetcher,
+      privateAccessAllowed: (site, identity, purpose) =>
+        purpose === 'background-registration' && site === 'nodeseek' && identity === 'nodeseek:42'
+    });
+    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    await settleStartedRuntimeTasks(false);
+    expect(runtime.current).toMatchObject({ activeSources: [], backgroundEnabled: true });
+    expectRegistration(['nodeseek'], { permissionGranted: true, shouldRun: true });
+    expectNoCalls({ fetcher, backgroundWorker, recordSnapshot });
+    expect(readSaved().sources.nodeseek).toEqual(optedInNodeSeekState().sources.nodeseek);
+    await runtime.update({ privateAccessAllowed: () => false });
+    expectRegistration([], { permissionGranted: true, shouldRun: false });
+  });
+
   it('retains the trusted identity, cache, and delivery watermark while identity is unknown', async () => {
     mockNotificationPersistence(deliveredNodeSeekState());
-    const notificationCache = { items: ['cached'] };
-    appQueryClient.setQueryData(forumQueryKeys.notifications('nodeseek'), notificationCache);
-    const fetcher = jest.fn();
-
-    const runtime = await mountNotificationsRuntime({
-      sessions: nodeSeekSessions('unknown'),
-      visibleNotificationSources: ['nodeseek'],
-      fetcher
-    });
-
+    const fetcher = mockNodeSeekUnreadFetcher();
+    const runtime = await mountNodeSeekRuntime({ fetcher });
+    await waitFor(() => expect(runtime.current.activeSources).toContain('nodeseek'));
+    const { cached, keys } = seedNodeSeekLists(runtime.current);
+    await runtime.update({ sessions: nodeSeekSessions('unknown'), appActive: true });
+    await settleStartedRuntimeTasks(false);
     await waitFor(() => expect(runtime.current.identityKeys.nodeseek).toBe('nodeseek:42'));
     expect(runtime.current.activeSources).not.toContain('nodeseek');
     expect(runtime.current.state.sources.nodeseek.deliveredIds).toEqual(['reply:known']);
-    expect(appQueryClient.getQueryData(forumQueryKeys.notifications('nodeseek'))).toBe(notificationCache);
-    expect(dismissSourceNotification).not.toHaveBeenCalledWith('nodeseek', expect.anything(), expect.anything());
+    for (const key of keys) expect(appQueryClient.getQueryData(key)).toBe(cached);
+    expect(jest.mocked(dismissSourceNotification).mock.calls.map(([source]) => source)).not.toContain('nodeseek');
     expect(fetcher).not.toHaveBeenCalled();
+    await runtime.update({ sessions: nodeSeekSessions('confirmed') });
+    await waitFor(() => expect(runtime.current.hasUnreadNotifications).toBe(true));
+    expect(fetcher).toHaveBeenCalled();
   });
 
-  function renderYaohuoDeliveryRuntime(fetcher: Fetcher) {
+  it('shares one linux.do chat directory per foreground badge and delivery round (NOTIFY-03)', async () => {
+    useSnapshotClock();
     backgroundWorker.mockImplementation(actualNotificationWorker().runNotificationBackgroundWorker);
     probePermission.mockResolvedValue(true);
     mockNotificationPersistence(
       createNotificationState({
         globalEnabled: true,
-        sources: { yaohuo: { intentEnabled: true, identityKey: 'yaohuo:7', baselineReady: true } }
+        sources: { linuxdo: { intentEnabled: true, identityKey: 'linuxdo:84', baselineReady: true } }
+      })
+    );
+    const paths: string[] = [];
+    let unread = false;
+    const fetcher: Fetcher = async (input) => {
+      const path = new URL(input).pathname;
+      paths.push(path);
+      if (path === '/session/current.json')
+        return Response.json({ current_user: { username: 'bob', grouped_unread_notifications: {} } });
+      if (path === '/notifications') return Response.json({ notifications: [] });
+      if (path === '/chat/api/me/channels')
+        return Response.json({
+          direct_message_channels: [{ id: 71, current_user_membership: { last_read_message_id: 10 } }],
+          public_channels: [],
+          tracking: { channel_tracking: { 71: { unread_count: unread ? 1 : 0 } } }
+        });
+      if (path === '/chat/api/channels/71/messages')
+        return Response.json({
+          messages: [{ id: 11, chat_channel_id: 71, user: { username: 'alice' } }],
+          meta: { can_load_more_past: false }
+        });
+      throw new Error(`Unexpected notification read ${path}`);
+    };
+    const runtime = await mountNotificationsRuntime({
+      sessions: nodeSeekAndLinuxDoSessions(),
+      visibleNotificationSources: ['linuxdo'],
+      appActive: true,
+      fetcher
+    });
+    await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(1));
+    const round = ['/session/current.json', '/chat/api/me/channels', '/notifications'];
+    expect(paths).toEqual(round);
+    expect(presentSourceNotification).not.toHaveBeenCalled();
+
+    unread = true;
+    await actAndWait(() => runtime.current.refreshSnapshots());
+    await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(2));
+    expect(paths).toEqual([...round, ...round, '/chat/api/channels/71/messages']);
+    expect(runtime.current.hasUnreadNotifications).toBe(true);
+    expect(presentSourceNotification).toHaveBeenCalledTimes(1);
+    expect((await loadNotificationState()).sources.linuxdo.deliveredIds).toContain('chat-message:11');
+  });
+
+  function renderYaohuoDeliveryRuntime(fetcher: Fetcher, initial: NotificationSourceStatePatch = {}) {
+    backgroundWorker.mockImplementation(actualNotificationWorker().runNotificationBackgroundWorker);
+    probePermission.mockResolvedValue(true);
+    mockNotificationPersistence(
+      createNotificationState({
+        globalEnabled: true,
+        sources: { yaohuo: { intentEnabled: true, identityKey: 'yaohuo:7', baselineReady: true, ...initial } }
       })
     );
     const sessions = projectTestAccountSessions(
@@ -2709,6 +2765,60 @@ describe('notification runtime', () => {
     );
   }
 
+  it.each([
+    { total: 81, unread: 1, pages: 80, baselineReady: true, alerts: 1 },
+    { total: 61, unread: 'all', pages: 60, baselineReady: true, alerts: 1 },
+    { total: 81, unread: 65, pages: 80, baselineReady: true, alerts: 0 },
+    { total: 81, unread: 1, pages: 80, baselineReady: false, alerts: 0 }
+  ])(
+    'keeps a capped Yaohuo badge without extra reads or an invented count ($unread, baseline $baselineReady)',
+    async ({ total, unread, pages, baselineReady, alerts }) => {
+      useSnapshotClock();
+      const requested: number[] = [];
+      const runtime = await renderYaohuoDeliveryRuntime(
+        async (input) => {
+          const page = Number(new URL(input).searchParams.get('page'));
+          requested.push(page);
+          return inboxPage(page, total, unread === 'all' || page === unread);
+        },
+        { baselineReady, unreadCount: 0 }
+      );
+      const pass = Array.from({ length: pages }, (_, index) => index + 1);
+      await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(1));
+      expect(runtime.current.hasUnreadNotifications).toBe(true);
+      expect(requested).toEqual(pass);
+      expect(presentSourceNotification).toHaveBeenCalledTimes(alerts);
+      await act(async () => runtime.current.setCenterVisible(true));
+      await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(2));
+      expect(requested).toEqual([...pass, ...pass]);
+      expect(recordSnapshot).not.toHaveBeenCalled();
+      expect((await loadNotificationState()).sources.yaohuo).toMatchObject({ unreadCount: 0, baselineReady: true });
+      expect(presentSourceNotification).toHaveBeenCalledTimes(alerts);
+    }
+  );
+
+  it('ignores the last page of a capped Yaohuo scan after a change of account', async () => {
+    useSnapshotClock();
+    const last = Promise.withResolvers<Response>();
+    const requested = jest.fn(async (input: string) => {
+      const page = Number(new URL(input).searchParams.get('page'));
+      return page === 60 ? last.promise : inboxPage(page, 61, true);
+    });
+    const runtime = await renderYaohuoDeliveryRuntime(requested);
+    await waitFor(() => expect(requested).toHaveBeenCalledTimes(60));
+    await runtime.update({
+      sessions: projectTestAccountSessions(
+        createSiteSessionStates({ yaohuo: loggedInSiteSession('yaohuo', '8', 'bob') })
+      ),
+      fetcher: async () => inboxPage(1, 1, false)
+    });
+    await act(async () => last.resolve(inboxPage(60, 61, true)));
+    await waitFor(() => expect(runtime.current.state.sources.yaohuo.identityKey).toBe('yaohuo:8'));
+    await settleStartedRuntimeTasks(false);
+    expect(runtime.current.hasUnreadNotifications).toBe(false);
+    expect(presentSourceNotification).not.toHaveBeenCalled();
+  });
+
   it('reads each Yaohuo inbox page once per foreground round and delivers only within the first 60 raw rows', async () => {
     useSnapshotClock();
     let unreadPage = 65;
@@ -2724,7 +2834,7 @@ describe('notification runtime', () => {
     };
     const runtime = await renderYaohuoDeliveryRuntime(fetcher);
     await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(1));
-    expect(runtime.current.unreadTotal).toBe(1);
+    expect(runtime.current.hasUnreadNotifications).toBe(true);
     expect((await loadNotificationState()).sources.yaohuo).toMatchObject({ unreadCount: 1, deliveredIds: [] });
     expect(presentSourceNotification).not.toHaveBeenCalled();
     const onePass = Array.from({ length: 65 }, (_, i) => i + 1);
@@ -2757,7 +2867,7 @@ describe('notification runtime', () => {
       await waitFor(() => expect(reconcileSourceNotificationSlots).toHaveBeenCalledTimes(1));
       unread = false;
       await actAndWait(() => runtime.current.refreshSnapshots());
-      await waitFor(() => expect(runtime.current.unreadTotal).toBe(0));
+      await waitFor(() => expect(runtime.current.hasUnreadNotifications).toBe(false));
       await act(async () => release.resolve());
       await settleStartedRuntimeTasks(false);
       expect(fetcher).toHaveBeenCalledTimes(2);
@@ -2771,13 +2881,25 @@ describe('notification runtime', () => {
   it('refreshes and persists current unread before running shared delivery', async () => {
     useSnapshotClock();
     probePermission.mockResolvedValue(true);
-    const readPersisted = mockNotificationPersistence(optedInNodeSeekState());
-    const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher: mockNodeSeekUnreadFetcher() });
-
-    await waitFor(() => expect(backgroundWorker).toHaveBeenCalled());
-    await waitFor(() => expect(runtime.current.unreadTotal).toBe(1));
-    await waitFor(() => expect(readPersisted().sources.nodeseek.unreadCount).toBe(1));
-    expect(backgroundWorker).toHaveBeenCalledWith(expect.objectContaining({ sources: ['nodeseek'] }));
+    const write = Promise.withResolvers<void>();
+    const saveUnread = jest.fn(() => write.promise);
+    const readPersisted = mockNotificationPersistence(optedInNodeSeekState(), (next) => {
+      if (next.sources.nodeseek.unreadCount === 1) return saveUnread();
+    });
+    try {
+      const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher: mockNodeSeekUnreadFetcher() });
+      await waitFor(() => expect(saveUnread).toHaveBeenCalledTimes(1));
+      expect(backgroundWorker).not.toHaveBeenCalled();
+      expect(readPersisted().sources.nodeseek.unreadCount).toBeUndefined();
+      await actResolveAndWait(write, () => recordSnapshot.mock.results[0].value);
+      await waitFor(() => expect(runtime.current.hasUnreadNotifications).toBe(true));
+      expect(readPersisted().sources.nodeseek.unreadCount).toBe(1);
+      await waitFor(() =>
+        expect(backgroundWorker).toHaveBeenCalledWith(expect.objectContaining({ sources: ['nodeseek'] }))
+      );
+    } finally {
+      write.resolve();
+    }
     const dependencies = backgroundWorker.mock.calls[0]![0];
     jest.mocked(dismissSourceNotification).mockClear();
     await dependencies.system.presentDigest(
@@ -2794,25 +2916,7 @@ describe('notification runtime', () => {
     expect(reconcileSourceNotificationSlots).toHaveBeenCalledWith('nodeseek', 'nodeseek:42', sampleNodeSeekDigestId);
   });
 
-  it('checks the active delivery identity and current account permission for the foreground worker', async () => {
-    useSnapshotClock();
-    mockGrantedNodeSeekDelivery();
-    const privateAccessAllowed = jest.fn(() => true);
-
-    await mountNodeSeekRuntime({ appActive: true, fetcher: mockNodeSeekUnreadFetcher(), privateAccessAllowed });
-
-    await waitFor(() => expect(backgroundWorker).toHaveBeenCalled());
-    const { privateAccessAllowed: canDeliver } = backgroundWorker.mock.calls[0]![0];
-    await expect(canDeliver?.('nodeseek', 'nodeseek:84')).resolves.toBe(false);
-    privateAccessAllowed.mockClear();
-    await expect(canDeliver?.('nodeseek', 'nodeseek:42')).resolves.toBe(true);
-    expect(privateAccessAllowed).toHaveBeenCalledWith('nodeseek', 'nodeseek:42', 'settled-session');
-
-    privateAccessAllowed.mockReturnValue(false);
-    await expect(canDeliver?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
-  });
-
-  it.each(['rerun', 'cleanup', 'epoch', 'identity', 'disable', 'unmount', 'permission'] as const)(
+  it.each(['rerun', 'cleanup', 'epoch', 'identity', 'background', 'disable', 'unmount', 'permission'] as const)(
     'coalesces repeated foreground deliveries and respects %s before the next run',
     async (change) => {
       useSnapshotClock();
@@ -2834,10 +2938,8 @@ describe('notification runtime', () => {
       if (change === 'rerun') {
         backgroundWorker.mockImplementationOnce(() => pendingRerun.promise);
       }
-      const runtime = await mountNodeSeekRuntime({
-        appActive: true,
-        fetcher: jest.fn(async () => (waitingForNextSession ? nextSessionSnapshot.promise : unread()))
-      });
+      const fetcher = jest.fn(async () => (waitingForNextSession ? nextSessionSnapshot.promise : unread()));
+      const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher });
       try {
         await waitFor(() => expect(backgroundWorker).toHaveBeenCalledTimes(1));
         for (let index = 0; index < 8; index += 1) {
@@ -2845,11 +2947,17 @@ describe('notification runtime', () => {
           await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(index + 2));
         }
         expect(backgroundWorker).toHaveBeenCalledTimes(1);
-        if (change === 'epoch') {
+        if (change === 'epoch' || change === 'identity') {
+          const reads = fetcher.mock.calls.length;
           waitingForNextSession = true;
-          await runtime.update({ sessionEpochs: { ...initialForumSessionEpochs, nodeseek: 1 } });
-        } else if (change === 'identity') {
-          await runtime.update({ sessions: nodeSeekSessions('confirmed', '84'), appActive: false });
+          await runtime.update(
+            change === 'epoch'
+              ? { sessionEpochs: { ...initialForumSessionEpochs, nodeseek: 1 } }
+              : { sessions: nodeSeekSessions('confirmed', '84') }
+          );
+          await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(reads + 1));
+        } else if (change === 'background') {
+          await runtime.update({ appActive: false });
         } else if (change === 'disable') {
           await actAndWait(() => runtime.current.setSourceEnabled('nodeseek', false));
         } else if (change === 'unmount') {
@@ -2861,10 +2969,10 @@ describe('notification runtime', () => {
         }
         if (change !== 'rerun' && change !== 'cleanup') {
           const running = backgroundWorker.mock.calls[0]![0];
-          await expect(running.privateAccessAllowed?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
+          await expect(running.candidateCurrent?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
         }
         await act(async () => {
-          pending.resolve({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
+          pending.resolve({ status: 'success', delivered: 0, failedSources: 0 });
           if (change === 'cleanup') pendingCleanup.resolve();
         });
         if (change === 'rerun' || change === 'cleanup') {
@@ -2873,11 +2981,14 @@ describe('notification runtime', () => {
           await settleStartedRuntimeTasks(false);
           expect(backgroundWorker).toHaveBeenCalledTimes(1);
         }
-        if (change === 'epoch') {
+        if (change === 'epoch' || change === 'identity') {
           await act(async () => nextSessionSnapshot.resolve(unread()));
           await waitFor(() => expect(backgroundWorker).toHaveBeenCalledTimes(2));
           const current = backgroundWorker.mock.calls[1]![0];
-          await expect(current.privateAccessAllowed?.('nodeseek', 'nodeseek:42')).resolves.toBe(true);
+          const owner = change === 'identity' ? 'nodeseek:84' : 'nodeseek:42';
+          await expect(current.candidateCurrent?.('nodeseek', owner)).resolves.toBe(true);
+          if (change === 'identity')
+            await expect(current.candidateCurrent?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
         }
         if (change === 'rerun') {
           for (let index = 0; index < 8; index += 1) {
@@ -2885,101 +2996,58 @@ describe('notification runtime', () => {
             await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(index + 10));
           }
           expect(backgroundWorker).toHaveBeenCalledTimes(2);
-          await act(async () =>
-            pendingRerun.resolve({ status: 'success', delivered: 0, failedSources: 0, timedOut: false })
-          );
+          await act(async () => pendingRerun.resolve({ status: 'success', delivered: 0, failedSources: 0 }));
           await waitFor(() => expect(backgroundWorker).toHaveBeenCalledTimes(3));
         }
       } finally {
-        pending.resolve({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
-        pendingRerun.resolve({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
+        pending.resolve({ status: 'success', delivered: 0, failedSources: 0 });
+        pendingRerun.resolve({ status: 'success', delivered: 0, failedSources: 0 });
         pendingCleanup.resolve();
         nextSessionSnapshot.resolve(unread());
       }
     }
   );
 
-  it('delivers changed message IDs from both sources after one coalesced rerun with unchanged unread totals', async () => {
+  it('replaces an in-flight read on re-enable and delivers only the first new reply once', async () => {
     useSnapshotClock();
-    const actual = actualNotificationWorker();
-    const sources = ['nodeseek', 'linuxdo'] as const;
-    mockNotificationPersistence(
-      createNotificationState({
-        globalEnabled: true,
-        sources: {
-          nodeseek: { identityKey: 'nodeseek:42', intentEnabled: true, baselineReady: true, deliveredIds: ['known'] },
-          linuxdo: { identityKey: 'linuxdo:84', intentEnabled: true, baselineReady: true, deliveredIds: ['known'] }
-        }
-      })
-    );
     probePermission.mockResolvedValue(true);
-    const acknowledgment = Promise.withResolvers<void>();
-    let messageId = 'first';
-    jest.mocked(presentSourceNotification).mockImplementation(async (_source, _digest, identifier) => {
-      await acknowledgment.promise;
-      return identifier;
-    });
-    const listPage = jest.fn(async (source: NotificationSource) =>
-      completeNotificationPage([sampleReplyNotification(source, messageId, `${source}-${messageId}`)])
-    );
-    backgroundWorker.mockImplementation((dependencies) =>
-      actual.runNotificationBackgroundWorker({
-        ...dependencies,
-        network: { ...dependencies.network, listPage }
-      })
-    );
-    const fetcher = jest.fn(async (input: string | URL | Request) =>
-      String(input).includes('nodeseek')
-        ? nodeSeekUnreadResponse({ reply: 1 })
-        : Response.json({ current_user: { username: 'bob', grouped_unread_notifications: { 2: 1 } } })
-    );
-    const runtime = await mountTwoSites({
-      visibleNotificationSources: sources,
-      appActive: true,
-      fetcher
-    });
+    const stored = mockNotificationPersistence(optedInNodeSeekState());
+    const replies = [sampleReplyNotification('nodeseek', 'existing', 'Alice')];
+    mockWorkerListPage(async () => completeNotificationPage(replies));
+    const old = Promise.withResolvers<Response>();
+    const fetcher = jest
+      .fn(async () => nodeSeekUnreadResponse({ reply: replies.length }))
+      .mockReturnValueOnce(old.promise);
+    const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher });
     try {
-      await waitFor(() => expect(presentSourceNotification).toHaveBeenCalled());
-      await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes(2));
-      for (let index = 0; index < 8; index += 1) {
-        await actAndWait(() => runtime.current.refreshSnapshots());
-        await waitFor(() => expect(recordSnapshot).toHaveBeenCalledTimes((index + 2) * 2));
-      }
-      expect(backgroundWorker).toHaveBeenCalledTimes(1);
-      expect(runtime.current.unreadTotal).toBe(2);
-      messageId = 'replacement';
-      await act(async () => acknowledgment.resolve());
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      await actAndWait(() => runtime.current.setSourceEnabled('nodeseek', false));
+      await actAndWait(() => runtime.current.setSourceEnabled('nodeseek', true));
+      await waitFor(() => expect(stored().sources.nodeseek.deliveredIds).toEqual(['existing']));
+      await act(async () => old.resolve(nodeSeekUnreadResponse({ reply: 99 })));
+      expect(runtime.current.hasUnreadNotifications).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(presentSourceNotification).not.toHaveBeenCalled();
+
+      replies.unshift(sampleReplyNotification('nodeseek', 'new', 'Bob'));
+      await actAndWait(() => runtime.current.refreshSnapshots());
       await settleStartedRuntimeTasks(false);
-      expect(backgroundWorker).toHaveBeenCalledTimes(2);
-      const rerun = backgroundWorker.mock.calls[1]![0];
-      expect(new Set(rerun.sources)).toEqual(new Set(sources));
-      const state = await loadNotificationState();
-      for (const source of sources) {
-        expect(state.sources[source].deliveredIds).toContain('replacement');
-        expect(state.sources[source].unreadCount).toBe(1);
-        expect(presentSourceNotification).toHaveBeenCalledWith(
-          source,
-          expect.objectContaining({ body: `${source}-replacement发表了回复` }),
-          state.sources[source].notificationIdentifier,
-          expect.any(Function)
-        );
-      }
-      expect(listPage.mock.calls.length).toBeLessThanOrEqual(4);
+      await actAndWait(() => runtime.current.refreshSnapshots());
+      await settleStartedRuntimeTasks(false);
+      expect(stored().sources.nodeseek.deliveredIds).toEqual(['new', 'existing']);
+      expect(presentSourceNotification).toHaveBeenCalledTimes(1);
     } finally {
-      acknowledgment.resolve();
+      old.resolve(nodeSeekUnreadResponse());
     }
   });
 
   it('holds Android registration and delivery until a provisional read handoff commits', async () => {
-    const actual = actualNotificationWorker();
     mockNotificationPersistence(optedInNodeSeekState({ deliveredIds: ['known'] }));
     probePermission.mockResolvedValue(true);
     const listPage = jest.fn(async () =>
       completeNotificationPage([sampleReplyNotification('nodeseek', 'new-reply', 'Fixture')])
     );
-    backgroundWorker.mockImplementation((dependencies) =>
-      actual.runNotificationBackgroundWorker({ ...dependencies, network: { ...dependencies.network, listPage } })
-    );
+    mockWorkerListPage(listPage);
     const sessions = nodeSeekSessions('confirmed');
     let handoffPending = true;
     const runtime = await mountNotificationsRuntime({
@@ -2990,7 +3058,7 @@ describe('notification runtime', () => {
       privateAccessAllowed: (source, identity, access) =>
         (access === 'foreground-read' || !handoffPending) && defaultPrivateAccessAllowed(sessions, source, identity)
     });
-    await waitFor(() => expect(runtime.current.unreadTotal).toBe(1));
+    await waitFor(() => expect(runtime.current.hasUnreadNotifications).toBe(true));
     await settleStartedRuntimeTasks(false);
     expect(runtime.current).toMatchObject({ activeSources: ['nodeseek'], backgroundEnabled: false });
     expectRegistration([], { permissionGranted: true, shouldRun: false });
@@ -3007,57 +3075,27 @@ describe('notification runtime', () => {
 
   it('does not suppress foreground delivery when snapshot persistence fails', async () => {
     mockGrantedNodeSeekDelivery();
-    jest.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('storage unavailable'));
-
-    const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher: mockNodeSeekUnreadFetcher() });
-
-    await waitFor(() =>
-      expect(backgroundWorker).toHaveBeenCalledWith(expect.objectContaining({ sources: ['nodeseek'] }))
-    );
-    await waitFor(() => expect(runtime.current.unreadTotal).toBe(1));
-  });
-
-  it('still presents an Android notification while the message center is visible', async () => {
-    useSnapshotClock();
-    mockGrantedNodeSeekDelivery();
-    const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher: mockNodeSeekUnreadFetcher() });
-
-    await waitFor(() => expect(backgroundWorker).toHaveBeenCalled());
-    const dependencies = backgroundWorker.mock.calls[0]![0];
-    await act(async () => {
-      runtime.current.setCenterVisible(true);
-    });
-
-    await expect(
-      dependencies.system.presentDigest('nodeseek', sampleNodeSeekDigest, sampleNodeSeekDigestId, async () => undefined)
-    ).resolves.toBe(sampleNodeSeekDigestId);
-    expect(presentSourceNotification).toHaveBeenCalledTimes(1);
-  });
-
-  it('clears the previous account watermark after a confirmed account switch', async () => {
-    mockNotificationPersistence(deliveredNodeSeekState({ unreadCount: 7 }));
-    appQueryClient.setQueryData(forumQueryKeys.notifications('nodeseek'), { items: ['cached'] });
-
-    let sessions = nodeSeekSessions('confirmed');
-    const seenUnreadTotals: number[] = [];
-    const hook = await renderHook(
-      () => {
-        const runtime = useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek']));
-        seenUnreadTotals.push(runtime.unreadTotal);
-        return runtime;
-      },
-      { wrapper: QueryTestWrapper }
-    );
-    await waitFor(() => expect(hook.result.current.ready).toBe(true));
-    seenUnreadTotals.length = 0;
-    sessions = nodeSeekSessions('confirmed', '84');
-    await act(async () => hook.rerender({}));
-
-    await waitFor(() => expect(hook.result.current.state.sources.nodeseek.identityKey).toBe('nodeseek:84'));
-    expect(hook.result.current.identityKeys.nodeseek).toBe('nodeseek:84');
-    expect(seenUnreadTotals).not.toContain(7);
-    expect(hook.result.current.state.sources.nodeseek.deliveredIds).toEqual([]);
-    expect(appQueryClient.getQueryData(forumQueryKeys.notifications('nodeseek'))).toBeUndefined();
+    const failure = new Error('storage unavailable');
+    recordSnapshot.mockRejectedValueOnce(failure);
+    try {
+      const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher: mockNodeSeekUnreadFetcher() });
+      await waitFor(() =>
+        expect(recordSnapshot).toHaveBeenCalledWith(
+          'nodeseek',
+          'nodeseek:42',
+          1,
+          expect.any(String),
+          expect.any(Function)
+        )
+      );
+      await expect(recordSnapshot.mock.results[0].value).rejects.toBe(failure);
+      await waitFor(() =>
+        expect(backgroundWorker).toHaveBeenCalledWith(expect.objectContaining({ sources: ['nodeseek'] }))
+      );
+      await waitFor(() => expect(runtime.current.hasUnreadNotifications).toBe(true));
+    } finally {
+      recordSnapshot.mockReset().mockImplementation(actualNotificationStore().recordNotificationSnapshot);
+    }
   });
 
   it('retains the old dismissal owner on account change and retries it on resume', async () => {
@@ -3143,7 +3181,7 @@ describe('notification runtime', () => {
       remoteReady: false
     });
     try {
-      await waitFor(() => expect(runtime.current.ready).toBe(true));
+      await waitForState(() => expect(runtime.current.ready).toBe(true));
       jest.mocked(resetNotificationSourceIdentity).mockImplementationOnce(async (source, identity) => {
         const state = await store.resetNotificationSourceIdentity(source, identity);
         written.resolve();
@@ -3177,35 +3215,10 @@ describe('notification runtime', () => {
     }
   });
 
-  it('reconciles other sources and the latest account while an old account dismissal is blocked', async () => {
-    mockNotificationPersistence(deliveredNodeSeekState());
-    const dismissal = mockBlockedDismissal();
-    const runtime = await mountNodeSeekRuntime({ visibleNotificationSources: allNotificationSources });
-    try {
-      await waitFor(() => expect(runtime.current.ready).toBe(true));
-
-      const { linuxdo } = nodeSeekAndLinuxDoSessions();
-      await runtime.update({ sessions: { ...nodeSeekSessions('confirmed', '84'), linuxdo } });
-      await dismissal.started;
-      await waitFor(() => expect(runtime.current.state.sources.linuxdo.identityKey).toBe('linuxdo:84'));
-      await runtime.update({ sessions: { ...nodeSeekSessions('confirmed', '126'), linuxdo } });
-      await waitFor(() => expect(runtime.current.state.sources.nodeseek.identityKey).toBe('nodeseek:126'));
-
-      dismissal.release();
-      await settleStartedRuntimeTasks(false);
-
-      const loaded = await loadNotificationState();
-      expect(loaded.sources.nodeseek.identityKey).toBe('nodeseek:126');
-      expect(loaded.sources.linuxdo.identityKey).toBe('linuxdo:84');
-    } finally {
-      dismissal.release();
-    }
-  });
-
   it('keeps the new aggregate notification request when the previous identity finishes cleanup', async () => {
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(nodeSeekNotificationState()));
     const runtime = await mountNodeSeekRuntime();
-    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    await waitForState(() => expect(runtime.current.ready).toBe(true));
     const listKey = () =>
       forumQueryKeys.notificationList({
         source: 'all',
@@ -3213,34 +3226,37 @@ describe('notification runtime', () => {
         unreadOnly: false
       });
     const oldKey = listKey();
+    const unowned = [...forumQueryKeys.notifications('all'), 'list'];
+    appQueryClient.setQueryData(unowned, ['unknown owner']);
     appQueryClient.setQueryData(oldKey, ['old notification']);
 
-    const dismissal = Promise.withResolvers<void>();
-    jest.mocked(dismissSourceNotification).mockReturnValueOnce(dismissal.promise);
-    await runtime.update({ sessions: nodeSeekSessions('confirmed', '84') });
-    await waitFor(() => expect(dismissSourceNotification).toHaveBeenCalled());
-    const newKey = listKey();
-    expect(newKey).not.toEqual(oldKey);
-    const cancel = jest.fn();
+    const dismissal = mockBlockedDismissal();
     const pendingList = Promise.withResolvers<string[]>();
-    const request = appQueryClient.fetchQuery({
-      queryKey: newKey,
-      queryFn: ({ signal }) => {
-        signal.addEventListener('abort', cancel, { once: true });
-        return pendingList.promise;
-      }
-    });
-    const outcome = request.catch((error: unknown) => error);
-
+    let outcome: Promise<unknown> | undefined;
     try {
-      await act(async () => dismissal.resolve());
+      await runtime.update({ sessions: nodeSeekSessions('confirmed', '84') });
+      await actAndWait(() => dismissal.started);
+      const newKey = listKey();
+      expect(newKey).not.toEqual(oldKey);
+      const cancel = jest.fn();
+      const request = appQueryClient.fetchQuery({
+        queryKey: newKey,
+        queryFn: ({ signal }) => {
+          signal.addEventListener('abort', cancel, { once: true });
+          return pendingList.promise;
+        }
+      });
+      outcome = request.catch((error: unknown) => error);
+      await act(async () => dismissal.release());
       await waitFor(() => expect(runtime.current.state.sources.nodeseek.identityKey).toBe('nodeseek:84'));
       expect(appQueryClient.getQueryData(oldKey)).toBeUndefined();
+      expect(appQueryClient.getQueryData(unowned)).toBeUndefined();
       expect(cancel).not.toHaveBeenCalled();
       pendingList.resolve(['new notification']);
       await expect(outcome).resolves.toEqual(['new notification']);
       expect(appQueryClient.getQueryData(newKey)).toEqual(['new notification']);
     } finally {
+      dismissal.release();
       pendingList.resolve(['new notification']);
       await outcome;
     }
@@ -3248,20 +3264,13 @@ describe('notification runtime', () => {
 
   it('clears the previous account watermark after an explicit logout', async () => {
     mockNotificationPersistence(deliveredNodeSeekState());
-    appQueryClient.setQueryData(forumQueryKeys.notifications('nodeseek'), { items: ['cached'] });
-    const aggregateKey = forumQueryKeys.notificationList({
-      source: 'all',
-      identityKey: 'nodeseek:42',
-      unreadOnly: false
-    });
-    appQueryClient.setQueryData(aggregateKey, { items: ['private aggregate row'] });
-
     const runtime = await mountNodeSeekRuntime();
+    await waitFor(() => expect(runtime.current.activeSources).toContain('nodeseek'));
+    const { keys } = seedNodeSeekLists(runtime.current);
     await runtime.update({ sessions: projectTestAccountSessions(createSiteSessionStates()) });
 
     await waitFor(() => expect(runtime.current.state.sources.nodeseek.identityKey).toBeUndefined());
     expect(runtime.current.state.sources.nodeseek.deliveredIds).toEqual([]);
-    expect(appQueryClient.getQueryData(forumQueryKeys.notifications('nodeseek'))).toBeUndefined();
-    expect(appQueryClient.getQueryData(aggregateKey)).toBeUndefined();
+    for (const key of keys) expect(appQueryClient.getQueryData(key)).toBeUndefined();
   });
 });

@@ -14,28 +14,14 @@ interface HighlightPart {
   highlighted: boolean;
 }
 
-interface CompiledHighlightQuery {
-  htmlPattern: RegExp;
-  normalized: ReadonlySet<string>;
-  splitPattern: RegExp;
-}
-
-const compiledQueryCache = new Map<string, CompiledHighlightQuery | null>();
+const compiledQueryCache = new Map<string, RegExp | null>();
 const domNodeCountCache = new Map<string, number>();
 
-function compiledHighlightQuery(query: string): CompiledHighlightQuery | null {
+function compiledHighlightQuery(query: string) {
   const cached = compiledQueryCache.get(query);
   if (cached !== undefined) return cached;
   const terms = searchTerms(query);
-  let compiled: CompiledHighlightQuery | null = null;
-  if (terms.length) {
-    const joined = terms.map(escapeSearchTerm).join('|');
-    compiled = {
-      htmlPattern: new RegExp(joined, 'gi'),
-      normalized: new Set(terms.map((term) => term.toLowerCase())),
-      splitPattern: new RegExp(`(${joined})`, 'gi')
-    };
-  }
+  const compiled = terms.length ? new RegExp(`(${terms.map(escapeSearchTerm).join('|')})`, 'gi') : null;
   if (compiledQueryCache.size >= MAX_COMPILED_QUERY_CACHE) {
     const oldest = compiledQueryCache.keys().next().value;
     if (oldest !== undefined) compiledQueryCache.delete(oldest);
@@ -125,13 +111,13 @@ function decodeForHighlight(source: string) {
 
 export function highlightTextParts(text: string, query: string): HighlightPart[] {
   if (!text || !query) return [{ text, highlighted: false }];
-  const compiled = compiledHighlightQuery(query);
-  if (!compiled) return [{ text, highlighted: false }];
-  const { normalized, splitPattern } = compiled;
-  splitPattern.lastIndex = 0;
+  const pattern = compiledHighlightQuery(query);
+  if (!pattern) return [{ text, highlighted: false }];
+  pattern.lastIndex = 0;
   const parts: HighlightPart[] = [];
-  for (const part of text.split(splitPattern)) {
-    if (part) parts.push({ text: part, highlighted: normalized.has(part.toLowerCase()) });
+  // A single capture alternates unmatched and matched spans, including empty gaps.
+  for (const [index, part] of text.split(pattern).entries()) {
+    if (part) parts.push({ text: part, highlighted: index % 2 === 1 });
   }
   return parts;
 }
@@ -140,10 +126,8 @@ export function highlightHtml(html: string, query: string) {
   if (!html || !query) return html;
   let remainingChars = MAX_HIGHLIGHTED_HTML_CHARS - html.length;
   if (remainingChars < HIGHLIGHT_MARKUP_CHARS) return html;
-  const compiled = compiledHighlightQuery(query);
-  if (!compiled) return html;
-
-  const pattern = compiled.htmlPattern;
+  const pattern = compiledHighlightQuery(query);
+  if (!pattern) return html;
   pattern.lastIndex = 0;
   // Without entities every visible match is also a literal match in the source.
   if (!html.includes('&') && !pattern.test(html)) return html;

@@ -1,4 +1,6 @@
 import { checkAndroidArtifact } from './android-artifact.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
+import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -43,14 +45,16 @@ export function mediaPatternFrame(name, { width, height, data }) {
   return { name, width, height, blackPixels, colorPixels, digest: hash(data.subarray(start, end)) };
 }
 
-export function assertMediaPressureFrames(frames, fullscreenEntries, endedFrame) {
+export function assertMediaPressureFrames(frames, roundResults, endedFrame) {
   check(endedFrame?.name === 'video-sample-ended', 'Missing ended video sample');
   check(
     endedFrame.colorPixels >= endedFrame.width * endedFrame.height * 0.01,
     'No video pattern after reattaching an ended player'
   );
-  check(frames.length === 2 * (1 + fullscreenEntries), 'Missing inline or fullscreen samples');
-  const sampledRounds = new Set();
+  const expectedRounds = new Set(
+    roundResults.filter((round) => round.fullscreenRetention).map((round) => String(round.index))
+  );
+  check(frames.length === 2 * (1 + expectedRounds.size), 'Missing inline or fullscreen samples');
   for (let i = 0; i < frames.length; i += 2) {
     const first = frames[i],
       last = frames[i + 1];
@@ -61,8 +65,7 @@ export function assertMediaPressureFrames(frames, fullscreenEntries, endedFrame)
     check(paired, `Missing matching samples for ${first.name}`);
     if (i > 0) {
       const round = /^\d+-(\d+)-await-fullscreen-exit-/.exec(first.name)?.[1];
-      check(round && !sampledRounds.has(round), `Duplicate or invalid fullscreen sample: ${first.name}`);
-      sampledRounds.add(round);
+      check(round && expectedRounds.delete(round), `Duplicate or unexpected fullscreen sample: ${first.name}`);
     }
     for (const frame of [first, last]) {
       // Allow the portrait letterbox and controller dimming, but not a black screen with a few colored controls.
@@ -279,9 +282,10 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
   const rounds = Number(values.rounds);
   const externalEvery = values['every-round'] ? 1 : 5;
   check(Number.isInteger(rounds) && rounds >= 20 && rounds <= 100, 'Invalid --rounds');
+  const env = unsignedReleaseChildEnv(process.env, {});
   if (values.ffmpeg !== undefined) {
     check(values.ffmpeg, 'Missing --ffmpeg executable');
-    execFileSync(values.ffmpeg, ['-version'], { timeout: 10_000, windowsHide: true, stdio: 'ignore' });
+    execFileSync(values.ffmpeg, ['-version'], { env, timeout: 10_000, windowsHide: true, stdio: 'ignore' });
   }
   const output = path.resolve(values.output);
   check(!existsSync(output), 'Output directory already exists; preserving existing evidence');
@@ -305,6 +309,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
   };
   const adb = (args, binary = false) =>
     execFileSync('adb', ['-s', values.serial, ...args], {
+      env,
       encoding: binary ? undefined : 'utf8',
       timeout: timeout(),
       maxBuffer: 32 * 1024 * 1024,
@@ -376,13 +381,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     result.memoryEvidence.push({ name, nativeHeapPssKb: Number(heap[1]), nativeHeapRssKb: Number(heap[2]) });
   };
   const readReceipt = () => {
-    let receipt;
-    try {
-      receipt = JSON.parse(shell('run-as', pkg, 'cat', 'cache/media-pressure-proof.json'));
-    } catch {
-      // A missing/partially written receipt is retried until the bounded runner deadline.
-      return null;
-    }
+    const receipt = readDeviceProofReceipt(() => shell('run-as', pkg, 'cat', 'cache/media-pressure-proof.json'));
     if (receipt?.token !== token) return null;
     try {
       assertMediaPressureReceipt(receipt, expected);
@@ -392,7 +391,6 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
       throw error;
     }
     lastReceipt = receipt;
-    expected.buildId ||= receipt.buildId;
     expected.processSessionId ||= receipt.processSessionId;
     return receipt;
   };
@@ -402,8 +400,12 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     result.before = identity();
     check(result.before.apkHash === apkHash, 'Installed APK differs from --apk; runner never installs');
     expected = { token, versionCode: result.before.versionCode, buildId: artifact.buildId, rounds, externalEvery };
-    startedEpoch = Number(shell('date', '+%s').trim());
-    check(Number.isFinite(startedEpoch), 'Device epoch unavailable');
+    const deviceEpoch = shell('date', '+%s').trim();
+    startedEpoch = Number(deviceEpoch);
+    check(
+      /^\d+$/.test(deviceEpoch) && Number.isSafeInteger(startedEpoch) && startedEpoch > 0,
+      'Device epoch unavailable'
+    );
     agent(['open', pkg, '--no-test-ime']);
     safeToDrive = true;
     evidence('000-before');
@@ -471,8 +473,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
               );
             },
             readReceipt,
-            screenshot: (moment) => screenshot(`${name}-${moment}`),
-            wait: delay
+            screenshot: (moment) => screenshot(`${name}-${moment}`)
           });
           if (captureEntry) check(recordings.length > previousRecordings, `Missing fullscreen recording for ${name}`);
         } else if (receipt.phase === 'ended-rebound') {
@@ -498,7 +499,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
           result.screenshotEvidence = samples.map((name) =>
             mediaPatternFrame(name, pngjs.PNG.sync.read(readFileSync(path.join(output, `${name}.png`))))
           );
-          assertMediaPressureFrames(result.screenshotEvidence, receipt.fullscreenEntries, result.endedFrame);
+          assertMediaPressureFrames(result.screenshotEvidence, receipt.roundResults, result.endedFrame);
           result.passed = true;
           break;
         }
@@ -534,7 +535,10 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
         if (pid) evidence('final');
       },
       nativeErrors: () => {
-        if (!pid || !startedEpoch) return;
+        if (!pid || !startedEpoch) {
+          check(!result.passed, 'Cannot review native errors without a process and device epoch');
+          return;
+        }
         const raw = adb(['logcat', '-d', '-v', 'epoch', `--pid=${pid}`, '*:E']);
         const lines = raw.split(/\r?\n/).filter((line) => Number(line.trim().split(/\s+/)[0]) >= startedEpoch);
         writeFileSync(path.join(output, 'native-errors.log'), lines.join('\n'));

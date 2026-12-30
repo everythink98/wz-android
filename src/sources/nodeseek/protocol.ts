@@ -1,3 +1,4 @@
+import { forumTopicUrl } from '@/domain/forum/links';
 import { decodeLooseBase64, decodeResponseUtf8 } from '@/platform/network/responseBytes';
 import type { HTMLElement } from 'node-html-parser';
 import {
@@ -6,20 +7,21 @@ import {
 } from '@/platform/network/cloudflareChallenge';
 import type { Topic, TopicDetail } from '@/domain/forum/models';
 import {
-  absoluteUrl,
   createForumTextIndex,
   elementText,
-  isRecord,
   parseHtml,
   parsePositiveInteger,
   toIsoString,
   type ForumTextSegment
 } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
-import { isNodeSeekHost, sourceCatalog } from '@/domain/forum/sourceCatalog';
+import { strictPositiveInteger as nodeSeekPositiveId } from '@/domain/forum/numericValues';
+import { NODESEEK_FLOORS_PER_PAGE } from '@/domain/forum/replyLocation';
+import { isNodeSeekHost, sourceCatalog, forumUserUrl } from '@/domain/forum/sourceCatalog';
 
 export const NODESEEK_BASE_URL: string = sourceCatalog.nodeseek.baseUrl;
-export const NODESEEK_FLOORS_PER_PAGE = 10;
+export { NODESEEK_FLOORS_PER_PAGE, nodeSeekPositiveId };
 // The site's search rejection template renders a centered message in place of results.
 export const NODESEEK_SEARCH_REJECTION_SELECTOR =
   '#nsk-body > #nsk-body-left > div[style*="justify-content"][style*="2rem"] > div[style*="line-height"]:only-child';
@@ -46,23 +48,16 @@ export function parseNodeSeekPageDocument(html: string, response?: Response): No
   if (response) responseDocuments.set(response, document);
   return document;
 }
-
 export function nodeSeekTopicUrl(id: string) {
-  return `${NODESEEK_BASE_URL}/post-${id}-1`;
+  return forumTopicUrl('nodeseek', id);
 }
 
 export function nodeSeekSpaceUrl(id: string) {
-  return `${NODESEEK_BASE_URL}/space/${encodeURIComponent(id)}`;
+  return forumUserUrl('nodeseek', id);
 }
 
 export function nodeSeekTopicPagePath(id: string, page: number) {
   return `/post-${encodeURIComponent(id)}-${page}`;
-}
-
-export function nodeSeekPositiveId(value: unknown) {
-  if (typeof value !== 'number' && (typeof value !== 'string' || !/^[1-9]\d*$/.test(value))) return undefined;
-  const number = Number(value);
-  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
 }
 
 function nodeSeekPostLocationFromHref(href: string | undefined) {
@@ -126,7 +121,7 @@ export function resolvedNodeSeekPostPage(document: NodeSeekPageDocument, id: str
   if (responsePage) return responsePage;
   const postData = document.embedded && isRecord(document.embedded.postData) ? document.embedded.postData : null;
   if (postData && String(postData.postId || postData.id || '') === id) {
-    const embeddedPage = parsePositiveInteger(postData.postPage ?? postData.post_page);
+    const embeddedPage = nodeSeekPositiveId(postData.postPage ?? postData.post_page);
     if (embeddedPage) return embeddedPage;
   }
   for (const selector of [
@@ -155,10 +150,6 @@ export function nodeSeekPostPages(document: NodeSeekPageDocument, id: string, cu
     }
   }
   return { nextPage, lastPage };
-}
-
-export function lastNodeSeekPostPage(document: NodeSeekPageDocument, id: string, currentPage = 1) {
-  return nodeSeekPostPages(document, id, currentPage).lastPage;
 }
 
 export function nextNodeSeekListPage(document: NodeSeekPageDocument, currentPage = 1) {
@@ -196,15 +187,8 @@ export function withNodeSeekReplyPagination(
   }
   return topic;
 }
-
-export function safeNodeSeekTopicUrl(id: string, rawUrl?: unknown) {
-  const fallback = nodeSeekTopicUrl(id);
-  const next = absoluteUrl(rawUrl, NODESEEK_BASE_URL) || fallback;
-  try {
-    return isNodeSeekHost(new URL(next).hostname) ? next : fallback;
-  } catch {
-    return fallback;
-  }
+export function safeNodeSeekTopicUrl(id: string, raw?: unknown) {
+  return forumTopicUrl('nodeseek', id, raw);
 }
 
 function accessRequirementFromElements(
@@ -237,6 +221,17 @@ export function nodeSeekAccessRequirementFromListRow(
 }
 
 export const nodeSeekEmbeddedPatterns = {
+  keys: [
+    'user',
+    'currentUser',
+    'current_user',
+    'account',
+    'postData',
+    'rotateTopics',
+    'topicList',
+    'allCategory',
+    'posts'
+  ],
   sources: [
     /<script\b(?![^<>]*>\s*<\/script>)(?:[^>]*>([\s\S]*?)<\/script>)?/gi,
     /\sdata-[\w:-]+=["'](?=[^"']*?eyJ[A-Za-z0-9+\/=])([^"']*)["']/g
@@ -258,18 +253,7 @@ export function extractNodeSeekEmbeddedData(html: string) {
   for (const candidate of embeddedCandidates(html)) {
     try {
       const parsed = JSON.parse(decodeResponseUtf8(decodeLooseBase64(candidate)));
-      if (
-        isRecord(parsed) &&
-        (parsed.user ||
-          parsed.currentUser ||
-          parsed.current_user ||
-          parsed.account ||
-          parsed.postData ||
-          parsed.rotateTopics ||
-          parsed.topicList ||
-          parsed.allCategory ||
-          parsed.posts)
-      ) {
+      if (isRecord(parsed) && nodeSeekEmbeddedPatterns.keys.some((key) => parsed[key])) {
         return parsed;
       }
     } catch {
@@ -487,24 +471,18 @@ export function nodeSeekCreatedAt(raw: Record<string, unknown>) {
   );
 }
 
-function nodeSeekReplyCountValue(value: unknown) {
-  if (value === undefined || value === null || value === '' || Array.isArray(value)) {
-    return undefined;
-  }
-  return optionalNonNegativeInteger(value);
-}
-
 export function nodeSeekExplicitReplyCount(raw: Record<string, unknown>) {
   return (
-    nodeSeekReplyCountValue(raw.replyCount) ??
-    nodeSeekReplyCountValue(raw.replies) ??
-    nodeSeekReplyCountValue(raw.reply_count)
+    optionalNonNegativeInteger(raw.replyCount) ??
+    optionalNonNegativeInteger(raw.replies) ??
+    optionalNonNegativeInteger(raw.reply_count)
   );
 }
 
 export function nodeSeekEmbeddedPostPageCount(raw: Record<string, unknown>) {
-  const value = raw.postPageCount ?? raw.post_page_count;
-  return value == null ? undefined : parsePositiveInteger(value);
+  const count = nodeSeekPositiveId(raw.postPageCount ?? raw.post_page_count);
+  if (raw.post_page_count != null && nodeSeekPositiveId(raw.post_page_count) !== count) return undefined;
+  return count;
 }
 
 export function nodeSeekEmbeddedReplyCount(raw: Record<string, unknown>) {
@@ -513,8 +491,8 @@ export function nodeSeekEmbeddedReplyCount(raw: Record<string, unknown>) {
     return explicitReplyCount;
   }
   const totalComments =
-    nodeSeekReplyCountValue(raw.comments) ??
-    nodeSeekReplyCountValue(raw.commentCount) ??
-    nodeSeekReplyCountValue(raw.comment_count);
+    optionalNonNegativeInteger(raw.comments) ??
+    optionalNonNegativeInteger(raw.commentCount) ??
+    optionalNonNegativeInteger(raw.comment_count);
   return totalComments !== undefined ? Math.max(totalComments - 1, 0) : undefined;
 }

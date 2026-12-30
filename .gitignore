@@ -14,6 +14,7 @@ modules/*/android/build/
 .agent-device/
 .claude/
 .codex-tmp/
+.build-cache/
 /android/
 /dist/android/
 /dev/android-baseline-profile/build/
@@ -21,7 +22,6 @@ modules/*/android/build/
 memory/
 # 稳定、脱敏文档进入版本控制；模拟器基线等运行态资料继续只留本机。
 docs/*
-!docs/product-map.md
 !docs/architecture.md
 !docs/operator-runbook.md
 !docs/domain-contracts.md

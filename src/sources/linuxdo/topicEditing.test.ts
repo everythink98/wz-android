@@ -51,9 +51,9 @@ describe('linux.do own opening edits', () => {
     }
   );
 
-  it.each([null, undefined, 0])(
+  it.each([null, undefined, 0, [4]].map((category) => ({ category })))(
     'keeps an absent or invalid category %j empty in the edit baseline',
-    async (category) => {
+    async ({ category }) => {
       const context = await readEditContext(createTopicEditTransport('linuxdo'), { category_id: category });
       expect(context.original.categoryId).toBe('');
     }
@@ -96,6 +96,29 @@ describe('linux.do own opening edits', () => {
       expect(transport.writes()).toHaveLength(0);
     }
   );
+  it('refuses a nonpositive opening id before reading the post', async () => {
+    const transport = createTopicEditTransport('linuxdo');
+    await expect(readEditContext(transport, { post_stream: { posts: [{ id: -1, post_number: 1 }] } })).rejects.toThrow(
+      '未返回主帖身份'
+    );
+  });
+
+  it.each([{ topic_id: [123] }, { topic_id: '123' }])(
+    'checks the opening topic identity %j before editing',
+    async ({ topic_id }) => {
+      const transport = createTopicEditTransport('linuxdo');
+      const context = loadLinuxDoTopicEditContext({
+        ...target,
+        fetcher: async (url, init) => {
+          const response = await transport.fetcher(url, init);
+          return url.endsWith('/posts/789.json') ? Response.json({ ...(await response.json()), topic_id }) : response;
+        }
+      });
+      if (typeof topic_id === 'string') await expect(context).resolves.toHaveProperty('topicId', '123');
+      else await expect(context).rejects.toThrow('原站未确认');
+    }
+  );
+
   it('matches the author username from the account identity, even when a different account has that numeric ID', async () => {
     const transport = createTopicEditTransport('linuxdo');
     const fetcher: typeof transport.fetcher = async (url, init) => {
@@ -424,18 +447,10 @@ describe('linux.do own opening edits', () => {
     const transport = createTopicEditTransport('linuxdo');
     transport.state.canEditTopic = false;
     transport.state.canEditBody = false;
-    const context = await readEditContext(transport);
-    const draft = {
-      ...draftFromTopicEdit(context),
-      source: 'linuxdo' as const,
-      tags: [],
-      postVoting: false,
-      appliedTemplate: ''
-    };
-    expect(
-      await editLinuxDoTopic({ ...transport, userAgent: 'test', context, draft, checkpoint: async () => {} })
-    ).toHaveProperty('status', 'saved');
+    const { save, context } = await prepareEdit(transport);
+    expect(await save({ tags: [] })).toHaveProperty('status', 'saved');
     expect(transport.writes()).toMatchObject([{ path: '/t/123/tags' }]);
+    expect(JSON.parse(transport.writes()[0]!.body!)).toEqual({ tags: [], original_tags: context.original.tags });
   });
 
   it.each([409, 500])('keeps HTTP %s conflicts or unknown results without retrying', async (status) => {

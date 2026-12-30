@@ -10,9 +10,6 @@ export function createEditorRuntimePanels() {
   let handoff: Handoff = { kind: 'idle' };
   let snapshot: Snapshot = { builder: null, pending: false };
   return {
-    get pending() {
-      return handoff.kind === 'pending';
-    },
     get snapshot() {
       const pending = handoff.kind === 'pending';
       if (snapshot.builder !== presented || snapshot.pending !== pending) snapshot = { builder: presented, pending };

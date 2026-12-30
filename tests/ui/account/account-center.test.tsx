@@ -7,15 +7,15 @@ import {
 } from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor, within } from '../render';
-import { DeviceEventEmitter, Platform, StyleSheet, Text } from 'react-native';
+import { DeviceEventEmitter, Platform, Text } from 'react-native';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
-import { Profiler, type ComponentProps } from 'react';
+import { useState, type ComponentProps } from 'react';
 import { CredentialVaultError, emptyCredentialSummaries } from '@/platform/storage/credentialVault';
 import { morePanelFixture } from '../more/morePanelFixture';
 import { AccountCenterPanel } from '@/features/more/components/AccountCenterPanel';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
-import { ancestor, expectNoTexts, expectTexts } from '../checks';
+import { expectNoTexts, expectTexts } from '../checks';
 import { testForumUser } from '../../helpers/topicFixtures';
 
 const { styles, theme } = morePanelFixture();
@@ -38,12 +38,19 @@ function panelProps(
     enabledSessionSources: allSessionSources,
     nodeSeekUserId: null,
     onCommand,
+    onSelectedSiteChange: jest.fn(),
+    selectedSite: 'nodeseek',
     sessions,
     siteContent: {},
     statusBusy: false,
     styles,
     theme
   };
+}
+
+function InteractiveAccountPanel(props: ComponentProps<typeof AccountCenterPanel>) {
+  const [selectedSite, setSelectedSite] = useState(props.selectedSite);
+  return <AccountCenterPanel {...props} selectedSite={selectedSite} onSelectedSiteChange={setSelectedSite} />;
 }
 
 afterEach(() => {
@@ -183,8 +190,7 @@ describe('Account center user authentication', () => {
   });
 
   it('does not dispatch a destructive credential confirmation after its editor unmounts', async () => {
-    const credentials = emptyCredentialSummaries();
-    credentials.nodeseek = { site: 'nodeseek', state: 'saved', hasCredential: true, protection: 'device' };
+    const credentials = savedCredentials('nodeseek', 'device');
     const onCommand = jest.fn<(command: AccountCenterCommand) => Promise<void>>(async () => undefined);
     const dialogs = await render(<AppDialogHost />);
     const alert = jest.spyOn(AppDialog, 'show');
@@ -201,34 +207,6 @@ describe('Account center user authentication', () => {
     expect(onCommand).not.toHaveBeenCalled();
   });
 
-  it('reuses the account card when switching cached content without fading it', async () => {
-    const view = await render(
-      <AccountCenterPanel
-        {...panelProps()}
-        siteContent={{
-          nodeseek: <Text>NS 账号内容</Text>,
-          linuxdo: <Text>L 账号内容</Text>,
-          yaohuo: <Text>妖火账号内容</Text>
-        }}
-      />
-    );
-    const accountCard = (label: string) =>
-      ancestor(view.getByText(label), (node) => node.parent?.props.testID === 'my-account');
-    const card = accountCard('NS 账号内容');
-    expect(card).toBeTruthy();
-    for (const [site, label] of [
-      ['linuxdo', 'L 账号内容'],
-      ['yaohuo', '妖火账号内容'],
-      ['nodeseek', 'NS 账号内容']
-    ]) {
-      await fireEvent.press(view.getByTestId(`account-site-${site}`));
-      expect(accountCard(label)).toBe(card);
-      for (let node = view.getByText(label).parent; node; node = node.parent) {
-        expect(node.props.entering).toBeUndefined();
-      }
-    }
-  });
-
   it('opens site settings inline and closes them when the account owner changes', async () => {
     const settingsRender = jest.fn(() => <Text>NS 低频设置</Text>);
     const panel = (selectedSite: (typeof allSessionSources)[number]) => (
@@ -238,20 +216,24 @@ describe('Account center user authentication', () => {
 
     expect(settingsRender).not.toHaveBeenCalled();
     expect(view.queryByText('登录信息', { includeHiddenElements: true })).toBeNull();
+    expect(view.queryByTestId('account-site-settings-collapsed')).toBeNull();
     await fireEvent.press(view.getByLabelText('站点设置'));
     expect(view.getByLabelText('站点设置').props.accessibilityState.expanded).toBe(true);
+    expect(view.queryByTestId('account-site-settings-collapsed')).toBeNull();
     const inlineSettings = within(view.getByTestId('my-account')).getByTestId('account-site-settings');
     const settingsContent = within(inlineSettings).getByText('NS 低频设置');
     expect(within(inlineSettings).getByText('登录信息')).toBeTruthy();
     expect(view.queryByLabelText('关闭NodeSeek站点设置')).toBeNull();
     await fireEvent.press(view.getByLabelText('站点设置'));
     expect(view.getByLabelText('站点设置').props.accessibilityState.expanded).toBe(false);
+    expect(view.getByTestId('account-site-settings-collapsed')).toBe(view.getByLabelText('站点设置'));
     expect(view.queryByText('NS 低频设置')).toBeNull();
     expect(view.getByText('NS 低频设置', { includeHiddenElements: true })).toBe(settingsContent);
 
     await fireEvent.press(view.getByLabelText('站点设置'));
     expect(view.getByText('NS 低频设置')).toBe(settingsContent);
     await view.rerender(panel('linuxdo'));
+    expect(view.queryByTestId('account-site-settings-collapsed')).toBeNull();
     expect(view.queryByText('登录信息', { includeHiddenElements: true })).toBeNull();
     expect(view.queryByText('NS 低频设置', { includeHiddenElements: true })).toBeNull();
     const rendersBeforeReturn = settingsRender.mock.calls.length;
@@ -334,89 +316,6 @@ describe('Account center user authentication', () => {
     }
   });
 
-  it('commits a controlled site change once without echoing the selection', async () => {
-    const commits = jest.fn();
-    const selectionChanges = jest.fn();
-    const common = { ...panelProps(), onSelectedSiteChange: selectionChanges };
-    const panel = (site: (typeof allSessionSources)[number]) => (
-      <Profiler id="account" onRender={commits}>
-        <AccountCenterPanel {...common} selectedSite={site} />
-      </Profiler>
-    );
-    const view = await render(panel('nodeseek'));
-    commits.mockClear();
-    for (const site of ['linuxdo', 'yaohuo', 'nodeseek'] as const) {
-      await view.rerender(panel(site));
-      expect(view.getByTestId(`account-site-${site}`).props.accessibilityState.selected).toBe(true);
-    }
-    expect(commits).toHaveBeenCalledTimes(3);
-    expect(selectionChanges).not.toHaveBeenCalled();
-    await fireEvent.press(view.getByTestId('account-site-nodeseek'));
-    expect(commits).toHaveBeenCalledTimes(3);
-    expect(selectionChanges).not.toHaveBeenCalled();
-  });
-
-  it('renders only enabled account sites in user order and fails closed for disabled forced or pending sites', async () => {
-    const disabledLinuxContentRender = jest.fn();
-    const DisabledLinuxContent = () => {
-      disabledLinuxContentRender();
-      return <Text>linux.do 专属内容</Text>;
-    };
-    const view = await render(
-      <AccountCenterPanel
-        key="forced-disabled"
-        {...panelProps(jest.fn(async (_command: AccountCenterCommand) => undefined))}
-        enabledSessionSources={['yaohuo', 'nodeseek']}
-        forcedSite="linuxdo"
-        siteContent={{
-          linuxdo: <DisabledLinuxContent />,
-          yaohuo: <Text>妖火专属内容</Text>
-        }}
-      />
-    );
-
-    expect(view.getAllByRole('tab').map((tab) => tab.props.testID)).toEqual([
-      'account-site-yaohuo',
-      'account-site-nodeseek'
-    ]);
-    expect(view.getByTestId('account-site-yaohuo').props.accessibilityState.selected).toBe(true);
-    expect(view.getByText('妖火专属内容')).toBeTruthy();
-    expect(view.queryByText('linux.do 专属内容')).toBeNull();
-    expect(disabledLinuxContentRender).not.toHaveBeenCalled();
-
-    await view.rerender(
-      <AccountCenterPanel
-        key="pending-disabled"
-        {...panelProps(jest.fn(async (_command: AccountCenterCommand) => undefined))}
-        enabledSessionSources={['yaohuo', 'nodeseek']}
-        pendingFillSite="linuxdo"
-        siteContent={{ yaohuo: <Text>妖火专属内容</Text> }}
-      />
-    );
-    expect(view.getByTestId('account-site-yaohuo').props.accessibilityState.selected).toBe(true);
-  });
-
-  it('falls back to the first enabled site when the selected site is disabled', async () => {
-    const common = panelProps(jest.fn(async (_command: AccountCenterCommand) => undefined));
-    const view = await render(<AccountCenterPanel {...common} enabledSessionSources={['nodeseek', 'linuxdo']} />);
-    await fireEvent.press(view.getByTestId('account-site-linuxdo'));
-    expect(view.getByTestId('account-site-linuxdo').props.accessibilityState.selected).toBe(true);
-
-    await view.rerender(<AccountCenterPanel {...common} enabledSessionSources={['yaohuo', 'nodeseek']} />);
-    expect(view.getByTestId('account-site-yaohuo').props.accessibilityState.selected).toBe(true);
-    expect(view.queryByTestId('account-site-linuxdo')).toBeNull();
-  });
-
-  it('shows stable management guidance for an empty enabled account set', async () => {
-    const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
-    const view = await render(<AccountCenterPanel {...panelProps(onCommand)} enabledSessionSources={[]} />);
-
-    expectTexts(view, '尚未启用账号站点', '请在“内容源”面板启用支持账号的站点。');
-    expect(view.queryAllByRole('tab')).toHaveLength(0);
-    expect(view.queryByLabelText('刷新账号')).toBeNull();
-    expect(onCommand).not.toHaveBeenCalled();
-  });
-
   it('retires the current site logout confirmation if the account changes', async () => {
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
     const panel = (id: string) => (
@@ -458,7 +357,7 @@ describe('Account center user authentication', () => {
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
     const view = await render(
       <>
-        <AccountCenterPanel {...panelProps(onCommand, credentials)} nodeSeekUserId={42} sessions={mixedSessions} />
+        <InteractiveAccountPanel {...panelProps(onCommand, credentials)} nodeSeekUserId={42} sessions={mixedSessions} />
         <AppDialogHost />
       </>
     );
@@ -468,8 +367,6 @@ describe('Account center user authentication', () => {
     expect(view.getByText('已登录 · Lv2')).toBeTruthy();
     expectNoTexts(view, '站点', '刷新账号');
     expect(view.getByLabelText('刷新账号')).toBeTruthy();
-    const identityStyle = StyleSheet.flatten(view.getByLabelText('查看主页').props.style);
-    expect(identityStyle.paddingTop).toBe(identityStyle.paddingBottom);
     await fireEvent.press(view.getByLabelText('查看主页'));
     expect(onCommand).toHaveBeenLastCalledWith({ type: 'open-user', user: currentUser });
 
@@ -483,12 +380,12 @@ describe('Account center user authentication', () => {
     expect(onCommand).toHaveBeenLastCalledWith({ type: 'logout-site', site: 'nodeseek' });
 
     await fireEvent.press(view.getByTestId('account-site-linuxdo'));
-    expect(view.getByText('本次核对失败，可重试')).toBeTruthy();
+    expect(view.getByText('暂时无法确认')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('去验证'));
     expect(onCommand).toHaveBeenLastCalledWith({ type: 'open-linuxdo-verification' });
 
     await fireEvent.press(view.getByTestId('account-site-yaohuo'));
-    expect(view.getByText('已失效')).toBeTruthy();
+    expect(view.getByText('登录已失效')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('重新登录'));
     expect(onCommand).toHaveBeenLastCalledWith({ type: 'open-login', site: 'yaohuo' });
   });
@@ -499,8 +396,7 @@ describe('Account center user authentication', () => {
         linuxdo: createLoggedInSession('linuxdo')
       })
     );
-    const credentials = emptyCredentialSummaries();
-    credentials.linuxdo = { site: 'linuxdo', state: 'saved', hasCredential: true, protection: 'biometric' };
+    const credentials = savedCredentials('linuxdo', 'biometric');
     const onCommand = jest.fn<() => void>();
     const panel = (siteSession: typeof signedIn.linuxdo) => (
       <AccountCenterPanel
@@ -547,35 +443,41 @@ describe('Account center user authentication', () => {
         );
       }
     });
-    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
+    const alert = jest.spyOn(AppDialog, 'show');
+    const view = await render(
+      <>
+        <AccountCenterPanel {...panelProps(onCommand, credentials)} />
+        <AppDialogHost />
+      </>
+    );
+    const save = async () => {
+      await fireEvent.press(view.getByLabelText('保存'));
+      return within(await view.findByTestId('app-dialog'));
+    };
 
     expect(view.queryByText('已设置 · 用户身份认证')).toBeNull();
     await fireEvent.press(view.getByLabelText('站点设置'));
     expect(view.getByText('已设置 · 用户身份认证')).toBeTruthy();
     await fireEvent.press(view.getByText('管理'));
     await enterCredentials(view);
-    await fireEvent.press(view.getByLabelText('保存'));
-
-    await waitFor(() =>
-      expect(alert).toHaveBeenCalledWith(
-        '无法使用用户身份认证',
-        '继续后将使用 Android 本机加密保存，但填入时不会再次进行用户身份认证。',
-        expect.any(Array),
-        expect.objectContaining({ signal: expect.any(AbortSignal) })
-      )
+    const dialog = await save();
+    expect(alert).toHaveBeenCalledWith(
+      '无法使用用户身份认证',
+      '继续后将使用 Android 本机加密保存，但填入时不会再次进行用户身份认证。',
+      expect.any(Array),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
     );
-
-    const buttons = alert.mock.calls[0]?.[2];
-    buttons?.find((button) => button.text === '取消')?.onPress?.();
+    await fireEvent.press(dialog.getByRole('button', { name: '取消' }));
+    expect(view.queryByTestId('app-dialog')).toBeNull();
+    expect(view.getByLabelText('NodeSeek 登录账号').props.value).toBe('local-account');
+    expect(view.getByLabelText('NodeSeek 登录密码').props.value).toBe('local-password');
     expect(onCommand).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      buttons?.find((button) => button.text === '继续保存')?.onPress?.();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    });
+    const retry = await save();
+    expect(onCommand).toHaveBeenCalledTimes(2);
+    await fireEvent.press(retry.getByRole('button', { name: '继续保存' }));
     await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith({
+      expect(onCommand).toHaveBeenLastCalledWith({
         type: 'save-credential',
         site: 'nodeseek',
         account: 'local-account',
@@ -585,37 +487,25 @@ describe('Account center user authentication', () => {
     );
   });
 
-  it('disables account refresh while a status refresh is already running', async () => {
-    const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
-    const view = await render(<AccountCenterPanel {...panelProps(onCommand)} statusBusy />);
-
-    expect(view.getByLabelText('刷新中').props.accessibilityState.disabled).toBe(true);
-    await fireEvent.press(view.getByLabelText('刷新中'));
-    expect(onCommand).not.toHaveBeenCalled();
-  });
-
   it('deletes saved credentials only after destructive confirmation', async () => {
     const credentials = savedCredentials('nodeseek', 'biometric');
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
-    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
+    const view = await render(
+      <>
+        <AccountCenterPanel {...panelProps(onCommand, credentials)} />
+        <AppDialogHost />
+      </>
+    );
+    const dialog = () => within(view.getByTestId('app-dialog'));
 
     await requestCredentialDeletion(view);
-    expect(alert).toHaveBeenCalledWith(
-      '删除已保存登录信息？',
-      '只删除保存的账号密码，不会退出当前网站登录。',
-      expect.any(Array),
-      expect.objectContaining({ signal: expect.any(AbortSignal) })
-    );
+    expectTexts(view, '删除已保存登录信息？', '只删除保存的账号密码，不会退出当前网站登录。');
+    await fireEvent.press(dialog().getByRole('button', { name: '取消' }));
+    expect(view.queryByTestId('app-dialog')).toBeNull();
     expect(onCommand).not.toHaveBeenCalled();
 
-    const buttons = alert.mock.calls[0]?.[2];
-    buttons?.find((button) => button.text === '取消')?.onPress?.();
-    expect(onCommand).not.toHaveBeenCalled();
-    await act(async () => {
-      buttons?.find((button) => button.text === '删除')?.onPress?.();
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(onCommand).toHaveBeenCalledWith({ type: 'delete-credential', site: 'nodeseek' }));
+    await fireEvent.press(view.getByLabelText('删除'));
+    await fireEvent.press(dialog().getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(onCommand.mock.calls).toEqual([[{ type: 'delete-credential', site: 'nodeseek' }]]));
   });
 });

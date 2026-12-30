@@ -1,0 +1,307 @@
+import { pendingFetch } from '../../../tests/helpers/pendingFetch';
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
+import { createContext, runInContext } from 'node:vm';
+import { createRequire } from 'node:module';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { diagnosticRequestContext, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
+import { startCloudflareEgressProbe } from './cloudflareEgressDiagnostics';
+import type { Fetcher } from '@/platform/network/request';
+import { URL as ExpoURL } from 'whatwg-url-minimum';
+import { expectCalledOnce } from '../../../tests/unit/checks';
+
+const TRACE_URL = 'https://linux.do/cdn-cgi/trace';
+const DOCUMENT_KEY = 'https://linux.do/:123';
+const BODY = 'fl=PRIVATE_SERVER\nip=203.0.113.42\nhttp=http/2\nua=PRIVATE_UA\n';
+
+const receipt = { type: 'linuxdo-egress-probe', id: 7, documentKey: DOCUMENT_KEY };
+const success = { ...receipt, result: 'success', status: 200, ip: '203.0.113.42', protocol: 'http/2' };
+
+function response(body = BODY, status = 200, url = TRACE_URL) {
+  const result = new Response(body, { status, headers: { 'content-type': 'text/plain' } });
+  Object.defineProperty(result, 'url', { value: url });
+  return result;
+}
+
+function setup({
+  native = vi.fn<Fetcher>(async () => response()),
+  browser = vi.fn<Fetcher>(async () => response()),
+  origin = 'https://linux.do',
+  href = 'https://linux.do/',
+  documentKey = DOCUMENT_KEY,
+  iframe = false
+}: {
+  native?: Mock<Fetcher>;
+  browser?: Mock<Fetcher>;
+  origin?: string;
+  href?: string;
+  documentKey?: string;
+  iframe?: boolean;
+} = {}) {
+  const messages: Record<string, unknown>[] = [];
+  const events = captureDiagnosticEvents();
+  const page = {
+    ReactNativeWebView: {
+      postMessage(value: string) {
+        const data = JSON.parse(value) as Record<string, unknown>;
+        messages.push(data);
+        void Promise.resolve().then(() => probe.receive(data));
+      }
+    }
+  };
+  Object.assign(page, { top: iframe ? {} : page });
+  const context = createContext({
+    window: page,
+    location: { origin, href },
+    performance: { timeOrigin: 123 },
+    fetch: browser,
+    AbortController,
+    URL,
+    setTimeout,
+    clearTimeout
+  });
+  const injectJavaScript = vi.fn((script: string) => {
+    runInContext(script, context);
+  });
+  const probe = startCloudflareEgressProbe({
+    fetcher: native,
+    injectJavaScript,
+    parentTraceId: 'trace-99',
+    probeId: 7,
+    documentKey,
+    userAgent: 'PRIVATE_USER_AGENT'
+  });
+  return {
+    probe,
+    native,
+    browser,
+    events,
+    messages,
+    context,
+    injectJavaScript,
+    finishes: () => events.filter((event) => event.phase === 'finish')
+  };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  setDiagnosticWriter(null);
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('Cloudflare verification egress diagnostics', () => {
+  it('compares the actual two channels once and exports no address, trace body or credentials', async () => {
+    let requestTrace: unknown;
+    const native = vi.fn(async (_url: string, init?: RequestInit) => {
+      requestTrace = diagnosticRequestContext(init);
+      return response();
+    });
+    const test = setup({ native });
+    // Let the original fetch start before a replacement could cancel it.
+    await vi.advanceTimersByTimeAsync(0);
+    runInContext(test.injectJavaScript.mock.calls[0][0], test.context);
+    await vi.advanceTimersByTimeAsync(0);
+    expectCalledOnce({ native: test.native, browser: test.browser });
+    expect(test.native).toHaveBeenCalledWith(
+      TRACE_URL,
+      expect.objectContaining({
+        method: 'GET',
+        credentials: 'omit',
+        redirect: 'error',
+        headers: { Accept: 'text/plain', 'Cache-Control': 'no-cache, no-store', 'User-Agent': 'PRIVATE_USER_AGENT' }
+      })
+    );
+    expect(test.browser).toHaveBeenCalledWith(
+      TRACE_URL,
+      expect.objectContaining({
+        method: 'GET',
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+        headers: { Accept: 'text/plain', 'Cache-Control': 'no-store' }
+      })
+    );
+    const { Request: ReactNativeRequest } = createRequire(import.meta.url)('whatwg-fetch') as {
+      Request: typeof Request;
+    };
+    const nativeInit = test.native.mock.calls[0][1];
+    expect(new ReactNativeRequest(TRACE_URL, nativeInit).url).toBe(TRACE_URL);
+    expect(new ReactNativeRequest(TRACE_URL, { ...nativeInit, cache: 'no-store' }).url).toContain('?_=');
+    expect(requestTrace).toMatchObject({ trace: { operation: 'egress-probe' } });
+    expect(test.finishes()).toEqual([
+      expect.objectContaining({
+        operation: 'egress-probe',
+        parentTraceId: 'trace-99',
+        source: 'linuxdo',
+        outcome: 'success',
+        probeNativeResult: 'success',
+        probeWebViewResult: 'success',
+        probeNativeFailure: 'none',
+        probeWebViewFailure: 'none',
+        probeNativeDurationMs: 0,
+        probeWebViewDurationMs: 0,
+        probeNativeProtocol: 'h2',
+        probeWebViewProtocol: 'h2',
+        probeNativeAddressFamily: 'ipv4',
+        probeWebViewAddressFamily: 'ipv4',
+        probeNativeStatus: 200,
+        probeWebViewStatus: 200,
+        isSameEgress: true
+      })
+    ]);
+    expect(test.messages[0]).toEqual({ ...success, failure: 'none' });
+    expect(JSON.stringify(test.events)).not.toMatch(/203\.0\.113|PRIVATE|ip=|ua=/);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('compares IPv6 canonical forms and retains a real mismatch', async () => {
+    vi.stubGlobal('URL', ExpoURL);
+    const same = setup({
+      native: vi.fn(async () => response('ip=2001:0db8:0:0:0:0:0:1\nhttp=http/3')),
+      browser: vi.fn(async () => response('ip=2001:db8::1\nhttp=http/2'))
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(same.finishes()[0]).toMatchObject({
+      isSameEgress: true,
+      probeNativeProtocol: 'h3',
+      probeWebViewProtocol: 'h2',
+      probeNativeAddressFamily: 'ipv6'
+    });
+    expect(JSON.stringify(same.events)).not.toContain('2001:');
+    const different = setup({ browser: vi.fn(async () => response('ip=198.51.100.9\nhttp=http/1.1')) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(different.finishes()[0]).toMatchObject({ isSameEgress: false, probeWebViewProtocol: 'http/1.1' });
+  });
+
+  it.each([
+    { origin: 'https://challenges.cloudflare.com', href: 'https://challenges.cloudflare.com/' },
+    { documentKey: 'https://linux.do/:122' },
+    { iframe: true },
+    { origin: 'https://linux.do', href: 'https://linux.do/latest', documentKey: 'https://linux.do/latest:124' },
+    { origin: 'https://cdk.linux.do', href: 'https://cdk.linux.do/login', documentKey: 'https://linux.do/latest:123' }
+  ])('rejects a foreign frame, origin or new document %j', async (page) => {
+    const test = setup(page);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(test.browser).not.toHaveBeenCalled();
+    expect(test.finishes()[0]).toMatchObject({
+      probeWebViewResult: 'invalid-response',
+      probeWebViewFailure: 'document-mismatch'
+    });
+  });
+
+  it.each([
+    { ip: '999.1.2.3', failure: 'PRIVATE_FAILURE', protocol: 'PRIVATE_PROTOCOL' },
+    { ip: '999.1.2.3' },
+    { protocol: 'PRIVATE_PROTOCOL' },
+    { status: 403 }
+  ])('ignores stale receipts and rejects a malformed success %j', async (invalid) => {
+    const test = setup({ browser: pendingFetch(false) });
+    expect(test.probe.receive({ ...receipt, id: 6 })).toBe(false);
+    expect(test.probe.receive({ ...receipt, documentKey: 'other' })).toBe(false);
+    expect(test.probe.receive({ ...success, ...invalid })).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(test.finishes()[0]).toMatchObject({
+      probeWebViewResult: 'invalid-response',
+      probeWebViewFailure: 'trace-format'
+    });
+    expect(test.finishes()[0]).not.toHaveProperty('isSameEgress');
+    expect(JSON.stringify(test.events)).not.toMatch(/PRIVATE_PROTOCOL|PRIVATE_FAILURE/);
+  });
+
+  it.each([
+    ['duplicate address', 'ip=203.0.113.42\nip=203.0.113.43\nhttp=http/2', TRACE_URL, 'trace-format'],
+    ['oversized body', `ip=203.0.113.42\nhttp=http/2\n${'x'.repeat(4096)}`, TRACE_URL, 'oversize'],
+    ['invalid IPv6', 'ip=2001::::1\nhttp=http/2', TRACE_URL, 'trace-format'],
+    ['unexpected protocol', 'ip=203.0.113.42\nhttp=PRIVATE_PROTOCOL', TRACE_URL, 'trace-format'],
+    ['redirected response', BODY, 'https://other.example/cdn-cgi/trace', 'redirect']
+  ])('rejects %s in both actual response parsers', async (_name, body, url, failure) => {
+    const test = setup({
+      native: vi.fn(async () => response(body, 200, url)),
+      browser: vi.fn(async () => response(body, 200, url))
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(test.finishes()[0]).toMatchObject({
+      probeNativeResult: 'invalid-response',
+      probeWebViewResult: 'invalid-response',
+      probeNativeFailure: failure,
+      probeWebViewFailure: failure,
+      probeNativeStatus: 200,
+      probeWebViewStatus: 200
+    });
+    expect(test.finishes()[0]).not.toHaveProperty('isSameEgress');
+    expect(JSON.stringify(test.events)).not.toMatch(/PRIVATE|203\.0\.113|other\.example/);
+  });
+
+  it('bounds both channels with one deadline, aborts pending IO and ignores late success', async () => {
+    const native = Promise.withResolvers<Response>();
+    const test = setup({ native: vi.fn(() => native.promise), browser: pendingFetch(false) });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(test.finishes()[0]).toMatchObject({
+      probeNativeResult: 'timeout',
+      probeWebViewResult: 'timeout',
+      probeNativeFailure: 'deadline',
+      probeWebViewFailure: 'deadline',
+      probeNativeDurationMs: 5000,
+      probeWebViewDurationMs: 5000
+    });
+    expect(test.native.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(test.browser.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    native.resolve(response());
+    test.probe.receive(success);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(test.finishes()).toHaveLength(1);
+    expect(test.finishes()[0]).not.toHaveProperty('isSameEgress');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('cancels a mounted probe without affecting already completed samples', async () => {
+    const test = setup({ browser: pendingFetch(false) });
+    await vi.advanceTimersByTimeAsync(0);
+    test.probe.cancel('navigation');
+    test.probe.cancel();
+    expect(test.finishes()).toEqual([
+      expect.objectContaining({
+        outcome: 'canceled',
+        probeNativeResult: 'success',
+        probeWebViewResult: 'canceled',
+        probeWebViewFailure: 'canceled',
+        probeCancelReason: 'navigation'
+      })
+    ]);
+    expect(test.browser.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('contains an unavailable WebView and a native failure without logging their raw errors', async () => {
+    const recordedEvents = captureDiagnosticEvents();
+    const fetcher = vi.fn<Fetcher>(async () => {
+      throw new Error('PRIVATE_NATIVE 198.51.100.1');
+    });
+    const probe = startCloudflareEgressProbe({
+      fetcher,
+      injectJavaScript: () => {
+        throw new Error('PRIVATE_WEBVIEW');
+      },
+      parentTraceId: 'trace-101',
+      probeId: 'trace-101-egress-1',
+      documentKey: DOCUMENT_KEY,
+      userAgent: 'PRIVATE_UA'
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    probe.cancel();
+    expect(recordedEvents.filter((event) => event.phase === 'finish')).toEqual([
+      expect.objectContaining({
+        probeNativeResult: 'network-error',
+        probeWebViewResult: 'network-error',
+        probeNativeFailure: 'transport',
+        probeWebViewFailure: 'bridge-unavailable'
+      })
+    ]);
+    expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE|198\.51\.100/);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

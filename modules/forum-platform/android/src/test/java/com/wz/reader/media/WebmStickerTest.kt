@@ -16,7 +16,9 @@ class WebmStickerTest {
       data(0x40 or (value.size shr 8), value.size) + value
   }
 
-  private fun clip(alphaId: Int = 1, secondTime: Int = 42, side: Int = 100, frames: Int = 2): ByteArray {
+  private fun clip(
+    alphaId: Int = 1, secondTime: Int = 42, side: Int = 100, frames: Int = 2, codedSide: Int = side
+  ): ByteArray {
     val header = element(0x1A45DFA3, element(0x4282, "webm".toByteArray()))
     val info = element(0x1549A966, element(0x2AD7B1, data(15, 66, 64)))
     val video = element(0xE0, element(0xB0, data(side)) + element(0xBA, data(side)) + element(0x53C0, data(1)))
@@ -25,7 +27,10 @@ class WebmStickerTest {
     val tracks = element(0x1654AE6B, element(0xAE, track))
     fun group(i: Int): ByteArray {
       val stamp = i * secondTime
-      val prefix = if (i == 0) data(0x82, 0x49, 0x83, 0x42, 0, 6, 0x30, 6, 0x36) else data(0x86)
+      // VP9 stores each keyframe dimension minus one, starting four bits into the next byte.
+      val n = codedSide - 1
+      val prefix = if (i == 0) data(0x82, 0x49, 0x83, 0x42, 0, n shr 4, n shl 4, n shr 4, (n shl 4) or 6)
+        else data(0x86)
       val color = element(0xA1, data(0x81, stamp shr 8, stamp, 0) + prefix + data(27))
       val alpha = element(0xA6, element(0xEE, data(alphaId)) + element(0xA5, prefix + data(72)))
       return element(0xA0, color + element(0x75A1, alpha))
@@ -46,9 +51,26 @@ class WebmStickerTest {
 
   @Test fun declinesTruncatedClipsUnexpectedTracksAndUnboundedAllocations() {
     val valid = clip()
-    for (bytes in listOf(valid.copyOf(valid.size - 1), clip(4), clip(secondTime = 41), clip(side = 99),
-      clip(side = 200), clip(frames = 101), ByteArray(MAX_STICKER_BYTES + 1), data(0, 1))) {
+    for (bytes in listOf(valid.copyOf(valid.size - 1), clip(4), clip(secondTime = 41),
+      clip(side = 99, codedSide = 100), data(0, 1))) {
       assertThrows(RuntimeException::class.java) { parseWebmSticker(bytes) }
+    }
+  }
+
+  @Test fun boundsContainerSizeDimensionsFrameCountAndTotalPixelsIndependently() {
+    fun padded(size: Int): ByteArray {
+      val valid = clip()
+      val length = size - valid.size - 4
+      // A top-level EBML Void with a three-byte size leaves both packets intact.
+      return valid + data(0xec, 0x20 or (length shr 16), length shr 8, length) + ByteArray(length)
+    }
+    assertEquals(2, parseWebmSticker(padded(256 * 1024)).packets.size)
+    assertEquals(128, parseWebmSticker(clip(side = 128)).size)
+    assertEquals(100, parseWebmSticker(clip(side = 64, frames = 100)).packets.size)
+    assertEquals(100, parseWebmSticker(clip(side = 100, frames = 100)).packets.size)
+    for (bytes in listOf(padded(256 * 1024 + 1), clip(side = 129), clip(side = 64, frames = 101),
+      clip(side = 101, frames = 100))) {
+      assertThrows(IllegalArgumentException::class.java) { parseWebmSticker(bytes) }
     }
   }
 

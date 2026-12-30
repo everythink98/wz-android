@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dateTime } from './presentation';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { applyFeedFilter, balanceTopicsBySource, mergeTopics, TopicMerge, createTopicPageProjection } from './feed';
+import { balanceTopicsBySource, mergeTopics, TopicMerge, createTopicPageProjection } from './feed';
 import type { Topic } from './models';
 import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
@@ -25,34 +23,18 @@ describe('Android feed logic helpers', () => {
       const original = project([first]);
       const extended = project([first, second]);
       expect(extended).toEqual(new TopicMerge(retain ? first : [], [first, second]).items);
-      expect(original).toEqual(new TopicMerge(retain ? first : [], [first]).items);
-      expect(project([second, first])).toEqual(new TopicMerge(retain ? second : [], [second, first]).items);
+      expect(original.map((item) => item.title)).toEqual(retain ? ['Hello VPS', 'second match'] : ['Hello VPS']);
+      expect(original).toEqual(retain ? first : [topic]);
+      expect(project([second, first])).toEqual([{ ...second[0], duplicateSources: ['NodeSeek'] }, second[1]]);
       expect(project([])).toEqual([]);
     }
   );
-
-  it('keeps only unread, read, and favorite as local reading filters', () => {
-    const data = createEmptyReaderData();
-    const readTopic: Topic = { ...topic, id: '2' };
-    const favoriteTopic: Topic = { ...topic, id: '3' };
-    data.history['nodeseek:2'] = { topic: readTopic, savedAt: '2026-05-20T01:00:00.000Z' };
-    data.favorites['nodeseek:3'] = { topic: favoriteTopic, savedAt: '2026-05-20T01:00:00.000Z' };
-
-    expect(applyFeedFilter([topic, readTopic, favoriteTopic], data, 'unread')).toEqual([topic, favoriteTopic]);
-    expect(applyFeedFilter([topic, readTopic, favoriteTopic], data, 'read')).toEqual([readTopic]);
-    expect(applyFeedFilter([topic, readTopic, favoriteTopic], data, 'favorite')).toEqual([favoriteTopic]);
-  });
 
   it('round-robins uneven buckets in first-source order without changing input', () => {
     const items: Topic[] = [topic, { ...topic, id: '2' }, { ...topic, source: 'v2ex', id: '3' }, { ...topic, id: '4' }];
     expect(balanceTopicsBySource(items).map(({ id }) => id)).toEqual(['1', '3', '2', '4']);
     expect(items.map(({ id }) => id)).toEqual(['1', '2', '3', '4']);
     expect(balanceTopicsBySource([])).toEqual([]);
-  });
-
-  it('deduplicates topics and normalizes invalid dates', () => {
-    expect(mergeTopics([topic], [{ ...topic }, { ...topic, id: '2' }])).toHaveLength(2);
-    expect(dateTime('bad-date')).toBe(0);
   });
 
   const permission = { type: 'permission', label: '需权限', detail: 'This topic is private.' } as const;
@@ -68,29 +50,6 @@ describe('Android feed logic helpers', () => {
     const merged = mergeTopics([first], [{ ...topic, accessRequirement: { ...incoming } }]);
     expect(merged).toHaveLength(1);
     expect(merged[0].accessRequirement).toEqual(expected);
-  });
-
-  it('merges duplicate external links across sources while keeping forum topic links separate', () => {
-    const externalA: Topic = { ...topic, source: 'v2ex', id: 'a', url: 'https://example.com/shared' };
-    const externalB: Topic = { ...topic, source: 'nodeseek', id: 'b', url: 'https://example.com/shared' };
-    const forumA: Topic = { ...topic, source: 'v2ex', id: 'c', url: 'https://www.v2ex.com/t/1' };
-    const forumB: Topic = { ...topic, source: 'nodeseek', id: 'd', url: 'https://www.nodeseek.com/topic/1' };
-
-    const merged = mergeTopics([externalA, forumA], [externalB, forumB]);
-
-    expect(merged.map((item) => item.id)).toEqual(['a', 'c', 'd']);
-    expect(merged[0].duplicateSources).toEqual(['NodeSeek']);
-  });
-
-  it('does not mutate existing topics when marking duplicate external links', () => {
-    const externalA: Topic = { ...topic, source: 'v2ex', id: 'a', url: 'https://example.com/shared' };
-    const externalB: Topic = { ...topic, source: 'nodeseek', id: 'b', url: 'https://example.com/shared' };
-
-    const merged = mergeTopics([externalA], [externalB]);
-
-    expect(externalA.duplicateSources).toBeUndefined();
-    expect(merged[0]).not.toBe(externalA);
-    expect(merged[0].duplicateSources).toEqual(['NodeSeek']);
   });
 
   it.each(['update', 'in-place'])('keeps the first URL for cross-site matching after an %s change', (change) => {

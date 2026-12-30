@@ -1,4 +1,6 @@
-import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
+import type { ComposerSnapshot, ComposerSubmissionSettlement } from '@/domain/forum/structuredComposer';
+
+export const acceptSubmission: ComposerSubmissionSettlement = async (complete) => complete();
 
 export function nonEmptyRichSnapshot(revision: number, markdown: string): ComposerSnapshot {
   return {

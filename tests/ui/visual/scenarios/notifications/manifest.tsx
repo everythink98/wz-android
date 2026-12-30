@@ -6,14 +6,12 @@ import { NotificationDetailScreen } from '@/features/notifications/NotificationD
 import { NotificationSettingsScreen } from '@/features/notifications/NotificationSettingsScreen';
 import { NotificationsScreen } from '@/features/notifications/NotificationScreens';
 import { defaultNotificationState, type NotificationState } from '@/platform/notifications/notificationStore';
+import { createVisualTopic, noop, VISUAL_FIXED_TIME as FIXED_TIME } from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
 
 type NotificationListState = 'auth-unknown' | 'data' | 'loading' | 'partial';
 type NotificationDetailState = 'conversation' | 'data' | 'error' | 'loading';
 type NotificationSettingsState = 'default' | 'denied';
-
-const FIXED_TIME = '2026-08-29T08:00:00.000Z';
-const noop = () => undefined;
 
 function notification(
   source: ForumNotification['source'],
@@ -58,7 +56,7 @@ function NotificationListScenario({ state }: { state: NotificationListState }) {
       hasMore={false}
       items={items}
       loading={state === 'loading'}
-      markAllBusy={false}
+      sourceAvailable={!unknown}
       refreshing={false}
       sessions={sessions}
       source={unknown ? 'nodeseek' : 'all'}
@@ -67,7 +65,6 @@ function NotificationListScenario({ state }: { state: NotificationListState }) {
       onChangeUnreadOnly={noop}
       onItemPress={noop}
       onLoadMore={noop}
-      onMarkAll={noop}
       onRefresh={noop}
       onRetryAccountStatus={noop}
       onLoginSource={noop}
@@ -77,12 +74,6 @@ function NotificationListScenario({ state }: { state: NotificationListState }) {
 }
 
 function detail(state: Exclude<NotificationDetailState, 'error' | 'loading'>): NotificationDetail {
-  const item = notification(
-    'nodeseek',
-    state === 'conversation' ? 'private-detail' : 'reply-detail',
-    state === 'conversation' ? 'private-message' : 'reply',
-    false
-  );
   if (state === 'conversation') {
     return {
       contentText: '会话开始前的原消息。',
@@ -94,16 +85,23 @@ function detail(state: Exclude<NotificationDetailState, 'error' | 'loading'>): N
         id: `message-${index + 1}`,
         mine: index % 2 !== 0
       })),
-      notification: item,
+      notification: notification('nodeseek', 'private-detail', 'private-message', false),
       reply: { format: 'markdown' },
       title: '示例私信会话'
     };
   }
+  const source = 'linuxdo';
+  const topic = createVisualTopic({ source, id: 'notification-topic', title: '社区准则更新公告' });
   return {
     contentHtml:
       '<h2>社区准则更新</h2><p>请阅读本次变更后确认。</p><ul><li>保留清晰的讨论上下文。</li><li>确认操作与通知已读独立。</li></ul><blockquote><p>阅读完整内容后，使用下方按钮确认。</p></blockquote>',
-    notification: { ...item, source: 'linuxdo', kind: 'system' },
-    title: '社区准则更新公告',
+    notification: {
+      ...notification(source, 'policy-detail', 'system', false),
+      title: topic.title,
+      preview: '请阅读本次变更后确认。',
+      target: { type: 'topic', topicId: topic.id, url: topic.url }
+    },
+    title: topic.title,
     policy: {
       postId: '77',
       version: '1',
@@ -114,14 +112,7 @@ function detail(state: Exclude<NotificationDetailState, 'error' | 'loading'>): N
       canAccept: true,
       canRevoke: false
     },
-    topic: {
-      author: '示例作者',
-      createdAt: FIXED_TIME,
-      id: 'notification-topic',
-      source: 'linuxdo',
-      title: '通知关联主题',
-      url: 'https://visual.invalid/nodeseek/notification-topic'
-    }
+    topic
   };
 }
 

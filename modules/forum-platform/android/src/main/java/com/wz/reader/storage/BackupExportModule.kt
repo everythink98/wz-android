@@ -2,11 +2,9 @@ package com.wz.reader
 
 import android.app.Activity
 import android.content.ContentResolver
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import expo.modules.kotlin.activityresult.AppContextActivityResultContract
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -28,14 +26,14 @@ internal sealed interface BackupDocumentResult {
   data class Failed(val message: String) : BackupDocumentResult
 }
 
-internal class BackupDocumentContract : AppContextActivityResultContract<String, BackupDocumentResult> {
-  override fun createIntent(context: Context, input: String) = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+internal object BackupDocumentContract {
+  fun createIntent(fileName: String) = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
     addCategory(Intent.CATEGORY_OPENABLE)
     type = "application/json"
-    putExtra(Intent.EXTRA_TITLE, input)
+    putExtra(Intent.EXTRA_TITLE, fileName)
   }
 
-  override fun parseResult(input: String, resultCode: Int, intent: Intent?): BackupDocumentResult {
+  fun parseResult(resultCode: Int, intent: Intent?): BackupDocumentResult {
     if (resultCode == Activity.RESULT_CANCELED) return BackupDocumentResult.Canceled
     if (resultCode != Activity.RESULT_OK) return BackupDocumentResult.Failed("保存备份未完成。")
     return intent?.data?.let { BackupDocumentResult.Selected(it) }
@@ -151,7 +149,6 @@ internal class BackupExportOwner {
 
 class BackupExportModule : Module() {
   private val owner = BackupExportOwner()
-  private val contract = BackupDocumentContract()
 
   override fun definition() = ModuleDefinition {
     Name("BackupExport")
@@ -165,7 +162,7 @@ class BackupExportModule : Module() {
     // The SDK's Activity-bound registry unregisters its suspended callback on recreation.
     // Follow ExpoDocumentPicker's AppContext-owned event path instead.
     OnActivityResult { _, (requestCode, resultCode, intent) ->
-      owner.complete(requestCode, contract.parseResult("", resultCode, intent))
+      owner.complete(requestCode, BackupDocumentContract.parseResult(resultCode, intent))
     }
     OnActivityDestroys {
       if (appContext.currentActivity?.isFinishing == true) owner.cancelPicker()
@@ -180,7 +177,7 @@ class BackupExportModule : Module() {
           if (!owner.isPicking(operation)) return@withContext
           val activity = requireNotNull(appContext.currentActivity) { "当前页面不可用。" }
           check(!activity.isFinishing && !activity.isDestroyed) { "当前页面已关闭。" }
-          activity.startActivityForResult(contract.createIntent(activity, fileName), operation.requestCode)
+          activity.startActivityForResult(BackupDocumentContract.createIntent(fileName), operation.requestCode)
         }
         // Decode without throwing on the Activity callback; reject in this invocation.
         val uri = when (val result = operation.result.await()) {

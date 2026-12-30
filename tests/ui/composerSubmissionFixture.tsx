@@ -1,7 +1,8 @@
 import { queryPlan, testReadAccess } from '../helpers/readPlans';
 import type { render } from './render';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { testPostInteractionReads } from './topicInteractionFixture';
+import { testPostInteractionReads, testReplyView } from './topicInteractionFixture';
+import { nonEmptyRichSnapshot } from './topic/replySnapshot';
 import { Button, Text, View } from 'react-native';
 import { useQueryClient } from '@tanstack/react-query';
 import type { Reply, TopicDetail } from '@/domain/forum/models';
@@ -12,7 +13,6 @@ import {
   type WritableSessionSnapshot
 } from '@/domain/session/writableSessionGate';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { forumQueryKeys } from '@/platform/query/serverState';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
 import type { TopicActionsRuntime } from '@/features/topic/actions/topicActionRuntime';
@@ -43,7 +43,6 @@ export function createComposerTransport(
     hold,
     requests,
     confirmations: 0,
-    refreshes: 0,
     uploads: 0,
     delayMs,
     onChange: () => {},
@@ -86,7 +85,6 @@ export function createComposerTransport(
     async refresh(
       ..._args: Parameters<TopicActionsRuntime['refreshTopicReplies']>
     ): ReturnType<TopicActionsRuntime['refreshTopicReplies']> {
-      transport.refreshes++;
       return transport.outcome === 'refresh-error' ? 'failed' : 'completed';
     },
     fetcher: (async (input, init) => {
@@ -179,6 +177,7 @@ export function createComposerTransport(
           ['/bbs/book_re.aspx', '/bbs/book_re_addfile.aspx'].includes(url.pathname) &&
           method === 'POST');
       if (!allowed) throw new Error(`Unmatched mock request: ${method} ${url.origin}${url.pathname}`);
+      if (transport.outcome !== 'network-error') prepareRequestToSend(init);
       requests.push({ path: url.pathname, method, body: String(init?.body || '') });
       transport.onChange();
       await transport.respond(init?.signal);
@@ -277,6 +276,10 @@ export function TopicSubmissionFixture({
   );
   const topicSession = useTopicSessionController({ topic, notify: setNotice });
   const { state, commands } = topicSession;
+  const readAccess = testReadAccess((source, operation) =>
+    queryPlan(source, operation, 'composer-proof', account.snapshot.sessionEpoch)
+  );
+  const replyView = testReplyView(topic, readAccess, state.replyOrder);
   const actions = useTopicActionsController({
     isRouteFocused: () => active,
     active,
@@ -296,12 +299,8 @@ export function TopicSubmissionFixture({
     notify: setNotice,
     onSessionExpired: () => {},
     requestAccountRecheck: () => {},
-    readGateway: {
-      ...testPostInteractionReads(),
-      ...testReadAccess((source, operation) =>
-        queryPlan(source, operation, 'composer-proof', account.snapshot.sessionEpoch)
-      )
-    },
+    readGateway: { ...testPostInteractionReads(), ...readAccess },
+    replyView,
     refreshTopicReplies: transport.refresh,
     refreshWholeTopic: async () => {
       throw new Error('Unexpected policy refresh in composer fixture');
@@ -331,13 +330,8 @@ export function TopicSubmissionFixture({
   function open() {
     setNotice('');
     if (entry === 'edit') {
-      const detailKey = forumQueryKeys.topic(
-        queryPlan(source, 'topic', 'composer-proof', sessionEpochs[source]),
-        topicId
-      );
-      queryClient.setQueryData(forumQueryKeys.replies(detailKey, 'oldest', 'composer-proof'), {
-        pages: [{ items: [reply], hasMore: false, nextPage: null }],
-        pageParams: [null]
+      queryClient.setQueryData(replyView.repliesKey, {
+        pages: [{ items: [reply], hasMore: false, nextPage: null, position: { kind: 'start' } }]
       });
       commands.composer.editReply({
         commentId: 101,
@@ -354,7 +348,10 @@ export function TopicSubmissionFixture({
       <View style={{ paddingTop: 70, paddingHorizontal: 12, gap: 8 }}>
         <Button title="打开测试回复" onPress={open} />
         <Button title="打开空白回复" onPress={() => commands.composer.toggle(true)} />
-        <Button title="填入测试草稿" onPress={() => commands.composer.changeContent(COMPOSER_DRAFT)} />
+        <Button
+          title="填入测试草稿"
+          onPress={() => commands.composer.changeSnapshot(nonEmptyRichSnapshot(1, COMPOSER_DRAFT))}
+        />
         <Button title="底层按钮" onPress={() => setTouches((value) => value + 1)} />
         <Text testID="composer-proof-touch">{`touches=${touches}`}</Text>
         {!observe && (
@@ -384,7 +381,6 @@ export function TopicSubmissionFixture({
         routeActive={routeActive}
         pendingNodeSeekPolls={state.replyPendingNodeSeekPolls}
         onReplyComposerOpenChange={commands.composer.toggle}
-        onReplyContentChange={commands.composer.changeContent}
         onReplyFaceChange={commands.composer.changeFace}
         onRemoveReplyFile={commands.composer.removeFile}
         onPickReplyFiles={source === 'yaohuo' ? actions.pickReplyFiles : undefined}

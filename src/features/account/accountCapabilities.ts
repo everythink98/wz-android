@@ -1,6 +1,6 @@
 import type { FunctionComponentElement } from 'react';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
-import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import type { AccountCheckAction, SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type {
   AccountReconcileResult,
   LinuxDoPacketAuthorization,
@@ -10,7 +10,7 @@ import type {
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import type { Fetcher } from '@/platform/network/request';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import type { LinuxDoVerificationRequest, ReadRecovery } from '@/platform/query/readRecovery';
+import type { LinuxDoVerificationRequest, RequestReadVerification } from '@/forum/readRecovery';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import type { AccountHostsProps } from './AccountHosts';
@@ -32,7 +32,12 @@ export type AccountRuntime = {
       access: NotificationSessionAccess
     ) => boolean;
     readGateway: ReadGateway;
-    reconcileAccountStatus: (source: SessionSite) => Promise<AccountReconcileResult>;
+    checkRestoredAccount: (
+      source: SessionSite,
+      action?: AccountCheckAction
+    ) => Promise<AccountReconcileResult> | undefined;
+    reconcileAccountStatus: (source: SessionSite, action?: AccountCheckAction) => Promise<AccountReconcileResult>;
+    retrySiteRestore: (source: SessionSite) => Promise<void>;
     sessionsReady: boolean;
     statusBusy: boolean;
   };
@@ -61,9 +66,8 @@ export type AccountRuntime = {
     element: FunctionComponentElement<AccountHostsProps>;
     linuxDoVerificationVisible: boolean;
     showYaohuoLogin: (message?: string) => void;
-    requestYaohuoVerification: (message: string | undefined, recovery: ReadRecovery) => boolean;
-    requestNodeSeekVerification: (message?: string, recovery?: ReadRecovery) => boolean;
+    requestReadVerification: RequestReadVerification;
     showLinuxDoVerification: (message?: string, request?: LinuxDoVerificationRequest) => Promise<boolean>;
-    surfaces: Record<SessionSite | 'linuxdoCredit', boolean>;
+    surfaces: Record<SessionSite, boolean>;
   };
 };

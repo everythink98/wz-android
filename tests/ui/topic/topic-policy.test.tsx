@@ -21,11 +21,11 @@ import { render } from '../render';
 import { act } from '@testing-library/react-native';
 import { waitForState, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { appQueryClient } from '@/platform/query/serverState';
-import { captureDiscoursePolicyRead, submitDiscoursePolicy } from '@/platform/query/discoursePolicyCache';
+import { captureDiscoursePolicyRead, submitDiscoursePolicy } from '../../../src/forum/discoursePolicyCache';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { TopicDetail } from '@/domain/forum/models';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
-import { QueryObserver, type QueryKey } from '@tanstack/react-query';
+import { focusManager, QueryObserver, type QueryKey } from '@tanstack/react-query';
 import { prepareRequestToSend } from '@/platform/network/request';
 import { expectCalledOnce } from '../checks';
 
@@ -196,7 +196,7 @@ describe('topic policy', () => {
     expect(hook.result.current.actions.policySubmissions).toEqual({});
   });
 
-  it.each(['background', 'account', 'topic', 'unmount'] as const)(
+  it.each(['background', 'background round trip', 'account', 'topic', 'unmount'] as const)(
     'cancels policy transport during CSRF after %s and sends no late PUT',
     async (change) => {
       mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
@@ -213,7 +213,11 @@ describe('topic policy', () => {
       await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
       await act(async () => {
         if (change === 'unmount') await hook.unmount();
-        else
+        else if (change === 'background round trip') {
+          focusManager.setFocused(false);
+          focusManager.setFocused(true);
+          focusManager.setFocused(undefined);
+        } else
           await hook.rerender({
             active: change !== 'background',
             sessionEpochs: epochsWith({ linuxdo: change === 'account' ? 1 : 0 }),
@@ -260,15 +264,38 @@ describe('topic policy', () => {
     const { hook } = await seedAndRender({ topicDetail: detailFor('linuxdo', { policy: acceptedPolicy }) });
     const dialogs = await render(<AppDialogHost />);
     const alert = jest.spyOn(AppDialog, 'show');
+    const previous = hook.result.current.actions.setPolicyAcceptance;
     const { pending } = await actStart(() => hook.result.current.actions.setPolicyAcceptance(acceptedPolicy, false));
     expect(dialogs.getByText('撤销阅读确认？')).toBeTruthy();
     const confirm = alert.mock.calls[0]?.[2]?.find((button) => button.style === 'destructive')?.onPress;
+    if (!confirm) throw new Error('Missing destructive policy confirmation');
     await rerenderActive(hook, false);
     expect(dialogs.queryByTestId('app-dialog')).toBeNull();
     await act(async () => {
-      confirm?.();
+      confirm();
       await pending;
     });
     expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
+    await rerenderActive(hook, true);
+    const retired = await actStart(() => previous(acceptedPolicy, false));
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+    await retired.pending;
+  });
+
+  it('discards a revoke confirmation delivered after leaving and returning to the same topic', async () => {
+    const acceptedPolicy = { ...policy, accepted: true, canAccept: false, canRevoke: true };
+    const { hook } = await seedAndRender({ topicDetail: detailFor('linuxdo', { policy: acceptedPolicy }) });
+    const decision = Promise.withResolvers<boolean>();
+    const ask = jest.spyOn(AppDialog, 'ask').mockReturnValueOnce(decision.promise).mockResolvedValueOnce(true);
+    const revoke = () => hook.result.current.actions.setPolicyAcceptance(acceptedPolicy, false);
+    const { pending } = await actStart(revoke);
+    expect(ask).toHaveBeenCalledTimes(1);
+    await rerenderActive(hook, false);
+    await rerenderActive(hook, true);
+    await actResolveAndWait(decision, () => pending, true);
+    expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
+    await actAndWait(revoke);
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
   });
 });

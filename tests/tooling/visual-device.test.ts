@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { temporaryDirectory } from './temporaryDirectory';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -31,9 +31,9 @@ function images() {
   writeFileSync(current, readFileSync(baseline));
   return { baseline, current, diff: path.join(directory, 'diff.png') };
 }
-function approvedFixture(directory: string) {
+function approvedFixture(directory: string, color = 255) {
   const image = new PNG({ width: 20, height: 20 });
-  image.data.fill(255);
+  image.data.fill(color);
   const regular = PNG.sync.write(image);
   image.data.fill(0, 0, 3);
   const enlarged = PNG.sync.write(image);
@@ -48,6 +48,66 @@ function approvedFixture(directory: string) {
   return report;
 }
 describe('device visual result contract', () => {
+  it.each(['second frame', 'manifest', 'rename', 'replay changed', 'success'])(
+    'keeps a complete approved set through %s',
+    async (fault) => {
+      const root = temporaryDirectory('wz-visual-approval-');
+      const target = path.join(root, 'approved');
+      mkdirSync(target);
+      const previous = approvedFixture(target);
+      const candidate = temporaryDirectory('wz-visual-candidate-');
+      const [next] = [1, 2, 3].map((round) => {
+        const dir = path.join(candidate, 'round-' + round);
+        mkdirSync(dir);
+        return approvedFixture(dir, 210);
+      });
+      const file = 'dev/visual-gallery/capture.ad';
+      const replay = createHash('sha256').update(readFileSync(file)).digest('hex');
+      const inputs = { replays: { [file]: fault === 'replay changed' ? '0'.repeat(64) : replay } };
+      writeFileSync(
+        path.join(candidate, 'candidate.json'),
+        JSON.stringify({ ...next, inputs, status: 'NEEDS_REVIEW' })
+      );
+      let copies = 0,
+        publications = 0;
+      vi.resetModules();
+      vi.doMock('node:fs', async (original) => {
+        const fs = await original<typeof import('node:fs')>();
+        return {
+          ...fs,
+          copyFileSync: (from: string, to: string) => {
+            if (++copies === 2 && fault === 'second frame') throw new Error(fault);
+            fs.copyFileSync(from, to);
+          },
+          writeFileSync: (file: string, data: string) => {
+            if (fault === 'manifest' && path.basename(file) === 'baseline.json') throw new Error(fault);
+            fs.writeFileSync(file, data);
+          },
+          renameSync: (from: string, to: string) => {
+            if (fault === 'rename' && to === target && ++publications === 1) throw new Error(fault);
+            fs.renameSync(from, to);
+          }
+        };
+      });
+      try {
+        const { approveVisualBaseline } = await import('../../scripts/run-visual-device.mjs');
+        if (fault === 'success') {
+          approveVisualBaseline(candidate, target);
+          expect(loadApprovedVisualBaseline(target)).toMatchObject({ status: 'APPROVED', frames: next.frames });
+          const backups = readdirSync(root).filter((name) => name !== 'approved');
+          expect(backups).toHaveLength(1);
+          expect(loadApprovedVisualBaseline(path.join(root, backups[0]))).toEqual(previous);
+        } else {
+          expect(() => approveVisualBaseline(candidate, target)).toThrow(fault);
+          expect(loadApprovedVisualBaseline(target)).toEqual(previous);
+          expect(readdirSync(root)).toEqual(['approved']);
+        }
+      } finally {
+        vi.doUnmock('node:fs');
+        vi.resetModules();
+      }
+    }
+  );
   it('captures each required scene in both themes and the two light large-font frames', () => {
     const expected = [
       ...[
@@ -93,14 +153,15 @@ describe('device visual result contract', () => {
     writeFileSync(files.current, PNG.sync.write(changed));
     expect(() => compareVisualFrame(files.baseline, files.current, files.diff)).toThrow(/Screenshot differs.*1 pixel/);
   });
-  it.each([{ differentPixels: 0, totalPixels: 399 }, { match: true }])(
-    'rejects incomplete pixel evidence: %j',
-    (data) => {
-      const files = images();
-      vi.mocked(runAgentDevice).mockReturnValue(JSON.stringify({ success: true, data }));
-      expect(() => compareVisualFrame(files.baseline, files.current, files.diff)).toThrow('Screenshot differs');
-    }
-  );
+  it.each([
+    { success: true, data: { differentPixels: 0, totalPixels: 399 } },
+    { success: true, data: { match: true } },
+    { success: false, data: { differentPixels: 0, totalPixels: 400 } }
+  ])('rejects incomplete or failed screenshot evidence: %j', (report) => {
+    const files = images();
+    vi.mocked(runAgentDevice).mockReturnValue(JSON.stringify(report));
+    expect(() => compareVisualFrame(files.baseline, files.current, files.diff)).toThrow('Screenshot differs');
+  });
   it('rejects missing baselines and changed dimensions before invoking the comparator', () => {
     const files = images();
     expect(() => compareVisualFrame(`${files.baseline}-missing`, files.current, files.diff)).toThrow('Missing');
@@ -114,10 +175,9 @@ describe('device visual result contract', () => {
     expect(() => assertVisualEnvironment(baseline, { ...baseline, density: 440 })).toThrow('environment mismatch');
   });
   it('rejects missing approval and baseline files modified after approval', () => {
-    const files = images();
-    const directory = path.dirname(files.baseline);
+    const directory = temporaryDirectory('wz-visual-baseline-');
     const report = approvedFixture(directory);
-    expect(loadApprovedVisualBaseline(directory).frames).toHaveLength(14);
+    expect(loadApprovedVisualBaseline(directory).frames).toHaveLength(visualFrames.length);
     const truncated = report.frames.map((record, i) =>
       i === 0 ? { ...record, captures: record.captures.slice(0, 1) } : record
     );
@@ -128,17 +188,17 @@ describe('device visual result contract', () => {
       JSON.stringify({ ...report, restoration: { phase: 'failed' } })
     );
     expect(() => loadApprovedVisualBaseline(directory)).toThrow(/approved visual baseline/);
+    writeFileSync(path.join(directory, 'baseline.json'), JSON.stringify({ ...report, approvedAt: null }));
+    expect(() => loadApprovedVisualBaseline(directory)).toThrow('approved');
     writeFileSync(path.join(directory, 'baseline.json'), JSON.stringify(report));
     writeFileSync(path.join(directory, visualFrames[0].name), 'changed');
     expect(() => loadApprovedVisualBaseline(directory)).toThrow('checksum changed');
-    writeFileSync(path.join(directory, 'baseline.json'), JSON.stringify({ ...report, approvedAt: null }));
-    expect(() => loadApprovedVisualBaseline(directory)).toThrow('approved');
   });
 
   it.each(['search.idle.recent', 'user.profile.long'])(
     'rejects identically rendered font sizes for %s even with different PNG encodings',
     (scene) => {
-      const directory = path.dirname(images().baseline);
+      const directory = temporaryDirectory('wz-visual-font-');
       const report = approvedFixture(directory);
       const regular = readFileSync(path.join(directory, `${scene}-light-1.png`));
       const encoded = PNG.sync.write(PNG.sync.read(regular), { deflateLevel: 0 });

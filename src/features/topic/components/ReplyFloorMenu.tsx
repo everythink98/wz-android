@@ -1,8 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Keyboard, Pressable, Text, TextInput, View, VirtualizedList, useWindowDimensions } from 'react-native';
+import {
+  ActivityIndicator,
+  Keyboard,
+  Pressable,
+  Text,
+  TextInput,
+  View,
+  VirtualizedList,
+  useWindowDimensions
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowRight } from 'lucide-react-native';
-import type { Reply, Topic } from '@/domain/forum/models';
+import type { Reply, TopicDetail } from '@/domain/forum/models';
+import { nodeSeekReplyFloorLimit } from '@/domain/forum/replyLocation';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { observeKeyboardTop } from '@/ui/controls/useAndroidModalKeyboard';
 import { PopupMenu } from '@/ui/controls/PopupMenu';
@@ -11,9 +21,21 @@ import { createReplyFloorMenuStyles } from '../postStyles';
 
 type FloorChoices = { first: number; count: number } | { floors: number[]; count: number };
 
-function replyFloorChoices(topic: Topic, replies: readonly Reply[]): FloorChoices {
+function replyFloorChoices(
+  topic: TopicDetail,
+  replies: readonly Reply[],
+  confirmedTail?: number,
+  countHint?: number
+): FloorChoices {
   const first = topic.source === 'linuxdo' ? 2 : 1;
-  const last = topic.replyWatermark ?? topic.reading?.highestPostNumber ?? (first === 1 ? topic.replyCount : undefined);
+  if (topic.source === 'nodeseek') {
+    const limit = confirmedTail ?? nodeSeekReplyFloorLimit(topic);
+    if (limit !== undefined) return { first, count: limit };
+  }
+  const last =
+    topic.source === 'nodeseek'
+      ? countHint
+      : (topic.replyWatermark ?? topic.reading?.highestPostNumber ?? (first === 1 ? topic.replyCount : undefined));
   let highestOrKnown =
     typeof last === 'number' && Number.isSafeInteger(last) && last >= first ? last : new Set<number>();
   for (const { floor } of replies) {
@@ -29,6 +51,10 @@ function replyFloorChoices(topic: Topic, replies: readonly Reply[]): FloorChoice
 export function ReplyFloorMenu({
   anchor,
   currentFloor,
+  confirmedTail,
+  loadingTail,
+  onRetryTail,
+  countHint,
   topic,
   replies,
   onClose,
@@ -36,7 +62,11 @@ export function ReplyFloorMenu({
 }: {
   anchor: { x: number; top: number; width: number };
   currentFloor?: number;
-  topic: Topic;
+  confirmedTail?: number;
+  loadingTail?: boolean;
+  onRetryTail?: () => void;
+  countHint?: number;
+  topic: TopicDetail;
   replies: readonly Reply[];
   onClose: () => void;
   onJump: (floor: number) => void;
@@ -47,7 +77,10 @@ export function ReplyFloorMenu({
   const [layer, setLayer] = useState<{ width: number; height: number }>();
   const [keyboardTop, setKeyboardTop] = useState(() => Keyboard.metrics()?.screenY);
   const [input, setInput] = useState('');
-  const choices = useMemo(() => replyFloorChoices(topic, replies), [topic, replies]);
+  const choices = useMemo(
+    () => replyFloorChoices(topic, replies, confirmedTail, countHint),
+    [topic, replies, confirmedTail, countHint]
+  );
   const initialIndex =
     currentFloor === undefined
       ? 0
@@ -68,7 +101,7 @@ export function ReplyFloorMenu({
   const lastFloor = 'first' in choices ? choices.first + choices.count - 1 : (choices.floors.at(-1) ?? 1);
   const labelSize = styles.label.fontSize * fontScale;
   // Two CJK characters, spaces and tabular digits must fit between the row's horizontal insets.
-  const labelWidth = 24 + Math.ceil(labelSize * (2.55 + 0.6 * String(lastFloor).length));
+  const labelWidth = 24 + Math.ceil(labelSize * Math.max(onRetryTail ? 4 : 0, 2.55 + 0.6 * String(lastFloor).length));
   const menuWidth = Math.min(Math.max(116, labelWidth, anchor.width), layerWidth - 16);
   const left = Math.max(8, Math.min(anchor.x, layerWidth - menuWidth - 8));
   const bottomEdge = Math.min(anchor.top, keyboardTop ?? layerHeight, layerHeight) - 8;
@@ -93,9 +126,24 @@ export function ReplyFloorMenu({
       }}
       onRequestClose={onClose}
     >
+      {loadingTail ? (
+        <View style={[styles.item, { height: rowHeight }]}>
+          <ActivityIndicator accessibilityLabel="正在读取末楼" color={theme.accent} />
+        </View>
+      ) : onRetryTail ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="重试末楼"
+          style={[styles.item, { height: rowHeight }]}
+          onPress={onRetryTail}
+        >
+          <Text style={[styles.label, styles.selectedLabel]}>重试末楼</Text>
+        </Pressable>
+      ) : null}
       {choices.count > 0 ? (
         <VirtualizedList
           accessibilityLabel="选择楼层"
+          accessibilityValue={{ text: `可选至第 ${lastFloor} 楼` }}
           data={choices}
           getItem={(data: FloorChoices, index) => ('first' in data ? data.first + index : data.floors[index])}
           getItemCount={(data: FloorChoices) => data.count}

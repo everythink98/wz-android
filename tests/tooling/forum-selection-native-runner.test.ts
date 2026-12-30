@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { nativeTestTasks } from '../../scripts/native-test-plan.mjs';
+import { expectUnsignedEnvironment, stubSigningEnvironment } from './proofEnvironment';
 
 const serial = 'emulator-5594';
 const legacy = 'WZ_ForumSelection_Test_API35';
@@ -10,7 +11,6 @@ const fixture = 'expo.modules.forumcontentselection.test';
 const reader = 'com.wz.reader';
 const apk = Buffer.from('new signed instrumentation build');
 const hash = createHash('sha256').update(apk).digest('hex');
-const unitOwners = nativeTestTasks[':forum-content-selection:testDebugUnitTest'].classes;
 const originalArgv = process.argv;
 
 interface Scenario {
@@ -30,11 +30,11 @@ interface Scenario {
 
 function runFixture(options: Scenario = {}) {
   const related = options.mode === 'related';
-  const unit = options.mode === 'unit' || related;
-  const owners = unit ? unitOwners : ['example.SelectionTest'];
+
   let built = false;
   const exec = vi.fn((command: string, args: string[], _options: { env?: NodeJS.ProcessEnv }) => {
     if (related && command === 'git') return 'modules/forum-content-selection/android/src/main/renamed.kt';
+    if (related && command === process.execPath && args[0] === 'scripts/build-composer-editor.mjs') return '';
     if (command !== 'adb') throw Error('Unexpected process');
     if (args[0] === 'devices') return `List of devices attached\nemulator-5556\tdevice\n${serial}\tdevice\n`;
     if (args[0] !== '-s' || args[1] !== serial) throw Error('Unexpected device');
@@ -62,10 +62,8 @@ function runFixture(options: Scenario = {}) {
     built = true;
     return options.gradleFails ? { status: null, error: Error('fixture Gradle failure') } : { status: 0 };
   });
-  const rows = owners.map((name) => `<testcase classname="${name}" name="retainsRange"/>`);
-  if (options.incompleteXml) rows[0] = '<testcase classname="other.Selection" name="unrelated"/>';
-  const xml = `<testsuite name="Selection" tests="${rows.length}">${rows.join('')}</testsuite>`;
-  const source = owners.map((name) => `class ${name.split('.').at(-1)} { @Test fun retainsRange() {} }`).join('\n');
+  const owner = options.incompleteXml ? 'other.Selection' : 'example.SelectionTest';
+  const xml = `<testsuite name="Selection" tests="1"><testcase classname="${owner}" name="retainsRange"/></testsuite>`;
   vi.resetModules();
   vi.doMock('node:child_process', () => ({ execFileSync: exec, spawnSync: gradle }));
   vi.doMock('node:fs', async (importOriginal) => ({
@@ -81,8 +79,9 @@ function runFixture(options: Scenario = {}) {
         : gradle.mock.calls.length
           ? ['TEST.xml']
           : [],
-    readFileSync: (name: string) => {
-      if (name.endsWith('Selection.kt')) return `package ${owners[0].slice(0, owners[0].lastIndexOf('.'))}\n${source}`;
+    readFileSync: (name: string | URL, encoding?: BufferEncoding) => {
+      if (typeof name !== 'string') return readFileSync(name, encoding);
+      if (name.endsWith('Selection.kt')) return 'package example\nclass SelectionTest { @Test fun retainsRange() {} }';
       if (name.endsWith('TEST.xml')) return xml;
       if (name.endsWith('forum-content-selection-debug-androidTest.apk')) return apk;
       throw Error(`Unexpected fixture read: ${name}`);
@@ -110,21 +109,17 @@ describe('forum selection native CLI', () => {
   it.each(['unit', 'instrumented', 'related'] as const)(
     'keeps signing inputs out of every %s native test subprocess (RELEASE-01)',
     async (mode) => {
-      vi.stubEnv('WZ_ANDROID_KEY_PASSWORD', 'fixture');
-      vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH', 'fixture');
-      vi.stubEnv('JAVA_TOOL_OPTIONS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
-      vi.stubEnv('JAVA_OPTS', '-Xmx1g');
+      stubSigningEnvironment();
       const { exec, gradle, completed } = runFixture({ mode });
       await completed;
       expect(gradle).toHaveBeenCalledOnce();
-      if (mode !== 'unit') expect(exec.mock.calls.length).toBeGreaterThan(0);
-      for (const [, , options] of [...gradle.mock.calls, ...exec.mock.calls]) {
-        const env = options.env ?? process.env;
-        expect(env.WZ_ANDROID_KEY_PASSWORD).toBeUndefined();
-        expect(env.ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH).toBeUndefined();
-        expect(env.JAVA_TOOL_OPTIONS).toBeUndefined();
-        expect(env.JAVA_OPTS).toBe('-Xmx1g');
+      if (mode === 'related') {
+        const generated = exec.mock.calls.findIndex(([command]) => command === process.execPath);
+        expect(generated).toBeGreaterThanOrEqual(0);
+        expect(exec.mock.invocationCallOrder[generated]).toBeLessThan(gradle.mock.invocationCallOrder[0]);
       }
+      if (mode !== 'unit') expect(exec.mock.calls.length).toBeGreaterThan(0);
+      for (const [, , options] of [...gradle.mock.calls, ...exec.mock.calls]) expectUnsignedEnvironment(options.env);
     }
   );
   it('pins Gradle to the selected emulator and disables both incompatible-package removal and final uninstall', async () => {

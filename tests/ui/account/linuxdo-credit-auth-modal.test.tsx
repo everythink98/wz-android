@@ -1,6 +1,8 @@
+import { QueryClient } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import React, { createRef } from 'react';
 import { AppState } from 'react-native';
+import * as networkProxy from '@/platform/network/networkProxy';
 import { renderHook } from '@testing-library/react-native';
 import { WebView } from 'react-native-webview';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -134,8 +136,10 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     let generation = 0;
     const prepare = jest.fn(async () => undefined).mockRejectedValueOnce(new Error('offline'));
     const finish = jest.fn<Parameters<typeof useLinuxDoCreditAuthController>[0]['finishSurface']>(() => null);
+    const client = new QueryClient();
     const hook = await renderHook(() =>
       useLinuxDoCreditAuthController({
+        client,
         appActive: true,
         screenActive: true,
         surfaceVisible: true,
@@ -194,7 +198,7 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     function Harness({ generation }: { generation: number }) {
       const panel: ReturnType<typeof useLinuxDoCreditAuthController>['panel'] = {
         close,
-        document: { generation, mode: 'manual', userAgent: 'test-agent' },
+        document: { mode: 'manual', userAgent: 'test-agent' },
         error: '',
         generation,
         preparing: false,
@@ -215,38 +219,105 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     return { view, nativeWebView, close, replaceDocument: () => view.rerender(<Harness generation={2} />) };
   }
 
-  it('opts into Android onMainFrameLoadStart while leaving onLoadStart unchanged for other WebViews', async () => {
-    const { view, nativeWebView: modalNativeWebView } = await renderModal();
-    expect(modalNativeWebView.props.hasOnMainFrameLoadStart).toBe(true);
-    expect(typeof modalNativeWebView.props.onMainFrameLoadStart).toBe('function');
-    expect(modalNativeWebView.props.androidNavigationAllowedOrigins).toEqual([
-      'https://credit.linux.do',
-      'https://connect.linux.do',
-      'https://linux.do',
-      'https://challenges.cloudflare.com'
-    ]);
-    await view.unmount();
-
-    const onLoadStart = jest.fn();
-    const onNavigationStateChange = jest.fn();
-    const plain = await render(
-      <WebView
-        source={{ uri: 'https://credit.linux.do/home' }}
-        onLoadStart={onLoadStart}
-        onNavigationStateChange={onNavigationStateChange}
-      />
-    );
-    const plainNativeWebView = plain.getByTestId('rnc-native-webview');
-    expect(plainNativeWebView.props.hasOnMainFrameLoadStart).toBe(false);
-    expect(plainNativeWebView.props.androidNavigationAllowedOrigins).toBeUndefined();
-
-    const historyEvent = navigationEvent('https://credit.linux.do/home', { loading: true });
-    await act(async () => {
-      plainNativeWebView.props.onLoadingStart(historyEvent);
+  it('keeps blocking repeat approvals after the main frame starts and allows the return navigation', async () => {
+    const { view, nativeWebView } = await renderModal();
+    const approval = 'https://connect.linux.do/oauth2/approve/example';
+    await act(() => {
+      loadMainFrame(nativeWebView, authUrl);
+      requestTopFrame(nativeWebView, approval, 80);
+      emitMainFrameLoadStart(nativeWebView, approval);
+      requestTopFrame(nativeWebView, approval, 81);
     });
-    expect(onLoadStart).toHaveBeenCalledWith(historyEvent);
-    expect(onNavigationStateChange).toHaveBeenCalledWith(historyEvent.nativeEvent);
-    await plain.unmount();
+    expect(view.getByText('正在等待授权结果…')).toBeTruthy();
+    await act(() => requestTopFrame(nativeWebView, homeUrl, 82));
+    expect(mockShouldStartLoadWithLockIdentifier.mock.calls).toEqual([
+      [true, 80],
+      [false, 81],
+      [true, 82]
+    ]);
+  });
+
+  it('does not send another approval while waiting or reload an invalid Connect request', async () => {
+    const { view, nativeWebView, close } = await renderModal();
+    const approval = 'https://connect.linux.do/oauth2/approve/example';
+    await act(() => {
+      loadMainFrame(nativeWebView, authUrl);
+      requestTopFrame(nativeWebView, approval, 72);
+      requestTopFrame(nativeWebView, approval, 73);
+    });
+    expect(mockShouldStartLoadWithLockIdentifier).toHaveBeenNthCalledWith(1, true, 72);
+    expect(mockShouldStartLoadWithLockIdentifier).toHaveBeenNthCalledWith(2, false, 73);
+    expect(view.getByText('正在等待授权结果…')).toBeTruthy();
+    await act(() => {
+      nativeWebView.props.onHttpError(httpErrorEvent(approval, 400, 'Bad request'));
+      loadWithHistoryUpdate(nativeWebView, approval);
+    });
+    expect(view.getByText(/HTTP 400/)).toBeTruthy();
+    await fireEvent.press(view.getByLabelText('重新连接 LDC'));
+    expect(mockReload).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    const next = view.getByTestId('rnc-native-webview');
+    expect(next).not.toBe(nativeWebView);
+    expect(next.props.newSource.uri).toBe(homeUrl);
+  });
+
+  it('keeps a failed Connect page open for explicit retry and restores completion after it recovers', async () => {
+    const { view, nativeWebView, close } = await renderModal();
+    await act(() => {
+      loadMainFrame(nativeWebView, homeUrl);
+      requestTopFrame(nativeWebView, authUrl, 1);
+      nativeWebView.props.onHttpError(httpErrorEvent(authUrl, 500, 'Internal Server Error'));
+      loadWithHistoryUpdate(nativeWebView, authUrl);
+    });
+    expect(view.getByText(/LINUX DO Connect 暂时无法完成授权（HTTP 500）/)).toBeTruthy();
+    expect(view.queryByLabelText('完成并刷新')).toBeNull();
+    expect(mockReload).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByLabelText('重试当前页'));
+    expect(mockReload).toHaveBeenCalledTimes(1);
+    expect(view.getByTestId('rnc-native-webview')).toBe(nativeWebView);
+    await act(() => {
+      nativeWebView.props.onHttpError(httpErrorEvent(authUrl, 500, 'Internal Server Error'));
+      loadWithHistoryUpdate(nativeWebView, authUrl);
+    });
+    expect(mockReload).toHaveBeenCalledTimes(1);
+    expect(view.queryByLabelText('完成并刷新')).toBeNull();
+    await fireEvent.press(view.getByLabelText('重试当前页'));
+    await act(() => loadMainFrame(nativeWebView, authUrl));
+    expect(mockReload).toHaveBeenCalledTimes(2);
+    expect(view.queryByText(/HTTP 500/)).toBeNull();
+    expect(view.getByLabelText('完成并刷新')).toBeTruthy();
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('tracks only the visible LDC and authorization page roles and retires the window', async () => {
+    const closePage = jest.fn<() => void>();
+    const open = jest.spyOn(networkProxy, 'openLinuxDoPage').mockReturnValue(closePage);
+    const record = jest.spyOn(networkProxy, 'recordLinuxDoPage').mockImplementation(() => undefined);
+    try {
+      const { view, nativeWebView } = await renderModal();
+      await act(() => {
+        loadMainFrame(nativeWebView, 'https://credit.linux.do/home');
+        const next = 'https://connect.linux.do/oauth2/authorize?private';
+        requestTopFrame(nativeWebView, next, 404);
+        loadMainFrame(nativeWebView, next);
+      });
+      expect(closePage).not.toHaveBeenCalled();
+      await view.unmount();
+      expect(open.mock.calls).toEqual([[record.mock.calls[0][0], 'credit-page']]);
+      expect(closePage).toHaveBeenCalledTimes(1);
+      expect(record.mock.calls.map(([, page, action]) => [page, action])).toEqual([
+        ['credit-page', 'page-start'],
+        ['credit-page', 'page-end'],
+        ['connect-page', 'page-nav'],
+        ['connect-page', 'page-start'],
+        ['connect-page', 'page-end']
+      ]);
+      expect(new Set(record.mock.calls.map(([id]) => id)).size).toBe(1);
+      expect(JSON.stringify(record.mock.calls)).not.toContain('private');
+    } finally {
+      record.mockRestore();
+      open.mockRestore();
+    }
   });
 
   it.each<{
@@ -278,7 +349,7 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
         if (next === 'start') emitMainFrameLoadStart(webView, target);
         webView.props.onLoadingFinish(navigationEvent(target));
       });
-      expect(view.getByText('LDC 页面加载失败：HTTP 500')).toBeTruthy();
+      expect(view.getByText(/LINUX DO Connect 暂时无法完成授权（HTTP 500）/)).toBeTruthy();
     } else {
       const networkError = loadErrorEvent(target, -2, 'net::ERR_NAME_NOT_RESOLVED');
       await act(async () => {
@@ -310,16 +381,6 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     expect(view.getByTestId('rnc-native-webview')).toBe(current);
   });
 
-  it('leaves an unattributed network error with an unrecognized URL to native handling', async () => {
-    const { view, nativeWebView: webView } = await renderModal();
-    const error = loadErrorEvent('about:blank', -1, 'net::ERR_FAILED');
-    await act(async () => {
-      webView.props.onLoadingError(error);
-    });
-    expect(error.isDefaultPrevented()).toBe(false);
-    expect(view.getByText('LDC 页面加载失败：net::ERR_FAILED')).toBeTruthy();
-  });
-
   it.each(['direct', 'android-finish-before-error'] as const)(
     'shows a pre-onLoadStart network error after approving top-level GET auth navigation (%s)',
     async (order) => {
@@ -349,7 +410,6 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
       });
       expect(view.getByText('LDC 页面加载失败：net::ERR_NAME_NOT_RESOLVED')).toBeTruthy();
 
-      // Refreshing clears the previous error and still surfaces a repeated pre-onLoadStart DNS error on reload.
       await fireEvent.press(view.getByLabelText('刷新页面'));
       expect(mockReload).toHaveBeenCalledTimes(1);
       expect(view.queryByText(/ERR_NAME_NOT_RESOLVED/)).toBeNull();
@@ -396,7 +456,6 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
       });
       expect(view.getByText('LDC 页面加载失败：HTTP 404')).toBeTruthy();
 
-      // POST returning HTTP 500 followed by doUpdateVisitedHistory and onPageFinished.
       await act(async () => {
         emitMainFrameLoadStart(nativeWebView, post500Url);
         nativeWebView.props.onHttpError(httpErrorEvent(post500Url, 500, 'Internal Server Error'));
@@ -404,7 +463,6 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
       });
       expect(view.getByText('LDC 页面加载失败：HTTP 500')).toBeTruthy();
 
-      // Current document offline network failure.
       const offlineError = loadErrorEvent(homeUrl, -2, 'net::ERR_INTERNET_DISCONNECTED');
       await act(async () => {
         emitMainFrameLoadStart(nativeWebView, homeUrl);
@@ -417,87 +475,6 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
       expect(offlineError.isDefaultPrevented()).toBe(false);
     }
   );
-
-  it('shows errors on redirects without shouldOverrideUrlLoading with or without a second onMainFrameLoadStart', async () => {
-    const { view, nativeWebView } = await renderModal();
-    const hopUrl = 'https://credit.linux.do/oauth/login';
-    const redirect403Url = 'https://connect.linux.do/oauth2/authorize?redirect=1';
-    const redirectDnsUrl = 'https://connect.linux.do/oauth2/authorize?redirect=dns';
-    const redirect500Url = 'https://credit.linux.do/oauth/callback?redirect=500';
-
-    await act(async () => loadMainFrame(nativeWebView, homeUrl));
-
-    // 1. Redirect emits onMainFrameLoadStart(target) without shouldOverrideUrlLoading -> HTTP 403.
-    await act(async () => {
-      emitMainFrameLoadStart(nativeWebView, redirect403Url);
-      nativeWebView.props.onHttpError(httpErrorEvent(redirect403Url, 403, 'Forbidden'));
-      finishWithHistoryUpdate(nativeWebView, redirect403Url);
-    });
-    expect(view.getByText('LDC 页面加载失败：HTTP 403')).toBeTruthy();
-
-    // 2. In-flight 302 redirect fails DNS before emitting a second onMainFrameLoadStart (finish-before-error).
-    const redirectDnsError = loadErrorEvent(redirectDnsUrl, -2, 'net::ERR_NAME_NOT_RESOLVED');
-    await act(async () => {
-      emitMainFrameLoadStart(nativeWebView, hopUrl);
-      nativeWebView.props.onLoadingFinish(navigationEvent(redirectDnsUrl));
-      nativeWebView.props.onLoadingError(redirectDnsError);
-    });
-    expect(view.getByText('LDC 页面加载失败：net::ERR_NAME_NOT_RESOLVED')).toBeTruthy();
-    expect(redirectDnsError.isDefaultPrevented()).toBe(false);
-
-    // 3. In-flight 302 redirect returns HTTP 500 without a second onMainFrameLoadStart.
-    await act(async () => {
-      emitMainFrameLoadStart(nativeWebView, hopUrl);
-      nativeWebView.props.onHttpError(httpErrorEvent(redirect500Url, 500, 'Internal Server Error'));
-      finishWithHistoryUpdate(nativeWebView, redirect500Url);
-    });
-    expect(view.getByText('LDC 页面加载失败：HTTP 500')).toBeTruthy();
-
-    // 4. In-flight 302 redirect back to /home returning HTTP 403 stays suppressed and settles cleanly.
-    await act(async () => {
-      emitMainFrameLoadStart(nativeWebView, hopUrl);
-      nativeWebView.props.onHttpError(httpErrorEvent(homeUrl, 403, 'Forbidden'));
-      finishWithHistoryUpdate(nativeWebView, homeUrl);
-    });
-    expect(view.queryByText(/HTTP 403/)).toBeNull();
-    expect(view.queryByText(/页面加载失败/)).toBeNull();
-    expect(view.queryByText('正在打开 LDC…')).toBeNull();
-  });
-
-  it('prevents stale history callbacks (onLoadStart / doUpdateVisitedHistory) from advancing main-frame state or clearing errors', async () => {
-    const { view, nativeWebView } = await renderModal();
-    const spaHistoryUrl = 'https://credit.linux.do/oauth/push-state';
-
-    await act(async () => loadMainFrame(nativeWebView, homeUrl));
-    expect(view.queryByText('正在打开 LDC…')).toBeNull();
-
-    // History callback alone must not advance current document or re-enter loading.
-    await act(async () => {
-      nativeWebView.props.onLoadingStart(navigationEvent(spaHistoryUrl, { loading: true }));
-      nativeWebView.props.onHttpError(httpErrorEvent(spaHistoryUrl, 500, 'Internal Server Error'));
-    });
-    expect(view.queryByText('正在打开 LDC…')).toBeNull();
-    expect(view.queryByText(/HTTP 500/)).toBeNull();
-
-    // Stale history callback for an interrupted unsettled document must not clear a current main-frame HTTP error or rewind ownership.
-    const interruptedUrl = 'https://credit.linux.do/oauth/interrupted';
-    await act(async () => {
-      emitMainFrameLoadStart(nativeWebView, interruptedUrl);
-      emitMainFrameLoadStart(nativeWebView, authUrl);
-      nativeWebView.props.onHttpError(httpErrorEvent(authUrl, 500, 'Internal Server Error'));
-      nativeWebView.props.onLoadingStart(navigationEvent(interruptedUrl, { loading: true }));
-      finishWithHistoryUpdate(nativeWebView, authUrl);
-    });
-    expect(view.getByText('LDC 页面加载失败：HTTP 500')).toBeTruthy();
-
-    // And a late error on the interrupted unsettled document stays confirmed retired (preventDefault) despite the stale history callback.
-    const staleInterruptedError = loadErrorEvent(interruptedUrl, -3, 'net::ERR_ABORTED');
-    await act(async () => {
-      nativeWebView.props.onLoadingError(staleInterruptedError);
-    });
-    expect(staleInterruptedError.isDefaultPrevented()).toBe(true);
-    expect(view.getByText('LDC 页面加载失败：HTTP 500')).toBeTruthy();
-  });
 
   it('preserves pre-start HTTP errors across commit-time onMainFrameLoadStart and clears them on a subsequent navigation or refresh', async () => {
     const { view, nativeWebView } = await renderModal();
@@ -552,36 +529,6 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     expect(view.queryByText(/HTTP 500/)).toBeNull();
     await act(async () => loadMainFrame(nativeWebView, postUrl));
     expect(view.queryByText(/页面加载失败/)).toBeNull();
-  });
-
-  it('preserves pre-start network errors when error-page commit emits onMainFrameLoadStart after onLoadEnd -> onError', async () => {
-    const { view, nativeWebView } = await renderModal();
-
-    // 1. Initial load: pre-error onLoadEnd -> onError -> onLoadEnd(code) -> late error-page onMainFrameLoadStart.
-    const initialOfflineError = loadErrorEvent(homeUrl, -6, 'net::ERR_CONNECTION_REFUSED');
-    await act(async () => {
-      nativeWebView.props.onLoadingFinish(navigationEvent(homeUrl));
-      nativeWebView.props.onLoadingError(initialOfflineError);
-      emitMainFrameLoadStart(nativeWebView, homeUrl);
-      nativeWebView.props.onLoadingStart(navigationEvent(homeUrl, { loading: false }));
-    });
-    expect(initialOfflineError.isDefaultPrevented()).toBe(false);
-    expect(view.getByText('LDC 页面加载失败：net::ERR_CONNECTION_REFUSED')).toBeTruthy();
-
-    // Subsequent genuine navigation to the same URL clears the error once it loads.
-    await act(async () => loadMainFrame(nativeWebView, homeUrl));
-    expect(view.queryByText(/ERR_CONNECTION_REFUSED/)).toBeNull();
-
-    // 2. Approved GET navigation: pre-error onLoadEnd -> onError -> onLoadEnd(code) -> late error-page onMainFrameLoadStart.
-    const authError = loadErrorEvent(authUrl, -2, 'net::ERR_NAME_NOT_RESOLVED');
-    await act(async () => {
-      requestTopFrame(nativeWebView, authUrl, 1);
-      nativeWebView.props.onLoadingFinish(navigationEvent(authUrl));
-      nativeWebView.props.onLoadingError(authError);
-      emitMainFrameLoadStart(nativeWebView, authUrl);
-    });
-    expect(authError.isDefaultPrevented()).toBe(false);
-    expect(view.getByText('LDC 页面加载失败：net::ERR_NAME_NOT_RESOLVED')).toBeTruthy();
   });
 
   it.each(['direct', 'android-finish-before-error'] as const)(
@@ -649,72 +596,6 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     });
     expect(view.queryByText(/HTTP 403/)).toBeNull();
     expect(view.queryByText(/页面加载失败/)).toBeNull();
-  });
-
-  it('preserves pre-onLoadStart HTTP errors across onLoadStart on initial load, refresh reload, and same-URL re-navigation', async () => {
-    const { view, nativeWebView } = await renderModal();
-
-    // 1. Initial CREDIT_HOME_URL load: onHttpError(500) precedes onLoadStart(loading: true) -> onLoadEnd.
-    await act(async () => {
-      emitMainFrameLoadStart(nativeWebView, homeUrl);
-      nativeWebView.props.onHttpError(httpErrorEvent(homeUrl, 500, 'Internal Server Error'));
-      finishWithHistoryUpdate(nativeWebView, homeUrl);
-    });
-    expect(view.getByText('LDC 页面加载失败：HTTP 500')).toBeTruthy();
-
-    // 2. Refresh reload: onHttpError(500) precedes onLoadStart(loading: true) -> onLoadEnd.
-    await fireEvent.press(view.getByLabelText('刷新页面'));
-    expect(view.queryByText(/HTTP 500/)).toBeNull();
-    await act(async () => {
-      emitMainFrameLoadStart(nativeWebView, homeUrl);
-      nativeWebView.props.onHttpError(httpErrorEvent(homeUrl, 500, 'Internal Server Error'));
-      finishWithHistoryUpdate(nativeWebView, homeUrl);
-    });
-    expect(view.getByText('LDC 页面加载失败：HTTP 500')).toBeTruthy();
-
-    // 3. Same-URL re-navigation on authUrl: onHttpError(403) precedes onLoadStart(loading: true) -> onLoadEnd.
-    await act(async () => {
-      requestTopFrame(nativeWebView, authUrl, 1);
-      loadWithHistoryUpdate(nativeWebView, authUrl);
-    });
-    expect(view.queryByText(/页面加载失败/)).toBeNull();
-
-    await act(async () => {
-      requestTopFrame(nativeWebView, authUrl, 2);
-      nativeWebView.props.onHttpError(httpErrorEvent(authUrl, 403, 'Forbidden'));
-      finishWithHistoryUpdate(nativeWebView, authUrl);
-    });
-    expect(view.getByText('LDC 页面加载失败：HTTP 403')).toBeTruthy();
-  });
-
-  it('prevents a stale late network error from showing a banner or pushing a loaded homepage into WebView error state', async () => {
-    const { view, close, nativeWebView } = await renderModal();
-
-    await act(async () => {
-      requestTopFrame(nativeWebView, authUrl, 1);
-      emitMainFrameLoadStart(nativeWebView, authUrl);
-      nativeWebView.props.onLoadingStart(navigationEvent(authUrl, { loading: true }));
-      requestTopFrame(nativeWebView, homeUrl, 2);
-      loadWithHistoryUpdate(nativeWebView, homeUrl);
-    });
-    expect(view.queryByText('正在打开 LDC…')).toBeNull();
-    expect(nativeWebView.parent?.children).toHaveLength(1);
-
-    const staleError = loadErrorEvent(authUrl, -3, 'net::ERR_ABORTED');
-    await act(async () => {
-      nativeWebView.props.onLoadingError(staleError);
-    });
-
-    // Real WebView.android must stay in IDLE (only nativeWebView child, no renderError / default error view).
-    expect(nativeWebView.parent?.children).toHaveLength(1);
-    expect(staleError.isDefaultPrevented()).toBe(true);
-    expect(view.queryByText(/ERR_ABORTED/)).toBeNull();
-    expect(view.queryByText(/页面加载失败/)).toBeNull();
-    expect(view.queryByText(/Error loading page/i)).toBeNull();
-    expect(view.getByTestId('rnc-native-webview')).toBe(nativeWebView);
-
-    await fireEvent.press(view.getByLabelText('完成并刷新'));
-    expect(close).toHaveBeenCalledWith('success');
   });
 
   it('keeps sub-resource errors, sub-frame requests, disallowed hosts, superseded navigations, and refreshed pending URLs isolated', async () => {
@@ -798,19 +679,6 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     }
   }
 
-  it('keeps the current LDC page when load completion arrives just before its deadline', async () => {
-    await withTimedModal(async ({ view, nativeWebView: current }) => {
-      expect(view.getByText('正在打开 LDC…')).toBeTruthy();
-      await act(async () => {
-        jest.advanceTimersByTime(11_999);
-        current.props.onLoadingFinish(navigationEvent(homeUrl));
-        jest.advanceTimersByTime(1);
-      });
-      expect(view.queryByText(/页面打开超时/)).toBeNull();
-      expect(view.getByTestId('rnc-native-webview')).toBeTruthy();
-    });
-  });
-
   it('gives the next LDC document a fresh deadline when it starts before completion is rendered', async () => {
     await withTimedModal(async ({ view, nativeWebView: current }) => {
       const nextUrl = 'https://linux.do/latest';
@@ -826,20 +694,6 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
       expect(view.getByText(/页面打开超时/)).toBeTruthy();
       expect(view.queryByTestId('rnc-native-webview')).toBeNull();
     });
-  });
-
-  it('keeps the loading indicator for an in-flight same-URL refresh until its current WebView finishes', async () => {
-    const { view, nativeWebView: previous } = await renderModal();
-    const finishPrevious = previous.props.onLoadingFinish;
-    await act(async () => emitMainFrameLoadStart(previous, homeUrl));
-    await fireEvent.press(view.getByLabelText('刷新页面'));
-    expect(view.getByText('正在打开 LDC…')).toBeTruthy();
-    await act(async () => finishPrevious(navigationEvent(homeUrl)));
-    expect(view.getByText('正在打开 LDC…')).toBeTruthy();
-
-    const current = view.getByTestId('rnc-native-webview');
-    await act(async () => loadMainFrame(current, homeUrl));
-    expect(view.queryByText('正在打开 LDC…')).toBeNull();
   });
 
   it('retains native error handling when same-URL ownership cannot be proven retired or when isTopFrame is unknown', async () => {

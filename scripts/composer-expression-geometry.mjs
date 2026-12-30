@@ -17,9 +17,21 @@ export function captureComposerExpressionGeometry(document) {
   const frame = rect(body);
   const first = buttons[0];
   const style = window.getComputedStyle(body);
-  const itemHeight = first ? rect(first).height : 60;
-  const gap = first ? parseFloat(window.getComputedStyle(first.parentElement).rowGap) : 4;
+  const itemHeight = first ? rect(first).height : 0;
+  const gap = first ? parseFloat(window.getComputedStyle(first.parentElement).rowGap) : 0;
   const usableHeight = frame.height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+  const visible = (element) => {
+    const item = rect(element);
+    return (
+      item.width > 0 &&
+      item.height > 0 &&
+      item.top >= frame.top &&
+      item.bottom <= frame.bottom &&
+      item.left >= frame.left &&
+      item.right <= frame.right &&
+      window.getComputedStyle(element).visibility === 'visible'
+    );
+  };
   let leakedGrid = false;
   for (let y = rect(header).top + 2; y < frame.top; y += 4) {
     for (let x = frame.left + 8; x < frame.right; x += 24) {
@@ -34,7 +46,7 @@ export function captureComposerExpressionGeometry(document) {
     close: rect(close),
     scrollTop: body.scrollTop,
     scrollHeight: body.scrollHeight,
-    rowCapacity: Math.floor((usableHeight + gap) / (itemHeight + gap)),
+    rowCapacity: itemHeight > 0 ? Math.floor((usableHeight + gap) / (itemHeight + gap)) : 0,
     itemHeight,
     navigationInScroller: body.contains(navigation),
     leakedGrid,
@@ -47,12 +59,10 @@ export function captureComposerExpressionGeometry(document) {
     editorHidden: window.getComputedStyle(editor).visibility === 'hidden',
     editor: rect(editor),
     editorAccessible: editor.getAttribute('aria-hidden') !== 'true',
-    loadedImages: [...panel.querySelectorAll('.expression-grid:not([hidden]) img')].filter(
-      (element) => element.complete && element.naturalWidth > 0
-    ).length,
-    fullyVisibleButtons: buttons.filter((element) => {
-      const item = rect(element);
-      return item.top >= frame.top && item.bottom <= frame.bottom;
+    category: navigation.querySelector('button[aria-pressed="true"]')?.textContent.trim(),
+    visibleLoadedImages: buttons.filter((button) => {
+      const image = button.querySelector('img');
+      return image?.complete && image.naturalWidth > 0 && visible(button) && visible(image);
     }).length
   };
 }
@@ -74,10 +84,10 @@ export function assertComposerExpressionGeometry(value, previous) {
     Math.abs(value.body.bottom - value.runtime.bottom) > 1
   )
     throw new Error('Expression picker does not fill the composer viewport');
-  if (value.close.height < 48 || value.close.width < 48 || value.itemHeight < 48)
+  if (![value.close.height, value.close.width, value.itemHeight].every((size) => Number.isFinite(size) && size >= 48))
     throw new Error('Expression controls do not retain accessible touch targets');
   const minimumRows = value.runtime.height >= 250 ? 3 : 1;
-  if (value.rowCapacity < minimumRows)
+  if (!Number.isInteger(value.rowCapacity) || value.rowCapacity < minimumRows)
     throw new Error(`Expression viewport cannot display ${minimumRows} complete rows`);
   if (previous && Math.abs(value.navigation.top - previous.navigation.top) > 1)
     throw new Error('Expression navigation moves when images scroll');

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { deferredTextResponse } from '../../../tests/helpers/pendingFetch';
 import { createTopicEditTransport } from '../../../tests/helpers/topicEditingTransport';
 import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
 import { editNodeSeekTopic, loadNodeSeekTopicEditContext } from './topicEditing';
@@ -48,6 +49,35 @@ describe('NodeSeek own opening edits', () => {
     }
   );
 
+  it.each([loadNodeSeekTopicCreationContext, loadNodeSeekTopicEditContext])(
+    '%o discards permissions delivered after cancellation',
+    async (load) => {
+      const controller = new AbortController();
+      const body = deferredTextResponse();
+      const fetcher = vi.fn(async () => body.response);
+      const read = load({ ...target, fetcher, signal: controller.signal });
+      await body.reading;
+      controller.abort();
+      body.release(
+        '<script>' +
+          encodeNodeSeekPayload({
+            user: { id: '42', rank: 2 },
+            allCategory: [{ key: 'tech', cn_text: '技术' }],
+            postData: {
+              postId: 123,
+              title: 'Title',
+              rank: 0,
+              category: 'tech',
+              comments: [{ floorIndex: 0, markdown: 'Body', poster: { id: '42', isMe: true } }]
+            }
+          }) +
+          '</script>'
+      );
+      await expect(read).rejects.toHaveProperty('name', 'RequestCanceledError');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it('loads original markdown and sends the discussion id and editable fields without category', async () => {
     const { transport, context, save } = await prepareEdit();
     expect(context).toMatchObject({
@@ -75,6 +105,18 @@ describe('NodeSeek own opening edits', () => {
     transport.state.owner = '84';
     await expect(loadNodeSeekTopicEditContext(options)).rejects.toThrow('本人');
     expect(transport.writes()).toHaveLength(0);
+  });
+
+  it.each([
+    [{ success: true, error: ' ' }, 'saved'],
+    [{ error: ' ' }, 'unknown'],
+    [{ success: true, error: 'no' }, 'unknown'],
+    [{ success: false, error: 'no' }, 'rejected']
+  ] as const)('classifies edit receipt %j as %s', async (payload, status) => {
+    const { transport, save } = await prepareEdit();
+    transport.respond(() => Response.json(payload));
+    await expect(save('新标题')).resolves.toHaveProperty('status', status);
+    expect(transport.writes()).toHaveLength(1);
   });
 
   it.each([200, 408, 409, 500])('does not mistake ambiguous HTTP %s for a safe retry or success', async (status) => {

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState } from 'react';
 import type { UploadProgressEvent } from '@/platform/network/request';
-import type { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
+import type { prepareForumReplySubmission } from '@/forum/forumReplySubmission';
 import { useScopedVisit, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
 
 type Submission = ReturnType<typeof prepareForumReplySubmission>;

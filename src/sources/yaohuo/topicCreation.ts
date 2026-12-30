@@ -1,7 +1,6 @@
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
-import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { elementText } from '@/domain/forum/html';
 import { createTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
-import { parseForumTopicLink } from '@/domain/forum/links';
 import type {
   CreateTopicInput,
   CreateTopicResult,
@@ -9,26 +8,26 @@ import type {
   YaohuoTopicKind
 } from '@/domain/forum/topicComposer';
 import { validateTopicDraft } from '@/domain/forum/topicComposer';
-import { fetchWithTimeout, withUploadTransport } from '@/platform/network/request';
+import { fetchWithTimeout, readTextResponse, withUploadTransport } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { appendFileToFormData } from '@/sources/imageUpload';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
 import {
-  YAOHUO_BASE_URL,
   isYaohuoLoginRedirect,
   isYaohuoRequestUrl,
   matchesYaohuoParameter,
   parseYaohuoAllowedFileExtensions,
-  requireYaohuoRequestUrl,
-  yaohuoReceiptTip
+  requireYaohuoRequestUrl
 } from './protocol';
 import { yaohuoLoginRequirementReason } from './sessionParser';
 import {
   findTopicForm,
+  parseYaohuoTopicReceipt,
   readTopicFormPage,
   setTopicContent,
   topicFormLimits,
   yaohuoTopicReceiptTarget,
+  yaohuoTipTopic,
   type TopicFormOptions
 } from './topicForm';
 
@@ -113,7 +112,7 @@ function postingResult(
   response: Response,
   input: CreateTopicInput,
   action: string,
-  root: ReturnType<typeof parseHtml>
+  { root, tip, returnedForm, message: text }: ReturnType<typeof parseYaohuoTopicReceipt>
 ): CreateTopicResult {
   if (isYaohuoLoginRedirect(response, action) || yaohuoLoginRequirementReason(html, response.url))
     return { status: 'unknown', message: '妖火返回登录或访问验证页，发布结果待核对。请到原站核对后再操作。' };
@@ -121,16 +120,12 @@ function postingResult(
   const target = new URL(action);
   if (
     (response.status >= 300 && response.status < 400) ||
-    !isYaohuoRequestUrl(receipt.href) ||
     receipt.pathname.toLowerCase() !== target.pathname.toLowerCase() ||
     !matchesYaohuoParameter(receipt.searchParams, 'classid', input.draft.categoryId, true)
   )
     return { status: 'unknown', message: UNKNOWN };
-  const tip = yaohuoReceiptTip(root);
-  if (tip?.closest('form') || tip?.querySelector('script, style, form, input, textarea'))
-    return { status: 'unknown', message: UNKNOWN };
+  if (tip && !text) return { status: 'unknown', message: UNKNOWN };
   // A validation response re-displays the posting form. Never apply another board's notice to this draft.
-  const returnedForm = root.querySelector('form [name="book_title"]');
   if (returnedForm) {
     try {
       findTopicForm({ root, url: receipt.href }, target.pathname.toLowerCase(), { classId: input.draft.categoryId });
@@ -139,44 +134,38 @@ function postingResult(
     }
   }
   if (!tip && !returnedForm && response.ok) {
-    const topic = yaohuoTopicReceiptTarget(root, 'create');
-    if (topic && (!topic.categoryId || topic.categoryId === input.draft.categoryId))
+    const topic = yaohuoTopicReceiptTarget(root, 'create', input.draft.categoryId);
+    if (topic)
       return {
         status: 'posted',
         message: '发表主题成功！',
         topic: { ...topic, title: input.draft.title.trim(), categoryId: input.draft.categoryId }
       };
   }
-  const plainReceipt =
-    !tip && !root.querySelector('a[href], nav, form, article, blockquote, .bbscontent, .recontent, .listdata');
-  const fullText = plainReceipt ? textContentFromHtml(html) : '';
-  const message = tip ? elementText(tip) : fullText.length <= 120 ? fullText : '';
-  const hasRejection = /失败|权限不足|请勿重复|重复提交|错误|禁止|无权|不允许|不能为空|不足|最少|最多/.test(message);
-  if (hasRejection && /(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功|等待审核|待审核/.test(message))
+  const message = tip || text.length <= 120 ? text : '';
+  const hasRejection = /权限不足|请勿重复|重复提交|禁止|无权|不允许|不能为空|不足|最少|最多/.test(message);
+  // A generic error contradicts a success notice but cannot prove the post was rejected.
+  const hasFailure = hasRejection || /失败|错误/.test(message);
+  if (hasFailure && /(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功|等待审核|待审核/.test(message))
     return { status: 'unknown', message: UNKNOWN };
   if (hasRejection && message.length <= 200 && (response.ok || tip)) return { status: 'rejected', message };
   const reviewNotice =
     tip && message && message.length <= 200 ? `妖火提示「${message}」，请在「我的帖子」中核对。` : undefined;
-  if (returnedForm && reviewNotice) return { status: 'unknown', message: reviewNotice };
+  if (returnedForm) return { status: 'unknown', message: reviewNotice ?? UNKNOWN };
   if (!response.ok) return { status: 'unknown', message: `妖火返回 HTTP ${response.status}，请到原站核对发布结果` };
-  if (message && /^(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功[！!。\s]*(?:.*等待审核.*|.*待审核.*)$/.test(message))
-    return { status: 'enqueued', message };
+  const enqueued = /^(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功[！!。\s]*(?:.*等待审核.*|.*待审核.*)$/.test(message);
   if (
-    message &&
+    enqueued ||
     /^(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功[！!。\s]*(?:跳转中[.。…]*\s*)?(?:返回|查看帖子|查看主题)?$/.test(
       message
     )
   ) {
-    const links =
-      tip
-        ?.querySelectorAll('a[href]')
-        .map((link) => parseForumTopicLink(link.getAttribute('href') || '', YAOHUO_BASE_URL))
-        .filter((topic) => topic?.source === 'yaohuo') || [];
-    const topic =
-      links.length === 1 && links[0]
-        ? { ...links[0], title: input.draft.title.trim(), categoryId: input.draft.categoryId }
-        : undefined;
-    return { status: 'posted', message, ...(topic ? { topic } : {}) };
+    const parsed = yaohuoTipTopic(tip, input.draft.categoryId, enqueued ? 'enqueued' : 'confirmed');
+    if (parsed === null) return { status: 'unknown', message: UNKNOWN };
+    if (enqueued) return { status: 'enqueued', message };
+    if (!parsed) return { status: 'posted', message };
+    const topic = { ...parsed, title: input.draft.title.trim(), categoryId: input.draft.categoryId };
+    return { status: 'posted', message, topic };
   }
   return { status: 'unknown', message: reviewNotice ?? UNKNOWN };
 }
@@ -217,6 +206,10 @@ export async function createYaohuoTopic({
     const name = field.getAttribute('name');
     if (name && !field.hasAttribute('disabled')) fields.append(name, field.getAttribute('value') || '');
   }
+  // SubmitGuard disables the submitter before the browser constructs the form data.
+  const submit = form.querySelector('button[type="submit"][name], input[type="submit"][name]');
+  if (submit && form.getAttribute('data-submit-guard') !== 'true' && !submit.hasAttribute('disabled'))
+    fields.append(submit.getAttribute('name')!, submit.getAttribute('value') || '');
   const required = ['__CSRFToken', 'siteid', 'action', 'classid'];
   if (draft.kind === 'files') required.push('request_id');
   if (
@@ -227,10 +220,6 @@ export async function createYaohuoTopic({
   )
     throw new Error('妖火发帖表单不完整或版块已变更，请刷新后重试');
   setTopicContent(fields, draft.title.trim(), body);
-  // SubmitGuard disables the submitter before the browser constructs the form data.
-  const submit = form.querySelector('button[type="submit"][name], input[type="submit"][name]');
-  if (submit && form.getAttribute('data-submit-guard') !== 'true' && !submit.hasAttribute('disabled'))
-    fields.set(submit.getAttribute('name')!, submit.getAttribute('value') || '');
   if (draft.kind === 'normal') fields.set('sendmoney', draft.reward.trim());
   if (draft.kind === 'gift' || draft.kind === 'poll') {
     const gift = draft.kind === 'gift' ? draft.gift : draft.poll.giftEnabled ? draft.poll : undefined;
@@ -283,17 +272,17 @@ export async function createYaohuoTopic({
     { owner: 'write', priority: 'write' }
   );
   const trace = createTrace('topic', 'createTopic');
-  const response = await fetchWithTimeout(
+  const { response, text: html } = await fetchWithTimeout(
     action,
     typeof requestBody === 'string' ? init : withUploadTransport(init, {}),
-    options
+    options,
+    readTextResponse
   );
-  const html = await response.text();
-  const root = parseHtml(html);
+  const receipt = parseYaohuoTopicReceipt(html);
   const result: CreateTopicResult =
     response.url && !isYaohuoRequestUrl(response.url)
       ? { status: 'unknown', message: UNKNOWN }
-      : postingResult(html, response, input, action, root);
+      : postingResult(html, response, input, action, receipt);
   finishDiagnosticTrace(
     trace,
     result.status === 'unknown' ? 'partial' : result.status === 'rejected' ? 'blocked' : 'success',
@@ -301,10 +290,10 @@ export async function createYaohuoTopic({
       source: 'yaohuo',
       status: response.status,
       receiptStatus: result.status,
-      hasTip: Boolean(yaohuoReceiptTip(root)),
-      hasPostingForm: Boolean(root.querySelector('form [name="book_title"]')),
-      hasTopicEntry: root.querySelectorAll('a[href]').some((link) => elementText(link) === '进入主题'),
-      hasMetaRefresh: Boolean(root.querySelector('meta[http-equiv="refresh"]'))
+      hasTip: Boolean(receipt.tip),
+      hasPostingForm: receipt.returnedForm,
+      hasTopicEntry: receipt.root.querySelectorAll('a[href]').some((link) => elementText(link) === '进入主题'),
+      hasMetaRefresh: Boolean(receipt.root.querySelector('meta[http-equiv="refresh"]'))
     }
   );
   return result;

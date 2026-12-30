@@ -93,11 +93,11 @@ class DohConnectionTest : DohTestFixture() {
     }
   }
 
-  private fun holdGenerationLock(finish: CountDownLatch): FutureTask<CronetMediaTransportHandle> {
+  private fun holdGenerationLock(finish: CountDownLatch): FutureTask<GatewayTransport> {
     val creating = CountDownLatch(1)
     // A media transport being created holds the generation lock while the new route is published.
     val transport = background {
-      runtime.cronetMediaTransport(runtime.currentReadNetworkGeneration()) { _, _ ->
+      runtime.gatewayTransport(runtime.currentReadNetworkGeneration()) { _, _ ->
         creating.countDown()
         finish.reached()
         Retirement {}
@@ -214,6 +214,34 @@ class DohConnectionTest : DohTestFixture() {
     }
   }
 
+  @Test fun aSingleSlowHttp2StreamDoesNotInvalidateThePeerOrItsAddress() {
+    val queries = AtomicInteger()
+    val dns = resolver { q ->
+      if (q.contentEquals(DohMessage.query(host, DohMessage.A))) queries.incrementAndGet()
+      answerFor(q)
+    }
+    withOrigin(dns) { web, client, attempts ->
+      web.enqueue(MockResponse().setBody("ready"))
+      web.enqueue(MockResponse().setHeadersDelay(1400, TimeUnit.MILLISECONDS))
+      web.enqueue(MockResponse().setBody("concurrent"))
+      web.enqueue(MockResponse().setBody("after"))
+      client.newCall(request).execute().use {
+        assertEquals(Protocol.HTTP_2, it.protocol)
+        assertEquals("ready", it.body!!.string())
+      }
+      assertEquals(0, web.takeRequest(2, TimeUnit.SECONDS)!!.sequenceNumber)
+      val impatient = client.newBuilder().readTimeout(600, TimeUnit.MILLISECONDS).build()
+      val slow = background { runCatching { impatient.read() }.exceptionOrNull() }
+      assertEquals(1, web.takeRequest(2, TimeUnit.SECONDS)!!.sequenceNumber)
+      assertEquals("concurrent", client.read())
+      assertTrue(slow.get(2, TimeUnit.SECONDS) is java.net.SocketTimeoutException)
+      assertEquals("after", client.read())
+      assertEquals(4, web.requestCount)
+      assertEquals("address queries", 1, queries.get())
+      assertEquals("TCP connections", 1, attempts.size)
+    }
+  }
+
   @Test fun refreshedEchPreventsReuseOfAPlainForumConnection() {
     for (protocol in listOf(Protocol.HTTP_1_1, Protocol.HTTP_2)) {
       var now = 0L
@@ -287,7 +315,7 @@ class DohConnectionTest : DohTestFixture() {
     }
   }
 
-  private class Retirement(private val onRetire: () -> Unit) : CronetMediaTransportHandle {
+  private class Retirement(private val onRetire: () -> Unit) : GatewayTransport {
     override val generation = 0L
     override fun activeCallsCount() = 0
     override fun execute(request: Request, outerCall: Call): Response? = error("no fallback")
@@ -302,16 +330,21 @@ class DohConnectionTest : DohTestFixture() {
     runtime.setLocalProxyPort(null)
     withOrigin(media = media) { web, original, _ ->
       val client = if (http1) original.newBuilder().protocols(listOf(Protocol.HTTP_1_1)).build() else original
+      var retirements = 0
       web.enqueue(MockResponse().setBody("first"))
       web.enqueue(MockResponse().setBody("unexpected"))
       assertEquals("first", client.read())
-      assertTrue(runtime.installCronetMediaTransportForTests(runtime.currentReadNetworkGeneration(), Retirement {
-        assertEquals(9, runtime.currentLocalProxyPort())
-        val call = client.newCall(request)
-        assertThrows(ProtocolException::class.java) { call.execute().close() }
-        assertFalse("Fresco reschedules cancellation while the image is mounted", call.isCanceled())
-      }))
+      runtime.gatewayTransport(runtime.currentReadNetworkGeneration()) { _, _ ->
+        Retirement {
+          assertEquals(9, runtime.currentLocalProxyPort())
+          val call = client.newCall(request)
+          assertThrows(ProtocolException::class.java) { call.execute().close() }
+          assertFalse("Fresco reschedules cancellation while the image is mounted", call.isCanceled())
+          retirements++
+        }
+      }
       runtime.blockNetworkRequests()
+      assertEquals(1, retirements)
       assertEquals(1, web.requestCount)
     }
   }
@@ -330,10 +363,12 @@ class DohConnectionTest : DohTestFixture() {
       web.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "https://$host/public"))
       web.enqueue(MockResponse().setBody("unexpected"))
       assertEquals("first", client.read())
-      assertTrue(runtime.installCronetMediaTransportForTests(runtime.currentReadNetworkGeneration(), Retirement {
-        val local = request.newBuilder().url("https://localhost/start").build()
-        assertThrows(ProtocolException::class.java) { client.read(local) }
-      }))
+      runtime.gatewayTransport(runtime.currentReadNetworkGeneration()) { _, _ ->
+        Retirement {
+          val local = request.newBuilder().url("https://localhost/start").build()
+          assertThrows(ProtocolException::class.java) { client.read(local) }
+        }
+      }
       runtime.blockNetworkRequests()
       assertEquals(2, web.requestCount)
     }
@@ -375,6 +410,22 @@ class DohConnectionTest : DohTestFixture() {
     }
   }
 
+  @Test fun aSilentTlsPeerCannotConsumeTheWholeCallBeforeTheNextAddress() {
+    withOrigin(twoAddressResolver()) { web, client, _ ->
+      web.enqueue(MockResponse().setBody("second"))
+      val attempts = mutableListOf<String>()
+      java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { silent ->
+        val forum = client.newBuilder()
+          .socketFactory(fixtureSockets(web, attempts, firstPort = silent.localPort))
+          .readTimeout(0, TimeUnit.MILLISECONDS)
+          .build()
+        assertEquals("second", forum.read(request.newBuilder().header(UPLOAD_SINGLE_SHOT_HEADER, "1").build()))
+        assertEquals(listOf("93.90.80.1", "93.90.80.2"), attempts)
+        assertEquals(1, web.requestCount)
+      }
+    }
+  }
+
   @Test fun aSilentFirstAddressLeavesTimeForADifferentAddress() {
     val dns = twoAddressResolver()
     withOrigin(dns) { web, client, _ ->
@@ -390,6 +441,12 @@ class DohConnectionTest : DohTestFixture() {
       assertEquals("second", forum.read())
       assertEquals(2, attempts.size)
       assertEquals(1, web.requestCount)
+      // A new socket on the same answer should try the verified peer first.
+      forum.connectionPool.evictAll()
+      web.enqueue(MockResponse().setBody("fresh"))
+      assertEquals("fresh", forum.read())
+      assertEquals(listOf("93.90.80.1", "93.90.80.2", "93.90.80.2"), attempts)
+      assertEquals(2, web.requestCount)
     }
   }
 
@@ -513,15 +570,17 @@ class DohConnectionTest : DohTestFixture() {
       web.enqueue(MockResponse().setBody("first"))
       web.enqueue(MockResponse().setBody("independent"))
       assertEquals("first", client.read())
-      val tagged = request.newBuilder()
-        .tag(RequestDiagnosticTag::class.java, RequestDiagnosticTag("session-fixture-dns", "trace-1", "request-1")).build()
+      val tag = RequestDiagnosticTag("session-dns-${java.util.UUID.randomUUID().toString().take(8)}", "trace-1", "request-1")
+      val tagged = request.newBuilder().tag(RequestDiagnosticTag::class.java, tag).build()
       val failure = assertThrows(IOException::class.java) { client.read(tagged) }
       if (config == null) {
         assertEquals("dns_error", imageNetworkFailure(failure))
-        val fields = verificationFailureFields(false, "script", failure, null)
+        val fields = verificationFailureFields("linuxdo", "script", failure, null)
         assertEquals("dns", fields["verificationFailure"])
         assertEquals("https", fields["dnsQuery"])
-        val event = ReadNetworkDiagnostics.snapshot().last { it.fields["phase"] == "call-failed" }
+        val event = ReadNetworkDiagnostics.snapshot().single {
+          it.fields["phase"] == "call-failed" && tag.matches(it.fields)
+        }
         assertEquals("UnknownHostException", event.fields["errorType"])
       }
       assertEquals(2, selections.get())

@@ -1,5 +1,6 @@
 import {
   fetchWithTimeout,
+  readTextResponse,
   prepareRequestToSend,
   RequestTimeoutError,
   withRequestBeforeSend,
@@ -15,7 +16,7 @@ import {
 } from '@/sources/imageUpload';
 import { YAOHUO_BASE_URL } from './protocol';
 import { topicAttachmentExtension } from '@/domain/forum/topicComposer';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { yaohuoMediaUrl } from '@/domain/forum/yaohuoUbbDocument';
 import { assertUploadResponseOrigin } from '@/platform/network/uploadOutcome';
 import {
@@ -154,7 +155,7 @@ async function uploadYaohuoMedia({
   const endpoint = onMediaBed ? YAOHUO_MEDIA_BED_UPLOAD_URL : YAOHUO_IMAGE_BED_UPLOAD_URL;
   const body = new FormData();
   appendFileToFormData(body, onMediaBed ? 'file' : 'image', file);
-  const response = await fetchWithTimeout(
+  const { response, text } = await fetchWithTimeout(
     endpoint,
     withUploadTransport(
       { method: 'POST', credentials: 'omit', headers: { Origin: YAOHUO_BASE_URL }, body },
@@ -164,10 +165,12 @@ async function uploadYaohuoMedia({
       fetcher,
       signal,
       timeoutMs
+    },
+    (response) => {
+      assertUploadResponseOrigin(response, endpoint);
+      return readTextResponse(response);
     }
   );
-  assertUploadResponseOrigin(response, endpoint);
-  const text = await response.text();
   let data: unknown;
   try {
     data = JSON.parse(text);

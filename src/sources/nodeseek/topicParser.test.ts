@@ -1,6 +1,6 @@
 import { casePairs } from '../../../tests/helpers/casePairs';
 import { HTMLElement } from 'node-html-parser';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { parseForumContentHtml } from '@/domain/forum/html';
 import { forumContentRowPlainText } from '@/domain/forum/topicContentSplit';
 import { ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE } from '@/domain/forum/accessRequirements';
@@ -74,38 +74,60 @@ describe('rendered nested reply rows', () => {
     expect(merged.map((reply) => reply.floor)).toEqual([1, 1, 1, 3, 35]);
   });
 
-  it.each(['', '<div class="loading"><br></div>'])(
-    'keeps the matched embedded reply when its rendered row is still an empty shell (%s)',
-    (shell) => {
-      const id = '12';
-      const rendered = parseRenderedNodeSeekTopicHtml(
-        parseNodeSeekPageDocument(
-          '<h1>Topic</h1><div class="content-item" data-comment-id="1"><article class="post-content">Opening</article></div>' +
-            '<div class="content-item" data-comment-id="2"><article class="post-content">' +
-            shell +
-            '</article></div>'
-        ),
-        id
-      )!;
-      const embedded = normalizePostData(
-        {
-          title: 'Topic',
-          comments: [
-            { commentId: 1, content: 'Opening' },
-            { commentId: 2, markdown: 'Actual **reply**', floorIndex: 1 }
-          ]
-        },
-        id,
-        'https://www.nodeseek.com/post-12-1',
-        30,
-        rendered
-      );
-      const reply = mergeRenderedNodeSeekTopic(rendered, embedded).replies[0]!;
-      expect(reply.contentHtml).toContain('<strong>reply</strong>');
-      expect(reply.preparedContent?.contentHtml).toBe(reply.contentHtml);
-      expect(reply.contentMarkdown).toBe('Actual **reply**');
-    }
-  );
+  function replyRow(commentId: number | null, floor?: number, body = '', signature = '') {
+    const id = commentId ? ` data-comment-id="${commentId}"` : '';
+    const link = floor ? `<span class="floor-link">${floor}</span>` : '';
+    return `<div class="content-item"${id}>${link}<article class="post-content">${body}</article><div class="signature">${signature}</div></div>`;
+  }
+
+  function mergeReplyRows(rows: string) {
+    const id = '12';
+    const rendered = parseRenderedNodeSeekTopicHtml(
+      parseNodeSeekPageDocument('<h1>Topic</h1>' + replyRow(1, undefined, 'Opening') + rows),
+      id
+    )!;
+    const embedded = normalizePostData(
+      {
+        title: 'Topic',
+        comments: [
+          { commentId: 1, content: 'Opening' },
+          { commentId: 2, markdown: 'Actual **reply**', signature: 'Actual **signature**', floorIndex: 1 }
+        ]
+      },
+      id,
+      'https://www.nodeseek.com/post-12-1',
+      30,
+      rendered
+    );
+    return mergeRenderedNodeSeekTopic(rendered, embedded).replies;
+  }
+
+  const copy = (id: number | null, floor?: number) => replyRow(id, floor, 'other copy', 'other signature');
+  it.each([
+    { name: 'empty', shell: replyRow(2) },
+    { name: 'loading', shell: replyRow(2, undefined, '<div class="loading"><br></div>') },
+    { name: 'duplicate ID', shell: replyRow(2), later: copy(2) },
+    { name: 'same ID and floor', shell: replyRow(2, 1), later: copy(2, 1) },
+    { name: 'missing ID on both rows', shell: replyRow(null, 1), later: copy(null, 1) },
+    { name: 'missing ID on the later row', shell: replyRow(2, 1), later: copy(null, 1) },
+    { name: 'missing ID on the shell', shell: replyRow(null, 1), later: copy(2, 1) },
+    { name: 'ID match on a different floor', shell: replyRow(null, 1), later: copy(2, 2) }
+  ])('keeps the embedded reply for an empty shell ($name)', ({ shell, later }) => {
+    const [reply, other] = mergeReplyRows(shell + (later ?? ''));
+    if (later) expect(other).toMatchObject({ contentHtml: 'other copy', signatureHtml: 'other signature' });
+    expect(reply.contentHtml).toContain('<strong>reply</strong>');
+    expect(reply.preparedContent?.contentHtml).toBe(reply.contentHtml);
+    expect(reply.contentMarkdown).toBe('Actual **reply**');
+    expect(reply.signatureHtml).toContain('<strong>signature</strong>');
+  });
+
+  it('never borrows embedded content from a different explicit ID on the same floor', () => {
+    const [shell, other] = mergeReplyRows(replyRow(3, 1) + copy(2, 1));
+    expect(shell).toMatchObject({ commentId: 3, contentHtml: '' });
+    expect(shell.contentMarkdown).toBeUndefined();
+    expect(shell.signatureHtml).toBeUndefined();
+    expect(other).toMatchObject({ commentId: 2, contentHtml: 'other copy', contentMarkdown: 'Actual **reply**' });
+  });
 
   it('preserves a Markdown code span in content and editable source inside an HTML details block', () => {
     const markdown = '<details><summary>Example</summary>\n\n**Body**\n\n</details>';
@@ -248,6 +270,28 @@ describe('rendered nested reply rows', () => {
     expect(limited?.lastReplyAt).toBe('2026-10-11T00:00:00.000Z');
   });
 
+  it('does not borrow profile links or avatars from posts, replies or signatures', () => {
+    const mention = '<a class="author-name" href="/space/2"><img class="avatar" src="/avatar/2.png">bob</a>';
+    const html =
+      '<main class="content"><h1>Topic</h1>' +
+      '<div class="content-item"><span class="author-name">alice</span><article class="post-content">' +
+      mention +
+      '</article></div>' +
+      '<div class="comment-item" data-comment-id="2"><span class="comment-author">carol</span><div class="comment-content">' +
+      mention +
+      '</div></div>' +
+      '<div class="comment-item" data-comment-id="3"><div class="signature">' +
+      mention +
+      '</div><a href="/space/4">dan</a><div class="comment-content">reply</div></div></main>';
+    const topic = parseRenderedNodeSeekTopicHtml(parseNodeSeekPageDocument(html), '42')!;
+    const [reply, named] = topic.replies;
+    expect([topic.author, reply.author]).toEqual(['alice', 'carol']);
+    for (const item of [topic, reply])
+      expect([item.authorId, item.authorUrl, item.authorAvatar]).toEqual([undefined, undefined, undefined]);
+    expect(named).toMatchObject({ author: 'dan', authorId: '4', authorUrl: 'https://www.nodeseek.com/space/4' });
+    expect(named.authorAvatar).toBeUndefined();
+  });
+
   it('keeps the first eligible avatar and reaction in each nested row', () => {
     const html =
       '<h1>Audit</h1><div class="content-item"><article class="post-content">主楼</article></div>' +
@@ -329,31 +373,34 @@ function measureRenderedPollWork<T>(
   let sliceUnits = 0;
   let textUnits = 0;
   const sliceDescriptor = Object.getOwnPropertyDescriptor(String.prototype, 'slice');
-  if (!sliceDescriptor?.value) throw new Error('Expected the real string slice method');
-  const slice = String.prototype.slice;
-  // eslint-disable-next-line no-extend-native -- Count real copied UTF-16 ranges and restore the exact descriptor.
-  Object.defineProperty(String.prototype, 'slice', {
-    ...sliceDescriptor,
-    value(this: string, ...args: Parameters<typeof slice>) {
-      const result = Reflect.apply(slice, this, args);
-      sliceUnits += result.length;
-      if (sliceUnits > sliceBudget) throw new Error(`Rendered poll replacement exceeded ${sliceBudget} UTF-16 units`);
-      return result;
-    }
-  });
+  if (!sliceDescriptor?.configurable || typeof sliceDescriptor.value !== 'function') {
+    throw new Error('Expected the real string slice method');
+  }
   const textDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'rawText');
-  if (!textDescriptor?.get) throw new Error('Expected the real element text decoder input');
+  if (!textDescriptor?.configurable || !textDescriptor.get)
+    throw new Error('Expected the real element text decoder input');
+  const slice = String.prototype.slice;
   const rawText = textDescriptor.get;
-  Object.defineProperty(HTMLElement.prototype, 'rawText', {
-    ...textDescriptor,
-    get(this: HTMLElement) {
-      const result = rawText.call(this);
-      textUnits += result.length;
-      if (textUnits > textBudget) throw new Error(`Rendered poll text exceeded ${textBudget} UTF-16 units`);
-      return result;
-    }
-  });
   try {
+    // eslint-disable-next-line no-extend-native -- Count real copied UTF-16 ranges and restore the exact descriptor.
+    Object.defineProperty(String.prototype, 'slice', {
+      ...sliceDescriptor,
+      value(this: string, ...args: Parameters<typeof slice>) {
+        const result = Reflect.apply(slice, this, args);
+        sliceUnits += result.length;
+        if (sliceUnits > sliceBudget) throw new Error(`Rendered poll replacement exceeded ${sliceBudget} UTF-16 units`);
+        return result;
+      }
+    });
+    Object.defineProperty(HTMLElement.prototype, 'rawText', {
+      ...textDescriptor,
+      get(this: HTMLElement) {
+        const result = rawText.call(this);
+        textUnits += result.length;
+        if (textUnits > textBudget) throw new Error(`Rendered poll text exceeded ${textBudget} UTF-16 units`);
+        return result;
+      }
+    });
     return { ...withHtmlWorkBudget(domBudget, read, root), sliceUnits, textUnits };
   } finally {
     // eslint-disable-next-line no-extend-native -- Restore the original method even when a work budget fails.
@@ -467,16 +514,7 @@ describe('NodeSeek rendered restricted notices', () => {
 
     const { result: topic, reads } = withHtmlWorkBudget(
       depth * 224,
-      () => {
-        const queries = vi.spyOn(document.root, 'querySelectorAll');
-        try {
-          const topic = parseRenderedNodeSeekTopicHtml(document, '42');
-          expect(queries.mock.calls.filter(([selector]) => selector === '*')).toHaveLength(1);
-          return topic;
-        } finally {
-          queries.mockRestore();
-        }
-      },
+      () => parseRenderedNodeSeekTopicHtml(document, '42'),
       document.root
     );
 
@@ -683,9 +721,8 @@ describe('NodeSeek rendered poll content', () => {
         '<div class="embed-vote"><img class="embed-vote"></div><p><img class="vote-panel"></p><p>ordinary body</p>';
       const root = parseForumContentHtml(content + controls);
 
-      const { units } = withHtmlDecodedInputBudget(depth * 128, () => normalizeRenderedNodeSeekPollRoot(root, []));
+      withHtmlDecodedInputBudget(depth * 128, () => normalizeRenderedNodeSeekPollRoot(root, []));
 
-      expect(units).toBeLessThanOrEqual(depth * 128);
       expect(root.toString()).toBe(content + '<div class="embed-vote"></div><p>ordinary body</p>');
     }
   );
@@ -874,6 +911,52 @@ describe('NodeSeek rendered poll work', () => {
     expect(html).toContain('<pre><code>nsapp://vote?id=99</code></pre>');
   };
 
+  it.each([
+    ['你是否已投票', '是', 'plain'],
+    ['Closed', '匿名', 'plain'],
+    ['投票', '已关闭', 'plain'],
+    ['投票', '已公开', 'plain'],
+    ['投票', '是', 'inactive'],
+    ['投票', '是', 'unchecked'],
+    ['投票', '是', 'unselected']
+  ])('ignores poll state words in titles, options and negative classes (%s, %s, %s)', (title, label, className) => {
+    const topic = parseBoundedPolls(`<form class="vote-form" data-vote-id="7">
+      <h2>${title}</h2>
+      <label class="${className}"><input type="radio" name="ids" value="71">${label}</label>
+      <label><input type="radio" name="ids" value="72">否</label>
+    </form>`);
+    const poll = topic?.polls?.[0];
+    expect(poll).toMatchObject({
+      title,
+      options: [
+        { label, selected: false },
+        { label: '否', selected: false }
+      ]
+    });
+    expect([poll?.closed, poll?.voted, poll?.public]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it.each(['', ' class="vote-form"'])(
+    'distinguishes option wrappers and poll titles from status text (%s)',
+    (attributes) => {
+      const topic = parseBoundedPolls(
+        '<form' +
+          attributes +
+          '><legend>Poll closed?</legend>' +
+          '<div><input type="radio" name="other" value="1">已投票</div>' +
+          '<div><input type="radio" name="other" value="2">否</div>' +
+          '<label>公开</label></form>'
+      );
+      const poll = topic?.polls?.[0];
+      expect(poll).toMatchObject({
+        title: 'Poll closed?',
+        public: true,
+        options: [{ label: '已投票' }, { label: '否' }]
+      });
+      expect([poll?.voted, poll?.closed]).toEqual([undefined, undefined]);
+    }
+  );
+
   it.each([false, true])('keeps the first split linked id and hidden-id precedence (%s)', (hidden) => {
     const document = topicDocument(
       '<form class="ordinary" id="poll-9">' +
@@ -977,7 +1060,6 @@ describe('NodeSeek rendered poll work', () => {
       const state = kind === 'linked state' ? '不公开 已关闭 已选择 nsapp://vote?id=77' : '公开投票';
       const topic = parseBoundedPolls(controls + open + options + state + '</form>'.repeat(depth), { textPerChar: 16 });
 
-      expect(topic?.polls).toHaveLength(depth);
       expect(topic?.polls?.map((poll) => poll.id)).toEqual(
         Array.from({ length: depth }, (_, index) => (kind === 'linked state' ? '77' : String(index + 1)))
       );

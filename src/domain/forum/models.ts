@@ -185,7 +185,14 @@ export type PreparedForumContent<ContentPlan = unknown> = {
 
 export type ReplyWindowPosition =
   | { kind: 'start' }
-  | { kind: 'cursor'; page: number; offset: number | null; endOffset?: number; requireComplete?: true }
+  | {
+      kind: 'cursor';
+      page: number;
+      offset: number | null;
+      endOffset?: number;
+      requireComplete?: true;
+      afterDeletion?: true;
+    }
   | { kind: 'target'; target: ReplyLocationTarget };
 
 interface PostBody {
@@ -221,7 +228,7 @@ export interface Reply extends PostAuthor, ForumPost, ReplyBody {
   createdAt: string;
   floor?: number;
   serverRead?: boolean;
-  /** Source conflict remains readable; a floor conflict does not invalidate a unique comment ID. */
+  /** Inferred or conflicting floors remain readable and can still be located by a unique comment ID. */
   replyLocationConflict?: 'identity' | 'floor';
   canDelete?: boolean;
   deletePath?: string;
@@ -314,27 +321,41 @@ export interface TopicPoll {
 }
 
 export type YaohuoTopicPage = {
-  mode: 'manage' | 'edit';
   topicId: string;
   categoryId: string;
-  page: string;
-};
+} & ({ mode: 'manage'; page: string } | { mode: 'edit'; page?: string });
+
+export type TopicExtrasTarget =
+  { source: 'yaohuo'; id: string; title: string } | { source: 'nodeseek'; pollIds: string[] };
 
 export interface TopicDetail extends Topic, ForumPost, PostBody {
   yaohuoManagement?: YaohuoTopicPage;
+  /** Main article pages precede the attachments. They are independent of reply pages. */
+  yaohuoContinuation?: {
+    categoryId: string;
+    listPage: string;
+    topicId: string;
+    page: number;
+    total: number;
+    insertAt: number;
+  };
   editHistory?: { author: string; authorId: string; time: string }[];
   postType?: Reply['postType'];
   mediaReferrer?: MediaReferrerContext;
   replies: Reply[];
   /** Optional reads still needed for this opening, scoped to the topic query. */
-  pendingOpening?: { source: 'yaohuo'; id: string; title: string } | { source: 'nodeseek'; pollIds: string[] };
+  pendingOpening?: { readId: number; target: TopicExtrasTarget };
   /** Vote links in this NodeSeek page whose data belongs to the first replies query. */
   nodeSeekReplyPollIds?: string[];
+  /** Confirmed NodeSeek page count. Hidden replies make it unsafe to infer a reply count from it. */
+  nodeSeekLastPage?: number;
   replyCompleteness?: ReplyCompleteness;
   currentUser?: UserProfile;
   replyHasMore?: boolean;
   replyNextPage?: number | null;
   replyNextOffset?: number | null;
+  /** Confirmed local deletions until the topic index catches up. */
+  pendingReplyDeletions?: number[];
   replyPreview?: RepliesResponse['preview'];
   collectionCount?: number;
   collected?: boolean;
@@ -359,6 +380,9 @@ export type UserActivityTab = 'topics' | 'replies';
 
 // Local read interfaces: existing canonical profile fields, without activity placeholders.
 export interface UserDetails extends UserIdentity {
+  // Profile reads use the username for navigation. Only local follows need a verified numeric id.
+  linuxDoUserId?: number | null;
+  inlineTopics?: UserTopicsPage;
   bio?: string;
   joinedAt?: string;
   topicCount?: number;
@@ -386,6 +410,8 @@ export type FeedSourcePosition = {
   source: Source;
   buffer: Topic[];
   continuation?: PagePosition;
+  /** Keep the failed position for a retry without advertising it as another page. */
+  failed?: 'parse' | 'request';
   manualContinuation?: true;
 };
 
@@ -404,6 +430,8 @@ export type FeedCursor =
 
 export interface FeedResponse<Cursor = FeedCursor> {
   items: Topic[];
+  /** The ordinary linux.do list succeeded, but its optional pin index could not be confirmed. */
+  pinIndex?: 'incomplete';
   carouselTopics?: Topic[];
   topicUpdates?: Topic[];
   errors: SourceErrors;
@@ -420,6 +448,10 @@ export interface RepliesResponse {
   nodeSeekPendingPollIds?: string[];
   items: Reply[];
   completeness?: ReplyCompleteness;
+  /** Display order from an incomplete reply index, excluding confirmed deletions. */
+  partialReplyIds?: number[];
+  /** Explicitly deleted by the origin, even if other rows in the same interval are missing. */
+  deletedReplyIds?: number[];
   /** Edge that must reload this sparse embedded window before paging past it. */
   preview?: {
     edge: 'start' | 'end';
@@ -428,7 +460,9 @@ export interface RepliesResponse {
   };
   currentPage?: number;
   currentOffset?: number | null;
-  /** Exclusive end of the chronological stream interval, including deleted slots. */
+  /** Local deletions already accounted for by this page's index. */
+  excludedCommentIds?: number[];
+  /** Exclusive end of the chronological interval, including other indexed deleted slots. */
   streamEndOffset?: number;
   previousPage?: number | null;
   previousOffset?: number | null;

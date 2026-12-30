@@ -14,21 +14,20 @@ export function composerResponses(
   latest: () => Response,
   siteUrl = 'https://linux.do/site.json'
 ) {
-  const directSession = currentSession({ username: 'reader' });
   const siteCommit = vi.fn(async () => undefined);
   const sessionCommit = vi.fn(async () => undefined);
   const latestCommit = vi.fn(async () => undefined);
-  // A direct session read carries no fallback evidence. The first fallback is then /site.json.
-  const makeFetcher = (session?: () => Response) =>
+  const makeFetcher = (session: () => Response) =>
     vi.fn(async (url: string, init?: RequestInit) => {
       if (url.endsWith('/session/current.json')) {
-        return session ? withLinuxDoFallback(init, session(), { commit: sessionCommit, ordinal: 1 }) : directSession();
+        return withLinuxDoFallback(init, session(), { commit: sessionCommit, ordinal: 1 });
       }
       if (url.endsWith('/site.json')) {
         const response = withResponseUrl(jsonResponse({ site_settings: site }), siteUrl);
-        return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: session ? 2 : 1 });
+        return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
       }
-      return withLinuxDoFallback(init, latest(), { commit: latestCommit, ordinal: session ? 3 : 2 });
+      if (url.endsWith('/latest')) return withLinuxDoFallback(init, latest(), { commit: latestCommit, ordinal: 3 });
+      throw new Error('Unexpected rule request: ' + url);
     });
   return { makeFetcher, siteCommit, sessionCommit, latestCommit };
 }

@@ -1,4 +1,4 @@
-import { Buffer } from 'node:buffer';
+import { encodeNodeSeekPayload } from '../../../tests/helpers/nodeSeekPayload';
 import { describe, expect, it, vi } from 'vitest';
 import { emptyTopicDraft, type CreateTopicInput } from '@/domain/forum/topicComposer';
 import { createNodeSeekTopic, loadNodeSeekTopicCreationContext } from './topicCreation';
@@ -20,15 +20,13 @@ function input(): CreateTopicInput {
 
 describe('NodeSeek topic creation', () => {
   it('loads current account ranks and non-admin categories from the original form config', async () => {
-    const config = Buffer.from(
-      JSON.stringify({
-        user: { rank: 2 },
-        allCategory: [
-          { key: 'tech', cn_text: '技术' },
-          { key: 'admin', cn_text: '管理', adminOnly: true }
-        ]
-      })
-    ).toString('base64');
+    const config = encodeNodeSeekPayload({
+      user: { rank: 2 },
+      allCategory: [
+        { key: 'tech', cn_text: '技术' },
+        { key: 'admin', cn_text: '管理', adminOnly: true }
+      ]
+    });
     const fetcher = vi.fn(
       async () => new Response(`<script>decode('${config}')</script><input name="title" minlength="5" maxlength="80">`)
     );
@@ -42,9 +40,7 @@ describe('NodeSeek topic creation', () => {
   });
 
   it.each([null, '', ' ', false])('rejects a missing or non-numeric rank %j', async (rank) => {
-    const config = Buffer.from(
-      JSON.stringify({ user: { rank }, allCategory: [{ key: 'tech', cn_text: '技术' }] })
-    ).toString('base64');
+    const config = encodeNodeSeekPayload({ user: { rank }, allCategory: [{ key: 'tech', cn_text: '技术' }] });
     const fetcher = vi.fn(async () => new Response(`<script>decode('${config}')</script>`));
     await expect(loadNodeSeekTopicCreationContext({ fetcher, userAgent: 'test' })).rejects.toMatchObject({
       loginRequired: true

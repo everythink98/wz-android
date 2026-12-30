@@ -1,7 +1,12 @@
 import { sourceForForumHost, type Source } from '@/domain/forum/sourceCatalog';
 
-export type BrowserFetchOwner = 'feed' | 'topic' | 'user' | 'search' | 'account' | 'account-overview' | 'write';
+export const ACCOUNT_READ_OWNERS = ['account', 'account-overview'] as const;
+export type BrowserFetchOwner = 'feed' | 'topic' | 'user' | 'search' | 'write' | (typeof ACCOUNT_READ_OWNERS)[number];
 export type BrowserFetchPriority = 'background' | 'foreground' | 'write';
+
+export function isAccountBrowserRead(owner: BrowserFetchOwner | undefined) {
+  return ACCOUNT_READ_OWNERS.some((account) => account === owner);
+}
 
 export type BrowserFallbackPolicy = (url: string, trigger: 'transport' | 'response') => boolean;
 

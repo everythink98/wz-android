@@ -1,31 +1,35 @@
 import { inactiveReadingDependencies } from '../../helpers/reading';
-import { testReadAccess } from '../../helpers/readPlans';
+import { createLoggedInSession, createTestSiteSessionViewModel } from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { cleanup } from '@testing-library/react-native';
-import { pressLabels, pressTexts, act, fireEvent, render, within, waitFor } from '../render';
+import { pressLabels, act, fireEvent, render, within, waitFor } from '../render';
 import React, { useState } from 'react';
 import { Animated, Platform, StyleSheet, View } from 'react-native';
-import { BottomTabBarHeightContext } from '@react-navigation/bottom-tabs';
+import {
+  createNavigationContainerRef,
+  NavigationContainerRefContext,
+  type ParamListBase
+} from '@react-navigation/native';
 import { getNativeAnimatedStyle } from '../nativeHostMocks';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { FeedScreen } from '@/features/feed/FeedScreen';
-import { useFeedController } from '@/features/feed/useFeedController';
+import { FeedRoute, FeedRouteRuntimeProvider, type FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
+import type { RequestReadVerification } from '@/forum/readRecovery';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
+import { RequestCanceledError } from '@/platform/network/request';
 import { appQueryClient } from '@/platform/query/serverState';
 import { defaultScheduler, focusManager, notifyManager } from '@tanstack/react-query';
 import * as secureRandom from '@/platform/android/secureRandom';
 import { htmlResponse, jsonResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { setStartupTimingRecorder, type StartupPhase } from '@/platform/diagnostics/startupTiming';
-import { createTheme } from '@/ui/theme/tokens';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { topicKey } from '@/domain/forum/entityKeys';
 import { defaultFeedFilters } from '@/domain/forum/feedOptions';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
-import * as loadingPlaceholder from '@/ui/controls/ContentLoadingPlaceholder';
 import type { ReadingFilter } from '@/domain/forum/feed';
 import type { Category, FeedFilterState, FeedSource, Source, SourceFeedFilter, Topic } from '@/domain/forum/models';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { layoutEvent } from '../../helpers/nativeEvents';
 import { expectLabels, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
 import { createTestTopic } from '../../helpers/topicFixtures';
@@ -43,7 +47,6 @@ type MockTabViewProps = {
     position: Animated.Value;
     jumpTo: (key: string) => void;
   }) => React.ReactNode;
-  renderLazyPlaceholder?: (input: { route: { key: string } }) => React.ReactNode;
   renderScene: (input: { route: { key: string } }) => React.ReactNode;
 };
 
@@ -51,12 +54,17 @@ let mockTabViewProps: MockTabViewProps | null = null;
 let mockPagerPosition: Animated.Value;
 let mockFlashListMountCount = 0;
 let mockFeedPagerRenders = 0;
-const mockFlashListRenderItemByTopicId = new Map<string, unknown>();
+const mockRefreshLocation = jest.fn<(id: string, top: number) => void>();
 const mockFlashListScrollToOffset = jest.fn<(options: { animated: boolean; offset: number }) => void>();
 const mockActionOpacityTiming = jest.fn<(value: unknown, options?: unknown) => unknown>((value) => value);
 const mockRepeatAnimation = jest.fn((reverse?: boolean) => reverse);
 let mockFeedCellsReady = true;
 let mockReducedMotion = false;
+
+jest.mock('@react-navigation/native', () => ({
+  ...jest.requireActual<typeof import('@react-navigation/native')>('@react-navigation/native'),
+  useScrollToTop: () => undefined
+}));
 
 jest.mock('react-native-reanimated', () => ({
   __esModule: true,
@@ -88,11 +96,9 @@ jest.mock('@shopify/flash-list', () => {
   const ReactModule = require('react') as typeof React;
   const { ScrollView: NativeScrollView, View: NativeView } = require('react-native') as typeof import('react-native');
   return require('../flashListMock').createFlashListMock({
-    includeMappingHelper: (_item: unknown, index: number) => String(index),
     containerComponent: (props: Record<string, any>) => props.renderScrollComponent ?? NativeScrollView,
     onRender: (props: Record<string, any>) => {
       const data: Topic[] = props.data ?? [];
-      if (data[0]) mockFlashListRenderItemByTopicId.set(data[0].id, props.renderItem);
       const [offsetY, setOffsetY] = ReactModule.useState(0);
       ReactModule.useState(() => {
         mockFlashListMountCount += 1;
@@ -131,7 +137,14 @@ jest.mock('@shopify/flash-list', () => {
           testID: props.testID
         },
         handle: {
-          getLayout: () => (data.length && cellsReady ? { isHeightMeasured: true } : undefined),
+          getAbsoluteLastScrollOffset: () => offsetY,
+          getLayout: (index: number) =>
+            data[index] && cellsReady ? { isHeightMeasured: true, y: 100 * index, height: 100 } : undefined,
+          getFirstItemOffset: () => 32,
+          scrollToIndex: ({ index, viewOffset }: { index: number; viewOffset: number }) => {
+            mockRefreshLocation((data[index] as { id: string }).id, viewOffset);
+            setOffsetY(32 + 100 * index - viewOffset);
+          },
           scrollToOffset: (options: { animated: boolean; offset: number }) => {
             mockFlashListScrollToOffset(options);
             setOffsetY(options.offset);
@@ -186,7 +199,6 @@ jest.mock('@/ui/avatar/Avatar', () => require('../avatarSourceFixture'));
 
 const readerData = createEmptyReaderData();
 const defaultEnabledFeedSources = projectContentSourcePreferences(readerData.settings.contentSources).enabledSources;
-const theme = createTheme(readerData.settings);
 const topicStateIndex = createTopicListItemStateIndex(readerData);
 const topic: Topic = createTestTopic('v2ex', '1', {
   title: 'topic',
@@ -201,14 +213,8 @@ const categories: Category[] = [
   { source: 'yaohuo', id: '177', name: '妖火茶馆' }
 ];
 
-function renderFeed(
-  busy: boolean,
-  feedItems: Topic[],
-  overrides: Partial<React.ComponentProps<typeof FeedScreen>> & {
-    enabledFeedSources?: readonly Source[];
-    onManageContentSources?: () => void;
-  } = {}
-) {
+type FeedProps = React.ComponentProps<typeof FeedScreen>;
+function renderFeed(busy: boolean, feedItems: Topic[], overrides: Partial<FeedProps> = {}) {
   return (
     <FeedScreen
       busy={busy}
@@ -240,14 +246,8 @@ function renderFeed(
   );
 }
 
-type FeedProps = React.ComponentProps<typeof FeedScreen>;
 function paginatedFeed(onLoadMore: FeedProps['onLoadMore'], changes: Partial<FeedProps> = {}) {
   return renderFeed(false, [topic], { feedHasMore: true, onLoadMore, ...changes });
-}
-
-function loadedV2ex(id: string, title: string, onFeedSourceChange: FeedProps['onFeedSourceChange']) {
-  const item: Topic = { ...topic, source: 'v2ex', id, title, url: `https://www.v2ex.com/t/${id}` };
-  return renderFeed(false, [item], { feedSource: 'v2ex', onFeedSourceChange });
 }
 
 const defaultControllerSources: Source[] = ['linuxdo'];
@@ -267,9 +267,6 @@ function createTestFeedGateway(
   const userAgent = options.userAgent ?? 'saved';
   return createReadGateway({
     ...inactiveReadingDependencies(),
-    onSessionExpired: () => undefined,
-    requestAccountRecheck: () => undefined,
-    pendingLinuxDoReadRecheck: () => undefined,
     beforeRequest: async () => undefined,
     fetcher,
     anonymousFetcher: fetcher,
@@ -292,12 +289,27 @@ function authenticatedFeedGateway(fetcher: Parameters<typeof createTestFeedGatew
   return createTestFeedGateway(fetcher, { authenticated: true, userAgent: 'test', includeLinuxDoUserAgent: false });
 }
 
-function renderControllerFeed(props: React.ComponentProps<typeof ControllerFeed>) {
-  return render(
+function controllerFeed(props: React.ComponentProps<typeof ControllerFeed>) {
+  return (
     <QueryTestWrapper>
       <ControllerFeed {...props} />
     </QueryTestWrapper>
   );
+}
+
+function renderControllerFeed(props: React.ComponentProps<typeof ControllerFeed>) {
+  return render(controllerFeed(props));
+}
+
+function restoredYaohuoSession() {
+  const session = createLoggedInSession('yaohuo');
+  return createTestSiteSessionViewModel('yaohuo', {
+    ...session,
+    currentUser: { ...session.currentUser, id: '7' },
+    identityTrust: 'unknown',
+    hasConfirmedAccount: false,
+    restoredAccountPending: true
+  });
 }
 
 function captureAnimationFrames() {
@@ -313,81 +325,182 @@ function captureAnimationFrames() {
 
 function ControllerFeed({
   active = true,
+  availableNetwork,
   accountSurfaceActive = false,
+  yaohuoSession = createTestSiteSessionViewModel('yaohuo'),
+  checkRestoredAccount = () => undefined,
   catalogCategories = categories,
+  dispatch = jest.fn(),
   enabledSources = defaultControllerSources,
   gateway,
-  showLinuxDoVerification = () => undefined
+  membership = readerData,
+  requestReadVerification = async () => true
 }: {
   active?: boolean;
+  availableNetwork?: string | null;
   accountSurfaceActive?: boolean;
+  yaohuoSession?: FeedRouteRuntimeValue['account']['sessions']['yaohuo'];
+  checkRestoredAccount?: FeedRouteRuntimeValue['account']['checkRestoredAccount'];
   catalogCategories?: Category[];
+  dispatch?: ReturnType<typeof createNavigationContainerRef<ParamListBase>>['dispatch'];
   enabledSources?: Source[];
-  gateway: ReadGateway;
-  showLinuxDoVerification?: Parameters<typeof useFeedController>[0]['showLinuxDoVerification'];
+  gateway: FeedRouteRuntimeValue['account']['readGateway'];
+  membership?: FeedRouteRuntimeValue['reader']['data'];
+  requestReadVerification?: RequestReadVerification;
 }) {
-  const data = React.useMemo(
-    () => ({
-      ...readerData,
-      settings: {
-        ...readerData.settings,
-        contentSources: readerData.settings.contentSources.map((entry) => ({
-          ...entry,
-          enabled: enabledSources.includes(entry.source)
-        }))
-      }
-    }),
-    [enabledSources]
-  );
-  const controller = useFeedController({
+  const navigation = {
+    ...createNavigationContainerRef<ParamListBase>(),
+    dispatch,
+    isFocused: () => active
+  };
+  const runtime: FeedRouteRuntimeValue = {
     enabledSources,
-    active,
+    availableNetwork,
     catalogCategories,
-    accountSurfaceActive,
     notify: jest.fn(),
-    readerData: data,
-    readerDataLoaded: true,
-    showLinuxDoVerification,
-    showNodeSeekVerification: () => undefined,
-    requestYaohuoVerification: () => undefined,
-    showYaohuoLogin: () => undefined,
-    readGateway: gateway
-  });
-  return renderFeed(controller.feedBusy, controller.shownFeedItems, {
-    active,
-    feedScope: controller.feedScope,
-    newTopics: controller.newTopics,
-    categories: controller.feedCategories,
-    carouselTopics: controller.carouselTopics,
-    categoryFilter: controller.categoryFilter,
-    feedOutcomeKind: controller.feedOutcomeKind,
-    feedRefreshFailed: controller.feedRefreshFailed,
-    feedHasMore: controller.activeFeedState.hasMore,
-    feedManualContinuation: controller.activeFeedState.manualContinuation,
-    feedPage: controller.activeFeedState.page,
-    feedSource: controller.feedSource,
-    feedFilters: controller.feedFilters,
-    feedFilter: controller.feedFilter,
-    enabledFeedSources: controller.enabledFeedSources,
-    failedFeedSources: controller.failedFeedSources,
-    loadMoreFailureSignal: controller.activeFeedState.loadMoreFailureSignal,
-    loadMoreErrorMessage: controller.activeFeedState.loadMoreErrorMessage,
-    loadingMore: controller.activeFeedState.loadingMore,
-    refreshing: controller.activeFeedState.refreshing,
-    readingFilter: controller.readingFilter,
-    onFeedSourceChange: controller.changeFeedSource,
-    onFeedFilterChange: controller.setFeedFilter,
-    onCategoryChange: controller.setCategoryFilter,
-    onReadingFilterChange: controller.setReadingFilter,
-    onLoadMore: controller.loadFeed,
-    onRefresh: controller.refreshFeed,
-    onVerifyLinuxDo: controller.verifyLinuxDoFeed
-  });
+    onInitialContentReady: jest.fn(),
+    reader: { data: membership, loaded: true },
+    topicStateIndex: createTopicListItemStateIndex({ ...membership, settings: readerData.settings }),
+    account: {
+      accountSurfaceActive,
+      sessions: { yaohuo: yaohuoSession },
+      checkRestoredAccount,
+      readGateway: gateway,
+      requestReadVerification,
+      showYaohuoLogin: () => undefined
+    }
+  };
+  return (
+    <NavigationContainerRefContext.Provider value={navigation}>
+      <FeedRouteRuntimeProvider value={runtime}>
+        <FeedRoute />
+      </FeedRouteRuntimeProvider>
+    </NavigationContainerRefContext.Provider>
+  );
 }
 
 describe('feed initial content readiness', () => {
   // Unmount the real tab bar before RNTL's automatic cleanup yields to its pending list batch.
   afterEach(cleanup);
+
+  it('checks the sole Yaohuo feed after restore and leaves a failed check to manual retry', async () => {
+    const enabledSources: Source[] = ['yaohuo'];
+    const fetcher = jest.fn<() => Promise<Response>>();
+    const gateway = createTestFeedGateway(fetcher, { enabledSources, authenticated: true, identityTrust: 'unknown' });
+    const checkRestoredAccount = jest.fn<FeedRouteRuntimeValue['account']['checkRestoredAccount']>();
+    const restored = restoredYaohuoSession();
+    const props = { enabledSources, gateway, checkRestoredAccount };
+    const view = await renderControllerFeed(props);
+    const update = (yaohuoSession: typeof restored, accountSurfaceActive = false) =>
+      view.rerender(
+        <QueryTestWrapper>
+          <ControllerFeed {...props} yaohuoSession={yaohuoSession} accountSurfaceActive={accountSurfaceActive} />
+        </QueryTestWrapper>
+      );
+    await update(restored, true);
+    expect(checkRestoredAccount).not.toHaveBeenCalled();
+    await update(restored);
+    expect(view.queryByText('主题读取失败，请重试')).toBeNull();
+    await update({ ...restored });
+    expect(checkRestoredAccount.mock.calls).toEqual([['yaohuo']]);
+    const failed = { ...restored, restoredAccountPending: undefined, lastError: '核对失败' };
+    await update(failed);
+    await update({ ...failed });
+    expect(view.getByText('暂时无法确认妖火登录状态')).toBeTruthy();
+    expect(checkRestoredAccount).toHaveBeenCalledTimes(1);
+    await fireEvent.press(await view.findByRole('button', { name: '重试' }));
+    expect(checkRestoredAccount.mock.calls).toEqual([['yaohuo'], ['yaohuo', 'retry']]);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('checks restored Yaohuo during aggregate loading and joins it on an explicit refresh', async () => {
+    const enabledSources: Source[] = ['v2ex', 'yaohuo'];
+    const fetcher = jest.fn(async (url: string) =>
+      url.includes('yaohuo.me')
+        ? htmlResponse('<div class="listdata"><a href="/bbs-2.html">妖火主题</a></div>')
+        : htmlResponse('<div class="cell item"><a class="topic-link" href="/t/901#reply0">公开主题</a></div>')
+    );
+    const restored = restoredYaohuoSession();
+    const session = createLoggedInSession('yaohuo', { currentUser: restored.currentUser });
+    const check = Promise.withResolvers<{ status: 'same'; session: typeof session }>();
+    const checkRestoredAccount = jest.fn(() => check.promise);
+    const screen = (yaohuoSession: typeof restored) => {
+      const gateway = createTestFeedGateway(fetcher, {
+        enabledSources,
+        authenticated: true,
+        identityTrust: yaohuoSession.identityTrust
+      });
+      return (
+        <QueryTestWrapper>
+          <ControllerFeed {...{ gateway, enabledSources, checkRestoredAccount, yaohuoSession }} />
+        </QueryTestWrapper>
+      );
+    };
+    const view = await render(screen(restored));
+    await view.findByText('公开主题');
+    expect(checkRestoredAccount.mock.calls).toEqual([['yaohuo']]);
+    await view.rerender(screen({ ...restored, restoredAccountPending: undefined, isVerifying: true }));
+    const reads = () => fetcher.mock.calls.filter(([url]) => url.includes('yaohuo.me'));
+    expect(reads()).toHaveLength(0);
+    let refresh: Promise<void> | undefined;
+    await act(async () => {
+      refresh = view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.onRefresh();
+    });
+    try {
+      expect(checkRestoredAccount.mock.calls).toEqual([['yaohuo']]);
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+      expect(reads()).toHaveLength(0);
+    } finally {
+      await act(async () => {
+        check.resolve({ status: 'same', session });
+        await refresh;
+      });
+    }
+    await view.rerender(screen(createTestSiteSessionViewModel('yaohuo', session)));
+    await view.findByText('妖火主题');
+    expect(reads()).toHaveLength(1);
+    expect(checkRestoredAccount).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])(
+    'keeps the actual visible post and its inset when a pull finishes below the top (present %s)',
+    async (present) => {
+      mockRefreshLocation.mockClear();
+      const enabledSources: Source[] = ['v2ex'];
+      const pending = Promise.withResolvers<Response>();
+      const page = (ids: number[]) =>
+        htmlResponse(
+          ids
+            .map((id) => `<div class="cell item"><a class="topic-link" href="/t/${id}#reply0">主题第${id}条</a></div>`)
+            .join('')
+        );
+      const fetcher = jest.fn(() => pending.promise).mockResolvedValueOnce(page([1, 2, 3]));
+      const view = await renderControllerFeed({
+        gateway: createTestFeedGateway(fetcher, { enabledSources }),
+        enabledSources
+      });
+      await view.findByText('主题第2条');
+      const list = () => view.getByLabelText('列表，支持下拉刷新');
+      let refresh: Promise<void> | undefined;
+      await act(async () => {
+        refresh = list().props.refreshControl.props.onRefresh();
+      });
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+      await fireEvent.scroll(list(), scrollEvent(147));
+      await act(async () => {
+        pending.resolve(page(present ? [4, 1, 2, 3] : [4, 1, 3]));
+        await refresh;
+      });
+      if (present) {
+        await view.findByText('主题第4条');
+        expect(mockRefreshLocation.mock.calls).toEqual([['2', -15]]);
+      } else {
+        expect(view.queryByText('主题第4条')).toBeNull();
+        expect(view.getByText('主题第2条')).toBeTruthy();
+        expect(mockRefreshLocation).not.toHaveBeenCalled();
+      }
+    }
+  );
 
   it('reports the first painted posts while other aggregate sources are still pending', async () => {
     const onInitialContentReady = jest.fn();
@@ -415,119 +528,333 @@ describe('feed initial content readiness', () => {
     }
   });
 
+  it('numbers successive displayed pages while draining one NodeSeek response', async () => {
+    const enabledSources: Source[] = ['nodeseek'];
+    const rows = Array.from(
+      { length: 61 },
+      (_, i) =>
+        `<li class="post-list-item"><div class="post-title"><a href="/post-${i + 1}-1">第 ${i + 1} 帖</a></div><span class="info-last-comment-time"><time datetime="2026-10-01T00:00:00Z"></time></span></li>`
+    );
+    const fetcher = jest.fn(async () => htmlResponse(`<ul class="post-list">${rows.join('')}</ul>`));
+    const gateway = createTestFeedGateway(fetcher, { enabledSources });
+    const getFeed = jest.spyOn(gateway, 'getFeed');
+    const view = await renderControllerFeed({ enabledSources, gateway });
+    await fireEvent.press(view.getByTestId('feed-source-nodeseek'));
+    await view.findByText('第 30 帖');
+    expect(view.queryByText('第 31 帖')).toBeNull();
+    const reads = fetcher.mock.calls.length;
+    await fireEvent.press(view.getByRole('button', { name: '加载第 2 页' }));
+    await view.findByText('第 60 帖');
+    expect(view.queryByText('第 61 帖')).toBeNull();
+    await fireEvent.press(view.getByRole('button', { name: '加载第 3 页' }));
+    await view.findByText('第 61 帖');
+    expect(fetcher).toHaveBeenCalledTimes(reads);
+    expect(
+      getFeed.mock.calls
+        .filter(([input]) => input.source === 'nodeseek')
+        .map(([{ page, cursor }]) => [
+          page,
+          typeof cursor === 'object' && cursor?.kind === 'remainder' ? cursor.items.length : 0
+        ])
+    ).toEqual([
+      [1, 0],
+      [1, 31],
+      [1, 1]
+    ]);
+  });
+
+  it('recovers an empty first screen on a new connection, even if the old network fails late', async () => {
+    const enabledSources: Source[] = ['v2ex'];
+    const pending = Promise.withResolvers<Response>();
+    const fetcher = jest
+      .fn<() => Promise<Response>>()
+      .mockImplementationOnce(() => pending.promise)
+      .mockRejectedValueOnce(new TypeError('Network request failed'))
+      .mockImplementation(async () =>
+        htmlResponse('<div class="cell item"><a class="topic-link" href="/t/901#reply0">联网后可阅读</a></div>')
+      );
+    const gateway = createTestFeedGateway(fetcher, { enabledSources });
+    const screen = (availableNetwork: string | null) => controllerFeed({ enabledSources, gateway, availableNetwork });
+    const view = await render(screen('wifi'));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    for (const network of ['mobile', 'wifi', 'mobile']) await view.rerender(screen(network));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await act(async () => pending.reject(new TypeError('Network request failed')));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    await view.findByRole('button', { name: '重试' });
+    await view.rerender(screen('mobile'));
+    await view.rerender(screen(null));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await view.rerender(screen('mobile'));
+    await view.findByText('联网后可阅读');
+    await view.rerender(screen('wifi'));
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it('waits for the foreground to replace a timed-out first read when the network becomes ready', async () => {
+    const enabledSources: Source[] = ['v2ex'];
+    const gateway = createTestFeedGateway(
+      async () =>
+        htmlResponse('<div class="cell item"><a class="topic-link" href="/t/901#reply0">恢复后的首页</a></div>'),
+      { enabledSources }
+    );
+    const getFeed = jest.spyOn(gateway, 'getFeed').mockResolvedValueOnce({
+      items: [],
+      errors: { v2ex: { kind: 'ordinary', reason: 'preparation_timeout', message: '读取准备超时', retryable: true } }
+    });
+    const screen = (availableNetwork: string | null) => controllerFeed({ enabledSources, gateway, availableNetwork });
+    const view = await render(screen(null));
+    try {
+      await view.findByRole('button', { name: '重试' });
+      await act(async () => focusManager.setFocused(false));
+      await view.rerender(screen('wifi'));
+      expect(getFeed).toHaveBeenCalledTimes(1);
+      await act(async () => focusManager.setFocused(true));
+      await view.findByText('恢复后的首页');
+      expect(getFeed).toHaveBeenCalledTimes(2);
+    } finally {
+      focusManager.setFocused(undefined);
+    }
+  });
+
+  it.each(['canceled', 'parse'] as const)(
+    'does not replay a %s read or a failed user retry on a network change',
+    async (reason) => {
+      const enabledSources: Source[] = ['v2ex'];
+      const fetcher = jest
+        .fn<() => Promise<Response>>()
+        .mockImplementationOnce(async () => {
+          if (reason === 'canceled') throw new RequestCanceledError();
+          return htmlResponse('<div id="Main"></div>');
+        })
+        .mockRejectedValue(new TypeError('Network request failed'));
+      const gateway = createTestFeedGateway(fetcher, { enabledSources });
+      const screen = (availableNetwork: string) => controllerFeed({ enabledSources, gateway, availableNetwork });
+      const view = await render(screen('wifi'));
+      await view.findByRole('button', { name: '重试' });
+      await view.rerender(screen('mobile'));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      await fireEvent.press(view.getByRole('button', { name: '重试' }));
+      await view.findByRole('button', { name: '重试' });
+      await view.rerender(screen('wifi'));
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it.each([
+    { enabledSources: ['nodeseek', 'v2ex'] },
+    { enabledSources: ['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] }
+  ] satisfies { enabledSources: Source[] }[])(
+    'keeps a full page and continuation when V2EX returns an empty shell among $enabledSources (FEED-01/04)',
+    async ({ enabledSources }) => {
+      const fetcher = jest.fn(async (input: string) => {
+        const url = new URL(input);
+        const following = url.searchParams.has('page') || url.pathname === '/page-2';
+        const ids = Array.from({ length: 30 }, (_, index) => (following ? 31 : 1) + index);
+        if (url.hostname === 'www.v2ex.com') return htmlResponse('<div id="Main"></div>');
+        if (url.hostname === 'linux.do') {
+          if (url.pathname === '/filter.json') return jsonResponse({ topic_list: { topics: [] } });
+          const topics = ids.map((i) => ({
+            id: i,
+            title: `L#${i}`,
+            created_at: '2026-05-20T00:00:00Z',
+            posts_count: 1
+          }));
+          return jsonResponse({
+            topic_list: { topics, more_topics_url: following ? null : '/latest?order=created&page=1' }
+          });
+        }
+        if (url.hostname === 'www.yaohuo.me') {
+          return htmlResponse(
+            ids.map((i) => `<div class="listdata"><a href="/bbs-${i}.html">Y#${i}</a></div>`).join('') +
+              (following ? '' : '<a href="/bbs/book_list.aspx?action=new&page=2">下一页</a>')
+          );
+        }
+        return htmlResponse(
+          ids
+            .map(
+              (i) => `<li class="post-list-item"><div class="post-title"><a href="/post-${i}-1">N#${i}</a></div></li>`
+            )
+            .join('') + (following ? '' : '<a href="/page-2">下一页</a>')
+        );
+      });
+      const gateway = createTestFeedGateway(fetcher, { enabledSources, authenticated: true });
+      const view = await renderControllerFeed({ enabledSources, gateway });
+      await view.findByTestId('feed-outcome-partial-all-default');
+      const rows = () => view.getAllByText(/^[NLY]#\d+$/).map((node) => node.props.children);
+      expect(rows()).toHaveLength(30);
+      expect(view.getByRole('button', { name: '重试 V2EX' })).toBeTruthy();
+      expect(view.queryByText('已经到底了')).toBeNull();
+      await fireEvent.press(view.getByRole('button', { name: '加载第 2 页' }));
+      await waitFor(() => expect(new Set(rows()).size).toBe(60));
+      expect(fetcher.mock.calls.filter(([url]) => url.includes('v2ex.com'))).toHaveLength(1);
+    }
+  );
+
+  it.each([false, true])(
+    'interleaves on the first and second pull, first pull before settlement=%s (FEED-01/04)',
+    async (early) => {
+      const enabledSources: Source[] = ['nodeseek', 'v2ex'];
+      const ids = [1, 2, 3];
+      const wait = Promise.withResolvers<void>();
+      let reads = 0;
+      const gateway = createTestFeedGateway(
+        async (input) => {
+          if (input.includes('nodeseek.com')) {
+            if (++reads === 1) await wait.promise;
+            return htmlResponse(
+              ids
+                .map(
+                  (i) =>
+                    `<li class="post-list-item"><div class="post-title"><a href="/post-${i}-1">N#${i}</a></div><span class="info-last-comment-time"><time datetime="2026-10-01T00:00:00Z"></time></span></li>`
+                )
+                .join('')
+            );
+          }
+          return htmlResponse(
+            ids.map((i) => `<div class="cell item"><a class="topic-link" href="/t/${i}">V#${i}</a></div>`).join('')
+          );
+        },
+        { enabledSources }
+      );
+      const view = await renderControllerFeed({ enabledSources, gateway });
+      await view.findByText('V#1');
+      const titles = () => view.getAllByText(/^[NV]#\d+$/).map((node) => node.props.children);
+      expect(titles()).toEqual(['V#1', 'V#2', 'V#3']);
+      if (!early) {
+        await act(async () => wait.resolve());
+        await view.findByText('N#1');
+        expect(titles().slice(0, 3)).toEqual(['V#1', 'V#2', 'V#3']);
+      }
+      for (let pull = 0; pull < 2; pull++) {
+        await act(async () => view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.onRefresh());
+        if (early && !pull) await act(async () => wait.resolve());
+        await waitFor(() => expect(titles()).toEqual(['N#1', 'V#1', 'N#2', 'V#2', 'N#3', 'V#3']));
+        expect(reads).toBe(pull + 2);
+      }
+    }
+  );
+
+  it('keeps one verification action and an independent retry after closing linux.do verification (FEED-04)', async () => {
+    const enabledSources: Source[] = ['linuxdo', 'nodeseek', 'v2ex'];
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
+    const linuxDoRequest = jest.fn(() => htmlResponse('<title>Just a moment...</title>', { status: 403 }));
+    let ready = false;
+    const gateway = createTestFeedGateway(
+      async (input) => {
+        if (input.includes('linux.do')) return linuxDoRequest();
+        if (input.includes('nodeseek.com')) {
+          return ready
+            ? htmlResponse(
+                '<li class="post-list-item"><div class="post-title"><a href="/post-711-1">NS 已恢复</a></div></li>'
+              )
+            : new Response('', { status: 503 });
+        }
+        return htmlResponse('<div class="cell item"><a class="topic-link" href="/t/1">仍可阅读</a></div>');
+      },
+      { enabledSources, authenticated: true }
+    );
+    const view = await renderControllerFeed({ enabledSources, gateway, requestReadVerification });
+    await view.findByRole('button', { name: '验证 linux.do' });
+    expect(view.getByText('仍可阅读')).toBeTruthy();
+    expect(view.queryByRole('button', { name: /重试.*linux.do|linux.do.*重试/ })).toBeNull();
+    const before = linuxDoRequest.mock.calls.length;
+    ready = true;
+    await fireEvent.press(view.getByRole('button', { name: '重试 NodeSeek' }));
+    await view.findByText('NS 已恢复');
+    expect(linuxDoRequest).toHaveBeenCalledTimes(before);
+    expect(view.queryByRole('button', { name: '重试 NodeSeek' })).toBeNull();
+    await fireEvent.press(view.getByRole('button', { name: '验证 linux.do' }));
+    expect(requestReadVerification).toHaveBeenLastCalledWith(
+      'linuxdo',
+      expect.any(String),
+      expect.objectContaining({ explicit: true })
+    );
+  });
+
+  it('offers one local account action without replacing available posts or opening login automatically', async () => {
+    const onAction = jest.fn();
+    const accountRecovery = { message: '登录妖火后查看', actionLabel: '登录妖火', onAction };
+    const view = await render(
+      renderFeed(false, [], { feedSource: 'yaohuo', feedOutcomeKind: 'auth', accountRecovery })
+    );
+    expect(view.getByText('登录妖火后查看')).toBeTruthy();
+    expect(view.queryByRole('button', { name: '重试' })).toBeNull();
+    expect(onAction).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByRole('button', { name: '登录妖火' }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    await view.rerender(
+      renderFeed(false, [topic], {
+        feedOutcomeKind: 'partial',
+        failedFeedSources: ['yaohuo'],
+        accountRecovery: { ...accountRecovery, message: '暂时无法确认妖火登录状态', actionLabel: '重试' }
+      })
+    );
+    expect(view.getByText(topic.title)).toBeTruthy();
+    expect(view.queryByRole('button', { name: '前往 妖火 重试' })).toBeNull();
+    await fireEvent.press(view.getByRole('button', { name: '重试' }));
+    expect(onAction).toHaveBeenCalledTimes(2);
+  });
+
   it('offers a retry for the failed source while keeping the successful aggregate posts visible', async () => {
     const enabledSources: Source[] = ['v2ex', 'linuxdo'];
     const available = { ...topic, source: 'v2ex' as const, id: '471', title: 'V2EX 仍可阅读' };
     const recovered = { ...topic, source: 'linuxdo' as const, id: '472', title: 'L 站重试成功' };
-    const getFeed = jest.fn<ReadGateway['getFeed']>(async ({ source }) =>
-      source === 'all'
-        ? {
-            items: [available],
-            hasMore: false,
-            nextPage: null,
-            errors: { linuxdo: { kind: 'ordinary', message: 'Connection reset', retryable: true } }
-          }
-        : { items: [recovered], hasMore: false, nextPage: null, errors: {} }
-    );
-    const fetcher = jest.fn(async () => new Response('{}'));
-    const gateway = {
-      ...createTestFeedGateway(fetcher, { enabledSources }),
-      getFeed
-    };
-    const view = await renderControllerFeed({ enabledSources, gateway });
-    await waitFor(() => expect(view.getByText(available.title)).toBeTruthy());
-    await fireEvent.press(view.getByRole('button', { name: '前往 linux.do 重试' }));
-    await waitFor(() => expect(view.getByText(recovered.title)).toBeTruthy());
-    expect(getFeed.mock.calls.map(([request]) => request.source)).toEqual(['all', 'linuxdo']);
-  });
-
-  it.each(['initial', 'pull-to-refresh'] as const)('keeps linux.do verify & paging on %s block', async (trigger) => {
-    appQueryClient.clear();
-    const sources: Source[] = ['v2ex', 'linuxdo'];
-    const p1: Topic = { ...topic, source: 'v2ex', id: `${trigger}-1`, title: 'V2EX 第一页可读' };
-    const p2: Topic = { ...p1, id: `${trigger}-2`, title: 'V2EX 第二页可读' };
-    const ld: Topic = { ...p1, source: 'linuxdo', id: 'agg-ld', title: 'L站恢复', url: 'https://linux.do/t/1' };
-    const err = { linuxdo: { kind: 'verification-required' as const, message: '验证', verificationRequired: true } };
-    const pg = (items: Topic[], extra = {}) => ({ items, errors: {}, hasMore: false, nextPage: null, ...extra });
-    const more = (nextPage: number) => ({ hasMore: true, nextPage, nextCursor: `c${nextPage}` });
-    const vs = { validSources: sources };
-    const init = trigger === 'initial';
-    let phase: 'initial' | 'blocked' | 'recovered' = init ? 'blocked' : 'initial';
-    const getFeed = jest.fn<ReadGateway['getFeed']>(async ({ source, page = 1 }) => {
-      expect(source).toBe('all');
-      if (page === 2) return pg([p2], { ...more(3), errors: init ? err : {}, validSources: init ? ['v2ex'] : [] });
-      if (phase === 'initial') return pg([p1], { ...more(2), ...vs });
-      if (phase === 'blocked')
-        return pg(init ? [p1] : [], { errors: err, validSources: init ? ['v2ex'] : [], ...(init ? more(2) : {}) });
-      return pg([p1, ld], vs);
+    let ready = false;
+    const fetcher = jest.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.hostname === 'www.v2ex.com')
+        return htmlResponse(`<div class="cell item"><a class="topic-link" href="/t/471">${available.title}</a></div>`);
+      if (!ready) throw new TypeError('Network request failed');
+      const rows = url.searchParams.has('order')
+        ? [{ id: 472, title: recovered.title, created_at: '2026-05-21T00:00:00Z', posts_count: 1 }]
+        : [];
+      return jsonResponse({ topic_list: { topics: rows } });
     });
-    const show = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const plan = {
-      state: 'ready',
-      sessionEpoch: 0,
-      lane: 'public',
-      transport: 'native-no-cookie',
-      cacheScope: 'public:omit'
-    } as const;
-    const gw = {
-      getFeed,
-      ...testReadAccess((source, operation) => ({ source, operation, ...plan }))
-    } as unknown as ReadGateway;
-    const view = await renderControllerFeed({ enabledSources: sources, gateway: gw, showLinuxDoVerification: show });
-    const { getByRole, getByTestId, getByText, queryByTestId, queryByText } = view;
-    try {
-      await waitFor(() => expect(getByText(p1.title)).toBeTruthy());
-      if (!init) {
-        expect(queryByTestId('feed-verify-linuxdo')).toBeNull();
-        expect(getByRole('button', { name: '加载第 2 页' })).toBeEnabled();
-        phase = 'blocked';
-        await act(async () => view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.onRefresh());
-      }
-      await waitFor(() => expect(getByTestId('feed-outcome-partial-all-default')).toBeTruthy());
-      await waitFor(() => expect(show).toHaveBeenCalledTimes(1));
-      const autoRecovery = show.mock.calls[0]?.[1];
-      expect([
-        autoRecovery?.explicit,
-        Boolean(autoRecovery?.dismissalGroup),
-        queryByText('需要登录或验证，请完成后重试。')
-      ]).toEqual([undefined, true, null]);
-      expect([getByText(p1.title), getByRole('button', { name: '验证 linux.do' })]).toHaveLength(2);
-      expect(getByRole('button', { name: '加载第 2 页' })).toBeEnabled();
-      await fireEvent.press(getByRole('button', { name: '加载第 2 页' }));
-      await waitFor(() => expect(getByText(p2.title)).toBeTruthy());
-      expect(getByRole('button', { name: '加载第 3 页' })).toBeEnabled();
-      expect([getByTestId('feed-outcome-partial-all-default'), getByTestId('feed-verify-linuxdo')]).toHaveLength(2);
-      expect(show).toHaveBeenCalledTimes(1);
-      await act(async () => view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.onRefresh());
-      await waitFor(() => expect(show).toHaveBeenCalledTimes(2));
-      expect(show.mock.calls[1]?.[1]?.explicit).toBeUndefined();
-      expect(show.mock.calls[1]?.[1]?.dismissalGroup).not.toBe(autoRecovery?.dismissalGroup);
-      phase = 'recovered';
-      await fireEvent.press(getByTestId('feed-verify-linuxdo'));
-      expect(getByTestId('feed-source-all').props.accessibilityState).toMatchObject({ selected: true });
-      const recovery = show.mock.calls[2]?.[1];
-      expect([show.mock.calls.length, recovery?.explicit]).toEqual([3, true]);
-      await act(async () => expect(await recovery?.resume()).toBe('completed'));
-      await waitFor(() => expect([getByText(ld.title), getByTestId('feed-outcome-data-all-default')]).toHaveLength(2));
-      expect(getByTestId('feed-source-all').props.accessibilityState).toMatchObject({ selected: true });
-      expect(queryByTestId('feed-verify-linuxdo')).toBeNull();
-    } finally {
-      await view.unmount();
-      appQueryClient.clear();
-    }
+    const gateway = createTestFeedGateway(fetcher, { enabledSources });
+    const view = await renderControllerFeed({ enabledSources, gateway, availableNetwork: 'wifi' });
+    await waitFor(() => expect(view.getByText(available.title)).toBeTruthy());
+    await view.rerender(controllerFeed({ enabledSources, gateway, availableNetwork: 'mobile' }));
+    ready = true;
+    await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
+    await waitFor(() => expect(view.getByText(recovered.title)).toBeTruthy());
+    expect(within(view.getByTestId('feed-topic-first')).getByText(available.title)).toBeTruthy();
+    expect(view.queryByRole('button', { name: '重试 linux.do' })).toBeNull();
+    expect(fetcher.mock.calls.filter(([url]) => url.includes('v2ex.com'))).toHaveLength(1);
   });
 
-  it('coexists linux.do verification button with sibling retries and preserves filter-empty copy', async () => {
-    const [onVerifyLinuxDo, onFeedSourceChange] = [jest.fn(), jest.fn()];
-    const partial = { feedOutcomeKind: 'partial' as const, onVerifyLinuxDo };
-    const opts = { ...partial, failedFeedSources: ['nodeseek'] as Source[], onFeedSourceChange };
-    const view = await render(renderFeed(false, [topic], opts));
-    expect(view.getByRole('button', { name: '前往 NodeSeek 重试' })).toBeTruthy();
-    await fireEvent.press(view.getByTestId('feed-verify-linuxdo'));
-    expect([onVerifyLinuxDo.mock.calls.length, onFeedSourceChange.mock.calls.length]).toEqual([1, 0]);
-    await view.rerender(renderFeed(false, [], { ...partial, readingFilter: 'unread' }));
-    expect(view.queryByText('需要登录或验证，请完成后重试。')).toBeNull();
-    expect([view.getByText('当前筛选没有匹配主题'), view.getByTestId('feed-verify-linuxdo')]).toHaveLength(2);
+  it('retries only the chosen source after leaving Feed, preserving earlier posts and their cursor (FEED-04)', async () => {
+    const enabledSources: Source[] = ['v2ex', 'nodeseek'];
+    let ready = false;
+    const fetcher = jest.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.hostname === 'www.nodeseek.com') {
+        if (!ready) return new Response('', { status: 503 });
+        return htmlResponse(
+          '<li class="post-list-item"><div class="post-title"><a href="/post-42-1">NS 已恢复</a></div></li>'
+        );
+      }
+      if (url.pathname === '/recent')
+        return htmlResponse('<div class="cell item"><a class="topic-link" href="/t/32">V2EX 后页</a></div>');
+      if (ready) return new Response('', { status: 503 });
+      return htmlResponse(
+        '<div class="cell item"><a class="topic-link" href="/t/31">V2EX 原帖</a></div><a href="/recent">更多</a>'
+      );
+    });
+    const gateway = createTestFeedGateway(fetcher, { enabledSources });
+    const props = { enabledSources, gateway };
+    const view = await renderControllerFeed(props);
+    await view.findByRole('button', { name: '重试 NodeSeek' });
+    await view.rerender(controllerFeed({ ...props, active: false }));
+    await view.rerender(controllerFeed(props));
+    ready = true;
+    await fireEvent.press(view.getByRole('button', { name: '重试 NodeSeek' }));
+    await view.findByText('NS 已恢复');
+    expect(view.getByText('V2EX 原帖')).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([url]) => url.includes('v2ex.com'))).toHaveLength(1);
+    await fireEvent.press(view.getByRole('button', { name: '加载第 2 页' }));
+    await view.findByText('V2EX 后页');
+    expect(fetcher.mock.calls.filter(([url]) => url.includes('nodeseek.com'))).toHaveLength(2);
   });
 
   it.each(['unavailable', 'verification'] as const)(
@@ -549,16 +876,19 @@ describe('feed initial content readiness', () => {
           }
         });
       });
-      const showLinuxDoVerification = jest.fn<Parameters<typeof useFeedController>[0]['showLinuxDoVerification']>();
+      const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
       const gateway = createTestFeedGateway(fetcher, { authenticated: true });
-      const view = await renderControllerFeed({ gateway, showLinuxDoVerification });
+      const view = await renderControllerFeed({ gateway, requestReadVerification, availableNetwork: 'wifi' });
       const message = failure === 'verification' ? '需要登录或验证，请完成后重试。' : '主题读取失败，请重试。';
       try {
         await waitFor(() => expect(view.getByText(message)).toBeTruthy());
         expectNoTexts(view, '暂无主题', '当前筛选没有匹配主题');
-        if (failure === 'verification') expect(showLinuxDoVerification).toHaveBeenCalled();
-        else expect(showLinuxDoVerification).not.toHaveBeenCalled();
+        if (failure === 'verification')
+          expect(requestReadVerification).toHaveBeenCalledWith('linuxdo', expect.any(String), expect.any(Object));
+        else expect(requestReadVerification).not.toHaveBeenCalled();
         const initialRequests = fetcher.mock.calls.length;
+        await view.rerender(controllerFeed({ gateway, requestReadVerification, availableNetwork: 'mobile' }));
+        expect(fetcher).toHaveBeenCalledTimes(initialRequests);
         failing = false;
         await fireEvent.press(view.getByRole('button', { name: '重试' }));
         await waitFor(() => expect(view.getByText('重试后的最新主题')).toBeTruthy());
@@ -580,48 +910,14 @@ describe('feed initial content readiness', () => {
       }
     }
   );
-
-  it.each(['success', 'failure'] as const)(
-    'keeps the controller-driven list mounted through a pending cold filter and %s',
-    async (outcome) => {
-      appQueryClient.clear();
-      const pending = Promise.withResolvers<Response>();
-      const response = (title: string) =>
-        Response.json({
-          topic_list: { topics: [{ id: 1, title, slug: 'sample', created_at: '2026-05-20T00:00:00Z', posts_count: 1 }] }
-        });
-      const urls: string[] = [];
-      const fetcher = async (url: string) => {
-        urls.push(url);
-        return url.includes('/new.json') ? pending.promise : response('真实初始主题');
-      };
-      const gateway = authenticatedFeedGateway(fetcher);
-      const view = await renderControllerFeed({ gateway });
-      await waitFor(() => expect(view.getByText('真实初始主题')).toBeTruthy());
-      await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
-      await waitFor(() => expect(view.getByText('真实初始主题')).toBeTruthy());
-      const mounts = mockFlashListMountCount;
-      await fireEvent.press(view.getByLabelText('列表筛选'));
-      await fireEvent.press(view.getByText('话题'));
-      await waitFor(() => expect(urls.some((url) => url.includes('/new.json'))).toBe(true));
-      expect(view.queryByText('真实初始主题')).toBeNull();
-      expect(mockFlashListMountCount).toBe(mounts);
-      await act(async () =>
-        pending.resolve(outcome === 'success' ? response('新筛选结果') : new Response('unavailable', { status: 503 }))
-      );
-      if (outcome === 'success') await waitFor(() => expect(view.getByText('新筛选结果')).toBeTruthy());
-      else await waitFor(() => expect(view.getByTestId('feed-empty-state')).toBeTruthy());
-      expect(mockFlashListMountCount).toBe(mounts);
-      await view.unmount();
-      appQueryClient.clear();
-    }
-  );
   it.each(['data', 'error'] as const)(
     'retains the list host during a cold same-source filter ending in %s',
     async (outcome) => {
       const initial = { feedSource: 'linuxdo' as const, enabledFeedSources: ['linuxdo'] as const };
       const view = await render(renderFeed(false, [{ ...topic, source: 'linuxdo' }], initial));
       const mounts = mockFlashListMountCount;
+      const host = view.getByLabelText('列表，支持下拉刷新');
+      const onRefresh = jest.fn();
       mockFeedCellsReady = false;
       const filtered = () => ({ ...initial, feedFilters: { ...defaultFeedFilters, linuxdo: 'new-topics' as const } });
       await view.rerender(renderFeed(true, [], filtered()));
@@ -629,7 +925,8 @@ describe('feed initial content readiness', () => {
       const settled = () =>
         renderFeed(false, outcome === 'data' ? [{ ...topic, source: 'linuxdo', title: 'new result' }] : [], {
           ...filtered(),
-          feedOutcomeKind: outcome
+          feedOutcomeKind: outcome,
+          onRefresh
         });
       await view.rerender(settled());
       expect(mockFlashListMountCount).toBe(mounts);
@@ -640,22 +937,13 @@ describe('feed initial content readiness', () => {
         await view.rerender(settled());
         expect(scene.getByText('new result')).toBeVisible();
         expect(scene.queryByLabelText('加载中')).toBeNull();
+      } else {
+        expect(view.getByLabelText('列表，支持下拉刷新')).toBe(host);
+        await fireEvent.press(view.getByRole('button', { name: '重试' }));
+        expect(onRefresh).toHaveBeenCalledTimes(1);
       }
     }
   );
-  it.each(['empty', 'error', 'auth', 'disabled'] as const)('does not count %s as visible posts', async (outcome) => {
-    const phases: StartupPhase[] = [];
-    setStartupTimingRecorder((phase) => phases.push(phase));
-    const view = await render(
-      renderFeed(false, outcome === 'disabled' ? [topic] : [], {
-        ...(outcome === 'disabled' ? { enabledFeedSources: [] } : { feedOutcomeKind: outcome })
-      })
-    );
-    expect(phases).toEqual([]);
-    await fireEvent(view.getByTestId('feed-empty-state'), 'layout');
-    await fireEvent(view.getByTestId('feed-empty-state'), 'layout');
-    expect(phases).toEqual([outcome === 'error' || outcome === 'auth' ? 'feed-error' : 'feed-empty', 'feed-terminal']);
-  });
 
   it('reports empty readiness once after the actual empty state has laid out', async () => {
     const onInitialContentReady = jest.fn();
@@ -722,18 +1010,6 @@ function FeedFilterHarness() {
   });
 }
 
-function FeedSortHarness({ onFilterChange }: { onFilterChange: (filter: SourceFeedFilter) => void }) {
-  const [filter, setFilter] = useState<SourceFeedFilter>('postTime');
-  return renderFeed(false, [{ ...topic, source: 'nodeseek' }], {
-    feedFilter: filter,
-    feedSource: 'nodeseek',
-    onFeedFilterChange: (value) => {
-      onFilterChange(value);
-      setFilter(value);
-    }
-  });
-}
-
 function scrollEvent(y: number, contentHeight = 3000, viewportHeight = 1000) {
   return {
     nativeEvent: {
@@ -747,12 +1023,12 @@ function scrollEvent(y: number, contentHeight = 3000, viewportHeight = 1000) {
 describe('Feed loading', () => {
   async function openLatestFeed() {
     appQueryClient.clear();
-    const items = [createTestTopic('linuxdo', '1', { title: '原有主题' })];
-    const watch = jest.fn<ReadGateway['watchLinuxDoNewTopics']>();
-    const load = jest.fn(async () => ({
-      items: [createTestTopic('linuxdo', '41', { title: '确认可见' })],
-      errors: {}
-    }));
+    const items = [createTestTopic('linuxdo', '1', { title: '原有主题', createdAt: '2026-08-14T00:00:00Z' })];
+    const visible = createTestTopic('linuxdo', '41', { title: '确认可见', createdAt: '2026-08-15T00:00:00Z' });
+    const watch = jest.fn<ReadGateway['watchLinuxDoNewTopics']>((listener) => {
+      if (listener.cursor !== undefined) listener.onCaughtUp?.();
+    });
+    const load = jest.fn<ReadGateway['getLinuxDoNewTopics']>(async () => ({ items: [visible], errors: {} }));
     const gateway = {
       ...createTestFeedGateway(async () => new Response('{}')),
       getFeed: async () => ({ items, errors: {}, hasMore: false }),
@@ -768,8 +1044,8 @@ describe('Feed loading', () => {
     await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
     await waitFor(() => expect(watch).toHaveBeenCalledTimes(1));
     const list = () => view.getByTestId('feed-outcome-data-linuxdo-latest');
-    const publish = () =>
-      act(() => watch.mock.calls.at(-1)![0].onTopics([{ id: '41', createdAt: '2026-08-15T00:00:00Z' }], 51));
+    const { id, createdAt } = visible;
+    const publish = () => act(() => watch.mock.calls.at(-1)![0].onTopics([{ id, createdAt }], 51));
     return { view, screen, list, publish, watch, load };
   }
 
@@ -793,24 +1069,50 @@ describe('Feed loading', () => {
     }
   );
 
-  it.each(['route', 'verification'])(
-    'keeps the existing banner in place during a %s pause without allowing a new load',
-    async (reason) => {
-      const { view, screen, list, publish, watch, load } = await openLatestFeed();
-      await publish();
-      await fireEvent.scroll(list(), scrollEvent(700));
-      expect(view.getByText('查看 1 个新帖')).toBeTruthy();
-      await view.rerender(screen(reason !== 'route', reason === 'verification'));
-      expect(watch.mock.calls[0]![0].signal.aborted).toBe(true);
-      const pausedBanner = view.getByRole('button', { name: '查看 1 个新帖', disabled: true });
-      await fireEvent.press(pausedBanner);
-      expect(load).toHaveBeenCalledTimes(1);
-      expect(view.queryByText('确认可见')).toBeNull();
-      await view.rerender(screen());
-      await fireEvent.press(view.getByText('查看 1 个新帖'));
-      expect(load).toHaveBeenCalledTimes(1);
-    }
-  );
+  it('counts publications immediately, waits for catch-up and reads just the newest page on tap', async () => {
+    const { view, screen, watch, load } = await openLatestFeed();
+    const published = Array.from({ length: 65 }, (_, i) =>
+      createTestTopic('linuxdo', String(101 + i), {
+        title: '新帖样本 ' + (i + 1),
+        createdAt: new Date(Date.UTC(2026, 7, 15, 0, i)).toISOString()
+      })
+    );
+    const messages = published.map(({ id, createdAt }) => ({ id, createdAt }));
+    const page = Promise.withResolvers<Awaited<ReturnType<ReadGateway['getLinuxDoNewTopics']>>>();
+    load.mockReturnValueOnce(page.promise);
+    await act(() => watch.mock.calls[0]![0].onTopics(messages.slice(0, 31), 31));
+    expect(view.getByRole('button', { name: '查看 31 个新帖' })).toBeEnabled();
+    expect(load).not.toHaveBeenCalled();
+    await view.rerender(screen(false));
+    watch.mockImplementationOnce(() => undefined);
+    await view.rerender(screen());
+    const resumed = watch.mock.calls.at(-1)![0];
+    expect(resumed.cursor).toBe(31);
+    await act(() => resumed.onTopics(messages.slice(28).reverse(), 65));
+    await fireEvent.press(view.getByRole('button', { name: '正在加载新帖…', disabled: true }));
+    await act(() => resumed.onCaughtUp?.());
+    const banner = view.getByRole('button', { name: '查看 65 个新帖' });
+    expect(load).not.toHaveBeenCalled();
+    expect(view.queryByText(/^新帖样本 /)).toBeNull();
+    expect(view.getByText('原有主题')).toBeTruthy();
+    await fireEvent.press(banner);
+    await fireEvent.press(view.getByRole('button', { name: '正在加载新帖…', disabled: true }));
+    expect(load).toHaveBeenCalledTimes(1);
+    // The newest publication is hidden on the homepage. Only the returned rows may enter the feed.
+    await act(() => page.resolve({ items: published.slice(-31, -1).reverse(), errors: {} }));
+    await waitFor(() => expect(view.getAllByText(/^新帖样本 /)).toHaveLength(30));
+    expect(within(view.getByTestId('feed-topic-first')).getByText('新帖样本 64')).toBeTruthy();
+    expect(view.queryByText('新帖样本 65')).toBeNull();
+    expect(within(view.getByTestId('feed-row-linuxdo:1')).getByText('原有主题')).toBeTruthy();
+    expect(load).toHaveBeenCalledTimes(1);
+    const request = load.mock.calls[0]![0];
+    expect('background' in request && request.background).toBeFalsy();
+    expect(request.ids).toHaveLength(60);
+    expect(new Set(request.ids)).toEqual(new Set(published.slice(-60).map((item) => item.id)));
+    await act(() => resumed.onTopics(messages, 66));
+    expect(view.queryByText(/查看 \d+ 个新帖/)).toBeNull();
+    expect(load).toHaveBeenCalledTimes(1);
+  });
 
   it('resumes linux.do at the saved cursor without revisiting a category or reopening the credential page', async () => {
     appQueryClient.clear();
@@ -908,6 +1210,82 @@ describe('Feed loading', () => {
     }
   );
 
+  it('keeps ordinary linux.do topics readable and retries an incomplete pin lookup in place (FEED-04)', async () => {
+    appQueryClient.clear();
+    let ready = false;
+    const row = { id: 931, title: '普通帖仍可读', created_at: '2026-05-21T00:00:00Z', posts_count: 1 };
+    const pin = { ...row, id: 932, title: '置顶已恢复', pinned: true, pinned_globally: true };
+    const gateway = createTestFeedGateway(
+      async (input) => {
+        if (new URL(input).pathname === '/filter.json') {
+          return ready ? jsonResponse({ topic_list: { topics: [pin] } }) : new Response('', { status: 503 });
+        }
+        return jsonResponse({ topic_list: { topics: [row] } });
+      },
+      { authenticated: true }
+    );
+    const view = await renderControllerFeed({ gateway });
+    try {
+      await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
+      await waitFor(() => expect(view.getByText(row.title)).toBeTruthy());
+      ready = true;
+      await fireEvent.press(view.getByRole('button', { name: '置顶未更新，点击重试' }));
+      await waitFor(() => expect(view.getByText(pin.title)).toBeTruthy());
+      expect(view.getByText(row.title)).toBeTruthy();
+      expect(view.queryByText('置顶未更新，点击重试')).toBeNull();
+    } finally {
+      await view.unmount();
+      appQueryClient.clear();
+    }
+  });
+
+  it('discards a late global pin after opening a linux.do category (FEED-04)', async () => {
+    appQueryClient.clear();
+    const late = Promise.withResolvers<Response>();
+    const row = { id: 941, title: '普通主题', created_at: '2026-05-21T00:00:00Z', posts_count: 1 };
+    const pin = { ...row, id: 942, title: '全站公告', pinned: true, pinned_globally: true };
+    const categoryRow = { ...row, id: 943, title: '分区主题', category_id: 4 };
+    const categoryPin = { ...categoryRow, id: 944, title: '分区公告', pinned: true };
+    let refresh = false;
+    const slow = jest.fn(() => late.promise);
+    const gateway = createTestFeedGateway(
+      async (input) => {
+        const url = new URL(input);
+        if (url.pathname === '/filter.json') {
+          if (url.searchParams.get('q') === 'in:pinned =category:dev')
+            return jsonResponse({ topic_list: { topics: [categoryPin] } });
+          return refresh ? slow() : jsonResponse({ topic_list: { topics: [pin] } });
+        }
+        return jsonResponse({
+          categories: [{ id: 4, name: '开发调优', slug: 'dev' }],
+          topic_list: { topics: [url.searchParams.has('category') ? categoryRow : row] }
+        });
+      },
+      { authenticated: true }
+    );
+    const view = await renderControllerFeed({ gateway });
+    try {
+      await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
+      await waitFor(() => expect(view.getByText(pin.title)).toBeTruthy());
+      refresh = true;
+      await act(async () => {
+        void view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.onRefresh();
+      });
+      await waitFor(() => expect(slow).toHaveBeenCalledTimes(1));
+      await fireEvent.press(view.getByLabelText('开发调优'));
+      await waitFor(() => expect(view.getByText(categoryPin.title)).toBeTruthy());
+      await act(async () => late.resolve(jsonResponse({ topic_list: { topics: [pin] } })));
+      expect(view.getByText(categoryPin.title)).toBeTruthy();
+      expect(view.getByText(categoryRow.title)).toBeTruthy();
+      expect(view.queryByText(pin.title)).toBeNull();
+      expect(view.queryByText('置顶未更新，点击重试')).toBeNull();
+    } finally {
+      late.resolve(jsonResponse({ topic_list: { topics: [] } }));
+      await view.unmount();
+      appQueryClient.clear();
+    }
+  });
+
   it('defers an arriving linux.do header until the reader returns to the top', async () => {
     const items = [createTestTopic('linuxdo', '1', { title: '原有主题' })];
     const header = (count: number) =>
@@ -915,63 +1293,23 @@ describe('Feed loading', () => {
         feedSource: 'linuxdo',
         feedFilter: 'latest',
         feedOutcomeKind: 'data',
-        newTopics: { count, loading: false, onPress: jest.fn() }
+        newTopics: { count, loading: false, onPress: jest.fn() },
+        pinIndex: count ? 'incomplete' : undefined
       });
     const view = await render(header(0));
     const list = () => view.getByTestId('feed-outcome-data-linuxdo-latest');
     await fireEvent.scroll(list(), scrollEvent(700));
     await view.rerender(header(5));
     expect(view.queryByText('查看 5 个新帖')).toBeNull();
+    expect(view.queryByText('置顶未更新，点击重试')).toBeNull();
     await fireEvent.scroll(list(), scrollEvent(0));
     expect(view.getByRole('button', { name: '查看 5 个新帖' })).toBeTruthy();
+    expect(view.getByRole('button', { name: '置顶未更新，点击重试' })).toBeTruthy();
     await fireEvent.scroll(list(), scrollEvent(700));
     expect(view.getByText('查看 5 个新帖')).toBeTruthy();
   });
 
-  it('loads the new-topic batch from the linux.do latest header without pulling the list to refresh', async () => {
-    const onPress = jest.fn();
-    const onRefresh = jest.fn();
-    const items = [createTestTopic('linuxdo', '1', { title: '原有主题' })];
-    const header = (loading: boolean, feedFilter: 'latest' | 'hot' = 'latest') =>
-      renderFeed(false, items, {
-        feedSource: 'linuxdo',
-        feedFilter,
-        newTopics: { count: 5, loading, onPress },
-        onRefresh
-      });
-    const view = await render(header(false));
-    await fireEvent.press(view.getByRole('button', { name: '查看 5 个新帖' }));
-    expect(onPress).toHaveBeenCalledTimes(1);
-    expect(onRefresh).not.toHaveBeenCalled();
-    await view.rerender(header(true));
-    await fireEvent.press(view.getByRole('button', { name: '正在加载新帖…' }));
-    expect(onPress).toHaveBeenCalledTimes(1);
-    expect(view.getByText('原有主题')).toBeTruthy();
-    await view.rerender(header(false, 'hot'));
-    expect(view.queryByText('查看 5 个新帖')).toBeNull();
-  });
-
   afterEach(cleanup);
-
-  it('keeps initial loading, topics, refresh feedback, and the list end clear of measured navigation overlays', async () => {
-    const view = await render(
-      <BottomTabBarHeightContext.Provider value={100}>{renderFeed(true, [])}</BottomTabBarHeightContext.Provider>
-    );
-    await fireEvent(view.getByTestId('feed-primary-header'), 'layout', layoutEvent(400, 110));
-    await fireEvent(view.getByTestId('feed-secondary-all'), 'layout', layoutEvent(400, 62, 110));
-
-    expect(
-      StyleSheet.flatten(within(view.getByTestId('mock-feed-scene-all')).getByTestId('feed-loading-scene').props.style)
-    ).toMatchObject({ paddingTop: 172 });
-    await view.rerender(
-      <BottomTabBarHeightContext.Provider value={100}>{renderFeed(false, [topic])}</BottomTabBarHeightContext.Provider>
-    );
-    const list = view.getByLabelText('列表，支持下拉刷新');
-    expect(StyleSheet.flatten(list.props.contentContainerStyle)).toMatchObject({ paddingTop: 172, paddingBottom: 116 });
-    expect(list.props.refreshControl.props.progressViewOffset).toBe(172);
-    expect(StyleSheet.flatten(view.getByTestId('feed-category-viewport').props.style).top).toBe(110);
-    expect(view.getByTestId('feed-topic-first')).toBeTruthy();
-  });
 
   it('opens a list topic only once when the card is pressed twice before navigation settles', async () => {
     const onOpenTopic = jest.fn();
@@ -1056,8 +1394,7 @@ describe('Feed loading', () => {
     await act(async () => mockTabViewProps?.onIndexChange(1));
 
     expect(view.getByTestId('feed-source-v2ex').props.accessibilityState).toMatchObject({ selected: true });
-    expect(view.getByLabelText('问与答')).toBeTruthy();
-    expect(view.getByLabelText('问与答').props.accessibilityState).toMatchObject({ disabled: false });
+    expect(view.getByLabelText('问与答')).toBeEnabled();
     expect(view.queryByLabelText('未读')).toBeNull();
     expect(incomingScene.getByLabelText('加载中')).toBeTruthy();
     expect(onFeedSourceChange).toHaveBeenCalledTimes(1);
@@ -1065,38 +1402,6 @@ describe('Feed loading', () => {
     await act(async () => mockTabViewProps?.onIndexChange(1));
 
     expect(onFeedSourceChange).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps secondary navigation on its bottom border inside the scene', async () => {
-    const view = await render(renderFeed(false, [topic]));
-    const secondary = within(view.getByTestId('feed-secondary-all')).getByText('全部');
-
-    expect(StyleSheet.flatten(secondary.parent?.props.style)).toMatchObject({
-      backgroundColor: 'transparent',
-      borderBottomColor: theme.primaryStrong,
-      borderBottomWidth: 2
-    });
-  });
-
-  it('lays out a cold adjacent scene before the swipe selects it', async () => {
-    const onFeedSourceChange = jest.fn();
-    const view = await render(renderFeed(false, [topic], { onFeedSourceChange }));
-    const incomingScene = () => within(view.getByTestId('mock-feed-scene-v2ex'));
-
-    expect(incomingScene().getByLabelText('加载中')).toBeTruthy();
-    expect(view.queryByText('正在切换来源...')).toBeNull();
-    expect(mockTabViewProps).toMatchObject({
-      animationEnabled: false,
-      initialLayout: { width: expect.any(Number) },
-      lazy: true,
-      lazyPreloadDistance: 1
-    });
-
-    await act(async () => mockTabViewProps?.onIndexChange(1));
-
-    expect(onFeedSourceChange).toHaveBeenCalledTimes(1);
-    expect(onFeedSourceChange).toHaveBeenCalledWith('v2ex');
-    expect(incomingScene().getByLabelText('加载中')).toBeTruthy();
   });
 
   it('projects saved sorting per scene and blocks inactive filters while closing menus on swipe', async () => {
@@ -1129,29 +1434,6 @@ describe('Feed loading', () => {
     expect(view.getByLabelText('开发调优，已选择')).toBeTruthy();
   });
 
-  it('keeps inactive sources lightweight and mounts one rich list', async () => {
-    const onFeedSourceChange = jest.fn();
-    mockFlashListMountCount = 0;
-    const view = await render(renderFeed(false, [topic], { onFeedSourceChange }));
-    const incomingScene = within(view.getByTestId('mock-feed-scene-v2ex'));
-
-    expect(incomingScene.getByLabelText('加载中')).toBeTruthy();
-    expect(incomingScene.queryByText('V2EX 新请求主题', { includeHiddenElements: true })).toBeNull();
-    expect(mockFlashListMountCount).toBe(1);
-
-    await act(async () => mockTabViewProps?.onIndexChange(1));
-
-    expect(onFeedSourceChange).toHaveBeenCalledTimes(1);
-    expect(onFeedSourceChange).toHaveBeenCalledWith('v2ex');
-    expect(mockFlashListMountCount).toBe(1);
-    expect(incomingScene.getByLabelText('加载中')).toBeTruthy();
-
-    await view.rerender(loadedV2ex('v2ex-fresh', 'V2EX 新请求主题', onFeedSourceChange));
-
-    expect(mockFlashListMountCount).toBe(2);
-    expect(within(view.getByTestId('mock-feed-scene-v2ex')).getByText('V2EX 新请求主题')).toBeTruthy();
-  });
-
   it('animates the silent skeleton only for the active feed source until it has data', async () => {
     const view = await render(renderFeed(true, []));
     const skeleton = (source: FeedSource) =>
@@ -1179,24 +1461,6 @@ describe('Feed loading', () => {
     await view.rerender(renderFeed(false, [topic], { feedSource: 'v2ex' }));
     expect(skeleton('v2ex')).toBeNull();
     expect(skeleton('all')).toBeTruthy();
-  });
-
-  it('keeps the prelaid loading scene mounted until the target source has data', async () => {
-    const onFeedSourceChange = jest.fn();
-    mockFlashListMountCount = 0;
-    const view = await render(renderFeed(false, [topic], { onFeedSourceChange }));
-
-    expect(mockFlashListMountCount).toBe(1);
-    await act(async () => mockTabViewProps?.onIndexChange(1));
-    await view.rerender(renderFeed(true, [], { feedSource: 'v2ex', onFeedSourceChange }));
-
-    expect(within(view.getByTestId('mock-feed-scene-v2ex')).getByLabelText('加载中')).toBeTruthy();
-    expect(mockFlashListMountCount).toBe(1);
-
-    await view.rerender(loadedV2ex('v2ex-loaded', 'V2EX 已加载主题', onFeedSourceChange));
-
-    expect(mockFlashListMountCount).toBe(2);
-    expect(within(view.getByTestId('mock-feed-scene-v2ex')).getByText('V2EX 已加载主题')).toBeTruthy();
   });
 
   it('opens a Feed topic from its title and keeps its source, access rules and reading metadata visible', async () => {
@@ -1365,104 +1629,6 @@ describe('Feed loading', () => {
     expect(schedule).not.toHaveBeenCalledWith(expect.any(Function), 4000);
   });
 
-  it('keeps a distant source-bar target lightweight until its data arrives', async () => {
-    const onFeedSourceChange = jest.fn();
-    const scene = (feedSource: FeedSource, source: Topic['source'], id: string, title: string) => {
-      const item: Topic = { ...topic, source, id, title, url: `https://example.com/${id}` };
-      return renderFeed(false, [item], { feedSource, onFeedSourceChange });
-    };
-    mockFlashListMountCount = 0;
-    const view = await render(scene('nodeseek', 'nodeseek', 'node-live', 'NodeSeek 当前主题'));
-
-    expect(view.getAllByTestId(/^feed-outcome-/, { includeHiddenElements: true })).toHaveLength(1);
-    const mountsBeforeSelection = mockFlashListMountCount;
-
-    await fireEvent.press(view.getByTestId('feed-source-all'));
-
-    expect(onFeedSourceChange).toHaveBeenCalledTimes(1);
-    expect(onFeedSourceChange).toHaveBeenCalledWith('all');
-    expect(within(view.getByTestId('mock-feed-scene-all')).getByLabelText('加载中')).toBeTruthy();
-    expect(mockFlashListMountCount).toBe(mountsBeforeSelection);
-    await view.rerender(scene('all', 'v2ex', 'all-fresh', '全部新请求主题'));
-    expect(within(view.getByTestId('mock-feed-scene-all')).getByText('全部新请求主题')).toBeTruthy();
-    expect(mockFlashListMountCount).toBe(mountsBeforeSelection + 1);
-  });
-
-  it.each(['error', 'auth'] as const)('offers refresh above retained topics after a new feed %s', async (kind) => {
-    const onRefresh = jest.fn();
-    const onLoadMore = jest.fn<() => void>();
-    const view = await render(paginatedFeed(onLoadMore, { feedOutcomeKind: kind, onRefresh }));
-    expect(view.queryByTestId('feed-end-of-list')).toBeNull();
-    const list = view.getByLabelText('列表，支持下拉刷新');
-    await act(async () => list.props.onScrollBeginDrag());
-    await fireEvent.scroll(list, scrollEvent(900, 1800));
-    expect(onLoadMore).not.toHaveBeenCalled();
-    await fireEvent.press(view.getByRole('button', { name: '重试' }));
-    expect(onRefresh).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(['data', 'empty', 'partial', 'error', 'auth'] as const)(
-    'exposes the settled %s outcome for the active source and filter',
-    async (kind) => {
-      const view = await render(
-        renderFeed(false, kind === 'data' || kind === 'partial' ? [topic] : [], {
-          feedFilter: 'postTime',
-          feedOutcomeKind: kind,
-          feedSource: 'nodeseek'
-        })
-      );
-
-      expect(view.getByTestId(`feed-outcome-${kind}-nodeseek-postTime`)).toBeTruthy();
-    }
-  );
-
-  it('waits for a terminal result after list load and reports readiness only once', async () => {
-    const onInitialContentReady = jest.fn();
-    const view = await render(renderFeed(true, [topic], { feedOutcomeKind: 'data', onInitialContentReady }));
-
-    expect(view.queryByTestId('feed-outcome-data-all-default')).toBeNull();
-    expect(onInitialContentReady).not.toHaveBeenCalled();
-    await view.rerender(renderFeed(false, [], { onInitialContentReady }));
-    expect(onInitialContentReady).toHaveBeenCalledTimes(1);
-    await view.rerender(renderFeed(false, [topic, { ...topic, id: 'second' }], { onInitialContentReady }));
-    expect(onInitialContentReady).toHaveBeenCalledTimes(1);
-  });
-
-  it('shows one stable loading scene before data and enables pull-to-refresh after data arrives', async () => {
-    mockFeedCellsReady = false;
-    const view = await render(renderFeed(true, []));
-    const activeScene = () => within(view.getByTestId('mock-feed-scene-all'));
-
-    expect(activeScene().getByLabelText('加载中')).toBeTruthy();
-    expect(activeScene().queryByLabelText('列表，无下拉刷新')).toBeNull();
-
-    await view.rerender(renderFeed(false, [topic]));
-
-    expect(activeScene().getByLabelText('加载中')).toBeVisible();
-    mockFeedCellsReady = true;
-    await view.rerender(renderFeed(false, [topic]));
-    expect(activeScene().queryByLabelText('加载中')).toBeNull();
-    expect(activeScene().getByLabelText('列表，支持下拉刷新')).toBeTruthy();
-  });
-
-  it.each([
-    { wait: 20, reduced: false, fade: false },
-    { wait: 500, reduced: false, fade: true },
-    { wait: 500, reduced: true, fade: false }
-  ])('hands off ready rows after $wait ms with reduced motion $reduced', async ({ wait, reduced, fade }) => {
-    mockReducedMotion = reduced;
-    const clock = jest.spyOn(performance, 'now').mockReturnValue(1000);
-    const timing = jest.spyOn(Animated, 'timing');
-    const view = await render(renderFeed(true, []));
-    clock.mockReturnValue(1000 + wait);
-    await view.rerender(renderFeed(false, [topic]));
-    const scene = within(view.getByTestId('mock-feed-scene-all'));
-    expect(scene.getByText(topic.title)).toBeVisible();
-    expect(scene.queryByLabelText('加载中')).toBeNull();
-    expect(timing.mock.calls.some(([, config]) => config.toValue === 0 && config.useNativeDriver)).toBe(fade);
-    if (reduced) expect(mockRepeatAnimation).not.toHaveBeenCalled();
-  });
-
   it('lets pull-to-refresh block the list scroll gesture', async () => {
     const { NativeProxy } = jest.requireActual<
       typeof import('react-native-gesture-handler/lib/typescript/v3/NativeProxy')
@@ -1488,20 +1654,6 @@ describe('Feed loading', () => {
     const refreshTag = nativeTags.find((tag) => relations.get(tag)?.blocksHandlers?.includes(scrollTag!));
     expect(relations.get(refreshTag!)).toMatchObject({ blocksHandlers: [scrollTag] });
     expect(relations.get(scrollTag!)).toMatchObject({ blocksHandlers: [] });
-  });
-
-  it('keeps the create action above the actual bottom bar as its safe area changes', async () => {
-    const screen = (height: number) => (
-      <BottomTabBarHeightContext.Provider value={height}>
-        {renderFeed(false, [topic])}
-      </BottomTabBarHeightContext.Provider>
-    );
-    const view = await render(screen(97));
-    for (const height of [97, 110, 73]) {
-      await view.rerender(screen(height));
-      const action = StyleSheet.flatten(view.getByTestId('feed-create-topic-action').props.style);
-      expect(action.bottom).toBeGreaterThanOrEqual(height + 16);
-    }
   });
 
   it('keeps the bottom bar sampling the active Feed scene when switching between mounted sources', async () => {
@@ -1554,29 +1706,6 @@ describe('Feed loading', () => {
     expect(createGlass().props.blurTarget?.current === feedTarget).toBe(true);
   });
 
-  it('keeps the settled pager and list mounted when route focus changes', async () => {
-    const skeletonBlocks = jest.spyOn(loadingPlaceholder, 'SkeletonBlock');
-    const feed = renderFeed(false, [topic]);
-    const view = await render(feed);
-    await waitFor(() => expect(view.getByText(topic.title)).toBeTruthy());
-    expect(skeletonBlocks).toHaveBeenCalled();
-    skeletonBlocks.mockClear();
-    const pagerRenders = mockFeedPagerRenders;
-    const listMounts = mockFlashListMountCount;
-
-    await view.rerender(React.cloneElement(feed, { active: false }));
-    expect(view.queryByLabelText('发帖')).toBeNull();
-    const blurSkeletonBlocks = skeletonBlocks.mock.calls.length;
-    skeletonBlocks.mockClear();
-
-    await view.rerender(React.cloneElement(feed, { active: true }));
-    expect(view.getByText(topic.title)).toBeTruthy();
-    expect(view.getByLabelText('发帖')).toBeTruthy();
-    expect(mockFlashListMountCount).toBe(listMounts);
-    expect(mockFeedPagerRenders).toBe(pagerRenders);
-    expect({ blur: blurSkeletonBlocks, focus: skeletonBlocks.mock.calls.length }).toEqual({ blur: 0, focus: 0 });
-  });
-
   it('hides creation on downward scrolling, reveals it upward and restores it when returning', async () => {
     const onCreateTopic = jest.fn();
     mockActionOpacityTiming.mockImplementation(() => 0.4);
@@ -1625,29 +1754,6 @@ describe('Feed loading', () => {
     await waitFor(() => expect(actionOpacity()).toBe(0.4));
   });
 
-  it.each([
-    { direction: 'upward', initialOffsets: [0], offsets: [500, 470], hidden: false },
-    { direction: 'downward', initialOffsets: [0, 500], offsets: [470, 500], hidden: true }
-  ])(
-    'follows the final $direction scroll when direction changes before a render commits',
-    async ({ initialOffsets, offsets, hidden }) => {
-      const view = await render(renderFeed(false, [topic]));
-      for (const offset of initialOffsets) {
-        await fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), scrollEvent(offset));
-      }
-
-      await act(() => {
-        const onScroll = view.getByTestId('feed-outcome-data-all-default').props.onScroll;
-        for (const offset of offsets) onScroll(scrollEvent(offset));
-      });
-
-      expect(Boolean(view.queryByLabelText('发帖'))).toBe(!hidden);
-      expect(view.getByTestId('feed-create-topic-action', { includeHiddenElements: true }).props.pointerEvents).toBe(
-        hidden ? 'none' : 'box-none'
-      );
-    }
-  );
-
   it('hides creation for V2EX and restores it when switching to a supported source', async () => {
     const view = await render(renderFeed(false, [topic]));
     await view.rerender(renderFeed(false, [], { enabledFeedSources: ['v2ex'] }));
@@ -1671,60 +1777,8 @@ describe('Feed loading', () => {
     expect(view.getByLabelText('发帖')).toBeTruthy();
   });
 
-  it('keeps creation visibility stable when list measurements change without a reading gesture', async () => {
-    const view = await render(renderFeed(false, [topic]));
-    const scroll = async (y: number, height = 3000, viewport = 1000) =>
-      fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), scrollEvent(y, height, viewport));
-
-    await scroll(0);
-    await scroll(500);
-    expect(view.queryByLabelText('发帖')).toBeNull();
-    await scroll(480, 2980);
-    expect(view.queryByLabelText('发帖')).toBeNull();
-    await scroll(450, 2980);
-    expect(view.getByLabelText('发帖')).toBeTruthy();
-    await scroll(500, 3030);
-    expect(view.getByLabelText('发帖')).toBeTruthy();
-    await scroll(540, 3030);
-    expect(view.queryByLabelText('发帖')).toBeNull();
-    await scroll(500, 3030, 1040);
-    expect(view.queryByLabelText('发帖')).toBeNull();
-    await scroll(0, 600, 1040);
-    expect(view.getByLabelText('发帖')).toBeTruthy();
-  });
-
-  it('resets the stable list before and after changing the Feed filter', async () => {
-    const frames = captureAnimationFrames();
-    const onFilterChange = jest.fn<(filter: SourceFeedFilter) => void>();
-    mockFlashListMountCount = 0;
-    const view = await render(<FeedSortHarness onFilterChange={onFilterChange} />);
-
-    expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
-    await fireEvent.scroll(view.getByTestId('feed-outcome-data-nodeseek-postTime'), scrollEvent(1200));
-    expect(view.queryByTestId('mock-feed-first-visible')).toBeNull();
-    const mountsBeforeFilterChange = mockFlashListMountCount;
-    mockFlashListScrollToOffset.mockClear();
-
-    await fireEvent.press(view.getByLabelText('列表筛选'));
-    await fireEvent.press(view.getByText('新评论'));
-
-    expect(onFilterChange).toHaveBeenCalledWith('replyTime');
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(1);
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
-    expect(mockFlashListScrollToOffset.mock.invocationCallOrder[0]).toBeLessThan(
-      onFilterChange.mock.invocationCallOrder[0]
-    );
-    expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
-    expect(mockFlashListMountCount).toBe(mountsBeforeFilterChange);
-
-    await frames.flushAll();
-
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(2);
-  });
-
   it('resets stable lists for reading and category selections', async () => {
     const frames = captureAnimationFrames();
-    mockFlashListMountCount = 0;
     const view = await render(<FeedFilterHarness />);
     const scrollAway = async (testID: string) => {
       await act(async () => {
@@ -1737,10 +1791,13 @@ describe('Feed loading', () => {
       mockFlashListScrollToOffset.mockClear();
       await trigger();
       expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(1);
+      expect(mockFlashListScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
       expect(mockFlashListMountCount).toBe(mountsBeforeSelection);
       expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
       await frames.flushAll();
       expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(2);
+      expect(mockFlashListScrollToOffset).toHaveBeenNthCalledWith(2, { offset: 0, animated: false });
+      expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
     };
 
     await scrollAway('feed-outcome-data-all-default');
@@ -1752,30 +1809,62 @@ describe('Feed loading', () => {
     await expectStableReset(() => fireEvent.press(view.getByLabelText('问与答')));
   });
 
-  it('requests each next page once and unlocks only after the page advances', async () => {
-    const request = Promise.withResolvers<void>();
-    const nextRequest = Promise.withResolvers<void>();
-    const onLoadMore = jest
-      .fn<() => Promise<void>>()
-      .mockReturnValueOnce(request.promise)
-      .mockReturnValueOnce(nextRequest.promise);
-    const view = await render(paginatedFeed(onLoadMore));
-
-    await pressTexts(view, '加载第 2 页', '加载第 2 页');
-    expect(onLoadMore).toHaveBeenCalledTimes(1);
-
-    await view.rerender(paginatedFeed(onLoadMore, { loadingMore: true }));
-    expect(view.getByLabelText('加载更多中').props.accessibilityState.disabled).toBe(true);
-    await fireEvent.press(view.getByLabelText('加载更多中'));
-    expect(onLoadMore).toHaveBeenCalledTimes(1);
-
-    await view.rerender(paginatedFeed(onLoadMore, { feedPage: 2 }));
-    await fireEvent.press(view.getByText('加载第 3 页'));
-    expect(onLoadMore).toHaveBeenCalledTimes(2);
-    await act(async () => request.resolve());
-    await fireEvent.press(view.getByText('加载第 3 页'));
-    expect(onLoadMore).toHaveBeenCalledTimes(2);
-    await act(async () => nextRequest.resolve());
+  it('keeps aggregate reading filters local after scrolling and returning from a topic but paginates a single site', async () => {
+    appQueryClient.clear();
+    const enabledSources: Source[] = ['v2ex'];
+    const gateway = createTestFeedGateway(async () => Response.json({}), { enabledSources });
+    const getFeed = jest
+      .spyOn(gateway, 'getFeed')
+      .mockResolvedValueOnce({ items: [topic], errors: {}, hasMore: true, nextPage: 2 })
+      .mockResolvedValueOnce({ items: [topic], errors: {}, hasMore: true, nextPage: 2 })
+      .mockResolvedValue({ items: [createTestTopic('v2ex', '2', { title: '第二页' })], errors: {}, hasMore: false });
+    const dispatch = jest.fn();
+    const visited = { [topicKey(topic)]: true };
+    const screen = (active: boolean, read = true) => (
+      <QueryTestWrapper>
+        <ControllerFeed
+          active={active}
+          gateway={gateway}
+          enabledSources={enabledSources}
+          dispatch={dispatch}
+          membership={{ favorites: visited, history: read ? visited : {} }}
+        />
+      </QueryTestWrapper>
+    );
+    const view = await render(screen(true, false));
+    try {
+      await waitFor(() => expect(view.getByText('加载第 2 页')).toBeTruthy());
+      await fireEvent.press(view.getByText('未读'));
+      expect(view.getByLabelText('未读，已选择')).toBeTruthy();
+      expect(view.queryByText('加载第 2 页')).toBeNull();
+      const list = view.getByLabelText('列表，支持下拉刷新');
+      await fireEvent(list, 'scrollBeginDrag');
+      await fireEvent.scroll(list, scrollEvent(900, 1800));
+      await fireEvent.press(view.getByText(topic.title));
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ payload: { name: 'Topic', params: { topic } } }));
+      await view.rerender(screen(false));
+      await view.rerender(screen(true));
+      expect(view.queryByText(topic.title)).toBeNull();
+      expect(view.getByText('当前筛选没有匹配主题')).toBeTruthy();
+      for (const label of ['已读', '收藏']) {
+        await fireEvent.press(view.getByText(label));
+        expect(view.getByText(topic.title)).toBeTruthy();
+        expect(view.queryByText('加载第 2 页')).toBeNull();
+      }
+      expect(getFeed).toHaveBeenCalledTimes(1);
+      await fireEvent.press(view.getByTestId('feed-source-v2ex'));
+      await waitFor(() => expect(view.getByText('加载第 2 页')).toBeTruthy());
+      await fireEvent.press(view.getByText('加载第 2 页'));
+      await waitFor(() => expect(view.getByText('第二页')).toBeTruthy());
+      expect(getFeed.mock.calls.map(([{ source, page }]) => [source, page])).toEqual([
+        ['all', 1],
+        ['v2ex', 1],
+        ['v2ex', 2]
+      ]);
+    } finally {
+      await view.unmount();
+      appQueryClient.clear();
+    }
   });
 
   it.each(['failure', 'cancellation', 'success'] as const)(
@@ -1891,16 +1980,6 @@ describe('Feed loading', () => {
     expect(onLoadMore).toHaveBeenCalledTimes(3);
   });
 
-  it('distinguishes an empty feed from a filter with no matching topics', async () => {
-    const view = await render(renderFeed(false, []));
-
-    expect(view.getByText('暂无主题')).toBeTruthy();
-
-    await view.rerender(renderFeed(false, [], { readingFilter: 'unread' }));
-    expect(view.queryByText('暂无主题')).toBeNull();
-    expect(view.getByText('当前筛选没有匹配主题')).toBeTruthy();
-  });
-
   it('keeps reading, category and per-site sort filters on their supported surfaces', async () => {
     const view = await render(<FeedFilterHarness />);
 
@@ -1953,13 +2032,12 @@ describe('Feed loading', () => {
 
   it('hands off to the footer load-more button after linux.do overlap budget exhaustion and recovers after a 503 load-more error', async () => {
     appQueryClient.clear();
-    const makeRow = (id: number, extra: Record<string, unknown> = {}) => ({
+    const makeRow = (id: number) => ({
       id,
       slug: `topic-${id}`,
       title: `主题 ${id}`,
       created_at: new Date(Date.UTC(2026, 9, 10, 12, 0, 0) - id * 60_000).toISOString(),
-      posts_count: 1,
-      ...extra
+      posts_count: 1
     });
     let failPage7Once = true;
     const requestedPages: (string | null)[] = [];

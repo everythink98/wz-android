@@ -75,7 +75,6 @@ const order: StoreOrder = {
   orderNo: 'DEMO-01',
   status: 'completed',
   displayStatus: 'completed',
-  statusLabel: '已完成',
   productName: product.name,
   sellerUsername: product.sellerUsername,
   amount: 10,
@@ -110,6 +109,7 @@ const preview: StoreContextValue = {
   disconnect: noopAsync,
   openExternal: noop,
   pay: unavailable,
+  paymentChecks: new Map(),
   notify: noop,
   gateway: {
     systemStatus: async () => status,
@@ -133,7 +133,7 @@ const preview: StoreContextValue = {
         }
       ]
     }),
-    orders: async () => ({ orders: [order] }),
+    orders: async () => ({ items: [order] }),
     order: async () => order,
     pendingOrders: async () => [{ productId: '4', quantity: 1, expectedAmount: 5 }],
     recoverOrder: async () => undefined,

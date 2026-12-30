@@ -1,20 +1,62 @@
 import { expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { useAccountVerification } from '@/features/account/useAccountVerification';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { ReadRecovery } from '../../../src/forum/readRecovery';
+import { casePairs } from '../../helpers/casePairs';
 
-it.each(['connect', 'yaohuo'] as const)(
-  'continues the original %s read once after native handoff and cancels it on navigation',
-  async (target) => {
-    let handoff!: () => void;
-    const closed = new Promise<void>((resolve) => {
-      handoff = resolve;
+it.each(casePairs(['close', 'continue'], ['success', 'failure']))(
+  'retires only the first read when a replacement opens during native %s (%s)',
+  async (action, result) => {
+    const gate = Promise.withResolvers<void>();
+    const first = {
+      queryKey: ['old'],
+      isCurrent: () => true,
+      cancel: jest.fn(),
+      resume: jest.fn<ReadRecovery['resume']>()
+    };
+    const next = {
+      queryKey: ['new'],
+      isCurrent: () => true,
+      cancel: jest.fn(),
+      resume: jest.fn<ReadRecovery['resume']>().mockResolvedValue('completed')
+    };
+    const close = jest.fn<() => Promise<void>>().mockReturnValueOnce(gate.promise).mockResolvedValue(undefined);
+    const hook = await renderHook(() =>
+      useAccountVerification(
+        () => ({ ready: Promise.resolve(), isCurrent: () => true, close }),
+        () => false,
+        jest.fn()
+      )
+    );
+    const failed = jest.fn();
+    await act(async () => hook.result.current.showConnectVerification(first, failed));
+    const oldPage = hook.result.current.page!;
+    await act(async () => {
+      if (action === 'close') oldPage.onClose();
+      else oldPage.onContinue();
+      hook.result.current.cancel();
+      hook.result.current.showReadVerification('yaohuo', next);
+      oldPage.onClose();
+      if (result === 'failure') gate.reject(new Error('retired close'));
+      else gate.resolve();
     });
+    expect(failed).not.toHaveBeenCalled();
+    expect(first.cancel).toHaveBeenCalledTimes(1);
+    expect(first.resume).not.toHaveBeenCalled();
+    expect(hook.result.current.page?.target).toBe('yaohuo');
+    await act(async () => hook.result.current.page!.onContinue());
+    expect(next.resume).toHaveBeenCalledTimes(1);
+    expect(next.cancel).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(2);
+  }
+);
+
+it.each(casePairs(['connect', 'yaohuo'], ['current', 'unmounted']))(
+  'continues the original %s read once after native handoff and reports failure only while current (%s)',
+  async (target, state) => {
+    const { promise: closed, resolve: handoff } = Promise.withResolvers<void>();
     const close = jest.fn(() => closed);
-    let finish!: (value: 'failed') => void;
-    const response = new Promise<'failed'>((resolve) => {
-      finish = resolve;
-    });
+    const { promise: response, resolve: finish } = Promise.withResolvers<'failed'>();
     const resume = jest.fn((_signal?: AbortSignal) => response);
     const cancel = jest.fn();
     const notify = jest.fn();
@@ -43,11 +85,21 @@ it.each(['connect', 'yaohuo'] as const)(
     await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
     const signal = resume.mock.calls[0]![0];
     expect(signal?.aborted).toBe(false);
-    await hook.unmount();
-    expect(signal?.aborted).toBe(true);
+    if (state === 'unmounted') {
+      await hook.unmount();
+      expect(signal?.aborted).toBe(true);
+      expect(cancel).toHaveBeenCalledTimes(1);
+    }
+    await act(async () => {
+      finish('failed');
+      await response;
+    });
     expect(cancel).toHaveBeenCalledTimes(1);
-    finish('failed');
-    await response;
-    expect(notify).toHaveBeenCalledTimes(0);
+    if (state === 'unmounted') expect(notify).not.toHaveBeenCalled();
+    else {
+      expect(notify.mock.calls).toEqual([
+        [target === 'connect' ? '等级读取失败，请稍后重试。' : '妖火读取失败，请稍后重试。']
+      ]);
+    }
   }
 );

@@ -9,6 +9,12 @@ const native = (file: string) => readFileSync(`modules/forum-platform/android/${
 const xml = (file: string) => new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '' }).parse(native(file));
 
 describe('forum platform Android packaging', () => {
+  it('registers the terminal text module for Android through Expo autolinking', () => {
+    const config = nodeRequire('../../modules/forum-platform/expo-module.config.json');
+    expect(config.platforms).toContain('android');
+    expect(config.android.modules).toContain('com.wz.reader.ForumTerminalTextModule');
+  });
+
   it('keeps TTF resources mappable after release path shortening without replacing other packaging rules', async () => {
     const config = require('../../plugins/withForumPlatform')({ name: 'test', slug: 'test' });
     const template = `android { androidResources { noCompress.add('existing.bin') } }\n`;
@@ -22,30 +28,22 @@ describe('forum platform Android packaging', () => {
     expect((await apply(first)).modResults.contents).toBe(generated);
   });
 
-  it('enables the Fresco animated WebP decoder during Expo prebuild', async () => {
-    const withForumPlatform = require('../../plugins/withForumPlatform');
-    const config = withForumPlatform({ name: 'test', slug: 'test' });
-    const templateProperties = [{ type: 'property', key: 'expo.webp.animated', value: 'false' }];
-    const result = await config.mods.android.gradleProperties?.({ ...config, modResults: templateProperties });
-
-    expect(result?.modResults ?? templateProperties).toContainEqual({
-      type: 'property',
-      key: 'expo.webp.animated',
-      value: 'true'
-    });
-  });
-
   it.each([undefined, '-Xmx2048m'])(
-    'sets the prebuild JVM limits from %s without losing other properties',
+    'sets the prebuild JVM limits from %s and enables animated WebP without losing other properties',
     async (value) => {
       const app = nodeRequire('../../app.json').expo;
       expect(app.plugins).toContain('./plugins/withForumPlatform');
       const withForumPlatform = nodeRequire('../../plugins/withForumPlatform');
       const preserved = { type: 'property', key: 'android.useAndroidX', value: 'true' };
-      const properties = [preserved, ...(value ? [{ type: 'property', key: 'org.gradle.jvmargs', value }] : [])];
+      const properties = [{ ...preserved }];
+      if (value) {
+        properties.push(
+          { type: 'property', key: 'org.gradle.jvmargs', value },
+          { type: 'property', key: 'expo.webp.animated', value: 'false' }
+        );
+      }
       const config = withForumPlatform({ name: 'test', slug: 'test' });
       const first = await config.mods.android.gradleProperties({ ...config, modResults: properties });
-      const second = await config.mods.android.gradleProperties(first);
 
       const expected = [
         preserved,
@@ -53,8 +51,10 @@ describe('forum platform Android packaging', () => {
         { type: 'property', key: 'expo.webp.animated', value: 'true' },
         { type: 'property', key: 'expo.android.cmakeObjectPathMax', value: '0' }
       ];
-      expect(second.modResults).toHaveLength(expected.length);
-      expect(second.modResults).toEqual(expect.arrayContaining(expected));
+      const generated = structuredClone(first.modResults);
+      expect(generated).toHaveLength(expected.length);
+      expect(generated).toEqual(expect.arrayContaining(expected));
+      expect((await config.mods.android.gradleProperties(first)).modResults).toEqual(generated);
     }
   );
 
@@ -72,26 +72,19 @@ describe('forum platform Android packaging', () => {
     expect(files.filter((file) => file.endsWith('.kt'))).toEqual([]);
   });
 
-  it('limits consumer warning exclusions to the optional Android APIs', () => {
-    const rules = native('consumer-rules.pro')
+  it('keeps missing class warnings visible to the app shrinker', () => {
+    const suppressions = native('consumer-rules.pro')
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .filter((line) => line.startsWith('-'));
-    expect(rules.sort()).toEqual([
-      '-dontwarn android.app.privatecompute.PccSandboxManager',
-      '-dontwarn android.net.http.Proxy',
-      '-dontwarn android.net.http.Proxy$HttpConnectCallback',
-      '-dontwarn android.net.http.ProxyOptions'
-    ]);
+      .filter((line) => line.startsWith('-dontwarn') || line === '-ignorewarnings');
+    expect(suppressions).toEqual([]);
   });
 
-  it('declares the Custom Tabs query and its direct AndroidX dependency in the library', () => {
+  it('declares the Custom Tabs query in the library manifest', () => {
     const manifest = xml('src/main/AndroidManifest.xml').manifest;
     expect(manifest.queries.intent.action).toEqual({
       'android:name': 'android.support.customtabs.action.CustomTabsService'
     });
-    const browser = /^\s*(?:implementation|api)\s*\(?\s*['"]androidx\.browser:browser:[^'"]+['"]/gm;
-    expect(native('build.gradle').match(browser)).toHaveLength(1);
   });
 
   it('limits APK URI grants to the private cache and files roots with an application-specific authority', () => {

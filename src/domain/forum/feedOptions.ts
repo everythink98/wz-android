@@ -14,7 +14,7 @@ import type { ReadingFilter } from './feed';
 
 type FeedFilterKind = (typeof sourceCatalog)[Source]['feedFilter'];
 
-// The banner loads one 30-row page. Keep a second page of candidates for unavailable topics.
+// A tap requests one page. Extra IDs allow for publications filtered out of the feed.
 export const LINUX_DO_FEED_PAGE_SIZE = 30;
 export const LINUX_DO_NEW_TOPIC_LIMIT = 2 * LINUX_DO_FEED_PAGE_SIZE;
 
@@ -36,7 +36,7 @@ const discourseNewFilters: FilterItem<DiscourseFeedFilter>[] = [
   { value: 'new-replies', label: '回复' }
 ];
 
-export const feedDiscourseFilterItems = [
+const feedDiscourseFilterItems = [
   ...discourseMainFilters,
   ...discourseNewFilters.map(({ value, label }) => ({ value, label: `新·${label}` }))
 ];

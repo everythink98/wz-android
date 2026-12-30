@@ -3,7 +3,6 @@ import {
   claimNodeImageConnectAttempt,
   cancelNodeImageAuthOpening,
   createNodeImageAuthNonce,
-  nextNodeImageAuthPhase,
   nodeImageAuthBridgeEvidenceMatchesPhase,
   nodeImageAuthFlowCanAcceptMessage,
   processNodeImageAuthMessage,
@@ -89,15 +88,12 @@ describe('NodeImage authorization flow', () => {
     const first = runNodeImageAuthSingleFlight(slot, initialize);
     const second = runNodeImageAuthSingleFlight(slot, initialize);
 
-    expect(first).toBe(second);
-    expect(initialize).toHaveBeenCalledTimes(1);
     nonce.resolve();
     result.resolve('authorized-key');
     await expect(Promise.all([first, second])).resolves.toEqual(['authorized-key', 'authorized-key']);
-    expect(slot.current.phase).toBe('idle');
+    expect(initialize).toHaveBeenCalledOnce();
 
     const third = runNodeImageAuthSingleFlight(slot, async () => null);
-    expect(third).not.toBe(first);
     await expect(third).resolves.toBeNull();
   });
 
@@ -113,10 +109,9 @@ describe('NodeImage authorization flow', () => {
     const replacement = runNodeImageAuthSingleFlight(slot, () => current.promise);
     old.resolve(null);
     await oldOpening;
-    expect(runNodeImageAuthSingleFlight(slot, async () => 'unexpected')).toBe(replacement);
+    const joined = runNodeImageAuthSingleFlight(slot, async () => 'unexpected');
     current.resolve('new-key');
-    await expect(replacement).resolves.toBe('new-key');
-    expect(slot.current.phase).toBe('idle');
+    await expect(Promise.all([replacement, joined])).resolves.toEqual(['new-key', 'new-key']);
   });
 
   it('closes a pending secure-random continuation before it opens a stale surface', async () => {
@@ -173,13 +168,14 @@ describe('NodeImage authorization flow', () => {
     expect(nodeImageAuthBridgeEvidenceMatchesPhase('nodeseek-cauth', sourceUrl, documentUrl)).toBe(false);
   });
 
-  it('only enters Connect after an explicit expired-session result', () => {
-    expect(nextNodeImageAuthPhase('nodeimage-session', 'nodeimage-session-expired')).toBe('nodeseek-cauth');
-    expect(nextNodeImageAuthPhase('nodeimage-session', 'nodeimage-session-key')).toBeNull();
-    expect(nextNodeImageAuthPhase('nodeimage-session', 'nodeimage-session-error')).toBeNull();
-    expect(nextNodeImageAuthPhase('nodeseek-cauth', 'nodeimage-auth-data')).toBe('nodeimage-verify');
-    expect(nextNodeImageAuthPhase('nodeseek-cauth', 'nodeimage-auth-error')).toBeNull();
-    expect(nextNodeImageAuthPhase('nodeimage-verify', 'nodeimage-api-key')).toBeNull();
+  it('propagates initialization failure to all waiters and allows a new attempt', async () => {
+    const slot: { current: NodeImageAuthOpeningState } = { current: { phase: 'idle' } };
+    const failed = runNodeImageAuthSingleFlight(slot, async () => {
+      throw new Error('initialization failed');
+    });
+    const joined = runNodeImageAuthSingleFlight(slot, async () => null);
+    await Promise.all([failed, joined].map((request) => expect(request).rejects.toThrow('initialization failed')));
+    await expect(runNodeImageAuthSingleFlight(slot, async () => 'new')).resolves.toBe('new');
   });
 
   const runtime = {
@@ -325,39 +321,34 @@ describe('NodeImage authorization flow', () => {
   );
 
   it('requires a provider owner before admitting a completed Connect key', async () => {
-    const flow = createFlow();
-    flow.state = { phase: 'nodeimage-verify', payload: { data: 'sample', sign: 'sample', wtf: 'sample' } };
-    const effects = {
-      complete: vi.fn(async () => undefined),
-      connectTarget: null,
-      fail: vi.fn(),
-      mark: vi.fn(),
-      mountCurrentPhase: vi.fn()
-    };
-    await processNodeImageAuthMessage(
-      flow,
-      {
-        sourceUrl: 'https://www.nodeimage.com',
-        data: JSON.stringify({
-          type: 'nodeimage-api-key',
-          documentUrl: 'https://www.nodeimage.com/',
-          nonce: flow.nonce,
-          apiKey: 'sample'
-        })
-      },
-      runtime,
-      7,
-      effects
-    );
+    const { effects, send } = createBridge({
+      phase: 'nodeimage-verify',
+      payload: { data: 'sample', sign: 'sample', wtf: 'sample' }
+    });
+    await send('nodeimage-api-key', { apiKey: 'sample' });
     expect(effects.complete).not.toHaveBeenCalled();
     expect(effects.fail).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['session', 'connect'])('ends a failed %s without mounting another page', async (stage) => {
+    const { flow, effects, send, sendConnect } = createBridge(
+      stage === 'connect' ? { phase: 'nodeseek-cauth', connect: 'started' } : undefined
+    );
+    if (stage === 'session') await send('nodeimage-session-error');
+    else await sendConnect('nodeimage-auth-error');
+    expect(flow.state.phase).toBe('terminal');
+    expect(effects.fail).toHaveBeenCalledTimes(1);
+    expectNoCalls({ mount: effects.mountCurrentPhase, complete: effects.complete });
+  });
+
   it('drives one Connect through verify, then ignores every late result', async () => {
     const { flow, connectTarget, effects, send, sendConnect } = createBridge();
+    await send('nodeimage-api-key', { apiKey: 'premature', nodeSeekUserId: '42' });
     await send('nodeimage-session-expired', { status: 401 });
+    await sendConnect('nodeimage-auth-error');
     await sendConnect('nodeimage-connect-ready');
     await sendConnect('nodeimage-connect-ready');
+    await sendConnect('nodeimage-session-error');
     await sendConnect('nodeimage-auth-data', {
       data: 'auth-data',
       sign: 'auth-sign',
@@ -367,6 +358,7 @@ describe('NodeImage authorization flow', () => {
       phase: 'nodeimage-verify',
       payload: { data: 'auth-data', sign: 'auth-sign', wtf: 'auth-wtf' }
     });
+    await send('nodeimage-session-key', { apiKey: 'late-session', nodeSeekUserId: '42' });
     await send('nodeimage-api-key', { apiKey: 'verified-key', nodeSeekUserId: '42' });
     await send('nodeimage-api-key', { apiKey: 'late-key' });
 

@@ -1,0 +1,168 @@
+<!doctype html>
+<meta charset="utf-8" />
+<link rel="icon" href="data:," />
+<title>阅坛受控页面</title>
+<button id="ready">检查</button>
+<form method="post" action="/form">
+  <input name="x" value="1" /><input name="x" value="2" />
+  <button id="submit" name="action" value="go">提交</button>
+</form>
+<script>
+  (async function () {
+    const page = location.pathname;
+    const trial = new URL(location.href).searchParams.get('n');
+    const target = (path) => path + '?n=' + trial;
+    const done = () => window.ReactNativeWebView.postMessage('ready');
+    const button = document.getElementById('ready');
+    button.addEventListener('click', done);
+    const check = () => requestAnimationFrame(() => requestAnimationFrame(() => button.click()));
+    const form = document.forms[0];
+    if (page === '/parallel') {
+      const slot = new URL(location.href).searchParams.get('slot') === '0' ? '/one' : '/two';
+      const response = await fetch(target(slot), { method: 'POST', body: slot });
+      if (response.ok) check();
+      return;
+    }
+    if (page === '/forms' || page === '/forms307') {
+      const cancelNext = () => window.addEventListener('submit', (event) => event.preventDefault(), { once: true });
+      form.action = target('/cancelled');
+      cancelNext();
+      document.getElementById('submit').click();
+      document.addEventListener('submit', cancelNext, { once: true });
+      document.getElementById('submit').click();
+      form.action = target(page === '/forms' ? '/form' : '/form307');
+      document.getElementById('submit').click();
+      return;
+    }
+    if (page === '/files') {
+      form.action = target('/file');
+      form.enctype = 'multipart/form-data';
+      const dt = new DataTransfer();
+      dt.items.add(new File(['test-body'], 'probe.txt'));
+      const input = document.createElement('input');
+      input.name = 'data';
+      input.type = 'file';
+      input.files = dt.files;
+      form.appendChild(input);
+      document.getElementById('submit').click();
+      return;
+    }
+    if (page !== '/suite') {
+      check();
+      return;
+    }
+    const other = 'https://files.peer.test';
+    const data = new Uint8Array(4 * 1024 * 1024 + 19);
+    for (let i = 0; i < data.length; i++) data[i] = i % 251;
+    async function run(name, fn) {
+      let ok = false;
+      try {
+        ok = await Promise.race([fn(), new Promise((r) => setTimeout(() => r(false), 8000))]);
+      } catch (e) {}
+      await fetch('/result-' + name + '-' + (ok ? 'yes' : 'no')).catch(() => {});
+    }
+    async function post(url, body, headers) {
+      const r = await fetch(target(url), { method: 'POST', body, headers });
+      return r.ok && (await r.text()) === 'ok';
+    }
+    function xhr(url, data) {
+      return new Promise((resolve) => {
+        const x = new XMLHttpRequest();
+        x.open('POST', target(url), true);
+        x.onloadend = () => resolve(x.status === 200 && x.responseText === 'ok');
+        x.send(data);
+      });
+    }
+    await run('fetch', () => post('/fetch', 'test-body'));
+    await run('xhr', () => xhr('/xhr', 'test-body'));
+    await run('large', () => post('/large', data));
+    await run('xhr-large', () => xhr('/xhr-large', data));
+    await run('cors', () => post(other + '/cross', 'test-body', { 'X-Probe': '1' }));
+    await run('deny', async () => {
+      try {
+        await post(other + '/denied', 'test-body', { 'X-Probe': '1' });
+        return false;
+      } catch (e) {
+        return true;
+      }
+    });
+    await run(
+      'iframe',
+      () =>
+        new Promise((resolve) => {
+          const el = document.createElement('iframe');
+          el.src = target('/child');
+          el.onload = () => resolve(true);
+          document.body.appendChild(el);
+        })
+    );
+    await run(
+      'subresource',
+      () =>
+        new Promise((resolve) => {
+          const el = document.createElement('script');
+          el.src = '/asset.js';
+          el.onload = () => resolve(window.probeAsset === true);
+          el.onerror = () => resolve(false);
+          document.body.appendChild(el);
+        })
+    );
+    await run(
+      'socket',
+      () =>
+        new Promise((resolve) => {
+          const s = new WebSocket('wss://portal.probe.test/socket');
+          s.onopen = () => resolve(true);
+          s.onerror = () => resolve(false);
+        })
+    );
+    await run('stream', async () => {
+      const body = new ReadableStream({
+        async start(c) {
+          const encoder = new TextEncoder();
+          c.enqueue(encoder.encode('test-'));
+          const ack = await fetch('/stream-progress', { cache: 'no-store' });
+          if (ack.status !== 204) throw new Error('Upload prefix not received');
+          c.enqueue(encoder.encode('body'));
+          c.close();
+        }
+      });
+      const r = await fetch(target('/stream'), { method: 'POST', body, duplex: 'half' });
+      return r.ok && (await r.text()) === 'ok';
+    });
+    await run('worker', async () => {
+      const worker = await navigator.serviceWorker.register('/worker.js?run=' + crypto.randomUUID());
+      if (worker.installing) {
+        const next = worker.installing;
+        await new Promise((resolve, reject) => {
+          next.onstatechange = () => {
+            if (next.state === 'activated' || next.state === 'installed') resolve();
+            if (next.state === 'redundant') reject();
+          };
+          next.onstatechange();
+        });
+      }
+      await worker.unregister();
+      return true;
+    });
+    await run('abort', async () => {
+      const c = new AbortController();
+      const sent = fetch(target('/abort'), { method: 'POST', body: 'test-body', signal: c.signal });
+      setTimeout(() => c.abort(), 100);
+      try {
+        await sent;
+        return false;
+      } catch (e) {
+        return e.name === 'AbortError';
+      }
+    });
+    await run('redirect307', () => post('/write307', 'test-body'));
+    const uncertain = async (url) => {
+      const r = await fetch(target(url), { method: 'POST', body: 'test-body' });
+      return r.status === 502 && r.headers.get('Cache-Control') === 'no-store' && (await r.text()) === '';
+    };
+    await run('reset', () => uncertain('/reset'));
+    await run('disconnect', () => uncertain('/unreachable'));
+    check();
+  })();
+</script>

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import {
   isLinuxDoCreditAccessError,
   LinuxDoCreditError,
+  type LinuxDoCreditAccount,
   type LinuxDoCreditEntry,
   type LinuxDoCreditPage
 } from '@/domain/forum/linuxDoCredit';
@@ -10,8 +11,7 @@ import type { UserIdentity } from '@/domain/forum/models';
 import { resolveForumReadPlan, type ForumReadPlan } from '@/domain/forum/readPlan';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import type { ReadGateway } from '@/sources/readGateway';
-import { cookieNamesFromHeader } from '@/platform/network/cookieHeaderNames';
-import { readManagedCookieHeader } from '@/platform/network/managedCookies';
+import { checkLinuxDoCreditSession } from '@/sources/linuxDoCreditAccess';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { getQueryEntry } from '@/platform/query/queryEntry';
@@ -77,29 +77,59 @@ export function useLinuxDoCredit({
   }
   const account = useQuery({
     queryKey: accountKey,
-    enabled,
+    enabled: enabled && !transactions,
     queryFn: ({ signal }) =>
       readCredit(signal, ledgerKey, async () => {
-        const cookies = await readManagedCookieHeader('https://credit.linux.do/');
-        if (signal.aborted) throw new Error('已取消读取 LDC');
-        if (cookies.status === 'ok' && !cookieNamesFromHeader(cookies.header).includes('linux_do_credit_session_id'))
-          throw new LinuxDoCreditError('disconnected', '尚未连接 LDC');
+        await checkLinuxDoCreditSession(signal);
         return gateway.getLinuxDoCreditAccount({ userId, username, signal }, { plan });
       }),
     gcTime: Infinity,
     refetchOnMount: true,
     retry: false
   });
-  // An access error retires account.data. A temporary balance failure must not
-  // re-enable the ledger and race the explicit first-page retry.
-  const ledgerEnabled = enabled && transactions && Boolean(account.data);
+  const ledgerEnabled = enabled && transactions;
   const [ledger, refreshFirstPage] = useFirstPageInfiniteQuery<LinuxDoCreditPage, number>({
     queryKey: ledgerKey,
     enabled: ledgerEnabled,
     queryFn: ({ signal, pageParam }) =>
-      readCredit(signal, accountKey, () =>
-        gateway.getLinuxDoCreditTransactions({ userId, username, page: pageParam, signal }, { plan })
-      ),
+      readCredit(signal, accountKey, async () => {
+        const entry = getQueryEntry(client, accountKey);
+        const before = entry?.state;
+        let verified: LinuxDoCreditAccount | undefined;
+        // Each page already verifies both identities. Stage the balance until the
+        // managed read settles, without overwriting a newer account read or owner.
+        function publishBalance() {
+          if (
+            verified &&
+            !signal.aborted &&
+            entry &&
+            entry === getQueryEntry(client, accountKey) &&
+            entry.state === before &&
+            entry.state.fetchStatus === 'idle'
+          )
+            client.setQueryData(accountKey, verified);
+        }
+        await checkLinuxDoCreditSession(signal);
+        try {
+          const result = await gateway.getLinuxDoCreditTransactions(
+            {
+              userId,
+              username,
+              page: pageParam,
+              signal,
+              onVerifiedAccount(value) {
+                verified = value;
+              }
+            },
+            { plan }
+          );
+          publishBalance();
+          return result;
+        } catch (error) {
+          if (error instanceof LinuxDoCreditError && !isLinuxDoCreditAccessError(error)) publishBalance();
+          throw error;
+        }
+      }),
     initialPageParam: 1,
     getNextPageParam: (page) => page.nextPage ?? undefined,
     gcTime: Infinity,
@@ -110,10 +140,8 @@ export function useLinuxDoCredit({
   const refresh = useVisitCallback(visit, async () => {
     await Promise.all(ownedKeys.map((key) => client.cancelQueries({ queryKey: key, exact: true })));
     if (!visit.isCurrent()) return;
-    await client.invalidateQueries({ queryKey: accountKey, exact: true });
-    // The first verified balance starts an empty ledger automatically.
-    if (ledgerEnabled && visit.isCurrent() && client.getQueryState(accountKey)?.status === 'success')
-      await refreshFirstPage();
+    if (transactions) await refreshFirstPage();
+    else await client.invalidateQueries({ queryKey: accountKey, exact: true });
   });
   const ledgerError = transactions ? ledger.error : null;
   const blocked =
@@ -132,7 +160,7 @@ export function useLinuxDoCredit({
       return;
     void ledger.fetchNextPage({ cancelRefetch: false });
   });
-  const error = account.error || ledgerError;
+  const error = ledgerError || account.error;
   const fetching = account.isFetching || (transactions && ledger.isFetching);
   const needsCreditSession = error instanceof LinuxDoCreditError && error.kind === 'authorization-required';
   const forumVerificationRequired = error instanceof LinuxDoCloudflareError;

@@ -1,4 +1,4 @@
-import { isRecord, recordText } from '@/domain/forum/html';
+import { isRecord, recordText } from '@/domain/shared/record';
 import { discourseActionResponseMessage, discourseWriteEvidence } from '@/sources/discourse/actionRequest';
 import { discourseCreatedOpeningPost, discourseDisplayName } from '@/sources/discourse/model';
 import { parseLinuxDoRecord } from './preloadedData';
@@ -96,7 +96,8 @@ export async function loadLinuxDoTopicCreationContext(options: Options): Promise
     allowedExtensions,
     maxImageBytes: linuxDoUploadByteLimit(settings.max_image_size_kb) ?? 4 * 1024 * 1024,
     maxAttachmentBytes: linuxDoUploadByteLimit(settings.max_attachment_size_kb) ?? 4 * 1024 * 1024,
-    canUploadAttachments: staff || Number(currentUser.trust_level) > 0 || Number(settings.newuser_max_attachments) > 0,
+    canUploadAttachments:
+      staff || positive(currentUser.trust_level, 0) > 0 || positive(settings.newuser_max_attachments, 0) > 0,
     pollCapabilities
   };
 }

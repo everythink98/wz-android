@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type {
   TopicCreationContext,
   TopicCreationSource,
@@ -9,14 +9,22 @@ import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { retryEmojiCatalog } from '@/sources/emojiCatalog';
 import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useDraftState } from '@/ui/hooks/useDraftState';
 import { YaohuoEditPasswordRequired, type YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 
 type Failure = { kind: 'none' } | { kind: 'error' | 'login' | 'verification'; message: string };
 type ReadRun = { key: string; request: object; controller: AbortController };
 type Rules =
-  | { phase: 'idle'; preloaded: TopicCreationContext | null }
+  | { phase: 'idle' }
   | { phase: 'loading'; run: ReadRun }
-  | { phase: 'ready'; key: string; request: object; context: TopicCreationContext }
+  | {
+      phase: 'ready';
+      key: string;
+      request: object;
+      context: TopicCreationContext;
+      editing: TopicEditContext | null;
+      editPassword?: YaohuoTopicPage;
+    }
   | {
       phase: 'failed';
       key: string;
@@ -27,13 +35,12 @@ type Rules =
 type Emojis = { urls: Record<string, string> } & (
   { phase: 'idle' } | { phase: 'loading'; run: ReadRun } | { phase: 'ready'; key: string; request: object }
 );
-type State = { request: object; rules: Rules; editContext: TopicEditContext | null; emojis: Emojis };
+type State = { request: object; rules: Rules; emojis: Emojis };
 
 function initialState(): State {
   return {
     request: {},
-    rules: { phase: 'idle', preloaded: null },
-    editContext: null,
+    rules: { phase: 'idle' },
     emojis: { phase: 'idle', urls: {} }
   };
 }
@@ -58,25 +65,21 @@ export function useTopicDraftContext(input: {
 }) {
   const inputRef = useCommittedRef(input);
   const { source, identityKey, target, draft, sessionEpoch } = input;
-  const key = useMemo(
-    () => JSON.stringify([source, identityKey, target, draft?.id, sessionEpoch]),
-    [source, identityKey, target, draft?.id, sessionEpoch]
+  const keyForDraft = useCallback(
+    (id?: string) => JSON.stringify([source, identityKey, target, id, sessionEpoch]),
+    [source, identityKey, target, sessionEpoch]
   );
+  const key = useMemo(() => keyForDraft(draft?.id), [keyForDraft, draft?.id]);
   const keyRef = useCommittedRef(key);
-  const [snapshot, setSnapshot] = useState(initialState);
-  const current = useRef(snapshot);
+  const [snapshot, current, publish] = useDraftState<State>(initialState);
   const category = useRef<object | null>(null);
-  const publish = useCallback((value: State) => {
-    current.current = value;
-    setSnapshot(value);
-  }, []);
   const reset = useCallback(() => {
     const state = current.current;
     if (state.rules.phase === 'loading') state.rules.run.controller.abort();
     if (state.emojis.phase === 'loading') state.emojis.run.controller.abort();
     category.current = null;
     publish(initialState());
-  }, [publish]);
+  }, [current, publish]);
   const request = snapshot.request;
   const reload = useCallback(() => {
     const state = current.current;
@@ -88,48 +91,44 @@ export function useTopicDraftContext(input: {
     )
       return;
     publish({ ...state, request: {} });
-  }, [key, keyRef, publish, request]);
-  const dismissEditPassword = useCallback(() => {
-    const state = current.current;
-    const rules = state.rules;
-    if (rules.phase === 'failed' && rules.key === key && rules.request === request && rules.editPassword)
-      publish({ ...state, rules: { ...rules, editPassword: undefined } });
-  }, [key, request, publish]);
+  }, [current, key, keyRef, publish, request]);
   const installRestoredEdit = useCallback(
-    (editing: TopicEditContext, verifiedDraftId?: string) => {
+    (editing: TopicEditContext, restored: TopicDraft) => {
+      // A staged remote replacement can lose to a newer local draft while the editor is opening.
+      if (
+        inputRef.current.getDraft() !== restored ||
+        restored.source !== editing.source ||
+        restored.identityKey !== editing.identityKey ||
+        restored.edit?.topicId !== editing.topicId
+      )
+        return false;
       const state = current.current;
-      const { source, identityKey, target, sessionEpoch } = inputRef.current;
       publish({
         ...state,
-        editContext: editing,
-        rules: verifiedDraftId
-          ? {
-              phase: 'ready',
-              key: JSON.stringify([source, identityKey, target, verifiedDraftId, sessionEpoch]),
-              request: state.request,
-              context: editing.rules
-            }
-          : { phase: 'idle', preloaded: editing.rules }
+        rules: {
+          phase: 'ready',
+          key: keyForDraft(restored.id),
+          request: state.request,
+          context: editing.rules,
+          editing
+        }
       });
+      return true;
     },
-    [inputRef, publish]
-  );
-  const reviewedEdit = useCallback(
-    (editing: TopicEditContext) => publish({ ...current.current, editContext: editing }),
-    [publish]
+    [current, inputRef, keyForDraft, publish]
   );
   const beginCategory = useCallback(() => {
     const run = { key: keyRef.current, request: current.current.request };
     category.current = run;
     return run;
-  }, [keyRef]);
+  }, [current, keyRef]);
   const ownsCategory = useCallback(
     (run: { key: string; request: object }, draftId: string | undefined) =>
       category.current === run &&
       run.key === keyRef.current &&
       run.request === current.current.request &&
       inputRef.current.getDraft()?.id === draftId,
-    [inputRef, keyRef]
+    [current, inputRef, keyRef]
   );
   const eligible = input.canRead && draft?.source === source && draft?.identityKey === identityKey;
   useEffect(() => {
@@ -140,12 +139,12 @@ export function useTopicDraftContext(input: {
     if (!value) return;
     const run: ReadRun = { key, request, controller: new AbortController() };
     publish({ ...state, rules: { phase: 'loading', run } });
+    const loadingRules = () => {
+      const latest = current.current;
+      return latest.rules.phase === 'loading' && latest.rules.run === run ? latest : undefined;
+    };
     const owns = () =>
-      current.current.rules.phase === 'loading' &&
-      current.current.rules.run === run &&
-      !run.controller.signal.aborted &&
-      inputRef.current.canRead &&
-      keyRef.current === run.key;
+      !!loadingRules() && !run.controller.signal.aborted && inputRef.current.canRead && keyRef.current === run.key;
     const fail = (cause: unknown) => {
       if (!owns()) return;
       const kind = sourceErrorFromUnknown(value.source, cause).kind;
@@ -179,22 +178,26 @@ export function useTopicDraftContext(input: {
         if (!owns()) return;
         publish({
           ...current.current,
-          rules: { phase: 'ready', key, request, context: result.context },
-          editContext: result.editing || current.current.editContext
+          rules: { phase: 'ready', key, request, ...result }
         });
         if (keyRef.current === run.key) inputRef.current.rulesReady(value, result.context);
       })
       .catch(fail);
     return () => {
       run.controller.abort();
-      if (current.current.rules.phase === 'loading' && current.current.rules.run === run)
-        publish({ ...current.current, rules: { phase: 'idle', preloaded: null } });
+      const latest = loadingRules();
+      if (latest) publish({ ...latest, rules: { phase: 'idle' } });
     };
-  }, [eligible, inputRef, key, keyRef, publish, request]);
+  }, [current, eligible, inputRef, key, keyRef, publish, request]);
   const rules = snapshot.rules;
-  const context = rules.phase === 'ready' ? rules.context : rules.phase === 'idle' ? rules.preloaded : null;
-  const readyKey = rules.phase === 'ready' ? rules.key : '';
-  const readyRequest = rules.phase === 'ready' ? rules.request : undefined;
+  const activeRules =
+    (rules.phase === 'ready' || rules.phase === 'failed') && rules.key === key && rules.request === request
+      ? rules
+      : undefined;
+  const ready = activeRules?.phase === 'ready' ? activeRules : undefined;
+  const context = ready?.context ?? null;
+  const readyKey = ready?.key;
+  const readyRequest = ready?.request;
   useEffect(() => {
     if (!eligible || context?.source !== 'linuxdo' || !readyKey || !readyRequest) return;
     const state = current.current;
@@ -220,25 +223,47 @@ export function useTopicDraftContext(input: {
       }
     );
     return () => run.controller.abort();
-  }, [context, eligible, inputRef, keyRef, publish, readyKey, readyRequest]);
-  const failure: Failure = rules.phase === 'failed' ? rules.failure : { kind: 'none' };
+  }, [current, context, eligible, inputRef, keyRef, publish, readyKey, readyRequest]);
+  const failure: Failure = activeRules?.phase === 'failed' ? activeRules.failure : { kind: 'none' };
+  const ownsRules = useCallback(
+    () =>
+      !!activeRules &&
+      current.current.rules === activeRules &&
+      current.current.request === request &&
+      keyRef.current === key &&
+      inputRef.current.getDraft()?.id === draft?.id,
+    [activeRules, current, request, keyRef, key, inputRef, draft?.id]
+  );
+  function setEditPassword(page?: YaohuoTopicPage) {
+    if (!eligible || !activeRules || !ownsRules()) return;
+    if (
+      page &&
+      (source !== 'yaohuo' || page.mode !== 'edit' || inputRef.current.getDraft()?.edit?.topicId !== page.topicId)
+    )
+      return;
+    publish({ ...current.current, rules: { ...activeRules, editPassword: page } });
+  }
+  function resumeVerifiedEdit(context: TopicEditContext) {
+    const value = inputRef.current.getDraft();
+    if (!eligible || !activeRules?.editPassword || !value || !ownsRules()) return false;
+    return installRestoredEdit(context, value);
+  }
   const requested =
     eligible && (rules.phase === 'ready' || rules.phase === 'failed') && rules.request !== snapshot.request;
   return {
     context,
-    editContext: snapshot.editContext,
+    editContext: ready?.editing ?? null,
     contextLoading: rules.phase === 'loading' || requested,
-    editPasswordPage:
-      eligible && rules.phase === 'failed' && rules.key === key && rules.request === request
-        ? rules.editPassword
-        : undefined,
-    dismissEditPassword,
+    editPasswordPage: eligible ? activeRules?.editPassword : undefined,
+    requestEditPassword: setEditPassword,
+    dismissEditPassword: () => setEditPassword(),
+    resumeVerifiedEdit,
     failure,
     emojiUrls: snapshot.emojis.urls,
     reload,
     reset,
     installRestoredEdit,
-    reviewedEdit,
+    ownsRules,
     beginCategory,
     ownsCategory
   };

@@ -64,7 +64,7 @@ class SvgPosterWebViewTest {
     return result
   }
 
-  private fun waitFor(result: CompletableFuture<String?>): String? {
+  private fun <T> waitFor(result: CompletableFuture<T>): T {
     val main = shadowOf(Looper.getMainLooper())
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
     while (!result.isDone && System.nanoTime() < deadline) {
@@ -118,17 +118,47 @@ class SvgPosterWebViewTest {
     assertEquals("svg_render_failed", waitFor(next))
   }
 
-  private fun assertQueuedPosterGetsNewRenderer() {
-    val before = svgPosterWebViewCreationCount()
-    val first = submit(context)
-    val next = submit(context)
-    assertEquals("svg_render_failed", waitFor(first))
-    assertEquals("svg_render_failed", waitFor(next))
-    assertEquals(before + 2, svgPosterWebViewCreationCount())
+  private fun assertQueuedPosterGetsNewRenderer(loseAfterBlank: Boolean) {
+    val events = mutableListOf<String>()
+    var created = 0
+    val renderer = SvgPosterRenderer(Executor { it.run() }, { app ->
+      val ordinal = ++created
+      object : WebView(app) {
+        override fun getUrl() = "about:blank"
+        override fun loadDataWithBaseURL(base: String?, html: String, mime: String?, encoding: String?, history: String?) {
+          events.add("load $ordinal")
+          throw IllegalStateException("Reached the page loader")
+        }
+        override fun loadUrl(url: String) {
+          events.add(url)
+          if (loseAfterBlank) {
+            val client = webViewClient
+            client.onPageFinished(this, url)
+            events.add("finished")
+            client.onRenderProcessGone(this, RendererLoss())
+            events.add("gone")
+          }
+        }
+      }
+    })
+    val results = List(2) {
+      CompletableFuture<String?>().also { renderer.enqueue(context, encodedSvg, null, 10_000L, outcome(it)) }
+    }
+    val main = shadowOf(Looper.getMainLooper())
+    main.idle()
+    if (loseAfterBlank) {
+      assertEquals(listOf("load 1", "about:blank", "finished", "gone", "load 2"), events)
+    } else {
+      assertEquals(listOf("load 1", "about:blank"), events)
+      main.idleFor(Duration.ofSeconds(3))
+      assertEquals(listOf("load 1", "about:blank", "load 2"), events)
+    }
+    assertEquals(2, renderer.webViewCreationCount())
+    results.forEach { assertEquals("svg_render_failed", it.get(1, TimeUnit.SECONDS)) }
   }
 
   @Test fun missingBlankNavigationDiscardsTheOldRendererBeforeTheNextRequestDeadline() {
-    assertQueuedPosterGetsNewRenderer()
+    assertQueuedPosterGetsNewRenderer(loseAfterBlank = false)
   }
 
   @Implements(Arguments::class)
@@ -208,26 +238,8 @@ class SvgPosterWebViewTest {
     assertEquals(before + 1, svgPosterWebViewDestructionCount())
   }
 
-  @Implements(WebView::class)
-  class LossAfterBlankWebView : ShadowWebView() {
-    @RealObject private lateinit var view: WebView
-    @Implementation override fun getUrl() = "about:blank"
-    @Implementation override fun loadDataWithBaseURL(
-      base: String?, html: String?, mime: String?, encoding: String?, history: String?
-    ) {
-      throw IllegalStateException("Reached the page loader")
-    }
-    @Implementation override fun loadUrl(url: String) {
-      val client = view.webViewClient
-      client.onPageFinished(view, url)
-      // The next preparation is active but it has not attached to a renderer yet.
-      client.onRenderProcessGone(view, RendererLoss())
-    }
-  }
-
-  @Test @Config(shadows = [LossAfterBlankWebView::class])
-  fun oldRendererExitingAfterBlankDoesNotCancelTheNextPreparation() {
-    assertQueuedPosterGetsNewRenderer()
+  @Test fun oldRendererExitingAfterBlankDoesNotCancelTheNextPreparation() {
+    assertQueuedPosterGetsNewRenderer(loseAfterBlank = true)
   }
 
   @Implements(Os::class)
@@ -353,13 +365,20 @@ class SvgPosterWebViewTest {
 
   @Test @Config(shadows = [PosterWebView::class, EncodingBitmap::class])
   fun encodingMemoryFailureRejectsThisRequestBeforeTheNextOneStarts() {
+    val events = mutableListOf<String>()
+    var loads = 0
     PosterWebView.finishPage = true
+    PosterWebView.onLoad = { events.add("load ${++loads}") }
     try {
       val first = submit(context)
       val second = submit(context)
-      assertEquals("svg_render_oom", waitFor(first))
-      assertEquals("svg_render_oom", waitFor(second))
+      first.thenAccept { events.add("first $it") }
+      second.thenAccept { events.add("second $it") }
+      waitFor(first)
+      waitFor(second)
+      assertEquals(listOf("load 1", "first svg_render_oom", "load 2", "second svg_render_oom"), events)
     } finally {
+      PosterWebView.onLoad = null
       PosterWebView.finishPage = false
     }
   }
@@ -371,10 +390,12 @@ class SvgPosterWebViewTest {
     companion object {
       var permissions: Map<String, Boolean>? = null
       var finishPage = false
+      var onLoad: (() -> Unit)? = null
     }
 
     @Implementation
     override fun loadDataWithBaseURL(base: String?, html: String?, mime: String?, encoding: String?, history: String?) {
+      onLoad?.invoke()
       permissions = with(view.settings) {
         mapOf("network" to !blockNetworkLoads, "javascript" to javaScriptEnabled, "file" to allowFileAccess, "content" to allowContentAccess)
       }
@@ -418,6 +439,24 @@ class SvgPosterWebViewTest {
   }
 
   @Test
+  fun theSvgDeadlineStillAppliesAfterResponseHeadersArrive() {
+    MockWebServer().use { server ->
+      server.enqueue(MockResponse().setHeader("Content-Type", "image/svg+xml")
+        .setBody("<svg/>").setBodyDelay(2, TimeUnit.SECONDS))
+      val headers = CountDownLatch(1)
+      val client = OkHttpClient.Builder().addInterceptor { chain ->
+        chain.proceed(chain.request()).also { headers.countDown() }
+      }.build()
+      withSvgClient(client) { module ->
+        val result = CompletableFuture<String?>()
+        module.fetchSvgDocument(server.url("/body").toString(), JavaOnlyMap(), 500.0, "body", outcome(result))
+        assertTrue(headers.await(2, TimeUnit.SECONDS))
+        assertEquals("svg_fetch_timeout", waitFor(result))
+      }
+    }
+  }
+
+  @Test
   fun anAccountRecheckStopsAnSvgReadWithoutReportingADeadline() {
     val store = ManagedCookieResponses({ null }, { _, _ -> error("Media cannot write cookies") })
     val client = OkHttpClient.Builder()
@@ -435,6 +474,46 @@ class SvgPosterWebViewTest {
       assertEquals("svg_fetch_failed", fetch("paused"))
       store.setMediaRecheck("account", false)
       assertEquals("svg_fetch_timeout", fetch("read-timeout"))
+    }
+  }
+
+  @Test @Config(shadows = [PosterArguments::class])
+  fun onlySuccessfulBoundedAvatarProbesReportTheDeclaredBitmapTypeAndCachePolicy() {
+    MockWebServer().use { server ->
+      withSvgClient(OkHttpClient()) { module ->
+        fun fetch(
+          avatar: Boolean, code: Int = 200, cache: String = "public", body: String = "<svg/>",
+          type: String = "image/png; variant=avatar"
+        ): ReadableMap? {
+          server.enqueue(MockResponse().setResponseCode(code).setHeader("Content-Type", type)
+            .setHeader("Cache-Control", cache).setBody(body))
+          val url = server.url("/avatar").toString()
+          val result = CompletableFuture<ReadableMap?>()
+          val promise = observePromise { method, args ->
+            when (method) {
+              "resolve" -> result.complete(args.firstOrNull() as ReadableMap?)
+              "reject" -> result.completeExceptionally(AssertionError(args.firstOrNull()))
+            }
+          }
+          if (avatar) module.fetchAvatarSvgDocument(url, JavaOnlyMap(), 10_000.0, "avatar", promise)
+          else module.fetchSvgDocument(url, JavaOnlyMap(), 10_000.0, "document", promise)
+          return waitFor(result)
+        }
+        for (noStore in listOf(false, true)) {
+          val result = requireNotNull(fetch(true, cache = if (noStore) "private, no-store" else "public"))
+          assertEquals("image/png", result.getString("contentType"))
+          assertEquals(noStore, result.getBoolean("noStore"))
+          assertTrue(!result.hasKey("base64"))
+        }
+        assertEquals(null, fetch(false))
+        val binary = requireNotNull(fetch(true, type = "Application/Octet-Stream; charset=utf-8"))
+        assertEquals("<svg/>", String(Base64.getDecoder().decode(binary.getString("base64"))))
+        val html = requireNotNull(fetch(true, type = "text/html"))
+        assertEquals("text/html", html.getString("contentType"))
+        assertTrue(!html.hasKey("base64"))
+        assertEquals(null, fetch(true, code = 503))
+        assertEquals(null, fetch(true, body = "x".repeat(64 * 1024 + 1)))
+      }
     }
   }
 

@@ -1,6 +1,7 @@
 import { queryPlan } from '../../helpers/readPlans';
 import {
   firstTopic,
+  siteTopic,
   firstReply,
   firstDetail,
   replyAt,
@@ -13,21 +14,22 @@ import {
   setupTopicReads
 } from './topicReadFixture';
 import { describe, expect, it, jest } from '@jest/globals';
-import { act, waitFor } from '@testing-library/react-native';
+import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { waitForState, actStart, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useTopicController } from '@/features/topic/useTopicController';
+import { useTopicLocationRequest, type LocationRecovery } from '@/features/topic/useTopicLocationRequest';
 import { createEmptyReaderState, projectReaderCommand } from '@/domain/reader/readerRecordState';
 import { type ReadGateway } from '@/sources/readGateway';
 import { parseForumTopicLink } from '@/domain/forum/links';
-import type { RepliesResponse, TopicLocationTarget, TopicDetail } from '@/domain/forum/models';
-import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
+import type { RepliesResponse, Reply, TopicLocationTarget, TopicDetail } from '@/domain/forum/models';
+import { createDiscourseReadingRuntime } from '../../../src/sources/discourseReadingRuntime';
 import { RequestCanceledError } from '@/platform/network/request';
 import { expectCalledOnce, expectNoCalls } from '../checks';
 
 function observedReadingWindow(reading: ReturnType<typeof createAliceReadingRuntime>, lastReadPostNumber = 180) {
-  const topic = { ...firstTopic, source: 'linuxdo' as const };
+  const topic = siteTopic('linuxdo');
   reading.observe([{ topicId: '1', lastReadPostNumber, highestPostNumber: 200 }], reading.startRequest());
   return { ...firstDetail, ...topic, replies: [], replyCount: 199 };
 }
@@ -46,6 +48,79 @@ function pendingVisit(
 }
 describe('topic reading entry', () => {
   setupTopicReads();
+
+  it('keeps an unfocused location dormant and ignores the previous focus recovery for the same floor', async () => {
+    const attempts: LocationRecovery[] = [];
+    let focused = false;
+    const hook = await renderHook(() =>
+      useTopicLocationRequest({
+        active: focused,
+        focused,
+        clearFilters: jest.fn(),
+        input: 'read',
+        order: 'oldest',
+        filters: '',
+        ownsVisit: () => focused,
+        detail: firstDetail,
+        replies: firstDetail.replies,
+        choose: () => ({ location: { kind: 'reply', target: { floor: 20 } }, waitFor: 'window' }),
+        async load(_, __, recovery) {
+          attempts.push(recovery);
+          return 'verification-required';
+        }
+      })
+    );
+    expect(attempts).toHaveLength(0);
+    focused = true;
+    await hook.rerender(undefined);
+    expect(attempts).toHaveLength(1);
+    focused = false;
+    await hook.rerender(undefined);
+    focused = true;
+    await hook.rerender(undefined);
+    expect(attempts).toHaveLength(2);
+    await act(() => attempts[0].settle('completed'));
+    expect(hook.result.current.resolvingTarget).toBe(true);
+    await act(() => attempts[1].settle('completed'));
+    expect(hook.result.current.resolvingTarget).toBe(false);
+    await act(() => hook.result.current.entry.onViewportConfirmed());
+    expect(hook.result.current.target).toBeUndefined();
+  });
+
+  it.each([
+    ['hidden', { hidden: true }, true],
+    ['system action', { systemAction: true }, false],
+    ['whisper', { postType: 4 }, true],
+    ['floor conflict', { replyLocationConflict: 'floor' }, false],
+    ['identity conflict', { replyLocationConflict: 'identity' }, true]
+  ] as [string, Partial<Reply>, boolean][])(
+    'resumes past an exact %s match without redirecting explicit jumps',
+    async (_label, patch, cached) => {
+      const reading = createAliceReadingRuntime();
+      const topic = observedReadingWindow(reading, 9);
+      const replies = [replyAt(9), { ...replyAt(10), ...patch }, replyAt(11)];
+      const detail: TopicDetail = cached ? { ...topic, replies, replyCompleteness: 'complete' } : topic;
+      const getReplies = jest.fn<TestGetReplies>(async () => lastReplyPage(replies, 1));
+      const hook = await renderTopicController({
+        topic,
+        readGateway: { reading, getTopic: async () => detail, getReplies }
+      });
+      try {
+        await waitForState(() =>
+          expect(hook.result.current.controller.readingEntry.targetReplyKey).toBe('comment:111')
+        );
+        expect(getReplies).toHaveBeenCalledTimes(cached ? 0 : 1);
+        if (patch.replyLocationConflict === 'identity') return;
+        const target = patch.replyLocationConflict === 'floor' ? { commentId: 110 } : { floor: 10 };
+        await actAndWait(() => hook.result.current.controller.requestReplyLocation(target));
+        expect(hook.result.current.controller.readingEntry.targetReplyKey).toBe('comment:110');
+        expect(getReplies).toHaveBeenCalledTimes(cached ? 0 : 1);
+      } finally {
+        await hook.unmount();
+        reading.dispose();
+      }
+    }
+  );
 
   it.each([true, false])(
     'keeps private conversations outside new reading and resume behavior (known before entry: %s)',
@@ -117,7 +192,7 @@ describe('topic reading entry', () => {
   );
 
   it('records a LinuxDo entry immediately even when content fails, and does not refetch when the retained route returns', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     const commit = jest.fn<Parameters<typeof useTopicController>[0]['commitReaderData']>();
     let reject!: (error: Error) => void;
     let active = true;
@@ -141,7 +216,9 @@ describe('topic reading entry', () => {
       readGateway: { getTopic, reading }
     });
     expect(commit).toHaveBeenCalledTimes(1);
-    expect(commit).toHaveBeenCalledWith(expect.objectContaining({ type: 'visit', topic }));
+    expect(commit).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'visit', topic: { ...topic, url: 'https://linux.do/t/1' } })
+    );
     await act(async () => reject(new Error('offline')));
     await waitFor(() => expect(hook.result.current.controller.topicError).toBeTruthy());
     active = false;
@@ -163,7 +240,7 @@ describe('topic reading entry', () => {
     'prefetch is revoked after detail',
     'newer reading data while pending'
   ] as const)('only adopts an authorized LinuxDo prefetch for %s', async (entry) => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const, isPrivateMessage: false };
+    const topic = { ...siteTopic('linuxdo'), isPrivateMessage: false };
     let account = 'alice';
     let linuxdo = 0;
     let appActive = true;
@@ -178,9 +255,11 @@ describe('topic reading entry', () => {
     }
     const detail = Promise.withResolvers<TopicDetail>();
     const centeredPage = Promise.withResolvers<RepliesResponse>();
+    const fallbackPage = Promise.withResolvers<RepliesResponse>();
+    const targets = [centeredPage, fallbackPage];
     const getTopic = jest.fn<TestGetTopic>(() => detail.promise);
     const getReplies = jest.fn<TestGetReplies>(({ position }) =>
-      position.kind === 'target' ? centeredPage.promise : Promise.resolve(lastReplyPage([], 1))
+      position.kind === 'target' ? targets.shift()!.promise : Promise.resolve(lastReplyPage([], 1))
     );
     const hook = await renderTopicController({
       topic,
@@ -245,18 +324,31 @@ describe('topic reading entry', () => {
         );
         await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(2));
         expect(getReplies.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+        expect(getReplies.mock.calls[1]?.[0].position).toMatchObject({ kind: 'target', target: { floor: 181 } });
       }
       await act(async () =>
         centeredPage.resolve({
-          items: [{ ...firstReply, floor: 181 }],
+          items: [{ ...firstReply, floor: 181, contentHtml: '<p>prefetched reply</p>' }],
           currentPage: 10,
           hasMore: false,
           nextPage: null,
           reading: { topicId: topic.id, readPostNumbers: [181] }
         })
       );
+      if (usesFallback) {
+        expect(hook.result.current.controller.topicReplies).toEqual([]);
+        expect(reading.state()[topic.id]?.readPosts).toEqual({});
+        await act(async () =>
+          fallbackPage.resolve(lastReplyPage([{ ...firstReply, floor: 181, contentHtml: '<p>fallback reply</p>' }], 10))
+        );
+      }
       if (adoptsPrefetch || usesFallback) {
-        await waitForState(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(181));
+        await waitForState(() =>
+          expect(hook.result.current.controller.topicReplies[0]).toMatchObject({
+            floor: 181,
+            contentHtml: usesFallback ? '<p>fallback reply</p>' : '<p>prefetched reply</p>'
+          })
+        );
         expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(true);
         expect(hook.result.current.controller.readingEntry.location?.kind).toBe('reply');
         expect(getReplies).toHaveBeenCalledTimes(usesFallback ? 2 : 1);
@@ -281,7 +373,7 @@ describe('topic reading entry', () => {
   });
 
   it('releases reading entry when the current route target settles as stale', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     const reading = createAliceReadingRuntime();
     const getReplies = jest.fn<TestGetReplies>(async () => {
       throw new RequestCanceledError();
@@ -304,7 +396,7 @@ describe('topic reading entry', () => {
   it.each(['implicit', 'explicit'] as const)(
     'resumes only an unfinished %s reading target after the retained route becomes active',
     async (entry) => {
-      const topic = { ...firstTopic, source: 'linuxdo' as const };
+      const topic = siteTopic('linuxdo');
       const reading = createAliceReadingRuntime();
       const getTopic = jest.fn<TestGetTopic>(async () => observedReadingWindow(reading));
       const getTopicReading = jest.fn<ReadGateway['getTopicReading']>();
@@ -354,7 +446,7 @@ describe('topic reading entry', () => {
   );
 
   it('accepts viewport feedback only for the current jump, even to the same floor (TOPIC-03)', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     const reading = createAliceReadingRuntime();
     const location = { kind: 'reply', target: { floor: 58 } } as const;
     const getReplies = jest.fn<TestGetReplies>(async () => lastReplyPage([replyAt(58)], 3));
@@ -383,8 +475,40 @@ describe('topic reading entry', () => {
     }
   });
 
+  it('lets the latest jump publish a shared in-flight read of the same floor (TOPIC-03)', async () => {
+    const topic = { ...siteTopic('linuxdo'), replyCount: 100 };
+    const reading = createAliceReadingRuntime();
+    const page = Promise.withResolvers<RepliesResponse>();
+    const getReplies = jest.fn<TestGetReplies>(() => page.promise);
+    const hook = await renderTopicController({
+      topic,
+      readGateway: {
+        reading,
+        getTopic: async () => ({ ...firstDetail, ...topic, replies: [replyAt(2)], replyCompleteness: 'complete' }),
+        getReplies
+      }
+    });
+    try {
+      await waitForReplies(hook, [replyAt(2)]);
+      const jump = () => hook.result.current.controller.requestReplyLocation({ floor: 58 });
+      const first = await actStart(jump);
+      await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
+      const second = await actStart(jump);
+      const outcomes = Promise.all([first.pending, second.pending]);
+      await actResolveAndWait(page, () => outcomes, lastReplyPage([replyAt(58)], 3));
+      expect(await outcomes).toEqual(['stale', 'window-ready']);
+      await waitForReplies(hook, [replyAt(58)]);
+      expect(getReplies).toHaveBeenCalledTimes(1);
+      expect(hook.result.current.controller.readingEntry.location).toMatchObject({ target: { floor: 58 } });
+    } finally {
+      page.resolve(lastReplyPage([replyAt(58)], 3));
+      await hook.unmount();
+      reading.dispose();
+    }
+  });
+
   it('keeps a replacement reading target pending when the obsolete window finishes', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     const reading = createAliceReadingRuntime();
     const requests: ((page: RepliesResponse) => void)[] = [];
     const getReplies = jest.fn<TestGetReplies>(() => new Promise((finish) => requests.push(finish)));
@@ -415,7 +539,7 @@ describe('topic reading entry', () => {
   it.each(['completed', 'failed'] as const)(
     'releases initial reading positioning after a current whole-topic refresh is %s',
     async (outcome) => {
-      const topic = { ...firstTopic, source: 'linuxdo' as const };
+      const topic = siteTopic('linuxdo');
       const reading = createAliceReadingRuntime();
       const pending = Promise.withResolvers<RepliesResponse>();
       const getReplies = jest.fn<TestGetReplies>(() => pending.promise);
@@ -453,7 +577,7 @@ describe('topic reading entry', () => {
   it.each(['completed', 'failed'] as const)(
     'releases pending reading positioning when a manual reply refresh is %s',
     async (outcome) => {
-      const topic = { ...firstTopic, source: 'linuxdo' as const };
+      const topic = siteTopic('linuxdo');
       const reading = createAliceReadingRuntime();
       const pending = Promise.withResolvers<RepliesResponse>();
       const page = lastReplyPage([{ ...firstReply, floor: 2 }], 1);
@@ -480,7 +604,7 @@ describe('topic reading entry', () => {
   );
 
   it('opens a confirmed local floor from its cached window while visit registration is pending', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     let now = 0;
     const reading = createDiscourseReadingRuntime({
       onVerificationRequired: () => undefined,
@@ -538,7 +662,7 @@ describe('topic reading entry', () => {
     'preserves the right reading window after a manual jump with a sole topic route=%s',
     async (sole) => {
       let now = 0;
-      const topic = { ...firstTopic, source: 'linuxdo' as const, replyCount: 100 };
+      const topic = { ...siteTopic('linuxdo'), replyCount: 100 };
       const openingReply = { ...firstReply, floor: 2 };
       const reading = createDiscourseReadingRuntime({
         onVerificationRequired: () => undefined,
@@ -616,7 +740,7 @@ describe('topic reading entry', () => {
   );
 
   it('shows the cached opening immediately when there is no signed-in reading identity', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     const reading = createDiscourseReadingRuntime({
       onVerificationRequired: () => undefined,
       queryClient: appQueryClient,
@@ -644,7 +768,7 @@ describe('topic reading entry', () => {
   });
 
   it('retries an interrupted cached visit on focus without reloading the topic', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     let focused = true;
     const reading = createAliceReadingRuntime();
     const getTopic = jest.fn<TestGetTopic>(async () => ({ ...firstDetail, ...topic, replyCompleteness: 'complete' }));
@@ -681,7 +805,7 @@ describe('topic reading entry', () => {
   it.each(['topic', 'replies'] as const)(
     'keeps a manual %s refresh in control when the initial server decision arrives',
     async (section) => {
-      const topic = { ...firstTopic, source: 'linuxdo' as const };
+      const topic = siteTopic('linuxdo');
       const detail = {
         ...firstDetail,
         ...topic,
@@ -739,7 +863,7 @@ describe('topic reading entry', () => {
   );
 
   it('reuses a cached reading window and loads only a new cross-device target on re-entry', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     const reading = createAliceReadingRuntime();
     const getTopic = jest.fn<TestGetTopic>(async () => observedReadingWindow(reading, 20));
     let lastReadPostNumber = 20;
@@ -790,7 +914,7 @@ describe('topic reading entry', () => {
   });
 
   it('registers an entry that joins an untracked in-flight topic query before choosing its reply window', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     const reading = createAliceReadingRuntime();
     const { resolve: finishDetail, promise } = Promise.withResolvers<TopicDetail>();
     const registration = Promise.withResolvers<void>();
@@ -836,7 +960,7 @@ describe('topic reading entry', () => {
   it.each(['opening', 'server-reset', 'invalidated', 'failed-target'] as const)(
     'rebuilds an unsuitable retained reading window on %s re-entry',
     async (entry) => {
-      const topic = { ...firstTopic, source: 'linuxdo' as const };
+      const topic = siteTopic('linuxdo');
       const reading = createAliceReadingRuntime();
       const getTopic = jest.fn<TestGetTopic>(async () => {
         reading.observe([{ topicId: '1', lastReadPostNumber: 80, highestPostNumber: 100 }], reading.startRequest());
@@ -886,9 +1010,10 @@ describe('topic reading entry', () => {
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
       await act(async () => replyRead.resolve());
       await waitFor(() => expect(first.result.current.controller.topicReplies[0]?.floor).toBe(81));
+      const queryKey = first.result.current.controller.topicQueryKey;
       await act(async () => first.unmount());
       if (entry === 'invalidated' || entry === 'failed-target') {
-        await appQueryClient.invalidateQueries({ queryKey: ['forum', 'linuxdo', 'topic'], refetchType: 'none' });
+        await appQueryClient.invalidateQueries({ queryKey, refetchType: 'none' });
       }
       replyRead = Promise.withResolvers<void>();
       const second = await renderTopicController({
@@ -921,7 +1046,7 @@ describe('topic reading entry', () => {
   );
 
   it('opens cached content after the decision window and ignores a late resume target', async () => {
-    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const topic = siteTopic('linuxdo');
     const reading = createAliceReadingRuntime();
     let finish!: () => void;
     const gateway = {
@@ -976,6 +1101,110 @@ describe('topic reading entry', () => {
       ['newest', 'start']
     ]);
   });
+
+  it('starts at the first page after switching back to an order previously opened at a target', async () => {
+    const target = replyAt(9);
+    const tail = replyAt(40);
+    const start = replyAt(2);
+    const detail = { ...firstDetail, replies: [], replyCount: 40 };
+    const getReplies = jest.fn<TestGetReplies>(async (request) => {
+      if (request.position.kind === 'target') return lastReplyPage([target], 2);
+      return request.order === 'newest' ? lastReplyPage([tail], 4) : lastReplyPage([start], 1);
+    });
+    const hook = await renderTopicController({
+      location: { kind: 'reply', target: { floor: 9 } },
+      readGateway: { getTopic: async () => detail, getReplies }
+    });
+    await waitForReplies(hook, [target]);
+    await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
+    await waitForReplies(hook, [tail]);
+    await act(async () => hook.result.current.session.commands.view.changeReplyOrder('oldest'));
+    await waitForReplies(hook, [start]);
+  });
+
+  it('restores the reading anchor after two order changes from the middle of a linux.do topic', async () => {
+    let now = 0;
+    const topic = { ...siteTopic('linuxdo'), replyCount: 100 };
+    const middle = replyAt(58);
+    const tail = replyAt(101);
+    const start = replyAt(2);
+    const reading = createDiscourseReadingRuntime({
+      onVerificationRequired: () => undefined,
+      queryClient: appQueryClient,
+      scope: () => 'alice',
+      send: async () => undefined,
+      now: () => now
+    });
+    const detail = { ...observedReadingWindow(reading, 57), ...topic };
+    const getReplies = jest.fn<TestGetReplies>(async ({ position, order }) => {
+      if (position.kind === 'target')
+        return { ...lastReplyPage([middle], 3), previousPage: 2, previousOffset: 30, currentOffset: 50 };
+      return lastReplyPage([order === 'newest' ? tail : start], 1);
+    });
+    const gateway = { reading, getTopic: async () => detail, getReplies, getTopicReading: async () => undefined };
+    const first = await renderTopicController({ topic, readGateway: gateway, isSoleTopicRoute: () => true });
+    try {
+      await waitForReplies(first, [middle]);
+      const anchor = { floor: 58, rowKey: 'seen-row', offset: 23, revision: 'v1' };
+      const session = reading.begin(topic.id);
+      session.active(true);
+      session.visible([58], anchor);
+      now = 1200;
+      session.end();
+      await waitFor(() => expect(reading.state()[topic.id].server.lastReadPostNumber).toBe(58));
+      const saved = reading.state()[topic.id];
+      expect(saved.anchor).toEqual(anchor);
+      await act(async () => first.result.current.controller.readingEntry.onViewportConfirmed());
+      await act(async () => first.result.current.session.commands.view.changeReplyOrder('newest'));
+      await waitForReplies(first, [tail]);
+      await act(async () => first.result.current.session.commands.view.changeReplyOrder('oldest'));
+      await waitForReplies(first, [start]);
+      expect(reading.state()[topic.id]).toEqual(saved);
+      await act(async () => first.unmount());
+      const returned = await renderTopicController({ topic, readGateway: gateway, isSoleTopicRoute: () => true });
+      await waitForReplies(returned, [middle]);
+      expect(returned.result.current.controller.readingEntry.anchor).toEqual(anchor);
+      await act(async () => returned.unmount());
+    } finally {
+      reading.dispose();
+    }
+  });
+
+  it.each(['embedded', 'separate'] as const)(
+    'keeps the %s Yaohuo replies readable after opening a missing floor link (TOPIC-03)',
+    async (seed) => {
+      const topic = siteTopic('yaohuo');
+      const visible = replyAt(2);
+      const detail: TopicDetail = {
+        ...firstDetail,
+        ...topic,
+        replyCount: 1,
+        replies: seed === 'embedded' ? [visible] : [],
+        replyHasMore: seed === 'separate',
+        replyCompleteness: seed === 'embedded' ? 'complete' : 'partial'
+      };
+      const notify = jest.fn();
+      const getReplies = jest.fn<TestGetReplies>(async ({ position }) => {
+        if (position.kind === 'target') throw new Error('目标楼层未找到');
+        return lastReplyPage([visible], 1);
+      });
+      const hook = await renderTopicController({
+        topic,
+        location: { kind: 'reply', target: { floor: 99 } },
+        notify,
+        readGateway: { getTopic: async () => detail, getReplies }
+      });
+      await waitFor(() => expect(notify).toHaveBeenCalled());
+      await waitForReplies(hook, [visible]);
+      const read = hook.result.current.controller;
+      expect(read.readingEntry.targetReplyKey).toBeUndefined();
+      expect(read.repliesError).toBeNull();
+      expect(read.topicDetail?.replyCount).toBe(1);
+      expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(
+        seed === 'embedded' ? ['target'] : ['target', 'start']
+      );
+    }
+  );
 
   it('settles the loading indicator when an explicit missing reply has no seeded window', async () => {
     const notify = jest.fn();

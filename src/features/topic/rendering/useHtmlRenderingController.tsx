@@ -48,7 +48,7 @@ export function useHtmlRenderingController({
   onOpenUser,
   nodeSeekMediaUserAgent,
   selectedTopic,
-  settings,
+  settings: { fontFamily, fontScale, lineHeight },
   theme,
   topicDetail,
   webViewBlockMessage
@@ -65,6 +65,7 @@ export function useHtmlRenderingController({
   topicDetail: TopicDetail | null;
   webViewBlockMessage: string;
 }) {
+  const settings = useMemo(() => ({ fontFamily, fontScale, lineHeight }), [fontFamily, fontScale, lineHeight]);
   const formulaScope = selectedTopic
     ? `${mediaSessionIdentity}:${selectedTopic.source}:${selectedTopic.id}`
     : undefined;
@@ -100,12 +101,9 @@ export function useHtmlRenderingController({
         settings,
         theme
       }),
-    [mediaContext.contentSource, settings.fontFamily, settings.fontScale, settings.lineHeight, theme]
+    [mediaContext.contentSource, settings, theme]
   );
-  const htmlRendererStyles = useMemo(
-    () => createHtmlRendererStyles(settings, theme),
-    [settings.fontFamily, settings.fontScale, theme]
-  );
+  const htmlRendererStyles = useMemo(() => createHtmlRendererStyles(settings, theme), [settings, theme]);
   const openImagePreview = useLatestCallback(onOpenImagePreview);
   const openHtmlLink = useLatestCallback(
     (href: string, event?: { stopPropagation?: () => void }, explicitTarget?: ReplyLocationTarget) => {
@@ -182,9 +180,8 @@ export function useHtmlRenderingController({
             }
           : rendererProps.onPress
       );
-      const className = String(props.tnode.attributes?.class || '');
-      const isMentionLink = className.split(/\s+/).includes('forum-mention-link');
-      const isFloorLink = className.split(/\s+/).includes('forum-floor-link');
+      const isMentionLink = props.tnode.classes.includes('forum-mention-link');
+      const isFloorLink = props.tnode.classes.includes('forum-floor-link');
       if (!isMentionLink && !isFloorLink) {
         if (linkedPicture || isPreviewableImageUrl(props.tnode.attributes?.href)) {
           let link;
@@ -283,7 +280,6 @@ export function useHtmlRenderingController({
       ...createContentMediaRenderers({
         htmlRendererStyles,
         mediaContext,
-        mediaSessionIdentity,
         nodeSeekMediaUserAgent,
         openHtmlLink,
         settings,
@@ -305,36 +301,18 @@ export function useHtmlRenderingController({
     };
   }, [
     formulaCache,
-    htmlBaseStyle.lineHeight,
+    htmlBaseStyle,
     mediaContext,
-    mediaSessionIdentity,
     nodeSeekMediaUserAgent,
     openImagePreview,
     openHtmlLink,
-    settings.fontScale,
-    htmlRendererStyles.htmlFloorLink,
-    htmlRendererStyles.htmlMentionLink,
-    htmlRendererStyles.htmlReplyReferenceFloorText,
-    htmlRendererStyles.htmlReplyReferenceLabel,
-    htmlRendererStyles.htmlReplyReferenceMentionText,
-    htmlRendererStyles.htmlReplyReferenceRow,
-    htmlRendererStyles.htmlReplyReferenceSeparator,
-    htmlRendererStyles.inlineForumImage,
-    htmlRendererStyles.inlineForumImageText,
-    theme,
-    theme.ink,
-    theme.line,
-    theme.mist,
-    theme.muted,
-    theme.primary,
-    theme.primarySoft,
-    theme.primaryStrong,
-    theme.surface,
-    theme.surface2
+    settings,
+    htmlRendererStyles,
+    theme
   ]);
   const iframeRenderer = useMemo(
     () => createIframeRenderer({ htmlRendererStyles, mediaSessionIdentity, theme, webViewBlockMessage }),
-    [htmlRendererStyles.inlineForumImageText, mediaSessionIdentity, theme, webViewBlockMessage]
+    [htmlRendererStyles, mediaSessionIdentity, theme, webViewBlockMessage]
   );
   const htmlRenderers = useMemo<HtmlRenderers>(
     () => ({ ...contentRenderers, iframe: iframeRenderer }),
@@ -343,7 +321,7 @@ export function useHtmlRenderingController({
 
   const htmlRenderersProps = useMemo<HtmlRenderersProps>(
     () => topicBodyRendererProps(settings, theme.ink, (event, href) => openHtmlLink(href, event)),
-    [openHtmlLink, settings.fontFamily, settings.fontScale, settings.lineHeight, theme.ink]
+    [openHtmlLink, settings, theme.ink]
   );
 
   return {

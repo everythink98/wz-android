@@ -3,7 +3,13 @@ import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { withAndroidGestures, prepareDeviceEvidence } from './agent-device-runtime.mjs';
-import { adbForSerial, assertSettledFeedSourcePage } from './feed-gesture-helpers.mjs';
+import {
+  adbForSerial,
+  assertSettledFeedSourcePage,
+  feedScrollDistance,
+  orderedFeedSourceTabs,
+  visibleFeedRows
+} from './feed-gesture-helpers.mjs';
 
 const serial = process.env.ANDROID_SERIAL;
 const evidence = process.argv[2];
@@ -17,7 +23,7 @@ prepareDeviceEvidence(evidence);
 const adb = adbForSerial(serial);
 await withAndroidGestures(serial, async ({ run: device, snapshot }) => {
   const initial = snapshot();
-  const tabs = initial.filter((n) => n.identifier?.startsWith('feed-source-')).sort((a, b) => a.rect.x - b.rect.x);
+  const tabs = orderedFeedSourceTabs(initial);
   assert(tabs.length >= 3 && tabs[0].identifier === 'feed-source-all', 'Visible source order is required.');
   const rail = initial.find((n) => n.identifier?.startsWith('feed-secondary-'))?.rect;
   assert(rail?.x === 0 && rail.width > 0, 'Start on one full Feed page.');
@@ -173,25 +179,13 @@ await withAndroidGestures(serial, async ({ run: device, snapshot }) => {
   device('press', 'id="feed-source-yaohuo"');
   device('wait', 'id="feed-topic-first"', '60000');
   pan(px(0.4), py(0.75), px(0.06), -Math.round(list.height * 0.25), 500, '--pointer-count', '2');
-  const beforeSingle = snapshot().filter(
-    (n) =>
-      n.type === 'android.widget.Button' &&
-      n.label?.length > 10 &&
-      n.rect.width > rail.width * 0.8 &&
-      n.rect.y > py(0.15) &&
-      n.rect.y < py(0.7)
-  );
+  const beforeSingle = visibleFeedRows(snapshot(), rail.width, py);
   assert(beforeSingle.length >= 2, 'Single-finger recovery needs visible list content.');
   pan(px(0.6), py(0.8), 0, -Math.round(list.height * 0.4));
   await check('two-finger-then-single-finger', 'feed-source-yaohuo');
-  const afterSingle = snapshot();
-  assert(
-    beforeSingle.filter((n) => {
-      const match = afterSingle.find((other) => other.label === n.label);
-      return !match || Math.abs(match.rect.y - n.rect.y) > 10;
-    }).length >= 2,
-    'Single-finger scrolling must actually move content after two-finger input.'
-  );
+  const distance = feedScrollDistance(beforeSingle, visibleFeedRows(snapshot(), rail.width, py));
+  assert(distance !== undefined, 'BLOCKED_BY_ENV: need two common rows to measure single-finger recovery.');
+  assert(distance > 10, 'Single-finger scrolling must actually move content after two-finger input.');
   const target = tabs[0];
   adb(
     'shell',

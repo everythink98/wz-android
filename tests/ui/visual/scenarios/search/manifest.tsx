@@ -2,10 +2,11 @@ import { candidatePlans } from '../../../../helpers/readPlans';
 import { View } from 'react-native';
 
 import type { Category, Source, Topic } from '@/domain/forum/models';
-import { DEFAULT_SEARCH_FILTERS, type SearchFilterState } from '@/domain/forum/searchFilters';
+import { sourceLabel } from '@/domain/forum/presentation';
+import { defaultSearchFilterForSource, type SearchFilterState } from '@/domain/forum/searchFilters';
 import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { SearchFilterSheet } from '@/features/search/SearchFilterSheet';
-import type { SearchGroup } from '@/platform/query/searchPages';
+import type { SearchGroup } from '@/features/search/listItems';
 import { SearchScreen } from '@/features/search/SearchScreen';
 import { createSearchStyles } from '@/features/search/styles';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -40,14 +41,10 @@ function topic(source: Source, index: number): Topic {
 
 function filters(): SearchFilterState {
   return {
-    linuxdo: {
-      ...DEFAULT_SEARCH_FILTERS.linuxdo,
-      tags: [...DEFAULT_SEARCH_FILTERS.linuxdo.tags],
-      visited: [...DEFAULT_SEARCH_FILTERS.linuxdo.visited]
-    },
-    nodeseek: { ...DEFAULT_SEARCH_FILTERS.nodeseek },
-    v2ex: { ...DEFAULT_SEARCH_FILTERS.v2ex },
-    yaohuo: { ...DEFAULT_SEARCH_FILTERS.yaohuo }
+    linuxdo: defaultSearchFilterForSource('linuxdo'),
+    nodeseek: defaultSearchFilterForSource('nodeseek'),
+    v2ex: defaultSearchFilterForSource('v2ex'),
+    yaohuo: defaultSearchFilterForSource('yaohuo')
   };
 }
 
@@ -56,7 +53,7 @@ function groups(state: SearchScenarioState): SearchGroup[] {
   if (state === 'aggregate') {
     return sources.map((source, index) => ({
       items: [topic(source, index + 1), topic(source, index + 5)],
-      label: source,
+      label: sourceLabel(source),
       settled: true,
       source
     }));
@@ -89,12 +86,12 @@ function groups(state: SearchScenarioState): SearchGroup[] {
     ];
   }
   if (state === 'external') {
-    return ['linuxdo', 'nodeseek'].map((source) => ({
+    return (['linuxdo', 'nodeseek'] as const).map((source) => ({
       externalSearchUrl: `https://visual.invalid/google/${source}`,
       items: [],
-      label: source === 'linuxdo' ? 'linux.do' : 'NodeSeek',
+      label: sourceLabel(source),
       settled: true,
-      source: source as Source
+      source
     }));
   }
   if (state === 'pagination-error') {
@@ -118,16 +115,8 @@ function SearchScenario({ state }: { state: SearchScenarioState }) {
   const { settings } = useReaderThemeStyles(noStyles);
   const query = state === 'idle' ? '' : 'Android';
   const searchSource = state === 'auth' ? 'yaohuo' : state === 'empty' || state === 'pagination-error' ? 'v2ex' : 'all';
-  const expectedSearchSources =
-    state === 'auth'
-      ? (['yaohuo'] as const)
-      : state === 'empty' || state === 'pagination-error'
-        ? (['v2ex'] as const)
-        : state === 'partial'
-          ? (['v2ex', 'linuxdo'] as const)
-          : state === 'external'
-            ? (['linuxdo', 'nodeseek'] as const)
-            : sources;
+  const searchGroups = groups(state);
+  const expectedSearchSources = state === 'idle' ? sources : searchGroups.map((group) => group.source);
   const topicStateIndex: TopicListItemStateIndex = {
     favorites: {},
     history: {},
@@ -150,13 +139,13 @@ function SearchScenario({ state }: { state: SearchScenarioState }) {
         />
       )}
       expectedSearchSources={expectedSearchSources}
-      externalSearchSources={state === 'external' ? ['linuxdo', 'nodeseek'] : []}
+      externalSearchSources={state === 'external' ? expectedSearchSources : []}
       linuxDoAiState={{ count: 0, enabled: false, status: 'idle' }}
       linuxDoAiVisible={false}
       query={query}
       readScope={`visual:${state}`}
       recentSearches={state === 'idle' ? ['Android 大字号', '深色主题'] : []}
-      searchGroups={groups(state)}
+      searchGroups={searchGroups}
       searchSource={searchSource}
       submittedQuery={query}
       topicStateIndex={topicStateIndex}

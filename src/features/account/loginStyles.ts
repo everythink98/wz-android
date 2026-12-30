@@ -22,6 +22,7 @@ import {
 } from '@/ui/theme/tokens';
 
 export const loginFormInsets = { maxWidth: 480, horizontal: 20 };
+const inlineCaptchaHeight = 72;
 
 const loginForm = {
   alignSelf: 'center',
@@ -58,7 +59,7 @@ export function createCustomLoginFormViewStyles(theme: ReaderTheme, settings: Re
     savedCredentialFillButton: actionTarget,
     captchaSection: { gap: 10 },
     sectionLabel: ui.weightedText('600', theme.ink, 14, 20),
-    inlineCaptchaSlot: { minHeight: 72, width: '100%', justifyContent: 'center', overflow: 'hidden' },
+    inlineCaptchaSlot: { minHeight: inlineCaptchaHeight, width: '100%', justifyContent: 'center', overflow: 'hidden' },
     captchaStatusRow: row(8),
     captchaStatusText: captchaCaption,
     captchaHintRow: row(8, 'space-between'),
@@ -98,7 +99,7 @@ export function createTwoFactorStepViewStyles(theme: ReaderTheme, settings: Read
 
 export function createCaptchaOnlyWebViewStyles(theme: ReaderTheme) {
   return StyleSheet.create({
-    inlineHost: { width: '100%', backgroundColor: 'transparent', overflow: 'hidden' },
+    inlineHost: { height: inlineCaptchaHeight, width: '100%', backgroundColor: 'transparent', overflow: 'hidden' },
     popupHost: { flex: 1, width: '100%', backgroundColor: theme.surface },
     webView: { flex: 1, backgroundColor: 'transparent' }
   });

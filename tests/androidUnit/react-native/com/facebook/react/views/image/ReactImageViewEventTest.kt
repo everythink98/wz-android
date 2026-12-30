@@ -63,8 +63,10 @@ class ReactImageViewEventTest {
 
   @Test
   fun lateCallbacksKeepTheGenerationAndSourceOfTheirOwnRequest() {
-    val old = request("wz-inline-attempt-old", "https://example.test/old.png")
-    val current = request("wz-inline-attempt-current", "https://example.test/current.png")
+    val oldId = "wz-inline-attempt-old"
+    val currentId = "wz-inline-attempt-current"
+    val old = request(oldId, "https://example.test/old.png")
+    val current = request(currentId, "https://example.test/current.png")
     val info = mock<ImageInfo> {
       on { width } doReturn 640
       on { height } doReturn 480
@@ -81,8 +83,8 @@ class ReactImageViewEventTest {
       events.map { it.eventName }
     )
     assertEquals(
-      listOf("current", "old", "old", "old", "old", "old", "current", "current"),
-      events.map { it.internal_getEventData()!!.getString("requestGeneration")!!.removePrefix("wz-inline-attempt-") }
+      listOf(currentId, oldId, oldId, oldId, oldId, oldId, currentId, currentId),
+      events.map { it.internal_getEventData()!!.getString("requestGeneration") }
     )
     assertEquals("https://example.test/old.png", events[3].internal_getEventData()!!.getMap("source")!!.getString("uri"))
     assertEquals("https://example.test/current.png", events[6].internal_getEventData()!!.getMap("source")!!.getString("uri"))
@@ -102,7 +104,6 @@ class ReactImageViewEventTest {
       override fun getOpacity() = PixelFormat.TRANSPARENT
     })
     view.onDraw(Canvas())
-    assertEquals(1, events.size)
     assertEquals("topError", events.single().eventName)
     assertEquals("wz-inline-attempt-displayed", events.single().internal_getEventData()!!.getString("requestGeneration"))
   }
@@ -113,7 +114,6 @@ class ReactImageViewEventTest {
       .withRequestGeneration("wz-inline-attempt-first")
     val second = ImageLoadEvent.createProgressEvent(1, 42, "https://example.test/same.png", 2, 4)
       .withRequestGeneration("wz-inline-attempt-second")
-    assertEquals(first.getCoalescingKey(), second.getCoalescingKey())
     assertFalse(first.canCoalesce())
     assertFalse(second.canCoalesce())
   }

@@ -1,10 +1,7 @@
-import { useQueryClient } from '@tanstack/react-query';
+import { useLayoutEffect, useMemo, useState } from 'react';
+import { useQueryClient, type QueryKey } from '@tanstack/react-query';
 import { readerLibraryQueryKeys } from '@/platform/query/serverState';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { projectReaderSources } from '@/domain/reader/contentSourcePreferences';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { recordStartupPhase } from '@/platform/diagnostics/startupTiming';
-import { errorMessage } from '@/platform/network/errors';
 import {
   createEmptyReaderState,
   readerStorageRestartMessage,
@@ -12,6 +9,10 @@ import {
   type ReaderSettingsUpdate,
   type ReaderState
 } from '@/domain/reader/readerRecordState';
+import { recordStartupPhase } from '@/platform/diagnostics/startupTiming';
+import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
+import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
+import { errorMessage } from '@/platform/network/errors';
 import {
   commitReaderCommand,
   exportReaderDataBackup,
@@ -19,152 +20,136 @@ import {
   loadReaderState,
   subscribeReaderStorageFreeze
 } from '@/platform/storage/readerDataStore';
-import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
-import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { prepareSavedReaderFonts } from '@/ui/theme/useReaderFonts';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { createReaderCommandQueue } from './readerCommandQueue';
 
-export async function loadInitialReaderData({
+type Notify = (message: string) => void;
+async function loadInitialReaderData({
   isActive,
-  load = loadReaderState,
   notify,
   onLoaded
 }: {
   isActive: () => boolean;
-  load?: () => Promise<ReaderState>;
-  notify: (message: string) => void;
+  notify: Notify;
   onLoaded: (data: ReaderState, status: 'ready' | 'recovery') => void;
 }) {
+  recordStartupPhase('reader-start');
+  const trace = beginDiagnosticTrace('reader-data', 'restore');
+  let data: ReaderState;
   try {
-    const state = await load();
-    if (isActive()) onLoaded(state, 'ready');
+    data = await loadReaderState();
   } catch (error) {
-    if (!isActive()) return;
-    notify(`本机资料读取失败，已进入恢复模式；请先导入备份再修改本机资料：${errorMessage(error)}`);
-    onLoaded(createEmptyReaderState(), 'recovery');
+    finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
+    if (isActive()) {
+      onLoaded(createEmptyReaderState(), 'recovery');
+      notify('本机资料读取失败，已进入恢复模式。请重启重试或导入备份。');
+    }
+    return;
   }
+  finishDiagnosticTrace(trace, 'success');
+  if (isActive()) onLoaded(data, 'ready');
 }
 
-export function useReaderRuntime({ notify }: { notify: (message: string) => void }) {
-  const queryClient = useQueryClient();
-  const [commands] = useState(createReaderCommandQueue);
-  const [view, setView] = useState(commands.snapshot);
-  const { data: readerData, status: readerStatus, committedContentSources } = view;
-  const contentSources = useMemo(
-    () => projectReaderSources(readerData.settings.contentSources, committedContentSources),
-    [readerData.settings.contentSources, committedContentSources]
-  );
-  const readerDataRef = commands.dataRef;
-  const notifyRef = useCommittedRef(notify);
-  const publish = useCallback(() => {
-    if (commands.active) setView(commands.snapshot);
-  }, [commands]);
-  const requireRestart = useCallback(() => {
-    const initializing = commands.status === 'loading';
-    commands.requireRestart();
-    publish();
-    if (initializing) recordStartupPhase('reader-ready');
-  }, [commands, publish]);
+export function useReaderRuntime({ notify }: { notify: Notify }) {
+  const client = useQueryClient();
+  const [queue] = useState(createReaderCommandQueue);
+  const [snapshot, show] = useState(queue.snapshot);
+  const notice = useLatestCallback(notify);
+
   useLayoutEffect(() => {
-    const lifetime = commands.attached();
-    const unsubscribe = subscribeReaderStorageFreeze(requireRestart);
-    return () => {
-      unsubscribe();
-      lifetime.abort();
-    };
-  }, [commands, requireRestart]);
-
-  const commitReaderData = useCallback(
-    (command: ReaderCommand) => {
-      const operation = commands.enqueue(command);
-      if (!operation) {
-        if (!commands.active) return;
-        switch (commands.status) {
-          case 'restart-required':
-            notifyRef.current(readerStorageRestartMessage);
-            break;
-          case 'recovery':
-            notifyRef.current('本机资料读取失败，请先导入备份再修改本机资料。');
-            break;
-          case 'loading':
-            notifyRef.current('本机资料尚未加载完成，请稍后再试。');
-            break;
-        }
-        return;
-      }
-      const trace = beginDiagnosticTrace('reader-data', 'mutate', { state: 'queued' });
-      publish();
-      // Storage is the single ordering owner. UI completion handlers preserve the
-      // same order and rebase pending absolute intents after success or rollback.
-      void commitReaderCommand(command).then(
-        (change) => {
-          if (commands.settled(operation, change)) publish();
-          for (const collection of change.changed)
-            void queryClient.invalidateQueries({ queryKey: readerLibraryQueryKeys.collection(collection) });
-          finishDiagnosticTrace(trace, 'success');
-        },
-        (error) => {
-          if (commands.settled(operation)) publish();
-          finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
-          if (commands.current(operation.owner)) notifyRef.current(errorMessage(error));
-        }
-      );
-    },
-    [commands, notifyRef, publish, queryClient]
-  );
-
-  const updateSettings = useCallback(
-    (patch: ReaderSettingsUpdate) => commitReaderData({ type: 'settings', patch }),
-    [commitReaderData]
-  );
-  const importBackup = useCallback(
-    async (json: string) => {
-      if (commands.status === 'restart-required') throw new Error(readerStorageRestartMessage);
-      if (commands.status === 'loading') throw new Error('本机资料尚未加载完成，请稍后再试。');
-      const state = await importReaderDataBackup(json, commands.status === 'recovery');
-      // Import invalidates all loaded collections, even when membership is equal.
-      commands.restored(state, 'ready');
-      void queryClient.invalidateQueries({ queryKey: readerLibraryQueryKeys.all });
-      publish();
-    },
-    [commands, publish, queryClient]
-  );
-
-  const exportBackup = useCallback(() => {
-    if (commands.status === 'restart-required') return Promise.reject(new Error(readerStorageRestartMessage));
-    if (commands.status !== 'ready') return Promise.reject(new Error('本机资料尚未恢复，无法导出。'));
-    return exportReaderDataBackup();
-  }, [commands]);
-
-  useEffect(() => {
-    if (commands.status !== 'loading') return;
-    const owner = commands.signal;
-    const isActive = () => commands.current(owner) && commands.status === 'loading';
+    const owner = queue.attached();
+    const unsubscribe = subscribeReaderStorageFreeze(() => {
+      queue.requireRestart();
+      show(queue.snapshot);
+    });
     void loadInitialReaderData({
-      isActive,
-      load: async () => {
-        const state = await loadReaderState();
-        if (isActive()) await prepareSavedReaderFonts(queryClient, state.settings);
-        return state;
-      },
-      notify: (message) => notifyRef.current(message),
-      onLoaded: (state, status) => {
-        commands.restored(state, status);
-        publish();
+      isActive: () => queue.current(owner.signal) && queue.status !== 'restart-required',
+      notify: notice,
+      onLoaded(data, status) {
+        queue.restored(data, status);
+        show(queue.snapshot);
         recordStartupPhase('reader-ready');
       }
     });
-  }, [commands, notifyRef, publish, queryClient]);
+    return () => {
+      owner.abort();
+      unsubscribe();
+    };
+  }, [notice, queue]);
 
+  const actions = useMemo(() => {
+    function refresh(queryKey: QueryKey) {
+      void client.cancelQueries({ queryKey });
+      void client.invalidateQueries({ queryKey });
+    }
+    function unavailable() {
+      return queue.status === 'restart-required' ? readerStorageRestartMessage : '本机资料尚未恢复，请先导入备份。';
+    }
+    function commitReaderData(command: ReaderCommand) {
+      const op = queue.enqueue(command);
+      if (!op) {
+        if (!queue.signal.aborted) notice(unavailable());
+        return;
+      }
+      show(queue.snapshot);
+      const trace = beginDiagnosticTrace('reader-data', 'mutate');
+      void commitReaderCommand(command).then(
+        (receipt) => {
+          queue.settled(op, receipt);
+          if (!queue.signal.aborted) show(queue.snapshot);
+          for (const collection of receipt.changed) refresh(readerLibraryQueryKeys.collection(collection));
+          finishDiagnosticTrace(trace, 'success');
+        },
+        (error) => {
+          queue.settled(op);
+          finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
+          if (!queue.signal.aborted) {
+            show(queue.snapshot);
+            notice(errorMessage(error));
+          }
+        }
+      );
+    }
+    return {
+      commitReaderData,
+      updateSettings: (patch: ReaderSettingsUpdate) => commitReaderData({ type: 'settings', patch }),
+      async exportBackup() {
+        if (queue.status !== 'ready' || queue.signal.aborted) throw new Error(unavailable());
+        return exportReaderDataBackup();
+      },
+      async importBackup(json: string) {
+        const { signal, status } = queue;
+        if (signal.aborted || (status !== 'ready' && status !== 'recovery')) throw new Error(unavailable());
+        const isCurrent = () => queue.current(signal) && queue.status === 'recovery';
+        const confirm = () =>
+          AppDialog.ask(
+            '替换损坏的本机资料？',
+            '原有资料无法读取。替换后原件将无法恢复。',
+            { text: '替换', style: 'destructive' },
+            { signal }
+          );
+        const data = await importReaderDataBackup(json, status === 'recovery' ? { isCurrent, confirm } : undefined);
+        refresh(readerLibraryQueryKeys.all);
+        if (queue.current(signal)) {
+          queue.restored(data, 'ready');
+          show(queue.snapshot);
+        }
+      }
+    };
+  }, [client, notice, queue]);
+  const { data, status, committedContentSources } = snapshot;
+  const sources = data.settings.contentSources;
+  const contentSources = useMemo(
+    () => projectReaderSources(sources, committedContentSources),
+    [sources, committedContentSources]
+  );
   return {
-    commitReaderData,
-    updateSettings,
-    contentSources,
-    readerData,
-    readerStatus,
-    readerDataLoaded: readerStatus !== 'loading',
-    readerDataRef,
-    importBackup,
-    exportBackup
+    ...actions,
+    readerData: data,
+    readerDataRef: queue.dataRef,
+    readerStatus: status,
+    readerDataLoaded: status !== 'loading',
+    contentSources
   };
 }

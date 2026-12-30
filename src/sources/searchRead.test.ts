@@ -7,11 +7,22 @@ import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnostic
 import { searchTopics } from './searchRead';
 
 describe('search read', () => {
+  it.each([0, -1e20, 1.5, Infinity])('does not dispatch an invalid search page %j', async (page) => {
+    const fetcher = vi.fn(async () => new Response(''));
+    await expect(searchTopics({ source: 'yaohuo', query: 'test', page, fetcher })).resolves.toMatchObject({
+      items: [],
+      hasMore: false,
+      nextPage: null
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it('uses the positive query for Yaohuo and filters excluded or blank titles', async () => {
     const read = (rows: string[]) =>
       searchTopics({
         source: 'yaohuo',
         query: 'keep -excluded',
+        filter: { source: 'yaohuo', category: '177' },
         fetcher: async (input) => {
           expect(new URL(input).searchParams.get('key')).toBe('keep');
           return new Response(
@@ -23,7 +34,7 @@ describe('search read', () => {
       });
     const blank = '<span class="post-flag">置顶</span>';
     const result = await read(['keep first', blank, 'keep excluded']);
-    expect(result.items.map((item) => item.title)).toEqual(['keep first']);
+    expect(result.items).toMatchObject([{ title: 'keep first', categoryId: '177' }]);
     expect(sourceDiagnosticSummary(result)).toMatchObject({ missingTitleCount: 1, hasDegradation: true });
     await expect(read([blank])).rejects.toThrow('搜索结果缺少标题');
   });

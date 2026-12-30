@@ -1,403 +1,300 @@
-import { replyKey } from '@/domain/forum/feed';
-import type { Topic, TopicPoll } from '@/domain/forum/models';
+import { useCallback, useMemo } from 'react';
+import { useMutationState, useQueryClient } from '@tanstack/react-query';
+import type { Topic } from '@/domain/forum/models';
+import { topicKey } from '@/domain/forum/entityKeys';
 import { isSessionSource } from '@/domain/forum/sourceCatalog';
-import { topicActionStateKey } from '@/domain/forum/topicActionState';
-import { topicKey } from '@/domain/reader/readerData';
-import { type WritableSessionTicket, WritableSessionBlockedError } from '@/domain/session/writableSessionGate';
-import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
-import { errorMessage } from '@/platform/network/errors';
-import { forumWrites } from '@/platform/query/forumWrites';
+import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
+import { finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
+import { forumWrites, type ForumWrites } from '@/forum/forumWrites';
 import { forumMutationKeys } from '@/platform/query/serverState';
-import { isLinuxDoCloudflareError } from '@/sources/errors';
-import { errorRequiresAccountRecheck } from '@/sources/sourceErrors';
+import { forumSessionFailure } from '@/sources/sessionFailure';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useMemo, useRef } from 'react';
 import type { TopicSessionController } from '../useTopicSessionController';
+import type { ReplyWindow } from '../model/replyPagination';
+import { replyEditTargetIsCurrent, STALE_REPLY_EDIT_MESSAGE } from './replyTarget';
+import { siteBookmarkNeedsRead, topicActionKey } from './actionHelpers';
 import {
-  siteBookmarkActionKey,
-  siteBookmarkNeedsRead,
-  topicPollLockActionKey,
-  topicPollVoteActionKey
-} from './actionHelpers';
-import {
-  type TopicActionDecision,
+  topicActionDecisionMessage,
   type TopicActionDecisionFor,
   type TopicActionDecisionRequest,
-  topicActionDecisionMessage
+  type TopicActionDecision
 } from './topicActionDecision';
-import { isRawUnauthorized } from '@/platform/network/writeOutcome';
 import {
   HandledMutationError,
-  mutationFailure,
   TopicWriteFailure,
-  type TopicWriteDelivery,
-  writeDeliveryOutcome
+  mutationFailure,
+  writeDeliveryOutcome,
+  type TopicWriteDelivery
 } from './topicActionDelivery';
 import type {
   CompletedMutation,
-  MutationCompletion,
-  TopicMutationResult,
   MutationInput,
-  MutationVariables,
-  TopicActionScope,
+  MutationCompletion,
   TopicActionsRuntime,
+  TopicActionScope,
+  TopicMutationResult,
   TopicWriteControls
 } from './topicActionRuntime';
-import type { ReplyWindow } from '../model/replyPagination';
-import { cancelTopicReads } from '../model/topicReplyViews';
-import { replyEditTargetIsCurrent, STALE_REPLY_EDIT_MESSAGE } from './replyTarget';
 
-// Admission ends once the task starts. Receipts from dispatched writes still need reconciliation after blur.
-type ScheduledMutation = MutationVariables & { canStart: () => boolean };
-
-type TopicActionMutationRuntime = Pick<
-  TopicActionsRuntime,
-  'notify' | 'ensureWritableSession' | 'showLinuxDoVerification'
-> &
+type Controls = Pick<TopicActionsRuntime, 'notify' | 'ensureWritableSession' | 'showLinuxDoVerification'> &
   Pick<
     TopicWriteControls,
     | 'assertWritableTicket'
     | 'currentWritableTicket'
-    | 'needsActionCheck'
+    | 'actionPhase'
     | 'ownsActionVisit'
-    | 'cacheKeys'
+    | 'writeTarget'
     | 'reportAccountError'
   > & {
     actionTopic: TopicActionScope['actionTopic'];
     baseDecisionFor: TopicActionDecisionFor;
     detachReplyEdit: TopicSessionController['commands']['composer']['detachEdit'];
-    currentViewRef: { readonly current: Pick<TopicActionsRuntime, 'topicDetail' | 'topicReplies'> };
+    currentViewRef: { readonly current: Pick<TopicActionsRuntime, 'topicReplies'> };
   };
+type QueueEntry = { key: string; busy: boolean; upload: boolean; current: () => boolean };
 
-export function useTopicActionMutations({
-  actionTopic,
-  assertWritableTicket,
-  baseDecisionFor,
-  needsActionCheck,
-  ownsActionVisit,
-  cacheKeys,
-  currentViewRef,
-  detachReplyEdit,
-  currentWritableTicket,
-  ensureWritableSession,
-  reportAccountError,
-  showLinuxDoVerification,
-  notify
-}: TopicActionMutationRuntime) {
-  const queryClient = useQueryClient();
-  const pendingActionReservationsRef = useRef(new Set<string>());
+async function settleView(
+  result: MutationCompletion,
+  ownsSession: () => boolean,
+  ownsPage: () => boolean
+): Promise<CompletedMutation['sync']> {
+  if (!ownsSession()) return 'skipped';
+  try {
+    await result.applyResult?.();
+    if (!result.refresh) return 'applied';
+    if (!ownsPage()) return 'skipped';
+    if (result.refresh === 'failed') return 'refresh-failed';
+    const refreshed = await result.refresh();
+    return refreshed === 'completed' ? 'applied' : refreshed === 'stale' ? 'skipped' : 'refresh-failed';
+  } catch {
+    return 'refresh-failed';
+  }
+}
 
-  const mutationSource = actionTopic?.source || 'nodeseek';
-  const mutationTopicId = actionTopic?.id || 'global';
-
+export function useTopicActionMutations(controls: Controls) {
+  const client = useQueryClient();
+  const messages = useCommittedRef(controls.notify);
+  const { actionTopic, actionPhase, baseDecisionFor, detachReplyEdit, ownsActionVisit } = controls;
+  const scope = topicKey(actionTopic);
   const mutationKey = useMemo(
-    () => forumMutationKeys.topic(mutationSource, mutationTopicId),
-    [mutationSource, mutationTopicId]
+    () => forumMutationKeys.topic(actionTopic.source, actionTopic.id),
+    [actionTopic.source, actionTopic.id]
   );
-
-  const mutationScope = `forum:${mutationSource}:topic:${mutationTopicId}`;
-
-  const assertCurrentReplyEdit = useCallback<TopicActionScope['assertCurrentReplyEdit']>(
-    (target, ticket, source, topicId, repliesKey, serverConfirmed = false) => {
-      if (replyEditTargetIsCurrent(target, ticket, source, topicId, queryClient.getQueryData<ReplyWindow>(repliesKey)))
-        return;
-      detachReplyEdit(target);
-      notify(STALE_REPLY_EDIT_MESSAGE);
-      throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied', serverConfirmed);
-    },
-    [detachReplyEdit, notify, queryClient]
-  );
-
-  const pendingVariables = useMutationState<MutationVariables>({
-    filters: { mutationKey, status: 'pending' },
-    select: (entry) => entry.state.variables as MutationVariables
+  const entries = useMutationState({
+    filters: { mutationKey, exact: true, status: 'pending' },
+    select: (mutation) => mutation.state.variables as QueueEntry
   });
+  const pending = entries.filter((entry) => entry?.current?.());
+  const isActionReserved = useCallback(
+    (key: string) => {
+      return !!client.isMutating({
+        mutationKey,
+        exact: true,
+        predicate: (mutation) => {
+          const entry = mutation.state.variables as QueueEntry | undefined;
+          return entry?.key === key && entry.current();
+        }
+      });
+    },
+    [client, mutationKey]
+  );
 
   const decisionFor = useCallback(
-    (request: TopicActionDecisionRequest, liveCheck?: boolean): TopicActionDecision => {
-      const target = request.target || request.reply;
-      const postInteraction =
-        request.interaction || (request.action === 'like' || request.action === 'boost' ? request.action : undefined);
-      let actionKey = request.actionKey;
-      if (!actionKey && actionTopic) {
-        const key = topicKey(actionTopic);
-        if (postInteraction && target?.commentId)
-          actionKey = topicActionStateKey({ topicKey: key, targetId: target.commentId, action: postInteraction });
-        else if (request.action === 'vote' && request.poll) actionKey = topicPollVoteActionKey(key, request.poll);
-        else if (request.action === 'manage-poll' && request.poll)
-          actionKey = topicPollLockActionKey(key, request.poll);
-        else if (request.action === 'bookmark') actionKey = siteBookmarkActionKey(actionTopic);
-      }
-      const verify =
-        (liveCheck ?? Boolean(actionKey && needsActionCheck(actionKey))) ||
+    (request: TopicActionDecisionRequest, live?: ForumWrites): TopicActionDecision => {
+      const key = topicActionKey(actionTopic, request);
+      const phase = key && actionPhase(key, live, request.action === 'vote' ? request.poll : undefined);
+      const checking =
+        phase === 'awaiting-read' ||
+        phase === 'accepted' ||
         (request.action === 'bookmark' && siteBookmarkNeedsRead(actionTopic));
+      const openingLookup = request.action === 'bookmark' && actionTopic.pendingOpening?.target.source === 'yaohuo';
       const decision = baseDecisionFor({
         ...request,
-        ...(verify ? { alreadyComplete: false, objectAllowed: true } : {}),
+        ...(checking ? { alreadyComplete: false, objectAllowed: true } : {}),
         pending:
-          request.pending ?? Boolean(actionKey && pendingVariables.some((entry) => entry?.actionKey === actionKey))
+          openingLookup ||
+          (request.pending ??
+            (phase === 'sending' ||
+              (!!key && entries.some((entry) => entry?.key === scope + ':' + key && entry.current()))))
       });
-      return verify && decision.allowed ? { allowed: true, reason: 'verify' } : decision;
+      return checking && decision.allowed
+        ? { allowed: true, reason: 'verify', ...(phase === 'accepted' && { voteAccepted: true }) }
+        : decision;
     },
-    [actionTopic, baseDecisionFor, needsActionCheck, pendingVariables]
+    [actionPhase, actionTopic, baseDecisionFor, entries, scope]
   );
-
   const decisionForRef = useCommittedRef(decisionFor);
-
-  // A pending check permits a read, never a write that was prepared by an older dialog.
-  const decideIntent = useCallback(
-    (input: MutationInput, pending: boolean, liveCheck?: boolean): TopicActionDecision => {
-      const decision = decisionForRef.current({ ...input.decision, actionKey: input.actionKey, pending }, liveCheck);
-      if (!decision.allowed || (decision.reason === 'verify') === (input.intent === 'verify')) return decision;
-      return { allowed: false, reason: input.intent === 'write' ? 'verify' : 'already-complete' };
+  const assertCurrentReplyEdit = useCallback<TopicActionScope['assertCurrentReplyEdit']>(
+    (target, ticket, source, topicId, repliesKey, serverConfirmed) => {
+      const cached = client.getQueryData<ReplyWindow>(repliesKey);
+      if (replyEditTargetIsCurrent(target, ticket, source, topicId, cached)) return;
+      if (ownsActionVisit()) messages.current(STALE_REPLY_EDIT_MESSAGE);
+      detachReplyEdit(target);
+      throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied', serverConfirmed);
     },
-    [decisionForRef]
+    [client, detachReplyEdit, messages, ownsActionVisit]
   );
 
-  const { mutateAsync } = useMutation<CompletedMutation, unknown, ScheduledMutation>({
-    mutationKey,
-    scope: { id: mutationScope },
-    mutationFn: async (variables) => {
-      if (!variables.canStart()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
-      assertWritableTicket(variables.ticket);
-      // Replies reconciled at publication can leave other routes' reads in flight.
-      const mergesReplyReads =
-        variables.decision.action === 'delete-reply' || (variables.source === 'linuxdo' && variables.editTarget);
-      if (!mergesReplyReads) await cancelTopicReads(queryClient, variables);
-      if (!variables.canStart()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
-      assertWritableTicket(variables.ticket);
-      // While the task was queued, another visit may have created or settled the check before React committed.
-      const session = forumWrites(queryClient, variables.ticket);
-      const { actionKey, intent } = variables;
-      const check = session.interactions.snapshot().get(actionKey);
-      const awaitingCheck = Boolean(check || session.polls.get(actionKey)?.phase === 'awaiting-read');
-      const decision = decideIntent(variables, false, awaitingCheck);
-      if (!decision.allowed)
-        throw new HandledMutationError(
-          topicActionDecisionMessage(decision),
-          'blocked',
-          decision.reason === 'identity-pending' ? 'identity_pending' : 'permission_denied'
-        );
-      const topicCheck =
-        variables.source !== 'nodeseek' &&
-        (variables.decision.action === 'vote' || variables.decision.action === 'bookmark');
-      if (variables.editTarget)
-        assertCurrentReplyEdit(
-          variables.editTarget,
-          variables.ticket,
-          variables.source,
-          variables.topicId,
-          variables.repliesKey
-        );
-      const rollbackOptimistic = variables.applyOptimistic?.(variables);
-      markDiagnosticStage(variables.trace, 'apply', {
-        source: variables.source,
-        state: variables.applyOptimistic ? 'optimistic' : 'pending',
-        localApplied: Boolean(variables.applyOptimistic)
-      });
-      // Only the write transport marks dispatch. Setup, pickers and readbacks share no write evidence.
-      const delivery: TopicWriteDelivery = { dispatchState: { mayHaveSent: false } };
-      let completion: MutationCompletion;
-      try {
-        assertWritableTicket(variables.ticket);
-        completion = await variables.task(variables.ticket, delivery);
-      } catch (caught) {
-        const failure =
-          caught instanceof TopicWriteFailure
-            ? caught
-            : new TopicWriteFailure(writeDeliveryOutcome(delivery, caught), caught);
-        if (topicCheck && intent === 'write' && failure.receipt === 'uncertain' && session.active)
-          session.interactions.mark(actionKey);
-        const error = failure.original;
-        if (rollbackOptimistic && failure.receipt !== 'confirmed') {
-          rollbackOptimistic();
-          markDiagnosticStage(variables.trace, 'rollback', { source: variables.source, state: 'local' });
-        }
-        if (isRawUnauthorized(error)) {
-          const message = errorMessage(error);
-          if (variables.canStart()) notify(message);
-          reportAccountError(error, variables.ticket, variables.trace);
-          throw new TopicWriteFailure(failure.receipt, new HandledMutationError(message, 'failure', 'login_required'));
-        }
-        if (variables.source === 'linuxdo' && errorRequiresAccountRecheck(error)) {
-          reportAccountError(error, variables.ticket, variables.trace);
-        }
-        throw failure;
-      }
-
-      // A server receipt is final. Keep reconciliation inside the serialized operation, outside the rollback path.
-      const { receipt } = completion;
-      const serverConfirmed = receipt !== 'checked';
-      const isCurrent = () => currentWritableTicket(variables.ticket) && variables.isCurrent?.() !== false;
-      const finishStale = (sync: CompletedMutation['sync']): CompletedMutation => {
-        finishDiagnosticTrace(variables.trace, 'stale', {
-          source: variables.source,
-          reason: 'stale',
-          serverConfirmed
-        });
-        return { receipt, sync, page: 'stale' };
-      };
-      let sync: CompletedMutation['sync'] = 'applied';
-      try {
-        if (currentWritableTicket(variables.ticket)) completion.reconcileCache?.();
-        if (!isCurrent()) return finishStale('skipped');
-        if (topicCheck && receipt === 'checked' && check !== session.interactions.snapshot().get(actionKey))
-          return finishStale('skipped');
-        await completion.applyResult?.(variables);
-        if (topicCheck && receipt === 'checked') session.interactions.confirm(actionKey, check);
-        if (!isCurrent()) return finishStale('skipped');
-        if (completion.refresh) {
-          const outcome = completion.refresh === 'failed' ? 'failed' : await completion.refresh(variables);
-          if (outcome === 'stale') sync = 'skipped';
-          else if (outcome !== 'completed') sync = 'refresh-failed';
-        }
-      } catch {
-        sync = 'refresh-failed';
-      }
-      if (!isCurrent() || !variables.canStart()) return finishStale(sync);
-      const message =
-        typeof completion.successMessage === 'function'
-          ? completion.successMessage(sync)
-          : sync === 'refresh-failed'
-            ? serverConfirmed
-              ? '操作已提交，请刷新核对，勿重复提交'
-              : '本机状态未更新，请刷新核对'
-            : completion.successMessage;
-      if (message) notify(message);
-      finishDiagnosticTrace(variables.trace, sync === 'refresh-failed' ? 'partial' : 'success', {
-        source: variables.source,
-        serverConfirmed,
-        ...(sync === 'refresh-failed' ? { reason: 'refresh_failed' } : {})
-      });
-      return { receipt, sync, page: variables.canStart() ? 'current' : 'stale' };
-    }
-  });
-
+  const {
+    currentWritableTicket,
+    reportAccountError,
+    currentViewRef,
+    ensureWritableSession,
+    assertWritableTicket,
+    writeTarget
+  } = controls;
   const executeMutation = useCallback(
-    async (actionTopic: Topic, variables: MutationInput): Promise<TopicMutationResult> => {
-      const canStart = () => ownsActionVisit() && variables.isCurrent?.() !== false;
-      if (variables.isCurrent?.() === false) {
-        finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
-        return { receipt: 'not-sent', page: canStart() ? 'current' : 'stale' };
-      }
-      const reservationKey = `${actionTopic.source}:${actionTopic.id}:${variables.actionKey}`;
-      const duplicate = queryClient.getMutationCache().find({
-        mutationKey: forumMutationKeys.topic(actionTopic.source, actionTopic.id),
-        status: 'pending',
-        predicate: (entry) =>
-          (entry.state.variables as MutationVariables | undefined)?.actionKey === variables.actionKey
-      });
-      let request = variables.decision;
-      if (variables.isCurrent) {
-        const { topicDetail: currentTopic, topicReplies: currentReplies } = currentViewRef.current;
-        const reply = request.action === 'delete-reply' ? request.reply : undefined;
-        const poll = actionTopic.source === 'nodeseek' ? request.poll : undefined;
-        if (reply) {
-          const key = replyKey(reply);
-          const currentReply = currentReplies.find((item) => replyKey(item) === key);
-          if (currentReply) request = { ...request, reply: currentReply };
-        } else if (poll?.id) {
-          const matchesPoll = (item: TopicPoll) => item.id === poll.id;
-          let currentPoll = currentTopic?.polls?.find(matchesPoll);
-          if (!currentPoll) {
-            for (const reply of currentReplies) {
-              currentPoll = reply.polls?.find(matchesPoll);
-              if (currentPoll) break;
-            }
-          }
-          if (currentPoll) request = { ...request, poll: currentPoll };
-        }
-      }
-      const decision = decideIntent(
-        { ...variables, decision: request },
-        request.pending === true || Boolean(duplicate) || pendingActionReservationsRef.current.has(reservationKey)
-      );
-      if (!decision.allowed) {
-        const message = topicActionDecisionMessage(decision);
-        if (message) notify(message);
-        finishDiagnosticTrace(variables.trace, 'blocked', {
-          source: actionTopic.source,
-          reason: normalizeDiagnosticReason({ reason: decision.reason })
-        });
-        return { receipt: 'not-sent', page: canStart() ? 'current' : 'stale' };
-      }
-      if (!canStart()) {
-        finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
-        return { receipt: 'not-sent', page: canStart() ? 'current' : 'stale' };
-      }
-      pendingActionReservationsRef.current.add(reservationKey);
+    async (topic: Topic, input: MutationInput): Promise<TopicMutationResult> => {
+      const { trace, decision, actionKey } = input;
+      const { source, id: topicId } = topic;
+      const replyTarget = input.editTarget ?? decision.reply;
+
+      const key = scope + ':' + actionKey;
       let ticket: WritableSessionTicket | undefined;
-      try {
-        if (!isSessionSource(actionTopic.source)) {
-          throw new WritableSessionBlockedError('当前来源不支持写操作', 'login_required');
-        }
-        ticket = await ensureWritableSession(actionTopic.source);
-        if (!canStart()) {
-          finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
-          return { receipt: 'not-sent', page: canStart() ? 'current' : 'stale' };
-        }
-        const keys = cacheKeys(actionTopic, ticket, variables.editTarget?.floor);
-        if (variables.editTarget)
-          assertCurrentReplyEdit(variables.editTarget, ticket, actionTopic.source, actionTopic.id, keys.repliesKey);
-        return await mutateAsync({
-          ...variables,
-          ...keys,
-          canStart,
-          decision: request,
-          ticket,
-          source: actionTopic.source,
-          topicId: actionTopic.id
+      const ownsSession = () => !ticket || currentWritableTicket(ticket);
+      const ownsPage = () => ownsSession() && (input.isCurrent ?? ownsActionVisit)();
+      const delivery: TopicWriteDelivery = { dispatchState: { mayHaveSent: false } };
+      function stale(confirmed: boolean) {
+        finishDiagnosticTrace(trace, 'stale', {
+          source,
+          reason: 'stale',
+          ...(confirmed ? { serverConfirmed: true } : {})
         });
-      } catch (caught) {
-        // Only the dispatched task can carry a receipt. Admission and session checks precede it.
-        const receipt = caught instanceof TopicWriteFailure ? caught.receipt : 'not-sent';
-        const error = caught instanceof TopicWriteFailure ? caught.original : caught;
-        const challenge = isLinuxDoCloudflareError(error);
-        const failure = mutationFailure(
-          error,
-          challenge || error instanceof WritableSessionBlockedError ? 'blocked' : 'failure'
-        );
-        const current = (!ticket || currentWritableTicket(ticket)) && canStart();
-        if (current && challenge) showLinuxDoVerification(failure.message, { kind: 'website', isCurrent: canStart });
-        else if (current && failure.outcome !== 'canceled' && !(error instanceof HandledMutationError))
-          notify(failure.message);
-        const outcome = current || failure.outcome === 'canceled' ? failure.outcome : 'stale';
-        finishDiagnosticTrace(variables.trace, outcome, {
-          source: actionTopic.source,
-          reason: outcome === 'stale' ? 'stale' : challenge ? 'verification_required' : failure.reason,
-          ...(receipt === 'confirmed' ? { serverConfirmed: true } : {})
-        });
-        const page = current && outcome !== 'stale' ? 'current' : 'stale';
-        if (receipt === 'not-sent' && failure.outcome === 'canceled') return { receipt, page, reason: 'canceled' };
-        return receipt === 'confirmed' ? { receipt, sync: 'skipped', page } : { receipt, page };
-      } finally {
-        pendingActionReservationsRef.current.delete(reservationKey);
       }
+      function failed(caught: unknown, trackedSession?: ForumWrites): TopicMutationResult {
+        const error = caught instanceof TopicWriteFailure ? caught.original : caught;
+        const receipt = writeDeliveryOutcome(delivery, caught);
+        if (
+          receipt === 'uncertain' &&
+          input.intent === 'write' &&
+          trackedSession?.active &&
+          !trackedSession.interactions.snapshot().has(actionKey)
+        ) {
+          trackedSession.interactions.mark(actionKey, input.postVote);
+        }
+        const failure = mutationFailure(error);
+        const page = ownsPage() ? 'current' : 'stale';
+        const accountError = forumSessionFailure(error);
+        if (ticket && ownsSession() && accountError) reportAccountError(error, ticket, trace, ownsPage);
+        if (failure.outcome === 'canceled') finishDiagnosticTrace(trace, 'canceled', { source, reason: 'canceled' });
+        else if (page === 'stale' || failure.outcome === 'stale')
+          stale(receipt === 'confirmed' || failure.serverConfirmed);
+        else {
+          if (input.postVote && receipt === 'uncertain' && !accountError) {
+            messages.current('投票结果待核对');
+          } else if (!(error instanceof HandledMutationError) && accountError !== 'verification-required') {
+            messages.current(accountError === 'http-401' ? '登录已失效' : failure.message);
+          }
+          finishDiagnosticTrace(trace, failure.outcome, { source, reason: failure.reason });
+        }
+        if (receipt === 'confirmed') return { page, receipt, sync: 'skipped' };
+        if (receipt === 'not-sent' && failure.outcome === 'canceled') return { page, receipt, reason: 'canceled' };
+        return { page, receipt };
+      }
+      function guard(live?: ForumWrites) {
+        if (!ownsPage()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
+        const commentId = replyTarget?.commentId;
+        const reply = commentId
+          ? (currentViewRef.current.topicReplies.find((r) => r.commentId === commentId) ?? decision.reply)
+          : decision.reply;
+        const check = decisionForRef.current({ ...decision, reply, actionKey, pending: false }, live);
+        if (!check.allowed || (check.reason === 'verify') !== (input.intent === 'verify')) {
+          const message = topicActionDecisionMessage(check) || '操作状态已变化，请刷新后重试';
+          messages.current(message);
+          throw new HandledMutationError(message, 'blocked', 'permission_denied');
+        }
+      }
+
+      async function perform(): Promise<TopicMutationResult> {
+        if (!isSessionSource(source)) throw new HandledMutationError('当前来源不支持此操作', 'blocked', 'unsupported');
+        guard();
+        ticket = await ensureWritableSession(source);
+        assertWritableTicket(ticket);
+        const { action } = decision;
+        const keys = writeTarget(topic, ticket, replyTarget?.floor);
+        const track = !input.reservation && (action === 'bookmark' || action === 'vote' || action === 'like');
+        const session = forumWrites(client, ticket);
+        if (track) await client.cancelQueries({ queryKey: keys.detailKey, exact: true });
+        assertWritableTicket(ticket);
+        if (input.editTarget) assertCurrentReplyEdit(input.editTarget, ticket, source, topicId, keys.repliesKey);
+        guard(session);
+        const previous = session.interactions.snapshot().get(actionKey);
+        let result: MutationCompletion;
+        try {
+          result = await input.task(ticket, delivery, keys);
+        } catch (error) {
+          return failed(error, track ? session : undefined);
+        }
+        const sync = await settleView(result, ownsSession, ownsPage);
+        if (track && ownsSession()) {
+          if (sync === 'refresh-failed') {
+            const vote = previous?.kind === 'vote' ? previous : input.postVote;
+            session.interactions.mark(actionKey, vote ? { ...vote, accepted: true } : previous);
+          } else if (previous) session.interactions.confirm(actionKey, previous);
+        }
+        const { receipt, successMessage } = result;
+        const confirmed = receipt !== 'checked';
+        if (!ownsPage()) {
+          stale(confirmed);
+          return { receipt, sync, page: 'stale' };
+        }
+        const message =
+          typeof successMessage === 'function'
+            ? successMessage(sync)
+            : sync === 'refresh-failed'
+              ? confirmed
+                ? '操作已提交，请刷新核对，勿重复提交'
+                : '本机状态未更新，请刷新核对'
+              : successMessage;
+        if (message) messages.current(message);
+        finishDiagnosticTrace(trace, sync === 'refresh-failed' ? 'partial' : 'success', {
+          source,
+          ...(sync === 'refresh-failed' ? { reason: 'refresh_failed' } : {})
+        });
+        return { receipt, sync, page: 'current' };
+      }
+      if (!ownsPage() || isActionReserved(key)) {
+        finishDiagnosticTrace(trace, 'blocked', { source, reason: 'busy' });
+        return { receipt: 'not-sent', page: ownsPage() ? 'current' : 'stale' };
+      }
+      // Query 的排队记录也是入口状态。只提交按钮需要的标识，正文不进入变量和结果。
+      const entry: QueueEntry = { key, busy: input.busy, upload: decision.action === 'upload', current: ownsSession };
+      return client
+        .getMutationCache()
+        .build(client, {
+          mutationKey,
+          scope: { id: scope },
+          retry: false,
+          gcTime: 0,
+          networkMode: 'always',
+          mutationFn: () => perform().catch(failed)
+        })
+        .execute(entry);
     },
     [
-      cacheKeys,
+      client,
+      scope,
+      mutationKey,
       ownsActionVisit,
-      decideIntent,
-      assertCurrentReplyEdit,
-      ensureWritableSession,
-      mutateAsync,
-      notify,
-      currentViewRef,
-      queryClient,
       currentWritableTicket,
-      showLinuxDoVerification
+      reportAccountError,
+      currentViewRef,
+      ensureWritableSession,
+      assertWritableTicket,
+      writeTarget,
+      decisionForRef,
+      assertCurrentReplyEdit,
+      isActionReserved,
+      messages
     ]
   );
-  const isActionReserved = useCallback((key: string) => pendingActionReservationsRef.current.has(key), []);
   return {
     decisionFor,
     decisionForRef,
     assertCurrentReplyEdit,
     executeMutation,
     isActionReserved,
-    writeBusy: pendingVariables.some((variables) => variables?.busy !== false),
-    replyImageUploading: pendingVariables.some((variables) => variables?.decision.action === 'upload')
+    writeBusy: pending.some((entry) => entry.busy),
+    replyImageUploading: pending.some((entry) => entry.upload)
   };
 }

@@ -24,18 +24,6 @@ export {
   FORUM_VIDEO_TAG
 };
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-export function recordText(record: Record<string, unknown>, ...keys: string[]) {
-  for (const key of keys) {
-    const value = record[key];
-    if ((typeof value === 'string' || typeof value === 'number') && String(value).trim()) return String(value).trim();
-  }
-  return '';
-}
-
 export function absoluteUrl(value: unknown, baseUrl: string) {
   const text = String(value || '').trim();
   if (!text) {
@@ -540,10 +528,7 @@ export function hasRenderableHtmlContent(value: unknown, parsedRoot?: ReturnType
     });
     return found;
   } catch {
-    return new RegExp(
-      `<(?:img|iframe|audio|video|${FORUM_AUDIO_TAG}|${FORUM_VIDEO_TAG}|${FORUM_VIDEO_STICKER_TAG}|${FORUM_LINK_CARD_TAG}|${FORUM_TERMINAL_REPORT_TAG})\\b`,
-      'i'
-    ).test(String(value || ''));
+    return new RegExp(`<(?:${[...RENDERABLE_MEDIA_TAGS].join('|')})(?=[\\s/>])`, 'i').test(String(value || ''));
   }
 }
 
@@ -605,27 +590,8 @@ export function elementText(element: HTMLElement | null | undefined) {
   return forumNodeText(element).replace(/\s+/g, ' ').trim();
 }
 
-export type ForumTextTape = { readonly text: string; readonly nonWhitespacePrefix: Uint32Array };
+export type ForumTextTape = { readonly text: string };
 export type ForumTextSegment = { readonly tape: ForumTextTape; readonly start: number; readonly end: number };
-
-function forumTextTape() {
-  // Range-only readers need the decoded text but never query whitespace counts.
-  let counts: Uint32Array | undefined;
-  return {
-    text: '',
-    get nonWhitespacePrefix(): Uint32Array {
-      if (counts) return counts;
-      const { text } = this;
-      const prefix = new Uint32Array(text.length + 1);
-      const whitespace = /\s/;
-      for (let offset = 0; offset < text.length; offset++) {
-        prefix[offset + 1] = prefix[offset] + Number(!whitespace.test(text[offset]));
-      }
-      counts = prefix;
-      return prefix;
-    }
-  };
-}
 
 // With a root, newly inserted branches inherit the nearest indexed parent's exclusions.
 // Without one, index only requested subtrees, including any nested references.
@@ -635,7 +601,7 @@ export function createForumTextIndex(root?: HTMLElement, excludedElements?: Read
   const excludedAncestor = !root && excludedElements?.size ? createClosestElementLookup(excludedElements) : undefined;
 
   function register(branch: HTMLElement, inheritedExclusion = false) {
-    const tape = forumTextTape();
+    const tape = { text: '' };
     const parts: string[] = [];
     // The first visible leaf following each opening tag supplies its trimmed start on exit.
     const starts: number[] = [];

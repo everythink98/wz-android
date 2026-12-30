@@ -10,7 +10,7 @@ import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { useSearchController } from '@/features/search/useSearchController';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { RequestReadVerification } from '../../../src/forum/readRecovery';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { DEFAULT_SEARCH_FILTERS, type SearchFilterState } from '@/domain/forum/searchFilters';
 import type { SiteSessionState, SiteSessionViewModels } from '@/domain/session/siteSessionState';
@@ -43,21 +43,16 @@ const DEFAULT_CATEGORIES: Parameters<typeof useSearchController>[0]['categories'
   { source: 'linuxdo', id: '4', name: '开发调优', slug: 'dev' }
 ];
 
-export const standardTopic: Topic = createTestTopic('linuxdo', '1', {
+const standardTopicFields = {
   title: '普通结果',
   createdAt: '2026-07-17T00:00:00.000Z',
   replyCount: 1
-});
-
-const SOURCE_TOPIC_URLS: Record<Source, (id: string) => string> = {
-  linuxdo: (id) => `https://linux.do/t/${id}`,
-  v2ex: (id) => `https://www.v2ex.com/t/${id}`,
-  nodeseek: (id) => `https://www.nodeseek.com/post-${id}-1`,
-  yaohuo: (id) => `https://www.yaohuo.me/bbs-${id}.html`
 };
 
+export const standardTopic: Topic = topicFor('linuxdo');
+
 export function topicFor(source: Source, id = '1', overrides: Partial<Topic> = {}): Topic {
-  return { ...standardTopic, source, id, url: SOURCE_TOPIC_URLS[source](id), ...overrides };
+  return { ...createTestTopic(source, id, standardTopicFields), ...overrides };
 }
 
 export const LINUXDO_LATEST_FILTERS: SearchFilterState = {
@@ -169,7 +164,6 @@ type RenderSearchOptions = {
   enabledSearchSources?: readonly Source[];
   sessionViewModels?: SiteSessionViewModels;
   reconcileIdentityStatus?: (source: SessionSource) => Promise<AccountReconcileResult>;
-  showYaohuoLogin?: (message?: string, recovery?: ReadRecovery) => void;
   getActive?: () => boolean;
   getLinuxDoVerificationActive?: () => boolean;
   getSessionViewModels?: () => SiteSessionViewModels;
@@ -192,7 +186,6 @@ export async function renderSearch({
   enabledSearchSources = defaultSearchSources,
   sessionViewModels = loggedInSessions,
   reconcileIdentityStatus,
-  showYaohuoLogin,
   getActive = () => true,
   getLinuxDoVerificationActive = () => false,
   getSessionViewModels = () => sessionViewModels,
@@ -204,12 +197,8 @@ export async function renderSearch({
 }: RenderSearchOptions = {}) {
   appQueryClient.clear();
   const notify = jest.fn<(message: string) => void>();
-  const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-  const showNodeSeekVerification = jest.fn<(message: string, recovery: ReadRecovery) => void>();
-  const requestYaohuoVerification = jest.fn<(message: string, recovery: ReadRecovery) => void>();
-  const showYaohuoLoginMock = showYaohuoLogin
-    ? jest.fn<(message?: string, recovery?: ReadRecovery) => void>(showYaohuoLogin)
-    : jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+  const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
+  const showYaohuoLogin = jest.fn<(message?: string) => void>();
   const onOpenExternalSearch = jest.fn<(url: string) => void>();
   const reconcileIdentityStatusMock = asMock(reconcileIdentityStatus, reconcileSameIdentity);
   const emptyPage = async () => lastTopicPage([]);
@@ -268,10 +257,8 @@ export async function renderSearch({
         reconcileIdentityStatus: reconcileIdentityStatusMock,
         active: getActive(),
         sessionViewModels: getSessionViewModels(),
-        showLinuxDoVerification,
-        showNodeSeekVerification,
-        requestYaohuoVerification,
-        showYaohuoLogin: showYaohuoLoginMock,
+        requestReadVerification,
+        showYaohuoLogin,
         readGateway
       });
       onRender?.(controller);
@@ -287,10 +274,8 @@ export async function renderSearch({
     searchTagOptions: searchTagOptionsMock,
     searchUserOptions: searchUserOptionsMock,
     notify,
-    showLinuxDoVerification,
-    showNodeSeekVerification,
-    requestYaohuoVerification,
-    showYaohuoLogin: showYaohuoLoginMock,
+    requestReadVerification,
+    showYaohuoLogin,
     onOpenExternalSearch,
     reconcileIdentityStatus: reconcileIdentityStatusMock
   };

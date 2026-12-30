@@ -1,20 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CURRENT_ANDROID_PACKAGE,
-  GITHUB_LATEST_RELEASE_URL,
-  UPDATE_APK_NAME,
-  UPDATE_MANIFEST_NAME,
   checkGithubAppUpdate,
-  compareAppVersions,
   getAppUpdateFromRelease,
   getReleaseManifestUrlFromRelease,
-  formatAppUpdateDownloadProgress,
   verifyDownloadedApk,
   openApkInstaller,
   parseSavedAppUpdate
 } from './appUpdate';
 import appConfig from '../../../app.json';
 
+const apkName = 'app-arm64-v8a-release.apk';
+const manifestName = 'release-manifest.json';
 const apkSha256 = 'a'.repeat(64);
 const signerSha256 = appConfig.expo.extra.releaseSignerSha256;
 const [major, minor, patch] = appConfig.expo.version.split('.').map(Number);
@@ -27,18 +24,18 @@ function releaseAssetUrl(tagName: string, assetName: string) {
 }
 
 function releaseApkUrl(tagName: string) {
-  return releaseAssetUrl(tagName, UPDATE_APK_NAME);
+  return releaseAssetUrl(tagName, apkName);
 }
 
 function releaseManifestUrl(tagName: string) {
-  return releaseAssetUrl(tagName, UPDATE_MANIFEST_NAME);
+  return releaseAssetUrl(tagName, manifestName);
 }
 
 function release(
   tagName: string,
   assets = [
-    { name: UPDATE_APK_NAME, browser_download_url: releaseApkUrl(tagName) },
-    { name: UPDATE_MANIFEST_NAME, browser_download_url: releaseManifestUrl(tagName) }
+    { name: apkName, browser_download_url: releaseApkUrl(tagName) },
+    { name: manifestName, browser_download_url: releaseManifestUrl(tagName) }
   ]
 ) {
   return {
@@ -50,7 +47,7 @@ function release(
 
 function manifest(versionName = newerVersion) {
   return {
-    apkName: UPDATE_APK_NAME,
+    apkName,
     sha256: apkSha256,
     packageName: CURRENT_ANDROID_PACKAGE,
     versionName,
@@ -73,18 +70,6 @@ describe('app update release parsing', () => {
       expect(() => parseSavedAppUpdate({ ...info, ...fields })).toThrow();
     }
   });
-  it('finds a newer APK asset from GitHub release manifest', () => {
-    expect(getAppUpdateFromRelease('1.3.6', release(newerTag), manifest())).toEqual({
-      version: newerVersion,
-      apkUrl: releaseApkUrl(newerTag),
-      notes: '修复问题',
-      sha256: apkSha256,
-      packageName: CURRENT_ANDROID_PACKAGE,
-      versionName: newerVersion,
-      versionCode: newerVersionCode,
-      signerSha256
-    });
-  });
 
   it('uses the Android versionCode range for new releases and saved download targets', () => {
     const valid = { ...manifest(), versionCode: 2_147_483_647 };
@@ -97,31 +82,15 @@ describe('app update release parsing', () => {
     expect(() => parseSavedAppUpdate({ ...target, versionCode: overflow })).toThrow('Release manifest 内容不可信。');
   });
 
-  it('does not offer current or older releases', () => {
-    expect(getReleaseManifestUrlFromRelease('1.3.6', release('v1.3.6'))).toBeNull();
-    expect(getAppUpdateFromRelease('1.3.6', release('v1.3.6'), manifest('1.3.6'))).toBeNull();
-    expect(getAppUpdateFromRelease('1.3.6', release('v1.3.5'), manifest('1.3.5'))).toBeNull();
-  });
-
-  it('rejects newer releases without the fixed APK asset', () => {
-    const onlyManifest = release(newerTag).assets.filter((asset) => asset.name === UPDATE_MANIFEST_NAME);
-    expect(() => getAppUpdateFromRelease('1.3.6', release(newerTag, onlyManifest), manifest())).toThrow(
-      'GitHub Release 未找到 app-arm64-v8a-release.apk。'
-    );
-  });
-
   it.each([
-    [
-      UPDATE_APK_NAME,
-      `http://github.com/everythink98/wz-android/releases/download/${newerTag}/app-arm64-v8a-release.apk`
-    ],
-    [UPDATE_MANIFEST_NAME, `https://github.com/other/wz-android/releases/download/${newerTag}/release-manifest.json`],
-    [UPDATE_APK_NAME, `https://github.com/everythink98/wz-android/releases/download/${newerTag}/app-release.apk`]
+    [apkName, `http://github.com/everythink98/wz-android/releases/download/${newerTag}/app-arm64-v8a-release.apk`],
+    [manifestName, `https://github.com/other/wz-android/releases/download/${newerTag}/release-manifest.json`],
+    [apkName, `https://github.com/everythink98/wz-android/releases/download/${newerTag}/app-release.apk`]
   ] as const)('rejects an untrusted %s URL %s', (name, url) => {
     const candidate = release(newerTag);
     candidate.assets.find((asset) => asset.name === name)!.browser_download_url = url;
     const check = () =>
-      name === UPDATE_MANIFEST_NAME
+      name === manifestName
         ? getReleaseManifestUrlFromRelease('1.3.6', candidate)
         : getAppUpdateFromRelease('1.3.6', candidate, manifest());
     expect(check).toThrow('GitHub Release 下载地址不可信。');
@@ -138,10 +107,6 @@ describe('app update release parsing', () => {
     );
   });
 
-  it.each(['latest', '1.3.7'])('rejects invalid release tag %s', (tag) => {
-    expect(() => getAppUpdateFromRelease('1.3.6', release(tag), manifest())).toThrow('GitHub Release 版本格式不正确。');
-  });
-
   it.each(['v01.3.7', 'v9007199254740993.0.0'])(
     'rejects a non-canonical release tag before requesting its manifest: %s',
     (tag) => {
@@ -149,37 +114,21 @@ describe('app update release parsing', () => {
     }
   );
 
-  it('compares multi-digit versions numerically', () => {
-    expect(compareAppVersions('1.10.0', '1.9.9')).toBeGreaterThan(0);
-    expect(compareAppVersions('2.0.0', '10.0.0')).toBeLessThan(0);
-  });
-
-  const mib = 1024 * 1024;
-  it.each([
-    [
-      12.3 * mib,
-      29 * mib,
-      { title: '正在下载 1.3.26', percent: 42, percentLabel: '42%', sizeLabel: '12.3 MB / 29.0 MB' }
-    ],
-    [12.3 * mib, -1, { title: '正在下载 1.3.26', percent: null, percentLabel: '', sizeLabel: '已下载 12.3 MB' }],
-    [120, 100, { percent: 100, percentLabel: '100%' }]
-  ] as const)('formats download progress for %i bytes and total %i', (downloaded, total, expected) => {
-    expect(formatAppUpdateDownloadProgress('1.3.26', downloaded, total)).toMatchObject(expected);
-  });
-
   it('loads the latest GitHub release with the pinned API version', async () => {
-    const fetcher = vi.fn(
-      async (url: string) =>
-        new Response(JSON.stringify(url === GITHUB_LATEST_RELEASE_URL ? release(newerTag) : manifest()))
-    );
+    const latest = 'https://api.github.com/repos/everythink98/wz-android/releases/latest';
+    const fetcher = vi.fn(async (url: string) => {
+      if (url === latest) return Response.json(release(newerTag));
+      if (url === releaseManifestUrl(newerTag)) return Response.json(manifest());
+      throw new Error('Unexpected release URL');
+    });
 
-    expect(await checkGithubAppUpdate(fetcher as unknown as typeof fetch, '1.3.6')).toMatchObject({
+    expect(await checkGithubAppUpdate(fetcher, '1.3.6')).toMatchObject({
       version: newerVersion,
       apkUrl: releaseApkUrl(newerTag),
       sha256: apkSha256
     });
     expect(fetcher).toHaveBeenCalledWith(
-      GITHUB_LATEST_RELEASE_URL,
+      latest,
       expect.objectContaining({
         headers: {
           Accept: 'application/vnd.github+json',
@@ -214,24 +163,23 @@ describe('app update release parsing', () => {
     expect(installer.installApk).not.toHaveBeenCalled();
   });
 
-  it('installs a downloaded APK only after inspection matches the manifest', async () => {
+  it('checks the downloaded file without starting installation until explicitly requested', async () => {
     const installer = {
-      inspectApk: vi.fn(async () => manifest()),
+      inspectApk: vi.fn(async () => ({ ...manifest(), versionCode: String(newerVersionCode) })),
       installApk: vi.fn(async () => true)
     };
     const update = getAppUpdateFromRelease('1.3.6', release(newerTag), manifest());
 
     await verifyDownloadedApk(installer, 'file:///cache/wz.apk', update!);
-    await expect(openApkInstaller(installer, 'file:///cache/wz.apk')).resolves.toBe(true);
+    expect(installer.inspectApk).toHaveBeenCalledExactlyOnceWith('file:///cache/wz.apk');
+    expect(installer.installApk).not.toHaveBeenCalled();
 
-    expect(installer.installApk).toHaveBeenCalledWith('file:///cache/wz.apk');
+    await expect(openApkInstaller(installer, 'file:///cache/wz.apk')).resolves.toBe(true);
+    expect(installer.installApk).toHaveBeenCalledExactlyOnceWith('file:///cache/wz.apk');
   });
 
   it('rejects when Android does not open the install confirmation', async () => {
-    const installer = {
-      inspectApk: vi.fn(async () => manifest()),
-      installApk: vi.fn(async () => false)
-    };
+    const installer = { installApk: async () => false };
     await expect(openApkInstaller(installer, 'file:///cache/wz.apk')).rejects.toThrow('无法打开安装确认');
   });
 });

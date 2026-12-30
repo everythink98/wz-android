@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react';
 import { ScrollView, Text, View } from 'react-native';
 import { TouchableRipple } from 'react-native-paper';
 import { ChevronRight, Minus, Plus, Store, Ticket } from 'lucide-react-native';
+import { storeProductPrice } from '@/domain/store/catalog';
 import { formatStorePrice } from '@/domain/store/store';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { CheckoutCouponSheet, CheckoutQuantitySheet } from './CheckoutSheets';
 import { OrderAmounts } from './OrderAmounts';
+import { ProductDescription } from './ProductDescription';
 import { useStore } from './StoreContext';
 import { StoreImage } from './StoreImage';
 import { createOrderStyles } from './orderStyles';
@@ -99,7 +101,10 @@ function CheckoutView({ productId }: { productId: string }) {
     );
   }
 
-  const { product, quantity } = state;
+  const {
+    product,
+    selection: { quantity }
+  } = state;
   const quote = 'quote' in state ? state.quote : undefined;
   const coupon = terms?.coupon;
   const amount = terms?.intent.expectedAmount;
@@ -125,7 +130,7 @@ function CheckoutView({ productId }: { productId: string }) {
               ) : null}
               {product.isTestMode ? <Text style={styles.error}>测试商品</Text> : null}
               <Text style={styles.price}>
-                {formatStorePrice(product.finalPrice ?? product.price)} LDC<Text style={styles.meta}> / 件</Text>
+                {formatStorePrice(storeProductPrice(product))} LDC<Text style={styles.meta}> / 件</Text>
               </Text>
             </View>
           </View>
@@ -145,8 +150,8 @@ function CheckoutView({ productId }: { productId: string }) {
                   label="减少数量"
                   icon={Minus}
                   iconOnly
-                  disabled={busy || quantity <= 1}
-                  onPress={() => setQuantity(quantity - 1)}
+                  disabled={busy || quantity <= 1 || limit < 1}
+                  onPress={() => setQuantity(Math.min(quantity - 1, limit))}
                 />
                 <TouchableRipple
                   accessibilityRole="button"
@@ -211,6 +216,14 @@ function CheckoutView({ productId }: { productId: string }) {
                   : undefined
               }
             />
+            {product.description ? (
+              <View style={styles.section}>
+                <Text accessibilityRole="header" style={styles.title}>
+                  商品说明
+                </Text>
+                <ProductDescription text={product.description} />
+              </View>
+            ) : null}
             <View style={styles.explanation}>
               <Text style={styles.meta}>
                 {amount ? '确认后生成订单，请在订单详情中完成 LDC 支付。' : '确认后生成订单，本单无需支付 LDC。'}
@@ -223,9 +236,7 @@ function CheckoutView({ productId }: { productId: string }) {
                 </Text>
               ) : null}
             </View>
-            {limit === 0 ? (
-              <AppButton label="重新核价" style={styles.button} disabled={busy} onPress={() => setQuantity(1)} />
-            ) : null}
+            {limit === 0 ? <AppButton label="重新核价" style={styles.button} disabled={busy} onPress={reload} /> : null}
           </>
         ) : null}
       </ScrollView>

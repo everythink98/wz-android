@@ -11,10 +11,8 @@ import {
   discourseReplyPost,
   loggedInStates,
   nodeSeekLoggedInViewModels,
-  plainSnapshot,
   mockAlertPress,
   mockAlertCancel,
-  captureAlert,
   epochsWith,
   preparedFetcher,
   fetchCallsByMethod,
@@ -27,6 +25,9 @@ import {
   expectLikeVerification,
   setupTopicActions
 } from './topicActionsFixture';
+import { nonEmptyRichSnapshot } from './replySnapshot';
+import { lastReplyPage, renderTopicController, replyAt, waitForReplies, type TestGetReplies } from './topicReadFixture';
+import { queryPlan } from '../../helpers/readPlans';
 import { jsonTextResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
@@ -34,7 +35,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { act } from '@testing-library/react-native';
 import { actAndWait } from '../../helpers/actAndWait';
-import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
+import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
 import * as replyActions from '@/features/topic/actions/useTopicReplyActions';
 import type { TopicMutationResult } from '@/features/topic/actions/topicActionRuntime';
 import * as replyAttachmentFiles from '@/features/topic/replyAttachmentFiles';
@@ -66,18 +67,50 @@ function yaohuoReplyFormHtml(topicId: string, csrf = 'test-token') {
   return `<form action="/bbs/book_re.aspx" method="post"><input type="hidden" name="id" value="${topicId}"><input type="hidden" name="classid" value="177"><input type="hidden" name="__CSRFToken" value="${csrf}"><textarea name="content"></textarea></form>`;
 }
 
-function typeFileReply(hook: ActionsHook, body: string) {
-  return act(() => {
-    const editor = hook.result.current.topicSession.commands.composer;
-    editor.changeContent(body);
-    editor.changeFiles([yaohuoTxtFile]);
+function yaohuoFileReplyTransport(submit: (url: string, init: RequestInit) => Response) {
+  jest.spyOn(replyAttachmentFiles, 'assertReplyAttachmentFiles').mockImplementation(() => {});
+  mockRunYaohuoAction.mockImplementation(runYaohuoActionActual);
+  return jest.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    if (init?.method === 'POST') return submit(url, init);
+    prepareRequestToSend(init);
+    const html = url.endsWith('/bbs-42.html')
+      ? `
+       <form action="/bbs/book_re.aspx" method="post">
+         <input name="id" value="42" type="hidden" />
+         <input name="classid" value="177" type="hidden" />
+         <input name="__CSRFToken" value="fixture" type="hidden" />
+         <input name="sendmsg" value="1" type="checkbox" />
+         <textarea name="content"></textarea>
+       </form>
+       <a href="/bbs/book_re_addfile.aspx?action=class&amp;siteid=1000&amp;id=42">文件回复</a>`
+      : `<form id="uploadForm" name="f" action="/bbs/book_re_addfile.aspx" method="post" enctype="multipart/form-data">
+          <input type="hidden" name="action" value="gomod">
+          <input type="hidden" name="classid" value="177">
+          <input type="hidden" name="siteid" value="1000">
+          <input type="hidden" name="lpage" value="1">
+          <input type="hidden" name="id" value="42">
+          <input type="hidden" name="request_id" value="fresh-request">
+          <input type="hidden" name="__CSRFToken" value="fresh-file-token">
+          <select name="face"><option value="">无表情</option></select>
+          <textarea name="book_content" required></textarea>
+          <input id="multiFileSelect" type="file" accept=".txt" multiple>
+          <input type="hidden" name="num" value="1">
+        </form>`;
+    return withResponseUrl(new Response(html, { headers: { 'content-type': 'text/html' } }), url);
   });
 }
 
-async function expectUnknownReplyConfirmation(hook: ActionsHook, notify: jest.Mock) {
+async function typeFileReply(hook: ActionsHook, body: string) {
+  const snapshot = await changeReplyDraft(hook, body);
+  await act(() => hook.result.current.topicSession.commands.composer.changeFiles([yaohuoTxtFile]));
+  return snapshot;
+}
+
+async function expectUnknownReplyConfirmation(hook: ActionsHook, snapshot: ComposerSnapshot, notify: jest.Mock) {
   expect(notify).toHaveBeenCalledWith(expect.stringContaining('草稿已保留'));
   const alert = mockAlertCancel();
-  await submitReplyDraft(hook);
+  await submitReplyDraft(hook, snapshot);
   expect(alert.mock.calls[0]?.[0]).toBe('上次回复可能已发送');
 }
 describe('topic reply submission', () => {
@@ -98,7 +131,7 @@ describe('topic reply submission', () => {
     const receipts = observeReplyReceipts();
     mockRunYaohuoAction.mockImplementationOnce(runYaohuoActionActual);
     let ticketCurrent = true;
-    const topic = detailFor('yaohuo', { categoryId: '177', polls: [] });
+    const topic = detailFor('yaohuo', { categoryId: '177', polls: [], replyCount: 20, replies: [replyAt(1)] });
     const refreshFailed = scenario === 'confirmed reply with failed refresh';
     const posted = scenario === 'quick reply JSON' || refreshFailed;
     const fetcher = preparedFetcher(async (_url, init) => {
@@ -125,19 +158,28 @@ describe('topic reply submission', () => {
         `<div class="tip">${scenario === 'original success response' ? '回复成功！ 获得妖晶:30，获得经验:0 跳转中...返回' : '页面已过期，请刷新后重试'}</div>`
       );
     });
-    const refreshTopicReplies = jest.fn<Parameters<typeof useTopicActionsController>[0]['refreshTopicReplies']>(
-      async () => (refreshFailed ? 'failed' : 'completed')
-    );
+    const submitted = replyAt(21);
+    const getReplies = jest.fn<TestGetReplies>(async () => {
+      if (refreshFailed) throw new Error('offline');
+      return lastReplyPage([submitted], 1);
+    });
+    const onReplyLocationResolved = jest.fn();
+    const reader = await renderTopicController({
+      topic,
+      onReplyLocationResolved,
+      readGateway: { getReadPlan: queryPlan, getTopic: async () => topic, getReplies }
+    });
+    await waitForReplies(reader, topic.replies);
     const notify = jest.fn();
-    const { hook, detailKey } = await seedAndRenderReply({
+    const hook = await renderReplyActions({
       topicDetail: topic,
       fetcher,
-      refreshTopicReplies,
+      refreshTopicReplies: reader.result.current.controller.refreshTopicReplies,
       notify,
       isWritableSessionTicketCurrent: () => ticketCurrent
     });
-    await changeReplyDraft(hook, '生日快乐');
-    await submitReplyDraft(hook);
+    const snapshot = await changeReplyDraft(hook, '生日快乐');
+    await submitReplyDraft(hook, snapshot);
     const [result] = receipts;
     if (scenario === 'identity changes during form read') {
       expect(result).toEqual({ receipt: 'not-sent', page: 'stale' });
@@ -148,7 +190,7 @@ describe('topic reply submission', () => {
     if (scenario === 'queued reply') {
       expect(result).toMatchObject({ receipt: 'enqueued', page: 'current' });
       expect(hook.result.current.topicSession.state.replyContent).toBe('');
-      expect(refreshTopicReplies).not.toHaveBeenCalled();
+      expect(getReplies).not.toHaveBeenCalled();
       expect(notify).toHaveBeenCalledWith('回复已提交，正在等待审核');
       return;
     }
@@ -156,12 +198,22 @@ describe('topic reply submission', () => {
       expect(result).toMatchObject({ receipt: 'confirmed', sync: refreshFailed ? 'refresh-failed' : 'applied' });
       expect(hook.result.current.topicSession.state.replyContent).toBe('');
       expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('closed');
-      expect(refreshTopicReplies).toHaveBeenCalledTimes(1);
-      if (posted)
-        expect(refreshTopicReplies).toHaveBeenCalledWith(
-          { kind: 'created', createdTarget: { commentId: 121, floor: 21 }, silent: true },
-          expect.any(Object)
-        );
+      expect(getReplies.mock.calls.map(([{ order, position }]) => [order, position])).toEqual(
+        posted
+          ? [['oldest', { kind: 'target', target: { floor: 21 } }]]
+          : [
+              ['newest', { kind: 'start' }],
+              ['oldest', { kind: 'target', target: { floor: 21, commentId: 121, pageHint: 1 } }]
+            ]
+      );
+      if (refreshFailed) expect(onReplyLocationResolved).not.toHaveBeenCalled();
+      else {
+        await waitForReplies(reader, [submitted]);
+        expect(onReplyLocationResolved).toHaveBeenCalledWith({
+          kind: 'reply',
+          target: { floor: 21, commentId: 121, pageHint: 1 }
+        });
+      }
       expect(notify).toHaveBeenCalledWith(
         refreshFailed ? '回复已提交，但暂未能显示；请手动刷新，勿重复发送' : '回复已提交'
       );
@@ -174,11 +226,11 @@ describe('topic reply submission', () => {
       scenario === 'unclear expiry notice' ||
       scenario === 'missing reply status'
     ) {
-      await expectUnknownReplyConfirmation(hook, notify);
+      await expectUnknownReplyConfirmation(hook, snapshot, notify);
       expect(fetchCallsByMethod(fetcher, 'POST')).toHaveLength(1);
     }
-    expect(refreshTopicReplies).not.toHaveBeenCalled();
-    expect(appQueryClient.getQueryState(detailKey)?.isInvalidated).toBe(false);
+    expect(getReplies).not.toHaveBeenCalled();
+    expect(appQueryClient.getQueryState(reader.result.current.controller.topicQueryKey)?.isInvalidated).toBe(false);
     if (scenario === 'server rejection') expect(notify).toHaveBeenCalledWith('回复失败');
     if (scenario === 'expired reply token') expect(notify).toHaveBeenCalledWith('页面已过期，请刷新后重试');
     expect(notify).not.toHaveBeenCalledWith('回复已提交');
@@ -198,12 +250,12 @@ describe('topic reply submission', () => {
     const notify = jest.fn();
     const refreshTopicReplies = jest.fn(async () => 'completed' as const);
     const { hook } = await seedAndRenderReply({ topicDetail: topic, fetcher, notify, refreshTopicReplies });
-    await changeReplyDraft(hook, '吃');
-    await submitReplyDraft(hook);
+    const snapshot = await changeReplyDraft(hook, '吃');
+    await submitReplyDraft(hook, snapshot);
     expect(hook.result.current.topicSession.state.replyContent).toBe('吃');
     expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('new');
     expect(refreshTopicReplies).not.toHaveBeenCalled();
-    if (receipt.ok) await expectUnknownReplyConfirmation(hook, notify);
+    if (receipt.ok) await expectUnknownReplyConfirmation(hook, snapshot, notify);
     else expect(notify).toHaveBeenCalledWith(receipt.message);
     expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
   });
@@ -243,15 +295,14 @@ describe('topic reply submission', () => {
           ? new Response('评论成功')
           : Response.json(source === 'linuxdo' ? discourseReplyPost : { success: true });
       });
-      const snapshot = plainSnapshot('保留的回复');
       const notify = jest.fn();
       const hook = await renderReplyActions({ topicDetail: detailFor(source), fetcher, notify });
       let allowResend = false;
       const alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
         buttons?.find((button) => button.text === (allowResend ? '仍要重发' : '取消'))?.onPress?.();
       });
-      await act(() => hook.result.current.topicSession.commands.composer.changeSnapshot(snapshot));
-      await act(() => hook.result.current.actions.submitReply(snapshot));
+      const snapshot = await changeReplyDraft(hook, '保留的回复');
+      await submitReplyDraft(hook, snapshot);
       expect(receipts).toEqual([{ receipt: first === 'rejected' ? 'rejected' : 'uncertain', page: 'current' }]);
       expect(hook.result.current.topicSession.state.replyContent).toBe(snapshot.markdown);
       const retry =
@@ -259,14 +310,14 @@ describe('topic reply submission', () => {
           ? { ...snapshot, markdown: `    ${snapshot.markdown}  \n` }
           : snapshot;
       await act(() => hook.result.current.topicSession.commands.composer.changeSnapshot(retry));
-      await act(() => hook.result.current.actions.submitReply(retry));
+      await submitReplyDraft(hook, retry);
       if (first !== 'rejected') {
         expect(notify).toHaveBeenCalledWith(expect.stringContaining('回复可能已发送'));
         expect(messages).toHaveLength(1);
         expect(alert).toHaveBeenCalledTimes(1);
         expect(hook.result.current.topicSession.state.replyContent).toBe(retry.markdown);
         allowResend = true;
-        await act(() => hook.result.current.actions.submitReply(retry));
+        await submitReplyDraft(hook, retry);
         expect(alert).toHaveBeenCalledTimes(2);
       } else {
         expect(alert).not.toHaveBeenCalled();
@@ -287,40 +338,37 @@ describe('topic reply submission', () => {
       throw new Error('response lost after dispatch');
     });
     const alert = mockAlertCancel();
-    const snapshot = plainSnapshot('跨页面重复回复');
+    const snapshot = nonEmptyRichSnapshot(1, '跨页面重复回复');
     const first = await renderReplyActions({ fetcher });
-    await act(() => first.result.current.actions.submitReply(snapshot));
+    await submitReplyDraft(first, snapshot);
     await first.unmount();
     const reopened = await renderReplyActions({ fetcher });
-    await act(() => reopened.result.current.actions.submitReply(snapshot));
+    await submitReplyDraft(reopened, snapshot);
     expectCalledOnce({ fetcher, alert });
   });
 
   it.each(['attachment', 'notify author'] as const)(
     'distinguishes a changed Yaohuo reply %s after a lost receipt',
     async (change) => {
-      const fetcher = preparedFetcher(() => {
-        throw new Error('response lost');
+      let sent = 0;
+      const fetcher = yaohuoFileReplyTransport((_url, init) => {
+        prepareRequestToSend(init);
+        if (++sent === 1) throw new Error('response lost');
+        return new Response('<div class="tip">评论成功</div>');
       });
-      mockRunYaohuoAction
-        .mockImplementationOnce(async ({ fetcher, request }) => {
-          if (!fetcher) throw new Error('缺少写入请求的 fetcher');
-          await fetcher('https://www.yaohuo.me' + request.path, { method: 'POST' });
-          throw new Error('expected a lost response');
-        })
-        .mockResolvedValueOnce({ status: 'confirmed', message: '已回复' });
       const alert = mockAlertCancel();
       const hook = await renderReplyActions({ topicDetail: detailFor('yaohuo'), fetcher });
-      await changeReplyDraft(hook, '相同正文');
-      await act(() => hook.result.current.actions.submitReply());
+      const snapshot = await changeReplyDraft(hook, '相同正文');
+      await submitReplyDraft(hook, snapshot);
       await act(() => {
         const editor = hook.result.current.topicSession.commands.composer;
         if (change === 'attachment') editor.changeFiles([yaohuoTxtFile]);
         else editor.changeNotifyAuthor(true);
       });
-      await act(() => hook.result.current.actions.submitReply());
+      await submitReplyDraft(hook, snapshot);
       expect(alert).not.toHaveBeenCalled();
-      expect(mockRunYaohuoAction).toHaveBeenCalledTimes(2);
+      expect(sent).toBe(2);
+      expect(hook.result.current.topicSession.state.replyContent).toBe('');
     }
   );
 
@@ -328,23 +376,17 @@ describe('topic reply submission', () => {
     const receipts = observeReplyReceipts();
     const events = captureDiagnosticEvents();
     const notify = jest.fn();
-    jest.spyOn(replyAttachmentFiles, 'assertReplyAttachmentFiles').mockImplementation(() => {});
-    mockRunYaohuoAction.mockImplementation(async ({ fetcher, request }) => {
-      if (!fetcher) throw new Error('缺少写入请求的 fetcher');
-      await fetcher('https://www.yaohuo.me' + request.path, { method: 'POST' });
-      throw new Error('expected a canceled request');
-    });
     const hook = await renderReplyActions({
       topicDetail: detailFor('yaohuo'),
       notify,
-      fetcher: async (_url, init) => {
+      fetcher: yaohuoFileReplyTransport((_url, init) => {
         if (sent) prepareRequestToSend(init);
         throw new RequestCanceledError();
-      }
+      })
     });
     const alert = mockAlertCancel();
-    await typeFileReply(hook, '带附件的回复');
-    await act(() => hook.result.current.actions.submitReply());
+    const snapshot = await typeFileReply(hook, '带附件的回复');
+    await submitReplyDraft(hook, snapshot);
     expect(receipts).toEqual([
       sent ? { receipt: 'uncertain', page: 'current' } : { receipt: 'not-sent', reason: 'canceled', page: 'current' }
     ]);
@@ -352,7 +394,7 @@ describe('topic reply submission', () => {
     expect(events.filter((event) => event.phase === 'finish' && event.operation === 'submit')).toEqual([
       expect.objectContaining({ outcome: 'canceled' })
     ]);
-    await act(() => hook.result.current.actions.submitReply());
+    await submitReplyDraft(hook, snapshot);
     expect(alert).toHaveBeenCalledTimes(sent ? 1 : 0);
   });
 
@@ -366,9 +408,9 @@ describe('topic reply submission', () => {
         throw new Error('response lost after send');
       });
       const hook = await renderReplyActions({ fetcher, siteSessionViewModels: nodeSeekLoggedInViewModels() });
-      const alert = captureAlert();
-      const snapshot = plainSnapshot('相同正文');
-      await act(() => hook.result.current.actions.submitReply(snapshot));
+      const alert = mockAlertCancel();
+      const snapshot = nonEmptyRichSnapshot(1, '相同正文');
+      await submitReplyDraft(hook, snapshot);
       if (change === 'reply target') {
         await act(() =>
           hook.result.current.topicSession.commands.composer.replyToFloor({ ...editableReply, floor: 3 })
@@ -378,10 +420,20 @@ describe('topic reply submission', () => {
           sessionEpochs: epochsWith({ nodeseek: 1 }),
           siteSessionViewModels: projectTestAccountSessions(loggedInStates())
         });
+        expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('closed');
+        await submitReplyDraft(hook, snapshot);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        await act(() => hook.result.current.topicSession.commands.composer.toggle(true));
+        await act(() => hook.result.current.topicSession.commands.composer.changeSnapshot(snapshot));
       }
-      await act(() => hook.result.current.actions.submitReply(snapshot));
-      expect(alert.spy).not.toHaveBeenCalled();
-      expect(fetcher).toHaveBeenCalledTimes(change === 'account' ? 1 : 2);
+      await submitReplyDraft(hook, snapshot);
+      expect(alert).not.toHaveBeenCalled();
+      expect(fetchCallsByMethod(fetcher, 'POST').map(([, init]) => JSON.parse(String(init?.body)).content)).toEqual([
+        snapshot.markdown,
+        change === 'account'
+          ? snapshot.markdown
+          : `@alice [#3](https://www.nodeseek.com/post-42-1#3)\n\n${snapshot.markdown}`
+      ]);
     }
   );
 
@@ -409,8 +461,8 @@ describe('topic reply submission', () => {
       notify,
       refreshTopicReplies
     });
-    await changeReplyDraft(hook, '待提交的回复');
-    await act(async () => hook.result.current.actions.submitReply());
+    const snapshot = await changeReplyDraft(hook, '待提交的回复');
+    await submitReplyDraft(hook, snapshot);
 
     expect(post).toHaveBeenCalledTimes(1);
     expect(refreshTopicReplies).not.toHaveBeenCalled();
@@ -442,9 +494,9 @@ describe('topic reply submission', () => {
     const actions = hook.result.current.actions;
     if (kind === 'reply') {
       const alert = mockAlertCancel();
-      const draft = plainSnapshot('未确认的回复');
-      await act(() => actions.submitReply(draft));
-      await act(() => hook.result.current.actions.submitReply(draft));
+      const draft = nonEmptyRichSnapshot(1, '未确认的回复');
+      await submitReplyDraft(hook, draft);
+      await submitReplyDraft(hook, draft);
       expect(alert).toHaveBeenCalledTimes(1);
     } else if (kind === 'reaction') {
       await actAndWait(() => actions.interactOnNodeSeek('upvote', reply.commentId));
@@ -466,45 +518,11 @@ describe('topic reply submission', () => {
     'keeps the Yaohuo reply draft and uncertain lock on a file reply HTTP %s login or challenge page',
     async (status) => {
       const notify = jest.fn();
-      jest.spyOn(replyAttachmentFiles, 'assertReplyAttachmentFiles').mockImplementation(() => {});
-      mockRunYaohuoAction.mockImplementation(runYaohuoActionActual);
-      const htmlWithUrl = (body: string, url: string, status = 200, headers: Record<string, string> = {}) =>
-        withResponseUrl(new Response(body, { status, headers: { 'content-type': 'text/html', ...headers } }), url);
-      const fetcher = jest.fn<typeof fetch>(async (input, init) => {
-        const url = String(input);
-        if (init?.method === 'POST') {
-          prepareRequestToSend(init);
-          return status === 302
-            ? htmlWithUrl('', url, 302, { location: '/waplogin.aspx?siteid=1000' })
-            : htmlWithUrl('', url, status, { 'cf-mitigated': 'challenge' });
-        }
-        if (url.endsWith('/bbs-42.html')) {
-          return htmlWithUrl(
-            `<form action="/bbs/book_re.aspx" method="post">
-            <input name="id" value="42" type="hidden" />
-            <input name="classid" value="177" type="hidden" />
-            <textarea name="content"></textarea>
-          </form>
-          <a href="/bbs/book_re_addfile.aspx?action=class&amp;siteid=1000&amp;id=42">文件回复</a>`,
-            url
-          );
-        }
-        return htmlWithUrl(
-          `<form id="uploadForm" name="f" action="/bbs/book_re_addfile.aspx" method="post" enctype="multipart/form-data">
-          <input type="hidden" name="action" value="gomod">
-          <input type="hidden" name="classid" value="177">
-          <input type="hidden" name="siteid" value="1000">
-          <input type="hidden" name="lpage" value="1">
-          <input type="hidden" name="id" value="42">
-          <input type="hidden" name="request_id" value="fresh-request">
-          <input type="hidden" name="__CSRFToken" value="fresh-file-token">
-          <select name="face"><option value="">无表情</option></select>
-          <textarea name="book_content" required></textarea>
-          <input id="multiFileSelect" type="file" accept=".txt" multiple>
-          <input type="hidden" name="num" value="1">
-        </form>`,
-          url
-        );
+      const fetcher = yaohuoFileReplyTransport((url, init) => {
+        prepareRequestToSend(init);
+        const headers: Record<string, string> =
+          status === 302 ? { location: '/waplogin.aspx?siteid=1000' } : { 'cf-mitigated': 'challenge' };
+        return withResponseUrl(new Response('', { status, headers: { 'content-type': 'text/html', ...headers } }), url);
       });
       const alert = mockAlertCancel();
       const hook = await renderReplyActions({
@@ -512,14 +530,14 @@ describe('topic reply submission', () => {
         notify,
         topicDetail: detailFor('yaohuo', { categoryId: '177', polls: [] })
       });
-      await typeFileReply(hook, '带附件回复内容');
+      const snapshot = await typeFileReply(hook, '带附件回复内容');
 
-      await act(() => hook.result.current.actions.submitReply());
+      await submitReplyDraft(hook, snapshot);
       expect(notify).toHaveBeenCalledWith(expect.stringContaining('登录或访问验证页'));
       expect(notify).toHaveBeenCalledWith(expect.stringContaining('回复可能已发送'));
       expect(fetchCallsByMethod(fetcher, 'POST')).toHaveLength(1);
 
-      await act(() => hook.result.current.actions.submitReply());
+      await submitReplyDraft(hook, snapshot);
       expect(alert).toHaveBeenCalledTimes(1);
       expect(fetchCallsByMethod(fetcher, 'POST')).toHaveLength(1);
     }

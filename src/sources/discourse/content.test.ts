@@ -4,6 +4,13 @@ import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 import { normalizeDiscourseCallouts } from './content';
 
 describe('Discourse Callouts', () => {
+  it('keeps the body after a break inside a wrapped callout marker', () => {
+    const root = parseForumContentHtml('<blockquote><p><strong>[!tip]<br></strong>Body</p></blockquote>');
+    normalizeDiscourseCallouts(root);
+    expect(root.querySelector('.forum-callout-title')?.innerHTML).toBe('Tip');
+    expect(root.querySelector('.forum-callout-content')?.innerHTML).toBe('<p>Body</p>');
+  });
+
   it('drops empty title wrappers in one pass while keeping visible inline content on both sides of the break', () => {
     const count = 512;
     const root = parseForumContentHtml(

@@ -1,3 +1,4 @@
+import { yaohuoChoice, chosenYaohuoOption } from '@/domain/forum/topicPollDisplay';
 import type { TopicPoll } from '@/domain/forum/models';
 
 function choiceKey(userId: string | undefined, topicId: string) {
@@ -8,12 +9,11 @@ function choiceKey(userId: string | undefined, topicId: string) {
 
 export async function rememberYaohuoChoice(identityKey: string, topicId: string, poll: TopicPoll, ids: string[]) {
   const key = choiceKey(/^yaohuo:(\d+)$/.exec(identityKey)?.[1], topicId);
-  if (!key || ids.length !== 1) return;
-  const chosen = poll.options.find((option) => option.id === ids[0]);
-  if (!chosen) return;
-  const uniqueLabel = poll.options.filter((option) => option.label === chosen.label).length === 1;
+  if (!key) return;
+  const choice = yaohuoChoice(poll, ids);
+  if (!choice) return;
   const { setItemAsync } = await import('expo-secure-store');
-  await setItemAsync(key, JSON.stringify({ id: chosen.id, label: uniqueLabel ? chosen.label : null }));
+  await setItemAsync(key, JSON.stringify(choice));
 }
 
 export async function restoreYaohuoChoice(topicId: string, poll: TopicPoll): Promise<TopicPoll> {
@@ -25,16 +25,11 @@ export async function restoreYaohuoChoice(topicId: string, poll: TopicPoll): Pro
     if (!raw) return poll;
     const choice = JSON.parse(raw);
     if (typeof choice?.id !== 'string') return poll;
-    // Modern result rows omit vote IDs. Match a label only when it is unique on both pages.
-    const matches = poll.options.filter(
-      (option) =>
-        option.id === choice.id ||
-        (option.id.startsWith('yaohuo-' + topicId + '-result-') && option.label === choice.label)
-    );
-    if (matches.length !== 1) return poll;
+    const selected = chosenYaohuoOption(topicId, poll, choice);
+    if (!selected) return poll;
     return {
       ...poll,
-      options: poll.options.map((option) => (option === matches[0] ? { ...option, selected: true } : option))
+      options: poll.options.map((option) => (option === selected ? { ...option, selected: true } : option))
     };
   } catch {
     return poll;

@@ -1,173 +1,135 @@
-import { continueWebsiteVerification, type VerificationAction } from './verificationRecovery';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { isCancelledError } from '@tanstack/react-query';
 import type { SessionSite } from '@/domain/session/siteSessionState';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import type { ReadRecovery } from '@/forum/readRecovery';
+import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { AccountVerificationPageProps } from './components/AccountVerificationPage';
+import { continueWebsiteVerification, type VerificationAction } from './verificationRecovery';
 
 type Request = Pick<AccountVerificationPageProps, 'target' | 'actionLabel' | 'subtitle'> & {
   isCurrent: () => boolean;
+  onHandoffFailure?: () => void;
 } & VerificationAction;
-type Surface = { ready: Promise<void>; isCurrent: () => boolean; close: () => Promise<void> };
-type Operation = {
+type Surface = {
+  ready: Promise<void>;
+  isCurrent: () => boolean;
+  close: () => Promise<void>;
+};
+type Verification = {
   request: Request;
   surface: Surface;
-} & (
-  { phase: 'preparing' | 'visible' | 'canceling' | 'continuing' } | { phase: 'resuming'; controller: AbortController }
-);
+  phase: 'opening' | 'visible' | 'closing' | 'resuming';
+  controller: AbortController;
+};
 
 export function useAccountVerification(
-  begin: (source: SessionSite) => Surface | null,
+  begin: (source: SessionSite, isCurrent: () => boolean) => Surface | null,
   blocked: () => boolean,
   notify: (message: string) => void
 ) {
-  const options = useCommittedRef({ begin, blocked, notify });
-  const current = useRef<Operation | null>(null);
-  const [operation, setOperation] = useState<Operation | null>(null);
-  const commit = useCallback((next: Operation | null) => {
-    current.current = next;
-    setOperation(next);
-  }, []);
-  const cancel = useCallback(
-    (expected?: Operation) => {
-      const active = current.current;
-      if (!active || (expected && active !== expected)) return false;
-      if (active.phase === 'resuming') {
-        commit(null);
-        active.controller.abort();
-        active.request.read?.cancel?.();
-      } else if (active.phase !== 'canceling') commit({ ...active, phase: 'canceling' });
-      return true;
-    },
-    [commit]
-  );
-  const open = useCallback(
-    (request: Request) => {
-      if (options.current.blocked() || !request.isCurrent()) return false;
-      const active = current.current;
-      if (active) {
-        return (
-          (active.phase === 'preparing' || active.phase === 'visible') &&
-          request.purpose !== 'read' &&
-          active.request.purpose === request.purpose &&
-          active.request.target === request.target &&
-          active.surface.isCurrent() &&
-          active.request.isCurrent()
-        );
-      }
-      const surface = options.current.begin(request.target === 'connect' ? 'linuxdo' : request.target);
-      if (!surface) return false;
-      const next: Operation = { request, surface, phase: 'preparing' };
-      commit(next);
-      void surface.ready.then(
-        () => {
-          if (current.current === next) commit({ ...next, phase: 'visible' });
-        },
-        () => {
-          if (current.current !== next) return;
-          options.current.notify('网站验证准备失败，请稍后重试。');
-          cancel(next);
-        }
-      );
-      return true;
-    },
-    [cancel, commit, options]
-  );
-  const showReadVerification = useCallback(
-    (target: 'connect' | 'yaohuo', recovery: ReadRecovery) => {
-      const active = current.current?.request;
-      if (active?.target === target && active.read === recovery) return true;
-      const connect = target === 'connect';
-      return open({
-        purpose: 'read',
-        target,
-        actionLabel: connect ? '验证后重试等级' : '验证后继续读取',
-        subtitle: connect ? '仅重试本次等级读取' : '仅重试本次妖火读取',
-        isCurrent: recovery.isCurrent,
-        read: recovery
-      });
-    },
-    [open]
-  );
-  const showConnectVerification = useCallback(
-    (recovery: ReadRecovery) => showReadVerification('connect', recovery),
-    [showReadVerification]
-  );
+  const active = useRef<Verification | undefined>(undefined);
+  const [page, display] = useState<AccountVerificationPageProps>();
+
+  const cancel = useLatestCallback((expected: Verification | undefined = active.current) => {
+    if (!expected || active.current !== expected) return false;
+    active.current = undefined;
+    display(undefined);
+    expected.controller.abort();
+    expected.request.read?.cancel?.();
+    if (expected.phase === 'visible' || expected.phase === 'opening') void expected.surface.close().catch(() => {});
+    return true;
+  });
   useEffect(
     () => () => {
-      const active = current.current;
-      current.current = null;
-      if (active?.phase === 'resuming') active.controller.abort();
-      active?.request.read?.cancel?.();
-      if (active?.phase !== 'resuming') void active?.surface.close().catch(() => undefined);
+      cancel();
     },
-    []
+    [cancel]
   );
-  useEffect(() => {
-    if (!operation || operation !== current.current) return;
-    const { request, phase, surface } = operation;
-    if (phase !== 'continuing' && phase !== 'canceling') return;
-    // The page is unmounted. Keep the site reserved until native cookies are handed back.
-    void surface.close().then(
-      async () => {
-        if (current.current !== operation) return;
-        if (phase === 'canceling' || options.current.blocked() || !surface.isCurrent() || !request.isCurrent()) {
-          commit(null);
-          request.read?.cancel?.();
-          return;
-        }
-        const controller = new AbortController();
-        const active: Operation = { phase: 'resuming', controller, surface, request };
-        commit(active);
-        try {
-          const outcome = await continueWebsiteVerification(request, request.target, controller.signal);
-          if (controller.signal.aborted) return;
-          commit(null);
-          if (outcome === 'completed' || outcome === 'checked' || outcome === 'manual') return;
-          request.read?.cancel?.();
-          if (outcome !== 'stale' && surface.isCurrent())
-            options.current.notify(
-              outcome === 'verification-required'
-                ? '网站仍需验证，请稍后重试。'
-                : request.target === 'connect'
-                  ? '等级读取失败，请稍后重试。'
-                  : '妖火读取失败，请稍后重试。'
-            );
-        } catch {
-          if (controller.signal.aborted) return;
-          commit(null);
-          request.read?.cancel?.();
-          if (surface.isCurrent()) options.current.notify('验证后核对未完成，请稍后重试。');
-        }
+  useLayoutEffect(() => {
+    const operation = active.current;
+    if (operation?.phase === 'visible' && (blocked() || !operation.surface.isCurrent())) cancel(operation);
+  });
+
+  const finish = useLatestCallback(async (op: Verification, resume: boolean) => {
+    if (active.current !== op || op.phase !== 'visible') return;
+    op.phase = 'closing';
+    display(undefined);
+    const { request, surface, controller } = op;
+    try {
+      await surface.close();
+      if (controller.signal.aborted) return;
+      if (!resume || !request.isCurrent()) return void cancel(op);
+      op.phase = 'resuming';
+      const result = await continueWebsiteVerification(request, request.target, controller.signal);
+      if (controller.signal.aborted) return;
+      if (result === 'completed' || result === 'checked' || result === 'manual') {
+        active.current = undefined;
+        return;
+      }
+      cancel(op);
+      if (result === 'verification-required') notify('网站仍需验证，请稍后重试。');
+      if (result === 'failed')
+        notify(request.target === 'connect' ? '等级读取失败，请稍后重试。' : '妖火读取失败，请稍后重试。');
+    } catch (error) {
+      if (controller.signal.aborted || active.current !== op) return;
+      if (isCancelledError(error) || !request.isCurrent()) return void cancel(op);
+      if (op.phase === 'closing' && request.onHandoffFailure) {
+        if (surface.isCurrent()) request.onHandoffFailure();
+        cancel(op);
+      } else if (cancel(op))
+        notify(op.phase === 'closing' ? '验证会话交接未完成，请稍后重试。' : '验证后核对未完成，请稍后重试。');
+    }
+  });
+
+  const open = useLatestCallback((request: Request) => {
+    const existing = active.current?.request;
+    if (
+      existing &&
+      request.target === existing.target &&
+      request.purpose === existing.purpose &&
+      request.read === existing.read
+    )
+      return true;
+    if (active.current || blocked() || !request.isCurrent()) return false;
+    const { target, actionLabel, subtitle } = request;
+    const surface = begin(target === 'connect' ? 'linuxdo' : target, request.isCurrent);
+    if (!surface) return false;
+    const op: Verification = { request, surface, controller: new AbortController(), phase: 'opening' };
+    active.current = op;
+    void surface.ready.then(
+      () => {
+        if (active.current !== op) return;
+        if (blocked() || !surface.isCurrent() || !request.isCurrent()) return void cancel(op);
+        op.phase = 'visible';
+        display({
+          target,
+          actionLabel,
+          subtitle,
+          onContinue: () => void finish(op, true),
+          onClose: () => (request.onHandoffFailure ? void finish(op, false) : cancel(op))
+        });
       },
       () => {
-        if (current.current !== operation) return;
-        commit(null);
-        request.read?.cancel?.();
-        options.current.notify('验证会话交接未完成，请稍后重试。');
+        if (cancel(op)) notify('网站验证准备失败，请稍后重试。');
       }
     );
-  }, [commit, operation, options]);
-  useEffect(() => {
-    if (!operation || operation.phase === 'canceling') return;
-    if (
-      blocked() ||
-      !operation.surface.isCurrent() ||
-      (operation.phase !== 'resuming' && !operation.request.isCurrent())
-    )
-      cancel(operation);
+    return true;
   });
-  const page: AccountVerificationPageProps | undefined =
-    operation?.phase === 'visible' && !blocked()
-      ? {
-          target: operation.request.target,
-          actionLabel: operation.request.actionLabel,
-          subtitle: operation.request.subtitle,
-          onClose: () => cancel(operation),
-          onContinue: () => {
-            if (current.current === operation) commit({ ...operation, phase: 'continuing' });
-          }
-        }
-      : undefined;
-  return { open, showConnectVerification, showReadVerification, page, cancel };
+
+  const showReadVerification = useLatestCallback(
+    (target: 'connect' | 'yaohuo', read: ReadRecovery, onHandoffFailure?: () => void) =>
+      open({
+        target,
+        purpose: 'read',
+        read,
+        onHandoffFailure,
+        isCurrent: read.isCurrent,
+        actionLabel: target === 'connect' ? '验证后重试等级' : '验证后继续读取',
+        subtitle: target === 'connect' ? '仅重试本次等级读取' : '仅重试本次妖火读取'
+      })
+  );
+  const showConnectVerification = useLatestCallback((read: ReadRecovery, onHandoffFailure: () => void) =>
+    showReadVerification('connect', read, onHandoffFailure)
+  );
+  return { open, page, cancel, showReadVerification, showConnectVerification };
 }

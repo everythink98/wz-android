@@ -195,21 +195,11 @@ select:focus-visible {
   pointer-events: none;
 }
 .block-type {
-  display: flex;
   width: auto;
-  min-width: 88px;
-  .centerContent();
-  gap: 7px;
-  border-color: var(--line);
-  background: var(--surface-2);
 }
 .block-type .tool-icon {
   width: 16px;
   height: 16px;
-}
-.list-type {
-  gap: 3px;
-  padding-inline: 10px 7px;
 }
 .list-type .tool-icon:last-child {
   width: 14px;
@@ -647,16 +637,6 @@ select:focus-visible {
   overflow-wrap: anywhere;
 }
 
-.composer-image-upload progress {
-  width: 4em;
-  margin-inline: 0.45em;
-}
-
-.composer-image-upload button {
-  color: inherit;
-  font: inherit;
-}
-
 .composer-inline-upload progress {
   display: block;
   width: 100%;
@@ -731,14 +711,9 @@ select:focus-visible {
 }
 
 .private-card {
-  .column();
-  align-items: stretch;
   gap: 7px;
   margin: 12px 0;
   padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: calc(var(--tt-radius-lg) + 1px);
-  background: var(--surface);
   box-shadow: 0 2px 8px rgb(0 0 0 / 8%);
   white-space: pre-wrap;
 }
@@ -994,14 +969,10 @@ select:focus-visible {
   height: 14px;
 }
 .builder-panel.tiptap-card {
-  display: flex;
   flex: 1;
-  flex-direction: column;
-  min-width: 0;
   overflow: hidden;
   border: 0;
   border-radius: 0;
-  background: var(--surface);
   box-shadow: none;
 }
 .builder-header.tiptap-card-header {
@@ -1280,17 +1251,18 @@ select:focus-visible {
   flex: 1 1 auto;
   min-width: 0;
 }
+.builder-backdrop[data-expanded='true'],
 .builder-backdrop[data-expression='true'] {
   position: absolute;
   inset: 0;
   flex: none;
   max-height: none;
   border-top: 0;
-  .builder-header {
-    flex: 0 0 auto;
-    gap: 4px;
-    border-bottom: 1px solid var(--line);
-  }
+}
+.builder-backdrop[data-expression='true'] .builder-header {
+  flex: 0 0 auto;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
 }
 [data-expression-cache='emoji'] .builder-header {
   gap: 8px;
@@ -1377,13 +1349,6 @@ select:focus-visible {
   color: var(--primary);
 }
 
-.builder-backdrop[data-expanded='true'] {
-  position: absolute;
-  inset: 0;
-  flex: none;
-  max-height: none;
-  border-top: 0;
-}
 .form-open > .editor-pane,
 .form-open > .source-pane,
 .expression-open > .editor-pane,

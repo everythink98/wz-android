@@ -5,6 +5,23 @@ import { parseArgs } from 'node:util';
 export const DEFAULT_ORIGIN_PORT = 39082;
 export const DEFAULT_SINK_PORT = 39083;
 
+export function uploadProofPorts(
+  portA = DEFAULT_ORIGIN_PORT,
+  portB = DEFAULT_SINK_PORT,
+  { allowDynamic = false } = {}
+) {
+  const parse = (raw) => {
+    const port = Number(raw);
+    if (!/^\d+$/.test(String(raw)) || !Number.isSafeInteger(port) || port > 65535 || (!allowDynamic && port === 0))
+      throw new Error('Invalid upload proof port');
+    return port;
+  };
+  const a = parse(portA),
+    b = parse(portB);
+  if (a && a === b) throw new Error('Upload proof ports must be distinct');
+  return { portA: a, portB: b };
+}
+
 const REDIRECT_STATUS_BY_PATH = new Map([
   ['/redirect-301', 301],
   ['/redirect-302', 302],
@@ -48,42 +65,30 @@ function closeServer(server) {
 
 // Local loopback-only dual-server proof harness (Origin Server A + Cross-Origin Sink Server B).
 // Never forwards traffic outside 127.0.0.1 and never stores raw credential/token header values.
-export async function startUploadTransportProofServers({
-  portA = DEFAULT_ORIGIN_PORT,
-  portB = DEFAULT_SINK_PORT
-} = {}) {
+export async function startUploadTransportProofServers(options = {}) {
+  const { portA, portB } = uploadProofPorts(options.portA, options.portB, { allowDynamic: true });
   const activeSinkSockets = new Set();
   const activeTestSockets = new Set();
-  const activeTestTimers = new Set();
   const abortTestWaiters = new Set();
 
-  let sinkState = {
+  const newSinkState = () => ({
     connectionCount: 0,
     requestCount: 0,
     receivedBytes: 0,
     connections: []
-  };
+  });
 
-  let originState = {
+  const newOriginState = () => ({
     nextRequestId: 0,
     postCount: 0,
     postCounts: {},
     totalXWzHeaders: 0,
     disconnectCount: 0,
     requests: []
-  };
+  });
 
-  const trackTimer = (callback, ms) => {
-    const timer = setTimeout(() => {
-      activeTestTimers.delete(timer);
-      callback();
-    }, ms);
-    activeTestTimers.add(timer);
-    return () => {
-      clearTimeout(timer);
-      activeTestTimers.delete(timer);
-    };
-  };
+  let sinkState = newSinkState();
+  let originState = newOriginState();
 
   const cancellableDelay = (ms, socket) =>
     new Promise((resolve) => {
@@ -95,38 +100,38 @@ export async function startUploadTransportProofServers({
       const finish = (completed) => {
         if (settled) return;
         settled = true;
-        cancelTimer();
-        socket.off('close', onClose);
+        clearTimeout(timer);
+        socket.off('close', onAbort);
         abortTestWaiters.delete(onAbort);
         resolve(completed);
       };
-      const onClose = () => finish(false);
       const onAbort = () => finish(false);
-      const cancelTimer = trackTimer(() => finish(true), ms);
-      socket.once('close', onClose);
+      const timer = setTimeout(() => finish(true), ms);
+      socket.once('close', onAbort);
       abortTestWaiters.add(onAbort);
     });
 
   const serverB = createNetServer((socket) => {
+    const state = sinkState;
     activeSinkSockets.add(socket);
     socket.once('close', () => activeSinkSockets.delete(socket));
-    sinkState.connectionCount += 1;
+    state.connectionCount += 1;
     let countedRequest = false;
     const connectionRecord = {
       bytes: 0,
       firstLine: null,
       headerNames: []
     };
-    sinkState.connections.push(connectionRecord);
+    state.connections.push(connectionRecord);
     let headerBuffer = '';
     let responded = false;
 
     socket.on('data', (chunk) => {
-      sinkState.receivedBytes += chunk.length;
+      state.receivedBytes += chunk.length;
       connectionRecord.bytes += chunk.length;
       if (!countedRequest) {
         countedRequest = true;
-        sinkState.requestCount += 1;
+        state.requestCount += 1;
       }
       if (headerBuffer.length < 8192) {
         headerBuffer += chunk.toString('latin1', 0, Math.min(chunk.length, 8192 - headerBuffer.length));
@@ -160,10 +165,9 @@ export async function startUploadTransportProofServers({
   let actualPortA = 0;
 
   const reset = (excludeSocket = null) => {
-    for (const timer of [...activeTestTimers]) {
-      clearTimeout(timer);
-      activeTestTimers.delete(timer);
-    }
+    // Retire this round before teardown so reset-driven close callbacks cannot count as client aborts.
+    sinkState = newSinkState();
+    originState = newOriginState();
     for (const abort of [...abortTestWaiters]) {
       abort();
     }
@@ -176,20 +180,6 @@ export async function startUploadTransportProofServers({
       socket.destroy();
       activeSinkSockets.delete(socket);
     }
-    sinkState = {
-      connectionCount: 0,
-      requestCount: 0,
-      receivedBytes: 0,
-      connections: []
-    };
-    originState = {
-      nextRequestId: 0,
-      postCount: 0,
-      postCounts: {},
-      totalXWzHeaders: 0,
-      disconnectCount: 0,
-      requests: []
-    };
   };
 
   const getMetrics = () => ({
@@ -340,8 +330,9 @@ export async function startUploadTransportProofServers({
       .map((name) => name.toLowerCase())
       .sort();
     const xWzHeaders = headerNames.filter((name) => name.startsWith('x-wz-'));
+    const state = originState;
     const record = {
-      id: ++originState.nextRequestId,
+      id: ++state.nextRequestId,
       method: req.method || 'UNKNOWN',
       path: pathname,
       query: parsedUrl.search,
@@ -360,12 +351,12 @@ export async function startUploadTransportProofServers({
       endedAt: null,
       durationMs: null
     };
-    originState.requests.push(record);
+    state.requests.push(record);
     if (record.method === 'POST') {
-      originState.postCount += 1;
-      originState.postCounts[pathname] = (originState.postCounts[pathname] ?? 0) + 1;
+      state.postCount += 1;
+      state.postCounts[pathname] = (state.postCounts[pathname] ?? 0) + 1;
     }
-    originState.totalXWzHeaders += xWzHeaders.length;
+    state.totalXWzHeaders += xWzHeaders.length;
 
     const socket = req.socket;
     activeTestSockets.add(socket);
@@ -383,10 +374,10 @@ export async function startUploadTransportProofServers({
       res.off('close', onUnexpectedClose);
       if (closeObserved) return;
       closeObserved = true;
-      if (!res.writableEnded && !serverInitiatedClose) {
+      if (state === originState && !res.writableEnded && !serverInitiatedClose) {
         record.disconnectedByClient = true;
         record.aborted = !record.drainComplete;
-        originState.disconnectCount += 1;
+        state.disconnectCount += 1;
         markFinished();
       }
     };
@@ -587,9 +578,7 @@ if (import.meta.main) {
       'port-b': { type: 'string' }
     }
   });
-  const portA = values['port-a'] ? Number.parseInt(values['port-a'], 10) : DEFAULT_ORIGIN_PORT;
-  const portB = values['port-b'] ? Number.parseInt(values['port-b'], 10) : DEFAULT_SINK_PORT;
-  const servers = await startUploadTransportProofServers({ portA, portB });
+  const servers = await startUploadTransportProofServers({ portA: values['port-a'], portB: values['port-b'] });
   console.log(
     JSON.stringify({
       ready: true,

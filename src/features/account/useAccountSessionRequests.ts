@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { DeviceEventEmitter } from 'react-native';
 import { CancelledError } from '@tanstack/react-query';
 import { setLinuxDoMediaRecheck } from '@/platform/network/managedCookies';
 import type { ScopedSiteSessionEvent, SessionSite } from '@/domain/session/siteSessionState';
-import { sourceCatalog } from '@/domain/forum/sourceCatalog';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 import {
   type createAuthSurfaceRegistry,
   hasAuthSurfaceBarrierForSource,
@@ -17,7 +17,6 @@ import {
   type SessionRuntimeSnapshot,
   type WritableSessionTicket
 } from '@/domain/session/writableSessionGate';
-import { getCachedAccountSnapshot } from './accountSessionSnapshot';
 import type { useAccountReconciliation } from './useAccountReconciliation';
 
 let mediaRecheckSequence = 0;
@@ -26,28 +25,53 @@ function canRecheckReadSession(snapshot: SessionRuntimeSnapshot, epoch: number) 
   return snapshot.sessionEpoch === epoch && snapshot.sourceEnabled === true && !snapshot.sessionTransitionPending;
 }
 
+function createLinuxDoReadRechecks() {
+  type Recheck = { epoch: number; identityKey: string | undefined; finished: Promise<void> };
+  let current: Recheck | null = null;
+  const listeners = createListenerSet();
+  function publish(next: Recheck | null) {
+    current = next;
+    listeners.notify();
+  }
+  return {
+    subscribe: listeners.subscribe,
+    getSnapshot: () => current,
+    pending(epoch: number, identityKey: string | undefined) {
+      return current?.epoch === epoch && current.identityKey === identityKey ? current.finished : undefined;
+    },
+    prepare(epoch: number, identityKey: string | undefined) {
+      const owner = epoch + ':' + ++mediaRecheckSequence;
+      const finished = Promise.withResolvers<void>();
+      const recheck = { epoch, identityKey, finished: finished.promise };
+      publish(recheck);
+      return {
+        ready: setLinuxDoMediaRecheck(owner, true),
+        release: async () => {
+          await setLinuxDoMediaRecheck(owner, false).catch(() => undefined);
+          if (current === recheck) publish(null);
+          finished.resolve();
+        }
+      };
+    }
+  };
+}
+
 export function useAccountSessionRequests({
   readSessionRuntimeSnapshot,
   reconcileAccountStatus,
   registry,
-  notify,
   handleSiteSessionEvent
 }: {
   readSessionRuntimeSnapshot: (source: SessionSite) => SessionRuntimeSnapshot;
   reconcileAccountStatus: ReturnType<typeof useAccountReconciliation>['reconcileAccountStatus'];
   registry: ReturnType<typeof createAuthSurfaceRegistry>;
-  notify: (message: string) => void;
   handleSiteSessionEvent: (event: ScopedSiteSessionEvent) => void;
 }) {
-  const linuxDoReadRecheck = useRef<{
-    epoch: number;
-    identityKey: string | undefined;
-    finished: ReturnType<typeof Promise.withResolvers<void>>;
-  } | null>(null);
-  const pendingLinuxDoReadRecheck = useCallback((epoch: number, identityKey: string | undefined) => {
-    const pending = linuxDoReadRecheck.current;
-    return pending?.epoch === epoch && pending.identityKey === identityKey ? pending.finished.promise : undefined;
-  }, []);
+  const [readRechecks] = useState(createLinuxDoReadRechecks);
+  // The account snapshot can settle before persistence and native media release finish.
+  // Wake the reading runtime on those boundaries even if the account identity is unchanged.
+  useSyncExternalStore(readRechecks.subscribe, readRechecks.getSnapshot);
+  const pendingLinuxDoReadRecheck = readRechecks.pending;
   const requestAccountRecheck = useCallback<RequestAccountRecheck>(
     async (source, requestSessionEpoch, parentTraceId) => {
       const current = readSessionRuntimeSnapshot(source);
@@ -55,7 +79,7 @@ export function useAccountSessionRequests({
         (source !== 'linuxdo' && source !== 'nodeseek') ||
         !current.authenticated ||
         !canRecheckReadSession(current, requestSessionEpoch) ||
-        (current.identityTrust !== 'confirmed' && !getCachedAccountSnapshot(source)?.logoutPending)
+        current.identityTrust !== 'confirmed'
       )
         return false;
       const stillOwnsReadSession = () => {
@@ -69,29 +93,17 @@ export function useAccountSessionRequests({
             ? {
                 prepareReadRecheck: () => {
                   if (!stillOwnsReadSession()) throw new CancelledError();
-                  const owner = requestSessionEpoch + ':' + ++mediaRecheckSequence;
-                  const finished = Promise.withResolvers<void>();
-                  const recheck = { epoch: requestSessionEpoch, identityKey: current.identityKey, finished };
-                  linuxDoReadRecheck.current = recheck;
-                  return {
-                    ready: setLinuxDoMediaRecheck(owner, true),
-                    release: async () => {
-                      await setLinuxDoMediaRecheck(owner, false).catch(() => undefined);
-                      if (linuxDoReadRecheck.current === recheck) linuxDoReadRecheck.current = null;
-                      finished.resolve();
-                    }
-                  };
+                  return readRechecks.prepare(requestSessionEpoch, current.identityKey);
                 }
               }
             : {})
         });
         return result.status === 'same' && stillOwnsReadSession();
       } catch {
-        notify(`${sourceCatalog[source].label} 登录状态暂时无法确认，请稍后重试账号核对`);
         return false;
       }
     },
-    [reconcileAccountStatus, notify, readSessionRuntimeSnapshot]
+    [reconcileAccountStatus, readSessionRuntimeSnapshot, readRechecks]
   );
 
   const handleSessionExpired = useCallback(

@@ -1,11 +1,11 @@
 import { hashKey } from '@tanstack/react-query';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 import { notificationPageCursor, type NotificationPageParam } from './notificationPagination';
+import type { NotificationInboxRuntime } from './NotificationRouteRuntime';
 
 export type NotificationListReadFilter = {
   source: 'all' | NotificationSource;
-  categoryId: string;
-  unreadOnly: boolean;
   queryKey: readonly unknown[];
 };
 
@@ -13,6 +13,13 @@ export type NotificationSourceAuthority = {
   identityKey: string;
   sessionEpoch: number;
 };
+
+type ListSources = Pick<
+  NotificationInboxRuntime,
+  'activeSources' | 'visibleNotificationSources' | 'identityKeys' | 'sessionEpochs' | 'readBlocks'
+>;
+
+export type NotificationSourceConfirmation = { source: NotificationSource; epoch: number; baselineSeq: number };
 
 type NotificationSourceRetryPosition = {
   seq: number;
@@ -80,24 +87,17 @@ function sourceBindingKey(
   authority: NotificationSourceAuthority,
   filter: NotificationListReadFilter
 ) {
-  return hashKey([
-    scopeEpoch,
-    source,
-    authority.identityKey,
-    authority.sessionEpoch,
-    filter.source,
-    filter.categoryId,
-    filter.unreadOnly,
-    filter.queryKey
-  ]);
+  return hashKey([scopeEpoch, source, authority.identityKey, authority.sessionEpoch, filter.source, filter.queryKey]);
 }
 
 export function createNotificationListReads() {
   let refresh: object | null = null;
-  const refreshListeners = new Set<() => void>();
+  const refreshListeners = createListenerSet();
   let nextSeq = 0;
   let scopeEpoch = 0;
   const tracks = new Map<NotificationSource, SourceTrack>();
+  let aggregateSources: readonly NotificationSource[] = [];
+  const confirmations = new Map<NotificationSource, NotificationSourceConfirmation>();
   const queryOperations = new WeakMap<
     AbortSignal,
     {
@@ -109,7 +109,7 @@ export function createNotificationListReads() {
   const setRefresh = (request: object | null) => {
     if (refresh === request) return;
     refresh = request;
-    for (const listener of refreshListeners) listener();
+    refreshListeners.notify();
   };
   const isScopeCurrent = (ticket: NotificationListReadTicket, access: NotificationListScopeAccess) =>
     !ticket.signal.aborted &&
@@ -135,16 +135,21 @@ export function createNotificationListReads() {
     return created;
   };
 
+  function sourceReadSeq(
+    candidate: NotificationSource,
+    authority: NotificationSourceAuthority,
+    filter: NotificationListReadFilter
+  ) {
+    const track = tracks.get(candidate);
+    if (!track) return 0;
+    return track.bindingKey === sourceBindingKey(scopeEpoch, candidate, authority, filter) ? track.latestReadSeq : 0;
+  }
+
   return {
     getRefreshing() {
       return refresh !== null;
     },
-    subscribeRefresh(listener: () => void) {
-      refreshListeners.add(listener);
-      return () => {
-        refreshListeners.delete(listener);
-      };
-    },
+    subscribeRefresh: refreshListeners.subscribe,
     get currentSeq() {
       return nextSeq;
     },
@@ -282,16 +287,7 @@ export function createNotificationListReads() {
       }
       return earliest;
     },
-    sourceReadSeq(
-      candidate: NotificationSource,
-      authority: NotificationSourceAuthority,
-      filter: NotificationListReadFilter
-    ) {
-      const track = tracks.get(candidate);
-      if (!track) return 0;
-      const bindingKey = sourceBindingKey(scopeEpoch, candidate, authority, filter);
-      return track.bindingKey === bindingKey ? track.latestReadSeq : 0;
-    },
+    sourceReadSeq,
     finishSourceRetry(ticket: NotificationListReadTicket, disposition: 'completed' | 'aborted' = 'completed') {
       if (ticket.mode !== 'source-retry') return;
       const candidate = ticket.requestedSources[0];
@@ -304,14 +300,59 @@ export function createNotificationListReads() {
         if (disposition === 'aborted') retry.controller.abort();
       }
     },
-    invalidateSource(source: NotificationSource) {
-      const track = tracks.get(source);
-      if (!track) return;
-      abortRetries(track);
-      tracks.delete(source);
+    updateSources(filter: NotificationListReadFilter, sources: ListSources) {
+      for (const [source, track] of tracks) {
+        const identityKey = sources.identityKeys[source];
+        const sessionEpoch = sources.sessionEpochs[source];
+        if (
+          identityKey &&
+          sources.visibleNotificationSources.includes(source) &&
+          sources.activeSources.includes(source) &&
+          track.bindingKey === sourceBindingKey(scopeEpoch, source, { identityKey, sessionEpoch }, filter)
+        )
+          continue;
+        abortRetries(track);
+        tracks.delete(source);
+      }
+      if (filter.source !== 'all') return;
+      // The first active source starts the query. Later arrivals share the same
+      // admission check as an explicit account retry, including empty results.
+      if (aggregateSources.length) {
+        for (const source of sources.activeSources) {
+          if (!aggregateSources.includes(source) && !sources.readBlocks[source] && !confirmations.has(source)) {
+            confirmations.set(source, { source, epoch: sources.sessionEpochs[source], baselineSeq: 0 });
+          }
+        }
+      }
+      aggregateSources = sources.activeSources;
+    },
+    takeConfirmedSources(
+      filter: NotificationListReadFilter,
+      sources: ListSources,
+      firstPageReady: boolean,
+      confirmation?: NotificationSourceConfirmation
+    ) {
+      const due: NotificationSource[] = [];
+      if (filter.source !== 'all') return due;
+      if (confirmation) confirmations.set(confirmation.source, confirmation);
+      for (const { source, epoch, baselineSeq } of confirmations.values()) {
+        if (confirmation && source !== confirmation.source) continue;
+        if (sources.sessionEpochs[source] !== epoch || !sources.visibleNotificationSources.includes(source)) {
+          confirmations.delete(source);
+          continue;
+        }
+        if (!firstPageReady || !sources.activeSources.includes(source)) continue;
+        confirmations.delete(source);
+        const identityKey = sources.identityKeys[source];
+        if (identityKey && sourceReadSeq(source, { identityKey, sessionEpoch: epoch }, filter) <= baselineSeq)
+          due.push(source);
+      }
+      return due;
     },
     invalidateScope() {
       scopeEpoch += 1;
+      aggregateSources = [];
+      confirmations.clear();
       for (const track of tracks.values()) abortRetries(track);
       tracks.clear();
       setRefresh(null);

@@ -91,7 +91,7 @@ async function readLegacyEntries(key: string) {
 
 async function readEntries(db: SQLiteDatabase, identityKey: string) {
   const entries = await db.getAllAsync<NodeSeekPollJournalEntry>(
-    'SELECT local_id AS localId, fingerprint, remote_id AS remoteId FROM nodeseek_poll_journal WHERE identity_key=? ORDER BY rowid DESC',
+    'SELECT local_id AS localId, fingerprint, remote_id AS remoteId FROM nodeseek_poll_journal WHERE identity_key=?',
     identityKey
   );
   if (!entries.every(validEntry)) throw new Error('投票事务记录已损坏，已阻止重复创建。');

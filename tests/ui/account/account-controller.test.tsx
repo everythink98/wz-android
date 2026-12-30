@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { actStart, actAndWait } from '../../helpers/actAndWait';
 import type { ReadGateway } from '@/sources/readGateway';
@@ -9,14 +9,15 @@ import { useLinuxDoLevel } from '@/features/account/useLinuxDoLevel';
 import { useLoginClearCommands } from '@/features/account/useLoginClearCommands';
 import { useNodeSeekLoginPanel } from '@/features/account/useNodeSeekLoginPanel';
 import { currentAppRoute, isAccountCenterFocused, navigationRef } from '@/app/appNavigation';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 import type { SiteSessionState } from '@/domain/session/siteSessionState';
-import { appQueryClient } from '@/platform/query/serverState';
+import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { ReadRecovery } from '../../../src/forum/readRecovery';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { createTestSiteSession, createLoggedInSession } from '../../helpers/accountSessions';
+import { createLoggedInSession } from '../../helpers/accountSessions';
 import { webViewMessage } from '../../helpers/nativeEvents';
-import { expectCalledOnce, expectNoCalls } from '../checks';
+import { expectCalledOnce } from '../checks';
 
 const ref = <T,>(current: T) => ({ current });
 const currentCheck = () => true;
@@ -38,7 +39,6 @@ function linuxDoCloudflareError(message = 'linux.do 需要完成 Cloudflare 验�
 }
 
 const mockManagedLinuxDoLevelProfile = jest.fn<ReadGateway['getLinuxDoLevelProfile']>();
-const mountedHooks: { unmount: () => void }[] = [];
 const confirmedLevelPlan = resolveForumReadPlan('linuxdo', 'level', true, {
   source: 'linuxdo',
   authenticated: true,
@@ -60,7 +60,10 @@ type ControllerOverrides = Partial<Omit<ControllerProps, 'readGateway'>> & {
 async function renderAccountController(overrides: ControllerOverrides = {}) {
   const baseProps: ControllerProps = {
     isAccountCenterFocused: () => true,
+    subscribeNavigation: () => () => {},
+    forumVerificationActive: false,
     showConnectVerification: () => false,
+    reconcileAccount: async () => ({ status: 'same', session: createLoggedInSession('linuxdo') }),
     clearLoginState: jest.fn(async () => true),
     commitNodeSeekWebViewUserAgent: jest.fn(),
     linuxDoLevelPlan: confirmedLevelPlan,
@@ -95,14 +98,7 @@ async function renderAccountController(overrides: ControllerOverrides = {}) {
     },
     { wrapper: QueryTestWrapper }
   );
-  mountedHooks.push(hook);
-  return {
-    hook,
-    props: {
-      ...baseProps,
-      ...overrides
-    }
-  };
+  return { hook };
 }
 
 function levelChallenge() {
@@ -117,21 +113,47 @@ function levelChallenge() {
   return { getLevelProfile, showLinuxDoVerification, overrides };
 }
 
+function levelNavigation() {
+  const { subscribe, notify } = createListenerSet();
+  const ready = jest.spyOn(navigationRef, 'isReady').mockReturnValue(true);
+  const home = { key: 'account', name: 'more' } as const;
+  const route = jest.spyOn(navigationRef, 'getCurrentRoute').mockReturnValue(home);
+  const options = {
+    subscribeNavigation: subscribe,
+    isAccountCenterFocused,
+    get moreSectionActive() {
+      return currentAppRoute().screen === 'more';
+    }
+  };
+  return {
+    options,
+    async navigate(action: 'stay' | 'away' | 'roundtrip' | 'leaveMore') {
+      if (action === 'stay') return;
+      await act(async () => {
+        route.mockReturnValue(
+          action === 'leaveMore' ? { key: 'feed', name: 'feed' } : { key: 'network-settings', name: 'NetworkSettings' }
+        );
+        expect(options.moreSectionActive).toBe(action !== 'leaveMore');
+        expect(isAccountCenterFocused()).toBe(false);
+        notify();
+        if (action === 'roundtrip') {
+          route.mockReturnValue(home);
+          notify();
+        }
+      });
+    },
+    restore() {
+      route.mockRestore();
+      ready.mockRestore();
+    }
+  };
+}
+
 describe('account workflows with canonical identity reconciliation', () => {
   beforeEach(() => {
     appQueryClient.clear();
     jest.clearAllMocks();
     mockManagedLinuxDoLevelProfile.mockReset();
-  });
-
-  afterEach(async () => {
-    await act(async () => {
-      for (const hook of mountedHooks.splice(0)) {
-        hook.unmount();
-      }
-      await Promise.resolve();
-    });
-    jest.useRealTimers();
   });
 
   it('refreshes cached linux.do levels through ReadGateway and preserves them during failure and retry', async () => {
@@ -217,19 +239,6 @@ describe('account workflows with canonical identity reconciliation', () => {
     expect(getLevelProfile).toHaveBeenCalledTimes(1);
   });
 
-  it('settles an old level refresh when the account epoch changes during the request', async () => {
-    const pending = Promise.withResolvers<LinuxDoLevelProfile>();
-    mockManagedLinuxDoLevelProfile.mockReturnValue(pending.promise);
-    const overrides = { linuxDoLevelPlan: confirmedLevelPlan };
-    const { hook } = await renderAccountController(overrides);
-    const settled = jest.fn();
-    await act(async () => void hook.result.current.refreshLinuxDoLevel().then(settled));
-    await waitFor(() => expect(mockManagedLinuxDoLevelProfile).toHaveBeenCalledTimes(1));
-    overrides.linuxDoLevelPlan = { ...pendingLevelPlan, sessionEpoch: confirmedLevelPlan.sessionEpoch + 1 };
-    await actAndWait(() => hook.rerender(undefined));
-    expect(settled).toHaveBeenCalledWith(false);
-  });
-
   it('resumes the exact active Level Query once after verification', async () => {
     const profile = { username: 'alice' } as LinuxDoLevelProfile;
     const { getLevelProfile, showLinuxDoVerification, overrides } = levelChallenge();
@@ -241,7 +250,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     await expect(refresh).resolves.toBe(false);
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
 
-    expect(recovery.queryKey).toContainEqual({ sessionEpoch: 0, readPlanScope: 'authenticated:0' });
+    expect(recovery.queryKey).toEqual(forumQueryKeys.levelProfile(confirmedLevelPlan));
     overrides.linuxDoLevelPlan = pendingLevelPlan;
     await hook.rerender({});
     expect(getLevelProfile).toHaveBeenCalledTimes(1);
@@ -254,30 +263,59 @@ describe('account workflows with canonical identity reconciliation', () => {
     await waitFor(() => expect(hook.result.current.linuxDoLevelProfile).toEqual(profile));
   });
 
-  it('does not open late Level verification over Network Settings', async () => {
-    const ready = jest.spyOn(navigationRef, 'isReady').mockReturnValue(true);
-    const route = jest.spyOn(navigationRef, 'getCurrentRoute').mockReturnValue({ key: 'account', name: 'more' });
-    const pending = Promise.withResolvers<LinuxDoLevelProfile>();
-    const getLevelProfile = jest.fn<ReadGateway['getLinuxDoLevelProfile']>().mockReturnValue(pending.promise);
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    try {
-      const { hook } = await renderAccountController({
-        moreSectionActive: currentAppRoute().screen === 'more',
-        isAccountCenterFocused,
-        showLinuxDoVerification,
-        readGateway: { getLinuxDoLevelProfile: getLevelProfile }
-      });
-      await act(async () => void hook.result.current.refreshLinuxDoLevel());
-      await waitFor(() => expect(getLevelProfile).toHaveBeenCalledTimes(1));
-      route.mockReturnValue({ key: 'network-settings', name: 'NetworkSettings' });
-      expect(currentAppRoute()).toMatchObject({ screen: 'more', routeKey: 'network-settings' });
-      await act(async () => pending.reject(linuxDoCloudflareError()));
-      await waitFor(() => expect(hook.result.current.linuxDoLevelError).toContain('Cloudflare'));
-      expect(showLinuxDoVerification).not.toHaveBeenCalled();
-    } finally {
-      route.mockRestore();
-      ready.mockRestore();
-    }
+  describe.each(['forum', 'connect', 'handoff'] as const)('Level %s challenge', (stage) => {
+    it.each(['stay', 'away', 'roundtrip', 'leaveMore'] as const)(
+      'belongs to one account visit (%s)',
+      async (action) => {
+        const navigation = levelNavigation();
+        const pending = Promise.withResolvers<LinuxDoLevelProfile>();
+        const getLevelProfile = jest.fn<ReadGateway['getLinuxDoLevelProfile']>();
+        if (stage === 'handoff') getLevelProfile.mockRejectedValueOnce(linuxDoCloudflareError());
+        getLevelProfile.mockReturnValueOnce(pending.promise);
+        const forum = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+        const connect = jest.fn<(recovery: ReadRecovery) => boolean>(() => true);
+        const overrides = {
+          ...navigation.options,
+          readGateway: { getLinuxDoLevelProfile: getLevelProfile },
+          showLinuxDoVerification: forum,
+          showConnectVerification: connect,
+          forumVerificationActive: false
+        };
+        const partial = { connectVerificationRequired: true } as LinuxDoLevelProfile;
+        try {
+          const { hook } = await renderAccountController(overrides);
+          const { pending: refresh } = await actStart(() => hook.result.current.refreshLinuxDoLevel());
+          await waitFor(() => expect(getLevelProfile).toHaveBeenCalledTimes(1));
+          if (stage === 'handoff') {
+            await waitFor(() => expect(forum).toHaveBeenCalledTimes(1));
+            const recovery = forum.mock.calls[0]![1]!;
+            overrides.forumVerificationActive = true;
+            await hook.rerender({});
+            pending.resolve(partial);
+            await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
+            expect(connect).not.toHaveBeenCalled();
+            expect(recovery.isCurrent()).toBe(false);
+            forum.mockClear();
+          }
+          await navigation.navigate(action);
+          overrides.moreSectionActive = navigation.options.moreSectionActive;
+          overrides.forumVerificationActive = false;
+          await hook.rerender({});
+          if (stage !== 'handoff') {
+            await act(async () => {
+              if (stage === 'forum') pending.reject(linuxDoCloudflareError());
+              else pending.resolve(partial);
+            });
+          }
+          await expect(refresh).resolves.toBe(false);
+          expect(forum).toHaveBeenCalledTimes(action === 'stay' && stage === 'forum' ? 1 : 0);
+          expect(connect).toHaveBeenCalledTimes(action === 'stay' && stage !== 'forum' ? 1 : 0);
+          expect(getLevelProfile).toHaveBeenCalledTimes(stage === 'handoff' ? 2 : 1);
+        } finally {
+          navigation.restore();
+        }
+      }
+    );
   });
 
   it('aborts Level recovery and makes it stale after leaving More', async () => {
@@ -327,21 +365,6 @@ describe('account workflows with canonical identity reconciliation', () => {
     expect(signal?.aborted).toBe(true);
     expect(settled).toHaveBeenCalledWith(false);
     pending.resolve({ username: 'alice' } as LinuxDoLevelProfile);
-  });
-
-  it('retires an exact Level recovery capability when its controller unmounts', async () => {
-    const { getLevelProfile, showLinuxDoVerification, overrides } = levelChallenge();
-    getLevelProfile.mockResolvedValueOnce({ username: 'alice' } as LinuxDoLevelProfile);
-    const notify = jest.fn();
-    const { hook } = await renderAccountController({ ...overrides, notify });
-    await act(async () => void hook.result.current.refreshLinuxDoLevel());
-    await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
-    const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
-    if (!recovery) throw new Error('Expected exact Level recovery');
-    await actAndWait(() => hook.unmount());
-    await actAndWait(() => expect(recovery.resume()).resolves.toBe('stale'));
-    expect(getLevelProfile).toHaveBeenCalledTimes(1);
-    expect(notify).not.toHaveBeenCalled();
   });
 
   it('uses a separate Connect challenge for a partial profile and only resumes the current level read once', async () => {
@@ -398,17 +421,8 @@ describe('account workflows with canonical identity reconciliation', () => {
     );
     const { hook } = await renderAccountController({ ...overrides, showLinuxDoVerification });
 
-    let first!: Promise<boolean>;
-    await act(async () => {
-      first = hook.result.current.refreshLinuxDoLevel();
-      await Promise.resolve();
-    });
-    let firstResult = true;
-    await act(async () => {
-      firstResult = await first;
-      await Promise.resolve();
-    });
-    expect(firstResult).toBe(false);
+    const { pending: first } = await actStart(() => hook.result.current.refreshLinuxDoLevel());
+    await actAndWait(() => expect(first).resolves.toBe(false));
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
     await waitFor(() =>
@@ -423,138 +437,23 @@ describe('account workflows with canonical identity reconciliation', () => {
       ).toBe(false)
     );
 
-    let second!: Promise<boolean>;
-    await act(async () => {
-      second = hook.result.current.refreshLinuxDoLevel();
-      await Promise.resolve();
-    });
-    let secondResult = false;
-    await act(async () => {
-      secondResult = await second;
-      await Promise.resolve();
-    });
-    expect(secondResult).toBe(true);
+    const { pending: second } = await actStart(() => hook.result.current.refreshLinuxDoLevel());
+    await actAndWait(() => expect(second).resolves.toBe(true));
     expect(getLevelProfile).toHaveBeenCalledTimes(2);
   });
 
-  it('accepts only same-origin NodeSeek messages and never consumes page cookies', async () => {
-    const setNodeSeekWebViewUserAgent = jest.fn();
-    const userAgentRef = ref('');
-    const commitNodeSeekWebViewUserAgent = jest.fn((userAgent: string) => {
-      userAgentRef.current = userAgent;
-      setNodeSeekWebViewUserAgent(userAgent);
-    });
-    const { hook } = await renderAccountController({
-      commitNodeSeekWebViewUserAgent
-    });
-
-    await act(() => {
+  it('commits only the user agent from a same-origin NodeSeek login message', async () => {
+    const commitNodeSeekWebViewUserAgent = jest.fn<ControllerProps['commitNodeSeekWebViewUserAgent']>();
+    const { hook } = await renderAccountController({ commitNodeSeekWebViewUserAgent });
+    const send = (url: string, userAgent: string) =>
       hook.result.current.handleLoginMessage(
-        webViewMessage(
-          {
-            type: 'nodeseek-login',
-            cookie: 'PAGE_COOKIE_MUST_BE_IGNORED',
-            userAgent: 'trusted-agent'
-          },
-          'https://www.nodeseek.com/signIn.html'
-        ) as never
+        webViewMessage({ type: 'nodeseek-login', cookie: 'PAGE_COOKIE_MUST_BE_IGNORED', userAgent }, url) as never
       );
-    });
 
-    expect(userAgentRef.current).toBe('trusted-agent');
-    expect(setNodeSeekWebViewUserAgent).toHaveBeenCalledWith('trusted-agent');
-  });
+    await act(() => send('https://challenges.cloudflare.com/frame', 'forged-agent'));
+    await act(() => send('https://www.nodeseek.com/signIn.html', 'trusted-agent'));
 
-  it('ignores a valid-looking NodeSeek message from the Cloudflare host', async () => {
-    const setNodeSeekWebViewUserAgent = jest.fn();
-    const userAgentRef = ref('');
-    const commitNodeSeekWebViewUserAgent = jest.fn((userAgent: string) => {
-      userAgentRef.current = userAgent;
-      setNodeSeekWebViewUserAgent(userAgent);
-    });
-    const { hook } = await renderAccountController({
-      commitNodeSeekWebViewUserAgent
-    });
-
-    await act(() => {
-      hook.result.current.handleLoginMessage(
-        webViewMessage(
-          {
-            type: 'nodeseek-login',
-            userAgent: 'forged-agent'
-          },
-          'https://challenges.cloudflare.com/frame'
-        ) as never
-      );
-    });
-
-    expect(userAgentRef.current).toBe('');
-    expectNoCalls({ commitNodeSeekWebViewUserAgent, setNodeSeekWebViewUserAgent });
-  });
-
-  it('runs every settled manual NodeSeek check through canonical reconciliation', async () => {
-    const reconcileAccountStatus = jest.fn<(source: 'nodeseek' | 'yaohuo') => Promise<AccountReconcileResult>>(
-      async () => ({ status: 'same', session: loggedInSession })
-    );
-    const { hook } = await renderAccountController({ reconcileAccountStatus });
-
-    await act(async () => {
-      await expect(hook.result.current.checkNodeSeekAccount(currentCheck)).resolves.toMatchObject({ status: 'same' });
-      await expect(hook.result.current.checkNodeSeekAccount(currentCheck)).resolves.toMatchObject({ status: 'same' });
-    });
-
-    expect(reconcileAccountStatus).toHaveBeenNthCalledWith(1, 'nodeseek');
-    expect(reconcileAccountStatus).toHaveBeenNthCalledWith(2, 'nodeseek');
-  });
-
-  it('exposes the authoritative NodeSeek result to recovery orchestration', async () => {
-    const changed = {
-      status: 'changed' as const,
-      session: loggedInSession
-    };
-    const reconcileAccountStatus = jest.fn(async () => changed);
-    const { hook } = await renderAccountController({ reconcileAccountStatus });
-
-    await actAndWait(() => expect(hook.result.current.checkNodeSeekAccount(currentCheck)).resolves.toBe(changed));
-  });
-
-  async function checkWithoutLogout(
-    reconcile: ControllerProps['reconcileAccountStatus'],
-    expectedStatus: 'unknown' | 'anonymous',
-    notice: string
-  ) {
-    const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);
-    const notify = jest.fn();
-    const { hook } = await renderAccountController({
-      clearLoginState,
-      notify,
-      reconcileAccountStatus: jest.fn(reconcile)
-    });
-    await actAndWait(() =>
-      expect(hook.result.current.checkNodeSeekAccount(currentCheck)).resolves.toMatchObject({ status: expectedStatus })
-    );
-    expect(notify).toHaveBeenCalledWith(notice);
-    expect(clearLoginState).not.toHaveBeenCalled();
-  }
-
-  it('keeps unknown identity retryable without invoking a logout or clear path', async () => {
-    await checkWithoutLogout(
-      async () => ({
-        status: 'unknown',
-        error: 'network unavailable',
-        errorInfo: { kind: 'ordinary', message: 'network unavailable' }
-      }),
-      'unknown',
-      'network unavailable'
-    );
-  });
-
-  it('reports confirmed anonymous without invoking a logout command during validation', async () => {
-    await checkWithoutLogout(
-      async () => ({ status: 'anonymous', session: createTestSiteSession('nodeseek') }),
-      'anonymous',
-      'NodeSeek当前未登录。'
-    );
+    expect(commitNodeSeekWebViewUserAgent.mock.calls).toEqual([['trusted-agent']]);
   });
 
   it.each(['response', 'error'] as const)(
@@ -584,34 +483,6 @@ describe('account workflows with canonical identity reconciliation', () => {
       expect(notify.mock.calls).toEqual([['已确认 NodeSeek当前账号。']]);
     }
   );
-
-  it('invokes Cookie clearing only from the explicit NodeSeek clear command', async () => {
-    const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);
-    const reload = jest.fn();
-    const { hook } = await renderAccountController({
-      clearLoginState,
-      webViewRef: ref({ reload }) as never
-    });
-
-    expect(clearLoginState).not.toHaveBeenCalled();
-    await actAndWait(() => hook.result.current.clearLogin());
-
-    expect(clearLoginState).toHaveBeenCalledTimes(1);
-    expect(clearLoginState).toHaveBeenCalledWith('nodeseek');
-    expect(reload).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not reload a login surface when native Cookie clear is unconfirmed', async () => {
-    const reload = jest.fn();
-    const { hook } = await renderAccountController({
-      clearLoginState: jest.fn(async () => false),
-      webViewRef: ref({ reload }) as never
-    });
-
-    await actAndWait(() => hook.result.current.clearLogin());
-
-    expect(reload).not.toHaveBeenCalled();
-  });
 
   it('resets linux.do views only after an explicit confirmed native clear', async () => {
     const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);

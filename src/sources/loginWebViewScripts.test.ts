@@ -1,0 +1,1043 @@
+// @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://www.nodeimage.com/"}
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
+import {
+  LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT,
+  LINUXDO_DOH_FORUM_START_SCRIPT,
+  LINUXDO_DOH_CHALLENGE_START_SCRIPT,
+  LINUXDO_SESSION_INIT_OBSERVER_SCRIPT,
+  LINUXDO_WEBVIEW_PROBE_SCRIPT,
+  NODESEEK_LOGIN_PROBE_SCRIPT,
+  nodeImageAuthPayloadScript,
+  nodeImageSessionScript
+} from './loginWebViewScripts';
+import { expectNoCalls } from '../../tests/unit/checks';
+
+const NODEIMAGE_AUTH_NONCE = '00112233445566778899aabbccddeeff';
+const NODEIMAGE_AUTH_PAYLOAD = {
+  data: 'auth-<&>\u2028\u2029</script>-data',
+  wtf: 'auth-wtf',
+  sign: 'auth-sign'
+};
+
+const loginProbeDocuments: JSDOM[] = [];
+function runNodeSeekLoginProbe(html: string, config?: unknown) {
+  const dom = new JSDOM(html, {
+    url: 'https://www.nodeseek.com/',
+    runScripts: 'outside-only'
+  });
+  loginProbeDocuments.push(dom);
+  const page = dom.window;
+  Object.defineProperty(page.document.body, 'innerText', { get: () => page.document.body.textContent || '' });
+  const postMessage = vi.fn();
+  const fetch = vi.fn();
+  Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage }, configurable: true });
+  Object.defineProperty(page, '__config__', { value: config, configurable: true, writable: true });
+  Object.defineProperty(page, 'fetch', { value: fetch, configurable: true });
+  const readCookie = vi.spyOn(page.Document.prototype, 'cookie', 'get');
+  const writeCookie = vi.spyOn(page.Document.prototype, 'cookie', 'set');
+  const writeStorage = vi.spyOn(page.Storage.prototype, 'setItem');
+  const xhr = vi.spyOn(page.XMLHttpRequest.prototype, 'open');
+  const submit = vi.spyOn(page.HTMLFormElement.prototype, 'submit');
+  const script = NODESEEK_LOGIN_PROBE_SCRIPT;
+  const evaluate = () => page.eval(script);
+  const messages = () => postMessage.mock.calls.map(([message]) => JSON.parse(message));
+  evaluate();
+  return { page, postMessage, fetch, script, evaluate, messages, readCookie, writeCookie, writeStorage, xhr, submit };
+}
+
+afterEach(() => {
+  if (vi.isFakeTimers()) vi.useRealTimers();
+});
+
+describe('NodeSeek login document hints', () => {
+  afterEach(() => {
+    for (const dom of loginProbeDocuments.splice(0)) {
+      const state = Reflect.get(dom.window, '__WZ_ACCOUNT_PAGE_OBSERVER__');
+      state?.disconnect();
+      dom.window.close();
+    }
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['explicit account controls', '<a href="/api/account/signOut">退出登录</a>', 'logged-in'],
+    ['self Username link', '<a class="Username" href="/space/48872">PRIVATE_NAME</a>', 'logged-in'],
+    [
+      'complete guest controls',
+      '<a class="btn" href="/signIn.html">登录</a><a class="btn" href="/register.html">注册</a>',
+      'logged-out'
+    ],
+    [
+      'same-site document-relative and protocol-relative controls',
+      '<nav><a href="./signIn.html">登录</a><a href="//www.nodeseek.com/register.html">注册</a></nav>',
+      'logged-out'
+    ],
+    [
+      'a registration link to another origin',
+      '<nav><a href="./signIn.html">登录</a><a href="//example.org/register.html">注册</a></nav>',
+      'unknown'
+    ],
+    [
+      'guest controls with stale self marker',
+      '<a class="Username" href="/space/48872">PRIVATE_NAME</a><a class="btn" href="/signIn.html">登录</a><a class="btn" href="/register.html">注册</a>',
+      'logged-out'
+    ],
+    ['ordinary author and UID text', '<article>UID: 4706</article><a href="/space/4706">帖子作者</a>', 'unknown'],
+    ['public navigation', '<a href="/setting">设置</a><a href="/notification">通知</a>', 'unknown'],
+    [
+      'article buttons',
+      '<article><header><a class="btn" href="/signIn.html">登录</a><a class="btn" href="/register.html">注册</a></header></article>',
+      'unknown'
+    ],
+    [
+      'hidden navigation',
+      '<style>.desktop-account { display:none }</style><nav class="desktop-account"><a href="/signIn.html">登录</a><a href="/register.html">注册</a></nav>',
+      'unknown'
+    ],
+    [
+      'login advice',
+      '<article><a href="/signIn.html">登录教程</a><a href="/register.html">注册教程</a></article>',
+      'unknown'
+    ],
+    ['partial login page', '<a class="btn" href="/signIn.html">登录</a><main>暂时无法完成</main>', 'unknown']
+  ])('classifies NodeSeek %s without forwarding identity', (_label, html, status) => {
+    const probe = runNodeSeekLoginProbe(html + '<meta name="csrf-token" content="PRIVATE_CSRF">');
+    expect(probe.messages()).toEqual([
+      {
+        type: 'nodeseek-login',
+        documentKey: expect.stringContaining('https://www.nodeseek.com/:'),
+        status,
+        hasChallengeMarker: false,
+        userAgent: expect.any(String)
+      }
+    ]);
+    expect(JSON.stringify(probe.messages())).not.toMatch(/PRIVATE_|csrfToken|userId|username|loggedIn|probeId/);
+    expect(probe.fetch).not.toHaveBeenCalled();
+  });
+
+  it('uses the current NodeSeek config instead of public nested profiles or stale guest links', () => {
+    const html = '<a class="btn" href="/signIn.html">登录</a><a class="btn" href="/register.html">注册</a>';
+    const current = runNodeSeekLoginProbe(html, { user: { member_id: 48872, member_name: 'PRIVATE_NAME' } });
+    expect(current.messages()[0]).toMatchObject({ status: 'logged-in' });
+    const publicProfile = runNodeSeekLoginProbe('<main>普通页面</main>', {
+      profile: { id: 48872, name: 'PRIVATE_NAME' }
+    });
+    expect(publicProfile.messages()[0]).toMatchObject({ status: 'unknown' });
+    expect(JSON.stringify(current.messages())).not.toContain('PRIVATE_NAME');
+  });
+
+  it('observes challenge removal and keeps repeated injection bounded', async () => {
+    const ready = '<a class="Username" href="/space/48872">PRIVATE_NAME</a>';
+    const probe = runNodeSeekLoginProbe('<form id="challenge-form">PRIVATE_CHALLENGE</form>' + ready);
+    expect(probe.messages()).toHaveLength(1);
+    expect(probe.messages()[0]).toMatchObject({ status: 'unknown', hasChallengeMarker: true });
+    const observed = vi.spyOn(probe.page.MutationObserver.prototype, 'observe');
+    probe.evaluate();
+    expect(observed).not.toHaveBeenCalled();
+    expect(probe.messages()).toHaveLength(1);
+    probe.page.document.head.replaceChildren();
+    probe.page.document.body.innerHTML = ready;
+    await vi.waitFor(() => expect(probe.messages()).toHaveLength(2));
+    expect(probe.messages()[1]).toMatchObject({ status: 'logged-in', hasChallengeMarker: false });
+    probe.page.document.body.appendChild(probe.page.document.createElement('div'));
+    await Promise.resolve();
+    expect(probe.messages()).toHaveLength(2);
+    expect(JSON.stringify(probe.messages())).not.toContain('PRIVATE_');
+    expect(probe.fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps probes passive and ignores child frames', async () => {
+    const probe = runNodeSeekLoginProbe('<main>普通页面</main>');
+    const { readCookie, writeCookie, writeStorage, xhr, submit } = probe;
+    probe.evaluate();
+    const frame = probe.page.document.createElement('iframe');
+    probe.page.document.body.appendChild(frame);
+    const frameMessage = vi.fn();
+    const frameWindow = frame.contentWindow;
+    if (!frameWindow) throw new Error('Expected the attached iframe to have its own window');
+    Object.defineProperty(frameWindow, 'ReactNativeWebView', { value: { postMessage: frameMessage } });
+    Reflect.get(frameWindow, 'eval')(probe.script);
+    await Promise.resolve();
+    expectNoCalls({ frameMessage, readCookie, writeCookie, writeStorage, xhr, submit, fetch: probe.fetch });
+    expect(probe.messages()).toHaveLength(1);
+  });
+
+  it('ignores text-only edits and throttles bursts of NodeSeek DOM mutations', async () => {
+    vi.useFakeTimers();
+    const { page, postMessage } = runNodeSeekLoginProbe('<main>普通页面</main>');
+    expect(postMessage).toHaveBeenCalledTimes(1);
+
+    postMessage.mockClear();
+
+    const text = page.document.querySelector('main')!.firstChild!;
+    const querySpy = vi.spyOn(page.document, 'querySelector');
+    text.nodeValue = '更新文案';
+    await Promise.resolve();
+    vi.advanceTimersByTime(120);
+    expectNoCalls({ querySpy, postMessage });
+
+    // Burst of mutations inside the throttle window must coalesce into one trailing check.
+    page.document.body.innerHTML = '<form id="challenge-form"></form>';
+    await Promise.resolve();
+    page.document.body.innerHTML = '<a class="Username" href="/space/48872">PRIVATE_NAME</a>';
+    await Promise.resolve();
+    page.document.body.appendChild(page.document.createElement('div'));
+    await Promise.resolve();
+
+    expectNoCalls({ querySpy, postMessage });
+
+    vi.advanceTimersByTime(120);
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({
+      type: 'nodeseek-login',
+      status: 'logged-in',
+      hasChallengeMarker: false
+    });
+  });
+
+  it('replaces the observer after its document key changes', async () => {
+    const probe = runNodeSeekLoginProbe('<main>普通页面</main>');
+    const disconnect = vi.spyOn(probe.page.MutationObserver.prototype, 'disconnect');
+    probe.page.history.pushState(null, '', '/changed');
+    probe.page.document.body.innerHTML = '<form id="challenge-form"></form>';
+    await Promise.resolve();
+    expect(probe.messages()).toHaveLength(1);
+    probe.evaluate();
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(probe.messages()).toHaveLength(2);
+    expect(probe.messages()[1]).toMatchObject({
+      documentKey: expect.stringContaining('/changed:'),
+      status: 'unknown',
+      hasChallengeMarker: true
+    });
+    probe.evaluate();
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(probe.messages()).toHaveLength(2);
+  });
+});
+
+function closeLoginDocuments() {
+  for (const dom of loginProbeDocuments.splice(0)) {
+    Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__')?.();
+    Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER__')?.disconnect();
+    dom.window.close();
+  }
+  vi.restoreAllMocks();
+}
+
+const loggedInHeader = '<header class="d-header"><li class="current-user"></li></header>';
+
+function createLinuxDoProbeDocument(
+  html: string,
+  url = 'https://linux.do/latest',
+  options?: { cfChlOpt?: unknown; sessionInitialized?: boolean }
+) {
+  const dom = new JSDOM(html, {
+    url,
+    runScripts: 'outside-only'
+  });
+  loginProbeDocuments.push(dom);
+  const page = dom.window;
+  const postMessage = vi.fn();
+  Object.defineProperty(page, 'ReactNativeWebView', {
+    configurable: true,
+    value: { postMessage }
+  });
+  if (options?.cfChlOpt !== undefined) {
+    Reflect.set(page, '_cf_chl_opt', options.cfChlOpt);
+  }
+  if (options?.sessionInitialized !== undefined) {
+    Reflect.set(page, '__WZ_LINUXDO_SESSION_INITIALIZED__', options.sessionInitialized);
+  }
+  const evaluate = () => page.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
+  const messages = () => postMessage.mock.calls.map(([raw]) => JSON.parse(raw));
+  return { dom, page, postMessage, evaluate, messages };
+}
+
+function runLinuxDoLoginProbe(
+  html: string,
+  options?: {
+    url?: string;
+    cfChlOpt?: unknown;
+    sessionInitialized?: boolean;
+    boundingRect?: DOMRect;
+  }
+) {
+  const probe = createLinuxDoProbeDocument(html, options?.url ?? 'https://linux.do/latest', options);
+  if (options?.boundingRect) {
+    vi.spyOn(probe.page.Element.prototype, 'getBoundingClientRect').mockReturnValue(options.boundingRect);
+  }
+  probe.evaluate();
+  return probe.messages()[0] || {};
+}
+
+function createLinuxDoSessionDocument(url = 'https://linux.do/latest') {
+  const { page, postMessage, evaluate: probe, messages } = createLinuxDoProbeDocument(loggedInHeader, url);
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const open = vi.spyOn(page.XMLHttpRequest.prototype, 'open').mockImplementation(() => {});
+  const send = vi.spyOn(page.XMLHttpRequest.prototype, 'send').mockImplementation(() => {});
+  Object.defineProperty(page, 'fetch', { value: fetch, writable: true });
+  const inject = () => page.eval(LINUXDO_SESSION_INIT_OBSERVER_SCRIPT);
+  const initialized = () => Reflect.get(page, '__WZ_LINUXDO_SESSION_INITIALIZED__');
+  const startXhr = (method = 'POST', target = '/dynamic-endpoint', body = 'visitor_id=PRIVATE_FINGERPRINT') => {
+    const xhr = new page.XMLHttpRequest();
+    xhr.open(method, target, true);
+    xhr.send(body);
+    return xhr;
+  };
+  const completeXhr = (xhr: XMLHttpRequest, status: number) => {
+    Object.defineProperty(xhr, 'status', { value: status, configurable: true });
+    xhr.dispatchEvent(new page.Event('loadend'));
+  };
+  return { page, fetch, open, send, inject, probe, initialized, messages, postMessage, startXhr, completeXhr };
+}
+
+describe('linux.do current-document session initialization', () => {
+  afterEach(closeLoginDocuments);
+
+  it('can return from a rendered CDK login before load, never from an interstitial or unfinished page', () => {
+    const login = '<h1>LINUX DO CDK</h1><button>使用 LINUX DO 登录</button>';
+    function early(html: string, url = 'https://cdk.linux.do/login', cfChlOpt = {}) {
+      const { page, messages } = createLinuxDoProbeDocument(html, url, { cfChlOpt });
+      vi.spyOn(page.Element.prototype, 'getBoundingClientRect').mockReturnValue(new page.DOMRect(0, 0, 120, 32));
+      page.eval(LINUXDO_DOH_CHALLENGE_START_SCRIPT);
+      expect(messages()).toHaveLength(0);
+      page.document.dispatchEvent(new page.Event('DOMContentLoaded'));
+      return messages().filter((message) => message.hasChallengeMarker === false);
+    }
+    expect(early(login)).toHaveLength(1);
+    expect(early(login + '<div class="cf-turnstile"></div>')).toHaveLength(0);
+    expect(early(login, undefined, { cType: 'managed' })).toHaveLength(0);
+    expect(early('<h1>LINUX DO CDK</h1>')).toHaveLength(0);
+    expect(early(login, 'https://cdk.linux.do/')).toHaveLength(0);
+    expect(early(login, 'https://linux.do/latest')).toHaveLength(0);
+  });
+  it('reports a ready DoH forum before unrelated subresources finish and stays silent on CDK', () => {
+    const { page, messages, startXhr, completeXhr } = createLinuxDoSessionDocument();
+    page.eval(LINUXDO_DOH_FORUM_START_SCRIPT);
+    expect(messages()).toHaveLength(0);
+    const request = startXhr();
+    page.document.dispatchEvent(new page.Event('DOMContentLoaded'));
+    expect(messages().at(-1)).toMatchObject({ status: 'logged-in', hasSessionInitialization: false });
+    completeXhr(request, 200);
+    expect(messages().at(-1)).toMatchObject({ status: 'logged-in', hasSessionInitialization: true });
+    const cdk = createLinuxDoProbeDocument(loggedInHeader, 'https://cdk.linux.do/login');
+    cdk.page.eval(LINUXDO_DOH_FORUM_START_SCRIPT);
+    cdk.page.document.dispatchEvent(new cdk.page.Event('DOMContentLoaded'));
+    expect(cdk.messages()).toHaveLength(0);
+  });
+
+  it('reports completion after the observed XHR succeeds without reading or forwarding private state', () => {
+    const session = createLinuxDoSessionDocument();
+    const readCookie = vi.spyOn(session.page.Document.prototype, 'cookie', 'get');
+    const writeCookie = vi.spyOn(session.page.Document.prototype, 'cookie', 'set');
+    const writeStorage = vi.spyOn(session.page.Storage.prototype, 'setItem');
+    session.inject();
+    session.probe();
+    expect(session.initialized()).toBe(false);
+    expect(session.messages().at(-1)).toMatchObject({ status: 'logged-in', hasSessionInitialization: false });
+    const xhr = session.startXhr();
+    expect(session.initialized()).toBe(false);
+    session.completeXhr(xhr, 204);
+    expect(session.initialized()).toBe(true);
+    expect(session.messages().at(-1)).toMatchObject({ status: 'logged-in', hasSessionInitialization: true });
+    expect(session.open).toHaveBeenCalledExactlyOnceWith('POST', '/dynamic-endpoint', true);
+    expect(session.send).toHaveBeenCalledExactlyOnceWith('visitor_id=PRIVATE_FINGERPRINT');
+    expectNoCalls({ fetch: session.fetch, readCookie, writeCookie, writeStorage });
+    expect(JSON.stringify(session.messages())).not.toContain('PRIVATE_FINGERPRINT');
+  });
+
+  it.each([0, 199, 300, 403, 500])('does not complete initialization after XHR status %s', (status) => {
+    const session = createLinuxDoSessionDocument();
+    session.inject();
+    session.completeXhr(session.startXhr(), status);
+    expect(session.initialized()).toBe(false);
+  });
+
+  it('observes fetch strings and URLSearchParams while preserving the original promise and arguments', async () => {
+    const session = createLinuxDoSessionDocument();
+    session.inject();
+    for (const body of [
+      'visitor_id=PRIVATE_STRING',
+      new session.page.URLSearchParams({ visitor_id: 'PRIVATE_FORM' })
+    ]) {
+      const pending = Promise.withResolvers<Response>();
+      session.fetch.mockReturnValueOnce(pending.promise);
+      const init = { method: 'post', body };
+      const returned = session.page.fetch('/new-endpoint', init);
+      expect(returned).toBe(pending.promise);
+      expect(session.initialized()).toBe(false);
+      pending.resolve(new Response(null, { status: 200 }));
+      await returned;
+      expect(session.initialized()).toBe(true);
+      expect(session.fetch).toHaveBeenLastCalledWith('/new-endpoint', init);
+    }
+    expect(session.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores unrelated requests and does not inspect Request body streams', async () => {
+    const session = createLinuxDoSessionDocument();
+    session.inject();
+    for (const [method, target, body] of [
+      ['POST', 'https://other.example/dynamic', 'visitor_id=PRIVATE'],
+      ['GET', '/dynamic', 'visitor_id=PRIVATE'],
+      ['POST', '/dynamic', 'other_visitor_id=PRIVATE'],
+      ['POST', '/dynamic', 'data=visitor_id=PRIVATE']
+    ]) {
+      session.completeXhr(session.startXhr(method, target, body), 200);
+      session.fetch.mockResolvedValueOnce(new Response(null, { status: 200 }));
+      await session.page.fetch(target, { method, body });
+      expect(session.initialized()).toBe(false);
+    }
+    const request = new Request('https://linux.do/dynamic', { method: 'POST', body: 'visitor_id=PRIVATE' });
+    const clone = vi.spyOn(request, 'clone');
+    const text = vi.spyOn(request, 'text');
+    session.fetch.mockResolvedValueOnce(new Response(null, { status: 200 }));
+    await session.page.fetch(request);
+    expect(session.initialized()).toBe(false);
+    expectNoCalls({ clone, text });
+    expect(request.bodyUsed).toBe(false);
+  });
+
+  it.each(['https://other.example/', 'http://linux.do/', 'https://www.linux.do/', 'https://linux.do:444/'])(
+    'does not install the observer on %s',
+    (url) => {
+      const session = createLinuxDoSessionDocument(url);
+      const send = session.page.XMLHttpRequest.prototype.send;
+      session.inject();
+      expect(session.page.XMLHttpRequest.prototype.send).toBe(send);
+      expect(session.page.fetch).toBe(session.fetch);
+      expect(session.initialized()).toBeUndefined();
+    }
+  );
+
+  it('does not install in a child frame or wrap requests and probe listeners twice', () => {
+    const session = createLinuxDoSessionDocument();
+    const frame = session.page.document.createElement('iframe');
+    session.page.document.body.appendChild(frame);
+    const child = frame.contentWindow;
+    if (!child) throw new Error('Expected the attached iframe to have a window');
+    const childSend: unknown = Reflect.get(child, 'eval')('XMLHttpRequest.prototype.send');
+    Reflect.get(child, 'eval')(LINUXDO_SESSION_INIT_OBSERVER_SCRIPT);
+    expect(Reflect.get(child, 'eval')('XMLHttpRequest.prototype.send')).toBe(childSend);
+    expect(Reflect.get(child, '__WZ_LINUXDO_SESSION_INITIALIZED__')).toBeUndefined();
+    session.inject();
+    const wrappedSend = session.page.XMLHttpRequest.prototype.send;
+    const wrappedFetch = session.page.fetch;
+    session.probe();
+    session.inject();
+    session.probe();
+    expect(session.page.XMLHttpRequest.prototype.send).toBe(wrappedSend);
+    expect(session.page.fetch).toBe(wrappedFetch);
+    session.postMessage.mockClear();
+    session.completeXhr(session.startXhr(), 200);
+    expect(session.postMessage).toHaveBeenCalledOnce();
+    expect(session.messages()[0]).toMatchObject({ hasSessionInitialization: true });
+    session.inject();
+    expect(session.initialized()).toBe(true);
+  });
+
+  it('does not let an older completion authorize a newer attempt or reset its success', async () => {
+    const session = createLinuxDoSessionDocument();
+    session.inject();
+    const first = session.startXhr();
+    const pending = Promise.withResolvers<Response>();
+    session.fetch.mockReturnValueOnce(pending.promise);
+    const second = session.page.fetch('/another-endpoint', { method: 'POST', body: 'visitor_id=PRIVATE' });
+    session.completeXhr(first, 200);
+    expect(session.initialized()).toBe(false);
+    pending.resolve(new Response(null, { status: 403 }));
+    await second;
+    expect(session.initialized()).toBe(false);
+    const older = session.startXhr();
+    session.completeXhr(session.startXhr(), 201);
+    expect(session.initialized()).toBe(true);
+    session.completeXhr(older, 500);
+    expect(session.initialized()).toBe(true);
+    session.startXhr();
+    expect(session.initialized()).toBe(false);
+  });
+});
+
+describe('linux.do login WebView probe script', () => {
+  afterEach(closeLoginDocuments);
+
+  it('emits cdk.linux.do/login completion receipt without wrapping history, reports linux.do/latest', () => {
+    // 1. cdk.linux.do/login emits the exact completion receipt contract entering `returning`, without wrapping history.
+    const cdk = createLinuxDoProbeDocument(
+      '<h1>LINUX DO CDK</h1><button>使用 LINUX DO 登录</button>',
+      'https://cdk.linux.do/login'
+    );
+    vi.spyOn(cdk.page.Element.prototype, 'getBoundingClientRect').mockReturnValue(new cdk.page.DOMRect(0, 0, 120, 32));
+    const cdkPushState = cdk.page.history.pushState;
+    const cdkReplaceState = cdk.page.history.replaceState;
+    cdk.evaluate();
+    expect(cdk.messages()).toHaveLength(1);
+    const cdkReceipt = cdk.messages()[0];
+    expect(cdkReceipt).toMatchObject({
+      type: 'linuxdo-webview',
+      status: 'unknown',
+      hasChallengeMarker: false,
+      hasSessionInitialization: false
+    });
+    const prefix = 'https://cdk.linux.do/login:';
+    expect(typeof cdkReceipt.documentKey).toBe('string');
+    expect(cdkReceipt.documentKey.startsWith(prefix)).toBe(true);
+    const timeOrigin = Number(cdkReceipt.documentKey.slice(prefix.length));
+    expect(Number.isFinite(timeOrigin) && timeOrigin > 0).toBe(true);
+    expect(cdk.page.history.pushState).toBe(cdkPushState);
+    expect(cdk.page.history.replaceState).toBe(cdkReplaceState);
+    cdk.page.document.body.insertAdjacentHTML('beforeend', '<div class="cf-turnstile"></div>');
+    cdk.page.eval('window.__WZ_LINUXDO_CONFIRM_PAGE__(7)');
+    expect(cdk.messages().at(-1)).toMatchObject({ verificationId: 7, hasChallengeMarker: true });
+
+    const forum = createLinuxDoProbeDocument(loggedInHeader, 'https://linux.do/latest', { sessionInitialized: true });
+    forum.evaluate();
+    expect(forum.messages()).toEqual([
+      expect.objectContaining({
+        type: 'linuxdo-webview',
+        documentKey: expect.stringMatching(/^https:\/\/linux\.do\/latest:/),
+        status: 'logged-in',
+        hasChallengeMarker: false,
+        hasSessionInitialization: true
+      })
+    ]);
+  });
+
+  it.each([
+    'https://github.com/login',
+    'https://github.com/sessions/two-factor/app',
+    'https://challenges.cloudflare.com/cdn-cgi/challenge-platform',
+    'https://evil.example/login',
+    'http://linux.do/latest',
+    'https://www.linux.do/latest',
+    'https://evil.cdk.linux.do/login'
+  ])('emits 0 receipts and leaves history untouched on disallowed origin %s', (url) => {
+    const html = url === 'https://github.com/login' ? '<main>Sign in to GitHub</main>' : loggedInHeader;
+    const doc = createLinuxDoProbeDocument(html, url);
+    const originalPush = doc.page.history.pushState;
+    const originalReplace = doc.page.history.replaceState;
+    const observe = vi.spyOn(doc.page.MutationObserver.prototype, 'observe');
+    doc.evaluate();
+    expect(doc.messages()).toHaveLength(0);
+    expect(doc.page.history.pushState).toBe(originalPush);
+    expect(doc.page.history.replaceState).toBe(originalReplace);
+    expect(observe).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['hidden widget', '<div class="cf-turnstile" hidden></div>'],
+    [
+      'hidden ancestor',
+      '<div style="display:none"><iframe src="https://challenges.cloudflare.com/widget"></iframe></div>'
+    ],
+    ['invisible widget', '<div class="cf-turnstile" style="visibility:hidden"></div>'],
+    ['transparent ancestor', '<div style="opacity:0"><div class="cf-turnstile"></div></div>']
+  ])('does not treat a %s as an unfinished challenge on a loaded forum page', (_label, widget) => {
+    expect(
+      runLinuxDoLoginProbe(loggedInHeader + widget, {
+        sessionInitialized: true,
+        boundingRect: new DOMRect(0, 0, 300, 65)
+      })
+    ).toMatchObject({ status: 'logged-in', hasSessionInitialization: true, hasChallengeMarker: false });
+  });
+
+  it('ignores a zero-area challenge frame and observes an interactive widget becoming hidden or visible', async () => {
+    expect(
+      runLinuxDoLoginProbe('<iframe src="https://challenges.cloudflare.com/widget"></iframe>', {
+        boundingRect: new DOMRect(0, 0, 0, 0)
+      })
+    ).toMatchObject({
+      hasChallengeMarker: false
+    });
+
+    vi.useFakeTimers();
+    const probe = createLinuxDoProbeDocument('<div class="cf-turnstile"></div>', 'https://linux.do/latest');
+    vi.spyOn(probe.page.Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 65));
+    const widget = probe.page.document.querySelector('.cf-turnstile') as HTMLElement;
+    probe.evaluate();
+    expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: true });
+
+    for (const [change, visible] of [
+      [() => (widget.style.display = 'none'), false],
+      [() => widget.style.removeProperty('display'), true],
+      [() => (widget.hidden = true), false],
+      [() => (widget.hidden = false), true]
+    ] as const) {
+      change();
+      await Promise.resolve();
+      vi.advanceTimersByTime(120);
+      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: visible });
+    }
+  });
+
+  it('throttles rapid DOM mutation bursts on linux.do without delaying route history hooks', async () => {
+    vi.useFakeTimers();
+    const probe = createLinuxDoProbeDocument('<main>公开页面</main>', 'https://linux.do/latest');
+    probe.evaluate();
+    expect(probe.postMessage).toHaveBeenCalledTimes(1);
+    probe.postMessage.mockClear();
+
+    const querySpy = vi.spyOn(probe.page.document, 'querySelector');
+    probe.page.document.body.innerHTML = '<form id="challenge-form"></form>';
+    await Promise.resolve();
+    probe.page.document.body.innerHTML = '<header class="d-header"><button class="login-button">登录</button></header>';
+    await Promise.resolve();
+    probe.page.document.body.appendChild(probe.page.document.createElement('div'));
+    await Promise.resolve();
+
+    expectNoCalls({ querySpy, postMessage: probe.postMessage });
+
+    vi.advanceTimersByTime(120);
+    expect(probe.postMessage).toHaveBeenCalledTimes(1);
+    expect(probe.messages()[0]).toMatchObject({
+      status: 'logged-out',
+      hasChallengeMarker: false
+    });
+  });
+
+  it('reports pure URL-only SPA pushState, replaceState, popstate and hashchange without DOM mutations or double-wrapping', () => {
+    const { page, postMessage, messages, evaluate } = createLinuxDoProbeDocument(loggedInHeader);
+    const origPush = page.history.pushState.bind(page.history);
+    const pushSpy = vi.fn((...args: Parameters<History['pushState']>) => {
+      origPush(...args);
+      return 'push-ok' as unknown as void;
+    });
+    page.history.pushState = pushSpy as unknown as History['pushState'];
+    evaluate();
+    const wrappedPush = page.history.pushState;
+    const wrappedReplace = page.history.replaceState;
+    expect(messages()).toHaveLength(1);
+    expect(messages()[0].documentKey).toMatch(/^https:\/\/linux\.do\/latest:/);
+
+    postMessage.mockClear();
+    const pushResult = page.history.pushState(null, '', '/t/topic/1');
+    expect(pushResult).toBe('push-ok');
+    expect(messages()).toEqual([
+      expect.objectContaining({ documentKey: expect.stringMatching(/^https:\/\/linux\.do\/t\/topic\/1:/) })
+    ]);
+
+    page.history.replaceState(null, '', '/');
+    expect(messages()).toHaveLength(2);
+    expect(messages()[1].documentKey).toMatch(/^https:\/\/linux\.do\/:/);
+
+    page.location.hash = '#sec';
+    page.dispatchEvent(new page.HashChangeEvent('hashchange'));
+    expect(messages()).toHaveLength(3);
+    expect(messages()[2].documentKey).toMatch(/^https:\/\/linux\.do\/#sec:/);
+
+    origPush(null, '', '/pop-target');
+    page.dispatchEvent(new page.PopStateEvent('popstate'));
+    expect(messages()).toHaveLength(4);
+    expect(messages()[3].documentKey).toMatch(/^https:\/\/linux\.do\/pop-target:/);
+
+    // Re-inject on the same document: never double-wrap history or duplicate listeners.
+    evaluate();
+    expect(page.history.pushState).toBe(wrappedPush);
+    expect(page.history.replaceState).toBe(wrappedReplace);
+    postMessage.mockClear();
+    page.history.pushState(null, '', '/after-reinject');
+    expect(messages()).toHaveLength(1);
+    page.history.replaceState(null, '', '/after-replace');
+    expect(messages()).toHaveLength(2);
+    origPush(null, '', '/after-pop');
+    page.dispatchEvent(new page.PopStateEvent('popstate'));
+    expect(messages()).toHaveLength(3);
+    page.location.hash = '#again';
+    page.dispatchEvent(new page.HashChangeEvent('hashchange'));
+    expect(messages()).toHaveLength(4);
+  });
+
+  it('reports changing challenge and login markers without forwarding page text or duplicating observers', async () => {
+    vi.useFakeTimers();
+    const probe = createLinuxDoProbeDocument(
+      '<form id="challenge-form">PRIVATE_CHALLENGE_TEXT</form>',
+      'https://linux.do/latest'
+    );
+    probe.evaluate();
+    expect(probe.messages()[0]).toMatchObject({ status: 'unknown', hasChallengeMarker: true });
+    probe.evaluate();
+    probe.postMessage.mockClear();
+    probe.page.document.body.innerHTML =
+      '<header class="d-header"><li class="current-user">PRIVATE_ACCOUNT_TEXT</li></header>';
+    await Promise.resolve();
+    vi.advanceTimersByTime(120);
+    expect(probe.postMessage).toHaveBeenCalledOnce();
+    expect(probe.messages()[0]).toMatchObject({ status: 'logged-in', hasChallengeMarker: false });
+    probe.page.document.body.appendChild(probe.page.document.createElement('div'));
+    await Promise.resolve();
+    vi.advanceTimersByTime(120);
+    expect(probe.postMessage).toHaveBeenCalledOnce();
+    expect(JSON.stringify(probe.postMessage.mock.calls)).not.toContain('PRIVATE_');
+  });
+
+  it('reports a rendered session separately from a new login, and withdraws it when initialization begins', () => {
+    const session = createLinuxDoSessionDocument();
+    const { page } = session;
+    vi.spyOn(page.Element.prototype, 'getBoundingClientRect').mockReturnValue(new page.DOMRect(0, 0, 40, 30));
+    session.inject();
+    page.document.body.insertAdjacentHTML(
+      'beforeend',
+      '<main id="main-outlet"><div class="topic-list-item"><a class="title">Topic</a></div></main>'
+    );
+    page.eval(LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT);
+    expect(session.messages().at(-1)).toMatchObject({
+      status: 'logged-in',
+      hasRenderedSession: true,
+      hasSessionInitialization: false
+    });
+    const xhr = session.startXhr();
+    expect(session.messages().at(-1)).toMatchObject({ hasRenderedSession: false, hasSessionInitialization: false });
+    session.completeXhr(xhr, 500);
+    expect(session.messages().at(-1)).toMatchObject({ hasRenderedSession: false, hasSessionInitialization: false });
+  });
+
+  it('distinguishes a rendered DoH forum with a background check from an active challenge', () => {
+    const forum =
+      '<header class="d-header"><button class="login-button">登录</button></header>' +
+      '<main id="main-outlet"><div class="topic-list-item"><a class="title">话题</a></div></main>';
+    const probe = (
+      html: string,
+      cfChlOpt = {},
+      visible = true,
+      script = LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT,
+      url = 'https://linux.do/'
+    ) => {
+      const document = createLinuxDoProbeDocument(html, url, { cfChlOpt });
+      vi.spyOn(document.page.Element.prototype, 'getBoundingClientRect').mockReturnValue(
+        new document.page.DOMRect(0, 0, 120, visible ? 32 : 0)
+      );
+      document.page.eval(script);
+      return document.messages()[0];
+    };
+    expect(probe(forum)).toMatchObject({ status: 'logged-out', hasChallengeMarker: false, hasInterstitial: false });
+    const login = '<h1>LINUX DO CDK</h1><button>使用 LINUX DO 登录</button>';
+    const cdk = (html: string, path = '/login', config = {}) =>
+      probe(html, config, true, LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT, 'https://cdk.linux.do' + path);
+    expect(cdk(login)).toMatchObject({ status: 'unknown', hasChallengeMarker: false, hasInterstitial: false });
+    for (const message of [
+      cdk(login, '/'),
+      cdk(login, '/login', { cType: 'managed' }),
+      cdk(login + '<div id="challenge-stage"></div>'),
+      cdk('<h1>LINUX DO CDK</h1>'),
+      probe(forum, {}, true, LINUXDO_WEBVIEW_PROBE_SCRIPT),
+      probe(forum, { cType: 'managed' }),
+      probe(forum, {}, false),
+      probe('<div style="opacity: 0">' + forum + '</div>'),
+      probe(loggedInHeader),
+      probe(forum + '<form id="challenge-form"></form>'),
+      probe(forum + '<iframe src="https://challenges.cloudflare.com/"></iframe>')
+    ]) {
+      expect(message).toMatchObject({ hasChallengeMarker: true });
+    }
+  });
+});
+
+function runNodeImageProbe(phase: 'session' | 'verified', fetchMock: typeof fetch, html = '') {
+  window.history.pushState(null, '', '/');
+  document.body.innerHTML = html;
+  const postMessage = vi.fn();
+  Object.defineProperty(window, 'ReactNativeWebView', {
+    configurable: true,
+    value: { postMessage }
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  window.eval(
+    phase === 'session'
+      ? nodeImageSessionScript(NODEIMAGE_AUTH_NONCE)
+      : nodeImageAuthPayloadScript(NODEIMAGE_AUTH_NONCE, NODEIMAGE_AUTH_PAYLOAD)
+  );
+
+  return postMessage;
+}
+
+async function nodeImageEvent(...args: Parameters<typeof runNodeImageProbe>) {
+  const post = runNodeImageProbe(...args);
+  await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1), { interval: 1 });
+  return JSON.parse(post.mock.calls[0][0]);
+}
+
+const keyUrl = 'https://api.nodeimage.com/api/user/api-key';
+const verifyUrl = 'https://api.nodeimage.com/api/auth/verify';
+const statusUrl = 'https://api.nodeimage.com/api/user/status';
+const documentIdentity = { documentUrl: 'https://www.nodeimage.com/', nonce: NODEIMAGE_AUTH_NONCE };
+
+function nodeImageAccountFetch() {
+  return vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === verifyUrl) return Response.json({ success: true });
+    if (url === keyUrl) return Response.json({ api_key: ' live-secret ', created_at: '2026-12-01', last_used: null });
+    if (url === statusUrl)
+      return Response.json({ isAuthenticated: true, isAdmin: false, userId: 999, username: ' Alice ', rank: 3 });
+    throw new Error('Unexpected provider endpoint');
+  });
+}
+
+describe('NodeImage WebView probe scripts', () => {
+  function keyResponse(body: object): typeof fetch {
+    return async (input) => Response.json(String(input).endsWith('/verify') ? { success: true } : body);
+  }
+
+  async function sessionResponse(response: () => Response) {
+    const fetchMock = vi.fn(async () => response());
+    const event = await nodeImageEvent('session', fetchMock);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    return event;
+  }
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('reuses an authenticated NodeImage session without requesting NodeSeek Connect', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ api_key: ' existing-secret ', nodeseek_id: 42 }));
+    const bridgeEvent = await nodeImageEvent('session', fetchMock);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      keyUrl,
+      expect.objectContaining({
+        credentials: 'include',
+        headers: { Accept: 'application/json' }
+      })
+    );
+    expect(bridgeEvent).toEqual({
+      type: 'nodeimage-session-key',
+      ...documentIdentity,
+      apiKey: 'existing-secret',
+      nodeSeekUserId: '42'
+    });
+  });
+
+  it.each(['session', 'verified'] as const)(
+    'keeps an explicit failed key response out of the %s bridge',
+    async (phase) => {
+      const bridgeEvent = await nodeImageEvent(
+        phase,
+        keyResponse({ success: false, error: '未授权', data: { api_key: 'fixture-only' } })
+      );
+
+      expect(bridgeEvent).toEqual({
+        ...documentIdentity,
+        status: 200,
+        ...(phase === 'session'
+          ? { type: 'nodeimage-session-error' }
+          : { type: 'nodeimage-api-key', error: expect.stringMatching(/\S/) })
+      });
+    }
+  );
+
+  it('reports only the verified anonymous JSON contract as an expired session', async () => {
+    const bridgeEvent = await sessionResponse(() =>
+      Response.json(
+        { error: '未认证，请先通过NodeSeek授权登录' },
+        {
+          status: 401,
+          headers: { 'Content-Type': 'application/json; charset=utf-8' }
+        }
+      )
+    );
+    expect(bridgeEvent).toEqual({ type: 'nodeimage-session-expired', ...documentIdentity, status: 401 });
+  });
+
+  it('requires independent provider ownership when a key is already rendered', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ api_key: 'fixture', id: 42 }));
+    const bridgeEvent = await nodeImageEvent(
+      'session',
+      fetchMock,
+      '<input id="apiKeyInput" value="dom-session-secret">'
+    );
+
+    expect(bridgeEvent).toEqual({
+      type: 'nodeimage-session-owner-unconfirmed',
+      ...documentIdentity
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(keyUrl, expect.anything());
+  });
+
+  it('stops on a session-probe network error without Connect', async () => {
+    const event = await sessionResponse(() => {
+      document.body.innerHTML = '<input id="apiKeyInput" value="late-dom-key">';
+      throw new Error('network unavailable');
+    });
+    expect(event).toMatchObject({ type: 'nodeimage-session-error', ...documentIdentity });
+  });
+
+  it('does not report a session result after same-document navigation', async () => {
+    const response = Promise.withResolvers<Response>();
+    const json = vi.fn(async () => ({ api_key: 'late-secret' }));
+    const fetchMock = vi.fn(() => response.promise);
+    const postMessage = runNodeImageProbe('session', fetchMock);
+
+    window.history.pushState(null, '', '/account');
+    response.resolve({
+      headers: { get: () => 'application/json' },
+      json,
+      ok: true,
+      status: 200
+    } as unknown as Response);
+    await vi.waitFor(() => expect(json).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it('requires the API response even when the page renders a key', async () => {
+    const fetchMock = vi.fn(
+      async (input) =>
+        new Response(JSON.stringify({ success: true }), {
+          status: String(input).endsWith('/api/auth/verify') ? 200 : 401
+        })
+    );
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock, '<input id="apiKeyInput" value="dom-secret">');
+
+    expect(bridgeEvent).toMatchObject({
+      type: 'nodeimage-api-key',
+      error: expect.any(String),
+      status: 401
+    });
+    expect(bridgeEvent).not.toHaveProperty('apiKey');
+  });
+
+  it.each([{ success: false }, { error: 'denied' }, {}])(
+    'requires business confirmation before reading a key (%j)',
+    async (body) => {
+      const fetchMock = vi.fn(async () => Response.json(body));
+      const bridgeEvent = await nodeImageEvent('verified', fetchMock);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(bridgeEvent).toMatchObject({ error: expect.any(String) });
+    }
+  );
+
+  it.each([true, false])(
+    'keeps the authorization payload private and reads a key only after verification (verified=%s)',
+    async (verified) => {
+      const verification = Promise.withResolvers<Response>();
+      const fetchMock = vi
+        .fn()
+        .mockReturnValueOnce(verification.promise)
+        .mockResolvedValueOnce(Response.json({ data: { api_key: ' verified-secret ', nodeseek_id: '42' } }));
+      const setItem = vi.fn();
+      vi.stubGlobal('localStorage', { setItem });
+      vi.stubGlobal('sessionStorage', { setItem });
+      const globals = new Set(Object.getOwnPropertyNames(window));
+      globals.add('ReactNativeWebView');
+      const post = runNodeImageProbe('verified', fetchMock);
+      expect(fetchMock.mock.calls).toMatchObject([[verifyUrl, { method: 'POST', credentials: 'include' }]]);
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(NODEIMAGE_AUTH_PAYLOAD);
+      verification.resolve(Response.json(verified ? { success: true } : {}));
+      await vi.waitFor(() => expect(post).toHaveBeenCalledOnce(), { interval: 1 });
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(verified ? [verifyUrl, keyUrl] : [verifyUrl]);
+      expect(JSON.parse(post.mock.calls[0][0])).toEqual({
+        type: 'nodeimage-api-key',
+        ...documentIdentity,
+        ...(verified
+          ? { apiKey: 'verified-secret', nodeSeekUserId: '42' }
+          : { status: 200, error: expect.stringMatching(/\S/) })
+      });
+      expect(setItem).not.toHaveBeenCalled();
+      expect(Object.getOwnPropertyNames(window).filter((key) => !globals.has(key))).toEqual([]);
+    }
+  );
+
+  it('stops after a rejected verification without reading the API key', async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ error: 'authorization denied' }), { status: 403 })
+    );
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(verifyUrl, expect.anything());
+    expect(bridgeEvent).toMatchObject({
+      type: 'nodeimage-api-key',
+      nonce: NODEIMAGE_AUTH_NONCE,
+      error: 'authorization denied',
+      status: 403
+    });
+  });
+
+  it('does nothing outside the exact top-level NodeImage root URL', async () => {
+    window.history.pushState(null, '', '/account');
+    const fetchMock = vi.fn();
+    const postMessage = vi.fn();
+    Object.defineProperty(window, 'ReactNativeWebView', {
+      configurable: true,
+      value: { postMessage }
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    window.eval(nodeImageAuthPayloadScript(NODEIMAGE_AUTH_NONCE, NODEIMAGE_AUTH_PAYLOAD));
+    await Promise.resolve();
+
+    expectNoCalls({ fetchMock, postMessage });
+  });
+
+  it('does not report a verify result after same-document navigation', async () => {
+    const verifyResponse = Promise.withResolvers<Response>();
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(() => verifyResponse.promise)
+      .mockImplementationOnce(async () => new Response(JSON.stringify({ api_key: 'late-secret' }), { status: 200 }));
+    const postMessage = runNodeImageProbe('verified', fetchMock);
+
+    window.history.pushState(null, '', '/account');
+    verifyResponse.resolve(Response.json({ success: true }));
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it('refuses unattributed session reuse when /api/user/api-key omits nodeseek_id (#9)', async () => {
+    const fetchMock = nodeImageAccountFetch();
+    const bridgeEvent = await nodeImageEvent('session', fetchMock);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toBe(keyUrl);
+    expect(bridgeEvent).toEqual({
+      type: 'nodeimage-session-owner-unconfirmed',
+      ...documentIdentity
+    });
+  });
+
+  const confirmed = { isAuthenticated: true, userId: 999, username: 'Alice' };
+  const noId = { isAuthenticated: true, username: 'Alice' };
+  const blankId = { ...noId, userId: '   ' };
+  const stableKeys = ['live-secret', 'live-secret'];
+  it.each([
+    ['userId drifts between status reads', [confirmed, { ...confirmed, userId: 1000 }], stableKeys],
+    ['username drifts between status reads', [confirmed, { ...confirmed, username: 'Bob' }], stableKeys],
+    ['api_key changes during bracketed read', [confirmed, confirmed], ['live-secret-a', 'live-secret-b']],
+    ['unauthenticated status', [{ isAuthenticated: false, userId: 42, username: 'alice' }], stableKeys],
+    ['userId without username', [{ isAuthenticated: true, userId: 42 }], stableKeys],
+    ['both status reads omit userId', [noId, noId], stableKeys],
+    ['both status reads have whitespace userId', [blankId, blankId], stableKeys],
+    ['status error payload', [{ isAuthenticated: true, userId: 42, username: 'alice', error: 'banned' }], stableKeys]
+  ] as const)('fails closed during verified attribution when %s (#9)', async (_label, statusBodies, apiKeys) => {
+    let statusIndex = 0;
+    let keyIndex = 0;
+    const fetchMock = vi.fn(async (input) => {
+      const url = String(input);
+      if (url === verifyUrl) return Response.json({ success: true });
+      if (url === keyUrl) {
+        const apiKey = apiKeys[Math.min(keyIndex++, apiKeys.length - 1)];
+        return Response.json({ api_key: apiKey });
+      }
+      if (url === statusUrl) {
+        const statusBody = statusBodies[Math.min(statusIndex++, statusBodies.length - 1)];
+        return Response.json(statusBody);
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock);
+
+    expect(bridgeEvent).toMatchObject({ type: 'nodeimage-api-key', error: expect.any(String) });
+    expect(bridgeEvent).not.toHaveProperty('apiKey');
+  });
+});

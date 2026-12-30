@@ -1,7 +1,7 @@
 import webStyles from '@/platform/web/styles.generated.json';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState, View, type StyleProp, type ViewStyle } from 'react-native';
-import { WebView } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import type { CompatibleSvgArtifact } from '@/platform/media/compatibleImageSources';
 import { waitForSvgAnimationFrame } from '@/platform/media/svgPosterRenderer';
 import { escapeHtmlAttribute } from '@/domain/forum/html';
@@ -150,7 +150,7 @@ function CompatibleSvgDocumentFrame({
   }
 
   return (
-    <WebView
+    <AppWebView
       testID="compatible-svg-document-view"
       androidLayerType="hardware"
       source={source}
@@ -176,7 +176,6 @@ function CompatibleSvgDocumentFrame({
       setSupportMultipleWindows={false}
       mixedContentMode="never"
       cacheEnabled={false}
-      incognito={false}
       scrollEnabled={false}
       bounces={false}
       showsHorizontalScrollIndicator={false}

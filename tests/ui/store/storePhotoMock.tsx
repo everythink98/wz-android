@@ -7,3 +7,5 @@ export function Image(props: Record<string, unknown>) {
   mockPhoto(props.recyclingKey);
   return <View {...props} testID="store-photo" />;
 }
+
+Image.getCachePathAsync = jest.fn<() => Promise<string | null>>().mockResolvedValue(null);

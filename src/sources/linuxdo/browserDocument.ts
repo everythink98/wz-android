@@ -19,7 +19,6 @@ const LINUXDO_BROWSER_FETCH_SCRIPT = `
     && window.__wzLinuxDoBrowserFetchDocument === requestDocument;
   const bridgeMessageLimit = 900000;
   const challengeTitlePattern = /^\\s*(?:just a moment|checking your browser|attention required|verify you are human|请稍候|正在检查|正在进行安全验证|请完成验证)[.!…\\s]*$/i;
-  const challengeHeadingPattern = challengeTitlePattern;
   const pageText = (limit) => {
     const text = (document.body?.innerText || document.documentElement?.innerText || "").trim();
     return typeof limit === "number" ? text.slice(0, limit) : text;
@@ -27,8 +26,8 @@ const LINUXDO_BROWSER_FETCH_SCRIPT = `
   const pageHtml = () => document.documentElement ? document.documentElement.outerHTML : "";
   const isChallengePage = () => {
     const hasChallengeElement = Boolean(document.querySelector(".cf-turnstile, [name='cf-turnstile-response'], #cf-challenge-running, #challenge-running, #challenge-stage, form#challenge-form, form[action*='/cdn-cgi/challenge'], iframe[src*='challenges.cloudflare.com']"));
-    const hasChallengeHeading = Array.from(document.querySelectorAll("h1, h2")).some((heading) => challengeHeadingPattern.test((heading.textContent || "").trim()));
-    const hasChallengeConfig = Array.from(document.scripts || []).some((script) => /window\._cf_chl_opt|__cf_chl|cf_chl_/i.test(script.textContent || ""));
+    const hasChallengeHeading = Array.from(document.querySelectorAll("h1, h2")).some((heading) => challengeTitlePattern.test((heading.textContent || "").trim()));
+    const hasChallengeConfig = Object.getOwnPropertyNames(window).some((name) => /^(?:_cf_chl_opt$|__cf_chl|cf_chl_)/i.test(name));
     const challengeMessage = /^(?:challenge|verify you are human)[.!…\\s]*$|needs to review the security of your connection|本网站使用安全服务|正在进行安全验证/i.test(pageText(1500));
     return hasChallengeElement || hasChallengeConfig || (challengeTitlePattern.test(document.title || "") && (hasChallengeHeading || challengeMessage));
   };

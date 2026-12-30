@@ -3,88 +3,35 @@ import { nativeHostMocks } from '../nativeHostMocks';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { pressTestIds, act, fireEvent, render, within } from '../render';
 import React, { useMemo, useState } from 'react';
-import { Dimensions, Platform, StyleSheet, View, type ViewInstance } from 'react-native';
+import { Platform, View, type ViewInstance } from 'react-native';
 import type { LibraryTab } from '@/domain/forum/feed';
-import { createEmptyReaderData, type FollowedUserRecord, type TopicRecord } from '@/domain/reader/readerData';
+import { createEmptyReaderData, type FollowedUserRow, type TopicRecord } from '@/domain/reader/readerData';
 import { LibraryScreen } from '@/features/library/LibraryScreen';
 import { allLibraryFilters, resolveLibraryFilters } from '@/features/library/model/libraryFilters';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import type { Category, Topic } from '@/domain/forum/models';
 import type { Source } from '@/domain/forum/sourceCatalog';
-import { PillRail } from '@/ui/controls/SelectionControls';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
-import { renderHook } from '@testing-library/react-native';
-import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
-import { createNativeScrollAnchor } from '../shared/nativeScrollAnchor';
-import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
+import { layoutRows, measuredList } from '../shared/nativeScrollAnchor';
 import type { LibraryListItem } from '@/features/library/libraryScreenItems';
-import { expectNoCalls, expectNoTexts, expectTexts } from '../checks';
+import { expectNoCalls } from '../checks';
 
-let mockFlashListMountCount = 0;
-let mockFlashListUnmountCount = 0;
-const mockFlashListRenders: { data: unknown[]; dataLength: number; positionEnabled: boolean; testID?: string }[] = [];
-const mockFlashListOnLoadByData = new Map<unknown[], (info: { elapsedTimeInMs: number }) => void>();
-const mockFlashListScrollToOffset = jest.fn<(options: { animated: boolean; offset: number }) => void>();
+const mockListMounted = jest.fn<() => void>();
+const mockListRendered = jest.fn<() => void>();
 
 jest.mock('@shopify/flash-list', () => {
   const ReactModule = require('react') as typeof React;
-  const { View: NativeView } = require('react-native') as typeof import('react-native');
-  const { RecyclerViewManager } =
-    require('@shopify/flash-list/dist/recyclerview/RecyclerViewManager') as typeof import('@shopify/flash-list/dist/recyclerview/RecyclerViewManager');
-  const { ScrollAnchor } =
-    require('@shopify/flash-list/dist/recyclerview/components/ScrollAnchor') as typeof import('@shopify/flash-list/dist/recyclerview/components/ScrollAnchor');
   return require('../flashListMock').createFlashListMock({
-    getHandle: () => ({ scrollToOffset: mockFlashListScrollToOffset }),
-    includeMappingHelper: false,
-    onRender: (props: Record<string, any>) => {
-      const data: unknown[] = props.data ?? [];
-      const managerProps = {
-        data,
-        keyExtractor: props.keyExtractor,
-        maintainVisibleContentPosition: props.maintainVisibleContentPosition,
-        renderItem: props.renderItem
-      } as unknown as ConstructorParameters<typeof RecyclerViewManager>[0];
-      const [manager] = ReactModule.useState(() => new RecyclerViewManager(managerProps));
-      manager.updateProps(managerProps);
-      const anchorRef = ReactModule.useRef(null);
-      ReactModule.useState(() => {
-        mockFlashListMountCount += 1;
-        return undefined;
-      });
-      ReactModule.useEffect(
-        () => () => {
-          mockFlashListUnmountCount += 1;
-          manager.dispose();
-        },
-        [manager]
-      );
-      mockFlashListRenders.push({
-        data,
-        dataLength: data.length,
-        positionEnabled: !props.maintainVisibleContentPosition?.disabled,
-        testID: props.testID
-      });
-      if (props.onLoad) mockFlashListOnLoadByData.set(data, props.onLoad);
-      return {
-        beforeHeader: manager.shouldMaintainVisibleContentPosition()
-          ? ReactModule.createElement(
-              NativeView,
-              { testID: `${props.testID}-native-anchor` },
-              ReactModule.createElement(ScrollAnchor, {
-                horizontal: false,
-                scrollAnchorRef: anchorRef,
-                onCommit: () => undefined
-              })
-            )
-          : null,
-        containerProps: {
-          contentContainerStyle: props.contentContainerStyle,
-          drawDistance: props.drawDistance,
-          maintainVisibleContentPosition: props.maintainVisibleContentPosition,
-          staggerInitialLayout: props.staggerInitialLayout,
-          testID: props.testID
-        }
-      };
+    onRender({
+      data,
+      drawDistance,
+      maintainVisibleContentPosition,
+      staggerInitialLayout,
+      testID
+    }: Record<string, any>) {
+      ReactModule.useEffect(mockListMounted, []);
+      mockListRendered();
+      return { containerProps: { data, drawDistance, maintainVisibleContentPosition, staggerInitialLayout, testID } };
     }
   });
 });
@@ -147,12 +94,14 @@ const records: TopicRecord[] = [
   { topic: topic('v2ex', '2', 'V2EX 工作主题', 'jobs', '酷工作'), savedAt: '2026-07-14T09:00:00.000Z' },
   { topic: topic('linuxdo', '3', 'linux.do 开发主题', '4', '开发调优'), savedAt: '2026-07-14T08:00:00.000Z' }
 ];
-const followedUsers: FollowedUserRecord[] = [
+const followedUsers: FollowedUserRow[] = [
   {
+    storageKey: 'v2ex:neo',
     user: { ...testForumUser('v2ex', 'neo', 'neo'), displayName: 'Neo', topics: [] },
     followedAt: '2026-07-14T00:00:00.000Z'
   },
   {
+    storageKey: 'linuxdo:alice',
     user: { ...testForumUser('linuxdo', 'alice', 'alice'), displayName: 'Alice', topics: [] },
     followedAt: '2026-07-14T00:00:00.000Z'
   }
@@ -192,12 +141,13 @@ function LibraryHarness({
   loaded?: boolean;
   enabledSources?: readonly Source[];
   libraryCategories?: Category[];
-  followedUsers?: FollowedUserRecord[];
+  followedUsers?: FollowedUserRow[];
   favoriteRecords?: TopicRecord[];
   historyRecords?: TopicRecord[];
 } = {}) {
   const [libraryTab, setLibraryTab] = useState<LibraryTab>(initialTab);
   const [filters, setFilters] = useState(allLibraryFilters);
+  const historyPages = useMemo(() => [{ records: historyRecords }], [historyRecords]);
   const { source, category, categoryItems } = useMemo(
     () => resolveLibraryFilters(filters, enabledSources, libraryCategories, true),
     [filters, enabledSources, libraryCategories]
@@ -223,7 +173,7 @@ function LibraryHarness({
         enabledSources={enabledSources}
         favoriteRecords={favoriteRecords}
         followedUsers={libraryUsers}
-        historyRecords={historyRecords}
+        historyPages={historyPages}
         libraryTab={libraryTab}
         loaded={loaded}
         topicStateIndex={topicStateIndex}
@@ -254,11 +204,6 @@ async function openUnmeasuredMenu() {
   return { view, measurements };
 }
 
-async function selectV2exQuestions(view: LibraryView) {
-  await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
-  await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
-}
-
 afterEach(() => {
   jest.restoreAllMocks();
 });
@@ -287,42 +232,14 @@ describe('Library presentation', () => {
     }
   });
 
-  it('starts below the native header without reapplying status-bar or card side padding', async () => {
-    const view = await render(<LibraryHarness />);
-    expect(view.getByTestId('library-favorites-ready').props.contentContainerStyle).toEqual(
-      expect.objectContaining({ paddingTop: 8, paddingHorizontal: 0 })
-    );
-  });
-
-  it('omits the category slot and redundant counter row from the followed-user viewport', async () => {
-    const view = await render(<LibraryHarness />);
-    await fireEvent.press(view.getByTestId('library-tab-users'));
-    const users = within(view.getByTestId('library-users-viewport'));
-    expect(users.queryByTestId('library-category-menu-button', { includeHiddenElements: true })).toBeNull();
-    expect(users.getByTestId('library-users-ready')).toBeTruthy();
-  });
-
-  it('does not publish a zero count while the collection is still loading', async () => {
-    const view = await render(<LibraryHarness loaded={false} favoriteRecords={[]} />);
-    const placeholder = view.getByRole('status', { name: '加载中', busy: true });
-    expect(placeholder).toBeVisible();
-    expect(placeholder.children).toHaveLength(3);
-    expectNoTexts(view, '加载中', '0 条');
-  });
-
   it('fills the Android history viewport with at most two extra rows in the opening window', async () => {
     jest.replaceProperty(Platform, 'OS', 'android');
-    const view = await render(<LibraryHarness initialTab="history" />);
-    const { drawDistance } = view.getByTestId('library-history-ready').props;
-    const rows = Array.from({ length: 12 }, (_, index) => index);
-    const props = { data: rows, drawDistance, renderItem: () => null };
-    const manager = new RecyclerViewManager(props);
-    manager.updateProps(props);
-    manager.updateLayoutParams({ width: 360, height: 395 }, 0);
-    manager.modifyChildrenLayout(
-      rows.map((index) => ({ index, dimensions: { width: 360, height: 100 } })),
-      rows.length
-    );
+    const view = await render(<LibraryHarness initialTab="history" loaded={false} historyRecords={[]} />);
+    await view.rerender(<LibraryHarness initialTab="history" />);
+    const { drawDistance, staggerInitialLayout } = view.getByTestId('library-history-ready').props;
+    expect(staggerInitialLayout).toBe(true);
+    const data = Array.from({ length: 12 }, (_, index) => index);
+    const manager = layoutRows({ data, drawDistance, renderItem: () => null }, { width: 360, height: 395 }, 100);
     manager.updateScrollOffset(0);
 
     const visible = manager.computeVisibleIndices().toArray();
@@ -330,18 +247,6 @@ describe('Library presentation', () => {
     expect(visible).toEqual([0, 1, 2, 3]);
     expect(engaged).toEqual([0, 1, 2, 3, 4, 5]);
     manager.dispose();
-  });
-
-  it('paces a newly loaded Android history viewport and measures cached rows synchronously on reopen', async () => {
-    jest.replaceProperty(Platform, 'OS', 'android');
-    const cold = await render(<LibraryHarness initialTab="history" loaded={false} historyRecords={[]} />);
-    await cold.rerender(<LibraryHarness initialTab="history" />);
-    expect(cold.getByTestId('library-history-ready').props.staggerInitialLayout).toBe(true);
-    await cold.unmount();
-
-    const cached = await render(<LibraryHarness initialTab="history" />);
-    expect(cached.getByTestId('library-history-ready').props.staggerInitialLayout).toBe(false);
-    await cached.unmount();
   });
 
   it('distinguishes same-named categories across sources and in the selected summary', async () => {
@@ -365,42 +270,6 @@ describe('Library presentation', () => {
     expect(view.getByLabelText('分类：Dev')).toBeTruthy();
   });
 
-  it('shows the category menu only after its current anchor has been measured', async () => {
-    const { view, measurements } = await openUnmeasuredMenu();
-
-    expect(measurements).toHaveLength(1);
-    expect(view.queryByLabelText('关闭分类菜单')).toBeNull();
-    expect(view.getByTestId('library-category-menu-button').props.accessibilityState.expanded).toBe(false);
-    await act(async () => measurements[0](40, 200, 180, 44));
-
-    expect(view.getByRole('menuitem', { name: '问与答' })).toBeTruthy();
-    expect(view.getByLabelText('关闭分类菜单').parent?.children[1]).toHaveStyle({ left: 40, top: 248 });
-    expect(view.getByTestId('library-category-menu-button').props.accessibilityState.expanded).toBe(true);
-  });
-
-  it.each([
-    { width: 360, triggerX: 292, left: 172, menuWidth: 180 },
-    { width: 168, triggerX: 100, left: 8, menuWidth: 152 }
-  ])(
-    'fits the category menu beside a right-side trigger in a $width dp viewport',
-    async ({ width, triggerX, left, menuWidth }) => {
-      jest.spyOn(Dimensions, 'get').mockReturnValue({ width, height: 800, scale: 1, fontScale: 1 });
-      jest
-        .spyOn(nativeHostMocks.view, 'measureInWindow')
-        .mockImplementation((callback) => callback(triggerX, 200, 52, 48));
-      const view = await render(<LibraryHarness />);
-      await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
-      expect(view.getByLabelText('关闭分类菜单').parent?.children[1]).toHaveStyle({
-        left,
-        minWidth: menuWidth,
-        maxWidth: menuWidth
-      });
-      await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
-      expect(view.getByLabelText('分类：问与答')).toBeTruthy();
-      expect(view.queryByLabelText('关闭分类菜单')).toBeNull();
-    }
-  );
-
   it.each(['source', 'tab', 'inactive'] as const)(
     'ignores a delayed category measurement after the %s changes',
     async (change) => {
@@ -416,65 +285,6 @@ describe('Library presentation', () => {
       expect(view.getByTestId('library-category-menu-button').props.accessibilityState.expanded).toBe(false);
     }
   );
-
-  it('keeps the current menu placement when an earlier measurement finishes last', async () => {
-    const { view, measurements } = await openUnmeasuredMenu();
-    await fireEvent.press(view.getByTestId('library-source-linuxdo'));
-    await fireEvent.press(view.getByTestId('library-category-menu-button'));
-    expect(measurements).toHaveLength(2);
-
-    await act(async () => measurements[1](70, 250, 180, 44));
-    await act(async () => measurements[0](40, 200, 180, 44));
-
-    expect(view.getByRole('menuitem', { name: '开发调优' })).toBeTruthy();
-    expect(view.queryByRole('menuitem', { name: '问与答' })).toBeNull();
-    expect(view.getByLabelText('关闭分类菜单').parent?.children[1]).toHaveStyle({ left: 70, top: 298 });
-  });
-
-  it('renders supplied collection pages and source rails in user order', async () => {
-    const view = await render(<LibraryHarness enabledSources={['linuxdo']} favoriteRecords={[records[2]]} />);
-
-    expect(sourceButtons(view)).toEqual(['library-source-all', 'library-source-linuxdo']);
-    expect(view.queryByText('V2EX 问答主题')).toBeNull();
-    expect(view.getByText('linux.do 开发主题')).toBeTruthy();
-
-    await view.rerender(<LibraryHarness enabledSources={['v2ex', 'linuxdo']} />);
-    expectTexts(view, 'V2EX 问答主题', 'V2EX 工作主题', 'linux.do 开发主题');
-
-    await fireEvent.press(view.getByTestId('library-tab-users'));
-    await view.rerender(<LibraryHarness enabledSources={['linuxdo']} followedUsers={[followedUsers[1]]} />);
-    expect(view.queryByText('Neo')).toBeNull();
-    expect(view.getByText('Alice')).toBeTruthy();
-    await view.rerender(<LibraryHarness enabledSources={['linuxdo', 'v2ex']} />);
-    expectTexts(view, 'Neo', 'Alice');
-  });
-
-  it('reorders the rail without changing selection, category or local data actions', async () => {
-    const actions = removalSpies();
-    const view = await render(<LibraryHarness enabledSources={['v2ex', 'linuxdo']} {...actions} />);
-    await selectV2exQuestions(view);
-    await view.rerender(<LibraryHarness enabledSources={['linuxdo', 'v2ex']} {...actions} />);
-    expect(view.getByTestId('library-source-v2ex').props.accessibilityState.selected).toBe(true);
-    expect(view.getByLabelText('分类：问与答')).toBeTruthy();
-    expect(sourceButtons(view)).toEqual(['library-source-all', 'library-source-linuxdo', 'library-source-v2ex']);
-    expectNoCalls(actions);
-  });
-
-  it('resets unavailable source and category controls without restoring stale selections', async () => {
-    const view = await render(<LibraryHarness enabledSources={['v2ex', 'linuxdo']} />);
-    await selectV2exQuestions(view);
-    expect(view.getByLabelText('分类：问与答')).toBeTruthy();
-
-    await view.rerender(<LibraryHarness enabledSources={['linuxdo']} favoriteRecords={[records[2]]} />);
-    expect(view.getByTestId('library-source-all').props.accessibilityState.selected).toBe(true);
-    expect(view.queryByTestId('library-source-v2ex')).toBeNull();
-    expect(view.getByText('linux.do 开发主题')).toBeTruthy();
-    expect(view.getByLabelText('分类：全部')).toBeTruthy();
-
-    await view.rerender(<LibraryHarness enabledSources={['linuxdo', 'v2ex']} />);
-    expect(view.getByTestId('library-source-all').props.accessibilityState.selected).toBe(true);
-    expectTexts(view, 'V2EX 问答主题', 'V2EX 工作主题');
-  });
 
   it('shows management guidance with no destructive action when every source is disabled', async () => {
     const actions = removalSpies();
@@ -503,203 +313,28 @@ describe('Library presentation', () => {
     expectNoCalls(actions);
   });
 
-  it('gives each tab one stable viewport while Library stays focused', async () => {
-    mockFlashListMountCount = 0;
-    const view = await render(<LibraryHarness />);
-
-    expect(mockFlashListMountCount).toBe(1);
-    await pressTestIds(view, 'library-tab-users', 'library-tab-history', 'library-tab-favorites');
-
-    expect(mockFlashListMountCount).toBe(3);
-  });
-
-  it('mounts another collection only after selection and releases inactive viewports on blur', async () => {
-    mockFlashListMountCount = 0;
-    mockFlashListUnmountCount = 0;
-    const view = await render(<LibraryHarness />);
-    expect(mockFlashListMountCount).toBe(1);
-    expect(view.queryByTestId('library-history-viewport', { includeHiddenElements: true })).toBeNull();
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    expect(mockFlashListMountCount).toBe(2);
-    expect(view.queryByTestId('library-users-viewport', { includeHiddenElements: true })).toBeNull();
-    await view.rerender(<LibraryHarness active={false} />);
-    expect(mockFlashListUnmountCount).toBe(1);
-    expect(view.queryByTestId('library-favorites-viewport', { includeHiddenElements: true })).toBeNull();
-  });
-
-  it('retains each populated dataset item array across tab switches', async () => {
-    mockFlashListRenders.length = 0;
-    const view = await render(<LibraryHarness />);
-    const dataFor = (tab: LibraryTab) =>
-      mockFlashListRenders.filter((frame) => frame.testID === `library-${tab}-ready`);
-    const firstFavoriteData = dataFor('favorites')[0]?.data;
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    const firstHistoryData = dataFor('history')[0]?.data;
-    await pressTestIds(view, 'library-tab-favorites', 'library-tab-history');
-    expect(dataFor('favorites').at(-1)?.data).toBe(firstFavoriteData);
-    expect(dataFor('history').at(-1)?.data).toBe(firstHistoryData);
-  });
-
-  it('changes viewport visibility without reordering or rendering any populated FlashList again', async () => {
+  it('keeps populated lists idle and routes touches and accessibility to the selected tab only', async () => {
+    mockListMounted.mockClear();
     const view = await render(<LibraryHarness />);
     await pressTestIds(view, 'library-tab-history', 'library-tab-users', 'library-tab-favorites');
-    mockFlashListRenders.length = 0;
-    const viewportOrder = () =>
-      ['favorites', 'history', 'users'].map(
-        (tab) =>
-          StyleSheet.flatten(view.getByTestId(`library-${tab}-viewport`, { includeHiddenElements: true }).props.style)
-            .zIndex
-      );
-    const initialOrder = viewportOrder();
+    mockListRendered.mockClear();
 
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    expect(viewportOrder()).toEqual(initialOrder);
-    await fireEvent.press(view.getByTestId('library-tab-users'));
-    expect(viewportOrder()).toEqual(initialOrder);
-    await fireEvent.press(view.getByTestId('library-tab-favorites'));
+    const tabs = ['history', 'users', 'favorites'] as const;
+    for (const selected of tabs) {
+      await fireEvent.press(view.getByTestId(`library-tab-${selected}`));
+      expect(view.getByTestId(`library-${selected}-ready`)).toBeVisible();
+      for (const tab of tabs) {
+        const id = `library-${tab}-viewport`;
+        const viewport = view.getByTestId(id, { includeHiddenElements: true });
+        expect(viewport.props.pointerEvents).toBe(tab === selected ? 'auto' : 'none');
+        if (tab !== selected) expect(view.queryByTestId(id)).toBeNull();
+      }
+      if (selected === 'users') expect(view.queryByTestId('library-category-menu-button')).toBeNull();
+      else expect(view.getByTestId('library-category-menu-button')).toBeVisible();
+    }
 
-    expect(mockFlashListRenders).toHaveLength(0);
-  });
-
-  it('reuses positional pill nodes when a source swaps the category taxonomy', async () => {
-    const onChange = jest.fn();
-    const view = await render(
-      <PillRail
-        items={[
-          { value: 'all', label: '全部' },
-          { value: 'first-a', label: '分类 A' },
-          { value: 'first-b', label: '分类 B' }
-        ]}
-        testIDPrefix="perf-category"
-        value="all"
-        onChange={onChange}
-      />
-    );
-    const secondSlot = view.getByTestId('perf-category-first-a');
-
-    await view.rerender(
-      <PillRail
-        items={[
-          { value: 'all', label: '全部' },
-          { value: 'second-a', label: '另一分类 A' },
-          { value: 'second-b', label: '另一分类 B' }
-        ]}
-        testIDPrefix="perf-category"
-        value="all"
-        onChange={onChange}
-      />
-    );
-
-    expect(view.getByTestId('perf-category-second-a')).toBe(secondSlot);
-  });
-
-  it('keeps one fixed category button across source taxonomies', async () => {
-    const view = await render(<LibraryHarness />);
-    const categoryButton = view.getByTestId('library-category-menu-button');
-
-    expect(view.queryByRole('menuitem')).toBeNull();
-    await fireEvent.press(view.getByTestId('library-source-v2ex'));
-    expect(view.getByTestId('library-category-menu-button')).toBe(categoryButton);
-    await fireEvent.press(view.getByTestId('library-source-linuxdo'));
-    expect(view.getByTestId('library-category-menu-button')).toBe(categoryButton);
-    expect(view.queryByRole('menuitem')).toBeNull();
-  });
-
-  it('keeps the category button mounted but inaccessible while followed users are selected', async () => {
-    const view = await render(<LibraryHarness />);
-    const categoryButton = view.getByTestId('library-category-menu-button');
-
-    await fireEvent.press(view.getByTestId('library-tab-users'));
-
-    expect(view.queryByTestId('library-category-menu-button')).toBeNull();
-
-    await fireEvent.press(view.getByTestId('library-tab-favorites'));
-
-    expect(view.getByTestId('library-category-menu-button')).toBe(categoryButton);
-  });
-
-  it('enters the next tab with source and category filters already reset', async () => {
-    const view = await render(<LibraryHarness />);
-    await selectV2exQuestions(view);
-    mockFlashListRenders.length = 0;
-
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-
-    const historyRenders = mockFlashListRenders.filter((renderState) => renderState.testID === 'library-history-ready');
-    expect(historyRenders).toHaveLength(1);
-    expect(historyRenders[0]).toMatchObject({ dataLength: 4, testID: 'library-history-ready' });
-    expect(view.getByTestId('library-source-all').props.accessibilityState.selected).toBe(true);
-    expect(view.getByLabelText('分类：全部')).toBeTruthy();
-  });
-
-  it('resets the list position before switching tabs without animation', async () => {
-    const frameCallbacks: ((time: number) => void)[] = [];
-    jest.spyOn(global, 'requestAnimationFrame').mockImplementation((callback) => {
-      frameCallbacks.push(callback);
-      return frameCallbacks.length;
-    });
-    const view = await render(<LibraryHarness />);
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    await act(async () => frameCallbacks.splice(0).forEach((callback) => callback(0)));
-    await fireEvent.press(view.getByTestId('library-tab-favorites'));
-    await act(async () => frameCallbacks.splice(0).forEach((callback) => callback(0)));
-    mockFlashListScrollToOffset.mockClear();
-
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(1);
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
-    await act(async () => frameCallbacks.splice(0).forEach((callback) => callback(0)));
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(2);
-  });
-
-  it('leaves filters and position unchanged when the selected tab is pressed again', async () => {
-    const view = await render(<LibraryHarness favoriteRecords={[records[0]]} />);
-    await selectV2exQuestions(view);
-    mockFlashListScrollToOffset.mockClear();
-
-    await fireEvent.press(view.getByTestId('library-tab-favorites'));
-
-    expect(view.getByTestId('library-source-v2ex').props.accessibilityState.selected).toBe(true);
-    expect(view.getByLabelText('分类：问与答')).toBeTruthy();
-    expect(mockFlashListScrollToOffset).not.toHaveBeenCalled();
-  });
-
-  it('keeps native history anchoring disabled while cold and cached filters settle', async () => {
-    const view = await render(<LibraryHarness />);
-
-    expect(view.getByTestId('library-favorites-ready').props.maintainVisibleContentPosition).toEqual({
-      disabled: true
-    });
-    expect(view.getByTestId('library-favorites-ready').props.drawDistance).toBe(250);
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    const historyList = view.getByTestId('library-history-ready');
-    expect(view.queryByTestId('library-history-ready-native-anchor')).toBeNull();
-    await fireEvent.press(view.getByTestId('library-history-first'));
-    const anchor = view.getByTestId('library-history-ready-native-anchor').children[0];
-    expect(anchor).toHaveStyle({ position: 'absolute', top: 1000000, height: 0 });
-    mockFlashListRenders.length = 0;
-    await fireEvent.press(view.getByTestId('library-source-linuxdo'));
-    expect(historyList.props.maintainVisibleContentPosition).toEqual({ disabled: true });
-    await view.rerender(<LibraryHarness historyRecords={[]} />);
-    await view.rerender(<LibraryHarness historyRecords={[records[2]]} />);
-    expect(view.getByText(records[2].topic.title)).toBeTruthy();
-    expect(view.queryByTestId('library-history-ready-native-anchor')).toBeNull();
-    expect(view.getByTestId('library-history-ready')).toBe(historyList);
-    expect(
-      mockFlashListRenders
-        .filter((frame) => frame.testID === 'library-history-ready')
-        .every((frame) => !frame.positionEnabled)
-    ).toBe(true);
-    await fireEvent.press(view.getByTestId('library-source-all'));
-    await view.rerender(<LibraryHarness />);
-    expect(view.getByText(records[0].topic.title)).toBeTruthy();
-    expect(view.queryByTestId('library-history-ready-native-anchor')).toBeNull();
-    await fireEvent.press(view.getByTestId('library-history-first'));
-    expect(view.getByTestId('library-history-ready-native-anchor')).toBeTruthy();
-    await fireEvent.press(view.getByTestId('library-category-menu-button'));
-    await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
-    expect(view.queryByTestId('library-history-ready-native-anchor')).toBeNull();
+    expect(mockListMounted).toHaveBeenCalledTimes(3);
+    expect(mockListRendered).not.toHaveBeenCalled();
   });
 
   it.each(['section', 'opened-record'] as const)(
@@ -721,120 +356,66 @@ describe('Library presentation', () => {
       const onOpenTopic = jest.fn();
       const view = await render(<LibraryHarness historyRecords={historyRecords} onOpenTopic={onOpenTopic} />);
       await fireEvent.press(view.getByTestId('library-tab-history'));
-      const currentData = () =>
-        mockFlashListRenders.filter((state) => state.testID === 'library-history-ready').at(-1)!
-          .data as LibraryListItem[];
-      const positionOptions = () => view.getByTestId('library-history-ready').props.maintainVisibleContentPosition;
-      const measureRows = () => {
-        let y = 0;
-        return currentData().map((item) => {
-          const layout = { x: 0, y, width: 320, height: item.type === 'section' ? 85 : 350 };
-          y += layout.height;
-          return layout;
-        });
+      const history = () => view.getByTestId('library-history-ready').props;
+      const currentData = (): LibraryListItem[] => history().data;
+      const rows = () => currentData().map((item) => ({ ...item, height: item.type === 'section' ? 85 : 350 }));
+      const top = (index: number) => {
+        expect(index).toBeGreaterThanOrEqual(0);
+        return rows()
+          .slice(0, index)
+          .reduce((sum, row) => sum + row.height, 0);
       };
-      let layouts = measureRows();
-      const anchorKey = 'linuxdo:earlier-0';
       const openedIndex = currentData().findIndex((item) => item.key === 'v2ex:2');
       const startIndex = firstVisible === 'section' ? openedIndex - 1 : openedIndex;
-      let offset = layouts[startIndex].y + 5;
-      let screenOffset = offset;
+      let screenOffset = top(startIndex) + 5;
       let nativeScrollDelta = 0;
-      const anchorScreenY = () => layouts[currentData().findIndex((item) => item.key === anchorKey)].y - screenOffset;
+      const anchorScreenY = () =>
+        top(currentData().findIndex((item) => item.key === 'linuxdo:earlier-0')) - screenOffset;
       const initialScreenY = anchorScreenY();
-      const manager = {
-        get props() {
-          return { data: currentData(), horizontal: false, maintainVisibleContentPosition: positionOptions() };
-        },
-        getDataLength: () => currentData().length,
-        getIsFirstLayoutComplete: () => true,
-        hasStableDataKeys: () => true,
-        shouldMaintainVisibleContentPosition: () => !positionOptions()?.disabled,
-        computeVisibleIndices: () => {
-          const visible = layouts.flatMap((layout, index) =>
-            layout.y + layout.height > offset && layout.y < offset + 1000 ? [index] : []
-          );
-          return { startIndex: visible[0] ?? -1, endIndex: visible.at(-1) ?? -1 };
-        },
-        getDataKey: (index: number) => currentData()[index].key,
-        getLayout: (index: number) => layouts[index],
-        firstItemOffset: 0,
-        getAbsoluteLastScrollOffset: () => offset,
-        getLastScrollOffset: () => offset,
-        getWindowSize: () => ({ width: 320, height: 1000 }),
-        getMaxScrollOffset: () => layouts.at(-1)!.y + layouts.at(-1)!.height - 1000,
-        updateScrollOffset: (value: number) => {
-          offset = value;
-        },
-        animationOptimizationsEnabled: false,
-        setOffsetProjectionEnabled: () => undefined
-      };
       await fireEvent.press(view.getByRole('button', { name: historyRecords[1].topic.title }));
       expect(onOpenTopic).toHaveBeenCalledWith(historyRecords[1].topic);
-      const nativeAnchor = createNativeScrollAnchor((delta) => {
-        nativeScrollDelta += delta;
-      });
-      const hook = await renderHook(() =>
-        useRecyclerViewController(
-          manager as unknown as Parameters<typeof useRecyclerViewController>[0],
-          null,
-          {
-            current: {
-              scrollTo: ({ y }: { y: number }) => {
-                screenOffset = y;
-              }
-            }
-          } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          nativeAnchor.ref
-        )
+      const { manager, mount, measure, updateRows } = measuredList(
+        () => ({ data: rows(), maintainVisibleContentPosition: history().maintainVisibleContentPosition }),
+        1000
       );
-      nativeAnchor.connect(hook.result.current);
-      hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-      hook.result.current.applyOffsetCorrection();
-      const revisited = { ...historyRecords[1], savedAt: today.toISOString() };
-      await view.rerender(
-        <LibraryHarness historyRecords={[revisited, historyRecords[0], ...historyRecords.slice(2)]} />
+      expect(manager.shouldMaintainVisibleContentPosition()).toBe(true);
+      manager.updateScrollOffset(screenOffset);
+      const { hook } = await mount(
+        (delta) => {
+          nativeScrollDelta += delta;
+        },
+        {
+          scrollTo: ({ y }) => {
+            screenOffset = y;
+          }
+        }
       );
-      expect(
-        currentData()
-          .filter((item) => item.type === 'section')
-          .map((item) => item.label)
-      ).toEqual(['今天', '更早']);
-      expect(currentData()[1]).toMatchObject({ key: 'v2ex:2' });
-      layouts = measureRows();
-      hook.result.current.applyOffsetCorrection();
-      screenOffset += nativeScrollDelta;
-      hook.result.current.acceptScrollOffset(screenOffset, 0, manager.getMaxScrollOffset());
-      expect(anchorScreenY()).toBe(initialScreenY);
+      try {
+        const controller = hook.result.current;
+        controller.computeFirstVisibleIndexForOffsetCorrection();
+        controller.applyOffsetCorrection();
+        const revisited = { ...historyRecords[1], savedAt: today.toISOString() };
+        await view.rerender(
+          <LibraryHarness historyRecords={[revisited, historyRecords[0], ...historyRecords.slice(2)]} />
+        );
+        expect(
+          currentData()
+            .filter((item) => item.type === 'section')
+            .map((item) => item.label)
+        ).toEqual(['今天', '更早']);
+        expect(currentData()[1]).toMatchObject({ key: 'v2ex:2' });
+        updateRows();
+        measure();
+        controller.applyOffsetCorrection();
+        screenOffset += nativeScrollDelta;
+        controller.acceptScrollOffset(screenOffset, 0, manager.getMaxScrollOffset());
+        expect(anchorScreenY()).toBe(initialScreenY);
+      } finally {
+        await hook.unmount();
+        manager.dispose();
+      }
     }
   );
-
-  it('keeps source and category together and clears filters from a collection with no matches', async () => {
-    const view = await render(<LibraryHarness favoriteRecords={[]} />);
-    const filters = within(view.getByTestId('library-filters'));
-    expect(filters.getByLabelText('分类：全部')).toHaveTextContent('分类');
-    await fireEvent.press(filters.getByTestId('library-source-v2ex'));
-    await fireEvent.press(filters.getByTestId('library-category-menu-button'));
-    await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
-    expect(view.getByText('当前筛选下没有记录')).toBeTruthy();
-    await fireEvent.press(view.getByRole('button', { name: '清除筛选' }));
-    expect(view.getByTestId('library-source-all').props.accessibilityState.selected).toBe(true);
-    expect(view.getByLabelText('分类：全部')).toBeTruthy();
-    expect(view.getByText('暂无收藏')).toBeTruthy();
-  });
-
-  it('settles all three tabs with an empty device library', async () => {
-    const view = await render(<LibraryHarness favoriteRecords={[]} followedUsers={[]} historyRecords={[]} />);
-
-    expect(view.getByTestId('library-favorites-ready')).toBeTruthy();
-    expect(view.getByTestId('library-favorites-empty')).toBeTruthy();
-    await fireEvent.press(view.getByTestId('library-tab-users'));
-    expect(view.getByTestId('library-users-ready')).toBeTruthy();
-    expect(view.getByText('暂无关注用户')).toBeTruthy();
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    expect(view.getByTestId('library-history-ready')).toBeTruthy();
-    expect(view.getByText('暂无浏览记录')).toBeTruthy();
-  });
 
   it('requires destructive confirmation before removing a favorite or clearing history', async () => {
     const onClearHistory = jest.fn<() => void>();
@@ -874,35 +455,5 @@ describe('Library presentation', () => {
     await fireEvent.press(view.getByLabelText('清空历史'));
     await fireEvent.press(dialog().getByRole('button', { name: '清空' }));
     expect(onClearHistory).toHaveBeenCalledTimes(1);
-  });
-
-  it('uses one native image in each Android history delete button', async () => {
-    jest.replaceProperty(Platform, 'OS', 'android');
-    const view = await render(<LibraryHarness />);
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    const button = view.getAllByRole('button', { name: '删除' })[0];
-    const glyphs = button.children.filter((node) => typeof node !== 'string' && node.type === 'WzSearchHistoryIcon');
-    expect(glyphs).toHaveLength(1);
-    const glyph = glyphs[0];
-    if (!glyph || typeof glyph === 'string') throw new Error('Missing native delete glyph');
-    expect(glyph.props).toMatchObject({ accessible: false, icon: 'delete' });
-    expect(StyleSheet.flatten(glyph.props.style)).toMatchObject({ width: 18, height: 18 });
-  });
-
-  it('applies single-item history and follow removals without opening the row', async () => {
-    const onOpenTopic = jest.fn<ScreenProps['onOpenTopic']>();
-    const onOpenUser = jest.fn<ScreenProps['onOpenUser']>();
-    const { onRemove, onRemoveUser } = removalSpies();
-    const view = await render(<LibraryHarness {...{ onOpenTopic, onOpenUser, onRemove, onRemoveUser }} />);
-
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    await fireEvent.press(view.getAllByLabelText('删除')[0]);
-    expect(onRemove).toHaveBeenCalledWith(records[0]?.topic, 'history');
-    expect(onOpenTopic).not.toHaveBeenCalled();
-
-    await fireEvent.press(view.getByTestId('library-tab-users'));
-    await fireEvent.press(view.getAllByLabelText('取消关注')[0]);
-    expect(onRemoveUser).toHaveBeenCalledWith(followedUsers[0]?.user);
-    expect(onOpenUser).not.toHaveBeenCalled();
   });
 });

@@ -1,8 +1,10 @@
 import { normalizeTopicId } from '@/domain/forum/numericValues';
+import { pagePosition } from '@/domain/forum/pagination';
 import type { SearchSort } from '@/domain/forum/feed';
-import { searchTimeRangeStartEpoch, type V2exSearchFilter } from '@/domain/forum/searchFilters';
+import { searchTimeRangeStartEpoch, type V2exRequestFilter } from '@/domain/forum/searchFilters';
 import type { SearchResponse, Topic } from '@/domain/forum/models';
-import { isRecord, textExcerptFromPlainText, toIsoString } from '@/domain/forum/html';
+import { textExcerptFromPlainText, toIsoString } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { accessRequirementFromObject } from '@/domain/forum/accessRequirements';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { isV2exCalendarDate, SOV2EX_URL, V2EX_BASE_URL as BASE_URL } from './protocol';
@@ -77,15 +79,16 @@ function publicationTime(value: unknown) {
 
 export async function searchV2ex(
   query: string,
-  options: V2exOptions & { limit?: number; page?: number; sort?: SearchSort; filter?: V2exSearchFilter } = {}
+  options: V2exOptions & { limit?: number; page?: number; sort?: SearchSort; filter?: V2exRequestFilter } = {}
 ): Promise<SearchResponse> {
   const cleanQuery = query.trim();
   if (!cleanQuery) {
     throw Object.assign(new Error('请输入至少一个搜索关键词'), { reason: 'invalid-query', status: 400 });
   }
   const limit = Math.max(1, Math.min(SOV2EX_MAX_PAGE_SIZE, Math.trunc(options.limit || 30)));
-  const page = options.page || 1;
-  const from = Math.max(0, page - 1) * limit;
+  const page = options.page ?? 1;
+  if (!pagePosition(page)) return { items: [], errors: {}, hasMore: false, nextPage: null };
+  const from = (page - 1) * limit;
   const size = Math.max(0, Math.min(limit, SOV2EX_MAX_PAGING_DEPTH - from));
   const activeSort = options.filter?.sort || options.sort;
   const params = new URLSearchParams({
@@ -110,7 +113,7 @@ export async function searchV2ex(
   if (filter?.operator === 'and') {
     params.set('operator', 'and');
   }
-  const gte = filter ? searchTimeRangeStartEpoch(filter.timeRange) : undefined;
+  const gte = filter ? (filter.createdSince ?? searchTimeRangeStartEpoch(filter.timeRange)) : undefined;
   if (gte !== undefined) {
     params.set('gte', String(gte));
   }
@@ -177,9 +180,7 @@ export async function searchV2ex(
     parserVariant: 'sov2ex-search',
     candidateCount: hits.length,
     validCount: items.length,
-    droppedCount: Math.max(0, hits.length - items.length),
     isExpectedEmpty: hits.length === 0 && !timedOut,
-    hasDegradation: timedOut,
-    hasRepeatedCursor: result.nextPage === page
+    hasDegradation: timedOut
   });
 }

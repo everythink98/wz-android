@@ -24,8 +24,7 @@ class FakeEventTarget {
     }
   }
 
-  listenerCount(type?: string) {
-    if (type) return this.listeners.get(type)?.size ?? 0;
+  listenerCount() {
     let total = 0;
     for (const bucket of this.listeners.values()) total += bucket.size;
     return total;
@@ -136,7 +135,7 @@ export class FakeUploadXhr extends FakeEventTarget {
     this.finish('load');
   }
 
-  finish(event: 'load' | 'timeout' | 'abort') {
+  finish(event: 'load' | 'timeout' | 'abort' | 'error') {
     this.readyState = 4;
     this.dispatch('readystatechange');
     this.dispatch(event);

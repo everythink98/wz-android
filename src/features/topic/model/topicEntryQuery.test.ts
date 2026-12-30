@@ -1,4 +1,4 @@
-import { hashKey, onlineManager, QueryObserver } from '@tanstack/react-query';
+import { hashKey, onlineManager } from '@tanstack/react-query';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { ForumReadPlan } from '@/domain/forum/readPlan';
 import type { Topic } from '@/domain/forum/models';
@@ -118,7 +118,7 @@ describe('topic entry prefetch', () => {
     }
   );
 
-  it('records one visit and leaves a fast failure for the admitted observer to display', async () => {
+  it('records one visit and retains a fast failure only for matching read access', async () => {
     const { client, prefetch } = openPrefetch();
     const readGateway = failedGateway('Fixture failed');
     prefetch.start({ routeKey: 'topic-entry', topic, readGateway });
@@ -130,15 +130,6 @@ describe('topic entry prefetch', () => {
     const visit = prefetch.getVisit('topic-entry', hashKey(queryKey));
     expect(visit?.settled).toBe(true);
     expect(prefetch.getVisit('topic-entry', 'different-permission')).toBeUndefined();
-    const observer = new QueryObserver(client, {
-      queryKey,
-      queryFn: readGateway.getTopic,
-      retryOnMount: visit ? false : undefined
-    });
-    const unsubscribe = observer.subscribe(() => undefined);
-    expect(observer.getCurrentResult().status).toBe('error');
-    expect(readGateway.getTopic).toHaveBeenCalledTimes(1);
-    unsubscribe();
   });
 
   it('checks the new route tree when aborting an abandoned read synchronously opens the next route', () => {

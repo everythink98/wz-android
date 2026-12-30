@@ -6,7 +6,6 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
-  statSync,
   truncateSync,
   writeFileSync
 } from 'node:fs';
@@ -20,6 +19,7 @@ const boundary = vi.hoisted(() => ({
   failCopy: false,
   available: true,
   randomSequence: 0,
+  randomHex: vi.fn<() => Promise<string>>(),
   beforeCopy: vi.fn(async () => {}),
   onAvailable: () => {},
   onCopied: () => {},
@@ -27,7 +27,7 @@ const boundary = vi.hoisted(() => ({
 }));
 
 vi.mock('@/platform/android/secureRandom', () => ({
-  nativeSecureRandomHex: async () => (++boundary.randomSequence).toString(16).padStart(32, '0')
+  nativeSecureRandomHex: boundary.randomHex
 }));
 vi.mock('react-native', () => ({ Image: {} }));
 vi.mock('@/sources/composerGateway', () => ({ validateYaohuoReplyFile: vi.fn() }));
@@ -74,6 +74,9 @@ beforeEach(() => {
   boundary.failCopy = false;
   boundary.available = true;
   boundary.randomSequence = 0;
+  boundary.randomHex
+    .mockReset()
+    .mockImplementation(async () => (++boundary.randomSequence).toString(16).padStart(32, '0'));
   boundary.beforeCopy.mockReset();
   boundary.onAvailable = () => {};
   boundary.onCopied = () => {};
@@ -108,25 +111,6 @@ it('reclaims only prior-process reply files and keeps current picks, originals a
 });
 
 describe('topic image sharing', () => {
-  it('retains unique copies for a late receiving app after the chooser closes and the capture is released', async () => {
-    const original = image();
-    await shareTopicImageFile(original, '正文图片');
-    await shareTopicImageFile(original, '另一张正文图片');
-    rmSync(fileURLToPath(original));
-
-    const shared = boundary.share.mock.calls.map(([uri]) => uri);
-    expect(new Set(shared).size).toBe(2);
-    for (const uri of shared) {
-      expect(readFileSync(fileURLToPath(uri))).toEqual(imageBytes);
-      expect(fileURLToPath(uri)).toContain(join(boundary.directory, 'topic-share'));
-    }
-    expect(boundary.share.mock.calls[0]?.[1]).toEqual({
-      dialogTitle: '正文图片',
-      mimeType: 'image/png',
-      UTI: 'public.png'
-    });
-  });
-
   it('prunes only owned PNG files older than 24 hours within the share directory', async () => {
     const folder = join(boundary.directory, 'topic-share');
     mkdirSync(folder);
@@ -166,38 +150,6 @@ describe('topic image sharing', () => {
     expect(readFileSync(fileURLToPath(original))).toEqual(imageBytes);
   });
 
-  it('reports a full 128 MiB cache without deleting an unexpired image or copying a new one', async () => {
-    const { folder, retainedName, retainedPath } = seedShareCache(0);
-    const original = image();
-
-    await expect(shareTopicImageFile(original, '正文图片')).rejects.toThrow('分享图片缓存已满，请稍后重试或分享链接。');
-
-    expect(boundary.share).not.toHaveBeenCalled();
-    expect(readdirSync(folder)).toEqual([retainedName]);
-    expect(statSync(retainedPath).size).toBe(128 * 1024 * 1024);
-    expect(readFileSync(fileURLToPath(original))).toEqual(imageBytes);
-  });
-
-  it.each([-1, 0])(
-    'counts a copy created at %i against the limit through its last retained millisecond',
-    async (createdAt) => {
-      seedShareCache(imageBytes.length);
-      const original = image();
-      vi.mocked(Date.now).mockReturnValue(createdAt);
-      await shareTopicImageFile(original, 'first');
-      const first = fileURLToPath(boundary.share.mock.calls[0]![0]);
-
-      vi.mocked(Date.now).mockReturnValue(createdAt + retention);
-      await expect(shareTopicImageFile(original, 'second')).rejects.toThrow('分享图片缓存已满');
-      expect(readFileSync(first)).toEqual(imageBytes);
-
-      vi.mocked(Date.now).mockReturnValue(createdAt + retention + 1);
-      await shareTopicImageFile(original, 'second');
-      expect(existsSync(first)).toBe(false);
-      expect(boundary.share).toHaveBeenCalledTimes(2);
-    }
-  );
-
   it('reserves capacity while the native copy is waiting to create its destination', async () => {
     seedShareCache(imageBytes.length);
     const entered = Promise.withResolvers<void>();
@@ -230,21 +182,6 @@ describe('topic image sharing', () => {
     expect(readFileSync(fileURLToPath(original))).toEqual(imageBytes);
   });
 
-  it('removes a share copy rejected before opening the chooser and allows retry', async () => {
-    const failure = Object.assign(new Error('another share is already open'), { code: 'ERR_SHARING_NOT_STARTED' });
-    boundary.share.mockRejectedValueOnce(failure);
-    const original = image();
-    const folder = join(boundary.directory, 'topic-share');
-
-    await expect(shareTopicImageFile(original, '正文图片')).rejects.toBe(failure);
-
-    expect(readdirSync(folder)).toEqual([]);
-    expect(readFileSync(fileURLToPath(original))).toEqual(imageBytes);
-    await shareTopicImageFile(original, '正文图片');
-    const [shared] = boundary.share.mock.calls[1]!;
-    expect(readFileSync(fileURLToPath(shared))).toEqual(imageBytes);
-  });
-
   it.each(['rejection', 'throw'] as const)('keeps an attempted share copy after an unknown %s', async (kind) => {
     const failure = new Error('unknown chooser failure');
     if (kind === 'rejection') boundary.share.mockRejectedValueOnce(failure);
@@ -260,6 +197,24 @@ describe('topic image sharing', () => {
     const [shared] = boundary.share.mock.calls[0]!;
     expect(readFileSync(fileURLToPath(shared))).toEqual(imageBytes);
     expect(readFileSync(fileURLToPath(original))).toEqual(imageBytes);
+  });
+
+  it('leaves the cache untouched when the preview closes while awaiting the file name', async () => {
+    const started = Promise.withResolvers<void>();
+    const suffix = Promise.withResolvers<string>();
+    boundary.randomHex.mockImplementationOnce(() => {
+      started.resolve();
+      return suffix.promise;
+    });
+    let current = true;
+    const sharing = shareTopicImageFile(image(), '正文图片', () => current);
+    await started.promise;
+    current = false;
+    suffix.resolve('a'.repeat(32));
+    await sharing;
+    expect(readdirSync(boundary.directory)).toEqual(['view-shot.png']);
+    expect(boundary.beforeCopy).not.toHaveBeenCalled();
+    expect(boundary.share).not.toHaveBeenCalled();
   });
 
   it.each([

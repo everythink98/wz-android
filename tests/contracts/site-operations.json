@@ -81,6 +81,16 @@
   },
   {
     "site": "yaohuo",
+    "operation": "主帖分段续读",
+    "access": "read",
+    "capabilityIds": ["TOPIC-01"],
+    "owners": ["src/sources/yaohuo/reader.ts", "src/sources/yaohuo/topicParser.ts"],
+    "tests": ["src/sources/yaohuo/reader.test.ts"],
+    "check": "在原站对照主帖加载更多。核实同帖的 vpage 和总页数，只追加本段正文，保留附件和楼层。评论 page、tofloor 不参与续读。",
+    "terms": ["加载更多", "继续加载", "vpage", "KL_show_next"]
+  },
+  {
+    "site": "yaohuo",
     "operation": "主题、楼层与评论视频解析",
     "access": "read",
     "capabilityIds": ["TOPIC-01", "TOPIC-02", "TOPIC-03"],
@@ -109,9 +119,28 @@
     "access": "read",
     "capabilityIds": ["FEED-04"],
     "owners": ["src/sources/nodeseek/reader.ts", "src/sources/nodeseek/feedParser.ts"],
-    "tests": ["src/sources/nodeseek/reader.test.ts", "src/sources/nodeseek/feedParser.test.ts"],
+    "tests": [
+      "src/sources/nodeseek/reader.test.ts",
+      "src/sources/nodeseek/feedParser.test.ts",
+      "tests/integration/source-read-contracts/nodeseek.test.ts"
+    ],
     "check": "原站按 /page-N 翻页，核对整页与本地切片位置，单改 pageSize 不会翻页。",
     "terms": ["首页"]
+  },
+  {
+    "site": "nodeseek",
+    "operation": "消息定位与多页楼层",
+    "access": "read",
+    "capabilityIds": ["NOTIFY-02", "TOPIC-03"],
+    "owners": ["src/sources/nodeseek/notifications.ts", "src/sources/nodeseek/reader.ts"],
+    "tests": [
+      "src/sources/nodeseek/notifications.test.ts",
+      "src/sources/nodeseek/reader.test.ts",
+      "tests/ui/topic/topic-reply-filters.test.tsx",
+      "tests/ui/topic/topic-reply-location.test.tsx"
+    ],
+    "check": "核对已读首页、目标页和末页的请求顺序。评论 ID 必须精确命中，页码只用于加快查找。总页数不能当作最高楼层。",
+    "terms": ["通知定位", "楼层菜单", "直达"]
   },
   {
     "site": "nodeseek",
@@ -151,9 +180,9 @@
     "owners": [
       "src/sources/linuxdo/session.ts",
       "src/sources/linuxdo/browserFallback.ts",
-      "src/platform/network/linuxDoLoginInitialization.ts"
+      "src/features/account/linuxDoLoginInitialization.ts"
     ],
-    "tests": ["src/sources/linuxdo/session.test.ts", "src/platform/network/linuxDoLoginInitialization.test.ts"],
+    "tests": ["src/sources/linuxdo/session.test.ts", "src/features/account/linuxDoLoginInitialization.test.ts"],
     "check": "403 先区分挑战页和业务拒绝。核对初始化、账号、会话代次与原页面，只有仍有效的读取可恢复。",
     "terms": ["Cloudflare", "CF", "验证恢复"]
   },
@@ -172,8 +201,8 @@
     "operation": "阅读统计与阅读进度",
     "access": "write",
     "capabilityIds": ["TOPIC-01", "ACCOUNT-02"],
-    "owners": ["src/sources/linuxdo/reading.ts", "src/platform/query/discourseReadingRuntime.ts"],
-    "tests": ["src/sources/linuxdo/reading.test.ts", "src/platform/query/discourseReadingRuntime.test.ts"],
+    "owners": ["src/sources/linuxdo/reading.ts", "src/sources/discourseReadingRuntime.ts"],
+    "tests": ["src/sources/linuxdo/reading.test.ts", "src/sources/discourseReadingRuntime.test.ts"],
     "check": "区分读取进度与登记阅读。核对批次、账号、过期状态与帖子序号，禁止把登记当成普通查询。",
     "terms": ["timings", "阅读恢复", "阅读记录"]
   },
@@ -182,8 +211,8 @@
     "operation": "私信已读",
     "access": "write",
     "capabilityIds": ["NOTIFY-01", "NOTIFY-02"],
-    "owners": ["src/sources/discourseNotifications.ts", "src/sources/notificationGateway.ts"],
-    "tests": ["src/sources/discourseNotifications.test.ts", "src/sources/notificationGateway.test.ts"],
+    "owners": ["src/sources/linuxdo/notifications.ts", "src/sources/notificationGateway.ts"],
+    "tests": ["src/sources/linuxdo/notifications.test.ts", "src/sources/notificationGateway.test.ts"],
     "check": "按 post_number 核对 /topics/timings。公告确认和通知已读是不同操作。",
     "terms": ["消息"]
   },
@@ -194,7 +223,7 @@
     "capabilityIds": ["FEED-02", "FEED-04"],
     "owners": ["src/sources/linuxdo/newTopics.ts", "src/sources/linuxdo/reader.ts"],
     "tests": ["src/sources/linuxdo/newTopics.test.ts", "src/sources/linuxdo/reader.test.ts"],
-    "check": "订阅事件提供候选，实际可见性由当前身份和分类下的查询确认。翻页不能解除订阅阻断。",
+    "check": "按发布消息去重计数，回到前台合并。点击前不查帖子列表，点击后只取可见的最新一页，成功后清除本次已计数的全部提示。翻页不能解除订阅阻断。",
     "terms": ["首页", "刷新"]
   },
   {
@@ -223,7 +252,11 @@
     "access": "read",
     "capabilityIds": ["SEARCH-01", "SEARCH-02", "SEARCH-04"],
     "owners": ["src/sources/v2ex/search.ts", "src/sources/v2ex/reader.ts"],
-    "tests": ["src/sources/v2ex/reader.test.ts"],
+    "tests": [
+      "src/sources/v2ex/reader.test.ts",
+      "tests/integration/source-read-contracts/v2ex.test.ts",
+      "tests/ui/search/search-controller-sov2ex.test.tsx"
+    ],
     "check": "公开只读，搜索交给 SOV2EX。timed_out 时保留命中并提供同页重试，深度上限 1000。",
     "terms": ["超时", "分页"]
   },

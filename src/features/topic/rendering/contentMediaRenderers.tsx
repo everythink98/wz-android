@@ -1,7 +1,7 @@
 import { ActivityIndicator } from 'react-native-paper';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from 'react-native';
-import { WebView } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import type { CustomBlockRenderer } from 'react-native-render-html';
 import type { ReaderSettings } from '@/domain/reader/readerData';
 import { imageRequestHeadersForUrl, mediaReferrerIdentity } from '@/platform/media/imageRequestSource';
@@ -143,8 +143,7 @@ function ForumVideoStickerDocument({
   }
   return (
     <>
-      <WebView
-        key={lease.attemptId}
+      <AppWebView
         allowFileAccess={false}
         allowFileAccessFromFileURLs={false}
         allowUniversalAccessFromFileURLs={false}
@@ -205,7 +204,6 @@ function ForumVideoSticker({
   fallbackSrc,
   loadingColor,
   mediaContext,
-  mediaSessionIdentity,
   nodeSeekUserAgent,
   referrerPolicy,
   src,
@@ -215,7 +213,6 @@ function ForumVideoSticker({
   fallbackSrc: string;
   loadingColor: string;
   mediaContext: ForumMediaRequestContext;
-  mediaSessionIdentity: string;
   nodeSeekUserAgent?: string;
   referrerPolicy?: MediaReferrerPolicy;
   src: string;
@@ -229,7 +226,7 @@ function ForumVideoSticker({
     const headers = videoStickerRequestHeaders(src, mediaContext, nodeSeekUserAgent, referrerPolicy);
     return headers ? { uri: src, headers } : undefined;
   }, [mediaContext, nodeSeekUserAgent, referrerPolicy, src]);
-  const requestIdentity = `video-sticker:${mediaSessionIdentity}:${src}:referrer:${mediaReferrerIdentity(source?.headers)}`;
+  const requestIdentity = `video-sticker:${mediaContext.sessionIdentity}:${src}:referrer:${mediaReferrerIdentity(source?.headers)}`;
   return (
     <View
       accessible
@@ -286,6 +283,13 @@ export function createIframeRenderer({
     const [unmanaged, setUnmanaged] = useState({ attempt: 0, failed: false });
     const standalone = lease.attemptId === 'unmanaged';
     if (enabled && (lease.failure || (standalone && unmanaged.failed))) {
+      if (!standalone && !lease.canRetry) {
+        return (
+          <View style={embedStyles.blockedWebView}>
+            <Text style={{ color: theme.muted }}>视频加载失败</Text>
+          </View>
+        );
+      }
       return (
         <Pressable
           accessibilityLabel="视频加载失败，点按重试"
@@ -308,7 +312,7 @@ export function createIframeRenderer({
       }
     };
     return (
-      <WebView
+      <AppWebView
         key={standalone ? unmanaged.attempt : lease.attemptId}
         allowsFullscreenVideo
         thirdPartyCookiesEnabled={false}
@@ -360,7 +364,6 @@ export function createIframeRenderer({
 export function createContentMediaRenderers({
   htmlRendererStyles,
   mediaContext,
-  mediaSessionIdentity,
   nodeSeekMediaUserAgent,
   openHtmlLink,
   settings,
@@ -368,12 +371,12 @@ export function createContentMediaRenderers({
 }: {
   htmlRendererStyles: ReturnType<typeof createHtmlRendererStyles>;
   mediaContext: ForumMediaRequestContext;
-  mediaSessionIdentity: string;
   nodeSeekMediaUserAgent?: string;
   openHtmlLink: (href: string, event?: { stopPropagation?: () => void }) => void;
   settings: Pick<ReaderSettings, 'fontScale'>;
   theme: ReaderTheme;
 }): HtmlRenderers {
+  const { sessionIdentity: mediaSessionIdentity } = mediaContext;
   const ForumVideoStickerRenderer: CustomBlockRenderer = (props) => {
     const boundarySpacing = useContentBoundarySpacing(props.tnode);
     const attributes = props.tnode.attributes || {};
@@ -405,7 +408,6 @@ export function createContentMediaRenderers({
         fallbackSrc={fallbackSrc}
         loadingColor={theme.primary}
         mediaContext={mediaContext}
-        mediaSessionIdentity={mediaSessionIdentity}
         nodeSeekUserAgent={nodeSeekMediaUserAgent}
         referrerPolicy={referrerPolicy}
         src={src}
@@ -454,10 +456,7 @@ export function createContentMediaRenderers({
         accessibilityLabel={title}
         accessibilityRole="link"
         style={[embedStyles.linkCard, { backgroundColor: theme.surface, borderColor: theme.line }, boundarySpacing]}
-        onPress={(event) => {
-          event.stopPropagation?.();
-          openHtmlLink(href, event);
-        }}
+        onPress={(event) => openHtmlLink(href, event)}
       >
         {site || iconSrc ? (
           <View style={embedStyles.linkCardHeader}>

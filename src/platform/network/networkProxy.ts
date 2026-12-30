@@ -1,13 +1,22 @@
 import * as SecureStore from 'expo-secure-store';
 import { NativeModules } from 'react-native';
-import type { Source } from '@/domain/forum/sourceCatalog';
+import { sourceValues, type Source } from '@/domain/forum/sourceCatalog';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import { getReadNetworkRuntimeSnapshot, publishReadNetworkRuntimeRotation } from './readNetworkRuntime';
+import { currentReadNetworkRuntimeGeneration, publishReadNetworkRuntimeRotation } from './readNetworkRuntime';
 import { withAbortableTimeout } from './request';
+import {
+  dohCandidates,
+  dohRoute,
+  normalizeDohSettings,
+  type DohCandidate,
+  type DohSettings,
+  type DohRoute
+} from './dohSettings';
+export { normalizeDohUrl } from './dohSettings';
 
 export const NETWORK_PROXY_STORAGE_KEY = 'network-proxy-settings';
-export const MAX_NETWORK_PROXY_PROFILES = 10;
+const MAX_NETWORK_PROXY_PROFILES = 10;
 
 export type NetworkProxyProtocol = 'http' | 'socks5';
 type ReadNetworkRuntimeRecoveryResult = {
@@ -34,31 +43,16 @@ export type NetworkProxyProfile = {
   password?: string;
 };
 
-export type NetworkProxyState = {
+export type NetworkProxyState = DohSettings & {
   enabled: boolean;
   activeId: string | null;
   profiles: NetworkProxyProfile[];
-  dohUrl?: string;
-  forceDoh?: boolean;
 };
 
 export type NetworkMode = 'system' | 'proxy' | 'doh';
-export type NetworkRoute = NetworkProxyProfile | { protocol: 'doh'; endpoint: string };
+export type NetworkRoute = NetworkProxyProfile | DohRoute;
 
-export function normalizeDohUrl(value: unknown) {
-  const text = cleanText(value);
-  if (text.length <= 512 && /^https:\/\/[^/?#@\\\s]+(?:\/[^?#\\\s]*)?$/iu.test(text)) {
-    try {
-      const url = new URL(text);
-      if (url.hostname && !url.username && !url.password && url.port !== '0' && url.href.length <= 512) return url.href;
-    } catch {
-      // A malformed URL must not turn an encrypted route into system DNS.
-    }
-  }
-  throw new Error('请填写有效的 HTTPS 地址，不含账号、查询参数或片段。');
-}
-
-export type NetworkProxyApplyStatus = 'loading' | 'disabled' | 'applying' | 'applied' | 'failed';
+type NetworkProxyApplyStatus = 'loading' | 'disabled' | 'applying' | 'applied' | 'failed';
 
 type NetworkProxyStatus = {
   ok: boolean;
@@ -66,8 +60,41 @@ type NetworkProxyStatus = {
   message?: string;
 };
 
+export type LinuxDoPageEntry = 'credit-page' | 'cdk-page' | 'forum-page';
+export type LinuxDoPageAction = 'page-nav' | 'page-start' | 'page-end' | 'page-error' | 'page-return';
+
+type DohSample = { successes: number; ms: number };
+type SiteReply = { code: number; ms: number };
+type DohMeasurements<Sample = DohSample> = {
+  address: Sample;
+  ech: Sample;
+  rounds: number;
+  connectedSites: number;
+  sites?: Record<Source, SiteReply>;
+  comparison?: {
+    decision: 'keep' | 'coverage' | 'latency' | 'same';
+    sites: Record<Source, SiteReply | null>;
+  };
+  skipped?: boolean;
+};
+export type DohRecommendation = DohMeasurements & {
+  dohUrl: string;
+  echUrl: string;
+};
+
 export type NativeNetworkProxyModule = {
+  beginDohSiteCheck?: (id: string) => void;
+  finishDohSiteCheck?: (id: string, transportFailures: number) => void;
+  measureDohServices?: (
+    id: string,
+    services: DohCandidate[]
+  ) => Promise<DohMeasurements<DohSample & { index: number }>>;
+  cancelDohMeasurement?: (id: string) => void;
+  openLinuxDoPage?: (id: string, entry: LinuxDoPageEntry) => void;
+  closeLinuxDoPage?: (id: string) => void;
+  recordLinuxDoPage?: (id: string, resource: string, action: LinuxDoPageAction) => void;
   getSystemNetworkType?: () => Promise<unknown>;
+  getSystemNetworkState?: () => Promise<unknown>;
   getDefaultWebViewUserAgent?: () => Promise<unknown>;
   acknowledgeReadNetworkRuntimeApply?: (
     traceId: string,
@@ -75,9 +102,8 @@ export type NativeNetworkProxyModule = {
     generation: number
   ) => Promise<boolean>;
   applyProxy?: (profile: NetworkRoute | null) => Promise<NetworkProxyStatus>;
+  awaitProxyWebView?: () => Promise<boolean>;
   normalizeProxyDnsName?: (host: string) => string | null;
-  clearManagedLoginCookies?: (source: string) => Promise<unknown>;
-  readManagedCookieHeader?: (exactUrl: string) => Promise<unknown>;
   recoverForumReadChannel?: (
     source: Source,
     expectedGeneration: number,
@@ -163,7 +189,7 @@ function cleanProfile(value: unknown): NetworkProxyProfile | null {
   return id ? { id, ...normalizeProfileFields(input, true) } : null;
 }
 
-export function normalizeNetworkProxyState(value: unknown): NetworkProxyState {
+function normalizeNetworkProxyState(value: unknown): NetworkProxyState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return createEmptyNetworkProxyState();
   }
@@ -183,11 +209,8 @@ export function normalizeNetworkProxyState(value: unknown): NetworkProxyState {
   const activeId = cleanText(input.activeId);
   const hasActive = activeId && profiles.some((profile) => profile.id === activeId);
   if (input.enabled && input.dohUrl !== undefined) throw new InvalidSavedNetworkProxyStateError();
-  if (input.forceDoh !== undefined && (typeof input.forceDoh !== 'boolean' || input.dohUrl === undefined))
-    throw new InvalidSavedNetworkProxyStateError();
   return {
-    ...(input.dohUrl !== undefined ? { dohUrl: normalizeDohUrl(input.dohUrl) } : {}),
-    ...(input.forceDoh ? { forceDoh: true } : {}),
+    ...normalizeDohSettings(input),
     enabled: Boolean(input.enabled && hasActive),
     activeId: hasActive ? activeId : null,
     profiles
@@ -270,8 +293,16 @@ export function networkMode(state: NetworkProxyState, systemNetwork?: string): N
   return state.dohUrl && (systemNetwork !== 'vpn' || state.forceDoh) ? 'doh' : 'system';
 }
 
-export function activeNetworkRoute(state: NetworkProxyState, systemNetwork?: string): NetworkRoute | null {
-  if (state.dohUrl && networkMode(state, systemNetwork) === 'doh') return { protocol: 'doh', endpoint: state.dohUrl };
+export const NETWORK_UNCONFIRMED_MESSAGE = '暂时无法确认系统网络是否使用 VPN，请重试或选择其他网络模式。';
+
+export function needsVpnConfirmation(state: NetworkProxyState) {
+  return networkMode(state) === 'doh' && !state.forceDoh;
+}
+
+// null applies the system route. undefined withholds the route until VPN priority is known.
+export function activeNetworkRoute(state: NetworkProxyState, systemNetwork?: string): NetworkRoute | null | undefined {
+  if (systemNetwork === 'unknown' && needsVpnConfirmation(state)) return undefined;
+  if (state.dohUrl && networkMode(state, systemNetwork) === 'doh') return dohRoute(state);
   return state.enabled ? activeNetworkProxyProfile(state) : null;
 }
 
@@ -366,6 +397,18 @@ function networkProxyNativeModule() {
   return NativeModules?.NetworkProxyModule as NativeNetworkProxyModule | undefined;
 }
 
+// The visible page owns the next host's DNS lookup until it unmounts.
+export function openLinuxDoPage(id: string, entry: LinuxDoPageEntry) {
+  const module = networkProxyNativeModule();
+  if (!module?.openLinuxDoPage || !module.closeLinuxDoPage) return;
+  module.openLinuxDoPage(id, entry);
+  return () => module.closeLinuxDoPage?.(id);
+}
+
+export function recordLinuxDoPage(id: string, resource: string, action: LinuxDoPageAction) {
+  networkProxyNativeModule()?.recordLinuxDoPage?.(id, resource, action);
+}
+
 const systemNetworkLabels = new Map<string, string>([
   ['vpn', 'VPN（按系统分流规则连接）'],
   ['wifi', 'Wi-Fi'],
@@ -375,14 +418,147 @@ const systemNetworkLabels = new Map<string, string>([
   ['unknown', '暂时无法识别']
 ]);
 
-export async function readSystemNetworkType(module = networkProxyNativeModule()) {
-  if (!module?.getSystemNetworkType) return undefined;
-  const value = await withAbortableTimeout(module.getSystemNetworkType(), { timeoutMs: 3_000 }).catch(() => undefined);
-  return typeof value === 'string' ? value : undefined;
+export type SystemNetwork = { type: string; identity?: string };
+
+export const SYSTEM_NETWORK_TIMEOUT_MS = 3_000;
+
+export async function readSystemNetwork(module = networkProxyNativeModule()): Promise<SystemNetwork | undefined> {
+  // Only older bridges without either query are exempt from VPN detection.
+  const query = module?.getSystemNetworkState ?? module?.getSystemNetworkType;
+  if (!query) return undefined;
+  const value = await withAbortableTimeout(() => query.call(module), { timeoutMs: SYSTEM_NETWORK_TIMEOUT_MS }).catch(
+    () => null
+  );
+  const network = typeof value === 'string' ? { type: value } : value;
+  if (
+    !network ||
+    typeof network !== 'object' ||
+    !('type' in network) ||
+    typeof network.type !== 'string' ||
+    !systemNetworkLabels.has(network.type)
+  )
+    return { type: 'unknown' };
+  const identity = 'identity' in network && typeof network.identity === 'string' ? network.identity : undefined;
+  return { type: network.type, identity };
 }
 
 export function systemNetworkLabel(type?: string) {
   return type && systemNetworkLabels.get(type);
+}
+
+let nextDohMeasurement = 0;
+
+// The native owner binds the check to the current route and network. Older
+// installations can still run the manual tests without recording evidence.
+export function beginDohSiteCheck(module = networkProxyNativeModule()) {
+  if (!module?.beginDohSiteCheck || !module.finishDohSiteCheck) return;
+  const id = 'doh-site-' + ++nextDohMeasurement;
+  try {
+    module.beginDohSiteCheck(id);
+  } catch {
+    return;
+  }
+  return (transportFailures: number) => {
+    try {
+      module.finishDohSiteCheck?.(id, transportFailures);
+    } catch {
+      // The test results remain valid if this optional bridge has gone away.
+    }
+  };
+}
+
+// Only surface fixed messages. A provider's native error may include a private endpoint.
+export function dohMeasurementError(error: unknown): string {
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+  switch (code) {
+    case 'E_DOH_NETWORK':
+      return '网络已切换或不可用，请在未连接 VPN 时重试。';
+    case 'E_DOH_NO_PAIR':
+      return '本轮没有组合通过全部站点连接和 ECH 验证，已保留原选择。';
+    case 'E_DOH_TIMEOUT':
+      return '优选超时，已保留原选择。';
+    case 'E_DOH_CANCELLED':
+      return '已取消优选。';
+    default:
+      return '优选失败，已保留原选择，请稍后重试。';
+  }
+}
+
+export async function measureDohServices(
+  settings: DohSettings,
+  signal: AbortSignal,
+  module = networkProxyNativeModule()
+): Promise<DohRecommendation> {
+  const measure = module?.measureDohServices;
+  const cancel = module?.cancelDohMeasurement;
+  if (!measure || !cancel) throw new Error('DoH measurement unavailable');
+  const services = dohCandidates(settings);
+  const id = 'doh-' + ++nextDohMeasurement;
+  const result = await withAbortableTimeout(
+    async (owner) => {
+      const stop = () => cancel(id);
+      owner.addEventListener('abort', stop);
+      try {
+        return await measure(id, services);
+      } finally {
+        owner.removeEventListener('abort', stop);
+      }
+    },
+    { signal }
+  );
+  const { address, ech, rounds, connectedSites, sites, comparison } = result;
+  const validReply = (row: SiteReply | null | undefined): row is SiteReply =>
+    !!row &&
+    Number.isInteger(row.code) &&
+    row.code >= 100 &&
+    row.code <= 599 &&
+    Number.isInteger(row.ms) &&
+    row.ms >= 0;
+  // An earlier native implementation can still return a partial recommendation.
+  if (Number.isInteger(connectedSites) && connectedSites >= 0 && connectedSites < sourceValues.length) {
+    throw Object.assign(new Error('Incomplete site coverage'), { code: 'E_DOH_NO_PAIR' });
+  }
+  if (
+    rounds !== 3 ||
+    connectedSites !== sourceValues.length ||
+    (sites !== undefined &&
+      !sourceValues.every((source) => {
+        const row = sites?.[source];
+        return validReply(row) && ((row.code >= 200 && row.code < 400) || row.code === 401 || row.code === 403);
+      })) ||
+    (comparison !== undefined &&
+      (!sites ||
+        !['keep', 'coverage', 'latency', 'same'].includes(comparison?.decision) ||
+        !sourceValues.every((source) => {
+          const row = comparison.sites?.[source];
+          return row === null || validReply(row);
+        }))) ||
+    ![address, ech].every(
+      (sample) =>
+        Number.isInteger(sample?.index) &&
+        !!services[sample.index] &&
+        Number.isInteger(sample.successes) &&
+        sample.successes > rounds / 2 &&
+        sample.successes <= rounds &&
+        Number.isFinite(sample.ms) &&
+        sample.ms >= 0
+    )
+  )
+    throw new Error('Invalid DoH measurement');
+  const dohUrl = services[address.index].endpoint;
+  const echUrl = services[ech.index].endpoint;
+  return {
+    dohUrl,
+    // Equality is a measurement result, not a request to follow future edits.
+    echUrl,
+    ...(sites ? { sites } : {}),
+    ...(comparison ? { comparison } : {}),
+    ...(result.skipped === true ? { skipped: true } : {}),
+    rounds,
+    connectedSites,
+    address: { successes: address.successes, ms: Math.round(address.ms) },
+    ech: { successes: ech.successes, ms: Math.round(ech.ms) }
+  };
 }
 
 export class InvalidSavedNetworkProxyStateError extends Error {
@@ -434,6 +610,11 @@ export async function saveNetworkProxyState(state: NetworkProxyState) {
   return clean;
 }
 
+export function waitForPendingWebView(error: unknown, module = networkProxyNativeModule()) {
+  if (error && typeof error === 'object' && 'code' in error && error.code === 'E_WEBVIEW_PENDING')
+    return module?.awaitProxyWebView?.();
+}
+
 export async function applyNetworkProxy(profile: NetworkRoute | null, module = networkProxyNativeModule()) {
   if (!module?.applyProxy) {
     if (profile) {
@@ -457,7 +638,7 @@ export function recoverReadNetworkRuntime(
   expectedGeneration: number,
   options: ReadNetworkRuntimeRecoveryOptions = {}
 ) {
-  const currentGeneration = getReadNetworkRuntimeSnapshot().generation;
+  const currentGeneration = currentReadNetworkRuntimeGeneration();
   const trace = options.trace || beginDiagnosticTrace('network', 'rotate-read-runtime', { source });
   const failTrace = (reason: 'invalid_generation' | 'unsupported' | 'invalid_response', generation: number) =>
     finishDiagnosticTrace(trace, 'failure', { source, generation, reason });
@@ -481,7 +662,6 @@ export function recoverReadNetworkRuntime(
     .then(async (result) => {
       if (
         !result?.ok ||
-        !Number.isSafeInteger(result.previousGeneration) ||
         result.previousGeneration !== expectedGeneration ||
         !Number.isSafeInteger(result.generation) ||
         result.generation <= expectedGeneration

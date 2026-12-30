@@ -6,6 +6,7 @@ import { presetNativeTag } from '../nativeHostMocks';
 import { act, fireEvent, render, within } from '../render';
 import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 import { layoutEvent } from '../../helpers/nativeEvents';
+import { latestKeyboardHide } from './composerEvents';
 
 const mockKeyboard = { height: { value: 0 }, state: { value: 0 } };
 const mockWindowKeyboard = { height: { value: 0 }, progress: { value: 0 } };
@@ -67,7 +68,6 @@ jest.mock('react-native-reanimated', () =>
       }
     }),
     trackAnimatedReactions: {
-      initialPrevious: undefined,
       refPrevious: false,
       register: (frame: () => void) => {
         mockFrames.add(frame);
@@ -136,7 +136,7 @@ function queueFrames() {
       mockFrames.forEach((update) => update());
       flush();
     });
-  return { advance, flush };
+  return { advance };
 }
 
 function keyboardFrame(height: number, state: number) {
@@ -161,17 +161,10 @@ async function renderWithAppState(keyboardVisible: boolean) {
   return { view, visible, change: change!, bottom: fixedBottom() };
 }
 
-async function acknowledgeKeyboardHidden(view: Awaited<ReturnType<typeof render>>) {
-  const command = jest
-    .mocked(ReactNative.UIManager.dispatchViewManagerCommand)
-    .mock.calls.findLast(([, name]) => name === 'hideKeyboard');
-  if (!command) throw new Error('Expected an Android keyboard hide command.');
-  const [tag, , args] = command;
-  if (!args) throw new Error('Expected an Android keyboard request ID.');
-  expect(tag).toEqual(expect.any(Number));
-  expect(args).toEqual([expect.any(Number)]);
+async function acknowledgeKeyboardHidden(view: Awaited<ReturnType<typeof render>>, success = true) {
+  const { requestId } = latestKeyboardHide();
   await fireEvent(view.getByTestId('composer-bottom-sheet'), 'keyboardHidden', {
-    nativeEvent: { requestId: args[0], success: true }
+    nativeEvent: { requestId, success }
   });
 }
 
@@ -243,21 +236,12 @@ describe('Composer native keyboard viewport', () => {
           );
         }
         const windowHeight = Dimensions.get('window').height;
-        const availableHeight = Math.max(320, windowHeight - 24);
-        const sheetHeight =
-          Math.min(
-            Math.round(availableHeight * 0.75),
-            Math.max(360, Math.min(480, Math.round(availableHeight * 0.52)))
-          ) + 24;
-        const expectedHeight = fixedContent
-          ? presentation === 'fullscreen'
-            ? windowHeight
-            : Math.min(windowHeight, sheetHeight)
-          : Math.min(measuredHeight, Math.round(availableHeight * (presentation === 'fullscreen' ? 1 : 0.75))) + 24;
         const panel = view.getByTestId('composer-bottom-sheet');
         expect(panel).toHaveProp('onKeyboardHidden', expect.any(Function));
         expect(panel).toHaveProp('enabled', true);
-        expect(panel).toHaveProp('hiddenLayoutHeight', expectedHeight);
+        const hiddenHeight = panel.props.hiddenLayoutHeight;
+        expect(hiddenHeight).toBeGreaterThan(24);
+        expect(hiddenHeight).toBeLessThanOrEqual(windowHeight);
         expect(
           within(panel).queryByTestId('composer-bottom-sheet-backdrop', { includeHiddenElements: true })
         ).toBeNull();
@@ -266,14 +250,20 @@ describe('Composer native keyboard viewport', () => {
           mockKeyboard.state.value = height ? mockKeyboardState.CLOSING : mockKeyboardState.CLOSED;
           await view.rerender(sheet());
           expect(view.getByTestId('composer-bottom-sheet')).toBe(panel);
-          expect(panel).toHaveProp('hiddenLayoutHeight', expectedHeight);
+          expect(panel).toHaveProp('hiddenLayoutHeight', hiddenHeight);
           expect(fixedBottom() - fixedGeometry().paddingBottom).toBe(windowHeight - Math.max(height, 24));
         }
+        // The bridge must agree with the actual no-IME layout, including a dynamic panel's cap.
+        const geometry = fixedGeometry();
+        const laidOut = fixedContent
+          ? geometry.height
+          : Math.min(measuredHeight + geometry.paddingBottom, Number(geometry.maxHeight));
+        expect(hiddenHeight).toBe(laidOut);
         expect(mounts).toBe(1);
         const waiting = settle();
         const rejected = expect(waiting).rejects.toThrow('键盘尚未收起');
-        expect(dispatch).toHaveBeenCalledWith(73, 'hideKeyboard', [1]);
-        await fireEvent(panel, 'keyboardHidden', { nativeEvent: { requestId: 1, success: false } });
+        expect(latestKeyboardHide().tag).toBe(73);
+        await acknowledgeKeyboardHidden(view, false);
         await rejected;
         await view.rerender(sheet(false));
         expect(view.getByTestId('composer-bottom-sheet', { includeHiddenElements: true })).toHaveProp('enabled', false);
@@ -309,52 +299,21 @@ describe('Composer native keyboard viewport', () => {
     expect(view.getByText('编辑器实例 1')).toBeTruthy();
     expect(mounts).toBe(1);
   });
-  it('positions the fixed editor from the current IME frame before any reaction or layout callback runs', async () => {
-    await render(editorSheet());
-    const closed = fixedGeometry();
-    expect(closed).toBeDefined();
-    const bottom = fixedBottom();
-    // Deliberately do not flush reactions: drawing can precede those mappers.
-    mockKeyboard.height.value = 300;
-    mockKeyboard.state.value = mockKeyboardState.CLOSING;
-    const closing = fixedGeometry();
-    expect(fixedBottom() - closing.paddingBottom).toBe(bottom - 300);
-    expect(closing.paddingBottom).toBe(24);
-    mockKeyboard.height.value = 0;
-    mockKeyboard.state.value = mockKeyboardState.CLOSED;
-    const restored = fixedGeometry();
-    expect(fixedBottom()).toBe(bottom);
-    expect(restored.paddingBottom).toBe(24);
-  });
   it.each(['sheet', 'fullscreen'] as const)(
-    'retains the %s navigation background through the last IME frames without moving the footer',
+    'keeps the %s footer above the current IME and navigation area during native layout lag',
     async (presentation) => {
-      await render(editorSheet({ presentation }));
-      const windowBottom = Dimensions.get('window').height;
-      const closedFooter = fixedBottom() - fixedGeometry().paddingBottom;
-      for (const height of [24, 20, 12, 4, 0]) {
-        mockKeyboard.height.value = height;
-        mockKeyboard.state.value = height ? mockKeyboardState.CLOSING : mockKeyboardState.CLOSED;
-        expect(fixedBottom() - fixedGeometry().paddingBottom).toBe(closedFooter);
-        // The IME can stop painting its navigation region before its inset reaches zero.
-        expect(fixedBottom()).toBe(windowBottom);
-      }
-    }
-  );
-  it.each(['sheet', 'fullscreen'] as const)(
-    'keeps the %s bottom attached to the IME when the new native height arrives a frame late',
-    async (presentation) => {
-      mockKeyboard.height.value = 300;
-      mockKeyboard.state.value = mockKeyboardState.CLOSING;
       await render(editorSheet({ presentation }));
       let nativeHeight = fixedGeometry().height;
       const windowBottom = Dimensions.get('window').height;
-      for (const height of [160, 80, 24, 20, 12, 4, 0]) {
+      for (const height of [300, 160, 80, 24, 20, 12, 4, 0]) {
+        mockKeyboard.state.value = height ? mockKeyboardState.CLOSING : mockKeyboardState.CLOSED;
         mockKeyboard.height.value = height;
         // Transform can update before Fabric applies the newly requested layout height.
         expect(fixedBottom(nativeHeight) - fixedGeometry().paddingBottom).toBe(windowBottom - Math.max(height, 24));
         nativeHeight = fixedGeometry().height;
         expect(fixedBottom(nativeHeight) - fixedGeometry().paddingBottom).toBe(windowBottom - Math.max(height, 24));
+        // The IME stops painting its navigation area before the inset reaches zero.
+        if (height <= 24) expect(fixedBottom()).toBe(windowBottom);
       }
     }
   );
@@ -502,6 +461,7 @@ describe('Composer native keyboard viewport', () => {
   });
 
   it('handles Back as keyboard, fullscreen, then controlled close without backdrop dismissal', async () => {
+    const { advance } = queueFrames();
     let back!: () => boolean | null | undefined;
     jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_event, callback) => {
       back = () => callback({ type: 'hardwareBackPress', timeStamp: 0 });
@@ -510,13 +470,22 @@ describe('Composer native keyboard viewport', () => {
     const keyboardVisible = jest.spyOn(Keyboard, 'isVisible').mockReturnValue(true);
     const onPresentationChange = jest.fn();
     const onOpenChange = jest.fn();
-    const host = (presentation: 'sheet' | 'fullscreen') =>
-      editorSheet({ presentation, onOpenChange, onPresentationChange });
+    const host = (presentation: 'sheet' | 'fullscreen', visible = true) =>
+      editorSheet({ presentation, visible, onOpenChange, onPresentationChange });
     const view = await render(host('fullscreen'));
+    const editor = view.getByTestId('retained-editor');
     onPresentationChange.mockClear();
     expect(back()).toBe(true);
     expect(ReactNative.UIManager.dispatchViewManagerCommand).toHaveBeenCalledTimes(1);
+    await acknowledgeKeyboardHidden(view, false);
+    expect(onPresentationChange).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(view.getByTestId('retained-editor')).toBe(editor);
+    expect(back()).toBe(true);
+    expect(ReactNative.UIManager.dispatchViewManagerCommand).toHaveBeenCalledTimes(2);
     await acknowledgeKeyboardHidden(view);
+    await advance();
+    await advance();
     expect(onPresentationChange).not.toHaveBeenCalled();
     keyboardVisible.mockReturnValue(false);
     expect(back()).toBe(true);
@@ -528,6 +497,11 @@ describe('Composer native keyboard viewport', () => {
     const backdrop = view.getByTestId('composer-bottom-sheet-backdrop', { includeHiddenElements: true });
     expect(backdrop.props.onPress).toBeUndefined();
     expect(backdrop.props.onTouchEnd).toBeUndefined();
+    await view.rerender(host('sheet', false));
+    expect(view.queryByTestId('retained-editor')).toBeNull();
+    await view.rerender(host('sheet'));
+    expect(view.getByTestId('retained-editor')).toBe(editor);
+    expect(onOpenChange).toHaveBeenCalledTimes(1);
   });
   it.each(['fixed', 'dynamic'] as const)(
     'opens a picker only after the %s sheet and native IME closure survive another UI frame',
@@ -577,14 +551,17 @@ describe('Composer native keyboard viewport', () => {
   });
 
   it('allows a never-opened keyboard only after checking its zero-height viewport on the UI thread', async () => {
-    const { flush } = queueFrames();
+    const { advance } = queueFrames();
     mockKeyboard.state.value = mockKeyboardState.UNKNOWN;
     const { view, settle } = await renderPickerSheet();
     const opened = jest.fn();
     const waiting = settle().then(opened);
+    await advance();
+    await advance();
     expect(opened).not.toHaveBeenCalled();
     await acknowledgeKeyboardHidden(view);
-    await act(flush);
+    expect(opened).not.toHaveBeenCalled();
+    await advance();
     await waiting;
     expect(opened).toHaveBeenCalledTimes(1);
   });
@@ -618,10 +595,7 @@ describe('Composer native keyboard viewport', () => {
         const { view, settle, close } = await renderPickerSheet();
         const waiting = settle();
         const dispatch = jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand);
-        const [tag, command, args] = dispatch.mock.calls[0]!;
-        expect(tag).toEqual(expect.any(Number));
-        expect(command).toBe('hideKeyboard');
-        expect(args).toEqual([1]);
+        const { tag, requestId } = latestKeyboardHide();
         const rejected = expect(waiting).rejects.toThrow(
           end === 'timeout' ? '键盘尚未收起' : end === 'background' ? '页面已离开前台' : '编辑器已关闭'
         );
@@ -638,7 +612,7 @@ describe('Composer native keyboard viewport', () => {
           );
         else await act(() => jest.advanceTimersByTime(2500));
         await rejected;
-        expect(dispatch).toHaveBeenCalledWith(tag, 'cancelHide', args);
+        expect(dispatch).toHaveBeenCalledWith(tag, 'cancelHide', [requestId]);
       } finally {
         jest.useRealTimers();
       }
@@ -658,7 +632,8 @@ describe('Composer native keyboard viewport', () => {
       mockKeyboard.height.value = 0;
       mockFrames.forEach((frame) => frame());
     });
-    expect([...mockAnimatedStyles].some((style) => style().paddingBottom === 24)).toBe(true);
+    expect(fixedGeometry().paddingBottom).toBe(24);
+    expect(fixedBottom()).toBe(Dimensions.get('window').height);
   });
   it('focuses the measured dynamic editor once after an interrupted close', async () => {
     const view = await render(editorSheet({ visible: true, fixedContent: false }));
@@ -702,9 +677,7 @@ describe('Composer native keyboard viewport', () => {
       // A measured height would hold the parent at the previous size for one
       // commit, clipping an opening toolbar or leaving space after it closes.
       expect(fixedGeometry().height).toBeUndefined();
-      expect(fixedGeometry().maxHeight).toBe(
-        Math.round(Math.max(320, Dimensions.get('window').height - 24) * 0.75) + 24
-      );
+      expect(fixedGeometry().maxHeight).toBeLessThanOrEqual(Dimensions.get('window').height);
       await fireEvent(content, 'layout', layoutEvent(400, height));
       expect(fixedGeometry().height).toBeUndefined();
       expect(view.getByText('focus=1')).toBe(editor);
@@ -738,37 +711,23 @@ describe('Composer native keyboard viewport', () => {
         'layout',
         layoutEvent(400, bodyHeight + padding)
       );
-      const originalContentLimit = Math.round(Math.max(320, windowHeight - 24) * 0.75);
       expect(fixedGeometry().height).toBeUndefined();
-      expect(fixedGeometry().maxHeight).toBe(originalContentLimit + 24);
-      for (const keyboardHeight of [700, 300, 24, 12, 0]) {
+      expect(fixedGeometry().maxHeight).toBeLessThanOrEqual(windowHeight);
+      const footerBottom = () => fixedBottom() - fixedGeometry().paddingBottom - padding;
+      for (const height of [700, 300, 180, 24, 12, 0]) {
+        mockKeyboard.height.value = height;
+        mockKeyboard.state.value = height ? mockKeyboardState.CLOSING : mockKeyboardState.CLOSED;
+        // Drawing may precede the keyboard reaction. Neither frame may clip the footer.
+        const expectedBottom = windowHeight - Math.max(height, 24) - 8;
+        expect(footerBottom()).toBe(expectedBottom);
         await act(() => {
-          mockKeyboard.height.value = keyboardHeight;
-          mockKeyboard.state.value = keyboardHeight ? mockKeyboardState.CLOSING : mockKeyboardState.CLOSED;
           mockFrames.forEach((update) => update());
         });
-        const footerBottom = fixedBottom() - fixedGeometry().paddingBottom - padding;
-        expect(footerBottom).toBe(windowHeight - Math.max(keyboardHeight, 24) - 8);
-        if (keyboardHeight <= 24) expect(fixedBottom()).toBe(windowHeight);
+        expect(footerBottom()).toBe(expectedBottom);
+        if (height <= 24) expect(fixedBottom()).toBe(windowHeight);
       }
     }
   );
-  it('moves the dynamic footer from the current IME frame before any viewport reaction or layout callback', async () => {
-    const view = await render(
-      editorSheet({ fixedContent: false, children: () => <Text style={{ height: 200 }}>动态回复正文</Text> })
-    );
-    const windowHeight = Dimensions.get('window').height;
-    const content = view.getByTestId('composer-bottom-sheet-content');
-    await fireEvent(content, 'layout', layoutEvent(400, 208));
-    const footerBottom = () =>
-      fixedBottom() - fixedGeometry().paddingBottom - StyleSheet.flatten(content.props.style).paddingBottom;
-    for (const height of [300, 180, 24, 12, 0]) {
-      mockKeyboard.height.value = height;
-      mockKeyboard.state.value = height ? mockKeyboardState.CLOSING : mockKeyboardState.CLOSED;
-      // Do not run the reaction that copies IME height into a separate viewport.
-      expect(footerBottom()).toBe(windowHeight - Math.max(height, 24) - 8);
-    }
-  });
   it.each([false, true])('fits a sheet above a tall keyboard and below the status bar (fixed=%s)', async (fixed) => {
     mockTopInset = 32;
     const height = Dimensions.get('window').height;

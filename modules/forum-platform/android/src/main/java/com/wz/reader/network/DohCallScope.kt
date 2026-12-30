@@ -10,7 +10,13 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import okhttp3.Call
 import okhttp3.Interceptor
+import okhttp3.Protocol
 import okhttp3.Response
+
+// Never interpret certificate, protocol or HTTP failures as an address failure.
+internal fun IOException.isTransportDisconnect(): Boolean =
+  this is java.net.SocketException || this is java.net.SocketTimeoutException || this is java.io.EOFException ||
+    (this is javax.net.ssl.SSLHandshakeException && (cause is java.io.EOFException || cause is java.net.SocketException))
 
 // OkHttp 4 runs DNS, address retries and TLS synchronously inside proceed(). Neither
 // Dns nor SSLSocketFactory receives a Call. Bind them to the enclosing application
@@ -37,7 +43,8 @@ internal object DohCallScope : Interceptor {
       throw IOException("网络线路已切换")
     }
     val previous = current.get()
-    current.set(Scope(call, owner))
+    val scope = Scope(call, owner)
+    current.set(scope)
     try {
       // RN can leave each TCP attempt unbounded. Keep shorter client timeouts and
       // the outer call deadline, and let OkHttp try the next address on timeout.
@@ -46,6 +53,11 @@ internal object DohCallScope : Interceptor {
         (timeout == 0 || timeout > DOH_CONNECT_TIMEOUT_MS)
       ) chain.withConnectTimeout(DOH_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS) else chain
       return bounded.proceed(chain.request())
+    } catch (failure: IOException) {
+      if (owner.isCurrent() && !call.isCanceled() && failure.isTransportDisconnect()) {
+        scope.selected?.let { it.dns.discardFailedAddresses(it.addresses) }
+      }
+      throw failure
     } finally {
       if (previous == null) current.remove() else current.set(previous)
     }
@@ -57,7 +69,9 @@ internal object DohCallScope : Interceptor {
     lookups[call]?.cancel()
   }
 
-  private fun Scope.resolve(dns: DohResolver, host: String, port: Int): DohResolver.Resolution {
+  private fun Scope.resolve(
+    dns: DohResolver, host: String, port: Int, allowConfigTimeout: Boolean = false
+  ): DohResolver.Resolution {
     selected?.takeIf { it.matches(host, port) }?.let {
       if (it.dns !== dns) throw UnknownHostException("加密 DNS 线路已切换")
       return it
@@ -66,9 +80,50 @@ internal object DohCallScope : Interceptor {
     lookups[call] = lookup
     try {
       if (call.isCanceled()) throw UnknownHostException("请求已取消")
-      return dns.resolve(host, port, lookup).also { selected = it }
+      return dns.resolve(host, port, lookup, allowConfigTimeout = allowConfigTimeout).also { selected = it }
     } finally {
       lookups.remove(call, lookup)
+    }
+  }
+
+  // Pin the selection across OkHttp's DNS and TLS callbacks, even for zero-TTL answers.
+  fun select(owner: RouteConnections, url: okhttp3.HttpUrl): DohResolver.Resolution? {
+    val scope = current.get() ?: throw IOException("请求缺少网络线路")
+    checkRoute(owner)
+    scope.port = url.port
+    scope.selected = null
+    val dns = owner.dns ?: return null
+    return scope.resolve(dns, url.host, url.port, allowConfigTimeout = owner !is RouteConnections.Probe)
+  }
+
+  // The gateway owns this hop through final headers. A short response can
+  // finish before the second address family, even on a healthy network.
+  fun gatewayHop(
+    owner: RouteConnections, url: okhttp3.HttpUrl, deadline: Long,
+    send: (DohResolver.Resolution?) -> Response
+  ): Response {
+    val scope = current.get() ?: throw IOException("请求缺少网络线路")
+    checkRoute(owner)
+    scope.port = url.port
+    scope.selected = null
+    val dns = owner.dns ?: return send(null)
+    val lookup = dns.gatewayLookup(deadline)
+    lookups[scope.call] = lookup
+    var answer: DohResolver.Resolution? = null
+    var receivedHeaders = false
+    try {
+      checkRoute(owner)
+      answer = dns.resolve(url.host, url.port, lookup, allowConfigTimeout = owner !is RouteConnections.Probe)
+      return send(answer).also { receivedHeaders = true }
+    } finally {
+      lookups.remove(scope.call, lookup)
+      val pending = answer?.pending
+      if (pending != null && !pending.isDone) {
+        if (receivedHeaders && owner !is RouteConnections.Probe && owner.isCurrent() && !scope.call.isCanceled()) {
+          lookup.finishForCache()
+        } else lookup.cancel()
+        pending.complete(DohResolver.Supplement.Unavailable)
+      }
     }
   }
 
@@ -107,6 +162,11 @@ internal object DohCallScope : Interceptor {
     return selected.currentEch()
   }
 
+  fun hasAlternativeForFirstPeer(peer: InetAddress?): Boolean {
+    val addresses = current.get()?.selected?.addresses ?: return false
+    return addresses.size > 1 && addresses.first() == peer
+  }
+
   fun recordTlsSocket(socket: Socket) {
     val selected = current.get()?.selected ?: return
     selected.dns.peers.recordSocket(socket, selected.service ?: return)
@@ -121,12 +181,26 @@ internal object DohCallScope : Interceptor {
     val url = chain.request().url
     if (scope != null && url.isHttps && !isLocalDevHost(url.host)) {
       val connection = requireNotNull(chain.connection())
-      if (selected != null && connection.route().socketAddress.address !in selected.addresses) {
+      val peer = connection.route().socketAddress.address
+      if (selected != null && peer !in selected.addresses) {
         throw ProtocolException("连接地址与加密 DNS 结果不符")
       }
       val dns = selected?.dns ?: NetworkProxyRuntime.currentEchTransport()?.dns
       dns?.peers?.check(connection, selected?.service)
+      if (selected != null && peer != selected.addresses.first()) selected.dns.preferVerifiedAddress(peer)
     }
-    chain.proceed(chain.request()).also { scope?.selected = null }
+    try {
+      chain.proceed(chain.request()).also { scope?.selected = null }
+    } catch (failure: IOException) {
+      if (failure is java.net.SocketTimeoutException && chain.connection()?.protocol() == Protocol.HTTP_2) {
+        // A stream timeout after acquisition need not affect other streams. OkHttp
+        // cancels that stream and checks connection health with a degraded ping.
+        scope?.selected = null
+      } else if (scope != null && !scope.call.isCanceled() && scope.route.isCurrent() && failure.isTransportDisconnect()) {
+        val dns = selected?.dns ?: NetworkProxyRuntime.currentEchTransport()?.dns
+        chain.connection()?.let { dns?.peers?.drain(it) }
+      }
+      throw failure
+    }
   }
 }

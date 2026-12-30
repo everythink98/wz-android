@@ -29,9 +29,7 @@ export function createEditorPollCapabilities() {
       result = { kind: 'empty' };
     },
     received(request: Promise<unknown>, value: LinuxDoPollCapabilities) {
-      if (!owns(request)) return false;
-      result = { kind: 'loaded', value };
-      return true;
+      if (owns(request)) result = { kind: 'loaded', value };
     },
     failed(request: Promise<unknown>, error: string) {
       if (owns(request)) result = { kind: 'failed', error };
@@ -50,22 +48,28 @@ export function createEditorPollCapabilities() {
   };
 }
 
-type TemplateSnapshot = Readonly<{ templates: LinuxDoTemplate[]; busy: boolean }>;
+type TemplateSnapshot = Readonly<{ templates: LinuxDoTemplate[]; busy: boolean; error: string }>;
 
 export function createEditorTemplateCatalog() {
   let work: Work = { kind: 'idle' };
   let templates: LinuxDoTemplate[] = [];
-  let snapshot: TemplateSnapshot = { templates, busy: false };
+  let error = '';
+  let snapshot: TemplateSnapshot = { templates, busy: false, error };
   const owns = (request: Promise<unknown>) => work.kind === 'pending' && work.request === request;
   return {
     owns,
     get snapshot() {
       const busy = work.kind !== 'idle';
-      if (snapshot.templates !== templates || snapshot.busy !== busy) snapshot = { templates, busy };
+      if (snapshot.templates !== templates || snapshot.busy !== busy || snapshot.error !== error)
+        snapshot = { templates, busy, error };
       return snapshot;
     },
     begin(request: Promise<unknown>) {
       work = { kind: 'pending', request };
+      error = '';
+    },
+    failed(request: Promise<unknown>, message: string) {
+      if (owns(request)) error = message;
     },
     received(request: Promise<unknown>, next: LinuxDoTemplate[]) {
       if (owns(request)) templates = next;
@@ -79,6 +83,7 @@ export function createEditorTemplateCatalog() {
     reset() {
       work = { kind: 'idle' };
       templates = [];
+      error = '';
     }
   };
 }

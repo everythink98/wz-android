@@ -14,11 +14,14 @@ describe('composer dismissal after a failed snapshot', () => {
       capture.reject(new Error('snapshot failed'));
       await capture.promise.catch(() => {});
       expect(dismissal.snapshot().kind).toBe('failed');
+      expect(close).not.toHaveBeenCalled();
       if (outcome === 'edited-confirmed' || outcome === 'edited-close') dismissal.edited();
       if (outcome === 'resume') dismissal.open(true, () => {});
       if (outcome === 'leave-route') dismissal.leaveRoute();
       const useConfirmedDraft = outcome === 'confirmed-draft' || outcome === 'edited-confirmed';
       dismissal.close(undefined, close, useConfirmedDraft);
+      expect(close).toHaveBeenCalledOnce();
+      expect(review).not.toHaveBeenCalled();
       dismissal.committedClosed();
       dismissal.committedClosed();
       expect(review).toHaveBeenCalledTimes(useConfirmedDraft ? 1 : 0);

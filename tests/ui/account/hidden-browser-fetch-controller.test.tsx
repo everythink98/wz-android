@@ -2,19 +2,10 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook } from '@testing-library/react-native';
 import type { WebViewMessageEvent } from 'react-native-webview';
 import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
+import { webViewMessage } from '../../helpers/nativeEvents';
 
 function browserMessage(sourceUrl: string, data: Record<string, unknown>) {
-  return {
-    nativeEvent: {
-      canGoBack: false,
-      canGoForward: false,
-      data: JSON.stringify(data),
-      loading: false,
-      target: 1,
-      title: '',
-      url: sourceUrl
-    }
-  } as unknown as WebViewMessageEvent;
+  return webViewMessage(data, sourceUrl) as WebViewMessageEvent;
 }
 
 describe('hidden browser fetch controller', () => {

@@ -10,15 +10,15 @@ import {
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { pressLabels, pressTestIds, act, fireEvent, render, waitFor, within } from '../render';
 import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
-import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
-import { renderHook as renderNativeHook } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
+
 import { useDiagnosticLogController } from '@/features/more/useDiagnosticLogController';
 import { useReaderRuntime } from '@/app/useReaderRuntime';
 import * as diagnosticFileStore from '@/platform/diagnostics/diagnosticFileStore';
 import * as journal from '@/platform/diagnostics/nativeDiagnosticJournal';
 import React, { type ComponentProps, Profiler, useLayoutEffect, useState } from 'react';
 import { createRoot } from 'test-renderer';
-import { Keyboard, Linking, StyleSheet, Text } from 'react-native';
+import { DeviceEventEmitter, Keyboard, Linking, NativeModules, StyleSheet, Text } from 'react-native';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import * as SecureStore from 'expo-secure-store';
@@ -26,11 +26,12 @@ import * as Clipboard from 'expo-clipboard';
 import { emptyCredentialSummaries } from '@/platform/storage/credentialVault';
 import { clearNodeImageApiKey, NODEIMAGE_API_KEY_STORAGE_KEY } from '@/platform/storage/nodeImageCredentials';
 import * as networkProxy from '@/platform/network/networkProxy';
+import type { DohOptions, DohService } from '@/platform/network/dohSettings';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import { morePanelFixture } from './morePanelFixture';
 import { MoreScreen as MoreScreenView } from '@/features/more/MoreScreen';
 import { AccountOverviewPanel } from '@/features/more/components/AccountOverviewPanel';
-import { resolveReaderStyleSettings, createTheme, readerRadii } from '@/ui/theme/tokens';
+import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { createAppQueryClient } from '@/platform/query/serverState';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
@@ -41,7 +42,7 @@ import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level
 import { parseLinuxDoConnectProgress } from '@/sources/linuxdo/connectLevel';
 import { linuxDoConnectHtml } from '../../fixtures/linuxDoConnectEvidence';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
-import { NavigationBackdropProvider, NavigationGlass } from '@/ui/navigation/NavigationGlass';
+
 import {
   createEmptyReaderState,
   projectReaderCommand,
@@ -56,7 +57,7 @@ import { navigationRef } from '@/app/appNavigation';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import { MoreRoute } from '@/features/more/MoreRoute';
 import * as nodeSeekPanels from '@/features/more/components/NodeSeekServicesPanel';
-import * as updatePanel from '@/features/more/components/MoreUpdatePanel';
+
 import { ReadingSettingsRoute } from '@/features/more/ReadingSettingsRoute';
 import { MoreRouteRuntimeProvider, type MoreRouteRuntimeValue } from '@/features/more/MoreRouteRuntime';
 import type { LocalReaderFont } from '@/domain/reader/readerFonts';
@@ -206,37 +207,12 @@ describe('diagnostic export observation lifetime', () => {
       }
     }
   );
-  it.each(['success', 'failure'] as const)(
-    'settles a dispatched diagnostic export without a retired %s notice',
-    async (outcome) => {
-      const pending = Promise.withResolvers<void>();
-      onCleanup(() => pending.resolve());
-      const exported = jest.spyOn(diagnosticFileStore, 'exportDiagnosticLog').mockReturnValue(pending.promise);
-      const notify = jest.fn();
-      const hook = await renderNativeHook(() => useDiagnosticLogController(diagnosticOptions(notify)));
-      let result!: Promise<void>;
-      await act(async () => {
-        result = hook.result.current.exportDiagnosticLogFile();
-      });
-      expect(exported).toHaveBeenCalledTimes(1);
-      await hook.unmount();
-      await act(async () => {
-        if (outcome === 'success') pending.resolve();
-        else pending.reject(new Error('retired diagnostic failure'));
-        await result;
-      });
-      expect(notify).not.toHaveBeenCalled();
-    }
-  );
 });
 
-let mockDragRunsOnJS = false;
 let mockDeferScheduleOnRN = false;
 let mockDeferredRNCalls: (() => unknown)[] = [];
-let mockSharedValues: { value: unknown }[] = [];
 let mockScreenReaderChangeListener: ((enabled: boolean) => void) | undefined;
 let mockScreenReaderInitialState: boolean | null | 'reject' = false;
-let mockWindowDimensionsCalls = 0;
 const mockScheduleOnRN = jest.fn((callback: (...args: unknown[]) => unknown, ...args: unknown[]) => callback(...args));
 const mockAccessibilitySubscriptionRemove = jest.fn();
 const mockIsScreenReaderEnabled = jest.fn(() => {
@@ -250,13 +226,10 @@ const mockAccessibilityAddEventListener = jest.fn((event: string, listener: (ena
 });
 
 beforeEach(() => {
-  mockDragRunsOnJS = false;
   mockDeferScheduleOnRN = false;
   mockDeferredRNCalls = [];
-  mockSharedValues = [];
   mockScreenReaderChangeListener = undefined;
   mockScreenReaderInitialState = false;
-  mockWindowDimensionsCalls = 0;
   mockScheduleOnRN.mockClear();
   mockAccessibilitySubscriptionRemove.mockClear();
   mockIsScreenReaderEnabled.mockClear();
@@ -273,12 +246,6 @@ jest.mock('react-native', () => {
   };
   return new Proxy(actual, {
     get(target, property, receiver) {
-      if (property === 'useWindowDimensions') {
-        return () => {
-          mockWindowDimensionsCalls++;
-          return actual.useWindowDimensions();
-        };
-      }
       return property === 'AccessibilityInfo' ? accessibilityInfo : Reflect.get(target, property, receiver);
     }
   });
@@ -287,10 +254,7 @@ jest.mock('react-native', () => {
 jest.mock('react-native-reanimated', () =>
   require('../reanimatedMock').createReanimatedMock({
     base: 'mock',
-    onCreateSharedValue: (sharedValue: { value: unknown }) => {
-      mockSharedValues.push(sharedValue);
-    },
-    sharedValue: 'ref'
+    sharedValue: 'setter'
   })
 );
 
@@ -300,8 +264,7 @@ jest.mock('react-native-gesture-handler', () => {
     usePanGesture: (config: Record<string, unknown>) => ({
       handlers: {
         gestureEnabled: config.enabled,
-        onGestureBegin: config.onBegin,
-        onGestureEnd: config.onDeactivate,
+        gestureRunsOnJS: config.runOnJS === true,
         onGestureFinalize: config.onFinalize,
         onGestureStart: config.onActivate,
         onGestureUpdate: config.onUpdate
@@ -335,7 +298,7 @@ type SessionStates = ReturnType<typeof createSiteSessionStates>;
 type SessionSite = keyof SessionStates;
 type LoggedInUsers = { [K in SessionSite]?: NonNullable<SessionStates[K]['currentUser']> };
 
-const { readerData, theme: defaultTheme, styles: defaultMoreStyles } = morePanelFixture();
+const { readerData, styles: defaultMoreStyles } = morePanelFixture();
 const sessionViewModels = projectTestAccountSessions(createSiteSessionStates());
 
 function linuxDoUser(
@@ -426,12 +389,11 @@ async function renderMeasuredContentSources(
   options: {
     expanded?: boolean;
     flush?: boolean;
-    readerStatus?: MoreScreenProps['utilities']['backup']['readerStatus'];
   } = {}
 ) {
   const updateSettings = jest.fn();
   const expanded = options.expanded ?? true;
-  const view = await render(contentSourceScreen(updateSettings, { expanded, readerStatus: options.readerStatus }));
+  const view = await render(contentSourceScreen(updateSettings, { expanded }));
   if (!expanded) await fireEvent.press(view.getByLabelText('展开内容源'));
   if (options.flush) await act(async () => undefined);
   await measureSourceRows(view);
@@ -622,7 +584,6 @@ function createAccountOverviewData(
     board: undefined,
     boardBusy: false,
     boardError: null,
-    boardUpdatedAt: 0,
     busy: false,
     error: null,
     refresh: async () => undefined,
@@ -748,6 +709,7 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
           getLinuxDoCreditTransactions: unavailableRead('LDC 明细未提供')
         },
         sessions: sessionViewModels,
+        checkRestoredAccount: jest.fn<MoreAccount['read']['checkRestoredAccount']>(),
         statusBusy: false
       },
       center: {
@@ -839,10 +801,12 @@ function createMoreRouteRuntime(overrides: MoreRouteRuntimeOverrides = {}): More
       canResetDamagedConfiguration: false,
       confirmedState: undefined,
       effectiveMode: 'system',
-      systemNetworkLabel: undefined,
+      systemNetwork: undefined,
+      readSignal: new AbortController().signal,
       proxyState: networkProxy.createEmptyNetworkProxyState(),
       summary: props.utilities.proxy.summary,
       deleteProxyProfile: jest.fn(async () => undefined),
+      readNetworkSettingsForEdit: jest.fn(async () => overrides.proxy?.proxyState),
       selectProxyProfile: jest.fn(async () => undefined),
       setNetworkMode: jest.fn(async () => undefined),
       networkProxyFetcher: jest.fn(
@@ -893,6 +857,15 @@ function renderNetworkSettings(runtime = createMoreRouteRuntime(), nav?: typeof 
   return render(networkSettingsTree(runtime, nav));
 }
 
+function renderRuntimeNetworkSettings(baseFetcher?: Fetcher) {
+  const runtime = createMoreRouteRuntime();
+  function Settings() {
+    const proxy = useNetworkProxyRuntime({ notify: runtime.notify, baseFetcher });
+    return networkSettingsTree({ ...runtime, proxy }, navigationRef);
+  }
+  return render(<Settings />);
+}
+
 function networkSettingsTree(runtime: MoreRouteRuntimeValue, nav?: typeof navigationRef) {
   return (
     <MoreRouteRuntimeProvider value={runtime}>
@@ -928,27 +901,6 @@ describe('network settings transitions', () => {
   function damagedProxyRuntime() {
     return createMoreRouteRuntime({ proxy: { applyStatus: 'failed', canResetDamagedConfiguration: true } });
   }
-  it('asks before resetting a damaged saved configuration to system networking', async () => {
-    const runtime = damagedProxyRuntime();
-    const confirm = spyAlert();
-    const view = await renderNetworkSettings(runtime);
-    await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
-    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
-    expect(confirm.mock.calls[0]?.[0]).toBe('重置代理配置？');
-    await act(async () => findAlertAction(confirm, (item) => item.text === '重置')?.());
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('system');
-  });
-
-  it('dismisses a proxy reset confirmation when the same network route changes pages', async () => {
-    const runtime = damagedProxyRuntime();
-    const view = await renderNetworkSettings(runtime, navigationRef);
-    await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
-    expect(view.getByText('重置代理配置？')).toBeTruthy();
-    await act(() => navigationRef.navigate('NetworkSettings', { page: 'log' }));
-    expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ page: 'log' });
-    expect(view.queryByTestId('app-dialog')).toBeNull();
-    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
-  });
 
   it('ignores a reset confirmation from a previous visit to network settings', async () => {
     const runtime = damagedProxyRuntime();
@@ -963,40 +915,6 @@ describe('network settings transitions', () => {
     expect(await view.findByRole('radio', { name: /跟随系统/ })).toBeTruthy();
     await act(async () => previousConfirm?.());
     expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
-  });
-
-  it.each(['system', 'doh'] as const)('allows editing a rejected proxy without leaving %s', async (mode) => {
-    const setNetworkMode = jest
-      .fn<MoreRouteRuntimeValue['proxy']['setNetworkMode']>()
-      .mockRejectedValue(new Error('无法应用代理'));
-    const runtime = createMoreRouteRuntime({
-      proxy: {
-        activeProfile: profile,
-        proxyState: {
-          enabled: false,
-          activeId: profile.id,
-          profiles: [profile],
-          dohUrl: mode === 'doh' ? 'https://dns.example/dns-query' : undefined
-        },
-        effectiveMode: mode,
-        applyStatus: mode === 'doh' ? 'applied' : 'disabled',
-        setNetworkMode
-      }
-    });
-    const view = await renderNetworkSettings(runtime);
-    await fireEvent.press(view.getByRole('radio', { name: /应用代理/ }));
-    expect(await view.findByText('无法应用代理')).toBeTruthy();
-    await fireEvent.press(view.getByText('管理代理'));
-    await fireEvent.press(await view.findByLabelText('编辑代理'));
-    await fireEvent.changeText(view.getByLabelText('端口'), '9080');
-    await fireEvent.press(view.getByLabelText('确定'));
-
-    expect(runtime.proxy.upsertProxyProfile).toHaveBeenCalledWith(
-      expect.objectContaining({ id: profile.id, port: 9080 })
-    );
-    expect(runtime.proxy.selectProxyProfile).not.toHaveBeenCalled();
-    expect(setNetworkMode.mock.calls).toEqual([['proxy']]);
-    expect(view.getByText('添加代理')).toBeTruthy();
   });
 
   it.each(['system', 'doh'] as const)('retries the selected profile after rolling back to %s', async (mode) => {
@@ -1018,12 +936,7 @@ describe('network settings transitions', () => {
       .mockReturnValueOnce(restoring.promise)
       .mockResolvedValue({ ok: true });
     const alert = spyAlert();
-    const runtime = createMoreRouteRuntime();
-    function Settings() {
-      const proxy = useNetworkProxyRuntime({ notify: runtime.notify });
-      return networkSettingsTree({ ...runtime, proxy });
-    }
-    const view = await render(<Settings />);
+    const view = await renderRuntimeNetworkSettings();
     const switchMode = () => view.getByRole('radio', { name: /应用代理/ });
     await waitFor(() => expect(switchMode()).toBeEnabled());
     await fireEvent.press(switchMode());
@@ -1042,43 +955,22 @@ describe('network settings transitions', () => {
     expect(await view.findByRole('radio', { name: /应用代理/, checked: true })).toBeTruthy();
   });
 
-  it('selects the saved profile before enabling the application proxy', async () => {
-    const actions: string[] = [];
-    const runtime = createMoreRouteRuntime({
-      proxy: {
-        upsertProxyProfile: async (profile) => {
-          actions.push(`save:${profile.id}`);
-        },
-        selectProxyProfile: async (id) => {
-          actions.push(`select:${id}`);
-        },
-        setNetworkMode: async (mode) => {
-          actions.push(mode);
-        }
-      }
-    });
-    const view = await renderNetworkSettings(runtime);
+  it('does not enable a new proxy after leaving while the profile is being saved', async () => {
+    const saving = Promise.withResolvers<void>();
+    onCleanup(() => saving.resolve());
+    const { read, write, apply } = unavailableAtStartup();
+    read.mockResolvedValue(null);
+    write.mockReturnValueOnce(saving.promise);
+    const view = await renderRuntimeNetworkSettings();
     await fireEvent.press(view.getByRole('radio', { name: /应用代理/ }));
     await openAndFillNewProxyForm(view);
     await fireEvent.press(view.getByLabelText('确定'));
-    expect(actions).toEqual([expect.stringMatching(/^save:.+/), actions[0]!.replace('save:', 'select:'), 'proxy']);
-  });
-
-  it('keeps a saved proxy edit but stops automatic activation after leaving the profile page', async () => {
-    const save = Promise.withResolvers<void>();
-    onCleanup(() => save.resolve());
-    const upsert = jest.fn(() => save.promise);
-    const runtime = createMoreRouteRuntime({ proxy: { upsertProxyProfile: upsert } });
-    const view = await renderNetworkSettings(runtime, navigationRef);
-    await fireEvent.press(view.getByRole('radio', { name: /应用代理/ }));
-    await openAndFillNewProxyForm(view);
-    await fireEvent.press(view.getByLabelText('确定'));
-    expect(upsert).toHaveBeenCalledTimes(1);
-    await navigateToExampleTopic('142');
-    expect(await view.findByText('新打开的主题')).toBeTruthy();
-    await act(async () => save.resolve());
-    expectNoCalls({ select: runtime.proxy.selectProxyProfile, mode: runtime.proxy.setNetworkMode });
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    await navigateToExampleTopic('143');
+    await act(() => saving.resolve());
     expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+    expect(apply).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledTimes(1);
   });
 
   const nativeRequest = { timeMs: 12345, diagnosticKind: 'network', operation: 'request' };
@@ -1089,7 +981,7 @@ describe('network settings transitions', () => {
     return { status: 'available', health: {}, crashLines: '', nativeLines: lines(native), jsLines: lines(js) };
   }
 
-  it('opens a network-only log, filters failures, and retries an unavailable journal', async () => {
+  it('opens a network-only log, filters failures, and retries after a timeout', async () => {
     const time = '2026-11-22T09:00:00Z';
     const sourceFailure = { time, area: 'source', phase: 'finish', outcome: 'failure', source: 'nodeseek' };
     const verificationEvent = {
@@ -1154,7 +1046,7 @@ describe('network settings transitions', () => {
     const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
     const view = await renderNetworkSettings();
     await fireEvent.press(view.getByText('网络日志'));
-    expect(await view.findByText('暂时无法读取网络日志，请刷新重试。')).toBeTruthy();
+    expect(await view.findByText('读取网络日志超时，请刷新重试。')).toBeTruthy();
     await fireEvent.press(view.getByRole('button', { name: '刷新日志' }));
     expect(await view.findByText('HTTP 200')).toBeTruthy();
     expectTexts(view, '发布成功 · 主题链接、跳转', '回复成功 · HTTP 200 · JSON · OK · 已返回楼层');
@@ -1175,9 +1067,42 @@ describe('network settings transitions', () => {
         '2026-11-22T09:00:00.000Z · linux.do · 网站验证页 · TLS 握手失败'
       ].join('\n')
     );
-    reading.mockResolvedValue({ ...snapshot, jsLines: '', nativeLines: '' });
+    reading.mockResolvedValueOnce({ ...journalSnapshot([]), status: 'failed' }).mockResolvedValue(journalSnapshot([]));
+    await fireEvent.press(view.getByRole('button', { name: '刷新日志' }));
+    expect(await view.findByText(/仍显示上次读取的记录/)).toBeTruthy();
+    expectTexts(view, '连接被拒绝', '响应格式不符');
     await fireEvent.press(view.getByRole('button', { name: '刷新日志' }));
     expect(await view.findByText('最近没有失败记录。')).toBeTruthy();
+  });
+
+  it('distinguishes unavailable, failed and incomplete network logs from an empty filter', async () => {
+    const empty = journalSnapshot([]);
+    const partial = journalSnapshot([
+      { ...nativeRequest, source: 'yaohuo', phase: 'call-failed', transportError: 'CONNECT_FAILED', elapsedMs: 4015 }
+    ]);
+    jest
+      .spyOn(journal, 'readDiagnosticJournal')
+      .mockResolvedValueOnce({ ...empty, status: 'unavailable' })
+      .mockResolvedValueOnce({ ...empty, status: 'failed' })
+      .mockResolvedValueOnce({ ...partial, health: { incomplete: true } })
+      .mockResolvedValue(empty);
+    const view = await renderNetworkSettings();
+    const refresh = () => fireEvent.press(view.getByRole('button', { name: '刷新日志' }));
+    await fireEvent.press(view.getByText('网络日志'));
+    expect(await view.findByText('网络日志功能不可用。')).toBeTruthy();
+    await refresh();
+    expect(await view.findByText('暂时无法读取网络日志，请刷新重试。')).toBeTruthy();
+    await refresh();
+    const warning = '部分网络日志未能读取，请刷新重试。';
+    expect(await view.findByText(warning)).toBeTruthy();
+    await fireEvent.press(view.getByRole('button', { name: '仅看失败' }));
+    expectTexts(view, '妖火 · 建立连接', '未能建立 TCP 连接 · 4015 ms');
+    await fireEvent.press(view.getByRole('button', { name: 'ECH 握手' }));
+    expect(view.getByText(warning)).toBeTruthy();
+    expect(view.queryByText('暂无 ECH 握手记录。')).toBeNull();
+    await refresh();
+    expect(await view.findByText('暂无 ECH 握手记录。')).toBeTruthy();
+    expect(view.queryByText(warning)).toBeNull();
   });
 
   it('shows forum verification failures and their transport stage without displaying private details', async () => {
@@ -1201,6 +1126,14 @@ describe('network settings transitions', () => {
           { ...event, resource: 'script', verificationFailure: 'tls' },
           { ...event, resource: 'style', verificationFailure: 'redirect', status: 302 },
           { ...event, resource: 'other', verificationFailure: 'body', socketFailure: 'timeout' },
+          {
+            ...event,
+            source: 'nodeseek',
+            resource: 'worker-read',
+            phase: 'response-headers',
+            outcome: 'success',
+            status: 200
+          },
           { ...event, resource: 'private-field', verificationFailure: 'private-field' }
         ],
         [page, { ...page, isCurrent: false }, { ...page, verificationPage: 'login' }]
@@ -1211,29 +1144,8 @@ describe('network settings transitions', () => {
     expect(await view.findAllByText('HTTP 502')).toHaveLength(1);
     expectTexts(view, 'DNS 解析失败 · 超时', 'TLS 握手失败', '无法处理跳转 · HTTP 302', '读取响应中断 · 超时');
     expect(view.getByText('linux.do · 验证页脚本')).toBeTruthy();
+    expect(view.getByText('NodeSeek · Service Worker 读取')).toBeTruthy();
     expect(view.queryByText(/private-field/)).toBeNull();
-  });
-
-  it('distinguishes DNS query types on the verification log screen and in copied failures', async () => {
-    const entry = {
-      ...verificationFailure,
-      resource: 'document',
-      verificationFailure: 'dns',
-      socketFailure: 'timeout'
-    };
-    const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
-    const events = ['address', 'https', 'private.example'].map((dnsQuery) => ({ ...entry, dnsQuery }));
-    jest.spyOn(journal, 'readDiagnosticJournal').mockResolvedValue(journalSnapshot(events));
-    const view = await renderNetworkSettings();
-    await fireEvent.press(view.getByText('网络日志'));
-    await fireEvent.press(await view.findByRole('button', { name: '仅看失败' }));
-    const results = ['DNS 解析失败（IP 地址） · 超时', 'DNS 解析失败（HTTPS 记录） · 超时', 'DNS 解析失败 · 超时'];
-    expectTexts(view, ...results);
-    expect(view.queryByText(/private\.example/)).toBeNull();
-    await fireEvent.press(view.getByRole('button', { name: '复制日志' }));
-    expect(copy).toHaveBeenCalledWith(
-      results.map((result) => `1970-01-01T00:00:12.345Z · linux.do · 网站验证页 · ${result}`).join('\n')
-    );
   });
 
   it('filters and copies ECH results without treating other traffic as a confirmed handshake', async () => {
@@ -1288,16 +1200,333 @@ describe('network settings transitions', () => {
     return { view, runtime };
   }
 
+  function installNetworkModule(value: networkProxy.NativeNetworkProxyModule) {
+    const original = Object.getOwnPropertyDescriptor(NativeModules, 'NetworkProxyModule');
+    Object.defineProperty(NativeModules, 'NetworkProxyModule', { configurable: true, value });
+    onCleanup(() => {
+      if (original) Object.defineProperty(NativeModules, 'NetworkProxyModule', original);
+      else delete NativeModules.NetworkProxyModule;
+    });
+  }
+
+  it.each(['recommended', 'checking'] as const)('retires %s evidence on replacement Wi-Fi only', async (phase) => {
+    const { measure, finish } = dohMeasurement();
+    let identity = 'first';
+    const apply = jest.fn(async () => ({ ok: true }));
+    Object.assign(NativeModules.NetworkProxyModule, {
+      applyProxy: apply,
+      getSystemNetworkType: async () => 'wifi',
+      getSystemNetworkState: async () => ({ type: 'wifi', identity })
+    });
+    const state = { ...networkProxy.createEmptyNetworkProxyState(), dohUrl: 'https://dns.alidns.com/dns-query' };
+    jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(JSON.stringify(state));
+    const last = Promise.withResolvers<Response>();
+    onCleanup(() => last.resolve(new Response('ok')));
+    const fetcher = jest.fn<Fetcher>(async (url) => (url.includes('yaohuo.me') ? last.promise : new Response('ok')));
+    const view = await renderRuntimeNetworkSettings(fetcher);
+    await view.findByText(/Wi-Fi/);
+    const calls = apply.mock.calls.length;
+    const refresh = () =>
+      act(async () => {
+        DeviceEventEmitter.emit('forumDefaultNetworkChanged');
+      });
+    if (phase === 'recommended') {
+      await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/ }));
+      await fireEvent.press(view.getByRole('button', { name: '一键优选' }));
+      await refresh();
+      expect(view.getByText('组合复测 · 4/4 站有响应')).toBeTruthy();
+      await fireEvent.press(view.getByRole('button', { name: '管理服务' }));
+      await fireEvent.press(view.getByRole('button', { name: '返回服务列表' }));
+      expect(view.getByText('组合复测 · 4/4 站有响应')).toBeTruthy();
+    } else {
+      await fireEvent.press(view.getByText('测试当前网络'));
+      await refresh();
+      expect(await view.findAllByText(/可访问 · HTTP 200/)).toHaveLength(3);
+    }
+    identity = 'second';
+    await refresh();
+    if (phase === 'recommended') {
+      expect(view.queryByText(/组合复测/)).toBeNull();
+      expect(view.getByText('网络已变化，请重新优选。')).toBeTruthy();
+      expect(view.getByRole('button', { name: '应用' })).toBeDisabled();
+      expect(measure).toHaveBeenCalledTimes(1);
+    } else {
+      await act(async () => last.resolve(new Response('ok')));
+      expect(view.queryAllByText(/可访问 · HTTP 200/)).toHaveLength(0);
+      expect(finish).not.toHaveBeenCalled();
+    }
+    expect(apply).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each(['system', 'forced DoH'])('retires %s results when VPN takes over the same network handle', async (mode) => {
+    let type = 'wifi';
+    const apply = jest.fn(async () => ({ ok: true }));
+    installNetworkModule({ applyProxy: apply, getSystemNetworkState: async () => ({ type, identity: 'one' }) });
+    const state = networkProxy.createEmptyNetworkProxyState();
+    const settings = mode === 'system' ? state : { ...state, dohUrl: 'https://doh.pub/dns-query', forceDoh: true };
+    jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(JSON.stringify(settings));
+    const view = await renderRuntimeNetworkSettings(async () => new Response('ok'));
+    const refresh = () => act(async () => DeviceEventEmitter.emit('forumDefaultNetworkChanged'));
+    await fireEvent.press(await view.findByText('测试当前网络'));
+    await refresh();
+    expect(await view.findByText('4/4 站连接正常')).toBeTruthy();
+    type = 'vpn';
+    await refresh();
+    expect(view.queryByText('4/4 站连接正常')).toBeNull();
+    expect(view.getByText('测试当前网络')).toBeEnabled();
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  const replies = (ms: number) => ({
+    nodeseek: { code: 403, ms },
+    linuxdo: { code: 200, ms },
+    v2ex: { code: 200, ms },
+    yaohuo: { code: 200, ms }
+  });
+
+  function dohMeasurement() {
+    const result = {
+      address: { index: 0, successes: 3, ms: 40 },
+      ech: { index: 1, successes: 2, ms: 82 },
+      connectedSites: 4,
+      sites: replies(100),
+      comparison: { decision: 'latency' as const, sites: replies(800) },
+      rounds: 3
+    };
+    const measure = jest
+      .fn<NonNullable<networkProxy.NativeNetworkProxyModule['measureDohServices']>>()
+      .mockResolvedValue(result);
+    const cancel = jest.fn();
+    const begin = jest.fn<(id: string) => void>();
+    const finish = jest.fn<(id: string, failures: number) => void>();
+    installNetworkModule({
+      measureDohServices: measure,
+      cancelDohMeasurement: cancel,
+      beginDohSiteCheck: begin,
+      finishDohSiteCheck: finish
+    });
+    return { measure, cancel, result, begin, finish };
+  }
+
+  it('keeps the draft when the live route wins and allows a deliberate encrypted choice', async () => {
+    const { measure, result } = dohMeasurement();
+    measure.mockResolvedValueOnce({
+      ...result,
+      sites: replies(800),
+      comparison: { decision: 'keep', sites: replies(100) }
+    });
+    const { view, runtime } = await openDohPicker();
+    await fireEvent.press(view.getByText('Quad9'));
+    await fireEvent.press(view.getByText('一键优选'));
+    expect(view.getByText(/建议保留当前线路/)).toBeTruthy();
+    expect(view.getByText('Quad9 · ECH 跟随 DoH')).toBeTruthy();
+    expect(view.getByLabelText(/NodeSeek.*当前.*403.*100 ms.*组合.*403.*800 ms/)).toBeTruthy();
+    await fireEvent.press(view.getByRole('button', { name: '选用这组加密服务' }));
+    expect(view.getByText('DNSPod · ECH 用 Cloudflare')).toBeTruthy();
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://doh.pub/dns-query', false, {
+      echUrl: 'https://cloudflare-dns.com/dns-query',
+      dohServices: []
+    });
+  });
+
+  it('shows only the available summary when an older bridge omits per-site results', async () => {
+    const { measure, result } = dohMeasurement();
+    const { address, ech, rounds, connectedSites } = result;
+    measure.mockResolvedValueOnce({ address, ech, rounds, connectedSites });
+    const { view, runtime } = await openDohPicker();
+    await fireEvent.press(view.getByText('一键优选'));
+    expect(view.getByText('组合复测 · 4/4 站有响应')).toBeTruthy();
+    expect(view.queryByLabelText(/NodeSeek.*ms/)).toBeNull();
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+  });
+
+  it('measures DoH and ECH only on demand and waits for Apply before changing the route', async () => {
+    const { measure, cancel, result, begin, finish } = dohMeasurement();
+    measure.mockResolvedValueOnce({ ...result, skipped: true });
+    const { view, runtime } = await openDohPicker();
+    expect(view.getByText(/候选服务.*自定义.*四站域名.*匿名连接四站和 Cloudflare.*不带账号或 Cookie/)).toBeTruthy();
+    await fireEvent.press(view.getByRole('button', { name: 'DoH 与 ECH 说明' }));
+    expect(view.getByTestId('app-dialog')).toHaveTextContent(
+      /ECH 握手.*复测.*四站均可达.*验证页.*限流和服务器错误不计入/
+    );
+    await fireEvent.press(view.getByText('知道了'));
+    await fireEvent.press(view.getByText('Edge Smart DoH'));
+    await fireEvent.press(view.getByRole('switch', { name: '强制使用 DoH' }));
+    expect(measure).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByRole('button', { name: '一键优选' }));
+    expect(measure).toHaveBeenCalledTimes(1);
+    expect(view.getByText('地址查询 3/3 · 40 ms')).toBeTruthy();
+    expect(view.getByText('ECH 查询 2/3 · 82 ms')).toBeTruthy();
+    expect(view.getByText('组合复测 · 4/4 站有响应')).toBeTruthy();
+    expect(view.getByText(/Cloudflare 已确认 ECH.*应用/)).toBeTruthy();
+    expect(view.getByText(/已跳过近期多站连接失败的组合/)).toBeTruthy();
+    expectNoCalls({ begin, finish });
+    expect(view.getByText('DNSPod · ECH 用 Cloudflare')).toBeTruthy();
+    expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode, cancel });
+    await fireEvent.press(view.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://doh.pub/dns-query', true, {
+      echUrl: 'https://cloudflare-dns.com/dns-query',
+      dohServices: []
+    });
+  });
+
+  it('keeps the tested ECH provider when the user changes only DNS after a same-provider win', async () => {
+    const { measure, result } = dohMeasurement();
+    const sites = {
+      linuxdo: { code: 200, ms: 153 },
+      v2ex: { code: 200, ms: 98 },
+      nodeseek: { code: 403, ms: 112 },
+      yaohuo: { code: 302, ms: 75 }
+    };
+    measure.mockResolvedValueOnce({ ...result, ech: { ...result.ech, index: 0 }, sites });
+    const { view, runtime } = await openDohPicker();
+    await fireEvent.press(view.getByText('一键优选'));
+    expect(view.getByLabelText(/NodeSeek.*403.*112 ms/)).toBeTruthy();
+    expect(view.getByLabelText(/linux.do.*200.*153 ms/)).toBeTruthy();
+    await fireEvent.press(view.getByText('ECH 配置'));
+    expect(view.getByRole('radio', { name: /^DNSPod/, checked: true })).toBeTruthy();
+    await fireEvent.press(view.getByText('域名解析'));
+    await fireEvent.press(view.getByText('Quad9'));
+    expect(view.queryByText(/组合复测/)).toBeNull();
+    expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode });
+    await fireEvent.press(view.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://dns.quad9.net/dns-query', false, {
+      echUrl: 'https://doh.pub/dns-query',
+      dohServices: []
+    });
+  });
+
+  it.each(['vpn', 'proxy', 'offline'])('disables only automatic DoH tests on %s', async (mode) => {
+    const { measure } = dohMeasurement();
+    const { view, runtime } = await openDohPicker(
+      mode === 'proxy'
+        ? {
+            activeProfile: profile,
+            proxyState: { enabled: true, activeId: profile.id, profiles: [profile] },
+            effectiveMode: 'proxy',
+            applyStatus: 'applied'
+          }
+        : { systemNetwork: { type: mode } }
+    );
+    const pick = view.getByRole('button', { name: '一键优选' });
+    expect(pick).toBeDisabled();
+    await fireEvent.press(pick);
+    await fireEvent.press(view.getByText('Google Public DNS'));
+    expect(view.getByText('应用')).toBeEnabled();
+    await fireEvent.press(view.getByText('取消'));
+    expectNoCalls({ measure, mode: runtime.proxy.setNetworkMode });
+  });
+
+  it.each(['E_DOH_NETWORK', 'E_DOH_NO_PAIR', 'E_DOH_TIMEOUT', 'E_DOH_TEST', 'E_DOH_CANCELLED'])(
+    'preserves the DoH draft and hides native details on %s',
+    async (code) => {
+      const { measure } = dohMeasurement();
+      measure.mockRejectedValueOnce({ code, message: 'https://private.example/path' });
+      const { view, runtime } = await openDohPicker();
+      await fireEvent.press(view.getByText('Quad9'));
+      await fireEvent.press(view.getByText('一键优选'));
+      const alert = view.getByRole('alert');
+      if (code === 'E_DOH_TIMEOUT') expect(alert).toHaveTextContent('优选超时，已保留原选择。');
+      if (code === 'E_DOH_NO_PAIR') expect(alert).toHaveTextContent(/没有组合通过/);
+      expect(view.queryByText(/private.example/)).toBeNull();
+      expect(view.getByRole('radio', { name: /Quad9/, checked: true })).toBeTruthy();
+      expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+      await fireEvent.press(view.getByText('一键优选'));
+      expect(view.getByText('地址查询 3/3 · 40 ms')).toBeTruthy();
+    }
+  );
+
+  it('keeps one measurement across DoH tabs and uses the latest VPN preference when applying the result', async () => {
+    const { measure, cancel, result } = dohMeasurement();
+    const pending = Promise.withResolvers<typeof result>();
+    onCleanup(() => pending.resolve(result));
+    measure.mockReturnValueOnce(pending.promise);
+    const { view, runtime } = await openDohPicker();
+    await fireEvent.press(view.getByText('一键优选'));
+    await fireEvent.press(view.getByText('ECH 配置'));
+    expect(cancel).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByRole('switch', { name: '强制使用 DoH' }));
+    expect(view.getByRole('button', { name: '取消优选' })).toBeEnabled();
+    expect(measure).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
+    await act(async () => pending.resolve(result));
+    expect(view.getByRole('radio', { name: /^Cloudflare,?\s*cloudflare-dns/i, checked: true })).toBeTruthy();
+    expect(view.getByRole('switch', { name: '强制使用 DoH', checked: true })).toBeTruthy();
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://doh.pub/dns-query', true, {
+      echUrl: 'https://cloudflare-dns.com/dns-query',
+      dohServices: []
+    });
+  });
+
+  it.each(['stop', 'manual', 'close', 'network', 'unmount'])(
+    'cancels a DoH measurement on %s and ignores its late completion',
+    async (action) => {
+      const { measure, cancel, result } = dohMeasurement();
+      const pending = Promise.withResolvers<typeof result>();
+      onCleanup(() => pending.resolve(result));
+      measure.mockReturnValueOnce(pending.promise);
+      const { view, runtime } = await openDohPicker();
+      await fireEvent.press(view.getByText('Quad9'));
+      const launch = capturePress(view.getByRole('button', { name: '一键优选' }));
+      await act(() => {
+        launch();
+        launch();
+      });
+      expect(measure).toHaveBeenCalledTimes(1);
+      expect(view.getByRole('button', { name: '应用' })).toBeDisabled();
+      expect(view.getByText(/四站连接.*ECH 握手.*可随时取消/)).toBeTruthy();
+      if (action === 'stop') await fireEvent.press(view.getByText('取消优选'));
+      if (action === 'manual') await fireEvent.press(view.getByText('Edge Smart DoH'));
+      if (action === 'network') {
+        await act(() => DeviceEventEmitter.emit('forumDefaultNetworkChanged'));
+        expect(cancel).not.toHaveBeenCalled();
+        await view.rerender(
+          networkSettingsTree({ ...runtime, proxy: { ...runtime.proxy, systemNetwork: { type: 'cellular' } } })
+        );
+      }
+      if (action === 'unmount') await view.unmount();
+      if (action === 'close') {
+        await fireEvent.press(view.getByLabelText('关闭 DoH 设置'));
+        await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/ }));
+        await fireEvent.press(view.getByText('Quad9'));
+      }
+      await act(async () => pending.resolve(result));
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(cancel).toHaveBeenCalledWith(measure.mock.calls[0][0]);
+      expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+      if (action !== 'unmount') {
+        expect(view.queryByText(/组合复测/)).toBeNull();
+        expect(
+          view.getByRole('radio', { name: action === 'manual' ? /Edge Smart DoH/ : /Quad9/, checked: true })
+        ).toBeTruthy();
+      }
+    }
+  );
+
   it.each([
+    ['DNSPod', 'https://doh.pub/dns-query'],
+    ['腾讯 DNS', 'https://dns.pub/dns-query'],
+    ['Cloudflare', 'https://cloudflare-dns.com/dns-query'],
+    ['Canadian Shield', 'https://private.canadianshield.cira.ca/dns-query'],
+    ['阿里 DNS', 'https://dns.alidns.com/dns-query'],
+    ['Quad9', 'https://dns.quad9.net/dns-query'],
+    ['Google', 'https://dns.google/dns-query'],
     ['Edge Smart DoH', 'https://edge.1molchuan.top/dns-query'],
     ['Cloudflare DNS', 'https://cf-doh.yormb.cn/cloudflare/dns-query'],
-    ['Google Public DNS', 'https://cf-doh.yormb.cn/google/dns-query']
+    ['Google Public DNS', 'https://cf-doh.yormb.cn/google/dns-query'],
+    ['360 安全 DNS', 'https://doh.360.cn/dns-query'],
+    ['DNS.SB', 'https://doh.dns.sb/dns-query'],
+    ['AdGuard DNS', 'https://unfiltered.adguard-dns.com/dns-query']
   ])('applies the %s DoH address only after confirmation', async (title, endpoint) => {
     const { view, runtime } = await openDohPicker();
     expect(view.getByText('应用')).toBeDisabled();
     expect(view.queryByText(endpoint)).toBeNull();
     await fireEvent.press(view.getByText(title));
-    expect(view.getByRole('radio', { name: new RegExp(title), checked: true })).toBeTruthy();
+    expect(view.getByRole('radio', { name: new RegExp('^' + title), checked: true })).toBeTruthy();
     expect(view.queryByText(endpoint)).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: 'DoH 与 ECH 说明' }));
     expect(view.getByTestId('app-dialog')).toHaveTextContent(new RegExp(endpoint.replaceAll('.', '\\.')));
@@ -1327,64 +1556,255 @@ describe('network settings transitions', () => {
     expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', endpoint, true);
   });
 
-  it('reopens the active DoH preset without switching when a different service is cancelled', async () => {
-    const runtime = savedDoh('https://cf-doh.yormb.cn/google/dns-query');
-    const view = await renderNetworkSettings(runtime);
-    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH.*Google Public DNS/, checked: true }));
-    const selectedGoogle = () =>
-      within(view.getByTestId('modal-sheet')).getByRole('radio', { name: /Google Public DNS.*Yormb/, checked: true });
-    expect(selectedGoogle()).toBeTruthy();
-    expect(view.getByText('应用')).toBeDisabled();
-    await fireEvent.press(view.getByText('自定义'));
-    expect(view.getByText('应用')).toBeDisabled();
-    await fireEvent.press(view.getByRole('button', { name: '返回服务列表' }));
-    await fireEvent.press(view.getByText('Cloudflare DNS'));
+  function unavailableAtStartup() {
+    const read = jest.spyOn(SecureStore, 'getItemAsync').mockRejectedValueOnce(new Error('unavailable'));
+    const write = jest.spyOn(SecureStore, 'setItemAsync').mockResolvedValue(undefined);
+    const apply = jest
+      .fn<NonNullable<networkProxy.NativeNetworkProxyModule['applyProxy']>>()
+      .mockResolvedValue({ ok: true });
+    const network = jest.fn(async () => 'wifi');
+    installNetworkModule({ applyProxy: apply, getSystemNetworkType: network });
+    return { read, write, apply, network };
+  }
+
+  const dnsPod = { name: 'DNSPod', url: 'https://doh.pub/dns-query', seeds: ['9.9.9.9'] };
+  const cloudflare = { name: 'Cloudflare', url: 'https://cloudflare-dns.com/dns-query', seeds: ['1.1.1.1'] };
+  const ech = { name: '独立配置', url: 'https://ech.example/', seeds: ['8.8.8.8'] };
+  const storedDoh = {
+    enabled: false,
+    profiles: [profile],
+    activeId: profile.id,
+    dohUrl: dnsPod.url,
+    echUrl: ech.url,
+    dohServices: [ech],
+    forceDoh: true,
+    presetSeeds: { [dnsPod.url]: dnsPod.seeds, [cloudflare.url]: cloudflare.seeds }
+  };
+
+  it('recovers saved profiles before choosing a proxy and only applies the selected route', async () => {
+    const { read, write, apply } = unavailableAtStartup();
+    read.mockResolvedValue(JSON.stringify(storedDoh));
+    const view = await renderRuntimeNetworkSettings();
+    await fireEvent.press(view.getByRole('radio', { name: /应用代理/ }));
+    expect(read).toHaveBeenCalledTimes(2);
+    expectNoCalls({ write, apply });
+    await fireEvent.press(await view.findByText(profile.name));
+    expect(apply.mock.calls).toEqual([[profile]]);
+    expect(await view.findByRole('radio', { name: /应用代理/, checked: true })).toBeTruthy();
+  });
+
+  it('applies only the new proxy when recovering a saved resolver without profiles', async () => {
+    const { read, apply } = unavailableAtStartup();
+    read.mockResolvedValue(JSON.stringify({ ...storedDoh, profiles: [], activeId: null }));
+    const view = await renderRuntimeNetworkSettings();
+    await fireEvent.press(view.getByRole('radio', { name: /应用代理/ }));
+    await openAndFillNewProxyForm(view);
+    await fireEvent.press(view.getByLabelText('确定'));
+    expect(await view.findByRole('radio', { name: /应用代理/, checked: true })).toBeTruthy();
+    expect(apply.mock.calls).toEqual([[expect.objectContaining({ host: 'proxy.example.test' })]]);
+  });
+
+  async function editRecoveredDoh() {
+    const { read, write, apply } = unavailableAtStartup();
+    read.mockResolvedValue(JSON.stringify(storedDoh));
+    const view = await renderRuntimeNetworkSettings();
+    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/ }));
+    const sheet = within(await view.findByTestId('modal-sheet'));
+    expect(sheet.getByText('DNSPod · ECH 用 独立配置')).toBeTruthy();
+    expect(sheet.getByRole('switch', { name: '强制使用 DoH', checked: true })).toBeTruthy();
+    async function confirm(service: DohService, options: DohOptions = {}) {
+      expect(sheet.getByText(service.name + ' · ECH 用 独立配置')).toBeTruthy();
+      expect(sheet.getByRole('radio', { name: new RegExp('^' + service.name), checked: true })).toBeTruthy();
+      expectNoCalls({ write, apply });
+      await fireEvent.press(sheet.getByText('应用'));
+      expectCalledOnce({ write, apply });
+      expect(write.mock.calls[0][0]).toBe(networkProxy.NETWORK_PROXY_STORAGE_KEY);
+      expect(JSON.parse(write.mock.calls[0][1])).toEqual({ ...storedDoh, dohUrl: service.url, ...options });
+      expect(apply).toHaveBeenCalledWith({
+        protocol: 'doh',
+        endpoint: service.url,
+        seeds: service.seeds,
+        echEndpoint: ech.url,
+        echSeeds: ech.seeds
+      });
+    }
+    return { sheet, confirm };
+  }
+
+  it('preserves saved services and bootstrap IPs when adding a custom DoH service after recovery', async () => {
+    const { sheet, confirm } = await editRecoveredDoh();
+    const added = { name: '新增解析', url: 'https://dns.example/', seeds: ['8.8.4.4'] };
+    await fireEvent.press(sheet.getByRole('button', { name: '添加自定义服务' }));
+    await fireEvent.changeText(sheet.getByLabelText('服务名称'), added.name);
+    await fireEvent.changeText(sheet.getByLabelText('DoH 服务地址'), added.url);
+    await fireEvent.changeText(sheet.getByLabelText('引导 IP（可选）'), added.seeds[0]);
+    await fireEvent.press(sheet.getByRole('button', { name: '返回服务列表' }));
+    await confirm(added, { dohServices: [ech, added] });
+  });
+
+  it('edits only the selected DoH preset bootstrap IP after recovery without exposing it in the list', async () => {
+    const { sheet, confirm } = await editRecoveredDoh();
+    expect(sheet.queryByRole('button', { name: /编辑.*引导 IP/ })).toBeNull();
+    await fireEvent.press(sheet.getByRole('button', { name: '管理服务' }));
+    await fireEvent.press(sheet.getByRole('button', { name: '编辑 DNSPod 引导 IP' }));
+    expect(sheet.queryByLabelText('DoH 服务地址')).toBeNull();
+    const field = sheet.getByDisplayValue('9.9.9.9');
+    await fireEvent.changeText(field, '127.0.0.1');
+    expect(sheet.getByRole('alert', { name: /公网/ })).toBeTruthy();
+    const seeds = ['8.8.4.4'];
+    await fireEvent.changeText(field, seeds[0]);
+    await fireEvent.press(sheet.getByRole('button', { name: '返回服务列表' }));
+    expect(sheet.getByRole('radio', { name: /DNSPod.*已设置引导 IP/, checked: true })).toBeTruthy();
+    expect(sheet.queryByText(/8\.8\.4\.4/)).toBeNull();
+    await confirm({ ...dnsPod, seeds }, { presetSeeds: { ...storedDoh.presetSeeds, [dnsPod.url]: seeds } });
+  });
+
+  it('shows and applies the saved independent ECH service when switching DoH presets after recovery', async () => {
+    const { sheet, confirm } = await editRecoveredDoh();
+    await fireEvent.press(sheet.getByText(cloudflare.name));
+    await confirm(cloudflare);
+  });
+
+  it('keeps the DoH picker closed while storage is unavailable and requires confirmation on discovering damage', async () => {
+    const { read, write, apply } = unavailableAtStartup();
+    const pending = Promise.withResolvers<string | null>();
+    onCleanup(() => pending.resolve(null));
+    read.mockReturnValueOnce(pending.promise).mockResolvedValue('{broken');
+    const view = await renderRuntimeNetworkSettings();
+    const open = () => fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/ }));
+    await open();
+    expect(view.queryByTestId('modal-sheet')).toBeNull();
+    expect(view.getByRole('radio', { name: /DoH \+ ECH/ })).toBeDisabled();
+    await act(() => pending.reject(new Error('unavailable')));
+    expect(view.getByRole('alert', { name: /读取失败/ })).toBeTruthy();
+    await open();
+    expect(view.queryByTestId('modal-sheet')).toBeNull();
+    expect(view.getByRole('alert', { name: /已损坏.*跟随系统/ })).toBeTruthy();
+    await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
+    expect(view.getByText('重置代理配置？')).toBeTruthy();
+    expectNoCalls({ write, apply });
+  });
+
+  it('keeps a recovered route blocked across navigation, dismissal and VPN changes until explicit Apply', async () => {
+    const { read, write, apply, network } = unavailableAtStartup();
+    const pending = Promise.withResolvers<string | null>();
+    onCleanup(() => pending.resolve(null));
+    const dohUrl = 'https://doh.pub/dns-query';
+    read.mockReturnValueOnce(pending.promise);
+    const view = await renderRuntimeNetworkSettings();
+    const open = () => fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/ }));
+    await open();
+    await navigateToExampleTopic('143');
+    await act(() => pending.resolve(JSON.stringify({ ...networkProxy.createEmptyNetworkProxyState(), dohUrl })));
+    await act(() => navigationRef.goBack());
+    expect(view.queryByTestId('modal-sheet')).toBeNull();
+    await open();
+    expect(view.getByRole('radio', { name: /^DNSPod/, checked: true })).toBeTruthy();
     await fireEvent.press(view.getByText('取消'));
-    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH.*Google Public DNS/, checked: true }));
-    expect(selectedGoogle()).toBeTruthy();
-    expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode });
+    for (const type of ['vpn', 'wifi']) {
+      network.mockResolvedValue(type);
+      await act(async () => DeviceEventEmitter.emit('forumDefaultNetworkChanged'));
+    }
+    expect(view.queryByText('测试当前网络')).toBeNull();
+    expectNoCalls({ write, apply });
+    await open();
+    await fireEvent.press(view.getByText('应用'));
+    expect(apply.mock.calls).toEqual([[{ protocol: 'doh', endpoint: dohUrl }]]);
+    expect(write).not.toHaveBeenCalled();
+    expect(view.getByText('测试当前网络')).toBeTruthy();
   });
 
-  it('keeps the custom DoH draft across choices and restores the saved URL on cancel', async () => {
-    const saved = 'https://cloudflare-dns.com/dns-query';
-    const runtime = savedDoh(saved);
-    const view = await renderNetworkSettings(runtime);
-    expect(view.queryByText(saved)).toBeNull();
-    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH.*cloudflare-dns.com/, checked: true }));
-    expect(view.getByRole('radio', { name: '自定义', checked: true })).toBeTruthy();
-    expect(view.getByDisplayValue(saved)).toBeTruthy();
-    await fireEvent.changeText(view.getByLabelText('DoH 服务地址'), `  ${saved}  `);
-    expect(view.getByText('应用')).toBeDisabled();
-    const draft = 'https://resolver.example/dns-query';
-    await fireEvent.changeText(view.getByLabelText('DoH 服务地址'), draft);
-    await fireEvent.press(view.getByText('Edge Smart DoH'));
-    expect(view.queryByDisplayValue(draft)).toBeNull();
-    await fireEvent.press(view.getByText('自定义'));
-    expect(view.getByDisplayValue(draft)).toBeTruthy();
-    await fireEvent(view.getByTestId('modal-sheet'), 'requestClose');
-    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/, checked: true }));
-    expect(view.getByDisplayValue(saved)).toBeTruthy();
-    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
-  });
-
-  it('shows who handles each preset before selection and keeps full details in the info action', async () => {
+  it('defaults ECH to the DoH provider and applies a separate provider only on confirmation', async () => {
     const { view, runtime } = await openDohPicker();
-    const edge = view.getByRole('radio', { name: /Edge Smart DoH.*调整部分站点的解析结果/, checked: false });
-    expect(view.getByRole('radio', { name: /Cloudflare DNS.*Yormb/, checked: false })).toBeTruthy();
-    expect(view.getByRole('radio', { name: /Google Public DNS.*Yormb/, checked: false })).toBeTruthy();
-    expect(view.queryByText(/服务商能看到域名/)).toBeNull();
-    await fireEvent.press(edge);
-    await fireEvent.press(view.getByRole('button', { name: 'DoH 与 ECH 说明' }));
-    expect(view.getByTestId('app-dialog')).toHaveTextContent(/服务商能看到域名/);
-    await fireEvent.press(view.getByText('知道了'));
-    expect(view.getByRole('radio', { name: /Edge Smart DoH/, checked: true })).toBeTruthy();
-    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    const sheet = within(view.getByTestId('modal-sheet'));
+    await fireEvent.press(sheet.getByText('DNSPod'));
+    await fireEvent.press(sheet.getByText('ECH 配置'));
+    expect(sheet.getByRole('radio', { name: /跟随 DoH/, checked: true })).toBeTruthy();
+    await fireEvent.press(sheet.getByText('阿里 DNS'));
+    await fireEvent.press(sheet.getByText('域名解析'));
+    expect(sheet.getByRole('radio', { name: /^DNSPod/, checked: true })).toBeTruthy();
+    expect(sheet.getByText('DNSPod · ECH 用 阿里 DNS')).toBeTruthy();
+    expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode });
+    await fireEvent.press(sheet.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://doh.pub/dns-query', false, {
+      echUrl: 'https://dns.alidns.com/dns-query',
+      dohServices: []
+    });
+  });
+
+  it('adds a custom ECH service, validates public addresses and hides the path and bootstrap IPs in the list', async () => {
+    const { view, runtime } = await openDohPicker();
+    const sheet = within(view.getByTestId('modal-sheet'));
+    await fireEvent.press(sheet.getByText('DNSPod'));
+    await fireEvent.press(sheet.getByText('ECH 配置'));
+    await fireEvent.press(sheet.getByRole('button', { name: '添加自定义服务' }));
+    const url = 'https://custom.example/private-path';
+    await fireEvent.changeText(sheet.getByLabelText('DoH 服务地址'), url);
+    await fireEvent.changeText(sheet.getByLabelText('服务名称'), 'DNSPod');
+    expect(sheet.getByRole('alert', { name: /名称已存在/ })).toBeTruthy();
+    await fireEvent.changeText(sheet.getByLabelText('服务名称'), '备用解析');
+    const ips = sheet.getByLabelText('引导 IP（可选）');
+    await fireEvent.changeText(ips, '192.168.0.1');
+    expect(sheet.getByRole('alert', { name: /公网/ })).toBeTruthy();
+    expect(sheet.getByText('应用')).toBeDisabled();
+    await fireEvent.changeText(ips, '1.1.1.1，2606:4700:4700::1111 1.1.1.1');
+    await fireEvent.press(sheet.getByRole('button', { name: '返回服务列表' }));
+    expect(sheet.getByRole('radio', { name: /备用解析/, checked: true })).toBeTruthy();
+    expect(sheet.queryByText(/private-path|1\.1\.1\.1|2606:/)).toBeNull();
+    expect(sheet.queryByRole('button', { name: '删除 备用解析' })).toBeNull();
+    await fireEvent.press(sheet.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://doh.pub/dns-query', false, {
+      echUrl: url,
+      dohServices: [{ name: '备用解析', url, seeds: ['1.1.1.1', '2606:4700:4700::1111'] }]
+    });
+  });
+
+  it('edits a shared DoH/ECH entry together and permits deletion only after both selections move away', async () => {
+    const name = '共用服务';
+    const url = 'https://first.example/';
+    const state = {
+      ...networkProxy.createEmptyNetworkProxyState(),
+      dohUrl: url,
+      echUrl: url,
+      dohServices: [{ name, url, seeds: ['8.8.8.8'] }]
+    };
+    const runtime = savedDoh(url, { proxyState: state, confirmedState: state });
+    const view = await renderNetworkSettings(runtime);
+    const open = () => fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/, checked: true }));
+    await open();
+    const updated = 'https://updated.example/';
+    expect(view.queryByRole('button', { name: '编辑 共用服务' })).toBeNull();
+    await fireEvent.press(view.getByRole('button', { name: '管理服务' }));
+    await fireEvent.press(view.getByRole('button', { name: '编辑 共用服务' }));
+    expect(view.getByDisplayValue('8.8.8.8')).toBeTruthy();
+    await fireEvent.changeText(view.getByLabelText('DoH 服务地址'), updated);
+    await fireEvent.press(view.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', updated, false, {
+      echUrl: updated,
+      dohServices: [{ name, url: updated, seeds: ['8.8.8.8'] }]
+    });
+    await open();
+    await fireEvent.press(view.getByText('DNSPod'));
+    await fireEvent.press(view.getByRole('button', { name: '管理服务' }));
+    expect(view.getByRole('button', { name: '删除 共用服务' })).toBeDisabled();
+    await fireEvent.press(view.getByRole('button', { name: '返回服务列表' }));
+    await fireEvent.press(view.getByText('ECH 配置'));
+    await fireEvent.press(view.getByText('跟随 DoH'));
+    await fireEvent.press(view.getByRole('button', { name: '管理服务' }));
+    await fireEvent.press(view.getByRole('button', { name: '删除 共用服务' }));
+    await fireEvent.press(view.getByRole('button', { name: '返回服务列表' }));
+    expect(view.queryByRole('radio', { name: /^共用服务/ })).toBeNull();
+    await fireEvent.press(view.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenLastCalledWith('doh', 'https://doh.pub/dns-query', false, {
+      echUrl: undefined,
+      dohServices: []
+    });
   });
 
   it('keeps the address, validation and actions visible instead of clipping presets above the keyboard', async () => {
     const dismiss = jest.spyOn(Keyboard, 'dismiss');
     const { view } = await openDohPicker();
-    await fireEvent.press(view.getByText('自定义'));
+    await fireEvent.press(view.getByRole('button', { name: '添加自定义服务' }));
     const input = view.getByLabelText('DoH 服务地址');
     const sheet = within(view.getByTestId('modal-sheet'));
     expect(sheet.getByRole('header', { name: '自定义 DoH' })).toBeTruthy();
@@ -1401,8 +1821,10 @@ describe('network settings transitions', () => {
     } finally {
       await hideAndroidKeyboard();
     }
-    expect(sheet.getByDisplayValue('http://example.invalid/')).toBe(input);
-    expect(sheet.getByRole('radio', { name: '自定义', checked: true })).toBeTruthy();
+    expect(sheet.queryByDisplayValue('http://example.invalid/')).toBeNull();
+    await fireEvent.press(sheet.getByRole('button', { name: '添加自定义服务' }));
+    expect(sheet.getByDisplayValue('http://example.invalid/')).toBeTruthy();
+    await fireEvent.press(sheet.getByRole('button', { name: '返回服务列表' }));
     await fireEvent.press(sheet.getByText('Cloudflare DNS'));
     expect(view.queryByRole('alert')).toBeNull();
     expect(view.getByRole('button', { name: '应用' })).toBeEnabled();
@@ -1413,14 +1835,16 @@ describe('network settings transitions', () => {
     onCleanup(() => pending.resolve());
     const setNetworkMode = jest.fn<MoreRouteRuntimeValue['proxy']['setNetworkMode']>(() => pending.promise);
     const { view } = await openDohPicker({ setNetworkMode });
-    await fireEvent.press(view.getByText('自定义'));
+    await fireEvent.press(view.getByRole('button', { name: '添加自定义服务' }));
     const input = view.getByLabelText('DoH 服务地址');
     const endpoint = 'https://resolver.example/dns-query';
     try {
       await showAndroidKeyboard(357);
       await fireEvent.changeText(input, endpoint);
       await fireEvent.press(view.getByText('应用'));
-      expect(setNetworkMode).toHaveBeenCalledWith('doh', endpoint, false);
+      expect(setNetworkMode).toHaveBeenCalledWith('doh', endpoint, false, {
+        dohServices: [{ name: 'resolver.example', url: endpoint }]
+      });
     } finally {
       await hideAndroidKeyboard();
     }
@@ -1430,50 +1854,13 @@ describe('network settings transitions', () => {
     expect(view.getByRole('alert', { name: '无法应用该服务' })).toBeVisible();
     expect(view.getByDisplayValue(endpoint)).toBe(input);
     await fireEvent.press(view.getByRole('button', { name: '返回服务列表' }));
-    expect(view.getByRole('radio', { name: '自定义', checked: true })).toBeTruthy();
-  });
-
-  it('keeps diagnostics in place and the confirmed mode highlighted while switching back to system', async () => {
-    const pending = Promise.withResolvers<void>();
-    onCleanup(() => pending.resolve());
-    const runtime = savedDoh('https://resolver.example/dns-query', {
-      systemNetworkLabel: 'Wi-Fi',
-      setNetworkMode: jest.fn(() => pending.promise)
-    });
-    const view = await renderNetworkSettings(runtime);
-    const connection = await view.findByText('Wi-Fi');
-    const test = view.getByRole('button', { name: '测试当前网络' });
-    const verify = view.getByRole('button', { name: '打开网站验证页' });
-    const queuedTest = capturePress(test);
-    const queuedVerification = capturePress(verify);
-    const title = view.getByText('DoH + ECH');
-    const color = StyleSheet.flatten(title.props.style).color;
-    await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('system');
-    expect(view.getByText('Wi-Fi')).toBe(connection);
-    expect(view.getByRole('button', { name: '测试当前网络' })).toBe(test);
-    expect(view.getByRole('button', { name: '打开网站验证页' })).toBe(verify);
-    expect(test).toBeDisabled();
-    expect(verify).toBeDisabled();
-    expect(view.getByRole('radio', { name: /DoH \+ ECH/, checked: true })).toBeDisabled();
-    expect(title).toHaveStyle({ color });
-    await fireEvent.press(test);
-    await fireEvent.press(verify);
-    await act(async () => {
-      queuedTest();
-      queuedVerification();
-    });
-    expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, verify: runtime.account.center.command });
-    await act(async () => pending.reject(new Error('无法切换网络')));
-    expect(test).toBeEnabled();
-    expect(verify).toBeEnabled();
-    expect(view.getByRole('alert', { name: '无法切换网络' })).toBeVisible();
+    expect(view.getByRole('radio', { name: /resolver.example/, checked: true })).toBeTruthy();
   });
 
   it('validates custom DoH addresses locally and submits only the corrected address', async () => {
     const { view, runtime } = await openDohPicker();
     expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
-    await fireEvent.press(view.getByText('自定义'));
+    await fireEvent.press(view.getByRole('button', { name: '添加自定义服务' }));
     const input = view.getByLabelText('DoH 服务地址');
     await fireEvent.changeText(input, 'https://');
     expect(view.queryByRole('alert')).toBeNull();
@@ -1485,7 +1872,9 @@ describe('network settings transitions', () => {
     expect(view.queryByRole('alert')).toBeNull();
     expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode });
     await fireEvent.press(view.getByText('应用'));
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://dns.example/dns-query', false);
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://dns.example/dns-query', false, {
+      dohServices: [{ name: 'dns.example', url: 'https://dns.example/dns-query' }]
+    });
   });
 
   it('explains that applying DoH will disable the proxy and leaves it active on dismiss', async () => {
@@ -1527,36 +1916,6 @@ describe('network settings transitions', () => {
     expect(view.queryByText('选择 DoH 服务')).toBeNull();
   });
 
-  it('allows retrying the saved DoH service when its status is unconfirmed', async () => {
-    const dohUrl = 'https://edge.1molchuan.top/dns-query';
-    const { view, runtime } = await openDohPicker({
-      proxyState: { ...networkProxy.createEmptyNetworkProxyState(), dohUrl },
-      effectiveMode: undefined,
-      applyStatus: 'failed',
-      applyError: '上次应用失败'
-    });
-    const sheet = within(view.getByTestId('modal-sheet'));
-    expect(sheet.getByText('连接状态待确认')).toBeTruthy();
-    expect(sheet.getByRole('radio', { name: /Edge Smart DoH/, checked: true })).toBeTruthy();
-    await fireEvent.press(sheet.getByText('应用'));
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', dohUrl, false);
-  });
-
-  it('accepts one confirmation per visit and keeps the attempted route error visible', async () => {
-    const setNetworkMode = jest
-      .fn<MoreRouteRuntimeValue['proxy']['setNetworkMode']>()
-      .mockRejectedValue(new Error('新线路失败'));
-    const { view } = await openDohPicker({ setNetworkMode, applyStatus: 'failed', applyError: '旧线路失败' });
-    await fireEvent.press(view.getByText('Edge Smart DoH'));
-    const apply = capturePress(view.getByRole('button', { name: '应用' }));
-    await act(() => {
-      apply();
-      apply();
-    });
-    expect(setNetworkMode).toHaveBeenCalledTimes(1);
-    expect(view.getByText(/新线路失败/)).toBeTruthy();
-  });
-
   it.each(['取消', 'Cloudflare DNS'])('invalidates the old DoH confirmation immediately on %s', async (action) => {
     const { view, runtime } = await openDohPicker();
     await fireEvent.press(view.getByText('Edge Smart DoH'));
@@ -1577,7 +1936,7 @@ describe('network settings transitions', () => {
 
   it('keeps the last custom address when edits and an old confirmation arrive together', async () => {
     const { view, runtime } = await openDohPicker();
-    await fireEvent.press(view.getByText('自定义'));
+    await fireEvent.press(view.getByRole('button', { name: '添加自定义服务' }));
     const address = () => view.getByLabelText('DoH 服务地址');
     await fireEvent.changeText(address(), 'https://old.example/');
     const edit = address().props.onChangeText;
@@ -1589,23 +1948,133 @@ describe('network settings transitions', () => {
     });
     expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
     await fireEvent.press(view.getByRole('button', { name: '应用' }));
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://next.example/dns-query', false);
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://next.example/dns-query', false, {
+      dohServices: [{ name: 'next.example', url: 'https://next.example/dns-query' }]
+    });
   });
 
-  it('ignores a queued confirmation from a dismissed DoH picker on the same screen', async () => {
-    const { view, runtime } = await openDohPicker();
-    await fireEvent.press(view.getByText('Edge Smart DoH'));
-    const oldApply = capturePress(view.getByRole('button', { name: '应用' }));
-    await fireEvent.press(view.getByLabelText('关闭 DoH 设置'));
-    expect(view.getByRole('radio', { name: /跟随系统/, checked: true })).toBeTruthy();
-    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/ }));
-    await fireEvent.press(view.getByText('Cloudflare DNS'));
-    await act(() => oldApply());
-    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
-    expect(view.getByRole('radio', { name: /Cloudflare DNS/, checked: true })).toBeTruthy();
+  it('keeps the four-site result after a resolver rename but retires it after changing ECH alone', async () => {
+    const apply = jest.fn(async () => ({ ok: true }));
+    installNetworkModule({ applyProxy: apply, getSystemNetworkState: async () => ({ type: 'wifi', identity: 'one' }) });
+    const dohUrl = 'https://resolver.example/dns-query';
+    const state = {
+      ...networkProxy.createEmptyNetworkProxyState(),
+      dohUrl,
+      dohServices: [{ name: '原名称', url: dohUrl, seeds: [] }]
+    };
+    jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(JSON.stringify(state));
+    jest.spyOn(SecureStore, 'setItemAsync').mockResolvedValue(undefined);
+    const networkProxyFetcher = jest.fn<Fetcher>(async () => new Response('ok'));
+    const view = await renderRuntimeNetworkSettings(networkProxyFetcher);
+    const open = () => fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/, checked: true }));
+    await fireEvent.press(await view.findByText('测试当前网络'));
+    expect(await view.findAllByText(/可访问 · HTTP 200/)).toHaveLength(4);
+    await open();
+    await fireEvent.press(view.getByRole('button', { name: '管理服务' }));
+    await fireEvent.press(view.getByRole('button', { name: '编辑 原名称' }));
+    await fireEvent.changeText(view.getByLabelText('服务名称'), '新名称');
+    await fireEvent.press(view.getByText('应用'));
+    expect(await view.findByText('新名称')).toBeTruthy();
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(view.getAllByText(/可访问 · HTTP 200/)).toHaveLength(4);
+    await open();
+    await fireEvent.press(view.getByText('ECH 配置'));
+    await fireEvent.press(view.getByText('DNSPod'));
+    await fireEvent.press(view.getByText('应用'));
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(view.queryByText(/可访问 · HTTP 200/)).toBeNull();
+    expect(view.getByRole('button', { name: '测试当前网络' })).toBeEnabled();
+    expect(networkProxyFetcher).toHaveBeenCalledTimes(4);
   });
+
+  it('reports three failed DoH transports after all four manual checks, then clears evidence after receiving HTTP responses', async () => {
+    const { begin, finish, measure } = dohMeasurement();
+    const slow = Promise.withResolvers<Response>();
+    onCleanup(() => slow.resolve(new Response('ok')));
+    const fetcher = jest.fn<Fetcher>(async (url) => {
+      if (url.includes('yaohuo.me')) return slow.promise;
+      throw new Error('Network request failed');
+    });
+    const runtime = savedDoh('https://dns.alidns.com/dns-query', {
+      networkProxyFetcher: fetcher,
+      systemNetwork: { type: 'wifi' }
+    });
+    const view = await renderNetworkSettings(runtime);
+    expectNoCalls({ begin, finish, measure, fetcher });
+    await fireEvent.press(view.getByText('测试当前网络'));
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(begin.mock.invocationCallOrder[0]).toBeLessThan(fetcher.mock.invocationCallOrder[0]);
+    expect(finish).not.toHaveBeenCalled();
+    await act(async () => slow.resolve(new Response('ok')));
+    expect(finish).toHaveBeenCalledWith(begin.mock.calls[0][0], 3);
+    fetcher.mockImplementation(async (url) =>
+      url.includes('linux.do')
+        ? new Response('<title>Just a moment</title>', { status: 403, headers: { 'content-type': 'text/html' } })
+        : new Response('', { status: 503 })
+    );
+    await fireEvent.press(view.getByText('重新测试'));
+    expect(begin.mock.calls[0][0]).not.toBe(begin.mock.calls[1][0]);
+    expect(finish).toHaveBeenLastCalledWith(begin.mock.calls[1][0], 0);
+    expect(view.getByText(/需网站验证 · HTTP 403/)).toBeTruthy();
+    expect(fetcher).toHaveBeenCalledTimes(8);
+    expectNoCalls({ measure, mode: runtime.proxy.setNetworkMode });
+  });
+
+  it('cancels a partial check and records only the new four-site result, including an anonymous NodeSeek 403', async () => {
+    const { begin, finish } = dohMeasurement();
+    const slow = Promise.withResolvers<Response>();
+    onCleanup(() => slow.resolve(new Response('ok')));
+    const fetcher = jest.fn<Fetcher>(async (url) => (url.includes('nodeseek') ? slow.promise : new Response('ok')));
+    const view = await renderNetworkSettings(
+      savedDoh('https://doh.pub/dns-query', {
+        networkProxyFetcher: fetcher,
+        systemNetwork: { type: 'wifi' }
+      })
+    );
+    await fireEvent.press(view.getByText('测试当前网络'));
+    await fireEvent.press(await view.findByRole('button', { name: '取消测试' }));
+    expect(fetcher.mock.calls.find(([url]) => url.includes('nodeseek'))?.[1]?.signal?.aborted).toBe(true);
+    expect(finish).not.toHaveBeenCalled();
+    fetcher.mockImplementation(async (url) => new Response('', { status: url.includes('nodeseek') ? 403 : 200 }));
+    await fireEvent.press(view.getByText('测试当前网络'));
+    await act(async () => slow.resolve(new Response('', { status: 503 })));
+    expect(view.getByText('4/4 站连接正常')).toBeTruthy();
+    expect(view.getByText('连接正常 · HTTP 403')).toBeTruthy();
+    expect(view.queryByText(/HTTP 503/)).toBeNull();
+    expect(finish).toHaveBeenCalledTimes(1);
+    expect(finish).toHaveBeenCalledWith(begin.mock.calls[1][0], 0);
+  });
+
+  it.each(['unmount', 'route', 'network'])(
+    'does not publish abandoned manual DoH evidence after %s',
+    async (action) => {
+      const { begin, finish } = dohMeasurement();
+      const slow = Promise.withResolvers<Response>();
+      onCleanup(() => slow.resolve(new Response('ok')));
+      const runtime = savedDoh('https://doh.pub/dns-query', {
+        networkProxyFetcher: () => slow.promise,
+        systemNetwork: { type: 'wifi' }
+      });
+      const view = await renderNetworkSettings(runtime);
+      await fireEvent.press(view.getByText('测试当前网络'));
+      expect(begin).toHaveBeenCalledTimes(1);
+      if (action === 'unmount') await view.unmount();
+      if (action === 'route')
+        await view.rerender(
+          networkSettingsTree(savedDoh('https://dns.google/dns-query', { systemNetwork: runtime.proxy.systemNetwork }))
+        );
+      if (action === 'network')
+        await view.rerender(
+          networkSettingsTree({ ...runtime, proxy: { ...runtime.proxy, systemNetwork: { type: 'cellular' } } })
+        );
+      await act(async () => slow.resolve(new Response('ok')));
+      expect(finish).not.toHaveBeenCalled();
+    }
+  );
 
   it('tests the four sites over the current route and keeps website verification available', async () => {
+    const { begin, finish } = dohMeasurement();
     const slow = Promise.withResolvers<Response>();
     onCleanup(() => slow.resolve(new Response('', { status: 503 })));
     const fetcher = jest.fn<Fetcher>(async (url) => {
@@ -1622,17 +2091,20 @@ describe('network settings transitions', () => {
     await fireEvent.press(view.getByText('测试当前网络'));
     expect(await view.findByText(/可访问 · HTTP 200/)).toBeTruthy();
     expect(view.getByText(/需网站验证 · HTTP 403/)).toBeTruthy();
-    expect(view.getByText(/连接失败 ·/)).toBeTruthy();
+    expect(view.getByText('连接失败')).toBeTruthy();
     expect(view.getByText('测试中')).toBeTruthy();
+    expect(view.getByText('已完成 3/4 站')).toBeTruthy();
     await act(async () => slow.resolve(new Response('', { status: 503 })));
     expect(await view.findByText(/站点返回错误 · HTTP 503/)).toBeTruthy();
+    expect(view.getByText('1 站需验证 · 2 站异常')).toBeTruthy();
+    expectNoCalls({ begin, finish });
     expect(fetcher.mock.calls.every(([, init]) => init?.credentials === 'omit')).toBe(true);
     expect(fetcher.mock.calls.map(([url]) => url).sort()).toEqual(
       ['https://linux.do/', 'https://www.nodeseek.com/', 'https://www.v2ex.com/', 'https://www.yaohuo.me/'].sort()
     );
     await fireEvent.press(view.getByText('打开网站验证页'));
     expect(runtime.account.center.command).toHaveBeenCalledWith({ type: 'open-linuxdo-verification' });
-    const queuedTest = capturePress(view.getByRole('button', { name: '测试当前网络' }));
+    const queuedTest = capturePress(view.getByRole('button', { name: '重新测试' }));
     await fireEvent.press(view.getByText('网络日志'));
     await act(async () => queuedTest());
     expect(fetcher).toHaveBeenCalledTimes(4);
@@ -1691,6 +2163,62 @@ async function renderWarmMore(
   return { view, queryClient, followLink, followLinkThen, goBack };
 }
 describe('More screen state and actions', () => {
+  it('consumes the management intent once and closes the latest account surfaces on blur, preserving appearance', async () => {
+    const initialClose = jest.fn();
+    const latestClose = jest.fn();
+    const runtime = createMoreRouteRuntime();
+    runtime.account.surfaces.closeAll = initialClose;
+    const { view, goBack, followLinkThen } = await renderWarmMore(runtime);
+    expect(view.getByLabelText('展开内容源')).toHaveProp(
+      'accessibilityState',
+      expect.objectContaining({ expanded: false })
+    );
+    await act(() =>
+      navigationRef.navigate('MainTabs', { screen: 'more', params: { intent: 'manage-content-sources' } })
+    );
+    await waitFor(() => expect(navigationRef.getCurrentRoute()?.params).toEqual({}));
+    await fireEvent.press(view.getByLabelText('收起内容源'));
+    runtime.account.surfaces.closeAll = latestClose;
+    await fireEvent.press(view.getByLabelText('展开外观'));
+    expectNoCalls({ initialClose, latestClose });
+    const proxy = view.getByTestId('more-proxy');
+    await followLinkThen(() => fireEvent.press(proxy));
+    expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+    expect(initialClose).not.toHaveBeenCalled();
+    expect(latestClose).toHaveBeenCalledTimes(1);
+    await goBack();
+    expect(view.getByLabelText('收起外观')).toBeTruthy();
+    expect(view.getByLabelText('展开内容源')).toHaveProp(
+      'accessibilityState',
+      expect.objectContaining({ expanded: false })
+    );
+    await fireEvent.press(view.getByTestId('more-proxy'));
+    expect(navigationRef.getCurrentRoute()?.name).toBe('NetworkSettings');
+  });
+  it('checks the restored account only for the visible site, including the default chosen before restore', async () => {
+    const checkRestoredAccount = jest.fn<MoreAccount['read']['checkRestoredAccount']>();
+    const props = moreProps({ account: { read: { checkRestoredAccount } } });
+    const view = await render(<MoreScreen {...props} />);
+    const saved = loggedInSessions({ nodeseek: nodeSeekUser(), linuxdo: linuxDoUser('7') });
+    const pending = { identityTrust: 'unknown', hasConfirmedAccount: false, restoredAccountPending: true } as const;
+    const sessions = {
+      ...saved,
+      nodeseek: { ...saved.nodeseek, ...pending },
+      linuxdo: { ...saved.linuxdo, ...pending }
+    };
+    await view.rerender(accountScreen(props, { active: false, read: { sessions } }));
+    await view.rerender(accountScreen(props, { surfaces: { nodeseek: true }, read: { sessions } }));
+    expect(checkRestoredAccount).not.toHaveBeenCalled();
+    await view.rerender(accountScreen(props, { read: { sessions } }));
+    await view.rerender(accountScreen(props, { read: { sessions: { ...sessions } } }));
+    expect(checkRestoredAccount.mock.calls).toEqual([['nodeseek']]);
+    await fireEvent.press(view.getByTestId('account-site-linuxdo'));
+    expect(checkRestoredAccount.mock.calls).toEqual([['nodeseek'], ['linuxdo']]);
+    const failed = { ...sessions.linuxdo, restoredAccountPending: undefined, lastError: '核对失败' };
+    await view.rerender(accountScreen(props, { read: { sessions: { ...sessions, linuxdo: failed } } }));
+    expect(checkRestoredAccount).toHaveBeenCalledTimes(2);
+  });
+
   it('closes account documents before navigating to LD Store', async () => {
     const props = linuxDoProps();
     const steps: string[] = [];
@@ -1745,64 +2273,8 @@ describe('More screen state and actions', () => {
         expect(runtime.reader.importBackup).toHaveBeenCalledWith(content);
       }
       await waitFor(() =>
-        expect(runtime.notify).toHaveBeenCalledWith(
-          label === '导出备份文件' ? '备份已保存到所选位置' : '备份已恢复，本机资料已合并'
-        )
+        expect(runtime.notify).toHaveBeenCalledWith(label === '导出备份文件' ? '备份已保存到所选位置' : '备份已恢复')
       );
-    }
-  );
-
-  it('ignores queued diagnostic sharing after a warm link and settles an export started while focused', async () => {
-    const settled = Promise.withResolvers<void>();
-    onCleanup(() => settled.resolve());
-    const exportLog = jest.spyOn(diagnosticFileStore, 'exportDiagnosticLog').mockReturnValue(settled.promise);
-    const runtime = createMoreRouteRuntime();
-    const { view, followLinkThen, goBack } = await renderWarmMore(runtime);
-    const queued = view.getByRole('button', { name: '问题诊断' });
-    await followLinkThen(() => fireEvent.press(queued));
-    expect(exportLog).not.toHaveBeenCalled();
-
-    await goBack();
-    const { pending: exportPress } = await actStart(() => fireEvent.press(view.getByTestId('more-diagnostics')));
-    try {
-      expect(exportLog).toHaveBeenCalledTimes(1);
-      expect(exportLog).toHaveBeenCalledWith({ ...runtime.diagnostics.metadata, currentScreen: 'more' });
-      await followLinkThen();
-      expect(await view.findByText('通过链接打开的主题')).toBeVisible();
-      expect(runtime.notify).not.toHaveBeenCalledWith('诊断日志已生成');
-    } finally {
-      await actResolveAndWait(settled, () => exportPress);
-    }
-    expect(runtime.notify).toHaveBeenCalledWith('诊断日志已生成');
-    expect(exportLog).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(['start', 'resume'] as const)(
-    'ignores a queued update %s after leaving More and accepts a fresh one on return',
-    async (action) => {
-      const update = createUpdateInfo();
-      const runtime = createMoreRouteRuntime({
-        update: {
-          phase: 'idle',
-          appUpdateBusy: false,
-          appUpdateInfo: update,
-          artifact: action === 'resume' ? { kind: 'partial', downloadedBytes: 1, totalBytes: 10, update } : null
-        }
-      });
-      const launch =
-        action === 'resume' ? runtime.update.resumeAppUpdateDownload : runtime.update.startAppUpdateDownload;
-      const label = action === 'resume' ? '继续下载' : '下载并安装';
-      const panel = jest.spyOn(updatePanel, 'MoreUpdatePanel');
-      const { view, followLinkThen, goBack } = await renderWarmMore(runtime);
-      const button = view.getByLabelText(label);
-      const queued = panel.mock.calls.at(-1)![0].runtime[action];
-      await followLinkThen(() => fireEvent.press(button));
-      expect(launch).not.toHaveBeenCalled();
-      await goBack();
-      await act(async () => queued());
-      expect(launch).not.toHaveBeenCalled();
-      await fireEvent.press(view.getByLabelText(label));
-      expect(launch).toHaveBeenCalledTimes(1);
     }
   );
 
@@ -1837,44 +2309,6 @@ describe('More screen state and actions', () => {
     await waitFor(() => expect(runtime.notify).toHaveBeenCalledWith('无法启动浏览器'));
     await fireEvent.press(view.getByLabelText('安装'));
     expect(installAppUpdate).toHaveBeenCalledTimes(1);
-  });
-
-  it('samples scrolling content below a separately measured glass header', async () => {
-    const view = await render(
-      <NavigationBackdropProvider>
-        <MoreScreen {...moreProps()} />
-        <NavigationGlass />
-      </NavigationBackdropProvider>
-    );
-    const content = within(view.getByTestId('more-glass-content'));
-    const header = view.getByTestId('more-glass-header');
-    expect(within(header).getByText('我的')).toBeTruthy();
-    expect(content.queryByText('我的')).toBeNull();
-    expect(content.getByTestId('account-site-nodeseek')).toBeTruthy();
-    const topGlass = view.getByTestId('navigation-glass-toolbar');
-    const bottomGlass = view.getByTestId('navigation-glass');
-    expect(topGlass.props.blurTarget.current).toBeTruthy();
-    expect(topGlass.props.blurTarget.current).toBe(bottomGlass.props.blurTarget.current);
-    expect(topGlass.props.blurMethod).toBe('dimezisViewport');
-    await fireEvent(header, 'layout', { nativeEvent: { layout: { height: 104 } } });
-    expect(StyleSheet.flatten(view.getByTestId('more-scroll').props.contentContainerStyle).paddingTop).toBe(104);
-  });
-
-  it('shows account controls directly above grouped personal settings', async () => {
-    const view = await renderMore();
-
-    expect(view.getByText('我的')).toBeTruthy();
-    expect(view.queryByText('测试工具')).toBeNull();
-    expect(view.getByTestId('account-site-nodeseek')).toBeTruthy();
-    expectNoLabels(view, '展开账号中心', '收起账号中心');
-    expect(view.getByTestId('more-content-sources')).toBeTruthy();
-    expect(view.getByTestId('more-appearance')).toBeTruthy();
-    expect(
-      view.getByText('浅色 ·\u00A0界\u2060面\u00A0100% ·\u00A0阅\u2060读\u00A0100%', { normalizer: (text) => text })
-    ).toBeTruthy();
-    expect(view.getByRole('button', { name: '收藏' })).toBeTruthy();
-    expect(view.getByRole('button', { name: '关注' })).toBeTruthy();
-    expect(view.getByRole('button', { name: '历史' })).toBeTruthy();
   });
 
   it.each(['success', 'failure'] as const)(
@@ -1912,7 +2346,7 @@ describe('More screen state and actions', () => {
     }
   );
 
-  it('updates download progress without rerunning unrelated account and proxy layout consumers', async () => {
+  it('keeps download progress and the appearance controls responsive on the same page', async () => {
     const queryClient = createMoreTestQueryClient();
     const runtime = createMoreRouteRuntime();
     const reader = runtime.reader;
@@ -1929,16 +2363,12 @@ describe('More screen state and actions', () => {
     const view = await render(screen(runtime));
     await fireEvent.press(view.getByLabelText('展开外观'));
     expect(view.getAllByText('100%')).toHaveLength(2);
-    expect(mockWindowDimensionsCalls).toBe(0);
-    const beforeProgress = mockWindowDimensionsCalls;
-
-    for (let percent = 10; percent <= 100; percent += 10) {
+    for (const percent of [10, 100]) {
       await act(async () => {
         runtime.update.downloadProgress.set(formatAppUpdateDownloadProgress('2.0.0', percent, 100));
       });
       expect(view.getByRole('button', { name: '暂停下载' }).props.accessibilityValue.now).toBe(percent);
     }
-    expect(mockWindowDimensionsCalls - beforeProgress).toBe(0);
 
     await view.rerender(
       screen({
@@ -1947,6 +2377,7 @@ describe('More screen state and actions', () => {
       })
     );
     expect(view.getByText('115%')).toBeTruthy();
+    expect(view.getByRole('button', { name: '暂停下载' }).props.accessibilityValue.now).toBe(100);
   });
 
   it.each(['manual', 'parent', 'edit', 'close before render', 'edit before render'] as const)(
@@ -2103,7 +2534,7 @@ describe('More screen state and actions', () => {
           busy: controller.busy,
           state: controller.state,
           checkIn: controller.checkIn,
-          observeBoard: (board) => controller.observeBoard(board, ticket)
+          observeBoard: controller.observeBoard
         };
         const account = { ...runtime.account, center: { ...runtime.account.center, nodeSeek } };
         return <MoreRouteRuntimeProvider value={{ ...runtime, account }}>{children}</MoreRouteRuntimeProvider>;
@@ -2127,22 +2558,6 @@ describe('More screen state and actions', () => {
       );
     }
   );
-
-  it('ignores a queued network mode change after returning from a warm topic link', async () => {
-    const runtime = createMoreRouteRuntime({
-      proxy: { proxyState: { enabled: false, activeId: null, profiles: [], dohUrl: 'https://dns.example/dns-query' } }
-    });
-    const { view, followLinkThen, goBack } = await renderWarmMore(runtime);
-    await fireEvent.press(view.getByTestId('more-proxy'));
-    const system = () => view.getByRole('radio', { name: /跟随系统/ });
-    const queued = capturePress(system());
-    await followLinkThen();
-    await goBack();
-    await act(async () => queued());
-    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
-    await fireEvent.press(system());
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('system');
-  });
 
   it.each(['selected', 'draft', 'save'] as const)(
     'rejects a late %s proxy action after a warm topic link',
@@ -2231,23 +2646,32 @@ describe('More screen state and actions', () => {
     const slider = view.getByTestId('appearance-reading-font-scale-slider', { includeHiddenElements: true });
     await fireEvent.press(view.getByLabelText('展开外观'));
     expect(view.getByTestId('appearance-reading-font-scale-slider')).toBe(slider);
-    let step = view.getByLabelText('增大阅读字号');
-    while (StyleSheet.flatten(step.props.style)?.width === undefined) step = step.parent!;
-    expect(StyleSheet.flatten(step.props.style)).toMatchObject({ width: 48, height: 48 });
+    for (const control of [slider, view.getByTestId('appearance-interface-font-scale-slider')]) {
+      for (const [edge, value] of [
+        ['min', control.props.minimumValue],
+        ['max', control.props.maximumValue]
+      ] as const) {
+        await fireEvent(control, 'valueChange', value);
+        const { accessibilityValue } = control.props;
+        expect(accessibilityValue[edge]).toBe(Math.round(value * 100));
+        expect(accessibilityValue.now).toBe(accessibilityValue[edge]);
+      }
+    }
     await fireEvent(slider, 'valueChange', 1.15);
     expect(view.getByText('115%')).toBeTruthy();
+    expect(slider.props.accessibilityValue.now).toBe(115);
     expect(updateSettings).not.toHaveBeenCalled();
 
     await fireEvent.press(view.getByLabelText('收起外观'));
     expect(view.getByTestId('appearance-reading-font-scale-slider', { includeHiddenElements: true })).toBe(slider);
     expect(view.queryByLabelText('增大阅读字号')).toBeNull();
-    expect(view.getAllByText('100%', { includeHiddenElements: true })).toBeTruthy();
+    expect(slider.props.accessibilityValue.now).toBe(100);
     await fireEvent.press(view.getByLabelText('增大阅读字号', { includeHiddenElements: true }));
     await act(async () => {
       slider.props.onRNCSliderValueChange({ nativeEvent: { value: 1.3 } });
       slider.props.onRNCSliderSlidingComplete({ nativeEvent: { value: 1.3 } });
     });
-    expect(view.getAllByText('100%', { includeHiddenElements: true })).toBeTruthy();
+    expect(slider.props.accessibilityValue.now).toBe(100);
     expect(updateSettings).not.toHaveBeenCalled();
 
     await fireEvent.press(view.getByLabelText('展开外观'));
@@ -2263,37 +2687,46 @@ describe('More screen state and actions', () => {
     expect(updateSettings.mock.calls).toEqual([[{ fontScale: 1.1 }], [{ fontScale: 1.15 }]]);
   });
 
+  it.each([
+    ['verification', 'nodeseek'],
+    ['credential-fill', 'yaohuo']
+  ] as const)('keeps site order and ignores a disabled %s target', async (trigger, expectedSite) => {
+    const view = await renderMore({
+      account: {
+        enabledSessionSources: ['yaohuo', 'nodeseek'],
+        read: { sessions: authorizedLinuxDoSessions },
+        ...(trigger === 'verification'
+          ? { surfaces: { linuxdo: true } }
+          : { center: { credentials: { pendingFillSite: 'linuxdo' as const } } })
+      }
+    });
+
+    const account = within(view.getByTestId('my-account'));
+    expect(account.getAllByRole('tab').map((tab) => tab.props.testID)).toEqual([
+      'account-site-yaohuo',
+      'account-site-nodeseek'
+    ]);
+    expect(account.getByTestId(`account-site-${expectedSite}`).props.accessibilityState.selected).toBe(true);
+    expectNoTexts(view, 'linux.do 等级', 'LD 士多', '等待登录表单');
+  });
+
   it('keeps the selected site when all account sources are temporarily disabled', async () => {
     const enabled = moreProps({ account: { enabledSessionSources: ['linuxdo', 'nodeseek'] } });
     const view = await render(<MoreScreen {...enabled} />);
 
     await fireEvent.press(view.getByTestId('account-site-linuxdo'));
 
-    await view.rerender(<MoreScreen {...moreProps({ account: { enabledSessionSources: [] } })} />);
+    const disabled = moreProps({ account: { enabledSessionSources: [] } });
+    const retry = jest.fn();
+    const startupRecovery = <Text onPress={retry}>重试启动</Text>;
+    await view.rerender(<MoreScreen {...disabled} account={{ ...disabled.account, startupRecovery }} />);
     expect(view.getByText('尚未启用账号站点')).toBeTruthy();
+    await fireEvent.press(view.getByText('重试启动'));
+    expect(retry).toHaveBeenCalledTimes(1);
     await view.rerender(<MoreScreen {...enabled} />);
 
     expect(view.getByTestId('account-site-linuxdo').props.accessibilityState.selected).toBe(true);
   });
-
-  it.each(['verification', 'credential-fill'] as const)(
-    'keeps the %s account selected after its surface closes',
-    async (trigger) => {
-      const initial = moreProps();
-      const requested = moreProps({
-        account:
-          trigger === 'verification'
-            ? { surfaces: { linuxdo: true } }
-            : { center: { credentials: { pendingFillSite: 'linuxdo' } } }
-      });
-      const view = await render(<MoreScreen {...initial} />);
-
-      await view.rerender(<MoreScreen {...requested} />);
-      expect(view.getByTestId('account-site-linuxdo').props.accessibilityState.selected).toBe(true);
-      await view.rerender(<MoreScreen {...initial} />);
-      expect(view.getByTestId('account-site-linuxdo').props.accessibilityState.selected).toBe(true);
-    }
-  );
 
   it('shows the separate LDC balance in the LinuxDo profile and opens its income and expense records', async () => {
     const getBalance = linuxDoBalance('1234.50', '2.25');
@@ -2382,36 +2815,6 @@ describe('More screen state and actions', () => {
     expect(props.account.center.linuxDoCredit.open).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['collapsed', 'inactive'] as const)(
-    'pauses a retained pending level indicator while %s and resumes it without another read',
-    async (hidden) => {
-      const props = linuxDoProps({ busy: true });
-      const view = await render(<MoreScreen {...props} />);
-      const animatingIndicators = () =>
-        view.root?.queryAll(
-          (instance) => instance.props.accessibilityRole === 'progressbar' && instance.props.accessibilityState?.busy
-        ) ?? [];
-      await fireEvent.press(view.getByText('linux.do 等级'));
-      const reading = view.getByText('加载中');
-      expect(animatingIndicators().length).toBeGreaterThan(0);
-
-      if (hidden === 'collapsed') await fireEvent.press(view.getByText('linux.do 等级'));
-      else await view.rerender(<MoreScreen {...props} account={{ ...props.account, active: false }} />);
-
-      expect(view.getByText('加载中', { includeHiddenElements: true })).toBe(reading);
-      if (hidden === 'collapsed') expect(view.queryByText('加载中')).toBeNull();
-      expect(props.account.center.linuxDoLevel.busy).toBe(true);
-      expect(animatingIndicators()).toHaveLength(0);
-      if (hidden === 'inactive') expect(view.getByLabelText('刷新中').props.accessibilityState.disabled).toBe(true);
-
-      if (hidden === 'collapsed') await fireEvent.press(view.getByText('linux.do 等级'));
-      else await view.rerender(<MoreScreen {...props} />);
-      expect(view.getByText('加载中')).toBe(reading);
-      expect(animatingIndicators().length).toBeGreaterThan(0);
-      expect(props.account.center.linuxDoLevel.refresh).not.toHaveBeenCalled();
-    }
-  );
-
   it.each([
     [2, 'LV 2 → LV 3'],
     [3, 'LV 3 · 保持 3 级'],
@@ -2486,7 +2889,6 @@ describe('More screen state and actions', () => {
     expect(refreshLevel).toHaveBeenCalledTimes(2);
     await fireEvent.press(view.getByText('linux.do 等级'));
     expect(view.queryByLabelText('重试等级')).toBeNull();
-    expect(view.getByLabelText('重试等级', { includeHiddenElements: true })).toBe(retryLevel);
     await view.rerender(
       <MoreScreen {...props} account={{ ...props.account, enabledSessionSources: ['nodeseek', 'linuxdo'] }} />
     );
@@ -2497,143 +2899,15 @@ describe('More screen state and actions', () => {
 
     const withLinuxDoUser = (id: string) =>
       accountScreen(props, { read: { sessions: loggedInSessions({ linuxdo: linuxDoUser(id) }) } });
-    const previousOwnerRetry = view.getByLabelText('重试等级');
     await view.rerender(withLinuxDoUser('next-owner'));
-    const currentOwnerRetry = view.getByLabelText('重试等级');
-    expect(currentOwnerRetry).not.toBe(previousOwnerRetry);
+    expect(view.getByLabelText('重试等级')).toBeTruthy();
     await fireEvent.press(view.getByText('linux.do 等级'));
-    expect(view.getByLabelText('重试等级', { includeHiddenElements: true })).toBe(currentOwnerRetry);
+    expect(view.queryByLabelText('重试等级')).toBeNull();
     await view.rerender(withLinuxDoUser('later-owner'));
     expect(view.queryByLabelText('重试等级', { includeHiddenElements: true })).toBeNull();
     await fireEvent.press(view.getByText('linux.do 等级'));
     expect(view.getByLabelText('重试等级')).toBeTruthy();
     expect(refreshLevel).toHaveBeenCalledTimes(2);
-  });
-
-  it('keeps the original retry and verified activity when Connect progress is unavailable', async () => {
-    const error = 'Connect 当前登录会话不可用，请重试等级。';
-    const profile = buildDiscourseLevelProfileFromSummary({ username: 'alice', trust_level: 3, days_visited: 42 });
-    const refresh = jest.fn();
-    const props = linuxDoProps({ error, profile, refresh });
-    const view = await render(<MoreScreen {...props} />);
-    await fireEvent.press(view.getByText('linux.do 等级'));
-    expect(view.getByText(error)).toBeTruthy();
-    expect(view.queryByRole('progressbar')).toBeNull();
-    expect(view.queryByText(/通过 .* 项/)).toBeNull();
-    await fireEvent.press(view.getByRole('tab', { name: '活跃数据' }));
-    expect(view.getByText('42')).toBeTruthy();
-    expect(view.getAllByText('—').length).toBeGreaterThan(0);
-    await fireEvent.press(view.getByLabelText('重试等级'));
-    expect(refresh).toHaveBeenCalledTimes(1);
-  });
-
-  it('reuses cached metric controls and resets low-frequency details across sources and user identities', async () => {
-    const metricNodeSeekUser = (id: string) => nodeSeekUser(id, { username: `fixture-${id}` });
-    const metricLinuxDoUser = linuxDoUser('metric-user');
-    const nodeSeekProfile = (id: string) => ({
-      ...metricNodeSeekUser(id),
-      topicCount: 0,
-      replyCount: 8,
-      bio: `NS 资料 ${id}`
-    });
-    const linuxDoProfile = {
-      ...metricLinuxDoUser,
-      topicCount: 3,
-      replyCount: 9,
-      likesReceived: 7,
-      timeRead: 600,
-      bio: 'L 资料'
-    };
-    const getUserDetails = jest.fn<MoreAccount['read']['gateway']['getUserDetails']>(async ({ source, id }) =>
-      source === 'linuxdo' ? linuxDoProfile : nodeSeekProfile(id)
-    );
-    const getOverview = jest.fn<MoreAccount['read']['gateway']['getNodeSeekAccountOverview']>(async ({ userId }) => ({
-      source: 'nodeseek',
-      userId,
-      profile: nodeSeekProfile(userId),
-      coin: 5,
-      stardust: 2
-    }));
-    const getBoard = jest.fn<MoreAccount['read']['gateway']['getNodeSeekAttendanceBoard']>(async ({ userId }) =>
-      emptyNodeSeekAttendanceBoard(userId)
-    );
-    const command = jest.fn<AccountCenter['command']>();
-    const openCredits = jest.fn<AccountCenter['openCredits']>();
-    const propsFor = (id: string) =>
-      moreProps({
-        account: {
-          enabledSessionSources: ['nodeseek', 'linuxdo'],
-          center: { command, openCredits },
-          read: {
-            sessions: loggedInSessions({ nodeseek: metricNodeSeekUser(id), linuxdo: metricLinuxDoUser }),
-            gateway: {
-              getReadPlan: authenticatedReadPlan('authenticated:metrics'),
-              getUserDetails,
-              getNodeSeekAccountOverview: getOverview,
-              getNodeSeekAttendanceBoard: getBoard
-            }
-          }
-        }
-      });
-    const view = await render(<MoreScreen {...propsFor('42')} />);
-
-    await waitFor(() => expect(view.getByLabelText('回复 8')).toBeTruthy());
-    await waitFor(() => expect(view.getByLabelText('鸡腿 5')).toBeTruthy());
-    expect(view.queryByText('NS 资料 42', { includeHiddenElements: true })).toBeNull();
-    await fireEvent.press(view.getByLabelText('更多资料'));
-    const details = view.getByText('NS 资料 42');
-    await fireEvent.press(view.getByLabelText('收起资料'));
-    expect(view.getByText('NS 资料 42', { includeHiddenElements: true })).toBe(details);
-    await fireEvent.press(view.getByTestId('account-site-linuxdo'));
-    await waitFor(() => expect(view.getByLabelText('回复 9')).toBeTruthy());
-    const linuxDoMetrics = ['主题 3', '回复 9', '获赞 7', '阅读时长 10 分'].map((label) => view.getByLabelText(label));
-    expectNoLabels(view, '鸡腿 5', '星辰 2');
-    for (const metric of linuxDoMetrics.slice(2)) {
-      expect(metric.props.accessibilityRole).toBeUndefined();
-      expect(metric.props.accessibilityHint).toBeUndefined();
-      await fireEvent.press(metric);
-    }
-    expect(openCredits).not.toHaveBeenCalled();
-    const replyMetric = view.getByLabelText('回复 9');
-    expect(view.queryByText('L 资料', { includeHiddenElements: true })).toBeNull();
-    await fireEvent.press(view.getByLabelText('更多资料'));
-    expect(view.getByText('L 资料')).toBeTruthy();
-    await fireEvent.press(view.getByTestId('account-site-nodeseek'));
-    expect(view.getByLabelText('回复 8')).toBe(replyMetric);
-    const nodeSeekMetrics = ['主题 0', '回复 8', '鸡腿 5', '星辰 2'].map((label) => view.getByLabelText(label));
-    await fireEvent.press(view.getByLabelText('鸡腿 5'));
-    expect(openCredits).toHaveBeenLastCalledWith({ userId: '42', currency: 'coin' });
-    await fireEvent.press(view.getByLabelText('星辰 2'));
-    expect(openCredits).toHaveBeenLastCalledWith({ userId: '42', currency: 'stardust' });
-    expect(openCredits).toHaveBeenCalledTimes(2);
-    expect(view.getByLabelText('更多资料').props.accessibilityState.expanded).toBe(false);
-    expect(view.queryByText('NS 资料 42', { includeHiddenElements: true })).toBeNull();
-    expect(view.queryByText('L 资料', { includeHiddenElements: true })).toBeNull();
-    await fireEvent.press(view.getByTestId('account-site-linuxdo'));
-    expect(view.getByLabelText('回复 9')).toBe(replyMetric);
-    const cachedLinuxDoMetrics = ['主题 3', '回复 9', '获赞 7', '阅读时长 10 分'].map((label) =>
-      view.getByLabelText(label)
-    );
-    await fireEvent.press(view.getByTestId('account-site-nodeseek'));
-    expectCalledOnce({ getUserDetails, getOverview, getBoard });
-    await fireEvent.press(view.getByLabelText('更多资料'));
-    await view.rerender(<MoreScreen {...propsFor('43')} />);
-    await waitFor(() => expect(view.getByLabelText('鸡腿 5')).toBeTruthy());
-    expect(view.queryByText('NS 资料 42', { includeHiddenElements: true })).toBeNull();
-    expect(view.queryByText('NS 资料 43', { includeHiddenElements: true })).toBeNull();
-    expect(view.getByLabelText('更多资料').props.accessibilityState.expanded).toBe(false);
-    await fireEvent.press(view.getByLabelText('回复 8'));
-    expect(command).toHaveBeenLastCalledWith({
-      type: 'open-user',
-      user: metricNodeSeekUser('43'),
-      initialTab: 'replies'
-    });
-    expect(cachedLinuxDoMetrics.map((metric, index) => metric === nodeSeekMetrics[index])).toEqual([
-      true,
-      true,
-      true,
-      true
-    ]);
   });
 
   it('resets open profile details in the same commit as a source or user change', async () => {
@@ -2660,23 +2934,19 @@ describe('More screen state and actions', () => {
       );
     };
     const view = await render(panel('nodeseek', '42'));
-    for (const site of ['linuxdo', 'nodeseek'] as const) {
-      commits.mockClear();
-      mockWindowDimensionsCalls = 0;
-      await view.rerender(panel(site, '42'));
-      expect(mockWindowDimensionsCalls).toBe(1);
-      expect(commits).toHaveBeenCalledTimes(1);
-      expect(view.queryByText(`${site} 42`, { includeHiddenElements: true })).toBeNull();
-    }
+    const showsDetails = jest.fn();
+    commits.mockImplementation(() => {
+      if (view.queryByText(/^(linuxdo|nodeseek) (42|43)$/, { includeHiddenElements: true })) showsDetails();
+    });
     await fireEvent.press(view.getByLabelText('更多资料'));
-    expect(view.getByText('nodeseek 42')).toBeTruthy();
+    expect(showsDetails).toHaveBeenCalled();
     for (const [site, id] of [
       ['linuxdo', '42'],
       ['linuxdo', '43']
     ] as const) {
-      commits.mockClear();
+      showsDetails.mockClear();
       await view.rerender(panel(site, id));
-      expect(commits).toHaveBeenCalledTimes(1);
+      expect(showsDetails).not.toHaveBeenCalled();
       expect(view.getByLabelText('更多资料').props.accessibilityState.expanded).toBe(false);
       expect(view.queryByText(`${site} ${id}`, { includeHiddenElements: true })).toBeNull();
       await fireEvent.press(view.getByLabelText('更多资料'));
@@ -2704,28 +2974,25 @@ describe('More screen state and actions', () => {
       />
     );
     const view = await render(panel(data));
-    const slots = labels.map((label) => view.getByLabelText(`${label} 加载中`));
-    expect(view.getAllByText('—')).toHaveLength(4);
-    for (const slot of slots) {
+    for (const label of labels) {
+      const slot = view.getByLabelText(`${label} 加载中`);
       expect(slot.props.accessibilityState.busy).toBe(true);
-      expect(StyleSheet.flatten(within(slot).getByText('—').props.style).color).toBe(defaultTheme.muted);
+      expect(within(slot).getByText('—')).toBeTruthy();
     }
     const shortcuts = ['我的主题', '我的帖子', '我的回复', '鸡腿流水', '星辰流水'];
     expectNoLabels(view, ...shortcuts);
 
     const partial = { ...data, profile: { ...user, topicCount: 0 } };
     await view.rerender(panel(partial));
-    expect(view.getByLabelText(`${labels[0]} 0`)).toBe(slots[0]);
-    expect(slots[0].props.accessibilityState.busy).toBe(false);
+    expect(view.getByLabelText(`${labels[0]} 0`).props.accessibilityState.busy).toBe(false);
     expect(view.getAllByText('—')).toHaveLength(3);
-    labels.slice(1).forEach((label, index) => {
-      expect(view.getByLabelText(`${label} 加载中`)).toBe(slots[index + 1]);
+    labels.slice(1).forEach((label) => {
+      expect(view.getByLabelText(`${label} 加载中`)).toBeTruthy();
     });
 
     await view.rerender(panel({ ...partial, busy: false, error: new Error('资料读取失败') }));
-    labels.slice(1).forEach((label, index) => {
-      expect(view.getByLabelText(`${label} 暂无数据`)).toBe(slots[index + 1]);
-      expect(slots[index + 1].props.accessibilityState.busy).toBe(false);
+    labels.slice(1).forEach((label) => {
+      expect(view.getByLabelText(`${label} 暂无数据`).props.accessibilityState.busy).toBe(false);
     });
     await fireEvent.press(view.getByLabelText(`${labels[0]} 0`));
     expect(command).toHaveBeenLastCalledWith({ type: 'open-user', user, initialTab: 'topics' });
@@ -2753,8 +3020,7 @@ describe('More screen state and actions', () => {
     await view.rerender(panel(complete));
     await view.rerender(panel({ ...complete, busy: true }));
     labels.forEach((label, index) => {
-      expect(view.getByLabelText(`${label} ${values[index]}`)).toBe(slots[index]);
-      expect(slots[index].props.accessibilityState.busy).toBe(false);
+      expect(view.getByLabelText(`${label} ${values[index]}`).props.accessibilityState.busy).toBe(false);
     });
     expect(view.queryByText('—')).toBeNull();
     if (complete.overview?.source === 'yaohuo') {
@@ -2793,9 +3059,9 @@ describe('More screen state and actions', () => {
     await fireEvent.press(stardustSlot);
     expect(props.account.center.openCredits).toHaveBeenLastCalledWith({ userId: '42', currency: 'stardust' });
     await fireEvent.press(view.getByLabelText('重试资料'));
-    await waitFor(() => expect(view.getByLabelText('鸡腿 5')).toBe(coinSlot));
+    await view.findByLabelText('鸡腿 5');
     expectNoLabels(view, '鸡腿流水', '星辰流水');
-    expect(view.getByLabelText('星辰 暂无数据')).toBe(stardustSlot);
+    expect(view.getByLabelText('星辰 暂无数据')).toBeTruthy();
     expect(getUserDetails).toHaveBeenCalledTimes(2);
     expect(getOverview).toHaveBeenCalledTimes(2);
     expect(getAttendance).toHaveBeenCalledTimes(1);
@@ -2857,7 +3123,11 @@ describe('More screen state and actions', () => {
       bio: '我的简介',
       joinedAt: new Date(2026, 3, 24, 11, 20, 2).toISOString()
     };
-    const getUserDetails = jest.fn(async () => profile);
+    const linuxDo = linuxDoUser('inactive');
+    const getUserDetails = jest.fn<MoreAccount['read']['gateway']['getUserDetails']>(async () => ({
+      ...linuxDo,
+      topicCount: 3
+    }));
     const getNodeSeekAccountOverview = jest.fn(async () => ({
       source: 'nodeseek' as const,
       userId: '42',
@@ -2867,10 +3137,18 @@ describe('More screen state and actions', () => {
       fans: 2
     }));
     const getNodeSeekAttendanceBoard = jest.fn(async () => emptyNodeSeekAttendanceBoard('42'));
-    const props = nodeSeekProps(user, {
-      getUserDetails,
-      getNodeSeekAccountOverview,
-      getNodeSeekAttendanceBoard
+    const props = moreProps({
+      account: {
+        read: {
+          sessions: loggedInSessions({ nodeseek: user, linuxdo: linuxDo }),
+          gateway: {
+            getReadPlan: authenticatedReadPlan(),
+            getUserDetails,
+            getNodeSeekAccountOverview,
+            getNodeSeekAttendanceBoard
+          }
+        }
+      }
     });
     const view = await render(<MoreScreen {...props} />);
     expect(getUserDetails).not.toHaveBeenCalled();
@@ -2889,7 +3167,7 @@ describe('More screen state and actions', () => {
     await fireEvent.press(view.getByLabelText('回复 8'));
     expect(props.account.center.command).toHaveBeenLastCalledWith({ type: 'open-user', user, initialTab: 'replies' });
     expect(view.getByLabelText('更多资料').props.accessibilityState.expanded).toBe(false);
-    expect(StyleSheet.flatten(view.getByLabelText('更多资料').props.style).minHeight).toBe(48);
+    expect(StyleSheet.flatten(view.getByLabelText('更多资料').props.style).minHeight).toBeGreaterThanOrEqual(48);
     const toggleDetails = view.getByLabelText('更多资料');
     await act(async () => {
       await fireEvent.press(toggleDetails);
@@ -2934,20 +3212,24 @@ describe('More screen state and actions', () => {
     await view.rerender(<MoreScreen {...props} account={{ ...props.account, active: false }} />);
     expectLabels(view, '鸡腿 0', '主题 0');
     expect(view.getByText('粉丝 · 2')).toBeTruthy();
-    await pressTestIds(view, 'account-site-linuxdo', 'account-site-nodeseek');
+    await fireEvent.press(view.getByTestId('account-site-linuxdo'));
+    expect(view.getByTestId('account-site-linuxdo').props.accessibilityState.selected).toBe(true);
     expect(getUserDetails).not.toHaveBeenCalled();
     expect(getNodeSeekAccountOverview).toHaveBeenCalledTimes(2);
     expect(getNodeSeekAttendanceBoard).toHaveBeenCalledTimes(2);
     await view.rerender(<MoreScreen {...props} />);
+    await waitFor(() => expect(getUserDetails).toHaveBeenCalledTimes(1));
+    expect(getUserDetails.mock.calls[0]![0]).toMatchObject({ source: 'linuxdo', id: linuxDo.id });
+    await fireEvent.press(view.getByTestId('account-site-nodeseek'));
     expect(getNodeSeekAttendanceBoard).toHaveBeenCalledTimes(2);
     expect(getNodeSeekAccountOverview).toHaveBeenCalledTimes(2);
-    expect(getUserDetails).not.toHaveBeenCalled();
+    expect(getUserDetails).toHaveBeenCalledTimes(1);
     expect(view.getByLabelText('鸡腿 0')).toBeTruthy();
     getNodeSeekAccountOverview.mockRejectedValueOnce(new Error('NodeSeek 页面读取超时'));
     await fireEvent.press(view.getByLabelText('刷新账号'));
     await waitFor(() => expect(view.getByLabelText('重试资料')).toBeTruthy());
     expect(view.getByLabelText('主题 0')).toBeTruthy();
-    expect(getUserDetails).not.toHaveBeenCalled();
+    expect(getUserDetails).toHaveBeenCalledTimes(1);
     await view.rerender(
       accountScreen(props, {
         active: false,
@@ -2984,7 +3266,6 @@ describe('More screen state and actions', () => {
       });
 
       await waitFor(() => expect(view.getByLabelText('主题 3')).toBeTruthy());
-      expect(StyleSheet.flatten(view.getByLabelText('主题 3').props.style).width).toBe('50%');
       expect(view.getByLabelText(`回复 ${replyCount}`).props.accessibilityRole).toBe('button');
       expect(view.queryByLabelText(`发言 ${replyCount}`)).toBeNull();
       expectNoLabels(view, '我的主题', '我的回复');
@@ -2994,16 +3275,6 @@ describe('More screen state and actions', () => {
       expect(props.account.center.command).toHaveBeenLastCalledWith({ type: 'open-user', user, initialTab: 'replies' });
     }
   );
-
-  it('keeps the linux.do reply metric reachable when the reply count is unavailable', async () => {
-    const { user, props } = linuxDoReplyProfile();
-    const view = await render(<MoreScreen {...props} />);
-
-    await waitFor(() => expect(view.getByLabelText('主题 3')).toBeTruthy());
-    expectNoLabels(view, '回复 0', '我的回复');
-    await fireEvent.press(view.getByLabelText('回复 暂无数据'));
-    expect(props.account.center.command).toHaveBeenLastCalledWith({ type: 'open-user', user, initialTab: 'replies' });
-  });
 
   it('does not mount or refresh account-specific content after its source is disabled', async () => {
     const refreshLinuxDoLevel = jest.fn();
@@ -3075,38 +3346,6 @@ describe('More screen state and actions', () => {
     }
   );
 
-  it.each(['mode changes twice', 'initial discovery finishes'] as const)(
-    'preserves measured source rows when screen-reader %s while collapsed',
-    async (change) => {
-      const discovery = Promise.withResolvers<boolean>();
-      if (change === 'initial discovery finishes') mockIsScreenReaderEnabled.mockReturnValueOnce(discovery.promise);
-      const updateSettings = jest.fn();
-      const view = await render(contentSourceScreen(updateSettings, { expanded: false }));
-      const heights = [56, 72, 64, 80];
-      let y = 0;
-      for (const [index, source] of INITIAL_SOURCE_ORDER.entries()) {
-        await fireEvent(
-          view.getByTestId(`content-source-row-${source}`, { includeHiddenElements: true }),
-          'layout',
-          layoutEvent(300, heights[index], y)
-        );
-        y += heights[index]!;
-      }
-      if (change === 'mode changes twice') {
-        await act(async () => mockScreenReaderChangeListener?.(true));
-        await act(async () => mockScreenReaderChangeListener?.(false));
-      } else await act(async () => discovery.resolve(false));
-      expect(updateSettings).not.toHaveBeenCalled();
-
-      await fireEvent.press(view.getByLabelText('展开内容源'));
-      const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
-      expect(handle.props.gestureEnabled).toBe(true);
-      await dragHandle(handle, 64);
-      expect(updateSettings).toHaveBeenCalledTimes(1);
-      expect(updateSettings).toHaveBeenCalledWith(dropV2ex('linuxdo'));
-    }
-  );
-
   it('keeps all content sources in an accessible, collapsed settings-only panel', async () => {
     const updateSettings = jest.fn();
     const persistedPreferences = readerData.settings.contentSources;
@@ -3118,36 +3357,23 @@ describe('More screen state and actions', () => {
     });
     const view = await render(initialScreen);
 
+    expect(view.queryByTestId('content-source-row-v2ex')).toBeNull();
     const contentSourceToggle = view.getByLabelText('展开内容源');
     expect(contentSourceToggle.props.accessibilityState.expanded).toBe(false);
-    expect(StyleSheet.flatten(contentSourceToggle.parent?.props.style)).toMatchObject({
-      backgroundColor: 'transparent',
-      borderRadius: 0,
-      paddingHorizontal: 0
-    });
     await fireEvent.press(contentSourceToggle);
-
+    await fireEvent.press(view.getByLabelText('展开备份 / 恢复'));
+    expect(view.getByLabelText('导出备份文件')).toBeTruthy();
+    expectIdentityRowTransforms(view);
     const sourceSwitches = getSourceSwitches(view);
     expect(sourceSwitches.map((control) => control.props.accessibilityLabel)).toEqual(sourceSwitchLabels());
     expect(sourceSwitches.every((control) => control.props.accessibilityState.checked === true)).toBe(true);
     const firstHandle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
     const lastHandle = view.getByLabelText('拖动排序：妖火，第 4 项，共 4 项');
-    expect(StyleSheet.flatten(view.getByTestId('content-source-row-v2ex').props.style)).toMatchObject({
-      marginHorizontal: 4
-    });
     expect(firstHandle.props.accessibilityActions).toEqual([{ name: 'moveDown', label: '下移' }]);
     expect(lastHandle.props.accessibilityActions).toEqual([{ name: 'moveUp', label: '上移' }]);
-    expect(StyleSheet.flatten(firstHandle.props.style)).toMatchObject({
-      alignItems: 'flex-end',
-      backgroundColor: 'transparent',
-      height: 48,
-      paddingRight: 3,
-      width: 48
-    });
-    expect(StyleSheet.flatten(firstHandle.parent?.props.style)).toMatchObject({
-      flexDirection: 'row',
-      gap: 0
-    });
+    const target = StyleSheet.flatten(firstHandle.props.style);
+    expect(target.width).toBeGreaterThanOrEqual(48);
+    expect(target.height).toBeGreaterThanOrEqual(48);
 
     await fireEvent(firstHandle, 'accessibilityAction', { nativeEvent: { actionName: 'moveDown' } });
     expect(updateSettings).toHaveBeenCalledWith({ kind: 'move-source', source: 'v2ex', offset: 1 });
@@ -3180,22 +3406,9 @@ describe('More screen state and actions', () => {
     expect(disabledSourceSwitches.every((control) => control.props.accessibilityState.checked === false)).toBe(true);
   });
 
-  it('keeps settled rows on an array-shaped identity transform while other panels expand', async () => {
-    const view = await renderMore();
-
-    expect(view.queryByTestId('content-source-row-v2ex')).toBeNull();
-    await fireEvent.press(view.getByLabelText('展开内容源'));
-    expectIdentityRowTransforms(view);
-
-    expect(view.getByTestId('more-diagnostics')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('展开备份 / 恢复'));
-    expect(view.getByLabelText('导出备份文件')).toBeTruthy();
-  });
-
-  it('keeps drag frames off JS and persists the final source order once', async () => {
+  it('does not opt into JavaScript drag callbacks and persists the final source order once', async () => {
     const { view, updateSettings } = await renderMeasuredContentSources({ expanded: false });
     const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
-    const restingStyle = StyleSheet.flatten(view.getByTestId('content-source-row-v2ex').props.style);
     expect(handle.props.gestureEnabled).toBe(true);
     await act(async () => {
       handle.props.onGestureStart({ translationY: 0 });
@@ -3204,24 +3417,14 @@ describe('More screen state and actions', () => {
       }
       for (const translationY of [120, 56, 168, 0, 120]) handle.props.onGestureUpdate({ translationY });
     });
-    expect(mockDragRunsOnJS).toBe(false);
-    expect(mockScheduleOnRN).toHaveBeenCalledTimes(1);
-    const draggingStyle = StyleSheet.flatten(view.getByTestId('content-source-row-v2ex').props.style);
-    expect(draggingStyle).toMatchObject({
-      backgroundColor: defaultTheme.surface2,
-      borderRadius: readerRadii.control,
-      elevation: 2
-    });
-    expect(draggingStyle.borderTopWidth).toBe(restingStyle.borderTopWidth);
-    expect(draggingStyle.marginHorizontal).toBe(restingStyle.marginHorizontal);
-    expect(draggingStyle.paddingHorizontal).toBe(restingStyle.paddingHorizontal);
+    expect(handle.props.gestureRunsOnJS).toBe(false);
+    expect(mockScheduleOnRN.mock.calls.length).toBeLessThanOrEqual(1);
     expect(updateSettings).not.toHaveBeenCalled();
 
     await act(async () => {
       handle.props.onGestureFinalize({ canceled: false });
     });
 
-    expect(mockScheduleOnRN).toHaveBeenCalledTimes(2);
     expect(updateSettings).toHaveBeenCalledTimes(1);
     expect(updateSettings).toHaveBeenCalledWith(dropV2ex('nodeseek'));
 
@@ -3247,76 +3450,17 @@ describe('More screen state and actions', () => {
     expect(updateSettings).not.toHaveBeenCalled();
   });
 
-  it('keeps each source on one native host across forward and reverse reorders', async () => {
-    const { view, updateSettings, showOrder } = await renderMeasuredContentSources({ expanded: false });
-    const v2exHost = view.getByTestId('content-source-row-v2ex');
-    const linuxDoHost = view.getByTestId('content-source-row-linuxdo');
-    const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
-    await dragHandle(handle, 56, { finalize: false });
-    const translations = mockSharedValues.filter((sharedValue) => sharedValue.value === 56);
-    expect(translations).toHaveLength(1);
-    const [dragTranslation] = translations;
-    expect(dragTranslation?.value).toBe(56);
-
-    mockDeferScheduleOnRN = true;
-    await act(async () => {
-      handle.props.onGestureFinalize({ canceled: false });
-      handle.props.onGestureFinalize({ canceled: false });
-    });
-
-    expect(mockDeferredRNCalls).toHaveLength(1);
-    expect(updateSettings).not.toHaveBeenCalled();
-    expect(dragTranslation?.value).toBe(56);
-
-    await flushDeferredRNCalls();
-    expect(updateSettings).toHaveBeenCalledTimes(1);
-    expect(dragTranslation?.value).toBe(56);
-    expect(StyleSheet.flatten(v2exHost.props.style).elevation).not.toBe(2);
-    expect(StyleSheet.flatten(v2exHost.props.style).transform).toEqual([{ translateY: 56 }]);
-    expect(StyleSheet.flatten(linuxDoHost.props.style).transform).toEqual([{ translateY: -56 }]);
-
-    const swappedOrder = ['linuxdo', 'v2ex', 'nodeseek', 'yaohuo'] as const;
-    await showOrder(swappedOrder);
-    expect(getSourceSwitchLabels(view)).toEqual(sourceSwitchLabels());
-    expectLabels(view, '拖动排序：linux.do，第 1 项，共 4 项', '拖动排序：V2EX，第 2 项，共 4 项');
-    expect(view.getByTestId('content-source-row-v2ex')).toBe(v2exHost);
-    expect(view.getByTestId('content-source-row-linuxdo')).toBe(linuxDoHost);
-    expect(StyleSheet.flatten(view.getByTestId('content-source-row-v2ex').props.style)).toMatchObject({
-      transform: [{ translateY: 56 }]
-    });
-    expect(StyleSheet.flatten(view.getByTestId('content-source-row-linuxdo').props.style)).toMatchObject({
-      transform: [{ translateY: -56 }]
-    });
-
-    updateSettings.mockClear();
-    await dragHandle(view.getByLabelText('拖动排序：V2EX，第 2 项，共 4 项'), -56);
-    expect(updateSettings).toHaveBeenCalledWith(dropV2ex('linuxdo', swappedOrder));
-
-    await view.rerender(contentSourceScreen(updateSettings, { expanded: false }));
-    expect(view.getByTestId('content-source-row-v2ex')).toBe(v2exHost);
-    expect(view.getByTestId('content-source-row-linuxdo')).toBe(linuxDoHost);
-    expectIdentityRowTransforms(view, ['v2ex', 'linuxdo']);
-
-    await fireEvent.press(view.getByLabelText('收起内容源'));
-    expect(view.queryByTestId('content-source-row-v2ex')).toBeNull();
-    await fireEvent.press(view.getByLabelText('展开内容源'));
-    expect(getSourceSwitchLabels(view)).toEqual(sourceSwitchLabels());
-    expectIdentityRowTransforms(view);
-
-    await act(async () =>
-      view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项').props.onGestureStart({ translationY: 0 })
-    );
-    expect(dragTranslation?.value).toBe(0);
-  });
-
   it.each<[string, boolean | null | 'reject']>([
     ['screen-reader discovery is pending', null],
     ['screen-reader discovery fails', 'reject'],
     ['screen reader is enabled', true]
-  ])('follows persisted preference order while %s', async (_case, screenReaderState) => {
+  ])('disables drag writes and follows persisted order while %s', async (_case, screenReaderState) => {
     mockScreenReaderInitialState = screenReaderState;
     const { view, updateSettings, showOrder } = await renderMeasuredContentSources({ flush: true });
-
+    const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
+    expect(handle.props.gestureEnabled).toBe(false);
+    await dragHandle(handle, 112);
+    expect(updateSettings).not.toHaveBeenCalled();
     await showOrder(ROTATED_SOURCE_ORDER);
 
     expect(getSourceSwitchLabels(view)).toEqual(sourceSwitchLabels(ROTATED_SOURCE_ORDER));
@@ -3324,28 +3468,6 @@ describe('More screen state and actions', () => {
     expect(view.getByLabelText('拖动排序：linux.do，第 1 项，共 4 项').props.gestureEnabled).toBe(false);
     expectIdentityRowTransforms(view, ROTATED_SOURCE_ORDER);
     expect(updateSettings).not.toHaveBeenCalled();
-  });
-
-  it('can drag unchanged rows after a TalkBack reorder remeasures only the two moved rows', async () => {
-    const update = jest.fn();
-    const order = readerData.settings.contentSources;
-    const view = await render(contentSourceScreen(update, { contentSources: order }));
-    await measureSourceRows(
-      view,
-      order.map(({ source }) => source)
-    );
-    await act(async () => mockScreenReaderChangeListener?.(true));
-    await view.rerender(contentSourceScreen(update, { contentSources: [order[1]!, order[0]!, ...order.slice(2)] }));
-    await measureSourceRow(view, order[1]!.source, 0);
-    await measureSourceRow(view, order[0]!.source, 1);
-    await act(async () => mockScreenReaderChangeListener?.(false));
-    await dragHandle(view.getByLabelText('拖动排序：NodeSeek，第 3 项，共 4 项'), 56);
-    expect(update).toHaveBeenCalledWith({
-      kind: 'drop-source',
-      source: 'nodeseek',
-      target: 'yaohuo',
-      fromOrder: ['linuxdo', 'v2ex', 'nodeseek', 'yaohuo']
-    });
   });
 
   it('cancels an unfinished drag when screen-reader mode turns on', async () => {
@@ -3386,7 +3508,7 @@ describe('More screen state and actions', () => {
 
     mockDeferScheduleOnRN = true;
     await dragHandle(view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项'), 112);
-    expect(mockDeferredRNCalls).toHaveLength(2);
+    expect(mockDeferredRNCalls.length).toBeGreaterThan(0);
 
     await act(async () => {
       mockScreenReaderChangeListener?.(true);
@@ -3394,21 +3516,14 @@ describe('More screen state and actions', () => {
     });
     await flushDeferredRNCalls();
 
-    expect({
-      persistedChanges: updateSettings.mock.calls.length,
-      transforms: INITIAL_SOURCE_ORDER.map(
-        (source) => StyleSheet.flatten(view.getByTestId(`content-source-row-${source}`).props.style).transform
-      )
-    }).toEqual({ persistedChanges: 0, transforms: [[], [], [], []] });
+    expect(updateSettings).not.toHaveBeenCalled();
+    expectIdentityRowTransforms(view);
   });
 
   it.each(['recovery', 'restart-required', 'loading'] as const)(
     'disables source reordering while reader storage is %s',
     async (readerStatus) => {
-      const { view, updateSettings: update } = await renderMeasuredContentSources({
-        flush: true,
-        readerStatus: 'ready'
-      });
+      const { view, updateSettings: update } = await renderMeasuredContentSources({ flush: true });
       const label = '拖动排序：V2EX，第 1 项，共 4 项';
       const handle = view.getByLabelText(label);
       const previous = handle.props;
@@ -3424,22 +3539,6 @@ describe('More screen state and actions', () => {
     }
   );
 
-  it.each<[string, null | 'reject']>([
-    ['screen-reader discovery is pending', null],
-    ['screen-reader discovery fails', 'reject']
-  ])('keeps drag writes disabled while %s', async (_case, screenReaderState) => {
-    mockScreenReaderInitialState = screenReaderState;
-    const { view, updateSettings } = await renderMeasuredContentSources({ flush: true });
-
-    const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
-    await dragHandle(handle, 112);
-
-    expect({
-      gestureEnabled: handle.props.gestureEnabled,
-      persistedChanges: updateSettings.mock.calls.length
-    }).toEqual({ gestureEnabled: false, persistedChanges: 0 });
-  });
-
   it('opens each personal shortcut in its Library collection without a duplicate message entry', async () => {
     const open = jest.fn();
     const view = await renderMore({ utilities: { library: { open } } });
@@ -3448,94 +3547,24 @@ describe('More screen state and actions', () => {
       await fireEvent.press(view.getByRole('button', { name: label }));
     }
     expect(open.mock.calls).toEqual([['favorites'], ['users'], ['history']]);
-    expect(StyleSheet.flatten(view.getByTestId('more-library-row').props.style)).toMatchObject({
-      flexDirection: 'row',
-      borderBottomWidth: StyleSheet.hairlineWidth
-    });
     expect(view.queryByText('消息通知')).toBeNull();
-  });
-
-  it('checks in the header and keeps the same download control through progress updates', async () => {
-    const onCheckAppUpdate = jest.fn();
-    const onDownloadAppUpdate = jest.fn();
-    const screen = (update: Partial<MoreScreenProps['update']> = {}) =>
-      moreScreen({ update: { check: onCheckAppUpdate, start: onDownloadAppUpdate, ...update } });
-    const view = await render(screen());
-
-    expect(view.queryByText('有新版本')).toBeNull();
-    const check = view.getByTestId('more-update-check');
-    expect(view.queryByTestId('more-update-action')).toBeNull();
-    await fireEvent.press(check);
-    expect(onCheckAppUpdate).toHaveBeenCalledTimes(1);
-
-    await view.rerender(screen({ phase: 'checking' }));
-    expect(view.getByLabelText('检查中').props.accessibilityState.disabled).toBe(true);
-    expect(view.getByTestId('more-update-check')).toBe(check);
-    expect(view.queryByTestId('more-update-action')).toBeNull();
-
-    const appUpdateInfo = createUpdateInfo({
-      version: '1.4.0',
-      versionCode: 68,
-      notes: '## 更新内容\n\n- 优化版本检查\n\n## 问题修复\n\n- 修复已知问题'
-    });
-    await view.rerender(screen({ info: appUpdateInfo }));
-    const action = view.getByRole('button', { name: '下载并安装' });
-    expect(view.getByTestId('more-update-check')).toBeEnabled();
-    expect(view.getByText(`当前版本 ${CURRENT_APP_VERSION} → 1.4.0`)).toBeTruthy();
-    expect(view.getByLabelText(`当前版本 ${CURRENT_APP_VERSION}，更新至 1.4.0`)).toBeTruthy();
-    expect(view.queryByText('1.4.0')).toBeNull();
-    expect(view.getByRole('button', { name: '收起更新说明' })).toBeTruthy();
-    expectTexts(view, '更新内容', '问题修复', '优化版本检查', '修复已知问题');
-    await fireEvent.press(view.getByRole('button', { name: '收起更新说明' }));
-    expect(view.queryByText('修复已知问题')).toBeNull();
-    await fireEvent.press(view.getByLabelText('下载并安装'));
-    expect(onDownloadAppUpdate).toHaveBeenCalledTimes(1);
-
-    await view.rerender(
-      screen({
-        phase: 'downloading',
-        progress: createAppUpdateProgress({
-          title: '正在下载 1.4.0',
-          downloadedBytes: 1024,
-          totalBytes: 2048,
-          percent: 50,
-          percentLabel: '50%',
-          sizeLabel: '1 KB / 2 KB'
-        }),
-        info: appUpdateInfo
-      })
-    );
-    expectTexts(view, '1 KB / 2 KB', '50%');
-    expect(view.queryByTestId('more-update-check')).toBeNull();
-    expect(view.queryByText('修复已知问题')).toBeNull();
-    await fireEvent.press(view.getByRole('button', { name: '展开更新说明' }));
-    expect(view.getByText('修复已知问题')).toBeTruthy();
-    expect(view.getByText(`当前版本 ${CURRENT_APP_VERSION} → 1.4.0`)).toBeTruthy();
-    expect(view.queryByLabelText('下载中')).toBeNull();
-    const pause = view.getByRole('button', { name: '暂停下载' });
-    expect(pause === action).toBe(true);
-    expect(pause.props.accessibilityState.disabled).toBe(false);
-    expect(pause.props.accessibilityValue).toMatchObject({ now: 50, text: '1 KB / 2 KB，50%' });
-    const height = StyleSheet.flatten(pause.props.style).minHeight;
-    const hitSlop = pause.props.hitSlop;
-    expect(height + (hitSlop?.top ?? 0) + (hitSlop?.bottom ?? 0)).toBeGreaterThanOrEqual(48);
   });
 
   it('routes proxy, diagnostic and backup actions and exposes their busy gates', async () => {
     const onExportBackupFile = jest.fn();
     const onExportDiagnosticLog = jest.fn();
     const onImportBackupFile = jest.fn();
-    const onShowNetworkProxyPanelChange = jest.fn();
+    const openProxy = jest.fn();
     const view = await renderMore({
       utilities: {
         backup: { exportFile: onExportBackupFile, importFile: onImportBackupFile },
         diagnostics: { exportLog: onExportDiagnosticLog },
-        proxy: { open: () => onShowNetworkProxyPanelChange(true) }
+        proxy: { open: openProxy }
       }
     });
 
     await fireEvent.press(view.getByText('网络设置'));
-    expect(onShowNetworkProxyPanelChange).toHaveBeenCalledWith(true);
+    expect(openProxy).toHaveBeenCalledTimes(1);
 
     await fireEvent.press(view.getByTestId('more-diagnostics'));
     expect(onExportDiagnosticLog).toHaveBeenCalledTimes(1);

@@ -10,7 +10,7 @@ import { forumQueryKeys } from '@/platform/query/serverState';
 import { useFirstPageInfiniteQuery } from '@/platform/query/useFirstPageInfiniteQuery';
 import { useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import { useVisitCallback, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
-import { summarizeCredits } from './nodeSeekCredits';
+import { creditTimeZone, summarizeCredits } from './nodeSeekCredits';
 import { useAccountQueryLifetime } from './useAccountQueryLifetime';
 
 export type NodeSeekCreditsGateway = Pick<
@@ -48,6 +48,7 @@ export function useNodeSeekCredits({
     initialPageParam: currency === 'coin' ? 1 : 0,
     getNextPageParam: (page) => ('nextPage' in page ? page.nextPage : page.nextBeforeId) ?? undefined,
     enabled,
+    refetchOnMount: currency === 'coin',
     gcTime: Infinity,
     retry: false
   });
@@ -70,14 +71,16 @@ export function useNodeSeekCredits({
   }
   const refreshing = refreshState.phase === 'refreshing';
   const canAutomaticallyPaginate = refreshState.autoPageDay === todayTimestamp;
+  const localTimeZone = creditTimeZone();
   const summary = useMemo(
     () =>
       summarizeCredits({
         pages: ledger.data?.pages,
         hasMore: Boolean(ledger.hasNextPage),
+        localTimeZone,
         now: new Date(todayTimestamp)
       }),
-    [ledger.data, ledger.hasNextPage, todayTimestamp]
+    [ledger.data, ledger.hasNextPage, todayTimestamp, localTimeZone]
   );
 
   useEffect(() => {

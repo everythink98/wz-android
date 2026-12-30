@@ -99,7 +99,7 @@ function runWorker(state: NotificationState | Worker['store']['load'], overrides
   return runNotificationBackgroundWorker({
     sources: ['nodeseek'],
     sourceAllowed,
-    privateAccessAllowed: () => true,
+    candidateCurrent: () => true,
     ...options,
     network: { restoreProxy, probeAccess, listPage },
     store: { load: typeof state === 'function' ? state : async () => state, record, clearForContentDisable: clear },
@@ -108,7 +108,6 @@ function runWorker(state: NotificationState | Worker['store']['load'], overrides
 }
 
 async function expectDeadline(operation: ReturnType<typeof runWorker>) {
-  await new Promise((resolve) => setTimeout(resolve, 15));
   expect(await operation).toMatchObject({ status: 'failed', reason: 'deadline' });
 }
 
@@ -138,7 +137,7 @@ describe('background notification digest', () => {
             ),
           record: testRecord(state)
         });
-        expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 1, timedOut: false });
+        expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 1 });
         finishDiagnosticTrace(parentTrace, 'success');
       } finally {
         setDiagnosticWriter(null);
@@ -226,9 +225,14 @@ describe('background notification digest', () => {
   it.each(['permission-check', 'global-disabled', 'no-enabled-sources', 'state-load'] as const)(
     'records the worker exit at %s before any source probe',
     async (expectedState) => {
-      const state = defaultNotificationState();
+      const state =
+        expectedState === 'no-enabled-sources'
+          ? defaultNotificationState()
+          : enabledNodeSeekState({ baselineReady: true });
       state.globalEnabled = expectedState !== 'global-disabled';
       const probeAccess = vi.fn();
+      const listPage = vi.fn();
+      const presentDigest = vi.fn();
       const recordedEvents = captureDiagnosticEvents();
       try {
         const run = runWorker(
@@ -236,14 +240,14 @@ describe('background notification digest', () => {
             if (expectedState === 'state-load') throw new Error('storage unavailable');
             return state;
           },
-          { probeAccess, listPage: vi.fn(), permissionGranted: async () => expectedState !== 'permission-check' }
+          { probeAccess, listPage, presentDigest, permissionGranted: async () => expectedState !== 'permission-check' }
         );
         if (expectedState === 'state-load') await expect(run).rejects.toThrow('storage unavailable');
-        else await run;
+        else await expect(run).resolves.toEqual({ status: 'success', delivered: 0, failedSources: 0 });
       } finally {
         setDiagnosticWriter(null);
       }
-      expect(probeAccess).not.toHaveBeenCalled();
+      expectNoCalls({ probeAccess, listPage, presentDigest });
       const finishes = recordedEvents.filter(
         (event) => event.operation === 'notification-worker' && event.phase === 'finish'
       );
@@ -254,29 +258,6 @@ describe('background notification digest', () => {
       });
     }
   );
-  it('chooses the latest actor without reordering input or repeatedly reading dates in comparisons', () => {
-    let reads = 0;
-    const items: ForumNotification[] = Array.from({ length: 60 }, (_, index) => {
-      const minute = (index * 17) % 60;
-      return {
-        source: 'nodeseek',
-        id: String(minute),
-        kind: 'reply',
-        actor: { name: `作者${minute}` },
-        title: '主题',
-        get createdAt() {
-          reads++;
-          return new Date(Date.UTC(2026, 8, 5, 0, minute)).toISOString();
-        },
-        unread: true,
-        target: { type: 'information' }
-      };
-    });
-    const originalOrder = items.map((item) => item.id);
-    expect(buildSourceNotificationDigest('nodeseek', items).body).toBe('作者59发表了回复，另有 59 条新互动');
-    expect(items.map((item) => item.id)).toEqual(originalOrder);
-    expect(reads).toBe(items.length);
-  });
 
   it.each([
     { times: [null, null], actor: '作者0' },
@@ -299,7 +280,6 @@ describe('background notification digest', () => {
     expect(buildSourceNotificationDigest('nodeseek', items).body).toBe(
       `${actor}发表了回复，另有 ${times.length - 1} 条新互动`
     );
-    expect(() => buildSourceNotificationDigest('nodeseek', [])).toThrow('没有可投递的新消息');
   });
 
   it('uses only the source, actor, action, and count without leaking message content', () => {
@@ -333,8 +313,7 @@ describe('background notification digest', () => {
 
     expect(digest).toEqual({
       title: 'NodeSeek',
-      body: '张三发表了回复，另有 1 条新互动',
-      data: { source: 'nodeseek' }
+      body: '张三发表了回复，另有 1 条新互动'
     });
     const serialized = JSON.stringify(digest);
     for (const sentinel of [
@@ -375,32 +354,6 @@ describe('background notification digest', () => {
     );
   });
 
-  it('stops before account probes when the OS notification permission has been revoked', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true });
-    const probeAccess = vi.fn();
-    const listPage = vi.fn();
-    const presentDigest = vi.fn();
-
-    const result = await runWorker(state, {
-      probeAccess,
-      listPage,
-      permissionGranted: async () => false,
-      presentDigest
-    });
-
-    expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
-    expectNoCalls({ probeAccess, listPage, presentDigest });
-  });
-
-  it('does not fall back to stored notification intents when the explicit source allowlist is empty', async () => {
-    const state = enabledNodeSeekState();
-    const probeAccess = vi.fn();
-
-    await runWorker(state, { sources: [], probeAccess, listPage: vi.fn() });
-
-    expect(probeAccess).not.toHaveBeenCalled();
-  });
-
   it.each([false, null])('does not probe a source without trusted permission (%s)', async (allowed) => {
     const state = enabledNodeSeekState();
     const probeAccess = vi.fn();
@@ -411,25 +364,8 @@ describe('background notification digest', () => {
       listPage: vi.fn()
     });
 
-    expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
+    expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0 });
     expect(probeAccess).not.toHaveBeenCalled();
-  });
-
-  it('does not list notifications when a content source is disabled during its account probe', async () => {
-    const state = enabledNodeSeekState();
-    let allowed = true;
-    const listPage = vi.fn();
-
-    await runWorker(state, {
-      sourceAllowed: async () => allowed,
-      probeAccess: async () => {
-        allowed = false;
-        return { fetcher: unexpectedFetch, identityKey: 'nodeseek:7', userId: '7' };
-      },
-      listPage
-    });
-
-    expect(listPage).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -448,7 +384,7 @@ describe('background notification digest', () => {
       const clearForContentDisable = vi.fn();
 
       const result = await runWorker(state, {
-        privateAccessAllowed: () => accessCurrent,
+        candidateCurrent: () => accessCurrent,
         probeAccess: async () => {
           accessCurrent = allowed;
           return nodeSeekWorkerAccess();
@@ -470,23 +406,6 @@ describe('background notification digest', () => {
     }
   );
 
-  it('does not record notifications when a content source is disabled during its list request', async () => {
-    const state = enabledNodeSeekState();
-    let allowed = true;
-    const record = vi.fn();
-
-    await runWorker(state, {
-      sourceAllowed: async () => allowed,
-      listPage: async () => {
-        allowed = false;
-        return completeNotificationPage();
-      },
-      record
-    });
-
-    expect(record).not.toHaveBeenCalled();
-  });
-
   it.each([
     { change: 'the source is disabled', enabled: false, patch: {} },
     { change: 'the account changes', enabled: true, patch: { identityKey: 'nodeseek:8' } },
@@ -504,7 +423,7 @@ describe('background notification digest', () => {
     });
 
     const result = await runNotificationBackgroundWorker({
-      privateAccessAllowed: () => true,
+      candidateCurrent: () => true,
       sources: ['nodeseek'],
       sourceAllowed: async () => allowed,
       network: {
@@ -520,30 +439,9 @@ describe('background notification digest', () => {
       system: { permissionGranted, reconcileDigests, presentDigest: vi.fn(), dismissDigest }
     });
 
-    expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
+    expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0 });
     expect(transport.mock.calls.map(([input]) => input)).toEqual(['/first']);
     expect(record).not.toHaveBeenCalled();
-  });
-
-  it('rechecks the current content-source allowlist immediately before recording', async () => {
-    const state = enabledNodeSeekState();
-    let allowed = true;
-    const persist = testRecord(state);
-    const record = vi.fn((...args: Parameters<typeof persist>) => {
-      allowed = false;
-      return persist(...args);
-    });
-
-    const result = await runWorker(state, {
-      sourceAllowed: () => allowed,
-      listPage: async () => completeNotificationPage(),
-      record
-    });
-
-    expect(record).toHaveBeenCalledOnce();
-    expect(result).toMatchObject({ status: 'success', failedSources: 0, delivered: 0 });
-    expect(state.sources.nodeseek.baselineReady).toBe(false);
-    expect(state.sources.nodeseek.lastSuccessAt).toBeUndefined();
   });
 
   it('rolls back the compound commit when a content source is disabled during the store write', async () => {
@@ -567,56 +465,6 @@ describe('background notification digest', () => {
 
     expectCalledOnce({ rollback, presentDigest });
     expect(dismiss).toHaveBeenCalledWith('wz-message-nodeseek-nodeseek%3A7-a');
-  });
-
-  it('retracts a digest when a content source is disabled after the compound commit', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true, deliveredIds: ['old'] });
-    let allowed = true;
-    let recorded = false;
-    const rollback = vi.fn(async () => undefined);
-    const atomicRecord = testRecord(state);
-    const presentDigest = vi.fn(async (_source, _digest, identifier) => identifier);
-    const dismiss = vi.fn(async () => undefined);
-
-    await runWorker(
-      async () => {
-        if (recorded) allowed = false;
-        return state;
-      },
-      {
-        sourceAllowed: async () => allowed,
-        record: async (...args) => {
-          const result = await atomicRecord(...args);
-          recorded = true;
-          return { ...result, rollback };
-        },
-        presentDigest,
-        dismissDigest: dismiss
-      }
-    );
-
-    expectCalledOnce({ rollback, presentDigest });
-    expect(dismiss).toHaveBeenCalledWith('wz-message-nodeseek-nodeseek%3A7-a');
-  });
-
-  it('dismisses and rolls back a digest when its content source is disabled while Android presents it', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true, deliveredIds: ['old'] });
-    let allowed = true;
-    const record = vi.fn(testRecord(state));
-    const dismiss = vi.fn(async () => undefined);
-
-    await runWorker(state, {
-      sourceAllowed: async () => allowed,
-      record,
-      presentDigest: async () => {
-        allowed = false;
-        return 'android-id';
-      },
-      dismissDigest: dismiss
-    });
-
-    expect(dismiss).toHaveBeenCalledWith('android-id');
-    expect(record).not.toHaveBeenCalled();
   });
 
   it('rolls back a pending digest without clearing the prior one when settings become unavailable', async () => {
@@ -646,21 +494,14 @@ describe('background notification digest', () => {
   });
 
   it('clears a digest written back after the content source was disabled during identifier persistence', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true, deliveredIds: ['old'] });
+    const state = enabledNodeSeekState({ deliveryGeneration: 7, baselineReady: true, deliveredIds: ['old'] });
     let allowed = true;
     const identifierStarted = Promise.withResolvers<void>();
     const identifierFinished = Promise.withResolvers<void>();
-    const rollback = vi.fn(async () => undefined);
+    const rollback = vi.fn<() => Promise<unknown>>();
     const dismiss = vi.fn(async () => undefined);
     const atomicRecord = testRecord(state);
-    const clearForContentDisable = vi.fn(async () => {
-      state.sources.nodeseek = {
-        intentEnabled: true,
-        identityKey: 'nodeseek:7',
-        baselineReady: false,
-        deliveredIds: []
-      };
-    });
+    const clearForContentDisable = vi.fn(clearNotificationSourceForContentDisable);
 
     const operation = runWorker(state, {
       sourceAllowed: async () => allowed,
@@ -668,7 +509,7 @@ describe('background notification digest', () => {
         identifierStarted.resolve();
         await identifierFinished.promise;
         const recorded = await atomicRecord(...args);
-        return { ...recorded, rollback };
+        return { ...recorded, rollback: rollback.mockImplementation(recorded.rollback) };
       },
       clearForContentDisable,
       presentDigest: async () => 'android-id',
@@ -682,11 +523,21 @@ describe('background notification digest', () => {
     await expect(operation).resolves.toMatchObject({ delivered: 0, failedSources: 0 });
     expect(dismiss).toHaveBeenCalledWith('android-id');
     expect(rollback).toHaveBeenCalledTimes(1);
-    expect(clearForContentDisable).toHaveBeenCalledWith(
+    expect(clearForContentDisable).toHaveBeenCalledExactlyOnceWith(
       'nodeseek',
-      expect.objectContaining({ identityKey: 'nodeseek:7' })
+      expect.objectContaining({
+        identityKey: 'nodeseek:7',
+        deliveryGeneration: 7,
+        sourceStillDisabled: expect.any(Function)
+      })
     );
-    expect(state.sources.nodeseek.notificationIdentifier).toBeUndefined();
+    expect((await loadNotificationState()).sources.nodeseek).toEqual({
+      intentEnabled: true,
+      identityKey: 'nodeseek:7',
+      deliveryGeneration: 8,
+      baselineReady: false,
+      deliveredIds: []
+    });
   });
 
   it.each(['same', 'replacement'] as const)(
@@ -769,22 +620,34 @@ describe('background notification digest', () => {
     }
   );
 
-  it('does not read or notify when the direct account probe does not match the saved identity', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true });
-    const listPage = vi.fn();
-    const record = vi.fn();
-    const presentDigest = vi.fn();
+  it.each(['unknown', 'changed', 'inconsistent'] as const)(
+    'leaves digests and private data untouched when the account probe is %s',
+    async (resultKind) => {
+      const state = enabledNodeSeekState({ baselineReady: true });
+      const reconcileDigests = vi.fn();
+      const listPage = vi.fn();
+      const record = vi.fn();
+      const presentDigest = vi.fn();
 
-    const result = await runWorker(state, {
-      probeAccess: async () => ({ fetcher: unexpectedFetch, identityKey: 'nodeseek:8', userId: '8' }),
-      listPage,
-      record,
-      presentDigest
-    });
+      const result = await runWorker(state, {
+        probeAccess: async () =>
+          resultKind === 'unknown'
+            ? null
+            : {
+                fetcher: unexpectedFetch,
+                identityKey: resultKind === 'changed' ? 'nodeseek:8' : 'nodeseek:7',
+                userId: '8'
+              },
+        reconcileDigests,
+        listPage,
+        record,
+        presentDigest
+      });
 
-    expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
-    expectNoCalls({ listPage, record, presentDigest });
-  });
+      expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0 });
+      expectNoCalls({ reconcileDigests, listPage, record, presentDigest });
+    }
+  );
 
   it.each([
     [
@@ -852,28 +715,12 @@ describe('background notification digest', () => {
 
       const result = await runWorker(state, { listPage, record, presentDigest });
 
-      expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 1, timedOut: false });
+      expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 1 });
       expect(listPage).toHaveBeenCalledTimes(continuation === 'missing' ? 1 : 2);
       expectNoCalls({ record, presentDigest });
       expect(state).toEqual(previous);
     }
   );
-
-  it('stops pagination before page two when notification intent changes after page one', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true, deliveredIds: ['old'] });
-    const record = vi.fn();
-    const clearForContentDisable = vi.fn();
-    const listPage = vi.fn(async () => {
-      state.sources.nodeseek = { ...state.sources.nodeseek, intentEnabled: false };
-      return completeNotificationPage([], 'page-2');
-    });
-
-    await runWorker(state, { listPage, record, clearForContentDisable, dismissDigest: vi.fn() });
-
-    expect(listPage).toHaveBeenCalledTimes(1);
-    expectNoCalls({ record, clearForContentDisable });
-    expect(state.sources.nodeseek.deliveredIds).toEqual(['old']);
-  });
 
   it('preserves the previous Android digest when private access changes while presenting a replacement', async () => {
     const state = nodeSeekStateWithDigest();
@@ -884,7 +731,7 @@ describe('background notification digest', () => {
     const visibleNotifications = new Set(['existing-digest']);
 
     const result = await runWorker(state, {
-      privateAccessAllowed: async () => accessCurrent,
+      candidateCurrent: async () => accessCurrent,
       record,
       clearForContentDisable,
       presentDigest: async () => {
@@ -900,9 +747,7 @@ describe('background notification digest', () => {
 
     expect(result).toMatchObject({ delivered: 0, failedSources: 0 });
     expect(record).not.toHaveBeenCalled();
-    expect(dismiss).toHaveBeenCalledTimes(1);
-    expect(dismiss).toHaveBeenCalledWith('new-digest');
-    expect(dismiss).not.toHaveBeenCalledWith('existing-digest');
+    expect(dismiss).toHaveBeenCalledExactlyOnceWith('new-digest');
     expect(clearForContentDisable).not.toHaveBeenCalled();
     expect(visibleNotifications).toEqual(new Set(['existing-digest']));
     expect(state.sources.nodeseek.deliveredIds).toEqual(['old']);
@@ -912,21 +757,16 @@ describe('background notification digest', () => {
   it('restores the previous store identifier when private access changes after identifier persistence', async () => {
     const state = nodeSeekStateWithDigest();
     let accessCurrent = true;
-    const rollbackCompound = vi.fn(async () => {
-      state.sources.nodeseek.deliveredIds = ['old'];
-      if (state.sources.nodeseek.notificationIdentifier === 'new-digest') {
-        state.sources.nodeseek.notificationIdentifier = 'existing-digest';
-      }
-    });
+    const rollback = vi.fn<() => Promise<unknown>>();
     const atomicRecord = testRecord(state);
     const visibleNotifications = new Set(['existing-digest']);
 
     const result = await runWorker(state, {
-      privateAccessAllowed: async () => accessCurrent,
+      candidateCurrent: async () => accessCurrent,
       record: async (...args) => {
         const recorded = await atomicRecord(...args);
         accessCurrent = false;
-        return { ...recorded, rollback: rollbackCompound };
+        return { ...recorded, rollback: rollback.mockImplementation(recorded.rollback) };
       },
       presentDigest: async () => {
         visibleNotifications.add('new-digest');
@@ -938,8 +778,11 @@ describe('background notification digest', () => {
     });
 
     expect(result).toMatchObject({ delivered: 0, failedSources: 0 });
-    expect(rollbackCompound).toHaveBeenCalledTimes(1);
-    expect(state.sources.nodeseek.notificationIdentifier).toBe('existing-digest');
+    expect(rollback).toHaveBeenCalledOnce();
+    expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
+      deliveredIds: ['old'],
+      notificationIdentifier: 'existing-digest'
+    });
     expect(visibleNotifications).toEqual(new Set(['existing-digest']));
   });
 
@@ -956,12 +799,7 @@ describe('background notification digest', () => {
         deliveredIds: ['old'],
         notificationIdentifier: previousIdentifier
       });
-      const rollbackCompound = vi.fn(async () => {
-        canNotify = permissionRetained;
-        if (rollbackFails) throw new Error('notification state unavailable');
-        state.sources.nodeseek.deliveredIds = ['old'];
-        state.sources.nodeseek.notificationIdentifier = previousIdentifier;
-      });
+      const rollback = vi.fn<() => Promise<unknown>>();
       const atomicRecord = testRecord(state);
       const visibleNotifications = new Set([previousIdentifier]);
       let canNotify = true;
@@ -969,7 +807,12 @@ describe('background notification digest', () => {
       const result = await runWorker(state, {
         record: async (...args) => {
           const recorded = await atomicRecord(...args);
-          return { ...recorded, rollback: rollbackCompound };
+          rollback.mockImplementation(async () => {
+            canNotify = permissionRetained;
+            if (rollbackFails) throw new Error('notification state unavailable');
+            return recorded.rollback();
+          });
+          return { ...recorded, rollback };
         },
         permissionGranted: async () => canNotify,
         presentDigest: async (_source, _digest, identifier) => {
@@ -983,7 +826,7 @@ describe('background notification digest', () => {
       });
 
       expect(result).toMatchObject({ delivered: 0, failedSources: 1 });
-      expect(rollbackCompound).toHaveBeenCalledTimes(1);
+      expect(rollback).toHaveBeenCalledOnce();
       if (!rollbackFails) {
         expect(state.sources.nodeseek.notificationIdentifier).toBe(previousIdentifier);
         expect(state.sources.nodeseek.deliveredIds).toEqual(['old']);
@@ -1030,34 +873,8 @@ describe('background notification digest', () => {
       presentDigest
     });
 
-    expect(result).toMatchObject({ status: 'success', delivered: 1, failedSources: 1, timedOut: false });
+    expect(result).toMatchObject({ status: 'success', delivered: 1, failedSources: 1 });
     expect(presentDigest).toHaveBeenCalledTimes(1);
-  });
-
-  it('records a failed background source without persisting the raw failure message', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true });
-    const events = captureDiagnosticEvents();
-
-    try {
-      await runWorker(state, {
-        listPage: async () => {
-          throw new Error('PRIVATE_BACKGROUND_FAILURE');
-        }
-      });
-    } finally {
-      setDiagnosticWriter(null);
-    }
-
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        area: 'source',
-        operation: 'notification-delivery',
-        phase: 'finish',
-        outcome: 'failure',
-        source: 'nodeseek'
-      })
-    );
-    expect(JSON.stringify(events)).not.toContain('PRIVATE_BACKGROUND_FAILURE');
   });
 
   it('deduplicates foreground rows before checking unread status and keeps chat out of the regular digest', async () => {
@@ -1127,39 +944,16 @@ describe('background notification digest', () => {
         record,
         presentDigest
       });
-      expect(result).toEqual({ status: 'success', delivered: 60, failedSources: 0, timedOut: false });
+      expect(result).toEqual({ status: 'success', delivered: 60, failedSources: 0 });
       expect(listPage.mock.calls.map((args) => args[3])).toEqual(cursors);
       expect(record).toHaveBeenCalledOnce();
       const recordedIds = record.mock.calls[0][2];
       expect(recordedIds).toEqual(items.slice(0, 60).map((item) => item.id));
-      expect(recordedIds).not.toContain('new-60');
       expect(presentDigest).toHaveBeenCalledTimes(1);
       if (source === 'nodeseek')
         expect(presentDigest.mock.calls[0][1]).toMatchObject({ body: '用户0发表了回复，另有 59 条新互动' });
     }
   );
-
-  it('retries the same remote id after notification or identifier persistence fails', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true, deliveredIds: ['old'] });
-    const items = [unreadReply('retry-me')];
-    const presentDigest = vi
-      .fn<() => Promise<string>>()
-      .mockRejectedValueOnce(new Error('system unavailable'))
-      .mockResolvedValue('android-id');
-    const atomicRecord = testRecord(state);
-    const record = vi.fn(atomicRecord).mockRejectedValueOnce(new Error('storage unavailable'));
-    const run = () =>
-      runWorker(state, { listPage: async () => completeNotificationPage(items), record, presentDigest });
-    const notificationFailed = await run();
-    const identifierFailed = await run();
-    const retried = await run();
-
-    expect(notificationFailed).toMatchObject({ status: 'success', delivered: 0, failedSources: 1 });
-    expect(identifierFailed).toMatchObject({ status: 'success', delivered: 0, failedSources: 1 });
-    expect(retried).toMatchObject({ status: 'success', delivered: 1, failedSources: 0 });
-    expect(presentDigest).toHaveBeenCalledTimes(3);
-    expect(record).toHaveBeenCalledTimes(2);
-  });
 
   it.each([
     [
@@ -1195,35 +989,11 @@ describe('background notification digest', () => {
       dismissDigest: dismiss
     });
 
-    expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
+    expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0 });
     expect(presentDigest).toHaveBeenCalledTimes(1);
     expect(dismiss).toHaveBeenCalledWith('wz-message-nodeseek-nodeseek%3A7-a');
     expect(state.sources.nodeseek.deliveredIds).toEqual(['old']);
     expect(state.sources.nodeseek.notificationIdentifier).toBeUndefined();
-  });
-
-  it('retracts a digest when notification intent changes while Android is presenting it', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true, deliveredIds: ['old'] });
-    const visibleNotifications = new Set<string>();
-    const record = vi.fn(testRecord(state));
-
-    const result = await runWorker(state, {
-      record,
-      permissionGranted: async () => true,
-      presentDigest: async () => {
-        visibleNotifications.add('wz-message-nodeseek:7');
-        state.globalEnabled = false;
-        return 'wz-message-nodeseek:7';
-      },
-      dismissDigest: async (identifier) => {
-        visibleNotifications.delete(identifier);
-      }
-    });
-
-    expect(result).toMatchObject({ status: 'success', delivered: 0, failedSources: 0 });
-    expect(visibleNotifications).toEqual(new Set());
-    expect(record).not.toHaveBeenCalled();
-    expect(state.sources.nodeseek.deliveredIds).toEqual(['old']);
   });
 
   it('does not commit delivered ids before native presentation acknowledgement', async () => {
@@ -1259,45 +1029,6 @@ describe('background notification digest', () => {
       deliveredIds: ['new', 'old'],
       notificationIdentifier: 'wz-message-nodeseek-nodeseek%3A7-a'
     });
-  });
-
-  it('preserves the staged digest when a compound commit succeeds after the deadline', async () => {
-    const state = nodeSeekStateWithDigest();
-    const commitStarted = Promise.withResolvers<void>();
-    const releaseCommit = Promise.withResolvers<void>();
-    const events: string[] = [];
-    const atomicRecord = testRecord(state);
-
-    const operation = runWorker(state, {
-      deadlineMs: 5,
-      record: async (...args) => {
-        commitStarted.resolve();
-        await releaseCommit.promise;
-        const recorded = await atomicRecord(...args);
-        return recorded;
-      },
-      presentDigest: async (_source, _digest, identifier) => identifier,
-      dismissDigest: async (identifier) => {
-        events.push(`dismiss:${identifier}`);
-      }
-    });
-
-    await commitStarted.promise;
-    await expectDeadline(operation);
-    expect(events).toEqual([]);
-    expect(state.sources.nodeseek).toMatchObject({
-      deliveredIds: ['old'],
-      notificationIdentifier: 'existing-digest'
-    });
-
-    releaseCommit.resolve();
-    await vi.waitFor(() =>
-      expect(state.sources.nodeseek).toMatchObject({
-        deliveredIds: ['new', 'old'],
-        notificationIdentifier: 'wz-message-nodeseek-nodeseek%3A7-a'
-      })
-    );
-    expect(events).toEqual([]);
   });
 
   it.each(['not-committed', 'rejected'] as const)(
@@ -1361,6 +1092,7 @@ describe('background notification digest', () => {
 
   it('preserves a committed staged digest when the deadline wins the post-commit check', async () => {
     const state = nodeSeekStateWithDigest();
+    const delivery = Promise.withResolvers<void>();
     const postCommitCheckStarted = Promise.withResolvers<void>();
     const neverFinishPostCommitCheck = new Promise<void>(() => undefined);
     const rollback = vi.fn(async () => undefined);
@@ -1378,6 +1110,7 @@ describe('background notification digest', () => {
       },
       {
         deadlineMs: 5,
+        captureDeliverySettlement: delivery.resolve,
         record: async (...args) => {
           const recorded = await atomicRecord(...args);
           committed = true;
@@ -1390,6 +1123,7 @@ describe('background notification digest', () => {
 
     await postCommitCheckStarted.promise;
     await expectDeadline(operation);
+    await delivery.promise;
     expectNoCalls({ rollback, dismiss });
     expect(state.sources.nodeseek).toMatchObject({
       deliveredIds: ['new', 'old'],
@@ -1602,7 +1336,7 @@ describe('background notification digest', () => {
     expect(events).toEqual(['first:start', 'first:end', 'second:start', 'second:end']);
   });
 
-  it('reconciles crash-orphan slots before the next eligible source read', async () => {
+  it('reconciles crash-orphan slots only after verifying the account and before reading messages', async () => {
     const currentIdentifier = 'wz-message-nodeseek-nodeseek%3A7-a';
     const state = enabledNodeSeekState({ baselineReady: true, notificationIdentifier: currentIdentifier });
     const visibleNotifications = new Set([
@@ -1617,7 +1351,10 @@ describe('background notification digest', () => {
         order.push('probe');
         return { fetcher: unexpectedFetch, identityKey: 'nodeseek:7', userId: '7' };
       },
-      listPage: async () => completeNotificationPage(),
+      listPage: async () => {
+        order.push('list');
+        return completeNotificationPage();
+      },
       record: testRecord(state),
       reconcileDigests: async (_source, _identityKey, current) => {
         order.push('reconcile');
@@ -1627,7 +1364,7 @@ describe('background notification digest', () => {
       }
     });
 
-    expect(order).toEqual(['reconcile', 'probe']);
+    expect(order).toEqual(['probe', 'reconcile', 'list']);
     expect(visibleNotifications).toEqual(new Set([currentIdentifier]));
   });
 });

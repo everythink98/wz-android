@@ -20,7 +20,7 @@ export type DiscourseCalloutType =
   | 'example'
   | 'quote';
 
-export type DiscourseCalloutTone = 'primary' | 'success' | 'warning' | 'danger' | 'muted';
+type DiscourseCalloutTone = 'primary' | 'success' | 'warning' | 'danger' | 'muted';
 
 type DiscourseCalloutDefinition = {
   title: string;

@@ -36,6 +36,15 @@ describe('Discourse boost limits', () => {
       reactionSummary: [{ id: 'heart', count: 1 }]
     });
   });
+  it('counts complete catalog entries and leaves unknown tones as text', () => {
+    const emojis = { heart: 'h', piñata: 'p', türkiye: 't', '+1:t3': 'tone' };
+    expect(discourseBoostStats(':piñata::türkiye::+1:t3:', emojis)).toEqual({ length: 3, emojiCount: 3, valid: true });
+    for (const token of [':heart:t9:', ':heart:t3:', ':+1:'])
+      expect(discourseBoostStats(token, emojis)).toEqual({ length: token.length, emojiCount: 0, valid: true });
+    expect(discourseBoostStats('1'.padEnd(1000), emojis).valid).toBe(true);
+    expect(discourseBoostStats('1'.padEnd(1001), emojis).valid).toBe(false);
+  });
+
   it('counts custom emoji shortcodes and Unicode clusters as visible characters', () => {
     const emojis = { bili_057: '/emoji/bili_057.png' };
     expect(discourseBoostStats('前排 :bili_057: 👨‍👩‍👧‍👦 👍🏽 🇨🇳', emojis)).toEqual({

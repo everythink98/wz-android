@@ -2,6 +2,7 @@ import type { HTMLElement } from 'node-html-parser';
 import type { QuotedPostMetadata, QuotedPostReference, Reply, Source, Topic, TopicDetail } from './models';
 import { isDiscourseSource, sourceCatalog, type DiscourseSource } from './sourceCatalog';
 import { parseForumTopicLink, parseForumUserLink } from './links';
+import { positiveInteger } from './numericValues';
 import { stripDiscourseCalloutMarkersFromExcerpt } from './callouts';
 import {
   absoluteUrl,
@@ -13,7 +14,7 @@ import {
 
 export interface ToggleTopicBodyQuoteOptions {
   instanceKey: string;
-  prefetch?: 'author' | 'accepted-answer';
+  prefetch?: 'accepted-answer';
   reference: QuotedPostReference;
   quotedPost?: Reply;
 }
@@ -119,18 +120,13 @@ export function discourseQuotedPostMetadataFromNode(
   };
 }
 
-function positivePostNumber(value: unknown) {
-  const number = Number(value);
-  return Number.isInteger(number) && number > 0 ? number : null;
-}
-
 export function quotedPostReferenceFromReply(
   source: Source | undefined,
   topicId: string | undefined,
   postNumber: number | undefined
 ): QuotedPostReference | null {
   const normalizedTopicId = String(topicId || '').trim();
-  const normalizedPostNumber = positivePostNumber(postNumber);
+  const normalizedPostNumber = positiveInteger(postNumber);
   return source && normalizedTopicId && normalizedPostNumber
     ? { source, topicId: normalizedTopicId, postNumber: normalizedPostNumber }
     : null;
@@ -144,7 +140,7 @@ export function discourseQuotedPostReferenceFromAttributes(
   return quotedPostReferenceFromReply(
     source,
     attributes['data-topic'] || fallbackTopicId,
-    positivePostNumber(attributes['data-post']) || undefined
+    Number(attributes['data-post'])
   );
 }
 

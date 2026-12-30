@@ -88,19 +88,18 @@ describe('NodeSeek Markdown', () => {
   });
 
   it('returns a fixed safe notice without parsing oversized Markdown', () => {
-    const marker = 'must-not-be-rendered.example';
+    const marker = '<script>must-not-be-rendered.example</script>';
     const html = nodeSeekMarkdownToHtml(`${'x'.repeat(MAX_NODESEEK_MARKDOWN_BYTES)}${marker}`);
 
     expect(html).toContain('内容过长，无法安全显示');
-    expect(html).not.toContain(marker);
+    expect(html).not.toContain('must-not-be-rendered.example');
     expect(html).not.toContain('<script');
   });
 
   it('applies the 256 KiB budget to UTF-8 bytes and caps nesting at 100', () => {
-    const exactBudget = `${'界'.repeat(Math.floor(MAX_NODESEEK_MARKDOWN_BYTES / 3))}a`;
+    const exactBudget = `${'界'.repeat(Math.floor((256 * 1024) / 3))}a`;
     const oversized = `${exactBudget}界`;
 
-    expect(new TextEncoder().encode(exactBudget)).toHaveLength(MAX_NODESEEK_MARKDOWN_BYTES);
     expect(nodeSeekMarkdownToHtml(exactBudget)).toContain('界');
     expect(nodeSeekMarkdownToHtml(oversized)).toContain('内容过长，无法安全显示');
 

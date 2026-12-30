@@ -5,19 +5,26 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import { useScrollActionVisibility } from '@/ui/hooks/useScrollActionVisibility';
 import { ChevronDown, ChevronLeft, MoreHorizontal, SquarePen, Star } from 'lucide-react-native';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { sourceLabel } from '@/domain/forum/presentation';
 import { topicWithAuthorFallback } from '@/domain/forum/userNavigation';
 import { isDiscourseSource, sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
+import { topicKey } from '@/domain/forum/entityKeys';
 import type { TopicLocationTarget, Topic, UserReference } from '@/domain/forum/models';
 import { authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
+import {
+  accountCheck,
+  type AccountCheckAction,
+  type SessionSite,
+  type SiteSessionViewModel
+} from '@/domain/session/siteSessionState';
 import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
 import { discourseEmojiQuery } from '@/sources/emojiCatalog';
 import type { ReadGateway } from '@/sources/readGateway';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
-import { AuthNoticeBox } from '@/ui/controls/FeedbackStates';
+import { AuthNoticeBox, LoadingState } from '@/ui/controls/FeedbackStates';
 import { ScreenTopBar, ScreenTopBarActions, ScreenTopBarTitle } from '@/ui/controls/ScreenTopBar';
 import { NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -30,6 +37,7 @@ import { LinuxDoPostInteractionsProvider } from './components/LinuxDoPostInterac
 import { readableTopicError } from './model/topicError';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
 import type { TopicViewportFloor } from './model/topicListModel';
+import type { RefreshAnchor } from './model/replyPagination';
 
 const AnimatedSafeAreaView = Animated.createAnimatedComponent(SafeAreaView);
 
@@ -43,6 +51,10 @@ export const TopicScreen = memo(function TopicScreen({
   composerRouteFocused?: boolean;
   closeReplyComposerRequest?: RefObject<(() => void) | null>;
   chrome: {
+    accountCheck?: {
+      session: SiteSessionViewModel;
+      reconcile: (site: SessionSite, action?: AccountCheckAction) => Promise<unknown>;
+    };
     editTopic?: () => void;
     yaohuo?: YaohuoTopicMenuProps;
     favorite: boolean;
@@ -52,12 +64,10 @@ export const TopicScreen = memo(function TopicScreen({
     openReadingSettings: () => void;
     openTopic: (topic: Topic, location?: TopicLocationTarget) => void;
     openUser: (user: UserReference) => void;
-    refreshReplies: () => void | Promise<unknown>;
-    refreshTopic: () => void | Promise<unknown>;
+    refreshReplies: (anchor?: RefreshAnchor) => void | Promise<unknown>;
+    refreshTopic: (anchor?: RefreshAnchor) => void | Promise<unknown>;
     share?: () => void;
     toggleFavorite?: () => void;
-    verifyLinuxDo: () => void;
-    verifyNodeSeek: () => void;
   };
 }) {
   const { actions, article, html, nodeSeekUserId, read, session } = contentProps;
@@ -69,15 +79,20 @@ export const TopicScreen = memo(function TopicScreen({
   const canRefreshReplies = Boolean(topic && !isTopicAccessNotice(topic));
   const canJumpToReply = Boolean(
     canRefreshReplies &&
-    ((topic?.replyCount ?? 0) > 0 || read.topicReplies.length || read.replyHasMore || read.replyHasPrevious)
+    ((topic?.replyCount ?? 0) > 0 ||
+      read.topicReplies.length ||
+      read.replyNextCursor ||
+      read.replyPreviousCursor ||
+      read.replyFloorMenuQuery)
   );
   const selectedTopic = state.selectedTopic;
   const { styles, theme } = useReaderThemeStyles(createTopicStyles);
   const item = topicWithAuthorFallback(topic, selectedTopic) || selectedTopic;
   const itemSource = topic?.source;
-  const topicKey = `${item.source}:${item.id}`;
+  const currentTopicKey = topicKey(item);
   const [refresh, setRefresh] = useState<{ section: 'topic' | 'replies' } | null>(null);
   const refreshFlight = useRef<typeof refresh>(null);
+  const refreshPosition = useRef<(() => RefreshAnchor | undefined) | null>(null);
   const [topicMenuOpen, setTopicMenuOpen] = useState(false);
   const [topBarHeight, setTopBarHeight] = useState(0);
   const [replyActionHeight, setReplyActionHeight] = useState(0);
@@ -91,7 +106,9 @@ export const TopicScreen = memo(function TopicScreen({
     !state.replyComposerClosing && (replyComposerIntent.kind !== 'closed' || state.replyEditRecovery != null);
   const canShowTopic = read.readingEntry?.canShowTopic !== false;
   const showReplyJump = active && canShowTopic && canJumpToReply && jumpAnchor !== null && !replyComposerOpen;
-  const currentFloor = canShowTopic && viewportFloor?.topicKey === topicKey ? viewportFloor.floor : undefined;
+  const floorQueries = showReplyJump && read.replyFloorMenuQuery ? [read.replyFloorMenuQuery] : [];
+  const [floorMenu] = useQueries({ queries: floorQueries });
+  const currentFloor = canShowTopic && viewportFloor?.topicKey === currentTopicKey ? viewportFloor.floor : undefined;
   const floorLabel =
     currentFloor === 'opening' ? '主楼' : currentFloor === undefined ? '楼层' : `第 ${currentFloor} 楼`;
   const {
@@ -101,7 +118,7 @@ export const TopicScreen = memo(function TopicScreen({
   } = useScrollActionVisibility({
     active,
     paused: replyComposerOpen,
-    resetKey: topicKey
+    resetKey: currentTopicKey
   });
   const onViewportFloorChange = useCallback((key: string, floor: TopicViewportFloor) => {
     setViewportFloor((current) =>
@@ -134,7 +151,15 @@ export const TopicScreen = memo(function TopicScreen({
     return () => {
       jumpRequest.current += 1;
     };
-  }, [active, canJumpToReply, closeReplyJump, canShowTopic, html.mediaSessionIdentity, replyComposerOpen, topicKey]);
+  }, [
+    active,
+    canJumpToReply,
+    closeReplyJump,
+    canShowTopic,
+    html.mediaSessionIdentity,
+    replyComposerOpen,
+    currentTopicKey
+  ]);
 
   const runTopicMenuAction = useCallback((action: () => void) => {
     setTopicMenuOpen(false);
@@ -146,6 +171,7 @@ export const TopicScreen = memo(function TopicScreen({
       refreshFlight.current = null;
     };
   }, [active, html.mediaSessionIdentity, item.id, item.source, state.replyOrder]);
+  const { refreshTopic, refreshReplies } = chrome;
   const refreshSection = useCallback(
     async (section: 'topic' | 'replies') => {
       if (!active || refreshFlight.current) return;
@@ -153,7 +179,8 @@ export const TopicScreen = memo(function TopicScreen({
       refreshFlight.current = flight;
       setRefresh(flight);
       try {
-        const request = section === 'topic' ? chrome.refreshTopic() : chrome.refreshReplies();
+        const anchor = refreshPosition.current?.();
+        const request = section === 'topic' ? refreshTopic(anchor) : refreshReplies(anchor);
         if (section === 'topic' && discourseEmojiSource) {
           void queryClient.cancelQueries({ queryKey: forumQueryKeys.emojiUrls(discourseEmojiSource), exact: true });
           void refetchDiscourseEmojiUrls();
@@ -166,26 +193,32 @@ export const TopicScreen = memo(function TopicScreen({
         }
       }
     },
-    [active, chrome.refreshTopic, chrome.refreshReplies, discourseEmojiSource, queryClient, refetchDiscourseEmojiUrls]
+    [active, refreshTopic, refreshReplies, discourseEmojiSource, queryClient, refetchDiscourseEmojiUrls]
   );
 
   const canWrite = Boolean(topic && decisionFor({ action: 'reply' }).allowed);
-  const showReplyActions = canJumpToReply || canWrite;
+  const account = chrome.accountCheck?.session;
+  const check = accountCheck(account);
+  const checkAccount = check.action && account?.site === topic?.source ? chrome.accountCheck : undefined;
+  const checkingAccount = Boolean(checkAccount && check.checking);
+  const actionDisabled = !active || replyActionHidden || checkingAccount;
+  const showReplyActions = canJumpToReply || canWrite || Boolean(checkAccount);
   const topicReadableError = topicError ? readableTopicError(topicError.message) : '';
   const topicAuthNotice = topicError ? authNoticeForSourceError(topicError) : null;
   const topicErrorActions = topicError ? (
     <View style={styles.actions}>
-      {item.source === 'linuxdo' && topicError.kind === 'verification-required' ? (
-        <AppButton label="去验证" onPress={chrome.verifyLinuxDo} />
-      ) : null}
-      {item.source === 'nodeseek' && topicError.kind === 'verification-required' ? (
-        <AppButton label="去验证" onPress={chrome.verifyNodeSeek} />
-      ) : null}
-      <AppButton label="重试" loading={refresh?.section === 'topic'} onPress={() => void refreshSection('topic')} />
+      {read.verifyOpening ? <AppButton label="去验证" onPress={read.verifyOpening} /> : null}
+      {read.loginYaohuo ? (
+        <AppButton label="登录妖火" onPress={read.loginYaohuo} />
+      ) : (
+        <AppButton label="重试" loading={refresh?.section === 'topic'} onPress={() => void refreshSection('topic')} />
+      )}
     </View>
   ) : null;
   const headerError = topicError ? (
-    topicAuthNotice ? (
+    item.source === 'yaohuo' && topicError.reason === 'identity-pending' ? (
+      <LoadingState compact text={topicError.message} animating={active} />
+    ) : topicAuthNotice ? (
       <AuthNoticeBox notice={topicAuthNotice}>{topicErrorActions}</AuthNoticeBox>
     ) : (
       <View style={styles.errorBox}>
@@ -255,6 +288,7 @@ export const TopicScreen = memo(function TopicScreen({
         <NavigationBackdropTarget active={active} testID="topic-glass-content" topInset={topBarHeight}>
           <TopicContentList
             {...contentProps}
+            refreshPosition={refreshPosition}
             active={active}
             readingPaused={topicMenuOpen || replyComposerOpen || showReplyJump}
             bottomContentInset={showReplyActions ? replyActionHeight + styles.replyActionPosition.bottom + 16 : 0}
@@ -299,21 +333,28 @@ export const TopicScreen = memo(function TopicScreen({
               </Pressable>
             </View>
           ) : null}
-          {canWrite ? (
+          {checkAccount || canWrite ? (
             <Pressable
+              key={checkAccount ? 'account' : 'reply'}
               accessibilityRole="button"
-              accessibilityLabel="写回复"
-              accessibilityHint="打开回复编辑器"
-              accessibilityState={{ disabled: replyActionHidden }}
+              accessibilityLabel={checkAccount ? '核对账号' : '写回复'}
+              accessibilityHint={checkAccount ? '核对后可按当前账号权限互动' : '打开回复编辑器'}
+              accessibilityState={{ disabled: actionDisabled, busy: checkingAccount }}
               accessibilityElementsHidden={replyActionHidden}
               importantForAccessibility={replyActionHidden ? 'no-hide-descendants' : 'auto'}
-              disabled={replyActionHidden}
+              disabled={actionDisabled}
               style={[styles.replyAction, styles.replyWriteAction]}
-              onPress={() => commands.composer.toggle(true)}
+              onPress={() => {
+                if (checkAccount) void checkAccount.reconcile(checkAccount.session.site, check.action);
+                else commands.composer.toggle(true);
+              }}
             >
               <NavigationGlass accent cropToViewport pauseWhenHidden />
-              <SquarePen size={20} color={theme.accent} strokeWidth={1.8} />
-              <Text style={styles.replyActionText}>回复</Text>
+              {checkingAccount ? <ActivityIndicator size="small" color={theme.accent} /> : null}
+              {!checkAccount ? <SquarePen size={20} color={theme.accent} strokeWidth={1.8} /> : null}
+              <Text style={styles.replyActionText}>
+                {checkAccount ? (check.action === 'retry' ? '重试核对' : '核对账号') : '回复'}
+              </Text>
             </Pressable>
           ) : null}
         </AnimatedSafeAreaView>
@@ -323,6 +364,18 @@ export const TopicScreen = memo(function TopicScreen({
           anchor={jumpAnchor}
           currentFloor={typeof currentFloor === 'number' ? currentFloor : undefined}
           topic={topic}
+          confirmedTail={floorMenu?.data?.pages[0].replyWatermark}
+          loadingTail={floorMenu?.isPending || floorMenu?.isFetching}
+          onRetryTail={floorMenu?.isError ? () => void floorMenu.refetch() : undefined}
+          countHint={
+            topic.source === 'nodeseek' &&
+            selectedTopic.source === topic.source &&
+            selectedTopic.id === topic.id &&
+            topic.replyHasMore &&
+            !topic.nodeSeekLastPage
+              ? selectedTopic.replyCount
+              : undefined
+          }
           replies={read.topicReplies}
           onClose={closeReplyJump}
           onJump={(floor) => {
@@ -374,7 +427,6 @@ export const TopicScreen = memo(function TopicScreen({
         visible={state.replyEditRecovery != null || replyComposerIntent.kind !== 'closed'}
         onBackAfterClose={chrome.back}
         onReplyComposerOpenChange={commands.composer.toggle}
-        onReplyContentChange={commands.composer.changeContent}
         onReplyFaceChange={commands.composer.changeFace}
         onRemoveReplyFile={commands.composer.removeFile}
         onPickReplyFiles={topic?.source === 'yaohuo' ? actions.pickReplyFiles : undefined}

@@ -1,8 +1,12 @@
 import { queryOptions } from '@tanstack/react-query';
 import type { DiscourseInteractionConfig } from '@/domain/forum/discourseInteractions';
+import type { ReplyOrder, Topic } from '@/domain/forum/models';
+import type { PreparedTopicDetail } from '@/domain/forum/topicContentSplit';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
+import type { TopicContentProps } from '@/features/topic/components/TopicContentList';
+import { queryPlan } from '../helpers/readPlans';
 
 export const testLinuxDoInteractionConfig: DiscourseInteractionConfig = {
   reactionsEnabled: true,
@@ -13,6 +17,68 @@ export const testLinuxDoInteractionConfig: DiscourseInteractionConfig = {
 };
 function unexpectedAction(): never {
   throw new Error('Unexpected action in a read-only topic fixture');
+}
+
+export function testReplyView(topic: Topic, read: Pick<ReadGateway, 'getReadPlans'>, order: ReplyOrder) {
+  const access = read.getReadPlans(topic.source, 'topic', 'replies');
+  const detailKey = forumQueryKeys.topic(access.topic, topic.id, topic.isPrivateMessage);
+  return { access, detailKey, repliesKey: forumQueryKeys.replies(detailKey, order, access.replies.cacheScope) };
+}
+
+export function inactiveTopicRead(topic: PreparedTopicDetail): TopicContentProps['read'] {
+  return {
+    topicDetail: topic,
+    topicError: null,
+    topicBusy: false,
+    topicFavorite: false,
+    topicQueryKey: forumQueryKeys.topic(queryPlan(topic.source, 'topic'), topic.id),
+    topicReplies: topic.replies,
+    wholeTopicRevision: 0,
+    readingRuntime: undefined,
+    readingEntry: {
+      ready: true,
+      canShowTopic: true,
+      canResolveTarget: true,
+      command: undefined,
+      targetReplyKey: undefined,
+      anchor: undefined,
+      location: undefined,
+      baseline: undefined,
+      highest: undefined,
+      onViewportConfirmed: () => undefined,
+      failed: () => undefined
+    },
+    hasNewReplies: false,
+    unreadReplyCount: 0,
+    newReplyFloorStart: undefined,
+    continueReplySearch: undefined,
+    replyFloorMenuQuery: undefined,
+    loadedQuotedReplies: {},
+    loadingQuotedFloors: {},
+    authorOnlyQuotedReferences: undefined,
+    loadingPreviousReplies: false,
+    loadingMoreReplies: false,
+    repliesLoading: false,
+    repliesError: null,
+    replyStartError: null,
+    replyEndError: null,
+    replyRowsPartial: false,
+    replyPreviousCursor: undefined,
+    replyNextCursor: undefined,
+    verifyOpening: undefined,
+    cancelReplyLocation: () => undefined,
+    showVisibleQuoteAuthors: () => true,
+    loadPreviousReplies: unexpectedAction,
+    loadMoreReplies: unexpectedAction,
+    requestReplyLocation: unexpectedAction,
+    openTopic: unexpectedAction,
+    refreshTopicReplies: unexpectedAction,
+    refreshWholeTopic: unexpectedAction,
+    refreshFromMenu: unexpectedAction,
+    retryReplies: unexpectedAction,
+    toggleReplyQuote: unexpectedAction,
+    toggleTopicBodyQuote: unexpectedAction
+  };
 }
 
 export function inactiveTopicActions(
@@ -73,7 +139,7 @@ export function inactiveTopicActions(
 
 export function testPostInteractionReads(): Pick<
   ReadGateway,
-  'getLinuxDoInteractionConfig' | 'getEmojiUrls' | 'getReply' | 'getTopic' | 'getReplies'
+  'getLinuxDoInteractionConfig' | 'getEmojiUrls' | 'getReply' | 'getTopic' | 'getTopicExtras' | 'getReplies'
 > {
   return {
     getLinuxDoInteractionConfig: async () => testLinuxDoInteractionConfig,
@@ -87,6 +153,9 @@ export function testPostInteractionReads(): Pick<
     },
     getTopic: async () => {
       throw new Error('Unexpected topic reconciliation');
+    },
+    getTopicExtras: async () => {
+      throw new Error('Unexpected topic extras reconciliation');
     },
     getReplies: async () => {
       throw new Error('Unexpected replies reconciliation');

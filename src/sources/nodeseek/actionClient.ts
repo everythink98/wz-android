@@ -1,4 +1,5 @@
-import { nodeSeekActionErrorMessage, type NodeSeekActionRequest } from './actionRequest';
+import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
+import { nodeSeekActionErrorMessage, nodeSeekCreatedReplyTarget, type NodeSeekActionRequest } from './actionRequest';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { NODESEEK_VOTE_API_HEADERS, normalizeNodeSeekVoteInfo } from './polls';
 import {
@@ -8,7 +9,7 @@ import {
   unauthorizedResponse
 } from '@/platform/network/request';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { isNodeSeekChallengeResponse, NODESEEK_BASE_URL } from './protocol';
 import { canContainCloudflareChallengePage } from '@/platform/network/cloudflareChallenge';
 
@@ -27,6 +28,16 @@ export const NODESEEK_ACTION_HEADERS = {
 
 export function isConfirmedNodeSeekAction(data: unknown): data is Record<string, unknown> & { success: true } {
   return isRecord(data) && data.success === true && !isFailedActionPayload(data);
+}
+
+export function nodeSeekReplyReceipt(data: unknown, topicId?: string): ReplyWriteReceipt {
+  if (isConfirmedNodeSeekAction(data)) {
+    const message = typeof data.message === 'string' ? data.message.trim() : '';
+    return { kind: 'confirmed', target: topicId ? nodeSeekCreatedReplyTarget(data, topicId) : undefined, message };
+  }
+  if (isRecord(data) && data.success === false)
+    return { kind: 'rejected', message: nodeSeekActionErrorMessage(data, 200, 'NodeSeek 拒绝了回复请求') };
+  return { kind: 'unconfirmed', message: 'NodeSeek 未确认回复已发送' };
 }
 
 export function nodeSeekInteractionReceipt(data: unknown, action: 'upvote' | 'like' | 'dislike' | 'collection') {
@@ -99,7 +110,7 @@ export async function fetchNodeSeekVoteInfo({
   }
   const cleanUserAgent = (await resolveWebViewUserAgent(userAgent, signal)).trim();
   const url = `${NODESEEK_BASE_URL}/api/vote/info/${encodeURIComponent(cleanPollId)}`;
-  const response = await fetchWithTimeout(
+  const { response, data } = await fetchWithTimeout(
     url,
     withBrowserFetchIntent(
       {
@@ -112,13 +123,9 @@ export async function fetchNodeSeekVoteInfo({
       },
       { owner: 'write', priority: 'write' }
     ),
-    {
-      fetcher,
-      signal,
-      timeoutMs
-    }
+    { fetcher, signal, timeoutMs },
+    (response) => readNodeSeekActionPayload(response, url)
   );
-  const { data } = await readNodeSeekActionPayload(response, url);
   if (!response.ok) {
     throw nodeSeekActionError(data, response.status);
   }
@@ -149,7 +156,7 @@ export async function runNodeSeekAction({
 
   const hasBody = typeof request.body === 'string' && request.body.length > 0;
   const url = `${NODESEEK_BASE_URL}${request.path}`;
-  const response = await fetchWithTimeout(
+  const { response, data, parsedJson } = await fetchWithTimeout(
     url,
     withBrowserFetchIntent(
       {
@@ -165,17 +172,21 @@ export async function runNodeSeekAction({
       { owner: 'write', priority: 'write' }
     ),
     {
-      fetcher,
       signal,
-      timeoutMs
-    }
-  ).catch(async (error: unknown) => {
-    const unauthorized = unauthorizedResponse(error);
-    if (!unauthorized || !(error instanceof Error)) throw error;
-    const { data } = await readNodeSeekActionPayload(unauthorized, url);
-    throw Object.assign(error, { serverRejected: confirmedNodeSeekRejection(data, unauthorized.status) });
-  });
-  const { data, parsedJson } = await readNodeSeekActionPayload(response, url);
+      timeoutMs,
+      async fetcher(input, init) {
+        try {
+          return await fetcher(input, init);
+        } catch (error) {
+          const unauthorized = unauthorizedResponse(error);
+          if (!unauthorized || !(error instanceof Error)) throw error;
+          const { data } = await readNodeSeekActionPayload(unauthorized, url);
+          throw Object.assign(error, { serverRejected: confirmedNodeSeekRejection(data, unauthorized.status) });
+        }
+      }
+    },
+    (response) => readNodeSeekActionPayload(response, url)
+  );
 
   if (!response.ok || isFailedActionPayload(data)) {
     throw nodeSeekActionError(
@@ -207,9 +218,9 @@ export async function readNodeSeekActionPayload(response: Response, url: string)
   }
   try {
     const data: unknown = body === undefined ? await response.json() : JSON.parse(body);
-    return { data, parsedJson: true };
+    return { response, data, parsedJson: true };
   } catch {
-    return { data: null, parsedJson: false };
+    return { response, data: null, parsedJson: false };
   }
 }
 

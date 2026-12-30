@@ -1,4 +1,3 @@
-import copy
 from pathlib import Path
 import sys
 import unittest
@@ -22,8 +21,7 @@ class HermesFrameWindowTest(unittest.TestCase):
         self.assertEqual(result["boundaryUncertainSamples"], 2)
         for bad in ({**frame, "inputs": 2}, {**frame, "back_ns": 1_141_000_000}, {**frame, "display_matches": 2}):
             self.assertFalse(pair_window(measurement, [bad])["known"])
-        pending = copy.copy(frame)
-        pending.update(token=13, app_duration=-1)
+        pending = {**frame, "token": 13, "app_duration": -1}
         self.assertFalse(pair_window(measurement, [frame, pending])["known"])
 
 

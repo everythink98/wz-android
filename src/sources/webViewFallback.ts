@@ -6,12 +6,12 @@ import {
   markDiagnosticStage
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import type { cloudflareChallengeDiagnostics } from '@/platform/network/cloudflareChallenge';
+import type { CloudflareChallengeEvidence } from '@/platform/network/cloudflareChallenge';
 import { cancelRequestTimeoutForFallback, type Fetcher } from '@/platform/network/request';
 
 type DirectFailure =
   | { source: 'nodeseek'; reason: DiagnosticReason; evidence?: { status: number } }
-  | { source: 'linuxdo'; reason: 'verification_required'; evidence: ReturnType<typeof cloudflareChallengeDiagnostics> }
+  | { source: 'linuxdo'; reason: 'verification_required'; evidence: CloudflareChallengeEvidence }
   | { source: 'linuxdo'; reason: 'network_error' | 'timeout'; evidence?: never };
 
 // The site has already authorized this read. The browser now owns the deadline,

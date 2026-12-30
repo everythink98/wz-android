@@ -3,9 +3,14 @@ import { LRUCache } from 'lru-cache';
 import { decodeResponseUtf8 } from '@/platform/network/responseBytes';
 import type { ImageURISource } from 'react-native';
 import { normalizeImagePreviewUrl } from './imageRequestSource';
-import { RequestTimeoutError, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
-import { fetchBoundedSvgDocument, renderSvgPoster, type SvgPosterRenderResult } from './svgPosterRenderer';
-import { MAX_SVG_DOCUMENT_BYTES, SVG_POSTER_TIMEOUT_MS } from './svgPosterRendererResult';
+import { RequestTimeoutError, withAbortableTimeout } from '@/platform/network/request';
+import {
+  fetchBoundedSvgDocument,
+  renderSvgPoster,
+  type SvgPosterRenderResult,
+  MAX_SVG_DOCUMENT_BYTES,
+  SVG_POSTER_TIMEOUT_MS
+} from './svgPosterRenderer';
 import { isImageDiagnosticHeader } from './imageLoadDiagnostics';
 import { SharedSvgRequest } from './sharedSvgRequest';
 
@@ -33,11 +38,9 @@ export type CompatibleSvgArtifact = Readonly<{
   requestIdentity: string;
 }>;
 
-type CompatibleSvgArtifactWithoutPoster = Omit<CompatibleSvgArtifact, 'posterRevision' | 'posterSource'>;
+type CompatibleSvgArtifactWithoutPoster = Omit<CompatibleSvgArtifact, 'dimensions' | 'posterRevision' | 'posterSource'>;
 
 type CompatibleSvgArtifactOptions = Readonly<{
-  fetcher?: Fetcher;
-  renderPoster?: typeof renderSvgPoster;
   signal?: AbortSignal;
   onTimeout?: () => void;
 }>;
@@ -80,7 +83,7 @@ export function recoverCompatibleSvgArtifact(
     requestIdentity,
     options,
     () => null,
-    (deadlineAt, signal) => loadCompatibleSvgArtifact(source, requestIdentity, options, deadlineAt, signal),
+    (deadlineAt, signal) => loadCompatibleSvgArtifact(source, requestIdentity, deadlineAt, signal),
     (artifact) => {
       if (artifact) rememberCompatibleSvgArtifact(requestIdentity, artifact);
       return artifact;
@@ -90,7 +93,7 @@ export function recoverCompatibleSvgArtifact(
 
 export function refreshCompatibleSvgPoster(
   artifact: CompatibleSvgArtifact,
-  options: Omit<CompatibleSvgArtifactOptions, 'fetcher'> = {}
+  options: CompatibleSvgArtifactOptions = {}
 ): Promise<CompatibleSvgArtifact> {
   if (options.signal?.aborted) return Promise.reject(new Error('SVG 海报重建已取消'));
   return runCompatibleSvgRequest(
@@ -105,7 +108,7 @@ export function refreshCompatibleSvgPoster(
       const svgBase64 = svgBase64FromDocumentDataUri(artifact.documentDataUri);
       const remainingMs = remainingCompatibleSvgTime(deadlineAt);
       if (remainingMs <= 0) throw new RequestTimeoutError();
-      const poster = await (options.renderPoster || renderSvgPoster)(
+      const poster = await renderSvgPoster(
         svgBase64,
         artifact.noStore ? null : stableSvgPosterKey(artifact.requestIdentity),
         remainingMs,
@@ -126,7 +129,7 @@ export function refreshCompatibleSvgPoster(
 function runCompatibleSvgRequest<Key, T>(
   requests: Map<Key, SharedSvgRequest<T>>,
   key: Key,
-  { signal, onTimeout }: Pick<CompatibleSvgArtifactOptions, 'signal' | 'onTimeout'>,
+  { signal, onTimeout }: CompatibleSvgArtifactOptions,
   canceledValue: () => NoInfer<T>,
   run: (deadlineAt: number, signal: AbortSignal) => Promise<CompatibleSvgArtifact | null>,
   onResult: (result: CompatibleSvgArtifact | null) => T
@@ -171,7 +174,6 @@ function runCompatibleSvgRequest<Key, T>(
 async function loadCompatibleSvgArtifact(
   source: ImageURISource,
   requestIdentity: string,
-  options: CompatibleSvgArtifactOptions,
   deadlineAt: number,
   signal: AbortSignal
 ): Promise<CompatibleSvgArtifact | null> {
@@ -185,14 +187,13 @@ async function loadCompatibleSvgArtifact(
   };
   const fetchTimeoutMs = Math.min(COMPATIBLE_SVG_TIMEOUT_MS, remainingCompatibleSvgTime(deadlineAt));
   if (fetchTimeoutMs <= 0) throw new RequestTimeoutError();
-  const document = await fetchBoundedSvgDocument(uri, headers, fetchTimeoutMs, signal, 'image', options.fetcher);
-  if (signal.aborted || !document || 'bitmap' in document || document.bytes.length > MAX_SVG_DOCUMENT_BYTES)
-    return null;
+  const document = await fetchBoundedSvgDocument(uri, headers, fetchTimeoutMs, signal, 'image');
+  if (signal.aborted || !document || 'bitmap' in document) return null;
   const { bytes } = document;
   const svgBase64 = document.base64 ?? fromByteArray(bytes);
   const remainingMs = remainingCompatibleSvgTime(deadlineAt);
   if (remainingMs <= 0) throw new RequestTimeoutError();
-  const poster = await (options.renderPoster || renderSvgPoster)(
+  const poster = await renderSvgPoster(
     svgBase64,
     document.noStore ? null : stableSvgPosterKey(requestIdentity),
     remainingMs,
@@ -203,7 +204,6 @@ async function loadCompatibleSvgArtifact(
     {
       animated: isAnimatedSvg(decodeResponseUtf8(bytes)),
       noStore: document.noStore,
-      dimensions: { height: poster.documentHeight, width: poster.documentWidth },
       documentDataUri: `data:image/svg+xml;base64,${svgBase64}`,
       requestIdentity
     },
@@ -212,7 +212,7 @@ async function loadCompatibleSvgArtifact(
 }
 
 function artifactWithPoster(
-  artifact: CompatibleSvgArtifactWithoutPoster | CompatibleSvgArtifact,
+  artifact: CompatibleSvgArtifactWithoutPoster,
   poster: SvgPosterRenderResult
 ): CompatibleSvgArtifact {
   const posterRevision = nextPosterRevision;
@@ -310,6 +310,7 @@ function isAnimatedSvg(svg: string) {
 const CSS_ANIMATION_NAME_RESET_TOKENS = new Set(['inherit', 'initial', 'none', 'revert', 'revert-layer', 'unset']);
 
 const CSS_ANIMATION_NON_NAME_TOKENS = new Set([
+  ...CSS_ANIMATION_NAME_RESET_TOKENS,
   'accumulate',
   'add',
   'alternate',
@@ -323,20 +324,14 @@ const CSS_ANIMATION_NON_NAME_TOKENS = new Set([
   'ease-out',
   'forwards',
   'infinite',
-  'inherit',
-  'initial',
   'linear',
-  'none',
   'normal',
   'paused',
   'replace',
   'reverse',
-  'revert',
-  'revert-layer',
   'running',
   'step-end',
-  'step-start',
-  'unset'
+  'step-start'
 ]);
 
 export function stableImageRequestKey(value: string) {

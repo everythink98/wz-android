@@ -16,9 +16,8 @@ import { HTMLElement } from 'node-html-parser';
 import { holdNativeSplashUntilLayout } from '@/app/useAppStartupRuntime';
 import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
 import { linuxDoBrowserDocument, nodeSeekBrowserDocument } from '@/sources/browserDocuments';
-import { useUserController } from '@/features/user/useUserController';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
-import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
+import { createDiscourseReadingRuntime } from '../../src/sources/discourseReadingRuntime';
 import { appQueryClient } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -28,17 +27,9 @@ import {
   createAccountSessionViewModel
 } from '@/domain/session/siteSessionState';
 import { createReadGateway } from '@/sources/readGateway';
-import { getFeed } from '@/sources/feedRead';
-import { searchTopics } from '@/sources/searchRead';
-import { linuxDoNotificationAdapter } from '@/sources/discourseNotifications';
-import { getLinuxDoUserTopics } from '@/sources/linuxdo/account';
-import { nodeSeekNotificationAdapter } from '@/sources/nodeseek/notifications';
-import { embeddedTopics } from '@/sources/nodeseek/feedParser';
-import { parseYaohuoListHtml } from '../../tests/helpers/yaohuoHtml';
 import { saveNotificationState } from '../../tests/helpers/notificationState';
-import { mergeTopics } from '@/domain/forum/feed';
-import { accessRequirementLevelValue } from '@/domain/forum/presentation';
-import { createForumTextIndex, isRecord, parseForumContentHtml, parseHtml } from '@/domain/forum/html';
+import { createForumTextIndex, parseForumContentHtml, parseHtml } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { prepareSanitizedForumContent, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { sanitizeContentHtml, sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
 import { getLinuxDoTopic } from '@/sources/linuxdo/reader';
@@ -63,8 +54,9 @@ import {
 } from '@/platform/notifications/notificationWorker';
 import { dismissSourceNotificationExact, notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJournal';
-import { createUserActivityResponse, laneFor } from '../../tests/fixtures/userActivityEvidence';
-import type { Source, Topic } from '@/domain/forum/models';
+import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
+import { appendDiagnosticEvent } from '@/platform/diagnostics/diagnosticFileStore';
+import type { Topic } from '@/domain/forum/models';
 import { FeedScreen } from '@/features/feed/FeedScreen';
 import { useFeedController } from '@/features/feed/useFeedController';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
@@ -78,18 +70,18 @@ import { AcceptanceProof } from './acceptance';
 import { PlatformExportsProof } from './platformExports';
 import { verifyNotificationQuality } from './notificationQuality';
 import { prepareBackgroundProof } from './background';
-import { createContentWorkSample, measureContentWork, verifyContentChain, type ContentWork } from './contentChainProof';
+import {
+  createContentWorkSample,
+  createContentWorkMetrics,
+  measureContentWork,
+  verifyContentChain
+} from './contentChainProof';
 import { verifyPendingPollMaterialization } from './pendingPollProof';
 import { acquireReviewProofEnvironment, finishReviewProofEnvironment, type ReviewProofFailure } from './environment';
-import { runReviewProofCheck, type ReviewProofCheck, type ReviewProofCheckResult } from './check';
-import {
-  verificationRecoveryProofModes,
-  verifyLegacyIdentityDeadline,
-  verifyRecoveryProof
-} from './verificationRecoveryProof';
+import { deferred, runReviewProofCheck, type ReviewProofCheck, type ReviewProofCheckResult } from './check';
+import { verificationRecoveryProofModes, verifyRecoveryProof } from './verificationRecoveryProof';
 import { readingEntryProofModes, verifyReadingEntryProof, type ReadingProofAction } from './readingEntryProof';
 import { verifyEditorReceiptReview } from './editorReceiptReview';
-import { scopedAggregateFeedFixtureCursor, verifySourcePaginationReview } from './sourcePaginationReview';
 import { assertProofStorageBindings } from '../reader-storage-proof/bindings';
 
 // Isolated developer entry only. Synthetic payloads test boundaries, never upstream protocol claims.
@@ -106,15 +98,30 @@ async function until(test: () => unknown, message: string) {
     await delay();
   }
 }
-function deferred() {
-  let release: () => void = () => {
-    throw new Error('Deferred not initialized');
-  };
-  const promise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { promise, release };
+const entityLayouts = [
+  'single-decimal-leading-cut',
+  'single-hex-leading-cut',
+  'double-decimal-leading-cut',
+  'double-hex-leading-cut',
+  'single-decimal-trailing-cut',
+  'double-decimal-trailing-cut'
+];
+
+function entityCut(layout: string, depth: number) {
+  const double = layout.startsWith('double-');
+  const hex = layout.includes('-hex-');
+  const trailing = layout.endsWith('trailing-cut');
+  const prefix = `${double ? '&amp;' : '&'}#${hex ? 'x' : ''}`;
+  const suffix = hex ? '20;' : '32;';
+  const expectedAt = (position: number) =>
+    trailing
+      ? double
+        ? `&#${'0'.repeat(depth - position)}`
+        : `\uFFFD${'0'.repeat(depth - position - 1)}`
+      : `${'0'.repeat(depth - position)}${suffix}`;
+  return { double, hex, trailing, prefix, suffix, expectedAt };
 }
+
 function HookProbe<T>({ useValue, observe }: { useValue: () => T; observe: (value: T) => void }) {
   const value = useValue();
   useLayoutEffect(() => observe(value));
@@ -507,10 +514,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       check(html.includes('style="color: #00ff00"'), 'Deep terminal style was lost');
       check(/&lt;safe&gt;[\s\S]*after/.test(html), 'Deep terminal text changed');
     });
-    const voteMetrics = {
-      workInstrumentation: 'native-array+native-string+real-DOM+decoder-input',
-      samples: [] as ContentWork[]
-    };
+    const voteMetrics = createContentWorkMetrics();
     await run(
       'content-hermes-nodeseek-deep-vote-markers',
       async () => {
@@ -564,10 +568,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       },
       voteMetrics
     );
-    const metadataMetrics = {
-      workInstrumentation: 'native-array+native-string+real-DOM+decoder-input',
-      samples: [] as ContentWork[]
-    };
+    const metadataMetrics = createContentWorkMetrics();
     await run(
       'content-hermes-deep-image-metadata',
       async () => {
@@ -635,10 +636,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       },
       metadataMetrics
     );
-    const renderedPollMetrics = {
-      workInstrumentation: 'native-array+native-string+real-DOM+decoder-input',
-      samples: [] as ContentWork[]
-    };
+    const renderedPollMetrics = createContentWorkMetrics();
     await run(
       'content-hermes-nodeseek-deep-rendered-polls',
       async () => {
@@ -754,33 +752,19 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       },
       renderedPollMetrics
     );
-    const entityMetrics = {
-      workInstrumentation: 'native-array+native-string+real-DOM+decoder-input',
-      samples: [] as ContentWork[]
-    };
+    const entityMetrics = createContentWorkMetrics();
     await run(
       'content-hermes-deep-entity-boundaries',
       async () => {
         check('HermesInternal' in globalThis, 'Entity boundary proof requires Hermes');
         for (const depth of [2048, 16_384]) {
-          for (const layout of [
-            'single-decimal-leading-cut',
-            'single-hex-leading-cut',
-            'double-decimal-leading-cut',
-            'double-hex-leading-cut',
-            'single-decimal-trailing-cut',
-            'double-decimal-trailing-cut'
-          ]) {
+          for (const layout of entityLayouts) {
             for (const operation of [
               'createForumTextIndex',
               'sanitizeContentHtmlWithRoot',
               'normalizeRenderedNodeSeekPollRoot'
             ] as const) {
-              const double = layout.startsWith('double-');
-              const hex = layout.includes('-hex-');
-              const trailing = layout.endsWith('trailing-cut');
-              const prefix = `${double ? '&amp;' : '&'}#${hex ? 'x' : ''}`;
-              const suffix = hex ? '20;' : '32;';
+              const { double, hex, trailing, prefix, suffix, expectedAt } = entityCut(layout, depth);
               const className = operation === 'normalizeRenderedNodeSeekPollRoot' ? 'vote-panel' : 'meta';
               const opening = `<div class="${className}">`;
               const chain = trailing
@@ -827,11 +811,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
                 for (const position of [0, Math.floor(depth / 2), depth - 1]) {
                   const range = observedIndex.range(nodes[position]);
                   const value = materializeTextRange(range);
-                  const expected = trailing
-                    ? double
-                      ? `&#${'0'.repeat(depth - position)}`
-                      : `\uFFFD${'0'.repeat(depth - position - 1)}`
-                    : `${'0'.repeat(depth - position)}${suffix}`;
+                  const expected = expectedAt(position);
                   check(value === expected, 'Partial entity output changed');
                 }
               } else {
@@ -851,8 +831,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       entityMetrics
     );
     const forestMetrics = {
-      workInstrumentation: 'native-array+native-string+real-DOM+decoder-input',
-      samples: [] as ContentWork[],
+      ...createContentWorkMetrics(),
       auxOutputs: [] as { name: string; outputVerified: boolean }[]
     };
     await run(
@@ -860,20 +839,9 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       async () => {
         check('HermesInternal' in globalThis, 'New subtree proof requires Hermes');
         for (const depth of [2048, 16_384]) {
-          for (const layout of [
-            'single-decimal-leading-cut',
-            'single-hex-leading-cut',
-            'double-decimal-leading-cut',
-            'double-hex-leading-cut',
-            'single-decimal-trailing-cut',
-            'double-decimal-trailing-cut'
-          ]) {
+          for (const layout of entityLayouts) {
             for (const queryOrder of ['root-first', 'leaves-first', 'moved-known'] as const) {
-              const double = layout.startsWith('double-');
-              const hex = layout.includes('-hex-');
-              const trailing = layout.endsWith('trailing-cut');
-              const prefix = `${double ? '&amp;' : '&'}#${hex ? 'x' : ''}`;
-              const suffix = hex ? '20;' : '32;';
+              const { trailing, prefix, suffix, expectedAt } = entityCut(layout, depth);
               const chain = trailing
                 ? '<span>'.repeat(depth) + prefix + '0</span>'.repeat(depth) + suffix
                 : prefix + '<span>0'.repeat(depth) + suffix + '</span>'.repeat(depth);
@@ -912,11 +880,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
                 root
               );
               for (const position of [0, Math.floor(depth / 2), depth - 1]) {
-                const expected = trailing
-                  ? double
-                    ? `&#${'0'.repeat(depth - position)}`
-                    : `\uFFFD${'0'.repeat(depth - position - 1)}`
-                  : `${'0'.repeat(depth - position)}${suffix}`;
+                const expected = expectedAt(position);
                 check(materializeTextRange(index.range(nodes[position])) === expected, 'New entity cut output changed');
               }
               check(materializeTextRange(index.range(root)) === rootBefore, 'Known ancestor snapshot was rebuilt');
@@ -1002,10 +966,6 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
           const known = root.querySelector('aside');
           check(known, 'Held tape known node is missing');
           const held = index.range(known);
-          const tape = held[0]?.tape;
-          check(tape, 'Held range has no tape');
-          const beforeText = tape.text;
-          const beforePrefix = Array.from(tape.nonWhitespacePrefix);
           const branch = crossLeaf();
           known.set_content('moved text');
           branch.appendChild(known);
@@ -1013,19 +973,12 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
           check(index.hasText(branch), 'Moved branch is not visible');
           check(materializeTextRange(index.range(known)) === 'moved text', 'Moved known range was not refreshed');
           check(materializeTextRange(held) === '&#32;', 'Held range output changed');
-          check(
-            tape.text === beforeText &&
-              beforePrefix.length === tape.nonWhitespacePrefix.length &&
-              beforePrefix.every((value, position) => value === tape.nonWhitespacePrefix[position]),
-            'Held tape or whitespace prefix changed'
-          );
         });
       },
       forestMetrics
     );
     const duplicatePollMetrics = {
-      workInstrumentation: 'native-array+native-string+real-DOM+decoder-input',
-      samples: [] as ContentWork[],
+      ...createContentWorkMetrics(),
       auxOutputs: [] as { count: number; outputVerified: boolean }[]
     };
     await run(
@@ -1111,10 +1064,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
     );
     await verifyContentChain(run);
     await verifyPendingPollMaterialization(run);
-    const restrictedMetrics = {
-      workInstrumentation: 'native-array+native-string+real-DOM+decoder-input',
-      samples: [] as ContentWork[]
-    };
+    const restrictedMetrics = createContentWorkMetrics();
     await run(
       'content-hermes-nodeseek-restricted-fallback',
       async () => {
@@ -1218,243 +1168,6 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       },
       restrictedMetrics
     );
-    await run('feed-hermes-unique-candidate-quota-and-buffer', async () => {
-      check('HermesInternal' in globalThis, 'Aggregate Feed proof requires Hermes');
-      const buffered: Topic[] = Array.from({ length: 20 }, (_, index) => ({
-        source: 'linuxdo',
-        id: String(index + 1),
-        title: `Buffered ${index + 1}`,
-        author: 'alice',
-        url: `https://linux.do/t/topic/${index + 1}`,
-        createdAt: new Date(Date.UTC(2026, 9, 1, 0, 1, 60 - index)).toISOString()
-      }));
-      const topics = Array.from({ length: 30 }, (_, index) => ({
-        id: index === 0 ? 1 : 100 + index,
-        title: `Incoming ${index}`,
-        slug: 'topic',
-        created_at: new Date(Date.UTC(2026, 9, 1, 0, 0, 30 - index)).toISOString(),
-        posts_count: 1,
-        ...(index === 0 ? { required_trust_level: 3 } : {})
-      }));
-      let requests = 0;
-      const fetcher = async () => {
-        requests += 1;
-        return new Response(JSON.stringify({ topic_list: { topics }, categories: [], users: [] }), {
-          headers: { 'content-type': 'application/json' }
-        });
-      };
-      const cursor = await scopedAggregateFeedFixtureCursor('linuxdo', buffered, 2);
-      const first = await getFeed({ source: 'all', page: 2, cursor, limit: 30, includedSources: ['linuxdo'], fetcher });
-      check(first.items.length === 30 && mergeTopics([], first.items).length === 30, 'Duplicate consumed page quota');
-      check(
-        JSON.stringify(first.items.map((item) => item.id)) ===
-          JSON.stringify([
-            ...buffered.map((item) => item.id),
-            ...Array.from({ length: 10 }, (_, index) => String(101 + index))
-          ]),
-        'Aggregate candidate order changed'
-      );
-      check(accessRequirementLevelValue(first.items[0].accessRequirement) === 3, 'Duplicate access metadata was lost');
-      const second = await getFeed({
-        source: 'all',
-        page: 3,
-        cursor: first.nextCursor ?? undefined,
-        limit: 30,
-        includedSources: ['linuxdo'],
-        fetcher
-      });
-      check(
-        JSON.stringify(second.items.map((item) => item.id)) ===
-          JSON.stringify(Array.from({ length: 19 }, (_, index) => String(111 + index))) &&
-          !second.hasMore &&
-          requests === 1,
-        'Remaining cursor candidates were lost, repeated, or fetched again'
-      );
-    });
-    await run('source-pagination-and-publication-dates', verifySourcePaginationReview);
-    await run('sources-receipts-search-pagination-dates', async () => {
-      const json = (body: unknown) =>
-        new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
-      const linuxRead = await linuxDoNotificationAdapter.markAllRead({
-        identityKey: 'linuxdo:proof',
-        userId: 'proof',
-        userAgent: 'proof',
-        fetcher: async (url) => json(new URL(url).pathname === '/session/csrf' ? { csrf: 'proof' } : { success: false })
-      });
-      const mention = {
-        source: 'nodeseek',
-        id: 'at-me:11',
-        kind: 'mention',
-        actor: { name: 'Proof' },
-        title: 'Topic',
-        createdAt: null,
-        unread: true,
-        target: { type: 'information' },
-        remoteGroup: 'at-me',
-        remoteReadId: '11'
-      } as const;
-      const nodeRead = await nodeSeekNotificationAdapter.markRead(
-        mention,
-        { notification: mention, title: mention.title },
-        {
-          identityKey: 'nodeseek:7',
-          userId: '7',
-          userAgent: 'proof',
-          fetcher: async () => json({})
-        }
-      );
-      check(!linuxRead.confirmed && !nodeRead.confirmed, 'Missing mark-read receipts cleared notifications');
-
-      const invalid = await searchTopics({
-        source: 'v2ex',
-        query: 'topic',
-        fetcher: async () => new Response('<html>Maintenance</html>')
-      }).then(
-        () => undefined,
-        (error: unknown) => isRecord(error) && error.reason
-      );
-      check(invalid === 'parse_empty', 'Malformed V2EX response appeared as an empty result');
-      const search = await searchTopics({
-        source: 'v2ex',
-        query: 'topic',
-        fetcher: async () => json({ hits: [{ id: 12, title: 'Topic' }] })
-      });
-      const undated = search.items[0];
-      const nodeTopic = embeddedTopics({ posts: [{ postId: 12, title: 'Topic' }] })[0];
-      const yaohuoTopic = parseYaohuoListHtml('<div class="list"><a href="/bbs-12.html">Topic</a></div>').items[0];
-      check(
-        [undated, nodeTopic, yaohuoTopic].every(
-          (topic) => topic?.id === '12' && topic.createdAt === '' && topic.lastReplyAt === undefined
-        ),
-        'An undated source topic gained a timestamp'
-      );
-      const cursor = await scopedAggregateFeedFixtureCursor('v2ex', [undated]);
-      const buffered = await getFeed({
-        source: 'all',
-        page: 2,
-        limit: 1,
-        includedSources: ['v2ex'],
-        cursor,
-        fetcher: async () => {
-          throw new Error('Unexpected source read for buffered topic');
-        }
-      });
-      check(buffered.items[0]?.id === '12' && !buffered.hasMore, 'Aggregate feed lost an undated buffered topic');
-
-      const userPage = await getLinuxDoUserTopics(
-        { source: 'linuxdo', id: 'proof', username: 'proof', url: 'https://linux.do/u/proof', topicCount: 1 },
-        {
-          fetcher: async () =>
-            json({
-              topic_list: {
-                topics: [{ id: 31, title: 'Topic', created_at: '2025-02-01T00:00:00Z', posts_count: 1 }],
-                more_topics_url: '/topics/created-by/proof.json?page=1'
-              }
-            })
-        }
-      );
-      check(userPage.nextCursor === '1', 'Stale profile total hid a linked topic page');
-    });
-    for (const source of ['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const) {
-      for (const failedLane of ['topics', 'replies'] as const) {
-        await run(`user-${source}-${failedLane}-failure-retry-refresh`, async () => {
-          const responseFor = createUserActivityResponse(source, false);
-          let failure: typeof failedLane | undefined = failedLane;
-          const requests: string[] = [];
-          const fetcher = async (url: string) => {
-            requests.push(url);
-            return responseFor(url, failure);
-          };
-          const gateway = userGateway(source, fetcher);
-          const get = await hook(function useValue() {
-            return useUserController(userOptions(source, gateway));
-          });
-          const other = failedLane === 'topics' ? 'replies' : 'topics';
-          const error = () => get().activity[failedLane].error;
-          await until(
-            () => get().activity[other].items?.length === 1 && error(),
-            'Failed lane or healthy lane not settled'
-          );
-          check(get().activity[failedLane].items === undefined, 'Failure seeded fake empty success');
-          const before = requests.length;
-          failure = undefined;
-          await get().activity[failedLane].retry();
-          await until(
-            () => get().activity[failedLane].items?.length === 1 && !error(),
-            'Independent retry did not recover'
-          );
-          check(!requests.slice(before).some((url) => laneFor(url) === other), 'Retry reread healthy lane');
-          const trusted = JSON.stringify(get().activity[failedLane].items);
-          failure = failedLane;
-          await get().refreshUser();
-          await until(error, 'Failed refresh not exposed');
-          check(JSON.stringify(get().activity[failedLane].items) === trusted, 'Failed refresh replaced trusted data');
-        });
-      }
-    }
-    for (const order of ['page-first', 'refresh-first']) {
-      await run(`user-race-${order}`, async () => {
-        const page = deferred();
-        const refresh = deferred();
-        let pageStarted = false;
-        let refreshStarted = false;
-        let refreshing = false;
-        const fetcher = async (url: string) => {
-          if (url.includes('getInfo')) {
-            if (refreshing) {
-              refreshStarted = true;
-              await refresh.promise;
-            }
-            return new Response(
-              JSON.stringify({ success: true, detail: { member_id: 7, member_name: 'alice', nPost: 30, nComment: 0 } })
-            );
-          }
-          if (url.includes('list-comments')) return new Response('{"success":true,"comments":[]}');
-          if (new URL(url).searchParams.get('page') === '2') {
-            pageStarted = true;
-            await page.promise;
-            return new Response(JSON.stringify({ success: true, discussions: [{ post_id: 999, title: 'late page' }] }));
-          }
-          // Boundary fixtures use only already-evidenced NodeSeek fields.
-          return new Response(
-            JSON.stringify({
-              success: true,
-              discussions: Array.from({ length: 15 }, (_, index) => ({
-                post_id: (refreshing ? 100 : 1) + index,
-                title: refreshing ? 'fresh' : 'old'
-              }))
-            })
-          );
-        };
-        const gateway = userGateway('nodeseek', fetcher);
-        const get = await hook(function useValue() {
-          return useUserController(userOptions('nodeseek', gateway));
-        });
-        await until(() => get().activity.topics.items?.length === 15, 'Initial page not loaded');
-        const paging = get().loadMoreActivity('topics');
-        await until(() => pageStarted, 'Next page not started');
-        refreshing = true;
-        const refreshingPromise = get().refreshUser();
-        await until(() => refreshStarted, 'Refresh did not start');
-        if (order === 'page-first') {
-          page.release();
-          await paging;
-          refresh.release();
-          await refreshingPromise;
-        } else {
-          refresh.release();
-          await refreshingPromise;
-          page.release();
-          await paging;
-        }
-        await until(() => get().activity.topics.items?.[0]?.id === '100', 'Fresh first page was overwritten');
-        check(
-          get().activity.topics.items?.length === 15 &&
-            !get().activity.topics.items?.some((topic) => topic.id === '999'),
-          'Canceled old page leaked into refreshed list'
-        );
-      });
-    }
     for (const outcome of ['success', 'failure']) {
       await run(`feed-native-host-cold-${outcome}`, async () => {
         const pending = deferred();
@@ -1467,7 +1180,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
               }
             })
           );
-        const gateway = userGateway('linuxdo', async (url) => {
+        const gateway = proofReadGateway(async (url) => {
           if (url.includes('/new.json')) {
             pendingStarted = true;
             await pending.promise;
@@ -1531,7 +1244,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
             mount,
             until,
             metrics,
-            baseGateway: userGateway('linuxdo', async () => {
+            baseGateway: proofReadGateway(async () => {
               throw new Error('Unexpected reading proof transport');
             }),
             requestOrder: async (action) => {
@@ -1553,9 +1266,6 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
         metrics
       );
     }
-    await run('identity-legacy-confirmation-deadline', () =>
-      verifyLegacyIdentityDeadline({ hook, unmount: () => mount(null), until })
-    );
     for (const mode of verificationRecoveryProofModes) {
       await run(`verification-core-${mode}`, () =>
         verifyRecoveryProof(mode, { hook, unmount: () => mount(null), until })
@@ -1691,8 +1401,11 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       onSessionExpired: () => undefined,
       requestAccountRecheck: () => undefined,
       openSource: () => false,
+      notify: () => undefined,
       privateAccessAllowed: () => false,
+      checkRestoredAccount: () => undefined,
       remoteReady: false,
+      sessionsReady: true,
       sessionEpochs: initialForumSessionEpochs,
       sessions
     };
@@ -1708,11 +1421,34 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       await run(`notification-${mode}`, async () => {
         await AsyncStorage.setItem(NOTIFICATION_STORAGE_KEY, JSON.stringify(state));
         const originalGet = AsyncStorage.getItem;
+        const originalSet = AsyncStorage.setItem;
         const originalPermission = Permissions.getPermissionsAsync;
         const paused = deferred();
+        const unmounted = deferred();
+        let loadTrace: string | undefined;
+        let canceled = false;
+        let registrations = 0;
+        let writes = 0;
         let rejectStorage = mode === 'storage-retry';
         let reads = 0;
         try {
+          if (mode === 'unmount-late') {
+            setDiagnosticWriter((event) => {
+              if (
+                event.operation === 'notification-runtime' &&
+                event.phase === 'intent' &&
+                event.state === 'state-load'
+              )
+                loadTrace = event.traceId;
+              if (event.traceId === loadTrace && event.phase === 'finish') canceled = event.outcome === 'canceled';
+              if (event.operation === 'notification-registration' && event.phase === 'intent') registrations++;
+              appendDiagnosticEvent(event);
+            });
+            AsyncStorage.setItem = (key, value) => {
+              if (key === NOTIFICATION_STORAGE_KEY) writes++;
+              return originalSet.call(AsyncStorage, key, value);
+            };
+          }
           AsyncStorage.getItem = async (key) => {
             if (key === NOTIFICATION_STORAGE_KEY) {
               reads += 1;
@@ -1726,7 +1462,9 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
               throw new Error('Injected platform permission error');
             };
           const get = await hook(function useValue() {
-            return useNotificationsRuntime(notificationOptions);
+            const runtime = useNotificationsRuntime(notificationOptions);
+            useEffect(() => () => unmounted.release(), []);
+            return runtime;
           });
           if (mode === 'storage-retry') {
             await until(
@@ -1774,18 +1512,27 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
             );
           } else {
             await until(() => reads === 1, 'Storage read not started');
+            const initialization = get().retryInitialization();
             mount(null);
-            await delay(100);
+            await unmounted.promise;
             paused.release();
-            await delay(150);
+            await initialization;
             check(
-              !get().ready && (await loadNotificationState()).sources.nodeseek.unreadCount === 80,
+              canceled &&
+                reads === 1 &&
+                registrations === 0 &&
+                writes === 0 &&
+                (await originalGet.call(AsyncStorage, NOTIFICATION_STORAGE_KEY)) === JSON.stringify(state),
               'Unmounted initialization committed late result'
             );
           }
         } finally {
           paused.release();
           AsyncStorage.getItem = originalGet;
+          if (mode === 'unmount-late') {
+            AsyncStorage.setItem = originalSet;
+            setDiagnosticWriter(appendDiagnosticEvent);
+          }
           Permissions.getPermissionsAsync = originalPermission;
         }
       });
@@ -1833,7 +1580,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
           const result = await runNotificationBackgroundWorker({
             sources: ['nodeseek'],
             sourceAllowed: () => true,
-            privateAccessAllowed: (_source, identity) => identity === activeIdentity,
+            candidateCurrent: (_source, identity) => identity === activeIdentity,
             network: {
               restoreProxy: async () => undefined,
               probeAccess: async () => ({
@@ -1946,7 +1693,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
   write(results.every((result) => result.passed) ? 'passed' : 'failed');
 }
 
-function userGateway(source: Source, fetcher: (url: string) => Promise<Response>) {
+function proofReadGateway(fetcher: (url: string) => Promise<Response>) {
   return createReadGateway({
     linuxDoUserAgent: () => 'isolated-proof',
     reading: createDiscourseReadingRuntime({
@@ -1966,7 +1713,7 @@ function userGateway(source: Source, fetcher: (url: string) => Promise<Response>
     fetcher,
     anonymousFetcher: fetcher,
     nodeSeekUserAgent: () => 'isolated-proof',
-    getVisibleContentSources: () => [source],
+    getVisibleContentSources: () => ['linuxdo'],
     readSessionRuntimeSnapshot: (site) => ({
       source: site,
       authenticated: true,
@@ -1977,21 +1724,6 @@ function userGateway(source: Source, fetcher: (url: string) => Promise<Response>
       sourceEnabled: true
     })
   });
-}
-function userOptions(source: Source, readGateway: ReturnType<typeof createReadGateway>) {
-  return {
-    onRetryIdentityStatus: () => undefined,
-    active: true,
-    notify: () => undefined,
-    readerData: createEmptyReaderData(),
-    readGateway,
-    openLogin: () => undefined,
-    showLinuxDoVerification: () => undefined,
-    showNodeSeekVerification: () => undefined,
-    requestYaohuoVerification: () => undefined,
-    showYaohuoLogin: () => undefined,
-    user: { source, id: '7', username: 'alice', url: 'https://example.invalid/isolated-user' }
-  };
 }
 const proofReader = createEmptyReaderData();
 const proofStyle = {
@@ -2022,9 +1754,7 @@ function FeedProbe({
     notify: () => undefined,
     readerData: feedReader,
     readerDataLoaded: true,
-    showLinuxDoVerification: () => undefined,
-    showNodeSeekVerification: () => undefined,
-    requestYaohuoVerification: () => undefined,
+    requestReadVerification: async () => false,
     showYaohuoLogin: () => undefined,
     readGateway: gateway
   });

@@ -9,6 +9,7 @@ import { readYaohuoAccountStatus } from './accountStatus';
 import { readYaohuoJsonResponse, yaohuoLoginRequirementReason } from './sessionParser';
 import { htmlResponse, withResponseUrl } from '../../../tests/helpers/jsonResponse';
 import { guestPages, signedInHome, signedInPages } from '../../../tests/helpers/yaohuoAccountPages';
+import { pendingFetch } from '../../../tests/helpers/pendingFetch';
 import { yaohuoLoginWithTurnstile } from '../../../tests/helpers/yaohuoLogin';
 
 it.each([200, 401])(
@@ -150,7 +151,7 @@ describe('Yaohuo account status', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it('projects only a canonical login form as an expired session', async () => {
+  it('projects a canonical login form as an anonymous account', async () => {
     const fetcher = guestPages(
       '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"></form>'
     );
@@ -158,6 +159,7 @@ describe('Yaohuo account status', () => {
     const result = await accountStatus(fetcher);
 
     expect(result.failed).toBeUndefined();
+    expect(result.session.status).toBe('anonymous');
     expect(result.session.currentUser).toBeUndefined();
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
@@ -170,35 +172,46 @@ describe('Yaohuo account status', () => {
     await expect(accountStatus(fetcher)).rejects.toThrow(/暂时无法确认|访问验证/);
   });
 
-  it('propagates caller cancellation', async () => {
+  it.each(['before dispatch', 'in flight'])('propagates caller cancellation %s', async (phase) => {
     const controller = new AbortController();
-    const fetcher = vi.fn(
-      (_input: string, init?: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () =>
-            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
-          );
-        })
-    );
+    const fetcher = pendingFetch();
     const request = readYaohuoAccountStatus({ fetcher, readManagedCookieHeader, signal: controller.signal });
-
+    if (phase === 'in flight') await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     controller.abort();
-
     await expect(request).rejects.toThrow('请求已取消');
+    expect(fetcher).toHaveBeenCalledTimes(phase === 'in flight' ? 1 : 0);
   });
 
-  it('leaves the existing 15 second watchdog on each HTTP request', async () => {
+  it.each(['homepage', 'login page'])('starts a separate 15 second watchdog on the %s', async (page) => {
     vi.useFakeTimers();
-    const fetcher = vi.fn(() => new Promise<Response>(() => {}));
-
     try {
+      const fetcher = pendingFetch(false);
+      if (page === 'login page') {
+        fetcher.mockImplementationOnce(
+          () =>
+            new Promise<Response>((resolve) => {
+              setTimeout(() => resolve(htmlResponse('<main>公开主题</main>')), 1_000);
+            })
+        );
+      }
+      const settled = vi.fn();
       const request = accountStatus(fetcher);
-      const assertion = expect(request).rejects.toThrow('请求超时，请稍后重试');
+      void request.then(settled, settled);
 
-      await vi.advanceTimersByTimeAsync(15_000);
-
-      await assertion;
-      expect(fetcher).toHaveBeenCalledTimes(1);
+      if (page === 'login page') {
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(fetcher).toHaveBeenNthCalledWith(
+          2,
+          'https://www.yaohuo.me/waplogin.aspx?siteid=1000',
+          expect.anything()
+        );
+      }
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledTimes(1);
+      await expect(request).rejects.toThrow('请求超时，请稍后重试');
+      expect(fetcher).toHaveBeenCalledTimes(page === 'login page' ? 2 : 1);
     } finally {
       vi.useRealTimers();
     }

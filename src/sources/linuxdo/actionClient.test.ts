@@ -1,3 +1,4 @@
+import { formFields } from '../../../tests/helpers/formFields';
 import { describe, expect, it, vi } from 'vitest';
 import { withResponseUrl } from '../../../tests/helpers/jsonResponse';
 
@@ -27,11 +28,11 @@ it.each([401, 409, 429])('preserves HTTP %s when the write response is JSON null
 const { emptySecureStore } = await vi.hoisted(() => import('../../../tests/helpers/storageMocks'));
 vi.mock('expo-secure-store', emptySecureStore);
 
-import { loadLinuxDoReplyEditSource, runLinuxDoAction } from './actionClient';
+import { loadLinuxDoReplyEditSource, runLinuxDoAction, runLinuxDoInteraction } from './actionClient';
 import { buildDiscourseActionRequest } from '@/sources/discourse/actionRequest';
-import { discourseLikeReceipt } from '@/sources/discourse/model';
-import { discourseReplyReceipt } from '@/sources/replyReceipt';
-import { rejectUnauthorizedResponse } from '@/platform/network/request';
+import { discourseReplyReceipt } from './replyReceipt';
+import { rejectUnauthorizedResponse, type Fetcher } from '@/platform/network/request';
+import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import { isConfirmedUploadRejection } from '@/platform/network/uploadOutcome';
 
@@ -96,17 +97,12 @@ describe('linux.do action client', () => {
     'checks interaction evidence on HTTP %i for returned post %i (WRITE-03)',
     async (status, id, rejected) => {
       const body = { id, actions_summary: [{ id: 2, acted: true }], errors: ['保存失败'] };
-      const interactionAccepted = vi.fn((data: unknown, httpStatus?: number) =>
-        Boolean(discourseLikeReceipt(data, 101, true, httpStatus))
-      );
-      const options = {
-        request: likeRequest(),
+      const interaction = { type: 'set-like', postId: 101, active: true } as const;
+      const result = runLinuxDoInteraction(interaction, {
         csrfToken: 'fixture',
-        fetcher: rejectUnauthorizedResponse('linuxdo', async () => Response.json(body, { status })),
-        interactionAccepted
-      };
-      await expect(runLinuxDoAction(options)).rejects.toMatchObject({ status, serverRejected: rejected });
-      expect(interactionAccepted).toHaveBeenCalledExactlyOnceWith(body, status);
+        fetcher: rejectUnauthorizedResponse('linuxdo', async () => Response.json(body, { status }))
+      });
+      await expect(result).rejects.toMatchObject({ status, serverRejected: rejected });
     }
   );
 
@@ -137,12 +133,17 @@ describe('linux.do action client', () => {
     ['需要等级 Lv3 才能查看', 403],
     ['CSRF token invalid，请先登录', 403],
     ['login settings failed', 500]
-  ])('does not request account rechecks for %s', async (message, status) => {
-    const fetcher = vi.fn(async () => new Response(JSON.stringify({ errors: [message] }), { status: Number(status) }));
-    const error = await runLinuxDoAction({ request: likeRequest(), fetcher }).catch((error) => error);
-    expect(error).toBeInstanceOf(Error);
-    expect(error).not.toHaveProperty('reason', 'account-recheck-required');
-    expect(fetcher).toHaveBeenCalledTimes(1);
+  ] as const)('does not request account rechecks for %s during preflight or the write', async (message, status) => {
+    for (const csrfToken of [undefined, 'fixture']) {
+      const fetcher = vi.fn<Fetcher>(async () => Response.json({ errors: [message] }, { status }));
+      const error = await runLinuxDoAction({ request: likeRequest(), csrfToken, fetcher }).catch((error) => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ source: 'linuxdo', status, message });
+      expect(error).not.toHaveProperty('reason', 'account-recheck-required');
+      expect(fetcher.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
+        csrfToken ? ['https://linux.do/post_actions', 'POST'] : ['https://linux.do/session/csrf', 'GET']
+      ]);
+    }
   });
 
   it('preserves an explicit login requirement as an account recheck signal without retrying the write', async () => {
@@ -162,7 +163,7 @@ describe('linux.do action client', () => {
   });
 
   it('gets a CSRF token through the read-only cookie jar and preserves write priority', async () => {
-    const fetcher = vi.fn(async (input: string) => {
+    const fetcher = vi.fn(async (input: string, _init?: RequestInit) => {
       if (input === 'https://linux.do/session/csrf') {
         return new Response(JSON.stringify({ csrf: 'csrf-token' }), {
           headers: { 'content-type': 'application/json' }
@@ -182,37 +183,21 @@ describe('linux.do action client', () => {
       fetcher
     });
 
-    expect(fetcher).toHaveBeenNthCalledWith(
-      1,
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
       'https://linux.do/session/csrf',
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          'User-Agent': 'LinuxDo WebView UA'
-        })
-      })
-    );
-    expect(fetcher).toHaveBeenNthCalledWith(
-      2,
-      'https://linux.do/post_actions',
-      expect.objectContaining({
-        method: 'POST',
-        body: 'id=101&post_action_type_id=2',
-        headers: expect.objectContaining({
-          'X-CSRF-Token': 'csrf-token'
-        })
-      })
-    );
-    const calls = fetcher.mock.calls as unknown as [string, RequestInit?][];
-    expect(calls[0]?.[1]?.headers).not.toHaveProperty('Cookie');
-    expect(calls[1]?.[1]?.headers).not.toHaveProperty('Cookie');
-    expect(browserFetchIntentFromInit(calls[0]?.[1])).toEqual({
-      owner: 'write',
-      priority: 'write'
-    });
-    expect(browserFetchIntentFromInit(calls[1]?.[1])).toEqual({
-      owner: 'write',
-      priority: 'write'
-    });
+      'https://linux.do/post_actions'
+    ]);
+    const [[, read], [, write]] = fetcher.mock.calls;
+    expect(new Headers(read?.headers).get('User-Agent')).toBe('LinuxDo WebView UA');
+    expect(write?.method).toBe('POST');
+    const headers = new Headers(write?.headers);
+    expect(headers.get('X-CSRF-Token')).toBe('csrf-token');
+    expect(headers.get('content-type')).toBe('application/x-www-form-urlencoded');
+    expect(formFields(write?.body)).toEqual({ id: '101', post_action_type_id: '2' });
+    for (const [, init] of fetcher.mock.calls) {
+      expect(new Headers(init?.headers).has('Cookie')).toBe(false);
+      expect(browserFetchIntentFromInit(init)).toEqual({ owner: 'write', priority: 'write' });
+    }
   });
 
   it('lets the server classify an unavailable managed linux.do session', async () => {
@@ -249,6 +234,36 @@ describe('linux.do action client', () => {
     }).catch((error) => error);
     expect(error).toMatchObject({ status: 403, reason: 'permission', message: 'linux.do 请求失败：HTTP 403' });
     expect(error).not.toHaveProperty('loginRequired');
+  });
+
+  it('keeps the same challenge cooldown in the diagnostic event and the reading error', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const delays: number[] = [];
+    setDiagnosticWriter((event) => {
+      if (event.phase === 'guard' && typeof event.retryAfterMs === 'number') {
+        delays.push(event.retryAfterMs);
+        vi.setSystemTime(1_000);
+      }
+    });
+    try {
+      const trace = beginDiagnosticTrace('network', 'reading-timings');
+      const request = runLinuxDoAction({
+        request: { method: 'POST', path: '/topics/timings', headers: {}, body: 'topic_id=42' },
+        csrfToken: 'fixture',
+        readingDiagnostics: { trace, topicId: '42' },
+        fetcher: async () =>
+          new Response('<form id="challenge-form"></form>', {
+            status: 429,
+            headers: { 'content-type': 'text/html', 'Retry-After': new Date(60_000).toUTCString() }
+          })
+      });
+      await expect(request).rejects.toMatchObject({ reason: 'cloudflare', retryAfterMs: 60_000 });
+      expect(delays).toEqual([60_000]);
+    } finally {
+      setDiagnosticWriter(null);
+      vi.useRealTimers();
+    }
   });
 
   it('rejects malformed successful JSON and continues to identify Cloudflare before parsing', async () => {
@@ -311,6 +326,7 @@ describe('linux.do action client', () => {
     });
 
     it.each([
+      ['conflicting success signal', { ...rejection, success: true }],
       ['empty errors array', { errors: [] }],
       ['whitespace-only errors array', { errors: ['  '] }],
       ['top-level string array', ['err']],

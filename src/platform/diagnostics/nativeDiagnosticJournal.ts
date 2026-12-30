@@ -7,6 +7,7 @@ type NativeDiagnosticModule = {
   appendBatch?: (lines: string) => Promise<void>;
   persistCrashSync?: (lines: string) => boolean;
   snapshot?: () => Promise<unknown>;
+  networkSnapshot?: (timeoutMs: number) => Promise<unknown>;
   recordStartupPhase?: (phase: string) => void;
 };
 
@@ -55,7 +56,7 @@ export function diagnosticBuildContext(): DiagnosticBuildContext {
 }
 
 export type DiagnosticJournalSnapshot = {
-  status: 'available' | 'unavailable' | 'failed' | 'timeout';
+  status: 'available' | 'unavailable' | 'failed' | 'timeout' | 'superseded';
   jsLines: string;
   nativeLines: string;
   crashLines: string;
@@ -87,13 +88,18 @@ export async function beforeDiagnosticDeadline<T>(read: () => Promise<T>, deadli
 }
 
 export async function readDiagnosticJournal(
-  deadline = Date.now() + DIAGNOSTIC_READ_TIMEOUT_MS
+  deadline = Date.now() + DIAGNOSTIC_READ_TIMEOUT_MS,
+  scope: 'full' | 'network' = 'full'
 ): Promise<DiagnosticJournalSnapshot> {
   const empty = { jsLines: '', nativeLines: '', crashLines: '', health: {} };
-  const module = nativeDiagnosticJournal();
-  if (!module?.snapshot) return { ...empty, status: 'unavailable' };
   try {
-    const result = await beforeDiagnosticDeadline(() => module.snapshot!(), deadline);
+    const module = nativeDiagnosticJournal();
+    const networkSnapshot = scope === 'network' ? module?.networkSnapshot?.bind(module) : undefined;
+    const read = networkSnapshot
+      ? () => networkSnapshot(Math.max(0, deadline - Date.now()))
+      : module?.snapshot?.bind(module);
+    if (!read) return { ...empty, status: 'unavailable' };
+    const result = await beforeDiagnosticDeadline(read, deadline);
     if (!result || typeof result !== 'object') return { ...empty, status: 'failed' };
     const raw = result as Record<string, unknown>;
     const health: Record<string, number | boolean> = {};
@@ -109,6 +115,12 @@ export async function readDiagnosticJournal(
     ] as const;
     const source = raw.health && typeof raw.health === 'object' ? (raw.health as Record<string, unknown>) : {};
     health.available = source.available === true;
+    if (scope === 'network') {
+      if (source.available === false) return { ...empty, status: 'unavailable' };
+      health.incomplete =
+        source.incomplete === true || typeof raw.jsLines !== 'string' || typeof raw.nativeLines !== 'string';
+      for (const key of ['queueMs', 'readMs', 'lineChars']) copyCount(key, source[key]);
+    }
     for (const key of ['queueDroppedCount', 'crashWriteFailureCount', 'crashReadFailureCount']) {
       copyCount(key, source[key]);
     }
@@ -127,6 +139,10 @@ export async function readDiagnosticJournal(
       health
     };
   } catch (error) {
-    return { ...empty, status: error instanceof DiagnosticDeadlineError ? 'timeout' : 'failed' };
+    const code = scope === 'network' && error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+    if (code === 'diagnostic_read_superseded') return { ...empty, status: 'superseded' };
+    if (code === 'diagnostic_read_timeout' || error instanceof DiagnosticDeadlineError)
+      return { ...empty, status: 'timeout' };
+    return { ...empty, status: 'failed' };
   }
 }

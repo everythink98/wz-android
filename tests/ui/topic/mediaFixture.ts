@@ -1,68 +1,35 @@
-import { afterEach, beforeEach, jest } from '@jest/globals';
-import { NativeModules } from 'react-native';
+import { beforeEach, jest } from '@jest/globals';
 import {
-  getReadNetworkRuntimeSnapshot,
+  currentReadNetworkRuntimeGeneration,
   publishReadNetworkRuntimeRotation
 } from '@/platform/network/readNetworkRuntime';
-import { mockFetchSvgDocument } from '../svgDocumentFixture';
+import type { SvgRendererNativeModule } from '@/platform/media/svgPosterRenderer';
+import { setupSvgBridge } from '../svgDocumentFixture';
 import { act } from '../render';
 
-export function rotateNodeSeekRuntime(generation = getReadNetworkRuntimeSnapshot().generation + 1) {
+export function rotateNodeSeekRuntime(generation = currentReadNetworkRuntimeGeneration() + 1) {
   return act(() => publishReadNetworkRuntimeRotation(generation, 'nodeseek'));
 }
 
-export async function withFakeMediaTimers(run: () => Promise<void>, systemTime?: number) {
-  jest.useFakeTimers();
-  if (systemTime !== undefined) jest.setSystemTime(systemTime);
-  try {
-    await run();
-  } finally {
-    jest.useRealTimers();
-  }
-}
-
-export type FetchSpy = jest.SpiedFunction<typeof global.fetch>;
-
-export async function withMockFetch(run: (spy: FetchSpy) => Promise<void>) {
-  const fetchSpy = jest.spyOn(global, 'fetch');
-  try {
-    await run(fetchSpy);
-  } finally {
-    fetchSpy.mockRestore();
-  }
-}
-
-export function svgResponse(
-  svg = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"></svg>',
-  type = 'image/svg+xml'
-) {
-  return new Response(svg, { headers: { 'content-type': type } });
-}
+export { withFakeTimers as withFakeMediaTimers } from './withFakeTimers';
 
 export const svgPosterUrl = 'file:///cache/complex-svg-poster.png';
 
 export function setupSvgRenderer() {
-  const mockRenderSvgPoster = jest.fn(async (_svgBase64: string, _cacheKey: string) => ({
+  const install = setupSvgBridge();
+  const fetchSvgDocument = jest.fn<SvgRendererNativeModule['fetchSvgDocument']>();
+  const renderPoster = jest.fn<SvgRendererNativeModule['renderPoster']>();
+  const poster = {
     documentHeight: 1025,
     documentWidth: 920,
     height: 1025,
     uri: svgPosterUrl,
     width: 920
-  }));
-  let original: PropertyDescriptor | undefined;
+  };
   beforeEach(() => {
-    mockRenderSvgPoster.mockClear();
-    original = Object.getOwnPropertyDescriptor(NativeModules, 'SvgRendererModule');
-    Object.defineProperty(NativeModules, 'SvgRendererModule', {
-      configurable: true,
-      enumerable: original?.enumerable ?? true,
-      writable: true,
-      value: { fetchSvgDocument: mockFetchSvgDocument, renderPoster: mockRenderSvgPoster, cancelSvgRequest: jest.fn() }
-    });
+    fetchSvgDocument.mockReset().mockResolvedValue(null);
+    renderPoster.mockReset().mockResolvedValue(poster);
+    install({ fetchSvgDocument, renderPoster });
   });
-  afterEach(() => {
-    if (original) Object.defineProperty(NativeModules, 'SvgRendererModule', original);
-    else delete NativeModules.SvgRendererModule;
-  });
-  return mockRenderSvgPoster;
+  return { fetchSvgDocument, renderPoster };
 }

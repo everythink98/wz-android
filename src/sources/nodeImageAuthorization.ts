@@ -1,5 +1,5 @@
 import { NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
-import type { NodeImageAuthPayload } from '@/platform/network/loginWebViewScripts';
+import type { NodeImageAuthPayload } from './loginWebViewScripts';
 import { nodeImageApiKeyFromResponse } from '@/sources/nodeimage/upload';
 
 export type NodeImageAuthPhase = 'nodeimage-session' | 'nodeseek-cauth' | 'nodeimage-verify';
@@ -17,17 +17,7 @@ export type NodeImageAuthFlow = {
 };
 
 export function createNodeImageAuthResult() {
-  let resolve: (apiKey: string | null) => void = () => {
-    throw new Error('Authorization result is not initialized');
-  };
-  let reject: (error: unknown) => void = () => {
-    throw new Error('Authorization result is not initialized');
-  };
-  const promise = new Promise<string | null>((complete, fail) => {
-    resolve = complete;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
+  return Promise.withResolvers<string | null>();
 }
 
 export type NodeImageAuthOpeningState =
@@ -259,12 +249,8 @@ export async function processNodeImageAuthMessage(
         fail('NodeImage 登录态返回了未识别的失效结果，请关闭后重试。');
         return;
       }
-      const nextPhase = nextNodeImageAuthPhase(flow.state.phase, messageType);
-      if (nextPhase !== 'nodeseek-cauth') {
-        return;
-      }
       effects.mark('session-expired');
-      flow.state = { phase: nextPhase, connect: 'awaiting-ready' };
+      flow.state = { phase: 'nodeseek-cauth', connect: 'awaiting-ready' };
       effects.mountCurrentPhase();
       return;
     }
@@ -294,9 +280,6 @@ export async function processNodeImageAuthMessage(
       fail(String(data.error || 'NodeSeek Connect 失败'));
       return;
     }
-    if (messageType !== 'nodeimage-auth-data') {
-      return;
-    }
     const payload = {
       data: data.data,
       wtf: data.wtf,
@@ -306,16 +289,9 @@ export async function processNodeImageAuthMessage(
       fail('NodeSeek Connect 返回缺少必要信息。');
       return;
     }
-    const nextPhase = nextNodeImageAuthPhase(flow.state.phase, messageType);
-    if (nextPhase !== 'nodeimage-verify') {
-      return;
-    }
-    flow.state = { phase: nextPhase, payload };
+    flow.state = { phase: 'nodeimage-verify', payload };
     effects.mark('connect-finished');
     effects.mountCurrentPhase();
-    return;
-  }
-  if (messageType !== 'nodeimage-api-key') {
     return;
   }
   const apiKey = nodeImageApiKeyFromResponse(data);
@@ -360,16 +336,6 @@ function nodeImageProviderOwnerMatches(
     }
   }
   return true;
-}
-
-export function nextNodeImageAuthPhase(phase: NodeImageAuthPhase, messageType: string): NodeImageAuthPhase | null {
-  if (phase === 'nodeimage-session' && messageType === 'nodeimage-session-expired') {
-    return 'nodeseek-cauth';
-  }
-  if (phase === 'nodeseek-cauth' && messageType === 'nodeimage-auth-data') {
-    return 'nodeimage-verify';
-  }
-  return null;
 }
 
 function rawAuthorityHasUserinfo(rawUrl: string) {

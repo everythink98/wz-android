@@ -17,7 +17,6 @@ import { useDiagnosticLogController } from './useDiagnosticLogController';
 import { useCloseOnBack } from './useCloseOnBack';
 
 import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import type { LibraryTab } from '@/domain/forum/feed';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
@@ -114,9 +113,7 @@ export function MoreRoute() {
   const utilities = useMemo(
     () => ({
       library: {
-        open: (tab?: LibraryTab) => {
-          if (navigation.isFocused()) runtime.library.open(tab);
-        }
+        open: guardedAction(navigation.isFocused, runtime.library.open)
       },
       backup: {
         readerStatus: runtime.reader.status,

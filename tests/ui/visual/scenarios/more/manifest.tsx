@@ -101,6 +101,15 @@ const updateInfo: AppUpdateInfo = {
   signerSha256: '1'.repeat(64)
 };
 
+const updateActions = {
+  check: noop,
+  start: noop,
+  pause: noop,
+  resume: noop,
+  install: noop,
+  openReleaseNoteLink: noop
+};
+
 function UpdateAvailableScenario({ phase = 'idle' }: { phase?: 'idle' | 'restoring' | 'checking' }) {
   return (
     <MoreScreenFrame>
@@ -112,12 +121,7 @@ function UpdateAvailableScenario({ phase = 'idle' }: { phase?: 'idle' | 'restori
           progress: createAppUpdateProgress(),
           info: phase === 'idle' ? updateInfo : null,
           message: '',
-          check: noop,
-          start: noop,
-          pause: noop,
-          resume: noop,
-          install: noop,
-          openReleaseNoteLink: noop
+          ...updateActions
         }}
       />
     </MoreScreenFrame>
@@ -147,12 +151,7 @@ function UpdateProgressScenario({
           progress: createAppUpdateProgress(
             formatAppUpdateDownloadProgress(updateInfo.version, downloadedBytes, unknownTotal ? -1 : 80_000_000)
           ),
-          check: noop,
-          start: noop,
-          pause: noop,
-          resume: noop,
-          install: noop,
-          openReleaseNoteLink: noop
+          ...updateActions
         }}
       />
     </MoreScreenFrame>
@@ -183,12 +182,7 @@ function UpdateRetainedScenario({
             : { kind: 'partial', update: updateInfo, totalBytes: 80_000_000, downloadedBytes: 34_000_000 },
           message:
             message ?? (ready ? '无法打开安装确认，安装包已保留，可再次安装' : '网络已断开，进度已保留，可继续下载'),
-          check: noop,
-          start: noop,
-          pause: noop,
-          resume: noop,
-          install: noop,
-          openReleaseNoteLink: noop
+          ...updateActions
         }}
       />
     </MoreScreenFrame>
@@ -324,7 +318,7 @@ export const moreVisualScenarios: readonly VisualScenarioDefinition[] = [
     capabilityIds: ['MORE-02'],
     id: 'more.diagnostics.system-share',
     kind: 'device-only',
-    note: '画廊只显示 App 自有的问题诊断入口和忙碌态；不读取诊断内容，系统分享也不模拟。',
+    note: '画廊只显示问题诊断入口。生成诊断文件和系统分享需在设备上验收。',
     tags: ['more', 'diagnostics', 'system-share', 'privacy-boundary'],
     title: '问题诊断·生成与系统分享'
   },

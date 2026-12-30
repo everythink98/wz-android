@@ -189,6 +189,10 @@ class UserApiKeyCryptoBridgeTest {
       fun __staticInitializer__() = Unit
     }
 
+    // The real constructor registers a GC destructor that calls fbjni independently of resetNative().
+    @Implementation
+    fun __constructor__() = Unit
+
     @Implementation
     fun resetNative() = Unit
   }

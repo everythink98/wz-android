@@ -5,6 +5,7 @@ import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
@@ -36,14 +37,16 @@ class NewTopicBackgroundService : JobService() {
 
 internal class NewTopicWindow(
   val owner: NewTopicBackgroundModule,
-  private val scheduler: JobScheduler,
   private val until: Long,
   private val completion: Promise,
+  private val schedule: (JobInfo) -> Int,
+  private val cancelJob: (Int) -> Unit,
 ) {
   private val token = SystemClock.elapsedRealtimeNanos()
   private var task: Promise? = null
 
   fun begin(): Boolean {
+    if (NewTopicBackgroundService.active !== this) return false
     val remaining = until - SystemClock.elapsedRealtime()
     if (remaining <= 0 || !owner.react.hasActiveReactInstance()) {
       finish(cancel = false)
@@ -58,8 +61,12 @@ internal class NewTopicWindow(
   }
 
   fun join(visit: String, promise: Promise) {
-    if (visit == token.toString() && task == null) task = promise
-    else promise.resolve(null)
+    if (visit != token.toString() || task != null || NewTopicBackgroundService.active !== this) {
+      promise.resolve(null)
+      return
+    }
+    task = promise
+    if (SystemClock.elapsedRealtime() >= until) finish()
   }
 
   private val expiry = Runnable { finish() }
@@ -70,26 +77,42 @@ internal class NewTopicWindow(
   fun start(service: ComponentName) {
     NewTopicBackgroundService.active?.finish()
     NewTopicBackgroundService.active = this
-    val request = JobInfo.Builder(JOB_ID, service)
-      .setExtras(PersistableBundle().apply { putLong("visit", token) })
-      .setOverrideDeadline(0L)
-      .build()
+    fun submit(expedited: Boolean): Int {
+      if (NewTopicBackgroundService.active !== this || SystemClock.elapsedRealtime() >= until) {
+        return JobScheduler.RESULT_FAILURE
+      }
+      val request = JobInfo.Builder(JOB_ID, service)
+        .setExtras(PersistableBundle().apply { putLong("visit", token) })
+        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+      if (expedited && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) request.setExpedited(true)
+      return schedule(request.build())
+    }
+    // Quota refusal leaves no job pending. Fall back only at admission, using
+    // the original visit and elapsed-time deadline, never after onStopJob.
     val scheduled = try {
-      scheduler.schedule(request) == JobScheduler.RESULT_SUCCESS
-    } catch (_: IllegalStateException) {
-      false
-    } catch (_: SecurityException) {
+      val expedited = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+      val result = submit(expedited)
+      if (expedited && result == JobScheduler.RESULT_FAILURE) submit(false) == JobScheduler.RESULT_SUCCESS
+      else result == JobScheduler.RESULT_SUCCESS
+    } catch (_: RuntimeException) {
       false
     }
-    if (scheduled) handler.postDelayed(expiry, (until - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
-    else finish(cancel = false)
+    if (NewTopicBackgroundService.active !== this) return
+    val remaining = until - SystemClock.elapsedRealtime()
+    if (!scheduled) finish(cancel = false)
+    else if (remaining <= 0 || !handler.postDelayed(expiry, remaining)) finish()
   }
 
   fun finish(cancel: Boolean = true) {
     if (NewTopicBackgroundService.active !== this) return
     NewTopicBackgroundService.active = null
     handler.removeCallbacks(expiry)
-    if (cancel) scheduler.cancel(JOB_ID)
+    if (cancel) try {
+      cancelJob(JOB_ID)
+    } catch (_: RuntimeException) {
+      // The visit is already invalid. A late callback cannot claim it, and
+      // both JS promises must still be released if the scheduler is unavailable.
+    }
     completion.resolve(null)
     task?.resolve(null)
   }
@@ -110,7 +133,7 @@ class NewTopicBackgroundModule(internal val react: ReactApplicationContext) :
     main.post {
       val scheduler = react.getSystemService(JobScheduler::class.java)
       if (scheduler == null) promise.resolve(null)
-      else NewTopicWindow(this, scheduler, until, promise)
+      else NewTopicWindow(this, until, promise, scheduler::schedule, scheduler::cancel)
         .start(ComponentName(react, NewTopicBackgroundService::class.java))
     }
   }

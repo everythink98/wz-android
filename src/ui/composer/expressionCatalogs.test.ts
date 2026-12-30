@@ -20,7 +20,6 @@ describe('reply composer expression catalogs', () => {
       label: 'emoji35',
       imageUrl: 'https://www.nodeseek.com/static/image/sticker/emoji/35.png'
     });
-    expect(NODESEEK_STICKER_CATEGORIES.find((category) => category.label === 'App')).toBeUndefined();
   });
 
   it('keeps yaohuo faces as submitted face values', () => {

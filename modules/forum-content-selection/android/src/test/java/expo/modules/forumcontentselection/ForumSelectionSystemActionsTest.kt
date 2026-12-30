@@ -60,17 +60,14 @@ class ForumSelectionSystemActionsTest {
   @Test
   fun draggingDoesNotCopyOrClassifyTheSelection() {
     var copyCalls = 0
-    var classifyCalls = 0
 
     val text = forumSelectionSystemActionText(isDragging = true) {
       copyCalls += 1
       "selected text"
     }
-    if (text != null) classifyCalls += 1
 
     assertNull(text)
     assertEquals(0, copyCalls)
-    assertEquals(0, classifyCalls)
   }
 
   private fun assertNoPlatformActionsCreated(

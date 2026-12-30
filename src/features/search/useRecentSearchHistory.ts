@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
-import { normalizeSearchHistory, normalizeSearchHistoryEntry, sameSearchHistory } from './history';
+import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import {
+  mergeSearchHistory,
+  normalizeSearchHistory,
+  normalizeSearchHistoryEntry,
+  sameSearchHistory,
+  type SearchHistoryEdits
+} from './history';
 import {
   consumeSearchHistoryPreload,
   peekPreloadedSearchHistory,
@@ -9,7 +15,7 @@ import {
 } from './searchHistoryStorage';
 
 type HistoryState =
-  | { phase: 'reading' | 'retryable'; entries: string[]; removed: ReadonlySet<string> }
+  | ({ phase: 'reading' | 'retryable' } & SearchHistoryEdits)
   | { phase: 'ready'; entries: string[]; writeFailed: boolean };
 
 function editHistory(current: HistoryState, query: string, action: 'add' | 'remove'): HistoryState {
@@ -27,7 +33,6 @@ function editHistory(current: HistoryState, query: string, action: 'add' | 'remo
 }
 
 function createHistoryWriter(initial: string[]) {
-  const serial = createKeyedSerialRunner<null>('after-reaction');
   let confirmed = initial;
   let pending: string[] | undefined;
   return {
@@ -37,17 +42,17 @@ function createHistoryWriter(initial: string[]) {
     save(entries: string[], restore: (stored: string[]) => void) {
       if (sameSearchHistory(pending ?? confirmed, entries)) return;
       pending = entries;
-      void serial
-        .run(null, async () => {
-          await writeStoredSearchHistory(entries);
+      void writeStoredSearchHistory(entries).then(
+        () => {
           confirmed = entries;
           if (pending === entries) pending = undefined;
-        })
-        .catch(() => {
+        },
+        () => {
           if (pending !== entries) return;
           pending = undefined;
           restore(confirmed);
-        });
+        }
+      );
     }
   };
 }
@@ -60,6 +65,7 @@ export function useRecentSearchHistory(active: boolean, notify: (message: string
       : { phase: 'reading', entries: [], removed: new Set() }
   );
   const [writes] = useState(() => createHistoryWriter(preloaded ?? []));
+  const latestHistory = useLatestCallback(() => history);
   const { phase, entries } = history;
   useEffect(() => {
     if (preloaded) consumeSearchHistoryPreload();
@@ -67,7 +73,8 @@ export function useRecentSearchHistory(active: boolean, notify: (message: string
   useEffect(() => {
     if (phase !== 'reading') return;
     let live = true;
-    void readStoredSearchHistory().then(
+    const read = readStoredSearchHistory();
+    void read.then(
       (stored) => {
         if (!live) return;
         writes.hydrate(stored);
@@ -75,7 +82,7 @@ export function useRecentSearchHistory(active: boolean, notify: (message: string
           current.phase === 'reading'
             ? {
                 phase: 'ready',
-                entries: normalizeSearchHistory([...current.entries, ...stored], current.removed),
+                entries: mergeSearchHistory(stored, current),
                 writeFailed: false
               }
             : current
@@ -87,8 +94,12 @@ export function useRecentSearchHistory(active: boolean, notify: (message: string
     );
     return () => {
       live = false;
+      const edits = latestHistory();
+      if (edits.phase === 'reading' && (edits.entries.length || edits.removed.size)) {
+        void writeStoredSearchHistory({ read, edits }).catch(() => undefined);
+      }
     };
-  }, [phase, writes]);
+  }, [latestHistory, phase, writes]);
 
   useEffect(() => {
     if (phase !== 'ready') return;

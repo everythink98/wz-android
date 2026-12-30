@@ -1,5 +1,8 @@
 import { useCallback, useLayoutEffect } from 'react';
-import { markAccountSessionHandoffPending } from '@/platform/storage/accountSessionStore';
+import {
+  AccountSessionWritePendingError,
+  markAccountSessionHandoffPending
+} from '@/platform/storage/accountSessionStore';
 import { withAbortableTimeout } from '@/platform/network/request';
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
 import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
@@ -23,18 +26,18 @@ import type { CredentialSite } from '@/domain/session/sessionContracts';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { useLocalIdentityRestore } from './useLocalIdentityRestore';
 import type { createLinuxDoCookieHandoff } from './linuxDoCookieHandoff';
-import { readAccountSessionSnapshot, nodeSeekLoginCookies } from './accountSessionSnapshot';
+import { type ReadAccountSnapshot, nodeSeekLoginCookies } from './accountSessionSnapshot';
 
 type Identity = ReturnType<typeof useLocalIdentityRestore>;
 
 export function useAuthSurfacePreparation({
+  readAccountSessionSnapshot,
   getUserAgent,
   commitUserAgent,
   getVisibleContentSources,
   forumSessionEpochsRef,
   registry,
   authSurfaceLifetimeRef,
-  bumpAuthSurfaces,
   clearCredentialLoginIntent,
   notifyRef,
   linuxDoCookies,
@@ -47,8 +50,8 @@ export function useAuthSurfacePreparation({
   getVisibleContentSources: () => readonly Source[];
   forumSessionEpochsRef: { readonly current: ForumSessionEpochs };
   registry: ReturnType<typeof createAuthSurfaceRegistry>;
+  readAccountSessionSnapshot: ReadAccountSnapshot;
   authSurfaceLifetimeRef: { current: AbortController };
-  bumpAuthSurfaces: () => void;
   clearCredentialLoginIntent: (site: CredentialSite, reason?: 'storage_error') => void;
   notifyRef: { readonly current: (message: string) => void };
   linuxDoCookies: Pick<ReturnType<typeof createLinuxDoCookieHandoff>, 'adoptPreparation' | 'invalidateBarrier'>;
@@ -100,7 +103,14 @@ export function useAuthSurfacePreparation({
         isPreparing();
       return ready.then(() => (ownsDocument() ? refreshAnonymousUserAgent(source, ownsDocument) : undefined));
     },
-    [authSurfaceLifetimeRef, forumSessionEpochsRef, getVisibleContentSources, getUserAgent, refreshAnonymousUserAgent]
+    [
+      authSurfaceLifetimeRef,
+      forumSessionEpochsRef,
+      getVisibleContentSources,
+      getUserAgent,
+      refreshAnonymousUserAgent,
+      readAccountSessionSnapshot
+    ]
   );
   const getWebViewPreparation = useCallback(
     (source: SessionSite) => openSurfacePreparation(registry, source),
@@ -117,18 +127,20 @@ export function useAuthSurfacePreparation({
         () => {
           if (!isCurrent()) return;
           preparation.prepared();
-          bumpAuthSurfaces();
         },
-        () => {
-          preparation.failed('登录会话保存失败，请关闭后重试');
+        (error) => {
+          preparation.failed(
+            error instanceof AccountSessionWritePendingError
+              ? '登录交接记录仍在保存，请先关闭，稍后重试'
+              : '登录会话保存失败，请关闭后重试'
+          );
           if (!isCurrent()) return;
           if (surface === `${source}-login`) clearCredentialLoginIntent(source, 'storage_error');
-          bumpAuthSurfaces();
           notifyRef.current(preparation.error);
         }
       );
     },
-    [authSurfaceLifetimeRef, bumpAuthSurfaces, getWebViewPreparation, clearCredentialLoginIntent, notifyRef]
+    [authSurfaceLifetimeRef, getWebViewPreparation, clearCredentialLoginIntent, notifyRef]
   );
   useLayoutEffect(() => {
     const previousOwner = authSurfaceLifetimeRef.current.signal;
@@ -177,7 +189,6 @@ export function useAuthSurfacePreparation({
         }
       );
       if (preparation) watchAuthSurfacePreparation(preparation, authSurfaceLifetimeRef.current.signal);
-      bumpAuthSurfaces();
       if (surface === ticket.source + '-login') beginAccountIdentityCheck(ticket.source, ticket.generation);
       return ticket;
     },
@@ -185,7 +196,6 @@ export function useAuthSurfacePreparation({
       authSurfaceLifetimeRef,
       registry,
       beginAccountIdentityCheck,
-      bumpAuthSurfaces,
       linuxDoCookies,
       prepareAnonymousBrowser,
       readSessionRuntimeSnapshot,
@@ -194,17 +204,10 @@ export function useAuthSurfacePreparation({
   );
   const releaseAuthSurfaceTickets = useCallback(
     (tickets: readonly AuthSurfaceTicket[]) => {
-      let released = false;
-      for (const ticket of tickets) {
-        if (releaseAuthSurface(registry, ticket.surface, ticket.generation)) released = true;
-      }
-      if (released) bumpAuthSurfaces();
+      for (const ticket of tickets) releaseAuthSurface(registry, ticket.surface, ticket.generation);
     },
-    [bumpAuthSurfaces, registry]
+    [registry]
   );
-  const showUnresolvedHandoff = useCallback(() => {
-    if (!authSurfaceLifetimeRef.current.signal.aborted) bumpAuthSurfaces();
-  }, [authSurfaceLifetimeRef, bumpAuthSurfaces]);
   const authSurfaceBlockMessage = (source: SessionSite) => {
     const preparation = getWebViewPreparation(source);
     return preparation && !preparation.ready ? preparation.error || '正在保存登录交接状态…' : '';
@@ -216,7 +219,6 @@ export function useAuthSurfacePreparation({
     getWebViewPreparation,
     authSurfaceBlockMessage,
     beginAuthSurfaceTicket,
-    releaseAuthSurfaceTickets,
-    showUnresolvedHandoff
+    releaseAuthSurfaceTickets
   };
 }

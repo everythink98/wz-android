@@ -15,6 +15,8 @@ class ForumPlatformPackage : BaseReactPackage() {
   )
 
   private val bridges = mapOf(
+    "NetworkProxyModule" to Bridge(NetworkProxyModule::class.java, ::NetworkProxyModule),
+    "SvgRendererModule" to Bridge(SvgRendererModule::class.java) { SvgRendererModule(it) },
     "NewTopicBackgroundModule" to Bridge(NewTopicBackgroundModule::class.java, ::NewTopicBackgroundModule),
     "ApkInstallerModule" to Bridge(ApkInstallerModule::class.java, ::ApkInstallerModule),
     "ForumSearchCustomTabModule" to Bridge(ForumSearchCustomTabModule::class.java, ::ForumSearchCustomTabModule),

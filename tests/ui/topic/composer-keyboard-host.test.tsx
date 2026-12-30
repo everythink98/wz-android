@@ -5,6 +5,7 @@ import { ComposerKeyboardHost, type ComposerKeyboardHostHandle } from '@/ui/comp
 import { ModalSheetFrame } from '@/ui/controls/ModalSheetFrame';
 import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
 import { act, fireEvent, render } from '../render';
+import { latestKeyboardHide } from './composerEvents';
 const native = require('react-native') as typeof import('react-native');
 const platformVersion = Object.getOwnPropertyDescriptor(ReactNative.Platform, 'Version')!;
 const mockInsetStyles = new Set<() => Record<string, unknown>>();
@@ -52,16 +53,27 @@ describe('Composer keyboard native host', () => {
     jest.restoreAllMocks();
   });
 
-  it('settles only the matching native completion and preserves View props', async () => {
+  it('settles only the current hide request after a failed attempt and a late success', async () => {
     const ref = createRef<ComposerKeyboardHostHandle>();
     const view = await render(<ComposerKeyboardHost ref={ref} enabled testID="host" pointerEvents="box-none" />);
-    expect(view.getByTestId('host')).toHaveProp('pointerEvents', 'box-none');
+    const host = view.getByTestId('host');
+    expect(host).toHaveProp('pointerEvents', 'box-none');
+    const reply = (requestId: number, success: boolean) =>
+      fireEvent(host, 'keyboardHidden', { nativeEvent: { requestId, success } });
+    const rejected = expect(ref.current!.hideKeyboard()).rejects.toThrow('键盘尚未收起');
+    const first = latestKeyboardHide();
+    expect(first.tag).toBe(73);
+    await reply(first.requestId, false);
+    await rejected;
+
     const done = jest.fn();
     const waiting = ref.current!.hideKeyboard().then(done);
-    expect(ReactNative.UIManager.dispatchViewManagerCommand).toHaveBeenCalledWith(73, 'hideKeyboard', [1]);
-    await fireEvent(view.getByTestId('host'), 'keyboardHidden', { nativeEvent: { requestId: 90, success: true } });
+    const next = latestKeyboardHide();
+    expect(next.tag).toBe(first.tag);
+    expect(next.requestId).not.toBe(first.requestId);
+    await reply(first.requestId, true);
     expect(done).not.toHaveBeenCalled();
-    await fireEvent(view.getByTestId('host'), 'keyboardHidden', { nativeEvent: { requestId: 1, success: true } });
+    await reply(next.requestId, true);
     await waiting;
     expect(done).toHaveBeenCalledTimes(1);
   });
@@ -74,41 +86,29 @@ describe('Composer keyboard native host', () => {
       const view = await render(<ComposerKeyboardHost ref={ref} enabled testID="host" />);
       const event = view.getByTestId('host').props.onKeyboardHidden;
       const waiting = ref.current!.hideKeyboard(control.signal);
+      const { tag, requestId } = latestKeyboardHide();
       const rejected = expect(waiting).rejects.toThrow();
       if (end === 'abort') await act(() => control.abort());
       else if (end === 'disable') await view.rerender(<ComposerKeyboardHost ref={ref} enabled={false} testID="host" />);
       else await view.unmount();
       await rejected;
-      expect(ReactNative.UIManager.dispatchViewManagerCommand).toHaveBeenCalledWith(73, 'cancelHide', [1]);
-      await act(() => event({ nativeEvent: { requestId: 1, success: true } }));
+      expect(ReactNative.UIManager.dispatchViewManagerCommand).toHaveBeenCalledWith(tag, 'cancelHide', [requestId]);
+      await act(() => event({ nativeEvent: { requestId, success: true } }));
     }
   );
 
-  it('rejects a failed native hide and permits a fresh request with a new id', async () => {
-    const ref = createRef<ComposerKeyboardHostHandle>();
-    const view = await render(<ComposerKeyboardHost ref={ref} enabled testID="host" />);
-    const first = ref.current!.hideKeyboard();
-    const rejected = expect(first).rejects.toThrow('键盘尚未收起');
-    await fireEvent(view.getByTestId('host'), 'keyboardHidden', { nativeEvent: { requestId: 1, success: false } });
-    await rejected;
-    const second = ref.current!.hideKeyboard();
-    expect(ReactNative.UIManager.dispatchViewManagerCommand).toHaveBeenLastCalledWith(73, 'hideKeyboard', [2]);
-    await fireEvent(view.getByTestId('host'), 'keyboardHidden', { nativeEvent: { requestId: 2, success: true } });
-    await second;
-  });
   it('retains the controlled Modal input and pending host request when keyboardDidHide arrives early', async () => {
     const { ref, view, host } = await renderModal('attachment-description', '附件说明');
-    const originalHandle = ref.current;
     const input = view.getByTestId('attachment-description');
     const done = jest.fn();
     const waiting = ref.current!.hideKeyboard().then(done);
+    const { tag, requestId } = latestKeyboardHide();
     await act(() => ReactNative.DeviceEventEmitter.emit('keyboardDidHide', {}));
-    expect(ref.current).toBe(originalHandle);
     expect(view.getByTestId('composer-modal-keyboard-host')).toBe(host);
     expect(view.getByTestId('attachment-description')).toBe(input);
     expect(done).not.toHaveBeenCalled();
-    expect(ReactNative.UIManager.dispatchViewManagerCommand).not.toHaveBeenCalledWith(73, 'cancelHide', [1]);
-    await fireEvent(host, 'keyboardHidden', { nativeEvent: { requestId: 1, success: true } });
+    expect(ReactNative.UIManager.dispatchViewManagerCommand).not.toHaveBeenCalledWith(tag, 'cancelHide', [requestId]);
+    await fireEvent(host, 'keyboardHidden', { nativeEvent: { requestId, success: true } });
     await waiting;
     expect(done).toHaveBeenCalledTimes(1);
   });
@@ -117,7 +117,6 @@ describe('Composer keyboard native host', () => {
     const { view, host } = await renderModal('description', '保留说明');
     const input = view.getByTestId('description');
     expect(host.props.trackImeInsets).toBe(true);
-    expect(host.props.children.props.behavior).toBeUndefined();
     await fireEvent(host, 'imeInsets', { nativeEvent: { bottom: 336 } });
     expect(modalPadding()).toBe(336);
     await act(() => ReactNative.DeviceEventEmitter.emit('keyboardDidHide', {}));

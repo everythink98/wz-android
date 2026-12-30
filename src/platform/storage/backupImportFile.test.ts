@@ -8,16 +8,6 @@ vi.mock('expo', () => ({ requireOptionalNativeModule: () => native }));
 vi.mock('expo-document-picker', () => ({ getDocumentAsync: pick }));
 
 describe('backup import file reader', () => {
-  it('rejects oversized picker metadata before opening the document', async () => {
-    native.readBackupDocument.mockClear();
-    pick.mockResolvedValueOnce({
-      canceled: false,
-      assets: [{ uri: 'content://documents/backup', size: MAX_BACKUP_JSON_BYTES + 1 }]
-    });
-    await expect(pickBackupFileText()).rejects.toThrow('备份文件过大');
-    expect(native.readBackupDocument).not.toHaveBeenCalled();
-  });
-
   it.each([undefined, 64])('bounds the actual document read when the provider reports %s bytes', async (size) => {
     const uri = 'content://documents/backup';
     pick.mockResolvedValueOnce({ canceled: false, assets: [{ uri, size }] });

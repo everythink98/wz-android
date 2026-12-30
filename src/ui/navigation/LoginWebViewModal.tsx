@@ -1,7 +1,7 @@
 import { actionTarget, transparentBackground } from '@/ui/theme/layout';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { type ComponentProps, type ReactNode } from 'react';
-import { Modal, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Modal, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { ActivityIndicator } from 'react-native-paper';
 import { CircleAlert, X, type LucideIcon } from 'lucide-react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -63,6 +63,7 @@ export type InlineLoginWebView = { presented: boolean; bottom?: number };
 
 type LoginWebViewProps = {
   actions?: ReactNode;
+  headerAction?: ReactNode;
   children: ReactNode;
   error?: string;
   footer?: ReactNode;
@@ -93,6 +94,7 @@ export function LoginWebViewSurface({
   edges,
   error,
   footer,
+  headerAction,
   headerTestID,
   loading,
   loadingText,
@@ -103,7 +105,9 @@ export function LoginWebViewSurface({
   title,
   onClose
 }: LoginWebViewSurfaceProps) {
-  const { styles, theme } = useReaderThemeStyles(createLoginWebViewStyles);
+  const { settings, styles, theme } = useReaderThemeStyles(createLoginWebViewStyles);
+  const { width, fontScale } = useWindowDimensions();
+  const moveAction = headerAction && width < 360 * Math.max(fontScale, settings.uiFontScale);
   const loadingBackground = loading && showContentWhileLoading ? { backgroundColor: 'transparent' } : undefined;
 
   return (
@@ -123,9 +127,10 @@ export function LoginWebViewSurface({
             <Text style={styles.loginWebViewTitle}>{title}</Text>
             {subtitle ? <Text style={styles.loginWebViewSubtitle}>{subtitle}</Text> : null}
           </View>
+          {!moveAction && headerAction}
           <LoginWebViewAction label="关闭" displayLabel="" icon={X} testID={closeTestID} onPress={onClose} />
         </View>
-        {actions ? (
+        {actions || moveAction ? (
           <ScrollView
             overScrollMode="never"
             horizontal
@@ -133,7 +138,10 @@ export function LoginWebViewSurface({
             style={styles.loginWebViewToolbar}
             contentContainerStyle={styles.toolbarContent}
           >
-            <View style={styles.actions}>{actions}</View>
+            <View style={styles.actions}>
+              {moveAction && headerAction}
+              {actions}
+            </View>
           </ScrollView>
         ) : null}
         {error ? (

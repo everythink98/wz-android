@@ -41,7 +41,7 @@ import {
 } from 'react-native-render-html';
 import type { ReaderSettings } from '@/domain/reader/readerData';
 import { useImageLoadDiagnostics } from '@/platform/media/imageLoadDiagnostics';
-import { imageSourceFromUrl, normalizeImagePreviewUrl } from '@/platform/media/imageRequestSource';
+import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
 import {
   selectRenderedForumImage,
   type ImageDisplaySize,
@@ -74,7 +74,7 @@ import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestCont
 import {
   markOriginalImageDisplayed,
   originalImageDisplayIdentity,
-  useOriginalImageDisplayRevision,
+  useLastOriginalImageDisplay,
   useOriginalImageUpgradeEnabled
 } from '@/platform/media/originalImageLoading';
 import {
@@ -440,9 +440,8 @@ function useOriginalImageUpgrade(
 ) {
   const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
   const originalSource = useMemo(() => {
-    const uri = normalizeImagePreviewUrl(originalUri);
-    if (!uri || uri === normalizeImagePreviewUrl(src)) return null;
-    return imageSourceFromUrl(uri, {
+    if (originalUri === src) return null;
+    return imageSourceFromUrl(originalUri, {
       baseSource,
       mediaContext,
       nodeSeekUserAgent: nodeSeekMediaUserAgent,
@@ -450,11 +449,11 @@ function useOriginalImageUpgrade(
     }) as ImageURISource;
   }, [baseSource, mediaContext, nodeSeekMediaUserAgent, originalUri, referrerPolicy, src]);
   const originalRequestIdentity = useMemo(() => originalImageDisplayIdentity(originalSource), [originalSource]);
-  const displayRevision = useOriginalImageDisplayRevision(originalRequestIdentity);
+  const lastDisplay = useLastOriginalImageDisplay(originalRequestIdentity);
   const upgradeEnabled = useOriginalImageUpgradeEnabled();
   const [forced, setForced] = useRecyclingState(false, [requestIdentity, originalRequestIdentity]);
   const cachedArtifact =
-    originalSource && displayRevision > 0 ? cachedCompatibleSvgArtifactForIdentity(originalRequestIdentity) : null;
+    originalSource && lastDisplay ? cachedCompatibleSvgArtifactForIdentity(originalRequestIdentity) : null;
   useEffect(() => {
     if (cachedArtifact) promoteCachedCompatibleSvgArtifact(originalRequestIdentity);
   }, [cachedArtifact, originalRequestIdentity]);
@@ -464,9 +463,10 @@ function useOriginalImageUpgrade(
     () => (posterSource ? compatibleImageRequestIdentity(posterSource) : originalRequestIdentity),
     [originalRequestIdentity, posterSource]
   );
-  const [failedRevision, setFailedRevision] = useRecyclingState<number | null>(null, [requestIdentity, identity]);
-  const available = source !== null && (failedRevision === null || displayRevision > failedRevision);
-  const active = available && (forced || (upgradeEnabled && (displayRevision > 0 || imageDisplayed)));
+  const [failedAfter, setFailedAfter] = useRecyclingState<typeof lastDisplay | null>(null, [requestIdentity, identity]);
+  const available =
+    source !== null && (failedAfter === null || (lastDisplay !== undefined && lastDisplay !== failedAfter));
+  const active = available && (forced || (upgradeEnabled && (lastDisplay !== undefined || imageDisplayed)));
   const [display, setDisplay] = useRecyclingState<OriginalDisplay | null>(null, [
     requestIdentity,
     active ? identity : null
@@ -474,7 +474,7 @@ function useOriginalImageUpgrade(
   const dimensions =
     cachedArtifact?.dimensions ??
     display?.dimensions ??
-    (available && displayRevision > 0 ? cachedImageDisplayDimensions(identity) : undefined);
+    (available && lastDisplay ? cachedImageDisplayDimensions(identity) : undefined);
   const onDisplay = useCallback(
     (next: OriginalDisplay | null) => {
       // The viewport can release the original. Retain its geometry under its own
@@ -521,7 +521,7 @@ function useOriginalImageUpgrade(
           originalRequestIdentity={originalRequestIdentity}
           source={source}
           onDisplay={onDisplay}
-          onTerminalFailure={() => setFailedRevision(displayRevision, true)}
+          onTerminalFailure={() => setFailedAfter(lastDisplay, true)}
         >
           {placeholder}
         </ManagedOriginalImageLayer>
@@ -918,12 +918,11 @@ function PacketPreviewImageBlock(props: PreviewImageBlockProps) {
     contentWidth / naturalDimensions.width,
     (props.maxHeight ?? Infinity) / naturalDimensions.height
   );
-  const dimensions = sourceDimensions
-    ? {
-        height: Math.max(1, Math.round(naturalDimensions.height * scale)),
-        width: naturalDimensions.width * scale
-      }
-    : { height: Math.round(naturalDimensions.height * scale), width: naturalDimensions.width * scale };
+  const roundedHeight = Math.round(naturalDimensions.height * scale);
+  const dimensions = {
+    height: sourceDimensions ? Math.max(1, roundedHeight) : roundedHeight,
+    width: naturalDimensions.width * scale
+  };
   if (bodyMediaLease.admitted) {
     const cover = (
       <LinuxDoPacketCover

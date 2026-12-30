@@ -1,139 +1,145 @@
-import type { ReplyLocationTarget, Source, Topic, TopicDetail, TopicLocationTarget, UserReference } from './models';
-import { topicLocationForReply } from './topicLocation';
-import { sourceCatalog } from './sourceCatalog';
+import type { ReplyLocationTarget, Topic, TopicDetail, TopicLocationTarget, UserReference } from './models';
+import { forumUserUrl, sourceCatalog, sourceForForumHost, type Source } from './sourceCatalog';
+import { parseUrl } from './safeUrls';
+import { forumTopicRoute, isNodeSeekHost, isYaohuoContentHost } from './topicLinkIdentity.cjs';
 import { YAOHUO_CATEGORIES } from './yaohuoCategories';
-import {
-  discourseTopicIdIndex,
-  forumTopicIdentity,
-  isForumHost,
-  isNodeSeekHost,
-  isYaohuoContentHost,
-  yaohuoLinkParameter
-} from './topicLinkIdentity.cjs';
 
-const YAOHUO_CATEGORY_NAMES = Object.fromEntries(YAOHUO_CATEGORIES.map(({ id, name }) => [id, name]));
-const YAOHUO_BASE_URL = sourceCatalog.yaohuo.baseUrl;
+type Destination = { topic: Topic; location?: TopicLocationTarget };
+type Author = Partial<Pick<Topic, 'author' | 'authorId' | 'authorAvatar' | 'authorUrl'>>;
+function address(href: unknown, base?: string) {
+  const url = parseUrl(href, base);
+  return url?.protocol === 'https:' || url?.protocol === 'http:' ? url : null;
+}
 
-function forumLinkUrl(value: string, baseUrl?: string) {
-  try {
-    return new URL(value, baseUrl);
-  } catch {
-    return null;
+// 已知站点和帖子时，只允许同一帖的链接携带页码和锚点。
+export function forumTopicUrl(source: Source, id: string, raw?: unknown) {
+  const base = sourceCatalog[source].baseUrl;
+  if (raw) {
+    const url = address(raw, base);
+    const target = url && forumTopicRoute(url);
+    if (url && !url.username && !url.password && target?.source === source && target.id === id) return url.href;
   }
+  if (source === 'nodeseek') return base + '/post-' + id + '-1';
+  if (source === 'yaohuo') return base + '/bbs-' + id + '.html';
+  return base + '/t/' + id;
 }
 
-function discourseProfileUsername(pathname: string) {
-  return pathname.match(/^\/(?:u|users)\/([^/]+)(?:\/(?:summary|activity(?:\/[^/]+)?))?\/?$/i)?.[1] || '';
-}
-
-function internalTopic(source: Source, id: string, title: string, url: string, extra: Partial<Topic> = {}): Topic {
-  return {
+function destination(url: URL): Destination | null {
+  const route = forumTopicRoute(url);
+  if (!route) return null;
+  const { source, id, floor, commentId, pageHint, categoryId } = route;
+  const site = sourceCatalog[source];
+  const topic: Topic = {
     source,
     id,
     isSummaryPlaceholder: true,
-    title,
+    title: source === 'yaohuo' ? '妖火主题' : site.label + ' 主题',
     author: '',
-    url,
-    createdAt: '',
-    ...extra
+    url: forumTopicUrl(source, id),
+    createdAt: ''
+  };
+  if (source === 'yaohuo') {
+    topic.categoryId = categoryId;
+    topic.category = YAOHUO_CATEGORIES.find((board) => board.id === categoryId)?.name;
+  }
+  if (source === 'linuxdo' && floor === 1) return { topic, location: { kind: 'opening' } };
+  if (!floor && !commentId) return { topic };
+  const target: ReplyLocationTarget = commentId ? { commentId } : { floor };
+  if (pageHint) target.pageHint = pageHint;
+  return { topic, location: { kind: 'reply', target } };
+}
+export function parseForumTopicDestination(href: string, baseUrl?: string) {
+  const url = address(href, baseUrl);
+  return url && destination(url);
+}
+export function parseForumTopicLink(href: string, baseUrl?: string) {
+  return parseForumTopicDestination(href, baseUrl)?.topic ?? null;
+}
+export function parseTopicOpenLink(value: string) {
+  const url = parseUrl(value);
+  if (!url) return null;
+  if (url.protocol === 'exp+wz-android:' && url.hostname === 'open-topic') {
+    const target = url.searchParams.get('url');
+    return target ? parseForumTopicDestination(target) : null;
+  }
+  return destination(url);
+}
+
+function space(url: URL) {
+  return isNodeSeekHost(url.hostname) ? /^\/space\/(\d+)\/?$/i.exec(url.pathname)?.[1] : undefined;
+}
+function nodeSeekUser(url: URL, candidates: Author[]): UserReference | null {
+  const source = 'nodeseek';
+  const base = sourceCatalog[source].baseUrl;
+  const uid = space(url);
+  if (uid) return { source, id: uid, url: forumUserUrl(source, uid) };
+  const name = url.searchParams.get('t')?.trim();
+  if (!name || !/^\/member\/?$/i.test(url.pathname)) return null;
+  const user = { source, username: name, displayName: name } as const;
+  const matches = new Map<string, string | undefined>();
+  for (const author of candidates) {
+    if (author.author !== name) continue;
+    const linked = author.authorUrl && address(author.authorUrl, base);
+    for (const id of [author.authorId, linked && space(linked)]) {
+      if (id && /^\d+$/.test(id)) matches.set(id, author.authorAvatar ?? matches.get(id));
+    }
+  }
+  if (matches.size === 1) {
+    const [[id, avatar]] = matches;
+    return { ...user, id, avatar, url: forumUserUrl(source, id) };
+  }
+  return { ...user, url: base + '/member?t=' + encodeURIComponent(name) };
+}
+
+export function yaohuoUserId(url: URL) {
+  const path = /^\/(?:bbs\/)?userinfo(?:\.aspx)?(?:\/([1-9]\d*))?\/?$/i.exec(url.pathname);
+  if (!path || !isYaohuoContentHost(url.hostname)) return;
+  const ids = new Set<string>();
+  if (path[1]) ids.add(path[1]);
+  url.searchParams.forEach((value, key) => {
+    if (/^(?:to)?userid$/i.test(key)) ids.add(value);
+  });
+  const [id] = ids;
+  return ids.size === 1 && /^[1-9]\d*$/.test(id) ? id : undefined;
+}
+
+function yaohuoUser(url: URL): UserReference | null {
+  const id = yaohuoUserId(url);
+  if (!id) return null;
+  return {
+    source: 'yaohuo',
+    id,
+    username: id,
+    url: forumUserUrl('yaohuo', id)
   };
 }
 
-type ForumUserLinkCandidate = {
-  author?: string;
-  authorId?: string;
-  authorAvatar?: string;
-  authorUrl?: string;
-};
-
-export function parseForumTopicLink(href: string, baseUrl?: string): Topic | null {
-  return forumTopicFromUrl(forumLinkUrl(href, baseUrl));
-}
-
-function forumTopicFromUrl(url: URL | null): Topic | null {
-  const identity = url && forumTopicIdentity(url);
-  if (!url || !identity) return null;
-  const { source, id } = identity;
-  if (source === 'nodeseek') {
-    return internalTopic(source, id, 'NodeSeek 主题', `${sourceCatalog.nodeseek.baseUrl}/post-${id}-1`);
-  }
-  if (source === 'yaohuo') {
-    const categoryId = yaohuoLinkParameter(url, 'classid') || undefined;
-    return internalTopic(source, id, '妖火主题', `${YAOHUO_BASE_URL}/bbs-${id}.html`, {
-      categoryId,
-      category: categoryId ? YAOHUO_CATEGORY_NAMES[categoryId] : undefined
-    });
-  }
-  const { baseUrl: siteUrl, label } = sourceCatalog[source];
-  return internalTopic(source, id, `${label} 主题`, `${siteUrl}/t/${id}`);
-}
-
-function positiveLocationPart(value: string | null | undefined) {
-  const number = Number(value);
-  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
-}
-
-export function parseForumTopicDestination(
-  href: string,
-  baseUrl?: string
-): { topic: Topic; location?: TopicLocationTarget } | null {
-  return topicDestinationFromUrl(forumLinkUrl(href, baseUrl));
-}
-
-function topicDestinationFromUrl(url: URL | null) {
-  const topic = forumTopicFromUrl(url);
-  if (!topic || !url) return null;
-  let targetReply: ReplyLocationTarget | undefined;
-  if (topic.source === 'nodeseek') {
-    const pageHint = positiveLocationPart(url.pathname.match(/^\/post-\d+-(\d+)\/?$/i)?.[1]);
-    const floor = positiveLocationPart(url.hash.match(/^#(\d+)$/)?.[1]);
-    if (floor) targetReply = { floor, ...(pageHint ? { pageHint } : {}) };
-  } else if (topic.source === 'linuxdo') {
-    const parts = url.pathname.split('/').filter(Boolean);
-    const topicIdIndex = discourseTopicIdIndex(parts);
-    const floor = positiveLocationPart(parts[topicIdIndex + 1]);
-    if (floor) targetReply = { floor };
-  } else if (topic.source === 'yaohuo' && /^\/(?:bbs\/)?book_re\.aspx$/i.test(url.pathname)) {
-    const floor = positiveLocationPart(yaohuoLinkParameter(url, 'tofloor'));
-    if (floor) targetReply = { floor };
-  } else if (topic.source === 'v2ex') {
-    const commentId = positiveLocationPart(url.hash.match(/^#r_(\d+)$/i)?.[1]);
-    const pageHint = positiveLocationPart(url.searchParams.get('p'));
-    if (commentId) targetReply = { commentId, ...(pageHint ? { pageHint } : {}) };
-  }
-  return { topic, ...(targetReply ? { location: topicLocationForReply(topic.source, targetReply) } : {}) };
-}
-
-export function parseTopicOpenLink(value: string) {
-  const url = forumLinkUrl(value);
-  return url?.protocol === 'exp+wz-android:' && url.hostname === 'open-topic'
-    ? parseForumTopicDestination(url.searchParams.get('url') || '')
-    : topicDestinationFromUrl(url);
-}
-
-function profileFromPath(source: 'linuxdo' | 'v2ex', rawUsername?: string): UserReference | null {
-  if (!rawUsername) return null;
+function profile(url: URL, candidates: Author[]): UserReference | null {
+  const source = sourceForForumHost(url.hostname);
+  if (!source) return null;
+  if (source === 'nodeseek') return nodeSeekUser(url, candidates);
+  if (source === 'yaohuo') return yaohuoUser(url);
+  const match =
+    source === 'linuxdo'
+      ? /^\/(?:u|users)\/([^/]+)(?:\/(?:summary|activity(?:\/[^/]+)?))?\/?$/i.exec(url.pathname)
+      : /^\/member\/([^/]+)(?:\/(?:topics|replies))?\/?$/i.exec(url.pathname);
+  if (!match) return null;
   try {
-    const username = decodeURIComponent(rawUsername);
-    const prefix = source === 'linuxdo' ? 'u' : 'member';
+    const id = decodeURIComponent(match[1]);
     return {
       source,
-      id: username,
-      username,
-      displayName: username,
-      url: `${sourceCatalog[source].baseUrl}/${prefix}/${encodeURIComponent(username)}`
+      id,
+      username: id,
+      displayName: id,
+      url: forumUserUrl(source, id)
     };
   } catch {
     return null;
   }
 }
-
-export function parseForumUserLink(
-  href: string,
-  baseUrl?: string,
-  candidates: ForumUserLinkCandidate[] = []
-): UserReference | null {
-  return forumUserFromUrl(forumLinkUrl(href, baseUrl), candidates);
+export function parseForumUserLink(href: string, baseUrl?: string, candidates: Author[] = []) {
+  const url = address(href, baseUrl);
+  return url && profile(url, candidates);
 }
 
 export function resolveTopicBodyLink(
@@ -142,101 +148,19 @@ export function resolveTopicBodyLink(
   detail: TopicDetail | null,
   explicitTarget?: ReplyLocationTarget
 ) {
-  const url = forumLinkUrl(href, topic?.url || detail?.url);
+  const url = address(href, topic?.url ?? detail?.url);
   if (!url) return null;
-  // A display name in a different forum cannot prove a NodeSeek UID.
-  const candidates = isNodeSeekHost(url.hostname)
-    ? [
-        ...(topic?.source === 'nodeseek' ? [topic] : []),
-        ...(detail?.source === 'nodeseek' ? [detail, ...detail.replies.slice(0, 32)] : [])
-      ]
-    : [];
-  const user = forumUserFromUrl(url, candidates);
-  if (user) return { kind: 'user', user } as const;
-  const destination = topicDestinationFromUrl(url);
-  if (!destination) return null;
-  const location =
-    explicitTarget &&
-    topic?.source === 'v2ex' &&
-    destination.topic.source === 'v2ex' &&
-    destination.topic.id === topic.id
-      ? topicLocationForReply('v2ex', explicitTarget)
-      : destination.location;
-  return { kind: 'topic', topic: destination.topic, location } as const;
-}
-
-function forumUserFromUrl(url: URL | null, candidates: ForumUserLinkCandidate[]): UserReference | null {
-  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
-    return null;
+  const target = destination(url);
+  if (target) {
+    if (explicitTarget && topic?.source === 'v2ex' && target.topic.source === 'v2ex' && target.topic.id === topic.id)
+      target.location = { kind: 'reply', target: explicitTarget };
+    return { kind: 'topic', topic: target.topic, location: target.location } as const;
   }
-  if (isForumHost(url.hostname, 'linux.do')) return profileFromPath('linuxdo', discourseProfileUsername(url.pathname));
+  const authors: Author[] = [];
   if (isNodeSeekHost(url.hostname)) {
-    const id = url.pathname.match(/^\/space\/(\d+)\/?$/i)?.[1];
-    if (id) {
-      return { source: 'nodeseek', id, url: `${sourceCatalog.nodeseek.baseUrl}/space/${id}` };
-    }
-    if (!/^\/member\/?$/i.test(url.pathname)) {
-      return null;
-    }
-    const username = url.searchParams.get('t')?.trim();
-    if (!username) {
-      return null;
-    }
-    const candidate = candidates.slice(0, 32).find((item) => item.author === username);
-    const candidateId =
-      candidate?.authorId?.match(/^\d+$/)?.[0] || candidate?.authorUrl?.match(/(?:^|\/)space\/(\d+)(?:[/?#]|$)/)?.[1];
-    return candidateId
-      ? {
-          source: 'nodeseek',
-          id: candidateId,
-          username,
-          displayName: username,
-          avatar: candidate?.authorAvatar,
-          url: `${sourceCatalog.nodeseek.baseUrl}/space/${candidateId}`
-        }
-      : {
-          source: 'nodeseek',
-          username,
-          displayName: username,
-          url: `${sourceCatalog.nodeseek.baseUrl}/member?t=${encodeURIComponent(username)}`
-        };
+    if (topic?.source === 'nodeseek') authors.push(topic);
+    if (detail?.source === 'nodeseek') authors.push(detail, ...detail.replies);
   }
-  if (isYaohuoContentHost(url.hostname)) {
-    const profile = url.pathname.match(/^\/(?:bbs\/)?(?:userinfo\.aspx|userinfo(?:\/([^/]+))?)\/?$/i);
-    if (!profile) {
-      return null;
-    }
-    const ids = new Set<string>();
-    if (profile[1] !== undefined) {
-      if (!/^[1-9]\d*$/.test(profile[1])) {
-        return null;
-      }
-      ids.add(profile[1]);
-    }
-    for (const [key, rawValue] of url.searchParams.entries()) {
-      if (!/^(?:touserid|userid)$/i.test(key)) {
-        continue;
-      }
-      const value = rawValue.trim();
-      if (!/^[1-9]\d*$/.test(value)) {
-        return null;
-      }
-      ids.add(value);
-    }
-    if (ids.size !== 1) {
-      return null;
-    }
-    const [id] = ids;
-    return {
-      source: 'yaohuo',
-      id,
-      username: id,
-      url: `${YAOHUO_BASE_URL}/bbs/userinfo.aspx?touserid=${encodeURIComponent(id)}`
-    };
-  }
-  if (!isForumHost(url.hostname, 'v2ex.com')) {
-    return null;
-  }
-  const rawUsername = url.pathname.match(/^\/member\/([^/]+)(?:\/(?:topics|replies))?\/?$/i)?.[1];
-  return profileFromPath('v2ex', rawUsername);
+  const user = profile(url, authors);
+  return user ? ({ kind: 'user', user } as const) : null;
 }

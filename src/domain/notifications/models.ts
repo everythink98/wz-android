@@ -64,11 +64,33 @@ export type NotificationDeliveryRow = Pick<
   chatTargetKind?: 'channel' | 'thread';
 };
 
-export interface NotificationUnreadSnapshot {
-  total: number;
+export interface ChatChannel {
+  channelId: string;
+  head?: { id: number; createdAtMs?: number };
+  unreadCount?: number;
+  threadActivity: boolean;
+  muted: boolean;
+  readThrough?: number;
+  isRead: boolean;
+}
+
+export interface ChatThread {
+  channelId: string;
+  threadId: string;
+  lastReplyCreatedAtMs?: number;
+}
+
+export interface ChatDirectory {
+  channels: ChatChannel[];
+  unreadThreads: ChatThread[];
+  responseDateMs?: number;
+}
+
+export type NotificationUnreadSnapshot = ({ total: number; hasUnread?: never } | { total?: never; hasUnread: true }) & {
   checkedAt: string;
   deliveryRows?: readonly NotificationDeliveryRow[];
-}
+  deliveryChatDirectory?: ChatDirectory;
+};
 
 export interface NotificationMessage {
   id: string;
@@ -106,9 +128,13 @@ export interface NotificationDetail {
   };
   historyNotice?: string;
   topic?: Topic;
+  /** Page where this comment was found. The topic reader must still match its ID. */
+  replyPageHint?: number;
   unreadMessageIds?: string[];
   /** Incoming messages that require another read before they can settle a receipt. */
   unknownReadMessageIds?: string[];
+  /** All IDs in the private topic stream, including posts outside the returned window. */
+  privatePostIds?: ReadonlySet<number>;
   privateLastReadPostNumber?: number;
 }
 

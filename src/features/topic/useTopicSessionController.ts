@@ -188,7 +188,6 @@ export function useTopicSessionController({
   topic: Topic;
   accountScope?: string;
 }) {
-  const currentTopicKey = useCommittedRef(`${topic.source}:${topic.id}`);
   const [replyFilter, setReplyFilter] = useState<ReplyFilter>('all');
   const [replyOrder, setReplyOrder] = useState<ReplyOrder>('oldest');
   const scope = JSON.stringify([topic.source, topic.id, accountScope]);
@@ -325,9 +324,9 @@ export function useTopicSessionController({
   );
 
   const completeReplySubmission = useCallback(
-    (expectedRevision?: number) => {
+    (expectedRevision: number) => {
       if (!draftVisit.isCurrent() || composer.current.state.owner !== owner) return false;
-      if (expectedRevision !== undefined && expectedRevision !== composer.current.revision) return false;
+      if (expectedRevision !== composer.current.revision) return false;
       dispatchReplyComposer({ type: 'complete-submission' });
       return true;
     },
@@ -344,12 +343,6 @@ export function useTopicSessionController({
       return true;
     },
     [committedEdit, dispatchReplyComposer, draftVisit, edit, owner]
-  );
-  const changeReplyContent = useCallback(
-    (content: string) => {
-      updateDraft((draft) => (draft.content === content ? draft : { ...draft, content }));
-    },
-    [updateDraft]
   );
   const changeReplySnapshot = useCallback(
     (snapshot: ComposerSnapshot) => {
@@ -409,7 +402,6 @@ export function useTopicSessionController({
 
   const composerCommands = useMemo(
     () => ({
-      changeContent: changeReplyContent,
       changeSnapshot: changeReplySnapshot,
       changeFace: changeReplyFace,
       changeFiles: changeReplyFiles,
@@ -425,7 +417,6 @@ export function useTopicSessionController({
       toggle: toggleReplyComposer
     }),
     [
-      changeReplyContent,
       changeReplySnapshot,
       changeReplyFace,
       changeReplyFiles,
@@ -442,11 +433,11 @@ export function useTopicSessionController({
   const quoteCommands = useMemo(
     () => ({
       changeExpanded: changeQuoteExpanded,
+      clear: () => setExpandedQuotes({}),
       isExpanded: (key: string) => Boolean(expandedQuotes[key])
     }),
     [changeQuoteExpanded, expandedQuotes]
   );
-  const topicCommands = useMemo(() => ({ getCurrentKey: () => currentTopicKey.current }), [currentTopicKey]);
   const viewCommands = useMemo(
     () => ({
       changeCommentQuery: setCommentQuery,
@@ -481,7 +472,6 @@ export function useTopicSessionController({
     commands: {
       composer: composerCommands,
       quotes: quoteCommands,
-      topic: topicCommands,
       view: viewCommands
     }
   };

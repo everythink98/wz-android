@@ -1,10 +1,110 @@
+import { InlineContext, parser as markdownParser } from '@lezer/markdown';
+import type { MarkdownLexerConfiguration, MarkdownTokenizer } from '@tiptap/core';
 import { Image } from '@tiptap/extension-image';
 import { NodeSelection, Plugin, TextSelection } from '@tiptap/pm/state';
 import type { EditorRuntimeDocument } from './editorRuntimeDocument';
+import { markdownLink } from './markdownLink';
+
+const linkedImageStart = '[![';
+const firstLinkParser = markdownParser.configure({
+  parseInline: [
+    {
+      name: 'StopAfterLink',
+      before: 'Escape',
+      parse(context, _next, pos) {
+        if (!pos) return -1;
+        if (!context.hasOpenLink) return context.end;
+        // Lezer consumes destinations, titles and code as units. Only a new
+        // link inside an unclosed link label can interrupt a malformed prefix.
+        if (
+          context.text.startsWith(linkedImageStart, pos) &&
+          context.findOpeningDelimiter(InlineContext.linkStart) !== null
+        )
+          return context.end;
+        return -1;
+      }
+    }
+  ]
+});
+
+function imageLabel(source: string) {
+  const [first] = firstLinkParser.parseInline(source, 0);
+  if (!first || first.from !== 0) return;
+  const image = markdownParser.parse(source.slice(0, first.to)).topNode.firstChild?.firstChild;
+  if (image?.name !== 'Image') return;
+  const end = image.getChildren('LinkMark')[1];
+  if (end) return { alt: source.slice(2, end.from), destination: end.to };
+}
+
+function inlineTarget(source: string, label: '[]' | '![]', lexer: MarkdownLexerConfiguration) {
+  if (!source.startsWith('(')) return;
+  // Lezer treats escaped angle brackets as delimiters. Mask escape pairs
+  // only inside this destination for offsets. Marked reads the original text.
+  const angle = /^\(\s*<(?:\\.|[^\\<>\n])*>/.exec(source)?.[0];
+  const syntax = angle?.includes('\\') ? angle.replace(/\\./g, '__') + source.slice(angle.length) : source;
+  const [range] = firstLinkParser.parseInline(label + syntax, 0);
+  if (!range || range.from !== 0 || range.to <= label.length) return;
+  const raw = label + source.slice(0, range.to - label.length);
+  const [token] = lexer.inlineTokens(raw);
+  if (token?.raw === raw) return token;
+}
+
+function plainImageLabel(alt?: string | null) {
+  return (alt ?? '').replace(/[[\]]/g, '\\$&');
+}
+
+// Marked 17 unescapes the outer label before parsing the image and
+// cannot nest another pair of brackets inside it. Parse both destinations
+// independently, leaving the image description in its original Markdown.
+export const linkedImageTokenizer: MarkdownTokenizer = {
+  name: 'link',
+  level: 'inline',
+  start: linkedImageStart,
+  tokenize(source, _tokens, lexer) {
+    if (!source.startsWith(linkedImageStart)) return;
+    const inner = source.slice(1);
+    const image = imageLabel(inner);
+    if (!image) return;
+    const picture = inlineTarget(inner.slice(image.destination), '![]', lexer);
+    if (picture?.type !== 'image' || !picture.raw) return;
+    const label = inner.slice(0, picture.raw.length + image.alt.length);
+    if (inner[label.length] !== ']') return;
+    const link = inlineTarget(inner.slice(label.length + 1), '[]', lexer);
+    if (link?.type !== 'link' || !link.raw) return;
+    return {
+      ...link,
+      raw: source.slice(0, label.length + link.raw.length),
+      text: label,
+      tokens: [{ ...picture, raw: label, altMarkdown: image.alt, text: image.alt.replace(/\\([[\]])/g, '$1') }]
+    };
+  }
+};
 
 export function createComposerImage(runtimeDocument: EditorRuntimeDocument) {
   return Image.extend({
     draggable: false,
+    addAttributes() {
+      return {
+        ...this.parent?.(),
+        imageLink: { default: null, rendered: false },
+        altMarkdown: { default: null, rendered: false }
+      };
+    },
+    parseMarkdown(token, helpers) {
+      const image = Image.config.parseMarkdown!(token, helpers);
+      if (!token.raw || Array.isArray(image) || !('type' in image) || image.type !== 'image') return image;
+      // Store source syntax only when the plain alt loses information, such
+      // as a nested link, code span or a literal backslash before a bracket.
+      const altMarkdown = token.altMarkdown ?? imageLabel(token.raw)?.alt;
+      if (altMarkdown !== undefined && altMarkdown !== plainImageLabel(token.text))
+        image.attrs = { ...image.attrs, altMarkdown };
+      return image;
+    },
+    renderMarkdown(node) {
+      const { alt, altMarkdown, src, title, imageLink } = node.attrs ?? {};
+      const image = '!' + markdownLink(altMarkdown ?? plainImageLabel(alt), src, title);
+      return imageLink ? markdownLink(image, imageLink.href, imageLink.title) : image;
+    },
     addProseMirrorPlugins() {
       return [
         new Plugin({

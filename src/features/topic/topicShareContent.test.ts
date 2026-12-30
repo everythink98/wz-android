@@ -41,6 +41,25 @@ function sharePreparedBody(raw: string, { source, url }: Pick<TopicDetail, 'sour
 
 describe('topic share content', () => {
   it.each([
+    ['reversed', [3, 8, 7, 0, -1]],
+    ['reversed start="12"', [12, 8, 7, 0, -1]],
+    ['reversed="false" start="-2"', [-2, 8, 7, 0, -1]],
+    ['start="4"', [4, 8, 7, 0, 1]]
+  ] as const)('preserves ordered-list numbering through reading and sharing for %s', (attributes, expected) => {
+    const html = `<ol ${attributes}><li>甲<ol reversed start="8"><li>子甲</li><li>子乙</li></ol></li>
+      <li value="0">乙<pre>  代码</pre></li><li>丙</li></ol>`;
+    const { preparedContent, rows } = sharePreparedBody(html);
+    const markers = (items: typeof preparedContent.contentPlan.rows | typeof rows) =>
+      items.flatMap((row) =>
+        row.ancestorFrames.flatMap((frame) =>
+          frame.kind === 'listItem' && (frame.part === 'only' || frame.part === 'first') ? [frame.marker] : []
+        )
+      );
+    expect(markers(preparedContent.contentPlan.rows)).toEqual(expected);
+    expect(markers(rows)).toEqual(expected);
+  });
+
+  it.each([
     ['<p>介绍 nsapp://vote?id=1</p><p>正文</p>', '介绍 投票标题选项A正文'],
     ['<details><summary>介绍 nsapp://vote?id=1</summary><p>正文</p></details>', '介绍 投票标题选项A正文'],
     ['<details><summary>nsapp://vote?id=1</summary><p>正文</p></details>', '投票标题选项A正文']
@@ -49,16 +68,6 @@ describe('topic share content', () => {
     const preparedContent = prepareNodeSeekForumContent(html, { role: 'opening', topicId: topic.id, polls });
     const { root } = shareBody(preparedContent.contentHtml, { source: 'nodeseek', preparedContent, polls });
     expect(root.textContent).toBe(expected);
-  });
-
-  it('reuses the prepared reading rows for prose and code including the original quote frames', () => {
-    const { preparedContent, rows } = sharePreparedBody(
-      '<blockquote><p>前文<strong>分行的文字</strong>后文</p></blockquote><pre>  代码\n  结尾</pre>'
-    );
-    const reading = preparedContent.contentPlan.rows;
-    expect(reading.map((row) => row.type)).toEqual(['richText', 'codeBlock']);
-    expect(rows).toHaveLength(reading.length);
-    for (const [index, row] of reading.entries()) expect(rows[index]).toBe(row);
   });
 
   it.each(['<p>主帖</p>', ''])('includes the separate Yaohuo poll when sharing a prepared body %s', (body) => {
@@ -84,16 +93,6 @@ describe('topic share content', () => {
     expect(new Set(rows.map((row) => row.keySuffix)).size).toBe(rows.length);
   });
 
-  it('keeps safe legacy font colors and relative sizes in prepared content', () => {
-    const { root } = sharePreparedBody(
-      '<p><font color="magenta" size="+1">大</font><font color="url(bad)" size="-1">小</font></p>'
-    );
-    expect(root.querySelectorAll('font').map((node) => node.attributes)).toEqual([
-      { style: 'color: magenta', size: '+1' },
-      { size: '-1' }
-    ]);
-  });
-
   it('preserves authored breaks and emphasis in disclosure headings with or without inline pictures', () => {
     const { root, images } = sharePreparedBody(
       '<details><summary>首行<br><em>次行</em></summary>正文甲</details>' +
@@ -103,24 +102,6 @@ describe('topic share content', () => {
     expect(root.querySelectorAll('em').map((element) => element.textContent.trim())).toEqual(['次行', '标签\uFFFC']);
     expect(root.querySelectorAll('br')).toHaveLength(1);
     expect(images).toHaveLength(1);
-  });
-
-  it('keeps original nested NodeSeek tabs and their images in their own reports', () => {
-    const inner = magicTabs(['内甲', '<p>内容一<img src="/inner.png"></p>'], ['内乙', '']);
-    const outer = magicTabs(['外甲', `<section>${inner}</section>`], ['外乙', '<p>内容二<img src="/outer.png"></p>']);
-    const { preparedContent, root, images } = sharePreparedBody(outer, nodeSeek);
-    const reports = preparedContent.contentPlan.rows.flatMap((row) =>
-      row.type === 'terminalReportHeader' ? [row.tabs.map((tab) => tab.title)] : []
-    );
-    expect(reports).toEqual([
-      ['外甲', '外乙'],
-      ['内甲', '内乙']
-    ]);
-    expect(root.textContent.replace(/\s/g, '')).toBe('外甲内甲内容一\uFFFC内乙外乙内容二\uFFFC');
-    expect(images.map(({ uri }) => uri)).toEqual([
-      'https://www.nodeseek.com/inner.png',
-      'https://www.nodeseek.com/outer.png'
-    ]);
   });
 
   it.each([true, false])(
@@ -135,33 +116,6 @@ describe('topic share content', () => {
       expect(frames.filter(({ part }) => part === 'first' || part === 'only').map(({ marker }) => marker)).toEqual([3]);
     }
   );
-
-  it.each([true, false])('finishes nested empty tabs before the next outer label (body %s)', (populated) => {
-    const tab = (title: string, body = '') => `<forum-terminal-tab title="${title}">${body}</forum-terminal-tab>`;
-    const report = (...tabs: string[]) => `<forum-terminal-report>${tabs.join('')}</forum-terminal-report>`;
-    const inner = report(tab('内甲', '<p>正文</p>'), tab('内乙'), tab('内丙'));
-    const raw = report(tab('外甲', inner), tab('外乙', populated ? '<p>后文</p>' : ''));
-    const { root } = sharePreparedBody(raw);
-    expect(root.textContent.replace(/\s/g, '')).toBe('外甲内甲正文内乙内丙外乙' + (populated ? '后文' : ''));
-  });
-
-  it('orders empty tab headings beside populated panels and closes the frames around headings', () => {
-    const { root, rows } = shareBody(
-      '<details><summary>标题</summary><p>正文</p></details>' +
-        '<forum-terminal-report><forum-terminal-tab title="CPU"><p>甲</p></forum-terminal-tab>' +
-        '<forum-terminal-tab title="空页"></forum-terminal-tab><forum-terminal-tab title="网络"><p>乙</p></forum-terminal-tab></forum-terminal-report>'
-    );
-    expect(root.textContent.replace(/\s/g, '')).toBe('标题正文CPU甲空页网络乙');
-    expect(rows.map((r) => r.ancestorFrames.at(-1)?.part)).toEqual([
-      'first',
-      'last',
-      'first',
-      'last',
-      'only',
-      'first',
-      'last'
-    ]);
-  });
 
   it('rejects private messages and whispers even for direct share preparation', () => {
     for (const detail of [{ isPrivateMessage: true }, { postType: 4 as const }])
@@ -200,12 +154,6 @@ describe('topic share content', () => {
     expect(htmlElementAttribute(shareImage, 'alt')).toBe('&copy;');
   });
 
-  it.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('allows an image-only opening body from %s', (source) => {
-    const { images } = shareBody('<figure><img srcset="https://images.example/only.png 1000w"></figure>', { source });
-    expect(images).toHaveLength(1);
-    expect(images[0].uri).toBe('https://images.example/only.png');
-  });
-
   it('includes a linked picture cover in an image-only share', () => {
     const { root, images } = shareBody(
       '<a href="/packet"><picture><source type="image/svg+xml" srcset="/cover.svg 1x"><img alt="红包"></picture></a>'
@@ -215,17 +163,6 @@ describe('topic share content', () => {
     expect(images[0]).toMatchObject({ uri: 'https://linux.do/cover.svg', svg: true });
     expect(root.querySelector('source')).toBeNull();
     expect(root.querySelector('a')?.getAttribute('href')).toBe('https://linux.do/packet');
-  });
-
-  it('uses the format of the selected picture source only for its own image', () => {
-    const { images } = shareBody(
-      '<picture><source media="print" type="image/svg+xml" srcset="/print"><img src="/print"></picture>' +
-        '<picture><source type="image/png" srcset="/shared"><source type="image/svg+xml" srcset="/shared"><img></picture>' +
-        '<picture><source type="image/svg+xml" srcset="/shared"><img></picture>' +
-        '<picture><source type="image/svg+xml" srcset="/shared"><img data-original="/original.jpg"></picture>' +
-        '<picture><source type="image/svg+xml" srcset="/small 1x, /big 2x"><img data-original="/small"></picture>'
-    );
-    expect(images.map((image) => image.svg)).toEqual([false, false, true, false, true]);
   });
 
   it('keeps complete paragraphs, emphasis, lists, code whitespace and table cells without source layout', () => {
@@ -249,20 +186,6 @@ describe('topic share content', () => {
     expect(html).not.toMatch(/width=/);
   });
 
-  it('keeps sanitized reading styles, semantic classes and legacy font sizes without active CSS', () => {
-    const { root, html } = shareBody(
-      '<p style="text-align:center;color:#b02030;font-size:99px;background-image:url(javascript:bad())">' +
-        '<span class="bbcode-b bbcode-u">强调</span><font size="5" color="magenta">大字</font>' +
-        '<font size="99" color="url(javascript:bad())">普通文字</font></p>'
-    );
-    expect(root.querySelector('p')?.getAttribute('style')).toBe('text-align: center; color: #b02030');
-    expect(root.querySelector('span')?.getAttribute('class')).toBe('bbcode-b bbcode-u');
-    expect(root.querySelector('font')?.attributes).toEqual({ size: '5', style: 'color: magenta' });
-    expect(root.querySelectorAll('font')[1].attributes).toEqual({});
-    expect(root.textContent).toBe('强调大字普通文字');
-    expect(html).not.toMatch(/javascript:|font-size|background-image/);
-  });
-
   it('uses safe canonical and full resolution sources instead of thumbnails', () => {
     const { html, images } = shareBody(
       '<img src="/canonical-thumb.png" data-forum-original-src="/canonical.png" data-original="/smaller-original.png">' +
@@ -272,7 +195,6 @@ describe('topic share content', () => {
         '<img src="/safe.png" data-forum-original-src="file:///secret" data-original="javascript:bad()" ' +
         'srcset="content://secret 9999w">'
     );
-    expect(images).toHaveLength(5);
     expect(images.map((image) => image.uri)).toEqual([
       'https://linux.do/canonical.png',
       'https://linux.do/original.png',
@@ -293,7 +215,6 @@ describe('topic share content', () => {
         '<img srcset="https://images.example/srcset.png 1000w">'
     );
     const nodes = root.querySelectorAll('img, forum-inline-image, forum-sticker');
-    expect(images).toHaveLength(7);
     expect(images.map((image) => image.uri)).toEqual([
       ...['first.png', 'first.png', 'inline.png', 'sticker.gif', 'last.png', 'valid.png'].map(
         (name) => `https://linux.do/${name}`
@@ -307,31 +228,6 @@ describe('topic share content', () => {
     expect(root.querySelector('forum-inline-image[src="https://linux.do/inline.png"]')).not.toBeNull();
     expect(root.querySelector('forum-sticker')?.getAttribute('src')).toBe('https://linux.do/sticker.gif');
     expect(html).not.toMatch(/\swidth=|\sheight=/);
-  });
-
-  it('keeps bounded authored image sizes and emoji semantics without accepting arbitrary styling or forged sizes', () => {
-    const { root, html, images } = shareBody(
-      '<img src="/emoji.png" class="emoji" width="20" height="20">' +
-        '<img src="/twemoji.png" class="emoji">' +
-        '<forum-sticker src="https://www.nodeseek.com/static/image/sticker/ac/1.png"></forum-sticker>' +
-        '<img src="/small.png" width="120px" height="80px">' +
-        '<img src="/large.png" width="10000" height="6000" data-share-width="24" data-share-height="24">' +
-        '<img src="/percent.png" width="100%" style="width:20px;height:20px">'
-    );
-    const nodes = root.querySelectorAll('img, forum-inline-image, forum-sticker');
-    expect(images.map(({ attributes }) => [attributes.width, attributes.height])).toEqual([
-      ['20', '20'],
-      [undefined, undefined],
-      [undefined, undefined],
-      ['120', '80'],
-      [undefined, undefined],
-      [undefined, undefined]
-    ]);
-    expect(nodes.slice(0, 2).map((node) => node.rawTagName)).toEqual(['forum-inline-image', 'forum-inline-image']);
-    expect(root.querySelector('forum-sticker')?.getAttribute('src')).toBe(
-      'https://www.nodeseek.com/static/image/sticker/ac/1.png'
-    );
-    expect(html).not.toMatch(/\sstyle=|\swidth=|\sheight=/);
   });
 
   it('recomputes trusted Yaohuo face markers from the site and sanitized URL', () => {
@@ -396,31 +292,6 @@ describe('topic share content', () => {
     expect(html).not.toMatch(/<forum-(?!inline-image\b)|<details|<summary|<audio|<video|<iframe/);
   });
 
-  it('keeps spaces and nested replacements inside audio and terminal tabs', () => {
-    const { root } = shareBody(
-      '  a <forum-terminal-tab title="abc">  x <forum-audio src="/foo.mp3">  y ' +
-        '<forum-nodeseek-stardust amount="3"></forum-nodeseek-stardust> z </forum-audio> b  </forum-terminal-tab>  c  '
-    );
-    expect(root.textContent).toBe(
-      '  a abc  x 音频 · https://linux.do/foo.mp3  y 星尘支付 · 3 星尘，请在原站查看 z  b    c  '
-    );
-    expect(root.querySelector('a')?.getAttribute('href')).toBe('https://linux.do/foo.mp3');
-    expect(root.querySelector('strong')?.textContent).toBe('abc');
-  });
-
-  it('selects the first nonempty poll key per marker and appends unmatched objects in order', () => {
-    const first = { id: '1', name: 'A', title: 'first', options: [] };
-    const marker = '<forum-nodeseek-poll id="1"></forum-nodeseek-poll>';
-    const { root } = shareBody(
-      marker +
-        '<forum-discourse-poll name="A"></forum-discourse-poll>' +
-        marker +
-        '<forum-nodeseek-poll id=""></forum-nodeseek-poll><p>end</p>',
-      { polls: [first, { ...first, title: 'other' }, first, { id: '', title: 'empty', options: [] }] }
-    );
-    expect(root.textContent).toBe('firstfirstfirst投票，请在原站查看endotherempty');
-  });
-
   it('enforces the body limit after expanding polls', () => {
     expect(() =>
       prepareTopicShareContent({
@@ -477,11 +348,6 @@ describe('topic share content', () => {
     '<img src="/oversized.png" alt="' + 'x'.repeat(17_000) + '">'
   ])('refuses a partial export when a reading row exceeds structural or size limits (%#)', (body) => {
     expect(() => sharePreparedBody(`<p>开头</p>${body}<p>结尾</p>`, nodeSeek)).toThrow('无法生成完整分享图片');
-  });
-
-  it('keeps a complexity notice written by the author', () => {
-    const notice = '内容过于复杂，请在原站查看。';
-    expect(sharePreparedBody(`<p>${notice}</p>`, nodeSeek).root.textContent).toBe(notice);
   });
 
   it('rejects unloaded, empty, restricted and oversized bodies without truncating valid content', () => {

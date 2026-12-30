@@ -2,8 +2,7 @@ type ProofEnvironmentLease<T> =
   | { phase: 'held'; originalFetch: typeof globalThis.fetch; snapshot: T }
   | { phase: 'released'; restoration: Promise<void> };
 
-type ProofEnvironmentOwnership = { phase: 'free' } | { phase: 'owned'; owner: symbol };
-let ownership: ProofEnvironmentOwnership = { phase: 'free' };
+let ownership: 'free' | 'owned' = 'free';
 
 export type ReviewProofFailure = { kind: 'none' } | { kind: 'failed'; error: unknown };
 
@@ -24,9 +23,8 @@ export async function acquireReviewProofEnvironment<T>(
   capture: () => Promise<T>,
   restore: (snapshot: T) => Promise<void>
 ) {
-  if (ownership.phase !== 'free') throw new Error('Review proof environment already owned');
-  const owner = Symbol('review-proof-environment');
-  ownership = { phase: 'owned', owner };
+  if (ownership !== 'free') throw new Error('Review proof environment already owned');
+  ownership = 'owned';
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => {
     throw new Error('Uncontrolled network denied by isolated proof');
@@ -36,7 +34,7 @@ export async function acquireReviewProofEnvironment<T>(
     snapshot = await capture();
   } catch (error) {
     globalThis.fetch = originalFetch;
-    ownership = { phase: 'free' };
+    ownership = 'free';
     throw error;
   }
   let lease: ProofEnvironmentLease<T> = { phase: 'held', originalFetch, snapshot };
@@ -47,7 +45,7 @@ export async function acquireReviewProofEnvironment<T>(
       const restoration = Promise.resolve()
         .then(() => restore(held.snapshot))
         .finally(() => {
-          if (ownership.phase === 'owned' && ownership.owner === owner) ownership = { phase: 'free' };
+          ownership = 'free';
         });
       lease = { phase: 'released', restoration };
       globalThis.fetch = held.originalFetch;

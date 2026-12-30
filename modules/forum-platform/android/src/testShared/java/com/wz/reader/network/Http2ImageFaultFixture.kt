@@ -229,15 +229,14 @@ internal class Http2ImageFaultFixture(
     if (blockWrites) assertTrue("the platform must actually enter the blocked raw write", writesBlocked.await(2, TimeUnit.SECONDS))
   }
 
-  fun assertFreshConnection(start: Long? = null) {
+  fun assertFreshConnection(start: Long): Long {
     // OkHttp can acquire both replacement connections when parallel dials race pool insertion.
     assertTrue("replacement dialing is bounded", connections.get() in 2..3)
     assertTrue("replacement acquisitions are bounded", acquired.toSet().size in 2..3)
     assertNotSame(acquired.first(), acquired.last())
-    if (start != null) {
-      val elapsed = TimeUnit.NANOSECONDS.toMillis(firstReplacementAt.get() - start)
-      assertTrue("replacement connection must start inside 10s; elapsed=" + elapsed, elapsed in 0..9_999)
-    }
+    val elapsed = TimeUnit.NANOSECONDS.toMillis(firstReplacementAt.get() - start)
+    assertTrue("replacement connection must start inside 10s; elapsed=" + elapsed, elapsed in 0..9_999)
+    return elapsed
   }
 
   fun assertRecoveryAfterReopen() {
@@ -258,14 +257,21 @@ internal class Http2ImageFaultFixture(
     val old = acquired.first()
     val initial = call("/canceled.png")
     val canceled = CountDownLatch(1)
+    val cancelFailures = Collections.synchronizedList(mutableListOf<Call>())
+    val cancelResponses = AtomicInteger()
     initial.enqueue(object : Callback {
-      override fun onFailure(call: Call, error: IOException) { canceled.countDown() }
-      override fun onResponse(call: Call, response: Response) { response.close(); canceled.countDown() }
+      override fun onFailure(call: Call, error: IOException) { cancelFailures.add(call); canceled.countDown() }
+      override fun onResponse(call: Call, response: Response) {
+        cancelResponses.incrementAndGet()
+        response.close()
+        canceled.countDown()
+      }
     })
     await("old connection acquired before cancellation") { acquired.size >= 2 }
     assertSame(old, acquired.last())
-    if (blockWrites) assertTrue(writesBlocked.await(2, TimeUnit.SECONDS))
+    assertWriteFaultObserved()
     initial.cancel()
+    assertTrue(initial.isCanceled())
     if (!blockWrites) assertTrue(canceled.await(2, TimeUnit.SECONDS))
     val completed = CountDownLatch(2)
     val failures = Collections.synchronizedList(mutableListOf<Throwable>())
@@ -284,9 +290,7 @@ internal class Http2ImageFaultFixture(
     assertEquals("transport recovery must remain inside the original image calls: " + failures, 0, failures.size)
     assertTrue("cancel completion must not remain trapped in a blocked writer", canceled.await(2, TimeUnit.SECONDS))
     val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-    val connectMs = TimeUnit.NANOSECONDS.toMillis(firstReplacementAt.get() - start)
-    assertTrue("fresh connection must begin within 10s; elapsed=" + connectMs, connectMs in 0..9_999)
-    assertFreshConnection()
+    val connectMs = assertFreshConnection(start)
     val fresh = acquired.toSet() - old
     call("/after.png").execute().use { assertArrayEquals(png, it.body!!.bytes()) }
     assertTrue("the next image must reuse a recovered connection", acquired.last() in fresh)
@@ -294,6 +298,12 @@ internal class Http2ImageFaultFixture(
     assertTrue("another healthy media connection must finish without cancellation", healthySucceeded.get())
     assertFalse(healthy.isCanceled())
     assertEquals(1, healthyAcquired.toSet().size)
+    assertSame(initial, cancelFailures.single())
+    assertEquals(0, cancelResponses.get())
+    val expected = listOf("/warm.png", "/slow.png", "/reopened-0.png", "/reopened-1.png", "/after.png")
+    assertEquals(expected.size, server.requestCount)
+    val paths = List(expected.size) { requireNotNull(server.takeRequest(1, TimeUnit.SECONDS)?.path) }
+    assertEquals(expected.sorted(), paths.sorted())
     println("HTTP2_RECOVERY tls=" + tls + " blockedWrite=" + blockWrites + " connectMs=" + connectMs + " elapsedMs=" + elapsed + " connections=" + connections.get() + " calls=" + activeCalls.size + " serverRequests=" + server.requestCount)
   }
 

@@ -7,14 +7,13 @@ import { type ReaderTheme } from '@/ui/theme/tokens';
 import { audioStyles as styles } from './styles';
 
 type ForumContentAudioStatus = 'error' | 'idle' | 'loading' | 'buffering' | 'ready';
+const AUDIO_FAILURE_LABEL = '音频加载失败';
 
 export function ForumContentAudio({
   bufferedPosition = 0,
   boundarySpacing,
   duration,
-  error,
-  playing,
-  playWhenReady = playing,
+  playWhenReady,
   position,
   status,
   theme,
@@ -26,15 +25,13 @@ export function ForumContentAudio({
   bufferedPosition?: number;
   boundarySpacing?: StyleProp<ViewStyle>;
   duration: number;
-  error: string | null;
-  playing: boolean;
-  playWhenReady?: boolean;
+  playWhenReady: boolean;
   position: number;
   status: ForumContentAudioStatus;
   theme: ReaderTheme;
   onPause: () => void;
   onPlay: () => void;
-  onRetry: () => void;
+  onRetry?: () => void;
   onSeek: (position: number) => void;
 }) {
   const [dragPosition, renderDragPosition] = useState<number | null>(null);
@@ -46,6 +43,7 @@ export function ForumContentAudio({
   const safeDuration = Number.isFinite(duration) ? Math.max(0, duration) : 0;
   const loading = status === 'loading';
   const failed = status === 'error';
+  const waitingForLoad = loading && !playWhenReady;
   const sliderDisabled = loading || failed || safeDuration <= 0;
   useLayoutEffect(() => {
     if (sliderDisabled) {
@@ -59,7 +57,18 @@ export function ForumContentAudio({
   const bufferedThrough = safeDuration > 0 ? clampPosition(bufferedPosition) : 0;
   const buffering = status === 'buffering' && playWhenReady;
   const timeText = `${formatMediaTime(displayedPosition)} / ${safeDuration > 0 ? formatMediaTime(safeDuration) : '--:--'}`;
-  const buttonLabel = failed ? '音频加载失败，点按重试' : playWhenReady ? '暂停音频' : '播放音频';
+  const buttonLabel = failed ? `${AUDIO_FAILURE_LABEL}，点按重试` : playWhenReady ? '暂停音频' : '播放音频';
+
+  if (failed && !onRetry) {
+    return (
+      <View
+        style={[styles.frame, { backgroundColor: theme.surface2, borderColor: theme.line }, boundarySpacing]}
+        testID="forum-content-audio-frame"
+      >
+        <Text style={[styles.title, { color: theme.danger }]}>{AUDIO_FAILURE_LABEL}</Text>
+      </View>
+    );
+  }
 
   return (
     <View
@@ -69,8 +78,8 @@ export function ForumContentAudio({
       <Pressable
         accessibilityLabel={buttonLabel}
         accessibilityRole="button"
-        accessibilityState={{ disabled: loading, busy: loading }}
-        disabled={loading}
+        accessibilityState={{ disabled: waitingForLoad, busy: loading }}
+        disabled={waitingForLoad}
         onPress={failed ? onRetry : playWhenReady ? onPause : onPlay}
         style={styles.playButton}
       >
@@ -82,7 +91,7 @@ export function ForumContentAudio({
           style={[styles.playGlyph, { backgroundColor: failed ? theme.danger : theme.primary }]}
           testID="forum-content-audio-play-glyph"
         >
-          {loading ? (
+          {waitingForLoad ? (
             <ActivityIndicator color={theme.onPrimary} />
           ) : failed ? (
             <RotateCcw color={theme.onPrimary} size={18} strokeWidth={2} />
@@ -96,7 +105,7 @@ export function ForumContentAudio({
       <View style={styles.body}>
         {failed ? (
           <View style={styles.header}>
-            <Text style={[styles.title, { color: theme.danger }]}>{error || '音频加载失败'}</Text>
+            <Text style={[styles.title, { color: theme.danger }]}>{AUDIO_FAILURE_LABEL}</Text>
             <Text style={[styles.time, { color: theme.muted }]}>{timeText}</Text>
           </View>
         ) : null}

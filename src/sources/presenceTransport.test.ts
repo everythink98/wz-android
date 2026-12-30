@@ -1,7 +1,7 @@
 import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppState } from 'react-native';
-import { recordUserInteraction, userPresent } from '@/platform/network/userPresence';
+import { recordUserInteraction, userPresent } from '@/platform/activity/userPresence';
 import { beginDiagnosticTrace, setDiagnosticWriter, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import type { Fetcher } from '@/platform/network/request';
 import { withLinuxDoPresence } from './presenceTransport';
@@ -30,10 +30,10 @@ describe('LinuxDo presence at dispatch', () => {
   it('preserves caller cancellation through the reader and decorated transport', async () => {
     recordUserInteraction();
     const controller = new AbortController();
+    let abortedAtDispatch: boolean | undefined;
     const dispatch = vi.fn<Fetcher>(async (_url, init) => {
-      expect(new Headers(init?.headers).get('Discourse-Present')).toBe('true');
+      abortedAtDispatch = init?.signal?.aborted;
       controller.abort();
-      expect(init?.signal?.aborted).toBe(true);
       throw new DOMException('Aborted', 'AbortError');
     });
     await expect(
@@ -43,6 +43,10 @@ describe('LinuxDo presence at dispatch', () => {
       })
     ).rejects.toMatchObject({ name: 'RequestCanceledError' });
     expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![1];
+    expect(new Headers(sent?.headers).get('Discourse-Present')).toBe('true');
+    expect(abortedAtDispatch).toBe(false);
+    expect(sent?.signal?.aborted).toBe(true);
   });
   it('expires without a timer and only real foreground input renews presence', async () => {
     let now = 100_000;
@@ -90,25 +94,31 @@ describe('LinuxDo presence at dispatch', () => {
     expect(JSON.stringify(recordedEvents)).not.toContain('lastInteractionAt');
   });
 
+  const xhr = { 'X-Requested-With': 'XMLHttpRequest' };
   it.each([
-    'https://connect.linux.do/',
-    'https://linux.do:444/latest.json',
-    'http://linux.do/latest.json',
-    'https://example.com/',
-    'invalid'
-  ])('does not modify requests outside the exact origin: %s', async (url) => {
-    const dispatch = vi.fn<Fetcher>(async () => new Response(''));
-    const init = { headers: { 'X-Requested-With': 'XMLHttpRequest' } };
+    ['https://connect.linux.do/', xhr],
+    ['https://linux.do:444/latest.json', xhr],
+    ['http://linux.do/latest.json', xhr],
+    ['https://example.com/', xhr],
+    ['invalid', xhr],
+    ['https://linux.do/', { Accept: 'text/html' }],
+    ['https://linux.do/image.png', { Accept: 'image/png' }]
+  ] as const)('preserves requests outside linux.do XHR at dispatch and for the caller: %s', async (url, headers) => {
+    recordUserInteraction();
+    const snapshot = (request?: RequestInit) => ({
+      method: request?.method,
+      headers: Object.fromEntries(new Headers(request?.headers))
+    });
+    const init = { method: 'GET', headers: { ...headers } };
+    const expected = snapshot(init);
+    const dispatch = vi.fn<Fetcher>(async (input, request) => {
+      expect(input).toBe(url);
+      expect(snapshot(request)).toEqual(expected);
+      return new Response('');
+    });
     await withLinuxDoPresence(dispatch)(url, init);
-    expect(dispatch).toHaveBeenCalledExactlyOnceWith(url, init);
-    expect(dispatch.mock.calls[0][1]).toBe(init);
-  });
-
-  it('leaves HTML and media requests untouched', async () => {
-    const dispatch = vi.fn<Fetcher>(async () => new Response(''));
-    const init = { headers: { Accept: 'text/html' } };
-    await withLinuxDoPresence(dispatch)('https://linux.do/', init);
-    expect(dispatch.mock.calls[0][1]).toBe(init);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(snapshot(init)).toEqual(expected);
   });
 
   it('rechecks presence after CSRF and on the existing bounded CSRF retry', async () => {

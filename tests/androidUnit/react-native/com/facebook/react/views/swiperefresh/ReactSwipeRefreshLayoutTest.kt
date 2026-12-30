@@ -9,6 +9,7 @@
 
 package com.facebook.react.views.swiperefresh
 
+import android.graphics.Canvas
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
@@ -97,8 +98,12 @@ class ReactSwipeRefreshLayoutTest {
 
   @Test
   fun `normal long pull starts refreshing and ends the native gesture`() {
+    var refreshes = 0
+    layout.setOnRefreshListener { refreshes += 1 }
     pull()
     touch(MotionEvent.ACTION_UP, 2400f)
+    finishRefreshAnimation()
+    assertThat(refreshes).isEqualTo(1)
     assertThat(layout.isRefreshing).isTrue()
     assertThat(indicator.visibility).isEqualTo(View.VISIBLE)
     assertThat(root.ends).isEqualTo(1)
@@ -159,12 +164,25 @@ class ReactSwipeRefreshLayoutTest {
 
     dispatchedPull()
     dispatch(MotionEvent.ACTION_UP, 2400f)
+    finishRefreshAnimation()
     settleAnimations()
+    assertThat(refreshes).isEqualTo(1)
     assertThat(layout.isRefreshing).isTrue()
     assertThat(indicator.visibility).isEqualTo(View.VISIBLE)
     dispatch(MotionEvent.ACTION_CANCEL, 2400f)
     settleAnimations()
     assertThat(layout.isRefreshing).isTrue()
+    assertThat(refreshes).isEqualTo(1)
+  }
+
+  private fun finishRefreshAnimation() {
+    // This detached root gets no frames. AndroidX notifies from the indicator's
+    // onAnimationEnd, after its last transformation and one final draw.
+    val animation = checkNotNull(indicator.animation)
+    animation.startTime = layout.drawingTime - animation.computeDurationHint()
+    val canvas = Canvas()
+    repeat(2) { layout.draw(canvas) }
+    assertThat(animation.hasEnded()).isTrue()
   }
 
   private fun settleAnimations() {

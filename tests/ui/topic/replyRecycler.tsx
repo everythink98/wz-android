@@ -1,28 +1,20 @@
-import { expect, jest } from '@jest/globals';
-import React from 'react';
-import { ScrollView, type ScrollViewInstance } from 'react-native';
-import { renderHook } from '@testing-library/react-native';
-import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
-import { createNativeScrollAnchor } from '../shared/nativeScrollAnchor';
-import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
-import { act, render } from '../render';
+import { expect } from '@jest/globals';
+import type { FlashListProps } from '@shopify/flash-list';
+import { createListManager, mountScroller } from '../shared/nativeScrollAnchor';
+import { act } from '../render';
 
-export function prepareReplyRecycler<T>(
-  manager: RecyclerViewManager<T>,
-  rows: () => readonly T[],
-  heightFor: (row: T) => number,
-  firstIndex: number
-) {
-  manager.updateLayoutParams({ width: 320, height: 800 }, 0);
-  manager.processDataUpdate();
-  const measure = () =>
-    manager.modifyChildrenLayout(
+export function prepareReplyRecycler<T>(props: FlashListProps<T>, heightFor: (row: T) => number, firstIndex: number) {
+  const manager = createListManager(props, { width: 320, height: 800 });
+  const measure = () => {
+    const rows = manager.props.data!;
+    return manager.modifyChildrenLayout(
       [...manager.getRenderStack().values()].map(({ index }) => ({
         index,
-        dimensions: { width: 320, height: heightFor(rows()[index]!) }
+        dimensions: { width: 320, height: heightFor(rows[index]!) }
       })),
-      rows().length
+      rows.length
     );
+  };
   for (let pass = 0; pass < 12 && !manager.getIsFirstLayoutComplete(); pass++) measure();
   expect(manager.getIsFirstLayoutComplete()).toBe(true);
   manager.isFirstPaintOnUiComplete = true;
@@ -30,30 +22,28 @@ export function prepareReplyRecycler<T>(
   manager.updateScrollOffset(scroll.offset);
   measure();
   async function mount() {
-    const scroller = React.createRef<ScrollViewInstance>();
-    const nativeView = await render(<ScrollView ref={scroller} />);
-    const mountedScroller = scroller.current;
-    if (!mountedScroller) throw new Error('Expected the recycler fixture scroll view to mount.');
-    const nativeScroll = jest.spyOn(mountedScroller, 'scrollTo').mockImplementation((options) => {
-      if (typeof options === 'object') scroll.offset = options.y ?? scroll.offset;
-    });
-    const nativeAnchor = createNativeScrollAnchor((delta) => {
-      scroll.offset += delta;
-    });
-    const hook = await renderHook(() =>
-      useRecyclerViewController(manager, null, { current: mountedScroller }, nativeAnchor.ref)
+    const { hook, nativeAnchor } = await mountScroller(
+      manager,
+      {
+        scrollTo({ y }) {
+          scroll.offset = y;
+        }
+      },
+      (delta) => {
+        scroll.offset += delta;
+      }
     );
-    nativeAnchor.connect(hook.result.current);
-    async function settle(capture: (stage: string) => void) {
+    await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
+    async function settle(check: (stage: string) => void) {
       for (let pass = 1; pass <= 6; pass++) {
         let needsLayout = false;
         await act(() => {
           needsLayout = measure();
         });
-        capture(`measure-${pass}`);
+        check(`measure-${pass}`);
         if (needsLayout) continue;
         await act(() => hook.result.current.applyOffsetCorrection());
-        capture(`correction-${pass}`);
+        check(`correction-${pass}`);
         await act(() => {
           expect(
             hook.result.current.acceptScrollOffset(
@@ -66,17 +56,13 @@ export function prepareReplyRecycler<T>(
           manager.updateScrollOffset(scroll.offset);
           hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         });
-        capture(`native-ack-${pass}`);
-        break;
+        check(`native-ack-${pass}`);
+        expect(hook.result.current.getPendingScroll()).toBeUndefined();
+        return;
       }
-      expect(manager.pendingDataUpdate).toBeUndefined();
+      throw new Error('Recycler did not settle after six layout passes');
     }
-    async function unmount() {
-      await hook.unmount();
-      nativeScroll.mockRestore();
-      await nativeView.unmount();
-    }
-    return { hook, nativeAnchor, nativeScroll, settle, unmount };
+    return { hook, settle };
   }
-  return { scroll, measure, mount };
+  return { manager, scroll, measure, mount };
 }

@@ -12,8 +12,7 @@ import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diag
 import { withAbortableTimeout } from '@/platform/network/request';
 import { isSvgContentType } from './imageResponseHeaders';
 import { assertInlineRasterSize, MAX_SAVED_RASTER_BYTES } from './imageSaveBudget';
-import { renderSvgPoster } from './svgPosterRenderer';
-import { MAX_SVG_DOCUMENT_BYTES, SVG_POSTER_TIMEOUT_MS } from './svgPosterRendererResult';
+import { renderSvgPoster, MAX_SVG_DOCUMENT_BYTES, SVG_POSTER_TIMEOUT_MS } from './svgPosterRenderer';
 
 interface ImageSaveRequestOptions {
   mediaContext: ForumMediaRequestContext;

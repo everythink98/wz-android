@@ -1,58 +1,18 @@
-import { useMemo } from 'react';
+import { type ReactNode, useRef } from 'react';
+import { useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import type { QueryClient } from '@tanstack/react-query';
 import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import type { AccountVerificationRequest } from '@/platform/query/readRecovery';
+import type { AccountVerificationRequest } from '@/forum/readRecovery';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { NotificationsRuntimeValue } from './useNotificationsRuntime';
 
-type NotificationServices = Omit<NotificationsRuntimeValue, 'onNavigationReady' | 'unreadTotal'>;
+type NotificationServices = Omit<NotificationsRuntimeValue, 'onNavigationReady' | 'hasUnreadNotifications'>;
 
-function sharedNotificationServices(runtime: NotificationServices) {
-  return {
-    initializationError: runtime.initializationError,
-    retryInitialization: runtime.retryInitialization,
-    visibleNotificationSources: runtime.visibleNotificationSources,
-    ready: runtime.ready,
-    sessions: runtime.sessions
-  };
-}
-
-export function notificationInboxServices(runtime: NotificationServices) {
-  return {
-    ...sharedNotificationServices(runtime),
-    activeSources: runtime.activeSources,
-    clearReadBlock: runtime.clearReadBlock,
-    sourceCleanupFailures: runtime.sourceCleanupFailures,
-    getReadBlock: runtime.getReadBlock,
-    reportReadError: runtime.reportReadError,
-    sessionEpochs: runtime.sessionEpochs,
-    gateway: runtime.gateway,
-    identityKeys: runtime.identityKeys,
-    identitySignature: runtime.identitySignature,
-    refreshSnapshots: runtime.refreshSnapshots,
-    setCenterVisible: runtime.setCenterVisible
-  };
-}
-
-export function notificationSettingsServices(runtime: NotificationServices) {
-  return {
-    ...sharedNotificationServices(runtime),
-    backgroundEnabled: runtime.backgroundEnabled,
-    backgroundError: runtime.backgroundError,
-    permission: runtime.permission,
-    state: runtime.state,
-    openSystemSettings: runtime.openSystemSettings,
-    requestPermission: runtime.requestPermission,
-    setGlobalEnabled: runtime.setGlobalEnabled,
-    setSourceEnabled: runtime.setSourceEnabled
-  };
-}
-
-export type NotificationInboxRuntime = ReturnType<typeof notificationInboxServices> & {
+export type NotificationRouteRuntimeValue = NotificationServices & {
   composer: {
     ensureNodeImageApiKey: () => Promise<string | null>;
     ensureWritableSession: (source: NotificationSource) => Promise<WritableSessionTicket>;
@@ -69,42 +29,103 @@ export type NotificationInboxRuntime = ReturnType<typeof notificationInboxServic
   ) => Promise<boolean | void>;
 };
 
-export type NotificationRouteRuntimeValue = NotificationInboxRuntime & ReturnType<typeof notificationSettingsServices>;
+const shared = [
+  'initializationError',
+  'retryInitialization',
+  'visibleNotificationSources',
+  'ready',
+  'sessions',
+  'notify',
+  'reconcileAccountStatus'
+] as const;
+const inboxFields = [
+  ...shared,
+  'activeSources',
+  'clearReadBlock',
+  'sourceCleanupFailures',
+  'getReadBlock',
+  'readBlocks',
+  'reportReadError',
+  'sessionEpochs',
+  'gateway',
+  'identityKeys',
+  'identitySignature',
+  'notificationOpen',
+  'refreshSnapshots',
+  'setCenterVisible',
+  'composer',
+  'contentWidth',
+  'openAccountSurface'
+] as const;
+const settingsFields = [
+  ...shared,
+  'backgroundEnabled',
+  'backgroundError',
+  'permission',
+  'state',
+  'openSystemSettings',
+  'requestPermission',
+  'setGlobalEnabled',
+  'setSourceEnabled'
+] as const;
 
-const { Provider: NotificationRouteRuntimeProvider, useRuntime: useNotificationInputs } =
-  createRouteRuntime<NotificationRouteRuntimeValue>('NotificationRouteRuntimeProvider');
-export { NotificationRouteRuntimeProvider };
+export type NotificationInboxRuntime = Pick<NotificationRouteRuntimeValue, (typeof inboxFields)[number]>;
+type Settings = Pick<NotificationRouteRuntimeValue, (typeof settingsFields)[number]>;
+const providerName = 'NotificationRouteRuntimeProvider';
+const { Provider: InboxProvider, useRuntime: useNotificationRouteRuntime } =
+  createRouteRuntime<NotificationInboxRuntime>(providerName);
+const { Provider: SettingsProvider, useRuntime: useNotificationSettingsRuntime } =
+  createRouteRuntime<Settings>(providerName);
+export { useNotificationRouteRuntime, useNotificationSettingsRuntime };
 
-export function useNotificationRouteRuntime(): NotificationInboxRuntime {
-  const inputs = useNotificationInputs();
-  return useMemo(
-    () => ({
-      ...notificationInboxServices(inputs),
-      composer: inputs.composer,
-      contentWidth: inputs.contentWidth,
-      notify: inputs.notify,
-      reconcileAccountStatus: inputs.reconcileAccountStatus,
-      openAccountSurface: inputs.openAccountSurface
-    }),
-    [inputs]
-  );
+// Each surface has a fixed field list. Its subscription changes only when one of those values changes.
+function useServices<K extends keyof NotificationRouteRuntimeValue>(
+  value: NotificationRouteRuntimeValue,
+  fields: readonly K[]
+) {
+  type Services = Pick<NotificationRouteRuntimeValue, K>;
+  const ref = useRef<Services | null>(null);
+  const previous = ref.current;
+  const services =
+    previous && fields.every((key) => Object.is(previous[key], value[key]))
+      ? previous
+      : (Object.fromEntries(fields.map((key) => [key, value[key]])) as Services);
+  useCommitRefValue(ref, services);
+  return services;
 }
 
-export function useNotificationSettingsRuntime() {
-  const inputs = useNotificationInputs();
-  return useMemo(() => ({ ...notificationSettingsServices(inputs), notify: inputs.notify }), [inputs]);
+export function NotificationRouteRuntimeProvider({
+  value,
+  children
+}: {
+  value: NotificationRouteRuntimeValue;
+  children: ReactNode;
+}) {
+  const inbox = useServices(value, inboxFields);
+  const settings = useServices(value, settingsFields);
+  return (
+    <InboxProvider value={inbox}>
+      <SettingsProvider value={settings}>{children}</SettingsProvider>
+    </InboxProvider>
+  );
 }
 
 export function refreshAfterNotificationWrite(
   client: QueryClient,
-  refreshSnapshots: NotificationsRuntimeValue['refreshSnapshots'],
+  runtime: Pick<NotificationInboxRuntime, 'composer' | 'refreshSnapshots'>,
   target: Parameters<typeof forumQueryKeys.notificationSnapshot>[0],
   detailKey?: ReturnType<typeof forumQueryKeys.notificationDetail>
 ) {
-  return Promise.allSettled([
-    ...(detailKey ? [client.invalidateQueries({ queryKey: detailKey })] : []),
-    client.invalidateQueries({ queryKey: [...forumQueryKeys.notifications(target.source), 'list'] }),
-    client.invalidateQueries({ queryKey: [...forumQueryKeys.notifications('all'), 'list'] }),
-    refreshSnapshots(target)
-  ]);
+  const refreshes: Promise<unknown>[] = [];
+  // List keys omit the session epoch. Check the live session before a late
+  // receipt can cancel pagination in a replacement account or login.
+  if (runtime.composer.isWritableSessionTicketCurrent(target)) {
+    if (detailKey) refreshes.push(client.invalidateQueries({ queryKey: detailKey }));
+    refreshes.push(
+      client.invalidateQueries({ queryKey: [...forumQueryKeys.notifications(target.source), 'list'] }),
+      client.invalidateQueries({ queryKey: [...forumQueryKeys.notifications('all'), 'list'] })
+    );
+  }
+  refreshes.push(runtime.refreshSnapshots(target));
+  return Promise.allSettled(refreshes);
 }

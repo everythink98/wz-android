@@ -1,16 +1,20 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, jest } from '@jest/globals';
 import type { ComponentType } from 'react';
-import { Linking } from 'react-native';
+import { Linking, NativeModules } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SQLiteDatabase } from 'expo-sqlite';
 import { Asset } from 'expo-asset';
+import { File } from 'expo-file-system';
 import * as networkProxy from '@/platform/network/networkProxy';
 import * as readerStore from '@/platform/storage/readerDataStore';
+import { hasLinuxDoInitializationCookies } from '@/features/account/linuxDoLoginInitialization';
+import { verifyRecoveryProof } from '../../../dev/review-remediation-proof/verificationRecoveryProof';
 import { AcceptanceProof } from '../../../dev/review-remediation-proof/acceptance';
 import { appQueryClient } from '@/platform/query/serverState';
 import { act, fireEvent, render } from '../render';
 import { actRejectAndWait, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { expectCalledOnce } from '../checks';
+import { isolateNetworkProxyModule } from '../account/isolateNetworkProxyModule';
 
 const mockEntries = new Map<string, ComponentType>();
 const mockFiles = new Map<string, string>();
@@ -65,6 +69,7 @@ jest.mock('expo-file-system', () => {
   });
 });
 jest.mock('@/platform/update/appUpdate', () => ({
+  ...jest.requireActual<typeof import('@/platform/update/appUpdate')>('@/platform/update/appUpdate'),
   verifyDownloadedApk: (...args: unknown[]) => mockVerify(...args),
   openApkInstaller: (...args: unknown[]) => mockOpenInstaller(...args)
 }));
@@ -76,11 +81,7 @@ jest.mock('@/platform/diagnostics/diagnostics', () => ({
   beginDiagnosticTrace: () => ({ traceId: 'entry-trace', appSessionId: 'entry-session' }),
   markDiagnosticStage: () => {},
   createTrace: () => ({}),
-  finishDiagnosticTrace: () => {},
-  recordError: () => {},
-  recordDiagnostic: () => {},
-  beginDiagnosticSpan: () => ({}),
-  finishDiagnosticSpan: () => {}
+  finishDiagnosticTrace: () => {}
 }));
 
 beforeAll(() => {
@@ -90,6 +91,7 @@ beforeAll(() => {
   require('../../../dev/diagnostics-proof/index');
   require('../../../dev/media-pressure-proof/index');
   require('../../../dev/reader-storage-proof/index');
+  require('../../../dev/webview-gateway-proof/index');
 });
 beforeEach(() => {
   mockFiles.clear();
@@ -116,6 +118,75 @@ function entry(name: string) {
   if (!component) throw new Error('Original component did not register: ' + name);
   return component;
 }
+
+it.each([
+  { refusal: null, cleanup: true },
+  { refusal: 'begin', cleanup: true },
+  { refusal: 'ready', cleanup: true },
+  { refusal: null, cleanup: false },
+  { refusal: 'begin', cleanup: false }
+])('releases the gateway route before reporting completion (%j)', async ({ refusal, cleanup }) => {
+  const restore = isolateNetworkProxyModule();
+  const phases: string[] = [];
+  let active = false;
+  try {
+    NativeModules.NetworkProxyModule = {
+      getSystemNetworkType: async () => 'wifi',
+      applyProxy: async (route: unknown) => {
+        active = route !== null || !cleanup;
+        return active ? { ok: true, port: 1234 } : { ok: true };
+      }
+    };
+    globalThis.fetch = jest.fn<typeof fetch>(async (url, init) => {
+      if (String(url).endsWith('/plan'))
+        return Response.json([{ id: 1, run: 'forms', page: 'forms', mode: 'accept', purpose: 'browser' }]);
+      const mark = JSON.parse(String(init?.body));
+      const phase = mark.begin ? 'begin' : mark.outcome;
+      phases.push(phase);
+      expect(active).toBe(phase !== 'done');
+      return new Response(null, { status: phase === refusal ? 503 : 200 });
+    });
+    const App = entry('Probe');
+    const view = await render(<App />);
+    if (refusal !== 'begin') {
+      const page = await view.findByTestId('mock-webview');
+      expect(phases).toEqual(['begin']);
+      await fireEvent(page, 'message', { nativeEvent: { data: 'ready' } });
+    }
+    await view.findByText(refusal || !cleanup ? /受控测试中断/ : '已结束');
+    if (refusal) expect(view.getByText(/control/)).toBeTruthy();
+    if (!cleanup) expect(view.getByText(/仍有本地代理/)).toBeTruthy();
+    expect(active).toBe(!cleanup);
+    expect(phases.includes('done')).toBe(!refusal && cleanup);
+  } finally {
+    restore();
+  }
+});
+
+it('uses fixture cookies during recovery and restores the device reader even when mounting fails', async () => {
+  const restore = isolateNetworkProxyModule();
+  const existingCookieRead = jest.fn(async () => {
+    throw new Error('The proof must not read existing device cookies');
+  });
+  NativeModules.NetworkProxyModule = { readManagedCookieHeader: existingCookieRead };
+  const failure = new Error('mount failed');
+  try {
+    await expect(
+      verifyRecoveryProof('cancel-reopen', {
+        hook: async () => {
+          expect(await hasLinuxDoInitializationCookies()).toBe(true);
+          throw failure;
+        },
+        unmount: () => {},
+        until: async () => {}
+      })
+    ).rejects.toBe(failure);
+    expect(existingCookieRead).not.toHaveBeenCalled();
+    expect(NativeModules.NetworkProxyModule.readManagedCookieHeader).toBe(existingCookieRead);
+  } finally {
+    restore();
+  }
+});
 
 it('keeps a late initial composer link from clearing shared query data after full-entry unmount', async () => {
   const initial = Promise.withResolvers<string>();
@@ -298,6 +369,66 @@ it('reuses the restored complete update file without fetching an APK', async () 
   expect(mockFiles.get('document/wz-update-proof/fixture.apk')).toBe('fullapk');
 });
 
+it('recovers a verified full response from an ignored range in the isolated proof directory', async () => {
+  const fixture = 'document/wz-update-proof/fixture';
+  mockFiles.set(fixture + '.json', JSON.stringify({ version: 'fixture', versionCode: 1, size: 7 }));
+  mockFiles.set(fixture + '.part', '123');
+  mockFiles.set(fixture + '.part.replacement', 'fullapk');
+  const App = entry('UpdateDownloadProof');
+  const view = await render(<App />);
+  expect(mockVerify).toHaveBeenCalledWith(undefined, fixture + '.part.replacement', expect.anything(), true);
+  expect(mockFiles.get(fixture + '.apk')).toBe('fullapk');
+  expect(mockFiles.has(fixture + '.part')).toBe(false);
+  expect(mockFiles.has(fixture + '.part.replacement')).toBe(false);
+  expect(view.getByRole('button', { name: '校验并打开安装确认' })).toBeEnabled();
+  expect(mockOpenInstaller).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+it('keeps pause disabled while only the manifest is in flight', async () => {
+  const manifest = Promise.withResolvers<Response>();
+  globalThis.fetch = jest.fn<typeof fetch>(() => manifest.promise);
+  const App = entry('UpdateDownloadProof');
+  const view = await render(<App />);
+  await fireEvent.press(view.getByRole('button', { name: '载入测试 APK' }));
+  expect(view.getByRole('button', { name: '暂停' })).toBeDisabled();
+  await actResolveAndWait(manifest, () => manifest.promise, new Response('{}'));
+});
+
+it('reports pause failure only while that transfer is active', async () => {
+  mockFiles.set('document/wz-update-proof/fixture.part', '123');
+  const transfer = Promise.withResolvers<File>();
+  const pause = Promise.withResolvers<void>();
+  const verify = Promise.withResolvers<void>();
+  mockVerify.mockReturnValueOnce(verify.promise);
+  const pauseAsync = jest
+    .fn<() => Promise<void>>()
+    .mockRejectedValueOnce(new Error('busy'))
+    .mockReturnValueOnce(pause.promise);
+  mockResumeFactory.mockReturnValue({ resumeAsync: () => transfer.promise, pauseAsync, release: jest.fn() });
+  const App = entry('UpdateDownloadProof');
+  const view = await render(<App />);
+  await fireEvent.press(view.getByRole('button', { name: '载入测试 APK' }));
+  await fireEvent.press(view.getByRole('button', { name: /下载\/续传 APK/i }));
+  const pauseButton = () => view.getByRole('button', { name: '暂停' });
+  await fireEvent.press(pauseButton());
+  expect(view.queryByText(/暂停失败.*busy/)).toBeTruthy();
+  expect(pauseButton()).toBeEnabled();
+  await fireEvent.press(pauseButton());
+  expect(pauseButton()).toBeDisabled();
+  const result = new File('document/wz-update-proof/fixture.part.replacement');
+  mockFiles.set(result.uri, 'fullapk');
+  await actResolveAndWait(transfer, () => transfer.promise, result);
+  expect(mockVerify).toHaveBeenCalledTimes(1);
+  await actRejectAndWait(pause, () => expect(pause.promise).rejects.toThrow('already done'), new Error('already done'));
+  expect(view.queryByText(/already done/)).toBeNull();
+  expect(pauseButton()).toBeDisabled();
+  await actResolveAndWait(verify, () => verify.promise, undefined);
+  expect(view.getByText(/SHA-256 校验通过/)).toBeVisible();
+  expect(mockFiles.get('document/wz-update-proof/fixture.apk')).toBe('fullapk');
+  expect(mockFiles.has('document/wz-update-proof/fixture.part')).toBe(false);
+});
+
 it('pauses and resumes from the retained real entry disk offset before completing', async () => {
   mockFiles.set(
     'document/wz-update-proof/fixture.json',
@@ -315,13 +446,16 @@ it('pauses and resumes from the retained real entry disk offset before completin
   const second = {
     resumeAsync: jest.fn(async () => {
       mockFiles.set('document/wz-update-proof/fixture.part', 'fullapk');
-      return {};
+      return new File('document/wz-update-proof/fixture.part');
     }),
     release: jest.fn()
   };
   mockResumeFactory.mockReturnValueOnce(first).mockReturnValueOnce(second);
+  mockVerify.mockRejectedValueOnce(Object.assign(new Error('Unfinished prefix'), { code: 'apk_invalid' }));
   const App = entry('UpdateDownloadProof');
   const view = await render(<App />);
+  expect(mockVerify).toHaveBeenCalledWith(undefined, 'document/wz-update-proof/fixture.part', expect.anything(), false);
+  mockVerify.mockClear();
   await fireEvent.press(view.getByRole('button', { name: /下载\/续传 APK/i }));
   await fireEvent.press(view.getByRole('button', { name: '暂停' }));
   await actAndWait(() => pending.promise);

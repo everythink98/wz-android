@@ -3,6 +3,7 @@ import {
   activeForumImagePreviewUrl as activePreviewUrl,
   createForumImageUrlResolver,
   fallbackForumBodyImageSource,
+  isForumImagePlaceholder,
   isInlineForumImage,
   type ForumImageUrlResolver,
   selectImageOriginalSource,
@@ -142,10 +143,17 @@ function imagePreviewEntryFromDescriptor(
   const originalSource = previewSource(descriptor.originalSource);
   const lightboxOriginal = previewSource(descriptor.lightboxOriginal);
   const responsive = selectResponsiveSrcsetImageUrlFromCandidates(candidates, contentWidth, pixelRatio);
+  // A responsive selection validates the whole set. For a rejected set, check each candidate separately.
+  const validated = Boolean(responsive);
   const displayUri =
-    previewSource(responsive) || source || dataSource || dataOriginal || originalSource || lightboxOriginal;
+    previewSource(responsive, validated) || source || dataSource || dataOriginal || originalSource || lightboxOriginal;
   const originalUri =
-    lightboxOriginal || originalSource || dataOriginal || bestPreviewSource(candidates) || dataSource || displayUri;
+    lightboxOriginal ||
+    originalSource ||
+    dataOriginal ||
+    bestPreviewSource(candidates, validated) ||
+    dataSource ||
+    displayUri;
   if (!originalUri) return null;
   const item: ImagePreviewItem = { displayUri: displayUri || originalUri, originalUri };
   if (descriptor.alt) item.alt = descriptor.alt;
@@ -158,11 +166,9 @@ function imagePreviewEntryFromDescriptor(
   for (const candidate of candidates) {
     const raw = srcsetUrl(candidate);
     if (aliases.has(raw)) continue;
-    const url = previewSource(raw);
+    const url = previewSource(raw, validated);
     if (!url) continue;
-    // A responsive selection already validated every HTTP candidate. Invalid sets still need individual checks.
-    const http = responsive ? /^https?:/i.test(url) : isHttpOrHttpsUrl(url);
-    if (http || isPreviewableImageUrl(url)) aliases.add(url);
+    if (/^https?:/i.test(url) || isPreviewableImageUrl(url)) aliases.add(url);
   }
   aliases.add(dataOriginal).add(dataSource).add(source);
   aliases.delete('');
@@ -327,22 +333,17 @@ function imageDisplaySize(rawWidth = '', rawHeight = ''): ImageDisplaySize | und
   return width > 0 && height > 0 ? { width, height } : undefined;
 }
 
-function previewSource(value?: string) {
+function previewSource(value?: string, validated = false) {
   if (!value) return '';
   const url = normalizeImagePreviewUrl(value);
-  if (/^data:image\/(?:gif;base64,R0lGODlhAQABA|png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB)/i.test(url)) return '';
-  if (!/^https?:\/\//i.test(url) && !isAllowedDataImageUrl(url)) return '';
-  if (/(?:blank|spacer|transparent)/i.test(url)) {
-    const path = url.split(/[?#]/, 1)[0];
-    const basename = path.slice(path.lastIndexOf('/') + 1);
-    if (/^(?:blank|spacer|transparent)(?:[-_.@].*)?\.(?:gif|png|webp)$/i.test(basename)) return '';
-  }
-  return url;
+  return (validated || isAllowedActiveImageSource(url)) && !isForumImagePlaceholder(url) ? url : '';
 }
 
-function bestPreviewSource(candidates: readonly string[]) {
+function bestPreviewSource(candidates: readonly string[], validated: boolean) {
   if (!candidates.length) return '';
-  return normalizeImagePreviewUrl(bestSrcsetImageUrlFromCandidates(candidates, (url) => Boolean(previewSource(url))));
+  return normalizeImagePreviewUrl(
+    bestSrcsetImageUrlFromCandidates(candidates, (url) => Boolean(previewSource(url, validated)))
+  );
 }
 
 // Reuse the validated HTTP(S) prefix only when the two URLs differ by a plain filename.
@@ -377,6 +378,7 @@ function selectResponsiveSrcsetImageUrlFromCandidates(
     if (byWidth && (!Number.isFinite(contentWidth) || contentWidth <= 0)) return '';
     const uri = normalizeImagePreviewUrl(match[1]);
     if (!sharesImageDirectory(uri, best) && !isAllowedActiveImageSource(uri)) return '';
+    if (isForumImagePlaceholder(uri)) continue;
     const target = byWidth ? Math.min(contentWidth * pixelRatio, MAX_BODY_IMAGE_PIXEL_WIDTH) : pixelRatio;
     // Keep the first smallest covering candidate, or the last largest undersized candidate.
     if (!best || (best.value < target ? value >= best.value : value >= target && value < best.value)) {

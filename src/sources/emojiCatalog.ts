@@ -1,11 +1,16 @@
+import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import { isCanceledRequest } from '@/platform/network/errors';
 import { RequestCanceledError } from '@/platform/network/request';
 import { queryOptions } from '@tanstack/react-query';
 import { EMPTY_DISCOURSE_EMOJI_URLS, type DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
-import type { DiscourseSource } from '@/domain/forum/sourceCatalog';
+import type { DiscourseSource, Source } from '@/domain/forum/sourceCatalog';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { ReadGateway } from './readGateway';
 import { sourceErrorFromUnknown } from './sourceErrors';
+
+export function canReadTitleEmoji(enabled: readonly Source[], session: SiteSessionViewModel) {
+  return enabled.includes('linuxdo') && !session.isVerifying && session.status !== 'verification-required';
+}
 
 // A recycled list row must not restart a failed catalog read or a verification loop.
 // Topic and composer readers still populate the same cache on foreground success.
@@ -68,7 +73,7 @@ export function retryEmojiCatalog(read: () => Promise<DiscourseEmojiUrlMap>, sig
         resolve(urls);
       } catch (error) {
         if (retry !== reading) return;
-        if (isCanceledRequest(error)) {
+        if (isCanceledRequest(error) || sourceErrorFromUnknown('linuxdo', error).kind === 'verification-required') {
           settle();
           reject(error);
           return;

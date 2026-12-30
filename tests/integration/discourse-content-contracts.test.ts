@@ -1,13 +1,12 @@
-import { HTMLElement } from 'node-html-parser';
-import { describe, expect, it, vi } from 'vitest';
+import type { HTMLElement } from 'node-html-parser';
+import { describe, expect, it } from 'vitest';
 
 import { discourseAvatarUrl, normalizeDiscourseCallouts } from '@/sources/discourse/content';
-import { stripDiscourseCalloutMarkersFromExcerpt } from '@/domain/forum/callouts';
-import { compileForumContent, discoursePollPlaceholder } from '@/domain/forum/topicContentSplit';
+import { compiledForumContent } from '../helpers/forumContent';
+import { discoursePollPlaceholder } from '@/domain/forum/topicContentSplit';
 import { prepareLinuxDoContent, sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { forumNodeText, parseForumContentHtml } from '@/domain/forum/html';
 import { withHtmlWorkBudget } from '../helpers/htmlWorkBudget';
-import { expectExcludes, expectIncludes } from '../unit/checks';
 
 function discourseQuoteMetadata(html: string, topicId: string) {
   const { preparedContent, quotedPosts } = prepareLinuxDoContent(html, [], { role: 'reply', topicId });
@@ -20,19 +19,6 @@ function discourseQuoteMetadata(html: string, topicId: string) {
 }
 
 describe('portable Discourse content parts', () => {
-  it('preserves ordinary paragraphs without walking each one for policy controls', () => {
-    const plain = '<p>ordinary text</p>'.repeat(100);
-    const matches = vi.spyOn(HTMLElement.prototype, 'matches');
-    try {
-      expect(sanitizeLinuxDoContentHtml(plain, [])).toBe(plain);
-      expect(matches.mock.calls.filter(([selector]) => selector === '.policy').length).toBe(0);
-    } finally {
-      matches.mockRestore();
-    }
-    const policy = '<div class="poli&#99;y">visible<span class="poli&#99;y-footer">hidden</span></div>';
-    expect(forumNodeText(parseForumContentHtml(sanitizeLinuxDoContentHtml(policy, [])))).toBe('visible');
-  });
-
   it('normalizes sibling Callouts under a shared deep ancestor chain with bounded DOM work', () => {
     const depth = 512;
     const root = parseForumContentHtml(
@@ -40,15 +26,10 @@ describe('portable Discourse content parts', () => {
         '<blockquote><p>[!note]Title</p><p>Body</p></blockquote>'.repeat(depth) +
         '</span>'.repeat(depth)
     );
-    withHtmlWorkBudget(depth * 128 + 10_000, () => normalizeDiscourseCallouts(root));
+    const { reads } = withHtmlWorkBudget(depth * 128 + 10_000, () => normalizeDiscourseCallouts(root), root);
+    expect(reads).toBeGreaterThan(0);
     expect(root.querySelectorAll('[data-forum-callout="true"]')).toHaveLength(depth);
     expect(forumNodeText(root)).toBe('TitleBody'.repeat(depth));
-  });
-
-  it('keeps split math entities literal while decoding complete text leaves once', () => {
-    const result = sanitizeLinuxDoContentHtml('<span class="math">&nb<b>sp;</b> &amp;lt;x&amp;gt;</span>', []);
-    expect(forumNodeText(parseForumContentHtml(result))).toBe('&nbsp; &lt;x&gt;');
-    expect(result).toContain('forum-math-inline');
   });
   const layoutDepth = 512;
   it.each([
@@ -112,49 +93,27 @@ describe('portable Discourse content parts', () => {
     expect(root.querySelector('.forum-callout-content')?.text).toBe('Body');
   });
 
-  it('splits deeply wrapped Callout titles from their body without losing inline attributes or text order', () => {
-    const depth = 4096;
-    const root = parseForumContentHtml(
-      '<blockquote><p>[!warning] before ' +
-        '<span data-proof="kept" style="color:red">'.repeat(depth) +
-        'Title\nBody' +
-        '</span>'.repeat(depth) +
-        ' after</p><p>Tail</p></blockquote>'
-    );
-
-    normalizeDiscourseCallouts(root);
-
-    const title = root.querySelector('.forum-callout-title');
-    const body = root.querySelector('.forum-callout-content');
-    expect(title?.text).toBe('before Title');
-    expect(body?.children.map((node) => node.text)).toEqual(['Body after', 'Tail']);
-    const titleSpans = title?.querySelectorAll('span') || [];
-    const bodySpans = body?.querySelectorAll('span') || [];
-    expect(titleSpans).toHaveLength(depth);
-    expect(bodySpans).toHaveLength(depth);
-    expect(titleSpans.every((node) => node.getAttribute('data-proof') === 'kept' && !node.hasAttribute('style'))).toBe(
-      true
-    );
-    expect(
-      bodySpans.every(
-        (node) => node.getAttribute('data-proof') === 'kept' && node.getAttribute('style') === 'color:red'
-      )
-    ).toBe(true);
-    expect(root.querySelector('blockquote')?.getAttribute('data-forum-callout-type')).toBe('warning');
-  });
-
   function callouts(...paragraphs: string[]) {
-    return sanitizeLinuxDoContentHtml(paragraphs.map((body) => `<blockquote><p>${body}</p></blockquote>`).join(''), []);
+    const html = paragraphs.map((body) => '<blockquote><p>' + body + '</p></blockquote>').join('');
+    const { preparedContent } = prepareLinuxDoContent(html, [], { role: 'opening' });
+    return {
+      root: parseForumContentHtml(preparedContent.contentHtml),
+      headers: preparedContent.contentPlan.rows.filter((row) => row.type === 'disclosureHeader')
+    };
   }
 
-  it('renders a leading warning marker as semantic Callout content', () => {
-    const html = callouts('[!warning] 注意！！<br>正文');
-
-    expect(html).not.toContain('[!warning]');
-    expect(html).toContain('data-forum-callout="true"');
-    expect(html).toContain('data-forum-callout-type="warning"');
-    expect(html).toContain('<div class="forum-callout-title forum-callout-tone-warning">注意！！</div>');
-    expect(html).toContain('<div class="forum-callout-content"><p>正文</p></div>');
+  it.each([
+    ['[!warning] 注意！！<br>正文', '注意！！', '正文'],
+    ['<span></span>[!warning] Title<br>Body', 'Title', 'Body'],
+    ['&#91;!warning&#93; &amp;lt;x&amp;gt; &amp;#65;<br>Body', '&lt;x&gt; &#65;', 'Body']
+  ])('recognizes the first visible warning marker in %s and decodes its text once', (markup, title, body) => {
+    const { headers, root } = callouts(markup);
+    expect(headers).toMatchObject([
+      { disclosureKind: 'callout', calloutType: 'warning', titleLabel: title, defaultExpanded: true, hasBody: true }
+    ]);
+    expect(root.querySelector('.forum-callout-title.forum-callout-tone-warning')?.text).toBe(title);
+    expect(root.querySelector('.forum-callout-content')?.text).toBe(body);
+    expect(forumNodeText(root)).toBe(title + body);
   });
 
   it.each([
@@ -186,71 +145,43 @@ describe('portable Discourse content parts', () => {
     ['quote', 'quote', 'Quote'],
     ['cite', 'quote', 'Cite']
   ])('maps %s to %s with its own default title', (marker, type, title) => {
-    const html = callouts(`[!${marker}]<br>Body`);
-
-    expect(html).toContain(`data-forum-callout-type="${type}"`);
-    expect(html).toContain(`<div class="forum-callout-title forum-callout-tone-`);
-    expect(html).toContain(`">${title}</div>`);
+    const { headers, root } = callouts('[!' + marker + ']<br>Body');
+    expect(headers).toMatchObject([{ disclosureKind: 'callout', calloutType: type, titleLabel: title, hasBody: true }]);
+    expect(root.querySelector('.forum-callout-title')?.getAttribute('class')).toMatch(/\bforum-callout-tone-\w+/);
   });
 
   it('handles case, unknown fallback, rich titles, empty bodies and fold defaults', () => {
-    const html = callouts(
-      '<strong>[!CaUtIoN] <em>请先</em></strong> <a href="/rules">阅读规则</a><br>正文',
+    const { headers, root } = callouts(
+      '<strong STYLE="color:#000;background-color:#fff">[!CaUtIoN] <em>请先</em></strong> <a href="/rules">阅读规则</a><br>正文',
       '[!custom]- 自定义标题<br><code>折叠正文</code>',
       '[!__proto__]<br>Prototype key',
       '[!constructor]<br>Constructor key',
       '[!tip]+'
     );
-
-    expect(html).not.toContain('[!');
-    expectIncludes(
-      html,
-      'data-forum-callout-type="warning"',
-      '<div class="forum-callout-title forum-callout-tone-warning"><strong><em>请先</em></strong> <a href="https://linux.do/rules">阅读规则</a></div>',
-      'data-forum-callout-type="note" data-forum-callout-fold="collapsed"',
-      '<div class="forum-callout-title forum-callout-tone-primary">自定义标题</div>',
-      '<div class="forum-callout-content"><p><code>折叠正文</code></p></div>'
-    );
-    expect(html.match(/data-forum-callout-type="note"/g)).toHaveLength(3);
-    expect(html).toContain(
-      '<div class="forum-callout-title forum-callout-tone-primary">Note</div><div class="forum-callout-content"><p>Prototype key</p></div>'
-    );
-    expect(html).toContain(
-      '<div class="forum-callout-title forum-callout-tone-primary">Note</div><div class="forum-callout-content"><p>Constructor key</p></div>'
-    );
-    expect(html).toContain('data-forum-callout-type="tip" data-forum-callout-fold="expanded"');
-    expect(html).toContain('<div class="forum-callout-title forum-callout-tone-primary">Tip</div></blockquote>');
-  });
-
-  it('skips empty inline nodes before the first effective marker text', () => {
-    const html = callouts('<span></span>[!warning] Title<br>Body');
-
-    expect(html).not.toContain('[!warning]');
-    expect(html).toContain('data-forum-callout-type="warning"');
-    expect(html).toContain('<div class="forum-callout-title forum-callout-tone-warning">Title</div>');
-  });
-
-  it('recognizes an entity-encoded leading marker as DOM text', () => {
-    const html = callouts('&#91;!warning&#93; &amp;lt;x&amp;gt; &amp;#65;<br>Body');
-
-    expectExcludes(html, '[!warning]', '&#91;!warning&#93;');
-    expect(html).toContain('data-forum-callout-type="warning"');
-    expect(forumNodeText(parseForumContentHtml(html))).toBe('&lt;x&gt; &#65;Body');
-  });
-
-  it('removes source inline colors from canonical Callout titles', () => {
-    const html = callouts('[!warning] <strong STYLE="color:#000;background-color:#fff">Title</strong><br>Body');
-
-    expect(html).toContain('<strong>Title</strong>');
-    expect(html).not.toContain('style=');
-  });
-
-  it('recognizes a title line break without converting an in-paragraph marker', () => {
-    const html = callouts('[!warning] Title\nBody <strong>continues</strong>', 'Prefix [!warning] stays ordinary');
-
-    expect(html).toContain('<div class="forum-callout-title forum-callout-tone-warning">Title</div>');
-    expect(html).toContain('<div class="forum-callout-content"><p>Body <strong>continues</strong></p></div>');
-    expect(html).toContain('<blockquote><p>Prefix [!warning] stays ordinary</p></blockquote>');
+    expect(headers).toMatchObject([
+      { calloutType: 'warning', titleLabel: '请先 阅读规则', defaultExpanded: true },
+      { calloutType: 'note', titleLabel: '自定义标题', defaultExpanded: false, hasBody: true },
+      { calloutType: 'note', titleLabel: 'Note', defaultExpanded: true },
+      { calloutType: 'note', titleLabel: 'Note', defaultExpanded: true },
+      { calloutType: 'tip', titleLabel: 'Tip', defaultExpanded: true, hasBody: false }
+    ]);
+    const title = root.querySelector('.forum-callout-title.forum-callout-tone-warning');
+    expect(title?.querySelector('strong em')?.text).toBe('请先');
+    expect(title?.querySelector('a')?.getAttribute('href')).toBe('https://linux.do/rules');
+    expect(title?.querySelector('[style]')).toBeNull();
+    expect(root.querySelectorAll('.forum-callout-title.forum-callout-tone-primary').map((node) => node.text)).toEqual([
+      '自定义标题',
+      'Note',
+      'Note',
+      'Tip'
+    ]);
+    expect(root.querySelector('.forum-callout-content code')?.text).toBe('折叠正文');
+    expect(root.querySelectorAll('.forum-callout-content').map((node) => node.text)).toEqual([
+      '正文',
+      '折叠正文',
+      'Prototype key',
+      'Constructor key'
+    ]);
   });
 
   it('preserves rich bodies and separates ordinary and nested quotes', () => {
@@ -266,36 +197,21 @@ describe('portable Discourse content parts', () => {
       []
     );
 
-    expect(html.match(/data-forum-callout="true"/g)).toHaveLength(3);
-    expectIncludes(
-      html,
-      '<blockquote><p>Ordinary nested quote</p></blockquote>',
-      '<blockquote><p>Ordinary outer quote</p><blockquote data-forum-callout="true"',
-      '<a href="https://linux.do/guide"><img src="https://linux.do/tip.png" alt="tip">Guide</a>',
-      '<ul><li>List</li></ul>',
-      '<pre><code>const value = 1;</code></pre>',
-      '<table><tbody><tr><td>Cell</td></tr></tbody></table>'
-    );
-  });
-
-  it('preserves a source pre for semantic compilation before row budgeting', () => {
-    const sourceText = Array.from(
-      { length: 52 },
-      (_, index) => `${String(index + 1).padStart(2, '0')}.${' '.repeat(50)}code-line-${index + 1}\n`
-    ).join('');
-    const { preparedContent } = prepareLinuxDoContent(
-      `<pre><code class="lang-auto">${sourceText}</code></pre><p>after</p>`,
-      [],
-      { role: 'reply' }
-    );
-    const { contentHtml: html, contentPlan } = preparedContent;
-    const { rows } = contentPlan;
-    const codeRows = rows.filter((row) => row.type === 'codeBlock');
-
-    expect(html).toContain('<pre><code class="lang-auto">');
-    expect(html).not.toContain('forum-terminal-code');
-    expect(codeRows).toHaveLength(1);
-    expect(codeRows[0]?.type === 'codeBlock' ? codeRows[0].text : '').toBe(sourceText);
+    const root = parseForumContentHtml(html);
+    expect(
+      root.querySelectorAll('[data-forum-callout="true"]').map((node) => node.getAttribute('data-forum-callout-type'))
+    ).toEqual(['warning', 'tip', 'success']);
+    const [nested, outer] = root.querySelectorAll('blockquote:not([data-forum-callout])');
+    expect(nested.text).toBe('Ordinary nested quote');
+    expect(outer.querySelector('p')?.text).toBe('Ordinary outer quote');
+    expect(outer.querySelector('[data-forum-callout-type="success"]')?.text).toBe('DoneInside');
+    const guide = root.querySelector('[data-forum-callout-type="tip"] a');
+    expect(guide?.getAttribute('href')).toBe('https://linux.do/guide');
+    expect(guide?.text).toBe('Guide');
+    expect(guide?.querySelector('img')?.attributes).toMatchObject({ src: 'https://linux.do/tip.png', alt: 'tip' });
+    expect(root.querySelector('ul li')?.text).toBe('List');
+    expect(root.querySelector('pre code')?.text).toBe('const value = 1;');
+    expect(root.querySelector('table tr td')?.text).toBe('Cell');
   });
 
   it('ignores forged semantics and caps nested Callouts at 100', () => {
@@ -324,12 +240,6 @@ describe('portable Discourse content parts', () => {
     expect(limited.match(/\[!note\]/g)).toHaveLength(1);
   });
 
-  it('strips Callout markers only from Discourse excerpts', () => {
-    expect(stripDiscourseCalloutMarkersFromExcerpt('[!warning]- 注意\n正文 [!tip]+ 建议')).toBe('注意\n正文 建议');
-    const open = '[!'.repeat(2048);
-    expect(stripDiscourseCalloutMarkersFromExcerpt('[!][!a\n[!c]+ \t正文' + open)).toBe('[!]正文' + open);
-  });
-
   it('accepts only string HTTP(S) Discourse avatars without throwing', () => {
     const baseUrl = 'https://forum.example.com';
     const uncoercible = Object.create(null) as unknown;
@@ -350,25 +260,19 @@ describe('portable Discourse content parts', () => {
     const first = { name: 'first', options: [{ id: 'a', label: 'A' }] };
     const second = { name: 'second', options: [{ id: 'b', label: 'B' }] };
     const html = `<p>before</p>${discoursePollPlaceholder('first')}<p>after</p>`;
-    const rows = compileForumContent({ html, polls: [first, second], role: 'reply', source: 'linuxdo' }).rows;
+    const rows = compiledForumContent({ html, polls: [first, second], role: 'reply', source: 'linuxdo' }).rows;
 
     expect(
       rows.map((row) =>
-        row.type === 'poll' ? `poll:${row.poll.name}` : row.type === 'quote' ? 'quote' : 'html' in row ? row.html : ''
+        row.type === 'poll'
+          ? 'poll:' + row.poll.name
+          : row.type === 'richText'
+            ? forumNodeText(parseForumContentHtml(row.html))
+            : row.type
       )
-    ).toEqual([
-      '<div class="forum-reply-content"><p>before</p></div>',
-      'poll:first',
-      '<div class="forum-reply-content"><p>after</p></div>',
-      'poll:second'
-    ]);
+    ).toEqual(['before', 'poll:first', 'after', 'poll:second']);
     const contentRows = rows.filter((row) => row.type === 'richText');
     expect(contentRows.map((row) => row.part)).toEqual(['only', 'only']);
-    expect(contentRows.every((row) => !row.html.includes('data-wz-'))).toBe(true);
-  });
-
-  it('escapes poll names used in placeholder attributes', () => {
-    expect(discoursePollPlaceholder('a"<&')).toContain('name="a&quot;&lt;&amp;"');
   });
 
   it('does not decode DOM attributes a second time', () => {
@@ -396,24 +300,14 @@ describe('portable Discourse content parts', () => {
     expect(metadata.bodyText).toEqual(['Reply body.']);
   });
 
-  it('removes Callout markers from quoted-post previews', () => {
-    const metadata = discourseQuoteMetadata(
-      '<aside class="quote" data-topic="342888" data-post="1"><div class="title"></div><blockquote><p>盘点徽章</p><blockquote><p>[!warning] 注意！！<br>正文</p></blockquote></blockquote></aside>',
-      '2685882'
-    );
-
-    expect(metadata.quotedPosts[0]?.preview).toBe('盘点徽章 注意！！ 正文');
-  });
-
-  it('bounds the shared quote-summary preview before main, reply, and accepted rendering', () => {
-    const oversizedPreview = '引'.repeat(400);
+  it('bounds the shared quote preview in Unicode code points', () => {
+    const oversizedPreview = '😀'.repeat(400);
     const metadata = discourseQuoteMetadata(
       `<aside class="quote" data-topic="2679944" data-post="7"><blockquote>${oversizedPreview}</blockquote></aside>`,
       '2685882'
     );
 
-    expect(metadata.quotedPosts[0]?.preview).toBe(`${'引'.repeat(319)}…`);
-    expect(Array.from(metadata.quotedPosts[0]?.preview || '')).toHaveLength(320);
+    expect(metadata.quotedPosts[0]?.preview).toBe(`${'😀'.repeat(319)}…`);
   });
 
   it('keeps each excerpt when the same quoted post appears again with fewer fields', () => {

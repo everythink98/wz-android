@@ -4,6 +4,64 @@ import { createStardustPayments, stardustTransfer } from './stardustPayments';
 const outcomes = ['submitted', 'canceled', 'failed', 'unknown', 'throw'] as const;
 type PaymentResult = Exclude<(typeof outcomes)[number], 'throw'>;
 
+it.each([
+  { marker: 'before', outcome: 'submitted', repeats: 0 },
+  { marker: 'during', outcome: 'submitted', repeats: 0 },
+  { marker: 'during', outcome: 'unknown', repeats: 0 },
+  { marker: 'never', outcome: 'submitted', repeats: 1 },
+  { marker: 'before', outcome: 'failed', repeats: 1 }
+] as const)(
+  'settles a $outcome payment after recycling both cards (single-use marker: $marker)',
+  async ({ marker, outcome, repeats }) => {
+    const payments = createStardustPayments();
+    const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: '', oneTime: false };
+    const transfer = stardustTransfer('7', 'session', receive);
+    const { paymentKey, recordsKey } = transfer;
+    const mount = () =>
+      payments.subscribeRecords(recordsKey, paymentKey, {
+        current: () => true,
+        notify() {},
+        read: async () => ({ closed: false, paid: false, participantCount: 0, totalAmount: 0, paymentCount: 0 })
+      });
+    const first = mount();
+    await payments.loadStatus(recordsKey, 'initial', false);
+    const second = mount();
+    await payments.loadStatus(recordsKey, 'initial', marker === 'before');
+    const request = Promise.withResolvers<PaymentResult>();
+    const paying = payments.paymentCommand('7', 'session', () => request.promise)(receive);
+    if (marker === 'during') await payments.loadStatus(recordsKey, 'initial', true);
+    first();
+    second();
+    request.resolve(outcome);
+    await paying;
+
+    const unmount = mount();
+    await payments.loadStatus(recordsKey, 'initial', false);
+    if (outcome === 'unknown') {
+      const payment = payments.snapshot(paymentKey);
+      if (payment?.phase !== 'unknown') throw new Error('missing review');
+      payments.acceptPages(
+        transfer,
+        [
+          {
+            records: [{ id: 12, payerId: 8, amount: 3, createdAt: '' }],
+            continuation: { kind: 'end' }
+          }
+        ],
+        payment.review
+      );
+      expect(payments.records(recordsKey).status?.paid).toBe(false);
+    }
+    const retry = vi.fn(async () => 'submitted' as const);
+    await payments.paymentCommand('7', 'session', retry)(receive);
+    expect(retry).toHaveBeenCalledTimes(repeats);
+    const otherPayer = vi.fn(async () => 'submitted' as const);
+    await payments.paymentCommand('8', 'other session', otherPayer)(receive);
+    expect(otherPayer).toHaveBeenCalledOnce();
+    unmount();
+  }
+);
+
 describe.each([true, false])('Stardust payment, oneTime=%s', (oneTime) => {
   const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: '', oneTime };
   const transfer = stardustTransfer('7', 'session', receive);

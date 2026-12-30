@@ -1,7 +1,8 @@
-import { evidence, offlineIdentity, saveOfflineResult } from './verification-evidence.mjs';
+import { assertCompleteRun, evidence, offlineIdentity, reusable, saveOfflineResult } from './verification-evidence.mjs';
 import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { globSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,13 +14,12 @@ function verifyWave(name, ...names) {
   const steps = names.map((script) => {
     if (script === 'check-version') {
       const command = 'node scripts/check-version.mjs';
-      return Object.freeze({ name: script, command, gateCommand: command });
+      return Object.freeze({ name: script, command });
     }
     return Object.freeze({
       name: script,
       script,
-      stream: script === 'test:ui',
-      gateCommand: script === 'build:composer' ? undefined : script === 'test' ? 'npm test' : `npm run ${script}`
+      stream: script === 'test:ui'
     });
   });
   return Object.freeze({ name, steps: Object.freeze(steps) });
@@ -32,7 +32,6 @@ export const VERIFY_WAVES = Object.freeze([
     'lint',
     'format:check',
     'check:architecture',
-    'test:tooling:node',
     'test:scripts',
     'check:docs',
     'typecheck',
@@ -42,15 +41,17 @@ export const VERIFY_WAVES = Object.freeze([
   verifyWave('ui-tests', 'test:ui')
 ]);
 
-export const VERIFY_GATE_COMMANDS = Object.freeze(
-  VERIFY_WAVES.flatMap((wave) => wave.steps.flatMap((step) => (step.gateCommand ? [step.gateCommand] : [])))
-);
+export const VERIFY_CHECKS = Object.freeze(VERIFY_WAVES.flatMap(({ steps }) => steps.map((step) => step.name)));
 
 export function buildVerifyChildEnv(rootDir, baseEnv = process.env) {
   const env = { ...baseEnv };
   const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
   const prefix = [path.join(rootDir, 'node_modules', '.bin'), path.dirname(process.execPath)].join(path.delimiter);
   env[pathKey] = env[pathKey] ? `${prefix}${path.delimiter}${env[pathKey]}` : prefix;
+  // Share compiled modules between CLI processes and workers, never lint or test outcomes.
+  if (!env.NODE_V8_COVERAGE && !env.NODE_DISABLE_COMPILE_CACHE) {
+    env.NODE_COMPILE_CACHE ??= path.join(rootDir, 'node_modules', '.cache', 'verify-node');
+  }
   return env;
 }
 
@@ -77,15 +78,51 @@ export function resolveStepCommand(
   return command;
 }
 
-function defaultSpawnStep({ command, cwd, env, stream }) {
+export async function runVerifyStep(step) {
+  const ui = step.name === 'test:ui';
+  if (!ui && step.name !== 'test') return spawnStep(step);
+  const file = `.codex-tmp/verification/${randomUUID()}.json`;
+  const output = path.join(step.cwd, file);
+  const flags = ui
+    ? ['--json', '--outputFile=' + file]
+    : ['--reporter=default', '--reporter=json', '--outputFile.json=' + file];
+  mkdirSync(path.dirname(output), { recursive: true });
+  try {
+    // Selected paths are individual Node arguments. Only trusted package scripts go through a shell.
+    const result = await spawnStep(
+      step.files
+        ? { ...step, args: [...step.args, ...flags, ...step.files] }
+        : { ...step, command: `${step.command} ${flags.join(' ')}` }
+    );
+    if (result.exitCode !== 0) return result;
+    try {
+      const report = JSON.parse(readFileSync(output, 'utf8'));
+      assertCompleteRun(step.name, report);
+      const expected =
+        step.files ??
+        globSync('{src,tests}/**/*.test.{ts,tsx}', { cwd: step.cwd }).filter(
+          (test) => test.startsWith('tests' + path.sep + 'ui' + path.sep) === ui
+        );
+      const executed = new Set(report.testResults.map(({ name }) => path.resolve(step.cwd, name)));
+      const missing = expected.filter((test) => !executed.has(path.resolve(step.cwd, test)));
+      if (missing.length) throw new Error(`${step.name} did not run: ${missing.join(', ')}`);
+      return step.files ? { ...result, numPassedTests: report.numPassedTests } : result;
+    } catch (error) {
+      if (step.stream) console.error(error.message);
+      return { ...result, exitCode: 1, stderr: result.stderr + '\n' + error.message };
+    }
+  } finally {
+    rmSync(output, { force: true });
+  }
+}
+
+function spawnStep({ command, args, cwd, env, stream }) {
   return new Promise((resolve) => {
     const startedAt = performance.now();
-    const child = spawn(command, {
-      cwd,
-      env,
-      shell: true,
-      stdio: stream ? 'inherit' : ['ignore', 'pipe', 'pipe']
-    });
+    const options = { cwd, env, stdio: stream ? 'inherit' : ['ignore', 'pipe', 'pipe'] };
+    const child = args
+      ? spawn(process.execPath, args, { ...options, windowsHide: true })
+      : spawn(command, { ...options, shell: true });
     let stdout = '';
     let stderr = '';
     if (!stream) {
@@ -123,7 +160,7 @@ export async function runVerify({
   sequential = false,
   parallelism = os.availableParallelism(),
   packageScripts,
-  executeStep = defaultSpawnStep,
+  executeStep = runVerifyStep,
   writeStdout = (text) => process.stdout.write(text),
   writeStderr = (text) => process.stderr.write(text)
 } = {}) {
@@ -183,25 +220,37 @@ export async function runVerify({
   return { ok: !failed, totalMs, results, skipped };
 }
 
-if (import.meta.main) {
-  const {
-    values: { sequential }
-  } = parseArgs({ options: { sequential: { type: 'boolean' } } });
-  const startedAt = Date.now();
-  const inputs = offlineIdentity(defaultRootDir);
-  const outcome = await runVerify({ sequential });
-  const changed = inputs.source !== offlineIdentity(defaultRootDir).source;
+export function verificationOutcome({ inputs, current, outcome, startedAt, requireCurrent = false }) {
   const report = evidence({
     scope: 'offline',
     status: outcome.ok ? 'PASS' : 'FAIL',
-    historical: changed,
+    historical: inputs.source !== current.source,
     inputs,
     startedAt,
     checks: outcome.results.map((item) => item.name),
     skipped: outcome.skipped,
     failed: outcome.results.filter((item) => item.exitCode !== 0).map((item) => item.name)
   });
+  const accepted =
+    outcome.ok && (!requireCurrent || reusable(report, { scope: 'offline', checks: VERIFY_CHECKS, inputs: current }));
+  return { report, accepted };
+}
+
+if (import.meta.main) {
+  const { values } = parseArgs({
+    options: { sequential: { type: 'boolean' }, 'require-current': { type: 'boolean' } }
+  });
+  const startedAt = Date.now();
+  const inputs = offlineIdentity(defaultRootDir);
+  const outcome = await runVerify({ sequential: values.sequential });
+  const { report, accepted } = verificationOutcome({
+    inputs,
+    current: offlineIdentity(defaultRootDir),
+    outcome,
+    startedAt,
+    requireCurrent: values['require-current']
+  });
   saveOfflineResult(defaultRootDir, report);
-  if (changed) console.warn('[verify] 执行期间工作区发生变化，结果仅作历史参考');
-  if (!outcome.ok) process.exitCode = 1;
+  if (report.historical) console.warn('[verify] 执行期间工作区发生变化，结果仅作历史参考');
+  if (!accepted) process.exitCode = 1;
 }

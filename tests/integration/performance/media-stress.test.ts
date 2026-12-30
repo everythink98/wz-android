@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
 import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
 import { stripHtml } from '@/domain/forum/text';
@@ -8,12 +8,14 @@ import { cachedCompatibleSvgArtifact, recoverCompatibleSvgArtifact } from '@/pla
 import { cachedImageDisplayDimensions, rememberImageDisplayDimensions } from '@/platform/media/imageDisplayDimensions';
 import {
   markOriginalImageDisplayed,
-  originalImageDisplayRevision,
+  lastOriginalImageDisplay,
   originalImageDisplayIdentity,
   subscribeOriginalImageIdentity
 } from '@/platform/media/originalImageLoading';
 import { previewBitmapDecodeTarget, PREVIEW_BITMAP_MAX_PIXELS } from '@/platform/media/previewBitmapBudget';
-import type { Fetcher } from '@/platform/network/request';
+import { NativeModules } from 'react-native';
+
+vi.mock('react-native', () => ({ NativeModules: {} }));
 
 // Node timings measure JS preparation/coordination, not Android decode, frames, GPU or PSS.
 async function sample<T>(name: string, run: () => T | Promise<T>): Promise<T> {
@@ -50,7 +52,7 @@ function normalizedWhitespace(text: string) {
 }
 
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><path d="M0 0h16v8z"/></svg>';
-const svgResponse = () => new Response(svg, { headers: { 'content-type': 'image/svg+xml' } });
+const svgResponse = { base64: Buffer.from(svg).toString('base64') };
 const renderPoster = async (_base64: string, key: string | null) => ({
   documentHeight: 8,
   documentWidth: 16,
@@ -80,6 +82,21 @@ describe('media preparation and lifecycle under synthetic pressure', () => {
     expect(normalizedWhitespace(ownerText(plan.contentPlan))).toContain('Visible Needle & 😀');
     expect(normalizedWhitespace(ownerText(plan.contentPlan))).toContain('line one line two');
   });
+  it('keeps ordinary and zero-width spaces distinct in heavily indented Chinese text', async () => {
+    const gap = ' '.repeat(10_000);
+    const html = `<p>甲${gap}乙 \u200b\t 丙</p>`.repeat(12);
+    const plan = await sample(
+      'selection-indented-cjk',
+      () =>
+        prepareSanitizedForumContent(html, {
+          baseUrl: sourceCatalog.nodeseek.baseUrl,
+          role: 'opening',
+          source: 'nodeseek'
+        }).contentPlan
+    );
+    expect(ownerText(plan).split('\n')).toEqual(Array(12).fill('甲 乙\u200b丙'));
+  });
+
   it.each(sourceValues)(
     'preserves ordered text and 1000 image previews for %s across content roles',
     async (source) => {
@@ -162,31 +179,30 @@ describe('media preparation and lifecycle under synthetic pressure', () => {
     await sample('svg-overload-cancel:1000', async () => {
       const identity = round++;
       const controllers = Array.from({ length: 1_000 }, () => new AbortController());
-      let active = 0;
-      let highWater = 0;
+      const active = new Map<string, (value: null) => void>();
       let requests = 0;
-      const fetcher: Fetcher = (_url, init) =>
-        new Promise((_resolve, reject) => {
-          requests += 1;
-          active += 1;
-          highWater = Math.max(highWater, active);
-          const abort = () => {
-            active -= 1;
-            reject(new DOMException('synthetic cancel', 'AbortError'));
-          };
-          if (init?.signal?.aborted) abort();
-          else init?.signal?.addEventListener('abort', abort, { once: true });
-        });
+      NativeModules.SvgRendererModule = {
+        fetchSvgDocument: (_url: string, _headers: unknown, _timeout: number, id: string) =>
+          new Promise<null>((resolve) => {
+            requests++;
+            active.set(id, resolve);
+          }),
+        cancelSvgRequest: (id: string) => {
+          active.get(id)?.(null);
+          active.delete(id);
+        },
+        renderPoster
+      };
       const work = controllers.map((controller, index) =>
         recoverCompatibleSvgArtifact(
           { uri: `https://media.invalid/burst-${identity}-${index}.svg` },
-          { fetcher, renderPoster, signal: controller.signal }
+          { signal: controller.signal }
         )
       );
       const settlement = Promise.allSettled(work);
       try {
         await new Promise<void>((resolve) => setImmediate(resolve));
-        expect(active).toBe(2);
+        expect(active.size).toBe(2);
       } finally {
         controllers.forEach((controller) => controller.abort());
       }
@@ -198,13 +214,12 @@ describe('media preparation and lifecycle under synthetic pressure', () => {
           (result) => result.status === 'fulfilled' || (result.reason as Error).message === 'SVG 兼容队列已满'
         )
       ).toBe(true);
-      expect(active).toBe(0);
+      expect(active.size).toBe(0);
       expect(requests).toBe(2);
-      expect(highWater).toBe(2);
-      const recovered = await recoverCompatibleSvgArtifact(
-        { uri: `https://media.invalid/after-cancel-${identity}.svg` },
-        { fetcher: async () => svgResponse(), renderPoster }
-      );
+      NativeModules.SvgRendererModule.fetchSvgDocument = async () => svgResponse;
+      const recovered = await recoverCompatibleSvgArtifact({
+        uri: `https://media.invalid/after-cancel-${identity}.svg`
+      });
       expect(recovered?.dimensions).toEqual({ height: 8, width: 16 });
     });
   }, 30_000);
@@ -214,23 +229,24 @@ describe('media preparation and lifecycle under synthetic pressure', () => {
     await sample('svg-shared-and-cache-churn:1000-consumers:96-artifacts', async () => {
       const prefix = `https://media.invalid/cache-${round++}`;
       let requests = 0;
-      const fetcher: Fetcher = async () => {
-        requests += 1;
-        return svgResponse();
+      NativeModules.SvgRendererModule = {
+        fetchSvgDocument: async () => {
+          requests++;
+          return svgResponse;
+        },
+        renderPoster,
+        cancelSvgRequest: () => {}
       };
       const shared = await Promise.all(
-        Array.from({ length: 1_000 }, () =>
-          recoverCompatibleSvgArtifact({ uri: `${prefix}/shared.svg` }, { fetcher, renderPoster })
-        )
+        Array.from({ length: 1_000 }, () => recoverCompatibleSvgArtifact({ uri: `${prefix}/shared.svg` }))
       );
       expect(requests).toBe(1);
       expect(shared[0]).not.toBeNull();
       expect(shared.every((artifact) => artifact === shared[0])).toBe(true);
       const sources = Array.from({ length: 96 }, (_, index) => ({ uri: `${prefix}/${index}.svg` }));
-      for (const source of sources) await recoverCompatibleSvgArtifact(source, { fetcher, renderPoster });
+      for (const source of sources) await recoverCompatibleSvgArtifact(source);
       expect(requests).toBe(97);
       expect(cachedCompatibleSvgArtifact({ uri: `${prefix}/shared.svg` })).toBeNull();
-      expect(sources.map(cachedCompatibleSvgArtifact).filter(Boolean)).toHaveLength(32);
       expect(sources.slice(0, 64).every((source) => cachedCompatibleSvgArtifact(source) === null)).toBe(true);
       expect(sources.slice(64).every((source) => cachedCompatibleSvgArtifact(source) !== null)).toBe(true);
     });
@@ -245,9 +261,8 @@ describe('media preparation and lifecycle under synthetic pressure', () => {
         const sources = Array.from({ length: 10_000 }, (_, index) => ({ uri: `${prefix}/${index}.webp` }));
         const identities = sources.map(originalImageDisplayIdentity);
         let notifications = 0;
-        const releases = identities
-          .slice(0, activeCount)
-          .map((identity) => subscribeOriginalImageIdentity(identity, () => notifications++));
+        const subscribed = identities.slice(0, activeCount);
+        const releases = subscribed.map((identity) => subscribeOriginalImageIdentity(identity, () => notifications++));
         try {
           let maximumPixels = 0;
           for (const [index, source] of sources.entries()) {
@@ -258,19 +273,16 @@ describe('media preparation and lifecycle under synthetic pressure', () => {
           }
           expect(maximumPixels).toBeLessThanOrEqual(PREVIEW_BITMAP_MAX_PIXELS);
           expect(notifications).toBe(activeCount);
-          expect(
-            identities.slice(0, activeCount).every((identity) => originalImageDisplayRevision(identity) === 1)
-          ).toBe(true);
+          expect(subscribed.every(lastOriginalImageDisplay)).toBe(true);
           expect(sources.map((source) => cachedImageDisplayDimensions(source.uri)).filter(Boolean)).toHaveLength(2_048);
         } finally {
           releases.forEach((release) => release());
         }
-        expect(identities.filter((identity) => originalImageDisplayRevision(identity) > 0)).toHaveLength(512);
+        expect(identities.filter(lastOriginalImageDisplay)).toHaveLength(512);
         identities.slice(-512).forEach(markOriginalImageDisplayed);
+        expect(subscribed.some(lastOriginalImageDisplay)).toBe(false);
+        subscribed.forEach(markOriginalImageDisplayed);
         expect(notifications).toBe(activeCount);
-        expect(identities.slice(0, activeCount).every((identity) => originalImageDisplayRevision(identity) === 0)).toBe(
-          true
-        );
       });
     },
     60_000

@@ -42,7 +42,7 @@ import {
   markDiagnosticStage
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import { appQueryClient } from '@/platform/query/serverState';
+import type { QueryClient } from '@tanstack/react-query';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import type { ScopedSiteSessionEvent, SessionSite, SiteSessionEvent } from '@/domain/session/siteSessionState';
@@ -82,13 +82,11 @@ function diagnosticBrowserIntent(intent?: BrowserFetchIntent) {
 
 function finishBrowserFetchFailure(trace: DiagnosticTrace, ownsTrace: boolean, source: SessionSite, error: unknown) {
   const message = error instanceof Error ? error.message : '';
-  const reason = message.includes('前台读取替换')
-    ? 'superseded'
-    : message.includes('外部地址')
-      ? 'unsupported'
-      : message.includes('进程已停止')
-        ? 'renderer_gone'
-        : normalizeDiagnosticReason(error);
+  const reason = message.includes('外部地址')
+    ? 'unsupported'
+    : message.includes('进程已停止')
+      ? 'renderer_gone'
+      : normalizeDiagnosticReason(error);
   const outcome =
     reason === 'canceled'
       ? 'canceled'
@@ -121,6 +119,7 @@ function finishBrowserFetchSuccess(
 }
 
 export function useSessionController({
+  client,
   refreshAnonymousUserAgent,
   commitLinuxDoWebViewUserAgent,
   commitNodeSeekWebViewUserAgent,
@@ -133,6 +132,7 @@ export function useSessionController({
   notify,
   onSiteSessionEvent
 }: {
+  client: QueryClient;
   refreshAnonymousUserAgent: (source: SessionSite, isCurrent: () => boolean) => Promise<void>;
   commitLinuxDoWebViewUserAgent: (userAgent: string) => void;
   commitNodeSeekWebViewUserAgent: (userAgent: string) => void;
@@ -220,12 +220,15 @@ export function useSessionController({
     };
   }, [browserSessionRef, createBrowserSession]);
 
-  const commitAccountStatusChange = useCallback((site: SessionSite) => {
-    resetForumSourceQueries(site, appQueryClient);
-    const nextScope = forumSessionEpochsAfterSourceChange(forumSessionEpochsRef.current, site);
-    forumSessionEpochsRef.current = nextScope;
-    setForumSessionEpochs(nextScope);
-  }, []);
+  const commitAccountStatusChange = useCallback(
+    (site: SessionSite) => {
+      resetForumSourceQueries(site, client);
+      const nextScope = forumSessionEpochsAfterSourceChange(forumSessionEpochsRef.current, site);
+      forumSessionEpochsRef.current = nextScope;
+      setForumSessionEpochs(nextScope);
+    },
+    [client, forumSessionEpochsRef]
+  );
 
   const dispatchSiteSessionEvent = useCallback(
     (event: ScopedSiteSessionEvent) => {
@@ -415,7 +418,7 @@ export function useSessionController({
     [browserSessionRef, completeLinuxDoBrowserFetch]
   );
 
-  const clearManagedLoginState = useCallback(
+  const clearManagedLoginCredentials = useCallback(
     async (source: SessionSite, isAccountCurrent: () => boolean) => {
       const trace = beginDiagnosticTrace('credential', 'clear', { source });
       const gate = credentialGates[source];
@@ -444,7 +447,6 @@ export function useSessionController({
         ]);
         if (!isCurrent()) return finishStale();
         const legacyCleanupFailed = cleanup.some((result) => result.status === 'rejected');
-        if (!dispatchSiteSessionEvent({ type: 'cleared', site: source })) return finishStale();
         finishDiagnosticTrace(trace, legacyCleanupFailed ? 'partial' : 'success', {
           source,
           ...(legacyCleanupFailed ? { reason: 'storage_error' } : {})
@@ -455,8 +457,6 @@ export function useSessionController({
         return true;
       } catch (error) {
         if (!isCurrent()) return finishStale();
-        const message = `${sourceCatalog[source].label} 登录清理未完成，请重试。`;
-        dispatchSiteSessionEvent({ type: 'check-failed', message, site: source });
         finishDiagnosticTrace(trace, 'failure', {
           source,
           reason: normalizeDiagnosticReason(error)
@@ -464,12 +464,29 @@ export function useSessionController({
         throw error;
       }
     },
-    [credentialGates, dispatchSiteSessionEvent, forumSessionEpochsRef, notify, refreshAnonymousUserAgent]
+    [credentialGates, forumSessionEpochsRef, notify, refreshAnonymousUserAgent]
+  );
+
+  const clearManagedLoginState = useCallback(
+    async (site: SessionSite, isCurrent: () => boolean) => {
+      try {
+        if (!(await clearManagedLoginCredentials(site, isCurrent)) || !isCurrent()) return false;
+      } catch (error) {
+        if (isCurrent()) {
+          const message = `${sourceCatalog[site].label} 登录清理未完成，请重试。`;
+          dispatchSiteSessionEvent({ type: 'check-failed', site, message });
+        }
+        throw error;
+      }
+      return dispatchSiteSessionEvent({ type: 'cleared', site });
+    },
+    [clearManagedLoginCredentials, dispatchSiteSessionEvent]
   );
 
   return {
     cancelLinuxDoBrowserHandoff,
     clearManagedLoginState,
+    clearManagedLoginCredentials,
     commitAccountStatusChange,
     completeLinuxDoBrowserFetch,
     completeNodeSeekBrowserFetch,

@@ -3,7 +3,7 @@ import {
   type DiscourseLevelProfile,
   type DiscourseLevelRequirement
 } from '@/domain/forum/discourseLevel';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 
 export type DiscourseSummaryInput = Record<string, unknown>;
 
@@ -31,22 +31,15 @@ const LEVEL_REQUIREMENTS: Record<number, LevelRequirementConfig[]> = {
   ]
 };
 
-export function discourseAccountCount(value: unknown) {
+function discourseAccountCount(value: unknown) {
   if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined;
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : undefined;
 }
 
 export function trustLevelFromRecord(value: Record<string, unknown>) {
-  const raw = value.trust_level ?? value.trustLevel;
-  if (raw === undefined || raw === null || raw === '') {
-    return null;
-  }
-  const level = Number(raw);
-  if (!Number.isSafeInteger(level) || level < 0 || level > 4) {
-    return null;
-  }
-  return level;
+  const level = discourseAccountCount(value.trust_level ?? value.trustLevel);
+  return level !== undefined && Number.isInteger(level) && level <= 4 ? level : null;
 }
 
 export function displayDiscourseLevelChange(value: number, unit?: DiscourseLevelRequirement['unit']) {

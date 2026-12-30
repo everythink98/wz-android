@@ -49,10 +49,11 @@ function yaohuoListTitle(link: HTMLElement, text: string, postFlags: readonly HT
 function findTopicLink(links: readonly HTMLElement[]) {
   for (const link of links) {
     const href = link.getAttribute('href') || '';
-    if (/bbs-\d+\.html|view\.aspx/i.test(href) || (/[?&]id=\d+/i.test(href) && !/book_re\.aspx/i.test(href))) {
-      const linkText = elementText(link);
-      if (linkText) return { link, href, linkText };
-    }
+    if (!href || /book_re\.aspx/i.test(href)) continue;
+    const { id, classId, url } = extractTopicParts(href);
+    if (!id) continue;
+    const linkText = elementText(link);
+    if (linkText) return { link, id, classId, url, linkText };
   }
 }
 
@@ -102,10 +103,8 @@ function parseListItem(
     if (!postAuthor && classes.includes('post-author')) postAuthor = node;
   });
   const topic = findTopicLink(links);
-  if (!topic) return null;
-  const { link, href, linkText } = topic;
-  const { id, classId, url } = extractTopicParts(href);
-  if (!id || seen.has(id)) return null;
+  if (!topic || seen.has(topic.id)) return null;
+  const { link, id, classId, url, linkText } = topic;
   const text = elementText(element);
   const pinned = postFlags.some(
     (badge) => badge.getAttribute('title') === '置顶' || /^(置顶|顶|置)$/.test(elementText(badge))
@@ -176,9 +175,12 @@ function parseCompactListItems(
   const items: Topic[] = [];
   const seen = new Set<string>();
   let previousRow: HTMLElement | undefined;
-  let text = '';
-  for (const link of root.querySelectorAll('.list a[href]')) {
-    const { id, classId, url } = extractTopicParts(link.getAttribute('href'));
+  let accessRequirement;
+  const links = root
+    .querySelectorAll('.list a[href]')
+    .map((link) => ({ link, ...extractTopicParts(link.getAttribute('href')) }));
+  const titles = new Set(links.filter(({ id }) => id).map(({ link }) => link));
+  for (const { link, id, classId, url } of links) {
     if (!id || seen.has(id)) continue;
     const title = elementText(link);
     if (!title) continue;
@@ -186,10 +188,9 @@ function parseCompactListItems(
     const resolvedClassId = classId || fallbackClassId;
     const row = link.parentNode || link;
     if (row !== previousRow) {
-      text = elementText(row);
+      accessRequirement = accessRequirementFromPlainText(forumNodeText(row, titles));
       previousRow = row;
     }
-    const accessRequirement = accessRequirementFromPlainText(text.replace(title, ' '));
     items.push({
       source: 'yaohuo',
       id,
@@ -211,7 +212,7 @@ type YaohuoListQuery = { classId?: string; limit?: number; page?: number };
 
 type YaohuoListPage = YaohuoListQuery & {
   categories?: readonly Category[];
-  pageLinks?: readonly string[];
+  pagination?: { page: number; cursor: string } | null;
 };
 
 type ListFlags = { preserveOrder?: boolean; allowEmpty?: boolean };
@@ -226,7 +227,7 @@ export function parseYaohuoListDocument(
     preserveOrder = false,
     allowEmpty = false,
     categories,
-    pageLinks
+    pagination
   }: YaohuoListPage & ListFlags = {}
 ): FeedResponse<string> {
   const primaryRows: HTMLElement[] = [];
@@ -275,13 +276,15 @@ export function parseYaohuoListDocument(
     }
   }
   if (!items.length) items.push(...parseCompactListItems(root, classId, limit, names));
-  const linkedPage = nextYaohuoPage(root, page, items.length, 15, undefined, pageLinks);
+  const linkedPage =
+    pagination === undefined ? nextYaohuoPage(root, page, items.length, 15) : items.length ? pagination?.page : null;
   const nextPage = linkedPage && linkedPage > page ? linkedPage : null;
   const result = {
     items: preserveOrder ? items : sortFeedTopicsByTime(items),
     errors: {},
     hasMore: Boolean(nextPage),
-    nextPage
+    nextPage,
+    ...(pagination !== undefined && { nextCursor: nextPage ? pagination?.cursor : null })
   };
   const candidateCount = Math.max(rows.length, chunks.length, compactCandidates);
   const expectedEmpty =
@@ -294,7 +297,6 @@ export function parseYaohuoListDocument(
     parserVariant: 'html-list',
     candidateCount,
     validCount: result.items.length,
-    droppedCount: Math.max(0, candidateCount - result.items.length),
     isExpectedEmpty: expectedEmpty,
     isParseEmpty: candidateCount === 0 && !expectedEmpty,
     hasRepeatedCursor: linkedPage === page
@@ -304,7 +306,7 @@ export function parseYaohuoListDocument(
 export function parseYaohuoSearchDocument(
   root: ReturnType<typeof parseHtml>,
   html: string,
-  { classId, limit, page, categories, pageLinks }: YaohuoListPage = {}
+  { classId, limit, page, categories, pagination }: YaohuoListPage = {}
 ): SearchResponse {
   const result = parseYaohuoListDocument(root, html, {
     classId: classId === '0' ? undefined : classId,
@@ -312,9 +314,10 @@ export function parseYaohuoSearchDocument(
     page,
     preserveOrder: true,
     categories,
-    pageLinks
+    pagination
   });
   const empty =
+    result.items.length === 0 &&
     Boolean(root.querySelector('.search-page, form[action*="book_list"]')) &&
     /暂无|没有(?:找到|相关)|无(?:搜索结果|相关结果)/.test(elementText(root));
   if (!result.items.length && !empty)

@@ -4,16 +4,17 @@ import { useContext, useState } from 'react';
 import { Modal, Pressable, Text, View } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { formatDateTime } from '@/domain/forum/presentation';
-import type { StoreProduct, StorePurchaseLimit } from '@/domain/store/catalog';
+import { storeProductPrice, type StoreProduct, type StorePurchaseLimit } from '@/domain/store/catalog';
 import { formatStorePrice, StoreError } from '@/domain/store/store';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
-import { EmptyText, LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
+import { LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { ProductActions } from './ProductActions';
 import { ProductComments } from './ProductComments';
 import { ProductDescription } from './ProductDescription';
 import { createProductStyles } from './productStyles';
-import { StoreImage, StoreImageRevision } from './StoreImage';
+import { confirmProductSummary } from './productStock';
+import { StoreImage, useStoreImages } from './StoreImage';
 import { useStore } from './StoreContext';
 
 function limitSummary(limit?: StorePurchaseLimit) {
@@ -63,7 +64,13 @@ function ProductCover({ product }: { product: StoreProduct }) {
               style={styles.preview}
               onPress={() => show(false)}
             >
-              <StoreImage uri={product.imageUrl} label={product.name} style={styles.preview} fit="contain" />
+              <StoreImage
+                kind="preview"
+                uri={product.imageUrl}
+                label={product.name}
+                style={styles.preview}
+                fit="contain"
+              />
             </Pressable>
           </View>
         </Modal>
@@ -77,7 +84,7 @@ function Summary({ product }: { product: StoreProduct }) {
   const { open } = useStore();
   const { sellerUsername: username, sellerName, availableStock: stock, productType, purchaseLimit: limit } = product;
   const external = productType === 'store';
-  const price = product.finalPrice ?? product.price;
+  const price = storeProductPrice(product);
   const showDelivery = !external && product.autoDelivery !== undefined;
   const DeliveryIcon = product.autoDelivery ? Zap : Package;
   const tags = [
@@ -170,17 +177,23 @@ export function ProductScreen({ productId }: { productId: string }) {
   const readable = !!status?.features.publicBrowse;
   const query = useQuery({
     queryKey: [...queryKey, 'product', productId],
-    queryFn: ({ signal }) => gateway.product(productId, signal),
+    queryFn: async ({ signal }) => {
+      const product = await gateway.product(productId, signal);
+      if (isCurrent() && !signal.aborted) confirmProductSummary(client, queryKey, product);
+      return product;
+    },
     enabled: active && readable,
     staleTime: 0,
+    refetchOnMount: true,
     retry: false
   });
+  const { retryImages } = useStoreImages();
   function refresh() {
     if (!isCurrent()) return;
+    retryImages();
     void query.refetch({ cancelRefetch: false });
     void client.invalidateQueries({ queryKey: [...queryKey, 'restock', query.data?.id ?? productId] });
   }
-  if (!readable) return <EmptyText text={status?.message || '暂时无法浏览商品'} />;
   if (query.isPending) return <LoadingState text="正在加载商品" />;
   const unavailable = query.error instanceof StoreError && [401, 403, 404, 410].includes(query.error.status);
   if (!query.data || unavailable)
@@ -201,20 +214,18 @@ export function ProductScreen({ productId }: { productId: string }) {
         refreshing={query.isRefetching}
         onRefresh={refresh}
         header={
-          <StoreImageRevision.Provider value={query.dataUpdatedAt}>
-            <View style={styles.inset}>
-              <ProductCover key={product.imageUrl} product={product} />
-              <Summary product={product} />
-              {product.description ? (
-                <View style={styles.section}>
-                  <Text accessibilityRole="header" style={styles.heading}>
-                    商品说明
-                  </Text>
-                  <ProductDescription text={product.description} />
-                </View>
-              ) : null}
-            </View>
-          </StoreImageRevision.Provider>
+          <View style={styles.inset}>
+            <ProductCover key={product.imageUrl} product={product} />
+            <Summary product={product} />
+            {product.description ? (
+              <View style={styles.section}>
+                <Text accessibilityRole="header" style={styles.heading}>
+                  商品说明
+                </Text>
+                <ProductDescription text={product.description} />
+              </View>
+            ) : null}
+          </View>
         }
       />
       {query.isError ? (
@@ -225,7 +236,7 @@ export function ProductScreen({ productId }: { productId: string }) {
           <AppButton label="重新加载" onPress={refresh} loading={query.isFetching} />
         </View>
       ) : (
-        <ProductActions product={product} />
+        <ProductActions product={product} refreshing={query.fetchStatus !== 'idle'} />
       )}
     </View>
   );

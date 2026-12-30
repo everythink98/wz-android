@@ -2,7 +2,11 @@ module.exports = function babelConfig(api) {
   const android = api.caller(
     (c) => c?.bundler === 'metro' && c.platform === 'android' && !c.isNodeModule && !c.isServer
   );
-  return { presets: ['babel-preset-expo'], plugins: android ? [directImports] : [] };
+  const jest = api.caller((c) => c?.bundler === 'jest');
+  return {
+    presets: ['babel-preset-expo'],
+    plugins: android ? [directImports] : jest ? ['@babel/plugin-transform-dynamic-import'] : []
+  };
 };
 
 // Metro includes every re-export from package roots. Resolve aliases from the installed packages.

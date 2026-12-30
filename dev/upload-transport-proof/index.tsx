@@ -1,7 +1,7 @@
 import '@/platform/diagnostics/diagnosticBootstrap';
 import { registerRootComponent } from 'expo';
 import { File, FileMode, Paths } from 'expo-file-system';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Linking, ScrollView, Text, View } from 'react-native';
 import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJournal';
 import {
@@ -16,7 +16,6 @@ import {
   type UploadProgressEvent,
   type UploadProgressPhase
 } from '@/platform/network/request';
-import { sendUploadViaXhr } from '@/platform/network/uploadTransport';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import { withLinuxDoPresence } from '@/sources/presenceTransport';
 import { uploadProofCases } from './cases.mjs';
@@ -25,24 +24,14 @@ import { uploadProofCases } from './cases.mjs';
 // device-proof-build.mjs temporary Gradle overlay. Production never imports this file.
 
 const DEFAULT_PORT_A = 39082;
-const DEFAULT_PORT_B = 39083;
 const DEFAULT_LARGE_BYTES = 16 * 1024 * 1024;
 const SMALL_BYTES = 256;
 const MEDIUM_BYTES = 128 * 1024;
-const UNKNOWN_TOTAL_BYTES = 512 * 1024;
 
-type ProofCaseId = keyof typeof uploadProofCases;
-const KNOWN_CASES = new Set<string>(Object.keys(uploadProofCases));
+type ProofCaseId = (typeof uploadProofCases)[number];
+const KNOWN_CASES = new Set<string>(uploadProofCases);
 
-type ProgressSample = {
-  atMs: number;
-  phase: UploadProgressPhase;
-  loaded?: number;
-  total?: number;
-  fraction?: number;
-  indeterminate: boolean;
-  progressRegressed?: boolean;
-};
+type ProgressSample = UploadProgressEvent & { atMs: number };
 
 type ProgressTracker = {
   onProgress: (event: UploadProgressEvent) => void;
@@ -206,136 +195,6 @@ function buildMultipartFormData(file: File, name: string): FormData {
   return body;
 }
 
-function createUnknownTotalXhr(): XMLHttpRequest {
-  const xhr = new XMLHttpRequest();
-  const upload = xhr.upload;
-  const originalAdd = upload.addEventListener.bind(upload);
-  const originalRemove = upload.removeEventListener.bind(upload);
-  const wrappedListeners = new Map<EventListenerOrEventListenerObject, EventListener>();
-  upload.addEventListener = ((
-    type: string,
-    listener: EventListenerOrEventListenerObject | null,
-    options?: boolean | AddEventListenerOptions
-  ) => {
-    if (type === 'progress' && typeof listener === 'function') {
-      const wrapped: EventListener = (event) => {
-        const progress = event as ProgressEvent;
-        listener({
-          loaded: progress.loaded,
-          total: 0,
-          lengthComputable: true
-        } as unknown as Event);
-      };
-      wrappedListeners.set(listener, wrapped);
-      originalAdd(type, wrapped, options);
-      return;
-    }
-    if (listener) {
-      originalAdd(type, listener as EventListener, options);
-    }
-  }) as typeof upload.addEventListener;
-  upload.removeEventListener = ((
-    type: string,
-    listener: EventListenerOrEventListenerObject | null,
-    options?: boolean | EventListenerOptions
-  ) => {
-    const mapped = listener ? wrappedListeners.get(listener) : undefined;
-    if (listener && mapped) wrappedListeners.delete(listener);
-    if (mapped || listener) {
-      originalRemove(type, mapped ?? (listener as EventListener), options);
-    }
-  }) as typeof upload.removeEventListener;
-  return xhr;
-}
-
-type LoadedGtTotalInjectionPhase = 'waiting-first' | 'waiting-second' | 'done' | 'detached';
-
-function createLoadedGtTotalXhr(): XMLHttpRequest {
-  const xhr = new XMLHttpRequest();
-  const upload = xhr.upload;
-  const originalAdd = upload.addEventListener.bind(upload);
-  const originalRemove = upload.removeEventListener.bind(upload);
-  const wrappedListeners = new Map<
-    EventListenerOrEventListenerObject,
-    { wrapped: EventListener; detach: () => void }
-  >();
-
-  upload.addEventListener = ((
-    type: string,
-    listener: EventListenerOrEventListenerObject | null,
-    options?: boolean | AddEventListenerOptions
-  ) => {
-    if (type === 'progress' && typeof listener === 'function') {
-      let phase: LoadedGtTotalInjectionPhase = 'waiting-first';
-      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
-
-      const cancelFallbackTimer = () => {
-        if (fallbackTimer !== null) {
-          clearTimeout(fallbackTimer);
-          fallbackTimer = null;
-        }
-      };
-
-      const dispatchSyntheticProgress = (loaded: number, total: number) => {
-        listener({
-          loaded,
-          total,
-          lengthComputable: true
-        } as unknown as Event);
-      };
-
-      const wrapped: EventListener = () => {
-        if (phase === 'waiting-first') {
-          phase = 'waiting-second';
-          dispatchSyntheticProgress(20, 10);
-          // Fallback if the 512 KiB multipart payload drains into the loopback socket buffer in one native event.
-          fallbackTimer = setTimeout(() => {
-            fallbackTimer = null;
-            if (phase !== 'waiting-second' || xhr.readyState >= 2) return;
-            phase = 'done';
-            dispatchSyntheticProgress(21, 30);
-          }, 80);
-          return;
-        }
-        if (phase === 'waiting-second') {
-          phase = 'done';
-          cancelFallbackTimer();
-          dispatchSyntheticProgress(21, 30);
-        }
-      };
-
-      const detach = () => {
-        phase = 'detached';
-        cancelFallbackTimer();
-      };
-
-      wrappedListeners.set(listener, { wrapped, detach });
-      originalAdd(type, wrapped, options);
-      return;
-    }
-    if (listener) {
-      originalAdd(type, listener as EventListener, options);
-    }
-  }) as typeof upload.addEventListener;
-
-  upload.removeEventListener = ((
-    type: string,
-    listener: EventListenerOrEventListenerObject | null,
-    options?: boolean | AddEventListenerOptions
-  ) => {
-    const entry = listener ? wrappedListeners.get(listener) : undefined;
-    if (listener && entry) {
-      wrappedListeners.delete(listener);
-      entry.detach();
-    }
-    if (entry || listener) {
-      originalRemove(type, entry ? entry.wrapped : (listener as EventListener), options);
-    }
-  }) as typeof upload.removeEventListener;
-
-  return xhr;
-}
-
 function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -350,16 +209,14 @@ function parseLaunchUrl(rawUrl: string | null | undefined) {
   if (!rawUrl) return null;
   const match = /^wzuploadproof:\/\/case\/([a-z0-9-]+)\/([a-f0-9]{32})\/(\d+)\/(\d+)(?:\/(\d+))?$/u.exec(rawUrl.trim());
   if (!match) return null;
-  const [, caseId, token, rawPortA, rawPortB, rawLargeBytes] = match;
+  const [, caseId, token, rawPortA, , rawLargeBytes] = match;
   if (!KNOWN_CASES.has(caseId)) return null;
   const portA = Number.parseInt(rawPortA, 10);
-  const portB = Number.parseInt(rawPortB, 10);
   const largeBytes = rawLargeBytes ? Number.parseInt(rawLargeBytes, 10) : DEFAULT_LARGE_BYTES;
   return {
     caseId: caseId as ProofCaseId,
     token,
     portA: Number.isSafeInteger(portA) && portA > 0 ? portA : DEFAULT_PORT_A,
-    portB: Number.isSafeInteger(portB) && portB > 0 ? portB : DEFAULT_PORT_B,
     largeBytes: Number.isSafeInteger(largeBytes) && largeBytes >= 65536 ? largeBytes : DEFAULT_LARGE_BYTES
   };
 }
@@ -633,39 +490,6 @@ async function runProofCase({
       });
       break;
     }
-    case 'unknown-total-indeterminate':
-    case 'loaded-gt-total-then-valid-progress': {
-      // Only the progress events are simulated. Both cases send the same fixture through RN and OkHttp.
-      const unknownTotal = caseId === 'unknown-total-indeterminate';
-      const file = ensureFixtureFile('upload-proof-unknown-total.bin', UNKNOWN_TOTAL_BYTES);
-      const body = buildMultipartFormData(file, unknownTotal ? 'unknown-total.bin' : 'loaded-gt-total.bin');
-      try {
-        const response = await sendUploadViaXhr(
-          `${baseUrlA}/slow-upload-exceeds-fixed-timeout?targetMs=600&chunkBytes=32768&intervalMs=80`,
-          {
-            method: 'POST',
-            credentials: 'omit',
-            headers: { 'X-API-Key': 'synthetic-proof-key' },
-            body
-          },
-          {
-            onProgress: tracker.onProgress,
-            stallTimeoutMs: 5_000,
-            responseTimeoutMs: 5_000
-          },
-          unknownTotal ? createUnknownTotalXhr : createLoadedGtTotalXhr,
-          {
-            onBeforeSend: () => {
-              dispatchState.mayHaveSent = true;
-            }
-          }
-        );
-        await recordSuccess(response);
-      } catch (error) {
-        recordFailure(error);
-      }
-      break;
-    }
     case 'cf-challenge-403': {
       await runStandardUpload({
         path: '/cf-challenge-403',
@@ -684,7 +508,7 @@ async function runProofCase({
 
   return {
     caseId,
-    verificationKind: uploadProofCases[caseId],
+    verificationKind: 'android-full-chain',
     durationMs: Math.round(performance.now() - startedAt),
     settledCount,
     outcome,
@@ -709,10 +533,7 @@ async function runProofCase({
 
 function UploadTransportProofApp() {
   const [statusText, setStatusText] = useState('Initializing network proxy runtime...');
-  const [lastNotification, setLastNotification] = useState('');
-  const notify = useCallback((message: string) => {
-    setLastNotification(message);
-  }, []);
+  const [lastNotification, notify] = useState('');
   const networkRuntime = useNetworkProxyRuntime({
     notify,
     decorateTransport: withLinuxDoPresence

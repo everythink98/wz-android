@@ -1,4 +1,5 @@
 import { sourceCatalog, type Source } from '@/domain/forum/sourceCatalog';
+import { forumConnectivityResponse } from '@/domain/network/forumConnectivity';
 import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { FORUM_READ_COOKIE_POLICY_HEADER } from '@/platform/network/browserFetchIntent';
@@ -13,6 +14,7 @@ export async function checkForumConnectivity(source: Source, fetcher: Fetcher, s
   const url = new URL(sourceCatalog[source].baseUrl);
   const started = performance.now();
   const trace = beginDiagnosticTrace('network', 'test', { source });
+  let receivedHttp = false;
   try {
     const { response, challenge } = await withAbortableTimeout(
       async (signal) => {
@@ -25,6 +27,8 @@ export async function checkForumConnectivity(source: Source, fetcher: Fetcher, s
           },
           signal
         });
+        // Even a verification page or HTTP error establishes a working transport.
+        receivedHttp = response.status >= 100 && response.status < 600;
         let challenge = isCloudflareChallengeResponse(response);
         if (!challenge && canContainCloudflareChallengePage(response.headers)) {
           const html = await response.text();
@@ -46,23 +50,28 @@ export async function checkForumConnectivity(source: Source, fetcher: Fetcher, s
     const onSite =
       destination.protocol === 'https:' &&
       destination.hostname.replace(/^www[.]/, '') === url.hostname.replace(/^www[.]/, '');
-    const reason = !onSite
-      ? 'invalid_response'
-      : challenge
-        ? 'verification_required'
-        : !response.ok
-          ? 'http_error'
-          : undefined;
+    const { outcome, reason, message } = forumConnectivityResponse(
+      source,
+      response.status,
+      !onSite ? 'invalid_response' : challenge ? 'verification_required' : undefined
+    );
     const latencyMs = Math.round(performance.now() - started);
-    const outcome = reason === 'verification_required' ? 'blocked' : reason ? 'failure' : 'success';
     finishDiagnosticTrace(trace, outcome, { source, status: response.status, latencyMs, reason });
-    const message =
-      reason === 'invalid_response' ? '已转到其他网站' : challenge ? '需网站验证' : reason ? '站点返回错误' : '可访问';
-    return { message: `${message} · HTTP ${response.status}`, latencyMs, failed: outcome === 'failure' };
+    return {
+      message,
+      latencyMs,
+      outcome,
+      transportFailed: !receivedHttp
+    } as const;
   } catch (error) {
     const reason = normalizeDiagnosticReason(error);
     const latencyMs = Math.round(performance.now() - started);
     finishDiagnosticTrace(trace, signal.aborted ? 'canceled' : 'failure', { source, reason, latencyMs });
-    return { message: reason === 'timeout' ? '连接超时' : '连接失败', latencyMs, failed: true };
+    return {
+      message: reason === 'timeout' ? '连接超时' : '连接失败',
+      latencyMs,
+      outcome: 'failure',
+      transportFailed: !receivedHttp
+    } as const;
   }
 }

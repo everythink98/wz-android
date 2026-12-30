@@ -6,6 +6,7 @@ import { openForumSearchCustomTab } from '@/platform/android/forumSearchCustomTa
 import { errorMessage } from '@/platform/network/errors';
 import { useTopicListNavigation } from '@/ui/navigation/appRouteActions';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { useYaohuoReadRestore } from '@/ui/yaohuoReadAccess';
 import type { SearchListItem } from './listItems';
 import { SearchScreen } from './SearchScreen';
 import type { SearchFilterPlacement } from './SearchFilterSheet';
@@ -43,12 +44,16 @@ export function SearchRoute() {
     onOpenExternalSearch: openExternalSearch,
     reconcileIdentityStatus: runtime.account.reconcileAccountStatus,
     sessionViewModels: runtime.account.sessionViewModels,
-    showLinuxDoVerification: runtime.account.showLinuxDoVerification,
-    showNodeSeekVerification: runtime.account.requestNodeSeekVerification,
-    requestYaohuoVerification: runtime.account.requestYaohuoVerification,
+    requestReadVerification: runtime.account.requestReadVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway
   });
+  useYaohuoReadRestore(
+    active &&
+      !!runtime.account.sessionViewModels.yaohuo.restoredAccountPending &&
+      (controller.searchSource === 'yaohuo' || controller.searchGroups.some((group) => group.source === 'yaohuo')),
+    runtime.account.reconcileAccountStatus
+  );
   const readGateway = runtime.account.readGateway;
   const loadV2exNodes = useCallback(
     async (signal: AbortSignal) => {
@@ -126,7 +131,7 @@ export function SearchRoute() {
       submittedQuery={controller.submittedSearchQuery}
       scrollRef={listRef}
       onLoadMoreSearchSource={controller.loadMoreSearchSource}
-      onOpenExternalSearch={openExternalSearch}
+      onOpenExternalSearch={controller.openExternalResult}
       onOpenTopic={openTopic}
       onManageContentSources={manageContentSources}
       onRemoveRecentSearch={controller.removeRecentSearch}

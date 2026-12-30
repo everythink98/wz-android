@@ -54,8 +54,16 @@ export function yaohuoTrailingTimeText(text: string) {
 }
 
 function beijingDateToIso(year: number, month: number, day: number, hour: number, minute: number) {
-  const date = new Date(Date.UTC(year, month - 1, day, hour - 8, minute));
-  return Number.isNaN(date.getTime()) ? '' : date.toISOString();
+  const local = new Date(Date.UTC(year, month - 1, day, hour, minute));
+  if (
+    local.getUTCFullYear() !== year ||
+    local.getUTCMonth() + 1 !== month ||
+    local.getUTCDate() !== day ||
+    local.getUTCHours() !== hour ||
+    local.getUTCMinutes() !== minute
+  )
+    return '';
+  return new Date(local.getTime() - BEIJING_OFFSET_MS).toISOString();
 }
 
 function parseYaohuoRelativeDate(text: string, now: YaohuoClock) {
@@ -92,18 +100,17 @@ function parseYaohuoRelativeDate(text: string, now: YaohuoClock) {
 export function profileStats(root: ReturnType<typeof parseHtml>, text: string) {
   const topicCount = profileStructuredStatValue(root, 'posts') ?? profileStatValue(text, '主题|帖子|贴子|发帖');
   const replyCount = profileStructuredStatValue(root, 'replies') ?? profileStatValue(text, '回复|回帖');
+  const postCount = topicCount !== undefined && replyCount !== undefined ? topicCount + replyCount : undefined;
   return {
     topicCount,
     replyCount,
-    postCount: topicCount !== undefined && replyCount !== undefined ? topicCount + replyCount : undefined
+    postCount: Number.isSafeInteger(postCount) ? postCount : undefined
   };
 }
 
-function profileStatNumber(value: unknown) {
-  const text = String(value ?? '')
-    .replace(/,/g, '')
-    .trim();
-  return /^\d+$/.test(text) ? Number(text) : undefined;
+function profileStatNumber(value: string | undefined) {
+  const text = value?.trim() || '';
+  return yaohuoCount(/^\d{1,3}(?:,\d{3})+$/.test(text) ? text.replace(/,/g, '') : text);
 }
 
 function profileStructuredStatValue(root: ReturnType<typeof parseHtml>, className: string) {
@@ -112,14 +119,14 @@ function profileStructuredStatValue(root: ReturnType<typeof parseHtml>, classNam
 }
 
 function profileStatValue(text: string, labels: string) {
-  const match = text.match(new RegExp(`(?:^|[^\\d])(?:${labels})\\s*(?:[:：]?\\s*|[（(]\\s*)([\\d,]{1,6})(?!\\d)`));
+  const match = text.match(
+    new RegExp(`(?:^|[^\\d])(?:${labels})\\s*(?:[:：]?\\s*|[（(]\\s*)([\\d,]+)(?![\\d,]|\\.\\d)`)
+  );
   return profileStatNumber(match?.[1]);
 }
 
 function cleanYaohuoLevelLabel(value: unknown) {
-  const text = String(value || '')
-    .replace(/\s+/g, '')
-    .trim();
+  const text = String(value || '').replace(/\s+/g, '');
   return /^\d{1,3}级/.test(text) && text.length <= 32 ? text : '';
 }
 

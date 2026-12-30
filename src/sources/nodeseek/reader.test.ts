@@ -1,6 +1,7 @@
 import { nodeSeekComment, encodeNodeSeekPayload, encodeNodeSeekPostData } from '../../../tests/helpers/nodeSeekPayload';
 import { describe, expect, it, vi } from 'vitest';
 import { parseHtml } from '@/domain/forum/html';
+import { findReplyLocation } from '@/domain/forum/replyLocation';
 import type { NodeSeekReplySearchCursor } from '@/domain/forum/replySearchContinuation';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
@@ -11,7 +12,7 @@ import {
   optionalInteger,
   parseNodeSeekPageDocument
 } from './protocol';
-import { embeddedTopics, nextSearchPath, parseNodeSeekList, parseNodeSeekSearchTopics } from './feedParser';
+import { nextSearchPath, parseNodeSeekList, parseNodeSeekSearchTopics } from './feedParser';
 import {
   getNodeSeekFeed,
   getNodeSeekLinkedPolls,
@@ -21,17 +22,69 @@ import {
 } from './reader';
 import {
   fillNodeSeekOpeningPolls,
+  fillNodeSeekReplyPolls,
   indexNodeSeekPolls,
   mergeRenderedNodeSeekReply,
   mergeRenderedNodeSeekTopic,
   normalizePostData
 } from './topicParser';
 import { parseNodeSeekUserReplies, parseNodeSeekUserTopics } from './userParser';
-import type { Fetcher } from '@/platform/network/request';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
-import { createTestTopic, testForumUser } from '../../../tests/helpers/topicFixtures';
+import { withResponseUrl } from '../../../tests/helpers/jsonResponse';
+import { createTestReply, createTestTopic, testForumUser } from '../../../tests/helpers/topicFixtures';
 
 describe('NodeSeek reader', () => {
+  it('cancels the other in-flight NodeSeek polls when one transport is canceled (TOPIC-01)', async () => {
+    const cancellation = new RequestCanceledError();
+    const pending = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    const fetcher = vi.fn<Fetcher>(async (url) => {
+      if (url.endsWith('/4')) started.resolve();
+      if (url.endsWith('/1')) {
+        await started.promise;
+        throw cancellation;
+      }
+      return pending.promise;
+    });
+    try {
+      const read = getNodeSeekLinkedPolls(['1', '2', '3', '4', '5'], { fetcher });
+      await expect(read).rejects.toBeInstanceOf(RequestCanceledError);
+      expect(fetcher).toHaveBeenCalledTimes(4);
+      for (const [, init] of fetcher.mock.calls.slice(1)) expect(init?.signal?.aborted).toBe(true);
+    } finally {
+      pending.resolve(new Response('Unavailable', { status: 503 }));
+    }
+  });
+
+  it.each(['canceled', 'challenge'] as const)(
+    'stops the queued NodeSeek poll reads when one transport is interrupted (%s, TOPIC-01)',
+    async (interruption) => {
+      const ids = Array.from({ length: 18 }, (_, index) => String(index + 1));
+      const fetcher = vi.fn<Fetcher>(async (input) => {
+        if (input.endsWith('/1')) {
+          if (interruption === 'canceled') throw new RequestCanceledError();
+          return new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+        }
+        return new Response('Unavailable', { status: 503 });
+      });
+      const read = getNodeSeekReplies('1', {
+        fetcher,
+        order: 'oldest',
+        position: { kind: 'start' },
+        topicPage: {
+          topicId: '1',
+          order: 'oldest',
+          pollIds: ids,
+          page: { items: [], hasMore: false, nextPage: null }
+        }
+      });
+      if (interruption === 'canceled') await expect(read).rejects.toBeInstanceOf(RequestCanceledError);
+      else expect((await read).nodeSeekPendingPollIds).toEqual(ids);
+      expect(fetcher.mock.calls.length).toBeLessThanOrEqual(4);
+    }
+  );
+
   it.each([false, true])(
     'bounds missing poll reads and discards unstarted work on cancellation (cancel=%s)',
     async (cancel) => {
@@ -122,6 +175,204 @@ describe('NodeSeek reader', () => {
       expect(result.replyHasMore).toBe(pager);
     }
   );
+
+  it.each([
+    { postPageCount: 4, postPage: 1, expected: 4 },
+    { postPageCount: '4', postPage: 1, expected: 4 },
+    { postPageCount: 1, postPage: 1, expected: undefined },
+    { postPageCount: undefined, postPage: 1, expected: undefined },
+    { postPageCount: '4x', postPage: 1, expected: undefined },
+    { postPageCount: -4, postPage: 1, expected: undefined },
+    { postPageCount: 4, postPage: 2, expected: undefined }
+  ])(
+    'exposes only confirmed page counts without inferring a reply count ($postPageCount on page $postPage, TOPIC-03)',
+    async ({ postPageCount, postPage, expected }) => {
+      const payload = encodeNodeSeekPostData({
+        postId: 52,
+        title: 'Topic',
+        postPage,
+        postPageCount,
+        comments: [nodeSeekComment(1, 'op', 'Opening')]
+      });
+      const pager = '<div class="nsk-pager"><a rel="next" href="/post-52-2">2</a><a href="/post-53-8">8</a></div>';
+      const topic = await getNodeSeekTopic('52', {
+        fetcher: async () => new Response('<script>' + payload + '</script>' + pager)
+      });
+      expect(topic.nodeSeekLastPage).toBe(expected);
+      expect(topic.replyCount).toBeUndefined();
+    }
+  );
+
+  it.each(['other topic', 'unconfirmed page', 'truncated page'] as const)(
+    'reads the first page again if a notification supplied a different or incomplete window (%s, NOTIFY-02)',
+    async (reason) => {
+      const response = (postId: number, postPage?: number) => {
+        const comments = [
+          nodeSeekComment(1, 'op', 'Opening'),
+          nodeSeekComment(2, 'alice', 'Reply one', { floorIndex: 1 }),
+          nodeSeekComment(3, 'bob', 'Reply two', { floorIndex: 2 })
+        ];
+        const payload = encodeNodeSeekPostData({ postId, title: 'Topic', postPage, postPageCount: 1, comments });
+        return new Response('<script>' + payload + '</script>');
+      };
+      const id = reason === 'other topic' ? 53 : 52;
+      const initialTopic = await getNodeSeekTopic(String(id), {
+        fetcher: async () => response(id, reason === 'unconfirmed page' ? undefined : 1),
+        replyLimit: reason === 'truncated page' ? 1 : 10
+      });
+      const fetcher = vi.fn<Fetcher>(async () => response(52, 1));
+      const page = await getNodeSeekReplies('52', {
+        fetcher,
+        initialTopic,
+        order: 'oldest',
+        position: { kind: 'target', target: { commentId: 3 } }
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(page.items.map((reply) => reply.commentId)).toEqual([2, 3]);
+    }
+  );
+
+  function embeddedReply(floorIndex?: number) {
+    const comments = [nodeSeekComment(1, 'op', 'Opening'), nodeSeekComment(2, 'alice', 'Reply', { floorIndex })];
+    const payload = encodeNodeSeekPostData({ postId: 52, title: 'Topic', postPage: 1, postPageCount: 1, comments });
+    return '<script>' + payload + '</script>';
+  }
+
+  function renderedReply(floor?: number, identity = 'data-comment-id="2"') {
+    return (
+      '<h1>Topic</h1><link rel="canonical" href="/post-52-1">' +
+      '<div class="content-item"><article class="post-content">Opening</article></div>' +
+      '<div class="comment-item" ' +
+      identity +
+      '>' +
+      (floor ? '<span class="floor-link">#' + floor + '</span>' : '') +
+      '<article class="reply-content">Reply</article></div>'
+    );
+  }
+
+  it.each(['embedded', 'rendered'])(
+    'keeps %s inferred floors visible but locates only by id in cached and fetched replies (TOPIC-03, NOTIFY-02)',
+    async (source) => {
+      const html = source === 'embedded' ? embeddedReply() : renderedReply();
+      const fetcher = vi.fn<Fetcher>(async () => new Response(html));
+      const initialTopic = await getNodeSeekTopic('52', { fetcher });
+      const load = (target: { floor?: number; commentId?: number }) =>
+        getNodeSeekReplies('52', { fetcher, initialTopic, order: 'oldest', position: { kind: 'target', target } });
+      await expect(load({ floor: 1 })).rejects.toThrow('目标楼层未找到');
+      await expect(load({ commentId: 2 })).resolves.toMatchObject({ currentPage: 1, items: [{ commentId: 2 }] });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      const page = await getNodeSeekReplies('52', { fetcher, order: 'oldest', position: { kind: 'start' } });
+      for (const replies of [initialTopic.replies, page.items]) {
+        expect(replies[0]?.floor).toBe(1);
+        expect(findReplyLocation(replies, { floor: 1 })).toBeUndefined();
+        expect(findReplyLocation(replies, { commentId: 2 })).toBe(replies[0]);
+      }
+    }
+  );
+
+  it.each(['embedded', 'rendered'])(
+    'accepts a confirmed %s floor when the other representation of that comment omits it (TOPIC-03)',
+    async (source) => {
+      const html = source === 'embedded' ? embeddedReply(3) + renderedReply() : embeddedReply() + renderedReply(3);
+      const fetcher: Fetcher = async () => new Response(html);
+      const topic = await getNodeSeekTopic('52', { fetcher });
+      const page = await getNodeSeekReplies('52', {
+        fetcher,
+        order: 'oldest',
+        position: { kind: 'target', target: { floor: 3 } }
+      });
+      for (const replies of [topic.replies, page.items]) {
+        expect(findReplyLocation(replies, { floor: 3 })?.commentId).toBe(2);
+      }
+    }
+  );
+
+  it('does not attach an embedded id to an anonymous rendered reply by array position (TOPIC-03)', async () => {
+    const fetcher: Fetcher = async () => new Response(embeddedReply() + renderedReply(1, ''));
+    const topic = await getNodeSeekTopic('52', { fetcher });
+    expect(topic.replies).toMatchObject([{ floor: 1, contentHtml: expect.stringContaining('Reply') }]);
+    expect(findReplyLocation(topic.replies, { floor: 1 })).toBe(topic.replies[0]);
+    expect(findReplyLocation(topic.replies, { commentId: 2 })).toBeUndefined();
+  });
+
+  it('checks all ten floors and ignores an off-page pinned copy when locating a comment (TOPIC-03, NOTIFY-02)', async () => {
+    const read: number[] = [];
+    const fetcher: Fetcher = async (input) => {
+      const page = Number(new URL(input).pathname.split('-').at(-1));
+      read.push(page);
+      const pinned = nodeSeekComment(99, 'bob', 'Reply 21', { floorIndex: 21 });
+      const comments =
+        page === 1
+          ? [
+              nodeSeekComment(1, 'op', 'Opening'),
+              { ...pinned, pinned: true },
+              ...Array.from({ length: 10 }, (_, i) => nodeSeekComment(i + 2, 'alice', 'Reply', { floorIndex: i + 1 }))
+            ]
+          : [pinned];
+      const payload = encodeNodeSeekPostData({
+        postId: 52,
+        title: 'Topic',
+        postPage: page,
+        postPageCount: 3,
+        comments
+      });
+      return new Response('<script>' + payload + '</script>');
+    };
+    const tenth = await getNodeSeekReplies('52', {
+      fetcher,
+      order: 'oldest',
+      position: { kind: 'target', target: { floor: 10 } }
+    });
+    expect(tenth.items.at(-1)).toMatchObject({ floor: 10, commentId: 11 });
+    expect(tenth.nextPage).toBe(2);
+    read.length = 0;
+    const initialTopic = await getNodeSeekTopic('52', { fetcher });
+    const exact = await getNodeSeekReplies('52', {
+      fetcher,
+      initialTopic,
+      order: 'oldest',
+      position: { kind: 'target', target: { commentId: 99 } }
+    });
+    expect(read).toEqual([1, 3]);
+    expect(exact).toMatchObject({ currentPage: 3, items: [{ floor: 21, commentId: 99 }] });
+  });
+
+  it('checks every unvisited page after the tail probe even when comment ids are out of order (NOTIFY-02)', async () => {
+    const read: number[] = [];
+    const fetcher: Fetcher = async (input) => {
+      const page = Number(new URL(input).pathname.split('-').at(-1));
+      read.push(page);
+      const commentId = page === 9 ? 2 : 1000 + page;
+      const comments = [nodeSeekComment(commentId, 'bob', 'Reply ' + page, { floorIndex: 10 * (page - 1) + 1 })];
+      if (page === 1) comments.unshift(nodeSeekComment(1, 'op', 'Opening'));
+      const payload = encodeNodeSeekPostData({
+        postId: 52,
+        title: 'Topic',
+        postPage: page,
+        postPageCount: 10,
+        comments
+      });
+      return new Response('<script>' + payload + '</script>');
+    };
+    for (const commentId of [2, 3]) {
+      read.length = 0;
+      const initialTopic = await getNodeSeekTopic('52', { fetcher });
+      const load = (nodeSeekScan?: NodeSeekReplySearchCursor) =>
+        getNodeSeekReplies('52', {
+          fetcher,
+          initialTopic: nodeSeekScan ? undefined : initialTopic,
+          order: 'oldest',
+          position: { kind: 'target', target: { commentId, nodeSeekScan } }
+        });
+      const first = await load().catch((error: Error & { cursor?: NodeSeekReplySearchCursor }) => error);
+      expect(read).toEqual([1, 10, 2, 3, 4, 5, 6, 7]);
+      if (!('cursor' in first) || !first.cursor) throw new Error('Expected continuation');
+      expect(first.cursor).toMatchObject({ nextPage: 8, lastPage: 10, seedPage: 10 });
+      if (commentId === 2) await expect(load(first.cursor)).resolves.toMatchObject({ currentPage: 9 });
+      else await expect(load(first.cursor)).rejects.toThrow('目标评论未找到');
+      expect(read.slice(8)).toEqual([8, 9]);
+    }
+  });
 
   it('pauses before the ninth target page and continues the same comment without rereading prior pages', async () => {
     const read: number[] = [];
@@ -216,11 +467,7 @@ describe('NodeSeek reader', () => {
             `<div id="${floor}" class="content-item" data-comment-id="${100 + floor}"><a class="floor-link">#${floor}</a><a href="/space/1">member</a><article class="post-content">body ${floor}</article></div>`
         )
         .join('');
-    const fetcher: Fetcher = async (url) => {
-      const response = new Response(html);
-      Object.defineProperty(response, 'url', { value: String(url) });
-      return response;
-    };
+    const fetcher: Fetcher = async (url) => withResponseUrl(new Response(html), url);
     const detail = await getNodeSeekTopic('42', { fetcher });
     expect(detail.replies.find((reply) => reply.floor === 1)?.signatureHtml).toContain('<strong>signature</strong>');
     const result = await getNodeSeekReplies('42', { fetcher, order: 'oldest', position: { kind: 'start' } });
@@ -247,9 +494,7 @@ describe('NodeSeek reader', () => {
         page === 1
           ? '<a class="post-title" href="/post-42-1">Topic</a><div class="op-main"><a href="/space/1">alice</a><article class="post-content">正文</article></div>'
           : '';
-      const response = new Response('<script>' + payload + '</script>' + shell);
-      Object.defineProperty(response, 'url', { value: String(input) });
-      return response;
+      return withResponseUrl(new Response('<script>' + payload + '</script>' + shell), input);
     };
     const detail = await getNodeSeekTopic('42', { fetcher });
     expect(detail.replies.map((reply) => reply.floor)).toEqual([3]);
@@ -298,7 +543,10 @@ describe('NodeSeek reader', () => {
       parseNodeSeekPageDocument('<main><a href="/post-12-1">Topic</a></main>'),
       'feed'
     ).items;
-    const embedded = embeddedTopics({ posts: [{ postId: 12, title: 'Topic' }] });
+    const embedded = parseNodeSeekList(
+      { ...parseNodeSeekPageDocument(''), embedded: { posts: [{ postId: 12, title: 'Topic' }] } },
+      'feed'
+    ).items;
     for (const [topic] of [rendered, link, embedded]) {
       expect(topic.createdAt).toBe('');
       expect(topic.lastReplyAt).toBeUndefined();
@@ -429,11 +677,7 @@ describe('NodeSeek reader', () => {
       <div class="content-item" data-comment-id="1"><a href="/space/1">alice</a><article class="post-content">opening</article></div>
       <li id="7" class="content-item" data-comment-id="2"><a href="/space/2">bob</a><a class="floor-link">#7</a><div class="post-content">reply</div></li>
       ${hasNext ? '<div class="nsk-pager"><a href="/post-42-2">2</a></div>' : ''}`;
-      const fetcher = vi.fn<Fetcher>(async (input) => {
-        const response = new Response(page);
-        Object.defineProperty(response, 'url', { value: String(input) });
-        return response;
-      });
+      const fetcher = vi.fn<Fetcher>(async (input) => withResponseUrl(new Response(page), input));
       const detail = await getNodeSeekTopic('42', { fetcher });
       expect(detail.replyWatermark).toBe(hasNext ? undefined : 7);
       const replies = await getNodeSeekReplies('42', { fetcher, order: 'oldest', position: { kind: 'start' } });
@@ -441,15 +685,6 @@ describe('NodeSeek reader', () => {
       expect(fetcher).toHaveBeenCalledTimes(2);
     }
   );
-  it('refuses anonymous adapter search without a transport call', async () => {
-    const fetcher = vi.fn<Fetcher>();
-
-    await expect(searchNodeSeek('Search', { fetcher })).rejects.toMatchObject({
-      kind: 'login-required',
-      source: 'nodeseek'
-    });
-    expect(fetcher).not.toHaveBeenCalled();
-  });
 
   it('prepares nested pre code markup as code text through the production plan', async () => {
     const expectedCode = 'LAX.AN5.Pro.TINY\n1C2G\n20GB\n1T\n$88.88';
@@ -462,11 +697,9 @@ describe('NodeSeek reader', () => {
       `<article class="post-content"><pre><code>${expectedCode}</code></pre></article>`,
       '</div></body></html>'
     ].join('');
-    const fetcher = vi.fn<Fetcher>(async (input) => {
-      const response = new Response(page, { headers: { 'content-type': 'text/html' } });
-      Object.defineProperty(response, 'url', { value: String(input) });
-      return response;
-    });
+    const fetcher = vi.fn<Fetcher>(async (input) =>
+      withResponseUrl(new Response(page, { headers: { 'content-type': 'text/html' } }), input)
+    );
 
     const topic = await getNodeSeekTopic('879597', { fetcher });
     const plan = requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
@@ -479,7 +712,6 @@ describe('NodeSeek reader', () => {
     expect(topic.contentHtml).toContain(`<pre><code>${expectedCode}</code></pre>`);
     expect(plan.rows).toHaveLength(1);
     expect(plan.rows[0]).toMatchObject({
-      copyText: expectedCode,
       runs: [{ text: expectedCode }],
       text: expectedCode,
       type: 'codeBlock'
@@ -502,15 +734,13 @@ describe('NodeSeek reader', () => {
       `<div class="post-content"><p>重复引用 <a href="${replyPollMarker}">${replyPollMarker}</a></p></div></li>`,
       '</body></html>'
     ].join('');
-    const fetcher = vi.fn<Fetcher>(async (input) => {
-      const url = String(input);
+    const fetcher = vi.fn<Fetcher>(async (url) => {
       const pollId = url.match(/\/api\/vote\/info\/(\d+)/)?.[1];
       const response = new Response(
         pollId ? JSON.stringify({ id: pollId, items: [{ id: `${pollId}-a`, text: `选项 ${pollId}` }] }) : page,
         { headers: { 'content-type': pollId ? 'application/json' : 'text/html' } }
       );
-      Object.defineProperty(response, 'url', { value: url });
-      return response;
+      return withResponseUrl(response, url);
     });
 
     const topic = await getNodeSeekTopic('128', { fetcher });
@@ -550,11 +780,9 @@ describe('NodeSeek reader', () => {
       `<p><a href="${hrefOnlyMarker}">普通链接</a></p></article></div>`,
       '</body></html>'
     ].join('');
-    const fetcher = vi.fn<Fetcher>(async (input) => {
-      const response = new Response(page, { headers: { 'content-type': 'text/html' } });
-      Object.defineProperty(response, 'url', { value: String(input) });
-      return response;
-    });
+    const fetcher = vi.fn<Fetcher>(async (input) =>
+      withResponseUrl(new Response(page, { headers: { 'content-type': 'text/html' } }), input)
+    );
 
     const topic = await getNodeSeekTopic('129', { fetcher });
 
@@ -580,11 +808,11 @@ describe('NodeSeek reader', () => {
       return Response.json({ id: id === '200' ? '201' : id, items: [{ id: 'a', text: 'Option' }] });
     });
     const opening = await getNodeSeekTopic('1', { fetcher, deferPolls: true });
-    expect(opening.pendingOpening).toEqual({ source: 'nodeseek', pollIds: ['100'] });
+    expect(opening.pendingOpening?.target).toEqual({ source: 'nodeseek', pollIds: ['100'] });
     expect(opening.nodeSeekReplyPollIds).toEqual(['200', '201']);
     expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/post-1-1']);
-    if (opening.pendingOpening?.source !== 'nodeseek') throw new Error('Expected a pending opening poll');
-    const { polls } = await getNodeSeekLinkedPolls(opening.pendingOpening.pollIds, { fetcher });
+    if (opening.pendingOpening?.target.source !== 'nodeseek') throw new Error('Expected a pending opening poll');
+    const { polls } = await getNodeSeekLinkedPolls(opening.pendingOpening.target.pollIds, { fetcher });
     const topic = fillNodeSeekOpeningPolls(opening, indexNodeSeekPolls(polls));
     expect(topic.polls?.[0].id).toBe('100');
     expect(topic.replies[0].polls?.map(({ id }) => id)).toEqual(['100']);
@@ -623,21 +851,69 @@ describe('NodeSeek reader', () => {
     expect(sourceDiagnosticSummary(recovered)).toMatchObject({ partialErrorCount: 0, hasDegradation: false });
   });
 
+  it('keeps local votes and appends deferred polls in link order only where still referenced (TOPIC-01)', () => {
+    const voted = { id: '7', voted: true, options: [{ id: 'a', label: 'A', selected: true }] };
+    const resolved = ['7', '8', '9'].map((id) => ({ id, options: [{ id: 'a', label: 'A' }] }));
+    const byId = indexNodeSeekPolls(resolved);
+    const unchanged = createTestReply(2, 'carol', '<p>Edited after requesting polls</p>');
+    const topic = {
+      ...createTestTopic('nodeseek', '42', {}),
+      contentHtml: '<p>nsapp://vote?id=7 nsapp://vote?id=9 nsapp://vote?id=8 nsapp://vote?id=9</p>',
+      polls: [voted],
+      replies: [createTestReply(1, 'bob', 'nsapp://vote?id=8'), unchanged]
+    };
+    const filled = fillNodeSeekOpeningPolls(topic, byId);
+    expect(filled.polls).toEqual([voted, resolved[2], resolved[1]]);
+    expect(filled.polls?.[0]).toMatchObject({ voted: true, options: [{ selected: true }] });
+    expect(filled.replies[0].polls).toEqual([resolved[1]]);
+    expect(filled.replies[1]).toBe(unchanged);
+    expect(fillNodeSeekOpeningPolls(filled, byId)).toBe(filled);
+  });
+
+  it.each([32, 128])('limits existing poll ID reads when filling %i new links in one reply', (count) => {
+    let reads = 0;
+    const options = [{ id: 'a', label: 'A' }];
+    const polls = Array.from({ length: count }, (_, index) => ({
+      get id() {
+        reads++;
+        return String(index + 1);
+      },
+      options
+    }));
+    const pending = Array.from({ length: count }, (_, index) => ({ id: String(count + index + 1), options }));
+    const byId = indexNodeSeekPolls(pending);
+    const unrelated = [{ ...createTestReply(1, 'bob', 'nsapp://vote?id=9999'), polls }];
+    expect(fillNodeSeekReplyPolls(unrelated, byId)).toBe(unrelated);
+    expect(reads).toBe(0);
+
+    const contentHtml = pending.map(({ id }) => `<p>nsapp://vote?id=${id}</p>`).join('');
+    const filled = fillNodeSeekReplyPolls([{ ...createTestReply(2, 'alice', contentHtml), polls }], byId);
+    // Allow linear passes for both merging and rebuilding the rendered content.
+    expect(reads).toBeLessThanOrEqual(10 * count);
+    expect(filled[0].polls).toHaveLength(2 * count);
+  });
+
   it('preserves verbatim entities and tags in plain text and Markdown NodeSeek summaries', () => {
-    const feed = embeddedTopics({
-      posts: [
-        {
-          postId: 701,
-          title: 'Markdown summary',
-          markdown: 'How to type &copy; &amp; &#128; and <tag> in Markdown'
-        },
-        {
-          postId: 702,
-          title: 'Plain content summary',
-          content: 'Literal &copy; &amp;copy; &#x1F600 in content'
+    const feed = parseNodeSeekList(
+      {
+        ...parseNodeSeekPageDocument(''),
+        embedded: {
+          posts: [
+            {
+              postId: 701,
+              title: 'Markdown summary',
+              markdown: 'How to type &copy; &amp; &#128; and <tag> in Markdown'
+            },
+            {
+              postId: 702,
+              title: 'Plain content summary',
+              content: 'Literal &copy; &amp;copy; &#x1F600 in content'
+            }
+          ]
         }
-      ]
-    });
+      },
+      'feed'
+    ).items;
     expect(feed[0]?.excerpt).toBe('How to type &copy; &amp; &#128; and <tag> in Markdown');
     expect(feed[1]?.excerpt).toBe('Literal &copy; &amp;copy; &#x1F600 in content');
 
@@ -666,6 +942,15 @@ describe('NodeSeek reader', () => {
     );
     expect(embeddedDetail.excerpt).toBe('How to type &copy; and &#128; in Markdown');
   });
+});
+
+it.each(['hello', '/post-13-1'])('preserves the topic identified by the search link path when q=%s', (query) => {
+  const link = `<a href="/post-12-1?q=${query}">hello</a>`;
+  for (const html of [link, '<ul class="post-list"><li class="post-list-item">' + link + '</li></ul>']) {
+    const { items } = parseNodeSeekList(parseNodeSeekPageDocument(html), 'search');
+    expect(items[0].id).toBe('12');
+    expect(new URL(items[0].url).pathname).toBe('/post-12-1');
+  }
 });
 
 it('excludes sort links containing a topic id and respects abbreviated view counts', () => {

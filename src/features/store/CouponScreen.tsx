@@ -30,7 +30,7 @@ function CouponDetail({ token, digest }: { token: string; digest: string }) {
   const { styles } = useReaderThemeStyles(createPersonalStyles);
   const { active, queryKey, gateway, status, user, open, connect, isCurrent } = useStore();
   const { run, pending } = usePersonalWrite();
-  const [receipt, setReceipt] = useState<'confirmed' | 'unknown'>();
+  const [claim, setClaim] = useState<{ buyer: string; campaign: string; result: 'confirmed' | 'unknown' }>();
   const query = useQuery({
     queryKey: [...queryKey, 'coupons', 'detail', digest],
     queryFn: ({ signal }) => gateway.coupon(token, signal),
@@ -39,11 +39,11 @@ function CouponDetail({ token, digest }: { token: string; digest: string }) {
     refetchOnMount: true
   });
   const coupon = query.data;
+  const receipt = claim && claim.buyer === user?.uid && claim.campaign === coupon?.id ? claim.result : undefined;
   async function refresh() {
     if (!isCurrent()) return;
     const result = await query.refetch({ cancelRefetch: false });
-    if (isCurrent() && receipt === 'unknown' && result.isSuccess && result.data.claimed === false)
-      setReceipt(undefined);
+    if (isCurrent() && receipt === 'unknown' && result.isSuccess && result.data.claimed === false) setClaim(undefined);
   }
   if (!coupon) {
     return query.error ? (
@@ -104,11 +104,11 @@ function CouponDetail({ token, digest }: { token: string; digest: string }) {
               run({
                 id: coupon.id,
                 send: async (signal) => {
-                  const result = await gateway.claimCoupon(token, signal);
+                  const result = await gateway.claimCoupon(token, coupon.id, signal);
                   return result.alreadyClaimed ? '已领取过这张优惠券' : '已领取优惠券';
                 },
                 invalidate: [['coupons']],
-                onResult: setReceipt,
+                onResult: (result) => setClaim({ buyer: user.uid, campaign: coupon.id, result }),
                 unknown: '领取结果待核对'
               });
             }}

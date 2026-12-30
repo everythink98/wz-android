@@ -15,18 +15,6 @@ index 6efbf57..e8243e7 100644
    validAttributes: {
      decelerationRate: true,
      disableIntervalMomentum: true,
-diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js b/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js
-index 5c7974f..ab29a85 100644
---- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js
-+++ b/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js
-@@ -623,6 +623,7 @@ type ScrollViewBaseProps = Readonly<{
-    * Fires at most once per frame during scrolling.
-    */
-   onScroll?: ?(event: ScrollEvent) => void,
-+  onScrollCorrection?: ?(event: ScrollEvent) => void,
-   /**
-    * Called when the user begins to drag the scroll view.
-    */
 diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js
 index eeee1a6..8676cb5 100644
 --- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js
@@ -41,18 +29,6 @@ index eeee1a6..8676cb5 100644
            topScrollBeginDrag: {
              registrationName: 'onScrollBeginDrag',
            },
-diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
-index 6762a52..9eb976c 100644
---- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
-+++ b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
-@@ -53,6 +53,7 @@ export type ScrollViewNativeProps = Readonly<{
-   onMomentumScrollBegin?: ?(event: ScrollEvent) => void,
-   onMomentumScrollEnd?: ?(event: ScrollEvent) => void,
-   onScroll?: ?(event: ScrollEvent) => void,
-+  onScrollCorrection?: ?(event: ScrollEvent) => void,
-   onScrollBeginDrag?: ?(event: ScrollEvent) => void,
-   onScrollEndDrag?: ?(event: ScrollEvent) => void,
-   onScrollToTop?: (event: ScrollEvent) => void,
 diff --git a/node_modules/react-native/Libraries/Image/Image.android.js b/node_modules/react-native/Libraries/Image/Image.android.js
 index ff7c94c..62f2143 100644
 --- a/node_modules/react-native/Libraries/Image/Image.android.js
@@ -77,33 +53,28 @@ index ff7c94c..62f2143 100644
    if (onLoad != null) {
      nativeProps.shouldNotifyLoadEvents = true;
      nativeProps.onLoad = onLoad;
-diff --git a/node_modules/react-native/Libraries/ReactNative/UIManager.js b/node_modules/react-native/Libraries/ReactNative/UIManager.js
-index a97c6a7..8db3c20 100644
---- a/node_modules/react-native/Libraries/ReactNative/UIManager.js
-+++ b/node_modules/react-native/Libraries/ReactNative/UIManager.js
-@@ -23,8 +23,16 @@ const UIManagerImpl: UIManagerJSInterface =
-     ? require('./BridgelessUIManager').default
-     : require('./PaperUIManager').default;
- 
-+interface UIManagerPublicInterface extends UIManagerJSInterface {
-+  readonly dispatchViewManagerCommand: (
-+    reactTag: number,
-+    commandName: number | string,
-+    commandArgs?: Array<any>,
-+  ) => void;
-+}
-+
- // $FlowFixMe[cannot-spread-interface]
--const UIManager: UIManagerJSInterface = {
-+const UIManager: UIManagerPublicInterface = {
-   ...UIManagerImpl,
-   /**
-    * Determines the location on screen, width, and height of the given view and
 diff --git a/node_modules/react-native/ReactAndroid/build.gradle.kts b/node_modules/react-native/ReactAndroid/build.gradle.kts
-index 8942123..0bed867 100644
+index 8942123..316b2b7 100644
 --- a/node_modules/react-native/ReactAndroid/build.gradle.kts
 +++ b/node_modules/react-native/ReactAndroid/build.gradle.kts
-@@ -741,6 +741,7 @@ dependencies {
+@@ -712,6 +712,16 @@ tasks.withType<KotlinCompile>().configureEach {
+   exclude("com/facebook/react/fabric/FabricMountingManagerTestHelper.kt")
+ }
+ 
++// AGP 9.2.1 can mark Prefab up to date after another variant replaced its descriptor.
++// Consumers then see header-only targets for jsi and reactnative.
++tasks.configureEach {
++  if (name == "prefabDebugConfigurePackage" || name == "prefabReleaseConfigurePackage") {
++    val variant = if (name == "prefabDebugConfigurePackage") "debug" else "release"
++    inputs.property("requestedAbis", reactNativeArchitectures())
++    outputs.file(layout.buildDirectory.file("intermediates/prefab_package_configuration/prefab_publication.json/$variant"))
++  }
++}
++
+ dependencies {
+   api(libs.androidx.appcompat)
+   api(libs.androidx.appcompat.resources)
+@@ -741,6 +751,7 @@ dependencies {
    compileOnly(project(":packages:react-native:ReactAndroid:hermes-engine"))
  
    implementation(libs.androidx.collection)
@@ -120,7 +91,7 @@ index 0000000..c1e7c95
 +# Hermes defines _WINDOWS before project() loads the Android toolchain on Windows hosts.
 +remove_definitions(-D_WINDOWS)
 diff --git a/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts b/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts
-index 0a1ea2a..4d30bfc 100644
+index 0a1ea2a..c5f457d 100644
 --- a/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts
 +++ b/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts
 @@ -6,13 +6,22 @@
@@ -148,7 +119,7 @@ index 0a1ea2a..4d30bfc 100644
  }
  
  group = "com.facebook.react"
-@@ -98,30 +107,88 @@ val prefabHeadersDir = File("$buildDir/prefab-headers")
+@@ -98,30 +107,87 @@ val prefabHeadersDir = File("$buildDir/prefab-headers")
  // We inject the JSI directory used inside the Hermes build with the -DJSI_DIR config.
  val jsiDir = File(reactNativeRootDir, "ReactCommon/jsi")
  
@@ -249,12 +220,11 @@ index 0a1ea2a..4d30bfc 100644
 -          // We flatten the unzip as the tarball contains a `facebook-hermes-<SHA>`
 -          // folder at the top level.
 -          if (this.path.startsWith("facebook-hermes-")) {
-+          // We flatten both current and cached legacy Hermes archive roots.
-+          if (this.path.startsWith("facebook-hermes-") || this.path.startsWith("meta-hermes-")) {
++          if (this.path.startsWith("meta-hermes-")) {
              this.path = this.path.substringAfter("/")
            }
          }
-@@ -158,7 +225,7 @@ fun configureBuildForHermesCommandLineArgs(
+@@ -158,7 +224,7 @@ fun configureBuildForHermesCommandLineArgs(
        ".",
        "-B",
        hermesBuildDir.toString(),
@@ -263,7 +233,7 @@ index 0a1ea2a..4d30bfc 100644
        "-DCMAKE_BUILD_TYPE=Release",
    )
    if (enableDebugger) {
-@@ -337,11 +404,12 @@ android {
+@@ -337,11 +403,12 @@ android {
              "--log-level=ERROR",
              "-Wno-dev",
              "-DHERMES_IS_ANDROID=True",
@@ -277,7 +247,7 @@ index 0a1ea2a..4d30bfc 100644
              "-DHERMES_BUILD_SHARED_JSI=True",
              "-DHERMES_RELEASE_VERSION=for RN ${version}",
              "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=True",
-@@ -437,6 +505,14 @@ android {
+@@ -437,6 +504,14 @@ android {
    prefab { create("hermesvm") { headers = prefabHeadersDir.absolutePath } }
  }
  
@@ -517,6 +487,18 @@ index b868109..6c7fab3 100644
    }
  
    @ReactMethod
+diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/modules/network/ProgressRequestBody.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/modules/network/ProgressRequestBody.kt
+index 24d677a..c91af6c 100644
+--- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/modules/network/ProgressRequestBody.kt
++++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/modules/network/ProgressRequestBody.kt
+@@ -60,6 +60,6 @@ internal class ProgressRequestBody(
+           @Throws(IOException::class)
+           override fun write(data: ByteArray, offset: Int, byteCount: Int) {
+-            super.write(data, offset, byteCount)
++            out.write(data, offset, byteCount)
+             count += byteCount.toLong()
+             sendProgressUpdate()
+           }
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/uimanager/drawable/CompositeBackgroundDrawable.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/uimanager/drawable/CompositeBackgroundDrawable.kt
 index c790234..9eaff26 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/uimanager/drawable/CompositeBackgroundDrawable.kt
@@ -1068,7 +1050,7 @@ index cca66c7..c47fa59 100644
 +  }
  }
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.kt
-index 289cd05..a99e7d8 100644
+index 289cd05..fe4c00c 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.kt
 @@ -443,6 +443,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
@@ -1087,7 +1069,7 @@ index 289cd05..a99e7d8 100644
      if (DEBUG_MODE) {
        FLog.i(TAG, "onScrollChanged[%d] x %d y %d oldx %d oldy %d", id, x, y, oldX, oldY)
      }
-@@ -1499,8 +1501,17 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -1499,8 +1501,12 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
  
    /** Scrolls to a new position preserving any momentum scrolling animation. */
    override fun scrollToPreservingMomentum(x: Int, y: Int) {
@@ -1097,18 +1079,13 @@ index 289cd05..a99e7d8 100644
 +  }
 +
 +  override fun scrollToPreservingMomentum(x: Int, y: Int, recordCorrection: Boolean) {
-+    reactScrollViewScrollState.applyingOffsetCorrection = recordCorrection
-+    try {
-+      scrollTo(x, y)
-+    } finally {
-+      reactScrollViewScrollState.applyingOffsetCorrection = false
-+    }
++    reactScrollViewScrollState.withOffsetCorrection(recordCorrection) { scrollTo(x, y) }
 +    recreateFlingAnimation(if (recordCorrection) scrollX else x, Int.MAX_VALUE)
    }
  
    protected open fun restoreScrollTo(x: Int, y: Int) {
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.kt
-index b284e24..60dd76b 100644
+index b284e24..2c541ce 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.kt
 @@ -409,6 +409,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
@@ -1127,7 +1104,7 @@ index b284e24..60dd76b 100644
      Systrace.beginSection(Systrace.TRACE_TAG_REACT, "ReactNestedScrollView.onScrollChanged")
      try {
        super.onScrollChanged(x, y, oldX, oldY)
-@@ -1179,8 +1181,17 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -1179,8 +1181,12 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
    }
  
    override fun scrollToPreservingMomentum(x: Int, y: Int) {
@@ -1137,12 +1114,7 @@ index b284e24..60dd76b 100644
 +  }
 +
 +  override fun scrollToPreservingMomentum(x: Int, y: Int, recordCorrection: Boolean) {
-+    reactScrollViewScrollState.applyingOffsetCorrection = recordCorrection
-+    try {
-+      scrollTo(x, y)
-+    } finally {
-+      reactScrollViewScrollState.applyingOffsetCorrection = false
-+    }
++    reactScrollViewScrollState.withOffsetCorrection(recordCorrection) { scrollTo(x, y) }
 +    recreateFlingAnimation(if (recordCorrection) scrollY else y)
    }
  
@@ -1160,7 +1132,7 @@ index d5a3740..44b3cdd 100644
              mapOf("registrationName" to "onScrollBeginDrag"),
          getJSEventName(ScrollEventType.END_DRAG) to mapOf("registrationName" to "onScrollEndDrag"),
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
-index b553f6af..5e3bc87e 100644
+index b553f6a..1e052d9 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
 @@ -187,6 +187,9 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
@@ -1259,7 +1231,7 @@ index b553f6af..5e3bc87e 100644
      }
  
      if (action == MotionEvent.ACTION_DOWN) {
-@@ -1171,8 +1204,17 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -1171,8 +1204,12 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
    }
  
    override fun scrollToPreservingMomentum(x: Int, y: Int) {
@@ -1269,18 +1241,13 @@ index b553f6af..5e3bc87e 100644
 +  }
 +
 +  override fun scrollToPreservingMomentum(x: Int, y: Int, recordCorrection: Boolean) {
-+    reactScrollViewScrollState.applyingOffsetCorrection = recordCorrection
-+    try {
-+      scrollTo(x, y)
-+    } finally {
-+      reactScrollViewScrollState.applyingOffsetCorrection = false
-+    }
++    reactScrollViewScrollState.withOffsetCorrection(recordCorrection) { scrollTo(x, y) }
 +    recreateFlingAnimation(if (recordCorrection) scrollY else y)
    }
  
    private fun isContentReady(): Boolean {
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt
-index e6e0660..46378ce 100644
+index e6e0660..8321d5f 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt
 @@ -110,6 +110,11 @@ public object ReactScrollViewHelper {
@@ -1352,14 +1319,24 @@ index e6e0660..46378ce 100644
        /** Get true if the previous animation was canceled */
        var isCanceled: Boolean = false,
        /** Get true if previous animation was finished */
-@@ -670,6 +689,15 @@ public object ReactScrollViewHelper {
+@@ -670,6 +689,25 @@ public object ReactScrollViewHelper {
        /** Get true if the component submitted the state through user scrolling */
        var isUpdatedByScroll: Boolean = false,
    ) {
 +    internal var correctionCycleId = 0L
 +    internal var correctionRequestId = 0L
 +    internal var correctionReason: String? = null
-+    public var applyingOffsetCorrection: Boolean = false
++    internal var applyingOffsetCorrection: Boolean = false
++      private set
++
++    internal inline fun withOffsetCorrection(record: Boolean, scroll: () -> Unit) {
++      applyingOffsetCorrection = record
++      try {
++        scroll()
++      } finally {
++        applyingOffsetCorrection = false
++      }
++    }
 +
 +    public fun recordOffsetCorrection(dx: Int, dy: Int) {
 +      if (applyingOffsetCorrection) contentOffsetCorrection.offset(dx, dy)
@@ -1368,7 +1345,7 @@ index e6e0660..46378ce 100644
      /** Set the final scroll position after scrolling animation is finished */
      public fun setFinalAnimatedPositionScroll(
          finalAnimatedPositionScrollX: Int,
-@@ -723,5 +751,9 @@ public object ReactScrollViewHelper {
+@@ -723,5 +761,9 @@ public object ReactScrollViewHelper {
      public fun reactSmoothScrollTo(x: Int, y: Int)
  
      public fun scrollToPreservingMomentum(x: Int, y: Int)

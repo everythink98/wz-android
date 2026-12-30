@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { unsignedReleaseChildEnv } from '../release-environment.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -9,7 +10,7 @@ import { forumTopicIdentity } from '../../src/domain/forum/topicLinkIdentity.cjs
 import {
   assertSameInstalledApk,
   inspectDeviceApk,
-  installDeviceApk,
+  installCheckedDeviceApk,
   readIsolatedDeviceApk
 } from '../device-apk-install.mjs';
 import { androidAdbPath } from '../android-sdk.mjs';
@@ -107,8 +108,10 @@ let output;
 let pairedTraceSha256;
 if (values.serial) {
   if (!/^emulator-\d+$/.test(values.serial)) throw new Error('A dedicated emulator serial is required');
+  const env = unsignedReleaseChildEnv(process.env, {});
   const adb = (...cmd) =>
     execFileSync(adbTool, ['-s', values.serial, ...cmd], {
+      env,
       encoding: 'utf8',
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe']
@@ -118,13 +121,16 @@ if (values.serial) {
   if (!audit.groups?.['native/' + adb('shell', 'getprop', 'ro.product.cpu.abi').trim()])
     throw new Error('Target APK does not contain the emulator ABI');
   const identities = [];
+  const root = path.resolve(import.meta.dirname, '../..');
   for (const [pkg, apk, expected] of [
     [READER, values.target, app.apkSha256],
     [TEST, values.runner, test.apkSha256]
   ]) {
     const before = readIsolatedDeviceApk(adb, pkg);
     const after =
-      before?.apkSha256 === expected ? before : installDeviceApk({ adb, pkg, apk, expected: before, allowNew: true });
+      before?.apkSha256 === expected
+        ? before
+        : installCheckedDeviceApk(root, { sha256: expected }, { adb, pkg, apk, expected: before, allowNew: !before });
     identities.push({ pkg, before, after });
   }
   writeFileSync(path.join(dest, 'installations.json'), JSON.stringify(identities));
@@ -164,14 +170,20 @@ if (values.serial) {
     const started = execFileSync(
       adbTool,
       ['-s', values.serial, 'shell', 'perfetto', '--background-wait', '--txt', '-c', '-', '-o', remoteTrace],
-      { input: config, encoding: 'utf8', windowsHide: true }
+      { env, input: config, encoding: 'utf8', windowsHide: true }
     );
     tracer = /^\s*(\d+)\s*$/m.exec(started)?.[1];
     if (!tracer) throw new Error('No owned Perfetto session ID');
   }
   let run;
   try {
-    run = spawnSync(adbTool, command, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout });
+    run = spawnSync(adbTool, command, {
+      env,
+      encoding: 'utf8',
+      windowsHide: true,
+      maxBuffer: 32 * 1024 * 1024,
+      timeout
+    });
     output = run.stdout ?? '';
     writeFileSync(path.join(dest, 'instrumentation.txt'), output + (run.stderr ?? ''));
   } finally {

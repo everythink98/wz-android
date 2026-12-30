@@ -1,5 +1,4 @@
 import { jsonTextResponse } from '../../helpers/jsonResponse';
-import './mockMessageReplySheet';
 import {
   focusedDetailTree,
   renderWithQuery,
@@ -20,7 +19,6 @@ import {
 import { describe, expect, it, jest } from '@jest/globals';
 import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
 import { focusManager } from '@tanstack/react-query';
-import { Text } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
@@ -61,18 +59,22 @@ describe('notification read lifecycle', () => {
     };
   }
 
+  function cancelFirstRead() {
+    return jest
+      .fn<NotificationGateway['markRead']>()
+      .mockImplementationOnce(
+        (_item, _detail, { signal }) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          })
+      )
+      .mockResolvedValue({ confirmed: true });
+  }
+
   it.each(['identity-pending', 'source-disabled'] as const)(
     'cancels read access during %s and permits a fresh attempt after restoration',
     async (change) => {
-      const markRead = jest
-        .fn<NotificationGateway['markRead']>()
-        .mockImplementationOnce(
-          (_item, _detail, { signal }) =>
-            new Promise((_resolve, reject) => {
-              signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-            })
-        )
-        .mockResolvedValue({ confirmed: true });
+      const markRead = cancelFirstRead();
       const { runtime, updateRuntime } = await renderReadLifecycle(markRead);
       await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
       await actAndWait(() =>
@@ -91,15 +93,7 @@ describe('notification read lifecycle', () => {
   );
 
   it('retries a canceled read on returning to the same detail instance and keeps confirmation', async () => {
-    const markRead = jest
-      .fn<NotificationGateway['markRead']>()
-      .mockImplementationOnce(
-        (_item, _detail, { signal }) =>
-          new Promise((_resolve, reject) => {
-            signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-          })
-      )
-      .mockResolvedValue({ confirmed: true });
+    const markRead = cancelFirstRead();
     const { navigation, runtime } = await renderReadLifecycle(markRead);
     await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
     await act(async () => navigation.navigate('Other'));
@@ -354,32 +348,25 @@ describe('notification read lifecycle', () => {
       await act(async () => focusManager.setFocused(true));
       await act(async () => jest.advanceTimersByTimeAsync(0));
       expect(markRead).toHaveBeenCalledTimes(1);
-      await actAndWait(() =>
-        appQueryClient.invalidateQueries({
-          queryKey: forumQueryKeys.notificationDetail({
-            source: notification.source,
-            identityKey: 'nodeseek:new-account',
-            notificationId: notification.id,
-            sessionEpoch: 0
+      const refreshDetail = () =>
+        actAndWait(() =>
+          appQueryClient.invalidateQueries({
+            queryKey: forumQueryKeys.notificationDetail({
+              source: notification.source,
+              identityKey: 'nodeseek:new-account',
+              notificationId: notification.id,
+              sessionEpoch: 0
+            })
           })
-        })
-      );
+        );
+      await refreshDetail();
       expect(markRead).toHaveBeenCalledTimes(1);
       const before = loadDetail.mock.calls.length;
       await pressLabels(view, '重试已读状态', '重试已读状态');
       await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
       expect(loadDetail).toHaveBeenCalledTimes(before + 1);
       const signal = markRead.mock.calls[1][2].signal;
-      await actAndWait(() =>
-        appQueryClient.invalidateQueries({
-          queryKey: forumQueryKeys.notificationDetail({
-            source: notification.source,
-            identityKey: 'nodeseek:new-account',
-            notificationId: notification.id,
-            sessionEpoch: 0
-          })
-        })
-      );
+      await refreshDetail();
       expect(signal.aborted).toBe(false);
       await actResolveAndWait(pending, () => pending.promise, { confirmed: true });
       await waitFor(() => expect(view.queryByLabelText('重试已读状态')).toBeNull());
@@ -461,29 +448,29 @@ describe('notification read lifecycle', () => {
         getLinuxDoUserAgent: () => 'test',
         getNodeSeekUserAgent: () => 'test',
         onSessionExpired: jest.fn(),
+        checkRestoredAccount: jest.fn(() => undefined),
         requestAccountRecheck: jest.fn(() => undefined),
         openSource: () => true,
+        notify: jest.fn(),
         privateAccessAllowed: () => true,
         remoteReady: true,
+        sessionsReady: true,
         sessionEpochs: initialForumSessionEpochs,
         sessions
       });
       return (
-        <>
-          <Text testID="unread-total">{runtime.unreadTotal}</Text>
-          <NotificationRouteRuntimeProvider value={{ ...routeRuntime(runtime.gateway), ...runtime }}>
-            <NavigationContainer ref={navigationRef}>
-              <FocusTestStack.Navigator initialRouteName="Other">
-                <FocusTestStack.Screen name="Other">{() => null}</FocusTestStack.Screen>
-                <FocusTestStack.Screen name="NotificationDetail">
-                  {(props) => (
-                    <NotificationDetailRoute navigation={props.navigation as never} route={props.route as never} />
-                  )}
-                </FocusTestStack.Screen>
-              </FocusTestStack.Navigator>
-            </NavigationContainer>
-          </NotificationRouteRuntimeProvider>
-        </>
+        <NotificationRouteRuntimeProvider value={{ ...routeRuntime(runtime.gateway), ...runtime }}>
+          <NavigationContainer ref={navigationRef}>
+            <FocusTestStack.Navigator initialRouteName="Other">
+              <FocusTestStack.Screen name="Other">{() => null}</FocusTestStack.Screen>
+              <FocusTestStack.Screen name="NotificationDetail">
+                {(props) => (
+                  <NotificationDetailRoute navigation={props.navigation as never} route={props.route as never} />
+                )}
+              </FocusTestStack.Screen>
+            </FocusTestStack.Navigator>
+          </NavigationContainer>
+        </NotificationRouteRuntimeProvider>
       );
     }
     const nodeSeekUnreadKey = forumQueryKeys.notificationSnapshot({
@@ -494,7 +481,9 @@ describe('notification read lifecycle', () => {
     const view = await renderWithQuery(<Harness />);
     try {
       await waitFor(() => expect(linuxDoSignals).toHaveLength(1));
-      await waitFor(() => expect(view.getByTestId('unread-total').props.children).toBe(2));
+      await waitFor(() =>
+        expect(appQueryClient.getQueryData(nodeSeekUnreadKey)).toMatchObject({ snapshot: { total: 2 } })
+      );
       expect(linuxDoSignals[0]?.aborted).toBe(false);
       await act(async () =>
         navigationRef.navigate('NotificationDetail', {
@@ -509,7 +498,14 @@ describe('notification read lifecycle', () => {
       expect(linuxDoSignals).toHaveLength(1);
       expect(linuxDoSignals[0]?.aborted).toBe(false);
       await actResolveAndWait(linuxDoSnapshot, () => linuxDoSnapshot.promise, linuxDoUnread(4));
-      await waitFor(() => expect(view.getByTestId('unread-total').props.children).toBe(5));
+      const linuxDoUnreadKey = forumQueryKeys.notificationSnapshot({
+        source: 'linuxdo',
+        identityKey: 'linuxdo:42',
+        sessionEpoch: 0
+      });
+      await waitFor(() =>
+        expect(appQueryClient.getQueryData(linuxDoUnreadKey)).toMatchObject({ snapshot: { total: 4 } })
+      );
     } finally {
       linuxDoSnapshot.resolve(linuxDoUnread(4));
       await view.unmount();

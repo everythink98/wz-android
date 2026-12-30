@@ -1,939 +1,781 @@
-import { accountStatusUrl } from '@/domain/forum/sourceUrls';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { recordStartupPhase } from '@/platform/diagnostics/startupTiming';
-import { CancelledError, useQuery } from '@tanstack/react-query';
-import { isCanceledRequest } from '@/platform/network/errors';
+import { useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { sessionSources, sourceCatalog, type SessionSource as Site } from '@/domain/forum/sourceCatalog';
 import {
+  accountCheck,
   accountSessionIdentityKey,
   accountSessionSnapshotFromEvent,
   accountSessionSnapshotFromObservation,
   createAccountSessionSnapshot,
   createAccountSessionViewModel,
-  type AccountSessionSnapshot,
+  type AccountSessionSnapshot as Snapshot,
   type AccountStatusObservation,
   type ScopedSiteSessionEvent,
   type SiteSessionViewModels
 } from '@/domain/session/siteSessionState';
-import { rejectUnauthorizedResponse, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
-import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
-import { readAccountStatus } from '@/sources/accountRead';
-import { accountQueryKeys, appQueryClient } from '@/platform/query/serverState';
-import {
-  readManagedCookieHeader as readManagedCookieHeaderFromNative,
-  type ManagedCookieReadResult
-} from '@/platform/network/managedCookies';
-import { getCachedAccountSnapshot } from './accountSessionSnapshot';
-import { cancelForumSourceQueries, removeUnconfirmedForumSourceQueries } from './sessionQueryOwnership';
-import { sessionSources, sourceCatalog, type SessionSource } from '@/domain/forum/sourceCatalog';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { initializeRef } from '@/ui/hooks/initializeRef';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import {
-  loadPendingAccountMigrations,
-  loadAccountSessionSnapshot,
-  savePendingAccountMigrations,
-  saveAccountSessionSnapshot
-} from '@/platform/storage/accountSessionStore';
 import {
   beginDiagnosticTrace,
   finishDiagnosticTrace,
-  hintDiagnosticOutcome,
   markDiagnosticStage,
   withDiagnosticFetcher
 } from '@/platform/diagnostics/diagnostics';
+import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
+import { cookieNamesFromHeader } from '@/platform/network/cookieHeaderNames';
+import { errorMessage, isCanceledRequest } from '@/platform/network/errors';
+import { observeManagedLogin, readManagedCookieHeader } from '@/platform/network/managedCookies';
+import type { Fetcher } from '@/platform/network/request';
+import { CancelledError, type QueryClient } from '@tanstack/react-query';
 import {
-  normalizeDiagnosticReason,
-  type DiagnosticFields,
-  type DiagnosticOutcome,
-  type DiagnosticTrace
-} from '@/platform/diagnostics/diagnosticPolicy';
+  AccountSessionWritePendingError,
+  loadAccountSessionSnapshot,
+  loadPendingAccountMigrations,
+  saveAccountSessionSnapshot,
+  savePendingAccountMigrations
+} from '@/platform/storage/accountSessionStore';
+import { readAccountStatus } from '@/sources/accountRead';
+import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
+import { removeUnconfirmedForumSourceQueries } from './sessionQueryOwnership';
+import { nodeSeekLoginCookies } from './accountSessionSnapshot';
 
-type RefreshAccountStatusOptions = {
-  silent?: boolean;
-  onSiteChecked?: (site: SessionSource) => void | Promise<unknown>;
-  reconcile: (source: SessionSource) => Promise<AccountReconcileResult>;
-};
-type StatusSource = SessionSource;
-type SnapshotUpdater = (current: AccountSessionSnapshot) => AccountSessionSnapshot;
-type RestoredAccountRecords = {
-  owner: AbortSignal;
-  pendingMigrations: readonly SessionSource[];
-  stored: readonly (readonly [SessionSource, AccountSessionSnapshot | null])[];
-  trace: DiagnosticTrace;
-};
-type AccountRestoreRun = { owner: AbortSignal; promise: Promise<void>; cancel: () => void };
-type AccountRestoreState =
-  | { kind: 'reading'; records: RestoredAccountRecords | null }
-  | { kind: 'failed'; records: null }
-  | { kind: 'loaded'; records: RestoredAccountRecords }
-  | { kind: 'restoring' | 'resuming'; records: RestoredAccountRecords; run: AccountRestoreRun }
-  | { kind: 'ready'; records: RestoredAccountRecords; run: AccountRestoreRun };
-
-type AccountProbeState =
-  | { kind: 'idle'; generation: number }
-  | {
-      kind: 'running';
-      generation: number;
-      controller: AbortController;
-      promise: Promise<AccountReconcileResult>;
-      policy: {
-        publishAnonymous: boolean;
-        afterHandoff: boolean;
-        protectedRead: boolean;
-        foreground: boolean;
-        clearingLogout: boolean;
-      };
-      surfaceGeneration: number;
-      trace: DiagnosticTrace;
-    };
-
-const ACCOUNT_SESSION_MIGRATION_TIMEOUT_MS = 5_000;
-
-async function readStoredSite(source: StatusSource, signal: AbortSignal) {
-  try {
-    return await withAbortableTimeout(() => loadAccountSessionSnapshot(source), { signal, timeoutMs: 5000 });
-  } catch {
-    return { ...createAccountSessionSnapshot(source), restoreFailed: true as const };
-  }
-}
-
-function abortRunningProbe(
-  source: StatusSource,
-  probe: Extract<AccountProbeState, { kind: 'running' }>,
-  reason: DiagnosticFields['reason'] = 'superseded'
-) {
-  probe.controller.abort();
-  finishDiagnosticTrace(probe.trace, 'stale', { source, reason });
-}
-
-function commitAccountSnapshot(source: StatusSource, update: SnapshotUpdater) {
-  // setQueryData runs the updater synchronously. Keep both snapshots before structural sharing.
-  let change!: { previous: AccountSessionSnapshot; next: AccountSessionSnapshot };
-  appQueryClient.setQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source), (current) => {
-    const previous = current || createAccountSessionSnapshot(source);
-    const next = update(previous);
-    change = { previous, next };
-    return next;
-  });
-  return change;
-}
-
-const stopVerifying: SnapshotUpdater = (snapshot) => {
-  if (snapshot.status === 'verifying' || snapshot.status === 'authorizing')
-    return accountSessionSnapshotFromEvent(snapshot, {
-      type: 'recovery-failed',
-      message: snapshot.lastError || '本次验证未完成，请重试。'
-    });
-  return { ...snapshot, isVerifying: false };
-};
-
-function hasAuthoritativeObservedIdentity(source: StatusSource, observed: AccountSessionSnapshot, failed?: boolean) {
-  if (observed.site !== source || observed.identityTrust === 'unknown') return false;
-  if (observed.identityTrust === 'none') return observed.site !== 'linuxdo' || !failed;
-  return accountSessionIdentityKey(observed) !== `${observed.site}:anonymous`;
-}
-
-function isIncompleteStatus(result: AccountReconcileResult) {
-  return result.status === 'unknown' || result.status === 'stale' || Boolean(result.partial);
-}
-
-// A failed snapshot write counts once in diagnostics, even if the identity check also failed.
-// It does not turn a confirmed identity into a failed refresh in the UI.
-function reconciliationErrors(
-  results: readonly (AccountReconcileResult | null)[],
-  persistenceFailures: WeakSet<AccountReconcileResult>
-) {
-  let errorCount = 0;
-  let storageError = false;
-  for (const result of results) {
-    if (!result) continue;
-    const writeFailed = persistenceFailures.has(result);
-    if (writeFailed) storageError = true;
-    if (writeFailed || isIncompleteStatus(result)) errorCount++;
-  }
-  return { errorCount, storageError };
-}
-
-type AccountActivity = 'logout' | 'handoff' | 'restore-failed' | 'restore-retrying' | undefined;
-function useAccountSessionViewModel(source: StatusSource, activity: AccountActivity) {
-  const { data: snapshot } = useQuery({
-    enabled: false,
-    initialData: () => createAccountSessionSnapshot(source),
-    queryFn: async () => createAccountSessionSnapshot(source),
-    queryKey: accountQueryKeys.snapshot(source)
-  });
-  return useMemo(() => {
-    const view = createAccountSessionViewModel(snapshot);
-    if (!activity) return view;
-    if (activity === 'restore-retrying')
-      return createAccountSessionViewModel({ ...snapshot, restoreFailed: true, isVerifying: true });
-    if (activity === 'restore-failed') return createAccountSessionViewModel({ ...snapshot, restoreFailed: true });
-    if (activity === 'logout')
-      return { ...view, loggingOut: true as const, hasConfirmedAccount: false, summaryLabel: '退出中' };
-    return createAccountSessionViewModel({ ...snapshot, handoffPending: true });
-  }, [snapshot, activity]);
-}
-
-export function useAccountStatusController({
-  accountActivity,
-  isSessionTransitionPending,
-  isSourceIdentityReady,
-  enabledSources,
-  enabledSourcesReady,
-  getLinuxDoUserAgent,
-  fetcher,
-  getNodeSeekUserAgent,
-  notify,
-  onAccountStatusChanged,
-  onNodeSeekHomepage,
-  readManagedCookieHeader = readManagedCookieHeaderFromNative
-}: {
-  accountActivity: (source: StatusSource) => AccountActivity;
-  isSessionTransitionPending: (source: StatusSource) => boolean;
-  isSourceIdentityReady: (source: StatusSource) => boolean;
-  enabledSources: readonly StatusSource[];
+type Result = AccountReconcileResult & { persisted?: boolean };
+type Activity = 'logout' | 'handoff' | 'restore-failed' | 'restore-retrying' | undefined;
+type Inputs = {
+  appActive?: boolean;
+  restoreNetwork?: string | null;
+  accountActivity(site: Site): Activity;
+  isSessionTransitionPending(site: Site): boolean;
+  isSourceIdentityReady(site: Site): boolean;
+  enabledSources: readonly Site[];
   enabledSourcesReady: boolean;
-  getLinuxDoUserAgent: () => string;
+  initialIdentitiesReady?: boolean;
+  getLinuxDoUserAgent(): string;
+  getNodeSeekUserAgent(): string;
   fetcher: Fetcher;
-  getNodeSeekUserAgent: () => string;
-  notify: (message: string) => void;
-  onAccountStatusChanged: (source: StatusSource) => void;
-  onNodeSeekHomepage: (overview: NonNullable<AccountStatusObservation['nodeSeekHomepage']>) => void;
-  readManagedCookieHeader?: (exactUrl: string) => Promise<ManagedCookieReadResult>;
-}) {
-  const enabledInCatalogOrder = useMemo(
-    () => sessionSources.filter((source) => enabledSources.includes(source)),
-    [enabledSources]
-  );
-  const enabledSourcesRef = useCommittedRef(enabledInCatalogOrder);
-  const lifetimeRef = useRef<AbortController>(null);
-  initializeRef(lifetimeRef, () => new AbortController());
+  notify(message: string): void;
+  onAccountStatusChanged(site: Site): void;
+  onNodeSeekHomepage(overview: NonNullable<AccountStatusObservation['nodeSeekHomepage']>): void;
+  readManagedCookieHeader?: CookieReader;
+};
+type CookieReader = NonNullable<Parameters<typeof readAccountStatus>[1]['readManagedCookieHeader']>;
+type ProbeOptions = {
+  initialRestore?: boolean;
+  previousLinuxDoAccount?: string;
+  publishAnonymous?: boolean;
+  yaohuoIdentityOnly?: boolean;
+  foreground?: boolean;
+  signal?: AbortSignal;
+  isCurrent?(): boolean;
+  surfaceGeneration?: number;
+  parentTraceId?: string;
+  beforeProbe?(): Promise<void>;
+  clearPendingLogout?(owns: () => boolean): Promise<boolean>;
+  prepareReadRecheck?(): { ready: Promise<void>; release(): Promise<void> };
+};
+type Refresh = { reconcile(site: Site): Promise<Result>; onSiteChecked?(site: Site): void | Promise<unknown> };
+type Check = {
+  phase: 'reading' | 'applying';
+  options: ProbeOptions;
+  trace: DiagnosticTrace;
+  controller: AbortController;
+  result: Promise<Result>;
+  login?: ReturnType<typeof observeManagedLogin>;
+};
+type Work =
+  | { phase: 'idle' }
+  | { phase: 'interrupted' }
+  | { phase: 'waiting-network'; network: Inputs['restoreNetwork']; failed: Snapshot }
+  | { phase: 'retry-ready'; lastError?: string }
+  | { phase: 'opening'; generation?: number }
+  | { phase: 'clearing' }
+  | { phase: 'checking'; check: Check };
+type Restore =
+  | { phase: 'pending' }
+  | { phase: 'loaded'; record: Snapshot | null; baseline: Snapshot }
+  | { phase: 'failed' }
+  | { phase: 'ready' }
+  | { phase: 'migrating'; controller: AbortController };
+type Account = { snapshot: Snapshot; work: Work; restore: Restore };
+type Startup = {
+  trace: DiagnosticTrace;
+  pending?: Set<Site>;
+  phase: 'reading' | 'applying' | 'failed' | 'complete';
+  count: number;
+  partial?: 'storage_error' | 'timeout';
+};
 
-  const nodeseek = useAccountSessionViewModel('nodeseek', accountActivity('nodeseek'));
-  const linuxdo = useAccountSessionViewModel('linuxdo', accountActivity('linuxdo'));
-  const yaohuo = useAccountSessionViewModel('yaohuo', accountActivity('yaohuo'));
+const stale = { status: 'stale' } as const;
+
+function interruptedSession(snapshot: Snapshot) {
+  return !!(snapshot.handoffPending || snapshot.logoutPending);
+}
+
+// An ordinary reader can wait for a closing page, but cannot relax its identity or publication checks.
+function canJoin(source: Site, active: ProbeOptions, next: ProbeOptions) {
+  return (
+    (next.surfaceGeneration === undefined || active.surfaceGeneration === next.surfaceGeneration) &&
+    active.signal === next.signal &&
+    active.previousLinuxDoAccount === next.previousLinuxDoAccount &&
+    !!active.beforeProbe === !!next.beforeProbe &&
+    !!active.clearPendingLogout === !!next.clearPendingLogout &&
+    (active.publishAnonymous !== false) === (next.publishAnonymous !== false) &&
+    (source === 'yaohuo' || !next.foreground || !!active.foreground) &&
+    (source !== 'yaohuo' || !!active.yaohuoIdentityOnly === !!next.yaohuoIdentityOnly) &&
+    (!next.prepareReadRecheck || !!active.prepareReadRecheck)
+  );
+}
+
+const migrationUrls: Record<Site, string> = {
+  linuxdo: sourceCatalog.linuxdo.baseUrl + '/session/current.json',
+  nodeseek: sourceCatalog.nodeseek.baseUrl + '/',
+  yaohuo: sourceCatalog.yaohuo.baseUrl + '/wapindex.aspx?sid=-2'
+};
+
+function migrationCandidate(site: Site, header: string) {
+  const keys =
+    site === 'nodeseek' ? nodeSeekLoginCookies : site === 'linuxdo' ? ['_t', '_forum_session'] : ['sidyaohuo'];
+  return cookieNamesFromHeader(header).some((name) => keys.includes(name));
+}
+
+function createAccountOwner(client: QueryClient) {
+  let inputs: Inputs;
+  const accounts = new Map<Site, Account>();
+  const listeners = new Set<() => void>();
+  let revision = 0;
+  let startup: Startup | undefined;
+
+  const site = (source: Site) => accounts.get(source)!;
+  const snapshot = (source: Site) => site(source).snapshot;
+  const enabled = (source: Site) => !!startup && inputs.enabledSources.includes(source);
+  const cookies = () => inputs.readManagedCookieHeader ?? readManagedCookieHeader;
+  const ready = (source: Site, value = snapshot(source), current = inputs) => {
+    const restore = site(source).restore;
+    return (
+      !!startup &&
+      current.enabledSources.includes(source) &&
+      current.isSourceIdentityReady(source) &&
+      !value.restoreFailed &&
+      restore.phase === 'ready' &&
+      !startup?.pending?.has(source)
+    );
+  };
+  function changed() {
+    ++revision;
+    listeners.forEach((listener) => listener());
+  }
+  // A host can remount in the same JS runtime after a failed save. Only that new
+  // host consults this entry when restoring. Eviction never signs out a live owner.
+  const remountKey = (source: Site) => ['account', source, 'snapshot'] as const;
+  for (const source of sessionSources) {
+    accounts.set(source, {
+      snapshot: client.getQueryData<Snapshot>(remountKey(source)) ?? createAccountSessionSnapshot(source),
+      work: { phase: 'idle' },
+      restore: { phase: 'pending' }
+    });
+  }
+
+  function publish(next: Snapshot, invalidate = false) {
+    const source = next.site;
+    const previous = snapshot(source);
+    site(source).snapshot = next;
+    client.setQueryData(remountKey(source), next);
+    if (invalidate && accountSessionIdentityKey(previous) !== accountSessionIdentityKey(next))
+      inputs.onAccountStatusChanged(source);
+    changed();
+    return snapshot(source);
+  }
+
+  function replace(source: Site, work: Work) {
+    const account = site(source);
+    const previous = account.work;
+    account.work = work;
+    if (previous.phase === 'checking') previous.check.controller.abort();
+    return () => enabled(source) && account.work === work;
+  }
+
+  function beginAccountIdentityCheck(source: Site, generation?: number) {
+    if (!enabled(source)) return;
+    replace(source, { phase: 'opening', generation });
+    publish({ ...snapshot(source), isVerifying: true, lastError: undefined });
+  }
+  function beginAccountSessionClear(source: Site) {
+    const owns = replace(source, { phase: 'clearing' });
+    if (snapshot(source).isVerifying) publish({ ...snapshot(source), isVerifying: false });
+    return owns;
+  }
+  function applyAccountSessionEvent(event: ScopedSiteSessionEvent) {
+    const { site: source, type } = event;
+    if (!enabled(source)) return false;
+    const terminal = type === 'cleared' || type === 'login-expired';
+    const owns = terminal ? replace(source, { phase: 'idle' }) : undefined;
+    const saved = publish(accountSessionSnapshotFromEvent(snapshot(source), event), terminal);
+    if (owns)
+      void saveAccountSessionSnapshot(saved, undefined, owns).catch(() => {
+        if (owns() && snapshot(source) === saved) publish({ ...saved, lastError: '本机账号记录保存失败，请重试' });
+      });
+    return true;
+  }
+  async function setLogoutPending(source: Site, pending: boolean, owns: () => boolean) {
+    if (!owns()) return false;
+    const next: Snapshot = { ...snapshot(source), logoutPending: pending ? true : undefined };
+    try {
+      if (!(await saveAccountSessionSnapshot(next, undefined, owns)) || !owns()) return false;
+    } catch (error) {
+      // A timed-out native write can still leave a pending logout on disk.
+      if (pending && error instanceof AccountSessionWritePendingError && owns())
+        publish({ ...snapshot(source), logoutPending: true });
+      throw error;
+    }
+    publish({ ...snapshot(source), logoutPending: next.logoutPending });
+    return true;
+  }
+  function settleAccountSessionHandoff(source: Site, error?: string) {
+    const current = snapshot(source);
+    publish({
+      ...current,
+      handoffPending: error ? true : undefined,
+      lastError: error ?? current.lastError,
+      isVerifying: false
+    });
+  }
+
+  async function inspect(source: Site, check: Check, owns: () => boolean): Promise<Result> {
+    const {
+      trace,
+      options,
+      controller: { signal }
+    } = check;
+    const protection = options.prepareReadRecheck?.();
+    try {
+      if (protection) await protection.ready;
+      if (!owns()) return stale;
+      if (options.beforeProbe) await options.beforeProbe();
+      if (!owns()) return stale;
+      const observed = await readAccountStatus(source, {
+        fetcher: withDiagnosticFetcher(trace, inputs.fetcher),
+        nodeSeekUserAgent: inputs.getNodeSeekUserAgent(),
+        linuxDoUserAgent: inputs.getLinuxDoUserAgent(),
+        requireLinuxDoInitialization: options.previousLinuxDoAccount !== undefined,
+        yaohuoIdentityOnly: options.yaohuoIdentityOnly,
+        foreground: options.foreground,
+        readManagedCookieHeader: check.login?.read ?? cookies(),
+        signal
+      });
+      if (!owns()) return stale;
+
+      if (observed.failed && !observed.session.currentUser) throw new Error('主站访问暂时无法确认');
+      const previous = snapshot(source);
+      let account = accountSessionSnapshotFromObservation(previous, observed);
+      if (
+        account.identityTrust === 'unknown' ||
+        observed.session.site !== source ||
+        (observed.session.currentUser && observed.session.currentUser.source !== source)
+      )
+        throw Object.assign(new Error('无法确认当前登录账号'), { reason: 'invalid_account_observation' });
+      const anonymous = !account.currentUser;
+      if (anonymous && options.publishAnonymous === false) return { status: 'anonymous', session: account };
+      if (
+        anonymous &&
+        previous.currentUser &&
+        previous.identityTrust === 'unknown' &&
+        !previous.logoutPending &&
+        !previous.handoffPending
+      ) {
+        account = { ...account, status: 'expired' };
+      }
+      // A route change can retire a pending read, but must not interrupt local
+      // logout cleanup or persistence once this session has been observed.
+      check.phase = 'applying';
+      if (anonymous && previous.logoutPending) {
+        if (!(await options.clearPendingLogout?.(owns)) || !owns()) return stale;
+        // This check owns the transition. Dispatching a separate clear would cancel it.
+        account = accountSessionSnapshotFromEvent(previous, { type: 'cleared' });
+      }
+      const former =
+        options.previousLinuxDoAccount ??
+        (previous.identityTrust === 'unknown' && !previous.currentUser
+          ? undefined
+          : accountSessionIdentityKey(previous));
+      const changedIdentity = former !== undefined && former !== accountSessionIdentityKey(account);
+      if (!anonymous && options.previousLinuxDoAccount && changedIdentity)
+        throw new Error('原登录账号已变化，请重新登录');
+      // A late logout marker can still reach disk. Keep private access closed until the check replaces it.
+      const save = (value: Snapshot) => saveAccountSessionSnapshot(value, undefined, owns).catch(() => false);
+      const settlingLogout = previous.logoutPending && !anonymous;
+      if (settlingLogout) {
+        if (!(await save(account))) throw new Error('本机退出记录未能更新，请稍后核对账号');
+        if (!owns()) return stale;
+      }
+      const committed = publish(account, changedIdentity);
+      if (previous.identityTrust === 'unknown') removeUnconfirmedForumSourceQueries(source, client);
+      if (observed.nodeSeekHomepage) inputs.onNodeSeekHomepage(observed.nodeSeekHomepage);
+      const persisted = settlingLogout || (await save(committed));
+      if (!owns()) return stale;
+      if (!persisted) publish({ ...committed, lastError: '本机账号记录保存失败，请重试' });
+      markDiagnosticStage(trace, 'persist', { didPersist: persisted });
+      return {
+        status: anonymous ? 'anonymous' : changedIdentity ? 'changed' : 'same',
+        session: committed,
+        partial: observed.failed,
+        persisted
+      };
+    } finally {
+      await protection?.release();
+    }
+  }
+
+  function isProbeRunning(source: Site) {
+    return site(source).work.phase === 'checking';
+  }
+  function restoredAccountAction(source: Site, current = snapshot(source)) {
+    if (ready(source, current) && !isProbeRunning(source) && !inputs.isSessionTransitionPending(source)) {
+      const action = accountCheck(current).action;
+      if (action !== 'initial' || inputs.restoreNetwork !== null) return action;
+    }
+  }
+  function probeAccountStatus(source: Site, options: ProbeOptions = {}): Promise<Result> {
+    const { work } = site(source);
+    const pending =
+      work.phase === 'checking' && !work.check.controller.signal.aborted && work.check.options.isCurrent?.() !== false
+        ? work.check
+        : undefined;
+    const { surfaceGeneration: generation, parentTraceId } = options;
+    const generationInUse = work.phase === 'opening' ? work.generation : pending?.options.surfaceGeneration;
+    const allowed = enabled(source) && !options.signal?.aborted && options.isCurrent?.() !== false;
+    const superseded =
+      generationInUse !== undefined && (generation !== undefined ? generation < generationInUse : !!pending);
+    if (allowed && pending && canJoin(source, pending.options, options)) {
+      markDiagnosticStage(pending.trace, 'guard', { source, reason: 'duplicate', parentTraceId });
+      return pending.result;
+    }
+    const trace = beginDiagnosticTrace('session', 'account-reconcile', {
+      source,
+      parentTraceId,
+      accountCheckTrigger:
+        generation !== undefined
+          ? 'surface-close'
+          : parentTraceId || options.prepareReadRecheck
+            ? 'read-failure'
+            : 'explicit-refresh'
+    });
+    if (!allowed || superseded) {
+      finishDiagnosticTrace(trace, 'stale', { source, reason: !enabled(source) ? 'source_disabled' : 'superseded' });
+      return Promise.resolve(stale);
+    }
+    const controller = new AbortController();
+    const check: Check = { phase: 'reading', options, controller, trace, result: Promise.resolve(stale) };
+    if (
+      options.initialRestore &&
+      accountCheck(snapshot(source)).action === 'initial' &&
+      !inputs.isSessionTransitionPending(source)
+    ) {
+      check.login = observeManagedLogin(cookies(), source);
+    }
+    const owner = replace(source, { phase: 'checking', check });
+    const owns = () => owner() && !controller.signal.aborted && options.isCurrent?.() !== false;
+    const stop = () => controller.abort();
+    options.signal?.addEventListener('abort', stop, { once: true });
+    const canceled = new Promise<typeof stale>((resolve) =>
+      controller.signal.addEventListener('abort', () => resolve(stale), { once: true })
+    );
+    const request = Promise.resolve().then(() => (owns() ? inspect(source, check, owns) : stale));
+    check.result = Promise.race([canceled, request])
+      .catch((error): Result => {
+        if (!owns() || isCanceledRequest(error) || error instanceof CancelledError) return stale;
+        return { status: 'unknown', error: errorMessage(error), errorInfo: sourceErrorFromUnknown(source, error) };
+      })
+      .then((result): Result => {
+        check.login?.finish();
+        options.signal?.removeEventListener('abort', stop);
+        if (!owns()) result = stale;
+        if (owner()) {
+          const account = site(source);
+          account.work = { phase: 'idle' };
+          if (result.status === 'unknown') {
+            const failed = accountSessionSnapshotFromEvent(account.snapshot, {
+              type: options.previousLinuxDoAccount ? 'check-failed' : 'recovery-failed',
+              message: result.error
+            });
+            // The transport can fail before Android announces the replacement network.
+            const { kind, reason } = result.errorInfo;
+            if (
+              options.initialRestore &&
+              check.phase === 'reading' &&
+              work.phase !== 'retry-ready' &&
+              kind === 'ordinary' &&
+              (reason === 'network_error' || reason === 'timeout')
+            )
+              account.work = { phase: 'waiting-network', network: inputs.restoreNetwork, failed };
+            publish(failed);
+          } else if (account.snapshot.isVerifying) {
+            // A replacement route can arrive before the failed read settles. Only
+            // the first interrupted startup check may transfer to that route.
+            if (work.phase === 'interrupted' && options.initialRestore && controller.signal.aborted)
+              account.work = { phase: 'retry-ready' };
+            // A second network change cancels the retry without arming another one.
+            const lastError =
+              options.initialRestore && work.phase === 'retry-ready' ? work.lastError : account.snapshot.lastError;
+            publish({ ...account.snapshot, isVerifying: false, lastError });
+          } else changed();
+        }
+        if (result.status === 'stale') finishDiagnosticTrace(trace, 'stale', { reason: 'superseded' });
+        else if (result.status === 'unknown')
+          finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(result.errorInfo) });
+        else if (result.persisted === false)
+          finishDiagnosticTrace(trace, 'partial', { didPersist: false, reason: 'storage_error' });
+        else finishDiagnosticTrace(trace, result.partial ? 'partial' : 'success', { didPersist: true });
+        return result;
+      });
+    publish({ ...snapshot(source), isVerifying: true, lastError: undefined });
+    return check.result;
+  }
+
+  async function refreshAccountStatus({ reconcile, onSiteChecked }: Refresh) {
+    const ordered = sessionSources.filter(enabled);
+    const trace = beginDiagnosticTrace('session', 'account-refresh');
+    const results = await Promise.all(
+      ordered.map(async (source) => {
+        try {
+          const check = await reconcile(source);
+          if (check.status === 'stale' || check.status === 'unknown' || check.partial) return 'incomplete';
+          await onSiteChecked?.(source);
+          if (check.persisted === false) return 'storage';
+        } catch {
+          return 'incomplete';
+        }
+      })
+    );
+    const failed = ordered.filter((_, index) => results[index] === 'incomplete');
+    const errorCount = results.filter(Boolean).length;
+    finishDiagnosticTrace(trace, errorCount ? 'partial' : 'success', {
+      itemCount: ordered.length,
+      errorCount,
+      reason: failed.length ? 'refresh_failed' : errorCount ? 'storage_error' : undefined
+    });
+    if (!startup) return;
+    inputs.notify(
+      failed.length
+        ? '账号状态部分刷新失败：' + failed.map((s) => sourceCatalog[s].label).join('、')
+        : errorCount
+          ? '账号状态已刷新，但本机保存失败'
+          : '账号状态已刷新'
+    );
+  }
+
+  async function loadSite(source: Site, owner: Startup) {
+    const account = site(source);
+    const baseline = account.snapshot;
+    const attempt: Restore = { phase: 'pending' };
+    account.restore = attempt;
+    try {
+      const record = await loadAccountSessionSnapshot(source);
+      if (owner !== startup || account.restore !== attempt) return;
+      account.restore = { phase: 'loaded', record, baseline };
+    } catch {
+      if (owner !== startup || account.restore !== attempt) return;
+      account.restore = baseline === account.snapshot ? { phase: 'failed' } : { phase: 'ready' };
+      owner.partial = 'storage_error';
+    }
+    advance();
+  }
+  function retryStoredSite(source: Site) {
+    return startup && site(source).restore.phase === 'failed' ? loadSite(source, startup) : Promise.resolve();
+  }
+  function beginRestore() {
+    const owner: Startup = { phase: 'reading', trace: beginDiagnosticTrace('session', 'account-restore'), count: 0 };
+    startup = owner;
+    void loadPendingAccountMigrations().then(
+      (sources) => {
+        if (owner !== startup) return;
+        owner.pending = new Set(sources);
+        owner.phase = 'applying';
+        advance();
+      },
+      () => {
+        if (owner !== startup) return;
+        owner.phase = 'failed';
+        finishDiagnosticTrace(owner.trace, 'failure', { reason: 'storage_error' });
+        changed();
+      }
+    );
+    for (const source of sessionSources) void loadSite(source, owner);
+  }
+  function retryStoredAccounts() {
+    if (startup?.phase === 'failed') {
+      beginRestore();
+      changed();
+    } else for (const source of sessionSources) void retryStoredSite(source);
+  }
+
+  // The discovery deadline must not cancel a later manual check.
+  async function migrate(source: Site, owner: Startup, controller: AbortController) {
+    const account = site(source);
+    const before = account.work;
+    const signal = controller.signal;
+    const trace = beginDiagnosticTrace('session', 'account-migration', { source, parentTraceId: owner.trace.traceId });
+    let reason: 'storage_error' | 'timeout' | undefined;
+    const limit = setTimeout(() => {
+      reason = 'timeout';
+      controller.abort();
+    }, 5000);
+    const canceled = new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+    const lookup = async () => {
+      if (
+        account.snapshot.currentUser ||
+        account.snapshot.handoffPending ||
+        account.snapshot.logoutPending ||
+        before.phase !== 'idle'
+      )
+        return;
+      const result = await cookies()(migrationUrls[source]);
+      if (
+        !signal.aborted &&
+        account.work === before &&
+        result.status === 'ok' &&
+        migrationCandidate(source, result.header)
+      )
+        await probeAccountStatus(source, { signal });
+    };
+    try {
+      await Promise.race([lookup(), canceled]).catch(() => {
+        reason = 'storage_error';
+      });
+      if (startup !== owner || account.restore.phase !== 'migrating' || account.restore.controller !== controller) {
+        finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
+        return;
+      }
+      owner.pending?.delete(source);
+      // The store serializes marker writes. A stalled write must not hold startup past discovery's deadline.
+      await Promise.race([savePendingAccountMigrations(Array.from(owner.pending ?? [])), canceled]);
+    } catch {
+      reason = 'storage_error';
+    } finally {
+      clearTimeout(limit);
+    }
+    if (reason) owner.partial = reason;
+    finishDiagnosticTrace(trace, reason ? 'partial' : 'success', { reason });
+    if (owner !== startup || account.restore.phase !== 'migrating' || account.restore.controller !== controller) return;
+    account.restore = { phase: 'ready' };
+    changed();
+    advance();
+  }
+
+  function advance() {
+    const owner = startup;
+    if (!owner || !owner.pending || !inputs.enabledSourcesReady) return;
+    for (const source of sessionSources) {
+      const account = site(source);
+      const { restore } = account;
+      if (restore.phase === 'loaded') {
+        const record = restore.record;
+        account.restore = { phase: 'ready' };
+        if (record) owner.count++;
+        if (account.work.phase === 'idle' && restore.baseline === account.snapshot) {
+          const value = record ?? { ...account.snapshot, restoreFailed: undefined };
+          // A disabled source requires explicit confirmation if enabled later.
+          if (enabled(source) && interruptedSession(value)) account.work = { phase: 'interrupted' };
+          publish(value);
+        }
+      } else if (restore.phase === 'failed' && !account.snapshot.restoreFailed) {
+        publish({ ...account.snapshot, restoreFailed: true });
+      }
+      if (
+        enabled(source) &&
+        account.restore.phase === 'ready' &&
+        owner.pending.has(source) &&
+        inputs.isSourceIdentityReady(source)
+      ) {
+        const controller = new AbortController();
+        account.restore = { phase: 'migrating', controller };
+        void migrate(source, owner, controller);
+      }
+    }
+    if (
+      owner.phase !== 'applying' ||
+      inputs.initialIdentitiesReady === false ||
+      inputs.enabledSources.some((source) => ['pending', 'loaded', 'migrating'].includes(site(source).restore.phase))
+    )
+      return;
+    owner.phase = 'complete';
+    finishDiagnosticTrace(owner.trace, owner.partial ? 'partial' : 'success', {
+      reason: owner.partial,
+      state: 'restored',
+      itemCount: owner.count
+    });
+    changed();
+  }
+
+  function update(next: Inputs) {
+    const prior = inputs;
+    inputs = next;
+    for (const source of prior?.enabledSources ?? []) {
+      const account = site(source);
+      if (enabled(source)) {
+        // A lost default route makes this automatic probe stale. Its owner releases
+        // isVerifying and the normal foreground consumers resume on the next network.
+        const { work } = account;
+        if (
+          prior.restoreNetwork !== next.restoreNetwork &&
+          work.phase === 'checking' &&
+          work.check.phase === 'reading' &&
+          work.check.options.initialRestore
+        )
+          work.check.controller.abort();
+        // Reoffer the same candidate once. A foreground consumer still has to
+        // request the check, and any later account operation owns its own result.
+        if (
+          work.phase === 'waiting-network' &&
+          work.failed === account.snapshot &&
+          next.appActive !== false &&
+          next.restoreNetwork !== null &&
+          next.restoreNetwork !== work.network &&
+          (interruptedSession(account.snapshot) || restoredAccountAction(source) === 'retry')
+        ) {
+          account.work = { phase: 'retry-ready', lastError: account.snapshot.lastError };
+          publish({ ...account.snapshot, lastError: undefined });
+        }
+        continue;
+      }
+      replace(source, { phase: 'idle' });
+      if (account.snapshot.isVerifying)
+        publish(accountSessionSnapshotFromEvent(account.snapshot, { type: 'recovery-failed', message: '验证已取消' }));
+      if (account.restore.phase === 'migrating') {
+        account.restore.controller.abort();
+        account.restore = { phase: 'ready' };
+      }
+    }
+    advance();
+  }
+  function connect() {
+    beginRestore();
+    return () => {
+      if (startup && (startup.phase === 'reading' || startup.phase === 'applying'))
+        finishDiagnosticTrace(startup.trace, 'canceled', { reason: 'canceled' });
+      startup = undefined;
+      for (const source of sessionSources) {
+        const { restore } = site(source);
+        if (restore.phase === 'migrating') restore.controller.abort();
+        replace(source, { phase: 'idle' });
+      }
+    };
+  }
+  const commands = {
+    readAccountSessionSnapshot: snapshot,
+    canResumeInterrupted(source: Site) {
+      const { work, snapshot } = site(source);
+      return (
+        (work.phase === 'interrupted' || work.phase === 'retry-ready') &&
+        interruptedSession(snapshot) &&
+        inputs.restoreNetwork !== null &&
+        ready(source)
+      );
+    },
+    getRestoringFeedSession(source: Site) {
+      const work = site(source).work;
+      if (work.phase === 'checking' && work.check.login) {
+        return {
+          ready: work.check.login.ready,
+          signal: work.check.controller.signal,
+          accepted: work.check.result.then((result) => result.status === 'same')
+        };
+      }
+    },
+    probeAccountStatus,
+    refreshAccountStatus,
+    isProbeRunning,
+    applyAccountSessionEvent,
+    beginAccountSessionClear,
+    beginAccountIdentityCheck,
+    setLogoutPending,
+    settleAccountSessionHandoff,
+    retryStoredAccounts,
+    retryStoredSite,
+    isSiteReady: ready,
+    restoredAccountAction
+  };
+  return {
+    connect,
+    update,
+    snapshot,
+    canRestore: (site: Site, current: Inputs) => ready(site, snapshot(site), current),
+    commands,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    revision: () => revision,
+    get hydrated() {
+      return startup?.phase === 'complete';
+    },
+    get failed() {
+      return startup?.phase === 'failed';
+    }
+  };
+}
+
+function useSiteView(snapshot: Snapshot, activity: Activity, localReady: boolean, online: boolean) {
+  return useMemo(() => {
+    if (activity === 'restore-failed' || activity === 'restore-retrying')
+      return createAccountSessionViewModel({
+        ...snapshot,
+        restoreFailed: true,
+        isVerifying: activity === 'restore-retrying'
+      });
+    if (activity === 'handoff') return createAccountSessionViewModel({ ...snapshot, handoffPending: true });
+    const view = createAccountSessionViewModel(snapshot);
+    if (activity === 'logout')
+      return {
+        ...view,
+        loggingOut: true as const,
+        summaryLabel: '正在退出',
+        hasConfirmedAccount: false,
+        identityTrust: 'unknown' as const
+      };
+    if (!localReady && !snapshot.restoreFailed) view.localRestorePending = true;
+    if (online && localReady && !snapshot.isVerifying && accountCheck(snapshot).action === 'initial')
+      view.restoredAccountPending = true;
+    return view;
+  }, [snapshot, activity, localReady, online]);
+}
+
+export function useAccountOwner(client: QueryClient) {
+  const [owner] = useState(() => createAccountOwner(client));
+  return owner;
+}
+
+export function useAccountStatusController(options: Inputs, owner: ReturnType<typeof createAccountOwner>) {
+  useLayoutEffect(() => owner.update(options));
+  useLayoutEffect(() => owner.connect(), [owner]);
+  useSyncExternalStore(owner.subscribe, owner.revision);
+  const online = options.restoreNetwork !== null;
+  const nodeseek = useSiteView(
+    owner.snapshot('nodeseek'),
+    options.accountActivity('nodeseek'),
+    owner.canRestore('nodeseek', options),
+    online
+  );
+  const linuxdo = useSiteView(
+    owner.snapshot('linuxdo'),
+    options.accountActivity('linuxdo'),
+    owner.canRestore('linuxdo', options),
+    online
+  );
+  const yaohuo = useSiteView(
+    owner.snapshot('yaohuo'),
+    options.accountActivity('yaohuo'),
+    owner.canRestore('yaohuo', options),
+    online
+  );
   const accountSessionViewModels = useMemo<SiteSessionViewModels>(
     () => ({ linuxdo, nodeseek, yaohuo }),
     [linuxdo, nodeseek, yaohuo]
   );
-
-  const setLogoutPending = useCallback(async (source: StatusSource, pending: boolean, ownsIdentity: () => boolean) => {
-    if (!ownsIdentity()) return false;
-    const key = accountQueryKeys.snapshot(source);
-    const readSnapshot = () => appQueryClient.getQueryData<AccountSessionSnapshot>(key);
-    const previous = readSnapshot();
-    if (!previous) return false;
-    if (Boolean(previous.logoutPending) === pending) return true;
-    const identityKey = accountSessionIdentityKey(previous);
-    const ownsMarker = () => {
-      const current = readSnapshot();
-      return Boolean(current?.logoutPending && accountSessionIdentityKey(current) === identityKey && ownsIdentity());
-    };
-    const next: AccountSessionSnapshot = { ...previous, logoutPending: pending ? true : undefined };
-    if (pending) appQueryClient.setQueryData(key, next);
-    let persisted = false;
-    try {
-      persisted = await saveAccountSessionSnapshot(next, undefined, ownsMarker);
-      return persisted;
-    } finally {
-      // A new logout blocks access immediately. A confirmed rollback must survive a restart.
-      if ((pending ? !persisted : persisted) && ownsMarker()) {
-        commitAccountSnapshot(source, (snapshot) => ({ ...snapshot, logoutPending: undefined }));
-      }
-    }
-  }, []);
-
-  // React receives records and ready; synchronous admission stays with the owned restore.
-  const [restoreState, setRestoreState] = useState<AccountRestoreState>(() => ({ kind: 'reading', records: null }));
-  const restoreRef = useRef(restoreState);
-  const commitRestoreState = useCallback((next: AccountRestoreState) => {
-    restoreRef.current = next;
-    setRestoreState(next);
-  }, []);
-  const isOwnerCurrent = useCallback(
-    (owner: AbortSignal) => !owner.aborted && lifetimeRef.current.signal === owner,
-    []
-  );
-  const [restoreAttempt, setRestoreAttempt] = useState(0);
-  const retryStoredAccounts = useCallback(() => {
-    if (restoreRef.current.kind !== 'failed') return;
-    commitRestoreState({ kind: 'reading', records: null });
-    setRestoreAttempt((attempt) => attempt + 1);
-  }, [commitRestoreState]);
-  const hydrated = restoreState.kind === 'ready' || restoreState.kind === 'resuming';
-  const settleAccountSessionHandoff = useCallback((source: StatusSource, error?: string) => {
-    if (lifetimeRef.current.signal.aborted) return;
-    commitAccountSnapshot(source, (current) => ({
-      ...current,
-      handoffPending: error ? true : undefined,
-      isVerifying: false,
-      lastError: error || current.lastError
-    }));
-  }, []);
-  const restoredAccounts = restoreState.records;
-  const interruptedSources = useMemo(
-    () =>
-      restoredAccounts?.stored
-        .filter(([, snapshot]) => snapshot?.handoffPending || snapshot?.logoutPending)
-        .map(([source]) => source) || [],
-    [restoredAccounts]
-  );
-  const retryStoredSite = useCallback(
-    async (source: StatusSource) => {
-      const key = accountQueryKeys.snapshot(source);
-      const current = appQueryClient.getQueryData<AccountSessionSnapshot>(key);
-      if (!current?.restoreFailed || current.isVerifying) return;
-      const owner = lifetimeRef.current.signal;
-      const pending = appQueryClient.setQueryData(key, { ...current, isVerifying: true });
-      const recovered = await readStoredSite(source, owner);
-      if (owner.aborted || appQueryClient.getQueryData(key) !== pending) return;
-      appQueryClient.setQueryData(key, recovered ?? createAccountSessionSnapshot(source));
-      if (recovered?.restoreFailed) {
-        notify(sourceCatalog[source].label + ' 本地账号读取失败，请重试。');
-        return;
-      }
-      const restore = restoreRef.current;
-      if (!('run' in restore)) return;
-      const stored = restore.records.stored.map((entry) =>
-        entry[0] === source ? ([source, recovered] as const) : entry
-      );
-      commitRestoreState({ ...restore, records: { ...restore.records, stored } });
-    },
-    [commitRestoreState, notify]
-  );
-  const [persistenceFailures] = useState(() => new WeakSet<AccountReconcileResult>());
-
-  const probesRef = useRef<Record<StatusSource, AccountProbeState>>(null);
-  initializeRef(probesRef, () => ({
-    linuxdo: { kind: 'idle', generation: 0 },
-    nodeseek: { kind: 'idle', generation: 0 },
-    yaohuo: { kind: 'idle', generation: 0 }
-  }));
-
-  const supersedeProbe = useCallback((source: StatusSource, reason: DiagnosticFields['reason'] = 'superseded') => {
-    const activeProbe = probesRef.current[source];
-    probesRef.current[source] = { kind: 'idle', generation: activeProbe.generation + 1 };
-    if (activeProbe.kind === 'running') abortRunningProbe(source, activeProbe, reason);
-  }, []);
-
-  useEffect(() => {
-    if (lifetimeRef.current.signal.aborted) {
-      lifetimeRef.current = new AbortController();
-      const reading: AccountRestoreState = { kind: 'reading', records: restoreRef.current.records };
-      restoreRef.current = reading;
-      setRestoreState((current) => (current.kind === 'ready' || current.kind === 'resuming' ? reading : current));
-    }
-    const owner = lifetimeRef.current;
-    return () => {
-      owner.abort();
-      const restore = restoreRef.current;
-      if ('run' in restore && restore.run.owner === owner.signal) restore.run.cancel();
-      for (const source of sessionSources) {
-        const active = probesRef.current[source];
-        supersedeProbe(source, 'canceled');
-        if (active.kind === 'running') commitAccountSnapshot(source, stopVerifying);
-      }
-    };
-  }, [supersedeProbe]);
-
-  const beginAccountSessionClear = useCallback(
-    (source: StatusSource) => {
-      const owner = lifetimeRef.current.signal;
-      const wasProbing = probesRef.current[source].kind === 'running';
-      supersedeProbe(source);
-      if (wasProbing) commitAccountSnapshot(source, stopVerifying);
-      const generation = probesRef.current[source].generation;
-      return () =>
-        isOwnerCurrent(owner) &&
-        probesRef.current[source].generation === generation &&
-        enabledSourcesRef.current.includes(source);
-    },
-    [isOwnerCurrent, supersedeProbe]
-  );
-
-  const applyAccountSessionEvent = useCallback(
-    (event: ScopedSiteSessionEvent) => {
-      const owner = lifetimeRef.current.signal;
-      if (
-        owner.aborted ||
-        !enabledSourcesRef.current.includes(event.site) ||
-        getCachedAccountSnapshot(event.site)?.restoreFailed
-      )
-        return false;
-      const terminalEvent = event.type === 'login-expired' || event.type === 'cleared';
-      if (terminalEvent) supersedeProbe(event.site);
-      const { next, previous } = commitAccountSnapshot(event.site, (current) =>
-        accountSessionSnapshotFromEvent(current, event)
-      );
-      if (accountSessionIdentityKey(previous) !== accountSessionIdentityKey(next)) {
-        onAccountStatusChanged(event.site);
-      }
-      if (terminalEvent && (next.identityTrust === 'confirmed' || next.identityTrust === 'none')) {
-        const generation = probesRef.current[event.site].generation;
-        void saveAccountSessionSnapshot(next).catch(() => {
-          if (
-            !isOwnerCurrent(owner) ||
-            probesRef.current[event.site].generation !== generation ||
-            !enabledSourcesRef.current.includes(event.site)
-          )
-            return;
-          commitAccountSnapshot(event.site, (current) => ({
-            ...current,
-            lastError: `${sourceCatalog[event.site].label} 账号状态已更新，但本机保存失败。`
-          }));
-        });
-      }
-      return true;
-    },
-    [isOwnerCurrent, onAccountStatusChanged, supersedeProbe]
-  );
-
-  const beginAccountIdentityCheck = useCallback((source: StatusSource, surfaceGeneration?: number) => {
-    if (lifetimeRef.current.signal.aborted || !enabledSourcesRef.current.includes(source)) return;
-    if (surfaceGeneration !== undefined) {
-      const activeProbe = probesRef.current[source];
-      const generation = Math.max(activeProbe.generation + 1, surfaceGeneration);
-      if (activeProbe.kind === 'running' && activeProbe.surfaceGeneration < surfaceGeneration) {
-        probesRef.current[source] = { kind: 'idle', generation };
-        abortRunningProbe(source, activeProbe);
-      } else {
-        probesRef.current[source] = { ...activeProbe, generation };
-      }
-    }
-    commitAccountSnapshot(source, (current) => ({
-      ...current,
-      isVerifying: true,
-      lastError: undefined
-    }));
-  }, []);
-
-  const probeAccountStatus = useCallback(
-    (
-      source: StatusSource,
-      options: {
-        previousLinuxDoAccount?: string;
-        publishAnonymous?: boolean;
-        yaohuoIdentityOnly?: boolean;
-        foreground?: boolean;
-        signal?: AbortSignal;
-        surfaceGeneration?: number;
-        parentTraceId?: string;
-        beforeProbe?: () => Promise<void>;
-        clearPendingLogout?: (isCurrent: () => boolean) => Promise<boolean>;
-        prepareReadRecheck?: () => { ready: Promise<void>; release: () => Promise<void> };
-      } = {}
-    ): Promise<AccountReconcileResult> => {
-      const owner = lifetimeRef.current.signal;
-      if (owner.aborted || getCachedAccountSnapshot(source)?.restoreFailed) return Promise.resolve({ status: 'stale' });
-      if (!enabledSourcesRef.current.includes(source)) {
-        const trace = beginDiagnosticTrace('session', 'account-reconcile', { source });
-        finishDiagnosticTrace(trace, 'stale', { source, reason: 'source_disabled' });
-        return Promise.resolve({ status: 'stale' });
-      }
-      const requestedSurfaceGeneration = options.surfaceGeneration || 0;
-      const activeProbe = probesRef.current[source];
-      if (
-        activeProbe.kind === 'running' &&
-        requestedSurfaceGeneration > 0 &&
-        requestedSurfaceGeneration < activeProbe.surfaceGeneration
-      )
-        return Promise.resolve({ status: 'stale' });
-      if (
-        activeProbe.kind === 'running' &&
-        requestedSurfaceGeneration <= activeProbe.surfaceGeneration &&
-        (!options.beforeProbe || activeProbe.policy.afterHandoff) &&
-        (!options.prepareReadRecheck || activeProbe.policy.protectedRead || activeProbe.policy.clearingLogout) &&
-        (source !== 'nodeseek' ||
-          !options.foreground ||
-          activeProbe.policy.foreground ||
-          activeProbe.policy.afterHandoff ||
-          activeProbe.policy.clearingLogout)
-      ) {
-        if (options.publishAnonymous !== false) activeProbe.policy.publishAnonymous = true;
-        markDiagnosticStage(activeProbe.trace, 'guard', {
-          source,
-          state: 'busy',
-          reason: 'duplicate',
-          parentTraceId: options.parentTraceId
-        });
-        return activeProbe.promise;
-      }
-      if (activeProbe.kind === 'running') abortRunningProbe(source, activeProbe);
-      beginAccountIdentityCheck(source);
-      const generation =
-        options.surfaceGeneration === undefined
-          ? probesRef.current[source].generation + 1
-          : Math.max(probesRef.current[source].generation + 1, options.surfaceGeneration);
-      probesRef.current[source] = { kind: 'idle', generation };
-      const trace = beginDiagnosticTrace('session', 'account-reconcile', {
-        source,
-        generation,
-        surfaceGeneration: requestedSurfaceGeneration,
-        accountCheckTrigger: options.parentTraceId
-          ? 'read-failure'
-          : requestedSurfaceGeneration
-            ? 'surface-close'
-            : 'explicit-refresh',
-        parentTraceId: options.parentTraceId
-      });
-      const settle = (result: AccountReconcileResult, outcome: DiagnosticOutcome, fields: DiagnosticFields = {}) => {
-        if (fields.reason === 'storage_error') persistenceFailures.add(result);
-        finishDiagnosticTrace(trace, outcome, { source, generation, ...fields });
-        return result;
-      };
-      const controller = new AbortController();
-      const policy = {
-        publishAnonymous: options.publishAnonymous !== false,
-        afterHandoff: Boolean(options.beforeProbe),
-        protectedRead: Boolean(options.prepareReadRecheck),
-        foreground: options.foreground === true,
-        clearingLogout: false
-      };
-      const isCurrent = () =>
-        isOwnerCurrent(owner) &&
-        probesRef.current[source].generation === generation &&
-        enabledSourcesRef.current.includes(source) &&
-        !controller.signal.aborted;
-      const stale = () =>
-        settle({ status: 'stale' }, controller.signal.aborted || owner.aborted ? 'canceled' : 'stale', {
-          reason: !enabledSourcesRef.current.includes(source)
-            ? 'source_disabled'
-            : probesRef.current[source].generation !== generation
-              ? 'superseded'
-              : 'canceled'
-        });
-      const abortProbe = () => {
-        controller.abort();
-        finishDiagnosticTrace(trace, 'canceled', { source, generation, reason: 'canceled' });
-      };
-      if (options.signal?.aborted) abortProbe();
-      else options.signal?.addEventListener('abort', abortProbe, { once: true });
-      const promise = Promise.resolve().then(async (): Promise<AccountReconcileResult> => {
-        let releaseReadRecheck: (() => Promise<void>) | undefined;
-        try {
-          if (!isCurrent()) return stale();
-          if (options.beforeProbe) {
-            await options.beforeProbe();
-            if (!isCurrent()) return stale();
-          }
-          if (options.prepareReadRecheck) {
-            const protection = options.prepareReadRecheck();
-            releaseReadRecheck = protection.release;
-            await protection.ready;
-            if (!isCurrent()) return stale();
-          }
-          const observation = await withAbortableTimeout(
-            (signal) =>
-              readAccountStatus(source, {
-                fetcher: withDiagnosticFetcher(
-                  trace,
-                  source === 'linuxdo' ? fetcher : rejectUnauthorizedResponse(source, fetcher)
-                ),
-                linuxDoUserAgent: getLinuxDoUserAgent(),
-                requireLinuxDoInitialization: Boolean(options.previousLinuxDoAccount),
-                nodeSeekUserAgent: getNodeSeekUserAgent(),
-                readManagedCookieHeader,
-                signal,
-                foreground: options.foreground,
-                yaohuoIdentityOnly: options.yaohuoIdentityOnly
-              }),
-            { signal: controller.signal }
-          );
-          if (!isCurrent()) return stale();
-          markDiagnosticStage(trace, 'parse', { source, hasDegradation: observation.failed === true });
-          const snapshotKey = accountQueryKeys.snapshot(source);
-          const previous =
-            appQueryClient.getQueryData<AccountSessionSnapshot>(snapshotKey) || createAccountSessionSnapshot(source);
-          const next = accountSessionSnapshotFromObservation(previous, observation);
-          // An uninitialized website verification may only recover the previous
-          // forum account with both session cookies observed after handoff.
-          if (
-            options.previousLinuxDoAccount &&
-            next.status === 'logged-in' &&
-            accountSessionIdentityKey(next) !== options.previousLinuxDoAccount
-          ) {
-            throw new Error('网站登录初始化尚未完成，请重新打开登录页后检测登录。');
-          }
-          if (!hasAuthoritativeObservedIdentity(source, next, observation.failed)) {
-            const message = next.lastError || `${sourceCatalog[source].label} 账号状态暂时无法确认。`;
-            commitAccountSnapshot(source, (current) => ({ ...current, isVerifying: false, lastError: message }));
-            return settle(
-              {
-                status: 'unknown',
-                error: message,
-                errorInfo: { kind: 'ordinary', message, reason: 'invalid_account_observation', retryable: true }
-              },
-              'failure',
-              { state: 'unconfirmed', reason: 'invalid_response' }
-            );
-          }
-          if (next.identityTrust === 'none' && !policy.publishAnonymous) {
-            return settle(
-              { status: 'anonymous', session: next, partial: observation.failed },
-              observation.failed ? 'partial' : 'success',
-              { state: 'anonymous' }
-            );
-          }
-          if (next.identityTrust === 'none' && previous.logoutPending) {
-            if (!options.clearPendingLogout) return stale();
-            policy.clearingLogout = true;
-            const cleared = await options.clearPendingLogout(isCurrent);
-            if (!cleared) return stale();
-            return settle({ status: 'anonymous', session: next }, 'success', { state: 'anonymous' });
-          }
-          appQueryClient.setQueryData(snapshotKey, next);
-          const previousIdentity = accountSessionIdentityKey(previous);
-          const hasIdentityChanged = previousIdentity !== accountSessionIdentityKey(next);
-          const previousIdentityWasKnown =
-            previous.identityTrust === 'none' || previousIdentity !== `${source}:anonymous`;
-          const knownIdentityChanged = previousIdentityWasKnown && hasIdentityChanged;
-          if (knownIdentityChanged) onAccountStatusChanged(source);
-          if (!previousIdentityWasKnown) removeUnconfirmedForumSourceQueries(source);
-          if (
-            source === 'nodeseek' &&
-            observation.nodeSeekHomepage &&
-            next.currentUser?.id === observation.nodeSeekHomepage.userId
-          )
-            onNodeSeekHomepage(observation.nodeSeekHomepage);
-          markDiagnosticStage(trace, 'apply', {
-            source,
-            state: 'applied',
-            hasIdentityChanged
-          });
-          markDiagnosticStage(trace, 'persist', { source, state: 'started' });
-          const persisted = await saveAccountSessionSnapshot(next).catch(() => false);
-          if (!isCurrent()) return stale();
-          if (!persisted) {
-            commitAccountSnapshot(source, (current) => ({
-              ...current,
-              lastError: `${sourceCatalog[source].label} 账号状态已确认，但本机保存失败。`
-            }));
-          }
-          const completion: DiagnosticFields = {
-            didPersist: persisted,
-            ...(persisted ? {} : { reason: 'storage_error' })
-          };
-          const outcome = observation.failed || !persisted ? 'partial' : 'success';
-          if (next.identityTrust === 'none') {
-            return settle({ status: 'anonymous', session: next, partial: observation.failed }, outcome, {
-              ...completion,
-              state: 'anonymous'
-            });
-          }
-          return settle(
-            {
-              status: knownIdentityChanged ? 'changed' : 'same',
-              session: next,
-              partial: observation.failed
-            },
-            outcome,
-            { ...completion, state: 'confirmed', hasIdentityChanged: knownIdentityChanged }
-          );
-        } catch (error) {
-          if (!isCurrent()) return stale();
-          if (error instanceof CancelledError || isCanceledRequest(error))
-            return settle({ status: 'stale' }, 'canceled', { reason: 'canceled' });
-          const errorInfo = sourceErrorFromUnknown(source, error);
-          commitAccountSnapshot(source, (current) => ({
-            ...current,
-            isVerifying: false,
-            lastError: errorInfo.message
-          }));
-          return settle({ status: 'unknown', error: errorInfo.message, errorInfo }, 'failure', {
-            state: 'unconfirmed',
-            reason: normalizeDiagnosticReason(error)
-          });
-        } finally {
-          if (releaseReadRecheck) await releaseReadRecheck();
-          options.signal?.removeEventListener('abort', abortProbe);
-          const current = probesRef.current[source];
-          if (current.kind === 'running' && current.promise === promise) {
-            probesRef.current[source] = { kind: 'idle', generation: current.generation };
-            commitAccountSnapshot(source, stopVerifying);
-          }
-        }
-      });
-      probesRef.current[source] = {
-        kind: 'running',
-        generation,
-        controller,
-        promise,
-        policy,
-        trace,
-        surfaceGeneration: requestedSurfaceGeneration
-      };
-      return promise;
-    },
-    [
-      beginAccountIdentityCheck,
-      fetcher,
-      getLinuxDoUserAgent,
-      getNodeSeekUserAgent,
-      isOwnerCurrent,
-      onAccountStatusChanged,
-      onNodeSeekHomepage,
-      persistenceFailures,
-      readManagedCookieHeader
-    ]
-  );
-
-  const restoreCommands = useCommittedRef({
-    readManagedCookieHeader,
-    probeAccountStatus,
-    isSessionTransitionPending,
-    isSourceIdentityReady
-  });
-  useEffect(() => {
-    const owner = lifetimeRef.current.signal;
-    const trace = beginDiagnosticTrace('session', 'account-restore', { store: 'account-session' });
-    recordStartupPhase('sessions-start');
-    void Promise.all([
-      loadPendingAccountMigrations(),
-      Promise.all(sessionSources.map(async (source) => [source, await readStoredSite(source, owner)] as const))
-    ])
-      .then(([pendingMigrations, stored]) => {
-        if (!isOwnerCurrent(owner)) return;
-        recordStartupPhase('sessions-read');
-        commitRestoreState({ kind: 'loaded', records: { owner, pendingMigrations, stored, trace } });
-      })
-      .catch(() => {
-        if (!isOwnerCurrent(owner)) return;
-        finishDiagnosticTrace(trace, 'failure', { reason: 'storage_error' });
-        commitRestoreState({ kind: 'failed', records: null });
-      });
-    return () => {
-      finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
-    };
-  }, [commitRestoreState, isOwnerCurrent, restoreAttempt]);
-
-  useEffect(() => {
-    const restore = restoreRef.current;
-    if (
-      !enabledSourcesReady ||
-      restore !== restoreState ||
-      (restore.kind !== 'loaded' && restore.kind !== 'ready') ||
-      restore.records.owner !== lifetimeRef.current.signal ||
-      restore.records.owner.aborted
-    )
-      return;
-    const records = restore.records;
-    const owner = records.owner;
-    const initial = restore.kind === 'loaded';
-    const candidates = records.pendingMigrations;
-    const deferred = candidates.filter(
-      (source) =>
-        !enabledSourcesRef.current.includes(source) ||
-        !isSourceIdentityReady(source) ||
-        records.stored.some(([site, snapshot]) => site === source && snapshot?.restoreFailed)
-    );
-    const eligible = candidates.filter((source) => !deferred.includes(source));
-    if (!initial && !eligible.length) return;
-    const restoreTrace = initial
-      ? records.trace
-      : beginDiagnosticTrace('session', 'account-restore', { store: 'account-session' });
-    let migrationTrace: DiagnosticTrace | undefined;
-    const isCurrent = () => {
-      const current = restoreRef.current;
-      return !owner.aborted && lifetimeRef.current.signal === owner && 'run' in current && current.run === run;
-    };
-    const degradeRestore = (fields: DiagnosticFields) => {
-      hintDiagnosticOutcome(restoreTrace, 'partial', fields);
-      if (migrationTrace) hintDiagnosticOutcome(migrationTrace, 'partial', fields);
-    };
-    const run: AccountRestoreRun = {
-      owner,
-      cancel: () => {
-        if (migrationTrace) finishDiagnosticTrace(migrationTrace, 'canceled', { reason: 'canceled' });
-        finishDiagnosticTrace(restoreTrace, 'canceled', { reason: 'canceled' });
-      },
-      promise: Promise.resolve().then(async () => {
-        try {
-          const { stored } = records;
-          if (!isCurrent()) return;
-          let restoredCount = 0;
-          if (initial)
-            for (const [source, snapshot] of stored) {
-              if (!snapshot) continue;
-              appQueryClient.setQueryData(accountQueryKeys.snapshot(source), snapshot);
-              if (snapshot.restoreFailed) degradeRestore({ source, reason: 'storage_error' });
-              else restoredCount++;
-            }
-          markDiagnosticStage(restoreTrace, 'apply', { state: 'restored', itemCount: restoredCount });
-          if (!eligible.length) {
-            finishDiagnosticTrace(restoreTrace, 'success', { state: 'restored', itemCount: restoredCount });
-            return;
-          }
-          migrationTrace = beginDiagnosticTrace('session', 'account-migration', {
-            parentTraceId: restoreTrace.traceId
-          });
-          const trace = migrationTrace;
-          let candidateCount = 0;
-          const ownedProbes: { source: StatusSource; promise: Promise<AccountReconcileResult> }[] = [];
-          await withAbortableTimeout(
-            (signal) =>
-              Promise.all(
-                eligible.map(async (source) => {
-                  // Interrupted logins and logouts have their own reconciliation after hydration.
-                  const snapshot = stored.find(([site]) => site === source)?.[1];
-                  if (snapshot?.handoffPending || snapshot?.logoutPending) return null;
-                  // A deferred migration can now overlap a foreground login or a manual check.
-                  const probe = probesRef.current[source];
-                  const canMigrate = () =>
-                    probesRef.current[source] === probe &&
-                    enabledSourcesRef.current.includes(source) &&
-                    restoreCommands.current.isSourceIdentityReady(source) &&
-                    !restoreCommands.current.isSessionTransitionPending(source);
-                  if (probe.kind !== 'idle' || !canMigrate()) return null;
-                  const url = accountStatusUrl[source];
-                  try {
-                    const result = await withAbortableTimeout(
-                      () => restoreCommands.current.readManagedCookieHeader(url),
-                      { signal }
-                    );
-                    if (!isCurrent() || signal.aborted) return null;
-                    const hasCookie = result.status === 'ok' && !!result.header.trim();
-                    markDiagnosticStage(trace, 'credential', {
-                      source,
-                      state: result.status === 'ok' ? 'complete' : 'failed',
-                      hasCookie
-                    });
-                    if (result.status !== 'ok')
-                      degradeRestore({ reason: result.status === 'unsupported' ? 'unsupported' : 'storage_error' });
-                    if (!hasCookie) return null;
-                  } catch (error) {
-                    if (!isCurrent() || signal.aborted) return null;
-                    const reason = normalizeDiagnosticReason(error);
-                    markDiagnosticStage(trace, 'credential', { source, state: 'failed', reason });
-                    degradeRestore({ reason });
-                    return null;
-                  }
-                  if (!canMigrate()) return null;
-                  candidateCount += 1;
-                  const promise = restoreCommands.current.probeAccountStatus(source, { signal });
-                  ownedProbes.push({ source, promise });
-                  return promise;
-                })
-              ),
-            { signal: owner, timeoutMs: ACCOUNT_SESSION_MIGRATION_TIMEOUT_MS }
-          )
-            .then((results) => {
-              if (!isCurrent()) return;
-              const { errorCount, storageError } = reconciliationErrors(results, persistenceFailures);
-              if (errorCount) degradeRestore({ errorCount, ...(storageError ? { reason: 'storage_error' } : {}) });
-            })
-            .catch(async (error) => {
-              if (!isCurrent()) return;
-              degradeRestore({ reason: normalizeDiagnosticReason(error) });
-              for (const { source, promise } of ownedProbes) {
-                const current = probesRef.current[source];
-                if (current.kind === 'idle' || current.promise !== promise) continue;
-                supersedeProbe(source);
-                commitAccountSnapshot(source, stopVerifying);
-              }
-              await Promise.allSettled(ownedProbes.map(({ promise }) => promise));
-            });
-          if (!isCurrent()) return;
-          markDiagnosticStage(migrationTrace, 'persist', { state: 'started' });
-          await savePendingAccountMigrations(deferred).catch(() => {
-            if (isCurrent()) degradeRestore({ reason: 'storage_error' });
-          });
-          if (!isCurrent()) return;
-          finishDiagnosticTrace(migrationTrace, 'success', { state: 'complete', candidateCount });
-          finishDiagnosticTrace(restoreTrace, 'success', { state: 'restored', itemCount: restoredCount });
-        } catch (error) {
-          if (!isCurrent()) return;
-          if (migrationTrace)
-            finishDiagnosticTrace(migrationTrace, 'failure', { reason: normalizeDiagnosticReason(error) });
-          finishDiagnosticTrace(restoreTrace, 'failure', { reason: 'storage_error' });
-          throw error;
-        }
-      })
-    };
-    restoreRef.current = { kind: initial ? 'restoring' : 'resuming', records, run };
-    void run.promise.then(() => {
-      if (!isCurrent()) return;
-      commitRestoreState({
-        kind: 'ready',
-        records: { ...(restoreRef.current.records ?? records), pendingMigrations: deferred },
-        run
-      });
-      if (initial) recordStartupPhase('sessions-ready');
-    });
-  }, [
-    commitRestoreState,
-    enabledSourcesReady,
-    enabledInCatalogOrder,
-    enabledSourcesRef,
-    isSourceIdentityReady,
-    persistenceFailures,
-    restoreCommands,
-    restoreState,
-    supersedeProbe
-  ]);
-
-  const previousEnabledSourcesRef = useRef(enabledInCatalogOrder);
-  useEffect(() => {
-    const previous = previousEnabledSourcesRef.current;
-    const current = enabledSourcesRef.current;
-    for (const source of previous) {
-      if (current.includes(source)) continue;
-      supersedeProbe(source, 'source_disabled');
-      void cancelForumSourceQueries(source, appQueryClient, false);
-      commitAccountSnapshot(source, stopVerifying);
-    }
-    previousEnabledSourcesRef.current = current;
-  }, [enabledInCatalogOrder, supersedeProbe]);
-
-  const statusBusy = enabledSourcesRef.current.some((source) => accountSessionViewModels[source].isVerifying);
-  const refreshAccountStatus = useCallback(
-    async (options: RefreshAccountStatusOptions) => {
-      const sources = enabledSourcesRef.current;
-      const trace = beginDiagnosticTrace('session', 'account-refresh', {
-        itemCount: sources.length,
-        mode: options.silent ? 'silent' : 'manual'
-      });
-      if (sources.length === 0) {
-        finishDiagnosticTrace(trace, 'noop', { state: 'no-enabled-sources', reason: 'source_disabled' });
-        return;
-      }
-      const results = await Promise.all(
-        sources.map(async (source) => {
-          const result = await options.reconcile(source);
-          if (result.status === 'same') await options.onSiteChecked?.(source);
-          return result;
-        })
-      );
-      const { errorCount, storageError } = reconciliationErrors(results, persistenceFailures);
-      const allStale = results.every((result) => result.status === 'stale');
-      finishDiagnosticTrace(trace, allStale ? 'stale' : errorCount ? 'partial' : 'success', {
-        itemCount: results.length,
-        errorCount,
-        ...(storageError ? { reason: 'storage_error' } : allStale ? { reason: 'stale' } : {})
-      });
-      if (options.silent || allStale) return;
-      const failedSites = results.flatMap((result, index) =>
-        isIncompleteStatus(result) ? [sourceCatalog[sources[index]].label] : []
-      );
-      notify(failedSites.length ? `账号状态部分刷新失败：${failedSites.join('、')}` : '账号状态已刷新');
-    },
-    [notify, persistenceFailures]
-  );
-
   return {
+    ...owner.commands,
     accountSessionViewModels,
-    isProbeRunning: (source: StatusSource) => probesRef.current[source].kind === 'running',
-    applyAccountSessionEvent,
-    beginAccountIdentityCheck,
-    beginAccountSessionClear,
-    setLogoutPending,
-    hydrated,
-    interruptedSources,
-    probeAccountStatus,
-    refreshAccountStatus,
-    restoreFailed: restoreState.kind === 'failed',
-    retryStoredAccounts,
-    retryStoredSite,
-    statusBusy,
-    settleAccountSessionHandoff
+    hydrated: owner.hydrated,
+    restoreFailed: owner.failed,
+    statusBusy: sessionSources.some(owner.commands.isProbeRunning)
   };
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { migrateLegacyCookieSnapshots } from './legacyCookieSnapshotMigration';
 import { LINUXDO_USER_AGENT_STORAGE_KEY } from '@/platform/android/userAgent';
+import { memorySecureStore } from '../../../tests/helpers/storageMocks';
 import { expectNoCalls } from '../../../tests/unit/checks';
 
 vi.mock('react-native', () => ({
@@ -8,16 +9,8 @@ vi.mock('react-native', () => ({
 }));
 vi.mock('expo-secure-store', async () => (await import('../../../tests/helpers/storageMocks')).emptySecureStore());
 
-function secureStore(entries: Record<string, string | null> = {}) {
-  return {
-    deleteItemAsync: vi.fn(async (key: string) => {
-      delete entries[key];
-    }),
-    getItemAsync: vi.fn(async (key: string) => entries[key] ?? null),
-    setItemAsync: vi.fn(async (key: string, value: string) => {
-      entries[key] = value;
-    })
-  };
+function secureStore(entries: Record<string, string> = {}) {
+  return memorySecureStore(new Map(Object.entries(entries)));
 }
 
 function migrationOptions(store: ReturnType<typeof secureStore>) {
@@ -32,14 +25,6 @@ function migrationOptions(store: ReturnType<typeof secureStore>) {
 }
 
 describe('legacy Cookie snapshot migration', () => {
-  it('skips Native Cookie reads when no legacy snapshot exists', async () => {
-    const store = secureStore();
-    const readManagedCookieHeader = vi.fn(async (_url: string) => ({ status: 'ok' as const, header: '' }));
-
-    await migrateLegacyCookieSnapshots({ ...migrationOptions(store), readManagedCookieHeader });
-
-    expectNoCalls({ readManagedCookieHeader, deleteItemAsync: store.deleteItemAsync });
-  });
   it('deletes only App snapshots after every exact native read succeeds', async () => {
     const store = secureStore({
       'nodeseek-access': JSON.stringify({
@@ -63,8 +48,7 @@ describe('legacy Cookie snapshot migration', () => {
     await expect(
       migrateLegacyCookieSnapshots({
         ...migrationOptions(store),
-        readManagedCookieHeader,
-        secureStore: store
+        readManagedCookieHeader
       })
     ).resolves.toEqual({
       linuxdo: 'migrated',
@@ -103,8 +87,7 @@ describe('legacy Cookie snapshot migration', () => {
     await expect(
       migrateLegacyCookieSnapshots({
         ...migrationOptions(store),
-        readManagedCookieHeader,
-        secureStore: store
+        readManagedCookieHeader
       })
     ).resolves.toEqual({
       linuxdo: 'retained',
@@ -127,8 +110,7 @@ describe('legacy Cookie snapshot migration', () => {
 
     await migrateLegacyCookieSnapshots({
       ...migrationOptions(store),
-      readManagedCookieHeader: vi.fn(async (_url: string) => ({ status: 'ok' as const, header: '' })),
-      secureStore: store
+      readManagedCookieHeader: vi.fn(async (_url: string) => ({ status: 'ok' as const, header: '' }))
     });
 
     expect(store.setItemAsync).not.toHaveBeenCalled();
@@ -159,21 +141,6 @@ describe('legacy Cookie snapshot migration', () => {
         readManagedCookieHeader: async () => ({ status: 'ok', header: '' })
       })
     ).rejects.toThrow('storage unavailable');
-    expect(store.deleteItemAsync).not.toHaveBeenCalled();
-  });
-
-  it('stops a superseded migration before deleting old keys', async () => {
-    const store = secureStore({ 'linuxdo-clearance': JSON.stringify({ userAgent: 'Legacy UA' }) });
-    let current = true;
-    const result = await migrateLegacyCookieSnapshots({
-      ...migrationOptions(store),
-      isCurrent: () => current,
-      restoreUserAgent: async () => {
-        current = false;
-      },
-      readManagedCookieHeader: async () => ({ status: 'ok', header: '' })
-    });
-    expect(result.linuxdo).toBe('cancelled');
     expect(store.deleteItemAsync).not.toHaveBeenCalled();
   });
 

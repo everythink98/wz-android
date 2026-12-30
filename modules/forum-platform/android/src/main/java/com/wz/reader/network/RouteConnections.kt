@@ -12,30 +12,69 @@ private val blockedProxy = loopbackProxy(9)
 
 // One owner per published route, even when the settings are identical. A Call can
 // leave its dispatcher while a stream or an independent WebView client is still live.
-internal sealed class RouteConnections(val proxy: Proxy? = null, val ech: EchTransport? = null) {
+internal sealed class RouteConnections(
+  val proxy: Proxy? = null,
+  val ech: EchTransport? = null,
+  val dns: DohResolver? = ech?.dns
+) {
   class Blocked : RouteConnections(blockedProxy)
   class NoAppOverride : RouteConnections()
-  class LocalRelay(port: Int, ech: EchTransport?) : RouteConnections(loopbackProxy(port), ech)
+  class LocalRelay(port: Int, ech: EchTransport?, upstream: NetworkProxyProfile? = null) :
+    RouteConnections(loopbackProxy(port), ech) {
+    init { require(upstream == null || ech == null) }
+    val nativeProxy = upstream?.let(GatewayProxy::from)
+  }
+  // A candidate has its own resolver and pool. It is never published as the active route.
+  class Probe(dns: DohResolver?, val active: () -> Boolean) : RouteConnections(dns = dns)
+
+  // A fresh system comparison owns its pool, but must use the same proxy and DNS policy.
+  val usesSystemRoute get() = this is NoAppOverride || (this is Probe && dns == null)
 
   val port get() = (proxy?.address() as? InetSocketAddress)?.port
 
   companion object {
     // A call can wait in the dispatcher or a caller-supplied interceptor across a
     // route switch. A redirect may choose a proxy after the first connection has been released.
-    private val owners = WeakHashMap<Call, RouteConnections>()
+    private class Registration(val route: RouteConnections, val started: Long)
+    private val owners = WeakHashMap<Call, Registration>()
 
     fun ownerOf(call: Call) = synchronized(owners) {
-      owners[call] ?: NetworkProxyRuntime.routeConnections
+      owners[call]?.route ?: NetworkProxyRuntime.routeConnections
+    }
+
+    // Preparation and dispatcher waits already spent part of the call budget.
+    // Redirects share the same absolute deadline, unlike the read idle timeout.
+    fun deadline(call: Call, idleMillis: Int): Long {
+      val now = System.nanoTime()
+      val timeout = call.timeout()
+      var remaining = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(idleMillis.toLong())
+      if (timeout.timeoutNanos() > 0) {
+        val start = synchronized(owners) { owners[call]?.started } ?: now
+        remaining = minOf(remaining, timeout.timeoutNanos() - (now - start))
+      }
+      if (timeout.hasDeadline()) remaining = minOf(remaining, timeout.deadlineNanoTime() - now)
+      return now + remaining
     }
   }
 
   private val resources = WeakHashMap<Closeable, Unit>()
 
-  fun isCurrent() = NetworkProxyRuntime.routeConnections === this
+  // Browser client-certificate decisions are per origin. Remember only declared
+  // sites and only for the lifetime of this route, not across proxy changes.
+  private val browserOrigins = mutableSetOf<String>()
+
+  fun browserConnected(host: String) {
+    val origin = "https://$host"
+    if (forumSites.allowsDocument(setOf(origin))) synchronized(browserOrigins) { browserOrigins.add(origin) }
+  }
+
+  fun browserConnectedTo(host: String) = synchronized(browserOrigins) { "https://$host" in browserOrigins }
+
+  fun isCurrent() = if (this is Probe) active() else NetworkProxyRuntime.routeConnections === this
 
   // callStart precedes dispatcher registration for both execute() and enqueue().
   fun register(call: Call) {
-    synchronized(owners) { owners[call] = this }
+    synchronized(owners) { owners[call] = Registration(this, System.nanoTime()) }
     if (!isCurrent()) call.cancel()
   }
 
@@ -50,6 +89,8 @@ internal sealed class RouteConnections(val proxy: Proxy? = null, val ech: EchTra
     true
   }
 
+  fun webViews() = synchronized(resources) { resources.keys.filterIsInstance<WebViewTransport>() }
+
   // A warm connection skips both proxy selection and DNS, including after redirects.
   // Fresco retries a cancelled request as long as the image is mounted.
   fun checkSend(host: String) {
@@ -60,7 +101,7 @@ internal sealed class RouteConnections(val proxy: Proxy? = null, val ech: EchTra
   fun retire() {
     val previous = synchronized(resources) { resources.keys.toList().also { resources.clear() } }
     val pending = synchronized(owners) {
-      owners.entries.mapNotNull { (call, owner) -> if (owner === this) call else null }
+      owners.entries.mapNotNull { (call, owner) -> if (owner.route === this) call else null }
     }
     previous.forEach(Closeable::closeQuietly)
     pending.forEach(Call::cancel)

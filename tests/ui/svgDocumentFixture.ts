@@ -1,8 +1,25 @@
-export async function mockFetchSvgDocument(url: string, headers: Record<string, string>) {
-  const response = await fetch(url, { headers });
-  if (!response.ok || !/(?:image|application)\/svg\+xml/i.test(response.headers.get('content-type') || '')) {
-    return null;
-  }
-  const bytes = Buffer.from(await response.arrayBuffer());
-  return bytes.length <= 1024 * 1024 ? { base64: bytes.toString('base64') } : null;
+import { afterEach, jest } from '@jest/globals';
+import { NativeModules } from 'react-native';
+
+import type { SvgRendererNativeModule } from '@/platform/media/svgPosterRenderer';
+
+export function svgResponse(svg = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"></svg>') {
+  return { base64: Buffer.from(svg).toString('base64') };
+}
+
+export function setupSvgBridge() {
+  const original = Object.getOwnPropertyDescriptor(NativeModules, 'SvgRendererModule');
+  afterEach(() => {
+    if (original) Object.defineProperty(NativeModules, 'SvgRendererModule', original);
+    else delete NativeModules.SvgRendererModule;
+  });
+  return (methods: Partial<SvgRendererNativeModule>) => {
+    const cancelSvgRequest = jest.fn<SvgRendererNativeModule['cancelSvgRequest']>();
+    Object.defineProperty(NativeModules, 'SvgRendererModule', {
+      configurable: true,
+      writable: true,
+      value: { ...methods, cancelSvgRequest }
+    });
+    return cancelSvgRequest;
+  };
 }

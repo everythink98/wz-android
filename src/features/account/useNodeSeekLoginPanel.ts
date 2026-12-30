@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { type WebViewMessageEvent } from 'react-native-webview';
 import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
 import { errorMessage } from '@/platform/network/errors';
-import { shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
+import { shouldOpenLoginWebViewUrl } from './loginWebViewNavigation';
 import type { LoginWebViewFailureReason } from './credentialDiagnostics';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
@@ -24,7 +24,7 @@ export function useNodeSeekLoginPanel({
   onLoginWebViewFailure: (site: 'nodeseek', attempt: number, reason: LoginWebViewFailureReason) => void;
   reconcileAccountStatus: (
     source: 'nodeseek',
-    options?: { publishAnonymous?: boolean }
+    options: { publishAnonymous: boolean; isCurrent(): boolean; surfaceGeneration: number }
   ) => Promise<AccountReconcileResult>;
 }) {
   const [loginDiagnostics] = useState(createNodeSeekLoginPanelDiagnostics);
@@ -76,9 +76,11 @@ export function useNodeSeekLoginPanel({
       if (nodeSeekPanelGeneration === undefined || !isCurrent()) return { status: 'stale' } as const;
       const trace = loginDiagnostics.currentTrace(nodeSeekPanelGeneration, 'manual');
       try {
-        const result = await (recoveringRead
-          ? reconcileAccountStatus('nodeseek', { publishAnonymous: true })
-          : reconcileAccountStatus('nodeseek'));
+        const result = await reconcileAccountStatus('nodeseek', {
+          publishAnonymous: recoveringRead,
+          isCurrent,
+          surfaceGeneration: nodeSeekPanelGeneration
+        });
         if (!isCurrent() || result.status === 'stale') {
           loginDiagnostics.finish(trace, 'stale', { reason: 'stale' });
           return { status: 'stale' } as const;

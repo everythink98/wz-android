@@ -117,40 +117,40 @@ async function fixture() {
 const snapshotRows = 'SELECT kind, key, value, ordinal FROM reader_records ORDER BY ordinal';
 const replaceRows = 'DELETE FROM reader_records; DELETE FROM reader_deleted;';
 
-it('requires a fresh JS module for the pending poll checkpoint and retains its disk claim across reopen', async () => {
-  const external = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('External transport denied'));
-  const token = 'd'.repeat(32);
-  const initial = await import('../../dev/reader-storage-proof/pollJournal');
-  expect(await initial.exercisePollActionTransport(token)).toMatchObject({
-    transportAttempts: 4,
-    pendingAtCheckpoint: true
-  });
-  await expect(initial.verifyReopenedPollActionTransport(token)).rejects.toThrow('new JS process');
-  for (const connection of harness.connections) if (connection.db.isOpen) connection.db.close();
-  vi.resetModules();
-  const reopened = await import('../../dev/reader-storage-proof/pollJournal');
-  expect(await reopened.verifyReopenedPollActionTransport(token)).toEqual({
-    pendingTransportRetained: true,
-    unconfirmedResponseRetained: true,
-    knownRemoteId: '901',
-    retryTransports: 0,
-    releasedIntentsReusable: true
-  });
-  expect(external).not.toHaveBeenCalled();
-});
-
 it('verifies all twenty-seven deletion boundaries on real SQLite and restores the original fixture', async () => {
   const test = await fixture();
   const initialConnections = harness.connections.length;
-  const verification = test.verifyDeletionBoundaries();
-  await expect(verification).resolves.toHaveLength(27);
-  const results = await verification;
-  expect(results.every((result) => result.present === result.day > 2)).toBe(true);
+  const results = await test.verifyDeletionBoundaries();
+  const expected = [999, 1000, 1001].flatMap((count) =>
+    [1, 2, 3].flatMap((day) =>
+      ['history', 'favorites', 'followedUsers'].map((collection) => ({ count, day, collection, present: day === 3 }))
+    )
+  );
+  expect(results).toHaveLength(expected.length);
+  expect(results).toEqual(expect.arrayContaining(expected));
   expect(await test.store.exportReaderDataBackup()).toBe(test.original);
   expect(test.proofConnection().closeAttempts).toBe(1);
   const owned = harness.connections.slice(initialConnections);
-  expect(owned.length).toBe(10);
+  expect(owned).toHaveLength(1 + 2 * 9);
   expect(owned.every((connection) => !connection.db.isOpen)).toBe(true);
+});
+
+it('detects a lost same-day marker even when the first import has no conflicting record', async () => {
+  const test = await fixture();
+  const importReader = test.store.importReaderDataBackup;
+  vi.spyOn(test.store, 'importReaderDataBackup').mockImplementation(async (json) => {
+    const state = await importReader(json);
+    const incoming = JSON.parse(json);
+    if (
+      Object.keys(incoming.deletedRecords.history).length === 1000 &&
+      incoming.history['nodeseek:917']?.savedAt === '2026-06-02T00:00:00Z'
+    ) {
+      test.proofConnection().db.exec("DELETE FROM reader_deleted WHERE kind='history' AND key='nodeseek:917'");
+    }
+    return state;
+  });
+  await expect(test.verifyDeletionBoundaries()).rejects.toThrow('history/1001/2');
+  expect(await test.store.exportReaderDataBackup()).toBe(test.original);
 });
 
 it('closes the acquired connection when the original snapshot read fails', async () => {

@@ -1,5 +1,10 @@
-import { absoluteUrl, isRecord } from '@/domain/forum/html';
+import { absoluteUrl } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
+
+export function isDiscourseReactionId(id: string) {
+  return /^[a-z0-9_+-]+$/.test(id);
+}
 
 export function discourseEmojiUrlMapFromData(data: unknown, baseUrl: string): DiscourseEmojiUrlMap {
   const urls: DiscourseEmojiUrlMap = {};

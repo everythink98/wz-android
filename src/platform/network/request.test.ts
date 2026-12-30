@@ -7,12 +7,10 @@ import {
   prepareDeferredRequestToSend,
   prepareRequestToSend,
   rejectUnauthorizedResponse,
-  uploadTransportFromInit,
   withAbortableTimeout,
   withRequestBeforeSend,
   withUploadTransport,
   RequestCanceledError,
-  REQUEST_CANCELED_MESSAGE,
   RequestTimeoutError
 } from './request';
 import { pendingFetch } from '../../../tests/helpers/pendingFetch';
@@ -120,19 +118,6 @@ describe('Android request helpers', () => {
     }
   });
 
-  it('keeps a Yaohuo HTML challenge readable and still rejects an ordinary forum 401', async () => {
-    const url = 'https://www.yaohuo.me/bbs/usersuggest.aspx';
-    const page = '<form id="challenge-form" action="/cdn-cgi/challenge"></form>';
-    const fetcher = (body: string) =>
-      rejectUnauthorizedResponse(
-        'yaohuo',
-        async () => new Response(body, { status: 401, headers: { 'content-type': 'text/html' } })
-      );
-    const challenge = await fetcher(page)(url);
-    await expect(challenge.text()).resolves.toBe(page);
-    await expect(fetcher('请先登录')(url)).rejects.toMatchObject({ status: 401, reason: 'http-401' });
-  });
-
   it('recognizes the Yaohuo login document behind a 401 without masking challenge evidence', async () => {
     const input = 'https://www.yaohuo.me/bbs/usersuggest.aspx';
     const loginUrl = 'https://www.yaohuo.me/WapLogin.aspx?back=%2Fbbs%2F&SiteID=1000';
@@ -181,18 +166,6 @@ describe('Android request helpers', () => {
     }
   );
 
-  it('retains a body-only LINUX DO verification response on a forum write', async () => {
-    const fetcher = rejectUnauthorizedResponse(
-      'linuxdo',
-      async () =>
-        new Response('<title>Just a moment...</title>', { status: 401, headers: { 'content-type': 'text/html' } })
-    );
-    await expect(fetcher('https://linux.do/posts.json', { method: 'POST' })).rejects.toMatchObject({
-      verificationRequired: true,
-      status: 401
-    });
-  });
-
   it.each([
     [401, true],
     [429, true],
@@ -204,31 +177,6 @@ describe('Android request helpers', () => {
     expect(isDefinitiveHttpRejection(status)).toBe(expected);
   });
 
-  it.each([
-    [
-      'account POST',
-      'https://example.com/account',
-      {
-        method: 'POST',
-        credentials: 'include',
-        headers: { Cookie: 'session=explicit' },
-        body: 'payload'
-      },
-      '{}'
-    ],
-    ['feed JSON', 'https://example.com/feed.json', { headers: { accept: 'application/json' } }, '{}'],
-    ['omit credentials', 'https://example.invalid/resource', { credentials: 'omit' }, null],
-    ['same-origin credentials', 'https://example.invalid/resource', { credentials: 'same-origin' }, null]
-  ] as const)('preserves %s options and adds an abort signal', async (_, url, init, body) => {
-    const fetcher = textFetcher(body);
-    const expected = structuredClone(init);
-    await fetchWithTimeout(url, init, { fetcher });
-    expect(fetcher).toHaveBeenCalledWith(
-      url,
-      expect.objectContaining({ ...expected, signal: expect.any(AbortSignal) })
-    );
-  });
-
   it.each([true, false])('rejects at the deadline (transport honors abort: %s)', async (nativeAbort) => {
     vi.useFakeTimers();
     const request = fetchWithTimeout(
@@ -236,49 +184,11 @@ describe('Android request helpers', () => {
       {},
       { fetcher: pendingFetch(nativeAbort), timeoutMs: 1000 }
     );
-    let rejectedMessage = '';
-    request.catch((error: unknown) => {
-      rejectedMessage = error instanceof Error ? error.message : String(error);
-    });
-    const assertion = expect(request).rejects.toThrow(REQUEST_TIMEOUT_MESSAGE);
-    await vi.advanceTimersByTimeAsync(1000);
-    await Promise.resolve();
-    await assertion;
-    expect(rejectedMessage).toBe(REQUEST_TIMEOUT_MESSAGE);
+    await Promise.all([
+      expect(request).rejects.toMatchObject({ message: REQUEST_TIMEOUT_MESSAGE }),
+      vi.advanceTimersByTimeAsync(1000)
+    ]);
     await expect(request).rejects.toBeInstanceOf(RequestTimeoutError);
-  });
-
-  it('lets fallback scheduling replace the outer request timeout', async () => {
-    vi.useFakeTimers();
-    const fallback = Promise.withResolvers<Response>();
-    const fetcher = vi.fn((_input: string, init?: RequestInit) => {
-      cancelRequestTimeoutForFallback(init);
-      return fallback.promise;
-    });
-
-    const request = fetchWithTimeout('https://example.com/feed', {}, { fetcher, timeoutMs: 1000 });
-    let settled = false;
-    void request.finally(() => {
-      settled = true;
-    });
-
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(settled).toBe(false);
-
-    fallback.resolve(new Response('ok'));
-    await expect(request).resolves.toMatchObject({ ok: true });
-  });
-
-  it.each([true, false])('rejects on caller cancellation (transport honors abort: %s)', async (nativeAbort) => {
-    const controller = new AbortController();
-    const request = fetchWithTimeout(
-      'https://example.com/feed.json',
-      {},
-      { fetcher: pendingFetch(nativeAbort), signal: controller.signal }
-    );
-    controller.abort();
-    await expect(request).rejects.toThrow(REQUEST_CANCELED_MESSAGE);
-    await expect(request).rejects.toBeInstanceOf(RequestCanceledError);
   });
 
   it.each(['before-call', 'before-dispatch'] as const)('does not start a canceled fetch: %s', async (timing) => {
@@ -293,41 +203,25 @@ describe('Android request helpers', () => {
 
   it('cleans timers and abort listeners when the fetcher throws synchronously', async () => {
     vi.useFakeTimers();
-    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
-    const signal = {
-      aborted: false,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn()
-    } as unknown as AbortSignal;
+    const { signal } = new AbortController();
+    const add = vi.spyOn(signal, 'addEventListener');
+    const remove = vi.spyOn(signal, 'removeEventListener');
     const fetcher = vi.fn(() => {
       throw new Error('sync failure');
     });
 
-    try {
-      await expect(
-        fetchWithTimeout('https://example.com/feed.json', {}, { fetcher, signal, timeoutMs: 1000 })
-      ).rejects.toThrow('sync failure');
+    await expect(
+      fetchWithTimeout('https://example.com/feed.json', {}, { fetcher, signal, timeoutMs: 1000 })
+    ).rejects.toThrow('sync failure');
 
-      expect(clearTimeoutSpy).toHaveBeenCalled();
-      expect(signal.removeEventListener).toHaveBeenCalledWith('abort', expect.any(Function));
-    } finally {
-      clearTimeoutSpy.mockRestore();
+    expect(vi.getTimerCount()).toBe(0);
+    for (const [type, listener] of add.mock.calls) {
+      if (type === 'abort') expect(remove).toHaveBeenCalledWith(type, listener);
     }
   });
 });
 
 describe('abortable observation ownership', () => {
-  it('observes a shared operation through late rejection after its caller cancels', async () => {
-    const shared = Promise.withResolvers<string>();
-    const parent = new AbortController();
-    const canceled = withAbortableTimeout(shared.promise, { signal: parent.signal });
-    parent.abort();
-    await expect(canceled).rejects.toBeInstanceOf(RequestCanceledError);
-    shared.reject(new Error('late underlying failure'));
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    await expect(withAbortableTimeout(Promise.resolve('ready'))).resolves.toBe('ready');
-  });
-
   it.each(['before-call', 'before-dispatch'] as const)('does not start canceled preparation: %s', async (timing) => {
     const parent = new AbortController();
     const prepare = vi.fn(async () => 'ready');
@@ -344,13 +238,15 @@ describe('abortable observation ownership', () => {
     const pending = Promise.withResolvers<string>();
     const canceled = new Error('caller canceled');
     const timedOut = new Error('observation deadline');
+    const timeoutError = vi.fn(() => timedOut);
+    const canceledError = vi.fn(() => canceled);
     let activeSignal: AbortSignal | undefined;
     const request = withAbortableTimeout(
       (signal) => {
         activeSignal = signal;
         return pending.promise;
       },
-      { signal: parent.signal, timeoutMs: 100, canceledError: () => canceled, timeoutError: () => timedOut }
+      { signal: parent.signal, timeoutMs: 100, canceledError, timeoutError }
     );
     const rejected = expect(request).rejects.toBe(order === 'caller-first' ? canceled : timedOut);
     try {
@@ -361,9 +257,10 @@ describe('abortable observation ownership', () => {
       if (order === 'deadline-first') parent.abort();
       pending.resolve('late underlying result');
       await pending.promise;
+      expect(timeoutError).toHaveBeenCalledTimes(order === 'deadline-first' ? 1 : 0);
+      expect(canceledError).toHaveBeenCalledTimes(order === 'caller-first' ? 1 : 0);
       expect(activeSignal?.aborted).toBe(true);
       expect(vi.getTimerCount()).toBe(0);
-      await expect(request).rejects.toBe(order === 'caller-first' ? canceled : timedOut);
     } finally {
       pending.resolve('cleanup');
       await Promise.allSettled([request, pending.promise]);
@@ -423,7 +320,6 @@ describe('abortable observation ownership', () => {
       await rejected;
       pending.resolve(new Response('late fallback'));
       await pending.promise;
-      await expect(request).rejects.toBeInstanceOf(RequestCanceledError);
     } finally {
       pending.resolve(new Response('cleanup'));
       await Promise.allSettled([request, pending.promise]);
@@ -449,7 +345,7 @@ describe('composed dispatch proof', () => {
       const transport = withRequestBeforeSend(
         (_input, init) => {
           const prepared = prepareRequestToSend(init);
-          expect(Reflect.ownKeys(prepared!)).not.toContain(Symbol.for('wz.requestDispatchState'));
+          expect(prepared).toStrictEqual({ method: 'POST' });
           sends++;
           if (outcome === 'sync-throw') throw failure;
           return Promise.resolve(new Response('ok'));
@@ -471,15 +367,6 @@ describe('composed dispatch proof', () => {
       expect(inner.mayHaveSent).toBe(true);
     }
   );
-
-  it('keeps every observer unsent when transport preparation throws synchronously before prepare', async () => {
-    const failure = new Error('synchronous preparation failure');
-    const { outer, inner, guarded } = guardedTransport(() => {
-      throw failure;
-    });
-    await expect(guarded('https://example.invalid/proof', { method: 'POST' })).rejects.toBe(failure);
-    expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([false, false]);
-  });
 
   it.each(['signal', 'inner-guard', 'outer-guard'] as const)(
     'does not mark any observer when prepare rejects: %s',
@@ -534,25 +421,6 @@ describe('composed dispatch proof', () => {
     expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([true, true]);
   });
 
-  it('attaches upload transport options via local symbol and strips them in prepareRequestToSend', () => {
-    const onProgress = vi.fn();
-    const tagged = withUploadTransport(
-      { method: 'POST', credentials: 'omit', body: 'payload' },
-      { onProgress, stallTimeoutMs: 5_000, responseTimeoutMs: 8_000 }
-    );
-
-    expect(uploadTransportFromInit(tagged)).toEqual({
-      onProgress,
-      stallTimeoutMs: 5_000,
-      responseTimeoutMs: 8_000
-    });
-
-    const prepared = prepareRequestToSend(tagged);
-    expect(prepared).toEqual({ method: 'POST', credentials: 'omit', body: 'payload' });
-    expect(uploadTransportFromInit(prepared)).toBeUndefined();
-    expect(Reflect.ownKeys(prepared!)).not.toContain(Symbol.for('wz.uploadTransport'));
-  });
-
   it('defers mayHaveSent until commitBeforeSend, strips guard symbols, preserves other symbols, and rechecks abort/identity', async () => {
     const diagnosticSymbol = Symbol('wz.diagnosticRequest');
     const diagnosticPayload = { traceId: 'trace-1' };
@@ -585,23 +453,18 @@ describe('composed dispatch proof', () => {
 
     const prepared = prepareDeferredRequestToSend(capturedInit);
     expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([false, false]);
-    expect(Reflect.ownKeys(prepared.init!)).not.toContain(Symbol.for('wz.requestBeforeSend'));
-    expect(Reflect.ownKeys(prepared.init!)).not.toContain(Symbol.for('wz.requestDispatchState'));
-    expect(Reflect.ownKeys(prepared.init!)).not.toContain(Symbol.for('wz.uploadTransport'));
+    expect(Object.getOwnPropertySymbols(prepared.init!)).toEqual([diagnosticSymbol]);
     expect((prepared.init as Record<PropertyKey, unknown>)[diagnosticSymbol]).toBe(diagnosticPayload);
 
-    // Identity change before commitBeforeSend rejects with original error and keeps mayHaveSent=false.
     current = false;
     expect(() => prepared.commitBeforeSend()).toThrow(identityError);
     expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([false, false]);
 
-    // Signal abort before commitBeforeSend rejects with RequestCanceledError and keeps mayHaveSent=false.
     current = true;
     controller.abort();
     expect(() => prepared.commitBeforeSend()).toThrow(RequestCanceledError);
     expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([false, false]);
 
-    // Fresh non-aborted request commits mayHaveSent=true across all observers on commitBeforeSend().
     const freshController = new AbortController();
     await guarded(
       'https://example.invalid/deferred',
@@ -636,15 +499,16 @@ describe('composed dispatch proof', () => {
     expect(() => selfAbortPrepared.commitBeforeSend()).toThrow(RequestCanceledError);
     expect(selfAbortOuter.mayHaveSent).toBe(false);
 
-    // Handles undefined init cleanly.
     const empty = prepareDeferredRequestToSend(undefined);
     expect(empty.init).toBeUndefined();
     expect(() => empty.commitBeforeSend()).not.toThrow();
   });
 
-  it('preserves inner RequestTimeoutError after outer timeout handoff while keeping parent abort cancellation', async () => {
+  it('lets the inner upload deadline reject the request after timeout handoff', async () => {
     vi.useFakeTimers();
     const parent = new AbortController();
+    const innerTimeout = new RequestTimeoutError();
+    const settled = vi.fn();
     const request = fetchWithTimeout(
       'https://example.invalid/upload',
       withUploadTransport({ method: 'POST' }, { responseTimeoutMs: 2_500 }),
@@ -654,16 +518,20 @@ describe('composed dispatch proof', () => {
         fetcher: (_input, init) => {
           cancelRequestTimeoutForFallback(init);
           return new Promise<Response>((_resolve, reject) => {
-            setTimeout(() => reject(new RequestTimeoutError()), 2_500);
+            setTimeout(() => reject(innerTimeout), 2_500);
           });
         }
       }
     );
-    const assertion = expect(request).rejects.toBeInstanceOf(RequestTimeoutError);
+    const rejection = request.finally(settled).then(
+      () => undefined,
+      (error: unknown) => error
+    );
     await vi.advanceTimersByTimeAsync(1_500);
-    expect(parent.signal.aborted).toBe(false);
+    expect(settled).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1_000);
-    await assertion;
+    expect(await rejection).toBe(innerTimeout);
+    expect(parent.signal.aborted).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

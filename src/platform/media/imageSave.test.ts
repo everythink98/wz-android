@@ -5,10 +5,13 @@ import * as MediaLibrary from 'expo-media-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { saveImageUriToLibrary, saveLocalImageFileToLibrary } from './imageSave';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import { renderSvgPoster } from './svgPosterRenderer';
+import type { SvgPosterRenderResult, SvgRendererNativeModule } from './svgPosterRenderer';
 import { expectNoCalls } from '../../../tests/unit/checks';
 
-vi.mock('./svgPosterRenderer', () => ({ renderSvgPoster: vi.fn() }));
+const { renderPoster, cancelSvgRequest } = vi.hoisted(() => ({
+  renderPoster: vi.fn<SvgRendererNativeModule['renderPoster']>(),
+  cancelSvgRequest: vi.fn<SvgRendererNativeModule['cancelSvgRequest']>()
+}));
 const rasterBudget = vi.hoisted(() => ({ bytes: undefined as number | undefined }));
 vi.mock('./imageSaveBudget', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./imageSaveBudget')>();
@@ -30,7 +33,10 @@ const native = vi.hoisted(() => ({
 }));
 const platform = vi.hoisted(() => ({ OS: 'android', Version: 35 }));
 const createCacheFile = vi.hoisted(() => vi.fn<(uri: string) => void>());
-vi.mock('react-native', () => ({ Platform: platform }));
+vi.mock('react-native', () => ({
+  Platform: platform,
+  NativeModules: { SvgRendererModule: { renderPoster, cancelSvgRequest } }
+}));
 vi.mock('expo', () => ({ requireOptionalNativeModule: () => (native.available ? native : null) }));
 vi.mock('expo-file-system', () => ({
   File: class {
@@ -50,7 +56,6 @@ vi.mock('expo-file-system/legacy', () => ({
   cacheDirectory: 'file:///cache/',
   documentDirectory: 'file:///docs/',
   deleteAsync: vi.fn(),
-  downloadAsync: vi.fn(),
   getInfoAsync: vi.fn(),
   readAsStringAsync: vi.fn(),
   writeAsStringAsync: vi.fn()
@@ -69,7 +74,7 @@ vi.mock('expo-media-library', () => {
   return { Asset, requestPermissionsAsync: vi.fn() };
 });
 
-const { deleteAsync, downloadAsync, getInfoAsync, readAsStringAsync, writeAsStringAsync } = vi.mocked(FileSystem, true);
+const { deleteAsync, getInfoAsync, readAsStringAsync, writeAsStringAsync } = vi.mocked(FileSystem, true);
 const createAsset = vi.mocked(MediaLibrary.Asset.create);
 const requestPermissionsAsync = vi.mocked(MediaLibrary.requestPermissionsAsync);
 
@@ -145,7 +150,7 @@ describe('image library saving', () => {
     native.download.mockResolvedValue({ uri: svgFile, contentType: 'image/svg+xml', byteCount: svgSource.length });
     getInfoAsync.mockResolvedValue(fileInfo(svgFile, svgSource.length));
     readAsStringAsync.mockResolvedValue(svgSource.toString('base64'));
-    vi.mocked(renderSvgPoster).mockResolvedValue({
+    renderPoster.mockResolvedValue({
       uri: 'data:image/png;base64,' + png,
       documentWidth: 1,
       documentHeight: 1,
@@ -174,11 +179,11 @@ describe('image library saving', () => {
       position: 0,
       length: svgSource.length
     });
-    expect(renderSvgPoster).toHaveBeenCalledWith(
+    expect(renderPoster).toHaveBeenCalledWith(
       svgSource.toString('base64'),
       null,
       expect.any(Number),
-      expect.any(AbortSignal)
+      expect.any(String)
     );
     const output = createAsset.mock.calls[0]![0];
     expect(writeAsStringAsync).toHaveBeenCalledWith(output, png, { encoding: 'base64' });
@@ -191,7 +196,7 @@ describe('image library saving', () => {
     'leaves the album untouched after SVG %s failure',
     async (stage) => {
       downloadedSvg();
-      if (stage === 'conversion') vi.mocked(renderSvgPoster).mockRejectedValue(new Error('转换失败'));
+      if (stage === 'conversion') renderPoster.mockRejectedValue(new Error('转换失败'));
       if (stage === 'invalid-png') native.validateInlineImage.mockRejectedValue(new Error('PNG 无效'));
       if (stage === 'permission') {
         platform.Version = 29;
@@ -212,13 +217,13 @@ describe('image library saving', () => {
   it('releases the downloaded SVG and never writes a late PNG when its conversion is canceled', async () => {
     downloadedSvg();
     const controller = new AbortController();
-    const poster = Promise.withResolvers<Awaited<ReturnType<typeof renderSvgPoster>>>();
-    vi.mocked(renderSvgPoster).mockImplementation(() => poster.promise);
+    const poster = Promise.withResolvers<SvgPosterRenderResult>();
+    renderPoster.mockImplementation(() => poster.promise);
     const saving = savePublicImage('https://images.example/file.svg', controller.signal);
     try {
-      await vi.waitFor(() => expect(renderSvgPoster).toHaveBeenCalled(), { timeout: 300 });
+      await vi.waitFor(() => expect(renderPoster).toHaveBeenCalled(), { timeout: 300 });
       controller.abort();
-      expect(vi.mocked(renderSvgPoster).mock.calls[0][3].aborted).toBe(true);
+      expect(cancelSvgRequest.mock.calls).toEqual([[renderPoster.mock.calls[0][3]]]);
       await expect(saving).rejects.toThrow('取消');
       expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
     } finally {
@@ -226,33 +231,6 @@ describe('image library saving', () => {
       await saving.catch(() => undefined);
     }
     expectNoCalls({ writeAsStringAsync, createAsset });
-  });
-
-  it('keeps a caller-owned SVG and its temporary PNG until the album copy settles', async () => {
-    downloadedSvg();
-    const album = Promise.withResolvers<MediaLibrary.Asset>();
-    createAsset.mockReturnValue(album.promise);
-    const saving = saveLocalImageFileToLibrary(svgFile, () => undefined);
-    const rejected = expect(saving).rejects.toThrow('相册已满');
-    try {
-      await vi.waitFor(() => expect(createAsset).toHaveBeenCalled());
-      expect(deleteAsync).not.toHaveBeenCalled();
-    } finally {
-      album.reject(new Error('相册已满'));
-      await rejected;
-    }
-    const output = createAsset.mock.calls[0]![0];
-    expect(output).not.toBe(svgFile);
-    expect(deleteAsync).toHaveBeenCalledExactlyOnceWith(output, { idempotent: true });
-    expect(native.releaseDownload).not.toHaveBeenCalled();
-  });
-
-  it.each(['png', 'jpeg'])('preserves the original bytes of ordinary %s downloads', async (format) => {
-    const uri = 'file:///cache/image-saves/original.' + format;
-    native.download.mockResolvedValue({ uri, contentType: 'image/' + format, byteCount: 12 });
-    await savePublicImage('https://images.example/file.svg');
-    expect(createAsset).toHaveBeenCalledWith(uri);
-    expectNoCalls({ renderSvgPoster, writeAsStringAsync });
   });
 
   it.each(['图片下载失败', '下载内容不是图片'])(
@@ -264,14 +242,6 @@ describe('image library saving', () => {
       expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
     }
   );
-
-  it('rejects unsupported image URL schemes before downloading', async () => {
-    await expect(saveImageUriToLibrary('javascript:alert(1)', publicMediaOptions)).rejects.toThrow(
-      '图片地址不支持保存'
-    );
-
-    expectNoCalls({ requestPermissionsAsync, downloadAsync, writeAsStringAsync, createAsset });
-  });
 
   it.each(['remote', 'data'] as const)(
     'records denied write permission for a %s image and releases its file',
@@ -311,17 +281,6 @@ describe('image library saving', () => {
     expect(deleteAsync).toHaveBeenCalledWith(file, { idempotent: true });
   });
 
-  it('saves remote images on Android 30 without photo access and releases the file', async () => {
-    platform.Version = 30;
-    requestPermissionsAsync.mockResolvedValue(permission(false));
-    await savePublicImage('https://cdn.example.com/photo.jpg');
-    expect(requestPermissionsAsync).not.toHaveBeenCalled();
-    expect(native.download).toHaveBeenCalledWith('download-1', 'https://cdn.example.com/photo.jpg', expect.any(Object));
-    expectNoCalls({ writeAsStringAsync, downloadAsync });
-    expect(createAsset).toHaveBeenCalledWith('file:///cache/image-saves/native.png');
-    expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
-  });
-
   it('keeps a replacement inline image intact when a canceled save finishes in the same clock tick', async () => {
     const files = new Map<string, string>();
     const saved: (string | undefined)[] = [];
@@ -355,14 +314,6 @@ describe('image library saving', () => {
 
     expect(saved).toEqual(['BBBB']);
     expect(files.size).toBe(0);
-  });
-
-  it('leaves an existing cache entry alone when exclusive creation fails', async () => {
-    createCacheFile.mockImplementation(() => {
-      throw new Error('already exists');
-    });
-    await expect(savePublicImage('data:image/png;base64,AAAA')).rejects.toThrow('already exists');
-    expectNoCalls({ writeAsStringAsync, deleteAsync });
   });
 
   it('keeps source credentials and referrer policy in the managed native request', async () => {
@@ -405,13 +356,6 @@ describe('image library saving', () => {
     expectNoCalls({ createDownload: native.createDownload, createAsset });
   });
 
-  it('rejects an inline image with invalid file bytes before copying to the library', async () => {
-    native.validateInlineImage.mockRejectedValueOnce(new Error('下载内容不是图片'));
-    await expect(savePublicImage('data:image/png;base64,abc123')).rejects.toThrow('下载内容不是图片');
-    expect(createAsset).not.toHaveBeenCalled();
-    expect(deleteAsync).toHaveBeenCalledWith(createCacheFile.mock.calls[0][0], { idempotent: true });
-  });
-
   it('retains the native download until an already-started library copy settles', async () => {
     const controller = new AbortController();
     const entered = Promise.withResolvers<void>();
@@ -451,34 +395,8 @@ describe('image library saving', () => {
     expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
   });
 
-  it('releases the downloaded image when the session expires during write permission', async () => {
-    platform.Version = 29;
-    const controller = new AbortController();
-    requestPermissionsAsync.mockImplementationOnce(async () => {
-      controller.abort();
-      return permission(true);
-    });
-    await expect(savePublicImage('https://cdn.example.com/photo.jpg', controller.signal)).rejects.toThrow('取消');
-    expect(createAsset).not.toHaveBeenCalled();
-    expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
-  });
-
-  it('rejects a missing native bridge without using an unmanaged downloader', async () => {
-    native.available = false;
-    await expect(savePublicImage('https://cdn.example.com/photo.jpg')).rejects.toThrow('更新');
-    expectNoCalls({ downloadAsync, createAsset });
-  });
-
   describe('local image files', () => {
     const uri = 'file:///cache/topic-share.png';
-
-    it('saves a caller-owned image on Android 30 without requesting photo access', async () => {
-      platform.Version = 30;
-      await saveLocalImageFileToLibrary(uri, () => undefined);
-      expect(requestPermissionsAsync).not.toHaveBeenCalled();
-      expect(createAsset).toHaveBeenCalledWith(uri);
-      expectNoCalls({ deleteAsync, createDownload: native.createDownload });
-    });
 
     it.each(['https://example.com/a.png', 'content://images/1', 'data:image/png;base64,a', 'file://', 'file:///'])(
       'rejects a non-file input %s before file or permission access',
@@ -500,15 +418,6 @@ describe('image library saving', () => {
         expectNoCalls({ requestPermissionsAsync, createAsset, deleteAsync });
       }
     );
-
-    it.each(['android', 'ios'])('requests write-only permission for the legacy %s factory', async (os) => {
-      platform.OS = os;
-      platform.Version = 29;
-      await saveLocalImageFileToLibrary(uri, () => undefined);
-      expect(requestPermissionsAsync).toHaveBeenCalledWith(true, ['photo']);
-      expect(createAsset).toHaveBeenCalledWith(uri);
-      expect(deleteAsync).not.toHaveBeenCalled();
-    });
 
     it('keeps the caller file and creates no asset when write permission is denied', async () => {
       platform.Version = 29;

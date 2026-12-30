@@ -113,10 +113,13 @@ function optionsFor(
     getLinuxDoUserAgent: () => 'linux.do',
     getNodeSeekUserAgent: () => 'NodeSeek',
     onSessionExpired: jest.fn(),
+    checkRestoredAccount: jest.fn(() => undefined),
     requestAccountRecheck: jest.fn(),
     openSource: () => true,
+    notify: jest.fn(),
     privateAccessAllowed: (candidate, identityKey) => candidate === source && identityKey === `${source}:${userId}`,
     remoteReady: true,
+    sessionsReady: true,
     sessionEpochs: initialForumSessionEpochs,
     sessions
   };
@@ -131,6 +134,11 @@ async function settleWorkers() {
       await jest.advanceTimersByTimeAsync(0);
     }
   });
+}
+
+function expectActiveListener() {
+  const subscriptions = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.results;
+  expect(subscriptions.filter(({ value }) => jest.mocked(value.remove).mock.calls.length === 0)).toHaveLength(1);
 }
 
 async function expectDetached(requestCount: () => number) {
@@ -210,8 +218,9 @@ describe('notification runtime repeated lifecycle pressure', () => {
       await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(workerCount + 1));
       await settleWorkers();
       expect(listRequests()).toBe(listCount + 3);
-      expect(hook.result.current.unreadTotal).toBe(1);
+      expect(hook.result.current.hasUnreadNotifications).toBe(true);
       expect((await loadNotificationState()).sources.nodeseek.baselineReady).toBe(true);
+      expectActiveListener();
       await hook.unmount();
       await expectDetached(() => fetcher.mock.calls.length);
     }
@@ -313,7 +322,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
         await settleWorkers();
         expectedIds = [String(id * 10 + 1), String(id * 10 + 2), ...expectedIds];
         const unreadCount = source === 'linuxdo' ? 50 + id : 4;
-        expect(hook.result.current.unreadTotal).toBe(unreadCount);
+        expect(hook.result.current.hasUnreadNotifications).toBe(true);
         expect((await loadNotificationState()).sources[source]).toMatchObject({
           identityKey: `${source}:${42 + Math.floor(cycle / 5) * 5}`,
           unreadCount,
@@ -326,8 +335,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
             source,
             {
               title: source === 'linuxdo' ? 'linux.do' : '妖火',
-              body: `actor-${id}${source === 'linuxdo' ? '发表了回复' : '发来了私信'}，另有 1 条新互动`,
-              data: { source }
+              body: `actor-${id}${source === 'linuxdo' ? '发表了回复' : '发来了私信'}，另有 1 条新互动`
             },
             expect.stringContaining(encodeURIComponent(`${source}:${42 + Math.floor(cycle / 5) * 5}`)),
             expect.any(Function)
@@ -337,6 +345,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
         expect(chatReads).toHaveLength(source === 'linuxdo' ? 1 + cycle : 0);
         expect(fetcher.mock.calls.length - chatReads.length).toBe(2 * (1 + cycle + Math.floor(cycle / 5)));
         expect(mockWorkerPeak).toBe(1);
+        expectActiveListener();
       }
       expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(source === 'linuxdo' ? 25 : 21);
       await hook.unmount();
@@ -374,8 +383,9 @@ describe('notification runtime repeated lifecycle pressure', () => {
       await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(id * 2));
       await settleWorkers();
       expect(mockWorkerPeak).toBe(1);
+      expectActiveListener();
       expect(fetcher).toHaveBeenCalledTimes(id * 15);
-      expect(hook.result.current.unreadTotal).toBe(id);
+      expect(hook.result.current.hasUnreadNotifications).toBe(true);
       const saved = (await loadNotificationState()).sources.nodeseek;
       expect(saved.deliveredIds).toEqual(Array.from({ length: id }, (_, index) => `reply-to-me:row:${id - index}:7:`));
       expect(saved.unreadCount).toBe(id);
@@ -383,7 +393,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       if (id > 1) {
         expect(presentSourceNotification).toHaveBeenLastCalledWith(
           'nodeseek',
-          { title: 'NodeSeek', body: `actor-${id}发表了回复`, data: { source: 'nodeseek' } },
+          { title: 'NodeSeek', body: `actor-${id}发表了回复` },
           expect.stringContaining('nodeseek%3A42'),
           expect.any(Function)
         );
@@ -416,10 +426,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
 
     for (let cycle = 1; cycle <= 12; cycle += 1) {
       holdSnapshots = true;
-      let refresh!: Promise<unknown>;
-      await act(async () => {
-        refresh = hook.result.current.refreshSnapshots();
-      });
+      const { pending: identityRefresh } = await actStart(() => hook.result.current.refreshSnapshots());
       await waitFor(() => expect(pending).toHaveLength(cycle * 2 - 1));
       const previousIdentity = pending.at(-1)!;
       total = cycle + 1;
@@ -429,9 +436,9 @@ describe('notification runtime repeated lifecycle pressure', () => {
       await waitFor(() => expect(previousIdentity.signal.aborted).toBe(true));
       await act(async () => {
         previousIdentity.release();
-        await refresh;
+        await identityRefresh;
       });
-      await waitFor(() => expect(hook.result.current.unreadTotal).toBe(total));
+      await waitFor(() => expect(hook.result.current.hasUnreadNotifications).toBe(true));
       await settleWorkers();
       expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
         identityKey: `nodeseek:${42 + cycle}`,
@@ -440,9 +447,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       });
 
       holdSnapshots = true;
-      await act(async () => {
-        refresh = hook.result.current.refreshSnapshots();
-      });
+      const { pending: disabledRefresh } = await actStart(() => hook.result.current.refreshSnapshots());
       await waitFor(() => expect(pending).toHaveLength(cycle * 2));
       const disabledSource = pending.at(-1)!;
       options = { ...options, ...sourceSelection([]) };
@@ -450,16 +455,16 @@ describe('notification runtime repeated lifecycle pressure', () => {
       await waitFor(() => expect(disabledSource.signal.aborted).toBe(true));
       await act(async () => {
         disabledSource.release();
-        await refresh;
+        await disabledRefresh;
       });
       await waitFor(() => expect(hook.result.current.state.sources.nodeseek.baselineReady).toBe(false));
       expect(hook.result.current.activeSources).toEqual([]);
-      expect(hook.result.current.unreadTotal).toBe(0);
+      expect(hook.result.current.hasUnreadNotifications).toBe(false);
       expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual([]);
       holdSnapshots = false;
       options = { ...options, ...sourceSelection(['nodeseek']) };
       await act(async () => hook.rerender({}));
-      await waitFor(() => expect(hook.result.current.unreadTotal).toBe(total));
+      await waitFor(() => expect(hook.result.current.hasUnreadNotifications).toBe(true));
       await settleWorkers();
       expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
         identityKey: `nodeseek:${42 + cycle}`,
@@ -468,6 +473,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       });
       expect(presentSourceNotification).not.toHaveBeenCalled();
       expect(mockWorkerPeak).toBe(1);
+      expectActiveListener();
     }
     holdSnapshots = true;
     const { pending: finalRefresh } = await actStart(() => hook.result.current.refreshSnapshots());
@@ -517,7 +523,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
         options = { ...options, ...sourceSelection(['nodeseek']) };
         await act(async () => hook.rerender({}));
       }
-      await waitFor(() => expect(hook.result.current.unreadTotal).toBe(id));
+      await waitFor(() => expect(hook.result.current.hasUnreadNotifications).toBe(true));
       await act(async () => jest.advanceTimersByTimeAsync(0));
       expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(cycle * 2);
       expect(releases.size).toBe(3);
@@ -534,6 +540,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       });
       expect(presentSourceNotification).not.toHaveBeenCalled();
       expect(mockWorkerPeak).toBe(1);
+      expectActiveListener();
     }
     id += 1;
     holdLists = true;

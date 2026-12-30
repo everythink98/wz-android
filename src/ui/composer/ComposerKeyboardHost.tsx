@@ -43,7 +43,7 @@ const AnimatedNativeHost = Animated.createAnimatedComponent(NativeHost);
 type HostProps = Omit<NativeHostProps, 'style'> & Pick<ComponentProps<typeof AnimatedNativeHost>, 'style'>;
 
 export const ComposerKeyboardHost = forwardRef<ComposerKeyboardHostHandle, HostProps>(function ComposerKeyboardHost(
-  { enabled, dismissOnDisable, hiddenLayoutHeight, onImeBack, ...props },
+  { enabled, onImeBack, ...props },
   ref
 ) {
   const nativeRef = useRef<ComponentRef<typeof NativeHost>>(null);
@@ -117,8 +117,6 @@ export const ComposerKeyboardHost = forwardRef<ComposerKeyboardHostHandle, HostP
       {...props}
       ref={nativeRef}
       enabled={enabled}
-      dismissOnDisable={dismissOnDisable}
-      hiddenLayoutHeight={hiddenLayoutHeight}
       reportImeBack={onImeBack !== undefined}
       onImeBack={onImeBack}
       onKeyboardHidden={({ nativeEvent }) => {

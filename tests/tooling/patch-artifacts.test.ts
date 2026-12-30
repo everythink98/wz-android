@@ -7,12 +7,12 @@ const rootDir = path.resolve(__dirname, '../..');
 const patches = listDependencyPatches(rootDir);
 
 describe('installed dependency patches', () => {
-  it.each(patches)('%s matches the installed dependency', (patch) => {
-    expect(() =>
-      execFileSync('git', ['apply', '--reverse', '--check', '--unsafe-paths', '--', patch], {
-        cwd: rootDir,
-        stdio: 'pipe'
-      })
-    ).not.toThrow();
+  it.each(patches)('%s matches the installed dependency and excludes native tests', (patch) => {
+    const stats = execFileSync('git', ['apply', '--reverse', '--check', '--numstat', '-z', '--', patch], {
+      cwd: rootDir,
+      encoding: 'utf8'
+    });
+    expect(stats).not.toBe('');
+    expect(stats).not.toMatch(/\/src\/(?:test|androidTest)\//);
   });
 });

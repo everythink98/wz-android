@@ -13,5 +13,3 @@ export type AccountCenterCommand =
   | { type: 'logout-site'; site: SessionSite }
   | { type: 'save-credential'; site: CredentialSite; account: string; password: string; allowUnprotected?: boolean }
   | { type: 'delete-credential'; site: CredentialSite };
-
-export type AccountCredentialFillAttempt = { site: CredentialSite; attempt: number };

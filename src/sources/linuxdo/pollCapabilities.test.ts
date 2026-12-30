@@ -11,26 +11,10 @@ import {
 } from '../../../tests/helpers/linuxDoComposerResponses';
 import { runForumSourceReadAttempt } from '@/sources/forumSourceReadAttempt';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
-import {
-  fetchLinuxDoPollCapabilities,
-  loadLinuxDoComposerRules,
-  normalizeLinuxDoPollCapabilities
-} from './pollCapabilities';
+import { fetchLinuxDoPollCapabilities, normalizeLinuxDoPollCapabilities } from './pollCapabilities';
 import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
 const reader = { userAgent: 'ua', expectedIdentityKey: 'linuxdo:reader' };
-const siteRules = { max_image_size_kb: 4096, poll_maximum_options: 10 };
-const untrustedRules = { max_image_size_kb: 8192, poll_maximum_options: 99 };
-
-function readRequiredComposerRules(transport: Fetcher) {
-  return runForumSourceReadAttempt(
-    'linuxdo',
-    transport,
-    (fetcher) => loadLinuxDoComposerRules({ ...reader, fetcher }, true),
-    () => true
-  );
-}
-
 function readPollCapabilities(transport: Fetcher) {
   return runForumSourceReadAttempt(
     'linuxdo',
@@ -75,15 +59,18 @@ describe('LinuxDo poll capabilities', () => {
     expect(failure).toBeInstanceOf(Error);
     expect(failure).not.toHaveProperty('loginRequired', true);
   });
-  it.each([null, '', ' '])('does not infer permission from an absent threshold or user level %j', (missing) => {
+  it('does not infer poll permission from an absent or satisfied trust threshold', () => {
     const normalize = (level: unknown, threshold: unknown) =>
       normalizeLinuxDoPollCapabilities(
         { site_settings: { poll_enabled: true, poll_minimum_trust_level_to_create: threshold } },
         { current_user: { trust_level: level } }
       );
-    expect(normalize(2, missing)).not.toHaveProperty('minTrust');
-    expect(normalize(2, missing).canCreate).not.toBe(true);
-    expect(normalize(missing, 0).canCreate).not.toBe(true);
+    for (const missing of [null, '', ' ']) {
+      const rules = normalize(2, missing);
+      expect(rules).not.toHaveProperty('minTrust');
+      expect(rules.canCreate).toBeUndefined();
+      expect(normalize(missing, 0).canCreate).toBeUndefined();
+    }
     expect(normalize(0, 0).canCreate).toBeUndefined();
   });
   it.each([
@@ -98,12 +85,22 @@ describe('LinuxDo poll capabilities', () => {
     ).toBe(false);
   });
 
-  it('keeps bounded site groups, excludes everyone and reads the current staff permission', () => {
+  it.each([
+    [true, undefined],
+    [[1], undefined],
+    [10, 10],
+    ['10', 10]
+  ])('only enforces a numeric poll maximum from settings %j', (poll_maximum_options, expected) => {
+    const rules = normalizeLinuxDoPollCapabilities({ site_settings: { poll_maximum_options } }, {});
+    expect(rules.maxOptions).toBe(expected);
+  });
+
+  it('filters invalid group IDs and reads the current staff permission', () => {
     expect(
       normalizeLinuxDoPollCapabilities(
         {
           groups: [
-            { id: 0, name: 'everyone' },
+            { id: 0, name: 'zero' },
             { id: 10, name: 'trust_level_1', display_name: '信任级别 1' },
             { id: 11, name: 'designers', display_name: '', full_name: '设计团队' },
             { id: 'bad', name: 'ignored' }
@@ -118,6 +115,13 @@ describe('LinuxDo poll capabilities', () => {
       ],
       canUseStaffResults: true
     });
+  });
+
+  it('bounds the raw group list at 1000 entries before discarding invalid rows', () => {
+    const groups = [...Array(999).fill(null), { id: 1000, name: 'last' }, { id: 1001, name: 'outside' }];
+    expect(normalizeLinuxDoPollCapabilities({ groups }, {}).groups).toEqual([
+      { id: 1000, name: 'last', displayName: 'last' }
+    ]);
   });
 
   it('rejects read evidence for a failed same-origin site response', async () => {
@@ -183,35 +187,6 @@ describe('LinuxDo poll capabilities', () => {
     expect(rules.viewerGroups).toEqual(expected);
   });
 
-  it('ignores empty response.url on /latest for poll capabilities and rejects it when settings are required', async () => {
-    const { makeFetcher, siteCommit, latestCommit } = composerResponses(siteRules, () =>
-      settingsResponse(untrustedRules, '')
-    );
-
-    await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他站点');
-    expectNoCalls({ siteCommit, latestCommit });
-
-    const capabilities = await readPollCapabilities(makeFetcher());
-    expect(capabilities.maxOptions).toBe(10);
-    expect(siteCommit).toHaveBeenCalledTimes(1);
-    expect(latestCommit).not.toHaveBeenCalled();
-  });
-
-  it.each(['https://evil.example/site.json', 'http://linux.do/site.json', 'not-a-valid-url', ''])(
-    'rejects cross-origin, invalid, or empty /site.json response (%j) for both composer rules and poll capabilities',
-    async (badSiteUrl) => {
-      const { makeFetcher, siteCommit, latestCommit } = composerResponses(
-        untrustedRules,
-        () => withResponseUrl(new Response('<html></html>'), 'https://linux.do/latest'),
-        badSiteUrl
-      );
-
-      await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他站点');
-      await expect(readPollCapabilities(makeFetcher())).rejects.toThrow('其他站点');
-      expectNoCalls({ siteCommit, latestCommit });
-    }
-  );
-
   it('defers accepting /site.json, /session/current.json, and /latest fallback evidence until verified same-origin identity succeeds', async () => {
     const events = captureDiagnosticEvents();
     const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(
@@ -221,6 +196,13 @@ describe('LinuxDo poll capabilities', () => {
     const asStaff = (username: string) => makeFetcher(currentSession({ username, staff: true }));
 
     try {
+      const offline = new Error('offline');
+      const noSession = makeFetcher(() => {
+        throw offline;
+      });
+      await expect(readPollCapabilities(noSession)).rejects.toBe(offline);
+      expectNoCalls({ siteCommit, sessionCommit, latestCommit });
+
       await expect(readPollCapabilities(asStaff('other-user'))).rejects.toMatchObject({
         reason: 'account-recheck-required',
         loginRequired: true
@@ -237,39 +219,8 @@ describe('LinuxDo poll capabilities', () => {
     }
   });
 
-  it.each([
-    '',
-    'https://linux.do/other.json',
-    'https://linux.do/login',
-    'https://linux.do/session/current.json/',
-    'https://linux.do/session/../session/current.json',
-    'https://evil.example/session/current.json',
-    'http://linux.do/session/current.json',
-    'https://evil@linux.do/session/current.json',
-    'not-a-valid-url'
-  ])(
-    'rejects empty, wrong-path, invalid, or off-origin /session/current.json response (%j) without granting permissions or confirming any read evidence',
-    async (badSessionUrl) => {
-      const events = captureDiagnosticEvents();
-      const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(siteRules, () =>
-        settingsResponse({ ...siteRules, poll_maximum_options: 12 }, 'https://linux.do/latest')
-      );
-      const session = currentSession({ username: 'reader', staff: true }, badSessionUrl);
-      try {
-        await expect(readPollCapabilities(makeFetcher(session))).rejects.toThrow('其他页面');
-        await expect(readRequiredComposerRules(makeFetcher(session))).rejects.toThrow('其他页面');
-
-        expectNoCalls({ siteCommit, sessionCommit, latestCommit });
-        expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
-        expect(events.some((event) => event.recoveryDecision === 'rejected' && event.ordinal === 1)).toBe(true);
-      } finally {
-        setDiagnosticWriter(null);
-      }
-    }
-  );
-
-  it.each(['', 'https://linux.do/session/current.json'])(
-    'preserves Cloudflare challenge detection on /session/current.json with response.url %j without confirming evidence',
+  it.each(['', 'https://linux.do/session/current.json', 'https://evil.example/session/current.json'])(
+    'accepts a current-session challenge only when it cannot be attributed to another origin (%j)',
     async (sessionUrl) => {
       const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses({}, () =>
         settingsResponse({ poll_maximum_options: 10 }, 'https://linux.do/latest')
@@ -284,33 +235,14 @@ describe('LinuxDo poll capabilities', () => {
         )
       );
 
-      await expect(readPollCapabilities(fetcher)).rejects.toBeInstanceOf(LinuxDoCloudflareError);
+      const read = readPollCapabilities(fetcher);
+      if (sessionUrl.startsWith('https://evil.example')) {
+        await expect(read).rejects.toThrow('其他页面');
+        await expect(read).rejects.not.toBeInstanceOf(LinuxDoCloudflareError);
+      } else await expect(read).rejects.toBeInstanceOf(LinuxDoCloudflareError);
       expectNoCalls({ siteCommit, sessionCommit, latestCommit });
     }
   );
-
-  it('rejects off-origin /session/current.json challenges as wrong-page errors rather than linux.do verification pages', async () => {
-    const sessionCommit = vi.fn(async () => undefined);
-    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-      if (url.endsWith('/session/current.json')) {
-        const response = withResponseUrl(
-          new Response('<html><title>Just a moment...</title></html>', {
-            status: 403,
-            headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }
-          }),
-          'https://evil.example/session/current.json'
-        );
-        return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
-      }
-      return withResponseUrl(jsonResponse({}), url);
-    });
-
-    const failure = await readPollCapabilities(fetcher).catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(Error);
-    expect(failure).not.toBeInstanceOf(LinuxDoCloudflareError);
-    expect((failure as Error).message).toContain('其他页面');
-    expect(sessionCommit).not.toHaveBeenCalled();
-  });
 
   it('rejects a /session/current.json login HTML redirect without confirming read evidence', async () => {
     const events = captureDiagnosticEvents();

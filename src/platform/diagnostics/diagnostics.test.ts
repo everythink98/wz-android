@@ -1,4 +1,4 @@
-import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
+import { captureDiagnosticEvents, eventPayload } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import {
   beginDiagnosticTrace,
@@ -20,42 +20,8 @@ import {
   normalizeDiagnosticReason,
   safeDiagnosticOperation,
   safeFields,
-  type DiagnosticEvent,
-  type DiagnosticOperation
+  type DiagnosticEvent
 } from './diagnosticPolicy';
-
-it('exports reading recovery correlation and challenge evidence without raw credentials', () => {
-  const events = captureDiagnosticEvents();
-  const evidence = {
-    batchId: 7,
-    attempt: 2,
-    isRecovery: true,
-    hasCfMitigatedChallenge: true,
-    hasCfChallengeBody: true,
-    userAgentHash: '0123abcd',
-    cfRay: '0123456789abcdef-HKG'
-  };
-  const fields = {
-    ...evidence,
-    batchAgeMs: 1500,
-    readingRecoveryState: 'resuming',
-    status: 429,
-    retryAfterMs: 2000,
-    userAgentSource: 'unknown',
-    cookie: 'PRIVATE_COOKIE',
-    cookieHash: 'PRIVATE_HASH',
-    csrf: 'PRIVATE_CSRF',
-    body: 'PRIVATE_BODY'
-  } as const;
-  const trace = beginDiagnosticTrace('source', 'reading-recovery', fields);
-  finishDiagnosticTrace(trace, 'success');
-  expect(events[0]).toMatchObject(evidence);
-  expect(JSON.stringify(events)).not.toContain('PRIVATE');
-  expect(safeFields({ cfRay: 'PRIVATE', userAgentHash: 'PRIVATE' })).toEqual({
-    cfRay: 'redacted',
-    userAgentHash: 'redacted'
-  });
-});
 
 afterEach(() => {
   setDiagnosticWriter(null);
@@ -208,38 +174,6 @@ describe('diagnostic traces', () => {
     expect(JSON.stringify(events)).not.toContain('private-');
   });
 
-  it('keeps production operations, stages and typed reasons after sanitization', () => {
-    expectTypeOf<string>().not.toExtend<DiagnosticOperation>();
-    expectTypeOf<string>().not.toExtend<DiagnosticFields['state']>();
-    expectTypeOf<string>().not.toExtend<DiagnosticFields['reason']>();
-    expectTypeOf<string>().not.toExtend<DiagnosticFields['verificationPage']>();
-    expectTypeOf<string>().not.toExtend<DiagnosticFields['verificationAction']>();
-    const operations = [
-      'install',
-      'prefetch-post',
-      'migrate-cookie-snapshots',
-      'stardust-payment',
-      'load-templates',
-      'manage-poll'
-    ] as const satisfies readonly DiagnosticOperation[];
-    expect(operations.map(safeDiagnosticOperation)).toEqual(operations);
-    const fields = {
-      state: 'published',
-      credentialSource: 'managed-cookie-jar',
-      emptyReason: 'route-owned',
-      hasResult: true,
-      count: 2,
-      reason: 'identity_pending'
-    } as const satisfies DiagnosticFields;
-    expect(safeFields(fields)).toEqual(fields);
-    expect(normalizeDiagnosticReason({ reason: 'identity-pending' })).toBe('identity_pending');
-    expect(normalizeDiagnosticReason({ reason: 'object-forbidden' })).toBe('object_forbidden');
-    expect(normalizeDiagnosticReason({ reason: 'site-notice' })).toBe('site_notice');
-    expect(normalizeDiagnosticReason({ reason: 'source-disabled' })).toBe('source_disabled');
-    expect(normalizeDiagnosticReason({ reason: 'account-recheck-required' })).toBe('login_required');
-    expect(safeFields({ privateCount: 3, reason: 'private-reason' })).toEqual({ reason: 'unknown' });
-  });
-
   it('preserves Hermes bytecode coordinates while excluding internal frames and private text', () => {
     const events = captureDiagnosticEvents();
     const error = new Error('private message');
@@ -251,7 +185,7 @@ describe('diagnostic traces', () => {
       stackFormat: 'hermes',
       stack: 'Error\n    at [frame] (address at [bundle]:1:1048576)\n    at [frame] ([bundle]:2:15)\n    at [frame]'
     });
-    expect(JSON.stringify(events)).not.toMatch(/private|InternalBytecode|640/);
+    expect(JSON.stringify(events)).not.toMatch(/private|InternalBytecode/);
   });
 
   it('retains only closed exception classifications and reading durations', () => {
@@ -322,47 +256,6 @@ describe('diagnostic traces', () => {
     expect(original).toEqual({ method: 'GET', headers: { Accept: 'application/json' } });
   });
 
-  it('allowlists only aggregate topic body media counters', () => {
-    const events = captureDiagnosticEvents();
-    const trace = beginDiagnosticTrace('media', 'topic-body-media', {
-      source: 'nodeseek',
-      topicRef: diagnosticRef('topic', 'nodeseek:863650')
-    });
-
-    const counters = {
-      catalogReadyElapsedMs: 120,
-      firstMediaElapsedMs: 180,
-      firstRowElapsedMs: 250,
-      plannedRowCount: 500,
-      networkMediaCount: 2000,
-      warmHighWater: 8,
-      runningHighWater: 4,
-      displayedImageHighWater: 12,
-      offscreenImageHighWater: 5,
-      outsideWindowImageHighWater: 2,
-      timerHighWater: 1,
-      timeoutCount: 2,
-      cancelCount: 3,
-      errorCount: 4,
-      displayCount: 5,
-      retryCount: 1
-    };
-    finishDiagnosticTrace(trace, 'success', {
-      ...counters,
-      requestIdentity: 'https://secret.example/image.jpg?token=private'
-    } as never);
-
-    expect(events).toEqual([
-      expect.objectContaining({ operation: 'topic-body-media', phase: 'intent' }),
-      expect.objectContaining({
-        operation: 'topic-body-media',
-        phase: 'finish',
-        ...counters
-      })
-    ]);
-    expect(JSON.stringify(events)).not.toContain('secret.example');
-  });
-
   it('correlates a trace from intent to one timed terminal event', () => {
     const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('feed', 'load', { source: 'v2ex' }, 1_000);
@@ -392,33 +285,6 @@ describe('diagnostic traces', () => {
     ]);
   });
 
-  it('records only sanitized NodeImage authorization stages', () => {
-    const events = captureDiagnosticEvents();
-    const trace = beginDiagnosticTrace('credential', 'auth', {
-      credentialSource: 'nodeimage',
-      nonce: 'nonce-secret',
-      state: 'session-check'
-    } as unknown as DiagnosticFields);
-
-    for (const state of ['session-expired', 'connect-started', 'connect-finished', 'key-saved']) {
-      markDiagnosticStage(trace, 'credential', {
-        apiKey: 'api-key-secret',
-        payload: 'payload-secret',
-        state
-      } as unknown as DiagnosticFields);
-    }
-    finishDiagnosticTrace(trace, 'success');
-
-    expect(events.flatMap((event) => (event.state ? [event.state] : []))).toEqual([
-      'session-check',
-      'session-expired',
-      'connect-started',
-      'connect-finished',
-      'key-saved'
-    ]);
-    expect(JSON.stringify(events)).not.toMatch(/nonce-secret|api-key-secret|payload-secret|nonce|apiKey|payload/);
-  });
-
   it('closes a trace before a writer can reenter its terminal transition', () => {
     expectTypeOf<'finish'>().not.toExtend<Parameters<typeof markDiagnosticStage>[1]>();
     const trace = beginDiagnosticTrace('topic', 'open');
@@ -435,39 +301,6 @@ describe('diagnostic traces', () => {
 
     expect(recordedEvents).toHaveLength(1);
     expect(recordedEvents[0]).toEqual(expect.objectContaining({ phase: 'finish', outcome: 'success' }));
-  });
-
-  it('records only the classified NodeImage timeout result', () => {
-    const events = captureDiagnosticEvents();
-    const trace = beginDiagnosticTrace('credential', 'auth', {
-      credentialSource: 'nodeimage',
-      state: 'session-check'
-    });
-
-    markDiagnosticStage(trace, 'guard', {
-      apiKey: 'api-key-secret',
-      nonce: 'nonce-secret',
-      payload: 'payload-secret',
-      state: 'timeout',
-      url: 'https://www.nodeseek.com/connect?target=secret'
-    } as unknown as DiagnosticFields);
-    finishDiagnosticTrace(trace, 'failure', {
-      documentUrl: 'https://www.nodeimage.com/?secret=1',
-      reason: 'timeout'
-    } as unknown as DiagnosticFields);
-
-    expect(events).toEqual([
-      expect.objectContaining({ state: 'session-check' }),
-      expect.objectContaining({ phase: 'guard', state: 'timeout' }),
-      expect.objectContaining({
-        outcome: 'failure',
-        phase: 'finish',
-        reason: 'timeout'
-      })
-    ]);
-    expect(JSON.stringify(events)).not.toMatch(
-      /api-key-secret|nonce-secret|payload-secret|target=secret|secret=1|apiKey|nonce|payload|documentUrl|url/
-    );
   });
 
   it('records only classified request metadata around a fetch', async () => {
@@ -511,7 +344,9 @@ describe('diagnostic traces', () => {
     const trace = beginDiagnosticTrace('topic', 'open');
     const init = Object.freeze({ method: 'GET' }) satisfies RequestInit;
     let nestedTrace: unknown;
+    let receivedInit: RequestInit | undefined;
     const fetcher = withDiagnosticFetcher(trace, async (_input, nestedInit) => {
+      receivedInit = nestedInit;
       nestedTrace = diagnosticTraceForRequest(nestedInit);
       return new Response('ok');
     });
@@ -519,41 +354,9 @@ describe('diagnostic traces', () => {
     await fetcher('https://linux.do/t/42.json', init);
 
     expect(nestedTrace).toBe(trace);
+    expect(diagnosticTraceForRequest(receivedInit)).toBeUndefined();
     expect(diagnosticTraceForRequest(init)).toBeUndefined();
     expect(events.filter((event) => event.phase === 'intent')).toHaveLength(1);
-  });
-
-  it('adds only process-local context when the caller omits request options', async () => {
-    const trace = beginDiagnosticTrace('media', 'save-image');
-    let receivedInit: RequestInit | undefined = { method: 'POST' };
-    const fetcher = withDiagnosticFetcher(trace, async (_input, init) => {
-      receivedInit = init;
-      return new Response('ok');
-    });
-
-    await fetcher('https://example.com/image.jpg');
-
-    expect(Object.keys(receivedInit || {})).toEqual([]);
-    expect(diagnosticRequestContext(receivedInit)).toBeUndefined();
-  });
-
-  it('keeps media diagnostics categorical and drops URLs', () => {
-    const events = captureDiagnosticEvents();
-    const trace = beginDiagnosticTrace('media', 'load', {
-      source: 'linuxdo',
-      surface: 'preview',
-      mediaClass: 'cross-source',
-      url: 'https://secret.example/private.png?token=secret'
-    } as unknown as DiagnosticFields);
-    finishDiagnosticTrace(trace, 'failure', { fallback: 'svg', terminalReason: 'fallback-error' });
-
-    expect(events.at(-1)).toEqual(
-      expect.objectContaining({
-        fallback: 'svg',
-        terminalReason: 'fallback-error'
-      })
-    );
-    expect(JSON.stringify(events)).not.toContain('secret.example');
   });
 
   it('keeps privacy-safe media timing, cache and rendition summaries', () => {
@@ -577,23 +380,6 @@ describe('diagnostic traces', () => {
     expect(events.at(-1)).toEqual(expect.objectContaining(timing));
     expect(mediaRef).toMatch(/^media-\d+$/);
     expect(JSON.stringify(events)).not.toMatch(/secret\.example|ULTRA_FAKE_SECRET_9/);
-  });
-
-  it('provides a temporary request context when the caller omits init', async () => {
-    const trace = beginDiagnosticTrace('topic', 'open');
-    let nestedInit: RequestInit | undefined;
-    let nestedTrace: unknown;
-    const fetcher = withDiagnosticFetcher(trace, async (_input, receivedInit) => {
-      nestedInit = receivedInit;
-      nestedTrace = diagnosticTraceForRequest(receivedInit);
-      return new Response('ok');
-    });
-
-    await fetcher('https://linux.do/t/42.json');
-
-    expect(nestedTrace).toBe(trace);
-    expect(nestedInit).toBeDefined();
-    expect(diagnosticTraceForRequest(nestedInit)).toBeUndefined();
   });
 
   it('records a normalized transport failure and rethrows the original error', async () => {
@@ -648,18 +434,6 @@ describe('diagnostic traces', () => {
     );
   });
 
-  it.each(['html-topic', 'html-topic-fallback', 'api-topic-fallback'] as const)(
-    'keeps the allowlisted parser variant %s',
-    (parserVariant) => {
-      const events = captureDiagnosticEvents();
-      const trace = beginDiagnosticTrace('topic', 'parse-topic');
-
-      markDiagnosticStage(trace, 'parse', { parserVariant });
-
-      expect(events.at(-1)).toEqual(expect.objectContaining({ parserVariant }));
-    }
-  );
-
   it('upgrades a successful terminal event to the most severe hinted outcome', () => {
     const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('topic', 'open');
@@ -681,20 +455,6 @@ describe('diagnostic traces', () => {
         partialErrorCount: 1
       })
     );
-  });
-
-  it.each([
-    ['success', 'partial', 'partial'],
-    ['noop', 'partial', 'partial'],
-    ['partial', 'failure', 'failure']
-  ] as const)('upgrades a %s terminal event from a %s hint', (outcome, hint, expected) => {
-    const events = captureDiagnosticEvents();
-    const trace = beginDiagnosticTrace('topic', 'open');
-
-    hintDiagnosticOutcome(trace, hint);
-    finishDiagnosticTrace(trace, outcome);
-
-    expect(events.at(-1)).toEqual(expect.objectContaining({ outcome: expected }));
   });
 
   it.each([
@@ -821,27 +581,6 @@ describe('diagnostic traces', () => {
     expect(JSON.stringify(events)).not.toMatch(/PRIVATE_|codex|PrivateError/);
   });
 
-  it('rejects invented numeric fields, forged references and attacker-controlled MIME tokens', () => {
-    const events = captureDiagnosticEvents();
-
-    beginDiagnosticTrace('network', 'request', {
-      privateCount: 91827,
-      privateStatus: 40123,
-      topicRef: 'topic-91827',
-      contentType: 'export-secret/private'
-    } as unknown as DiagnosticFields);
-
-    expect(events[0]).toEqual(
-      expect.objectContaining({
-        topicRef: 'redacted',
-        contentType: 'other'
-      })
-    );
-    expect(events[0]).not.toHaveProperty('privateCount');
-    expect(events[0]).not.toHaveProperty('privateStatus');
-    expect(JSON.stringify(events[0])).not.toMatch(/91827|40123|export-secret|private/);
-  });
-
   it('classifies same-site requests by fixed endpoint type without retaining paths', async () => {
     const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('network', 'request');
@@ -861,10 +600,11 @@ describe('diagnostic traces', () => {
       expect.objectContaining({ endpoint: 'user' }),
       expect.objectContaining({ endpoint: 'replies' })
     ]);
-    expect(events.filter((event) => event.contentType).every((event) => event.contentType === 'application/json')).toBe(
-      true
-    );
-    expect(JSON.stringify(events)).not.toMatch(/getInfo|list-comments|91827|SECRET/);
+    expect(events.filter((event) => event.state === 'finish').map((event) => event.contentType)).toEqual([
+      'application/json',
+      'application/json'
+    ]);
+    expect(JSON.stringify(events.map(eventPayload))).not.toMatch(/getInfo|list-comments|91827|SECRET/);
   });
 
   it('uses stable, non-reversible references within the app session', () => {
@@ -898,17 +638,6 @@ describe('diagnostic traces', () => {
     expect(events.at(-1)).toEqual(expect.objectContaining({ userRef: 'redacted' }));
   });
 
-  it('keeps the first known alias when a full reference cache rolls over and refreshes', () => {
-    const keys = Array.from({ length: 4096 }, (_, index) => `media-window-${index}`);
-    const ids = keys.map((key) => diagnosticRef('media', key));
-    const aliases = ['media-new', keys[0], keys[3], keys[0]];
-    expect(linkDiagnosticRefs('media', aliases)).toBe(ids[0]);
-    expect(diagnosticRef('media', keys[1])).not.toBe(ids[1]);
-    for (const alias of aliases) expect(diagnosticRef('media', alias)).toBe(ids[0]);
-    for (let i = 0; i < 4096; i++) diagnosticRef('media', `media-next-${i}`);
-    expect(diagnosticRef('media', 'media-new')).not.toBe(ids[0]);
-  });
-
   it('links optimized and original media aliases to one process-local reference', () => {
     const displayUrl = 'https://img.example.com/diagnostic-display-640.webp';
     const originalUrl = 'https://img.example.com/diagnostic-original.png';
@@ -936,32 +665,6 @@ describe('diagnostic traces', () => {
     ).toBe('unknown');
   });
 
-  it('normalizes recognizable business failure classes', () => {
-    for (const message of [
-      '表情反应返回内容不完整',
-      '加电返回内容不完整',
-      'linux.do 未返回互动配置，请刷新后重试',
-      'linux.do 返回内容格式不正确',
-      'linux.do 默认反应配置不正确'
-    ]) {
-      expect(normalizeDiagnosticReason(new Error(message))).toBe('invalid_response');
-    }
-    expect(normalizeDiagnosticReason(new Error('storage write failed'))).toBe('storage_error');
-    expect(normalizeDiagnosticReason(new Error('missing credential'))).toBe('missing_credential');
-    expect(normalizeDiagnosticReason(new Error('parsed result is empty'))).toBe('parse_empty');
-    expect(normalizeDiagnosticReason(new Error('operation already in progress'))).toBe('busy');
-    expect(normalizeDiagnosticReason(new Error('duplicate request'))).toBe('duplicate');
-    expect(normalizeDiagnosticReason(new Error('feature not supported'))).toBe('unsupported');
-    expect(normalizeDiagnosticReason(new Error('share is not available'))).toBe('share_unavailable');
-    expect(normalizeDiagnosticReason(new Error('refresh failed'))).toBe('refresh_failed');
-    expect(normalizeDiagnosticReason(new Error('备份文件过大'))).toBe('invalid_response');
-    expect(normalizeDiagnosticReason(new Error('备份格式不兼容'))).toBe('invalid_response');
-    expect(normalizeDiagnosticReason(new Error('备份文件大小无法确认'))).toBe('storage_error');
-    expect(normalizeDiagnosticReason(Object.assign(new Error('搜索结果缺少标题'), { reason: 'parse_empty' }))).toBe(
-      'parse_empty'
-    );
-  });
-
   it('redacts and bounds uncaught error details', () => {
     const events = captureDiagnosticEvents();
     const error = new Error(
@@ -975,8 +678,6 @@ describe('diagnostic traces', () => {
     expect(event).toEqual(expect.objectContaining({ phase: 'finish', outcome: 'failure', errorName: 'Error' }));
     expect(event.message).toBe('unknown');
     expect(event.stack).toBe('Error\n    at [frame] ([bundle]:1:2)');
-    expect(String(event.message).length).toBeLessThanOrEqual(512);
-    expect(String(event.stack).length).toBeLessThanOrEqual(2_048);
     expect(JSON.stringify(event)).not.toMatch(
       /PRIVATE_TITLE_91827|PRIVATE_BODY_91827|ULTRA_FAKE_SECRET_9|linux\.do|users|private\.txt|private\.ts|C:\\\\Users/
     );

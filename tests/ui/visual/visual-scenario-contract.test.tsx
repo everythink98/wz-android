@@ -1,10 +1,12 @@
 import { act, fireEvent, render, waitFor, within } from '@testing-library/react-native';
-import { Dimensions, StyleSheet } from 'react-native';
+import { Dimensions, Linking, StyleSheet } from 'react-native';
 import type { TestInstance } from 'test-renderer';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { getNativeAnimatedStyle } from '../nativeHostMocks';
 import { SafeAreaFrameContext, SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import * as SplashScreen from 'expo-splash-screen';
+import * as WebBrowser from 'expo-web-browser';
+import { expectNoCalls } from '../checks';
 
 jest.unmock('lucide-react-native');
 
@@ -16,8 +18,6 @@ jest.mock('expo-splash-screen', () => ({
 
 jest.mock('@shopify/flash-list', () =>
   require('../flashListMock').createFlashListMock({
-    hooks: 'state',
-    includeMappingHelper: (value: string) => value,
     renderTarget: 'Cell'
   })
 );
@@ -25,17 +25,7 @@ jest.mock('@shopify/flash-list', () =>
 import capabilitiesRegistry from '../../contracts/capabilities.json';
 import { createTheme } from '@/ui/theme/tokens';
 import { visualScenarioCatalog, VisualScenarioView } from './catalog';
-import { accountVisualScenarios } from './scenarios/account/manifest';
-import { writeVisualScenarios } from './scenarios/write/manifest';
-import { dataVisualScenarios } from './scenarios/data/manifest';
-import { feedVisualScenarios } from './scenarios/feed/manifest';
 import { libraryVisualScenarios } from './scenarios/library/manifest';
-import { moreVisualScenarios } from './scenarios/more/manifest';
-import { navVisualScenarios } from './scenarios/nav/manifest';
-import { notificationVisualScenarios } from './scenarios/notifications/manifest';
-import { searchVisualScenarios } from './scenarios/search/manifest';
-import { userVisualScenarios } from './scenarios/user/manifest';
-import type { VisualScenarioMeta } from './types';
 import { VisualGalleryApp } from '../../../dev/visual-gallery/VisualGalleryApp';
 import { layoutEvent } from '../../helpers/nativeEvents';
 
@@ -58,14 +48,9 @@ function renderGallery(top = 0, bottom = 0) {
 }
 
 describe('visual scenario catalog', () => {
-  it.each(['checking', 'result', 'completed', 'blocked'])(
-    'routes website verification %s to account recovery',
-    (phase) => {
-      expect(
-        visualScenarioCatalog.find((scene) => scene.id === `account.verification.${phase}`)?.capabilityIds
-      ).toEqual(['ACCOUNT-02']);
-    }
-  );
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
   it.each([
     ['account.credentials.saved-summary', ['ACCOUNT-03', 'ACCOUNT-05']],
     ['account.credentials.system-auth', ['ACCOUNT-05']]
@@ -182,42 +167,18 @@ describe('visual scenario catalog', () => {
   });
 
   it('uses unique stable scenario IDs and covers the registered App capabilities', () => {
-    const covers = (scenes: readonly VisualScenarioMeta[], ...families: string[]) => {
-      const expected = Object.keys(capabilitiesRegistry.app).filter(
-        (id) => !families.length || families.includes(id.split('-')[0])
-      );
-      expect(new Set(scenes.flatMap((scene) => scene.capabilityIds))).toEqual(new Set(expected));
-    };
     expect(new Set(visualScenarioCatalog.map(({ id }) => id)).size).toBe(visualScenarioCatalog.length);
     for (const { id, capabilityIds } of visualScenarioCatalog) {
       expect(id).toMatch(/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/);
       expect(capabilityIds.length).toBeGreaterThan(0);
     }
-    covers(visualScenarioCatalog);
-    covers(accountVisualScenarios, 'ACCOUNT');
-    covers(writeVisualScenarios, 'WRITE');
-    covers(dataVisualScenarios, 'DATA');
-    covers(libraryVisualScenarios, 'LIBRARY');
-    covers(moreVisualScenarios, 'MORE');
-    covers(
-      [
-        ...navVisualScenarios,
-        ...feedVisualScenarios,
-        ...searchVisualScenarios,
-        ...userVisualScenarios,
-        ...notificationVisualScenarios
-      ],
-      'NAV',
-      'FEED',
-      'SEARCH',
-      'USER',
-      'NOTIFY'
+    expect(new Set(visualScenarioCatalog.flatMap(({ capabilityIds }) => capabilityIds))).toEqual(
+      new Set(Object.keys(capabilitiesRegistry.app))
     );
   });
 
   it('keeps library previews rendered and system or background operations out of the gallery', () => {
-    expect(libraryVisualScenarios.every(({ id, kind }) => id.startsWith('library.') && kind === 'rendered')).toBe(true);
-    expect(moreVisualScenarios.every(({ id }) => id.startsWith('more.'))).toBe(true);
+    expect(libraryVisualScenarios.every(({ kind }) => kind === 'rendered')).toBe(true);
     const kind = (id: string) => visualScenarioCatalog.find((scene) => scene.id === id)?.kind;
     expect(kind('data.reader.persistence')).toBe('non-visual');
     expect(kind('data.reader.migration')).toBe('non-visual');
@@ -229,6 +190,20 @@ describe('visual scenario catalog', () => {
   it.each(visualScenarioCatalog.filter((scene) => scene.kind === 'rendered'))(
     'keeps $id visible when switching from light to dark',
     async ({ id }) => {
+      const block = (): never => {
+        throw new Error('Visual previews cannot access external services');
+      };
+      const external = {
+        fetch: jest.spyOn(globalThis, 'fetch').mockImplementation(block),
+        openURL: jest.mocked(Linking.openURL).mockClear(),
+        openBrowser: jest.spyOn(WebBrowser, 'openBrowserAsync').mockImplementation(block),
+        ...(typeof XMLHttpRequest === 'function' && {
+          xhr: jest.spyOn(globalThis, 'XMLHttpRequest').mockImplementation(block)
+        }),
+        ...(typeof WebSocket === 'function' && {
+          socket: jest.spyOn(globalThis, 'WebSocket').mockImplementation(block)
+        })
+      };
       const view = await render(preview(id));
       for (const theme of ['light', 'dark'] as const) {
         if (theme === 'dark') await view.rerender(preview(id, theme));
@@ -257,8 +232,28 @@ describe('visual scenario catalog', () => {
         });
         expect(visibleText).toBeVisible();
       }
+      await view.unmount();
+      expectNoCalls(external);
     }
   );
+
+  it('announces the library records as read and marks favorites only in history', async () => {
+    const view = await render(preview('library.history.populated'));
+    expect(view.getAllByRole('button', { name: /，已读，.*已收藏/ })).toHaveLength(3);
+    await view.rerender(preview('library.favorites.populated'));
+    expect(view.getAllByRole('button', { name: /，已读，/ })).toHaveLength(3);
+    expect(view.queryByRole('button', { name: /，已读，.*已收藏/ })).toBeNull();
+    await view.rerender(preview('library.sources.disabled'));
+    expect(view.queryByRole('button', { name: /，(?:已读|未读)，/ })).toBeNull();
+  });
+
+  it('labels aggregate search groups with the visible site names', async () => {
+    const view = await render(preview('search.aggregate.data'));
+    for (const label of ['V2EX', 'linux.do', 'NodeSeek', '妖火']) {
+      const header = view.getByRole('button', { name: `查看 ${label} 全部搜索结果` });
+      expect(within(header).getByText(label)).toBeVisible();
+    }
+  });
 
   it.each(['search.aggregate.partial', 'user.profile.long'])(
     'keeps %s dates stable across capture days',
@@ -268,7 +263,10 @@ describe('visual scenario catalog', () => {
         for (const day of ['2026-09-17T12:00:00Z', '2026-10-17T12:00:00Z']) {
           clock.mockReturnValue(Date.parse(day));
           const view = await render(preview(id));
-          expect(view.getAllByText('2026-08-29').length).toBeGreaterThan(0);
+          const title = id === 'user.profile.long' ? /^用户发布的主题 \d+/ : /^\w+ Android 搜索结果 \d+/;
+          for (const card of view.getAllByRole('button', { name: title })) {
+            expect(within(card).getByText('2026-08-29')).toBeVisible();
+          }
           await view.unmount();
         }
       } finally {

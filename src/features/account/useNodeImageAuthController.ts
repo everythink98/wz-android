@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
-import { WebView, type WebViewMessageEvent } from 'react-native-webview';
+import type { WebView, WebViewMessageEvent } from 'react-native-webview';
 import { NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
 import { errorMessage } from '@/platform/network/errors';
 import type { AuthSurfaceCloseReason } from '@/domain/session/authSurfaceCoordinator';
@@ -10,7 +10,7 @@ import {
   nodeImageAuthPayloadScript,
   nodeImageSessionScript,
   nodeSeekNodeImageAuthScript
-} from '@/platform/network/loginWebViewScripts';
+} from '@/sources/loginWebViewScripts';
 import {
   cancelNodeImageAuthOpening,
   createNodeImageAuthNonce,
@@ -38,8 +38,16 @@ import {
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
-import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
+import { isSameSessionScope, type SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+
+function stopLoading(webView: WebView | null) {
+  try {
+    webView?.stopLoading();
+  } catch {
+    // The native view may already be gone. The authorization still needs to settle or remount.
+  }
+}
 
 type NodeImageAuthDocument = {
   injectedJavaScript: string;
@@ -164,8 +172,7 @@ function isRuntimeMatchingOwner(
     runtime.sourceEnabled === true &&
     (!requireNoAuthSurface || !runtime.sessionTransitionPending) &&
     runtime.identityTrust === 'confirmed' &&
-    runtime.identityKey === owner.identityKey &&
-    runtime.sessionEpoch === owner.sessionEpoch
+    isSameSessionScope(runtime, owner)
   );
 }
 
@@ -240,7 +247,6 @@ export function useNodeImageAuthController({
     (flow: NodeImageAuthRequest, owner: NodeImageAuthOwner, settledIdentityKey: string) =>
       flow.revokedReason === null &&
       requestIsCurrent(flow) &&
-      hostLifetime(hostRef.current) === flow.lifetime &&
       currentNodeImageApiKeyGeneration() === flow.credentialGeneration &&
       settledIdentityKey === owner.identityKey &&
       isRuntimeMatchingOwner(readRuntime(), owner),
@@ -253,7 +259,7 @@ export function useNodeImageAuthController({
       if (!('flow' in current) || current.flow !== flow || current.phase === 'settling' || current.phase === 'failed')
         return;
       terminateActiveHost(current);
-      webViewRef.current?.stopLoading();
+      stopLoading(webViewRef.current);
       publishHost({ phase: 'failed', flow, error: message });
       markDiagnosticStage(flow.trace, 'guard', { state: reason === 'timeout' ? 'timeout' : 'failed' });
       finishDiagnosticTrace(flow.trace, 'failure', reason === 'timeout' ? { reason } : undefined);
@@ -316,7 +322,7 @@ export function useNodeImageAuthController({
         failFlow(current.flow, nodeImageAuthInterruptedMessage(current.flow.state));
         return;
       }
-      webViewRef.current?.stopLoading();
+      stopLoading(webViewRef.current);
       publishHost({
         phase: 'pending-mount',
         flow: current.flow,
@@ -402,39 +408,35 @@ export function useNodeImageAuthController({
         keyOperationIsCurrent(operation) &&
         currentNodeImageApiKeyGeneration() === operation.generation &&
         isRuntimeMatchingOwner(readRuntime(), operation.owner, true);
-      let committedApiKey: string | null = null;
-      const commitSaved = (apiKey: string) => {
+      let committed = false;
+      const commitSaved = () => {
         if (!canCommitSave()) return false;
-        committedApiKey = apiKey;
+        committed = true;
         publishSummary({ ownership: { kind: 'verified', identityKey: operation.owner.identityKey } });
         notify('NodeImage API Key 已保存');
         return true;
       };
       try {
-        const saved = canCommitSave()
-          ? await saveNodeImageApiKeyForGeneration(
-              operation.generation,
-              value,
-              operation.owner.identityKey,
-              operation.owner.identityKey,
-              canCommitSave,
-              commitSaved
-            )
-          : undefined;
-        if (!committedApiKey && saved) commitSaved(saved);
-        if (!committedApiKey) {
-          if (hostLifetime(hostRef.current) === operation.lifetime) {
-            notify(
-              nodeImageSaveRejectionMessage(
-                'NodeImage API Key 未保存',
-                operation.revokedReason,
-                readRuntime().sourceEnabled
-              )
-            );
-          }
-          return false;
+        if (canCommitSave()) {
+          await saveNodeImageApiKeyForGeneration(
+            operation.generation,
+            value,
+            operation.owner.identityKey,
+            operation.owner.identityKey,
+            canCommitSave,
+            commitSaved
+          );
         }
-        return true;
+        if (!committed && hostLifetime(hostRef.current) === operation.lifetime) {
+          notify(
+            nodeImageSaveRejectionMessage(
+              'NodeImage API Key 未保存',
+              operation.revokedReason,
+              readRuntime().sourceEnabled
+            )
+          );
+        }
+        return committed;
       } catch (saveError) {
         if (hostLifetime(hostRef.current) === operation.lifetime) notify(errorMessage(saveError));
         return false;
@@ -468,7 +470,7 @@ export function useNodeImageAuthController({
       if (!requestIsCurrent(flow) || current.phase === 'settling') return;
       terminateActiveHost(current);
       publishHost({ phase: 'settling', flow });
-      webViewRef.current?.stopLoading();
+      stopLoading(webViewRef.current);
       if (conclusion.kind === 'canceled' && flow.revokedReason === null) invalidateNodeImageApiKeyAuthorization();
       let usableApiKey: string | null = null;
       try {
@@ -488,7 +490,7 @@ export function useNodeImageAuthController({
             return true;
           };
           if (canCommit()) {
-            const saved = await saveNodeImageApiKeyForGeneration(
+            await saveNodeImageApiKeyForGeneration(
               flow.credentialGeneration,
               conclusion.apiKey,
               owner.identityKey,
@@ -496,7 +498,6 @@ export function useNodeImageAuthController({
               canCommit,
               commitSaved
             );
-            if (!usableApiKey && saved) commitSaved(saved);
           }
         }
         if (!usableApiKey) {

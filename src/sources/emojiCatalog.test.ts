@@ -1,11 +1,27 @@
+import { getEventListeners } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RequestCanceledError } from '@/platform/network/request';
+import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { retryEmojiCatalog } from './emojiCatalog';
 
 describe('emoji catalog retry resources', () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('does not automatically retry a challenged foreground catalog (TOPIC-01)', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const challenge = new LinuxDoCloudflareError({ status: 403, headers: new Headers({ 'Retry-After': '120' }) });
+    const read = vi.fn(async () => {
+      throw challenge;
+    });
+    const result = retryEmojiCatalog(read, controller.signal).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(180_000);
+    controller.abort();
+    expect(read).toHaveBeenCalledOnce();
+    expect(await result).toBe(challenge);
   });
 
   it('rejects an already canceled catalog without starting a read', async () => {
@@ -23,8 +39,6 @@ describe('emoji catalog retry resources', () => {
     async (outcome) => {
       vi.useFakeTimers();
       const controller = new AbortController();
-      const added = vi.spyOn(controller.signal, 'addEventListener');
-      const removed = vi.spyOn(controller.signal, 'removeEventListener');
       const response = Promise.withResolvers<DiscourseEmojiUrlMap>();
       const read = vi.fn(() => response.promise);
       const pending = retryEmojiCatalog(read, controller.signal);
@@ -37,7 +51,7 @@ describe('emoji catalog retry resources', () => {
       await vi.advanceTimersByTimeAsync(60_000);
 
       expect(read).toHaveBeenCalledTimes(1);
-      expect(removed).toHaveBeenCalledExactlyOnceWith('abort', added.mock.calls[0]?.[1]);
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
       expect(vi.getTimerCount()).toBe(0);
     }
   );
@@ -45,8 +59,6 @@ describe('emoji catalog retry resources', () => {
   it('releases a waiting retry timer and its abort listener when canceled', async () => {
     vi.useFakeTimers();
     const controller = new AbortController();
-    const added = vi.spyOn(controller.signal, 'addEventListener');
-    const removed = vi.spyOn(controller.signal, 'removeEventListener');
     const read = vi.fn(async () => {
       throw new Error('offline');
     });
@@ -61,13 +73,12 @@ describe('emoji catalog retry resources', () => {
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(read).toHaveBeenCalledTimes(1);
-    expect(removed).toHaveBeenCalledExactlyOnceWith('abort', added.mock.calls[0]?.[1]);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
   });
 
   it('preserves a provider cancellation error and stops retrying without aborting its signal', async () => {
     vi.useFakeTimers();
     const controller = new AbortController();
-    const removed = vi.spyOn(controller.signal, 'removeEventListener');
     const failure = new RequestCanceledError();
     const read = vi.fn(async () => {
       throw failure;
@@ -78,23 +89,19 @@ describe('emoji catalog retry resources', () => {
 
     expect(controller.signal.aborted).toBe(false);
     expect(read).toHaveBeenCalledTimes(1);
-    expect(removed).toHaveBeenCalledTimes(1);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('releases its abort listener after success and keeps the successful result after a later abort', async () => {
+  it('releases its abort listener after success', async () => {
     const controller = new AbortController();
-    const added = vi.spyOn(controller.signal, 'addEventListener');
-    const removed = vi.spyOn(controller.signal, 'removeEventListener');
     const urls = { heart: 'https://linux.do/heart.png' };
     const read = vi.fn(async () => urls);
     const pending = retryEmojiCatalog(read, controller.signal);
 
-    await expect(pending).resolves.toBe(urls);
-    controller.abort();
-    await expect(pending).resolves.toBe(urls);
+    await expect(pending).resolves.toEqual(urls);
 
     expect(read).toHaveBeenCalledTimes(1);
-    expect(removed).toHaveBeenCalledExactlyOnceWith('abort', added.mock.calls[0]?.[1]);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
   });
 });

@@ -1,13 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { composerResponses, currentSession } from '../../../tests/helpers/linuxDoComposerFallback';
-import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { appQueryClient } from '@/platform/query/serverState';
 import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
-import {
-  htmlResponse,
-  settingsResponse,
-  withLinuxDoFallback,
-  withResponseUrl
-} from '../../../tests/helpers/linuxDoComposerResponses';
+import { htmlResponse, settingsResponse, withResponseUrl } from '../../../tests/helpers/linuxDoComposerResponses';
 import { runForumSourceReadAttempt } from '@/sources/forumSourceReadAttempt';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
@@ -23,20 +18,18 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function jsonResponseWithUrl(value: unknown, url?: string) {
-  return withResponseUrl(Response.json(value), url);
-}
-
 const imageRules = { authorized_extensions: 'jpg|png', max_image_size_kb: 4096 };
 const siteRules = { ...imageRules, poll_maximum_options: 10 };
-const untrustedRules = { ...imageRules, max_image_size_kb: 8192, poll_maximum_options: 99 };
-const reader = { userAgent: 'fixture', expectedIdentityKey: 'linuxdo:reader' };
+const updatedRules = { ...imageRules, max_image_size_kb: 2048 };
+const alternateRules = { ...imageRules, max_image_size_kb: 8192, poll_maximum_options: 99 };
+const reader = { userAgent: 'fixture', expectedIdentityKey: 'linuxdo:reader', sessionEpoch: 0 };
+const session = currentSession({ username: 'reader' });
 
 function readUploadRules(transport: Fetcher) {
   return runForumSourceReadAttempt(
     'linuxdo',
     transport,
-    (fetcher) => loadLinuxDoUploadRules({ ...reader, fetcher, sessionEpoch: 0 }),
+    (fetcher) => loadLinuxDoUploadRules({ ...reader, fetcher }),
     () => true
   );
 }
@@ -52,269 +45,195 @@ function readPollCapabilities(transport: Fetcher) {
 
 function siteRuleFetcher(
   siteSettings: Record<string, unknown>,
-  latest: () => Response | Promise<Response> = () => htmlResponse('<html></html>', 'https://linux.do/latest')
+  latest: () => Response | Promise<Response> = () => htmlResponse('<html></html>', 'https://linux.do/latest'),
+  username = 'reader'
 ) {
   return vi.fn(async (url: string) => {
-    if (url.endsWith('/session/current.json'))
-      return jsonResponseWithUrl({ current_user: { username: 'reader' } }, url);
-    if (url.endsWith('/site.json')) return jsonResponseWithUrl({ site_settings: siteSettings }, url);
-    return latest();
+    if (url.endsWith('/session/current.json')) return currentSession({ username })();
+    if (url.endsWith('/site.json'))
+      return withResponseUrl(
+        Response.json({ categories: [{ id: 4, name: '技术', permission: 1 }], site_settings: siteSettings }),
+        url
+      );
+    if (url.endsWith('/latest')) return latest();
+    throw new Error('Unexpected rule request: ' + url);
   });
 }
 
-it.each([true, [], null, -1, 0, 'bad', {}, 4096, '4096'])(
-  'reads upload sizes from real composer rules (%j)',
-  async (value) => {
-    const fetcher = vi.fn(async (url: string) => {
-      if (url.endsWith('/session/current.json'))
-        return jsonResponseWithUrl({ current_user: { username: 'reader' } }, url);
-      if (url.endsWith('/site.json'))
-        return jsonResponseWithUrl(
-          {
-            categories: [{ id: 4, name: '技术', permission: 1 }],
-            site_settings: { authorized_extensions: 'jpg|.PNG', max_image_size_kb: value }
-          },
-          url
-        );
-      return htmlResponse('<html></html>', url);
+it.each([true, [4], null, -1, 0, 'bad', {}, 1.1].map((max_image_size_kb) => ({ max_image_size_kb })))(
+  'requires a usable image size for uploads but allows topic composition with defaults ($max_image_size_kb)',
+  async ({ max_image_size_kb }) => {
+    const fetcher = siteRuleFetcher({ ...imageRules, max_image_size_kb });
+    await expect(readUploadRules(fetcher)).rejects.toThrow('图片上传规则');
+    await expect(loadLinuxDoTopicCreationContext({ ...reader, fetcher })).resolves.toMatchObject({
+      maxImageBytes: 4 * 1024 * 1024
     });
-    const options = { ...reader, fetcher, sessionEpoch: 0 };
-    const result = loadLinuxDoUploadRules(options);
-    if (value !== 4096 && value !== '4096') {
-      await expect(result).rejects.toThrow('图片上传规则');
-      await expect(loadLinuxDoTopicCreationContext(options)).resolves.toMatchObject({ maxImageBytes: 4 * 1024 * 1024 });
-      return;
-    }
-    await expect(result).resolves.toEqual({ allowedExtensions: ['jpg', 'png'], maxImageBytes: 4 * 1024 * 1024 });
-    await loadLinuxDoUploadRules(options);
-    expect(fetcher).toHaveBeenCalledTimes(3);
-    await loadLinuxDoUploadRules({ ...options, sessionEpoch: 1 });
-    expect(fetcher).toHaveBeenCalledTimes(6);
   }
 );
 
-it('loads upload rules from same-origin /latest preloaded settings and accepts fallback evidence after identity verification', async () => {
-  const latestCommit = vi.fn(async () => undefined);
-  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-    if (url.endsWith('/session/current.json'))
-      return jsonResponseWithUrl({ current_user: { username: 'reader' } }, url);
-    if (url.endsWith('/site.json'))
-      return jsonResponseWithUrl({ categories: [{ id: 4, name: '技术', permission: 1 }] }, url);
-    const response = settingsResponse(
-      { authorized_extensions: 'jpg| .PNG |webp', max_image_size_kb: '4096' },
-      'https://linux.do/latest'
+it.each([{ value: undefined }, { value: '' }, { value: ' | . ' }, { value: 123 }, { value: ['jpg'] }])(
+  'rejects incomplete upload rules when authorized_extensions is missing or invalid ($value)',
+  async ({ value: authorized_extensions }) => {
+    await expect(readUploadRules(siteRuleFetcher({ ...imageRules, authorized_extensions }))).rejects.toThrow(
+      '图片上传规则'
     );
-    return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 1 });
-  });
-
-  const rules = await readUploadRules(fetcher);
-  expect(rules).toEqual({ allowedExtensions: ['jpg', 'png', 'webp'], maxImageBytes: 4 * 1024 * 1024 });
-  expect(latestCommit).toHaveBeenCalledTimes(1);
-});
-
-it.each(['https://evil.example/latest', 'http://linux.do/latest', 'not-a-valid-url'])(
-  'rejects cross-origin or invalid /latest response (%s) without overriding rules or accepting fallback evidence',
-  async (foreignUrl) => {
-    const events = captureDiagnosticEvents();
-    const latestCommit = vi.fn(async () => undefined);
-    const makeFetcher = () =>
-      vi.fn(async (url: string, init?: RequestInit) => {
-        if (url.endsWith('/session/current.json'))
-          return jsonResponseWithUrl({ current_user: { username: 'reader' } }, url);
-        if (url.endsWith('/site.json'))
-          return jsonResponseWithUrl(
-            {
-              site_settings: {
-                authorized_extensions: 'jpg|png',
-                max_image_size_kb: 2048,
-                poll_maximum_options: 10
-              }
-            },
-            url
-          );
-        const response = settingsResponse(
-          {
-            authorized_extensions: 'exe|html',
-            max_image_size_kb: 999999,
-            poll_maximum_options: 99
-          },
-          foreignUrl
-        );
-        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 1 });
-      });
-
-    await expect(readUploadRules(makeFetcher())).rejects.toThrow('其他站点');
-    expect(latestCommit).not.toHaveBeenCalled();
-    expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
-
-    const pollRules = await readPollCapabilities(makeFetcher());
-    expect(pollRules.maxOptions).toBe(10);
-    expect(latestCommit).not.toHaveBeenCalled();
-    expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
+    await expect(readUploadRules(siteRuleFetcher(imageRules))).resolves.toMatchObject({
+      allowedExtensions: ['jpg', 'png']
+    });
   }
 );
 
-it('defers /latest fallback acceptance until expectedIdentityKey verification succeeds', async () => {
-  const events = captureDiagnosticEvents();
-  const latestCommit = vi.fn(async () => undefined);
-  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-    if (url.endsWith('/session/current.json'))
-      return jsonResponseWithUrl({ current_user: { username: 'other-user' } }, url);
-    if (url.endsWith('/site.json')) return jsonResponseWithUrl({ site_settings: {} }, url);
-    const response = settingsResponse(
-      { authorized_extensions: 'jpg|png', max_image_size_kb: 4096 },
-      'https://linux.do/latest'
-    );
-    return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 1 });
+it('applies verified /latest overrides and caches them only for the same account and epoch', async () => {
+  const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(siteRules, () =>
+    settingsResponse({ authorized_extensions: 'jpg| .PNG |webp', max_image_size_kb: '3072' }, 'https://linux.do/latest')
+  );
+  const fetcher = makeFetcher(session);
+  await expect(readUploadRules(fetcher)).resolves.toEqual({
+    allowedExtensions: ['jpg', 'png', 'webp'],
+    maxImageBytes: 3072 * 1024
   });
+  expectCalledOnce({ siteCommit, sessionCommit, latestCommit });
 
-  await expect(readUploadRules(fetcher)).rejects.toMatchObject({
-    source: 'linuxdo',
-    reason: 'account-recheck-required',
-    loginRequired: true
-  });
-  expect(latestCommit).not.toHaveBeenCalled();
-  expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
-  expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
+  await expect(
+    loadLinuxDoUploadRules({
+      ...reader,
+      expectedIdentityKey: 'linuxdo:other',
+      fetcher: siteRuleFetcher(updatedRules, undefined, 'other')
+    })
+  ).resolves.toMatchObject({ maxImageBytes: 2048 * 1024 });
+  await expect(
+    loadLinuxDoUploadRules({
+      ...reader,
+      sessionEpoch: 1,
+      fetcher: siteRuleFetcher(imageRules)
+    })
+  ).resolves.toMatchObject({ maxImageBytes: 4096 * 1024 });
 });
 
-it('refetches upload rules after the 5-minute cache TTL expires', async () => {
+it('reuses upload rules for five minutes, then observes a changed site limit', async () => {
   vi.useFakeTimers();
-  vi.setSystemTime(new Date('2026-12-08T10:00:00Z'));
   const fetcher = siteRuleFetcher(imageRules);
-  const options = { ...reader, fetcher, sessionEpoch: 0 };
-
-  await expect(loadLinuxDoUploadRules(options)).resolves.toEqual({
-    allowedExtensions: ['jpg', 'png'],
-    maxImageBytes: 4 * 1024 * 1024
-  });
-  expect(fetcher).toHaveBeenCalledTimes(3);
-
+  await expect(readUploadRules(fetcher)).resolves.toMatchObject({ maxImageBytes: 4096 * 1024 });
+  const updated = siteRuleFetcher(updatedRules);
   vi.advanceTimersByTime(5 * 60_000 - 1);
-  await loadLinuxDoUploadRules(options);
-  expect(fetcher).toHaveBeenCalledTimes(3);
-
+  await expect(readUploadRules(updated)).resolves.toMatchObject({ maxImageBytes: 4096 * 1024 });
+  expect(updated).not.toHaveBeenCalled();
   vi.advanceTimersByTime(1);
-  await loadLinuxDoUploadRules(options);
-  expect(fetcher).toHaveBeenCalledTimes(6);
+  await expect(readUploadRules(updated)).resolves.toMatchObject({ maxImageBytes: 2048 * 1024 });
 });
 
-it('cancels without caching when aborted mid-fetch before setQueryData', async () => {
+it('does not reuse a rule response canceled during the /latest read', async () => {
   const controller = new AbortController();
+  const started = Promise.withResolvers<void>();
   const deferred = Promise.withResolvers<Response>();
-  const fetcher = siteRuleFetcher(imageRules, () => deferred.promise);
-  const pending = loadLinuxDoUploadRules({ ...reader, fetcher, signal: controller.signal, sessionEpoch: 0 });
-  await Promise.resolve();
+  const fetcher = siteRuleFetcher(imageRules, () => {
+    started.resolve();
+    return deferred.promise;
+  });
+  const pending = loadLinuxDoUploadRules({ ...reader, fetcher, signal: controller.signal });
+  await started.promise;
   controller.abort();
   deferred.resolve(htmlResponse('<html></html>', 'https://linux.do/latest'));
 
   await expect(pending).rejects.toBeInstanceOf(RequestCanceledError);
-  expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
+  await expect(readUploadRules(siteRuleFetcher(alternateRules))).resolves.toMatchObject({ maxImageBytes: 8192 * 1024 });
 });
 
-it.each([{ value: undefined }, { value: '' }, { value: ' | . ' }, { value: 123 }, { value: ['jpg'] }])(
-  'rejects incomplete upload rules when authorized_extensions is missing or invalid ($value)',
-  async ({ value: authorizedExtensions }) => {
-    const fetcher = siteRuleFetcher({ ...imageRules, authorized_extensions: authorizedExtensions });
-    await expect(loadLinuxDoUploadRules({ ...reader, fetcher, sessionEpoch: 0 })).rejects.toThrow('图片上传规则');
-    expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
+it('rejects rules when the uploader loses permission during the read and lets the next attempt retry', async () => {
+  let current = true;
+  const assertCurrent = () => {
+    if (!current) throw new RequestCanceledError();
+  };
+  const fetcher = siteRuleFetcher(imageRules, () => {
+    current = false;
+    return htmlResponse('<html></html>', 'https://linux.do/latest');
+  });
+  const options = { ...reader, fetcher, assertCurrent };
+  await expect(loadLinuxDoUploadRules(options)).rejects.toBeInstanceOf(RequestCanceledError);
+  await expect(readUploadRules(siteRuleFetcher(updatedRules))).resolves.toMatchObject({ maxImageBytes: 2048 * 1024 });
+  await expect(loadLinuxDoUploadRules(options)).rejects.toBeInstanceOf(RequestCanceledError);
+});
+
+function invalidOrigins(path: string) {
+  return [
+    '',
+    'not-a-valid-url',
+    'https://evil.example' + path,
+    'http://linux.do' + path,
+    'https://evil@linux.do' + path
+  ];
+}
+
+// The same three responses supply both features. Only polls can omit /latest.
+it.each(invalidOrigins('/latest'))(
+  'refuses upload rules from %j but still uses verified site poll limits',
+  async (badUrl) => {
+    const events = captureDiagnosticEvents();
+    const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(siteRules, () =>
+      settingsResponse(alternateRules, badUrl)
+    );
+    await expect(readUploadRules(makeFetcher(session))).rejects.toThrow('其他站点');
+    expectNoCalls({ latestCommit, siteCommit, sessionCommit });
+    expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
+
+    await expect(readPollCapabilities(makeFetcher(session))).resolves.toMatchObject({ maxOptions: 10 });
+    expect(latestCommit).not.toHaveBeenCalled();
+    expectCalledOnce({ siteCommit, sessionCommit });
+    await expect(readUploadRules(siteRuleFetcher(updatedRules))).resolves.toMatchObject({ maxImageBytes: 2048 * 1024 });
   }
 );
 
-it('rejects empty response.url on /latest instead of overriding same-origin /site.json rules (Scenario A)', async () => {
+it.each(invalidOrigins('/site.json'))('rejects a site response from %j for uploads and polls', async (badUrl) => {
   const events = captureDiagnosticEvents();
-  const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(siteRules, () =>
-    settingsResponse(untrustedRules, '')
+  const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(
+    alternateRules,
+    () => htmlResponse('<html></html>', 'https://linux.do/latest'),
+    badUrl
   );
-
-  await expect(readUploadRules(makeFetcher(currentSession({ username: 'reader' })))).rejects.toThrow('其他站点');
-  expectNoCalls({ latestCommit, siteCommit, sessionCommit });
+  await expect(readUploadRules(makeFetcher(session))).rejects.toThrow('其他站点');
+  await expect(readPollCapabilities(makeFetcher(session))).rejects.toThrow('其他站点');
+  expectNoCalls({ siteCommit, sessionCommit, latestCommit });
   expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
-  expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
-
-  const pollRules = await readPollCapabilities(makeFetcher(currentSession({ username: 'reader' })));
-  expect(pollRules.maxOptions).toBe(10);
-  expect(latestCommit).not.toHaveBeenCalled();
-  expectCalledOnce({ siteCommit, sessionCommit });
+  await expect(readUploadRules(siteRuleFetcher(updatedRules))).resolves.toMatchObject({ maxImageBytes: 2048 * 1024 });
 });
 
 it.each([
-  'https://evil.example/site.json',
-  'http://linux.do/site.json',
-  'https://evil@linux.do/site.json',
-  'not-a-valid-url',
-  ''
-])(
-  'rejects cross-origin, invalid, or empty /site.json response (%j) without adopting rules or accepting evidence (Scenario B)',
-  async (badSiteUrl) => {
-    const events = captureDiagnosticEvents();
-    const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(
-      untrustedRules,
-      () => htmlResponse('<html></html>', 'https://linux.do/latest'),
-      badSiteUrl
-    );
+  ...invalidOrigins('/session/current.json'),
+  'https://linux.do/other.json',
+  'https://linux.do/login',
+  'https://linux.do/session/current.json/',
+  'https://linux.do/session/../session/current.json'
+])('rejects session data from %j before granting any upload or poll permission', async (badUrl) => {
+  const events = captureDiagnosticEvents();
+  const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(siteRules, () =>
+    settingsResponse({ ...siteRules, poll_maximum_options: 12 }, 'https://linux.do/latest')
+  );
+  const invalid = currentSession({ username: 'reader', staff: true }, badUrl);
+  await expect(readUploadRules(makeFetcher(invalid))).rejects.toThrow('其他页面');
+  await expect(readPollCapabilities(makeFetcher(invalid))).rejects.toThrow('其他页面');
+  expectNoCalls({ siteCommit, sessionCommit, latestCommit });
+  expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
+  expect(events).toContainEqual(expect.objectContaining({ recoveryDecision: 'rejected', ordinal: 1 }));
 
-    await expect(readUploadRules(makeFetcher(currentSession({ username: 'reader' })))).rejects.toThrow('其他站点');
-    expectNoCalls({ siteCommit, sessionCommit, latestCommit });
-    expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
-    expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
+  await expect(readUploadRules(makeFetcher(session))).resolves.toEqual({
+    allowedExtensions: ['jpg', 'png'],
+    maxImageBytes: 4096 * 1024
+  });
+  expectCalledOnce({ siteCommit, sessionCommit, latestCommit });
+});
 
-    await expect(readPollCapabilities(makeFetcher(currentSession({ username: 'reader' })))).rejects.toThrow('其他站点');
-    expectNoCalls({ siteCommit, sessionCommit, latestCommit });
-    expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
-  }
-);
-
-it('defers /site.json, /session/current.json, and /latest fallback acceptance until identity verification succeeds', async () => {
+it('discards all upload evidence on an account mismatch and refetches for the correct user', async () => {
   const events = captureDiagnosticEvents();
   const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(siteRules, () =>
     settingsResponse(imageRules, 'https://linux.do/latest')
   );
-  const fetcher = makeFetcher(currentSession({ username: 'other-user' }));
-
-  await expect(readUploadRules(fetcher)).rejects.toMatchObject({
+  await expect(readUploadRules(makeFetcher(currentSession({ username: 'other-user' })))).rejects.toMatchObject({
     source: 'linuxdo',
     reason: 'account-recheck-required',
     loginRequired: true
   });
   expectNoCalls({ siteCommit, sessionCommit, latestCommit });
   expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
+  await expect(readUploadRules(makeFetcher(session))).resolves.toMatchObject({ allowedExtensions: ['jpg', 'png'] });
+  expectCalledOnce({ siteCommit, sessionCommit, latestCommit });
 });
-
-it.each([
-  '',
-  'https://linux.do/other.json',
-  'https://linux.do/login',
-  'https://evil.example/session/current.json',
-  'http://linux.do/session/current.json',
-  'https://evil@linux.do/session/current.json',
-  'not-a-valid-url'
-])(
-  'rejects empty, wrong-path, invalid, or off-origin /session/current.json response (%j) for upload rules and poll capabilities while accepting verified same-origin control',
-  async (badSessionUrl) => {
-    const events = captureDiagnosticEvents();
-    const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(siteRules, () =>
-      settingsResponse({ ...siteRules, poll_maximum_options: 12 }, 'https://linux.do/latest')
-    );
-
-    const staff = { username: 'reader', staff: true };
-    const session = currentSession(staff, badSessionUrl);
-    await expect(readUploadRules(makeFetcher(session))).rejects.toThrow('其他页面');
-    await expect(readPollCapabilities(makeFetcher(session))).rejects.toThrow('其他页面');
-    expectNoCalls({ siteCommit, sessionCommit, latestCommit });
-    expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
-    expect(events.some((event) => event.recoveryDecision === 'rejected' && event.ordinal === 1)).toBe(true);
-    expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
-
-    const uploadRules = await readUploadRules(makeFetcher(currentSession(staff)));
-    expect(uploadRules).toEqual({ allowedExtensions: ['jpg', 'png'], maxImageBytes: 4 * 1024 * 1024 });
-    expectCalledOnce({ siteCommit, sessionCommit, latestCommit });
-
-    const pollRules = await readPollCapabilities(makeFetcher(currentSession(staff)));
-    expect(pollRules.canUseStaffResults).toBe(true);
-    expect(pollRules.maxOptions).toBe(12);
-    expect(siteCommit).toHaveBeenCalledTimes(2);
-    expect(sessionCommit).toHaveBeenCalledTimes(2);
-    expect(latestCommit).toHaveBeenCalledTimes(2);
-  }
-);

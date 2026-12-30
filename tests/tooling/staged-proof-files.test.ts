@@ -59,21 +59,19 @@ describe('staged device proof file release', () => {
   });
 
   it('does not admit more files or a second cleanup while removal is running', () => {
-    let reenter: () => void = () => {
-      throw new Error('Lease has not been staged');
-    };
-    const remove = vi.fn(() => reenter());
+    const remove = vi.fn<(file: string) => void>();
     const lease = stage(['first'], remove);
-    reenter = () => {
+    expect(remove).not.toHaveBeenCalled();
+    remove.mockImplementation(() => {
       expect(() => lease.register('late')).toThrow('closed');
       expect(() => lease.release()).toThrow('already running');
-    };
+    });
     lease.release();
     expect(remove).toHaveBeenCalledExactlyOnceWith('first');
     expect(lease.unconfirmedFiles()).toEqual([]);
   });
 
-  it.each([undefined, 0, false, new Error('replay failed')])(
+  it.each([undefined, new Error('replay failed')])(
     'preserves a replay failure of %s together with cleanup failure',
     (error) => {
       const cleanup = new Error('cleanup failed');

@@ -1,4 +1,6 @@
 import { checkAndroidArtifact } from './android-artifact.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
+import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -29,7 +31,7 @@ check(
 const artifact = checkAndroidArtifact(path.resolve(import.meta.dirname, '..'), path.resolve(values.apk), {
   entry: 'dev/media-pressure-proof/image-cache-entry.tsx'
 });
-check(!values['build-id'] || values['build-id'] === artifact.buildId, 'Proof build ID mismatch');
+check(values['build-id'] === artifact.buildId, 'Proof build ID mismatch');
 const cycles = Number(values.cycles);
 check(Number.isSafeInteger(cycles) && cycles > 0, 'Use a positive integer for --cycles');
 const output = resolveNewScratchOutput(
@@ -40,6 +42,7 @@ const output = resolveNewScratchOutput(
 const pkg = 'com.wz.reader';
 const adb = (args, binary = false) =>
   execFileSync('adb', ['-s', values.serial, ...args], {
+    env: unsignedReleaseChildEnv(process.env, {}),
     encoding: binary ? 'buffer' : 'utf8',
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -111,12 +114,7 @@ function meminfo(kind = 'natural') {
 async function read(command, deadline) {
   let phase = 'waiting-for-intent';
   while (Date.now() < deadline) {
-    let receipt;
-    try {
-      receipt = JSON.parse(shell('run-as', pkg, 'cat', 'cache/topic-image-pressure.json'));
-    } catch {
-      // Another command may be replacing its receipt while adb reads it.
-    }
+    const receipt = readDeviceProofReceipt(() => shell('run-as', pkg, 'cat', 'cache/topic-image-pressure.json'));
     if (
       receipt?.token === result.token &&
       receipt.step === command.step &&
@@ -125,7 +123,10 @@ async function read(command, deadline) {
     ) {
       check(!receipt.error, receipt.error || 'Image fixture failed');
       check(
-        receipt.isHermes && !receipt.isDev && receipt.catalogSize === 256 && receipt.pagesPerTopic === 4,
+        receipt.isHermes === true &&
+          receipt.isDev === false &&
+          receipt.catalogSize === 256 &&
+          receipt.pagesPerTopic === 4,
         'Expected Release Hermes image fixture'
       );
       check(receipt.installedVersionCode === before.versionCode, 'PackageManager version does not match installed APK');
@@ -135,15 +136,8 @@ async function read(command, deadline) {
           'Full catalog ownership or last image lookup failed'
         );
       check(receipt.buildId === values['build-id'], 'Receipt does not match supplied build ID');
-      check(
-        /^[0-9a-f]{32}$/.test(receipt.buildId) && /^process-[0-9a-f]{32}$/.test(receipt.processSessionId),
-        'Missing proof identities'
-      );
-      check(
-        (!buildId || buildId === receipt.buildId) &&
-          (!processSessionId || processSessionId === receipt.processSessionId),
-        'Build or process changed'
-      );
+      check(/^process-[0-9a-f]{32}$/.test(receipt.processSessionId), 'Missing process identity');
+      check(!processSessionId || processSessionId === receipt.processSessionId, 'Process changed');
       buildId = receipt.buildId;
       processSessionId = receipt.processSessionId;
       phase = receipt.phase;

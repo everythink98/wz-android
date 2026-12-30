@@ -29,7 +29,8 @@ it('recognizes the suggestion endpoint’s signed-out response without treating 
   await expect(
     loadYaohuoMentions('甲', async () => Response.json({ success: false, error: '请先登录' }, { status: 401 }))
   ).rejects.toMatchObject({ reason: 'expired', loginRequired: true });
-  await expect(loadYaohuoMentions('甲', async () => new Response('', { status: 401 }))).rejects.toMatchObject({
-    status: 401
-  });
+  const empty = loadYaohuoMentions('甲', async () => new Response('', { status: 401 }));
+  await expect(empty).rejects.toMatchObject({ status: 401 });
+  await expect(empty).rejects.not.toHaveProperty('loginRequired', true);
+  await expect(empty).rejects.not.toHaveProperty('reason', 'expired');
 });

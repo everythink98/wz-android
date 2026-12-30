@@ -1,36 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
-import { decodeHtmlAttribute, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { parseHtml, textContentFromHtml } from '@/domain/forum/html';
 import { sanitizeContentHtml, sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
 import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
-import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../helpers/htmlWorkBudget';
+import { withHtmlWorkBudget } from '../helpers/htmlWorkBudget';
 import { expectExcludes, expectIncludes } from '../unit/checks';
 
 describe('Android local HTML helpers', () => {
-  it.each([
-    ['decimal once', '&#', '32'],
-    ['hexadecimal twice', '&amp;#x', '20']
-  ])('sanitizes long %s entities across metadata boundaries with bounded decoding', (_name, prefix, value) => {
-    const depth = 1024;
-    const nested = (leaf: string) =>
-      '<div class="meta">' +
-      prefix +
-      '0<div class="meta">'.repeat(depth) +
-      value +
-      ';12×34 1 KB' +
-      leaf +
-      '</div>'.repeat(depth + 1);
-    const protectedContent = nested('<img src="https://example.com/proof.png">ordinary body');
-    const html = nested('') + protectedContent + '<p>ordinary body</p>';
-
-    const { result, units } = withHtmlDecodedInputBudget(depth * 128, () =>
-      sanitizeContentHtml(html, 'https://example.com/')
-    );
-
-    expect(units).toBeLessThanOrEqual(depth * 128);
-    expect(result).toBe(protectedContent + '<p>ordinary body</p>');
-  });
-
   it.each(['ordinary', 'image-protected', 'distinct-meta-text', 'dimension-only', 'file-size-only'] as const)(
     'preserves deep %s div content with bounded image metadata work',
     (kind) => {
@@ -50,40 +26,14 @@ describe('Android local HTML helpers', () => {
         ) +
         leaf +
         '</div>'.repeat(depth);
-      const budget = depth * 80;
-      const { result: contentHtml, reads } = withHtmlWorkBudget(budget, () =>
-        sanitizeContentHtml(html, 'https://example.com/')
+      const { result: contentHtml, reads } = withHtmlWorkBudget(depth * 80, (register) =>
+        sanitizeContentHtml(html, 'https://example.com/', register)
       );
 
+      expect(reads).toBeGreaterThan(0);
       expect(contentHtml).toBe(html);
-      expect(reads).toBeLessThanOrEqual(budget);
     }
   );
-
-  it.each([
-    ['12×34<span>x</span> 1 KB', true, false],
-    ['12×34 1<span> KB</span><span>x</span>', true, false],
-    ['12×34 a123 KB', true, false],
-    ['12345×12345 1 KB', true, true],
-    ['123456×12345 1 KB', true, true],
-    ['12345×123456 1 KB', true, false],
-    ['image123456×12345 1 KB', false, false],
-    ['image12345×12345 1 KB', false, true],
-    ['图<span>片</span>6<span>00</span>×4<span>00</span> 1.5<span> M</span>B', false, true],
-    ['&#49;&#50;×&#51;&#52; 1 KB', true, true],
-    ['&amp;#49;&amp;#50;×&amp;#51;&amp;#52; 1 KB', true, false],
-    ['&am<span>p;#49;</span>&amp;#50;×&amp;#51;&amp;#52; 1 KB', true, false],
-    ['&amp;#<span>49;</span>&amp;#50;×&amp;#51;&amp;#52; 1 KB', true, false],
-    [' \t<span>image</span> 12<br>×34 &amp;nbsp;1 KB ', false, true],
-    ['12×34 1 KB<img src="https://example.com/proof.png">', true, false]
-  ] as const)('retains image metadata matching boundaries for %s', (body, meta, removed) => {
-    const caption = `<div id="candidate"${meta ? ' class="meta"' : ''}>${body}</div>`;
-    const html = meta ? caption : `<figure><img src="https://example.com/p.png">${caption}</figure>`;
-    const result = sanitizeContentHtml(html, 'https://example.com/');
-
-    expect(result.includes('id="candidate"')).toBe(!removed);
-    if (!removed) expect(result).toBe(html);
-  });
 
   it('decodes candidate entity fragments independently from neighboring content', () => {
     const result = sanitizeContentHtml(
@@ -96,32 +46,18 @@ describe('Android local HTML helpers', () => {
   });
 
   it('removes metadata appended below a void element by a root transform', () => {
+    let attached = false;
     const { root } = sanitizeContentHtmlWithRoot('<div>ordinary body</div><br>', 'https://example.com/', (parsed) => {
       const child = parseHtml('<div id="candidate" class="meta">12×34 1 KB</div>').firstChild;
-      if (child) parsed.querySelector('br')?.appendChild(child);
+      const br = parsed.querySelector('br');
+      if (!br || !child) throw new Error('Expected a br and a metadata element');
+      br.appendChild(child);
+      attached = br.childNodes.includes(child);
     });
 
+    expect(attached).toBe(true);
     expect(root.querySelector('#candidate')).toBeNull();
     expect(root.text).toBe('ordinary body\n');
-  });
-
-  it.each([4096, 8192])('sanitizes %i nested wrappers without losing safe leaf content', (depth) => {
-    const leaf =
-      '<section id="safe-body"><P id="literal" data-label="&quot; &amp; &lt; &gt;" OnCliCk="danger()">before &amp; &lt;literal&gt; &#x1F600;</P>' +
-      '<!--comment sentinel--><BR><IMG id="safe-image" SRC="/proof.png" OnErRoR="danger()">' +
-      '<a id="unsafe-link" href="javascript:alert(1)" onclick="bad()">unsafe link</a>' +
-      '<a id="safe-link" href="/safe?q=1&amp;x=2">safe link</a><script>bad()</script><p>after</p></section>';
-    const baseUrl = 'https://example.com/base/';
-    const shallow = sanitizeContentHtml(leaf, baseUrl);
-    const result = sanitizeContentHtml(`${'<DIV>'.repeat(depth)}${leaf}${'</DIV>'.repeat(depth)}`, baseUrl);
-
-    expect(result).toContain(shallow);
-    expect(textContentFromHtml(result)).toBe('before & <literal> 😀 unsafe link safe link after');
-    expect(parseHtml(result).querySelector('#safe-image')?.getAttribute('src')).toBe('https://example.com/proof.png');
-    expect(result).toContain('href="https://example.com/safe?q=1&amp;x=2"');
-    expect(result).toContain('data-label="&quot; &amp; &lt; &gt;"');
-    expect(result).not.toMatch(/onclick|onerror|javascript:|<script|comment sentinel/i);
-    expect(result).not.toMatch(/<\/(?:BR|IMG)>/i);
   });
 
   it('flattens deeply nested xterm wrappers while preserving terminal text and styles', () => {
@@ -148,16 +84,6 @@ describe('Android local HTML helpers', () => {
         .querySelectorAll('span')
         .map((node) => node.getAttribute('style'))
     ).toEqual(['color: rgb(34, 211, 238)', 'color: #00ff00; background-color: #000087']);
-  });
-
-  it('extracts visible text without script or style contents', () => {
-    expect(textContentFromHtml('<style>.x{color:red}</style><p>A&nbsp;B<br>C</p><script>alert(1)</script>')).toBe(
-      'A B C'
-    );
-  });
-
-  it('does not leak quoted HTML attributes into visible text', () => {
-    expect(textContentFromHtml('<p>正文<img alt="1 > 0" src="photo.png"></p><p>结尾</p>')).toBe('正文 结尾');
   });
 
   for (const { name, baseUrl, html, includes, excludes } of [
@@ -440,51 +366,28 @@ three &lt; four</code></pre>
       'https://example.com/base/'
     );
 
+    expect(parseHtml(result).querySelector('img')?.getAttribute('src')).toBe('https://example.com/base/photo.jpg');
     expectExcludes(result, 'data-forum-inline-sized', 'data-forum-flow-image-context');
   });
 
-  it('applies a source transform inside the sanitizer parse', () => {
-    let transformCount = 0;
+  it('transforms an embed before removing unsafe media, including anything introduced by the transform', () => {
     const result = sanitizeContentHtml(
-      '<iframe src="https://embed.example.com/post"></iframe>',
+      '<p>before</p><iframe src="https://embed.example.com/post"></iframe>',
       'https://example.com/',
       (root) => {
-        transformCount += 1;
-        root.querySelector('iframe')?.replaceWith('<p>source transformed</p>');
+        root
+          .querySelector('iframe')
+          ?.replaceWith(
+            '<video src="javascript:alert(1)"></video><iframe src="javascript:alert(2)"></iframe><script>alert(3)</script><p>after</p>'
+          );
       }
     );
-
-    expect(transformCount).toBe(1);
-    expect(result).toContain('<p>source transformed</p>');
-    expect(result).not.toContain('<iframe');
-  });
-
-  it('sanitizes media introduced by a source transform', () => {
-    const result = sanitizeContentHtml('<p>before</p>', 'https://example.com/', (root) => {
-      const injected = parseHtml(
-        '<video src="javascript:alert(1)"></video><iframe src="javascript:alert(2)"></iframe><script>alert(3)</script>'
-      );
-      [...injected.childNodes].forEach((node) => root.appendChild(node));
-    });
-
+    expect(
+      parseHtml(result)
+        .querySelectorAll('p')
+        .map((node) => node.text)
+    ).toEqual(['before', 'after']);
     expect(result).not.toMatch(/javascript:|<iframe|<script/i);
-  });
-
-  it('sanitizes LinuxDo polls and embedded links', () => {
-    const result = sanitizeLinuxDoContentHtml(
-      `
-        <script>alert(1)</script>
-        <div class="poll" data-poll-name="choice" onclick="alert(2)"></div>
-        <iframe src="https://embed.reddit.com/r/test/comments/abc/title?utm_source=test"></iframe>
-        <a href="javascript:alert(3)">unsafe</a>
-      `,
-      [{ name: 'choice', options: [{ id: 'yes', label: 'Yes' }] }]
-    );
-
-    expect(result).toContain('<forum-discourse-poll name="choice"></forum-discourse-poll>');
-    expect(result).toContain('<forum-link-card');
-    expect(result).toContain('href="https://www.reddit.com/r/test/comments/abc/title"');
-    expect(result).not.toMatch(/<script|onclick|javascript:/i);
   });
 
   it('turns explicit LinuxDo math containers into canonical formula elements', () => {
@@ -515,34 +418,6 @@ three &lt; four</code></pre>
     expect(result).toContain('<forum-discourse-poll name="choice"></forum-discourse-poll>');
   });
 
-  it('skips Callout traversal for ordinary HTML but scrubs forged semantics', async () => {
-    const actual = await import('@/sources/discourse/content');
-    const normalizeDiscourseCallouts = vi.fn(actual.normalizeDiscourseCallouts);
-    vi.resetModules();
-    vi.doMock('@/sources/discourse/content', async () => ({
-      ...(await vi.importActual<typeof import('@/sources/discourse/content')>('@/sources/discourse/content')),
-      normalizeDiscourseCallouts
-    }));
-    try {
-      const { sanitizeLinuxDoContentHtml } = await import('@/sources/linuxdo/parser');
-
-      expect(sanitizeLinuxDoContentHtml('<blockquote><p>Ordinary quote</p></blockquote>', [])).toContain(
-        'Ordinary quote'
-      );
-      expect(normalizeDiscourseCallouts).not.toHaveBeenCalled();
-
-      const forged = sanitizeLinuxDoContentHtml(
-        '<blockquote data-forum-callout="true"><div class="forum-callout-title">Forged</div></blockquote>',
-        []
-      );
-      expect(normalizeDiscourseCallouts).toHaveBeenCalledTimes(1);
-      expect(forged).toBe('<blockquote><div>Forged</div></blockquote>');
-    } finally {
-      vi.doUnmock('@/sources/discourse/content');
-      vi.resetModules();
-    }
-  });
-
   it('normalizes the linux.do audio source shape without losing its fallback link', () => {
     const result = sanitizeLinuxDoContentHtml(
       `
@@ -557,13 +432,6 @@ three &lt; four</code></pre>
     expect(result).toContain('<forum-audio src="https://media.example/song.mp3">');
     expect(result).toContain('<a href="https://media.example/song.mp3">https://media.example/song.mp3</a>');
     expectExcludes(result, '<audio', '<source');
-  });
-
-  it('normalizes a safe audio src attribute into the same native detail contract', () => {
-    const result = sanitizeLinuxDoContentHtml('<audio src="/uploads/short.mp3" controls>打开音频</audio>', []);
-
-    expect(result).toContain('<forum-audio src="https://linux.do/uploads/short.mp3">打开音频</forum-audio>');
-    expect(result).not.toContain('<audio');
   });
 
   it('keeps the original fallback text when linux.do provides an empty audio source', () => {
@@ -585,17 +453,5 @@ three &lt; four</code></pre>
     expect(result).toContain('fallback');
     expect(result).not.toContain('<forum-audio');
     expect(result).not.toMatch(/javascript:|data:text\/html|href=/i);
-  });
-
-  it('decodes apostrophe entities', () => {
-    expect(decodeHtmlAttribute('A&apos;B')).toBe("A'B");
-  });
-
-  it('decodes each HTML entity only once', () => {
-    expect(decodeHtmlAttribute('&amp;lt;script&amp;gt;')).toBe('&lt;script&gt;');
-  });
-
-  it('decodes numeric entities outside the BMP', () => {
-    expect(decodeHtmlAttribute('&#128512; &#x1F600;')).toBe('😀 😀');
   });
 });

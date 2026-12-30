@@ -2,17 +2,21 @@ import { useAndroidModalKeyboard } from '@/ui/controls/useAndroidModalKeyboard';
 import { useCallback, useContext, useEffect, useRef, useState, type RefObject } from 'react';
 import { Keyboard, Modal, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaInsetsContext, SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { WebView } from 'react-native-webview';
+import type { WebView } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import { LINUXDO_URL } from '@/domain/forum/sourceUrls';
 import type { CustomLoginSite, CustomLoginState } from '@/domain/session/customLoginMachine';
-import { LOGIN_FORM_ADAPTERS } from '@/domain/session/loginFormAdapters';
-import { shouldOpenLinuxDoLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
+import { LOGIN_FORM_ADAPTERS } from '../loginFormAdapters';
+import { shouldOpenLinuxDoLoginWebViewUrl } from '../loginWebViewNavigation';
 import {
+  LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT,
   LINUXDO_SESSION_INIT_OBSERVER_SCRIPT,
+  LINUXDO_DOH_LOGIN_START_SCRIPT,
+  SESSION_DOCUMENT_READY,
   LINUXDO_WEBVIEW_PROBE_SCRIPT,
   NODESEEK_LOGIN_PROBE_SCRIPT
-} from '@/platform/network/loginWebViewScripts';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+} from '@/sources/loginWebViewScripts';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { AuthNoticeBox, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -37,6 +41,7 @@ const accessChallengeActions = {
   submit: { subtitle: '上次人机验证尚未提交，过期后需重新验证。', actionLabel: '验证后继续登录' },
   'two-factor': { subtitle: '请在返回后确认二步验证码仍然有效。', actionLabel: '返回二步验证' }
 };
+const SESSION_ORIGINS = [LINUXDO_URL];
 const SITE_TITLES: Record<CustomLoginSite, string> = {
   linuxdo: '登录 linux.do',
   nodeseek: '登录 NodeSeek',
@@ -50,11 +55,8 @@ function isLinuxDoDocumentUrl(url: string) {
 function headerSubtitleBase(state: CustomLoginState, sessionSummary: string): string {
   if (state.phase === 'two_factor' || (state.phase === 'clean_submit_stage2' && state.submitKind === 'two-factor'))
     return '';
-  if (state.phase === 'github_oauth') return '应用内 GitHub 授权 · 支持切后台确认 2FA';
   if (state.phase === 'browser_otp_wait') return '系统浏览器授权（支持 GitHub / Passkey）';
   if (state.phase === 'browser_otp_prepare' || state.phase === 'browser_otp_redeem') return '正在确认浏览器授权';
-  if (state.phase === 'site_login_webview')
-    return state.webViewReason === 'nodeseek-email-signin' ? '完成邮箱登录验证' : '原站网页登录';
   if (state.phase === 'session_init' || state.phase === 'verifying') return '正在确认登录状态';
   return sessionSummary.trim();
 }
@@ -179,8 +181,8 @@ export function UnifiedLoginModal({
     return null;
   }
 
-  const trackDocument = (slot: LoginWebViewDocument['slot'], generation: string) => () =>
-    controller.mountWebViewDocument({ site: state.site, sessionId: state.sessionId, slot, generation });
+  const trackDocument = (slot: LoginWebViewDocument['slot']) => () =>
+    controller.mountWebViewDocument({ site: state.site, sessionId: state.sessionId, slot });
   const siteLoginDocumentIsCurrent = () =>
     currentSiteLoginKey.current === siteLoginWebViewKey && !!siteLoginWebViewRef.current;
   const sessionInitDocumentIsCurrent = () =>
@@ -200,15 +202,28 @@ export function UnifiedLoginModal({
   const handleBack = () => dismissView('back');
   const handleClose = () => dismissView('close-button');
 
-  const injectLinuxDoProbeOnce = (webView: WebView | null, url: string, scopeKey: string) => {
+  const useLoginTransport = verificationBrowser?.encryptedDns;
+  const injectLinuxDoProbeOnce = (
+    webView: WebView | null,
+    url: string,
+    scopeKey: string,
+    probe = LINUXDO_WEBVIEW_PROBE_SCRIPT
+  ) => {
     if (!webView || !isLinuxDoDocumentUrl(url)) return;
     const normalized = `${scopeKey}:${url.split('#', 1)[0]}`;
     if (lastProbedUrlRef.current === normalized) return;
     lastProbedUrlRef.current = normalized;
     const probeId = ++probeSequence.current;
-    webView.injectJavaScript(`window.__WZ_LINUXDO_LOGIN_PROBE_ID__ = ${probeId};\n${LINUXDO_WEBVIEW_PROBE_SCRIPT}`);
+    webView.injectJavaScript(`window.__WZ_LINUXDO_LOGIN_PROBE_ID__ = ${probeId};\n${probe}`);
   };
 
+  const probeSessionDocument = (url: string) =>
+    injectLinuxDoProbeOnce(
+      sessionInitWebViewRef.current,
+      url,
+      sessionInitKey,
+      useLoginTransport ? LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT : LINUXDO_WEBVIEW_PROBE_SCRIPT
+    );
   const userAgent = verificationBrowser?.userAgent || undefined;
   const title = SITE_TITLES[state.site];
   const resumeBrowserOtp = state.phase === 'session_init' && state.resumeOtp === true;
@@ -269,7 +284,7 @@ export function UnifiedLoginModal({
         userAgent={userAgent}
         state={state}
         form={controller}
-        onInlineCaptchaMount={trackDocument('stage1', controller.inlineCaptchaNonce)}
+        onInlineCaptchaMount={trackDocument('stage1')}
       />
     );
   })();
@@ -305,10 +320,7 @@ export function UnifiedLoginModal({
         {state.phase === 'access_challenge' ? (
           <>
             {!controller.webViewBlockMessage && (
-              <WebViewMountTracker
-                onMount={trackDocument('site-login', siteLoginWebViewKey)}
-                generation={siteLoginWebViewKey}
-              />
+              <WebViewMountTracker onMount={trackDocument('site-login')} generation={siteLoginWebViewKey} />
             )}
             <AccountVerificationPage
               target={state.site}
@@ -354,11 +366,9 @@ export function UnifiedLoginModal({
                 style={styles.flex}
                 pointerEvents={controller.siteLoginWebViewChecking ? 'none' : 'auto'}
               >
-                <WebViewMountTracker
-                  onMount={trackDocument('site-login', siteLoginWebViewKey)}
-                  generation={siteLoginWebViewKey}
-                />
-                <WebView
+                <WebViewMountTracker onMount={trackDocument('site-login')} generation={siteLoginWebViewKey} />
+                <AppWebView
+                  intent={{ purpose: 'login', site: fallbackState.site }}
                   userAgent={userAgent}
                   key={siteLoginWebViewKey}
                   ref={bindSiteLoginWebView}
@@ -494,7 +504,7 @@ export function UnifiedLoginModal({
                 blockMessage={controller.webViewBlockMessage}
                 onToken={controller.onStage1Token}
                 onError={(error) => controller.onStage1Error(error.message)}
-                onWebViewMount={trackDocument('stage1', controller.popupCaptchaNonce)}
+                onWebViewMount={trackDocument('stage1')}
               />
             ) : null}
           </SafeAreaView>
@@ -504,10 +514,11 @@ export function UnifiedLoginModal({
           <CleanAuthSubmitWebView
             userAgent={userAgent}
             key={`stage2:${controller.stage2Request.site}:${controller.stage2Request.attemptId}`}
+            action="credentials"
             request={controller.stage2Request}
             canSubmit={controller.claimStage2Submission}
             onResult={controller.onStage2Result}
-            onWebViewMount={trackDocument('stage2', controller.stage2Request.attemptId)}
+            onWebViewMount={trackDocument('stage2')}
           />
         ) : null}
 
@@ -537,8 +548,9 @@ export function UnifiedLoginModal({
                 ) : null}
               </SafeAreaView>
             ) : null}
-            <WebViewMountTracker onMount={trackDocument('sessionInit', sessionInitKey)} generation={sessionInitKey} />
-            <WebView
+            <WebViewMountTracker onMount={trackDocument('sessionInit')} generation={sessionInitKey} />
+            <AppWebView
+              intent={{ purpose: 'session', origins: SESSION_ORIGINS }}
               userAgent={userAgent}
               key={sessionInitKey}
               ref={bindSessionInitWebView}
@@ -551,7 +563,9 @@ export function UnifiedLoginModal({
               sharedCookiesEnabled
               thirdPartyCookiesEnabled
               setSupportMultipleWindows={false}
-              injectedJavaScriptBeforeContentLoaded={LINUXDO_SESSION_INIT_OBSERVER_SCRIPT}
+              injectedJavaScriptBeforeContentLoaded={
+                useLoginTransport ? LINUXDO_DOH_LOGIN_START_SCRIPT : LINUXDO_SESSION_INIT_OBSERVER_SCRIPT
+              }
               onShouldStartLoadWithRequest={(request) => shouldOpenLinuxDoLoginWebViewUrl(request.url, 'default')}
               onHttpError={({ nativeEvent }) => {
                 if (!sessionInitDocumentIsCurrent()) return;
@@ -572,11 +586,15 @@ export function UnifiedLoginModal({
                 if (!sessionInitDocumentIsCurrent()) return;
                 const url = event.nativeEvent.url || '';
                 if ('code' in event.nativeEvent) return;
-                injectLinuxDoProbeOnce(sessionInitWebViewRef.current, url, `session-init:${state.attemptId ?? ''}`);
+                probeSessionDocument(url);
               }}
               onMessage={(event) => {
-                if (sessionInitDocumentIsCurrent())
-                  controller.onSessionInitMessage(event, state.attemptId || '', probeSequence.current);
+                if (!sessionInitDocumentIsCurrent()) return;
+                if (useLoginTransport && event.nativeEvent.data === SESSION_DOCUMENT_READY) {
+                  probeSessionDocument(event.nativeEvent.url);
+                  return;
+                }
+                controller.onSessionInitMessage(event, state.attemptId || '', probeSequence.current);
               }}
               onError={(event) =>
                 failSessionInit(`主站会话初始化失败：${event.nativeEvent.description || '请检查网络后重试。'}`)

@@ -52,6 +52,10 @@ public class ReaderSliderGestureTest {
             assertTrue(slider.isSliding());
 
             ReactSliderManagerImpl.setDisabled(slider, true);
+            assertFalse(slider.isEnabled());
+            assertFalse(slider.isSliding());
+            assertTrue(completed.isEmpty());
+
             touch(slider, MotionEvent.ACTION_CANCEL, 32L, 140f);
             assertFalse(slider.isSliding());
             assertTrue(completed.isEmpty());

@@ -1,10 +1,11 @@
+import { maskMarkdownCode } from '@/domain/forum/markdownCode';
 import {
+  NODESEEK_PENDING_POLL_PREFIX,
   fingerprintNodeSeekPoll,
   nodeSeekPendingPollToken,
   nodeSeekPendingPollTokenRanges,
-  replacePendingNodeSeekPollToken,
-  type PendingNodeSeekPoll,
-  type PendingPollText
+  nodeSeekRemotePollToken,
+  type PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import {
@@ -14,14 +15,12 @@ import {
   saveNodeSeekPollJournalEntry
 } from '@/platform/persistence/nodeSeekPollJournal';
 import type { RequestDispatchState } from '@/platform/network/request';
-import { nodeSeekCreatedPollId } from '@/sources/nodeseek/actionClient';
+import { explicitWriteRejection } from '@/platform/network/writeOutcome';
+import { nodeSeekCreatedPollId, runNodeSeekAction } from '@/sources/nodeseek/actionClient';
+import { buildNodeSeekPollCreateRequest } from '@/sources/nodeseek/actionRequest';
+import type { NodeSeekTopicAction } from './topicActionGateway';
 
 const creations = createKeyedSerialRunner<string>();
-type PollCreationState =
-  | { kind: 'claimed-unsent' }
-  | { kind: 'sent-unconfirmed' }
-  | { kind: 'remote-known'; id: string; dispatch: 'observed' | 'not-observed' };
-type ReplacementDecision = 'unchecked' | 'approved';
 
 export class PendingNodeSeekPollError extends Error {
   constructor(
@@ -32,74 +31,62 @@ export class PendingNodeSeekPollError extends Error {
   }
 }
 
-export type PendingNodeSeekPollCreation = {
-  dispatchState: RequestDispatchState;
-  persistResult(result: unknown): Promise<void>;
-};
-
-export function preparePendingPollText(content: PendingPollText & { split(separator: string): string[] }) {
+// Partition the original text once. The journal can then fill slots in any poll order.
+export function preparePendingPollText(content: string) {
   const ranges = nodeSeekPendingPollTokenRanges(content);
-  const tokenIds =
-    content.split('<!-- wz:nodeseek-poll:').length - 1 === ranges.length ? ranges.map((range) => range.localId) : null;
-  return {
-    tokenIds,
-    replace(markers: ReadonlyMap<string, string>) {
-      const parts: string[] = [];
-      let offset = 0;
-      for (const range of ranges) {
-        const token = content.slice(range.from, range.to);
-        parts.push(
-          content.slice(offset, range.from),
-          token === nodeSeekPendingPollToken(range.localId) ? markers.get(range.localId)! : token
-        );
-        offset = range.to;
-      }
-      parts.push(content.slice(offset));
-      return parts.join('');
-    }
-  };
+  const parts: string[] = [];
+  const slots = new Map<string, number>();
+  let offset = 0;
+  for (const { from, to, localId } of ranges) {
+    if (content.indexOf(NODESEEK_PENDING_POLL_PREFIX, offset) !== from || slots.has(localId)) return;
+    parts.push(content.slice(offset, from));
+    slots.set(localId, parts.length);
+    parts.push('');
+    offset = to;
+  }
+  if (content.indexOf(NODESEEK_PENDING_POLL_PREFIX, offset) >= 0) return;
+  parts.push(content.slice(offset));
+  return { parts, slots, ranges };
 }
 
-export async function materializePendingNodeSeekPolls(
-  {
-    content,
-    polls,
-    identityKey,
-    assertCurrent,
-    confirmReplacement,
-    createPoll,
-    notify
-  }: {
-    content: string;
-    polls: PendingNodeSeekPoll[];
-    identityKey: string;
-    assertCurrent: () => void;
-    confirmReplacement: (poll: PendingNodeSeekPoll) => Promise<boolean>;
-    createPoll: (poll: PendingNodeSeekPoll, lifecycle: PendingNodeSeekPollCreation) => Promise<unknown>;
-    notify: (message: string) => void;
-  },
-  prepareText: (content: string) => ReturnType<typeof preparePendingPollText> = preparePendingPollText
-) {
+export async function materializePendingNodeSeekPolls({
+  content,
+  polls,
+  identityKey,
+  assertCurrent,
+  confirmReplacement,
+  createPoll,
+  notify
+}: {
+  content: string;
+  polls: PendingNodeSeekPoll[];
+  identityKey: string;
+  assertCurrent: () => void;
+  confirmReplacement: (poll: PendingNodeSeekPoll) => Promise<boolean>;
+  createPoll: (request: NodeSeekTopicAction<'create-poll'>, dispatch: RequestDispatchState) => Promise<unknown>;
+  notify: (message: string) => void;
+}) {
   const invalid = (message: string) => {
     notify(message);
     return new PendingNodeSeekPollError(message);
   };
-  const text = prepareText(content);
-  const tokenIds = text.tokenIds;
+  const text = preparePendingPollText(content);
+  // Source mode keeps poll data even inside code. Only exact, active tokens authorize creation.
+  const active = text?.ranges.length ? maskMarkdownCode(content) : '';
   const pollIds = new Set(polls.map((poll) => poll.localId));
   if (
-    !tokenIds ||
-    tokenIds.length !== polls.length ||
-    new Set(tokenIds).size !== tokenIds.length ||
-    pollIds.size !== polls.length ||
-    tokenIds.some((id) => !pollIds.has(id))
+    !text ||
+    text.slots.size !== polls.length ||
+    text.ranges.some(
+      ({ from, to, localId }) => !pollIds.has(localId) || active.slice(from, to) !== nodeSeekPendingPollToken(localId)
+    )
   )
-    throw invalid('本地投票数据不完整，请移除后重新插入');
+    throw invalid('本地投票数据不完整或位于代码中，请在代码外重新插入');
   for (const poll of polls) {
     assertCurrent();
     if (fingerprintNodeSeekPoll(poll) !== poll.fingerprint) throw invalid('投票草稿校验失败，请重新打开投票编辑器');
   }
-  const replacements = new Map<string, ReplacementDecision>(polls.map((poll) => [poll.localId, 'unchecked']));
+  const approved = new Set<string>();
   const unknown = () => invalid('该投票上次创建结果未知。请先到 NodeSeek 原站确认，修改或移除投票后再发送。');
   const checkedRemoteId = async (poll: PendingNodeSeekPoll) => {
     assertCurrent();
@@ -109,9 +96,9 @@ export async function materializePendingNodeSeekPolls(
     if (journal) throw unknown();
     const previous = await readNodeSeekPollJournalEntry(identityKey, poll.localId);
     assertCurrent();
-    if (previous && replacements.get(poll.localId) !== 'approved') {
+    if (previous && !approved.has(poll.localId)) {
       if (!(await confirmReplacement(poll))) throw new PendingNodeSeekPollError('已取消创建新投票', 'canceled');
-      replacements.set(poll.localId, 'approved');
+      approved.add(poll.localId);
     }
     assertCurrent();
     return undefined;
@@ -119,7 +106,6 @@ export async function materializePendingNodeSeekPolls(
   const key = (poll: PendingNodeSeekPoll) => `${identityKey}\u0000${poll.localId}\u0000${poll.fingerprint}`;
   // Check the entire draft before creating any remote object.
   for (const poll of polls) await creations.run(key(poll), () => checkedRemoteId(poll));
-  const markers = new Map<string, string>();
   for (const poll of polls) {
     const intent = { localId: poll.localId, fingerprint: poll.fingerprint };
     const remoteId = await creations.run(key(poll), async () => {
@@ -130,49 +116,34 @@ export async function materializePendingNodeSeekPolls(
         if (reservation.entry.remoteId) return reservation.entry.remoteId;
         throw unknown();
       }
-      const attempt: { state: PollCreationState } = { state: { kind: 'claimed-unsent' } };
-      const dispatchState: RequestDispatchState = {
-        get mayHaveSent() {
-          return (
-            attempt.state.kind === 'sent-unconfirmed' ||
-            (attempt.state.kind === 'remote-known' && attempt.state.dispatch === 'observed')
-          );
-        },
-        set mayHaveSent(sent: boolean) {
-          attempt.state =
-            attempt.state.kind === 'remote-known'
-              ? { ...attempt.state, dispatch: sent ? 'observed' : 'not-observed' }
-              : { kind: sent ? 'sent-unconfirmed' : 'claimed-unsent' };
-        }
-      };
-      const persistResult = async (result: unknown) => {
-        const id = nodeSeekCreatedPollId(result);
-        attempt.state = { kind: 'remote-known', id, dispatch: dispatchState.mayHaveSent ? 'observed' : 'not-observed' };
-        await saveNodeSeekPollJournalEntry(identityKey, { ...intent, remoteId: id });
-      };
+      const dispatch = { mayHaveSent: false };
+      let id: string | undefined;
       try {
         assertCurrent();
-        const result = await createPoll(poll, { dispatchState, persistResult });
-        if (attempt.state.kind !== 'remote-known') await persistResult(result);
+        const request = buildNodeSeekPollCreateRequest({ poll });
+        await createPoll(
+          {
+            kind: 'create-poll',
+            async send(transport) {
+              // 先归到原账号，再让请求方复核当前页面。保存失败也不能重建已拿到编号的票。
+              id = nodeSeekCreatedPollId(await runNodeSeekAction({ ...transport, request }));
+              await saveNodeSeekPollJournalEntry(identityKey, { ...intent, remoteId: id });
+            }
+          },
+          dispatch
+        );
         assertCurrent();
-        if (attempt.state.kind !== 'remote-known') throw new Error('NodeSeek 未确认投票 id');
-        return attempt.state.id;
+        if (!id) throw new Error('NodeSeek 未确认投票 id');
+        return id;
       } catch (error) {
-        const rejected =
-          error && typeof error === 'object' && 'serverRejected' in error && error.serverRejected === true;
-        if (attempt.state.kind !== 'remote-known' && (attempt.state.kind === 'claimed-unsent' || rejected))
+        if (id) throw error;
+        if (!dispatch.mayHaveSent || explicitWriteRejection(error))
           await releaseNodeSeekPollJournalEntry(identityKey, intent);
-        else if (attempt.state.kind !== 'remote-known')
-          notify('投票创建结果未知。请先到 NodeSeek 原站确认，修改或移除投票后再发送。');
+        else notify('投票创建结果未知。请先到 NodeSeek 原站确认，修改或移除投票后再发送。');
         throw error;
       }
     });
-    markers.set(
-      poll.localId,
-      replacePendingNodeSeekPollToken(nodeSeekPendingPollToken(poll.localId), poll.localId, remoteId)
-    );
+    text.parts[text.slots.get(poll.localId)!] = nodeSeekRemotePollToken(remoteId);
   }
-  const markdown = text.replace(markers);
-  if (markdown.includes('<!-- wz:nodeseek-poll:')) throw invalid('本地投票数据不完整，请移除后重新插入');
-  return markdown;
+  return text.parts.join('');
 }

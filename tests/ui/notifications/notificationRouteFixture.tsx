@@ -7,6 +7,7 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { Text } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import type { ForumNotification } from '@/domain/notifications/models';
+import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { Topic, UserReference } from '@/domain/forum/models';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
@@ -16,6 +17,9 @@ import {
   type NotificationRouteRuntimeValue
 } from '@/features/notifications/NotificationRouteRuntime';
 import { defaultNotificationState } from '@/platform/notifications/notificationStore';
+import { forumQueryKeys } from '@/platform/query/serverState';
+import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import type { ReadRecovery } from '../../../src/forum/readRecovery';
 import { createNotificationGateway } from '@/sources/notificationGateway';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { render } from '../render';
@@ -113,9 +117,7 @@ jest.mock('@shopify/flash-list', () => {
           : null
       ),
     containerProps: () => ({}),
-    emptyBeforeItems: true,
     getItemKey: (_item: unknown, index: number) => index,
-    includeMappingHelper: false,
     onRender: (props: { data?: unknown[] }) => {
       const data = props.data ?? [];
       ReactModule.useLayoutEffect(() => {
@@ -126,6 +128,15 @@ jest.mock('@shopify/flash-list', () => {
 });
 
 jest.mock('@react-native-async-storage/async-storage', () => require('../storageMock').createEmptyAsyncStorageMock());
+
+export function newAccountListKey(source: 'all' | 'nodeseek') {
+  return forumQueryKeys.notificationList({
+    source,
+    categoryId: source === 'all' ? null : 'replies',
+    identityKey: 'nodeseek:new-account',
+    unreadOnly: false
+  });
+}
 
 export const notification: ForumNotification = {
   source: 'nodeseek',
@@ -141,7 +152,8 @@ export const notification: ForumNotification = {
 export type FocusTestStackParamList = {
   NotificationDetail: { notification: ForumNotification; identityKey: string };
   NotificationSettings: undefined;
-  notifications: { source?: NotificationSource } | undefined;
+  notifications: MainTabParamList['notifications'];
+  MainTabs: RootStackParamList['MainTabs'];
   Other: undefined;
   User: { user: UserReference };
   Topic: { topic: Topic };
@@ -200,6 +212,34 @@ export function authorizedNotificationGateway(
   });
 }
 
+export function runtimeNotificationGateway(
+  site: NotificationSource,
+  getRuntime: () => NotificationRouteRuntimeValue,
+  options: Pick<Parameters<typeof createNotificationGateway>[0], 'adapters' | 'readAccess'>
+) {
+  function allowed(source: NotificationSource, identityKey: string) {
+    const runtime = getRuntime();
+    return source === site && runtime.identityKeys[site] === identityKey && runtime.activeSources.includes(site);
+  }
+  return authorizedNotificationGateway({
+    ...options,
+    privateAccessAllowed: allowed,
+    privateWriteAllowed: allowed,
+    requestSessionEpoch: (source) => getRuntime().sessionEpochs[source],
+    sourceAllowed: (source) => source === site
+  });
+}
+
+export function captureVerification(runtime: NotificationRouteRuntimeValue) {
+  const request: { recovery?: ReadRecovery } = {};
+  runtime.openAccountSurface = jest.fn<NotificationRouteRuntimeValue['openAccountSurface']>(
+    async (_source, _message, action) => {
+      request.recovery = action && 'queryKey' in action ? action : undefined;
+    }
+  );
+  return request;
+}
+
 export function focusedDetailTree(
   runtime: NotificationRouteRuntimeValue,
   item: ForumNotification,
@@ -215,6 +255,7 @@ export function focusedDetailTree(
             {(props) => <NotificationDetailRoute navigation={props.navigation as never} route={props.route} />}
           </FocusTestStack.Screen>
           <FocusTestStack.Screen name="Other">{() => other}</FocusTestStack.Screen>
+          <FocusTestStack.Screen name="MainTabs">{() => null}</FocusTestStack.Screen>
         </FocusTestStack.Navigator>
       </NavigationContainer>
     </NotificationRouteRuntimeProvider>
@@ -289,15 +330,16 @@ export function routeRuntime(gateway: Gateway = notificationGateway()): Notifica
     clearReadBlock: jest.fn(),
     sourceCleanupFailures: {},
     getReadBlock: jest.fn(() => undefined),
+    readBlocks: {},
     reportReadError: jest.fn(),
-    sessionEpochs: { nodeseek: 0, linuxdo: 0, yaohuo: 0, v2ex: 0 },
+    sessionEpochs: { ...initialForumSessionEpochs },
     openAccountSurface: jest.fn(async () => undefined),
     activeSources: ['nodeseek'],
     backgroundEnabled: false,
     backgroundError: '',
     composer: {
       ensureNodeImageApiKey: jest.fn(async () => 'node-image-key'),
-      ensureWritableSession: jest.fn(async (source) => ({
+      ensureWritableSession: jest.fn(async (source: NotificationSource) => ({
         source,
         identityKey: `${source}:new-account`,
         sessionEpoch: 0
@@ -311,29 +353,24 @@ export function routeRuntime(gateway: Gateway = notificationGateway()): Notifica
     identityKeys: { nodeseek: 'nodeseek:new-account' },
     identitySignature: 'nodeseek:new-account',
     notify: jest.fn(),
-    openSystemSettings: jest.fn(),
+    notificationOpen: { isCurrent: jest.fn(() => false), blocked: jest.fn(), arrived: jest.fn() },
+    openSystemSettings: jest.fn(async () => undefined),
     permission: 'denied',
     ready: true,
     reconcileAccountStatus: jest.fn(async () => ({
       status: 'same' as const,
       session: createSiteSessionStates().nodeseek
     })),
-    refreshSnapshots: jest.fn(),
+    refreshSnapshots: jest.fn(async () => []),
     sessions: projectTestAccountSessions(createSiteSessionStates()),
     setCenterVisible: jest.fn(),
-    requestPermission: jest.fn<NotificationRouteRuntimeValue['requestPermission']>(async () => ({
-      status: 'completed',
-      granted: false
-    })),
-    setGlobalEnabled: jest.fn<NotificationRouteRuntimeValue['setGlobalEnabled']>(async () => ({
-      status: 'completed',
-      granted: false
-    })),
+    requestPermission: jest.fn<NotificationRouteRuntimeValue['requestPermission']>().mockResolvedValue('denied'),
+    setGlobalEnabled: jest.fn<NotificationRouteRuntimeValue['setGlobalEnabled']>().mockResolvedValue('denied'),
     setSourceEnabled: jest.fn(async () => undefined),
     state: defaultNotificationState(),
     initializationError: '',
     retryInitialization: jest.fn(async () => undefined)
-  } as NotificationRouteRuntimeValue;
+  };
 }
 
 export function privateMessageRow(id: number, viewed = false) {

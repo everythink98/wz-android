@@ -15,13 +15,17 @@ function topicPollKey(poll: TopicPoll, index: number) {
 }
 
 export type TopicPollSelections = Record<string, { baseline: string; choices: string[] }>;
+export type TogglePollSelection = (key: string, poll: TopicPoll, optionId: string | null) => void;
 
 export function pollSelectionBaseline(poll: TopicPoll) {
   return JSON.stringify([
+    poll.title,
     poll.closed,
     poll.voted,
     poll.multiple,
-    poll.options.map((option) => [option.id, Boolean(option.selected)])
+    poll.min,
+    poll.max,
+    poll.options.map((option) => [option.id, option.label, Boolean(option.selected)])
   ]);
 }
 
@@ -76,6 +80,7 @@ export function TopicPolls({
   onVotePoll,
   pollSelections,
   polls,
+  replyKey,
   source,
   styles,
   theme
@@ -84,11 +89,12 @@ export function TopicPolls({
   decisionFor?: TopicActionDecisionFor;
   embeddedInArticle?: boolean;
   keyPrefix: string;
-  onLockPoll?: (poll: TopicPoll) => void;
-  onTogglePollSelection: (key: string, poll: TopicPoll, optionId: string) => void;
-  onVotePoll: (poll: TopicPoll, optionIds: string[]) => void;
+  onLockPoll?: (poll: TopicPoll, replyKey?: string) => void;
+  onTogglePollSelection: TogglePollSelection;
+  onVotePoll: (poll: TopicPoll, optionIds: string[], replyKey?: string) => void;
   pollSelections: TopicPollSelections;
   polls: TopicPoll[];
+  replyKey?: string;
   source?: Source;
   styles: TopicStyles;
   theme: ReaderTheme;
@@ -131,32 +137,40 @@ export function TopicPolls({
         const showVoteAction = canParticipate || votePending || checking;
         const pollOptionDisabled = actionBusy || !canParticipate;
         const selectionRangeStatus = pollSelectionRangeStatus(poll, selectedOptionIds.length);
-        const pollStatus = poll.closed
-          ? source === 'nodeseek'
-            ? '已锁定'
-            : '已关闭'
-          : poll.voted
-            ? '已投票'
-            : pollReadonly
-              ? '只读结果'
-              : decision.reason === 'login-required'
-                ? '登录后投票'
-                : decision.reason === 'identity-pending' || decision.reason === 'pending'
-                  ? '状态确认中'
-                  : decision.reason === 'identity-unavailable'
-                    ? '账号待核对'
-                    : !decision.allowed
-                      ? '不可操作'
-                      : !discoursePollReady
-                        ? '刷新后投票'
-                        : '';
+        const pollStatus = checking
+          ? decision.voteAccepted
+            ? '已投票，结果暂未更新'
+            : '投票结果待核对'
+          : poll.closed
+            ? source === 'nodeseek'
+              ? '已锁定'
+              : '已关闭'
+            : poll.voted
+              ? '已投票'
+              : pollReadonly
+                ? '只读结果'
+                : decision.reason === 'login-required'
+                  ? '登录后投票'
+                  : decision.reason === 'pending'
+                    ? '状态确认中'
+                    : decision.reason === 'identity-unavailable'
+                      ? '账号待核对'
+                      : !decision.allowed
+                        ? '不可操作'
+                        : !discoursePollReady
+                          ? '刷新后投票'
+                          : '';
         const pollMetaItems = [
           pollTypeLabel(poll),
           pollChoiceRangeLabel(poll),
           typeof poll.public === 'boolean' ? (poll.public ? '公开' : '不公开') : undefined
         ].filter((item): item is string => Boolean(item));
         const pollParticipation = pollParticipationLabel(poll);
-        const submitLabel = checking ? '核对原站投票状态' : selectionRangeStatus || '提交投票';
+        const submitLabel = checking
+          ? source === 'nodeseek'
+            ? '核对原站投票状态'
+            : '核对结果'
+          : selectionRangeStatus || '提交投票';
         const submitDisabled = checking
           ? actionBusy
           : pollOptionDisabled || !selectedOptionIds.length || Boolean(selectionRangeStatus);
@@ -260,7 +274,7 @@ export function TopicPolls({
                       label={manageDecision?.reason === 'verify' ? '核对原站锁定状态' : '锁定投票'}
                       variant="ghost"
                       disabled={actionBusy}
-                      onPress={() => onLockPoll?.(poll)}
+                      onPress={() => (replyKey ? onLockPoll?.(poll, replyKey) : onLockPoll?.(poll))}
                     />
                   ) : null}
                   {showVoteAction ? (
@@ -270,7 +284,12 @@ export function TopicPolls({
                       loading={votePending}
                       variant="solid"
                       disabled={submitDisabled}
-                      onPress={() => onVotePoll(poll, selectedOptionIds)}
+                      onPress={() => {
+                        const choices = checking ? [] : selectedOptionIds;
+                        if (checking && source === 'linuxdo') onTogglePollSelection(pollKey, poll, null);
+                        if (replyKey) onVotePoll(poll, choices, replyKey);
+                        else onVotePoll(poll, choices);
+                      }}
                     />
                   ) : null}
                 </View>

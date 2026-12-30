@@ -12,9 +12,9 @@ export const noop = () => undefined;
 export const noopAsync = async () => undefined;
 export const noStyles = () => null;
 
-export function createSafeAreaMetrics() {
+export function createSafeAreaMetrics(width = 390, height = 844) {
   return {
-    frame: { x: 0, y: 0, width: 390, height: 844 },
+    frame: { x: 0, y: 0, width, height },
     insets: { top: 0, right: 0, bottom: 0, left: 0 }
   };
 }

@@ -3,7 +3,9 @@ import {
   activeNetworkRoute,
   applyNetworkProxy,
   loadNetworkProxyState,
-  readSystemNetworkType,
+  needsVpnConfirmation,
+  NETWORK_UNCONFIRMED_MESSAGE,
+  readSystemNetwork,
   type NetworkRoute
 } from './networkProxy';
 
@@ -34,12 +36,14 @@ export async function restoreBackgroundNetworkProxy(assertActive: () => void) {
     const state = await loadNetworkProxyState();
     assertActive();
     await nativeApplications.run(null, async () => {
-      const systemNetwork = state.dohUrl ? await readSystemNetworkType() : undefined;
+      const systemNetwork = needsVpnConfirmation(state) ? await readSystemNetwork() : undefined;
       assertActive();
       // The foreground owner may have taken over while this operation was queued.
       if (authority !== initial) return;
       try {
-        await applyNetworkProxy(activeNetworkRoute(state, systemNetwork));
+        const route = activeNetworkRoute(state, systemNetwork?.type);
+        if (route === undefined) throw new Error(NETWORK_UNCONFIRMED_MESSAGE);
+        await applyNetworkProxy(route);
       } catch (error) {
         if (authority === initial) throw error;
       }

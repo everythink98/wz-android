@@ -9,7 +9,6 @@ export function createDefaultWebViewUserAgentReader(read: () => Promise<unknown>
   return () => {
     if (state.kind === 'ready') return Promise.resolve(state.value);
     if (state.kind === 'reading') return state.task;
-    const trace = beginDiagnosticTrace('webview', 'read-user-agent', { state: 'start', userAgentSource: 'default' });
     const task: Promise<string> = Promise.resolve()
       .then(read)
       .then((value) => {
@@ -25,14 +24,13 @@ export function createDefaultWebViewUserAgentReader(read: () => Promise<unknown>
         return userAgent;
       })
       .catch((error) => {
+        state = { kind: 'cold' };
         finishDiagnosticTrace(trace, 'failure', { reason: 'identity_unavailable', userAgentSource: 'default' });
         throw error;
-      })
-      .finally(() => {
-        // Intent diagnostics may reenter, so completion clears the shared reading slot.
-        if (state.kind === 'reading') state = { kind: 'cold' };
       });
+    // The intent writer can immediately call back into this reader.
     state = { kind: 'reading', task };
+    const trace = beginDiagnosticTrace('webview', 'read-user-agent', { state: 'start', userAgentSource: 'default' });
     return task;
   };
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
-import { endForumWrites, forumWrites } from '@/platform/query/forumWrites';
+import { endForumWrites, forumWrites } from '@/forum/forumWrites';
 import { createNotificationReadReceipt } from './notificationReadReceipt';
 
 const receiptForView = (client = new QueryClient()) =>
@@ -18,25 +18,6 @@ function timedReceipt() {
   });
   return receipt;
 }
-
-it('only schedules newly arrived private message IDs after a dispatched receipt is canceled', () => {
-  const client = new QueryClient();
-  const owner = receiptForView(client);
-  const receipt = receiptForView(client);
-  const first = owner.begin()!;
-  owner.select(first, ['10'], false);
-  first.dispatch.mayHaveSent = true;
-  receipt.cancel();
-  expect(owner.owns(first)).toBe(true);
-  owner.cancel();
-  expect(receipt.canMarkAutomatically(['10'])).toBe(false);
-  expect(receipt.canMarkAutomatically(['10', '11'])).toBe(true);
-  const next = receipt.begin()!;
-  expect(receipt.select(next, ['10', '11'], false)).toEqual(['11']);
-  receipt.completed(next, { confirmed: true }, ['10', '11']);
-  expect(receipt.phase).toBe('retryable');
-  expect(receipt.select(receipt.begin()!, ['10', '11'], true)).toEqual(['10']);
-});
 
 it('does not restore a cleared session receipt when the earlier view settles or cancels', () => {
   const client = new QueryClient();
@@ -62,25 +43,17 @@ describe('private-topic read receipt', () => {
     { result: 'already read on preflight', sent: false, confirmed: true, time: 2050 }
   ])('accounts for only the dispatched time after a $result response', ({ result, sent, confirmed, time }) => {
     const receipt = receiptForView();
-    receipt.observePrivatePosts([2], 0);
-    const attempt = receipt.begin(receipt.privateTopicTimings(1, 1000))!;
+    receipt.observePrivatePosts([2], 0.5);
+    expect(receipt.privateTopicTimings(1, 1000.25)).toBeUndefined();
+    const first = receipt.privateTopicTimings(1, 1001.25);
+    expect(first).toEqual({ topicTime: 1000, timings: { 2: 1000 } });
+    const attempt = receipt.begin(first)!;
     attempt.dispatch.mayHaveSent = sent;
-    receipt.observePrivatePosts([3], 1050);
+    receipt.observePrivatePosts([3], 1050.75);
     if (result === 'lost' || result === 'preflight failed') receipt.failed(attempt);
     else receipt.completed(attempt, { confirmed });
     expect(receipt.phase).toBe(confirmed ? 'confirmed' : 'retryable');
-    expect(receipt.privateTopicTimings(2, 2050)).toEqual({ topicTime: time, timings: { 3: 1000 } });
-  });
-
-  it.each([false, true])('keeps new dwell intact after canceling a private read (dispatched %s)', (sent) => {
-    const receipt = receiptForView();
-    receipt.observePrivatePosts([2], 0);
-    const attempt = receipt.begin(receipt.privateTopicTimings(1, 1000))!;
-    attempt.dispatch.mayHaveSent = sent;
-    receipt.cancel();
-    expect(receipt.phase).toBe(sent ? 'retryable' : 'idle');
-    receipt.observePrivatePosts([2], 2000);
-    expect(receipt.privateTopicTimings(1, 3000)).toEqual({ topicTime: 1000, timings: { 2: 1000 } });
+    expect(receipt.privateTopicTimings(2, 2050.75)).toEqual({ topicTime: time, timings: { 3: 1000 } });
   });
 
   it.each(['failed', 'canceled', 'unconfirmed'] as const)(
@@ -102,20 +75,6 @@ describe('private-topic read receipt', () => {
     }
   );
 
-  it('schedules fresh higher floors without automatically replaying the lost timing', () => {
-    const receipt = timedReceipt();
-    const ready = vi.fn();
-    receipt.observePrivatePosts([2], performance.now());
-    vi.advanceTimersByTime(1000);
-    const first = receipt.begin(receipt.privateTopicTimings(1, performance.now()))!;
-    receipt.failed(first);
-    receipt.observePrivatePosts([2, 3], performance.now());
-    receipt.schedulePrivateRead(1, ready);
-    vi.advanceTimersByTime(1000);
-    expect(ready).toHaveBeenCalledTimes(1);
-    expect(ready.mock.calls[0]?.[0].timings).toEqual({ 3: 1000 });
-  });
-
   it('shares confirmed floors across mounts without sharing unfinished viewport time', () => {
     const client = new QueryClient();
     const first = receiptForView(client);
@@ -129,24 +88,6 @@ describe('private-topic read receipt', () => {
     next.observePrivatePosts([2, 3], 2000);
     expect(next.privateTopicTimings(1, 2500)).toBeUndefined();
     expect(next.privateTopicTimings(1, 3000)).toEqual({ topicTime: 1000, timings: { 3: 1000 } });
-  });
-
-  it.each([4000, 4999, 5001, 7965])('counts only new dwell for manual retry after refocus at %i ms', (at) => {
-    const receipt = timedReceipt();
-    const automatic = vi.fn();
-    receipt.observePrivatePosts([2], performance.now());
-    vi.advanceTimersByTime(1000);
-    const first = receipt.begin(receipt.privateTopicTimings(1, performance.now()))!;
-    receipt.failed(first);
-    receipt.cancel();
-    vi.advanceTimersByTime(at - performance.now());
-    receipt.observePrivatePosts([2], performance.now());
-    receipt.schedulePrivateRead(1, automatic);
-    vi.advanceTimersByTime(999);
-    expect(receipt.privateTopicTimings(1, performance.now())).toBeUndefined();
-    vi.advanceTimersByTime(1);
-    expect(receipt.privateTopicTimings(1, performance.now())).toEqual({ topicTime: 1000, timings: { 2: 1000 } });
-    expect(automatic).not.toHaveBeenCalled();
   });
 
   it('excludes time while reading is unavailable and resumes from the last visible dwell', () => {
@@ -216,19 +157,24 @@ describe('private-topic read receipt', () => {
     expect(receipt.privateTopicTimings(5)).toBeUndefined();
   });
 
-  it('continues after a confirmed partial receipt without reporting the earlier floor or time again', () => {
-    const receipt = receiptForView();
-    receipt.observePrivatePosts([2], 0);
-    receipt.observePrivatePosts([2, 3], 600);
-    receipt.observePrivatePosts([3], 1100);
-    const first = receipt.privateTopicTimings(1);
-    expect(first).toEqual({ topicTime: 1100, timings: { 2: 1100 } });
+  it('waits for a whole unsent millisecond after a confirmed partial receipt on overlapping floors', () => {
+    const receipt = timedReceipt();
+    const start = performance.now();
+    const ready = vi.fn();
+    receipt.observePrivatePosts([2], start + 0.5);
+    receipt.observePrivatePosts([2, 3], start + 1);
+    const first = receipt.privateTopicTimings(1, start + 1000.75);
+    expect(first).toEqual({ topicTime: 1000, timings: { 2: 1000 } });
     const attempt = receipt.begin(first)!;
     attempt.dispatch.mayHaveSent = true;
-    receipt.observePrivatePosts([3], 1700);
+    vi.advanceTimersByTime(1001);
+    receipt.observePrivatePosts([3], performance.now());
+    receipt.schedulePrivateRead(1, ready);
     receipt.completed(attempt, { confirmed: true, remainingUnread: true });
     expect(receipt.phase).toBe('confirmed');
-    expect(receipt.privateTopicTimings(1)).toEqual({ topicTime: 600, timings: { 3: 600 } });
+    expect(ready).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(ready).toHaveBeenCalledWith({ topicTime: 1, timings: { 3: 1 } });
     const next = receipt.begin(receipt.privateTopicTimings(1))!;
     receipt.failed(next);
     expect(receipt.phase).toBe('retryable');

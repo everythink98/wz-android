@@ -17,7 +17,7 @@ import {
   withDiagnosticFetcher
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { checkYaohuoLoginDirect, fetchYaohuoHtml } from './reader';
+import { checkYaohuoLoginDirect, requestYaohuoHtml } from './reader';
 import { yaohuoLoginRequiredError } from './sessionParser';
 import { parseYaohuoProfileFields } from './userParser';
 import { parseYaohuoListDocument } from './feedParser';
@@ -25,10 +25,10 @@ import { YAOHUO_BASE_URL, yaohuoUserProfileActivityUrl } from './protocol';
 
 async function enrichYaohuoAccountName(user: UserIdentity, fetcher: Fetcher, signal: AbortSignal) {
   if ((user.displayName || user.username).trim() !== user.id) return user;
-  const profilePage = await fetchYaohuoHtml(
+  const profilePage = await requestYaohuoHtml(
     `${YAOHUO_BASE_URL}/bbs/userinfo.aspx?touserid=${encodeURIComponent(user.id)}&siteid=1000`,
     fetcher,
-    { signal, validateLogin: false }
+    { signal }
   );
   const profileRoot = parseHtml(profilePage.html);
   const parsedProfile = parseYaohuoProfileFields(profileRoot, { id: user.id, username: user.username });
@@ -43,7 +43,7 @@ async function enrichYaohuoAccountName(user: UserIdentity, fetcher: Fetcher, sig
 
   const topicUrl = yaohuoUserProfileActivityUrl(profileRoot, user.id, 'topics', profilePage.url);
   if (!topicUrl) return profile;
-  const topicPage = await fetchYaohuoHtml(topicUrl, fetcher, { signal, validateLogin: false });
+  const topicPage = await requestYaohuoHtml(topicUrl, fetcher, { signal });
   const topicAuthor = parseYaohuoListDocument(parseHtml(topicPage.html), topicPage.html, {
     limit: 30,
     page: 1,

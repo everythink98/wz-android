@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { androidInputs, checkoutIdentity, finishAndroidBuild } from './android-artifact.mjs';
+import { androidInputs, checkoutIdentity, finishAndroidBuild, generateAndroidAssets } from './android-artifact.mjs';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -50,6 +50,10 @@ export function deviceProofFixture(
         '    <domain includeSubdomains="false">127.0.0.1</domain>\n' +
         '    <domain includeSubdomains="false">localhost</domain>\n' +
         '    <domain includeSubdomains="false">10.0.2.2</domain>\n' +
+        // Only the update fixture addresses its local test proxy through a reserved host.
+        (entryFile === 'dev/app-update-proof/index.tsx'
+          ? '    <domain includeSubdomains="false">update-proof.invalid</domain>\n'
+          : '') +
         '  </domain-config>\n' +
         '</network-security-config>\n'
       : undefined,
@@ -94,6 +98,11 @@ ${allowLoopbackCleartext ? "    config.sourceSets.getByName('release').res.srcDi
   };
 }
 
+export function prepareProofInputs(root, entryFile, env) {
+  generateAndroidAssets(root, env);
+  return androidInputs(root, entryFile, 'proof');
+}
+
 export function buildDeviceProof(root, { name, entryFile, scheme, allowLoopbackCleartext = false }) {
   const android = path.join(root, 'android');
   const scratch = path.join(root, '.codex-tmp');
@@ -110,13 +119,8 @@ export function buildDeviceProof(root, { name, entryFile, scheme, allowLoopbackC
   }
   writeFileSync(path.join(fixture, 'init.gradle'), config.init);
   const offline = entryFile === offlineEntry;
-  const env = unsignedReleaseChildEnv(process.env, {
-    NODE_ENV: 'production',
-    ...(offline ? { EXPO_PUBLIC_USE_RN_FETCH: '1' } : {})
-  });
-  if (offline)
-    execFileSync(process.execPath, ['scripts/build-composer-editor.mjs'], { cwd: root, env, stdio: 'inherit' });
-  const inputs = androidInputs(root, entryFile);
+  const env = unsignedReleaseChildEnv(process.env, { NODE_ENV: 'production' });
+  const inputs = prepareProofInputs(root, entryFile, env);
   const checkout = checkoutIdentity(root);
   const appBuildDir = path.join(fixture, 'build');
   try {
@@ -149,8 +153,8 @@ export function buildDeviceProof(root, { name, entryFile, scheme, allowLoopbackC
     );
     const apk = path.join(fixture, `${name}.apk`);
     copyFileSync(path.join(appBuildDir, 'outputs/apk/release/app-release.apk'), apk);
-    finishAndroidBuild(root, apk, inputs, config.buildId, 'proof', checkout);
-    return { apk, buildId: config.buildId };
+    const artifact = finishAndroidBuild(root, apk, inputs, config.buildId, 'proof', checkout);
+    return { apk, buildId: artifact.buildId, artifact };
   } finally {
     if (offline && path.dirname(fixture) === scratch && path.dirname(appBuildDir) === fixture)
       rmSync(appBuildDir, { recursive: true, force: true });

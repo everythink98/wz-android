@@ -26,6 +26,7 @@
     }
   },
   "scripts": {
+    "build:android:dev": "node scripts/build-android-test.mjs --dev",
     "build:android:test": "node scripts/build-android-test.mjs",
     "build:composer": "node scripts/build-composer-editor.mjs",
     "prestart": "npm run build:composer",
@@ -38,7 +39,6 @@
     "pretest": "npm run build:composer",
     "test": "vitest run --sequence.shuffle",
     "test:stress:offline": "node scripts/run-offline-stress.mjs",
-    "test:tooling:node": "node scripts/run-node-tests.mjs \"tests/tooling/**/*.test.mjs\"",
     "pretest:ui": "npm run build:composer",
     "test:ui": "jest --config jest.config.cjs --maxWorkers=65% --workerIdleMemoryLimit=1GB --randomize --showSeed",
     "test:coverage": "node scripts/test-coverage.mjs",
@@ -49,8 +49,10 @@
     "test:device:logged-out": "node scripts/run-logged-out-device-replay.mjs",
     "test:native:forum-selection": "node scripts/run-forum-selection-native-tests.mjs unit",
     "test:instrumented:forum-selection": "node scripts/run-forum-selection-native-tests.mjs instrumented",
-    "test:scripts": "node scripts/run-node-tests.mjs \"scripts/**/*.test.mjs\"",
+    "test:scripts": "node scripts/run-node-tests.mjs \"scripts/**/*.test.mjs\" \"tests/tooling/**/*.test.mjs\"",
     "check:docs": "node scripts/check-docs.mjs",
+    "check:fast": "node scripts/run-fast-check.mjs",
+    "check:watch": "node scripts/watch-fast-check.mjs",
     "check:architecture": "node scripts/check-architecture.mjs",
     "test:plan": "node scripts/test-plan.mjs",
     "test:native:related": "node scripts/run-related-native-tests.mjs",
@@ -147,6 +149,7 @@
     "zod": "^4.5.4"
   },
   "devDependencies": {
+    "@babel/plugin-transform-dynamic-import": "7.27.1",
     "@react-native/jest-preset": "0.88.1",
     "@testing-library/react-native": "^14.0.1",
     "@types/jest": "30.0.0",

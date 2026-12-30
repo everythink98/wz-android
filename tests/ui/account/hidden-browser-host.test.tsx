@@ -1,9 +1,10 @@
+import { ManagedWebViewSession } from '@/ui/AppWebView';
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, render } from '@testing-library/react-native';
 import React, { createRef } from 'react';
 import type { WebView } from 'react-native-webview';
 import { HiddenBrowserHost } from '@/features/account/HiddenBrowserHost';
-import { linuxDoBrowserDocument, nodeSeekBrowserDocument } from '@/sources/browserDocuments';
+import { nodeSeekBrowserDocument } from '@/sources/browserDocuments';
 
 const mockInjectJavaScript = jest.fn();
 const mockWebViewRender = jest.fn<(url: string) => void>();
@@ -45,30 +46,56 @@ describe('HiddenBrowserHost', () => {
     mockWebViewPropsByUrl.clear();
   });
 
-  it.each(['nodeSeek', 'linuxDo'] as const)(
-    'only renders the new %s document when the host updates and one queue advances',
-    async (site) => {
+  it.each(['account', 'account-overview'] as const)(
+    'routes only %s fallback reads to the forum under DoH',
+    async (owner) => {
       const props = createHostProps();
-      const nodeSeekUrl = 'https://www.nodeseek.com/post-1-1';
-      const linuxDoUrl = 'https://linux.do/latest.json';
-      props.requests.nodeSeek = { id: 1, url: nodeSeekUrl };
-      props.requests.linuxDo = { id: 1, url: linuxDoUrl };
-      const view = await render(<HiddenBrowserHost {...props} />);
-      mockWebViewRender.mockClear();
-      await view.rerender(<HiddenBrowserHost {...props} />);
-      const url = site === 'nodeSeek' ? nodeSeekUrl : linuxDoUrl;
-      const requests = { ...props.requests, [site]: { id: 2, url } };
-      await view.rerender(<HiddenBrowserHost {...props} requests={requests} />);
-
-      expect(mockWebViewRender.mock.calls).toEqual([[url]]);
-      mockWebViewPropsByUrl.get(nodeSeekUrl)!.onLoadEnd();
-      mockWebViewPropsByUrl.get(linuxDoUrl)!.onLoadEnd();
-      expect(mockInjectJavaScript.mock.calls).toEqual([
-        [nodeSeekBrowserDocument(site === 'nodeSeek' ? 2 : 1)],
-        [linuxDoBrowserDocument(site === 'linuxDo' ? 2 : 1)]
-      ]);
+      const url = 'https://www.nodeseek.com/';
+      props.requests.nodeSeek = { id: 8, url, owner };
+      const view = await render(
+        <ManagedWebViewSession.Provider value={true}>
+          <HiddenBrowserHost {...props} />
+        </ManagedWebViewSession.Provider>
+      );
+      const read = mockWebViewPropsByUrl.get(url)!;
+      expect(read.androidAppRequestOrigin).toBe('https://www.nodeseek.com');
+      expect(read.androidAppRequestMode).toBe('read');
+      expect(read.onShouldStartLoadWithRequest({ url: 'https://other.example/' })).toBe(false);
+      await view.rerender(
+        <ManagedWebViewSession.Provider value={false}>
+          <HiddenBrowserHost {...props} />
+        </ManagedWebViewSession.Provider>
+      );
+      expect(mockWebViewPropsByUrl.get(url)!.androidAppRequestMode).toBeUndefined();
+      props.requests.nodeSeek = { id: 9, url, owner: 'feed' };
+      await view.rerender(
+        <ManagedWebViewSession.Provider value={true}>
+          <HiddenBrowserHost {...props} />
+        </ManagedWebViewSession.Provider>
+      );
+      expect(mockWebViewPropsByUrl.get(url)!.androidAppRequestOrigin).toBeUndefined();
     }
   );
+
+  it('limits managed reads to the account document even when both sites have a hidden window', async () => {
+    const props = createHostProps();
+    const forum = 'https://linux.do/';
+    const node = 'https://www.nodeseek.com/';
+    props.requests.linuxDo = { id: 1, url: forum, owner: 'account' };
+    props.requests.nodeSeek = { id: 2, url: node, owner: 'write' };
+    await render(
+      <ManagedWebViewSession.Provider value={true}>
+        <HiddenBrowserHost {...props} />
+      </ManagedWebViewSession.Provider>
+    );
+    expect(mockWebViewPropsByUrl.get(forum)).toMatchObject({
+      androidAppRequestOrigin: 'https://linux.do',
+      androidAppRequestMode: 'read'
+    });
+    expect(mockWebViewPropsByUrl.get(node)!.androidAppRequestMode).toBeUndefined();
+    mockWebViewPropsByUrl.get(node)!.onLoad({ nativeEvent: { url: node } });
+    expect(props.onNodeSeekAccountHomeLoaded).not.toHaveBeenCalled();
+  });
 
   it('routes navigation and HTTP failures to their own document policy', async () => {
     const props = createHostProps();
@@ -121,32 +148,18 @@ describe('HiddenBrowserHost', () => {
   );
 
   it.each(['nodeSeek', 'linuxDo'] as const)(
-    'does not inject a retired %s load-end into the next renderer',
+    'ignores retired %s load and process callbacks without disrupting the next renderer',
     async (site) => {
       const url = site === 'nodeSeek' ? 'https://www.nodeseek.com/post-1-1' : 'https://linux.do/latest.json';
       const props = createHostProps();
       props.requests[site] = { id: 1, url };
+      const otherSite = site === 'nodeSeek' ? 'linuxDo' : 'nodeSeek';
+      props.requests[otherSite] = {
+        id: 3,
+        url: otherSite === 'linuxDo' ? 'https://linux.do/' : 'https://www.nodeseek.com/'
+      };
       const view = await render(<HiddenBrowserHost {...props} />);
       const retiredLoadEnd = mockWebViewPropsByUrl.get(url)?.onLoadEnd;
-      props.requests = { ...props.requests, [site]: { id: 2, url } };
-      props[`${site}UserAgent`] = '';
-      await view.rerender(<HiddenBrowserHost {...props} />);
-
-      await act(async () => retiredLoadEnd());
-
-      expect(mockInjectJavaScript).not.toHaveBeenCalled();
-      mockWebViewPropsByUrl.get(url)?.onLoadEnd();
-      expect(mockInjectJavaScript).toHaveBeenCalledTimes(1);
-    }
-  );
-
-  it.each(['nodeSeek', 'linuxDo'] as const)(
-    'does not remount the next %s renderer for a retired process callback',
-    async (site) => {
-      const url = site === 'nodeSeek' ? 'https://www.nodeseek.com/post-1-1' : 'https://linux.do/latest.json';
-      const props = createHostProps();
-      props.requests[site] = { id: 1, url };
-      const view = await render(<HiddenBrowserHost {...props} />);
       const retiredProcessGone = mockWebViewPropsByUrl.get(url)?.onRenderProcessGone;
       props.requests = { ...props.requests, [site]: { id: 2, url } };
       props[`${site}UserAgent`] = '';
@@ -154,10 +167,17 @@ describe('HiddenBrowserHost', () => {
       const rendererRef = site === 'nodeSeek' ? props.nodeSeekBrowserWebViewRef : props.linuxDoBrowserWebViewRef;
       const renderer = rendererRef.current;
       expect(renderer).not.toBeNull();
+      await act(async () => retiredLoadEnd());
 
+      expect(mockInjectJavaScript).not.toHaveBeenCalled();
       await act(async () => retiredProcessGone());
-
       expect(rendererRef.current).toBe(renderer);
+      const { failLinuxDoBrowserFetchById: linuxDo, failNodeSeekBrowserFetchById: nodeSeek } = props;
+      const failures = { linuxDo, nodeSeek };
+      expect(failures[site].mock.calls.map(([id]) => id)).not.toContain(2);
+      expect(failures[otherSite]).not.toHaveBeenCalled();
+      mockWebViewPropsByUrl.get(url)?.onLoadEnd();
+      expect(mockInjectJavaScript).toHaveBeenCalledTimes(1);
     }
   );
 
@@ -175,11 +195,13 @@ describe('HiddenBrowserHost', () => {
       uri: 'https://linux.do/latest.json'
     });
 
-    mockWebViewPropsByUrl.clear();
+    expect(props.linuxDoBrowserWebViewRef.current).not.toBeNull();
+    expect(props.nodeSeekBrowserWebViewRef.current).not.toBeNull();
     await view.rerender(<HiddenBrowserHost {...props} blockedMessage="代理状态切换中" />);
     expect(failNodeSeekBrowserFetchById).toHaveBeenCalledWith(1, '代理状态切换中');
     expect(failLinuxDoBrowserFetchById).toHaveBeenCalledWith(2, '代理状态切换中');
-    expect(mockWebViewPropsByUrl).toHaveProperty('size', 0);
+    expect(props.linuxDoBrowserWebViewRef.current).toBeNull();
+    expect(props.nodeSeekBrowserWebViewRef.current).toBeNull();
   });
 
   it.each(['account', 'topic', undefined] as const)(

@@ -1,12 +1,8 @@
-import * as SecureStore from 'expo-secure-store';
+import { readWebViewUserAgent } from '@/platform/storage/webViewUserAgent';
 import type { NotificationAdapterAccess } from './notificationAdapter';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import { getCurrentUserIdentity } from './sourceRead';
-import {
-  LINUXDO_USER_AGENT_STORAGE_KEY,
-  sanitizeWebViewUserAgent,
-  NODESEEK_USER_AGENT_STORAGE_KEY
-} from '@/platform/android/userAgent';
+import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
 import { withFetchGuard } from '@/platform/network/request';
 
 export async function probeBackgroundNotificationAccess(
@@ -14,19 +10,15 @@ export async function probeBackgroundNotificationAccess(
   signal: AbortSignal,
   assertCurrent: () => Promise<void>
 ): Promise<NotificationAdapterAccess | null> {
-  const [nodeSeekUserAgentValue, linuxDoUserAgentValue] = await Promise.all([
-    source === 'nodeseek' ? SecureStore.getItemAsync(NODESEEK_USER_AGENT_STORAGE_KEY) : null,
-    source === 'linuxdo' ? SecureStore.getItemAsync(LINUXDO_USER_AGENT_STORAGE_KEY) : null
-  ]);
-  const nodeSeekUserAgent = sanitizeWebViewUserAgent(nodeSeekUserAgentValue || undefined);
-  const linuxDoUserAgent = sanitizeWebViewUserAgent(linuxDoUserAgentValue || undefined);
+  const saved = await (source === 'nodeseek' || source === 'linuxdo' ? readWebViewUserAgent(source) : null);
+  const userAgent = sanitizeWebViewUserAgent(saved ?? undefined) || undefined;
   await assertCurrent();
   const profile = await getCurrentUserIdentity({
     source,
     fetcher: withFetchGuard(fetch, assertCurrent),
     nodeSeekAuthenticated: source === 'nodeseek',
-    nodeSeekUserAgent: nodeSeekUserAgent || undefined,
-    discourseAuth: source === 'linuxdo' ? { authenticated: true, userAgent: linuxDoUserAgent || undefined } : undefined,
+    nodeSeekUserAgent: source === 'nodeseek' ? userAgent : undefined,
+    discourseAuth: source === 'linuxdo' ? { authenticated: true, userAgent } : undefined,
     signal,
     timeoutMs: 0
   });
@@ -40,7 +32,6 @@ export async function probeBackgroundNotificationAccess(
     ...(username ? { username } : {}),
     signal,
     timeoutMs: 0,
-    ...(source === 'nodeseek' && nodeSeekUserAgent ? { userAgent: nodeSeekUserAgent } : {}),
-    ...(source === 'linuxdo' && linuxDoUserAgent ? { userAgent: linuxDoUserAgent } : {})
+    ...(userAgent ? { userAgent } : {})
   };
 }

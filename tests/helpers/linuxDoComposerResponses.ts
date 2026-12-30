@@ -17,6 +17,18 @@ export function settingsResponse(siteSettings: Record<string, unknown>, url?: st
   );
 }
 
+export function linuxDoUploadRuleResponse(input: RequestInfo | URL, username: string) {
+  const url = String(input);
+  if (url === 'https://linux.do/session/current.json')
+    return withResponseUrl(Response.json({ current_user: { username } }), url);
+  if (url === 'https://linux.do/site.json')
+    return withResponseUrl(
+      Response.json({ site_settings: { authorized_extensions: 'png', max_image_size_kb: 4096 } }),
+      url
+    );
+  if (url === 'https://linux.do/latest') return htmlResponse('<html></html>', url);
+}
+
 export function withLinuxDoFallback(
   init: RequestInit | undefined,
   response: Response,

@@ -4,7 +4,6 @@ import { NativeModules } from 'react-native';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import {
-  ApkVerificationError,
   type ApkInstaller,
   type AppUpdateInfo,
   isInvalidApk,
@@ -13,7 +12,7 @@ import {
 } from './appUpdate';
 
 const STORAGE_KEY = 'app-update-download';
-const UPDATE_FILE = /^wz-update-\d+-[a-f0-9]{64}\.(apk|part)$/i;
+const UPDATE_FILE = /^wz-update-\d+-[a-f0-9]{64}\.(apk|part(?:\.replacement)?)$/i;
 
 export type AppUpdateArtifact = { update: AppUpdateInfo } & (
   { kind: 'partial'; totalBytes: number | null; downloadedBytes: number } | { kind: 'verified'; bytes: number }
@@ -27,7 +26,37 @@ export function appUpdateFile(update: AppUpdateInfo, complete = false) {
   return new File(updateDirectory(), `wz-update-${update.versionCode}-${update.sha256}.${complete ? 'apk' : 'part'}`);
 }
 
-async function verify(file: File, update: AppUpdateInfo, trace?: DiagnosticTrace, completedTransfer = false) {
+// Android DownloadTask stages a full 200 received for a nonzero Range beside the untouched prefix.
+export function appUpdateFiles(partial: File, complete: File) {
+  return { partial, complete, replacement: new File(partial.uri + '.replacement') };
+}
+
+function releaseFiles(update: AppUpdateInfo) {
+  return appUpdateFiles(appUpdateFile(update), appUpdateFile(update, true));
+}
+
+async function acceptVerifiedFile(
+  file: File,
+  update: AppUpdateInfo,
+  { partial, complete, replacement }: ReturnType<typeof appUpdateFiles>,
+  trace?: DiagnosticTrace
+): Promise<AppUpdateArtifact> {
+  // move() changes the source URI. Keep the named handles stable for cleanup and the next operation.
+  if (file.uri !== complete.uri) await new File(file.uri).move(complete);
+  try {
+    for (const stale of [partial, replacement]) if (stale.exists) stale.delete();
+  } catch {
+    if (trace) markDiagnosticStage(trace, 'persist', { state: 'cleanup-pending', reason: 'storage_error' });
+  }
+  return { kind: 'verified', update, bytes: complete.size };
+}
+
+export async function verifyAppUpdateFile(
+  file: File,
+  update: AppUpdateInfo,
+  trace?: DiagnosticTrace,
+  completedTransfer = false
+) {
   if (trace) markDiagnosticStage(trace, 'parse', { state: 'package-verification', versionCode: update.versionCode });
   try {
     await verifyDownloadedApk(
@@ -73,31 +102,44 @@ export async function saveAppUpdateArtifact(artifact: AppUpdateArtifact) {
   );
 }
 
+export function measureAppUpdatePrefix(
+  artifact: AppUpdateArtifact,
+  partial: File,
+  observedTotal?: number | null
+): Extract<AppUpdateArtifact, { kind: 'partial' }> {
+  const downloadedBytes = partial.exists ? partial.size : 0;
+  const previous = artifact.kind === 'verified' ? artifact.bytes : artifact.totalBytes;
+  // Only the original destination growing proves that this progress belongs to it, not a staged 200.
+  const total =
+    artifact.kind === 'partial' && downloadedBytes > artifact.downloadedBytes ? (observedTotal ?? previous) : previous;
+  return {
+    kind: 'partial',
+    update: artifact.update,
+    downloadedBytes,
+    totalBytes: total !== null && total > downloadedBytes ? total : null
+  };
+}
+
 export async function inspectAppUpdateArtifact(
   artifact: AppUpdateArtifact,
-  trace?: DiagnosticTrace
+  trace?: DiagnosticTrace,
+  files = releaseFiles(artifact.update)
 ): Promise<AppUpdateArtifact> {
-  const complete = appUpdateFile(artifact.update, true);
-  const partial = appUpdateFile(artifact.update);
-  const totalBytes = artifact.kind === 'verified' ? artifact.bytes : artifact.totalBytes;
-  const file = complete.exists ? complete : partial;
-  if (file.exists) {
+  const { partial, complete, replacement } = files;
+  for (const file of [complete, replacement, partial]) {
+    if (!file.exists) continue;
     try {
-      await verify(file, artifact.update, trace);
-      if (file === partial) await partial.move(complete);
-      return { kind: 'verified', update: artifact.update, bytes: complete.size };
+      await verifyAppUpdateFile(file, artifact.update, trace, file === replacement);
+      return await acceptVerifiedFile(file, artifact.update, files, trace);
     } catch (error) {
       if (!isInvalidApk(error)) throw error;
-      // A short, unparseable .part can still be a valid prefix; a complete or identified wrong APK cannot.
-      if (
-        file === complete ||
-        error instanceof ApkVerificationError ||
-        (totalBytes !== null && file.size >= totalBytes)
-      )
-        file.delete();
+      // A prior response's length cannot prove completion. Only an unparseable prefix is resumable.
+      if (file === partial && error && typeof error === 'object' && 'code' in error && error.code === 'apk_invalid')
+        continue;
+      if (file.exists) file.delete();
     }
   }
-  return { kind: 'partial', update: artifact.update, totalBytes, downloadedBytes: partial.exists ? partial.size : 0 };
+  return measureAppUpdatePrefix(artifact, partial);
 }
 
 export async function restoreAppUpdateArtifact(): Promise<AppUpdateArtifact | null> {
@@ -168,7 +210,7 @@ export async function prepareAppUpdateArtifact(
       const legacy = new File(folder, complete.name);
       if (!legacy.exists) continue;
       try {
-        await verify(legacy, trusted, trace);
+        await verifyAppUpdateFile(legacy, trusted, trace);
         await legacy.move(complete);
         break;
       } catch (error) {
@@ -194,30 +236,36 @@ export async function prepareAppUpdateArtifact(
 
 export async function finishAppUpdateDownload(
   artifact: AppUpdateArtifact,
-  trace?: DiagnosticTrace
+  file: File,
+  trace?: DiagnosticTrace,
+  files = releaseFiles(artifact.update)
 ): Promise<AppUpdateArtifact> {
-  const partial = appUpdateFile(artifact.update);
+  const { partial, replacement } = files;
+  if (file.uri !== partial.uri && file.uri !== replacement.uri) throw new Error('下载文件路径不符。');
   try {
-    await verify(partial, artifact.update, trace, true);
+    await verifyAppUpdateFile(file, artifact.update, trace, true);
+    return await acceptVerifiedFile(file, artifact.update, files, trace);
   } catch (error) {
-    if (isInvalidApk(error) && partial.exists) partial.delete();
+    if (replacement.exists) replacement.delete();
+    if (file.uri === partial.uri && isInvalidApk(error) && partial.exists) partial.delete();
     throw error;
   }
-  const complete = appUpdateFile(artifact.update, true);
-  await partial.move(complete);
-  return { kind: 'verified', update: artifact.update, bytes: complete.size };
 }
 
-export function createAppUpdateDownload(artifact: AppUpdateArtifact, onProgress: (progress: DownloadProgress) => void) {
-  const file = appUpdateFile(artifact.update);
+export function createAppUpdateDownload(
+  artifact: AppUpdateArtifact,
+  onProgress: (progress: DownloadProgress) => void,
+  file = appUpdateFile(artifact.update)
+) {
   const offset = file.exists ? file.size : 0;
   const options = { headers: { 'Accept-Encoding': 'identity' }, onProgress };
-  if (offset > 0) {
-    // ponytail: Android 57.0.6 uses a byte offset; revalidate the native contract when upgrading Expo.
-    return DownloadTask.fromSavable(
-      { url: artifact.update.apkUrl, fileUri: file.uri, isDirectory: false, resumeData: String(offset) },
-      options
-    );
-  }
-  return File.createDownloadTask(artifact.update.apkUrl, file, options);
+  // Android resumes by byte offset; revalidate the native contract when upgrading Expo.
+  const task =
+    offset > 0
+      ? DownloadTask.fromSavable(
+          { url: artifact.update.apkUrl, fileUri: file.uri, isDirectory: false, resumeData: String(offset) },
+          options
+        )
+      : File.createDownloadTask(artifact.update.apkUrl, file, options);
+  return { task, offset };
 }

@@ -9,8 +9,7 @@ import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createTopicShareOptionsStyles } from '../shareStyles';
 
-type ShareActivity =
-  { phase: 'idle' } | { phase: 'acquiring-controller' } | { phase: 'in-flight'; controller: AbortController };
+type ShareActivity = { phase: 'idle' } | { phase: 'in-flight'; controller: AbortController };
 
 export type TopicShareCopyResult = 'copied' | 'skipped';
 
@@ -50,7 +49,6 @@ export function TopicShareOptions({
   };
   const run = async (action: 'link' | 'copy') => {
     if (owner.current.activity.phase !== 'idle' || owner.current.lifetime !== 'current') return;
-    owner.current = { ...owner.current, activity: { phase: 'acquiring-controller' } };
     const abort = new AbortController();
     owner.current = { ...owner.current, activity: { phase: 'in-flight', controller: abort } };
     setBusy(action);

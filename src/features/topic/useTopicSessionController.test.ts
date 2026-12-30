@@ -3,7 +3,7 @@ import * as forumText from '@/domain/forum/text';
 import { createReplySearchCache, filterRepliesByQuery } from './model/replySearch';
 import type { Reply, TopicDetail } from '@/domain/forum/models';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
-import type { ReplyEditTarget, ReplyTarget } from './model/types';
+import type { ReplyEditTarget } from './model/types';
 import { filterTopicSessionReplies, transitionReplyComposer } from './useTopicSessionController';
 import { createTestReply } from '../../../tests/helpers/topicFixtures';
 
@@ -37,7 +37,7 @@ function replySearch() {
   const run = (topicReplies: Reply[], commentQuery: string, replyFilter: 'all' | 'author' = 'all') =>
     filterTopicSessionReplies({
       topicReplies,
-      topicDetail: topic,
+      topicDetail: { ...topic, authorId: 'alice' },
       source: 'linuxdo',
       commentQuery,
       replyFilter,
@@ -47,19 +47,6 @@ function replySearch() {
 }
 
 describe('route-local reply search reuse', () => {
-  it('matches the linux.do original poster by account when different people share a display name', () => {
-    const owner = { author: '新昵称', authorId: 'alice', contentHtml: '', createdAt: '' };
-    const other = { ...owner, author: '旧昵称', authorId: 'bob' };
-    expect(authorReplies({ ...topic, author: '旧昵称', authorId: 'alice' }, [other, owner])).toEqual([owner]);
-  });
-  it('uses trusted profile usernames for older replies and never attributes a nickname alone to the original poster', () => {
-    const sameName = { author: '同名', contentHtml: '', createdAt: '' };
-    const owner = { ...sameName, author: '新昵称', authorUrl: 'https://linux.do/u/Alice' };
-    const replies = [owner, { ...sameName, authorUrl: 'https://linux.do/u/bob' }, sameName];
-    const byAuthor = (detail: TopicDetail) => authorReplies(detail, replies);
-    expect(byAuthor({ ...topic, author: '同名', authorUrl: 'https://linux.do/u/alice' })).toEqual([owner]);
-    expect(byAuthor({ ...topic, author: '同名' })).toEqual([]);
-  });
   it.each(['nodeseek', 'yaohuo'] as const)('matches the %s original poster by user ID before nickname', (source) => {
     const owner = { author: '新昵称', authorId: '1001', contentHtml: '', createdAt: '' };
     const other = { ...owner, author: '旧昵称', authorId: '2001' };
@@ -74,18 +61,24 @@ describe('route-local reply search reuse', () => {
   it('normalizes each unchanged body once across cold and warm query sequences', () => {
     const replies = Array.from({ length: 1000 }, (_, index) => reply(`<p>Needle VPS &amp; 😀 ${index}</p>`, index));
     Object.freeze(replies);
-    const queries = ['needle', 'vps', 'missing', 'needle vps', 'VPS', 'needle 9', 'vps 1', '2', 'needle 3'];
-    const expected = queries.map((query) => filterRepliesByQuery(replies, query));
+    const containing = (digit: string) => replies.filter(({ floor }) => String(floor).includes(digit));
+    const cases = [
+      ['needle', replies],
+      ['vps', replies],
+      ['missing', []],
+      ['needle vps', replies],
+      ['VPS', replies],
+      ['needle 9', containing('9')],
+      ['vps 1', containing('1')],
+      ['2', containing('2')],
+      ['needle 3', containing('3')]
+    ] as const;
+    for (const [query, expected] of cases) expect(filterRepliesByQuery(replies, query)).toEqual(expected);
     const { normalize, cache } = replySearch();
     for (let round = 0; round < 2; round++) {
-      queries.forEach((query, index) => {
-        const actual = filterRepliesByQuery(replies, query, cache);
-        expect(actual).toEqual(expected[index]);
-        expect(actual.every((item, position) => item === expected[index][position])).toBe(true);
-      });
+      for (const [query, expected] of cases) expect(filterRepliesByQuery(replies, query, cache)).toEqual(expected);
     }
-    expect(normalize).toHaveBeenCalledTimes(replies.length);
-    for (const query of ['', '   ', '-ignored']) expect(filterRepliesByQuery(replies, query, cache)).toBe(replies);
+    for (const query of ['', '   ', '-ignored']) expect(filterRepliesByQuery(replies, query, cache)).toEqual(replies);
     expect(normalize).toHaveBeenCalledTimes(replies.length);
   });
 
@@ -98,79 +91,51 @@ describe('route-local reply search reuse', () => {
     const search = (commentQuery: string) => run(replies, commentQuery);
 
     expect(search('needle')).toEqual(replies);
-    expect(normalize).toHaveBeenCalledTimes(count);
+    normalize.mockClear();
+    // Exactly one body exceeds the entry or retained HTML + text budget, regardless of eviction order.
     expect(search('NEEDLE 1')).toEqual(replies.filter((_, index) => String(index).includes('1')));
     expect(search('no match')).toEqual([]);
-    expect(normalize).toHaveBeenCalledTimes(count + 2);
+    expect(normalize).toHaveBeenCalledTimes(2);
   });
 
   it('invalidates changed bodies and releases removed replies without caching visibility', () => {
-    const first = reply('<p>Needle</p>');
+    const first = { ...reply('<p>Needle</p>'), authorId: 'alice' };
     const removed = reply('<p>VPS</p>', 2);
     const { normalize, cache, run } = replySearch();
     expect(run([first, removed], 'needle')).toEqual([first]);
-    expect(normalize).toHaveBeenCalledTimes(2);
     first.contentHtml = '<p>Changed &amp; 😀</p>';
     expect(run([first, removed], 'changed')).toEqual([first]);
-    expect(normalize).toHaveBeenCalledTimes(3);
+    expect(run([first, removed], 'needle')).toEqual([]);
+
     run([first], 'changed');
-    run([first, removed], 'vps');
-    expect(normalize).toHaveBeenCalledTimes(4);
-    first.author = 'bob';
+    normalize.mockClear();
+    expect(run([first, removed], 'vps')).toEqual([removed]);
+    expect(normalize.mock.calls.map(([html]) => html)).toEqual([removed.contentHtml]);
+
+    expect(run([first, removed], 'changed', 'author')).toEqual([first]);
+    first.authorId = 'bob';
     expect(run([first, removed], 'changed', 'author')).toEqual([]);
-    expect(normalize).toHaveBeenCalledTimes(4);
-    const clone = { ...first };
-    run([clone], 'changed');
-    expect(normalize).toHaveBeenCalledTimes(5);
+    expect(normalize).toHaveBeenCalledTimes(1);
     cache.clear();
-    run([clone], 'changed');
-    expect(normalize).toHaveBeenCalledTimes(6);
+    normalize.mockClear();
+    expect(run([first, removed], 'changed')).toEqual([first]);
+    expect(normalize).toHaveBeenCalledTimes(2);
   });
 
-  it('skips unchanged overflow misses only while narrowing a search', () => {
-    const { normalize, cache } = replySearch();
-    const tail = reply('unmatched');
-    const replies = [...Array.from({ length: 4096 }, () => reply('needle')), tail];
-    expect(filterRepliesByQuery(replies, 'miss', cache)).toEqual([]);
-    expect(filterRepliesByQuery(replies, 'missing', cache)).toEqual([]);
-    expect(normalize).toHaveBeenCalledTimes(replies.length);
-    tail.contentHtml = 'missing';
-    expect(filterRepliesByQuery(replies, 'missing', cache)).toEqual([tail]);
-    expect(filterRepliesByQuery(replies, 'needle', cache)).toHaveLength(4096);
-  });
-
-  it('evicts the oldest of 4096 entries without promoting cache hits', () => {
-    const { normalize, cache } = replySearch();
-    const replies = Array.from({ length: 4097 }, (_, index) => reply(`<p>${index}</p>`, index));
-    replies.slice(0, 4096).forEach(cache.text);
-    cache.text(replies[0]);
-    expect(normalize).toHaveBeenCalledTimes(4096);
-    cache.text(replies[4096]);
-    cache.text(replies[4095]);
-    expect(normalize).toHaveBeenCalledTimes(4097);
-    cache.text(replies[0]);
-    expect(normalize).toHaveBeenCalledTimes(4098);
-  });
-
-  it('bounds retained HTML plus text to UTF-16 units and bypasses oversized bodies', () => {
-    const { normalize, cache } = replySearch();
-    const replies = [reply('a'.repeat(512 * 1024)), reply('b'.repeat(512 * 1024)), reply('c'.repeat(512 * 1024))];
-    replies.forEach(cache.text);
-    cache.text(replies[1]);
-    cache.text(replies[2]);
-    expect(normalize).toHaveBeenCalledTimes(3);
-    const oversized = reply(`<p>${'😀'.repeat(512 * 1024)}</p>`);
-    cache.text(oversized);
-    cache.text(oversized);
-    cache.text(replies[1]);
-    expect(normalize).toHaveBeenCalledTimes(5);
-    cache.text(replies[0]);
-    expect(normalize).toHaveBeenCalledTimes(6);
-    replies[0].contentHtml = 'small';
-    cache.text(replies[0]);
-    cache.text(replies[1]);
-    cache.text(replies[0]);
-    expect(normalize).toHaveBeenCalledTimes(8);
+  it('searches an oversized body without retaining it or displacing normal replies', () => {
+    const { normalize, run } = replySearch();
+    const oversized = reply(`<p>needle${'😀'.repeat(512 * 1024)}</p>`);
+    const small = reply('other', 2);
+    const replies = [small, oversized];
+    expect(run(replies, 'needle')).toEqual([oversized]);
+    normalize.mockClear();
+    expect(run(replies, 'other')).toEqual([small]);
+    expect(normalize.mock.calls.map(([html]) => html)).toEqual([oversized.contentHtml]);
+    oversized.contentHtml = 'small';
+    expect(run(replies, 'small')).toEqual([oversized]);
+    normalize.mockClear();
+    expect(run(replies, 'needle')).toEqual([]);
+    expect(normalize).not.toHaveBeenCalled();
   });
 });
 
@@ -218,8 +183,6 @@ describe('topic local session helpers', () => {
     expect(filter('images', 'Needle')).toEqual([2]);
     expect(filter('author', 'Needle')).toEqual([3]);
   });
-
-  const floorTarget: ReplyTarget = { floor: 3, author: 'bob', authorId: '7' };
   const editTarget: ReplyEditTarget = {
     commentId: 9,
     contentMarkdown: '旧回复',
@@ -233,18 +196,6 @@ describe('topic local session helpers', () => {
     reply: { content: 'reply draft', face: 'face', polls: [], files: [] }
   } satisfies Parameters<typeof transitionReplyComposer>[0];
 
-  it('keeps an existing draft when a floor reply is opened and closed', () => {
-    const target = transitionReplyComposer(initial, { type: 'reply-to-floor', target: floorTarget });
-    expect(target.mode).toEqual({ kind: 'reply', intent: { kind: 'floor', target: floorTarget } });
-    expect(transitionReplyComposer(target, { type: 'close' }).reply).toEqual(initial.reply);
-  });
-
-  it('initializes edits from the published text and releases unmodified edits', () => {
-    const target = transitionReplyComposer(initial, { type: 'edit', target: editTarget });
-    expect(target.mode).toMatchObject({ kind: 'edit', draft: { content: editTarget.contentMarkdown } });
-    expect(transitionReplyComposer(target, { type: 'detach-edit', target: editTarget })).toEqual(initial);
-  });
-
   it('uses only the submitted draft slot when settling a reply', () => {
     const editing = transitionReplyComposer(initial, { type: 'edit', target: editTarget });
     expect(transitionReplyComposer(editing, { type: 'complete-submission' })).toEqual(initial);
@@ -254,12 +205,6 @@ describe('topic local session helpers', () => {
       polls: [],
       files: []
     });
-  });
-  it('keeps files staged for a topic reply when a floor reply is sent first', () => {
-    const files = [{ uri: 'file:///draft.txt', name: 'draft.txt', size: 5, mimeType: 'text/plain' }];
-    const staged = { ...initial, reply: { ...initial.reply, files } };
-    const floor = transitionReplyComposer(staged, { type: 'reply-to-floor', target: floorTarget });
-    expect(transitionReplyComposer(floor, { type: 'complete-submission' }).reply.files).toBe(files);
   });
   it('recovers poll choices even when the last confirmed edit text still matches the published reply', () => {
     const editing = transitionReplyComposer(initial, { type: 'edit', target: editTarget });

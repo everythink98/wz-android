@@ -1,5 +1,12 @@
-import type { FeedSource, Source } from '@/domain/forum/models';
-import { authenticatedReadAt, type ForumReadPlan, type ForumReadSession } from '@/domain/forum/readPlan';
+import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
+import type { Source } from '@/domain/forum/models';
+import {
+  authenticatedReadAt,
+  sameReadAccess,
+  type ForumReadOperation,
+  type ForumReadPlan,
+  type ForumReadSession
+} from '@/domain/forum/readPlan';
 import { isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalog';
 import type { RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import { FORUM_READ_COOKIE_POLICY_HEADER } from '@/platform/network/browserFetchIntent';
@@ -8,9 +15,29 @@ import {
   requireForumAuthorization,
   RequestCanceledError,
   withAbortableTimeout,
-  type Fetcher
+  type Fetcher,
+  type RequestOptions
 } from '@/platform/network/request';
-import { classifyForumSessionResponse } from './sessionFailure';
+import { classifyForumSessionResponse, linuxDoRecheck } from './sessionFailure';
+import type { LinuxDoReadAuth } from '@/sources/linuxdo/reader';
+
+// Screens specify the target, cancellation and timeout. Only a captured
+// session supplies the transport and the site's authentication context.
+export type ReadGatewayReadContext = {
+  plan?: ForumReadPlan;
+  trace?: DiagnosticTrace;
+  getSelectedFeedTopicIds?: () => ReadonlySet<string>;
+  deferReadingObservation?: boolean;
+};
+
+export type ReadRequest = Pick<RequestOptions, 'signal' | 'timeoutMs'>;
+export type ReadOwner = 'request' | 'provider';
+export type SiteReadAccess = {
+  fetcher?: Fetcher;
+  nodeSeekAuthenticated?: boolean;
+  nodeSeekUserAgent?: string;
+  discourseAuth?: LinuxDoReadAuth;
+};
 
 export type ReadSessionDependencies = {
   anonymousFetcher: Fetcher;
@@ -26,57 +53,71 @@ const local: Fetcher = async () => {
   throw new Error('本地读取不得发起网络请求');
 };
 
-// One request may read several sites. Reporting a failure on one site can itself
-// change the session, so each sibling must be checked against its own snapshot.
-export function createReadSession(
-  dependencies: ReadSessionDependencies,
-  source: FeedSource,
-  sites: ReadonlyMap<Source, { plan: ForumReadPlan; session?: ForumReadSession }>,
+export function captureReadSession(
+  dependencies: ReadSessionDependencies & {
+    getReadRouteSignal?: () => Promise<AbortSignal>;
+    getVisibleContentSources: () => readonly Source[];
+  },
+  source: Source,
+  readOperation: ForumReadOperation,
+  expected: ForumReadPlan | undefined,
   traceId: string,
   signal: () => AbortSignal | undefined,
-  isCurrent: (site?: Source) => boolean
+  captureSite: (site: Source, enabled: readonly Source[]) => { plan: ForumReadPlan; session?: ForumReadSession },
+  owner: ReadOwner = 'request'
 ) {
-  const failures = new Map<Source, AccountFailure>();
-  const record = (site: Source, reason: Reason) => {
-    const previous = failures.get(site);
-    if (previous?.reason !== 'http-401') failures.set(site, { phase: previous?.phase ?? 'pending', reason });
-  };
-  const authenticated = (site: Source) => {
-    const entry = sites.get(site);
-    const session = entry?.session;
-    return entry &&
-      session?.authenticated &&
-      session.identityTrust === 'confirmed' &&
-      authenticatedReadAt(entry.plan, session.sessionEpoch)
+  if (expected && (expected.source !== source || expected.operation !== readOperation)) return;
+  const { plan, session } = captureSite(source, dependencies.getVisibleContentSources());
+  if (expected && !sameReadAccess(expected, plan)) return;
+  const authenticated =
+    session?.authenticated && session.identityTrust === 'confirmed' && authenticatedReadAt(plan, session.sessionEpoch)
       ? session
       : undefined;
+  const identityScoped = readOperation === 'account-data' || readOperation === 'level' || readOperation === 'emoji';
+
+  // One route owns the whole read, including account checks between HTTP requests.
+  // Buffered pages and local catalogs must not wait for the network.
+  const getRoute = dependencies.getReadRouteSignal;
+  let route: AbortSignal | undefined;
+  let admission: Promise<void> | undefined;
+  const bindRoute = () => {
+    if (!getRoute) return;
+    admission ??= getRoute().then((routeSignal) => {
+      route = routeSignal;
+    });
+    return admission;
   };
-  function report(fallback: (site: Source) => unknown, response?: { signal?: AbortSignal; beforeChange?: () => void }) {
-    let beforeChange = response?.beforeChange;
-    for (const site of sites.keys()) {
-      if (!isSessionSource(site)) continue;
-      const failure = failures.get(site);
-      const reason = failure?.reason ?? fallback(site);
-      if (response?.signal?.aborted && (reason === 'http-401' || reason === 'account-recheck-required'))
-        throw new RequestCanceledError();
-      if (reason !== 'http-401' && !(site === 'linuxdo' && reason === 'account-recheck-required')) continue;
-      if (failure?.phase === 'reported' || signal()?.aborted || !isCurrent(site)) continue;
-      const session = authenticated(site);
-      if (!session) continue;
-      failures.set(site, { phase: 'reported', reason });
-      beforeChange?.();
-      beforeChange = undefined;
-      if (site === 'linuxdo') dependencies.requestAccountRecheck(site, session.sessionEpoch, traceId);
-      else dependencies.onSessionExpired(site, session.sessionEpoch);
-    }
+  const readIsCurrent = () => {
+    if (route?.aborted) return false;
+    const enabled = dependencies.getVisibleContentSources();
+    if (!enabled.includes(source)) return false;
+    const current = captureSite(source, enabled);
+    return (
+      sameReadAccess(plan, current.plan) &&
+      (!identityScoped || (current.session !== undefined && current.session.identityKey === session?.identityKey))
+    );
+  };
+  const eligible = () => !signal()?.aborted && readIsCurrent();
+
+  let failure: AccountFailure | undefined;
+  const record = (reason: Reason) => {
+    if (failure?.reason !== 'http-401') failure = { phase: failure?.phase ?? 'pending', reason };
+  };
+  function report(fallback: unknown, responseSignal?: AbortSignal) {
+    if (!isSessionSource(source)) return;
+    const reason = failure?.reason ?? fallback;
+    if (responseSignal?.aborted && (reason === 'http-401' || reason === 'account-recheck-required'))
+      throw new RequestCanceledError();
+    if (reason !== 'http-401' && !(source === 'linuxdo' && reason === 'account-recheck-required')) return;
+    if (failure?.phase === 'reported' || !eligible() || !authenticated) return;
+    failure = { phase: 'reported', reason };
+    if (source === 'linuxdo') dependencies.requestAccountRecheck(source, authenticated.sessionEpoch, traceId);
+    else dependencies.onSessionExpired(source, authenticated.sessionEpoch);
   }
 
-  let recheck: Promise<boolean | void> | undefined;
-  const anonymous: Fetcher = (input, init) => dependencies.anonymousFetcher(input, { ...init, credentials: 'omit' });
-  function forSource(site: FeedSource): Fetcher {
-    if (site === 'all') return local;
-    const plan = sites.get(site)?.plan;
-    if (!plan || plan.state === 'blocked' || plan.transport === 'none') return local;
+  function selectFetcher(): Fetcher {
+    if (plan.state === 'blocked' || plan.transport === 'none') return local;
+    const anonymous: Fetcher = (input, init) => dependencies.anonymousFetcher(input, { ...init, credentials: 'omit' });
     if (plan.transport === 'native-no-cookie') return anonymous;
     if (plan.transport === 'native-clearance-only')
       return (input, init) => {
@@ -85,35 +126,33 @@ export function createReadSession(
         headers.set(FORUM_READ_COOKIE_POLICY_HEADER, 'clearance-only');
         return anonymous(input, { ...init, headers });
       };
-    const linuxDo = site === 'linuxdo' ? authenticated(site) : undefined;
+    const linuxDo = source === 'linuxdo' && authenticated;
+    const recheck =
+      owner === 'request' &&
+      linuxDo &&
+      linuxDoRecheck(() => dependencies.requestAccountRecheck('linuxdo', linuxDo.sessionEpoch, traceId));
     return async (input, init) => {
       const requestSignal = init?.signal ?? signal();
-      const eligible = () => !requestSignal?.aborted && !signal()?.aborted && isCurrent();
+      const requestIsCurrent = () => !requestSignal?.aborted && eligible();
       const pending = linuxDo && dependencies.pendingLinuxDoReadRecheck(linuxDo.sessionEpoch, linuxDo.identityKey);
       if (pending) {
-        await withAbortableTimeout(pending, { signal: requestSignal });
-        if (!eligible()) throw new RequestCanceledError();
+        await withAbortableTimeout(pending, { signal: requestSignal, scopeSignal: route });
+        if (!requestIsCurrent()) throw new RequestCanceledError();
       }
       const response = await dependencies.fetcher(input, init);
-      const failure = await classifyForumSessionResponse(site, input, response, requestSignal);
-      if (!failure || requestSignal?.aborted) return response;
-      if (failure !== 'verification-required') record(site, failure);
-      if (failure === 'account-recheck-required') return response;
-      if (
-        failure === 'http-401' &&
-        source === 'linuxdo' &&
-        linuxDo &&
-        /^(GET|HEAD)$/i.test(init?.method ?? 'GET') &&
-        eligible()
-      ) {
-        failures.set(site, { phase: 'reported', reason: failure });
-        recheck ??= Promise.resolve(dependencies.requestAccountRecheck('linuxdo', linuxDo.sessionEpoch, traceId));
-        const confirmed = await withAbortableTimeout(recheck, { signal: requestSignal });
+      const reason = await classifyForumSessionResponse(source, input, response, requestSignal);
+      if (!reason || requestSignal?.aborted) return response;
+      if (reason !== 'verification-required') record(reason);
+      if (reason === 'account-recheck-required') return response;
+      if (reason === 'http-401' && recheck && /^(GET|HEAD)$/i.test(init?.method ?? 'GET') && requestIsCurrent()) {
+        failure = { phase: 'reported', reason };
+        const confirmed = await recheck.canResume(init?.method, requestSignal, route);
         // This read may resume once. Its second response cannot trigger a second recheck.
-        if (confirmed && eligible()) return rejectUnauthorizedResponse(site, dependencies.fetcher)(input, init);
+        if (confirmed && requestIsCurrent())
+          return rejectUnauthorizedResponse(source, dependencies.fetcher)(input, init);
       }
-      return requireForumAuthorization(site, response, init?.method, failure);
+      return requireForumAuthorization(source, response, init?.method, reason);
     };
   }
-  return { forSource, record, report, authenticated };
+  return { plan, session, authenticated, bindRoute, readIsCurrent, eligible, fetcher: selectFetcher(), record, report };
 }

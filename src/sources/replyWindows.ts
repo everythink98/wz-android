@@ -1,22 +1,15 @@
 import type { RepliesResponse, ReplyOrder } from '@/domain/forum/models';
-import { copySourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 
 export function orientReplyWindow(result: RepliesResponse, order: ReplyOrder): RepliesResponse {
   if (order === 'oldest') return result;
-  return reverseReplyWindow(result);
-}
-
-function reverseReplyWindow<T extends RepliesResponse>(result: T): T {
-  return copySourceDiagnosticSummary(
-    {
-      ...result,
-      items: [...result.items].reverse(),
-      previousPage: result.nextPage ?? null,
-      previousOffset: result.nextOffset ?? null,
-      hasMore: Boolean(result.previousPage),
-      nextPage: result.previousPage ?? null,
-      nextOffset: result.previousOffset ?? null
-    },
-    result
-  ) as T;
+  const { items, previousPage, previousOffset, nextPage, nextOffset } = result;
+  return {
+    ...result,
+    items: items.slice().reverse(),
+    previousPage: result.hasMore ? nextPage : null,
+    previousOffset: result.hasMore ? (nextOffset ?? null) : null,
+    nextPage: previousPage ?? null,
+    nextOffset: previousOffset ?? null,
+    hasMore: previousPage != null
+  };
 }

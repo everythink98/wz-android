@@ -1,4 +1,16 @@
-import type { Reply, ReplyLocationTarget } from './models';
+import type { Reply, ReplyLocationTarget, TopicDetail } from './models';
+
+export const NODESEEK_FLOORS_PER_PAGE = 10;
+
+/** A page number can disprove a count but cannot identify the final floor on its own. */
+export function nodeSeekReplyFloorLimit(topic: TopicDetail) {
+  const { replyWatermark, replyCount, nodeSeekLastPage, replyHasMore } = topic;
+  if (replyWatermark !== undefined && Number.isSafeInteger(replyWatermark) && replyWatermark > 0) return replyWatermark;
+  if (replyCount === undefined || !Number.isSafeInteger(replyCount) || replyCount <= 0) return;
+  const pages = Math.ceil(replyCount / NODESEEK_FLOORS_PER_PAGE);
+  if ((replyHasMore && pages === 1) || (nodeSeekLastPage !== undefined && pages !== nodeSeekLastPage)) return;
+  return replyCount;
+}
 
 export function matchesReplyLocation(reply: Reply, target: ReplyLocationTarget) {
   if (

@@ -1,4 +1,4 @@
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import type { MoreScreenStyles } from '../styles';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -329,7 +329,7 @@ export function AccountCenterPanel({
   forcedSite?: SessionSite | null;
   headerHostName?: string;
   pendingFillSite?: SessionSite | null;
-  selectedSite?: SessionSite;
+  selectedSite: SessionSite;
   profile?: UserDetails;
   renderOverview?: (settingsAction: ReactNode) => ReactNode;
   nodeSeekUserId: number | null;
@@ -340,9 +340,8 @@ export function AccountCenterPanel({
   styles: MoreScreenStyles;
   theme: ReaderTheme;
   onCommand: CommandHandler;
-  onSelectedSiteChange?: (site: SessionSite) => void;
+  onSelectedSiteChange: (site: SessionSite) => void;
 }) {
-  const [expandedSite, setExpandedSite] = useState<SessionSite>('nodeseek');
   const [settingsState, setSettingsState] = useState<
     { phase: 'unvisited' } | { owner: string; phase: 'expanded' | 'collapsed' }
   >({ phase: 'unvisited' });
@@ -361,7 +360,7 @@ export function AccountCenterPanel({
   }, [viewsBySite, enabledSessionSources]);
   const { styles: accountStyles } = useReaderThemeStyles(createAccountCenterStyles);
   const { styles: settingStyles } = useReaderThemeStyles(createSettingsStyles);
-  const selectedView = views.find((view) => view.site === (selectedSite ?? expandedSite)) ?? views[0];
+  const selectedView = views.find((view) => view.site === selectedSite);
   const settingsOwner = selectedView ? `${selectedView.site}:${selectedView.user?.id ?? 'anonymous'}` : '';
   const settingsVisited = settingsState.phase !== 'unvisited' && settingsState.owner === settingsOwner;
   const settingsExpanded = settingsVisited && settingsState.phase === 'expanded';
@@ -409,8 +408,7 @@ export function AccountCenterPanel({
             style={accountStyles.siteTab}
             onPress={() => {
               if (selected) return;
-              if (selectedSite === undefined) setExpandedSite(view.site);
-              onSelectedSiteChange?.(view.site);
+              onSelectedSiteChange(view.site);
               setSettingsState({ phase: 'unvisited' });
             }}
           >
@@ -421,18 +419,8 @@ export function AccountCenterPanel({
           </Pressable>
         );
       }),
-    [accountStyles, onSelectedSiteChange, selectedSite, selectedView, views]
+    [accountStyles, onSelectedSiteChange, selectedView, views]
   );
-
-  useEffect(() => {
-    if (selectedSite !== undefined) return;
-    const requestedSite = forcedSite ?? pendingFillSite;
-    const nextView = requestedSite ? (views.find((view) => view.site === requestedSite) ?? views[0]) : selectedView;
-    if (nextView && nextView.site !== expandedSite) {
-      setExpandedSite(nextView.site);
-      onSelectedSiteChange?.(nextView.site);
-    }
-  }, [expandedSite, forcedSite, pendingFillSite, selectedSite, selectedView, views, onSelectedSiteChange]);
 
   if (!selectedView) {
     return (
@@ -477,6 +465,7 @@ export function AccountCenterPanel({
   const settingsAction = (
     <SettingsDisclosure
       label="站点设置"
+      testID={settingsVisited && !settingsExpanded ? 'account-site-settings-collapsed' : undefined}
       icon={Settings2}
       expanded={settingsExpanded}
       accessibilityHint={`${settingsExpanded ? '收起' : '展开'}${selectedView.label}的登录信息与设置`}

@@ -16,6 +16,7 @@ import {
   type NotificationState
 } from '@/platform/notifications/notificationStore';
 import { saveNotificationState } from '../../helpers/notificationState';
+import { encodeNodeSeekPayload } from '../../helpers/nodeSeekPayload';
 import '@/app/notificationBackgroundTask';
 import { openFileBackedSqlite } from '../../helpers/fileBackedSqlite';
 
@@ -151,9 +152,7 @@ function responseBody(url: URL, hasNew: boolean): { identity: boolean; text: str
   }
   if (url.origin === 'https://www.nodeseek.com') {
     if (url.pathname === '/') {
-      const identity = Buffer.from(JSON.stringify({ user: { member_id: 7, member_name: 'fixture' } })).toString(
-        'base64'
-      );
+      const identity = encodeNodeSeekPayload({ user: { member_id: 7, member_name: 'fixture' } });
       return html(`<script id="temp-script">${identity}</script>`, true);
     }
     if (url.pathname === '/api/notification/at-me/list') return json({ atList: [] });
@@ -190,21 +189,21 @@ const fixedReplies = new Map<string, ReturnType<typeof responseBody>>();
 function round(hasNew: boolean, mode: NetworkMode = 'immediate') {
   const requests = { identity: 0, inbox: 0, aborted: 0, responseBodyBytes: 0 };
   const inboxStarted = Promise.withResolvers<void>();
-  const unexpected: string[] = [];
+  const unexpected: unknown[] = [];
   harness.presentations.length = 0;
   harness.storageWrites = [];
   harness.sqlStatements = [];
   harness.sqliteOpens = 0;
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
-    if ((init?.method ?? 'GET') !== 'GET') throw new Error('Fixture accepts only GET');
     let reply: ReturnType<typeof responseBody>;
     try {
+      if ((init?.method ?? 'GET') !== 'GET') throw new Error('Fixture accepts only GET');
       const canonical = new URL(input);
       const key = `${hasNew}:${canonical.origin}${canonical.pathname}`;
       reply = fixedReplies.get(key) ?? responseBody(canonical, hasNew);
       fixedReplies.set(key, reply);
     } catch (error) {
-      unexpected.push(String(error));
+      unexpected.push(error);
       throw error;
     }
     if (reply.identity) requests.identity++;
@@ -229,9 +228,9 @@ function round(hasNew: boolean, mode: NetworkMode = 'immediate') {
   const started = performance.now();
   const done = harness.registeredTask().then((status) => {
     const elapsedMs = performance.now() - started;
+    if (unexpected.length) throw unexpected[0];
     return {
       status,
-      unexpected,
       ...requests,
       sqliteOpens: harness.sqliteOpens,
       sqlStatements: harness.sqlStatements,
@@ -240,7 +239,7 @@ function round(hasNew: boolean, mode: NetworkMode = 'immediate') {
       presentations: harness.presentations.map(({ source, body, at }) => ({ source, body, elapsedMs: at - started }))
     };
   });
-  return { done, inboxStarted: inboxStarted.promise };
+  return { done, requests, inboxStarted: inboxStarted.promise };
 }
 
 async function assertDelivered(hasNew: boolean) {
@@ -321,7 +320,6 @@ describe('registered background task through source transports and digest storag
       for (const result of samples) {
         expect(result).toMatchObject({
           status: 'success',
-          unexpected: [],
           aborted: 0,
           identity: allowed ? 3 : 0,
           inbox: allowed ? 6 : 0
@@ -388,7 +386,11 @@ describe('registered background task through source transports and digest storag
     try {
       const pending = round(true, 'stalled');
       await pending.inboxStarted;
-      await vi.advanceTimersByTimeAsync(50_000);
+      const virtualDeadlineMs = 50_000;
+      await vi.advanceTimersByTimeAsync(virtualDeadlineMs - 1);
+      expect(pending.requests).toMatchObject({ inbox: 5, aborted: 0 });
+      expect(await Promise.race([pending.done, Promise.resolve('pending')])).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
       const result = await pending.done;
       expect(result).toMatchObject({
         status: 'failed',
@@ -402,7 +404,7 @@ describe('registered background task through source transports and digest storag
       process.stdout.write(
         `PERF ${JSON.stringify({
           scenario: 'deadline',
-          virtualDeadlineMs: 50_000,
+          virtualDeadlineMs,
           identity: result.identity,
           inbox: result.inbox,
           aborted: result.aborted,

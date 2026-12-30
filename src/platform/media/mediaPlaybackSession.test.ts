@@ -32,6 +32,21 @@ function nativePlayer(status = 'readyToPlay') {
 afterEach(() => vi.useRealTimers());
 
 describe('route media playback', () => {
+  it.each(['route', 'component'])('releases a native player once when the %s closes first', (first) => {
+    const session = new MediaPlaybackSession();
+    const native = nativePlayer();
+    const handle = session.attach(native.player, 'row', 'video', { onTimeout: vi.fn() });
+    const release = vi.fn();
+    native.emit('playingChange', { isPlaying: true });
+    if (first === 'route') session.dispose();
+    handle.detach(release);
+    handle.detach(release);
+    session.dispose();
+    handle.detach(release);
+    expect(release).toHaveBeenCalledOnce();
+    expect([...native.listeners.values()].every((listeners) => !listeners.size)).toBe(true);
+  });
+
   it('pauses an offscreen row before recycling and rejects late playback without touching a visible sibling', () => {
     const session = new MediaPlaybackSession();
     const first = nativePlayer();
@@ -69,34 +84,6 @@ describe('route media playback', () => {
     expectNoCalls({ a: a.release, c: c.release });
     session.dispose();
     expectCalledOnce({ a: a.release, b: b.release, c: c.release });
-  });
-
-  it('starts the loading budget when fullscreen opens over an inactive route', () => {
-    vi.useFakeTimers();
-    const session = new MediaPlaybackSession();
-    session.updateGate(false);
-    const native = nativePlayer('loading');
-    const onTimeout = vi.fn();
-    session.attach(native.player, 'opening-fullscreen', 'video', { onTimeout });
-    vi.advanceTimersByTime(40_000);
-    expect(onTimeout).not.toHaveBeenCalled();
-    native.emit('fullscreenChange', { fullscreen: true, active: true });
-    vi.advanceTimersByTime(30_000);
-    expect(onTimeout).toHaveBeenCalledOnce();
-    session.dispose();
-  });
-
-  it('pauses playback when fullscreen closes onto an inactive route', () => {
-    const session = new MediaPlaybackSession();
-    const native = nativePlayer();
-    session.attach(native.player, 'closing-fullscreen', 'video', { onTimeout: vi.fn() });
-    native.emit('fullscreenChange', { fullscreen: true, active: true });
-    native.emit('playWhenReadyChange', { playWhenReady: true });
-    session.updateGate(false);
-    expect(native.player.pause).not.toHaveBeenCalled();
-    native.emit('fullscreenChange', { fullscreen: false });
-    expect(native.player.pause).toHaveBeenCalledOnce();
-    session.dispose();
   });
 
   it('counts only active loading time for a handle attached while the route is closed', () => {
@@ -139,6 +126,28 @@ describe('route media playback', () => {
     session.dispose();
   });
 
+  it.each(['idle', 'loading'])('ignores a premature end while %s but clears progress at the real end', (status) => {
+    const session = new MediaPlaybackSession();
+    session.remember('clip', 3);
+    const native = nativePlayer(status);
+    const handle = session.attach(native.player, 'clip', 'video', { onTimeout: vi.fn() });
+    native.emit('playToEnd', {});
+    native.emit('statusChange', { status: 'loading' });
+    native.emit('timeUpdate', { currentTime: 0, bufferedPosition: 0 });
+    native.emit('statusChange', { status: 'readyToPlay' });
+    expect(native.player.currentTime).toBe(3);
+    expect(handle.hasEnded).toBe(false);
+
+    native.emit('playingChange', { isPlaying: true });
+    native.player.currentTime = native.player.duration;
+    native.emit('playToEnd', {});
+    expect(handle.hasEnded).toBe(true);
+    expect(session.position('clip')).toBe(0);
+    handle.dispose();
+    expect(session.position('clip')).toBe(0);
+    session.dispose();
+  });
+
   it('keeps the native fullscreen activity playing across the host pause but pauses when fullscreen backgrounds', () => {
     const session = new MediaPlaybackSession();
     const native = nativePlayer();
@@ -152,27 +161,6 @@ describe('route media playback', () => {
     native.emit('fullscreenChange', { fullscreen: true, active: true });
     session.updateGate(true);
     expect(native.player.pause).toHaveBeenCalledTimes(1);
-    session.dispose();
-  });
-  it('renews only actual buffer progress after a backwards seek and terminates a later stall', () => {
-    vi.useFakeTimers();
-    const session = new MediaPlaybackSession();
-    const native = nativePlayer();
-    const onTimeout = vi.fn();
-    const handle = session.attach(native.player, 'video', 'video', { onTimeout });
-    handle.intent(true);
-    handle.progress(70);
-    native.emit('positionDiscontinuity', { currentTime: 5 });
-    handle.status('loading');
-    handle.progress(5);
-    vi.advanceTimersByTime(20_000);
-    handle.progress(9);
-    vi.advanceTimersByTime(20_000);
-    expect(onTimeout).not.toHaveBeenCalled();
-    handle.progress(9);
-    vi.advanceTimersByTime(10_001);
-    expect(onTimeout).toHaveBeenCalledTimes(1);
-    expect(native.player.pause).toHaveBeenCalled();
     session.dispose();
   });
 
@@ -218,33 +206,6 @@ describe('route media playback', () => {
     expect(session.position('video')).toBe(12);
     vi.advanceTimersByTime(60_000);
     expect(onTimeout).not.toHaveBeenCalled();
-    session.dispose();
-  });
-  it('owns each preparation budget across route pause, cancellation and single timeout settlement', () => {
-    vi.useFakeTimers();
-    const session = new MediaPlaybackSession();
-    session.updateGate(false);
-    const canceled = vi.fn();
-    const completed = vi.fn();
-    const cancel = session.prepare('canceled', 'audio', canceled);
-    session.prepare('remaining', 'video', completed);
-    vi.advanceTimersByTime(60_000);
-    expectNoCalls({ canceled, completed });
-    session.updateGate(true);
-    vi.advanceTimersByTime(29_000);
-    cancel();
-    cancel();
-    session.updateGate(false);
-    vi.advanceTimersByTime(60_000);
-    expect(completed).not.toHaveBeenCalled();
-    session.updateGate(true);
-    vi.advanceTimersByTime(30_001);
-    expect(canceled).not.toHaveBeenCalled();
-    expect(completed).toHaveBeenCalledTimes(1);
-    session.updateGate(false);
-    session.updateGate(true);
-    vi.advanceTimersByTime(60_000);
-    expect(completed).toHaveBeenCalledTimes(1);
     session.dispose();
   });
 

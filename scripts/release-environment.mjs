@@ -16,19 +16,23 @@ export const RELEASE_SIGNING_ENV_NAMES = Object.freeze([
   'WZ_ANDROID_KEY_PASSWORD'
 ]);
 
-export const RELEASE_REQUIRED_TRACKED_INPUTS = Object.freeze([
-  '.env',
-  'patches/@shopify+flash-list+2.3.3.patch',
-  'patches/expo-image+58.0.19.patch',
-  'patches/expo-video+58.0.14.patch',
-  'patches/react-native-pager-view+9.0.7.patch',
-  'patches/react-native+0.88.1.patch',
-  'patches/react-native-webview+14.0.1.patch',
-  'src/ui/composer/css.d.ts',
-  'vitest.config.mts'
+export const RELEASE_REQUIRED_PATCH_PACKAGES = Object.freeze([
+  '@shopify/flash-list',
+  'expo-image',
+  'expo-video',
+  'react-native-pager-view',
+  'react-native',
+  'react-native-webview'
 ]);
 
-const BUILD_OVERRIDE_NAMES = [...RELEASE_SIGNING_ENV_NAMES, 'ENTRY_FILE', 'EXPO_OVERRIDE_METRO_CONFIG'];
+export const RELEASE_REQUIRED_TRACKED_INPUTS = Object.freeze(['.env', 'src/ui/composer/css.d.ts', 'vitest.config.mts']);
+
+const BUILD_OVERRIDE_NAMES = [
+  ...RELEASE_SIGNING_ENV_NAMES,
+  'ENTRY_FILE',
+  'EXPO_OVERRIDE_METRO_CONFIG',
+  'EXPO_PUBLIC_USE_RN_FETCH'
+];
 const RELEASE_CHILD_EXCLUDED_ENV_NAMES = new Set(
   BUILD_OVERRIDE_NAMES.flatMap((name) => [name, `ORG_GRADLE_PROJECT_${name}`])
 );
@@ -78,7 +82,7 @@ export function releaseEnvironment(inherited, fileContents = '') {
 
 export function unsignedReleaseChildEnv(inherited, release) {
   /** @type {Record<string, string | undefined>} */
-  const child = {};
+  const child = { EXPO_PUBLIC_USE_RN_FETCH: '1' };
   for (const [name, value] of Object.entries({ ...inherited, ...release })) {
     const key = name.toUpperCase();
     if (RELEASE_CHILD_EXCLUDED_ENV_NAMES.has(key)) continue;
@@ -105,13 +109,8 @@ export function signingReleaseChildEnv(unsigned, release) {
 
 const defaultPackageJsonPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
 
-function readReleaseNodeEngineRange(packageJsonPath = defaultPackageJsonPath) {
-  const pkg = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
-  const range = typeof pkg?.engines?.node === 'string' ? pkg.engines.node.trim() : '';
-  if (!range) {
-    throw new Error('package.json 缺少 engines.node 版本范围。');
-  }
-  return range;
+function readReleaseNodeEngineRange() {
+  return JSON.parse(readFileSync(defaultPackageJsonPath, 'utf8'))?.engines?.node;
 }
 
 function parseStrictSemver(version) {
@@ -167,7 +166,7 @@ function parseNodeEngineRange(range) {
 }
 
 export function assertReleaseNodeVersion(version, nodeRange = readReleaseNodeEngineRange()) {
-  const range = String(nodeRange || '').trim();
+  const range = typeof nodeRange === 'string' ? nodeRange.trim() : '';
   if (!range) {
     throw new Error('package.json 缺少 engines.node 版本范围。');
   }
@@ -197,6 +196,28 @@ export function listDependencyPatches(rootDir) {
     }
   }
   scan(path.join(rootDir, 'patches'));
+
+  // A patch can still apply cleanly to an unintended version. Resolve its identity
+  // from the lock, and keep the required package names independent of discovery.
+  const { packages } = JSON.parse(readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
+  const locked = new Map();
+  for (const [directory, pkg] of Object.entries(packages)) {
+    if (!directory.startsWith('node_modules/') || !pkg.version) continue;
+    const name = directory.slice('node_modules/'.length);
+    const stem = name.replaceAll('/node_modules/', '++').replaceAll('/', '+');
+    locked.set(`${stem}+${pkg.version}.patch`, { directory, name, version: pkg.version });
+  }
+  const missing = new Set(RELEASE_REQUIRED_PATCH_PACKAGES);
+  for (const patch of patches) {
+    const dependency = locked.get(path.basename(patch));
+    if (!dependency) throw new Error(`补丁与 package-lock.json 不匹配：${patch}`);
+    const { directory, name, version } = dependency;
+    const installed = JSON.parse(readFileSync(path.join(rootDir, directory, 'package.json'), 'utf8'));
+    if (installed.version !== version)
+      throw new Error(`${name} 的安装版本与补丁不匹配：${installed.version} != ${version}`);
+    if (path.dirname(patch) === 'patches') missing.delete(name);
+  }
+  if (missing.size) throw new Error(`缺少必需的依赖补丁：${[...missing].join(', ')}`);
   return patches.sort();
 }
 
@@ -234,19 +255,17 @@ export function resolveReleaseKeystorePath(rootDir, configuredPath) {
 }
 
 export function restorePackageJsonAfterPrebuild(packageJsonPath, originalContents) {
-  try {
-    const originalPackage = JSON.parse(originalContents);
-    const generatedPackage = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
-    const originalHasIos = Object.prototype.hasOwnProperty.call(originalPackage?.scripts || {}, 'ios');
-    if (!originalHasIos && generatedPackage?.scripts?.ios === 'expo run:ios') {
-      delete generatedPackage.scripts.ios;
-    }
-    if (!isDeepStrictEqual(generatedPackage, originalPackage)) {
-      throw new Error('Expo prebuild 修改了 package.json，且变化不止默认 ios script。');
-    }
-  } finally {
-    writeFileSync(packageJsonPath, originalContents);
+  const generatedContents = readFileSync(packageJsonPath, 'utf8');
+  if (generatedContents === originalContents) return;
+  const originalPackage = JSON.parse(originalContents);
+  const generatedPackage = JSON.parse(generatedContents);
+  if (!Object.hasOwn(originalPackage.scripts ?? {}, 'ios') && generatedPackage.scripts?.ios === 'expo run:ios') {
+    delete generatedPackage.scripts.ios;
   }
+  if (!isDeepStrictEqual(generatedPackage, originalPackage)) {
+    throw new Error('预构建期间 package.json 出现额外修改，已保留文件并停止发布。');
+  }
+  writeFileSync(packageJsonPath, originalContents);
 }
 
 export const releaseNativeTask = ':app:testReleaseUnitTest';
@@ -282,14 +301,7 @@ export function runReleaseBuildStages({ androidDir, appBuildDir, buildId, builtA
   const reportRun = beginNativeTestReportRun(reports);
   run(
     'java',
-    [
-      '-jar',
-      'gradle/wrapper/gradle-wrapper.jar',
-      '--no-daemon',
-      task,
-      ...nativeTest.args.filter((arg) => !arg.startsWith('-PreactNativeArchitectures=')),
-      ...commonArgs
-    ],
+    ['-jar', 'gradle/wrapper/gradle-wrapper.jar', '--no-daemon', task, '-I', nativeTest.initScript, ...commonArgs],
     { cwd: androidDir, env: releaseBuildEnv }
   );
   verifyNativeTestReports(reports, reportRun, expected);

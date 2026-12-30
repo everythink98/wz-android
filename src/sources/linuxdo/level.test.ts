@@ -2,7 +2,7 @@ import { jsonResponse } from '../../../tests/helpers/jsonResponse';
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import type { Fetcher } from '@/platform/network/request';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level';
 import { linuxDoConnectHtml } from '../../../tests/fixtures/linuxDoConnectEvidence';
 import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
@@ -69,6 +69,25 @@ function readAliceLevel(connect: () => Response) {
 }
 
 describe('linux.do level profile', () => {
+  it('stops the forum summary body on cancellation before starting a fallback', async () => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const body = Promise.withResolvers<string>();
+    const response = forumSummary();
+    vi.spyOn(response, 'text').mockImplementation(() => {
+      started.resolve();
+      return body.promise;
+    });
+    const fetcher = vi.fn<Fetcher>(async () => response);
+    const read = getLinuxDoLevelProfile({ fetcher, signal: controller.signal });
+    await started.promise;
+    controller.abort();
+    body.resolve('');
+    await expect(read).rejects.toThrow('请求已取消');
+    expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('reads the twelve official requirements from the current Connect session alongside verified forum statistics', async () => {
     const fetcher = vi.fn<Fetcher>(async (url) => (url === CONNECT_HOME ? connectResponse() : forumSummary()));
     const { key, stored } = seedAliceSnapshot({ 'connect:访问天数': 30 });
@@ -503,7 +522,10 @@ describe('linux.do level profile', () => {
     const fetcher = async () =>
       Response.json({ user_summary: { user: { username: 'alice', trust_level: 1 }, days_visited: 19 } });
 
-    await expect(getLinuxDoLevelProfile({ fetcher, isCurrent: () => current })).rejects.toThrow();
+    await expect(getLinuxDoLevelProfile({ fetcher, isCurrent: () => current })).rejects.toBeInstanceOf(
+      RequestCanceledError
+    );
+    expect(AsyncStorage.getItem).toHaveBeenCalledWith('linuxdo-level-snapshot:alice');
     expect(AsyncStorage.setItem).not.toHaveBeenCalled();
   });
 
@@ -531,6 +553,22 @@ describe('linux.do level profile', () => {
     );
     await getLinuxDoLevelProfile({ fetcher });
     expectNoCalls({ getItem: AsyncStorage.getItem, setItem: AsyncStorage.setItem });
+  });
+
+  it.each([
+    [false, 1],
+    ['   ', 1],
+    [[0], 1],
+    [0, 0],
+    ['0', 0]
+  ])('only replaces the summary level with valid session evidence %j', async (trust_level, expected) => {
+    const fetcher = async (url: string) =>
+      Response.json(
+        url.includes('/session/current')
+          ? { current_user: { username: 'alice', trust_level } }
+          : { user_summary: { trust_level: 1, topic_count: 0 } }
+      );
+    await expect(getLinuxDoLevelProfile({ fetcher })).resolves.toMatchObject({ currentLevel: expected });
   });
 
   it('rejects an unrelated summary response before creating a zero-progress snapshot', async () => {
@@ -720,6 +758,27 @@ describe('linux.do level profile', () => {
       'linuxdo-level-snapshot:alice',
       expect.stringContaining('"posts_read_count":100')
     );
+  });
+
+  it('continues one level baseline across case changes and legacy keys (ACCOUNT-04)', async () => {
+    asyncStorage.__store.set(
+      'linuxdo-level-snapshot:ALICE',
+      JSON.stringify({ username: 'ALICE', values: { days_visited: 0 } })
+    );
+    const changes = [];
+    for (const [username, days_visited] of [
+      ['Alice', 1],
+      ['alice', 3],
+      ['Alice', 6]
+    ] as const) {
+      const profile = await getLinuxDoLevelProfile({
+        expectedUsername: 'alice',
+        fetcher: async () => Response.json({ user_summary: { user: { username, trust_level: 1 }, days_visited } })
+      });
+      changes.push(profile.requirements.find((item) => item.key === 'days_visited')?.change);
+    }
+    expect(changes).toEqual([1, 2, 3]);
+    expect(JSON.parse(asyncStorage.__store.get('linuxdo-level-snapshot:alice')!).values.days_visited).toBe(6);
   });
 
   it('keeps absolute observations isolated per username after replacing a corrupt snapshot', async () => {

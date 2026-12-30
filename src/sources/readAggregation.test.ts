@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { REQUEST_CANCELED_MESSAGE } from '@/platform/network/request';
@@ -14,15 +15,8 @@ describe('readWithinAggregateSourceBudget', () => {
     vi.useFakeTimers();
     const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('feed', 'load', { source: 'all' });
-    let finishIdentity!: () => void;
-    const identity = new Promise<void>((resolve) => {
-      finishIdentity = resolve;
-    });
-    let identitySignal: AbortSignal | undefined;
-    const prepare = vi.fn((signal: AbortSignal) => {
-      identitySignal = signal;
-      return identity;
-    });
+    const { promise: identity, resolve: finishIdentity } = Promise.withResolvers<void>();
+    const prepare = vi.fn((_signal: AbortSignal) => identity);
     const read = vi.fn(async () => 'unexpected');
     const start = Date.now();
     const request = readWithinAggregateSourceBudget('nodeseek', undefined, read, {
@@ -36,11 +30,12 @@ describe('readWithinAggregateSourceBudget', () => {
     const rejected = expect(request).rejects.toMatchObject({ reason: 'preparation_timeout', retryable: true });
     await vi.advanceTimersByTimeAsync(7_400);
     expect(prepare).toHaveBeenCalledTimes(1);
+    const [identitySignal] = prepare.mock.calls[0]!;
     await vi.advanceTimersByTimeAsync(2_599);
-    expect(identitySignal?.aborted).toBe(false);
+    expect(identitySignal.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     await rejected;
-    expect(identitySignal?.aborted).toBe(true);
+    expect(identitySignal.aborted).toBe(true);
     finishIdentity();
     await vi.advanceTimersByTimeAsync(0);
     expect(read).not.toHaveBeenCalled();
@@ -66,32 +61,28 @@ describe('readWithinAggregateSourceBudget', () => {
       preparation,
       prepare: () => new Promise<void>((resolve) => setTimeout(resolve, 7_400))
     });
-    let finishSlowPreparation!: () => void;
+    const slowPreparation = Promise.withResolvers<void>();
+    const prepare = vi.fn(() => slowPreparation.promise);
     const slowRead = vi.fn(async () => 'unexpected');
     const slow = readWithinAggregateSourceBudget('nodeseek', undefined, slowRead, {
       preparation,
-      prepare: () =>
-        new Promise<void>((resolve) => {
-          finishSlowPreparation = resolve;
-        })
+      prepare
     });
     const rejected = expect(slow).rejects.toMatchObject({ reason: 'preparation_timeout' });
     await vi.advanceTimersByTimeAsync(10_000);
     await rejected;
+    expect(prepare).toHaveBeenCalledTimes(1);
     expect(activeRead).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1_400);
     await expect(active).resolves.toBe('fresh');
-    finishSlowPreparation();
+    slowPreparation.resolve();
     await vi.advanceTimersByTimeAsync(0);
     expect(slowRead).not.toHaveBeenCalled();
   });
 
   it('starts each child budget after its own preparation without delaying ready sources', async () => {
     vi.useFakeTimers();
-    let ready!: () => void;
-    const preparation = new Promise<void>((resolve) => {
-      ready = resolve;
-    });
+    const { promise: preparation, resolve: ready } = Promise.withResolvers<void>();
     const delayedRead = vi.fn(async () => 'nodeseek');
     const pending = readWithinAggregateSourceBudget('nodeseek', undefined, delayedRead, { prepare: () => preparation });
     const immediate = readWithinAggregateSourceBudget('v2ex', undefined, async () => 'v2ex');
@@ -106,12 +97,22 @@ describe('readWithinAggregateSourceBudget', () => {
   it('cancels pending preparation without starting a child request', async () => {
     const controller = new AbortController();
     const read = vi.fn(async () => 'unexpected');
+    const started = Promise.withResolvers<AbortSignal>();
+    const preparation = Promise.withResolvers<void>();
     const pending = readWithinAggregateSourceBudget('linuxdo', controller.signal, read, {
-      prepare: () => new Promise(() => {})
+      prepare: (signal) => {
+        started.resolve(signal);
+        return preparation.promise;
+      }
     });
     const canceled = expect(pending).rejects.toThrow(REQUEST_CANCELED_MESSAGE);
+    const signal = await started.promise;
+    expect(signal.aborted).toBe(false);
     controller.abort();
     await canceled;
+    expect(signal.aborted).toBe(true);
+    preparation.resolve();
+    await Promise.resolve();
     expect(read).not.toHaveBeenCalled();
   });
 
@@ -156,8 +157,6 @@ describe('readWithinAggregateSourceBudget', () => {
   it.each(['readiness', 'provider'] as const)('releases the preparation budget after %s fails', async (stage) => {
     vi.useFakeTimers();
     const controller = new AbortController();
-    const added = vi.spyOn(controller.signal, 'addEventListener');
-    const removed = vi.spyOn(controller.signal, 'removeEventListener');
     const failure = new Error(`${stage} failed`);
     const read = vi.fn(async () => 'unexpected');
     const prepare = vi.fn(async () => {
@@ -177,8 +176,7 @@ describe('readWithinAggregateSourceBudget', () => {
 
     expect(read).not.toHaveBeenCalled();
     expect(prepare).toHaveBeenCalledTimes(stage === 'provider' ? 1 : 0);
-    expect(added).toHaveBeenCalledTimes(1);
-    expect(removed).toHaveBeenCalledExactlyOnceWith('abort', added.mock.calls[0]?.[1]);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
   });
 

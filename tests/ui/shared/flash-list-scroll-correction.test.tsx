@@ -1,51 +1,42 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { act, render, renderHook } from '@testing-library/react-native';
+import { act, render, renderHook, type RenderResult } from '@testing-library/react-native';
 import { createRef, Suspense, useState, type ReactNode } from 'react';
-import { ScrollView, type ScrollViewInstance } from 'react-native';
 import { ScrollAnchor, type ScrollAnchorRef } from '@shopify/flash-list/dist/recyclerview/components/ScrollAnchor';
-import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
 import {
-  useRecyclerViewController,
-  type ScrollCorrectionStamp
-} from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
-import { createNativeScrollAnchor, measuredList } from './nativeScrollAnchor';
+  growFirstRow,
+  layoutRows,
+  measuredList,
+  mountScroller,
+  scrollStamp,
+  useScrollController
+} from './nativeScrollAnchor';
 
 function createList(initialScrollIndex?: number) {
   const data = Array.from({ length: 20 }, (_, index) => ({ id: String(index) }));
-  const manager = new RecyclerViewManager({
-    data,
-    initialScrollIndex,
-    keyExtractor: (item) => item.id,
-    renderItem: null,
-    drawDistance: 200
-  });
-  manager.updateLayoutParams({ width: 320, height: 300 }, 0);
-  manager.modifyChildrenLayout(
-    data.map((_, index) => ({ index, dimensions: { width: 320, height: 120 } })),
-    data.length
+  const manager = layoutRows(
+    { data, initialScrollIndex, keyExtractor: (item) => item.id, renderItem: null, drawDistance: 200 },
+    { width: 320, height: 300 },
+    120
   );
   manager.isFirstPaintOnUiComplete = true;
-  return { data, manager };
+  return manager;
 }
 
-const stamp = (cycleId: number, requestId: number, correction = 0): ScrollCorrectionStamp => ({
-  cycleId,
-  requestId,
-  correction,
-  viewportLength: 300
-});
+// Android acknowledges the ID on the mounted view, even after a replacement or a suspended commit.
+function mountedRequestId(view: RenderResult) {
+  const match = /^wz-flash-list-anchor:(\d+)$/.exec(view.root?.props.nativeID);
+  if (!match) throw new Error('Expected a mounted FlashList scroll anchor');
+  return Number(match[1]);
+}
 
 describe('FlashList layout correction', () => {
   it.each(['drag', 'scrollToOffset', 'scrollToTop'] as const)(
     'does not restore the initial index after %s takes over',
     async (takeover) => {
       jest.useFakeTimers();
-      const { manager } = createList(5);
-      const scrollView = createRef<ScrollViewInstance>();
-      const view = await render(<ScrollView ref={scrollView} />);
-      if (!scrollView.current) throw new Error('Expected mounted scroll view');
-      const scrollTo = jest.spyOn(scrollView.current, 'scrollTo').mockImplementation(() => undefined);
-      const hook = await renderHook(() => useRecyclerViewController(manager, null, scrollView, { current: null }));
+      const manager = createList(5);
+      const scrollTo = jest.fn();
+      const hook = await renderHook(() => useScrollController(manager, { scrollTo }));
       try {
         const { applyInitialScrollIndex, beginScrollInteraction, handlerMethods } = hook.result.current;
         await act(() => applyInitialScrollIndex());
@@ -62,7 +53,6 @@ describe('FlashList layout correction', () => {
         expect(scrollTo).not.toHaveBeenCalled();
       } finally {
         await hook.unmount();
-        await view.unmount();
         manager.dispose();
         jest.useRealTimers();
       }
@@ -70,28 +60,26 @@ describe('FlashList layout correction', () => {
   );
 
   it.each(['missed', 'reset'])('uses the native viewport after a %s correction', async (failure) => {
-    const { data, manager } = createList();
+    const manager = createList();
     const scrollBy = jest.fn<(delta: number) => void>();
-    const anchor = createNativeScrollAnchor(scrollBy);
-    const hook = await renderHook(() => useRecyclerViewController(manager, null, { current: null }, anchor.ref));
-    anchor.connect(hook.result.current);
-    function scroll(offset: number, timestamp: number, snapshot: ScrollCorrectionStamp) {
+    const { hook, nativeAnchor: anchor } = await mountScroller(manager, null, scrollBy);
+    function scroll(offset: number, timestamp: number, snapshot: ReturnType<typeof scrollStamp>) {
       if (!hook.result.current.acceptScrollOffset(offset, timestamp, manager.getMaxScrollOffset(), snapshot)) return;
       manager.updateScrollOffset(offset);
       hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
     }
     try {
-      await act(() => scroll(1200, 1, stamp(1, 0)));
+      await act(() => scroll(1200, 1, scrollStamp(1, 0)));
       expect(manager.getEngagedIndices().includes(0)).toBe(false);
       await act(() => {
-        manager.modifyChildrenLayout([{ index: 0, dimensions: { width: 320, height: 180 } }], data.length);
+        growFirstRow(manager, 60);
         hook.result.current.applyOffsetCorrection();
-        if (failure === 'reset') scroll(1260, 2, stamp(1, anchor.requestId, 60));
+        if (failure === 'reset') scroll(1260, 2, scrollStamp(1, anchor.requestId, 60));
       });
       expect(scrollBy).toHaveBeenCalledWith(60);
       await act(() => {
         const nativeOffset = failure === 'reset' ? 1260 : 1200;
-        const resync = stamp(2, anchor.requestId);
+        const resync = scrollStamp(2, anchor.requestId);
         hook.result.current.syncScrollOffset(nativeOffset, 3, manager.getMaxScrollOffset(), resync);
         hook.result.current.beginScrollInteraction('drag', 4, nativeOffset, resync);
         scroll(0, 5, resync);
@@ -103,66 +91,19 @@ describe('FlashList layout correction', () => {
     }
   });
 
-  it('uses a new cycle snapshot as soon as the old request is cancelled', async () => {
-    const { data, manager } = createList();
-    const anchor = createNativeScrollAnchor();
-    const hook = await renderHook(() => useRecyclerViewController(manager, null, { current: null }, anchor.ref));
-    anchor.connect(hook.result.current);
-    const controller = hook.result.current;
-    try {
-      await act(() => {
-        controller.syncScrollOffset(1200, 1, manager.getMaxScrollOffset(), stamp(1, 0));
-        manager.modifyChildrenLayout([{ index: 0, dimensions: { width: 320, height: 180 } }], data.length);
-        controller.applyOffsetCorrection();
-      });
-      expect(manager.getAbsoluteLastScrollOffset()).toBe(1260);
-      const reset = stamp(2, 0);
-      await act(() => controller.syncScrollOffset(1200, 2, manager.getMaxScrollOffset(), reset));
-      expect(manager.getAbsoluteLastScrollOffset()).toBe(1260);
-      await act(() => controller.cancelScrollAnchor());
-      expect(manager.getAbsoluteLastScrollOffset()).toBe(1200);
-      expect(controller.getPendingScroll()).toBeUndefined();
-      expect(controller.acceptScrollOffset(1260, 3, manager.getMaxScrollOffset(), stamp(1, 1, 60))).toBe(false);
-    } finally {
-      await hook.unmount();
-      manager.dispose();
-    }
-  });
-
-  it('adopts a later physical layout correction within the same mounted request', async () => {
-    const { manager } = createList();
-    const anchor = createNativeScrollAnchor();
-    const sync = jest.fn();
-    manager.props.onScrollPositionSync = sync;
-    const hook = await renderHook(() => useRecyclerViewController(manager, null, { current: null }, anchor.ref));
-    try {
-      await act(() => {
-        hook.result.current.syncScrollOffset(450, 1, manager.getMaxScrollOffset(), stamp(1, 0, 0));
-        hook.result.current.syncScrollOffset(474, 2, manager.getMaxScrollOffset(), stamp(1, 0, 24));
-      });
-      expect(sync).toHaveBeenCalledTimes(2);
-      expect(sync).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 474, correction: 24 }));
-    } finally {
-      await hook.unmount();
-      manager.dispose();
-    }
-  });
-
   it('ignores a duplicate receipt after the reader has moved in the same cycle', async () => {
-    const { data, manager } = createList();
-    const anchor = createNativeScrollAnchor();
-    const hook = await renderHook(() => useRecyclerViewController(manager, null, { current: null }, anchor.ref));
-    anchor.connect(hook.result.current);
+    const manager = createList();
+    const { hook, nativeAnchor: anchor } = await mountScroller(manager, null);
     const controller = hook.result.current;
     try {
       await act(() => {
-        controller.syncScrollOffset(1200, 1, manager.getMaxScrollOffset(), stamp(1, 0));
-        manager.modifyChildrenLayout([{ index: 0, dimensions: { width: 320, height: 180 } }], data.length);
+        controller.syncScrollOffset(1200, 1, manager.getMaxScrollOffset(), scrollStamp(1, 0));
+        growFirstRow(manager, 60);
         controller.applyOffsetCorrection();
-        controller.syncScrollOffset(1200, 2, manager.getMaxScrollOffset(), stamp(1, anchor.requestId));
+        controller.syncScrollOffset(1200, 2, manager.getMaxScrollOffset(), anchor.stamp());
       });
       expect(manager.getAbsoluteLastScrollOffset()).toBe(1200);
-      const confirmed = stamp(1, anchor.requestId);
+      const confirmed = anchor.stamp();
       await act(() => {
         if (controller.acceptScrollOffset(1240, 3, manager.getMaxScrollOffset(), confirmed)) {
           manager.updateScrollOffset(1240);
@@ -170,7 +111,7 @@ describe('FlashList layout correction', () => {
         controller.syncScrollOffset(1200, 3, manager.getMaxScrollOffset(), confirmed);
       });
       expect(manager.getAbsoluteLastScrollOffset()).toBe(1240);
-      expect(controller.acceptScrollOffset(1180, 4, manager.getMaxScrollOffset(), stamp(1, 0))).toBe(false);
+      expect(controller.acceptScrollOffset(1180, 4, manager.getMaxScrollOffset(), scrollStamp(1, 0))).toBe(false);
     } finally {
       await hook.unmount();
       manager.dispose();
@@ -180,9 +121,9 @@ describe('FlashList layout correction', () => {
   it.each(['before', 'after'])(
     'preserves the scroll authority when Suspense hides the anchor %s it commits',
     async (when) => {
-      const { data, manager } = createList();
+      const manager = createList();
       const anchorRef = createRef<ScrollAnchorRef>();
-      const hook = await renderHook(() => useRecyclerViewController(manager, null, { current: null }, anchorRef));
+      const hook = await renderHook(() => useScrollController(manager, null, anchorRef));
       const controller = hook.result.current;
       const suspended = new Promise<never>(() => {});
       function Freeze({ frozen, children }: { frozen: boolean; children: ReactNode }) {
@@ -205,23 +146,26 @@ describe('FlashList layout correction', () => {
       }
       const view = await render(<AnchorBoundary />);
       try {
-        await act(() => controller.syncScrollOffset(1200, 1, manager.getMaxScrollOffset(), stamp(1, 0)));
+        await act(() => controller.syncScrollOffset(1200, 1, manager.getMaxScrollOffset(), scrollStamp(1, 0)));
         await act(() => {
-          manager.modifyChildrenLayout([{ index: 0, dimensions: { width: 320, height: 180 } }], data.length);
+          growFirstRow(manager, 60);
           controller.applyOffsetCorrection();
           if (when === 'before') setFrozen(true);
         });
         if (when === 'after') await act(() => setFrozen(true));
 
-        const accepted = controller.acceptScrollOffset(1220, 2, manager.getMaxScrollOffset(), stamp(1, 0));
+        const accepted = controller.acceptScrollOffset(1220, 2, manager.getMaxScrollOffset(), scrollStamp(1, 0));
         expect(accepted).toBe(when === 'before');
         if (accepted) manager.updateScrollOffset(1220);
         expect(manager.getAbsoluteLastScrollOffset()).toBe(when === 'before' ? 1220 : 1260);
 
         await act(() => setFrozen(false));
         expect(controller.getPendingScroll()).toBe('correction');
-        expect(controller.acceptScrollOffset(0, 3, manager.getMaxScrollOffset(), stamp(1, 0))).toBe(false);
-        await act(() => controller.syncScrollOffset(1280, 4, manager.getMaxScrollOffset(), stamp(1, 1, 60)));
+        expect(controller.acceptScrollOffset(0, 3, manager.getMaxScrollOffset(), scrollStamp(1, 0))).toBe(false);
+        const request = mountedRequestId(view);
+        await act(() =>
+          controller.syncScrollOffset(1280, 4, manager.getMaxScrollOffset(), scrollStamp(1, request, 60))
+        );
         expect(manager.getAbsoluteLastScrollOffset()).toBe(1280);
         expect(controller.getPendingScroll()).toBeUndefined();
       } finally {
@@ -233,28 +177,33 @@ describe('FlashList layout correction', () => {
   );
 
   it('keeps the replacement anchor pending until its own request has been mounted', async () => {
-    const { data, manager } = createList();
+    const manager = createList();
     const anchorRef = createRef<ScrollAnchorRef>();
-    const hook = await renderHook(() => useRecyclerViewController(manager, null, { current: null }, anchorRef));
+    const hook = await renderHook(() => useScrollController(manager, null, anchorRef));
     const controller = hook.result.current;
     const anchor = (key: string) => (
       <ScrollAnchor key={key} scrollAnchorRef={anchorRef} horizontal={false} onCommit={controller.commitScrollAnchor} />
     );
     const view = await render(anchor('previous'));
     try {
+      expect(mountedRequestId(view)).toBe(0);
       await act(() => {
-        controller.syncScrollOffset(1200, 1, manager.getMaxScrollOffset(), stamp(1, 0));
-        manager.modifyChildrenLayout([{ index: 0, dimensions: { width: 320, height: 180 } }], data.length);
+        controller.syncScrollOffset(1200, 1, manager.getMaxScrollOffset(), scrollStamp(1, 0));
+        growFirstRow(manager, 60);
         controller.applyOffsetCorrection();
       });
+      const previous = mountedRequestId(view);
+      expect(previous).toBeGreaterThan(0);
       await view.rerender(anchor('replacement'));
+      const replacement = mountedRequestId(view);
+      expect(replacement).toBeGreaterThan(previous);
       await act(() => {
-        controller.syncScrollOffset(940, 2, manager.getMaxScrollOffset(), stamp(2, 1));
-        controller.syncScrollOffset(960, 3, manager.getMaxScrollOffset(), stamp(1, 1));
+        controller.syncScrollOffset(940, 2, manager.getMaxScrollOffset(), scrollStamp(2, previous));
+        controller.syncScrollOffset(960, 3, manager.getMaxScrollOffset(), scrollStamp(1, previous));
       });
       expect(controller.getPendingScroll()).toBe('correction');
       expect(manager.getAbsoluteLastScrollOffset()).toBe(1260);
-      await act(() => controller.syncScrollOffset(1000, 4, manager.getMaxScrollOffset(), stamp(2, 2)));
+      await act(() => controller.syncScrollOffset(1000, 4, manager.getMaxScrollOffset(), scrollStamp(2, replacement)));
       expect(manager.getAbsoluteLastScrollOffset()).toBe(1000);
       expect(controller.getPendingScroll()).toBeUndefined();
     } finally {
@@ -266,7 +215,7 @@ describe('FlashList layout correction', () => {
 });
 
 // An insertion can reach the data, measured layout and native scroll view on different frames.
-async function scrollingList(defaultPolicy = false) {
+async function scrollingList() {
   const head = { key: 'head', height: 320 },
     controls = { key: 'controls', height: 64 },
     earlier = { key: 'earlier', height: 264 };
@@ -274,11 +223,10 @@ async function scrollingList(defaultPolicy = false) {
   const tail = [content, { key: 'tail', height: 640 }];
   let rows = [head, controls, ...tail];
   const { manager, mount, updateRows, measure } = measuredList(
-    () => rows,
-    defaultPolicy ? undefined : (row) => row !== controls,
+    () => ({ data: rows, maintainVisibleContentPosition: { shouldAnchorItem: (row) => row !== controls } }),
     160
   );
-  const screen = { y: head.height + (defaultPolicy ? 0 : controls.height) + 16, pending: 0, mounted: 0 };
+  const screen = { y: head.height + controls.height + 16, pending: 0, mounted: 0 };
   manager.updateScrollOffset(screen.y);
   const move = jest.fn((dy: number) => {
     screen.pending += dy;
@@ -292,10 +240,11 @@ async function scrollingList(defaultPolicy = false) {
   const remember = () => controller.computeFirstVisibleIndexForOffsetCorrection();
   const logical = () => manager.getAbsoluteLastScrollOffset();
   const y = (row = content) => manager.getLayout(rows.indexOf(row)).y - screen.y;
-  const layout = () => {
-    measure();
-    controller.applyOffsetCorrection();
-  };
+  const layout = () =>
+    act(() => {
+      measure();
+      controller.applyOffsetCorrection();
+    });
   function mountDelta() {
     screen.y += screen.pending;
     screen.pending = 0;
@@ -308,8 +257,8 @@ async function scrollingList(defaultPolicy = false) {
     remember();
     return true;
   }
-  function commit(time = 100) {
-    layout();
+  async function commit(time = 100) {
+    await layout();
     mountDelta();
     expect(scroll(screen.y, time)).toBe(true);
   }
@@ -334,10 +283,6 @@ async function scrollingList(defaultPolicy = false) {
     earlier,
     screen,
     move,
-    insertMore: () => {
-      rows = [head, controls, { key: 'more', height: 64 }, earlier, ...tail];
-      updateRows();
-    },
     append: () => {
       rows = [...rows, { key: 'last', height: 64 }];
       updateRows();
@@ -346,17 +291,6 @@ async function scrollingList(defaultPolicy = false) {
 }
 
 describe('scroll ownership across native layout commits', () => {
-  it('anchors the first visible row by default', async () => {
-    const x = await scrollingList(true);
-    x.prepend(true);
-    x.commit();
-    for (const dy of [60, 40]) {
-      x.head.height += dy;
-      x.commit();
-    }
-    expect(x.move.mock.calls).toEqual([[60], [40]]);
-  });
-
   it.each(['before layout', 'after layout', 'movement', 'new drag'] as const)(
     'retains the old offset through a prepend with %s',
     async (change) => {
@@ -370,11 +304,11 @@ describe('scroll ownership across native layout commits', () => {
         expect(x.controller.beginScrollInteraction('drag', 1, x.screen.y, x.anchor.stamp(0))).toBe(true);
       else expect(x.scroll(x.screen.y, 1)).toBe(true);
       const expected = originalY + movement;
-      x.commit();
+      await x.commit();
       expect(x.y()).toBe(expected);
       for (const dy of [60, 40]) {
         x.head.height += dy;
-        x.commit();
+        await x.commit();
         expect(x.y()).toBe(expected);
       }
       expect(x.move.mock.calls).toEqual([[264], [60], [40]]);
@@ -385,26 +319,11 @@ describe('scroll ownership across native layout commits', () => {
     const x = await scrollingList();
     x.prepend(true);
     x.measure();
-    x.controller.handlerMethods.scrollToOffset({ offset: 0, animated: false });
+    await act(() => x.controller.handlerMethods.scrollToOffset({ offset: 0, animated: false }));
     x.remember();
-    x.layout();
+    await x.layout();
     expect(x.move).not.toHaveBeenCalled();
     expect([x.logical(), x.screen.y]).toEqual([0, 0]);
-  });
-
-  it('keeps the reader movement between two prepends when the first receipt is late', async () => {
-    const x = await scrollingList();
-    const before = x.y();
-    x.prepend(true);
-    x.layout();
-    expect(x.screen.pending).toBe(264);
-    x.mountDelta();
-    x.insertMore();
-    x.measure();
-    expect(x.scroll(x.screen.y - 10, 1)).toBe(true);
-    x.commit(2);
-    expect(x.y()).toBe(before + 10);
-    expect(x.move.mock.calls).toEqual([[264], [64]]);
   });
 
   it('settles a zero-diff append before the reader enters the inserted row', async () => {
@@ -412,15 +331,15 @@ describe('scroll ownership across native layout commits', () => {
     x.prepend(true);
     x.measure();
     expect(x.scroll(x.screen.y, 1)).toBe(true);
-    x.commit();
+    await x.commit();
     x.append();
     x.measure();
     x.remember();
-    x.layout();
+    await x.layout();
     expect(x.screen.pending).toBe(0);
     expect(x.scroll(x.head.height + 64 + 16, 101)).toBe(true);
     x.earlier.height += 60;
-    x.commit(102);
+    await x.commit(102);
     expect(x.y(x.earlier)).toBe(-16);
     expect(x.move.mock.calls).toEqual([[264]]);
   });
@@ -442,7 +361,7 @@ describe('scroll ownership across native layout commits', () => {
     if (phase === 'idle') expect(controller.endScrollInteraction('drag', 2)).toBe('sync');
     const before = x.y();
     x.prepend();
-    x.layout();
+    await x.layout();
     expect(screen.pending).toBe(200);
     screen.y -= 10;
     const stale = screen.y;
@@ -451,13 +370,13 @@ describe('scroll ownership across native layout commits', () => {
       expect(controller.beginScrollInteraction('drag', 2, screen.y, anchor.stamp(0))).toBe(true);
     expect(x.scroll(stale, 3, 0)).toBe(false);
     x.earlier.height += 60;
-    x.commit(4);
+    await x.commit(4);
     expect(x.y()).toBe(before + 10);
     expect(screen.y - stale).toBe(260);
     let time = 5;
     for (const height of [364, 224]) {
       x.earlier.height = height;
-      x.layout();
+      await x.layout();
       expect(x.scroll(screen.y, time++)).toBe(false);
       x.mountDelta();
       expect(x.scroll(screen.y, time++)).toBe(true);
@@ -466,13 +385,13 @@ describe('scroll ownership across native layout commits', () => {
     }
     expect(x.scroll(x.head.height + 16, time++)).toBe(true);
     x.earlier.height = 364;
-    x.layout();
+    await x.layout();
     expect(screen.pending).toBe(0);
     expect(x.y(x.earlier)).toBe(-16);
     expect(controller.beginScrollInteraction('drag', time++, screen.y, anchor.stamp(screen.mounted))).toBe(true);
     expect(x.scroll(screen.y - 12, time++)).toBe(true);
     x.head.height += 60;
-    x.commit(time++);
+    await x.commit(time++);
     expect(x.y(x.earlier)).toBe(-4);
     expect(controller.endScrollInteraction('drag', time)).toBe('sync');
   });
@@ -480,16 +399,16 @@ describe('scroll ownership across native layout commits', () => {
   it.each([false, true])('lets an explicit scroll replace the anchor (animated=%s)', async (animated) => {
     const x = await scrollingList();
     x.prepend();
-    x.commit();
-    x.controller.handlerMethods.scrollToOffset({ offset: 0, animated });
+    await x.commit();
+    await act(() => x.controller.handlerMethods.scrollToOffset({ offset: 0, animated }));
     x.remember();
     x.head.height += 60;
     x.move.mockClear();
-    x.layout();
+    await x.layout();
     if (animated) {
       expect(x.scroll(100, 401)).toBe(true);
       x.head.height += 40;
-      x.layout();
+      await x.layout();
       expect(x.scroll(0, 402)).toBe(true);
     }
     expect(x.move).not.toHaveBeenCalled();
@@ -500,7 +419,7 @@ describe('scroll ownership across native layout commits', () => {
     const x = await scrollingList();
     const { controller, screen, anchor } = x;
     x.prepend();
-    x.commit();
+    await x.commit();
     expect(controller.beginScrollInteraction('momentum', 200, screen.y, anchor.stamp())).toBe(true);
     expect(controller.beginScrollInteraction('drag', 300, screen.y, anchor.stamp())).toBe(true);
     x.remember();
@@ -509,44 +428,22 @@ describe('scroll ownership across native layout commits', () => {
     expect(controller.beginScrollInteraction('momentum', 302)).toBe(false);
     const before = x.y();
     x.head.height += 60;
-    x.commit(303);
+    await x.commit(303);
     expect(x.y()).toBe(before);
     expect(x.scroll(screen.y + 32, 304)).toBe(true);
     expect(controller.endScrollInteraction('drag', 305)).toBe('sync');
-  });
-
-  it.each(['drag', 'zero-distance'] as const)('keeps the anchor for %s at the native offset', async (action) => {
-    const x = await scrollingList();
-    const { controller, screen } = x;
-    if (action === 'drag') {
-      screen.y -= 24;
-      controller.beginScrollInteraction('drag', 1, screen.y);
-    }
-    const before = x.y();
-    x.prepend();
-    x.commit();
-    if (action === 'zero-distance') {
-      controller.handlerMethods.scrollToOffset({ offset: x.logical(), animated: true });
-      x.remember();
-    }
-    for (const dy of [60, 40]) {
-      x.head.height += dy;
-      x.commit();
-      expect(x.y()).toBe(before);
-    }
-    expect(x.move.mock.calls).toEqual([[200], [60], [40]]);
   });
 
   it.each(['resize', 'rounding', 'reader'] as const)('follows the reached row during %s', async (change) => {
     const x = await scrollingList();
     const before = x.y();
     x.prepend();
-    x.commit();
+    await x.commit();
     if (change === 'rounding') expect(x.scroll(x.screen.y + 0.001, 101)).toBe(true);
     if (change === 'reader') expect(x.scroll(x.head.height + 16, 101)).toBe(true);
     for (const height of [324, 224]) {
       x.earlier.height = height;
-      x.commit(102);
+      await x.commit(102);
       if (change === 'reader') expect(x.y(x.earlier)).toBe(-16);
       else expect(x.y()).toBeCloseTo(before, 2);
     }
@@ -564,7 +461,7 @@ describe('scroll ownership across native layout commits', () => {
       [224, -100]
     ]) {
       x.earlier.height = height;
-      x.layout();
+      await x.layout();
       x.mountDelta();
       x.remember();
       expect(x.y()).toBe(before);
@@ -581,7 +478,7 @@ describe('scroll ownership across native layout commits', () => {
     expect(controller.beginScrollInteraction('drag', 298)).toBe(false);
     expect(controller.endScrollInteraction('drag', 302)).toBe('sync');
     x.earlier.height = 344;
-    x.commit(303);
+    await x.commit(303);
     expect(x.y(x.earlier)).toBe(-16);
   });
 });

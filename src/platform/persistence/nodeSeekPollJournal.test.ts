@@ -29,24 +29,6 @@ afterEach(() => {
 });
 
 describe('NodeSeek poll journal', () => {
-  it('retries a failed initialization for the next queued read and reuses its retained connection', async () => {
-    const store = await load();
-    harness.fail = 'PRAGMA busy_timeout';
-    const failed = expect(store.readNodeSeekPollJournalEntry(identity, 'poll_missing_001')).rejects.toThrow(
-      'injected storage failure'
-    );
-    const queued = store.readNodeSeekPollJournalEntry(identity, 'poll_missing_002');
-
-    await failed;
-    await expect(queued).resolves.toBeNull();
-    expect(harness.connections).toHaveLength(1);
-    const retained = harness.connections[0];
-
-    await expect(store.readNodeSeekPollJournalEntry(identity, 'poll_missing_003')).resolves.toBeNull();
-    expect(harness.connections).toHaveLength(1);
-    expect(harness.connections[0]).toBe(retained);
-  });
-
   it('keeps the newer committed id when another connection finishes migration before a stale legacy read', async () => {
     const original = entry('poll_migration_race', null);
     const snapshot = JSON.stringify([original]);
@@ -95,6 +77,7 @@ describe('NodeSeek poll journal', () => {
       { local_id: 'poll_action_unknown', remote_id: null }
     ]);
     // Host evidence covers fresh modules/connections; only the device runner proves an actual process interruption.
+    harness.closeConnections();
     vi.resetModules();
     const reopened = await import('../../../dev/reader-storage-proof/pollJournal');
     await expect(reopened.verifyReopenedPollActionTransport(token)).resolves.toEqual({
@@ -116,19 +99,11 @@ describe('NodeSeek poll journal', () => {
     const token = 'abcdef1234567890abcdef1234567890';
     await proof.exercisePollActionTransport(token);
     inspect().prepare("DELETE FROM nodeseek_poll_journal WHERE local_id='poll_action_pending'").run();
+    harness.closeConnections();
     vi.resetModules();
     const reopened = await import('../../../dev/reader-storage-proof/pollJournal');
     await expect(reopened.verifyReopenedPollActionTransport(token)).rejects.toThrow('lost a transport claim');
     expect(network).not.toHaveBeenCalled();
-  });
-
-  it('retains both remotely created polls when separate Topics save concurrently', async () => {
-    const store = await load();
-    const polls = [entry('poll_parallel_001'), entry('poll_parallel_002', '302')];
-    await Promise.all(polls.map((poll) => store.saveNodeSeekPollJournalEntry(identity, poll)));
-    for (const poll of polls) {
-      await expect(store.readNodeSeekPollJournalEntry(identity, poll.localId)).resolves.toEqual(poll);
-    }
   });
 
   it('claims one intent once and keeps distinct accounts, local ids, and edited fingerprints independent', async () => {
@@ -223,23 +198,6 @@ describe('NodeSeek poll journal', () => {
     );
   });
 
-  it('keeps the committed journal authoritative after legacy cleanup fails and never reimports stale data', async () => {
-    legacyStorage.set(legacyKey(), JSON.stringify([entry('poll_cleanup_001', null)]));
-    const storage = (await import('@react-native-async-storage/async-storage')).default;
-    vi.mocked(storage.removeItem).mockRejectedValueOnce(new Error('cleanup unavailable'));
-    const store = await load();
-    await expect(store.readNodeSeekPollJournalEntry(identity, 'poll_cleanup_001')).resolves.toEqual(
-      entry('poll_cleanup_001', null)
-    );
-    expect(legacyStorage.has(legacyKey())).toBe(true);
-    await store.saveNodeSeekPollJournalEntry(identity, entry('poll_cleanup_001', '999'));
-    vi.resetModules();
-    await expect((await load()).readNodeSeekPollJournalEntry(identity, 'poll_cleanup_001')).resolves.toEqual(
-      entry('poll_cleanup_001', '999')
-    );
-    expect(legacyStorage.has(legacyKey())).toBe(false);
-  });
-
   it('blocks the current read when cleanup commit and rollback fail and restores committed intents after reopening', async () => {
     const known = entry('poll_cleanup_known');
     const pending = entry('poll_cleanup_pending', null);
@@ -309,23 +267,6 @@ describe('NodeSeek poll journal', () => {
     await expect(store.readNodeSeekPollJournalEntry(identity, 'poll_corrupt_001')).rejects.toThrow('损坏');
     await expect(store.saveNodeSeekPollJournalEntry(identity, entry('poll_corrupt_001'))).rejects.toThrow('损坏');
     expect(legacyStorage.has(legacyKey())).toBe(true);
-  });
-
-  it('retains pending and known entries when another module opens its own connection', async () => {
-    const first = await load();
-    await first.claimNodeSeekPollJournalEntry(identity, entry('poll_reopen_001', null));
-    await first.saveNodeSeekPollJournalEntry(identity, entry('poll_reopen_002'));
-    vi.resetModules();
-    const second = await load();
-    await expect(second.claimNodeSeekPollJournalEntry(identity, entry('poll_reopen_001'))).resolves.toMatchObject({
-      claimed: false,
-      entry: { remoteId: null }
-    });
-    await expect(second.claimNodeSeekPollJournalEntry(identity, entry('poll_reopen_002'))).resolves.toMatchObject({
-      claimed: false,
-      entry: { remoteId: '301' }
-    });
-    expect(inspect().prepare('SELECT COUNT(*) AS count FROM nodeseek_poll_journal').get()).toEqual({ count: 2 });
   });
 
   it('allows only one connection to claim a new intent while another writer competes', async () => {

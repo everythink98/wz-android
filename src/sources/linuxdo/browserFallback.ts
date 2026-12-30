@@ -1,7 +1,7 @@
 import {
   canContainCloudflareChallengePage,
   cloudflareChallengeDiagnostics,
-  isCloudflareChallengeResponse,
+  type CloudflareChallengeEvidence,
   LinuxDoCloudflareError,
   responseRetryAfterMs
 } from '@/platform/network/cloudflareChallenge';
@@ -25,9 +25,9 @@ import {
   recordForumRecoveryDecision,
   registerForumReadResponseEvidence
 } from '@/sources/forumSourceReadAttempt';
-import { LINUXDO_BASE_URL } from './protocol';
+import { LINUXDO_BASE_URL, LINUXDO_SEARCH_URL } from './protocol';
 import { linuxDoSubscription } from './preloadedData';
-import { LINUXDO_CREDIT_URL } from './credit';
+import { LINUXDO_CREDIT_URL } from '@/domain/forum/linuxDoCredit';
 
 export type LinuxDoHiddenBrowserFailureReason =
   'content-too-large' | 'unreadable' | 'script-error' | 'network' | 'renderer' | 'canceled' | 'stale';
@@ -39,9 +39,7 @@ type LinuxDoEvidenceWindow = Readonly<
   { kind: 'unconfirmed'; epoch: number } | { kind: 'direct-confirmed'; epoch: number; ordinal: number }
 >;
 
-type LinuxDoChallengeEvidence = ReturnType<typeof cloudflareChallengeDiagnostics>;
-
-type DirectRead = { response: Response; challenge?: LinuxDoChallengeEvidence; detachAbort?: () => void };
+type DirectRead = { response: Response; challenge?: CloudflareChallengeEvidence; detachAbort?: () => void };
 
 class LinuxDoDirectFetchTimeoutError extends Error {}
 
@@ -49,21 +47,23 @@ async function fetchLinuxDoDirectly(
   defaultFetcher: Fetcher,
   input: string,
   init: RequestInit | undefined,
-  get: boolean,
-  allowWebViewFallback: BrowserFallbackPolicy
+  method: 'GET' | 'HEAD',
+  hasTransportFallback: boolean
 ): Promise<DirectRead> {
-  const hasFallback = get && allowWebViewFallback(input, 'transport');
   const registerBodyCleanup = requestBodyCleanup(init);
   let detachAbort: (() => void) | undefined;
   const direct = await withAbortableTimeout(
     async (signal) => {
       const response = await defaultFetcher(input, { ...init, signal });
       const direct = { response };
-      if (!get || response.status === 429 || (!response.ok && (responseRetryAfterMs(response.headers) ?? 0) > 0))
+      if (
+        method !== 'GET' ||
+        response.status === 429 ||
+        (!response.ok && (responseRetryAfterMs(response.headers) ?? 0) > 0)
+      )
         return direct;
-      if (isCloudflareChallengeResponse(response)) {
-        return { ...direct, challenge: cloudflareChallengeDiagnostics(response) };
-      }
+      const headerChallenge = cloudflareChallengeDiagnostics(response);
+      if (headerChallenge) return { ...direct, challenge: headerChallenge };
       if (!canContainCloudflareChallengePage(response.headers)) return direct;
       const bodyText = await response.clone().text();
       const embeddedTurnstile =
@@ -71,25 +71,19 @@ async function fetchLinuxDoDirectly(
         browserFetchIntentFromInit(init)?.owner === 'feed' &&
         /cf-turnstile/i.test(bodyText) &&
         !!linuxDoSubscription(response, bodyText);
-      return isCloudflareChallengeResponse({
-        status: response.status,
-        headers: response.headers,
-        bodyText,
-        embeddedTurnstile
-      })
-        ? { ...direct, challenge: cloudflareChallengeDiagnostics(response, bodyText) }
-        : direct;
+      const challenge = cloudflareChallengeDiagnostics(response, bodyText, embeddedTurnstile);
+      return challenge ? { ...direct, challenge } : direct;
     },
     {
       signal: init?.signal,
-      timeoutMs: hasFallback ? LINUXDO_DIRECT_FETCH_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS,
+      timeoutMs: hasTransportFallback ? LINUXDO_DIRECT_FETCH_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS,
       deferAbortCleanup:
         registerBodyCleanup &&
         ((cleanup) => {
           detachAbort = cleanup;
           registerBodyCleanup(cleanup);
         }),
-      ...(hasFallback
+      ...(hasTransportFallback
         ? { timeoutError: () => new LinuxDoDirectFetchTimeoutError('linux.do direct fetch timeout') }
         : {})
     }
@@ -125,13 +119,11 @@ export function isLinuxDoBrowserRequestPair(input: string, initialRequestUrl: st
 export function createLinuxDoWebViewFallbackFetcher({
   allowWebViewFallback = () => true,
   defaultFetcher = fetch,
-  readNetworkRuntimeGeneration = currentReadNetworkRuntimeGeneration,
   recoverReadChannel,
   webViewFetcher
 }: {
   allowWebViewFallback?: BrowserFallbackPolicy;
   defaultFetcher?: Fetcher;
-  readNetworkRuntimeGeneration?: () => number;
   recoverReadChannel?: (expectedGeneration: number, trace: DiagnosticTrace) => Promise<unknown>;
   webViewFetcher: Fetcher;
 }): Fetcher {
@@ -181,19 +173,19 @@ export function createLinuxDoWebViewFallbackFetcher({
     const url = String(input);
     const method = String(init?.method || 'GET').toUpperCase();
     const ordinal = ++requestOrdinal;
+    if ((method !== 'GET' && method !== 'HEAD') || !isLinuxDoRequestUrl(url)) return defaultFetcher(input, init);
+    const target = new URL(url);
     // Credit owns its request deadline and visible verification.
-    if (
-      (method !== 'GET' && method !== 'HEAD') ||
-      !isLinuxDoRequestUrl(url) ||
-      new URL(url).origin === LINUXDO_CREDIT_URL
-    )
-      return defaultFetcher(input, init);
-    const requestStartGeneration = readNetworkRuntimeGeneration();
+    if (target.origin === LINUXDO_CREDIT_URL) return defaultFetcher(input, init);
+    // Navigation can show a verification page, but /search needs XHR headers for JSON.
+    const needsSearchJson = target.origin + target.pathname === LINUXDO_SEARCH_URL;
+    const allowTransportFallback = () => method === 'GET' && !needsSearchJson && allowWebViewFallback(url, 'transport');
+    const requestStartGeneration = currentReadNetworkRuntimeGeneration();
     let direct: DirectRead;
     try {
-      direct = await fetchLinuxDoDirectly(defaultFetcher, url, init, method === 'GET', allowWebViewFallback);
+      direct = await fetchLinuxDoDirectly(defaultFetcher, url, init, method, allowTransportFallback());
     } catch (error) {
-      if (method !== 'GET' || init?.signal?.aborted || !allowWebViewFallback(url, 'transport')) throw error;
+      if (init?.signal?.aborted || !allowTransportFallback()) throw error;
       const intent = browserFetchIntentFromInit(init);
       const timeout = error instanceof LinuxDoDirectFetchTimeoutError;
       if (
@@ -225,11 +217,19 @@ export function createLinuxDoWebViewFallbackFetcher({
       detachAbort?.();
       void response.body?.cancel().catch(() => undefined);
       try {
-        return await fetchWebViewFallback(webViewFetcher, url, init, {
+        const fallback = await fetchWebViewFallback(webViewFetcher, url, init, {
           source: 'linuxdo',
           reason: 'verification_required',
           evidence: challenge
         });
+        if (
+          !needsSearchJson ||
+          !fallback.ok ||
+          !/^text\/html(?:\s*;|$)/i.test(fallback.headers.get('content-type')?.trim() ?? '')
+        )
+          return fallback;
+        // A regular search page cannot confirm that the original challenge was cleared.
+        void fallback.body?.cancel().catch(() => undefined);
       } catch (error) {
         const cause = normalizeDiagnosticReason(error);
         if (
@@ -243,8 +243,8 @@ export function createLinuxDoWebViewFallbackFetcher({
           (error instanceof LinuxDoHiddenBrowserFailureError && error.reason === 'content-too-large')
         )
           throw error;
-        throw Object.assign(new LinuxDoCloudflareError(response), challenge);
       }
+      throw Object.assign(new LinuxDoCloudflareError(), challenge);
     }
     if (response.ok) {
       registerForumReadResponseEvidence(init, response, {

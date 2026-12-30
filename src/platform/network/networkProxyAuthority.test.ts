@@ -1,13 +1,17 @@
 import { setImmediate } from 'node:timers/promises';
-import { describe, expect, it, vi } from 'vitest';
+import { NativeModules } from 'react-native';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerAppNetworkProxy, restoreBackgroundNetworkProxy } from './networkProxyAuthority';
 
 const io = vi.hoisted(() => ({
   read: vi.fn<() => Promise<string | null>>(),
+  system: vi.fn<() => Promise<string>>(async () => 'wifi'),
   apply: vi.fn<(profile: unknown) => Promise<{ ok: boolean }>>()
 }));
 vi.mock('expo-secure-store', () => ({ getItemAsync: io.read }));
-vi.mock('react-native', () => ({ NativeModules: { NetworkProxyModule: { applyProxy: io.apply } } }));
+vi.mock('react-native', () => ({
+  NativeModules: { NetworkProxyModule: { applyProxy: io.apply, getSystemNetworkType: io.system } }
+}));
 
 const events = ['register A', 'register B', 'release A', 'release B', 'restore', 'disk'] as const;
 type Event = (typeof events)[number];
@@ -43,12 +47,67 @@ function expectedEffects(prefix: readonly Event[]): string[] {
 }
 
 describe('background network proxy authority', () => {
+  beforeEach(() => {
+    io.read.mockReset();
+    io.apply.mockReset();
+    io.system.mockReset();
+  });
+
   it('applies the selected DoH endpoint on a headless start', async () => {
     const endpoint = 'https://resolver.example/dns-query';
     io.read.mockResolvedValueOnce(JSON.stringify({ enabled: false, activeId: null, profiles: [], dohUrl: endpoint }));
     io.apply.mockResolvedValueOnce({ ok: true });
     await restoreBackgroundNetworkProxy(() => undefined);
     expect(io.apply).toHaveBeenLastCalledWith({ protocol: 'doh', endpoint });
+  });
+
+  it('keeps older bridges without network queries and explicit forced DoH usable', async () => {
+    const endpoint = 'https://resolver.example/dns-query';
+    const settings = { enabled: false, activeId: null, profiles: [], dohUrl: endpoint };
+    const previous = NativeModules.NetworkProxyModule;
+    const applyProxy = vi.fn(async () => ({ ok: true }));
+    const unavailable = () => {
+      throw new Error('bridge unavailable');
+    };
+    try {
+      NativeModules.NetworkProxyModule = { applyProxy };
+      io.read.mockResolvedValueOnce(JSON.stringify(settings));
+      await restoreBackgroundNetworkProxy(() => undefined);
+      NativeModules.NetworkProxyModule = { applyProxy, getSystemNetworkState: unavailable };
+      io.read.mockResolvedValueOnce(JSON.stringify({ ...settings, forceDoh: true }));
+      await restoreBackgroundNetworkProxy(() => undefined);
+      io.read.mockResolvedValueOnce(JSON.stringify(settings));
+      await expect(restoreBackgroundNetworkProxy(() => undefined)).rejects.toThrow(/VPN/);
+      const route = { protocol: 'doh', endpoint };
+      expect(applyProxy.mock.calls).toEqual([[route], [route]]);
+    } finally {
+      NativeModules.NetworkProxyModule = previous;
+    }
+  });
+
+  it('honors VPN priority, forced DoH, and independent ECH addresses on a headless start', async () => {
+    const dns = { name: '解析', url: 'https://dns.example/', seeds: ['1.1.1.1'] };
+    const ech = { name: '配置', url: 'https://ech.example/', seeds: ['8.8.8.8'] };
+    const route = { protocol: 'doh', endpoint: dns.url, seeds: dns.seeds, echEndpoint: ech.url, echSeeds: ech.seeds };
+    const state = {
+      enabled: false,
+      activeId: null,
+      profiles: [],
+      dohUrl: dns.url,
+      echUrl: ech.url,
+      dohServices: [dns, ech]
+    };
+    for (const [network, forceDoh, expected] of [
+      ['wifi', false, route],
+      ['vpn', false, null],
+      ['vpn', true, route]
+    ] as const) {
+      io.read.mockResolvedValueOnce(JSON.stringify({ ...state, forceDoh }));
+      io.system.mockResolvedValue(network);
+      io.apply.mockResolvedValueOnce({ ok: true });
+      await restoreBackgroundNetworkProxy(() => undefined);
+      expect(io.apply).toHaveBeenLastCalledWith(expected);
+    }
   });
 
   it('uses only the current owner across every order of two app lifetimes and one settings read', async () => {

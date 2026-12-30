@@ -21,7 +21,7 @@ import {
 } from '@/platform/media/imageRequestSource';
 import { playerLoadDiagnosticAttempt } from '@/platform/media/mediaPlaybackDiagnostics';
 import {
-  MediaPlaybackSession,
+  type MediaPlaybackSession,
   type MediaPlaybackHandle,
   useMediaPlaybackSession
 } from '@/platform/media/mediaPlaybackSession';
@@ -31,12 +31,11 @@ import {
 } from '@/platform/network/networkProxy';
 import {
   currentReadNetworkRuntimeGeneration,
-  getReadNetworkRuntimeSnapshot,
-  useReadNetworkRuntimeSnapshot,
-  type ReadNetworkRuntimeSnapshot
+  useGlobalReadNetworkRuntimeGeneration
 } from '@/platform/network/readNetworkRuntime';
 import { type ReaderTheme } from '@/ui/theme/tokens';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { UNMANAGED_MEDIA_ADMISSION, type ForumContentMediaAdmission } from './mediaAdmission';
 import { DEFAULT_VIDEO_ASPECT_RATIO, videoStyles as styles } from './styles';
 
 const VIDEO_TIME_UPDATE_INTERVAL_SECONDS = 1;
@@ -53,25 +52,6 @@ function videoAspectRatio(size: { height?: number; width?: number } | null | und
     ? Math.max(MIN_VIDEO_ASPECT_RATIO, width / height)
     : DEFAULT_VIDEO_ASPECT_RATIO;
 }
-
-export type ForumContentMediaAdmission = {
-  rowKey?: string;
-  admitted: boolean;
-  attemptId: string;
-  failure: 'error' | 'timeout' | null;
-  progress: (value: number) => void;
-  retry: () => void;
-  settle: (outcome: 'displayed' | 'error') => void;
-};
-
-const UNMANAGED_MEDIA_ADMISSION: ForumContentMediaAdmission = {
-  admitted: true,
-  attemptId: 'unmanaged',
-  failure: null,
-  progress: () => undefined,
-  retry: () => undefined,
-  settle: () => undefined
-};
 
 export type ForumContentMediaSource = {
   contentType?: 'hls';
@@ -132,7 +112,7 @@ class VideoRuntimeLease {
     readonly key: string,
     private generation: number,
     private profile: ForumContentMediaSource,
-    private admission: ForumContentMediaAdmission,
+    private admission: Pick<ForumContentMediaAdmission, 'rowKey' | 'settle'>,
     private session: MediaPlaybackSession,
     private publish: Dispatch<SetStateAction<VideoRuntimeLeaseSnapshot | null>>,
     private retryGeneration: (generation: number) => void
@@ -177,7 +157,7 @@ class VideoRuntimeLease {
         return;
       }
       if (!lease?.retained) {
-        const currentGeneration = lease?.generation ?? getReadNetworkRuntimeSnapshot().generation;
+        const currentGeneration = lease?.generation ?? currentReadNetworkRuntimeGeneration();
         if (
           Number.isSafeInteger(currentGeneration) &&
           currentGeneration >= 0 &&
@@ -283,7 +263,7 @@ export function ForumContentVideo({ admission = UNMANAGED_MEDIA_ADMISSION, ...pr
   return admission.attemptId === 'unmanaged' ? (
     <UnmanagedForumContentVideo admission={admission} {...props} />
   ) : (
-    <ForumContentVideoRuntime admission={admission} runtimeSnapshot={null} {...props} />
+    <ForumContentVideoRuntime admission={admission} runtimeGeneration={null} {...props} />
   );
 }
 
@@ -291,8 +271,8 @@ function UnmanagedForumContentVideo({
   admission,
   ...props
 }: ForumContentVideoProps & { admission: ForumContentMediaAdmission }) {
-  const runtimeSnapshot = useReadNetworkRuntimeSnapshot();
-  return <ForumContentVideoRuntime admission={admission} runtimeSnapshot={runtimeSnapshot} {...props} />;
+  const runtimeGeneration = useGlobalReadNetworkRuntimeGeneration();
+  return <ForumContentVideoRuntime admission={admission} runtimeGeneration={runtimeGeneration} {...props} />;
 }
 
 function ForumContentVideoRuntime({
@@ -303,25 +283,21 @@ function ForumContentVideoRuntime({
   nodeSeekMediaUserAgent,
   poster,
   referrerPolicy,
-  runtimeSnapshot,
+  runtimeGeneration,
   src,
   theme
 }: ForumContentVideoProps & {
   admission: ForumContentMediaAdmission;
-  runtimeSnapshot: ReadNetworkRuntimeSnapshot | null;
+  runtimeGeneration: number | null;
 }) {
   const retryRuntimeGeneration =
-    runtimeSnapshot && mediaContext.contentSource ? currentReadNetworkRuntimeGeneration(mediaContext.contentSource) : 0;
-  const [playerGeneration, setPlayerGeneration] = useState(() => getReadNetworkRuntimeSnapshot().generation);
+    runtimeGeneration !== null && mediaContext.contentSource
+      ? currentReadNetworkRuntimeGeneration(mediaContext.contentSource)
+      : 0;
+  const [playerGeneration, setPlayerGeneration] = useState(() => currentReadNetworkRuntimeGeneration());
   const [runtimeLease, setRuntimeLease] = useState<VideoRuntimeLeaseSnapshot | null>(null);
-  const routePlayback = useMediaPlaybackSession();
-  const [fallbackPlayback] = useState(() => new MediaPlaybackSession());
-  const playback = routePlayback || fallbackPlayback;
+  const playback = useMediaPlaybackSession();
   const currentPlayback = useCommittedRef(playback);
-  useEffect(() => {
-    fallbackPlayback.updateGate(true);
-    return () => fallbackPlayback.dispose();
-  }, [fallbackPlayback]);
   const leaseKey = JSON.stringify([
     admission.attemptId,
     admission.rowKey,
@@ -365,7 +341,7 @@ function ForumContentVideoRuntime({
     }
     if (acquiredAttempt.current !== admission.attemptId) {
       acquiredAttempt.current = admission.attemptId;
-      const generation = getReadNetworkRuntimeSnapshot().generation;
+      const generation = currentReadNetworkRuntimeGeneration();
       if (generation !== playerGeneration) {
         setPlayerGeneration(generation);
         return undefined;
@@ -375,31 +351,40 @@ function ForumContentVideoRuntime({
       leaseKey,
       playerGeneration,
       request.current,
-      admission,
+      { rowKey: admission.rowKey, settle: admission.settle },
       currentPlayback.current,
       setRuntimeLease,
       setPlayerGeneration
     );
     void owner.start();
     return () => owner.retire();
-  }, [admission.admitted, admission.attemptId, admission.settle, currentPlayback, leaseKey, playerGeneration, request]);
+  }, [
+    admission.admitted,
+    admission.attemptId,
+    admission.rowKey,
+    admission.settle,
+    currentPlayback,
+    leaseKey,
+    playerGeneration,
+    request
+  ]);
 
   useEffect(() => {
-    if (!runtimeSnapshot || runtimeSnapshot.generation <= playerGeneration) return;
+    if (runtimeGeneration === null || runtimeGeneration <= playerGeneration) return;
     // The network runtime already remembers each source's latest generation.
     // A healthy player keeps its retained generation, even while buffering.
     const retrySource =
       retryRuntimeGeneration > playerGeneration &&
       (playerStatus === 'error' ||
         (!retained?.reachedReady && (playerStatus === 'idle' || playerStatus === 'loading')));
-    if (currentLease?.status === 'failed' || retrySource) setPlayerGeneration(runtimeSnapshot.generation);
+    if (currentLease?.status === 'failed' || retrySource) setPlayerGeneration(runtimeGeneration);
   }, [
     currentLease?.status,
     playerGeneration,
     playerStatus,
     retained?.reachedReady,
     retryRuntimeGeneration,
-    runtimeSnapshot
+    runtimeGeneration
   ]);
 
   const presentation = videoPresentation?.owner === renderingLease ? videoPresentation : null;
@@ -438,7 +423,7 @@ function ForumContentVideoRuntime({
           onPresentation={handlePresentation}
         />
       )}
-      {!admission.admitted && admission.failure ? (
+      {!admission.admitted && admission.failure && admission.canRetry ? (
         <Pressable
           accessibilityLabel="视频加载失败，点按重试"
           accessibilityRole="button"
@@ -447,9 +432,9 @@ function ForumContentVideoRuntime({
         >
           <Text style={{ color: theme.muted }}>视频加载失败，点按重试</Text>
         </Pressable>
-      ) : loading || failed ? (
+      ) : loading || failed || admission.failure ? (
         <View pointerEvents="none" style={styles.videoState}>
-          {failed ? (
+          {failed || admission.failure ? (
             <Text style={{ color: theme.muted }}>视频加载失败</Text>
           ) : (
             <ActivityIndicator color={theme.primary} />

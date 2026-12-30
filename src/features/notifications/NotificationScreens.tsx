@@ -110,7 +110,7 @@ export const NotificationsScreen = memo(function NotificationsScreen({
   historyNotices = {},
   items,
   loading,
-  markAllBusy,
+  sourceAvailable,
   pagination = {},
   refreshing,
   sessions,
@@ -122,7 +122,7 @@ export const NotificationsScreen = memo(function NotificationsScreen({
   onItemPress,
   onLoadMore,
   onLoginSource,
-  onMarkAll,
+  markAll,
   onRefresh,
   onRetryAccountStatus,
   onRetrySource
@@ -141,7 +141,7 @@ export const NotificationsScreen = memo(function NotificationsScreen({
   historyNotices?: Partial<Record<NotificationSource, string>>;
   items: ForumNotification[];
   loading: boolean;
-  markAllBusy: boolean;
+  sourceAvailable: boolean;
   pagination?: Partial<Record<NotificationSource, 'more' | 'complete'>>;
   refreshing: boolean;
   sessions: SiteSessionViewModels;
@@ -153,7 +153,7 @@ export const NotificationsScreen = memo(function NotificationsScreen({
   onItemPress: (item: ForumNotification) => void;
   onLoadMore: () => void;
   onLoginSource: (source: NotificationSource) => void;
-  onMarkAll: () => void;
+  markAll?: { source: Exclude<NotificationSource, 'yaohuo'>; busy: boolean; onPress: () => void };
   onRefresh: () => void;
   onRetryAccountStatus: () => void;
   onRetrySource: (source: NotificationSource) => void;
@@ -206,17 +206,15 @@ export const NotificationsScreen = memo(function NotificationsScreen({
   const accountSites = selectedSources
     .filter((candidate) => !activeSources.includes(candidate) && !errors[candidate])
     .map((site) => {
-      const { identityTrust, isVerifying } = sessions[site];
-      const state = isVerifying || identityTrust === 'confirmed' ? 'pending' : identityTrust;
+      const { identityTrust, isVerifying, restoredAccountPending } = sessions[site];
+      const state = restoredAccountPending || isVerifying || identityTrust === 'confirmed' ? 'pending' : identityTrust;
       return { site, state };
     });
-  const sourceAvailable = source === 'all' ? activeSources.length > 0 : activeSources.includes(source);
   const onlyAccountSites = !sourceAvailable && !hasErrors && accountSites.length > 0;
   const sourceUnknown = onlyAccountSites && accountSites.every(({ state }) => state === 'unknown');
   const sourcePending = onlyAccountSites && accountSites.every(({ state }) => state === 'pending');
   const showAccountSites = accountSites.length > 0 && !sourceUnknown && !sourcePending;
   const noEnabledSources = enabledSources.length === 0;
-  const showMarkAll = source !== 'all' && source !== 'yaohuo' && sourceAvailable && categoryId === categories[0]?.id;
   const emptyList = visibleItems.length === 0;
   const result = emptyList ? (hasErrors ? 'error' : 'empty') : hasErrors ? 'partial' : 'data';
   const outcome = loading ? undefined : noEnabledSources ? 'sources' : sourceAvailable ? result : 'auth';
@@ -241,7 +239,8 @@ export const NotificationsScreen = memo(function NotificationsScreen({
         />
       );
     }
-    const pageTitle = hasMore ? '当前页没有匹配消息' : unreadOnly ? '暂无未读消息' : '暂无消息';
+    const incomplete = source === 'all' && selectedSources.some((candidate) => historyNotices[candidate]);
+    const pageTitle = hasMore || incomplete ? '当前页没有匹配消息' : unreadOnly ? '暂无未读消息' : '暂无消息';
     const title = noEnabledSources ? '尚未启用内容源' : sourceAvailable ? pageTitle : '账号尚未就绪';
     const chatDirectory =
       source === 'linuxdo' && categoryId === 'chat'
@@ -381,14 +380,14 @@ export const NotificationsScreen = memo(function NotificationsScreen({
               onValueChange={onChangeUnreadOnly}
             />
           </View>
-          {showMarkAll ? (
+          {markAll ? (
             <AppButton
               testID="notification-mark-all"
-              accessibilityLabel={`将 ${sourceCatalog[source].label} 全部标记为已读`}
+              accessibilityLabel={`将 ${sourceCatalog[markAll.source].label} 全部标记为已读`}
               label="全部已读"
               variant="primary"
-              loading={markAllBusy}
-              onPress={onMarkAll}
+              loading={markAll.busy}
+              onPress={markAll.onPress}
             />
           ) : null}
         </View>
@@ -442,7 +441,6 @@ export const NotificationsScreen = memo(function NotificationsScreen({
                   compact
                   variant="ghost"
                   loading={fetchingMore}
-                  disabled={fetchingMore}
                   label={fetchingMore ? '加载中' : '继续加载消息'}
                   accessibilityLabel="继续加载消息"
                   onPress={onLoadMore}

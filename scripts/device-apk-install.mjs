@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseInstalledBaseApkPath, parseRetainedInstallation } from './adb-runtime.mjs';
+import { withCandidate } from './android-artifact.mjs';
 import { aapt2FromApkSigner, deviceApkSignerSha256, findApkSignerJar, parseApkBadging } from './device-apk-signer.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 
@@ -64,6 +65,20 @@ export function assertSameInstalledApk(actual, expected, pkg = '') {
   if (!actual) throw installationChange('Expected installation disappeared', pkg);
   assertRetainedInstallation(actual, expected, pkg);
   if (actual.apkSha256 !== expected.apkSha256) throw installationChange('Installed APK SHA-256 mismatch', pkg);
+}
+
+// A batch must also stop when the next identity cannot be read, even if the last case passed.
+export function recheckInstalledDeviceApk(adb, pkg, expected) {
+  try {
+    const current = readInstalledDeviceApk(adb, pkg);
+    assertSameInstalledApk(current, expected, pkg);
+    return current;
+  } catch (cause) {
+    throw new Error(
+      `BLOCKED_BY_ENV：Installation identity changed or unavailable (UID / firstInstallTime / APK SHA-256) for ${pkg}`,
+      { cause }
+    );
+  }
 }
 
 export function readIsolatedDeviceApk(adb, pkg) {
@@ -138,4 +153,17 @@ export function installDeviceApk({
   const after = readInstalledDeviceApk(adb, pkg, '后');
   assertSameInstalledApk(after, { ...(before ?? after), apkSha256: candidate.apkSha256 });
   return { ...after, certificate: candidate.certificate };
+}
+
+/**
+ * Bind the preflight build receipt, signer inspection and device install to one APK.
+ * @param {string} root
+ * @param {{ sha256: string }} artifact
+ * @param {Omit<Parameters<typeof installDeviceApk>[0], 'candidateSha256' | 'install'>} options
+ */
+export function installCheckedDeviceApk(root, artifact, options) {
+  const { sha256 } = artifact;
+  return withCandidate(root, options.apk, sha256, (apk) =>
+    installDeviceApk({ ...options, apk, candidateSha256: sha256 })
+  );
 }

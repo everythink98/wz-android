@@ -1,4 +1,4 @@
-import { useCallback, useState, type SetStateAction } from 'react';
+import { useCallback, useState } from 'react';
 import type { ReadingFilter } from '@/domain/forum/feed';
 import { defaultFeedFilterFor, defaultFeedFilters, shouldUseFeedFilter } from '@/domain/forum/feedOptions';
 import type { FeedFilterState, FeedSource, NodeSeekFeedFilter, SourceFeedFilter } from '@/domain/forum/models';
@@ -68,11 +68,8 @@ export function useFeedSelection(layout: string) {
     },
     [selectedCategory, visit]
   );
-  const setReadingFilter = useCallback((next: SetStateAction<ReadingFilter>) => {
-    setSelection((current) => {
-      const readingFilter = typeof next === 'function' ? next(current.readingFilter) : next;
-      return current.readingFilter === readingFilter ? current : { ...current, readingFilter };
-    });
+  const setReadingFilter = useCallback((readingFilter: ReadingFilter) => {
+    setSelection((current) => (current.readingFilter === readingFilter ? current : { ...current, readingFilter }));
   }, []);
   return {
     ...selection,

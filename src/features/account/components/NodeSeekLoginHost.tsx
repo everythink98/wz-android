@@ -1,11 +1,12 @@
 import { type RefObject, useCallback, useEffect, useRef, useState } from 'react';
 import { View } from 'react-native';
-import { WebView, type WebViewMessageEvent } from 'react-native-webview';
+import type { WebView, WebViewMessageEvent } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
-import { LOGIN_FORM_ADAPTERS } from '@/domain/session/loginFormAdapters';
+import { LOGIN_FORM_ADAPTERS } from '../loginFormAdapters';
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import { NODESEEK_URL } from '@/domain/forum/sourceUrls';
-import { NODESEEK_LOGIN_PROBE_SCRIPT } from '@/platform/network/loginWebViewScripts';
+import { NODESEEK_LOGIN_PROBE_SCRIPT } from '@/sources/loginWebViewScripts';
 import { KeyRound, LogOut, RefreshCw, ShieldCheck } from 'lucide-react-native';
 import { LoginWebViewAction, LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
 import type { AccountHostStyles } from '../accountHostStyles';
@@ -159,7 +160,8 @@ export function NodeSeekLoginHost({
     >
       {visible && !webViewBlockMessage && !page.needsRemount ? (
         <View style={styles.flex} pointerEvents={checking ? 'none' : 'auto'}>
-          <WebView
+          <AppWebView
+            intent={{ purpose: 'login', site: 'nodeseek' }}
             userAgent={userAgent || undefined}
             style={styles.webView}
             key={`nodeseek-login-${page.key}`}

@@ -6,16 +6,14 @@ export type ReanimatedMockOptions = {
   base?: 'actual' | 'mock';
   directRunners?: boolean | { runOnJS?: (...args: any[]) => any; runOnUI?: (...args: any[]) => any };
   noopReaction?: boolean;
-  onCreateSharedValue?: (sharedValue: { value: any }) => void;
   overrides?: ReanimatedModule;
   plainComponents?: boolean;
-  sharedValue?: 'none' | 'ref' | 'setter' | 'actual-ref' | ((initialValue: any) => any);
+  sharedValue?: 'setter' | 'actual-ref' | ((initialValue: any) => any);
   trackAnimatedReactions?: {
-    initialPrevious?: unknown;
     refPrevious?: boolean;
     register: (run: () => void) => () => void;
   };
-  trackAnimatedStyles?: Set<() => Record<string, unknown>> | (() => Set<() => Record<string, unknown>>);
+  trackAnimatedStyles?: () => Set<() => Record<string, unknown>>;
   useEvent?: boolean | ((handler: (event: any) => void, names?: string[], rebuild?: boolean) => any);
 };
 
@@ -36,16 +34,7 @@ export function createReanimatedMock(options: ReanimatedMockOptions = {}) {
     };
   }
 
-  if (options.sharedValue === 'ref') {
-    result.useSharedValue = <Value>(initialValue: Value) => {
-      const ref = ReactModule.useRef<{ value: Value } | null>(null);
-      if (!ref.current) {
-        ref.current = { value: initialValue };
-        options.onCreateSharedValue?.(ref.current);
-      }
-      return ref.current;
-    };
-  } else if (options.sharedValue === 'setter') {
+  if (options.sharedValue === 'setter') {
     result.useSharedValue = <Value>(initialValue: Value) => {
       const ref = ReactModule.useRef<{ value: Value; get: () => Value; set: (next: Value) => void } | null>(null);
       if (!ref.current) {
@@ -58,7 +47,6 @@ export function createReanimatedMock(options: ReanimatedMockOptions = {}) {
             this.value = next;
           }
         };
-        options.onCreateSharedValue?.(ref.current);
       }
       return ref.current;
     };
@@ -69,10 +57,7 @@ export function createReanimatedMock(options: ReanimatedMockOptions = {}) {
     const createValue = options.sharedValue;
     result.useSharedValue = <Value>(initialValue: Value) => {
       const ref = ReactModule.useRef<any>(null);
-      if (!ref.current) {
-        ref.current = createValue(initialValue);
-        options.onCreateSharedValue?.(ref.current);
-      }
+      if (!ref.current) ref.current = createValue(initialValue);
       return ref.current;
     };
   }
@@ -92,10 +77,7 @@ export function createReanimatedMock(options: ReanimatedMockOptions = {}) {
   }
 
   if (options.trackAnimatedStyles) {
-    const getTracked =
-      typeof options.trackAnimatedStyles === 'function'
-        ? options.trackAnimatedStyles
-        : () => options.trackAnimatedStyles as Set<() => Record<string, unknown>>;
+    const getTracked = options.trackAnimatedStyles;
     result.useAnimatedStyle = (factory: () => Record<string, unknown>) => {
       const latest = ReactModule.useRef(factory);
       latest.current = factory;
@@ -114,11 +96,11 @@ export function createReanimatedMock(options: ReanimatedMockOptions = {}) {
   if (options.noopReaction) {
     result.useAnimatedReaction = () => {};
   } else if (options.trackAnimatedReactions) {
-    const { register, initialPrevious = null, refPrevious = true } = options.trackAnimatedReactions;
+    const { register, refPrevious = true } = options.trackAnimatedReactions;
     result.useAnimatedReaction = (prepare: () => unknown, react: (value: unknown, previous: unknown) => void) => {
-      const previousRef = ReactModule.useRef<unknown>(initialPrevious);
+      const previousRef = ReactModule.useRef<unknown>(null);
       ReactModule.useEffect(() => {
-        let localPrevious = initialPrevious;
+        let localPrevious: unknown = null;
         const run = () => {
           const value = prepare();
           const prev = refPrevious ? previousRef.current : localPrevious;

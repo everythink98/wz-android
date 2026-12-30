@@ -8,7 +8,7 @@ import {
   type LucideIcon
 } from 'lucide-react-native';
 import { Text, View } from 'react-native';
-import type { StoreOrder } from '@/domain/store/commerce';
+import { storeOrderStatus, type StoreOrder } from '@/domain/store/commerce';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createOrderStyles } from './orderStyles';
 
@@ -24,7 +24,7 @@ const icons: Record<string, LucideIcon> = {
 
 export function OrderStatus({ order, heading = false }: { order: StoreOrder; heading?: boolean }) {
   const { styles, theme } = useReaderThemeStyles(createOrderStyles);
-  const status = order.paymentConfirming ? 'paying' : order.displayStatus;
+  const { status, label } = storeOrderStatus(order);
   const Icon = icons[status] ?? ReceiptText;
   const muted = status === 'cancelled' || status === 'expired' || status === 'refunded';
   return (
@@ -35,7 +35,7 @@ export function OrderStatus({ order, heading = false }: { order: StoreOrder; hea
         accessibilityRole={heading ? 'header' : undefined}
         accessibilityLiveRegion={heading ? 'polite' : undefined}
       >
-        {order.statusLabel}
+        {label}
       </Text>
     </View>
   );

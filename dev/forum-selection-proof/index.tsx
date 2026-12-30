@@ -4,7 +4,7 @@ import { useRef, useState } from 'react';
 import { Button, Text, View, useWindowDimensions, type TextInstance } from 'react-native';
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { compileForumContent } from '@/domain/forum/topicContentSplit';
+import { compiledForumContent } from '../../tests/helpers/forumContent';
 import {
   TopicSelectionSurface,
   TopicSelectionRowProvider,
@@ -27,7 +27,7 @@ const rows = [
   text,
   key: `proof:${index}`,
   index,
-  selectionToken: compileForumContent({ html: `<pre>${text}</pre>`, role: 'opening', source: 'nodeseek' }).rows[0]!
+  selectionToken: compiledForumContent({ html: `<pre>${text}</pre>`, role: 'opening', source: 'nodeseek' }).rows[0]!
     .selectionToken
 }));
 const items = rows.map((row) => ({

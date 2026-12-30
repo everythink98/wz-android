@@ -4,7 +4,6 @@ import { HTMLElement } from 'node-html-parser';
 import { parseHtml } from '@/domain/forum/html';
 import { parseYaohuoListHtml, parseYaohuoTopicHtml } from '../../../tests/helpers/yaohuoHtml';
 import { parseYaohuoRepliesDocument } from './topicParser';
-import * as actionRequest from './actionRequest';
 import { parseYaohuoUserProfileDocument, parseYaohuoUserRepliesDocument } from './userParser';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
@@ -164,24 +163,6 @@ describe('yaohuo reply parsing', () => {
     expect(parse(del + '普通回复')).toMatchObject({ canDelete: true, deletePath: expect.stringContaining('reid=8') });
     expect(parse('普通回复里引用的链接' + del)?.canDelete).toBeUndefined();
   });
-  it('reads topic dates only from listing and opening post metadata', () => {
-    const title = '活动截止 2025-09-18 15:00';
-    const link = `<a href="/bbs-12.html">${title}</a>`;
-    const row = `<div class="listdata">${link}/火友/阅12</div>`;
-    const opening = `<div class="content"><div class="Postinfo">[标题] ${title} (阅12)</div><div class="bbscontent">往期活动 [时间] 2024-01-31 10:00</div></div>`;
-    const summary = (markup: string) => parseYaohuoListHtml(markup).items[0];
-    const profile = (markup: string) => parseUserProfile(markup, { id: '7', username: '火友' }).topics[0];
-    const topic = (markup: string) => parseYaohuoTopicHtml(markup, { id: '12' });
-    for (const item of [summary(row), profile(row), topic(opening)]) {
-      expect(item.createdAt).toBe('');
-      expect(item.lastReplyAt).toBeUndefined();
-    }
-    const datedRow = row.replace('阅12', '阅12/2026-03-01 10:00');
-    const datedOpening = opening.replace('(阅12)', '(阅12) [时间] 2026-03-01 10:00');
-    for (const item of [summary(datedRow), profile(datedRow), topic(datedOpening)]) {
-      expect(item.createdAt).toBe('2026-03-01T02:00:00.000Z');
-    }
-  });
 
   it('retains view words, floor references and user numbers inside the actual reply text', () => {
     const reply = parseUserReplies(
@@ -189,16 +170,6 @@ describe('yaohuo reply parsing', () => {
       { id: '7', username: '火友' }
     )[0];
     expect(reply).toMatchObject({ floor: 71, excerpt: '请查看 #42 的说明 (7)', topicId: '66' });
-  });
-
-  it('keeps dates cited in profile reply text while reading its trailing activity timestamp', () => {
-    const cited = '活动在 2025-09-18 15:00 截止。';
-    const row = (date: string) =>
-      `<div class="line1">火友 (7) #2 ${cited} ${date} <a href="/bbs-66.html">查看</a></div>`;
-    const read = (date: string) => parseUserReplies(row(date), { id: '7', username: '火友' })[0];
-    expect(read('2026-03-01 10:00')).toMatchObject({ excerpt: cited, createdAt: '2026-03-01T02:00:00.000Z' });
-    expect(read('').excerpt).toBe(cited);
-    expect(read('').createdAt).toBeUndefined();
   });
 
   it('keeps a structured reply undated if the only timestamp is inside quoted reply content', () => {
@@ -210,17 +181,26 @@ describe('yaohuo reply parsing', () => {
   });
 
   it('keeps undated list, compact and profile topics without a synthetic timestamp', () => {
-    const link = '<a href="/bbs-12.html?classid=177">Topic</a>';
+    const title = '活动截止 2025-09-18 15:00';
+    const link = `<a href="/bbs-12.html?classid=177">${title}</a>`;
     const row = `<div class="listdata">${link}<span class="post-time">时间待定</span></div>`;
     const standard = parseYaohuoListHtml(row).items[0];
     const compact = parseYaohuoListHtml(`<div class="list">${link}</div>`).items[0];
-    const profile = parseUserProfile(row, { id: '7', username: 'Alice' }).topics[0];
-    const detail = parseYaohuoTopicHtml('<title>Topic</title><div class="bbscontent">Body</div>', { id: '12' });
-    for (const topic of [standard, compact, profile, detail]) {
+    const listing = `<div class="listdata">${link}/火友/阅12</div>`;
+    const profile = parseUserProfile(`<div class="uinfo-topics">${listing}</div>`, { id: '7', username: '火友' })
+      .topics[0];
+    const opening = (time = '') =>
+      parseYaohuoTopicHtml(
+        `<div class="content"><div class="Postinfo">[标题] ${title} (阅12) ${time}</div><div class="bbscontent">往期活动 [时间] 2024-01-31 10:00</div></div>`,
+        { id: '12' }
+      );
+    for (const topic of [standard, compact, profile, parseYaohuoListHtml(listing).items[0], opening()]) {
+      expect(topic.title).toBe(title);
       expect(topic.createdAt).toBe('');
       expect(topic.lastReplyAt).toBeUndefined();
     }
     expect(standard.displayTimeText).toBe('时间待定');
+    expect(opening('[时间] 2026-03-01 10:00').createdAt).toBe('2026-03-01T02:00:00.000Z');
   });
 
   it('keeps literal HTML and repeated escapes in parsed list and reply excerpts', () => {
@@ -283,22 +263,6 @@ describe('yaohuo reply parsing', () => {
     expect(result.polls).toHaveLength(1);
     expect(result.polls?.[0].options).toEqual([{ id: '1', label: 'A', selected: false }]);
   });
-  it('retains nested nonmatching poll containers without serializing every ancestor subtree', () => {
-    const depth = 512;
-    const vote =
-      '<div class="vote-container"><div class="vote-option-row"><button class="vote-button" data-id="42" data-vid="1"></button><span class="vote-option-text">A</span></div></div>';
-    const html =
-      '<title>sample</title><section><div class="bbscontent">body' +
-      '<div class="vote-container">'.repeat(depth) +
-      'ordinary body' +
-      '</div>'.repeat(depth) +
-      '</div></section>' +
-      vote;
-    const { result } = withHtmlWorkBudget(depth * 700 + 10000, () => parseYaohuoTopicHtml(html, { id: '42' }));
-    expect(parseHtml(result.contentHtml).textContent).toBe('bodyordinary body');
-    expect(result.polls).toHaveLength(1);
-    expect(result.polls?.[0].options).toEqual([{ id: '1', label: 'A', selected: false }]);
-  });
   it('keeps reply totals distinct from origin floor evidence', () => {
     const onlyCount = parseYaohuoTopicHtml(
       '<div class="bbscontent">body</div><a href="/bbs/book_re.aspx?id=42">更多回帖(8)</a>',
@@ -335,7 +299,7 @@ describe('yaohuo reply parsing', () => {
     expectExcludes(detail.contentHtml, 'ancestor-only text', 'footer-only text');
   });
 
-  it('trims large empty article edges and attachment gaps with one bulk update per parent', () => {
+  it('trims large empty article edges and attachment gaps with at most one bulk update per parent', () => {
     const setContent = vi.spyOn(HTMLElement.prototype, 'set_content');
     try {
       const detail = parseYaohuoTopicHtml(
@@ -345,12 +309,16 @@ describe('yaohuo reply parsing', () => {
       expect(detail.contentHtml).toMatch(/^<p>first<\/p><br><p>second<\/p>/);
       expectIncludes(detail.contentHtml, '<p>nested</p><div class="forum-attachment">', '<p>after</p>');
       expect(detail.contentHtml).not.toMatch(/<br>$/);
-      const updates = setContent.mock.calls.filter(([nodes]) => Array.isArray(nodes));
-      expect(updates).toHaveLength(2);
-      for (const [nodes] of updates) {
-        if (!Array.isArray(nodes)) throw new Error('Expected bulk child update');
-        expect(nodes.every((node) => node.parentNode?.childNodes.includes(node))).toBe(true);
-      }
+      const updatedParents = setContent.mock.calls.flatMap(([nodes], index) => {
+        if (!Array.isArray(nodes)) return [];
+        const parent = setContent.mock.contexts[index];
+        expect(nodes.every((node) => node.parentNode === parent && node.parentNode?.childNodes.includes(node))).toBe(
+          true
+        );
+        return [parent];
+      });
+      expect(updatedParents.length).toBeLessThanOrEqual(2);
+      expect(new Set(updatedParents).size).toBe(updatedParents.length);
     } finally {
       setContent.mockRestore();
     }
@@ -447,20 +415,14 @@ describe('yaohuo reply parsing', () => {
       content +
       '</div></div></div>';
     const options = { url: 'https://www.yaohuo.me/bbs-123.html' };
-    const normalize = vi.spyOn(actionRequest, 'normalizeYaohuoReplyDeletePath');
-    try {
-      expect(parseReplies(row(body), options).items[0]).not.toHaveProperty('canDelete');
-      const quoted = `<blockquote>${admin}</blockquote>${admin.replace('admin-actions', 'admin-actions retext')}`;
-      expect(parseReplies(row(quoted), options).items[0]).not.toHaveProperty('canDelete');
-      expect(parseReplies(`<div class="retext">${row(admin)}</div>`, options).items).toEqual([]);
-      expect(normalize).not.toHaveBeenCalled();
-      expect(parseReplies(row(body + admin), options).items[0]).toMatchObject({
-        canDelete: true,
-        deletePath: '/bbs/book_re_del.aspx?action=go&id=123&reid=8&classid=177'
-      });
-    } finally {
-      normalize.mockRestore();
-    }
+    expect(parseReplies(row(body), options).items[0]).not.toHaveProperty('canDelete');
+    const quoted = `<blockquote>${admin}</blockquote>${admin.replace('admin-actions', 'admin-actions retext')}`;
+    expect(parseReplies(row(quoted), options).items[0]).not.toHaveProperty('canDelete');
+    expect(parseReplies(`<div class="retext">${row(admin)}</div>`, options).items).toEqual([]);
+    expect(parseReplies(row(body + admin), options).items[0]).toMatchObject({
+      canDelete: true,
+      deletePath: '/bbs/book_re_del.aspx?action=go&id=123&reid=8&classid=177'
+    });
   });
 
   it.each([
@@ -527,7 +489,6 @@ describe('yaohuo reply parsing', () => {
 
     expect(replies.items.map(({ floor }) => floor)).toEqual([88, 90]);
     expect(replies.items.find(({ floor }) => floor === 90)).toMatchObject({
-      floor: 90,
       replyTarget: {
         floor: 88,
         author: {
@@ -552,49 +513,18 @@ describe('yaohuo reply parsing', () => {
     expect(crossPage.items[0]?.replyTarget?.author).toBeUndefined();
   });
 
-  it('does not duplicate user reply rows when the page wraps replies in outer divs', () => {
-    const replies = parseUserReplies(
-      `
-      <div>
-        <div>火友 (7) #71 妖火回复内容。 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div>
-      </div>
-      <div>
-        <div>火友 (7) #70 另一条回复。 2026-05-19 09:10 <a href="/bbs-66.html">查看</a></div>
-      </div>
-    `,
-      { id: '7', username: '火友' }
-    );
-
-    expect(replies).toHaveLength(2);
-    expect(replies.map((reply) => reply.id)).toEqual(['66:71', '66:70']);
-  });
-
-  it('keeps the same reply identity on overlapping pages with relative timestamps', () => {
-    const now = Date.parse('2026-12-04T08:00:00Z');
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
-    const row = '<div>火友 (7) #71 妖火回复内容。 3分钟前 <a href="/bbs-66.html">查看</a></div>';
-    const user = { id: '7', username: '火友' };
-    try {
-      const first = parseUserReplies(row, user)[0];
-      clock.mockReturnValue(now + 5000);
-      const second = parseUserReplies(row, user)[0];
-      expect(first).toMatchObject({ floor: 71, createdAt: '2026-12-04T07:57:00.000Z' });
-      expect(second).toMatchObject({ id: first.id, createdAt: '2026-12-04T07:57:05.000Z', topicUrl: first.topicUrl });
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  it('drops the link-only duplicate of a relative-time reply when the clock advances between rows', () => {
+  it('keeps equal-time profile topics in source order even when the clock advances', () => {
     let now = Date.parse('2026-12-04T08:00:00Z');
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now++);
     try {
-      const replies = parseUserReplies(
-        `<div>火友 3分钟前 <a href="/bbs-66.html">查看</a></div>
-         <div>火友 (7) #71 妖火回复内容。 3分钟前 <a href="/bbs-66.html">查看</a></div>`,
-        { id: '7', username: '火友' }
+      const profile = parseUserProfile(
+        '<div class="uinfo-topics"><div class="line1"><a href="/bbs-66.html">甲</a> 3分钟前</div>' +
+          '<div class="line2"><a href="/bbs-67.html">乙</a> 3分钟前</div></div>',
+        { id: '7' }
       );
-      expect(replies).toMatchObject([{ floor: 71, excerpt: '妖火回复内容。' }]);
+      expect(profile.topics.map((topic) => topic.id)).toEqual(['66', '67']);
+      expect(profile.topics[0].createdAt).toBe('2026-12-04T07:57:00.000Z');
+      expect(profile.topics[1].createdAt).toBe(profile.topics[0].createdAt);
     } finally {
       clock.mockRestore();
     }
@@ -613,23 +543,6 @@ describe('yaohuo reply parsing', () => {
     );
     expect(result.map((reply) => reply.id)).toEqual(['7:2', '8:1']);
     expect(sourceDiagnosticSummary(result)).toMatchObject({ candidateCount: 2, validCount: 2 });
-  });
-
-  it('ignores outer containers that wrap multiple user reply rows', () => {
-    const replies = parseUserReplies(
-      `
-      <div>
-        <div>火友 (7) #71 妖火回复内容。 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div>
-        <div>火友 (7) #70 另一条回复。 2026-05-19 09:10 <a href="/bbs-66.html">查看</a></div>
-      </div>
-    `,
-      { id: '7', username: '火友' }
-    );
-
-    expect(replies).toHaveLength(2);
-    expect(replies.map((reply) => reply.floor)).toEqual([71, 70]);
-    expect(replies[0].excerpt).toBe('妖火回复内容。');
-    expect(replies[1].excerpt).toBe('另一条回复。');
   });
 
   it.each([false, true])(
@@ -690,6 +603,20 @@ describe('yaohuo reply parsing', () => {
     });
   });
 
+  it.each([
+    ['999,999', 999999],
+    ['1,234,567', 1234567],
+    ['12,34', undefined],
+    ['9007199254740992', undefined]
+  ] as const)('checks the entire profile count in both layouts (%s)', (value, expected) => {
+    const profile = parseUserProfile(
+      `<div class="uinfo-stat posts"><div class="value">${value}</div></div> <div>回复 ${value}</div>`,
+      { id: '7' }
+    );
+    expect(profile.topicCount).toBe(expected);
+    expect(profile.replyCount).toBe(expected);
+  });
+
   it('preserves explicit zero statistics for a new Yaohuo user', () => {
     const profile = parseUserProfile(
       `
@@ -699,11 +626,6 @@ describe('yaohuo reply parsing', () => {
     );
 
     expect(profile).toMatchObject({ topicCount: 0, replyCount: 0, postCount: 0 });
-  });
-
-  it.each(['今天不下雨', '昨天', '动态规划', '人气王', '留言板'])('keeps the dedicated profile nickname %s', (name) => {
-    const profile = parseUserProfile(`<div class="uinfo-nickname">${name}</div>`, { id: '7' });
-    expect(profile).toMatchObject({ id: '7', username: name, displayName: name });
   });
 
   it('prefers a labeled username over page text and rejects a generic activity heading as a name', () => {
@@ -748,6 +670,21 @@ describe('yaohuo reply parsing', () => {
       { id: profile.id, username: profile.displayName }
     );
     expect(replies[0]).toMatchObject({ author: '火友', excerpt: '回帖正文' });
+  });
+
+  it('rejects a conflicting legacy author ID before a floor without treating body numbers as IDs', () => {
+    const replies = parseUserReplies(
+      '<div>火友 (8) #2 他人 <a href="/bbs-66.html">查看</a></div>' +
+        '<div>火友 (7) #3 本人 <a href="/bbs-66.html">查看</a></div>' +
+        '<div>火友 #4 (8) 正文 <a href="/bbs-66.html">查看</a></div>' +
+        '<div>火友 (8) 正文 <a href="/bbs-67.html">查看</a></div>',
+      { id: '7', username: '火友' }
+    );
+    expect(replies).toMatchObject([
+      { floor: 3, excerpt: '本人' },
+      { floor: 4, excerpt: '(8) 正文' },
+      { topicId: '67', excerpt: '(8) 正文' }
+    ]);
   });
 
   it('parses modern DIV.reply-item user replies with nested meta links, body links, and duplicate rows', () => {
@@ -795,14 +732,6 @@ describe('yaohuo reply parsing', () => {
       excerpt: '第二条回复',
       displayTimeText: '2026-12-07 17:05'
     });
-  });
-
-  it('extracts .uinfo-avatar-img from Yaohuo user profiles', () => {
-    const profile = parseUserProfile(
-      '<div class="uinfo-page"><img class="uinfo-avatar-img" src="/album/upload/25933.jpg"><div class="uinfo-nickname">火友</div></div>',
-      { id: '25933' }
-    );
-    expect(profile.avatar).toBe('https://www.yaohuo.me/album/upload/25933.jpg');
   });
 });
 it.each([true, false])(

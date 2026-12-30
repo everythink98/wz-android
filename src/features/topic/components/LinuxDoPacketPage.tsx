@@ -17,7 +17,7 @@ import {
 import { View } from 'react-native';
 import { RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import { LogIn } from 'lucide-react-native';
-import { WebView } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import {
   allowLinuxDoPacketNavigation,
   LINUX_DO_PACKET_ORIGIN,
@@ -239,7 +239,7 @@ export function LinuxDoPacketPage({
         </View>
       ) : null}
       {!blockMessage && (checking || state === 'opening' || state === 'open' || state === 'connecting') ? (
-        <WebView<unknown>
+        <AppWebView
           userAgent={getUserAgent?.() || undefined}
           style={transparentBackground}
           containerStyle={{ backgroundColor: 'transparent', opacity: loading ? 0 : 1 }}

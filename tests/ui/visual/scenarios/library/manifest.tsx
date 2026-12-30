@@ -1,8 +1,9 @@
+import { topicKey } from '@/domain/forum/entityKeys';
 import type { LibraryTab } from '@/domain/forum/feed';
 import type { Category, Topic } from '@/domain/forum/models';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
-import { createEmptyReaderData, type FollowedUserRecord, type TopicRecord } from '@/domain/reader/readerData';
+import type { FollowedUserRow, TopicRecord } from '@/domain/reader/readerData';
 import { LibraryScreen } from '@/features/library/LibraryScreen';
 import { allLibraryFilters, resolveLibraryFilters } from '@/features/library/model/libraryFilters';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -54,9 +55,10 @@ function createRecords(): TopicRecord[] {
   ];
 }
 
-function createFollowedUsers(): FollowedUserRecord[] {
+function createFollowedUsers(): FollowedUserRow[] {
   return [
     {
+      storageKey: 'v2ex:visual-alice',
       user: {
         source: 'v2ex',
         id: 'visual-alice',
@@ -68,6 +70,7 @@ function createFollowedUsers(): FollowedUserRecord[] {
       followedAt: FIXED_TIME
     },
     {
+      storageKey: 'linuxdo:visual-bob',
       user: {
         source: 'linuxdo',
         id: 'visual-bob',
@@ -81,22 +84,12 @@ function createFollowedUsers(): FollowedUserRecord[] {
   ];
 }
 
-function LibraryScenario({
-  empty = false,
-  sources = ALL_VISUAL_SOURCES,
-  tab
-}: {
-  empty?: boolean;
-  sources?: readonly Source[];
-  tab: LibraryTab;
-}) {
+function LibraryScenario({ empty, tab }: { empty: boolean; tab: LibraryTab }) {
   const { settings } = useReaderThemeStyles(noStyles);
-  const readerData = createEmptyReaderData();
+  const sources = empty ? [] : ALL_VISUAL_SOURCES;
   const records = empty ? [] : createRecords();
-  const topicStateIndex = createTopicListItemStateIndex({
-    ...readerData,
-    settings: { ...readerData.settings, listDensity: settings.listDensity }
-  });
+  const membership = Object.fromEntries(records.map(({ topic }) => [topicKey(topic), true]));
+  const topicStateIndex = createTopicListItemStateIndex({ favorites: membership, history: membership, settings });
   return (
     <LibraryScreen
       active
@@ -105,7 +98,7 @@ function LibraryScenario({
       categoryFilter="all"
       onSourceFilter={noop}
       onCategoryFilter={noop}
-      historyCountToClear={records.some((record) => sources.includes(record.topic.source)) ? records.length : 0}
+      historyCountToClear={records.length}
       error={false}
       onRetry={noop}
       onLoadMore={noop}
@@ -113,7 +106,7 @@ function LibraryScenario({
       enabledSources={sources}
       favoriteRecords={records}
       followedUsers={empty ? [] : createFollowedUsers()}
-      historyRecords={records}
+      historyPages={[{ records }]}
       libraryTab={tab}
       loaded
       topicStateIndex={topicStateIndex}
@@ -137,11 +130,7 @@ function rendered(
   state: 'populated' | 'sources-disabled' = 'populated'
 ): VisualScenarioDefinition {
   return createRenderedVisualScenario('library', id, title, capabilityIds, [tab, ...tags], () => (
-    <LibraryScenario
-      empty={state === 'sources-disabled'}
-      sources={state === 'sources-disabled' ? [] : ALL_VISUAL_SOURCES}
-      tab={tab}
-    />
+    <LibraryScenario empty={state === 'sources-disabled'} tab={tab} />
   ));
 }
 

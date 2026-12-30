@@ -1,4 +1,5 @@
 import { checkAndroidArtifact } from './android-artifact.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -6,8 +7,9 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { runProofCleanup } from './proof-cleanup.mjs';
 import { runAgentDevice } from './agent-device-runtime.mjs';
-import { installDeviceApk, readInstalledDeviceApk } from './device-apk-install.mjs';
+import { installCheckedDeviceApk, readInstalledDeviceApk } from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
 import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { compileTouchTrace, touchTraceTimes } from './touch-trace.mjs';
@@ -29,24 +31,31 @@ assert(Number.isSafeInteger(repetitions) && repetitions > 0, '--repeat must be a
 const filter = match && new RegExp(match);
 const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
 assert(serial && sdk, 'Pass --serial and set ANDROID_HOME.');
-if (suppliedApk)
-  checkAndroidArtifact(process.cwd(), path.resolve(suppliedApk), {
-    entry: 'dev/forum-selection-proof/table-gestures.tsx'
-  });
-const adb = (...args) => execFileSync('adb', ['-s', serial, ...args], { encoding: 'utf8', windowsHide: true }).trim();
+const root = process.cwd();
+const entry = 'dev/forum-selection-proof/table-gestures.tsx';
+let apk = suppliedApk && path.resolve(suppliedApk);
+let artifact = apk && checkAndroidArtifact(root, apk, { entry });
+const adb = (...args) =>
+  execFileSync('adb', ['-s', serial, ...args], {
+    env: unsignedReleaseChildEnv(process.env, {}),
+    encoding: 'utf8',
+    windowsHide: true
+  }).trim();
 const avd = readProofAvd(adb);
 assert(['WZ_ForumSelection_Test_API35', sharedApi35Avd].includes(avd), 'Expected an isolated selection AVD');
 const pkg = 'com.wz.reader';
 const identity = readInstalledDeviceApk(adb, pkg);
 const originalIme = adb('shell', 'settings', 'get', 'secure', 'default_input_method');
-const apk =
-  suppliedApk ||
-  buildDeviceProof(process.cwd(), {
+if (!apk) {
+  const built = buildDeviceProof(root, {
     name: 'table-gestures',
-    entryFile: 'dev/forum-selection-proof/table-gestures.tsx',
+    entryFile: entry,
     scheme: 'wztableproof'
-  }).apk;
-const installed = installDeviceApk({ adb, pkg, apk, expected: identity });
+  });
+  apk = built.apk;
+  artifact = built.artifact;
+}
+const installed = installCheckedDeviceApk(root, artifact, { adb, pkg, apk, expected: identity });
 const scratch = path.resolve('.codex-tmp');
 mkdirSync(scratch, { recursive: true });
 const evidence = mkdtempSync(path.join(scratch, 'table-gesture-replay-'));
@@ -75,6 +84,7 @@ const hold = Math.max(450, systemLongPress) + 280;
 const beforeTimeout = Math.max(1, Math.min(450, systemLongPress) - 100);
 const results = [];
 let sessionOpened = false;
+let failure;
 
 function tap(nodes, label) {
   const rect = nodes.find((node) => node.label?.toUpperCase() === label.toUpperCase())?.rect;
@@ -362,16 +372,23 @@ try {
   }
   assert(results.length && results.every((r) => r.passed), 'Table gesture matrix has failures or no matching cases');
   console.log(`PASS: ${results.length} ${kind} gesture cases`);
+} catch (error) {
+  failure = { error };
+  throw error;
 } finally {
-  writeFileSync(
-    path.join(evidence, 'results.json'),
-    JSON.stringify({ avd, apkSha256: installed.apkSha256, hold, results }, null, 2)
-  );
-  try {
-    if (sessionOpened) agent('close');
-  } finally {
-    adb('shell', 'rm', '-f', remote);
-    if (adb('shell', 'settings', 'get', 'secure', 'default_input_method') !== originalIme)
-      adb('shell', 'ime', 'set', originalIme);
-  }
+  runProofCleanup(failure, 'Table gesture proof cleanup failed', [
+    () =>
+      writeFileSync(
+        path.join(evidence, 'results.json'),
+        JSON.stringify({ avd, apkSha256: installed.apkSha256, hold, results }, null, 2)
+      ),
+    () => {
+      if (sessionOpened) agent('close');
+    },
+    () => adb('shell', 'rm', '-f', remote),
+    () => {
+      if (adb('shell', 'settings', 'get', 'secure', 'default_input_method') !== originalIme)
+        adb('shell', 'ime', 'set', originalIme);
+    }
+  ]);
 }

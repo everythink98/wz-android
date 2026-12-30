@@ -1,15 +1,16 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url":"https://www.nodeseek.com/connect?target=NodeImage"}
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { nodeSeekNodeImageAuthScript } from './loginWebViewScripts';
+import { JSDOM } from 'jsdom';
+import { nodeSeekNodeImageAuthScript } from '@/sources/loginWebViewScripts';
 import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
 const AUTH_NONCE = '00112233445566778899aabbccddeeff';
 const RETRY_NONCE = 'ffeeddccbbaa99887766554433221100';
 const NAVIGATION_NONCE = '0123456789abcdef0123456789abcdef';
 
-function grant(nonce: string) {
-  return new MessageEvent('message', { data: JSON.stringify({ type: 'nodeimage-connect-start', nonce }) });
+function grant(nonce: string, Event = MessageEvent) {
+  return new Event('message', { data: JSON.stringify({ type: 'nodeimage-connect-start', nonce }) });
 }
 
 function openConnect(
@@ -91,14 +92,20 @@ describe('NodeImage auth WebView script on NodeSeek Connect', () => {
     });
   });
 
-  it('rechecks the live document before ready or cAuth', async () => {
+  it('rechecks the live document before ready or cAuth', async ({ onTestFinished }) => {
     vi.useFakeTimers();
-    const { fetchMock, postMessage } = openConnect(NAVIGATION_NONCE);
+    // A rejected grant leaves both message listeners waiting on the original document.
+    const { window: page } = new JSDOM('', { url: window.location.href, runScripts: 'outside-only' });
+    onTestFinished(() => page.close());
+    const fetchMock = vi.fn();
+    const postMessage = vi.fn();
+    Object.assign(page, { fetch: fetchMock, ReactNativeWebView: { postMessage } });
+    page.eval(nodeSeekNodeImageAuthScript(NAVIGATION_NONCE));
     expect(postMessage).toHaveBeenCalledTimes(1);
 
-    window.history.pushState(null, '', '/connect?target=Other');
+    page.history.pushState(null, '', '/connect?target=Other');
     await vi.advanceTimersByTimeAsync(1_000);
-    window.dispatchEvent(grant(NAVIGATION_NONCE));
+    page.dispatchEvent(grant(NAVIGATION_NONCE, page.MessageEvent));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(postMessage).toHaveBeenCalledTimes(1);
@@ -150,13 +157,11 @@ describe('NodeImage auth WebView script on NodeSeek Connect', () => {
 
   it('keeps phase state lexical and never writes browser storage', async () => {
     window.history.pushState(null, '', '/connect?target=NodeImage');
-    const localStorageWrite = vi.spyOn(Storage.prototype, 'setItem');
-    Object.defineProperty(window, '__wzNodeImageAuthDataRequested', {
-      configurable: true,
-      set: () => {
-        throw new Error('phase state must not escape the script');
-      }
-    });
+    const setItem = vi.fn();
+    vi.stubGlobal('localStorage', { setItem });
+    vi.stubGlobal('sessionStorage', { setItem });
+    const globals = new Set(Object.getOwnPropertyNames(window));
+    globals.add('ReactNativeWebView');
     const { fetchMock, postMessage } = openConnect(AUTH_NONCE, async () =>
       Response.json({ success: false, message: 'denied' }, { status: 403 })
     );
@@ -172,6 +177,7 @@ describe('NodeImage auth WebView script on NodeSeek Connect', () => {
       type: 'nodeimage-auth-error',
       nonce: AUTH_NONCE
     });
-    expect(localStorageWrite).not.toHaveBeenCalled();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(Object.getOwnPropertyNames(window).filter((key) => !globals.has(key))).toEqual([]);
   });
 });

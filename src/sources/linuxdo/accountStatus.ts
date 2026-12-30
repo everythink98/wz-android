@@ -1,7 +1,6 @@
 import { accountStatusUrl } from '@/domain/forum/sourceUrls';
-import { getCurrentUserIdentity } from '@/sources/sourceRead';
 import type { UserIdentity } from '@/domain/forum/models';
-import { LinuxDoLoggedOutError } from './account';
+import { getLinuxDoCurrentUserIdentity, LinuxDoLoggedOutError } from './account';
 import { summarizeLinuxDoCookieHeader } from './session';
 import { isCanceledRequest } from '@/platform/network/errors';
 import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
@@ -60,11 +59,10 @@ export async function readLinuxDoAccountStatus({
       const names = requireInitialization ? summarizeLinuxDoCookieHeader(header).names : undefined;
       if (names?.includes('_t') && !names.includes('_rt')) throw new Error(INITIALIZATION_INCOMPLETE);
       try {
-        currentUser = await getCurrentUserIdentity({
-          source: 'linuxdo',
+        currentUser = await getLinuxDoCurrentUserIdentity({
           browserFetchIntent: { owner: 'account', priority: foreground ? 'foreground' : 'background' },
           fetcher: withDiagnosticFetcher(trace, fetcher),
-          discourseAuth: { userAgent },
+          linuxDoUserAgent: userAgent,
           signal
         });
         if (signal.aborted) throw new RequestCanceledError();

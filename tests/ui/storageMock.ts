@@ -15,8 +15,7 @@ export function createEmptyAsyncStorageMock(
   };
 }
 
-export function createMemoryAsyncStorageMock(store: Map<string, string> | (() => Map<string, string>) = new Map()) {
-  const getStore = typeof store === 'function' ? store : () => store;
+export function createMemoryAsyncStorageMock(getStore: () => Map<string, string>) {
   return createEmptyAsyncStorageMock({
     getItem: jest.fn(async (key: string) => getStore().get(key) ?? null),
     removeItem: jest.fn(async (key: string) => {

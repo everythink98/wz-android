@@ -1,8 +1,14 @@
 package com.wz.reader
 
+import java.net.InetAddress
+import java.net.Proxy
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import okhttp3.Dns
 import okhttp3.JavaNetCookieJar
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -12,6 +18,56 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ManagedCookieResponsesTest {
+  @Test fun readOnlyMediaCompletesWhileAManagedResponseFlushes() {
+    val flushing = CountDownLatch(1)
+    val release = CountDownLatch(1)
+    val reads = AtomicInteger()
+    val writes = AtomicInteger()
+    val events = CopyOnWriteArrayList<Map<String, Any>>()
+    val store = ManagedCookieResponses({ reads.incrementAndGet(); null }, { _, values ->
+      writes.incrementAndGet()
+      acceptedBatch(values.size)
+    }, report = { events.add(it) }, flusher = {
+      flushing.countDown()
+      assertTrue(release.await(10, TimeUnit.SECONDS))
+    })
+    val client = managedCookieOkHttpClient(store, cookieReader = { reads.incrementAndGet(); null }) {
+      proxy(Proxy.NO_PROXY)
+      dns(object : Dns {
+        override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
+      })
+      addInterceptor(ForumMediaRequestInterceptor({ "linuxdo" }, { "fixture" }, store))
+    }
+    val server = openLoopbackServer()
+    val workers = Executors.newFixedThreadPool(2)
+    try {
+      val first = workers.submit { store.withLinuxDoRequest { store.receive(response("sample=next")) } }
+      assertTrue(flushing.await(5, TimeUnit.SECONDS))
+      val beforeMedia = reads.get()
+      val image = Request.Builder().url("http://linux.do:${server.localPort}/uploads/image.png")
+        .header(FORUM_MEDIA_SOURCE_HEADER, "linuxdo").build()
+      for (extra in listOf("", "Set-Cookie: sample=ignored; Path=/\r\n")) {
+        val media = workers.submit { client.newCall(image).execute().use { assertEquals(200, it.code) } }
+        server.accept().use { socket ->
+          socket.readHttpRequestHeaders(timeoutMs = 2000)
+          socket.writeEmptyHttpResponse(extraHeaders = extra)
+        }
+        media.get(2, TimeUnit.SECONDS)
+      }
+      assertEquals("one platform read per image", 2, reads.get() - beforeMedia)
+      assertEquals(1, writes.get())
+      assertEquals(2, events.count { it["operation"] == "cookie-request" })
+      assertEquals(listOf(0, 1), events.filter { it["cookieResult"] == "redirect_denied" }.map { it["cookieCount"] })
+      release.countDown()
+      first.get(2, TimeUnit.SECONDS)
+    } finally {
+      release.countDown()
+      server.close()
+      workers.shutdownNow()
+      client.shutdownForTest()
+    }
+  }
+
   @Test fun platformCallbacksDoNotBlockOtherHttpRequestsFromBeingSent() {
     val batch = CookieResponseBatch(1)
     val writing = java.util.concurrent.CountDownLatch(1)
@@ -22,7 +78,7 @@ class ManagedCookieResponsesTest {
     val client = managedCookieOkHttpClient(store, cookieReader = { "_t=A" })
     try {
       val first = workers.submit { store.within {
-        store.observed(url, "linuxdo", "_t=A"); store.receive(response("_t=B"))
+        store.observed(url, "linuxdo"); store.receive(response("_t=B"))
       } }
       assertTrue(writing.await(5, TimeUnit.SECONDS))
       val served = workers.submit { server.accept().use { socket ->
@@ -100,7 +156,7 @@ class ManagedCookieResponsesTest {
       current = values.single().substringBefore(';') + "; cf_clearance=B"
       acceptedBatch()
     })
-    store.withLinuxDoRequest(current) {
+    store.withLinuxDoRequest {
       current = "_t=A; cf_clearance=B"
       store.receive(response("_t=B; Path=/"))
     }
@@ -112,7 +168,7 @@ class ManagedCookieResponsesTest {
     val store = ManagedCookieResponses({ current }, { _, values ->
       current = values.single(); acceptedBatch()
     })
-    store.withLinuxDoRequest(current) {
+    store.withLinuxDoRequest {
       store.setBarrier(false, "startup")
       store.receive(response("_t=B"))
     }
@@ -128,7 +184,7 @@ class ManagedCookieResponsesTest {
       writes++
       acceptedBatch(values.size)
     }, report = { events.add(it) }, flusher = { flushes++ })
-    store.withLinuxDoRequest(null) {
+    store.withLinuxDoRequest {
       store.setBarrier(true, "startup")
       store.receive(response("_t=blocked"))
       store.setBarrier(false, "startup")
@@ -145,7 +201,7 @@ class ManagedCookieResponsesTest {
       assertFalse(event.containsKey("hasLoginCookie"))
       assertFalse(event.containsKey("hasCfClearance"))
     }
-    store.withLinuxDoRequest(null) {
+    store.withLinuxDoRequest {
       store.receive(response("_t=fresh"))
     }
     assertEquals(1, writes)
@@ -157,14 +213,46 @@ class ManagedCookieResponsesTest {
 
   private val url = "https://linux.do/session/current.json"
 
-  private fun <T> ManagedCookieResponses.withLinuxDoRequest(header: String?, block: () -> T): T =
+  private fun <T> ManagedCookieResponses.withLinuxDoRequest(block: () -> T): T =
     within {
-      observed(url, "linuxdo", header)
+      observed(url, "linuxdo")
       block()
     }
 
   private fun acceptedBatch(count: Int = 1) = CookieResponseBatch(count).also { batch ->
     repeat(count) { batch.complete(true) }
+  }
+
+  @Test fun connectionEpochStaysWithTheRequestAcrossAnAccountChange() {
+    var reads = 0
+    val store = ManagedCookieResponses({ reads++; null }, { _, _ -> error("unexpected write") })
+    val before = store.connectionEpoch()
+    assertEquals(0, reads)
+    val after = store.within {
+      store.setBarrier(true, "identity-change")
+      store.setBarrier(false, "identity-change")
+      val barrierReads = reads
+      assertEquals(before, store.connectionEpoch())
+      val nested = store.within { store.connectionEpoch() }
+      assertNotEquals(before, nested)
+      assertEquals(before, store.connectionEpoch())
+      assertEquals(barrierReads, reads)
+      nested
+    }
+    assertEquals(after, store.connectionEpoch())
+  }
+
+  @Test fun reportsTheSelectedGatewayEvenWithoutAnEchConfiguration() {
+    val sent = mutableListOf<Any?>()
+    val store = ManagedCookieResponses({ null }, { _, _ -> error("unexpected write") },
+      report = { sent.add(it["cookieTransport"]) })
+    val request = Request.Builder().url(url).build()
+    val plan = GatewayPlan(RouteConnections.NoAppOverride(), ProxyTarget(request.url.host, request.url.port), null, network = 0L)
+    store.withLinuxDoRequest {
+      store.sending(request, null)
+      store.sending(request.newBuilder().tag(GatewayPlan::class.java, plan).build(), null)
+    }
+    assertEquals(listOf("okhttp", "yuetan"), sent)
   }
 
   @Test fun observesClearanceHandoffAndActualRequestWithoutExportingCookieValues() {
@@ -176,7 +264,7 @@ class ManagedCookieResponsesTest {
     store.setBarrier(true, "surface-open")
     current = "_t=private-login; cf_clearance=private-stable; cf_clearance=private-after"
     store.setBarrier(false, "surface-close")
-    store.withLinuxDoRequest(null) {
+    store.withLinuxDoRequest {
       store.sending(Request.Builder().url(url).header("Cookie", "_t=private-login; cf_clearance=private-stable; cf_clearance=private-before")
         .header("User-Agent", "fixture-agent").build(), null)
       store.sending(Request.Builder().url(url).header("Cookie", current).build(), null)
@@ -247,7 +335,7 @@ class ManagedCookieResponsesTest {
           assertFalse(event.containsKey("cfClearanceUnpartitionedCount"))
         }
       }
-      store.within { store.observed(url, "linuxdo", null); store.receive(response("_t=private-new")) }
+      store.within { store.observed(url, "linuxdo"); store.receive(response("_t=private-new")) }
       assertEquals("observation failure must not keep the barrier closed", 1, writes)
       assertFalse(events.toString().contains("private-"))
     }
@@ -275,7 +363,7 @@ class ManagedCookieResponsesTest {
       }, timeoutMs = 1, flusher = {
         val attempt = ++flushes
         trace.add("flush:$attempt:enter")
-        if (attempt == 1) store.withLinuxDoRequest(null) {
+        if (attempt == 1) store.withLinuxDoRequest {
           store.receive(response("_t=nested"))
         }
         if (!leavePending && attempt == 2) {
@@ -288,7 +376,7 @@ class ManagedCookieResponsesTest {
         completions.add(it)
       })
       try {
-        store.withLinuxDoRequest(null) {
+        store.withLinuxDoRequest {
           store.receive(response("_t=outer"))
         }
         assertEquals(2, writes)
@@ -310,7 +398,7 @@ class ManagedCookieResponsesTest {
           assertFalse(nested.abandoned.get())
           assertTrue(completions.isEmpty())
           assertEquals(2, flushes)
-          store.withLinuxDoRequest(null) {
+          store.withLinuxDoRequest {
             store.receive(response())
           }
           assertEquals(2, flushes)
@@ -348,7 +436,7 @@ class ManagedCookieResponsesTest {
         if (!receivedAtIntent && event["operation"] == "cookie-barrier" &&
           event["cookieBarrierReason"] == "surface-open" && event["phase"] == "intent") {
           receivedAtIntent = true
-          store.withLinuxDoRequest(null) {
+          store.withLinuxDoRequest {
             store.receive(response("_t=intent"))
           }
         }
@@ -363,7 +451,7 @@ class ManagedCookieResponsesTest {
       assertTrue(readerReentered)
       assertTrue(receivedAtIntent)
       assertEquals(1, writes)
-      store.withLinuxDoRequest(null) {
+      store.withLinuxDoRequest {
         store.receive(response("_t=blocked"))
       }
       assertEquals(1, writes)
@@ -382,7 +470,7 @@ class ManagedCookieResponsesTest {
       assertEquals(expected, events.filter { it["operation"] == "cookie-barrier" }.map {
         "${it["cookieBarrierReason"]}:${it["phase"]}:${it["cookieBarrierBlocked"]}:${it["cookieEpoch"]}"
       })
-      store.withLinuxDoRequest(null) {
+      store.withLinuxDoRequest {
         store.receive(response("_t=after-close"))
       }
       assertEquals(2, writes)
@@ -405,7 +493,7 @@ class ManagedCookieResponsesTest {
       acceptedBatch(values.size)
     })
     val updates = arrayOf("_t=B; Path=/; Secure; HttpOnly; SameSite=None", "old=; Max-Age=0; Path=/", "new=1; Domain=linux.do; Path=/private")
-    store.withLinuxDoRequest("_t=A") {
+    store.withLinuxDoRequest {
       store.receive(response(*updates, status = 403))
       store.receive(response(status = 401))
     }
@@ -416,32 +504,30 @@ class ManagedCookieResponsesTest {
     var writes = 0
     val store = ManagedCookieResponses({ "_t=A" }, { _, _ -> writes++; acceptedBatch() })
     store.within { store.receive(response("_t=B")) }
-    store.within { store.observed(url, "nodeseek", "_t=A"); store.receive(response("_t=B")) }
-    store.withLinuxDoRequest("_t=A") {
-      store.observed("https://example.com/", null, null)
-      store.observed(url, "linuxdo", "_t=A")
+    store.within { store.observed(url, "nodeseek"); store.receive(response("_t=B")) }
+    store.withLinuxDoRequest {
+      store.observed("https://example.com/", null)
+      store.observed(url, "linuxdo")
       store.receive(response("_t=B"))
     }
     assertEquals(0, writes)
   }
 
-  @Test fun fallbackRevocationCanRecoverWhileNestedRedirectStaysDenied() {
+  @Test fun wrongTargetCannotWriteAndNestedRedirectStaysDenied() {
     val written = mutableListOf<String>()
     val store = ManagedCookieResponses({ "_t=A" }, { _, values ->
       written += values
       CookieResponseBatch(values.size).also { batch -> values.indices.forEach { batch.complete(true, it) } }
     })
-    store.withLinuxDoRequest("_t=A") {
-      val fallback = store.fallbackRequest(Request.Builder()
-        .url("https://linux.do/t/999/1.json").header("Cookie", "_t=old").build())
-      assertNull(fallback.header("Cookie"))
+    store.withLinuxDoRequest {
+      store.observed("https://linux.do/t/999/1.json", "linuxdo")
       store.receive(response("_t=revoked"))
 
-      store.observed(url, "linuxdo", "_t=A")
+      store.observed(url, "linuxdo")
       store.receive(response("_t=recovered"))
-      store.withLinuxDoRequest("_t=A") {
-        store.observed("https://example.com/", null, null)
-        store.observed(url, "linuxdo", "_t=A")
+      store.withLinuxDoRequest {
+        store.observed("https://example.com/", null)
+        store.observed(url, "linuxdo")
         store.receive(response("_t=redirect-denied"))
       }
       store.receive(response("_t=outer"))
@@ -453,12 +539,12 @@ class ManagedCookieResponsesTest {
     var current = "_t=A"
     var writes = 0
     val store = ManagedCookieResponses({ current }, { _, _ -> writes++; acceptedBatch() })
-    store.withLinuxDoRequest(current) {
+    store.withLinuxDoRequest {
       store.setBarrier(true)
       store.setBarrier(false)
       store.receive(response("_t=old"))
     }
-    store.withLinuxDoRequest(current) {
+    store.withLinuxDoRequest {
       store.setBarrier(true)
       current = "_t=new-account"
       store.receive(response("_t=old"))
@@ -476,15 +562,15 @@ class ManagedCookieResponsesTest {
       values.lastOrNull { it.startsWith("_t=") }?.let { current = it.substringBefore(';') }
       acceptedBatch(values.size)
     })
-    store.withLinuxDoRequest(current) {
-      store.withLinuxDoRequest(current) {
+    store.withLinuxDoRequest {
+      store.withLinuxDoRequest {
         store.receive(response("_t=B", sentCookie = "_t=A"))
       }
       store.receive(response("_t=; Max-Age=0; Path=/", "other=next", sentCookie = "_t=A"))
     }
     assertEquals(listOf("_t=B", "other=next"), written)
     assertEquals("_t=B", current)
-    store.withLinuxDoRequest(current) {
+    store.withLinuxDoRequest {
       store.receive(response("_t=; Max-Age=0; Path=/", sentCookie = "_t=B"))
     }
     assertEquals("_t=", current)
@@ -497,7 +583,7 @@ class ManagedCookieResponsesTest {
       header = if (header.startsWith("_t=path")) "_t=; _t=site" else "_t="
       acceptedBatch(values.size)
     }, background = { it() }, onLoginCookieDeleted = { deletions++ })
-    store.withLinuxDoRequest(header) {
+    store.withLinuxDoRequest {
       store.receive(response("_t=; Max-Age=0; Path=/session", sentCookie = header))
       assertEquals(0, deletions)
       store.receive(response("_t=; Max-Age=0; Path=/", sentCookie = header))
@@ -514,7 +600,7 @@ class ManagedCookieResponsesTest {
     val store = ManagedCookieResponses({ "_t=A" }, { _, _ ->
       if (writes++ == 0) batch else acceptedBatch()
     }, { results.add(it) }, 1, { flushes++ }, { completions.add(it) })
-    store.withLinuxDoRequest("_t=A") {
+    store.withLinuxDoRequest {
       store.receive(response("_t=B"))
     }
     assertTrue(results.any { it["cookieResult"] == "callback_timeout" })
@@ -523,12 +609,12 @@ class ManagedCookieResponsesTest {
     assertEquals("callbacks only schedule; they never wait on the writer lock", 0, flushes)
     completions.single().invoke()
     assertEquals(1, flushes)
-    store.withLinuxDoRequest("_t=A") {
+    store.withLinuxDoRequest {
       store.receive(response("_t=still-blocked"))
     }
     assertEquals("a failed handoff must stay blocked until explicitly retried", 1, writes)
     store.setBarrier(false)
-    store.withLinuxDoRequest("_t=A") {
+    store.withLinuxDoRequest {
       store.receive(response("_t=C"))
     }
     assertEquals("a settled close must not permanently block future responses", 2, writes)
@@ -545,7 +631,7 @@ class ManagedCookieResponsesTest {
       if (flushes++ == 0) throw java.io.IOException("synthetic disk failure")
     })
     fun receive(vararg cookies: String) = store.within {
-      store.observed(url, "linuxdo", "_t=B"); store.receive(response(*cookies))
+      store.observed(url, "linuxdo"); store.receive(response(*cookies))
     }
     receive("_t=B; Max-Age=3600; Path=/")
     assertTrue(delayed.abandoned.get())
@@ -566,7 +652,7 @@ class ManagedCookieResponsesTest {
     val store = ManagedCookieResponses({ null }, { _, values ->
       CookieResponseBatch(values.size).also { batch -> values.forEach { batch.complete(++writes != 1) } }
     }, { events.add(it) })
-    repeat(2) { store.withLinuxDoRequest(null) {
+    repeat(2) { store.withLinuxDoRequest {
       store.receive(response("_t=; Max-Age=0; Path=/"))
     } }
     val items = events.filter { it["cookieResult"] == "settled" }
@@ -583,7 +669,7 @@ class ManagedCookieResponsesTest {
       current = values.single().substringBefore(';')
       acceptedBatch()
     }, flusher = { flushes++ })
-    store.withLinuxDoRequest("_t=A") {
+    store.withLinuxDoRequest {
       store.receive(response("_t=B; Max-Age=3600; Path=/"))
     }
     assertEquals("_t=B", current)
@@ -601,11 +687,11 @@ class ManagedCookieResponsesTest {
     }, flusher = { if (failFlush) throw java.io.IOException("synthetic disk failure") })
     store.setBarrier(true, "surface-open")
     assertThrows(java.io.IOException::class.java) { store.setBarrier(false, "surface-close") }
-    store.within { store.observed(url, "linuxdo", "_t=A"); store.receive(response("_t=B")) }
+    store.within { store.observed(url, "linuxdo"); store.receive(response("_t=B")) }
     assertEquals(0, writes)
     failFlush = false
     store.setBarrier(false, "surface-close")
-    store.within { store.observed(url, "linuxdo", "_t=A"); store.receive(response("_t=B")) }
+    store.within { store.observed(url, "linuxdo"); store.receive(response("_t=B")) }
     assertEquals(1, writes)
   }
 
@@ -615,12 +701,30 @@ class ManagedCookieResponsesTest {
       writes++; acceptedBatch()
     })
     val client = managedCookieOkHttpClient(store, cookieReader = { "_t=A" })
+    val worker = Executors.newSingleThreadExecutor()
     try {
-      val call = client.newCall(Request.Builder().url("http://127.0.0.1:1/").build())
-      call.cancel()
-      assertThrows(java.io.IOException::class.java) { call.execute().close() }
-      assertEquals(0, writes)
+      openLoopbackServer().use { server ->
+        val request = Request.Builder().url("http://127.0.0.1:${server.localPort}/session").build()
+        val cancelled = client.newCall(request)
+        cancelled.cancel()
+        assertTrue(cancelled.isCanceled())
+        assertThrows(java.io.IOException::class.java) { cancelled.execute().close() }
+        assertEquals(0, writes)
+
+        val pending = client.newCall(request)
+        val response = worker.submit {
+          assertThrows(java.io.IOException::class.java) { pending.execute().close() }
+        }
+        server.accept().use { socket ->
+          assertEquals("_t=A", socket.readHttpRequestCookie(timeoutMs = 5000))
+          pending.cancel()
+          assertTrue(pending.isCanceled())
+          response.get(5, TimeUnit.SECONDS)
+          assertEquals(0, writes)
+        }
+      }
     } finally {
+      worker.shutdownNow()
       client.shutdownForTest()
     }
   }
@@ -665,28 +769,19 @@ class ManagedCookieResponsesTest {
     }
   }
 
-  @Test fun cronetFallbackUsesTheUpdatedPlatformCookieAndRejectsStaleScope() {
+  @Test fun challengeResponseUpdatesThePlatformCookieAndRejectsStaleScope() {
     var current = "_t=A"
     val store = ManagedCookieResponses({ current }, { _, values -> current = values.last(); acceptedBatch() })
-    store.withLinuxDoRequest(current) {
+    store.withLinuxDoRequest {
       store.receive(response("_t=B", status = 403))
-      val fallback = store.fallbackRequest(Request.Builder().url(url).header("Cookie", "_t=A").build())
-      assertEquals("_t=B", fallback.header("Cookie"))
+      assertEquals("_t=B", current)
+      store.observed(url, "linuxdo")
       store.receive(response("_t=C"))
       assertEquals("_t=C", current)
       store.setBarrier(true)
-      assertNull(store.fallbackRequest(fallback).header("Cookie"))
       store.receive(response("_t=stale"))
       assertEquals("_t=C", current)
     }
-  }
-
-  @Test fun imageFallbackWrapsTheReceiverSoEveryTransportResponseIsSavedOnlyOnce() {
-    val store = ManagedCookieResponses({ null }, { _, _ -> acceptedBatch() })
-    val client = expoImageClient(OkHttpClient.Builder()
-      .addNetworkInterceptor(CookieResponseInterceptor(store)).build())
-    assertTrue(client.networkInterceptors.indexOfFirst { it is ForumMediaCloudflareFallbackInterceptor } <
-      client.networkInterceptors.indexOfFirst { it is CookieResponseInterceptor })
   }
 
   @Test fun serverRotationIsUsedByTheNextActualRequest() {

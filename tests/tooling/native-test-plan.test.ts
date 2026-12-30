@@ -1,17 +1,22 @@
 // @vitest-environment node
-import { readFileSync, readdirSync, statSync, writeFileSync, utimesSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { expectProofCauses } from './proofErrors';
 
-import { dirname, join } from 'node:path';
+import { dirname, join, normalize } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { androidSdkRoot } from '../../scripts/android-sdk.mjs';
 import {
   androidInstrumentationCases,
   beginNativeTestReportRun,
+  nativeTestBatches,
   nativeTestTasks,
-  relatedNativeTasks,
+  selectedAndroidInstrumentationCases,
+  verifyAndroidInstrumentation,
   verifyNativeTestReports
 } from '../../scripts/native-test-plan.mjs';
+import { relatedNativeTasks } from '../../scripts/related-native-plan.mjs';
 import { temporaryDirectory } from './temporaryDirectory';
 import { expectIncludes } from '../unit/checks';
 
@@ -27,10 +32,8 @@ const instrumentationFailures = new Map([
   ['failed', -2]
 ]);
 
-function instrumentationReceipt(selectors: string, failure?: string) {
-  const selected = selectors.split(',');
-  const methods = hostInstrumentation.filter((id) => selected.includes(id) || selected.includes(id.split('#')[0]));
-  if (!methods.length) throw Error('Expected an Android test source for the fixture');
+function instrumentationReceipt(ids: string[], failure?: string) {
+  const methods = [...ids];
   if (failure === 'missing') methods.pop();
   if (failure === 'duplicate') methods.push(methods[0]);
   if (failure === 'wrong-owner') methods[methods.length - 1] = 'com.wz.reader.NeighborTest#other';
@@ -58,9 +61,14 @@ function instrumentationReceipt(selectors: string, failure?: string) {
           .join('');
   const final =
     failure === 'missing-final-code' ? '' : `INSTRUMENTATION_CODE: ${failure === 'failed-final-code' ? -2 : -1}\n`;
+  const ok = `OK (${methods.length} tests)\n`;
+  if (failure === 'early-summary') return ok + statuses + final;
+  if (failure === 'early-final-code') return statuses + final + ok;
+  if (failure === 'partial-tail') return statuses + ok + final + 'INSTRUMENTATION_STATUS: class=Other\n';
+  if (failure === 'open-frame') return statuses + 'INSTRUMENTATION_STATUS: class=Other\n' + ok + final;
   return (
     statuses +
-    `OK (${methods.length} tests)\n` +
+    ok +
     final +
     (failure === 'duplicate-final-code' ? final : '') +
     (failure === 'instrumentation-failed' ? 'INSTRUMENTATION_FAILED: failed to launch\n' : '')
@@ -111,174 +119,102 @@ describe('Native behavior test selection', () => {
     );
     expect(relatedNativeTasks(['package-lock.json'])).toEqual(Object.keys(nativeTestTasks));
   });
-  it('executes App and Composer together with the test source overlay', () => {
-    const tasks = relatedNativeTasks([
-      'tests/native/ComposerKeyboardTest.kt',
-      'patches/react-native-reanimated+4.patch',
-      'patches/react-native-webview+13.patch'
-    ]);
-    expect(tasks.filter((task) => task === ':app:testReleaseUnitTest')).toHaveLength(1);
-    const app = nativeTestTasks[':app:testReleaseUnitTest'];
-    expect(app.args).toEqual(['-I', '../tests/native/composer-keyboard.gradle', '-PreactNativeArchitectures=x86_64']);
-    expect(app.classes).toEqual(
-      expect.arrayContaining([
-        'com.wz.reader.ComposerKeyboardTest',
-        'com.wz.reader.ComposerKeyboardHostTest',
-        'com.wz.reader.ComposerWebViewInsetsTest',
-        'com.wz.reader.ComposerWebViewPrewarmTest',
-        'com.wz.reader.CreditWebViewNavigationTest',
-        'com.wz.reader.CustomLoginWebViewLockTest',
-        'com.reactnativecommunity.slider.ReaderSliderGestureTest',
-        'com.wz.reader.DocumentPickerThreadingTest',
-        'com.wz.reader.SharingModuleTest'
-      ])
-    );
-    const screens = ':react-native-screens:testDebugUnitTest';
-    expect(relatedNativeTasks(['patches/react-native-screens+4.30.1.patch'])).toContain(screens);
-    expect(nativeTestTasks[screens].classes).toContain('com.swmansion.rnscreens.FeedPopAnimationTest');
+  it.each(['tests/fixtures/complex-svg-document.svg', 'tests/fixtures/native-network-diagnostics.json'])(
+    'schedules only the platform suite when the shared test resource %s changes',
+    (file) => {
+      expect(statSync(file).isFile()).toBe(true);
+      expect(relatedNativeTasks([file])).toEqual([':forum-platform:testDebugUnitTest']);
+    }
+  );
+  it('reruns each selected task once with its own Gradle settings and source overlays', () => {
+    const tasks = relatedNativeTasks(['package-lock.json']);
+    const batches = nativeTestBatches(tasks);
+    expect(batches.flatMap(({ tasks }) => tasks).sort()).toEqual([...tasks].sort());
+    for (const batch of batches) {
+      const { args } = batch;
+      for (const task of batch.tasks) {
+        expect(args.filter((arg) => arg === task)).toHaveLength(1);
+        expect(args[args.indexOf(task) + 1], task).toBe('--rerun');
+      }
+      const scripts = args.flatMap((arg, index) => (arg === '-I' ? [args[index + 1]] : []));
+      if (batch.tasks.includes(':app:testReleaseUnitTest')) {
+        expect(batch.tasks).toEqual([':app:testReleaseUnitTest']);
+        expect(args).toContain('-PreactNativeArchitectures=x86_64');
+        expect(scripts).toContain('../tests/native/composer-keyboard.gradle');
+      } else {
+        expect(args.some((arg) => arg.startsWith('-PreactNativeArchitectures='))).toBe(false);
+        if (batch.tasks.includes(':react-native-screens:testDebugUnitTest'))
+          expect(scripts).toContain('../tests/native/screens/animation.gradle');
+        if (
+          Object.entries(nativeTestTasks).some(
+            ([name, plan]) =>
+              batch.tasks.includes(name) && plan.sourceRoots.some((dir) => dir.startsWith('tests/androidUnit/'))
+          )
+        )
+          expect(scripts).toContain('../tests/androidUnit/dependencies.gradle');
+      }
+    }
+    expect(nativeTestBatches([])).toEqual([]);
   });
-  it('runs migrated platform behavior and bridge owners directly in the library', () => {
-    const owners = [
-      'ApkInstallerSigner',
-      'ForumSearchCustomTabUrl',
-      'NotificationDigestExecutor',
-      'PreviewRegionImageMath',
-      'TopicShareCapture',
-      'NetworkProxyProfile',
-      'NetworkUserAgent',
-      'UserApiKeyCryptoModule',
-      'StoreOrderJournal',
-      'ReaderFontsModule',
-      'ReaderFontRendering',
-      'ForumPlatformPackage'
-    ].map((name) => `com.wz.reader.${name}Test`);
-    expect(nativeTestTasks[':forum-platform:testDebugUnitTest'].classes).toEqual(expect.arrayContaining(owners));
-    for (const owner of owners) expect(nativeTestTasks[':app:testReleaseUnitTest'].classes).not.toContain(owner);
-    expect(
-      relatedNativeTasks(['modules/forum-platform/android/src/main/java/com/wz/reader/ForumPlatformPackage.kt'])
-    ).toContain(':forum-platform:testDebugUnitTest');
-  });
-  it('runs both native networking suites for a newly extracted Kotlin file', () => {
-    const file = 'modules/forum-platform/android/src/main/java/com/wz/reader/network/NewRequestOwner.kt';
-    expect(relatedNativeTasks([file])).toEqual(
-      expect.arrayContaining([
-        ':forum-platform:testDebugUnitTest',
-        ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'
-      ])
-    );
-  });
-  it('schedules the platform, app and file system suites for the APK download implementation', () => {
-    const file = 'src/platform/update/appUpdateDownload.ts';
-    expect(statSync(file).isFile()).toBe(true);
-    expect(relatedNativeTasks([file])).toEqual(
-      expect.arrayContaining([
-        ':forum-platform:testDebugUnitTest',
-        ':app:testReleaseUnitTest',
-        ':expo-file-system:testDebugUnitTest'
-      ])
-    );
+  it('routes every test root, Gradle overlay and dependency patch to its own task', () => {
+    for (const [name, task] of Object.entries(nativeTestTasks)) {
+      for (const root of task.sourceRoots) {
+        expect(relatedNativeTasks([root + '/NewTest.kt']), root).toContain(name);
+        if (root.startsWith('tests/androidUnit/')) {
+          const library = root.split('/')[2];
+          expect(relatedNativeTasks(['patches/' + library + '+1.0.0.patch'])).toContain(name);
+        }
+      }
+      if ('initScript' in task) expect(relatedNativeTasks([task.initScript.replace(/^\.\.\//, '')])).toContain(name);
+    }
   });
 
-  function taskCases(task: string, ...paths: string[]) {
-    return paths.map((file): [string, string] => [file, task]);
-  }
-
+  const platform = ':forum-platform:testDebugUnitTest';
+  const app = ':app:testReleaseUnitTest';
+  const react = ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest';
+  const screens = ':react-native-screens:testDebugUnitTest';
+  const image = ':expo-image:testDebugUnitTest';
   it.each([
-    ...taskCases(
-      ':forum-content-selection:testDebugUnitTest',
-      'modules/forum-content-selection/android/src/main/renamed.kt',
-      'src/features/topic/selection/TopicSelectionSurface.tsx',
-      'scripts/run-forum-selection-native-tests.mjs'
-    ),
-    ...taskCases(
-      ':app:testReleaseUnitTest',
-      'patches/react-native+0.88.1.patch',
-      'patches/expo-document-picker+58.0.5.patch',
-      'patches/expo-sharing+58.0.24.patch',
-      'src/platform/network/request.ts'
-    ),
-    [
-      'modules/forum-platform/android/src/main/java/com/wz/reader/svg/SvgRendererModule.kt',
-      ':forum-platform:testDebugUnitTest'
-    ],
-    ['patches/react-native+0.88.1.patch', ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'],
-    ['plugins/withForumPlatform.js', ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'],
-    [
-      'src/features/topic/media/TopicMediaFlashList.tsx',
-      ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'
-    ],
-    ...taskCases(
-      ':react-native-screens:testDebugUnitTest',
-      'src/features/topic/media/TopicSvgOverlay.tsx',
-      'src/features/topic/rendering/previewRenderers.tsx'
-    ),
-    ...taskCases(
-      ':forum-platform:testDebugUnitTest',
-      'plugins/withForumPlatform.js',
-      'src/platform/android/forumSearchCustomTab.ts',
-      'src/platform/android/secureRandom.ts',
-      'src/platform/storage/readerFonts.ts',
-      'src/platform/storage/storeOrderJournal.ts',
-      'src/domain/reader/readerFonts.ts',
-      'src/platform/notifications/notificationSystem.ts',
-      'src/ui/media/PreviewRegionImage.tsx',
-      'src/features/topic/rendering/TerminalText.tsx',
-      'src/features/topic/components/TopicContentBlock.tsx',
-      'src/features/topic/rendering/TopicSplitDisclosure.tsx'
-    ),
-    ...taskCases(
-      ':app:testReleaseUnitTest',
-      'src/features/account/components/CaptchaOnlyWebView.tsx',
-      'src/features/account/components/CleanAuthSubmitWebView.tsx',
-      'src/features/account/components/useWebViewDocumentMount.ts',
-      'src/domain/network/scriptEncoding.ts',
-      'src/ui/sheets/ComposerBottomSheet.tsx',
-      'src/ui/sheets/FixedComposerPanel.tsx',
-      'src/ui/controls/useAndroidModalKeyboard.ts',
-      'src/ui/hooks/useKeyboardHandoff.ts',
-      'src/ui/composer/ComposerKeyboardHost.tsx',
-      'modules/forum-platform/android/src/main/java/com/wz/reader/composer/ComposerKeyboardHost.kt',
-      'src/ui/composer/StructuredReplyComposer.tsx',
-      'src/ui/composer/composerDocumentLifecycle.ts',
-      'src/ui/composer/useComposerHostActionBridge.ts'
-    ),
-    ['patches/expo-file-system+58.0.16.patch', ':expo-file-system:testDebugUnitTest'],
-    ...taskCases(
-      ':expo-image:testDebugUnitTest',
-      'patches/expo-image+58.0.19.patch',
-      'src/features/topic/rendering/previewRenderers.tsx',
-      'src/ui/avatar/Avatar.tsx',
-      'src/ui/media/PreviewPageLoadLayer.tsx'
-    ),
-    ['patches/expo-blur+58.0.6.patch', ':expo-blur:testDebugUnitTest'],
-    ['patches/expo-image+58.0.19.patch', ':forum-platform:testDebugUnitTest'],
-    ...taskCases(
-      ':app:testReleaseUnitTest',
-      'tests/native/ComposerKeyboardTest.kt',
-      'tests/native/ComposerWebViewPrewarmTest.kt',
-      'tests/native/CreditWebViewNavigationTest.kt',
-      'tests/native/composer-keyboard.gradle',
-      'patches/react-native-screens+4.30.1.patch'
-    )
-  ])('schedules the JVM task for %s including %s', (file, task) => {
-    expect(relatedNativeTasks([file])).toContain(task);
+    ['modules/forum-platform/android/src/main/java/com/wz/reader/network/NewOwner.kt', [platform, react]],
+    ['modules/forum-platform/android/src/main/java/com/wz/reader/composer/NewOwner.kt', [platform, app]],
+    ['src/features/topic/selection/Surface.tsx', [':forum-content-selection:testDebugUnitTest']],
+    ['src/platform/update/NewDownload.ts', [app, platform, ':expo-file-system:testDebugUnitTest']],
+    ['src/platform/network/NewRequest.ts', [app, platform, react]],
+    ['src/domain/forum/topicLinkIdentity.cjs', [platform]],
+    ['src/ui/AppWebView.tsx', [platform, app]],
+    ['src/platform/web/new-style.less', [platform]],
+    ['src/ui/composer/ComposerKeyboardHost.tsx', [app]],
+    ['src/features/topic/rendering/previewRenderers.tsx', [screens, image]],
+    ['plugins/withForumPlatform.js', [platform, react, app]],
+    ['patches/react-native-screens+1.0.0.patch', [screens, app]],
+    ['patches/expo-image+1.0.0.patch', [platform, image, app]]
+  ] as const)('covers the native dependencies of %s', (file, tasks) => {
+    expect(relatedNativeTasks([file])).toEqual(expect.arrayContaining([...tasks]));
   });
+
+  const success = '<testcase classname="Owner" name="success"/>';
+  const skipped = '<testcase classname="Owner" name="success"><skipped/></testcase>';
+  const missing = 'no fresh execution: Owner#success';
+  const invalidSuite = 'invalid Native test suite: Owner';
+  const invalidCase = 'invalid Native test case: Owner#success';
   it.each([
-    '<testsuite name="Owner" tests="1"><testcase classname="Neighbor" name="success"/></testsuite>',
-    '<testsuite name="Owner" tests="42" skipped="0" failures="0" errors="0"/>',
-    '<testsuite name="Owner" tests="1"><testcase classname="Owner" name="failed"><failure/></testcase></testsuite>',
-    '<testsuite name="Owner" tests="1"><testcase classname="Owner" name="errored"><error/></testcase></testsuite>',
-    '<testsuite name="Owner" tests="1"><testcase classname="Owner" name="skipped"><skipped/></testcase></testsuite>',
-    '<testsuite name="Owner" tests="2"><testcase classname="Owner" name="same"/><testcase classname="Owner" name="same"/></testsuite>',
-    '<testsuite name="Owner" tests="0" skipped="0" failures="0" errors="0"/>',
-    '<testsuite name="Owner" tests="3" skipped="3" failures="0" errors="0"/>',
-    '<testsuite name="Owner" tests="3" skipped="0" failures="1" errors="0"/>',
-    '<testsuite name="Owner" tests="3" skipped="0" failures="0" errors="1"/>'
-  ])('rejects a report that does not prove the requested owner: %s', (xml) => {
+    ['wrong owner', 'tests="1"', success.replace('Owner', 'Neighbor'), missing],
+    ['empty suite', 'tests="0"', '', missing],
+    ['missing cases', 'tests="42"', '', invalidSuite],
+    ['wrong total', 'tests="2"', success, invalidSuite],
+    ['skipped count', 'tests="1" skipped="1"', success, invalidSuite],
+    ['failure count', 'tests="1" failures="1"', success, invalidSuite],
+    ['error count', 'tests="1" errors="1"', success, invalidSuite],
+    ['failed method', 'tests="1"', '<testcase classname="Owner" name="success"><failure/></testcase>', invalidCase],
+    ['errored method', 'tests="1"', '<testcase classname="Owner" name="success"><error/></testcase>', invalidCase],
+    ['unreported skip', 'tests="1"', skipped, invalidSuite],
+    ['skipped method', 'tests="1" skipped="1"', skipped, missing],
+    ['duplicate method', 'tests="2"', success + success, invalidCase]
+  ])('rejects a report that does not prove the requested owner: %s', (_defect, counts, cases, reason) => {
     const root = temporaryDirectory('native-owner-');
     const run = beginNativeTestReportRun(root);
-    writeFileSync(join(root, 'TEST.xml'), xml);
-    expect(() => verifyNativeTestReports(root, run, ['Owner#success'])).toThrow();
+    writeFileSync(join(root, 'TEST.xml'), `<testsuite name="Owner" ${counts}>${cases}</testsuite>`);
+    expect(() => verifyNativeTestReports(root, run, ['Owner#success'])).toThrow(reason);
   });
   it('accepts fresh XML when the wall clock leads the filesystem and rejects missing, empty and stale reports', () => {
     const root = temporaryDirectory('native-reports-');
@@ -331,6 +267,7 @@ describe('Native behavior test selection', () => {
 });
 
 type InstrumentationFailures = {
+  unreadablePackage?: string;
   instrument?: { error: unknown };
   grant?: { error: unknown };
   revoke?: { error: unknown };
@@ -338,12 +275,16 @@ type InstrumentationFailures = {
   permissionGranted?: boolean;
 };
 
-function runInstrumentation(mode: string, receipt?: string, failures: InstrumentationFailures = {}) {
+function runInstrumentation(mode: string | string[], receipt?: string, failures: InstrumentationFailures = {}) {
   const originalArgv = process.argv;
   const registry = mode === '--registry-settlement';
   const installTransport = instrumentationInstallTransport(failures.permissionGranted);
   const exec = vi.fn(
     (command: string, args: readonly string[], _options?: { timeout?: number; env?: NodeJS.ProcessEnv }) => {
+      if (failures.unreadablePackage) {
+        if (args.includes('packages')) return `package:android\npackage:${failures.unreadablePackage}`;
+        if (args.includes('dumpsys') && args.at(-1) === failures.unreadablePackage) return '';
+      }
       const installation = installTransport(command, args);
       if (installation !== undefined) return installation;
       if (args[0] === 'devices') return 'List of devices attached\nemulator-5556\tdevice\n';
@@ -354,7 +295,12 @@ function runInstrumentation(mode: string, receipt?: string, failures: Instrument
       if (args.includes('revoke') && failures.revoke) throw failures.revoke.error;
       if (args.includes('instrument')) {
         if (failures.instrument) throw failures.instrument.error;
-        return instrumentationReceipt(args[args.indexOf('class') + 1], receipt);
+        const selected = args[args.indexOf('class') + 1].split(',');
+        const methods = hostInstrumentation.filter(
+          (id) => selected.includes(id) || selected.includes(id.split('#')[0])
+        );
+        if (!methods.length) throw Error('Expected an Android test source for the fixture');
+        return instrumentationReceipt(methods, receipt);
       }
       return '';
     }
@@ -392,35 +338,67 @@ function runInstrumentation(mode: string, receipt?: string, failures: Instrument
     vi.doUnmock('node:fs');
     vi.resetModules();
   });
-  process.argv = [process.execPath, 'scripts/run-network-image-instrumented-tests.mjs', ...(mode ? [mode] : [])];
+  const args = Array.isArray(mode) ? mode : mode ? [mode] : [];
+  process.argv = [process.execPath, 'scripts/run-network-image-instrumented-tests.mjs', ...args];
   const running = import('../../scripts/run-network-image-instrumented-tests.mjs');
   return { running, registry, exec, spawn, remove, write };
 }
 
 describe('image instrumentation runner mode isolation', () => {
-  const fileFaultOwners = [
-    'PlatformFileFaultInstrumentedTest#backupWriterRejectsProviderIoAndQuotaErrorsAfterPartialWrites',
-    'PlatformFileFaultInstrumentedTest#managedImageDownloadPropagatesProviderEnospcAndRemovesItsPart',
-    'PlatformFileFaultInstrumentedTest#backupWriterRejectsAnAlreadyReportedReliableDescriptorErrorAtClose',
-    'PlatformExportInstrumentedTest#realBackupBridgeRejectsProviderWriteFailuresAndReleasesItsPendingOperation'
-  ].map((owner) => `com.wz.reader.${owner}`);
-  const topicShareOwners = [
-    'singleLongPngIncludesAllRowsAndKeepsEveryBitmapUnder256Rows',
-    'cancellationDiskFailureAndChangingLayoutDiscardThePartialPng',
-    'realFabricScrollViewAndExpoImageCaptureThroughTheJsBridge',
-    'realShareSheetPreservesOriginalImageDetailAndExportsOnePng'
-  ].map((method) => `com.wz.reader.TopicShareCaptureInstrumentedTest#${method}`);
-  const registryOwner =
-    'com.wz.reader.AnimatedPropsRegistryInstrumentedTest#actualRegistrySettlesEvictsAndRefreshesInvalidatedProps';
-  it.each([
-    ['--registry-settlement', [registryOwner], 180_000],
+  it.each([['--invalid'], ['--svg-only', '--topic-share'], ['--platform-exports', '--platform-exports']])(
+    'rejects invalid or repeated modes starting with %s before device discovery',
+    async (...args) => {
+      const { running, exec, spawn } = runInstrumentation(args);
+      await expect(running).rejects.toThrow('Usage: node scripts/run-network-image-instrumented-tests.mjs');
+      expect(exec).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+    }
+  );
+
+  it('requires a completed AndroidJUnitRunner frame for each expected method and one final result', () => {
+    const ids = ['fixture.Photo#decode', 'fixture.Photo#display'];
+    expect(verifyAndroidInstrumentation(instrumentationReceipt(ids), ids)).toBe(2);
+    for (const failure of [
+      'missing',
+      'started',
+      'skipped',
+      'duplicate',
+      'wrong-owner',
+      'failed',
+      'assumption',
+      'partial-identity',
+      'summary-only',
+      'missing-final-code',
+      'failed-final-code',
+      'duplicate-final-code',
+      'instrumentation-failed',
+      'early-summary',
+      'early-final-code',
+      'open-frame',
+      'partial-tail'
+    ])
+      expect(() => verifyAndroidInstrumentation(instrumentationReceipt(ids, failure), ids), failure).toThrow(
+        'instrumentation'
+      );
+  });
+
+  it('rejects the wrong API before building or installing', async () => {
+    const { running, spawn, exec } = runInstrumentation('--svg-only', 'wrong-sdk');
+    await expect(running).rejects.toThrow('Expected Android API 35');
+    expect(spawn).not.toHaveBeenCalled();
+    expect(exec.mock.calls.some(([, args]) => args.includes('install'))).toBe(false);
+  });
+
+  it('does not accept a success summary without evidence of the selected methods', async () => {
+    const { running } = runInstrumentation('--topic-share', 'summary-only');
+    await expect(running).rejects.toThrow('instrumentation');
+  });
+
+  const modes = [
+    ['--registry-settlement', ['AnimatedPropsRegistryInstrumentedTest'], 180_000],
     ['--hardware-pressure', ['NetworkImageHardwarePressureInstrumentedTest'], 300_000],
-    ['--topic-share', [topicShareOwners.join(',')], 300_000],
+    ['--topic-share', ['TopicShareCaptureInstrumentedTest'], 300_000],
     ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000],
-    ...['summary-only', 'wrong-sdk', 'assumption', 'partial-identity'].map(
-      (failure): [string, string[], number, string] => ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, failure]
-    ),
-    ['--hardware-pressure', ['NetworkImageHardwarePressureInstrumentedTest'], 300_000, 'wrong-owner'],
     [
       '--platform-export-ui',
       [
@@ -437,21 +415,17 @@ describe('image instrumentation runner mode isolation', () => {
       ],
       300_000
     ],
-    ['--platform-file-faults', [fileFaultOwners.join(',')], 300_000],
-    ...['missing', 'started', 'skipped', 'duplicate', 'wrong-owner', 'failed', 'summary-only'].flatMap(
-      (failure): [string, string[], number, string][] => [
-        ['--platform-file-faults', [fileFaultOwners.join(',')], 300_000, failure],
-        ['--topic-share', [topicShareOwners.join(',')], 300_000, failure],
-        ['--registry-settlement', [registryOwner], 180_000, failure]
-      ]
-    ),
-    ...['missing-final-code', 'failed-final-code', 'duplicate-final-code', 'instrumentation-failed'].map(
-      (failure): [string, string[], number, string] => ['--registry-settlement', [registryOwner], 180_000, failure]
-    ),
+    [
+      '--platform-file-faults',
+      [
+        'PlatformFileFaultInstrumentedTest,com.wz.reader.PlatformExportInstrumentedTest#realBackupBridgeRejectsProviderWriteFailuresAndReleasesItsPendingOperation'
+      ],
+      300_000
+    ],
     [
       '',
       [
-        'NetworkImageRuntimeInstrumentedTest,com.wz.reader.PreviewRegionRenderingInstrumentedTest,com.wz.reader.ManagedCookieResponsesInstrumentedTest#actualHttpUpdatesAndDeletionSurviveCancellationInThePlatformCookieStore,com.wz.reader.ManagedCookieResponsesInstrumentedTest#rawResponseAttributesAndExpiryFollowAndroidRules,com.wz.reader.SvgRendererInstrumentedTest',
+        'NetworkImageRuntimeInstrumentedTest,com.wz.reader.PreviewRegionRenderingInstrumentedTest,com.wz.reader.ManagedCookieResponsesInstrumentedTest,com.wz.reader.SvgRendererInstrumentedTest',
         'ManagedCookieResponsesInstrumentedTest#persistRenewalBeforeProcessExit',
         'ManagedCookieResponsesInstrumentedTest#restartedProcessAuthenticatesWithPersistedRenewal',
         ...['complete', 'error', 'cancel'].flatMap(() => [
@@ -462,24 +436,31 @@ describe('image instrumentation runner mode isolation', () => {
       ],
       180_000
     ]
-  ] satisfies [string, readonly string[], number, string?][])(
-    'keeps %s restricted to completed owners with %s at timeout %s and failure %s',
-    async (mode, owners, timeout, failure?: string) => {
+  ] satisfies [string, readonly string[], number][];
+
+  it('covers every host method except the separate NodeSeek browser fixture', () => {
+    const planned = new Set(
+      modes.flatMap(([, batches]) =>
+        batches.flatMap((batch) => selectedAndroidInstrumentationCases(hostInstrumentation, 'com.wz.reader.' + batch))
+      )
+    );
+    const expected = hostInstrumentation.filter(
+      (id) => !id.startsWith('com.wz.reader.NodeSeekBrowserScriptInstrumentedTest#')
+    );
+    expect([...planned].sort()).toEqual(expected.sort());
+  });
+
+  it.each(modes)(
+    'runs only the selected tests in %s with the proof build and unsigned environment',
+    async (mode, owners, timeout) => {
       vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'private-storage.cjs');
       vi.stubEnv('ENTRY_FILE', 'private-entry.ts');
       vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEY_ALIAS', 'fixture');
       vi.stubEnv('GRADLE_OPTS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
-      const { running, registry, exec, spawn, write } = runInstrumentation(mode, failure);
-      if (failure === 'wrong-sdk') {
-        await expect(running).rejects.toThrow('Expected Android API 35');
-        expect(spawn).not.toHaveBeenCalled();
-        expect(exec.mock.calls.some(([, args]) => args.includes('install'))).toBe(false);
-        return;
-      }
-      if (failure) await expect(running).rejects.toThrow('instrumentation');
-      else await running;
+      const { running, registry, exec, spawn, write } = runInstrumentation(mode);
+      await running;
       const instruments = exec.mock.calls.filter(([, args]) => args.includes('instrument'));
-      if (!mode && !failure) {
+      if (!mode) {
         expect(
           instruments.slice(1, -1).map(([, args]) => {
             const i = args.indexOf('cookieProofStage');
@@ -497,9 +478,15 @@ describe('image instrumentation runner mode isolation', () => {
           ['webViewCookieMode', 'cancel']
         ]);
       }
-      expect(instruments.map(([, args]) => args[args.indexOf('class') + 1])).toEqual(
-        owners.map((owner) => (owner.startsWith('com.wz.reader.') ? owner : `com.wz.reader.${owner}`))
-      );
+      const selected = (selectors: string) =>
+        selectedAndroidInstrumentationCases(hostInstrumentation, selectors).sort();
+      const expected = owners.map((owner) => selected(`com.wz.reader.${owner}`));
+      if (!mode) {
+        // Process-restart checks run only in their own stages, outside the ordinary cookie cases.
+        const separate = new Set(expected.slice(1).flat());
+        expected[0] = expected[0].filter((id) => !separate.has(id));
+      }
+      expect(instruments.map(([, args]) => selected(args[args.indexOf('class') + 1]))).toEqual(expected);
       expect(instruments[0][2]?.timeout).toBe(timeout);
       const initWrite = write.mock.calls.find(([file]) => file.endsWith('init.gradle'));
       if (!initWrite) throw new Error('Expected generated instrumentation init script');
@@ -548,19 +535,71 @@ describe('image instrumentation runner mode isolation', () => {
       expect(spawn).toHaveBeenCalledTimes(1);
     }
   );
-  it('keeps the registry oracle in a stable deferred CMake asset', () => {
-    const cmake = readFileSync(
-      new URL('../native/reanimated-settlement/registry-proof.cmake', import.meta.url),
-      'utf8'
+  it('adds the registry proof source and Hermes link to Reanimated after project initialization', () => {
+    const root = temporaryDirectory('registry-cmake-');
+    const proof = join(process.cwd(), 'tests/native/reanimated-settlement');
+    const sdk = androidSdkRoot();
+    const versions = sdk && join(sdk, 'cmake');
+    const bin =
+      versions &&
+      existsSync(versions) &&
+      readdirSync(versions)
+        .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+        .map((version) => join(versions, version, 'bin'))
+        .find((dir) => existsSync(join(dir, process.platform === 'win32' ? 'cmake.exe' : 'cmake')));
+    writeFileSync(join(root, 'hermes-engine-config.cmake'), 'add_library(hermes-engine::hermesvm INTERFACE IMPORTED)');
+    writeFileSync(
+      join(root, 'CMakeLists.txt'),
+      `cmake_minimum_required(VERSION 3.19)
+project(Reanimated NONE)
+add_library(reanimated OBJECT)
+set_target_properties(reanimated PROPERTIES LINKER_LANGUAGE CXX)
+file(GENERATE OUTPUT "\${CMAKE_BINARY_DIR}/target.txt" CONTENT "$<TARGET_PROPERTY:reanimated,SOURCES>\\n$<TARGET_PROPERTY:reanimated,LINK_LIBRARIES>\\n")
+`
     );
-    expect(cmake).toContain('cmake_language(DEFER CALL wz_add_registry_proof)');
-    expect(cmake).toContain('${CMAKE_CURRENT_FUNCTION_LIST_DIR}/registry-proof.cpp');
-    expect(cmake).toContain('target_link_libraries(reanimated hermes-engine::hermesvm)');
-    expect(cmake).not.toMatch(/\.codex-tmp|registry-bootstrap/);
+    const build = join(root, 'build');
+    const result = spawnSync(
+      bin ? join(bin, 'cmake') : 'cmake',
+      [
+        '-S',
+        root,
+        '-B',
+        build,
+        ...(bin
+          ? ['-G', 'Ninja', `-DCMAKE_MAKE_PROGRAM=${join(bin, process.platform === 'win32' ? 'ninja.exe' : 'ninja')}`]
+          : []),
+        `-Dhermes-engine_DIR=${root}`,
+        `-DCMAKE_PROJECT_Reanimated_INCLUDE=${join(proof, 'registry-proof.cmake')}`
+      ],
+      { encoding: 'utf8', windowsHide: true }
+    );
+    expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+    const [source, link] = readFileSync(join(build, 'target.txt'), 'utf8').trim().split(/\r?\n/);
+    expect(normalize(source)).toBe(join(proof, 'registry-proof.cpp'));
+    expect(link).toBe('hermes-engine::hermesvm');
   });
 });
 
 describe('image instrumentation permission lease cleanup', () => {
+  it.each(['com.wz.reader', 'com.wz.reader.test'])(
+    'releases the fixture without changing the device when %s identity is missing',
+    async (unreadablePackage) => {
+      const { running, exec, spawn, remove, write } = runInstrumentation('--platform-exports', undefined, {
+        unreadablePackage
+      });
+      await expect(running).rejects.toThrow(`${unreadablePackage} 的 firstInstallTime`);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      expect(exec.mock.calls.some(([, args]) => args.some((arg) => ['install', 'grant', 'revoke'].includes(arg)))).toBe(
+        false
+      );
+      expect(remove).toHaveBeenCalledExactlyOnceWith(join(process.cwd(), '.codex-tmp', 'network-image-test-fixture'), {
+        recursive: true,
+        force: true
+      });
+    }
+  );
+
   async function runFixture(failures: InstrumentationFailures) {
     const { running, exec, spawn, remove } = runInstrumentation('--platform-exports', undefined, failures);
     const outcome = await running.then(

@@ -4,7 +4,7 @@ import type { ReadingFilter } from '@/domain/forum/feed';
 import { defaultFeedFilters } from '@/domain/forum/feedOptions';
 import type { Category, FeedSource, Source, SourceFeedFilter, Topic } from '@/domain/forum/models';
 import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
-import { topicKey } from '@/domain/reader/readerData';
+import { topicKey } from '@/domain/forum/entityKeys';
 import { FeedScreen } from '@/features/feed/FeedScreen';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {

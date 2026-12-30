@@ -9,7 +9,6 @@ import {
   buildNodeSeekEditReplyRequest,
   buildNodeSeekInteractionRequest,
   buildNodeSeekPollLockRequest,
-  buildNodeSeekPollCreateRequest,
   buildNodeSeekReplyRequest,
   buildNodeSeekStardustPrepareRequest,
   buildNodeSeekStardustSendRequest,
@@ -25,7 +24,7 @@ import {
   buildYaohuoVoteRequest,
   type YaohuoActionRequest
 } from '@/sources/yaohuo/actionRequest';
-import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
+import { runLinuxDoAction, type LinuxDoInteraction } from '@/sources/linuxdo/actionClient';
 import { buildDiscourseActionRequest, type DiscourseAction } from '@/sources/discourse/actionRequest';
 
 type NodeSeekTransport = Omit<Parameters<typeof runNodeSeekAction>[0], 'request'>;
@@ -49,31 +48,19 @@ export const nodeSeekTopicActions = {
   editReply: prepareNodeSeekAction('edit-reply', buildNodeSeekEditReplyRequest),
   interact: prepareNodeSeekAction('interaction', buildNodeSeekInteractionRequest),
   lockPoll: prepareNodeSeekAction('interaction', buildNodeSeekPollLockRequest),
-  createPoll: prepareNodeSeekAction('create-poll', buildNodeSeekPollCreateRequest),
   reply: prepareNodeSeekAction('reply', buildNodeSeekReplyRequest),
   prepareStardust: prepareNodeSeekAction('prepare-stardust', buildNodeSeekStardustPrepareRequest),
   sendStardust: prepareNodeSeekAction('send-stardust', buildNodeSeekStardustSendRequest),
   vote: prepareNodeSeekAction('interaction', buildNodeSeekVoteRequest)
 };
 
-type YaohuoTransport = Omit<Parameters<typeof runYaohuoAction>[0], 'request'>;
+type YaohuoTransport = Omit<Parameters<typeof runYaohuoAction>[0], 'request'> & { submit: Fetcher };
 type YaohuoActionKind = 'reply' | 'delete-reply' | 'favorite' | 'vote';
 export type YaohuoTopicAction<Kind extends YaohuoActionKind = YaohuoActionKind> = {
   kind: Kind;
   cookieUrl: string;
-  observesWrite: (url: string, method?: string) => boolean;
   send: (transport: YaohuoTransport) => ReturnType<typeof runYaohuoAction>;
 };
-
-function favoriteCommit(url: string, method?: string) {
-  const target = new URL(url);
-  const path = target.pathname.toLowerCase();
-  return (
-    (path === '/bbs/share.aspx' &&
-      (method === 'POST' || (method === 'GET' && target.searchParams.get('action') === 'fav'))) ||
-    (method === 'POST' && path === '/bbs/favlist.aspx')
-  );
-}
 
 function prepareYaohuoAction<Input, Kind extends YaohuoActionKind>(
   kind: Kind,
@@ -84,8 +71,6 @@ function prepareYaohuoAction<Input, Kind extends YaohuoActionKind>(
     return {
       kind,
       cookieUrl: new URL(request.path, YAOHUO_URL).toString(),
-      observesWrite:
-        kind === 'favorite' ? favoriteCommit : (_url, method) => method === 'POST' && request.method === 'POST',
       send: (transport) => runYaohuoAction({ ...transport, request })
     };
   };
@@ -100,9 +85,14 @@ export const yaohuoTopicActions = {
 };
 
 export { submitLinuxDoReply } from '@/sources/linuxdo/reply';
+export {
+  runLinuxDoInteraction,
+  type LinuxDoInteraction,
+  type LinuxDoInteractionReceipt
+} from '@/sources/linuxdo/actionClient';
 
 export function runDiscourseTopicAction(
-  action: Exclude<DiscourseAction, { type: 'reply' }>,
+  action: Exclude<DiscourseAction, { type: 'reply' } | LinuxDoInteraction>,
   transport: Omit<Parameters<typeof runLinuxDoAction>[0], 'request'>
 ) {
   return runLinuxDoAction({ ...transport, request: buildDiscourseActionRequest(action) });

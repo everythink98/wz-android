@@ -1,14 +1,16 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import type { RefObject } from 'react';
 
-import type { Reply, Source, Topic, TopicDetail } from '@/domain/forum/models';
+import type { Reply, Source, Topic, TopicDetail, TopicPoll } from '@/domain/forum/models';
+import type { ForumReadPlans } from '@/domain/forum/readPlan';
 import type { ReadResumeOutcome, RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import type { Fetcher } from '@/platform/network/request';
 import type { WriteFailureReceipt } from '@/platform/network/writeOutcome';
-import type { LinuxDoVerificationRequest } from '@/platform/query/readRecovery';
+import type { LinuxDoVerificationRequest } from '@/forum/readRecovery';
+import type { ForumWrites, PostVoteCheck } from '@/forum/forumWrites';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { ReplyEditTarget, ReplyRefreshCommand } from '../model/types';
@@ -32,30 +34,28 @@ export type TopicMutationResult =
 export type MutationCompletion = {
   receipt: CompletedMutation['receipt'];
   // The original account's cache can still be reconciled when its page has lost focus.
-  reconcileCache?: () => void;
-  applyResult?: (variables: MutationVariables) => void | Promise<void>;
-  refresh?: 'failed' | ((variables: MutationVariables) => Promise<ReadResumeOutcome>);
+  applyResult?: () => void | Promise<void>;
+  refresh?: 'failed' | (() => Promise<ReadResumeOutcome>);
   successMessage?: string | ((sync: CompletedMutation['sync']) => string);
 };
 
-export type ActionCacheKeys = ReplyViewKeys;
-
-export type MutationVariables = ActionCacheKeys & {
+export type MutationInput = {
   intent: 'write' | 'verify';
   actionKey: string;
+  // A session reservation spans topics and reconciles its own in-flight reads.
+  reservation?: 'session';
+  postVote?: PostVoteCheck;
   busy: boolean;
-  decision: TopicActionDecisionRequest;
-  ticket: WritableSessionTicket;
-  source: Source;
-  task: (ticket: WritableSessionTicket, delivery: TopicWriteDelivery) => Promise<MutationCompletion>;
-  topicId: string;
+  decision: Omit<TopicActionDecisionRequest, 'pending'>;
+  task: (
+    ticket: WritableSessionTicket,
+    delivery: TopicWriteDelivery,
+    target: ReplyViewKeys
+  ) => Promise<MutationCompletion>;
   trace: DiagnosticTrace;
   isCurrent?: () => boolean;
   editTarget?: ReplyEditTarget;
-  applyOptimistic?: (keys: ActionCacheKeys) => void | (() => void);
 };
-
-export type MutationInput = Omit<MutationVariables, keyof ActionCacheKeys | 'ticket' | 'source' | 'topicId'>;
 
 export type TopicActionsRuntime = {
   active: boolean;
@@ -77,12 +77,13 @@ export type TopicActionsRuntime = {
     | 'getReadPlan'
     | 'getReadPlans'
     | 'getTopic'
+    | 'getTopicExtras'
     | 'getReplies'
     | 'getReply'
     | 'getLinuxDoInteractionConfig'
     | 'getEmojiUrls'
   >;
-  replyWindowOwner?: string;
+  replyView: Pick<ReplyViewKeys, 'detailKey' | 'repliesKey'> & { access: ForumReadPlans<'topic' | 'replies'> };
   refreshTopicReplies: (command?: ReplyRefreshCommand, trace?: DiagnosticTrace) => Promise<ReadResumeOutcome>;
   refreshWholeTopic: () => Promise<ReadResumeOutcome>;
   siteSessionViewModels: SiteSessionViewModels;
@@ -93,14 +94,21 @@ export type TopicActionsRuntime = {
 
 type TopicActionExecutor = (topic: Topic, variables: MutationInput) => Promise<TopicMutationResult>;
 
-type TopicActionView = Pick<TopicActionsRuntime, 'active' | 'topicDetail' | 'topicReplies'> & { scope: string };
+type TopicActionView = Pick<
+  TopicActionsRuntime,
+  'active' | 'topicDetail' | 'topicReplies' | 'replyView' | 'refreshTopicReplies'
+> & {
+  scope: string;
+  selectedTopicKey: string;
+  replyComposerIntent: TopicSessionController['state']['replyComposerIntent'];
+};
 
 // Actions can start from a selected summary while the detail is still loading.
 type ActionTopic = Topic &
-  Pick<TopicDetail, 'commentId' | 'bookmarked' | 'bookmarkId' | 'collected' | 'collectionCount'>;
+  Pick<TopicDetail, 'commentId' | 'bookmarked' | 'bookmarkId' | 'collected' | 'collectionCount' | 'pendingOpening'>;
 
 export type TopicActionScope = {
-  actionTopic: ActionTopic | null;
+  actionTopic: ActionTopic;
   actionDialogSignal(): AbortSignal | null;
   scope: string;
   currentViewRef: RefObject<TopicActionView>;
@@ -115,23 +123,17 @@ export type TopicActionScope = {
     serverConfirmed?: boolean
   ): void;
   isActionReserved(key: string): boolean;
-  refreshRepliesAfterWrite(
-    topic: Topic,
-    trace: DiagnosticTrace,
-    command: ReplyRefreshCommand
-  ): Promise<ReadResumeOutcome>;
 };
 
 export type TopicWriteControls = {
   assertWritableTicket(ticket: WritableSessionTicket, serverConfirmed?: boolean): void;
   assertReplyNotEnded(): void;
   reject401Fetcher: Fetcher;
-  cacheKeys(topic: Topic, ticket?: WritableSessionTicket, quotedFloor?: number): ActionCacheKeys;
+  writeTarget(topic: Topic, ticket: WritableSessionTicket, quotedFloor?: number): ReplyViewKeys;
   ownsActionVisit(): boolean;
   currentWritableTicket(ticket: WritableSessionTicket): boolean;
   executeMutation: TopicActionExecutor;
-  getReplyComposerIntent(): TopicSessionController['state']['replyComposerIntent'];
-  needsActionCheck(actionKey: string): boolean;
+  actionPhase(key: string, live?: ForumWrites, poll?: TopicPoll): 'sending' | 'awaiting-read' | 'accepted' | undefined;
   reportAccountError(
     error: unknown,
     ticket: WritableSessionTicket | undefined,
@@ -141,7 +143,7 @@ export type TopicWriteControls = {
 };
 
 export type TopicMutationTools = Pick<TopicActionsRuntime, 'notify'> &
-  Pick<TopicWriteControls, 'cacheKeys' | 'executeMutation'> &
+  Pick<TopicWriteControls, 'writeTarget' | 'executeMutation'> &
   Pick<TopicActionScope, 'queryClient'>;
 
 export type ReplyEditingTools = Pick<
@@ -154,8 +156,5 @@ export type ReplyEditingTools = Pick<
   | 'topicReplies'
   | 'topicSession'
 > &
-  Pick<
-    TopicWriteControls,
-    'assertReplyNotEnded' | 'reject401Fetcher' | 'currentWritableTicket' | 'getReplyComposerIntent'
-  > &
-  Pick<TopicActionScope, 'actionTopic' | 'assertCurrentReplyEdit'>;
+  Pick<TopicWriteControls, 'assertReplyNotEnded' | 'reject401Fetcher' | 'currentWritableTicket'> &
+  Pick<TopicActionScope, 'actionTopic' | 'assertCurrentReplyEdit' | 'currentViewRef'>;

@@ -1,4 +1,4 @@
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
@@ -7,7 +7,13 @@ import {
   LinuxDoCloudflareError,
   responseRetryAfterMs
 } from '@/platform/network/cloudflareChallenge';
-import { fetchWithTimeout, waitForNextRequest, withSingleShotRequest, type Fetcher } from '@/platform/network/request';
+import {
+  fetchWithTimeout,
+  RequestTimeoutError,
+  waitForNextRequest,
+  withSingleShotRequest,
+  type Fetcher
+} from '@/platform/network/request';
 import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { linuxDoSubscription, LINUXDO_MESSAGE_BUS_ORIGIN as BUS_ORIGIN } from './preloadedData';
@@ -22,12 +28,14 @@ type Replay = { since: number; through: number; retained?: { topics: NewTopic[];
 export type NewTopicListener = {
   signal: AbortSignal;
   sessionSignal?: AbortSignal;
-  backgroundUntil?: () => number | undefined;
+  backgroundWindow?: () => 'open' | 'expired' | undefined;
   category?: string;
   parentCategory?: (id: string) => string | undefined;
   onBlocked?: (renew?: (signal: AbortSignal) => Promise<void>) => void;
   cursor?: number;
   since?: number;
+  /** The first resume poll ended, including an empty result or a recoverable failure. */
+  onCaughtUp?: () => void;
   onTopics: (topics: NewTopic[], cursor: number) => void;
 };
 
@@ -41,7 +49,7 @@ async function acquireSubscriptionKey(
   session: NewTopicSession,
   owner: AbortSignal,
   userAgent: string,
-  load: (userAgent: string) => Promise<SubscriptionData>
+  load?: (userAgent: string) => Promise<SubscriptionData>
 ) {
   const current = session.current;
   if (current?.userAgent === userAgent) {
@@ -49,6 +57,7 @@ async function acquireSubscriptionKey(
       if (current.owner === owner) return current.pending;
     } else if (current.expiresAt > Date.now()) return current;
   }
+  if (!load) return;
   const pending = load(userAgent).then((subscription) => ({
     ...subscription,
     userAgent,
@@ -184,52 +193,58 @@ export async function watchLinuxDoNewTopics(
   let sequence = 0;
   let backoff = 0;
   let replay: Replay | undefined;
+  let onCaughtUp = listener.cursor === undefined ? undefined : listener.onCaughtUp;
+  function finishCatchUp() {
+    const complete = onCaughtUp;
+    onCaughtUp = undefined;
+    complete?.();
+  }
   while (!signal.aborted && isCurrent()) {
-    const started = Date.now();
+    const started = performance.now();
     let credential: SubscriptionKey | undefined;
     try {
       url ??= BUS_ORIGIN + '/message-bus/' + (await nativeSecureRandomHex(16)) + '/poll';
       userAgent = await resolveWebViewUserAgent(userAgent, signal);
-      if (signal.aborted || !isCurrent()) return;
+      if (signal.aborted || !isCurrent()) break;
       if (loadSubscription) {
-        // Never launch a new verification or credential read from the background.
-        const saved = session.current;
-        if (
-          listener.backgroundUntil?.() !== undefined &&
-          (!saved || saved.userAgent !== userAgent || ('expiresAt' in saved && saved.expiresAt <= Date.now()))
-        )
-          return;
+        // Background polling may reuse a subscription but cannot start a credential read.
         credential = await acquireSubscriptionKey(
           session,
           listener.sessionSignal ?? signal,
           userAgent,
-          loadSubscription
+          listener.backgroundWindow?.() === undefined ? loadSubscription : undefined
         );
+        if (!credential) break;
       }
-      if (signal.aborted || !isCurrent()) return;
+      if (signal.aborted || !isCurrent()) break;
       // Drain a saved position without waiting for the next live publication.
       const catchUp = cursor >= 0 && (sequence === 0 || !!replay || backoff > 0);
+      // The native gateway also needs the long wait budget before the first response byte.
+      const timeoutMs = catchUp ? undefined : 90_000;
       const messages = await fetchWithTimeout(
         catchUp ? url + '?dlp=t' : url,
-        withSingleShotRequest({
-          method: 'POST',
-          credentials: 'omit',
-          redirect: 'error',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            'User-Agent': userAgent,
-            'Dont-Chunk': 'true',
-            ...(credential ? { 'X-Shared-Session-Key': credential.key } : {})
+        withSingleShotRequest(
+          {
+            method: 'POST',
+            credentials: 'omit',
+            redirect: 'error',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+              'User-Agent': userAgent,
+              'Dont-Chunk': 'true',
+              ...(credential ? { 'X-Shared-Session-Key': credential.key } : {})
+            },
+            body: new URLSearchParams({ [CHANNEL]: String(cursor), __seq: String(++sequence) }).toString()
           },
-          body: new URLSearchParams({ [CHANNEL]: String(cursor), __seq: String(++sequence) }).toString()
-        }),
-        { fetcher, signal, timeoutMs: catchUp ? undefined : 90_000 },
+          timeoutMs
+        ),
+        { fetcher, signal, timeoutMs },
         async (response) => {
           checkResponse(response, BUS_ORIGIN);
           return JSON.parse(await response.text()) as unknown;
         }
       );
-      if (signal.aborted || !isCurrent()) return;
+      if (signal.aborted || !isCurrent()) break;
       const reconnecting = cursor >= 0 && (sequence === 1 || backoff > 0);
       const { topics, next, needsHistory } = readEvents(
         messages,
@@ -258,9 +273,13 @@ export async function watchLinuxDoNewTopics(
         replay = undefined;
       }
       backoff = 0;
-      await waitForNextRequest(500 - (Date.now() - started), signal);
+      // Only the handshake and its single extension bypass the polling interval.
+      if (replay) continue;
+      finishCatchUp();
+      await waitForNextRequest(500 - (performance.now() - started), signal);
     } catch (error) {
-      if (signal.aborted || !isCurrent()) return;
+      if (signal.aborted || !isCurrent()) break;
+      finishCatchUp();
       if (sourceErrorFromUnknown('linuxdo', error).kind === 'verification-required') {
         // Verification ends this poll. Only an explicit recovery can load the
         // subscription again, with its own lifetime and the same account.
@@ -284,8 +303,12 @@ export async function watchLinuxDoNewTopics(
       )
         session.current = undefined;
       const retry = isRecord(error) && typeof error.retryAfterMs === 'number' ? error.retryAfterMs : 0;
-      backoff = Math.min(60_000, backoff ? backoff * 2 : 5_000);
+      // Reconnect once promptly on transport loss. Keep the server-error floor
+      // and Retry-After even if a network failure preceded the response.
+      const minimum = error instanceof TypeError || error instanceof RequestTimeoutError ? 1_000 : 5_000;
+      backoff = Math.min(60_000, Math.max(minimum, backoff * 2));
       await waitForNextRequest(Math.max(backoff, retry), signal);
     }
   }
+  finishCatchUp();
 }

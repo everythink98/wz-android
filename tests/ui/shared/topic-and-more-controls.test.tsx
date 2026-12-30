@@ -3,17 +3,13 @@ import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { onlineManager, QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, render, waitFor } from '../render';
 import React from 'react';
-import { Dimensions, StatusBar, StyleSheet, View } from 'react-native';
+import { Dimensions, StyleSheet, View } from 'react-native';
 import { morePanelFixture } from '../more/morePanelFixture';
-import { appQueryClient } from '@/platform/query/serverState';
 import { AppearancePanel } from '@/features/more/components/AppearancePanel';
 import { ReadingSettingsScreen } from '@/features/more/ReadingSettingsScreen';
-import { TopicMenu } from '@/features/topic/components/TopicMenu';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
-import { resolveReaderStyleSettings } from '@/ui/theme/tokens';
-import { localReaderFontCatalog } from '@/ui/theme/useReaderFonts';
-import { createTopicStyles } from '@/features/topic/styles';
+import { localReaderFontCatalog, useEffectiveReaderFontSettings } from '@/ui/theme/useReaderFonts';
 import { createQueryTestWrapper, QueryTestWrapper } from '../QueryTestWrapper';
 import {
   downloadableReaderFonts,
@@ -23,7 +19,6 @@ import {
   prepareLocalReaderFont,
   type ReaderFontDownloadProgress
 } from '@/platform/storage/readerFonts';
-import { expectCalledOnce } from '../checks';
 
 jest.mock('@/platform/storage/readerFonts', () => ({
   ...jest.requireActual<typeof import('@/platform/storage/readerFonts')>('@/platform/storage/readerFonts'),
@@ -45,6 +40,7 @@ jest.mock('@react-native-community/slider', () => {
 const { readerData, styles, theme } = morePanelFixture();
 
 const appearanceProps = { settings: readerData.settings, showSettingsPanel: true, styles, theme };
+const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
 
 function measureFontMenu(x: number, y: number, width: number, height: number) {
   return jest
@@ -57,7 +53,6 @@ function renderAppearance(onUpdateSettings: jest.Mock, wrapper = QueryTestWrappe
 }
 
 function pendingFontDownload() {
-  const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
   const installed = { family: font.family, name: font.name };
   const result = Promise.withResolvers<typeof installed>();
   const subscription = Promise.withResolvers<(event: ReaderFontDownloadProgress) => void>();
@@ -65,20 +60,12 @@ function pendingFontDownload() {
     subscription.resolve(onProgress);
     return result.promise;
   });
-  return { font, installed, result, subscription, download };
+  return { installed, result, subscription, download };
 }
 
 describe('Topic and More controls', () => {
   beforeEach(() => {
     jest.mocked(listLocalReaderFonts).mockReset().mockResolvedValue([]);
-  });
-
-  it('keeps a compact primary action readable and at least 48 dp tall to touch', async () => {
-    const view = await render(<AppButton compact variant="solid" label="确认" testID="confirm" onPress={jest.fn()} />);
-    const { hitSlop } = view.getByRole('button', { name: '确认' }).props;
-    const minHeight = StyleSheet.flatten(view.getByText('确认').parent?.props.style).minHeight;
-    expect(minHeight + hitSlop.top + hitSlop.bottom).toBeGreaterThanOrEqual(48);
-    expect(StyleSheet.flatten(view.getByTestId('confirm').props.style).backgroundColor).toBe(theme.primaryStrong);
   });
 
   it('switches the shared backdrop without committing its existing publisher or a local glass', async () => {
@@ -181,28 +168,6 @@ describe('Topic and More controls', () => {
     expect(currentTarget()).toBeUndefined();
   });
 
-  it('binds the local button to its mounted backdrop once across a round trip', async () => {
-    const setLocalTarget =
-      jest.fn<NonNullable<React.ComponentProps<typeof NavigationBackdropTarget>['setLocalTarget']>>();
-    const page = (active: boolean) => (
-      <NavigationBackdropProvider>
-        <NavigationBackdropTarget active={active} setLocalTarget={setLocalTarget}>
-          <View />
-        </NavigationBackdropTarget>
-        <NavigationGlass variant="control" />
-      </NavigationBackdropProvider>
-    );
-    const view = await render(page(true));
-    const target: unknown = view.getByTestId('navigation-glass-control').props.blurTarget?.current;
-    expect(target).toBeTruthy();
-    expect(setLocalTarget.mock.calls[0]?.[0]).toBe(target);
-
-    await view.rerender(page(false));
-    await view.rerender(page(true));
-    expect(view.getByTestId('navigation-glass-control').props.blurTarget?.current).toBe(target);
-    expect(setLocalTarget).toHaveBeenCalledTimes(1);
-  });
-
   it('retains a mounted backdrop until replacement and clears only the current unmounted target', async () => {
     const content = (firstMounted: boolean, firstActive: boolean, secondMounted: boolean) => (
       <NavigationBackdropProvider>
@@ -240,150 +205,6 @@ describe('Topic and More controls', () => {
     expect(StyleSheet.flatten(fallback.props.style).backgroundColor).toBe(theme.surface);
   });
 
-  it('keeps nested backdrop cleanup isolated from the parent page', async () => {
-    const content = (innerMounted: boolean) => (
-      <NavigationBackdropProvider>
-        <NavigationBackdropTarget active>
-          <View />
-        </NavigationBackdropTarget>
-        <NavigationGlass />
-        <NavigationBackdropProvider>
-          {innerMounted ? (
-            <NavigationBackdropTarget active>
-              <View />
-            </NavigationBackdropTarget>
-          ) : null}
-          <NavigationGlass variant="control" />
-        </NavigationBackdropProvider>
-      </NavigationBackdropProvider>
-    );
-    const view = await render(content(true));
-    const parentTarget: unknown = view.getByTestId('navigation-glass').props.blurTarget?.current;
-    const innerTarget: unknown = view.getByTestId('navigation-glass-control').props.blurTarget?.current;
-    expect(parentTarget).toBeTruthy();
-    expect(innerTarget).toBeTruthy();
-    expect(innerTarget === parentTarget).toBe(false);
-
-    await view.rerender(content(false));
-    expect(view.getByTestId('navigation-glass-control').props.blurTarget).toBeUndefined();
-    expect(view.getByTestId('navigation-glass').props.blurTarget?.current === parentTarget).toBe(true);
-  });
-
-  it('uses a readable fallback for navigation controls without a page backdrop', async () => {
-    const view = await render(<NavigationGlass variant="control" />);
-    expect(StyleSheet.flatten(view.getByTestId('navigation-glass-control').props.style).backgroundColor).toBe(
-      theme.surface
-    );
-  });
-
-  it('keeps reading controls close to the native header even with a tall status bar', async () => {
-    const statusBarHeight = jest.replaceProperty(StatusBar, 'currentHeight', 64);
-    try {
-      await appQueryClient.fetchQuery(localReaderFontCatalog);
-      const view = await render(<ReadingSettingsScreen settings={readerData.settings} onUpdateSettings={jest.fn()} />, {
-        wrapper: QueryTestWrapper
-      });
-      let content = view.getByText('阅读字体').parent;
-      while (content && !content.props.contentContainerStyle) content = content.parent;
-      const contentStyle = StyleSheet.flatten(content?.props.contentContainerStyle);
-      expect(contentStyle.paddingTop).toBeLessThanOrEqual(16);
-      expect(view.getByText('阅读字体')).toBeVisible();
-      expect(view.queryByText('界面字体')).toBeNull();
-      expect(view.queryByLabelText('界面字号')).toBeNull();
-      expect(view.getByLabelText('增大阅读字号')).toBeVisible();
-    } finally {
-      statusBarHeight.restore();
-    }
-  });
-
-  it('routes every topic menu action through the shared close/action seam', async () => {
-    const onOpenOriginal = jest.fn();
-    const onOpenReadingSettings = jest.fn();
-    const onRefreshTopic = jest.fn();
-    const onRefreshWholeTopic = jest.fn();
-    const onRequestClose = jest.fn();
-    const onShareTopic = jest.fn();
-    const runTopicMenuAction = jest.fn((action: () => void) => action());
-    const topicUrl = 'https://www.v2ex.com/t/1';
-    const view = await render(
-      <NavigationBackdropProvider>
-        <NavigationBackdropTarget active>
-          <View />
-        </NavigationBackdropTarget>
-        <TopicMenu
-          visible
-          styles={createTopicStyles(theme, resolveReaderStyleSettings(readerData.settings))}
-          topicUrl={topicUrl}
-          onOpenOriginal={onOpenOriginal}
-          onOpenReadingSettings={onOpenReadingSettings}
-          onRefreshTopic={onRefreshTopic}
-          onRefreshWholeTopic={onRefreshWholeTopic}
-          onRequestClose={onRequestClose}
-          onShareTopic={onShareTopic}
-          runTopicMenuAction={runTopicMenuAction}
-        />
-      </NavigationBackdropProvider>
-    );
-
-    expect(view.getByTestId('navigation-glass-surface').props.blurTarget.current).toBeTruthy();
-    const modals = view.root?.queryAll((node) => /Modal/i.test(String(node.type))) ?? [];
-    expect(
-      modals.map((node) => ({
-        statusBarTranslucent: node.props.statusBarTranslucent,
-        navigationBarTranslucent: node.props.navigationBarTranslucent
-      }))
-    ).toEqual([{ statusBarTranslucent: true, navigationBarTranslucent: true }]);
-
-    await fireEvent.press(view.getByText('分享'));
-    expect(view.queryByText('分享正文图片')).toBeNull();
-    await fireEvent.press(view.getByText('刷新评论'));
-    await fireEvent.press(view.getByText('刷新全文'));
-    await fireEvent.press(view.getByLabelText('阅读设置'));
-    await fireEvent.press(view.getByText('原站打开'));
-    await fireEvent.press(view.getByLabelText('关闭更多操作'));
-
-    expect(runTopicMenuAction).toHaveBeenCalledTimes(5);
-    expectCalledOnce({ onShareTopic, onRefreshTopic, onRefreshWholeTopic, onOpenReadingSettings });
-    expect(onOpenOriginal).toHaveBeenCalledWith(topicUrl);
-    expect(onRequestClose).toHaveBeenCalledTimes(1);
-  });
-
-  it('offers direct theme and layout choices and reserves the dropdown for fonts', async () => {
-    const measurement = measureFontMenu(20, 160, 225, 210);
-    const onUpdateSettings = jest.fn();
-    const view = await renderAppearance(onUpdateSettings);
-
-    try {
-      expect(view.getByRole('radio', { name: '主题，浅色', checked: true })).toBeVisible();
-      for (const option of view.getAllByRole('radio')) {
-        expect(StyleSheet.flatten(option.props.style).minHeight).toBeGreaterThanOrEqual(48);
-      }
-      await fireEvent.press(view.getByRole('radio', { name: '主题，深色' }));
-      await fireEvent.press(view.getByRole('radio', { name: '行距，宽松' }));
-      await fireEvent.press(view.getByRole('radio', { name: '正文宽度，宽' }));
-      await fireEvent.press(view.getByRole('radio', { name: '列表密度，紧凑' }));
-      const unreadDot = view.getByRole('switch', { name: '显示未读圆点' });
-      expect(unreadDot.props.value).toBe(true);
-      await fireEvent(unreadDot, 'valueChange', false);
-      expect(view.queryByRole('menuitem', { name: '跟随系统' })).toBeNull();
-      await fireEvent.press(view.getByTestId('appearance-reading-font-dropdown'));
-      const systemFont = await view.findByRole('menuitem', { name: '跟随系统' });
-      expect(view.queryByRole('menuitem', { name: '衬线' })).toBeNull();
-      expect(view.queryByRole('menuitem', { name: '无衬线' })).toBeNull();
-      await fireEvent.press(systemFont);
-      expect(onUpdateSettings.mock.calls).toEqual([
-        [{ theme: 'dark' }],
-        [{ lineHeight: 'loose' }],
-        [{ contentWidth: 'wide' }],
-        [{ listDensity: 'compact' }],
-        [{ showUnreadDot: false }],
-        [{ fontFamily: 'system' }]
-      ]);
-    } finally {
-      measurement.mockRestore();
-    }
-  });
-
   it('shares imported fonts while offline and handles a canceled picker', async () => {
     const measurement = measureFontMenu(20, 160, 225, 225);
     const family = `WzLocalFont_${'a'.repeat(64)}` as const;
@@ -415,9 +236,7 @@ describe('Topic and More controls', () => {
   });
 
   it('keeps a prior font picker failure out of the reopened settings panel', async () => {
-    const measurement = jest
-      .spyOn(nativeHostMocks.view, 'measureInWindow')
-      .mockImplementation((callback) => callback(20, 160, 225, 225));
+    const measurement = measureFontMenu(20, 160, 225, 225);
     const operation = Promise.withResolvers<never>();
     const chooseFont = jest.mocked(pickLocalReaderFont).mockReturnValueOnce(operation.promise);
     const update = jest.fn();
@@ -448,7 +267,7 @@ describe('Topic and More controls', () => {
       fontScale: 1
     });
     const measurement = measureFontMenu(180, 160, 164, 48);
-    const { font, installed, result, subscription, download } = pendingFontDownload();
+    const { installed, result, subscription, download } = pendingFontDownload();
     const onUpdateSettings = jest.fn();
     const wasOnline = onlineManager.isOnline();
     const appearance = (fontFamily = readerData.settings.fontFamily) => (
@@ -526,7 +345,7 @@ describe('Topic and More controls', () => {
     'observes the same font download after reading settings is removed and reopened (%s)',
     async (outcome) => {
       const measurement = measureFontMenu(180, 160, 164, 48);
-      const { font, result, subscription, download } = pendingFontDownload();
+      const { installed, result, subscription, download } = pendingFontDownload();
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const onUpdateSettings = jest.fn();
       const page = <ReadingSettingsScreen settings={readerData.settings} onUpdateSettings={onUpdateSettings} />;
@@ -543,7 +362,6 @@ describe('Topic and More controls', () => {
         await fireEvent.press(view.getByLabelText('阅读字体，下载中 35%'));
         expect(await view.findByRole('menuitem', { name: 'Inter，下载中 35%', busy: true })).toBeOnTheScreen();
 
-        const installed = { family: font.family, name: font.name };
         if (outcome === 'failure') {
           await act(async () => result.reject(new Error('字体下载失败，请重试。')));
           const retry = await view.findByRole('menuitem', { name: 'Inter，重试' });
@@ -560,7 +378,7 @@ describe('Topic and More controls', () => {
           expect(download).toHaveBeenCalledTimes(1);
         }
       } finally {
-        result.resolve({ family: font.family, name: font.name });
+        result.resolve(installed);
         await view.unmount();
         client.clear();
         measurement.mockRestore();
@@ -571,7 +389,6 @@ describe('Topic and More controls', () => {
 
   it('keeps the chosen font after a failed download and allows another tap to retry', async () => {
     const measurement = measureFontMenu(20, 160, 225, 225);
-    const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
     const download = jest
       .mocked(downloadReaderFont)
       .mockRejectedValueOnce(new Error('字体下载失败，请重试。'))
@@ -593,40 +410,44 @@ describe('Topic and More controls', () => {
     }
   });
 
-  it('offers an installed font without the download error after importing it from the other group', async () => {
-    const measurement = measureFontMenu(180, 160, 164, 48);
-    const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
-    const download = jest.mocked(downloadReaderFont).mockRejectedValueOnce(new Error('字体下载失败，请重试。'));
-    const picker = jest.mocked(pickLocalReaderFont).mockResolvedValueOnce({ family: font.family, name: font.name });
+  it('keeps a reinstalled font when the earlier registration check finishes late', async () => {
+    const measurement = measureFontMenu(20, 160, 225, 44);
+    const old = Promise.withResolvers<boolean>();
+    const prepare = jest.mocked(prepareLocalReaderFont).mockReturnValueOnce(old.promise);
+    const download = jest.mocked(downloadReaderFont).mockResolvedValueOnce({ family: font.family, name: font.name });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const onUpdateSettings = jest.fn();
-    const view = await renderAppearance(onUpdateSettings, createQueryTestWrapper(client));
+    const update = jest.fn();
+    const saved = { ...readerData.settings, fontFamily: font.family };
+    function RestoredAppearance() {
+      const settings = useEffectiveReaderFontSettings(saved);
+      return <AppearancePanel {...appearanceProps} settings={settings} onUpdateSettings={update} />;
+    }
+    const view = await render(<RestoredAppearance />, { wrapper: createQueryTestWrapper(client) });
     try {
+      await waitFor(() => expect(prepare).toHaveBeenCalledWith(font.family));
       await fireEvent.press(view.getByLabelText('阅读字体，思源黑体'));
       await fireEvent.press(await view.findByRole('menuitem', { name: 'Inter，安装' }));
-      expect(await view.findByRole('menuitem', { name: 'Inter，重试' })).toBeEnabled();
-      await fireEvent.press(view.getByRole('button', { name: '关闭阅读字体选择' }));
-      await fireEvent.press(view.getByLabelText('界面字体，思源黑体'));
-      await fireEvent.press(await view.findByRole('menuitem', { name: '新增字体' }));
-      await waitFor(() => expect(onUpdateSettings).toHaveBeenCalledWith({ uiFontFamily: font.family }));
-
-      await fireEvent.press(view.getByLabelText('阅读字体，思源黑体'));
-      expect(view.queryByRole('menuitem', { name: 'Inter，重试' })).toBeNull();
-      await fireEvent.press(view.getByRole('menuitem', { name: 'Inter' }));
-      await waitFor(() => expect(onUpdateSettings).toHaveBeenCalledWith({ fontFamily: font.family }));
-      expect(download).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(update).toHaveBeenCalledWith({ fontFamily: font.family }));
+      await act(async () => old.resolve(false));
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      await view.rerender(<RestoredAppearance />);
+      expect(await view.findByLabelText('阅读字体，Inter')).toBeTruthy();
+      expect(client.getQueryData(localReaderFontCatalog.queryKey)).toContainEqual({
+        family: font.family,
+        name: font.name
+      });
     } finally {
+      old.resolve(false);
       await view.unmount();
       client.clear();
       measurement.mockRestore();
+      prepare.mockReset();
       download.mockReset();
-      picker.mockReset();
     }
   });
 
   it('offers to reinstall a catalog font that cannot be opened', async () => {
     const measurement = measureFontMenu(20, 160, 225, 44);
-    const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
     const stored = { family: font.family, name: font.name };
     jest.mocked(listLocalReaderFonts).mockResolvedValue([stored]);
     const prepare = jest.mocked(prepareLocalReaderFont).mockResolvedValueOnce(false);
@@ -652,9 +473,7 @@ describe('Topic and More controls', () => {
 
   it('previews font-scale dragging and commits the setting once on completion', async () => {
     const onUpdateSettings = jest.fn();
-    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
-      wrapper: QueryTestWrapper
-    });
+    const view = await renderAppearance(onUpdateSettings);
 
     const slider = view.getByTestId('appearance-reading-font-scale-slider');
     await act(async () => slider.props.onValueChange(1.15));

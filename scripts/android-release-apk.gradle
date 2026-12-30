@@ -1,3 +1,16 @@
+static void configureReleaseApkAbis(project) {
+    def requestedReleaseAbis = (project.findProperty("releaseApkAbis") ?: "arm64-v8a")
+            .toString()
+            .split(",")
+            .collect { it.trim() }
+            .findAll { it }
+    def abi = project.android.splits.abi
+    abi.enable = true
+    abi.reset()
+    abi.include(*requestedReleaseAbis)
+    abi.universalApk = false
+}
+
 allprojects { project ->
     if (project.path != ':app' || project.gradle.parent != null) return
     def buildRoot = project.gradle.startParameter.projectProperties.get("wzReleaseBuildDir")
@@ -28,21 +41,7 @@ allprojects { project ->
             throw new GradleException("正式发布不能使用 Android debug 签名默认值。")
         }
 
-        project.android {
-            splits {
-                abi {
-                    def requestedReleaseAbis = (project.findProperty("releaseApkAbis") ?: "arm64-v8a")
-                            .toString()
-                            .split(",")
-                            .collect { it.trim() }
-                            .findAll { it }
-                    enable true
-                    reset()
-                    include(*requestedReleaseAbis)
-                    universalApk false
-                }
-            }
-        }
+        configureReleaseApkAbis(project)
 
         project.androidComponents.finalizeDsl { androidExtension ->
             androidExtension.defaultConfig.buildConfigField("String", "DIAGNOSTIC_BUILD_ID", '"' + buildId + '"')

@@ -7,6 +7,7 @@ import java.util.concurrent.TimeUnit
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,7 +25,7 @@ class ManagedCookieResponsesInstrumentedTest {
     val worker = Executors.newSingleThreadExecutor()
     val finish = java.util.concurrent.CountDownLatch(1)
     val releaseBody = java.util.concurrent.CountDownLatch(1)
-    val receivedError = java.util.concurrent.atomic.AtomicBoolean(false)
+    var terminal: String? = null
     apply(url, "webview_$mode=A; Max-Age=3600; Path=/; HttpOnly")
     cookies.flush()
     val served = worker.submit {
@@ -56,25 +57,35 @@ class ManagedCookieResponsesInstrumentedTest {
         override fun shouldOverrideUrlLoading(view: android.webkit.WebView, target: String) = false
         override fun onPageFinished(view: android.webkit.WebView, target: String) {
           super.onPageFinished(view, target)
-          finish.countDown()
+          if (target == url && terminal == null) {
+            terminal = "complete"
+            finish.countDown()
+          }
         }
         override fun onReceivedError(view: android.webkit.WebView, code: Int, description: String, target: String) {
-          // JS error teardown is asynchronous, after the native callback returns.
-          receivedError.set(true)
-          view.post { view.stopLoading(); view.destroy(); finish.countDown() }
+          terminal = "error"
+          finish.countDown()
         }
       }
       webView.loadUrl(url)
     }
     try {
-      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-      while (!cookies.getCookie(url).orEmpty().contains("webview_$mode=B") && System.nanoTime() < deadline) Thread.sleep(20)
-      assertTrue("the WebView must receive the response cookie", cookies.getCookie(url).orEmpty().contains("webview_$mode=B"))
-      if (mode == "error") releaseBody.countDown()
-      if (mode != "cancel") assertTrue("WebView terminal callback", finish.await(10, TimeUnit.SECONDS))
-      if (mode == "cancel") assertEquals("cancel before load completion", 1L, finish.count)
-      if (mode == "error") assertTrue("actual network error callback", receivedError.get())
-      instrumentation.runOnMainSync { webView.stopLoading(); webView.destroy() }
+      var beforeTeardown: String? = null
+      try {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (!cookies.getCookie(url).orEmpty().contains("webview_$mode=B") && System.nanoTime() < deadline) Thread.sleep(20)
+        assertTrue("the WebView must receive the response cookie", cookies.getCookie(url).orEmpty().contains("webview_$mode=B"))
+        if (mode == "error") releaseBody.countDown()
+        if (mode != "cancel") assertTrue("WebView terminal callback", finish.await(10, TimeUnit.SECONDS))
+      } finally {
+        // Run after the callback returns, exactly once even if the wait failed.
+        instrumentation.runOnMainSync {
+          beforeTeardown = terminal
+          webView.stopLoading()
+          webView.destroy()
+        }
+      }
+      assertEquals("WebView terminal state before teardown", mode.takeUnless { it == "cancel" }, beforeTeardown)
       assertTrue(context.getSharedPreferences("webview-cookie-proof", 0).edit()
         .putInt("pid", android.os.Process.myPid()).putString("mode", mode).commit())
     } finally {
@@ -98,13 +109,17 @@ class ManagedCookieResponsesInstrumentedTest {
     }
   }
 
-  private fun journalSnapshot(): String {
+  private fun cookieEvents(process: String): List<JSONObject> {
     val done = java.util.concurrent.CountDownLatch(1)
     val result = java.util.concurrent.atomic.AtomicReference("")
-    DiagnosticJournal.snapshot { result.set(it.toString()); done.countDown() }
+    DiagnosticJournal.snapshot { result.set(it.getValue("nativeLines") as String); done.countDown() }
     assertTrue(done.await(5, TimeUnit.SECONDS))
-    return result.get()
+    assertFalse(result.get().contains("PRIVATE_COOKIE_PROOF"))
+    return result.get().lineSequence().filter { it.isNotBlank() }.map { JSONObject(it) }.filter {
+      it.optString("processSessionId") == process && it.optString("diagnosticKind") == "network"
+    }.toList()
   }
+
   @Test fun persistRenewalBeforeProcessExit() {
     org.junit.Assume.assumeTrue(androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("cookieProofStage") == "write")
     val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
@@ -113,28 +128,39 @@ class ManagedCookieResponsesInstrumentedTest {
     val store = ManagedCookieResponses({ cookies.getCookie(it) }, ::writePlatformCookieResponses,
       { ReadNetworkDiagnostics.record(it) }, flusher = { cookies.flush() })
     store.within {
-      store.observed(url, "linuxdo", cookies.getCookie(url))
+      store.observed(url, "linuxdo")
       store.receive(Response.Builder().request(Request.Builder().url(url).build())
         .protocol(Protocol.HTTP_1_1).code(200).message("fixture")
         .addHeader("Set-Cookie", "_t=fixture-B; Max-Age=3600; Path=/; HttpOnly")
         .addHeader("Set-Cookie", "_forum_session=fixture-session; Path=/; HttpOnly").build())
     }
     assertEquals("fixture-B", loginCookieValue(cookies.getCookie(url)))
+    val process = DiagnosticJournal.context().getValue("processSessionId") as String
     assertTrue(context.getSharedPreferences("cookie-process-proof", 0).edit()
-      .putInt("pid", android.os.Process.myPid()).commit())
+      .putInt("pid", android.os.Process.myPid()).putString("process", process).commit())
     DiagnosticJournal.recordNetwork(System.currentTimeMillis(), mapOf("operation" to "cookie-response",
       "phase" to "finish", "source" to "linuxdo", "cookieKind" to "login", "cookieAction" to "delete",
       "cookieResult" to "epoch_changed", "cookieEpoch" to 987654,
       "cookie" to "PRIVATE_COOKIE_PROOF", "cookieHash" to "PRIVATE_COOKIE_PROOF"))
-    val journal = journalSnapshot()
-    assertTrue(journal.contains("persisted"))
-    assertTrue(journal.contains("persistent"))
+    val events = cookieEvents(process)
+    val renewal = events.first {
+      it.optString("operation") == "cookie-response" && it.optString("cookieResult") == "settled" &&
+        it.optString("cookieKind") == "login" && it.optString("cookieLifetime") == "persistent" &&
+        it.optString("cookieAccepted") == "accepted"
+    }
+    val sequence = renewal.getLong("cookieWriteSequence")
+    assertTrue(events.any {
+      it.optString("operation") == "cookie-persist" && it.optString("cookieResult") == "persisted" &&
+        it.optLong("cookieWriteSequence", -1) == sequence
+    })
   }
 
   @Test fun restartedProcessAuthenticatesWithPersistedRenewal() {
     org.junit.Assume.assumeTrue(androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("cookieProofStage") == "read")
     val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
-    val previousPid = context.getSharedPreferences("cookie-process-proof", 0).getInt("pid", -1)
+    val preferences = context.getSharedPreferences("cookie-process-proof", 0)
+    val previousPid = preferences.getInt("pid", -1)
+    val process = requireNotNull(preferences.getString("process", null))
     assertTrue(previousPid > 0)
     assertNotEquals(previousPid, android.os.Process.myPid())
     androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
@@ -157,16 +183,17 @@ class ManagedCookieResponsesInstrumentedTest {
       client.newCall(Request.Builder().url("http://127.0.0.1:${server.localPort}/session").build())
         .execute().use { assertEquals(200, it.code) }
       served.get(10, TimeUnit.SECONDS)
-      val journal = journalSnapshot()
-      assertTrue(journal.contains("987654"))
-      assertTrue(journal.contains("epoch_changed"))
-      assertFalse(journal.contains("PRIVATE_COOKIE_PROOF"))
+      assertTrue(cookieEvents(process).any {
+        it.optString("operation") == "cookie-response" && it.optString("cookieKind") == "login" &&
+          it.optString("cookieAction") == "delete" && it.optString("cookieResult") == "epoch_changed" &&
+          it.optInt("cookieEpoch") == 987654
+      })
     } finally {
       server.close(); worker.shutdownNow()
       client.shutdownForTest()
       apply("http://127.0.0.1/", "_t=; Max-Age=0; Path=/", "_forum_session=; Max-Age=0; Path=/")
       cookies.flush()
-      context.getSharedPreferences("cookie-process-proof", 0).edit().clear().commit()
+      preferences.edit().clear().commit()
     }
   }
 
@@ -232,7 +259,7 @@ class ManagedCookieResponsesInstrumentedTest {
     val name = "attributes_${System.nanoTime()}"
     val store = ManagedCookieResponses({ cookies.getCookie(it) }, ::writePlatformCookieResponses, flusher = { cookies.flush() })
     fun receive(vararg values: String, status: Int = 403) = store.within {
-      store.observed(url, "linuxdo", cookies.getCookie(url))
+      store.observed(url, "linuxdo")
       store.receive(Response.Builder().request(Request.Builder().url(url).build())
         .protocol(Protocol.HTTP_1_1).code(status).message("fixture")
         .apply { values.forEach { addHeader("Set-Cookie", it) } }.build())

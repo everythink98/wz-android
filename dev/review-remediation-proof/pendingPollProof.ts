@@ -1,5 +1,5 @@
 import { check } from '../proofCheck';
-import { observePendingPollText } from '../../tests/helpers/pendingPollTextWork';
+import { createContentWorkSample, measureContentWork } from './contentChainProof';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   MAX_COMPOSER_MARKDOWN_LENGTH,
@@ -8,7 +8,7 @@ import {
   normalizePendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
 import { saveNodeSeekPollJournalEntry } from '@/platform/persistence/nodeSeekPollJournal';
-import { materializePendingNodeSeekPolls } from '@/sources/pendingNodeSeekPolls';
+import { materializePendingNodeSeekPolls, preparePendingPollText } from '@/sources/pendingNodeSeekPolls';
 
 export async function verifyPendingPollMaterialization(
   run: (name: string, task: () => Promise<void>, metrics?: Record<string, unknown>) => Promise<void>
@@ -16,9 +16,8 @@ export async function verifyPendingPollMaterialization(
   const metrics = {
     inputChars: MAX_COMPOSER_MARKDOWN_LENGTH,
     pollCount: MAX_COMPOSER_POLL_COUNT,
-    splitInputChars: 0,
-    sliceOutputChars: 0,
-    guards: 0,
+    textWorkChars: 0,
+    staleBlocked: false,
     creates: 0,
     operationMs: 0,
     outputVerified: false,
@@ -61,50 +60,52 @@ export async function verifyPendingPollMaterialization(
         'x'.repeat(MAX_COMPOSER_MARKDOWN_LENGTH - controls.length - tokens.length - suffix.length - 1) +
         '\n';
       const content = prefix + tokens + suffix;
-      const expected =
-        prefix +
-        [...polls]
-          .reverse()
-          .map((_, index) => `nsapp://vote?id=${polls.length - index}`)
-          .join('\n') +
-        suffix;
-      const prepareText = observePendingPollText(metrics, content.length * 6 + 10_000);
+      const expected = prefix + polls.map((_, index) => `nsapp://vote?id=${polls.length - index}`).join('\n') + suffix;
+      const sample = { ...createContentWorkSample('poll-draft', polls.length, content), searchChars: 0 };
+      // Keep native observers inside the synchronous partition, outside Markdown parsing and journal I/O.
+      const draft = measureContentWork(sample, () => preparePendingPollText(content));
+      check(draft?.slots.size === polls.length, 'Missing draft slots');
+      metrics.textWorkChars =
+        sample.searchChars + sample.sliceOutputChars + sample.regexInputWork + sample.replaceInputChars;
+      metrics.descriptorsRestored = sample.descriptorsRestored;
+      check(metrics.textWorkChars <= content.length * 6 + 10_000, 'Pending poll body was repeatedly scanned/copied');
       const started = performance.now();
       let output: string;
+      let current = true;
+      const stale = new Error('Poll owner changed');
+      const options = {
+        identityKey,
+        assertCurrent() {
+          if (!current) throw stale;
+        },
+        confirmReplacement: async () => {
+          throw new Error('Known poll requested replacement confirmation');
+        },
+        createPoll: async () => {
+          metrics.creates++;
+          throw new Error('Remote creation denied by isolated proof');
+        },
+        notify: (message: string) => {
+          throw new Error(message);
+        }
+      };
       try {
-        output = await materializePendingNodeSeekPolls(
-          {
-            content,
-            polls,
-            identityKey,
-            assertCurrent() {
-              metrics.guards++;
-              check(identityKey.startsWith('nodeseek:review-pending-'), 'Fixture identity changed');
-            },
-            confirmReplacement: async () => {
-              throw new Error('Known poll requested replacement confirmation');
-            },
-            createPoll: async () => {
-              metrics.creates++;
-              throw new Error('Remote creation denied by isolated proof');
-            },
-            notify: (message) => {
-              throw new Error(message);
-            }
-          },
-          prepareText
-        );
+        output = await materializePendingNodeSeekPolls({ ...options, content, polls });
       } finally {
         metrics.operationMs = performance.now() - started;
       }
       check(output === expected, 'Materialization changed ordinary body, code, media or marker order');
-      check(output.endsWith('nsapp://vote?id=1\nafter\n'), 'Last marker or trailing body changed');
-      check((output.match(/nsapp:\/\/vote\?id=\d+/g) || []).length === polls.length, 'Remote marker count changed');
-      check(!output.includes('<!-- wz:nodeseek-poll:'), 'A local pending token survived');
-      check(
-        metrics.creates === 0 && metrics.guards === polls.length * 5,
-        'Known-poll identity guards or no-create path changed'
+      const pending = materializePendingNodeSeekPolls({
+        ...options,
+        content: nodeSeekPendingPollToken(polls[0].localId),
+        polls: [polls[0]]
+      });
+      current = false;
+      metrics.staleBlocked = await pending.then(
+        () => false,
+        (error: unknown) => error === stale
       );
+      check(metrics.staleBlocked && metrics.creates === 0, 'A changed owner or duplicate poll was admitted');
       check(metrics.descriptorsRestored, 'Native string descriptors changed during the proof');
       metrics.outputVerified = true;
     },

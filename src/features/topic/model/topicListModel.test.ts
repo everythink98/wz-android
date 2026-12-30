@@ -1,14 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { Reply } from '@/domain/forum/models';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { buildAcceptedAnswerContentItems } from './topicOpeningPresentation';
 import {
-  topicListItemType,
-  topicListContentScope,
   projectTopicListItems,
-  topicListReadingFloor,
   topicListReadingNeedsDisplayedMedia,
   topicListReadingRevision,
+  unresolvedLinuxDoAuthorReferences,
   type TopicListItem
 } from './topicListModel';
 import { createTestReply } from '../../../../tests/helpers/topicFixtures';
@@ -48,56 +46,14 @@ function acceptedAnswerItem(
 }
 
 describe('topic list model', () => {
-  it('keeps a reply quote summary outside continuous body groups but inside its media region', () => {
-    const summary: TopicListItem = {
-      type: 'replyQuoteSummary',
-      key: 'reply:12:quote:2',
-      reply,
-      replyFloor: 2,
-      quote: { reference: { source: 'linuxdo', topicId: '12', postNumber: 2 } },
-      expanded: true,
-      loading: false,
-      hasContent: true
-    };
-    expect(topicListContentScope(summary)).toBe('');
-    expect(topicListContentScope(summary, 'media')).toBe('reply-quote:reply:12:quote:2');
-  });
-
-  it('keeps accepted-answer renderers inside one list item and excludes them from opening selection', () => {
-    const item = acceptedAnswerItem(
-      '<p>first</p><img src="https://secret.example/1.jpg"><img src="https://secret.example/2.jpg"><img src="https://secret.example/3.jpg"><img src="https://secret.example/4.jpg"><img src="https://secret.example/5.jpg"><p>last</p>'
-    );
-    expect(item.content.length).toBeGreaterThan(1);
-    const projection = projectTopicListItems([item], () => true);
-
-    expect(projection.items).toEqual([item]);
-    expect(projection.selectionItems).toEqual([]);
-    expect(projection.mediaPlanStats).toEqual({ networkMediaCount: 5, plannedRowCount: item.content.length });
-    expect(topicListItemType(item)).toBe('topicAcceptedAnswer');
-  });
-
-  it('reports accepted-answer reading only for the full card with actual content', () => {
-    const full = acceptedAnswerItem('<p>answer</p>');
-    expect(topicListReadingFloor(full)).toBe(2);
-    expect(topicListReadingFloor({ ...full, preview: true })).toBeUndefined();
-    expect(topicListReadingFloor({ ...full, content: [] })).toBeUndefined();
-    expect(
-      topicListReadingFloor({
-        ...full,
-        content: [{ type: 'accessNotice', key: 'notice', label: 'restricted', detail: 'restricted' }]
-      })
-    ).toBeUndefined();
-    expect(topicListReadingFloor({ ...full, readingFloor: undefined })).toBeUndefined();
-  });
-
-  it('keeps a poll-only accepted answer eligible for full-card reading', () => {
-    const item = acceptedAnswerItem('<forum-discourse-poll name="choice"></forum-discourse-poll>', false, [
-      { name: 'choice', options: [{ id: 'a', label: 'A' }] }
-    ]);
-    expect(item.content.map((content) => content.type)).toEqual(['poll']);
-    expect(topicListReadingFloor(item)).toBe(2);
-    expect(topicListReadingFloor({ ...item, preview: true })).toBeUndefined();
-    expect(projectTopicListItems([item], () => true).mediaPlanStats.plannedRowCount).toBe(1);
+  it('only looks up authors for quotes visible in the expanded answer', () => {
+    const item = acceptedAnswerItem('<p>accepted</p>');
+    const references = [3, 4, 5, 6].map((postNumber) => ({ source: 'linuxdo' as const, topicId: '12', postNumber }));
+    expect(unresolvedLinuxDoAuthorReferences(item, '12')).toEqual([]);
+    for (const length of [3, 4]) {
+      const quotedPosts = references.slice(0, length).map((reference) => ({ reference }));
+      expect(unresolvedLinuxDoAuthorReferences(item, '12', { ...reply, quotedPosts })).toEqual(references.slice(0, 3));
+    }
   });
 
   it('includes every accepted-answer renderer in its reading revision', () => {
@@ -115,6 +71,14 @@ describe('topic list model', () => {
     expect(topicListReadingRevision({ ...first, content: [] })).toBeUndefined();
   });
 
+  it('invalidates a saved offset when the image changes shape even if its label is unchanged', () => {
+    const portrait = acceptedAnswerItem(
+      '<p><img width="400" height="800" src="https://img.example/a.jpg" alt="图"></p>'
+    );
+    const wide = acceptedAnswerItem('<p><img width="800" height="400" src="https://img.example/a.jpg" alt="图"></p>');
+    expect(topicListReadingRevision(portrait)).not.toBe(topicListReadingRevision(wide));
+  });
+
   it('waits for displayed media when all accepted-answer body renderers are media only', () => {
     const media = acceptedAnswerItem(
       '<p><img src="https://img.example/1.jpg"></p><p><img src="https://img.example/2.jpg"></p>'
@@ -124,47 +88,6 @@ describe('topic list model', () => {
       topicListReadingNeedsDisplayedMedia(acceptedAnswerItem('<p>answer</p><img src="https://img.example/1.jpg">'))
     ).toBe(false);
     expect(topicListReadingNeedsDisplayedMedia({ ...media, content: [] })).toBe(false);
-  });
-
-  it('gives terminal headers a stable FlashList item type', () => {
-    const row = {
-      ...contentRow(),
-      defaultTabId: 'node-0-tab-0',
-      tabs: [{ id: 'node-0-tab-0', title: 'Overview' }],
-      type: 'terminalReportHeader' as const
-    };
-
-    expect(
-      topicListItemType({ type: 'topicContent', key: 'topic-terminal', content: { type: 'content', key: 'row', row } })
-    ).toBe('topicContent:terminalReportHeader');
-    expect(
-      topicListItemType({
-        type: 'replyContent',
-        key: 'reply-terminal',
-        content: row,
-        first: true,
-        last: false,
-        reply,
-        replyFloor: 2
-      })
-    ).toBe('replyContent:terminalReportHeader');
-  });
-
-  it('includes a single-cell reply payload kind in its FlashList view type', () => {
-    expect(
-      topicListItemType({
-        bodyContent: {
-          ...contentRow(),
-          runs: [{ text: 'code' }],
-          text: 'code',
-          type: 'codeBlock'
-        },
-        key: 'reply-floor-2',
-        reply,
-        replyFloor: 2,
-        type: 'reply'
-      })
-    ).toBe('reply:codeBlock');
   });
 
   it('aggregates only planned parent rows and opaque media counts', () => {
@@ -212,13 +135,11 @@ describe('topic list model', () => {
       { type: 'topicPostlude', key: 'postlude' }
     ];
 
-    const visible = vi.fn(() => true);
-    const projection = projectTopicListItems(items, visible);
+    const projection = projectTopicListItems(items, () => true);
     expect(projection.mediaPlanStats).toEqual({ networkMediaCount: 6, plannedRowCount: 3 });
     expect(JSON.stringify(projection.mediaPlanStats)).not.toContain('secret.example');
     expect(projection.items).toEqual(items);
     expect(projection.selectionItems).toEqual([{ documentId: 'opening', rowKey: 'opening-1', selectionToken }]);
-    expect(visible).toHaveBeenCalledTimes(items.length);
     const hiddenOpening = projectTopicListItems(items, (item) => item.key !== 'opening-1');
     expect(hiddenOpening.mediaPlanStats).toEqual({ networkMediaCount: 2, plannedRowCount: 2 });
     expect(hiddenOpening.selectionItems).toEqual([]);

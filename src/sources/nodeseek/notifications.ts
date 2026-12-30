@@ -1,12 +1,14 @@
 import { positiveInteger } from '@/domain/forum/numericValues';
+import { findReplyLocation } from '@/domain/forum/replyLocation';
 import {
   NodeSeekNotificationSearchIncomplete,
   NodeSeekReplySearchIncomplete
 } from '@/domain/forum/replySearchContinuation';
-import type { Reply } from '@/domain/forum/models';
 import { accessRequirementFromObject } from '@/domain/forum/accessRequirements';
-import { absoluteUrl, isRecord, recordText as text, toIsoString } from '@/domain/forum/html';
+import { absoluteUrl, toIsoString } from '@/domain/forum/html';
+import { isRecord, recordText as text } from '@/domain/shared/record';
 import { notificationPageQuality } from '@/domain/notifications/notificationQuality';
+import { nodeSeekRecipientUid } from '@/domain/notifications/conversations';
 import {
   annotateSourceDiagnosticSummary,
   mergeSourceDiagnosticSummaries
@@ -26,10 +28,9 @@ import type {
 } from '@/sources/notificationAdapter';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import { fetchWithTimeout } from '@/platform/network/request';
-import { nodeSeekReplyReceipt } from '@/sources/replyReceipt';
-import { isNodeSeekChallengeResponse, NODESEEK_BASE_URL, nodeSeekTopicUrl } from './protocol';
-import { runNodeSeekAction } from './actionClient';
+import { fetchWithTimeout, readTextResponse } from '@/platform/network/request';
+import { isNodeSeekChallengeResponse, NODESEEK_BASE_URL, nodeSeekPositiveId, nodeSeekTopicUrl } from './protocol';
+import { nodeSeekReplyReceipt, runNodeSeekAction } from './actionClient';
 import { getNodeSeekReplies, getNodeSeekTopic } from './reader';
 import { nodeSeekMarkdownToHtml } from './markdown';
 
@@ -122,7 +123,7 @@ function notificationResponseError(data: unknown) {
 }
 
 async function fetchJson(path: string, options: NotificationAdapterAccess) {
-  const response = await fetchWithTimeout(
+  const { response, text: body } = await fetchWithTimeout(
     `${NODESEEK_BASE_URL}${path}`,
     withBrowserFetchIntent(
       {
@@ -135,9 +136,9 @@ async function fetchJson(path: string, options: NotificationAdapterAccess) {
       },
       { owner: 'account', priority: 'background' }
     ),
-    options
+    options,
+    readTextResponse
   );
-  const body = await response.text();
   if (isNodeSeekChallengeResponse(response, body, response.url || `${NODESEEK_BASE_URL}${path}`)) {
     throw Object.assign(new Error('NodeSeek 需要完成 Cloudflare 验证'), {
       source: 'nodeseek',
@@ -194,10 +195,14 @@ async function fetchJson(path: string, options: NotificationAdapterAccess) {
   return data;
 }
 
+function actionOptions({ fetcher, signal, timeoutMs, userAgent }: NotificationAdapterAccess) {
+  return { fetcher, signal, timeoutMs, userAgent };
+}
+
 function privateReceiverUid(item: ForumNotification) {
   const id = item.target.type === 'private-conversation' ? item.target.conversationId : '';
-  const uid = Number(id);
-  if (!/^\d+$/.test(id) || !Number.isSafeInteger(uid) || uid <= 0) {
+  const uid = nodeSeekRecipientUid(id);
+  if (!uid) {
     throw new Error('NodeSeek 私信会话标识不正确');
   }
   return uid;
@@ -435,7 +440,7 @@ export const nodeSeekNotificationAdapter = {
       const unknownReadMessageIds: string[] = [];
       for (const message of messages) {
         if (message.senderId !== conversationId || message.unread === false) continue;
-        if (message.unread && /^\d+$/.test(message.id)) unreadMessageIds.push(message.id);
+        if (message.unread && nodeSeekPositiveId(message.id)) unreadMessageIds.push(message.id);
         else unknownReadMessageIds.push(message.id);
       }
       return {
@@ -452,6 +457,7 @@ export const nodeSeekNotificationAdapter = {
     }
     const readerOptions = {
       authenticated: true,
+      deferPolls: item.target.type === 'topic-post',
       fetcher: options.fetcher,
       nodeSeekUserAgent: options.userAgent,
       signal: options.signal,
@@ -465,38 +471,37 @@ export const nodeSeekNotificationAdapter = {
     const topic = initial || continuation!.topic;
     const floor = item.target.postNumber;
     const commentId = positiveInteger(item.target.postId || '');
-    const matchesTarget = (candidate: Reply) =>
-      commentId ? candidate.commentId === commentId : candidate.floor === floor;
-    let reply = initial?.replies.find(matchesTarget);
-    if (!reply) {
-      try {
-        const pageResult = await getNodeSeekReplies(item.target.topicId, {
-          ...readerOptions,
-          initialTopicPageRead: Boolean(initial),
-          order: 'oldest',
-          position: {
-            kind: 'target',
-            target: {
-              ...(commentId ? { commentId } : {}),
-              ...(continuation ? { nodeSeekScan: continuation.cursor } : {}),
-              ...(floor ? { floor } : {})
-            }
-          }
-        });
-        reply = pageResult.items.find(matchesTarget);
-      } catch (error) {
-        if (!(error instanceof NodeSeekReplySearchIncomplete)) throw error;
-        const { source, id, title, author, url, createdAt } = topic;
-        throw new NodeSeekNotificationSearchIncomplete(
-          error.cursor,
-          { source, id, title, author, url, createdAt },
-          item.id,
-          options.identityKey
-        );
-      }
+    const target = {
+      ...(commentId ? { commentId } : {}),
+      ...(continuation ? { nodeSeekScan: continuation.cursor } : {}),
+      ...(floor ? { floor } : {})
+    };
+    try {
+      const page = await getNodeSeekReplies(item.target.topicId, {
+        ...readerOptions,
+        initialTopic: initial,
+        order: 'oldest',
+        position: { kind: 'target', target }
+      });
+      const reply = findReplyLocation(page.items, target);
+      if (!reply) throw new Error('NodeSeek 消息对应的帖子内容未找到');
+      return {
+        notification: item,
+        title: topic.title,
+        contentHtml: reply.contentHtml,
+        topic,
+        ...(commentId && page.currentPage ? { replyPageHint: page.currentPage } : {})
+      };
+    } catch (error) {
+      if (!(error instanceof NodeSeekReplySearchIncomplete)) throw error;
+      const { source, id, title, author, url, createdAt } = topic;
+      throw new NodeSeekNotificationSearchIncomplete(
+        error.cursor,
+        { source, id, title, author, url, createdAt },
+        item.id,
+        options.identityKey
+      );
     }
-    if (!reply) throw new Error('NodeSeek 消息对应的帖子内容未找到');
-    return { notification: item, title: topic.title, contentHtml: reply.contentHtml, topic };
   },
 
   async markRead(
@@ -507,7 +512,8 @@ export const nodeSeekNotificationAdapter = {
     const group = item.target.type === 'private-conversation' ? 'message' : item.remoteGroup;
     const ids = group === 'message' ? detail.unreadMessageIds || [] : item.remoteReadId ? [item.remoteReadId] : [];
     if (!ids.length) return { confirmed: false, message: '原站没有返回可确认的未读标识' };
-    if (!ids.every((id) => /^\d+$/.test(id))) {
+    const readIds = ids.map(nodeSeekPositiveId);
+    if (readIds.includes(undefined)) {
       return { confirmed: false, message: '原站返回的未读标识不正确' };
     }
     const field =
@@ -518,12 +524,9 @@ export const nodeSeekNotificationAdapter = {
         path: `/api/notification/${group}/markViewed`,
         method: 'POST',
         headers: {},
-        body: JSON.stringify({ [field]: ids.map(Number) })
+        body: JSON.stringify({ [field]: readIds })
       },
-      fetcher: options.fetcher,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-      userAgent: options.userAgent
+      ...actionOptions(options)
     });
     return isRecord(result) && result.success === true
       ? { confirmed: true }
@@ -544,13 +547,9 @@ export const nodeSeekNotificationAdapter = {
         headers: {},
         body: JSON.stringify({ receiverUid, content, markdown: true })
       },
-      fetcher: options.fetcher,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-      userAgent: options.userAgent
+      ...actionOptions(options)
     });
     const receipt = nodeSeekReplyReceipt(data);
-    if (receipt.kind === 'rejected') throw Object.assign(new Error(receipt.message), { serverRejected: true });
     if (receipt.kind !== 'confirmed') return { kind: 'unconfirmed', message: 'NodeSeek 未确认私信已发送' };
     return { kind: 'confirmed', ...(receipt.message ? { message: receipt.message } : {}) };
   },
@@ -564,10 +563,7 @@ export const nodeSeekNotificationAdapter = {
           headers: {},
           body: undefined
         },
-        fetcher: options.fetcher,
-        signal: options.signal,
-        timeoutMs: options.timeoutMs,
-        userAgent: options.userAgent
+        ...actionOptions(options)
       });
       if (!isRecord(data) || data.success !== true) {
         return { confirmed: false, message: 'NodeSeek 未确认全部消息已读，请刷新核对原站状态' };

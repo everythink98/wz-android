@@ -8,20 +8,35 @@ import { fileURLToPath } from 'node:url';
 const STAMP_VERSION = 3;
 const scriptPath = fileURLToPath(import.meta.url);
 const defaultRoot = path.resolve(path.dirname(scriptPath), '..');
+const editorEntry = 'ui/composer/editorRuntime.tsx';
+const editorOutput = 'ui/composer/generated/editorDocument.js';
+const webOutput = 'platform/web/styles.generated.json';
+
+// Generated assets are leaves in the Android bundle, but callers depend on their source inputs.
+export function generatedSourceGraph(srcDir) {
+  const graph = new Map();
+  if (existsSync(path.join(srcDir, editorEntry))) graph.set(editorOutput, new Set([editorEntry]));
+  const web = path.posix.dirname(webOutput);
+  if (existsSync(path.join(srcDir, web))) {
+    const styles = readdirSync(path.join(srcDir, web)).filter((file) => file.endsWith('.less'));
+    graph.set(webOutput, new Set(styles.map((file) => web + '/' + file)));
+  }
+  return graph;
+}
 
 function compileStyle(filename) {
   return less.render(readFileSync(filename, 'utf8'), { filename });
 }
 
 async function buildWebViewStyles() {
-  const dir = path.join(defaultRoot, 'src/platform/web');
+  const output = path.join(defaultRoot, 'src', webOutput);
+  const dir = path.dirname(output);
   const styles = {};
   for (const name of readdirSync(dir).sort()) {
     if (!name.endsWith('.less') || name.startsWith('_')) continue;
     const { css } = await compileStyle(path.join(dir, name));
     styles[path.basename(name, '.less')] = css.trim();
   }
-  const output = path.join(dir, 'styles.generated.json');
   const json = JSON.stringify(styles);
   if (!existsSync(output) || readFileSync(output, 'utf8') !== json) writeFileSync(output, json);
 }
@@ -90,8 +105,8 @@ export async function buildComposerEditor({
   force = false,
   stampPath = path.join(root, 'node_modules', '.cache', 'wz-android', 'composer-editor.stamp.json')
 } = {}) {
-  const outputDirectory = path.join(root, 'src', 'ui', 'composer', 'generated');
-  const outputPath = path.join(outputDirectory, 'editorDocument.js');
+  const outputPath = path.join(root, 'src', editorOutput);
+  const outputDirectory = path.dirname(outputPath);
 
   if (!force) {
     const cachedBytes = isFreshStamp(root, outputPath, stampPath);
@@ -103,7 +118,7 @@ export async function buildComposerEditor({
   const imports = new Set();
   const result = await build({
     absWorkingDir: root,
-    entryPoints: ['src/ui/composer/editorRuntime.tsx'],
+    entryPoints: ['src/' + editorEntry],
     outfile: 'editor.js',
     bundle: true,
     minify: true,

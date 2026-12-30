@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import * as SecureStore from 'expo-secure-store';
-import {
-  LINUXDO_USER_AGENT_STORAGE_KEY,
-  NODESEEK_USER_AGENT_STORAGE_KEY,
-  sanitizeWebViewUserAgent
-} from '@/platform/android/userAgent';
+import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
+import { readWebViewUserAgent, saveWebViewUserAgent, type UserAgentSite } from '@/platform/storage/webViewUserAgent';
 import { migrateLegacyCookieSnapshots } from '@/platform/storage/legacyCookieSnapshotMigration';
 import { withAbortableTimeout } from '@/platform/network/request';
 import {
@@ -16,15 +12,12 @@ import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import type { SessionSite } from '@/domain/session/siteSessionState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
-type UserAgentSite = 'nodeseek' | 'linuxdo';
 type RestorePhase =
   'reading' | 'read-failed' | 'retry-read' | 'migrating' | 'migration-failed' | 'retry-migration' | 'ready';
 const failed = (phase: RestorePhase) => phase === 'read-failed' || phase === 'migration-failed';
 const recovering = (phase: RestorePhase) => failed(phase) || phase === 'retry-read' || phase === 'retry-migration';
 const RESTORE_ERROR = '本地登录身份读取失败，请重试';
 const RESTORE_TIMEOUT_MS = 5_000;
-const storageKey = (site: UserAgentSite) =>
-  site === 'nodeseek' ? NODESEEK_USER_AGENT_STORAGE_KEY : LINUXDO_USER_AGENT_STORAGE_KEY;
 
 function runTimedPhase(task: (signal: AbortSignal) => Promise<void>, onSuccess: () => void, onFailure: () => void) {
   const owner = new AbortController();
@@ -102,7 +95,7 @@ export function useLocalIdentityRestore({
   const commitUserAgent = useCallback(
     (site: UserAgentSite, value: string) => {
       setUserAgent(site, value);
-      const write = replaceCredentialWrite(gates[site], () => SecureStore.setItemAsync(storageKey(site), value));
+      const write = replaceCredentialWrite(gates[site], () => saveWebViewUserAgent(site, value));
       writes.current[site] = write;
       void write.catch(() => undefined);
     },
@@ -111,7 +104,7 @@ export function useLocalIdentityRestore({
 
   const loadAgent = useCallback(
     async (site: UserAgentSite, signal: AbortSignal) => {
-      const saved = await SecureStore.getItemAsync(storageKey(site));
+      const saved = await readWebViewUserAgent(site);
       if (!signal.aborted && gates[site].generation === 0) setUserAgent(site, sanitizeWebViewUserAgent(saved ?? ''));
     },
     [gates, setUserAgent]
@@ -132,7 +125,7 @@ export function useLocalIdentityRestore({
               gate.generation,
               async ({ isCurrent: writeIsCurrent }) => {
                 if (!isCurrent()) return;
-                await SecureStore.setItemAsync(storageKey(site), userAgent);
+                await saveWebViewUserAgent(site, userAgent);
                 if (isCurrent() && writeIsCurrent()) setUserAgent(site, userAgent);
               }
             );

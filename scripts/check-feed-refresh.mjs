@@ -4,7 +4,9 @@ import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { withAndroidGestures, prepareDeviceEvidence } from './agent-device-runtime.mjs';
 import {
+  assertPendingRefresh,
   assertSettledFeedSourcePage,
+  orderedFeedSourceTabs,
   captureRefreshIndicatorBlue,
   selectFeedSourceAtTop,
   sendMotionEvent
@@ -54,7 +56,7 @@ await withAndroidGestures(serial, async ({ run: device, snapshot }) => {
       device('gesture', 'pan', String(x), String(y), '0', String(distance), '600');
       await settled(`short-pull-${distance}`);
     }
-    for (const scenario of ['cancel', 'pull-back', 'pull-sideways']) {
+    for (const scenario of ['pull-back', 'pull-sideways', 'cancel']) {
       try {
         motion('DOWN', x, y);
         motion('MOVE', x, y + 200);
@@ -72,16 +74,14 @@ await withAndroidGestures(serial, async ({ run: device, snapshot }) => {
       await settled(scenario, scenario === 'pull-sideways' ? 60000 : 1000);
     }
     device('gesture', 'pan', String(x), String(y), '0', String(end - y), '800');
+    await setTimeout(1000);
+    assertPendingRefresh(capture('normal-refresh-after-cancel-refreshing'), baseline);
     await settled('normal-refresh-after-cancel', 60000);
     console.log('PASS: Feed short pulls, long pull, reversal, sideways handoff, cancellation and next refresh.');
   } else {
     for (const interruption of ['source-swipe', 'bottom-tab']) {
-      device('press', 'id="feed-source-all"');
-      device('press', 'id="feed-source-yaohuo"');
-      device('wait', 'id="feed-topic-first"', '60000');
-      const tabs = snapshot()
-        .filter((n) => n.identifier?.startsWith('feed-source-'))
-        .sort((a, b) => a.rect.x - b.rect.x);
+      selectFeedSourceAtTop(device, 'yaohuo');
+      const tabs = orderedFeedSourceTabs(snapshot());
       const current = tabs.findIndex((n) => n.identifier === 'feed-source-yaohuo');
       const direction = tabs[current + 1] ? -1 : 1;
       const next = tabs[current - direction];
@@ -106,10 +106,7 @@ await withAndroidGestures(serial, async ({ run: device, snapshot }) => {
         path.join(evidence, `${interruption}-pending.json`),
         JSON.stringify({ baseline, pendingBlue, pendingNodes }, null, 2)
       );
-      assert(
-        pendingBlue > baseline + 80,
-        'Precondition: refresh must still be visibly pending before interruption; use a controlled slow connection.'
-      );
+      assertPendingRefresh(pendingBlue, baseline);
       if (interruption === 'source-swipe') {
         device(
           'gesture',

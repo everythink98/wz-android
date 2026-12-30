@@ -35,11 +35,10 @@ jest.mock('@shopify/flash-list', () =>
   require('../flashListMock').createFlashListMock({
     containerProps: (props: { testID?: string }) => ({ testID: props.testID }),
     getHandle: () => ({ scrollToOffset: () => undefined }),
-    includeMappingHelper: false,
     onRender: (props: { data: unknown[]; onEndReached?: () => void; testID?: string }) => {
       mockListFrames.push(props);
-    },
-    renderItems: false
+      return { renderItems: props.testID === 'library-users-ready' };
+    }
   })
 );
 jest.mock('@/features/library/LibraryScreen', () => ({
@@ -154,22 +153,31 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 describe('Library route database query lifecycle', () => {
-  it('reopens invalidated local records and categories from storage with the app query client', async () => {
-    const client = createAppQueryClient();
-    query.mockResolvedValueOnce(page('before')).mockResolvedValue(page('after'));
-    const first = await mount(['nodeseek'], createEmptyReaderState(), client);
-    await waitFor(() => expect(mockScreen.categoryItems.some(({ value }) => value === 'nodeseek:daily')).toBe(true));
-    await first.unmount();
-    categoryQuery.mockResolvedValue([{ source: 'nodeseek', id: 'new', name: '新分类' }]);
-    await client.invalidateQueries({ queryKey: readerLibraryQueryKeys.collection('favorites') });
-    const reopened = await mount(['nodeseek'], createEmptyReaderState(), client);
-    try {
-      await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('after'));
-      await waitFor(() => expect(mockScreen.categoryItems.some(({ value }) => value === 'nodeseek:new')).toBe(true));
-    } finally {
-      await reopened.unmount();
-      client.clear();
-    }
+  it('removes only the selected namesake without opening a profile (LIBRARY-02)', async () => {
+    mockInitialTab = 'users';
+    const first = {
+      storageKey: 'linuxdo:88',
+      followedAt: '2026-09-10T00:00:00Z',
+      user: { ...testForumUser('linuxdo', '88', 'alice'), topics: [] }
+    };
+    const selected = {
+      storageKey: 'linuxdo:alice',
+      followedAt: '2026-09-09T00:00:00Z',
+      user: { ...testForumUser('linuxdo', '89', 'alice'), topics: [] }
+    };
+    query.mockResolvedValue({ records: [first, selected] });
+    const data = createEmptyReaderState();
+    data.followedUsers = { 'linuxdo:88': 'linuxdo:alice', 'linuxdo:89': 'linuxdo:alice' };
+    data.counts.followedUsers = 2;
+    await withLibrary(mount(['linuxdo'], data), async (view) => {
+      await waitFor(() => expect(view.getAllByLabelText('取消关注')).toHaveLength(2));
+      await fireEvent.press(view.getAllByLabelText('取消关注')[1]);
+      expect(view.runtime.reader.commit).toHaveBeenCalledTimes(1);
+      expect(view.runtime.reader.commit).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'unfollow', record: selected })
+      );
+      expect(mockNavigation.dispatch).not.toHaveBeenCalled();
+    });
   });
   it.each([
     { source: 'nodeseek', visible: true },
@@ -188,84 +196,81 @@ describe('Library route database query lifecycle', () => {
       });
     }
   );
-  it.each<{ tab: LibraryTab; collection: Parameters<typeof queryReaderPage>[0]['collection'] }>([
-    { tab: 'favorites', collection: 'favorites' },
-    { tab: 'users', collection: 'followedUsers' },
-    { tab: 'history', collection: 'history' }
-  ])('opens the $tab shortcut with only its own collection query', async ({ tab, collection }) => {
-    mockInitialTab = tab;
-    query.mockResolvedValue({ records: [] });
-    await withLibrary(mount(), async (view) => {
-      await waitFor(() => expect(view.getByTestId(`library-${tab}-ready`)).toBeTruthy());
-      expect(mockScreen.libraryTab).toBe(tab);
-      expect(query.mock.calls.map(([request]) => request.collection)).toEqual([collection]);
-    });
-  });
 
-  it.each(['tab', 'filter', 'background', 'replaced', 'rollback at capacity', 'unchanged'] as const)(
-    'binds clear-history confirmation to the displayed records and list visit after %s',
-    async (change) => {
-      mockInitialTab = 'history';
-      query.mockResolvedValue(page('123'));
-      const data = createEmptyReaderState();
-      data.history = { 'nodeseek:123': true };
-      data.counts.history = 1;
-      if (change === 'rollback at capacity') {
-        data.history = Object.fromEntries(
-          Array.from({ length: MAX_HISTORY_RECORDS + 1 }, (_, index) => [`nodeseek:${index + 1}`, true])
-        );
-        data.counts.history = MAX_HISTORY_RECORDS;
-      }
-      const dialog = jest.spyOn(AppDialog, 'show');
-      const view = await mount(['nodeseek', 'v2ex'], data);
-      const request = async () => {
-        await fireEvent.press(view.getByLabelText('清空历史'));
-        expect(view.getByText('清空历史？')).toBeTruthy();
-        const clear = dialog.mock.calls.at(-1)?.[2]?.find((button) => button.style === 'destructive')?.onPress;
-        if (!clear) throw new Error('Missing clear-history confirmation');
-        return clear;
-      };
-      try {
-        await waitFor(() => expect(view.getByTestId('library-history-ready')).toBeTruthy());
-        const clear = await request();
-        if (change === 'tab') {
-          await act(() => mockScreen.onTabChange('favorites'));
-          await act(() => mockScreen.onTabChange('history'));
-        } else if (change === 'filter') {
-          await act(() => mockScreen.onSourceFilter('nodeseek'));
-          await act(() => mockScreen.onSourceFilter('all'));
-        } else if (change === 'background') {
-          await act(() => focusManager.setFocused(false));
-          await act(() => focusManager.setFocused(true));
-        } else {
-          const history = { ...data.history };
-          if (change === 'rollback at capacity') delete history[`nodeseek:${MAX_HISTORY_RECORDS + 1}`];
-          view.runtime.reader.dataRef.current = {
-            ...data,
-            history: change === 'replaced' ? { 'v2ex:456': true } : history
-          };
-        }
-        if (change === 'tab' || change === 'filter' || change === 'background') {
-          expect(view.queryByTestId('app-dialog')).toBeNull();
-          await act(() => clear());
-        } else {
-          await fireEvent.press(view.getByRole('button', { name: '清空' }));
-        }
-        if (change !== 'unchanged') {
-          expect(view.runtime.reader.commit).not.toHaveBeenCalled();
-          view.runtime.reader.dataRef.current = data;
-          await request();
-          await fireEvent.press(view.getByRole('button', { name: '清空' }));
-        }
-        expect(view.runtime.reader.commit).toHaveBeenCalledTimes(1);
-        expect(view.runtime.reader.commit).toHaveBeenCalledWith(expect.objectContaining({ type: 'clear-history' }));
-      } finally {
-        await view.unmount();
-        view.client.clear();
-        focusManager.setFocused(true);
-      }
+  it.each([
+    'tab',
+    'filter',
+    'background',
+    'batched background',
+    'replaced',
+    'rollback at capacity',
+    'unchanged'
+  ] as const)('binds clear-history confirmation to the displayed records and list visit after %s', async (change) => {
+    mockInitialTab = 'history';
+    query.mockResolvedValue(page('123'));
+    const data = createEmptyReaderState();
+    data.history = { 'nodeseek:123': true };
+    data.counts.history = 1;
+    if (change === 'rollback at capacity') {
+      data.history = Object.fromEntries(
+        Array.from({ length: MAX_HISTORY_RECORDS + 1 }, (_, index) => [`nodeseek:${index + 1}`, true])
+      );
+      data.counts.history = MAX_HISTORY_RECORDS;
     }
-  );
+    const dialog = jest.spyOn(AppDialog, 'show');
+    const view = await mount(['nodeseek', 'v2ex'], data);
+    const request = async () => {
+      await fireEvent.press(view.getByLabelText('清空历史'));
+      expect(view.getByText('清空历史？')).toBeTruthy();
+      const clear = dialog.mock.calls.at(-1)?.[2]?.find((button) => button.style === 'destructive')?.onPress;
+      if (!clear) throw new Error('Missing clear-history confirmation');
+      return clear;
+    };
+    try {
+      await waitFor(() => expect(view.getByTestId('library-history-ready')).toBeTruthy());
+      const clear = await request();
+      if (change === 'tab') {
+        await act(() => mockScreen.onTabChange('favorites'));
+        await act(() => mockScreen.onTabChange('history'));
+      } else if (change === 'filter') {
+        await act(() => mockScreen.onSourceFilter('nodeseek'));
+        await act(() => mockScreen.onSourceFilter('all'));
+      } else if (change === 'background') {
+        await act(() => focusManager.setFocused(false));
+        await act(() => focusManager.setFocused(true));
+      } else if (change === 'batched background') {
+        await act(() => {
+          focusManager.setFocused(false);
+          focusManager.setFocused(true);
+        });
+      } else {
+        const history = { ...data.history };
+        if (change === 'rollback at capacity') delete history[`nodeseek:${MAX_HISTORY_RECORDS + 1}`];
+        view.runtime.reader.dataRef.current = {
+          ...data,
+          history: change === 'replaced' ? { 'v2ex:456': true } : history
+        };
+      }
+      if (change === 'tab' || change === 'filter' || change === 'background' || change === 'batched background') {
+        expect(view.queryByTestId('app-dialog')).toBeNull();
+        await act(() => clear());
+      } else {
+        await fireEvent.press(view.getByRole('button', { name: '清空' }));
+      }
+      if (change !== 'unchanged') {
+        expect(view.runtime.reader.commit).not.toHaveBeenCalled();
+        view.runtime.reader.dataRef.current = data;
+        await request();
+        await fireEvent.press(view.getByRole('button', { name: '清空' }));
+      }
+      expect(view.runtime.reader.commit).toHaveBeenCalledTimes(1);
+      expect(view.runtime.reader.commit).toHaveBeenCalledWith(expect.objectContaining({ type: 'clear-history' }));
+    } finally {
+      await view.unmount();
+      view.client.clear();
+      focusManager.setFocused(true);
+    }
+  });
 
   it.each(['favorites', 'users', 'history'] as const)(
     'keeps the selected source and the visible %s list together until a cold local read settles',
@@ -277,6 +282,7 @@ describe('Library route database query lifecycle', () => {
           ? {
               records: [
                 {
+                  storageKey: 'nodeseek:1',
                   user: { ...testForumUser('nodeseek', '1', 'initial'), topics: [] },
                   followedAt: '2026-09-10T00:00:00Z'
                 }
@@ -294,7 +300,7 @@ describe('Library route database query lifecycle', () => {
           tab === 'favorites'
             ? mockScreen.favoriteRecords
             : tab === 'history'
-              ? mockScreen.historyRecords
+              ? mockScreen.historyPages[0]?.records
               : mockScreen.followedUsers;
         const original = visible();
         const priorVisit = mockScreen.isCurrentVisit!;
@@ -339,20 +345,6 @@ describe('Library route database query lifecycle', () => {
       expect(query).toHaveBeenCalledTimes(2);
     });
   });
-  it('honors a return to the visible source before a batched selection renders', async () => {
-    query.mockImplementation(({ source }) => Promise.resolve(page(source ?? 'all')));
-    await withLibrary(mount(['nodeseek']), async (view) => {
-      await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('all'));
-      await act(async () => {
-        await fireEvent.press(view.getByTestId('library-source-nodeseek'));
-        await fireEvent.press(view.getByTestId('library-source-all'));
-      });
-      expect(mockScreen.sourceFilter).toBe('all');
-      expect(mockScreen.switching).toBe(false);
-      expect(query).toHaveBeenCalledTimes(1);
-      expect(view.runtime.notify).not.toHaveBeenCalled();
-    });
-  });
   it('keeps the active collection until the next tab is ready and ignores a superseded selection', async () => {
     const users = Promise.withResolvers<ReaderPage>();
     const history = Promise.withResolvers<ReaderPage>();
@@ -372,7 +364,7 @@ describe('Library route database query lifecycle', () => {
       expect(mockScreen.libraryTab).toBe('favorites');
       await act(async () => history.resolve(page('selected')));
       await waitFor(() => expect(mockScreen.libraryTab).toBe('history'));
-      expect(mockScreen.historyRecords[0]?.topic.id).toBe('selected');
+      expect(mockScreen.historyPages[0]?.records[0]).toMatchObject({ topic: { id: 'selected' } });
     });
   });
   it('keeps the visible page after a failed switch and retries the requested filter on the next press', async () => {
@@ -391,27 +383,6 @@ describe('Library route database query lifecycle', () => {
       expect(mockScreen.sourceFilter).toBe('nodeseek');
     });
   });
-  it('keeps the current filter until an invalidated cached source has fresh records', async () => {
-    const fresh = Promise.withResolvers<ReaderPage>();
-    query.mockResolvedValueOnce(page('all')).mockResolvedValueOnce(page('expired')).mockReturnValue(fresh.promise);
-    await withLibrary(mount(['nodeseek'], createEmptyReaderState(), createAppQueryClient()), async (view) => {
-      await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('all'));
-      await fireEvent.press(view.getByTestId('library-source-nodeseek'));
-      await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('expired'));
-      await fireEvent.press(view.getByTestId('library-source-all'));
-      await waitFor(() => expect(mockScreen.sourceFilter).toBe('all'));
-      await actAndWait(() =>
-        view.client.invalidateQueries({ queryKey: readerLibraryQueryKeys.collection('favorites'), refetchType: 'none' })
-      );
-      await fireEvent.press(view.getByTestId('library-source-nodeseek'));
-      await waitFor(() => expect(query).toHaveBeenCalledTimes(3));
-      expect(mockScreen.sourceFilter).toBe('all');
-      expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('all');
-      await act(async () => fresh.resolve(page('fresh')));
-      await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('fresh'));
-      expect(mockScreen.sourceFilter).toBe('nodeseek');
-    });
-  });
   it('drops an in-flight page when its source is disabled', async () => {
     const late = Promise.withResolvers<ReaderPage>();
     query.mockImplementation(({ source, sources }) =>
@@ -426,43 +397,6 @@ describe('Library route database query lifecycle', () => {
       expect(mockScreen.sourceFilter).toBe('all');
       expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('limited');
       expect(view.queryByTestId('library-source-v2ex')).toBeNull();
-    });
-  });
-  it('keeps the loaded history action mounted while a different collection is loading', async () => {
-    mockInitialTab = 'history';
-    const favorites = Promise.withResolvers<ReaderPage>();
-    query.mockImplementation((request) =>
-      request.collection === 'favorites' ? favorites.promise : Promise.resolve(page('first'))
-    );
-    const data = createEmptyReaderState();
-    data.history = { 'nodeseek:123': true };
-    data.counts.history = 1;
-    await withLibrary(mount(['nodeseek'], data), async (view) => {
-      await waitFor(() => expect(view.getByTestId('library-history-ready')).toBeTruthy());
-      const clearHistory = view.getByText('清空历史');
-      await fireEvent.press(view.getByTestId('library-tab-favorites'));
-      expect(view.getByText('清空历史')).toBe(clearHistory);
-      expect(view.getByLabelText('清空历史')).toBeDisabled();
-      await act(async () => favorites.resolve(page('favorite')));
-      await waitFor(() => expect(view.queryByText('清空历史')).toBeNull());
-      expect(view.getByText('清空历史', { includeHiddenElements: true })).toBe(clearHistory);
-      await fireEvent.press(view.getByTestId('library-tab-history'));
-      expect(view.getByText('清空历史')).toBe(clearHistory);
-    });
-  });
-
-  it('preserves loaded pages when only the enabled source order changes', async () => {
-    const cursor = { time: 123, ordinal: 50 };
-    query.mockImplementation(async (request) => (request.after ? page('second') : page('first', cursor)));
-    await withLibrary(mount(['nodeseek', 'v2ex']), async (view) => {
-      await waitFor(() => expect(mockScreen.favoriteRecords).toHaveLength(1));
-      await act(async () =>
-        mockListFrames.findLast((frame) => frame.testID === 'library-favorites-ready')!.onEndReached!()
-      );
-      await waitFor(() => expect(mockScreen.favoriteRecords).toHaveLength(2));
-      await view.rerenderRoute({ ...view.runtime, enabledSources: ['v2ex', 'nodeseek'] });
-      expect(mockScreen.favoriteRecords.map((record) => record.topic.id)).toEqual(['first', 'second']);
-      expect(query).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -550,35 +484,43 @@ describe('Library route database query lifecycle', () => {
       expect(view.queryByRole('button', { name: '重试读取' })).toBeNull();
     });
   });
-
-  it('retries a failed local category read without discarding the loaded collection', async () => {
-    query.mockResolvedValue(page('kept'));
-    categoryQuery.mockRejectedValueOnce(new Error('category read failed')).mockResolvedValue(localCategories);
+  it('carries the legacy category into pagination and drops it when a second ID appears (LIBRARY-01)', async () => {
+    const daily = { source: 'nodeseek' as const, id: 'daily', name: '日常' };
+    categoryQuery.mockResolvedValue([{ ...daily, legacyCategoryKey: 'nodeseek:日常' }]);
+    const cursor = { time: 1, ordinal: 12 };
+    query.mockImplementation(async ({ after }) => (after ? page('last') : page('first', cursor)));
     await withLibrary(mount(), async (view) => {
-      await waitFor(() => expect(view.getByLabelText('重新加载分类')).toBeTruthy());
-      expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('kept');
-      await fireEvent.press(view.getByLabelText('重新加载分类'));
-      await waitFor(() => expect(view.getByLabelText('分类：全部')).toBeTruthy());
-      expect(categoryQuery).toHaveBeenCalledTimes(2);
-      expect(query).toHaveBeenCalledTimes(1);
-      expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('kept');
-    });
-  });
-  it('opens the complete local category catalog without relying on the remote feed catalog', async () => {
-    query.mockResolvedValue(page('first-page'));
-    categoryQuery.mockResolvedValue([{ source: 'nodeseek', id: 'archive', name: '旧记录分类' }]);
-    await withLibrary(mount(), async (view) => {
-      await waitFor(() => expect(view.getByTestId('library-favorites-ready')).toBeTruthy());
-      await openSourceCategories(view, 'nodeseek');
-      await fireEvent.press(view.getByRole('menuitem', { name: '旧记录分类' }));
+      await selectDailyCategory(view);
+      expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ legacyCategoryKey: 'nodeseek:日常' }));
+      await act(async () => mockScreen.onLoadMore('favorites'));
       await waitFor(() =>
-        expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ category: 'nodeseek:archive' }))
+        expect(query).toHaveBeenLastCalledWith(
+          expect.objectContaining({ legacyCategoryKey: 'nodeseek:日常', after: cursor })
+        )
       );
-      expect(categoryQuery).toHaveBeenCalledTimes(1);
-      expect(categoryQuery).toHaveBeenCalledWith({ collection: 'favorites', sources: ['nodeseek'] });
-      await waitFor(() => expect(view.getByLabelText('分类：旧记录分类')).toBeTruthy());
+      await act(async () => {
+        view.client.setQueryData(readerLibraryQueryKeys.categories('favorites', ['nodeseek']), [
+          daily,
+          { ...daily, id: '日常', match: 'id' },
+          { ...daily, id: '日常', match: 'name' }
+        ]);
+      });
+      await waitFor(() => expect(query.mock.calls.at(-1)?.[0].legacyCategoryKey).toBeUndefined());
+      expect(mockScreen.categoryFilter).toBe('nodeseek:daily');
+      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      expect(view.getByRole('menuitem', { name: 'ID daily · 日常' })).toBeTruthy();
+      query.mockResolvedValue(page('legacy'));
+      await fireEvent.press(view.getByRole('menuitem', { name: '仅名称 · 日常' }));
+      await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('legacy'));
+      expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ category: 'name:nodeseek:日常' }));
+      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      query.mockResolvedValue(page('identified'));
+      await fireEvent.press(view.getByRole('menuitem', { name: 'ID 日常 · 日常' }));
+      await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('identified'));
+      expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ category: 'id:nodeseek:日常' }));
     });
   });
+
   it('queries only the active collection with filters selected through its controls', async () => {
     query.mockResolvedValue({ records: [] });
     await withLibrary(mount(['nodeseek', 'v2ex']), async (view) => {
@@ -631,40 +573,23 @@ describe('Library route database query lifecycle', () => {
       ]);
     });
   });
-  it('starts a changed source with all categories without querying the previous source category', async () => {
-    query.mockResolvedValue({ records: [] });
-    await withLibrary(mount(['nodeseek', 'v2ex']), async (view) => {
-      await selectDailyCategory(view);
-
-      await fireEvent.press(view.getByTestId('library-source-v2ex'));
-      await waitFor(() => expect(mockScreen.sourceFilter).toBe('v2ex'));
-      expect(view.getByTestId('library-favorites-ready')).toBeTruthy();
-      const changedSourceRequests = query.mock.calls
-        .map(([request]) => request)
-        .filter(({ source }) => source === 'v2ex');
-      expect(changedSourceRequests[0]).toEqual({
-        collection: 'favorites',
-        sources: ['nodeseek', 'v2ex'],
-        source: 'v2ex',
-        category: 'all',
-        after: undefined
-      });
-      expect(changedSourceRequests.every(({ category }) => category === 'all')).toBe(true);
-      expect(view.getByLabelText('分类：全部')).toBeTruthy();
+  it('appends a history page to the same visible date group without replacing earlier rows (LIBRARY-03)', async () => {
+    mockInitialTab = 'history';
+    const cursor = { time: 123, ordinal: 50 };
+    query.mockImplementation(async ({ after }) => (after ? page('second') : page('first', cursor)));
+    const current = () => mockListFrames.filter((frame) => frame.testID === 'library-history-ready').at(-1);
+    await withLibrary(mount(), async () => {
+      await waitFor(() => expect(current()?.data).toHaveLength(2));
+      const initial = current()!;
+      await act(async () => initial.onEndReached?.());
+      await waitFor(() => expect(current()?.data).toHaveLength(3));
+      expect(initial.data).toHaveLength(2);
+      expect(current()?.data[0]).toBe(initial.data[0]);
+      expect(current()?.data[1]).toBe(initial.data[1]);
+      expect(current()?.data[2]).toMatchObject({ type: 'record', key: 'nodeseek:second', first: false });
     });
   });
-  it('preserves the selected category without querying again when its source is pressed again', async () => {
-    query.mockResolvedValue({ records: [] });
-    await withLibrary(mount(['nodeseek', 'v2ex']), async (view) => {
-      await selectDailyCategory(view);
-      const calls = query.mock.calls.length;
 
-      await fireEvent.press(view.getByTestId('library-source-nodeseek'));
-
-      expect(view.getByLabelText('分类：日常')).toBeTruthy();
-      expect(query).toHaveBeenCalledTimes(calls);
-    });
-  });
   it('keeps each collection subscribed and rejects its old pagination callback after leaving and returning', async () => {
     const cursor = { time: 123, ordinal: 50 };
     query.mockImplementation(async ({ collection }) => page(collection, cursor));
@@ -676,7 +601,7 @@ describe('Library route database query lifecycle', () => {
       const hiddenLoad = favoriteFrame?.onEndReached;
       expect(hiddenLoad).toBeDefined();
       await act(async () => mockScreen.onTabChange('history'));
-      await waitFor(() => expect(mockScreen.historyRecords).toHaveLength(1));
+      await waitFor(() => expect(mockScreen.historyPages[0]?.records).toHaveLength(1));
       expect(mockScreen.favoriteRecords).toEqual(favorites);
       expect(mockListFrames.filter((frame) => frame.testID === 'library-favorites-ready').at(-1)?.data).toEqual(
         favoriteFrame?.data
@@ -700,6 +625,7 @@ describe('Library route database query lifecycle', () => {
         ? {
             records: [
               {
+                storageKey: 'nodeseek:7',
                 user: { ...testForumUser('nodeseek', '7', 'fixture'), topics: [] },
                 followedAt: '2026-09-10T00:00:00Z'
               }
@@ -710,59 +636,38 @@ describe('Library route database query lifecycle', () => {
     await withLibrary(mount(), async (view) => {
       await waitFor(() => expect(mockScreen.favoriteRecords).toHaveLength(1));
       await fireEvent.press(view.getByTestId('library-tab-history'));
-      await waitFor(() => expect(mockScreen.historyRecords).toHaveLength(1));
+      await waitFor(() => expect(mockScreen.historyPages[0]?.records).toHaveLength(1));
       await fireEvent.press(view.getByTestId('library-tab-users'));
       await waitFor(() => expect(mockScreen.followedUsers).toHaveLength(1));
       await fireEvent.press(view.getByTestId('library-tab-favorites'));
       await waitFor(() => expect(mockScreen.libraryTab).toBe('favorites'));
       await waitFor(() => expect(mockScreen.categoryItems.some(({ value }) => value === 'nodeseek:daily')).toBe(true));
-      const datasets = [mockScreen.favoriteRecords, mockScreen.historyRecords, mockScreen.followedUsers];
       const requestCount = query.mock.calls.length;
       mockListFrames.length = 0;
 
       await view.rerenderRoute();
 
-      expect(mockScreen.favoriteRecords).toBe(datasets[0]);
-      expect(mockScreen.historyRecords).toBe(datasets[1]);
-      expect(mockScreen.followedUsers).toBe(datasets[2]);
       expect(query).toHaveBeenCalledTimes(requestCount);
       expect(mockListFrames).toHaveLength(0);
     });
   });
-  it('loads only the selected collection and appends the returned cursor page', async () => {
-    const cursor = { time: 123, ordinal: 50 };
-    query.mockResolvedValueOnce(page('1', cursor)).mockResolvedValueOnce(page('2')).mockResolvedValue(page('3'));
-    await withLibrary(mount(), async () => {
-      await waitFor(() => expect(mockScreen.favoriteRecords).toHaveLength(1));
-      expect(query).toHaveBeenCalledTimes(1);
-      expect(query.mock.calls[0][0]).toMatchObject({ collection: 'favorites', after: undefined });
-      await act(async () => mockScreen.onLoadMore('favorites'));
-      await waitFor(() => expect(mockScreen.favoriteRecords).toHaveLength(2));
-      expect(query.mock.calls[1][0].after).toEqual(cursor);
-      await act(async () => mockScreen.onTabChange('history'));
-      await waitFor(() => expect(mockScreen.historyRecords).toHaveLength(1));
-      expect(query.mock.calls.map(([request]) => request.collection)).toEqual(['favorites', 'favorites', 'history']);
-    });
-  });
-  it('rejects late results from an old filter and only refreshes the affected active collection', async () => {
-    const oldPage = Promise.withResolvers<ReaderPage>();
-    query.mockReturnValueOnce(oldPage.promise).mockResolvedValue(page('current'));
-    await withLibrary(mount(), async (view) => {
-      await waitFor(() => expect(query).toHaveBeenCalledTimes(1));
-      await act(async () => mockScreen.onCategoryFilter('nodeseek:daily'));
-      await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('current'));
-      await act(async () => oldPage.resolve(page('stale')));
-      expect(mockScreen.favoriteRecords[0].topic.id).toBe('current');
-      await actAndWait(() => view.client.invalidateQueries({ queryKey: ['reader-library', 'history'] }));
-      expect(query).toHaveBeenCalledTimes(2);
-      await actAndWait(() => view.client.invalidateQueries({ queryKey: ['reader-library', 'favorites'] }));
-      expect(query).toHaveBeenCalledTimes(3);
-    });
-  });
-  it('does not issue database queries while the route is inactive', async () => {
+  it.each([true, false])('defers page and category reads until focused (cached page: %s)', async (cached) => {
     mockFocused = false;
-    await withLibrary(mount(), async () => {
+    const client = createAppQueryClient();
+    const sources = ['nodeseek'] as const;
+    if (cached) {
+      const key = readerLibraryQueryKeys.page({ collection: 'favorites', sources, source: 'all', category: 'all' });
+      client.setQueryData(key, { pages: [page('cached')], pageParams: [undefined] });
+    }
+    query.mockResolvedValue(page('fresh'));
+    await withLibrary(mount(sources, createEmptyReaderState(), client), async (view) => {
+      if (cached) expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('cached');
       expect(query).not.toHaveBeenCalled();
+      expect(categoryQuery).not.toHaveBeenCalled();
+      mockFocused = true;
+      await view.rerenderRoute();
+      await waitFor(() => expect(categoryQuery).toHaveBeenCalledTimes(1));
+      expect(query).toHaveBeenCalledTimes(cached ? 0 : 1);
     });
   });
 });

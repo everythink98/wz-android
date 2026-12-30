@@ -18,15 +18,10 @@ import { type NativeSyntheticEvent, Platform, View, type ViewProps, type ViewIns
 import Animated, { cancelAnimation, type SharedValue, useEvent, useSharedValue } from 'react-native-reanimated';
 import { useTopicSelectionBackReport } from '../useTopicRouteBeforeRemove';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
-import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { beginDiagnosticTrace, finishDiagnosticTrace, recordDiagnosticError } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
-
-export type TopicSelectionItem = Readonly<{
-  documentId: 'opening' | 'title';
-  rowKey: string;
-  selectionToken: string;
-}>;
+import { nativeSelectionErrorCodes, type DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
+import type { TopicSelectionItem } from '../model/topicListModel';
 
 type NativeSelectionRow = TopicSelectionItem & { nativeId: string };
 type SelectionDrag = { revision: string; dragId: number; active: boolean };
@@ -106,18 +101,13 @@ function nativeRowId(sessionHash: number, rowKey: string) {
 function nativeRowsFor(sessionKey: string, items: readonly TopicSelectionItem[], existingIds?: Map<string, string>) {
   const rowIds = existingIds || new Map<string, string>();
   const sessionHash = hashPart(sessionKey);
-  let revision = FNV_OFFSET;
   const rows = items.map((item) => {
     const nativeId = existingIds?.get(item.rowKey) ?? nativeRowId(sessionHash, item.rowKey);
     if (!existingIds) rowIds.set(item.rowKey, nativeId);
-    revision = hashPart(item.documentId, revision);
-    revision = hashPart(item.rowKey, revision);
-    revision = hashPart(item.selectionToken, revision);
     return { ...item, nativeId };
   });
   const valid = rowIds.size === items.length && !rowIds.has('');
-  const documentKey = `${sessionKey}:${(revision >>> 0).toString(36)}`;
-  return { sessionKey, sessionHash, documentKey, rows, rowIds, valid };
+  return { sessionKey, sessionHash, rows, rowIds, valid };
 }
 
 export function TopicSelectionSurface({
@@ -136,31 +126,32 @@ export function TopicSelectionSurface({
   } | null>;
   sessionKey: string;
 }) {
-  const committed = useRef<ReturnType<typeof nativeRowsFor> | null>(null);
-  const snapshot = useMemo(() => {
-    const previous = committed.current;
+  const enabled = Boolean(Platform.OS === 'android' && NativeForumSelection && routeActive && items.length);
+  const [document, setDocument] = useState(() => ({
+    snapshot: nativeRowsFor(sessionKey, items),
+    enabled,
+    generation: 0
+  }));
+  const { snapshot, generation } = document;
+  const changedRows = useMemo(() => {
     const sameRows =
-      previous?.sessionKey === sessionKey &&
-      previous.rows.length === items.length &&
-      items.every((item, index) => item.rowKey === previous.rows[index].rowKey);
+      snapshot.sessionKey === sessionKey &&
+      snapshot.rows.length === items.length &&
+      items.every((item, index) => item.rowKey === snapshot.rows[index].rowKey);
     if (!sameRows) return nativeRowsFor(sessionKey, items);
     const unchanged = items.every((item, index) => {
-      const row = previous.rows[index];
+      const row = snapshot.rows[index];
       return item.documentId === row.documentId && item.selectionToken === row.selectionToken;
     });
-    return unchanged ? previous : nativeRowsFor(sessionKey, items, previous.rowIds);
-  }, [items, sessionKey]);
-  useCommitRefValue(committed, snapshot);
-  const { documentKey } = snapshot;
+    return unchanged ? null : nativeRowsFor(sessionKey, items, snapshot.rowIds);
+  }, [items, sessionKey, snapshot]);
+  if (changedRows || document.enabled !== enabled) {
+    setDocument({ snapshot: changedRows ?? snapshot, enabled, generation: generation + 1 });
+  }
   const nativeRef = useRef<NativeForumSelectionRef | null>(null);
-  const nativeEnabled = Boolean(
-    Platform.OS === 'android' && NativeForumSelection && routeActive && snapshot.valid && snapshot.rows.length > 0
-  );
+  const nativeEnabled = enabled && snapshot.valid;
   const surfaceId = useId();
-  const lifecycleKey = `${documentKey}:${nativeEnabled}`;
-  const [document, setDocument] = useState({ key: lifecycleKey, generation: 0 });
-  if (document.key !== lifecycleKey) setDocument({ key: lifecycleKey, generation: document.generation + 1 });
-  const revision = `${documentKey}:${surfaceId}:${document.generation}`;
+  const revision = `${surfaceId}:${generation}`;
   const [horizontalTargets, setHorizontalTargets] = useState<Record<string, SelectionHorizontalTarget>>({});
   const registerHorizontalTarget = useCallback((id: string, target: SelectionHorizontalTarget) => {
     setHorizontalTargets((current) => ({ ...current, [id]: target }));
@@ -173,9 +164,8 @@ export function TopicSelectionSurface({
       });
   }, []);
   const drag = useSharedValue<SelectionDrag>({ revision: '', dragId: 0, active: false });
-  const eventBinding = useCommittedRef({ revision, nativeEnabled, horizontalTargets });
-  const revisionChanged =
-    eventBinding.current.revision !== revision || eventBinding.current.nativeEnabled !== nativeEnabled;
+  const eventBinding = useCommittedRef({ revision, horizontalTargets });
+  const revisionChanged = eventBinding.current.revision !== revision;
   const horizontalTargetIds = useMemo(() => Object.keys(horizontalTargets), [horizontalTargets]);
   const onSelectionDragChange = useEvent<NativeSyntheticEvent<SelectionDrag>>(
     (event) => {
@@ -241,20 +231,8 @@ export function TopicSelectionSurface({
   const onSelectionError = useLatestCallback(
     ({ nativeEvent }: NativeSyntheticEvent<{ code: string; revision: string }>) => {
       if (!mounted.current || !nativeEnabled || nativeEvent.revision !== revision) return;
-      const code = (
-        [
-          'blank-identity',
-          'duplicate-native-id',
-          'duplicate-row-key',
-          'invalid-selection-token',
-          'revision-reused',
-          'copy-mapping-mismatch',
-          'copy-denied',
-          'system-actions-load',
-          'system-action-run'
-        ] as const
-      ).find((value) => value === nativeEvent.code);
-      if (!code || lastErrorRef.current === `${revision}:${code}`) return;
+      const { code } = nativeEvent;
+      if (!nativeSelectionErrorCodes.has(code) || lastErrorRef.current === `${revision}:${code}`) return;
       lastErrorRef.current = `${revision}:${code}`;
       recordSelectionError(code);
     }

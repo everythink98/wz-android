@@ -76,8 +76,15 @@ export function retainNotificationSourceChains(
   previous: NotificationListData,
   refreshed: NotificationListData,
   retained: ReadonlyMap<NotificationSource, number>,
-  failures: ReadonlyMap<NotificationSource, { pageIndex: number; error: SourceErrorInfo; cursor?: string; seq: number }>
+  failures: ReadonlyMap<
+    NotificationSource,
+    { pageIndex: number; error: SourceErrorInfo; cursor?: string; seq: number }
+  >,
+  listSource: NotificationListSource = 'all'
 ): NotificationListData {
+  const sources = listSource === 'all' ? notificationSources : [listSource];
+  const pageParam = (cursors: NonNullable<NotificationPageParam['allCursors']>): NotificationPageParam =>
+    listSource === 'all' ? { allCursors: { ...cursors } } : { sourceCursor: cursors[listSource] };
   const retainedSources = [...retained];
   let pageCount = refreshed.pages.length;
   previous.pages.forEach((page, index) => {
@@ -86,8 +93,8 @@ export function retainNotificationSourceChains(
       retainedSources.some(
         ([source, first]) =>
           first <= index &&
-          (previous.pageParams[index]?.allCursors?.[source] != null ||
-            page.nextPage.allCursors?.[source] != null ||
+          (notificationPageCursor(previous.pageParams[index], listSource, source) != null ||
+            notificationPageCursor(page.nextPage, listSource, source) != null ||
             page.errors[source] ||
             page.historyNotices?.[source])
       )
@@ -115,13 +122,13 @@ export function retainNotificationSourceChains(
     const errors: NotificationListPage['errors'] = {};
     const historyNotices: NonNullable<NotificationListPage['historyNotices']> = {};
     const retryTargets: NonNullable<NotificationListPage['retryTargets']> = {};
-    for (const source of notificationSources) {
+    for (const source of sources) {
       const usePrevious = keepsPrevious(source);
       const input = usePrevious ? previous : refreshed;
       const page = usePrevious ? oldPage : newPage;
-      const requested = input.pageParams[index]?.allCursors?.[source];
+      const requested = notificationPageCursor(input.pageParams[index], listSource, source);
       if (requested !== undefined) requestedCursors[source] = requested;
-      const next = page?.nextPage.allCursors?.[source];
+      const next = notificationPageCursor(page?.nextPage, listSource, source);
       if (next !== undefined) nextCursors[source] = next;
       const failure = failures.get(source);
       const error = failure ? (failure.pageIndex === index ? failure.error : undefined) : page?.errors[source];
@@ -137,11 +144,11 @@ export function retainNotificationSourceChains(
       items: [...received, ...kept],
       errors,
       hasMore: Object.values(nextCursors).some((cursor) => cursor != null),
-      nextPage: { allCursors: { ...nextCursors } },
+      nextPage: pageParam(nextCursors),
       ...(Object.keys(historyNotices).length ? { historyNotices } : {}),
       ...(Object.keys(retryTargets).length ? { retryTargets } : {})
     });
-    pageParams.push(index === 0 ? {} : { allCursors: requestedCursors });
+    pageParams.push(index === 0 ? {} : pageParam(requestedCursors));
   }
   return { pages, pageParams };
 }
@@ -260,10 +267,14 @@ export function commitNotificationSourceRetry(
       nextPage: { allCursors }
     };
   };
-  const firstFollowingCursor = data.pageParams.slice(pageIndex + 1).find((param) => param.allCursors?.[source] != null)
-    ?.allCursors?.[source];
-  const discardSourceSuffix = aggregate && retainedFailure && firstFollowingCursor !== nextCursor;
-  const pages = data.pages.map((oldPage, index) => {
+  const discardSourceSuffix =
+    retainedFailure &&
+    data.pageParams
+      .slice(pageIndex + 1)
+      .map((param) => notificationPageCursor(param, listSource, source))
+      .find((value) => value != null) !== nextCursor;
+  const truncate = !aggregate && discardSourceSuffix;
+  const pages = (truncate ? data.pages.slice(0, pageIndex + 1) : data.pages).map((oldPage, index) => {
     const discardSource = index > pageIndex && discardSourceSuffix;
     if (index !== pageIndex && !discardSource) return dropReplacedRows(oldPage);
     const errors = { ...oldPage.errors };
@@ -291,20 +302,18 @@ export function commitNotificationSourceRetry(
       items: [...(error ? dropReplacedRows(oldPage).items : otherSourceItems), ...page.items]
     });
   });
+  if (!aggregate) return { pages, pageParams: truncate ? data.pageParams.slice(0, pageIndex + 1) : data.pageParams };
   const sourceAdvancedAfterPage =
     !retainedFailure &&
-    aggregate &&
-    (data.pages.some(
+    data.pages.some(
       (laterPage, index) =>
         index > pageIndex &&
         (data.pageParams[index]?.allCursors?.[source] != null ||
           laterPage.nextPage.allCursors?.[source] != null ||
           Boolean(laterPage.errors[source]) ||
           laterPage.items.some((item) => item.source === source))
-    ) ||
-      (nextCursor != null &&
-        data.pageParams.some((param, index) => index > pageIndex && param.allCursors?.[source] === nextCursor)));
-  if (aggregate && pageIndex !== pages.length - 1 && !sourceAdvancedAfterPage) {
+    );
+  if (pageIndex !== pages.length - 1 && !sourceAdvancedAfterPage) {
     let tailCursor = nextCursor;
     if (retainedFailure && !discardSourceSuffix) {
       // Other sources can append pages while this source is paused.
@@ -340,33 +349,30 @@ export function resolveNotificationNextPage({
   nextPage: NotificationPageParam;
   consumedPages: readonly NotificationPageParam[];
   retainedFailures?: readonly NotificationListPage[];
-}): { nextPage: NotificationPageParam | undefined; repeatedSources: NotificationSource[] } {
-  if (!hasMore) return { nextPage: undefined, repeatedSources: [] };
+}): NotificationPageParam | undefined {
+  if (!hasMore) return undefined;
   if (source !== 'all') {
     const cursor = nextPage.sourceCursor;
-    if (!cursor) return { nextPage: undefined, repeatedSources: [] };
-    if (consumedPages.some((page) => page.sourceCursor === cursor)) {
-      return { nextPage: undefined, repeatedSources: [source] };
-    }
-    return { nextPage, repeatedSources: [] };
+    if (
+      !cursor ||
+      retainedFailures.some((page) => page.retryTargets?.[source]) ||
+      consumedPages.some((page) => page.sourceCursor === cursor)
+    )
+      return undefined;
+    return nextPage;
   }
 
   const allCursors = { ...nextPage.allCursors };
-  const repeatedSources: NotificationSource[] = [];
   let hasNextPage = false;
   for (const candidate of notificationSources) {
     const cursor = allCursors[candidate];
     if (!cursor) continue;
-    if (retainedFailures.some((page) => page.retryTargets?.[candidate])) {
+    if (
+      retainedFailures.some((page) => page.retryTargets?.[candidate]) ||
+      consumedPages.some((page) => page.allCursors?.[candidate] === cursor)
+    )
       allCursors[candidate] = null;
-      continue;
-    }
-    if (consumedPages.some((page) => page.allCursors?.[candidate] === cursor)) {
-      allCursors[candidate] = null;
-      repeatedSources.push(candidate);
-    } else {
-      hasNextPage = true;
-    }
+    else hasNextPage = true;
   }
-  return { nextPage: hasNextPage ? { allCursors } : undefined, repeatedSources };
+  return hasNextPage ? { allCursors } : undefined;
 }

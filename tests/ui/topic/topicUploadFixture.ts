@@ -16,12 +16,8 @@ jest.mock('@/platform/media/prepareUploadImage', () => ({
   prepareUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined })
 }));
 
-jest.mock('@/sources/linuxdo/imageUpload', () => ({
-  loadLinuxDoUploadRules: async () => ({ allowedExtensions: ['png'], maxImageBytes: 4 * 1024 * 1024 }),
-  prepareLinuxDoUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined })
-}));
-
 jest.mock('@/platform/media/boundedUploadImage', () => ({
+  prepareBoundedUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined }),
   validateUploadArtifact: () => 128
 }));
 

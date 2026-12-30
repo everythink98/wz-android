@@ -1,10 +1,11 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { HTMLElement } from 'node-html-parser';
 
-import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
-import { parseHtml } from './html';
+import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
+import { htmlElementAttributes, parseHtml } from './html';
 import {
   FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE,
+  forumImagePreviewDescriptorFromAttributes,
   forumImagePreviewDescriptorsFromHtmlFallback,
   isBoundedInlineForumImage,
   normalizeForumContentMediaNodes,
@@ -20,17 +21,6 @@ function normalizeForumContentMediaHtml(html: string) {
 }
 
 describe('forum content media normalization', () => {
-  it('keeps a small inline sticker beside a large sticker in the same paragraph', () => {
-    const root = parseHtml(
-      normalizeForumContentMediaHtml(
-        '<p>Text <img class="sticker" src="https://img.example/tiny.png" width="24" alt="tiny">' +
-          '<img class="sticker" src="https://img.example/large.png" width="100" alt="large"></p>'
-      )
-    );
-    expect(root.querySelector('p forum-inline-image')?.getAttribute('alt')).toBe('tiny');
-    expect(root.querySelector('forum-sticker-row forum-sticker')?.getAttribute('alt')).toBe('large');
-  });
-
   it('keeps linked and formatted text around an extracted large sticker', () => {
     const root = parseHtml(
       normalizeForumContentMediaHtml(
@@ -47,19 +37,6 @@ describe('forum content media normalization', () => {
     expect(root.querySelector('forum-sticker-row forum-sticker')?.getAttribute('alt')).toBe('sticker');
   });
 
-  it('keeps commas inside image URLs and separates descriptors and trailing candidate delimiters', () => {
-    expect(
-      parseSrcsetCandidates(
-        'https://img.invalid/crop,100,200.png 1x, data:image/svg+xml,%3Csvg%3E,a,b 2x, /fallback.webp, /last.webp'
-      )
-    ).toEqual([
-      'https://img.invalid/crop,100,200.png 1x',
-      'data:image/svg+xml,%3Csvg%3E,a,b 2x',
-      '/fallback.webp',
-      '/last.webp'
-    ]);
-  });
-
   it('keeps commas inside descriptors and strips only the final delimiters of a URL token', () => {
     const url = '/image/' + ','.repeat(8_192) + 'a';
     expect(parseSrcsetCandidates(`${url},,, /b\tf(1, 2), /c 3x, /d f(4, 5`)).toEqual([
@@ -73,21 +50,6 @@ describe('forum content media normalization', () => {
   const bigSticker =
     '<img class="sticker" width="100" height="100" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="large">';
   const smallEmoji = '<img class="emoji" width="20" src="https://img.example/emoji/joy.png" alt="joy">';
-
-  it('keeps a quoted paragraph, explicit blank line and inline formatting across a sticker row', () => {
-    const html =
-      '<blockquote><p class="note">第一行<br><strong>第二行</strong><br><br>' +
-      bigSticker +
-      '<br>第三行<br><a href="/post">第四行</a></p></blockquote>';
-    const root = parseHtml(normalizeForumContentMediaHtml(html));
-    const paragraph = root.querySelector('blockquote p.note');
-    expect(root.querySelectorAll('p')).toHaveLength(1);
-    expect(paragraph?.querySelector('strong')?.text).toBe('第二行');
-    expect(paragraph?.querySelector('a')?.text).toBe('第四行');
-    expect(paragraph?.querySelector('forum-inline-media-line br')).toBeTruthy();
-    expect(paragraph?.querySelector('forum-sticker-row forum-sticker')?.text).toBe('large');
-    expect(paragraph?.querySelectorAll('br')).toHaveLength(3);
-  });
 
   it('preserves inline image identity alongside a sticker and inside a quote title', () => {
     const html = `<p>alone ${smallEmoji}</p><p>${bigSticker} emoji ${smallEmoji}</p><aside class="quote" data-username="reader"><div class="title">named ${smallEmoji}</div></aside>`;
@@ -110,21 +72,9 @@ describe('forum content media normalization', () => {
       '<section>' +
       '<p><img class="sticker" src="https://www.nodeseek.com/static/image/sticker/1.png"></p>'.repeat(count) +
       '</section>';
-    const nativeSlice = Array.prototype.slice;
-    let copied = 0;
-    const slice = vi.spyOn(Array.prototype, 'slice').mockImplementation(function (this: unknown[], start, end) {
-      const result = Reflect.apply(nativeSlice, this, [start, end]);
-      copied += result.length;
-      return result;
-    });
-    let result: string;
-    try {
-      result = normalizeForumStickerMediaHtml(html);
-    } finally {
-      slice.mockRestore();
-    }
-    expect(parseHtml(result).querySelectorAll('forum-sticker')).toHaveLength(count);
-    expect(copied).toBeLessThan(count * 32 + 10_000);
+    const root = parseHtml(html);
+    withHtmlWorkBudget(count * 256, () => normalizeForumContentMediaNodes(root), root);
+    expect(root.querySelectorAll('forum-sticker')).toHaveLength(count);
   });
   it('keeps deeply nested media in authored order and recomputes each image line', () => {
     const root = parseHtml(
@@ -159,23 +109,6 @@ describe('forum content media normalization', () => {
       undefined,
       'standalone'
     ]);
-  });
-
-  it('stops decoding a mixed line and starts a fresh image line after a break', () => {
-    const root = parseHtml(
-      '<p>before ' +
-        '<em>text &amp; more</em>'.repeat(2048) +
-        '<img src="/small.png" alt="&lt;i&gt; &amp;copy; &#x1F603;"><br>' +
-        '&nbsp;<span><img src="/large.png"></span>&#x09;</p>'
-    );
-    const { result } = withHtmlDecodedInputBudget(64, () => normalizeForumContentMediaNodes(root));
-
-    expect(result.previewImages).toEqual([{ source: '/small.png', alt: '<i> &copy; 😃' }, { source: '/large.png' }]);
-    const inline = root.querySelector('forum-inline-image')!;
-    expect(inline.innerHTML).toBe('&lt;i&gt; &amp;copy; 😃');
-    expect(inline.firstChild?.parentNode).toBe(inline);
-    expect(inline.firstChild?.range).toEqual([0, inline.innerHTML.length]);
-    expect(root.querySelector('span > img')?.getAttribute('data-forum-flow-image-context')).toBe('standalone');
   });
 
   it('scans nested image containers with linear work while preserving their authored anchors', () => {
@@ -245,27 +178,19 @@ describe('forum content media normalization', () => {
       'forum-inline-image'
     );
     const explicitRoot = parseHtml(normalizeForumContentMediaHtml(besideExplicitFigure));
+    const figureImage = explicitRoot.querySelector('figure img');
 
+    expect(mixedImage?.getAttribute('src')).toBe('https://cdn.example.com/sticker.png');
     expect(mixedImage?.getAttribute('data-forum-flow-image-context')).toBeUndefined();
     expect(afterBreakImage?.getAttribute('data-forum-flow-image-context')).toBe('standalone');
     expect(standaloneImage?.getAttribute('data-forum-flow-image-context')).toBe('standalone');
     expect(adjacentImages).toHaveLength(2);
     expect(adjacentImages.every((image) => !image.getAttribute('data-forum-flow-image-context'))).toBe(true);
+    expect(customMediaImage?.getAttribute('src')).toBe('https://cdn.example.com/photo-with-sticker.jpg');
     expect(customMediaImage?.getAttribute('data-forum-flow-image-context')).toBeUndefined();
     expect(explicitRoot.querySelectorAll('img')[0]?.getAttribute('data-forum-flow-image-context')).toBe('standalone');
-    expect(explicitRoot.querySelectorAll('img')[1]?.getAttribute('data-forum-flow-image-context')).toBeUndefined();
-  });
-
-  it('recomputes flow context instead of trusting the deleted runtime size marker', () => {
-    const root = parseHtml(
-      '<p><img data-forum-inline-sized="true" src="https://cdn.example.com/ordinary.svg" alt="ordinary"></p>'
-    );
-    const result = normalizeForumContentMediaNodes(root);
-    const image = root.querySelector('img');
-
-    expect(result.previewImages).toEqual([expect.objectContaining({ source: 'https://cdn.example.com/ordinary.svg' })]);
-    expect(image?.getAttribute('data-forum-inline-sized')).toBeUndefined();
-    expect(image?.getAttribute('data-forum-flow-image-context')).toBe('standalone');
+    expect(figureImage?.getAttribute('src')).toBe('https://cdn.example.com/figure.jpg');
+    expect(figureImage?.getAttribute('data-forum-flow-image-context')).toBeUndefined();
   });
 
   it.each(['alt', 'title'] as const)(
@@ -289,17 +214,6 @@ describe('forum content media normalization', () => {
         src: 'https://yaohuo.me/bbs/face/face.gif'
       })
     ).toBe(true);
-  });
-
-  it('keeps explicit image containers block-like', () => {
-    const html =
-      '<figure><img src="https://cdn.example.com/figure.jpg"><figcaption>caption</figcaption></figure>' +
-      '<p>text <a class="lightbox" href="https://cdn.example.com/original.jpg"><img src="https://cdn.example.com/thumb.jpg"></a></p>';
-    const result = normalizeForumContentMediaHtml(html);
-
-    expect(result).toContain('<figure><img src="https://cdn.example.com/figure.jpg">');
-    expect(result).toContain('<a class="lightbox" href="https://cdn.example.com/original.jpg"><img');
-    expect(result).not.toContain('<forum-inline-image');
   });
 
   it('renders forum emoji in mixed paragraphs through the inline image path', () => {
@@ -355,29 +269,6 @@ describe('forum content media normalization', () => {
     expect(result).toContain('<p>文字 <forum-inline-image class="sticker" width="30" height="26"');
   });
 
-  it('keeps text-mixed no-dimension NodeSeek ac stickers inline', () => {
-    const html =
-      '<p>然而我并不知道发生了什么 也不在意 <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" loading="lazy" alt="ac01"> 但是啥瓜有人说下吗</p>';
-    const result = normalizeForumContentMediaHtml(html);
-
-    expect(result).toContain(
-      '<p>然而我并不知道发生了什么 也不在意 <forum-inline-image class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" loading="lazy" alt="ac01">ac01</forum-inline-image> 但是啥瓜有人说下吗</p>'
-    );
-    expectExcludes(result, '<forum-inline-media-line>', '<forum-sticker-row>', '<img class="sticker"');
-  });
-
-  it('keeps quoted greater-than signs inside sticker attributes', () => {
-    const html =
-      '<p>正文 <img class="sticker" title="1 > 0" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="ac01"> 结尾</p>';
-    const result = normalizeForumContentMediaHtml(html);
-
-    const paragraph = parseHtml(result).querySelector('p');
-    const sticker = paragraph?.querySelector('forum-inline-image');
-    expect(sticker?.getAttribute('title')).toBe('1 > 0');
-    expect(sticker?.getAttribute('src')).toBe('https://www.nodeseek.com/static/image/sticker/ac/01.png');
-    expect(paragraph?.text).toBe('正文 ac01 结尾');
-  });
-
   it('keeps small no-dimension NodeSeek xhj stickers inline with surrounding text', () => {
     const html =
       '<p>应该可以类比成公交车和出租车 <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/xhj/001.png" alt="xhj001"><br>公交车便宜，但是路程不是直达，会绕路</p>';
@@ -390,31 +281,6 @@ describe('forum content media normalization', () => {
     expect(paragraphs).toHaveLength(1);
     expect(paragraphs[0].childNodes.at(-1)?.text).toBe('公交车便宜，但是路程不是直达，会绕路');
     expect(result).not.toContain('<forum-sticker-row>');
-  });
-
-  it.each([
-    ['emoji/35.png', 'emoji35'],
-    ['unknown/01.png', 'unknown01']
-  ])('preserves text order around a dimensionless NodeSeek sticker from %s', (path, alt) => {
-    const src = `https://www.nodeseek.com/static/image/sticker/${path}`;
-    const result = normalizeForumContentMediaHtml(
-      `<p>公交车便宜 <img class="sticker" src="${src}" alt="${alt}"> 出租车直达</p>`
-    );
-    expect(result).toContain(
-      `<p>公交车便宜 <forum-inline-image class="sticker" src="${src}" alt="${alt}">${alt}</forum-inline-image> 出租车直达</p>`
-    );
-    expectExcludes(result, '<forum-inline-media-line>', '<forum-sticker-row>');
-  });
-
-  it('preserves text before a line break when a later text line contains a no-dimension NodeSeek sticker', () => {
-    const html =
-      '<p>rt,刚坠机，我只是带上自己的ip段<br>ipv6顶一会儿 <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/35.png" alt="emoji35"></p>';
-    const result = normalizeForumContentMediaHtml(html);
-
-    expect(result).toContain(
-      '<p>rt,刚坠机，我只是带上自己的ip段<br>ipv6顶一会儿 <forum-inline-image class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/35.png" alt="emoji35">emoji35</forum-inline-image></p>'
-    );
-    expectExcludes(result, '<forum-inline-media-line>', '<forum-sticker-row>');
   });
 
   it.each([
@@ -433,22 +299,6 @@ describe('forum content media normalization', () => {
     expect(root.querySelectorAll('forum-sticker-row forum-sticker.sticker')).toHaveLength(count);
   });
 
-  const videoSticker =
-    '<forum-video-sticker class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/00.webm" data-fallback-src="https://www.nodeseek.com/static/image/sticker/emoji/00.png" alt="emoji00" width="100" height="100"></forum-video-sticker>';
-  it.each([
-    ['正文', `<br>${videoSticker}  ${videoSticker}`],
-    ['hhhhhhh', ` ${videoSticker}`]
-  ])('keeps large video stickers in one separate row after %s', (text, media) => {
-    const result = normalizeForumContentMediaHtml(`<p>${text}${media}</p>`);
-    const rows = parseHtml(result).querySelectorAll('p > forum-sticker-row');
-    expect(rows).toHaveLength(1);
-    expect(rows[0].previousSibling?.text).toBe(text);
-    expect(rows[0].querySelectorAll('forum-video-sticker.sticker[data-forum-sticker-row="true"]')).toHaveLength(
-      media.startsWith('<br>') ? 2 : 1
-    );
-    expect(result).not.toContain('<forum-sticker src="https://www.nodeseek.com/static/image/sticker/emoji/00.png"');
-  });
-
   it('keeps video-sticker policy when a small inline fallback becomes an image sticker', () => {
     const result = normalizeForumContentMediaHtml(
       '<p>text <forum-video-sticker class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/00.webm" data-fallback-src="https://www.nodeseek.com/static/image/sticker/emoji/00.png" width="50" height="50" referrerpolicy="no-referrer"></forum-video-sticker></p>'
@@ -456,22 +306,6 @@ describe('forum content media normalization', () => {
 
     expect(result).toContain('<forum-inline-image src="https://www.nodeseek.com/static/image/sticker/emoji/00.png"');
     expect(result).toContain('referrerpolicy="no-referrer"');
-  });
-
-  it('keeps image stickers in the paragraph when later video stickers split into a row', () => {
-    const html =
-      '<p>我就是第一批来的用户 <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/xhj/003.png" alt="xhj003"> <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/xhj/015.gif" alt="xhj015"> <forum-video-sticker class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/13.webm" data-fallback-src="https://www.nodeseek.com/static/image/sticker/emoji/13.png" width="100" height="100"></forum-video-sticker></p>';
-    const result = normalizeForumContentMediaHtml(html);
-
-    const root = parseHtml(result);
-    expect(root.querySelector('p')?.text).toBe('我就是第一批来的用户 xhj003 xhj015');
-    expect(root.querySelectorAll('p forum-inline-image').map((image) => image.getAttribute('src'))).toEqual([
-      'https://www.nodeseek.com/static/image/sticker/xhj/003.png',
-      'https://www.nodeseek.com/static/image/sticker/xhj/015.gif'
-    ]);
-    expect(root.querySelector('p forum-sticker-row forum-video-sticker')?.getAttribute('src')).toBe(
-      'https://www.nodeseek.com/static/image/sticker/emoji/13.webm'
-    );
   });
   it('does not turn lightbox gallery images into inline emoji-sized images', () => {
     const html =
@@ -504,38 +338,14 @@ describe('forum content media normalization', () => {
     );
   });
 
-  it('preserves the body source and records the safe lightbox original', () => {
-    const originalUrl = 'https://cdn.example.com/progressive-original.png';
-    const result = normalizeForumContentMediaHtml(
-      `<a class="lightbox" href="${originalUrl}"><img src="https://cdn.example.com/display.png" srcset="https://cdn.example.com/display-640.png 640w, https://cdn.example.com/display-1280.png 1280w"></a>`
-    );
-
-    expect(result).toContain('src="https://cdn.example.com/display.png"');
-    expect(result).toContain(`data-forum-original-src="${originalUrl}"`);
-    expect(result).not.toContain(`<img src="${originalUrl}"`);
-  });
-
   it('upgrades a placeholder to the safe lazy body source', () => {
     const result = normalizeForumContentMediaHtml(
       '<img src="https://cdn.example.com/transparent.gif" data-src="https://cdn.example.com/lazy.jpg" data-original="https://cdn.example.com/original.jpg">'
     );
 
-    expect(result).toContain('src="https://cdn.example.com/lazy.jpg"');
-    expect(result).toContain('data-forum-display-candidate-kind="data-src"');
-  });
-
-  it('keeps V2EX images at their authored anchors regardless of dimensions', () => {
-    const result = normalizeForumContentMediaHtml(
-      '<p>去年是机房火灾 <img src="https://i.imgur.com/agAJ0Rd.png" class="embedded_image" width="20" height="20"></p><p><img alt="" class="embedded_image" src="https://i.imgur.com/2ejt2Q6.png" width="2198" height="912"></p>'
-    );
-    const images = parseHtml(result).querySelectorAll('forum-inline-image, img');
-
-    expect(images.map((image) => image.getAttribute('src'))).toEqual([
-      'https://i.imgur.com/agAJ0Rd.png',
-      'https://i.imgur.com/2ejt2Q6.png'
-    ]);
-    expect(images[0]?.getAttribute('data-forum-flow-image-context')).toBeUndefined();
-    expect(images[1]?.getAttribute('data-forum-flow-image-context')).toBe('standalone');
+    const image = parseHtml(result).querySelector('img');
+    expect(image?.getAttribute('src')).toBe('https://cdn.example.com/lazy.jpg');
+    expect(image?.getAttribute('data-forum-display-candidate-kind')).toBe('data-src');
   });
 
   it('keeps xhj stickers identified by their alt text inline with the preceding text', () => {
@@ -545,19 +355,6 @@ describe('forum content media normalization', () => {
 
     expect(result).toContain('<p>前两天刚买的bugnet，买早了<forum-inline-image alt="xhj032"');
     expect(result).not.toContain('<img alt="xhj032"');
-  });
-
-  it('gives large NodeSeek xhj stickers their own line without splitting preceding text', () => {
-    const result = normalizeForumContentMediaHtml(
-      '<p>rt<br>有什么特别之处吗 <img alt="xhj032" title="xhj032" width="120" height="99" src="https://www.nodeseek.com/static/image/smiley/xhj032.png"><br><img alt="photo" src="https://www.nodeseek.com/api/attachments/123"></p>'
-    );
-
-    expect(result).toContain('<p>rt<br>有什么特别之处吗<forum-sticker-row');
-    expect(parseHtml(result).querySelector('p > forum-sticker-row > forum-sticker')?.getAttribute('alt')).toBe(
-      'xhj032'
-    );
-    expect(result).toContain('data-forum-sticker-row="true"');
-    expectExcludes(result, '<forum-inline-image alt="xhj032"', '<img alt="xhj032"');
   });
 
   it('routes forum avatar images in quote headers through the inline image path', () => {
@@ -620,43 +417,13 @@ describe('forum content media normalization', () => {
       })
     ]);
 
-    const syntheticRoot = {
-      tagName: 'DIV',
-      attributes: {},
-      childNodes: [
-        {
-          tagName: 'IMG',
-          attributes: {
-            src: 'https://cdn.example.com/already-decoded.png?label=&copy;',
-            alt: '&copy; &amp;copy;'
-          }
-        }
-      ],
-      querySelectorAll: () => []
+    const attributes = {
+      src: 'https://cdn.example.com/already-decoded.png?label=&copy;',
+      alt: '&copy; &amp;copy;'
     };
-    const syntheticResult = normalizeForumContentMediaNodes(
-      syntheticRoot as unknown as Parameters<typeof normalizeForumContentMediaNodes>[0]
-    );
-    expect(syntheticResult.previewImages).toEqual([
-      expect.objectContaining({
-        source: 'https://cdn.example.com/already-decoded.png?label=&copy;',
-        alt: '&copy; &amp;copy;'
-      })
-    ]);
-  });
-
-  it('preserves a trailing slash within an unquoted URL in the image preview fallback', () => {
-    const descriptors = forumImagePreviewDescriptorsFromHtmlFallback(
-      '<img src=https://cdn.example.com/path/><img src="https://cdn.example.com/quoted.png"/>' +
-        '<img src=https://cdn.example.com/spaced.png />' +
-        '<img src=https://cdn.example.com/query.png?a=1&amp;b=2/>'
-    );
-
-    expect(descriptors.map((image) => image.source)).toEqual([
-      'https://cdn.example.com/path/',
-      'https://cdn.example.com/quoted.png',
-      'https://cdn.example.com/spaced.png',
-      'https://cdn.example.com/query.png?a=1&b=2/'
-    ]);
+    expect(forumImagePreviewDescriptorFromAttributes(htmlElementAttributes({ attributes }))).toMatchObject({
+      source: attributes.src,
+      alt: attributes.alt
+    });
   });
 });

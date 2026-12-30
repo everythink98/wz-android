@@ -287,15 +287,25 @@ describe('LDC account and transaction reads', () => {
     ]);
     expect(fetcher.mock.calls[2]?.[1]).toMatchObject({
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-      body: JSON.stringify({ page: 2, page_size: 20 })
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
     });
+    expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body))).toEqual({ page: 2, page_size: 20 });
     const empty = fetchTransactions([]);
-    await expect(getLinuxDoCreditTransactions({ userId: '42', fetcher: empty, page: 1 })).resolves.toMatchObject({
+    const onVerifiedAccount = vi.fn();
+    await expect(
+      getLinuxDoCreditTransactions({ userId: '42', fetcher: empty, page: 1, onVerifiedAccount })
+    ).resolves.toMatchObject({
       entries: [],
       total: 0,
       nextPage: null
     });
+    expect(onVerifiedAccount).toHaveBeenCalledExactlyOnceWith({
+      userId: '42',
+      username: 'alice',
+      availableBalance: account.available_balance,
+      pendingBalance: account.pending_balance
+    });
+    expect(empty).toHaveBeenCalledTimes(3);
   });
 
   it.each([
@@ -375,7 +385,7 @@ describe('LDC account and transaction reads', () => {
     });
   });
 
-  it('stops before the next request when the owner cancels after identity verification', async () => {
+  it('stops during the forum identity request when the owner cancels', async () => {
     const controller = new AbortController();
     const fetcher = vi.fn<Fetcher>().mockImplementation(async () => {
       controller.abort();
@@ -385,5 +395,19 @@ describe('LDC account and transaction reads', () => {
       getLinuxDoCreditTransactions({ userId: '42', fetcher, page: 1, signal: controller.signal })
     ).rejects.toBeInstanceOf(RequestCanceledError);
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops before reading transactions when the owner cancels after identity verification', async () => {
+    const controller = new AbortController();
+    const fetcher = fetchTransactions([]);
+    const onVerifiedAccount = vi.fn(() => controller.abort());
+    await expect(
+      getLinuxDoCreditTransactions({ userId: '42', fetcher, page: 1, signal: controller.signal, onVerifiedAccount })
+    ).rejects.toBeInstanceOf(RequestCanceledError);
+    expect(onVerifiedAccount).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ userId: '42' }));
+    expect(fetcher.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
+      ['https://linux.do/session/current.json', 'GET'],
+      ['https://credit.linux.do/api/v1/oauth/user-info', 'GET']
+    ]);
   });
 });

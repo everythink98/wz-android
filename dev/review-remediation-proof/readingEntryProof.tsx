@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useState, type ReactNode, type RefObject } fr
 import { findNodeHandle, type NativeScrollEvent, type NativeSyntheticEvent, View } from 'react-native';
 import type { FlashListRef } from '@shopify/flash-list';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
+import { createDiscourseReadingRuntime } from '../../src/sources/discourseReadingRuntime';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import type { ReplyOrder, TopicDetail, TopicLocationTarget } from '@/domain/forum/models';
@@ -16,6 +16,7 @@ import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRe
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { inactiveTopicActions } from '../../tests/ui/topicInteractionFixture';
 import { check } from '../proofCheck';
+import { deferred } from './check';
 
 export const readingEntryProofModes = ['cold', 'cached'] as const;
 export type ReadingProofAction = { id: string; from: ReplyOrder; to: ReplyOrder };
@@ -25,6 +26,7 @@ type ScrollCommand = Parameters<FlashListRef<TopicListItem>['scrollToIndex']>[0]
 type NativeReceipt = { at: number; timestamp: number; offset: number; height: number; contentHeight: number };
 type ProofCommand = number | ReplyOrder;
 type PositionReceipt = { command: number; at: number };
+type TargetReceipt = { command: ProofCommand; floor: number; index: number; pixel: number; height: number };
 type HeldScroll = { command: ProofCommand; params: ScrollCommand; invoke: () => Promise<void>; finish: () => void };
 type ProofMetrics = {
   mode: 'cold' | 'cached';
@@ -35,7 +37,8 @@ type ProofMetrics = {
   native: NativeReceipt[];
   commands: { command: ProofCommand; index: number; at: number; held: boolean }[];
   obsoleteOffset?: { old: number; currentPixel: number; height: number; completed: number };
-  finalTarget?: { command: number; index: number; pixel: number; height: number };
+  initialTarget?: TargetReceipt;
+  finalTarget?: TargetReceipt;
   orders: {
     order: ReplyOrder;
     firstFloor?: number;
@@ -76,15 +79,6 @@ type Control = {
   metrics: ProofMetrics;
 };
 
-function barrier() {
-  let release: () => void = () => {
-    throw new Error('Uninitialized reading barrier');
-  };
-  const promise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { promise, release };
-}
 function nextFrame() {
   return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 }
@@ -163,18 +157,13 @@ export function ReadingProbe({
     appActive: true,
     commitReaderData: noop,
     notify: noop,
-    onNodeSeekTopicVerificationRequired: unexpected,
     onOpenTopic: noop,
     readerData: reader,
-    showLinuxDoVerification: unexpected,
-    requestYaohuoVerification: () => {
-      throw new Error('Unexpected verification');
-    },
+    requestReadVerification: unexpected,
     showYaohuoLogin: unexpected,
     readGateway: gateway,
     location: command.location,
     locationRequestId: command.id,
-    topic: detail,
     topicSession: session
   });
   const { settings, theme } = useReaderThemeStyles(() => ({}));
@@ -249,9 +238,9 @@ export async function verifyReadingEntryProof(
   const control: Control = { hold: true, command: 1, nativeRef: null, held: [], metrics: report };
   const list = controlledRef(control);
   const positionedOrders: ReplyOrder[] = [];
-  const topicGate = barrier(),
-    registrationGate = barrier(),
-    windowGate = barrier();
+  const topicGate = deferred(),
+    registrationGate = deferred(),
+    windowGate = deferred();
   let topicCalls = 0,
     registrations = 0,
     replyCalls = 0;
@@ -341,6 +330,21 @@ export async function verifyReadingEntryProof(
     if (!layout || layout.height <= 0) return Number.NaN;
     return native().getFirstItemOffset() + layout.y - lastNative().offset;
   };
+  function targetIndex(held: HeldScroll) {
+    const index =
+      native().props.data?.findIndex(
+        (row) => (row.type === 'reply' || row.type === 'replyStart') && row.reply.floor === 16
+      ) ?? -1;
+    check(index >= 0 && held.params.index === index, 'Scroll command missed the first unread floor (16)');
+    return index;
+  }
+  function targetReceipt(held: HeldScroll): TargetReceipt {
+    const index = targetIndex(held);
+    const pixel = visiblePixel(index);
+    const { height } = lastNative();
+    check(pixel >= -1 && pixel < height, 'Floor 16 is outside the real Native viewport');
+    return { command: held.command, index, floor: 16, pixel, height };
+  }
   async function releaseLatest(command: number) {
     const held = control.held.filter((item) => item.command === command).at(-1);
     check(held, `No physical command held for ${command}`);
@@ -420,10 +424,7 @@ export async function verifyReadingEntryProof(
         report.native.length > 0,
       'Real Native positioning did not finish entry'
     );
-    check(
-      visiblePixel(first.params.index) >= -1 && visiblePixel(first.params.index) < lastNative().height,
-      'Entry completed outside real Native viewport'
-    );
+    report.initialTarget = targetReceipt(first);
     const oldOffset = lastNative().offset;
 
     // Reflow the real opening above the same target. Do not fabricate an onScroll event.
@@ -450,7 +451,7 @@ export async function verifyReadingEntryProof(
     await until(() => control.held.some((item) => item.command === 2), 'Same floor new command was not admitted');
     const second = control.held.filter((item) => item.command === 2).at(-1)!;
     await until(
-      () => visiblePixel(second.params.index) > lastNative().height + oldOffset,
+      () => visiblePixel(targetIndex(second)) > lastNative().height + oldOffset,
       'Real reflow did not separate obsolete offset'
     );
     const beforeObsolete = report.native.length;
@@ -461,26 +462,21 @@ export async function verifyReadingEntryProof(
     );
     await nextFrame();
     const completed = report.positions.filter((item) => item.command === 2).length;
-    const pixel = visiblePixel(second.params.index);
+    const pixel = visiblePixel(targetIndex(second));
     check(
       pixel >= lastNative().height && completed === 0,
       'Old-layout Native acknowledgement completed the new command'
     );
     report.obsoleteOffset = { old: oldOffset, currentPixel: pixel, height: lastNative().height, completed };
-    await releaseLatest(2);
+    const released = await releaseLatest(2);
     await until(
       () =>
         report.positions.some((item) => item.command === 2) &&
-        visiblePixel(second.params.index) >= -1 &&
-        visiblePixel(second.params.index) < lastNative().height,
+        visiblePixel(targetIndex(released)) >= -1 &&
+        visiblePixel(targetIndex(released)) < lastNative().height,
       'New command did not reach actual target'
     );
-    report.finalTarget = {
-      command: 2,
-      index: second.params.index,
-      pixel: visiblePixel(second.params.index),
-      height: lastNative().height
-    };
+    report.finalTarget = targetReceipt(released);
 
     for (const [index, order] of (['newest', 'oldest'] as const).entries()) {
       const oldOrder = current().session.state.replyOrder;

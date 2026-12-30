@@ -3,6 +3,7 @@ package com.wz.reader
 import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.OsConstants
+import com.yuetan.net.Transport
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.InetAddress
@@ -28,6 +29,10 @@ import okhttp3.Interceptor
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Buffer
+import okio.ForwardingSource
+import okio.buffer
 
 internal const val NETWORK_PROXY_LOG_TAG = "WzNetworkProxy"
 
@@ -66,12 +71,90 @@ internal fun opaqueNetworkIdentity(value: Any): String =
 internal enum class ImageRequestPurpose { SVG_PROBE, IMAGE_SAVE }
 
 internal data class RequestDiagnosticTag(val appSessionId: String, val traceId: String, val requestId: String) {
-  fun fields(): Map<String, Any> = mapOf("appSessionId" to appSessionId, "traceId" to traceId, "requestId" to requestId)
-
   fun putFields(target: MutableMap<String, Any>) {
     target["appSessionId"] = appSessionId
     target["traceId"] = traceId
     target["requestId"] = requestId
+  }
+}
+
+// System DNS runs on a worker. A canceled lookup may enter that worker after the
+// caller stopped waiting. Freeze all intervals together and ignore late marks.
+internal enum class GatewayStage(val field: String) {
+  PREPARE("gatewayPrepareMs"), DNS_QUEUE("systemDnsQueueMs"), DNS("systemDnsMs"),
+  ADMISSION("gatewayAdmissionMs"), EXECUTE("gatewayExecuteMs")
+}
+
+internal enum class GatewayCancelReason { NETWORK, ROUTE, CALLER, RETIRED, TRANSPORT, INTERRUPTED }
+
+internal class GatewayTiming(private val nanoTime: () -> Long = System::nanoTime) {
+  private var stage: GatewayStage? = GatewayStage.PREPARE
+  private var started = nanoTime()
+  private val spent = LongArray(GatewayStage.entries.size) { -1L }
+  private var reused: Boolean? = null
+  private var addressFamily: String? = null
+  private var addressCount = 0
+  private var gatewayBudgetMs: Int? = null
+  var proxy: Proxy.Type? = null
+
+  @Synchronized fun enter(next: GatewayStage?) {
+    val index = stage?.ordinal ?: return
+    val now = nanoTime()
+    spent[index] = spent[index].coerceAtLeast(0L) + (now - started)
+    started = now
+    stage = next
+  }
+
+  // Candidates for the next hop (the proxy on a proxied route), not dial attempts.
+  fun resolved(addresses: List<InetAddress>) {
+    addressFamily = readNetworkAddressFamilies(addresses)
+    addressCount = addresses.size
+  }
+
+  fun executing(budgetMs: Int) {
+    gatewayBudgetMs = budgetMs
+    enter(GatewayStage.EXECUTE)
+  }
+
+  fun headers(connectionReused: Boolean) {
+    enter(null)
+    reused = connectionReused
+  }
+
+  fun record(tag: RequestDiagnosticTag, call: Call, canceled: GatewayCancelReason?, failure: Transport.Failure? = null) {
+    enter(null)
+    val fields = linkedMapOf<String, Any>(
+      "operation" to "request", "phase" to "gateway-exchange",
+      "source" to (readNetworkDiagnosticSource(call.request()) ?: "anonymous"),
+      "callId" to opaqueNetworkIdentity(call)
+    )
+    tag.putFields(fields)
+    proxy?.let { fields["proxyType"] = it.name.lowercase(Locale.ROOT) }
+    addressFamily?.let {
+      fields["addressFamily"] = it
+      fields["addressCount"] = addressCount
+    }
+    gatewayBudgetMs?.let { fields["gatewayBudgetMs"] = it }
+    for (step in GatewayStage.entries) {
+      val nanos = spent[step.ordinal]
+      if (nanos >= 0) fields[step.field] = TimeUnit.NANOSECONDS.toMillis(nanos)
+    }
+    // Transport.execute returns at final headers. Its interval includes any TCP,
+    // TLS and server waits. It does not measure a successful handshake alone.
+    val connectionReused = reused
+    if (connectionReused == null) failure?.putTransportFields(fields)
+    when {
+      connectionReused != null -> {
+        fields["outcome"] = "success"
+        fields["connectionReused"] = connectionReused
+      }
+      canceled != null -> {
+        fields["outcome"] = "canceled"
+        fields["cancelReason"] = canceled.name.lowercase(Locale.ROOT)
+      }
+      else -> fields["outcome"] = "failure"
+    }
+    ReadNetworkDiagnostics.record(fields)
   }
 }
 
@@ -113,13 +196,20 @@ internal class RequestDiagnosticInterceptor : Interceptor {
       request.header("X-WZ-Diagnostic-Session") == null &&
       request.header("X-WZ-Diagnostic-Trace") == null &&
       request.header("X-WZ-Diagnostic-Request") == null
-    ) return chain.proceed(request)
-    return chain.proceed(request.newBuilder()
+    ) return proceed(chain, request)
+    return proceed(chain, request.newBuilder()
       .removeHeader("X-WZ-Diagnostic-Session")
       .removeHeader("X-WZ-Diagnostic-Trace")
       .removeHeader("X-WZ-Diagnostic-Request")
       .tag(RequestDiagnosticTag::class.java, requestTag)
       .build())
+  }
+
+  private fun proceed(chain: Interceptor.Chain, request: Request): Response {
+    val response = chain.proceed(request)
+    if (response.request.tag(GatewayPlan::class.java) == null) return response
+    val listener = GatewayChain.listener(chain) as? ReadNetworkEventListener ?: return response
+    return listener.gatewayResponse(response)
   }
 }
 
@@ -128,12 +218,31 @@ internal class RequestDiagnosticInterceptor : Interceptor {
 internal fun Throwable.isNetworkTimeout(): Boolean =
   this is SocketTimeoutException || this is InterruptedIOException && message == "timeout"
 
+// Gateway body reads report native failures directly. Keep diagnostic classification
+// separate from the timeouts that authorize a retry in the resolver.
+private fun Throwable.isDiagnosticTimeout(): Boolean =
+  isNetworkTimeout() || this is Transport.Failure && code == "TIMEOUT"
+
+// Never retain arbitrary native error text, even when wrapped by OkHttp.
+internal val transportErrorCodes = setOf(
+  "PROXY_IO", "PROXY_PROTOCOL", "PROXY_REJECTED", "TLS_ALPN", "TLS_ECH_UNSUPPORTED",
+  "CONNECT_FAILED", "TLS_READ", "TLS_WRITE", "TLS_HANDSHAKE", "TLS_CERTIFICATE", "TLS_HOSTNAME",
+  "TLS_ECH_CONFIG", "ECH_REJECTED", "ECH_REPEAT_REJECTION", "TIMEOUT", "BUSY"
+)
+
+private fun Transport.Failure.putTransportFields(target: MutableMap<String, Any>) {
+  if (code in transportErrorCodes) target["transportError"] = code
+  // Set conservatively before emitting HTTP headers. This is not proof of delivery.
+  target["mayHaveSent"] = mayHaveSent
+}
+
 internal fun putSocketFailureFields(error: IOException, target: MutableMap<String, Any>) {
   var errno: String? = null
   var fallbackFailure: String? = null
   var cause: Throwable? = error
   var depth = 0
   while (cause != null && depth < 8) {
+    if (cause is Transport.Failure) cause.putTransportFields(target)
     if (errno == null && cause is ErrnoException) {
       errno = when (cause.errno) {
         OsConstants.ECONNRESET -> "ECONNRESET"
@@ -150,9 +259,9 @@ internal fun putSocketFailureFields(error: IOException, target: MutableMap<Strin
       break
     }
     if (fallbackFailure == null) {
-      fallbackFailure = when (cause) {
-        is InterruptedIOException -> if (cause.isNetworkTimeout()) "timeout" else null
-        is SocketException -> {
+      fallbackFailure = when {
+        cause.isDiagnosticTimeout() -> "timeout"
+        cause is SocketException -> {
           // Inspect only fixed system phrases; never retain an exception's free text.
           val message = cause.message.orEmpty().lowercase(Locale.US)
           when {
@@ -190,8 +299,6 @@ internal fun putSocketFailureFields(error: IOException, target: MutableMap<Strin
 internal data class ImageDiagnosticTag(
   val traceId: String?, val mediaRef: String?, val sessionId: String?, val consumer: String
 ) {
-  fun fields(): Map<String, Any> = LinkedHashMap<String, Any>(4).also(::putFields)
-
   fun putFields(target: MutableMap<String, Any>) {
     target["imageConsumer"] = consumer
     traceId?.let { target["imageTraceId"] = it }
@@ -228,7 +335,7 @@ internal fun imageNetworkFailure(error: Throwable, canceled: Boolean = false): S
     cause = cause?.cause
   }
   return when {
-    error.isNetworkTimeout() -> "timeout"
+    error.isDiagnosticTimeout() -> "timeout"
     canceled -> "canceled"
     error is javax.net.ssl.SSLException -> "tls_error"
     error.dnsFailure() != null -> "dns_error"
@@ -238,21 +345,29 @@ internal fun imageNetworkFailure(error: Throwable, canceled: Boolean = false): S
 }
 
 private fun readNetworkDiagnosticSource(request: Request): String? {
-  val tagged = request.header(FORUM_MEDIA_SOURCE_HEADER)
-    ?: request.tag(ForumMediaRequestTag::class.java)?.source
-  if (tagged == "nodeseek" || tagged == "linuxdo" || tagged == "yaohuo" || tagged == "v2ex") return tagged
-  return diagnosticSite(request.url.host.lowercase(Locale.US))
+  val tagged = forumMediaRequestSource(request)
+  if (tagged in forumSites.sources) return tagged
+  return forumSites.identify(request.url.host)
 }
 
-private fun diagnosticSite(host: String): String? {
-  return managedCookieSourceForHost(host) ?: if (host == "v2ex.com" || host.endsWith(".v2ex.com")) "v2ex" else null
-}
+internal fun Request.cookieTransport(): String =
+  if (tag(GatewayPlan::class.java) != null) "yuetan" else "okhttp"
 
-internal fun recordEchHandshake(host: String, encrypted: Boolean) {
-  val source = diagnosticSite(host) ?: return
+internal val echHandshakeOutcomes = mapOf(
+  "plain" to "noop", "accepted" to "success", "updated" to "success",
+  "fallback" to "noop", "unsupported" to "noop", "config_timeout" to "noop"
+)
+
+internal fun recordEchHandshake(host: String, encrypted: Boolean) =
+  recordEchHandshake(host, if (encrypted) "accepted" else "plain")
+
+internal fun recordEchHandshake(host: String, status: String) {
+  val source = forumSites.identify(host) ?: return
+  val normalized = status.lowercase(Locale.ROOT)
+  val outcome = echHandshakeOutcomes[normalized] ?: return
   ReadNetworkDiagnostics.record(mapOf(
     "operation" to "request", "phase" to "ech-end", "source" to source,
-    "outcome" to if (encrypted) "success" else "noop"
+    "echStatus" to normalized, "outcome" to outcome
   ))
 }
 
@@ -296,11 +411,19 @@ private class ReadNetworkEventListener(
   private val startedAt = SystemClock.elapsedRealtime()
   private val callId = opaqueNetworkIdentity(call)
   private val method = call.request().method
-  private val source = readNetworkDiagnosticSource(call.request())
+  // These external services are not forum cookie or authorization origins.
+  private val storeResource = when (call.request().url.host) {
+    "api1.ldcstore.com" -> "store-auth"
+    "api2.ldcstore.com" -> "store-api"
+    else -> null
+  }
+  private val source = if (storeResource != null) "linuxdo" else readNetworkDiagnosticSource(call.request())
   private val requestTag = requestDiagnosticTag(call.request())
   private var routeConnections: RouteConnections? = null
   private var acquiredConnection: Connection? = null
   private var headerWriteTimeout: okio.AsyncTimeout? = null
+  private enum class Completion { OKHTTP, GATEWAY_BODY, FINISHED }
+  private var completion = Completion.OKHTTP
 
   private inline fun record(phase: String, populate: MutableMap<String, Any>.() -> Unit = {}) {
     val imageTag = call.request().tag(ImageDiagnosticTag::class.java)
@@ -309,6 +432,7 @@ private class ReadNetworkEventListener(
     val fields = LinkedHashMap<String, Any>(20).apply {
       put("operation", "request"); put("phase", phase); put("generation", generation)
       put("source", safeSource ?: "anonymous"); put("lane", lane); put("method", method)
+      storeResource?.let { put("resource", it) }
       put("callId", callId); put("clientId", clientId); put("poolId", poolId); put("dispatcherId", dispatcherId)
       put("elapsedMs", SystemClock.elapsedRealtime() - startedAt)
       put("queuedCount", dispatcher.queuedCallsCount()); put("runningCount", dispatcher.runningCallsCount())
@@ -444,6 +568,10 @@ private class ReadNetworkEventListener(
 
   override fun responseHeadersEnd(call: Call, response: Response) {
     delegate.responseHeadersEnd(call, response)
+    recordHeaders(response)
+  }
+
+  private fun recordHeaders(response: Response) {
     record("response-headers") {
       val mime = response.header("Content-Type")?.substringBefore(';')?.lowercase(Locale.US)
       val contentType = when {
@@ -461,6 +589,10 @@ private class ReadNetworkEventListener(
 
   override fun responseBodyEnd(call: Call, byteCount: Long) {
     delegate.responseBodyEnd(call, byteCount)
+    recordBodyEnd(byteCount)
+  }
+
+  private fun recordBodyEnd(byteCount: Long) {
     if (call.request().tag(ImageDiagnosticTag::class.java) != null) {
       record("response-body-end") { put("byteCount", byteCount) }
     }
@@ -478,12 +610,22 @@ private class ReadNetworkEventListener(
   override fun callEnd(call: Call) {
     routeConnections?.unregister(call)
     delegate.callEnd(call)
-    record("call-end") { put("outcome", "success") }
+    if (claimCompletion(Completion.OKHTTP)) {
+      if (call.isCanceled()) recordCanceled() else recordSuccess()
+    }
   }
 
   override fun callFailed(call: Call, ioe: IOException) {
     routeConnections?.unregister(call)
     delegate.callFailed(call, ioe)
+    if (claimCompletion()) recordFailure(ioe)
+  }
+
+  private fun recordSuccess() = record("call-end") { put("outcome", "success") }
+
+  private fun recordFailure(ioe: IOException) {
+    // A retired transport can cancel its stream before or after headers, independently of OkHttp.
+    if (ioe is GatewayCanceled || ioe is Transport.Failure && ioe.code == "CANCELED") return recordCanceled()
     record("call-failed") {
       put("outcome", if (call.isCanceled()) "canceled" else "failure")
       put("imageFailure", imageNetworkFailure(ioe, call.isCanceled()))
@@ -495,7 +637,73 @@ private class ReadNetworkEventListener(
   override fun canceled(call: Call) {
     DohCallScope.cancel(call)
     delegate.canceled(call)
-    record("call-canceled") { put("outcome", "canceled") }
+    if (claimCompletion()) recordCanceled()
+  }
+
+  private fun recordCanceled() = record("call-canceled") { put("outcome", "canceled") }
+
+  // A call failure or cancellation can arrive on either side of the response handoff.
+  @Synchronized private fun claimCompletion(owner: Completion? = null): Boolean {
+    if (completion == Completion.FINISHED || (owner != null && completion != owner)) return false
+    completion = Completion.FINISHED
+    return true
+  }
+
+  // A gateway response has no OkHttp Exchange. OkHttp ends its call at headers, while
+  // the stream can still fail. Only take over our diagnostics, never delegate callbacks.
+  fun gatewayResponse(response: Response): Response {
+    if (source == null && requestTag == null && call.request().tag(ImageDiagnosticTag::class.java) == null) {
+      return response
+    }
+    recordHeaders(response)
+    synchronized(this) {
+      if (completion != Completion.OKHTTP) return response
+      completion = Completion.GATEWAY_BODY
+    }
+    val body = response.body
+    // YuetanMessage has already consumed the terminal read for bodyless responses.
+    if (body == null || !BrowserExchange.hasBody(response.request.method, response.code)) {
+      finishGateway { recordSuccess() }
+      return response
+    }
+    val source = object : ForwardingSource(body.source()) {
+      private var received = 0L
+
+      override fun read(sink: Buffer, byteCount: Long): Long {
+        val count = try {
+          super.read(sink, byteCount)
+        } catch (failure: IOException) {
+          gatewayFailure(failure)
+          throw failure
+        }
+        if (count == -1L) finishGateway {
+          recordBodyEnd(received)
+          recordSuccess()
+        } else received += count
+        return count
+      }
+
+      override fun close() {
+        try {
+          super.close()
+        } catch (failure: IOException) {
+          gatewayFailure(failure)
+          throw failure
+        } finally {
+          finishGateway { recordCanceled() }
+        }
+      }
+    }
+    return response.newBuilder()
+      .body(source.buffer().asResponseBody(body.contentType(), body.contentLength()))
+      .build()
+  }
+
+  private fun gatewayFailure(failure: IOException) = finishGateway { recordFailure(failure) }
+
+  private inline fun finishGateway(recordResult: () -> Unit) {
+    if (!claimCompletion(Completion.GATEWAY_BODY)) return
+    if (call.isCanceled()) recordCanceled() else recordResult()
   }
 }
 

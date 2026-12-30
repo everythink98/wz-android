@@ -3,11 +3,21 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import time
 import uuid
+
+
+ADB_ENV_KEYS = {
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ANDROID_HOME", "ANDROID_SDK_ROOT",
+    "ANDROID_SDK_HOME", "ANDROID_USER_HOME", "ANDROID_SERIAL", "ANDROID_ADB_SERVER_ADDRESS",
+    "ANDROID_ADB_SERVER_PORT", "ADB_SERVER_SOCKET", "ADB_VENDOR_KEYS", "ADB_LIBUSB",
+    "ADB_MDNS_AUTO_CONNECT", "ADB_MDNS_OPENSCREEN", "ADB_LOCAL_TRANSPORT_MAX_PORT",
+}
 
 
 def capture_clip(adb, video, trace, screen=(1080, 2400)):
@@ -56,9 +66,11 @@ def main():
         cli.error("Choose a new .json manifest")
     if not re.fullmatch(r"[a-fA-F0-9]{64}", args.apk_sha256) or not 0 < args.hz <= 1000:
         cli.error("Provide the installed APK's SHA-256 and measured display rate")
+    adb_env = {name: os.environ[name] for name in os.environ if name.upper() in ADB_ENV_KEYS}
+
     def adb(*command, **kwargs):
         return subprocess.check_output(["adb", "-s", args.serial, *command], text=True, encoding="utf-8",
-                                       errors="replace", timeout=40, **kwargs).strip()
+                                       errors="replace", timeout=40, env=adb_env, **kwargs).strip()
     def identity():
         path = adb("shell", "pm", "path", "com.wz.reader")
         if not re.fullmatch(r"package:/data/app/[^\s]+/base\.apk", path):

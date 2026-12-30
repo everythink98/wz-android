@@ -1,21 +1,28 @@
-import { useState, type RefObject } from 'react';
+import { useRef, useState, type RefObject } from 'react';
 import { View } from 'react-native';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createAccountHostStyles } from '../accountHostStyles';
 import { useWebViewDocumentMount } from './useWebViewDocumentMount';
 import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
 import { RefreshCw, ShieldCheck } from 'lucide-react-native';
-import { WebView } from 'react-native-webview';
-import { LINUXDO_CONNECT_HOME } from '@/domain/forum/sourceUrls';
+import type { WebView } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
+import { LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT, LINUXDO_WEBVIEW_PROBE_SCRIPT } from '@/sources/loginWebViewScripts';
+import {
+  createLinuxDoVerificationDocument,
+  LINUXDO_CHALLENGE_URL,
+  LINUXDO_VERIFICATION_ORIGINS
+} from './linuxDoVerificationDocument';
+import { LINUXDO_URL, LINUXDO_CONNECT_HOME } from '@/domain/forum/sourceUrls';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import type { SessionSite } from '@/domain/session/siteSessionState';
-import { getCustomLoginSiteOrigin, getStage1AllowedSubframeOrigins } from '@/platform/network/customLoginScripts';
-import { shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
+import { getCustomLoginSiteOrigin, getStage1AllowedSubframeOrigins } from '../customLoginScripts';
+import { shouldOpenLoginWebViewUrl } from '../loginWebViewNavigation';
 import { LoginWebViewAction, LoginWebViewSurface } from '@/ui/navigation/LoginWebViewModal';
 
 type Target = SessionSite | 'connect';
 const origins = {
-  linuxdo: ['https://linux.do', 'https://cdk.linux.do'],
+  linuxdo: LINUXDO_VERIFICATION_ORIGINS,
   connect: [new URL(LINUXDO_CONNECT_HOME).origin],
   nodeseek: ['https://www.nodeseek.com', 'https://nodeseek.com'],
   yaohuo: ['https://www.yaohuo.me', 'https://yaohuo.me']
@@ -35,6 +42,7 @@ function allowsDocument(target: Target, url: string) {
 
 export type VerificationBrowser = {
   userAgent?: string;
+  encryptedDns?: boolean;
   commitUserAgent?: (value: string) => void;
   activeDocumentRef?: RefObject<WebView | null>;
 };
@@ -56,6 +64,7 @@ export function AccountVerificationPage(props: AccountVerificationPageProps) {
 function VerificationDocument({
   target,
   userAgent,
+  encryptedDns,
   commitUserAgent,
   activeDocumentRef,
   subtitle,
@@ -65,12 +74,27 @@ function VerificationDocument({
   onClose
 }: AccountVerificationPageProps) {
   const [revision, refresh] = useState(0);
+  const localView = useRef<WebView>(null);
+  const webView = activeDocumentRef ?? localView;
   const [phase, setPhase] = useState<'opening' | 'retrying' | 'ready' | 'failed'>('opening');
-  const uri = target === 'connect' ? LINUXDO_CONNECT_HOME : getCustomLoginSiteOrigin(target) + '/';
+  const [cdk] = useState(() => (target === 'linuxdo' ? createLinuxDoVerificationDocument() : null));
+  const [returned, setReturned] = useState(false);
+  const challenge = !!cdk && !returned;
+  const uri =
+    target === 'linuxdo'
+      ? challenge
+        ? LINUXDO_CHALLENGE_URL
+        : LINUXDO_URL + '/latest'
+      : target === 'connect'
+        ? LINUXDO_CONNECT_HOME
+        : getCustomLoginSiteOrigin(target) + '/';
+  const probe = encryptedDns ? LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT : LINUXDO_WEBVIEW_PROBE_SCRIPT;
   const { styles } = useReaderThemeStyles(createAccountHostStyles);
-  const isCurrent = useWebViewDocumentMount(undefined, [target, revision, blockMessage].join(':'));
+  const { isCurrent, retire } = useWebViewDocumentMount(undefined, [target, revision, blockMessage].join(':'));
   const fail = () => {
-    if (isCurrent()) setPhase('failed');
+    if (!isCurrent()) return;
+    retire();
+    setPhase('failed');
   };
   const label = target === 'connect' ? 'Connect' : sourceCatalog[target].label;
   return (
@@ -100,6 +124,9 @@ function VerificationDocument({
           displayLabel=""
           disabled={!!blockMessage}
           onPress={() => {
+            retire();
+            cdk?.reset();
+            setReturned(false);
             setPhase('retrying');
             refresh((value) => value + 1);
           }}
@@ -107,13 +134,13 @@ function VerificationDocument({
       }
     >
       {!blockMessage && (
-        <WebView
+        <AppWebView
+          intent={{ purpose: 'verification', origins: origins[target] }}
           key={revision}
           testID="account-verification-webview"
-          androidUseAppRequestHandler={target === 'linuxdo'}
           source={{ uri }}
           style={styles.webView}
-          ref={activeDocumentRef}
+          ref={webView}
           userAgent={userAgent || undefined}
           thirdPartyCookiesEnabled
           sharedCookiesEnabled
@@ -122,7 +149,6 @@ function VerificationDocument({
           setSupportMultipleWindows={false}
           javaScriptCanOpenWindowsAutomatically={false}
           originWhitelist={['*']}
-          androidNavigationAllowedOrigins={origins[target]}
           androidNavigationAllowedSubframeOrigins={[...origins[target], ...challengeFrames]}
           onShouldStartLoadWithRequest={({ url, isTopFrame }) => {
             if (isTopFrame !== false) return allowsDocument(target, url);
@@ -132,30 +158,47 @@ function VerificationDocument({
               shouldOpenLoginWebViewUrl(url, [...origins[target], 'https://challenges.cloudflare.com'])
             );
           }}
-          injectedJavaScript={commitUserAgent && !userAgent ? uaScript : undefined}
+          onMainFrameLoadStart={
+            challenge
+              ? () => {
+                  if (isCurrent()) cdk.mainFrameStarted();
+                }
+              : undefined
+          }
+          onLoadStart={({ nativeEvent: { url, loading } }) => {
+            if (challenge && isCurrent()) cdk.started(url, loading, true);
+          }}
+          injectedJavaScript={challenge ? probe : commitUserAgent && !userAgent ? uaScript : undefined}
           onMessage={({ nativeEvent: { url, data } }) => {
-            if (userAgent || !commitUserAgent || !isCurrent() || !allowsDocument(target, url)) return;
+            if (!isCurrent()) return;
+            if (challenge) {
+              if (cdk.challengeMessage(data, url, 'cdk', webView.current) === 'returned') {
+                setReturned(true);
+                setPhase('opening');
+              }
+              return;
+            }
+            if (userAgent || !commitUserAgent || !allowsDocument(target, url)) return;
             try {
               const message = JSON.parse(data);
-              if (
-                message?.type !== 'verification-agent' ||
-                typeof message.value !== 'string' ||
-                message.value.length > 1024
-              )
-                return;
-              const agent = sanitizeWebViewUserAgent(message.value);
-              if (agent) commitUserAgent(agent);
+              if (message?.type !== 'verification-agent') return;
+              const reported = message.value;
+              if (typeof reported !== 'string' || reported.length > 1024) return;
+              const agent = sanitizeWebViewUserAgent(reported);
+              if (agent && agent !== userAgent) commitUserAgent(agent);
             } catch {
               // Other page messages do not report a browser identity.
             }
           }}
           onHttpError={({ nativeEvent: { url, statusCode, hasCfMitigatedChallenge } }) => {
+            if (challenge && isCurrent()) cdk.httpFailed(url, statusCode);
             if (statusCode >= 400 && statusCode !== 403 && !hasCfMitigatedChallenge && allowsDocument(target, url))
               fail();
           }}
-          onLoadEnd={() => {
-            // WebView also emits load-end after a main-document HTTP failure.
-            if (isCurrent()) setPhase((current) => (current === 'failed' ? current : 'ready'));
+          onLoadEnd={({ nativeEvent }) => {
+            if (!isCurrent()) return;
+            if (challenge) cdk.finished(nativeEvent.url, 'code' in nativeEvent);
+            setPhase('ready');
           }}
           onError={fail}
           onRenderProcessGone={fail}

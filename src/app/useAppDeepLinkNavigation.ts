@@ -1,123 +1,99 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { Linking } from 'react-native';
 import { parseTopicOpenLink } from '@/domain/forum/links';
-import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { isDiscourseAuthRedirectUrl } from '@/platform/network/discourseUserApiAuth';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { diagnosticRef, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
+import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
+import { isDiscourseAuthRedirectUrl } from '@/sources/discourseUserApiAuth';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { pushTopicRoute } from './appNavigation';
-import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
-import { diagnosticRef, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 
-export type DiscourseAuthRedirectEvent = {
-  id: number;
-  origin: 'cold' | 'warm';
-  url: string;
+export type DiscourseAuthRedirectEvent = { id: number; origin: 'cold' | 'warm'; url: string };
+type Destination = NonNullable<ReturnType<typeof parseTopicOpenLink>>;
+type Callbacks = {
+  onDiscourseAuthRedirect(event: DiscourseAuthRedirectEvent): void;
+  onInitialUrlRead(hasAuthRedirect: boolean): void;
 };
 
-type AppDeepLinkNavigationOptions = {
-  onDiscourseAuthRedirect: (event: DiscourseAuthRedirectEvent) => void;
-  onInitialUrlRead: (hasAuthRedirect: boolean) => void;
-};
-
-type TopicOpen = {
-  phase: 'queued' | 'dispatching';
-  destination: RootStackParamList['Topic'];
-  trace: DiagnosticTrace;
-};
-
+// 一个订阅内，认证和主题各自服从最后一次有效输入。导航可同步触发下一条链接。
 export function useAppDeepLinkNavigation(
-  linking: Pick<typeof Linking, 'addEventListener' | 'getInitialURL'> = Linking,
+  linking: Pick<typeof Linking, 'getInitialURL' | 'addEventListener'> = Linking,
   pushTopic: typeof pushTopicRoute = pushTopicRoute,
-  options: AppDeepLinkNavigationOptions
+  options: Callbacks
 ) {
-  const authRedirectSequenceRef = useRef(0);
-  const callbacks = useCommittedRef(options);
-  const navigate = useLatestCallback(pushTopic);
-  const ready = useRef<(() => void) | null>(null);
+  const sequence = useRef(0);
+  const retry = useRef<(() => void) | null>(null);
+  const push = useLatestCallback(pushTopic);
+  const redirect = useLatestCallback(options.onDiscourseAuthRedirect);
+  const settle = useLatestCallback(options.onInitialUrlRead);
   useEffect(() => {
-    // A warm redirect can supersede a cold redirect without dropping an unrelated topic, and vice versa.
-    const seen = new Set<'auth' | 'topic'>();
-    let pending: TopicOpen | null = null;
-    const deliver = () => {
-      const request = pending;
-      if (request?.phase !== 'queued') return;
-      request.phase = 'dispatching';
+    let authSeen = false;
+    let topic: { destination: Destination; trace: DiagnosticTrace; status: 'waiting' | 'opening' | 'done' } | undefined;
+    function deliver() {
+      const current = topic;
+      if (current?.status !== 'waiting') return;
+      current.status = 'opening';
       try {
-        const applied = navigate(request.destination);
-        if (pending !== request) return;
-        if (applied) {
-          pending = null;
-          finishDiagnosticTrace(request.trace, 'success', { state: 'applied' });
-        } else {
-          request.phase = 'queued';
-          markDiagnosticStage(request.trace, 'guard', { state: 'queued', reason: 'not_ready' });
+        const opened = push(current.destination);
+        if (topic !== current) return;
+        if (!opened) {
+          current.status = 'waiting';
+          return markDiagnosticStage(current.trace, 'guard', { state: 'queued', reason: 'not_ready' });
         }
-      } catch (error) {
-        if (pending === request) pending = null;
-        finishDiagnosticTrace(request.trace, 'failure', { reason: 'unknown' });
-        throw error;
+        current.status = 'done';
+        finishDiagnosticTrace(current.trace, 'success', { state: 'applied' });
+      } catch {
+        if (topic !== current) return;
+        current.status = 'done';
+        finishDiagnosticTrace(current.trace, 'failure', { reason: 'unknown' });
       }
-    };
-    ready.current = deliver;
-    const openUrl = (url: string | null | undefined, origin: 'cold' | 'warm', trace: DiagnosticTrace) => {
+    }
+    retry.current = deliver;
+    function receive(url: string | null, origin: 'warm' | 'cold', trace: DiagnosticTrace) {
       if (url && isDiscourseAuthRedirectUrl(url)) {
-        if (origin === 'cold' && seen.has('auth')) {
-          finishDiagnosticTrace(trace, 'stale', { reason: 'superseded' });
-          return;
-        }
-        callbacks.current.onDiscourseAuthRedirect({
-          id: ++authRedirectSequenceRef.current,
-          origin,
-          url: url.trim()
-        });
-        seen.add('auth');
-        finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'published' });
-        return;
+        if (origin === 'cold' && authSeen) return finishDiagnosticTrace(trace, 'stale', { reason: 'superseded' });
+        authSeen = true;
+        redirect({ id: ++sequence.current, origin, url });
+        return finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'published' });
       }
-      if (origin === 'cold' && seen.has('topic')) {
-        finishDiagnosticTrace(trace, 'stale', { reason: 'superseded' });
-        return;
-      }
-      const destination = url ? parseTopicOpenLink(url) : null;
-      if (!destination) {
-        finishDiagnosticTrace(trace, url ? 'blocked' : 'noop', { reason: url ? 'unsupported' : 'not_ready' });
-        return;
-      }
-      seen.add('topic');
-      if (pending) finishDiagnosticTrace(pending.trace, 'stale', { reason: 'superseded' });
-      pending = { phase: 'queued', destination, trace };
+      const destination = url && parseTopicOpenLink(url);
+      if (!destination)
+        return finishDiagnosticTrace(trace, url ? 'blocked' : 'noop', { reason: url ? 'unsupported' : 'not_ready' });
+      if (origin === 'cold' && topic) return finishDiagnosticTrace(trace, 'stale', { reason: 'superseded' });
+      if (topic && topic.status !== 'done') finishDiagnosticTrace(topic.trace, 'stale', { reason: 'superseded' });
+      const { source, id } = destination.topic;
       markDiagnosticStage(trace, 'parse', {
-        source: destination.topic.source,
-        topicRef: diagnosticRef('topic', `${destination.topic.source}:${destination.topic.id}`),
+        source,
+        topicRef: diagnosticRef('topic', source + ':' + id),
         hasTargetReply: destination.location?.kind === 'reply'
       });
+      topic = { destination, trace, status: 'waiting' };
       deliver();
-    };
+    }
     const subscription = linking.addEventListener('url', ({ url }) => {
-      if (ready.current === deliver)
-        openUrl(url, 'warm', beginDiagnosticTrace('navigation', 'deep-link', { origin: 'warm' }));
+      if (retry.current === deliver)
+        receive(url, 'warm', beginDiagnosticTrace('navigation', 'deep-link', { origin: 'warm' }));
     });
-    const trace = beginDiagnosticTrace('navigation', 'deep-link', { origin: 'cold' });
-    const readInitial = async () => {
+    const cold = beginDiagnosticTrace('navigation', 'deep-link', { origin: 'cold' });
+    let reading = true;
+    async function initial() {
       try {
         const url = await linking.getInitialURL();
-        if (ready.current === deliver) openUrl(url, 'cold', trace);
+        if (retry.current === deliver) receive(url ?? null, 'cold', cold);
       } catch {
-        finishDiagnosticTrace(trace, 'failure', { reason: 'unknown' });
+        if (retry.current === deliver) finishDiagnosticTrace(cold, 'failure', { reason: 'unknown' });
       } finally {
-        if (ready.current === deliver) callbacks.current.onInitialUrlRead(seen.has('auth'));
+        reading = false;
+        if (retry.current === deliver) settle(authSeen);
       }
-    };
-    void readInitial();
+    }
+    void initial();
     return () => {
-      ready.current = null;
+      retry.current = null;
       subscription.remove();
-      finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
-      if (pending) finishDiagnosticTrace(pending.trace, 'canceled', { reason: 'canceled' });
-      pending = null;
+      if (reading) finishDiagnosticTrace(cold, 'canceled', { reason: 'canceled' });
+      if (topic && topic.status !== 'done') finishDiagnosticTrace(topic.trace, 'canceled', { reason: 'canceled' });
+      topic = undefined;
     };
-  }, [callbacks, linking, navigate]);
-
-  return useCallback(() => ready.current?.(), []);
+  }, [linking, push, redirect, settle]);
+  return useLatestCallback(() => retry.current?.());
 }

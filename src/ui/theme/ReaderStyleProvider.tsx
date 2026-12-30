@@ -82,11 +82,20 @@ export function ReaderStyleProvider({ children, value }: { children: ReactNode; 
   );
 }
 
-export function useReaderThemeStyles<T>(createStyles: StyleFactory<T>) {
+function useReaderStyleContext() {
   const context = useContext(ReaderStyleContext);
   if (!context) {
     throw new Error('ReaderStyleProvider is required');
   }
+  return context;
+}
+
+export function useReaderStyle(): ReaderStyleContextValue {
+  return useReaderStyleContext();
+}
+
+export function useReaderThemeStyles<T>(createStyles: StyleFactory<T>) {
+  const context = useReaderStyleContext();
   const cached = context.cache.get(createStyles);
   if (cached) return cached as ThemedStyles<T>;
 

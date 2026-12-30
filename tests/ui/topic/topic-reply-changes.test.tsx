@@ -1,4 +1,5 @@
 import './topicPollJournalFixture';
+import { linuxDoUploadRuleResponse } from '../../helpers/linuxDoComposerResponses';
 import {
   mockGetDocument,
   mockUploadNodeSeekReplyImage,
@@ -7,6 +8,8 @@ import {
   mockNextPngPick
 } from './topicUploadFixture';
 import { queryPlan } from '../../helpers/readPlans';
+import { acceptSubmission } from './replySnapshot';
+import { renderTopicController, waitForReplies, type TestGetReplies } from './topicReadFixture';
 import {
   mockRunNodeSeekAction,
   runNodeSeekActionActual,
@@ -44,6 +47,7 @@ import { yaohuoDeletePage } from '../../helpers/yaohuoReplyDelete';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import { describe, expect, it, jest } from '@jest/globals';
+import { focusManager } from '@tanstack/react-query';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { act, waitFor } from '@testing-library/react-native';
 import { waitForState, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
@@ -51,9 +55,10 @@ import * as DocumentPicker from 'expo-document-picker';
 import type { ReadGateway } from '@/sources/readGateway';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { forumWrites } from '@/platform/query/forumWrites';
+import { forumWrites } from '../../../src/forum/forumWrites';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import type { Reply } from '@/domain/forum/models';
+import type { RepliesResponse, Reply } from '@/domain/forum/models';
+import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
 import { createReplyListProjector } from '@/features/topic/model/replyListModel';
 import { linuxDoEditedReplyFromAction } from '@/sources/replyContent';
 import { prepareReplyContent, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
@@ -80,8 +85,8 @@ describe('topic reply changes', () => {
 
   async function expectDetachedEditBlocked(
     hook: ActionsHook,
-    staleSubmitReply: () => Promise<unknown>,
-    staleUploadReplyImage: () => Promise<unknown>,
+    staleActions: ReturnType<typeof useTopicActionsController>,
+    snapshot: ComposerSnapshot,
     ensureNodeImageApiKey: jest.Mock,
     ensureWritableSession: jest.Mock
   ) {
@@ -89,9 +94,9 @@ describe('topic reply changes', () => {
     expect(hook.result.current.topicSession.state.replyContent).toBe('');
     expect(hook.result.current.topicSession.state.replyEditRecovery).toBeNull();
     await act(async () => {
-      await staleSubmitReply();
-      await staleUploadReplyImage();
-      await hook.result.current.actions.submitReply();
+      await staleActions.submitReply(snapshot, acceptSubmission);
+      await staleActions.uploadReplyImageMarkup();
+      await hook.result.current.actions.submitReply(snapshot, acceptSubmission);
       await hook.result.current.actions.uploadReplyImageMarkup();
     });
     expectNoCalls({
@@ -138,25 +143,18 @@ describe('topic reply changes', () => {
         topicReplies: [editableReply]
       });
 
-      await editReplyDraft(hook, editableReply, draft);
+      const snapshot = await editReplyDraft(hook, editableReply, draft);
       expect(hook.result.current.topicSession.state.replyComposerIntent).toMatchObject({
         kind: 'edit',
         target: { ticket: { identityKey } }
       });
-      const staleSubmitReply = hook.result.current.actions.submitReply;
-      const staleUploadReplyImage = hook.result.current.actions.uploadReplyImageMarkup;
+      const staleActions = hook.result.current.actions;
 
       identityKey = nextIdentityKey;
       sessionEpoch = 1;
       await hook.rerender({ sessionEpochs: epochsWith({ nodeseek: 1 }) });
 
-      await expectDetachedEditBlocked(
-        hook,
-        staleSubmitReply,
-        staleUploadReplyImage,
-        ensureNodeImageApiKey,
-        ensureWritableSession
-      );
+      await expectDetachedEditBlocked(hook, staleActions, snapshot, ensureNodeImageApiKey, ensureWritableSession);
     }
   );
 
@@ -176,9 +174,8 @@ describe('topic reply changes', () => {
       topicReplies: [editableReply]
     });
 
-    await editReplyDraft(hook, editableReply, '同账号返回后保留的草稿');
-    const staleSubmitReply = hook.result.current.actions.submitReply;
-    const staleUploadReplyImage = hook.result.current.actions.uploadReplyImageMarkup;
+    const snapshot = await editReplyDraft(hook, editableReply, '同账号返回后保留的草稿');
+    const staleActions = hook.result.current.actions;
 
     await hook.rerender({
       active: false,
@@ -186,13 +183,7 @@ describe('topic reply changes', () => {
       topicReplies: [editableReply]
     });
     expect(hook.result.current.topicSession.state.selectedTopic?.id).toBe(nodeSeekDetail.id);
-    await expectDetachedEditBlocked(
-      hook,
-      staleSubmitReply,
-      staleUploadReplyImage,
-      ensureNodeImageApiKey,
-      ensureWritableSession
-    );
+    await expectDetachedEditBlocked(hook, staleActions, snapshot, ensureNodeImageApiKey, ensureWritableSession);
   });
 
   it.each([
@@ -219,8 +210,7 @@ describe('topic reply changes', () => {
       const quote = {
         source: 'linuxdo' as const,
         topicId: topic.id,
-        postNumber: original.floor!,
-        scope: initialForumSessionEpochs
+        postNumber: original.floor!
       };
       const quoteKey = forumQueryKeys.reply(queryPlan(quote.source, 'reply'), quote.topicId, quote.postNumber);
       const publicQuoteKey = forumQueryKeys.reply(
@@ -231,38 +221,22 @@ describe('topic reply changes', () => {
       const quoteReadAt = 234_567;
       appQueryClient.setQueryData(quoteKey, { ...original, likeCount: 9 }, { updatedAt: quoteReadAt });
       appQueryClient.setQueryData(publicQuoteKey, original);
-      await editReplyDraft(hook, original, 'new edited reply');
-      const { pending: sending } = await actStart(() => hook.result.current.actions.submitReply());
+      const snapshot = await editReplyDraft(hook, original, 'new edited reply');
+      const { pending: sending } = await actStart(() =>
+        hook.result.current.actions.submitReply(snapshot, acceptSubmission)
+      );
       await waitFor(() => expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1));
       if (hidden) {
         await act(async () => rerenderActive(hook, false));
       } else {
-        await act(async () => {
-          hook.result.current.topicSession.commands.composer.toggle(true);
-          hook.result.current.topicSession.commands.composer.changeContent('new reply started during save');
-        });
+        await act(() => hook.result.current.topicSession.commands.composer.toggle(true));
+        await changeReplyDraft(hook, 'new reply started during save');
       }
 
       const parent = forumQueryKeys.replies(detailKey, 'oldest', '', 'parent-route');
       const readAt = 123_456;
       appQueryClient.setQueryData(parent, initial, { updatedAt: readAt });
       await appQueryClient.invalidateQueries({ queryKey: parent, exact: true, refetchType: 'none' });
-      const olderRead = Promise.withResolvers<unknown>();
-      const olderReplyRequest = appQueryClient
-        .fetchQuery({ queryKey: parent, queryFn: () => olderRead.promise, staleTime: 0 })
-        .catch(() => undefined);
-      const unrelated = forumQueryKeys.replies(detailKey, 'oldest', '', 'another-window');
-      const unrelatedCache = { pages: [{ items: [{ ...original, commentId: 123 }] }], pageParams: [null] };
-      appQueryClient.setQueryData(unrelated, unrelatedCache, { updatedAt: readAt });
-      const laterPage = Promise.withResolvers<typeof unrelatedCache>();
-      const unrelatedRequest = appQueryClient.fetchQuery({
-        queryKey: unrelated,
-        queryFn: () => laterPage.promise,
-        staleTime: 0
-      });
-      expect(appQueryClient.getQueryState(parent)?.fetchStatus).toBe('fetching');
-      expect(appQueryClient.getQueryState(unrelated)?.fetchStatus).toBe('fetching');
-
       await act(async () => {
         patch.resolve(
           editedDiscoursePost(
@@ -273,17 +247,11 @@ describe('topic reply changes', () => {
           )
         );
         await sending;
-        olderRead.resolve(initial);
-        await olderReplyRequest;
       });
-      const unrelatedFetchStatus = appQueryClient.getQueryState(unrelated)?.fetchStatus;
-      laterPage.resolve(unrelatedCache);
-      await unrelatedRequest;
 
       expect(refreshTopicReplies).not.toHaveBeenCalled();
       expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
       if (!hidden) expect(hook.result.current.topicSession.state.replyContent).toBe('new reply started during save');
-      expect(unrelatedFetchStatus).toBe('fetching');
       const expected = matchTopic
         ? {
             ...original,
@@ -339,8 +307,8 @@ describe('topic reply changes', () => {
       appQueryClient.setQueryData(other, previous);
       mockRunLinuxDoAction.mockResolvedValueOnce(receipt(after, 'edited reply text'));
 
-      await editReplyDraft(hook, original, 'edited reply text');
-      await submitReplyDraft(hook);
+      const snapshot = await editReplyDraft(hook, original, 'edited reply text');
+      await submitReplyDraft(hook, snapshot);
       expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
       expect(appQueryClient.getQueryData(other)).toBe(previous);
       const project = createReplyListProjector();
@@ -368,6 +336,29 @@ describe('topic reply changes', () => {
       }
     }
   );
+
+  it('does not open a cached reply editor after a background round trip during authorization (WRITE-01)', async () => {
+    const ticket = Promise.withResolvers<WritableSessionTicket>();
+    const current: WritableSessionTicket = { source: 'linuxdo', identityKey: 'linuxdo:123', sessionEpoch: 0 };
+    const ensureWritableSession = jest.fn(async () => current).mockImplementationOnce(() => ticket.promise);
+    const { hook } = await seedAndRender({
+      topicDetail: detailFor('linuxdo', { replies: [editableReply] }),
+      topicReplies: [editableReply],
+      ensureWritableSession
+    });
+    const { pending } = await actStart(() => hook.result.current.actions.editReply(editableReply));
+    await act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      focusManager.setFocused(undefined);
+    });
+    expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('closed');
+    await actAndWait(() => hook.result.current.actions.editReply(editableReply));
+    expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('edit');
+    await changeReplyDraft(hook, 'current draft');
+    await actResolveAndWait(ticket, () => pending, current);
+    expect(hook.result.current.topicSession.state.replyContent).toBe('current draft');
+  });
 
   it.each(['ready', 'changed account', 'changed reply', 'revoked permission', 'verification'] as const)(
     'reads only the selected linux.do reply before opening its editor: %s',
@@ -433,6 +424,8 @@ describe('topic reply changes', () => {
     };
     const fetcher = linuxDoCsrfFetcher(
       (input, init) => {
+        const rules = linuxDoUploadRuleResponse(input, '123');
+        if (rules) return rules;
         const path = new URL(String(input)).pathname;
         if (path === '/uploads.json') return Response.json({ short_url: 'upload://edit.png' });
         if (init?.method === 'PUT') return Response.json({ post: { ...post, raw: 'edited', cooked: '<p>edited</p>' } });
@@ -445,16 +438,15 @@ describe('topic reply changes', () => {
     expect(fetcher).not.toHaveBeenCalled();
     await act(async () => hook.result.current.actions.editReply(reply));
     expect(hook.result.current.topicSession.state.replyContent).toBe('old');
-    await act(async () => {
-      const markup = await hook.result.current.actions.uploadReplyImageMarkup();
-      expect(markup).toContain('upload://edit.png');
-      hook.result.current.topicSession.commands.composer.changeContent('edited reply ' + markup);
-    });
-
-    await submitReplyDraft(hook);
+    const markup = await act(async () => hook.result.current.actions.uploadReplyImageMarkup());
+    expect(markup).toContain('upload://edit.png');
+    const snapshot = await changeReplyDraft(hook, 'edited reply ' + markup);
+    await submitReplyDraft(hook, snapshot);
     const requests = fetcher.mock.calls
       .map(([input, init]) => [init?.method, new URL(String(input)).pathname])
-      .filter(([, path]) => path !== '/session/csrf');
+      .filter(
+        ([, path]) => !['/session/csrf', '/site.json', '/session/current.json', '/latest'].includes(String(path))
+      );
     expect(requests).toEqual([
       ['GET', '/posts/101.json'],
       ['POST', '/uploads.json'],
@@ -462,75 +454,101 @@ describe('topic reply changes', () => {
     ]);
   });
 
-  it.each(['valid', 'public', 'revoked', 'other post', 'other topic', 'other session'] as const)(
-    'preflights the actual private-message reply before uploading or saving: %s',
-    async (outcome) => {
-      const scope = { identityKey: 'linuxdo:123', sessionEpoch: 0 };
-      const opening = detailFor('linuxdo', {
-        canCreatePost: false,
-        isPrivateMessage: true,
-        privateMessageScope: scope,
-        polls: [],
-        replies: [editableReply]
-      });
-      let sessionCurrent = true;
-      const post = { id: editableReply.commentId, topic_id: 42, post_number: editableReply.floor, can_edit: true };
-      const fetcher = linuxDoCsrfFetcher((url, init) => {
-        const path = new URL(String(url)).pathname;
-        if (path === '/t/42/2.json') {
-          if (outcome === 'other session') sessionCurrent = false;
-          return Response.json({
-            id: outcome === 'other topic' ? 43 : 42,
-            archetype: outcome === 'public' ? 'regular' : 'private_message',
-            details: {},
-            post_stream: {
-              posts: [{ ...post, id: outcome === 'other post' ? 102 : post.id, can_edit: outcome !== 'revoked' }]
-            }
-          });
-        }
-        if (path === '/uploads.json') return Response.json({ short_url: 'upload://edit.png' });
-        if (path === '/posts/101.json' && init?.method === 'PUT')
-          return Response.json({ post: { ...post, raw: 'edited', cooked: '<p>edited</p>' } });
-        throw new Error(`Unexpected ${path}`);
-      });
-      mockNextPngPick({ uri: 'file:///image.png', name: 'image.png' });
-      const { hook } = await seedAndRender({
-        topicDetail: opening,
-        topicReplies: [editableReply],
-        fetcher,
-        isWritableSessionTicketCurrent: () => sessionCurrent
-      });
-      await actAndWait(() => hook.result.current.actions.editReply(editableReply));
-      expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('edit');
-      await changeReplyDraft(hook, 'private edit draft');
-      expect(hook.result.current.topicSession.state.replyContent).toBe('private edit draft');
-      await act(async () => hook.result.current.actions.uploadReplyImageMarkup());
-      if (outcome === 'other session') {
-        const sessions = projectTestAccountSessions(loggedInStates('linuxdo'));
-        await hook.rerender({
-          sessionEpochs: initialForumSessionEpochs,
-          siteSessionViewModels: { ...sessions, linuxdo: { ...sessions.linuxdo, hasConfirmedAccount: false } }
+  it.each([
+    'valid',
+    'public',
+    'revoked',
+    'revoked after upload',
+    'other post',
+    'other topic',
+    'other session'
+  ] as const)('preflights the actual private-message reply before uploading or saving: %s', async (outcome) => {
+    const scope = { identityKey: 'linuxdo:123', sessionEpoch: 0 };
+    const opening = detailFor('linuxdo', {
+      canCreatePost: false,
+      isPrivateMessage: true,
+      privateMessageScope: scope,
+      polls: [],
+      replies: [editableReply]
+    });
+    let sessionCurrent = true;
+    let canEdit = outcome !== 'revoked';
+    const post = { id: editableReply.commentId, topic_id: 42, post_number: editableReply.floor, can_edit: true };
+    const fetcher = linuxDoCsrfFetcher((url, init) => {
+      const rules = linuxDoUploadRuleResponse(url, '123');
+      if (rules) return rules;
+      const path = new URL(String(url)).pathname;
+      if (path === '/t/42/2.json') {
+        if (outcome === 'other session') sessionCurrent = false;
+        return Response.json({
+          id: outcome === 'other topic' ? 43 : 42,
+          archetype: outcome === 'public' ? 'regular' : 'private_message',
+          details: {},
+          post_stream: {
+            posts: [{ ...post, id: outcome === 'other post' ? 102 : post.id, can_edit: canEdit }]
+          }
         });
-        await waitForState(() =>
-          expect(hook.result.current.topicSession.state.replyEditRecovery).toBe('private edit draft')
-        );
       }
-      await submitReplyDraft(hook);
-      expect(fetchPathnames(fetcher)).toContain('/t/42/2.json');
-      const writes = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST' || init?.method === 'PUT');
-      expect(writes.map(([url]) => new URL(String(url)).pathname)).toEqual(
-        outcome === 'valid' ? ['/uploads.json', '/posts/101.json'] : []
-      );
-      if (outcome === 'valid') {
-        const upload = writes[0]?.[1]?.body;
-        expect(upload instanceof FormData && upload.get('for_private_message')).toBe('true');
-      } else if (outcome === 'other session') {
-        expect(hook.result.current.topicSession.state.replyEditRecovery).toBe('private edit draft');
-      } else {
-        expect(hook.result.current.topicSession.state.replyContent).toBe('private edit draft');
-      }
+      if (path === '/uploads.json') return Response.json({ short_url: 'upload://edit.png' });
+      if (path === '/posts/101.json' && init?.method === 'PUT')
+        return Response.json({ post: { ...post, raw: 'edited', cooked: '<p>edited</p>' } });
+      throw new Error(`Unexpected ${path}`);
+    });
+    mockNextPngPick({ uri: 'file:///image.png', name: 'image.png' });
+    const { hook } = await seedAndRender({
+      topicDetail: opening,
+      topicReplies: [editableReply],
+      fetcher,
+      isWritableSessionTicketCurrent: () => sessionCurrent
+    });
+    await actAndWait(() => hook.result.current.actions.editReply(editableReply));
+    expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('edit');
+    let snapshot = await changeReplyDraft(hook, 'private edit draft');
+    expect(hook.result.current.topicSession.state.replyContent).toBe('private edit draft');
+    const markup = await act(async () => hook.result.current.actions.uploadReplyImageMarkup());
+    const uploaded = outcome === 'valid' || outcome === 'revoked after upload';
+    if (uploaded) {
+      expect(markup).toContain('upload://edit.png');
+      snapshot = await changeReplyDraft(hook, 'private edit draft ' + markup);
     }
-  );
+    if (outcome === 'revoked after upload') canEdit = false;
+    if (outcome === 'other session') {
+      const sessions = projectTestAccountSessions(loggedInStates('linuxdo'));
+      await hook.rerender({
+        sessionEpochs: initialForumSessionEpochs,
+        siteSessionViewModels: { ...sessions, linuxdo: { ...sessions.linuxdo, hasConfirmedAccount: false } }
+      });
+      await waitForState(() =>
+        expect(hook.result.current.topicSession.state.replyEditRecovery).toBe('private edit draft')
+      );
+    }
+    await submitReplyDraft(hook, snapshot);
+    if (uploaded) {
+      const requests = fetcher.mock.calls
+        .map(([url, init]) => [init?.method ?? 'GET', new URL(String(url)).pathname])
+        .filter(
+          ([, path]) => !['/session/csrf', '/site.json', '/session/current.json', '/latest'].includes(String(path))
+        );
+      expect(requests).toEqual([
+        ['GET', '/t/42/2.json'],
+        ['POST', '/uploads.json'],
+        ['GET', '/t/42/2.json'],
+        ...(outcome === 'valid' ? [['PUT', '/posts/101.json']] : [])
+      ]);
+      const upload = fetcher.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body;
+      expect(upload instanceof FormData && upload.get('for_private_message')).toBe('true');
+      if (outcome === 'revoked after upload')
+        expect(hook.result.current.topicSession.state.replyContent).toBe('private edit draft ' + markup);
+      return;
+    }
+    expect(fetchPathnames(fetcher)).toContain('/t/42/2.json');
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST' || init?.method === 'PUT')).toHaveLength(0);
+    if (outcome === 'other session') {
+      expect(hook.result.current.topicSession.state.replyEditRecovery).toBe('private edit draft');
+    } else {
+      expect(hook.result.current.topicSession.state.replyContent).toBe('private edit draft');
+    }
+  });
 
   it.each(['revoked permission', 'newer raw'] as const)(
     'blocks an upload for a lazily loaded edit when the picker outlives %s',
@@ -585,12 +603,10 @@ describe('topic reply changes', () => {
       } else if (change === 'account change') {
         await act(async () => hook.rerender({ sessionEpochs: epochsWith({ linuxdo: 1 }) }));
       } else {
-        await act(async () => {
-          const composer = hook.result.current.topicSession.commands.composer;
-          composer.toggle(true);
-          composer.changeContent('my newer unsaved reply');
-          if (change === 'closed sheet') composer.toggle(false);
-        });
+        await act(() => hook.result.current.topicSession.commands.composer.toggle(true));
+        await changeReplyDraft(hook, 'my newer unsaved reply');
+        if (change === 'closed sheet')
+          await act(() => hook.result.current.topicSession.commands.composer.toggle(false));
       }
       await actResolveAndWait(answer, () => opening, {
         source: 'linuxdo',
@@ -646,13 +662,15 @@ describe('topic reply changes', () => {
     mockRunLinuxDoAction.mockReturnValueOnce(response.promise);
     const first = await renderActions({ topicDetail: topic, topicReplies: [reply] });
     const second = await renderActions({ topicDetail: topic, topicReplies: [reply] });
-    await editReplyDraft(first, reply, 'first edit');
-    await editReplyDraft(second, reply, 'second edit');
-    const { pending: firstSave } = await actStart(() => first.result.current.actions.submitReply());
+    const firstDraft = await editReplyDraft(first, reply, 'first edit');
+    const secondDraft = await editReplyDraft(second, reply, 'second edit');
+    const { pending: firstSave } = await actStart(() =>
+      first.result.current.actions.submitReply(firstDraft, acceptSubmission)
+    );
     await waitFor(() => expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1));
     await act(async () => {
       await rerenderActive(first, false);
-      await second.result.current.actions.submitReply();
+      await second.result.current.actions.submitReply(secondDraft, acceptSubmission);
     });
     expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
     const sessionEpochs = epochsWith({ linuxdo: 1 });
@@ -674,13 +692,14 @@ describe('topic reply changes', () => {
     const topic = detailFor('linuxdo', { polls: [], replies: [reply] });
     const { repliesKey } = seedTopicCache(topic, [reply]);
     const first = await renderActions({ topicDetail: topic, topicReplies: [reply] });
-    const second = await renderActions({ topicDetail: topic, topicReplies: [reply] });
-    await editReplyDraft(first, reply, 'first newer version');
-    await editReplyDraft(second, reply, 'draft from the older version');
+    const notify = jest.fn();
+    const second = await renderActions({ topicDetail: topic, topicReplies: [reply], notify });
+    const firstDraft = await editReplyDraft(first, reply, 'first newer version');
+    const secondDraft = await editReplyDraft(second, reply, 'draft from the older version');
     mockRunLinuxDoAction.mockResolvedValueOnce(
       editedDiscoursePost(reply, 'first newer version', '<p>first newer version</p>', topic.id)
     );
-    await submitReplyDraft(first);
+    await submitReplyDraft(first, firstDraft);
     expect(cachedReplyItems(repliesKey)).toEqual([
       expect.objectContaining({
         ...reply,
@@ -688,9 +707,10 @@ describe('topic reply changes', () => {
         contentMarkdown: 'first newer version'
       })
     ]);
-    await submitReplyDraft(second);
+    await submitReplyDraft(second, secondDraft);
     expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
     expect(second.result.current.topicSession.state.replyEditRecovery).toBe('draft from the older version');
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('编辑权限已变化'));
   });
 
   function replyEditFixture() {
@@ -707,16 +727,16 @@ describe('topic reply changes', () => {
     const { reply, linuxDoDetail } = replyEditFixture();
     const { hook } = await seedAndRender({ topicDetail: linuxDoDetail, topicReplies: [reply] });
 
-    await editReplyDraft(hook, reply, '不能以旧权限提交的正文');
+    const revoked = await editReplyDraft(hook, reply, '不能以旧权限提交的正文');
     seedTopicCache(linuxDoDetail, [{ ...reply, canEdit: false }]);
-    await submitReplyDraft(hook);
+    await submitReplyDraft(hook, revoked);
 
     expectBlockedEdit(hook, '不能以旧权限提交的正文');
 
     seedTopicCache(linuxDoDetail, [reply]);
-    await editReplyDraft(hook, reply, '缓存已不存在的正文');
+    const removed = await editReplyDraft(hook, reply, '缓存已不存在的正文');
     seedTopicCache(linuxDoDetail, []);
-    await submitReplyDraft(hook);
+    await submitReplyDraft(hook, removed);
 
     expectBlockedEdit(hook, '缓存已不存在的正文');
   });
@@ -724,21 +744,10 @@ describe('topic reply changes', () => {
   it('fails closed on conflicting duplicate edit permissions across cached pages', async () => {
     const { reply, linuxDoDetail } = replyEditFixture();
     const { hook, repliesKey } = await seedAndRender({ topicDetail: linuxDoDetail, topicReplies: [reply] });
-    await editReplyDraft(hook, reply, '跨页权限冲突时保留的正文');
-    const current = appQueryClient.getQueryData<{
-      pages: { items: Reply[]; [key: string]: unknown }[];
-      pageParams: unknown[];
-    }>(repliesKey);
-    appQueryClient.setQueryData(repliesKey, {
-      ...current,
-      pages: [
-        { ...current?.pages[0], items: [reply] },
-        { ...current?.pages[0], items: [{ ...reply, canEdit: false }] }
-      ],
-      pageParams: [null, 2]
-    });
+    const snapshot = await editReplyDraft(hook, reply, '跨页权限冲突时保留的正文');
+    appQueryClient.setQueryData(repliesKey, { pages: [{ items: [reply] }, { items: [{ ...reply, canEdit: false }] }] });
 
-    await submitReplyDraft(hook);
+    await submitReplyDraft(hook, snapshot);
 
     expectBlockedEdit(hook, '跨页权限冲突时保留的正文');
   });
@@ -755,15 +764,14 @@ describe('topic reply changes', () => {
       topicDetail: detailFor('linuxdo', { polls: [], replies: [reply] }),
       topicReplies: [reply]
     });
-    await editReplyDraft(hook, reply, 'updated draft');
+    const snapshot = await editReplyDraft(hook, reply, 'updated draft');
     appQueryClient.setQueryData(repliesKey, {
-      pages: [{ items: [reply] }, { items: [{ ...reply, ...patch }] }],
-      pageParams: [null, 2]
+      pages: [{ items: [reply] }, { items: [{ ...reply, ...patch }] }]
     });
     mockGetDocument.mockResolvedValueOnce({ canceled: true, assets: null });
     await actAndWait(() => hook.result.current.actions.uploadReplyImageMarkup());
     expect(mockGetDocument).toHaveBeenCalledTimes(allowed ? 1 : 0);
-    await submitReplyDraft(hook);
+    await submitReplyDraft(hook, snapshot);
     expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(allowed ? 1 : 0);
   });
 
@@ -806,16 +814,11 @@ describe('topic reply changes', () => {
       ensureWritableSession
     });
     const content = '核验期间失效的正文';
-    await editReplyDraft(hook, reply, content);
-    const { pending } = await actStart(() => hook.result.current.actions.submitReply());
+    const snapshot = await editReplyDraft(hook, reply, content);
+    const { pending } = await actStart(() => hook.result.current.actions.submitReply(snapshot, acceptSubmission));
     await waitFor(() => expect(ensureWritableSession).toHaveBeenCalledTimes(2));
-    await appQueryClient.fetchQuery({
-      queryKey: repliesKey,
-      staleTime: 0,
-      queryFn: async () => ({
-        pages: [{ items: [{ ...reply, canEdit: false }], hasMore: false, nextPage: null }],
-        pageParams: [null]
-      })
+    appQueryClient.setQueryData(repliesKey, {
+      pages: [{ items: [{ ...reply, canEdit: false }], hasMore: false, nextPage: null, position: { kind: 'start' } }]
     });
     await actResolveAndWait(access, () => pending, ticket);
 
@@ -903,8 +906,8 @@ describe('topic reply changes', () => {
       topicReplies: [reply]
     });
 
-    await editReplyDraft(hook, reply, 'ticket epoch body');
-    await submitReplyDraft(hook);
+    const snapshot = await editReplyDraft(hook, reply, 'ticket epoch body');
+    await submitReplyDraft(hook, snapshot);
 
     expect(mockRunLinuxDoAction).toHaveBeenCalledWith(
       expect.objectContaining({ request: expect.objectContaining({ path: '/posts/101.json', method: 'PUT' }) })
@@ -923,8 +926,9 @@ describe('topic reply changes', () => {
         String(input).endsWith('/api/vote/info') ? vote.promise : Response.json({ success: true })
       );
       const { hook } = await seedAndRender({ fetcher, topicDetail: topic, topicReplies: [editableReply] });
-      await editReplyDraft(hook, editableReply, snapshot.markdown);
-      const { pending } = await actStart(() => hook.result.current.actions.submitReply(snapshot));
+      await act(() => hook.result.current.actions.editReply(editableReply));
+      await act(() => hook.result.current.topicSession.commands.composer.changeSnapshot(snapshot));
+      const { pending } = await actStart(() => hook.result.current.actions.submitReply(snapshot, acceptSubmission));
       await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
       const updated: Reply[] =
         change === 'newer body'
@@ -938,11 +942,31 @@ describe('topic reply changes', () => {
       });
       await actResolveAndWait(vote, () => pending, Response.json({ id: 701 }));
       expect(fetchPathnames(fetcher)).toEqual(['/api/vote/info']);
-      expect(hook.result.current.topicSession.state.replyEditRecovery).toBe(snapshot.markdown);
       const poll = snapshot.pendingNodeSeekPolls[0]!;
+      expect(hook.result.current.topicSession.state.replyEditRecovery).toBe(
+        `${snapshot.markdown}\n\n${poll.title}（单选，公开投票人）\n${poll.options.join('\n')}`
+      );
       expect(await readNodeSeekPollJournalEntry('nodeseek:123', poll.localId, poll.fingerprint)).toMatchObject({
         remoteId: '701'
       });
+    }
+  );
+
+  it.each([true, false])(
+    'submits a locked NodeSeek edit only while the original reply still permits it (canEdit=%s)',
+    async (canEdit) => {
+      const topic = detailFor('nodeseek', { closed: true, replies: [editableReply] });
+      const { hook, repliesKey } = await seedAndRender({ topicDetail: topic, topicReplies: [editableReply] });
+      const snapshot = await editReplyDraft(hook, editableReply, '锁帖编辑');
+      expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('edit');
+      if (!canEdit) seedTopicCache(topic, [{ ...editableReply, canEdit }]);
+
+      await submitReplyDraft(hook, snapshot);
+
+      expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(canEdit ? 1 : 0);
+      expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('closed');
+      if (canEdit) expect(cachedFirstReply(repliesKey)?.contentMarkdown).toBe('锁帖编辑');
+      else expect(hook.result.current.topicSession.state.replyEditRecovery).toBe('锁帖编辑');
     }
   );
 
@@ -957,8 +981,8 @@ describe('topic reply changes', () => {
     const { hook, detailKey, repliesKey } = await seedAndRender({ fetcher, topicReplies: [reply] });
     const newestKey = forumQueryKeys.replies(detailKey, 'newest', '');
     appQueryClient.setQueryData(newestKey, appQueryClient.getQueryData(repliesKey));
-    await editReplyDraft(hook, reply, '编辑后纯文本');
-    await submitReplyDraft(hook);
+    const snapshot = await editReplyDraft(hook, reply, '编辑后纯文本');
+    await submitReplyDraft(hook, snapshot);
 
     expect(fetcher).toHaveBeenCalledTimes(1);
     for (const key of [repliesKey, newestKey]) {
@@ -980,9 +1004,9 @@ describe('topic reply changes', () => {
       topicDetail: detailFor('linuxdo', { canCreatePost: false, polls: [], replies: [reply] }),
       topicReplies: [reply]
     });
-    await editReplyDraft(hook, reply, 'server must confirm this body');
+    const snapshot = await editReplyDraft(hook, reply, 'server must confirm this body');
 
-    await submitReplyDraft(hook);
+    await submitReplyDraft(hook, snapshot);
 
     expect(mockRunLinuxDoAction).toHaveBeenCalledWith(
       expect.objectContaining({ request: expect.objectContaining({ path: '/posts/101.json', method: 'PUT' }) })
@@ -994,8 +1018,14 @@ describe('topic reply changes', () => {
     expect(appQueryClient.getQueryState(detailKey)?.isInvalidated).toBe(false);
   });
 
+  const edited = editedDiscoursePost(editableReply, '保留这份编辑草稿', '<p>保留这份编辑草稿</p>');
   it.each([
     ['linuxdo', '{"success":false,"errors":["编辑被拒绝"]}', 2],
+    ['linuxdo', JSON.stringify({ ...edited, success: true, errors: ['upstream timeout'] }), 1],
+    ['linuxdo', JSON.stringify({ ...edited, success: false }), 1],
+    ['linuxdo', JSON.stringify({ ...edited, success: 'not_ok' }), 1],
+    ['linuxdo', JSON.stringify({ ...edited, errors: [{}] }), 1],
+    ['linuxdo', JSON.stringify({ post: { ...edited.post, topic_id: 43 }, success: true }), 1],
     ['linuxdo', '{}', 1],
     ['nodeseek', '{}', 1]
   ] as const)('keeps the %s reply edit draft after %s', async (source, body, attempts) => {
@@ -1011,11 +1041,11 @@ describe('topic reply changes', () => {
       topicDetail: topic,
       topicReplies: [editableReply]
     });
-    await editReplyDraft(hook, editableReply, '保留这份编辑草稿');
-    await submitReplyDraft(hook);
+    const snapshot = await editReplyDraft(hook, editableReply, '保留这份编辑草稿');
+    await submitReplyDraft(hook, snapshot);
     expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('edit');
     expect(hook.result.current.topicSession.state.replyContent).toBe('保留这份编辑草稿');
-    await submitReplyDraft(hook);
+    await submitReplyDraft(hook, snapshot);
 
     expect(writes).toHaveBeenCalledTimes(attempts);
     expect(confirmedRetry).toHaveBeenCalledTimes(attempts === 1 ? 1 : 0);
@@ -1025,6 +1055,8 @@ describe('topic reply changes', () => {
 
   it.each([
     ['{"success":false}', 2, false],
+    ['{"success":"OK","errors":["upstream timeout"]}', 1, false],
+    ['{"success":true,"failed":"FAILED"}', 1, false],
     ['{}', 1, false],
     ['', 1, true]
   ] as const)('settles LinuxDo reply deletion from its HTTP receipt %j', async (body, attempts, confirmed) => {
@@ -1053,14 +1085,20 @@ describe('topic reply changes', () => {
     expect(refreshTopicReplies).toHaveBeenCalledTimes(confirmed ? 1 : 0);
   });
 
-  it.each([true, false])(
-    'loads a missing Yaohuo delete price inside the app only for the original floor (%s)',
-    async (same) => {
+  it.each([
+    ['matching reply', {}],
+    ['different reply', { commentId: 10 }],
+    ['different floor', { floor: 3 }],
+    ['inconsistent reply author', { authorId: '456' }],
+    ['inconsistent quote owner', { yaohuoDeleteQuote: { ...ownYaohuoReply.yaohuoDeleteQuote, userId: '456' } }]
+  ] as const)(
+    'loads a missing Yaohuo delete price only for the original reply and account (%s)',
+    async (scenario, change) => {
       const topic = detailFor('yaohuo');
       const reply = { ...ownYaohuoReply, yaohuoDeleteQuote: undefined };
       const fresh = {
         ...ownYaohuoReply,
-        commentId: same ? 9 : 10,
+        ...change,
         deletePath: '/bbs/book_re_del.aspx?action=go&classid=177&reid=9&id=' + topic.id
       };
       const getReplies = jest.fn<ReadGateway['getReplies']>(async () => ({
@@ -1081,11 +1119,13 @@ describe('topic reply changes', () => {
       expect(getReplies.mock.calls[0]![0]).toMatchObject({
         source: 'yaohuo',
         id: topic.id,
-        position: { kind: 'target', target: { floor: reply.floor } }
+        position: { kind: 'target', target: { floor: reply.floor, commentId: reply.commentId } }
       });
-      if (same) {
+      if (scenario === 'matching reply') {
         expect(alert.spy.mock.lastCall?.[1]).toContain('60 妖晶');
-        await act(() => alert.button({ text: '取消' })?.());
+        const cancel = alert.button({ text: '取消' });
+        if (!cancel) throw new Error('Missing delete cancellation');
+        await act(() => cancel());
       } else expect(alert.spy).not.toHaveBeenCalled();
       expect(mockRunYaohuoAction).not.toHaveBeenCalled();
     }
@@ -1142,7 +1182,6 @@ describe('topic reply changes', () => {
     const commitPath = `/bbs/book_re_del.aspx?action=godel&${target}`;
     const reply: Reply = {
       ...ownYaohuoReply,
-      canDelete: true,
       deletePath: direct ? commitPath : `/bbs/book_re_del.aspx?action=go&${target}`
     };
     const topicDetail = { ...topic, replies: [reply], replyCount: 1 };
@@ -1199,7 +1238,6 @@ describe('topic reply changes', () => {
       const common = `classid=177&id=${topic.id}&siteid=1000`;
       const original: Reply = {
         ...ownYaohuoReply,
-        canDelete: true,
         deletePath: `${endpoint}?action=godel&reid=9&page=1&lpage=2&${common}`
       };
       const refreshed: Reply = {
@@ -1285,7 +1323,6 @@ describe('topic reply changes', () => {
       const topic = detailFor('yaohuo', { categoryId: '177' });
       const reply = {
         ...ownYaohuoReply,
-        canDelete: true,
         deletePath: '/bbs/book_re_del.aspx?action=godel&siteid=1000&classid=177&reid=9&id=' + topic.id
       };
       const fetcher = jest.fn<typeof fetch>();
@@ -1301,9 +1338,9 @@ describe('topic reply changes', () => {
         topicDetail: { ...topic, replies: [reply], replyCount: 1 },
         topicReplies: [reply]
       });
-      await changeReplyDraft(hook, '受保护的回复草稿');
+      const snapshot = await changeReplyDraft(hook, '受保护的回复草稿');
       await act(async () => {
-        if (action === 'reply') await hook.result.current.actions.submitReply();
+        if (action === 'reply') await hook.result.current.actions.submitReply(snapshot, acceptSubmission);
         else await hook.result.current.actions.deleteReply(reply);
       });
       expect(readManagedCookieHeader).toHaveBeenCalledTimes(1);
@@ -1358,8 +1395,8 @@ describe('topic reply changes', () => {
       topicDetail: detailFor('linuxdo', { replies: [editableReply], replyCount: 1 }),
       topicReplies: [editableReply]
     });
-    await editReplyDraft(hook, editableReply, '已成功修改的回复');
-    await submitReplyDraft(hook);
+    const snapshot = await editReplyDraft(hook, editableReply, '已成功修改的回复');
+    await submitReplyDraft(hook, snapshot);
     expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('closed');
     expect(hook.result.current.topicSession.state.replyContent).toBe('');
     expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'PUT']);
@@ -1407,59 +1444,100 @@ describe('topic reply changes', () => {
     }
   );
 
-  it('keeps a sibling route pending page when deleting a reply (WRITE-02, TOPIC-01)', async () => {
-    const detail = detailFor('linuxdo');
-    const key = forumQueryKeys.replies(
-      forumQueryKeys.topic(queryPlan('linuxdo', 'topic'), detail.id),
-      'newest',
-      '',
-      'other route'
-    );
-    const page = Promise.withResolvers<unknown>();
-    const read = appQueryClient.fetchQuery({ queryKey: key, queryFn: () => page.promise }).catch(() => null);
-    const { confirm, survivor, reply } = await startDeletion();
-    await confirm();
-    page.resolve({ pages: [{ items: [survivor, reply] }], pageParams: [null] });
-    await read;
-    expect(cachedReplyItems(key)).toEqual([survivor]);
-  });
-
-  it.each(['detail', 'other window', 'staged page'] as const)(
-    'keeps a confirmed deletion when a concurrent %s finishes late (WRITE-02, TOPIC-01)',
-    async (view) => {
-      const { confirm, detailKey, repliesKey, topicDetail, survivor } = await startDeletion();
-      const other = forumQueryKeys.replies(detailKey, 'newest', '', 'other route');
-      const key =
-        view === 'detail'
-          ? detailKey
-          : view === 'other window'
-            ? other
-            : forumQueryKeys.replyRefresh(other, 1, null, 30);
-      const payload = view === 'detail' ? topicDetail : appQueryClient.getQueryData(repliesKey);
-      const result = Promise.withResolvers<unknown>();
-      const read = appQueryClient.fetchQuery({ queryKey: key, queryFn: () => result.promise, staleTime: 0 });
-      await confirm();
-      expect(cachedReplyItems(repliesKey)).toEqual([survivor]);
-      await act(async () => {
-        result.resolve(payload);
-        await read;
+  it.each(['publish', 'leave'])(
+    'keeps a deletion confirmed during a sibling window refresh (%s, WRITE-02, TOPIC-01)',
+    async (outcome) => {
+      const { confirm, topicDetail, survivor, reply, repliesKey, detailKey } = await startDeletion();
+      const page = Promise.withResolvers<RepliesResponse>();
+      const getReplies = jest.fn<TestGetReplies>(() => page.promise);
+      const sibling = await renderTopicController({
+        topic: topicDetail,
+        isSoleTopicRoute: () => false,
+        readGateway: { getReadPlan: queryPlan, getTopic: async () => topicDetail, getReplies }
       });
-      if (view === 'detail') expect(cachedTopic(key)).toMatchObject({ replies: [survivor], replyCount: 1 });
-      else expect(cachedReplyItems(key)).toEqual([survivor]);
+      await waitForReplies(sibling, [reply, survivor]);
+      const { pending } = await actStart(() => sibling.result.current.controller.refreshTopicReplies());
+      await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(1));
+      await confirm();
+      await waitForReplies(sibling, [survivor]);
+      if (outcome === 'leave') await sibling.unmount();
+      // A third reply arrived during the write. Decrementing twice would incorrectly report one.
+      await actResolveAndWait(page, () => pending, {
+        items: [reply, survivor],
+        currentPage: 1,
+        currentOffset: 0,
+        totalCount: 3,
+        hasMore: true,
+        nextPage: 2,
+        nextOffset: 2
+      });
+      expect(cachedReplyItems(repliesKey)).toEqual([survivor]);
+      expect(cachedTopic(detailKey)?.replyCount).toBe(outcome === 'leave' ? 1 : 2);
+      expect(getReplies).toHaveBeenCalledTimes(1);
+      if (outcome === 'publish') {
+        await waitFor(() => expect(sibling.result.current.controller.replyNextCursor).toBeDefined());
+        expect(sibling.result.current.controller.topicReplies).toEqual([survivor]);
+      }
     }
   );
 
-  it.each(['window only', 'new detail', 'new page total'] as const)(
+  it('keeps an updated count when an overlapping partial opening omits both the deletion and arrival', async () => {
+    const { detailKey, repliesKey, topicDetail, survivor, confirm } = await startDeletion(true);
+    const added = { ...survivor, commentId: 103, floor: 4 };
+    const partial = { ...topicDetail, replies: [survivor], replyHasMore: true, replyCompleteness: 'partial' as const };
+    appQueryClient.setQueryData(detailKey, partial);
+    await appQueryClient.invalidateQueries({ queryKey: detailKey, exact: true, refetchType: 'none' });
+    appQueryClient.setQueryData(repliesKey, {
+      pages: [
+        {
+          items: [survivor, added],
+          totalCount: 2,
+          hasMore: false,
+          completeness: 'complete',
+          position: { kind: 'start' }
+        }
+      ]
+    });
+    const gate = Promise.withResolvers<typeof partial>();
+    const pending = appQueryClient.fetchQuery({ queryKey: detailKey, queryFn: () => gate.promise, staleTime: 0 });
+    await confirm();
+    expect(cachedTopic(detailKey)?.replyCount).toBe(2);
+    gate.resolve(partial);
+    await pending;
+    expect(cachedTopic(detailKey)?.replyCount).toBe(2);
+  });
+
+  it.each(['before', 'after'] as const)(
+    'keeps a concurrent reply when a full read finishes %s the delete receipt',
+    async (order) => {
+      const { detailKey, topicDetail, reply, survivor, confirm } = await startDeletion();
+      const added = { ...survivor, commentId: 103, floor: 4 };
+      const rows = order === 'before' ? [survivor, added] : [reply, survivor, added];
+      const gate = Promise.withResolvers<typeof topicDetail>();
+      const pending = appQueryClient.fetchQuery({ queryKey: detailKey, staleTime: 0, queryFn: () => gate.promise });
+      async function receive() {
+        gate.resolve({
+          ...topicDetail,
+          replies: rows,
+          replyCompleteness: 'complete',
+          replyHasMore: false,
+          replyCount: rows.length
+        });
+        await pending;
+      }
+      if (order === 'before') await receive();
+      await confirm();
+      if (order === 'after') await receive();
+      expect(cachedTopic(detailKey)).toMatchObject({ replies: [survivor, added], replyCount: 2 });
+      expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each(['window only', 'new page total'] as const)(
     'counts a confirmed deletion once after %s (WRITE-02)',
     async (read) => {
       const { detailKey, repliesKey, topicDetail, survivor, confirm } = await startDeletion(read === 'window only');
-      if (read === 'new detail') {
-        await appQueryClient.fetchQuery({
-          queryKey: detailKey,
-          staleTime: 0,
-          queryFn: async () => ({ ...topicDetail, replies: [survivor], replyCount: 1 })
-        });
-      } else if (read === 'new page total') {
+      if (read === 'new page total') {
         appQueryClient.setQueryData(detailKey, { ...topicDetail, replyCount: 1 });
       }
       await confirm();
@@ -1504,8 +1582,16 @@ describe('topic reply changes', () => {
       topicReplies: [reply]
     });
     appQueryClient.setQueryData(repliesKey, {
-      pages: [{ items: [reply], currentPage: 2, currentOffset: 30, hasMore: false, nextPage: null }],
-      pageParams: [{ kind: 'cursor', page: 2, offset: 30 }]
+      pages: [
+        {
+          items: [reply],
+          currentPage: 2,
+          currentOffset: 30,
+          hasMore: false,
+          nextPage: null,
+          position: { kind: 'cursor', page: 2, offset: 30, endOffset: 42 }
+        }
+      ]
     });
     const expectStaleOnly = observeWriteCaches(repliesKey);
 
@@ -1523,7 +1609,7 @@ describe('topic reply changes', () => {
         kind: 'deleted',
         countAtSend: 1,
         target: { kind: 'comment-id', commentId: 101 },
-        position: { kind: 'cursor', page: 2, offset: 30 }
+        position: { kind: 'cursor', page: 2, offset: 30, endOffset: 42 }
       }),
       expect.any(Object)
     );

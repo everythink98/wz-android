@@ -1,6 +1,20 @@
 import { expect, it, vi } from 'vitest';
+import { deferredTextResponse } from '../../../tests/helpers/pendingFetch';
 import { loadYaohuoEmoji } from './emojiCatalog';
 import { loadYaohuoMentions } from './mentions';
+
+it.each([
+  ['emoji', loadYaohuoEmoji, '[]'],
+  ['mention', loadYaohuoMentions, '{"success":true,"items":[]}']
+] as const)('cancels while reading the %s response body', async (_kind, load, valid) => {
+  const controller = new AbortController();
+  const body = deferredTextResponse();
+  const result = load('huaji', async () => body.response, controller.signal);
+  await body.reading;
+  controller.abort();
+  body.release(valid);
+  await expect(result).rejects.toMatchObject({ name: 'RequestCanceledError' });
+});
 
 it.each([
   ['emoji', loadYaohuoEmoji],

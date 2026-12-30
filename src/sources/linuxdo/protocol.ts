@@ -4,11 +4,12 @@ import {
   accessRequirementFromText,
   compareAccessRequirements
 } from '@/domain/forum/accessRequirements';
-import { sourceCatalog } from '@/domain/forum/sourceCatalog';
-import { isRecord } from '@/domain/forum/html';
+import { sourceCatalog, forumUserUrl } from '@/domain/forum/sourceCatalog';
+import { isRecord } from '@/domain/shared/record';
 import { discourseAvatarUrl } from '@/sources/discourse/content';
 
 export const LINUXDO_BASE_URL: string = sourceCatalog.linuxdo.baseUrl;
+export const LINUXDO_SEARCH_URL = `${LINUXDO_BASE_URL}/search`;
 export const LINUXDO_UNCATEGORIZED_CATEGORY_NAME = '未分类';
 
 export function linuxDoSessionLogoutEvidence(response: Response, text: string, parsed?: unknown) {
@@ -59,16 +60,15 @@ export function linuxDoRequestError(message: string, status: number, data?: unkn
   });
 }
 
-const LINUXDO_FEED_PATHS: Record<DiscourseFeedFilter, string> = {
-  latest: '/latest.json',
-  hot: '/hot.json',
-  'new-all': '/new.json',
-  'new-topics': '/new.json',
-  'new-replies': '/new.json'
+const LINUXDO_FEED_ROUTES: Record<DiscourseFeedFilter, { segment: string; subset?: 'topics' | 'replies' }> = {
+  latest: { segment: 'latest' },
+  hot: { segment: 'hot' },
+  'new-all': { segment: 'new' },
+  'new-topics': { segment: 'new', subset: 'topics' },
+  'new-replies': { segment: 'new', subset: 'replies' }
 };
-
-export function linuxDoUserUrl(username: string) {
-  return `${LINUXDO_BASE_URL}/u/${encodeURIComponent(username)}`;
+export function linuxDoUserUrl(id: string) {
+  return forumUserUrl('linuxdo', id);
 }
 
 export function linuxDoAvatarUrl(value: unknown) {
@@ -82,16 +82,20 @@ export function preferredLinuxDoAccessRequirement(
   return compareAccessRequirements(categoryRequirement, topicRequirement) > 0 ? categoryRequirement : topicRequirement;
 }
 
-export function linuxDoFeedPath(filter: DiscourseFeedFilter = 'latest') {
-  return LINUXDO_FEED_PATHS[filter] || LINUXDO_FEED_PATHS.latest;
+export function linuxDoFeedRoute(filter: DiscourseFeedFilter = 'latest') {
+  return LINUXDO_FEED_ROUTES[filter] || LINUXDO_FEED_ROUTES.latest;
+}
+
+export function linuxDoFeedPath(filter?: DiscourseFeedFilter) {
+  return `/${linuxDoFeedRoute(filter).segment}.json`;
 }
 
 export function linuxDoFeedParams(page: number, category?: string, filter: DiscourseFeedFilter = 'latest') {
+  const { subset } = linuxDoFeedRoute(filter);
   return {
     ...(filter === 'latest' ? { order: 'created', ascending: 'false' } : {}),
     ...(page > 1 ? { page: page - 1 } : {}),
     ...(category ? { category: /^\d+$/.test(category) ? Number(category) : category } : {}),
-    ...(filter === 'new-topics' ? { subset: 'topics' } : {}),
-    ...(filter === 'new-replies' ? { subset: 'replies' } : {})
+    ...(subset ? { subset } : {})
   };
 }

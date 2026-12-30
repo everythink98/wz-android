@@ -1,12 +1,11 @@
-import { normalizeTopicId, positiveInteger, positiveNumber } from '@/domain/forum/numericValues';
+import { normalizeTopicId, positiveInteger, positiveNumber, strictPositiveInteger } from '@/domain/forum/numericValues';
 import {
   hasRenderableHtmlContent,
-  isRecord,
-  recordText,
   textContentFromHtml,
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
+import { isRecord, recordText } from '@/domain/shared/record';
 import { stripDiscourseCalloutMarkersFromExcerpt } from '@/domain/forum/callouts';
 import type {
   Category,
@@ -98,23 +97,22 @@ export function discourseStreamReplyWindow(
   const pageSize = Math.max(1, Math.floor(limit));
   const totalCount = Math.max(0, stream.length - 1);
   if (!totalCount) return { postIds: [], completeness: 'complete', ...replyWindowBounds(0, pageSize, 0, 0, order) };
-  const currentOffset =
-    position.kind === 'cursor'
-      ? position.offset
-      : order === 'newest'
-        ? Math.floor((totalCount - 1) / pageSize) * pageSize
-        : 0;
+  const lastPage = Math.floor((totalCount - 1) / pageSize) * pageSize;
+  const start = position.kind === 'cursor' ? position.offset : order === 'newest' ? lastPage : 0;
   if (
-    currentOffset === null ||
-    !Number.isSafeInteger(currentOffset) ||
-    currentOffset < 0 ||
-    currentOffset >= totalCount
+    start === null ||
+    !Number.isSafeInteger(start) ||
+    start < 0 ||
+    start > totalCount ||
+    (start === totalCount && !(position.kind === 'cursor' && position.afterDeletion))
   ) {
     throw new Error('Discourse 回复游标已失效');
   }
-  if (position.kind === 'cursor' && position.page !== Math.floor(currentOffset / pageSize) + 1) {
+  if (position.kind === 'cursor' && position.page !== Math.floor(start / pageSize) + 1) {
     throw new Error('Discourse 回复游标与页码不一致');
   }
+  // Removing the only row of the last interval makes its former start invalid.
+  const currentOffset = start === totalCount ? lastPage : start;
   const boundary = position.kind === 'cursor' ? position.endOffset : undefined;
   if (boundary !== undefined && (!Number.isSafeInteger(boundary) || boundary <= currentOffset))
     throw new Error('Discourse 回复游标已失效');
@@ -173,11 +171,17 @@ export function discoursePostStream(data: unknown): { stream: unknown[]; embedde
   return { stream, embeddedPosts };
 }
 
-export function discoursePostId(value: unknown) {
-  if (typeof value === 'number') return value > 0 && Number.isSafeInteger(value) ? value : undefined;
-  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return undefined;
-  const id = Number(value);
-  return Number.isSafeInteger(id) ? id : undefined;
+export const discoursePostId = strictPositiveInteger;
+
+export function isEditableDiscourseReply(post: Record<string, unknown>, floor?: number) {
+  const number = post.post_number;
+  return (
+    typeof number === 'number' &&
+    Number.isSafeInteger(number) &&
+    number > 1 &&
+    (floor === undefined || number === floor) &&
+    post.can_edit === true
+  );
 }
 
 export function discourseCreatedOpeningPost(data: Record<string, unknown>) {
@@ -286,14 +290,26 @@ function indexEmbeddedReplies(stream: unknown[], embeddedPosts: unknown[], topic
   return { slots, positions: found, firstIndex, consumed, complete: complete && consumed === slots.length };
 }
 
-export function discourseReplyStream(data: unknown, topicId?: string) {
-  const { stream: supplied, embeddedPosts } = discoursePostStream(data);
-  const stream = supplied.length ? supplied : (completeEmbeddedStream(data, embeddedPosts) ?? []);
-  return { stream, embeddedPosts, index: indexEmbeddedReplies(stream, embeddedPosts, topicId) };
+export function discourseReplyStream(data: unknown, topicId?: string, deleted?: number[]) {
+  let { stream, embeddedPosts } = discoursePostStream(data);
+  if (!stream.length) stream = completeEmbeddedStream(data, embeddedPosts) ?? [];
+  const pending: number[] = [];
+  if (deleted?.length) {
+    // An index may lag behind several confirmed deletes. Filter before deriving any bounds.
+    const omitted = new Set(deleted);
+    stream = stream.filter((id) => {
+      const number = discoursePostId(id);
+      if (!number || !omitted.has(number)) return true;
+      pending.push(number);
+      return false;
+    });
+    embeddedPosts = embeddedPosts.filter((post) => !isRecord(post) || !omitted.has(discoursePostId(post.id) ?? 0));
+  }
+  return { stream, embeddedPosts, pending, index: indexEmbeddedReplies(stream, embeddedPosts, topicId) };
 }
 
-export function discourseReplyWindow(data: unknown, limit: number, topicId?: string) {
-  const { stream, index } = discourseReplyStream(data, topicId);
+export function discourseReplyWindow(data: unknown, limit: number, topicId?: string, deleted?: number[]) {
+  const { stream, index } = discourseReplyStream(data, topicId, deleted);
   if (!index) throw new Error('Discourse 锚点回复流已变化，回复列表不完整，请刷新后重试');
   const { slots, firstIndex, consumed, complete } = index;
   const currentOffset = firstIndex - 1;
@@ -364,9 +380,6 @@ function likeAction(value: unknown) {
 }
 
 function reactionSummary(value: unknown): ReactionSummary[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
   const reactions = parseRecords(value, (item) => {
     const id = String(item.id || '').trim();
     const count = positiveNumber(item.count);
@@ -394,30 +407,32 @@ export function discourseOriginalPoster(topic: Record<string, unknown>, users: M
   return isRecord(poster) ? users.get(String(poster.user_id)) : undefined;
 }
 
-export function discourseCategories(
-  data: unknown,
-  source: Source,
-  options: { includeParentSlug?: boolean } = {}
-): Category[] {
-  if (!isRecord(data)) {
-    return [];
+export function discourseCategoryRows(data: unknown): unknown[] | undefined {
+  if (!isRecord(data)) return;
+  if (Array.isArray(data.categories)) return data.categories;
+  if (isRecord(data.category_list) && Array.isArray(data.category_list.categories)) {
+    return data.category_list.categories;
   }
-  const categories = Array.isArray(data.categories)
-    ? data.categories
-    : isRecord(data.category_list) && Array.isArray(data.category_list.categories)
-      ? data.category_list.categories
-      : [];
+}
+
+export function discourseCategoryIdentity(category: Record<string, unknown>) {
+  const id = recordText(category, 'id');
+  const name = typeof category.name === 'string' ? category.name.trim() : '';
+  return id && name ? { id, name } : undefined;
+}
+
+export function discourseCategories(data: unknown, source: Source): Category[] {
+  const categories = discourseCategoryRows(data) ?? [];
   const slugs = new Map<string, string>();
-  if (options.includeParentSlug) {
-    for (const category of categories) {
-      if (isRecord(category)) slugs.set(String(category.id), String(category.slug || ''));
-    }
+  for (const category of categories) {
+    if (isRecord(category)) slugs.set(String(category.id), String(category.slug || ''));
   }
   return parseRecords<Category>(categories, (category) => {
-    const id = String(category.id ?? '').trim();
-    const name = String(category.name || '').trim();
+    const identity = discourseCategoryIdentity(category);
+    if (!identity) return;
+    const { id, name } = identity;
     const slug = String(category.slug || '').trim();
-    if (!id || !name || id === '1' || slug.toLowerCase() === 'uncategorized' || name === '未分类') return;
+    if (id === '1' || slug.toLowerCase() === 'uncategorized' || name === '未分类') return;
     const parentId = category.parent_category_id ? String(category.parent_category_id) : undefined;
     const parentSlug = parentId && slugs.get(parentId);
     const topicCount = nonNegativeNumber(category.topic_count);
@@ -436,11 +451,7 @@ export function discourseCategories(
 
 function discoursePoll(
   poll: Record<string, unknown>,
-  {
-    postId,
-    selectedIds,
-    includeType = false
-  }: { postId?: string; selectedIds: ReadonlySet<string>; includeType?: boolean }
+  { postId, selectedIds }: { postId?: string; selectedIds: ReadonlySet<string> }
 ): TopicPoll | undefined {
   const name = String(poll.name || '').trim();
   const options = parseRecords<TopicPollOption>(poll.options, (option) => {
@@ -472,7 +483,6 @@ function discoursePoll(
     name: name || undefined,
     postId,
     ...(restrictedGroups.length ? { restrictedGroups } : {}),
-    ...((includeType && type) || readonly ? { type } : {}),
     title: textContentFromHtml(String(poll.title || '')).trim() || undefined,
     multiple: type === 'multiple',
     voted: selectedIds.size > 0,
@@ -481,7 +491,7 @@ function discoursePoll(
         .trim()
         .toLowerCase() === 'closed' || Boolean(poll.close && Date.parse(String(poll.close)) <= Date.now()),
     public: typeof poll.public === 'boolean' ? poll.public : undefined,
-    ...(readonly ? { readonly: true } : {}),
+    ...(readonly ? { type, readonly: true } : {}),
     ...(participantCount !== undefined ? { participantCount } : {}),
     ...(min !== undefined ? { min } : {}),
     ...(max !== undefined ? { max } : {}),
@@ -525,10 +535,7 @@ export function discourseLikeReceipt(body: unknown, postId: number, active: bool
   };
 }
 
-export function discoursePolls(
-  post: unknown,
-  { includeType }: { includeType?: boolean } = {}
-): TopicPoll[] | undefined {
+export function discoursePolls(post: unknown): TopicPoll[] | undefined {
   if (!isRecord(post) || !Array.isArray(post.polls)) return undefined;
   const votesByPoll = isRecord(post.polls_votes) ? post.polls_votes : {};
   const postId = positiveNumber(post.id);
@@ -536,11 +543,33 @@ export function discoursePolls(
     const name = String(poll.name || '').trim();
     return discoursePoll(poll, {
       postId: postId ? String(postId) : undefined,
-      selectedIds: new Set(stringArray(name ? votesByPoll[name] : undefined)),
-      includeType
+      selectedIds: new Set(stringArray(name ? votesByPoll[name] : undefined))
     });
   });
   return polls.length ? polls : undefined;
+}
+
+// Discourse omits polls_votes when the viewer cast no votes on this post. An unreadable
+// entry, unlike an omitted one, cannot establish that the viewer may vote again.
+export function discourseVoteReadback(
+  post: unknown,
+  { topicId, postId, pollName }: { topicId: string; postId: string; pollName: string }
+) {
+  if (!isRecord(post) || String(post.id) !== postId || String(post.topic_id) !== topicId) return;
+  const votes = post.polls_votes;
+  if (votes !== undefined && !isRecord(votes)) return;
+  const selected = votes?.[pollName];
+  const matches = discoursePolls(post)?.filter((poll) => poll.postId === postId && poll.name === pollName);
+  if (matches?.length !== 1) return;
+  const [poll] = matches;
+  if (
+    selected !== undefined &&
+    (!Array.isArray(selected) ||
+      !selected.length ||
+      selected.length !== poll.options.filter((option) => option.selected).length)
+  )
+    return;
+  return poll;
 }
 
 export function discoursePostFields(
@@ -569,7 +598,7 @@ export function discoursePostFields(
             : undefined
         : undefined;
   const commentId = positiveInteger(raw.id);
-  const floor = positiveInteger(raw.post_number);
+  const floor = discoursePostId(raw.post_number);
   const username = String(raw.username || '').trim();
   const createdAt = toIsoString(raw.created_at);
   const actionCode = String(raw.action_code || '').trim();

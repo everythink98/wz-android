@@ -165,17 +165,6 @@ function splitInlineNodes(nodes: Node[]) {
   return root;
 }
 
-function removeEmptyMarkerWrapper(textNode: TextNode, paragraph: HTMLElement) {
-  if (textNode.rawText) {
-    return;
-  }
-  const parent = textNode.parentNode;
-  textNode.remove();
-  if (parent && parent !== paragraph && !parent.rawText.trim() && !parent.querySelector('img,svg,video')) {
-    parent.remove();
-  }
-}
-
 function stripForgedCalloutSemantics(node: HTMLElement) {
   if (!node.rawAttrs || !/data-forum-callout|forum-callout-|&/i.test(node.rawAttrs)) return;
   const rawAttributes = node.rawAttributes;
@@ -225,7 +214,7 @@ function normalizeCallout(marker: CalloutMarker) {
   } else {
     marker.textNode.textContent = marker.textNode.text.slice(marker.length);
   }
-  removeEmptyMarkerWrapper(marker.textNode, marker.paragraph);
+  if (!marker.textNode.rawText) marker.textNode.remove();
   const title = splitInlineNodes(
     marker.paragraph.childNodes.filter((node) => !isElementNode(node) || nodeHasMeaningfulContent(node))
   );

@@ -39,7 +39,7 @@ type ReadDecision =
     }
   | {
       state: 'ready';
-      lane: 'authenticated';
+      lane: 'authenticated' | 'restoring';
       transport: 'managed-session';
       cacheScope: string;
     }
@@ -64,7 +64,10 @@ export function forumReadPlans<Operation extends ForumReadOperation>(
   return Object.fromEntries(operations.map((op) => [op, resolve(op)])) as ForumReadPlans<Operation>;
 }
 
-export type ForumReadSession = SessionRuntimeSnapshot & { foregroundReadDuringHandoff?: true };
+export type ForumReadSession = SessionRuntimeSnapshot & {
+  foregroundReadDuringHandoff?: true;
+  identityBlock?: 'identity-pending' | 'identity-unavailable' | 'login-required';
+};
 
 export type AggregateForumReadPlan = {
   source: 'all';
@@ -77,6 +80,12 @@ export function forumReadSites(plan: ForumReadPlan | AggregateForumReadPlan): re
   return plan.source === 'all' ? plan.sites : [plan];
 }
 
+// A blocked site contributes neither rows nor positions to the aggregate Feed.
+// Its reason still belongs to the individual plan for the account recovery UI.
+function excludedFromAggregateFeed(site: ForumReadPlan) {
+  return site.operation === 'feed' && site.state === 'blocked';
+}
+
 export function aggregateForumReadPlan(
   operation: ForumReadOperation,
   sites: readonly ForumReadPlan[]
@@ -84,7 +93,8 @@ export function aggregateForumReadPlan(
   const scopes = new Map<Source, string>();
   for (const site of sites) {
     if (site.operation !== operation || scopes.has(site.source)) throw new Error('聚合读取的来源或操作不匹配');
-    scopes.set(site.source, `${site.source}:${site.cacheScope}`);
+    const scope = excludedFromAggregateFeed(site) ? `blocked:${site.sessionEpoch}` : site.cacheScope;
+    scopes.set(site.source, `${site.source}:${scope}`);
   }
   return {
     source: 'all',
@@ -133,19 +143,33 @@ export function authenticatedReadScope(sessionEpoch: number) {
   return `authenticated:${sessionEpoch}`;
 }
 
+// Images follow the topic access lane even when another screen requests them.
+export function topicMediaLanes(planFor: (source: SessionSource, operation: 'topic') => ForumReadPlan) {
+  const lane = (source: SessionSource) => {
+    const plan = planFor(source, 'topic');
+    return plan.state === 'ready' && plan.lane === 'authenticated' ? ('authenticated' as const) : ('public' as const);
+  };
+  return { linuxdo: lane('linuxdo'), nodeseek: lane('nodeseek'), yaohuo: lane('yaohuo') };
+}
+
 export function authenticatedReadAt(plan: ForumReadPlan, sessionEpoch: number) {
   return plan.state === 'ready' && plan.lane === 'authenticated' && plan.sessionEpoch === sessionEpoch;
 }
 
-export function sameReadAccess(expected: ForumReadPlan, current?: ForumReadPlan) {
+export function sameReadAccess(
+  expected: ForumReadPlan,
+  current?: ForumReadPlan,
+  owner: Source | 'all' = expected.source
+) {
   if (
     !current ||
     expected.source !== current.source ||
     expected.operation !== current.operation ||
-    expected.sessionEpoch !== current.sessionEpoch ||
-    expected.cacheScope !== current.cacheScope
+    expected.sessionEpoch !== current.sessionEpoch
   )
     return false;
+  if (owner === 'all' && excludedFromAggregateFeed(expected)) return excludedFromAggregateFeed(current);
+  if (expected.cacheScope !== current.cacheScope) return false;
   if (expected.state === 'blocked') return current.state === 'blocked' && expected.reason === current.reason;
   return current.state === 'ready' && expected.lane === current.lane && expected.transport === current.transport;
 }
@@ -209,6 +233,33 @@ export function resolveForumReadPlan(
   return { source, operation, sessionEpoch, ...access };
 }
 
+// Only for a first-page transport owned by a live restore check. This plan
+// must never be used to key a query or to authorize subscriptions or writes.
+export function restoringFeedPlan(
+  session: ForumReadSession,
+  owner: Pick<ForumReadSession, 'identityKey' | 'sessionEpoch'>
+): ForumReadPlan | undefined {
+  if (
+    !session.sourceEnabled ||
+    !session.authenticated ||
+    session.sessionTransitionPending ||
+    session.identityTrust === 'none' ||
+    !session.identityKey ||
+    session.identityKey !== owner.identityKey ||
+    session.sessionEpoch !== owner.sessionEpoch
+  )
+    return;
+  return {
+    source: session.source,
+    operation: 'feed',
+    sessionEpoch: session.sessionEpoch,
+    state: 'ready',
+    lane: 'restoring',
+    transport: 'managed-session',
+    cacheScope: authenticatedReadScope(session.sessionEpoch)
+  };
+}
+
 function readDecision(
   source: Source,
   operation: ForumReadOperation,
@@ -234,6 +285,7 @@ function readDecision(
   }
   if (!session) return blocked('identity-pending');
   if (access === 'public') return publicRead(source, operation);
+  if (session.identityBlock) return blocked(session.identityBlock);
   if (handoffBlocksRead) return blocked('identity-pending');
   if (session.identityTrust === 'unknown') return blocked('identity-unavailable');
   return blocked('login-required');

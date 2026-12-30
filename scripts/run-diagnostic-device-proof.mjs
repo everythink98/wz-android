@@ -1,10 +1,12 @@
-import { androidInputs, checkoutIdentity, finishAndroidBuild } from './android-artifact.mjs';
+import ts from 'typescript';
+import { checkoutIdentity, finishAndroidBuild } from './android-artifact.mjs';
+import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
 import { runProofCleanup } from './proof-cleanup.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { installDeviceApk, readIsolatedDeviceApk } from './device-apk-install.mjs';
 import { readProofAvd, selectConnectedProofDevice } from './isolated-proof-avd.mjs';
-import { deviceProofFixture } from './device-proof-build.mjs';
+import { deviceProofFixture, prepareProofInputs } from './device-proof-build.mjs';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -25,7 +27,31 @@ export function selectDiagnosticProofSerial(devices, avdName, requestedSerial) {
   return selectConnectedProofDevice(devices, avdName, expectedAvd, requestedSerial).serial;
 }
 
+function resolvesFault(mode, stack) {
+  if (mode === 'java')
+    return /DiagnosticsProofFaultActivity\.onCreate\(DiagnosticsProofFaultActivity\.java:[1-9][0-9]*\)/u.test(stack);
+  const name = {
+    js: 'diagnosticProofJsFault',
+    renderer: 'DiagnosticProofRenderer',
+    promise: 'diagnosticProofPromiseFault'
+  }[mode];
+  // Hermes mappings may omit the function name. Bind the first proof frame to the actual trigger body.
+  const frame = /dev[/\\]diagnostics-proof[/\\]index\.tsx:(\d+):\d+\)/u.exec(stack);
+  if (!frame || !name) return false;
+  const filename = path.join(root, 'dev/diagnostics-proof/index.tsx');
+  const source = ts.createSourceFile(filename, readFileSync(filename, 'utf8'), ts.ScriptTarget.Latest);
+  const trigger = source.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name);
+  if (!trigger || !ts.isFunctionDeclaration(trigger) || !trigger.body) return false;
+  const line = Number(frame[1]) - 1;
+  return (
+    line >= source.getLineAndCharacterOfPosition(trigger.body.getStart(source)).line &&
+    line <= source.getLineAndCharacterOfPosition(trigger.body.getEnd()).line
+  );
+}
+
 export function verifyDiagnosticProof({ mode, ready, after, symbolsDirectory }) {
+  if (ready.mode !== (mode === 'java' ? 'export' : mode) || after.mode !== 'export')
+    throw new Error('Diagnostic proof mode mismatch.');
   if (![ready, after].every((value) => value.isHermes === true && value.isDev === false))
     throw new Error('Proof did not run in Release Hermes.');
   if (!/^[a-f0-9]{32}$/u.test(ready.buildId) || after.buildId !== ready.buildId)
@@ -57,16 +83,28 @@ export function verifyDiagnosticProof({ mode, ready, after, symbolsDirectory }) 
       ];
     })
   );
-  const persisted = Object.values(all)
-    .flat()
-    .filter((event) => event.buildId === ready.buildId && event.processSessionId === ready.processSessionId);
-  const pending = persisted.filter((event) => event.traceId === ready.pendingTraceId && event.operation === 'startup');
+  const persistedByChannel = Object.values(all).map((events) =>
+    events.filter((event) => event.buildId === ready.buildId && event.processSessionId === ready.processSessionId)
+  );
+  const persisted = persistedByChannel.flat();
+  // A crash snapshot may repeat the pending tail of the JS journal. Preserve each channel's own order.
+  const pendingByChannel = persistedByChannel.map((events) =>
+    events.filter((event) => event.traceId === ready.pendingTraceId && event.operation === 'startup')
+  );
+  const pending = pendingByChannel.flat();
   if (
-    !pending.some((event) => event.phase === 'intent') ||
-    !pending.some((event) => event.phase === 'apply') ||
-    pending.some((event) => event.appSessionId !== ready.appSessionId || !['intent', 'apply'].includes(event.phase))
+    pending[0]?.phase !== 'intent' ||
+    pending.at(-1)?.phase !== 'apply' ||
+    pendingByChannel.some((events) =>
+      events.some(
+        (event, index) =>
+          event.appSessionId !== ready.appSessionId ||
+          !['intent', 'apply'].includes(event.phase) ||
+          (event.phase === 'intent' && events[index - 1]?.phase === 'apply')
+      )
+    )
   )
-    throw new Error(`Missing or completed ${mode} pending operation before the fault.`);
+    throw new Error(`Missing, reordered or completed ${mode} pending operation before the fault.`);
   const operation = mode === 'java' ? 'native-crash' : mode === 'promise' ? 'unhandled-rejection' : 'js-error';
   const event = all[mode === 'promise' ? 'jsLines' : 'crashLines'].find(
     (event) =>
@@ -118,17 +156,14 @@ export function verifyDiagnosticProof({ mode, ready, after, symbolsDirectory }) 
     mode === 'java'
       ? retraceNativeDiagnosticEvent(event, symbolsDirectory)
       : symbolicateDiagnosticEvent(event, symbolsDirectory);
-  const proofSource =
-    mode === 'java'
-      ? /DiagnosticsProofFaultActivity\.onCreate\(DiagnosticsProofFaultActivity\.java:[1-9][0-9]*\)/u
-      : /dev[/\\]diagnostics-proof[/\\]index\.tsx:\d+:\d+/u;
-  if (!proofSource.test(symbolicatedStack)) throw new Error(`The ${mode} stack did not resolve to the proof source.`);
+  if (!resolvesFault(mode, symbolicatedStack))
+    throw new Error(`The ${mode} stack did not resolve to the proof source.`);
   return {
     mode,
     buildId: ready.buildId,
     appSessionId: ready.appSessionId,
     pendingTraceId: ready.pendingTraceId,
-    lastPendingPhase: 'apply',
+    lastPendingPhase: pending.at(-1).phase,
     faultEventCount,
     faultProcessSessionId: ready.processSessionId,
     restartProcessSessionId: after.processSessionId,
@@ -167,11 +202,15 @@ export async function runDiagnosticDeviceProof() {
   );
   const adb = (...args) => execute(['-s', serial, ...args]);
   const pid = () => {
+    let output;
     try {
-      return adb('shell', 'pidof', packageName).trim();
-    } catch {
-      return '';
+      output = adb('shell', 'pidof', packageName).trim();
+    } catch (error) {
+      if (error.status === 1 && error.stdout === '' && error.stderr === '') return '';
+      throw error;
     }
+    if (!/^[1-9]\d*(?:\s+[1-9]\d*)*$/u.test(output)) throw new Error('Invalid diagnostic proof pidof result.');
+    return output;
   };
   if (pid()) throw new Error('Close the app on the isolated AVD before starting this proof.');
   const initialInstallation = readIsolatedDeviceApk(adb, packageName);
@@ -223,7 +262,7 @@ export async function runDiagnosticDeviceProof() {
     writeFileSync(path.join(fixture, 'AndroidManifest.xml'), contents.manifest);
     const init = path.join(fixture, 'init.gradle');
     writeFileSync(init, contents.init);
-    const inputs = androidInputs(root, 'dev/diagnostics-proof/index.tsx');
+    const inputs = prepareProofInputs(root, 'dev/diagnostics-proof/index.tsx', buildEnv);
     const checkout = checkoutIdentity(root);
     gradle([
       ...isolatedArgs(proofDir),
@@ -258,15 +297,11 @@ export async function runDiagnosticDeviceProof() {
     restorePolicy = 'rebuild-and-reinstall';
     // Installation can restart the process; this fixture reads its deep link only on mount.
     adb('shell', 'am', 'force-stop', packageName);
-    const readSnapshot = () => {
-      try {
-        return JSON.parse(adb('shell', 'run-as', packageName, 'cat', 'cache/diagnostic-proof.json'));
-      } catch (error) {
-        if (error?.code === 'ENOBUFS' || error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
-          throw new Error('Diagnostic snapshot exceeded the bounded subprocess output limit.');
-        return null;
-      }
-    };
+    const readSnapshot = () =>
+      readDeviceProofReceipt(
+        () => adb('shell', 'run-as', packageName, 'cat', 'cache/diagnostic-proof.json'),
+        'Diagnostic snapshot exceeded the bounded subprocess output limit.'
+      );
     const launch = async (mode, checkpoint = 'ready') => {
       const token = randomUUID().replaceAll('-', '');
       adb(
@@ -280,11 +315,13 @@ export async function runDiagnosticDeviceProof() {
         '-d',
         `wzdiag://${mode}/${token}`
       );
-      return waitFor(
+      const snapshot = await waitFor(
         `${mode} ${checkpoint} snapshot`,
         readSnapshot,
         (value) => value?.proofToken === token && value?.checkpoint === checkpoint
       );
+      if (snapshot.mode !== mode) throw new Error('Diagnostic proof mode mismatch.');
+      return snapshot;
     };
     for (const mode of ['java', 'js', 'renderer', 'promise']) {
       process.stdout.write(`Diagnostic proof: ${mode}\n`);

@@ -1,8 +1,10 @@
 import { unexpectedFetch } from '../../tests/helpers/unexpectedFetch';
-import { withCapturedDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
+import { eventPayload, withCapturedDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { jsonResponse } from '../../tests/helpers/jsonResponse';
 import { mockUploadReceipt, mockYaohuoUploadCapability } from '../../tests/helpers/uploadReceipt';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { htmlResponse, linuxDoUploadRuleResponse } from '../../tests/helpers/linuxDoComposerResponses';
+import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 
 import type { NotificationAdapter, NotificationAdapterAccess } from './notificationAdapter';
 import type { ForumNotification } from '@/domain/notifications/models';
@@ -37,13 +39,12 @@ vi.mock('@/platform/media/prepareUploadImage', () => ({
     cleanup: vi.fn()
   }))
 }));
-vi.mock('@/sources/linuxdo/imageUpload', () => ({
-  loadLinuxDoUploadRules: async () => ({ allowedExtensions: ['png'], maxImageBytes: 4 * 1024 * 1024 }),
-  prepareLinuxDoUploadImage: vi.fn(async (file: unknown) => ({ file, cleanup: () => undefined }))
-}));
 vi.mock('@/platform/media/boundedUploadImage', () => ({
+  prepareBoundedUploadImage: vi.fn(async (file: unknown) => ({ file, cleanup: () => undefined })),
   validateUploadArtifact: () => 128
 }));
+
+afterEach(() => appQueryClient.clear());
 
 function accessFor(
   source: NotificationSource,
@@ -182,7 +183,6 @@ describe('notification gateway', () => {
         gateway.replyToConversation(makeNotification(), 'reply', {
           ...writeOptions(1),
           expectedIdentityKey: 'nodeseek:user',
-          signal: new AbortController().signal,
           dispatchState: { mayHaveSent: true }
         })
       ).resolves.toEqual(receipt);
@@ -250,7 +250,7 @@ describe('notification gateway', () => {
       });
     });
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE_|post_ids|bob/);
+    expect(JSON.stringify(recordedEvents.map(eventPayload))).not.toMatch(/PRIVATE_|post_ids|bob/);
     expect(recordedEvents).toContainEqual(
       expect.objectContaining({
         operation: 'notification-history',
@@ -292,6 +292,73 @@ describe('notification gateway', () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['nodeseek', 'POST', '/api/notification/message/send'],
+    ['linuxdo', 'PUT', '/policy/accept']
+  ] as const)('settles only dispatched %s receipts under the original session', async (source, method, path) => {
+    let epoch = 0;
+    let changeBeforeSend = true;
+    const sent: string[] = [];
+    const requestAccountRecheck = vi.fn();
+    const onSessionExpired = vi.fn();
+    let reply = () => Response.json({ success: true });
+    const gateway = fetcherGateway(
+      source,
+      async (url, init) => {
+        if (init?.method !== method) {
+          prepareRequestToSend(init);
+          return Response.json({ csrf: 'fixture' });
+        }
+        if (changeBeforeSend) epoch++;
+        prepareRequestToSend(init);
+        sent.push(new URL(url).pathname);
+        epoch++;
+        return reply();
+      },
+      { requestSessionEpoch: () => epoch, requestAccountRecheck, onSessionExpired }
+    );
+    const write = (options: ReturnType<typeof writeOptions>) =>
+      source === 'nodeseek'
+        ? gateway.replyToConversation(privateMessageItem(source), 'reply', {
+            ...options,
+            expectedIdentityKey: 'nodeseek:7'
+          })
+        : gateway.setPolicyAcceptance(announcement, policy, true, {
+            ...options,
+            expectedIdentityKey: 'linuxdo:7',
+            assertPolicyCurrent: () => {}
+          });
+    const blocked = writeOptions(epoch);
+    await expect(write(blocked)).rejects.toMatchObject({ reason: 'private-access-stale' });
+    expect(blocked.dispatchState.mayHaveSent).toBe(false);
+    expect(sent).toEqual([]);
+    changeBeforeSend = false;
+    const started = writeOptions(epoch);
+    await expect(write(started)).resolves.toMatchObject(
+      source === 'nodeseek' ? { kind: 'confirmed' } : { confirmed: true }
+    );
+    expect(started.dispatchState.mayHaveSent).toBe(true);
+    expect(sent).toEqual([path]);
+    for (const status of [source === 'nodeseek' ? 200 : 403, 401]) {
+      reply = () => Response.json({ success: false, message: 'private server message' }, { status });
+      const rejected = writeOptions(epoch);
+      await expect(write(rejected)).rejects.toMatchObject({
+        reason: 'private-access-stale',
+        message: '账号状态已变化',
+        serverRejected: true
+      });
+      expect(rejected.dispatchState.mayHaveSent).toBe(true);
+    }
+    reply = () => Response.json({ success: true }, { status: 401 });
+    const conflict = writeOptions(epoch);
+    const failure = await write(conflict).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ reason: 'private-access-stale' });
+    expect(failure).not.toMatchObject({ serverRejected: true });
+    expect(conflict.dispatchState.mayHaveSent).toBe(true);
+    expect(sent).toEqual([path, path, path, path]);
+    expectNoCalls({ requestAccountRecheck, onSessionExpired });
+  });
+
   it('confirms a policy independently of notification read and records only bounded diagnostic state', async () => {
     const fetcher = vi.fn(async (url: string, _init?: RequestInit) =>
       Response.json(new URL(url).pathname === '/session/csrf' ? { csrf: 'PRIVATE_CSRF' } : { success: 'OK' })
@@ -314,7 +381,7 @@ describe('notification gateway', () => {
         ['/policy/accept', 'PUT', 'post_id=777']
       ]
     );
-    expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE_|293017|2604181600/);
+    expect(JSON.stringify(recordedEvents.map(eventPayload))).not.toMatch(/PRIVATE_|293017|2604181600/);
     expect(recordedEvents).toContainEqual(
       expect.objectContaining({
         operation: 'notification-policy',
@@ -442,6 +509,8 @@ describe('notification gateway', () => {
       );
       const fetcher: Fetcher = async (url, init) => {
         if (!init?.method || init.method === 'GET') {
+          const rules = linuxDoUploadRuleResponse(url, '7');
+          if (rules) return rules;
           if (url.endsWith('/t/9.json')) return Response.json(privateReplyTopic(9));
           return source === 'yaohuo' ? new Response(YAOHUO_REPLY_FORM_HTML) : Response.json({ csrf: 'fixture' });
         }
@@ -499,8 +568,6 @@ describe('notification gateway', () => {
               : { confirmed: true }
         );
         expect(transport.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(expectedPaths);
-        for (const [, init] of transport.mock.calls)
-          expect(Object.getOwnPropertySymbols(init ?? {}).map(String)).not.toContain('Symbol(wz.requestBeforeSend)');
       } finally {
         prepared.resolve();
         await request.catch(() => undefined);
@@ -541,31 +608,31 @@ describe('notification gateway', () => {
     const partial = adapter('ok');
     const invalid = adapter('ok');
     const normalPage = await partial.listPage(accessFor('nodeseek'));
-    partial.listPage = vi.fn(async () => ({ ...normalPage, quality: 'partial' as const }));
-    invalid.listPage = vi.fn(async () => ({ ...EMPTY_PAGE, quality: 'invalid' as const }));
+    partial.listPage = vi.fn(async () => ({
+      ...normalPage,
+      quality: 'partial' as const,
+      historyNotice: 'partial history'
+    }));
+    invalid.listPage = vi.fn(async () => ({
+      ...EMPTY_PAGE,
+      items: [privateMessageItem('linuxdo')],
+      historyNotice: 'invalid history',
+      quality: 'invalid' as const
+    }));
     const gateway = createNotificationGateway({
-      adapters: { nodeseek: partial, linuxdo: invalid, yaohuo: adapter('ok') },
+      adapters: { nodeseek: partial, linuxdo: invalid, yaohuo: adapter('fail') },
       readAccess: async (source) => accessFor(source)
     });
-    const result = await gateway.listAllPage({ sources: ['nodeseek', 'linuxdo'] });
+    const result = await gateway.listAllPage({ sources: notificationSources });
     expect(result.items).toEqual(normalPage.items);
-    expect(result.qualities).toEqual({ nodeseek: 'partial', linuxdo: 'invalid' });
+    expect(result.errors.yaohuo).toMatchObject({ message: 'source unavailable', kind: 'ordinary' });
+    expect(result.historyNotices).toEqual({ nodeseek: 'partial history' });
+    expect(result.qualities).toEqual({ nodeseek: 'partial', linuxdo: 'invalid', yaohuo: 'invalid' });
     expect(result.errors).toMatchObject({
       nodeseek: { kind: 'ordinary', retryable: true },
       linuxdo: { kind: 'ordinary', retryable: true }
     });
     expect(result.hasMore).toBe(false);
-  });
-
-  it('degrades a repeated page cursor into a retryable partial result', async () => {
-    const sourceAdapter = adapter('ok');
-    sourceAdapter.listPage = vi.fn(async () => ({ ...EMPTY_PAGE, cursor: '2', hasMore: true }));
-    const gateway = nodeSeekGateway(sourceAdapter);
-    await expect(gateway.listPage('nodeseek', { cursor: '2' })).resolves.toMatchObject({
-      quality: 'partial',
-      hasMore: false,
-      cursor: null
-    });
   });
 
   it('records changed private access as stale rather than a new login failure', async () => {
@@ -681,7 +748,29 @@ describe('notification gateway', () => {
     }
   );
 
-  it('reports authentication loss from every guarded LinuxDo notification consumer without replaying writes', async () => {
+  it('rechecks the account when newer chat messages require login without replaying the request', async () => {
+    const item = makeNotification({
+      source: 'linuxdo',
+      kind: 'chat',
+      target: { type: 'chat-channel', channelId: '71' }
+    });
+    const fetcher = vi.fn<Fetcher>(async () => new Response(LOGIN_REQUIRED_BODY, { status: 404 }));
+    const { gateway, requestAccountRecheck, onSessionExpired } = accountRecheckGateway('linuxdo', fetcher);
+    await expect(gateway.loadLaterMessages(item, '103', 'linuxdo:7')).rejects.toMatchObject({
+      reason: 'account-recheck-required'
+    });
+    expect(requestAccountRecheck).toHaveBeenCalledExactlyOnceWith('linuxdo', 9, expect.any(String));
+    expect(onSessionExpired).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const [input, init] = fetcher.mock.calls[0]!;
+    const url = new URL(input);
+    expect(init?.method ?? 'GET').toBe('GET');
+    expect(url.pathname).toBe('/chat/api/channels/71/messages');
+    expect(url.searchParams.get('target_message_id')).toBe('103');
+    expect(url.searchParams.get('direction')).toBe('future');
+  });
+
+  it('reports authentication loss from guarded LinuxDo notification consumers without replaying writes', async () => {
     const operations: ((gateway: ReturnType<typeof createNotificationGateway>) => Promise<unknown>)[] = [
       (gateway) => gateway.getCategories('linuxdo', 'linuxdo:7'),
       (gateway) => gateway.readUnreadSnapshot('linuxdo'),
@@ -716,8 +805,11 @@ describe('notification gateway', () => {
     ];
     for (const run of operations) {
       const requestAccountRecheck = vi.fn();
-      const fetcher = vi.fn(
-        async (_url: string, _init?: RequestInit) => new Response(LOGIN_REQUIRED_BODY, { status: 404 })
+      // /latest is an HTML boot document. Only the JSON endpoints carry the login rejection.
+      const fetcher = vi.fn(async (url: string, _init?: RequestInit) =>
+        url.endsWith('/latest')
+          ? htmlResponse('<html></html>', url)
+          : new Response(LOGIN_REQUIRED_BODY, { status: 404 })
       );
       const gateway = createNotificationGateway({
         requestAccountRecheck,
@@ -795,22 +887,24 @@ describe('notification gateway', () => {
       let current = true;
       const requestAccountRecheck = vi.fn();
       const onSessionExpired = vi.fn();
-      const gateway = fetcherGateway(
-        'linuxdo',
-        async () => {
-          current = false;
-          if (change === 'aborted') controller.abort();
-          return new Response(LOGIN_REQUIRED_BODY, { status: 404 });
-        },
-        {
-          requestAccountRecheck,
-          onSessionExpired,
-          requestSessionEpoch: () => (current || change !== 'epoch' ? 9 : 10),
-          sourceAllowed: () => current || change !== 'disabled',
-          privateAccessAllowed: () => current || change !== 'identity'
-        }
-      );
-      await expect(gateway.listPage('linuxdo', { signal: controller.signal })).rejects.toBeInstanceOf(Error);
+      const fetcher = vi.fn(async () => {
+        current = false;
+        if (change === 'aborted') controller.abort();
+        return new Response(LOGIN_REQUIRED_BODY, { status: 404 });
+      });
+      const gateway = fetcherGateway('linuxdo', fetcher, {
+        requestAccountRecheck,
+        onSessionExpired,
+        requestSessionEpoch: () => (current || change !== 'epoch' ? 9 : 10),
+        sourceAllowed: () => current || change !== 'disabled',
+        privateAccessAllowed: () => current || change !== 'identity'
+      });
+      const expected =
+        change === 'aborted'
+          ? { name: 'AbortError' }
+          : { source: 'linuxdo', reason: change === 'disabled' ? 'source-disabled' : 'private-access-stale' };
+      await expect(gateway.listPage('linuxdo', { signal: controller.signal })).rejects.toMatchObject(expected);
+      expect(fetcher).toHaveBeenCalledTimes(1);
       expectNoCalls({ requestAccountRecheck, onSessionExpired });
     }
   );
@@ -1012,28 +1106,6 @@ describe('notification gateway', () => {
     expectNoCalls({ readAccess, listPage: sourceAdapter.listPage });
   });
 
-  it('forwards adapter-owned categories into category-scoped list reads', async () => {
-    const sourceAdapter = adapter('ok');
-    const gateway = nodeSeekGateway(sourceAdapter);
-
-    await expect(gateway.getCategories('nodeseek', 'nodeseek:user')).resolves.toEqual([{ id: 'all', label: '全部' }]);
-    await gateway.listPage('nodeseek', { categoryId: 'messages', expectedIdentityKey: 'nodeseek:user' });
-
-    expect(sourceAdapter.listPage).toHaveBeenCalledWith(expect.objectContaining({ categoryId: 'messages' }));
-  });
-
-  it('isolates a failed source while returning the other sources', async () => {
-    const gateway = createNotificationGateway({
-      adapters: { nodeseek: adapter('ok'), linuxdo: adapter('fail'), yaohuo: adapter('ok') },
-      readAccess: vi.fn(async (source: NotificationSource) => accessFor(source))
-    });
-
-    const result = await gateway.listAllPage({ sources: notificationSources });
-
-    expect(result.items.map((item) => item.source)).toEqual(['nodeseek', 'yaohuo']);
-    expect(result.errors.linuxdo).toMatchObject({ message: 'source unavailable', kind: 'ordinary' });
-  });
-
   it('rejects anonymous or mismatched access before any source request', async () => {
     const sourceAdapter = adapter('ok');
     const gateway = nodeSeekGateway(sourceAdapter, {
@@ -1165,10 +1237,48 @@ describe('notification gateway', () => {
     expect(cleanup).toHaveBeenCalledTimes(1);
   });
 
+  it('does not repopulate private upload rules after a session change during the response body', async () => {
+    const { prepareBoundedUploadImage } = await import('@/platform/media/boundedUploadImage');
+    vi.mocked(prepareBoundedUploadImage).mockClear();
+    let epoch = 0;
+    const started = Promise.withResolvers<void>();
+    const body = Promise.withResolvers<string>();
+    const fetcher = vi.fn<Fetcher>(async (url, init) => {
+      prepareRequestToSend(init);
+      const response = linuxDoUploadRuleResponse(url, '7');
+      if (!response) throw new Error('Unexpected upload request');
+      if (url.endsWith('/latest')) {
+        response.text = () => {
+          started.resolve();
+          return body.promise;
+        };
+      }
+      return response;
+    });
+    const gateway = fetcherGateway('linuxdo', fetcher, { requestSessionEpoch: () => epoch });
+    const pending = gateway.uploadReplyImage('linuxdo', { ...writeOptions(0), ...privateImage, beforeSend: () => {} });
+    await started.promise;
+    epoch++;
+    appQueryClient.removeQueries({ queryKey: forumQueryKeys.source('linuxdo') });
+    body.resolve('<html></html>');
+    await expect(pending).rejects.toMatchObject({ reason: 'private-access-stale' });
+    expect(
+      appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules(privateImage.expectedIdentityKey, 0))
+    ).toBeUndefined();
+    expect(prepareBoundedUploadImage).not.toHaveBeenCalled();
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname).sort()).toEqual([
+      '/latest',
+      '/session/current.json',
+      '/site.json'
+    ]);
+  });
+
   it('stops a private Discourse upload if its route was lost after CSRF', async () => {
     let current = true;
     const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
       prepareRequestToSend(init);
+      const rules = linuxDoUploadRuleResponse(url, '7');
+      if (rules) return rules;
       if (url.endsWith('/t/201.json')) return Response.json(privateReplyTopic(201));
       current = false;
       return Response.json(url.endsWith('/session/csrf') ? { csrf: 'test' } : { short_url: '/uploads/test.png' });
@@ -1187,18 +1297,26 @@ describe('notification gateway', () => {
   });
 
   it('releases the prepared image without uploading when the original conversation becomes public', async () => {
-    const { prepareLinuxDoUploadImage } = await import('@/sources/linuxdo/imageUpload');
+    const { prepareBoundedUploadImage } = await import('@/platform/media/boundedUploadImage');
     const cleanup = vi.fn();
-    vi.mocked(prepareLinuxDoUploadImage).mockImplementationOnce(async (file) => ({
+    vi.mocked(prepareBoundedUploadImage).mockImplementationOnce(async (file) => ({
       file: { uri: file.uri, name: 'sample.png', mimeType: 'image/png', size: 512 },
       cleanup
     }));
-    const fetcher = vi.fn<Fetcher>(async () => Response.json({ ...privateReplyTopic(201), archetype: 'regular' }));
+    const fetcher = vi.fn<Fetcher>(
+      async (url) =>
+        linuxDoUploadRuleResponse(url, '7') ?? Response.json({ ...privateReplyTopic(201), archetype: 'regular' })
+    );
     const gateway = fetcherGateway('linuxdo', fetcher);
     await expect(
       gateway.uploadReplyImage('linuxdo', { ...writeOptions(0), beforeSend: () => {}, ...privateImage })
     ).rejects.toThrow('该私信已转为公开主题');
-    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/t/201.json']);
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname).sort()).toEqual([
+      '/latest',
+      '/session/current.json',
+      '/site.json',
+      '/t/201.json'
+    ]);
     expect(cleanup).toHaveBeenCalledTimes(1);
   });
 
@@ -1225,10 +1343,20 @@ describe('notification gateway', () => {
       'https://api.nodeimage.com/api/upload',
       expect.objectContaining({ method: 'POST' })
     );
+    expect(recordedEvents).toContainEqual(
+      expect.objectContaining({
+        source: 'nodeseek',
+        operation: 'notification-upload',
+        phase: 'finish',
+        outcome: 'success'
+      })
+    );
     expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE_IMAGE_NAME|PRIVATE_NODEIMAGE_KEY/);
 
     const discourseFetcher = vi.fn<Fetcher>(async (input) => {
       const url = String(input);
+      const rules = linuxDoUploadRuleResponse(url, 'user');
+      if (rules) return rules;
       if (url.endsWith('/t/201.json')) return Response.json(privateReplyTopic(201));
       return Response.json(
         url.endsWith('/session/csrf') ? { csrf: 'csrf-token' } : { short_url: '/uploads/linux.png' }
@@ -1246,7 +1374,13 @@ describe('notification gateway', () => {
         file
       })
     ).resolves.toEqual({ markup: '![PRIVATE_IMAGE_NAME.png](https://linux.do/uploads/linux.png)' });
-    expect(discourseFetcher.mock.calls.map(([url]) => String(url))).toEqual([
+    const paths = discourseFetcher.mock.calls.map(([url]) => String(url));
+    expect(paths.slice(0, 3).sort()).toEqual([
+      'https://linux.do/latest',
+      'https://linux.do/session/current.json',
+      'https://linux.do/site.json'
+    ]);
+    expect(paths.slice(3)).toEqual([
       'https://linux.do/t/201.json',
       'https://linux.do/session/csrf',
       'https://linux.do/uploads.json'
@@ -1366,10 +1500,16 @@ describe('notification gateway', () => {
     }));
     const gateway = nodeSeekGateway(sourceAdapter);
 
-    await expect(gateway.listPage('nodeseek')).resolves.toMatchObject({ cursor: null, hasMore: false });
-    await expect(gateway.listPage('nodeseek', { cursor: 'same' })).resolves.toMatchObject({
+    await expect(gateway.getCategories('nodeseek', 'nodeseek:user')).resolves.toEqual([{ id: 'all', label: '全部' }]);
+    await expect(gateway.listPage('nodeseek', { categoryId: 'messages' })).resolves.toMatchObject({
       cursor: null,
       hasMore: false
+    });
+    expect(sourceAdapter.listPage).toHaveBeenCalledWith(expect.objectContaining({ categoryId: 'messages' }));
+    await expect(gateway.listPage('nodeseek', { cursor: 'same' })).resolves.toMatchObject({
+      cursor: null,
+      hasMore: false,
+      quality: 'partial'
     });
     await expect(gateway.listPage('nodeseek', { cursor: 'current' })).resolves.toMatchObject({
       cursor: 'next',

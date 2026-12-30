@@ -1,8 +1,8 @@
-import { preparedReply } from '../../../../tests/helpers/preparedReply';
+import { quotedPostReferenceKey, topicQuotedPostInstanceKey } from '@/domain/forum/quotedPosts';
 import { describe, expect, it } from 'vitest';
 import { parseHtml } from '@/domain/forum/html';
 import type { TopicDetail, Reply } from '@/domain/forum/models';
-import { prepareForumContentHtml } from '@/domain/forum/topicContentSplit';
+import { prepareForumContentHtml, prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import {
   buildAcceptedAnswerContentItems,
   buildAcceptedAnswerPresentation,
@@ -35,18 +35,11 @@ function openingContent(contentHtml: string, detail = topic) {
 }
 
 function acceptedContent(reply: Reply) {
-  return buildAcceptedAnswerContentItems({ floor: 2, reply: preparedReply(reply, 'linuxdo'), source: 'linuxdo' });
-}
-
-function imageParagraph(prefix: string) {
-  const images = Array.from(
-    { length: 2000 },
-    (_, index) => `<img src="https://img.example.com/${prefix}${index}.jpg">`
-  );
-  return `<p>${images.join('')}</p>`;
-}
-function imageReply(floor: number, prefix: string) {
-  return createTestReply(floor, 'bob', imageParagraph(prefix), { createdAt: '2026-08-01T00:01:00.000Z' });
+  return buildAcceptedAnswerContentItems({
+    floor: 2,
+    reply: prepareReplyContent(reply, 'linuxdo', 'accepted-answer'),
+    source: 'linuxdo'
+  });
 }
 
 const terminalReportHtml =
@@ -55,32 +48,13 @@ const terminalReportHtml =
   '<forum-terminal-tab title="Benchmark"><div class="forum-terminal-code">benchmark result</div></forum-terminal-tab>' +
   '</forum-terminal-report>';
 
-function maxElementDepth(html: string) {
-  const body = parseHtml(`<body>${html}</body>`).querySelector('body');
-  type TestNode = { childNodes?: TestNode[]; rawTagName?: unknown; tagName?: unknown };
-  const pending = (body?.childNodes || []).map((node) => ({ depth: 1, node: node as TestNode }));
-  let maxDepth = 0;
-  while (pending.length) {
-    const current = pending.pop()!;
-    const tagName = String(current.node.rawTagName || current.node.tagName || '');
-    const nextDepth = tagName ? current.depth + 1 : current.depth;
-    if (tagName) maxDepth = Math.max(maxDepth, current.depth);
-    (current.node.childNodes || []).forEach((node) => pending.push({ depth: nextDepth, node }));
-  }
-  return maxDepth;
-}
-
 describe('topic opening presentation', () => {
-  it('rejects non-empty opening content without a gateway content plan', () => {
-    expect(() => buildTopicOpeningContent(topic)).toThrow('论坛内容缺少匹配的预编译计划');
-  });
-
   it('preserves terminal rows in opening, complete quote, and accepted preview/full consumers', () => {
     const opening = openingContent(terminalReportHtml);
     const reply = { author: 'bob', contentHtml: terminalReportHtml, createdAt: '2026-08-01T00:01:00.000Z', floor: 2 };
     const quote = buildTopicQuotedPostContentItems({
       instanceKey: 'quote-1',
-      reply: preparedReply(reply, 'linuxdo'),
+      reply: prepareReplyContent(reply, 'linuxdo'),
       source: 'linuxdo'
     });
     const accepted = acceptedContent(reply);
@@ -96,24 +70,6 @@ describe('topic opening presentation', () => {
     ]);
   });
 
-  it('keeps an element referrer policy on a native opening video', () => {
-    const result = openingContent(
-      '<forum-video src="https://media.example/video.mp4" poster="https://media.example/poster.webp" referrerpolicy="no-referrer"></forum-video>'
-    );
-
-    expect(result.contentItems).toEqual([
-      expect.objectContaining({
-        type: 'content',
-        row: expect.objectContaining({
-          poster: 'https://media.example/poster.webp',
-          referrerPolicy: 'no-referrer',
-          src: 'https://media.example/video.mp4',
-          type: 'video'
-        })
-      })
-    ]);
-  });
-
   it('lifts nested opening-post quotes into ordered typed parent rows', () => {
     const result = openingContent(
       '<section><p>before</p><div><aside class="quote" data-post="8" data-topic="77" data-username="bob"><div class="title">bob:</div><blockquote>preview</blockquote></aside></div><p>after</p></section>'
@@ -126,7 +82,7 @@ describe('topic opening presentation', () => {
     });
     expect(result.contentItems[1]).toMatchObject({
       type: 'quoteSummary',
-      instanceKey: 'topic:42:linuxdo:77:8',
+      instanceKey: topicQuotedPostInstanceKey(topic.id, { source: 'linuxdo', topicId: '77', postNumber: 8 }),
       quote: {
         author: { label: 'bob', username: 'bob' },
         preview: 'preview',
@@ -150,70 +106,39 @@ describe('topic opening presentation', () => {
     ).toBe(false);
   });
 
-  it('keeps two excerpts of the same floor independently expandable in the opening', () => {
-    const quote = (text: string) =>
-      `<aside class="quote" data-topic="77" data-post="8"><blockquote>${text}</blockquote></aside>`;
-    const result = openingContent(quote('First') + '<p>Between</p>' + quote('Second'));
-    const quotes = result.contentItems.filter((row) => row.type === 'quoteSummary');
-    expect(quotes.map((row) => row.quote.preview)).toEqual(['First', 'Second']);
-    expect(quotes[0].quote.reference).toEqual(quotes[1].quote.reference);
-    expect(quotes[0].instanceKey).not.toBe(quotes[1].instanceKey);
-  });
-
-  it('projects compiler fail-closed rows for over-deep opening quote candidates', () => {
-    const contentHtml = `${'<aside>'.repeat(1_000)}body${'</aside>'.repeat(1_000)}`;
-
-    const result = openingContent(contentHtml);
-    const contentRows = result.contentItems.filter((item) => item.type === 'content');
-
-    expect(result.contentItems.every((item) => item.type === 'content')).toBe(true);
-    expect(contentRows.length).toBeGreaterThan(0);
-    expect(contentRows.every((item) => 'html' in item.row && item.row.html.length <= 16_384)).toBe(true);
-    expect(contentRows.every((item) => 'html' in item.row && maxElementDepth(item.row.html) <= 64)).toBe(true);
-  });
-
-  it('plans a giant expanded topic quote as bounded parent-list content rows', () => {
-    const quotedReply = imageReply(8, 'quote-');
-    const items = buildTopicQuotedPostContentItems({
-      instanceKey: 'topic:42:linuxdo:77:8',
-      reply: preparedReply(quotedReply, 'linuxdo'),
+  it('keeps images in order across opening, quote and answer rows, with one row in the preview', () => {
+    const urls = Array.from({ length: 9 }, (_, index) => 'https://img.example.com/' + index + '.jpg');
+    const html = '<p>' + urls.map((src) => `<img src="${src}">`).join('') + '</p>';
+    const opening = openingContent(html);
+    const quote = buildTopicQuotedPostContentItems({
+      instanceKey: 'expanded',
+      reply: prepareReplyContent(createTestReply(8, 'bob', html), 'linuxdo'),
       source: 'linuxdo'
     });
-
-    expect(items).toHaveLength(500);
-    expect(items.every((item) => item.type === 'content')).toBe(true);
-  });
-
-  it('exposes one bounded accepted-answer preview row before the full plan', () => {
-    const accepted = imageReply(2, 'accepted-');
-    const content = acceptedContent(accepted);
-    const repeated = acceptedContent(accepted);
-
-    expect(content.fullItems).toHaveLength(500);
-    expect(content.previewItems).toEqual(content.fullItems.slice(0, 1));
-    expect(repeated.fullItems).toBe(content.fullItems);
-  });
-
-  it('projects a giant nested image paragraph as bounded parent-list rows', () => {
-    const result = openingContent(imageParagraph(''));
-
-    expect(result.contentItems).toHaveLength(500);
-    expect(result.contentItems.every((item) => item.type === 'content')).toBe(true);
-    expect(result.contentItems.map((item) => (item.type === 'content' ? item.row.networkMediaCount : 0))).toEqual(
-      Array.from({ length: 500 }, () => 4)
-    );
-    expect(
-      result.contentItems.flatMap((item) =>
-        item.type === 'content' && 'html' in item.row ? item.row.html.match(/<(?:img|forum-inline-image)\b/g) || [] : []
-      ).length
-    ).toBe(2000);
+    const answer = acceptedContent(createTestReply(2, 'bob', html));
+    for (const items of [opening.contentItems, quote, answer.fullItems]) {
+      const images = items.flatMap((item) => {
+        if (item.type !== 'content' || !('html' in item.row)) throw new Error('Missing media row');
+        const { row } = item;
+        const sources = parseHtml(row.html)
+          .querySelectorAll('img, forum-inline-image')
+          .map((image) => image.getAttribute('src'));
+        expect(sources.length).toBeLessThanOrEqual(4);
+        expect(row.networkMediaCount).toBe(sources.length);
+        return sources;
+      });
+      expect(images).toEqual(urls);
+    }
+    expect(answer.previewItems).toEqual(answer.fullItems.slice(0, 1));
   });
 
   it('projects opening content with a paged accepted answer', () => {
     const accepted = createTestReply(2, 'bob', '<p>answer</p>', { createdAt: '2026-08-01T00:01:00.000Z' });
     const content = openingContent(topic.contentHtml);
     const acceptedAnswer = buildAcceptedAnswerPresentation({
-      loadedQuotedReplies: { 'linuxdo:42:2': accepted },
+      loadedQuotedReplies: {
+        [quotedPostReferenceKey({ source: 'linuxdo', topicId: topic.id, postNumber: 2 })]: accepted
+      },
       showsAccessNotice: content.showsAccessNotice,
       sourceReplies: [],
       topic
@@ -239,8 +164,8 @@ describe('topic opening presentation', () => {
       topic: restrictedTopic
     });
 
-    expect(content.contentItems).toEqual([
-      { type: 'accessNotice', key: 'topic-access-notice', label: '需权限', detail: '暂无权限查看此内容' }
+    expect(content.contentItems).toMatchObject([
+      { type: 'accessNotice', label: '需权限', detail: '暂无权限查看此内容' }
     ]);
     expect(acceptedAnswer).toBeNull();
   });

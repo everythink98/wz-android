@@ -41,11 +41,11 @@ import {
   Pencil,
   Trash2
 } from 'lucide-react-native';
-import { sourceCatalog } from '@/domain/forum/sourceCatalog';
+import { sourceCatalog, topicCreationSources } from '@/domain/forum/sourceCatalog';
 import { canonicalTopicUrl } from '@/domain/reader/readerData';
 import type { TopicComposerRouteRuntimeValue } from './TopicComposerRouteRuntime';
 import type { TopicDraftAttachment } from '@/domain/forum/topicComposer';
-import { validateTopicDraft, validateTopicEdit } from '@/domain/forum/topicComposer';
+import { requiredTagGroupMessage, validateTopicDraft, validateTopicEdit } from '@/domain/forum/topicComposer';
 import { createTopicComposerPanels, type TopicComposerPanel, type TopicPanelRequest } from './topicComposerPanels';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
@@ -66,7 +66,7 @@ import type { useTopicComposerController } from './useTopicComposerController';
 import { Field, kindLabels, TopicAttachmentPanel, YaohuoTopicOptions } from './TopicComposerSheets';
 import { TopicSelectionPanel } from './TopicSelectionPanel';
 import { useTopicTagSearch } from './useTopicTagSearch';
-import { isUnresolvedSubmission } from '@/domain/forum/topicDraftState';
+import { isUnresolvedSubmission, manualSubmissionOutcome } from '@/domain/forum/topicDraftState';
 
 type Controller = ReturnType<typeof useTopicComposerController>;
 
@@ -301,7 +301,7 @@ export function TopicComposerScreen({
     c.errors.tags ||
     draftErrors.tags ||
     (draft?.source === 'linuxdo' && freshTagResult?.requiredGroup
-      ? `请从 ${freshTagResult.requiredGroup.name} 选择至少 ${freshTagResult.requiredGroup.minCount} 个标签`
+      ? requiredTagGroupMessage(freshTagResult.requiredGroup)
       : '');
   const tagsError = c.errors.tags || (draft?.source === 'linuxdo' && draft.tags.length ? tagsMessage : undefined);
   const tagsHint = tagsError ? undefined : tagsMessage;
@@ -339,6 +339,7 @@ export function TopicComposerScreen({
   const attachmentErrorPanel = useCommittedRef<'images' | 'attachments'>(errorPanel);
   const settingsSummary = topicSettingsSummary(draft, c.editing);
   const unresolved = Boolean(c.receiptRecovery) || isUnresolvedSubmission(c.attempt);
+  const outcome = manualSubmissionOutcome(c.attempt);
   const checkMyTopics = yaohuo && !c.editing && unresolved;
   const checkYaohuoEdit = yaohuo && c.editing && unresolved;
   const publishNotice = (checkMyTopics || checkYaohuoEdit) && !c.busy ? c.attempt?.result?.message : undefined;
@@ -504,6 +505,7 @@ export function TopicComposerScreen({
     !context ||
     !editorEnabled ||
     c.busy ||
+    c.traveling ||
     c.loading ||
     c.contextLoading ||
     Boolean(c.replacementDocument) ||
@@ -546,7 +548,7 @@ export function TopicComposerScreen({
       session &&
       (session.restoreFailed ||
         session.logoutPending ||
-        (!session.currentUser && session.identityTrust === 'unknown' && (session.lastError || session.isVerifying)))
+        (session.identityTrust === 'unknown' && (session.currentUser || session.lastError || session.isVerifying)))
     ) {
       const label = session.restoreFailed ? '重试读取' : session.logoutPending ? '核对退出结果' : '核对账号';
       return (
@@ -818,13 +820,18 @@ export function TopicComposerScreen({
                         );
                       }}
                     />
-                    {checkMyTopics && c.attempt?.status === 'unknown' ? (
-                      <AppButton label="已发布" onPress={() => void c.acknowledgeUnknown('posted')} />
+                    {outcome ? (
+                      <AppButton
+                        label={outcome === 'posted' ? '已发布' : '原站已保存'}
+                        onPress={() => void c.acknowledgeUnknown(outcome)}
+                      />
                     ) : null}
-                    <AppButton
-                      label={c.editing ? '已核对，未保存' : checkMyTopics ? '未发布' : '已核对，未发布'}
-                      onPress={() => void c.acknowledgeUnknown()}
-                    />
+                    {outcome ? (
+                      <AppButton
+                        label={outcome === 'saved' ? '已核对，未保存' : checkMyTopics ? '未发布' : '已核对，未发布'}
+                        onPress={() => void c.acknowledgeUnknown()}
+                      />
+                    ) : null}
                   </View>
                 </View>
               ) : null}
@@ -929,7 +936,7 @@ export function TopicComposerScreen({
                       ) : null}
                     </ScrollView>
                     {!yaohuo ? metadataBar : null}
-                    {c.saveStatus.startsWith('保存失败') ? (
+                    {c.canRetrySave ? (
                       <View style={styles.saveLine}>
                         <Text accessibilityLiveRegion="polite" style={styles.error}>
                           {c.saveStatus}
@@ -1013,6 +1020,7 @@ export function TopicComposerScreen({
                           }
                           discourseEmojiUrls={c.emojiUrls}
                           onSnapshot={(snapshot) => c.acceptSnapshot(snapshot, draft.id)}
+                          onDocumentReady={c.onDocumentReady}
                           onPendingBodyChange={(pending) => setPendingBodyDraft(pending ? draft.id : null)}
                           pickerRoute={routeFocus}
                           onUploadImage={(onPickerOpening) => c.pickAttachments('image', 'editor', onPickerOpening)}
@@ -1083,6 +1091,12 @@ export function TopicComposerScreen({
                   ) : null}
                   {panel === 'latest' && c.editContext ? (
                     <View style={styles.section}>
+                      {unresolved && c.attempt?.additionalReward ? (
+                        <Text accessibilityRole="alert" style={styles.error}>
+                          上次申请追加 {c.attempt.additionalReward}{' '}
+                          妖晶。原帖内容无法证明加款结果，请在原站核对，勿重复提交。
+                        </Text>
+                      ) : null}
                       <Text selectable style={styles.heading}>
                         {c.editContext.original.title}
                       </Text>
@@ -1114,7 +1128,7 @@ export function TopicComposerScreen({
                     />
                   ) : null}
                   {panel === 'sites'
-                    ? (['nodeseek', 'linuxdo', 'yaohuo'] as const).map((site) => (
+                    ? topicCreationSources.map((site) => (
                         <Pressable
                           key={site}
                           accessibilityRole="button"

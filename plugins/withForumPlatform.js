@@ -5,14 +5,29 @@ const {
   withMainActivity,
   withMainApplication
 } = require('@expo/config-plugins');
-const { injectMainApplicationPackage } = require('./androidPackageRegistration');
+const { injectKotlinLine, injectMainApplicationPackage, kotlinCode } = require('./androidPackageRegistration');
 
 const GRADLE_JVM_ARGS = '-Xmx4096m -XX:MaxMetaspaceSize=1024m';
+
+function injectForumMainApplication(contents) {
+  // Previously generated projects registered these modules in two separate packages.
+  const code = kotlinCode(contents);
+  const migrated = contents.replace(
+    /^[ \t]*add\(com\.wz\.reader\.(?:NetworkProxyPackage|SvgRendererPackage)\(\)\)[ \t]*\r?\n/gm,
+    (line, offset) => (code.startsWith(line, offset) ? '' : line)
+  );
+  const registered = injectMainApplicationPackage(migrated, 'com.wz.reader.ForumPlatformPackage');
+  return injectKotlinLine(registered, 'com.wz.reader.NetworkProxyRuntime.install(applicationContext)', {
+    before: /^([ \t]*)loadReactNative\(this\)/m,
+    error: '无法注入 NetworkProxyRuntime：MainApplication 模板不匹配。'
+  });
+}
 
 module.exports = function withForumPlatform(config) {
   config = withAppBuildGradle(config, (mod) => {
     const rules = [
       "android.androidResources.noCompress.add('ttf')",
+      "android.packagingOptions.resources.merges.addAll(['META-INF/LICENSE.md', 'META-INF/NOTICE.md'])",
       'androidComponents.onVariants(androidComponents.selector().all()) { it.compileConfiguration.shouldResolveConsistentlyWith(it.runtimeConfiguration) }'
     ];
     for (const rule of rules) {
@@ -28,18 +43,7 @@ module.exports = function withForumPlatform(config) {
     return config;
   });
   config = withMainApplication(config, (config) => {
-    let contents = config.modResults.contents;
-    for (const name of ['ForumPlatformPackage', 'NetworkProxyPackage', 'SvgRendererPackage'])
-      contents = injectMainApplicationPackage(contents, `com.wz.reader.${name}`);
-    if (!contents.includes('com.wz.reader.NetworkProxyRuntime.install(applicationContext)')) {
-      const loadPattern = /(\n\s*)loadReactNative\(this\)/;
-      if (!loadPattern.test(contents)) throw new Error('无法注入 NetworkProxyRuntime：MainApplication 模板不匹配。');
-      contents = contents.replace(
-        loadPattern,
-        (match, indent) => `${indent}com.wz.reader.NetworkProxyRuntime.install(applicationContext)${match}`
-      );
-    }
-    config.modResults.contents = contents;
+    config.modResults.contents = injectForumMainApplication(config.modResults.contents);
     return config;
   });
   return withMainActivity(config, (config) => {
@@ -48,13 +52,15 @@ module.exports = function withForumPlatform(config) {
       'com.wz.reader.startForumWebView(applicationContext)'
     ];
     let { contents } = config.modResults;
-    const superCall = /^([ \t]*)super\.onCreate\(null\)$/m;
     for (const hook of hooks) {
-      if (contents.includes(hook)) continue;
-      if (!superCall.test(contents)) throw new Error('无法初始化阅坛：MainActivity 模板不匹配。');
-      contents = contents.replace(superCall, (match, indent) => indent + hook + '\n' + match);
+      contents = injectKotlinLine(contents, hook, {
+        before: /^([ \t]*)super\.onCreate\(null\)/m,
+        error: '无法初始化阅坛：MainActivity 模板不匹配。'
+      });
     }
     config.modResults.contents = contents;
     return config;
   });
 };
+
+module.exports.injectForumMainApplication = injectForumMainApplication;

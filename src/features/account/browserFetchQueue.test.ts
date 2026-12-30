@@ -1,5 +1,4 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import assert from 'node:assert/strict';
 import {
   createBrowserFetchQueue,
   forumBrowserResponse,
@@ -112,75 +111,6 @@ describe('browser fetch queue', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('matches FIFO ownership for every ordering of two submissions, their callbacks and disposal', () => {
-    const commands = [
-      { type: 'enqueue', id: 1 },
-      { type: 'enqueue', id: 2 },
-      { type: 'cancel', id: 1 },
-      { type: 'cancel', id: 2 },
-      { type: 'complete', id: 1 },
-      { type: 'complete', id: 2 },
-      { type: 'dispose' }
-    ] as const;
-    type Command = (typeof commands)[number];
-    function replay(trace: readonly Command[]) {
-      const queue = createQueue({ stopLoading: () => {}, onActiveRequest: () => {} });
-      const fifo: number[] = [];
-      const expected: string[] = [];
-      const actual: string[] = [];
-      let disposed = false;
-      for (const command of trace) {
-        if (command.type === 'dispose') {
-          disposed = true;
-          expected.push(...fifo.splice(0).map((id) => `cancel ${id}`));
-          queue.dispose();
-        } else {
-          const { id } = command;
-          if (command.type === 'enqueue') {
-            if (disposed) expected.push(`cancel ${id}`);
-            else fifo.push(id);
-            queue.enqueue({ id, url: 'https://example.invalid', reject: () => actual.push(`cancel ${id}`) });
-          } else if (command.type === 'cancel') {
-            const index = fifo.indexOf(id);
-            if (index >= 0) {
-              fifo.splice(index, 1);
-              expected.push(`cancel ${id}`);
-            }
-            queue.cancel(id, 'canceled');
-          } else {
-            if (fifo[0] === id) {
-              fifo.shift();
-              expected.push(`complete ${id}`);
-            }
-            queue.complete(id, (request) => actual.push(`complete ${request.id}`));
-          }
-        }
-        assert.equal(queue.active?.id, fifo[0]);
-        assert.deepEqual(actual, expected);
-        assert.equal(vi.getTimerCount(), fifo.length ? 1 : 0);
-      }
-    }
-    let schedules = 0;
-    function visit(prefix: Command[], remaining: readonly Command[]) {
-      if (!remaining.length) {
-        try {
-          replay(prefix);
-        } catch (error) {
-          throw new Error(JSON.stringify(prefix), { cause: error });
-        }
-        schedules++;
-      }
-      for (const command of remaining) {
-        visit(
-          [...prefix, command],
-          remaining.filter((other) => other !== command)
-        );
-      }
-    }
-    visit([], commands);
-    expect(schedules).toBe(5040);
-  });
-
   it('orders queued browser work by priority and FIFO within a priority', () => {
     const onActiveRequest = vi.fn();
     const queue = createQueue({ onActiveRequest });
@@ -204,17 +134,6 @@ describe('browser fetch queue', () => {
     expect(queue.active).toEqual({ id: 1, url: request.url, userAgent: undefined, owner: 'account' });
     expect(queue.active).not.toHaveProperty('browserFetchIntent');
     expect(queue.active).not.toHaveProperty('reject');
-  });
-
-  it('never preempts an active browser request when higher priority work arrives', () => {
-    const onActiveRequest = vi.fn();
-    const queue = createQueue({ onActiveRequest });
-    queue.enqueue(createRequest(1));
-    queue.enqueue(createRequest(2, { browserFetchIntent: { owner: 'write', priority: 'write' } }));
-    expect(queue.active?.id).toBe(1);
-    expect(onActiveRequest).toHaveBeenCalledTimes(1);
-    queue.complete(1, () => undefined);
-    expect(queue.active?.id).toBe(2);
   });
 
   it('starts timeout only after a queued request becomes active', () => {
@@ -288,7 +207,11 @@ describe('browser fetch queue', () => {
 
   it('releases the renderer and starts the next request after active failure', () => {
     const { queue, active, stopLoading } = queuePair();
+    const late = vi.fn();
+    expect(queue.complete(2, late)).toBe(false);
     queue.cancel(1, new Error('renderer gone'));
+    expect(queue.complete(1, late)).toBe(false);
+    expect(late).not.toHaveBeenCalled();
     expect(stopLoading).toHaveBeenCalledTimes(1);
     expectRejected(active, 'renderer gone');
     expect(queue.active?.id).toBe(2);

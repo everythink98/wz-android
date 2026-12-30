@@ -1,5 +1,3 @@
-import { authenticatedReadScope } from '@/domain/forum/readPlan';
-import { isRecord } from '@/domain/forum/html';
 import type { Topic } from '@/domain/forum/models';
 import type { PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
@@ -9,31 +7,22 @@ import { readManagedCookieHeader } from '@/platform/network/managedCookies';
 import type { RequestDispatchState, UploadProgressEvent } from '@/platform/network/request';
 import { RequestCanceledError, withRequestBeforeSend } from '@/platform/network/request';
 import { isConfirmedUploadRejection } from '@/platform/network/uploadOutcome';
-import { isLinuxDoCloudflareError } from '@/sources/errors';
-import type { PendingNodeSeekPollCreation } from '@/sources/pendingNodeSeekPolls';
 import { materializePendingNodeSeekPolls, PendingNodeSeekPollError } from '@/sources/pendingNodeSeekPolls';
-import {
-  cachedLinuxDoCategoryMinPostLength,
-  extractYaohuoSid,
-  readLinuxDoReplyEditTarget,
-  readLinuxDoReplyTarget
-} from '@/sources/replyContent';
+import { extractYaohuoSid, readLinuxDoReplyEditTarget, readLinuxDoReplyTarget } from '@/sources/replyContent';
 import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import { discourseReplyChangeReceipt } from '@/sources/replyReceipt';
-import { errorRequiresAccountRecheck } from '@/sources/sourceErrors';
+import { forumSessionFailure } from '@/sources/sessionFailure';
 import {
   type DiscourseAction,
+  type LinuxDoInteraction,
+  type LinuxDoInteractionReceipt,
   type NodeSeekTopicAction,
-  nodeSeekTopicActions,
   runDiscourseTopicAction,
+  runLinuxDoInteraction,
   submitLinuxDoReply,
   type YaohuoTopicAction
 } from '@/sources/topicActionGateway';
-import {
-  discourseActionResponseMessage,
-  discourseWriteEvidence,
-  isConfirmedNodeSeekAction
-} from '@/sources/topicInteractions';
+import { isConfirmedNodeSeekAction } from '@/sources/topicInteractions';
 import { useCallback, useMemo } from 'react';
 import type { ReplyEditTarget } from '../model/types';
 import { isRawUnauthorized } from '@/platform/network/writeOutcome';
@@ -44,7 +33,7 @@ import {
   isLoginRequiredError,
   observeWriteDelivery,
   type TopicWriteDelivery,
-  siteActionFailure,
+  mutationFailure,
   TopicWriteFailure,
   unconfirmedWriteFailure,
   writeDeliveryOutcome
@@ -53,22 +42,18 @@ import type { TopicActionsRuntime, TopicWriteControls } from './topicActionRunti
 
 type SiteWriteArgs = [trace: DiagnosticTrace, ticket: WritableSessionTicket];
 type BeforeSend = { beforeSend: () => void };
-type InteractionDelivery = { dispatchState: RequestDispatchState; notifyFailure: boolean };
+type InteractionDelivery = { dispatchState: RequestDispatchState };
 type NodeSeekCall =
   | [NodeSeekTopicAction<'reply' | 'edit-reply'>, ...SiteWriteArgs, BeforeSend & { replyDelivery: TopicWriteDelivery }]
-  | [NodeSeekTopicAction<'create-poll'>, ...SiteWriteArgs, BeforeSend & { pollCreation: PendingNodeSeekPollCreation }]
   | [NodeSeekTopicAction<'prepare-stardust'>, ...SiteWriteArgs, BeforeSend]
-  | [NodeSeekTopicAction<'send-stardust'>, ...SiteWriteArgs, BeforeSend & InteractionDelivery]
+  | [NodeSeekTopicAction<'create-poll' | 'send-stardust'>, ...SiteWriteArgs, BeforeSend & InteractionDelivery]
   | [NodeSeekTopicAction<'interaction'>, ...SiteWriteArgs, Partial<BeforeSend> & InteractionDelivery];
 
 type YaohuoReplyDelivery = BeforeSend & { delivery: TopicWriteDelivery };
 type YaohuoInteractionDelivery = { delivery: TopicWriteDelivery };
 
 type LinuxDoRequestOptions = {
-  interactionReceipt?: {
-    delivery: TopicWriteDelivery;
-    accepts: (body: unknown, status?: number) => boolean;
-  };
+  delivery?: TopicWriteDelivery;
   beforeSend?: () => void;
   dispatchState?: RequestDispatchState;
   replyDelivery?: TopicWriteDelivery;
@@ -83,15 +68,7 @@ type UploadOptions = Required<
   Pick<LinuxDoRequestOptions, 'replyTopic' | 'beforeSend' | 'dispatchState' | 'signal' | 'onUploadProgress'>
 > &
   Pick<LinuxDoRequestOptions, 'editedReply'>;
-type InteractionOptions = Required<Pick<LinuxDoRequestOptions, 'interactionReceipt'>> &
-  Pick<LinuxDoRequestOptions, 'beforeSend'>;
 type LinuxDoReply = Extract<DiscourseAction, { type: 'reply' }>;
-type LinuxDoInteraction = Extract<
-  DiscourseAction,
-  {
-    type: 'set-like' | 'toggle-reaction' | 'create-boost' | 'delete-boost' | 'set-bookmark' | 'vote';
-  }
->;
 
 export function useTopicSiteRequests(
   {
@@ -102,16 +79,18 @@ export function useTopicSiteRequests(
   }: Pick<TopicActionsRuntime, 'getNodeSeekUserAgent' | 'linuxDoUserAgent' | 'openLogin' | 'notify'>,
   {
     assertWritableTicket,
+    currentWritableTicket,
     reject401Fetcher,
     assertReplyNotEnded
-  }: Pick<TopicWriteControls, 'assertWritableTicket' | 'reject401Fetcher' | 'assertReplyNotEnded'>
+  }: Pick<
+    TopicWriteControls,
+    'assertWritableTicket' | 'currentWritableTicket' | 'reject401Fetcher' | 'assertReplyNotEnded'
+  >
 ) {
   const runNodeSeekRequest = useCallback(
     async (...[request, trace, ticket, options]: NodeSeekCall) => {
       const beforeSend = 'beforeSend' in options ? options.beforeSend : undefined;
       const dispatchState = 'dispatchState' in options ? options.dispatchState : undefined;
-      const notifyFailure = !('notifyFailure' in options) || options.notifyFailure;
-      const pollCreation = 'pollCreation' in options ? options.pollCreation : undefined;
       const replyDelivery = 'replyDelivery' in options ? options.replyDelivery : undefined;
       assertWritableTicket(ticket);
       markDiagnosticStage(trace, 'credential', {
@@ -128,12 +107,10 @@ export function useTopicSiteRequests(
               assertWritableTicket(ticket);
               beforeSend?.();
             },
-            pollCreation?.dispatchState ?? replyDelivery?.dispatchState ?? dispatchState
+            replyDelivery?.dispatchState ?? dispatchState
           ),
           userAgent: getNodeSeekUserAgent()
         });
-        // The remote object belongs to the captured account even if the UI ticket changed during the request.
-        if (pollCreation) await pollCreation.persistResult(result);
         const serverConfirmed =
           request.kind !== 'prepare-stardust' && (request.kind === 'create-poll' || isConfirmedNodeSeekAction(result));
         markDiagnosticStage(trace, 'transport', {
@@ -146,9 +123,9 @@ export function useTopicSiteRequests(
       } catch (error) {
         if (error instanceof HandledMutationError) throw error;
         if (isRawUnauthorized(error)) throw error;
-        const failure = siteActionFailure(error);
-        if (!pollCreation || !failure.serverRejected) assertWritableTicket(ticket);
-        if (notifyFailure && !replyDelivery) notify(failure.message);
+        const failure = mutationFailure(error);
+        if (request.kind !== 'create-poll' || !failure.serverRejected) assertWritableTicket(ticket);
+        if (request.kind === 'create-poll' || request.kind === 'prepare-stardust') notify(failure.message);
         throw failure;
       }
     },
@@ -177,8 +154,8 @@ export function useTopicSiteRequests(
           identityKey: ticket.identityKey,
           assertCurrent: () => assertWritableTicket(ticket),
           confirmReplacement,
-          createPoll: (poll, pollCreation) =>
-            runNodeSeekRequest(nodeSeekTopicActions.createPoll({ poll }), trace, ticket, { beforeSend, pollCreation }),
+          createPoll: (request, dispatchState) =>
+            runNodeSeekRequest(request, trace, ticket, { beforeSend, dispatchState }),
           notify
         });
       } catch (error) {
@@ -234,7 +211,6 @@ export function useTopicSiteRequests(
             );
           extractYaohuoSid(cookieRead.header);
         }
-        assertWritableTicket(ticket);
         if (writingReply) assertReplyNotEnded();
         const actionFetcher = withDiagnosticFetcher(trace, reject401Fetcher);
         const assertBeforeSend = () => {
@@ -244,14 +220,12 @@ export function useTopicSiteRequests(
         };
         const result = await request.send({
           trace,
-          fetcher: (input, init) => {
-            const delivery = request.observesWrite(input, init?.method) ? operation.delivery : undefined;
-            return withRequestBeforeSend(
-              observeWriteDelivery(actionFetcher, delivery, init?.method === 'GET' ? 'GET' : 'POST'),
-              assertBeforeSend,
-              delivery?.dispatchState
-            )(input, init);
-          }
+          fetcher: withRequestBeforeSend(actionFetcher, assertBeforeSend),
+          submit: withRequestBeforeSend(
+            observeWriteDelivery(actionFetcher, operation.delivery),
+            assertBeforeSend,
+            operation.delivery.dispatchState
+          )
         });
         if (result.status === 'unknown') {
           assertWritableTicket(ticket);
@@ -266,7 +240,7 @@ export function useTopicSiteRequests(
         if (error instanceof HandledMutationError || canceledRequest(error)) throw error;
         if (isRawUnauthorized(error)) throw error;
         assertWritableTicket(ticket);
-        throw siteActionFailure(error);
+        throw mutationFailure(error);
       }
     }
     return run;
@@ -278,12 +252,12 @@ export function useTopicSiteRequests(
       ticket: WritableSessionTicket,
       options: ReplyWriteOptions
     ): Promise<ReplyWriteReceipt>;
-    function request(
-      action: LinuxDoInteraction,
+    function request<Action extends LinuxDoInteraction>(
+      action: Action,
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
-      options: InteractionOptions
-    ): ReturnType<typeof runDiscourseTopicAction>;
+      options: { delivery: TopicWriteDelivery } & Partial<BeforeSend>
+    ): Promise<Extract<LinuxDoInteractionReceipt, { type: Action['type'] }>>;
     function request(
       action: Extract<DiscourseAction, { type: 'edit-post' }>,
       trace: DiagnosticTrace,
@@ -312,7 +286,7 @@ export function useTopicSiteRequests(
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
       {
-        interactionReceipt,
+        delivery: interactionDelivery,
         beforeSend,
         dispatchState,
         replyDelivery,
@@ -324,7 +298,7 @@ export function useTopicSiteRequests(
     ) {
       assertWritableTicket(ticket);
       beforeSend?.();
-      const delivery = replyDelivery ?? interactionReceipt?.delivery;
+      const delivery = replyDelivery ?? interactionDelivery;
       try {
         assertWritableTicket(ticket);
         const assertBeforeSend = () => {
@@ -332,14 +306,15 @@ export function useTopicSiteRequests(
           beforeSend?.();
         };
         const change = action.type === 'edit-post' || action.type === 'delete-post';
+        const actionFetcher = withDiagnosticFetcher(trace, reject401Fetcher);
+        const read = withRequestBeforeSend(actionFetcher, assertBeforeSend);
+        const write = withRequestBeforeSend(
+          observeWriteDelivery(actionFetcher, delivery),
+          assertBeforeSend,
+          dispatchState ?? delivery?.dispatchState
+        );
         const transport: Parameters<typeof runDiscourseTopicAction>[1] = {
-          interactionAccepted: interactionReceipt?.accepts,
-          fetcher: (input, init) =>
-            withRequestBeforeSend(
-              observeWriteDelivery(withDiagnosticFetcher(trace, reject401Fetcher), delivery),
-              assertBeforeSend,
-              init?.method && init.method !== 'GET' ? (dispatchState ?? delivery?.dispatchState) : undefined
-            )(input, init),
+          fetcher: (input, init) => (init?.method && init.method !== 'GET' ? write : read)(input, init),
           signal,
           onUploadProgress,
           userAgent: linuxDoUserAgent()
@@ -373,20 +348,13 @@ export function useTopicSiteRequests(
                   ? { expectPrivateMessage: true }
                   : {
                       expectPrivateMessage: replyTopic.isPrivateMessage,
-                      validatePublicReply(targetTopic) {
-                        const targetCategoryId =
-                          targetTopic.category_id === undefined || targetTopic.category_id === null
-                            ? replyTopic.categoryId
-                            : String(targetTopic.category_id);
-                        const minPostLength = cachedLinuxDoCategoryMinPostLength(
-                          targetCategoryId,
-                          authenticatedReadScope(ticket.sessionEpoch)
-                        );
-                        if (minPostLength && action.content.trim().length < minPostLength) {
-                          const message = `此版块回复至少需要 ${minPostLength} 个字符`;
-                          notify(message);
-                          throw new HandledMutationError(message, 'blocked', 'not_ready');
-                        }
+                      categoryId: replyTopic.categoryId,
+                      sessionEpoch: ticket.sessionEpoch,
+                      isCurrent: () => currentWritableTicket(ticket),
+                      onTooShort(minPostLength) {
+                        const message = `此版块回复至少需要 ${minPostLength} 个字符`;
+                        notify(message);
+                        throw new HandledMutationError(message, 'blocked', 'not_ready');
                       }
                     }
               );
@@ -403,20 +371,19 @@ export function useTopicSiteRequests(
             else await readLinuxDoReplyTarget(replyTopic.id, options);
             assertBeforeSend();
           }
+        } else if (action.type !== 'get-post') {
+          const receipt = await runLinuxDoInteraction(action, transport);
+          if (receipt.type === 'rejected') {
+            assertWritableTicket(ticket);
+            notify(receipt.message);
+            throw new HandledMutationError(receipt.message, 'failure', 'site_notice', false, true);
+          }
+          if (receipt.type === 'unconfirmed')
+            throw new HandledMutationError('原站未确认这次操作', 'failure', 'invalid_response', false, false);
+          finishTransport(true);
+          return receipt;
         }
         const result = await runDiscourseTopicAction(action, transport);
-        if (interactionReceipt) {
-          const accepted = interactionReceipt.accepts(result, delivery?.status);
-          const evidence = discourseWriteEvidence(result, accepted ? 'applied' : undefined);
-          if (isRecord(result) && evidence === 'rejected') {
-            assertWritableTicket(ticket);
-            const message = discourseActionResponseMessage(result, '原站拒绝了这次操作');
-            notify(message);
-            throw new HandledMutationError(message, 'failure', 'site_notice', false, true);
-          }
-          if (!accepted || evidence !== 'success')
-            throw new HandledMutationError('原站未确认这次操作', 'failure', 'invalid_response', false, false);
-        }
         if (change && replyTopic) {
           assertReplyChangeReceipt(
             discourseReplyChangeReceipt(result, {
@@ -426,11 +393,12 @@ export function useTopicSiteRequests(
             })
           );
         }
-        finishTransport(Boolean(interactionReceipt || (change && replyTopic)));
+        finishTransport(change);
         return result;
       } catch (error) {
         const uncertain = delivery && writeDeliveryOutcome(delivery, error) === 'uncertain';
-        if (uncertain && (action.type === 'vote' || action.type === 'set-bookmark')) {
+        if (uncertain && action.type === 'vote') throw new TopicWriteFailure('uncertain', error);
+        if (uncertain && action.type === 'set-bookmark') {
           const message = '操作结果待核对。再次点击可读取原站状态。';
           notify(message);
           // Cancellation affects the UI, never the delivery evidence or the need for a readback.
@@ -438,20 +406,21 @@ export function useTopicSiteRequests(
         }
         if (signal?.aborted || canceledRequest(error)) throw new RequestCanceledError();
         if (error instanceof HandledMutationError || isConfirmedUploadRejection(error)) throw error;
-        if (isRawUnauthorized(error) || errorRequiresAccountRecheck(error) || isLinuxDoCloudflareError(error))
-          throw error;
-        const failure = siteActionFailure(error);
+        if (forumSessionFailure(error)) throw error;
+        const failure = mutationFailure(error);
         if (isLoginRequiredError(error)) {
           const message = failure.message;
           openLogin('linuxdo', message);
           throw new HandledMutationError(message, 'blocked', 'login_required');
         }
+        // The upload may now belong to the same draft in a new foreground visit.
+        if (action.type === 'upload') throw error;
         if (!replyDelivery && !uncertain) notify(failure.message);
         throw failure;
       }
     }
     return request;
-  }, [assertWritableTicket, reject401Fetcher, linuxDoUserAgent, notify, openLogin]);
+  }, [assertWritableTicket, currentWritableTicket, reject401Fetcher, linuxDoUserAgent, notify, openLogin]);
   return { runNodeSeekRequest, materializeNodeSeekPolls, runYaohuoRequest, runLinuxDoRequest };
 }
 

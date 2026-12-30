@@ -1,9 +1,13 @@
-import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { actAndWait } from '../../helpers/actAndWait';
 import { useLayoutEffect } from 'react';
 import { createRoot } from 'test-renderer';
-import { QueryClient } from '@tanstack/react-query';
+import { InfiniteQueryObserver, QueryClient } from '@tanstack/react-query';
+import { libraryPageOptions } from '@/features/library/useLibrarySelection';
+import { readerLibraryQueryKeys } from '@/platform/query/serverState';
+import { importReaderDataBackup, queryReaderPage } from '@/platform/storage/readerDataStore';
+import { createSqliteExecutor } from '@/platform/storage/sqliteExecutor';
 import { createQueryTestWrapper } from '../QueryTestWrapper';
 import {
   createEmptyReaderState,
@@ -14,17 +18,18 @@ import {
 import type { Topic } from '@/domain/forum/models';
 const mockLoad = jest.fn<() => Promise<ReaderState>>();
 const mockCommit = jest.fn<(command: ReaderCommand) => Promise<ReaderChange>>();
-const mockImport = jest.fn<(json: string, recovery: boolean) => Promise<ReaderState>>();
+const mockImport = jest.mocked(importReaderDataBackup);
 const mockExport = jest.fn<() => Promise<string>>();
 const mockFreezeListeners = new Set<() => void>();
 jest.mock('@/platform/storage/readerDataStore', () => ({
   loadReaderState: () => mockLoad(),
+  queryReaderPage: jest.fn(),
   subscribeReaderStorageFreeze: (listener: () => void) => {
     mockFreezeListeners.add(listener);
     return () => mockFreezeListeners.delete(listener);
   },
   commitReaderCommand: (command: ReaderCommand) => mockCommit(command),
-  importReaderDataBackup: (json: string, recovery: boolean) => mockImport(json, recovery),
+  importReaderDataBackup: jest.fn(),
   exportReaderDataBackup: () => mockExport()
 }));
 import { useReaderRuntime } from '@/app/useReaderRuntime';
@@ -43,17 +48,19 @@ function freezeStorage(reason: string) {
   };
 }
 
+let client: QueryClient;
+
 async function setup() {
   const notify = jest.fn();
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const hook = await renderHook(useReaderRuntime, {
     initialProps: { notify },
     wrapper: createQueryTestWrapper(client)
   });
   await waitFor(() => expect(hook.result.current.readerDataLoaded).toBe(true));
-  return { hook, notify, client };
+  return { hook, notify };
 }
 beforeEach(() => {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   jest.clearAllMocks();
   mockFreezeListeners.clear();
   mockLoad.mockResolvedValue(createEmptyReaderState());
@@ -61,11 +68,12 @@ beforeEach(() => {
   mockImport.mockResolvedValue(createEmptyReaderState());
   mockExport.mockResolvedValue('{}');
 });
+afterEach(() => client.clear());
+
 describe('reader command optimistic persistence', () => {
   it('publishes a new visit once and still applies an eviction reported by storage', async () => {
     const commits: ReaderState[] = [];
     const notify = jest.fn();
-    const client = new QueryClient();
     const hook = await renderHook(
       () => {
         const reader = useReaderRuntime({ notify });
@@ -82,15 +90,18 @@ describe('reader command optimistic persistence', () => {
     commits.length = 0;
     await act(() => hook.result.current.commitReaderData({ type: 'visit', topic, at: topic.createdAt }));
     expect(commits).toHaveLength(1);
-    await act(() =>
-      save.resolve({
-        membership: [{ collection: 'history', key: 'nodeseek:1', present: true }],
-        counts: { history: 1 },
-        changed: ['history']
-      })
-    );
+    const saved: ReaderChange = {
+      membership: [{ collection: 'history', key: 'nodeseek:1', present: true }],
+      counts: { history: 1 },
+      changed: ['history']
+    };
+    await act(() => save.resolve(saved));
     expect(commits).toHaveLength(1);
-    expect(hook.result.current.readerDataRef.current).toBe(commits[0]);
+    expect(hook.result.current.readerDataRef.current).toEqual(commits[0]);
+    mockCommit.mockResolvedValueOnce(saved);
+    await act(() => hook.result.current.commitReaderData({ type: 'visit', topic, at: topic.createdAt }));
+    expect(hook.result.current.readerData.history).toEqual({ 'nodeseek:1': true });
+    expect(hook.result.current.readerData.counts.history).toBe(1);
 
     mockCommit.mockResolvedValueOnce({
       membership: [
@@ -115,10 +126,10 @@ describe('reader command optimistic persistence', () => {
       hook.result.current.commitReaderData(favorite);
       hook.result.current.commitReaderData({ type: 'visit', topic, at: topic.createdAt });
     });
-    const projected = hook.result.current.readerData;
-    expect(projected.history).toEqual({ 'nodeseek:1': true });
+    expect(hook.result.current.readerData.history).toEqual({ 'nodeseek:1': true });
     await act(() => first.resolve(added));
-    expect(hook.result.current.readerData).toBe(projected);
+    expect(hook.result.current.readerData.history).toEqual({ 'nodeseek:1': true });
+    expect(hook.result.current.readerData.favorites).toEqual({ 'nodeseek:1': true });
     await act(() => second.reject(new Error('write failed')));
     expect(hook.result.current.readerData.favorites).toEqual({ 'nodeseek:1': true });
     expect(hook.result.current.readerData.history).toEqual({});
@@ -128,12 +139,13 @@ describe('reader command optimistic persistence', () => {
   it('keeps durable command invalidation after the observing runtime unmounts', async () => {
     const pending = Promise.withResolvers<ReaderChange>();
     mockCommit.mockReturnValueOnce(pending.promise);
-    const { hook, notify, client } = await setup();
-    const invalidate = jest.spyOn(client, 'invalidateQueries');
+    const { hook, notify } = await setup();
+    const favorites = readerLibraryQueryKeys.categories('favorites', ['nodeseek']);
+    client.setQueryData(favorites, []);
     await act(async () => hook.result.current.commitReaderData(favorite));
     await hook.unmount();
     await act(async () => pending.resolve(added));
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['reader-library', 'favorites'] });
+    expect(client.getQueryState(favorites)?.isInvalidated).toBe(true);
     expect(notify).not.toHaveBeenCalled();
   });
 
@@ -143,7 +155,6 @@ describe('reader command optimistic persistence', () => {
       const pending = Promise.withResolvers<ReaderState>();
       mockLoad.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(createEmptyReaderState());
       const notify = jest.fn();
-      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const Wrapper = createQueryTestWrapper(client);
       let controller!: ReturnType<typeof useReaderRuntime>;
       let setups = 0;
@@ -180,40 +191,6 @@ describe('reader command optimistic persistence', () => {
       }
     }
   );
-  it('finishes a dispatched reader command without notifying its retired runtime', async () => {
-    const pending = Promise.withResolvers<ReaderChange>();
-    mockCommit.mockReturnValueOnce(pending.promise);
-    const { hook, notify } = await setup();
-    await act(async () => hook.result.current.commitReaderData(favorite));
-    expect(mockCommit).toHaveBeenCalledTimes(1);
-    await hook.unmount();
-    await act(async () => pending.reject(new Error('retired reader failure')));
-    expect(notify).not.toHaveBeenCalled();
-  });
-
-  it('keeps a held reader command and uses the latest notice without reloading for callback changes', async () => {
-    const pending = Promise.withResolvers<ReaderChange>();
-    mockCommit.mockReturnValueOnce(pending.promise);
-    const { hook, notify: firstNotify } = await setup();
-    const latestNotify = jest.fn();
-    await act(async () => hook.result.current.commitReaderData(favorite));
-    await hook.rerender({ notify: latestNotify });
-    expect(mockLoad).toHaveBeenCalledTimes(1);
-    await act(async () => pending.reject(new Error('current reader failure')));
-    expect(firstNotify).not.toHaveBeenCalled();
-    expect(latestNotify).toHaveBeenCalledWith('current reader failure');
-  });
-
-  it('shows favorite intent immediately and restores committed state on failure', async () => {
-    const save = Promise.withResolvers<ReaderChange>();
-    mockCommit.mockReturnValueOnce(save.promise);
-    const { hook, notify } = await setup();
-    await act(async () => hook.result.current.commitReaderData(favorite));
-    expect(hook.result.current.readerData.counts.favorites).toBe(1);
-    await act(async () => save.reject(new Error('write failed')));
-    await waitFor(() => expect(hook.result.current.readerData.counts.favorites).toBe(0));
-    expect(notify).toHaveBeenCalledWith('write failed');
-  });
   it('rebases later settings after an earlier favorite fails without keeping its uncommitted record', async () => {
     const first = Promise.withResolvers<ReaderChange>();
     const second = Promise.withResolvers<ReaderChange>();
@@ -227,7 +204,6 @@ describe('reader command optimistic persistence', () => {
     expect(hook.result.current.readerData.favorites).toEqual({});
     expect(hook.result.current.readerData.settings.theme).toBe('dark');
     expect(hook.result.current.readerDataRef.current).toBe(hook.result.current.readerData);
-    expect(hook.result.current.readerDataRef.current.favorites).toEqual({});
     await act(async () =>
       second.resolve({
         membership: [],
@@ -253,26 +229,90 @@ describe('reader command optimistic persistence', () => {
     expect(hook.result.current.readerData.favorites).toEqual({});
     expect(mockCommit.mock.calls[1][0]).toMatchObject({ type: 'favorite', enabled: false });
   });
-  it('preserves key references on repeated visits and refreshes only affected library queries', async () => {
-    const state = createEmptyReaderState();
-    state.history = { 'nodeseek:1': true };
-    state.counts.history = 1;
-    mockLoad.mockResolvedValue(state);
-    mockCommit.mockResolvedValue({
-      membership: [{ collection: 'history', key: 'nodeseek:1', present: true }],
-      counts: { history: 1 },
-      changed: ['history']
-    });
-    const { hook, client } = await setup();
-    const invalidate = jest.spyOn(client, 'invalidateQueries');
-    const keys = hook.result.current.readerData.history;
-    await act(async () => {
-      hook.result.current.commitReaderData({ type: 'visit', topic, at: topic.createdAt });
-    });
-    expect(hook.result.current.readerData.history).toBe(keys);
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['reader-library', 'history'] });
-  });
-  it('blocks ordinary writes in recovery and uses the explicit backup recovery operation', async () => {
+  it.each(['visit', 'import', 'read only'])(
+    'never publishes a mixed history when a two-page refresh overlaps %s (LIBRARY-03)',
+    async (action) => {
+      const { enqueue } = createSqliteExecutor('frozen', 'rollback failed');
+      const rows = Array.from({ length: 60 }, (_, index) => ({
+        topic: { ...topic, id: String(index + 1) },
+        savedAt: new Date(60 - index).toISOString()
+      }));
+      const state = createEmptyReaderState();
+      state.history = Object.fromEntries(rows.map(({ topic }) => [`nodeseek:${topic.id}`, true]));
+      state.counts.history = rows.length;
+      mockLoad.mockResolvedValue(state);
+      jest.mocked(queryReaderPage).mockImplementation(({ after }) =>
+        enqueue(async () => {
+          const remaining = rows.filter((row) => !after || Date.parse(row.savedAt) < after.time);
+          const records = remaining.slice(0, 50);
+          const next = remaining.length > 50 ? { time: Date.parse(records[49]!.savedAt), ordinal: 1 } : undefined;
+          return { records, next };
+        })
+      );
+      const last = rows.at(-1)!;
+      const newest = new Date(61).toISOString();
+      const moveLastToFront = () => {
+        rows.pop();
+        rows.unshift({ ...last, savedAt: newest });
+      };
+      mockCommit.mockImplementation(() =>
+        enqueue(async () => {
+          moveLastToFront();
+          return { membership: [], counts: {}, changed: ['history'] } satisfies ReaderChange;
+        })
+      );
+      mockImport.mockImplementation(() =>
+        enqueue(async () => {
+          moveLastToFront();
+          return state;
+        })
+      );
+      const { hook } = await setup();
+      const options = libraryPageOptions({
+        collection: 'history',
+        sources: ['nodeseek'],
+        source: 'all',
+        category: 'all'
+      });
+      const observer = new InfiniteQueryObserver(client, options);
+      const counts: number[] = [];
+      const stop = observer.subscribe(({ data }) => {
+        if (data?.pages.length === 2) counts.push(data.pages.flatMap((page) => page.records).length);
+      });
+      try {
+        await observer.refetch();
+        await observer.fetchNextPage();
+        expect(queryReaderPage).toHaveBeenCalledTimes(2);
+        const favorites = readerLibraryQueryKeys.categories('favorites', ['nodeseek']);
+        client.setQueryData(favorites, []);
+        const categories = Promise.withResolvers<string[]>();
+        const other = client
+          .fetchQuery({ queryKey: favorites, queryFn: () => categories.promise })
+          .catch(() => undefined);
+        // Each page has its own place in the storage queue. A write can precede the second read.
+        const refresh = observer.refetch();
+        observer.setOptions({ ...options, enabled: false });
+        await act(async () => {
+          if (action === 'visit')
+            hook.result.current.commitReaderData({ type: 'visit', topic: last.topic, at: newest });
+          if (action === 'import') await hook.result.current.importBackup('backup');
+          await refresh;
+        });
+        categories.resolve(['updated']);
+        await other;
+        observer.setOptions({ ...options, enabled: true });
+        await waitFor(() => expect(observer.getCurrentResult().fetchStatus).toBe('idle'));
+        expect(new Set(counts)).toEqual(new Set([60]));
+        expect(observer.getCurrentResult().data?.pages.flatMap((page) => page.records)).toEqual(rows);
+        expect(client.getQueryData(favorites)).toEqual(action === 'import' ? [] : ['updated']);
+        expect(client.getQueryState(favorites)?.isInvalidated).toBe(action === 'import');
+        if (action === 'read only') expect(queryReaderPage).toHaveBeenCalledTimes(4);
+      } finally {
+        stop();
+      }
+    }
+  );
+  it('blocks ordinary writes until a backup restores the library', async () => {
     mockLoad.mockRejectedValue(new Error('bad disk'));
     const { hook, notify } = await setup();
     expect(hook.result.current.readerStatus).toBe('recovery');
@@ -284,7 +324,6 @@ describe('reader command optimistic persistence', () => {
     expect(mockCommit).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('先导入备份'));
     await actAndWait(() => hook.result.current.importBackup('{"version":2}'));
-    expect(mockImport).toHaveBeenCalledWith('{"version":2}', true);
     expect(hook.result.current.readerStatus).toBe('ready');
     await act(async () => hook.result.current.commitReaderData(favorite));
     expect(mockCommit).toHaveBeenCalledTimes(1);

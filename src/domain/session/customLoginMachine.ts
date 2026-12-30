@@ -2,8 +2,7 @@ import type { UserIdentity } from '@/domain/forum/models';
 import type { AccountReconcileResult } from './sessionContracts';
 import {
   accountSessionAccess,
-  accountSessionIdentityKey,
-  type AccountSessionSnapshot,
+  type AccountSessionAccessInput,
   type IdentityTrust,
   type SessionSite,
   type SiteSessionStatus
@@ -19,9 +18,6 @@ export type DiscourseSecondFactorMethod = 1 | 2;
 
 export type RevokeStatus = 'revoked' | 'failed' | 'skipped';
 
-type LoginRedirectReason = 'nodeseek-email-signin' | 'nodeseek-risk-403' | 'yaohuo-risk';
-type SiteLoginWebViewReason = LoginRedirectReason | 'user-fallback' | 'two-factor-fallback';
-
 export type CustomLoginNotice = {
   tone: 'info' | 'warning' | 'error';
   message: string;
@@ -34,7 +30,6 @@ export type InitialAuthBaseline = {
   identityTrust: IdentityTrust;
   identityKey: string;
   userId?: string;
-  username?: string;
 };
 
 export type TurnstileCaptchaPayload = {
@@ -91,18 +86,15 @@ type RejectedReceipt = {
   kind: 'rejected';
   site: SessionSite;
   message: string;
-  code?: string;
 };
 
 type UncertainReceipt = {
   kind: 'uncertain';
   site: SessionSite;
   reason?: string;
-  message?: string;
-  enteredAccount?: string;
 };
 
-export type LoginSubmissionReceipt =
+type LoginSubmissionReceipt =
   DiscourseSessionReceipt | OtpRedirectedReceipt | CredentialSubmitReceipt | RejectedReceipt | UncertainReceipt;
 
 type LoginOutcomeKind =
@@ -118,18 +110,16 @@ type LoginOutcomeEvaluation = {
   kind: LoginOutcomeKind;
   confirmed: boolean;
   actualUser?: UserIdentity;
-  previousUserId?: string;
-  previousUsername?: string;
   reason?: string;
 };
 
-export type NodeSeekSecondFactorChallenge = {
+type NodeSeekSecondFactorChallenge = {
   site: 'nodeseek';
   otpSession: string;
   enteredAccount: string;
 };
 
-export type LinuxDoSecondFactorChallenge = {
+type LinuxDoSecondFactorChallenge = {
   site: 'linuxdo';
   enteredAccount: string;
   hCaptchaTempExpiresAt?: number;
@@ -227,7 +217,6 @@ type CustomLoginAccessChallengeState = CustomLoginBaseState & {
 type SiteLoginWebViewState = CustomLoginBaseState & {
   phase: 'site_login_webview';
   attemptId: string;
-  webViewReason: SiteLoginWebViewReason;
   targetUrl?: string;
 };
 
@@ -259,7 +248,6 @@ type CustomLoginConfirmedState = CustomLoginBaseState & {
 
 type CustomLoginCancelledState = CustomLoginBaseState & {
   phase: 'cancelled';
-  cancelReason?: string;
 };
 
 export type CustomLoginState =
@@ -297,15 +285,14 @@ type LoginSessionEvent =
   | { type: 'browser-otp-cancel-wait'; notice?: CustomLoginNotice | null }
   | { type: 'site-login-webview-back-to-form'; notice?: CustomLoginNotice | null }
   | { type: 'retry-ambiguous-account' }
-  | { type: 'dismiss-notice' }
-  | { type: 'cancel'; reason?: string };
+  | { type: 'cancel' };
 
 type LoginAttemptEvent =
   | { type: 'submit-form'; enteredAccount: string }
   | { type: 'captcha-popup-succeeded'; captchaPayload: Exclude<Stage1CaptchaPayload, TurnstileCaptchaPayload> }
   | { type: 'captcha-popup-dismissed' }
   | { type: 'captcha-popup-failed'; message: string; tone?: 'warning' | 'error' }
-  | { type: 'stage2-dispatched' }
+  | { type: 'stage2-dispatched' | 'stage2-captcha-expired' }
   | { type: 'stage2-access-challenge'; writeSent: boolean; captchaUnused?: boolean }
   | { type: 'continue-after-challenge'; nextAttemptId: string; expired: boolean }
   | { type: 'check-after-challenge' }
@@ -313,7 +300,6 @@ type LoginAttemptEvent =
   | { type: 'stage2-rejected'; receipt: RejectedReceipt }
   | {
       type: 'stage2-redirect-site-login';
-      reason: LoginRedirectReason;
       targetUrl?: string;
       message?: string;
     }
@@ -332,7 +318,7 @@ type LoginAttemptEvent =
   | { type: 'browser-otp-prepare-failed'; message: string; fallbackToForm?: boolean }
   | { type: 'browser-otp-preflight-challenge' | 'browser-otp-continue' }
   | { type: 'browser-otp-redirected' }
-  | { type: 'browser-otp-uncertain'; reason?: string; message?: string }
+  | { type: 'browser-otp-uncertain'; reason?: string }
   | { type: 'browser-otp-rejected'; message: string }
   | { type: 'open-site-login-webview' }
   | { type: 'site-login-webview-login-cleared' }
@@ -347,9 +333,7 @@ type LoginAttemptEvent =
   | { type: 'verify-resolved'; reconciled: AccountReconcileResult; reopenError?: string }
   | { type: 'confirm-ambiguous-account'; needsSessionInit?: boolean };
 
-export type CustomLoginEvent = { sessionId: string } & (
-  LoginSessionEvent | ({ attemptId: string } & LoginAttemptEvent)
-);
+type CustomLoginEvent = { sessionId: string } & (LoginSessionEvent | ({ attemptId: string } & LoginAttemptEvent));
 
 type CreateCustomLoginStateOptions = {
   sessionId: string;
@@ -403,34 +387,15 @@ export function createUnknownAuthBaseline(site: SessionSite): InitialAuthBaselin
   };
 }
 
-export function createInitialAuthBaseline(
-  snapshot: Pick<
-    AccountSessionSnapshot,
-    'site' | 'status' | 'identityTrust' | 'currentUser' | 'handoffPending' | 'logoutPending' | 'restoreFailed'
-  >
-): InitialAuthBaseline {
-  const normalizedSnapshot: AccountSessionSnapshot = {
+export function createInitialAuthBaseline(snapshot: AccountSessionAccessInput): InitialAuthBaseline {
+  const access = accountSessionAccess(snapshot);
+  const user = snapshot.status === 'logged-in' ? validUserForSite(snapshot.site, snapshot.currentUser) : undefined;
+  return {
     site: snapshot.site,
     status: snapshot.status,
-    cookieSummary: [],
-    isVerifying: false,
-    identityTrust: snapshot.identityTrust,
-    handoffPending: snapshot.handoffPending,
-    logoutPending: snapshot.logoutPending,
-    restoreFailed: snapshot.restoreFailed,
-    ...(snapshot.currentUser ? { currentUser: snapshot.currentUser } : {})
-  };
-  const access = accountSessionAccess(normalizedSnapshot);
-  const user =
-    normalizedSnapshot.status === 'logged-in'
-      ? validUserForSite(normalizedSnapshot.site, normalizedSnapshot.currentUser)
-      : undefined;
-  return {
-    site: normalizedSnapshot.site,
-    status: normalizedSnapshot.status,
     identityTrust: access.identityTrust,
     identityKey: access.identityKey,
-    ...(user ? { userId: user.id, username: user.username } : {})
+    ...(user ? { userId: user.id } : {})
   };
 }
 
@@ -441,7 +406,6 @@ export function normalizeInitialAuthBaseline(value: unknown, expectedSite: Sessi
   if (!record.status || !VALID_SESSION_STATUSES.has(record.status)) return null;
   if (!record.identityTrust || !VALID_IDENTITY_TRUSTS.has(record.identityTrust)) return null;
   const userId = trimNonEmpty(record.userId);
-  const username = trimNonEmpty(record.username);
   const authenticated = record.status === 'logged-in' && Boolean(userId);
   const identityKey = authenticated ? `${expectedSite}:${userId}` : `${expectedSite}:anonymous`;
   if (
@@ -460,8 +424,7 @@ export function normalizeInitialAuthBaseline(value: unknown, expectedSite: Sessi
     status: record.status,
     identityTrust,
     identityKey,
-    ...(authenticated && userId ? { userId } : {}),
-    ...(authenticated && username ? { username } : {})
+    ...(authenticated && userId ? { userId } : {})
   };
 }
 
@@ -509,15 +472,8 @@ export function evaluateLoginOutcome(
   receipt: LoginSubmissionReceipt | null | undefined,
   reconciled: AccountReconcileResult
 ): LoginOutcomeEvaluation {
-  const previousUserId = baseline?.status === 'logged-in' ? trimNonEmpty(baseline.userId) : undefined;
-  const previousUsername = baseline?.status === 'logged-in' ? trimNonEmpty(baseline.username) : undefined;
-  const previousMeta = {
-    ...(previousUserId ? { previousUserId } : {}),
-    ...(previousUsername ? { previousUsername } : {})
-  };
-
   function unconfirmed(reason: string): LoginOutcomeEvaluation {
-    return { kind: 'unconfirmed', confirmed: false, reason, ...previousMeta };
+    return { kind: 'unconfirmed', confirmed: false, reason };
   }
 
   if (reconciled.status === 'unknown') return unconfirmed(reconciled.error);
@@ -531,8 +487,7 @@ export function evaluateLoginOutcome(
   if (session.status !== 'logged-in' || !actualUser) {
     return {
       kind: 'still-logged-out',
-      confirmed: false,
-      ...previousMeta
+      confirmed: false
     };
   }
 
@@ -544,8 +499,7 @@ export function evaluateLoginOutcome(
       kind: 'unconfirmed',
       confirmed: false,
       actualUser,
-      reason: receipt.kind === 'discourse-session' ? 'discourse-session-mismatch' : 'credential-receipt-mismatch',
-      ...previousMeta
+      reason: receipt.kind === 'discourse-session' ? 'discourse-session-mismatch' : 'credential-receipt-mismatch'
     };
   }
 
@@ -558,25 +512,25 @@ export function evaluateLoginOutcome(
   }
 
   const confirmedPreviousId =
-    baseline?.status === 'logged-in' && baseline.identityTrust === 'confirmed' ? previousUserId : undefined;
+    baseline?.status === 'logged-in' && baseline.identityTrust === 'confirmed'
+      ? trimNonEmpty(baseline.userId)
+      : undefined;
   if (confirmedPreviousId && actualUser.id !== confirmedPreviousId) {
-    return { kind: 'confirmed-switch', confirmed: true, actualUser, ...previousMeta };
+    return { kind: 'confirmed-switch', confirmed: true, actualUser };
   }
 
   if (matchesTargetIdentityReceipt(receipt, actualUser)) {
     return {
       kind: confirmedPreviousId ? 'confirmed-reauth' : 'confirmed-login',
       confirmed: true,
-      actualUser,
-      ...previousMeta
+      actualUser
     };
   }
 
   return {
     kind: confirmedPreviousId ? 'still-previous-account' : 'ambiguous-baseline-account',
     confirmed: false,
-    actualUser,
-    ...previousMeta
+    actualUser
   };
 }
 
@@ -619,7 +573,7 @@ export function getCustomLoginInlineProvider(
   return site === 'nodeseek' || (site === 'yaohuo' && yaohuoEngine === 'cloudflare') ? 'turnstile' : null;
 }
 
-export function getCustomLoginPopupProvider(
+function getCustomLoginPopupProvider(
   site: CustomLoginSite,
   yaohuoEngine: YaohuoCaptchaEngine
 ): Exclude<Stage1CaptchaProvider, 'turnstile'> | null {
@@ -639,8 +593,8 @@ export function getCustomLoginPrimaryButtonLabel(state: CustomLoginState): strin
   return '登录';
 }
 
-export function isCustomLoginAttemptCurrent(state: CustomLoginState, sessionId: string, attemptId?: string): boolean {
-  return state.sessionId === sessionId && (attemptId === undefined || state.attemptId === attemptId);
+export function isCustomLoginAttemptCurrent(state: CustomLoginState, sessionId: string, attemptId: string): boolean {
+  return state.sessionId === sessionId && state.attemptId === attemptId;
 }
 
 export function awaitsBrowserOtpCallback(
@@ -651,32 +605,12 @@ export function awaitsBrowserOtpCallback(
 
 export function createCustomLoginState(options: CreateCustomLoginStateOptions): CustomLoginState {
   const { sessionId, site, entryMode, baseline } = options;
-  const normalizedBaseline =
-    baseline.site === site
-      ? {
-          ...baseline,
-          identityKey:
-            baseline.identityKey ||
-            accountSessionIdentityKey({
-              site,
-              status: baseline.status,
-              currentUser:
-                baseline.status === 'logged-in' && baseline.userId
-                  ? {
-                      source: site,
-                      id: baseline.userId,
-                      username: baseline.username || baseline.userId,
-                      url: ''
-                    }
-                  : undefined
-            })
-        }
-      : createUnknownAuthBaseline(site);
+
   const initial: CustomLoginBaseState = {
     sessionId,
     site,
     entryMode,
-    baseline: normalizedBaseline,
+    baseline: baseline.site === site ? { ...baseline } : createUnknownAuthBaseline(site),
     yaohuoEngine: 'cloudflare',
     inlineCaptchaGeneration: 1,
     attemptId: null,
@@ -748,7 +682,6 @@ function toSiteLoginWebView(
   state: CustomLoginBaseState,
   options: {
     attemptId: string;
-    webViewReason: SiteLoginWebViewReason;
     targetUrl?: string;
     notice?: CustomLoginNotice | null;
     lastOutcome?: LoginOutcomeEvaluation | null;
@@ -758,7 +691,6 @@ function toSiteLoginWebView(
     ...baseFields(state),
     phase: 'site_login_webview',
     attemptId: options.attemptId,
-    webViewReason: options.webViewReason,
     ...(options.targetUrl ? { targetUrl: options.targetUrl } : {}),
     ...(options.notice !== undefined ? { notice: options.notice } : {}),
     ...(options.lastOutcome !== undefined ? { lastOutcome: options.lastOutcome } : {})
@@ -848,6 +780,13 @@ function matchesEventAttempt(state: CustomLoginState, event: CustomLoginEvent) {
   return 'attemptId' in event && Boolean(event.attemptId) && state.attemptId === event.attemptId;
 }
 
+function expiredCaptcha(state: CustomLoginState) {
+  return toCustomForm(state, {
+    bumpInlineGeneration: true,
+    notice: { tone: 'warning', message: '上次人机验证已过期，请重新验证。' }
+  });
+}
+
 export function reduceCustomLoginState(state: CustomLoginState, event: CustomLoginEvent): CustomLoginState {
   if (event.sessionId !== state.sessionId) return state;
 
@@ -867,12 +806,9 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     return {
       ...baseFields(state),
       phase: 'cancelled',
-      attemptId: null,
-      ...(event.reason ? { cancelReason: event.reason } : {})
+      attemptId: null
     };
   }
-
-  if (event.type === 'dismiss-notice') return state.notice ? { ...state, notice: null } : state;
 
   if (event.type === 'retry-ambiguous-account') {
     if (state.phase !== 'custom_form' || state.lastOutcome?.kind !== 'ambiguous-baseline-account') return state;
@@ -886,7 +822,6 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     const fromForm = state.phase === 'custom_form';
     return toSiteLoginWebView(state, {
       attemptId,
-      webViewReason: fromForm ? 'user-fallback' : 'two-factor-fallback',
       notice: null,
       lastOutcome: fromForm ? null : state.lastOutcome
     });
@@ -1066,6 +1001,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
 
     case 'clean_submit_stage2': {
       if (!matchesEventAttempt(state, event)) return state;
+      if (event.type === 'stage2-captcha-expired' && !state.submissionDispatched) return expiredCaptcha(state);
       if (event.type === 'stage2-require-2fa') {
         if (event.challenge.site !== state.site) return state;
         return {
@@ -1097,8 +1033,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
                 pendingReceipt: {
                   kind: 'uncertain',
                   site: state.site,
-                  reason: 'cf-challenge',
-                  enteredAccount: state.enteredAccount
+                  reason: 'cf-challenge'
                 },
                 returnPhaseOnUnconfirmed: 'custom_form'
               }
@@ -1115,7 +1050,6 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       if (event.type === 'stage2-redirect-site-login') {
         return toSiteLoginWebView(state, {
           attemptId: state.attemptId,
-          webViewReason: event.reason,
           targetUrl: event.targetUrl,
           notice: event.message ? { tone: 'info', message: event.message } : null
         });
@@ -1242,8 +1176,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         return beginSubmissionVerification(state, {
           kind: 'uncertain',
           site: 'linuxdo',
-          ...(event.reason ? { reason: event.reason } : {}),
-          ...(event.message ? { message: event.message } : {})
+          ...(event.reason ? { reason: event.reason } : {})
         });
       }
       if (event.type === 'browser-otp-rejected') {
@@ -1266,12 +1199,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       if (!matchesEventAttempt(state, event)) return state;
       const next = state.continuation;
       if (event.type === 'continue-after-challenge' && (next.kind === 'submit' || next.kind === 'two-factor')) {
-        if (event.expired) {
-          return toCustomForm(state, {
-            bumpInlineGeneration: true,
-            notice: { tone: 'warning', message: '上次人机验证已过期，请重新验证。' }
-          });
-        }
+        if (event.expired) return expiredCaptcha(state);
         if (next.kind === 'two-factor') {
           return {
             ...baseFields(state),
@@ -1451,7 +1379,6 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       ) {
         return toSiteLoginWebView(state, {
           attemptId: state.attemptId,
-          webViewReason: needsYaohuoVerification ? 'yaohuo-risk' : 'user-fallback',
           notice,
           lastOutcome: outcome
         });

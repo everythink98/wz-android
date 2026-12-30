@@ -7,7 +7,6 @@ import {
   loggedInSession,
   anonymousSessions,
   loggedInSessions,
-  loggedInYaohuoSessions,
   firstSearchPage,
   ordinaryErrorPage,
   mockSearchTopics,
@@ -34,11 +33,15 @@ import { createSiteSessionStates, projectTestAccountSessions } from '../../helpe
 import { describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
-import { useLayoutEffect } from 'react';
 import { useSearchCandidateQueries } from '@/features/search/DiscourseFilterPickers';
 import { useSearchController } from '@/features/search/useSearchController';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
-import { DEFAULT_SEARCH_FILTERS, type SearchFilterState } from '@/domain/forum/searchFilters';
+import { searchLinuxDoSemantic } from '@/sources/linuxdo/search';
+import { searchTopics as readSearchPage } from '@/sources/searchRead';
+import {
+  buildDiscourseSearchQuery,
+  DEFAULT_SEARCH_FILTERS,
+  type SearchFilterState
+} from '@/domain/forum/searchFilters';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import type { SearchResponse, Source, Topic } from '@/domain/forum/models';
@@ -113,16 +116,17 @@ async function resetNodeSeekDuringSearch(hook: SearchHook) {
   expect(hook.result.current.searchBusy).toBe(true);
 }
 
-type PageFailure = Pick<Parameters<typeof waitForFirstGroup>[2], 'error' | 'retainedResults'>;
-
-async function expectSecondPageRetry(failure: SearchResponse | Error, expected: PageFailure) {
+async function expectSecondPageRetry(
+  failure: SearchResponse | Error,
+  error: Parameters<typeof waitForFirstGroup>[2]['error']
+) {
   const searchTopics = mockSearchTopics().mockResolvedValueOnce(firstSearchPage([standardTopic]));
   if (failure instanceof Error) searchTopics.mockRejectedValueOnce(failure);
   else searchTopics.mockResolvedValueOnce(failure);
   searchTopics.mockResolvedValueOnce(lastTopicPage([topicFor('linuxdo', '2', { title: '普通第二页' })]));
   const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
   const settledItems = await loadFirstPageAndMore(hook, 'linuxdo');
-  await waitForFirstGroup(hook, ['1'], { ...expected, hasMore: true, loadingMore: false, nextPage: 2 });
+  await waitForFirstGroup(hook, ['1'], { error, hasMore: true, loadingMore: false, nextPage: 2 });
   expect(hook.result.current.searchGroups[0]?.items).toBe(settledItems);
 
   await loadMore(hook, 'linuxdo', 2);
@@ -146,21 +150,70 @@ function semanticFinishOutcomes(recordedEvents: DiagnosticEvents) {
 describe('search controller', () => {
   setupSearchController();
 
-  it('does not open Google from a queued search submission after leaving Search', async () => {
-    let active = true;
+  it.each(['before render', 'after render'] as const)(
+    'does not turn an authenticated draft into a Google search when the session ends %s',
+    async (timing) => {
+      let sessions = loggedInSessions;
+      const { hook, searchTopics, onOpenExternalSearch } = await renderSearch({
+        enabledSearchSources: ['linuxdo'],
+        getSessionViewModels: () => sessions
+      });
+      await prepareSearch(hook, 'draft', 'linuxdo');
+      const queuedSubmit = hook.result.current.runSearch;
+      sessions = anonymousSessions;
+      if (timing === 'after render') await hook.rerender(undefined);
+
+      await actAndWait(() => expect(queuedSubmit()).resolves.toBe('stale'));
+      expectNoCalls({ onOpenExternalSearch, searchTopics });
+      expect(hook.result.current.recentSearches).toEqual([]);
+      expect(hook.result.current.submittedSearchQuery).toBe('');
+
+      if (timing === 'before render') await hook.rerender(undefined);
+      await runSearch(hook);
+      expect(onOpenExternalSearch).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('revokes queued text and history submissions on an edit or source change, even after switching back', async () => {
     const { hook, searchTopics, onOpenExternalSearch } = await renderSearch({
-      categories: EMPTY_CATEGORIES,
-      enabledSearchSources: ['linuxdo'],
-      getActive: () => active,
+      enabledSearchSources: ['linuxdo', 'v2ex'],
       sessionViewModels: anonymousSessions
     });
-    const queuedSubmit = hook.result.current.runSearch;
-    active = false;
-    await hook.rerender(undefined);
+    await prepareSearch(hook, 'old', 'linuxdo');
+    const beforeEdit = hook.result.current.runSearch;
+    await prepareSearch(hook, 'new');
+    await actAndWait(() => expect(beforeEdit()).resolves.toBe('stale'));
+    const beforeSwitch = hook.result.current.runSearch;
+    await setSearchSource(hook, 'v2ex');
+    await actAndWait(() => expect(beforeSwitch()).resolves.toBe('stale'));
+    await setSearchSource(hook, 'linuxdo');
+    await actAndWait(() => expect(beforeSwitch({ query: 'history' })).resolves.toBe('stale'));
 
-    await actAndWait(() => queuedSubmit({ query: 'candidate', source: 'linuxdo' }));
     expectNoCalls({ onOpenExternalSearch, searchTopics });
+    expect(hook.result.current.searchQuery).toBe('new');
     expect(hook.result.current.recentSearches).toEqual([]);
+    expect(hook.result.current.submittedSearchQuery).toBe('');
+    await runSearch(hook, { query: 'history' });
+    expect(onOpenExternalSearch).toHaveBeenCalledWith('https://www.google.com/search?q=site%3Alinux.do+history');
+  });
+
+  it('only reopens an external search from the active results and session', async () => {
+    let sessions = anonymousSessions;
+    const { hook, onOpenExternalSearch } = await renderSearch({
+      enabledSearchSources: ['linuxdo'],
+      getSessionViewModels: () => sessions
+    });
+    await runSearch(hook, { query: 'first', source: 'all' });
+    const url = hook.result.current.searchGroups[0]!.externalSearchUrl!;
+    const open = hook.result.current.openExternalResult;
+    open(url);
+    expect(onOpenExternalSearch).toHaveBeenCalledTimes(1);
+    sessions = loggedInSessions;
+    open(url);
+    sessions = anonymousSessions;
+    await prepareSearch(hook, 'replacement');
+    open(url);
+    expect(onOpenExternalSearch).toHaveBeenCalledTimes(1);
   });
 
   it('does not carry a queued next-page event into a new search', async () => {
@@ -183,79 +236,6 @@ describe('search controller', () => {
       ['first', 1],
       ['second', 1]
     ]);
-  });
-
-  it('commits an edited draft and its invalidated submission together', async () => {
-    const commits: string[][] = [];
-    const { hook, searchTopics } = await renderSearch({
-      categories: EMPTY_CATEGORIES,
-      enabledSearchSources: ['v2ex'],
-      searchTopics: async () => lastTopicPage([standardTopic]),
-      onRender: ({ searchQuery, submittedSearchQuery }) => {
-        useLayoutEffect(() => {
-          commits.push([searchQuery, submittedSearchQuery]);
-        }, [searchQuery, submittedSearchQuery]);
-      }
-    });
-    await runSearch(hook, { query: 'initial', source: 'v2ex' });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.items.length).toBe(1));
-    commits.length = 0;
-    await act(() => hook.result.current.setSearchQuery('initial '));
-    await act(() => hook.result.current.setSearchQuery('initials'));
-    expect(commits).toEqual([
-      ['initial ', 'initial'],
-      ['initials', '']
-    ]);
-    expect(searchTopics).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps the first search submit enabled before any Query has started', async () => {
-    const { hook, searchTopics } = await renderSearch({ searchTopics: async () => lastTopicPage([standardTopic]) });
-
-    expect(hook.result.current.searchBusy).toBe(false);
-    await prepareSearch(hook, 'codex', 'linuxdo');
-    await runSearch(hook);
-
-    await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
-  });
-
-  it('refreshes an explicitly resubmitted warm search after a different query', async () => {
-    let version = 0;
-    const { hook, searchTopics } = await renderSearch({
-      searchTopics: async ({ query }) => lastTopicPage([{ ...standardTopic, title: `${query}-${++version}` }])
-    });
-    for (const [index, query] of ['alpha', 'beta', 'alpha', 'alpha'].entries()) {
-      await runSearch(hook, { source: 'linuxdo', query });
-      await waitFor(() => expect(hook.result.current.searchGroups[0]?.items[0]?.title).toBe(`${query}-${index + 1}`));
-    }
-    expect(searchTopics).toHaveBeenCalledTimes(4);
-  });
-
-  it('creates aggregate preview queries only after the first search is submitted', async () => {
-    const { hook, searchTopics } = await renderSearch({
-      searchTopics: async ({ source }) => lastTopicPage(source === 'linuxdo' ? [standardTopic] : []),
-      sessionViewModels: loggedInYaohuoSessions
-    });
-    const aggregatePreviewQueries = appQueryClient
-      .getQueryCache()
-      .getAll()
-      .filter(({ queryKey }) => {
-        const details = queryKey[3];
-        return (
-          queryKey[2] === 'search' &&
-          typeof details === 'object' &&
-          details !== null &&
-          'lane' in details &&
-          details.lane === 'preview'
-        );
-      });
-    expect(aggregatePreviewQueries.map(({ queryKey }) => queryKey[1])).toEqual([]);
-
-    await runSearch(hook, { query: 'codex', source: 'all' });
-
-    await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
-    await waitFor(() => expect(groupOf(hook, 'linuxdo')?.items).toEqual([standardTopic]));
   });
 
   it('exposes a same-key source refetch as busy until the replacement settles', async () => {
@@ -284,26 +264,6 @@ describe('search controller', () => {
       expect(hook.result.current.searchBusy).toBe(false);
       expect(hook.result.current.searchGroups[0]?.loading).toBe(false);
     });
-  });
-
-  it('does not open an action panel for a result whose input was just replaced', async () => {
-    const pending = Promise.withResolvers<SearchResponse>();
-    const { hook, searchTopics, showNodeSeekVerification } = await renderSearch({
-      searchTopics: async () => pending.promise
-    });
-    await prepareSearch(hook, 'old query', 'nodeseek');
-    await runSearch(hook, { query: 'old query', source: 'nodeseek' });
-    await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
-
-    await act(async () => {
-      hook.result.current.setSearchQuery('replacement');
-      pending.resolve(verificationRequiredPage('nodeseek', '旧请求需要验证'));
-      await pending.promise;
-    });
-    await actAndWait(() => Promise.resolve());
-
-    expect(hook.result.current.searchQuery).toBe('replacement');
-    expect(showNodeSeekVerification).not.toHaveBeenCalled();
   });
 
   it('exposes anonymous linux.do and NodeSeek searches without starting gateway transport', async () => {
@@ -340,7 +300,7 @@ describe('search controller', () => {
       .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
       .mockImplementation(async () => restartedSearch.promise);
     let sessionViewModels = loggedInSessions;
-    const { hook, showLinuxDoVerification } = await renderSearch({
+    const { hook, requestReadVerification } = await renderSearch({
       searchTopics,
       getSessionViewModels: () => sessionViewModels,
       preserveGatewayReadPlan: true
@@ -348,8 +308,9 @@ describe('search controller', () => {
     await prepareSearch(hook, 'codex', 'linuxdo');
 
     await runSearch(hook, { query: 'codex', source: 'linuxdo' });
-    await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
-    const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
+    await waitFor(() => expect(requestReadVerification).toHaveBeenCalledTimes(1));
+    const [site, , recovery] = requestReadVerification.mock.calls[0];
+    expect(site).toBe('linuxdo');
 
     sessionViewModels = projectTestAccountSessions(
       createSiteSessionStates({
@@ -361,7 +322,7 @@ describe('search controller', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    expect(appQueryClient.getQueryCache().find({ queryKey: recovery.queryKey, exact: true })?.isActive()).toBe(true);
+    expect(recovery.isCurrent()).toBe(true);
     expect(searchTopics).toHaveBeenCalledTimes(1);
   });
 
@@ -370,16 +331,14 @@ describe('search controller', () => {
     let requestSignal: AbortSignal | undefined;
     let active = true;
     let sessionEpochs = initialForumSessionEpochs;
-    const { hook, searchTopics, showLinuxDoVerification, showNodeSeekVerification, showYaohuoLogin } =
-      await renderSearch({
-        searchTopics: async (options) => {
-          requestSignal = options.signal;
-          return pendingSearch.promise;
-        },
-        getActive: () => active,
-        getSessionEpochs: () => sessionEpochs,
-        preserveGatewayReadPlan: true
-      });
+    const { hook, searchTopics, requestReadVerification, showYaohuoLogin } = await renderSearch({
+      searchTopics: async (options) => {
+        requestSignal = options.signal;
+        return pendingSearch.promise;
+      },
+      getActive: () => active,
+      getSessionEpochs: () => sessionEpochs
+    });
     await prepareSearch(hook, 'codex', 'linuxdo');
     await runSearch(hook, { query: 'codex', source: 'linuxdo' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
@@ -391,31 +350,7 @@ describe('search controller', () => {
     await resolveDeferred(pendingSearch, verificationRequiredPage('linuxdo', '离开页面后的旧请求'));
 
     expect(searchTopics).toHaveBeenCalledTimes(1);
-    expectNoCalls({ showLinuxDoVerification, showNodeSeekVerification, showYaohuoLogin });
-  });
-
-  it('pauses an in-flight AI read while verification is open and resumes it after closing', async () => {
-    const { fn: searchSemanticTopics, signals: aiSignals } = abortFirstCallThen(lastTopicPage([aiOnlyTopic]));
-    let linuxDoVerificationActive = false;
-    const { hook } = await renderSearch({
-      searchTopics: async () => lastTopicPage([standardTopic]),
-      searchSemanticTopics,
-      getLinuxDoVerificationActive: () => linuxDoVerificationActive
-    });
-    await prepareSearch(hook, 'codex', 'linuxdo');
-    await runSearch(hook, { query: 'codex', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
-    await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(1));
-
-    linuxDoVerificationActive = true;
-    await hook.rerender(undefined);
-    await waitFor(() => expect(aiSignals[0]?.aborted).toBe(true));
-    expect(hook.result.current.searchCandidateRequestsEnabled).toBe(false);
-    expect(searchSemanticTopics).toHaveBeenCalledTimes(1);
-
-    linuxDoVerificationActive = false;
-    await hook.rerender(undefined);
-    await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(2));
-    expect(hook.result.current.searchCandidateRequestsEnabled).toBe(true);
+    expectNoCalls({ requestReadVerification, showYaohuoLogin });
   });
 
   it('cancels candidate reads while verification is open and resumes the current request after closing', async () => {
@@ -446,41 +381,71 @@ describe('search controller', () => {
     await waitFor(() => expect(searchDiscourseTags).toHaveBeenCalledTimes(2));
   });
 
-  it('uses inline status instead of success notifications for search and pagination', async () => {
-    const searchTopics = mockSearchTopics()
-      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockResolvedValueOnce(lastTopicPage([topicFor('linuxdo', '2')]));
-    const { hook, notify } = await renderSearch({ searchTopics, bareSemantic: true });
-    await loadFirstPageAndMore(hook, 'linuxdo', 'codex', LINUXDO_LATEST_FILTERS);
+  it('keeps the submitted linux.do date and AI opt-out across UTC midnight until the next submit', async () => {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-24T23:59:59Z'));
+    try {
+      const { hook, searchTopics, searchSemanticTopics } = await renderSearch({
+        searchTopics: async () => ORDINARY_EMPTY_PAGE,
+        searchSemanticTopics: async () => lastTopicPage([aiOnlyTopic])
+      });
+      const filter = { ...LINUXDO_RELEVANCE_FILTERS.linuxdo, timeRange: 'day' as const };
+      await prepareSearch(hook, 'database', 'linuxdo');
+      await act(() => hook.result.current.applySearchFilter('linuxdo', filter));
+      await runSearch(hook);
+      await waitFor(() => expect(hook.result.current.linuxDoAiState.enabled).toBe(true));
+      await act(() => hook.result.current.toggleLinuxDoAiSearch());
 
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toHaveLength(2));
-    expect(notify).not.toHaveBeenCalled();
+      clock.mockReturnValue(Date.parse('2026-12-25T00:00:01Z'));
+      await hook.rerender(undefined);
+      await act(() => hook.result.current.applySearchFilter('linuxdo', { ...filter }));
+      expect(hook.result.current.linuxDoAiState).toMatchObject({ status: 'ready', enabled: false });
+      expect(hook.result.current.searchFilters.linuxdo).toEqual(filter);
+      expectCalledOnce({ searchTopics, searchSemanticTopics });
+
+      await runSearch(hook);
+      await waitFor(() => expect(hook.result.current.linuxDoAiState.enabled).toBe(true));
+      const expected = ['database after:2026-12-23', 'database after:2026-12-24'];
+      expect(searchSemanticTopics.mock.calls.map(([request]) => request.query)).toEqual(expected);
+      expect(
+        searchTopics.mock.calls.map(([request]) => {
+          if (request.filter?.source !== 'linuxdo') throw new Error('Expected a linux.do filter');
+          return buildDiscourseSearchQuery(request.query, request.filter);
+        })
+      ).toEqual(expected);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
-  it('submits a query override with the current source and stores one recent entry', async () => {
-    const searchTopics = mockSearchTopics().mockResolvedValue(lastTopicPage([standardTopic]));
-    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
-    await setSearchSource(hook, 'linuxdo');
-    await waitFor(() => expect(hook.result.current.searchSource).toBe('linuxdo'));
-    await act(async () => {
-      hook.result.current.applySearchFilter('linuxdo', LINUXDO_LATEST_FILTERS.linuxdo);
+  it('applies exclusion and title filters before counting or showing AI matches', async () => {
+    const match = { ...aiOnlyTopic, title: 'Database tips' };
+    const related = [
+      match,
+      { ...match, id: 'excluded', title: 'Database MySQL' },
+      { ...match, id: 'author', authorId: 'mysql' },
+      { ...match, id: 'body', title: 'Other topic', excerpt: 'Database' },
+      { ...match, id: 'missing', title: '' }
+    ];
+    const { hook, searchSemanticTopics } = await renderSearch({
+      searchTopics: async () => ORDINARY_EMPTY_PAGE,
+      searchSemanticTopics: async () => lastTopicPage(related)
     });
-
-    await runSearch(hook, { query: 'history query' });
-    await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
-    await runSearch(hook, { query: 'history query' });
-    await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(2));
-
-    expect(hook.result.current.searchQuery).toBe('history query');
-    expect(hook.result.current.recentSearches).toEqual(['history query']);
-    expect(searchTopics).toHaveBeenCalledTimes(2);
-    expect(searchTopics.mock.calls[0]?.[0]).toEqual(
-      expect.objectContaining({
-        query: 'history query',
-        source: 'linuxdo',
-        filter: expect.objectContaining({ order: 'latest' })
-      })
+    const filters: SearchFilterState = {
+      ...LINUXDO_RELEVANCE_FILTERS,
+      linuxdo: { ...LINUXDO_RELEVANCE_FILTERS.linuxdo, scope: 'title' }
+    };
+    await runSearch(hook, { source: 'linuxdo', filters, query: 'database -MySQL' });
+    await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([match]));
+    expect(hook.result.current.linuxDoAiState).toMatchObject({ status: 'ready', count: 1, enabled: true });
+    await runSearch(hook, { source: 'linuxdo', filters, query: 'database -MySQL -tips' });
+    await waitFor(() =>
+      expect(hook.result.current.linuxDoAiState).toMatchObject({ status: 'empty', count: 0, enabled: false })
     );
+    expect(searchSemanticTopics.mock.calls.map(([request]) => request.query)).toEqual([
+      'database in:title',
+      'database in:title'
+    ]);
+    expect(hook.result.current.searchGroups[0]?.items).toEqual([]);
   });
 
   it('runs AI in parallel, caches it behind the switch, and keeps it after standard pagination', async () => {
@@ -545,37 +510,6 @@ describe('search controller', () => {
     );
     expect(JSON.stringify(recordedEvents)).not.toContain('人工智能');
     expect(JSON.stringify(recordedEvents)).not.toContain('快问快答');
-  });
-
-  it('awaits both first-page reads on a repeat and restores the default after a manual opt-out', async () => {
-    const nextOrdinary = Promise.withResolvers<SearchResponse>();
-    const searchTopics = mockSearchTopics()
-      .mockResolvedValueOnce(ORDINARY_EMPTY_PAGE)
-      .mockImplementationOnce(() => nextOrdinary.promise);
-    const nextRelated = { ...aiOnlyTopic, id: 'new-related' };
-    const searchSemanticTopics = mockSemanticTopics()
-      .mockResolvedValueOnce({ items: [aiOnlyTopic], errors: {}, hasMore: false })
-      .mockResolvedValueOnce({ items: [nextRelated], errors: {}, hasMore: false });
-    const { hook } = await renderSearch({ searchSemanticTopics, searchTopics });
-    const submit = () => hook.result.current.runSearch({ source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
-    await prepareSearch(hook, 'repeat with related results', 'linuxdo');
-    try {
-      await act(submit);
-      await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([aiOnlyTopic]));
-      await act(() => hook.result.current.toggleLinuxDoAiSearch());
-      await act(() => hook.result.current.applySearchFilter('linuxdo', { ...LINUXDO_RELEVANCE_FILTERS.linuxdo }));
-      expect(hook.result.current.searchGroups[0]?.items).toEqual([]);
-      expect(searchSemanticTopics).toHaveBeenCalledTimes(1);
-
-      await act(submit);
-      await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(2));
-      await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
-      expect(hook.result.current.searchGroups[0]?.items).toEqual([]);
-      expect(hook.result.current.linuxDoAiState.enabled).toBe(false);
-    } finally {
-      await resolveDeferred(nextOrdinary, ORDINARY_EMPTY_PAGE);
-    }
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([nextRelated]));
   });
 
   it.each(['filters', 'session epoch', 'read plan'] as const)(
@@ -672,9 +606,6 @@ describe('search controller', () => {
     }
   );
 
-  it('preserves the failed page cursor and retries that page', () =>
-    expectSecondPageRetry(new Error('第二页请求失败'), { error: expect.any(String) }));
-
   it('keeps cached pages after a failed first-page refresh and retries the first page', async () => {
     const secondPageTopic = topicFor('linuxdo', '2', { title: '第二页' });
     let requestCount = 0;
@@ -703,50 +634,12 @@ describe('search controller', () => {
     const partialTopic = topicFor('linuxdo', 'partial-2', { title: '失败页的非权威条目' });
     await expectSecondPageRetry(
       ordinaryErrorPage('linuxdo', '第二页只返回了部分结果', { items: [partialTopic], hasMore: true, nextPage: 3 }),
-      { error: '第二页只返回了部分结果' }
+      '第二页只返回了部分结果'
     );
   });
 
   it('treats a parse-empty search page as retryable instead of advancing the cursor', () =>
-    expectSecondPageRetry(parseEmptyPage(3), {
-      error: expect.stringContaining('无法解析'),
-      retainedResults: { retryPage: 2 }
-    }));
-
-  it('preserves existing results when a whole-source retry parses empty', async () => {
-    const searchTopics = mockSearchTopics()
-      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockResolvedValueOnce(parseEmptyPage(2));
-    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
-    await prepareSearch(hook, 'codex', 'linuxdo');
-    await runSearch(hook, { query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([standardTopic]));
-
-    await retrySource(hook, 'linuxdo');
-
-    await waitForFirstGroup(hook, ['1'], {
-      error: expect.stringContaining('无法解析'),
-      hasMore: true,
-      retainedResults: { retryPage: null },
-      nextPage: 2
-    });
-  });
-
-  it('keeps a first-page partial failure on the whole-source retry path', async () => {
-    const { hook } = await renderSearch({
-      bareSemantic: true,
-      searchTopics: async () =>
-        ordinaryErrorPage('linuxdo', '首屏部分失败', { items: [standardTopic], hasMore: true, nextPage: 2 })
-    });
-    await prepareSearch(hook, 'codex', 'linuxdo');
-    await runSearch(hook, { query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
-
-    await waitForFirstGroup(hook, ['1'], {
-      error: '首屏部分失败',
-      hasMore: false,
-      nextPage: null
-    });
-  });
+    expectSecondPageRetry(parseEmptyPage(3), expect.stringContaining('无法解析')));
 
   it.each([false, true])('retries the original NodeSeek page across an auth handoff: %s', async (useAuthHandoff) => {
     let sessionTransitionPending = false;
@@ -758,7 +651,7 @@ describe('search controller', () => {
       .mockResolvedValueOnce(verificationRequiredPage('nodeseek', 'NodeSeek 需要验证'))
       .mockResolvedValueOnce(verificationRequiredPage('nodeseek', 'NodeSeek 仍需验证'))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const { hook, showNodeSeekVerification: onVerificationRequired } = await renderSearch({
+    const { hook, requestReadVerification } = await renderSearch({
       searchTopics,
       bareSemantic: true,
       categories: EMPTY_CATEGORIES,
@@ -773,9 +666,10 @@ describe('search controller', () => {
       hasMore: true,
       nextPage: 2
     });
-    await waitFor(() => expect(onVerificationRequired).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(requestReadVerification).toHaveBeenCalledTimes(1));
 
-    const recovery = onVerificationRequired.mock.calls[0]?.[1];
+    const [site, , recovery] = requestReadVerification.mock.calls[0];
+    expect(site).toBe('nodeseek');
     if (useAuthHandoff) {
       sessionTransitionPending = true;
       await act(async () => hook.rerender(undefined));
@@ -783,8 +677,8 @@ describe('search controller', () => {
       foregroundReadDuringHandoff = true;
     }
     await act(async () => {
-      await expect(recovery?.resume()).resolves.toBe('verification-required');
-      await expect(recovery?.resume()).resolves.toBe('completed');
+      await expect(recovery.resume()).resolves.toBe('verification-required');
+      await expect(recovery.resume()).resolves.toBe('completed');
     });
     if (useAuthHandoff) {
       sessionTransitionPending = false;
@@ -797,7 +691,7 @@ describe('search controller', () => {
     expect(searchTopics.mock.calls.map(([, context]) => context?.plan?.cacheScope)).toEqual(
       Array(4).fill('authenticated:0')
     );
-    expect(onVerificationRequired).toHaveBeenCalledTimes(1);
+    expect(requestReadVerification).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(itemIds(hook)).toEqual(['1', '2']));
   });
 
@@ -833,28 +727,61 @@ describe('search controller', () => {
     }
   });
 
-  it('passes one safe controller trace into each generic candidate gateway read', async () => {
-    const recordedEvents = captureDiagnosticEvents();
-    const { hook, searchTagOptions, searchUserOptions } = await renderSearch({
-      bareSemantic: true,
+  it('[SEARCH-04] offers an AI-only retry for unparseable rows but accepts a truly empty result', async () => {
+    let empty = false;
+    const { hook, searchTopics } = await renderSearch({
       searchTopics: async () => lastTopicPage([standardTopic]),
-      searchTagOptions: async () => [{ name: 'private-tag' }],
-      searchUserOptions: async () => [{ id: '7', username: 'private-user' }]
+      searchSemanticTopics: ({ query }) =>
+        searchLinuxDoSemantic(query, { fetcher: async () => Response.json({ topics: empty ? [] : [null] }) })
     });
+    await prepareSearch(hook, 'android', 'linuxdo');
+    await runSearch(hook, { filters: LINUXDO_RELEVANCE_FILTERS });
+    await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('error'));
+    expect(itemIds(hook)).toEqual(['1']);
+    empty = true;
+    await act(async () => hook.result.current.retryLinuxDoAiSearch());
+    await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('empty'));
+    expect(searchTopics).toHaveBeenCalledTimes(1);
+    expect(itemIds(hook)).toEqual(['1']);
+  });
 
-    await act(async () => {
-      await hook.result.current.searchDiscourseTags({ query: 'private-tag' });
-      await hook.result.current.searchDiscourseUsers({ term: 'private-user' });
+  it.each([5, 50])('[SEARCH-02] delivers all %i linux.do matches before the next server page', async (count) => {
+    let offline = true;
+    const requests: number[] = [];
+    const { hook } = await renderSearch({
+      searchTopics: (input) =>
+        readSearchPage({
+          ...input,
+          discourseAuth: { authenticated: true, userAgent: 'fixture' },
+          fetcher: async (url) => {
+            if (url.endsWith('/session/csrf.json')) return Response.json({});
+            const page = Number(new URL(url).searchParams.get('page'));
+            requests.push(page);
+            if (page === 2 && offline) throw new Error('offline');
+            const rows = Array.from({ length: page === 1 ? count : 1 }, (_, i) => ({
+              id: page === 1 ? i + 1 : count + 1,
+              title: 'android',
+              posts_count: 1,
+              created_at: standardTopic.createdAt
+            }));
+            return Response.json({
+              topics: page === 1 && count === 5 ? [null, ...rows, null] : rows,
+              grouped_search_result: { more_full_page_results: page === 1 }
+            });
+          }
+        })
     });
-
-    for (const [operation, mock] of [
-      ['searchTagOptions', searchTagOptions],
-      ['searchUserOptions', searchUserOptions]
-    ] as const) {
-      expectSingleOperationTrace(recordedEvents, operation, mock.mock.calls[0]?.[1]?.trace?.traceId);
-    }
-    expect(JSON.stringify(recordedEvents)).not.toContain('private-tag');
-    expect(JSON.stringify(recordedEvents)).not.toContain('private-user');
+    await prepareSearch(hook, 'android', 'linuxdo');
+    await runSearch(hook, { filters: LINUXDO_LATEST_FILTERS });
+    const ids = Array.from({ length: count }, (_, i) => String(i + 1));
+    await waitFor(() => expect(itemIds(hook)).toEqual(ids));
+    expect(requests).toEqual([1]);
+    await loadMore(hook, 'linuxdo', 2);
+    await waitForFirstGroup(hook, ids, { error: 'offline', nextPage: 2 });
+    offline = false;
+    await loadMore(hook, 'linuxdo', 2);
+    await waitForFirstGroup(hook, [...ids, String(count + 1)], { hasMore: false, nextPage: null });
+    expect(requests).toEqual([1, 2, 2]);
   });
 
   it('ignores an old AI response after a new query and retries only retryable failures', async () => {
@@ -890,60 +817,6 @@ describe('search controller', () => {
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
     expect(searchSemanticTopics).toHaveBeenCalledTimes(4);
     expect(semanticFinishOutcomes(recordedEvents)).toEqual(['canceled', 'success', 'failure', 'success']);
-  });
-
-  it('shows a single pending AI retry when a cached search failed to refresh', async () => {
-    const result: SearchResponse = lastTopicPage([aiOnlyTopic]);
-    const pending = Promise.withResolvers<SearchResponse>();
-    const searchSemanticTopics = mockSemanticTopics()
-      .mockResolvedValueOnce(result)
-      .mockRejectedValueOnce(new Error('重试'))
-      .mockImplementationOnce(() => pending.promise);
-    const { hook } = await renderSearch({
-      searchSemanticTopics,
-      searchTopics: async () => ({ ...result, items: [standardTopic] })
-    });
-    await prepareSearch(hook, '已有搜索', 'linuxdo');
-    await runSearch(hook, { source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
-    await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
-    await act(async () => hook.result.current.toggleLinuxDoAiSearch());
-    await actAndWait(() => appQueryClient.invalidateQueries({ queryKey: ['forum', 'linuxdo', 'semantic-search'] }));
-    await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('error'));
-    expect(itemIds(hook)).toContain(aiOnlyTopic.id);
-    try {
-      await act(async () => {
-        hook.result.current.retryLinuxDoAiSearch();
-        hook.result.current.retryLinuxDoAiSearch();
-      });
-      expect(searchSemanticTopics).toHaveBeenCalledTimes(3);
-      await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('loading'));
-    } finally {
-      await resolveDeferred(pending, result);
-    }
-    await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
-  });
-
-  it('records a transport rejection caused by Query cancellation as canceled', async () => {
-    const recordedEvents = captureDiagnosticEvents();
-    const searchSemanticTopics = mockSemanticTopics()
-      .mockImplementationOnce(({ signal }) => abortablePromise<SearchResponse>(signal, 'transport aborted'))
-      .mockResolvedValueOnce(lastTopicPage([aiOnlyTopic]));
-    const { hook } = await renderSearch({
-      searchTopics: async () => lastTopicPage([standardTopic]),
-      searchSemanticTopics
-    });
-    await prepareSearch(hook, 'first cancellation', 'linuxdo');
-
-    await runSearch(hook, { query: 'first cancellation', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
-    await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      hook.result.current.setSearchQuery('replacement');
-      await Promise.resolve();
-    });
-    await runSearch(hook, { query: 'replacement', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
-    await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(2));
-
-    expect(semanticFinishOutcomes(recordedEvents)).toEqual(['canceled', 'success']);
   });
 
   it('does not expose or request AI search for latest-order results', async () => {
@@ -997,22 +870,6 @@ describe('search controller', () => {
     expect(reconcileIdentityStatus).toHaveBeenCalledWith('linuxdo');
     expect(searchTopics).toHaveBeenCalledTimes(1);
     expect(hook.result.current.searchGroups[0]?.error).toBeUndefined();
-    expect(onOpenExternalSearch).not.toHaveBeenCalled();
-  });
-
-  it('keeps the original linux.do 429 when account reconciliation confirms the same identity', async () => {
-    const rateLimitMessage = '您执行此操作的次数过多，请稍后再试。';
-    const { hook, reconcileIdentityStatus, onOpenExternalSearch } = await renderSearch({
-      searchTopics: async () => {
-        throw rateLimitError(rateLimitMessage);
-      }
-    });
-
-    await runSearch(hook, { query: 'codex', source: 'linuxdo' });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBe(rateLimitMessage));
-
-    expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1);
-    expect(hook.result.current.searchGroups[0]?.externalSearchUrl).toBeUndefined();
     expect(onOpenExternalSearch).not.toHaveBeenCalled();
   });
 
@@ -1123,29 +980,10 @@ describe('search controller', () => {
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([standardTopic]));
     expect(onOpenExternalSearch).toHaveBeenCalledTimes(1);
-    const readPlanScopes = appQueryClient
-      .getQueryCache()
-      .getAll()
-      .filter(({ queryKey }) => queryKey[0] === 'forum' && queryKey[1] === 'linuxdo' && queryKey[2] === 'search')
-      .map(({ queryKey }) => (queryKey[3] as { readPlanScope?: string }).readPlanScope);
-    expect(readPlanScopes).toEqual(expect.arrayContaining(['public:omit', 'authenticated:0']));
-  });
-
-  it('settles an unknown forum source as an external action inside aggregate search', async () => {
-    const { hook, searchTopics } = await renderSearch({
-      searchTopics: async ({ source }) => lastTopicPage([{ ...standardTopic, source, id: source }]),
-      sessionViewModels: sessionsWithUnknownIdentity('nodeseek')
-    });
-
-    await runSearch(hook, { query: 'aggregate pending', source: 'all' });
-    await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
-
-    expect(searchTopics.mock.calls.map(([request]) => request.source)).toEqual(['v2ex', 'linuxdo']);
-    expect(groupOf(hook, 'nodeseek')).toMatchObject({
-      items: [],
-      settled: true,
-      externalSearchUrl: 'https://www.google.com/search?q=site%3Anodeseek.com+aggregate+pending'
-    });
+    sessionViewModels = sessionsWithUnknownIdentity('linuxdo');
+    await hook.rerender(undefined);
+    await waitFor(() => expect(groupOf(hook, 'linuxdo')?.items).toEqual([]));
+    expect(searchTopics).toHaveBeenCalledTimes(1);
   });
 
   it('settles a timed-out private source and retries identity from all or single-source search', async () => {
@@ -1160,7 +998,7 @@ describe('search controller', () => {
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
     expect(hook.result.current.searchGroups[0]).toMatchObject({
       source: 'yaohuo',
-      error: '登录状态核对失败，请重试',
+      error: '暂时无法确认妖火登录状态',
       loading: false
     });
     expect(hook.result.current.searchGroups[0]?.settled).not.toBe(false);
@@ -1170,30 +1008,12 @@ describe('search controller', () => {
     expect(reconcileIdentityStatus).toHaveBeenLastCalledWith('yaohuo');
 
     await runSearch(hook, { query: 'single terminal', source: 'yaohuo' });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBe('登录状态核对失败，请重试'));
+    await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBe('暂时无法确认妖火登录状态'));
     expect(searchTopics).not.toHaveBeenCalled();
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1);
 
     await retrySource(hook, 'yaohuo');
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(2);
-  });
-
-  it('keeps an unrelated source search in flight when another credential session changes', async () => {
-    const pendingSearch = Promise.withResolvers<SearchResponse>();
-    const { hook, searchTopics } = await renderSearch({ searchTopics: () => pendingSearch.promise });
-
-    await prepareSearch(hook, 'v2ex request', 'v2ex');
-    await act(async () => void hook.result.current.runSearch({ query: 'v2ex request', source: 'v2ex' }));
-    await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
-    await resetNodeSeekDuringSearch(hook);
-
-    await resolveDeferred(pendingSearch, lastTopicPage([standardTopic]));
-
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups).toEqual([
-        expect.objectContaining({ source: 'v2ex', items: [standardTopic], loading: false })
-      ])
-    );
   });
 
   it('lets unaffected aggregate search sources finish when one source session changes', async () => {
@@ -1212,34 +1032,15 @@ describe('search controller', () => {
 
     await act(async () => {
       for (const source of requestSources) {
-        pendingSearches
-          .get(source)!
-          .resolve(lastTopicPage(source === 'nodeseek' ? [] : [{ ...standardTopic, source, id: source }]));
+        pendingSearches.get(source)!.resolve(lastTopicPage(source === 'nodeseek' ? [] : [topicFor(source, source)]));
       }
       await Promise.all([...pendingSearches.values()].map(({ promise }) => promise));
     });
 
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
     expect(hook.result.current.searchGroups.map(({ source }) => source)).toEqual(sources);
-  });
-
-  it.each([
-    { label: 'aggregate', source: 'all' as const, query: 'stable aggregate', expectedCalls: 3 },
-    { label: 'single-source', source: 'v2ex' as const, query: 'stable single', expectedCalls: 1 }
-  ])('keeps settled $label groups stable across an unrelated rerender', async ({ source, query, expectedCalls }) => {
-    const { hook, searchTopics } = await renderSearch({
-      searchTopics: async ({ source: itemSource }) =>
-        lastTopicPage([{ ...standardTopic, source: itemSource, id: `${itemSource}-stable` }])
-    });
-
-    await runSearch(hook, { query, source });
-    await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
-    const searchGroups = hook.result.current.searchGroups;
-
-    await act(async () => hook.rerender({}));
-
-    expect(hook.result.current.searchGroups).toBe(searchGroups);
-    expect(searchTopics).toHaveBeenCalledTimes(expectedCalls);
+    for (const source of ['v2ex', 'linuxdo'] as const)
+      expect(groupOf(hook, source)?.items).toEqual([topicFor(source, source)]);
   });
 
   it('aborts a removed aggregate source without interrupting an enabled source', async () => {
@@ -1260,18 +1061,18 @@ describe('search controller', () => {
 
     await runSearch(hook, { query: 'enabled sources', source: 'all' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(2));
+    const original = requests.get('v2ex')!;
 
     enabledSearchSources = ['v2ex'];
     await hook.rerender({});
 
     await waitFor(() => expect(requests.get('nodeseek')?.signal.aborted).toBe(true));
-    expect(requests.get('v2ex')?.signal.aborted).toBe(false);
-    await resolveDeferred(
-      requests.get('v2ex')!.deferred,
-      lastTopicPage([{ ...standardTopic, source: 'v2ex', id: 'v2ex-enabled' }])
-    );
-
-    await waitFor(() => expect(hook.result.current.searchGroups.map(({ source }) => source)).toEqual(['v2ex']));
+    expect(original.signal.aborted).toBe(false);
+    expect(searchTopics).toHaveBeenCalledTimes(2);
+    await resolveDeferred(original.deferred, lastTopicPage([topicFor('v2ex', 'v2ex-enabled')]));
+    await waitForFirstGroup(hook, ['v2ex-enabled'], { source: 'v2ex', loading: false });
+    expect(hook.result.current.searchGroups).toHaveLength(1);
+    expect(searchTopics).toHaveBeenCalledTimes(2);
   });
 
   it('reorders aggregate groups without refetching and settles an empty source set', async () => {
@@ -1302,6 +1103,86 @@ describe('search controller', () => {
     expect(hook.result.current.searchQuery).toBe('ordered sources');
     await runSearch(hook);
     expect(searchTopics).toHaveBeenCalledTimes(2);
+    enabledSearchSources = ['nodeseek', 'v2ex'];
+    await hook.rerender({});
+    expect(searchTopics).toHaveBeenCalledTimes(2);
+    expect(hook.result.current.searchGroups).toEqual([]);
+    await runSearch(hook);
+    await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
+    expect(
+      searchTopics.mock.calls
+        .slice(2)
+        .map(([request]) => request.source)
+        .sort()
+    ).toEqual(['nodeseek', 'v2ex']);
+    expect(searchTopics.mock.calls[2][0].query).toBe('ordered sources');
+  });
+
+  it('limits an existing all-source query to its continuously enabled recipients until resubmission (L30)', async () => {
+    let sources: readonly Source[] = ['linuxdo', 'v2ex'];
+    let active = true;
+    const { hook, searchTopics } = await renderSearch({
+      getActive: () => active,
+      getEnabledSearchSources: () => sources,
+      searchTopics: async ({ source }) => lastTopicPage([{ ...standardTopic, source, id: source }])
+    });
+    const sent = () => searchTopics.mock.calls.map(([request]) => request.source);
+    await runSearch(hook, { query: 'old words', source: 'all' });
+    await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
+    expect(sent().sort()).toEqual(['linuxdo', 'v2ex']);
+    active = false;
+    await hook.rerender({});
+    sources = ['linuxdo'];
+    await hook.rerender({});
+    sources = ['linuxdo', 'v2ex', 'nodeseek'];
+    await hook.rerender({});
+    active = true;
+    await hook.rerender({});
+    await setSearchSource(hook, 'linuxdo');
+    await waitForFirstGroup(hook, ['linuxdo'], { loading: false });
+    await setSearchSource(hook, 'all');
+    await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
+    await retrySource(hook, 'v2ex');
+    await retrySource(hook, 'nodeseek');
+    expect(sent().slice(2)).toEqual([]);
+    expect(hook.result.current.searchGroups.map((group) => group.source)).toEqual(['linuxdo']);
+    await runSearch(hook);
+    await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
+    expect(hook.result.current.searchGroups.map((group) => group.source)).toEqual(sources);
+    expect(sent().slice(2).sort()).toEqual(['linuxdo', 'nodeseek', 'v2ex']);
+  });
+
+  it('keeps filters, retry and pagination private to continuously enabled sites across source switches', async () => {
+    let sources: readonly Source[] = ['v2ex', 'nodeseek'];
+    const { hook, searchTopics, searchSemanticTopics } = await renderSearch({
+      getEnabledSearchSources: () => sources,
+      searchTopics: async ({ source, page }) => firstSearchPage([topicFor(source, String(page))])
+    });
+    const sent = () => searchTopics.mock.calls.map(([{ source, page }]) => [source, page]);
+    await runSearch(hook, { query: 'old words', source: 'v2ex' });
+    await waitForFirstGroup(hook, ['1'], { source: 'v2ex' });
+    sources = [...sources, 'linuxdo'];
+    await hook.rerender({});
+    await setSearchSource(hook, 'linuxdo');
+    await act(async () => hook.result.current.applySearchFilter('linuxdo', LINUXDO_RELEVANCE_FILTERS.linuxdo));
+    await retrySource(hook, 'linuxdo');
+    await loadMore(hook, 'linuxdo', 2, true);
+    expect(sent()).toEqual([['v2ex', 1]]);
+    expect(searchSemanticTopics).not.toHaveBeenCalled();
+    expect(hook.result.current.searchQuery).toBe('old words');
+    expect(hook.result.current.submittedSearchQuery).toBe('');
+    await setSearchSource(hook, 'nodeseek');
+    await waitForFirstGroup(hook, ['1'], { source: 'nodeseek' });
+    await loadMore(hook, 'nodeseek', 2);
+    expect(sent().slice(1)).toEqual([
+      ['nodeseek', 1],
+      ['nodeseek', 2]
+    ]);
+    await setSearchSource(hook, 'linuxdo');
+    await runSearch(hook);
+    await waitForFirstGroup(hook, ['1'], { source: 'linuxdo' });
+    expect(sent().slice(3)).toEqual([['linuxdo', 1]]);
+    expect(searchSemanticTopics).toHaveBeenCalledTimes(1);
   });
 
   it('requires a new submission before sending a disabled direct search to another provider on return', async () => {
@@ -1348,6 +1229,8 @@ describe('search controller', () => {
     expect(hook.result.current.submittedSearchQuery).toBe('direct source');
     expect(hook.result.current.searchGroups.map(({ source }) => source)).toEqual(['linuxdo']);
     expectCalledOnce({ searchTopics, searchSemanticTopics });
+    await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('error'));
+    const previous = hook.result.current;
 
     enabledSearchSources = ['v2ex'];
     await hook.rerender({});
@@ -1382,11 +1265,17 @@ describe('search controller', () => {
     expect(searchTopics).toHaveBeenCalledTimes(ordinaryRequestCount);
     expect(searchSemanticTopics).toHaveBeenCalledTimes(aiRequestCount);
     expectNoCalls({ searchTagOptions, searchUserOptions });
-    expect(
-      appQueryClient
-        .getQueryCache()
-        .findAll({ predicate: ({ queryKey }) => queryKey[0] === 'forum' && queryKey[1] === 'linuxdo' })
-        .every((query) => query.state.fetchStatus === 'idle')
-    ).toBe(true);
+
+    enabledSearchSources = ['v2ex', 'linuxdo'];
+    await hook.rerender({});
+    await runSearch(hook, { query: 'new words', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
+    await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('error'));
+    await act(async () => {
+      previous.retrySearchSource('linuxdo');
+      previous.retryLinuxDoAiSearch();
+      await expect(previous.loadMoreSearchSource('linuxdo', 2)).resolves.toBe('stale');
+    });
+    expect(searchTopics.mock.calls.map(([{ query }]) => query)).toEqual(['direct source', 'new words']);
+    expect(searchSemanticTopics.mock.calls.map(([{ query }]) => query)).toEqual(['direct source', 'new words']);
   });
 });

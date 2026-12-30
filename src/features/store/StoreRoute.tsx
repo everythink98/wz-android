@@ -5,7 +5,7 @@ import { ChevronLeft } from 'lucide-react-native';
 import { useCallback, useContext, useLayoutEffect, useState } from 'react';
 import { View } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
-import { StoreError, type StoreDestination } from '@/domain/store/store';
+import { StoreError, type StoreDestination, type StoreEntry } from '@/domain/store/store';
 import { createStoreGateway } from '@/sources/storeGateway';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { ContentSourceDisabledState, LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
@@ -28,6 +28,7 @@ import { ProductScreen } from './ProductScreen';
 import {
   StoreOwnerProvider,
   StorePageProvider,
+  storeSystemStatusKey,
   useStore,
   useStoreOwner,
   useStorePage,
@@ -72,7 +73,8 @@ function useStoreGate(target: StoreDestination, page: string) {
     if (error) return <RecoverableEmptyState message={error} actionLabel="重新加载" onAction={reload} />;
     return <LoadingState text="正在打开士多" />;
   }
-  if (phase === 'restoring' || phase === 'awaiting-account') return <LoadingState text="正在核对士多账号" />;
+  if (phase === 'restoring' || phase === 'checking-account' || phase === 'awaiting-account')
+    return <LoadingState text="正在核对士多账号" />;
   if (phase === 'disconnecting') return <LoadingState text="正在断开士多连接" />;
   const listing = target.kind === 'catalog' || target.kind === 'merchant';
   if (
@@ -90,8 +92,8 @@ function useStoreGate(target: StoreDestination, page: string) {
   return null;
 }
 
-function Content({ target, page }: { target: StoreDestination; page: string }) {
-  const { user, connect } = useStore();
+function Content({ target, page }: { target: StoreStackParams['StorePage']['target']; page: string }) {
+  const { user, connect, replace } = useStore();
   const { phase, catalogs } = useStoreOwner();
   const gate = useStoreGate(target, page);
   if (target.kind === 'catalog') {
@@ -105,19 +107,17 @@ function Content({ target, page }: { target: StoreDestination; page: string }) {
     );
   }
   if (gate) return gate;
-  const resolving = phase === 'connecting' || phase === 'resuming';
+  const resolving = phase === 'connecting';
   switch (target.kind) {
     case 'merchant':
       return <MerchantScreen merchant={target.merchant} />;
     case 'product':
       return <ProductScreen productId={target.productId} />;
-    case 'personal':
-      if (resolving) return <LoadingState text="正在核对士多账号" />;
-      return <PersonalScreen />;
     case 'coupon':
       return <CouponScreen token={target.token} />;
   }
   if (resolving) return <LoadingState text="正在核对士多账号" />;
+  if (target.kind === 'personal') return <PersonalScreen />;
   if (!user)
     return (
       <RecoverableEmptyState
@@ -130,6 +130,14 @@ function Content({ target, page }: { target: StoreDestination; page: string }) {
     case 'checkout':
       return <CheckoutScreen productId={target.productId} />;
     case 'order':
+      if (target.buyer !== user.uid)
+        return (
+          <RecoverableEmptyState
+            message="请在当前账号下重新选择订单"
+            actionLabel="查看我的订单"
+            onAction={() => replace({ kind: 'orders' })}
+          />
+        );
       return <OrderDetailScreen orderNo={target.orderNo} />;
     case 'orders':
       return <OrdersScreen />;
@@ -144,6 +152,7 @@ function Content({ target, page }: { target: StoreDestination; page: string }) {
 
 function StorePage({ navigation, route }: StorePageProps) {
   const value = useStorePage(navigation);
+  const { readSignal } = useStoreRouteRuntime();
   const {
     catalogs: { change },
     phase
@@ -161,7 +170,7 @@ function StorePage({ navigation, route }: StorePageProps) {
     return navigation.addListener('beforeRemove', () => change(page, null));
   }, [page, target, navigation, change]);
   return (
-    <StorePageProvider value={value}>
+    <StorePageProvider value={value} readSignal={readSignal}>
       <Content target={target} page={page} />
       {value.active && phase === 'prompt' ? <ConnectSheet page={page} /> : null}
     </StorePageProvider>
@@ -174,7 +183,7 @@ function StoreNavigator({
   catalogs,
   onLogin
 }: {
-  target: StoreDestination;
+  target: StoreEntry;
   owner: string;
   catalogs: CatalogSearches;
   onLogin: (page: string) => void;
@@ -187,7 +196,7 @@ function StoreNavigator({
   const { lifetime } = connection;
   const active = runtime.active && focused;
   const status = useQuery({
-    queryKey: ['forum', 'linuxdo', 'ldc-store', 'system-status'],
+    queryKey: storeSystemStatusKey,
     enabled: active,
     queryFn: ({ signal }) =>
       createStoreGateway({
@@ -298,6 +307,11 @@ function useCatalogVisits(owner: string, confirmed: boolean, origin: SearchOrigi
   return { catalogs: { term: (page: string) => terms[page]?.value, change }, onLogin };
 }
 
+function storeEntry(destination: StoreDestination): StoreEntry {
+  // Old navigation snapshots may carry a bare order number.
+  return destination.kind === 'order' ? { kind: 'catalog' } : destination;
+}
+
 export function StoreRoute({ route, navigation }: NativeStackScreenProps<RootStackParamList, 'LinuxDoStore'>) {
   const { enabled, identity, confirmed, session } = useStoreRouteRuntime();
   const owner = JSON.stringify([route.key, identity]);
@@ -307,7 +321,7 @@ export function StoreRoute({ route, navigation }: NativeStackScreenProps<RootSta
       ? 'guest'
       : 'unknown';
   const visits = useCatalogVisits(owner, confirmed, origin);
-  const target = route.params;
+  const target = storeEntry(route.params);
   useLayoutEffect(() => {
     if (enabled && target.kind === 'catalog' && target.query !== undefined)
       navigation.replaceParams({ kind: 'catalog', categoryName: target.categoryName });

@@ -34,6 +34,7 @@
         {
           "android": {
             "buildReactNativeFromSource": true,
+            "buildArchs": ["arm64-v8a", "x86_64"],
             "minSdkVersion": 29,
             "enableMinifyInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true,
@@ -43,6 +44,7 @@
           }
         }
       ],
+      "./plugins/withDiscourseAuthRedirect",
       [
         "expo-dev-client",
         {
@@ -73,8 +75,7 @@
         }
       ],
       "@react-native-community/datetimepicker",
-      "./plugins/withReaderDataBackup",
-      "./plugins/withDiscourseAuthRedirect"
+      "./plugins/withReaderDataBackup"
     ]
   }
 }

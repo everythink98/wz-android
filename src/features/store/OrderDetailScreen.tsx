@@ -145,7 +145,8 @@ function OrderDetailView({ orderNo }: { orderNo: string }) {
   const { state, refresh, check, pay, cancel, ready, setDeliveryVisible } = useOrderDetail(orderNo);
 
   if (!active) return null;
-  if (state.phase === 'opening' || state.phase === 'cashier') return <LoadingState text="正在读取订单" />;
+  if (state.phase === 'opening' || state.phase === 'reading' || state.phase === 'cashier')
+    return <LoadingState text="正在读取订单" />;
   if (state.phase === 'failed')
     return <RecoverableEmptyState message={state.message} actionLabel="刷新订单" onAction={refresh} />;
   const { order, phase, revealed } = state;

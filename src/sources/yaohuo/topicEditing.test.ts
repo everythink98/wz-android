@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createTopicEditTransport } from '../../../tests/helpers/topicEditingTransport';
+import { deferredTextResponse } from '../../../tests/helpers/pendingFetch';
+import { withResponseUrl } from '../../../tests/helpers/jsonResponse';
 import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
 import { parseHtml } from '@/domain/forum/html';
 import {
@@ -75,6 +77,12 @@ describe('Yaohuo own opening edits', () => {
   it('rejects changed ending parameters, unrelated controls and password redirects', () => {
     const url = yaohuoTopicPageUrl(managementPage);
     expect(parseYaohuoTopicPage(url, 'manage', '123')).toEqual(managementPage);
+    expect(parseYaohuoTopicPage(url.replace('&lpage=1', ''), 'manage', '123')).toBeUndefined();
+    const direct = yaohuoTopicPageUrl({ ...managementPage, mode: 'edit' }).replace('&lpage=1', '');
+    const page = parseYaohuoTopicPage(direct, 'edit', '123')!;
+    expect(yaohuoTopicPageUrl(page)).toBe(direct);
+    for (const suffix of ['&lpage=', '&lpage=0', '&pwdStatus=success'])
+      expect(parseYaohuoTopicPage(direct + suffix, 'edit', '123')).toBeUndefined();
     const end = '/bbs/book_view_end.aspx?' + topicActions[4][2];
     for (const target of [end.replace('tops=2', 'tops=1'), end.replace('tops=2&', ''), end + '&pwdStatus=success']) {
       expect(parseYaohuoManagementAction(target, '结束帖子', managementPage)).toBeUndefined();
@@ -92,6 +100,9 @@ describe('Yaohuo own opening edits', () => {
     '<div class="subtitle"><a href="/bbs/userinfo.aspx?touserid=42">作者</a></div><div class="subtitle2"><a href="' +
     admin +
     '">管理</a></div>';
+  const editReceipt = (id: string) =>
+    '<title>修改帖子内容</title><div class="upload-container"><div>修改帖子成功！</div> 正在返回帖子... ' +
+    `<a href="/bbs-${id}.html">返回主题</a><a href="/bbs/book_view_admin.aspx?id=${id}">返回管理</a></div>`;
   it.each(['123', '456'])(
     'handles the standalone edit success page for topic %s and sends the empty reward field',
     async (id) => {
@@ -103,13 +114,7 @@ describe('Yaohuo own opening edits', () => {
         const fields = new URLSearchParams(String(init.body));
         expect(fields.get('additionalReward')).toBe('');
         expect(fields.get('book_title')).toBe(draft.title);
-        return new Response(
-          '<title>修改帖子内容</title><div class="upload-container"><div>修改帖子成功！</div> 正在返回帖子... <a href="/bbs-' +
-            id +
-            '.html">返回主题</a><a href="/bbs/book_view_admin.aspx?id=' +
-            id +
-            '">返回管理</a></div>'
-        );
+        return new Response(editReceipt(id));
       };
       const result = await editYaohuoTopic({ ...options, fetcher, draft: { ...draft, body: draft.body + '。' } });
       expect(result.status).toBe(id === '123' ? 'saved' : 'unknown');
@@ -137,6 +142,29 @@ describe('Yaohuo own opening edits', () => {
     expect(read('<div class="bbscontent">' + opening + '</div>').yaohuoManagement).toBeUndefined();
   });
 
+  it('reads and checks the author outside quoted topic metadata', async () => {
+    const quote =
+      '<div class="bbscontent"><blockquote><div class="subtitle"><a href="/bbs/userinfo.aspx?userid=77">引用者</a></div></blockquote></div>';
+    const author = opening.replace('class="subtitle"', 'class="louzhuxinxi subtitle"');
+    const html = quote + author;
+    expect(parseYaohuoTopicDocument(parseHtml(html), html, { id: '123' })).toMatchObject({
+      author: '作者',
+      authorId: '42'
+    });
+    const transport = createTopicEditTransport('yaohuo');
+    const fetcher: typeof transport.fetcher = async (url, init) =>
+      url.endsWith('/bbs-123.html') ? new Response(html) : transport.fetcher(url, init);
+    expect((await loadYaohuoTopicEditContext({ ...target, fetcher })).identityKey).toBe(target.identityKey);
+    await expect(loadYaohuoTopicEditContext({ ...target, identityKey: 'yaohuo:77', fetcher })).rejects.toThrow('本人');
+  });
+
+  it.each(['123', '456'])('only attributes edit and reply controls to their actual topic %s', (id) => {
+    const html = `<a href="/bbs/book_view_mod.aspx?action=go&id=${id}">修改</a><a href="/bbs/book_re.aspx?id=${id}">更多回帖(4)</a>`;
+    const topic = parseYaohuoTopicDocument(parseHtml(html), html, { id: '123' });
+    expect(topic.canEdit).toBe(id === '123');
+    expect(topic.replyCount).toBe(id === '123' ? 4 : undefined);
+  });
+
   it('recognizes the original password prompt for the owned edit before reading any editable fields', async () => {
     const visits: string[] = [];
     const fetcher = async (url: string, init?: RequestInit) => {
@@ -161,6 +189,78 @@ describe('Yaohuo own opening edits', () => {
     expect((await loadYaohuoTopicEditContext({ ...target, fetcher })).original.body).toBe(transport.state.body);
   });
 
+  it.each([
+    ['?ID=123', 'saved'],
+    ['?ID=456', 'unknown'],
+    ['?id=123&ID=456', 'unknown'],
+    ['?id=123&id=123', 'unknown']
+  ])('checks the reward receipt target for %s', async (query, expected) => {
+    const { transport, save } = await prepareEdit();
+    transport.respond(() =>
+      withResponseUrl(
+        new Response('<div class="tip">修改成功！</div>'),
+        'https://www.yaohuo.me/bbs/book_view_mod.aspx' + query
+      )
+    );
+    expect((await save({ additionalReward: '1000' })).status).toBe(expected);
+    expect(transport.writes()).toHaveLength(1);
+  });
+
+  it.each([
+    '<form><div class="tip">修改成功！</div></form>',
+    `<form>${editReceipt('123')}</form>`,
+    '<div class="tip">修改成功！<a href="/bbs-456.html">查看帖子</a></div>',
+    '<div class="tip">修改成功！<a href="/bbs-123.html?id=456">查看主题</a></div>',
+    '<div class="tip">修改成功！<a href="/bbs-123.html?id=456">返回</a></div>',
+    '<div class="tip">修改成功！<a href="/bbs/book_view.aspx?id=123&amp;ID=456">返回</a></div>',
+    '<div class="tip">修改成功！<a href="https://example.org/bbs-123.html">返回</a></div>',
+    '<div class="bbscontent"><div class="tip">修改成功！</div></div>',
+    '<div class="recontent">修改成功！</div>',
+    '<div class="tip"><span class="quote">修改成功！</span></div>',
+    '<form><input name="book_title"></form><div class="tip">修改成功！</div>',
+    '<div class="tip">修改成功但发生错误</div>',
+    '<div class="tip">修改成功！</div><div class="tip">余额不足</div>'
+  ])('does not settle a reward from an ambiguous receipt %s', async (html) => {
+    const { transport, save } = await prepareEdit();
+    transport.respond(() => new Response(html));
+    expect((await save({ additionalReward: '1000' })).status).toBe('unknown');
+    expect(transport.writes()).toHaveLength(1);
+  });
+
+  it.each([
+    '修改成功！',
+    '<div class="tip">修改成功！<a href="/">返回</a></div>',
+    '<div class="tip">修改成功！<a href="/bbs-123.html">查看帖子</a></div>',
+    '<div class="tip">修改成功！<a href="/bbs-123.html?ID=123">返回</a></div>'
+  ])('confirms an explicit reward success with %s', async (html) => {
+    const { transport, save } = await prepareEdit();
+    transport.respond(() => new Response(html));
+    expect((await save({ additionalReward: '1000' })).status).toBe('saved');
+    expect(transport.writes()).toHaveLength(1);
+  });
+
+  it.each([
+    ['book_view_mod.aspx"', 'book_view_mod.aspx?id=456"'],
+    ['book_view_mod.aspx"', 'book_view_mod.aspx?id=123&amp;ID=456"'],
+    ['</form>', '<input type="hidden" name="id" value="456"></form>'],
+    ['</form>', '<input type="hidden" name="ID" value="456"></form>'],
+    [
+      '</form>',
+      '<input type="hidden" name="id" value="456"><button type="submit" name="id" value="123">提交</button></form>'
+    ]
+  ])('does not send a reward if the refreshed edit form contains %s changed to %s', async (before, after) => {
+    const { transport, options, draft } = await prepareEdit();
+    const fetcher: typeof transport.fetcher = async (url, init) => {
+      const response = await transport.fetcher(url, init);
+      if (init?.method === 'POST' || !url.includes('book_view_mod')) return response;
+      return new Response((await response.text()).replace(before, after));
+    };
+    await expect(
+      editYaohuoTopic({ ...options, fetcher, draft: { ...draft, additionalReward: '1000' } })
+    ).rejects.toThrow('表单');
+    expect(transport.writes()).toHaveLength(0);
+  });
+
   it.each(['server failure', 'interrupted write', 'unrelated page', 'unrelated error text'])(
     'keeps a dispatched reward edit unknown after %s',
     async (variant) => {
@@ -170,8 +270,7 @@ describe('Yaohuo own opening edits', () => {
         if (variant === 'unrelated error text') return new Response('<main>昨日的失败记录</main>');
         if (variant === 'server failure') return new Response('<div class="tip">服务器错误</div>', { status: 502 });
         const response = new Response('<div class="tip">修改成功！</div>');
-        Object.defineProperty(response, 'url', { value: 'https://www.yaohuo.me/bbs-456.html' });
-        return response;
+        return withResponseUrl(response, 'https://www.yaohuo.me/bbs-456.html');
       });
       expect((await save({ additionalReward: '1000' })).status).toBe('unknown');
       expect(transport.writes()).toHaveLength(1);
@@ -242,6 +341,23 @@ describe('Yaohuo own opening edits', () => {
     expect(transport.writes()).toHaveLength(0);
   });
 
+  it('keeps a reward unknown after cancellation during the response body', async () => {
+    const { transport, options, draft } = await prepareEdit();
+    const controller = new AbortController();
+    const body = deferredTextResponse();
+    transport.respond(() => body.response);
+    const result = editYaohuoTopic({
+      ...options,
+      signal: controller.signal,
+      draft: { ...draft, additionalReward: '1000' }
+    });
+    await body.reading;
+    controller.abort();
+    body.release('<div class="tip">修改成功！</div>');
+    expect((await result).status).toBe('unknown');
+    expect(transport.writes()).toHaveLength(1);
+  });
+
   it('recognizes explicit rejection and does not infer reward payment from matching content', async () => {
     const { transport, save } = await prepareEdit();
     transport.respond(() => new Response('<div class="tip">余额不足</div>'));
@@ -270,19 +386,21 @@ describe('Yaohuo own opening edits', () => {
         if (readback === 'matching' || readback === 'crlf') {
           const fields = new URLSearchParams(body);
           transport.state.title = fields.get('book_title')!;
-          transport.state.body =
-            readback === 'crlf'
-              ? fields.get('book_content')!.replace(/\r\n?/g, '\n').replaceAll('\n', '\r\n')
-              : fields.get('book_content')!;
+          const postedBody = fields.get('book_content')!;
+          transport.state.body = readback === 'matching' ? postedBody.replaceAll('\r\n', '\n') : postedBody;
         }
         return new Response('<html>正在跳转</html>');
       });
 
-      const result = await save({ body: '本机修改的完整原文\n[custom]保留[/custom]' });
+      const body = '本机修改的完整原文\n[custom]保留[/custom]';
+      const result = await save({ body });
 
       const matches = readback === 'matching' || readback === 'crlf';
       expect(result.status).toBe(matches ? 'saved' : 'unknown');
-      if (matches) expect(result.message).toBe('已回读确认修改');
+      if (matches) {
+        expect(transport.state.body).toBe(readback === 'matching' ? body : body.replaceAll('\n', '\r\n'));
+        expect(result.message).toBe('已回读确认修改');
+      }
       expect(transport.writes()).toHaveLength(1);
       // Each edit context reads the topic and its current form; failed readback stops at its first read.
       expect(reads).toBe(readback === 'unavailable' ? 5 : 6);
@@ -299,8 +417,7 @@ describe('Yaohuo own opening edits', () => {
         const response = new Response(
           '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"></form>'
         );
-        Object.defineProperty(response, 'url', { value: 'https://www.yaohuo.me/waplogin.aspx?siteid=1000' });
-        return response;
+        return withResponseUrl(response, 'https://www.yaohuo.me/waplogin.aspx?siteid=1000');
       });
       expect((await save({ additionalReward: '1000' })).status).toBe('unknown');
       expect(transport.writes()).toHaveLength(1);
@@ -313,6 +430,26 @@ describe('Yaohuo own opening edits', () => {
     '<input type="hidden" name="id" value="123">' +
     '<input type="hidden" name="classid" value="213">' +
     '<input type="hidden" name="siteid" value="1000">';
+
+  it.each([
+    ['213', '213', '213'],
+    ['0213', '0213', '177']
+  ])('uses same-topic CLASSID=%s before local navigation but only edits with canonical IDs', async (id, read, edit) => {
+    const html =
+      '<div class="subtitle"><a href="/bbs/userinfo.aspx?touserid=42">本人</a></div>' +
+      '<div class="post-navigation"><a href="/bbs/book_list.aspx?classid=177">版块</a></div>' +
+      '<a href="/bbs/book_re.aspx?id=123&CLASSID=' +
+      id +
+      '">更多回帖</a>';
+    expect(parseYaohuoTopicDocument(parseHtml(html), html, { id: '123' }).categoryId).toBe(read);
+    const transport = createTopicEditTransport('yaohuo');
+    const fetcher: typeof transport.fetcher = async (url, init) => {
+      if (url.endsWith('/bbs-123.html')) return new Response(html);
+      expect(new URL(url).searchParams.get('classid')).toBe(edit);
+      return transport.fetcher(url, init);
+    };
+    expect((await loadYaohuoTopicEditContext({ ...target, fetcher })).topicId).toBe('123');
+  });
 
   it('supports __CSRFToken, validates target edit link, normalizes CRLF, sends submit g and Referer, and maps board names', async () => {
     const requests: { url: string; method: string; headers: Headers; body: string }[] = [];
@@ -350,13 +487,21 @@ describe('Yaohuo own opening edits', () => {
     const draft = { ...draftFromTopicEdit(context), body: '更新第一行\n更新第二行超过十五个字符的正文' };
     const result = await editYaohuoTopic({ ...options, draft });
     expect(result.status).toBe('saved');
-    const post = requests.find((entry) => entry.method === 'POST')!;
+    const topicUrl = 'https://www.yaohuo.me/bbs-123.html';
+    const editorUrl = 'https://www.yaohuo.me/bbs/Book_View_Mod.aspx?action=go&id=123&classid=213&siteid=1000';
+    expect(requests.map(({ method, url }) => [method, url])).toEqual([
+      ['GET', topicUrl],
+      ['GET', editorUrl],
+      ['GET', topicUrl],
+      ['GET', editorUrl],
+      ['POST', 'https://www.yaohuo.me/bbs/book_view_mod.aspx']
+    ]);
+    const post = requests.at(-1)!;
     const fields = new URLSearchParams(post.body);
     expect(fields.get('__CSRFToken')).toBe('csrf-edit-1');
     expect(fields.get('g')).toBe('确认修改');
     expect(fields.get('book_content')).toBe('更新第一行\r\n更新第二行超过十五个字符的正文');
-    expect(post.headers.get('referer')).toContain('id=123');
-    expect(post.headers.get('referer')).toContain('classid=213');
+    expect(post.headers.get('referer')).toBe(editorUrl);
   });
 
   it('normalizes CRLF from server textarea on read so consecutive edits do not false-conflict', async () => {

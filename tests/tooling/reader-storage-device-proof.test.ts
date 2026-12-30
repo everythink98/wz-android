@@ -1,4 +1,3 @@
-vi.mock('../../scripts/android-artifact.mjs', () => ({ checkAndroidArtifact: () => ({ buildId: 'a'.repeat(32) }) }));
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -10,6 +9,13 @@ import { buildDeviceProof } from '../../scripts/device-proof-build.mjs';
 import { temporaryDirectory } from './temporaryDirectory';
 
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }));
+vi.mock('../../scripts/android-artifact.mjs', async (original) => ({
+  ...(await original<typeof import('../../scripts/android-artifact.mjs')>()),
+  checkAndroidArtifact: (_root: string, apk: string) => ({
+    buildId: 'a'.repeat(32),
+    sha256: createHash('sha256').update(readFileSync(apk)).digest('hex')
+  })
+}));
 vi.mock('../../scripts/device-proof-build.mjs', () => ({ buildDeviceProof: vi.fn() }));
 vi.mock('node:util', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:util')>()),
@@ -42,8 +48,9 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
   const apk = path.join(directory, 'proof.apk');
   const bytes = Buffer.from('installed fixture APK');
   writeFileSync(apk, bytes);
-  vi.mocked(buildDeviceProof).mockReturnValue({ apk, buildId: 'a'.repeat(32) });
   const digest = createHash('sha256').update(bytes).digest('hex');
+  const artifact = { buildId: 'a'.repeat(32), sha256: digest };
+  vi.mocked(buildDeviceProof).mockReturnValue({ apk, buildId: artifact.buildId, artifact });
   const output = path.join(directory, 'receipt.json');
   proofCommand(output, { apk, 'seed-only': 'ordinary' });
   const state = {
@@ -60,6 +67,7 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
     candidatePackage: 'com.wz.reader',
     candidateVersion: 158,
     candidateBadging: true,
+    replaceAfterPreflight: false,
     uidAfterInstall: '10167',
     hashAfterInstall: digest,
     scratch: '',
@@ -70,16 +78,21 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
     installs: 0,
     launches: 0
   };
+  let previousApk: string | undefined;
   vi.mocked(execFileSync).mockImplementation((command, args) => {
+    const candidate = args?.at(-1) !== previousApk;
     if (command === 'java')
-      return `Signer #1 certificate SHA-256 digest: ${(state.signerMismatch && args?.at(-1) === apk ? 'b' : 'a').repeat(64)}`;
+      return `Signer #1 certificate SHA-256 digest: ${(state.signerMismatch && candidate ? 'b' : 'a').repeat(64)}`;
     if (command === aapt) {
-      if (args?.at(-1) === apk && !state.candidateBadging) return '';
-      return `package: name='${args?.at(-1) === apk ? state.candidatePackage : 'com.wz.reader'}' versionCode='${args?.at(-1) === apk ? state.candidateVersion : 155}' versionName='fixture'`;
+      if (candidate && !state.candidateBadging) return '';
+      return `package: name='${candidate ? state.candidatePackage : 'com.wz.reader'}' versionCode='${candidate ? state.candidateVersion : 155}' versionName='fixture'`;
     }
     const operation = args?.slice(2).join(' ');
     if (operation === 'emu avd name') return `${state.avd}\nOK\n`;
-    if (operation === 'shell getprop ro.build.version.sdk') return state.sdk;
+    if (operation === 'shell getprop ro.build.version.sdk') {
+      if (state.replaceAfterPreflight) writeFileSync(apk, 'different signed proof');
+      return state.sdk;
+    }
     if (operation === 'shell pm path com.wz.reader') return state.apkPath ? `package:${state.apkPath}\n` : '';
     if (operation === 'shell dumpsys package com.wz.reader')
       return `${state.sdk === '30' ? 'userId' : 'appId'}=${state.packageUid}\nfirstInstallTime=${state.firstInstallTime}\nUser 0: installed=${state.installed} hidden=false\n`;
@@ -89,6 +102,7 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
     if (operation?.startsWith('pull ')) {
       const destination = args?.at(-1);
       if (!destination) throw new Error('Missing pull target');
+      previousApk = destination;
       state.scratch = path.dirname(destination);
       writeFileSync(destination, bytes);
       return '';
@@ -127,7 +141,7 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
       });
     throw new Error(`Unexpected fixture command: ${command} ${operation}`);
   });
-  return { state, output };
+  return { state, output, apk };
 }
 
 const exerciseTransport = { transportAttempts: 4, durableClaimObservedBeforeSend: true, pendingAtCheckpoint: true };
@@ -147,6 +161,15 @@ function journalFixture(receiptOverrides: (launch: number) => Record<string, unk
 
 describe('reader storage proof installation boundary', () => {
   const noProcess = Object.assign(new Error('pidof: no process'), { status: 1, stdout: '', stderr: '' });
+
+  it('never installs another APK substituted at the same path after checking its build receipt', async () => {
+    const { state, output } = fixture();
+    state.replaceAfterPreflight = true;
+    await expect(runProof()).rejects.toThrow(/APK 已变化/);
+    expect(state.installs).toBe(0);
+    expect(state.launches).toBe(0);
+    expect(existsSync(output)).toBe(false);
+  });
 
   it('waits for the first PID after am start without launching the storage operation twice', async () => {
     const { state, output } = fixture();
@@ -272,23 +295,27 @@ describe('reader storage proof installation boundary', () => {
     expect(state.launches).toBe(0);
   });
 
-  it.each([30, 35])(
-    'replaces a matching API%s installation once and retains the explicit seed-only receipt',
-    async (api) => {
-      const { state, output } = fixture();
+  it.each([
+    [30, 'ordinary'],
+    [35, 'large']
+  ] as const)(
+    'replaces a matching API%s installation once and retains the explicit seed-only %s receipt',
+    async (api, profile) => {
+      const { state, output, apk } = fixture();
+      proofCommand(output, { apk, 'seed-only': profile });
       state.avd = `WZ_ReaderStorage_API${api}_20260910`;
       state.sdk = String(api);
       await runProof();
       expect(state.installs).toBe(1);
       expect(state.launches).toBe(1);
-      expect(existsSync(output)).toBe(true);
+      expect(state).toMatchObject({ mode: 'seed', profile });
       expect(JSON.parse(readFileSync(output, 'utf8'))).toMatchObject({
         avd: state.avd,
         api: state.sdk,
         uid: state.uid,
         firstInstallTime: state.firstInstallTime,
         apkSha256: state.hash,
-        results: [{ checkpoint: 'passed', token: state.token }]
+        results: [{ checkpoint: 'passed', mode: 'seed', profile, token: state.token }]
       });
       expect(
         vi.mocked(execFileSync).mock.calls.some(([, args]) => args?.includes('uninstall') || args?.includes('clear'))

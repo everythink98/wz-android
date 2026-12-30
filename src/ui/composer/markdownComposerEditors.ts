@@ -4,6 +4,7 @@ import {
   Node as TiptapNode,
   mergeAttributes,
   type Editor as TiptapEditor,
+  type MarkdownToken,
   type MarkdownTokenizer,
   Extension,
   getChangedRanges
@@ -36,6 +37,7 @@ import { StarterKit } from '@tiptap/starter-kit';
 import { TaskList, TaskItem } from '@tiptap/extension-list';
 import { Table, renderTableToMarkdown, TableKit } from '@tiptap/extension-table';
 import { Plugin, TextSelection, PluginKey, Selection, NodeSelection } from '@tiptap/pm/state';
+import type { Slice } from '@tiptap/pm/model';
 import { Mapping } from '@tiptap/pm/transform';
 import { GapCursor } from '@tiptap/pm/gapcursor';
 import { createParagraphNear } from '@tiptap/pm/commands';
@@ -46,7 +48,8 @@ import { type EditorRuntimeDocument, createEditorRuntimeDocument } from './edito
 import { Paragraph } from '@tiptap/extension-paragraph';
 import { Link } from '@tiptap/extension-link';
 import { Markdown } from '@tiptap/markdown';
-import { createComposerImage } from './editorImageExtension';
+import { createComposerImage, linkedImageTokenizer } from './editorImageExtension';
+import { markdownLink } from './markdownLink';
 import { transformHtmlSegments, htmlTagAttribute } from '@/domain/forum/htmlSegments';
 import DOMPurify from 'dompurify';
 import { maskMarkdownCode } from '@/domain/forum/markdownCode';
@@ -105,7 +108,12 @@ function renderRawMarkdown(node: JSONContent) {
   return String(node.attrs?.raw || '');
 }
 
-const expressionTokenSearch = /:[A-Za-z0-9][A-Za-z0-9_+-]{0,99}:/g;
+const expressionCharacter = String.raw`[\p{Script=Latin}0-9_+-]`;
+const expressionTokenSearch = new RegExp(
+  `:(?:${expressionCharacter}{1,97}:t[2-6]|${expressionCharacter}{1,100}):`,
+  'gu'
+);
+const expressionToken = new RegExp('^' + expressionTokenSearch.source, 'u');
 
 const ForumExpressionNode = TiptapNode.create<Record<string, never>, ExpressionStorage>({
   name: 'forumExpression',
@@ -162,7 +170,7 @@ const ForumExpressionNode = TiptapNode.create<Record<string, never>, ExpressionS
       return expressionTokenSearch.exec(source)?.index ?? -1;
     },
     tokenize(source) {
-      const match = source.match(/^:[A-Za-z0-9][A-Za-z0-9_+-]{0,99}:/);
+      const match = source.match(expressionToken);
       return match ? { type: 'forumExpression', raw: match[0] } : undefined;
     }
   },
@@ -378,41 +386,113 @@ const NodeSeekStardustNode = TiptapNode.create({
 type PrivateBlock = { kind: string; raw: string };
 
 const pairedPrivateBlocks = [
-  [/^\[poll(?=[\s=\]])[^\]\n]*\](?![(\[])/i, 'poll', 'linuxdo-poll'],
-  [/^\[details(?=[\s=\]])[^\]\n]*\](?![(\[])/i, 'details', 'details'],
-  [/^\[spoiler(?=[\s=\]])[^\]\n]*\](?![(\[])/i, 'spoiler', 'spoiler'],
+  [/^\[poll(?=[\s=\]])[^\]\n]*\]/i, 'poll', 'linuxdo-poll'],
+  [/^\[details(?=[\s=\]])[^\]\n]*\]/i, 'details', 'details'],
+  [/^\[spoiler(?=[\s=\]])[^\]\n]*\]/i, 'spoiler', 'spoiler'],
   [/^\[math/i, 'math', 'formula'],
   [/^\[wrap=/i, 'wrap', 'scrolling']
 ] as const;
 
+function maskComposerCode(markdown: string, maskLinks: boolean) {
+  // Markdown reads [spoiler][answer](url) as a reference, and [spoiler](answer) as a link.
+  const tag = /\[(poll|details|spoiler|math|wrap)(?=[\s=\]])/iy;
+  return maskMarkdownCode(markdown, maskLinks, markdownParser, (from, to, labelFrom) => {
+    if (labelFrom !== undefined && (markdown.startsWith('[/', from) || markdown.startsWith('[/', labelFrom)))
+      return true;
+    tag.lastIndex = from;
+    const name = tag.exec(markdown)?.[1];
+    if (!name) return false;
+    const closing = `[/${name.toLowerCase()}]`;
+    if (markdown.slice(to, to + closing.length).toLowerCase() === closing) return true;
+    if (labelFrom === undefined) return false;
+    if (markdown[to] === '(') return true;
+    tag.lastIndex = labelFrom;
+    return tag.test(markdown);
+  });
+}
+
+function escapedAt(markdown: string, from: number) {
+  let cursor = from;
+  while (cursor > 0 && markdown[cursor - 1] === '\\') cursor--;
+  return (from - cursor) % 2 === 1;
+}
+
+function scanPrivateTags(
+  active: string,
+  close?: (tag: string, from: number, to: number, opening: number | undefined) => void
+) {
+  const openings = new Map<string, number[]>([
+    ['poll', []],
+    ['details', []],
+    ['spoiler', []]
+  ]);
+  for (const marker of active.matchAll(/\[(?:(poll|details|spoiler)(?=[\s=\]]|$)|\/([a-z][\w-]*)\])/gi)) {
+    if (escapedAt(active, marker.index)) continue;
+    const tag = (marker[1] ?? marker[2])!.toLowerCase();
+    const stack = openings.get(tag);
+    if (marker[1]) stack!.push(marker.index);
+    else {
+      const opening = stack?.pop();
+      close?.(tag, marker.index, marker.index + marker[0].length, opening);
+    }
+  }
+  return openings;
+}
+
 function indexPrivateClosings(source: string) {
-  const paired = new Map<string, number[]>();
+  const pairs = new Map<number, number>();
+  const legacy = new Map<string, number[]>();
   const lines = new Map<string, number[]>();
   const lengths = new Set<number>();
-  for (const match of source.matchAll(/\[\/([a-z][\w-]*)\]/gi)) {
-    const tag = match[1]!.toLowerCase();
-    const start = match.index;
-    const end = start + match[0].length;
-    if (pairedPrivateBlocks.some(([, name]) => name === tag)) {
-      if (!paired.has(tag)) paired.set(tag, []);
-      paired.get(tag)!.push(start);
+  scanPrivateTags(maskComposerCode(source, true), (tag, start, end, opening) => {
+    if (opening !== undefined) {
+      // A closing tag paired with a nested block cannot also close an earlier link or unknown tag.
+      pairs.set(opening, start);
+      return;
     }
-    if (end < source.length && source[end] !== '\n') continue;
+    if (tag === 'math' || tag === 'wrap') {
+      if (!legacy.has(tag)) legacy.set(tag, []);
+      legacy.get(tag)!.push(start);
+    }
+    if (end < source.length && source[end] !== '\n') return;
     if (!lines.has(tag)) lines.set(tag, []);
     lines.get(tag)!.push(start);
     lengths.add(tag.length);
-  }
-  return { source, paired, lines, lengths: [...lengths].sort((a, b) => b - a) };
+  });
+  return { length: source.length, pairs, legacy, lines, lengths: [...lengths].sort((a, b) => b - a) };
 }
 
-const closingsByTokens = new WeakMap<object, ReturnType<typeof indexPrivateClosings>>();
+type PrivateBlockCursor = {
+  index: ReturnType<typeof indexPrivateClosings>;
+  remaining: number;
+  count: number;
+  last?: MarkdownToken;
+  lastLength: number;
+};
+const closingsByTokens = new WeakMap<MarkdownToken[], PrivateBlockCursor>();
 
-function privateClosings(source: string, tokens?: object) {
-  const cached = tokens && closingsByTokens.get(tokens);
-  // A nested blockquote can continue with a different input and the same token list.
-  if (cached && cached.source.slice(-source.length) === source) return cached;
-  const index = indexPrivateClosings(source);
-  if (tokens) closingsByTokens.set(tokens, index);
+function continuesBlockInput(cursor: PrivateBlockCursor, tokens: MarkdownToken[], remaining: number) {
+  // Marked appends new tokens or extends the last raw token, e.g. for a single newline.
+  // A blockquote may pass the same list to a fresh input after consuming the previous input.
+  if (remaining >= cursor.remaining || tokens.length < cursor.count || tokens[cursor.count - 1] !== cursor.last)
+    return false;
+  let consumed = (cursor.last?.raw?.length ?? 0) - cursor.lastLength;
+  for (let i = cursor.count; i < tokens.length; i++) consumed += tokens[i]!.raw?.length ?? 0;
+  return cursor.remaining - consumed === remaining;
+}
+
+function privateClosings(source: string, tokens: MarkdownToken[]) {
+  const cursor = closingsByTokens.get(tokens);
+  const index =
+    cursor && continuesBlockInput(cursor, tokens, source.length) ? cursor.index : indexPrivateClosings(source);
+  const last = tokens.at(-1);
+  closingsByTokens.set(tokens, {
+    index,
+    remaining: source.length,
+    count: tokens.length,
+    last,
+    lastLength: last?.raw?.length ?? 0
+  });
   return index;
 }
 
@@ -428,17 +508,21 @@ function nextClosing(starts: number[] | undefined, from: number) {
   return starts[low];
 }
 
-function privateBlockFromStart(source: string, tokens?: object): PrivateBlock | null {
+function privateBlockFromStart(source: string, tokens: MarkdownToken[]): PrivateBlock | null {
   const first = source[0];
   if (first === '[') {
     if (!/^\[[a-z]/i.test(source)) return null;
+    const previous = tokens.at(-1)?.raw;
+    if (previous && escapedAt(previous, previous.length)) return null;
     const index = privateClosings(source, tokens);
-    const offset = index.source.length - source.length;
+    const offset = index.length - source.length;
     for (const [pattern, tag, kind] of pairedPrivateBlocks) {
       const match = pattern.exec(source);
       if (!match) continue;
-      const close = nextClosing(index.paired.get(tag), offset + match[0].length);
-      if (close !== undefined) return { kind, raw: source.slice(0, close - offset + tag.length + 3) };
+      const after = offset + match[0].length;
+      const close =
+        tag === 'math' || tag === 'wrap' ? nextClosing(index.legacy.get(tag), after) : index.pairs.get(offset);
+      if (close !== undefined && close >= after) return { kind, raw: source.slice(0, close - offset + tag.length + 3) };
     }
     const toc = /^\[toc\]/i.exec(source);
     if (toc) return { kind: 'toc', raw: toc[0] };
@@ -539,8 +623,7 @@ function privateBlockPresentation(kind: string, raw: string) {
     toc: '目录',
     mermaid: 'Mermaid',
     chart: 'Build Chart',
-    graphviz: 'Graphviz',
-    'private-block': '站点私有块'
+    graphviz: 'Graphviz'
   };
   return { title: labels[kind] || '站点私有块', body: raw };
 }
@@ -551,7 +634,11 @@ const ForumPrivateBlockNode = TiptapNode.create({
   atom: true,
   isolating: true,
   addAttributes() {
-    return { kind: { default: 'private-block' }, raw: { default: '' } };
+    return {
+      kind: { default: 'private-block' },
+      raw: { default: '' },
+      continuesLine: { default: false, rendered: false }
+    };
   },
   parseHTML() {
     return [{ tag: 'div[data-composer-node="forum-private-block"]' }];
@@ -577,11 +664,17 @@ const ForumPrivateBlockNode = TiptapNode.create({
     start: privateBlockStart,
     tokenize(source, tokens) {
       const block = privateBlockFromStart(source, tokens);
-      return block ? { type: 'forumPrivateBlock', raw: block.raw, kind: block.kind } : undefined;
+      if (!block) return;
+      const next = source[block.raw.length];
+      return { type: 'forumPrivateBlock', ...block, continuesLine: next !== undefined && next !== '\n' };
     }
   },
   parseMarkdown(token, helpers) {
-    return helpers.createNode('forumPrivateBlock', { kind: token.kind, raw: token.raw });
+    return helpers.createNode('forumPrivateBlock', {
+      kind: token.kind,
+      raw: token.raw,
+      continuesLine: token.continuesLine
+    });
   },
   renderMarkdown: renderRawMarkdown
 });
@@ -770,6 +863,28 @@ function plainParagraphText(blocks: JSONContent[]) {
   return paragraphs.join('\n\n');
 }
 
+// Tiptap 3.31 renders a code mark around a placeholder with one backtick
+// per side (upstream #8298). Add any extra delimiters to the serialized
+// copy while the actual span text is available. Code excludes other marks.
+function prepareCodeSpans(node: JSONContent): JSONContent {
+  if (node.content) return { ...node, content: node.content.map(prepareCodeSpans) };
+  const text = node.text;
+  if (!text || !node.marks?.some((mark) => mark.type === 'code')) return node;
+
+  // An extra inner delimiter also prevents Tiptap from moving edge whitespace outside the mark.
+  const runs = new Set(text.match(/`+/g)?.map((run) => run.length));
+  let width = /^[\s`]|[\s`]$/.test(text) ? 2 : 1;
+  while (runs.has(width)) width++;
+  if (width === 1) return node;
+  const extra = '`'.repeat(width - 1);
+  // CommonMark removes one surrounding space unless the entire span is spaces.
+  const pad =
+    text.startsWith('`') || text.endsWith('`') || (text.startsWith(' ') && text.endsWith(' ') && /[^ ]/.test(text))
+      ? ' '
+      : '';
+  return { ...node, text: extra + pad + text + pad + extra };
+}
+
 const ComposerStarterKit = StarterKit.extend({
   addExtensions() {
     return (this.parent?.() ?? []).map((extension) => {
@@ -778,9 +893,22 @@ const ComposerStarterKit = StarterKit.extend({
         return extension.extend({
           renderMarkdown(node, helpers, context) {
             const text = plainParagraphText(node.content ?? []);
-            return text === undefined
-              ? extension.config.renderMarkdown!(node, helpers, context)
-              : helpers.renderChildren([{ type: 'text', text }]);
+            if (text !== undefined) return helpers.renderChildren([{ type: 'text', text }]);
+            const blocks = (node.content ?? []).map(prepareCodeSpans);
+            // The card and the text after it are distinct editor blocks but can share a source line.
+            let start = 0;
+            const spans: string[] = [];
+            for (let i = 1; i < blocks.length; i++) {
+              const previous = blocks[i - 1]!;
+              if (previous.type !== 'forumPrivateBlock' || !previous.attrs?.continuesLine) continue;
+              const next = blocks[i]!;
+              if (next.type !== 'forumPrivateBlock' && !(next.type === 'paragraph' && next.content?.length)) continue;
+              spans.push(helpers.renderChildren(blocks.slice(start, i), '\n\n'));
+              start = i;
+            }
+            if (!start) return extension.config.renderMarkdown!({ ...node, content: blocks }, helpers, context);
+            spans.push(helpers.renderChildren(blocks.slice(start), '\n\n'));
+            return spans.join('');
           }
         });
       }
@@ -929,8 +1057,16 @@ type UploadRange = {
   id: string;
   from: number;
   to: number;
+  original: Slice | string;
   placeholder?: ReturnType<typeof createUploadPlaceholder>;
 };
+
+// Mapping keeps the position current, but only an unchanged selection may be replaced.
+export function uploadTarget({ from, to, original }: UploadRange, current: Slice | string) {
+  const unchanged =
+    typeof current === 'string' ? current === original : typeof original !== 'string' && current.eq(original);
+  return { from: unchanged ? from : to, to };
+}
 
 export function createUploadPlaceholder(inline: boolean) {
   const element = document.createElement('span');
@@ -939,25 +1075,25 @@ export function createUploadPlaceholder(inline: boolean) {
   const label = document.createElement('span');
   label.setAttribute('role', 'status');
   label.textContent = inline ? '准备上传…' : '上传中…';
+  if (!inline) {
+    element.append(label);
+    return { element };
+  }
   const progress = document.createElement('progress');
   progress.max = 1;
-  progress.hidden = !inline;
   progress.setAttribute('aria-label', '上传进度');
   const cancelButton = document.createElement('button');
   cancelButton.type = 'button';
   cancelButton.textContent = '取消上传';
   cancelButton.hidden = true;
-  if (inline) {
-    const content = document.createElement('span');
-    content.className = 'composer-upload-content';
-    content.append(label, progress);
-    element.append(content, cancelButton);
-  } else element.append(label, progress, cancelButton);
+  const content = document.createElement('span');
+  content.className = 'composer-upload-content';
+  content.append(label, progress);
+  element.append(content, cancelButton);
   return {
     element,
     update({ label: text, fraction, cancel }: UploadFeedback) {
       if (label.textContent !== text) label.textContent = text;
-      progress.hidden = false;
       if (fraction === undefined) progress.removeAttribute('value');
       else progress.value = fraction;
       cancelButton.hidden = !cancel;
@@ -1168,6 +1304,7 @@ export function composerEditorExtensions(runtimeDocument: EditorRuntimeDocument 
     }
   });
   const attachmentLink = Link.extend({
+    markdownTokenizer: linkedImageTokenizer,
     addAttributes() {
       return {
         ...this.parent?.(),
@@ -1191,20 +1328,18 @@ export function composerEditorExtensions(runtimeDocument: EditorRuntimeDocument 
           : token,
         helpers
       );
-      return attachment && parsed && 'mark' in parsed
-        ? { ...parsed, attrs: { ...parsed.attrs, attachment: true } }
-        : parsed;
+      if (!parsed || !('mark' in parsed)) return parsed;
+      // Tiptap applies link marks to text. An image is a leaf block, so it
+      // needs the destination and title before the paragraph is split.
+      for (const child of parsed.content ?? []) {
+        if (child.type === 'image') child.attrs = { ...child.attrs, imageLink: parsed.attrs };
+      }
+      return attachment ? { ...parsed, attrs: { ...parsed.attrs, attachment: true } } : parsed;
     },
-    renderMarkdown(node, helpers, context) {
-      return Link.config.renderMarkdown!(
-        node,
-        {
-          ...helpers,
-          renderChildren: (children, separator) =>
-            helpers.renderChildren(children, separator) + (node.attrs?.attachment ? '|attachment' : '')
-        },
-        context
-      );
+    renderMarkdown(node, helpers) {
+      const { href, title, attachment } = node.attrs ?? {};
+      const label = helpers.renderChildren(node) + (attachment ? '|attachment' : '');
+      return markdownLink(label, href, title);
     }
   }).configure({ openOnClick: false, autolink: true });
   return [
@@ -1346,27 +1481,20 @@ export function analyzeMarkdown(markdown: string, site: RuntimeConfig['site'] | 
   const ubb = site === 'yaohuo';
   const hasPollMarker = !ubb && markdown.includes(pendingPollPrefix);
   const hasStardust = site === 'nodeseek' && markdown.includes(stardustPrefix);
-  const hasPrivateTags = !ubb && /\[(?:poll|details|spoiler)/i.test(markdown);
+  const hasPrivateTags = site === 'linuxdo' && /\[(?:poll|details|spoiler)/i.test(markdown);
   const hasTableCells = !ubb && /<t[dh]/i.test(markdown);
   // Code masking preserves offsets. A draft without any candidate validation markup needs no syntax tree.
   const activeMarkdown =
     hasPollMarker || hasStardust || hasPrivateTags || hasTableCells
-      ? maskMarkdownCode(markdown, hasPrivateTags, markdownParser)
+      ? maskComposerCode(markdown, hasPrivateTags)
       : markdown;
   const issues: ComposerValidationIssue[] = [];
   if (markdown.length > MAX_COMPOSER_MARKDOWN_LENGTH) {
     issues.push({ code: 'too-long', message: '正文超过允许长度' });
   }
   if (hasPrivateTags) {
-    for (const [tag, markers] of [
-      ['poll', /\[poll(?=[\s=\]]|$)|\[\/poll\]/gi],
-      ['details', /\[details(?=[\s=\]]|$)|\[\/details\]/gi],
-      ['spoiler', /\[spoiler(?=[\s=\]]|$)|\[\/spoiler\]/gi]
-    ] as const) {
-      let from: number | undefined;
-      for (let match = markers.exec(activeMarkdown); match; match = markers.exec(activeMarkdown)) {
-        from = match[0][1] === '/' ? undefined : (from ?? match.index);
-      }
+    for (const [tag, stack] of scanPrivateTags(activeMarkdown)) {
+      const from = stack[0];
       if (from !== undefined)
         issues.push({ code: `linuxdo-${tag}`, message: `[${tag} 缺少 [/${tag}]`, from, to: from + tag.length + 1 });
     }

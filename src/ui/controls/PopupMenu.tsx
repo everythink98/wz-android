@@ -1,4 +1,4 @@
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { useContext, useState, type ReactNode } from 'react';
 import {
   Modal,

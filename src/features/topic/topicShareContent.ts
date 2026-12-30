@@ -2,13 +2,13 @@ import { forumImagePixels } from '@/platform/media/imageDisplayDimensions';
 import {
   contentPart,
   forumPollMarker,
+  standaloneTopicPolls,
   prepareSanitizedForumContent,
   type CompiledForumContentRow
 } from '@/domain/forum/topicContentSplit';
 import { safeCssColor } from '@/domain/forum/safeCssColor';
 import { resolveSafeImageUrl } from '@/domain/forum/safeUrls';
 import {
-  hasStandalonePolls,
   isTopicAccessNotice,
   requireOpeningContent,
   type TopicRenderableContentRow
@@ -17,8 +17,15 @@ import { FORUM_TERMINAL_CODE_CLASS, resolvePictureSources } from '@/domain/forum
 import {
   FORUM_AUDIO_TAG,
   FORUM_DISCOURSE_POLL_TAG,
+  FORUM_LINK_CARD_TAG,
+  FORUM_MATH_BLOCK_TAG,
+  FORUM_MATH_INLINE_TAG,
   FORUM_NODESEEK_POLL_TAG,
+  FORUM_NODESEEK_STARDUST_TAG,
+  FORUM_REPLY_REFERENCE_TAG,
   FORUM_SHARE_EMBED_TAG,
+  FORUM_TERMINAL_REPORT_TAG,
+  FORUM_TERMINAL_TAB_TAG,
   FORUM_VIDEO_STICKER_TAG,
   FORUM_VIDEO_TAG
 } from '@/domain/forum/contentTags';
@@ -105,7 +112,7 @@ function pollHtml(poll: TopicPoll, showCounts = false) {
 // A live topic already has the reader's validated content plan, including its paragraph boundaries.
 function openingRows(topic: TopicDetail) {
   const reading = topic.preparedContent ? requireOpeningContent(topic).rows : undefined;
-  if (reading && !hasStandalonePolls(topic)) return reading;
+  if (reading && !standaloneTopicPolls(topic)) return reading;
   // Yaohuo keeps polls outside its sanitized article. Compile only the
   // separate poll markup, retaining the reader's original article rows.
   const preparedContent = prepareSanitizedForumContent(reading ? '' : topic.contentHtml, {
@@ -138,8 +145,8 @@ function openingRows(topic: TopicDetail) {
       for (const poll of topic.polls ?? []) {
         if (!included.has(poll)) content.insertAdjacentHTML('beforeend', pollHtml(poll, topic.source === 'yaohuo'));
       }
-      for (const tab of content.querySelectorAll('forum-terminal-tab')) {
-        if (tab.parentNode?.rawTagName?.toLowerCase() === 'forum-terminal-report') continue;
+      for (const tab of content.querySelectorAll(FORUM_TERMINAL_TAB_TAG)) {
+        if (tab.parentNode?.rawTagName?.toLowerCase() === FORUM_TERMINAL_REPORT_TAG) continue;
         tab.tagName = 'section';
         tab.insertAdjacentHTML(
           'afterbegin',
@@ -154,7 +161,7 @@ function openingRows(topic: TopicDetail) {
         );
       }
       changes.applyAll();
-      for (const image of content.querySelectorAll('img, forum-inline-image, forum-sticker')) {
+      for (const image of content.querySelectorAll([...IMAGE_TAGS].join(', '))) {
         if (image.rawTagName.toLowerCase() !== 'img') {
           if (!htmlElementAttribute(image, 'alt') && image.textContent) {
             setHtmlElementAttribute(image, 'alt', image.textContent);
@@ -202,7 +209,7 @@ function staticMarkup(
     const attribute = (name: string) => htmlElementAttribute(node, name) || '';
     if (tag === 'source' && node.parentNode?.rawTagName?.toLowerCase() === 'picture') {
       changes.replace(node, []);
-    } else if (tag === 'forum-link-card') {
+    } else if (tag === FORUM_LINK_CARD_TAG) {
       changes.replace(
         node,
         `<section><p><strong>${escapeHtmlText(attribute('title') || attribute('site'))}</strong></p>` +
@@ -240,21 +247,21 @@ function staticMarkup(
       const index = marker?.tag === tag ? marker.polls?.get(attribute(marker.attribute)) : undefined;
       const poll = index === undefined ? undefined : topic.polls?.[index];
       changes.replace(node, poll ? pollHtml(poll) : linkedNotice('投票', ''));
-    } else if (tag === 'forum-math-block' || tag === 'forum-math-inline') {
-      node.tagName = tag === 'forum-math-block' ? 'pre' : 'code';
-    } else if (tag === 'forum-terminal-tab') {
+    } else if (tag === FORUM_MATH_BLOCK_TAG || tag === FORUM_MATH_INLINE_TAG) {
+      node.tagName = tag === FORUM_MATH_BLOCK_TAG ? 'pre' : 'code';
+    } else if (tag === FORUM_TERMINAL_TAB_TAG) {
       changes.replace(
         node,
         `<section><p><strong>${escapeHtmlText(attribute('title'))}</strong></p>${node.innerHTML}</section>`
       );
     } else if (node.classList.contains(FORUM_TERMINAL_CODE_CLASS)) {
       node.tagName = 'pre';
-    } else if (tag === 'forum-reply-reference') {
+    } else if (tag === FORUM_REPLY_REFERENCE_TAG) {
       changes.replace(
         node,
         `<span>${escapeHtmlText([attribute('data-mention'), attribute('data-floor')].filter(Boolean).join(' '))}</span>`
       );
-    } else if (tag === 'forum-nodeseek-stardust') {
+    } else if (tag === FORUM_NODESEEK_STARDUST_TAG) {
       changes.replace(
         node,
         `<span>星尘支付${attribute('amount') ? ` · ${escapeHtmlText(attribute('amount'))} 星尘` : ''}，请在原站查看</span>`
@@ -327,6 +334,7 @@ function expandedRows(rows: readonly CompiledForumContentRow[]) {
       const row = rows[cursor];
       if (tabId && row.ancestorFrames[depth]?.semanticId !== tabId) return;
       cursor++;
+      if (row.type === 'poll' && row.includedInHeading) continue;
       if (row.type === 'terminalReportHeader') {
         const headers = [row];
         while (cursor < rows.length) {
@@ -394,7 +402,7 @@ export function prepareTopicShareContent(topic: TopicDetail) {
   if (topic.isPrivateMessage || topic.postType === 4) throw new Error('私信和悄悄话无法生成分享图片。');
   assertContentSize(topic.contentHtml.length);
   if (isTopicAccessNotice(topic)) throw new Error('当前没有权限读取正文，无法生成分享图片。');
-  if (!topic.contentHtml.trim() && !hasStandalonePolls(topic)) throw new Error('正文尚未加载，无法生成分享图片。');
+  if (!topic.contentHtml.trim() && !standaloneTopicPolls(topic)) throw new Error('正文尚未加载，无法生成分享图片。');
 
   const images: ShareImageSource[] = [];
   const rows: ShareRow[] = [];

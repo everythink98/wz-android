@@ -17,11 +17,10 @@ type TopicInputs = {
     | 'reconcileAccountStatus'
   >;
   write: Account['write'];
-  recovery: Pick<
+  hosts: Pick<
     Account['hosts'],
-    'requestNodeSeekVerification' | 'showLinuxDoVerification' | 'requestYaohuoVerification' | 'showYaohuoLogin'
+    'requestReadVerification' | 'showLinuxDoVerification' | 'showYaohuoLogin' | 'beginLinuxDoPacketAuthorization'
   >;
-  beginLinuxDoPacketAuthorization: Account['hosts']['beginLinuxDoPacketAuthorization'];
   openAccountSurface: ReturnType<typeof createAccountSurfaceOpener>;
   checkAccount: TopicComposerRouteRuntimeValue['checkAccount'];
   network: Pick<
@@ -30,7 +29,7 @@ type TopicInputs = {
   >;
 } & Pick<
   TopicRouteRuntimeValue,
-  'enabledSources' | 'appActive' | 'contentWidth' | 'entryPrefetch' | 'reader' | 'readerStyle' | 'notify'
+  'enabledSources' | 'appActive' | 'contentWidth' | 'entryPrefetch' | 'reader' | 'notify'
 >;
 
 export function useTopicRoutes({
@@ -39,7 +38,6 @@ export function useTopicRoutes({
   contentWidth,
   entryPrefetch,
   reader: readerContext,
-  readerStyle: readerStyleContext,
   notify,
   read: {
     readGateway,
@@ -56,8 +54,7 @@ export function useTopicRoutes({
     onSessionExpired,
     requestAccountRecheck
   },
-  recovery,
-  beginLinuxDoPacketAuthorization,
+  hosts: { requestReadVerification, showLinuxDoVerification, showYaohuoLogin, beginLinuxDoPacketAuthorization },
   openAccountSurface,
   checkAccount,
   network: { ensureNetworkProxyReady, networkProxyFetcher, webViewBlockMessage: networkProxyWebViewBlockMessage }
@@ -72,6 +69,7 @@ export function useTopicRoutes({
       getReplies: readGateway.getReplies,
       getReply: readGateway.getReply,
       getTopicExtras: readGateway.getTopicExtras,
+      getYaohuoOpeningPage: readGateway.getYaohuoOpeningPage,
       getTopicReading: readGateway.getTopicReading,
       reading: readGateway.reading,
       getLinuxDoInteractionConfig: readGateway.getLinuxDoInteractionConfig,
@@ -85,10 +83,9 @@ export function useTopicRoutes({
       enabledSources,
       entryPrefetch,
       account: {
-        requestNodeSeekVerification: recovery.requestNodeSeekVerification,
-        showLinuxDoVerification: recovery.showLinuxDoVerification,
-        requestYaohuoVerification: recovery.requestYaohuoVerification,
-        showYaohuoLogin: recovery.showYaohuoLogin,
+        requestReadVerification,
+        showLinuxDoVerification,
+        showYaohuoLogin,
         readGateway: topicReadGateway,
         openLogin: openAccountSurface,
         sessionEpochs: forumSessionEpochs,
@@ -111,11 +108,12 @@ export function useTopicRoutes({
       networkProxyWebViewBlockMessage,
       nodeSeekMediaUserAgent,
       notify,
-      reader: readerContext,
-      readerStyle: readerStyleContext
+      reader: readerContext
     }),
     [
-      recovery,
+      requestReadVerification,
+      showLinuxDoVerification,
+      showYaohuoLogin,
       topicReadGateway,
       openAccountSurface,
       forumSessionEpochs,
@@ -139,7 +137,6 @@ export function useTopicRoutes({
       notify,
       onSessionExpired,
       requestAccountRecheck,
-      readerStyleContext,
       reconcileAccountStatus
     ]
   );
@@ -155,7 +152,16 @@ export function useTopicRoutes({
       ensureWritableSession,
       isWritableSessionTicketCurrent,
       ensureNodeImageApiKey,
-      getUserAgent: (source) => (source === 'nodeseek' ? getNodeSeekUserAgent() : getLinuxDoUserAgent()),
+      getUserAgent(source) {
+        switch (source) {
+          case 'nodeseek':
+            return getNodeSeekUserAgent();
+          case 'linuxdo':
+            return getLinuxDoUserAgent();
+          case 'yaohuo':
+            return '';
+        }
+      },
       getEmojiUrls: readGateway.getEmojiUrls,
       getReadPlan: readGateway.getReadPlan,
       getLinuxDoTopicCreationContext: readGateway.getLinuxDoTopicCreationContext,

@@ -10,7 +10,8 @@ type Credentials = ReturnType<typeof useAccountCredentialController>;
 
 export function useAccountCenterCommands({
   notify,
-  credentials,
+  writeCredential,
+  openChallenge,
   openLogin,
   openUser,
   logout,
@@ -27,8 +28,9 @@ export function useAccountCenterCommands({
   getCheckOrigin
 }: {
   notify: (message: string) => void;
-  credentials: Pick<Credentials, 'writeCredential' | 'openLoginWithFill' | 'openAccountLogin'>;
-  openLogin: (site: SessionSite, message?: string) => void;
+  writeCredential: Credentials['writeCredential'];
+  openChallenge: () => void;
+  openLogin: (site: SessionSite, fill: boolean, message?: string) => void;
   openUser: (
     user: Extract<AccountCenterCommand, { type: 'open-user' }>['user'],
     initialTab?: Extract<AccountCenterCommand, { type: 'open-user' }>['initialTab']
@@ -102,9 +104,9 @@ export function useAccountCenterCommands({
           if (active !== site) notify(blocked);
           return;
         }
-        if (command.type === 'open-login') openLogin(site, command.message);
-        else if (command.type === 'open-login-with-fill') credentials.openLoginWithFill(site);
-        else credentials.openAccountLogin('linuxdo', false, true);
+        if (command.type === 'open-login') openLogin(site, false, command.message);
+        else if (command.type === 'open-login-with-fill') openLogin(site, true);
+        else openChallenge();
         return;
       }
       case 'open-user':
@@ -114,7 +116,7 @@ export function useAccountCenterCommands({
         return refresh(command.onSiteChecked);
       case 'save-credential':
       case 'delete-credential':
-        return credentials.writeCredential(command);
+        return writeCredential(command);
       default:
         command satisfies never;
     }

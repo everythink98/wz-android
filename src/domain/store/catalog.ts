@@ -176,6 +176,10 @@ export interface StoreMessage {
   createdAt?: string;
 }
 
+export function storeProductPrice(product: StoreProduct) {
+  return product.finalPrice ?? product.price;
+}
+
 export function storePurchaseBlock(
   product: StoreProduct,
   buyer: { uid: string; trustLevel?: number } | undefined,

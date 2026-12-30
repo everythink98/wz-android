@@ -17,9 +17,12 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.Date
 import java.util.TimeZone
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /** One bounded channel. Called only by the journal's serial writer. */
 internal class DiagnosticLogStore(
@@ -141,13 +144,14 @@ internal class DiagnosticLogStore(
     } finally { saveHealth() }
   }
 
-  fun read(): String = buildString {
+  fun read(onFailure: () -> Unit = {}): String = buildString {
     try {
       for (segment in prune()) {
         if (segment.createdAt < retentionCutoff()) continue
-        try { append(segment.file.readText()) } catch (_: Exception) { readFailureCount++ }
+        try { append(segment.file.readText()) }
+        catch (_: Exception) { readFailureCount++; onFailure() }
       }
-    } catch (_: Exception) { readFailureCount++ }
+    } catch (_: Exception) { readFailureCount++; onFailure() }
     finally { saveHealth() }
   }
 
@@ -157,13 +161,54 @@ internal class DiagnosticLogStore(
   )
 }
 
+// Network refreshes share a single pending slot on the serial writer. Full exports always run.
+internal class DiagnosticSnapshots(
+  private val writer: Executor,
+  private val now: () -> Long,
+  private val read: (networkOnly: Boolean, queueMs: Long) -> Map<String, Any>
+) {
+  private class Request(
+    val networkTimeoutMs: Double?,
+    val started: Long,
+    val reject: (String) -> Unit,
+    val complete: (Map<String, Any>) -> Unit
+  )
+
+  private val waiting = AtomicReference<Request?>()
+
+  fun submit(networkTimeoutMs: Double?, reject: (String) -> Unit, complete: (Map<String, Any>) -> Unit) {
+    val request = Request(networkTimeoutMs, now(), reject, complete)
+    if (networkTimeoutMs == null) return schedule { request }
+    if (!networkTimeoutMs.isFinite() || networkTimeoutMs <= 0) return reject("diagnostic_read_timeout")
+    val previous = waiting.getAndSet(request)
+    if (previous == null) schedule { waiting.getAndSet(null) }
+    else previous.reject("diagnostic_read_superseded")
+  }
+
+  private fun schedule(take: () -> Request?) {
+    try { writer.execute { take()?.let(::deliver) } }
+    catch (_: RejectedExecutionException) { take()?.let { it.reject("diagnostic_read_failed") } }
+  }
+
+  private fun deliver(request: Request) {
+    val budget = request.networkTimeoutMs
+    val queueMs = now() - request.started
+    if (budget != null && queueMs >= budget) return request.reject("diagnostic_read_timeout")
+    val snapshot = try { read(budget != null, queueMs) }
+    catch (_: Exception) { return request.reject("diagnostic_read_failed") }
+    if (budget != null && now() - request.started >= budget) return request.reject("diagnostic_read_timeout")
+    // The bridge conversion happens in this callback, after the submitting call has returned.
+    try { request.complete(snapshot) }
+    catch (_: Exception) { request.reject("diagnostic_read_failed") }
+  }
+}
+
 object DiagnosticJournal {
   private const val MAX_CRASH_BYTES = 256 * 1024
   private val processSessionId = "process-" + UUID.randomUUID().toString().replace("-", "")
   private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
     Thread(runnable, "diagnostic-writer").apply { isDaemon = true }
   }
-  private val lock = Any()
   private sealed class StorageBinding(
     val directory: File? = null,
     val js: DiagnosticLogStore? = null,
@@ -176,7 +221,7 @@ object DiagnosticJournal {
       StorageBinding(directory, js, native)
   }
   @Volatile private var binding: StorageBinding = StorageBinding.Unbound
-  private val pendingBatch = PendingDiagnosticBatch(executor, lock, { binding.directory != null }) { batch ->
+  private val pendingBatch = PendingDiagnosticBatch(executor, { binding.directory != null }) { batch ->
     val js = binding.js
     val jsLines = ArrayList<String>()
     val nativeLines = ArrayList<String>()
@@ -305,17 +350,34 @@ object DiagnosticJournal {
     return true
   }
 
-  private fun persistNativeCrash(error: Throwable) {
-    flushBeforeCrash()
-    val causes = generateSequence(error) { it.cause }.take(8).toList()
-    val stack = causes.flatMap { cause ->
-      listOf(cause.javaClass.name.takeIf { crashSymbolPattern.matches(it) } ?: "Throwable") +
-        cause.stackTrace.take(24).map { frame ->
+  private fun exceptionType(error: Throwable) =
+    error.javaClass.name.takeIf { crashSymbolPattern.matches(it) } ?: "Throwable"
+
+  private fun sanitizedStack(error: Throwable, frames: Int): String =
+    generateSequence(error) { it.cause }.take(8).flatMap { cause ->
+      listOf(exceptionType(cause)) +
+        cause.stackTrace.take(frames).map { frame ->
           val owner = frame.className.takeIf { crashSymbolPattern.matches(it) } ?: "unknown"
           val method = frame.methodName.takeIf { crashSymbolPattern.matches(it) || it == "<init>" || it == "<clinit>" } ?: "unknown"
           "    at $owner.$method([source]:${frame.lineNumber.coerceAtLeast(0)})"
         }
     }.joinToString("\n")
+
+  internal fun recordWebViewStartup(durationMs: Long, error: Throwable?) {
+    if (binding.directory == null) return
+    try {
+      val fields = mutableMapOf<String, Any>("durationMs" to durationMs)
+      if (error != null) {
+        fields["errorType"] = exceptionType(error)
+        fields["stack"] = sanitizedStack(error, 6)
+      }
+      recordApp("webview-startup", if (error == null) "success" else "failure", fields)
+    } catch (_: Exception) { pendingBatch.recordDrop() }
+  }
+
+  private fun persistNativeCrash(error: Throwable) {
+    flushBeforeCrash()
+    val stack = sanitizedStack(error, 24)
     val line = event("native-crash", "failure", mapOf("isFatal" to true, "stack" to stack)).toString() + "\n"
     val crash = binding.directory?.let { File(it, "crash.jsonl") } ?: return
     val previousJsCrash = try {
@@ -353,36 +415,51 @@ object DiagnosticJournal {
   fun recordNetwork(timeMs: Long, fields: Map<String, Any>) {
     try {
       val output = JSONObject()
-      for ((key, value) in fields) if (isSafeNetworkField(key, value)) output.put(key, value)
+      forEachSafeNetworkField(fields) { key, value -> output.put(key, value) }
       output.put("diagnosticKind", "network").put("timeMs", timeMs)
       putContext(output)
       pendingBatch.enqueue("native", output.toString())
     } catch (_: Exception) { pendingBatch.recordDrop() }
   }
 
-  fun snapshot(complete: (Map<String, Any>) -> Unit) {
-    executor.execute {
-      pendingBatch.flush()
-      val js = binding.js?.read() ?: ""
-      val native = binding.native?.read() ?: ""
-      val crash = try {
-        val file = binding.directory?.let { File(it, "crash.jsonl") }
-        if (file?.exists() == true) file.readText() else ""
-      } catch (_: Exception) { crashReadFailureCount.incrementAndGet(); "" }
-      complete(mapOf(
-        "jsLines" to js, "nativeLines" to native, "crashLines" to crash,
-        "health" to mapOf(
-          "available" to (binding.directory != null), "queueDroppedCount" to pendingBatch.droppedCount,
-          "crashWriteFailureCount" to crashWriteFailureCount.get(),
-          "crashReadFailureCount" to crashReadFailureCount.get(),
-          "js" to (binding.js?.health() ?: emptyMap<String, Any>()),
-          "native" to (binding.native?.health() ?: emptyMap<String, Any>())
-        )
-      ))
+  private val snapshots = DiagnosticSnapshots(executor, SystemClock::elapsedRealtime, ::readSnapshot)
+
+  fun snapshot(
+    networkTimeoutMs: Double? = null,
+    reject: (String) -> Unit = { Log.w("WzDiagnostics", it) },
+    complete: (Map<String, Any>) -> Unit
+  ) = snapshots.submit(networkTimeoutMs, reject, complete)
+
+  private fun readSnapshot(networkOnly: Boolean, queueMs: Long): Map<String, Any> {
+    val started = SystemClock.elapsedRealtime()
+    pendingBatch.flush()
+    val storage = binding
+    var incomplete = storage.js == null || storage.native == null
+    val js = storage.js?.read { incomplete = true } ?: ""
+    val native = storage.native?.read { incomplete = true } ?: ""
+    val health = mutableMapOf<String, Any>("available" to (storage.directory != null), "incomplete" to incomplete)
+    val result = mutableMapOf<String, Any>("jsLines" to js, "nativeLines" to native, "health" to health)
+    if (networkOnly) {
+      health["queueMs"] = queueMs
+      health["readMs"] = SystemClock.elapsedRealtime() - started
+      health["lineChars"] = js.length + native.length
+      return result
     }
+    result["crashLines"] = try {
+      val file = storage.directory?.let { File(it, "crash.jsonl") }
+      if (file?.exists() == true) file.readText() else ""
+    } catch (_: Exception) { crashReadFailureCount.incrementAndGet(); "" }
+    health["queueDroppedCount"] = pendingBatch.droppedCount
+    health["crashWriteFailureCount"] = crashWriteFailureCount.get()
+    health["crashReadFailureCount"] = crashReadFailureCount.get()
+    health["js"] = storage.js?.health() ?: emptyMap<String, Any>()
+    health["native"] = storage.native?.health() ?: emptyMap<String, Any>()
+    return result
   }
 
   private val networkEnums = mapOf(
+      "cancelReason" to GatewayCancelReason.entries.map { it.name.lowercase() }.toSet(),
+      "transportError" to transportErrorCodes,
       "socketFailure" to setOf("reset", "aborted", "closed", "refused", "unreachable", "timeout", "broken_pipe", "other"),
       "socketErrno" to setOf("ECONNRESET", "ECONNABORTED", "EBADF", "ENOTCONN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ETIMEDOUT", "EPIPE", "other"),
       "operation" to setOf("install", "request", "rotate-read-runtime", "cookie-response", "cookie-request", "cookie-persist", "cookie-barrier"),
@@ -392,14 +469,18 @@ object DiagnosticJournal {
       "cookieLifetime" to setOf("session", "persistent", "expired", "unknown"),
       "cookieAccepted" to setOf("accepted", "rejected", "not_submitted", "pending"),
       "cookieEndpoint" to setOf("auth", "connect", "site-config", "categories", "notifications", "topic", "feed", "other"),
-      "cookieTransport" to setOf("okhttp", "cronet", "webview"),
+      "cookieTransport" to setOf("yuetan", "okhttp", "webview", "cronet"),
+      "echStatus" to echHandshakeOutcomes.keys,
       "cookieBarrierReason" to setOf("startup", "source-change", "surface-open", "surface-close", "identity-change", "explicit-clear"),
       "cookieResult" to setOf("settled", "persisted", "flush_failed", "redirect_denied", "barrier_blocked", "epoch_changed", "login_superseded", "callback_timeout", "pending_write", "absent", "applied", "source_denied", "stale", "canceled", "baseline_changed", "write_failed"),
-      "phase" to setOf("request-config", "request-headers-start", "request-headers-end", "request-failed", "connection-write-stalled", "call-start", "image-lease-released", "image-call-failed", "response-body-end", "response-failed", "dns-start", "dns-end", "connect-start", "tls-start", "tls-end", "ech-end", "verification-failed", "connect-end", "connect-failed", "connection-acquired", "connection-released", "response-start", "response-headers", "call-end", "call-failed", "call-canceled", "intent", "publish", "cancel", "drain", "finish"),
-      "resource" to setOf("document", "script", "style", "other"),
+      "phase" to setOf("request-config", "gateway-exchange", "request-headers-start", "request-headers-end", "request-failed", "connection-write-stalled", "call-start", "image-lease-released", "image-call-failed", "response-body-end", "response-failed", "dns-start", "dns-end", "connect-start", "tls-start", "tls-end", "ech-end", "webview-route", "verification-failed", "connect-end", "connect-failed", "connection-acquired", "connection-released", "response-start", "response-headers", "call-end", "call-failed", "call-canceled", "intent", "publish", "cancel", "drain", "finish"),
+      "resource" to setOf("document", "script", "style", "other", "credit-page", "connect-page", "store-auth", "store-api", "cdk-page", "cdk-post", "forum-page", "forum-post",
+        "login-prepare", "login-submit", "logout-csrf", "logout", "worker-read"),
       "dnsQuery" to setOf("address", "https"),
+      "webRoute" to setOf("form", "fetch", "xhr", "chunks", "cors", "browser", "blocked", "delegated", "gateway-h1", "gateway-h2",
+        "page-open", "page-nav", "page-start", "page-end", "page-error", "page-return", "page-close"),
       "verificationFailure" to setOf("dns", "tls", "redirect", "response", "body", "transport", "http"),
-      "source" to setOf("v2ex", "nodeseek", "linuxdo", "yaohuo", "anonymous"),
+      "source" to (forumSites.sources + "anonymous"),
       "lane" to setOf("forum", "media"), "method" to setOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"),
       "addressFamily" to setOf("ipv4", "ipv6", "ipv4,ipv6", "unknown"),
       "protocol" to setOf("http/1.0", "http/1.1", "h2_prior_knowledge", "h2", "spdy/3.1", "quic", "unknown"),
@@ -411,8 +492,10 @@ object DiagnosticJournal {
       "imageContentType" to setOf("image", "svg", "html", "other", "unknown")
     )
   private val networkNumbers = setOf("surfaceGeneration", "generation", "previousGeneration", "elapsedMs", "queuedCount", "runningCount", "leaseCount", "cronetActiveCount", "status", "byteCount", "attempt", "cookieCount", "loginCookieCount", "storedLoginCookieCount", "cfClearanceCount", "storedCfClearanceCount", "cfClearanceDistinctCount", "storedCfClearanceDistinctCount", "cfClearancePartitionedCount", "cfClearanceUnpartitionedCount", "cookieRevision", "cookieIndex", "cookieEpoch", "requestCookieEpoch", "cookieWriteSequence")
-  private val networkTimeoutNumbers = setOf("connectTimeoutMs", "readTimeoutMs", "writeTimeoutMs", "callTimeoutMs")
-  private val networkBooleans = setOf("hasDiscoursePresent", "hasLoginCookie", "loginCookieChanged", "cookieBarrierBlocked",
+  private val networkIntegers = setOf("connectTimeoutMs", "readTimeoutMs", "writeTimeoutMs", "callTimeoutMs",
+    "transportActiveCount", "gatewayBudgetMs", "addressCount") +
+    GatewayStage.entries.map { it.field }
+  private val networkBooleans = setOf("mayHaveSent", "connectionReused", "localGateway502", "hasDiscoursePresent", "hasLoginCookie", "loginCookieChanged", "cookieBarrierBlocked",
     "hasCfClearance", "hasStoredCfClearance", "isCfClearanceCurrent", "isLoginCookieCurrent", "didCfClearanceChange")
   private val networkStringPatterns by lazy {
     val identity = Regex("[0-9a-f]{1,8}")
@@ -435,16 +518,14 @@ object DiagnosticJournal {
       else {
         val number = value.toDouble()
         number.isFinite() && number in 0.0..1_000_000_000.0 && (
-          key in networkNumbers || (key in networkTimeoutNumbers && number % 1.0 == 0.0)
+          key in networkNumbers || (key in networkIntegers && number % 1.0 == 0.0)
         )
       }
     }
     else -> false
   }
 
-  internal fun safeNetworkFields(fields: Map<String, Any>): Map<String, Any> {
-    val output = LinkedHashMap<String, Any>(fields.size)
-    for ((key, value) in fields) if (isSafeNetworkField(key, value)) output[key] = value
-    return output
+  internal inline fun forEachSafeNetworkField(fields: Map<String, Any>, consume: (String, Any) -> Unit) {
+    for ((key, value) in fields) if (isSafeNetworkField(key, value)) consume(key, value)
   }
 }

@@ -33,13 +33,14 @@ import { useScrollActionVisibility } from '@/ui/hooks/useScrollActionVisibility'
 import type {
   Category,
   FeedFilterState,
+  FeedResponse,
   FeedSource,
   Source,
   SourceFeedFilter,
   SourceLoadOutcomeKind,
   Topic
 } from '@/domain/forum/models';
-import { topicKey } from '@/domain/reader/readerData';
+import { topicKey } from '@/domain/forum/entityKeys';
 import {
   feedCategoriesBySource,
   feedFilterLabel,
@@ -68,14 +69,14 @@ import { useFeedListPaint } from './useFeedListPaint';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { useScopedVisit, useVisitCallback, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
 
-const AUTO_LOAD_SCROLL_STEP = 80;
 const FeedPager = memo(TabView);
 const FeedListPlaceholder = memo(TopicListPlaceholder);
 const FeedRouteFocused = createContext(true);
 
 export const FeedScreen = memo(function FeedScreen({
-  active = true,
+  active: screenActive = true,
   busy,
+  accountRecovery,
   categories,
   categoryFilter,
   feedHasMore,
@@ -83,6 +84,7 @@ export const FeedScreen = memo(function FeedScreen({
   feedItems,
   feedScope,
   newTopics,
+  pinIndex,
   carouselTopics,
   feedOutcomeKind,
   feedRefreshFailed,
@@ -110,16 +112,19 @@ export const FeedScreen = memo(function FeedScreen({
   onOpenTopic,
   onReadingFilterChange,
   onRefresh,
+  onRetrySource,
   onVerifyLinuxDo
 }: {
   active?: boolean;
   busy: boolean;
+  accountRecovery?: { message: string; actionLabel: string; onAction: () => void };
   categories: Category[];
   categoryFilter: string;
   feedHasMore: boolean;
   feedManualContinuation?: boolean;
   feedItems: Topic[];
   feedScope?: string;
+  pinIndex?: FeedResponse['pinIndex'];
   newTopics?: {
     count: number;
     retryLabel?: string;
@@ -155,11 +160,11 @@ export const FeedScreen = memo(function FeedScreen({
   onOpenTopic: (topic: Topic) => void;
   onReadingFilterChange: (filter: ReadingFilter) => void;
   onRefresh: () => void;
+  onRetrySource?: (source: Source) => void;
   onVerifyLinuxDo?: () => void;
 }) {
   const { styles, theme } = useReaderThemeStyles(createFeedStyles);
   const bottomBarHeight = useContext(BottomTabBarHeightContext) ?? 0;
-  const screenActive = active;
   const [backdropView, setBackdropView] = useState<ViewInstance | null>(null);
   const [sourceHeaderHeight, setSourceHeaderHeight] = useState(
     styles.feedFixedHeader.paddingTop + styles.feedSourceTab.minHeight
@@ -167,8 +172,7 @@ export const FeedScreen = memo(function FeedScreen({
   const [secondaryHeaderHeight, setSecondaryHeaderHeight] = useState(48);
   const selection = `${feedSource}:${feedFilter}:${categoryFilter}:${readingFilter}`;
   const listVisit = useScopedVisit(feedScope ?? selection);
-  const [deferredFor, setDeferredFor] = useState<ScopedVisit>();
-  const deferNewTopics = deferredFor === listVisit;
+  const [headersOnLeave, setHeadersOnLeave] = useState<{ visit: ScopedVisit; news: boolean; retry: boolean }>();
   const internalListRef = useRef<FlashListRef<Topic>>(null);
   const listRef = scrollRef || internalListRef;
   const { width: pagerWidth, height: pagerHeight } = useWindowDimensions();
@@ -179,7 +183,7 @@ export const FeedScreen = memo(function FeedScreen({
     onScroll: updateCreateActionForScroll,
     reset: resetCreateAction
   } = useScrollActionVisibility({
-    active,
+    active: screenActive,
     resetKey: selection
   });
   const enabledFeedSourceItems = useMemo(() => sourceFilterItems(enabledFeedSources), [enabledFeedSources]);
@@ -248,7 +252,7 @@ export const FeedScreen = memo(function FeedScreen({
   const feedTabOptions = useMemo(() => ({ labelStyle: styles.feedSourceLabel }), [styles.feedSourceLabel]);
   const canChangeFeedSelection = useLatestCallback(() => screenActive && isRouteFocused?.() !== false);
   const requestFeedLoadMore = useCallback(
-    (source: 'button' | 'scroll' = 'button', offsetY = 0) => {
+    (source: 'button' | 'scroll', offsetY = 0) => {
       if (
         !feedHasMore ||
         firstPageReadFailed ||
@@ -259,7 +263,7 @@ export const FeedScreen = memo(function FeedScreen({
       ) {
         return;
       }
-      const request = pageRequests.begin(feedPage + 1, source, offsetY, AUTO_LOAD_SCROLL_STEP);
+      const request = pageRequests.begin(feedPage + 1, source, offsetY);
       if (!request) return;
       const settle = (failed: boolean) => pageRequests.settle(request, failed);
       void Promise.resolve(onLoadMore()).then(
@@ -281,13 +285,16 @@ export const FeedScreen = memo(function FeedScreen({
   );
 
   const supportsNewTopics = feedSource === 'linuxdo' && feedFilter === 'latest';
-  const hasNewTopicsHeader = Boolean(newTopics?.count || newTopics?.retryLabel || newTopics?.loading);
+  const existing = headersOnLeave?.visit === listVisit ? headersOnLeave : undefined;
+  const showNewTopics =
+    existing?.news !== false && Boolean(newTopics?.count || newTopics?.retryLabel || newTopics?.loading);
+  const showPinRetry = existing?.retry !== false && pinIndex === 'incomplete' && !firstPageReadFailed;
   const updateNewTopicsPosition = useVisitCallback(listVisit, (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     if (!supportsNewTopics) return;
-    // Never add or remove the header above a reader who has already scrolled into the list.
+    // Neither banner may appear above a reader who has already scrolled into the list.
     // A fling can reach the top between two throttled samples. Its end event has the final position.
-    if (event.nativeEvent.contentOffset.y <= 1) setDeferredFor(undefined);
-    else if (!hasNewTopicsHeader) setDeferredFor(listVisit);
+    if (event.nativeEvent.contentOffset.y <= 1) setHeadersOnLeave(undefined);
+    else if (!existing) setHeadersOnLeave({ visit: listVisit, news: showNewTopics, retry: showPinRetry });
   });
   const handleScroll = useVisitCallback(listVisit, (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const offsetY = Math.max(0, event.nativeEvent.contentOffset.y);
@@ -314,21 +321,18 @@ export const FeedScreen = memo(function FeedScreen({
     }
   }, [loadMoreFailureSignal, pageRequests]);
 
-  const scrollFeedToTop = useCallback(
-    (animated = true) => {
-      listRef.current?.scrollToOffset({ offset: 0, animated });
-      setDeferredFor(undefined);
-      resetCreateAction();
-    },
-    [listRef, resetCreateAction]
-  );
+  const scrollFeedToTop = useCallback(() => {
+    listRef.current?.scrollToOffset({ offset: 0, animated: false });
+    setHeadersOnLeave(undefined);
+    resetCreateAction();
+  }, [listRef, resetCreateAction]);
 
   const commitFeedSelectionChange = useCallback(
     (commit: () => void) => {
       if (!canChangeFeedSelection()) return;
-      scrollFeedToTop(false);
+      scrollFeedToTop();
       commit();
-      requestAnimationFrame(() => scrollFeedToTop(false));
+      requestAnimationFrame(scrollFeedToTop);
     },
     [canChangeFeedSelection, scrollFeedToTop]
   );
@@ -398,7 +402,7 @@ export const FeedScreen = memo(function FeedScreen({
           topicStateIndex={topicStateIndex}
           showPinned
           showSource={feedSource === 'all'}
-          testID={index === 0 ? 'feed-topic-first' : undefined}
+          testID={index === 0 ? 'feed-topic-first' : `feed-row-${topicKey(topic)}`}
           topic={topic}
           onOpenTopic={onOpenTopic}
         />
@@ -469,6 +473,10 @@ export const FeedScreen = memo(function FeedScreen({
     ({ route }: { route: { key: string } }) => {
       const activeSource = route.key === feedSource;
       const loadingScene = renderFeedLoadingScene({ route });
+      const retrySources = failedFeedSources?.filter(
+        (source) => !(source === 'linuxdo' && onVerifyLinuxDo) && !(source === 'yaohuo' && accountRecovery)
+      );
+      const localRecovery = accountRecovery && visibleFeedItems.length > 0;
       const retry = firstPageReadFailed ? (
         <RecoverableEmptyState
           message={feedOutcomeKind === 'auth' ? '需要登录或验证，请完成后重试。' : '主题读取失败，请重试。'}
@@ -525,19 +533,34 @@ export const FeedScreen = memo(function FeedScreen({
               scrollEventThrottle={supportsNewTopics ? 16 : 64}
               {...FEED_LIST_PERFORMANCE_PROPS}
               ListHeaderComponent={
-                supportsNewTopics && !deferNewTopics && hasNewTopicsHeader && newTopics ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ busy: newTopics.loading }}
-                    disabled={newTopics.disabled || newTopics.loading || refreshing || loadingMore || busy}
-                    onPress={() => canChangeFeedSelection() && newTopics.onPress()}
-                    android_ripple={{ color: theme.line }}
-                    style={styles.newTopicsBanner}
-                  >
-                    <Text accessibilityLiveRegion="polite" style={styles.newTopicsLabel}>
-                      {newTopics.loading ? '正在加载新帖…' : (newTopics.retryLabel ?? `查看 ${newTopics.count} 个新帖`)}
-                    </Text>
-                  </Pressable>
+                supportsNewTopics && (showNewTopics || showPinRetry) ? (
+                  <>
+                    {showNewTopics && newTopics ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityState={{ busy: newTopics.loading }}
+                        disabled={newTopics.disabled || newTopics.loading || refreshing || loadingMore || busy}
+                        onPress={() => canChangeFeedSelection() && newTopics.onPress()}
+                        android_ripple={{ color: theme.line }}
+                        style={styles.newTopicsBanner}
+                      >
+                        <Text accessibilityLiveRegion="polite" style={styles.newTopicsLabel}>
+                          {newTopics.loading
+                            ? '正在加载新帖…'
+                            : (newTopics.retryLabel ?? `查看 ${newTopics.count} 个新帖`)}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {showPinRetry ? (
+                      <AppButton
+                        compact
+                        variant="ghost"
+                        label="置顶未更新，点击重试"
+                        disabled={busy || refreshing || loadingMore}
+                        onPress={() => canChangeFeedSelection() && onRefresh()}
+                      />
+                    ) : null}
+                  </>
                 ) : feedSource === 'nodeseek' && !allSourcesDisabled && carouselTopics?.length ? (
                   <FeedRouteFocused.Consumer>
                     {(focused) => (
@@ -551,7 +574,7 @@ export const FeedScreen = memo(function FeedScreen({
                       />
                     )}
                   </FeedRouteFocused.Consumer>
-                ) : feedSource === 'all' && (onVerifyLinuxDo || failedFeedSources?.length) ? (
+                ) : feedSource === 'all' && (onVerifyLinuxDo || retrySources?.length || localRecovery) ? (
                   <View style={styles.feedListFooter}>
                     {onVerifyLinuxDo ? (
                       <AppButton
@@ -563,14 +586,28 @@ export const FeedScreen = memo(function FeedScreen({
                         onPress={() => canChangeFeedSelection() && onVerifyLinuxDo()}
                       />
                     ) : null}
-                    {failedFeedSources?.map((source) => (
+                    {localRecovery ? (
+                      <>
+                        <Text style={styles.pageErrorText}>{accountRecovery.message}</Text>
+                        <AppButton
+                          compact
+                          variant="ghost"
+                          label={accountRecovery.actionLabel}
+                          onPress={() => canChangeFeedSelection() && accountRecovery.onAction()}
+                        />
+                      </>
+                    ) : null}
+                    {retrySources?.map((source) => (
                       <AppButton
                         key={source}
                         compact
                         variant="ghost"
-                        label={`前往 ${sourceLabel(source)} 重试`}
+                        label={onRetrySource ? `重试 ${sourceLabel(source)}` : `前往 ${sourceLabel(source)} 重试`}
+                        disabled={loadingMore || refreshing}
                         onPress={() => {
-                          if (canChangeFeedSelection()) changeFeedSourceValue(source);
+                          if (!canChangeFeedSelection()) return;
+                          if (onRetrySource) onRetrySource(source);
+                          else changeFeedSourceValue(source);
                         }}
                       />
                     ))}
@@ -581,6 +618,8 @@ export const FeedScreen = memo(function FeedScreen({
                 <View testID="feed-empty-state" onLayout={handleInitialListLoad}>
                   {allSourcesDisabled ? (
                     <NoContentSourcesState onManage={onManageContentSources} />
+                  ) : accountRecovery ? (
+                    <RecoverableEmptyState {...accountRecovery} />
                   ) : feedFailed ? (
                     retry
                   ) : (
@@ -612,7 +651,7 @@ export const FeedScreen = memo(function FeedScreen({
                 ) : visibleFeedItems.length > 0 && !busy && !refreshing ? (
                   firstPageReadFailed ? (
                     retry
-                  ) : feedOutcomeKind ? (
+                  ) : feedOutcomeKind === 'partial' ? null : feedOutcomeKind ? (
                     <Text testID="feed-end-of-list" style={styles.endOfListText}>
                       已经到底了
                     </Text>
@@ -644,12 +683,12 @@ export const FeedScreen = memo(function FeedScreen({
     [
       busy,
       bottomBarHeight,
+      accountRecovery,
       allSourcesDisabled,
       canChangeFeedSelection,
       carouselTopics,
       categoryFilter,
       changeFeedSourceValue,
-      deferNewTopics,
       failedFeedSources,
       feedEmptyText,
       feedFilter,
@@ -661,7 +700,8 @@ export const FeedScreen = memo(function FeedScreen({
       feedSource,
       handleScroll,
       handleScrollBeginDrag,
-      hasNewTopicsHeader,
+      showNewTopics,
+      showPinRetry,
       supportsNewTopics,
       updateNewTopicsPosition,
       listRef,
@@ -677,6 +717,7 @@ export const FeedScreen = memo(function FeedScreen({
       onManageContentSources,
       onOpenTopic,
       onRefresh,
+      onRetrySource,
       onVerifyLinuxDo,
       pagerWidth,
       refreshing,

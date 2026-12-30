@@ -1,7 +1,9 @@
 import { memo } from 'react';
 import { ScrollView, Text, View } from 'react-native';
 import { ActivityIndicator } from 'react-native-paper';
-import { WebView } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
+import { getStage1AllowedSubframeOrigins } from '../customLoginScripts';
+import { LINUXDO_VERIFICATION_ORIGINS } from './linuxDoVerificationDocument';
 import {
   ArrowLeft,
   CircleAlert,
@@ -15,8 +17,11 @@ import {
 import { type InlineLoginWebView, LoginWebViewAction, LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import type { AccountHostStyles } from '../accountHostStyles';
-import type { LinuxDoRecoveryPanel } from '../useVerificationController';
+import { recoveryStatus } from '../linuxDoReadRecovery';
+import type { LinuxDoRecoveryPanel } from '../linuxDoOperation';
 import { useLinuxDoVerificationPage, type LinuxDoVerificationPageProps } from './useLinuxDoVerificationPage';
+
+const verificationFrames = [...LINUXDO_VERIFICATION_ORIGINS, ...getStage1AllowedSubframeOrigins('turnstile')];
 
 type Props = LinuxDoVerificationPageProps & {
   userAgent?: string;
@@ -34,6 +39,20 @@ type Props = LinuxDoVerificationPageProps & {
 };
 
 type RecoveryEntry = LinuxDoRecoveryPanel['results'][number];
+
+function verificationHint(page: ReturnType<typeof useLinuxDoVerificationPage>, pendingReading: boolean) {
+  if (page.mainChallenge) {
+    if (page.noChallenge)
+      return pendingReading
+        ? '主站当前没有可完成的验证。检测通过后将尝试同步本次阅读记录。'
+        : '主站当前没有可完成的验证。可手动检测或切回 CDK。';
+    if (page.denied) return '主站暂未允许访问，请稍后再试。';
+    return page.slow ? '主站验证页加载较慢，可继续等待或刷新页面。' : '请在主站完成验证，完成后会自动检测。';
+  }
+  if (page.stage === 'challenge')
+    return page.slow ? '验证页加载较慢，可继续等待或刷新页面。' : '请完成网页中的验证，无需登录。完成后会自动检测。';
+  return page.slow ? '主站加载较慢，可继续等待或刷新页面。' : '正在确认主站访问，若未自动继续，可点击下方检测。';
+}
 
 function recoveryEntryPresentation(entry: RecoveryEntry, styles: AccountHostStyles) {
   if (entry.outcome === 'completed') {
@@ -61,7 +80,6 @@ export function LinuxDoVerifyModal(props: Props) {
     checking: busy,
     credentialFillPending,
     credentialSaved,
-    githubAuthMode = false,
     loginFormMode,
     linuxDoSession,
     linuxDoWebViewError,
@@ -78,16 +96,16 @@ export function LinuxDoVerifyModal(props: Props) {
   } = props;
   const recovery = recoveryPanel && recoveryPanel.phase !== 'idle' ? recoveryPanel : undefined;
   const web = !recovery || recovery.phase === 'web';
-  const page = useLinuxDoVerificationPage({ ...props, dedicated: recoveryPanel?.dedicated ?? false, web });
+  const page = useLinuxDoVerificationPage({
+    ...props,
+    dedicated: recoveryPanel?.dedicated ?? false,
+    verificationEntry: recoveryPanel?.verificationEntry,
+    web
+  });
   const view = page.webViewProps;
   const verifying = !!recovery || page.stage !== 'account';
   const result = recovery?.phase === 'result';
-  const canRetry = recovery?.results.some(
-    ({ outcome }) => outcome === 'pending' || outcome === 'verification-required'
-  );
-  const blocked = recovery?.results.some(({ outcome }) => outcome === 'verification-required');
-  const completed =
-    result && recovery.results.length > 0 && recovery.results.every(({ outcome }) => outcome === 'completed');
+  const { canRetry, blocked, pendingReading, completed, hasPage } = recoveryStatus(recovery?.results ?? []);
   const ResultIcon = blocked ? CircleAlert : completed ? CircleCheck : ShieldCheck;
   const resultColor = blocked
     ? styles.verificationWarning.color
@@ -121,34 +139,28 @@ export function LinuxDoVerifyModal(props: Props) {
     <LoginWebViewModal
       visible={showLinuxDoPanel}
       inline={props.inlineRecovery}
-      title={verifying ? 'linux.do 安全验证' : githubAuthMode ? '应用内 GitHub 登录' : 'linux.do 登录'}
+      title={verifying ? 'linux.do 安全验证' : 'linux.do 登录'}
       subtitle={
-        recovery
-          ? recovery.results.some(({ kind }) => kind === 'page')
-            ? '恢复页面访问'
-            : '恢复阅读记录同步'
-          : verifying
-            ? ''
-            : githubAuthMode
-              ? '完成 GitHub 授权后将自动返回主站，支持切后台确认 2FA'
-              : linuxDoSession.summaryLabel
+        recovery ? (hasPage ? '恢复页面访问' : '恢复阅读记录同步') : verifying ? '' : linuxDoSession.summaryLabel
       }
       loading={web && !busy && !webViewBlockMessage && loadingLinuxDoPage && !page.slow}
-      loadingText={
-        page.stage === 'returning'
-          ? '正在返回主站…'
-          : verifying
-            ? '正在打开验证页面…'
-            : githubAuthMode
-              ? '正在打开 GitHub 授权页面…'
-              : '正在打开登录页面…'
-      }
+      loadingText={page.stage === 'returning' ? '正在返回主站…' : verifying ? '正在打开验证页面…' : '正在打开登录页面…'}
       error={web && !busy ? webViewBlockMessage || linuxDoWebViewError : ''}
       onClose={close}
+      headerAction={
+        !busy &&
+        !loginFormMode &&
+        !webViewBlockMessage &&
+        ((web && page.stage === 'challenge') || (result && canRetry)) ? (
+          <LoginWebViewAction
+            icon={ShieldCheck}
+            label={page.mainSite ? 'CDK 验证' : '主站验证'}
+            onPress={page.switchEntry}
+          />
+        ) : undefined
+      }
       actions={
-        web && page.stage === 'forum' && !webViewBlockMessage ? (
-          <LoginWebViewAction icon={ShieldCheck} label="备用验证" disabled={busy} onPress={page.openAlternate} />
-        ) : !recovery && !githubAuthMode && page.stage === 'account' ? (
+        !recovery && page.stage === 'account' ? (
           <>
             {credentialSaved ? (
               <LoginWebViewAction
@@ -169,13 +181,7 @@ export function LinuxDoVerifyModal(props: Props) {
       footer={
         web && verifying && !busy && !needsReopen && !webViewBlockMessage ? (
           <Text style={styles.verificationHint} accessibilityLiveRegion="polite">
-            {page.stage === 'challenge'
-              ? '请完成网页中的验证，无需登录。完成后会自动检测。'
-              : page.slow
-                ? '主站加载较慢，可继续等待或刷新页面。'
-                : page.stage === 'returning'
-                  ? '正在确认主站访问；若未自动继续，可点击下方检测。'
-                  : '完成网页验证后，点击下方检测并继续。'}
+            {verificationHint(page, !!pendingReading)}
           </Text>
         ) : undefined
       }
@@ -184,6 +190,7 @@ export function LinuxDoVerifyModal(props: Props) {
           icon={result && !canRetry ? ArrowLeft : ShieldCheck}
           primary
           label={primaryLabel}
+          disabled={web && page.mainChallenge && !page.noChallenge && !needsReopen}
           loading={busy}
           onPress={primaryAction}
         />
@@ -235,7 +242,13 @@ export function LinuxDoVerifyModal(props: Props) {
             <Text style={styles.verificationTitle}>
               {blocked ? '还需要一次验证' : canRetry ? '等待继续检测' : completed ? '验证已完成' : '检测结果'}
             </Text>
-            {blocked ? <Text style={styles.verificationBody}>站点仍在拦截请求，可以重新验证后再试。</Text> : null}
+            {blocked ? (
+              <Text style={styles.verificationBody}>
+                {pendingReading
+                  ? '阅读记录仍未同步。可切换验证入口，或关闭后继续阅读。'
+                  : '站点仍在拦截请求，可以重新验证后再试。'}
+              </Text>
+            ) : null}
             {recovery.results.map((entry, index) => {
               const { Icon: EntryIcon, color, message } = recoveryEntryPresentation(entry, styles);
               return (
@@ -253,12 +266,15 @@ export function LinuxDoVerifyModal(props: Props) {
           </View>
         </ScrollView>
       ) : page.active ? (
-        <WebView
+        <AppWebView
+          intent={
+            page.stage === 'account' ? undefined : { purpose: 'verification', origins: LINUXDO_VERIFICATION_ORIGINS }
+          }
+          androidNavigationAllowedSubframeOrigins={page.stage === 'account' ? undefined : verificationFrames}
           userAgent={props.userAgent || undefined}
           key={linuxDoWebViewKey}
           ref={linuxDoWebViewRef}
           source={view.source}
-          androidUseAppRequestHandler={view.androidUseAppRequestHandler}
           androidLayerType="hardware"
           javaScriptEnabled
           javaScriptCanOpenWindowsAutomatically={false}

@@ -13,8 +13,6 @@ export function extractRenderHtmlNodeText(node: HtmlNode): string {
 export type RenderHtmlMockOptions = {
   contentWidth?: number;
   includeSourceRenderer?: boolean;
-  onConfigMount?: (selectable?: boolean) => void;
-  overrides?: Record<string, unknown>;
   wrapActualDefault?: (props: any) => void;
 };
 
@@ -30,8 +28,7 @@ export function createRenderHtmlMock(options: RenderHtmlMockOptions = {}) {
       default: (props: React.ComponentProps<typeof actual.default>) => {
         onRender(props);
         return ReactModule.createElement(actual.default, props);
-      },
-      ...options.overrides
+      }
     };
   }
 
@@ -40,14 +37,12 @@ export function createRenderHtmlMock(options: RenderHtmlMockOptions = {}) {
     Text: NativeText,
     View: NativeView
   } = require('react-native') as typeof import('react-native');
-  const RenderersContext = ReactModule.createContext<Record<string, React.ComponentType<any>>>({});
   const RenderersPropsContext = ReactModule.createContext<
     Record<string, { onPress?: (event: { stopPropagation: () => void }, href: string) => void }>
   >({});
 
   const result: Record<string, unknown> = {
     useContentWidth: () => options.contentWidth ?? 320,
-    __useMockRenderers: () => ReactModule.useContext(RenderersContext),
     getNativePropsForTNode: jest.fn(() => ({})),
     useInternalRenderer: () => ({ rendererProps: {} }),
     HTMLContentModel: { block: 'block', mixed: 'mixed', textual: 'textual' },
@@ -61,24 +56,11 @@ export function createRenderHtmlMock(options: RenderHtmlMockOptions = {}) {
       ReactModule.createElement(ReactModule.Fragment, null, children),
     RenderHTMLConfigProvider: ({
       children,
-      defaultTextProps,
-      renderers = {},
       renderersProps = {}
     }: {
       children?: React.ReactNode;
-      defaultTextProps?: { selectable?: boolean };
-      renderers?: Record<string, React.ComponentType<any>>;
       renderersProps?: Record<string, { onPress?: (event: { stopPropagation: () => void }, href: string) => void }>;
-    }) => {
-      ReactModule.useEffect(() => {
-        options.onConfigMount?.(defaultTextProps?.selectable);
-      }, [defaultTextProps?.selectable]);
-      return ReactModule.createElement(
-        RenderersContext.Provider,
-        { value: renderers },
-        ReactModule.createElement(RenderersPropsContext.Provider, { value: renderersProps }, children)
-      );
-    },
+    }) => ReactModule.createElement(RenderersPropsContext.Provider, { value: renderersProps }, children),
     TChildrenRenderer: ({ tchildren }: { tchildren: HtmlNode[] }) =>
       ReactModule.createElement(
         NativeView,
@@ -126,5 +108,5 @@ export function createRenderHtmlMock(options: RenderHtmlMockOptions = {}) {
     };
   }
 
-  return { ...result, ...options.overrides };
+  return result;
 }

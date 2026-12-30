@@ -234,7 +234,7 @@ class ForumTerminalTextTest {
   }
 
   @Test
-  fun registersTheTerminalViewAtAppStartup() {
+  fun loadedTerminalModuleRegistersBothViewsUnderTheSameExpoName() {
     val app = terminalAppContext()
     assertEquals("ForumTerminalText", app.registry.getModuleHolder(ForumTerminalTextView::class.java)?.name)
     assertEquals("ForumTerminalText", app.registry.getModuleHolder(ForumTerminalReportHeader::class.java)?.name)

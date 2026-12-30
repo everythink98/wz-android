@@ -17,6 +17,18 @@ function nodesWithTag(node: TNode, tagName: string): TNode[] {
   );
 }
 
+function standardFontEngine() {
+  return new TRenderEngine({
+    cssProcessorConfig: {
+      inlinePropertiesWhitelist: ['color', 'fontWeight', 'fontStyle', 'textAlign', 'textDecorationLine']
+    },
+    customizeHTMLModels(models) {
+      return { ...models, ...createHtmlCustomElementModels('standard') };
+    },
+    stylesConfig: { baseStyle: { fontSize: 16, lineHeight: 24 }, enableUserAgentStyles: true }
+  });
+}
+
 describe('topic HTML element models', () => {
   it('keeps full-size stickers out of native text-line layout', () => {
     expect(createHtmlCustomElementModels('standard')[FORUM_STICKER_TAG].contentModel).toBe(HTMLContentModel.block);
@@ -45,18 +57,9 @@ describe('topic HTML element models', () => {
   });
 
   it('keeps legacy font size and color in rendered styles', () => {
-    const engine = new TRenderEngine({
-      cssProcessorConfig: {
-        inlinePropertiesWhitelist: ['color', 'fontWeight', 'fontStyle', 'textAlign', 'textDecorationLine']
-      },
-      customizeHTMLModels(models) {
-        return { ...models, ...createHtmlCustomElementModels('standard') };
-      },
-      stylesConfig: { baseStyle: { fontSize: 16 }, enableUserAgentStyles: true }
-    });
-    const tree = engine.buildTTree(
+    const tree = standardFontEngine().buildTTree(
       '<p><font size="5">前言</font><font size="6">论坛总规则</font>' +
-        '<font size="99" color="magenta">将严格控制灌水！</font>' +
+        '<font size="99" color="magenta">将严格控制灌水！</font><font color="magenta">对照</font>' +
         '<font color="darkgreen">新规则</font><font color="darkred">版规说明</font></p>'
     );
     const fontNodes = nodesWithTag(tree, 'font');
@@ -65,13 +68,15 @@ describe('topic HTML element models', () => {
       { size: '5' },
       { size: '6' },
       { size: '99', color: 'magenta' },
+      { color: 'magenta' },
       { color: 'darkgreen' },
       { color: 'darkred' }
     ]);
     expect(fontNodes.map((node) => node.getNativeStyles())).toEqual([
       expect.objectContaining({ fontSize: 24, lineHeight: 36 }),
       expect.objectContaining({ fontSize: 32, lineHeight: 48 }),
-      expect.objectContaining({ color: 'magenta' }),
+      expect.objectContaining({ color: 'magenta', fontSize: 16, lineHeight: 24 }),
+      expect.objectContaining({ color: 'magenta', fontSize: 16, lineHeight: 24 }),
       expect.objectContaining({ color: 'darkgreen' }),
       expect.objectContaining({ color: 'darkred' })
     ]);
@@ -97,16 +102,7 @@ describe('topic HTML element models', () => {
   });
 
   it('sanitizes legacy font color values and resolves relative legacy font sizes', () => {
-    const engine = new TRenderEngine({
-      cssProcessorConfig: {
-        inlinePropertiesWhitelist: ['color', 'fontWeight', 'fontStyle', 'textAlign', 'textDecorationLine']
-      },
-      customizeHTMLModels(models) {
-        return { ...models, ...createHtmlCustomElementModels('standard') };
-      },
-      stylesConfig: { baseStyle: { fontSize: 16 }, enableUserAgentStyles: true }
-    });
-    const tree = engine.buildTTree(
+    const tree = standardFontEngine().buildTTree(
       '<p><font color="#ff00aa">hex</font>' +
         '<font color="javascript:alert(1)">bad-url</font>' +
         '<font color="expression(alert(1))">bad-expr</font>' +

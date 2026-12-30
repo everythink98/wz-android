@@ -17,9 +17,12 @@ describe('LinuxDo boost data', () => {
       user: { id: '7', username: 'alice', displayName: 'alice', source: 'linuxdo' },
       content: [{ text: '前排 & 合影 ' }, { emoji: ':bili_057:', imageUrl: 'https://cdn.ldstatic.com/emoji.png' }]
     });
-    expect(
-      linuxDoBoostFromData({ ...boost, user: { ...boost.user, name: ' ', display_username: '山月' } })?.user
-    ).toMatchObject({ username: 'alice', displayName: '山月' });
+    const author = linuxDoBoostFromData({
+      ...boost,
+      user: { username: 'alice', name: ' ', display_username: '山月' }
+    })?.user;
+    expect(author).toMatchObject({ username: 'alice', displayName: '山月' });
+    expect(author).not.toHaveProperty('id');
     expect(
       linuxDoBoostFromData({
         ...boost,
@@ -28,16 +31,18 @@ describe('LinuxDo boost data', () => {
     ).toEqual([{ text: '保留' }, { text: ':bad:' }]);
   });
 
-  it('validates duplicate entries before keeping the first valid boost per ID', () => {
-    const invalid = { ...boost, user: { username: '\ud800' } };
-    const empty = { ...invalid, cooked: '' };
+  it('keeps the first valid boost per ID even when malformed entries precede it', () => {
+    const invalid = { ...boost, user: { username: ' ' } };
+    const malformed = { ...boost, user: { username: '\ud800' } };
+    const empty = { ...boost, cooked: '' };
     const duplicate = { ...boost, can_delete: false };
-    const result = linuxDoBoostFields({ boosts: [empty, boost, duplicate, { ...boost, id: 52 }, empty] });
+    const result = linuxDoBoostFields({
+      boosts: [invalid, malformed, empty, boost, duplicate, { ...boost, id: 52 }, empty]
+    });
     expect(result.boosts?.map(({ id, canDelete }) => [id, canDelete])).toEqual([
       [51, true],
       [52, true]
     ]);
-    expect(() => linuxDoBoostFields({ boosts: [boost, invalid] })).toThrow(URIError);
   });
 
   it('keeps only the alt text for insecure boost images and resolves relative emoji over HTTPS', () => {

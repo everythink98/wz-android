@@ -81,10 +81,10 @@ class BackupExportTest {
   }
 
   @Test fun malformedActivityResultsReturnToTheCoroutineWithoutThrowingOnTheMainThread() {
-    val contract = BackupDocumentContract()
-    assertTrue(contract.parseResult("backup.json", android.app.Activity.RESULT_OK, null) is BackupDocumentResult.Failed)
-    assertTrue(contract.parseResult("backup.json", 42, null) is BackupDocumentResult.Failed)
-    assertEquals(BackupDocumentResult.Canceled, contract.parseResult("backup.json", android.app.Activity.RESULT_CANCELED, null))
+    val contract = BackupDocumentContract
+    assertTrue(contract.parseResult(android.app.Activity.RESULT_OK, null) is BackupDocumentResult.Failed)
+    assertTrue(contract.parseResult(42, null) is BackupDocumentResult.Failed)
+    assertEquals(BackupDocumentResult.Canceled, contract.parseResult(android.app.Activity.RESULT_CANCELED, null))
   }
 
   @Test fun writesAllUtf8BytesAndClosesBeforeSuccess() {

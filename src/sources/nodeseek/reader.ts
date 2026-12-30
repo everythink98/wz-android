@@ -1,14 +1,22 @@
+import { deferOpening } from '@/sources/readContract';
 import { mergeTopics } from '@/domain/forum/feed';
+import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import {
   withBrowserFetchIntent,
   withDefaultBrowserFetchIntent,
   type BrowserFetchIntent
 } from '@/platform/network/browserFetchIntent';
-import { fetchWithTimeout, RequestCanceledError, type RequestOptions } from '@/platform/network/request';
+import {
+  fetchWithTimeout,
+  readTextResponse,
+  RequestCanceledError,
+  type RequestOptions
+} from '@/platform/network/request';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import type { NodeSeekSearchFilter } from '@/domain/forum/searchFilters';
+import { findReplyLocation } from '@/domain/forum/replyLocation';
 import { NodeSeekReplySearchIncomplete } from '@/domain/forum/replySearchContinuation';
 import type {
   Category,
@@ -25,7 +33,8 @@ import type {
   UserDetails,
   UserReference
 } from '@/domain/forum/models';
-import { elementText, isRecord, parseHtml, parsePositiveInteger } from '@/domain/forum/html';
+import { elementText, parseHtml, parsePositiveInteger } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { accessRequirementFromText } from '@/domain/forum/accessRequirements';
 import {
   NODESEEK_BASE_URL,
@@ -42,7 +51,6 @@ import {
   nodeSeekTopicPagePath,
   nodeSeekTopicUrl,
   optionalBoolean,
-  optionalInteger,
   optionalNonNegativeInteger,
   parseNodeSeekPageDocument,
   requireNodeSeekTopicEvidence,
@@ -125,12 +133,14 @@ export async function getNodeSeekLinkedPolls(
     return { partialErrorCount: 0, polls: undefined };
   }
   const pending = [...missingIds];
-  const requestOptions = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
+  const batch = new AbortController();
+  const cancel = () => batch.abort();
+  const requestOptions = withDefaultBrowserFetchIntent({ ...options, signal: batch.signal }, 'topic', 'foreground');
   const loaded: TopicPoll[] = [];
   let next = 0;
   async function readPending() {
     while (next < pending.length) {
-      if (options.signal?.aborted) throw new RequestCanceledError();
+      if (batch.signal.aborted) throw new RequestCanceledError();
       const index = next++;
       const id = pending[index]!;
       try {
@@ -144,12 +154,24 @@ export async function getNodeSeekLinkedPolls(
           if (!poll || poll.id !== id) throw new Error('NodeSeek 未返回对应投票');
           return poll;
         });
-      } catch {
-        if (options.signal?.aborted) throw new RequestCanceledError();
+      } catch (error) {
+        if (error instanceof RequestCanceledError) {
+          cancel();
+          throw error;
+        }
+        if (batch.signal.aborted) throw new RequestCanceledError();
+        // Optional polls can be incomplete. A challenge stops the entire queue, including other workers.
+        if (sourceErrorFromUnknown('nodeseek', error).kind === 'verification-required') next = pending.length;
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(pending.length, MAX_POLL_READS_PER_PAGE) }, readPending));
+  if (options.signal?.aborted) throw new RequestCanceledError();
+  options.signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    await Promise.all(Array.from({ length: Math.min(pending.length, MAX_POLL_READS_PER_PAGE) }, readPending));
+  } finally {
+    options.signal?.removeEventListener('abort', cancel);
+  }
   if (options.signal?.aborted) throw new RequestCanceledError();
   const polls = loaded.filter(Boolean);
   const partialErrorCount = pending.length - polls.length;
@@ -201,6 +223,7 @@ export async function fetchNodeSeekTextResult(
   bodyReadyTrace?: DiagnosticTrace
 ) {
   const requestOptions = { ...options, timeoutMs: options.timeoutMs ?? NODESEEK_READ_TIMEOUT_MS };
+  const { browserFetchIntent } = requestOptions;
   const headers: HeadersInit = {
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.7',
     Referer: BASE_URL,
@@ -210,17 +233,12 @@ export async function fetchNodeSeekTextResult(
     ),
     ...requestHeaders
   };
-  const response = await fetchWithTimeout(
+  const { response, text } = await fetchWithTimeout(
     `${BASE_URL}${path}`,
-    withBrowserFetchIntent(
-      {
-        headers
-      },
-      requestOptions.browserFetchIntent || { owner: 'feed', priority: 'foreground' }
-    ),
-    requestOptions
+    browserFetchIntent ? withBrowserFetchIntent({ headers }, browserFetchIntent) : { headers },
+    requestOptions,
+    readTextResponse
   );
-  const text = await response.text();
   if (bodyReadyTrace) markDiagnosticStage(bodyReadyTrace, 'parse', { source: 'nodeseek', state: 'body-ready' });
   const pageDocument =
     /html/i.test(response.headers.get('content-type') || '') || /^\s*</.test(text)
@@ -234,7 +252,7 @@ export async function fetchNodeSeekTextResult(
       throw Object.assign(new Error(message), { status: response.status });
     }
   }
-  if (!response.ok && requestOptions.browserFetchIntent?.owner === 'account') {
+  if (!response.ok && browserFetchIntent?.owner === 'account') {
     throw new Error(`HTTP ${response.status}`);
   }
   if (!response.ok && (response.status === 403 || response.status === 404) && accessRequirementFromText(text)) {
@@ -262,12 +280,8 @@ function nodeSeekSearchRejectionMessage(response: Response, text: string, pageDo
   return '';
 }
 
-export async function fetchNodeSeekJson(
-  path: string,
-  options: NodeSeekOptions = {},
-  requestHeaders: Record<string, string> = {}
-) {
-  const { response, text } = await fetchNodeSeekTextResult(path, options, requestHeaders);
+export async function fetchNodeSeekJson(path: string, options: NodeSeekOptions = {}) {
+  const { response, text } = await fetchNodeSeekTextResult(path, options);
   return proveForumReadResponse(response, () => parseNodeSeekJsonText(text));
 }
 
@@ -299,14 +313,12 @@ export async function getNodeSeekFeed(
     feedFilter?: NodeSeekFeedFilter;
   } = {}
 ): Promise<FeedResponse<string>> {
-  const requestOptions = withDefaultBrowserFetchIntent(options, 'feed', 'foreground');
   const page = options.page || 1;
-  const feedFilter = options.feedFilter || (options.category ? 'replyTime' : 'postTime');
   const {
     pageDocument,
     response,
     text: html
-  } = await fetchNodeSeekTextResult(listPath(page, options.category, feedFilter), requestOptions);
+  } = await fetchNodeSeekTextResult(listPath(page, options.category, options.feedFilter), options);
   const document = pageDocument ?? parseNodeSeekPageDocument(html);
   const { candidateCount, items, useRendered } = parseNodeSeekList(document, 'feed', html);
   const carouselTopics = page === 1 && useRendered ? mergeTopics([], nodeSeekCarouselTopics(document)) : [];
@@ -324,16 +336,16 @@ export async function getNodeSeekFeed(
     hasMore,
     nextPage: nextPage || null
   };
+  const expectedEmpty = !candidateCount && (page > 1 || Boolean(options.category));
+  const parseEmpty = !items.length && !expectedEmpty;
   const parsed = annotateSourceDiagnosticSummary(result, {
     parserVariant: useRendered ? 'rendered-list' : 'embedded-list',
     candidateCount,
     validCount: result.items.length,
-    droppedCount: Math.max(0, candidateCount - result.items.length),
-    isExpectedEmpty: candidateCount === 0 && (page > 1 || Boolean(options.category)),
-    isParseEmpty: page === 1 && !options.category && candidateCount === 0,
-    hasRepeatedCursor: Boolean(nextPage && nextPage === page)
+    isExpectedEmpty: expectedEmpty || (items.length > 0 && !filtered.length),
+    isParseEmpty: parseEmpty
   });
-  if (page === 1 && !options.category && candidateCount === 0) {
+  if (parseEmpty) {
     rejectForumReadResponse(response);
   } else {
     acceptForumReadResponse(response);
@@ -342,8 +354,7 @@ export async function getNodeSeekFeed(
 }
 
 export async function getNodeSeekCategories(options: NodeSeekOptions = {}) {
-  const requestOptions = withDefaultBrowserFetchIntent(options, 'feed', 'foreground');
-  const { pageDocument, response, text: html } = await fetchNodeSeekTextResult('/', requestOptions);
+  const { pageDocument, response, text: html } = await fetchNodeSeekTextResult('/', options);
   const document = pageDocument ?? parseNodeSeekPageDocument(html);
   const embedded = document.embedded;
   const embeddedCategories = embedded ? normalizeCategories(embedded) : ([] as Category[]);
@@ -359,10 +370,9 @@ export async function getNodeSeekCategories(options: NodeSeekOptions = {}) {
     parserVariant: embeddedCategories.length ? 'embedded-categories' : 'rendered-categories',
     candidateCount,
     validCount: result.items.length,
-    droppedCount: Math.max(0, candidateCount - result.items.length),
-    isParseEmpty: candidateCount === 0
+    isParseEmpty: !result.items.length
   });
-  if (candidateCount === 0) {
+  if (!result.items.length) {
     rejectForumReadResponse(response);
   } else {
     acceptForumReadResponse(response);
@@ -493,21 +503,36 @@ export async function getNodeSeekTopic(
   const replyCandidates = Math.max(rendered?.replies.length ?? 0, comments.length - 1);
   const renderedReplies = rendered?.replies.length ? rendered.replies : undefined;
   const replyComments = comments.slice(1);
+  const embeddedFloors = replyComments.flatMap((comment) => {
+    const floor = isRecord(comment) ? optionalNonNegativeInteger(comment.floorIndex ?? comment.floor) : undefined;
+    return floor === undefined ? [] : [floor];
+  });
   const confirmedFloors = renderedReplies
     ? renderedReplies.flatMap((reply) => (reply.floor === undefined ? [] : [reply.floor]))
-    : replyComments.flatMap((comment) => {
-        const floor = isRecord(comment) ? optionalInteger(comment.floorIndex ?? comment.floor) : undefined;
-        return floor === undefined ? [] : [floor];
-      });
+    : embeddedFloors;
   const missingFloorCount = renderedReplies
     ? renderedReplies.filter((reply) => !reply.floor).length
     : replyComments.filter(
-        (comment) => isRecord(comment) && optionalInteger(comment.floorIndex ?? comment.floor) === undefined
+        (comment) => isRecord(comment) && optionalNonNegativeInteger(comment.floorIndex ?? comment.floor) === undefined
       ).length;
+  const confirmedFirstPage =
+    resolvedNodeSeekPostPage(pageDocument, id, responseUrl) === 1 &&
+    [postData?.postPage, postData?.post_page].every((page) => page === undefined || nodeSeekPositiveId(page) === 1);
+  const pageCount = postData && nodeSeekEmbeddedPostPageCount(postData);
+  const complete = paged.replies.length === replyCandidates && paged.replyNextPage !== 1;
   const result = {
     ...paged,
+    ...(confirmedFirstPage && pageCount && pageCount >= pages.lastPage ? { nodeSeekLastPage: pageCount } : {}),
+    ...(confirmedFirstPage && complete
+      ? {
+          nodeSeekFirstPage: {
+            confirmedFloors: renderedReplies ? confirmedFloors.concat(embeddedFloors) : confirmedFloors,
+            linkedPage: pages.lastPage
+          }
+        }
+      : {}),
     ...(pollOwners.pendingOpening.length
-      ? { pendingOpening: { source: 'nodeseek' as const, pollIds: pollOwners.pendingOpening } }
+      ? deferOpening({ source: 'nodeseek', pollIds: pollOwners.pendingOpening })
       : {}),
     ...(options.deferPolls && pollOwners.pendingIds.length ? { nodeSeekReplyPollIds: pollOwners.pendingIds } : {}),
     replyWatermark: confirmedNodeSeekWatermark(
@@ -515,20 +540,19 @@ export async function getNodeSeekTopic(
         items: paged.replies,
         confirmedFloors,
         currentPage: 1,
-        resolvedPageConfirmed: resolvedNodeSeekPostPage(pageDocument, id, responseUrl) === 1,
-        hasMore: Boolean(paged.replyHasMore) || paged.replies.length !== replyCandidates,
+        resolvedPageConfirmed: confirmedFirstPage,
+        hasMore: Boolean(paged.replyHasMore) || !complete,
         nextPage: paged.replyNextPage ?? null
       },
       paged.replyCount === 0
     ),
     mediaReferrer: { documentUrl },
-    replyCompleteness: paged.replies.length === replyCandidates ? ('complete' as const) : ('partial' as const)
+    replyCompleteness: complete ? ('complete' as const) : ('partial' as const)
   };
   const parsed = annotateSourceDiagnosticSummary(result, {
     parserVariant: rendered ? 'rendered-topic' : 'embedded-topic',
     candidateCount: 1 + replyCandidates,
     validCount: 1 + result.replies.length,
-    droppedCount: Math.max(0, replyCandidates - result.replies.length),
     partialErrorCount: pollOwners.partialErrorCount,
     missingFloorCount
   });
@@ -536,15 +560,19 @@ export async function getNodeSeekTopic(
   return parsed;
 }
 
+type NodeSeekInitialTopic = TopicDetail & {
+  /** Evidence for reusing the same read, without retaining a second copy of its replies. */
+  nodeSeekFirstPage?: { confirmedFloors: number[]; linkedPage: number };
+};
+
 type NodeSeekChronologicalRepliesOptions = NodeSeekOptions & {
   page?: number;
   limit?: number;
   offset?: number | null;
-  fillPages?: boolean;
   orderedWindow?: boolean;
   replyCount?: number;
   targetReply?: ReplyLocationTarget;
-  initialTopicPageRead?: boolean;
+  initialTopic?: NodeSeekInitialTopic;
 };
 
 type NodeSeekChronologicalReplies = RepliesResponse & {
@@ -564,8 +592,9 @@ function confirmedNodeSeekWatermark(result: NodeSeekChronologicalReplies, knownE
   const unseen = new Set(result.confirmedFloors);
   const lastFloor = page * NODESEEK_FLOORS_PER_PAGE;
   let highest = 0;
-  for (const { floor } of result.items) {
+  for (const { floor, replyLocationConflict } of result.items) {
     if (
+      replyLocationConflict ||
       floor === undefined ||
       floor <= lastFloor - NODESEEK_FLOORS_PER_PAGE ||
       floor > lastFloor ||
@@ -592,7 +621,7 @@ function projectNodeSeekOrderedPageItems(
   const byLocation = new Map<string, (typeof items)[number]>();
   const unlocated: typeof items = [];
   for (const reply of items) {
-    const floor = positiveReplyLocation(reply.floor);
+    const floor = reply.replyLocationConflict ? undefined : positiveReplyLocation(reply.floor);
     if (floor && (floor < firstFloor || floor > lastFloor) && confirmed.has(floor)) {
       if (reply.hot || reply.pinned) continue;
       // A sparse window alone cannot prove that the origin returned the wrong page.
@@ -628,7 +657,7 @@ function projectNodeSeekOrderedPage(result: NodeSeekChronologicalReplies, page: 
   // The projected rows are already sorted by floor. Only gaps between distinct confirmed floors matter.
   for (const item of items) {
     const floor = positiveReplyLocation(item.floor);
-    if (!floor || !confirmed.has(floor)) {
+    if (item.replyLocationConflict || !floor || !confirmed.has(floor)) {
       partial = true;
       continue;
     }
@@ -681,9 +710,8 @@ async function resolveNodeSeekTailChronological(
   id: string,
   options: NodeSeekChronologicalRepliesOptions,
   initialPage: number,
-  initialResult: NodeSeekChronologicalReplies
+  initial: NodeSeekChronologicalReplies
 ) {
-  const initial = projectNodeSeekOrderedPage(initialResult, initialPage);
   assertNodeSeekAdjacentPageEvidence(initial, initialPage, {
     allowEmpty: initialPage === 1 && options.replyCount === 0 && !initial.hasMore && !initial.nextPage
   });
@@ -696,7 +724,6 @@ async function resolveNodeSeekTailChronological(
             page,
             offset: (page - 1) * NODESEEK_FLOORS_PER_PAGE,
             limit: NODESEEK_FLOORS_PER_PAGE,
-            fillPages: false,
             orderedWindow: true,
             targetReply: undefined
           }),
@@ -710,38 +737,41 @@ async function resolveNodeSeekTailChronological(
 async function fillNodeSeekRepliesLimit(
   id: string,
   options: NodeSeekChronologicalRepliesOptions,
-  result: RepliesResponse,
-  limit: number
-): Promise<RepliesResponse> {
-  if (!result.items.length && result.hasMore && result.nextPage) {
-    throw new Error('NodeSeek 原站回复窗口为空');
+  first: NodeSeekChronologicalReplies
+) {
+  const pages = [first];
+  const limit = options.limit || 30;
+  let tail = first;
+  let count = first.items.length;
+  while (count < limit && tail.hasMore && tail.nextPage) {
+    const page = tail.nextPage;
+    if (page <= (tail.currentPage ?? 0)) break;
+    const window = await getNodeSeekRepliesChronological(id, {
+      ...options,
+      page,
+      offset: tail.nextOffset,
+      limit: limit - count,
+      orderedWindow: true
+    });
+    const next = projectNodeSeekOrderedPage(window, page);
+    // Legacy start reads can lack page evidence entirely. Never mix them into a confirmed cursor.
+    if (tail.resolvedPageConfirmed || next.responsePageResolved) assertNodeSeekAdjacentPageEvidence(next, page);
+    else if (!next.items.length) throw new Error('NodeSeek 原站回复窗口为空');
+    tail = next;
+    pages.push(tail);
+    count += tail.items.length;
   }
-  if (result.items.length >= limit || !result.hasMore || !result.nextPage) {
-    return result;
-  }
-  const page = options.page || 1;
-  const offset = typeof options.offset === 'number' ? options.offset : null;
-  if (result.nextPage === page && result.nextOffset === offset) {
-    return result;
-  }
-  const extra = await getNodeSeekRepliesChronological(id, {
-    ...options,
-    page: result.nextPage,
-    offset: result.nextOffset,
-    limit: limit - result.items.length
-  });
-  const combined = {
-    ...extra,
-    completeness:
-      result.completeness === 'partial' || extra.completeness === 'partial'
-        ? ('partial' as const)
-        : ('complete' as const),
-    items: [...result.items, ...extra.items]
+  if (pages.length === 1) return { result: first, tail };
+  const combined: NodeSeekChronologicalReplies = {
+    ...first,
+    items: pages.flatMap((window) => window.items),
+    confirmedFloors: pages.flatMap((window) => window.confirmedFloors ?? []),
+    completeness: pages.some((window) => window.completeness === 'partial') ? 'partial' : 'complete',
+    hasMore: tail.hasMore,
+    nextPage: tail.nextPage,
+    nextOffset: tail.nextOffset
   };
-  return mergeSourceDiagnosticSummaries(combined, 'multi-page-replies', [result, extra], {
-    validCount: combined.items.length,
-    hasRepeatedCursor: false
-  });
+  return { result: mergeSourceDiagnosticSummaries(combined, 'multi-page-replies', pages), tail };
 }
 
 function annotateNodeSeekReplies(
@@ -764,7 +794,6 @@ function annotateNodeSeekReplies(
     parserVariant,
     candidateCount,
     validCount: result.items.length,
-    droppedCount: Math.max(0, candidateCount - result.items.length),
     missingFloorCount,
     isExpectedEmpty: candidateCount === 0,
     hasRepeatedCursor: result.nextPage === page && result.nextOffset === offset
@@ -775,9 +804,32 @@ function positiveReplyLocation(value: number | undefined) {
   return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-function matchesNodeSeekReplyLocation(reply: RepliesResponse['items'][number], target: ReplyLocationTarget) {
-  const commentId = positiveReplyLocation(target.commentId);
-  return commentId ? reply.commentId === commentId : reply.floor === positiveReplyLocation(target.floor);
+function nodeSeekInitialWindow(id: string, topic: NodeSeekInitialTopic | undefined) {
+  if (
+    topic?.source !== 'nodeseek' ||
+    topic.id !== id ||
+    !topic.nodeSeekFirstPage ||
+    topic.replyCompleteness !== 'complete' ||
+    topic.replyNextPage === 1
+  )
+    return;
+  const nextPage = topic.replyNextPage ?? null;
+  return projectNodeSeekOrderedPage(
+    {
+      items: topic.replies,
+      currentPage: 1,
+      currentOffset: 0,
+      previousPage: null,
+      previousOffset: null,
+      nextPage,
+      nextOffset: nextPage ? (nextPage - 1) * NODESEEK_FLOORS_PER_PAGE : null,
+      hasMore: Boolean(nextPage),
+      nodeSeekLastPage: Math.max(topic.nodeSeekFirstPage.linkedPage, topic.nodeSeekLastPage ?? 1),
+      confirmedFloors: topic.nodeSeekFirstPage.confirmedFloors,
+      resolvedPageConfirmed: true
+    },
+    1
+  );
 }
 
 async function getNodeSeekRepliesChronological(
@@ -804,42 +856,44 @@ async function getNodeSeekRepliesChronological(
         cursor.seedPage > cursor.lastPage)
     )
       throw new Error('NodeSeek 继续查找与当前目标不匹配');
-    let pagesRead = options.initialTopicPageRead ? 1 : 0;
+    const initialTopic = cursor ? undefined : options.initialTopic;
+    const opening = options.verification ? undefined : nodeSeekInitialWindow(id, initialTopic);
+    let pagesRead = initialTopic ? 1 : 0;
     const hintedPage = positiveReplyLocation(target.pageHint);
+    // Recent notifications often land at the end. A miss cannot rule out any other page by comment id.
     const firstPage =
       hintedPage ||
-      (floor ? Math.floor((floor - 1) / NODESEEK_FLOORS_PER_PAGE) + 1 : positiveReplyLocation(options.page) || 1);
+      (floor ? Math.floor((floor - 1) / NODESEEK_FLOORS_PER_PAGE) + 1 : opening && initialTopic?.nodeSeekLastPage) ||
+      positiveReplyLocation(options.page) ||
+      1;
     const fetchPage = async (page: number) => {
+      if (page === 1 && opening) return opening;
       pagesRead++;
-      const result = await getNodeSeekRepliesChronological(id, {
+      return getNodeSeekRepliesChronological(id, {
         ...options,
-        fillPages: false,
-        limit: NODESEEK_FLOORS_PER_PAGE,
+        // Inspect the entire physical page before filtering pinned and hot copies.
+        limit: Number.MAX_SAFE_INTEGER,
         offset: null,
         page,
         targetReply: undefined
       });
-      return result;
     };
     const readPage = async (page: number) => {
       const result = await fetchPage(page);
       assertNodeSeekResolvedPage(result, page);
       return result;
     };
-    const targetResult = (result: NodeSeekChronologicalReplies, page: number) =>
-      result.nextPage && result.nextPage !== page
-        ? { ...result, nextOffset: (result.nextPage - 1) * NODESEEK_FLOORS_PER_PAGE }
-        : result;
     const hasTarget = (result: NodeSeekChronologicalReplies) => {
       if (!commentId && floor && !result.confirmedFloors?.includes(floor)) {
         return false;
       }
-      return result.items.some((reply) => matchesNodeSeekReplyLocation(reply, target));
+      return Boolean(findReplyLocation(result.items, target));
     };
     let seedPage = cursor?.seedPage ?? firstPage;
-    let nextPage = cursor?.nextPage ?? 1;
+    let nextPage = cursor?.nextPage ?? (opening ? 2 : 1);
     let lastPage = cursor?.lastPage ?? seedPage;
     if (!cursor) {
+      if (opening && firstPage !== 1 && commentId && hasTarget(opening)) return opening;
       const firstResult = await fetchPage(firstPage);
       const needsConfirmation = firstResult.currentPage !== firstPage || firstResult.resolvedPageConfirmed !== true;
       if (
@@ -850,9 +904,14 @@ async function getNodeSeekRepliesChronological(
       }
       seedPage = needsConfirmation ? firstResult.currentPage! : firstPage;
       const seedResult = needsConfirmation ? await readPage(seedPage) : firstResult;
-      const firstWindow = projectNodeSeekOrderedPage(seedResult, seedPage);
-      if (hasTarget(firstWindow)) return targetResult(firstWindow, seedPage);
-      lastPage = Math.max(seedPage, firstWindow.nodeSeekLastPage || seedPage, firstWindow.nextPage || seedPage);
+      const firstWindow = seedResult === opening ? seedResult : projectNodeSeekOrderedPage(seedResult, seedPage);
+      if (hasTarget(firstWindow)) return firstWindow;
+      lastPage = Math.max(
+        seedPage,
+        opening?.nodeSeekLastPage ?? 1,
+        firstWindow.nodeSeekLastPage ?? 1,
+        firstWindow.nextPage ?? 1
+      );
     }
     if (commentId) {
       for (; nextPage <= lastPage; nextPage++) {
@@ -861,7 +920,7 @@ async function getNodeSeekRepliesChronological(
           throw new NodeSeekReplySearchIncomplete({ topicId: id, commentId, nextPage, lastPage, seedPage });
         }
         const result = projectNodeSeekOrderedPage(await readPage(nextPage), nextPage);
-        if (hasTarget(result)) return targetResult(result, nextPage);
+        if (hasTarget(result)) return result;
         lastPage = Math.max(lastPage, result.nodeSeekLastPage || nextPage, result.nextPage || nextPage);
       }
     }
@@ -887,7 +946,7 @@ async function getNodeSeekRepliesChronological(
   const confirmed = new Set<number>();
   let missingFloorCount = 0;
   for (const reply of renderedRows ?? []) {
-    const floor = optionalInteger(reply.floor);
+    const floor = optionalNonNegativeInteger(reply.floor);
     if (floor && floor > 0) confirmed.add(floor);
     if (!reply.floor) missingFloorCount++;
   }
@@ -899,14 +958,14 @@ async function getNodeSeekRepliesChronological(
       if (++verifiedCount > 1) throw new Error('NodeSeek 返回了多条同 ID 的回复');
     }
     if (!renderedRows && firstPage && index === 0) continue;
-    const floor = optionalInteger(comment.floorIndex ?? comment.floor);
+    const floor = optionalNonNegativeInteger(comment.floorIndex ?? comment.floor);
     if (floor && floor > 0) confirmed.add(floor);
     if (!renderedRows && floor === undefined) missingFloorCount++;
   }
 
   const startFloor = firstPage ? 0 : floorOffset;
   const embedded = normalizeReplies(comments, {
-    contentOverrides: renderedRows?.filter((reply) => reply.contentHtml),
+    contentOverrides: renderedRows,
     skipFirst: firstPage,
     floorOffset: startFloor,
     lockedForEdit
@@ -942,14 +1001,13 @@ async function getNodeSeekRepliesChronological(
     nextPage,
     nextOffset: withinPage ? consumed : nextPage ? (nextPage - 1) * NODESEEK_FLOORS_PER_PAGE : null
   };
-  const annotated = annotateNodeSeekReplies(result, {
+  return annotateNodeSeekReplies(result, {
     parserVariant: renderedRows ? 'rendered-replies' : 'embedded-replies',
     candidateCount,
     missingFloorCount,
     offset,
     page
   });
-  return requestOptions.fillPages ? fillNodeSeekRepliesLimit(id, requestOptions, annotated, limit) : annotated;
 }
 
 export type NodeSeekTopicReplyPage = {
@@ -993,10 +1051,12 @@ export async function getNodeSeekReplies(
     fillPages?: boolean;
     replyCount?: number;
     topicPage?: NodeSeekTopicReplyPage;
-    initialTopicPageRead?: boolean;
+    initialTopic?: NodeSeekInitialTopic;
+    deferPolls?: boolean;
   }
 ): Promise<RepliesResponse> {
   const { order, position } = options;
+  if (options.signal?.aborted) throw new RequestCanceledError();
   const seed = options.topicPage;
   if (
     seed &&
@@ -1008,7 +1068,7 @@ export async function getNodeSeekReplies(
         position.page === seed.page.currentPage &&
         (position.offset === null || seed.page.currentOffset === position.offset)))
   ) {
-    return prepareReplyPagePolls(seed.page, options, seed.pollIds);
+    return options.deferPolls ? seed.page : prepareReplyPagePolls(seed.page, options, seed.pollIds);
   }
   const requestPosition =
     position.kind === 'cursor'
@@ -1019,15 +1079,18 @@ export async function getNodeSeekReplies(
   const initial = await getNodeSeekRepliesChronological(id, {
     ...options,
     ...requestPosition,
-    orderedWindow: position.kind !== 'target',
-    fillPages: order === 'oldest' ? options.fillPages : false
+    orderedWindow: position.kind !== 'target'
   });
   const projected = position.kind !== 'target' ? projectNodeSeekOrderedPage(initial, requestPosition.page) : initial;
   const { page, result: chronological } =
     position.kind === 'start' && order === 'newest'
       ? await resolveNodeSeekTailChronological(id, options, requestPosition.page, projected)
       : { page: requestPosition.page, result: projected };
-  if (position.kind === 'cursor' || (position.kind === 'start' && !chronological.items.length)) {
+  const fill = order === 'oldest' && position.kind !== 'target' && options.fillPages;
+  if (
+    position.kind === 'cursor' ||
+    (position.kind === 'start' && (!chronological.items.length || (fill && chronological.responsePageResolved)))
+  ) {
     assertNodeSeekAdjacentPageEvidence(chronological, page, {
       allowEmpty:
         position.kind === 'start' &&
@@ -1037,23 +1100,22 @@ export async function getNodeSeekReplies(
         !chronological.nextPage
     });
   }
-  const {
-    nodeSeekLastPage: _nodeSeekLastPage,
-    responsePageResolved: _responsePageResolved,
-    ...replyWindow
-  } = chronological;
+  const { result, tail } = fill
+    ? await fillNodeSeekRepliesLimit(id, options, chronological)
+    : { result: chronological, tail: chronological };
+  const { nodeSeekLastPage: _nodeSeekLastPage, responsePageResolved: _responsePageResolved, ...replyWindow } = result;
   const oriented = orientReplyWindow(
     copySourceDiagnosticSummary(
       {
         ...replyWindow,
-        replyWatermark: confirmedNodeSeekWatermark(chronological, options.replyCount === 0),
+        replyWatermark: confirmedNodeSeekWatermark(tail, options.replyCount === 0),
         completeness: replyWindow.completeness || 'partial'
       },
-      chronological
+      result
     ),
     order
   );
-  return prepareReplyPagePolls(oriented, options);
+  return options.deferPolls ? oriented : prepareReplyPagePolls(oriented, options);
 }
 
 export async function resolveNodeSeekUser(username: string, options: NodeSeekOptions = {}): Promise<UserReference> {
@@ -1067,19 +1129,14 @@ export async function resolveNodeSeekUser(username: string, options: NodeSeekOpt
       loginRequired: true
     });
   }
-  const requestOptions = withDefaultBrowserFetchIntent(options, 'user', 'foreground');
-  const data = await fetchNodeSeekJson(`/api/account/find/${encodeURIComponent(requestedUsername)}`, requestOptions);
+  const data = await fetchNodeSeekJson(`/api/account/find/${encodeURIComponent(requestedUsername)}`, options);
   return parseNodeSeekUserReference(requestedUsername, data);
 }
 
 export async function getNodeSeekProfileRecord(id: string, options: NodeSeekOptions = {}) {
   const requestedId = id.trim();
   if (!/^\d+$/.test(requestedId)) throw new Error('NodeSeek 用户主页需要数字用户 ID');
-  const requestOptions = withDefaultBrowserFetchIntent(options, 'user', 'foreground');
-  const data = await fetchNodeSeekJson(
-    `/api/account/getInfo/${encodeURIComponent(requestedId)}?readme=1`,
-    requestOptions
-  );
+  const data = await fetchNodeSeekJson(`/api/account/getInfo/${encodeURIComponent(requestedId)}?readme=1`, options);
   return parseNodeSeekUserIdentity(requestedId, data);
 }
 
@@ -1091,7 +1148,7 @@ export async function getNodeSeekUserTopics(profile: UserDetails, options: NodeS
   const page = parsePositiveInteger(options.cursor) || 1;
   const data = await fetchNodeSeekJson(
     `/api/content/list-discussions?uid=${encodeURIComponent(profile.id)}&page=${page}`,
-    withDefaultBrowserFetchIntent(options, 'user', 'foreground')
+    options
   );
   if (!isRecord(data) || !Array.isArray(data.discussions)) throw new Error('NodeSeek 主题列表响应不完整');
   return parseNodeSeekUserTopics(profile, data.discussions, page);
@@ -1101,7 +1158,7 @@ export async function getNodeSeekUserReplies(profile: UserDetails, options: Node
   const page = parsePositiveInteger(options.cursor) || 1;
   const data = await fetchNodeSeekJson(
     `/api/content/list-comments?uid=${encodeURIComponent(profile.id)}&page=${page}`,
-    withDefaultBrowserFetchIntent(options, 'user', 'foreground')
+    options
   );
   if (!isRecord(data) || !Array.isArray(data.comments)) throw new Error('NodeSeek 回复列表响应不完整');
   return parseNodeSeekUserReplies(profile, data.comments, page);
@@ -1152,7 +1209,6 @@ export async function searchNodeSeek(
   query: string,
   options: NodeSeekOptions & { limit?: number; page?: number; filter?: NodeSeekSearchFilter } = {}
 ): Promise<SearchResponse> {
-  const requestOptions = withDefaultBrowserFetchIntent(options, 'search', 'foreground');
   const trimmedQuery = query.trim();
   const page = options.page || 1;
   if (!trimmedQuery) {
@@ -1162,12 +1218,11 @@ export async function searchNodeSeek(
         parserVariant: 'search-empty-query',
         candidateCount: 0,
         validCount: 0,
-        droppedCount: 0,
         isExpectedEmpty: true
       }
     );
   }
-  if (requestOptions.authenticated !== true) {
+  if (options.authenticated !== true) {
     throw Object.assign(new Error('NodeSeek 匿名搜索由外部浏览器提供'), {
       kind: 'login-required' as const,
       loginRequired: true,
@@ -1176,10 +1231,7 @@ export async function searchNodeSeek(
     });
   }
 
-  const sourceResult = await fetchNodeSeekTextResult(
-    searchPath(trimmedQuery, page, requestOptions.filter),
-    requestOptions
-  );
+  const sourceResult = await fetchNodeSeekTextResult(searchPath(trimmedQuery, page, options.filter), options);
   const document = sourceResult.pageDocument ?? parseNodeSeekPageDocument(sourceResult.text);
   const parsedSearch = parseNodeSeekSearchTopics(document);
   const candidateCount = parsedSearch.candidateCount;
@@ -1199,7 +1251,6 @@ export async function searchNodeSeek(
     parserVariant: 'rendered-search',
     candidateCount,
     validCount: result.items.length,
-    droppedCount: Math.max(0, candidateCount - result.items.length),
     isExpectedEmpty: candidateCount === 0,
     hasRepeatedCursor: nextPage === page
   });

@@ -1,14 +1,20 @@
 import { hashKey, type QueryClient, type QueryFunctionContext } from '@tanstack/react-query';
+import { topicKey } from '@/domain/forum/entityKeys';
 import type { Topic, TopicDetail } from '@/domain/forum/models';
 import { topicWithAuthorFallback } from '@/domain/forum/userNavigation';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { diagnosticRef, normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
+import { assertTopicContent } from '@/forum/topicViews';
 import { isCanceledRequest } from '@/platform/network/errors';
-import { captureDiscoursePolicyRead } from '@/platform/query/discoursePolicyCache';
+import { captureDiscoursePolicyRead } from '@/forum/discoursePolicyCache';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { ReadGateway } from '@/sources/readGateway';
 import { createTopicEntryVisit, topicEntryVisibility, type TopicEntryVisit } from './topicEntryVisit';
+
+export function checkedTopic<T extends TopicDetail>(loaded: T, topic: Topic, refreshing = false) {
+  assertTopicContent(loaded, refreshing);
+  return topicWithAuthorFallback(loaded, topic) || loaded;
+}
 
 export function topicEntryQuery(
   queryClient: QueryClient,
@@ -36,7 +42,7 @@ export function topicEntryQuery(
       const trackVisit = ordinaryLinuxDoTopic && entryVisit.claimVisit(signal, 'detail');
       const trace = beginDiagnosticTrace('topic', 'open', {
         source: topic.source,
-        topicRef: diagnosticRef('topic', `${topic.source}:${topic.id}`)
+        topicRef: diagnosticRef('topic', topicKey(topic))
       });
       try {
         const loaded = await readGateway.getTopic(
@@ -45,24 +51,20 @@ export function topicEntryQuery(
             id: topic.id,
             topic,
             trackVisit,
+            pendingReplyDeletions: queryClient.getQueryData<TopicDetail>(queryKey)?.pendingReplyDeletions,
             deferTopicExtras: true,
             signal,
             timeoutMs: topic.source === 'nodeseek' || topic.source === 'linuxdo' ? 30000 : undefined
           },
           { plan: topicReadPlan, trace }
         );
-        if (sourceDiagnosticSummary(loaded)?.isParseEmpty) {
-          throw new Error('主题内容解析为空，无法显示，请重试。');
-        }
-        const detail = topicWithAuthorFallback(loaded, topic) || loaded;
-        markDiagnosticStage(trace, 'apply', {
+        const detail = checkedTopic(loaded, topic);
+        const fields = {
           itemCount: detail.replies?.length || 0,
           hasContent: Boolean(detail.contentHtml?.trim())
-        });
-        finishDiagnosticTrace(trace, 'success', {
-          itemCount: detail.replies?.length || 0,
-          hasContent: Boolean(detail.contentHtml?.trim())
-        });
+        };
+        markDiagnosticStage(trace, 'apply', fields);
+        finishDiagnosticTrace(trace, 'success', fields);
         entryVisit.settleRequest(signal);
         return !signal.aborted && observePolicy
           ? { ...observePolicy(detail), replies: detail.replies.map(observePolicy) }
@@ -76,7 +78,7 @@ export function topicEntryQuery(
         throw error;
       }
     };
-  return { queryKey, policyAccount, ordinaryLinuxDoTopic, read };
+  return { queryKey, ordinaryLinuxDoTopic, read };
 }
 
 type Admission = {

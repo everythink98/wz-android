@@ -1,189 +1,139 @@
 import type { AuthSurfaceCloseReason } from '@/domain/session/authSurfaceCoordinator';
-import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
-import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import type { LinuxDoVerificationRecovery, LinuxDoVerificationRequest } from '@/platform/query/readRecovery';
+import type { LinuxDoVerificationRecovery as Read, LinuxDoVerificationRequest as Request } from '@/forum/readRecovery';
+import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
+import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 
-const LINUXDO_PANEL_CLOSE_SETTLE_MS = 350;
-type CancelRecovery = (target: { recovery: LinuxDoVerificationRecovery }) => void;
-type CloseHooks = {
+type Cancel = (target: { recovery: Read }) => void;
+type Hooks = {
   visible: () => boolean;
   openLogin: (startAtChallenge: boolean) => boolean;
   loginCanceled: () => void;
-  isCurrent: (recovery: LinuxDoVerificationRecovery) => boolean;
-  verification: () =>
-    ((message?: string, request?: LinuxDoVerificationRequest, routeKey?: string) => Promise<boolean>) | null;
+  isCurrent: (read: Read) => boolean;
+  verification: () => ((message?: string, request?: Request, routeKey?: string) => Promise<boolean>) | null;
 };
-
-type QueuedLinuxDoVerification =
-  | { phase: 'login-pending'; trace: DiagnosticTrace; startAtChallenge: boolean }
+type Opening = { trace: DiagnosticTrace } & (
+  | { kind: 'login'; challenge: boolean }
   | {
-      phase: 'verification-pending';
-      trace: DiagnosticTrace;
+      kind: 'verification';
       message: string;
-      promise: Promise<boolean>;
-      request?: LinuxDoVerificationRequest;
+      request?: Request;
       routeKey?: string;
-      resolve: (accepted: boolean) => void;
-    };
+      result: PromiseWithResolvers<boolean>;
+      cancel: Cancel;
+    }
+);
+type Closing = { next?: Opening; timer?: ReturnType<typeof setTimeout> };
 
-function cancelQueuedVerification(
-  queued: QueuedLinuxDoVerification | undefined,
-  cancel: CancelRecovery,
-  reason: 'canceled' | 'superseded',
+function recovery(request?: Request) {
+  return request && (!('kind' in request) || request.kind !== 'website') ? request : undefined;
+}
+
+function retire(
+  next: Opening | undefined,
+  cancel: Cancel,
+  reason: 'superseded' | 'canceled',
   closeReason?: AuthSurfaceCloseReason
 ) {
-  if (!queued) return;
-  finishDiagnosticTrace(queued.trace, 'canceled', { source: 'linuxdo', reason, ...(closeReason && { closeReason }) });
-  if (queued.phase !== 'verification-pending') return;
-  if (queued.request && 'resume' in queued.request) cancel({ recovery: queued.request });
-  queued.resolve(false);
+  if (!next) return false;
+  finishDiagnosticTrace(next.trace, 'canceled', { source: 'linuxdo', reason, closeReason });
+  if (next.kind === 'login') return true;
+  next.result.resolve(false);
+  const read = recovery(next.request);
+  if (read) cancel({ recovery: read });
+  return false;
 }
 
-function resume(queued: QueuedLinuxDoVerification, hooks: CloseHooks) {
-  if (queued.phase === 'login-pending') {
-    const opened = hooks.openLogin(queued.startAtChallenge);
-    finishDiagnosticTrace(queued.trace, opened ? 'success' : 'blocked', {
+async function open(next: Opening, hooks: Hooks) {
+  const { trace } = next;
+  const login = next.kind === 'login';
+  const read = login ? undefined : recovery(next.request);
+  let opened = false;
+  try {
+    if (hooks.visible() || (!login && next.request && !(read ? hooks.isCurrent(read) : next.request.isCurrent()))) {
+      finishDiagnosticTrace(trace, 'stale', { source: 'linuxdo', reason: 'superseded' });
+      return;
+    }
+    opened = login
+      ? hooks.openLogin(next.challenge)
+      : !!(await hooks.verification()?.(next.message, next.request, next.routeKey));
+    finishDiagnosticTrace(trace, opened ? 'success' : 'blocked', {
       source: 'linuxdo',
       state: opened ? 'open' : 'disabled',
-      isRecovery: false,
-      ...(opened ? {} : { reason: 'source_disabled' })
+      isRecovery: !!read,
+      reason: opened ? undefined : 'source_disabled'
     });
-    if (!opened) hooks.loginCanceled();
-    return;
-  }
-  const recovery = queued.request && 'resume' in queued.request ? queued.request : undefined;
-  if (recovery && !hooks.isCurrent(recovery)) {
-    finishDiagnosticTrace(queued.trace, 'stale', { source: 'linuxdo', reason: 'stale' });
-    queued.resolve(false);
-    return;
-  }
-  const showQueued = hooks.verification();
-  if (!showQueued) {
-    finishDiagnosticTrace(queued.trace, 'blocked', { source: 'linuxdo', reason: 'not_ready' });
-    queued.resolve(false);
-    return;
-  }
-  markDiagnosticStage(queued.trace, 'apply', { source: 'linuxdo', state: 'resuming' });
-  void showQueued(queued.message, queued.request, queued.routeKey).then(
-    (accepted) => {
-      finishDiagnosticTrace(queued.trace, accepted ? 'success' : 'blocked', {
-        source: 'linuxdo',
-        state: accepted ? 'open' : 'read-blocked',
-        isRecovery: Boolean(recovery),
-        ...(accepted ? {} : { reason: 'not_ready' })
-      });
-      queued.resolve(accepted);
-    },
-    (error) => {
-      finishDiagnosticTrace(queued.trace, 'failure', {
-        source: 'linuxdo',
-        reason: normalizeDiagnosticReason(error)
-      });
-      queued.resolve(false);
+  } catch {
+    finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo' });
+  } finally {
+    if (login) {
+      if (!opened) hooks.loginCanceled();
+    } else {
+      next.result.resolve(opened);
+      if (!opened && read) next.cancel({ recovery: read });
     }
-  );
+  }
 }
 
-type Closing = {
-  request?: QueuedLinuxDoVerification;
-  timer?: ReturnType<typeof setTimeout>;
-};
-
-// Only the active close owns a pending request. Detach it before invoking callbacks that can open another panel.
 export function createLinuxDoCloseHandoff() {
   let closing: Closing | undefined;
+  function replace(next: Opening | undefined, cancel: Cancel, reason?: AuthSurfaceCloseReason) {
+    if (!closing) return false;
+    const previous = closing.next;
+    closing.next = next;
+    return retire(previous, cancel, next ? 'superseded' : 'canceled', reason);
+  }
   return {
-    isClosing: () => closing !== undefined,
+    isClosing: () => !!closing,
     begin() {
-      if (closing) throw new Error('linux.do panel is already closing');
-      const owner: Closing = {};
-      closing = owner;
-      return (waitForAnimation: boolean, hooks: CloseHooks) => {
-        if (closing !== owner) return;
-        const settle = () => {
-          if (closing !== owner || hooks.visible()) return;
+      const current: Closing = {};
+      closing = current;
+      return (animated: boolean, hooks: Hooks) => {
+        const complete = () => {
+          if (closing !== current) return;
           closing = undefined;
-          if (owner.request) resume(owner.request, hooks);
+          if (current.next) void open(current.next, hooks);
         };
-        if (waitForAnimation) owner.timer = setTimeout(settle, LINUXDO_PANEL_CLOSE_SETTLE_MS);
-        else settle();
+        if (animated) current.timer = setTimeout(complete, 350);
+        else complete();
       };
     },
-    queueLogin(startAtChallenge: boolean, cancel: CancelRecovery) {
+    queueLogin(challenge: boolean, cancel: Cancel) {
       if (!closing) return false;
-      const queued = closing.request;
-      closing.request = {
-        phase: 'login-pending',
-        startAtChallenge,
-        trace:
-          queued?.phase === 'login-pending'
-            ? queued.trace
-            : beginDiagnosticTrace('webview', 'open', { source: 'linuxdo', state: 'queued', isRecovery: false })
-      };
-      if (queued?.phase === 'verification-pending') cancelQueuedVerification(queued, cancel, 'superseded');
+      if (closing.next?.kind === 'login' && closing.next.challenge === challenge) return true;
+      const trace = beginDiagnosticTrace('webview', 'open', { source: 'linuxdo', state: 'queued', isRecovery: false });
+      replace({ kind: 'login', challenge, trace }, cancel);
       return true;
     },
     queueVerification(
       message: string,
-      request: LinuxDoVerificationRequest | undefined,
+      request: Request | undefined,
       routeKey: string | undefined,
-      cancel: CancelRecovery,
+      cancel: Cancel,
       loginCanceled: () => void
     ) {
       if (!closing) return;
-      const previousQueued = closing.request;
-      if (
-        previousQueued?.phase === 'verification-pending' &&
-        previousQueued.request === request &&
-        previousQueued.routeKey === routeKey
-      ) {
-        markDiagnosticStage(previousQueued.trace, 'guard', {
-          source: 'linuxdo',
-          reason: 'duplicate',
-          state: 'queued'
-        });
-        previousQueued.message = message;
-        return previousQueued.promise;
-      }
-
-      const { promise, resolve } = Promise.withResolvers<boolean>();
-      closing.request = {
-        phase: 'verification-pending',
-        trace: beginDiagnosticTrace('webview', 'recover', {
-          source: 'linuxdo',
-          state: 'queued',
-          isRecovery: Boolean(request && 'resume' in request)
-        }),
-        message,
-        promise,
-        request,
-        routeKey,
-        resolve
-      };
-      cancelQueuedVerification(previousQueued, cancel, 'superseded');
-      if (previousQueued?.phase === 'login-pending') loginCanceled();
-      return promise;
+      const previous = closing.next;
+      if (previous?.kind === 'verification' && previous.request === request && previous.routeKey === routeKey)
+        return previous.result.promise;
+      const trace = beginDiagnosticTrace('webview', 'recover', {
+        source: 'linuxdo',
+        state: 'queued',
+        isRecovery: !!recovery(request)
+      });
+      const result = Promise.withResolvers<boolean>();
+      if (replace({ kind: 'verification', message, request, routeKey, result, trace, cancel }, cancel)) loginCanceled();
+      return result.promise;
     },
-    cancel(cancel: CancelRecovery, reason: AuthSurfaceCloseReason) {
-      if (!closing) return false;
-      const queued = closing.request;
-      closing.request = undefined;
-      cancelQueuedVerification(queued, cancel, 'canceled', reason);
-      return queued?.phase === 'login-pending';
-    },
+    cancel: (cancel: Cancel, reason: AuthSurfaceCloseReason) => replace(undefined, cancel, reason),
     cancelBackgroundLogin() {
-      if (closing?.request?.phase !== 'login-pending') return false;
-      const { trace } = closing.request;
-      closing.request = undefined;
-      finishDiagnosticTrace(trace, 'canceled', { source: 'linuxdo', reason: 'canceled', state: 'background' });
-      return true;
+      if (closing?.next?.kind !== 'login') return false;
+      return replace(undefined, () => {});
     },
-    dispose(cancel: CancelRecovery) {
-      const owner = closing;
+    dispose(cancel: Cancel) {
+      const current = closing;
       closing = undefined;
-      if (!owner) return;
-      clearTimeout(owner.timer);
-      cancelQueuedVerification(owner.request, cancel, 'canceled');
+      clearTimeout(current?.timer);
+      retire(current?.next, cancel, 'canceled');
     }
   };
 }

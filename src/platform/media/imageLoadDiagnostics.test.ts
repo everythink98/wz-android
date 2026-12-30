@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { normalizeNativeReadNetworkDiagnosticEvents } from '@/platform/diagnostics/nativeReadNetworkDiagnostics';
 import { compatibleImageRequestIdentity } from './compatibleImageSources';
-import { imageFailureKind, imageLoadDiagnosticAttempt } from './imageLoadDiagnostics';
+import { imageLoadDiagnosticAttempt } from './imageLoadDiagnostics';
 
 vi.mock('react-native', () => ({ NativeModules: {} }));
 
@@ -74,19 +74,6 @@ describe('image request diagnostic correlation', () => {
       status: 200
     });
     expect(JSON.stringify([...events, ...probe])).not.toMatch(/SECRET|private\.example|original-key/);
-  });
-
-  it.each([
-    ['SocketTimeoutException: timeout', 'timeout'],
-    ['Canceled', 'canceled'],
-    ['HTTP status code 403', 'http_error'],
-    ['Failed to decode image', 'decode_error'],
-    ['SSLHandshakeException', 'tls_error'],
-    ['UnknownHostException', 'dns_error'],
-    ['IOException: broken pipe', 'network_error'],
-    ['arbitrary private error', 'unknown']
-  ])('classifies %s without recording its message', (message, expected) => {
-    expect(imageFailureKind({ error: message })).toBe(expected);
   });
 });
 

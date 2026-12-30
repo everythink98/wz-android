@@ -16,24 +16,23 @@ const reply: UserReplyActivity = {
 
 describe('user screen list items', () => {
   it('places activity tabs before content while profile data stays in the list header', () => {
-    expect(createUserListItems('topics', [topic], [reply])).toEqual([
-      { type: 'tabs', key: 'user-activity-tabs' },
-      { type: 'topic', key: 'nodeseek:101', topic }
-    ]);
-    expect(createUserListItems('replies', [topic], [reply])).toEqual([
-      { type: 'tabs', key: 'user-activity-tabs' },
-      { type: 'reply', key: 'nodeseek:reply:comment-201', reply }
-    ]);
+    const topics = createUserListItems('topics', [topic], [reply]);
+    const replies = createUserListItems('replies', [topic], [reply]);
+    expect(topics).toMatchObject([{ type: 'tabs' }, { type: 'topic', topic }]);
+    expect(replies).toMatchObject([{ type: 'tabs' }, { type: 'reply', reply }]);
+    expect(userListItemKey(topics[0])).toBe(userListItemKey(replies[0]));
   });
 
-  it('keeps virtualized list keys unique when a source returns duplicate ids', () => {
-    const items = createUserListItems('replies', [], [reply, { ...reply, source: 'v2ex' }, { ...reply }]);
-
-    expect(items.map(userListItemKey)).toEqual([
-      'user-activity-tabs',
-      'nodeseek:reply:comment-201',
-      'v2ex:reply:comment-201',
-      'nodeseek:reply:comment-201:2'
-    ]);
+  it('uses site and entity identities, including ids ending in :2, without positional suffixes', () => {
+    for (const rows of [
+      createUserListItems(
+        'topics',
+        [topic, { ...topic, id: topic.id + ':2' }, createTestTopic('v2ex', topic.id, {})],
+        []
+      ),
+      createUserListItems('replies', [], [reply, { ...reply, id: reply.id + ':2' }, { ...reply, source: 'v2ex' }])
+    ]) {
+      expect(new Set(rows.map(userListItemKey)).size).toBe(4);
+    }
   });
 });

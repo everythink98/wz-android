@@ -1,7 +1,7 @@
 import * as BackgroundTask from 'expo-background-task';
 import * as TaskManager from 'expo-task-manager';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
-import { accountSessionAccess } from '@/domain/session/siteSessionState';
+import { notificationCandidateCurrent } from '@/domain/session/siteSessionState';
 import { restoreBackgroundNetworkProxy } from '@/platform/network/networkProxyAuthority';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { probeBackgroundNotificationAccess } from '@/sources/notificationBackgroundAccess';
@@ -48,11 +48,10 @@ export async function runNotificationBackgroundTask(
         deadline,
         parentTrace: trace,
         sourceAllowed: async (source) => (await loadEnabledNotificationSources()).includes(source),
-        privateAccessAllowed: async (source, identityKey) => {
+        candidateCurrent: async (source, identityKey) => {
           const snapshot = await loadAccountSessionSnapshot(source).catch(() => null);
           if (!snapshot || notificationSourceLifecycles.getSnapshot()[source].phase !== 'clean') return false;
-          const access = accountSessionAccess(snapshot);
-          return access.authenticated && access.identityTrust === 'confirmed' && access.identityKey === identityKey;
+          return notificationCandidateCurrent(snapshot, identityKey);
         },
         network: {
           restoreProxy: () => restoreBackgroundNetworkProxy(assertActive),

@@ -53,13 +53,16 @@ it.each([false, true])(
     const output = mkdtempSync(path.join(scratch, 'wz-final-checkpoint-identity-'));
     directories.push(output);
     const receipt = path.join(output, 'receipt.json');
-    const first = { uid: '10001', firstInstallTime: 'original' };
+    const first = { uid: '10001', firstInstallTime: 'original', apkSha256: 'proof' };
     const identity = vi
       .fn()
       .mockReturnValueOnce(first)
       .mockReturnValue({ ...first, uid: changed ? '10002' : first.uid });
     vi.resetModules();
-    vi.doMock('../../scripts/android-artifact.mjs', () => ({ checkAndroidArtifact: vi.fn() }));
+    vi.doMock('../../scripts/android-artifact.mjs', async (original) => ({
+      ...(await original<typeof import('../../scripts/android-artifact.mjs')>()),
+      checkAndroidArtifact: () => ({ sha256: 'proof' })
+    }));
     vi.doMock('../../scripts/review-proof-checkpoint.mjs', () => ({
       proofDeviceForSerial: () => ({ avd: 'controlled', package: 'com.wz.reader', identity, adb: () => '{}' }),
       withProofCheckpoint: async () => ({ result: { checkpoint: 'passed' }, checkpoint: { phase: 'restored' } }),
@@ -213,32 +216,22 @@ describe('isolated device proof checkpoint', () => {
       }
     }
   );
-  it('rejects a thrown undefined after restoring the baseline', async () => {
-    const context = fixture();
-    const original = context.device.read(reader);
-    const outcome = context.run(async () => {
-      context.write(reader, 'changed reader');
-      throw undefined;
-    });
-    await expect(outcome).rejects.toMatchObject({ checkpoint: { phase: 'restored' } });
-    await expect(outcome).rejects.toHaveProperty('cause', undefined);
-    expect(context.device.read(reader)).toEqual(original);
-    expect(context.device.mode(reader)).toBe('600');
-    expect(context.device.mode(storage)).toBe('660');
-  });
-
-  it('keeps a falsy business failure together with restoration failure', async () => {
-    const context = fixture();
-    const restoration = new Error('restore failed');
-    vi.spyOn(context.device, 'write').mockImplementation(() => {
-      throw restoration;
-    });
-    const outcome = context.run(async () => {
-      context.write(reader, 'changed reader');
-      throw 0;
-    });
-    await expect(outcome).rejects.toMatchObject({ errors: [0, restoration], checkpoint: { phase: 'restoring' } });
-  });
+  it.each([undefined, Object.freeze(new Error('frozen'))])(
+    'restores the baseline and wraps non-extensible errors (%s)',
+    async (failure) => {
+      const context = fixture();
+      const original = context.device.read(reader);
+      const outcome = context.run(async () => {
+        context.write(reader, 'changed reader');
+        throw failure;
+      });
+      await expect(outcome).rejects.toMatchObject({ checkpoint: { phase: 'restored' } });
+      await expect(outcome).rejects.toHaveProperty('cause', failure);
+      expect(context.device.read(reader)).toEqual(original);
+      expect(context.device.mode(reader)).toBe('600');
+      expect(context.device.mode(storage)).toBe('660');
+    }
+  );
 
   it('rejects a falsy restoration failure and retains the pending checkpoint for explicit resume', async () => {
     const context = fixture();
@@ -300,23 +293,6 @@ describe('isolated device proof checkpoint', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    null,
-    false,
-    0,
-    '',
-    'plain-string failure',
-    { reason: 'plain-object failure' },
-    Object.freeze(new Error('frozen failure'))
-  ])('preserves an unknown business failure as cause with a restoration receipt: %j', async (failure) => {
-    const context = fixture();
-    const outcome = context.run(async () => {
-      throw failure;
-    });
-    await expect(outcome).rejects.toMatchObject({ checkpoint: { phase: 'restored' } });
-    await expect(outcome).rejects.toHaveProperty('cause', failure);
-  });
-
   it('accepts a successful undefined result and preserves an ordinary Error identity on failure', async () => {
     const context = fixture();
     await expect(context.run()).resolves.toMatchObject({
@@ -364,7 +340,6 @@ describe('isolated device proof checkpoint', () => {
         if (mode) context.modes.set(file, '600');
         throw new Error(database.error);
       });
-      await expect(outcome).rejects.toThrow(database.error);
       await expect(outcome).rejects.toMatchObject({
         message: database.error,
         checkpoint: { phase: 'restored', fileCount: 12 }
@@ -396,6 +371,31 @@ describe('isolated device proof checkpoint', () => {
     expect(context.device.read(drafts)?.toString()).toBe('draft created after legacy replay');
   });
 
+  it('passes only unsigned build settings and ordinary tooling options to adb', () => {
+    vi.stubEnv('ENTRY_FILE', 'test-only-override');
+    vi.stubEnv('GRADLE_OPTS', '-Xmx256m');
+    vi.stubEnv('JAVA_TOOL_OPTIONS', '-DENTRY_FILE=test-only-override');
+    try {
+      vi.mocked(execFileSync).mockImplementation((_command, args) => {
+        if (args?.includes('getprop')) return '35\n';
+        if (args?.includes('emu')) return 'WZ_ReaderStorage_API35_20260910\n';
+        if (args?.includes('sh')) return 'regular';
+        return Buffer.from('synthetic');
+      });
+      const device = proofDeviceForSerial('emulator-fixture');
+      expect(device.read('files/SQLite/reader-data.db')?.toString()).toBe('synthetic');
+      for (const [, , options] of vi.mocked(execFileSync).mock.calls) {
+        const env = options?.env;
+        expect(env?.GRADLE_OPTS).toBe('-Xmx256m');
+        expect(env?.EXPO_PUBLIC_USE_RN_FETCH).toBe('1');
+        expect(env?.ENTRY_FILE).toBeUndefined();
+        expect(env?.JAVA_TOOL_OPTIONS).toBeUndefined();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('keeps transfer and remote cleanup failures while always removing local scratch', () => {
     const transfer = new Error('transfer failed');
     const cleanup = new Error('remote cleanup failed');
@@ -416,31 +416,35 @@ describe('isolated device proof checkpoint', () => {
     expect(existsSync(scratch)).toBe(false);
   });
 
-  it.each([false, true])(
-    'sets and verifies staged permissions before replacing the database: mismatch=%s',
-    (mismatch) => {
+  it.each(['matching', 'mode mismatch', 'checksum mismatch'])(
+    'sets and verifies staged permissions before replacing the database: %s',
+    (result) => {
       const bytes = Buffer.from('original');
+      const file = 'files/SQLite/reader-data.db';
+      const staged = file + '.wz-proof-restore';
       vi.mocked(execFileSync).mockImplementation((_command, args) => {
         if (args?.includes('getprop')) return '35\n';
         if (args?.includes('emu')) return 'WZ_ReaderStorage_API35_20260910\n';
-        if (args?.includes('cat')) return bytes;
-        if (args?.includes('stat')) return mismatch ? '666\n' : '600\n';
+        if (args?.includes('cat')) return result === 'checksum mismatch' ? Buffer.from('changed') : bytes;
+        if (args?.includes('stat')) return result === 'mode mismatch' ? '666\n' : '600\n';
         return '';
       });
       const device = proofDeviceForSerial('emulator-fixture');
-      const write = () => device.write('files/SQLite/reader-data.db', bytes, '600');
-      if (mismatch) expect(write).toThrow('staged file mode');
+      const write = () => device.write(file, bytes, '600');
+      if (result === 'mode mismatch') expect(write).toThrow('staged file mode');
+      else if (result === 'checksum mismatch') expect(write).toThrow('transport checksum');
       else expect(write).not.toThrow();
-      const operations = vi.mocked(execFileSync).mock.calls.map(([, args]) => args?.slice(2).join(' '));
-      expect(operations).toContain('shell run-as com.wz.reader chmod 600 files/SQLite/reader-data.db.wz-proof-restore');
-      const stat = operations.indexOf(
-        'shell run-as com.wz.reader stat -c %a files/SQLite/reader-data.db.wz-proof-restore'
-      );
-      const move = operations.indexOf(
-        'shell run-as com.wz.reader mv files/SQLite/reader-data.db.wz-proof-restore files/SQLite/reader-data.db'
-      );
-      if (mismatch) expect(move).toBe(-1);
-      else expect(move).toBeGreaterThan(stat);
+      const operations = vi
+        .mocked(execFileSync)
+        .mock.calls.filter(([, args]) => args?.some((arg) => ['chmod', 'cat', 'stat', 'mv'].includes(arg)))
+        .map(([, args]) => args?.slice(2).join(' '));
+      const expected = [
+        `shell run-as com.wz.reader chmod 600 ${staged}`,
+        `exec-out run-as com.wz.reader cat ${staged}`
+      ];
+      if (result !== 'checksum mismatch') expected.push(`shell run-as com.wz.reader stat -c %a ${staged}`);
+      if (result === 'matching') expected.push(`shell run-as com.wz.reader mv ${staged} ${file}`);
+      expect(operations).toEqual(expected);
     }
   );
 
@@ -689,6 +693,7 @@ describe('isolated device proof checkpoint', () => {
         context.start();
         context.identity.apkSha256 = 'new-build';
         context.sql(storage, "UPDATE Storage SET value='changed during install' WHERE key='notifications'");
+        return { apkSha256: 'new-build' };
       },
       run: async () => {
         expect(stop).toHaveBeenCalledTimes(2);
@@ -697,22 +702,26 @@ describe('isolated device proof checkpoint', () => {
     expect(context.device.read(storage)).toEqual(original);
   });
 
-  it('freezes the device immediately when installation changes its identity', async () => {
-    const context = fixture();
-    const stop = vi.spyOn(context.device, 'stop');
-    const run = vi.fn();
-    await expect(
-      withProofCheckpoint({
-        ...context,
-        prepare: async () => {
-          context.identity.uid = 'different-install';
-        },
-        run
-      })
-    ).rejects.toThrow();
-    expect(run).not.toHaveBeenCalled();
-    expect(stop).toHaveBeenCalledTimes(1);
-  });
+  it.each(['uid', 'apkSha256'] as const)(
+    'freezes before running if preparation changes %s unexpectedly',
+    async (key) => {
+      const context = fixture();
+      const stop = vi.spyOn(context.device, 'stop');
+      const run = vi.fn();
+      await expect(
+        withProofCheckpoint({
+          ...context,
+          prepare: async () => {
+            context.identity[key] = 'different-install';
+            return { apkSha256: 'fixture-apk' };
+          },
+          run
+        })
+      ).rejects.toThrow();
+      expect(run).not.toHaveBeenCalled();
+      expect(stop).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it.each(['corrupt-backup', 'false-write-acknowledgement', 'false-mode-acknowledgement'])(
     'rejects unsafe restore evidence: %s',
@@ -735,7 +744,7 @@ describe('isolated device proof checkpoint', () => {
       await expect(context.run()).rejects.toThrow('Pending checkpoint');
     }
   );
-  it('releases the OS lease after a killed owner while preserving the pending checkpoint rule', async () => {
+  it('releases the OS lease after the owner is killed', async () => {
     const context = fixture();
     const child = spawn(
       process.execPath,

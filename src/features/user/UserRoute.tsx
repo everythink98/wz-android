@@ -1,13 +1,15 @@
-import { useCallback } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useIsFocused } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { Topic, UserDetails } from '@/domain/forum/models';
+import { nodeSeekProfileConversation } from '@/domain/notifications/conversations';
 
-import { userKey } from '@/domain/reader/readerData';
+import { isUserFollowed } from '@/domain/reader/readerData';
 
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 
 import { ContentSourceDisabledState } from '@/ui/controls/FeedbackStates';
+import { useYaohuoReadRestore } from '@/ui/yaohuoReadAccess';
 import { dispatchTopicRoute, goBackFromFocusedRoute } from '@/ui/navigation/appRouteActions';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { UserScreen } from './UserScreen';
@@ -28,15 +30,17 @@ export function UserRoute({ navigation, route }: UserRouteProps) {
 
 function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { runtime: UserRouteRuntimeValue }) {
   const active = useIsFocused();
+  useYaohuoReadRestore(
+    active && route.params.user.source === 'yaohuo' && !!runtime.account.yaohuoSession?.restoredAccountPending,
+    runtime.account.reconcileAccountStatus
+  );
   const controller = useUserController({
     active,
     notify: runtime.notify,
     onRetryIdentityStatus: runtime.account.reconcileAccountStatus,
     readerData: runtime.reader.data,
-    showLinuxDoVerification: runtime.account.showLinuxDoVerification,
     openLogin: runtime.account.openLogin,
-    showNodeSeekVerification: runtime.account.requestNodeSeekVerification,
-    requestYaohuoVerification: runtime.account.requestYaohuoVerification,
+    requestReadVerification: runtime.account.requestReadVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway,
     user: route.params.user
@@ -47,20 +51,17 @@ function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { run
     },
     [navigation, runtime.notify]
   );
-  const refreshUser = useCallback(() => {
-    void controller.refreshUser();
-  }, [controller]);
   const toggleUserFollow = useCallback(
     (user: UserDetails) => {
       if (!navigation.isFocused()) return;
       runtime.reader.commit({
         type: 'follow',
-        user: { ...user, topics: controller.activity.topics.items },
-        enabled: !runtime.reader.dataRef.current.followedUsers[userKey(user)],
+        user,
+        enabled: !isUserFollowed(runtime.reader.dataRef.current, user),
         at: new Date().toISOString()
       });
     },
-    [navigation, runtime.reader, controller.activity.topics.items]
+    [navigation, runtime.reader]
   );
   const openTopic = useCallback(
     (topic: Topic) => {
@@ -69,36 +70,19 @@ function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { run
     [navigation]
   );
   const profile = controller.userProfile;
-  const recipientId = profile?.id || '';
-  const canMessage =
-    profile?.source === 'nodeseek' &&
-    /^\d+$/.test(recipientId) &&
-    Number.isSafeInteger(Number(recipientId)) &&
-    Number(recipientId) > 0 &&
-    runtime.nodeSeekMessaging.identityKey !== `nodeseek:${Number(recipientId)}`;
+  const conversation = useMemo(
+    () => nodeSeekProfileConversation(profile, runtime.nodeSeekMessaging.identityKey),
+    [profile, runtime.nodeSeekMessaging.identityKey]
+  );
   const openPrivateMessage = useCallback(() => {
-    if (!navigation.isFocused() || !canMessage || !profile) return;
+    if (!navigation.isFocused() || !conversation) return;
     const { identityKey, available } = runtime.nodeSeekMessaging;
     if (!available || !identityKey) {
       runtime.account.openLogin('nodeseek', '登录 NodeSeek 后可发送私信');
       return;
     }
-    const uid = String(Number(recipientId));
-    const name = profile.displayName || profile.username || uid;
-    navigation.push('NotificationDetail', {
-      identityKey,
-      notification: {
-        source: 'nodeseek',
-        id: `conversation:${uid}`,
-        kind: 'private-message',
-        actor: { id: uid, name, avatarUrl: profile.avatar },
-        title: name,
-        createdAt: null,
-        unread: false,
-        target: { type: 'private-conversation', conversationId: uid }
-      }
-    });
-  }, [canMessage, navigation, profile, recipientId, runtime.account, runtime.nodeSeekMessaging]);
+    navigation.push('NotificationDetail', { identityKey, notification: conversation });
+  }, [conversation, navigation, runtime.account, runtime.nodeSeekMessaging]);
 
   return (
     <UserScreen
@@ -116,8 +100,8 @@ function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { run
       onLoadMoreActivity={controller.loadMoreActivity}
       onOpenOriginal={openExternalUrl}
       onOpenTopic={openTopic}
-      onPrivateMessage={canMessage ? openPrivateMessage : undefined}
-      onRefresh={refreshUser}
+      onPrivateMessage={conversation ? openPrivateMessage : undefined}
+      onRefresh={() => void controller.refreshUser()}
       onToggleFollow={toggleUserFollow}
     />
   );

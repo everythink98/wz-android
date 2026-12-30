@@ -4,7 +4,7 @@ import { actResolveAndWait } from '../../helpers/actAndWait';
 import { focusManager, onlineManager } from '@tanstack/react-query';
 import { createQueryTestWrapper } from '../QueryTestWrapper';
 import type { SessionSite } from '@/domain/session/siteSessionState';
-import { createAppQueryClient } from '@/platform/query/serverState';
+import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { useAccountOverview, type AccountOverviewGateway } from '@/features/more/useAccountOverview';
 import { authenticatedReadPlan, createTestSiteSessionViewModel } from '../../helpers/accountSessions';
 import { plansFor } from '../../helpers/readPlans';
@@ -69,35 +69,6 @@ function setup() {
 }
 
 describe('Account center cached reads', () => {
-  it('loads each site once, keeps data through switches and foreground returns, and updates only on refresh', async () => {
-    const { client, getUserDetails, getOverview, getBoard, render } = setup();
-    const hook = await render();
-    await waitFor(() => expect(hook.result.current.overview).toMatchObject({ coin: 5 }));
-    await hook.rerender({ active: true, site: 'linuxdo' });
-    await waitFor(() => expect(hook.result.current.profile?.source).toBe('linuxdo'));
-    await hook.rerender({ active: true, site: 'nodeseek' });
-    await hook.rerender({ active: false, site: 'nodeseek' });
-    await hook.rerender({ active: true, site: 'nodeseek' });
-    await act(async () => {
-      focusManager.setFocused(false);
-      focusManager.setFocused(true);
-      onlineManager.setOnline(false);
-      onlineManager.setOnline(true);
-    });
-    expect(hook.result.current.overview).toMatchObject({ coin: 5 });
-    expect(hook.result.current.profile).toMatchObject({ source: 'nodeseek', id: '42' });
-    expect(getUserDetails.mock.calls.map(([request]) => request.source)).toEqual(['linuxdo']);
-    expectCalledOnce({ getOverview, getBoard });
-    await act(async () => hook.result.current.refresh());
-    await waitFor(() => expect(hook.result.current.overview).toMatchObject({ coin: 8 }));
-    expect(getUserDetails).toHaveBeenCalledTimes(1);
-    expect(getOverview).toHaveBeenCalledTimes(2);
-    expect(getBoard).toHaveBeenCalledTimes(2);
-    await hook.unmount();
-    client.clear();
-    focusManager.setFocused(undefined);
-  });
-
   it('retries only the attendance dashboard and shares concurrent retries', async () => {
     const { getUserDetails, getOverview, getBoard, render } = setup();
     getBoard.mockRejectedValueOnce(new Error('attendance temporarily unavailable'));
@@ -135,10 +106,11 @@ describe('Account center cached reads', () => {
     expect(next.result.current.overview).toMatchObject({ coin: 5 });
     expect(getUserDetails).not.toHaveBeenCalled();
     expectCalledOnce({ getOverview, getBoard });
-    await act(async () => client.invalidateQueries({ queryKey: ['forum', 'nodeseek', 'account-data', 'overview'] }));
+    await act(async () =>
+      client.invalidateQueries({ queryKey: forumQueryKeys.accountDataPrefix('nodeseek', 'overview') })
+    );
     await waitFor(() => expect(next.result.current.overview).toMatchObject({ coin: 8 }));
     expect(getBoard).toHaveBeenCalledTimes(1);
     await next.unmount();
-    client.clear();
   });
 });

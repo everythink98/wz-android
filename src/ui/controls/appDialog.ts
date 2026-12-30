@@ -15,7 +15,7 @@ type ConfirmationOptions = { signal: AbortSignal; cancelLabel?: string };
 
 export type DialogRequest = {
   title: string;
-  message: string;
+  message: string | readonly { heading: string; body: string }[];
   buttons: DialogButton[];
   dismiss: () => void;
   press: (button: DialogButton) => void;
@@ -36,7 +36,7 @@ export function attachDialogHost(render: DialogHost['render']) {
 }
 
 export const AppDialog = {
-  show(title: string, message: string, buttons: DialogButton[] = [], options: DialogOptions = {}) {
+  show(title: string, message: DialogRequest['message'], buttons: DialogButton[] = [], options: DialogOptions = {}) {
     const host = [...hosts].at(-1);
     const { signal, onDismiss } = options;
     const cancel = onDismiss ?? buttons.find((button) => button.style === 'cancel')?.onPress;

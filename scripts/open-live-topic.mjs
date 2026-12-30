@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
@@ -104,12 +105,13 @@ async function openLivePage() {
   });
   const target = positionals.length === 1 && liveReadingPage(positionals[0], values.view);
   if (!target) throw new Error('请指定 --view native|original 和支持的 HTTPS 阅读链接');
-  const devices = execFileSync('adb', ['devices'], { encoding: 'utf8' })
+  const env = unsignedReleaseChildEnv(process.env, {});
+  const devices = execFileSync('adb', ['devices'], { env, encoding: 'utf8' })
     .split(/\r?\n/)
     .flatMap((line) => line.match(/^(\S+)\s+device$/)?.[1] ?? []);
   const serial = values.serial || (devices.length === 1 && devices[0]);
   if (!serial || !devices.includes(serial)) throw new Error('请选择一台已连接的设备（--serial）');
-  const adb = (...args) => execFileSync('adb', ['-s', serial, ...args], { encoding: 'utf8' }).trim();
+  const adb = (...args) => execFileSync('adb', ['-s', serial, ...args], { env, encoding: 'utf8' }).trim();
   if (values.cold || values.view === 'original') {
     await withAndroidGestures(serial, async ({ run }) => {
       if (values.cold) {
@@ -136,9 +138,26 @@ async function openLivePage() {
   }
   if (values.view === 'native') {
     const link = 'exp+wz-android://open-topic?url=' + encodeURIComponent(target.url.href).replaceAll("'", '%27');
-    adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-n', component, '-d', "'" + link + "'");
+    const receipt = adb(
+      'shell',
+      'am',
+      'start',
+      '-W',
+      '-a',
+      'android.intent.action.VIEW',
+      '-n',
+      component,
+      '-d',
+      "'" + link + "'"
+    );
+    if (!receipt.split(/\r?\n/u).some((line) => line.trim() === 'Status: ok'))
+      throw new Error('Android 未确认接收原生帖子打开请求。');
   }
-  console.log(values.view === 'original' ? '已在阅坛现有 WebView 打开原网页。' : '已打开原生帖子。');
+  console.log(
+    values.view === 'original'
+      ? '已在阅坛现有 WebView 打开原网页。'
+      : '已发送原生帖子打开请求，请在设备上核对标题和楼层。'
+  );
 }
 
 if (import.meta.main)

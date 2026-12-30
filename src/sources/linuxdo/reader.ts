@@ -7,8 +7,11 @@ import {
   type BrowserFetchIntent
 } from '@/platform/network/browserFetchIntent';
 import {
+  DEFAULT_REQUEST_TIMEOUT_MS,
   fetchWithTimeout,
+  readTextResponse,
   RequestCanceledError,
+  RequestTimeoutError,
   withAbortableTimeout,
   type RequestOptions
 } from '@/platform/network/request';
@@ -24,14 +27,8 @@ import type {
   Topic,
   TopicDetail
 } from '@/domain/forum/models';
-import {
-  hasRenderableHtmlContent,
-  isRecord,
-  parsePositiveInteger,
-  recordText,
-  sortTopicsByCreatedAt,
-  textContentFromHtml
-} from '@/domain/forum/html';
+import { hasRenderableHtmlContent, sortTopicsByCreatedAt, textContentFromHtml } from '@/domain/forum/html';
+import { isRecord, recordText } from '@/domain/shared/record';
 import {
   stripLinuxDoTopicReading,
   mergeTopicsWithLinuxDoMetadata,
@@ -56,6 +53,7 @@ import {
   linuxDoAvatarUrl as avatarUrl,
   linuxDoFeedParams,
   linuxDoFeedPath,
+  linuxDoFeedRoute,
   linuxDoRequestError,
   linuxDoUserUrl as userUrl,
   preferredLinuxDoAccessRequirement
@@ -68,6 +66,8 @@ import {
   assertDiscourseTopicIdentity,
   belongsToDiscourseTopic,
   discourseCategories,
+  discourseCategoryIdentity,
+  discourseCategoryRows,
   discourseOriginalPoster,
   discourseDisplayName,
   discoursePolls,
@@ -80,14 +80,21 @@ import {
   discourseStreamReplyWindow,
   discourseTopicFields,
   discourseUsersById,
-  discourseReplyCoverage
+  discourseReplyCoverage,
+  isEditableDiscourseReply
 } from '@/sources/discourse/model';
 import { prepareLinuxDoContent } from './parser';
 import { linuxDoBoostFields } from './boosts';
 import { orientReplyWindow } from '@/sources/replyWindows';
 import { discourseReadingFromJson } from '@/domain/forum/discourseReading';
-import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
-import { AGGREGATE_SOURCE_BUDGET_MS } from '@/sources/readAggregation';
+import {
+  applyReplyDeletions,
+  replyDeletionsFromError,
+  RestrictedTopicError,
+  sourceErrorFromUnknown,
+  withReplyDeletions
+} from '@/sources/sourceErrors';
+import { AGGREGATE_SOURCE_BUDGET_MS } from '@/sources/readContract';
 
 export const LIST_PAGE_SIZE = LINUX_DO_FEED_PAGE_SIZE;
 const LATEST_PINS_TIMEOUT_MS = 1_500;
@@ -103,8 +110,7 @@ function linuxDoResponseReadingScope(access?: LinuxDoReadAuth): string | null {
   );
 }
 
-type LinuxDoEmojiCache = { kind: 'empty' } | { kind: 'ready'; urls: DiscourseEmojiUrlMap };
-let emojiUrlCache: LinuxDoEmojiCache = { kind: 'empty' };
+let emojiUrlCache: DiscourseEmojiUrlMap | undefined;
 type LinuxDoCategoryMap = Map<
   string,
   {
@@ -115,16 +121,14 @@ type LinuxDoCategoryMap = Map<
     accessRequirement?: Topic['accessRequirement'];
   }
 >;
-type LinuxDoCategoryCache =
-  | { scope: null }
-  | {
-      scope: string;
-      state:
-        | { kind: 'empty' }
-        | { kind: 'pending'; request: Promise<Record<string, unknown>>; readerSignal?: AbortSignal }
-        | { kind: 'ready'; data: Record<string, unknown>; map: LinuxDoCategoryMap };
-    };
-let categoryCache: LinuxDoCategoryCache = { scope: null };
+type LinuxDoCategoryCache = {
+  scope: string;
+  state:
+    | { kind: 'empty' }
+    | { kind: 'pending'; request: Promise<Record<string, unknown>>; readers: [LinuxDoOptions, ...LinuxDoOptions[]] }
+    | { kind: 'ready'; data: Record<string, unknown>; map: LinuxDoCategoryMap };
+};
+let categoryCache: LinuxDoCategoryCache | undefined;
 
 type LinuxDoFeedCursorBinding = {
   source: 'linuxdo';
@@ -145,7 +149,6 @@ type LinuxDoFeedCursorState = {
   pinnedIds: Set<string>;
   accessById: Map<string, AccessRequirement>;
   pageHistory: Set<string>;
-  positionHistory: Set<string>;
 };
 
 type LinuxDoFeedCursor = LinuxDoFeedCursorPosition &
@@ -169,6 +172,7 @@ type LinuxDoFeedScan =
 
 export type LinuxDoReadAuth = {
   authenticated?: boolean;
+  isCurrent?: () => boolean;
   categoryCacheScope?: string;
   identityKey?: string;
   sessionEpoch?: number;
@@ -178,6 +182,7 @@ export type LinuxDoReadAuth = {
 };
 
 export interface LinuxDoOptions extends RequestOptions {
+  pendingReplyDeletions?: number[];
   browserFetchIntent?: BrowserFetchIntent;
   cursor?: string | null;
   linuxDoAccess?: LinuxDoReadAuth;
@@ -246,11 +251,7 @@ export async function readLinuxDoReplyEditTarget(
     matches.length !== 1 ||
     !post ||
     (post.topic_id !== undefined && String(post.topic_id) !== id) ||
-    typeof post.post_number !== 'number' ||
-    !Number.isSafeInteger(post.post_number) ||
-    post.post_number <= 1 ||
-    (floor !== undefined && post.post_number !== floor) ||
-    post.can_edit !== true
+    !isEditableDiscourseReply(post, floor)
   )
     throw new Error('原站未确认回复身份或编辑权限，草稿会保留。');
 }
@@ -271,13 +272,13 @@ export function categoryMapFromData(data: unknown, cached?: LinuxDoCategoryMap, 
       continue;
     }
     for (const category of list) {
-      if (!isRecord(category) || !category.id || !category.name) {
-        continue;
-      }
+      if (!isRecord(category)) continue;
+      const identity = discourseCategoryIdentity(category);
+      if (!identity) continue;
       const customFields = isRecord(category.custom_fields) ? category.custom_fields : undefined;
       const minPostLength = positiveNumber(customFields?.warden_min_post_length);
-      map.set(String(category.id), {
-        name: String(category.name),
+      map.set(identity.id, {
+        name: identity.name,
         ...(typeof category.slug === 'string' ? { slug: category.slug } : {}),
         ...(category.parent_category_id ? { parentId: String(category.parent_category_id) } : {}),
         ...(minPostLength ? { minPostLength } : {}),
@@ -292,11 +293,16 @@ function topicsNeedCategoryMap(topics: unknown[], categoryMap: LinuxDoCategoryMa
   return topics.some((topic) => isRecord(topic) && topic.category_id && !categoryMap.has(String(topic.category_id)));
 }
 
+function isCurrentReader(options: LinuxDoOptions) {
+  return !options.signal?.aborted && options.linuxDoAccess?.isCurrent?.() !== false;
+}
+
 function activateCategoryCacheScope(options: LinuxDoOptions) {
-  const scope = options.linuxDoAccess?.categoryCacheScope?.trim() || null;
-  if (scope !== categoryCache.scope) {
-    categoryCache = scope === null ? { scope } : { scope, state: { kind: 'empty' } };
-  }
+  if (!isCurrentReader(options)) throw new RequestCanceledError();
+  const scope = options.linuxDoAccess?.categoryCacheScope?.trim();
+  // 恢复登录时的试读没有已确认的范围，既不能取用也不能替换当前目录。
+  if (!scope) return;
+  if (scope !== categoryCache?.scope) categoryCache = { scope, state: { kind: 'empty' } };
   return categoryCache;
 }
 
@@ -305,27 +311,24 @@ function fetchCategoryData(options: LinuxDoOptions): Promise<Record<string, unkn
     const data = await fetchLinuxDoJson<Record<string, unknown>>('/site.json', undefined, readOptions, {
       requireObject: true
     });
-    if (
-      !Array.isArray(data.categories) &&
-      !(isRecord(data.category_list) && Array.isArray(data.category_list.categories))
-    ) {
+    const rows = discourseCategoryRows(data);
+    if (!rows || (rows.length > 0 && !rows.some((row) => isRecord(row) && discourseCategoryIdentity(row)))) {
       throw Object.assign(new Error('linux.do 分类返回内容无法解析，请重试'), { reason: 'parse_empty' });
     }
     return data;
   };
   const owner = activateCategoryCacheScope(options);
-  if (owner.scope === null) {
-    return readCatalog(options);
-  }
+  if (!owner) return readCatalog(options);
   if (owner.state.kind === 'ready') return Promise.resolve(owner.state.data);
   if (owner.state.kind === 'pending') {
-    const { request, readerSignal } = owner.state;
+    const { request, readers } = owner.state;
+    readers.push(options);
     return request.catch((error: unknown) => {
       // A queued transport still checks its initiating reader before it sends.
       if (
         error instanceof RequestCanceledError &&
-        readerSignal?.aborted &&
-        !options.signal?.aborted &&
+        !isCurrentReader(readers[0]) &&
+        isCurrentReader(options) &&
         categoryCache === owner
       ) {
         return fetchCategoryData(options);
@@ -340,7 +343,9 @@ function fetchCategoryData(options: LinuxDoOptions): Promise<Record<string, unkn
   )
     .then((data) => {
       if (categoryCache === owner && owner.state.kind === 'pending' && owner.state.request === request) {
-        owner.state = data ? { kind: 'ready', data, map: categoryMapFromData(data) } : { kind: 'empty' };
+        owner.state = owner.state.readers.some(isCurrentReader)
+          ? { kind: 'ready', data, map: categoryMapFromData(data) }
+          : { kind: 'empty' };
       }
       return data;
     })
@@ -349,31 +354,48 @@ function fetchCategoryData(options: LinuxDoOptions): Promise<Record<string, unkn
         owner.state = { kind: 'empty' };
       }
     });
-  owner.state = { kind: 'pending', request, readerSignal: options.signal };
+  owner.state = { kind: 'pending', request, readers: [options] };
   return request;
 }
 
-function waitForCategoryData(options: LinuxDoOptions) {
+async function waitForCategoryData(options: LinuxDoOptions) {
   const request = fetchCategoryData(options);
-  return options.signal ? withAbortableTimeout(request, { signal: options.signal }) : request;
+  const data = await (options.signal ? withAbortableTimeout(request, { signal: options.signal }) : request);
+  if (!isCurrentReader(options)) throw new RequestCanceledError();
+  return data;
+}
+
+async function readCategoryMap(options: LinuxDoOptions) {
+  const cache = activateCategoryCacheScope(options);
+  const data = await waitForCategoryData(options);
+  return cache?.state.kind === 'ready' ? cache.state.map : categoryMapFromData(data);
 }
 
 export async function categoryMapForTopics(
   data: unknown,
   topics: unknown[],
   options: LinuxDoOptions,
-  knownCategories?: LinuxDoCategoryMap
+  knownCategories?: LinuxDoCategoryMap,
+  feedWindow?: { pinCategory?: string; readCatalog: () => Promise<LinuxDoCategoryMap> }
 ) {
-  if (options.signal?.aborted) throw new RequestCanceledError();
   const cache = activateCategoryCacheScope(options);
-  const cached = cache.scope !== null && cache.state.kind === 'ready' ? cache.state.map : undefined;
-  let nextCategoryMap = categoryMapFromData(data, cached, knownCategories);
-  if (!topicsNeedCategoryMap(topics, nextCategoryMap)) {
+  const pinCategory = feedWindow?.pinCategory;
+  const cached = cache?.state.kind === 'ready' ? cache.state.map : undefined;
+  const nextCategoryMap = categoryMapFromData(data, cached, knownCategories);
+  if (
+    !topicsNeedCategoryMap(topics, nextCategoryMap) &&
+    (!pinCategory || !topics.length || categoryPinPath(pinCategory, nextCategoryMap))
+  ) {
     return nextCategoryMap;
   }
   try {
-    const siteData = await waitForCategoryData(options);
-    nextCategoryMap = categoryMapFromData(siteData, nextCategoryMap);
+    const catalog = await (feedWindow ? feedWindow.readCatalog() : readCategoryMap(options));
+    for (const [id, entry] of catalog) {
+      const known = nextCategoryMap.get(id);
+      if (!known) nextCategoryMap.set(id, entry);
+      else if (pinCategory && !known.slug && entry.slug)
+        nextCategoryMap.set(id, { ...known, slug: entry.slug, parentId: known.parentId ?? entry.parentId });
+    }
   } catch (error) {
     if (options.signal?.aborted) throw new RequestCanceledError();
     if (error instanceof LinuxDoCloudflareError || error instanceof RequestCanceledError) {
@@ -389,11 +411,25 @@ export async function categoryMapForTopics(
   return nextCategoryMap;
 }
 
-export function cachedLinuxDoCategoryMinPostLength(categoryId?: string, categoryCacheScope?: string) {
-  if (!categoryId || !/^\d+$/.test(categoryId)) return undefined;
-  if (categoryCache.scope === null || categoryCache.state.kind !== 'ready') return undefined;
-  if (categoryCacheScope && categoryCache.scope !== categoryCacheScope.trim()) return undefined;
-  return categoryCache.state.map.get(categoryId)?.minPostLength;
+export async function readLinuxDoCategoryMinPostLength(categoryId: string, options: LinuxDoOptions) {
+  if (!/^[1-9]\d*$/.test(categoryId)) return undefined;
+  try {
+    const map = await readCategoryMap(withDefaultBrowserFetchIntent(options, 'topic', 'foreground'));
+    return map.get(categoryId)?.minPostLength;
+  } catch (error) {
+    if (options.signal?.aborted) throw new RequestCanceledError();
+    const { kind, reason } = sourceErrorFromUnknown('linuxdo', error);
+    if (
+      error instanceof RequestCanceledError ||
+      kind !== 'ordinary' ||
+      reason === 'http-401' ||
+      reason === 'account-recheck-required' ||
+      (isRecord(error) && error.status === 429)
+    )
+      throw error;
+    // With no known local limit, the server still validates the reply.
+    return undefined;
+  }
 }
 
 export function linuxDoLevelLabel(raw?: Record<string, unknown>) {
@@ -423,12 +459,10 @@ export function normalizeTopic(
   const createdBy = isRecord(raw.details) && isRecord(raw.details.created_by) ? raw.details.created_by : undefined;
   const creatorUsername = createdBy ? recordText(createdBy, 'username') : '';
   const username = (authorData && recordText(authorData, 'username')) || creatorUsername;
-  const authorName =
-    discourseDisplayName(authorData) ||
-    (createdBy && username.toLowerCase() === creatorUsername.toLowerCase() && discourseDisplayName(createdBy)) ||
-    username;
-  const authorAvatar = avatarUrl(authorData?.avatar_template || createdBy?.avatar_template);
-  const authorLevelLabel = linuxDoLevelLabel(authorData) || linuxDoLevelLabel(createdBy);
+  const creator = username.toLowerCase() === creatorUsername.toLowerCase() ? createdBy : undefined;
+  const authorName = discourseDisplayName(authorData) || discourseDisplayName(creator) || username;
+  const authorAvatar = avatarUrl(authorData?.avatar_template || creator?.avatar_template);
+  const authorLevelLabel = linuxDoLevelLabel(authorData) || linuxDoLevelLabel(creator);
   const reading = discourseReadingFromJson(raw);
   return {
     ...fields,
@@ -473,27 +507,22 @@ function linuxDoAccessRequirementFromError(error: unknown): Topic['accessRequire
 }
 
 export async function getLinuxDoEmojiUrls(options: LinuxDoOptions = {}) {
-  options = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
-  if (emojiUrlCache.kind === 'ready') {
-    return emojiUrlCache.urls;
-  }
+  if (!isCurrentReader(options)) throw new RequestCanceledError();
+  if (emojiUrlCache) return emojiUrlCache;
   const data = await fetchLinuxDoJson<Record<string, unknown>>('/emojis.json', undefined, options, {
     requireObject: true
   });
-  const urls = discourseEmojiUrlMapFromData(data, BASE_URL);
-  emojiUrlCache = { kind: 'ready', urls };
-  return urls;
+  if (!isCurrentReader(options)) throw new RequestCanceledError();
+  // Concurrent initial readers share the first accepted result, including a valid empty catalog.
+  return (emojiUrlCache ??= discourseEmojiUrlMapFromData(data, BASE_URL));
 }
 
-function boostCount(value: unknown) {
-  if (Array.isArray(value)) {
-    return value.length > 0 ? value.length : undefined;
-  }
-  return positiveNumber(value);
-}
-
-function boostCountFromPost(value: Record<string, unknown>) {
-  return boostCount(value.boosts) ?? boostCount(value.boost_count);
+// Action responses can carry only metadata. A read needs the cooked field
+// (including an explicit empty string), or a separate presentation such as a poll.
+function readPostFields(raw: unknown, polls: Reply['polls'], allowUserDeletedPlaceholder?: boolean) {
+  if (!isRecord(raw)) return null;
+  const fields = discoursePostFields(raw, { allowUserDeletedPlaceholder });
+  return typeof raw.cooked === 'string' || fields?.systemAction || fields?.actionCode || polls?.length ? fields : null;
 }
 
 function normalizePost(raw: unknown, topicId?: string): Reply | null {
@@ -505,13 +534,10 @@ function normalizePost(raw: unknown, topicId?: string): Reply | null {
     raw.user_deleted === true && !raw.deleted_at
       ? prepareLinuxDoContent(raw.cooked, polls, { checkRenderability: true, role: 'reply', topicId })
       : undefined;
-  const fields = discoursePostFields(raw, {
-    allowUserDeletedPlaceholder: preparedDeletedReply?.hasRenderableContent
-  });
+  const fields = readPostFields(raw, polls, preparedDeletedReply?.hasRenderableContent);
   if (!fields) return null;
   const { cookedHtml, ...replyFields } = fields;
   const prepared = preparedDeletedReply || prepareLinuxDoContent(cookedHtml, polls, { role: 'reply', topicId });
-  const rawBoostCount = boostCountFromPost(raw);
   const boostFields = linuxDoBoostFields(raw);
   const needsApproval = raw.needs_category_expert_approval === true;
   const authorLevelLabel = linuxDoLevelLabel(raw);
@@ -524,11 +550,10 @@ function normalizePost(raw: unknown, topicId?: string): Reply | null {
     contentHtml: prepared.preparedContent.contentHtml,
     preparedContent: prepared.preparedContent,
     ...(prepared.quotedPosts.length ? { quotedPosts: prepared.quotedPosts } : {}),
-    ...(rawBoostCount || needsApproval || Object.keys(boostFields).length
+    ...(needsApproval || Object.keys(boostFields).length
       ? {
           siteExtension: {
             ...boostFields,
-            ...(rawBoostCount ? { boostCount: rawBoostCount } : {}),
             ...(needsApproval ? { needsApproval: true } : {})
           }
         }
@@ -591,26 +616,24 @@ async function fetchLinuxDoJsonResponse<T>(
       url.searchParams.set(key, String(value));
     }
   }
+  const init: RequestInit = {
+    headers: {
+      ...(await linuxDoHeaders(
+        options.linuxDoAccess,
+        requestOptions.referer,
+        requestOptions.csrfToken,
+        options.signal
+      )),
+      ...(options.trackView && /^\/t\/\d+(?:\/\d+)?\.json$/.test(url.pathname)
+        ? { 'Discourse-Track-View': '1', 'Discourse-Track-View-Topic-Id': url.pathname.match(/^\/t\/(\d+)/)![1] }
+        : {})
+    }
+  };
   const { response, text } = await fetchWithTimeout(
     url.toString(),
-    withBrowserFetchIntent(
-      {
-        headers: {
-          ...(await linuxDoHeaders(
-            options.linuxDoAccess,
-            requestOptions.referer,
-            requestOptions.csrfToken,
-            options.signal
-          )),
-          ...(options.trackView && /^\/t\/\d+(?:\/\d+)?\.json$/.test(url.pathname)
-            ? { 'Discourse-Track-View': '1', 'Discourse-Track-View-Topic-Id': url.pathname.match(/^\/t\/(\d+)/)![1] }
-            : {})
-        }
-      },
-      options.browserFetchIntent || { owner: 'feed', priority: 'foreground' }
-    ),
+    options.browserFetchIntent ? withBrowserFetchIntent(init, options.browserFetchIntent) : init,
     options,
-    async (response) => ({ response, text: await response.text() })
+    readTextResponse
   );
   const result = await proveForumReadResponse(response, () => {
     if (isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText: text })) {
@@ -743,10 +766,6 @@ export async function getLinuxDoNewTopics(
 type LinuxDoUpstreamContinuation =
   { kind: 'none' } | { kind: 'points-back' } | { kind: 'advances'; nextPage: number; explicitPage?: number };
 
-function linuxDoFilterBaseSegment(filter: DiscourseFeedFilter) {
-  return filter === 'hot' ? 'hot' : filter === 'latest' ? 'latest' : 'new';
-}
-
 function parseLinuxDoUpstreamContinuation(
   rawUrl: unknown,
   filter: DiscourseFeedFilter,
@@ -763,17 +782,10 @@ function parseLinuxDoUpstreamContinuation(
     return { kind: 'none' };
   }
   if (target.origin !== BASE_URL) return { kind: 'none' };
-  const baseSegment = linuxDoFilterBaseSegment(filter);
+  const { segment: baseSegment, subset } = linuxDoFeedRoute(filter);
   const pathPattern = new RegExp(`^\\/(?:c\\/[^/]+(?:\\/[^/]+)*\\/l\\/)?${baseSegment}(?:\\.json)?$`);
   if (!pathPattern.test(target.pathname)) return { kind: 'none' };
-  if (filter === 'new-topics' && target.searchParams.has('subset') && target.searchParams.get('subset') !== 'topics') {
-    return { kind: 'none' };
-  }
-  if (
-    filter === 'new-replies' &&
-    target.searchParams.has('subset') &&
-    target.searchParams.get('subset') !== 'replies'
-  ) {
+  if (subset && target.searchParams.has('subset') && target.searchParams.get('subset') !== subset) {
     return { kind: 'none' };
   }
   if (category) {
@@ -825,54 +837,63 @@ function hasValidLinuxDoPinContinuation(rawUrl: unknown, currentFilterPage: numb
   }
 }
 
-async function readLinuxDoPinPages(options: LinuxDoOptions, categoryMap: LinuxDoCategoryMap, category?: string) {
-  const signedIn = options.linuxDoAccess?.authenticated === true;
-  let slug = category;
-  if (signedIn && category && /^\d+$/.test(category)) {
-    const path: string[] = [];
-    const seen = new Set<string>();
-    let id: string | undefined = String(Number(category));
-    while (id) {
-      const entry = categoryMap.get(id);
-      if (!entry?.slug || seen.has(id)) return [];
-      seen.add(id);
-      path.unshift(entry.slug);
-      id = entry.parentId;
-    }
-    slug = path.join(':');
+function categoryPinPath(category: string, categoryMap: LinuxDoCategoryMap) {
+  if (!/^\d+$/.test(category)) return category;
+  const path: string[] = [];
+  const seen = new Set<string>();
+  let id: string | undefined = String(Number(category));
+  while (id) {
+    const entry = categoryMap.get(id);
+    if (!entry?.slug || seen.has(id)) return;
+    seen.add(id);
+    path.unshift(entry.slug);
+    id = entry.parentId;
   }
+  return path.join(':');
+}
+
+type LinuxDoPinPages = { pages: Record<string, unknown>[]; observed: Set<string> };
+
+async function readLinuxDoPinPages(
+  options: LinuxDoOptions,
+  { pages, observed }: LinuxDoPinPages,
+  categoryMap: LinuxDoCategoryMap,
+  category?: string
+) {
+  const signedIn = options.linuxDoAccess?.authenticated === true;
+  const slug = signedIn && category ? categoryPinPath(category, categoryMap) : category;
+  if (category && !slug) return false;
   const query = slug ? `in:pinned =category:${slug}` : 'in:pinned';
-  const pages: Record<string, unknown>[] = [];
-  await withAbortableTimeout(
-    async (signal) => {
-      const seen = new Set<string>();
-      for (let page = 0; !signal.aborted; page++) {
-        // The signed-in activity list omits read pins. The pin index retains them and checks permissions.
-        const data = await fetchLinuxDoJson<Record<string, unknown>>(
-          signedIn ? '/filter.json' : linuxDoFeedPath('latest'),
-          signedIn ? { q: query, ...(page ? { page } : {}) } : category ? { category } : undefined,
-          { ...options, signal }
-        );
-        if (signal.aborted) return;
-        pages.push(data);
-        const rows = linuxDoFeedRows(data);
-        if (
-          !signedIn ||
-          !isRecord(data.topic_list) ||
-          !hasValidLinuxDoPinContinuation(data.topic_list.more_topics_url, page)
-        ) {
-          return;
-        }
-        const previous = seen.size;
-        for (const row of rows) {
-          if (isRecord(row) && (typeof row.id === 'number' || typeof row.id === 'string')) seen.add(String(row.id));
-        }
-        if (seen.size === previous) return;
-      }
-    },
-    { signal: options.signal, timeoutMs: LATEST_PINS_TIMEOUT_MS }
-  ).catch(() => undefined);
-  return pages;
+  for (let page = 0; isCurrentReader(options); page++) {
+    // The signed-in activity list omits read pins. The pin index retains them and checks permissions.
+    const data = await fetchLinuxDoJson<Record<string, unknown>>(
+      signedIn ? '/filter.json' : linuxDoFeedPath('latest'),
+      signedIn ? { q: query, ...(page ? { page } : {}) } : category ? { category } : undefined,
+      options
+    );
+    if (!isCurrentReader(options) || !isRecord(data?.topic_list) || !Array.isArray(data.topic_list.topics))
+      return false;
+    pages.push(data);
+    const previous = observed.size;
+    for (const row of data.topic_list.topics) {
+      if (!isRecord(row) || (typeof row.id !== 'number' && typeof row.id !== 'string')) return false;
+      observed.add(String(row.id));
+    }
+    const more = data.topic_list.more_topics_url;
+    if (!signedIn || more == null || more === '') return true;
+    if (observed.size === previous || !hasValidLinuxDoPinContinuation(more, page)) return false;
+  }
+  return false;
+}
+
+function previousPublicPins(previous: readonly Topic[], observed: Set<string>, category?: string) {
+  const candidates = new Map<string, Topic>();
+  for (const pin of previous) {
+    if (pin.source !== 'linuxdo' || !pin.pinned || pin.isPrivateMessage || pin.accessRequirement) continue;
+    if (category && /^\d+$/.test(category) && pin.categoryId !== String(Number(category))) continue;
+    if (!observed.has(pin.id)) candidates.set(pin.id, stripLinuxDoTopicReading(pin));
+  }
+  return candidates;
 }
 
 async function readLinuxDoFeedWindow({
@@ -882,7 +903,7 @@ async function readLinuxDoFeedWindow({
   knownCategories,
   pinRead
 }: {
-  options: LinuxDoOptions & { category?: string };
+  options: LinuxDoOptions & { category?: string; previousPins?: readonly Topic[] };
   upstreamPage: number;
   filter: DiscourseFeedFilter;
   knownCategories: LinuxDoCategoryMap;
@@ -891,6 +912,9 @@ async function readLinuxDoFeedWindow({
   const { category, signal } = options;
   const signedIn = options.linuxDoAccess?.authenticated === true;
   const readingScope = linuxDoResponseReadingScope(options.linuxDoAccess);
+  const timeout = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  // Finish optional work before the owning site deadline can discard a valid ordinary list.
+  const siteDeadline = timeout > 0 ? Date.now() + timeout - 1 : Infinity;
   const pendingLatest = fetchLinuxDoJson<Record<string, unknown>>(
     linuxDoFeedPath(filter),
     linuxDoFeedParams(upstreamPage, category, filter),
@@ -899,14 +923,47 @@ async function readLinuxDoFeedWindow({
   const pinController = pinRead === 'parallel' ? new AbortController() : undefined;
   const cancelPinRead = () => pinController?.abort();
   if (pinController) signal?.addEventListener('abort', cancelPinRead, { once: true });
+  const index: LinuxDoPinPages = { pages: [], observed: new Set() };
+  let previousPins = options.previousPins;
+  const pinFailure = (error: unknown) => {
+    const { kind, reason } = sourceErrorFromUnknown('linuxdo', error);
+    if (kind !== 'ordinary') previousPins = undefined;
+    if (isCurrentReader(options)) {
+      if (kind === 'login-expired') options.linuxDoAccess?.onAccountFailure?.('http-401');
+      else if (reason === 'account-recheck-required') options.linuxDoAccess?.onAccountFailure?.(reason);
+    }
+    return false;
+  };
   const pendingPins = pinController
-    ? readLinuxDoPinPages({ ...options, signal: pinController.signal }, knownCategories)
+    ? readLinuxDoPinPages({ ...options, signal: pinController.signal }, index, knownCategories).catch(pinFailure)
     : undefined;
 
   try {
     const data = await pendingLatest;
     const topics = linuxDoFeedRows(data);
-    const categoryMap = await categoryMapForTopics(data, topics, options, knownCategories);
+    const deadline = Math.min(siteDeadline, Date.now() + LATEST_PINS_TIMEOUT_MS);
+    const readOptional = <T>(read: (child: AbortSignal) => Promise<T>) => {
+      const timeoutMs = deadline - Date.now();
+      return timeoutMs > 0
+        ? withAbortableTimeout(read, { signal, timeoutMs })
+        : Promise.reject<T>(new RequestTimeoutError());
+    };
+    // The main rows and pin index belong to one window, including when the optional catalog failed.
+    let catalog: Promise<LinuxDoCategoryMap> | undefined;
+    let catalogFailed = false;
+    const window = {
+      pinCategory: signedIn && pinRead === 'after-latest' ? category : undefined,
+      readCatalog: () =>
+        (catalog ??=
+          pinRead === 'none'
+            ? readCategoryMap(options)
+            : readOptional((child) => readCategoryMap({ ...options, signal: child })).catch((error: unknown) => {
+                catalogFailed = true;
+                if (sourceErrorFromUnknown('linuxdo', error).kind !== 'ordinary') previousPins = undefined;
+                throw error;
+              }))
+    };
+    let categoryMap = await categoryMapForTopics(data, topics, options, knownCategories, window);
     const { byId, droppedCount } = normalizeLinuxDoFeedRows(
       topics,
       data,
@@ -916,25 +973,41 @@ async function readLinuxDoFeedWindow({
       readingScope
     );
     let indexed: Topic[] = [];
+    let indexIncomplete = false;
     if (pinRead !== 'none' && byId.size && !signal?.aborted) {
-      const pages = await (pendingPins ?? readLinuxDoPinPages(options, categoryMap, category));
-      for (const page of pages) {
-        for (const [id, entry] of categoryMapFromData(page)) {
-          if (!categoryMap.has(id)) categoryMap.set(id, entry);
-        }
+      const complete = await readOptional(
+        (child) => pendingPins ?? readLinuxDoPinPages({ ...options, signal: child }, index, categoryMap, category)
+      ).catch(pinFailure);
+      cancelPinRead();
+      if (!isCurrentReader(options)) throw new RequestCanceledError();
+      indexIncomplete = !complete;
+      for (const page of index.pages) {
         const scoped = linuxDoFeedRows(page).filter(
           (row) => isRecord(row) && isLinuxDoFeedPin(row, category, signedIn)
         );
-        const { byId: pins } = normalizeLinuxDoFeedRows(scoped, page, categoryMap, category, signedIn, readingScope);
+        categoryMap = await categoryMapForTopics(page, scoped, options, categoryMap, window);
+        const { byId: pins, droppedCount: invalid } = normalizeLinuxDoFeedRows(
+          scoped,
+          page,
+          categoryMap,
+          category,
+          signedIn,
+          readingScope
+        );
+        if (invalid) indexIncomplete = true;
         for (const pin of pins.values()) indexed.push(pin);
       }
-      if (pages.length > 1) indexed = mergeTopicsWithLinuxDoMetadata([], indexed);
+      if (catalogFailed) indexIncomplete = true;
+      if (index.pages.length > 1) indexed = mergeTopicsWithLinuxDoMetadata([], indexed);
     }
+    if (!isCurrentReader(options)) throw new RequestCanceledError();
+    const fallback =
+      indexIncomplete && previousPins?.length ? previousPublicPins(previousPins, index.observed, category) : undefined;
     const rawMoreTopicsUrl = isRecord(data.topic_list) ? data.topic_list.more_topics_url : undefined;
     const continuation: LinuxDoUpstreamContinuation = topics.length
       ? parseLinuxDoUpstreamContinuation(rawMoreTopicsUrl, filter, category, upstreamPage - 1)
       : { kind: 'none' };
-    return { continuation, categoryMap, byId, indexed, droppedCount };
+    return { continuation, categoryMap, byId, indexed, indexIncomplete, fallback, droppedCount };
   } finally {
     if (pinController) {
       cancelPinRead();
@@ -995,8 +1068,7 @@ function initialFeedCursor(position: LinuxDoFeedCursorPosition, origin: 'legacy'
     pinIds: new Set(),
     pinnedIds: new Set(),
     accessById: new Map(),
-    pageHistory: new Set(),
-    positionHistory: new Set()
+    pageHistory: new Set()
   };
 }
 
@@ -1084,8 +1156,7 @@ function decodeLinuxDoFeedCursor(
       pinIds,
       pinnedIds: parseCursorStrings(parsed.pinnedIds, new Set(pinIds)),
       accessById: parseCursorAccessMap(parsed.accessById),
-      pageHistory: parseCursorHistory(parsed.pageHistory),
-      positionHistory: parseCursorHistory(parsed.positionHistory)
+      pageHistory: parseCursorHistory(parsed.pageHistory)
     };
   } catch {
     return fallback();
@@ -1108,7 +1179,6 @@ function encodeLinuxDoFeedCursor(
   );
   const retainedAccessEntries = Array.from(state.accessById.entries()).filter(([id]) => retainedIdSet.has(id));
   const retainedPageHistory = [...state.pageHistory];
-  const retainedPositionHistory = [...state.positionHistory];
   return encodeURIComponent(
     JSON.stringify({
       v: 2,
@@ -1120,8 +1190,7 @@ function encodeLinuxDoFeedCursor(
       ...(retainedPinIds.length ? { pinIds: retainedPinIds } : {}),
       ...(retainedPinnedIds.length ? { pinnedIds: retainedPinnedIds } : {}),
       ...(retainedAccessEntries.length ? { accessById: Object.fromEntries(retainedAccessEntries) } : {}),
-      ...(retainedPageHistory.length ? { pageHistory: retainedPageHistory } : {}),
-      ...(retainedPositionHistory.length ? { positionHistory: retainedPositionHistory } : {})
+      ...(retainedPageHistory.length ? { pageHistory: retainedPageHistory } : {})
     })
   );
 }
@@ -1129,13 +1198,14 @@ function encodeLinuxDoFeedCursor(
 export async function getLinuxDoFeed(
   options: LinuxDoOptions & {
     aggregateHead?: boolean;
+    /** Supplied only from the current account, session, filter and category's first page. */
+    previousPins?: readonly Topic[];
     page?: number;
     limit?: number;
     category?: string;
     linuxDoFilter?: DiscourseFeedFilter;
   } = {}
 ): Promise<FeedResponse<string>> {
-  options = withDefaultBrowserFetchIntent(options, 'feed', 'foreground');
   const page =
     typeof options.page === 'number' && Number.isSafeInteger(options.page) && options.page >= 1 ? options.page : 1;
   const limit = options.limit || 30;
@@ -1143,12 +1213,14 @@ export async function getLinuxDoFeed(
   const authenticated = options.linuxDoAccess?.authenticated === true;
   const cursorBinding = linuxDoFeedCursorBinding(options.linuxDoAccess, linuxDoFilter, options.category);
   const startCursor = decodeLinuxDoFeedCursor(options.cursor, page, limit, cursorBinding);
-  const { seenIds, pinIds, pinnedIds, accessById, pageHistory, positionHistory } = startCursor;
+  const { seenIds, pinIds, pinnedIds, accessById, pageHistory } = startCursor;
   const initialKnownCount = seenIds.size + pinIds.size;
   const currentItems = new Map<string, Topic>();
   const topicUpdatesById = new Map<string, Topic>();
   let droppedCount = 0;
   let pins: Topic[] = [];
+  let pinIndex: FeedResponse['pinIndex'];
+  let fallbackPins: Map<string, Topic> | undefined;
 
   const alreadyListed = (topic: Topic) => seenIds.has(topic.id) || pinIds.has(topic.id);
 
@@ -1218,7 +1290,6 @@ export async function getLinuxDoFeed(
 
   while (scan.kind === 'reading') {
     if (options.signal?.aborted) throw new RequestCanceledError();
-    const currentUpstreamPage = scan.page - 1;
     const firstLatest =
       (page === 1 || startCursor.origin === 'restart') &&
       startCursor.origin !== 'cursor' &&
@@ -1234,6 +1305,8 @@ export async function getLinuxDoFeed(
       categoryMap,
       byId,
       indexed,
+      indexIncomplete,
+      fallback,
       droppedCount: droppedInWindow
     } = await readLinuxDoFeedWindow({
       options,
@@ -1242,6 +1315,17 @@ export async function getLinuxDoFeed(
       knownCategories: scan.categories,
       pinRead
     });
+    if (indexIncomplete) {
+      pinIndex = 'incomplete';
+      fallbackPins = fallback;
+    }
+    // A later upstream window may contain a new restriction or an explicit unpin.
+    if (fallbackPins?.size) {
+      for (const [id, pin] of fallbackPins) {
+        if (byId.has(id) || (pin.categoryId && categoryMap.get(pin.categoryId)?.accessRequirement))
+          fallbackPins.delete(id);
+      }
+    }
     droppedCount += droppedInWindow;
     const pageUnique = [...byId.values()];
     if (firstLatest && indexed.length && !options.signal?.aborted) {
@@ -1255,10 +1339,7 @@ export async function getLinuxDoFeed(
       }
     }
 
-    const upstreamHasNext =
-      upstreamContinuation.kind === 'advances' &&
-      (upstreamContinuation.explicitPage === undefined ||
-        !positionHistory.has(`p:${upstreamContinuation.explicitPage}`));
+    const upstreamHasNext = upstreamContinuation.kind === 'advances';
 
     // A completed page can outlive the bounded set of seen topic IDs.
     const isResumingPartialStartPage = scan.page === startCursor.page && startCursor.offset > 0;
@@ -1294,11 +1375,8 @@ export async function getLinuxDoFeed(
     const consumedEnd = overflow?.offset ?? pageUnique.length;
     for (let index = sliceStart; index < consumedEnd; index++) seenIds.add(pageUnique[index]!.id);
 
-    if (!overflow) {
-      appendHistory(positionHistory, `p:${currentUpstreamPage}`);
-      if (fullPageFingerprint && !isKnownCompletedPage) {
-        appendHistory(pageHistory, fullPageFingerprint);
-      }
+    if (!overflow && fullPageFingerprint && !isKnownCompletedPage) {
+      appendHistory(pageHistory, fullPageFingerprint);
     }
 
     const hasDisplayableNewItems = fresh.length > 0;
@@ -1332,6 +1410,12 @@ export async function getLinuxDoFeed(
     }
   }
 
+  for (const pin of fallbackPins?.values() ?? []) {
+    if (alreadyListed(pin)) continue;
+    pins.push(pin);
+    pinIds.add(pin.id);
+    recordTopicMetadata(pin);
+  }
   const items = [...pins, ...currentItems.values()];
   for (let index = 0; topicUpdatesById.size && index < items.length; index++) {
     const item = items[index]!;
@@ -1348,6 +1432,7 @@ export async function getLinuxDoFeed(
     : null;
   const result: FeedResponse<string> = {
     items,
+    ...(pinIndex && { pinIndex }),
     ...(topicUpdates ? { topicUpdates } : {}),
     errors: {},
     hasMore,
@@ -1363,43 +1448,23 @@ export async function getLinuxDoFeed(
     isExpectedEmpty:
       result.items.length === 0 && droppedCount === 0 && (page > 1 || Boolean(options.category) || hasMore),
     isParseEmpty: page === 1 && !options.category && !hasMore && result.items.length === 0 && droppedCount === 0,
-    hasRepeatedCursor: result.nextPage === page || Boolean(nextCursor && nextCursor === options.cursor)
+    hasRepeatedCursor: Boolean(nextCursor && nextCursor === options.cursor)
   });
 }
 
 export async function getLinuxDoCategories(options: LinuxDoOptions = {}): Promise<CategoriesResponse> {
-  options = withDefaultBrowserFetchIntent(options, 'feed', 'foreground');
   const data = await waitForCategoryData(options);
-  const categories = Array.isArray(data.categories)
-    ? data.categories
-    : isRecord(data.category_list) && Array.isArray(data.category_list.categories)
-      ? data.category_list.categories
-      : [];
+  const categories = discourseCategoryRows(data) ?? [];
   const result = {
-    items: discourseCategories(data, 'linuxdo', { includeParentSlug: true }),
+    items: discourseCategories(data, 'linuxdo'),
     errors: {}
   };
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'discourse-categories',
     candidateCount: categories.length,
     validCount: result.items.length,
-    droppedCount: Math.max(0, categories.length - result.items.length),
-    isExpectedEmpty: categories.length === 0
+    isExpectedEmpty: result.items.length === 0
   });
-}
-
-async function topicData(id: string, options: LinuxDoOptions, targetFloor?: number) {
-  const data = await fetchLinuxDoJson<Record<string, unknown>>(
-    `/t/${encodeURIComponent(id)}${targetFloor ? `/${targetFloor}` : ''}.json`,
-    {
-      ...(options.trackVisit ? { track_visit: 'true', forceLoad: 'true' } : {}),
-      ...(targetFloor || options.linuxDoAccess?.authenticated ? { include_raw: 'true' } : {})
-    },
-    options
-  );
-  assertDiscourseTopicIdentity(data, id);
-  if (options.expectPrivateMessage) assertPrivateTopic(data, id, options);
-  return data;
 }
 
 function topicBookmarkFields(data: Record<string, unknown>, topicId: string) {
@@ -1407,15 +1472,18 @@ function topicBookmarkFields(data: Record<string, unknown>, topicId: string) {
     let bookmarked = false;
     let bookmarkId: number | undefined;
     for (const entry of data.bookmarks) {
-      if (!isRecord(entry) || entry.bookmarkable_type !== 'Topic' || String(entry.bookmarkable_id) !== topicId)
+      if (
+        !isRecord(entry) ||
+        entry.bookmarkable_type !== 'Topic' ||
+        String(discoursePostId(entry.bookmarkable_id)) !== topicId
+      )
         continue;
       bookmarked = true;
-      const id = positiveNumber(entry.id);
-      bookmarkId ??= id;
+      bookmarkId ??= discoursePostId(entry.id);
     }
     return bookmarkId ? { bookmarkId, bookmarked } : { bookmarked };
   }
-  const bookmarkId = positiveNumber(data.bookmark_id);
+  const bookmarkId = discoursePostId(data.bookmark_id);
   if (bookmarkId) return { bookmarkId, bookmarked: true };
   return typeof data.bookmarked === 'boolean' ? { bookmarked: data.bookmarked } : {};
 }
@@ -1424,7 +1492,7 @@ function missingFloorCount(posts: readonly unknown[], start = 0) {
   let missing = 0;
   for (let i = start; i < posts.length; i++) {
     const post = posts[i];
-    if (isRecord(post) && !parsePositiveInteger(post.post_number)) missing++;
+    if (isRecord(post) && !discoursePostId(post.post_number)) missing++;
   }
   return missing;
 }
@@ -1438,21 +1506,31 @@ function normalizeReplies(posts: readonly unknown[], topicId: string) {
   return replies;
 }
 
-export async function getLinuxDoTopic(
-  id: string,
-  options: LinuxDoOptions & { replyLimit?: number } = {}
-): Promise<TopicDetail> {
-  options = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
-  let data: Record<string, unknown>;
+const topicReadDenial = /(?:不可|无权|没有权限)(?:查看|访问|阅读)(?:该|此|本)?主题(?:$|[\s，。！,.!])/u;
+
+async function readTopicJson(id: string, options: LinuxDoOptions, target?: number | unknown[]) {
+  const posts = Array.isArray(target);
+  const suffix = posts ? '/posts' : target ? `/${target}` : '';
   try {
-    data = await topicData(id, options);
+    return await fetchLinuxDoJson<Record<string, unknown>>(
+      `/t/${encodeURIComponent(id)}${suffix}.json`,
+      {
+        ...(posts
+          ? { 'post_ids[]': target.map(String) }
+          : options.trackVisit
+            ? { track_visit: 'true', forceLoad: 'true' }
+            : {}),
+        ...((target && !posts) || options.linuxDoAccess?.authenticated ? { include_raw: 'true' } : {})
+      },
+      options
+    );
   } catch (error) {
     const accessRequirement = linuxDoAccessRequirementFromError(error);
-    if (!accessRequirement) {
-      throw error;
-    }
-    const contentHtml = accessRequirement.detail || (error instanceof Error ? error.message : accessRequirement.label);
-    return annotateSourceDiagnosticSummary(
+    if (!accessRequirement || !(error instanceof Error)) throw error;
+    // A batch or targeted floor can be denied independently. Only an explicit
+    // topic read restriction can invalidate the opening from those responses.
+    if (target && !topicReadDenial.test(accessRequirement.detail ?? '')) throw error;
+    const restricted = annotateSourceDiagnosticSummary<TopicDetail>(
       {
         source: 'linuxdo',
         id,
@@ -1461,7 +1539,7 @@ export async function getLinuxDoTopic(
         author: '',
         url: `${BASE_URL}/t/${id}`,
         createdAt: '',
-        contentHtml,
+        contentHtml: accessRequirement.detail || error.message || accessRequirement.label,
         replies: [],
         replyCompleteness: 'complete',
         replyHasMore: false,
@@ -1471,12 +1549,40 @@ export async function getLinuxDoTopic(
       {
         parserVariant: 'access-restricted-topic',
         candidateCount: 1,
-        validCount: 1,
-        droppedCount: 0
+        validCount: 1
       }
     );
+    throw new RestrictedTopicError(restricted, error);
   }
-  const { stream, embeddedPosts: posts, index } = discourseReplyStream(data, id);
+}
+
+async function topicData(id: string, options: LinuxDoOptions, targetFloor?: number) {
+  const data = await readTopicJson(id, options, targetFloor);
+  assertDiscourseTopicIdentity(data, id);
+  if (options.expectPrivateMessage) assertPrivateTopic(data, id, options);
+  return data;
+}
+
+export async function getLinuxDoTopic(
+  id: string,
+  options: LinuxDoOptions & { replyLimit?: number } = {}
+): Promise<TopicDetail> {
+  try {
+    return await readLinuxDoTopic(id, options);
+  } catch (error) {
+    if (error instanceof RestrictedTopicError) return error.topic;
+    throw error;
+  }
+}
+
+async function readLinuxDoTopic(id: string, options: LinuxDoOptions & { replyLimit?: number }) {
+  const data = await topicData(id, options);
+  const {
+    stream,
+    embeddedPosts: posts,
+    index,
+    pending
+  } = discourseReplyStream(data, id, options.pendingReplyDeletions);
   const firstPost = posts[0];
   const firstPostRecord = isRecord(firstPost) ? firstPost : undefined;
   if (firstPostRecord && !belongsToDiscourseTopic(firstPostRecord, id)) throw new Error('Discourse 主题身份不一致');
@@ -1489,10 +1595,8 @@ export async function getLinuxDoTopic(
           topicId: id
         })
       : undefined;
-  const firstPostFields = discoursePostFields(firstPost, {
-    allowUserDeletedPlaceholder: preparedDeletedOpening?.hasRenderableContent
-  });
-  if (!firstPostFields || Number(firstPostRecord?.post_number) !== 1) {
+  const firstPostFields = readPostFields(firstPost, polls, preparedDeletedOpening?.hasRenderableContent);
+  if (!firstPostFields || discoursePostId(firstPostRecord?.post_number) !== 1) {
     throw new Error('linux.do 主题正文解析失败');
   }
   const categoryMap = await categoryMapForTopics(data, [data], options);
@@ -1504,11 +1608,13 @@ export async function getLinuxDoTopic(
   const initialReplyPosts = (index?.slots ?? posts.slice(1))
     .slice(0, replyLimit)
     .filter((post) => isRecord(post) && !post.deleted_at && belongsToDiscourseTopic(post, id));
-  const recovered =
+  const fill =
     index?.slots.length && (!index.complete || index.firstIndex !== 1)
       ? await fillEmbeddedReplyWindow(data, id, options, 0, replyLimit)
       : undefined;
-  const replies = recovered?.items ?? normalizeReplies(initialReplyPosts, topic.id);
+  const recovered = fill?.page;
+  const replies =
+    recovered?.items ?? applyReplyDeletions(normalizeReplies(initialReplyPosts, topic.id), fill?.deletions);
   const totalPosts = index ? stream.length : (topic.replyCount || 0) + 1;
   const consumed = recovered
     ? (recovered.nextOffset ?? totalPosts - 1)
@@ -1517,7 +1623,7 @@ export async function getLinuxDoTopic(
       : 0;
   const replyHasMore = totalPosts > consumed + 1;
   const completePage = index?.complete && index.firstIndex === 1 && (!replyHasMore || consumed > 0);
-  const firstPostBoostCount = firstPostRecord ? boostCountFromPost(firstPostRecord) : undefined;
+  const boostFields = firstPostRecord && linuxDoBoostFields(firstPostRecord);
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   if (options.signal?.aborted) {
     throw new RequestCanceledError();
@@ -1530,6 +1636,7 @@ export async function getLinuxDoTopic(
     }).preparedContent;
   const result = {
     ...topic,
+    ...(pending.length && { pendingReplyDeletions: pending, replyCount: totalPosts - 1 }),
     ...(topic.isPrivateMessage && options.linuxDoAccess?.identityKey && options.linuxDoAccess.sessionEpoch !== undefined
       ? {
           privateMessageScope: {
@@ -1566,38 +1673,36 @@ export async function getLinuxDoTopic(
     ...(polls ? { polls } : {}),
     ...(firstPostFields.reactionSummary ? { reactionSummary: firstPostFields.reactionSummary } : {}),
     ...('currentUserReaction' in firstPostFields ? { currentUserReaction: firstPostFields.currentUserReaction } : {}),
-    ...(firstPostRecord && (firstPostBoostCount || 'boosts' in firstPostRecord || 'can_boost' in firstPostRecord)
-      ? {
-          siteExtension: {
-            ...linuxDoBoostFields(firstPostRecord),
-            ...(firstPostBoostCount ? { boostCount: firstPostBoostCount } : {})
-          }
-        }
-      : {}),
+    ...(boostFields && Object.keys(boostFields).length ? { siteExtension: boostFields } : {}),
     ...topicBookmarkFields(data, topic.id)
   };
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'discourse-topic',
     candidateCount: posts.length,
     validCount: 1 + replies.length,
-    droppedCount: Math.max(0, posts.length - 1 - replies.length),
     missingFloorCount: missingFloorCount(posts, 1)
   });
 }
 
 async function fetchPosts(id: string, postIds: unknown[], options: LinuxDoOptions) {
-  const data = await fetchLinuxDoJson<Record<string, unknown>>(
-    `/t/${encodeURIComponent(id)}/posts.json`,
-    { 'post_ids[]': postIds.map(String), ...(options.linuxDoAccess?.authenticated ? { include_raw: 'true' } : {}) },
-    options
-  );
+  const data = await readTopicJson(id, options, postIds);
   return discoursePostStream(data).embeddedPosts;
+}
+
+export function linuxDoPrivateReadFloor(value: unknown) {
+  return value === 0 || value === null ? 0 : discoursePostId(value);
 }
 
 export async function getLinuxDoConversationPage(
   id: string,
   options: LinuxDoOptions & { beforePostId?: string } = {}
-): Promise<{ topic: Topic; items: Reply[]; olderCursor: string | null; lastReadPostNumber?: number }> {
+): Promise<{
+  topic: Topic;
+  items: Reply[];
+  olderCursor: string | null;
+  lastReadPostNumber?: number;
+  postIds: ReadonlySet<number>;
+}> {
   const beforePostId = options.beforePostId;
   const cursor = beforePostId === undefined ? undefined : discoursePostId(beforePostId);
   if (beforePostId !== undefined && cursor === undefined) {
@@ -1654,15 +1759,12 @@ export async function getLinuxDoConversationPage(
   }
   const topic = normalizeTopic(data, categoryMapFromData(data));
   if (!topic) throw new Error('私信会话信息不完整');
-  const lastReadPostNumber =
-    data.last_read_post_number === 0 || data.last_read_post_number === null
-      ? 0
-      : parsePositiveInteger(data.last_read_post_number);
   return {
     topic: { ...topic, canCreatePost: linuxDoReplyPermission(data, options) },
     items,
     olderCursor: start > 0 ? ids[0]! : null,
-    lastReadPostNumber
+    postIds: seen,
+    lastReadPostNumber: linuxDoPrivateReadFloor(data.last_read_post_number)
   };
 }
 
@@ -1682,7 +1784,6 @@ export async function getLinuxDoReplies(
     limit?: number;
   }
 ): Promise<RepliesResponse> {
-  options = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   const limit = options.limit || 30;
   if (options.position.kind === 'target') {
     let targetFloor = options.position.target.floor;
@@ -1694,23 +1795,24 @@ export async function getLinuxDoReplies(
         (post) => isRecord(post) && post.id === targetCommentId && belongsToDiscourseTopic(post, id)
       );
       if (matches.length !== 1) throw new Error('linux.do 目标楼层未找到');
-      targetFloor = parsePositiveInteger((matches[0] as Record<string, unknown>).post_number);
+      targetFloor = discoursePostId((matches[0] as Record<string, unknown>).post_number);
     }
     if (!Number.isSafeInteger(targetFloor) || targetFloor! <= 0) {
       throw new Error('linux.do 目标楼层不正确');
     }
     const data = await topicData(id, options, targetFloor);
-    const { posts, positions, ...window } = discourseReplyWindow(data, limit, id);
+    const { posts, positions, ...window } = discourseReplyWindow(data, limit, id, options.pendingReplyDeletions);
     const matchesTarget = (reply: Reply) =>
       targetCommentId === undefined ? reply.floor === targetFloor : reply.commentId === targetCommentId;
-    const recovered =
+    const fill =
       window.completeness === 'partial'
         ? await fillEmbeddedReplyWindow(data, id, options, window.currentOffset, limit)
         : undefined;
-    if (recovered?.items.some(matchesTarget)) return orientReplyWindow(recovered, options.order);
-    const items = normalizeReplies(posts, id);
+    if (fill?.page?.items.some(matchesTarget)) return orientReplyWindow(fill.page, options.order);
+    const items = applyReplyDeletions(normalizeReplies(posts, id), fill?.deletions);
     if (!items.some(matchesTarget) && !options.position.target.readingResume) {
-      throw new Error('linux.do 目标楼层未找到');
+      const error = new Error('linux.do 目标楼层未找到');
+      throw fill?.deletions?.size ? withReplyDeletions(error, fill.deletions) : error;
     }
     if (!posts.length && window.hasMore) {
       return readLinuxDoStreamReplies(data, id, options, { kind: 'start' }, limit);
@@ -1732,7 +1834,6 @@ export async function getLinuxDoReplies(
         parserVariant: 'discourse-near-replies',
         candidateCount: posts.length,
         validCount: items.length,
-        droppedCount: Math.max(0, posts.length - items.length),
         missingFloorCount: missingFloorCount(posts)
       }
     );
@@ -1771,16 +1872,32 @@ async function fillEmbeddedReplyWindow(
     requireComplete: true
   };
   try {
-    return await readLinuxDoStreamReplies(data, id, { ...options, order: 'oldest' }, position, limit);
+    const page = await readLinuxDoStreamReplies(data, id, { ...options, order: 'oldest' }, position, limit);
+    return { page };
   } catch (error) {
     if (options.signal?.aborted) throw new RequestCanceledError();
     if (
       error instanceof RequestCanceledError ||
+      error instanceof RestrictedTopicError ||
       error instanceof LinuxDoCloudflareError ||
       (isRecord(error) && error.status === 401)
     )
       throw error;
+    return { deletions: replyDeletionsFromError(error) };
   }
+}
+
+function confirmedDeletions(posts: unknown[], topicId: string, items?: Reply[]) {
+  const changes = new Map<number, Reply | null>();
+  for (const post of posts) {
+    if (!isRecord(post) || (!post.deleted_at && post.user_deleted !== true)) continue;
+    const id = discoursePostId(post.id);
+    if (id) changes.set(id, !items && !post.deleted_at ? normalizePost(post, topicId) : null);
+  }
+  // A server-rendered deletion placeholder replaces the prior body.
+  if (items && changes.size)
+    for (const item of items) if (item.commentId && changes.has(item.commentId)) changes.set(item.commentId, item);
+  return changes;
 }
 
 async function readLinuxDoStreamReplies(
@@ -1790,7 +1907,7 @@ async function readLinuxDoStreamReplies(
   position: Exclude<ReplyWindowPosition, { kind: 'target' }>,
   limit: number
 ): Promise<RepliesResponse> {
-  const { stream, embeddedPosts, index } = discourseReplyStream(data, id);
+  const { stream, embeddedPosts, index } = discourseReplyStream(data, id, options.pendingReplyDeletions);
   if (!index) throw new Error('Discourse 回复列表不完整，请刷新后重试');
   const { postIds, ...windowState } = discourseStreamReplyWindow(stream, {
     limit,
@@ -1802,15 +1919,27 @@ async function readLinuxDoStreamReplies(
   for (const post of embeddedPosts) {
     if (!missing.size) break;
     if (!isRecord(post) || !belongsToDiscourseTopic(post, id)) continue;
-    if (!post.deleted_at && (typeof post.cooked !== 'string' || parsePositiveInteger(post.post_number) <= 1)) continue;
+    if (!post.deleted_at) {
+      if ((discoursePostId(post.post_number) ?? 0) <= 1) continue;
+      if (typeof post.cooked !== 'string' && post.user_deleted !== true && !readPostFields(post, discoursePolls(post)))
+        continue;
+    }
     if (missing.delete(String(post.id))) posts.push(post);
   }
   if (missing.size) {
-    const loaded = await fetchPosts(
-      id,
-      postIds.filter((postId) => missing.has(String(postId))),
-      options
-    );
+    let loaded: unknown[];
+    try {
+      loaded = await fetchPosts(
+        id,
+        postIds.filter((postId) => missing.has(String(postId))),
+        options
+      );
+    } catch (error) {
+      if (!(error instanceof Error) || error instanceof RequestCanceledError || error instanceof RestrictedTopicError)
+        throw error;
+      const deletions = confirmedDeletions(posts, id);
+      throw deletions.size ? withReplyDeletions(error, deletions) : error;
+    }
     if (loaded.some((post) => isRecord(post) && !belongsToDiscourseTopic(post, id)))
       throw new Error('Discourse 主题身份不一致');
     posts.push(...loaded);
@@ -1819,16 +1948,27 @@ async function readLinuxDoStreamReplies(
   const normalizedItems = normalizeReplies(posts, id);
   const items = discourseRepliesInStreamOrder(normalizedItems, visiblePostIds, options.order);
   const complete = covered === postIds.length && items.length === visiblePostIds.length;
-  // Replacing a sparse preview requires the entire requested interval. A
-  // partial read would discard visible rows and consume their retry cursor.
+  const deletions = confirmedDeletions(posts, id, items);
+  // A sparse preview still requires the complete interval to advance its
+  // cursor. A confirmed deletion is independent of gaps in other slots.
   if (position.kind === 'cursor' && position.requireComplete) {
     const ascending = options.order === 'oldest' ? items : [...items].reverse();
-    if (!complete || ascending.some((item, i) => !item.floor || item.floor <= (ascending[i - 1]?.floor ?? 1)))
-      throw new Error('Discourse 回复窗口不完整，请刷新后重试');
+    if (!complete || ascending.some((item, i) => !item.floor || item.floor <= (ascending[i - 1]?.floor ?? 1))) {
+      throw withReplyDeletions(new Error('Discourse 回复窗口不完整，请刷新后重试'), deletions);
+    }
+  }
+  const deleted = [...deletions].flatMap(([id, placeholder]) => (placeholder ? [] : [id]));
+  let partialReplyIds: number[] | undefined;
+  if (!complete) {
+    partialReplyIds = postIds.map(discoursePostId).filter((id): id is number => !!id && deletions.get(id) !== null);
+    if (options.order === 'newest') partialReplyIds.reverse();
   }
   const result = {
     items,
     ...windowState,
+    ...(partialReplyIds && { partialReplyIds }),
+    ...(deleted.length && { deletedReplyIds: deleted }),
+    ...(options.pendingReplyDeletions?.length && { excludedCommentIds: options.pendingReplyDeletions }),
     ...replyMetadata(data),
     completeness: complete ? ('complete' as const) : ('partial' as const)
   };
@@ -1837,10 +1977,7 @@ async function readLinuxDoStreamReplies(
     candidateCount: postIds.length,
     validCount: items.length,
     isExpectedEmpty: complete && items.length === 0,
-    droppedCount: Math.max(0, postIds.length - items.length),
-    missingFloorCount: missingFloorCount(posts),
-    hasRepeatedCursor:
-      position.kind === 'cursor' && result.nextPage === position.page && result.nextOffset === position.offset
+    missingFloorCount: missingFloorCount(posts)
   });
 }
 
@@ -1858,7 +1995,6 @@ export async function getLinuxDoReply(id: string, floor: number, options: LinuxD
     parserVariant: 'fetched-reply',
     candidateCount: posts.length,
     validCount: 1,
-    droppedCount: Math.max(0, posts.length - 1),
     missingFloorCount: missingFloorCount(posts)
   });
 }

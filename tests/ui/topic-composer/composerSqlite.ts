@@ -3,31 +3,21 @@ import type { DatabaseSync } from 'node:sqlite';
 import { createMemorySqliteMock, type SqliteAdapterHooks } from '../../helpers/fileBackedSqlite';
 
 // Reopening a route must see prior writes. Jest gives each suite its own module and connections.
-export const mockDatabases = new Map<string, DatabaseSync>();
+const mockDatabases = new Map<string, DatabaseSync>();
 afterAll(() => mockDatabases.forEach((db) => db.close()));
 
-export function composerSqlite({
-  beforeStatement,
-  afterRead
-}: Pick<SqliteAdapterHooks, 'beforeStatement'> & {
-  afterRead?: (sql: string, args: unknown[], found: boolean) => Promise<void> | undefined;
-} = {}) {
-  const sqlite = createMemorySqliteMock({
+export function clearTopicDraftTables() {
+  mockDatabases.get('topic-drafts.db')?.exec(`
+    DELETE FROM topic_drafts;
+    DELETE FROM discarded_topic_drafts;
+    DELETE FROM topic_submission_attempts;
+    DELETE FROM topic_creation_preferences;
+  `);
+}
+
+export function composerSqlite({ beforeStatement }: Pick<SqliteAdapterHooks, 'beforeStatement'> = {}) {
+  return createMemorySqliteMock({
     sharedByName: mockDatabases,
     getHooks: () => ({ beforeStatement, onClose: () => undefined })
   });
-  if (!afterRead) return sqlite;
-  return {
-    async openDatabaseAsync(name: string) {
-      const db = await sqlite.openDatabaseAsync(name);
-      const read = db.getFirstAsync;
-      db.getFirstAsync = async (sql, ...args) => {
-        const row = await read(sql, ...args);
-        const gate = afterRead(sql, args, row !== null);
-        if (gate) await gate;
-        return row;
-      };
-      return db;
-    }
-  };
 }

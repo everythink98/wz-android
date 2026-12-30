@@ -24,6 +24,7 @@ const account = {
   data: { id: '7', username: 'alice', available_balance: '123456789012345.67', pending_balance: '1.20' }
 };
 const options = { userId: 'alice', username: 'alice' };
+const identityRequests = ['https://linux.do/session/current.json', 'https://credit.linux.do/api/v1/oauth/user-info'];
 function withForumIdentity(credit: Fetcher): Fetcher {
   return (url, init) =>
     url === 'https://linux.do/session/current.json'
@@ -33,20 +34,20 @@ function withForumIdentity(credit: Fetcher): Fetcher {
 function setup(fetcher: Fetcher, current = () => session()) {
   const onSessionExpired = vi.fn();
   const requestAccountRecheck = vi.fn();
+  const anonymousFetcher = vi.fn<Fetcher>();
   const gateway = createReadGateway({
     ...inactiveReadingDependencies(),
-    pendingLinuxDoReadRecheck: () => undefined,
     getVisibleContentSources: () => sourceValues,
     beforeRequest: async () => undefined,
     fetcher,
-    anonymousFetcher: vi.fn(),
+    anonymousFetcher,
     nodeSeekUserAgent: () => 'NS-UA',
     linuxDoUserAgent: () => 'L-UA',
     readSessionRuntimeSnapshot: current,
     onSessionExpired,
     requestAccountRecheck
   });
-  return { gateway, onSessionExpired, requestAccountRecheck };
+  return { gateway, anonymousFetcher, onSessionExpired, requestAccountRecheck };
 }
 
 describe('LinuxDo Credit managed reads', () => {
@@ -80,17 +81,18 @@ describe('LinuxDo Credit managed reads', () => {
   });
 
   it.each([
-    { authenticated: false, identityKey: 'linuxdo:anonymous', identityTrust: 'none' as const },
-    { identityTrust: 'unknown' as const },
-    { sessionTransitionPending: true },
-    { sourceEnabled: false },
-    { identityKey: 'linuxdo:bob' }
-  ])('sends nothing for an unavailable owner: %j', async (state) => {
+    [{ authenticated: false, identityKey: 'linuxdo:anonymous', identityTrust: 'none' }, { reason: 'login-required' }],
+    [{ identityTrust: 'unknown' }, { reason: 'identity-unavailable' }],
+    [{ sessionTransitionPending: true }, { reason: 'identity-pending' }],
+    [{ sourceEnabled: false }, { reason: 'source-disabled' }],
+    [{ identityKey: 'linuxdo:bob' }, { name: 'RequestCanceledError' }]
+  ] as const)('sends nothing for an unavailable owner: %j', async (state, expected) => {
     const fetcher = vi.fn<Fetcher>();
-    const { gateway } = setup(fetcher, () => session(state));
-    await expect(gateway.getLinuxDoCreditAccount(options)).rejects.toThrow();
-    await expect(gateway.getLinuxDoCreditTransactions({ ...options, page: 1 })).rejects.toThrow();
+    const { gateway, anonymousFetcher } = setup(fetcher, () => session(state));
+    await expect(gateway.getLinuxDoCreditAccount(options)).rejects.toMatchObject(expected);
+    await expect(gateway.getLinuxDoCreditTransactions({ ...options, page: 1 })).rejects.toMatchObject(expected);
     expect(fetcher).not.toHaveBeenCalled();
+    expect(anonymousFetcher).not.toHaveBeenCalled();
   });
 
   it('checks the requested cache scope and preserves the exact available balance', async () => {
@@ -118,7 +120,7 @@ describe('LinuxDo Credit managed reads', () => {
     await expect(gateway.getLinuxDoCreditTransactions({ ...options, page: 1 })).rejects.toBeInstanceOf(
       LinuxDoCreditError
     );
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(identityRequests);
     expect(onSessionExpired).not.toHaveBeenCalled();
   });
 
@@ -132,7 +134,7 @@ describe('LinuxDo Credit managed reads', () => {
     );
     const { gateway } = setup(fetcher, () => current);
     await expect(gateway.getLinuxDoCreditTransactions({ ...options, page: 1 })).rejects.toThrow('请求已取消');
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(identityRequests);
   });
 
   it('reports a forum 401 encountered while verifying the LDC owner', async () => {

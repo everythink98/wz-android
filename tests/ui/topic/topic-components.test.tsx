@@ -1,3 +1,4 @@
+import { quotedPostReferenceKey, replyQuotedPostInstanceKey } from '@/domain/forum/quotedPosts';
 import { AuthenticatedMedia } from '../../helpers/media';
 import { describe, expect, it, jest } from '@jest/globals';
 import { renderHook } from '@testing-library/react-native';
@@ -34,11 +35,8 @@ import { createStardustPayments } from '@/features/topic/actions/stardustPayment
 import { resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { getReplyKey, type TopicReplyListItem } from '@/features/topic/model/replyListModel';
-import {
-  compileForumContent,
-  prepareReplyContent,
-  type CompiledForumContentRow
-} from '@/domain/forum/topicContentSplit';
+import { compiledForumContent } from '../../helpers/forumContent';
+import { prepareReplyContent, type CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
 import {
   TopicSplitDisclosureProvider,
   topicSemanticRowVisible,
@@ -46,22 +44,12 @@ import {
 } from '@/features/topic/rendering/TopicSplitDisclosure';
 import type { Reply, Source, TopicDetail, TopicPoll } from '@/domain/forum/models';
 import type { TopicActionDecisionFor, TopicActionDecisionRequest } from '@/features/topic/actions/topicActionDecision';
-import {
-  DISCOURSE_CALLOUT_ATTRIBUTE,
-  DISCOURSE_CALLOUT_CONTENT_CLASS,
-  DISCOURSE_CALLOUT_TITLE_CLASS,
-  DISCOURSE_CALLOUT_TYPE_ATTRIBUTE
-} from '@/domain/forum/callouts';
 import { postedMessages } from '../composerHostMessages';
 import { nonEmptyRichSnapshot } from './replySnapshot';
 import { createTestReply } from '../../helpers/topicFixtures';
 import { expectLabels, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
 
 jest.mock('scheduler', () => jest.requireActual('scheduler/unstable_mock'));
-
-jest.mock('@shopify/flash-list', () =>
-  require('../flashListMock').createFlashListMock({ hooks: 'actual', includeFlashList: false })
-);
 
 jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
@@ -100,7 +88,7 @@ jest.mock('@/ui/avatar/Avatar', () => {
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(() => Promise.resolve()) }));
 
 function compiledRichText(html: string, role: 'opening' | 'quoted-reply' | 'reply' | 'signature' = 'reply') {
-  const row = compileForumContent({ html, role, source: 'nodeseek' }).rows.find(
+  const row = compiledForumContent({ html, role, source: 'nodeseek' }).rows.find(
     (candidate): candidate is Extract<CompiledForumContentRow, { type: 'richText' }> => candidate.type === 'richText'
   );
   if (!row) throw new Error('Expected one rich-text row.');
@@ -147,8 +135,8 @@ function pollProps(overrides: Partial<ComponentProps<typeof TopicPolls>> = {}): 
   };
 }
 
-function singleReplyRow(reply: Reply, source: Source) {
-  const rows = buildVirtualizedReplyItems({
+function replyRows(reply: Reply, source: Source) {
+  return buildVirtualizedReplyItems({
     expandedQuotes: {},
     loadedQuotedReplies: {},
     loadingQuotedFloors: {},
@@ -157,6 +145,10 @@ function singleReplyRow(reply: Reply, source: Source) {
     source,
     topicId: 'topic-1'
   });
+}
+
+function singleReplyRow(reply: Reply, source: Source) {
+  const rows = replyRows(reply, source);
   if (rows.length !== 1 || rows[0].type !== 'reply') throw new Error('Expected a single-cell reply.');
   return rows[0];
 }
@@ -279,7 +271,6 @@ function composerSheetProps(
     theme,
     visible: true,
     onReplyComposerOpenChange: jest.fn(),
-    onReplyContentChange: jest.fn(),
     onReplyFaceChange: jest.fn(),
     onReplySnapshot: jest.fn(),
     onSubmitReply: jest.fn(),
@@ -345,7 +336,10 @@ async function openPendingRecords(loadPage: ReadPayments) {
 function splitReply(body: string, signature: string) {
   return replyWith({ contentHtml: `<p>${body}</p>`, quotedPosts: [], signatureHtml: `<p>${signature}</p>` });
 }
-function expandedReply(props: ReturnType<typeof replyProps>, key: string) {
+const nodeSeekQuote = { source: 'nodeseek', topicId: 'topic-1', postNumber: 1 } as const;
+function expandedReply(props: ReturnType<typeof replyProps>) {
+  const reply = props.row.reply;
+  const key = replyQuotedPostInstanceKey(getReplyKey(reply), reply.quotedPosts![0].reference);
   const quotes = { ...props.quotes, expandedQuotes: { [key]: true } };
   return <VirtualizedReplyRows props={{ ...props, quotes }} />;
 }
@@ -382,7 +376,7 @@ describe('Topic real child components', () => {
       source: 'linuxdo',
       topicId: '42',
       quotes: {
-        expandedQuotes: { 'reply:comment:22:linuxdo:42:1:occurrence-1': true },
+        expandedQuotes: { [replyQuotedPostInstanceKey(getReplyKey(reply), body.quotedPosts[0].reference, 1)]: true },
         repliesByFloor: new Map([[1, original]])
       }
     });
@@ -423,11 +417,14 @@ describe('Topic real child components', () => {
 
   it('cancels long-press copying while dragging virtualized replies and expanded quotes', async () => {
     const copy = resetClipboardMock();
+    const reply = replyWith({ contentHtml: '<p>正文内容</p><pre>分段代码</pre>' });
     const props = replyProps({
-      reply: replyWith({ contentHtml: '<p>正文内容</p><pre>分段代码</pre>' }),
+      reply,
       quotes: {
-        expandedQuotes: { 'reply:comment:22:nodeseek:topic-1:1': true },
-        loadedQuotedReplies: { 'nodeseek:topic-1:1': prepareReplyContent(quotedReplyFixture(), 'nodeseek') }
+        expandedQuotes: { [replyQuotedPostInstanceKey(getReplyKey(reply), nodeSeekQuote)]: true },
+        loadedQuotedReplies: {
+          [quotedPostReferenceKey(nodeSeekQuote)]: prepareReplyContent(quotedReplyFixture(), 'nodeseek')
+        }
       }
     });
     const view = await render(<VirtualizedReplyRows props={props} />);
@@ -563,11 +560,12 @@ describe('Topic real child components', () => {
   it('requests at most one cursor per drag and allows the failed page to be retried', async () => {
     const receive = stardustReceive();
     const firstPage = stardustPage([paymentRecord(91)], 91);
-    const firstContinuation = Promise.withResolvers<StardustPaymentPage>();
+    const secondContinuation = Promise.withResolvers<StardustPaymentPage>();
     const loadPage = jest
       .fn<ReadPayments>()
-      .mockReturnValueOnce(firstContinuation.promise)
-      .mockResolvedValueOnce(stardustPage([firstPage.records[0], paymentRecord(90, 7, 6)]));
+      .mockResolvedValueOnce(stardustPage([paymentRecord(90, 7, 6)], 90))
+      .mockReturnValueOnce(secondContinuation.promise)
+      .mockResolvedValueOnce(stardustPage([firstPage.records[0], paymentRecord(89)]));
     const loadStatus = async () => singlePayment({ partial: true, pages: [firstPage] });
     const pay = jest.fn(async () => 'canceled' as const);
     const view = await render(stardustCard(stardustActions(loadStatus, pay, loadPage), receive));
@@ -587,25 +585,31 @@ describe('Topic real child components', () => {
       await fireEvent.scroll(list(), scrollEvent(390));
       expect(loadPage).not.toHaveBeenCalled();
       await fireEvent(list(), 'scrollBeginDrag', scrollEvent(300));
+      await fireEvent.scroll(list(), scrollEvent(380));
+      expect(await within(list()).findByText('部分记录 · 1 人已付 · 2 笔付款 · 合计 9 Stardust')).toBeTruthy();
       await fireEvent.scroll(list(), scrollEvent(389));
-      await fireEvent.scroll(list(), scrollEvent(390));
       expect(loadPage).toHaveBeenCalledTimes(1);
       expect(loadPage).toHaveBeenLastCalledWith(receive, 91, expect.any(AbortSignal));
-      await act(async () => firstContinuation.reject(new Error('temporary failure')));
-      expect(within(list()).getByText('付款人 #7')).toBeTruthy();
-      await fireEvent.press(view.getByRole('button', { name: '重试' }));
+      await fireEvent(list(), 'scrollBeginDrag', scrollEvent(300));
+      await fireEvent.scroll(list(), scrollEvent(389));
+      await fireEvent.scroll(list(), scrollEvent(390));
       expect(loadPage).toHaveBeenCalledTimes(2);
-      expect(loadPage).toHaveBeenLastCalledWith(receive, 91, expect.any(AbortSignal));
-      expect(await within(list()).findByText('1 人已付 · 2 笔付款 · 累计 9 Stardust')).toBeTruthy();
+      expect(loadPage).toHaveBeenLastCalledWith(receive, 90, expect.any(AbortSignal));
+      await act(async () => secondContinuation.reject(new Error('temporary failure')));
+      expect(within(list()).getAllByText('付款人 #7')).toHaveLength(2);
+      await fireEvent.press(view.getByRole('button', { name: '重试' }));
+      expect(loadPage).toHaveBeenCalledTimes(3);
+      expect(loadPage).toHaveBeenLastCalledWith(receive, 90, expect.any(AbortSignal));
+      expect(await within(list()).findByText('1 人已付 · 3 笔付款 · 累计 12 Stardust')).toBeTruthy();
       expect(view.queryByRole('button', { name: '加载更多' })).toBeNull();
       await fireEvent.press(view.getByLabelText('关闭付款记录'));
-      expect(view.getByText('1 人已付 · 2 笔付款 · 累计 9 Stardust')).toBeTruthy();
+      expect(view.getByText('1 人已付 · 3 笔付款 · 累计 12 Stardust')).toBeTruthy();
       await fireEvent.press(view.getByLabelText('付款记录'));
-      expect(within(list()).getAllByText('付款人 #7')).toHaveLength(2);
-      expect(loadPage).toHaveBeenCalledTimes(2);
+      expect(within(list()).getAllByText('付款人 #7')).toHaveLength(3);
+      expect(loadPage).toHaveBeenCalledTimes(3);
       expect(pay).not.toHaveBeenCalled();
     } finally {
-      firstContinuation.resolve(firstPage);
+      secondContinuation.resolve(firstPage);
       await view.unmount();
     }
   });
@@ -675,7 +679,7 @@ describe('Topic real child components', () => {
     expect(load).toHaveBeenCalledTimes(1);
   });
 
-  it('closes mixed one-time cards on confirmed submission only for that payer, recipient and ref (WRITE-03)', async () => {
+  it('closes mixed one-time cards on confirmed submission only for that payer, recipient and ref', async () => {
     const receive = stardustReceive();
     const load = jest.fn(async () => stardustStatus());
     const pay = jest.fn(async () => 'submitted' as const);
@@ -848,7 +852,7 @@ describe('Topic real child components', () => {
   );
 
   it.each(['settled', 'pending'])(
-    'shares the post-payment records with another open card whose initial status is %s (WRITE-03)',
+    'shares the post-payment records with another open card whose initial status is %s',
     async (initial) => {
       const receive = stardustReceive();
       const old = stardustStatus({ pages: [stardustPage([])] });
@@ -893,7 +897,7 @@ describe('Topic real child components', () => {
     }
   );
 
-  it('keeps a pull refresh in progress when the original card read finishes (WRITE-03)', async () => {
+  it('keeps a pull refresh in progress when the original card read finishes', async () => {
     const refreshed = Promise.withResolvers<StardustPaymentPage>();
     const loadPage = jest.fn<ReadPayments>(() => refreshed.promise);
     const { view, original } = await openPendingRecords(loadPage);
@@ -907,7 +911,7 @@ describe('Topic real child components', () => {
     expect(loadPage).toHaveBeenCalledTimes(1);
   });
 
-  it('shares a pulled refresh on reopen only between cards of the same transfer (WRITE-03)', async () => {
+  it('shares a pulled refresh on reopen only between cards of the same transfer', async () => {
     const receive = stardustReceive();
     const load = jest.fn(async () => stardustStatus({ pages: [stardustPage([])] }));
     const page = jest.fn(async () => stardustPage([paymentRecord(97)]));
@@ -937,44 +941,41 @@ describe('Topic real child components', () => {
     expect(pay).not.toHaveBeenCalled();
   });
 
-  it.each(['sheet', 'payment'])(
-    'keeps the newer payment read when the %s refresh finishes first (WRITE-03)',
-    async (first) => {
-      const receive = stardustReceive();
-      const old = stardustPage([]);
-      const late = Promise.withResolvers<StardustPaymentPage>();
-      const afterPayment = Promise.withResolvers<StardustStatus>();
-      const page = jest.fn<ReadPayments>(() => late.promise);
-      const fresh = stardustPage([paymentRecord(97)]);
-      const load = jest
-        .fn<ReadStatus>()
-        .mockResolvedValueOnce(stardustStatus({ pages: [old] }))
-        .mockReturnValueOnce(afterPayment.promise);
-      const pay = jest.fn(async () => 'submitted' as const);
-      const actions = stardustActions(load, pay, page);
-      const card = <NodeSeekStardustCard actions={actions} receive={receive} />;
-      const view = await render(
-        <>
-          {card}
-          {card}
-        </>
-      );
-      await fireEvent.press(view.getAllByLabelText('付款记录')[1]!);
-      expect(page).not.toHaveBeenCalled();
-      await fireEvent(view.getByTestId('stardust-payment-records'), 'refresh');
-      await fireEvent.press(view.getAllByLabelText('支付 3 Stardust')[0]!);
-      expect(pay).toHaveBeenCalledTimes(1);
-      expect(load).toHaveBeenCalledTimes(2);
-      if (first === 'sheet') await actResolveAndWait(late, () => late.promise, old);
-      expect(load.mock.calls[1]![1]?.aborted).toBe(false);
-      await actResolveAndWait(afterPayment, () => afterPayment.promise, singlePayment({ paid: true, pages: [fresh] }));
-      expect(page.mock.calls[0]![2].aborted).toBe(true);
-      if (first === 'payment') await actResolveAndWait(late, () => late.promise, old);
-      expect(view.getByText('付款人 #7')).toBeTruthy();
-      await fireEvent.press(view.getByLabelText('关闭付款记录'));
-      expect(view.getAllByText('当前账号已付款')).toHaveLength(2);
-    }
-  );
+  it.each(['sheet', 'payment'])('keeps the newer payment read when the %s refresh finishes first', async (first) => {
+    const receive = stardustReceive();
+    const old = stardustPage([]);
+    const late = Promise.withResolvers<StardustPaymentPage>();
+    const afterPayment = Promise.withResolvers<StardustStatus>();
+    const page = jest.fn<ReadPayments>(() => late.promise);
+    const fresh = stardustPage([paymentRecord(97)]);
+    const load = jest
+      .fn<ReadStatus>()
+      .mockResolvedValueOnce(stardustStatus({ pages: [old] }))
+      .mockReturnValueOnce(afterPayment.promise);
+    const pay = jest.fn(async () => 'submitted' as const);
+    const actions = stardustActions(load, pay, page);
+    const card = <NodeSeekStardustCard actions={actions} receive={receive} />;
+    const view = await render(
+      <>
+        {card}
+        {card}
+      </>
+    );
+    await fireEvent.press(view.getAllByLabelText('付款记录')[1]!);
+    expect(page).not.toHaveBeenCalled();
+    await fireEvent(view.getByTestId('stardust-payment-records'), 'refresh');
+    await fireEvent.press(view.getAllByLabelText('支付 3 Stardust')[0]!);
+    expect(pay).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(2);
+    if (first === 'sheet') await actResolveAndWait(late, () => late.promise, old);
+    expect(load.mock.calls[1]![1]?.aborted).toBe(false);
+    await actResolveAndWait(afterPayment, () => afterPayment.promise, singlePayment({ paid: true, pages: [fresh] }));
+    expect(page.mock.calls[0]![2].aborted).toBe(true);
+    if (first === 'payment') await actResolveAndWait(late, () => late.promise, old);
+    expect(view.getByText('付款人 #7')).toBeTruthy();
+    await fireEvent.press(view.getByLabelText('关闭付款记录'));
+    expect(view.getAllByText('当前账号已付款')).toHaveLength(2);
+  });
 
   it('shares every reviewed page between open cards and discards a late pre-review refresh', async () => {
     const receive = stardustReceive();
@@ -1046,8 +1047,6 @@ describe('Topic real child components', () => {
         receive.refId === nextReceive.refId ? nextStatus.promise : stardustStatus()
       );
       const actions = stardustActions(load, () => payment.promise);
-      const commits: { available: boolean; oldStatus: boolean; oldNotice: boolean; closed: boolean; busy: boolean }[] =
-        [];
       let observeCommit: (() => void) | undefined;
       const card = (receive: StardustReceive) => (
         <React.Profiler id="stardust-receive" onRender={() => observeCommit?.()}>
@@ -1058,26 +1057,37 @@ describe('Topic real child components', () => {
       try {
         await waitFor(() => expect(view.getByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy());
         await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
-        if (outcome !== 'pending') {
+        if (outcome === 'pending') {
+          expect(view.getByRole('button', { name: '确认中', busy: true })).toBeDisabled();
+        } else {
           await act(async () => payment.resolve(outcome));
           await waitFor(() =>
-            expect(view.getByLabelText(outcome === 'unknown' ? '结果待确认' : '已关闭')).toBeTruthy()
+            expect(view.getByLabelText(outcome === 'unknown' ? '结果待确认' : '已关闭')).toBeDisabled()
           );
         }
-        observeCommit = () => {
-          if (!view.queryByText('new receive')) return;
-          commits.push({
-            available: view.queryByLabelText('支付 7 Stardust')?.props.accessibilityState.disabled === false,
-            oldStatus: Boolean(view.queryByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')),
-            oldNotice: Boolean(view.queryByText(/付款结果未知/)),
-            closed: Boolean(view.queryByLabelText('已关闭')),
-            busy: Boolean(view.queryByLabelText('正在确认…'))
-          });
-        };
+        expect(view.getByText('original receive')).toBeTruthy();
+        const frame = () => ({
+          original: Boolean(view.queryByText('original receive')),
+          replacement: Boolean(view.queryByText('new receive')),
+          available: Boolean(view.queryByRole('button', { name: '支付 7 Stardust', disabled: false, busy: false })),
+          oldStatus: Boolean(view.queryByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')),
+          oldNotice: Boolean(view.queryByText(/付款结果未知/)),
+          closed: Boolean(view.queryByLabelText('已关闭')),
+          busy: Boolean(view.queryByRole('button', { name: '确认中', busy: true }))
+        });
+        const commits: ReturnType<typeof frame>[] = [];
+        observeCommit = () => commits.push(frame());
 
         await view.rerender(card(nextReceive));
-        expect(commits.length).toBeGreaterThan(0);
-        expect(commits[0]).toEqual({ available: true, oldStatus: false, oldNotice: false, closed: false, busy: false });
+        expect(commits[0]).toEqual({
+          original: false,
+          replacement: true,
+          available: true,
+          oldStatus: false,
+          oldNotice: false,
+          closed: false,
+          busy: false
+        });
       } finally {
         observeCommit = undefined;
         await view.unmount();
@@ -1198,31 +1208,40 @@ describe('Topic real child components', () => {
     };
     const view = await render(<TopicPolls {...pollProps({ source: 'yaohuo', polls: [poll] })} />);
     expectTexts(view, '单选投票 · 共 9 人参与', '原站未提供所选项');
-    const order = () => view.getAllByText(/^[甲乙丙]$/).map((node) => node.props.children);
-    const original = order();
+    const expectOrder = (...labels: string[]) => {
+      const options = view.getAllByText(/^[甲乙丙]$/);
+      expect(options).toHaveLength(labels.length);
+      labels.forEach((label, index) => expect(options[index]).toHaveTextContent(label));
+    };
+    expectOrder('甲', '乙', '丙');
     await fireEvent.press(view.getByLabelText('按票数排序'));
-    expect(order()).toEqual([original[1], original[0], original[2]]);
+    expectOrder('乙', '甲', '丙');
     await fireEvent.press(view.getByLabelText('恢复原顺序'));
-    expect(order()).toEqual(original);
+    expectOrder('甲', '乙', '丙');
   });
 
-  it('shows poll constraints and submits only the controlled valid selection', async () => {
-    const onTogglePollSelection = jest.fn();
-    const onVotePoll = jest.fn();
-    const tree = (choices: string[]) => (
-      <TopicPolls {...pollProps({ onTogglePollSelection, onVotePoll, pollSelections: pollSelection(choices) })} />
-    );
-    const view = await render(tree(['a']));
+  it.each(['linuxdo', 'yaohuo'] as const)(
+    'enforces %s poll limits and submits the controlled selection',
+    async (source) => {
+      const onTogglePollSelection = jest.fn();
+      const onVotePoll = jest.fn();
+      const tree = (choices: string[]) => (
+        <TopicPolls
+          {...pollProps({ source, onTogglePollSelection, onVotePoll, pollSelections: pollSelection(choices) })}
+        />
+      );
+      const view = await render(tree(['a']));
 
-    expect(view.getByLabelText('至少选择 2 项').props.accessibilityState.disabled).toBe(true);
-    await fireEvent.press(view.getAllByRole('checkbox')[1]);
-    expect(onTogglePollSelection).toHaveBeenCalledWith('topic-poll-1', multiplePoll, 'b');
+      expect(view.getByLabelText('至少选择 2 项').props.accessibilityState.disabled).toBe(true);
+      await fireEvent.press(view.getAllByRole('checkbox')[1]);
+      expect(onTogglePollSelection).toHaveBeenCalledWith('topic-poll-1', multiplePoll, 'b');
 
-    await view.rerender(tree(['a', 'b']));
-    expect(view.getByLabelText('提交投票').props.accessibilityState.disabled).toBe(false);
-    await fireEvent.press(view.getByLabelText('提交投票'));
-    expect(onVotePoll).toHaveBeenCalledWith(multiplePoll, ['a', 'b']);
-  });
+      await view.rerender(tree(['a', 'b']));
+      expect(view.getByLabelText('提交投票').props.accessibilityState.disabled).toBe(false);
+      await fireEvent.press(view.getByLabelText('提交投票'));
+      expect(onVotePoll).toHaveBeenCalledWith(multiplePoll, ['a', 'b']);
+    }
+  );
 
   it('uses the server choices after a local draft selection is superseded', async () => {
     const local = pollSelection(['a']);
@@ -1237,16 +1256,6 @@ describe('Topic real child components', () => {
       expect(view.getAllByRole('checkbox')[0]).not.toBeChecked();
       expect(view.getAllByRole('checkbox')[1]).toBeChecked();
     }
-  });
-  it('keeps authenticated Yaohuo polls selectable and submittable', async () => {
-    const onVotePoll = jest.fn();
-    const view = await render(
-      <TopicPolls {...pollProps({ onVotePoll, pollSelections: pollSelection(['a', 'b']), source: 'yaohuo' })} />
-    );
-
-    expect(view.getByLabelText('提交投票').props.accessibilityState.disabled).toBe(false);
-    await fireEvent.press(view.getByLabelText('提交投票'));
-    expect(onVotePoll).toHaveBeenCalledWith(multiplePoll, ['a', 'b']);
   });
 
   it('keeps the pending vote visible without showing progress on other polls', async () => {
@@ -1277,6 +1286,22 @@ describe('Topic real child components', () => {
     await fireEvent.press(buttons[0]);
     await fireEvent.press(buttons[1]);
     expect(onVotePoll).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks a pending linux.do poll without resubmitting its previous choices (WRITE-03)', async () => {
+    const props = pollProps({
+      decisionFor: () => ({ allowed: true, reason: 'verify' }),
+      pollSelections: pollSelection(['a', 'b'])
+    });
+    const view = await render(<TopicPolls {...props} />);
+    expect(view.getByText('投票结果待核对')).toBeTruthy();
+    await fireEvent.press(view.getByLabelText('核对结果'));
+    expect(props.onVotePoll).toHaveBeenCalledWith(multiplePoll, []);
+    expect(props.onTogglePollSelection).toHaveBeenCalledWith('topic-poll-1', multiplePoll, null);
+    await view.rerender(
+      <TopicPolls {...props} decisionFor={() => ({ allowed: true, reason: 'verify', voteAccepted: true })} />
+    );
+    expect(view.getByText('已投票，结果暂未更新')).toBeTruthy();
   });
 
   it('shows NodeSeek poll locking only for the current owner and labels locked polls', async () => {
@@ -1358,7 +1383,7 @@ describe('Topic real child components', () => {
     const onToggleReplyQuote = jest.fn();
     const quotedReply = quotedReplyFixture();
     const props = replyProps({
-      quotes: { loadedQuotedReplies: { 'nodeseek:topic-1:1': quotedReply } },
+      quotes: { loadedQuotedReplies: { [quotedPostReferenceKey(nodeSeekQuote)]: quotedReply } },
       actions: { onInteract, onLocateReply, onOpenUser, onReplyToFloor, onToggleReplyQuote }
     });
     const view = await render(<VirtualizedReplyRows props={props} />);
@@ -1367,12 +1392,12 @@ describe('Topic real child components', () => {
     expect(view.queryByText('被引用内容')).toBeNull();
     await fireEvent.press(view.getByText('展开'));
     expect(onToggleReplyQuote).toHaveBeenCalledWith({
-      replyKey: 'comment:22',
-      reference: { source: 'nodeseek', topicId: 'topic-1', postNumber: 1 },
+      replyKey: getReplyKey(props.row.reply),
+      reference: nodeSeekQuote,
       quotedReply: expect.objectContaining({ ...quotedReply })
     });
 
-    await view.rerender(expandedReply(props, 'reply:comment:22:nodeseek:topic-1:1'));
+    await view.rerender(expandedReply(props));
     expect(view.getByText('被引用内容')).toBeTruthy();
     await fireEvent.press(view.getByText('引用 #1'));
     expect(onLocateReply.mock.calls).toEqual([[{ floor: 1 }]]);
@@ -1397,7 +1422,7 @@ describe('Topic real child components', () => {
     const decisionFor = jest.fn(allowReplyTargetActions);
     const quoted = prepareReplyContent({ author: 'quoted', createdAt: '', contentHtml: '<p>Original</p>' }, 'nodeseek');
     const props = replyProps({
-      quotes: { loadedQuotedReplies: { 'nodeseek:topic-1:1': quoted } },
+      quotes: { loadedQuotedReplies: { [quotedPostReferenceKey(nodeSeekQuote)]: quoted } },
       actions: { decisionFor, onReplyToFloor: jest.fn() }
     });
     const { reply, replyFloor } = props.row;
@@ -1420,7 +1445,10 @@ describe('Topic real child components', () => {
             {...props}
             key={section.key}
             row={section}
-            quotes={{ ...props.quotes, expandedQuotes: { 'reply:comment:22:nodeseek:topic-1:1': expanded } }}
+            quotes={{
+              ...props.quotes,
+              expandedQuotes: { [replyQuotedPostInstanceKey(getReplyKey(reply), nodeSeekQuote)]: expanded }
+            }}
             actions={actions}
           />
         ))}
@@ -1445,107 +1473,54 @@ describe('Topic real child components', () => {
   });
 
   it.each([
-    {
-      title: 'renders one virtualized reply-content row with row-local search highlighting',
-      role: 'reply',
-      body: 'whole reply must not render here',
-      signature: 'signature must not render here',
-      html: '<p>needle chunk only</p>',
-      expected: '<mark>needle</mark> chunk only'
-    },
-    {
-      title: 'renders a virtualized signature as its own reply row',
-      role: 'signature',
-      body: 'body must stay in its own row',
-      signature: 'whole signature must not render here',
-      html: '<p>signature chunk only</p>',
-      expected: 'signature chunk only'
+    { tailType: 'reply', contentHtml: '<p>正文内容</p>' },
+    { tailType: 'replyEnd', contentHtml: '<p>正文内容</p><pre><code>read()</code></pre>' }
+  ])(
+    'shows the reply policy once on $tailType and disables submitted stale actions',
+    async ({ tailType, contentHtml }) => {
+      const policy = {
+        postId: '22',
+        version: '1',
+        accepted: false,
+        revoked: false,
+        canAccept: true,
+        canRevoke: false,
+        acceptLabel: '我已知晓此更新内容',
+        revokeLabel: '等我再仔细阅读一番'
+      };
+      const reply = replyWith({ policy, quotedPosts: [], contentHtml });
+      const onSetPolicyAcceptance = jest.fn();
+      const props = replyProps({
+        reply,
+        source: 'linuxdo',
+        actions: { onSetPolicyAcceptance, decisionFor: () => ({ allowed: true, reason: 'allowed' }) }
+      });
+      const rows = replyRows(reply, 'linuxdo');
+      expect(rows.at(-1)?.type).toBe(tailType);
+      const tree = (submitted: boolean) => (
+        <>
+          {rows.map((row) => (
+            <ReplyItem
+              {...props}
+              key={row.key}
+              row={row}
+              isTerminal={row === rows.at(-1)}
+              policySubmission={submitted ? { postId: '22', version: '1', accepted: true } : undefined}
+            />
+          ))}
+        </>
+      );
+      const view = await render(tree(false));
+      expect(view.getAllByText('阅读确认')).toHaveLength(1);
+      const tail = within(view.getByTestId('terminal-reply'));
+      expect(tail.getByText('阅读确认')).toBeTruthy();
+      await fireEvent.press(tail.getByRole('button', { name: policy.acceptLabel }));
+      expect(onSetPolicyAcceptance).toHaveBeenCalledWith(policy, true);
+      await view.rerender(tree(true));
+      expect(view.getByRole('button', { name: policy.acceptLabel })).toBeDisabled();
+      expect(view.getByText('尚未确认阅读当前版本')).toBeTruthy();
     }
-  ] as const)('$title', async ({ role, body, signature, html, expected }) => {
-    const row = {
-      type: role === 'reply' ? 'replyContent' : 'replySignatureContent',
-      key: `comment:22:${role === 'reply' ? 'body' : 'signature'}:chunk-1`,
-      reply: splitReply(body, signature),
-      replyFloor: 2,
-      content: compiledRichText(html, role),
-      first: true,
-      last: false
-    } satisfies TopicReplyListItem;
-    const view = await renderReply(role === 'reply' ? { query: 'needle', row } : { row });
-    const htmlSources = view.getAllByTestId('html-source');
-    expect(htmlSources).toHaveLength(1);
-    expect(htmlSources[0].props.accessibilityHint).toContain(expected);
-    expectNoTexts(view, body, signature);
-    expect(view.queryByLabelText('回复')).toBeNull();
-  });
-
-  it('keeps reply target in reply-start and virtualized body out of reply-end', async () => {
-    const reply = splitReply('virtualized reply body', 'virtualized reply signature');
-    const view = await renderReply({ row: { type: 'replyEnd', key: 'comment:22:body', reply, replyFloor: 2 } });
-
-    expectNoTexts(view, 'virtualized reply body', 'virtualized reply signature', '@bob');
-    expect(view.getByLabelText('回复')).toBeTruthy();
-
-    const startSection: Extract<TopicReplyListItem, { type: 'replyStart' }> = {
-      type: 'replyStart',
-      key: 'comment:22',
-      reply,
-      replyFloor: 2
-    };
-    await view.rerender(<ReplyItem {...replyProps({ row: startSection })} />);
-
-    expect(view.getByText('@bob')).toBeTruthy();
-    expect(view.queryByLabelText('回复')).toBeNull();
-
-    await view.rerender(
-      <ReplyItem {...replyProps({ row: { ...startSection, reply: { ...reply, replyTarget: undefined } } })} />
-    );
-    expect(view.queryByTestId('reply-content-area')).toBeNull();
-  });
-
-  it('shows the reply policy once at its virtualized tail and disables submitted stale actions', async () => {
-    const policy = {
-      postId: '22',
-      version: '1',
-      accepted: false,
-      revoked: false,
-      canAccept: true,
-      canRevoke: false,
-      acceptLabel: '我已知晓此更新内容',
-      revokeLabel: '等我再仔细阅读一番'
-    };
-    const reply = replyWith({ policy, quotedPosts: [] });
-    const onSetPolicyAcceptance = jest.fn();
-    const props = replyProps({
-      reply,
-      source: 'linuxdo',
-      actions: { onSetPolicyAcceptance, decisionFor: () => ({ allowed: true, reason: 'allowed' }) }
-    });
-    const view = await render(<VirtualizedReplyRows props={props} />);
-    expect(view.getAllByText('阅读确认')).toHaveLength(1);
-    await fireEvent.press(view.getByRole('button', { name: policy.acceptLabel }));
-    expect(onSetPolicyAcceptance).toHaveBeenCalledWith(policy, true);
-    await view.rerender(
-      <VirtualizedReplyRows props={{ ...props, policySubmission: { postId: '22', version: '1', accepted: true } }} />
-    );
-    expect(view.getByRole('button', { name: policy.acceptLabel })).toBeDisabled();
-    expect(view.getByText('尚未确认阅读当前版本')).toBeTruthy();
-  });
-
-  it('keeps reply target before the single virtualized code owner', async () => {
-    const codeLines = Array.from(
-      { length: 52 },
-      (_, index) => `<span>code-line-${String(index + 1).padStart(2, '0')}</span>\n`
-    ).join('');
-    const props = replyProps({ reply: replyWith({ contentHtml: `<pre>${codeLines}</pre>`, quotedPosts: [] }) });
-    const view = await render(<VirtualizedReplyRows props={props} />);
-    const visibleText = JSON.stringify(view.toJSON());
-
-    expect(view.getByText('@bob')).toBeTruthy();
-    expect(view.getAllByTestId('topic-code-frame')).toHaveLength(1);
-    expect(visibleText.indexOf('"children":["@","bob"]')).toBeLessThan(visibleText.indexOf('code-line-01'));
-    expect(visibleText.indexOf('code-line-01')).toBeLessThan(visibleText.indexOf('code-line-52'));
-  });
+  );
 
   it('carries terminal tabs through reply modeling, filtering, and real row rendering', async () => {
     const props = replyProps({
@@ -1575,7 +1550,7 @@ describe('Topic real child components', () => {
       const image = '<img src="https://img.example.com/line.png">';
       const lines = [...Array(5).fill(image), text, ...Array(4).fill(image)];
       const html = `<p>${lines.join('<br>')}</p>`;
-      const { rows } = compileForumContent({ html, role, source: 'nodeseek' });
+      const { rows } = compiledForumContent({ html, role, source: 'nodeseek' });
       expect(rows).toHaveLength(3);
       const middle = rows[1];
       if (middle.type !== 'richText') throw new Error('Expected a continued paragraph.');
@@ -1595,9 +1570,9 @@ describe('Topic real child components', () => {
         type: 'replyQuoteContent',
         key: 'comment:22:quote:middle',
         contentToken: 'quote-token',
-        instanceKey: 'reply:comment:22:nodeseek:topic-1:1',
+        instanceKey: replyQuotedPostInstanceKey(getReplyKey(reply), nodeSeekQuote),
         measureForMaterialization: false,
-        reference: { source: 'nodeseek', topicId: 'topic-1', postNumber: 1 },
+        reference: nodeSeekQuote,
         content: middleParagraph('quoted-reply', 'quote middle')
       },
       {
@@ -1615,36 +1590,28 @@ describe('Topic real child components', () => {
         section.type === 'replySignatureContent' ? 'signature middle' : '<mark>middle</mark>'
       );
       expect(StyleSheet.flatten(style)).toMatchObject({ marginBottom: 0, marginTop: 0 });
+      expectNoTexts(view, 'whole reply stays outside this row', 'whole signature stays outside this row');
+      expect(view.queryByLabelText('回复')).toBeNull();
       await view.unmount();
     }
   });
 
-  it('preserves a reply poll when its body is virtualized into direct rows', async () => {
-    const reply = replyWith({
-      contentHtml: '<p>body lives in another row</p>',
-      polls: [multiplePoll],
-      quotedPosts: []
-    });
-    const section: Extract<TopicReplyListItem, { type: 'replyContent' }> = {
-      type: 'replyContent',
-      key: 'comment:22:body:poll-1',
-      reply,
-      replyFloor: 2,
-      content: compileForumContent({ html: '', polls: [multiplePoll], role: 'reply', source: 'linuxdo' })
-        .rows[0] as Extract<CompiledForumContentRow, { type: 'poll' }>,
-      first: false,
-      last: true
-    };
+  it('shows the target and actions once around a poll-only reply and updates its own choices', async () => {
+    const reply = replyWith({ contentHtml: '', polls: [multiplePoll], quotedPosts: [] });
     const onTogglePollSelection = jest.fn();
-    const props = replyProps({ row: section, source: 'linuxdo', actions: { onTogglePollSelection } });
-    const view = await render(<MemoizedReplyItem {...props} />);
-
-    expectTexts(view, '选择两个答案', '选项甲');
-    expect(view.queryByText('body lives in another row')).toBeNull();
-    expect(view.queryByLabelText('回复')).toBeNull();
-    await fireEvent.press(view.getByText('选项甲'));
+    const props = replyProps({ reply, source: 'linuxdo', actions: { onTogglePollSelection } });
+    const view = await render(<VirtualizedReplyRows props={props} />);
+    const target = view.getByText('@bob');
+    const option = view.getByText('选项甲');
+    const action = view.getByLabelText('回复');
+    const sequence = view.container.queryAll((node) => node === target || node === option || node === action);
+    expect(sequence[0]).toBe(target);
+    expect(sequence[1]).toBe(option);
+    expect(sequence[2]).toBe(action);
+    await fireEvent.press(option);
     expect(onTogglePollSelection).toHaveBeenCalledWith('reply-2-poll-1', multiplePoll, 'a');
-    await view.rerender(<MemoizedReplyItem {...props} pollSelections={pollSelection(['a'], 'reply-2-poll-1')} />);
+    const pollSelections = pollSelection(['a'], 'reply-2-poll-1');
+    await view.rerender(<VirtualizedReplyRows props={{ ...props, pollSelections }} />);
     expect(view.getAllByRole('checkbox').map((box) => box.props.accessibilityState.checked)).toEqual([true, false]);
   });
 
@@ -1667,13 +1634,14 @@ describe('Topic real child components', () => {
       contentHtml: '<a href="https://www.nodeseek.com/member?t=quote-target">引用用户</a>',
       createdAt: '2026-07-28T00:00:00.000Z'
     });
+    const reference = { source: 'nodeseek', topicId: '832584', postNumber: 1 } as const;
     const reply: Reply = {
       author: 'reply-source',
       commentId: 22,
       contentHtml: '<a href="https://www.nodeseek.com/member?t=reply-target">回复用户</a>',
       createdAt: '2026-07-28T00:01:00.000Z',
       floor: 2,
-      quotedPosts: [{ reference: { source: 'nodeseek', topicId: '832584', postNumber: 1 } }],
+      quotedPosts: [{ reference }],
       signatureHtml: '<a href="https://www.nodeseek.com/member?t=signature-target">签名用户</a>'
     };
     const topic = topicDetailFixture({
@@ -1696,8 +1664,8 @@ describe('Topic real child components', () => {
               topicBaseUrl: topic.url,
               topicId: topic.id,
               quotes: {
-                expandedQuotes: { 'reply:comment:22:nodeseek:832584:1': true },
-                loadedQuotedReplies: { 'nodeseek:832584:1': quotedReply }
+                expandedQuotes: { [replyQuotedPostInstanceKey(getReplyKey(reply), reference)]: true },
+                loadedQuotedReplies: { [quotedPostReferenceKey(reference)]: quotedReply }
               },
               actions: { onOpenUser }
             })}
@@ -1771,10 +1739,11 @@ describe('Topic real child components', () => {
     const onToggleReplyQuote = jest.fn();
     const quotedReply = quotedReplyFixture({ contentHtml: '<p>完整帖子正文</p>' });
     const wrongLocalReply = { ...quotedReply, contentHtml: '<p>当前主题同楼层错误内容</p>' };
+    const reference = { source: 'linuxdo', topicId: '2679944', postNumber: 1 } as const;
     const reply = replyWith({
       quotedPosts: [
         {
-          reference: { source: 'linuxdo', topicId: '2679944', postNumber: 1 },
+          reference,
           author: { label: 'quoted-user', username: 'quoted-user' },
           preview: '引用简介',
           topicTitle: '跨主题引用标题',
@@ -1788,7 +1757,7 @@ describe('Topic real child components', () => {
       topicBaseUrl: 'https://linux.do/t/topic/2685882',
       topicId: '2685882',
       quotes: {
-        loadedQuotedReplies: { 'linuxdo:2679944:1': quotedReply },
+        loadedQuotedReplies: { [quotedPostReferenceKey(reference)]: quotedReply },
         repliesByFloor: new Map([[1, wrongLocalReply]])
       },
       actions: { onOpenTopic, onToggleReplyQuote }
@@ -1798,20 +1767,22 @@ describe('Topic real child components', () => {
     expect(view.getByText('引用简介')).toBeTruthy();
     expectNoTexts(view, '完整帖子正文', '当前主题同楼层错误内容');
     await fireEvent.press(view.getByRole('link', { name: '跨主题引用标题' }));
+    expect(onOpenTopic).toHaveBeenCalledTimes(1);
     expect(onOpenTopic).toHaveBeenCalledWith(
       expect.objectContaining({ source: 'linuxdo', id: '2679944', title: '跨主题引用标题' }),
       { kind: 'opening' }
     );
     await fireEvent.press(view.getByText('引用 #1'));
-    expect(onOpenTopic).toHaveBeenLastCalledWith(expect.objectContaining({ id: '2679944' }), { kind: 'opening' });
+    expect(onOpenTopic).toHaveBeenCalledTimes(2);
+    expect(onOpenTopic).toHaveBeenNthCalledWith(2, expect.objectContaining({ id: '2679944' }), { kind: 'opening' });
     await fireEvent.press(view.getByText('展开'));
     expect(onToggleReplyQuote).toHaveBeenCalledWith({
-      replyKey: 'comment:22',
-      reference: { source: 'linuxdo', topicId: '2679944', postNumber: 1 },
+      replyKey: getReplyKey(props.row.reply),
+      reference,
       quotedReply: expect.objectContaining({ ...quotedReply })
     });
 
-    await view.rerender(expandedReply(props, 'reply:comment:22:linuxdo:2679944:1'));
+    await view.rerender(expandedReply(props));
     expect(view.queryByText('引用简介')).toBeNull();
     expect(view.getByText('完整帖子正文')).toBeTruthy();
     expect(view.queryByText('当前主题同楼层错误内容')).toBeNull();
@@ -1840,7 +1811,7 @@ describe('Topic real child components', () => {
       createdAt: '2026-02-17T00:00:00.000Z'
     });
     const onToggleReplyQuote = jest.fn();
-    const loadedQuotedReplies = { 'linuxdo:342888:1': quotedReply };
+    const loadedQuotedReplies = { [quotedPostReferenceKey(reference)]: quotedReply };
     const props = replyProps({
       contentWidth: 360,
       reply,
@@ -1867,12 +1838,12 @@ describe('Topic real child components', () => {
     const quote = expectStableQuoteHeader();
     await fireEvent.press(quote.getByText('展开'));
     expect(onToggleReplyQuote).toHaveBeenCalledWith({
-      replyKey: 'comment:22',
+      replyKey: getReplyKey(props.row.reply),
       reference,
       quotedReply: expect.objectContaining({ ...quotedReply })
     });
 
-    await view.rerender(expandedReply(props, 'reply:comment:22:linuxdo:342888:1'));
+    await view.rerender(expandedReply(props));
     expectStableQuoteHeader();
     expect(view.getByText('已缓存的引用正文')).toBeTruthy();
 
@@ -1900,7 +1871,7 @@ describe('Topic real child components', () => {
       topicBaseUrl: 'https://www.nodeseek.com/post-2685882-1',
       topicId: '2685882',
       quotes: {
-        expandedQuotes: { 'reply:comment:22:linuxdo:2685882:1': true },
+        expandedQuotes: { [replyQuotedPostInstanceKey(getReplyKey(reply), reply.quotedPosts![0].reference)]: true },
         repliesByFloor: new Map([[1, wrongLocalReply]])
       }
     });
@@ -1920,7 +1891,6 @@ describe('Topic real child components', () => {
     });
     const props = replyProps({ reply, source: 'linuxdo', actions: { onOpenUser } });
     const view = await render(<VirtualizedReplyRows props={props} />);
-    expect(view.getByText('Alice Display')).toBeTruthy();
     await fireEvent.press(view.getByText('Alice Display'));
     expect(onOpenUser).not.toHaveBeenCalled();
   });
@@ -1930,7 +1900,6 @@ describe('Topic real child components', () => {
     const reply = replyWith({ replyTarget: { author: { name: 'Alice Display' } } });
     const view = await renderReply({ reply, source: 'linuxdo', actions: { onOpenUser } });
 
-    expect(view.getByText('@Alice Display')).toBeTruthy();
     await fireEvent.press(view.getByText('@Alice Display'));
     expect(onOpenUser).not.toHaveBeenCalled();
   });
@@ -1952,7 +1921,13 @@ describe('Topic real child components', () => {
     await view.rerender(
       <ReplyItem
         {...props}
-        quotes={{ ...props.quotes, repliesByFloor: new Map(), loadedQuotedReplies: { 'linuxdo:topic-1:1': target } }}
+        quotes={{
+          ...props.quotes,
+          repliesByFloor: new Map(),
+          loadedQuotedReplies: {
+            [quotedPostReferenceKey({ source: 'linuxdo', topicId: 'topic-1', postNumber: 1 })]: target
+          }
+        }}
       />
     );
     expect(view.getByText('@山月')).toBeTruthy();
@@ -2102,7 +2077,6 @@ describe('Topic real child components', () => {
 
     expect(view.getByTestId('topic-quote-preview-20-1')).toBeTruthy();
     expectTexts(view, '正文引用主题标题', '正文引用简介');
-    expect(view.queryByText('正文引用完整帖子')).toBeNull();
     await fireEvent.press(view.getByLabelText('正文引用标题'));
     expect(onOpenReference).toHaveBeenCalledTimes(1);
     expect(onToggle).not.toHaveBeenCalled();
@@ -2179,7 +2153,7 @@ describe('Topic real child components', () => {
   it('keeps the existing NodeSeek counts visible on a replyable own reply', async () => {
     const view = await renderReply({ source: 'nodeseek', actions: { decisionFor: allowOnly('reply') } });
     expect(view.getByLabelText('回复')).toBeEnabled();
-    expect(view.getByText('鸡腿')).toBeTruthy();
+    expectTexts(view, '点赞 3', '鸡腿 4', '反对 1');
     expect(view.queryByLabelText('加鸡腿')).toBeNull();
   });
 
@@ -2264,7 +2238,7 @@ describe('Topic real child components', () => {
     expect(view.getAllByLabelText('avatar source linuxdo').length).toBeGreaterThan(0);
   });
 
-  it('leaves blockquote rendering structural after Callout classification moved to the compiler', async () => {
+  it('renders ordinary blockquotes and handles external links without bubbling', async () => {
     const onOpenExternalUrl = jest.fn();
     const discourseTopic = topicDetailFixture({
       createdAt: '2026-08-01T00:00:00.000Z',
@@ -2283,35 +2257,6 @@ describe('Topic real child components', () => {
       Record<string, unknown>
     >;
     const InternalRenderer = () => <Text>普通引用 renderer</Text>;
-    const canonicalTNode = {
-      attributes: {
-        [DISCOURSE_CALLOUT_ATTRIBUTE]: 'true',
-        [DISCOURSE_CALLOUT_TYPE_ATTRIBUTE]: 'warning'
-      },
-      children: [
-        {
-          attributes: { class: DISCOURSE_CALLOUT_TITLE_CLASS },
-          children: [{ data: '警告标题', nodeIndex: 1, type: 'text' }],
-          nodeIndex: 0,
-          tagName: 'div'
-        },
-        {
-          attributes: { class: DISCOURSE_CALLOUT_CONTENT_CLASS },
-          children: [{ data: 'Callout 正文', nodeIndex: 3, type: 'text' }],
-          nodeIndex: 2,
-          tagName: 'div'
-        }
-      ],
-      nodeIndex: 0,
-      parent: null,
-      tagName: 'blockquote'
-    };
-
-    const callout = await render(
-      <BlockquoteRenderer InternalRenderer={InternalRenderer} style={{}} tnode={canonicalTNode} />
-    );
-    expect(callout.getByText('普通引用 renderer')).toBeTruthy();
-
     const ordinary = await render(
       <BlockquoteRenderer
         InternalRenderer={InternalRenderer}

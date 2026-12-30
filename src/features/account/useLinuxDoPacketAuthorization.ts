@@ -1,10 +1,6 @@
 import { useRef } from 'react';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
-import type {
-  AuthSurfaceCloseReason,
-  AuthSurfaceHandoff,
-  AuthSurfaceTicket
-} from '@/domain/session/authSurfaceCoordinator';
+import type { AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
 import type { LinuxDoPacketAuthorization, AccountReconcileResult } from '@/domain/session/sessionContracts';
 import {
   isConfirmedWritableSnapshot,
@@ -26,8 +22,7 @@ export function useLinuxDoPacketAuthorization({
   beginAuthSurfaceTicket: (surface: 'linuxdo-packet', visible: false) => AuthSurfaceTicket;
   finishAuthSurfaceTicket: (
     surface: 'linuxdo-packet',
-    reason: AuthSurfaceCloseReason,
-    handoff?: AuthSurfaceHandoff
+    reason: AuthSurfaceCloseReason
   ) => Promise<AccountReconcileResult> | null;
   prepareLinuxDoCookieResponseBarrier: () => Promise<void>;
   linuxDoCookies: Pick<ReturnType<typeof createLinuxDoCookieHandoff>, 'observeMount'>;
@@ -51,11 +46,11 @@ export function useLinuxDoPacketAuthorization({
       observeMount(mounted) {
         if (!mounted || !lifetime.signal.aborted) linuxDoCookies.observeMount(ticket, mounted);
       },
-      close(reason, handoff) {
+      close(reason) {
         if (reconciliation) return reconciliation;
         if (packetAuthorizationRef.current !== authorization) return Promise.resolve(false);
         packetAuthorizationRef.current = null;
-        const result = finishAuthSurfaceTicket('linuxdo-packet', reason, handoff);
+        const result = finishAuthSurfaceTicket('linuxdo-packet', reason);
         reconciliation = Promise.resolve(result).then((outcome) => {
           const latest = readSessionRuntimeSnapshot('linuxdo');
           return (
@@ -72,8 +67,8 @@ export function useLinuxDoPacketAuthorization({
     packetAuthorizationRef.current = authorization;
     return authorization;
   });
-  const closeLinuxDoPacket = useLatestCallback((reason: AuthSurfaceCloseReason, handoff?: AuthSurfaceHandoff) => {
-    void packetAuthorizationRef.current?.close(reason, handoff);
+  const closeLinuxDoPacket = useLatestCallback((reason: AuthSurfaceCloseReason) => {
+    void packetAuthorizationRef.current?.close(reason);
   });
   return { beginLinuxDoPacketAuthorization, closeLinuxDoPacket };
 }

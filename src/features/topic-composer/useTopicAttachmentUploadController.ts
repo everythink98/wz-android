@@ -122,7 +122,7 @@ export function useTopicAttachmentUploadController({
   assertOwner,
   operationIdle,
   saveAttachments,
-  flush,
+  flushBeforePick,
   addAttachment,
   setError,
   requestAccess,
@@ -142,7 +142,7 @@ export function useTopicAttachmentUploadController({
   assertOwner(value: TopicDraft, ticket?: WritableSessionTicket): void;
   operationIdle(): boolean;
   saveAttachments(owner: TopicDraft, receipt?: UploadReceipt): Promise<void>;
-  flush(): Promise<TopicDraft | null>;
+  flushBeforePick(insertionOwner: InsertionOwner): Promise<TopicDraft | null>;
   addAttachment(file: TopicDraftAttachment): boolean | void;
   setError: Dispatch<SetStateAction<string>>;
   requestAccess(value: TopicDraft): Promise<{ ticket: WritableSessionTicket; fetcher: Fetcher; userAgent: string }>;
@@ -217,7 +217,8 @@ export function useTopicAttachmentUploadController({
   function uploadFiles(files: TopicDraftAttachment[], insertionOwner: InsertionOwner) {
     if (work.current.upload || !operationIdle()) return Promise.resolve(undefined);
     const value = draftRef.current;
-    if (!value || !context || context.source !== value.source) return Promise.resolve(undefined);
+    if (!value || !context || context.source !== value.source || !isLocalOwner(value))
+      return Promise.resolve(undefined);
     if (value.edit && !editContext?.permissions.body) return Promise.resolve(undefined);
     const abort = new AbortController();
     const requiresReview = needsUploadReview(files, value.attachments);
@@ -232,7 +233,7 @@ export function useTopicAttachmentUploadController({
               abort.signal
             )
           : 'auto';
-        if (!bed || abort.signal.aborted || !isLocalOwner(value)) return;
+        if (!bed || abort.signal.aborted || (requiresReview && !isLocalOwner(value))) return;
         const currentWork = work.current;
         if (requiresReview && currentWork.upload)
           updateAttachmentWork({ ...currentWork, upload: { ...currentWork.upload, phase: 'uploading' } });
@@ -267,7 +268,6 @@ export function useTopicAttachmentUploadController({
               assertOwner(value, access.ticket);
             }
             const markup = await uploadTopicAttachment({
-              source: value.source,
               file: currentFile,
               context,
               yaohuoBed: bed,
@@ -295,8 +295,10 @@ export function useTopicAttachmentUploadController({
             if (abort.signal.aborted) break;
             assertOwner(value, access.ticket);
             if (placeholder) {
-              await placeholder.editor.finishImageUpload(placeholder.id, markup);
+              // The editor owns cleanup once it receives the link, even if its acknowledgement is lost.
+              const { editor, id } = placeholder;
               placeholder = undefined;
+              await editor.finishImageUpload(id, markup);
             } else markups.push(markup);
             await saveAttachments(value);
           } catch (cause) {
@@ -370,7 +372,7 @@ export function useTopicAttachmentUploadController({
     setError('');
     const rejected: string[] = [];
     try {
-      const value = await flush();
+      const value = await flushBeforePick(insertionOwner);
       if (!value || value.id !== owner.id || picker.signal.aborted || !isLocalOwner(owner)) return;
       if (value.edit && !editContext?.permissions.body) throw new Error('原站不允许编辑正文');
       if (kind !== 'yaohuo-file' && value.attachments.some((file) => file.status === 'unknown'))

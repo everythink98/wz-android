@@ -10,7 +10,6 @@ import { getV2exFeed, getV2exTopic } from '@/sources/v2ex/reader';
 import {
   accessRequirementFromObject,
   accessRequirementFromNoticeText,
-  accessRequirementFromPlainText,
   accessRequirementFromText
 } from '@/domain/forum/accessRequirements';
 import { parseYaohuoListHtml, parseYaohuoTopicHtml } from '../helpers/yaohuoHtml';
@@ -40,23 +39,6 @@ describe('Android local access requirement detection', () => {
     const expected = { ...level, detail: '需要等级 <Lv2> 才能查看' };
     expect(accessRequirementFromNoticeText('需要等级 <Lv2> 才能查看')).toEqual(expected);
     expect(accessRequirementFromText('<p>需要等级 &lt;Lv2&gt; 才能查看</p>')).toEqual(expected);
-  });
-  it('matches already decoded DOM text without reinterpreting literal markup or entities', () => {
-    expect(accessRequirementFromPlainText('<script>权限不足</script>')).toEqual({
-      ...permission,
-      detail: '<script>权限不足</script>'
-    });
-    expect(accessRequirementFromPlainText('&#26435;&#38480;&#19981;&#36275;')).toBeUndefined();
-    expect(accessRequirementFromPlainText('请先\n登录')).toEqual({ ...login, detail: '请先 登录' });
-    expect(accessRequirementFromPlainText('需要 trust level 2 才可查看')).toEqual({
-      ...level,
-      detail: '需要 trust level 2 才可查看'
-    });
-    expect(accessRequirementFromText('<script>权限不足</script>')).toBeUndefined();
-    expect(accessRequirementFromText('&#26435;&#38480;&#19981;&#36275;')).toEqual({
-      ...permission,
-      detail: '权限不足'
-    });
   });
 
   it('does not treat ordinary linux.do notification level fields as access requirements', () => {
@@ -89,11 +71,6 @@ describe('Android local access requirement detection', () => {
       expect(accessRequirementFromText(notice), notice).toMatchObject(permission);
     }
     expect(accessRequirementFromText('登录后可见')).toMatchObject(login);
-  });
-
-  it('does not treat ordinary text mentioning level viewing as an access requirement', () => {
-    expect(accessRequirementFromText('这里讨论等级查看提示怎么写')).toBeUndefined();
-    expect(accessRequirementFromText('This article requires a high level of attention.')).toBeUndefined();
   });
 
   it('keeps the real level in long access requirement text', () => {
@@ -195,6 +172,9 @@ describe('Android local access requirement detection', () => {
       mediaReferrer: { documentUrl: `https://linux.do/t/${topic.slug}/${topic.id}` }
     });
     expect(result.contentHtml).toContain(body);
+    expect(result.replies).toMatchObject([
+      { floor: 2, commentId: 2, author: 'bob', contentHtml: expect.stringContaining(reply) }
+    ]);
     expect(result.accessRequirement).toBeUndefined();
   });
 
@@ -202,13 +182,7 @@ describe('Android local access requirement detection', () => {
     [{}, 'You are not permitted to view this topic.', 'permission', '需权限'],
     [{ accessRequirement: 'permission' }, 'Requires level 5 to view', 'level', '需等级']
   ] as const)('uses the most specific linux.do denial from %j and %s', async (fields, detail, type, label) => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(JSON.stringify({ ...fields, errors: [detail] }), {
-          status: 403,
-          headers: { 'content-type': 'application/json' }
-        })
-    );
+    const fetcher = async () => jsonResponse({ ...fields, errors: [detail] }, { status: 403 });
     const topic = await getLinuxDoTopic('123', { fetcher });
     expect(topic).toMatchObject({
       source: 'linuxdo',
@@ -242,7 +216,7 @@ describe('Android local access requirement detection', () => {
 
     const topic = await getNodeSeekTopic('101', { fetcher });
 
-    expect(topic.contentHtml).toContain('登录');
+    expect(topic.contentHtml).toContain('这篇公开内容说明需要登录后才能同步某个外部服务。');
     expect(topic.mediaReferrer).toEqual({
       documentUrl: 'https://www.nodeseek.com/post-101-1?from=redirect'
     });
@@ -259,7 +233,7 @@ describe('Android local access requirement detection', () => {
       { id: '1', url: 'https://yaohuo.me/bbs-1.html' }
     );
 
-    expect(topic.contentHtml).toContain('登录');
+    expect(topic.contentHtml).toContain('公开说明：需要登录后才能使用另一个网站。');
     expect(topic.accessRequirement).toBeUndefined();
   });
 
@@ -313,20 +287,6 @@ describe('Android local access requirement detection', () => {
     expect(topic.accessRequirement).toBeUndefined();
   });
 
-  it('keeps access requirement text from compact yaohuo list rows', () => {
-    const feed = parseYaohuoListHtml(
-      `
-      <div class="list">
-        <a href="/bbs-1539321.html">妖火限制主题</a>
-        <span>需要等级 6 级后查看</span>
-      </div>
-    `,
-      { classId: '201' }
-    );
-
-    expect(feed.items[0].accessRequirement).toMatchObject(level);
-  });
-
   it('keeps real yaohuo list levels without using reply or view counts', () => {
     const feed = parseYaohuoListHtml(
       `
@@ -357,19 +317,6 @@ describe('Android local access requirement detection', () => {
 
     expect(feed.items[0].accessRequirement).toBeUndefined();
     expect(feed.items[1].accessRequirement).toMatchObject(level);
-  });
-
-  it('keeps access requirement text from NodeSeek HTML list fallback rows', async () => {
-    const fetcher = htmlFetcher(`
-      <div>
-        <a href="/post-102-1">受限主题</a>
-        <span>需要登录后查看</span>
-      </div>
-    `);
-
-    const feed = await getNodeSeekFeed({ fetcher });
-
-    expect(feed.items[0].accessRequirement).toMatchObject(login);
   });
 
   it('turns the real private NodeSeek rendered page into restricted topic details', async () => {

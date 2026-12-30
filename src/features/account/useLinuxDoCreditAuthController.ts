@@ -1,11 +1,8 @@
+import type { QueryClient } from '@tanstack/react-query';
 import { createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
 import type { ForumReadPlan } from '@/domain/forum/readPlan';
-import type {
-  AuthSurfaceCloseReason,
-  AuthSurfaceHandoff,
-  AuthSurfaceTicket
-} from '@/domain/session/authSurfaceCoordinator';
+import type { AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import {
@@ -16,9 +13,10 @@ import {
 } from '@/domain/session/writableSessionGate';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
-import { isLinuxDoCreditAuthMessage } from '@/platform/network/linuxDoCreditAuthScript';
-import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { isLinuxDoCreditAuthMessage } from './linuxDoCreditAuthScript';
+import { forumQueryKeys } from '@/platform/query/serverState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { subscribeBackground } from '@/ui/hooks/useScopedVisit';
 
 type CreditAuthMode = 'manual' | 'silent';
 type CreditAttempt = {
@@ -30,9 +28,7 @@ type CreditAttempt = {
   webViewRef: RefObject<WebView | null>;
   completion: ReturnType<typeof Promise.withResolvers<void>>;
 };
-type CreditAuthDocument = { generation: number; userAgent: string } & (
-  { mode: 'manual' } | { mode: 'silent'; nonce: string }
-);
+type CreditAuthDocument = { userAgent: string } & ({ mode: 'manual' } | { mode: 'silent'; nonce: string });
 
 type CreditAuthorization =
   | { phase: 'idle' }
@@ -49,9 +45,13 @@ function opening(state: CreditAuthorization) {
 
 export type CreditQueryOwner = { plan: ForumReadPlan; userId: string };
 
-export function invalidateLinuxDoCreditQueries(refetchType: 'active' | 'none' = 'active', owner?: CreditQueryOwner) {
+export function invalidateLinuxDoCreditQueries(
+  client: QueryClient,
+  refetchType: 'active' | 'none' = 'active',
+  owner?: CreditQueryOwner
+) {
   for (const kind of creditQueryKinds) {
-    void appQueryClient.invalidateQueries({
+    void client.invalidateQueries({
       queryKey: owner
         ? forumQueryKeys.accountData({ ...owner, kind })
         : forumQueryKeys.accountDataPrefix('linuxdo', kind),
@@ -62,6 +62,7 @@ export function invalidateLinuxDoCreditQueries(refetchType: 'active' | 'none' = 
 }
 
 export function useLinuxDoCreditAuthController({
+  client,
   appActive,
   beginSurface,
   canStartSilent,
@@ -75,13 +76,11 @@ export function useLinuxDoCreditAuthController({
   screenActive,
   surfaceVisible
 }: {
+  client: QueryClient;
   appActive: boolean;
   beginSurface: (mode: CreditAuthMode) => AuthSurfaceTicket;
   canStartSilent: () => boolean;
-  finishSurface: (
-    reason: AuthSurfaceCloseReason,
-    handoff?: AuthSurfaceHandoff
-  ) => Promise<AccountReconcileResult> | null;
+  finishSurface: (reason: AuthSurfaceCloseReason) => Promise<AccountReconcileResult> | null;
   forumLoginGeneration: number | undefined;
   getUserAgent: () => string;
   notify: (message: string) => void;
@@ -109,11 +108,11 @@ export function useLinuxDoCreditAuthController({
     // A forum login can replace LDC even if the same forum user returns.
     delete auth.current.attempted;
     for (const kind of creditQueryKinds)
-      appQueryClient.removeQueries({ queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind) });
-  }, [forumLoginGeneration]);
+      client.removeQueries({ queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind) });
+  }, [client, forumLoginGeneration]);
 
   const close = useCallback(
-    (reason: AuthSurfaceCloseReason = 'close-button', handoff?: AuthSurfaceHandoff): Promise<void> => {
+    (reason: AuthSurfaceCloseReason = 'close-button'): Promise<void> => {
       delete auth.current.manualAfterSilent;
       const current = auth.current.state;
       if (current.phase === 'idle') return Promise.resolve();
@@ -126,7 +125,7 @@ export function useLinuxDoCreditAuthController({
       try {
         attempt.webViewRef.current?.stopLoading();
       } finally {
-        const reconciliation = handoff ? finishSurface(reason, handoff) : finishSurface(reason);
+        const reconciliation = finishSurface(reason);
         void Promise.resolve(reconciliation)
           .then((result) => {
             if (
@@ -142,7 +141,7 @@ export function useLinuxDoCreditAuthController({
               !runtime.sessionTransitionPending &&
               runtime.identityKey === accountSessionIdentityKey(result.session)
             )
-              invalidateLinuxDoCreditQueries();
+              invalidateLinuxDoCreditQueries(client);
           })
           .catch(() => undefined)
           .finally(() => {
@@ -152,7 +151,7 @@ export function useLinuxDoCreditAuthController({
       }
       return attempt.completion.promise;
     },
-    [finishSurface, publish, readRuntime]
+    [client, finishSurface, publish, readRuntime]
   );
   const prepareDocument = useCallback(
     async (attempt: CreditAttempt) => {
@@ -174,11 +173,10 @@ export function useLinuxDoCreditAuthController({
           void close('navigation-away');
           return;
         }
-        const document = { generation: attempt.ticket.generation, userAgent };
         if (attempt.mode === 'silent') {
           if (!nonce || !/^[0-9a-f]{32}$/.test(nonce)) throw new Error('Invalid authorization nonce');
-          publish({ phase: 'prepared', attempt, document: { ...document, mode: 'silent', nonce } });
-        } else publish({ phase: 'prepared', attempt, document: { ...document, mode: 'manual' } });
+          publish({ phase: 'prepared', attempt, document: { userAgent, mode: 'silent', nonce } });
+        } else publish({ phase: 'prepared', attempt, document: { userAgent, mode: 'manual' } });
       } catch {
         if (auth.current.state !== preparing) return;
         if (attempt.mode === 'silent') void close('cancel');
@@ -250,6 +248,13 @@ export function useLinuxDoCreditAuthController({
     return start('silent');
   }, [appActiveRef, canStartSilent, readRuntime, screenActiveRef, start]);
 
+  useLayoutEffect(
+    () =>
+      subscribeBackground(() => {
+        if (opening(auth.current.state)?.mode === 'silent') void close('cancel');
+      }),
+    [close]
+  );
   useLayoutEffect(() => {
     const runtime = readRuntime();
     const attempt = opening(auth.current.state);

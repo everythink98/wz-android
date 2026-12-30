@@ -1,10 +1,9 @@
-import { QueryClientProvider } from '@tanstack/react-query';
 import { renderHook } from '@testing-library/react-native';
-import type { ReactNode } from 'react';
 import { describe, expect, it } from '@jest/globals';
 import { useContentSourceQueryCleanup } from '@/app/useContentSourceQueryCleanup';
 import type { Source } from '@/domain/forum/models';
 import { sources, sourceSelection, topicKey, feedKey, sourceQueryClient } from '../../helpers/contentSourceQueries';
+import { createQueryTestWrapper } from '../QueryTestWrapper';
 
 describe('content source query cleanup', () => {
   it('keeps initial caches and advances the previous scope through disable and reenable', async () => {
@@ -18,13 +17,10 @@ describe('content source query cleanup', () => {
     client.setQueryData(linuxDo, 'linuxdo cached');
     client.setQueryData(v2ex, 'v2ex retained');
     client.setQueryData(allFeed, 'initial aggregate');
-    function Wrapper({ children }: { children: ReactNode }) {
-      return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-    }
     type Props = { sources: readonly Source[] };
     const hook = await renderHook((props: Props) => useContentSourceQueryCleanup(props.sources), {
       initialProps: { sources },
-      wrapper: Wrapper
+      wrapper: createQueryTestWrapper(client)
     });
     try {
       expect(client.getQueryData(linuxDo)).toBe('linuxdo cached');

@@ -1,4 +1,5 @@
 import type { Reply } from '@/domain/forum/models';
+import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 
 import type { ReplyCommentIdRefreshTarget, ReplyCursorPosition, ReplyDeletion } from './replyPagination';
@@ -31,7 +32,7 @@ export type ReplyRefreshCommand =
   | { kind: 'partial'; silent?: boolean }
   | {
       kind: 'created';
-      createdTarget?: { floor: number; commentId?: number; pageHint?: number };
+      createdTarget: Extract<ReplyWriteReceipt, { kind: 'confirmed' }>['target'] | 'latest';
       silent?: boolean;
     }
   | {

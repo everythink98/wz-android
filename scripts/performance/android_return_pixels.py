@@ -57,6 +57,9 @@ def first_feed_frame(topic, feed, video, times, back_ns):
         raise ValueError("Clip does not bracket a distinct Topic-to-Feed transition")
     topic_scores = [sum(abs(video[k * size + i] - topic[i]) < 32 for i in indexes) / len(indexes)
                     for k in range(len(times))]
+    before = max(i for i, t in enumerate(times) if t < back_ns)
+    if topic_scores[before] < .85:
+        raise ValueError("The last pre-Back frame does not show the reference Topic")
     start = next((i for i in range(1, len(times)) if times[i] >= back_ns and topic_scores[i] < .85), None)
     stable = next((i for i in range(1, len(times) - 1) if times[i] >= back_ns and
                    times[-1] - times[i] >= 35_000_000 and min(scores[i:]) >= .90), None)

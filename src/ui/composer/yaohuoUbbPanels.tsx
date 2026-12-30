@@ -193,7 +193,7 @@ export function YaohuoMentionPanel({
   getRaw
 }: {
   request: YaohuoPanelRequest;
-  insert: (mention: YaohuoMention) => boolean;
+  insert: (mention: YaohuoMention) => void;
   getRaw: () => ReadonlySet<string>;
 }) {
   const [query, setQuery] = useState('');
@@ -328,8 +328,8 @@ export function YaohuoToolsPanel({
 }: {
   topic: boolean;
   transform: (change: string | ((selected: string) => string), emptyPrefix?: string) => void;
-  undo: () => void;
-  redo: () => void;
+  undo?: () => void;
+  redo?: () => void;
 }) {
   const [field, setField] = useState<LinkField>();
   const [address, setAddress] = useState('');
@@ -374,10 +374,10 @@ export function YaohuoToolsPanel({
             {item.button}
           </EditorButton>
         ))}
-        <EditorButton type="button" onClick={undo}>
+        <EditorButton type="button" disabled={!undo} onClick={undo}>
           撤销
         </EditorButton>
-        <EditorButton type="button" onClick={redo}>
+        <EditorButton type="button" disabled={!redo} onClick={redo}>
           重做
         </EditorButton>
       </div>

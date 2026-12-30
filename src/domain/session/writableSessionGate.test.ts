@@ -56,18 +56,23 @@ describe('writable session gate', () => {
     expect(reconcile).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['changed', 'anonymous', 'unknown', 'stale'] as const)(
-    'rejects %s without issuing a stale identity ticket',
-    async (status) => {
-      const snapshot = { ...confirmed, identityTrust: 'unknown' as const };
-      await expect(
-        ensureWritableSessionTicket(
-          () => snapshot,
-          async () => ({ status })
-        )
-      ).rejects.toBeInstanceOf(WritableSessionBlockedError);
-    }
-  );
+  it.each([
+    ['changed', 'identity_changed'],
+    ['anonymous', 'login_required'],
+    ['unknown', 'identity_unavailable'],
+    ['stale', 'stale']
+  ] as const)('rejects %s even if the snapshot again confirms the same user', async (status, reason) => {
+    let snapshot: WritableSessionSnapshot = { ...confirmed, identityTrust: 'unknown' };
+    const ticket = ensureWritableSessionTicket(
+      () => snapshot,
+      async () => {
+        snapshot = confirmed;
+        return { status };
+      }
+    );
+    await expect(ticket).rejects.toBeInstanceOf(WritableSessionBlockedError);
+    await expect(ticket).rejects.toMatchObject({ reason });
+  });
 
   it('invalidates a ticket before upload or transport when identity state changes', () => {
     const ticket = {

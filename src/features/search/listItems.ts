@@ -1,7 +1,20 @@
 import { createListOccurrenceCounter } from '@/domain/forum/feed';
-import type { SearchTopic, Source } from '@/domain/forum/models';
-import { topicKey } from '@/domain/reader/readerData';
-import type { SearchGroup } from '@/platform/query/searchPages';
+import type { SearchResponse, SearchTopic, Source, SourceErrorKind } from '@/domain/forum/models';
+import { topicKey } from '@/domain/forum/entityKeys';
+import type { AuthNotice } from '@/domain/session/siteSessionPrompts';
+
+export type SearchGroup = Pick<SearchResponse, 'items' | 'hasMore' | 'nextPage' | 'noMatches' | 'timedOut'> & {
+  source: Source;
+  label: string;
+  externalSearchUrl?: string;
+  error?: string;
+  errorKind?: SourceErrorKind | 'invalid-query';
+  authNotice?: AuthNotice;
+  loading?: boolean;
+  loadingMore?: boolean;
+  retryPage?: number;
+  settled?: boolean;
+};
 
 export type SearchListItem =
   | { type: 'recentHeader' }
@@ -14,15 +27,14 @@ export type SearchListItem =
   | { type: 'groupEmpty'; group: SearchGroup }
   | { type: 'groupLoadMore'; group: SearchGroup; page: number }
   | { type: 'groupPageStatus'; group: SearchGroup; page: number }
-  | { type: 'topic'; topic: SearchTopic; groupSource?: Source; key: string };
+  | { type: 'topic'; topic: SearchTopic; key: string };
 
 export function searchGroupRetryPage(group: SearchGroup) {
-  return group.retainedResults ? group.retainedResults.retryPage : (group.nextPage ?? null);
+  return group.retryPage && group.retryPage > 1 ? group.retryPage : null;
 }
 
-function searchGroupMeta(group: SearchGroup, paginationError: boolean) {
+function searchGroupMeta(group: SearchGroup, paginationError: boolean, cached: boolean) {
   const { items, error, errorKind } = group;
-  const cached = items.length > 0 && (!error || group.retainedResults);
   if (group.loading) return cached ? `${items.length} 条 · 刷新中` : '搜索中';
   if (group.settled === false) return '等待账号状态';
   if (!error) return `已载入 ${items.length} 条`;
@@ -50,12 +62,12 @@ export function buildSearchListItems({
   const items: SearchListItem[] = [];
   for (const group of groups) {
     const paginationError = Boolean(group.error && searchGroupRetryPage(group));
-    const hasTopics = group.items.length > 0 && (!group.error || paginationError || group.retainedResults);
+    const hasTopics = group.items.length > 0 && (!group.error || group.retryPage !== undefined);
     const showAuthNotice = group.authNotice && group.authNotice.tone !== 'neutral';
     const showError = paginationError || !showAuthNotice || group.authNotice?.message !== group.error;
     const canOpenExternal = group.externalSearchUrl && !group.error && !group.loading && group.settled !== false;
     if (mode === 'overview' && !canOpenExternal) {
-      items.push({ type: 'groupHeader', group, meta: searchGroupMeta(group, paginationError) });
+      items.push({ type: 'groupHeader', group, meta: searchGroupMeta(group, paginationError, hasTopics) });
     }
     if (showAuthNotice) items.push({ type: 'groupAuthNotice', group });
     if (group.error && !paginationError && !hasTopics) {
@@ -83,7 +95,6 @@ export function buildSearchListItems({
       items.push({
         type: 'topic',
         topic,
-        groupSource: group.source,
         key: `topic:${group.source}:${topicKey(topic)}:${occurrence(topic)}`
       });
     }

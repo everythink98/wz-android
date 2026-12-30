@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState, NativeModules } from 'react-native';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import { createAppUpdateOperations, createAppUpdateProgress, type AppUpdateOperation } from './appUpdateOperation';
@@ -8,7 +8,6 @@ import {
   CURRENT_APP_VERSION,
   formatAppUpdateDownloadProgress,
   openApkInstaller,
-  verifyDownloadedApk,
   isApkDigestMismatch,
   isInvalidApk,
   sameAppUpdate
@@ -19,9 +18,11 @@ import {
   createAppUpdateDownload,
   finishAppUpdateDownload,
   inspectAppUpdateArtifact,
+  measureAppUpdatePrefix,
   prepareAppUpdateArtifact,
   restoreAppUpdateArtifact,
-  saveAppUpdateArtifact
+  saveAppUpdateArtifact,
+  verifyAppUpdateFile
 } from './appUpdateDownload';
 import { errorMessage } from '@/platform/network/errors';
 import type { Fetcher } from '@/platform/network/request';
@@ -54,6 +55,9 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
   }, [notify]);
 
   useEffect(() => {
+    const visibility = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') operations.leaveForeground();
+    });
     const operation = operations.restore();
     void updateWriter
       .run(null, async () => {
@@ -62,6 +66,7 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       .catch((error) => operation.update({ restoreFailed: true, appUpdateMessage: errorMessage(error) }))
       .finally(operation.finished);
     return () => {
+      visibility.remove();
       const task = operations.retire();
       if (task?.state === 'active') void task.pauseAsync().catch(() => undefined);
     };
@@ -73,7 +78,7 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       action: (request: AppUpdateOperation, trace: UpdateTrace) => Promise<void>,
       silent = false
     ) => {
-      const request = operations.begin(operation, silent);
+      const request = operations.begin(operation, silent, AppState.currentState === 'active');
       if (!request) return;
       const trace = beginDiagnosticTrace('update', operation);
       try {
@@ -131,7 +136,7 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
   );
 
   const openVerifiedArtifact = useCallback(async (uri: string, request: AppUpdateOperation, trace: UpdateTrace) => {
-    if (!request.current() || AppState.currentState !== 'active') return;
+    if (!request.canInstall() || AppState.currentState !== 'active') return;
     request.stage('installing');
     await openApkInstaller(NativeModules.ApkInstallerModule as ApkInstaller | undefined, uri);
     if (!request.current()) return;
@@ -146,17 +151,10 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       trace: UpdateTrace
     ) => {
       request.stage('verifying');
-      const installer = NativeModules.ApkInstallerModule as ApkInstaller | undefined;
       const file = appUpdateFile(target.update, true);
-      markDiagnosticStage(trace, 'parse', { state: 'package-verification', versionCode: target.update.versionCode });
       try {
-        await verifyDownloadedApk(installer, file.uri, target.update);
-        markDiagnosticStage(trace, 'parse', { state: 'verified' });
+        await verifyAppUpdateFile(file, target.update, trace);
       } catch (error) {
-        markDiagnosticStage(trace, 'parse', {
-          state: 'failure',
-          reason: isInvalidApk(error) ? 'invalid_response' : normalizeDiagnosticReason(error)
-        });
         if (request.current() && isInvalidApk(error)) {
           if (file.exists) file.delete();
           request.update({
@@ -189,10 +187,11 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
                 retryCount: 1,
                 downloadedBytes: 0
               });
-              request.update({ appUpdateMessage: '断点已失效，正在重新下载' });
+              downloadProgress.set(null);
+              request.update({ artifact: latest, appUpdateMessage: '断点已失效，正在重新下载' });
             }
             request.stage('downloading');
-            const task = createAppUpdateDownload(latest, (data) => {
+            const { task, offset } = createAppUpdateDownload(latest, (data) => {
               if (!request.acceptsProgress(task) || latest.kind !== 'partial') return;
               const progress = formatAppUpdateDownloadProgress(
                 target.update.version,
@@ -200,7 +199,8 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
                 data.totalBytes
               );
               downloadProgress.set(progress);
-              if (progress.totalBytes !== latest.totalBytes) {
+              // A resumed request can report a replacement's size while the old prefix remains on disk.
+              if (!resuming && progress.totalBytes !== latest.totalBytes) {
                 latest = { ...latest, totalBytes: progress.totalBytes };
                 const snapshot = latest;
                 pendingSave = pendingSave
@@ -211,22 +211,24 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
                   });
               }
             });
+            const resuming = offset > 0;
+            if (offset !== latest.downloadedBytes) latest = { ...latest, downloadedBytes: offset };
             request.created(task);
             markDiagnosticStage(trace, 'transport', {
               endpoint: 'github',
               method: 'GET',
-              state: task.state === 'paused' ? 'resuming' : 'start',
+              state: resuming ? 'resuming' : 'start',
               downloadedBytes: latest.downloadedBytes,
               retryCount: attempt
             });
             try {
-              const result = await (task.state === 'paused' ? task.resumeAsync() : task.downloadAsync());
+              const result = await (resuming ? task.resumeAsync() : task.downloadAsync());
               if (!request.current()) return;
               if (!result) break;
               await pendingSave;
               request.stage('verifying');
               request.update({ appUpdateMessage: '' });
-              latest = await finishAppUpdateDownload(latest, trace);
+              latest = await finishAppUpdateDownload(latest, result, trace);
               if (saveError) throw saveError;
               break;
             } catch (error) {
@@ -234,7 +236,7 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
               const code = error && typeof error === 'object' && 'code' in error ? error.code : null;
               const rejectedRange = ['ERR_DOWNLOAD_RANGE', 'ERR_DOWNLOAD_RANGE_NOT_SATISFIABLE'].includes(String(code));
               const corruptAppend = task.appendedRange && isApkDigestMismatch(error);
-              if (attempt === 0 && (rejectedRange || corruptAppend)) {
+              if (attempt === 0 && resuming && (rejectedRange || corruptAppend)) {
                 if (rejectedRange) latest = await inspectAppUpdateArtifact(latest, trace);
                 if (latest.kind === 'verified') break;
                 await pendingSave;
@@ -252,14 +254,27 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       } finally {
         await pendingSave;
         if (request.current()) {
-          const partial = appUpdateFile(latest.update);
-          if (latest.kind === 'partial') latest = { ...latest, downloadedBytes: partial.exists ? partial.size : 0 };
+          if (latest.kind === 'partial') {
+            const measured = measureAppUpdatePrefix(
+              latest,
+              appUpdateFile(latest.update),
+              downloadProgress.getSnapshot()?.totalBytes
+            );
+            if (measured.totalBytes !== latest.totalBytes) {
+              try {
+                await saveAppUpdateArtifact(measured);
+              } catch {
+                markDiagnosticStage(trace, 'persist', { state: 'failure', reason: 'storage_error' });
+              }
+            }
+            latest = measured;
+          }
           request.update({ artifact: latest });
         }
       }
       if (!request.current()) return;
       request.update({ appUpdateMessage: '' });
-      if (latest.kind === 'verified' && AppState.currentState === 'active' && !request.pauseRequested) {
+      if (latest.kind === 'verified' && request.canInstall() && AppState.currentState === 'active') {
         await installArtifact(latest, request, trace);
       }
     },
@@ -327,14 +342,25 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       void checkAppUpdate({ silent: true });
   }, [autoCheck, checkAppUpdate, operations, snapshot.phase]);
 
-  return {
-    ...snapshot,
-    appUpdateBusy: snapshot.phase !== 'idle',
-    downloadProgress,
-    checkAppUpdate,
-    startAppUpdateDownload,
-    pauseAppUpdateDownload,
-    resumeAppUpdateDownload,
-    installAppUpdate
-  };
+  return useMemo(
+    () => ({
+      ...snapshot,
+      appUpdateBusy: snapshot.phase !== 'idle',
+      downloadProgress,
+      checkAppUpdate,
+      startAppUpdateDownload,
+      pauseAppUpdateDownload,
+      resumeAppUpdateDownload,
+      installAppUpdate
+    }),
+    [
+      snapshot,
+      downloadProgress,
+      checkAppUpdate,
+      startAppUpdateDownload,
+      pauseAppUpdateDownload,
+      resumeAppUpdateDownload,
+      installAppUpdate
+    ]
+  );
 }

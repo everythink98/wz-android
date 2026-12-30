@@ -4,7 +4,7 @@ import type { CredentialSite } from '@/domain/session/sessionContracts';
 import { sessionSources } from '@/domain/forum/sourceCatalog';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 
-export type CredentialProtection = 'biometric' | 'device';
+type CredentialProtection = 'biometric' | 'device';
 
 export type CredentialSummary =
   | {
@@ -74,17 +74,7 @@ const MAX_CREDENTIAL_BYTES = 1900;
 const siteOperations = createKeyedSerialRunner<CredentialSite>();
 
 export function emptyCredentialSummaries(): CredentialSummaries {
-  return Object.fromEntries(
-    sessionSources.map((site) => [
-      site,
-      {
-        site,
-        state: 'missing',
-        hasCredential: false,
-        protection: null
-      }
-    ])
-  ) as CredentialSummaries;
+  return Object.fromEntries(sessionSources.map((site) => [site, missingSummary(site)])) as CredentialSummaries;
 }
 
 function assertSite(site: CredentialSite) {
@@ -213,7 +203,6 @@ async function finishPendingCleanup(site: CredentialSite, summary: StoredSummary
 }
 
 async function getStoredSummary(site: CredentialSite): Promise<StoredSummary | null> {
-  assertSite(site);
   const summary = parseStoredSummary(site, await SecureStore.getItemAsync(storageKey(site, 'summary')));
   return summary ? finishPendingCleanup(site, summary) : null;
 }
@@ -222,7 +211,6 @@ async function save(
   site: CredentialSite,
   input: { account: string; password: string; allowUnprotected?: boolean }
 ): Promise<CredentialSummary> {
-  assertSite(site);
   const account = typeof input?.account === 'string' ? input.account.trim() : '';
   const password = typeof input?.password === 'string' ? input.password : '';
   if (!account || !password) {
@@ -287,12 +275,7 @@ async function save(
     throw error;
   }
   await finishPendingCleanup(site, storedSummary);
-  return {
-    site,
-    state: 'saved',
-    hasCredential: true,
-    protection
-  };
+  return summaryFromStored(site, storedSummary);
 }
 
 async function markInvalidated(site: CredentialSite, storedSummary: StoredSummary) {

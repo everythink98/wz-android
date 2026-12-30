@@ -1,12 +1,7 @@
 import { parseHtml } from '@/domain/forum/html';
 import { topicAttachmentExtension, yaohuoFileSizeLimit } from '@/domain/forum/topicComposer';
 import { appendFileToFormData, type NormalizedReplyImageAsset } from '@/sources/imageUpload';
-import {
-  matchesYaohuoParameter,
-  parseYaohuoAllowedFileExtensions,
-  requireYaohuoRequestUrl,
-  isYaohuoRequestUrl
-} from './protocol';
+import { matchesYaohuoParameter, parseYaohuoAllowedFileExtensions, parseYaohuoRequestUrl } from './protocol';
 
 export const YAOHUO_FILE_REPLY_PATH = '/bbs/book_re_addfile.aspx';
 export const YAOHUO_REPLY_FILE_LIMIT = 9;
@@ -30,8 +25,8 @@ export function yaohuoFileReplyEntry(root: ReturnType<typeof parseHtml>, topicId
     root.querySelectorAll('a[href]').flatMap((link) => {
       if (link.closest('.bbscontent, .recontent, .retext, .post-content, blockquote')) return [];
       const href = link.getAttribute('href');
-      if (!href || !isYaohuoRequestUrl(href, baseUrl)) return [];
-      const url = new URL(requireYaohuoRequestUrl(href, baseUrl));
+      const url = href && parseYaohuoRequestUrl(href, baseUrl);
+      if (!url) return [];
       if (
         url.pathname.toLowerCase() !== YAOHUO_FILE_REPLY_PATH ||
         !matchesYaohuoParameter(url.searchParams, 'action', 'class') ||
@@ -65,8 +60,8 @@ export function yaohuoFileReplyBody({
   const forms = root.querySelectorAll('form[action]').filter((form) => {
     if (form.closest('.bbscontent, .recontent, blockquote')) return false;
     const href = form.getAttribute('action') || '';
-    if (!isYaohuoRequestUrl(href, baseUrl)) return false;
-    const action = new URL(requireYaohuoRequestUrl(href, baseUrl));
+    const action = parseYaohuoRequestUrl(href, baseUrl);
+    if (!action) return false;
     return (
       action.pathname.toLowerCase() === YAOHUO_FILE_REPLY_PATH &&
       !action.search &&

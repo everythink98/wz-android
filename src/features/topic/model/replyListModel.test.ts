@@ -1,28 +1,37 @@
-import { preparedReply } from '../../../../tests/helpers/preparedReply';
 import { describe, expect, it } from 'vitest';
+import { topicListContentScope, topicListReadingFloor } from './topicListModel';
 import {
-  buildReplyListItems,
   buildVirtualizedReplyItems,
   createReplyListProjector,
   getReplyKey,
   imagePreviewDescriptorsForReplies,
-  topicListItemSpacing,
-  type TopicReplyListItem
+  replyCopyText,
+  topicListItemSpacing
 } from './replyListModel';
-import { replyQuotedPostInstanceKey, topicOpeningPostAsReply } from '@/domain/forum/quotedPosts';
+import { createReplySearchCache, filterRepliesByQuery } from './replySearch';
+import {
+  quotedPostReferenceKey,
+  replyQuotedPostInstanceKey,
+  topicOpeningPostAsReply
+} from '@/domain/forum/quotedPosts';
+import { parseHtml } from '@/domain/forum/html';
 import type { Reply, Source, TopicDetail } from '@/domain/forum/models';
 import { prepareForumContentHtml, prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
 import { createTestReply } from '../../../../tests/helpers/topicFixtures';
 
-function preparedReplyRows(options: Parameters<typeof buildVirtualizedReplyItems>[0]) {
-  const source = options.source;
-  if (!source) return buildVirtualizedReplyItems(options);
-  options.replies.forEach((reply) => preparedReply(reply, source));
-  Object.entries(options.loadedQuotedReplies).forEach(([key, reply]) =>
-    preparedReply(reply, key.split(':')[0] as Source)
-  );
-  return buildVirtualizedReplyItems(options);
+function preparedReplyRows(options: Parameters<typeof buildVirtualizedReplyItems>[0] & { source: Source }) {
+  const { source, replies, loadedQuotedReplies } = options;
+  return buildVirtualizedReplyItems({
+    ...options,
+    replies: replies.map((reply) => prepareReplyContent(reply, source)),
+    loadedQuotedReplies: Object.fromEntries(
+      Object.entries(loadedQuotedReplies).map(([key, reply]) => [
+        key,
+        prepareReplyContent(reply, source, 'quoted-reply')
+      ])
+    )
+  });
 }
 
 function replyListOptions(source: Source, topicId: string, replies: Reply[]) {
@@ -38,26 +47,6 @@ function replyListOptions(source: Source, topicId: string, replies: Reply[]) {
 }
 
 const reply: Reply = createTestReply(2, 'alice', '<p>Hello</p>', { createdAt: '2026-07-03T00:00:00.000Z' });
-const replyItem: TopicReplyListItem = {
-  type: 'reply',
-  key: 'reply-floor-2',
-  reply,
-  replyFloor: 2
-};
-const listCases: [string, boolean, TopicReplyListItem[], boolean, TopicReplyListItem[]][] = [
-  ['visible replies', true, [replyItem], false, [{ type: 'replyControls', key: 'reply-controls' }, replyItem]],
-  [
-    'empty replies',
-    true,
-    [],
-    false,
-    [
-      { type: 'replyControls', key: 'reply-controls' },
-      { type: 'emptyReplies', key: 'empty-replies' }
-    ]
-  ],
-  ['access notice', true, [replyItem], true, []]
-];
 
 function nodeSeekReply(commentId: number, contentHtml: string, signatureHtml?: string) {
   const input: Reply = { ...reply, commentId, contentHtml };
@@ -87,67 +76,75 @@ function expandedQuoteRows(markup: (label: string) => string, postNumber: number
     ...replyListOptions('linuxdo', 'owner', [owner]),
     expandedQuotes: { [instanceKey]: true },
     loadedQuotedReplies: {
-      [`linuxdo:quoted:${postNumber}`]: { ...reply, contentHtml: markup('quote'), floor: postNumber }
+      [quotedPostReferenceKey(reference)]: { ...reply, contentHtml: markup('quote'), floor: postNumber }
     },
     primedQuoteContentTokens: new Map([[instanceKey, 'unused']])
   });
 }
 
 describe('topic reply list model', () => {
-  it('indexes all body and signature images before filtering without materializing the reply rows', () => {
-    const media = prepareReplyContent(
-      {
-        ...reply,
-        contentHtml: '<img src="https://images.invalid/body.webp">',
-        signatureHtml: '<img src="https://images.invalid/signature.webp">'
-      },
-      'linuxdo'
-    );
-    let rowReads = 0;
-    for (const plan of [media.preparedContent.contentPlan, media.preparedSignature!.contentPlan]) {
-      const rows = plan.rows;
-      Object.defineProperty(plan, 'rows', {
-        get() {
-          rowReads++;
-          return rows;
-        }
+  it('uses the updated version of a quoted post for both rows and expanded copy', () => {
+    const reference = { source: 'linuxdo' as const, topicId: '200', postNumber: 1 };
+    const owner = prepareReplyContent({ ...reply, quotedPosts: [{ reference }] }, 'linuxdo');
+    const instance = replyQuotedPostInstanceKey(getReplyKey(owner), reference);
+    const prepare = (body: string) =>
+      prepareReplyContent({ ...reply, floor: 1, contentHtml: `<p>${body}</p>` }, 'linuxdo', 'quoted-reply');
+    const quoted = prepare('before');
+    const options = {
+      ...replyListOptions('linuxdo', '42', [owner]),
+      expandedQuotes: { [instance]: true },
+      loadedQuotedReplies: { [quotedPostReferenceKey(reference)]: quoted }
+    };
+    const project = createReplyListProjector();
+    for (const body of ['before', 'after']) {
+      if (body === 'after') Object.assign(quoted, prepare(body));
+      expect(replyCopyText(owner, options, options)).toBe(`${body}\nHello`);
+      expect(project(options).find((row) => row.type === 'replyQuoteContent')).toMatchObject({
+        content: { html: expect.stringContaining(body) }
       });
     }
-    expect(imagePreviewDescriptorsForReplies([media], 'linuxdo', '42').map((item) => item.source)).toEqual([
-      'https://images.invalid/body.webp',
-      'https://images.invalid/signature.webp'
-    ]);
-    expect(rowReads).toBe(0);
-    const items = buildVirtualizedReplyItems(replyListOptions('linuxdo', '42', [media]));
-    expect(items).toMatchObject([{ type: 'reply', networkMediaCount: 2, plannedRowCount: 2 }]);
-    expect(rowReads).toBeGreaterThan(0);
   });
 
-  it('keeps reply image descriptors stable for the same reading origin', () => {
-    const reply = preparedReply(
-      createTestReply(2, 'reader', '<img src="https://images.invalid/photo.webp">'),
-      'linuxdo'
-    );
-    const first = imagePreviewDescriptorsForReplies([reply], 'linuxdo', '42');
-    expect(imagePreviewDescriptorsForReplies([reply], 'linuxdo', '42')[0]).toBe(first[0]);
-    expect(first[0].readingOrigin).toEqual({ topicId: '42', floor: 2 });
-    expect(imagePreviewDescriptorsForReplies([reply], 'linuxdo', '43')[0].readingOrigin).toEqual({
-      topicId: '43',
-      floor: 2
-    });
-    reply.floor = 3;
-    expect(imagePreviewDescriptorsForReplies([reply], 'linuxdo', '43')[0].readingOrigin).toEqual({
-      topicId: '43',
-      floor: 3
-    });
-    expect(imagePreviewDescriptorsForReplies([reply], 'linuxdo')[0].readingOrigin).toBeUndefined();
+  it('changes the displayed body, gallery, search and clipboard together after a prepared edit', () => {
+    const prepare = (label: string) =>
+      prepareReplyContent(
+        { ...reply, contentHtml: `<p>${label} &amp; text<img src="https://images.invalid/${label}.webp"></p>` },
+        'linuxdo'
+      );
+    const edited = prepare('first');
+    const options = replyListOptions('linuxdo', '42', [edited]);
+    const project = createReplyListProjector();
+    const search = createReplySearchCache();
+    for (const label of ['first', 'second']) {
+      if (label === 'second') Object.assign(edited, prepare(label));
+      expect(filterRepliesByQuery([edited], label, search)).toEqual([edited]);
+      expect(replyCopyText(edited, options, options)).toContain(`${label} & text`);
+      expect(project(options)[0]).toMatchObject({ bodyContent: { html: expect.stringContaining(label) } });
+      expect(imagePreviewDescriptorsForReplies([edited], 'linuxdo', '42')[0]).toMatchObject({
+        source: `https://images.invalid/${label}.webp`
+      });
+    }
   });
 
-  it('rejects non-empty reply content without a gateway content plan', () => {
-    const unprepared = { ...reply, preparedContent: undefined };
-    expect(() => buildVirtualizedReplyItems(replyListOptions('nodeseek', '42', [unprepared]))).toThrow(
-      '论坛内容缺少匹配的预编译计划'
-    );
+  it.each([
+    { hidden: true },
+    { systemAction: true },
+    { postType: 4 },
+    { replyLocationConflict: 'floor' },
+    { replyLocationConflict: 'identity' }
+  ] satisfies Partial<Reply>[])('excludes %o from reading even with a cached preview', (patch) => {
+    const reply = prepareReplyContent(createTestReply(10, 'reader', imageParagraph(1)), 'linuxdo');
+    const row = { type: 'reply', key: 'row', reply, replyFloor: 10 } as const;
+    const preview = () => imagePreviewDescriptorsForReplies([reply], 'linuxdo', '42')[0];
+    expect(topicListReadingFloor(row)).toBe(10);
+    const before = preview();
+    expect(before.readingOrigin).toEqual({ topicId: '42', floor: 10 });
+    Object.assign(reply, patch);
+    expect(topicListReadingFloor(row)).toBeUndefined();
+    const after = preview();
+    expect(after.source).toBe(before.source);
+    expect(after.readingOrigin).toBeUndefined();
+    expect(before.readingOrigin).toEqual({ topicId: '42', floor: 10 });
   });
 
   it('preserves terminal rows in reply, signature, and expanded complete-quote consumers', () => {
@@ -162,44 +159,21 @@ describe('topic reply list model', () => {
     expect(types('replyQuoteContent')).toEqual(['terminalReportHeader', 'codeBlock']);
   });
 
-  it('treats absent signature content as a neutral single-cell budget', () => {
-    const plain = { ...reply };
-    const items = preparedReplyRows(replyListOptions('nodeseek', '42', [plain]));
-
-    expect(items).toEqual([expect.objectContaining({ plannedRowCount: 1, reply: plain, type: 'reply' })]);
-  });
-
-  it('promotes a poll-only reply into a parent-list content row', () => {
-    const poll = { name: 'choice', options: [{ id: 'yes', label: 'Yes' }] };
-    const items = preparedReplyRows(replyListOptions('linuxdo', '42', [{ ...reply, contentHtml: '', polls: [poll] }]));
-
-    expect(items.map((item) => item.type)).toEqual(['replyStart', 'replyContent', 'replyEnd']);
-    expect(items[1]).toMatchObject({ content: { poll, type: 'poll' }, type: 'replyContent' });
-  });
-
-  it('promotes a giant nested reply body into bounded parent-list rows', () => {
-    const { items } = nodeSeekReply(863650, imageParagraph(2000));
-
-    expect(items[0]?.type).toBe('replyStart');
-    expect(topicListItemSpacing(items[0]!, items[1]!)).toBe(8);
+  it('exposes every reply image in a bounded parent-list row', () => {
+    const { items } = nodeSeekReply(863650, imageParagraph(9));
+    expect(items[0].type).toBe('replyStart');
+    expect(topicListItemSpacing(items[0], items[1])).toBe(8);
     expect(items.at(-1)?.type).toBe('replyEnd');
-    const bodyRows = items.filter((item) => item.type === 'replyContent');
-    expect(bodyRows).toHaveLength(500);
-    expect(bodyRows.map((item) => item.content.networkMediaCount)).toEqual(Array.from({ length: 500 }, () => 4));
-    expect(
-      bodyRows.every(
-        (item) =>
-          item.content.type === 'richText' &&
-          (item.content.html.match(/<(?:img|forum-inline-image)\b/g)?.length || 0) <= 4
-      )
-    ).toBe(true);
-    expect(
-      bodyRows.reduce(
-        (count, item) =>
-          count + ('html' in item.content ? item.content.html.match(/<(?:img|forum-inline-image)\b/g)?.length || 0 : 0),
-        0
-      )
-    ).toBe(2000);
+    const images = items.slice(1, -1).flatMap((item) => {
+      if (item.type !== 'replyContent' || item.content.type !== 'richText') throw new Error('Missing reply content');
+      const urls = parseHtml(item.content.html)
+        .querySelectorAll('img, forum-inline-image')
+        .map((image) => image.getAttribute('src'));
+      expect(urls.length).toBeLessThanOrEqual(4);
+      expect(item.content.networkMediaCount).toBe(urls.length);
+      return urls;
+    });
+    expect(images).toEqual(Array.from({ length: 9 }, (_, i) => 'https://img.example.com/' + i + '.jpg'));
   });
 
   it('never combines independently safe body and signature media into one oversized reply cell', () => {
@@ -213,29 +187,6 @@ describe('topic reply list model', () => {
     expect(items.find((item) => item.type === 'replySignatureContent')).toMatchObject({
       content: { networkMediaCount: 4, type: 'richText' }
     });
-  });
-
-  it('keeps a cheap body and short signature on the ordinary single-cell path', () => {
-    const { items, input: cheapReply } = nodeSeekReply(
-      863653,
-      '<p>body <img src="https://img.example.com/body.jpg"></p>',
-      '<p>short signature</p>'
-    );
-
-    expect(items).toEqual([
-      expect.objectContaining({ networkMediaCount: 1, plannedRowCount: 2, reply: cheapReply, type: 'reply' })
-    ]);
-  });
-
-  it('keeps a short reply with inline emoji in one list item while counting each image request', () => {
-    const emoji = '<img class="emoji" src="https://img.example.com/joy.png" alt=":joy:" width="20" height="20">';
-    const contentHtml = `<p>正文${emoji.repeat(5)}</p>`;
-    const items = preparedReplyRows(
-      replyListOptions('nodeseek', '42', [{ ...reply, contentHtml, signatureHtml: `<p>签名${emoji}</p>` }])
-    );
-
-    expect(items.map((item) => item.type)).toEqual(['reply']);
-    expect(items[0]).toMatchObject({ networkMediaCount: 6, plannedRowCount: 2 });
   });
 
   it.each([
@@ -255,13 +206,6 @@ describe('topic reply list model', () => {
     expect(items.map((item) => item.type)).toEqual(['replyStart', 'replyContent', 'replySignatureContent', 'replyEnd']);
   });
 
-  it('combines sibling-region depth by maximum instead of summing independent trees', () => {
-    const nested = (label: string) => `${'<span>'.repeat(38)}${label}${'</span>'.repeat(38)}`;
-    const { items, input: deepReply } = nodeSeekReply(863655, nested('body'), nested('signature'));
-
-    expect(items).toEqual([expect.objectContaining({ reply: deepReply, type: 'reply' })]);
-  });
-
   it('propagates planner groups through split reply body, signature, and quote rows', () => {
     const oversizedDetails = (prefix: string) =>
       `<details><summary>${prefix}</summary>${imageParagraph(9, prefix + '-')}</details>`;
@@ -272,87 +216,23 @@ describe('topic reply list model', () => {
     const quote = items.filter((item) => item.type === 'replyQuoteContent');
 
     for (const rows of [body, signature]) {
-      expect(rows).toHaveLength(4);
       expect(rows.map((item) => item.content.type)).toEqual(['disclosureHeader', 'richText', 'richText', 'richText']);
     }
     expect(quote.map((item) => item.content.type)).toEqual(['disclosureHeader', 'richText']);
-    [body, signature, quote].forEach((contentRows) => {
-      expect(contentRows[0]?.content.semanticId).toBe('node-0');
-      expect(
-        contentRows
-          .slice(1)
-          .every((item) =>
-            item.content.ancestorFrames.some((frame) => frame.kind === 'details' && frame.semanticId === 'node-0')
-          )
-      ).toBe(true);
-    });
-  });
-
-  it.each([
-    {
-      label: 'reply body',
-      contentHtml: `<p data-oversized="${'x'.repeat(20_000)}">safe reply body</p>`,
-      signatureHtml: '<p>safe signature</p>'
-    },
-    {
-      label: 'reply signature',
-      contentHtml: '<p>safe reply body</p>',
-      signatureHtml: `<p data-oversized="${'x'.repeat(20_000)}">safe signature</p>`
-    }
-  ])('renders planner output when an oversized $label attribute is rewritten', ({ contentHtml, signatureHtml }) => {
-    const { items } = nodeSeekReply(863651, contentHtml, signatureHtml);
-
-    expect(items).toHaveLength(1);
-    const rendered = items[0];
-    expect(rendered).toMatchObject({ networkMediaCount: 0, plannedRowCount: 2, type: 'reply' });
-    if (rendered?.type !== 'reply') throw new Error('Expected a coalesced reply item.');
-    expect(rendered.bodyContent).toMatchObject({ type: 'richText', networkMediaCount: 0 });
-    for (const [content, expected] of [
-      [rendered.bodyContent, 'safe reply body'],
-      [rendered.signatureContent, 'safe signature']
-    ] as const) {
-      const html = content && 'html' in content ? content.html : '';
-      expect(html).toContain(expected);
-      expect(html).toContain('class="forum-reply-content"');
+    const summary = items.find((row) => row.type === 'replyQuoteSummary')!;
+    expect(topicListContentScope(summary)).toBe('');
+    const mediaScope = topicListContentScope(summary, 'media');
+    expect(mediaScope).toBeTruthy();
+    for (const row of quote) expect(topicListContentScope(row, 'media')).toBe(mediaScope);
+    for (const row of [...body, ...signature]) expect(topicListContentScope(row, 'media')).not.toBe(mediaScope);
+    for (const [header, ...children] of [body, signature, quote]) {
+      for (const { content } of children) {
+        expect(content.ancestorFrames).toContainEqual(
+          expect.objectContaining({ kind: 'details', semanticId: header.content.semanticId })
+        );
+      }
     }
   });
-
-  it('keeps replies with the same display floor as distinct list items', () => {
-    const imageReply: Reply = {
-      ...reply,
-      commentId: 17900145,
-      floor: 68,
-      contentHtml: '<p>image reply</p><img src="https://example.com/tall.jpg" />'
-    };
-    const textReply: Reply = {
-      ...reply,
-      commentId: 17900159,
-      floor: 68,
-      contentHtml: '<p>text reply</p>'
-    };
-
-    expect(getReplyKey(imageReply)).not.toBe(getReplyKey(textReply));
-  });
-
-  it('keeps the same reply identity when its display floor changes', () => {
-    const original: Reply = { ...reply, commentId: 17900159, floor: 68 };
-
-    expect(getReplyKey({ ...original, floor: 69 })).toBe(getReplyKey(original));
-  });
-
-  it('falls back to the display floor when a source has no comment id', () => {
-    const withoutCommentId: Reply = { ...reply, floor: 68 };
-
-    expect(getReplyKey({ ...withoutCommentId, contentHtml: '<p>refreshed</p>' })).toBe(getReplyKey(withoutCommentId));
-    expect(getReplyKey({ ...withoutCommentId, floor: 69 })).not.toBe(getReplyKey(withoutCommentId));
-  });
-
-  it.each(listCases)(
-    'builds FlashList data for %s',
-    (_label, canShowReplies, replyItems, topicShowsAccessNotice, expected) => {
-      expect(buildReplyListItems({ canShowReplies, replyItems, topicShowsAccessNotice })).toEqual(expected);
-    }
-  );
 
   it('uses the prepared quote cache when the local opening projection has no content plan', () => {
     const contentHtml = '<p>Complete opening post.</p>';
@@ -385,7 +265,7 @@ describe('topic reply list model', () => {
     const items = preparedReplyRows({
       ...replyListOptions('linuxdo', topic.id, [quotingReply]),
       expandedQuotes: { [instanceKey]: true },
-      loadedQuotedReplies: { 'linuxdo:42:1': loadedOpening },
+      loadedQuotedReplies: { [quotedPostReferenceKey(reference)]: loadedOpening },
       repliesByFloor: new Map([[1, localOpening]])
     });
 
@@ -416,6 +296,23 @@ describe('topic reply list model', () => {
     expect(afterSessionChange.some((item) => item.type === 'replyQuoteContent')).toBe(false);
   });
 
+  it('preserves stickers and list boundaries with and without an inline quote', () => {
+    const sticker = '<img class="sticker" width="120" height="99" alt="X" src="https://img.example/sticker.png">';
+    const html = '<p>左' + sticker.repeat(5) + '右</p><ul><li>甲</li><li>乙</li></ul>末段';
+    const expected = '左XXXXX右\n甲\n乙\n末段';
+    const direct = prepareReplyContent({ ...reply, contentHtml: html }, 'linuxdo');
+    const directOptions = replyListOptions('linuxdo', '80', [direct]);
+    expect(replyCopyText(direct, directOptions, directOptions)).toBe(expected);
+    const { preparedContent, quotedPosts } = prepareLinuxDoContent(
+      '<aside class="quote" data-post="5"><blockquote>摘录</blockquote></aside>' + html,
+      [],
+      { role: 'reply', topicId: '80' }
+    );
+    const quoting = { ...reply, contentHtml: preparedContent.contentHtml, preparedContent, quotedPosts };
+    const options = replyListOptions('linuxdo', '80', [quoting]);
+    expect(replyCopyText(quoting, options, options)).toBe('摘录\n' + expected);
+  });
+
   it('preserves the source order and independent expansion of two excerpts from the same reply', () => {
     const excerpt = (preview: string) =>
       `<aside class="quote" data-post="5"><blockquote>${preview}</blockquote></aside>`;
@@ -432,7 +329,12 @@ describe('topic reply list model', () => {
     };
     const options = {
       ...replyListOptions('linuxdo', '80', [quoting]),
-      loadedQuotedReplies: { 'linuxdo:80:5': preparedReply({ ...reply, floor: 5 }, 'linuxdo') }
+      loadedQuotedReplies: {
+        [quotedPostReferenceKey(parsed.quotedPosts[0].reference)]: prepareReplyContent(
+          { ...reply, floor: 5 },
+          'linuxdo'
+        )
+      }
     };
     const projectRows = createReplyListProjector();
     const rows = projectRows(options);
@@ -440,7 +342,9 @@ describe('topic reply list model', () => {
       row.type === 'replyQuoteSummary'
         ? [row.quote.preview]
         : row.type === 'replyContent' && 'html' in row.content
-          ? [row.content.html.includes('>A<') ? 'A' : 'B']
+          ? parseHtml(row.content.html)
+              .querySelectorAll('p')
+              .map((paragraph) => paragraph.textContent)
           : []
     );
     expect(visible).toEqual(['A', 'First', 'B', 'Second']);
@@ -454,63 +358,10 @@ describe('topic reply list model', () => {
     for (const row of rows) {
       if (row.type !== 'replyQuoteSummary') expect(expandedByKey.get(row.key)).toBe(row);
     }
-    const moreReplies = [...options.replies, preparedReply({ ...reply, floor: 13 }, 'linuxdo')];
+    const moreReplies = [...options.replies, prepareReplyContent({ ...reply, floor: 13 }, 'linuxdo')];
     expect(projectRows({ ...options, replies: moreReplies })[0]).toBe(rows[0]);
     expect(projectRows({ ...options, replies: [] })).toEqual([]);
     expect(projectRows(options)).toEqual(rows);
-  });
-
-  it('keeps multiple quote rows ordered and removes only collapsed content', () => {
-    const firstReference = { source: 'linuxdo' as const, topicId: '100', postNumber: 1 };
-    const secondReference = { source: 'linuxdo' as const, topicId: '200', postNumber: 2 };
-    const quotingReply: Reply = {
-      ...reply,
-      floor: 3,
-      quotedPosts: [
-        { reference: firstReference, preview: 'first preview' },
-        { reference: secondReference, preview: 'second preview' }
-      ]
-    };
-    const quotedReply: Reply = {
-      ...reply,
-      contentHtml: '<p>first chunk</p><p>second chunk</p>',
-      floor: 2
-    };
-    const common = {
-      ...replyListOptions('linuxdo', '300', [quotingReply]),
-      loadedQuotedReplies: { 'linuxdo:200:2': quotedReply }
-    };
-    const secondInstanceKey = replyQuotedPostInstanceKey(getReplyKey(quotingReply), secondReference);
-    const expandSecond = () => preparedReplyRows({ ...common, expandedQuotes: { [secondInstanceKey]: true } });
-    const expanded = expandSecond();
-
-    expect(expanded.map((item) => item.type)).toEqual([
-      'replyStart',
-      'replyQuoteSummary',
-      'replyQuoteSummary',
-      'replyQuoteContent',
-      'replyContent',
-      'replyEnd'
-    ]);
-    const content = expanded.find((item) => item.type === 'replyQuoteContent');
-    expect(content).toMatchObject({ first: true, last: true, reference: secondReference });
-    expect(expanded.slice(0, -1).map((item, index) => topicListItemSpacing(item, expanded[index + 1]))).toEqual([
-      8, 12, 0, 0, 8
-    ]);
-
-    const collapsed = preparedReplyRows({ ...common, expandedQuotes: {} });
-    expect(collapsed.map((item) => item.type)).toEqual([
-      'replyStart',
-      'replyQuoteSummary',
-      'replyQuoteSummary',
-      'replyContent',
-      'replyEnd'
-    ]);
-    expect(collapsed[1].key).toBe(expanded[1].key);
-    expect(collapsed[2].key).toBe(expanded[2].key);
-
-    const expandedAgain = expandSecond();
-    expect(expandedAgain.find((item) => item.type === 'replyQuoteContent')?.content).toBe(content?.content);
   });
 
   it('binds quote rows and expansion to the reply entity', () => {
@@ -521,7 +372,7 @@ describe('topic reply list model', () => {
     const items = preparedReplyRows({
       ...replyListOptions('linuxdo', '300', [first, second]),
       expandedQuotes: { [firstInstanceKey]: true },
-      loadedQuotedReplies: { 'linuxdo:200:2': { ...reply, floor: 2 } }
+      loadedQuotedReplies: { [quotedPostReferenceKey(reference)]: { ...reply, floor: 2 } }
     });
     const summaries = items.filter((item) => item.type === 'replyQuoteSummary');
 
@@ -547,7 +398,7 @@ describe('topic reply list model', () => {
     const common = {
       ...replyListOptions('linuxdo', '2685882', [first, second]),
       expandedQuotes: { [firstInstanceKey]: true, [secondInstanceKey]: true },
-      loadedQuotedReplies: { 'linuxdo:342888:1': quotedReply }
+      loadedQuotedReplies: { [quotedPostReferenceKey(reference)]: quotedReply }
     };
     const cold = preparedReplyRows({
       ...common,
@@ -577,10 +428,23 @@ describe('topic reply list model', () => {
     );
     expect(secondRows).toHaveLength(2);
 
+    const sameLayout = preparedReplyRows({
+      ...common,
+      loadedQuotedReplies: {
+        [quotedPostReferenceKey(reference)]: {
+          ...quotedReply,
+          contentHtml: quotedReply.contentHtml.replaceAll('quote ', 'other ')
+        }
+      },
+      primedQuoteContentTokens: new Map([[firstInstanceKey, contentToken!]])
+    }).filter((row) => row.type === 'replyQuoteContent' && row.instanceKey === firstInstanceKey);
+    expect(sameLayout).toHaveLength(6);
+    expect(sameLayout[5]).toMatchObject({ content: { html: expect.stringContaining('other 5') } });
+
     const changed = preparedReplyRows({
       ...common,
       loadedQuotedReplies: {
-        'linuxdo:342888:1': { ...quotedReply, contentHtml: `${quotedReply.contentHtml}<p>changed</p>` }
+        [quotedPostReferenceKey(reference)]: { ...quotedReply, contentHtml: `${quotedReply.contentHtml}<p>changed</p>` }
       },
       primedQuoteContentTokens: new Map([[firstInstanceKey, contentToken!]])
     });

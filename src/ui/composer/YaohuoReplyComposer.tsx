@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { Text, TextInput, type TextInputInstance, View } from 'react-native';
 import { ChevronDown, ImagePlus } from 'lucide-react-native';
 import type { UploadProgressEvent } from '@/platform/network/request';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { UploadFeedback } from './UploadFeedback';
 import { replaceComposerSelection } from './plainTextSelection';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
@@ -103,9 +103,8 @@ export function YaohuoReplyComposer({
   const uploadAtSelection = async () => {
     if (!onUploadImage || !uploadAllowed.current || imageRequestRef.current) return;
     const request = { version: contentVersionRef.current };
-    const original = contentRef.current;
     const selection = { ...selectionRef.current };
-    const unselected = replaceComposerSelection(original, selection, '').content;
+    const unselected = replaceComposerSelection(contentRef.current, selection, '').content;
     if (maxLength && unselected.replace(/\r\n?/g, '\n').length >= maxLength) {
       setImageError(`内容不能超过 ${maxLength} 字，请精简后再插入图片。`);
       return;
@@ -117,8 +116,7 @@ export function YaohuoReplyComposer({
       if (!awaitKeyboardSettled) throw new Error('当前入口尚未准备好图片选择');
       await awaitKeyboardSettled();
       if (imageRequestRef.current !== request || !uploadAllowed.current) return;
-      if (contentVersionRef.current !== request.version || contentRef.current !== original)
-        throw new Error('正文已变化，请重新选择图片。');
+      if (contentVersionRef.current !== request.version) throw new Error('正文已变化，请重新选择图片。');
       inputRef.current?.blur();
       setImagePending('upload');
       const result = await onUploadImage(selection);

@@ -235,8 +235,7 @@ export async function forumMediaPlayerSourceFromUrl(
   const identity = headers[FORUM_MEDIA_IDENTITY_HEADER];
   if (identity) headers[FORUM_MEDIA_IDENTITY_HEADER] = `player-v2:${identity}`;
   if (isHttpOrHttpsUrl(url) && !headers['User-Agent']) {
-    const userAgent = await getDefaultAndroidWebViewUserAgent();
-    if (userAgent) headers['User-Agent'] = userAgent;
+    headers['User-Agent'] = await getDefaultAndroidWebViewUserAgent();
   }
   return {
     uri: url,

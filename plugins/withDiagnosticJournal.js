@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { withAppBuildGradle, withDangerousMod, withMainApplication } = require('@expo/config-plugins');
-const { injectMainApplicationPackage } = require('./androidPackageRegistration');
+const { injectKotlinLine, injectMainApplicationPackage } = require('./androidPackageRegistration');
 
 function injectDiagnosticBuildId(contents, buildId) {
   if (!/^[a-f0-9]{32}$/.test(buildId)) throw new Error('Invalid diagnostic build identity.');
@@ -16,11 +16,10 @@ function injectDiagnosticBuildId(contents, buildId) {
 
 function injectDiagnosticStartup(contents) {
   const registered = injectMainApplicationPackage(contents, 'com.wz.reader.DiagnosticsPackage');
-  if (registered.includes('com.wz.reader.DiagnosticJournal.install(this,')) return registered;
-  if (!registered.includes('super.onCreate()')) throw new Error('Diagnostic application template changed.');
-  return registered.replace(
-    'super.onCreate()',
-    'super.onCreate()\n    com.wz.reader.DiagnosticJournal.install(this, BuildConfig.DIAGNOSTIC_BUILD_ID, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)'
+  return injectKotlinLine(
+    registered,
+    'com.wz.reader.DiagnosticJournal.install(this, BuildConfig.DIAGNOSTIC_BUILD_ID, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)',
+    { after: /^([ \t]*)super\.onCreate\(\)/m, error: 'Diagnostic application template changed.' }
   );
 }
 

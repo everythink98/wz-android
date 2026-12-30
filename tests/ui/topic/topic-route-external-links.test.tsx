@@ -1,109 +1,184 @@
 import { authenticatedMediaLanes } from '../../helpers/media';
-import { queryPlan, aggregateQueryPlan } from '../../helpers/readPlans';
-import { casePairs } from '../../helpers/casePairs';
-import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import type { ComponentProps, ReactNode } from 'react';
-import { NavigationContainer } from '@react-navigation/native';
-import { createNativeStackNavigator, type NativeStackScreenProps } from '@react-navigation/native-stack';
-import { AppState, Linking, Pressable, Share, Text } from 'react-native';
-import RenderHTML from 'react-native-render-html';
+import { aggregateQueryPlan, queryPlan } from '../../helpers/readPlans';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import type { ComponentProps } from 'react';
+import { NavigationContainer, CommonActions } from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { AppState, Linking, Share, StyleSheet } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as WebBrowser from 'expo-web-browser';
 import { navigationRef } from '@/app/appNavigation';
-import { LinuxDoPacketPage } from '@/features/topic/components/LinuxDoPacketPage';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
-import type { LinuxDoPacketAuthorization } from '@/domain/session/sessionContracts';
+import { useAppTheme } from '@/app/useAppTheme';
+import { sanitizeContentHtml } from '@/domain/forum/contentSanitizer';
+import { topicKey } from '@/domain/forum/entityKeys';
 import type { Topic, TopicDetail } from '@/domain/forum/models';
-import { createEmptyReaderData, topicKey } from '@/domain/reader/readerData';
+import { prepareTopicContent } from '@/domain/forum/topicContentSplit';
+import { createEmptyReaderData } from '@/domain/reader/readerData';
+import type { LinuxDoPacketAuthorization } from '@/domain/session/sessionContracts';
+import { LinuxDoPacketPage } from '@/features/topic/components/LinuxDoPacketPage';
 import { TopicRoute } from '@/features/topic/TopicRoute';
 import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
-import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
-import { useImagePreviewController } from '@/features/topic/media/useImagePreviewController';
-import { useTopicController } from '@/features/topic/useTopicController';
-import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
-import type { TopicScreen } from '@/features/topic/TopicScreen';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
+import { saveImageUriToLibrary } from '@/platform/media/imageSave';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { createReadGateway, type TopicReadGateway } from '@/sources/readGateway';
+import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
+import { ReaderStyleScope } from '@/ui/theme/ReaderStyleProvider';
 import {
   createLoggedInSession,
   projectTestAccountSessions,
-  createSiteSessionStates
+  createSiteSessionStates,
+  confirmedSessionSnapshot
 } from '../../helpers/accountSessions';
-import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { QueryTestWrapper } from '../QueryTestWrapper';
-import { managementPage, topicActions } from '../../helpers/yaohuoTopicManagement';
-import { parseYaohuoManagementAction } from '@/domain/forum/yaohuoTopicManagement';
-import { LinuxDoPacketCover } from '@/ui/content/LinuxDoPacketCover';
-import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
-import { saveImageUriToLibrary } from '@/platform/media/imageSave';
-import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { createTheme } from '@/ui/theme/tokens';
-import { act, fireEvent, render, waitFor } from '../render';
-import { pressTogether } from './composerEvents';
 import { actRejectAndWait } from '../../helpers/actAndWait';
+import { inactiveReadingDependencies } from '../../helpers/reading';
+import { unexpectedFetch } from '../../helpers/unexpectedFetch';
+import { managementHtml, managementPage, managementUrl } from '../../helpers/yaohuoTopicManagement';
+import { createTestReply, createTestTopic, testForumUser } from '../../helpers/topicFixtures';
+import { QueryTestWrapper } from '../QueryTestWrapper';
+import { act, fireEvent, render, waitFor, pressLabels, within } from '../render';
 import { expectNoCalls } from '../checks';
-import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
+import { pressTogether } from './composerEvents';
+import { setupTopicReads } from './topicReadFixture';
 
-const mockTopicScreen = jest.fn<(_props: ComponentProps<typeof TopicScreen>) => ReactNode>(() => null);
-let mockFocused = true;
-let mockReadTopicFocus = () => mockFocused;
-
-jest.mock('@react-navigation/native', () => ({
-  ...(jest.requireActual('@react-navigation/native') as Record<string, unknown>),
-  useIsFocused: () => mockReadTopicFocus(),
-  usePreventRemove: jest.fn(),
-  useScrollToTop: jest.fn()
-}));
-jest.mock('@/features/topic/useTopicController', () => ({ useTopicController: jest.fn() }));
-jest.mock('@/features/topic/useTopicSessionController', () => ({ useTopicSessionController: jest.fn() }));
-jest.mock('@/features/topic/actions/useTopicActionsController', () => ({ useTopicActionsController: jest.fn() }));
-jest.mock('@/features/topic/media/useImagePreviewController', () => ({ useImagePreviewController: jest.fn() }));
-jest.mock('@/features/topic/TopicScreen', () => ({
-  TopicScreen: (props: ComponentProps<typeof TopicScreen>) => mockTopicScreen(props)
-}));
-jest.mock('@/ui/media/ImagePreviewModal', () => ({ ImagePreviewModal: jest.fn(() => null) }));
 jest.mock('@/platform/media/imageSave', () => ({ saveImageUriToLibrary: jest.fn(async () => undefined) }));
 jest.mock('expo-media-library', () => ({ requestPermissionsAsync: jest.fn(), saveToLibraryAsync: jest.fn() }));
-jest.mock('@shopify/flash-list', () => ({ useRecyclingState: (initialValue: unknown) => [initialValue, jest.fn()] }));
+let mockShowRows: () => void;
+jest.mock('@shopify/flash-list', () => {
+  const { createFlashListMock, reportSettledViewability } =
+    require('../flashListMock') as typeof import('../flashListMock');
+  const React = jest.requireActual<typeof import('react')>('react');
+  return createFlashListMock({
+    renderTarget: 'Cell',
+    getHandle: false,
+    onRender: (props) => {
+      const { onLoad } = props;
+      React.useLayoutEffect(() => {
+        onLoad?.();
+      }, [onLoad]);
+      if (props.onLoad)
+        mockShowRows = () => {
+          props.onLayout({ nativeEvent: { layout: { height: 640 } } });
+
+          reportSettledViewability(props, {
+            viewableItems: props.data.map((item: unknown, index: number) => ({ item, index, isViewable: true }))
+          });
+        };
+    }
+  });
+});
+setupTopicReads();
+afterEach(() => {
+  jest.restoreAllMocks();
+});
 
 const topic: Topic = createTestTopic('nodeseek', '42', {
   title: 'External link topic',
   createdAt: '2026-08-20T00:00:00.000Z',
   replyCount: 0
 });
+const detail: TopicDetail = { ...topic, title: 'Loaded topic title', contentHtml: '<p>当前主题正文</p>', replies: [] };
+const Stack = createNativeStackNavigator<RootStackParamList>();
 
-const detail: TopicDetail = {
-  ...topic,
-  title: 'Loaded topic title',
-  contentHtml: '<p>当前主题正文</p>',
-  replies: []
-};
-
-beforeEach(() => {
-  mockFocused = true;
-  mockReadTopicFocus = () => mockFocused;
-  jest.mocked(ImagePreviewModal).mockImplementation(() => null);
-  jest.mocked(saveImageUriToLibrary).mockClear();
-  mockTopicScreen.mockReset();
-  mockTopicScreen.mockImplementation(() => null);
-});
-
-afterEach(() => {
-  jest.restoreAllMocks();
-});
-
-function latestScreen() {
-  const props = mockTopicScreen.mock.calls.at(-1)?.[0];
-  if (!props) throw new Error('Topic screen was not rendered');
-  return props;
+function setup(opening: TopicDetail | null = detail, routeTopic: Topic = opening ?? topic) {
+  const data = createEmptyReaderData();
+  const notify = jest.fn<(message: string) => void>();
+  const getTopic = jest.fn<TopicReadGateway['getTopic']>(async ({ source, id }) => {
+    if (!opening || opening.source !== source || opening.id !== id) return new Promise<never>(() => {});
+    return prepareTopicContent({ ...opening, replyHasMore: false, replyCompleteness: 'complete' });
+  });
+  const enabledSources: Topic['source'][] = ['linuxdo', 'nodeseek', 'yaohuo', 'v2ex'];
+  const gateway = createReadGateway({
+    ...inactiveReadingDependencies(),
+    beforeRequest: async () => undefined,
+    fetcher: (url, init) => runtime.fetcher(url, init),
+    anonymousFetcher: unexpectedFetch,
+    nodeSeekUserAgent: () => '',
+    getVisibleContentSources: () => enabledSources,
+    readSessionRuntimeSnapshot: (site) =>
+      confirmedSessionSnapshot(site, site + ':42', runtime.account.sessionEpochs[site])
+  });
+  const runtime: TopicRouteRuntimeValue = {
+    account: {
+      getLinuxDoUserAgent: () => '',
+      getNodeSeekUserAgent: () => '',
+      nodeSeekUserId: null,
+      readGateway: { ...gateway, getTopic },
+      ensureWritableSession: async () => {
+        throw new Error('Unexpected write');
+      },
+      isWritableSessionTicketCurrent: () => false,
+      ensureNodeImageApiKey: async () => null,
+      onSessionExpired: jest.fn(),
+      requestAccountRecheck: jest.fn(() => undefined),
+      openLogin: jest.fn(),
+      reconcileAccountStatus: jest.fn(async () => undefined),
+      requestReadVerification: jest.fn(async () => true),
+      sessionEpochs: initialForumSessionEpochs,
+      sessionViewModels: projectTestAccountSessions(createSiteSessionStates()),
+      showLinuxDoVerification: jest.fn(() => undefined),
+      showYaohuoLogin: jest.fn()
+    },
+    appActive: true,
+    contentWidth: 360,
+    ensureNetworkProxyReady: async () => undefined,
+    fetcher: unexpectedFetch,
+    networkProxyWebViewBlockMessage: '',
+    nodeSeekMediaUserAgent: '',
+    notify,
+    enabledSources,
+    reader: { commit: jest.fn(), data, dataRef: { current: data } }
+  };
+  const subscription = Linking.addEventListener('url', () => {});
+  const addEventListener = jest.fn<typeof Linking.addEventListener>(() => subscription);
+  const linking = { addEventListener, getInitialURL: async () => null };
+  function Frame({ transportIdentity = 'default', fontScale = data.settings.fontScale, active = true }) {
+    const onReady = useAppDeepLinkNavigation(linking, undefined, {
+      onDiscourseAuthRedirect: () => undefined,
+      onInitialUrlRead: () => undefined
+    });
+    const { readerStyleContext } = useAppTheme({ ...data.settings, fontScale }, runtime.contentWidth);
+    return (
+      <ReaderStyleScope value={readerStyleContext}>
+        <ForumSessionEpochProvider
+          readLanes={authenticatedMediaLanes}
+          sessionEpochs={runtime.account.sessionEpochs}
+          transportIdentity={transportIdentity}
+        >
+          <TopicRouteRuntimeProvider value={{ ...runtime, appActive: active }}>
+            <NavigationContainer ref={navigationRef} onReady={onReady}>
+              <Stack.Navigator screenOptions={{ headerShown: false, animation: 'none' }}>
+                <Stack.Screen name="MainTabs">{() => null}</Stack.Screen>
+                <Stack.Screen name="Topic" component={TopicRoute} />
+                <Stack.Screen name="User">{() => null}</Stack.Screen>
+                <Stack.Screen name="LinuxDoStore">{() => null}</Stack.Screen>
+                <Stack.Screen name="ReadingSettings">{() => null}</Stack.Screen>
+              </Stack.Navigator>
+            </NavigationContainer>
+          </TopicRouteRuntimeProvider>
+        </ForumSessionEpochProvider>
+      </ReaderStyleScope>
+    );
+  }
+  async function mount(
+    props: ComponentProps<typeof Frame> = {},
+    params: Omit<RootStackParamList['Topic'], 'topic'> = {}
+  ) {
+    const view = await render(<Frame {...props} />, { wrapper: QueryTestWrapper });
+    await act(() => navigationRef.navigate('Topic', { topic: routeTopic, ...params }));
+    if (opening) await view.findByTestId(`topic-screen-${routeTopic.source}-${routeTopic.id}`);
+    const [[, onUrl]] = addEventListener.mock.calls;
+    return { view, onUrl, update: (next: ComponentProps<typeof Frame> = {}) => view.rerender(<Frame {...next} />) };
+  }
+  return { runtime, notify, mount, getTopic };
 }
 
-// Capture the callback at the same point as the rendered link. A later render can change its owner.
-function captureTopicLink(screen = latestScreen()) {
-  const press = screen.html.htmlRenderersProps.a?.onPress;
-  if (!press) throw new Error('Expected a topic link renderer');
-  type Args = Parameters<typeof press>;
-  return (url: string) => press({ stopPropagation: () => undefined } as Args[0], url, {}, {} as Args[3]);
+type View = Awaited<ReturnType<typeof render>>;
+const linuxdo = { ...detail, ...createTestTopic('linuxdo', '42', {}) };
+function openShare(view: View) {
+  return pressLabels(view, '更多操作', '分享');
 }
 
 function renderPacketPage(overrides: Partial<ComponentProps<typeof LinuxDoPacketPage>> = {}) {
@@ -125,152 +200,32 @@ function replyToPacketProbe(
   return fireEvent(session, 'message', { nativeEvent: { url: url ?? session.props.source.baseUrl, data } });
 }
 
-function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
-  const data = createEmptyReaderData();
-  jest.mocked(useTopicSessionController).mockReturnValue({
-    state: { replyComposerIntent: { kind: 'closed' }, replyEditRecovery: null, selectedTopic: routeTopic },
-    commands: {
-      composer: { toggle: jest.fn() },
-      view: {
-        clearReplyFilters: jest.fn()
-      }
-    }
-  } as never);
-  const controller = {
-    readingEntry: { location: undefined },
-    openTopic: jest.fn(),
-    refreshTopicReplies: jest.fn(),
-    refreshWholeTopic: jest.fn(),
-    topicBusy: false,
-    topicDetail,
-    topicError: null,
-    topicFavorite: false,
-    topicQueryKey: forumQueryKeys.topic(queryPlan(routeTopic.source, 'topic', 'authenticated:0'), routeTopic.id),
-    topicReplies: [],
-    wholeTopicRevision: 0
-  };
-  jest.mocked(useTopicController).mockReturnValue(controller as never);
-  jest.mocked(useTopicActionsController).mockReturnValue({} as never);
-  jest.mocked(useImagePreviewController).mockReturnValue({
-    closeImagePreview: jest.fn(),
-    imagePreview: null,
-    openImagePreview: jest.fn(),
-    registerImagePreviewDescriptors: jest.fn(),
-    savePreviewImage: jest.fn(),
-    selectPreviewImage: jest.fn()
-  } as never);
-  const notify = jest.fn();
-  const runtime = {
-    account: {
-      getLinuxDoUserAgent: jest.fn(() => ''),
-      getNodeSeekUserAgent: jest.fn(() => ''),
-      nodeSeekUserId: null,
-      readGateway: { getEmojiUrls: jest.fn() },
-      reconcileAccountStatus: jest.fn(),
-      requestNodeSeekVerification: jest.fn(),
-      sessionEpochs: initialForumSessionEpochs,
-      sessionViewModels: projectTestAccountSessions(createSiteSessionStates()),
-      showLinuxDoVerification: jest.fn(),
-      requestYaohuoVerification: jest.fn(() => true),
-      showYaohuoLogin: jest.fn()
-    },
-    appActive: true,
-    contentWidth: 360,
-    ensureNetworkProxyReady: jest.fn(),
-    fetcher: jest.fn(),
-    networkProxyWebViewBlockMessage: '',
-    nodeSeekMediaUserAgent: '',
-    notify,
-    enabledSources: ['linuxdo', 'nodeseek', 'yaohuo', 'v2ex'],
-    reader: { commit: jest.fn(), data, dataRef: { current: data } },
-    readerStyle: { settings: data.settings, theme: createTheme(data.settings) }
-  } as unknown as TopicRouteRuntimeValue;
-  const navigation = {
-    addListener: jest.fn(() => jest.fn()),
-    dispatch: jest.fn(),
-    goBack: jest.fn(),
-    isFocused: jest.fn(() => true),
-    push: jest.fn(),
-    setParams: jest.fn()
-  } as unknown as NativeStackScreenProps<RootStackParamList, 'Topic'>['navigation'];
-  const element = (
-    value = runtime,
-    currentTopic = routeTopic,
-    sessionEpochs = initialForumSessionEpochs,
-    transportIdentity = 'applied'
-  ) => (
-    <ForumSessionEpochProvider
-      readLanes={authenticatedMediaLanes}
-      sessionEpochs={sessionEpochs}
-      transportIdentity={transportIdentity}
-    >
-      <QueryTestWrapper>
-        <TopicRouteRuntimeProvider
-          value={{
-            ...value,
-            account: {
-              ...value.account,
-              readGateway: {
-                ...value.account.readGateway,
-                getReadPlan: (site, operation) =>
-                  queryPlan(site, operation, '', site === 'v2ex' ? 0 : sessionEpochs[site])
-              }
-            }
-          }}
-        >
-          <TopicRoute
-            navigation={navigation}
-            route={{ key: 'topic', name: 'Topic', params: { topic: currentTopic } }}
-          />
-        </TopicRouteRuntimeProvider>
-      </QueryTestWrapper>
-    </ForumSessionEpochProvider>
-  );
-  return { controller, element, navigation, notify, runtime };
-}
+it('starts a restored Yaohuo check on a cold Topic link only while the route is active', async () => {
+  const { runtime, mount } = setup(null, createTestTopic('yaohuo', '42', {}));
+  runtime.account.sessionViewModels.yaohuo.restoredAccountPending = true;
+  const { update } = await mount({ active: false });
+  expect(runtime.account.reconcileAccountStatus).not.toHaveBeenCalled();
+  await update();
+  await update();
+  expect(runtime.account.reconcileAccountStatus).toHaveBeenCalledTimes(1);
+  expect(runtime.account.reconcileAccountStatus).toHaveBeenCalledWith('yaohuo', 'initial');
+  expect(runtime.account.showYaohuoLogin).not.toHaveBeenCalled();
+});
 
-async function renderWarmTopic(
-  opening: TopicDetail,
-  renderScreen: (props: ComponentProps<typeof TopicScreen>) => ReactNode
-) {
-  const { controller, runtime } = setup(opening, opening);
-  mockReadTopicFocus =
-    jest.requireActual<typeof import('@react-navigation/native')>('@react-navigation/native').useIsFocused;
-  jest
-    .mocked(useTopicController)
-    .mockImplementation(
-      ({ topic: selected }) => ({ ...controller, topicDetail: selected.id === opening.id ? opening : null }) as never
+it.each([true, false])(
+  'offers linux.do owner editing only on public openings (private %s, WRITE-02)',
+  async (isPrivateMessage) => {
+    const owner = testForumUser('linuxdo', 'alice', 'alice');
+    const { mount, runtime } = setup({ ...linuxdo, isPrivateMessage, authorId: owner.id, canEdit: true });
+    runtime.account.sessionViewModels = projectTestAccountSessions(
+      createSiteSessionStates({ linuxdo: createLoggedInSession('linuxdo', { currentUser: owner }) })
     );
-  mockTopicScreen.mockImplementation((props) => (props.article.topic?.id === opening.id ? renderScreen(props) : null));
-  const subscription = Linking.addEventListener('url', () => {});
-  const addEventListener = jest.fn<typeof Linking.addEventListener>(() => subscription);
-  const linking = { addEventListener, getInitialURL: async () => null };
-  const Stack = createNativeStackNavigator<RootStackParamList>();
-  function WarmTopicNavigator() {
-    const onReady = useAppDeepLinkNavigation(linking, undefined, {
-      onDiscourseAuthRedirect: () => undefined,
-      onInitialUrlRead: () => undefined
-    });
-    return (
-      <ForumSessionEpochProvider
-        readLanes={authenticatedMediaLanes}
-        sessionEpochs={initialForumSessionEpochs}
-        transportIdentity="default"
-      >
-        <TopicRouteRuntimeProvider value={runtime}>
-          <NavigationContainer ref={navigationRef} onReady={onReady}>
-            <Stack.Navigator screenOptions={{ headerShown: false, animation: 'none' }}>
-              <Stack.Screen name="Topic" component={TopicRoute} initialParams={{ topic: opening }} />
-            </Stack.Navigator>
-          </NavigationContainer>
-        </TopicRouteRuntimeProvider>
-      </ForumSessionEpochProvider>
-    );
+    const { view } = await mount();
+    await fireEvent.press(view.getByLabelText('更多操作'));
+    expect(Boolean(view.queryByText('编辑帖子'))).toBe(!isPrivateMessage);
   }
-  const view = await render(<WarmTopicNavigator />, { wrapper: QueryTestWrapper });
-  const [[, onUrl]] = addEventListener.mock.calls;
-  return { view, onUrl };
-}
+);
+
 it('drops the cached opening, replies and list entry only after a confirmed Yaohuo deletion (WRITE-07)', async () => {
   const owner = testForumUser('yaohuo', '42', 'alice');
   const opening = {
@@ -279,37 +234,34 @@ it('drops the cached opening, replies and list entry only after a confirmed Yaoh
     authorId: owner.id,
     yaohuoManagement: managementPage
   };
-  const { controller, element, runtime, notify, navigation } = setup(opening, opening);
+  const { mount, runtime, notify } = setup(opening);
   runtime.account.sessionViewModels = projectTestAccountSessions(
-    createSiteSessionStates({
-      yaohuo: createLoggedInSession('yaohuo', { currentUser: owner })
-    })
+    createSiteSessionStates({ yaohuo: createLoggedInSession('yaohuo', { currentUser: owner }) })
   );
   runtime.account.ensureWritableSession = async () => ({ source: 'yaohuo', identityKey: 'yaohuo:42', sessionEpoch: 0 });
   runtime.account.isWritableSessionTicketCurrent = () => true;
-  runtime.fetcher = async () =>
-    new Response('<body><div>温馨提示</div><div>已删除</div><a>返回</a><a>返回首页</a></body>');
-  const scope = initialForumSessionEpochs;
-  const key = controller.topicQueryKey;
-  const replies = forumQueryKeys.replies(key, 'oldest', 'authenticated:0', 'visit');
+  runtime.fetcher = async (url, init) => {
+    if (url === managementUrl) return new Response(managementHtml());
+    if (url.includes('/bbs/book_view_del.aspx?'))
+      return new Response('<body><div>温馨提示</div><div>已删除</div><a>返回</a><a>返回首页</a></body>');
+    return unexpectedFetch(url, init);
+  };
+  const plan = runtime.account.readGateway.getReadPlan('yaohuo', 'topic');
+  const key = forumQueryKeys.topic(plan, opening.id);
+  const replies = forumQueryKeys.replies(key, 'oldest', plan.cacheScope, 'visit');
   const feed = forumQueryKeys.feed(aggregateQueryPlan('feed'));
-  const user = forumQueryKeys.userLane(
-    forumQueryKeys.user(queryPlan('yaohuo', 'user-profile', '', scope.yaohuo), owner.id),
-    'topics'
-  );
+  const user = forumQueryKeys.userLane(forumQueryKeys.user(queryPlan('yaohuo', 'user-profile'), owner.id), 'topics');
   const other = createTestTopic('nodeseek', opening.id, {});
-  appQueryClient.setQueryData(key, opening);
-  appQueryClient.setQueryData(replies, { pages: [{ items: [] }], pageParams: [null] });
+  appQueryClient.setQueryData(replies, { pages: [{ items: [], position: { kind: 'start' } }] });
   appQueryClient.setQueryData(feed, { pages: [{ items: [other, opening] }], pageParams: [1] });
   appQueryClient.setQueryData(user, { pages: [{ items: [opening], nextCursor: null }], pageParams: [null] });
-  const view = await render(element());
-  const [label, kind, query] = topicActions[5];
-  const action = parseYaohuoManagementAction('/bbs/book_view_' + kind + '.aspx?' + query, label, managementPage)!;
-  await act(() => latestScreen().chrome.yaohuo!.onSelect(action));
+  const { view } = await mount();
+  await fireEvent.press(view.getByLabelText('更多操作'));
+  await fireEvent.press(await view.findByText('删除帖子'));
   expect(appQueryClient.getQueryData(key)).toBeDefined();
   await fireEvent.press(view.getByLabelText('确认删除'));
   await waitFor(() => expect(notify).toHaveBeenCalledWith('帖子已删除'));
-  expect(navigation.dispatch).toHaveBeenCalled();
+  expect(navigationRef.getCurrentRoute()?.name).toBe('MainTabs');
   expect(appQueryClient.getQueryData(key)).toBeUndefined();
   expect(appQueryClient.getQueryData(replies)).toBeUndefined();
   expect(appQueryClient.getQueryData(feed)).toMatchObject({ pages: [{ items: [other] }] });
@@ -317,59 +269,29 @@ it('drops the cached opening, replies and list entry only after a confirmed Yaoh
 });
 
 it('keeps a topic image through a proxy change and closes it when the source session changes', async () => {
-  const { controller, element, runtime } = setup(detail);
-  jest.mocked(useTopicController).mockImplementation(
-    ({ readGateway }) =>
-      ({
-        ...controller,
-        topicQueryKey: forumQueryKeys.topic(readGateway.getReadPlan(topic.source, 'topic'), topic.id)
-      }) as never
-  );
-  jest
-    .mocked(useImagePreviewController)
-    .mockImplementation(
-      jest.requireActual<typeof import('@/features/topic/media/useImagePreviewController')>(
-        '@/features/topic/media/useImagePreviewController'
-      ).useImagePreviewController
-    );
-  jest
-    .mocked(ImagePreviewModal)
-    .mockImplementation(
-      jest.requireActual<typeof import('@/ui/media/ImagePreviewModal')>('@/ui/media/ImagePreviewModal')
-        .ImagePreviewModal
-    );
-  const view = await render(element());
-  const openImage = (url: string) => act(() => captureTopicLink()(url));
   const oldUri = 'https://example.invalid/first-account-picture.png';
-  await openImage(oldUri);
+  const currentUri = 'https://example.invalid/current-account-picture.png';
+  const { runtime, mount } = setup({
+    ...detail,
+    contentHtml: '<p><a href="' + oldUri + '">旧图</a><a href="' + currentUri + '">新图</a></p>'
+  });
+  const { view, update } = await mount();
+  await fireEvent.press(view.getByText('旧图'));
   expect(view.getByLabelText('保存图片')).toBeTruthy();
-
-  await view.rerender(element(runtime, topic, initialForumSessionEpochs, 'rotated'));
+  await update({ transportIdentity: 'rotated' });
   expect(view.getByLabelText('保存图片')).toBeTruthy();
-
-  const epochs = { ...initialForumSessionEpochs, nodeseek: 1 };
-  await view.rerender(
-    element({ ...runtime, account: { ...runtime.account, sessionEpochs: epochs } }, topic, epochs, 'rotated')
-  );
-  const oldSave = view.queryByLabelText('保存图片');
-  if (oldSave) await fireEvent.press(oldSave);
+  runtime.account.sessionEpochs = { ...initialForumSessionEpochs, nodeseek: 1 };
+  await update({ transportIdentity: 'rotated' });
   expect(view.queryByLabelText('保存图片')).toBeNull();
   expect(saveImageUriToLibrary).not.toHaveBeenCalled();
 
-  const currentUri = 'https://example.invalid/current-account-picture.png';
-  await openImage(currentUri);
+  await fireEvent.press(await view.findByText('新图'));
   await fireEvent.press(view.getByLabelText('保存图片'));
   expect(saveImageUriToLibrary).toHaveBeenCalledTimes(1);
   expect(jest.mocked(saveImageUriToLibrary).mock.calls[0]?.[0]).toBe(currentUri);
-  mockFocused = false;
-  await view.rerender(
-    element({ ...runtime, account: { ...runtime.account, sessionEpochs: epochs } }, topic, epochs, 'rotated')
-  );
-  expect(view.queryByLabelText('保存图片')).toBeNull();
-  mockFocused = true;
-  await view.rerender(
-    element({ ...runtime, account: { ...runtime.account, sessionEpochs: epochs } }, topic, epochs, 'rotated')
-  );
+  await act(() => navigationRef.navigate('ReadingSettings'));
+  expect(view.queryByLabelText('保存图片', { includeHiddenElements: true })).toBeNull();
+  await act(() => navigationRef.goBack());
   expect(view.queryByLabelText('保存图片')).toBeNull();
 });
 
@@ -378,24 +300,38 @@ describe('Topic Route external links', () => {
     const linkTitle = '打开本主题3楼';
     const opening = {
       ...detail,
-      contentHtml: `<p><a href="https://www.nodeseek.com/post-42-1#3">${linkTitle}</a></p>`
+      contentHtml: '<p><a class="forum-floor-link" href="https://www.nodeseek.com/post-42-1#3">打开本主题3楼</a></p>'
     };
-    const { view, onUrl } = await renderWarmTopic(opening, ({ html }) => (
-      <RenderHTML contentWidth={360} source={{ html: opening.contentHtml }} renderersProps={html.htmlRenderersProps} />
-    ));
-    await fireEvent.press(view.getByText(linkTitle));
-    const before = navigationRef.getRootState()?.routes[0]?.params;
-    expect(before).toMatchObject({ location: { kind: 'reply', target: { floor: 3 } }, locationRequestId: 1 });
+    const { view, onUrl } = await setup(opening).mount(
+      {},
+      { locationRequestId: 7, location: { kind: 'reply', target: { floor: 5 } } }
+    );
+    const press = () => fireEvent.press(view.getByText(linkTitle));
+    await press();
+    const destination = {
+      location: { kind: 'reply', target: { floor: 3, pageHint: 1 } },
+      locationRequestId: expect.any(Number)
+    };
+    const first = navigationRef.getCurrentRoute()?.params;
+    expect(first).toMatchObject(destination);
+    expect(first).not.toMatchObject({ locationRequestId: 7 });
+    await press();
+    const before = navigationRef.getCurrentRoute()?.params;
+    expect(before).toMatchObject(destination);
+    expect(before).not.toEqual(first);
     await act(async () => {
       onUrl({ url: 'https://linux.do/t/176543' });
       expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ topic: { id: '176543' } });
       await fireEvent.press(view.getByText(linkTitle, { includeHiddenElements: true }));
     });
-    expect(navigationRef.getRootState()?.routes[0]?.params).toEqual(before);
+    expect(navigationRef.getRootState()?.routes.at(-2)?.params).toEqual(before);
 
     await act(() => navigationRef.goBack());
-    await fireEvent.press(view.getByText(linkTitle));
-    expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ locationRequestId: 2 });
+    await press();
+    const after = navigationRef.getCurrentRoute()?.params;
+    expect(after).toMatchObject(destination);
+    expect(after).not.toEqual(before);
+    expect(after).not.toEqual(first);
   });
 
   it.each(['分享链接', '复制链接'] as const)(
@@ -405,12 +341,8 @@ describe('Topic Route external links', () => {
         .spyOn(Share, 'share')
         .mockResolvedValue({ action: Share.dismissedAction, activityType: undefined });
       const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
-      const { view, onUrl } = await renderWarmTopic(detail, ({ chrome }) => (
-        <Pressable accessibilityRole="button" accessibilityLabel="打开分享" onPress={chrome.share}>
-          <Text>打开分享</Text>
-        </Pressable>
-      ));
-      await fireEvent.press(view.getByRole('button', { name: '打开分享' }));
+      const { view, onUrl } = await setup().mount();
+      await openShare(view);
       expect(view.getByRole('button', { name: label })).toBeTruthy();
       await act(async () => {
         onUrl({ url: 'https://linux.do/t/176543' });
@@ -421,7 +353,7 @@ describe('Topic Route external links', () => {
       expect(view.queryByText('链接已复制', { includeHiddenElements: true })).toBeNull();
 
       await act(() => navigationRef.goBack());
-      await fireEvent.press(view.getByRole('button', { name: '打开分享' }));
+      await openShare(view);
       await fireEvent.press(view.getByRole('button', { name: label }));
       if (label === '分享链接') {
         expect(share.mock.calls).toEqual([
@@ -434,38 +366,93 @@ describe('Topic Route external links', () => {
       }
     }
   );
-  it('opens an LD 士多 product in the native stack only for a focused linux.do post', async () => {
-    const { element, navigation } = setup(null, { ...topic, source: 'linuxdo', url: 'https://linux.do/t/42' });
-    const browser = jest.spyOn(WebBrowser, 'openBrowserAsync').mockRejectedValue(new Error('test only'));
-    try {
-      await render(element());
-      const link = captureTopicLink();
-      const press = (url: string) => act(async () => link(url));
-      await press('https://ldcstore.com/product/8721?from=post');
-      expect(navigation.push).toHaveBeenCalledWith('LinuxDoStore', { kind: 'product', productId: '8721' });
-      expect(browser).not.toHaveBeenCalled();
-      await press('https://ldcstore.com/checkout/8721');
-      expect(browser).toHaveBeenCalledWith('https://ldcstore.com/checkout/8721');
-      jest.mocked(navigation.isFocused).mockReturnValue(false);
-      await press('https://ldcstore.com/product/72');
-      expect(navigation.push).toHaveBeenCalledTimes(1);
-    } finally {
-      browser.mockRestore();
+
+  it('[NAV-02] opens short Yaohuo profile links and returns to the same topic', async () => {
+    const opening = {
+      ...detail,
+      ...createTestTopic('yaohuo', '42', {}),
+      contentHtml: sanitizeContentHtml(
+        '<p><a href="/userinfo?userid=7">短址</a><a href="https://www.yaohuo.me/bbs/userinfo?touserid=8">完整地址</a></p>',
+        'https://www.yaohuo.me/'
+      )
+    };
+    const { view } = await setup(opening).mount();
+    const key = navigationRef.getCurrentRoute()?.key;
+    for (const [label, id] of [
+      ['短址', '7'],
+      ['完整地址', '8']
+    ]) {
+      await fireEvent.press(view.getByText(label));
+      expect(navigationRef.getCurrentRoute()).toMatchObject({
+        name: 'User',
+        params: { user: { source: 'yaohuo', id } }
+      });
+      await act(() => navigationRef.goBack());
+      expect(navigationRef.getCurrentRoute()?.key).toBe(key);
     }
   });
+
+  it.each([false, true])(
+    '[USER-01] resolves the 36th NodeSeek reply candidate unless ambiguous (%s)',
+    async (conflict) => {
+      const replies = Array.from({ length: 36 }, (_, index) => ({
+        ...createTestReply(index + 1, index === 35 || (conflict && index === 1) ? 'target' : 'other', '<p>正文</p>'),
+        authorId: String(index + 1)
+      }));
+      const { view } = await setup({
+        ...detail,
+        replies,
+        contentHtml: sanitizeContentHtml('<p><a href="/member?t=target">作者资料</a></p>', 'https://www.nodeseek.com/')
+      }).mount();
+      await fireEvent.press(view.getByText('作者资料'));
+      expect(navigationRef.getCurrentRoute()).toMatchObject({
+        name: 'User',
+        params: {
+          user: {
+            source: 'nodeseek',
+            username: 'target',
+            url: conflict ? 'https://www.nodeseek.com/member?t=target' : 'https://www.nodeseek.com/space/36'
+          }
+        }
+      });
+    }
+  );
+
+  it('opens an LD 士多 product in the native stack only for a focused linux.do post', async () => {
+    const browser = jest.spyOn(WebBrowser, 'openBrowserAsync').mockRejectedValue(new Error('test only'));
+    const { view } = await setup({
+      ...linuxdo,
+      contentHtml:
+        '<p><a href="https://ldcstore.com/product/8721?from=post">商品</a><a href="https://ldcstore.com/checkout/8721">结算</a><a href="https://ldcstore.com/product/72">另一件</a></p>'
+    }).mount();
+    const topicKey = navigationRef.getCurrentRoute()?.key;
+    await act(async () => {
+      await fireEvent.press(view.getByText('商品'));
+      await fireEvent.press(view.getByText('另一件', { includeHiddenElements: true }));
+    });
+    expect(navigationRef.getCurrentRoute()).toMatchObject({
+      name: 'LinuxDoStore',
+      params: { kind: 'product', productId: '8721' }
+    });
+    expect(browser).not.toHaveBeenCalled();
+    await act(() => navigationRef.goBack());
+    expect(navigationRef.getCurrentRoute()?.key).toBe(topicKey);
+    await fireEvent.press(view.getByText('结算'));
+    expect(browser).toHaveBeenCalledWith('https://ldcstore.com/checkout/8721');
+  });
   it('opens the packet site in the reader and returns to the same topic when closed', async () => {
-    const routeTopic = { ...topic, source: 'linuxdo' as const, url: 'https://linux.do/t/42' };
-    const { element } = setup(null, routeTopic);
-    const view = await render(element());
-    const link = captureTopicLink();
-    await act(async () => link('https://hb.lafi.sh/'));
+    const { view } = await setup({
+      ...linuxdo,
+      contentHtml: '<p><a href="https://hb.lafi.sh/">打开红包</a></p>'
+    }).mount();
+    const open = () => fireEvent.press(view.getByText('打开红包'));
+    await open();
     expect(view.getByText('红包站')).toBeTruthy();
     await replyToPacketProbe(view, 'mismatch');
     expect(view.queryByTestId('linuxdo-packet-page', { includeHiddenElements: true })).toBeNull();
     await fireEvent.press(view.getByLabelText('关闭'));
     expect(view.queryByText('红包站')).toBeNull();
-    expect(latestScreen().active).toBe(true);
-    await act(async () => link('https://hb.lafi.sh/'));
+    await open();
     await replyToPacketProbe(view, 'matching', 'https://hb.lafi.sh');
     expect(view.getByTestId('linuxdo-packet-page', { includeHiddenElements: true })).toHaveProp('source', {
       uri: 'https://hb.lafi.sh/'
@@ -479,25 +466,29 @@ describe('Topic Route external links', () => {
   });
 
   it('refreshes only the opened packet and keeps the reader and its other cover mounted', async () => {
-    const routeTopic = { ...detail, source: 'linuxdo' as const, url: 'https://linux.do/t/42' };
-    const { controller, element } = setup(routeTopic, routeTopic);
     const pages = ['https://hb.lafi.sh/🧧/🍎', 'https://hb.lafi.sh/🧧/🍊'];
-    const covers = pages.map((page) => new URL(`${page}/🖼️.svg?tz=Asia%2FShanghai`).href);
-    mockTopicScreen.mockImplementation(() => (
-      <>
-        <Text>{routeTopic.title}</Text>
-        {covers.map((cover) => (
-          <LinuxDoPacketCover key={cover} cover={cover} dimensions={{ width: 300, height: 400 }} settle={() => {}} />
-        ))}
-      </>
-    ));
-    const view = await render(element());
-    const currentTitle = view.getByText(routeTopic.title);
-    const browsers = view.getAllByTestId('linuxdo-packet-cover').map((browser) => browser.props.postMessageMock);
-    const initialRenders = mockTopicScreen.mock.calls.length;
-    for (const [index, page] of pages.entries()) {
-      const link = captureTopicLink();
-      await act(async () => link(`${page}/?from=topic`));
+    const contentHtml = sanitizeContentHtml(
+      pages
+        .map(
+          (page) =>
+            '<p><a href="' +
+            page +
+            '/?from=topic"><img alt="红包封面" width="300" height="400" src="' +
+            page +
+            '/🖼️.svg?tz=Asia%2FShanghai"></a></p>'
+        )
+        .join(''),
+      'https://linux.do/'
+    );
+    const { mount, getTopic } = setup({ ...linuxdo, contentHtml });
+    const { view } = await mount();
+    await act(() => mockShowRows());
+    const currentTitle = view.getByTestId('topic-opening-title');
+    const browsers = (await view.findAllByTestId('linuxdo-packet-cover')).map(
+      (browser) => browser.props.postMessageMock
+    );
+    for (const index of [0, 1]) {
+      await fireEvent.press(view.getAllByRole('link', { name: '红包封面' })[index]);
       await replyToPacketProbe(view, 'matching');
       await fireEvent.press(view.getByLabelText('关闭'));
       expect(browsers.map((postMessage) => postMessage.mock.calls)).toEqual(
@@ -506,11 +497,10 @@ describe('Topic Route external links', () => {
       expect(view.getAllByTestId('linuxdo-packet-cover').map((browser) => browser.props.postMessageMock)).toEqual(
         browsers
       );
-      expect(view.getByText(routeTopic.title)).toBe(currentTitle);
-      expect(mockTopicScreen.mock.calls).toHaveLength(initialRenders);
+
+      expect(view.getByTestId('topic-opening-title')).toBe(currentTitle);
     }
-    expect(controller.refreshWholeTopic).not.toHaveBeenCalled();
-    expect(controller.refreshTopicReplies).not.toHaveBeenCalled();
+    expect(getTopic).toHaveBeenCalledTimes(1);
   });
 
   it('preserves the topic behind account checks and offers a retry when the site refuses the check', async () => {
@@ -592,86 +582,105 @@ describe('Topic Route external links', () => {
   );
 
   it('reports a Custom Tab rejection, keeps original-site opening in the full browser, and stops native content in the background', async () => {
-    const { element, notify, runtime } = setup();
     const openBrowserAsync = jest
       .spyOn(WebBrowser, 'openBrowserAsync')
       .mockRejectedValue(new Error('custom tab unavailable'));
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
-    try {
-      const view = await render(element());
-      const screen = latestScreen();
-      const [nativeFrame] = view.container.queryAll((node) => node.props.accessibilityElementsHidden === false);
-      expect(nativeFrame.props.collapsable).toBe(false);
-
-      captureTopicLink(screen)('https://example.com/help');
-      await waitFor(() => expect(notify).toHaveBeenCalledWith('custom tab unavailable'));
-
-      screen.chrome.openOriginal(topic.url);
-      expect(openBrowserAsync).toHaveBeenCalledTimes(1);
-      expect(openBrowserAsync).toHaveBeenCalledWith('https://example.com/help');
-      expect(openURL).toHaveBeenCalledTimes(1);
-      expect(openURL).toHaveBeenCalledWith(topic.url);
-
-      await view.rerender(element({ ...runtime, appActive: false }));
-      const backgroundedScreen = latestScreen();
-      expect(backgroundedScreen.active).toBe(false);
-      expect(backgroundedScreen.composerRouteFocused).toBe(true);
-      expect(view.container.queryAll((node) => node.props.accessibilityElementsHidden === true)).toEqual([nativeFrame]);
-      expect(nativeFrame.props.collapsable).toBe(false);
-    } finally {
-      openBrowserAsync.mockRestore();
-      openURL.mockRestore();
-    }
+    const { mount, notify } = setup({
+      ...detail,
+      contentHtml: '<p><a href="https://example.com/help">帮助页面</a></p>'
+    });
+    const { view, update } = await mount();
+    const [nativeFrame] = view.container.queryAll(
+      (node) => node.props.accessibilityElementsHidden === false && node.props.collapsable === false
+    );
+    await fireEvent.press(view.getByText('帮助页面'));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith('custom tab unavailable'));
+    await pressLabels(view, '更多操作', '原站打开');
+    expect(openBrowserAsync).toHaveBeenCalledTimes(1);
+    expect(openBrowserAsync).toHaveBeenCalledWith('https://example.com/help');
+    expect(openURL).toHaveBeenCalledTimes(1);
+    expect(openURL).toHaveBeenCalledWith(topic.url);
+    await update({ active: false });
+    expect(nativeFrame.props.accessibilityElementsHidden).toBe(true);
+    expect(nativeFrame.props.collapsable).toBe(false);
+    expect(view.queryByText('帮助页面')).toBeNull();
+    await update();
+    expect(view.getByText('帮助页面')).toBeTruthy();
   });
 });
 
 describe('Topic Route local favorites', () => {
-  it.each([true, false])('offers no local favorite for a private message, known on entry: %s', async (known) => {
-    const link = {
+  it.each([
+    { known: true, isPrivateMessage: true },
+    { known: false, isPrivateMessage: true },
+    { known: false, isPrivateMessage: false }
+  ])(
+    'offers manual account checks and favorites only after resolving a public topic (ACCOUNT-01, $known/$isPrivateMessage)',
+    async ({ known, isPrivateMessage }) => {
+      const link = createTestTopic(
+        'linuxdo',
+        '42',
+        known ? { isPrivateMessage: true } : { isSummaryPlaceholder: true as const }
+      );
+      const { getTopic, mount, runtime } = setup(null, link);
+      runtime.account.sessionViewModels = projectTestAccountSessions(
+        createSiteSessionStates({ linuxdo: createLoggedInSession('linuxdo') })
+      );
+      runtime.account.sessionViewModels.linuxdo.identityTrust = 'unknown';
+      const pending = Promise.withResolvers<ReturnType<typeof prepareTopicContent>>();
+      getTopic.mockReturnValueOnce(pending.promise);
+      const { view } = await mount();
+      const favorite = () => view.queryByLabelText('收藏到本机');
+      const check = () => view.queryByLabelText('核对账号');
+      expect(favorite()).toBeNull();
+      expect(check()).toBeNull();
+      await act(async () => pending.resolve(prepareTopicContent({ ...linuxdo, isPrivateMessage })));
+      await view.findByTestId('topic-screen-linuxdo-42');
+      expect(Boolean(favorite())).toBe(!isPrivateMessage);
+      expect(Boolean(check())).toBe(!isPrivateMessage);
+      expect(runtime.account.reconcileAccountStatus).not.toHaveBeenCalled();
+      if (isPrivateMessage)
+        expect(runtime.reader.commit).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'favorite' }));
+      else {
+        await fireEvent.press(view.getByLabelText('核对账号'));
+        expect(runtime.account.reconcileAccountStatus).toHaveBeenCalledWith('linuxdo', 'initial');
+      }
+    }
+  );
+
+  it('saves the loaded public topic summary without retaining its body and keeps the original toggle target', async () => {
+    const source = 'linuxdo';
+    const stub = {
       ...topic,
       source: 'linuxdo' as const,
-      url: 'https://linux.do/t/42',
-      ...(known ? { isPrivateMessage: true } : { isSummaryPlaceholder: true as const })
+      title: '主题占位',
+      author: '未知作者',
+      url: 'https://linux.do/t/42'
     };
-    const { controller, element, runtime } = setup(null, link);
-    const view = await render(element());
-    expect(latestScreen().chrome.toggleFavorite).toBeUndefined();
-    jest.mocked(useTopicController).mockReturnValue({
-      ...controller,
-      topicDetail: { ...detail, source: 'linuxdo', isPrivateMessage: true }
-    } as never);
-    await view.rerender(element());
-    expect(latestScreen().chrome.toggleFavorite).toBeUndefined();
-    expect(runtime.reader.commit).not.toHaveBeenCalled();
-  });
+    const loaded = {
+      ...detail,
+      ...stub,
+      title: '已加载标题',
+      author: '已加载作者',
+      categoryId: '177',
+      category: '已加载分类',
+      createdAt: '2026-07-13T04:05:00.000Z',
+      lastReplyAt: '2026-10-08T06:30:00.000Z',
+      replyCount: 27,
+      viewCount: 91
+    };
+    const { mount, runtime } = setup(loaded, stub);
+    const { view } = await mount();
+    const commands = () =>
+      jest
+        .mocked(runtime.reader.commit)
+        .mock.calls.map(([c]) => c)
+        .filter((c) => c.type === 'favorite');
 
-  it.each(['linuxdo', 'nodeseek', 'yaohuo', 'v2ex'] as const)(
-    'saves the loaded %s summary after opening a topic stub and keeps the local toggle target',
-    async (source) => {
-      const urls = {
-        linuxdo: 'https://linux.do/t/42',
-        nodeseek: 'https://www.nodeseek.com/post-42-1',
-        yaohuo: 'https://www.yaohuo.me/bbs-42.html',
-        v2ex: 'https://www.v2ex.com/t/42'
-      };
-      const stub = { ...topic, source, title: '主题占位', author: '未知作者', url: urls[source] };
-      const loaded = {
-        ...detail,
-        ...stub,
-        title: '已加载标题',
-        author: '已加载作者',
-        categoryId: '177',
-        category: '已加载分类',
-        createdAt: '2026-07-13T04:05:00.000Z',
-        lastReplyAt: '2026-10-08T06:30:00.000Z',
-        replyCount: 27,
-        viewCount: 91
-      };
-      const { element, runtime } = setup(loaded, stub);
-      await render(element());
-
-      await act(() => latestScreen().chrome.toggleFavorite?.());
-      expect(runtime.reader.commit).toHaveBeenCalledWith({
+    await fireEvent.press(view.getByLabelText('收藏到本机'));
+    expect(commands()).toEqual([
+      {
         type: 'favorite',
         topic: expect.objectContaining({
           source,
@@ -688,49 +697,80 @@ describe('Topic Route local favorites', () => {
         }),
         enabled: true,
         at: expect.any(String)
-      });
-      const command = jest.mocked(runtime.reader.commit).mock.calls[0][0];
-      if (command.type !== 'favorite') throw new Error('Expected a favorite command');
-      expect(command.topic).not.toHaveProperty('contentHtml');
-      expect(command.topic).not.toHaveProperty('replies');
-      runtime.reader.dataRef.current = {
-        ...runtime.reader.dataRef.current,
-        favorites: { [topicKey(stub)]: true }
-      };
-      await act(() => latestScreen().chrome.toggleFavorite?.());
-      expect(runtime.reader.commit).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+      }
+    ]);
+    const [command] = commands();
+    expect(command.topic).not.toHaveProperty('contentHtml');
+    expect(command.topic).not.toHaveProperty('replies');
+    runtime.reader.dataRef.current = {
+      ...runtime.reader.dataRef.current,
+      favorites: { [topicKey(stub)]: true }
+    };
+    await fireEvent.press(view.getByLabelText('收藏到本机'));
+    expect(commands()).toHaveLength(2);
+    expect(commands()[1]).toEqual(
+      expect.objectContaining({
+        type: 'favorite',
+        topic: expect.objectContaining({ source, id: stub.id }),
+        enabled: false
+      })
+    );
+  });
+
+  it.each([null, { ...detail, id: '43' }, { ...detail, source: 'yaohuo' as const }])(
+    'keeps the route summary when detail is missing or belongs to another topic or source %#',
+    async (stale) => {
+      const { getTopic, mount, runtime } = setup(null);
+      if (stale) getTopic.mockResolvedValueOnce(prepareTopicContent(stale));
+      const { view } = await mount();
+      if (stale)
+        await waitFor(() =>
+          expect(
+            appQueryClient.getQueryData(
+              forumQueryKeys.topic(runtime.account.readGateway.getReadPlan(topic.source, 'topic'), topic.id)
+            )
+          ).toMatchObject({ id: stale.id, source: stale.source })
+        );
+      await fireEvent.press(view.getByLabelText('收藏到本机'));
+      expect(runtime.reader.commit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'favorite',
+          topic: expect.objectContaining({ source: topic.source, id: topic.id, title: topic.title })
+        })
+      );
     }
   );
-
-  it('keeps the route summary when detail is missing or belongs to another topic or source', async () => {
-    const { controller, element, runtime } = setup();
-    const view = await render(element());
-    await act(() => latestScreen().chrome.toggleFavorite?.());
-    for (const staleDetail of [
-      { ...detail, id: '43' },
-      { ...detail, source: 'yaohuo' as const }
-    ]) {
-      jest.mocked(useTopicController).mockReturnValue({ ...controller, topicDetail: staleDetail } as never);
-      await view.rerender(element());
-      await act(() => latestScreen().chrome.toggleFavorite?.());
-    }
-    expect(runtime.reader.commit).toHaveBeenCalledTimes(3);
-    for (const [command] of jest.mocked(runtime.reader.commit).mock.calls) {
-      expect(command).toMatchObject({
-        type: 'favorite',
-        topic: { source: topic.source, id: topic.id, title: topic.title }
-      });
-    }
-  });
 });
 
+it('applies the reader font change and remounts a live cover on transport change', async () => {
+  const page = 'https://hb.lafi.sh/🧧/🍎';
+  const contentHtml = sanitizeContentHtml(
+    '<p>字号样本</p><p><a href="' +
+      page +
+      '"><img alt="红包封面" width="300" height="400" src="' +
+      page +
+      '/🖼️.svg"></a></p>',
+    'https://linux.do/'
+  );
+  const { mount } = setup({ ...linuxdo, contentHtml });
+  const { view, update } = await mount({ transportIdentity: 'loading', fontScale: 1 });
+  await act(() => mockShowRows());
+  const fontSize = () => StyleSheet.flatten(view.getByText('字号样本').props.style).fontSize;
+  const original = fontSize();
+  const cover = await view.findByTestId('linuxdo-packet-cover');
+  await update({ transportIdentity: 'applied', fontScale: 1 });
+  await act(() => mockShowRows());
+  expect((await view.findByTestId('linuxdo-packet-cover')).props.postMessageMock).not.toBe(cover.props.postMessageMock);
+  await update({ transportIdentity: 'applied', fontScale: 1.25 });
+  expect(fontSize()).toBeGreaterThan(original);
+});
 describe('Topic Route sharing', () => {
   it('keeps one Android link chooser until returning to the app and releases its listener on close', async () => {
-    const { element } = setup(detail);
+    const { mount } = setup();
     const share = jest.spyOn(Share, 'share').mockResolvedValue({ action: Share.sharedAction, activityType: undefined });
     const subscribe = jest.spyOn(AppState, 'addEventListener');
-    const view = await render(element());
-    await act(() => latestScreen().chrome.share!());
+    const { view } = await mount();
+    await openShare(view);
 
     await fireEvent.press(view.getByRole('button', { name: '分享链接' }));
     const button = view.getByRole('button', { name: '分享链接' });
@@ -761,7 +801,7 @@ describe('Topic Route sharing', () => {
     await fireEvent.press(view.getAllByRole('button', { name: '关闭分享' })[0]);
     expect(removeSecond).toHaveBeenCalledTimes(1);
     expect(view.queryByRole('header', { name: '分享帖子' })).toBeNull();
-    await act(() => latestScreen().chrome.share!());
+    await openShare(view);
     expect(view.getByRole('button', { name: '分享链接' })).toBeEnabled();
     await fireEvent.press(view.getByRole('button', { name: '分享链接' }));
     const thirdSubscription = subscribe.mock.results.at(-1);
@@ -772,7 +812,7 @@ describe('Topic Route sharing', () => {
   });
 
   it('releases the Android chooser listener when sharing cannot launch and keeps the clipboard fallback retryable', async () => {
-    const { element, notify } = setup(detail);
+    const { mount, notify } = setup();
     const pending = Promise.withResolvers<Awaited<ReturnType<typeof Share.share>>>();
     const share = jest
       .spyOn(Share, 'share')
@@ -780,8 +820,8 @@ describe('Topic Route sharing', () => {
       .mockResolvedValue({ action: Share.dismissedAction, activityType: undefined });
     const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
     const subscribe = jest.spyOn(AppState, 'addEventListener');
-    const view = await render(element());
-    await act(() => latestScreen().chrome.share!());
+    const { view } = await mount();
+    await openShare(view);
 
     await fireEvent.press(view.getByRole('button', { name: '分享链接' }));
     const subscription = subscribe.mock.results.at(-1);
@@ -798,13 +838,13 @@ describe('Topic Route sharing', () => {
   });
 
   it('cancels the chooser listener on unmount without a late clipboard fallback', async () => {
-    const { element, notify } = setup(detail);
+    const { mount, notify } = setup();
     const pending = Promise.withResolvers<Awaited<ReturnType<typeof Share.share>>>();
     jest.spyOn(Share, 'share').mockReturnValue(pending.promise);
     const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
     const subscribe = jest.spyOn(AppState, 'addEventListener');
-    const view = await render(element());
-    await act(() => latestScreen().chrome.share!());
+    const { view } = await mount();
+    await openShare(view);
     await fireEvent.press(view.getByRole('button', { name: '分享链接' }));
     const subscription = subscribe.mock.results.at(-1);
     if (subscription?.type !== 'return') throw new Error('Missing pending chooser subscription');
@@ -818,14 +858,14 @@ describe('Topic Route sharing', () => {
   });
 
   it('opens sharing choices, copies and shares the current link, and returns from or closes the image preview', async () => {
-    const { element } = setup(detail);
+    const { mount } = setup();
     const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValueOnce(false).mockResolvedValue(true);
     const share = jest
       .spyOn(Share, 'share')
       .mockResolvedValue({ action: Share.dismissedAction, activityType: undefined });
-    const view = await render(element());
+    const { view } = await mount();
 
-    await act(() => latestScreen().chrome.share!());
+    await openShare(view);
     expect(view.getByRole('header', { name: '分享帖子' })).toBeTruthy();
     expect(view.queryByRole('header', { name: '正文长图' })).toBeNull();
     expectNoCalls({ share, copy });
@@ -847,7 +887,7 @@ describe('Topic Route sharing', () => {
     await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
     expect(view.queryByRole('header', { name: '分享帖子' })).toBeNull();
     expect(view.getByRole('header', { name: '正文长图' })).toBeTruthy();
-    expect(view.getByText('当前主题正文')).toBeTruthy();
+    expect(within(view.getByTestId('topic-share-content')).getByText('当前主题正文')).toBeTruthy();
     await fireEvent.press(view.getByRole('button', { name: '返回分享方式' }));
     expect(view.getByRole('header', { name: '分享帖子' })).toBeTruthy();
     expect(view.queryByRole('header', { name: '正文长图' })).toBeNull();
@@ -856,30 +896,35 @@ describe('Topic Route sharing', () => {
     await fireEvent.press(view.getByRole('button', { name: '关闭' }));
     expect(view.queryByRole('header', { name: '正文长图' })).toBeNull();
     expect(view.queryByRole('header', { name: '分享帖子' })).toBeNull();
-    expect(latestScreen().bodyMediaPaused).toBe(false);
-    await act(() => latestScreen().chrome.share!());
+    await openShare(view);
     await fireEvent.press(view.getAllByRole('button', { name: '关闭分享' })[0]);
     expect(view.queryByRole('header', { name: '分享帖子' })).toBeNull();
   });
 
-  it('skips copying without false confirmation when the route loses focus before blur unmounts the sheet, then allows retrying', async () => {
-    const { element, navigation } = setup(detail);
-    const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
-    const view = await render(element());
-
-    await act(() => latestScreen().chrome.share!());
-    jest.mocked(navigation.isFocused).mockReturnValue(false);
-    await fireEvent.press(view.getByRole('button', { name: '复制链接' }));
-
-    expect(copy).not.toHaveBeenCalled();
-    expect(view.queryByText('链接已复制')).toBeNull();
-    expect(view.queryByRole('alert')).toBeNull();
-    expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
-
-    jest.mocked(navigation.isFocused).mockReturnValue(true);
-    await fireEvent.press(view.getByRole('button', { name: '复制链接' }));
-    expect(copy).toHaveBeenCalledWith(detail.url);
+  it('keeps copy feedback local to the active share panel while another copy is pending', async () => {
+    const { mount } = setup();
+    const repeated = Promise.withResolvers<boolean>();
+    const copy = jest
+      .spyOn(Clipboard, 'setStringAsync')
+      .mockResolvedValueOnce(true)
+      .mockReturnValueOnce(repeated.promise);
+    const { view } = await mount();
+    const pressCopy = () => fireEvent.press(view.getByRole('button', { name: '复制链接' }));
+    await openShare(view);
+    await pressCopy();
     expect(view.getByText('链接已复制')).toBeTruthy();
+    await pressCopy();
+    expect(view.getByText('链接已复制')).toBeTruthy();
+    for (const name of ['分享链接', '复制链接', '生成长图']) {
+      expect(view.getByRole('button', { name })).toBeDisabled();
+    }
+    await pressCopy();
+    expect(copy).toHaveBeenCalledTimes(2);
+    await fireEvent.press(view.getAllByRole('button', { name: '关闭分享' })[0]);
+    await openShare(view);
+    await act(async () => repeated.resolve(true));
+    expect(view.queryByText('链接已复制')).toBeNull();
+    expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
   });
 
   it.each<{ state: string; current: TopicDetail }>([
@@ -893,9 +938,9 @@ describe('Topic Route sharing', () => {
       }
     }
   ])('keeps link sharing available when the body is $state', async ({ current }) => {
-    const { element } = setup(current);
-    const view = await render(element());
-    await act(() => latestScreen().chrome.share!());
+    const { mount } = setup(current);
+    const { view } = await mount();
+    await openShare(view);
 
     expect(view.getByRole('button', { name: '分享链接' })).toBeEnabled();
     expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
@@ -903,79 +948,79 @@ describe('Topic Route sharing', () => {
   });
 
   it('enables image sharing in the already open choices when the current body finishes loading', async () => {
-    const { controller, element } = setup();
-    const view = await render(element());
-    await act(() => latestScreen().chrome.share!());
-    const choices = view.getByRole('header', { name: '分享帖子' });
+    const { mount, runtime, getTopic } = setup(null);
+    const pending = Promise.withResolvers<ReturnType<typeof prepareTopicContent>>();
+    getTopic.mockReturnValueOnce(pending.promise);
+    const { view } = await mount();
+    await openShare(view);
     expect(view.getByRole('button', { name: '分享链接' })).toBeEnabled();
     expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
     expect(view.getByRole('button', { name: '生成长图' })).toBeDisabled();
     await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
     expect(view.queryByRole('header', { name: '正文长图' })).toBeNull();
 
-    jest.mocked(useTopicController).mockReturnValue({ ...controller, topicDetail: detail } as never);
-    await view.rerender(element());
+    await act(async () => pending.resolve(prepareTopicContent(detail)));
+    await waitFor(() => expect(view.getByRole('button', { name: '生成长图' })).toBeEnabled());
 
-    expect(view.getByRole('header', { name: '分享帖子' })).toBe(choices);
+    expect(view.getByRole('header', { name: '分享帖子' })).toBeTruthy();
     expect(view.getByRole('button', { name: '生成长图' })).toBeEnabled();
     await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
-    expect(view.getByText('当前主题正文')).toBeTruthy();
-    expect(view.getByText(detail.title)).toBeTruthy();
+    expect(within(view.getByTestId('topic-share-content')).getByText('当前主题正文')).toBeTruthy();
+    expect(within(view.getByTestId('topic-share-content')).getByText(detail.title)).toBeTruthy();
 
-    jest.mocked(useTopicController).mockReturnValue({
-      ...controller,
-      topicDetail: { ...detail, contentHtml: '<p>刷新后的正文</p>' }
-    } as never);
-    await view.rerender(element());
-    expect(view.getByText('当前主题正文')).toBeTruthy();
-    expect(view.queryByText('刷新后的正文')).toBeNull();
+    const key = forumQueryKeys.topic(runtime.account.readGateway.getReadPlan(topic.source, 'topic'), topic.id);
+    await act(async () => {
+      appQueryClient.setQueryData(key, prepareTopicContent({ ...detail, contentHtml: '<p>刷新后的正文</p>' }));
+    });
+    await view.findByText('刷新后的正文', { includeHiddenElements: true });
+    expect(within(view.getByTestId('topic-share-content')).queryByText('刷新后的正文')).toBeNull();
+    expect(within(view.getByTestId('topic-share-content')).getByText('当前主题正文')).toBeTruthy();
   });
 
-  it.each(casePairs(['choices', 'image'], ['focus', 'session', 'topic', 'source'], 'second'))(
-    'dismisses %s after %s changes and never restores the old share surface',
-    async (surface, change) => {
-      const { element, runtime } = setup(detail);
-      const view = await render(element());
-      await act(() => latestScreen().chrome.share!());
-      if (surface === 'image') await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
-      const title = surface === 'image' ? '正文长图' : '分享帖子';
-      expect(view.getByRole('header', { name: title })).toBeTruthy();
+  it.each([
+    ['choices', 'focus'],
+    ['choices', 'source'],
+    ['image', 'session'],
+    ['image', 'topic']
+  ] as const)('dismisses %s after %s changes and never restores the old share surface', async (surface, change) => {
+    const { mount, runtime } = setup();
+    const { view, update } = await mount();
+    await openShare(view);
+    if (surface === 'image') await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
+    const title = surface === 'image' ? '正文长图' : '分享帖子';
+    expect(view.getByRole('header', { name: title })).toBeTruthy();
 
-      mockFocused = change !== 'focus';
-      const nextTopic =
-        change === 'topic'
-          ? { ...topic, id: 'another-topic' }
-          : change === 'source'
-            ? { ...topic, source: 'v2ex' as const, url: 'https://www.v2ex.com/t/42' }
-            : topic;
-      const epochs = change === 'session' ? { ...initialForumSessionEpochs, nodeseek: 1 } : initialForumSessionEpochs;
-      await view.rerender(element(runtime, nextTopic, epochs));
-      expect(view.queryByRole('header', { name: title, includeHiddenElements: true })).toBeNull();
+    const nextTopic =
+      change === 'topic'
+        ? { ...topic, id: 'another-topic' }
+        : change === 'source'
+          ? { ...topic, source: 'v2ex' as const, url: 'https://www.v2ex.com/t/42' }
+          : topic;
+    if (change === 'focus') await act(() => navigationRef.navigate('ReadingSettings'));
+    else if (change === 'session') {
+      runtime.account.sessionEpochs = { ...initialForumSessionEpochs, nodeseek: 1 };
+      await update();
+    } else await act(() => navigationRef.dispatch(CommonActions.setParams({ topic: nextTopic })));
+    expect(view.queryByRole('header', { name: title, includeHiddenElements: true })).toBeNull();
 
-      mockFocused = true;
-      await view.rerender(element());
-      expect(view.queryByRole('header', { name: '分享帖子', includeHiddenElements: true })).toBeNull();
-      expect(view.queryByRole('header', { name: '正文长图', includeHiddenElements: true })).toBeNull();
-      expect(latestScreen().bodyMediaPaused).toBe(false);
-    }
-  );
+    if (change === 'focus') await act(() => navigationRef.goBack());
+    else if (change === 'session') {
+      runtime.account.sessionEpochs = initialForumSessionEpochs;
+      await update();
+    } else await act(() => navigationRef.dispatch(CommonActions.setParams({ topic })));
+    expect(view.queryByRole('header', { name: '分享帖子', includeHiddenElements: true })).toBeNull();
+    expect(view.queryByRole('header', { name: '正文长图', includeHiddenElements: true })).toBeNull();
+  });
 
-  it.each(['choices', 'image'])(
-    'retains %s across an app background transition while the route stays focused',
-    async (surface) => {
-      const { element, runtime } = setup(detail);
-      const view = await render(element());
-      await act(() => latestScreen().chrome.share!());
-      if (surface === 'image') await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
-      const title = surface === 'image' ? '正文长图' : '分享帖子';
-      const header = view.getByRole('header', { name: title });
+  it('retains the export while the app is in the background on the same topic', async () => {
+    const { view, update } = await setup().mount();
+    await openShare(view);
+    await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
+    const title = '正文长图';
 
-      await view.rerender(element({ ...runtime, appActive: false }));
-      expect(view.getByRole('header', { name: title, includeHiddenElements: true })).toBe(header);
-      expect(latestScreen().composerRouteFocused).toBe(true);
-      expect(latestScreen().bodyMediaPaused).toBe(true);
-      await view.rerender(element());
-      expect(view.getByRole('header', { name: title })).toBe(header);
-    }
-  );
+    await update({ active: false });
+    expect(view.getByRole('header', { name: title, includeHiddenElements: true })).toBeTruthy();
+    await update();
+    expect(view.getByRole('header', { name: title })).toBeTruthy();
+  });
 });

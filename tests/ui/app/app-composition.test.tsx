@@ -7,9 +7,9 @@ import { useAppStartupRuntime } from '@/app/useAppStartupRuntime';
 import { peekPreloadedSearchHistory, readStoredSearchHistory } from '@/features/search/searchHistoryStorage';
 import { setStartupTimingRecorder, type StartupPhase } from '@/platform/diagnostics/startupTiming';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import { StatusBar, Text } from 'react-native';
+import { Text } from 'react-native';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { AppComposition, AppFrame } from '@/app/AppComposition';
+import { AppComposition } from '@/app/AppComposition';
 import { Portal } from '@gorhom/portal';
 import { AppRoutes } from '@/app/AppRoutes';
 import { createAppStyles } from '@/app/styles';
@@ -53,10 +53,13 @@ describe('App composition bootstrap', () => {
     feedContentReady: false,
     enabledFeedSources: [],
     titleEmojiAllowed: false,
-    getTitleEmojiUrls: jest.fn<ReadGateway['getEmojiUrls']>(),
     getCurrentScreen: () => 'feed' as const,
     subscribeNavigation: () => () => undefined,
-    readGateway: {} as ReadGateway
+    readGateway: {
+      getReadPlan: jest.fn<ReadGateway['getReadPlan']>(),
+      getCategories: jest.fn<ReadGateway['getCategories']>(),
+      getEmojiUrls: jest.fn<ReadGateway['getEmojiUrls']>()
+    }
   };
   const originalRequestIdleCallback = globalThis.requestIdleCallback;
   const originalCancelIdleCallback = globalThis.cancelIdleCallback;
@@ -70,29 +73,6 @@ describe('App composition bootstrap', () => {
     });
     globalThis.cancelIdleCallback = jest.fn();
     jest.mocked(pruneDiagnosticExports).mockReset();
-  });
-
-  it.each([
-    { dark: false, barStyle: 'dark-content' },
-    { dark: true, barStyle: 'light-content' }
-  ] as const)('applies the Android status-bar contrast for dark=$dark', async ({ dark, barStyle }) => {
-    const push = jest.spyOn(StatusBar, 'pushStackEntry');
-    try {
-      const styles = createAppStyles(createTheme(createEmptyReaderData().settings));
-      const view = await render(
-        <AppFrame dark={dark} styles={styles}>
-          <Text>Content</Text>
-        </AppFrame>
-      );
-      expect(push).toHaveBeenLastCalledWith({ barStyle });
-      expect(push.mock.results.at(-1)?.value).toEqual({
-        barStyle: { value: barStyle, animated: false },
-        hidden: null
-      });
-      await view.unmount();
-    } finally {
-      push.mockRestore();
-    }
   });
 
   function startupRuntime(label = '账号') {
@@ -120,7 +100,8 @@ describe('App composition bootstrap', () => {
       searchRouteRuntime: {},
       onScreenChange,
       onReady: jest.fn<() => void>(),
-      moreBadgeState: 'messages'
+      hasUpdateBadge: false,
+      hasUnreadNotifications: true
     } as unknown as NonNullable<ReturnType<typeof useAppRuntime>['routes']>;
     const runtime = { ...startupRuntime(), mediaTransportIdentity: 'disabled', routes } satisfies ReturnType<
       typeof useAppRuntime
@@ -128,29 +109,6 @@ describe('App composition bootstrap', () => {
     jest.mocked(useAppRuntime).mockReturnValue(runtime);
     return { runtime, routes, onScreenChange };
   }
-
-  const latestRouteProps = () => jest.mocked(AppRoutes).mock.calls.at(-1)![0];
-
-  it('keeps navigation delivery stable across root updates and uses a replaced handler', async () => {
-    const { runtime, routes, onScreenChange } = mockNavigationRuntime();
-    const view = await render(<AppComposition />);
-    const initial = latestRouteProps().onScreenChange;
-    for (let index = 0; index < 10; index++) {
-      const moreBadgeState = index % 2 ? 'messages' : 'none';
-      jest.mocked(useAppRuntime).mockReturnValue({ ...runtime, routes: { ...routes, moreBadgeState } });
-      await view.rerender(<AppComposition />);
-      expect(latestRouteProps().onScreenChange).toBe(initial);
-      expect(latestRouteProps().moreBadgeState).toBe(moreBadgeState);
-    }
-    await act(async () => initial('search', 'search-route'));
-    expect(onScreenChange).toHaveBeenCalledWith('search', 'search-route');
-    const next = jest.fn<ComponentProps<typeof AppRoutes>['onScreenChange']>();
-    jest.mocked(useAppRuntime).mockReturnValue({ ...runtime, routes: { ...routes, onScreenChange: next } });
-    await view.rerender(<AppComposition />);
-    await act(async () => latestRouteProps().onScreenChange('feed', 'feed-route'));
-    expect(next).toHaveBeenCalledWith('feed', 'feed-route');
-    expect(onScreenChange).toHaveBeenCalledTimes(1);
-  });
 
   it('draws the account verification above a route sheet mounted in the root portal', async () => {
     mockNavigationRuntime();
@@ -221,17 +179,6 @@ describe('App composition bootstrap', () => {
     expect(globalThis.requestIdleCallback).toHaveBeenCalledTimes(1);
   });
 
-  it('cancels pending export maintenance when the startup owner is unmounted', async () => {
-    const hook = await renderHook(() => useAppStartupRuntime(undefined, () => 'feed'));
-    await act(async () => {
-      hook.result.current.onReady();
-      hook.result.current.onLayout('feed');
-    });
-    await hook.unmount();
-    expect(globalThis.cancelIdleCallback).toHaveBeenCalledWith(1);
-    expect(pruneDiagnosticExports).not.toHaveBeenCalled();
-  });
-
   it('shows an actionable local recovery without mounting navigation or reporting page readiness', async () => {
     const phases: StartupPhase[] = [];
     setStartupTimingRecorder((phase) => phases.push(phase));
@@ -257,23 +204,6 @@ describe('App composition bootstrap', () => {
     await view.rerender(<AppComposition />);
     expect(view.queryByRole('button', { name: '重试启动' })).toBeNull();
     expect(view.getByRole('status').props.accessibilityState).toEqual({ busy: true });
-  });
-
-  it('finishes navigation after reentrant local recovery without hiding the splash twice', async () => {
-    const phases: StartupPhase[] = [];
-    setStartupTimingRecorder((phase) => phases.push(phase));
-    const hook = await renderHook(() => useAppStartupRuntime(undefined, () => 'feed'));
-    jest.mocked(SplashScreen.hide).mockImplementationOnce(() => hook.result.current.onRecoveryLayout());
-    await act(async () => hook.result.current.onRecoveryLayout());
-    expect(SplashScreen.hide).toHaveBeenCalledTimes(1);
-    expect(phases).not.toContain('page-ready');
-    await act(async () => {
-      hook.result.current.onLayout('feed');
-      hook.result.current.onReady();
-    });
-    expect(SplashScreen.hide).toHaveBeenCalledTimes(1);
-    expect(phases.filter((phase) => phase === 'page-ready')).toHaveLength(1);
-    expect(globalThis.requestIdleCallback).toHaveBeenCalledTimes(1);
   });
 
   it('exposes a static accessible status while the startup gate is pending', async () => {
@@ -325,6 +255,8 @@ describe('App composition bootstrap', () => {
   );
 
   it('keeps page readiness usable when the native splash API fails', async () => {
+    const phases: StartupPhase[] = [];
+    setStartupTimingRecorder((phase) => phases.push(phase));
     jest.mocked(SplashScreen.hide).mockImplementationOnce(() => {
       throw new Error('No activity');
     });
@@ -333,17 +265,8 @@ describe('App composition bootstrap', () => {
       hook.result.current.onLayout('feed');
       expect(() => hook.result.current.onReady()).not.toThrow();
     });
-    expect(SplashScreen.hide).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not hide for the layout of a background or superseded route', async () => {
-    const hook = await renderHook(() => useAppStartupRuntime(undefined, () => 'topic-current'));
-    await act(async () => {
-      hook.result.current.onReady();
-      hook.result.current.onLayout('feed-background');
-    });
-    expect(SplashScreen.hide).not.toHaveBeenCalled();
-    await act(async () => hook.result.current.onLayout('topic-current'));
-    expect(SplashScreen.hide).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ hide: SplashScreen.hide, requestIdleCallback: globalThis.requestIdleCallback });
+    expect(phases.filter((phase) => phase === 'page-ready')).toHaveLength(1);
+    expect(phases).not.toContain('splash-hidden');
   });
 });

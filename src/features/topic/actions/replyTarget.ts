@@ -1,26 +1,13 @@
 import type { Source, Reply, Topic } from '@/domain/forum/models';
-import { topicKey } from '@/domain/reader/readerData';
+import { topicKey } from '@/domain/forum/entityKeys';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
-import { linuxDoPrivateConversationTarget } from '@/platform/query/forumReplySubmission';
-import { matchesReplyRefreshTarget, type ReplyRefreshTarget, type ReplyWindow } from '../model/replyPagination';
+import { linuxDoPrivateConversationTarget } from '@/forum/forumReplySubmission';
+import type { ReplyWindow } from '../model/replyPagination';
 import type { ReplyEditSnapshot, ReplyEditTarget } from '../model/types';
 import { canEditNodeSeekReply } from './actionHelpers';
 
-export const STALE_REPLY_EDIT_MESSAGE = '回复内容或编辑权限已变化。草稿已保留，请复制需要的内容后重新打开编辑。';
-
-export function replyCursorFor(cache: ReplyWindow | undefined, target: ReplyRefreshTarget) {
-  const page = cache?.pages.find((candidate) =>
-    candidate.items.some((reply) => matchesReplyRefreshTarget(reply, target))
-  );
-  const pageNumber = Number(page?.currentPage ?? page?.requestedPage);
-  const offset = page?.currentOffset ?? page?.requestedOffset ?? null;
-  return Number.isSafeInteger(pageNumber) &&
-    pageNumber > 0 &&
-    (offset === null || (Number.isSafeInteger(offset) && Number(offset) >= 0))
-    ? { kind: 'cursor' as const, page: pageNumber, offset: offset === null ? null : Number(offset) }
-    : null;
-}
+export const STALE_REPLY_EDIT_MESSAGE = '回复内容或编辑权限已变化，请重新打开编辑。';
 
 function sameReplyEditSnapshot(left: ReplyEditSnapshot, right: ReplyEditSnapshot) {
   return (

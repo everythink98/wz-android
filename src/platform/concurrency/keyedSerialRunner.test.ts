@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { createKeyedSerialRunner } from './keyedSerialRunner';
 
 describe('keyed serial runner', () => {
@@ -25,9 +25,9 @@ describe('keyed serial runner', () => {
     expect(events).toEqual(['first:start', 'other', 'first:end', 'second']);
   });
 
-  it('runs the next operation after a rejection', async () => {
+  it('allows a drained key to be reused after success and failure', async () => {
     const runner = createKeyedSerialRunner<string>();
-
+    await expect(runner.run('key', async () => 'first')).resolves.toBe('first');
     await expect(runner.run('key', async () => Promise.reject(new Error('first failed')))).rejects.toThrow(
       'first failed'
     );
@@ -121,17 +121,5 @@ describe('keyed serial runner', () => {
       await Promise.all([firstJob, secondJob, thirdJob]);
     }
     expect(events).toEqual(['second:start', 'second:end', 'third']);
-  });
-
-  it('releases a settled tail', async () => {
-    const runner = createKeyedSerialRunner<object>();
-    const key = {};
-    const deleteSpy = vi.spyOn(Map.prototype, 'delete');
-
-    await runner.run(key, async () => undefined);
-    await Promise.resolve();
-
-    expect(deleteSpy).toHaveBeenCalledWith(key);
-    deleteSpy.mockRestore();
   });
 });

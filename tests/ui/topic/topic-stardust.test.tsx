@@ -2,12 +2,12 @@ import {
   mockRunNodeSeekAction,
   runNodeSeekActionActual,
   nodeSeekLoggedInViewModels,
-  plainSnapshot,
+  changeReplyDraft,
+  submitReplyDraft,
   mockAlertPress,
   mockAlertCancel,
   epochsWith,
   preparedFetcher,
-  nodeSeekActionPaths,
   fetchPathnames,
   detailFor,
   renderReplyActions,
@@ -18,7 +18,7 @@ import {
   setupTopicActions
 } from './topicActionsFixture';
 import { jsonTextResponse } from '../../helpers/jsonResponse';
-import { describe, expect, it, jest } from '@jest/globals';
+import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { NodeSeekStardustCard } from '@/features/topic/components/NodeSeekStardustCard';
@@ -29,7 +29,6 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { type NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
 import { prepareRequestToSend, RequestCanceledError } from '@/platform/network/request';
 import { checkedSiteSession, createAccountSessionViewModel } from '@/domain/session/siteSessionState';
-import { expectNoCalls } from '../checks';
 
 function stardustReceive(refId: number, description: string): NodeSeekStardustReceive {
   return { receiverMemberId: '42', amount: 3, refId, description, oneTime: false };
@@ -47,7 +46,6 @@ function stardustTransport(
   list: (params: URLSearchParams) => Response | Promise<Response>,
   respond: () => Response | Promise<Response> = () => Response.json({ success: true })
 ) {
-  mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
   const send = jest.fn(respond);
   const fetcher = preparedFetcher((input) => {
     const url = new URL(String(input));
@@ -87,6 +85,9 @@ async function runPayStardust(hook: ActionsHook, receive: NodeSeekStardustReceiv
 
 describe('topic stardust', () => {
   setupTopicActions('nodeseek');
+  beforeEach(() => {
+    mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
+  });
 
   it('shows only public Stardust records while the previous NodeSeek profile awaits handoff', async () => {
     const sessions = nodeSeekLoggedInViewModels();
@@ -122,21 +123,39 @@ describe('topic stardust', () => {
   });
 
   it('prepares Stardust but sends nothing when the confirmation is canceled', async () => {
-    const fetcher = jest.fn(async () => stardustStatusResponse());
-    mockRunNodeSeekAction.mockResolvedValue(stardustPrepareOk());
+    const { fetcher } = stardustTransport(offlineStardustList);
     const alert = mockAlertCancel();
-    const hook = await renderActions({ fetcher, siteSessionViewModels: nodeSeekLoggedInViewModels() });
+    const hook = await renderStardustActions(fetcher);
     const result = await runPayStardust(hook, stardustReceive(100, 'test'));
 
     expect(result).toBe('canceled');
-    expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
-    expect(fetcher).not.toHaveBeenCalled();
-    expect(mockRunNodeSeekAction.mock.calls[0]?.[0].request.path).toBe('/api/stardust/payment-prepare');
-    expect(JSON.parse(mockRunNodeSeekAction.mock.calls[0]?.[0].request.body || '{}')).toEqual({
+    expect(fetchPathnames(fetcher)).toEqual(['/api/stardust/payment-prepare']);
+    expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({
       receiver_id: 42,
       origin: 'https://www.nodeseek.com'
     });
     expect(alert.mock.calls[0]?.[1]).toContain('真实收款人');
+  });
+
+  it('allows another preparation after the receiver lookup loses its response (WRITE-06)', async () => {
+    const { fetcher, send } = stardustTransport(offlineStardustList);
+    fetcher.mockImplementationOnce(async (_input, init) => {
+      prepareRequestToSend(init);
+      throw new Error('receiver lookup interrupted');
+    });
+    const confirm = mockAlertPress('确认付款');
+    const hook = await renderStardustActions(fetcher);
+    const receive = stardustReceive(9251, 'test');
+    expect(await runPayStardust(hook, receive)).toBe('failed');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(await runPayStardust(hook, receive)).toBe('submitted');
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(fetchPathnames(fetcher)).toEqual([
+      '/api/stardust/payment-prepare',
+      '/api/stardust/payment-prepare',
+      '/api/stardust/send'
+    ]);
   });
 
   it.each([
@@ -148,36 +167,32 @@ describe('topic stardust', () => {
     ['missing receiver', { success: true, allowedOrigin: true, receiver_name: '' }, '获取支付基础信息失败'],
     ['malformed receiver', { success: true, allowedOrigin: true, receiver_name: 42 }, '获取支付基础信息失败']
   ])('rejects %s before Stardust confirmation or send', async (_case, prepareResult, message) => {
-    const fetcher = jest.fn(async () => stardustStatusResponse());
+    const fetcher = preparedFetcher(() => Response.json(prepareResult));
     const notify = jest.fn();
-    mockRunNodeSeekAction.mockResolvedValueOnce(prepareResult);
     const alert = mockAlertCancel();
-    const hook = await renderActions({ fetcher, notify, siteSessionViewModels: nodeSeekLoggedInViewModels() });
+    const hook = await renderStardustActions(fetcher, { notify });
     const result = await runPayStardust(hook, stardustReceive(100, 'test'));
 
     expect(result).toBe('failed');
-    expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
-    expectNoCalls({ fetcher, alert });
+    expect(fetchPathnames(fetcher)).toEqual(['/api/stardust/payment-prepare']);
+    expect(alert).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(message);
   });
 
   it.each(['active', 'code', 'own'] as const)('checks a Stardust card in a submitted %s reply', async (kind) => {
     const member = kind === 'own' ? '7' : '42';
     const card = `nsapp://stardust-receive?member_id=${member}&ref_id=123&description=example&diff=1&onetime=false`;
-    const snapshot = plainSnapshot(kind === 'code' ? ['```text', card, '```'].join('\n') : card);
     const notify = jest.fn();
+    const fetcher = preparedFetcher(() => Response.json({ success: true }));
     const hook = await renderReplyActions({
       topicDetail: detailFor('nodeseek'),
+      fetcher,
       siteSessionViewModels: nodeSeekLoggedInViewModels(),
       notify
     });
-    mockRunNodeSeekAction.mockResolvedValue({ success: true });
-    await act(() => hook.result.current.topicSession.commands.composer.changeSnapshot(snapshot));
-    await act(() => hook.result.current.actions.submitReply(snapshot));
-    const writes = mockRunNodeSeekAction.mock.calls.filter(
-      ([call]) => call.request.path === '/api/content/new-comment'
-    );
-    expect(writes).toHaveLength(kind === 'active' ? 0 : 1);
+    const snapshot = await changeReplyDraft(hook, kind === 'code' ? ['```text', card, '```'].join('\n') : card);
+    await submitReplyDraft(hook, snapshot);
+    expect(fetchPathnames(fetcher)).toEqual(kind === 'active' ? [] : ['/api/content/new-comment']);
     if (kind === 'active') expect(notify).toHaveBeenCalledWith(expect.stringContaining('其他账号'));
   });
 
@@ -194,7 +209,6 @@ describe('topic stardust', () => {
     },
     { ref: 9214, failure: 'a success status without a receipt', respond: () => Response.json({}) }
   ])('never sends Stardust twice after $failure', async ({ ref, respond }) => {
-    mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
     const send = jest.fn();
     const fetcher = jest.fn<typeof fetch>(async (input, init) => {
       expect(prepareRequestToSend(init)?.method).toBe('POST');
@@ -206,7 +220,7 @@ describe('topic stardust', () => {
     });
     mockAlertPress('确认付款');
     const notify = jest.fn();
-    const hook = await renderActions({ fetcher, notify, siteSessionViewModels: nodeSeekLoggedInViewModels() });
+    const hook = await renderStardustActions(fetcher, { notify });
     const pay = () => hook.result.current.actions.payNodeSeekStardust(stardustReceive(ref, ''));
     await act(async () => expect(await pay()).toBe('unknown'));
     await act(async () => expect(await pay()).toBe('canceled'));
@@ -305,38 +319,35 @@ describe('topic stardust', () => {
     { ref: 9132, marks: [true, false] },
     { ref: 9133, marks: [false, false] },
     { ref: 9134, marks: [false] }
-  ])(
-    'combines one-time markers with verified records in either mount order ($ref, WRITE-03)',
-    async ({ ref, marks }) => {
-      const fetcher = preparedFetcher((input) =>
-        stardustStatusResponse(
-          new URL(String(input)).searchParams.has('peer_id') ? [] : [{ id: 42, peer_id: 8, diff: 3 }]
-        )
-      );
-      const hook = await renderStardustActions(fetcher);
-      const cards = (flags: boolean[]) => (
-        <>
-          {flags.map((oneTime, index) => (
-            <NodeSeekStardustCard
-              key={index}
-              actions={hook.result.current.actions}
-              receive={{ ...stardustReceive(ref, ''), oneTime }}
-            />
-          ))}
-        </>
-      );
-      const view = await render(cards(marks));
-      expect(view.getAllByText('1 人已付 · 1 笔付款 · 累计 3 Stardust')).toHaveLength(marks.length);
-      if (!marks.includes(true)) {
-        expect(view.getAllByLabelText('支付 3 Stardust')).toHaveLength(marks.length);
-        if (marks.length > 1) return;
-        await view.rerender(cards([true]));
-      }
-      expect(view.queryAllByLabelText('已关闭')).toHaveLength(marks.length);
-      expect(view.queryByLabelText('支付 3 Stardust')).toBeNull();
-      expect(fetcher).toHaveBeenCalledTimes(2);
+  ])('combines one-time markers with verified records in either mount order ($ref)', async ({ ref, marks }) => {
+    const fetcher = preparedFetcher((input) =>
+      stardustStatusResponse(
+        new URL(String(input)).searchParams.has('peer_id') ? [] : [{ id: 42, peer_id: 8, diff: 3 }]
+      )
+    );
+    const hook = await renderStardustActions(fetcher);
+    const cards = (flags: boolean[]) => (
+      <>
+        {flags.map((oneTime, index) => (
+          <NodeSeekStardustCard
+            key={index}
+            actions={hook.result.current.actions}
+            receive={{ ...stardustReceive(ref, ''), oneTime }}
+          />
+        ))}
+      </>
+    );
+    const view = await render(cards(marks));
+    expect(view.getAllByText('1 人已付 · 1 笔付款 · 累计 3 Stardust')).toHaveLength(marks.length);
+    if (!marks.includes(true)) {
+      expect(view.getAllByLabelText('支付 3 Stardust')).toHaveLength(marks.length);
+      if (marks.length > 1) return;
+      await view.rerender(cards([true]));
     }
-  );
+    expect(view.queryAllByLabelText('已关闭')).toHaveLength(marks.length);
+    expect(view.queryByLabelText('支付 3 Stardust')).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
 
   it.each([
     { ref: 826, first: 'overall', mixed: false },
@@ -516,7 +527,7 @@ describe('topic stardust', () => {
     { ref: 9119, card: 0, first: 'new status' },
     { ref: 9124, card: 1, first: 'next page before failure' }
   ])(
-    'keeps the post-payment first page when card $card paginates and $first arrives first (WRITE-03)',
+    'keeps the post-payment first page when card $card paginates and $first arrives first',
     async ({ ref, card, first }) => {
       const pending = jest.fn();
       const overall = Promise.withResolvers<Response>();
@@ -585,51 +596,48 @@ describe('topic stardust', () => {
     }
   );
 
-  it.each(['recycled', 'removed'])(
-    'keeps reading for the other card after the sending card is %s (WRITE-03)',
-    async (change) => {
-      const afterPayment = jest.fn();
-      const overall = Promise.withResolvers<Response>();
-      const personal = Promise.withResolvers<Response>();
-      const receive = stardustReceive(change === 'recycled' ? 9121 : 9122, '');
-      const { fetcher, send } = stardustTransport((params) => {
-        if (!send.mock.calls.length || params.get('ref_id') !== String(receive.refId)) return stardustStatusResponse();
-        afterPayment();
-        return params.has('peer_id') ? personal.promise : overall.promise;
-      });
-      mockAlertPress('确认付款');
-      const hook = await renderStardustActions(fetcher);
-      const cards = (sent: boolean) => (
-        <>
-          {sent && change === 'removed' ? null : (
-            <NodeSeekStardustCard
-              key="sender"
-              actions={hook.result.current.actions}
-              receive={sent ? stardustReceive(9123, '') : receive}
-            />
-          )}
-          <NodeSeekStardustCard key="observer" actions={hook.result.current.actions} receive={receive} />
-        </>
-      );
-      const view = await render(cards(false));
-      expect(view.getAllByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toHaveLength(2);
-      await fireEvent.press(view.getAllByLabelText('支付 3 Stardust')[0]!);
-      await waitFor(() => expect(afterPayment).toHaveBeenCalledTimes(2));
-      await view.rerender(cards(true));
-      const mine = { id: 112, peer_id: 7, diff: 3 };
-      await actResolveAndWait(overall, () => overall.promise, stardustStatusResponse([mine]));
-      await actResolveAndWait(personal, () => personal.promise, stardustStatusResponse([mine]));
-      expect(view.getByText('当前账号已付款')).toBeTruthy();
-      expect(view.queryAllByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toHaveLength(change === 'removed' ? 0 : 1);
-      await fireEvent.press(view.getAllByLabelText('付款记录').at(-1)!);
-      expect(view.getByText('付款人 #7')).toBeTruthy();
-      expect(afterPayment).toHaveBeenCalledTimes(2);
-      expect(send).toHaveBeenCalledTimes(1);
-    }
-  );
+  it.each(['recycled', 'removed'])('keeps reading for the other card after the sending card is %s', async (change) => {
+    const afterPayment = jest.fn();
+    const overall = Promise.withResolvers<Response>();
+    const personal = Promise.withResolvers<Response>();
+    const receive = stardustReceive(change === 'recycled' ? 9121 : 9122, '');
+    const { fetcher, send } = stardustTransport((params) => {
+      if (!send.mock.calls.length || params.get('ref_id') !== String(receive.refId)) return stardustStatusResponse();
+      afterPayment();
+      return params.has('peer_id') ? personal.promise : overall.promise;
+    });
+    mockAlertPress('确认付款');
+    const hook = await renderStardustActions(fetcher);
+    const cards = (sent: boolean) => (
+      <>
+        {sent && change === 'removed' ? null : (
+          <NodeSeekStardustCard
+            key="sender"
+            actions={hook.result.current.actions}
+            receive={sent ? stardustReceive(9123, '') : receive}
+          />
+        )}
+        <NodeSeekStardustCard key="observer" actions={hook.result.current.actions} receive={receive} />
+      </>
+    );
+    const view = await render(cards(false));
+    expect(view.getAllByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toHaveLength(2);
+    await fireEvent.press(view.getAllByLabelText('支付 3 Stardust')[0]!);
+    await waitFor(() => expect(afterPayment).toHaveBeenCalledTimes(2));
+    await view.rerender(cards(true));
+    const mine = { id: 112, peer_id: 7, diff: 3 };
+    await actResolveAndWait(overall, () => overall.promise, stardustStatusResponse([mine]));
+    await actResolveAndWait(personal, () => personal.promise, stardustStatusResponse([mine]));
+    expect(view.getByText('当前账号已付款')).toBeTruthy();
+    expect(view.queryAllByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toHaveLength(change === 'removed' ? 0 : 1);
+    await fireEvent.press(view.getAllByLabelText('付款记录').at(-1)!);
+    expect(view.getByText('付款人 #7')).toBeTruthy();
+    expect(afterPayment).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
 
   it.each(['pending', 'pending empty', 'empty', 'pending old', 'old', 'pending offline', 'different session'])(
-    'uses the active topic for payment records after the sending topic leaves (%s, WRITE-03)',
+    'uses the active topic for payment records after the sending topic leaves (%s)',
     async (visit) => {
       const sent = Promise.withResolvers<Response>();
       const ready = Promise.withResolvers<void>();
@@ -685,7 +693,7 @@ describe('topic stardust', () => {
   );
 
   it.each(['same topic', 'another topic', 'new login'])(
-    'shares the payment with a newly mounted card only in the same session: %s (WRITE-03)',
+    'shares the payment with a newly mounted card only in the same session: %s',
     async (visit) => {
       let empty = true;
       const { fetcher, send } = stardustTransport(
@@ -757,12 +765,35 @@ describe('topic stardust', () => {
     expect(await view.findByText('付款人 #7')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('已核对付款记录'));
     expect(view.getByLabelText('支付 3 Stardust')).toBeEnabled();
+    expect(reads).toHaveBeenCalledTimes(5);
     await fireEvent.press(view.getByLabelText('付款记录'));
     expect(view.queryByText('暂无付款记录')).toBeNull();
     expect(await view.findByText('付款人 #7')).toBeTruthy();
     expect(view.getAllByText('1 人已付 · 1 笔付款 · 累计 3 Stardust')).toHaveLength(2);
     expect(view.getByText('当前账号已付款')).toBeTruthy();
+    expect(reads).toHaveBeenCalledTimes(5);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares public and personal reads until the last Stardust card leaves (WRITE-06)', async () => {
+    const response = Promise.withResolvers<Response>();
+    const { fetcher } = stardustTransport(() => response.promise);
+    const hook = await renderStardustActions(fetcher);
+    const first = await render(oneTimeCard(hook, 9216));
+    const second = await render(oneTimeCard(hook, 9216));
+    try {
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+      await first.unmount();
+      expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('peer_id'))).toEqual(
+        expect.arrayContaining([null, '7'])
+      );
+      const aborted = () => fetcher.mock.calls.map(([, init]) => init?.signal?.aborted);
+      expect(aborted()).toEqual([false, false]);
+      await second.unmount();
+      expect(aborted()).toEqual([true, true]);
+    } finally {
+      response.resolve(stardustStatusResponse());
+    }
   });
 
   it('blocks the same Stardust transfer across concurrent topics and a later visit after a lost receipt', async () => {
@@ -802,33 +833,36 @@ describe('topic stardust', () => {
   });
 
   it('sends once without status preflight and trusts an explicit success', async () => {
-    const fetcher = jest.fn(async () => {
+    const { fetcher, send } = stardustTransport(() => {
       throw new Error('每天最多进行500次星辰记录查询');
     });
-    mockRunNodeSeekAction.mockResolvedValueOnce(stardustPrepareOk()).mockResolvedValueOnce({ success: true });
     mockAlertPress('确认付款');
-    const hook = await renderActions({ fetcher, siteSessionViewModels: nodeSeekLoggedInViewModels() });
+    const hook = await renderStardustActions(fetcher);
     const result = await runPayStardust(hook, stardustReceive(100, 'test'));
 
     expect(result).toBe('submitted');
-    expect(nodeSeekActionPaths()).toEqual(['/api/stardust/payment-prepare', '/api/stardust/send']);
-    expect(fetcher).not.toHaveBeenCalled();
+    expect(fetchPathnames(fetcher)).toEqual(['/api/stardust/payment-prepare', '/api/stardust/send']);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body))).toEqual({
+      member_id: 42,
+      diff: 3,
+      ref_id: 100,
+      onetime: false
+    });
   });
 
-  it.each(['left', 'left and returned', 'already sent'] as const)(
+  it.each(['left', 'left and returned', 'awaiting dispatch', 'already sent'] as const)(
     'retires the payment confirmation without discarding an authorized response when %s',
     async (change) => {
-      mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
+      const release = Promise.withResolvers<void>();
       const sent = Promise.withResolvers<Response>();
-      const fetcher = jest.fn(async (input: RequestInfo | URL) =>
-        String(input).endsWith('/payment-prepare') ? Response.json(stardustPrepareOk('测试收款人')) : sent.promise
-      );
-      let focused = true;
-      const hook = await renderActions({
-        fetcher,
-        siteSessionViewModels: nodeSeekLoggedInViewModels(),
-        isRouteFocused: () => focused
+      const { fetcher: dispatch, send } = stardustTransport(offlineStardustList, () => sent.promise);
+      const fetcher = jest.fn<typeof fetch>(async (input, init) => {
+        if (change === 'awaiting dispatch' && String(input).endsWith('/stardust/send')) await release.promise;
+        return dispatch(input, init);
       });
+      let focused = true;
+      const hook = await renderStardustActions(fetcher, { isRouteFocused: () => focused });
       const dialogs = await render(<AppDialogHost />);
       const alert = jest.spyOn(AppDialog, 'show');
       const { pending } = await act(() => ({
@@ -837,9 +871,11 @@ describe('topic stardust', () => {
       expect(await dialogs.findByText('确认付款')).toBeTruthy();
       const confirm = alert.mock.calls[0]?.[2]?.find((button) => button.text === '确认付款')?.onPress;
       expect(confirm).toBeDefined();
-      if (change === 'already sent') {
+      const confirmed = change === 'already sent' || change === 'awaiting dispatch';
+      if (confirmed) {
         await fireEvent.press(dialogs.getByText('确认付款'));
         await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(2));
+        expect(send).toHaveBeenCalledTimes(change === 'already sent' ? 1 : 0);
       }
       focused = false;
       await rerenderActive(hook, false);
@@ -849,14 +885,14 @@ describe('topic stardust', () => {
         await rerenderActive(hook, true);
       }
       await act(async () => {
-        if (change !== 'already sent') confirm?.();
+        if (!confirmed) confirm?.();
+        release.resolve();
         sent.resolve(Response.json({ success: true }));
         expect(await pending).toBe(change === 'already sent' ? 'submitted' : 'canceled');
       });
+      expect(send).toHaveBeenCalledTimes(change === 'already sent' ? 1 : 0);
       expect(fetchPathnames(fetcher)).toEqual(
-        change === 'already sent'
-          ? ['/api/stardust/payment-prepare', '/api/stardust/send']
-          : ['/api/stardust/payment-prepare']
+        confirmed ? ['/api/stardust/payment-prepare', '/api/stardust/send'] : ['/api/stardust/payment-prepare']
       );
     }
   );
@@ -864,11 +900,11 @@ describe('topic stardust', () => {
   it('rejects a legacy Stardust Ref before every remote request', async () => {
     const fetcher = jest.fn(async () => stardustStatusResponse());
     const notify = jest.fn();
-    const hook = await renderActions({ fetcher, notify, siteSessionViewModels: nodeSeekLoggedInViewModels() });
+    const hook = await renderStardustActions(fetcher, { notify });
     const result = await runPayStardust(hook, stardustReceive(1, 'legacy'));
 
     expect(result).toBe('failed');
-    expectNoCalls({ mockRunNodeSeekAction, fetcher });
+    expect(fetcher).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith('Ref ID 必须为大于等于 100 的安全整数');
   });
 });

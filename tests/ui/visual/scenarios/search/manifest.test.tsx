@@ -1,11 +1,3 @@
-jest.mock('@shopify/flash-list', () =>
-  require('../../../flashListMock').createFlashListMock({
-    hooks: 'state',
-    includeMappingHelper: (value: string) => value,
-    renderList: () => null
-  })
-);
-
 import { QueryTestWrapper } from '../../../QueryTestWrapper';
 import { fireEvent, render } from '../../../render';
 import { searchVisualScenarios } from './manifest';

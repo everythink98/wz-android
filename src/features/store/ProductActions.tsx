@@ -58,7 +58,7 @@ function Restock({ productId }: { productId: string }) {
   );
 }
 
-export function ProductActions({ product }: { product: StoreProduct }) {
+export function ProductActions({ product, refreshing = false }: { product: StoreProduct; refreshing?: boolean }) {
   const { styles } = useReaderThemeStyles(createProductStyles);
   const { user, isCurrent, gateway, open, openExternal, connect, status, notify } = useStore();
   const { run, pending, getSignal, visit } = usePersonalWrite();
@@ -101,7 +101,7 @@ export function ProductActions({ product }: { product: StoreProduct }) {
       connect();
       return;
     }
-    if (isFavorited === undefined) return;
+    if (refreshing || isFavorited === undefined) return;
     run({
       id: 'favorite',
       invalidate: [['product'], ['favorites']],
@@ -120,7 +120,7 @@ export function ProductActions({ product }: { product: StoreProduct }) {
         active={!!isFavorited}
         label={isFavorited ? '取消收藏' : '收藏'}
         loading={!!pending}
-        disabled={!!user && isFavorited === undefined}
+        disabled={!!user && (refreshing || isFavorited === undefined)}
         onPress={favorite}
       />
       {soldOut && productType === 'cdk' ? (

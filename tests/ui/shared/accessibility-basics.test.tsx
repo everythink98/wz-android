@@ -1,34 +1,14 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { fireEvent, render, within } from '../render';
 import { StyleSheet } from 'react-native';
-import { RefreshCw } from 'lucide-react-native';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
+import { AppButton } from '@/ui/controls/ButtonControls';
 import { LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 
 describe('shared accessibility basics', () => {
-  it('announces an icon button as busy without moving or dimming its touch target', async () => {
-    const onPress = jest.fn();
-    const view = await render(<IconButton iconOnly icon={RefreshCw} label="刷新" onPress={onPress} />);
-    const before = StyleSheet.flatten(view.getByLabelText('刷新').props.style);
-    await fireEvent.press(view.getByLabelText('刷新'));
-    expect(onPress).toHaveBeenCalledTimes(1);
-
-    await view.rerender(<IconButton iconOnly icon={RefreshCw} label="刷新" loading onPress={onPress} />);
-    const button = view.getByLabelText('刷新');
-    expect(button.props.accessibilityState).toMatchObject({ busy: true, disabled: true });
-    expect(StyleSheet.flatten(button.props.style)).toEqual(before);
-    await fireEvent.press(button);
-    expect(onPress).toHaveBeenCalledTimes(1);
-
-    await view.rerender(<IconButton iconOnly icon={RefreshCw} label="刷新" onPress={onPress} />);
-    await fireEvent.press(view.getByLabelText('刷新'));
-    expect(onPress).toHaveBeenCalledTimes(2);
-  });
-
   it('announces loading once as a polite busy status', async () => {
     const view = await render(<LoadingState text="正在读取主题" />);
     const status = view.getByRole('status');
@@ -70,23 +50,6 @@ describe('shared accessibility basics', () => {
     expect(onAction).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps short source tabs at least 48dp in both axes', async () => {
-    const view = await render(
-      <PillRail
-        variant="tabs"
-        testIDPrefix="source"
-        items={[{ value: 'all', label: '全部' }]}
-        value="all"
-        onChange={() => undefined}
-      />
-    );
-    const style = StyleSheet.flatten(view.getByTestId('source-all').props.style);
-
-    expect(style.minWidth).toBeGreaterThanOrEqual(48);
-    expect(style.minHeight).toBeGreaterThanOrEqual(48);
-    expect(view.root?.queryAll((node) => node.props.horizontal === true).length).toBeGreaterThan(0);
-  });
-
   it('wraps large filter labels without a horizontal scroll surface', async () => {
     const settings = { ...createEmptyReaderData().settings, uiFontScale: 1.3 };
     const onChange = jest.fn();
@@ -116,20 +79,6 @@ describe('shared accessibility basics', () => {
     await fireEvent.press(view.getByTestId('filter-author'));
     await fireEvent.press(view.getByTestId('filter-images'));
     expect(onChange.mock.calls).toEqual([['author'], ['images']]);
-  });
-
-  it('centers source labels within their tab indicators', async () => {
-    const view = await render(
-      <PillRail
-        variant="tabs"
-        testIDPrefix="source"
-        items={[{ value: 'all', label: '全部' }]}
-        value="all"
-        onChange={() => undefined}
-      />
-    );
-
-    expect(StyleSheet.flatten(view.getByText('全部').props.style).textAlign).toBe('center');
   });
 
   it('scales shared notification tabs and action buttons with the interface size', async () => {

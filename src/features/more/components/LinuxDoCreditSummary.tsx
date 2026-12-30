@@ -3,7 +3,7 @@ import { Pressable, Text, View } from 'react-native';
 import { ChevronRight } from 'lucide-react-native';
 import { formatLinuxDoCreditAmount, type LinuxDoCreditAccount } from '@/domain/forum/linuxDoCredit';
 import { errorMessage } from '@/platform/network/errors';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { SettingsAction } from './SettingsControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createLinuxDoCreditSummaryStyles } from '../accountStyles';

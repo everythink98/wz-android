@@ -292,12 +292,7 @@ export function mergeTopicsWithLinuxDoMetadata(current: Topic[], incoming: Topic
 
 export function isExplicitlyUnseenLinuxDoTopic(value: unknown, expectedScope?: string): boolean {
   const evidence = readingEvidenceForTopic(value);
-  return Boolean(
-    evidence?.trustworthyUnseen &&
-    !evidence.requiresBackfillConfirmation &&
-    !evidence.malformedReading &&
-    (expectedScope === undefined || evidence.scope === expectedScope)
-  );
+  return Boolean(evidence?.trustworthyUnseen && (expectedScope === undefined || evidence.scope === expectedScope));
 }
 
 export function hasTrustedLinuxDoFeedReading(value: unknown, expectedScope: string | undefined): boolean {

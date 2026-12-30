@@ -51,7 +51,6 @@ export function ReplyComposerSheet({
   visible,
   onBackAfterClose,
   onReplyComposerOpenChange,
-  onReplyContentChange,
   onReplyFaceChange,
   onRemoveReplyFile,
   onPickReplyFiles,
@@ -88,13 +87,12 @@ export function ReplyComposerSheet({
   visible: boolean;
   onBackAfterClose?: () => void;
   onReplyComposerOpenChange: (open: boolean) => void;
-  onReplyContentChange: (value: string) => void;
   onReplyFaceChange: (value: string) => void;
   onRemoveReplyFile?: (uri: string) => void;
   onPickReplyFiles?: () => void;
   onReplyNotifyAuthorChange?: (value: boolean) => void;
-  onReplySnapshot?: (snapshot: ComposerSnapshot) => void;
-  onSubmitReply: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
+  onReplySnapshot: (snapshot: ComposerSnapshot) => void;
+  onSubmitReply: (snapshot: ComposerSnapshot, settleSubmission: ComposerSubmissionSettlement) => unknown;
   onUploadReplyImage?: () => unknown;
   onReplyMediaInserted?: (kind: 'image' | 'video') => void;
   onUploadReplyVideo?: () => unknown;
@@ -157,22 +155,15 @@ export function ReplyComposerSheet({
   const handleSnapshot = useCallback(
     (snapshot: ComposerSnapshot) => {
       if (recoveryContent !== null || (!visible && lastVisibleWasEditRef.current)) return;
-      if (onReplySnapshot) onReplySnapshot(snapshot);
-      else onReplyContentChange(snapshot.markdown);
+      onReplySnapshot(snapshot);
     },
-    [onReplyContentChange, onReplySnapshot, recoveryContent, visible]
+    [onReplySnapshot, recoveryContent, visible]
   );
   useEffect(() => {
     if (routeActive || !visible || closing) return;
     void structuredRef.current?.requestSnapshot().catch(() => undefined);
   }, [closing, routeActive, visible]);
-  const handleOpenChange = useCallback(
-    (open: boolean) => {
-      if (open) onReplyComposerOpenChange(true);
-      else close();
-    },
-    [close, onReplyComposerOpenChange]
-  );
+  const handleClose = useCallback(() => close(), [close]);
   return (
     <ComposerBottomSheet
       active={routeActive}
@@ -186,7 +177,7 @@ export function ReplyComposerSheet({
       releaseAfterClose
       visible={visible}
       onBackDuringClose={onBackAfterClose ? backDuringClose : undefined}
-      onOpenChange={handleOpenChange}
+      onOpenChange={handleClose}
       onPresentationChange={setPresentation}
     >
       {(focusSignal, awaitKeyboardSettled) =>
@@ -208,7 +199,7 @@ export function ReplyComposerSheet({
                   .catch(() => ToastAndroid.show('复制失败', ToastAndroid.SHORT))
               }
             />
-            <AppButton label={'关闭'} onPress={() => handleOpenChange(false)} />
+            <AppButton label="关闭" onPress={handleClose} />
           </View>
         ) : structuredIntent ? (
           <StructuredReplyComposer
@@ -300,7 +291,7 @@ export function ReplyComposerSheet({
             submitLabel={submitLabel}
             title={title}
             visible={visible && routeActive && !closing}
-            onOpenChange={handleOpenChange}
+            onOpenChange={handleClose}
             onCloseWithConfirmedDraft={closeWithConfirmedDraft}
             onPresentationChange={setPresentation}
             onPendingBodyChange={onPendingBodyChange}

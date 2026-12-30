@@ -21,7 +21,9 @@ class UserApiKeyCryptoModuleTest {
 
     val entries = LinkedHashMap<String, StoredEntry>()
 
-    override fun generateRsaKeyPair(alias: String, createdAtMs: Long): PublicKey {
+    override fun generateRsaKeyPair(alias: String, createdAtMs: Long) = putRawEntry(alias, createdAtMs)
+
+    fun putRawEntry(alias: String, createdAtMs: Long?): PublicKey {
       val generator = KeyPairGenerator.getInstance("RSA")
       generator.initialize(2048)
       val pair = generator.generateKeyPair()
@@ -37,12 +39,6 @@ class UserApiKeyCryptoModuleTest {
 
     override fun deleteAlias(alias: String) {
       entries.remove(alias)
-    }
-
-    fun putRawEntry(alias: String, createdAtMs: Long?) {
-      val generator = KeyPairGenerator.getInstance("RSA")
-      generator.initialize(2048)
-      entries[alias] = StoredEntry(generator.generateKeyPair(), createdAtMs)
     }
   }
 

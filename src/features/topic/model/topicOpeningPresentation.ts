@@ -10,7 +10,11 @@ import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMed
 import { accessRequirementFromNoticeText } from '@/domain/forum/accessRequirements';
 import { textContentFromHtml } from '@/domain/forum/html';
 import { forumAccessRequirementText } from '@/domain/forum/presentation';
-import { type CompiledForumContentRow, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
+import {
+  type CompiledForumContentRow,
+  requirePreparedForumContent,
+  standaloneTopicPolls
+} from '@/domain/forum/topicContentSplit';
 import {
   quotedPostReferenceFromReply,
   quotedPostReferenceKey,
@@ -231,27 +235,20 @@ export function buildAcceptedAnswerPresentation({
   };
 }
 
-export function hasStandalonePolls(topic: TopicOpeningSeed) {
-  return !isDiscourseSource(topic.source) && topic.source !== 'nodeseek' && Boolean(topic.polls?.length);
-}
-
 export function buildTopicOpeningContent(topic: TopicOpeningSeed | null) {
   if (!topic) {
     return {
       contentItems: [] as TopicContentItem[],
-      legacyPollsVisible: false,
-      polls: [] as TopicPoll[],
+      standalonePolls: undefined,
       previewImages: [] as readonly ForumImagePreviewDescriptor[],
       showsAccessNotice: false
     };
   }
   const showsAccessNotice = isTopicAccessNotice(topic);
-  const polls = topic.polls || [];
   const content = topicContent(topic, showsAccessNotice);
   return {
     contentItems: content.contentItems,
-    legacyPollsVisible: !showsAccessNotice && hasStandalonePolls(topic),
-    polls,
+    standalonePolls: showsAccessNotice ? undefined : standaloneTopicPolls(topic),
     previewImages: content.previewImages,
     showsAccessNotice
   };

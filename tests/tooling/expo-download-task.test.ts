@@ -1,7 +1,6 @@
 // @vitest-environment node
-import { DownloadTask as packagedTask } from 'expo-file-system';
-import { describe, expect, it, vi } from 'vitest';
-import { DownloadTask as sourceTask } from '../../node_modules/expo-file-system/src/NetworkTasks';
+import { DownloadTask } from 'expo-file-system';
+import { expect, it, vi } from 'vitest';
 
 const native = vi.hoisted(() => ({
   appendedRange: false,
@@ -30,11 +29,9 @@ vi.mock('expo-modules-core', () => ({
   }
 }));
 
-describe.each([
-  { entry: 'default', DownloadTask: packagedTask },
-  { entry: 'expo-source', DownloadTask: sourceTask }
-])('Expo DownloadTask ($entry)', ({ DownloadTask }) => {
-  it.each([true, false])('exposes the native range append result %s only after completion', async (appended) => {
+it.each([true, false])(
+  'Expo DownloadTask exposes the native range append result %s only after completion',
+  async (appended) => {
     const fileUri = 'file:///cache/update.apk';
     const task = DownloadTask.fromSavable({
       url: 'https://example.test/update.apk',
@@ -51,5 +48,5 @@ describe.each([
     completion.resolve(fileUri);
     expect((await resumed)?.uri).toBe(fileUri);
     expect(task.appendedRange).toBe(appended);
-  });
-});
+  }
+);

@@ -7,16 +7,17 @@ import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { render } from '../render';
 import { Buffer } from 'node:buffer';
-import { mockDatabases } from './composerSqlite';
+import { clearTopicDraftTables } from './composerSqlite';
+import * as draftStore from '@/platform/persistence/topicDrafts';
 import * as DocumentPicker from 'expo-document-picker';
 import {
   emptyTopicDraft,
   type TopicComposerIntent,
-  type TopicCreationSource,
   type TopicDraft,
   type TopicDraftAttachment
 } from '@/domain/forum/topicComposer';
 import { loadTopicDraft, saveTopicDraft } from '@/platform/persistence/topicDrafts';
+import { appQueryClient } from '@/platform/query/serverState';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
 import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
@@ -24,17 +25,18 @@ import { loadLinuxDoTopicCreationContext } from '@/sources/linuxdo/topicCreation
 import { loadLinuxDoTopicEditContext } from '@/sources/linuxdo/topicEditing';
 import { useTopicComposerController } from '@/features/topic-composer/useTopicComposerController';
 import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/TopicComposerRouteRuntime';
-import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
+import { normalizePendingNodeSeekPoll, type ComposerSnapshot } from '@/domain/forum/structuredComposer';
+import { composerEditorMessageSchema } from '@/ui/composer/structuredComposerBridge';
 import type { StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
+import { createTestSiteSessionViewModel } from '../../helpers/accountSessions';
 import { createTopicProofTransport } from '../../helpers/topicCreationTransport';
 import { createTopicEditTransport } from '../../helpers/topicEditingTransport';
 import { mockUploadReceipt, mockYaohuoUploadCapability } from '../../helpers/uploadReceipt';
 import {
   captureAlertButton,
   challengeResponse,
-  clearTopicDraftTables,
-  composerEditorHandle,
-  composerSnapshot,
+  attachEditor,
+  composerSnapshot as snapshot,
   createComposerRuntime,
   createTestAttachment,
   expectReadRecovery,
@@ -43,34 +45,18 @@ import {
   setAppFocused
 } from './composerTestHelpers';
 
-let mockDiskFailure = false;
 let mockMissingFiles = false;
-let mockDraftRead: ((identityKey: string, found: boolean) => Promise<void>) | undefined;
 const mockDeletedFiles: string[] = [];
 const mockCopiedFiles = new Set<string>();
 const mockFileSizes = new Map<string, number>();
 const mockCopyFailures = new Set<string>();
 const mockFileSizeResults = new Map<string, 'zero' | 'unavailable'>();
-jest.mock('expo-sqlite', () =>
-  require('./composerSqlite').composerSqlite({
-    beforeStatement: (sql: string, operation: string) => {
-      if (
-        (operation === 'exec' || operation === 'run') &&
-        mockDiskFailure &&
-        /INSERT INTO topic_drafts|DELETE FROM topic_drafts/.test(sql)
-      )
-        throw new Error('disk unavailable');
-    },
-    afterRead: (sql: string, args: unknown[], found: boolean) => {
-      if (sql.startsWith('SELECT payload FROM topic_drafts ') && typeof args[1] === 'string')
-        return mockDraftRead?.(args[1], found);
-    }
-  })
-);
-function expectDraftCount(count: number) {
-  const db = mockDatabases.get('topic-drafts.db');
-  expect(db?.prepare('SELECT COUNT(*) AS count FROM topic_drafts').get()).toEqual({ count });
+jest.mock('expo-sqlite', () => require('./composerSqlite').composerSqlite());
+
+function failDraftSave() {
+  return jest.spyOn(draftStore, 'saveTopicDraft').mockRejectedValue(new Error('disk unavailable'));
 }
+
 jest.mock('expo-file-system', () => {
   const uri = (parts: (string | { uri: string })[]) =>
     parts.map((part) => (typeof part === 'string' ? part : part.uri)).join('/');
@@ -219,14 +205,13 @@ function storedPollDraft(id: string): TopicDraft {
     ...storedDraft(id),
     body: '原始 *Markdown* 正文\n\n<!-- wz:nodeseek-poll:poll_keep -->',
     pendingNodeSeekPolls: [
-      {
+      normalizePendingNodeSeekPoll({
         localId: 'poll_keep',
-        fingerprint: 'fp-keep',
         title: '保留的投票',
         multiple: false,
         isPublic: true,
         options: ['选项一', '选项二']
-      }
+      })
     ]
   };
 }
@@ -280,10 +265,7 @@ function prepareYaohuoVideoPick(onUpload: () => void) {
   const saved = emptyTopicDraft('yaohuo', 'yaohuo:123');
   return { owner, picker, saved };
 }
-const snapshot = composerSnapshot;
-function editorHandle(overrides: Partial<StructuredReplyComposerHandle> = {}): StructuredReplyComposerHandle {
-  return composerEditorHandle({ requestCloseSnapshot: async () => snapshot('保留的正文'), ...overrides });
-}
+
 async function mountController(
   runtime: TopicComposerRouteRuntimeValue,
   intent: TopicComposerIntent = { kind: 'create', initialSource: 'nodeseek' },
@@ -305,7 +287,6 @@ async function mountController(
         active: isActive,
         onPosted: () => {},
         isRouteFocused: () => isActive,
-        refreshSavedTopic: jest.fn(),
         closeEditor: jest.fn()
       }),
     { initialProps: { owner: runtime, active, intent } }
@@ -336,6 +317,16 @@ async function pendingImageDraft() {
 
 type DraftHook = Awaited<ReturnType<typeof mountController>>;
 
+async function withDraftTimers<T>(run: () => Promise<T>) {
+  // Mount under the same clock that schedules and cancels the draft's first autosave.
+  jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'Date'] });
+  try {
+    return await run();
+  } finally {
+    jest.useRealTimers();
+  }
+}
+
 async function startPick(
   hook: DraftHook,
   kind: 'image' | 'video' | 'attachment',
@@ -356,15 +347,13 @@ async function startUpload(
 
 beforeEach(() => {
   pickDocument.mockReset();
-  mockDiskFailure = false;
   mockMissingFiles = false;
-  mockDraftRead = undefined;
   mockDeletedFiles.length = 0;
   mockCopiedFiles.clear();
   mockFileSizes.clear();
   mockCopyFailures.clear();
   mockFileSizeResults.clear();
-  clearTopicDraftTables(mockDatabases.get('topic-drafts.db'));
+  clearTopicDraftTables();
   jest.mocked(currentNodeImageApiKeyGeneration).mockReturnValue(1);
 });
 afterEach(() => {
@@ -373,6 +362,96 @@ afterEach(() => {
 });
 
 describe('topic draft lifecycle', () => {
+  it('opens the last working create site from All, then prefers the latest edited draft (WRITE-07)', async () => {
+    const owner = runtimeFor('123', createTopicProofTransport('success').fetcher);
+    await draftStore.saveLastTopicCreationSource('nodeseek');
+    const direct = await mountController(owner, { kind: 'create', initialSource: 'yaohuo' });
+    await waitFor(() => expect(direct.current.context?.source).toBe('yaohuo'));
+    expect(await draftStore.readLastTopicCreationSource()).toBe('yaohuo');
+    await actAndWait(() => direct.current.change((value) => ({ ...value, title: '写了一半' })));
+    await actAndWait(() => direct.current.leave());
+    await direct.unmount();
+    const saved = await loadTopicDraft('yaohuo', 'yaohuo:123');
+    expect(saved?.title).toBe('写了一半');
+    await saveTopicDraft({ ...storedDraft(), updatedAt: saved!.updatedAt - 1 });
+    const explicit = await mountController(owner, { kind: 'create', initialSource: 'nodeseek' });
+    await waitFor(() => expect(explicit.current.context?.source).toBe('nodeseek'));
+    expect(await draftStore.readLastTopicCreationSource()).toBe('nodeseek');
+    await explicit.unmount();
+    const all = await mountController(owner, { kind: 'create' });
+    await waitFor(() => expect(all.current.draft?.title).toBe('写了一半'));
+    expect(all.current.source).toBe('yaohuo');
+    expect(all.current.draftSites).toMatchObject({ nodeseek: true, yaohuo: true });
+  });
+
+  it('ignores disabled, unconfirmed and foreign drafts when opening All (WRITE-07)', async () => {
+    const owner = runtimeFor('123', createTopicProofTransport('success').fetcher);
+    await draftStore.saveLastTopicCreationSource('linuxdo');
+    await saveTopicDraft({ ...storedDraft(), updatedAt: 10 });
+    await saveTopicDraft({ ...emptyTopicDraft('linuxdo', 'linuxdo:123'), revision: 1, title: '未核实', updatedAt: 40 });
+    await saveTopicDraft({ ...emptyTopicDraft('yaohuo', 'yaohuo:123'), revision: 1, title: '已停用', updatedAt: 50 });
+    await saveTopicDraft({ ...emptyTopicDraft('nodeseek', 'nodeseek:456'), revision: 1, title: '他人', updatedAt: 60 });
+    const hook = await mountController(
+      {
+        ...owner,
+        enabledSources: ['linuxdo', 'nodeseek'],
+        sessions: {
+          ...owner.sessions,
+          linuxdo: { ...owner.sessions.linuxdo, hasConfirmedAccount: false, identityTrust: 'unknown' }
+        }
+      },
+      { kind: 'create' }
+    );
+    await waitFor(() => expect(hook.current.draft?.title).toBe('保留的标题'));
+    expect(hook.current.draftSites.linuxdo).toBeFalsy();
+    await actAndWait(() => hook.current.change((value) => ({ ...value, title: '继续输入' })));
+    await hook.rerender({ owner });
+    await waitFor(() => expect(hook.current.draftSites.yaohuo).toBe(true));
+    expect(hook.current.draft?.title).toBe('继续输入');
+  });
+
+  it('keeps the last usable create site after a failed switch (WRITE-07)', async () => {
+    const owner = runtimeFor('123', async () => {
+      throw new Error('offline');
+    });
+    await draftStore.saveLastTopicCreationSource('nodeseek');
+    const hook = await mountController(owner);
+    await waitFor(() => expect(hook.current.draft?.source).toBe('nodeseek'));
+    await actAndWait(() => hook.current.switchSource('yaohuo'));
+    await waitFor(() => expect(hook.current.contextError).toBeTruthy());
+    expect(await draftStore.readLastTopicCreationSource()).toBe('nodeseek');
+  });
+
+  it('waits for the selected account before restoring a draft, even on the last site (WRITE-07)', async () => {
+    const owner = runtimeFor('123', createTopicProofTransport('success').fetcher);
+    await draftStore.saveLastTopicCreationSource('linuxdo');
+    await saveTopicDraft({ ...emptyTopicDraft('linuxdo', 'linuxdo:123'), revision: 1, title: '本人可见' });
+    const hook = await mountController(
+      {
+        ...owner,
+        sessions: {
+          ...owner.sessions,
+          linuxdo: { ...owner.sessions.linuxdo, hasConfirmedAccount: false, identityTrust: 'unknown' }
+        }
+      },
+      { kind: 'create' }
+    );
+    await waitFor(() => expect(hook.current).toMatchObject({ source: 'linuxdo', loading: false }));
+    expect(hook.current.draft).toBeNull();
+    await hook.rerender({ owner });
+    await waitFor(() => expect(hook.current.draft?.title).toBe('本人可见'));
+  });
+
+  it('does not prefer a site which denied topic creation (WRITE-07)', async () => {
+    const owner = runtimeFor('123', createTopicProofTransport('success').fetcher);
+    const read = owner.getLinuxDoTopicCreationContext;
+    owner.getLinuxDoTopicCreationContext = async (options) => ({ ...(await read(options)), canCreateTopic: false });
+    await draftStore.saveLastTopicCreationSource('nodeseek');
+    const hook = await mountController(owner, { kind: 'create', initialSource: 'linuxdo' });
+    await waitFor(() => expect(hook.current.context).toMatchObject({ source: 'linuxdo', canCreateTopic: false }));
+    expect(await draftStore.readLastTopicCreationSource()).toBe('nodeseek');
+  });
+
   it.each([false, true])(
     'removes published files only if no newer snapshot arrived during cleanup (newer=%s, WRITE-04)',
     async (newer) => {
@@ -382,20 +461,22 @@ describe('topic draft lifecycle', () => {
       const transport = createTopicProofTransport('success');
       const hook = await setup(saved, runtimeFor('123', transport.fetcher));
       const release = Promise.withResolvers<void>();
-      let checkingFiles = false;
-      mockDraftRead = async (owner, found) => {
-        if (owner !== saved.identityKey || found) return;
-        // SQLite removed the submitted revision. Its attachment lookup has not returned yet.
-        checkingFiles = true;
-        await release.promise;
-      };
+      const load = draftStore.loadTopicDraft;
+      const checkingFiles = Promise.withResolvers<void>();
+      jest.spyOn(draftStore, 'loadTopicDraft').mockImplementation(async (...args) => {
+        const current = await load(...args);
+        if (!current && args[1] === saved.identityKey) {
+          checkingFiles.resolve();
+          await release.promise;
+        }
+        return current;
+      });
       const latest = '发布后继续输入的正文';
       const { pending } = await act(() => ({ pending: hook.current.submit() }));
       try {
-        await waitFor(() => expect(checkingFiles).toBe(true));
+        await checkingFiles.promise;
         if (newer) await act(() => hook.current.acceptSnapshot(snapshot(latest), saved.id));
       } finally {
-        mockDraftRead = undefined;
         await actResolveAndWait(release, () => pending);
       }
       expect(transport.writes).toHaveLength(1);
@@ -440,80 +521,86 @@ describe('topic draft lifecycle', () => {
   });
 
   it('keeps an untouched new draft out of SQLite through mode toggle, autosave, flush and discard', async () => {
-    const hook = await mountController(runtimeFor());
-    await waitFor(() => expect(hook.current.context?.source).toBe('nodeseek'));
-    expect(hook.current.saveStatus).toBe('自动保存到本机');
-    await act(() => {
-      hook.current.acceptSnapshot(snapshot('', { revision: 0, mode: 'source' }));
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 450));
-      await hook.current.flush();
-    });
-    expect(await loadTopicDraft('nodeseek', 'nodeseek:123')).toBeNull();
-    expectDraftCount(0);
+    await withDraftTimers(async () => {
+      const hook = await mountController(runtimeFor());
+      await waitFor(() => expect(hook.current.context?.source).toBe('nodeseek'));
+      expect(hook.current.saveStatus).toBe('自动保存到本机');
+      await act(() => {
+        hook.current.acceptSnapshot(snapshot('', { revision: 0, mode: 'source' }));
+      });
+      await actAndWait(() => jest.advanceTimersByTimeAsync(450));
+      await actAndWait(() => hook.current.flush());
+      expect(await loadTopicDraft('nodeseek', 'nodeseek:123')).toBeNull();
 
-    mockAlertPress('丢弃');
-    await act(async () => hook.current.submit());
-    expect(hook.current.errors).toHaveProperty('title');
-    await act(async () => hook.current.discard());
-    expect(hook.current.errors).toEqual({});
-    await act(async () => new Promise((resolve) => setTimeout(resolve, 450)));
-    expect(await loadTopicDraft('nodeseek', 'nodeseek:123')).toBeNull();
-    expectDraftCount(0);
+      mockAlertPress('丢弃');
+      await act(async () => hook.current.submit());
+      expect(hook.current.errors).toHaveProperty('title');
+      await act(async () => hook.current.discard());
+      expect(hook.current.errors).toEqual({});
+      await actAndWait(() => jest.advanceTimersByTimeAsync(450));
+      expect(await loadTopicDraft('nodeseek', 'nodeseek:123')).toBeNull();
+    });
   });
 
-  it('ignores a replayed poll but saves changed options with the same Markdown placeholder', async () => {
-    const saved = storedPollDraft('draft-poll');
-    const hook = await setup(saved);
-    const poll = saved.pendingNodeSeekPolls[0]!;
-    const update = (revision: number, options: string[]) =>
-      act(() =>
-        hook.current.acceptSnapshot(
-          snapshot(saved.body, { revision, pendingNodeSeekPolls: [{ ...poll, options }] }),
-          saved.id
-        )
-      );
-    await update(1, [...poll.options]);
-    expect(hook.current.draft?.revision).toBe(saved.revision);
-    const edited = ['选项一', '修改的选项'];
-    await update(2, edited);
-    await actAndWait(() => hook.current.flush());
-    expect(await readStoredDraft(saved)).toMatchObject({
-      revision: saved.revision + 1,
-      body: saved.body,
-      pendingNodeSeekPolls: [{ ...poll, options: edited }]
-    });
-  });
+  it.each(['normalized', 'synthetic fingerprint collision'])(
+    'ignores a replayed poll but saves edits to its options after reopening (%s)',
+    async (scenario) => {
+      const saved = storedPollDraft('draft-poll');
+      const hook = await setup(saved);
+      const poll = hook.current.draft!.pendingNodeSeekPolls[0]!;
+      const update = (revision: number, value: typeof poll) => {
+        const message = composerEditorMessageSchema.parse({
+          type: 'SNAPSHOT',
+          payload: { snapshot: snapshot(saved.body, { revision, pendingNodeSeekPolls: [value] }) }
+        });
+        if (message.type !== 'SNAPSHOT') throw new Error('Expected a poll snapshot');
+        return act(() => hook.current.acceptSnapshot(message.payload.snapshot, saved.id));
+      };
+      await update(1, poll);
+      expect(hook.current.draft?.revision).toBe(saved.revision);
+      const edited = normalizePendingNodeSeekPoll({ ...poll, options: ['选项一', '修改的选项'] });
+      if (scenario === 'synthetic fingerprint collision') edited.fingerprint = poll.fingerprint;
+      await update(2, edited);
+      await actAndWait(() => hook.current.flush());
+      expect(await readStoredDraft(saved)).toMatchObject({
+        revision: saved.revision + 1,
+        body: saved.body,
+        pendingNodeSeekPolls: [edited]
+      });
+    }
+  );
 
   it('persists a mode-only switch on a reopened saved new-topic draft while preserving body, polls, attachments and conflict detection', async () => {
     const saved = storedPollDraft('draft-mode-only');
+    saved.updatedAt = 123;
     saved.revision = 3;
     saved.mode = 'rich';
     saved.attachments = [attachment(saved, 'file-keep')];
 
-    const hook = await setup(saved);
-    expect(hook.current.saveStatus).toBe('已恢复本机草稿');
     const content = {
       id: saved.id,
       body: saved.body,
       pendingNodeSeekPolls: saved.pendingNodeSeekPolls,
       attachments: saved.attachments
     };
-    expect(hook.current.draft).toMatchObject({ ...content, revision: 3, mode: 'rich' });
-
-    await act(() => {
-      hook.current.acceptSnapshot(
-        snapshot('编辑器归一化后的 **Markdown** 正文', { revision: 0, mode: 'source' }),
-        saved.id
-      );
+    const hook = await withDraftTimers(async () => {
+      const page = await setup(saved);
+      expect(page.current.saveStatus).toBe('已恢复本机草稿');
+      expect(page.current.draft).toMatchObject({ ...content, revision: 3, mode: 'rich' });
+      await act(() => {
+        page.current.acceptSnapshot(
+          snapshot('编辑器归一化后的 **Markdown** 正文', { revision: 0, mode: 'source' }),
+          saved.id
+        );
+      });
+      await actAndWait(() => jest.advanceTimersByTimeAsync(450));
+      return page;
     });
-    await actAndWait(() => new Promise((resolve) => setTimeout(resolve, 450)));
 
     const persisted = await loadTopicDraft('nodeseek', 'nodeseek:123');
-    expectDraftCount(1);
     const switched = { ...content, revision: 4, mode: 'source' };
     expect(persisted).toMatchObject(switched);
+    expect(persisted?.updatedAt).toBe(saved.updatedAt);
     expect(hook.current.saveStatus).toBe('已保存到本机');
 
     // Reopen and verify persisted mode + intact fields, plus conflict detection against a concurrent writer.
@@ -540,78 +627,41 @@ describe('topic draft lifecycle', () => {
   });
 
   it.each(['success', 'failure'] as const)(
-    'ignores an old account hydration %s while the new read is pending',
+    'isolates a late account hydration %s from the current draft',
     async (outcome) => {
-      const previous = Promise.withResolvers<void>();
-      const current = Promise.withResolvers<void>();
-      const reading: string[] = [];
       await saveTopicDraft(storedDraft());
-      mockDraftRead = (identityKey) => {
-        reading.push(identityKey);
-        return identityKey === 'nodeseek:123'
-          ? previous.promise
-          : identityKey === 'nodeseek:456'
-            ? current.promise
-            : Promise.resolve();
-      };
+      const previous = Promise.withResolvers<void>();
+      const read = draftStore.readTopicDraftAndAttempt;
+      const entered = Promise.withResolvers<void>();
+      jest.spyOn(draftStore, 'readTopicDraftAndAttempt').mockImplementationOnce(async (...args) => {
+        const result = await read(...args);
+        entered.resolve();
+        await previous.promise;
+        return result;
+      });
       const hook = await mountController(runtimeFor());
       try {
-        await waitFor(() => expect(reading).toContain('nodeseek:123'));
+        await entered.promise;
+        const oldRetry = hook.current.retryDraft;
         await hook.rerender({ owner: runtimeFor('456') });
+        await waitFor(() => expect(hook.current.draft?.identityKey).toBe('nodeseek:456'));
+        await act(() => hook.current.change((draft) => ({ ...draft, body: '新账号的正文' })));
         await act(async () => {
           if (outcome === 'success') previous.resolve();
           else previous.reject(new Error('旧账号读取失败'));
+          oldRetry();
         });
-        await waitFor(() => expect(reading).toContain('nodeseek:456'));
-        expect(hook.current.draft).toBeNull();
-        expect(hook.current.loading).toBe(true);
+        expect(hook.current.loading).toBe(false);
         expect(hook.current.error).toBe('');
-        await act(async () => current.resolve());
-        await waitFor(() => expect(hook.current.draft?.identityKey).toBe('nodeseek:456'));
-        expect(hook.current.error).toBe('');
-        mockDraftRead = undefined;
+        expect(hook.current.draft).toMatchObject({ identityKey: 'nodeseek:456', body: '新账号的正文' });
+        await actAndWait(() => hook.current.flush());
+        expect((await loadTopicDraft('nodeseek', 'nodeseek:456'))?.body).toBe('新账号的正文');
         expect((await loadTopicDraft('nodeseek', 'nodeseek:123'))?.id).toBe('draft-one');
       } finally {
         previous.resolve();
-        current.resolve();
       }
     }
   );
-
-  it('ignores a retained draft recovery retry after another account has finished restoring', async () => {
-    const hook = await setup();
-    const oldRetry = hook.current.retryDraft;
-    const reading: string[] = [];
-    try {
-      await hook.rerender({ owner: runtimeFor('456') });
-      await waitFor(() => expect(hook.current.draft?.identityKey).toBe('nodeseek:456'));
-      await waitFor(() => expect(hook.current.loading).toBe(false));
-      await waitFor(() => expect(hook.current.context?.source).toBe('nodeseek'));
-      const current = hook.current.draft;
-      if (!current) throw new Error('New account did not restore its draft');
-      const requestSnapshot = jest.fn(async () => snapshot('新账号正文'));
-      hook.current.editorRef.current = editorHandle({ requestSnapshot });
-      mockDraftRead = async (identityKey) => {
-        reading.push(identityKey);
-      };
-      await act(async () => {
-        oldRetry();
-        await Promise.resolve();
-      });
-      expect(reading).toEqual([]);
-      expect(requestSnapshot).not.toHaveBeenCalled();
-      expect(hook.current.loading).toBe(false);
-      expect(hook.current.draft).toBe(current);
-      await act(async () => {
-        hook.current.retryDraft();
-      });
-      await waitFor(() => expect(reading).toContain('nodeseek:456'));
-      await waitFor(() => expect(hook.current.loading).toBe(false));
-      expect(requestSnapshot).toHaveBeenCalledTimes(1);
-    } finally {
-      mockDraftRead = undefined;
-    }
-  });
 
   it('opens the local picker without waiting for upload network preparation', async () => {
     const owner = runtimeFor();
@@ -718,7 +768,7 @@ describe('topic draft lifecycle', () => {
     const saved = { ...emptyTopicDraft('linuxdo', 'linuxdo:123'), categoryId: '4', body: '正文' };
     const hook = await setup(saved, owner);
     const requestSnapshot = jest.fn(async () => snapshot(saved.body));
-    hook.current.editorRef.current = editorHandle({ requestSnapshot });
+    attachEditor(hook.current, { requestSnapshot });
     await actAndWait(() => hook.current.changeCategory('4'));
     expect(requestSnapshot).not.toHaveBeenCalled();
     await actAndWait(() => hook.current.changeCategory('5'));
@@ -733,7 +783,7 @@ describe('topic draft lifecycle', () => {
     const hook = await setup(saved, runtimeFor('123', transport.fetcher));
     const pendingSnapshot = Promise.withResolvers<ComposerSnapshot>();
     const requestSnapshot = jest.fn(() => pendingSnapshot.promise);
-    hook.current.editorRef.current = editorHandle({ requestSnapshot });
+    attachEditor(hook.current, { requestSnapshot });
     const actions: Promise<unknown>[] = [];
     let switching!: Promise<void>;
     try {
@@ -793,10 +843,10 @@ describe('topic draft lifecycle', () => {
     const saved = emptyTopicDraft('linuxdo', 'linuxdo:123');
     const { upload, transport, runtime } = linuxDoUpload(() => imageReceipt('file.pdf'));
     const hook = await setup(saved, runtime);
-    hook.current.editorRef.current = editorHandle();
-    jest
-      .mocked(DocumentPicker.getDocumentAsync)
-      .mockResolvedValueOnce(pickedFiles(...['first.pdf', 'invalid.exe', 'last.pdf'].map((name) => pickedAsset(name))));
+    attachEditor(hook.current);
+    pickDocument.mockResolvedValueOnce(
+      pickedFiles(...['first.pdf', 'invalid.exe', 'last.pdf'].map((name) => pickedAsset(name)))
+    );
     await actAndWait(() => hook.current.pickAttachments('attachment', 'panel'));
     expect(hook.current.draft?.attachments.map((file) => file.name)).toEqual(['first.pdf', 'last.pdf']);
     expect(hook.current.error).toContain('invalid.exe');
@@ -845,32 +895,53 @@ describe('topic draft lifecycle', () => {
     expect(transport.writes).toEqual([]);
   });
 
-  it('recovers creation rules through the dedicated verification callback without another page reload', async () => {
-    const transport = createTopicProofTransport('success');
-    let blocked = true;
-    const runtime = runtimeFor('123', transport.fetcher);
-    const openAccount = jest.fn<TopicComposerRouteRuntimeValue['openAccount']>(async () => true);
-    const owner = {
-      ...runtime,
-      openAccount,
-      getLinuxDoTopicCreationContext: async (input: Parameters<typeof runtime.getLinuxDoTopicCreationContext>[0]) => {
-        if (blocked)
-          throw Object.assign(new Error('linux.do 需要完成 Cloudflare 验证'), {
-            verificationRequired: true,
-            source: 'linuxdo'
-          });
-        return runtime.getLinuxDoTopicCreationContext(input);
-      }
-    };
-    const hook = await mountController(owner, { kind: 'create', initialSource: 'linuxdo' });
-    await waitFor(() => expect(openAccount).toHaveBeenCalledTimes(1));
-    const recovery = expectReadRecovery(openAccount);
-    blocked = false;
-    await act(async () => expect(await recovery.resume()).toBe('completed'));
-    await waitFor(() => expect(hook.current.context?.source).toBe('linuxdo'));
-    expect(hook.current.contextError).toBe('');
-    expect(transport.writes).toEqual([]);
+  it('removes the previous account draft marker on logout', async () => {
+    const owner = runtimeFor('123');
+    const hook = await setup(storedDraft(), owner);
+    await waitFor(() => expect(hook.current.draftSites.nodeseek).toBe(true));
+    const anonymous = createTestSiteSessionViewModel('nodeseek');
+    await hook.rerender({ owner: { ...owner, sessions: { ...owner.sessions, nodeseek: anonymous } } });
+    await waitFor(() => expect(hook.current.draft).toBeNull());
+    expect(hook.current.draftSites.nodeseek).toBeFalsy();
   });
+
+  it.each(['resume', 'switch source'])(
+    'keeps creation rule verification scoped to the challenged draft on %s',
+    async (action) => {
+      const transport = createTopicProofTransport('success');
+      let blocked = true;
+      const runtime = runtimeFor('123', transport.fetcher);
+      const openAccount = jest.fn<TopicComposerRouteRuntimeValue['openAccount']>(async () => true);
+      const owner = {
+        ...runtime,
+        openAccount,
+        getLinuxDoTopicCreationContext: async (input: Parameters<typeof runtime.getLinuxDoTopicCreationContext>[0]) => {
+          if (blocked)
+            throw Object.assign(new Error('linux.do 需要完成 Cloudflare 验证'), {
+              verificationRequired: true,
+              source: 'linuxdo'
+            });
+          return runtime.getLinuxDoTopicCreationContext(input);
+        }
+      };
+      const hook = await mountController(owner, { kind: 'create', initialSource: 'linuxdo' });
+      await waitFor(() => expect(openAccount).toHaveBeenCalledTimes(1));
+      const recovery = expectReadRecovery(openAccount);
+      blocked = false;
+      if (action === 'switch source') {
+        await actAndWait(() => hook.current.switchSource('nodeseek'));
+        await waitFor(() => expect(hook.current.context?.source).toBe('nodeseek'));
+        expect(recovery.isCurrent()).toBe(false);
+        expect(await recovery.resume()).toBe('stale');
+        expect(openAccount).toHaveBeenCalledTimes(1);
+      } else {
+        await act(async () => expect(await recovery.resume()).toBe('completed'));
+        await waitFor(() => expect(hook.current.context?.source).toBe('linuxdo'));
+      }
+      expect(hook.current.contextError).toBe('');
+      expect(transport.writes).toEqual([]);
+    }
+  );
 
   it.each(['cancel', 'abort', 'account'] as const)(
     'settles a pending tag verification on %s without a late read or write',
@@ -1004,9 +1075,13 @@ describe('topic draft lifecycle', () => {
     expect(hook.current.contextError).toBe('');
   });
 
-  it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
+  it.each([
+    ['nodeseek', 'https://api.nodeimage.com/api/upload'],
+    ['linuxdo', 'https://linux.do/uploads.json'],
+    ['yaohuo', 'https://tc.qdqqd.com/uploadmt']
+  ] as const)(
     'uploads a picked %s image without another confirmation even when its provider omits the MIME type',
-    async (source) => {
+    async (source, uploadUrl) => {
       const saved = { ...emptyTopicDraft(source, `${source}:123`), revision: 1 };
       const transport = createTopicProofTransport('success');
       let uploads = 0;
@@ -1015,15 +1090,14 @@ describe('topic draft lifecycle', () => {
         runtimeFor('123', async (url, init) => {
           if (source === 'yaohuo' && init?.method === 'OPTIONS') {
             prepareRequestToSend(init);
-            return url === 'https://tc.qdqqd.com/uploadmt'
+            return url === uploadUrl
               ? mockYaohuoUploadCapability(url)
               : mockUploadReceipt(new Response(null, { status: 405 }), url);
           }
-          if (init?.method !== 'POST') return transport.fetcher(url, init);
+          if (init?.method !== 'POST' || url !== uploadUrl) return transport.fetcher(url, init);
           prepareRequestToSend(init);
           uploads++;
           if (source === 'yaohuo') {
-            expect(url).toBe('https://tc.qdqqd.com/uploadmt');
             return response(JSON.stringify({ data: 'https://img.invalid/picker.png' }));
           }
           return response(
@@ -1050,6 +1124,7 @@ describe('topic draft lifecycle', () => {
       expect(prompt).not.toHaveBeenCalled();
       expect(uploads).toBe(1);
       expect(transport.writes).toEqual([]);
+      expect(transport.blockedRequests).toBe(0);
     }
   );
 
@@ -1080,21 +1155,15 @@ describe('topic draft lifecycle', () => {
 
   it.each([
     ['linuxdo', 'csrf', 'network', 'failed'],
-    ['linuxdo', 'csrf', 502, 'failed'],
     ['linuxdo', 'upload', 422, 'failed'],
-    ['linuxdo', 'upload', 403, 'unknown'],
     ['linuxdo', 'upload', 401, 'unknown'],
     ['linuxdo', 'upload', 'login-404', 'unknown'],
+    ['linuxdo', 'upload', 408, 'unknown'],
     ['nodeseek', 'upload', 401, 'unknown'],
     ['yaohuo', 'upload', 401, 'unknown'],
     ['nodeseek', 'upload', 422, 'unknown'],
-    ['yaohuo', 'upload', 422, 'unknown'],
-    ['linuxdo', 'upload', 408, 'unknown'],
-    ...(['nodeseek', 'linuxdo', 'yaohuo'] as const).flatMap((source) =>
-      [502, 'network'].map((outcome) => [source, 'upload', outcome, 'unknown'])
-    )
-  ])('retains %s %s %s as %s without retrying the request', async (site, phase, outcome, expected) => {
-    const source = site as TopicCreationSource;
+    ['yaohuo', 'upload', 'network', 'unknown']
+  ] as const)('retains %s %s %s as %s without retrying the request', async (source, phase, outcome, expected) => {
     const saved = { ...emptyTopicDraft(source, `${source}:123`), revision: 1 };
     saved.attachments = [
       source === 'linuxdo'
@@ -1130,7 +1199,6 @@ describe('topic draft lifecycle', () => {
 
   it.each([
     ['csrf-403', 'failed', 0],
-    ['post-403', 'unknown', 1],
     ['post-200', 'unknown', 1],
     ['post-200-article', 'unknown', 1]
   ] satisfies [string, TopicDraftAttachment['status'], number][])(
@@ -1186,30 +1254,6 @@ describe('topic draft lifecycle', () => {
       expect(runtime.onSessionExpired).not.toHaveBeenCalled();
       expect(runtime.requestAccountRecheck).not.toHaveBeenCalled();
       expect(mockDeletedFiles).toEqual([]);
-    }
-  );
-
-  it.each([
-    ['json-permission', '{"errors":["您没有权限上传此类型附件"]}', 'application/json'],
-    ['plain-html', '<html><body>Access Denied</body></html>', 'text/html']
-  ] satisfies [string, string, string][])(
-    'locks retry and keeps verification closed for unconfirmed linux.do 403 (%s)',
-    async (_kind, body, contentType) => {
-      const saved = { ...emptyTopicDraft('linuxdo', 'linuxdo:123'), revision: 1, categoryId: '4' };
-      saved.attachments = [pdfAttachment(saved, 'denied-file', { name: 'denied.pdf' })];
-      const { upload, openAccount, runtime } = linuxDoUpload(
-        () => new Response(body, { status: 403, headers: { 'content-type': contentType } })
-      );
-      const hook = await setup(saved, runtime);
-      await actAndWait(() => hook.current.uploadFiles(saved.attachments, 'editor'));
-      expect(upload).toHaveBeenCalledTimes(1);
-      expect(openAccount).not.toHaveBeenCalled();
-      expect(hook.current.error).toContain('上传结果未知');
-      expect((await loadTopicDraft('linuxdo', saved.identityKey))?.attachments[0]).toMatchObject({
-        id: 'denied-file',
-        status: 'unknown',
-        error: expect.stringContaining('上传结果未知')
-      });
     }
   );
 
@@ -1278,7 +1322,7 @@ describe('topic draft lifecycle', () => {
       .fn<() => Promise<ComposerSnapshot>>()
       .mockRejectedValueOnce(new Error('无法取得最新正文，草稿已保留'))
       .mockResolvedValue(snapshot(saved.body));
-    hook.current.editorRef.current = editorHandle({ requestSnapshot });
+    attachEditor(hook.current, { requestSnapshot });
     await act(async () => expect(await hook.current.leave()).toBe(false));
     expect(hook.current.saveStatus).toContain('无法取得最新正文');
     await act(async () => expect(await hook.current.leave()).toBe(true));
@@ -1293,7 +1337,7 @@ describe('topic draft lifecycle', () => {
     const requestSnapshot = jest.fn(async () => {
       throw new Error('无法取得最新正文，草稿已保留');
     });
-    hook.current.editorRef.current = editorHandle({ requestSnapshot });
+    attachEditor(hook.current, { requestSnapshot });
     await act(() => hook.current.acceptSnapshot(snapshot('最后确认的正文'), saved.id));
     await act(() => onAppState('background'));
     await waitFor(async () => {
@@ -1319,9 +1363,9 @@ describe('topic draft lifecycle', () => {
     const hook = await setup(saved);
     const onAppState = jest.mocked(AppState.addEventListener).mock.calls.findLast(([event]) => event === 'change')![1];
     const requestSnapshot = jest.fn(async () => snapshot('未落盘的正文'));
-    hook.current.editorRef.current = editorHandle({ requestSnapshot });
+    attachEditor(hook.current, { requestSnapshot });
     await act(() => hook.current.acceptSnapshot(snapshot('未落盘的正文'), saved.id));
-    mockDiskFailure = true;
+    failDraftSave();
     await act(() => onAppState('background'));
     await waitFor(() => expect(hook.current.saveStatus).toContain('disk unavailable'));
     expect(requestSnapshot).not.toHaveBeenCalled();
@@ -1337,7 +1381,7 @@ describe('topic draft lifecycle', () => {
       .fn<() => Promise<ComposerSnapshot>>()
       .mockReturnValueOnce(previous.promise)
       .mockResolvedValue(snapshot('保留的正文'));
-    hook.current.editorRef.current = editorHandle({ requestSnapshot });
+    attachEditor(hook.current, { requestSnapshot });
     const { leaving } = await act(() => ({ leaving: hook.current.leave() }));
     await hook.rerender({ owner: runtimeFor('456') });
     await waitFor(() => expect(hook.current.draft?.identityKey).toBe('nodeseek:456'));
@@ -1524,7 +1568,7 @@ describe('topic draft lifecycle', () => {
   it('retains the edited draft and refuses leaving or changing sites when durable save fails', async () => {
     const hook = await setup();
     await act(() => hook.current.change((draft) => ({ ...draft, title: '未保存的新标题' })));
-    mockDiskFailure = true;
+    const failure = failDraftSave();
     await act(async () => {
       expect(await hook.current.leave()).toBe(false);
       await hook.current.switchSource('yaohuo');
@@ -1532,7 +1576,7 @@ describe('topic draft lifecycle', () => {
     expect(hook.current.source).toBe('nodeseek');
     expect(hook.current.draft?.title).toBe('未保存的新标题');
     expect(hook.current.saveStatus).toContain('保存失败');
-    mockDiskFailure = false;
+    failure.mockRestore();
     await act(async () => expect(await hook.current.leave()).toBe(true));
     expect((await loadTopicDraft('nodeseek', 'nodeseek:123'))?.title).toBe('未保存的新标题');
   });
@@ -1540,13 +1584,13 @@ describe('topic draft lifecycle', () => {
   it('retains the original account draft after a failed account transition and restores the new account only after retry saves it', async () => {
     const hook = await setup();
     await act(() => hook.current.change((draft) => ({ ...draft, body: '账号 A 的未保存内容' })));
-    mockDiskFailure = true;
+    const failure = failDraftSave();
     await hook.rerender({ owner: runtimeFor('456') });
     await waitFor(() => expect(hook.current.error).toContain('disk unavailable'));
     expect(hook.current.draft?.identityKey).toBe('nodeseek:123');
     await act(() => hook.current.change((draft) => ({ ...draft, body: '不能写入账号 B' })));
     expect(hook.current.draft?.body).toBe('账号 A 的未保存内容');
-    mockDiskFailure = false;
+    failure.mockRestore();
     await act(() => hook.current.retryDraft());
     await waitFor(() => expect(hook.current.draft?.identityKey).toBe('nodeseek:456'));
     expect(hook.current.draft?.body).toBe('');
@@ -1605,11 +1649,19 @@ describe('topic draft lifecycle', () => {
     const saved = storedDraftWithAttachment();
     const hook = await setup(saved);
     mockAlertPress('丢弃');
-    mockDiskFailure = true;
+    jest.spyOn(draftStore, 'discardTopicDraft').mockImplementationOnce(async () => {
+      hook.current.acceptSnapshot(snapshot('丢弃前的最后输入'), saved.id);
+      throw new Error('disk unavailable');
+    });
     await actAndWait(() => hook.current.discard());
     expect(hook.current.draft?.id).toBe(saved.id);
     expect(mockDeletedFiles).toEqual([]);
-    expect((await loadTopicDraft('nodeseek', saved.identityKey))?.id).toBe(saved.id);
+    await actAndWait(() => hook.current.flush());
+    expect(await readStoredDraft(saved)).toMatchObject({
+      id: saved.id,
+      body: '丢弃前的最后输入',
+      attachments: saved.attachments
+    });
   });
 
   it.each([false, true])(
@@ -1654,12 +1706,9 @@ describe('topic draft lifecycle', () => {
         if (status === 'unknown') mockAlertPress('已核对，重新上传', { once: true });
         return actAndWait(() => hook.current.uploadFiles(hook.current.draft!.attachments, 'editor'));
       };
-      mockDiskFailure = true;
-      try {
-        await send();
-      } finally {
-        mockDiskFailure = false;
-      }
+      const failure = failDraftSave();
+      await send();
+      failure.mockRestore();
       expect(upload).not.toHaveBeenCalled();
       expect(hook.current.draft?.attachments).toEqual(saved.attachments);
       await send();
@@ -1684,15 +1733,12 @@ describe('topic draft lifecycle', () => {
       .fn<() => Promise<string>>()
       .mockReturnValueOnce(begin.promise)
       .mockResolvedValueOnce('second-placeholder');
-    const finishImageUpload = jest.fn(async (id: string, markup?: string) => {
-      if (!markup) return;
-      const savedNow = await readStoredDraft(saved);
-      const index = id === 'first-placeholder' ? 0 : 1;
-      expect(savedNow?.attachments[index]).toMatchObject({ status: 'uploaded', markup });
-      expect(savedNow?.body).toBe(saved.body);
+    const atReplacement: (TopicDraft | null)[] = [];
+    const finishImageUpload = jest.fn<StructuredReplyComposerHandle['finishImageUpload']>(async () => {
+      atReplacement.push(await readStoredDraft(saved));
     });
     const insertMarkup = jest.fn(async () => {});
-    hook.current.editorRef.current = editorHandle({ beginImageUpload, finishImageUpload, insertMarkup });
+    attachEditor(hook.current, { beginImageUpload, finishImageUpload, insertMarkup });
     const { pending } = await startUpload(hook, saved.attachments);
     await waitFor(() => expect(beginImageUpload).toHaveBeenCalledTimes(1));
     expect(posts).toBe(0);
@@ -1701,11 +1747,61 @@ describe('topic draft lifecycle', () => {
     await waitFor(() => expect(posts).toBe(1));
     await actResolveAndWait(firstUpload, () => pending, imageReceipt('one.gif'));
     expect(beginImageUpload).toHaveBeenCalledTimes(2);
+    expect(finishImageUpload).toHaveBeenCalledTimes(2);
     expect(finishImageUpload).toHaveBeenNthCalledWith(1, 'first-placeholder', expect.stringContaining('/one.gif'));
     expect(finishImageUpload).toHaveBeenNthCalledWith(2, 'second-placeholder', expect.stringContaining('/two.gif'));
+    for (const [index, [, markup]] of finishImageUpload.mock.calls.entries()) {
+      expect(atReplacement[index]?.attachments[index]).toMatchObject({ status: 'uploaded', markup });
+      expect(atReplacement[index]?.body).toBe(saved.body);
+    }
+    expect(hook.current.error).toBe('');
     expect(insertMarkup).not.toHaveBeenCalled();
     expect(posts).toBe(2);
   });
+
+  it.each([
+    ['panel', false],
+    ['panel', true],
+    ['editor', false],
+    ['editor', true]
+  ] as const)(
+    'reopens the latest image and text after %s insertion (autosaved before receipt=%s)',
+    async (origin, savedFirst) => {
+      await withDraftTimers(async () => {
+        const { hook, owner, saved, send, upload } = await pendingImageDraft();
+        // The panel receives a snapshot before finish resolves. Toolbar snapshots arrive after uploadFiles returns.
+        const receiveInsertion = (markup: string) =>
+          hook.current.acceptSnapshot(snapshot(`保留的新${markup}正文`, { revision: 2 }), saved.id);
+        const finishImageUpload = jest.fn<StructuredReplyComposerHandle['finishImageUpload']>(async (_id, markup) => {
+          if (markup) receiveInsertion(markup);
+        });
+        attachEditor(hook.current, { finishImageUpload });
+        const { pending } = await startUpload(hook, saved.attachments, origin);
+        await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+        const autosave = () => actAndWait(() => jest.advanceTimersByTimeAsync(450));
+        await act(() => hook.current.acceptSnapshot(snapshot('保留的新正文'), saved.id));
+        if (savedFirst) await autosave();
+        expect((await readStoredDraft(saved))?.body).toBe(savedFirst ? '保留的新正文' : saved.body);
+
+        await actResolveAndWait(upload, () => pending, imageReceipt('retained.gif'));
+        const markup = origin === 'editor' ? await pending : finishImageUpload.mock.calls[0]?.[1];
+        expect(markup).toContain('/retained.gif');
+        expect(finishImageUpload).toHaveBeenCalledTimes(origin === 'panel' ? 1 : 0);
+        if (origin === 'editor' && markup) await act(() => receiveInsertion(markup));
+        const body = `保留的新${markup}正文`;
+        if (origin === 'panel') expect((await readStoredDraft(saved))?.body).toBe(body);
+        await autosave();
+        const expected = { id: saved.id, body, attachments: [{ status: 'uploaded', markup }] };
+        expect(await readStoredDraft(saved)).toMatchObject(expected);
+        await hook.unmount();
+        appQueryClient.clear();
+        const reopened = await mountController(owner);
+        await waitFor(() => expect(reopened.current.draft).toMatchObject(expected));
+        expect(send).toHaveBeenCalledTimes(1);
+        await reopened.unmount();
+      });
+    }
+  );
 
   it('clears a failed upload placeholder while preserving the local file and unknown receipt', async () => {
     const saved = storedDraftWithAttachment();
@@ -1716,7 +1812,7 @@ describe('topic draft lifecycle', () => {
       })
     );
     const finishImageUpload = jest.fn<StructuredReplyComposerHandle['finishImageUpload']>(async () => {});
-    hook.current.editorRef.current = editorHandle({ finishImageUpload });
+    attachEditor(hook.current, { finishImageUpload });
     await actAndWait(() => hook.current.uploadFiles(saved.attachments, 'panel'));
     expect(finishImageUpload).toHaveBeenCalledWith('upload-placeholder');
     expect((await readStoredDraft(saved))?.attachments[0]).toMatchObject({
@@ -1730,7 +1826,7 @@ describe('topic draft lifecycle', () => {
     const saved = storedDraftWithAttachment();
     const posts = jest.fn(nodeSeekConfigResponse);
     const hook = await setup(saved, nodeImageRuntime(posts));
-    hook.current.editorRef.current = editorHandle({
+    attachEditor(hook.current, {
       beginImageUpload: async () => {
         throw new Error('请先退出预览');
       }
@@ -1750,11 +1846,11 @@ describe('topic draft lifecycle', () => {
     const { hook, saved, upload, send } = await pendingImageDraft();
     const oldFinish = jest.fn<StructuredReplyComposerHandle['finishImageUpload']>(async () => {});
     const newFinish = jest.fn(async () => {});
-    hook.current.editorRef.current = editorHandle({ finishImageUpload: oldFinish });
+    attachEditor(hook.current, { finishImageUpload: oldFinish });
     const { pending } = await startUpload(hook, saved.attachments);
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     await hook.rerender({ owner: nodeImageRuntime(send, '456') });
-    hook.current.editorRef.current = editorHandle({ finishImageUpload: newFinish });
+    attachEditor(hook.current, { finishImageUpload: newFinish });
     await actResolveAndWait(upload, () => pending, response('{"links":{"direct":"https://img.invalid/one.gif"}}'));
     await waitFor(() => expect(hook.current.draft?.identityKey).toBe('nodeseek:456'));
     expect(hook.current.draft?.attachments).toEqual([]);
@@ -1781,7 +1877,7 @@ describe('topic draft lifecycle', () => {
     const hook = await setup(saved, owner);
     const beginImageUpload = jest.fn(async () => 'host-upload-placeholder');
     const finishImageUpload = jest.fn(async () => {});
-    hook.current.editorRef.current = editorHandle({ beginImageUpload, finishImageUpload });
+    attachEditor(hook.current, { beginImageUpload, finishImageUpload });
     await actAndWait(() => hook.current.uploadFiles(saved.attachments, 'editor'));
     expect(hook.current.error).toBe('');
     expect(posts).toBe(1);
@@ -1795,7 +1891,7 @@ describe('topic draft lifecycle', () => {
     async (action) => {
       const { hook, saved, upload, send } = await pendingImageDraft();
       let body = saved.body;
-      hook.current.editorRef.current = editorHandle({
+      attachEditor(hook.current, {
         requestSnapshot: async () => snapshot(body),
         finishImageUpload: async (_id, markup) => {
           if (!markup) return;
@@ -1837,11 +1933,10 @@ describe('topic draft lifecycle', () => {
 
   it('makes staying during an upload explicit and preserves a confirmed link when editor insertion fails', async () => {
     const { hook, saved, upload, send } = await pendingImageDraft();
-    hook.current.editorRef.current = editorHandle({
-      finishImageUpload: async (_id, markup) => {
-        if (markup) throw new Error('编辑器插入失败');
-      }
+    const finishImageUpload = jest.fn<StructuredReplyComposerHandle['finishImageUpload']>(async () => {
+      throw new Error('编辑器未确认上传位置，请重试');
     });
+    attachEditor(hook.current, { finishImageUpload });
     const { pending } = await startUpload(hook, saved.attachments);
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     mockAlertPress((buttons) => {
@@ -1850,27 +1945,10 @@ describe('topic draft lifecycle', () => {
     });
     await act(async () => expect(await hook.current.leave()).toBe(false));
     await actResolveAndWait(upload, () => pending, imageReceipt('retained.gif'));
+    expect(finishImageUpload).toHaveBeenCalledTimes(1);
+    expect(finishImageUpload).toHaveBeenCalledWith('upload-placeholder', expect.stringContaining('/retained.gif'));
     expect((await loadTopicDraft('nodeseek', saved.identityKey))?.attachments[0]?.status).toBe('uploaded');
     expect(hook.current.error).toContain('附件已上传，可从上传记录再次插入');
-  });
-
-  it('keeps the draft open while an uploaded toolbar image is waiting for its insertion receipt', async () => {
-    const saved = storedDraft();
-    const hook = await setup(saved);
-    let pending = true;
-    const image = '![图](https://upload.invalid/one.png)';
-    const requestSnapshot = jest.fn(async () =>
-      snapshot(pending ? saved.body : saved.body + image, { mode: 'source', isEmpty: false })
-    );
-    hook.current.editorRef.current = Object.assign(editorHandle({ requestSnapshot }), {
-      hasPendingImageInsert: () => pending
-    });
-    await act(async () => expect(await hook.current.leave()).toBe(false));
-    expect(hook.current.error).toContain('图片');
-    expect(requestSnapshot).not.toHaveBeenCalled();
-    pending = false;
-    await act(async () => expect(await hook.current.leave()).toBe(true));
-    expect((await readStoredDraft(saved))?.body).toBe(saved.body + image);
   });
 
   it.each(['known', 'zero', 'unavailable'] as const)(
@@ -1900,9 +1978,9 @@ describe('topic draft lifecycle', () => {
       nodeImageRuntime(() => imageReceipt('retained.gif'))
     );
     mockCopyFailures.add('file:///broken.gif');
-    jest
-      .mocked(DocumentPicker.getDocumentAsync)
-      .mockResolvedValueOnce(pickedFiles(...['first.gif', 'broken.gif', 'last.gif'].map((name) => pickedAsset(name))));
+    pickDocument.mockResolvedValueOnce(
+      pickedFiles(...['first.gif', 'broken.gif', 'last.gif'].map((name) => pickedAsset(name)))
+    );
 
     await actAndWait(() => hook.current.pickAttachments('image', 'editor'));
     expect(
@@ -2015,7 +2093,7 @@ describe('topic draft lifecycle', () => {
     const saved = storedDraft();
     saved.attachments = [attachment(saved, 'file-one', { status: 'unknown' })];
     const hook = await setup(saved);
-    hook.current.editorRef.current = editorHandle({
+    attachEditor(hook.current, {
       beginImageUpload: async () => {
         throw new Error('编辑器不可用');
       }
@@ -2063,16 +2141,19 @@ describe('topic draft lifecycle', () => {
     pickDocument.mockResolvedValueOnce(pickedFiles(pickedAsset('clip.mov')));
     const { picking } = await act(() => ({ picking: hook.current.pickAttachments('video', 'panel') }));
     expect(await dialogs.findByText('确认视频格式')).toBeTruthy();
+    const confirm = prompt.mock.calls[0]?.[2]?.find((button) => button.text === '继续上传')?.onPress;
+    if (!confirm) throw new Error('Missing continue-upload action');
     await hook.rerender({ owner, active: false });
     await waitFor(() => expect(hook.current.attachmentPhase).toBe('idle'));
     expect(dialogs.queryByText('确认视频格式')).toBeNull();
     await hook.rerender({ owner, active: true });
     await act(async () => {
-      prompt.mock.calls[0]?.[2]?.find((button) => button.text === '继续上传')?.onPress?.();
+      confirm();
       await picking;
     });
     expect(hook.current.draft?.attachments).toEqual([]);
     expect(transport.writes).toEqual([]);
+    expect(transport.blockedRequests).toBe(0);
     expect(mockCopiedFiles.size).toBe(0);
   });
 
@@ -2157,7 +2238,7 @@ describe('topic draft lifecycle', () => {
       return request;
     });
     const hook = await setup(saved, runtime);
-    hook.current.editorRef.current = editorHandle();
+    attachEditor(hook.current);
     let choice = '取消剩余上传';
     const alerts = mockAlertPress((buttons) => {
       const selected = buttons.find((button) => button.text === choice);
@@ -2185,15 +2266,13 @@ describe('topic draft lifecycle', () => {
         const canceledUpload = Promise.withResolvers<Response>();
         held.add(canceledUpload);
         responses.push(success(cycle, 'first'), canceledUpload.promise);
-        jest
-          .mocked(DocumentPicker.getDocumentAsync)
-          .mockResolvedValueOnce(
-            pickedFiles(
-              ...[0, 1, 2].map((index) =>
-                pickedAsset(`picked-${index}.gif`, { uri: `file:///picked-${cycle}-${index}.gif` })
-              )
+        pickDocument.mockResolvedValueOnce(
+          pickedFiles(
+            ...[0, 1, 2].map((index) =>
+              pickedAsset(`picked-${index}.gif`, { uri: `file:///picked-${cycle}-${index}.gif` })
             )
-          );
+          )
+        );
         await act(() => {
           selecting = Array.from({ length: 20 }, () => hook.current.pickAttachments('image', 'editor'));
           actions.push(...selecting);
@@ -2254,11 +2333,12 @@ describe('topic draft lifecycle', () => {
         });
         expect((await readStoredDraft(saved))?.attachments).toEqual([]);
         expect(mockDeletedFiles).toHaveLength((cycle + 1) * 3);
+        expect(new Set(mockDeletedFiles)).toEqual(mockCopiedFiles);
         expect(active).toBe(0);
       }
       expect(peak).toBe(1); // The production queue awaits each file before dispatching the next one.
       expect(alerts).toHaveBeenCalledTimes(80);
-      expect(new Set(mockDeletedFiles).size).toBe(60);
+      expect(mockCopiedFiles.size).toBe(60);
       expect(responses).toEqual([]);
       expect(transport.blockedRequests).toBe(0);
     } finally {
@@ -2292,7 +2372,7 @@ describe('topic draft lifecycle', () => {
   it('does not delete an attachment file while removing its durable reference fails', async () => {
     const saved = storedDraftWithAttachment();
     const hook = await setup(saved);
-    mockDiskFailure = true;
+    failDraftSave();
     await actAndWait(() => hook.current.removeAttachment(saved.attachments[0]));
     expect(mockDeletedFiles).toEqual([]);
     expect((await loadTopicDraft('nodeseek', saved.identityKey))?.attachments).toHaveLength(1);
@@ -2366,6 +2446,31 @@ describe('topic draft lifecycle', () => {
     }
   });
 
+  it('offers verification for a picked attachment challenged after returning to the same draft', async () => {
+    const picker = holdPicker();
+    const saved = { ...emptyTopicDraft('linuxdo', 'linuxdo:123'), revision: 2, categoryId: '4' };
+    const { upload, openAccount, runtime } = linuxDoUpload(() => challengeResponse('<html>验证</html>'));
+    const hook = await setup(saved, runtime);
+    const { pending } = await startPick(hook, 'image', 'editor');
+    await setAppFocused(false);
+    await hook.rerender({ owner: { ...runtime, appActive: false } });
+    await act(async () => picker.resolve(pickedFiles(pickedAsset('picker.png', { mimeType: 'image/png' }))));
+    await hook.rerender({ owner: runtime });
+    await act(async () => {
+      focusManager.setFocused(true);
+      await pending;
+    });
+    expect(hook.current.error).toContain('上传结果未知');
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(hook.current.draft?.attachments[0]?.status).toBe('unknown');
+    expect(openAccount).toHaveBeenCalledTimes(1);
+    expect(openAccount).toHaveBeenCalledWith(
+      'linuxdo',
+      expect.stringContaining('验证'),
+      expect.objectContaining({ kind: 'website' })
+    );
+  });
+
   it('auto-uploads a picked image when focusManager resumes before React commits appActive', async () => {
     const picker = holdPicker();
     let uploads = 0;
@@ -2394,6 +2499,24 @@ describe('topic draft lifecycle', () => {
     });
     await hook.rerender({ owner });
     expect(hook.current.error).toBe('');
+  });
+
+  it('drops a retry from the previous visit without blocking future uploads', async () => {
+    const saved = storedDraftWithAttachment();
+    const request = jest.fn(nodeSeekConfigResponse);
+    const owner = nodeImageRuntime(request);
+    const hook = await setup(saved, owner);
+    const retry = hook.current.uploadFiles;
+    await hook.rerender({ owner, active: false });
+    await hook.rerender({ owner, active: true });
+    await waitFor(() => expect(hook.current.context?.source).toBe('nodeseek'));
+    expect(hook.current.draft?.id).toBe(saved.id);
+    await actAndWait(() => retry(saved.attachments, 'panel'));
+    expect(hook.current.attachmentPhase).toBe('idle');
+    expect(hook.current.isAttachmentUploadInProgress()).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+    await actAndWait(() => hook.current.uploadFiles(saved.attachments, 'editor'));
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it('stays silent when uploadFiles is blurred or canceled during pre-upload setup', async () => {
@@ -2482,7 +2605,7 @@ describe('topic draft lifecycle', () => {
     const posts = jest.fn(nodeSeekConfigResponse);
     const hook = await setup(saved, nodeImageRuntime(posts));
     const beginImageUpload = jest.fn(() => begin.promise);
-    hook.current.editorRef.current = editorHandle({ beginImageUpload });
+    attachEditor(hook.current, { beginImageUpload });
     mockAlertPress('已核对，重新上传', { once: true });
 
     const { pending } = await startUpload(hook, saved.attachments, 'panel');

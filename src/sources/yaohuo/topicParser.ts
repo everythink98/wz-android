@@ -1,4 +1,5 @@
 import { HTMLElement, type Node } from 'node-html-parser';
+import { yaohuoLinkParameter } from '@/domain/forum/topicLinkIdentity.cjs';
 import type { RepliesResponse, TopicDetail, TopicPoll, TopicPollOption } from '@/domain/forum/models';
 import {
   absoluteUrl,
@@ -11,6 +12,7 @@ import {
   hasHtmlClass,
   hasRenderableHtmlContent,
   htmlClassTokens,
+  htmlElementAttributes,
   nodeTagName,
   parseHtml,
   parseForumContentHtml,
@@ -22,8 +24,9 @@ import {
   walkHtmlElements,
   type ForumTextTape
 } from '@/domain/forum/html';
-import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
-import { markYaohuoFaceImages } from '@/domain/forum/forumContentMedia';
+import { prepareForumContentHtml, prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
+import { sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
+import { markYaohuoFaceImages, selectImageOriginalSource } from '@/domain/forum/forumContentMedia';
 import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import { resolveSafeHttpUrl } from '@/domain/forum/safeUrls';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
@@ -32,11 +35,16 @@ import {
   extractYaohuoTopicParts as extractTopicParts,
   extractYaohuoUserIdFromHref as extractUserIdFromHref,
   nextYaohuoPage,
+  parseYaohuoOpeningTarget,
+  parseYaohuoRequestUrl,
+  yaohuoEditLink,
   yaohuoBoardFromListLink,
+  yaohuoPageNumber,
   yaohuoReportedTotalPages,
   yaohuoReplyForm,
   yaohuoUserUrl as userUrl
 } from './protocol';
+import { RestrictedTopicError } from '@/sources/sourceErrors';
 import { normalizeYaohuoReplyDeletePath, YAOHUO_REPLY_DELETE_PATH, type YaohuoReplyDeletion } from './actionRequest';
 import { parseYaohuoTopicPage, type YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 import {
@@ -127,16 +135,14 @@ function hasRenderableYaohuoPostContent(html: string) {
 
 function extractRawYaohuoPostContent(html: string) {
   const marked = extractMarkedContentBounds(html, '<!--listS-->', '<!--listE-->');
-  if (!marked) {
-    return '';
-  }
+  if (!marked) return;
   const rest = html.slice(marked.endIndex);
   const boundaryIndex = firstYaohuoRawPostBoundaryIndex(rest);
   const followingContent = (boundaryIndex >= 0 ? rest.slice(0, boundaryIndex) : rest).replace(
     /^\s*(?:<\/div>\s*)+/,
     ''
   );
-  return [marked.content, followingContent].filter(hasRenderableYaohuoPostContent).join('\n');
+  return { article: marked.content, following: followingContent };
 }
 
 function hasExcludedYaohuoClass(node: HTMLElement) {
@@ -144,12 +150,6 @@ function hasExcludedYaohuoClass(node: HTMLElement) {
     .toLowerCase()
     .split(/\s+/)
     .some((name) => yaohuoNonPostClassNames.has(name));
-}
-
-function isHtmlElementNode(node: unknown): node is HTMLElement {
-  return Boolean(
-    node && typeof node === 'object' && 'tagName' in node && typeof (node as HTMLElement).getAttribute === 'function'
-  );
 }
 
 function collectFollowingYaohuoPostContent(mainContent: HTMLElement | null | undefined) {
@@ -169,7 +169,7 @@ function collectFollowingYaohuoPostContent(mainContent: HTMLElement | null | und
     }
     const html = node.toString();
     const text = forumNodeText(node).replace(/\s+/g, ' ').trim();
-    const element = isHtmlElementNode(node) ? node : undefined;
+    const element = node instanceof HTMLElement ? node : undefined;
     if (element?.matches('.tipmini') && yaohuoEditRecord(text)) break;
     if (!hasRenderableYaohuoPostContent(html)) continue;
     if (yaohuoPostBoundaryTextPattern.test(text) && !yaohuoDownloadContentPattern.test(`${text} ${html}`)) break;
@@ -300,7 +300,7 @@ function appendYaohuoPostContent(
 function yaohuoAttachmentTrailingNodes(node: HTMLElement, nextSiblings: Map<Node, Node | undefined>) {
   const trailing: Node[] = [];
   for (let sibling = nextSiblings.get(node); sibling; sibling = nextSiblings.get(sibling)) {
-    if (!isHtmlElementNode(sibling)) {
+    if (!(sibling instanceof HTMLElement)) {
       if (isEmptyYaohuoBoundaryNode(sibling)) {
         trailing.push(sibling);
         continue;
@@ -343,7 +343,6 @@ function yaohuoAttachmentHtml(node: HTMLElement, trailingNodes: readonly Node[])
         '</div>'
       ].join('');
     })
-    .filter(Boolean)
     .join('');
   return `<div class="forum-attachment">${
     summary ? `<div class="forum-attachment-meta">${escapeHtmlFully(summary)}</div>` : ''
@@ -351,15 +350,13 @@ function yaohuoAttachmentHtml(node: HTMLElement, trailingNodes: readonly Node[])
 }
 
 function isEmptyYaohuoBoundaryNode(node: Node) {
-  if (!isHtmlElementNode(node)) {
+  if (!(node instanceof HTMLElement)) {
     return !forumNodeText(node).trim();
   }
   const tagName = String(node.rawTagName || node.tagName || '').toLowerCase();
   if (tagName === 'br') return true;
   return (
-    ['div', 'p', 'span'].includes(tagName) &&
-    !node.querySelector('img, video, forum-video, a[href]') &&
-    !elementText(node)
+    ['div', 'p', 'span'].includes(tagName) && !node.querySelector('a[href]') && !hasRenderableHtmlContent('', node)
   );
 }
 
@@ -397,7 +394,7 @@ function trimYaohuoArticleBoundaries(root: HTMLElement) {
       trimmedEnd = kept.length;
     };
     for (const node of parent.childNodes) {
-      if (isHtmlElementNode(node) && attachments.has(node)) trimEnd();
+      if (node instanceof HTMLElement && attachments.has(node)) trimEnd();
       if (parent === root && !kept.length) {
         if (isEmptyYaohuoBoundaryNode(node)) continue;
         trimmedEnd = 1;
@@ -486,12 +483,12 @@ function readableYaohuoActivityText(value: unknown) {
     .trim();
 }
 
+const yaohuoAuthoredContent =
+  '.bbscontent, .recontent, .list-reply, .line1, .line2, .post-content, .retext, blockquote';
+
 function yaohuoActivitySummaryHtml(root: ReturnType<typeof parseHtml>) {
-  const parts = [
-    root.querySelector('.notification-text'),
-    root.querySelector('.paibi'),
-    root.querySelector('#stamp-badge, .post-badge')
-  ]
+  const parts = ['.notification-text', '.paibi', '#stamp-badge, .post-badge']
+    .map((selector) => root.querySelectorAll(selector).find((node) => !node.closest(yaohuoAuthoredContent)))
     .map((node) => (node ? readableYaohuoActivityText(node.toString()) : ''))
     .filter(Boolean);
   return parts.length
@@ -499,29 +496,48 @@ function yaohuoActivitySummaryHtml(root: ReturnType<typeof parseHtml>) {
     : '';
 }
 
-function parseVoteOptions(root: ReturnType<typeof parseHtml>) {
+const legacyVoteLinkSelector = 'a[href*="vid="]';
+
+function legacyVoteText(node: HTMLElement) {
+  const excluded = node.querySelectorAll(`${yaohuoAuthoredContent}, ${legacyVoteLinkSelector}`);
+  return forumNodeText(node, new Set(excluded)).replace(/\s+/g, ' ').trim();
+}
+
+function parseVoteOptions(containers: readonly HTMLElement[]) {
   const options: TopicPollOption[] = [];
+  const notices: string[] = [];
   const parenthesizedCount = /[（(]\s*(\d+)\s*票?\s*[）)]\s*$/;
   const trailingCount = /(^|\D)(\d+)\s*票\s*$/;
-  root.querySelectorAll('.toupiao').forEach((element) => {
-    element.querySelectorAll('a[href*="vid="]').forEach((link) => {
+  const inContent = createClosestElementLookup(yaohuoAuthoredContent);
+  const polls = containers.filter((node) => !inContent(node));
+  for (const element of polls) {
+    notices.push(legacyVoteText(element));
+    element.querySelectorAll(legacyVoteLinkSelector).forEach((link) => {
+      if (inContent(link)) return;
       const id = link.getAttribute('href')?.match(/[?&]vid=(\d+)/i)?.[1];
-      const text = elementText(link);
+      const text = legacyVoteText(link);
       if (!id || !text) {
         return;
       }
-      const count = parsePositiveInteger(text.match(parenthesizedCount)?.[1] || text.match(trailingCount)?.[2]);
+      const count = yaohuoCount(text.match(parenthesizedCount)?.[1] || text.match(trailingCount)?.[2]);
       const label = text
         .replace(/^\[[^\]]+\]\s*/, '')
         .replace(parenthesizedCount, '')
         .replace(trailingCount, '$1')
         .trim();
       if (label) {
-        options.push({ id, label, count, selected: /已投|已选|当前/i.test(text) });
+        options.push({
+          id,
+          label,
+          ...(count === undefined ? {} : { count }),
+          selected: /^\[(?:已投票?|已选|当前)\]/.test(text)
+        });
       }
     });
-  });
-  return options;
+  }
+  const next = polls.at(-1)?.nextElementSibling;
+  if (next && nodeTagName(next) === 'span' && !inContent(next)) notices.push(legacyVoteText(next));
+  return { options, status: notices.join(' ') };
 }
 
 function parseYaohuoVoteChoiceLimits(text: string) {
@@ -533,7 +549,8 @@ function parseYaohuoVoteChoiceLimits(text: string) {
 function parseVotePolls(
   root: ReturnType<typeof parseHtml>,
   topicId: string,
-  voteContainer: HTMLElement | undefined
+  voteContainer: HTMLElement | undefined,
+  legacyVotes: readonly HTMLElement[]
 ): TopicPoll[] | undefined {
   const hasVoted = root.querySelector('body')?.getAttribute('data-has-voted') === 'true';
   if (voteContainer) {
@@ -584,13 +601,14 @@ function parseVotePolls(
       }
     ];
   }
-  const options = parseVoteOptions(root);
+  const { options, status } = parseVoteOptions(legacyVotes);
   if (!options.length) {
     return undefined;
   }
-  const text = elementText(root);
+  const text = status + ' ' + elementText(root.querySelector('div.bbscontent'));
   const { min, max } = parseYaohuoVoteChoiceLimits(text);
-  const viewer = hasVoted ? yaohuoViewerConfig(root) : undefined;
+  const voted = hasVoted || options.some((option) => option.selected) || /已投票|已经投票|您已投/i.test(status);
+  const viewer = voted ? yaohuoViewerConfig(root) : undefined;
   const multiple = /多选|可选\s*\d+\s*项|至少\s*(?:选择\s*)?\d+\s*项|至少\s*选择|最多\s*(?:选择)?\s*\d+\s*项/i.test(
     text
   );
@@ -599,8 +617,8 @@ function parseVotePolls(
       id: `yaohuo-${topicId}`,
       title: '投票',
       ...(viewer ? { viewerId: viewer.userId } : {}),
-      voted: hasVoted || options.some((option) => option.selected) || /已投票|已经投票|您已投/i.test(text),
-      closed: /投票(?:已)?(?:结束|关闭|截止)|已结束投票/i.test(text),
+      voted,
+      closed: /投票(?:已)?(?:结束|关闭|截止)|已结束投票/i.test(status),
       multiple,
       readonly: true,
       ...(min !== undefined ? { min } : {}),
@@ -647,8 +665,6 @@ export function parseYaohuoFavoriteRecordId(html: string, topicId: string | numb
 const YAOHUO_FAVORITE_CONTENT_CLASS_PATTERN = /(?:^|\s)(?:bbscontent|recontent)(?:\s|$)/;
 const YAOHUO_REPLY_CONTENT_CLASS_PATTERN = /(?:^|\s)(?:retext|post-content)(?:\s|$)/;
 const YAOHUO_REPLY_ROW_CLASS_PATTERN = /(?:^|\s)(?:list-reply|line1|line2)(?:\s|$)/;
-const YAOHUO_REPLY_ROWS_SELECTOR =
-  'div.list-reply, div.line1, div.line2, .recontent > .forum-container > div.forum-post, .recontent [data-reply-id][data-floor]';
 
 function isClassOrBlockquote(pattern: RegExp) {
   return (node: HTMLElement, tag = nodeTagName(node)) =>
@@ -658,24 +674,14 @@ function isClassOrBlockquote(pattern: RegExp) {
 const isYaohuoReplyContentNode = isClassOrBlockquote(YAOHUO_REPLY_CONTENT_CLASS_PATTERN);
 const isYaohuoFavoriteContentNode = isClassOrBlockquote(YAOHUO_FAVORITE_CONTENT_CLASS_PATTERN);
 
-function elementsOutsideContent(root: HTMLElement, selector: string, content: string) {
-  const isContent =
-    content === replyContent
-      ? isYaohuoReplyContentNode
-      : content === '.bbscontent, .recontent, blockquote'
-        ? isYaohuoFavoriteContentNode
-        : (node: HTMLElement) => node.matches(content);
+function elementsOutsideContent(root: HTMLElement, kind: 'reply' | 'favorite') {
+  const isContent = kind === 'reply' ? isYaohuoReplyContentNode : isYaohuoFavoriteContentNode;
   if (hasHtmlAncestor(root, (current) => isContent(current))) return [];
   const results: HTMLElement[] = [];
-  const isReplyRows = selector === YAOHUO_REPLY_ROWS_SELECTOR;
-  const match =
-    selector === '.modern-list-item'
-      ? (node: HTMLElement) => hasHtmlClass(node, 'modern-list-item')
-      : (node: HTMLElement) => node.matches(selector);
   walkHtmlElements(root, (node, tag) => {
     if (isContent(node, tag)) return false;
-    if (!isReplyRows) {
-      if (match(node)) results.push(node);
+    if (kind === 'favorite') {
+      if (hasHtmlClass(node, 'modern-list-item')) results.push(node);
       return;
     }
     if (!node.rawAttrs) return;
@@ -713,7 +719,7 @@ function favoriteRecordIds(item: HTMLElement) {
 
 export function yaohuoFavoriteRecordInDocument(root: HTMLElement, expectedTopicId: string) {
   if (!yaohuoCount(expectedTopicId)) return;
-  const rows = elementsOutsideContent(root, '.modern-list-item', '.bbscontent, .recontent, blockquote').map((item) => ({
+  const rows = elementsOutsideContent(root, 'favorite').map((item) => ({
     topics: new Set(
       item
         .querySelectorAll('a[href]')
@@ -736,6 +742,9 @@ export function yaohuoTopicControls(root: HTMLElement) {
   const notices: HTMLElement[] = [];
   const links: HTMLElement[] = [];
   let voteContainer: HTMLElement | undefined;
+  let authorSection: HTMLElement | undefined;
+  let authorLink: HTMLElement | undefined;
+  const legacyVotes: HTMLElement[] = [];
   let emptyReplies = false;
   // The site uses different exclusion zones for notices, navigation and the empty-replies marker.
   const pending = [{ node: root, allowNavigation: true, allowPoll: true }];
@@ -748,8 +757,17 @@ export function yaohuoTopicControls(root: HTMLElement) {
     const allowNavigation = entry.allowNavigation && !classes.includes('recontent');
     const allowPoll = allowNavigation && entry.allowPoll && !classes.some((name) => replyRowClasses.has(name));
     if (allowPoll) {
+      if (tag === 'div' && (classes.includes('subtitle') || classes.includes('louzhuxinxi'))) authorSection ??= node;
+      if (
+        !authorLink &&
+        tag === 'a' &&
+        /userinfo|touserid/i.test(node.getAttribute('href') || '') &&
+        node.closest('div.subtitle')
+      )
+        authorLink = node;
       if (classes.some((name) => siteNoticeClasses.has(name))) notices.push(node);
       if (!voteContainer && classes.includes('vote-container')) voteContainer = node;
+      if (classes.includes('toupiao')) legacyVotes.push(node);
     }
     if (allowNavigation && tag === 'a' && node.hasAttribute('href')) links.push(node);
     if (!emptyReplies && tag === 'div' && classes.includes('view-no-reply-tip')) {
@@ -759,7 +777,7 @@ export function yaohuoTopicControls(root: HTMLElement) {
     for (let index = children.length - 1; index >= 0; index--)
       pending.push({ node: children[index], allowNavigation, allowPoll });
   }
-  return { emptyReplies, links, notices, voteContainer };
+  return { emptyReplies, links, notices, voteContainer, legacyVotes, authorLink, authorSection };
 }
 
 export function yaohuoTopicHeader(root: HTMLElement) {
@@ -774,16 +792,27 @@ export function yaohuoTopicHeader(root: HTMLElement) {
   return { contentText, title: topicTitle(root, contentText) || '' };
 }
 
-export function yaohuoTopicCategoryId(root: HTMLElement, id: string, url?: string, links?: readonly HTMLElement[]) {
+export function yaohuoTopicCategoryId(
+  root: HTMLElement,
+  id: string,
+  url?: string,
+  links?: readonly HTMLElement[],
+  use: 'read' | 'edit' = 'read'
+) {
   const formClassId = yaohuoReplyForm(root, id, url || BASE_URL)?.fields.get('classid');
   if (formClassId) return formClassId;
-  const urlClassId = extractTopicParts(url).classId;
+  const urlClassId = use === 'read' ? extractTopicParts(url).classId : undefined;
   let navigationClassId;
   for (const link of links ?? yaohuoTopicControls(root).links) {
     const href = link.getAttribute('href') || '';
-    if (!href.includes('classid=')) continue;
+    if (!/[?&]classid=/i.test(href)) continue;
     const parts = extractTopicParts(href);
-    if (parts.id === id && parsePositiveInteger(parts.classId)) return parts.classId;
+    if (
+      parts.id === id &&
+      parts.classId &&
+      (use === 'edit' ? /^[1-9]\d*$/.test(parts.classId) : parsePositiveInteger(parts.classId))
+    )
+      return parts.classId;
     if (!navigationClassId && link.closest('.Postinfo, .subtitle, .post-navigation'))
       navigationClassId = yaohuoBoardFromListLink(href, url);
   }
@@ -800,11 +829,11 @@ function yaohuoReplyNavigation(root: HTMLElement, links: readonly HTMLElement[],
     const href = link.getAttribute('href') || '';
     const text = elementText(link);
     if (text === '管理') yaohuoManagement ??= parseYaohuoTopicPage(href, 'manage', id);
-    canEdit ||= Boolean(yaohuoManagement) || /book_view_mod\.aspx/i.test(href);
+    canEdit ||= Boolean(yaohuoManagement || yaohuoEditLink(href, id));
     const count = text.match(countPattern);
-    if (count) replyCount ??= Number(count[1]);
-    if ((!href.includes('tofloor=') && !href.includes('reply=')) || extractTopicParts(href).id !== id) continue;
-    const floor = parsePositiveInteger(href.match(/[?&](?:amp;)?(?:tofloor|reply)=(\d+)/i)?.[1]);
+    if ((!count && !/[?&](?:tofloor|reply)=/i.test(href)) || extractTopicParts(href).id !== id) continue;
+    if (count) replyCount ??= yaohuoCount(count[1]);
+    const floor = yaohuoCount(href.match(/[?&](?:tofloor|reply)=(\d+)(?=&|#|$)/i)?.[1]) ?? 0;
     latestReplyFloor = Math.max(latestReplyFloor, floor);
   }
   if (!latestReplyFloor && replyCount === undefined) {
@@ -822,42 +851,169 @@ function yaohuoReplyNavigation(root: HTMLElement, links: readonly HTMLElement[],
 
 type TopicLocation = { id: string; url?: string };
 
+// Keep the site's controls outside the article even when their action is unrecognized.
+function yaohuoOpeningLinks(main: HTMLElement | null) {
+  const article = main?.parentNode;
+  if (!article?.matches('body > #book-view-content.content') || !main?.querySelector('#KL_show_next_list')) return [];
+  const box = article.nextElementSibling;
+  return box?.matches('div.btBox') ? box.querySelectorAll(':scope > div.bt1 > a#KL_loadmore') : [];
+}
+
+// Capture numeric fields, never a script or an arbitrary URL from authored HTML.
+function yaohuoPageControl(links: HTMLElement[], id: string, categoryId?: string) {
+  if (links.length !== 1) return;
+  const action = links[0].getAttribute('onclick')?.trim() ?? '';
+  // The site's second numeric argument is unused for navigation.
+  const match =
+    /^KL_show_next\s*\(\s*'(\d+)'\s*,\s*'\d+'\s*,\s*'(\d+)'\s*,\s*'(\/(?!\/)[^'\\\s]+)'\s*,\s*'vpage'\s*\)\s*;?$/.exec(
+      action
+    );
+  if (!match) return;
+  const [, count, position, href] = match;
+  const target = parseYaohuoOpeningTarget(href, id);
+  const page = yaohuoPageNumber(position);
+  const total = yaohuoPageNumber(count);
+  if (!target || !page || page > total || (categoryId && target.categoryId !== categoryId)) return;
+  return { ...target, page, total };
+}
+
+function yaohuoOpeningAccess(main: HTMLElement | null, notices: HTMLElement[]) {
+  return (
+    notices.map((notice) => accessRequirementFromPlainText(elementText(notice))).find(Boolean) ||
+    yaohuoBodyAccessNotice(main, main?.innerHTML ?? '')
+  );
+}
+
+function prepareYaohuoOpeningImages(root: HTMLElement) {
+  const images = root.querySelectorAll('img');
+  if (!images.length) return;
+  // A placeholder alone can produce a layout row. Resolve the same lazy and
+  // full-size image candidates as the renderer before rejecting an empty page.
+  const usable = images.some((image) => {
+    const attrs = htmlElementAttributes(image);
+    return attrs.alt?.trim() || attrs.title?.trim() || selectImageOriginalSource(attrs);
+  });
+  if (!usable && !elementText(root) && !root.querySelector('a[href] img')) {
+    transformForumElements(root, images, () => []);
+    if (!hasRenderableHtmlContent('', root)) root.set_content([]);
+    return;
+  }
+  markYaohuoFaceImages(root);
+}
+
+export function appendYaohuoOpeningPage(root: HTMLElement, html: string, topic: TopicDetail) {
+  const cursor = topic.yaohuoContinuation;
+  if (!cursor) throw new Error('当前主题没有更多正文');
+  const main = root.querySelector('div.bbscontent');
+  const { notices, links } = yaohuoTopicControls(root);
+  const accessRequirement = yaohuoOpeningAccess(main, notices);
+  if (accessRequirement) {
+    throw new RestrictedTopicError(
+      {
+        id: topic.id,
+        source: 'yaohuo',
+        title: topic.title,
+        url: topic.url,
+        author: '',
+        createdAt: '',
+        accessRequirement,
+        contentHtml: '',
+        replies: []
+      },
+      new Error('当前账号无法继续阅读该主题')
+    );
+  }
+  const categoryId = yaohuoTopicCategoryId(root, topic.id, undefined, links);
+  const control = yaohuoPageControl(yaohuoOpeningLinks(main), topic.id, categoryId);
+  if (
+    !main ||
+    !control ||
+    control.categoryId !== cursor.categoryId ||
+    control.listPage !== cursor.listPage ||
+    control.page !== cursor.page + 1 ||
+    control.total !== cursor.total
+  )
+    throw new Error('妖火未确认请求的正文页');
+  const marked = extractMarkedContentBounds(html.slice(...main.range), '<!--listS-->', '<!--listE-->');
+  const part = sanitizeContentHtmlWithRoot(
+    marked?.content ?? '',
+    BASE_URL,
+    normalizeYaohuoTopicContent,
+    prepareYaohuoOpeningImages
+  );
+  if (!hasRenderableHtmlContent(part.contentHtml, part.root)) throw new Error('妖火未返回该页正文，请重试');
+  const article = topic.contentHtml.slice(0, cursor.insertAt) + '\n' + part.contentHtml;
+  const contentHtml = article + topic.contentHtml.slice(cursor.insertAt);
+  const preparedContent = prepareForumContentHtml(contentHtml, {
+    source: 'yaohuo',
+    topicId: topic.id,
+    role: 'opening',
+    polls: topic.polls
+  });
+  return {
+    contentHtml,
+    preparedContent,
+    yaohuoContinuation: control.page < control.total ? { ...control, insertAt: article.length } : undefined
+  };
+}
+
 export function parseYaohuoTopicDocument(root: HTMLElement, html: string, { id, url }: TopicLocation): TopicDetail {
-  const { links, notices: siteNotices, voteContainer, emptyReplies } = yaohuoTopicControls(root);
+  const {
+    links,
+    notices: siteNotices,
+    voteContainer,
+    legacyVotes,
+    authorLink,
+    authorSection,
+    emptyReplies
+  } = yaohuoTopicControls(root);
   const bbsContentElement = root.querySelector('div.bbscontent');
   const bbsContent = bbsContentElement?.innerHTML || '';
   const activitySummaryHtml = yaohuoActivitySummaryHtml(root);
+  const board = yaohuoTopicCategoryId(root, id, url, links);
+  const pageLinks = yaohuoOpeningLinks(bbsContentElement);
+  const control = yaohuoPageControl(pageLinks, id, board);
+  // Attachments can follow .bbscontent inside the same #book-view-content.
+  const raw = extractRawYaohuoPostContent(
+    pageLinks.length && bbsContentElement?.parentNode
+      ? html.slice(bbsContentElement.range[0], bbsContentElement.parentNode.range[1])
+      : html
+  );
+  const firstPage = raw && control?.page === 1 && control.page < control.total ? control : undefined;
   const postContentHtml =
-    extractRawYaohuoPostContent(html) ||
-    appendYaohuoPostContent(extractMarkedContent(bbsContent, '<!--listS-->', '<!--listE-->'), root, bbsContentElement);
+    firstPage && raw
+      ? raw.article
+      : (raw && [raw.article, raw.following].filter(hasRenderableYaohuoPostContent).join('\n')) ||
+        appendYaohuoPostContent(
+          extractMarkedContent(bbsContent, '<!--listS-->', '<!--listE-->'),
+          root,
+          bbsContentElement
+        );
   const contentHtml = [activitySummaryHtml, postContentHtml].filter(hasRenderableYaohuoPostContent).join('\n');
   const { title, contentText } = yaohuoTopicHeader(root);
-  const classId = yaohuoTopicCategoryId(root, id, url, links);
-  const authorLink = root.querySelector('div.subtitle a[href*="userinfo"], div.subtitle a[href*="touserid"]');
-  const author = elementText(authorLink) || elementText(root.querySelector('div.subtitle a'));
+  const classId = board || control?.categoryId;
+  const author = elementText(authorLink) || elementText(authorSection?.querySelector('a'));
   const authorHref = authorLink?.getAttribute('href') || '';
   const authorId = extractUserIdFromHref(authorHref);
-  const authorLevelLabel = yaohuoAuthorLevelLabel(elementText(root.querySelector('div.louzhuxinxi, div.subtitle')));
+  const authorLevelLabel = yaohuoAuthorLevelLabel(elementText(authorSection));
   const createdAt = parseYaohuoDate(
     contentText.match(/(?:\[时间\]|\(阅\s*\d+\))\s*((?:\d{4}[-/])?\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{1,2})/)?.[1]
   );
-  const polls = parseVotePolls(root, String(id || ''), voteContainer);
-  const accessRequirement =
-    siteNotices.map((notice) => accessRequirementFromPlainText(elementText(notice))).find(Boolean) ||
-    yaohuoBodyAccessNotice(bbsContentElement, bbsContent);
+  const polls = parseVotePolls(root, String(id || ''), voteContainer, legacyVotes);
+  const accessRequirement = yaohuoOpeningAccess(bbsContentElement, siteNotices);
   const { canEdit, yaohuoManagement, latestReplyFloor, replyCount } = yaohuoReplyNavigation(root, links, String(id));
   const siteElements = (selector: string) =>
     root.querySelectorAll(selector).filter((node) => node.parentNode === root || node.parentNode?.tagName === 'BODY');
   const notices = siteElements('div.tipmini').map(elementText);
   const closed = notices.some((text) => /\(ID\d+\)结束原因[:：]/.test(text));
   const editHistory = notices.flatMap((text) => yaohuoEditRecord(text) || []);
-  const preparedContent = prepareSanitizedForumContent(contentHtml, {
+  const options = {
     baseUrl: BASE_URL,
     polls,
-    role: 'opening',
-    source: 'yaohuo',
+    role: 'opening' as const,
+    source: 'yaohuo' as const,
     topicId: String(id || ''),
-    transformRoot: (contentRoot) => {
+    transformRoot: (contentRoot: HTMLElement) => {
       if (voteContainer && polls?.length) {
         const originalPollHtml = voteContainer.toString();
         const lengths = yaohuoSerializedLengths(contentRoot);
@@ -867,8 +1023,20 @@ export function parseYaohuoTopicDocument(root: HTMLElement, html: string, { id, 
       }
       normalizeYaohuoTopicContent(contentRoot);
     },
-    afterSanitizeRoot: markYaohuoFaceImages
-  });
+    afterSanitizeRoot: prepareYaohuoOpeningImages
+  };
+  let preparedContent;
+  let yaohuoContinuation;
+  if (firstPage && raw && !accessRequirement) {
+    const sanitize = (text: string) =>
+      sanitizeContentHtmlWithRoot(text, BASE_URL, options.transformRoot, options.afterSanitizeRoot).contentHtml;
+    const article = sanitize(contentHtml);
+    const following = sanitize(raw.following);
+    yaohuoContinuation = { ...firstPage, insertAt: article.length };
+    preparedContent = prepareForumContentHtml([article, following].filter(Boolean).join('\n'), options);
+  } else {
+    preparedContent = prepareSanitizedForumContent(contentHtml, options);
+  }
   const result: TopicDetail = {
     ...(editHistory.length ? { editHistory } : {}),
     source: 'yaohuo',
@@ -890,17 +1058,18 @@ export function parseYaohuoTopicDocument(root: HTMLElement, html: string, { id, 
     excerpt: textExcerpt(contentHtml),
     contentHtml: preparedContent.contentHtml,
     preparedContent,
+    ...(yaohuoContinuation && { yaohuoContinuation }),
     replies: [],
     ...(authorLevelLabel ? { authorLevelLabel } : {}),
     ...(accessRequirement ? { accessRequirement } : {}),
     ...(polls ? { polls } : {})
   };
-  const validCount = result.title || result.contentHtml || result.author || result.accessRequirement ? 1 : 0;
+  const validCount =
+    (postContentHtml && preparedContent.contentPlan.rows.length) || polls?.length || accessRequirement ? 1 : 0;
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'html-topic',
     candidateCount: 1,
-    validCount,
-    droppedCount: validCount ? 0 : 1
+    validCount
   });
 }
 
@@ -910,7 +1079,7 @@ function parseFloor(value: string) {
   if (text === '椅子') return 2;
   if (text === '板凳') return 3;
   const floor = Number(text);
-  return Number.isInteger(floor) && floor > 0 ? floor : undefined;
+  return Number.isSafeInteger(floor) && floor > 0 ? floor : undefined;
 }
 
 const replyContent = '.retext, .post-content, blockquote';
@@ -918,13 +1087,25 @@ const replyControl = `:not(:is(${replyContent}), :is(${replyContent}) *)`;
 
 function explicitReplyFloor(row: HTMLElement, floorNumber0: HTMLElement | undefined) {
   const floor =
-    parsePositiveInteger(row.getAttribute('data-floor')) ||
-    parsePositiveInteger(String(row.getAttribute('id') || '').match(/floor-(\d+)/i)?.[1]) ||
-    parsePositiveInteger(floorNumber0?.getAttribute('title')?.match(/原\s*(\d+)\s*楼/i)?.[1]);
+    yaohuoCount(row.getAttribute('data-floor')) ||
+    yaohuoCount(row.getAttribute('id')?.match(/^floor-(\d+)$/i)?.[1]) ||
+    yaohuoCount(floorNumber0?.getAttribute('title')?.match(/原\s*(\d+)\s*楼/i)?.[1]);
   if (floor) return floor;
-  const firstNode = row.childNodes.find((node) => forumNodeText(node).trim());
-  if (firstNode instanceof HTMLElement && isYaohuoReplyContentNode(firstNode)) return;
-  return parseFloor(elementText(row).match(/^\s*\[(沙发|椅子|板凳|\d+楼?)\]/)?.[1] || '');
+  // A legacy marker can span several inline nodes, but it must precede the reply body.
+  const pending: Node[] = [row];
+  const prefix: string[] = [];
+  while (pending.length) {
+    const node = pending.pop()!;
+    if (node instanceof HTMLElement && isYaohuoReplyContentNode(node)) break;
+    if (node.childNodes.length) {
+      for (let i = node.childNodes.length - 1; i >= 0; i--) pending.push(node.childNodes[i]);
+    } else {
+      const text = forumNodeText(node);
+      prefix.push(text);
+      if (text.includes(']')) break;
+    }
+  }
+  return parseFloor(prefix.join('').match(/^\s*\[(沙发|椅子|板凳|\d+楼?)\]/)?.[1] || '');
 }
 
 function yaohuoReplyContentHtml({ row, authorLink, remoney, retext }: YaohuoReplyHeader, targetLabel?: HTMLElement) {
@@ -940,15 +1121,13 @@ function yaohuoReplyContentHtml({ row, authorLink, remoney, retext }: YaohuoRepl
     return `${rewardHtml}${replyTextHtml || ''}`;
   }
   const authorHtml = authorLink?.toString() || '';
-  let contentOnly = row.innerHTML
+  const contentOnly = row.innerHTML
     .replace(/^\s*\[\s*(?:<a\b[^>]*>\s*)?(沙发|椅子|板凳|\d+楼?)\s*(?:<\/a>\s*)?\]\s*/i, '')
-    .replace(/^\s*\[\s*<a\b[^>]*book_re\.aspx[^>]*(?:reply=|touserid=)[^>]*>[\s\S]*?<\/a>\s*\]\s*/i, '')
-    .replace(/\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{1,2}[\s\S]*$/i, '');
+    .replace(/^\s*\[\s*<a\b[^>]*book_re\.aspx[^>]*(?:reply=|touserid=)[^>]*>[\s\S]*?<\/a>\s*\]\s*/i, '');
   const authorIndex = authorHtml ? contentOnly.lastIndexOf(authorHtml) : -1;
-  if (authorIndex >= 0) {
-    contentOnly = contentOnly.slice(0, authorIndex);
-  }
-  return contentOnly;
+  if (authorIndex >= 0) return contentOnly.slice(0, authorIndex);
+  const timestamp = yaohuoTrailingTimeText(contentOnly);
+  return timestamp ? contentOnly.slice(0, contentOnly.lastIndexOf(timestamp)) : contentOnly;
 }
 
 function yaohuoReplyDeletePath(row: HTMLElement, floor: number | undefined, url?: string) {
@@ -995,10 +1174,7 @@ function yaohuoReplyDeletePath(row: HTMLElement, floor: number | undefined, url?
   if (!deletes.length) return '';
   try {
     const replyLink = controls.find(
-      (link) =>
-        nodeTagName(link) === 'a' &&
-        hasHtmlClass(link, 'replyicon') &&
-        /book_re\.aspx/i.test(link.getAttribute('href') || '')
+      (link) => hasHtmlClass(link, 'replyicon') && /book_re\.aspx/i.test(link.getAttribute('href') || '')
     );
     const replyUrl = replyLink && new URL(replyLink.getAttribute('href')!, url || BASE_URL);
     const replyTopic = replyUrl && extractTopicParts(replyUrl.href).id;
@@ -1023,12 +1199,17 @@ function yaohuoReplyDeletePath(row: HTMLElement, floor: number | undefined, url?
 }
 
 function yaohuoReplyTarget(href: string, byFloor: ReadonlyMap<number, YaohuoReplyHeader>, url?: string) {
-  let floor: number;
-  try {
-    floor = parsePositiveInteger(new URL(href.replace(/&amp;/gi, '&'), url || BASE_URL).searchParams.get('tofloor'));
-  } catch {
-    return undefined;
-  }
+  const destination = parseYaohuoRequestUrl(href, url);
+  if (!destination) return;
+  const currentId = extractTopicParts(url).id;
+  const targetId = extractTopicParts(destination.href).id;
+  if (
+    currentId &&
+    targetId !== currentId &&
+    (!href.startsWith('?') || yaohuoLinkParameter(destination, 'id') !== undefined)
+  )
+    return;
+  const floor = yaohuoCount(yaohuoLinkParameter(destination, 'tofloor') ?? undefined);
   if (!floor) return;
   const target = byFloor.get(floor);
   if (!target?.author) return { floor };
@@ -1054,6 +1235,7 @@ function yaohuoReplyHeader(row: HTMLElement) {
   const excludedTargetContainer = createClosestElementLookup(
     (node) => nodeTagName(node) === 'blockquote' || hasHtmlClass(node, 'retext')
   );
+  const inContent = createClosestElementLookup(isYaohuoReplyContentNode);
   const fields: Record<string, HTMLElement | undefined> = {};
   let hasReplyContent = false,
     hasDeleteAnchor = false,
@@ -1063,33 +1245,29 @@ function yaohuoReplyHeader(row: HTMLElement) {
     const classes = htmlClassTokens(node);
     if (!hasReplyContent && (tag === 'blockquote' || classes?.includes('retext') || classes?.includes('post-content')))
       hasReplyContent = true;
-    if (classes) {
-      for (const name of ['floornumber0', 'renick', 'remoney', 'retext'] as const)
+    if (classes?.includes('retext') && !fields.retext && node.parentNode && !inContent(node.parentNode))
+      fields.retext = node;
+    if (classes && !inContent(node)) {
+      for (const name of ['floornumber0', 'renick', 'remoney', 'retime'] as const)
         if (!fields[name] && classes.includes(name)) fields[name] = node;
       if (!fields.postDate && classes.includes('post-date') && inHeader(node)) fields.postDate = node;
-      if (!fields.retime && classes.includes('retime') && !hasHtmlAncestor(node, isYaohuoReplyContentNode))
-        fields.retime = node;
     }
     if (tag !== 'a' || !node.rawAttrs) return;
     const href = node.getAttribute('href');
     if (!href) return;
     if (!hasDeleteAnchor && /book_re_del\.aspx/i.test(href)) hasDeleteAnchor = true;
-    if (href.includes('userinfo')) {
+    if (href.includes('userinfo') && !inContent(node)) {
       if (inHeader(node)) {
         fields.headerUserLink ??= node;
         if (!fields.headerNickUserLink && hasHtmlAncestor(node.parentNode, (a) => hasHtmlClass(a, 'user-nick')))
           fields.headerNickUserLink = node;
       } else if (!header && !commentId) {
-        if (
-          !fields.renickUserLink &&
-          hasHtmlAncestor(node.parentNode, (a) => hasHtmlClass(a, 'renick')) &&
-          !hasHtmlAncestor(node, isYaohuoReplyContentNode)
-        )
+        if (!fields.renickUserLink && hasHtmlAncestor(node.parentNode, (a) => hasHtmlClass(a, 'renick')))
           fields.renickUserLink = node;
         if (node.parentNode === row) fields.directUserLink = node;
       }
     }
-    if (!targetLink && href.includes('tofloor=') && node.parentNode && !excludedTargetContainer(node)) {
+    if (!targetLink && /[?&]tofloor=/i.test(href) && node.parentNode && !excludedTargetContainer(node)) {
       const label = closestReplyLabel(node.parentNode);
       if (label) targetLink = { href, label };
     }
@@ -1147,7 +1325,7 @@ export function yaohuoReplyDeletionBody(root: HTMLElement, pageUrl: string, targ
   )
     throw new Error('无法读取妖火删除验证信息，请刷新原帖后重试');
 
-  const rows = elementsOutsideContent(root, YAOHUO_REPLY_ROWS_SELECTOR, replyContent).filter(
+  const rows = elementsOutsideContent(root, 'reply').filter(
     (row) => row.getAttribute('data-reply-id') === replyId || row.getAttribute('data-floor') === String(floor)
   );
   const row = rows.length === 1 ? rows[0] : undefined;
@@ -1198,11 +1376,7 @@ export function parseYaohuoRepliesDocument(
     acceptsNextPage?: (href: string) => boolean;
   } = {}
 ): RepliesResponse & { confirmedFloors: number[] } {
-  const rows = elementsOutsideContent(
-    root,
-    'div.list-reply, div.line1, div.line2, .recontent > .forum-container > div.forum-post, .recontent [data-reply-id][data-floor]',
-    replyContent
-  );
+  const rows = elementsOutsideContent(root, 'reply');
   // Floor evidence and quoted authors span the entire page. Only returned rows need compiled bodies.
   const headers = rows.map(yaohuoReplyHeader);
   const confirmedFloors: number[] = [];
@@ -1285,7 +1459,6 @@ export function parseYaohuoRepliesDocument(
     parserVariant: 'html-replies',
     candidateCount: rows.length,
     validCount: items.length,
-    droppedCount: Math.max(0, rows.length - items.length),
     missingFloorCount: rows.length - confirmedFloors.length,
     isExpectedEmpty: rows.length === 0,
     hasRepeatedCursor: linkedPage === page

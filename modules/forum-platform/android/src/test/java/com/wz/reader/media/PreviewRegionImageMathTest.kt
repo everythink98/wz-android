@@ -55,9 +55,11 @@ class PreviewRegionImageMathTest {
 
   @Test
   fun choosesTheLargestSampleThatStillCoversPhysicalPixels() {
-    val region = PixelRect(0, 0, 8_000, 4_000)
-    assertEquals(8, PreviewRegionMath.sampleSize(region, 1, 1_000.0, 500.0))
-    assertEquals(4, PreviewRegionMath.sampleSize(region, 1, 2_000.0, 1_000.0))
+    val region = PixelSize(8_000, 4_000)
+    assertEquals(8, PreviewRegionMath.sampleSize(region, 1_000.0, 500.0))
+    assertEquals(4, PreviewRegionMath.sampleSize(region, 2_000.0, 1_000.0))
+    val rotated = PreviewRegionMath.uprightSize(region.width, region.height, 6)
+    assertEquals(4, PreviewRegionMath.sampleSize(rotated, 1_000.0, 500.0))
   }
 
   @Test

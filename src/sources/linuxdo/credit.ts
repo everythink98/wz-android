@@ -1,5 +1,6 @@
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import {
+  LINUXDO_CREDIT_URL,
   LinuxDoCreditError,
   type LinuxDoCreditAccount,
   type LinuxDoCreditEntry,
@@ -11,7 +12,6 @@ import { fetchWithTimeout, RequestCanceledError, type Fetcher } from '@/platform
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { assertLinuxDoCurrentSession, LINUXDO_BASE_URL } from './protocol';
 
-export const LINUXDO_CREDIT_URL = 'https://credit.linux.do';
 const PAGE_SIZE = 20;
 
 interface LinuxDoCreditOptions {
@@ -213,11 +213,18 @@ function readEntry(value: unknown, userId: string): LinuxDoCreditEntry {
   };
 }
 
+export interface LinuxDoCreditPageRequest {
+  page: number;
+  // The ledger may still fail. Only publish after the managed read checks its owner.
+  onVerifiedAccount?: (account: LinuxDoCreditAccount) => void;
+}
+
 export async function getLinuxDoCreditTransactions(
-  options: LinuxDoCreditOptions & { page: number }
+  options: LinuxDoCreditOptions & LinuxDoCreditPageRequest
 ): Promise<LinuxDoCreditPage> {
   if (!Number.isSafeInteger(options.page) || options.page < 1) return invalidResponse();
   const account = await getLinuxDoCreditAccount(options);
+  options.onVerifiedAccount?.({ ...account });
   const { data, response } = await readCreditJson('/order/transactions', options, {
     page: options.page,
     page_size: PAGE_SIZE

@@ -51,24 +51,13 @@ export function userReferenceFromUsername(source: Source, value: string, display
   };
 }
 
-function detailContentLooksRestricted(topic: Topic | TopicDetail) {
-  if (!('contentHtml' in topic)) {
-    return false;
-  }
-  const text = textContentFromHtml(topic.contentHtml).replace(/\s+/g, ' ').trim();
-  if (!text) {
-    return false;
-  }
-  return Boolean(accessRequirementFromNoticeText(text, { requireStart: true }));
-}
-
 export function shouldUseFallbackAccessRequirement(topic: Topic | TopicDetail, fallback: Topic) {
   if (!fallback.accessRequirement) {
     return false;
   }
   if (!topic.accessRequirement) {
     if ('contentHtml' in topic && String(topic.contentHtml || '').trim()) {
-      return detailContentLooksRestricted(topic);
+      return Boolean(accessRequirementFromNoticeText(textContentFromHtml(topic.contentHtml), { requireStart: true }));
     }
     return true;
   }

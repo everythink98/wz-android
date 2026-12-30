@@ -5,10 +5,8 @@ import {
   isStoreOrderStatus,
   isStoreQuantity,
   sameStoreOrderIntent,
-  storeOrderStatusLabel,
   type StoreOrder,
   type StoreOrderIntent,
-  type StoreOrderPage,
   type StoreQuote
 } from '@/domain/store/commerce';
 import { isStorePaymentUrl, normalizeStoreId, StoreError } from '@/domain/store/store';
@@ -90,13 +88,32 @@ function deliveryText(value: unknown) {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
+// 旧订单允许缺项。详情会解除下单限制，所有实际返回的标识和数量都要有效且相符。
+function orderField<T>(detail: boolean, parse: (raw: unknown) => T | undefined, ...values: unknown[]) {
+  let result: T | undefined;
+  for (const raw of values) {
+    if (raw == null) continue;
+    const value = parse(raw);
+    if (!detail) return value;
+    if (value === undefined || (result !== undefined && result !== value)) return read.invalid();
+    result = value;
+  }
+  return result;
+}
+
 function parseOrder(row: Record<string, unknown>, uid: string, detailNo?: string): StoreOrder {
-  const orderNo = row.orderNo ?? row.order_no;
+  const orderNo = orderField(
+    !!detailNo,
+    (value) => (isStoreOrderNo(value) ? value : undefined),
+    row.orderNo,
+    row.order_no
+  );
   const status = orderStatus(row.status);
-  const buyerId = row.buyerUserId ?? row.buyer_user_id;
-  const site = row.buyerSite ?? row.buyer_site;
-  if (!isStoreOrderNo(orderNo) || (detailNo && detailNo !== orderNo)) return read.invalid();
-  if ((buyerId != null && normalizeStoreId(buyerId) !== uid) || (site != null && site !== 'linux.do'))
+  if (!orderNo || (detailNo && detailNo !== orderNo)) return read.invalid();
+  if (
+    [row.buyerUserId, row.buyer_user_id].some((id) => id != null && normalizeStoreId(id) !== uid) ||
+    [row.buyerSite, row.buyer_site].some((site) => site != null && site !== 'linux.do')
+  )
     throw new StoreError('该订单与当前账号不符，请重新连接 LD 士多。', 'ORDER_OWNER_MISMATCH');
   const product = read.record(row.product ?? {});
   const productType =
@@ -120,16 +137,15 @@ function parseOrder(row: Record<string, unknown>, uid: string, detailNo?: string
     orderNo,
     status,
     displayStatus,
-    statusLabel: storeOrderStatusLabel(paymentConfirming ? 'paying' : displayStatus),
     refundStatus,
     productName: read.text(product.name ?? row.productName ?? row.product_name) ?? '商品订单',
-    productId: normalizeStoreId(row.productId ?? row.product_id ?? product.id),
+    productId: orderField(!!detailNo, normalizeStoreId, row.productId, row.product_id, product.id),
     sellerUsername: read.text(row.sellerUsername ?? row.seller_username),
     amount: total,
     originalPrice: amount(row.originalPrice ?? row.original_price),
     productSubtotal: amount(row.productSubtotal ?? row.product_subtotal),
     couponDiscountAmount: amount(row.couponDiscountAmount ?? row.coupon_discount_amount),
-    quantity: read.count(row.quantity ?? row.productQuantity, 1),
+    quantity: orderField(!!detailNo, (value) => read.count(value, 1), row.quantity, row.productQuantity),
     createdAt: read.text(row.createdAt ?? row.created_at),
     paidAt: read.text(row.paidAt ?? row.paid_at),
     deliveredAt: read.text(row.deliveredAt ?? row.delivered_at),
@@ -164,17 +180,117 @@ function createdNumber(value: unknown) {
 function interrupted(error: unknown, signal?: AbortSignal) {
   return signal?.aborted || (error instanceof StoreError && (error.status === 401 || error.code === 'SESSION_CHANGED'));
 }
-
-// A repeat tap must never queue a second mutation, even across two gateway instances.
-const active = new Set<string>();
+// 同一买家在不同页面可以遇到同一商品或订单。不排队执行第二次确认。
+const checking = new Set<string>();
 async function exclusive<T>(key: string, task: () => Promise<T>) {
-  if (active.has(key)) throw new StoreError('正在核对这笔订单，请稍后重试。', 'ORDER_BUSY');
-  active.add(key);
+  if (checking.has(key)) throw new StoreError('正在核对这笔订单，请稍后重试。', 'ORDER_BUSY');
+  checking.add(key);
   try {
     return await task();
   } finally {
-    active.delete(key);
+    checking.delete(key);
   }
+}
+function orderSubmissions(
+  request: StoreRequest,
+  buyer: () => string,
+  allow: (feature: 'orderCreate', signal?: AbortSignal) => Promise<void>
+) {
+  const pendingOrders = async () => (await pendingStoreOrders(buyer())).map((record) => record.intent);
+  const find = async (id: string) => (await pendingStoreOrders(buyer())).find((item) => item.intent.productId === id);
+  const key = (id: string) => buyer() + '/product/' + id;
+
+  async function created(record: PendingStoreOrder, orderNo: string): Promise<StoreSubmission> {
+    await bindStoreOrder(buyer(), record, orderNo);
+    return { state: 'created', orderNo };
+  }
+
+  // 恢复、手动核对和重试共享这次查单。只有明确查无原单才执行用户刚确认的动作。
+  async function lookup(
+    record: PendingStoreOrder,
+    signal?: AbortSignal,
+    action: 'check' | 'retry' | 'remove' = 'check'
+  ): Promise<StoreSubmission | undefined> {
+    const { intent, submissionToken, orderNo } = record;
+    if (orderNo) return { state: 'created', orderNo };
+    const original = async () => {
+      const latest = await find(intent.productId);
+      if (!latest || latest.submissionToken !== submissionToken || !sameStoreOrderIntent(intent, latest.intent))
+        throw new StoreError('待核对订单已变化，请重新查看。', 'ORDER_CHANGED');
+      return latest;
+    };
+    const repeat = (action: 'check' | 'retry' | 'remove', signal?: AbortSignal) =>
+      exclusive(key(intent.productId), async () => lookup(await original(), signal, action));
+    const check = async (signal?: AbortSignal) => (await repeat('check', signal))!;
+    let match;
+    try {
+      match = await request('/order-submissions/' + submissionToken, { signal, private: true });
+      if (match.exists === true) return created(record, createdNumber(match.order));
+    } catch (error) {
+      if (interrupted(error, signal)) throw error;
+      return { state: 'unknown', intent, check };
+    }
+    if (match.exists !== false || match.order !== null) return { state: 'unknown', intent, check };
+    if (action === 'check')
+      return {
+        state: 'missing',
+        intent,
+        check,
+        retry: async (signal) => (await repeat('retry', signal))!,
+        remove: (signal) => repeat('remove', signal)
+      };
+    if (signal?.aborted) throw new StoreError('当前页面或账号已变化，请重新确认', 'SESSION_CHANGED');
+    if (action === 'remove') {
+      if (!(await resolveStoreOrder(buyer(), record)))
+        throw new StoreError('待核对订单已变化，请重新查看。', 'ORDER_CHANGED');
+      return;
+    }
+    await allow('orderCreate', signal);
+    const latest = await original();
+    return latest.orderNo ? { state: 'created', orderNo: latest.orderNo } : send(latest, signal);
+  }
+  async function send(record: PendingStoreOrder, signal?: AbortSignal): Promise<StoreSubmission> {
+    const { productId, couponClaimId, quantity, expectedAmount } = record.intent;
+    const body = {
+      productId: resourceId(productId),
+      quantity,
+      expectedAmount,
+      submissionToken: record.submissionToken,
+      ...(couponClaimId && { couponClaimId: resourceId(couponClaimId) })
+    };
+    if (signal?.aborted) throw new StoreError('当前页面或账号已变化，请重新确认', 'SESSION_CHANGED');
+    try {
+      const receipt = await request('/orders', { method: 'POST', private: true, signal, body });
+      return created(record, createdNumber(receipt));
+    } catch (error) {
+      if (interrupted(error, signal)) throw error;
+      if (
+        error instanceof StoreError &&
+        !error.mayHaveSent &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        !['ORDER_SUBMISSION_CONFLICT', 'PUBLIC_ID_REQUIRED'].includes(error.code)
+      ) {
+        await resolveStoreOrder(buyer(), record);
+        throw error;
+      }
+      return (await lookup(record, signal))!;
+    }
+  }
+  async function submitOrder(intent: StoreOrderIntent, signal?: AbortSignal) {
+    if (!isStoreOrderIntent(intent)) throw new StoreError('请重新确认订单。', 'INVALID_ORDER');
+    return exclusive(key(intent.productId), async () => {
+      await allow('orderCreate', signal);
+      return send(await reserveStoreOrder(buyer(), intent), signal);
+    });
+  }
+  async function recoverOrder(productId: string, signal?: AbortSignal) {
+    return exclusive(key(productId), async () => {
+      const record = await find(productId);
+      return record && lookup(record, signal);
+    });
+  }
+  return { pendingOrders, submitOrder, recoverOrder };
 }
 
 export function createStoreOrders(request: StoreRequest, uid: string | undefined) {
@@ -200,120 +316,9 @@ export function createStoreOrders(request: StoreRequest, uid: string | undefined
     const data = await request('/orders/quote', { private: true, method: 'POST', body, signal });
     return parseQuote(data, productId, quantity);
   }
+  const { submitOrder, recoverOrder, pendingOrders } = orderSubmissions(request, buyer, requireFeature);
 
-  async function created(record: PendingStoreOrder, orderNo: string): Promise<StoreSubmission> {
-    await bindStoreOrder(buyer(), record, orderNo);
-    return { state: 'created', orderNo };
-  }
-
-  async function lookup(record: PendingStoreOrder, signal?: AbortSignal): Promise<StoreSubmission> {
-    if (record.orderNo) return { state: 'created', orderNo: record.orderNo };
-    const intent = Object.freeze({ ...record.intent });
-    const check = (signal?: AbortSignal) => withOriginalOrder(record, signal);
-    try {
-      const result = await request('/order-submissions/' + record.submissionToken, { private: true, signal });
-      if (result.exists === false && result.order === null) {
-        return {
-          state: 'missing',
-          intent,
-          check,
-          retry: (signal) =>
-            withOriginalOrder(record, signal, async (current) => {
-              await requireFeature('orderCreate', signal);
-              return send(current, true, signal);
-            }),
-          remove: (signal) =>
-            withOriginalOrder(record, signal, async (current) => {
-              await resolveStoreOrder(buyer(), current);
-              return undefined;
-            })
-        };
-      }
-      if (result.exists === true) return created(record, createdNumber(result.order));
-    } catch (error) {
-      if (interrupted(error, signal)) throw error;
-    }
-    return { state: 'unknown', intent, check };
-  }
-
-  async function send(record: PendingStoreOrder, retry: boolean, signal?: AbortSignal): Promise<StoreSubmission> {
-    const { productId, quantity, expectedAmount, couponClaimId } = record.intent;
-    let orderNo: string;
-    try {
-      const response = await request('/orders', {
-        private: true,
-        method: 'POST',
-        signal,
-        body: {
-          productId: resourceId(productId),
-          quantity,
-          expectedAmount,
-          submissionToken: record.submissionToken,
-          ...(couponClaimId ? { couponClaimId: resourceId(couponClaimId) } : {})
-        }
-      });
-      orderNo = createdNumber(response);
-    } catch (error) {
-      if (
-        error instanceof StoreError &&
-        !error.mayHaveSent &&
-        error.status < 500 &&
-        !['INVALID_RESPONSE', 'ORDER_SUBMISSION_CONFLICT', 'PUBLIC_ID_REQUIRED'].includes(error.code)
-      ) {
-        // A failed retry preflight says nothing about the first attempt.
-        if (!retry || [400, 409, 422].includes(error.status)) await resolveStoreOrder(buyer(), record);
-        throw error;
-      }
-      if (interrupted(error, signal)) throw error;
-      return lookup(record, signal);
-    }
-    return created(record, orderNo);
-  }
-
-  async function pendingOrders() {
-    return (await pendingStoreOrders(buyer())).map((item) => item.intent);
-  }
-
-  function checkoutKey(productId: string) {
-    return buyer() + '/product/' + read.id(productId);
-  }
-
-  async function submitOrder(intent: StoreOrderIntent, signal?: AbortSignal) {
-    if (!isStoreOrderIntent(intent)) return read.invalid();
-    const snapshot = { ...intent };
-    return exclusive(checkoutKey(snapshot.productId), async () => {
-      await requireFeature('orderCreate', signal);
-      const record = await reserveStoreOrder(buyer(), snapshot);
-      return send(record, false, signal);
-    });
-  }
-
-  async function recoverOrder(productId: string, signal?: AbortSignal) {
-    return exclusive(checkoutKey(productId), async () => {
-      const record = (await pendingStoreOrders(buyer())).find((entry) => entry.intent.productId === productId);
-      if (record) return lookup(record, signal);
-    });
-  }
-
-  async function withOriginalOrder<T = never>(
-    expected: PendingStoreOrder,
-    signal: AbortSignal | undefined,
-    onMissing?: (record: PendingStoreOrder) => Promise<T>
-  ): Promise<StoreSubmission | T> {
-    return exclusive(checkoutKey(expected.intent.productId), async () => {
-      const record = (await pendingStoreOrders(buyer())).find(
-        (entry) => entry.submissionToken === expected.submissionToken
-      );
-      if (!record || !sameStoreOrderIntent(record.intent, expected.intent))
-        throw new StoreError('待核对订单已变化，请重新查看。', 'ORDER_CHANGED');
-      const result = await lookup(record, signal);
-      if (!onMissing || result.state !== 'missing') return result;
-      if (signal?.aborted) throw new StoreError('当前页面或账号已变化，请重新确认', 'SESSION_CHANGED');
-      return onMissing(record);
-    });
-  }
-
-  async function orders(page = 1, signal?: AbortSignal): Promise<StoreOrderPage> {
+  async function orders(page = 1, signal?: AbortSignal) {
     const owner = buyer();
     const result = await request('/orders?role=buyer&page=' + read.pageNumber(page) + '&pageSize=20', {
       private: true,
@@ -321,8 +326,7 @@ export function createStoreOrders(request: StoreRequest, uid: string | undefined
     });
     const rows = read.list(result.orders, (row) => parseOrder(row, owner));
     if (new Set(rows.map((row) => row.orderNo)).size !== rows.length) return read.invalid();
-    const { nextPage } = read.page(rows, result.pagination, page);
-    return { orders: rows, nextPage };
+    return read.page(rows, result.pagination, page);
   }
 
   async function order(orderNo: string, signal?: AbortSignal) {
@@ -330,17 +334,15 @@ export function createStoreOrders(request: StoreRequest, uid: string | undefined
     if (!isStoreOrderNo(orderNo)) return read.invalid();
     const data = await request('/orders/' + orderNo + '?role=buyer', { private: true, signal });
     const result = parseOrder(read.record(data.order), owner, orderNo);
-    if (!result.paymentConfirming) {
-      try {
-        await resolveStoreOrder(owner, { orderNo });
-      } catch (error) {
-        // A local cleanup failure leaves the submission locked. The verified buyer detail is still usable.
-        if (
-          !(error instanceof StoreError) ||
-          !['ORDER_JOURNAL_INVALID', 'ORDER_JOURNAL_UNAVAILABLE'].includes(error.code)
-        )
-          throw error;
-      }
+    try {
+      await resolveStoreOrder(owner, result);
+    } catch (error) {
+      // A local cleanup failure leaves the submission locked. The verified buyer detail is still usable.
+      if (
+        !(error instanceof StoreError) ||
+        !['ORDER_JOURNAL_INVALID', 'ORDER_JOURNAL_UNAVAILABLE'].includes(error.code)
+      )
+        throw error;
     }
     return result;
   }

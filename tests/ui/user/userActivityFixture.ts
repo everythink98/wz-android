@@ -2,7 +2,7 @@ import { inactiveReadingDependencies } from '../../helpers/reading';
 import { jest } from '@jest/globals';
 import { createReadGateway } from '@/sources/readGateway';
 import type { Source } from '@/domain/forum/models';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { RequestReadVerification } from '../../../src/forum/readRecovery';
 import type { UserRouteRuntimeValue } from '@/features/user/UserRouteRuntime';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
@@ -20,16 +20,13 @@ export function userActivityFixture(
   const responseFor = createUserActivityResponse(source, empty);
   const urls: string[] = [];
   const notify = jest.fn<(message: string) => void>();
-  const showNodeSeekVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+  const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
   const fetcher = async (url: string) => {
     urls.push(url);
     return activityResponse?.(url, handoff) ?? responseFor(url, failure);
   };
   const gateway = createReadGateway({
     ...inactiveReadingDependencies(),
-    onSessionExpired: () => undefined,
-    requestAccountRecheck: () => undefined,
-    pendingLinuxDoReadRecheck: () => undefined,
     beforeRequest: async () => undefined,
     fetcher,
     anonymousFetcher: fetcher,
@@ -53,9 +50,7 @@ export function userActivityFixture(
       readGateway: gateway,
       reconcileAccountStatus: async () => undefined,
       openLogin: jest.fn(),
-      requestNodeSeekVerification: showNodeSeekVerification,
-      showLinuxDoVerification: jest.fn(() => undefined),
-      requestYaohuoVerification: jest.fn(() => true),
+      requestReadVerification,
       showYaohuoLogin: jest.fn()
     },
     nodeSeekMessaging: { identityKey: 'nodeseek:123', available: true },
@@ -68,7 +63,7 @@ export function userActivityFixture(
     gateway,
     notify,
     urls,
-    showNodeSeekVerification,
+    requestReadVerification,
     setHandoff: (next: Handoff) => {
       handoff = next;
     },

@@ -93,9 +93,8 @@ class MaintainVisibleScrollPositionHelperTest {
       scroll.onTouchEvent(cancel)
       scroll.onTouchEvent(cancel)
       assertEquals(1, events.count { it.eventName == "topScrollBeginDrag" })
-      val end = events.filter { it.eventName == "topScrollEndDrag" }
-      assertEquals(1, end.size)
-      assertEquals(0.0, end.single().internal_getEventData()!!.getMap("velocity")!!.getDouble("y"), 0.0)
+      val end = events.single { it.eventName == "topScrollEndDrag" }
+      assertEquals(0.0, end.internal_getEventData()!!.getMap("velocity")!!.getDouble("y"), 0.0)
     } finally {
       down.recycle()
       move.recycle()
@@ -162,11 +161,9 @@ class MaintainVisibleScrollPositionHelperTest {
 
         assertEquals(if (horizontal) 600 else 0, scrollView.scrollX)
         assertEquals(if (horizontal) 0 else 600, scrollView.scrollY)
-        val dispatched = events.drop(beforeMove)
-        val receipt = dispatched.last()
+        val receipt = events.drop(beforeMove).single()
         assertEquals("topScrollCorrection", receipt.eventName)
         assertEquals(2.0, receipt.internal_getEventData()!!.getDouble("scrollCorrectionRequestId"), 0.0)
-        assertEquals(listOf("topScrollCorrection"), dispatched.map { it.eventName })
         assertCorrection(receipt, if (horizontal) 6.0 else 0.0, if (horizontal) 0.0 else 6.0)
         val beforeReaderMovement = events.size
         scrollView.scrollTo(if (horizontal) 584 else 0, if (horizontal) 0 else 584)
@@ -182,14 +179,20 @@ class MaintainVisibleScrollPositionHelperTest {
     checkClamping(ReactNestedScrollView(context), false)
   }
 
-  @Test
-  fun contentLaidOutBeforeAttachmentKeepsTheSameFloorWhenAPrecedingPhotoShrinks() {
-    val (scrollView, anchor) = scrollView()
-    val activity = Robolectric.buildActivity(Activity::class.java).setup()
+  private fun withFabricManager(block: (UIManager) -> Unit) {
     val uiManager = mock<UIManager>()
     Mockito.mockStatic(UIManagerHelper::class.java, Mockito.CALLS_REAL_METHODS).use { managers ->
       managers.`when`<UIManager> { UIManagerHelper.getUIManager(context, UIManagerType.FABRIC) }
           .thenReturn(uiManager)
+      block(uiManager)
+    }
+  }
+
+  @Test
+  fun contentLaidOutBeforeAttachmentKeepsTheSameFloorWhenAPrecedingPhotoShrinks() {
+    val (scrollView, anchor) = scrollView()
+    val activity = Robolectric.buildActivity(Activity::class.java).setup()
+    withFabricManager { uiManager ->
       val container = FrameLayout(activity.get())
       activity.get().setContentView(container)
       val helper = MaintainVisibleScrollPositionHelper(scrollView, false)
@@ -223,10 +226,7 @@ class MaintainVisibleScrollPositionHelperTest {
   fun aRetainedAnchorSettlesDetachedMovementOnceAndBindsItsReplacement() {
     val (scrollView, anchor) = scrollView()
     val activity = Robolectric.buildActivity(Activity::class.java).setup()
-    val uiManager = mock<UIManager>()
-    Mockito.mockStatic(UIManagerHelper::class.java, Mockito.CALLS_REAL_METHODS).use { managers ->
-      managers.`when`<UIManager> { UIManagerHelper.getUIManager(context, UIManagerType.FABRIC) }
-          .thenReturn(uiManager)
+    withFabricManager { uiManager ->
       val container = FrameLayout(activity.get())
       activity.get().setContentView(container)
       container.addView(scrollView)
@@ -382,10 +382,7 @@ class MaintainVisibleScrollPositionHelperTest {
 
   @Test
   fun explicitlyDisablingEitherScrollViewClearsItsCorrectionCycle() {
-    val uiManager = mock<UIManager>()
-    Mockito.mockStatic(UIManagerHelper::class.java, Mockito.CALLS_REAL_METHODS).use { managers ->
-      managers.`when`<UIManager> { UIManagerHelper.getUIManager(context, UIManagerType.FABRIC) }
-          .thenReturn(uiManager)
+    withFabricManager {
       fun assertDisabledClears(
           scrollView: ReactScrollViewHelper.HasScrollState,
           setConfig: (MaintainVisibleScrollPositionHelper.Config?) -> Unit,
@@ -412,10 +409,7 @@ class MaintainVisibleScrollPositionHelperTest {
   fun temporaryWindowDetachKeepsConfiguredAnchoringAndItsCorrectionCycle() {
     val (scrollView, anchor) = scrollView()
     val helper = MaintainVisibleScrollPositionHelper(scrollView, false)
-    val uiManager = mock<UIManager>()
-    Mockito.mockStatic(UIManagerHelper::class.java, Mockito.CALLS_REAL_METHODS).use { managers ->
-      managers.`when`<UIManager> { UIManagerHelper.getUIManager(context, UIManagerType.FABRIC) }
-          .thenReturn(uiManager)
+    withFabricManager { uiManager ->
       helper.config = MaintainVisibleScrollPositionHelper.Config(0, null)
       helper.start()
       try {
@@ -493,12 +487,7 @@ class MaintainVisibleScrollPositionHelperTest {
 
     override fun scrollToPreservingMomentum(x: Int, y: Int, recordCorrection: Boolean) {
       correctionsBeforeScroll.add(Point(reactScrollViewScrollState.contentOffsetCorrection))
-      reactScrollViewScrollState.applyingOffsetCorrection = recordCorrection
-      try {
-        scrollTo(x, y)
-      } finally {
-        reactScrollViewScrollState.applyingOffsetCorrection = false
-      }
+      reactScrollViewScrollState.withOffsetCorrection(recordCorrection) { scrollTo(x, y) }
       ReactScrollViewHelper.emitScrollEvent(this, 0f, 0f)
     }
 

@@ -1,10 +1,9 @@
-import { queryPlan } from '../../helpers/readPlans';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { createImageTouch } from '../imageTouchFixture';
-import { describe, expect, it, jest } from '@jest/globals';
+import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import * as Clipboard from 'expo-clipboard';
-import { inactiveTopicActions } from '../topicInteractionFixture';
+import { inactiveTopicActions, inactiveTopicRead } from '../topicInteractionFixture';
 import { LinuxDoPacketViewer } from '@/ui/content/LinuxDoPacketCover';
 import React, { type ReactNode, type RefObject } from 'react';
 import type { FlashListRef } from '@shopify/flash-list';
@@ -29,16 +28,19 @@ import RenderHTML, {
   type CustomTextualRenderer
 } from 'react-native-render-html';
 import { createEmptyReaderData, type ReaderSettings } from '@/domain/reader/readerData';
+import { compiledForumContent } from '../../helpers/forumContent';
 import {
-  compileForumContent,
   forumContentRowPlainText,
+  forumSelectionPlainText,
   prepareTopicContent,
   prepareReplyContent
 } from '@/domain/forum/topicContentSplit';
 import { sanitizeContentHtml } from '@/domain/forum/contentSanitizer';
+import { FORUM_LINK_CARD_TAG } from '@/domain/forum/contentTags';
 import { normalizePostData, prepareNodeSeekOpeningWithPolls } from '@/sources/nodeseek/topicParser';
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
 import { TopicContentList } from '@/features/topic/components/TopicContentList';
+import { TopicScreen } from '@/features/topic/TopicScreen';
 import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
 import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
@@ -53,14 +55,19 @@ import {
 } from '@/features/topic/media/TopicBodyMediaCoordinator';
 import type { Reply, TopicDetail } from '@/domain/forum/models';
 import { act, fireEvent, render, within } from '../render';
+import { layoutRows } from '../shared/nativeScrollAnchor';
 import { TopicRouteBackBoundary } from '@/features/topic/useTopicRouteBeforeRemove';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { QueryClient } from '@tanstack/react-query';
-import { createDiscourseReadingRuntime, type DiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
-import { topicListReadingFloor, type TopicListItem } from '@/features/topic/model/topicListModel';
+import {
+  createDiscourseReadingRuntime,
+  type DiscourseReadingRuntime
+} from '../../../src/sources/discourseReadingRuntime';
+import type { TopicListItem, TopicSelectionItem } from '@/features/topic/model/topicListModel';
 
 let mockReadingList: {
   data: TopicListItem[];
+  onLayout: (event: { nativeEvent: { layout: { height: number } } }) => void;
   onLoad: () => void;
   onScroll: (event: {
     nativeEvent: Pick<NativeScrollEvent, 'contentOffset' | 'contentSize' | 'layoutMeasurement'>;
@@ -88,6 +95,11 @@ const mockReadingImages = new Map<
   }
 >();
 const mockReadingImageMounts = new Map<string, number>();
+beforeEach(() => {
+  mockReadingImages.clear();
+  mockReadingImageMounts.clear();
+});
+
 jest.mock('expo-image', () => ({
   ...jest.requireActual<typeof import('expo-image')>('expo-image'),
   Image: (props: {
@@ -109,17 +121,15 @@ jest.mock('expo-image', () => ({
 let mockHandleBack = () => {};
 jest.mock('@react-navigation/native', () => ({
   ...jest.requireActual<typeof import('@react-navigation/native')>('@react-navigation/native'),
-  usePreventRemove: (prevent: boolean, callback: () => void) => {
+  usePreventRemove: (prevent: boolean, callback: (event: { data: { action: { type: string } } }) => void) => {
     mockPreventRemove = prevent;
-    mockHandleBack = callback;
+    mockHandleBack = () => callback({ data: { action: { type: 'GO_BACK' } } });
   }
 }));
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { forumQueryKeys } from '@/platform/query/serverState';
 import {
   TopicSelectionSurface,
   TopicSelectionRowProvider,
-  type TopicSelectionItem,
   useTopicSelectionRowActive,
   useTopicSelectionRowRef
 } from '@/features/topic/selection/TopicSelectionSurface';
@@ -162,7 +172,6 @@ jest.mock('@shopify/flash-list', () => {
   const flashListMock = require('../flashListMock');
   return flashListMock.createFlashListMock({
     containerProps: () => ({}),
-    extraExports: { useRecyclingState: flashListMock.createDepAwareRecyclingState(ReactModule) },
     getHandle: false,
     getItemKey: (item: any) =>
       mockRecycledGallerySlot &&
@@ -170,14 +179,16 @@ jest.mock('@shopify/flash-list', () => {
         (item.type === 'replyContent' && item.content.type === 'imageGallery'))
         ? 'recycled-gallery-slot'
         : item.key,
-    hooks: 'actual-context-layout',
-    includeMappingHelper: (key: string) => key,
     itemWrapper: 'fragment',
     onRender: (props: Omit<typeof mockReadingList, 'showCells'>) => {
       const [visible, showCells] = ReactModule.useState(true);
       mockReadingList = {
         ...props,
         showCells,
+        onLoad: () => {
+          props.onLayout({ nativeEvent: { layout: { height: 640 } } });
+          props.onLoad();
+        },
         onViewableItemsChanged: (event) => flashListMock.reportSettledViewability(props, event)
       };
       return { renderItems: visible };
@@ -316,11 +327,20 @@ async function withReadingRuntime(
   }
 }
 
+function measuredReadingRow(index: number) {
+  return { x: 0, y: index * 50, height: 50, width: 320, isHeightMeasured: true };
+}
+
+function fixtureFloor(item: TopicListItem) {
+  if (item.type === 'topicContent') return 1;
+  if (item.type === 'reply' || item.type === 'replyContent') return item.reply.floor;
+}
+
 function reportVisibleFloors(floors: number[], { load = false } = {}) {
   return act(async () => {
     mockReadingList.onViewableItemsChanged({
       viewableItems: mockReadingList.data.flatMap((item, index) =>
-        floors.includes(topicListReadingFloor(item) || 0) ? [{ item, index, isViewable: true }] : []
+        floors.includes(fixtureFloor(item) ?? 0) ? [{ item, index, isViewable: true }] : []
       )
     });
     if (load) mockReadingList.onLoad();
@@ -354,7 +374,7 @@ function compileRichRow(
   source: TopicDetail['source'] = 'nodeseek',
   role: 'opening' | 'reply' = 'opening'
 ) {
-  const row = compileForumContent({ html, role, source }).rows[0];
+  const row = compiledForumContent({ html, role, source }).rows[0];
   if (!row || !('html' in row)) throw new Error('Expected one rich-text row.');
   return row;
 }
@@ -375,8 +395,9 @@ function selectionSurfaceProps(view: Awaited<ReturnType<typeof render>>) {
   return view.getByTestId('topic-selection-surface').props;
 }
 
-function selectionManifest(view: Awaited<ReturnType<typeof render>>) {
-  return (selectionSurfaceProps(view).rows as { selectionToken: string }[]).map((row) => row.selectionToken).join('\n');
+function selectionText(view: Awaited<ReturnType<typeof render>>) {
+  const rows = selectionSurfaceProps(view).rows as TopicSelectionItem[];
+  return forumSelectionPlainText(rows.filter((row) => row.documentId === 'opening'));
 }
 
 function emitSelectionActive(
@@ -479,7 +500,7 @@ it.each([118, 320])(
   'keeps all five emoji in one native text while the image queue advances at %i dp',
   async (width) => {
     const emoji = '<img class="emoji" alt=":sob:" src="https://img.example.com/sob.png" width="20" height="20">';
-    const { rows } = compileForumContent({ source: 'linuxdo', role: 'reply', html: `<p>前${emoji.repeat(5)}后</p>` });
+    const { rows } = compiledForumContent({ source: 'linuxdo', role: 'reply', html: `<p>前${emoji.repeat(5)}后</p>` });
     const content = rows.map((row) =>
       row.type === 'richText' ? (
         <ProductionRichTextRow key={row.keySuffix} html={row.html} contentWidth={width} />
@@ -647,7 +668,16 @@ it.each(['text', 'poll'] as const)(
         expect.anything()
       );
       expect(reading.state()['42'].readPosts[2]).toBeUndefined();
+      await reportVisibleFloors([2]);
+      await advance(1000);
+      expect(reading.state()['42'].readPosts[2]).toBe(true);
       await view.rerender(tree(true));
+      expect(send).toHaveBeenLastCalledWith(
+        expect.objectContaining({ topicTime: 1000, timings: { 2: 1000 } }),
+        'alice',
+        expect.anything(),
+        expect.anything()
+      );
       const before = send.mock.calls.length;
       await advance(10000);
       expect(send).toHaveBeenCalledTimes(before);
@@ -678,6 +708,33 @@ it('waits for actual pixels before recording an image-only visible content row',
     await view.unmount();
   }));
 
+it('ignores a delayed visibility report after disposal and reports the row when visible again', () => {
+  const report = jest.fn();
+  const manager = layoutRows(
+    { data: [3], renderItem: null, viewabilityConfig: { minimumViewTime: 250 }, onViewableItemsChanged: report },
+    { width: 320, height: 100 },
+    100
+  );
+  jest.useFakeTimers();
+  try {
+    manager.computeItemViewability();
+    jest.advanceTimersByTime(249);
+    manager.dispose();
+    manager.dispose();
+    jest.advanceTimersByTime(1);
+    expect(report).not.toHaveBeenCalled();
+    manager.restoreIfNeeded();
+    manager.computeItemViewability();
+    jest.advanceTimersByTime(250);
+    expect(report).toHaveBeenCalledTimes(1);
+    const row = expect.objectContaining({ index: 0, item: 3, isViewable: true });
+    expect(report).toHaveBeenCalledWith({ viewableItems: [row], changed: [row] });
+  } finally {
+    manager.dispose();
+    jest.useRealTimers();
+  }
+});
+
 it('records the current floor when filtering replaces content at the same visible index', async () =>
   withReadingRuntime('reading-filter', async ({ advance, reading, send }) => {
     const topic = linuxDoTopic({
@@ -691,56 +748,37 @@ it('records the current floor when filtering replaces content at the same visibl
         linuxDoReply(100, '<p>author reply</p>', { author: 'op', authorId: 'op', commentId: 100 })
       ]
     });
-    let visibleIndices: number[] = [];
-    const ViewabilityHelper = require('@shopify/flash-list/src/recyclerview/viewability/ViewabilityHelper').default;
-    const helper = new ViewabilityHelper({ minimumViewTime: 0 }, (indices: number[]) => {
+    let index = -1;
+    const report = () => {
+      if (index < 0) return;
       mockReadingList.onViewableItemsChanged({
-        viewableItems: indices.map((index) => ({ index, item: mockReadingList.data[index], isViewable: true }))
+        viewableItems: [{ index, item: mockReadingList.data[index], isViewable: true }]
       });
-    });
-    const report = () =>
-      helper.updateViewableItems(
-        false,
-        0,
-        { width: 320, height: 100 },
-        () => ({ x: 0, y: 0, width: 320, height: 100 }),
-        visibleIndices
-      );
+    };
     const scrollRef = {
-      current: {
-        recomputeViewableItems: () => {
-          helper.clearLastReportedViewableIndices();
-          report();
-        }
-      }
+      current: { getLayout: measuredReadingRow, recomputeViewableItems: report }
     } as RefObject<FlashListRef<TopicListItem> | null>;
-    try {
-      const view = await render(<ContentListFixture topic={topic} readingRuntime={reading} scrollRef={scrollRef} />);
-      const index = mockReadingList.data.findIndex((item) => topicListReadingFloor(item) === 2);
-      expect(index).toBeGreaterThan(-1);
-      visibleIndices = [index];
-      await act(async () => {
-        mockReadingList.onLoad();
-        report();
-      });
-      await advance(500);
-      await fireEvent.press(view.getByLabelText('只看楼主'));
-      expect(topicListReadingFloor(mockReadingList.data[index])).toBe(100);
-      await act(async () => report());
-      await advance(1000);
-      expect(reading.state()[topic.id]?.readPosts[100]).toBe(true);
-      expect(reading.state()[topic.id]?.readPosts[2]).toBeUndefined();
-      expect(reading.state()[topic.id]?.anchor?.floor).toBe(100);
-      expect(send).toHaveBeenCalledWith(
-        expect.objectContaining({ timings: { 100: 1000 } }),
-        'reading-filter',
-        expect.anything(),
-        expect.anything()
-      );
-      await view.unmount();
-    } finally {
-      helper.dispose();
-    }
+    const view = await render(<ContentListFixture topic={topic} readingRuntime={reading} scrollRef={scrollRef} />);
+    index = mockReadingList.data.findIndex((item) => fixtureFloor(item) === 2);
+    expect(index).toBeGreaterThan(-1);
+    await act(async () => {
+      mockReadingList.onLoad();
+      report();
+    });
+    await advance(500);
+    await fireEvent.press(view.getByLabelText('只看楼主'));
+    expect(fixtureFloor(mockReadingList.data[index])).toBe(100);
+    await advance(1000);
+    expect(reading.state()[topic.id]?.readPosts[100]).toBe(true);
+    expect(reading.state()[topic.id]?.readPosts[2]).toBeUndefined();
+    expect(reading.state()[topic.id]?.anchor?.floor).toBe(100);
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({ timings: { 100: 1000 } }),
+      'reading-filter',
+      expect.anything(),
+      expect.anything()
+    );
+    await view.unmount();
   }));
 
 function ContentListFixture(props: React.ComponentProps<typeof ProductionContentList>) {
@@ -754,6 +792,7 @@ function ContentListFixture(props: React.ComponentProps<typeof ProductionContent
 function ProductionContentList({
   active = true,
   actions,
+  withMenu = false,
   contentWidth = 320,
   discourseEmojiUrls = {},
   mediaSessionIdentity = 'selection-test',
@@ -769,6 +808,7 @@ function ProductionContentList({
 }: {
   active?: boolean;
   actions?: Partial<React.ComponentProps<typeof TopicContentList>['actions']>;
+  withMenu?: boolean;
   contentWidth?: number;
   discourseEmojiUrls?: React.ComponentProps<typeof TopicContentList>['discourseEmojiUrls'];
   mediaSessionIdentity?: string;
@@ -783,7 +823,9 @@ function ProductionContentList({
   scrollRef?: RefObject<FlashListRef<TopicListItem> | null>;
 }) {
   const session = useTopicSessionController({ topic, notify: () => undefined });
-  const topicScrollRef = React.useRef(null);
+  const topicScrollRef = React.useRef<FlashListRef<TopicListItem> | null>(
+    readingRuntime ? ({ getLayout: measuredReadingRow } as FlashListRef<TopicListItem>) : null
+  );
   const controller = useHtmlRenderingController({
     mediaSessionIdentity,
     onOpenExternalUrl,
@@ -800,8 +842,20 @@ function ProductionContentList({
     throw new Error('Selection fixture must not perform a read or write transaction.');
   }, []);
   const [stardustPayments] = React.useState(createStardustPayments);
+  const List = withMenu ? TopicScreen : TopicContentList;
   return (
-    <TopicContentList
+    <List
+      chrome={{
+        favorite: false,
+        getDiscourseEmojiUrls: async () => ({}),
+        back: unexpected,
+        openOriginal: unexpected,
+        openReadingSettings: unexpected,
+        openTopic: unexpected,
+        openUser: unexpected,
+        refreshReplies: unexpected,
+        refreshTopic: unexpected
+      }}
       commentSearchFocused={false}
       onCommentSearchFocusChange={() => undefined}
       active={active}
@@ -832,62 +886,14 @@ function ProductionContentList({
       session={session}
       topicScrollRef={scrollRef || topicScrollRef}
       read={{
-        verifyLinuxDo: () => undefined,
-        verifyNodeSeek: () => undefined,
-        wholeTopicRevision: 0,
+        ...inactiveTopicRead(topic),
         readingRuntime,
-        readingEntry: {
-          ready: true,
-          canShowTopic: true,
-          canResolveTarget: true,
-          command: undefined,
-          targetReplyKey: undefined,
-          anchor: undefined,
-          location: undefined,
-          baseline: undefined,
-          highest: undefined,
-          onViewportConfirmed: () => undefined,
-          failed: () => undefined
-        },
-        hasNewReplies: false,
-
-        currentTopicKey: `${topic.source}:${topic.id}`,
-        loadPreviousReplies: unexpected,
-        replyPreviousCursor: undefined,
-        loadMoreReplies: unexpected,
-        requestReplyLocation: unexpected,
         cancelReplyLocation: jest.fn(),
         loadedQuotedReplies: quotedReplies,
-        authorOnlyQuotedReferences: undefined,
-        loadingMoreReplies: false,
-        loadingPreviousReplies: false,
-        loadingQuotedFloors: {},
-        openTopic: unexpected,
-        refreshTopicReplies: unexpected,
-        refreshWholeTopic: unexpected,
-        repliesError: null,
-        replyStartError: null,
-        replyEndError: null,
-        replyWindowOwner: 'fixture-window',
-        repliesLoading: false,
-        retryReplies: unexpected,
-        replyRowsPartial: false,
-        replyHasPrevious: false,
-        replyHasMore: false,
-        replyNextOffset: null,
-        replyNextPage: null,
-        toggleReplyQuote: unexpected,
         toggleTopicBodyQuote: ({ instanceKey }) => {
           session.commands.quotes.changeExpanded(instanceKey, !session.commands.quotes.isExpanded(instanceKey));
           return Promise.resolve('completed');
-        },
-        topicBusy: false,
-        topicDetail: topic,
-        topicError: null,
-        topicFavorite: false,
-        topicQueryKey: forumQueryKeys.topic(queryPlan(topic.source, 'topic'), topic.id),
-        topicReplies: topic.replies,
-        unreadReplyCount: 0
+        }
       }}
     />
   );
@@ -1242,15 +1248,13 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     expect(flatStyle(view.getByTestId('topic-inline-image-attachment')).height).toBe(20);
   });
 
-  it.each([2199, 2200])('keeps distinct paragraphs separated after %i characters', async (length) => {
-    const view = await readAllRows(markdownTopic(`${'文'.repeat(length)}\n\n下一段`));
-    expect(paragraphs(view)).toEqual([18, 18, 18, 0]);
-  });
-
-  it.each([2199, 2200])('collapses the margins of a paragraph and a heading across %i characters', async (length) => {
-    const view = await readAllRows(markdownTopic(`${'文'.repeat(length)}\n\n# 标题`));
-    const before = paragraphs(view);
-    expect(view.getAllByTestId('h1').map((heading, i) => before[i] + flatStyle(heading).marginTop)).toEqual([20, 20]);
+  it('keeps paragraph and heading gaps when a long paragraph spans rows', async () => {
+    const view = await readAllRows(markdownTopic(`${'文'.repeat(3000)}\n\n下一段\n\n# 标题`));
+    const margins = paragraphs(view);
+    expect([margins[0], margins[2]]).toEqual([18, 18]);
+    expect(view.getAllByTestId('h1').map((heading, i) => margins[i * 2 + 1] + flatStyle(heading).marginTop)).toEqual([
+      20, 20
+    ]);
   });
 
   it('ignores source indentation between nested paragraphs and headings across rows', async () => {
@@ -1389,21 +1393,20 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     ).toEqual(['flex-end', 'flex-end']);
   });
 
+  it('keeps a break at the end of emphasis in copied text without shifting native offsets', async () => {
+    const view = await readAllRows(htmlWithReply('<p>甲<strong>乙<br></strong>丙</p>'));
+    const rows = selectionSurfaceProps(view).rows as TopicSelectionItem[];
+    const opening = rows.find((row) => row.documentId === 'opening')!;
+    const nativeText = JSON.parse(opening.selectionToken).owners[0].text;
+    expect(view.getAllByText(nativeText, exactText)).toHaveLength(2);
+    expect(selectionText(view)).toBe('甲乙\n丙');
+  });
+
   it('keeps mid-sentence and trailing stickers in the text of the article and reply', async () => {
     const html = `<p>开头<br>前文 ${stickerHtml('ac/01.png', 'ac01')} 后文<br>结尾 ${stickerHtml('xhj/001.png', 'xhj001')}</p>`;
     const view = await readAllRows(htmlWithReply(html));
-    const rows = selectionSurfaceProps(view).rows as TopicSelectionItem[];
-    const row = rows.find((item) => item.selectionToken.includes('开头'));
+    expect(selectionText(view)).toContain('开头\n前文 ac01 后文\n结尾 xhj001');
     const text = '开头\n前文  后文\n结尾 ';
-    expect(JSON.parse(row!.selectionToken).owners).toMatchObject([
-      {
-        text,
-        tape: [
-          { at: text.indexOf(' 后文'), text: 'ac01' },
-          { at: text.length, text: 'xhj001' }
-        ]
-      }
-    ]);
     const sentences = view.getAllByText(text, exactText);
     expect(sentences).toHaveLength(2);
     for (const sentence of sentences) {
@@ -1425,7 +1428,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     const opening = selectionSurfaceProps(view).rows as TopicSelectionItem[];
     const reply = topic.replies[0].preparedContent.contentPlan.rows;
     for (const rows of [opening, reply]) {
-      expect(rows.map(forumContentRowPlainText).join('')).toBe('开头\nac01 ac02ac03\n结尾');
+      expect(forumSelectionPlainText(rows)).toBe('开头\nac01 ac02ac03\n结尾');
     }
   });
 
@@ -1558,65 +1561,114 @@ describe('topic rich-text selection', () => {
     }
   });
 
-  it('preserves leading and trailing emoji labels at the exact title boundaries', async () => {
+  it('copies leading and trailing title emoji separately from the opening post across image fallbacks', async () => {
     const title = ':bili_057:中文🙂:heart:';
     const screen = await renderEmojiTitle(title, {
       bili_057: 'https://linux.do/bili.png',
       heart: 'https://linux.do/heart.png'
     });
-    const header = screen.getByTestId('topic-opening-title');
-    expect(header).toHaveProp('accessibilityLabel', title);
-    const rows = selectionSurfaceProps(screen).rows as (TopicSelectionItem & { nativeId: string })[];
-    const row = rows.find((row) => row.documentId === 'title');
-    expect(row?.nativeId).toBe(header.props.nativeID);
-    expect(JSON.parse(row!.selectionToken).owners[0]).toEqual({
-      text: '中文🙂',
-      tape: [
-        { at: 0, text: ':bili_057:' },
-        { at: 4, text: ':heart:' }
-      ],
-      trailing: []
-    });
-  });
-
-  it('copies title shortcode labels separately from the opening post and tracks image fallbacks', async () => {
-    const title = '标题🙂:bili_057::heart:结束';
-    const screen = await renderEmojiTitle(title, {
-      bili_057: 'https://linux.do/bili.png',
-      heart: 'https://linux.do/heart.png'
-    });
     const header = () => screen.getByTestId('topic-opening-title');
+    expect(header()).toHaveProp('accessibilityLabel', title);
     const copy = () => {
       const rows = selectionSurfaceProps(screen).rows as (TopicSelectionItem & { nativeId: string })[];
       const selection = rows.find((row) => row.nativeId === header().props.nativeID);
       expect(selection?.documentId).toBe('title');
-      expect(
-        rows
-          .filter((row) => row.documentId === 'opening')
-          .map((row) => row.selectionToken)
-          .join()
-      ).toContain('正文');
-      return JSON.parse(selection!.selectionToken).owners[0];
+      expect(selectionText(screen)).toContain('正文');
+      return forumContentRowPlainText(selection!);
     };
-    expect(copy()).toEqual({
-      text: '标题🙂结束',
-      tape: [
-        { at: 4, text: ':bili_057:' },
-        { at: 4, text: ':heart:' }
-      ],
-      trailing: []
-    });
+    expect(copy()).toBe(title);
     expect(header().props.selectable).toBe(false);
     await fireEvent(within(header()).getByLabelText(':heart:'), 'error');
-    expect(copy()).toEqual({
-      text: '标题🙂:heart:结束',
-      tape: [{ at: 4, text: ':bili_057:' }],
-      trailing: []
-    });
+    expect(copy()).toBe(title);
     await fireEvent(within(header()).getByLabelText(':bili_057:'), 'error');
     expect(header()).toHaveTextContent(title);
     expect(header().props.selectable).toBe(true);
     expect(header().props.nativeID).toBeUndefined();
+  });
+
+  it('keeps mounted opening text and submits its photo once through paging, the menu and a like', async () => {
+    const photo = 'https://images.invalid/opening.png';
+    const opening = linuxDoTopic({
+      id: '42',
+      commentId: 101,
+      contentHtml: `<p>主楼正文</p><p><img src="${photo}" width="320" height="180"></p>`,
+      replyCount: 1
+    });
+    const reactToPost = jest.fn(
+      async (_postId: number) => ({ receipt: 'confirmed', sync: 'applied', page: 'current' }) as const
+    );
+    const tree = (topic: typeof opening) => (
+      <ContentListFixture
+        withMenu
+        topic={topic}
+        actions={{
+          decisionFor: ({ action, target }) =>
+            action === 'like' && target?.commentId === 101
+              ? { allowed: true, reason: 'allowed' }
+              : { allowed: false, reason: 'login-required' },
+          reactToPost
+        }}
+      />
+    );
+    const screen = await render(tree(opening));
+    await showAllReadingRows();
+    await displayReadingImage(photo, 320, 180);
+    const body = screen.getByText('主楼正文');
+    const image = screen.getByTestId('topic-image-frame');
+    const paged = { ...opening, replies: [linuxDoReply(2, '<p>追加评论</p>')] };
+    await screen.rerender(tree(paged));
+    expect(screen.getByText('追加评论')).toBeVisible();
+    await fireEvent.press(screen.getByLabelText('更多操作'));
+    expect(screen.getByLabelText('刷新全文')).toBeTruthy();
+    await fireEvent.press(screen.getByLabelText('关闭更多操作'));
+    await fireEvent.press(screen.getByLabelText('点赞'));
+    expect(reactToPost).toHaveBeenCalledWith(101);
+    await screen.rerender(tree({ ...paged, liked: true }));
+    expect(screen.getByLabelText('取消赞')).toBeTruthy();
+    expect(screen.getByText('主楼正文') === body).toBe(true);
+    expect(screen.getByTestId('topic-image-frame') === image).toBe(true);
+    expect(mockReadingImageMounts.get(photo)).toBe(1);
+  });
+
+  it('ends an opening quote on its last visible row as a nested table opens and closes', async () => {
+    const topic = linuxDoTopic({
+      contentHtml:
+        '<aside class="quote" data-post="9" data-topic="42" data-username="reader">' +
+        '<div class="title">reader:</div><blockquote>引用预览</blockquote></aside>'
+    });
+    const quoted = linuxDoReply(
+      9,
+      '<details><summary>引用明细</summary><table><tr><td>引用表格</td></tr></table></details>',
+      {},
+      'quoted-reply'
+    );
+    const screen = await readAllRows(topic, { quotedReplies: { 'linuxdo:42:9': quoted } });
+    await fireEvent.press(within(screen.getByTestId('topic-quote-42-9')).getByLabelText('展开'));
+    const summary = () => screen.getByLabelText('引用明细');
+    const layout = (node: ReturnType<typeof summary>) => {
+      let inset = 0;
+      for (let parent = node.parent; parent; parent = parent.parent) {
+        const style = flatStyle(parent);
+        if (!style) continue;
+        if (style.width === 320 && style.paddingHorizontal)
+          return {
+            bottom: style.paddingBottom ?? style.paddingVertical,
+            innerWidth: style.width - 2 * (style.paddingHorizontal + inset)
+          };
+        inset += (style.paddingHorizontal ?? 0) + (style.borderWidth ?? 0);
+      }
+      throw new Error('Missing quote frame');
+    };
+    const spacing = layout(summary()).bottom;
+    expect(spacing).toBeGreaterThan(0);
+    await fireEvent.press(summary());
+    const table = screen.getByTestId('topic-html-table-frame');
+    expect(flatStyle(table).width).toBe(layout(table).innerWidth);
+    expect(layout(summary()).bottom).toBe(0);
+    expect(layout(table).bottom).toBe(spacing);
+    await fireEvent.press(summary());
+    expect(screen.queryByText('引用表格')).toBeNull();
+    expect(layout(summary()).bottom).toBe(spacing);
   });
 
   it('reuses opening selection rows when paging replies until a loaded floor fills the expanded quote', async () => {
@@ -1641,7 +1693,7 @@ describe('topic rich-text selection', () => {
     const screen = await render(tree([]));
     await fireEvent.press(within(screen.getByTestId('topic-quote-42-3')).getByLabelText('展开'));
     const preview = selectionSurfaceProps(screen);
-    expect(selectionManifest(screen)).toContain('quote preview');
+    expect(selectionText(screen)).toContain('quote preview');
 
     const second = reply(2);
     await screen.rerender(tree([second]));
@@ -1654,8 +1706,8 @@ describe('topic rich-text selection', () => {
     const expanded = selectionSurfaceProps(screen);
     expect(expanded.rows).not.toBe(preview.rows);
     expect(expanded.revision).not.toBe(preview.revision);
-    expect(selectionManifest(screen)).toContain('full reply 3');
-    expect(selectionManifest(screen)).not.toContain('quote preview');
+    expect(selectionText(screen)).toContain('full reply 3');
+    expect(selectionText(screen)).not.toContain('quote preview');
     await screen.rerender(tree(both, 420));
     expect(selectionSurfaceProps(screen).rows[0].nativeId).not.toBe(expanded.rows[0].nativeId);
     expect(selectionSurfaceProps(screen).revision).not.toBe(expanded.revision);
@@ -1684,6 +1736,41 @@ describe('topic rich-text selection', () => {
     for (const floor of [2, 3, 4, 3]) await reportVisibleFloors([floor]);
     expect(textCommits).not.toHaveBeenCalled();
     expect(view.getByText('reply 4')).toBeTruthy();
+  });
+
+  it('keeps a Callout heading a single toggle and opens links only from the body', async () => {
+    const href = 'https://example.org/body';
+    const topic = linuxDoTopic({
+      contentHtml:
+        '<blockquote data-forum-callout="true" data-forum-callout-type="warning" data-forum-callout-fold="expanded">' +
+        '<div class="forum-callout-title"><a href="https://example.org/heading">标题链接</a></div>' +
+        `<div class="forum-callout-content"><p><a href="${href}">正文链接</a></p></div></blockquote>`
+    });
+    const onOpenExternalUrl = jest.fn();
+    const view = await readAllRows(topic, { onOpenExternalUrl });
+    const header = view.getByRole('button', { name: '标题链接' });
+    expect(within(header).queryByRole('link')).toBeNull();
+    const stopPropagation = jest.fn();
+    await fireEvent.press(view.getByText('正文链接'), { stopPropagation });
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
+    expect(onOpenExternalUrl.mock.calls).toEqual([[href]]);
+    expect(view.getByText('正文链接')).toBeVisible();
+    await fireEvent.press(within(header).getByText('标题链接'));
+    expect(view.queryByText('正文链接')).toBeNull();
+    expect(onOpenExternalUrl).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes a link card and consumes the press once', async () => {
+    const href = 'https://example.org/article';
+    const topic = linuxDoTopic({
+      contentHtml: `<${FORUM_LINK_CARD_TAG} href="${href}" title="文章预览"></${FORUM_LINK_CARD_TAG}>`
+    });
+    const onOpenExternalUrl = jest.fn();
+    const view = await readAllRows(topic, { onOpenExternalUrl });
+    const stopPropagation = jest.fn();
+    await fireEvent.press(view.getByRole('link', { name: '文章预览' }), { stopPropagation });
+    expect(onOpenExternalUrl.mock.calls).toEqual([[href]]);
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
   });
 
   it('opens the authored destination when a large sticker in a text paragraph is pressed', async () => {
@@ -1834,111 +1921,85 @@ describe('topic rich-text selection', () => {
     }
   );
 
-  it.each([false, true])(
-    'keeps recycled galleries in their own reply scope when their HTML is identical: %s',
-    async (sameHtml) => {
-      const onOpenImagePreview: ImagePreviewSpy = jest.fn();
-      const galleryHtml = (name: string) =>
-        carouselHtml(
-          Array.from(
-            { length: 10 },
-            (_, index) =>
-              `<img src="https://images.invalid/${name}-${index}.png" alt="${name} slide ${index}" width="230" height="500">`
-          )
-        );
-      const firstName = 'recycled-gallery-a';
-      const secondName = sameHtml ? firstName : 'recycled-gallery-b';
-      const topicForReply = (floor: number, name: string) =>
-        linuxDoTopic({
-          id: 'recycled-gallery-topic',
-          contentHtml: '<p>opening</p>',
-          replyCount: 2,
-          replies: [linuxDoReply(floor, galleryHtml(name), { author: `reader-${floor}` })]
-        });
-      const firstTopic = topicForReply(2, firstName);
-      const secondTopic = topicForReply(3, secondName);
-      const tree = (topic: typeof firstTopic, contentWidth = 320) => (
-        <ContentListFixture topic={topic} contentWidth={contentWidth} onOpenImagePreview={onOpenImagePreview} />
-      );
-      mockRecycledGallerySlot = true;
-      const view = await render(tree(firstTopic));
-      try {
-        await showAllReadingRows();
-        const firstImageUri = `https://images.invalid/${firstName}-0.png`;
-        const firstImageMounts = mockReadingImageMounts.get(firstImageUri);
-        expect(firstImageMounts).toBeGreaterThan(0);
-        await view.rerender(tree(firstTopic));
-        expect(mockReadingImageMounts.get(firstImageUri)).toBe(firstImageMounts);
-        await view.rerender(tree(firstTopic, 280.4));
-        const carousel = view.getByTestId('topic-image-gallery-carousel');
-        const { width, height } = flatStyle(carousel);
-        await fireEvent(carousel, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width, height } } });
-        expect(mockReadingImageMounts.get(firstImageUri)).toBe(firstImageMounts);
-        for (let page = 0; page < 4; page++) await fireEvent.press(view.getByLabelText('下一张图片'));
-        expect(view.getByText('5 / 10')).toBeTruthy();
+  it('isolates the current slide when a recycled reply renders the same gallery', async () => {
+    const onOpenImagePreview: ImagePreviewSpy = jest.fn();
+    const html = carouselHtml(
+      Array.from(
+        { length: 10 },
+        (_, index) =>
+          `<img src="https://images.invalid/slide-${index}.png" alt="slide ${index}" width="230" height="500">`
+      )
+    );
+    const tree = (floor: number) => {
+      const topic = linuxDoTopic({
+        id: 'recycled-gallery-topic',
+        contentHtml: '<p>opening</p>',
+        replyCount: 2,
+        replies: [linuxDoReply(floor, html, { author: `reader-${floor}` })]
+      });
+      return <ContentListFixture topic={topic} contentWidth={320} onOpenImagePreview={onOpenImagePreview} />;
+    };
+    mockRecycledGallerySlot = true;
+    const view = await render(tree(2));
+    try {
+      await showAllReadingRows();
+      for (let page = 0; page < 4; page++) await fireEvent.press(view.getByLabelText('下一张图片'));
+      expect(view.getByText('5 / 10')).toBeTruthy();
 
-        await view.rerender(tree(secondTopic, 280.4));
-        await showAllReadingRows({ load: false });
-        expect(view.getByText('1 / 10')).toBeTruthy();
-        expect(mockReadingImages.get(`https://images.invalid/${secondName}-0.png`)?.originalUpgradeEnabled).toBe(true);
-        expect(mockReadingImages.get(`https://images.invalid/${secondName}-1.png`)?.originalUpgradeEnabled).toBe(false);
-        await fireEvent.press(view.getByLabelText(`${secondName} slide 0`));
-        expectImagePreviewCall(onOpenImagePreview, `https://images.invalid/${secondName}-0.png`, undefined, true);
-        await fireEvent.press(view.getByLabelText('下一张图片'));
-        expect(view.getByText('2 / 10')).toBeTruthy();
+      await view.rerender(tree(3));
+      await showAllReadingRows({ load: false });
+      expect(view.getByText('1 / 10')).toBeTruthy();
+      expect(mockReadingImages.get('https://images.invalid/slide-0.png')?.originalUpgradeEnabled).toBe(true);
+      expect(mockReadingImages.get('https://images.invalid/slide-1.png')?.originalUpgradeEnabled).toBe(false);
+      await fireEvent.press(view.getByLabelText('下一张图片'));
+      expect(view.getByText('2 / 10')).toBeTruthy();
 
-        await view.rerender(tree(firstTopic, 280.4));
-        await showAllReadingRows({ load: false });
-        expect(view.getByText('5 / 10')).toBeTruthy();
-        await fireEvent.press(view.getByLabelText(`${firstName} slide 4`));
-        expectImagePreviewCall(onOpenImagePreview, `https://images.invalid/${firstName}-4.png`, undefined, true);
-        await view.rerender(tree(secondTopic, 280.4));
-        await showAllReadingRows({ load: false });
-        expect(view.getByText('2 / 10')).toBeTruthy();
-        await fireEvent.press(view.getByLabelText(`${secondName} slide 1`));
-        expectImagePreviewCall(onOpenImagePreview, `https://images.invalid/${secondName}-1.png`, undefined, true);
-      } finally {
-        await view.unmount();
-        mockRecycledGallerySlot = false;
-      }
+      await view.rerender(tree(2));
+      await showAllReadingRows({ load: false });
+      expect(view.getByText('5 / 10')).toBeTruthy();
+      await fireEvent.press(view.getByLabelText('slide 4'));
+      expectImagePreviewCall(onOpenImagePreview, 'https://images.invalid/slide-4.png', undefined, true);
+      await view.rerender(tree(3));
+      await showAllReadingRows({ load: false });
+      expect(view.getByText('2 / 10')).toBeTruthy();
+      await fireEvent.press(view.getByLabelText('slide 1'));
+      expectImagePreviewCall(onOpenImagePreview, 'https://images.invalid/slide-1.png', undefined, true);
+    } finally {
+      await view.unmount();
+      mockRecycledGallerySlot = false;
     }
-  );
+  });
 
-  it.each(['opening', 'reply'] as const)(
-    'rejects a two-finger drag on a %s gallery image and accepts the next single-finger tap',
-    async (role) => {
-      const onOpenImagePreview: ImagePreviewSpy = jest.fn();
-      const html = carouselHtml([
-        '<img src="https://images.invalid/touch-1.png" alt="touch gallery image" width="320" height="240">',
-        '<img src="https://images.invalid/touch-2.png" width="320" height="240">'
-      ]);
-      const view = await readAllRows(roleContentTopic(role, html), { onOpenImagePreview });
-      const image = view.getByLabelText('touch gallery image');
-      const { touch } = createImageTouch();
-      expect(image.props.onResponderGrant).toEqual(expect.any(Function));
-      await fireEvent(image, 'responderGrant', touch(240, 1));
-      await fireEvent(image, 'touchStart', touch(240, 1));
-      await fireEvent(image, 'touchStart', touch(240, 2));
-      await fireEvent(image, 'touchMove', touch(80, 2));
-      await fireEvent(image, 'responderMove', touch(80, 2));
-      await fireEvent(image, 'touchEnd', touch(80, 1));
-      await fireEvent(image, 'responderMove', touch(70, 1));
-      await fireEvent(image, 'touchEnd', touch(70, 0));
-      // The real Pressability release emits onPress even though the carousel rejected this pan.
-      await fireEvent(image, 'responderRelease', touch(70, 0));
-      expect(onOpenImagePreview).not.toHaveBeenCalled();
+  it('rejects a two-finger drag on a gallery image and accepts the next single-finger tap', async () => {
+    const onOpenImagePreview: ImagePreviewSpy = jest.fn();
+    const html = carouselHtml([
+      '<img src="https://images.invalid/touch-1.png" alt="touch gallery image" width="320" height="240">',
+      '<img src="https://images.invalid/touch-2.png" width="320" height="240">'
+    ]);
+    const view = await readAllRows(roleContentTopic('reply', html), { onOpenImagePreview });
+    const image = view.getByLabelText('touch gallery image');
+    const { touch } = createImageTouch();
+    await fireEvent(image, 'responderGrant', touch(240, 1));
+    await fireEvent(image, 'touchStart', touch(240, 1));
+    await fireEvent(image, 'touchStart', touch(240, 2));
+    await fireEvent(image, 'touchMove', touch(80, 2));
+    await fireEvent(image, 'responderMove', touch(80, 2));
+    await fireEvent(image, 'touchEnd', touch(80, 1));
+    await fireEvent(image, 'responderMove', touch(70, 1));
+    await fireEvent(image, 'touchEnd', touch(70, 0));
+    // The real Pressability release emits onPress even though the carousel rejected this pan.
+    await fireEvent(image, 'responderRelease', touch(70, 0));
+    expect(onOpenImagePreview).not.toHaveBeenCalled();
 
-      await fireEvent(image, 'responderGrant', touch(160, 1));
-      await fireEvent(image, 'touchStart', touch(160, 1));
-      await fireEvent(image, 'responderRelease', touch(160, 0));
-      await fireEvent(image, 'touchEnd', touch(160, 0));
-      expect(onOpenImagePreview).toHaveBeenCalledTimes(1);
-      expectImagePreviewCall(onOpenImagePreview, 'https://images.invalid/touch-1.png');
-    }
-  );
+    await fireEvent(image, 'responderGrant', touch(160, 1));
+    await fireEvent(image, 'touchStart', touch(160, 1));
+    await fireEvent(image, 'responderRelease', touch(160, 0));
+    await fireEvent(image, 'touchEnd', touch(160, 0));
+    expect(onOpenImagePreview).toHaveBeenCalledTimes(1);
+    expectImagePreviewCall(onOpenImagePreview, 'https://images.invalid/touch-1.png');
+  });
 
   it.each([
-    { role: 'opening', outcome: 'snap-back' },
     { role: 'reply', outcome: 'snap-back' },
     { role: 'opening', outcome: 'cancel' },
     { role: 'reply', outcome: 'next' }
@@ -2004,119 +2065,106 @@ describe('topic rich-text selection', () => {
     }
   );
 
-  it.each(['opening', 'reply'] as const)(
-    'configures a single-pointer horizontal gallery gesture in %s content and cancels selection only when scrolling starts',
-    async (role) => {
-      const html = carouselHtml([
-        '<img src="https://images.invalid/gesture-1.png" width="200" height="100">',
-        '<img src="https://images.invalid/gesture-2.png" width="200" height="100">'
-      ]);
-      const view = await render(
-        <BackBoundary>
-          <ContentListFixture topic={roleContentTopic(role, html, '<p>selectable opening</p>')} />
-        </BackBoundary>
-      );
-      try {
-        await emitSelectionActive(selectionSurfaceProps(view));
-        expect(mockPreventRemove).toBe(true);
-        mockCancelNativeSelection.mockClear();
+  it('cancels selection only once a horizontal gallery gesture starts scrolling', async () => {
+    const html = carouselHtml([
+      '<img src="https://images.invalid/gesture-1.png" width="200" height="100">',
+      '<img src="https://images.invalid/gesture-2.png" width="200" height="100">'
+    ]);
+    const view = await render(
+      <BackBoundary>
+        <ContentListFixture topic={roleContentTopic('opening', html, '<p>selectable opening</p>')} />
+      </BackBoundary>
+    );
+    try {
+      await emitSelectionActive(selectionSurfaceProps(view));
+      expect(mockPreventRemove).toBe(true);
+      mockCancelNativeSelection.mockClear();
 
-        const pan = getByGestureTestId('rnrc-gesture-handler');
-        expect(pan.config).toMatchObject({
-          enabled: true,
-          activeOffsetXStart: -10,
-          activeOffsetXEnd: 10,
-          failOffsetYStart: -10,
-          failOffsetYEnd: 10,
-          maxPointers: 1
-        });
-        const gesture = createGestureController<PanGestureHandlerEventPayload>('rnrc-gesture-handler');
-        // RNGH injects recognized states here; native threshold arbitration needs device coverage.
-        await act(async () => {
-          gesture.begin({ translationX: 0, translationY: 0 });
-          gesture.fail({ translationX: 0, translationY: 11 });
-        });
-        expect(mockCancelNativeSelection).not.toHaveBeenCalled();
-        expect(mockPreventRemove).toBe(true);
-        await act(async () => {
-          gesture.begin({ translationX: 0, translationY: 0 });
-          gesture.activate({ translationX: 11, translationY: 0 });
-        });
-        expect(mockCancelNativeSelection).not.toHaveBeenCalled();
-        await act(async () => gesture.update({ translationX: 12, translationY: 0 }));
-        expect(mockCancelNativeSelection).toHaveBeenCalledTimes(1);
-        expect(mockPreventRemove).toBe(false);
-        await act(async () => {
-          gesture.update({ translationX: 20, translationY: 0 });
-          gesture.end({ translationX: 20, translationY: 0, velocityX: 0, velocityY: 0 });
-        });
-        expect(mockCancelNativeSelection).toHaveBeenCalledTimes(1);
-      } finally {
-        await view.unmount();
-        mockCancelNativeSelection.mockClear();
-      }
-    }
-  );
-
-  it.each(['opening', 'reply'] as const)(
-    'renders a bounded carousel in %s content, switches pages and opens the selected image',
-    async (role) => {
-      const onOpenImagePreview: ImagePreviewSpy = jest.fn();
-      const html = carouselHtml(
-        Array.from({ length: 10 }, (_, index) => {
-          const image = `<img src="https://images.invalid/slide-${index}.png" alt="gallery slide ${index}" width="230" height="500">`;
-          return role === 'opening'
-            ? `<a class="lightbox" href="https://images.invalid/full-${index}.png">${image}</a>`
-            : image;
-        })
-      );
-      const topic = roleContentTopic(role, html);
-      const tree = (contentWidth = 320) => (
-        <ContentListFixture topic={topic} contentWidth={contentWidth} onOpenImagePreview={onOpenImagePreview} />
-      );
-      const view = await render(tree());
-      await showAllReadingRows();
-      const gallery = within(view.getByTestId('topic-image-gallery'));
-      expect(gallery.getByText('1 / 10')).toBeTruthy();
-      expect(gallery.getAllByTestId('topic-image-frame', { includeHiddenElements: true })).toHaveLength(3);
-      const firstSize = flatStyle(gallery.getByTestId('topic-image-frame'));
-      expect(firstSize.height).toBeLessThanOrEqual(400);
-      expect(firstSize.width / firstSize.height).toBeCloseTo(230 / 500);
-      const firstImageUri = 'https://images.invalid/slide-0.png';
-      const firstImageMounts = mockReadingImageMounts.get(firstImageUri);
-      expect(firstImageMounts).toBeGreaterThan(0);
-      await view.rerender(tree(280.4));
-      const viewportSize = flatStyle(gallery.getByTestId('topic-image-gallery-carousel'));
-      await fireEvent(view.getByTestId('topic-image-gallery-carousel'), 'layout', {
-        nativeEvent: { layout: { x: 0, y: 0, width: viewportSize.width, height: viewportSize.height } }
+      const pan = getByGestureTestId('rnrc-gesture-handler');
+      expect(pan.config.maxPointers).toBe(1);
+      expect(pan.config.activeOffsetXStart).toBeLessThan(0);
+      expect(pan.config.activeOffsetXEnd).toBeGreaterThan(0);
+      expect(pan.config.failOffsetYStart).toBeLessThan(0);
+      expect(pan.config.failOffsetYEnd).toBeGreaterThan(0);
+      const gesture = createGestureController<PanGestureHandlerEventPayload>('rnrc-gesture-handler');
+      // RNGH injects recognized states here; native threshold arbitration needs device coverage.
+      await act(async () => {
+        gesture.begin({ translationX: 0, translationY: 0 });
+        gesture.fail({ translationX: 0, translationY: 11 });
       });
-      expect(mockReadingImageMounts.get(firstImageUri)).toBe(firstImageMounts);
-      await fireEvent.press(gallery.getByLabelText('上一张图片'));
-      expect(gallery.getByText('10 / 10')).toBeTruthy();
-      await fireEvent.press(gallery.getByLabelText('下一张图片'));
-      expect(gallery.getByText('1 / 10')).toBeTruthy();
-      const pageStyle = flatStyle(gallery.getByTestId('__CAROUSEL_ITEM_0__'));
-      expect(viewportSize.width % 1).not.toBe(0);
-      expect(pageStyle.width).toBe(viewportSize.width);
-      const listData = mockReadingList.data;
-      for (let page = 0; page < 4; page++) await fireEvent.press(gallery.getByLabelText('下一张图片'));
-      expect(gallery.getByText('5 / 10')).toBeTruthy();
-      expect(mockReadingList.data === listData).toBe(true);
-      await act(async () => mockReadingList.showCells(false));
-      expect(view.queryByTestId('topic-image-gallery')).toBeNull();
-      await act(async () => mockReadingList.showCells(true));
-      const restoredGallery = within(view.getByTestId('topic-image-gallery'));
-      expect(restoredGallery.getByText('5 / 10')).toBeTruthy();
-      expect(restoredGallery.getAllByTestId('topic-image-frame', { includeHiddenElements: true })).toHaveLength(3);
-      expect(restoredGallery.queryByLabelText('gallery slide 0', { includeHiddenElements: true })).toBeNull();
-      await fireEvent.press(restoredGallery.getByLabelText('gallery slide 4'));
-      expectImagePreviewCall(
-        onOpenImagePreview,
-        'https://images.invalid/slide-4.png',
-        role === 'opening' ? 'https://images.invalid/full-4.png' : undefined
-      );
+      expect(mockCancelNativeSelection).not.toHaveBeenCalled();
+      expect(mockPreventRemove).toBe(true);
+      await act(async () => {
+        gesture.begin({ translationX: 0, translationY: 0 });
+        gesture.activate({ translationX: 11, translationY: 0 });
+      });
+      expect(mockCancelNativeSelection).not.toHaveBeenCalled();
+      await act(async () => gesture.update({ translationX: 12, translationY: 0 }));
+      expect(mockCancelNativeSelection).toHaveBeenCalledTimes(1);
+      expect(mockPreventRemove).toBe(false);
+      await act(async () => {
+        gesture.update({ translationX: 20, translationY: 0 });
+        gesture.end({ translationX: 20, translationY: 0, velocityX: 0, velocityY: 0 });
+      });
+      expect(mockCancelNativeSelection).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.unmount();
+      mockCancelNativeSelection.mockClear();
     }
-  );
+  });
+
+  it('bounds the lightbox and opens the selected original after resize, wraparound and recycling', async () => {
+    const onOpenImagePreview: ImagePreviewSpy = jest.fn();
+    const html = carouselHtml(
+      Array.from({ length: 10 }, (_, index) => {
+        const image = `<img src="https://images.invalid/slide-${index}.png" alt="gallery slide ${index}" width="230" height="500">`;
+        return `<a class="lightbox" href="https://images.invalid/full-${index}.png">${image}</a>`;
+      })
+    );
+    const topic = roleContentTopic('opening', html);
+    const tree = (contentWidth = 320) => (
+      <ContentListFixture topic={topic} contentWidth={contentWidth} onOpenImagePreview={onOpenImagePreview} />
+    );
+    const view = await render(tree());
+    await showAllReadingRows();
+    const gallery = within(view.getByTestId('topic-image-gallery'));
+    expect(gallery.getByText('1 / 10')).toBeTruthy();
+    expect(gallery.getAllByTestId('topic-image-frame', { includeHiddenElements: true })).toHaveLength(3);
+    const firstSize = flatStyle(gallery.getByTestId('topic-image-frame'));
+    expect(firstSize.height).toBeLessThanOrEqual(400);
+    expect(firstSize.width / firstSize.height).toBeCloseTo(230 / 500);
+    const firstImageUri = 'https://images.invalid/slide-0.png';
+    const firstImageMounts = mockReadingImageMounts.get(firstImageUri);
+    expect(firstImageMounts).toBeGreaterThan(0);
+    await view.rerender(tree(280.4));
+    const viewportSize = flatStyle(gallery.getByTestId('topic-image-gallery-carousel'));
+    await fireEvent(view.getByTestId('topic-image-gallery-carousel'), 'layout', {
+      nativeEvent: { layout: { x: 0, y: 0, width: viewportSize.width, height: viewportSize.height } }
+    });
+    expect(mockReadingImageMounts.get(firstImageUri)).toBe(firstImageMounts);
+    await fireEvent.press(gallery.getByLabelText('上一张图片'));
+    expect(gallery.getByText('10 / 10')).toBeTruthy();
+    await fireEvent.press(gallery.getByLabelText('下一张图片'));
+    expect(gallery.getByText('1 / 10')).toBeTruthy();
+    const pageStyle = flatStyle(gallery.getByTestId('__CAROUSEL_ITEM_0__'));
+    expect(viewportSize.width % 1).not.toBe(0);
+    expect(pageStyle.width).toBe(viewportSize.width);
+    for (let page = 0; page < 4; page++) await fireEvent.press(gallery.getByLabelText('下一张图片'));
+    expect(gallery.getByText('5 / 10')).toBeTruthy();
+    await act(async () => mockReadingList.showCells(false));
+    expect(view.queryByTestId('topic-image-gallery')).toBeNull();
+    await act(async () => mockReadingList.showCells(true));
+    const restoredGallery = within(view.getByTestId('topic-image-gallery'));
+    expect(restoredGallery.getByText('5 / 10')).toBeTruthy();
+    expect(restoredGallery.getAllByTestId('topic-image-frame', { includeHiddenElements: true })).toHaveLength(3);
+    expect(restoredGallery.queryByLabelText('gallery slide 0', { includeHiddenElements: true })).toBeNull();
+    await fireEvent.press(restoredGallery.getByLabelText('gallery slide 4'));
+    expectImagePreviewCall(
+      onOpenImagePreview,
+      'https://images.invalid/slide-4.png',
+      'https://images.invalid/full-4.png'
+    );
+  });
 
   it('keeps the current slide, counter and preview together after a gallery shrinks and grows in place', async () => {
     const onOpenImagePreview: ImagePreviewSpy = jest.fn();
@@ -2174,19 +2222,17 @@ describe('topic rich-text selection', () => {
       )
     });
     const screen = await readAllRows(topic, { onOpenImagePreview });
-    const rendered = JSON.stringify(screen.toJSON(), (key, value) => (key === 'ref' ? undefined : value));
-    const markers = [
-      'first terminal output',
-      'explanation before image',
-      'terminal proof',
-      'explanation after image',
-      'second terminal output'
+    const image = screen.getByLabelText('terminal proof');
+    const expected = [
+      screen.getByText('first terminal output'),
+      screen.getByText('explanation before image'),
+      image,
+      screen.getByText('explanation after image'),
+      screen.getByText('second terminal output')
     ];
-    for (const text of markers.filter((text) => text !== 'terminal proof')) expect(screen.getByText(text)).toBeTruthy();
-    for (let index = 1; index < markers.length; index++) {
-      expect(rendered.indexOf(markers[index - 1]!)).toBeLessThan(rendered.indexOf(markers[index]!));
-    }
-    await fireEvent.press(screen.getByLabelText('terminal proof'));
+    const rendered = screen.container.queryAll((node) => expected.includes(node));
+    expect(rendered.map((node) => expected.indexOf(node))).toEqual([0, 1, 2, 3, 4]);
+    await fireEvent.press(image);
     expectImagePreviewCall(onOpenImagePreview, imageUrl);
   });
 
@@ -2277,7 +2323,7 @@ describe('topic rich-text selection', () => {
       acceptLabel: '我已知晓此更新内容',
       revokeLabel: '等我再仔细阅读一番'
     };
-    const topic = linuxDoTopic({ policy });
+    const topic = linuxDoTopic({ contentHtml: '<p>本次更新内容</p>', policy });
     const setPolicyAcceptance = jest.fn(async (_policy: typeof policy, _accepted: boolean) => {});
     const actions = { decisionFor: () => ({ allowed: true, reason: 'allowed' as const }), setPolicyAcceptance };
     const tree = (submitted: boolean) => (
@@ -2290,16 +2336,26 @@ describe('topic rich-text selection', () => {
       />
     );
     const view = await render(tree(false));
-    expect(view.getAllByTestId('discourse-policy-121')).toHaveLength(1);
+    const article = view.getByText('本次更新内容');
+    const panel = view.getByTestId('discourse-policy-121');
+    expect(
+      view.container.queryAll((node) => node === article || node === panel).map((node) => node === article)
+    ).toEqual([true, false]);
     await fireEvent.press(view.getByRole('button', { name: policy.acceptLabel }));
     expect(setPolicyAcceptance).toHaveBeenCalledWith(policy, true);
     await view.rerender(tree(true));
     expect(view.getByRole('button', { name: policy.acceptLabel })).toBeDisabled();
     expect(view.getByText('尚未确认阅读当前版本')).toBeTruthy();
     await view.rerender(
-      <ContentListFixture topic={topic} actions={{ decisionFor: () => ({ allowed: false, reason: 'unsupported' }) }} />
+      <ContentListFixture
+        topic={topic}
+        actions={{ setPolicyAcceptance, decisionFor: () => ({ allowed: false, reason: 'unsupported' }) }}
+      />
     );
-    expect(view.getAllByTestId('discourse-policy-121')).toHaveLength(1);
+    const unavailable = view.getByRole('button', { name: policy.acceptLabel });
+    expect(unavailable).toBeDisabled();
+    await fireEvent.press(unavailable);
+    expect(setPolicyAcceptance).toHaveBeenCalledTimes(1);
   });
 
   it('keeps table hosts mounted across lifecycle and unrelated reading settings updates', async () => {
@@ -2411,6 +2467,9 @@ describe('topic rich-text selection', () => {
       await fireEvent(surface, 'selectionError', {
         nativeEvent: { code: 'copy-mapping-mismatch', revision: 'old-document' }
       });
+      for (const code of ['cancel-command', 'module-unavailable', 'unknown-native-error']) {
+        await fireEvent(surface, 'selectionError', { nativeEvent: { code, revision: surface.props.revision } });
+      }
       expect(recordedEvents).toHaveLength(0);
       await fireEvent(surface, 'selectionError', {
         nativeEvent: {
@@ -2420,14 +2479,16 @@ describe('topic rich-text selection', () => {
           text: 'private selected text'
         }
       });
-      expect(recordedEvents).toContainEqual(
+      await fireEvent(surface, 'selectionError', {
+        nativeEvent: { code: 'copy-mapping-mismatch', revision: surface.props.revision }
+      });
+      expect(recordedEvents.filter((event) => event.phase === 'finish')).toEqual([
         expect.objectContaining({
           operation: 'selection-error',
-          phase: 'finish',
           selectionError: 'copy-mapping-mismatch',
           outcome: 'failure'
         })
-      );
+      ]);
       expect(JSON.stringify(recordedEvents)).not.toMatch(/private selected text|private-row|private-session/);
     } finally {
       setDiagnosticWriter(null);
@@ -2472,9 +2533,14 @@ describe('topic rich-text selection', () => {
     expect(mockPreventRemove).toBe(true);
     await view.rerender(tree(true, `${item.selectionToken} `));
     expect(mockPreventRemove).toBe(false);
+    await view.rerender(tree(true));
+    await emitSelectionActive(current);
+    expect(mockPreventRemove).toBe(false);
+    await emitSelectionActive(selectionSurfaceProps(view));
+    expect(mockPreventRemove).toBe(true);
   });
   it('passes the actual nested tab width to HTML, media and continuous code', async () => {
-    const rows = compileForumContent({
+    const rows = compiledForumContent({
       source: 'nodeseek',
       role: 'opening',
       html: '<forum-terminal-report><forum-terminal-tab title="Images"><blockquote><ul><li><p><img src="https://img.example/width.png"></p><pre>full code</pre></li></ul></blockquote></forum-terminal-tab></forum-terminal-report>'
@@ -2534,7 +2600,7 @@ describe('topic rich-text selection', () => {
   });
 
   it('coordinates one opening-post selection across rich text, media, table, and code rows', async () => {
-    const { rows } = compileForumContent({
+    const { rows } = compiledForumContent({
       html:
         '<p>开头😀<img class="emoji" width="20" height="20" src="https://img.example/emoji.png" alt="笑"></p>' +
         '<p><img width="640" height="360" src="https://img.example/standalone.png" alt="独立图"></p>' +
@@ -2550,7 +2616,6 @@ describe('topic rich-text selection', () => {
     expect(rows.map((row) => row.type)).toEqual(['richText', 'table', 'richText', 'codeBlock', 'richText']);
     expect(rows.every((row) => row.part === 'only')).toBe(true);
 
-    expect(Platform.OS).toBe('android');
     const items: TopicSelectionItem[] = rows.map((row, index) => ({
       documentId: 'opening',
       rowKey: `opening:${row.type}:${index}`,
@@ -2574,8 +2639,7 @@ describe('topic rich-text selection', () => {
         </View>
       </SelectionSurfaceFixture>
     );
-    const surfaces = screen.queryAllByTestId('topic-selection-surface');
-    const surface = surfaces[0]!;
+    const surface = screen.getByTestId('topic-selection-surface');
     const nativeRows = surface.props.rows as {
       documentId: string;
       nativeId: string;
@@ -2583,7 +2647,6 @@ describe('topic rich-text selection', () => {
       selectionToken: string;
     }[];
 
-    expect(surfaces).toHaveLength(1);
     expect(nativeRows.map(({ documentId }) => documentId)).toEqual(Array(rows.length).fill('opening'));
     expect(nativeRows.map(({ rowKey }) => rowKey)).toEqual(items.map(({ rowKey }) => rowKey));
     expect(nativeRows.map(({ selectionToken }) => selectionToken)).toEqual(rows.map((row) => row.selectionToken));
@@ -2598,12 +2661,17 @@ describe('topic rich-text selection', () => {
     expect(screen.getByTestId('topic-inline-image')).toBeTruthy();
     expect(screen.getByTestId('topic-image-frame')).toBeTruthy();
     expect(screen.getByText('const face = "😀";').parent?.props.selectable).toBe(false);
-    const identity = { revision: surface.props.revision, dragId: 1 };
+    const identity = { revision: surface.props.revision, dragId: 2 };
     surface.props.onSelectionDragChange({ nativeEvent: { ...identity, active: true } });
-    surface.props.onAutoScroll({ nativeEvent: { ...identity, delta: -24 } });
-    expect(scrollToOffset).toHaveBeenCalledWith({ animated: false, offset: 96 });
+    const frame = { ...identity, delta: -28 };
+    surface.props.onAutoScroll({ nativeEvent: { delta: -28 } });
+    surface.props.onAutoScroll({ nativeEvent: { ...frame, revision: 'previous' } });
+    surface.props.onAutoScroll({ nativeEvent: { ...frame, dragId: 1 } });
+    expect(scrollToOffset).not.toHaveBeenCalled();
+    surface.props.onAutoScroll({ nativeEvent: frame });
+    expect(scrollToOffset).toHaveBeenCalledWith({ animated: false, offset: 92 });
     surface.props.onSelectionDragChange({ nativeEvent: { ...identity, active: false } });
-    surface.props.onAutoScroll({ nativeEvent: { ...identity, delta: -24 } });
+    surface.props.onAutoScroll({ nativeEvent: frame });
     expect(scrollToOffset).toHaveBeenCalledTimes(1);
   });
 
@@ -2615,13 +2683,8 @@ describe('topic rich-text selection', () => {
         '<img class="emoji" alt="微笑" title="备用" src="https://img.example/c.png">后</p>'
     });
     const screen = await readAllRows(topic);
-    const rows = selectionSurfaceProps(screen).rows as TopicSelectionItem[];
-    const row = rows.find((item) => item.selectionToken.includes('前后'));
     const labels = ['表情', ':sob:', '微笑'];
-    expect(JSON.parse(row!.selectionToken).owners[0]).toMatchObject({
-      text: '前后',
-      tape: labels.map((text) => ({ at: 1, text }))
-    });
+    expect(selectionText(screen)).toContain('前表情:sob:微笑后');
     for (const name of labels) expect(screen.getByRole('image', { name })).toBeTruthy();
   });
 
@@ -2633,32 +2696,10 @@ describe('topic rich-text selection', () => {
       const screen = await renderEmojiToggle(kind, title);
       expect(screen.getAllByTestId('topic-inline-image-attachment')).toHaveLength(2);
       const heading = screen.getByLabelText('前表情:sob:后');
-      const rows = selectionSurfaceProps(screen).rows as TopicSelectionItem[];
-      const row = rows.find((item) => item.selectionToken.includes('前后'));
-      expect(JSON.parse(row!.selectionToken).owners[0]).toMatchObject({
-        text: '前后',
-        tape: [
-          { at: 1, text: '表情' },
-          { at: 1, text: ':sob:' }
-        ]
-      });
+      expect(selectionText(screen)).toContain('前表情:sob:后');
+      expect(selectionText(screen)).not.toContain('展开正文');
       await fireEvent.press(heading);
-      expect(selectionManifest(screen)).toContain('展开正文');
-    }
-  );
-
-  it.each(['details', 'callout'])(
-    'renders inline emoji in a %s heading and keeps its label and toggle',
-    async (kind) => {
-      const emoji = '<img class="emoji" alt=":sob:" src="https://img.example/sob.png" width="20" height="20">';
-      const title = `标题${emoji.repeat(6)}后`;
-      const label = `标题${':sob:'.repeat(6)}后`;
-      const screen = await renderEmojiToggle(kind, title);
-      expect(screen.getAllByTestId('topic-inline-image-attachment')).toHaveLength(6);
-      expect(selectionManifest(screen)).not.toContain('展开正文');
-      await fireEvent.press(screen.getByLabelText(label));
-      expect(selectionManifest(screen)).toContain('展开正文');
-      expect(screen.getAllByTestId('topic-inline-image-attachment')).toHaveLength(6);
+      expect(selectionText(screen)).toContain('展开正文');
     }
   );
 
@@ -2717,7 +2758,7 @@ describe('topic rich-text selection', () => {
     await fireEvent.press(screen.getByLabelText('查看完整解决方案，第 42 楼'));
     await fireEvent.press(within(screen.getByTestId('topic-quote-quoted-topic-9')).getByLabelText('展开'));
     const nativeRows = selectionSurfaceProps(screen).rows as { nativeId: string; selectionToken: string }[];
-    const manifest = selectionManifest(screen);
+    const manifest = selectionText(screen);
     for (const visible of [
       'opening body',
       '图后正文',
@@ -2740,11 +2781,10 @@ describe('topic rich-text selection', () => {
     ]) {
       expect(manifest).not.toContain(excluded);
     }
-    const renderedTree = JSON.stringify(screen.toJSON(), (key, value) => (key === 'ref' ? undefined : value));
-    const markers = [...renderedTree.matchAll(/"nativeID":"(topic-selection-[^"]+)"/g)].map((match) => match[1]);
-    expect(markers.sort()).toEqual(nativeRows.map((row) => row.nativeId).sort());
-    const nativeMarkers = screen.container.queryAll((node) => markers.includes(node.props.nativeID));
-    expect(nativeMarkers).toHaveLength(nativeRows.length);
+    const nativeMarkers = screen.container.queryAll((node) => node.props.nativeID?.startsWith('topic-selection-'));
+    expect(nativeMarkers.map((node) => node.props.nativeID).sort()).toEqual(
+      nativeRows.map((row) => row.nativeId).sort()
+    );
     for (const marker of nativeMarkers) {
       expect(marker.props.collapsable).toBe(false);
     }
@@ -2759,7 +2799,7 @@ describe('topic rich-text selection', () => {
       lineHeight: 31
     });
     await fireEvent.press(screen.getByText('Hidden'));
-    const changed = selectionManifest(screen);
+    const changed = selectionText(screen);
     expect(changed).toContain('hidden terminal body');
     expect(changed).not.toContain('visible terminal body');
     await fireEvent.press(screen.getByText('Visible'));

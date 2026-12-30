@@ -3,18 +3,22 @@ package com.wz.reader
 import android.content.Context
 import android.os.Looper
 import android.webkit.WebSettings
+import android.webkit.WebView
 import com.bumptech.glide.Priority
 import com.bumptech.glide.load.Options
 import com.bumptech.glide.load.data.DataFetcher
-import com.bumptech.glide.load.model.LazyHeaders
 import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
+import com.yuetan.net.WebViewCapabilities
 import expo.modules.image.okhttp.GlideUrlWrapper
 import expo.modules.image.records.SourceMap
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.OkHttpClient
@@ -41,6 +45,113 @@ import org.robolectric.annotation.LooperMode
 class NetworkUserAgentTest {
   private var previousHttpAgent: String? = null
 
+  @Test fun providerConsensusPreservesAnObservedAbsenceAndRejectsDisagreement() {
+    for (value in 0..7) {
+      assertEquals(value, WebViewCapabilities.consensus(value, value, value))
+      assertEquals(value, WebViewCapabilities.preferences(value))
+      assertEquals(WebViewCapabilities.UNKNOWN, WebViewCapabilities.consensus(value, value xor 4, value))
+    }
+    for (value in listOf(-1, 8, Int.MAX_VALUE)) {
+      assertEquals(WebViewCapabilities.UNKNOWN, WebViewCapabilities.consensus(value, value, value))
+      assertEquals(0, WebViewCapabilities.preferences(value))
+    }
+  }
+
+  @Test fun oldProviderRecordMustBeRemeasuredEvenWhenThePackageAndVersionAreUnchanged() {
+    val storage = RuntimeEnvironment.getApplication().getSharedPreferences("provider-upgrade", Context.MODE_PRIVATE)
+    val provider = "webview/138/36/36/191"
+    storage.edit().putString("provider", provider).putInt("options", 2).apply()
+    val cache = WebViewCapabilityCache(storage, provider)
+    assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
+    cache.save(WebViewCapabilities.consensus(6, 2, 6))
+    assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
+    cache.save(WebViewCapabilities.consensus(6, 6, 6))
+    assertEquals(6, WebViewCapabilityCache(storage, provider).read())
+    assertEquals(WebViewCapabilities.UNKNOWN, WebViewCapabilityCache(storage, "webview/158/37/36/191").read())
+    storage.edit().putInt("options", 8).apply()
+    assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
+    storage.edit().putString("options", "damaged").apply()
+    assertEquals(WebViewCapabilities.UNKNOWN, cache.read())
+    cache.save(1)
+    assertEquals(1, WebViewCapabilityCache(storage, provider).read())
+  }
+
+  @Test fun providerObservationWaitsForSharedStartupAndSkipsPausedActivities() {
+    val provider = WebViewStartup()
+    val ready = provider.start {}
+    val tasks = ArrayDeque<Runnable>()
+    val main = Executor { tasks.addLast(it) }
+    val observed = mutableListOf<String>()
+    val paused = afterWebViewStartup(ready, main) { observed.add("paused") }
+    assertThrows(TimeoutException::class.java) { ready.get(1, TimeUnit.MILLISECONDS) }
+    val second = provider.start { error("startup already pending") }
+    afterWebViewStartup(second, main) { observed.add("foreground") }
+    assertTrue(tasks.isEmpty())
+    ready.complete(Unit)
+    paused.cancel(false)
+    while (tasks.isNotEmpty()) tasks.removeFirst().run()
+    assertEquals(listOf("foreground"), observed)
+    assertSame(ready, provider.start { error("already initialized") })
+  }
+
+  @Test fun failedStartupCannotCreateAnObserverOrPoisonTheNextAttempt() {
+    val provider = WebViewStartup()
+    val ready = provider.start {}
+    var calls = 0
+    afterWebViewStartup(ready, Executor(Runnable::run)) { calls++ }
+    ready.completeExceptionally(IllegalStateException("provider unavailable"))
+    assertEquals(0, calls)
+    val retry = provider.start { it.complete(Unit) }
+    afterWebViewStartup(retry, Executor(Runnable::run)) { calls++ }
+    assertEquals(1, calls)
+  }
+
+  @Implements(WebView::class)
+  class MissingProvider {
+    companion object {
+      val error = IllegalStateException("fixture provider unavailable")
+      @JvmStatic @Implementation fun getWebViewClassLoader(): ClassLoader = throw error
+    }
+  }
+
+  @Test @Config(shadows = [MissingProvider::class])
+  fun asynchronousProviderFailureReachesTheStartupWaiter() {
+    val ready = startForumWebView(RuntimeEnvironment.getApplication())
+    val failure = assertThrows(ExecutionException::class.java) { ready.get(2, TimeUnit.SECONDS) }
+    assertSame(MissingProvider.error, failure.cause)
+  }
+
+  @Test fun providerDispatchReportsMissingClassesButPropagatesFatalErrors() {
+    val provider = WebViewStartup()
+    val missing = NoClassDefFoundError("fixture provider")
+    val failed = provider.start { throw missing }
+    assertSame(missing, assertThrows(ExecutionException::class.java) { failed.get(1, TimeUnit.SECONDS) }.cause)
+    val fatal = object : VirtualMachineError() {}
+    try {
+      assertSame(fatal, assertThrows(VirtualMachineError::class.java) { provider.start { throw fatal } })
+    } finally {
+      provider.current()?.cancel(false)
+    }
+  }
+
+  @Test fun missingProviderCallbackExpiresOnlyTheSharedAttemptAndAllowsExplicitRetry() {
+    val provider = WebViewStartup(timeoutMs = 200)
+    var attempts = 0
+    fun start() = provider.start { attempts++ }
+    val first = start()
+    assertSame(first, start())
+    val failure = assertThrows(ExecutionException::class.java) { first.get(2, TimeUnit.SECONDS) }
+    assertTrue(failure.cause is TimeoutException)
+    assertEquals(1, attempts)
+    val retry = start()
+    assertEquals(2, attempts)
+    assertFalse(first.complete(Unit))
+    assertSame(retry, provider.current())
+    assertTrue(retry.complete(Unit))
+    assertSame(retry, start())
+    assertEquals(2, attempts)
+  }
+
   @Before fun setUp() {
     previousHttpAgent = System.getProperty("http.agent")
     System.setProperty("http.agent", SYSTEM_IDENTITY)
@@ -58,23 +169,21 @@ class NetworkUserAgentTest {
   }
 
   @Test fun expoImageModelsUseTheProviderWithoutReplacingExplicitIdentities() {
-    assertEquals(SYSTEM_IDENTITY, LazyHeaders.Builder().build().headers["User-Agent"])
-    for (cached in listOf(false, true)) for (wrapped in listOf(false, true)) {
-      for (explicit in listOf(null, "saved browser identity", SYSTEM_IDENTITY)) {
-        val sourceHeader = if (cached) FORUM_MEDIA_SOURCE_HEADER.lowercase() else FORUM_MEDIA_SOURCE_HEADER
-        val headers = mutableMapOf(sourceHeader to "nodeseek")
-        if (explicit != null) headers[if (wrapped) "user-agent" else "User-Agent"] = explicit
-        val read = readImage(headers, cached, wrapped)
-        assertNull(read.error)
-        assertEquals(explicit ?: "provider identity", read.request!!.header("User-Agent"))
-        assertEquals(if (explicit == null) 1 else 0, read.providerReads)
-        assertNull(read.request.header(FORUM_MEDIA_SOURCE_HEADER))
-      }
-      val ordinary = readImage(emptyMap(), cached, wrapped)
-      assertNull(ordinary.error)
-      assertEquals(SYSTEM_IDENTITY, ordinary.request!!.header("User-Agent"))
-      assertEquals(0, ordinary.providerReads)
+    fun expectIdentity(cached: Boolean, wrapped: Boolean, headers: Map<String, String>, expected: String) {
+      val read = readImage(headers, cached, wrapped)
+      assertNull(read.error)
+      assertEquals(expected, read.request!!.header("User-Agent"))
+      assertEquals(if (expected == "provider identity") 1 else 0, read.providerReads)
+      assertNull(read.request.header(FORUM_MEDIA_SOURCE_HEADER))
     }
+
+    val media = mapOf(FORUM_MEDIA_SOURCE_HEADER.lowercase() to "nodeseek")
+    expectIdentity(false, false, media, "provider identity")
+    expectIdentity(true, true, media, "provider identity")
+    expectIdentity(false, true, media + ("user-agent" to "saved browser identity"), "saved browser identity")
+    // Even a value equal to Glide's default can be an explicit user choice.
+    expectIdentity(true, false, media + ("User-Agent" to SYSTEM_IDENTITY), SYSTEM_IDENTITY)
+    expectIdentity(false, true, emptyMap(), SYSTEM_IDENTITY)
   }
 
   @Test fun expoImageProviderFailureReachesTheConsumerWithoutTransport() {

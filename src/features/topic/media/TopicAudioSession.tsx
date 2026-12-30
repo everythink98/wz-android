@@ -17,12 +17,14 @@ import {
   type TimeUpdateEventPayload,
   type VideoPlayer
 } from 'expo-video';
-import type { ForumContentMediaAdmission, ForumContentMediaSource } from '@/ui/content/ForumContentVideo';
+import type { ForumContentMediaSource } from '@/ui/content/ForumContentVideo';
+import type { ForumContentMediaAdmission } from '@/ui/content/mediaAdmission';
 import { forumMediaPlayerSourceFromUrl } from '@/platform/media/imageRequestSource';
 import { playerLoadDiagnosticAttempt } from '@/platform/media/mediaPlaybackDiagnostics';
 import {
-  MediaPlaybackSession,
+  type MediaPlaybackSession,
   type MediaPlaybackHandle,
+  tryPlayerCleanup,
   useMediaPlaybackSession
 } from '@/platform/media/mediaPlaybackSession';
 import {
@@ -33,13 +35,19 @@ import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 
 const AUDIO_TIME_UPDATE_INTERVAL_SECONDS = 1;
 
-type TopicAudioAdmission = ForumContentMediaAdmission & { attachmentKey: string };
+type AudioCard = Pick<ForumContentMediaSource['mediaContext'], 'contentSource' | 'sessionIdentity'> & { id: string };
+type AudioSelection = {
+  card: AudioCard;
+  bindAudio: (release: () => void) => void;
+  release?: () => void;
+  onPlayCanceled: () => void;
+  retry: boolean;
+};
 
 type TopicAudioSnapshot = Readonly<{
   bufferedPosition: number;
   duration: number;
   ended: boolean;
-  error: string | null;
   playing: boolean;
   playWhenReady: boolean;
   position: number;
@@ -52,7 +60,6 @@ const IDLE_AUDIO_SNAPSHOT: TopicAudioSnapshot = Object.freeze({
   bufferedPosition: 0,
   duration: 0,
   ended: false,
-  error: null,
   playing: false,
   playWhenReady: false,
   position: 0,
@@ -79,7 +86,7 @@ type AudioLoadRun = {
   id: string;
   descriptor: ForumContentMediaSource;
   restorePosition: number;
-  pendingPlay: boolean;
+  admission: ForumContentMediaAdmission | null;
   cancelPreparation: (() => void) | null;
   diagnostic: ReturnType<typeof playerLoadDiagnosticAttempt>;
 };
@@ -94,20 +101,21 @@ type AudioSourceState =
 class TopicAudioSession {
   private sourceState: AudioSourceState = { phase: 'idle' };
   private canPlay: boolean;
-  private attachments = new Map<string, Map<string, TopicAudioAdmission>>();
+  private visible = new Set<AudioCard>();
+  private selection?: AudioSelection;
+  private suspendedTrack?: string;
   private listeners = new Map<string, Set<() => void>>();
   private player: VideoPlayer | null = null;
   private playerSubscriptions: { remove: () => void }[] = [];
   private replaceQueue: Promise<void> = Promise.resolve();
   private retainedGeneration: number | null = null;
-  private retryRequested = new Set<string>();
   private runtimeGeneration: number;
   private snapshots = new Map<string, TopicAudioSnapshot>();
-  private sources = new Map<string, ForumContentMediaSource>();
 
   constructor(
     { active, paused, runtimeGeneration }: TopicAudioGate,
-    private playback: MediaPlaybackSession
+    private playback: MediaPlaybackSession,
+    private onDetachedError?: (id: string) => void
   ) {
     this.canPlay = active && !paused;
     this.runtimeGeneration = runtimeGeneration;
@@ -117,8 +125,11 @@ class TopicAudioSession {
     return 'run' in this.sourceState ? this.sourceState.run : null;
   }
 
-  private get currentRunId() {
-    return this.currentRun?.id ?? null;
+  private get prepared() {
+    const run = this.currentRun;
+    if (!run || this.sourceState.phase !== 'active') return false;
+    const status = this.getSnapshot(run.id).status;
+    return status === 'ready' || status === 'buffering';
   }
 
   private get playbackHandle() {
@@ -149,11 +160,11 @@ class TopicAudioSession {
     if (this.sourceState !== owner) return false;
     this.sourceState = { phase: 'idle' };
     if (run) {
-      const status = this.getSnapshot(run.id).status;
+      const { status, playWhenReady } = this.getSnapshot(run.id);
       this.updateSnapshot(run.id, {
         bufferedPosition: 0,
         ...(status === 'loading' || status === 'buffering'
-          ? { playing: false, playWhenReady: false, status: 'idle' }
+          ? { playing: false, playWhenReady: !!this.selection && playWhenReady, status: 'idle' }
           : {})
       });
     }
@@ -172,65 +183,99 @@ class TopicAudioSession {
     };
   };
 
-  attach(id: string, key: string, descriptor: ForumContentMediaSource, admission: TopicAudioAdmission) {
-    const previous = this.currentRunId ? this.sources.get(this.currentRunId) : null;
-    if (
-      previous &&
-      previous.mediaContext.contentSource === descriptor.mediaContext.contentSource &&
-      previous.mediaContext.sessionIdentity !== descriptor.mediaContext.sessionIdentity
-    ) {
-      this.pauseActive();
+  selectionFor(card: AudioCard) {
+    return this.selection?.card === card ? this.selection : undefined;
+  }
+
+  mount(card: AudioCard) {
+    if (this.isDisposed()) return;
+    this.visible.add(card);
+    const previous = this.currentRun?.descriptor.mediaContext;
+    const changedAccount =
+      previous && previous.contentSource === card.contentSource && previous.sessionIdentity !== card.sessionIdentity;
+    const preferred = this.currentRun?.id ?? this.suspendedTrack;
+    if (changedAccount || (!this.selection && (!preferred || preferred === card.id))) this.select(card);
+    return () => {
+      this.visible.delete(card);
+      if (!this.selectionFor(card)) return;
+      const copy = [...this.visible].find((other) => other.id === card.id);
+      if (!this.canPlay) this.suspendedTrack = card.id;
+      this.select(copy);
+    };
+  }
+
+  private select(card?: AudioCard, retry = false) {
+    const previous = this.selection;
+    // Revoke the old attempt before publishing a new one, even for A → B → A in one commit.
+    this.selection = undefined;
+    previous?.release?.();
+    const pending = previous && this.playback.takePendingPlay(previous);
+    const run = this.currentRun;
+    if (run && this.prepared && (!card || card.id === run.id)) {
+      run.admission = null;
+    } else if (run) {
+      this.rememberActivePosition();
       this.retireSource();
     }
-    const attachments = this.attachments.get(id) || new Map<string, TopicAudioAdmission>();
-    attachments.set(key, admission);
-    this.attachments.set(id, attachments);
-    this.sources.set(id, descriptor);
-    if (admission.admitted) {
-      const snapshot = this.getSnapshot(id);
-      if (this.retryRequested.delete(id)) {
-        this.load(id, false);
-      } else if (snapshot.status === 'error') {
-        admission.settle('error');
-      } else if (this.currentRunId === id) {
-        if (snapshot.status === 'ready') admission.settle('displayed');
-        else if (snapshot.status === 'idle') this.load(id, false);
-      } else if (this.currentRunId === null) {
-        this.load(id, false);
-      } else {
-        admission.settle('displayed');
-      }
+    if (pending) this.updateSnapshot(previous.card.id, { playWhenReady: false });
+    if (card) {
+      this.suspendedTrack = undefined;
+      const selection: AudioSelection = {
+        card,
+        retry,
+        bindAudio: (release) => {
+          if (this.selection === selection) selection.release = release;
+          else release();
+        },
+        onPlayCanceled: () => {
+          if (this.selection === selection) this.updateSnapshot(card.id, { playWhenReady: false });
+        }
+      };
+      this.selection = selection;
+      if (pending && previous.card.id === card.id) this.play(card);
     }
-    return () => {
-      const current = this.attachments.get(id);
-      current?.delete(key);
-      if (current && !current.size) this.attachments.delete(id);
-    };
+    if (previous) this.notify(previous.card.id);
+    if (card && card.id !== previous?.card.id) this.notify(card.id);
+  }
+
+  attach(selection: AudioSelection, descriptor: ForumContentMediaSource, admission: ForumContentMediaAdmission) {
+    if (this.selection !== selection) return;
+    const { id } = selection.card;
+    const run = this.currentRun;
+    if (admission.failure) {
+      if (run?.admission?.attemptId === admission.attemptId) this.fail(run);
+      else if (!run) this.updateSnapshot(id, { status: 'error' });
+      if (selection.retry) {
+        selection.retry = false;
+        this.retry(selection.card, admission);
+      }
+      return;
+    }
+    if (!admission.admitted) {
+      if (run?.admission?.attemptId === admission.attemptId && !this.prepared) this.retireSource();
+      return;
+    }
+    if (run?.admission?.attemptId === admission.attemptId) return;
+    if (run && this.prepared) {
+      run.admission = admission;
+      admission.settle('displayed');
+    } else this.load(id, descriptor, admission);
   }
 
   updateGate({ active, paused, runtimeGeneration }: TopicAudioGate) {
     const wasEnabled = this.canPlay;
     this.canPlay = active && !paused;
     if (wasEnabled && !this.canPlay) this.pauseActive();
-    if (runtimeGeneration > this.runtimeGeneration) {
-      this.runtimeGeneration = runtimeGeneration;
-      const run = this.currentRun;
-      if (run && this.getSnapshot(run.id).status === 'loading') this.load(run.id, run.pendingPlay);
-    }
+    this.runtimeGeneration = Math.max(this.runtimeGeneration, runtimeGeneration);
   }
 
-  play(id: string) {
-    if (!this.canPlay) return;
+  play(card: AudioCard) {
+    if (!this.canPlay || !this.visible.has(card)) return;
+    const { id } = card;
     const snapshot = this.getSnapshot(id);
     const state = this.sourceState;
-    if (
-      state.phase === 'active' &&
-      state.run.id === id &&
-      (snapshot.status === 'ready' || snapshot.status === 'buffering') &&
-      this.player
-    ) {
+    if (state.phase === 'active' && state.run.id === id && this.prepared && this.player) {
       state.handle.intent(true);
-      state.run.pendingPlay = false;
       if (snapshot.ended || (snapshot.duration > 0 && snapshot.position >= snapshot.duration)) {
         this.player.replay();
         this.updateSnapshot(id, { ended: false, position: 0 });
@@ -240,11 +285,14 @@ class TopicAudioSession {
       this.updateSnapshot(id, { playWhenReady: true });
       return;
     }
-    if (snapshot.status !== 'error') this.load(id, true);
+    if (snapshot.status === 'error') return;
+    if (!this.selectionFor(card)) this.select(card);
+    const selected = this.selectionFor(card);
+    if (selected) this.updateSnapshot(id, { playWhenReady: this.playback.deferPlay(selected) });
   }
 
   pause(id: string) {
-    if (this.currentRunId !== id) return;
+    if (this.selection?.card.id !== id) return;
     this.pauseActive();
   }
 
@@ -259,8 +307,10 @@ class TopicAudioSession {
     this.updateSnapshot(id, { ended: false, position: nextPosition });
   }
 
-  requestRetry(id: string) {
-    this.retryRequested.add(id);
+  retry(card: AudioCard, admission: ForumContentMediaAdmission) {
+    if (!this.canPlay || !this.visible.has(card)) return;
+    if (!this.selectionFor(card)) this.select(card, true);
+    else admission.retry();
   }
 
   dispose() {
@@ -268,38 +318,39 @@ class TopicAudioSession {
     const run = this.currentRun;
     const handle = this.playbackHandle;
     this.sourceState = { phase: 'disposed' };
+    this.selection?.release?.();
+    if (this.selection) this.playback.takePendingPlay(this.selection);
+    this.selection = undefined;
     if (run) {
       this.finishPreparation(run);
       run.diagnostic.canceled();
-      run.pendingPlay = false;
     }
-    handle?.dispose();
-    for (const subscription of this.playerSubscriptions) subscription.remove();
-    this.playerSubscriptions = [];
-    try {
-      this.player?.pause();
-      this.player?.release();
-    } catch {
-      // Native media teardown is best-effort after the owning Topic has gone away.
-    }
-    this.player = null;
+    const player = this.player;
     const generation = this.retainedGeneration;
-    this.retainedGeneration = null;
-    if (generation !== null) void releaseReadNetworkRuntimeGeneration(generation).catch(() => undefined);
-    this.attachments.clear();
-    this.listeners.clear();
-    this.retryRequested.clear();
-    this.snapshots.clear();
-    this.sources.clear();
+    try {
+      handle?.dispose();
+      for (const subscription of this.playerSubscriptions) tryPlayerCleanup('audio', () => subscription.remove());
+      if (player) {
+        if (!handle) tryPlayerCleanup('audio', () => player.pause());
+        tryPlayerCleanup('audio', () => player.release());
+      }
+    } finally {
+      this.playerSubscriptions = [];
+      this.player = null;
+      this.retainedGeneration = null;
+      if (generation !== null) void releaseReadNetworkRuntimeGeneration(generation).catch(() => undefined);
+      this.visible.clear();
+      this.listeners.clear();
+      this.snapshots.clear();
+    }
   }
 
   isDisposed() {
     return this.sourceState.phase === 'disposed';
   }
 
-  private load(id: string, playWhenReady: boolean) {
-    const descriptor = this.sources.get(id);
-    if (!descriptor || this.isDisposed()) return;
+  private load(id: string, descriptor: ForumContentMediaSource, admission: ForumContentMediaAdmission) {
+    const { playWhenReady } = this.getSnapshot(id);
     this.rememberActivePosition();
     if (!this.retireSource()) return;
     const generation = this.runtimeGeneration;
@@ -308,7 +359,7 @@ class TopicAudioSession {
       id,
       descriptor,
       restorePosition: snapshot.ended ? 0 : snapshot.position,
-      pendingPlay: playWhenReady && this.canPlay,
+      admission,
       cancelPreparation: null,
       diagnostic: playerLoadDiagnosticAttempt(descriptor.src, 'audio', generation)
     };
@@ -316,9 +367,8 @@ class TopicAudioSession {
     run.cancelPreparation = this.playback.prepare(id, 'audio', () => this.fail(run));
     this.updateSnapshot(id, {
       ended: false,
-      error: null,
       playing: false,
-      playWhenReady: run.pendingPlay,
+      playWhenReady,
       status: 'loading'
     });
     this.replaceQueue = this.replaceQueue.catch(() => undefined).then(() => this.replaceSource(run, generation));
@@ -371,7 +421,7 @@ class TopicAudioSession {
       const handle = this.playback.attach(player, run.id, 'audio', {
         onIntent: (playWhenReady) => {
           if (!this.owns(run)) return;
-          if (!playWhenReady) run.pendingPlay = false;
+          if (!playWhenReady && this.selection) this.playback.takePendingPlay(this.selection);
           this.updateSnapshot(run.id, { playWhenReady });
         },
         onTimeout: () => this.fail(run)
@@ -422,18 +472,17 @@ class TopicAudioSession {
       ) {
         return;
       }
-      this.updateSnapshot(id, { status: snapshot.duration > 0 ? 'buffering' : 'loading' });
+      this.updateSnapshot(id, { status: this.prepared ? 'buffering' : 'loading' });
       return;
     }
     const player = this.player;
     const duration = safeMediaTime(player?.duration || this.getSnapshot(id).duration);
     const position = audioPosition(player?.currentTime || 0, duration);
-    this.updateSnapshot(id, { duration, error: null, position, status: 'ready' });
+    this.updateSnapshot(id, { duration, position, status: 'ready' });
     run.diagnostic.ready();
-    this.settleAttachments(id, 'displayed');
-    if (run.pendingPlay && this.canPlay && player) {
-      run.pendingPlay = false;
-      this.playbackHandle?.intent(true);
+    run.admission?.settle('displayed');
+    if (this.selection && this.playback.takePendingPlay(this.selection) && this.canPlay && player) {
+      state.handle.intent(true);
       player.play();
       this.updateSnapshot(id, { playWhenReady: true });
     }
@@ -450,7 +499,7 @@ class TopicAudioSession {
     const position = audioPosition(currentTime, snapshot.duration);
     this.updateSnapshot(id, { position, bufferedPosition: safeMediaTime(bufferedPosition) });
     if (Number.isFinite(bufferedPosition) && bufferedPosition >= 0) {
-      for (const admission of this.attachments.get(id)?.values() || []) admission.progress(bufferedPosition);
+      this.sourceState.run.admission?.progress(bufferedPosition);
     }
   }
 
@@ -468,14 +517,11 @@ class TopicAudioSession {
   }
 
   private pauseActive() {
-    if (this.currentRun) this.currentRun.pendingPlay = false;
-    this.playbackHandle?.pause();
-    try {
-      this.player?.pause();
-    } catch {
-      // A route deactivation must still complete if native playback has already ended.
-    }
-    const id = this.currentRunId;
+    if (this.selection) this.playback.takePendingPlay(this.selection);
+    const handle = this.playbackHandle;
+    if (handle) handle.pause();
+    else tryPlayerCleanup('audio', () => this.player?.pause());
+    const id = this.selection?.card.id ?? this.currentRun?.id;
     if (id) this.updateSnapshot(id, { playing: false, playWhenReady: false });
   }
 
@@ -485,7 +531,6 @@ class TopicAudioSession {
     const id = state.run.id;
     const duration = safeMediaTime(this.player.duration || this.getSnapshot(id).duration);
     const position = audioPosition(this.player.currentTime, duration);
-    this.player.pause();
     this.updateSnapshot(id, { duration, playing: false, playWhenReady: false, position });
   }
 
@@ -495,23 +540,22 @@ class TopicAudioSession {
     const handle = this.playbackHandle;
     this.finishPreparation(run);
     run.diagnostic.failed(error);
-    run.pendingPlay = false;
+    if (this.selection) this.playback.takePendingPlay(this.selection);
     this.sourceState = { phase: 'failed', run, handle };
     handle?.pause();
-    this.updateSnapshot(id, { error: '音频加载失败', playing: false, playWhenReady: false, status: 'error' });
-    this.settleAttachments(id, 'error');
-  }
-
-  private settleAttachments(id: string, outcome: 'displayed' | 'error') {
-    for (const admission of this.attachments.get(id)?.values() || []) {
-      if (admission.admitted) admission.settle(outcome);
-    }
+    if (run.admission) run.admission.settle('error');
+    else this.onDetachedError?.(id);
+    this.updateSnapshot(id, { playing: false, playWhenReady: false, status: 'error' });
   }
 
   private updateSnapshot(id: string, patch: Partial<TopicAudioSnapshot>) {
     const current = this.getSnapshot(id);
     if (!changesSnapshot(current, patch)) return;
     this.snapshots.set(id, Object.freeze({ ...current, ...patch }));
+    this.notify(id);
+  }
+
+  private notify(id: string) {
     for (const listener of this.listeners.get(id) || []) listener();
   }
 }
@@ -521,12 +565,13 @@ const TopicAudioSessionContext = createContext<TopicAudioSession | null>(null);
 export function TopicAudioSessionProvider({
   active,
   children,
+  onDetachedError,
   paused,
   runtimeGeneration
-}: TopicAudioGate & { children: ReactNode }) {
+}: TopicAudioGate & { children: ReactNode; onDetachedError?: (id: string) => void }) {
   const playback = useMediaPlaybackSession();
   const createSession = useLatestCallback(
-    () => new TopicAudioSession({ active, paused, runtimeGeneration }, playback || new MediaPlaybackSession())
+    () => new TopicAudioSession({ active, paused, runtimeGeneration }, playback, onDetachedError)
   );
   const [session, setSession] = useState(createSession);
   useLayoutEffect(() => {
@@ -542,53 +587,47 @@ export function TopicAudioSessionProvider({
   return <TopicAudioSessionContext.Provider value={session}>{children}</TopicAudioSessionContext.Provider>;
 }
 
+export function useTopicAudioSelection(
+  id: string,
+  { contentSource, sessionIdentity }: ForumContentMediaSource['mediaContext'],
+  visible: boolean
+) {
+  const session = useContext(TopicAudioSessionContext);
+  if (!session) throw new Error('TopicAudioSessionProvider is required');
+  const card = useMemo(() => ({ id, contentSource, sessionIdentity }), [contentSource, id, sessionIdentity]);
+  useLayoutEffect(() => (visible ? session.mount(card) : undefined), [card, session, visible]);
+  const subscribe = useCallback((listener: () => void) => session.subscribe(id, listener), [id, session]);
+  const getSelection = useCallback(() => session.selectionFor(card), [card, session]);
+  const selection = useSyncExternalStore(subscribe, getSelection, getSelection);
+  const getSnapshot = useCallback(() => session.getSnapshot(id), [id, session]);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return { card, selection, session, snapshot };
+}
+
 export function useTopicAudioControl({
   admission,
+  audio: { card, selection, session, snapshot },
   contentType,
-  id,
   mediaContext,
   nodeSeekMediaUserAgent,
   referrerPolicy,
   src
-}: ForumContentMediaSource & { admission: TopicAudioAdmission; id: string }) {
-  const session = useContext(TopicAudioSessionContext);
-  if (!session) throw new Error('TopicAudioSessionProvider is required');
-  const { failure, retry } = admission;
-  const subscribe = useCallback((listener: () => void) => session.subscribe(id, listener), [id, session]);
-  const getSnapshot = useCallback(() => session.getSnapshot(id), [id, session]);
-  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  useEffect(
-    () =>
-      session.attach(
-        id,
-        admission.attachmentKey,
-        { contentType, mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src },
-        admission
-      ),
-    [
-      admission,
-      admission.attachmentKey,
-      contentType,
-      id,
-      mediaContext,
-      nodeSeekMediaUserAgent,
-      referrerPolicy,
-      session,
-      src
-    ]
-  );
+}: ForumContentMediaSource & {
+  admission: ForumContentMediaAdmission;
+  audio: ReturnType<typeof useTopicAudioSelection>;
+}) {
+  useEffect(() => {
+    if (selection)
+      session.attach(selection, { contentType, mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src }, admission);
+  }, [admission, contentType, mediaContext, nodeSeekMediaUserAgent, referrerPolicy, selection, session, src]);
   return useMemo(
     () => ({
       ...snapshot,
-      status: failure ? ('error' as const) : snapshot.status,
-      onPause: () => session.pause(id),
-      onPlay: () => session.play(id),
-      onRetry: () => {
-        session.requestRetry(id);
-        retry();
-      },
-      onSeek: (position: number) => session.seek(id, position)
+      onPause: () => session.pause(card.id),
+      onPlay: () => session.play(card),
+      onRetry: admission.canRetry ? () => session.retry(card, admission) : undefined,
+      onSeek: (position: number) => session.seek(card.id, position)
     }),
-    [failure, id, retry, session, snapshot]
+    [admission, card, session, snapshot]
   );
 }

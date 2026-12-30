@@ -7,7 +7,6 @@ import {
   createAccountSessionViewModel,
   type AccountSessionSnapshot,
   type SiteSessionState,
-  type SiteSessionStates,
   type SiteSessionViewModel,
   type SiteSessionViewModels
 } from '@/domain/session/siteSessionState';
@@ -15,6 +14,34 @@ import type { UserIdentity, UserProfile } from '@/domain/forum/models';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { ReadGateway } from '@/sources/readGateway';
 
+export type SiteSessionStates = Record<SiteSessionState['site'], SiteSessionState>;
+
+export function yaohuoIdentityUnavailable() {
+  return Object.assign(new Error('登录状态核对失败，请重试'), {
+    kind: 'ordinary' as const,
+    reason: 'identity-unavailable',
+    retryable: true,
+    source: 'yaohuo' as const
+  });
+}
+
+export function yaohuoLoginRequired() {
+  return Object.assign(new Error('请先登录该内容源'), {
+    kind: 'login-required' as const,
+    loginRequired: true,
+    reason: 'login-required',
+    source: 'yaohuo' as const
+  });
+}
+
+export function yaohuoIdentityError(pending: boolean, identityTrust: SessionRuntimeSnapshot['identityTrust']) {
+  const reason = pending ? 'identity-pending' : identityTrust === 'unknown' ? 'identity-unavailable' : 'login-required';
+  return Object.assign(new Error(reason), {
+    kind: reason === 'login-required' ? 'login-required' : 'ordinary',
+    reason,
+    source: 'yaohuo'
+  });
+}
 export function createSessionRuntimeSnapshot(
   source: SessionRuntimeSnapshot['source'],
   overrides: Partial<SessionRuntimeSnapshot> = {}

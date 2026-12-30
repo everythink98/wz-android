@@ -5,6 +5,7 @@ export type ComposerMode = 'rich' | 'source';
 export type ComposerPresentation = 'sheet' | 'fullscreen';
 export const MAX_COMPOSER_MARKDOWN_LENGTH = 512 * 1024;
 export const MAX_COMPOSER_POLL_COUNT = 20;
+export const NODESEEK_POLL_LIMITS = { titleLength: 500, optionLength: 500, minOptions: 2, maxOptions: 100 } as const;
 export const MAX_COMPOSER_VALIDATION_ISSUES = 100;
 export type ComposerSubmissionSettlement = (complete: () => boolean) => Promise<boolean>;
 
@@ -129,9 +130,7 @@ export function nodeSeekPendingPollIdFromToken(value: string) {
   return localId || null;
 }
 
-export type PendingPollText = Pick<string, 'length' | 'indexOf' | 'lastIndexOf' | 'slice'>;
-
-export function nodeSeekPendingPollTokenRanges(markdown: PendingPollText) {
+export function nodeSeekPendingPollTokenRanges(markdown: string) {
   const ranges: { from: number; to: number; localId: string }[] = [];
   let cursor = 0;
   while (cursor < markdown.length) {
@@ -189,12 +188,16 @@ export function composerMarkdownIsEmpty(markdown: string) {
 type PollInput = Omit<PendingNodeSeekPoll, 'fingerprint'> | PendingNodeSeekPoll;
 
 export function validatePendingNodeSeekPoll(value: PollInput) {
+  const { titleLength, optionLength, minOptions, maxOptions } = NODESEEK_POLL_LIMITS;
   const localId = cleanLocalId(value.localId);
   const title = cleanPollText(value.title);
   const options = value.options.map(cleanPollText).filter(Boolean);
   if (!localId) throw new Error('本地投票 id 不正确');
   if (!title) throw new Error('请输入投票标题');
-  if (options.length < 2) throw new Error('投票至少需要两个选项');
+  if (title.length > titleLength) throw new Error(`投票标题最多 ${titleLength} 个字符`);
+  if (options.length < minOptions) throw new Error('投票至少需要两个选项');
+  if (options.length > maxOptions) throw new Error(`投票最多 ${maxOptions} 个选项`);
+  if (options.some((option) => option.length > optionLength)) throw new Error(`每个选项最多 ${optionLength} 个字符`);
   if (new Set(options).size !== options.length) throw new Error('投票选项不能重复');
   return {
     localId,
@@ -314,15 +317,15 @@ export function firstNodeSeekStardustIssue(markdown: string, memberId: string | 
   return active === markdown ? issue : issueFor(active);
 }
 
-export function replacePendingNodeSeekPollToken(markdown: string, localId: string, remoteId: string) {
+export function nodeSeekRemotePollToken(remoteId: string) {
   if (!/^\d+$/.test(remoteId)) throw new Error('NodeSeek 投票 id 不正确');
-  return markdown.split(nodeSeekPendingPollToken(localId)).join(`${NODESEEK_REMOTE_POLL_PREFIX}${remoteId}`);
+  return `${NODESEEK_REMOTE_POLL_PREFIX}${remoteId}`;
 }
 
 export function nodeSeekStardustReceiveFromAttributes(attributes: Record<string, string>) {
   const receiverMemberId = String(attributes['member-id'] || '').trim();
-  const amount = Number(attributes.amount);
-  const refId = Number(attributes['ref-id']);
+  const amount = positiveSafeInteger(attributes.amount);
+  const refId = positiveSafeInteger(attributes['ref-id']);
   const oneTime = attributes['data-one-time'] === 'true';
   let description: string;
   try {
@@ -330,7 +333,6 @@ export function nodeSeekStardustReceiveFromAttributes(attributes: Record<string,
   } catch {
     return null;
   }
-  if (!/^\d+$/.test(receiverMemberId) || !Number.isSafeInteger(amount) || amount <= 0) return null;
-  if (!Number.isSafeInteger(refId) || refId <= 0) return null;
+  if (!/^\d+$/.test(receiverMemberId) || amount === null || refId === null) return null;
   return { receiverMemberId, amount, refId, description, oneTime } satisfies NodeSeekStardustReceive;
 }

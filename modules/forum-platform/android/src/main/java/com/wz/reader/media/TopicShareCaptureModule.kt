@@ -133,14 +133,12 @@ internal suspend fun captureTopicShareContent(
   createBitmap: (Int, Int) -> Bitmap = { width, height -> Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) },
   openOutput: (File) -> OutputStream = { it.outputStream().buffered() }
 ): TopicShareCaptureResult {
-  val content = withContext(Dispatchers.Main) {
+  val (content, sourceSize) = withContext(Dispatchers.Main) {
     checkActive()
     check(scrollView.isAttachedToWindow && scrollView.childCount == 1) { "分享图片预览已关闭。" }
-    scrollView.getChildAt(0)
-  }
-  val sourceSize = withContext(Dispatchers.Main) {
+    val content = scrollView.getChildAt(0)
     check(content.width > 0 && content.height > 0) { "分享图片正文尚未排版完成。" }
-    intArrayOf(content.width, content.height, scrollView.width, scrollView.height)
+    content to intArrayOf(content.width, content.height, scrollView.width, scrollView.height)
   }
   val width = TOPIC_SHARE_IMAGE_WIDTH
   val scale = width.toDouble() / sourceSize[0]

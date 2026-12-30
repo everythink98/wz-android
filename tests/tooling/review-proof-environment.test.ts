@@ -3,6 +3,7 @@ import {
   acquireReviewProofEnvironment,
   finishReviewProofEnvironment
 } from '../../dev/review-remediation-proof/environment';
+import { expectCauses, rejectionOf } from './proofErrors';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -12,19 +13,14 @@ describe('review proof environment ownership', () => {
   it('blocks network while capturing and releases ownership after a capture rejection', async () => {
     const fetch = vi.fn(async () => new Response('uncontrolled fetch reached'));
     vi.stubGlobal('fetch', fetch);
-    let rejectCapture: (error: Error) => void = () => {
-      throw new Error('Capture has not started');
-    };
-    const capture = new Promise<string>((_resolve, reject) => {
-      rejectCapture = reject;
-    });
+    const capture = Promise.withResolvers<string>();
     const restore = vi.fn();
-    const pending = acquireReviewProofEnvironment(() => capture, restore);
+    const pending = acquireReviewProofEnvironment(() => capture.promise, restore);
     const error = new Error('capture failed');
     try {
       await expect(globalThis.fetch('https://invalid.example')).rejects.toThrow('Uncontrolled network denied');
     } finally {
-      rejectCapture(error);
+      capture.reject(error);
       await expect(pending).rejects.toBe(error);
     }
     expect(fetch).not.toHaveBeenCalled();
@@ -62,25 +58,15 @@ describe('review proof environment ownership', () => {
     const release = vi.fn(async () => {
       throw cleanup;
     });
-    const failure = await finishReviewProofEnvironment({ release }, { kind: 'failed', error: body }).catch(
-      (error: unknown) => error
-    );
-    if (!(failure instanceof AggregateError)) throw new Error('Missing combined proof failure');
-    expect(failure.errors).toEqual([body, cleanup]);
+    const finish = finishReviewProofEnvironment({ release }, { kind: 'failed', error: body });
+    expectCauses(await rejectionOf(finish), body, cleanup);
   });
 
   it('blocks uncontrolled HTTP until release and restores the captured value only once', async () => {
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
-    let completeRestore: () => void = () => {
-      throw new Error('Restoration has not started');
-    };
-    const restore = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          completeRestore = resolve;
-        })
-    );
+    const restoration = Promise.withResolvers<void>();
+    const restore = vi.fn(() => restoration.promise);
     const environment = await acquireReviewProofEnvironment(async () => 'original value', restore);
 
     await expect(globalThis.fetch('https://invalid.example')).rejects.toThrow('Uncontrolled network denied');
@@ -93,7 +79,7 @@ describe('review proof environment ownership', () => {
     const captureDuringRestore = vi.fn(async () => 'overlap');
     await expect(acquireReviewProofEnvironment(captureDuringRestore, vi.fn())).rejects.toThrow('already owned');
     expect(captureDuringRestore).not.toHaveBeenCalled();
-    completeRestore();
+    restoration.resolve();
     await firstRelease;
     await environment.release();
     expect(restore).toHaveBeenCalledTimes(1);

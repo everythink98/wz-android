@@ -5,7 +5,6 @@ import com.facebook.react.modules.network.CookieJarContainer
 import java.io.IOException
 import java.net.CookieHandler
 import java.net.URI
-import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -56,6 +55,10 @@ private object MediaRequestCookieContext {
   }
 }
 
+private val mediaMetadataHeaders = listOf(
+  FORUM_MEDIA_IDENTITY_HEADER, FORUM_MEDIA_REFERRER_POLICY_HEADER, FORUM_MEDIA_KIND_HEADER, FORUM_MEDIA_GENERATION_HEADER
+)
+
 internal class ForumMediaRequestInterceptor(
   private val sourceForUrl: (HttpUrl) -> String? = ::managedCookieSource,
   private val defaultUserAgent: () -> String = { NetworkProxyRuntime.readDefaultMediaUserAgent() },
@@ -64,19 +67,10 @@ internal class ForumMediaRequestInterceptor(
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
     val source = request.header(FORUM_MEDIA_SOURCE_HEADER)
-      ?: return chain.proceed(
-        if (
-          request.header(FORUM_MEDIA_IDENTITY_HEADER) == null &&
-          request.header(FORUM_MEDIA_REFERRER_POLICY_HEADER) == null &&
-          request.header(FORUM_MEDIA_KIND_HEADER) == null &&
-          request.header(FORUM_MEDIA_GENERATION_HEADER) == null
-        ) request else request.newBuilder()
-          .removeHeader(FORUM_MEDIA_IDENTITY_HEADER)
-          .removeHeader(FORUM_MEDIA_REFERRER_POLICY_HEADER)
-          .removeHeader(FORUM_MEDIA_KIND_HEADER)
-          .removeHeader(FORUM_MEDIA_GENERATION_HEADER)
-          .build()
-      )
+    if (source == null && mediaMetadataHeaders.none { request.header(it) != null }) return chain.proceed(request)
+    val builder = request.newBuilder()
+    for (name in mediaMetadataHeaders) builder.removeHeader(name)
+    if (source == null) return chain.proceed(builder.build())
     val kind = request.header(FORUM_MEDIA_KIND_HEADER)?.takeIf { value -> value == "video" }
     val firstTargetSource = sourceForUrl(request.url)
     if (source == "linuxdo" && firstTargetSource == source &&
@@ -84,12 +78,8 @@ internal class ForumMediaRequestInterceptor(
     ) throw java.io.InterruptedIOException("Forum media is paused during account verification")
     val policy = MediaRequestCookiePolicy(source.takeIf { it == firstTargetSource })
     val referrer = request.header("Referer")?.let { ForumMediaReferrer(it, request.header(FORUM_MEDIA_REFERRER_POLICY_HEADER)) }
-    val sanitized = request.newBuilder()
+    val sanitized = builder
       .removeHeader(FORUM_MEDIA_SOURCE_HEADER)
-      .removeHeader(FORUM_MEDIA_IDENTITY_HEADER)
-      .removeHeader(FORUM_MEDIA_KIND_HEADER)
-      .removeHeader(FORUM_MEDIA_GENERATION_HEADER)
-      .removeHeader(FORUM_MEDIA_REFERRER_POLICY_HEADER)
       .removeHeader("Referer")
       .removeHeader("Cookie")
       .apply {
@@ -135,26 +125,22 @@ internal class ReadOnlyWebViewCookieHandler(
   private fun readCookieHeader(uri: URI): String? {
     val mediaPolicy = MediaRequestCookieContext.current()
     val source = sourceForUri(uri)
-    if (mediaPolicy != null && !mediaPolicy.allows(source)) {
-      responses.observed(uri.toString(), null, null)
-      return null
-    }
-    if (source == null) {
-      responses.observed(uri.toString(), null, null)
+    if (mediaPolicy?.allows(source) == false || source == null) {
+      responses.observed(uri.toString(), null)
       return null
     }
     val linuxDoMedia = mediaPolicy != null && source == "linuxdo"
     val publicMedia = linuxDoMedia && isPublicLinuxDoMedia(uri.rawPath)
     if (linuxDoMedia && !publicMedia && responses.isMediaRechecking()) {
-      responses.observed(uri.toString(), null, null)
+      responses.observed(uri.toString(), null)
       return null
     }
     return try {
       val header = cookieReader(uri.toString())
-      responses.observed(uri.toString(), source.takeIf { mediaPolicy == null }, header)
+      responses.observed(uri.toString(), source.takeIf { mediaPolicy == null })
       if (publicMedia) cfClearanceCookieHeader(header) else header
     } catch (error: Exception) {
-      responses.observed(uri.toString(), null, null)
+      responses.observed(uri.toString(), null)
       if (mediaPolicy == null) throw error else null
     }
   }
@@ -178,25 +164,17 @@ internal class ReadOnlyCookieJarContainer(
     delegate.loadForRequest(url)
 }
 
-internal fun managedCookieSourceForHost(host: String?): String? {
-  val normalizedHost = host?.lowercase(Locale.US) ?: return null
-  return when {
-    normalizedHost == "nodeseek.com" || normalizedHost.endsWith(".nodeseek.com") -> "nodeseek"
-    normalizedHost == "linux.do" || normalizedHost.endsWith(".linux.do") -> "linuxdo"
-    normalizedHost == "yaohuo.me" || normalizedHost.endsWith(".yaohuo.me") -> "yaohuo"
-    else -> null
-  }
-}
+internal fun managedCookieSourceForHost(host: String?): String? = forumSites.cookieOwner(host)
 
 private fun managedCookieSource(uri: URI): String? =
-  if (uri.scheme.equals("https", ignoreCase = true) && uri.rawUserInfo == null) {
+  if (uri.scheme.equals("https", ignoreCase = true) && uri.rawUserInfo == null && (uri.port == -1 || uri.port == 443)) {
     managedCookieSourceForHost(uri.host)
   } else {
     null
   }
 
 internal fun managedCookieSource(url: HttpUrl): String? =
-  if (url.isHttps && url.encodedUsername.isEmpty() && url.encodedPassword.isEmpty()) {
+  if (url.isHttps && url.port == 443 && url.encodedUsername.isEmpty() && url.encodedPassword.isEmpty()) {
     managedCookieSourceForHost(url.host)
   } else {
     null
@@ -217,25 +195,26 @@ internal fun hasActiveYaohuoLoginCookie(cookieHeader: String?): Boolean =
 internal data class ManagedLoginCookieClearPlan(
   val namesByUrl: Map<String, List<String>>,
   val expirations: List<Pair<String, String>>
-) {
-  val urls get() = namesByUrl.keys
-}
+)
 
 internal fun managedLoginCookieClearPlan(source: String): ManagedLoginCookieClearPlan {
+  val site = forumSites.session(source)
+  val home = site.origin + "/"
+  val domain = site.domain
   val specification = when (source) {
     "nodeseek" -> Triple(
-      listOf("https://www.nodeseek.com/", "https://nodeseek.com/"),
-      listOf("nodeseek.com"),
+      listOf(home, "https://$domain/"),
+      listOf(domain),
       listOf("session", "connect.sid", "sid")
     )
     "linuxdo" -> Triple(
-      listOf("https://linux.do/", "https://www.linux.do/", "https://connect.linux.do/"),
-      listOf("linux.do", "connect.linux.do"),
+      listOf(home, "https://www.$domain/", "https://connect.$domain/"),
+      listOf(domain, "connect.$domain"),
       listOf("_t", "_forum_session", "auth.session-token")
     )
     "yaohuo" -> Triple(
-      listOf("https://www.yaohuo.me/", "https://yaohuo.me/"),
-      listOf("yaohuo.me", "www.yaohuo.me"),
+      listOf(home, "https://$domain/"),
+      listOf(domain, site.host),
       YAOHUO_SESSION_COOKIE_NAMES + listOf("ASP.NET_SessionId", "GUID")
     )
     else -> throw IllegalArgumentException("不支持的 Cookie 来源")

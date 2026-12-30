@@ -192,7 +192,7 @@ export function LinuxDoPollPanel({
                     <EditorInput
                       inputMode="numeric"
                       type="number"
-                      min={min}
+                      min={draft.type === 'multiple' ? 1 : min}
                       value={draft[key]}
                       onChange={(event) => update({ [key]: Number(event.target.value || 0) })}
                     />

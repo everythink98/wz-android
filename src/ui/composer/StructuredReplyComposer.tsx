@@ -1,6 +1,5 @@
 import { tabularNumbers } from '@/ui/theme/layout';
 import { useComposerHostActionBridge, type ComposerHostServices } from './useComposerHostActionBridge';
-import { createComposerWriteOperations } from './composerWriteOperations';
 import { readComposerMode, saveComposerMode } from '@/platform/storage/composerPreferences';
 import { PortalHost } from '@gorhom/portal';
 import { AppState, Pressable, Text, View, type ViewInstance } from 'react-native';
@@ -16,9 +15,11 @@ import {
   useRef,
   useState,
   type ReactNode,
+  useSyncExternalStore,
   type Ref
 } from 'react';
-import { WebView, type WebViewMessageEvent, type WebViewNavigation } from 'react-native-webview';
+import type { WebView, WebViewMessageEvent, WebViewNavigation } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import { ChevronDown, CodeXml, Maximize2, Minimize2, Redo2, TextCursorInput, Undo2, X } from 'lucide-react-native';
 import { composerMarkdownIsEmpty, isTopicReplyIntent } from '@/domain/forum/structuredComposer';
 import type {
@@ -30,7 +31,7 @@ import type {
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
 import { EMPTY_DISCOURSE_EMOJI_URLS, type DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import {
   composerEditorMessageSchema,
@@ -63,7 +64,7 @@ function bodySummary(markdown: string) {
 export type StructuredReplyComposerHandle = {
   hasPendingImageInsert?: () => boolean;
   requestCloseSnapshot: (signal: AbortSignal) => Promise<ComposerSnapshot | void>;
-  requestSnapshot: (purpose?: 'draft') => Promise<ComposerSnapshot>;
+  requestSnapshot: () => Promise<ComposerSnapshot>;
   insertMarkup: (markup: string) => Promise<void>;
   beginImageUpload: () => Promise<string>;
   finishImageUpload: (uploadId: string, markup?: string) => Promise<void>;
@@ -118,6 +119,7 @@ export const StructuredReplyComposer = forwardRef<
     onReturnToEditor?: () => void;
     onPresentationChange?: (presentation: ComposerPresentation) => void;
     onSnapshot: (snapshot: ComposerSnapshot) => void;
+    onDocumentReady?: () => void;
     onPendingBodyChange?: (pending: boolean) => void;
     onSubmit?: (snapshot: ComposerSnapshot, settleSubmission: ComposerSubmissionSettlement) => unknown;
     onMediaInserted?: (kind: 'image' | 'video') => void;
@@ -167,6 +169,7 @@ export const StructuredReplyComposer = forwardRef<
       mediaUploadBlockedReason,
       onPresentationChange,
       onSnapshot,
+      onDocumentReady,
       onPendingBodyChange,
       onSubmit,
       onMediaInserted,
@@ -281,9 +284,7 @@ export const StructuredReplyComposer = forwardRef<
     );
     const [documentView, setDocumentView] = useState(documentLifecycle.snapshot);
     const { modeLoaded, webLoaded, ready, rendererGone, initializationTimedOut, webViewKey } = documentView;
-    const pasteWarningSignal = useDialogSignal(
-      visible && ready && !readOnly && !dismissPanels && !rendererGone ? documentView : null
-    );
+    const pasteWarningSignal = useDialogSignal(visible && ready && !readOnly && !dismissPanels ? documentView : null);
     const transitionDocument = useCallback(
       (event: ComposerDocumentEvent) => setDocumentView(documentLifecycle.apply(event)),
       [documentLifecycle]
@@ -291,9 +292,8 @@ export const StructuredReplyComposer = forwardRef<
     const [localError, setLocalError] = useState('');
 
     const [handoffs] = useState(createComposerHandoffs);
-    const [handoffView, setHandoffView] = useState(handoffs.snapshot);
-    const { image: uploadHandoff } = handoffView;
-    const publishHandoffs = useCallback(() => setHandoffView(handoffs.snapshot), [handoffs]);
+    const handoffView = useSyncExternalStore(handoffs.subscribe, () => handoffs.snapshot);
+    const { image: uploadHandoff, submitting } = handoffView;
     const [panelLayout, setPanelLayout] = useState<'compact' | 'form' | 'expression'>('compact');
     const expandedPanel = panelLayout === 'form';
     const compactPanel = panelLayout === 'compact';
@@ -305,9 +305,6 @@ export const StructuredReplyComposer = forwardRef<
     const panelPresentationRef = useRef<ComposerPresentation | null>(null);
     const previousPresentationRef = useRef(presentation);
     const [editorState, setEditorState] = useState(() => ({ ...bodySummary(content), canUndo: false, canRedo: false }));
-    const [submissionSnapshot, publishSubmission] = useState<{ readonly epoch: number } | null>(null);
-    const [writes] = useState(() => createComposerWriteOperations(publishSubmission));
-    const submitting = submissionSnapshot !== null;
     const imageHandoffAllowed = !readOnly && (!actionBusy || mediaBusy) && !submitting;
     const canPrepareImageHandoff = visible && !dismissPanels && imageHandoffAllowed;
     const canKeepImageHandoff = keepImageUploadWhileObscured && imageHandoffAllowed;
@@ -420,27 +417,11 @@ export const StructuredReplyComposer = forwardRef<
       },
       [intent.site, ready, visible]
     );
-    const cancelUploadCommand = useCallback(() => writes.cancelCommand(), [writes]);
-    const invalidateImageHandoff = useCallback(
-      (reason: 'owner-changed' | 'background') => {
-        const handoff = handoffs.image;
-        if (!handoff) return;
-        handoffs.invalidateImage(reason);
-        const pending = writes.pendingCommand;
-        if (
-          pending?.command === 'begin-image-upload' &&
-          pending.id === handoff.uploadId &&
-          pending.epoch === handoff.epoch
-        )
-          cancelUploadCommand();
-      },
-      [cancelUploadCommand, handoffs, writes]
-    );
+    const invalidateImageHandoff = handoffs.invalidateImage;
     const invalidatePanelHandoff = useCallback(() => {
       cancelPanelRead();
       handoffs.invalidatePanel();
-      publishHandoffs();
-    }, [cancelPanelRead, handoffs, publishHandoffs]);
+    }, [cancelPanelRead, handoffs]);
 
     useLayoutEffect(() => {
       if (!canPrepareImageHandoff && !(canKeepImageHandoff && handoffs.imagePickerOpen))
@@ -513,8 +494,7 @@ export const StructuredReplyComposer = forwardRef<
     const sendInit = useCallback(() => {
       if (!documentLifecycle.snapshot.modeLoaded) return;
       setToolbarState(null);
-      writes.cancelSubmission();
-      cancelUploadCommand();
+      handoffs.reset();
       editRecovery.current?.finish();
       clearReadyTimer();
       if (initializationTraceRef.current)
@@ -527,7 +507,6 @@ export const StructuredReplyComposer = forwardRef<
       watchInitialization();
       send({ type: 'INIT', payload: { ...payload, documentEpoch: documentLifecycle.epoch } });
     }, [
-      cancelUploadCommand,
       clearReadyTimer,
       content,
       documentLifecycle,
@@ -537,7 +516,7 @@ export const StructuredReplyComposer = forwardRef<
       send,
       transitionDocument,
       watchInitialization,
-      writes
+      handoffs
     ]);
 
     useEffect(() => {
@@ -570,16 +549,14 @@ export const StructuredReplyComposer = forwardRef<
       if (!modeLoaded || rendererGone) return;
       // The portal can render once with the sent draft before its owner clears it.
       if (documentView.phase === 'submitted' && documentLifecycle.belongsTo(intentKey) && content) return;
-      if (ready) {
-        if (
-          !documentLifecycle.belongsTo(intentKey) ||
-          (replacementDocument && !documentLifecycle.hasReplacement(replacementDocument))
-        )
-          sendInit();
-      } else if (webLoaded) {
-        if (!documentLifecycle.initializing) sendInit();
-        else if (documentLifecycle.waitingForReady && !initializationTraceRef.current) watchInitialization();
-      }
+      if (!ready && !webLoaded) return;
+      if (
+        !documentLifecycle.belongsTo(intentKey) ||
+        (replacementDocument && !documentLifecycle.hasReplacement(replacementDocument)) ||
+        (!ready && !documentLifecycle.initializing)
+      )
+        sendInit();
+      else if (documentLifecycle.waitingForReady && !initializationTraceRef.current) watchInitialization();
     }, [
       content,
       documentLifecycle,
@@ -595,18 +572,10 @@ export const StructuredReplyComposer = forwardRef<
     ]);
 
     useEffect(() => {
-      if (ready) syncDocumentProps();
-    }, [ready, syncDocumentProps]);
-
-    useEffect(() => {
       if (!ready) return;
-      const change = documentLifecycle.externalContent(content);
-      if (change?.kind === 'replace') sendInit();
-      else if (change) {
-        setEditorState((current) => ({ ...current, ...bodySummary(content) }));
-        send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: change.markdown } });
-      }
-    }, [content, documentLifecycle, ready, send, sendInit]);
+      syncDocumentProps();
+      if (documentLifecycle.syncContent(initPayload) === 'replace') sendInit();
+    }, [documentLifecycle, initPayload, ready, sendInit, syncDocumentProps]);
 
     useEffect(() => {
       if (ready && (!replacementDocument || documentLifecycle.hasReplacement(replacementDocument)))
@@ -627,7 +596,7 @@ export const StructuredReplyComposer = forwardRef<
     );
 
     useImperativeHandle(
-      ready && !rendererGone && intent.kind === 'edit-reply' ? editRecoveryRef : undefined,
+      ready && intent.kind === 'edit-reply' ? editRecoveryRef : undefined,
       () => () => {
         if (!acceptsDocumentCommands() || intent.kind !== 'edit-reply')
           return Promise.reject(new Error('编辑器尚未就绪'));
@@ -658,24 +627,15 @@ export const StructuredReplyComposer = forwardRef<
       [acceptsDocumentCommands, readOnly, requestSnapshot, send]
     );
 
-    const sendUploadCommand = useCallback(
-      (
-        payload: Extract<ComposerHostMessage, { type: 'COMMAND' }>['payload'] & {
-          uploadId: string;
-          documentEpoch: number;
-        }
-      ) => writes.sendCommand(payload, send),
-      [send, writes]
-    );
-
     const beginImageUpload = useCallback(async () => {
       if (!acceptsDocumentCommands()) throw new Error('编辑器尚未就绪');
       if (readOnly) throw new Error('请先退出预览');
-      if (handoffs.panel || handoffs.image || writes.upload?.epoch === documentLifecycle.epoch)
-        throw new Error('请等待当前上传完成');
-      const upload = writes.claimUpload(nextComposerRequestId('native'), documentLifecycle.epoch);
+      const upload = handoffs.claimUpload(nextComposerRequestId('native'), documentLifecycle.epoch);
       try {
-        await sendUploadCommand({ name: 'begin-image-upload', uploadId: upload.id, documentEpoch: upload.epoch });
+        await handoffs.sendCommand(
+          { name: 'begin-image-upload', uploadId: upload.id, documentEpoch: upload.epoch },
+          send
+        );
         // Preserve current IME text; an ACK never replaces the document.
         await requestSnapshot();
         if (documentLifecycle.epoch !== upload.epoch) throw new Error('编辑文档已变化');
@@ -685,44 +645,33 @@ export const StructuredReplyComposer = forwardRef<
           type: 'COMMAND',
           payload: { name: 'finish-image-upload', uploadId: upload.id, documentEpoch: upload.epoch }
         });
-        writes.releaseUpload(upload);
+        handoffs.releaseUpload(upload);
         throw error;
       }
-    }, [
-      acceptsDocumentCommands,
-      documentLifecycle,
-      readOnly,
-      requestSnapshot,
-      send,
-      sendUploadCommand,
-      handoffs,
-      writes
-    ]);
+    }, [acceptsDocumentCommands, documentLifecycle, handoffs, readOnly, requestSnapshot, send]);
 
     const finishImageUpload = useCallback(
       async (uploadId: string, markdown?: string) => {
-        const upload = writes.upload;
+        const upload = handoffs.upload;
         if (!upload || upload.id !== uploadId || upload.epoch !== documentLifecycle.epoch)
           throw new Error('编辑文档已变化');
         try {
           if (!acceptsDocumentCommands()) throw new Error('编辑器尚未就绪');
           if (markdown && readOnly) throw new Error('请先退出预览');
-          await sendUploadCommand({
-            name: 'finish-image-upload',
-            uploadId,
-            documentEpoch: upload.epoch,
-            ...(markdown ? { markdown } : {})
-          });
+          await handoffs.sendCommand(
+            { name: 'finish-image-upload', uploadId, documentEpoch: upload.epoch, ...(markdown ? { markdown } : {}) },
+            send
+          );
         } catch (error) {
           // A lost ACK may follow a successful insertion. Only clear its placeholder, never replay the image.
           send({ type: 'COMMAND', payload: { name: 'finish-image-upload', uploadId, documentEpoch: upload.epoch } });
           throw error;
         } finally {
-          writes.releaseUpload(upload);
+          handoffs.releaseUpload(upload);
         }
         await requestSnapshot();
       },
-      [acceptsDocumentCommands, documentLifecycle, readOnly, requestSnapshot, send, sendUploadCommand, writes]
+      [acceptsDocumentCommands, documentLifecycle, readOnly, requestSnapshot, send, handoffs]
     );
 
     useImperativeHandle(
@@ -783,8 +732,7 @@ export const StructuredReplyComposer = forwardRef<
     useEffect(
       () => () => {
         cancelPanelRead();
-        writes.cancelSubmission();
-        cancelUploadCommand();
+        handoffs.reset();
         clearReadyTimer();
         if (initializationTraceRef.current)
           finishDiagnosticTrace(initializationTraceRef.current, 'canceled', { reason: 'canceled' });
@@ -793,7 +741,7 @@ export const StructuredReplyComposer = forwardRef<
         documentLifecycle.close();
         send({ type: 'DESTROY' });
       },
-      [cancelPanelRead, cancelUploadCommand, clearReadyTimer, documentLifecycle, send, writes]
+      [cancelPanelRead, clearReadyTimer, documentLifecycle, send, handoffs]
     );
 
     const discardDocumentOperations = (reason: 'renderer_gone' | 'superseded') => {
@@ -814,12 +762,7 @@ export const StructuredReplyComposer = forwardRef<
         initializationTraceRef.current = null;
       }
       editRecovery.current?.finish();
-      writes.cancelSubmission();
-      writes.cancelCommand();
-      if (writes.upload) writes.releaseUpload(writes.upload);
-      if (handoffs.image) handoffs.releaseImage(handoffs.image);
-      handoffs.invalidatePanel();
-      publishHandoffs();
+      handoffs.reset();
       setToolbarState(null);
       setPanelLayout('compact');
       onPanelChange?.(false);
@@ -886,7 +829,7 @@ export const StructuredReplyComposer = forwardRef<
           if (requestId && !documentLifecycle.reportSnapshotError(requestId, detail)) return;
         }
         if (message.type === 'UPLOAD_COMMAND_RESULT') {
-          writes.commandResult(message.payload);
+          handoffs.commandResult(message.payload);
           return;
         }
         if (message.type === 'TOOLBAR_STATE') {
@@ -894,7 +837,7 @@ export const StructuredReplyComposer = forwardRef<
           return;
         }
         if (message.type === 'RETURN_TO_EDITOR') {
-          if (!ready || !visible || !isAppForeground() || readOnly || dismissPanels || rendererGone) return;
+          if (!ready || !visible || !isAppForeground() || readOnly || dismissPanels) return;
           onReturnToEditor?.();
           webViewRef.current?.requestFocus();
           return;
@@ -932,6 +875,7 @@ export const StructuredReplyComposer = forwardRef<
           setLocalError('');
           if (replacementDocument && documentLifecycle.hasReplacement(replacementDocument))
             replacementDocument.onReady();
+          else onDocumentReady?.();
           return;
         }
         if (message.type === 'STATE_CHANGED') {
@@ -995,8 +939,8 @@ export const StructuredReplyComposer = forwardRef<
                 reply();
               } else if (message.payload.action === 'prepare-panel') {
                 if (!awaitKeyboardSettled) throw new Error('当前入口尚未准备好编辑工具');
-                if (handoffs.panel || handoffs.image || writes.submitting) throw new Error('正在准备编辑操作，请稍候');
                 const request = handoffs.claimPanel();
+                if (!request) throw new Error('正在准备编辑操作，请稍候');
                 panelRequest = request;
                 const assertCurrent = () => {
                   if (
@@ -1006,7 +950,6 @@ export const StructuredReplyComposer = forwardRef<
                     !uploadAvailable.current ||
                     !ready ||
                     dismissPanels ||
-                    rendererGone ||
                     !isAppForeground() ||
                     currentIntentKey.current !== intentKey ||
                     epoch !== documentLifecycle.epoch
@@ -1014,8 +957,6 @@ export const StructuredReplyComposer = forwardRef<
                     throw new Error('编辑文档已变化，请重新打开工具');
                 };
                 assertCurrent();
-                handoffs.waitForPanel(request);
-                publishHandoffs();
                 await awaitKeyboardSettled();
                 assertCurrent();
                 reply();
@@ -1025,24 +966,15 @@ export const StructuredReplyComposer = forwardRef<
                   action === 'upload-image' ? onUploadImage : intent.site === 'yaohuo' ? onUploadVideo : undefined;
                 if (!upload) throw new Error('当前入口不支持所选媒体上传');
                 if (!awaitKeyboardSettled) throw new Error('当前入口尚未准备好选择文件');
-                if (
-                  writes.submitting ||
-                  handoffs.panel ||
-                  handoffs.image ||
-                  writes.upload?.epoch === documentLifecycle.epoch
-                )
-                  throw new Error('正在准备选择，请稍候');
                 const uploadId = (data as { uploadId?: unknown } | undefined)?.uploadId;
                 if (typeof uploadId !== 'string' || !uploadId.length || uploadId.length > 80)
                   throw new Error('编辑文档已变化，请重新选择');
                 const handoff = handoffs.claimImage(uploadId, epoch);
                 imageRequest = handoff;
-                publishHandoffs();
                 const assertCurrent = () => {
                   const availability = imageHandoffAvailability.current;
                   if (
                     !handoffs.ownsImage(handoff) ||
-                    writes.submitting ||
                     (isAttachmentUploadInProgress?.() && !handoffs.imagePickerOpen) ||
                     !mounted.current ||
                     (!availability.canPrepareImageHandoff &&
@@ -1057,7 +989,7 @@ export const StructuredReplyComposer = forwardRef<
                 assertCurrent();
                 await awaitKeyboardSettled();
                 assertCurrent();
-                await sendUploadCommand({ name: 'begin-image-upload', uploadId, documentEpoch: epoch });
+                await handoffs.sendCommand({ name: 'begin-image-upload', uploadId, documentEpoch: epoch }, send);
                 assertCurrent();
                 const topicUpload = intent.kind === 'create-topic' || intent.kind === 'edit-topic';
                 if (!topicUpload) handoffs.openImagePicker(handoff);
@@ -1069,7 +1001,10 @@ export const StructuredReplyComposer = forwardRef<
                   : await upload();
                 if (typeof markdown === 'string' && markdown) {
                   assertCurrent();
-                  await sendUploadCommand({ name: 'finish-image-upload', uploadId, documentEpoch: epoch, markdown });
+                  await handoffs.sendCommand(
+                    { name: 'finish-image-upload', uploadId, documentEpoch: epoch, markdown },
+                    send
+                  );
                   assertCurrent();
                   onMediaInserted?.(action === 'upload-image' ? 'image' : 'video');
                 }
@@ -1077,7 +1012,7 @@ export const StructuredReplyComposer = forwardRef<
               } else if (action === 'cancel-upload') {
                 const id = (data as { uploadId?: unknown } | undefined)?.uploadId;
                 const image = handoffs.image;
-                const upload = writes.upload;
+                const upload = handoffs.upload;
                 if ((image?.epoch === epoch && image.uploadId === id) || (upload?.epoch === epoch && upload.id === id))
                   onCancelUpload?.();
                 reply();
@@ -1097,14 +1032,8 @@ export const StructuredReplyComposer = forwardRef<
               reply(undefined, (actionError instanceof Error && actionError.message) || '操作失败');
             } finally {
               request.finish();
-              if (panelRequest && handoffs.panel === panelRequest) {
-                handoffs.releasePanel(panelRequest);
-                if (mounted.current) publishHandoffs();
-              }
-              if (imageRequest && handoffs.image === imageRequest) {
-                handoffs.releaseImage(imageRequest);
-                if (mounted.current) publishHandoffs();
-              }
+              if (panelRequest) handoffs.releasePanel(panelRequest);
+              if (imageRequest) handoffs.releaseImage(imageRequest);
             }
           })();
           return;
@@ -1136,6 +1065,7 @@ export const StructuredReplyComposer = forwardRef<
         clearReadyTimer,
         localError,
         onSnapshot,
+        onDocumentReady,
         onPendingBodyChange,
         onMediaInserted,
         onUploadImage,
@@ -1157,7 +1087,6 @@ export const StructuredReplyComposer = forwardRef<
         recordInvalidBridgeMessage,
         rendererGone,
         send,
-        sendUploadCommand,
         syncDocumentProps,
         transitionDocument,
         visible,
@@ -1165,9 +1094,7 @@ export const StructuredReplyComposer = forwardRef<
         imageHandoffAvailability,
         isAttachmentUploadInProgress,
         mediaUploadBlockedReason,
-        handoffs,
-        publishHandoffs,
-        writes
+        handoffs
       ]
     );
 
@@ -1190,7 +1117,7 @@ export const StructuredReplyComposer = forwardRef<
         dismissPanels ||
         rendererGone ||
         actionBusy ||
-        writes.submitting ||
+        handoffs.submitting ||
         handoffs.panel ||
         handoffs.image
       )
@@ -1205,53 +1132,36 @@ export const StructuredReplyComposer = forwardRef<
         ownsDocument(epoch) &&
         attachmentPicker.current.available &&
         Boolean(attachmentPicker.current.open) &&
-        !writes.submitting &&
-        !writes.upload &&
-        !handoffs.image &&
         pickerRoute?.isFocused() !== false &&
         isAppForeground();
-      if (!awaitKeyboardSettled || handoffs.panel || !canPick()) return;
-
-      recordUserInteraction();
+      if (!awaitKeyboardSettled || !canPick()) return;
       const request = handoffs.claimPanel();
-      handoffs.waitForPanel(request);
-      publishHandoffs();
+      if (!request) return;
+      recordUserInteraction();
       try {
         send({ type: 'COMMAND', payload: { name: 'blur' } });
         await awaitKeyboardSettled();
         if (handoffs.panel !== request || !canPick()) return;
         handoffs.releasePanel(request);
-        publishHandoffs();
         await attachmentPicker.current.open?.();
       } catch (error) {
         if (canPick()) setLocalError(error instanceof Error ? error.message : '无法选择附件');
       } finally {
-        if (handoffs.panel === request) {
-          handoffs.releasePanel(request);
-          if (mounted.current) publishHandoffs();
-        }
+        handoffs.releasePanel(request);
       }
     };
 
     const submit = useCallback(async () => {
-      if (writes.submitting || handoffs.image || handoffs.panel || submission.current.actionBusy) return;
+      if (submission.current.actionBusy) return;
       const documentEpoch = documentLifecycle.epoch;
       if (!ownsDocument(documentEpoch) || !submission.current.available) return;
-      const request = writes.claimSubmission(documentEpoch);
-      if (!request) return;
-      const requestId = nextComposerRequestId('native');
-      const ownsSubmission = () => writes.ownsSubmission(request) && ownsDocument(documentEpoch);
+      const requestId = handoffs.claimSubmission();
+      if (!requestId) return;
+      const ownsSubmission = () => handoffs.ownsSubmission(requestId) && ownsDocument(documentEpoch);
       setLocalError('');
       try {
         const snapshot = await requestSnapshot({ submit: requestId });
-        if (
-          !ownsSubmission() ||
-          !submission.current.available ||
-          submission.current.actionBusy ||
-          handoffs.image ||
-          handoffs.panel
-        )
-          return;
+        if (!ownsSubmission() || !submission.current.available || submission.current.actionBusy) return;
         if (snapshot.validationIssues.length) {
           setLocalError(snapshot.validationIssues[0]!.message);
           return;
@@ -1269,13 +1179,13 @@ export const StructuredReplyComposer = forwardRef<
         if (ownsSubmission()) setLocalError(error instanceof Error ? error.message : '无法取得最新正文');
       } finally {
         // Success replaces the locked document. Every other exit returns it to the editor.
-        if (writes.ownsSubmission(request) && documentLifecycle.epoch === documentEpoch)
+        if (handoffs.ownsSubmission(requestId) && documentLifecycle.epoch === documentEpoch)
           send({ type: 'RELEASE_SUBMISSION', payload: { requestId, documentEpoch } });
-        writes.releaseSubmission(request);
+        handoffs.releaseSubmission(requestId);
       }
-    }, [documentLifecycle, handoffs, ownsDocument, requestSnapshot, send, submission, transitionDocument, writes]);
+    }, [documentLifecycle, handoffs, ownsDocument, requestSnapshot, send, submission, transitionDocument]);
 
-    const submissionState = { submitting, isSubmitting: () => writes.submitting };
+    const submissionState = { submitting, isSubmitting: () => handoffs.submitting };
     const replyOptions = headerAccessory?.(submissionState);
     const displayError = localError || error || disabledReason;
     const CloseIcon = closeLabel.includes('收起') ? ChevronDown : X;
@@ -1372,11 +1282,13 @@ export const StructuredReplyComposer = forwardRef<
         >
           {rendererGone ? (
             <View style={styles.rendererGone}>
-              <Text style={[styles.message, styles.error]}>编辑器进程已退出，最后确认草稿仍在。</Text>
+              <Text accessibilityLiveRegion="polite" style={[styles.message, styles.error]}>
+                编辑器进程已退出，最后确认草稿仍在。
+              </Text>
               <AppButton label="重载编辑器" onPress={reloadEditor} />
             </View>
           ) : (
-            <WebView
+            <AppWebView
               key={webViewKey}
               ref={webViewRef}
               testID="structured-composer-webview"
@@ -1414,7 +1326,7 @@ export const StructuredReplyComposer = forwardRef<
                 });
                 finishDiagnosticTrace(trace, 'failure', { reason: 'renderer_gone' });
                 discardDocumentOperations('renderer_gone');
-                setLocalError('编辑器进程已退出，最后确认草稿仍在');
+                setLocalError('');
               }}
               onShouldStartLoadWithRequest={(request: WebViewNavigation) =>
                 request.url === 'about:blank' || request.url.startsWith('https://composer.local/')
@@ -1422,7 +1334,7 @@ export const StructuredReplyComposer = forwardRef<
             />
           )}
         </View>
-        {initializationTimedOut && !rendererGone ? <AppButton label="重载编辑器" onPress={reloadEditor} /> : null}
+        {initializationTimedOut ? <AppButton label="重载编辑器" onPress={reloadEditor} /> : null}
         {compactPanel ? attachmentPreview?.(submissionState) : null}
         {!readOnly && compactPanel && !rendererGone ? (
           <ComposerToolbar
@@ -1474,9 +1386,7 @@ export const StructuredReplyComposer = forwardRef<
                   accessibilityLabel={submitLabel}
                   label={sendBusy ? '发送中' : submitLabel}
                   loading={sendBusy}
-                  disabled={
-                    controlsDisabled || editorState.isEmpty || Boolean(disabledReason) || yaohuoToolOpen || rendererGone
-                  }
+                  disabled={controlsDisabled || editorState.isEmpty || Boolean(disabledReason) || yaohuoToolOpen}
                   onPress={() => void submit()}
                 />
               </>

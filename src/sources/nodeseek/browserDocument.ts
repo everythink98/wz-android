@@ -1,6 +1,6 @@
-import type { BrowserFetchOwner } from '@/platform/network/browserFetchIntent';
+import { ACCOUNT_READ_OWNERS, type BrowserFetchOwner } from '@/platform/network/browserFetchIntent';
 import { ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE } from '@/domain/forum/accessRequirements';
-import { NODESEEK_BROWSER_GUEST_CONTROLS } from '@/platform/network/nodeSeekGuestControls';
+import { NODESEEK_BROWSER_GUEST_CONTROLS } from '@/sources/nodeSeekGuestControls';
 import { NODESEEK_SEARCH_REJECTION_SELECTOR, nodeSeekEmbeddedPatterns } from './protocol';
 import { NODESEEK_BROWSER_FETCH_TIMEOUT_MS, NODESEEK_BROWSER_POLL_INTERVAL_MS } from '@/sources/browserFetchTiming';
 
@@ -40,7 +40,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
     const hasChallengeElement = Boolean(document.querySelector(".cf-turnstile, [name='cf-turnstile-response'], #cf-challenge-running, #challenge-running, #challenge-stage, form#challenge-form, form[action*='/cdn-cgi/challenge'], iframe[src*='challenges.cloudflare.com']"));
     const hasDetectionScript = includeDetectionScript && Boolean(document.querySelector("script[src*='challenge-platform'], script[src*='/cdn-cgi/challenge']"));
     const hasChallengeHeading = Array.from(document.querySelectorAll("h1, h2")).some((heading) => challengeHeadingPattern.test((heading.textContent || "").trim()));
-    const hasChallengeConfig = Array.from(document.scripts || []).some((script) => /window\._cf_chl_opt|__cf_chl|cf_chl_/i.test(script.textContent || ""));
+    const hasChallengeConfig = Object.getOwnPropertyNames(window).some((name) => /^(?:_cf_chl_opt$|__cf_chl|cf_chl_)/i.test(name));
     return challengeTitlePattern.test(document.title || "") || hasChallengeElement || hasChallengeHeading || hasChallengeConfig || hasDetectionScript;
   };
   const restrictedNoticePattern = new RegExp(${JSON.stringify(ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE)}, "i");
@@ -223,7 +223,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
         const json = decodeBase64Utf8(candidate);
         const parsed = JSON.parse(json);
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)
-          && ["user", "currentUser", "current_user", "account", "postData", "rotateTopics", "topicList", "allCategory", "posts"].some((key) => parsed[key])) {
+          && ${JSON.stringify(nodeSeekEmbeddedPatterns.keys)}.some((key) => parsed[key])) {
           embedded = parsed;
           break;
         }
@@ -290,7 +290,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       : postHtml || hasReadablePage();
     const challenge = !json && (isChallengePage() || (!hasRequestedContent() && isChallengePage(true)));
     const anonymousAccountHtml = !challenge
-      && (requestOwner === "account" || requestOwner === "account-overview")
+      && ${JSON.stringify(ACCOUNT_READ_OWNERS)}.includes(requestOwner)
       && window.__config__
       && typeof window.__config__ === "object"
       && Object.prototype.hasOwnProperty.call(window.__config__, "user")

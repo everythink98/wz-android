@@ -41,7 +41,7 @@ const scripts = new Map<string, Script>();
 
 // Run the installed UI implementations together, controlling only the host clock,
 // native frame requests, Hermes jobs and calls across the runtime boundary.
-function createUI(entry: string) {
+function createUI() {
   const frames: Frame[] = [];
   const jobs: Job[] = [];
   const updates: string[] = [];
@@ -83,7 +83,7 @@ function createUI(entry: string) {
   };
   function load<T = Record<string, Job>>(name: string): T {
     const [pkg, ...parts] = name.split('/');
-    const filename = `node_modules/react-native-${pkg}/${entry}/${parts.join('/')}.${entry === 'src' ? 'ts' : 'js'}`;
+    const filename = `node_modules/react-native-${pkg}/src/${parts.join('/')}.ts`;
     let script = scripts.get(filename);
     if (!script) {
       const source = readFileSync(filename, 'utf8');
@@ -95,9 +95,8 @@ function createUI(entry: string) {
     }
     const exports = {};
     script.runInContext(context)(exports, (path: string) => {
-      const key = path.replace(/(\/index)?\.js$/u, '');
-      if (!(key in dependencies)) throw new Error('Unexpected dependency ' + path);
-      return dependencies[key];
+      if (!(path in dependencies)) throw new Error('Unexpected dependency ' + path);
+      return dependencies[path];
     });
     return exports as T;
   }
@@ -127,9 +126,9 @@ function createUI(entry: string) {
   return { ui, frames, tick, updates, ...mappers, ...events };
 }
 
-describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)', (entry) => {
+describe('Worklets and Reanimated UI scheduling', () => {
   it('waits for work at startup and after events without a mapper', () => {
-    const { frames, registerEventHandler, subscribeForKeyboardEvents } = createUI(entry);
+    const { frames, registerEventHandler, subscribeForKeyboardEvents } = createUI();
     const received: number[] = [];
     expect(frames).toHaveLength(0);
     registerEventHandler((value) => received.push(value), 'scroll')(5, 12);
@@ -139,7 +138,7 @@ describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)
   });
 
   it('renders the latest value once, idles with a mounted style and detaches on stop', () => {
-    const { frames, tick, startMapper, stopMapper } = createUI(entry);
+    const { frames, tick, startMapper, stopMapper } = createUI();
     const source = shared(17);
     const values: number[] = [];
     const id = startMapper(() => values.push(source.value), [source]);
@@ -156,7 +155,7 @@ describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)
   });
 
   it('propagates ordered dependencies now and revisits only work made dirty after its turn', () => {
-    const { frames, tick, startMapper } = createUI(entry);
+    const { frames, tick, startMapper } = createUI();
     const source = shared(3);
     const derived = shared(0);
     const values: number[] = [];
@@ -181,7 +180,7 @@ describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)
   });
 
   it('applies keyboard and scroll changes before each handler returns and coalesces the queued frame', () => {
-    const { tick, frames, startMapper, registerEventHandler, subscribeForKeyboardEvents } = createUI(entry);
+    const { tick, frames, startMapper, registerEventHandler, subscribeForKeyboardEvents } = createUI();
     const input = shared(0);
     const values: number[] = [];
     startMapper(() => values.push(input.value), [input]);
@@ -199,7 +198,7 @@ describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)
   });
 
   it('runs style work before flushing a layout change and wakes for a standalone mapper finalizer', () => {
-    const { ui, tick, frames, updates, startMapper } = createUI(entry);
+    const { ui, tick, frames, updates, startMapper } = createUI();
     ui.LayoutAnimationsManager.start(1, 0, {}, () => ({ initialValues: 0, animations: 3 }));
     startMapper(() => updates.push('style'));
     tick();
@@ -211,7 +210,7 @@ describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)
   });
 
   it('honors cancellation during a frame and drains nested microtasks through the last finalizer', () => {
-    const { ui, tick, frames } = createUI(entry);
+    const { ui, tick, frames } = createUI();
     const order: string[] = [];
     ui.requestAnimationFrame((time) => {
       order.push('frame ' + time);
@@ -235,7 +234,7 @@ describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)
   });
 
   it('drives UI timeouts and intervals until the last scheduled callback is cancelled', () => {
-    const { ui, tick, frames } = createUI(entry);
+    const { ui, tick, frames } = createUI();
     const times: (number | undefined)[] = [];
     const timer = ui.setTimeout(() => times.push(-1), 30);
     ui.setTimeout(() => times.push(ui.__frameTimestamp), 20);
@@ -250,7 +249,7 @@ describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)
   });
 
   it('keeps the native frame pending across a legacy manual flush', () => {
-    const { ui, tick, frames } = createUI(entry);
+    const { ui, tick, frames } = createUI();
     const times: number[] = [];
     ui.requestAnimationFrame((time) => {
       times.push(time);
@@ -263,26 +262,44 @@ describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)
     expect(frames).toHaveLength(0);
   });
 
-  it.each(['frame', 'microtask'])('keeps future work and clears the active timestamp when a %s throws', (source) => {
-    const { ui, tick, frames } = createUI(entry);
-    const values: number[] = [];
+  it.each(['frame', 'microtask'])('keeps pending callbacks ahead of new work when a %s throws', (source) => {
+    const { ui, tick, frames } = createUI();
+    const order: string[] = [];
     ui.requestAnimationFrame(() => {
-      ui.requestAnimationFrame((time) => values.push(time));
+      order.push('failed');
+      ui.requestAnimationFrame((time) => order.push('new ' + time));
       const fail = () => {
         throw new Error(source);
       };
       if (source === 'frame') fail();
       else ui.queueMicrotask(fail);
     });
+    ui.setTimeout(() => order.push('timer ' + ui.__frameTimestamp), 0);
+    const cancelled = ui.requestAnimationFrame(() => order.push('cancelled'));
     expect(tick).toThrow(source);
     expect(ui.__frameTimestamp).toBeUndefined();
+    expect(order).toEqual(['failed']);
+    ui.cancelAnimationFrame(cancelled);
+    tick();
+    expect(order).toEqual(['failed', 'timer 20', 'new 20']);
+    expect(frames).toHaveLength(0);
+  });
+
+  it('wakes for the rest of an interrupted frame even without new requests', () => {
+    const { ui, tick, frames } = createUI();
+    const values: number[] = [];
+    ui.requestAnimationFrame(() => {
+      throw new Error('interrupted');
+    });
+    ui.requestAnimationFrame((time) => values.push(time));
+    expect(tick).toThrow('interrupted');
     tick();
     expect(values).toEqual([20]);
     expect(frames).toHaveLength(0);
   });
 
   it('resumes unprocessed finalizers ahead of newly registered work after a throw', () => {
-    const { ui, tick, frames, startMapper } = createUI(entry);
+    const { ui, tick, frames, startMapper } = createUI();
     const order: string[] = [];
     ui.requestAnimationFrameFinalizer(() => {
       ui.requestAnimationFrameFinalizer(() => order.push('new'));
@@ -296,7 +313,7 @@ describe.each(['src', 'lib/module'])('Worklets and Reanimated UI scheduling (%s)
   });
 
   it('finishes updating pending styles after an earlier mapper throws', () => {
-    const { tick, frames, startMapper } = createUI(entry);
+    const { tick, frames, startMapper } = createUI();
     const values: number[] = [];
     startMapper(() => {
       throw new Error('mapper');

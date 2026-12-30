@@ -6,7 +6,7 @@ const RESOLUTION_EXTENSIONS = ['.android', '.native', ''].flatMap((platform) =>
   ['.ts', '.tsx', '.cjs', '.js'].map((extension) => platform + extension)
 );
 
-function resolveStartupModule(projectRoot, fromFile, specifier) {
+function resolveStartupModule(projectRoot, fromFile, specifier, resolutions) {
   let basePath;
   if (specifier.startsWith('@/')) {
     basePath = path.join(projectRoot, 'src', specifier.slice(2));
@@ -15,15 +15,20 @@ function resolveStartupModule(projectRoot, fromFile, specifier) {
   } else {
     return { external: specifier };
   }
+  if (!resolutions.has(basePath)) resolutions.set(basePath, findStartupFile(basePath));
+  const file = resolutions.get(basePath);
+  return file ? { file } : { missing: specifier };
+}
+
+function findStartupFile(basePath) {
   const isFile = (file) => existsSync(file) && statSync(file).isFile();
-  if (isFile(basePath)) return { file: basePath };
+  if (isFile(basePath)) return basePath;
   for (const prefix of [basePath, path.join(basePath, 'index')]) {
     for (const extension of RESOLUTION_EXTENSIONS) {
       const file = prefix + extension;
-      if (isFile(file)) return { file };
+      if (isFile(file)) return file;
     }
   }
-  return { missing: specifier };
 }
 
 function hasModifier(node, kind) {
@@ -47,7 +52,24 @@ function extractRequireSpecifier(node) {
   return firstArgument.text;
 }
 
-function collectEagerTopLevelRequires(node, specifiers) {
+// Use the file's own bindings so that e.g. a parameter shadowing a helper does not invoke it.
+function localCallTarget(callee, scope) {
+  if (!ts.isIdentifier(callee) || callee.text === 'require') return callee;
+  if (!scope.checker) {
+    const source = callee.getSourceFile();
+    const options = { allowJs: true, noResolve: true, noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    host.getSourceFile = (file) => (path.resolve(file) === path.resolve(source.fileName) ? source : undefined);
+    scope.checker = ts.createProgram([source.fileName], options, host).getTypeChecker();
+  }
+  const declaration = scope.checker.getSymbolAtLocation(callee)?.valueDeclaration;
+  if (declaration && ts.isFunctionDeclaration(declaration)) return declaration;
+  if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer)
+    return unwrapParenthesizedExpression(declaration.initializer);
+  return callee;
+}
+
+function collectEagerTopLevelRequires(node, specifiers, scope) {
   if (
     ts.isTypeNode(node) ||
     ts.isInterfaceDeclaration(node) ||
@@ -75,14 +97,14 @@ function collectEagerTopLevelRequires(node, specifiers) {
   ) {
     if (ts.canHaveDecorators(node)) {
       for (const decorator of ts.getDecorators(node) ?? []) {
-        collectEagerTopLevelRequires(decorator, specifiers);
+        collectEagerTopLevelRequires(decorator, specifiers, scope);
       }
     }
     if (ts.isComputedPropertyName(node.name)) {
-      collectEagerTopLevelRequires(node.name.expression, specifiers);
+      collectEagerTopLevelRequires(node.name.expression, specifiers, scope);
     }
     if (ts.isPropertyDeclaration(node) && hasModifier(node, ts.SyntaxKind.StaticKeyword) && node.initializer) {
-      collectEagerTopLevelRequires(node.initializer, specifiers);
+      collectEagerTopLevelRequires(node.initializer, specifiers, scope);
     }
     return;
   }
@@ -92,22 +114,22 @@ function collectEagerTopLevelRequires(node, specifiers) {
     if (requiredSpecifier) {
       specifiers.push(requiredSpecifier);
     }
-    const callee = unwrapParenthesizedExpression(node.expression);
-    if (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) {
+    const callee = localCallTarget(unwrapParenthesizedExpression(node.expression), scope);
+    if (
+      (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee) || ts.isFunctionDeclaration(callee)) &&
+      !callee.asteriskToken &&
+      callee.body &&
+      !scope.visited.has(callee)
+    ) {
+      scope.visited.add(callee);
       for (const parameter of callee.parameters) {
-        if (parameter.initializer) {
-          collectEagerTopLevelRequires(parameter.initializer, specifiers);
-        }
+        if (parameter.initializer) collectEagerTopLevelRequires(parameter.initializer, specifiers, scope);
       }
-      collectEagerTopLevelRequires(callee.body, specifiers);
-      for (const argument of node.arguments) {
-        collectEagerTopLevelRequires(argument, specifiers);
-      }
-      return;
+      collectEagerTopLevelRequires(callee.body, specifiers, scope);
     }
   }
 
-  ts.forEachChild(node, (child) => collectEagerTopLevelRequires(child, specifiers));
+  ts.forEachChild(node, (child) => collectEagerTopLevelRequires(child, specifiers, scope));
 }
 
 function collectBundledCalls(node, specifiers) {
@@ -125,6 +147,7 @@ function collectBundledCalls(node, specifiers) {
 
 function valueImportSpecifiers(sourceFile, collectCalls) {
   const specifiers = [];
+  const scope = { visited: new Set() };
   for (const statement of sourceFile.statements) {
     if (ts.isImportDeclaration(statement)) {
       if (!ts.isStringLiteralLike(statement.moduleSpecifier)) continue;
@@ -163,7 +186,7 @@ function valueImportSpecifiers(sourceFile, collectCalls) {
         specifiers.push(statement.moduleReference.expression.text);
       }
     } else {
-      collectCalls(statement, specifiers);
+      collectCalls(statement, specifiers, scope);
     }
   }
   return specifiers;
@@ -187,11 +210,12 @@ function startupSource(file, program) {
 /**
  * @param {string} projectRoot
  * @param {string} entryRelativeFile
- * @param {(node: ts.Node, specifiers: string[]) => void} collectCalls
+ * @param {(node: ts.Node, specifiers: string[], scope: { visited: Set<ts.Node>, checker?: ts.TypeChecker }) => void} collectCalls
  * @param {ts.Program} [program]
  */
 function traceImports(projectRoot, entryRelativeFile, collectCalls, program) {
   const visited = new Map();
+  const resolutions = new Map();
   const externals = new Set();
   const queue = new Set([path.join(projectRoot, entryRelativeFile)]);
 
@@ -201,7 +225,7 @@ function traceImports(projectRoot, entryRelativeFile, collectCalls, program) {
     visited.set(key, path.relative(projectRoot, filePath).replaceAll('\\', '/'));
 
     for (const specifier of valueImportSpecifiers(startupSource(filePath, program), collectCalls)) {
-      const resolved = resolveStartupModule(projectRoot, filePath, specifier);
+      const resolved = resolveStartupModule(projectRoot, filePath, specifier, resolutions);
       if ('external' in resolved && resolved.external) {
         externals.add(resolved.external);
       } else if ('file' in resolved && resolved.file) {
@@ -237,7 +261,9 @@ export function collectStaticStartupViolations(projectRoot, entryRelativeFile = 
  * @param {string} entry
  * @param {ts.Program} [program]
  */
-export function diagnosticProofImports(root, entry, program) {
+export function testOnlyImports(root, entry, program) {
   const { files } = traceImports(root, entry, collectBundledCalls, program);
-  return files.filter((file) => file.startsWith('dev/diagnostics-proof/'));
+  return files.filter(
+    (file) => file.startsWith('dev/') || file.startsWith('tests/') || /\.test\.[cm]?[jt]sx?$/.test(file)
+  );
 }

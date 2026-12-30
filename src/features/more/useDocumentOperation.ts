@@ -1,64 +1,57 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
+import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { errorMessage } from '@/platform/network/errors';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 type Operation = 'export' | 'import';
 export type DocumentOperation = Operation | 'idle';
+type Area = 'backup' | 'diagnostic';
+type State = { operation: DocumentOperation } | { operation: 'finished'; message: string };
 
-export function useDocumentOperation(area: 'backup' | 'diagnostic', notify: (message: string) => void) {
-  const [{ operation, notice }, setView] = useState<{ operation: DocumentOperation; notice: string | null }>({
-    operation: 'idle',
-    notice: null
-  });
-  const inFlight = useRef(false);
-  const observing = useRef(true);
-  const notifyRef = useCommittedRef(notify);
-  useLayoutEffect(() => {
-    observing.current = true;
-    return () => {
-      observing.current = false;
-    };
-  }, []);
-  useLayoutEffect(() => {
-    if (notice === null) return;
-    setView((current) => ({ ...current, notice: null }));
-    notifyRef.current(notice);
-  }, [notice, notifyRef]);
-
-  const run = useCallback(
-    async (kind: Operation, task: (trace: DiagnosticTrace) => Promise<string | null>) => {
-      if (!observing.current) return;
-      const trace = beginDiagnosticTrace(area, kind);
-      if (inFlight.current) {
-        markDiagnosticStage(trace, 'guard', { state: 'busy' });
-        finishDiagnosticTrace(trace, 'blocked', { reason: 'busy' });
-        return;
-      }
-      inFlight.current = true;
-      setView((current) => ({ ...current, operation: kind }));
-      let outcomeNotice: string | null | undefined;
-      try {
-        outcomeNotice = await task(trace);
-        if (outcomeNotice === null) {
-          finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
-        } else {
-          finishDiagnosticTrace(trace, 'success');
-        }
-      } catch (error) {
-        const reason = normalizeDiagnosticReason(error);
-        if (area === 'backup') {
-          markDiagnosticStage(trace, reason === 'invalid_response' ? 'parse' : 'persist', { state: 'failure', reason });
-        }
-        outcomeNotice = errorMessage(error);
-        finishDiagnosticTrace(trace, 'failure', { reason });
-      } finally {
-        inFlight.current = false;
-        setView({ operation: 'idle', notice: outcomeNotice ?? null });
-      }
+// One task survives a suspended view. The observing layout consumes its receipt exactly once.
+function documentTask(area: Area) {
+  let state: State = { operation: 'idle' };
+  const observers = new Set<() => void>();
+  function publish(next: State) {
+    state = next;
+    for (const observe of observers) observe();
+  }
+  return {
+    subscribe(observer: () => void) {
+      observers.add(observer);
+      return () => {
+        observers.delete(observer);
+      };
     },
-    [area]
-  );
-  return { operation, run };
+    snapshot: () => state,
+    acknowledge(receipt: State) {
+      if (receipt !== state || receipt.operation !== 'finished') return;
+      publish({ operation: 'idle' });
+      return receipt.message;
+    },
+    async run(operation: Operation, task: (trace: DiagnosticTrace) => Promise<string | null>) {
+      if (state.operation !== 'idle') return;
+      publish({ operation });
+      const trace = beginDiagnosticTrace(area, operation);
+      try {
+        const message = await task(trace);
+        finishDiagnosticTrace(trace, message ? 'success' : 'canceled');
+        publish(message ? { operation: 'finished', message } : { operation: 'idle' });
+      } catch (error) {
+        finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
+        publish({ operation: 'finished', message: errorMessage(error) });
+      }
+    }
+  };
+}
+
+export function useDocumentOperation(area: Area, notify: (message: string) => void) {
+  const [job] = useState(() => documentTask(area));
+  const receipt = useSyncExternalStore(job.subscribe, job.snapshot);
+  useLayoutEffect(() => {
+    const message = job.acknowledge(receipt);
+    if (message) notify(message);
+  }, [receipt, job, notify]);
+  const operation: DocumentOperation = receipt.operation === 'finished' ? 'idle' : receipt.operation;
+  return { operation, run: job.run };
 }

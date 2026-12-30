@@ -1,4 +1,4 @@
-import { isRecord } from './html';
+import { isRecord } from '@/domain/shared/record';
 import type { DiscourseTopicReading, ReadingAnchor, Reply } from './models';
 
 const nonNegativeInteger = (value: unknown): value is number =>
@@ -50,24 +50,38 @@ function readingBadges(visited: boolean) {
 const visitedBadges = readingBadges(true);
 const unvisitedBadges = readingBadges(false);
 
-export function selectDiscourseVisited(state: DiscourseReadingState): DiscourseVisitedState {
-  return Object.fromEntries(
-    Object.keys(state).map((id) => {
-      const { visited, highestKnown, server } = state[id];
-      const badges = visited ? visitedBadges : unvisitedBadges;
-      const hasNewReplies = highestKnown > 0 && (server.highestPostNumber || 0) > highestKnown;
-      return [id, hasNewReplies ? badges.updated : badges.current];
-    })
-  );
+export function discourseReadingBadge({ visited, highestKnown, server }: DiscourseReadingEntry): ReadingBadge {
+  const badges = visited ? visitedBadges : unvisitedBadges;
+  return highestKnown > 0 && (server.highestPostNumber || 0) > highestKnown ? badges.updated : badges.current;
+}
+
+export function selectDiscourseVisited(
+  state: DiscourseReadingState,
+  previous?: DiscourseVisitedState
+): DiscourseVisitedState {
+  const ids = Object.keys(state);
+  if (
+    previous &&
+    ids.length === Object.keys(previous).length &&
+    ids.every((id) => previous[id] === discourseReadingBadge(state[id]))
+  )
+    return previous;
+  return Object.fromEntries(ids.map((id) => [id, discourseReadingBadge(state[id])]));
+}
+
+export function discourseReplyReadingFloor(reply: Reply) {
+  const floor = reply.floor;
+  if (floor == null || !Number.isSafeInteger(floor) || floor <= 1) return;
+  if (reply.hidden || reply.systemAction || reply.postType === 4 || reply.replyLocationConflict) return;
+  return floor;
 }
 
 export function findReadingResumeReply(replies: readonly Reply[], floor: number) {
   let successor: Reply | undefined;
   let predecessor: Reply | undefined;
   for (const reply of replies) {
-    const candidate = reply.floor;
-    if (candidate == null || !Number.isSafeInteger(candidate) || candidate <= 1) continue;
-    if (reply.hidden || reply.systemAction || reply.postType === 4 || reply.replyLocationConflict) continue;
+    const candidate = discourseReplyReadingFloor(reply);
+    if (candidate === undefined) continue;
     if (candidate === floor) return reply;
     // Keep the first successor and the last predecessor when floors tie.
     if (candidate > floor) {

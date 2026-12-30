@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { parseAndroidPackageInfo, parseRetainedInstallation } from './adb-runtime.mjs';
@@ -90,6 +91,7 @@ function main() {
   const adb = (...args) => {
     try {
       return execFileSync(executable, ['-s', values.serial, ...args], {
+        env: unsignedReleaseChildEnv(process.env, {}),
         timeout: 30000,
         windowsHide: true,
         maxBuffer: 4 * 1024 * 1024,

@@ -1,10 +1,11 @@
 import type { QuotedPostMetadata, QuotedPostReference, Reply, Source } from '@/domain/forum/models';
+import { discourseReplyReadingFloor } from '@/domain/forum/discourseReading';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
 import { replyKey } from '@/domain/forum/feed';
 import { stripHtml } from '@/domain/forum/text';
 import {
   canCoalesceForumContentRows,
-  forumContentRowPlainText,
+  forumSelectionPlainText,
   requirePreparedForumContent,
   type CompiledForumContent,
   type CompiledForumContentRow
@@ -66,43 +67,54 @@ export type ReplyQuoteState = {
 export const getReplyKey = replyKey;
 
 type ReplyBodyRow = { content: ReplyQuoteContent; key: string };
-type QuotedPostContentEntry = { source: Source; rows: ReplyBodyRow[]; token: string };
-const quotedPostContentCache = new WeakMap<Reply, QuotedPostContentEntry>();
 
 type QuoteSlot = { type: 'quote'; key: string; quote: QuotedPostMetadata };
 type PlannedReplyRow = Exclude<ReplyRow, { type: 'replyQuoteSummary' | 'replyQuoteContent' }> | QuoteSlot;
 
 // The gallery covers every loaded reply. Only replies matching the filter need layout rows.
-type ReplyContent = {
-  source: Source;
-  body: CompiledForumContent;
-  signature: CompiledForumContent;
-  quotes?: QuoteSlot[];
+type ReplyContent = ReturnType<typeof requireReplyContentPlans> & {
+  quotes?: readonly QuoteSlot[];
   previewWithReadingOrigin?: { topicId: string; floor: number; descriptors: readonly ForumImagePreviewDescriptor[] };
 };
-const replyContentCache = new WeakMap<Reply, ReplyContent>();
+type ReplyRevision = {
+  inputs: readonly unknown[];
+  display?: ReplyContent;
+  quotation?: { rows: ReplyBodyRow[]; token: string };
+};
+const revisions = new WeakMap<Reply, ReplyRevision>();
 
-function replyContent(reply: Reply, source: Source): ReplyContent {
-  const cached = replyContentCache.get(reply);
-  if (cached?.source === source) return cached;
-  const { body, signature } = requireReplyContentPlans(reply, source);
-  const entry = { source, body, signature };
-  replyContentCache.set(reply, entry);
-  return entry;
+function revisionFor(reply: Reply, source: Source): ReplyRevision {
+  const inputs = [
+    source,
+    getReplyKey(reply),
+    reply.floor,
+    reply.preparedContent?.contentPlanKey,
+    reply.contentHtml,
+    reply.preparedSignature?.contentPlanKey,
+    reply.signatureHtml,
+    reply.polls,
+    reply.quotedPosts
+  ];
+  const current = revisions.get(reply);
+  if (current && inputs.every((item, index) => item === current.inputs[index])) return current;
+  const next = { inputs };
+  revisions.set(reply, next);
+  return next;
 }
 
-// Only the source and owning reply decide which excerpts exist and how duplicate references are numbered.
+function replyContent(reply: Reply, source: Source): ReplyContent {
+  return (revisionFor(reply, source).display ??= requireReplyContentPlans(reply, source));
+}
+
 export function replyQuoteSlots(reply: Reply, source: Source | undefined): readonly QuoteSlot[] {
-  const entry = replyContentCache.get(reply);
-  const content = entry?.source === source ? entry : undefined;
-  if (content?.quotes) return content.quotes;
-  const replyKey = getReplyKey(reply);
-  const slots = quotedPostsForSource(reply, source).map<QuoteSlot>((quote) => ({
+  const entry = source && reply.preparedContent ? replyContent(reply, source) : undefined;
+  if (entry?.quotes) return entry.quotes;
+  const slots = quotedPostsForSource(reply, source).map((quote): QuoteSlot => ({
     type: 'quote',
-    key: replyQuotedPostInstanceKey(replyKey, quote.reference, quote.occurrence),
+    key: replyQuotedPostInstanceKey(getReplyKey(reply), quote.reference, quote.occurrence),
     quote
   }));
-  if (content) content.quotes = slots;
+  if (entry) entry.quotes = slots;
   return slots;
 }
 
@@ -124,26 +136,46 @@ function orderedReplyBody(body: CompiledForumContent['rows'], quotes: readonly Q
   return { parts, inline: true, bodyCount: parts.length - quotes.length };
 }
 
+// Copy the author’s body, excluding signatures and interactive chrome. Structured
+// widgets and safety fallbacks can carry text outside the native selection.
+export function replyBodyCopyText(reply: Reply) {
+  const { preparedContent, contentHtml } = reply;
+  if (!preparedContent) return stripHtml(contentHtml);
+  const { rows } = requirePreparedForumContent(preparedContent, contentHtml);
+  if (rows.some((row) => row.type === 'poll' || row.type === 'terminalReportHeader' || 'expandedHtml' in row))
+    return stripHtml(contentHtml);
+  return forumSelectionPlainText(rows);
+}
+
 export function replyCopyText(
   reply: Reply,
   { source, topicId }: { source?: Source; topicId?: string },
   { expandedQuotes, repliesByFloor, loadedQuotedReplies }: ReplyQuoteState
-) {
-  if (!reply.quotedPosts?.length) return stripHtml(reply.contentHtml);
+): string {
+  const slots = replyQuoteSlots(reply, source);
+  if (!slots.length) return replyBodyCopyText(reply);
   const body = source && reply.preparedContent ? replyContent(reply, source).body.rows : [];
-  const { parts, inline } = orderedReplyBody(body, replyQuoteSlots(reply, source));
+  const { parts, inline } = orderedReplyBody(body, slots);
   const text: string[] = [];
-  for (const part of parts) {
-    if (part.type === 'quote') {
-      const quoted = expandedQuotes[part.key]
-        ? replyForQuotedPost(part.quote.reference, source, topicId, repliesByFloor, loadedQuotedReplies)
-        : undefined;
-      const fullText = quoted?.preparedContent ? stripHtml(quoted.contentHtml) : '';
-      text.push(fullText || (inline ? part.quote.preview || '' : ''));
-    } else if (inline) text.push('html' in part ? stripHtml(part.html) : forumContentRowPlainText(part));
+  const run: ReplyQuoteContent[] = [];
+  function appendBody() {
+    if (!run.length) return;
+    text.push(forumSelectionPlainText(run));
+    run.length = 0;
   }
-  // Unsplit source preserves the original line breaks across virtual row boundaries.
-  if (!inline) text.push(stripHtml(reply.contentHtml));
+  for (const row of inline ? parts : slots) {
+    if (row.type !== 'quote') {
+      run.push(row);
+      continue;
+    }
+    appendBody();
+    const { preview, reference } = row.quote;
+    const original =
+      expandedQuotes[row.key] && replyForQuotedPost(reference, source, topicId, repliesByFloor, loadedQuotedReplies);
+    text.push(original ? replyBodyCopyText(original) : (preview ?? ''));
+  }
+  if (inline) appendBody();
+  else text.push(replyBodyCopyText(reply));
   return text.filter(Boolean).join('\n');
 }
 
@@ -221,7 +253,7 @@ function planReplyRows(reply: Reply, source: Source | undefined): PlannedReplyRo
 export function imagePreviewDescriptorsForReplies(replies: readonly Reply[], source: Source, topicId?: string) {
   return replies.flatMap((reply) => {
     const content = replyContent(reply, source);
-    const floor = reply.floor;
+    const floor = discourseReplyReadingFloor(reply);
     const cached = content.previewWithReadingOrigin;
     if (cached && cached.topicId === topicId && cached.floor === floor) return cached.descriptors;
     const { body, signature } = content;
@@ -238,25 +270,21 @@ export function imagePreviewDescriptorsForReplies(replies: readonly Reply[], sou
   });
 }
 
-function quotedPostContent(reply: Reply, source: Source): QuotedPostContentEntry {
-  const cached = quotedPostContentCache.get(reply);
-  if (cached?.source === source) return cached;
-  const body = requirePreparedForumContent(reply.preparedContent, reply.contentHtml, {
-    polls: reply.polls,
-    role: 'quoted-reply',
-    source
-  });
-  const rows: ReplyBodyRow[] = [];
-  for (const content of body.rows) {
-    if (content.type !== 'quote') rows.push({ content, key: replyRowKey(content) });
-  }
-  const entry = {
+function quotedPostContent(reply: Reply, source: Source) {
+  const revision = revisionFor(reply, source);
+  if (revision.quotation) return revision.quotation;
+  const plan = requirePreparedForumContent(reply.preparedContent, reply.contentHtml, {
     source,
-    rows,
-    token: `${source}:${reply.contentHtml.length}:${rows.map((item) => item.key).join('|')}`
-  };
-  quotedPostContentCache.set(reply, entry);
-  return entry;
+    role: 'quoted-reply',
+    polls: reply.polls,
+    topicId: reply.preparedContent?.topicId
+  });
+  const rows = plan.rows
+    .filter((row) => row.type !== 'quote')
+    .map((content) => ({ content, key: replyRowKey(content) }));
+  // Measurement is reusable across wording changes with the same sequence of row kinds.
+  const token = stableTextHash(rows.map(({ content }) => `${content.type}:${content.selectionToken.length}`).join('/'));
+  return (revision.quotation = { rows, token });
 }
 
 type ReplyListOptions = ReplyQuoteState & {
@@ -310,19 +338,17 @@ function appendQuoteRows(rows: ReplyRow[], reply: Reply, { key, quote }: QuoteSl
 // Retain static rows only for the current display list. A gallery or query cache
 // can keep the original replies long after the user has filtered them out.
 export function createReplyListProjector() {
-  let previous: { source?: Source; replies: Reply[]; plans: Map<Reply, PlannedReplyRow[]> } | undefined;
-  return (options: ReplyListOptions) => {
-    const { source, replies } = options;
-    const cached = previous?.source === source ? previous : undefined;
-    const plans = cached?.replies === replies ? cached.plans : new Map<Reply, PlannedReplyRow[]>();
-    const rows = buildVirtualizedReplyItems(options, (reply) => {
-      const plan = cached?.plans.get(reply) ?? planReplyRows(reply, source);
-      if (plans !== cached?.plans) plans.set(reply, plan);
-      return plan;
+  const plans = new WeakMap<ReplyContent, PlannedReplyRow[]>();
+  return (options: ReplyListOptions) =>
+    buildVirtualizedReplyItems(options, (reply, source) => {
+      if (!source || reply.systemAction) return planReplyRows(reply, source);
+      const content = replyContent(reply, source);
+      const existing = plans.get(content);
+      if (existing) return existing;
+      const rows = planReplyRows(reply, source);
+      plans.set(content, rows);
+      return rows;
     });
-    previous = { source, replies, plans };
-    return rows;
-  };
 }
 
 export function buildVirtualizedReplyItems(options: ReplyListOptions, getPlan = planReplyRows): ReplyRow[] {
@@ -359,21 +385,4 @@ export function topicListItemSpacing(leading: TopicReplyListItem, trailing: Topi
     if (trailing.type === 'replyEnd') return 8;
   }
   return 10;
-}
-
-export function buildReplyListItems({
-  canShowReplies,
-  showWindowStart = false,
-  replyItems,
-  topicShowsAccessNotice
-}: {
-  canShowReplies: boolean;
-  showWindowStart?: boolean;
-  replyItems: TopicReplyListItem[];
-  topicShowsAccessNotice: boolean;
-}): TopicReplyListItem[] {
-  if (!canShowReplies || topicShowsAccessNotice) return [];
-  const controls: TopicReplyListItem[] = [{ type: 'replyControls', key: 'reply-controls' }];
-  if (showWindowStart) controls.push({ type: 'replyWindowStart', key: 'reply-window-start' });
-  return controls.concat(replyItems.length ? replyItems : [{ type: 'emptyReplies', key: 'empty-replies' }]);
 }

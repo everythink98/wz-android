@@ -1,6 +1,6 @@
 import type { SourceErrorInfo } from '@/domain/forum/models';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { ReadRecovery } from '@/forum/readRecovery';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import type { NotificationInboxRuntime } from './NotificationRouteRuntime';
@@ -54,14 +54,13 @@ export async function retryNotificationRead({
   surfaceCurrent(): boolean;
   current(): boolean;
   recovery: ReadRecovery;
-  read(reconciled: boolean): void | Promise<unknown>;
+  read(): void | Promise<unknown>;
   failureLabel?: string;
   reportVerification?(info: SourceErrorInfo): void;
   trace?: DiagnosticTrace;
 }) {
   let info = error;
   let action = notificationReadAction(info);
-  let reconciled = false;
   if (action === 'retry') {
     if (trace) markDiagnosticStage(trace, 'credential', { source, state: 'session-check' });
     const result = await runtime.reconcileAccountStatus(source);
@@ -86,9 +85,7 @@ export async function retryNotificationRead({
       info = result.errorInfo;
       action = 'verify';
       reportVerification?.(info);
-    } else if (result.status === 'same') {
-      reconciled = true;
-    } else return;
+    } else if (result.status !== 'same') return;
   }
   if (!current()) return;
   if (info && action !== 'retry') {
@@ -102,6 +99,6 @@ export async function retryNotificationRead({
     if (trace) markDiagnosticStage(trace, 'guard', { source, state: 'open', reason });
     if (trace) finishDiagnosticTrace(trace, 'blocked', { source, state: 'open', reason });
   } else {
-    await read(reconciled);
+    await read();
   }
 }

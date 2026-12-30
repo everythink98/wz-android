@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { runAdbCommand } from './adb-runtime.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -8,7 +9,7 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser';
 export const MIN_AGENT_DEVICE_VERSION = '0.19.0';
 
 export function prepareDeviceEvidence(evidence) {
-  execFileSync('git', ['check-ignore', path.resolve(evidence)]);
+  execFileSync('git', ['check-ignore', path.resolve(evidence)], { env: unsignedReleaseChildEnv(process.env, {}) });
   mkdirSync(evidence, { recursive: true });
 }
 
@@ -20,10 +21,6 @@ export function selectedDeviceName(device = process.env.WZ_ANDROID_TEST_DEVICE |
     );
   }
   return selectedDevice;
-}
-
-export function deviceSelectionArgs(device) {
-  return ['--device', selectedDeviceName(device)];
 }
 
 function executableOnPath(fileName) {
@@ -61,7 +58,7 @@ export function runAgentDevice(
   const executable = agentDeviceCommand();
   const result = spawnSync(executable.command, [...executable.prefixArgs, ...args], {
     cwd,
-    env,
+    env: unsignedReleaseChildEnv(env, {}),
     timeout,
     encoding: capture ? 'utf8' : undefined,
     stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit'
@@ -141,9 +138,7 @@ export async function withAndroidGestures(
   const owned = !inherited && !sessionName;
   const session = owned ? ['--session', `wz-gesture-${randomUUID()}`] : sessionName ? ['--session', sessionName] : [];
   const options = { capture: true, echoCapture: false, env };
-  let used = false;
-  const run = (...args) => {
-    used = true;
+  const invoke = (...args) => {
     try {
       const wait = args[0] === 'wait' ? Number(args.at(-1)) : 0;
       const timeout = Number.isSafeInteger(wait) && wait > 0 ? Math.min(wait + 10000, 300000) : 30000;
@@ -157,30 +152,43 @@ export async function withAndroidGestures(
       throw error;
     }
   };
+  let used = false;
+  const run = (...args) => {
+    if (!used) {
+      used = true;
+      // A stateless wait can succeed without creating the session needed by press.
+      if (owned && args[0] !== 'open') invoke('open', '--no-test-ime', '--no-record');
+    }
+    return invoke(...args);
+  };
   let failure;
   try {
     return await action({ run, snapshot: () => JSON.parse(run('snapshot')).data.nodes });
   } catch (error) {
-    failure = error;
+    failure = { error };
     throw error;
   } finally {
     if (used && owned) {
       try {
         execute(['close', ...session, '--platform', 'android', '--json'], { ...options, timeout: 15000 });
       } catch (error) {
-        // Read-only commands such as wait can finish without leaving an active session.
+        // A failed open may not have allocated a session.
         if (agentErrorCode(error) !== 'SESSION_NOT_FOUND') {
-          throw new AggregateError(failure ? [failure, error] : [error], 'Android 手势验收会话清理失败');
+          throw new AggregateError(failure ? [failure.error, error] : [error], 'Android 手势验收会话清理失败');
         }
       }
     }
   }
 }
 
-export function assertCompleteDeviceReplay(junit, replayFile, session) {
-  const sourceSteps = readFileSync(replayFile, 'utf8')
+export function replayStepCount(replayFile) {
+  return readFileSync(replayFile, 'utf8')
     .split(/\r?\n/u)
     .filter((line) => !/^\s*(?:$|#|(?:context|env)\s)/u.test(line)).length;
+}
+
+export function assertCompleteDeviceReplay(junit, replayFile, session) {
+  const sourceSteps = replayStepCount(replayFile);
   if (XMLValidator.validate(junit) !== true) throw new Error('Invalid agent-device JUnit report');
   const parser = new XMLParser({
     ignoreAttributes: false,

@@ -1,13 +1,21 @@
-import { memo, useMemo, useState, useSyncExternalStore } from 'react';
+import { memo, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Pressable, Text, View, useWindowDimensions } from 'react-native';
-import { ActivityIndicator } from 'react-native-paper';
-import Animated, { Easing, ReduceMotion, useAnimatedStyle, withTiming } from 'react-native-reanimated';
+import Animated, {
+  cancelAnimation,
+  Easing,
+  ReduceMotion,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withRepeat,
+  withTiming
+} from 'react-native-reanimated';
 import MarkdownIt from 'markdown-it';
 import RenderHTML, { defaultSystemFonts } from 'react-native-render-html';
 import type { AppUpdateDownloadProgress, AppUpdateInfo } from '@/platform/update/appUpdate';
 import type { AppUpdateArtifact } from '@/platform/update/appUpdateDownload';
 import type { AppUpdatePhase, AppUpdateProgressSource } from '@/platform/update/appUpdateOperation';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { isHttpOrHttpsUrl } from '@/platform/media/imageRequestSource';
 import { CURRENT_APP_VERSION, formatAppUpdateDownloadProgress, sameAppUpdate } from '@/platform/update/appUpdate';
 import { SettingsAction } from './SettingsControls';
@@ -15,7 +23,7 @@ import { IconButton } from '@/ui/controls/ButtonControls';
 import { ExpandablePanel } from '@/ui/controls/ExpandableControls';
 import { TOUCH_HIT_SLOP } from '@/ui/controls/touchTarget';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { Download, Info, PackageCheck, Pause, Play, RefreshCw } from 'lucide-react-native';
+import { Download, Info, Package, PackageCheck, Pause, Play, RefreshCw } from 'lucide-react-native';
 import { createMoreScreenStyles } from '../styles';
 
 export type MoreUpdateCapabilities = {
@@ -35,7 +43,7 @@ export type MoreUpdateCapabilities = {
 
 function updateAction(runtime: MoreUpdateCapabilities) {
   if (runtime.phase === 'downloading' || runtime.phase === 'pausing') {
-    return { label: '暂停下载', icon: Pause, run: runtime.pause };
+    return { label: runtime.phase === 'pausing' ? '正在暂停' : '暂停下载', icon: Pause, run: runtime.pause };
   }
   if (runtime.restoreFailed) return { label: '重试恢复', icon: RefreshCw, run: runtime.install };
   if (runtime.artifact?.kind === 'verified') return { label: '安装', icon: PackageCheck, run: runtime.install };
@@ -47,6 +55,22 @@ function updateAction(runtime: MoreUpdateCapabilities) {
   return runtime.info ? { label: '下载并安装', icon: Download, run: runtime.start } : null;
 }
 
+function updateStage({ phase, restoreFailed }: MoreUpdateCapabilities) {
+  if (phase === 'restoring' || (phase === 'verifying' && restoreFailed)) {
+    return { label: '正在恢复下载记录', icon: RefreshCw };
+  }
+  if (phase === 'verifying') return { label: '正在校验安装包', icon: Package };
+  if (phase === 'installing') return { label: '正在打开安装确认', icon: PackageCheck };
+}
+
+function updateStatus({ phase, artifact, restoreFailed }: MoreUpdateCapabilities) {
+  if (phase === 'pausing') return '下载进度';
+  if (phase === 'downloading') return '正在下载';
+  if (restoreFailed) return '下载记录';
+  if (artifact?.kind === 'verified') return '已通过校验';
+  return 'Android 安装包';
+}
+
 function updateProgress(artifact: AppUpdateArtifact | null, progress: AppUpdateDownloadProgress | null) {
   if (artifact?.kind === 'verified') {
     return formatAppUpdateDownloadProgress(artifact.update.version, artifact.bytes, artifact.bytes);
@@ -55,26 +79,39 @@ function updateProgress(artifact: AppUpdateArtifact | null, progress: AppUpdateD
   return formatAppUpdateDownloadProgress(artifact.update.version, artifact.downloadedBytes, artifact.totalBytes ?? -1);
 }
 
-function UpdateProgressFill({ percent }: { percent: number }) {
+const transferTiming = { duration: 180, easing: Easing.out(Easing.quad), reduceMotion: ReduceMotion.System };
+
+function UpdateProgressFill({ fraction, animate }: { fraction: number; animate: boolean }) {
   const { styles } = useReaderThemeStyles(createMoreScreenStyles);
+  // Move the tint and its edge together. Only the button clips the fill, so the text never scales.
+  const offset = `${(fraction - 1) * 100}%` as const;
   const fillStyle = useAnimatedStyle(
-    () => ({
-      transform: [
-        {
-          scaleX: withTiming(percent / 100, { duration: 200, easing: Easing.linear, reduceMotion: ReduceMotion.System })
-        }
-      ]
-    }),
-    [percent]
+    () => ({ transform: [{ translateX: animate ? withTiming(offset, transferTiming) : offset }] }),
+    [animate, offset]
   );
   return (
-    <Animated.View
-      accessible={false}
-      importantForAccessibility="no-hide-descendants"
-      pointerEvents="none"
-      style={[styles.updateIntegratedFill, fillStyle]}
-    />
+    <Animated.View testID="more-update-fill" style={[styles.updateIntegratedFill, fillStyle]}>
+      <View style={styles.updateProgressEdge} />
+    </Animated.View>
   );
+}
+
+function UpdateActivitySweep() {
+  const { styles } = useReaderThemeStyles(createMoreScreenStyles);
+  const travel = useSharedValue(0);
+  useEffect(() => {
+    travel.set(withRepeat(withTiming(1, { duration: 1350, easing: Easing.inOut(Easing.quad) }), -1, false));
+    return () => cancelAnimation(travel);
+  }, [travel]);
+  // A quarter-width line travels from just outside the left edge to just beyond the right.
+  const sweep = useAnimatedStyle(() => ({
+    transform: [{ translateX: `${travel.get() * 500 - 100}%` as const }]
+  }));
+  return <Animated.View testID="more-update-sweep" style={[styles.updateProgressEdge, styles.updateSweep, sweep]} />;
+}
+
+function inactiveSubscription() {
+  return () => undefined;
 }
 
 const releaseNotesMarkdown = new MarkdownIt('commonmark', { html: false, breaks: true });
@@ -142,34 +179,43 @@ const ReleaseNotes = memo(function ReleaseNotes({
 });
 
 function UpdateDownloadButton({
+  active,
   runtime,
   action
 }: {
+  active: boolean;
   runtime: MoreUpdateCapabilities;
   action: NonNullable<ReturnType<typeof updateAction>>;
 }) {
   const { styles, theme } = useReaderThemeStyles(createMoreScreenStyles);
+  const reducedMotion = useReducedMotion();
   const { artifact, info, phase } = runtime;
-  const pending = {
-    idle: '',
-    restoring: '正在恢复下载记录',
-    checking: '',
-    downloading: '',
-    pausing: '正在暂停下载',
-    verifying: '正在校验安装包',
-    installing: '正在打开安装确认'
-  }[phase];
+  const stage = updateStage(runtime);
   // A pause is still stopping the current writer. Keep its visible control until it settles.
-  const visiblePending = phase === 'pausing' ? '' : pending;
+  const pending = phase === 'pausing' ? '正在暂停下载' : stage?.label;
   const liveProgress = useSyncExternalStore(
-    runtime.progress.subscribe,
+    active ? runtime.progress.subscribe : inactiveSubscription,
     runtime.progress.getSnapshot,
     runtime.progress.getSnapshot
   );
-  const progress = updateProgress(artifact, liveProgress);
+  const transferring = phase === 'downloading' || phase === 'pausing';
+  // A replacement can start while the previous verified package is still on disk.
+  const current = transferring && artifact?.kind === 'verified' ? null : artifact;
+  const ready = current?.kind === 'verified';
+  const progress = updateProgress(current, transferring || phase === 'verifying' ? liveProgress : null);
+  const fraction = progress?.totalBytes ? Math.min(1, progress.downloadedBytes / progress.totalBytes) : null;
+  const percent = progress?.percent;
+  const percentLabel = progress?.percentLabel;
+  const showProgress = !stage && !ready;
+  const amount =
+    progress && current && !showProgress
+      ? formatAppUpdateDownloadProgress(current.update.version, progress.downloadedBytes, -1).sizeLabel
+      : progress?.sizeLabel;
+  const determinate = showProgress && fraction !== null;
+  const sweeping = !reducedMotion && !determinate && (phase === 'downloading' || Boolean(stage));
   const { label, icon: ActionIcon, run } = action;
   const mainDisabled = phase !== 'idle' && phase !== 'downloading';
-  const actionColor = progress ? theme.ink : theme.accent;
+  const actionColor = mainDisabled ? theme.muted : theme.accent;
 
   return (
     <Pressable
@@ -178,47 +224,62 @@ function UpdateDownloadButton({
       accessibilityLabel={pending || label}
       accessibilityState={{ disabled: mainDisabled, busy: Boolean(pending) }}
       accessibilityValue={
-        progress
+        amount
           ? {
-              min: 0,
-              max: 100,
-              now: progress.percent ?? undefined,
-              text: progress.percentLabel ? `${progress.sizeLabel}，${progress.percentLabel}` : progress.sizeLabel
+              ...(percent == null ? {} : { min: 0, max: 100 }),
+              now: percent ?? undefined,
+              text: determinate ? `${amount}，${percentLabel}` : amount
             }
           : undefined
       }
       disabled={mainDisabled}
       hitSlop={TOUCH_HIT_SLOP}
-      style={styles.updateIntegratedBar}
+      style={({ pressed }) => [styles.updateIntegratedBar, pressed && styles.updatePressed]}
       onPress={() => {
         recordUserInteraction();
         run();
       }}
     >
-      {progress?.percent != null ? (
-        <UpdateProgressFill key={artifact?.update.sha256 ?? info?.sha256} percent={progress.percent} />
-      ) : null}
-      <View style={[styles.updateIntegratedContent, !progress && styles.updateCentered]}>
-        <View style={styles.updateIntegratedLeft}>
-          {visiblePending ? (
-            <ActivityIndicator accessible={false} size={18} color={actionColor} />
+      {active && (determinate || sweeping) ? (
+        <View
+          testID="more-update-track"
+          accessible={false}
+          importantForAccessibility="no-hide-descendants"
+          pointerEvents="none"
+          style={styles.updateTrack}
+        >
+          {determinate ? (
+            <UpdateProgressFill
+              key={artifact?.update.sha256 ?? info?.sha256}
+              fraction={fraction}
+              animate={!reducedMotion && phase === 'downloading'}
+            />
           ) : (
-            <ActionIcon accessible={false} size={18} color={actionColor} strokeWidth={1.9} />
+            <UpdateActivitySweep />
           )}
-          <Text style={[styles.updateIntegratedActionText, { color: actionColor }]}>{visiblePending || label}</Text>
         </View>
-        {progress ? (
+      ) : null}
+      <View style={styles.updateIntegratedContent}>
+        <View style={styles.updateIntegratedLeft}>
+          <Text style={determinate ? styles.updateProgressPercent : styles.updateStatus}>
+            {determinate ? percentLabel : (stage?.label ?? updateStatus(runtime))}
+          </Text>
+          {amount ? <Text style={styles.updateProgressMeta}>{amount}</Text> : null}
+        </View>
+        {stage ? (
+          <stage.icon accessible={false} size={20} color={theme.accent} strokeWidth={1.8} />
+        ) : (
           <View style={styles.updateIntegratedRight}>
-            {progress.percentLabel ? <Text style={styles.updateProgressPercent}>{progress.percentLabel}</Text> : null}
-            {artifact?.kind !== 'verified' ? <Text style={styles.updateProgressMeta}>{progress.sizeLabel}</Text> : null}
+            <ActionIcon accessible={false} size={17} color={actionColor} strokeWidth={1.9} />
+            <Text style={[styles.updateIntegratedActionText, { color: actionColor }]}>{label}</Text>
           </View>
-        ) : null}
+        )}
       </View>
     </Pressable>
   );
 }
 
-export function MoreUpdatePanel({ runtime }: { runtime: MoreUpdateCapabilities }) {
+export function MoreUpdatePanel({ active = true, runtime }: { active?: boolean; runtime: MoreUpdateCapabilities }) {
   const { styles, theme } = useReaderThemeStyles(createMoreScreenStyles);
   const { artifact, info, phase } = runtime;
   const busy = phase !== 'idle';
@@ -259,9 +320,11 @@ export function MoreUpdatePanel({ runtime }: { runtime: MoreUpdateCapabilities }
             disabled={busy && !checking}
             onPress={runtime.check}
           />
-        ) : null}
+        ) : (
+          <View style={styles.updateCheckSlot} />
+        )}
       </View>
-      {action ? <UpdateDownloadButton runtime={runtime} action={action} /> : null}
+      {action ? <UpdateDownloadButton active={active} runtime={runtime} action={action} /> : null}
       {phase === 'restoring' && !action ? (
         <Text accessibilityLiveRegion="polite" style={styles.meta}>
           正在恢复下载记录

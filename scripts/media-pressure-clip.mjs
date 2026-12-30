@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -52,7 +53,13 @@ export function inspectMediaPressureClip(ffmpeg, file, timeout = 15_000) {
       'rawvideo',
       'pipe:1'
     ],
-    { timeout, windowsHide: true, stdio: 'pipe', maxBuffer: 8 * 1024 * 1024 }
+    {
+      env: unsignedReleaseChildEnv(process.env, {}),
+      timeout,
+      windowsHide: true,
+      stdio: 'pipe',
+      maxBuffer: 8 * 1024 * 1024
+    }
   );
   return mediaPressureClip(luma);
 }
@@ -81,7 +88,13 @@ export function recordMediaPressureEntry({ serial, output, name, timeout = 10_00
       '--output-format=h264',
       '-'
     ],
-    { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout, windowsHide: true },
+    {
+      env: unsignedReleaseChildEnv(process.env, {}),
+      encoding: 'buffer',
+      maxBuffer: 8 * 1024 * 1024,
+      timeout,
+      windowsHide: true
+    },
     (error, stdout) => {
       if (beforeTap === undefined) {
         ready.reject(new Error('Recorder closed before the first video frame'));

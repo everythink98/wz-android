@@ -31,7 +31,7 @@ import {
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { loadTopicDraft, readTopicDraftAndAttempt, saveTopicDraft } from '@/platform/persistence/topicDrafts';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { projectTestAccountSessions, createSiteSessionStates } from '../helpers/accountSessions';
+import { authenticatedReadPlan, projectTestAccountSessions, createSiteSessionStates } from '../helpers/accountSessions';
 import {
   TOPIC_PROOF_SOURCES,
   topicProofBody,
@@ -44,9 +44,7 @@ const lateEditBody = '另一页在旧回执返回前保存的新正文';
 export type TopicProofObservation = {
   ready: boolean;
   route: string;
-  drafts: Partial<
-    Record<TopicCreationSource, { exists: boolean; retained: boolean; empty: boolean; title?: string; body?: string }>
-  >;
+  drafts: Partial<Record<TopicCreationSource, { exists: boolean; retained: boolean; title?: string; body?: string }>>;
   attempts: Partial<Record<TopicCreationSource, string>>;
   writes: number;
   uploads: number;
@@ -56,6 +54,7 @@ export type TopicProofObservation = {
   error?: string;
   edit?: {
     exists: boolean;
+    savedTitle: string;
     title?: string;
     bodyExact: boolean;
     otherDraftRetained: boolean;
@@ -227,15 +226,7 @@ export function TopicCreationFixture({
       requestAccountRecheck: () => {},
       ensureNodeImageApiKey: async () => null,
       getUserAgent: () => 'isolated-topic-proof',
-      getReadPlan: (source, operation) => ({
-        source,
-        operation,
-        state: 'ready',
-        lane: 'authenticated',
-        sessionEpoch: 0,
-        transport: 'managed-session',
-        cacheScope: 'authenticated:0'
-      }),
+      getReadPlan: authenticatedReadPlan(),
       getTopic: async () => {
         throw new Error('No cached topic in this fixture');
       },
@@ -381,8 +372,7 @@ export function TopicCreationFixture({
               exists: Boolean(draft),
               ...(kind === 'inactive-receipt' && site === source ? { title: draft?.title, body: draft?.body } : {}),
               ...((kind === 'pinyin' || kind === 'ubb-roundtrip') && site === source ? { body: draft?.body } : {}),
-              retained: draft?.title === topicProofTitle(site) && draft.body === topicProofBody(site),
-              empty: !draft || (!draft.title && !draft.body)
+              retained: draft?.title === topicProofTitle(site) && draft.body === topicProofBody(site)
             };
             if (attempt) value.attempts[site] = attempt.status;
           }
@@ -393,6 +383,7 @@ export function TopicCreationFixture({
           const other = await loadTopicDraft(source, identity, 'edit:456');
           value.edit = {
             exists: Boolean(draft),
+            savedTitle: editTransport.state.title,
             title: draft?.title,
             bodyExact: (!draft || draft.body === editOriginalBody) && editTransport.state.body === editOriginalBody,
             otherDraftRetained: other?.title === topicProofTitle(source) && other.body === topicProofBody(source),

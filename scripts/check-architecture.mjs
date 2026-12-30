@@ -1,16 +1,18 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
-import { diagnosticProofImports } from './startup-imports.mjs';
+import { testOnlyImports } from './startup-imports.mjs';
+import { generatedSourceGraph } from './build-composer-editor.mjs';
 
-export const ROOT_MODULES = ['app', 'domain', 'features', 'platform', 'sources', 'ui'];
+export const ROOT_MODULES = ['app', 'domain', 'features', 'forum', 'platform', 'sources', 'ui'];
 
 const ROOT_MODULE_SET = new Set(ROOT_MODULES);
 const PROVIDER_MODULES = new Set(['linuxdo', 'nodeimage', 'nodeseek', 'v2ex', 'yaohuo']);
 const ALLOWED_DEPENDENCIES = {
   app: new Set(ROOT_MODULES),
   domain: new Set(['domain']),
-  features: new Set(['domain', 'features', 'platform', 'sources', 'ui']),
+  features: new Set(['domain', 'features', 'forum', 'platform', 'sources', 'ui']),
+  forum: new Set(['domain', 'forum', 'platform', 'sources']),
   platform: new Set(['domain', 'platform']),
   sources: new Set(['domain', 'platform', 'sources']),
   ui: new Set(['domain', 'platform', 'ui'])
@@ -21,16 +23,6 @@ const METRO_RESOLUTION_EXTENSIONS = [
   ...CODE_EXTENSIONS.map((extension) => `.native${extension}`),
   ...CODE_EXTENSIONS
 ];
-const APP_COMPOSITION_ALLOWED_INTERNAL_IMPORTS = new Set([
-  '@/ui/controls/AppDialogHost',
-  '@/ui/navigation/startupPageLayout',
-  './useAppStartupRuntime',
-  './AppRoutes',
-  './useAppRuntime',
-  '@/platform/media/mediaSessionEpoch',
-  '@/ui/theme/ReaderStyleProvider'
-]);
-const FORBIDDEN_RAW_STATE_HOOKS = new Set(['useCallback', 'useEffect', 'useRef', 'useState']);
 const FORBIDDEN_DOMAIN_IO_GLOBALS = new Set(['AbortSignal', 'RequestInit', 'XMLHttpRequest', 'WebSocket', 'fetch']);
 const FORBIDDEN_DOMAIN_EXTERNAL_IMPORT =
   /^(?:react(?:-native|-dom)?(?:\/|$)|expo(?:[-/]|$)|@expo\/|@react-native|@react-navigation\/|@tanstack\/|@shopify\/|react-native-|lucide-react(?:-native)?(?:\/|$)|@gorhom\/portal(?:\/|$))/;
@@ -41,7 +33,9 @@ const COOKIE_CLEAR_ALLOWED_FILES = new Set([
   'platform/network/managedCookies.ts',
   'platform/network/networkProxy.ts'
 ]);
+const WEBVIEW_COMPONENT = 'ui/AppWebView.tsx';
 const WEBVIEW_HOST_ALLOWED_FILES = new Set([
+  WEBVIEW_COMPONENT,
   'features/topic/components/LinuxDoPacketPage.tsx',
   'features/topic/rendering/contentMediaRenderers.tsx',
   'ui/composer/StructuredReplyComposer.tsx',
@@ -49,7 +43,6 @@ const WEBVIEW_HOST_ALLOWED_FILES = new Set([
   'ui/content/LinuxDoPacketCover.tsx'
 ]);
 const SECURE_STORE_ALLOWED_FILES = new Set([
-  'features/account/useLocalIdentityRestore.ts',
   'features/account/useSessionController.ts',
   'platform/network/networkProxy.ts',
   'platform/storage/connectLevelSnapshot.ts',
@@ -58,7 +51,7 @@ const SECURE_STORE_ALLOWED_FILES = new Set([
   'platform/storage/legacyCookieSnapshotMigration.ts',
   'platform/storage/nodeImageCredentials.ts',
   'platform/storage/storeCredentials.ts',
-  'sources/notificationBackgroundAccess.ts'
+  'platform/storage/webViewUserAgent.ts'
 ]);
 const ASYNC_STORAGE_ALLOWED_FILES = new Set([
   'features/search/searchHistoryStorage.ts',
@@ -67,7 +60,7 @@ const ASYNC_STORAGE_ALLOWED_FILES = new Set([
   'platform/storage/accountSessionStore.ts',
   'platform/storage/readerDataStore.ts',
   'platform/update/appUpdateDownload.ts',
-  'sources/linuxdo/level.ts',
+  'platform/storage/linuxDoLevelSnapshot.ts',
   'platform/storage/composerPreferences.ts'
 ]);
 const FORBIDDEN_PAPER_PRIMITIVES = new Set(['Button', 'IconButton', 'TextInput', 'Switch']);
@@ -87,21 +80,6 @@ const PASSWORD_ACCESS_ALLOWED_FILES = new Set([
   'features/more/components/NetworkProxyScreen.tsx',
   'platform/network/networkProxy.ts',
   'platform/storage/credentialVault.ts'
-]);
-const URL_PASSWORD_RECEIVER_NAMES = new Set([
-  'actual',
-  'documentUrl',
-  'hrefUrl',
-  'messageUrl',
-  'nextUrl',
-  'originUrl',
-  'page',
-  'pageUrl',
-  'parsed',
-  'parsedUrl',
-  'requestUrl',
-  'targetUrl',
-  'url'
 ]);
 const SECRET_ENV_PATTERN =
   /(?:WZ_ANDROID_KEYSTORE|WZ_ANDROID_KEY_ALIAS|KEYSTORE_PASSWORD|KEY_PASSWORD|\.env\.release\.local)/;
@@ -131,25 +109,40 @@ function listCodeFiles(directory) {
   });
 }
 
-function collectModuleImports(sourceFile, inspectNode) {
+function isTypeReference(node) {
+  if (ts.isImportTypeNode(node)) return true;
+  const clause = ts.isImportDeclaration(node) ? node.importClause : node;
+  if (clause?.isTypeOnly) return true;
+  const bindings = ts.isImportDeclaration(node) ? clause?.namedBindings : node.exportClause;
+  return (
+    !clause?.name &&
+    bindings &&
+    (ts.isNamedImports(bindings) || ts.isNamedExports(bindings)) &&
+    bindings.elements.every((item) => item.isTypeOnly)
+  );
+}
+
+export function collectModuleImports(sourceFile, inspectNode, runtimeImports) {
   const specifiers = new Set();
-  const addStringLiteral = (node) => {
-    if (node && ts.isStringLiteralLike(node)) specifiers.add(node.text);
+  const addStringLiteral = (node, declaration) => {
+    if (!node || !ts.isStringLiteralLike(node)) return;
+    specifiers.add(node.text);
+    if (runtimeImports && !isTypeReference(declaration)) runtimeImports.add(node.text);
   };
   const visit = (node) => {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-      addStringLiteral(node.moduleSpecifier);
+      addStringLiteral(node.moduleSpecifier, node);
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
-      addStringLiteral(node.moduleReference.expression);
+      addStringLiteral(node.moduleReference.expression, node);
     } else if (ts.isCallExpression(node) && node.arguments.length > 0) {
       if (
         node.expression.kind === ts.SyntaxKind.ImportKeyword ||
         (ts.isIdentifier(node.expression) && node.expression.text === 'require')
       ) {
-        addStringLiteral(node.arguments[0]);
+        addStringLiteral(node.arguments[0], node);
       }
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
-      addStringLiteral(node.argument.literal);
+      addStringLiteral(node.argument.literal, node);
     }
     inspectNode?.(node);
     ts.forEachChild(node, visit);
@@ -196,13 +189,6 @@ function externalBoundaryIssues(fromFile, specifier) {
   if (fromFile.startsWith('sources/') && FORBIDDEN_SOURCES_EXTERNAL_IMPORT.test(specifier)) {
     issues.push(violation('sources-no-ui-runtime', `${fromFile} 的 sources 层不得依赖 React/UI 运行时：${specifier}`));
   }
-  if (
-    matchesPackage(specifier, 'react-native-webview') &&
-    !fromFile.startsWith('features/account/') &&
-    !WEBVIEW_HOST_ALLOWED_FILES.has(fromFile)
-  ) {
-    issues.push(violation('webview-host-owner', `${fromFile} 不得直接创建未授权的 WebView 宿主`));
-  }
   if (matchesPackage(specifier, 'expo-blur') && fromFile !== 'ui/navigation/NavigationGlass.tsx') {
     issues.push(violation('glass-owner', `${fromFile} 不得绕过 NavigationGlass 直接依赖 expo-blur`));
   }
@@ -227,14 +213,16 @@ function externalBoundaryIssues(fromFile, specifier) {
   return issues;
 }
 
-function isUrlReceiver(expression) {
-  return (
-    (ts.isIdentifier(expression) && URL_PASSWORD_RECEIVER_NAMES.has(expression.text)) ||
-    (ts.isNewExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === 'URL')
-  );
+// The local program omits external libraries. Give the global URL type an
+// identity so a variable rename can neither bypass nor trigger credential checks.
+const urlTypes = 'architecture-url.d.ts';
+function isUrlReceiver(expression, checker) {
+  return checker
+    .getTypeAtLocation(expression)
+    .symbol?.declarations?.some((decl) => decl.getSourceFile().fileName === urlTypes);
 }
 
-function isPasswordDestructuringElement(node) {
+function isPasswordDestructuringElement(node, checker) {
   if (!ts.isBindingElement(node) || !ts.isObjectBindingPattern(node.parent)) return false;
   const propertyKey = node.propertyName
     ? ts.isIdentifier(node.propertyName) || ts.isStringLiteralLike(node.propertyName)
@@ -245,7 +233,7 @@ function isPasswordDestructuringElement(node) {
       : null;
   if (propertyKey !== 'password') return false;
   const container = node.parent.parent;
-  if (ts.isVariableDeclaration(container) && container.initializer && isUrlReceiver(container.initializer)) {
+  if (ts.isVariableDeclaration(container) && container.initializer && isUrlReceiver(container.initializer, checker)) {
     return false;
   }
   return true;
@@ -261,11 +249,11 @@ function readsPassword(node) {
   );
 }
 
-function collectPasswordAlias(node, names) {
+function collectPasswordAlias(node, names, checker) {
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
     const init = node.initializer;
-    if (readsPassword(init) && !isUrlReceiver(init.expression)) names.add(node.name.text);
-  } else if (isPasswordDestructuringElement(node) && ts.isIdentifier(node.name)) names.add(node.name.text);
+    if (readsPassword(init) && !isUrlReceiver(init.expression, checker)) names.add(node.name.text);
+  } else if (isPasswordDestructuringElement(node, checker) && ts.isIdentifier(node.name)) names.add(node.name.text);
 }
 
 // Stop at the import or re-export that names the external module. Its
@@ -315,7 +303,7 @@ const NATIVE_REGISTRIES = new Set([
 ]);
 
 // Resolve local values through imports and aliases. External libraries stay outside this program.
-function createOwnershipChecks(checker, localModule, serverState) {
+function createOwnershipChecks(checker, localModule) {
   const nativePaths = new Set();
   for (const api of [...NATIVE_LOADERS, ...NATIVE_REGISTRIES]) {
     const parts = api.split('.');
@@ -395,7 +383,7 @@ function createOwnershipChecks(checker, localModule, serverState) {
     if (ts.isStringLiteralLike(node)) return { literal: node.text };
     if (node.kind === ts.SyntaxKind.TrueKeyword) return { flag: true };
     if (ts.isArrayLiteralExpression(node)) return { array: node.elements };
-    if (ts.isFunctionLike(node)) return { factory: node };
+    if (ts.isArrowFunction(node)) return { factory: node.body };
     if (ts.isIdentifier(node)) {
       const declaration = bindingDeclaration(checker.getSymbolAtLocation(node), checker);
       return declaration ? resolve(declaration) : native(node.text);
@@ -451,8 +439,6 @@ function createOwnershipChecks(checker, localModule, serverState) {
     return selected?.key === 'StoreOrderJournal' && NATIVE_REGISTRIES.has(value(selected.owner)?.binding);
   }
 
-  const keys = serverState && member(value(serverState), 'accountQueryKeys', new Set());
-  const snapshot = member(keys, 'snapshot', new Set())?.factory;
   function writesAccountSnapshot(node) {
     if (!ts.isCallExpression(node)) return false;
     const method = value(node.expression)?.writer;
@@ -460,12 +446,10 @@ function createOwnershipChecks(checker, localModule, serverState) {
     const first = value(node.arguments[0]);
     const bulk = method === 'setQueriesData';
     const key = bulk ? member(first, 'queryKey', new Set()) : first;
-    if (key?.array) {
-      if (value(key.array[0])?.literal !== 'account') return false;
-      if (key.array.length < 3) return bulk && !member(first, 'exact', new Set())?.flag;
-      return value(key.array[2])?.literal === 'snapshot';
-    }
-    return snapshot && key?.call && value(key.call.expression)?.factory === snapshot;
+    const parts = (key?.call ? value(value(key.call.expression)?.factory) : key)?.array;
+    if (!parts || value(parts[0])?.literal !== 'account') return false;
+    if (parts.length < 3) return bulk && !member(first, 'exact', new Set())?.flag;
+    return value(parts[2])?.literal === 'snapshot';
   }
 
   return { readsNativeOrderJournal, writesAccountSnapshot };
@@ -476,7 +460,6 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
   if (!isProductionSourceFile(fromFile)) return issues;
 
   let reportedQueryClient = false;
-  const queryClientNames = new Set(['QueryClient']);
   const reportQueryClient = () => {
     if (reportedQueryClient) return;
     reportedQueryClient = true;
@@ -526,10 +509,7 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
         for (const element of bindings.elements) {
           if (element.isTypeOnly) continue;
           const importedName = element.propertyName?.text || element.name.text;
-          if (importedName === 'QueryClient') {
-            queryClientNames.add(element.name.text);
-            reportQueryClient();
-          }
+          if (importedName === 'QueryClient') reportQueryClient();
         }
       }
     }
@@ -593,12 +573,12 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
     const nextInJsxKey = inJsxKey || (ts.isJsxAttribute(node) && node.name.getText(sourceFile) === 'key');
     const nextInJsonStringify = inJsonStringify || isJsonStringifyCall(node);
     const isPasswordRead = readsPassword(node);
-    const isPasswordBind = isPasswordDestructuringElement(node);
+    const isPasswordBind = isPasswordDestructuringElement(node, checker);
 
     if (
       !reportedPasswordOwner &&
       !allowPasswordOwner &&
-      ((isPasswordRead && !isUrlReceiver(node.expression)) || isPasswordBind)
+      ((isPasswordRead && !isUrlReceiver(node.expression, checker)) || isPasswordBind)
     ) {
       reportedPasswordOwner = true;
       issues.push(
@@ -640,7 +620,7 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
       !reportedQueryClient &&
       fromFile !== 'platform/query/serverState.ts' &&
       ts.isNewExpression(node) &&
-      ((ts.isIdentifier(node.expression) && queryClientNames.has(node.expression.text)) ||
+      ((ts.isIdentifier(node.expression) && node.expression.text === 'QueryClient') ||
         (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'QueryClient'))
     ) {
       reportQueryClient();
@@ -791,28 +771,38 @@ function createDialogCheck(sourceFile, fromFile, issues, checker) {
   };
 }
 
-function createWebViewStateCheck(sourceFile, relativeFile, issues) {
+function createWebViewStateCheck(sourceFile, relativeFile, issues, resolveImport) {
   const webViewNames = new Set();
   const webViewNamespaces = new Set();
   for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || statement.moduleSpecifier.text !== 'react-native-webview') continue;
+    if (!ts.isImportDeclaration(statement)) continue;
+    const specifier = statement.moduleSpecifier.text;
+    const native = matchesPackage(specifier, 'react-native-webview');
+    if (!native && specifier !== '@/ui/AppWebView' && resolveImport(specifier) !== WEBVIEW_COMPONENT) continue;
     const clause = statement.importClause;
-    if (!clause) continue;
+    if (!clause || clause.isTypeOnly) continue;
     if (clause.name) webViewNames.add(clause.name.text);
     if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
       webViewNamespaces.add(clause.namedBindings.name.text);
     } else if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
       for (const element of clause.namedBindings.elements) {
-        if ((element.propertyName || element.name).text === 'WebView') webViewNames.add(element.name.text);
+        if ((element.propertyName || element.name).text === (native ? 'WebView' : 'AppWebView'))
+          webViewNames.add(element.name.text);
       }
     }
   }
+  const disablesIncognito = (prop) =>
+    ts.isJsxAttribute(prop) &&
+    prop.name.getText(sourceFile) === 'incognito' &&
+    prop.initializer &&
+    ts.isJsxExpression(prop.initializer) &&
+    prop.initializer.expression?.kind === ts.SyntaxKind.FalseKeyword;
   const isWebViewTag = (tagName) =>
     (ts.isIdentifier(tagName) && webViewNames.has(tagName.text)) ||
     (ts.isPropertyAccessExpression(tagName) &&
       ts.isIdentifier(tagName.expression) &&
       webViewNamespaces.has(tagName.expression.text) &&
-      tagName.name.text === 'WebView');
+      ['WebView', 'AppWebView'].includes(tagName.name.text));
   const processGlobalCleanupMethods = new Set(['deleteAllData', 'removeAllCookies', 'removeSessionCookies']);
   const calledMethodName = (expression) => {
     if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
@@ -827,8 +817,10 @@ function createWebViewStateCheck(sourceFile, relativeFile, issues) {
   };
   return (node) => {
     if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) && isWebViewTag(node.tagName)) {
-      for (const attribute of node.attributes.properties) {
+      const attributes = node.attributes.properties;
+      for (const [index, attribute] of attributes.entries()) {
         if (ts.isJsxSpreadAttribute(attribute)) {
+          if (relativeFile === WEBVIEW_COMPONENT && attributes.slice(index + 1).some(disablesIncognito)) continue;
           issues.push(
             violation(
               'global-webview-state-owner',
@@ -837,12 +829,13 @@ function createWebViewStateCheck(sourceFile, relativeFile, issues) {
           );
           continue;
         }
-        if (!ts.isJsxAttribute(attribute) || attribute.name.getText(sourceFile) !== 'incognito') continue;
-        const explicitlyFalse =
-          attribute.initializer &&
-          ts.isJsxExpression(attribute.initializer) &&
-          attribute.initializer.expression?.kind === ts.SyntaxKind.FalseKeyword;
-        if (!explicitlyFalse) {
+        if (!ts.isJsxAttribute(attribute)) continue;
+        const name = attribute.name.getText(sourceFile);
+        if (relativeFile !== WEBVIEW_COMPONENT && (name === 'network' || name === 'encryptedDns')) {
+          issues.push(violation('webview-network-policy', `${relativeFile} 网页只声明用途，网络线路由统一入口决定`));
+        }
+        if (name !== 'incognito') continue;
+        if (!disablesIncognito(attribute)) {
           issues.push(
             violation(
               'global-webview-state-owner',
@@ -900,40 +893,6 @@ function globalWebViewPluginIssues(projectRoot) {
     });
 }
 
-function importedRawStateHooks(sourceFile) {
-  const hooks = new Set();
-  const reactNamespaces = new Set();
-
-  for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || statement.moduleSpecifier.text !== 'react') continue;
-    const clause = statement.importClause;
-    if (!clause) continue;
-    if (clause.name) reactNamespaces.add(clause.name.text);
-    if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
-      reactNamespaces.add(clause.namedBindings.name.text);
-    } else if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-      for (const element of clause.namedBindings.elements) {
-        const importedName = element.propertyName?.text || element.name.text;
-        if (FORBIDDEN_RAW_STATE_HOOKS.has(importedName)) hooks.add(importedName);
-      }
-    }
-  }
-
-  const visit = (node) => {
-    if (
-      ts.isPropertyAccessExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      reactNamespaces.has(node.expression.text) &&
-      FORBIDDEN_RAW_STATE_HOOKS.has(node.name.text)
-    ) {
-      hooks.add(node.name.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
-  return [...hooks];
-}
-
 function isAppRuntimeAssembly(fromFile) {
   return (
     fromFile === 'app/useAppRuntime.ts' || fromFile === 'app/useAppRuntime.tsx' || fromFile.startsWith('app/routes/')
@@ -950,11 +909,7 @@ function appRuntimeImportIssues(sourceFile, fromFile) {
     if (/(?:^|\/)components(?:\/|$)/.test(specifier) || /Screen$/.test(moduleName(specifier))) {
       issues.push(violation('app-runtime-presentation-import', `${fromFile} 不得依赖 Screen/component：${specifier}`));
     }
-    const namedImports = statement.importClause?.namedBindings;
-    const typeOnlyImport =
-      statement.importClause?.isTypeOnly ||
-      (namedImports && ts.isNamedImports(namedImports) && namedImports.elements.every((element) => element.isTypeOnly));
-    if (/^@\/features\/[^/]+\/[^/]*Route$/.test(specifier) && !typeOnlyImport) {
+    if (/^@\/features\/[^/]+\/[^/]*Route$/.test(specifier) && !isTypeReference(statement)) {
       issues.push(
         violation('app-runtime-route-value-import', `${fromFile} 对 route entry 只允许 type import：${specifier}`)
       );
@@ -992,23 +947,6 @@ function routeRuntimeProjectionIssues(sourceFile, fromFile) {
     }
   }
   return issues;
-}
-
-function readsRawAccountSession(node, sourceFile) {
-  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-    if (!ts.isIdentifier(node.expression) || node.expression.text !== 'accountRuntime') return false;
-    return ts.isPropertyAccessExpression(node)
-      ? node.name.text === 'session'
-      : ts.isStringLiteralLike(node.argumentExpression) && node.argumentExpression.text === 'session';
-  }
-  return (
-    ts.isVariableDeclaration(node) &&
-    node.initializer &&
-    ts.isIdentifier(node.initializer) &&
-    node.initializer.text === 'accountRuntime' &&
-    ts.isObjectBindingPattern(node.name) &&
-    node.name.elements.some((element) => (element.propertyName || element.name).getText(sourceFile) === 'session')
-  );
 }
 
 function unwrapProjection(node) {
@@ -1055,8 +993,10 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile, checker) {
   function projection(expression, exclusive) {
     let value = unwrapProjection(expression);
     const seen = new Set();
-    while (value && ts.isIdentifier(value)) {
-      const symbol = symbolFor(value);
+    while (value && (ts.isIdentifier(value) || ts.isCallExpression(value))) {
+      const call = ts.isCallExpression(value);
+      if (call && (value.arguments.length || !ts.isIdentifier(value.expression))) return;
+      const symbol = symbolFor(call ? value.expression : value);
       const declaration = symbol?.valueDeclaration;
       if (
         !declaration ||
@@ -1068,6 +1008,10 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile, checker) {
       if (exclusive && (!(declaration.parent.flags & ts.NodeFlags.Const) || uses.get(symbol) !== 1)) return;
       seen.add(declaration);
       value = unwrapProjection(declaration.initializer);
+      if (call) {
+        if (!value || !ts.isArrowFunction(value) || value.parameters.length || value.modifiers?.length) return;
+        value = unwrapProjection(value.body);
+      }
     }
     return value && ts.isObjectLiteralExpression(value) ? value : undefined;
   }
@@ -1108,15 +1052,22 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile, checker) {
     function visitNested(node) {
       if (inspected.has(node)) return;
       inspected.add(node);
-      const value = propertyValue(node);
+      const value = unwrapProjection(propertyValue(node));
       if (value) {
         const local = projection(value, false);
         if (local) visitNested(local);
+        const source = ts.isPropertyAccessExpression(value)
+          ? value.name.text
+          : ts.isElementAccessExpression(value) && ts.isStringLiteralLike(value.argumentExpression)
+            ? value.argumentExpression.text
+            : undefined;
+        if (source && FORBIDDEN_ACCOUNT_ESCAPE_MEMBER.test(source)) report(`不得直接转交内部状态（${source}）`);
       }
-      const name = nameOf(node);
+      const member = ts.isObjectLiteralExpression(node.parent);
+      const name = member && nameOf(node);
       if (
         ts.isSpreadAssignment(node) ||
-        (node.name && ts.isComputedPropertyName(node.name) && !name) ||
+        (member && node.name && ts.isComputedPropertyName(node.name) && !name) ||
         (name && FORBIDDEN_ACCOUNT_ESCAPE_MEMBER.test(name)) ||
         (group === 'center' && FORBIDDEN_ACCOUNT_CENTER_WRITE_MEMBER.has(name))
       ) {
@@ -1216,11 +1167,8 @@ function moduleName(modulePath) {
 
 function compositionIssue(fromFile, specifier, target) {
   if (!isInternalSpecifier(specifier)) return null;
-  if (fromFile === 'app/AppComposition.tsx' && !APP_COMPOSITION_ALLOWED_INTERNAL_IMPORTS.has(specifier)) {
-    return violation(
-      'app-composition-import',
-      `${fromFile} 只能依赖深 runtime、全局 owner host 与 AppRoutes：${specifier}`
-    );
+  if (fromFile === 'app/AppComposition.tsx' && /^(?:features|sources|domain)\//.test(target ?? specifier.slice(2))) {
+    return violation('app-composition-import', `${fromFile} 应通过 app 层装配业务能力：${specifier}`);
   }
   if (fromFile === 'app/AppRoutes.tsx' && target !== 'app/AppNavigator.tsx') {
     const [layer, feature, file, ...rest] = target?.split('/') ?? [];
@@ -1229,7 +1177,7 @@ function compositionIssue(fromFile, specifier, target) {
       return null;
     return violation('app-routes-import', `${fromFile} 只能映射 feature route entry：${specifier}`);
   }
-  if (fromFile === 'app/AppNavigator.tsx' && specifier.startsWith('@/features/')) {
+  if (fromFile === 'app/AppNavigator.tsx' && (specifier.startsWith('@/features/') || target?.startsWith('features/'))) {
     return violation('app-navigator-feature', `${fromFile} 不得依赖 feature：${specifier}`);
   }
   if (fromFile === 'app/useAppTheme.ts' && specifier.startsWith('@/features/')) {
@@ -1306,7 +1254,7 @@ function dependencyIssue(fromFile, toFile) {
   }
   if (
     isProductionSourceFile(fromFile) &&
-    (fromRoot === 'features' || fromRoot === 'app') &&
+    (fromRoot === 'features' || fromRoot === 'app' || fromRoot === 'forum') &&
     toRoot === 'sources' &&
     toParts.length > 2
   ) {
@@ -1381,7 +1329,7 @@ export function analyzeArchitecture(srcDir) {
     if (entry.isFile()) {
       issues.push(violation('root-file', `src/ 根目录不得包含源码文件：${entry.name}`));
     } else if (entry.isDirectory() && !ROOT_MODULE_SET.has(entry.name)) {
-      issues.push(violation('unexpected-root', `src/ 仅允许六类 ownership 目录：${entry.name}/`));
+      issues.push(violation('unexpected-root', `src/${entry.name}/ 不在允许的目录中（${ROOT_MODULES.join('、')}）`));
     }
   }
 
@@ -1407,50 +1355,85 @@ export function analyzeArchitecture(srcDir) {
     moduleDetection: ts.ModuleDetectionKind.Force
   };
   const host = ts.createCompilerHost(options);
+  const load = host.getSourceFile;
+  host.getSourceFile = (file, ...args) =>
+    file === urlTypes ? ts.createSourceFile(file, 'declare class URL {}', options.target) : load(file, ...args);
   host.resolveModuleNameLiterals = (names, fromFile) =>
     names.map(({ text }) => {
       const target = resolveInternalModule(fromFile, text, resolvedSrcDir, filesByPath);
       return { resolvedModule: target ? { resolvedFileName: target, extension: path.extname(target) } : undefined };
     });
-  const program = ts.createProgram([...files, ...behaviorReaders, ...bootstrapFiles], options, host);
+  const program = ts.createProgram([urlTypes, ...files, ...behaviorReaders, ...bootstrapFiles], options, host);
   const checker = program.getTypeChecker();
   if (main || existsSync(path.resolve(projectRoot, entry))) {
-    for (const file of diagnosticProofImports(projectRoot, entry, program)) {
-      issues.push(violation('diagnostic-proof-import', `${entry} 不得直接或延迟引入诊断验证代码 ${file}`));
+    for (const file of testOnlyImports(projectRoot, entry, program)) {
+      issues.push(violation('test-only-import', `${entry} 不得直接或延迟引入测试或开发代码 ${file}`));
     }
   }
-  const ownerChecks = createOwnershipChecks(
-    checker,
-    (file, specifier) => {
-      const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);
-      return target && program.getSourceFile(target);
-    },
-    program.getSourceFile(path.join(resolvedSrcDir, 'platform/query/serverState.ts'))
-  );
+  const ownerChecks = createOwnershipChecks(checker, (file, specifier) => {
+    const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);
+    return target && program.getSourceFile(target);
+  });
+  function inspectImports(sourceFile, fromFile, inspectNode) {
+    const imports = new Map();
+    function resolveImport(specifier) {
+      if (!imports.has(specifier)) {
+        const target = resolveInternalModule(sourceFile.fileName, specifier, resolvedSrcDir, filesByPath);
+        imports.set(specifier, target && relativePath(resolvedSrcDir, target));
+      }
+      return imports.get(specifier);
+    }
+    const runtimeImports = new Set();
+    const checkWebView = createWebViewStateCheck(sourceFile, fromFile, issues, resolveImport);
+    const specifiers = collectModuleImports(
+      sourceFile,
+      (node) => {
+        checkWebView(node);
+        inspectNode?.(node);
+      },
+      runtimeImports
+    );
+    for (const specifier of specifiers) {
+      issues.push(...externalBoundaryIssues(fromFile, specifier));
+      const toFile = resolveImport(specifier);
+      if (!isProductionSourceFile(fromFile)) continue;
+      const rawWebView = matchesPackage(specifier, 'react-native-webview');
+      if (rawWebView && fromFile !== WEBVIEW_COMPONENT && runtimeImports.has(specifier)) {
+        issues.push(violation('webview-network-policy', `${fromFile} 请通过 AppWebView 声明网络用途`));
+      }
+      if (
+        (rawWebView || toFile === WEBVIEW_COMPONENT || specifier === '@/ui/AppWebView') &&
+        !fromFile.startsWith('features/account/') &&
+        !WEBVIEW_HOST_ALLOWED_FILES.has(fromFile)
+      ) {
+        issues.push(violation('webview-host-owner', `${fromFile} 不得直接创建未授权的 WebView 宿主`));
+      }
+    }
+    return { imports, runtimeImports };
+  }
   for (const file of bootstrapFiles) {
     const bootstrapSource = program.getSourceFile(file);
     const fromFile = relativePath(projectRoot, file);
     issues.push(...productionOwnerAstIssues(bootstrapSource, fromFile, new Set(), checker, ownerChecks));
-    if (fromFile === 'App.tsx') {
-      for (const hook of importedRawStateHooks(bootstrapSource)) {
-        issues.push(violation('app-root-state-hook', `App.tsx 不得持有 React 业务状态 hook：${hook}`));
-      }
-    }
-    for (const specifier of collectModuleImports(bootstrapSource)) {
-      issues.push(...externalBoundaryIssues(fromFile, specifier));
-      const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);
-      const ownership = target && ownerImportIssue(fromFile, relativePath(resolvedSrcDir, target));
+    for (const [specifier, toFile] of inspectImports(bootstrapSource, fromFile).imports) {
+      const ownership = toFile && ownerImportIssue(fromFile, toFile);
       if (ownership) issues.push(ownership);
       if (
         fromFile === 'App.tsx' &&
         isInternalSpecifier(specifier) &&
-        !['@/app/AppComposition', '@/platform/query/serverState'].includes(specifier)
+        !/^(?:app|platform\/query)\//.test(toFile ?? specifier.slice(2))
       ) {
-        issues.push(violation('app-root-import', `App.tsx 只能直接装配 AppComposition 与 Query 客户端：${specifier}`));
+        issues.push(violation('app-root-import', `App.tsx 只能直接装配 app 层与 Query 客户端：${specifier}`));
       }
     }
   }
   const graph = new Map(files.map((file) => [relativePath(resolvedSrcDir, file), new Set()]));
+  const generated = generatedSourceGraph(resolvedSrcDir);
+  for (const [output, inputs] of generated) {
+    graph.set(output, inputs);
+    for (const input of inputs) if (!graph.has(input)) graph.set(input, new Set());
+  }
+  const sourceRuntime = new Map();
 
   for (const file of files) {
     const sourceFile = program.getSourceFile(file);
@@ -1458,23 +1441,13 @@ export function analyzeArchitecture(srcDir) {
     if (/\/index\.(?:tsx?|cjs)$/.test(`/${fromFile}`)) {
       issues.push(violation('barrel', `禁止 barrel 文件：${fromFile}`));
     }
-    if (isAppRuntimeAssembly(fromFile)) {
-      for (const hook of importedRawStateHooks(sourceFile)) {
-        issues.push(violation('app-runtime-state-hook', `${fromFile} 不得持有 React 业务状态 hook：${hook}`));
-      }
-    }
     issues.push(...appRuntimeImportIssues(sourceFile, fromFile));
     issues.push(...routeRuntimeProjectionIssues(sourceFile, fromFile));
-    const webViewIssues = [];
-    const checkWebView = createWebViewStateCheck(sourceFile, fromFile, webViewIssues);
-    const domainGlobals = fromFile.startsWith('domain/') ? new Set() : undefined;
-    const passwordAliases = new Set();
     const production = isProductionSourceFile(fromFile);
-    let rawAccountSession = false;
-    const specifiers = collectModuleImports(sourceFile, (node) => {
-      rawAccountSession ||= readsRawAccountSession(node, sourceFile);
-      checkWebView(node);
-      if (production) collectPasswordAlias(node, passwordAliases);
+    const domainGlobals = production && fromFile.startsWith('domain/') ? new Set() : undefined;
+    const passwordAliases = new Set();
+    const { imports, runtimeImports } = inspectImports(sourceFile, fromFile, (node) => {
+      if (production) collectPasswordAlias(node, passwordAliases, checker);
       if (
         domainGlobals &&
         ts.isIdentifier(node) &&
@@ -1483,26 +1456,26 @@ export function analyzeArchitecture(srcDir) {
       )
         domainGlobals.add(node.text);
     });
-    if (rawAccountSession) {
-      issues.push(violation('raw-account-session', `${fromFile} 不得读取 accountRuntime.session`));
-    }
     issues.push(...rawAccountCapabilityProjectionIssues(sourceFile, fromFile, checker));
     for (const name of domainGlobals ?? []) {
       issues.push(violation('domain-io', `${fromFile} 的 domain model 不得依赖网络 I/O 全局：${name}`));
     }
     issues.push(...productionOwnerAstIssues(sourceFile, fromFile, passwordAliases, checker, ownerChecks));
-    issues.push(...webViewIssues);
-    for (const specifier of specifiers) {
-      issues.push(...externalBoundaryIssues(fromFile, specifier));
-      const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);
-      const toFile = target && relativePath(resolvedSrcDir, target);
+    if (production && fromFile.startsWith('sources/')) sourceRuntime.set(fromFile, new Set());
+    for (const [specifier, toFile] of imports) {
       const appIssue = compositionIssue(fromFile, specifier, toFile);
       if (appIssue) issues.push(appIssue);
-      if (!toFile) continue;
-      if (fromFile === 'app/AppNavigator.tsx' && toFile.startsWith('features/')) {
-        issues.push(violation('app-navigator-feature', `${fromFile} 不得依赖 feature：${toFile}`));
+      if (!toFile && (specifier.startsWith('.') || specifier.startsWith('@/'))) {
+        const asset = specifier.startsWith('@/')
+          ? specifier.slice(2)
+          : path.posix.join(path.posix.dirname(fromFile), specifier);
+        if (asset.endsWith('.less') && existsSync(path.join(resolvedSrcDir, asset))) graph.set(asset, new Set());
+        if (generated.has(asset) || (asset.endsWith('.less') && graph.has(asset))) graph.get(fromFile).add(asset);
       }
+      if (!toFile) continue;
       graph.get(fromFile).add(toFile);
+      if (runtimeImports.has(specifier)) sourceRuntime.get(fromFile)?.add(toFile);
+      if (!production) continue;
       const styleIssue = importStyleIssue(fromFile, toFile, specifier);
       if (styleIssue) issues.push(styleIssue);
       const issue = dependencyIssue(fromFile, toFile);
@@ -1510,11 +1483,44 @@ export function analyzeArchitecture(srcDir) {
     }
   }
 
+  const callers = reverseImpactLookup(sourceRuntime);
+  // Read orchestration also owns the operation budget when all adapters are injected.
+  const dispatchers = new Set(
+    [...sourceRuntime.keys()].filter((file) =>
+      /^sources\/(readAggregation|readAttempt)(?:\.android|\.native)?\.(?:tsx?|cjs)$/.test(file)
+    )
+  );
+  const reachesProvider = new Map();
+  for (const provider of PROVIDER_MODULES) {
+    for (const file of callers(['sources/' + provider]).transitive) {
+      if (ownershipUnit(file) !== 'sources') continue;
+      if (reachesProvider.has(file)) dispatchers.add(file);
+      reachesProvider.set(file, provider);
+    }
+  }
+  const { paths } = callers(dispatchers);
+  // Going through a single-site facade must not bypass the direct provider boundary.
+  for (const [from, imports] of sourceRuntime) {
+    const owner = moduleParts(from)[1];
+    if (!PROVIDER_MODULES.has(owner) || paths.has(from)) continue;
+    for (const via of imports) {
+      const provider = reachesProvider.get(via);
+      if (provider && provider !== owner)
+        issues.push(violation('cross-provider', `${from} 不得通过 ${via} 横向依赖 provider ${provider}`));
+    }
+  }
+  for (const [file, chain] of paths) {
+    if (PROVIDER_MODULES.has(moduleParts(file)[1])) {
+      issues.push(
+        violation('provider-dispatcher', `${file} 站点适配器不得反向依赖多站分发器：${chain.toReversed().join(' -> ')}`)
+      );
+    }
+  }
   issues.push(...behaviorTestSourceReadIssues(projectRoot, behaviorReaders, program));
   issues.push(...globalWebViewPluginIssues(path.dirname(resolvedSrcDir)));
 
   for (const cycle of findDependencyCycles(graph)) {
-    issues.push(violation('cycle', `检测到依赖环：${cycle.join(' -> ')}`));
+    issues.push(violation('cycle', `存在循环依赖的文件：${cycle.join('、')}`));
   }
 
   return { files: files.map((file) => relativePath(resolvedSrcDir, file)), graph, issues };

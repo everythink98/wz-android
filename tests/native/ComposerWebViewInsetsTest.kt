@@ -25,7 +25,14 @@ class ComposerWebViewInsetsTest {
         val wrapper = FrameLayout(context)
         val child = View(context)
         wrapper.addView(child)
-        var received = WindowInsetsCompat.CONSUMED
+        var received: WindowInsetsCompat? = null
+        fun assertDelivered(expectedIme: Int) {
+            val insets = checkNotNull(received) { "Insets did not reach the WebView" }
+            assertEquals(expectedIme, insets.getInsets(WindowInsetsCompat.Type.ime()).bottom)
+            assertEquals(24, insets.getInsets(WindowInsetsCompat.Type.statusBars()).top)
+            assertFalse(insets.isConsumed)
+            received = null
+        }
         ViewCompat.setOnApplyWindowInsetsListener(child) { _, insets -> received = insets; insets }
         val original = WindowInsetsCompat.Builder()
             .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, 336))
@@ -38,21 +45,18 @@ class ComposerWebViewInsetsTest {
             }
         })
         RNCWebViewWrapper.setAutomaticallyAdjustContentInsets(wrapper, false)
-        wrapper.dispatchApplyWindowInsets(original.toWindowInsets()!!)
-        assertEquals(0, received.getInsets(WindowInsetsCompat.Type.ime()).bottom)
-        assertEquals(24, received.getInsets(WindowInsetsCompat.Type.statusBars()).top)
-        assertFalse(received.isConsumed)
-        assertEquals(336, original.getInsets(WindowInsetsCompat.Type.ime()).bottom)
         for (height in listOf(336, 240, 80, 0, 40, 336)) {
             val frame = WindowInsetsCompat.Builder(original)
                 .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, height)).build()
             wrapper.dispatchApplyWindowInsets(frame.toWindowInsets()!!)
-            assertEquals(0, received.getInsets(WindowInsetsCompat.Type.ime()).bottom)
+            assertDelivered(0)
             wrapper.dispatchWindowInsetsAnimationProgress(frame.toWindowInsets()!!, mutableListOf())
-            assertEquals(0, received.getInsets(WindowInsetsCompat.Type.ime()).bottom)
+            assertDelivered(0)
         }
         RNCWebViewWrapper.setAutomaticallyAdjustContentInsets(wrapper, true)
         wrapper.dispatchApplyWindowInsets(original.toWindowInsets()!!)
-        assertEquals(336, received.getInsets(WindowInsetsCompat.Type.ime()).bottom)
+        assertDelivered(336)
+        wrapper.dispatchWindowInsetsAnimationProgress(original.toWindowInsets()!!, mutableListOf())
+        assertDelivered(336)
     }
 }

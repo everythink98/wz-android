@@ -1,322 +1,239 @@
 import { useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { storePurchaseBlock, type StoreProduct } from '@/domain/store/catalog';
-import {
-  isStoreQuantity,
-  isUsableStoreCoupon,
-  sameStoreOrderIntent,
-  type StoreOrderIntent,
-  type StoreQuote
-} from '@/domain/store/commerce';
-import { formatStorePrice, StoreError } from '@/domain/store/store';
-import type { MissingStoreOrder, StoreSubmission } from '@/sources/storeGateway';
+import { isStoreQuantity, sameStoreOrderIntent } from '@/domain/store/commerce';
+import { StoreError, formatStorePrice } from '@/domain/store/store';
+import type { StoreSubmission } from '@/sources/storeGateway';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { StoreContextValue } from './StoreContext';
-import { useOrderVisit } from './useOrderVisit';
+import { confirmProductSummary } from './productStock';
+import { orderError, useOrderVisit } from './useOrderVisit';
+import { maximum, offerChange, terms, type Offer, type Selection } from './offer';
 
-// undefined keeps the site's recommended coupon, null preserves a deliberate opt-out.
-type CouponSelection = string | undefined | null;
-type Draft = { product: StoreProduct; quantity: number; selection: CouponSelection };
-type Preferences = Pick<Draft, 'quantity' | 'selection'>;
-type Priced = Draft & { quote: StoreQuote };
-type Unresolved = Exclude<StoreSubmission, { state: 'created' }>;
-type Resolution = 'recovering' | 'retrying' | 'clearing';
-type Checkout =
+type Pending = Exclude<StoreSubmission, { state: 'created' }>;
+type Checkout = { selection: Selection; message?: string } & (
+  | { phase: 'paused' }
   | { phase: 'opening' }
-  | { phase: 'paused'; previous?: Preferences }
-  | { phase: 'failed'; message: string; previous?: Preferences }
-  | { phase: Resolution; pending: Unresolved }
-  | { phase: 'pending'; pending: Unresolved; message?: string }
-  | ({ phase: 'pricing' } & Draft)
-  | ({ phase: 'quote-failed'; message: string } & Draft)
-  | ({ phase: 'editing'; message?: string } & Priced)
-  | ({ phase: 'checking' | 'submitting' } & Priced);
+  | { phase: 'failed'; message: string }
+  | { phase: 'pending' | 'recovering' | 'retrying' | 'clearing'; pending: Pending }
+  | { phase: 'pricing'; product: StoreProduct }
+  | { phase: 'quote-failed'; product: StoreProduct; message: string }
+  | ({ phase: 'editing' | 'checking' | 'submitting' } & Offer)
+);
+type Command = 'open' | 'submit' | 'recovering' | 'retrying' | 'clearing' | number;
+const initial: Checkout = { phase: 'paused', selection: { quantity: 1 } };
 
-function chosenCoupon({ quote, selection }: Priced) {
-  return quote.coupons.find(
-    (coupon) => isUsableStoreCoupon(coupon) && (selection === undefined || coupon.claimId === selection)
-  );
-}
-
-function terms(priced: Priced) {
-  const coupon = chosenCoupon(priced);
-  const intent: StoreOrderIntent = {
-    productId: priced.product.id,
-    quantity: priced.quantity,
-    ...(coupon ? { couponClaimId: coupon.claimId } : {}),
-    expectedAmount: coupon?.payableAmount ?? priced.quote.productSubtotal
-  };
-  return { coupon, intent };
+function quoteBlock({ status }: Pick<StoreContextValue, 'status'>) {
+  if (!status?.features.orderCreate) return '暂时无法创建订单';
+  if (!status.features.couponClaim) return '目前无法核价，请稍后重试。';
 }
 
 export function checkoutAvailability(
-  { product, quantity, quote }: Pick<Draft, 'product' | 'quantity'> & { quote?: StoreQuote },
-  { user, status }: Pick<StoreContextValue, 'user' | 'status'>
+  draft: Partial<Offer> & { product: StoreProduct; selection: Selection },
+  store: Pick<StoreContextValue, 'user' | 'status'>
 ) {
-  const limit = Math.min(product.maxQuantity ?? 0, quote?.remainingQuantity ?? Infinity);
+  const { product, selection, quote } = draft;
+  const limit = maximum(product, quote);
   const block =
-    storePurchaseBlock(product, user, status) ||
-    (!user || !status?.features.couponClaim || !['normal', 'cdk'].includes(product.productType)
-      ? '目前无法核价，请稍后重试。'
-      : limit === 0
-        ? '暂无可兑换数量，请稍后重新核价。'
-        : !isStoreQuantity(quantity) || quantity > limit
-          ? '超出本次可兑换数量，请调整数量。'
-          : undefined);
-  return { limit, block };
+    quoteBlock(store) ||
+    storePurchaseBlock(product, store.user, store.status) ||
+    (!limit
+      ? '暂无可兑换数量，请稍后重新核价。'
+      : selection.quantity > limit
+        ? '超出本次可兑换数量，请调整数量。'
+        : undefined);
+  return { block, limit };
 }
 
-function sameOffer(before: Priced, after: Priced) {
-  const { product, quote } = after;
-  return (
-    sameStoreOrderIntent(terms(before).intent, terms(after).intent) &&
-    before.quote.productSubtotal === quote.productSubtotal &&
-    before.quote.originalPrice === quote.originalPrice &&
-    before.product.name === product.name &&
-    before.product.sellerUserId === product.sellerUserId &&
-    before.product.sellerSite === product.sellerSite &&
-    before.product.autoDelivery === product.autoDelivery &&
-    before.product.isTestMode === product.isTestMode &&
-    before.product.productType === product.productType
-  );
-}
-
-function confirmRetry(offer: Priced, retry: boolean, signal: AbortSignal) {
-  const { product, quantity } = offer;
-  const { coupon, intent } = terms(offer);
-  const details = [
-    product.name,
-    [product.sellerUsername ? '@' + product.sellerUsername : product.sellerUserId, product.sellerSite].join(' · '),
-    [
-      product.productType === 'cdk' ? '卡密' : '普通商品',
-      product.isTestMode && '测试商品',
-      product.autoDelivery === undefined ? undefined : product.autoDelivery ? '自动发货' : '卖家发货'
-    ]
-      .filter(Boolean)
-      .join(' · '),
-    `${quantity} 件 · ${coupon?.name ?? '未使用优惠券'} · ${formatStorePrice(intent.expectedAmount)} LDC`
-  ].join('\n');
-  return AppDialog.ask(
-    retry ? '重试这笔订单？' : '原订单条件已变化',
-    retry ? details : '原金额、优惠券或限购条件已变化。再次查无原单后，可返回结算页重新选择，不会自动下单。',
-    { text: retry ? '重试原订单' : '重新选择' },
-    { signal }
-  );
-}
-
-function selectForQuote(draft: Draft, quote: StoreQuote): Extract<Checkout, { phase: 'editing' }> {
-  const selected = { ...draft, quote, phase: 'editing' as const };
-  if (draft.selection && !chosenCoupon(selected)) {
-    return { ...selected, selection: null, message: '所选优惠券已不可用，请重新选择或确认不使用。' };
-  }
-  return selected;
-}
-
-function message(error: unknown) {
-  return error instanceof StoreError ? error.message : '暂时无法核对订单，请重试。';
+function retrySummary(offer: Offer) {
+  const { product: p, selection, quote } = offer;
+  const intent = terms(offer);
+  const coupon = quote.coupons.find((c) => c.claimId === intent.couponClaimId);
+  const summary = [
+    p.name,
+    p.sellerUsername && '@' + p.sellerUsername,
+    p.productType === 'cdk' ? '卡密' : '普通商品',
+    p.autoDelivery ? '自动发货' : '卖家发货',
+    p.isTestMode && '测试商品',
+    selection.quantity + ' 件',
+    coupon?.name ?? '未使用优惠券',
+    formatStorePrice(intent.expectedAmount) + ' LDC'
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  return p.description ? summary + '\n\n商品说明\n' + p.description : summary;
 }
 
 export function useCheckout(productId: string) {
-  const { store, live, state, resume, ready, visit, publish } = useOrderVisit<Checkout>(
-    { phase: 'opening' },
-    { phase: 'failed', message: '暂时无法核对当前账号，请重新加载。' }
-  );
   const client = useQueryClient();
-  function allowed(product: StoreProduct, quantity: number) {
-    const { block } = checkoutAvailability({ product, quantity }, live.current);
-    if (block) throw new StoreError(block);
-  }
-  async function quoteDraft(draft: Draft, signal: AbortSignal) {
-    const { product, quantity } = draft;
-    allowed(product, quantity);
-    const quote = await store.gateway.quoteOrder(product.id, quantity, signal);
-    if (!resume(signal)) return;
-    allowed(product, quantity);
-    return selectForQuote(draft, quote);
-  }
-  async function price(draft: Draft, signal: AbortSignal, previous?: string) {
-    const { product, quantity, selection } = draft;
-    const next = { product, quantity, selection };
-    publish({ ...next, phase: 'pricing' });
-    try {
-      const editing = await quoteDraft(next, signal);
-      if (!editing || !resume(signal)) return;
-      publish({ ...editing, message: editing.message ?? previous });
-    } catch (error) {
-      if (resume(signal)) publish({ ...next, phase: 'quote-failed', message: message(error) });
-    }
-  }
-  function receive(result: StoreSubmission, feedback?: string) {
-    const { replace, queryKey } = live.current;
-    void client.invalidateQueries({ queryKey: [...queryKey, 'orders'] });
-    if (result.state === 'created') {
-      void client.invalidateQueries({ queryKey: [...queryKey, 'coupons'] });
-      void client.invalidateQueries({ queryKey: [...queryKey, 'product', productId] });
-      replace({ kind: 'order', orderNo: result.orderNo });
+  const { state, store, live, ready, begin, invalidateOrder } = useOrderVisit<Checkout>(initial, ({ selection }) => ({
+    phase: 'paused',
+    selection
+  }));
+  const { gateway, active } = store;
+
+  async function run(command: Command) {
+    let selection = state.selection;
+    let busy: Checkout;
+    const pending = state.phase === 'pending' ? state.pending : undefined;
+    if (command === 'open') busy = { phase: 'opening', selection };
+    else if (command === 'submit') {
+      if (state.phase !== 'editing' || checkoutAvailability(state, live.current).block) return;
+      busy = { ...state, phase: 'checking' };
+    } else if (typeof command === 'number') {
+      if (
+        (state.phase !== 'editing' && state.phase !== 'quote-failed') ||
+        !isStoreQuantity(command) ||
+        command > checkoutAvailability(state, live.current).limit
+      )
+        return;
+      selection = { ...selection, quantity: command };
+      busy = { phase: 'pricing', product: state.product, selection };
     } else {
-      publish({ phase: 'pending', pending: result, message: feedback });
+      if (!pending || (command !== 'recovering' && pending.state !== 'missing')) return;
+      busy = { phase: command, pending, selection };
     }
-  }
-  async function restore(signal: AbortSignal, previous?: Preferences, feedback?: string) {
-    publish({ phase: 'opening' });
+    const step = begin(busy);
+    if (!step) return;
+    const { signal, set, current } = step;
+    const pendingView = (pending: Pending, message?: string) => set({ phase: 'pending', pending, selection, message });
+    const opened = (result: StoreSubmission) => {
+      if (!current()) return;
+      if (result.state === 'created') store.replace({ kind: 'order', orderNo: result.orderNo });
+      else {
+        selection = { quantity: result.intent.quantity, coupon: result.intent.couponClaimId ?? null };
+        pendingView(result);
+      }
+    };
+    function guard() {
+      if (!current()) throw new StoreError('暂时无法核对当前账号，请重新加载。', 'SESSION_CHANGED');
+    }
+    async function price(known?: StoreProduct): Promise<Offer> {
+      guard();
+      const reason = quoteBlock(live.current);
+      if (reason) throw new StoreError(reason);
+      const product = known ?? (await gateway.product(productId, signal));
+      guard();
+      if (!known) {
+        // 核价前读取的也是完整商品详情。即使已售罄，也要更新详情和列表。
+        client.setQueriesData<StoreProduct>({ queryKey: [...store.queryKey, 'product'] }, (old) =>
+          old?.id === product.id ? product : undefined
+        );
+        confirmProductSummary(client, store.queryKey, product);
+      }
+      if (product.id !== productId) {
+        if (command === 'open') store.replace({ kind: 'checkout', productId: product.id });
+        throw new StoreError('商品编号已变化，请先核对原订单。');
+      }
+      const block = storePurchaseBlock(product, live.current.user, live.current.status);
+      if (block) throw new StoreError(block);
+      const quantity = Math.min(selection.quantity, maximum(product));
+      const quote = await gateway.quoteOrder(productId, quantity, signal);
+      guard();
+      return { product, quote, selection: { ...selection, quantity } };
+    }
+    async function review(message?: string) {
+      const result = await gateway.recoverOrder(productId, signal);
+      if (result) return opened(result);
+      const offer = await price();
+      set({ ...offer, phase: 'editing', message });
+    }
+
     try {
-      const pending = await store.gateway.recoverOrder(productId, signal);
-      if (!resume(signal)) return;
-      if (pending) return receive(pending, feedback);
-      const product = await store.gateway.product(productId, signal);
-      if (!resume(signal)) return;
-      if (product.id !== productId) return store.replace({ kind: 'checkout', productId: product.id });
-      allowed(product, 1);
-      const quantity = Math.min(previous?.quantity ?? 1, product.maxQuantity ?? 1);
-      const selection = previous?.selection;
-      await price({ product, quantity, selection }, signal, feedback);
+      guard();
+      if (command === 'open') return await review();
+      if (command === 'recovering' && pending) return opened(await pending.check(signal));
+      if (typeof command === 'number' && busy.phase === 'pricing') {
+        set({ ...(await price(busy.product)), phase: 'editing' });
+        return;
+      }
+      let offer: Offer;
+      if (pending?.state === 'missing') {
+        const previous = command === 'retrying' ? await price() : undefined;
+        const matches =
+          previous &&
+          !checkoutAvailability(previous, live.current).block &&
+          sameStoreOrderIntent(pending.intent, terms(previous));
+        if (!matches) {
+          const yes = previous
+            ? await AppDialog.ask(
+                '原订单条件已变化',
+                '原金额、优惠券或限购条件已变化。再次查无原单后，可返回结算页重新选择，不会自动下单。',
+                { text: '重新选择' },
+                { signal }
+              )
+            : await AppDialog.ask(
+                '移除这条待核对记录？',
+                '仅在士多再次确认没有这笔订单时移除本机记录。不会提交或取消订单。',
+                { text: '确认移除', style: 'destructive' },
+                { signal, cancelLabel: '保留记录' }
+              );
+          if (!yes) return pendingView(pending);
+          guard();
+          const result = await pending.remove(signal);
+          guard();
+          if (result) return opened(result);
+          if (!previous) {
+            store.notify('未查到这笔订单，已移除本机记录');
+            return store.back();
+          }
+          return set({ ...previous, phase: 'editing' });
+        }
+        if (!(await AppDialog.ask('重试这笔订单？', retrySummary(previous), { text: '重试原订单' }, { signal })))
+          return pendingView(pending);
+        offer = previous;
+      } else if (state.phase === 'editing') offer = state;
+      else return;
+
+      const fresh = await price();
+      const change = offerChange(offer, fresh);
+      const { block } = checkoutAvailability(fresh, live.current);
+      if (change || block) {
+        const message = block ?? change + '，请核对后重新确认。';
+        return pending ? pendingView(pending, message) : set({ ...fresh, phase: 'editing', message });
+      }
+      try {
+        if (!pending) set({ ...fresh, phase: 'submitting' });
+        const result =
+          pending?.state === 'missing' ? await pending.retry(signal) : await gateway.submitOrder(terms(fresh), signal);
+        opened(result);
+      } catch (error) {
+        if (!current(error) || (error instanceof StoreError && error.code === 'ORDER_CHANGED')) throw error;
+        await review(orderError(error));
+      } finally {
+        if (current()) invalidateOrder(productId);
+      }
     } catch (error) {
-      if (resume(signal)) publish({ phase: 'failed', message: message(error), previous });
+      const message = orderError(error);
+      if (pending && current(error)) pendingView(pending, message);
+      else if (busy.phase === 'pricing' && current(error)) set({ ...busy, phase: 'quote-failed', message });
+      else set({ phase: 'failed', message, selection });
     }
   }
+
   const start = useLatestCallback(() => {
-    if (!store.active) {
-      const previous =
-        'product' in state
-          ? { quantity: state.quantity, selection: state.selection }
-          : 'previous' in state
-            ? state.previous
-            : undefined;
-      publish({ phase: 'paused', previous });
-      return;
-    }
-    const previous = state.phase === 'paused' ? state.previous : undefined;
-    const signal = visit();
-    if (signal) void restore(signal, previous);
+    void run('open');
   });
-  useEffect(start, [start, store.active]);
-
-  async function checkOffer({ quantity: requested, selection }: Preferences, signal: AbortSignal) {
-    const product = await store.gateway.product(productId, signal);
-    if (!resume(signal)) return;
-    if (product.id !== productId) {
-      if (state.phase === 'editing') return store.replace({ kind: 'checkout', productId: product.id });
-      throw new StoreError('商品编号已变化，请先核对原订单。');
-    }
-    // A reduced limit can only lead back to selection, never a smaller retry.
-    const quantity = state.phase === 'pending' ? Math.min(requested, product.maxQuantity ?? requested) : requested;
-    return quoteDraft({ product, quantity, selection }, signal);
-  }
-
-  async function sendOrder(signal: AbortSignal, previous: Preferences, send: () => Promise<StoreSubmission>) {
-    try {
-      const result = await send();
-      if (resume(signal)) receive(result);
-    } catch (error) {
-      if (!resume(signal, error)) return;
-      if (error instanceof StoreError && error.code === 'ORDER_CHANGED')
-        return publish({ phase: 'failed', message: error.message });
-      await restore(signal, previous, message(error));
-    }
-  }
-
-  async function submit() {
-    const signal = ready();
-    if (!signal || state.phase !== 'editing' || checkoutAvailability(state, live.current).block) return;
-    const original = terms(state).intent;
-    const previous = { quantity: state.quantity, selection: state.selection };
-    publish({ ...state, phase: 'checking' });
-    try {
-      const checked = await checkOffer(previous, signal);
-      if (!checked || !resume(signal)) return;
-      const { block } = checkoutAvailability(checked, live.current);
-      if (block) {
-        publish({ ...checked, message: block });
-        return;
-      }
-      if (!sameOffer(state, checked)) {
-        publish({ ...checked, message: checked.message ?? '商品或优惠已变化，请核对本单金额后重新确认。' });
-        return;
-      }
-      publish({ ...checked, phase: 'submitting' });
-    } catch (error) {
-      if (resume(signal)) publish({ phase: 'failed', message: message(error), previous });
-      return;
-    }
-    await sendOrder(signal, previous, () => store.gateway.submitOrder(original, signal));
-  }
-
-  async function reopenPending(pending: MissingStoreOrder, signal: AbortSignal, previous?: Preferences) {
-    const result = await pending.remove(signal);
-    if (!resume(signal)) return;
-    if (result) return receive(result);
-    const { queryKey, notify, back } = live.current;
-    void client.invalidateQueries({ queryKey: [...queryKey, 'orders', 'pending'] });
-    if (previous) return restore(signal, previous);
-    notify('未查到这笔订单，已移除本机记录');
-    back();
-  }
-
-  async function resolvePending(phase: Resolution) {
-    const signal = ready();
-    if (!signal || state.phase !== 'pending') return;
-    const pending = state.pending;
-    const previous = { quantity: pending.intent.quantity, selection: pending.intent.couponClaimId ?? null };
-    try {
-      if (phase === 'recovering') {
-        publish({ phase, pending });
-        const result = await pending.check(signal);
-        if (resume(signal)) receive(result);
-        return;
-      }
-      if (pending.state !== 'missing' || (phase === 'retrying' && !live.current.status?.features.orderCreate)) return;
-      publish({ phase, pending });
-      if (phase === 'clearing') return await reopenPending(pending, signal);
-      // A missing receipt holds the original terms, not a trusted product snapshot.
-      const offer = await checkOffer(previous, signal);
-      if (!offer || !resume(signal)) return;
-      const canRetry =
-        sameStoreOrderIntent(terms(offer).intent, pending.intent) && !checkoutAvailability(offer, live.current).block;
-      const confirmed = await confirmRetry(offer, canRetry, signal);
-      if (!resume(signal)) return;
-      if (!confirmed) return publish(state);
-      if (!canRetry) return await reopenPending(pending, signal, previous);
-      const checked = await checkOffer(previous, signal);
-      if (!checked || !resume(signal)) return;
-      if (!sameOffer(offer, checked) || checkoutAvailability(checked, live.current).block)
-        return publish({ ...state, message: '商品或优惠已变化，请重新核对后再重试。' });
-      return sendOrder(signal, previous, () => pending.retry(signal));
-    } catch (error) {
-      if (!resume(signal, error)) return;
-      if (error instanceof StoreError && error.code === 'ORDER_CHANGED')
-        return publish({ phase: 'failed', message: error.message });
-      publish({ ...state, message: message(error) });
-    }
-  }
-  function confirmClear() {
-    const signal = ready();
-    if (!signal || state.phase !== 'pending' || state.pending.state !== 'missing') return;
-    AppDialog.confirm(
-      '移除这条待核对记录？',
-      '仅在士多再次确认没有这笔订单时移除本机记录。不会提交或取消订单。',
-      { text: '确认移除', style: 'destructive', onPress: () => void resolvePending('clearing') },
-      { signal, cancelLabel: '保留记录' }
-    );
-  }
+  useEffect(() => {
+    if (active && state.phase === 'paused') start();
+  }, [active, state, start]);
+  const intent = 'quote' in state ? terms(state) : undefined;
   return {
     state,
-    terms: 'quote' in state ? terms(state) : undefined,
-    reload: () => {
-      const signal = ready();
-      if (signal && state.phase === 'failed') void restore(signal, state.previous);
+    terms:
+      intent && 'quote' in state
+        ? { intent, coupon: state.quote.coupons.find((item) => item.claimId === intent.couponClaimId) }
+        : undefined,
+    reload: () => void run('open'),
+    setQuantity: (quantity: number) => void run(quantity),
+    selectCoupon: (coupon: string | null) => {
+      if (state.phase === 'editing' && ready())
+        begin({ ...state, selection: { ...state.selection, coupon }, message: undefined });
     },
-    setQuantity: (quantity: number) => {
-      const signal = ready();
-      if (signal && (state.phase === 'editing' || state.phase === 'quote-failed'))
-        void price({ ...state, quantity }, signal);
-    },
-    selectCoupon: (selection: string | null) => {
-      if (ready() && state.phase === 'editing') publish({ ...state, selection, message: undefined });
-    },
-    submit: () => void submit(),
-    lookup: () => void resolvePending('recovering'),
-    retry: () => void resolvePending('retrying'),
-    confirmClear
+    submit: () => void run('submit'),
+    lookup: () => void run('recovering'),
+    retry: () => void run('retrying'),
+    confirmClear: () => void run('clearing')
   };
 }

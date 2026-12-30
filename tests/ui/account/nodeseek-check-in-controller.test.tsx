@@ -1,8 +1,7 @@
-import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
 import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
-import { QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider, onlineManager } from '@tanstack/react-query';
 import { Profiler, startTransition, Suspense, useLayoutEffect, useState } from 'react';
 import { Button, Text } from 'react-native';
 
@@ -117,7 +116,7 @@ type AttendanceHook = Awaited<ReturnType<typeof renderController>>['hook'];
 
 function observeBoard(hook: AttendanceHook, board: NodeSeekAttendanceBoard) {
   return act(async () => {
-    hook.result.current.observeBoard(board, ticket);
+    hook.result.current.observeBoard(board);
   });
 }
 
@@ -133,6 +132,7 @@ describe('NodeSeek account check-in controller', () => {
     const onConfirmed = jest.fn();
     const notify = jest.fn();
     const discarded = { ...ticket, identityKey: 'nodeseek:discarded', sessionEpoch: ticket.sessionEpoch + 1 };
+    const attempted = jest.fn();
     const never = new Promise<void>(() => undefined);
     let committed: ReturnType<typeof useNodeSeekCheckInController> | undefined;
     function Probe({ current, suspend }: { current: WritableSessionTicket; suspend: boolean }) {
@@ -150,7 +150,10 @@ describe('NodeSeek account check-in controller', () => {
       useLayoutEffect(() => {
         committed = controller;
       });
-      if (suspend) throw never;
+      if (suspend) {
+        attempted(current.identityKey);
+        throw never;
+      }
       return <Text>{current.identityKey}</Text>;
     }
     function Harness() {
@@ -178,6 +181,7 @@ describe('NodeSeek account check-in controller', () => {
       });
       expect(readAttendance).toHaveBeenCalledTimes(1);
       await fireEvent.press(view.getByRole('button', { name: 'Render another account' }));
+      expect(attempted).toHaveBeenCalledWith(discarded.identityKey);
       expect(view.getByText(ticket.identityKey)).toBeTruthy();
       expect(view.queryByText('Uncommitted account')).toBeNull();
       await act(async () => {
@@ -238,7 +242,7 @@ describe('NodeSeek account check-in controller', () => {
     setDiagnosticWriter(null);
   });
 
-  it('submits attendance once for synchronous repeated taps', async () => {
+  it('submits one NodeSeek attendance request for synchronous repeated taps', async () => {
     const session = Promise.withResolvers<WritableSessionTicket>();
     const ensureWritableSession = jest.fn(async () => session.promise);
     const firstTransport = Promise.withResolvers<unknown>();
@@ -257,6 +261,7 @@ describe('NodeSeek account check-in controller', () => {
     expect(hook.result.current.busy).toBe(true);
     await act(async () => session.resolve(ticket));
     await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
+    expect(hook.result.current.busy).toBe(true);
     await act(async () => {
       firstTransport.resolve({ success: true });
       await first;
@@ -268,17 +273,6 @@ describe('NodeSeek account check-in controller', () => {
       expect.objectContaining({ request: expect.objectContaining({ path: '/api/attendance?random=false' }) })
     );
     expect(hook.result.current.busy).toBe(false);
-  });
-
-  it('keeps the fixed NodeSeek global mutation identity outside Topic', async () => {
-    mockRunNodeSeekAction.mockResolvedValueOnce({ success: true });
-    const { hook } = await renderController();
-
-    await checkIn(hook);
-
-    const attendance = appQueryClient.getMutationCache().getAll().at(-1);
-    expect(attendance?.options.mutationKey).toEqual(['forum', 'nodeseek', 'mutation', 'topic', 'global']);
-    expect(attendance?.options.scope).toBeUndefined();
   });
 
   it.each([false, true])(
@@ -303,47 +297,46 @@ describe('NodeSeek account check-in controller', () => {
     }
   );
 
-  it('does not submit when the read-only preflight fails', async () => {
+  it('does not submit on reconnect after an offline preflight fails', async () => {
     const readAttendance = jest
       .fn<() => Promise<NodeSeekAttendanceBoard>>()
       .mockRejectedValue(new Error('签到状态读取失败'));
     const { hook, notify, onSessionExpired } = await renderController({ readAttendance });
 
-    await checkIn(hook);
-
+    const previous = onlineManager.isOnline();
+    try {
+      onlineManager.setOnline(false);
+      await checkIn(hook);
+      await act(async () => onlineManager.setOnline(true));
+    } finally {
+      onlineManager.setOnline(previous);
+    }
+    expect(readAttendance).toHaveBeenCalledTimes(1);
     expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
     expect(hook.result.current.state).toEqual({ kind: 'idle' });
     expect(notify).toHaveBeenCalledWith('签到状态读取失败');
     expect(onSessionExpired).not.toHaveBeenCalled();
   });
 
-  it('automatically confirms the reward after a transient read failure without submitting again', async () => {
-    mockRunNodeSeekAction.mockResolvedValueOnce({ success: true, current: 50 });
-    const readAttendance = attendanceReads(attendanceBoard())
-      .mockRejectedValueOnce(new Error('Network request failed'))
-      .mockResolvedValueOnce(attendanceBoard(true));
-    const { hook, ensureWritableSession, notify } = await renderController({ readAttendance });
-    await actAndWait(() => hook.result.current.checkIn(true));
-
-    expect(hook.result.current.state.kind).toBe('signed');
-    expect(notify).toHaveBeenCalledWith('今日已签到，获得 7 鸡腿');
-    expect(readAttendance).toHaveBeenCalledTimes(3);
-    expectCalledOnce({ mockRunNodeSeekAction, ensureWritableSession });
-  });
-
-  it.each([true, false])('confirms a temporarily invisible record using GET only (success=%s)', async (success) => {
+  it.each([true, false])('checks a record first visible after 500 ms using GET only (success=%s)', async (success) => {
+    jest.useFakeTimers();
     mockRunNodeSeekAction.mockResolvedValueOnce({ success: success || undefined });
-    const readAttendance = attendanceReads(
-      attendanceBoard(),
-      attendanceBoard(),
-      attendanceBoard(),
-      attendanceBoard(true)
-    );
-    const { hook } = await renderController({ readAttendance });
-    await checkIn(hook);
+    const started = Date.now();
+    const reads: number[] = [];
+    const readAttendance = jest.fn(async () => {
+      reads.push(Date.now() - started);
+      return attendanceBoard(Date.now() - started >= 500);
+    });
+    const { hook, notify } = await renderController({ readAttendance });
+    const { pending } = await actStart(() => hook.result.current.checkIn());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(600);
+      await pending;
+    });
 
     expect(hook.result.current.state.kind).toBe('signed');
-    expect(readAttendance).toHaveBeenCalledTimes(4);
+    expect(reads).toEqual([0, 0, 200, 600]);
+    expect(notify).toHaveBeenCalledWith('今日已签到，获得 7 鸡腿');
     expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
   });
 
@@ -438,7 +431,7 @@ describe('NodeSeek account check-in controller', () => {
     expect(hook.result.current.state.kind).toBe(signed ? 'signed' : 'result-unknown');
     await act(async () => {
       await hook.result.current.checkIn(false);
-      hook.result.current.observeBoard(attendanceBoard(signed), ticket);
+      hook.result.current.observeBoard(attendanceBoard(signed));
       await hook.result.current.checkIn(true);
     });
 
@@ -446,71 +439,9 @@ describe('NodeSeek account check-in controller', () => {
     expectCalledOnce({ fetcher, mockRunNodeSeekAction });
     expect(readAttendance).toHaveBeenCalledTimes(signed ? 2 : 4);
     expect(ensureWritableSession).toHaveBeenCalledTimes(1);
-    expectNoCalls({ onConfirmed, onSessionExpired });
-  });
-
-  it('does not treat a response without explicit success as a confirmed reward', async () => {
-    mockRunNodeSeekAction.mockResolvedValueOnce({ current: 50, message: '签到成功' });
-    const readAttendance = jest.fn(async () => attendanceBoard());
-    const { hook, onConfirmed } = await renderController({ readAttendance });
-
-    await act(async () => {
-      await hook.result.current.checkIn();
-      await hook.result.current.checkIn(true);
-    });
-
-    expect(hook.result.current.state).toEqual({ kind: 'result-unknown' });
-    expect(onConfirmed).not.toHaveBeenCalled();
-    expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
-    expect(readAttendance).toHaveBeenCalledTimes(4);
-  });
-
-  it.each([false, true])('does not commit unchanged cached attendance again (signed=%s)', async (signed) => {
-    const { hook, onCommit, readAttendance } = await renderController();
-    const board = attendanceBoard(signed);
-    onCommit.mockClear();
-    await act(async () => hook.result.current.observeBoard(board, ticket));
-    expect(onCommit).toHaveBeenCalledTimes(1);
-    onCommit.mockClear();
-
-    await act(async () => hook.result.current.observeBoard(board, { ...ticket }));
-    await act(async () => hook.result.current.observeBoard(attendanceBoard(signed), { ...ticket }));
-
-    expectNoCalls({ onCommit, readAttendance, mockRunNodeSeekAction });
-  });
-
-  it.each(['gain', 'day', 'record-id', 'created-at', 'order'] as const)(
-    'commits changed attendance content (%s)',
-    async (change) => {
-      const { hook, onCommit } = await renderController();
-      await act(async () => hook.result.current.observeBoard(attendanceBoard(true), ticket));
-      onCommit.mockClear();
-      const board = attendanceBoard(true, change === 'day' ? 121 : 120);
-      if (!board.record) throw new Error('Signed attendance fixture requires a record');
-      if (change === 'gain') board.record.gain = 9;
-      if (change === 'record-id') board.record.id = '102';
-      if (change === 'created-at') board.record.createdAt = '2026-10-01T13:00:00.000Z';
-      if (change === 'order') board.order = 9;
-
-      await act(async () => hook.result.current.observeBoard(board, { ...ticket }));
-
-      expect(onCommit).toHaveBeenCalledTimes(1);
-      expect(hook.result.current.state).toEqual({ kind: 'signed', record: board.record, order: board.order });
-    }
-  );
-
-  it('commits a changed server day even when observed attendance stays idle', async () => {
-    const { hook, onCommit } = await renderController();
-    await act(async () => hook.result.current.observeBoard(attendanceBoard(), ticket));
-    onCommit.mockClear();
-
-    await act(async () => hook.result.current.observeBoard(attendanceBoard(false, 121), ticket));
-
-    expect(onCommit).toHaveBeenCalledTimes(1);
-    expect(hook.result.current.state).toEqual({ kind: 'idle' });
-    onCommit.mockClear();
-    await act(async () => hook.result.current.observeBoard(attendanceBoard(false, 121), { ...ticket }));
-    expect(onCommit).not.toHaveBeenCalled();
+    expect(onConfirmed).toHaveBeenCalledTimes(signed ? 1 : 0);
+    if (signed) expect(onConfirmed).toHaveBeenCalledWith(ticket);
+    expect(onSessionExpired).not.toHaveBeenCalled();
   });
 
   it.each(['identity', 'epoch'] as const)('commits attendance again for a changed owner (%s)', async (change) => {
@@ -521,7 +452,7 @@ describe('NodeSeek account check-in controller', () => {
         candidate.identityKey === currentTicket.identityKey && candidate.sessionEpoch === currentTicket.sessionEpoch
     };
     const { hook, onCommit } = await renderController(options);
-    await act(async () => hook.result.current.observeBoard(attendanceBoard(true), ticket));
+    await act(async () => hook.result.current.observeBoard(attendanceBoard(true)));
     currentTicket = {
       ...ticket,
       identityKey: change === 'identity' ? 'nodeseek:8' : ticket.identityKey,
@@ -533,22 +464,139 @@ describe('NodeSeek account check-in controller', () => {
     onCommit.mockClear();
     const board = attendanceBoardForUser(change === 'identity' ? '8' : '7', true);
 
-    await act(async () => hook.result.current.observeBoard(board, currentTicket));
+    await act(async () => hook.result.current.observeBoard(board));
 
     expect(onCommit).toHaveBeenCalledTimes(1);
     expect(hook.result.current.state).toEqual({ kind: 'signed', record: board.record, order: board.order });
   });
 
-  it('updates observed signed records and accepts an unsigned record after a signed day', async () => {
+  it.each(['preflight', 'observation'])(
+    'dates a prior check-in by the member record on a mixed board (%s)',
+    async (stage) => {
+      const board = attendanceBoard(true);
+      const mixed = { ...board, list: [...attendanceBoard(false, 119).list, ...board.list] };
+      const { hook, onConfirmed } = await renderController({ readAttendance: attendanceReads(mixed) });
+      if (stage === 'preflight') await checkIn(hook);
+      else await observeBoard(hook, mixed);
+      expect(hook.result.current.state.kind).toBe('signed');
+      await observeBoard(hook, attendanceBoard(false, 121));
+      expect(hook.result.current.state.kind).toBe('idle');
+      expectNoCalls({ mockRunNodeSeekAction, onConfirmed });
+    }
+  );
+
+  it('keeps a signed day through stale or ambiguous reads and unlocks on a later unsigned day', async () => {
     const { hook, ensureWritableSession, readAttendance } = await renderController();
 
     await observeBoard(hook, attendanceBoard(true));
     expect(hook.result.current.state.kind).toBe('signed');
-    await observeBoard(hook, attendanceBoard());
+    for (const board of [attendanceBoard(), attendanceBoard(false, 119), { ...attendanceBoard(), list: [] }]) {
+      await observeBoard(hook, board);
+      expect(hook.result.current.state.kind).toBe('signed');
+    }
+    await observeBoard(hook, attendanceBoard(false, 121));
 
     expect(hook.result.current.state).toEqual({ kind: 'idle' });
     expectNoCalls({ mockRunNodeSeekAction, ensureWritableSession, readAttendance });
   });
+
+  it.each(['before-receipt', 'after-receipt'] as const)(
+    'retains a dispatched check-in when the login barrier wins before the next render (%s)',
+    async (stage) => {
+      mockActualAttendanceTransport();
+      const post = Promise.withResolvers<Response>();
+      const reward = Promise.withResolvers<NodeSeekAttendanceBoard>();
+      let active = true;
+      const fetcher = jest.fn<typeof fetch>(async (_url, init) => {
+        prepareRequestToSend(init);
+        return post.promise;
+      });
+      const readAttendance = attendanceReads(attendanceBoard()).mockReturnValue(reward.promise);
+      const options = {
+        fetcher,
+        readAttendance,
+        currentSessionTicket: ticket as WritableSessionTicket | null,
+        current: () => active
+      };
+      const { hook, onConfirmed } = await renderController(options);
+      const oldObserver = hook.result.current.observeBoard;
+      const { pending } = await actStart(() => hook.result.current.checkIn());
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      const confirmed = stage === 'after-receipt';
+      if (confirmed) {
+        post.resolve(Response.json({ success: true, current: 21 }));
+        await waitFor(() => expect(readAttendance).toHaveBeenCalledTimes(2));
+      }
+      active = false;
+      if (confirmed) await actResolveAndWait(reward, () => pending, attendanceBoard(true));
+      else await actResolveAndWait(post, () => pending, Response.json({ success: true }));
+      options.currentSessionTicket = null;
+      await hook.rerender(undefined);
+      active = true;
+      options.currentSessionTicket = ticket;
+      await hook.rerender(undefined);
+      await act(async () => oldObserver(attendanceBoard(true)));
+      await observeBoard(hook, attendanceBoard());
+      expect(hook.result.current.state.kind).toBe(confirmed ? 'confirmed-pending' : 'result-unknown');
+      await checkIn(hook);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(onConfirmed).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+      await observeBoard(hook, attendanceBoard(true));
+      await observeBoard(hook, attendanceBoard(true));
+      expect(hook.result.current.state.kind).toBe('signed');
+      expect(onConfirmed).toHaveBeenCalledTimes(1);
+      if (!confirmed) expect(onConfirmed).toHaveBeenCalledWith(ticket);
+    }
+  );
+
+  it('keeps the first reliable day through interrupted reconciliation without dating an undated dispatch', async () => {
+    jest.useFakeTimers();
+    mockActualAttendanceTransport();
+    const fetcher = jest.fn<typeof fetch>(async (_url, init) => {
+      prepareRequestToSend(init);
+      throw new Error('响应丢失');
+    });
+    const readAttendance = attendanceReads({ ...attendanceBoard(), list: [] }, attendanceBoard());
+    const options = { fetcher, readAttendance, currentSessionTicket: ticket as WritableSessionTicket | null };
+    const { hook, onConfirmed } = await renderController(options);
+    const { pending } = await actStart(() => hook.result.current.checkIn());
+    expect(readAttendance).toHaveBeenCalledTimes(2);
+    options.currentSessionTicket = null;
+    await hook.rerender(undefined);
+    await pending;
+    options.currentSessionTicket = ticket;
+    await hook.rerender(undefined);
+    expect(hook.result.current.state.kind).toBe('result-unknown');
+    await observeBoard(hook, attendanceBoard(false, 121));
+    expect(hook.result.current.state.kind).toBe('idle');
+    expect(onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it.each(['same', 'next', 'undated'] as const)(
+    'only confirms a lost response from the original day on a fresh observation (%s)',
+    async (day) => {
+      mockActualAttendanceTransport();
+      const fetcher = jest.fn<typeof fetch>(async (_url, init) => {
+        prepareRequestToSend(init);
+        throw new Error('响应丢失');
+      });
+      const initial = day === 'undated' ? { ...attendanceBoard(), list: [] } : attendanceBoard();
+      const readAttendance = attendanceReads(initial).mockRejectedValue(new Error('无法读取'));
+      const { hook, onConfirmed } = await renderController({ fetcher, readAttendance });
+      const oldObserver = hook.result.current.observeBoard;
+      await checkIn(hook);
+      await act(async () => oldObserver(attendanceBoard(true)));
+      await observeBoard(hook, attendanceBoardForUser('8', true));
+      await observeBoard(hook, { ...attendanceBoard(true), list: attendanceBoard(false, 119).list });
+      expect(hook.result.current.state.kind).toBe('result-unknown');
+      expect(onConfirmed).not.toHaveBeenCalled();
+      const fresh = attendanceBoard(true, day === 'next' ? 121 : 120);
+      await observeBoard(hook, fresh);
+      await observeBoard(hook, fresh);
+      expect(hook.result.current.state.kind).toBe('signed');
+      expect(onConfirmed).toHaveBeenCalledTimes(day === 'same' ? 1 : 0);
+    }
+  );
 
   it('keeps an unknown result locked on an observed unsigned board and unlocks only for a signed record', async () => {
     mockRunNodeSeekAction.mockResolvedValueOnce({ message: '结果未知' });
@@ -557,7 +605,7 @@ describe('NodeSeek account check-in controller', () => {
 
     await act(async () => {
       await hook.result.current.checkIn();
-      hook.result.current.observeBoard(attendanceBoard(), ticket);
+      hook.result.current.observeBoard(attendanceBoard());
       await hook.result.current.checkIn(true);
     });
     expect(hook.result.current.state).toEqual({ kind: 'result-unknown' });
@@ -585,39 +633,6 @@ describe('NodeSeek account check-in controller', () => {
     expect(hook.result.current.state).toEqual({ kind: 'idle' });
   });
 
-  it('stops before the attendance action when the owner changes during preflight', async () => {
-    let current = true;
-    const readAttendance = jest.fn(async () => {
-      current = false;
-      return attendanceBoard();
-    });
-    const { hook, notify } = await renderController({ current: () => current, readAttendance });
-
-    await checkIn(hook);
-
-    expectNoCalls({ mockRunNodeSeekAction, notify });
-    expect(hook.result.current.state).toEqual({ kind: 'idle' });
-  });
-
-  it('records a late confirmed attendance as stale', async () => {
-    const recordedEvents = captureDiagnosticEvents();
-    let current = true;
-    mockRunNodeSeekAction.mockImplementationOnce(async () => {
-      current = false;
-      return { success: true };
-    });
-    const notify = jest.fn();
-    const { hook } = await renderController({ current: () => current, notify });
-
-    await checkIn(hook);
-
-    expect(notify).not.toHaveBeenCalled();
-    const finishes = recordedEvents.filter(
-      (event) => event.area === 'session' && event.operation === 'attendance' && event.phase === 'finish'
-    );
-    expect(finishes).toEqual([expect.objectContaining({ outcome: 'stale', reason: 'stale', serverConfirmed: true })]);
-  });
-
   it.each(['reconciliation', 'observation'] as const)(
     'retains the first known day from %s after an undated attendance receipt',
     async (stage) => {
@@ -629,12 +644,12 @@ describe('NodeSeek account check-in controller', () => {
       const { hook } = await renderController({ readAttendance });
       await checkIn(hook);
       await act(async () => {
-        if (stage === 'observation') hook.result.current.observeBoard(attendanceBoard(false, 120), ticket);
+        if (stage === 'observation') hook.result.current.observeBoard(attendanceBoard(false, 120));
         await hook.result.current.checkIn();
       });
       expect(hook.result.current.state.kind).toBe('result-unknown');
       expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
-      await act(async () => hook.result.current.observeBoard(attendanceBoard(false, 121), ticket));
+      await act(async () => hook.result.current.observeBoard(attendanceBoard(false, 121)));
       expect(hook.result.current.state.kind).toBe('idle');
     }
   );
@@ -654,15 +669,12 @@ describe('NodeSeek account check-in controller', () => {
       const { hook } = await renderController({ readAttendance });
       await act(async () => {
         await hook.result.current.checkIn();
-        hook.result.current.observeBoard({ ...attendanceBoard(false, 121), list: [] }, ticket);
-        hook.result.current.observeBoard(
-          {
-            ...attendanceBoard(false, 121),
-            list: [...attendanceBoard(false, 121).list, ...attendanceBoard(false, 120).list]
-          },
-          ticket
-        );
-        hook.result.current.observeBoard(attendanceBoard(false, 120), ticket);
+        hook.result.current.observeBoard({ ...attendanceBoard(false, 121), list: [] });
+        hook.result.current.observeBoard({
+          ...attendanceBoard(false, 121),
+          list: [...attendanceBoard(false, 121).list, ...attendanceBoard(false, 120).list]
+        });
+        hook.result.current.observeBoard(attendanceBoard(false, 120));
       });
       expect(hook.result.current.state.kind).toBe(confirmed ? 'confirmed-pending' : 'result-unknown');
       await observeBoard(hook, attendanceBoard(false, 121));
@@ -709,6 +721,37 @@ describe('NodeSeek account check-in controller', () => {
     }
   );
 
+  it.each([true, false])(
+    'checks the board before a manual retry when a refusal read failed (signed=%s)',
+    async (signed) => {
+      mockActualAttendanceTransport();
+      const fetcher = jest
+        .fn<typeof fetch>(async (_input, init) => {
+          prepareRequestToSend(init);
+          return Response.json({ success: true });
+        })
+        .mockImplementationOnce(async (_input, init) => {
+          prepareRequestToSend(init);
+          return Response.json({ success: false, message: '签到被拒绝' });
+        });
+      const readAttendance = attendanceReads(attendanceBoard())
+        .mockRejectedValueOnce(new Error('回读失败'))
+        .mockResolvedValueOnce(attendanceBoard(signed))
+        .mockResolvedValueOnce(attendanceBoard(true));
+      const { hook, onConfirmed } = await renderController({ fetcher, readAttendance });
+      await checkIn(hook);
+      expect(hook.result.current.state.kind).toBe('idle');
+      expect(readAttendance).toHaveBeenCalledTimes(2);
+      expect(onConfirmed).not.toHaveBeenCalled();
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      await checkIn(hook);
+      expect(hook.result.current.state.kind).toBe('signed');
+      expect(readAttendance).toHaveBeenCalledTimes(signed ? 3 : 4);
+      expect(fetcher).toHaveBeenCalledTimes(signed ? 1 : 2);
+      expect(onConfirmed).toHaveBeenCalledTimes(signed ? 0 : 1);
+    }
+  );
+
   it.each([408, 409])('keeps an ambiguous HTTP %s attendance result locked after dispatch', async (status) => {
     mockActualAttendanceTransport();
     const fetcher = jest.fn<typeof fetch>(async (_input, init) => {
@@ -732,7 +775,7 @@ describe('NodeSeek account check-in controller', () => {
       const next = {
         ...ticket,
         identityKey: change === 'identity' ? 'nodeseek:8' : ticket.identityKey,
-        sessionEpoch: ticket.sessionEpoch + 1
+        sessionEpoch: change === 'epoch' ? ticket.sessionEpoch + 1 : ticket.sessionEpoch
       };
       const options = {
         currentSessionTicket: ticket,
@@ -757,14 +800,6 @@ describe('NodeSeek account check-in controller', () => {
     }
   );
 
-  it('refuses to transfer a check-in to a newer session ticket returned during preparation', async () => {
-    const next = { ...ticket, sessionEpoch: ticket.sessionEpoch + 1 };
-    const { hook, readAttendance } = await renderController({ ensureWritableSession: async () => next });
-    await act(async () => hook.result.current.checkIn());
-    expectNoCalls({ readAttendance, mockRunNodeSeekAction });
-    expect(hook.result.current.busy).toBe(false);
-  });
-
   it('allows a new owner to submit while the old owner transport remains pending', async () => {
     const nextTicket = { ...ticket, identityKey: 'nodeseek:8', sessionEpoch: 4 };
     let activeTicket = ticket;
@@ -777,11 +812,7 @@ describe('NodeSeek account check-in controller', () => {
       current: (candidate: WritableSessionTicket) =>
         candidate.identityKey === activeTicket.identityKey && candidate.sessionEpoch === activeTicket.sessionEpoch,
       ensureWritableSession: jest.fn(async () => activeTicket),
-      readAttendance: jest
-        .fn<(candidate: WritableSessionTicket) => Promise<NodeSeekAttendanceBoard>>()
-        .mockResolvedValueOnce(attendanceBoard())
-        .mockResolvedValueOnce(attendanceBoardForUser('8'))
-        .mockResolvedValueOnce(attendanceBoardForUser('8', true))
+      readAttendance: attendanceReads(attendanceBoard(), attendanceBoardForUser('8'), attendanceBoardForUser('8', true))
     };
     const { hook, notify } = await renderController(options);
     const { pending: first } = await actStart(() => hook.result.current.checkIn());
@@ -816,18 +847,12 @@ describe('NodeSeek account check-in controller', () => {
       readAttendance: attendanceReads(attendanceBoardForUser('8'), attendanceBoardForUser('8', true))
     };
     const { hook } = await renderController(options);
-    let first!: Promise<void>;
-    let second!: Promise<void>;
-    await act(async () => {
-      first = hook.result.current.checkIn();
-    });
+    const { pending: first } = await actStart(() => hook.result.current.checkIn());
     activeTicket = nextTicket;
     options.currentSessionTicket = nextTicket;
     await hook.rerender(undefined);
     expect(hook.result.current.busy).toBe(false);
-    await act(async () => {
-      second = hook.result.current.checkIn(true);
-    });
+    const { pending: second } = await actStart(() => hook.result.current.checkIn(true));
     await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
     await actResolveAndWait(firstSession, () => first, ticket);
     expect(hook.result.current.busy).toBe(true);

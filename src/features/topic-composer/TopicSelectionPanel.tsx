@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { FlatList, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { Chip, List, Searchbar } from 'react-native-paper';
 import { CheckCircle2, CheckSquare2, Circle, Plus, Search, Square, X } from 'lucide-react-native';
-import { sameTopicTag, type TopicDraft, type TopicTag } from '@/domain/forum/topicComposer';
+import { requiredTagGroupMessage, sameTopicTag, type TopicDraft, type TopicTag } from '@/domain/forum/topicComposer';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import type { useTopicComposerController } from './useTopicComposerController';
@@ -94,12 +94,8 @@ export function TopicSelectionPanel({
     !tagResult.tags.some(matchesTag);
   const loading = mode === 'tags' && tagSearch.loading;
   const requiredGroupHint =
-    tagRulesCurrent && tagResult?.requiredGroup
-      ? `请从 ${tagResult.requiredGroup.name} 选择至少 ${tagResult.requiredGroup.minCount} 个标签`
-      : '';
-  const showRequiredGroup =
-    requiredGroupHint &&
-    ![hint, error].some((message) => message?.replace(/\s/g, '') === requiredGroupHint.replace(/\s/g, ''));
+    tagRulesCurrent && tagResult?.requiredGroup ? requiredTagGroupMessage(tagResult.requiredGroup) : '';
+  const showRequiredGroup = requiredGroupHint && ![hint, error].includes(requiredGroupHint);
   const searchLabel = mode === 'categories' ? '搜索版块' : '搜索标签';
   const CheckedIcon = mode === 'categories' ? CheckCircle2 : CheckSquare2;
   const EmptyIcon = mode === 'categories' ? Circle : Square;
@@ -267,7 +263,6 @@ export function TopicSelectionPanel({
                 <AppButton
                   icon={Plus}
                   variant="primary"
-                  accessibilityLabel={`创建标签“${input}”`}
                   label={`创建标签“${input}”`}
                   disabled={c.busy}
                   onPress={() => {

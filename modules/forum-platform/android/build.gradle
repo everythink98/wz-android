@@ -6,6 +6,44 @@ version = '1.0.0'
 
 expoModule { canBePublished = false }
 
+def transport = new groovy.json.JsonSlurper().parse(file('transport-lock.json'))
+def transportRepo = rootProject.file("../${transport.repository}")
+def transportPath = "${transport.group.replace('.', '/')}/${transport.artifact}/${transport.version}"
+['aar', 'pom'].each { ext ->
+  def artifact = new File(transportRepo, "${transportPath}/${transport.artifact}-${transport.version}.${ext}")
+  if (!artifact.isFile() || !java.security.MessageDigest.getInstance('SHA-256').digest(artifact.bytes)
+      .encodeHex().toString().equalsIgnoreCase(transport.sha256[ext])) {
+    throw new GradleException("Missing or invalid ${artifact.name}. Run pwsh -File modules/forum-platform/transport/prepare.ps1 -From <version-directory>")
+  }
+}
+
+// Both the Expo module and its consumers resolve this transitive dependency.
+rootProject.allprojects {
+  repositories {
+    exclusiveContent {
+      forRepository {
+        maven {
+          name = 'yuetanTransport'
+          url = transportRepo.toURI()
+          metadataSources {
+            mavenPom()
+            ignoreGradleMetadataRedirection()
+          }
+        }
+      }
+      filter { includeModule(transport.group, transport.artifact) }
+    }
+  }
+}
+
+def catalog = providers.exec {
+  workingDir projectDir
+  commandLine 'node', '--no-warnings', 'catalog.mjs'
+}.standardOutput.asText.get()
+def forumRows = new groovy.json.JsonSlurper().parseText(catalog).collect { row ->
+  'new String[]{' + row.collect { groovy.json.JsonOutput.toJson(it) }.join(',') + '}'
+}
+
 // Compile against the same AndroidX and networking versions used by the Release APK.
 androidComponents.onVariants(androidComponents.selector().all()) { it.compileConfiguration.shouldResolveConsistentlyWith(it.runtimeConfiguration) }
 
@@ -15,6 +53,7 @@ android {
   defaultConfig {
     versionCode = 1
     versionName = '1.0.0'
+    buildConfigField 'String[][]', 'FORUM_NETWORK_SITES', 'new String[][]{' + forumRows.join(',') + '}'
     consumerProguardFiles('consumer-rules.pro')
     def css = new groovy.json.JsonSlurper().parse(file('../../../src/platform/web/styles.generated.json')).svgPoster
     if (!css) throw new GradleException('Run npm run build:composer to generate SVG poster styles')
@@ -24,7 +63,14 @@ android {
     unitTests.returnDefaultValues = true
     unitTests.includeAndroidResources = true
     // Host TLS and Robolectric's Android security providers have process-wide configuration.
-    unitTests.all { forkEvery = 1 }
+    unitTests.all {
+      forkEvery = 1
+      // Keep one JVM per test class, with headroom for the other projects in this build.
+      def requested = project.providers.gradleProperty('wzForumTestForks').orNull
+      maxParallelForks = requested == null
+        ? Math.min(3, Math.max(1, Runtime.getRuntime().availableProcessors().intdiv(4)))
+        : Integer.parseInt(requested)
+    }
   }
   sourceSets {
     test.java.srcDir('src/testShared/java')
@@ -40,6 +86,7 @@ configurations.matching { it.name.endsWith('UnitTestRuntimeClasspath') }.configu
 dependencies {
   implementation(platform('com.squareup.okhttp3:okhttp-bom:4.12.1'))
   implementation('org.conscrypt:conscrypt-android:2.10.0')
+  implementation('org.bouncycastle:bcpkix-jdk18on:1.87')
   implementation('com.facebook.react:react-android')
   implementation project(':expo-image')
   implementation project(':expo-video')
@@ -48,13 +95,11 @@ dependencies {
   implementation('androidx.browser:browser:1.10.0')
   implementation('org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2')
   implementation('androidx.webkit:webkit:1.17.0')
-  implementation('org.chromium.net:cronet-bundled:500.0.2')
-  implementation('com.google.net.cronet:cronet-okhttp:0.1.1') {
-    exclude group: 'com.squareup.okhttp3', module: 'okhttp'
-    exclude group: 'com.squareup.okio', module: 'okio'
-    exclude group: 'org.chromium.net', module: 'cronet-api'
+  implementation("${transport.group}:${transport.artifact}") {
+    version { strictly(transport.version) }
   }
   testImplementation('junit:junit:4.13.2')
+  testImplementation('org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2')
   testImplementation('org.robolectric:robolectric:4.16')
   testImplementation('org.conscrypt:conscrypt-openjdk-uber:2.10.0')
   testImplementation('androidx.media3:media3-common:1.9.1')

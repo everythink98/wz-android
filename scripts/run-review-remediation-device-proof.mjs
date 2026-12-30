@@ -1,15 +1,16 @@
-import { checkAndroidArtifact } from './android-artifact.mjs';
+import { checkAndroidArtifact, checkReplayInputs, recordReplayInput } from './android-artifact.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import path from 'node:path';
 import { projectRootFromScript } from './adb-runtime.mjs';
-import { installDeviceApk } from './device-apk-install.mjs';
+import { installCheckedDeviceApk } from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
-import { pollDeviceProofReceipt, readAndroidSdkVersion } from './device-proof-runtime.mjs';
-import { runAgentDevice } from './agent-device-runtime.mjs';
+import { pollDeviceProofReceipt, readAndroidSdkVersion, readDeviceProofReceipt } from './device-proof-runtime.mjs';
+import { assertCompleteDeviceReplay, runAgentDevice } from './agent-device-runtime.mjs';
 import { createStagedProofFiles } from './staged-proof-files.mjs';
 import { withProofNotificationPermission } from './review-proof-notification-permission.mjs';
 import { proofDeviceForSerial, resumeProofCheckpoint, withProofCheckpoint } from './review-proof-checkpoint.mjs';
@@ -49,8 +50,9 @@ if (values['exercise-failure'] === 'cancel-import' && !recovery)
   throw new Error('cancel-import requires recovery acceptance');
 if (values['resume-restore'] && (values.apk || values.build || values.acceptance || values['exercise-failure']))
   throw new Error('Resume cannot install or run new acceptance');
-if (values.apk)
-  checkAndroidArtifact(root, path.resolve(values.apk), { entry: 'dev/review-remediation-proof/index.tsx' });
+const entry = 'dev/review-remediation-proof/index.tsx';
+const replays = {};
+let artifact = values.apk && checkAndroidArtifact(root, path.resolve(values.apk), { entry });
 const output = resolveNewScratchOutput(
   path.join(root, '.codex-tmp'),
   values.output,
@@ -69,48 +71,140 @@ if (values['resume-restore']) {
   process.exit(0);
 }
 if (values.build) {
-  values.apk = buildDeviceProof(root, {
+  const built = buildDeviceProof(root, {
     name: 'review-remediation-proof',
-    entryFile: 'dev/review-remediation-proof/index.tsx',
+    entryFile: entry,
     scheme: 'wzreviewproofv2'
-  }).apk;
+  });
+  values.apk = built.apk;
+  artifact = built.artifact;
   console.log(`Proof APK: ${values.apk}`);
 }
-const install = () => installDeviceApk({ adb, pkg, apk: path.resolve(values.apk), expected: before });
+const install = () =>
+  installCheckedDeviceApk(root, artifact, { adb, pkg, apk: path.resolve(values.apk), expected: before });
 let context;
+let businessResult;
+
+function assertReceiptIdentity(receipt) {
+  if (
+    !artifact.buildId ||
+    receipt.buildId !== artifact.buildId ||
+    receipt.isHermes !== true ||
+    receipt.isDev !== false ||
+    (values.acceptance && receipt.mode !== values.acceptance)
+  )
+    throw new Error('Review proof receipt identity mismatch');
+}
+
+function completeDeletionBoundaries({ restored, results }) {
+  return (
+    restored === true &&
+    Array.isArray(results) &&
+    results.length === 27 &&
+    [999, 1000, 1001].every((count) =>
+      [1, 2, 3].every((day) =>
+        ['favorites', 'history', 'followedUsers'].every((collection) =>
+          results.some(
+            (row) =>
+              row?.count === count && row.day === day && row.collection === collection && row.present === (day === 3)
+          )
+        )
+      )
+    )
+  );
+}
+
+function runReplay(file, session, environment, timeout) {
+  recordReplayInput(root, replays, file);
+  const destination = path.join(path.dirname(output), session);
+  const junit = destination + '.junit.xml';
+  runAgentDevice(
+    [
+      'test',
+      file,
+      '--retries',
+      '0',
+      '--fail-fast',
+      '--artifacts-dir',
+      destination,
+      '--platform',
+      'android',
+      '--serial',
+      values.serial,
+      '--device',
+      avd.replaceAll('_', ' '),
+      '--session',
+      session,
+      '--reporter',
+      'default',
+      '--reporter',
+      `junit:${junit}`,
+      ...environment
+    ],
+    { timeout, cwd: root }
+  );
+  assertCompleteDeviceReplay(readFileSync(junit, 'utf8'), file, session);
+}
+
+function cancellationReplay(source) {
+  const lines = source.split(/\r?\n/u);
+  const selectsInvalid = (line) => line.trim() === 'press text="${INVALID_FILE}"';
+  if (lines.filter(selectsInvalid).length !== 1)
+    throw new Error('cancel-import requires exactly one invalid file selection');
+  return [
+    ...lines.slice(0, lines.findIndex(selectsInvalid)),
+    'back',
+    'wait 1000',
+    'wait label="核对保护" 10000',
+    'press label="核对保护"',
+    ''
+  ].join('\n');
+}
 
 function writeSuccessfulProof(outcome) {
   try {
     const after = checkpointDevice.identity();
     if (after.uid !== before.uid || after.firstInstallTime !== before.firstInstallTime)
       throw new Error('Installation identity changed');
+    if (after.apkSha256 !== artifact.sha256) throw new Error('Installed review proof APK changed');
+    checkReplayInputs(root, replays);
+    writeFileSync(
+      output,
+      JSON.stringify(
+        { ...context, replays, business: outcome.result, restoration: outcome.checkpoint, passed: true },
+        null,
+        2
+      )
+    );
   } catch (cause) {
     throw Object.assign(cause instanceof Error ? cause : new Error(String(cause)), { checkpoint: outcome.checkpoint });
   }
-  writeFileSync(
-    output,
-    JSON.stringify({ ...context, business: outcome.result, restoration: outcome.checkpoint, passed: true }, null, 2)
-  );
 }
 
-function writeFailedProof(business, error, unconfirmedFiles = []) {
-  mkdirSync(path.dirname(output), { recursive: true });
-  writeFileSync(
-    output,
-    JSON.stringify(
-      {
-        ...context,
-        business,
-        restoration: error.checkpoint,
-        passed: false,
-        error: String(error),
-        causes: error.errors?.map(String),
-        ...(unconfirmedFiles.length ? { unconfirmedFiles } : {})
-      },
-      null,
-      2
-    )
-  );
+function writeFailedProof(error, unconfirmedFiles = []) {
+  try {
+    mkdirSync(path.dirname(output), { recursive: true });
+    writeFileSync(
+      output,
+      JSON.stringify(
+        {
+          ...context,
+          business: businessResult,
+          restoration: error.checkpoint,
+          passed: false,
+          error: String(error),
+          causes: error.errors?.map(String),
+          ...(unconfirmedFiles.length ? { unconfirmedFiles } : {})
+        },
+        null,
+        2
+      )
+    );
+  } catch (reportError) {
+    throw Object.assign(new AggregateError([error, reportError], 'Review proof and failure report both failed'), {
+      checkpoint: error.checkpoint
+    });
+  }
 }
 
 if (values.acceptance) {
@@ -118,8 +212,7 @@ if (values.acceptance) {
   const token = randomUUID().replaceAll('-', '');
   const session = `remediation-${mode}-${token}`;
   const deviceFiles = createStagedProofFiles((file) => adb('shell', 'rm', '-f', file));
-  let businessResult;
-  /** @param {'first' | 'passed'} expectation */
+  /** @param {'first' | 'passed' | 'cancelled'} expectation */
   const waitForReceipt = (expectation = 'first') =>
     pollDeviceProofReceipt(
       adb,
@@ -130,10 +223,25 @@ if (values.acceptance) {
       500,
       `Acceptance timed out: ${mode}`,
       (receipt) => {
+        assertReceiptIdentity(receipt);
         businessResult = receipt;
         mkdirSync(path.dirname(output), { recursive: true });
         writeFileSync(output, JSON.stringify({ ...context, ...receipt }, null, 2));
         if (receipt.checkpoint === 'failed') throw new Error(`Acceptance failed: ${mode}; see ${output}`);
+        if (expectation === 'cancelled') {
+          if (
+            receipt.checkpoint === 'checked' &&
+            receipt.invalidImports === 0 &&
+            receipt.notificationIntentChecks === 2 &&
+            Array.isArray(receipt.stages) &&
+            receipt.stages.length === 2 &&
+            receipt.stages.every((stage) => stage === 'recovery-preserved')
+          )
+            return receipt;
+          if (receipt.checkpoint === 'passed' || receipt.invalidImports > 0)
+            throw new Error('cancel-import unexpectedly completed an import');
+          return;
+        }
         if (expectation === 'first' || receipt.checkpoint === 'passed') return receipt;
       }
     );
@@ -181,38 +289,21 @@ if (values.acceptance) {
                 environment.push('-e', `${kind.toUpperCase()}_FILE=${name}`);
               }
             }
-            let replay = `dev/review-remediation-proof/${recovery ? 'recovery' : mode}.ad`;
+            let replay = path.join(root, `dev/review-remediation-proof/${recovery ? 'recovery' : mode}.ad`);
             if (values['exercise-failure'] === 'cancel-import') {
-              const canceled = readFileSync(path.join(root, replay), 'utf8').replace(
-                'press text="${INVALID_FILE}"',
-                'back'
-              );
+              const canceled = cancellationReplay(readFileSync(replay, 'utf8'));
               replay = `${output}.ad`;
               writeFileSync(replay, canceled, { flag: 'wx' });
             }
-            runAgentDevice([
-              'test',
-              replay,
-              '--retries',
-              '0',
-              '--artifacts-dir',
-              path.join(path.dirname(output), session),
-              '--platform',
-              'android',
-              '--serial',
-              values.serial,
-              '--device',
-              avd.replaceAll('_', ' '),
-              '--session',
-              session,
-              ...environment
-            ]);
+            // Allow 30 seconds for runner startup and JUnit output beyond the replay's own budget.
+            runReplay(replay, session, environment, recovery ? 210_000 : 150_000);
+            if (values['exercise-failure'] === 'cancel-import') {
+              await waitForReceipt('cancelled');
+              throw new Error('Controlled import cancellation');
+            }
           }
           const result = await waitForReceipt('passed');
-          businessResult = result;
           if (
-            !result.isHermes ||
-            result.isDev !== false ||
             (recovery &&
               !(
                 result.notificationIntentChecks >= 2 &&
@@ -225,7 +316,7 @@ if (values.acceptance) {
                 result.restoredHistoryCount === 5002 &&
                 result.stages?.includes('cold-legacy-merged')
               )) ||
-            (mode === 'boundaries' && (result.results?.length !== 27 || !result.restored))
+            (mode === 'boundaries' && !completeDeletionBoundaries(result))
           )
             throw new Error('Incomplete acceptance evidence');
           if (values['exercise-failure'] === 'after-replay')
@@ -236,7 +327,10 @@ if (values.acceptance) {
           try {
             writeFileSync(
               `${output}.png`,
-              execFileSync('adb', ['-s', values.serial, 'exec-out', 'screencap', '-p'], { maxBuffer: 16 * 1024 * 1024 })
+              execFileSync('adb', ['-s', values.serial, 'exec-out', 'screencap', '-p'], {
+                env: unsignedReleaseChildEnv(process.env, {}),
+                maxBuffer: 16 * 1024 * 1024
+              })
             );
           } catch (captureError) {
             if (error instanceof Error) Object.assign(error, { captureError: String(captureError) });
@@ -251,10 +345,15 @@ if (values.acceptance) {
     console.log(`Acceptance ${mode} and database restoration passed. Receipt: ${output}`);
   } catch (error) {
     try {
-      const latest = JSON.parse(adb('shell', 'run-as', pkg, 'cat', `cache/acceptance-${mode}.json`));
-      if (latest.token === token) businessResult = latest;
-    } catch {}
-    writeFailedProof(businessResult, error, deviceFiles.unconfirmedFiles());
+      const latest = readDeviceProofReceipt(() => adb('shell', 'run-as', pkg, 'cat', `cache/acceptance-${mode}.json`));
+      if (latest?.token === token) {
+        assertReceiptIdentity(latest);
+        businessResult = latest;
+      }
+    } catch (refreshError) {
+      if (error instanceof Error) Object.assign(error, { refreshError: String(refreshError) });
+    }
+    writeFailedProof(error, deviceFiles.unconfirmedFiles());
     throw error;
   }
 } else {
@@ -293,7 +392,9 @@ if (values.acceptance) {
             1000,
             'Device proof timed out',
             (receipt) => {
-              writeFileSync(output, JSON.stringify({ ...context, ...receipt }, null, 2));
+              assertReceiptIdentity(receipt);
+              businessResult = { ...context, ...receipt };
+              writeFileSync(output, JSON.stringify(businessResult, null, 2));
               if (receipt.checkpoint === 'grant-notifications') grantNotifications();
               const action = receipt.readingAction;
               if (action && !readingActions.has(action.id)) {
@@ -302,32 +403,23 @@ if (values.acceptance) {
                 if (!known || action.to !== next || action.from !== (next === 'newest' ? 'oldest' : 'newest'))
                   throw new Error('Unknown controlled reading action');
                 readingActions.add(action.id);
-                runAgentDevice([
-                  'test',
-                  'dev/review-remediation-proof/reading-order.ad',
-                  '--retries',
-                  '0',
-                  '--artifacts-dir',
-                  path.join(path.dirname(output), `reading-${action.id}`),
-                  '--platform',
-                  'android',
-                  '--serial',
-                  values.serial,
-                  '--device',
-                  avd.replaceAll('_', ' '),
-                  '--session',
+                runReplay(
+                  path.join(root, 'dev/review-remediation-proof/reading-order.ad'),
                   `remediation-reading-${token}-${action.id}`,
-                  '-e',
-                  `FROM=${action.from === 'newest' ? '倒序' : '正序'}`,
-                  '-e',
-                  `TO=${action.to === 'newest' ? '倒序' : '正序'}`,
-                  '-e',
-                  `FIRST_FLOOR=${action.to === 'newest' ? 40 : 2}`,
-                  '-e',
-                  `BEFORE=${path.join(path.dirname(output), `reading-${action.id}-before.png`)}`,
-                  '-e',
-                  `AFTER=${path.join(path.dirname(output), `reading-${action.id}-after.png`)}`
-                ]);
+                  [
+                    '-e',
+                    `FROM=${action.from === 'newest' ? '倒序' : '正序'}`,
+                    '-e',
+                    `TO=${action.to === 'newest' ? '倒序' : '正序'}`,
+                    '-e',
+                    `FIRST_FLOOR=${action.to === 'newest' ? 40 : 2}`,
+                    '-e',
+                    `BEFORE=${path.join(path.dirname(output), `reading-${action.id}-before.png`)}`,
+                    '-e',
+                    `AFTER=${path.join(path.dirname(output), `reading-${action.id}-after.png`)}`
+                  ],
+                  60_000
+                );
                 const encoded = Buffer.from(JSON.stringify({ token, id: action.id, passed: true })).toString('base64');
                 adb(
                   'shell',
@@ -346,8 +438,6 @@ if (values.acceptance) {
                 throw new Error(JSON.stringify(receipt.results.filter((result) => !result.passed)));
               if (receipt.checkpoint === 'passed') {
                 if (
-                  !receipt.isHermes ||
-                  receipt.isDev !== false ||
                   !completeReviewProofResults(receipt.results) ||
                   !completeReadingEntryMetrics(receipt.results) ||
                   !completeContentChainMetrics(receipt.results) ||
@@ -361,14 +451,13 @@ if (values.acceptance) {
             }
           );
         });
-        return JSON.parse(readFileSync(output, 'utf8'));
+        return businessResult;
       }
     });
     writeSuccessfulProof(outcome);
     console.log(`Device proof and database restoration passed. Receipt: ${output}`);
   } catch (error) {
-    const business = existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : undefined;
-    writeFailedProof(business, error);
+    writeFailedProof(error);
     throw error;
   }
 }

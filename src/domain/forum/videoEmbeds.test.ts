@@ -18,6 +18,11 @@ describe('NodeSeek video embeds', () => {
       sourceUrl: 'https://player.bilibili.com/player.html?bvid=BV1GUdgBdESz',
       embedUrl: 'https://player.bilibili.com/player.html?bvid=BV1GUdgBdESz'
     });
+    expect(nsEmbedFromUrl('http://player.bilibili.com/player.html?aid=123')).toEqual({
+      type: 'bilibili',
+      sourceUrl: 'http://player.bilibili.com/player.html?aid=123',
+      embedUrl: 'https://player.bilibili.com/player.html?aid=123'
+    });
     expect(bilibiliEmbedUrlFromUrl('https://b23.tv/demo')).toBeUndefined();
     expect(bilibiliEmbedUrlFromUrl('https://www.youtube.com/watch?v=demo')).toBeUndefined();
     expect(bilibiliEmbedUrlFromUrl('https://player.bilibili.com/player.html?foo=bar')).toBeUndefined();

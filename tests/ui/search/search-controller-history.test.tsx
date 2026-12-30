@@ -3,11 +3,9 @@ import {
   mockStorageSetItem,
   type Deferred,
   standardTopic,
-  mockSearchTopics,
   renderSearch,
   runSearch,
   resolveDeferred,
-  rejectDeferred,
   setupSearchController
 } from './searchControllerFixture';
 import { lastTopicPage } from '../../helpers/topicPage';
@@ -54,31 +52,30 @@ async function expectReopenedRecentSearches(gateway: ReadGateway, expected: stri
 describe('search controller history', () => {
   setupSearchController();
 
-  it.each([{ original: [] }, { original: ['A'] }])(
-    'persists deletion during a pending history write from $original',
-    async ({ original }) => {
-      const storage = mockHistoryStorage(original, { blockFirstWrite: true });
+  it.each(['saved', 'failed'])(
+    'orders a reopened search after a %s deletion still pending at unmount',
+    async (result) => {
+      const storage = mockHistoryStorage(['old'], { blockFirstWrite: true });
       const { hook, gateway } = await renderSearch();
+      await waitFor(() => expect(hook.result.current.recentSearches).toEqual(['old']));
+      await act(() => hook.result.current.removeRecentSearch('old'));
+      await waitFor(() => expect(storage.writes).toHaveLength(1));
+      await hook.unmount();
+
+      const { hook: reopened } = await renderSearch({ gateway });
       try {
-        await waitFor(() => expect(hook.result.current.recentSearches).toEqual(original));
-        await runSearch(hook, { query: 'B', source: 'v2ex' });
-        await waitFor(() => expect(storage.writes).toHaveLength(1));
-        await act(async () => hook.result.current.removeRecentSearch('B'));
-        expect(hook.result.current.recentSearches).toEqual(original);
-        await hook.unmount();
+        await runSearch(reopened, { query: 'new', source: 'v2ex' });
         await act(async () => {
-          storage.pending.resolve();
-          await Promise.all(storage.writes);
+          if (result === 'saved') storage.pending.resolve();
+          else storage.pending.reject(new Error('failed old write'));
+          await Promise.allSettled(storage.writes);
         });
-        await waitFor(() => expect(storage.getSaved()).toBe(JSON.stringify(original)));
-        await hook.unmount();
-        await expectReopenedRecentSearches(gateway, original);
+        const expected = result === 'saved' ? ['new'] : ['new', 'old'];
+        await waitFor(() => expect(storage.getParsed()).toEqual(expected));
+        expect(reopened.result.current.recentSearches).toEqual(expected);
       } finally {
         storage.pending.resolve();
-        await Promise.allSettled(storage.writes);
-        await hook.unmount();
-        mockStorageGetItem.mockReset().mockResolvedValue(null);
-        mockStorageSetItem.mockReset().mockResolvedValue(undefined);
+        await reopened.unmount();
       }
     }
   );
@@ -111,36 +108,32 @@ describe('search controller history', () => {
         storage.pending.resolve();
         await Promise.allSettled(storage.writes);
         await hook.unmount();
-        mockStorageGetItem.mockReset().mockResolvedValue(null);
-        mockStorageSetItem.mockReset().mockResolvedValue(undefined);
       }
     }
   );
 
-  it('persists a search submitted before saved history finishes loading', async () => {
-    const storedHistory = Promise.withResolvers<string | null>();
-    mockStorageGetItem.mockImplementationOnce(async () => storedHistory.promise);
-    const { hook } = await renderSearch({
-      bareSemantic: true,
-      searchTopics: async () => lastTopicPage([standardTopic])
-    });
+  it('merges edits before a reopened route reads history when the first read outlives its route', async () => {
+    const storage = mockHistoryStorage(['remove', 'saved']);
+    const read = Promise.withResolvers<string | null>();
+    mockStorageGetItem.mockReturnValueOnce(read.promise);
+    const { hook, gateway } = await renderSearch();
+    await runSearch(hook, { source: 'v2ex', query: 'remove' });
+    await act(() => hook.result.current.removeRecentSearch('remove'));
+    await runSearch(hook, { query: 'first' });
+    await hook.unmount();
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'removed before restore', source: 'linuxdo' });
-      hook.result.current.removeRecentSearch('removed before restore');
-      await hook.result.current.runSearch({ query: 'new query', source: 'linuxdo' });
-    });
-    expect(hook.result.current.recentSearches).toEqual(['new query']);
-
-    await resolveDeferred(storedHistory, JSON.stringify(['saved query', 'removed before restore']));
-
-    await waitFor(() => {
-      expect(hook.result.current.recentSearches).toEqual(['new query', 'saved query']);
-      expect(mockStorageSetItem).toHaveBeenCalledWith(
-        'reader-search-history',
-        JSON.stringify(['new query', 'saved query'])
-      );
-    });
+    const { hook: reopened } = await renderSearch({ gateway });
+    try {
+      await runSearch(reopened, { source: 'v2ex', query: 'second' });
+      expect(mockStorageSetItem).not.toHaveBeenCalled();
+      await resolveDeferred(read, storage.getSaved() ?? null);
+      const expected = ['second', 'first', 'saved'];
+      await waitFor(() => expect(reopened.result.current.recentSearches).toEqual(expected));
+      await waitFor(() => expect(storage.getParsed()).toEqual(expected));
+    } finally {
+      read.resolve(null);
+      await reopened.unmount();
+    }
   });
 
   it.each([
@@ -173,17 +166,6 @@ describe('search controller history', () => {
         JSON.stringify([restoredQuery, 'saved query'])
       )
     );
-  });
-
-  it('does not overwrite saved history when the initial storage read fails', async () => {
-    const storedHistory = Promise.withResolvers<string | null>();
-    mockStorageGetItem.mockImplementationOnce(async () => storedHistory.promise);
-    const { hook } = await renderSearch({ bareSemantic: true, searchTopics: mockSearchTopics() });
-
-    await rejectDeferred(storedHistory, new Error('storage unavailable'));
-
-    expect(hook.result.current.recentSearches).toEqual([]);
-    expect(mockStorageSetItem).not.toHaveBeenCalled();
   });
 
   it.each(['add', 'remove'] as const)(
@@ -223,46 +205,6 @@ describe('search controller history', () => {
       await expectReopenedRecentSearches(gateway, latestSaved);
     }
   );
-
-  it('keeps a newer search intent after an older history write fails', async () => {
-    const storage = mockHistoryStorage(['saved query']);
-    const pending = storage.blockNextWrite();
-    const { hook, notify } = await renderSearch();
-    try {
-      await waitFor(() => expect(hook.result.current.recentSearches).toEqual(['saved query']));
-      await runSearch(hook, { query: 'first search', source: 'v2ex' });
-      await waitFor(() => expect(mockStorageSetItem).toHaveBeenCalledTimes(1));
-      await runSearch(hook, { query: 'second search', source: 'v2ex' });
-      const latest = ['second search', 'first search', 'saved query'];
-      expect(hook.result.current.recentSearches).toEqual(latest);
-      await act(async () => pending.reject(new Error('temporary local write failure')));
-      await waitFor(() => expect(storage.getParsed()).toEqual(latest));
-      expect(hook.result.current.recentSearches).toEqual(latest);
-      expect(notify).not.toHaveBeenCalled();
-    } finally {
-      pending.resolve();
-      await hook.unmount();
-    }
-  });
-
-  it('does not report a failed search history write after its route closes', async () => {
-    const stored = JSON.stringify(['saved query']);
-    mockStorageGetItem.mockResolvedValueOnce(stored);
-    const pending = Promise.withResolvers<void>();
-    mockStorageSetItem.mockImplementationOnce(() => pending.promise);
-    const { hook, gateway, notify } = await renderSearch();
-    try {
-      await waitFor(() => expect(hook.result.current.recentSearches).toEqual(['saved query']));
-      await act(async () => hook.result.current.removeRecentSearch('saved query'));
-      await waitFor(() => expect(mockStorageSetItem).toHaveBeenCalledTimes(1));
-    } finally {
-      await hook.unmount();
-      await act(async () => pending.reject(new Error('temporary local write failure')));
-    }
-    expect(notify).not.toHaveBeenCalled();
-    mockStorageGetItem.mockResolvedValueOnce(stored);
-    await expectReopenedRecentSearches(gateway, ['saved query']);
-  });
 
   it('retries a failed history read before persisting a new search', async () => {
     mockStorageGetItem

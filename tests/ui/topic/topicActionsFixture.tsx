@@ -1,8 +1,13 @@
 import { queryPlan, testReadAccess } from '../../helpers/readPlans';
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
-import { projectTestAccountSessions, testAccountUser, createSiteSessionStates } from '../../helpers/accountSessions';
-import { testPostInteractionReads } from '../topicInteractionFixture';
+import {
+  projectTestAccountSessions,
+  testAccountUser,
+  createSiteSessionStates,
+  type SiteSessionStates
+} from '../../helpers/accountSessions';
+import { testPostInteractionReads, testReplyView } from '../topicInteractionFixture';
 import { afterEach, beforeEach, expect, jest } from '@jest/globals';
 import { AppDialog } from '@/ui/controls/appDialog';
 
@@ -16,11 +21,11 @@ import { mockUploadReceipt } from '../../helpers/uploadReceipt';
 import type { TopicActionsRuntime } from '@/features/topic/actions/topicActionRuntime';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
-import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { appQueryClient } from '@/platform/query/serverState';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import { type SiteSessionStates, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { Reply, Source, TopicDetail, TopicPoll } from '@/domain/forum/models';
 import { QueryObserver, type QueryKey } from '@tanstack/react-query';
 import {
@@ -30,6 +35,7 @@ import {
 } from '@/domain/forum/structuredComposer';
 import { prepareRequestToSend } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
+import { acceptSubmission, nonEmptyRichSnapshot } from './replySnapshot';
 
 import { testForumUser } from '../../helpers/topicFixtures';
 
@@ -133,10 +139,6 @@ export function nodeSeekLoggedInViewModels() {
   return projectTestAccountSessions(states);
 }
 
-export function plainSnapshot(markdown: string): ComposerSnapshot {
-  return { revision: 1, markdown, mode: 'rich', isEmpty: false, validationIssues: [], pendingNodeSeekPolls: [] };
-}
-
 export function snapshotWithNodeSeekPoll(localId: string): ComposerSnapshot {
   const poll = normalizePendingNodeSeekPoll({
     localId,
@@ -145,7 +147,10 @@ export function snapshotWithNodeSeekPoll(localId: string): ComposerSnapshot {
     isPublic: true,
     options: ['A', 'B']
   });
-  return { ...plainSnapshot(`正文前\n\n${nodeSeekPendingPollToken(localId)}\n\n正文后`), pendingNodeSeekPolls: [poll] };
+  return {
+    ...nonEmptyRichSnapshot(1, `正文前\n\n${nodeSeekPendingPollToken(localId)}\n\n正文后`),
+    pendingNodeSeekPolls: [poll]
+  };
 }
 
 export function mockAlertPress(text: string) {
@@ -165,7 +170,6 @@ export function captureAlert() {
   const buttons = (callIndex = -1) => spy.mock.calls.at(callIndex)?.[2] || [];
   return {
     spy,
-    buttons,
     button: (match: { text?: string; style?: string }, callIndex = -1) =>
       buttons(callIndex).find((button) => (match.text ? button.text === match.text : button.style === match.style))
         ?.onPress,
@@ -227,6 +231,12 @@ export function detailFor(source: ActionSource, patch: Partial<TopicDetail> = {}
   };
 }
 
+function actionReadAccess(epochs: ForumSessionEpochs, scope: string) {
+  return testReadAccess((source, operation) =>
+    queryPlan(source, operation, scope, source === 'v2ex' ? 0 : epochs[source])
+  );
+}
+
 export async function renderActions({
   active = true,
   sessionEpochs = initialForumSessionEpochs,
@@ -244,11 +254,11 @@ export async function renderActions({
   refreshWholeTopic = jest.fn(async () => 'completed' as const),
   siteSessionViewModels,
   siteSessionStates,
-  topicDetail = detail,
-  topicReplies = [],
+  topicDetail: initialTopicDetail = detail,
+  topicReplies: initialTopicReplies = [],
   interactionReads = {},
   ...runtime
-}: Partial<Omit<TopicActionsRuntime, 'topicDetail' | 'readGateway' | 'topicSession'>> & {
+}: Partial<Omit<TopicActionsRuntime, 'topicDetail' | 'readGateway' | 'topicSession' | 'replyView'>> & {
   readPlanScope?: string;
   siteSessionStates?: SiteSessionStates;
   topicDetail?: TopicDetail;
@@ -262,6 +272,7 @@ export async function renderActions({
       topicReplies?: Reply[];
       topicDetail?: TopicDetail;
     }) => {
+      const { topicDetail = initialTopicDetail, topicReplies = initialTopicReplies } = props;
       const sessionViews =
         props.siteSessionViewModels ||
         siteSessionViewModels ||
@@ -271,6 +282,7 @@ export async function renderActions({
           ? ''
           : JSON.stringify([sessionViews[topicDetail.source].currentUser?.id, props.sessionEpochs[topicDetail.source]]);
       const topicSession = useTopicSessionController({ notify, topic: topicDetail, accountScope });
+      const readAccess = actionReadAccess(props.sessionEpochs, readPlanScope);
       const actions = useTopicActionsController({
         isRouteFocused: () => props.active ?? active,
         active: props.active ?? active,
@@ -287,17 +299,22 @@ export async function renderActions({
             sessionEpoch: props.sessionEpochs[source]
           })),
         fetcher: async (url, init) => {
-          const preflightPath = /^https:\/\/linux\.do\/t\/42(?:\/(\d+|posts))?\.json(?:\?|$)/.exec(String(url));
-          if (!topicDetail.isPrivateMessage && preflightPath && (!init?.method || init.method === 'GET')) {
+          const preflightPath = /^https:\/\/linux\.do\/t\/(\d+)(?:\/(?:\d+|posts))?\.json(?:\?|$)/.exec(String(url));
+          if (
+            topicDetail.source === 'linuxdo' &&
+            !topicDetail.isPrivateMessage &&
+            preflightPath?.[1] === topicDetail.id &&
+            (!init?.method || init.method === 'GET')
+          ) {
             prepareRequestToSend(init);
             return Response.json({
-              id: 42,
+              id: Number(topicDetail.id),
               archetype: 'regular',
-              details: { can_create_post: (props.topicDetail ?? topicDetail).canCreatePost === true },
+              details: { can_create_post: topicDetail.canCreatePost === true },
               post_stream: {
-                posts: (props.topicReplies ?? topicReplies).map((reply) => ({
+                posts: topicReplies.map((reply) => ({
                   id: reply.commentId,
-                  topic_id: 42,
+                  topic_id: Number(topicDetail.id),
                   post_number: reply.floor,
                   can_edit: reply.canEdit
                 }))
@@ -316,18 +333,13 @@ export async function renderActions({
         notify,
         onSessionExpired,
         requestAccountRecheck,
-        readGateway: {
-          ...testPostInteractionReads(),
-          ...interactionReads,
-          ...testReadAccess((source, operation) =>
-            queryPlan(source, operation, readPlanScope, source === 'v2ex' ? 0 : props.sessionEpochs[source])
-          )
-        },
+        readGateway: { ...testPostInteractionReads(), ...interactionReads, ...readAccess },
+        replyView: testReplyView(topicDetail, readAccess, topicSession.state.replyOrder),
         refreshTopicReplies,
         refreshWholeTopic,
         siteSessionViewModels: sessionViews,
-        topicDetail: props.topicDetail ?? topicDetail,
-        topicReplies: props.topicReplies ?? topicReplies,
+        topicDetail,
+        topicReplies,
         topicSession
       });
       return { actions, topicSession, canReplyAtRender: actions.decisionFor({ action: 'reply' }).allowed };
@@ -369,21 +381,19 @@ export function rerenderActive(hook: ActionsHook, active: boolean) {
   return hook.rerender({ active, sessionEpochs: initialForumSessionEpochs });
 }
 
-export function changeReplyDraft(hook: ActionsHook, content: string) {
-  return act(async () => {
-    hook.result.current.topicSession.commands.composer.changeContent(content);
-  });
+export async function changeReplyDraft(hook: ActionsHook, content: string) {
+  const snapshot = nonEmptyRichSnapshot(1, content);
+  await act(() => hook.result.current.topicSession.commands.composer.changeSnapshot(snapshot));
+  return snapshot;
 }
 
-export function editReplyDraft(hook: ActionsHook, reply: Reply, content: string) {
-  return act(async () => {
-    await hook.result.current.actions.editReply(reply);
-    hook.result.current.topicSession.commands.composer.changeContent(content);
-  });
+export async function editReplyDraft(hook: ActionsHook, reply: Reply, content: string) {
+  await actAndWait(() => hook.result.current.actions.editReply(reply));
+  return changeReplyDraft(hook, content);
 }
 
-export function submitReplyDraft(hook: ActionsHook, snapshot?: ComposerSnapshot) {
-  return actAndWait(() => hook.result.current.actions.submitReply(snapshot));
+export function submitReplyDraft(hook: ActionsHook, snapshot: ComposerSnapshot) {
+  return actAndWait(() => hook.result.current.actions.submitReply(snapshot, acceptSubmission));
 }
 
 export function expectLikeVerification(hook: ActionsHook, target: Reply | TopicDetail, interaction?: 'upvote') {
@@ -401,21 +411,19 @@ export function seedTopicCache(
   scope = initialForumSessionEpochs,
   readPlanScope = ''
 ) {
-  const detailKey = forumQueryKeys.topic(
-    queryPlan(
-      topicDetail.source,
-      'topic',
-      readPlanScope,
-      topicDetail.source === 'v2ex' ? 0 : scope[topicDetail.source]
-    ),
-    topicDetail.id,
-    topicDetail.isPrivateMessage
-  );
-  const repliesKey = forumQueryKeys.replies(detailKey, 'oldest', readPlanScope);
+  const { detailKey, repliesKey } = testReplyView(topicDetail, actionReadAccess(scope, readPlanScope), 'oldest');
   appQueryClient.setQueryData(detailKey, topicDetail);
   appQueryClient.setQueryData(repliesKey, {
-    pages: [{ items: topicReplies, hasMore: false, nextPage: null }],
-    pageParams: [null]
+    pages: [
+      {
+        items: topicReplies,
+        hasMore: false,
+        nextPage: null,
+        currentPage: 1,
+        currentOffset: null,
+        position: { kind: 'start' }
+      }
+    ]
   });
   return { detailKey, repliesKey };
 }

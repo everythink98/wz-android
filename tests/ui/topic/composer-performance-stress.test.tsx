@@ -50,7 +50,6 @@ describe('large composer documents under repeated interaction', () => {
       const acknowledgedEpochs = new WeakMap<ReturnType<typeof view.getByTestId>, number>();
       for (let round = 0; round < 3; round++) {
         transport.hold = true;
-        await fireEvent.press(view.getByText('填入测试草稿'));
         await fireEvent.press(view.getByText('打开测试回复'));
         const webView = view.getByTestId('structured-composer-webview', { includeHiddenElements: true });
         const messages = (): ComposerHostMessage[] => postedMessages(webView);
@@ -63,14 +62,17 @@ describe('large composer documents under repeated interaction', () => {
         }
         const documentEpoch = await waitFor(() => {
           const init = messages().findLast((message) => message.type === 'INIT');
-          expect(init?.payload).toMatchObject({ site: source, intentKind: 'reply' });
+          expect(init?.payload).toMatchObject({ site: source, intentKind: 'reply', markdown: '' });
           expect(init!.payload.documentEpoch).toBeGreaterThan(previousEpoch ?? -1);
           return init!.payload.documentEpoch!;
         });
         acknowledgedEpochs.set(webView, documentEpoch);
         const send = (type: string, payload: object, onMessage = webView.props.onMessage) =>
           onMessage(webViewMessage({ type, payload: { documentEpoch, ...payload } }));
-        await act(async () => send('READY', { revision: 0 }));
+        await act(async () => {
+          send('READY', { revision: 0 });
+          send('STATE_CHANGED', { revision: 1, mode: 'rich', isEmpty: false, canUndo: true, canRedo: false });
+        });
         const start = messages().length;
         for (let press = 0; press < 100; press++) await fireEvent.press(view.getByLabelText('发送回复'));
         const snapshotMessages = () =>
@@ -79,6 +81,7 @@ describe('large composer documents under repeated interaction', () => {
             .filter((message) => message.type === 'REQUEST_SNAPSHOT');
         const requests = snapshotMessages();
         expect(requests).toHaveLength(1);
+        snapshotRequests += requests.length;
         expect(requests[0]!.payload.submission).toEqual({ documentEpoch });
         const markdown = `round-${round}\n${'Pressure test document\n'.repeat(6500)}`.slice(0, 128 * 1024);
         const snapshot = nonEmptyRichSnapshot(1, markdown);
@@ -100,6 +103,7 @@ describe('large composer documents under repeated interaction', () => {
         expect(composerProofState(view).content).toBe('');
         expect(transport.confirmations).toBe(round + 1);
       }
+      expect(snapshotRequests).toBe(3);
       console.info(
         JSON.stringify({
           workload: 'composer-stress',

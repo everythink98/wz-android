@@ -398,8 +398,16 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
     replyOrderButtonText: ui.weightedText('700', theme.primary, 12, 16),
     replyListItem: { alignSelf: 'center' },
     replyLocationHighlight: {
-      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.16 : 0.09),
-      borderRadius: readerRadii.content
+      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.14 : 0.065),
+      paddingHorizontal: 8
+    },
+    replyLocationStart: {
+      borderTopLeftRadius: readerRadii.content,
+      borderTopRightRadius: readerRadii.content
+    },
+    replyLocationEnd: {
+      borderBottomLeftRadius: readerRadii.content,
+      borderBottomRightRadius: readerRadii.content
     },
     topicFooter: { alignSelf: 'center', paddingTop: 14 },
     replyEndMarker: {

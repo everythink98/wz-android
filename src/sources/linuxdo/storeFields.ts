@@ -1,4 +1,4 @@
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import type { StorePage } from '@/domain/store/catalog';
 import { normalizeStoreId, StoreError } from '@/domain/store/store';
 

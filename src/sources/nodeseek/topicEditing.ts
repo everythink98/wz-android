@@ -1,5 +1,5 @@
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import {
   type TopicDraft,
   topicEditConflict,
@@ -7,9 +7,10 @@ import {
   type TopicEditContext,
   type TopicEditResult
 } from '@/domain/forum/topicComposer';
-import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, readTextResponse, type Fetcher } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import {
+  isConfirmedNodeSeekAction,
   NodeSeekActionProtocolError,
   NODESEEK_ACTION_HEADERS,
   runNodeSeekAction,
@@ -33,7 +34,7 @@ export async function loadNodeSeekTopicEditContext(
 ): Promise<TopicEditContext> {
   const { topicId, identityKey, fetcher, signal, userAgent } = options;
   if (!/^\d+$/.test(topicId)) throw new Error('帖子 ID 不正确');
-  const response = await fetchWithTimeout(
+  const { response, text: html } = await fetchWithTimeout(
     nodeSeekTopicUrl(topicId),
     withBrowserFetchIntent(
       {
@@ -46,9 +47,9 @@ export async function loadNodeSeekTopicEditContext(
       },
       { owner: 'topic', priority: 'foreground' }
     ),
-    { fetcher, signal }
+    { fetcher, signal },
+    readTextResponse
   );
-  const html = await response.text();
   const document = parseNodeSeekPageDocument(html, response);
   throwIfNodeSeekChallenge(response, html, nodeSeekTopicUrl(topicId), document);
   const data = document.embedded;
@@ -131,9 +132,7 @@ export async function editNodeSeekTopic(options: Options & { draft: TopicDraft }
         })
       }
     });
-    if (isRecord(data) && (data.error || (Array.isArray(data.errors) && data.errors.length)))
-      return { status: 'rejected', message: 'NodeSeek 拒绝了修改' };
-    return isRecord(data) && data.success === true
+    return isConfirmedNodeSeekAction(data)
       ? { status: 'saved', message: '修改已保存' }
       : { status: 'unknown', message: 'NodeSeek 未返回明确保存结果，请到原站核对' };
   } catch (error) {

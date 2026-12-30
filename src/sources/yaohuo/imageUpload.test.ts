@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { prepareRequestToSend, RequestTimeoutError, type Fetcher } from '@/platform/network/request';
 import { mockUploadReceipt, mockYaohuoUploadCapability } from '../../../tests/helpers/uploadReceipt';
+import { deferredTextResponse } from '../../../tests/helpers/pendingFetch';
 import { MAX_YAOHUO_VIDEO_UPLOAD_BYTES, uploadYaohuoReplyImage, uploadYaohuoVideo } from './imageUpload';
 
 const file = { uri: 'file:///video.mp4', name: 'video.mp4', mimeType: 'video/mp4', size: 100 };
@@ -11,6 +12,23 @@ const primary = 'https://aapi.helioho.st/upload.php';
 const backup = 'https://tc.qdqqd.com/uploadmt';
 
 describe('妖火图床回执', () => {
+  it('cancels while reading the upload response body without switching beds', async () => {
+    const controller = new AbortController();
+    const body = deferredTextResponse();
+    const fetcher = vi.fn<Fetcher>(async (url, init) =>
+      init?.method === 'OPTIONS' ? mockYaohuoUploadCapability(url) : mockUploadReceipt(body.response, url)
+    );
+    const result = uploadYaohuoReplyImage({ file: image, fetcher, signal: controller.signal });
+    await body.reading;
+    controller.abort();
+    body.release(JSON.stringify({ code: 200, data: { url: photo } }));
+    await expect(result).rejects.toMatchObject({ name: 'RequestCanceledError' });
+    expect(fetcher.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [primary, 'OPTIONS'],
+      [primary, 'POST']
+    ]);
+  });
+
   it('accepts a wildcard preflight for an upload without credentials', async () => {
     const fetcher = vi.fn<Fetcher>(async (url, init) => {
       expect(url).toBe(primary);
@@ -57,12 +75,15 @@ describe('妖火图床回执', () => {
   it.each([{ code: 403 }, { code: 503 }, { success: false, ok: true }])(
     'leaves a code alone or conflicting success flags unconfirmed after upload (%j)',
     async (result) => {
-      const fetcher = async (url: string) => mockUploadReceipt(Response.json({ ...result, msg: '服务异常' }), url);
+      const fetcher = vi.fn(async (url: string) =>
+        mockUploadReceipt(Response.json({ ...result, msg: '服务异常', data: photo }), url)
+      );
       const error = await uploadYaohuoReplyImage({ file: image, bed: 'backup', fetcher }).catch(
         (cause: unknown) => cause
       );
       expect(error).toBeInstanceOf(Error);
       expect(error).not.toHaveProperty('uploadOutcome');
+      expect(fetcher).toHaveBeenCalledTimes(1);
     }
   );
 

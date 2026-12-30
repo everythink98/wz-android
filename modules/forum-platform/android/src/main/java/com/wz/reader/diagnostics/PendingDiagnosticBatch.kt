@@ -1,11 +1,11 @@
 package com.wz.reader
 
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 internal class PendingDiagnosticBatch(
   private val executor: ScheduledExecutorService,
-  private val lock: Any,
   private val hasStorage: () -> Boolean,
   private val drain: (List<Pair<String, String>>) -> Unit
 ) {
@@ -19,6 +19,7 @@ internal class PendingDiagnosticBatch(
       entries.add(channel to line); bytes += size
     }
   }
+  private val lock = Any()
   private var pending = Batch()
   private var queueDroppedCount = 0L
 
@@ -33,9 +34,13 @@ internal class PendingDiagnosticBatch(
         if (!hasStorage() || bytes + pending.bytes > MAX_PENDING_BYTES) { queueDroppedCount++; return }
         val batch = pending
         batch.append(channel, line, bytes)
-        if (pending.obligation == FlushObligation.UNCLAIMED) {
-          pending.obligation = FlushObligation.CLAIMED
-          executor.schedule({ flush() }, 200, TimeUnit.MILLISECONDS)
+        if (batch.obligation == FlushObligation.UNCLAIMED) {
+          try {
+            executor.schedule({ flush() }, 200, TimeUnit.MILLISECONDS)
+            batch.obligation = FlushObligation.CLAIMED
+          } catch (_: RejectedExecutionException) {
+            // The batch is still queued. The next enqueue can schedule it again.
+          }
         }
       }
     } catch (_: Exception) { synchronized(lock) { queueDroppedCount++ } }

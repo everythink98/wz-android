@@ -11,6 +11,7 @@ const TopicMediaViewability = createContext<Pick<
 
 export function TopicListMediaProvider({
   items,
+  list,
   sessionIdentity,
   ...props
 }: Omit<
@@ -20,6 +21,7 @@ export function TopicListMediaProvider({
   Parameters<typeof useTopicBodyMediaViewport>[0]) {
   const { observeViewableItems, hasVisibleMediaGroup, ...viewport } = useTopicBodyMediaViewport({
     items,
+    list,
     sessionIdentity
   });
   const viewability = useMemo(
@@ -28,7 +30,7 @@ export function TopicListMediaProvider({
   );
   return (
     <TopicMediaViewability.Provider value={viewability}>
-      <TopicBodyMediaCoordinatorProvider {...props} {...viewport} />
+      <TopicBodyMediaCoordinatorProvider {...props} {...viewport} playbackIdentity={sessionIdentity} />
     </TopicMediaViewability.Provider>
   );
 }

@@ -42,7 +42,7 @@ export function useUntouchedTopicEditRebase(input: {
   installRebasedDraft(draft: TopicDraft, stored: TopicDraft): void;
   showReconciledAttempt(attempt: TopicSubmissionAttempt): void;
   onStorageConflict(draftId: string): void;
-  onRestoredEdit(editing: TopicEditContext): void;
+  onRestoredEdit(editing: TopicEditContext, draft: TopicDraft): void;
   onRestorationFailure(cause: unknown): void;
   setError(message: string): void;
 }) {
@@ -51,10 +51,6 @@ export function useUntouchedTopicEditRebase(input: {
   const retainBaseline = useCallback((draft: TopicDraft | null) => {
     baselineRef.current = draft ? { draft, matches: captureTopicDraftInput(draft) } : null;
   }, []);
-  const hasBaseline = useCallback(
-    (draft: TopicDraft | null) => Boolean(draft && baselineRef.current?.draft.id === draft.id),
-    []
-  );
   const localEditWins = useCallback(
     (current: TopicDraft | null, editing: TopicDraft['edit']) => {
       retainBaseline(null);
@@ -173,7 +169,7 @@ export function useUntouchedTopicEditRebase(input: {
           finish: (result) => {
             signal?.removeEventListener('abort', cancel);
             if (origin.kind === 'hydration') {
-              if (result.kind === 'accepted') owner.current.onRestoredEdit(origin.editing);
+              if (result.kind === 'accepted') owner.current.onRestoredEdit(origin.editing, request.draft);
               if (result.kind === 'failed') {
                 owner.current.onRestorationFailure(result.cause);
                 owner.current.setError(errorMessage(result.cause));
@@ -237,7 +233,6 @@ export function useUntouchedTopicEditRebase(input: {
     stageRemoteLift,
     cancelRemoteLift,
     retainBaseline,
-    hasBaseline,
     reconcileRules
   };
 }

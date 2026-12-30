@@ -26,10 +26,11 @@ class YaohuoVerificationCookiesTest {
     type: String = "text/html; charset=utf-8",
     status: Int = if (location == null) 200 else 302,
     accepted: Boolean = true,
-    json: Boolean = false
+    json: Boolean = false,
+    plan: GatewayPlan? = null
   ) {
     val request = Request.Builder().url(url).header("Cookie", sent).header("Sec-Fetch-Dest", "document")
-      .header("Cache-Control", cache)
+      .header("Cache-Control", cache).tag(GatewayPlan::class.java, plan)
     if (json) request.removeHeader("Sec-Fetch-Dest").header("Accept", "application/json")
     if (location != null) request.post("".toRequestBody())
     val response = Response.Builder().protocol(Protocol.HTTP_1_1).request(request.build())
@@ -44,6 +45,13 @@ class YaohuoVerificationCookiesTest {
       },
       report = { reports.add(it) }
     ).receive(response.build())
+  }
+
+  @Test fun verificationCookieDiagnosticsFollowTheResponseRequest() {
+    receive(cookies = emptyList())
+    val plan = GatewayPlan(RouteConnections.NoAppOverride(), ProxyTarget("www.yaohuo.me", 443), null, network = 0L)
+    receive(cookies = emptyList(), plan = plan)
+    assertEquals(listOf("okhttp", "yuetan"), reports.map { it["cookieTransport"] })
   }
 
   @Test fun freshReplyFormEstablishesOnlyTheMissingSessionForTheCurrentLogin() {

@@ -1,3 +1,5 @@
+export const LINUXDO_CREDIT_URL = 'https://credit.linux.do';
+
 export interface LinuxDoCreditAccount {
   userId: string;
   username: string;

@@ -8,7 +8,7 @@ import { ThumbsUp } from 'lucide-react-native';
 import { act, fireEvent, render, waitFor, within } from '../render';
 import { actResolveAndWait } from '../../helpers/actAndWait';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { testLinuxDoInteractionConfig, testPostInteractionReads } from '../topicInteractionFixture';
+import { testLinuxDoInteractionConfig, testPostInteractionReads, testReplyView } from '../topicInteractionFixture';
 import { projectTestAccountSessions, testAccountUser, createSiteSessionStates } from '../../helpers/accountSessions';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import type { DiscourseBoost, Reply, TopicDetail } from '@/domain/forum/models';
@@ -19,6 +19,7 @@ import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import {
+  addBoostAction,
   LinuxDoBoostButton,
   LinuxDoBoosts,
   LinuxDoPostInteractionsProvider,
@@ -80,7 +81,9 @@ const opening: TopicDetail = {
   currentUserReaction: null,
   siteExtension: { boosts: [], canBoost: true }
 };
-const queryKey = forumQueryKeys.topic(queryPlan('linuxdo', 'topic'), '42');
+const readAccess = testReadAccess(queryPlan);
+const replyView = testReplyView(opening, readAccess, 'oldest');
+const queryKey = replyView.detailKey;
 const settings = createEmptyReaderData().settings;
 const theme = createTheme(settings);
 const styles = createTopicStyles(theme, resolveReaderStyleSettings(settings));
@@ -97,7 +100,9 @@ const fetcher = jest.fn(async (input: string, init?: RequestInit) => {
   if (input.endsWith('/session/csrf')) return new Response('{"csrf":"token"}');
   if (init?.method === 'PUT') {
     const postId = Number(input.match(/posts\/(\d+)/)?.[1]);
-    const id = decodeURIComponent(input.match(/custom-reactions\/([^/]+)/)?.[1] || 'heart');
+    const reaction = input.match(/custom-reactions\/([^/]+)/)?.[1];
+    if (!reaction) throw new Error('Expected a reaction in the PUT path');
+    const id = decodeURIComponent(reaction);
     return new Response(
       JSON.stringify({
         id: postId,
@@ -151,6 +156,7 @@ function Harness({
   onBoostCommit,
   onReadingCommit,
   readInteractionConfig,
+  ensureWritableSession,
   showLinuxDoVerification = noop
 }: {
   active?: boolean;
@@ -160,6 +166,7 @@ function Harness({
   recycledBoostPost?: Reply;
   onBoostCommit?: ProfilerOnRenderCallback;
   onReadingCommit?: ProfilerOnRenderCallback;
+  ensureWritableSession?: Parameters<typeof useTopicActionsController>[0]['ensureWritableSession'];
   readInteractionConfig?: ReturnType<typeof testPostInteractionReads>['getLinuxDoInteractionConfig'];
   showLinuxDoVerification?: Parameters<typeof useTopicActionsController>[0]['showLinuxDoVerification'];
 }) {
@@ -178,7 +185,8 @@ function Harness({
       openLogin: noop,
       showLinuxDoVerification,
       ensureNodeImageApiKey: async () => null,
-      ensureWritableSession: async (source) => ({ source, identityKey: `${source}:7`, sessionEpoch: 0 }),
+      ensureWritableSession:
+        ensureWritableSession ?? (async (source) => ({ source, identityKey: `${source}:7`, sessionEpoch: 0 })),
       isWritableSessionTicketCurrent: () => true,
       fetcher,
       getNodeSeekUserAgent: () => 'safe-agent',
@@ -188,16 +196,18 @@ function Harness({
       isRouteFocused: () => true,
       readGateway: {
         ...testPostInteractionReads(),
+        getEmojiUrls: async () => emojiCatalog,
         ...(readInteractionConfig ? { getLinuxDoInteractionConfig: readInteractionConfig } : {}),
-        ...testReadAccess((source, operation) => queryPlan(source, operation, ''))
+        ...readAccess
       },
+      replyView,
       refreshTopicReplies: async () => 'completed',
       refreshWholeTopic: async () => 'completed'
     } satisfies Omit<
       Parameters<typeof useTopicActionsController>[0],
       'active' | 'topicDetail' | 'topicReplies' | 'topicSession'
     >;
-  }, [readInteractionConfig, showLinuxDoVerification]);
+  }, [emojiCatalog, ensureWritableSession, readInteractionConfig, showLinuxDoVerification]);
   const actions = useTopicActionsController({
     ...environment,
     active,
@@ -227,7 +237,7 @@ function Harness({
             styles={styles}
             theme={theme}
           />
-          <LinuxDoBoostButton post={post} styles={styles} theme={theme} />
+          <LinuxDoBoostButton action={addBoostAction(post, actions.decisionFor)} styles={styles} theme={theme} />
           {showBoosts ? (
             onBoostCommit && index > 0 ? (
               <ObservedBoosts post={post} onRender={onBoostCommit} />
@@ -506,7 +516,10 @@ describe('LinuxDo native post interactions', () => {
       await waitFor(() => expect(view.queryByLabelText('反应 bili_057')).toBeNull());
       const writes = fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT');
       expect(writes).toHaveLength(1);
-      expect(writes[0][0]).toContain(`/posts/${label === '主帖点赞' ? 420 : 101}/`);
+      const postId = label === '主帖点赞' ? 420 : 101;
+      expect(new URL(writes[0][0]).pathname).toBe(
+        `/discourse-reactions/posts/${postId}/custom-reactions/bili_057/toggle.json`
+      );
       expect(Vibration.vibrate).toHaveBeenCalledTimes(1);
       await view.unmount();
     }
@@ -642,6 +655,56 @@ describe('LinuxDo native post interactions', () => {
       await view.unmount();
     }
   });
+  it('hides both add-boost entry points on archived topics and keeps existing boosts visible', async () => {
+    appQueryClient.setQueryData(queryKey, { ...opening, archived: true });
+    const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+    expect(view.getByLabelText('加电 前排')).toBeTruthy();
+    expect(view.queryAllByLabelText('添加加电')).toHaveLength(0);
+    await act(() => appQueryClient.setQueryData(queryKey, opening));
+    await waitFor(() => expect(view.getAllByLabelText('添加加电')).toHaveLength(2));
+  });
+
+  it('counts a catalog emoji as one character when inserting it into a boost near the limit', async () => {
+    const view = await render(<Harness emojiCatalog={{ piñata: 'https://linux.do/pinata.png' }} />, {
+      wrapper: QueryTestWrapper
+    });
+    await fireEvent.press(within(view.getByTestId('opening-actions')).getByLabelText('添加加电'));
+    const first = '好'.repeat(14);
+    await fireEvent.changeText(view.getByLabelText('加电内容'), first);
+    await fireEvent.press(view.getByLabelText('选择加电表情'));
+    await fireEvent.press(view.getByLabelText('插入表情 piñata'));
+    expect(view.getByLabelText('加电内容')).toHaveProp('value', first + ' :piñata:');
+    expect(view.getByText('16/16 · 表情 1/5')).toBeTruthy();
+    await waitFor(() => expect(view.getByLabelText('发送加电')).toBeEnabled());
+    await fireEvent.press(view.getByLabelText('发送加电'));
+    await waitFor(() => expect(view.queryByLabelText('加电内容')).toBeNull());
+    const writes = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(writes).toHaveLength(1);
+    expect(writes[0][0]).toBe('https://linux.do/discourse-boosts/posts/420/boosts.json');
+    expect(new URLSearchParams(String(writes[0][1]?.body)).get('raw')).toBe(first + ' :piñata:');
+  });
+
+  it('disables both boost submission paths when the site turns off boosts', async () => {
+    const ensureWritableSession = jest.fn<Parameters<typeof useTopicActionsController>[0]['ensureWritableSession']>();
+    const view = await render(
+      <Harness
+        ensureWritableSession={ensureWritableSession}
+        readInteractionConfig={async () => ({ ...testLinuxDoInteractionConfig, boostsEnabled: false })}
+      />,
+      { wrapper: QueryTestWrapper }
+    );
+    await fireEvent.press(within(view.getByTestId('opening-actions')).getByLabelText('添加加电'));
+    const input = view.getByLabelText('加电内容');
+    await fireEvent.changeText(input, '好');
+    expect(await view.findByText('站点未开启加电')).toBeTruthy();
+    expect(view.getByLabelText('发送加电')).toBeDisabled();
+    await fireEvent.press(view.getByLabelText('发送加电'));
+    await fireEvent(input, 'submitEditing');
+    expect(ensureWritableSession).not.toHaveBeenCalled();
+    expect(input).toHaveProp('value', '好');
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it('keeps the editor mounted as the first boost appears, disappears and returns', async () => {
     const view = await render(<Harness />, { wrapper: QueryTestWrapper });
     await fireEvent.press(within(view.getByTestId('opening-actions')).getByLabelText('添加加电'));

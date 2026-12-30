@@ -9,7 +9,6 @@ import {
   elementText,
   escapeHtmlText,
   hasRenderableHtmlContent,
-  isRecord,
   parseForumContentHtml,
   parseHtml,
   parsePositiveInteger,
@@ -20,6 +19,7 @@ import {
   type ForumTextSegment,
   type ForumTextTape
 } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
 import { accessRequirementFromObject, accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import {
@@ -28,7 +28,7 @@ import {
   nodeSeekCreatedAt,
   nodeSeekExplicitReplyCount,
   nodeSeekEmbeddedPostPageCount,
-  lastNodeSeekPostPage,
+  nodeSeekPostPages,
   nodeSeekEmbeddedUserId,
   nodeSeekPositiveId,
   nodeSeekRoleLabel,
@@ -36,6 +36,7 @@ import {
   nodeSeekTopicUrl,
   optionalBoolean,
   optionalInteger,
+  optionalNonNegativeInteger,
   parseViewCount,
   type NodeSeekPageDocument
 } from './protocol';
@@ -291,8 +292,7 @@ type NodeSeekPollLabel = { label: string; count: number | undefined; selected: b
 
 function nodeSeekPollOptionFromInput(
   input: HTMLElement,
-  explicitLabel: HTMLElement | undefined,
-  wrappingLabel: HTMLElement | null,
+  labelContainer: HTMLElement | null,
   labels: Map<HTMLElement, NodeSeekPollLabel>
 ): TopicPollOption | null {
   const id = String(
@@ -305,7 +305,6 @@ function nodeSeekPollOptionFromInput(
   if (!id) {
     return null;
   }
-  const labelContainer = wrappingLabel || explicitLabel || nodeSeekParentElement(input);
   if (!labelContainer) return null;
   let content = labels.get(labelContainer);
   if (!content) {
@@ -317,7 +316,7 @@ function nodeSeekPollOptionFromInput(
       count: label
         ? (nodeSeekPollCountFromElement(countElement) ?? nodeSeekPollCountFromElement(labelContainer))
         : undefined,
-      selected: /(?:selected|active|checked)/i.test(String(labelContainer.getAttribute('class') || ''))
+      selected: /(?:^|\s)(?:selected|active|checked)(?:\s|$)/i.test(labelContainer.getAttribute('class') || '')
     };
     labels.set(labelContainer, content);
   }
@@ -348,7 +347,7 @@ const reactionKeywords = {
   collection: ['收藏', 'star', 'favorite', 'collect', 'bookmark']
 };
 
-function nodeSeekElementIndex(root: HTMLElement) {
+function nodeSeekElementIndex(root: HTMLElement, contentRows: HTMLElement[] = []) {
   const nodes = [root, ...root.querySelectorAll('*')];
   const ranges = new Map<Node, { start: number; end: number }>();
   const selections: Record<string, HTMLElement[]> = Object.create(null);
@@ -436,6 +435,14 @@ function nodeSeekElementIndex(root: HTMLElement) {
     return matches;
   }
 
+  const inRow = createClosestElementLookup(contentRows);
+  const inUserContent = createClosestElementLookup([
+    ...selected('.post-content, .comment-content, .reply-content, .signature, .post-signature, .content-signature'),
+    ...selected('.content').filter((node) => inRow(node))
+  ]);
+  const byline = (selector: string) => selected(selector).filter((node) => !inUserContent(node));
+  const names = ['.author-name', '.comment-author', '.reply-author'].map(byline);
+  const authorLinks = byline('a[href*="/space/"]');
   let authors: HTMLElement[] | undefined;
   let avatars: Map<HTMLElement, HTMLElement> | undefined;
   const reactions = new Map<keyof typeof reactionKeywords, Map<HTMLElement, HTMLElement>>();
@@ -452,14 +459,21 @@ function nodeSeekElementIndex(root: HTMLElement) {
     },
     text,
     html,
+    authorLink(scope: HTMLElement) {
+      return first(authorLinks, scope);
+    },
     author(scope: HTMLElement) {
-      authors ||= selected('a[href*="/space/"]').filter((node) => text(node));
+      for (const candidates of names) {
+        const value = text(first(candidates, scope));
+        if (value) return value;
+      }
+      authors ||= authorLinks.filter((node) => text(node));
       return text(first(authors, scope));
     },
     avatar(scope: HTMLElement) {
       if (!selections.img?.length) return undefined;
       avatars ??= scopedFirst(
-        selected('.comment-author img, .reply-author img, a[href*="/space/"] img, img.avatar'),
+        byline('.comment-author img, .reply-author img, a[href*="/space/"] img, img.avatar'),
         '.comment-author, .reply-author, a[href*="/space/"]',
         'img.avatar'
       );
@@ -537,12 +551,19 @@ function nodeSeekPollFormTextIndex(root: HTMLElement) {
     }
     return matches;
   };
-  return (node: HTMLElement) => {
+  return (node: HTMLElement, userText: HTMLElement[] = []) => {
     const segment = index.range(node)[0];
     if (!segment) return { marker: false, public: undefined, closed: false, voted: false, linkedId: () => undefined };
     const matches = tapeMatches(segment.tape);
+    // Skip actual title and option ranges without joining unrelated status text across them.
+    const ignored = userText.flatMap(index.range).sort((a, b) => a.start - b.start);
     const flags = matches.flags.map((candidates) => {
-      const match = candidates[nodeSeekPollLowerBound(candidates, segment.start, (value) => value.start)];
+      const first = (from: number) => candidates[nodeSeekPollLowerBound(candidates, from, (value) => value.start)];
+      let match = first(segment.start);
+      for (const { start, end } of ignored) {
+        if (!match || match.end <= start) break;
+        if (match.start < end) match = first(end);
+      }
       return Boolean(match && match.end <= segment.end);
     });
     const linked = matches.links[nodeSeekPollLowerBound(matches.links, segment.start, (value) => value.start)];
@@ -630,20 +651,27 @@ function parseRenderedNodeSeekPollForms(root: HTMLElement, html: string, content
   const titles = new Map<HTMLElement, string>();
   const parsedPolls = forms.map((form, index): TopicPoll | null => {
     const inputs = elements.inputs(form);
+    const title =
+      elements.first('legend', form) ||
+      elements.first('.vote-title', form) ||
+      elements.first('.poll-title', form) ||
+      elements.first('[data-title]', form) ||
+      elements.first('h1, h2, h3, h4', form);
+    const userText = title ? [title] : [];
     const options = inputs
-      .map((input) =>
-        nodeSeekPollOptionFromInput(
-          input,
-          elements.label(String(input.getAttribute('id') || '').trim(), form),
-          ancestors(input).label,
-          labels
-        )
-      )
+      .map((input) => {
+        const label =
+          ancestors(input).label ||
+          elements.label(String(input.getAttribute('id') || '').trim(), form) ||
+          nodeSeekParentElement(input);
+        if (label && label !== form) userText.push(label);
+        return nodeSeekPollOptionFromInput(input, label, labels);
+      })
       .filter((option): option is TopicPollOption => Boolean(option));
     if (!options.length) {
       return null;
     }
-    const formText = text(form);
+    const formText = text(form, userText);
     const explicitMultiple = optionalBoolean(form.getAttribute('data-multiple') ?? form.getAttribute('multiple'));
     const multiple =
       explicitMultiple ?? inputs.some((input) => String(input.getAttribute('type') || '').toLowerCase() === 'checkbox');
@@ -652,14 +680,7 @@ function parseRenderedNodeSeekPollForms(root: HTMLElement, html: string, content
     const voted = options.some((option) => option.selected) || formText.voted || undefined;
     return {
       id: nodeSeekPollIdFromForm(form, index, elements.hiddenId(form), formText.linkedId),
-      title: nodeSeekPollTitleFromForm(
-        elements.first('legend', form) ||
-          elements.first('.vote-title', form) ||
-          elements.first('.poll-title', form) ||
-          elements.first('[data-title]', form) ||
-          elements.first('h1, h2, h3, h4', form),
-        titles
-      ),
+      title: nodeSeekPollTitleFromForm(title, titles),
       multiple,
       ...(publicState !== undefined ? { public: publicState } : {}),
       ...(closed ? { closed } : {}),
@@ -745,13 +766,24 @@ export function indexNodeSeekPolls(polls: readonly TopicPoll[] | undefined, requ
 
 /** Resolve only links still present, keeping any votes or edits made since the request. */
 function missingLinkedPolls(post: Pick<Reply, 'contentHtml' | 'polls'>, byId: ReadonlyMap<string, TopicPoll>) {
-  return extractNodeSeekVoteIds(post.contentHtml).flatMap((id) => {
+  let knownIds: Set<string> | undefined;
+  const missing: TopicPoll[] = [];
+  for (const id of extractNodeSeekVoteIds(post.contentHtml)) {
     const poll = byId.get(id);
-    return poll && !post.polls?.some((known) => known.id === id) ? [poll] : [];
-  });
+    if (!poll) continue;
+    if (!knownIds && post.polls?.length) {
+      knownIds = new Set();
+      for (const { id: knownId } of post.polls) {
+        if (knownId) knownIds.add(knownId);
+      }
+    }
+    if (!knownIds?.has(id)) missing.push(poll);
+  }
+  return missing;
 }
 
 export function fillNodeSeekOpeningPolls(detail: TopicDetail, byId: ReadonlyMap<string, TopicPoll>) {
+  if (!byId.size) return detail;
   const missing = missingLinkedPolls(detail, byId);
   const replies = fillNodeSeekReplyPolls(detail.replies, byId);
   const opening = replies === detail.replies ? detail : { ...detail, replies };
@@ -785,11 +817,13 @@ export function normalizeReplies(
     lockedForEdit?: boolean;
   }
 ): Reply[] {
-  const overridesByCommentId = new Map<number, Reply>();
-  const overridesByFloor = new Map<number, Reply>();
+  // A duplicate row must keep its own body or fall back to the original embedded content.
+  const overridesByCommentId = new Map<number, Reply | null>();
+  const overridesByFloor = new Map<number, Reply | null>();
   for (const reply of contentOverrides) {
-    if (reply.commentId) overridesByCommentId.set(reply.commentId, reply);
-    if (reply.floor) overridesByFloor.set(reply.floor, reply);
+    const { commentId, floor } = reply;
+    if (commentId) overridesByCommentId.set(commentId, overridesByCommentId.has(commentId) ? null : reply);
+    if (floor && !reply.replyLocationConflict) overridesByFloor.set(floor, overridesByFloor.has(floor) ? null : reply);
   }
   const replies: Reply[] = [];
   for (let index = skipFirst ? 1 : 0; index < comments.length; index++) {
@@ -801,15 +835,16 @@ export function normalizeReplies(
     const authorLevelLabel = nodeSeekRoleLabel(poster);
     const rawMarkdown = typeof comment.markdown === 'string' ? comment.markdown : '';
     const contentMarkdown = nodeSeekEditableMarkdown(rawMarkdown, comment.content);
-    const floor = optionalInteger(comment.floorIndex ?? comment.floor) ?? floorOffset + replies.length + 1;
+    const floor = optionalNonNegativeInteger(comment.floorIndex ?? comment.floor);
     const commentId = nodeSeekPositiveId(comment.commentId);
-    const onSameFloor = overridesByFloor.get(floor);
-    const contentOverride =
-      (commentId ? overridesByCommentId.get(commentId) : undefined) ||
-      (!commentId || !onSameFloor?.commentId ? onSameFloor : undefined);
+    const onSameFloor = floor === undefined ? undefined : overridesByFloor.get(floor);
+    const byId = commentId ? overridesByCommentId.get(commentId) : undefined;
+    const byFloor = commentId && onSameFloor?.commentId ? undefined : onSameFloor;
+    // An ID match and a separate row without an ID may both need this embedded body.
+    const contentOverride = byId === undefined ? byFloor : byFloor === undefined ? byId : null;
     const renderedBody = nodeSeekReplyHasBody(contentOverride);
     // Keep validating off-page authors, times and reactions. Only defer their HTML and signature.
-    const skipContent = replies.length >= prepareLimit || (skipUnmatchedContent && !contentOverride);
+    const skipContent = replies.length >= prepareLimit || (skipUnmatchedContent && contentOverride === undefined);
     const preparedContent = renderedBody
       ? contentOverride?.preparedContent
       : skipContent
@@ -829,7 +864,9 @@ export function normalizeReplies(
       ...(preparedContent ? { preparedContent } : {}),
       ...(contentMarkdown ? { contentMarkdown } : {}),
       createdAt: toIsoString(isRecord(comment.time) ? comment.time.createdDate : comment.createdDate),
-      floor,
+      // Keep the display number but never use array position as evidence for a jump or a merge.
+      floor: floor ?? floorOffset + replies.length + 1,
+      ...(floor === undefined ? { replyLocationConflict: 'floor' as const } : {}),
       commentId,
       upvoteCount: optionalInteger(comment.upvoteCount),
       likeCount: optionalInteger(comment.likeCount),
@@ -957,20 +994,11 @@ function renderedPostFields<T extends Reply | TopicDetail>(rendered: T, embedded
   const fields = Object.fromEntries(
     Object.entries(rendered).filter(([, field]) => field !== undefined && field !== null && field !== '')
   ) as Partial<T>;
-  fields.author = rendered.author || embedded.author;
-  fields.createdAt = rendered.createdAt || embedded.createdAt;
-  fields.commentId = rendered.commentId ?? embedded.commentId;
-  fields.upvoteCount = rendered.upvoteCount ?? embedded.upvoteCount;
-  fields.likeCount = rendered.likeCount ?? embedded.likeCount;
-  fields.dislikeCount = rendered.dislikeCount ?? embedded.dislikeCount;
-  fields.upvoted = rendered.upvoted ?? embedded.upvoted;
-  fields.liked = rendered.liked ?? embedded.liked;
-  fields.disliked = rendered.disliked ?? embedded.disliked;
   fields.canEdit = embedded.canEdit ?? rendered.canEdit;
   return fields;
 }
 
-function nodeSeekReplyHasBody(reply?: Reply) {
+function nodeSeekReplyHasBody(reply?: Reply | null) {
   if (!reply?.contentHtml) return false;
   let visible = false;
   transformHtmlSegments(
@@ -992,7 +1020,7 @@ export function mergeRenderedNodeSeekReply(rendered: Reply, embedded?: Reply): R
     return rendered;
   }
   const body = nodeSeekReplyHasBody(rendered) ? rendered : embedded;
-  return {
+  const merged = {
     ...embedded,
     ...renderedPostFields(rendered, embedded),
     contentHtml: body.contentHtml,
@@ -1002,6 +1030,10 @@ export function mergeRenderedNodeSeekReply(rendered: Reply, embedded?: Reply): R
     deletePath: embedded.deletePath ?? rendered.deletePath,
     contentMarkdown: embedded.contentMarkdown ?? rendered.contentMarkdown
   };
+  if (embedded.replyLocationConflict === 'floor' && rendered.floor !== undefined && !rendered.replyLocationConflict) {
+    delete merged.replyLocationConflict;
+  }
+  return merged;
 }
 
 export function mergeRenderedNodeSeekReplies(rendered: Reply[], embedded: Reply[], floorOffset: number) {
@@ -1012,17 +1044,23 @@ export function mergeRenderedNodeSeekReplies(rendered: Reply[], embedded: Reply[
   for (const reply of embedded) {
     const { commentId, floor } = reply;
     if (commentId && !byId.has(commentId)) byId.set(commentId, reply);
-    if (!floor) continue;
+    if (!floor || reply.replyLocationConflict) continue;
     if (!byFloor.has(floor)) byFloor.set(floor, reply);
     if (!commentId && !withoutIdByFloor.has(floor)) withoutIdByFloor.set(floor, reply);
   }
 
-  return rendered.map((reply, index) => {
+  return rendered.map<Reply>((reply, index) => {
     const { commentId, floor } = reply;
     const floors = commentId ? withoutIdByFloor : byFloor;
-    const match = (commentId && byId.get(commentId)) || (floor ? floors.get(floor) : undefined);
+    const match =
+      (commentId && byId.get(commentId)) || (floor && !reply.replyLocationConflict ? floors.get(floor) : undefined);
     const merged = mergeRenderedNodeSeekReply(reply, match);
-    return merged.floor === undefined ? { ...merged, floor: floorOffset + index + 1 } : merged;
+    if (merged.floor !== undefined) return merged;
+    return {
+      ...merged,
+      floor: floorOffset + index + 1,
+      replyLocationConflict: merged.replyLocationConflict ?? 'floor'
+    };
   });
 }
 
@@ -1036,12 +1074,7 @@ export function mergeRenderedNodeSeekTopic(rendered: TopicDetail, embedded?: Top
   return {
     ...embedded,
     ...renderedPostFields(rendered, embedded),
-    title: rendered.title || embedded.title,
-    contentHtml: rendered.contentHtml || embedded.contentHtml,
     lastReplyAt: embedded.replyCount === 0 ? undefined : embedded.lastReplyAt || rendered.lastReplyAt,
-    collectionCount: rendered.collectionCount ?? embedded.collectionCount,
-    collected: rendered.collected ?? embedded.collected,
-    closed: rendered.closed ?? embedded.closed,
     ...(typeof embedded.replyCount === 'number'
       ? { replyCount: embedded.replyCount }
       : typeof rendered.replyCount === 'number'
@@ -1069,20 +1102,11 @@ function renderedNodeSeekCommentId(element: HTMLElement) {
 
 type NodeSeekElementIndex = ReturnType<typeof nodeSeekElementIndex>;
 
-function renderedNodeSeekAuthor(element: HTMLElement, elements: NodeSeekElementIndex) {
-  return (
-    elements.text(elements.first('.author-name', element)) ||
-    elements.text(elements.first('.comment-author', element)) ||
-    elements.text(elements.first('.reply-author', element)) ||
-    elements.author(element)
-  );
-}
-
 function renderedNodeSeekAuthorFields(element: HTMLElement, elements: NodeSeekElementIndex) {
-  const href = elements.first('a[href*="/space/"]', element)?.getAttribute('href') || '';
+  const href = elements.authorLink(element)?.getAttribute('href') || '';
   const authorLevelLabel = renderedNodeSeekRoleLabel(element, elements);
   return {
-    author: renderedNodeSeekAuthor(element, elements),
+    author: elements.author(element),
     authorAvatar: authorLink(elements.avatar(element)?.getAttribute('src')),
     authorId: href.match(/\/space\/(\d+)/)?.[1],
     authorUrl: href ? authorLink(href) : undefined,
@@ -1215,11 +1239,11 @@ export function parseRenderedNodeSeekTopicHtml(
   linkedLastPage?: number
 ): TopicDetail | null {
   const { html, root } = document;
-  const elements = nodeSeekElementIndex(root);
-  const firstContentItem = elements.first('.content-item', root) ?? null;
   const contentRows = root.querySelectorAll(
     '.content-item, .comment-item, .comment-list > li, .comments > li, [id^="comment-"]'
   );
+  const elements = nodeSeekElementIndex(root, contentRows);
+  const firstContentItem = elements.first('.content-item', root) ?? null;
   const firstContentItemIsReplyContainer = String(firstContentItem?.rawTagName || '').toLowerCase() === 'li';
   const identifiedFirstReply = Boolean(
     page > 1 &&
@@ -1227,7 +1251,7 @@ export function parseRenderedNodeSeekTopicHtml(
     (renderedNodeSeekFloor(firstContentItem, elements) ||
       renderedNodeSeekCommentId(firstContentItem) ||
       (firstContentItemIsReplyContainer &&
-        (renderedNodeSeekAuthor(firstContentItem, elements) ||
+        (elements.author(firstContentItem) ||
           hasRenderableHtmlContent(
             elements.first('.post-content, .comment-content, .reply-content, .content', firstContentItem)?.innerHTML
           ))))
@@ -1241,7 +1265,7 @@ export function parseRenderedNodeSeekTopicHtml(
     for (const comment of arrayField(postData.comments)) {
       if (!isRecord(comment)) continue;
       const commentId = nodeSeekPositiveId(comment.commentId);
-      const floor = optionalInteger(comment.floorIndex ?? comment.floor);
+      const floor = optionalNonNegativeInteger(comment.floorIndex ?? comment.floor);
       if (commentId !== undefined) {
         markdownByCommentId.set(commentId, markdownByCommentId.has(commentId) ? undefined : comment.markdown);
       }
@@ -1296,11 +1320,9 @@ export function parseRenderedNodeSeekTopicHtml(
     renderedContentOpeningEnd >= 0 && renderedContentClosingStart > renderedContentOpeningEnd
       ? renderedContentOuterHtml.slice(renderedContentOpeningEnd + 1, renderedContentClosingStart)
       : '';
-  const renderedContentSource = String(
-    renderedContentHasForm && rawRenderedContentHtml ? rawRenderedContentHtml : contentElement?.innerHTML || ''
-  );
+  const renderedContentSource = rawRenderedContentHtml || contentElement?.innerHTML || '';
   const renderedPolls =
-    contentElement && renderedContentHasForm && rawRenderedContentHtml
+    contentElement && rawRenderedContentHtml
       ? parseRenderedNodeSeekPollForms(
           contentElement,
           renderedContentSource,
@@ -1339,7 +1361,7 @@ export function parseRenderedNodeSeekTopicHtml(
     return Boolean(
       renderedNodeSeekCommentId(row) ||
       renderedNodeSeekFloor(row, elements) ||
-      renderedNodeSeekAuthor(row, elements) ||
+      elements.author(row) ||
       hasRenderableHtmlContent(elements.html(replyBody(row)))
     );
   });
@@ -1366,7 +1388,7 @@ export function parseRenderedNodeSeekTopicHtml(
     };
   });
   const finalPage = Math.max(
-    linkedLastPage ?? lastNodeSeekPostPage(document, id, page),
+    linkedLastPage ?? nodeSeekPostPages(document, id, page).lastPage,
     isRecord(postData) ? (nodeSeekEmbeddedPostPageCount(postData) ?? page) : page
   );
   const declaredCount = isRecord(postData) ? nodeSeekExplicitReplyCount(postData) : undefined;

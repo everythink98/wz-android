@@ -10,7 +10,12 @@ import { Linking, Text, View } from 'react-native';
 import { createEmptyReaderData, MAX_DELETED_RECORDS, type ReaderData } from '@/domain/reader/readerData';
 import type { Topic } from '@/domain/forum/models';
 import type { ReaderPageRequest } from '@/domain/reader/readerRecordState';
-import { readerPageQuery, readReaderMeta, readReaderPage, readReaderSnapshot } from '@/platform/storage/readerDatabase';
+import {
+  readerPageQuery,
+  readReaderMeta,
+  readReaderPage,
+  readVerifiedSnapshot
+} from '@/platform/storage/readerDatabase';
 import * as store from '@/platform/storage/readerDataStore';
 import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJournal';
 import { exercisePollJournal, verifyReopenedPollJournal } from './pollJournal';
@@ -156,7 +161,7 @@ async function execute(mode: string, profile: string, token: string, status: (te
               'Settings retry changed settings'
             );
             check(
-              JSON.stringify(await readReaderSnapshot(db)) === JSON.stringify(expected),
+              JSON.stringify((await readVerifiedSnapshot(db)).data) === JSON.stringify(expected),
               'Settings retry changed records/order'
             );
             check((await readReaderMeta(db))?.status === 'ready', 'Settings retry did not finish migration');
@@ -195,7 +200,7 @@ async function execute(mode: string, profile: string, token: string, status: (te
           pending.resolve();
           await new Promise<void>((resolve) => setTimeout(resolve, 100));
           check(
-            JSON.stringify(await readReaderSnapshot(db)) === JSON.stringify(expected),
+            JSON.stringify((await readVerifiedSnapshot(db)).data) === JSON.stringify(expected),
             'Late sidecar mutated committed data'
           );
           check((await readReaderMeta(db))?.status === expectedStatus, 'Late cleanup completed a stale transaction');
@@ -256,7 +261,7 @@ async function execute(mode: string, profile: string, token: string, status: (te
     try {
       const expected = fixture(profile);
       if (mode === 'verify-updated') expected.settings.theme = 'dark';
-      const actual = await readReaderSnapshot(db);
+      const { data: actual } = await readVerifiedSnapshot(db);
       check(JSON.stringify(actual) === JSON.stringify(expected), 'Complete migration contents/order mismatch');
       check((await readReaderMeta(db))?.bytes === utf8ByteLength(JSON.stringify(expected)), 'Logical byte mismatch');
       check((await AsyncStorage.getItem('reader-storage-unrelated')) === 'preserved', 'Other owner changed');
@@ -334,7 +339,7 @@ async function execute(mode: string, profile: string, token: string, status: (te
         rejected = true;
       }
       check(
-        rejected && JSON.stringify(await readReaderSnapshot(db)) === JSON.stringify(expected),
+        rejected && JSON.stringify((await readVerifiedSnapshot(db)).data) === JSON.stringify(expected),
         'Atomic history/favorite rollback failed'
       );
       await db.execAsync('DROP TRIGGER proof_fail');
@@ -352,7 +357,7 @@ async function execute(mode: string, profile: string, token: string, status: (te
       const writeStarted = performance.now();
       await store.commitReaderCommand({ type: 'visit', topic: topic(0), at });
       const writeMs = performance.now() - writeStarted;
-      const changed = await readReaderSnapshot(db);
+      const { data: changed } = await readVerifiedSnapshot(db);
       check(
         changed.history['nodeseek:0'].visitCount === 2 &&
           changed.favorites['nodeseek:0'].savedAt === expected.favorites['nodeseek:0'].savedAt,
@@ -366,16 +371,19 @@ async function execute(mode: string, profile: string, token: string, status: (te
       });
       const exported = JSON.parse(await exportSnapshot) as ReaderData;
       check(!exported.history['nodeseek:90000'], 'Export included a later queued write');
-      for (const collection of ['favorites', 'history'] as const) {
-        check(
-          exported[collection]['nodeseek:0']?.topic.createdAt === '' &&
-            exported[collection]['nodeseek:0']?.topic.lastReplyAt === undefined &&
-            exported[collection]['nodeseek:1']?.topic.createdAt === topic(1).createdAt,
-          `Export lost or invented topic dates: ${collection}`
-        );
+      function checkDates(data: ReaderData, stage: 'Export' | 'Import') {
+        for (const collection of ['favorites', 'history'] as const) {
+          check(
+            data[collection]['nodeseek:0']?.topic.createdAt === '' &&
+              data[collection]['nodeseek:0']?.topic.lastReplyAt === undefined &&
+              data[collection]['nodeseek:1']?.topic.createdAt === topic(1).createdAt,
+            `${stage} lost or invented topic dates: ${collection}`
+          );
+        }
       }
+      checkDates(exported, 'Export');
       await laterVisit;
-      check((await readReaderSnapshot(db)).history['nodeseek:90000'], 'Newer visit was not retained');
+      check((await readVerifiedSnapshot(db)).data.history['nodeseek:90000'], 'Newer visit was not retained');
       const incoming = createEmptyReaderData();
       incoming.favorites['nodeseek:90001'] = { topic: topic(90001), savedAt: at };
       const importStarted = performance.now();
@@ -389,15 +397,8 @@ async function execute(mode: string, profile: string, token: string, status: (te
       await imported;
       const importMs = performance.now() - importStarted;
       await laterDelete;
-      const final = await readReaderSnapshot(db);
-      for (const collection of ['favorites', 'history'] as const) {
-        check(
-          final[collection]['nodeseek:0']?.topic.createdAt === '' &&
-            final[collection]['nodeseek:0']?.topic.lastReplyAt === undefined &&
-            final[collection]['nodeseek:1']?.topic.createdAt === topic(1).createdAt,
-          `Import lost or invented topic dates: ${collection}`
-        );
-      }
+      const { data: final } = await readVerifiedSnapshot(db);
+      checkDates(final, 'Import');
       check(
         final.history['nodeseek:90000'] &&
           !final.favorites['nodeseek:90001'] &&
@@ -416,7 +417,7 @@ async function execute(mode: string, profile: string, token: string, status: (te
         at: '2026-09-12T00:00:00.000Z'
       });
       const clearMs = performance.now() - clearStarted;
-      const cleared = await readReaderSnapshot(db);
+      const { data: cleared } = await readVerifiedSnapshot(db);
       check(
         Object.keys(cleared.history).length === 0 &&
           clearedChange.membership.length === historyKeys.length &&

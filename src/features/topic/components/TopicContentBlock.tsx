@@ -146,8 +146,7 @@ function CodeBlock({
     </View>
   );
   const copy = () => {
-    if (row.copyText === undefined) return;
-    void Clipboard.setStringAsync(presentation?.copyText ?? row.copyText)
+    void Clipboard.setStringAsync(presentation?.copyText ?? row.text)
       .then(() => ToastAndroid.show('代码已复制', ToastAndroid.SHORT))
       .catch(() => ToastAndroid.show('复制失败', ToastAndroid.SHORT));
   };
@@ -166,7 +165,7 @@ function CodeBlock({
         code
       ]}
     >
-      {!paper && row.copyText !== undefined ? (
+      {!paper ? (
         <View
           style={{
             alignItems: 'center',
@@ -520,7 +519,12 @@ function ContentLeaf({
     </TopicContentPresentationProvider>
   );
   return row.type === 'table' ? (
-    <TopicTableSemanticBoundary columns={row.columns} part={row.part} semanticId={row.semanticId}>
+    <TopicTableSemanticBoundary
+      cellPositions={row.cellPositions}
+      columns={row.columns}
+      part={row.part}
+      semanticId={row.semanticId}
+    >
       {rendered}
     </TopicTableSemanticBoundary>
   ) : (

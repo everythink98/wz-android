@@ -1,5 +1,5 @@
 import { fromByteArray } from 'base64-js';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { sha256Hex } from '@/domain/network/sha256';
 import { isStorePaymentUrl, StoreError, STORE_ORIGIN as STORE } from '@/domain/store/store';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
@@ -11,13 +11,17 @@ import {
   withSingleShotRequest,
   type Fetcher
 } from '@/platform/network/request';
+import { STORE_SHOP_API } from './storeRequest';
 
 const CALLBACK = STORE + '/auth/callback';
 const CONNECT = 'https://connect.linux.do';
 const CREDIT = 'https://credit.linux.do';
-const INIT = 'https://api1.ldspro.qzz.io/api/auth/init';
-const SHOP = 'https://api2.ldspro.qzz.io/api/shop/';
-const callbacks = ['api', 'api1', 'api2'].map((host) => 'https://' + host + '.ldspro.qzz.io/api/auth/callback');
+const AUTH = 'https://api1.ldcstore.com/api/auth';
+const SHOP = STORE_SHOP_API + '/';
+const callbacks = [
+  AUTH + '/callback',
+  ...['api', 'api1', 'api2'].map((host) => 'https://' + host + '.ldspro.qzz.io/api/auth/callback')
+];
 
 export class StoreAccessError extends StoreError {}
 
@@ -127,7 +131,7 @@ export async function beginStoreAuth(context: RequestContext) {
   const digest = Uint8Array.from({ length: 32 }, (_, i) => parseInt(hash.slice(2 * i, 2 * i + 2), 16));
   const challenge = fromByteArray(digest).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const data = await authData(
-    INIT + '?site=linux.do&return_url=' + encodeURIComponent(CALLBACK) + '&code_challenge=' + challenge,
+    AUTH + '/init?site=linux.do&return_url=' + encodeURIComponent(CALLBACK) + '&code_challenge=' + challenge,
     context
   );
   const url = typeof data?.auth_url === 'string' ? secureUrl(data.auth_url) : null;

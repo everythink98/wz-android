@@ -3,54 +3,59 @@ import { Text } from 'react-native';
 import { ProductComments } from '@/features/store/ProductComments';
 import { ProductScreen } from '@/features/store/ProductScreen';
 import { appQueryClient } from '@/platform/query/serverState';
-import type { StoreGateway } from '@/sources/storeGateway';
-import { QueryTestWrapper } from '../QueryTestWrapper';
 import { fireEvent, pressLabels, render } from '../render';
 import { renderStorePage } from './renderStorePage';
+import { storePageFixture, storePageWrapper } from './storePageFixture';
 
-jest.mock('@/features/store/StoreContext', () => ({ useStore: () => mockStore }));
-
-function store() {
-  return {
-    active: true,
-    scope: 'reader',
-    status: { features: { publicBrowse: true } },
-    isCurrent: () => true,
-    queryKey: ['store', 'reader'],
-    gateway: {
-      product: jest.fn<StoreGateway['product']>(),
-      comments: jest.fn<StoreGateway['comments']>(),
-      replies: jest.fn<StoreGateway['replies']>()
-    }
-  };
-}
-let mockStore = store();
+let mockStore: ReturnType<typeof storePageFixture>;
 beforeEach(() => {
-  mockStore = store();
+  mockStore = storePageFixture();
 });
 
 const header = <Text>商品说明</Text>;
 function screen(enabled = true, onRefresh = () => {}) {
   return <ProductComments productId="7" enabled={enabled} header={header} refreshing={false} onRefresh={onRefresh} />;
 }
-const options = { wrapper: QueryTestWrapper };
+const options = { wrapper: storePageWrapper(() => mockStore) };
 
 describe('商品评价', () => {
-  it('loads comments and keys replies by the product ID returned for a shared link', async () => {
-    const { product, comments } = mockStore.gateway;
+  it('loads a shared link by its canonical product and isolates replies with matching comment IDs', async () => {
+    const { product, comments, replies } = mockStore.gateway;
     const sharedId = 'aaaaaaaa-1111-4111-8111-111111111111';
     product.mockResolvedValue({ id: '7', name: '计时器', productType: 'normal' });
     comments.mockResolvedValue({ commentEnabled: true, items: [{ id: '1', content: '计时准确', replyCount: 1 }] });
-    await renderStorePage(<ProductScreen productId={sharedId} />, '计时准确', options);
+    replies
+      .mockResolvedValueOnce({ items: [{ id: '2', content: '计时器的回复' }] })
+      .mockResolvedValueOnce({ items: [{ id: '2', content: '杯子的回复' }] });
+    const view = await renderStorePage(<ProductScreen productId={sharedId} />, '计时准确', options);
     expect(product).toHaveBeenCalledWith(sharedId, expect.anything());
     expect(comments).toHaveBeenCalledWith('7', 1, expect.anything());
-    expect(appQueryClient.getQueryData([...mockStore.queryKey, 'comments', '7'])).toBeDefined();
-    expect(appQueryClient.getQueryCache().findAll({ queryKey: [...mockStore.queryKey, 'replies', '7'] })).toHaveLength(
-      1
+    await pressLabels(view, '查看其余回复');
+    await view.findByText('计时器的回复');
+    comments.mockResolvedValue({ commentEnabled: true, items: [{ id: '1', content: '手感很好', replyCount: 1 }] });
+    await view.rerender(
+      <ProductComments productId="8" enabled header={header} refreshing={false} onRefresh={() => {}} />
     );
+    await view.findByText('手感很好');
+    await pressLabels(view, '查看其余回复');
+    await view.findByText('杯子的回复');
+    expect(view.queryByText('计时器的回复')).toBeNull();
   });
 
-  it('keeps the external shop description refreshable without requesting comments', async () => {
+  it('refreshes an external shop in ProductScreen without loading comments', async () => {
+    const { product, comments } = mockStore.gateway;
+    const shop = { id: '7', name: '花店', productType: 'store' } as const;
+    product
+      .mockResolvedValueOnce({ ...shop, description: '原店铺说明' })
+      .mockResolvedValue({ ...shop, description: '新店铺说明' });
+    const view = await renderStorePage(<ProductScreen productId="7" />, '原店铺说明', options);
+    await fireEvent(view.getByTestId('store-product-details'), 'refresh');
+    await view.findByText('新店铺说明');
+    expect(product.mock.calls.map(([id]) => id)).toEqual(['7', '7']);
+    expect(comments).not.toHaveBeenCalled();
+  });
+
+  it('keeps the header refreshable when comments are disabled', async () => {
     const refresh = jest.fn<() => void>();
     const view = await render(screen(false, refresh), options);
     expect(view.getByText('商品说明')).toBeTruthy();
@@ -58,10 +63,10 @@ describe('商品评价', () => {
     await fireEvent(view.getByTestId('store-product-details'), 'refresh');
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(mockStore.gateway.comments).not.toHaveBeenCalled();
-    expect(appQueryClient.getQueryCache().findAll({ queryKey: [...mockStore.queryKey, 'comments'] })).toHaveLength(0);
+    expect(appQueryClient.getQueriesData({})).toHaveLength(0);
   });
 
-  it('reuses complete previews without creating reply queries and retries the missing page on demand', async () => {
+  it('reuses complete previews and retries only the missing page on demand', async () => {
     const { comments, replies } = mockStore.gateway;
     const preview = { id: '31', content: '第一条回复' };
     comments.mockResolvedValue({
@@ -82,7 +87,7 @@ describe('商品评价', () => {
     expect(view.getByText('完整预览')).toBeTruthy();
     expect(view.getByText('4.5 分')).toBeTruthy();
     expect(replies).not.toHaveBeenCalled();
-    expect(appQueryClient.getQueryCache().findAll({ queryKey: [...mockStore.queryKey, 'replies'] })).toHaveLength(1);
+    expect(view.getAllByLabelText('查看其余回复')).toHaveLength(1);
     await pressLabels(view, '查看其余回复');
     await view.findByLabelText('重新加载回复');
     await pressLabels(view, '重新加载回复');

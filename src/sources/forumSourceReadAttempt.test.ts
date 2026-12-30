@@ -7,7 +7,7 @@ import {
   acceptForumReadResponse,
   registerForumReadResponseEvidence,
   rejectForumReadResponse,
-  runForumSourceReadAggregateAttempt,
+  prepareForumRead,
   runForumSourceReadAttempt,
   withForumSourceReadEligibility
 } from './forumSourceReadAttempt';
@@ -21,142 +21,77 @@ describe('forum source read-attempt eligibility', () => {
 
   const decisions = () =>
     events.filter((event) => event.operation === 'recovery-decision').map((event) => event.recoveryDecision);
-  async function startAggregateRead({
-    aggregateIsEligible,
-    gatewayIsEligible = () => true
-  }: {
-    aggregateIsEligible: () => boolean;
-    gatewayIsEligible?: () => boolean;
-  }) {
-    const childFinished = Promise.withResolvers<void>();
-    const finishSibling = Promise.withResolvers<void>();
-    const recoverReadChannel = vi.fn(async () => undefined);
-    const trace = beginDiagnosticTrace('feed', 'load');
-    const transport = withDiagnosticFetcher(trace, forumReadEvidenceFetcher(recoverReadChannel));
-    const gatewayFetcher = withForumSourceReadEligibility(transport, gatewayIsEligible);
-    const read = runForumSourceReadAggregateAttempt(
-      gatewayFetcher,
-      async (aggregateFetcher) => {
-        const child = await runForumSourceReadAttempt(
-          'nodeseek',
-          aggregateFetcher,
-          async (fetcher) => {
-            const response = await fetcher('https://www.nodeseek.com/');
-            acceptForumReadResponse(response);
-            return 'parsed child';
-          },
-          () => true
-        );
-        childFinished.resolve();
-        await finishSibling.promise;
-        return { child };
-      },
-      aggregateIsEligible
+  it.each(['consumer', 'gateway'] as const)('checks the current %s before accepting a parsed page', async (revoked) => {
+    let consumer = true;
+    let gateway = true;
+    const commit = vi.fn(async () => undefined);
+    const transport = withDiagnosticFetcher(beginDiagnosticTrace('feed', 'load'), forumReadEvidenceFetcher(commit));
+    const prepared = await prepareForumRead((defer) =>
+      runForumSourceReadAttempt(
+        'nodeseek',
+        withForumSourceReadEligibility(transport, () => gateway),
+        async (fetcher) => {
+          acceptForumReadResponse(await fetcher('https://www.nodeseek.com/'));
+          return 'parsed child';
+        },
+        () => true,
+        defer
+      )
     );
-    await childFinished.promise;
-    return { finishSibling, read, recoverReadChannel };
-  }
-
-  it('discards a completed child proof when the outer aggregate is aborted', async () => {
-    let aggregateIsEligible = true;
-    const fixture = await startAggregateRead({ aggregateIsEligible: () => aggregateIsEligible });
-
-    aggregateIsEligible = false;
-    fixture.finishSibling.resolve();
-
-    await expect(fixture.read).resolves.toEqual({ child: 'parsed child' });
-    expect(fixture.recoverReadChannel).not.toHaveBeenCalled();
-    expect(decisions()).toEqual(['accepted', 'aggregate-pending', 'ineligible']);
-    const transport = events.find((event) => event.phase === 'transport');
+    expect(prepared.page).toBe('parsed child');
+    expect(commit).not.toHaveBeenCalled();
+    if (revoked === 'consumer') consumer = false;
+    else gateway = false;
+    await prepared.accept?.(() => consumer);
+    expect(commit).not.toHaveBeenCalled();
+    expect(decisions()).toContain('ineligible');
+    const transportEvent = events.find((event) => event.phase === 'transport');
     expect(
       events
         .filter((event) => event.operation === 'recovery-decision')
-        .every((event) => event.requestId === transport?.requestId && event.parentTraceId === transport?.traceId)
+        .every(
+          (event) => event.requestId === transportEvent?.requestId && event.parentTraceId === transportEvent?.traceId
+        )
     ).toBe(true);
   });
 
-  it('discards a completed child proof when the outer Gateway is superseded', async () => {
-    let gatewayIsEligible = true;
-    const fixture = await startAggregateRead({
-      aggregateIsEligible: () => true,
-      gatewayIsEligible: () => gatewayIsEligible
-    });
-
-    gatewayIsEligible = false;
-    fixture.finishSibling.resolve();
-
-    await expect(fixture.read).resolves.toEqual({ child: 'parsed child' });
-    expect(fixture.recoverReadChannel).not.toHaveBeenCalled();
-  });
-
-  it('commits a proven child only after the outer aggregate succeeds', async () => {
-    const fixture = await startAggregateRead({ aggregateIsEligible: () => true });
-
-    expect(fixture.recoverReadChannel).not.toHaveBeenCalled();
-    fixture.finishSibling.resolve();
-
-    await expect(fixture.read).resolves.toEqual({ child: 'parsed child' });
-    expect(fixture.recoverReadChannel).toHaveBeenCalledTimes(1);
-    expect(decisions()).toEqual(['accepted', 'aggregate-pending', 'evidence-commit']);
-  });
-
-  it.each(['success', 'failure'] as const)('discards a child that finishes after aggregate %s', async (outcome) => {
-    const firstCommitStarted = Promise.withResolvers<void>();
-    const finishFirstCommit = Promise.withResolvers<void>();
-    const lateResponseReady = Promise.withResolvers<void>();
-    const finishLateParse = Promise.withResolvers<void>();
-    const lateResult = Promise.withResolvers<string>();
-    const lateCommit = vi.fn(async () => undefined);
-    const parentError = new Error('sibling failed');
-    const read = runForumSourceReadAggregateAttempt(
-      forumReadEvidenceFetcher(async () => {
-        firstCommitStarted.resolve();
-        await finishFirstCommit.promise;
-      }),
-      async (firstFetcher, scopeFetcher) => {
-        await runForumSourceReadAttempt(
-          'nodeseek',
-          firstFetcher,
-          async (fetcher) => {
-            acceptForumReadResponse(await fetcher('https://www.nodeseek.com/'));
-          },
-          () => true
-        );
-        lateResult.resolve(
-          runForumSourceReadAttempt(
-            'nodeseek',
-            scopeFetcher(forumReadEvidenceFetcher(lateCommit)),
-            async (fetcher) => {
-              const response = await fetcher('https://www.nodeseek.com/');
-              lateResponseReady.resolve();
-              await finishLateParse.promise;
-              acceptForumReadResponse(response);
-              return 'late result';
-            },
-            () => true
-          )
-        );
-        await lateResponseReady.promise;
-        if (outcome === 'failure') throw parentError;
-        return 'parent result';
-      },
-      () => true
+  it('shares an in-flight recovery and checks the new consumer before the next commit', async () => {
+    const release = Promise.withResolvers<void>();
+    const commits: number[] = [];
+    const prepared = await prepareForumRead((defer) =>
+      runForumSourceReadAttempt(
+        'nodeseek',
+        async (url, init) => {
+          const response = new Response();
+          const ordinal = Number(new URL(url).pathname.slice(1));
+          registerForumReadResponseEvidence(init, response, {
+            source: 'nodeseek',
+            kind: 'fallback',
+            ordinal,
+            commit: async () => {
+              commits.push(ordinal);
+              if (ordinal === 1) await release.promise;
+            }
+          });
+          return response;
+        },
+        async (fetcher) => {
+          for (const n of [1, 2]) acceptForumReadResponse(await fetcher('https://www.nodeseek.com/' + n));
+        },
+        () => true,
+        defer
+      )
     );
-
-    if (outcome === 'failure') await expect(read).rejects.toBe(parentError);
-    else await firstCommitStarted.promise;
-    finishLateParse.resolve();
-    await expect(lateResult.promise).resolves.toBe('late result');
-    finishFirstCommit.resolve();
-    if (outcome === 'success') await expect(read).resolves.toBe('parent result');
-
-    expect(lateCommit).not.toHaveBeenCalled();
-    expect(decisions()).toEqual([
-      'accepted',
-      'aggregate-pending',
-      outcome === 'success' ? 'evidence-commit' : 'aggregate-failed',
-      'accepted'
-    ]);
+    let current = true;
+    const oldRead = prepared.accept?.(() => current);
+    current = false;
+    const newRead = prepared.accept?.(() => true);
+    expect(commits).toEqual([1]);
+    release.resolve();
+    await Promise.all([oldRead, newRead]);
+    expect(commits).toEqual([1, 2]);
+    await prepared.accept?.(() => true);
+    expect(commits).toEqual([1, 2]);
   });
 
   it('commits only accepted fallbacks in ordinal order and continues after a recovery failure', async () => {

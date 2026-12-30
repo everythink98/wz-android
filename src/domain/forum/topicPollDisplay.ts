@@ -17,3 +17,21 @@ export function pollParticipationLabel(poll: TopicPoll) {
   const total = pollTotalVotes(poll);
   return total === undefined ? undefined : `${total} 票`;
 }
+
+// Yaohuo result pages can omit the option IDs. Only a label unique on both
+// pages can identify the same choice after that transition.
+export function yaohuoChoice(poll: TopicPoll, ids: readonly string[]) {
+  if (ids.length !== 1) return;
+  const chosen = poll.options.find((option) => option.id === ids[0]);
+  if (!chosen) return;
+  const unique = poll.options.filter((option) => option.label === chosen.label).length === 1;
+  return { id: chosen.id, label: unique ? chosen.label : null };
+}
+export function chosenYaohuoOption(topicId: string, poll: TopicPoll, choice: { id: string; label: string | null }) {
+  const matches = poll.options.filter(
+    (option) =>
+      option.id === choice.id ||
+      (option.id.startsWith('yaohuo-' + topicId + '-result-') && option.label === choice.label)
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}

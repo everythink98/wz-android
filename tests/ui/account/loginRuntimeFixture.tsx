@@ -5,10 +5,12 @@ import type { SessionSite } from '@/domain/session/siteSessionState';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
 import type { CurrentNetworkProxyStatus } from '@/platform/network/useNetworkProxyRuntime';
 import type { Fetcher } from '@/platform/network/request';
+import * as accountRead from '@/sources/accountRead';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { render, waitFor } from '../render';
+import { checkedAccountSnapshot } from '../../helpers/accountSessions';
+import { act, render, waitFor } from '../render';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 
 type RuntimeOptions = Parameters<typeof useAccountRuntime>[0];
@@ -49,6 +51,51 @@ export function loginRuntimeDefaults() {
     hasCommittedSourceSettings: true,
     webViewBlockMessage: ''
   } satisfies Partial<RuntimeOptions>;
+}
+
+export function linuxDoSnapshot(username = 'alice') {
+  return checkedAccountSnapshot('linuxdo', {
+    source: 'linuxdo',
+    id: username,
+    username,
+    url: 'https://linux.do/u/' + username
+  });
+}
+
+// Deliver a new identity through account reconciliation, including invalidation of in-flight reads.
+export async function switchLinuxDoAccount(runtime: ReturnType<typeof useAccountRuntime>, username: string) {
+  const read = jest
+    .spyOn(accountRead, 'readAccountStatus')
+    .mockResolvedValueOnce({ session: linuxDoSnapshot(username) });
+  try {
+    const status = runtime.hosts.element.props.status;
+    await status.probeAccountStatus('linuxdo');
+    expect(status.readAccountSessionSnapshot('linuxdo').currentUser?.username).toBe(username);
+  } finally {
+    read.mockRestore();
+  }
+}
+
+// Signed-in scenarios start after the current session has verified the seeded user.
+export async function confirmFixtureAccounts(
+  runtime: () => ReturnType<typeof useAccountRuntime>,
+  ...sites: SessionSite[]
+) {
+  for (const site of sites) {
+    const { currentUser } = runtime().read.accountSessionViewModels[site];
+    if (!currentUser) throw new Error(`Expected a restored ${site} user`);
+    const read = jest.spyOn(accountRead, 'readAccountStatus').mockResolvedValueOnce({
+      session: checkedAccountSnapshot(site, currentUser)
+    });
+    try {
+      await act(async () => {
+        await expect(runtime().read.checkRestoredAccount(site)).resolves.toMatchObject({ status: 'same' });
+      });
+      await waitFor(() => expect(runtime().read.accountSessionViewModels[site].hasConfirmedAccount).toBe(true));
+    } finally {
+      read.mockRestore();
+    }
+  }
 }
 
 export async function renderUnifiedRuntime(

@@ -1,6 +1,6 @@
 import { useState, type ComponentProps, type ReactNode } from 'react';
 import { Text, View, type ImageStyle, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
-import { Image as ExpoImage } from 'expo-image';
+import type { Image as ExpoImage } from 'expo-image';
 import type RenderHTML from 'react-native-render-html';
 import { TChildrenRenderer, type CustomBlockRenderer, type TNode } from 'react-native-render-html';
 import {
@@ -32,7 +32,7 @@ type ForumStickerRenderersOptions = {
   imageStyle?: StyleProp<ImageStyle>;
   mediaContext: ForumMediaRequestContext;
   nodeSeekMediaUserAgent?: string;
-  renderImage?: (props: ForumStickerImageRenderProps) => ReactNode;
+  renderImage: (props: ForumStickerImageRenderProps) => ReactNode;
   textStyle?: StyleProp<TextStyle>;
   useContentBoundarySpacing?: (tnode: TNode) => ViewStyle | undefined;
 };
@@ -44,7 +44,7 @@ export function createForumStickerRenderers({
   nodeSeekMediaUserAgent,
   renderImage,
   textStyle,
-  useContentBoundarySpacing = () => undefined
+  useContentBoundarySpacing
 }: ForumStickerRenderersOptions) {
   const ForumStickerRenderer: CustomBlockRenderer = (props) => {
     const attributes = props.tnode.attributes || {};
@@ -97,22 +97,18 @@ export function createForumStickerRenderers({
       src,
       style: [styles.image, imageStyle, size]
     };
-    return renderImage ? (
-      renderImage(imageProps)
-    ) : (
-      <ExpoImage
-        accessibilityLabel={imageProps.accessibilityLabel}
-        accessibilityRole="image"
-        accessible
-        contentFit="contain"
-        onLoad={imageProps.onLoad}
-        recyclingKey={imageProps.recyclingKey}
-        source={source}
-        style={imageProps.style}
-      />
-    );
+    return renderImage(imageProps);
   };
 
+  return {
+    ...createForumStickerContainerRenderers(useContentBoundarySpacing),
+    [FORUM_STICKER_TAG]: ForumStickerRenderer
+  } satisfies NonNullable<ComponentProps<typeof RenderHTML>['renderers']>;
+}
+
+export function createForumStickerContainerRenderers(
+  useContentBoundarySpacing: ForumStickerRenderersOptions['useContentBoundarySpacing'] = () => undefined
+) {
   const ForumStickerRowRenderer: CustomBlockRenderer = (props) => {
     const boundarySpacing = useContentBoundarySpacing(props.tnode);
     return (
@@ -130,7 +126,6 @@ export function createForumStickerRenderers({
 
   return {
     [FORUM_INLINE_MEDIA_LINE_TAG]: ForumInlineMediaLineRenderer,
-    [FORUM_STICKER_ROW_TAG]: ForumStickerRowRenderer,
-    [FORUM_STICKER_TAG]: ForumStickerRenderer
+    [FORUM_STICKER_ROW_TAG]: ForumStickerRowRenderer
   } satisfies NonNullable<ComponentProps<typeof RenderHTML>['renderers']>;
 }

@@ -1,7 +1,8 @@
 import type { Topic } from './models';
 import type { z } from 'zod';
-import type { topicDraftSchema } from './topicDraftSchema';
+import type { topicDraftSchema, normalizedTopicEditInputSchema } from './topicDraftSchema';
 import type { LinuxDoPollCapabilities } from './linuxDoPoll';
+import { resolveSafeHttpUrl } from './safeUrls';
 import { MAX_COMPOSER_MARKDOWN_LENGTH, validatePendingNodeSeekPoll } from './structuredComposer';
 
 export type TopicDraft = z.output<typeof topicDraftSchema>;
@@ -73,7 +74,8 @@ export type TopicSubmissionReceipt =
 type TopicSubmissionFields = {
   target?: string;
   confirmed?: Partial<TopicEditableFields>;
-  normalizedFrom?: Partial<TopicEditableFields>;
+  normalizedFrom?: z.output<typeof normalizedTopicEditInputSchema>;
+  submitted?: Partial<TopicEditableFields>;
   additionalReward?: string;
   id: string;
   source: TopicCreationSource;
@@ -96,6 +98,7 @@ export function topicSubmissionWithReceipt(
   result: TopicSubmissionReceipt
 ): TopicSubmissionAttempt {
   const fields = { ...attempt, ...('confirmed' in result && result.confirmed ? { confirmed: result.confirmed } : {}) };
+  if (result.status !== 'unknown') delete fields.submitted;
   switch (result.status) {
     case 'posted':
       return { ...fields, status: 'posted', result: { ...result, status: 'posted' } };
@@ -182,6 +185,10 @@ export function yaohuoFileSizeLimit(file: Pick<TopicDraftAttachment, 'name' | 'm
   return staticImage ? alternate.maxBytes : maxBytes;
 }
 
+export function requiredTagGroupMessage(group: { name?: string; minCount: number }) {
+  return `请从${group.name || '要求的标签组'}选择至少 ${group.minCount} 个标签`;
+}
+
 export function validateTopicDraft(
   draft: TopicDraft,
   context: TopicCreationContext,
@@ -230,7 +237,7 @@ export function validateTopicDraft(
     for (const group of category?.requiredTagGroups ?? []) {
       if (!group.tagNames) continue;
       const count = names.filter((name) => group.tagNames!.includes(name)).length;
-      if (count < group.minCount) errors.tags = `请从${group.name || '要求的标签组'}选择至少 ${group.minCount} 个标签`;
+      if (count < group.minCount) errors.tags = requiredTagGroupMessage(group);
     }
     if (!draft.edit) {
       if (context.canCreateTopic === false) errors.categoryId = '当前账号不能创建主题';
@@ -272,11 +279,7 @@ export function validateTopicDraft(
         draft.resources.some(({ title, url, size, extension }) => {
           const length = title.trim().length;
           if (!length || length > 35) return true;
-          try {
-            if (!/^https?:$/.test(new URL(url.trim()).protocol)) return true;
-          } catch {
-            return true;
-          }
+          if (!resolveSafeHttpUrl(url)) return true;
           return size.length > 7 || extension.length > 5;
         })
       )
@@ -364,26 +367,35 @@ function sameTopicField(a: unknown, b: unknown) {
   return a === b;
 }
 
-export function topicEditChanges(draft: TopicDraft): Partial<TopicEditableFields> {
-  if (!draft.edit) return {};
+export function topicEditChanges(draft: TopicDraft, original = draft.edit?.original): Partial<TopicEditableFields> {
+  if (!original) return {};
   return Object.fromEntries(
     Object.entries(editableTopicFields(draft)).filter(
-      ([key, value]) => !sameTopicField(value, draft.edit!.original[key as keyof TopicEditableFields])
+      ([key, value]) => !sameTopicField(value, original[key as keyof TopicEditableFields])
     )
   );
 }
 
 /** Only normalized fields need their submitted value to merge a later revision. */
+// Editing an existing poll can change its options without changing the placeholder in Markdown.
+function pollVersions(draft: TopicDraft) {
+  return draft.pendingNodeSeekPolls.map(({ localId, fingerprint }) => ({ localId, fingerprint }));
+}
+
 export function normalizedTopicEditInput(
   draft: TopicDraft,
   confirmed?: Partial<TopicEditableFields>
-): Partial<TopicEditableFields> | undefined {
+): TopicSubmissionAttempt['normalizedFrom'] {
   if (!confirmed) return undefined;
   const submitted = Object.entries(editableTopicFields(draft)).filter(
     ([key, value]) =>
       Object.hasOwn(confirmed, key) && !sameEditValue(value, confirmed[key as keyof TopicEditableFields])
   );
-  return submitted.length ? Object.fromEntries(submitted) : undefined;
+  if (!submitted.length) return;
+  const fields = Object.fromEntries(submitted);
+  return fields.body !== undefined && draft.pendingNodeSeekPolls.length
+    ? { ...fields, polls: pollVersions(draft) }
+    : fields;
 }
 
 function sameEditValue(left: unknown, right: unknown) {
@@ -398,24 +410,22 @@ export function applyTopicEditReceipt(draft: TopicDraft, attempt: TopicSubmissio
   const original = draft.edit.original;
   const current = editableTopicFields(draft);
   const fields = Object.entries(attempt.confirmed ?? {}) as [keyof TopicEditableFields, unknown][];
-  const confirmed = fields.filter(
-    ([field, value]) =>
-      !sameEditValue(current[field], value) &&
-      (draft.revision === attempt.revision ||
-        (attempt.normalizedFrom &&
-          Object.hasOwn(attempt.normalizedFrom, field) &&
-          sameEditValue(current[field], attempt.normalizedFrom[field])))
-  );
+  const confirmed = fields.filter(([field, value]) => {
+    if (sameEditValue(current[field], value)) return false;
+    if (draft.revision === attempt.revision) return true;
+    const from = attempt.normalizedFrom;
+    if (!from || !Object.hasOwn(from, field) || !sameEditValue(current[field], from[field])) return false;
+    return field !== 'body' || sameEditValue(pollVersions(draft), from.polls ?? []);
+  });
   // Only fields in the receipt can change the stored baseline. Keep its JSON equality for nested tags.
   if (!saved && !confirmed.length) {
-    const unchanged = fields.every(
-      ([field, value]) => original[field] === value || JSON.stringify(original[field]) === JSON.stringify(value)
-    );
+    const unchanged = fields.every(([field, value]) => sameEditValue(original[field], value));
     if (unchanged) return draft;
   }
   return {
     ...draft,
     ...Object.fromEntries(confirmed),
+    ...(confirmed.some(([field]) => field === 'body') ? { pendingNodeSeekPolls: [] } : {}),
     ...(saved && attempt.additionalReward && draft.additionalReward === attempt.additionalReward
       ? { additionalReward: '' }
       : {}),
@@ -434,7 +444,10 @@ export function hasTopicEditChanges(draft: TopicDraft) {
   return !!edit && (!!draft.additionalReward || topicEditConflict(editableTopicFields(draft), edit.original));
 }
 
-export function draftFromTopicEdit(context: TopicEditContext, stored: TopicDraft | null = null): TopicDraft {
+export function draftFromTopicEdit(
+  context: Pick<TopicEditContext, 'source' | 'identityKey' | 'topicId' | 'postId' | 'original'>,
+  stored: TopicDraft | null = null
+): TopicDraft {
   const value = emptyTopicDraft(context.source, context.identityKey);
   const { topicId, postId, original } = context;
   return {
@@ -504,7 +517,7 @@ export function validateTopicEdit(draft: TopicDraft, context: TopicEditContext):
   return errors;
 }
 
-export function topicEditConflict(original: TopicEditableFields, latest: TopicEditableFields) {
+export function topicEditConflict(original: Partial<TopicEditableFields>, latest: TopicEditableFields) {
   return Object.keys(original).some(
     (key) => !sameTopicField(original[key as keyof TopicEditableFields], latest[key as keyof TopicEditableFields])
   );

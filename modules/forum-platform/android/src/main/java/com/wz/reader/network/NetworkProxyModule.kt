@@ -10,51 +10,31 @@ import android.webkit.WebSettings
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewStartUpConfig
-import androidx.webkit.WebViewStartUpResult
-import androidx.webkit.WebViewStartupException
-import androidx.webkit.WebViewOutcomeReceiver
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.ForkJoinPool
 import java.util.concurrent.FutureTask
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.ReadableMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.launch
 import java.net.IDN
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
-
-// MainActivity starts the provider while React boots. WebKit shares process startup
-// across calls, so the proxy worker can independently await readiness, even headless.
-fun startForumWebView(context: Context): CompletableFuture<Unit> {
-  val ready = CompletableFuture<Unit>()
-  try {
-    WebViewCompat.startUpWebView(
-      context.applicationContext,
-      WebViewStartUpConfig.Builder(ForkJoinPool.commonPool()).build(),
-      object : WebViewOutcomeReceiver<WebViewStartUpResult, WebViewStartupException> {
-        override fun onResult(result: WebViewStartUpResult) { ready.complete(Unit) }
-        override fun onError(error: WebViewStartupException) { ready.completeExceptionally(error) }
-      }
-    )
-  } catch (error: Exception) {
-    ready.completeExceptionally(error)
-  }
-  return ready
-}
 
 internal fun readDefaultWebViewUserAgentOnMainThread(
   isMainThread: Boolean,
@@ -84,20 +64,16 @@ private val DIRECT_EXECUTOR = Executor(Runnable::run)
 internal val mainLooperHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
 
 internal class DefaultWebViewUserAgentReader {
-  private sealed interface CacheState {
-    data object Unread : CacheState
-    data class Ready(val value: String) : CacheState
-  }
-  @Volatile private var state: CacheState = CacheState.Unread
+  @Volatile private var cached: String? = null
 
   fun read(
     isMainThread: Boolean,
     postToMainThread: (Runnable) -> Boolean,
     readUserAgent: () -> String
   ): String {
-    (state as? CacheState.Ready)?.let { return it.value }
+    cached?.let { return it }
     return readDefaultWebViewUserAgentOnMainThread(isMainThread, postToMainThread, readUserAgent = {
-      (state as? CacheState.Ready)?.value ?: run {
+      cached ?: run {
         val userAgent = try {
           readUserAgent()
         } catch (error: AssertionError) {
@@ -105,7 +81,7 @@ internal class DefaultWebViewUserAgentReader {
         }
         userAgent.trim().replace(WHITESPACE_RUN, " ").also {
           check(it.isNotEmpty()) { "默认浏览器身份读取失败" }
-          state = CacheState.Ready(it)
+          cached = it
         }
       }
     })
@@ -314,6 +290,7 @@ internal fun webViewProxyConfig(port: Int) = ProxyConfig.Builder()
 
 class NetworkProxyModule(private val reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
   private val workers = NetworkProxyWorkers()
+  private val linuxDoNavigation = LinuxDoNavigation()
   private val owner = ownerIds.incrementAndGet()
   @Volatile private var invalidated = false
 
@@ -332,10 +309,15 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     }
   }
   private val connectivity = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+  private val measurement = AtomicReference<DohMeasurement?>()
+  private val siteChecks = DohSiteChecks(android.os.SystemClock::elapsedRealtime)
   // Invalidate only. The bridge reads the app's current default outside the callback,
   // so a late loss of the old network cannot override its replacement.
   private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
     private fun changed() {
+      siteChecks.changeNetwork(runCatching { connectivity.activeNetwork?.networkHandle }.getOrNull())
+      NetworkProxyRuntime.refreshGatewayNetwork()
+      measurement.get()?.onNetworkChanged()
       if (!invalidated && reactContext.hasActiveReactInstance())
         reactContext.emitDeviceEvent("forumDefaultNetworkChanged", null)
     }
@@ -382,11 +364,19 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     }
   }
 
+  // Observe the process-wide startup, even if it finished between the timeout and
+  // this call. Never start a new provider or apply an old route from this callback.
+  @ReactMethod
+  fun awaitProxyWebView(promise: Promise) {
+    val startup = webViewStartup.current() ?: return promise.resolve(false)
+    startup.whenComplete { _, error -> promise.resolve(!invalidated && error == null) }
+  }
+
   @ReactMethod
   fun applyProxy(profile: ReadableMap?, promise: Promise) {
+    measurement.getAndSet(null)?.cancel()
     runOnWorker(promise, "proxy_apply_failed", workers.proxyChanges) {
       var transitionStarted = false
-      var nextServer: LocalNetworkProxyServer? = null
       try {
         val appliedPort = webViewProxyOperations.run {
           check(!invalidated) { "代理 bridge 已销毁" }
@@ -395,7 +385,11 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
           proxyServers.apply(owner, parsed) {
             // ProxyController can load the provider without starting Chromium. Newer
             // providers reject its blocking worker-thread calls until startup completes.
-            startForumWebView(reactContext).get(10, TimeUnit.SECONDS)
+            try {
+              startForumWebView(reactContext).get(10, TimeUnit.SECONDS)
+            } catch (timeout: TimeoutException) {
+              throw PendingWebViewStartup(timeout)
+            }
             check(!invalidated) { "代理 bridge 已销毁" }
             if (parsed != null && !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
               throw UnsupportedOperationException("当前 WebView 不支持应用代理")
@@ -403,32 +397,22 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
             beginTransition()
             transitionStarted = true
             val generation = proxyServers.generation()
-            val port = if (parsed == null) {
-              clearWebViewProxy()
-              if (!commitServer(null, parsed, generation)) {
-                throw IllegalStateException("代理 bridge 已被替换")
-              }
-              null
-            } else {
-              val server = LocalNetworkProxyServer(parsed, connectivity = connectivity)
-              nextServer = server
-              server.start()
-              applyWebViewProxy(server.port)
-              if (!commitServer(server, parsed, generation)) {
-                throw IllegalStateException("代理 bridge 已被替换")
-              }
-              nextServer = null // Publication transfers cleanup to the shared owner.
-              server.port
+            val server = parsed?.let {
+              LocalNetworkProxyServer(it, connectivity = connectivity, gateway = WebViewTlsGateway.forRoute(reactContext, it))
             }
-            port
+            proxyServers.applyWebViewRoute(owner, generation, parsed, server) { port ->
+              if (port == null) clearWebViewProxy() else applyWebViewProxy(port)
+              check(!invalidated) { "代理 bridge 已被替换" }
+            }
           }
         }
         promise.resolve(statusMap(true, appliedPort))
+      } catch (error: PendingWebViewStartup) {
+        promise.reject("E_WEBVIEW_PENDING", "WebView 启动超时，网络设置暂未生效。", error)
       } catch (error: Exception) {
         if (transitionStarted) {
           if (releaseOwnedServer()) restoreWebViewProxyFromRuntime()
         }
-        nextServer?.stop()
         promise.reject("proxy_apply_failed", error.message ?: "代理启动失败", error)
       }
     }
@@ -437,11 +421,9 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
   @ReactMethod
   fun readConnectLevelSessionFingerprint(promise: Promise) {
     val fingerprint = runCatching {
-      val token = ManagedForumCookies.readHeader("https://connect.linux.do/").orEmpty()
-        .splitToSequence(';')
+      val header = ManagedForumCookies.readHeader("https://connect.linux.do/")
+      val token = cookieHeaderValues(header, "auth.session-token")
         .map(String::trim)
-        .filter { it.startsWith("auth.session-token=") }
-        .map { it.substringAfter('=').trim() }
         .filter(String::isNotEmpty)
         .distinct()
         .singleOrNull() ?: return@runCatching null
@@ -515,12 +497,13 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
       NetworkProxyRuntime.releaseReadNetworkGeneration(requireReadNetworkGeneration(generation))
     }
 
-  @ReactMethod
-  fun getSystemNetworkType(promise: Promise) {
-    val type = try {
+  // Type and identity must describe one observation. A new Wi-Fi network
+  // invalidates diagnostics without requiring a change to the saved route.
+  internal fun systemNetwork(): Pair<String, Network?> =
+    try {
       val network = connectivity.activeNetwork
       val caps = network?.let(connectivity::getNetworkCapabilities)
-      when {
+      val type = when {
         network == null -> "offline"
         caps == null -> "unknown"
         caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
@@ -529,8 +512,136 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
         caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
         else -> "unknown"
       }
-    } catch (_: SecurityException) { "unknown" }
-    promise.resolve(type)
+      type to network
+    } catch (_: SecurityException) { "unknown" to null }
+
+  @ReactMethod
+  fun getSystemNetworkType(promise: Promise) = promise.resolve(systemNetwork().first)
+
+  @ReactMethod
+  fun getSystemNetworkState(promise: Promise) {
+    val (type, network) = systemNetwork()
+    promise.resolve(Arguments.createMap().apply {
+      putString("type", type)
+      putString("identity", network?.networkHandle?.toString())
+    })
+  }
+
+  private fun measurementNetwork(route: RouteConnections): Long? {
+    if (invalidated || !route.isCurrent() ||
+      (route !is RouteConnections.NoAppOverride && route.ech == null)) return null
+    return try {
+      val network = connectivity.activeNetwork ?: return null
+      val caps = connectivity.getNetworkCapabilities(network) ?: return null
+      network.networkHandle.takeIf { !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+    } catch (_: SecurityException) { null }
+  }
+
+  @ReactMethod
+  fun measureDohServices(id: String, services: ReadableArray, promise: Promise) {
+    val route = NetworkProxyRuntime.routeConnections
+    val network = measurementNetwork(route)
+      ?: return promise.reject("E_DOH_NETWORK", "当前网络不适合优选")
+    val candidates = try {
+      (0 until services.size()).map { index ->
+        val item = requireNotNull(services.getMap(index)).toHashMap()
+        require(item.keys.all { it == "endpoint" || it == "seeds" })
+        EncryptedDnsProfile.fromBridge(item)
+      }.also { require(it.isNotEmpty() && it.distinctBy { profile -> profile.endpoint }.size == it.size) }
+    } catch (_: Exception) {
+      return promise.reject("E_DOH_TEST", "服务列表无效")
+    }
+    val test = DohMeasurement(id, network, siteChecks) { measurementNetwork(route) }
+    measurement.getAndSet(test)?.cancel()
+    CoroutineScope(Dispatchers.IO).launch {
+      try {
+        val active = route.ech?.dns?.profile
+        val result = test.run(candidates, active)
+        test.ensureCurrent()
+        if (result == null) promise.reject("E_DOH_NO_PAIR", "没有通过诊断的组合")
+        else promise.resolve(Arguments.createMap().apply {
+          val pair = result.pair
+          putInt("connectedSites", result.connectedSites)
+          putMap("sites", siteResults(result.sites))
+          putMap("comparison", Arguments.createMap().apply {
+            putString("decision", if (pair.profile(candidates) == active) "same" else result.decision)
+            putMap("sites", siteResults(result.currentSites))
+          })
+          putInt("rounds", DOH_SAMPLE_ROUNDS)
+          putBoolean("skipped", test.skipped)
+          putMap("address", pair.address.toBridge())
+          putMap("ech", pair.ech.toBridge())
+        })
+      } catch (_: DohNetworkChanged) {
+        promise.reject("E_DOH_NETWORK", "当前网络已更改")
+      } catch (error: CancellationException) {
+        when {
+          measurementNetwork(route) != network -> promise.reject("E_DOH_NETWORK", "当前网络已更改")
+          error is TimeoutCancellationException -> promise.reject("E_DOH_TIMEOUT", "优选超时")
+          else -> promise.reject("E_DOH_CANCELLED", "已取消优选")
+        }
+      } catch (_: Exception) {
+        promise.reject("E_DOH_TEST", "优选失败")
+      } finally {
+        measurement.compareAndSet(test, null)
+        test.cancel()
+      }
+    }
+  }
+
+  private fun siteResults(rows: Map<String, DohSiteResult?>) = Arguments.createMap().apply {
+    for ((source, reply) in rows) {
+      if (reply == null) putNull(source)
+      else putMap(source, Arguments.createMap().apply {
+        putInt("code", reply.code)
+        putInt("ms", reply.ms)
+      })
+    }
+  }
+
+  private fun DohScore.toBridge() = Arguments.createMap().also {
+    it.putInt("index", index)
+    it.putInt("successes", successes)
+    it.putInt("ms", ms)
+  }
+
+  @ReactMethod
+  fun cancelDohMeasurement(id: String) {
+    val test = measurement.get() ?: return
+    if (test.id == id && measurement.compareAndSet(test, null)) test.cancel()
+  }
+
+  private fun currentSiteCheck(id: String): DohSiteChecks.Check? {
+    val route = NetworkProxyRuntime.routeConnections
+    val profile = route.ech?.dns?.profile ?: return null
+    val generation = proxyServers.generation()
+    val network = measurementNetwork(route) ?: return null
+    return DohSiteChecks.Check(id, network, generation, profile)
+  }
+
+  @ReactMethod
+  fun beginDohSiteCheck(id: String) = siteChecks.begin(currentSiteCheck(id))
+
+  @ReactMethod
+  fun finishDohSiteCheck(id: String, transportFailures: Double) {
+    if (transportFailures == transportFailures.toInt().toDouble()) {
+      siteChecks.finish(currentSiteCheck(id), transportFailures.toInt())
+    }
+  }
+
+  @ReactMethod
+  fun openLinuxDoPage(id: String, entry: String) {
+    if (!invalidated) linuxDoNavigation.open(id, entry)
+  }
+
+  @ReactMethod
+  fun closeLinuxDoPage(id: String) {
+    linuxDoNavigation.close(id)
+  }
+
+  @ReactMethod
+  fun recordLinuxDoPage(id: String, resource: String, action: String) {
+    if (!invalidated) linuxDoNavigation.record(id, resource, action)
   }
 
   @ReactMethod
@@ -594,10 +705,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
 
   private fun parseProfile(profile: ReadableMap): NetworkRoute {
     val protocol = profile.getString("protocol") ?: "http"
-    if (protocol == "doh") {
-      val endpoint = requireNotNull(profile.getString("endpoint")?.toHttpUrlOrNull()) { "DoH 服务地址无效" }
-      return EncryptedDnsProfile(endpoint)
-    }
+    if (protocol == "doh") return EncryptedDnsProfile.fromBridge(profile.toHashMap())
     val host = profile.getString("host")?.trim().orEmpty()
     val port = if (profile.hasKey("port")) profile.getDouble("port").toInt() else 0
     val username = if (profile.hasKey("username")) profile.getString("username")?.trim() else null
@@ -615,21 +723,17 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
       throw UnsupportedOperationException("当前 WebView 不支持应用内代理")
     }
-    webViewProxyOperations.run {
-      proxyServers.requireCurrent(owner)
-      awaitWebViewProxyOperation("WebView 代理设置超时", onTimeoutOrLateCompletion = ::restoreWebViewProxyFromRuntime) { complete ->
-        ProxyController.getInstance().setProxyOverride(webViewProxyConfig(port), DIRECT_EXECUTOR, complete)
-      }
+    proxyServers.requireCurrent(owner)
+    awaitWebViewProxyOperation("WebView 代理设置超时", onTimeoutOrLateCompletion = ::restoreWebViewProxyFromRuntime) { complete ->
+      ProxyController.getInstance().setProxyOverride(webViewProxyConfig(port), DIRECT_EXECUTOR, complete)
     }
   }
 
   private fun clearWebViewProxy() {
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
-    webViewProxyOperations.run {
-      proxyServers.requireCurrent(owner)
-      awaitWebViewProxyOperation("WebView 代理清除超时", onTimeoutOrLateCompletion = ::restoreWebViewProxyFromRuntime) { complete ->
-        ProxyController.getInstance().clearProxyOverride(DIRECT_EXECUTOR, complete)
-      }
+    proxyServers.requireCurrent(owner)
+    awaitWebViewProxyOperation("WebView 代理清除超时", onTimeoutOrLateCompletion = ::restoreWebViewProxyFromRuntime) { complete ->
+      ProxyController.getInstance().clearProxyOverride(DIRECT_EXECUTOR, complete)
     }
   }
 
@@ -660,25 +764,18 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     }
   }
 
+  private class PendingWebViewStartup(cause: TimeoutException) : Exception(cause)
+
   private fun statusMap(ok: Boolean, port: Int?) = Arguments.createMap().apply {
     putBoolean("ok", ok)
     if (port != null) putDouble("port", port.toDouble())
   }
 
   private fun beginTransition() {
-    val previous = webViewProxyOperations.run {
-      proxyServers.begin(owner) {
-        NetworkProxyRuntime.blockNetworkRequests()
-      }
+    val previous = proxyServers.begin(owner) {
+      NetworkProxyRuntime.blockNetworkRequests()
     }
     previous?.stop()
-  }
-
-  private fun commitServer(next: LocalNetworkProxyServer?, profile: NetworkRoute?, generation: Long): Boolean = webViewProxyOperations.run {
-    val ech = next?.encryptedDns?.let(NetworkProxyRuntime::encryptedTransport)
-    !invalidated && proxyServers.commitAppliedWebView(owner, next, profile, generation) {
-      NetworkProxyRuntime.setLocalProxyPort(next?.port, ech)
-    }
   }
 
   private fun releaseOwnedServer(): Boolean {
@@ -695,6 +792,8 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
 
   override fun invalidate() {
     invalidated = true
+    measurement.getAndSet(null)?.cancel()
+    linuxDoNavigation.close()
     runCatching { connectivity.unregisterNetworkCallback(defaultNetworkCallback) }
     LinuxDoCookieResponses.loginDeletionListener.compareAndSet(loginDeletionListener, null)
     NetworkProxyRuntime.imageDimensionListener.compareAndSet(imageDimensionListener, null)
@@ -716,5 +815,28 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     private val webViewProxyRestoreExecutor = Executors.newSingleThreadExecutor { runnable ->
       Thread(runnable, "WzWebViewProxyRestore").apply { isDaemon = true }
     }
+  }
+}
+
+internal fun OwnedProxyServerRegistry.applyWebViewRoute(
+  owner: Long, generation: Long, profile: NetworkRoute?, next: LocalNetworkProxyServer?,
+  changeOverride: (Int?) -> Unit
+): Int? {
+  val port = next?.port
+  var committed = false
+  try {
+    // The bound listener queues early connections during the bounded WebView override.
+    // Only the committed route may accept them. A failed override closes the listener.
+    changeOverride(port)
+    val ech = next?.encryptedDns?.let(NetworkProxyRuntime::encryptedTransport)
+    committed = commitAppliedWebView(owner, next, profile, generation) {
+      NetworkProxyRuntime.setLocalProxyPort(port, ech, profile as? NetworkProxyProfile)
+      if (ech != null) next.activateGateway(ech)
+      next?.start()
+    }
+    check(committed) { "代理 bridge 已被替换" }
+    return port
+  } finally {
+    if (!committed) next?.stop()
   }
 }

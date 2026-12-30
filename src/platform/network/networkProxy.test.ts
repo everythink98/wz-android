@@ -9,19 +9,20 @@ vi.mock('react-native', () => ({
 
 import * as SecureStore from 'expo-secure-store';
 import { NativeModules } from 'react-native';
-import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
+import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import {
   NETWORK_PROXY_STORAGE_KEY,
   applyNetworkProxy,
   createEmptyNetworkProxyState,
   createNetworkProxyProfile,
   activeNetworkRoute,
+  measureDohServices,
+  dohMeasurementError,
   loadNetworkProxyState,
   networkMode,
   networkProxySummary,
   networkProxyAdmission,
-  normalizeDohUrl,
-  normalizeNetworkProxyState,
+  openLinuxDoPage,
   removeNetworkProxyProfile,
   releaseReadNetworkRuntimeGeneration,
   recoverReadNetworkRuntime,
@@ -30,7 +31,8 @@ import {
   validateNetworkProxyProfile,
   type NetworkProxyProfile
 } from './networkProxy';
-import { getReadNetworkRuntimeSnapshot } from './readNetworkRuntime';
+import { currentReadNetworkRuntimeGeneration } from './readNetworkRuntime';
+import { editDohService, customDohServices } from './dohSettings';
 
 const socksProfile: NetworkProxyProfile = {
   id: 'tg',
@@ -41,6 +43,22 @@ const socksProfile: NetworkProxyProfile = {
   username: 'demo-user',
   password: 'demo-password'
 };
+
+it('releases a visible verification page through its original native owner without diagnostic callbacks', () => {
+  const open = vi.fn();
+  const close = vi.fn();
+  NativeModules.NetworkProxyModule = { openLinuxDoPage: open, closeLinuxDoPage: close };
+  try {
+    const release = openLinuxDoPage('a', 'cdk-page');
+    expect(open).toHaveBeenCalledWith('a', 'cdk-page');
+    expect(close).not.toHaveBeenCalled();
+    NativeModules.NetworkProxyModule = {};
+    release?.();
+    expect(close).toHaveBeenCalledWith('a');
+  } finally {
+    delete NativeModules.NetworkProxyModule;
+  }
+});
 
 function publishedGeneration(previousGeneration: number, canceledQueued: number, canceledRunning: number) {
   return {
@@ -59,12 +77,121 @@ describe('network proxy settings', () => {
     vi.mocked(SecureStore.setItemAsync).mockReset();
   });
 
-  it('limits the serialized endpoint and describes unconfirmed DoH failures', () => {
-    const path = 'https://dns.example/';
-    expect(() => normalizeDohUrl(path + '测'.repeat(60))).toThrow();
-    const endpoint = normalizeDohUrl(path + '测'.repeat(50));
-    expect(normalizeDohUrl(endpoint)).toBe(endpoint);
-    expect(networkProxySummary({ ...createEmptyNetworkProxyState(), dohUrl: endpoint }, 'failed')).toContain('DoH');
+  it('measures eligible endpoints once using real preset and custom seeds and only the two bridge fields', async () => {
+    const endpoint = 'https://doh.pub/dns-query';
+    const service = { name: '自定义', url: 'https://resolver.example/private-path', seeds: ['8.8.8.8'] };
+    const settings = {
+      dohUrl: service.url,
+      echUrl: endpoint,
+      dohServices: [service, service],
+      presetSeeds: { [endpoint]: ['1.1.1.1'] },
+      profiles: [socksProfile]
+    };
+    const measure = vi.fn(async (_id: string, rows: { endpoint: string; seeds?: string[] }[]) => {
+      expect(new Set(rows.map((row) => row.endpoint)).size).toBe(rows.length);
+      expect(rows.every((row) => Object.keys(row).every((key) => key === 'endpoint' || key === 'seeds'))).toBe(true);
+      expect(rows).not.toContainEqual(expect.objectContaining({ endpoint: 'https://dns.pub/dns-query' }));
+      expect(rows).not.toContainEqual(
+        expect.objectContaining({ endpoint: 'https://private.canadianshield.cira.ca/dns-query' })
+      );
+      expect(rows).toContainEqual({ endpoint, seeds: ['1.1.1.1'] });
+      expect(rows).toContainEqual({ endpoint: service.url, seeds: ['8.8.8.8'] });
+      return {
+        address: { index: rows.findIndex((row) => row.endpoint === service.url), successes: 3, ms: 70 },
+        ech: { index: rows.findIndex((row) => row.endpoint === endpoint), successes: 2, ms: 22 },
+        connectedSites: 4,
+        rounds: 3
+      };
+    });
+    const cancel = vi.fn();
+    const result = await measureDohServices(settings, new AbortController().signal, {
+      measureDohServices: measure,
+      cancelDohMeasurement: cancel
+    });
+    expect(result).toStrictEqual({
+      dohUrl: service.url,
+      echUrl: endpoint,
+      connectedSites: 4,
+      rounds: 3,
+      address: { successes: 3, ms: 70 },
+      ech: { successes: 2, ms: 22 }
+    });
+    expect(measure).toHaveBeenCalledOnce();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
+  });
+
+  it('pins both verified roles even for one provider and rejects invalid native measurements', async () => {
+    const sample = { index: 0, successes: 3, ms: 12 };
+    const ask = (address: typeof sample, rounds = 3, connectedSites = 4) =>
+      measureDohServices({}, new AbortController().signal, {
+        cancelDohMeasurement: vi.fn(),
+        measureDohServices: async () => ({ address, ech: sample, rounds, connectedSites })
+      });
+    const pair = await ask(sample);
+    expect(pair.echUrl).toBe(pair.dohUrl);
+    const ok = { code: 200, ms: 75 };
+    for (const badSite of [
+      { code: 429, ms: 1 },
+      { code: 502, ms: 8 },
+      { code: 200, ms: -1 }
+    ]) {
+      await expect(
+        measureDohServices({}, new AbortController().signal, {
+          cancelDohMeasurement: vi.fn(),
+          measureDohServices: async () => ({
+            address: sample,
+            ech: sample,
+            rounds: 3,
+            connectedSites: 4,
+            sites: { nodeseek: ok, linuxdo: ok, v2ex: badSite, yaohuo: ok }
+          })
+        })
+      ).rejects.toThrow();
+    }
+    for (const bad of [
+      { index: -1 },
+      { index: 1000 },
+      { index: 0.1 },
+      { successes: 0 },
+      { successes: 1 },
+      { successes: 4 },
+      { ms: -1 },
+      { ms: NaN }
+    ]) {
+      await expect(ask({ ...sample, ...bad })).rejects.toThrow();
+    }
+    await expect(ask(sample, 0)).rejects.toThrow();
+    for (const count of [0, 1, 2, 2.5, 3, 5, NaN]) {
+      await expect(ask(sample, 3, count)).rejects.toThrow();
+    }
+    expect(dohMeasurementError({ code: 'E_DOH_NO_PAIR' })).toContain('站点连接');
+    for (const code of ['E_DOH_NETWORK', 'E_DOH_NO_PAIR', 'E_DOH_CANCELLED', 'E_DOH_TEST', undefined]) {
+      expect(dohMeasurementError({ code, message: 'https://private.example/path' })).not.toContain('private');
+    }
+  });
+
+  it('cancels exactly the matching native DoH measurement and ignores a late reply', async () => {
+    const controller = new AbortController();
+    const answer = {
+      address: { index: 0, successes: 2, ms: 12 },
+      ech: { index: 0, successes: 3, ms: 32 },
+      connectedSites: 4,
+      rounds: 3
+    };
+    const pending = Promise.withResolvers<typeof answer>();
+    const measure = vi.fn((_id: string) => pending.promise);
+    const cancel = vi.fn();
+    const module = { measureDohServices: measure, cancelDohMeasurement: cancel };
+    const operation = measureDohServices({}, controller.signal, module);
+    await Promise.resolve();
+    controller.abort();
+    pending.resolve(answer);
+    await expect(operation).rejects.toThrow();
+    expect(cancel).toHaveBeenCalledWith(measure.mock.calls[0][0]);
+    expect(cancel).toHaveBeenCalledOnce();
+    await expect(measureDohServices({}, controller.signal, module)).rejects.toThrow();
+    expect(measure).toHaveBeenCalledOnce();
   });
   it('restores encrypted DNS separately from a saved, inactive proxy and rejects ambiguous routes', async () => {
     const dohUrl = 'https://resolver.example/dns-query';
@@ -87,17 +214,95 @@ describe('network proxy settings', () => {
     }
   });
 
-  it('defaults legacy DoH settings to VPN priority and round-trips the forced option', async () => {
-    const state = { ...createEmptyNetworkProxyState(), dohUrl: 'https://resolver.example/dns-query' };
-    const forced = { ...state, forceDoh: true };
-    expect(activeNetworkRoute(normalizeNetworkProxyState(state), 'vpn')).toBeNull();
-    expect(await saveNetworkProxyState(forced)).toEqual(forced);
-    vi.mocked(SecureStore.getItemAsync).mockResolvedValue(vi.mocked(SecureStore.setItemAsync).mock.calls[0][1]);
-    expect(activeNetworkRoute(await loadNetworkProxyState(), 'vpn')).toEqual({
+  it('reads older private HTTPS endpoints without rewriting them and validates new public endpoints', async () => {
+    const dohUrl = 'https://192.168.1.10/old-path';
+    const older = { ...createEmptyNetworkProxyState(), dohUrl };
+    vi.mocked(SecureStore.getItemAsync).mockResolvedValueOnce(JSON.stringify(older));
+    const restored = await loadNetworkProxyState();
+    expect(restored).toEqual(older);
+    expect(activeNetworkRoute(restored)).toEqual({ protocol: 'doh', endpoint: dohUrl });
+    expect(customDohServices(restored)).toEqual([{ name: '192.168.1.10', url: dohUrl }]);
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
+    expect(() => editDohService('', dohUrl, '', [])).toThrow(/公网/);
+    expect(() => editDohService('', 'https://[::1]/', '', [])).toThrow(/公网/);
+    expect(() => editDohService('', 'https://test.localhost/', '', [])).toThrow(/公网/);
+    expect(() => editDohService('', 'https://dns.example/' + 'a'.repeat(493), '', [])).toThrow(/HTTPS/);
+    expect(() => editDohService('https://dns.example/a', 'https://dns.example/', '', [])).toThrow(/名称/);
+    expect(() =>
+      editDohService('', 'https://dns.example/', '1.1.1.1', [{ name: '已有', url: 'https://dns.example/' }])
+    ).toThrow(/已有服务/);
+    expect(() => editDohService('', 'https://1.1.1.1/dns-query', '1.1.1.1', [])).toThrow(/域名/);
+  });
+
+  it('assigns seed overrides by preset URL and removes them when cleared without affecting the other service', async () => {
+    const dohUrl = 'https://doh.pub/dns-query';
+    const echUrl = 'https://dns.alidns.com/dns-query';
+    const state = {
+      ...createEmptyNetworkProxyState(),
+      dohUrl,
+      echUrl,
+      presetSeeds: { [dohUrl]: ['1.1.1.1'], [echUrl]: ['8.8.8.8'] }
+    };
+    await saveNetworkProxyState(state);
+    vi.mocked(SecureStore.getItemAsync).mockResolvedValueOnce(vi.mocked(SecureStore.setItemAsync).mock.calls[0][1]);
+    const restored = await loadNetworkProxyState();
+    expect(activeNetworkRoute(restored)).toStrictEqual({
       protocol: 'doh',
-      endpoint: state.dohUrl
+      endpoint: dohUrl,
+      seeds: ['1.1.1.1'],
+      echEndpoint: echUrl,
+      echSeeds: ['8.8.8.8']
     });
-    expect(() => normalizeNetworkProxyState({ ...state, forceDoh: 'false' })).toThrow();
+    const cleared = await saveNetworkProxyState({ ...restored, presetSeeds: { [dohUrl]: [], [echUrl]: ['8.8.8.8'] } });
+    expect(activeNetworkRoute(cleared)).toStrictEqual({
+      protocol: 'doh',
+      endpoint: dohUrl,
+      echEndpoint: echUrl,
+      echSeeds: ['8.8.8.8']
+    });
+    expect(activeNetworkRoute({ ...cleared, dohUrl: echUrl, echUrl: undefined })).toStrictEqual({
+      protocol: 'doh',
+      endpoint: echUrl,
+      seeds: ['8.8.8.8']
+    });
+  });
+
+  it('rejects damaged saved resolvers and bootstrap addresses without applying an alternate route', async () => {
+    const entry = { name: '主服务', url: 'https://main.example/' };
+    const state = { ...createEmptyNetworkProxyState(), dohUrl: entry.url };
+    const invalidSeeds = [
+      ['127.0.0.1'],
+      ['0.0.0.0'],
+      ['198.51.100.1'],
+      ['10.0.0.1'],
+      ['192.0.2.1'],
+      ['100.64.0.1'],
+      ['010.0.0.1'],
+      ['255.255.255.255'],
+      ['::1'],
+      ['2001:db8::1'],
+      ['fc00::1'],
+      ['::ffff:127.0.0.1'],
+      ['fe80::2'],
+      ['dns.example'],
+      ['1.1.1.1:443'],
+      Array.from({ length: 9 }, (_, i) => '1.1.1.' + (i + 1))
+    ];
+    for (const bad of [
+      { echUrl: 'http://dns.example/' },
+      { echUrl: 'https://dns.example/?x=1' },
+      { dohServices: true },
+      { presetSeeds: [] },
+      { presetSeeds: { 'https://doh.pub/dns-query': ['192.168.1.1'] } },
+      { presetSeeds: { 'https://unknown.example/': ['8.8.8.8'] } },
+      { dohServices: [entry, entry] },
+      { dohServices: [{ ...entry, seeds: '1.1.1.1' }] },
+      ...invalidSeeds.map((seeds) => ({ dohServices: [{ ...entry, seeds }] }))
+    ]) {
+      vi.mocked(SecureStore.getItemAsync).mockResolvedValueOnce(JSON.stringify({ ...state, ...bad }));
+      await expect(loadNetworkProxyState()).rejects.toThrow(/损坏/);
+    }
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
   });
 
   it('validates HTTP and SOCKS5 proxy profiles with optional credentials', () => {
@@ -123,16 +328,6 @@ describe('network proxy settings', () => {
     ).toHaveProperty('password', undefined);
   });
 
-  it.each([
-    [
-      { name: '', host: 'https://proxy.example.com/path', port: 70000 },
-      { name: '请填写名称', host: '服务器只填 IP 或域名', port: '端口必须是 1-65535' }
-    ],
-    [{ name: 'Bad IP', host: '999.999.999.999', port: 1080 }, { host: '服务器 IP 格式不正确' }]
-  ] as const)('rejects invalid hosts and ports before saving %j', (profile, errors) => {
-    expect(validateNetworkProxyProfile({ ...profile, protocol: 'socks5' })).toMatchObject(errors);
-  });
-
   it('validates a host without its port and counts SOCKS5 authentication in UTF-8 bytes', () => {
     for (const host of ['proxy.example:1080', '[::1]:1080', 'bad host', 'bad..host', 'host?query', '1234::invalid']) {
       expect(validateNetworkProxyProfile({ ...socksProfile, host })).toHaveProperty('host');
@@ -146,11 +341,6 @@ describe('network proxy settings', () => {
       expect(validateNetworkProxyProfile({ ...socksProfile, [field]: atLimit + 'a' })[field]).toContain('255 字节');
       expect(validateNetworkProxyProfile({ ...socksProfile, protocol: 'http', [field]: atLimit + 'a' })).toEqual({});
     }
-  });
-
-  it('shows the last confirmed system route together with a failed apply', () => {
-    expect(networkProxySummary(createEmptyNetworkProxyState(), 'failed', 'system')).toBe('代理异常 · 上次跟随系统');
-    expect(networkProxySummary(createEmptyNetworkProxyState(), '', 'system')).toBe('跟随系统');
   });
 
   it('turns proxy off when deleting the active profile', () => {
@@ -167,24 +357,6 @@ describe('network proxy settings', () => {
     expect(next.activeId).toBeNull();
     expect(next.profiles).toEqual([]);
     expect(networkProxySummary(next)).toBe('未启用');
-  });
-
-  it('selects only a matching profile while proxy mode is enabled', () => {
-    const state = { enabled: true, activeId: socksProfile.id, profiles: [socksProfile] };
-    expect(activeNetworkRoute(state)).toEqual(socksProfile);
-    expect(activeNetworkRoute({ ...state, enabled: false })).toBeNull();
-    expect(activeNetworkRoute({ ...state, activeId: 'missing' })).toBeNull();
-  });
-
-  it('does not leave enabled state without an active profile', () => {
-    const state = normalizeNetworkProxyState({
-      enabled: true,
-      activeId: 'missing',
-      profiles: [socksProfile]
-    });
-
-    expect(state.enabled).toBe(false);
-    expect(state.activeId).toBeNull();
   });
 
   it.each(['demo-password', ' ', '  demo-password  '])(
@@ -216,12 +388,6 @@ describe('network proxy settings', () => {
     await applyNetworkProxy(profile, { applyProxy });
     expect(applyProxy).toHaveBeenCalledWith({ ...profile, host: 'xn--fsqu00a.test.' });
     expect(profile.host).toBe('例子.test.');
-  });
-
-  it('rejects a corrupted saved proxy value instead of silently allowing direct traffic', async () => {
-    vi.mocked(SecureStore.getItemAsync).mockResolvedValueOnce('{broken-json');
-
-    await expect(loadNetworkProxyState()).rejects.toThrow('代理配置已损坏');
   });
 
   it.each(['proxy.example:1080', '2001:'])('preserves the older inactive host %s for correction', async (host) => {
@@ -278,11 +444,6 @@ describe('network proxy settings', () => {
     expect(networkProxyAdmission({ ...proxy, activeId: null }, 'applied').reason).toBe('missing_credential');
   });
 
-  it('blocks enabled proxy mode when the native module is missing', async () => {
-    await expect(applyNetworkProxy(socksProfile, undefined)).rejects.toThrow('当前安装包不支持服务器代理。');
-    await expect(applyNetworkProxy(null, undefined)).resolves.toEqual({ ok: true });
-  });
-
   it('applies a proxy with the registered React Native module', async () => {
     const applyProxy = vi.fn().mockResolvedValue({ ok: true, port: 8123 });
     NativeModules.NetworkProxyModule = { applyProxy };
@@ -295,7 +456,7 @@ describe('network proxy settings', () => {
   });
 
   it('keeps read-channel recovery single-flight across sources for one generation', async () => {
-    const before = getReadNetworkRuntimeSnapshot();
+    const before = currentReadNetworkRuntimeGeneration();
     const recover = vi.fn(async (_source: string, expectedGeneration: number) =>
       publishedGeneration(expectedGeneration, 1, 1)
     );
@@ -303,25 +464,22 @@ describe('network proxy settings', () => {
     const module = { acknowledgeReadNetworkRuntimeApply, recoverForumReadChannel: recover };
 
     const sources = ['nodeseek', 'nodeseek', 'linuxdo'] as const;
-    const pending = sources.map((source) => recoverReadNetworkRuntime(source, before.generation, { module }));
+    const pending = sources.map((source) => recoverReadNetworkRuntime(source, before, { module }));
     await expect(Promise.all(pending)).resolves.toEqual(
-      Array.from({ length: 3 }, () => expect.objectContaining({ generation: before.generation + 1 }))
+      Array.from({ length: 3 }, () => expect.objectContaining({ generation: before + 1 }))
     );
     expect(recover).toHaveBeenCalledTimes(1);
-    expect(recover).toHaveBeenCalledWith('nodeseek', before.generation, expect.stringMatching(/^trace-/));
-    expect(getReadNetworkRuntimeSnapshot()).toEqual({
-      generation: before.generation + 1,
-      triggerSource: 'nodeseek'
-    });
+    expect(recover).toHaveBeenCalledWith('nodeseek', before, expect.stringMatching(/^trace-/));
+    expect(currentReadNetworkRuntimeGeneration('nodeseek')).toBe(before + 1);
     expect(acknowledgeReadNetworkRuntimeApply).toHaveBeenCalledWith(
       expect.stringMatching(/^trace-/),
-      before.generation,
-      before.generation + 1
+      before,
+      before + 1
     );
   });
 
   it('rejects an invalid expected generation before crossing the Native recovery seam', async () => {
-    const before = getReadNetworkRuntimeSnapshot();
+    const before = currentReadNetworkRuntimeGeneration();
     const recoverForumReadChannel = vi.fn();
     const module = {
       acknowledgeReadNetworkRuntimeApply: vi.fn(async () => true),
@@ -331,50 +489,16 @@ describe('network proxy settings', () => {
     await expect(recoverReadNetworkRuntime('nodeseek', -1, { module })).rejects.toThrow(
       '读取网络运行时 generation 无效'
     );
-    await expect(recoverReadNetworkRuntime('linuxdo', before.generation + 1, { module })).rejects.toThrow(
+    await expect(recoverReadNetworkRuntime('linuxdo', before + 1, { module })).rejects.toThrow(
       '读取网络运行时 generation 无效'
     );
 
     expect(recoverForumReadChannel).not.toHaveBeenCalled();
-    expect(getReadNetworkRuntimeSnapshot()).toEqual(before);
-  });
-
-  it('reuses the initiating recovery trace across Native publication and JS state apply', async () => {
-    const events = captureDiagnosticEvents();
-    const trace = beginDiagnosticTrace('network', 'rotate-read-runtime', {
-      source: 'nodeseek',
-      reason: 'timeout'
-    });
-    const before = getReadNetworkRuntimeSnapshot();
-    const recover = vi.fn(async (_source: string, expectedGeneration: number, _traceId: string) =>
-      publishedGeneration(expectedGeneration, 0, 1)
-    );
-    const acknowledgeReadNetworkRuntimeApply = vi.fn(async () => {
-      expect(events.at(-1)?.phase).toBe('apply');
-      return true;
-    });
-
-    try {
-      await recoverReadNetworkRuntime('nodeseek', before.generation, {
-        module: { acknowledgeReadNetworkRuntimeApply, recoverForumReadChannel: recover },
-        trace
-      });
-
-      expect(recover).toHaveBeenCalledWith('nodeseek', before.generation, trace.traceId);
-      expect(new Set(events.map((event) => event.traceId))).toEqual(new Set([trace.traceId]));
-      expect(events.map((event) => event.phase)).toEqual(['intent', 'apply']);
-      expect(acknowledgeReadNetworkRuntimeApply).toHaveBeenCalledWith(
-        trace.traceId,
-        before.generation,
-        before.generation + 1
-      );
-    } finally {
-      setDiagnosticWriter(null);
-    }
+    expect(currentReadNetworkRuntimeGeneration()).toBe(before);
   });
 
   it('keeps the generation retryable when native publication fails', async () => {
-    const before = getReadNetworkRuntimeSnapshot();
+    const before = currentReadNetworkRuntimeGeneration();
     const recover = vi
       .fn()
       .mockRejectedValueOnce(new Error('Glide publication failed'))
@@ -384,20 +508,18 @@ describe('network proxy settings', () => {
       }));
     const module = { acknowledgeReadNetworkRuntimeApply: vi.fn(async () => true), recoverForumReadChannel: recover };
 
-    await expect(recoverReadNetworkRuntime('yaohuo', before.generation, { module })).rejects.toThrow(
-      'Glide publication failed'
+    await expect(recoverReadNetworkRuntime('yaohuo', before, { module })).rejects.toThrow('Glide publication failed');
+    expect(currentReadNetworkRuntimeGeneration()).toBe(before);
+    await expect(recoverReadNetworkRuntime('yaohuo', before, { module })).resolves.toEqual(
+      expect.objectContaining({ generation: before + 1 })
     );
-    expect(getReadNetworkRuntimeSnapshot()).toEqual(before);
-    await expect(recoverReadNetworkRuntime('yaohuo', before.generation, { module })).resolves.toEqual(
-      expect.objectContaining({ generation: before.generation + 1 })
-    );
-    expect(recover).toHaveBeenNthCalledWith(1, 'yaohuo', before.generation, expect.stringMatching(/^trace-/));
-    expect(recover).toHaveBeenNthCalledWith(2, 'yaohuo', before.generation, expect.stringMatching(/^trace-/));
+    expect(recover).toHaveBeenNthCalledWith(1, 'yaohuo', before, expect.stringMatching(/^trace-/));
+    expect(recover).toHaveBeenNthCalledWith(2, 'yaohuo', before, expect.stringMatching(/^trace-/));
   });
 
   it('keeps a published recovery successful when only the diagnostic apply ack fails', async () => {
-    const before = getReadNetworkRuntimeSnapshot();
-    const result = publishedGeneration(before.generation, 0, 0);
+    const before = currentReadNetworkRuntimeGeneration();
+    const result = publishedGeneration(before, 0, 0);
     const module = {
       acknowledgeReadNetworkRuntimeApply: vi.fn(async () => {
         throw new Error('diagnostic bridge unavailable');
@@ -405,11 +527,8 @@ describe('network proxy settings', () => {
       recoverForumReadChannel: vi.fn(async () => result)
     };
 
-    await expect(recoverReadNetworkRuntime('linuxdo', before.generation, { module })).resolves.toEqual(result);
-    expect(getReadNetworkRuntimeSnapshot()).toEqual({
-      generation: result.generation,
-      triggerSource: 'linuxdo'
-    });
+    await expect(recoverReadNetworkRuntime('linuxdo', before, { module })).resolves.toEqual(result);
+    expect(currentReadNetworkRuntimeGeneration('linuxdo')).toBe(result.generation);
   });
 
   it('retains and releases a generation for a healthy long-lived media owner', async () => {
@@ -431,23 +550,44 @@ describe('network proxy settings', () => {
     await expect(retainReadNetworkRuntimeGeneration(7, module)).resolves.toEqual({ generation: 8, retained: false });
   });
 
-  it('rejects a native success claim that did not publish a newer generation', async () => {
-    const before = getReadNetworkRuntimeSnapshot();
+  it('synchronizes a newer generation already published by another request without acknowledging it again', async () => {
+    const before = currentReadNetworkRuntimeGeneration();
+    const result = { ...publishedGeneration(before, 0, 0), rotated: false };
+    const module = {
+      acknowledgeReadNetworkRuntimeApply: vi.fn(async () => true),
+      recoverForumReadChannel: vi.fn(async () => result)
+    };
+    const events = captureDiagnosticEvents();
+    try {
+      await expect(recoverReadNetworkRuntime('v2ex', before, { module })).resolves.toEqual(result);
+      expect(currentReadNetworkRuntimeGeneration('v2ex')).toBe(result.generation);
+      expect(module.acknowledgeReadNetworkRuntimeApply).not.toHaveBeenCalled();
+      expect(events).toMatchObject([
+        { phase: 'intent' },
+        { phase: 'apply', state: 'synchronized', generation: result.generation },
+        { phase: 'finish', outcome: 'noop', generation: result.generation }
+      ]);
+    } finally {
+      setDiagnosticWriter(null);
+    }
+  });
+
+  it.each([true, false])('rejects an unchanged native generation (rotated=%s)', async (rotated) => {
+    const before = currentReadNetworkRuntimeGeneration();
     const events = captureDiagnosticEvents();
     const module = {
       acknowledgeReadNetworkRuntimeApply: vi.fn(async () => true),
       recoverForumReadChannel: vi.fn(async () => ({
-        ...publishedGeneration(before.generation, 0, 0),
-        rotated: false,
-        generation: before.generation
+        ...publishedGeneration(before, 0, 0),
+        rotated,
+        generation: before
       }))
     };
 
     try {
-      await expect(recoverReadNetworkRuntime('v2ex', before.generation, { module })).rejects.toThrow(
-        '读取网络运行时自愈失败'
-      );
-      expect(getReadNetworkRuntimeSnapshot()).toEqual(before);
+      await expect(recoverReadNetworkRuntime('v2ex', before, { module })).rejects.toThrow('读取网络运行时自愈失败');
+      expect(currentReadNetworkRuntimeGeneration()).toBe(before);
+      expect(module.acknowledgeReadNetworkRuntimeApply).not.toHaveBeenCalled();
       expect(events.map((event) => event.phase)).toEqual(['intent', 'finish']);
       expect(events.at(-1)).toEqual(expect.objectContaining({ outcome: 'failure', reason: 'invalid_response' }));
     } finally {

@@ -1,7 +1,6 @@
 import { useEffect } from 'react';
-import { useQueries, useQueryClient } from '@tanstack/react-query';
+import { useQueries } from '@tanstack/react-query';
 import { sourcesInCatalogOrder, type Source } from '@/domain/forum/sourceCatalog';
-import { forumQueryKind } from '@/platform/query/serverState';
 import { categoryQuery } from '@/features/feed/categoryQuery';
 import type { ReadGateway } from '@/sources/readGateway';
 
@@ -15,37 +14,31 @@ export type ForumCatalogRuntimeOptions = {
 
 export function useForumCatalogRuntime({
   active,
-  deferSecondary = false,
+  deferSecondary,
   enabledFeedSources,
   onSettled,
   readGateway
 }: ForumCatalogRuntimeOptions) {
-  const queryClient = useQueryClient();
-  const sources = sourcesInCatalogOrder(enabledFeedSources);
-  const plans = sources.map((source) => readGateway.getReadPlan(source, 'categories'));
+  // 首屏只取解释帖子所需的 linux.do 分类和无需联网的目录。
+  const plans = sourcesInCatalogOrder(enabledFeedSources).map((source) =>
+    readGateway.getReadPlan(source, 'categories')
+  );
   const { categories, settled } = useQueries({
-    // linux.do needs category metadata for the first cards. Other remote catalogs can wait for posts.
+    subscribed: active,
     queries: plans.map((plan) =>
       categoryQuery(
         readGateway,
         plan,
-        active && plan.state === 'ready' && (!deferSecondary || plan.source === 'linuxdo' || plan.lane === 'local')
+        active && (!deferSecondary || plan.source === 'linuxdo' || (plan.state === 'ready' && plan.lane === 'local'))
       )
     ),
-    combine: (queries) => ({
-      categories: queries.flatMap((query) => query.data?.items || []),
-      settled: queries.every((query, index) => plans[index].state === 'blocked' || query.isSuccess || query.isError)
+    combine: (results) => ({
+      categories: results.flatMap((result) => result.data?.items ?? []),
+      settled: results.every((result, index) => !result.isPending || plans[index].state === 'blocked')
     })
   });
-
   useEffect(() => {
-    if (active) return;
-    void queryClient.cancelQueries({
-      predicate: (query) => forumQueryKind(query.queryKey) === 'categories' && !query.isActive()
-    });
-  }, [active, queryClient]);
-
-  useEffect(() => onSettled?.(settled), [onSettled, settled]);
-
+    if (active) onSettled?.(settled);
+  }, [active, onSettled, settled]);
   return { categories };
 }

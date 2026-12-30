@@ -7,7 +7,28 @@ vi.mock('@/platform/android/newTopicBackground', () => ({ holdNewTopicSubscripti
 
 afterEach(() => {
   focusManager.setFocused(undefined);
+  vi.mocked(holdNewTopicSubscription).mockReset();
   vi.restoreAllMocks();
+});
+
+it('closes the window exactly at five minutes even when the native stop callback is delayed', () => {
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(123);
+  vi.mocked(holdNewTopicSubscription).mockReturnValue(vi.fn());
+  focusManager.setFocused(true);
+  const start = vi.fn<Parameters<typeof followNewTopicFocus>[0]>();
+  const dispose = followNewTopicFocus(start);
+  try {
+    const poll = start.mock.calls[0]![0];
+    expect(poll.backgroundWindow()).toBeUndefined();
+    focusManager.setFocused(false);
+    clock.mockReturnValue(123 + 299_999);
+    expect(poll.backgroundWindow()).toBe('open');
+    clock.mockReturnValue(123 + 300_000);
+    expect(poll.backgroundWindow()).toBe('expired');
+    expect(poll.signal.aborted).toBe(false);
+  } finally {
+    dispose();
+  }
 });
 
 it('does not start in the background and ignores a system stop from a previous background visit', () => {

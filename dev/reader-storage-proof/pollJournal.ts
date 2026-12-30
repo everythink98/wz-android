@@ -2,10 +2,12 @@ import { check } from '../proofCheck';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { openDatabaseAsync } from 'expo-sqlite';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { ReaderTransaction, readReaderSnapshot } from '@/platform/storage/readerDatabase';
+import { readVerifiedSnapshot } from '@/platform/storage/readerDatabase';
+import { withReaderFixture } from './deletionBoundaries';
 import * as reader from '@/platform/storage/readerDataStore';
 import * as journal from '@/platform/persistence/nodeSeekPollJournal';
-import { normalizePendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
+import { nodeSeekPendingPollToken, normalizePendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
+import { materializePendingNodeSeekPolls, PendingNodeSeekPollError } from '@/sources/pendingNodeSeekPolls';
 import { buildNodeSeekPollCreateRequest } from '@/sources/nodeseek/actionRequest';
 import { nodeSeekCreatedPollId, runNodeSeekAction } from '@/sources/nodeseek/actionClient';
 import {
@@ -41,8 +43,7 @@ const actionPoll = (localId: string) =>
 const actionIdentity = (token: string) => `nodeseek:proof-${token}-transport`;
 let pendingAction: { settled: boolean } | undefined;
 
-// Exercise production action/request/journal seams, not a copy of the UI materializer.
-// The actual controller's claim/retry orchestration remains owned by its UI tests.
+// Stop at an outstanding request. Reopen through the production materializer in a fresh process.
 export async function exercisePollActionTransport(token: string) {
   check(/^[a-f0-9]{32}$/.test(token), 'Invalid synthetic transport token');
   check((await AsyncStorage.getItem(transportCheckpointKey)) === null, 'Previous transport proof requires inspection');
@@ -230,23 +231,31 @@ export async function verifyReopenedPollActionTransport(token: string) {
       !reservation.claimed && reservation.entry.remoteId === remoteId,
       'Reopen lost a transport claim or confirmed result'
     );
-    const dispatch = { mayHaveSent: false };
-    await rejects(
-      runNodeSeekAction({
-        request: buildNodeSeekPollCreateRequest({ poll }),
-        timeoutMs: 0,
-        fetcher: withRequestBeforeSend(
-          async () => {
-            retryTransports++;
-            throw new Error('Unexpected synthetic retry');
-          },
-          () => check(reservation.claimed, 'Persisted reservation denies a new create'),
-          dispatch
-        )
-      }),
-      'Persisted intent allowed a synthetic create'
-    );
-    check(!dispatch.mayHaveSent, 'Denied create reached transport');
+    const retry = materializePendingNodeSeekPolls({
+      identityKey: identity,
+      content: nodeSeekPendingPollToken(localId),
+      polls: [poll],
+      assertCurrent: () => {},
+      notify: () => {},
+      confirmReplacement: async () => {
+        throw new Error('Unexpected poll replacement');
+      },
+      createPoll: async () => {
+        retryTransports++;
+        throw new Error('Unexpected synthetic retry');
+      }
+    });
+    if (remoteId) {
+      check((await retry) === `nsapp://vote?id=${remoteId}`, 'Confirmed poll was not reused');
+    } else {
+      const error: unknown = await retry.catch((reason: unknown) => reason);
+      check(
+        error instanceof PendingNodeSeekPollError &&
+          error.outcome === 'blocked' &&
+          error.message.includes('上次创建结果未知'),
+        'Unconfirmed poll did not block resubmission'
+      );
+    }
   }
   for (const localId of ['poll_action_not_sent', 'poll_action_rejected']) {
     const poll = actionPoll(localId);
@@ -345,17 +354,17 @@ export async function exercisePollJournal(token: string) {
   );
   check((await AsyncStorage.getItem(legacyKey(corruptIdentity))) === '{broken', 'Corrupt legacy was erased');
 
-  await reader.loadReaderState();
-  const readerDb = await openDatabaseAsync('reader-data.db', { useNewConnection: true });
-  const original = await readReaderSnapshot(readerDb);
-  try {
+  await withReaderFixture(async (readerDb) => {
     const imported = await reader.importReaderDataBackup(JSON.stringify(createEmptyReaderData()));
     await reader.commitReaderCommand({
       type: 'clear-history',
       confirmedHistory: imported.history,
       at: new Date().toISOString()
     });
-    check(Object.keys((await readReaderSnapshot(readerDb)).history).length === 0, 'Reader clear did not execute');
+    check(
+      Object.keys((await readVerifiedSnapshot(readerDb)).data.history).length === 0,
+      'Reader clear did not execute'
+    );
     check(
       (await journal.readNodeSeekPollJournalEntry(identity, concurrent.localId))?.remoteId === '501',
       'Reader import or clear changed the poll journal'
@@ -364,24 +373,7 @@ export async function exercisePollJournal(token: string) {
       !(await journal.claimNodeSeekPollJournalEntry(identity, intent('poll_pending'))).claimed,
       'Reader import or clear released an uncertain poll'
     );
-  } finally {
-    await readerDb.execAsync('BEGIN IMMEDIATE');
-    try {
-      const writer = await ReaderTransaction.open(readerDb);
-      await writer.replaceBackupSnapshot(original);
-      await writer.finish();
-      await readerDb.execAsync('COMMIT');
-      check(
-        JSON.stringify(await readReaderSnapshot(readerDb)) === JSON.stringify(original),
-        'Reader fixture restore mismatch'
-      );
-    } catch (error) {
-      await readerDb.execAsync('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      await readerDb.closeAsync();
-    }
-  }
+  });
   const actionTransport = await exercisePollActionTransport(token);
   return {
     concurrentClaims: claims.length,

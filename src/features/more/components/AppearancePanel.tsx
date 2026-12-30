@@ -642,7 +642,12 @@ const FontScaleSetting = memo(function FontScaleSetting({
         />
         <Slider
           accessibilityLabel={label}
-          accessibilityValue={{ min: 85, max: 140, now: percent, text: percent + '%' }}
+          accessibilityValue={{
+            min: Math.round(FONT_SCALE_MIN * 100),
+            max: Math.round(FONT_SCALE_MAX * 100),
+            now: percent,
+            text: percent + '%'
+          }}
           maximumValue={FONT_SCALE_MAX}
           maximumTrackTintColor={theme.lineStrong}
           minimumValue={FONT_SCALE_MIN}

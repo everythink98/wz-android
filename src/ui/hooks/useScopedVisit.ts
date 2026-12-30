@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { focusManager } from '@tanstack/react-query';
 import { useLatestCallback } from './useLatestCallback';
 
 export type ScopedVisit = { readonly scope: string | null; isCurrent: () => boolean };
@@ -37,16 +38,32 @@ export function useVisitCallback<Args extends unknown[], Result>(
   );
 }
 
-// Returning to the same scope creates a new visit. An earlier handler cannot adopt it.
-export function useScopedVisit(scope: string | null) {
+export function subscribeBackground(end: () => void) {
+  return focusManager.subscribe((focused) => {
+    if (!focused) end();
+  });
+}
+
+// A departure and a return can be batched into a single render with the same scope.
+// Revoke the committed visit at the event, before any pending handler can continue.
+export function useScopedVisit(scope: string | null, subscribeEnd?: (end: () => void) => () => void) {
   const committed = useRef<ScopedVisit | null>(null);
   const [visit, setVisit] = useState(() => createVisit(scope, committed));
   if (visit.scope !== scope) setVisit(createVisit(scope, committed));
   useLayoutEffect(() => {
     committed.current = visit;
+    const unsubscribe =
+      visit.scope === null
+        ? undefined
+        : subscribeEnd?.(() => {
+            if (committed.current !== visit) return;
+            committed.current = null;
+            setVisit(createVisit(visit.scope, committed));
+          });
     return () => {
       committed.current = null;
+      unsubscribe?.();
     };
-  }, [visit]);
+  }, [visit, subscribeEnd]);
   return visit;
 }

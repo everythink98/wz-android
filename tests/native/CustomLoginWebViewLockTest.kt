@@ -114,28 +114,65 @@ class CustomLoginWebViewLockTest {
     val target = Request("https://cdk.linux.do/", mainFrame = true)
     val reached = mutableListOf<String>()
     var closed = 0
-    RNCWebView.setResourceHandlerFactory {
+    val lockedAtCreation = mutableListOf<Pair<String?, Boolean>>()
+    RNCWebView.setResourceHandlerFactory { view ->
+      lockedAtCreation.add(view.appRequestMode to view.blocksAllAndroidMainFrameNavigations())
       object : RNCWebView.ResourceHandler {
         override fun intercept(request: WebResourceRequest): WebResourceResponse {
           reached.add(request.url.host!!)
           return WebResourceResponse("text/html", "UTF-8", "ok".byteInputStream())
         }
 
-        override fun close() { closed++ }
+        override fun detach() { closed++ }
       }
     }
     assertNull(client.shouldInterceptRequest(webView, target))
-    webView.setAndroidUseAppRequestHandler(true)
+    webView.setAndroidAppRequestMode("document")
     manager.setAndroidNavigationAllowedOrigins(wrapper, JavaOnlyArray.of("https://cdk.linux.do"))
+    manager.setSource(wrapper, JavaOnlyMap.of("uri", "https://cdk.linux.do/"))
+    manager.onAfterUpdateTransaction(wrapper)
+    assertEquals(listOf("document" to false), lockedAtCreation)
     val blocked = Request("https://outside.example/", mainFrame = true)
     assertEquals(403, client.shouldInterceptRequest(webView, blocked)?.statusCode)
     assertEquals("ok", client.shouldInterceptRequest(webView, target)?.data?.bufferedReader()?.use { it.readText() })
     assertEquals(listOf("cdk.linux.do"), reached)
-    webView.setAndroidUseAppRequestHandler(false)
+    webView.setAndroidAppRequestMode(null)
     assertEquals(1, closed)
     assertNull(client.shouldInterceptRequest(webView, target))
-    webView.setAndroidUseAppRequestHandler(true)
+    webView.setAndroidAppRequestMode("submit")
+    manager.setAndroidBlockAllMainFrameNavigations(wrapper, true)
+    manager.setSource(wrapper, JavaOnlyMap.of("html", "<body></body>", "baseUrl", "https://linux.do/"))
+    manager.onAfterUpdateTransaction(wrapper)
+    assertEquals(listOf("document" to false, "submit" to true), lockedAtCreation)
     webView.destroy()
+    assertEquals(2, closed)
+  }
+
+  @Test
+  fun changingTheManagedForumDetachesItsHandlerWithoutLockingBrowserNavigation() {
+    val windows = mutableListOf<Pair<String?, String?>>()
+    var closed = 0
+    RNCWebView.setResourceHandlerFactory { view ->
+      windows.add(view.appRequestMode to view.appRequestOrigin)
+      assertTrue(view.appRequestOrigins.isEmpty())
+      object : RNCWebView.ResourceHandler {
+        override fun intercept(request: WebResourceRequest): WebResourceResponse? = null
+        override fun detach() { closed++ }
+      }
+    }
+    webView.setAndroidAppRequestMode("document")
+    webView.setAndroidAppRequestOrigin("https://linux.do")
+    manager.setSource(wrapper, JavaOnlyMap.of("uri", "https://linux.do/auth/github"))
+    manager.onAfterUpdateTransaction(wrapper)
+    assertEquals(listOf("document" to "https://linux.do"), windows)
+    assertNull(client.shouldInterceptRequest(webView, Request("https://github.com/login/oauth/authorize", mainFrame = true)))
+    webView.setAndroidAppRequestOrigin("https://www.nodeseek.com")
+    assertEquals(1, closed)
+    webView.setAndroidAppRequestMode("read")
+    manager.setSource(wrapper, JavaOnlyMap.of("uri", "https://www.nodeseek.com/"))
+    manager.onAfterUpdateTransaction(wrapper)
+    assertEquals(listOf("document" to "https://linux.do", "read" to "https://www.nodeseek.com"), windows)
+    webView.setAndroidAppRequestOrigin(null)
     assertEquals(2, closed)
   }
 
@@ -152,7 +189,6 @@ class CustomLoginWebViewLockTest {
         </body>
       </html>
     """.trimIndent()
-    assertFalse(htmlWithoutFormAction.contains("form-action"))
 
     manager.setAndroidNavigationAllowedOrigins(wrapper, JavaOnlyArray.of("https://linux.do"))
     manager.setAndroidNavigationAllowedSubframeOrigins(wrapper, JavaOnlyArray.of())
@@ -163,9 +199,9 @@ class CustomLoginWebViewLockTest {
     )
     manager.onAfterUpdateTransaction(wrapper)
 
-    assertEquals(1, webView.dataLoads.size)
-    assertEquals("https://linux.do/", webView.dataLoads[0].baseUrl)
-    assertEquals("https://linux.do/", webView.dataLoads[0].historyUrl)
+    val document = webView.dataLoads.single()
+    assertEquals("https://linux.do/", document.baseUrl)
+    assertEquals("https://linux.do/", document.historyUrl)
 
     // While the initial loadDataWithBaseURL latch is armed, a GET data: main-frame request is permitted.
     assertNull(
@@ -488,13 +524,7 @@ class CustomLoginWebViewLockTest {
     assertTrue(client.shouldOverrideUrlLoading(webView, Request("https://other.example/sub", mainFrame = false)))
   }
 
-  private data class DataLoad(
-    val baseUrl: String?,
-    val data: String,
-    val mimeType: String?,
-    val encoding: String?,
-    val historyUrl: String?,
-  )
+  private data class DataLoad(val baseUrl: String?, val historyUrl: String?)
 
   private class LockTestWebView(context: ThemedReactContext) : RNCWebView(context) {
     val rootLoads = mutableListOf<String>()
@@ -539,7 +569,7 @@ class CustomLoginWebViewLockTest {
       encoding: String?,
       historyUrl: String?,
     ) {
-      dataLoads.add(DataLoad(baseUrl, data, mimeType, encoding, historyUrl))
+      dataLoads.add(DataLoad(baseUrl, historyUrl))
     }
   }
 
@@ -570,19 +600,5 @@ class CustomLoginWebViewLockTest {
         listeners[view to jsObjectName] = listener
       }
     }
-  }
-
-  private class Request(
-    private val rawUrl: String,
-    private val mainFrame: Boolean,
-    private val method: String = "GET",
-    private val redirect: Boolean = false,
-  ) : WebResourceRequest {
-    override fun getUrl(): Uri = Uri.parse(rawUrl)
-    override fun isForMainFrame(): Boolean = mainFrame
-    override fun isRedirect(): Boolean = redirect
-    override fun hasGesture(): Boolean = false
-    override fun getMethod(): String = method
-    override fun getRequestHeaders(): Map<String, String> = emptyMap()
   }
 }

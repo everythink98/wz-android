@@ -1,5 +1,5 @@
 import { fromByteArray } from 'base64-js';
-import { jsonResponse } from './jsonResponse';
+import { jsonResponse, withResponseUrl } from './jsonResponse';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 
@@ -17,19 +17,22 @@ export function createTopicEditTransport(source: TopicCreationSource, userId = '
     canEditTags: true
   };
   const requests: { path: string; method: string; body?: string }[] = [];
+  const origin = { linuxdo: 'https://linux.do', nodeseek: 'https://www.nodeseek.com', yaohuo: 'https://www.yaohuo.me' }[
+    source
+  ];
   let token = 0;
   let blockedRequests = 0;
   let reply: ((path: string, body: string) => Response | undefined | Promise<Response | undefined>) | undefined;
   const fetcher: Fetcher = async (input, init) => {
     const url = new URL(input);
-    const expectedHost =
-      source === 'linuxdo' ? 'linux.do' : source === 'nodeseek' ? 'www.nodeseek.com' : 'www.yaohuo.me';
-    if (url.hostname !== expectedHost) {
+    const method = init?.method ?? 'GET';
+    const writeMethod =
+      source === 'linuxdo' && !/^\/discourse_templates\/\d+\/use$/.test(url.pathname) ? 'PUT' : 'POST';
+    if (url.origin !== origin || (method !== 'GET' && method !== writeMethod)) {
       blockedRequests++;
-      throw new Error('Unexpected source in isolated edit proof');
+      throw new Error('Unexpected origin or method in isolated edit proof');
     }
     const request = prepareRequestToSend(init);
-    const method = request?.method || 'GET';
     const body = String(request?.body || '');
     requests.push({ path: url.pathname, method, ...(method !== 'GET' ? { body } : {}) });
     if (method !== 'GET') {
@@ -105,10 +108,7 @@ export function createTopicEditTransport(source: TopicCreationSource, userId = '
             raw: state.body,
             can_edit: state.canEditBody
           });
-        const withUrl = (response: Response) => {
-          Object.defineProperty(response, 'url', { value: url.href, configurable: true });
-          return response;
-        };
+        const withUrl = (response: Response) => withResponseUrl(response, url.href);
         if (url.pathname === '/site.json')
           return withUrl(
             jsonResponse({

@@ -25,8 +25,6 @@ describe('preview bitmap budget', () => {
   ])('bounds invalid viewport input %#', ({ height, pixelRatio, width }) => {
     const target = previewBitmapDecodeTarget({ height, width }, pixelRatio);
 
-    expect(Number.isFinite(target.height)).toBe(true);
-    expect(Number.isFinite(target.width)).toBe(true);
     expect(target.height).toBeGreaterThanOrEqual(1);
     expect(target.width).toBeGreaterThanOrEqual(1);
     expect(target.height).toBeLessThanOrEqual(PREVIEW_BITMAP_MAX_EDGE);

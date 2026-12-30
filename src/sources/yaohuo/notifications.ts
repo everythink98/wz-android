@@ -1,4 +1,5 @@
-import { elementText, hasRenderableHtmlContent, isRecord, parseHtml, toIsoString } from '@/domain/forum/html';
+import { elementText, hasRenderableHtmlContent, parseHtml, toIsoString } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { parseForumUserLink } from '@/domain/forum/links';
 import {
   NOTIFICATION_DELIVERY_ROW_LIMIT,
@@ -153,8 +154,11 @@ function parsePage(
   );
 }
 
-function detailContent(root: ReturnType<typeof parseHtml>, detailUrl: string) {
-  const label = root.querySelectorAll('b').find((candidate) => /^内容\s*[：:]$/.test(elementText(candidate)));
+function detailContentLabel(root: ChatNode) {
+  return root.querySelectorAll('b').find((candidate) => /^内容\s*[：:]$/.test(elementText(candidate)));
+}
+
+function detailContent(label: ChatNode | undefined, detailUrl: string) {
   if (!label) return null;
   const siblings = label.parentNode?.childNodes || [];
   const fragments: string[] = [];
@@ -168,8 +172,7 @@ function detailContent(root: ReturnType<typeof parseHtml>, detailUrl: string) {
   return hasRenderableHtmlContent(content.contentHtml, content.root) ? content : null;
 }
 
-function detailHeaderLabel(root: ChatNode, pattern: RegExp) {
-  const contentLabel = root.querySelectorAll('b').find((candidate) => /^内容\s*[：:]$/.test(elementText(candidate)));
+function detailHeaderLabel(contentLabel: ChatNode | undefined, pattern: RegExp) {
   if (!contentLabel) return undefined;
   const siblings = contentLabel.parentNode?.children || [];
   return siblings
@@ -177,8 +180,8 @@ function detailHeaderLabel(root: ChatNode, pattern: RegExp) {
     .find((candidate) => candidate.tagName === 'B' && pattern.test(elementText(candidate)));
 }
 
-function detailActorId(root: ChatNode) {
-  const link = detailHeaderLabel(root, /^发件人\s*[：:]$/)?.nextElementSibling;
+function detailActorId(contentLabel: ChatNode | undefined) {
+  const link = detailHeaderLabel(contentLabel, /^发件人\s*[：:]$/)?.nextElementSibling;
   return link?.tagName === 'A' ? senderProfileId(link.getAttribute('href') || '') : undefined;
 }
 
@@ -288,12 +291,12 @@ function exactChatWindow(page: ChatNode, item: ForumNotification, id: string, se
     privateMessage || partnerId
       ? {
           kind: 'member',
-          partnerId,
+          partnerId: partnerId ?? item.actor.id,
           name: page.getAttribute('data-partner-name')?.trim() || (privateMessage ? item.actor.name : '妖火用户'),
           selfId
         }
       : { kind: 'system' };
-  return { rows, anchor, scope };
+  return { rows, anchor, scope, historyPartner: scope.kind === 'member' ? partnerId : '0' };
 }
 
 function messageWindowCursor(anchorId: string, partnerId: string, boundary: NotificationMessage | undefined) {
@@ -329,9 +332,9 @@ async function readMessageWindow(
     if ((scope.kind === 'member' ? scope.partnerId : '0') !== partnerId) throw new Error('妖火会话游标不正确');
   }
   const userAgent = await resolveWebViewUserAgent(options.userAgent, options.signal);
-  const requestJson = async (path: string, body?: URLSearchParams): Promise<unknown> => {
+  const requestJson = (path: string, body?: URLSearchParams): Promise<unknown> => {
     const url = new URL(path, YAOHUO_BASE_URL).toString();
-    const response = await fetchWithTimeout(
+    return fetchWithTimeout(
       url,
       {
         headers: {
@@ -346,9 +349,9 @@ async function readMessageWindow(
         redirect: 'manual',
         ...(body ? { method: 'POST', body: body.toString() } : {})
       },
-      options
+      options,
+      (response) => readYaohuoJsonResponse(response, url, '妖火会话响应格式不正确')
     );
-    return readYaohuoJsonResponse(response, url, '妖火会话响应格式不正确');
   };
   const token = await requestJson('/bbs/messagelist_del.aspx?action=csrftoken');
   if (!isRecord(token) || token.success !== true || typeof token.token !== 'string' || !token.token.trim()) {
@@ -455,10 +458,7 @@ function recipientValues(entries: Iterable<[string, string]>) {
   return Array.from(entries)
     .filter(([key]) => /^(?:touserid|touseridlist)$/i.test(key))
     .flatMap(([, value]) => {
-      const parts = value
-        .split(messageRecipientSeparatorPattern)
-        .map((part) => part.trim())
-        .filter(Boolean);
+      const parts = value.split(messageRecipientSeparatorPattern).filter(Boolean);
       return parts.length ? parts : [''];
     });
 }
@@ -499,8 +499,7 @@ function messageReplyForm(root: ChatNode, baseUrl: string, recipient: string) {
   return { fields: Object.fromEntries(entries), path: `${url.pathname}${url.search}` };
 }
 
-function messageReplyLink(root: ChatNode, baseUrl: string, recipient: string) {
-  const label = root.querySelectorAll('b').find((node) => /^内容\s*[：:]$/.test(elementText(node)));
+function messageReplyLink(root: ChatNode, label: ChatNode | undefined, baseUrl: string, recipient: string) {
   const legacy = label?.parentNode?.children || [];
   const controls = [
     ...legacy.slice(label ? legacy.indexOf(label) + 1 : legacy.length),
@@ -562,7 +561,6 @@ export const yaohuoNotificationAdapter = {
     const deliveryRows: NotificationDeliveryRow[] | undefined = options.includeDeliveryRows ? [] : undefined;
     const pages: NotificationPage[] = [];
     const ids = new Set<string>();
-    const visited = new Set<number>([1]);
     let unreadRows = 0;
     let cursor = 1;
     for (;;) {
@@ -572,20 +570,17 @@ export const yaohuoNotificationAdapter = {
       if (qualityError) throw qualityError;
       // The scan cap counts returned rows, even when two pages contain the same message ID.
       unreadRows += page.items.length;
-      if (unreadRows > maxUnreadRows) throw new Error('妖火未读数量尚未完整读取');
       pages.push(page);
       for (const item of page.items) ids.add(item.id);
       if (page.deliveryRows) deliveryRows?.push(...page.deliveryRows);
-      if (!page.hasMore) break;
-      cursor = Number(page.cursor);
-      if (!Number.isSafeInteger(cursor) || cursor < 1 || visited.has(cursor)) throw new Error('妖火消息分页格式不正确');
-      visited.add(cursor);
-      if (unreadRows >= maxUnreadRows || pages.length >= maxUnreadScanPages)
-        throw new Error('妖火未读数量尚未完整读取');
+      if (!page.hasMore || unreadRows >= maxUnreadRows || pages.length >= maxUnreadScanPages) break;
+      cursor++;
     }
+    const capped = pages.at(-1)?.hasMore || unreadRows > maxUnreadRows;
+    if (capped && !ids.size) throw new Error('妖火未读数量尚未完整读取');
     return mergeSourceDiagnosticSummaries(
       {
-        total: ids.size,
+        ...(capped ? { hasUnread: true as const } : { total: ids.size }),
         checkedAt: new Date().toISOString(),
         ...(deliveryRows ? { deliveryRows } : {})
       },
@@ -606,14 +601,13 @@ export const yaohuoNotificationAdapter = {
     const page = root.querySelector('.msgview-page');
     if (page) {
       const id = item.target.messageId;
-      const { rows, anchor, scope } = exactChatWindow(page, item, id, options.userId);
+      const { rows, anchor, scope, historyPartner } = exactChatWindow(page, item, id, options.userId);
       const replyable = item.kind === 'private-message';
       const actorId = replyable && scope.kind === 'member' ? scope.partnerId : undefined;
       const notification = actorId ? { ...item, actor: { ...item.actor, id: actorId } } : item;
       const messages = currentChatMessages(rows, detailUrl, scope, anchor);
       const messageAnchorId = `chat:${id}`;
       if (!messages.some((message) => message.id === messageAnchorId)) throw new Error('妖火消息对应的正文未找到');
-      const historyPartner = scope.kind === 'member' ? scope.partnerId : '0';
       const older = page.querySelector('#msgviewOlder');
       const newer = page.querySelector('#msgviewNewer');
       const messageHistory =
@@ -635,11 +629,12 @@ export const yaohuoNotificationAdapter = {
         ...(replyable && !messageHistory ? { historyNotice: '仅展示原站当前返回的聊天记录。' } : {})
       };
     }
-    const content = detailContent(root, detailUrl);
+    const label = detailContentLabel(root);
+    const content = detailContent(label, detailUrl);
     if (!content) throw new Error('妖火消息对应的正文未找到');
-    const actorId = detailActorId(root);
+    const actorId = detailActorId(label);
     const replyable = item.kind === 'private-message';
-    const dateLabel = detailHeaderLabel(root, /^时间\s*[：:]$/);
+    const dateLabel = detailHeaderLabel(label, /^时间\s*[：:]$/);
     const dateNodes = dateLabel?.parentNode?.childNodes;
     const originalTime = dateNodes && dateLabel ? dateNodes[dateNodes.indexOf(dateLabel) + 1]?.textContent : '';
     return {
@@ -694,7 +689,8 @@ export const yaohuoNotificationAdapter = {
     if (messageId(page.url) !== item.target.messageId) throw new Error('妖火私信会话标识不正确');
     const window = root.querySelector('.msgview-page');
     const scope = window ? exactChatWindow(window, item, item.target.messageId, options.userId).scope : undefined;
-    const sender = scope?.kind === 'member' ? scope.partnerId : detailActorId(root);
+    const label = window ? undefined : detailContentLabel(root);
+    const sender = scope?.kind === 'member' ? scope.partnerId : detailActorId(label);
     if (sender && item.actor.id && sender !== item.actor.id) throw new Error('妖火私信收件人与当前会话不一致');
     const recipient = sender ?? item.actor.id;
     if (!positiveId(recipient)) throw new Error('无法核对妖火私信收件人');
@@ -702,7 +698,7 @@ export const yaohuoNotificationAdapter = {
     const ajax = Boolean(form);
     let referer = page.url;
     if (!form) {
-      const replyUrl = messageReplyLink(root, page.url, recipient);
+      const replyUrl = messageReplyLink(root, label, page.url, recipient);
       if (!replyUrl) throw new Error('妖火私信回复表单未找到');
       const reply = await read(replyUrl);
       referer = reply.page.url;

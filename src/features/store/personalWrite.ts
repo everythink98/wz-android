@@ -1,11 +1,11 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useCallback, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { StoreError } from '@/domain/store/store';
-import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
-import { useScopedVisit, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { subscribeBackground, useOwnerSignal, useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { useStore } from './StoreContext';
 
-type PersonalWrite = {
+interface PersonalWrite {
   id: string;
   confirm?: { title: string; message: string; label: string };
   send: (signal: AbortSignal) => Promise<string | void>;
@@ -13,83 +13,82 @@ type PersonalWrite = {
   refreshOnSuccess?: boolean;
   unknown: string;
   onResult?: (outcome: 'confirmed' | 'unknown') => void;
-};
-
-export function useStoreAction() {
-  const { active, scope, isCurrent } = useStore();
-  const visit = useScopedVisit(active ? scope : null);
-  const signal = useDialogSignal(active ? visit : null);
-  const getSignal = useCallback(() => {
-    if (visit.isCurrent() && isCurrent()) return signal() ?? undefined;
-  }, [visit, isCurrent, signal]);
-  return { visit, getSignal };
 }
 
-// Keep the confirmation, dispatch and receipt attached to the initiating account.
-export function usePersonalWrite() {
-  const client = useQueryClient();
-  const { queryKey, notify } = useStore();
-  const { visit, getSignal } = useStoreAction();
-  const inFlight = useRef<ScopedVisit | null>(null);
-  const [writing, setWriting] = useState<{ visit: ScopedVisit; id: string }>();
+export function useStoreAction() {
+  const { scope, active, isCurrent } = useStore();
+  const visit = useScopedVisit(active ? scope : null, subscribeBackground);
+  const signal = useOwnerSignal(visit);
+  return { visit, getSignal: () => (visit.isCurrent() && isCurrent() ? (signal() ?? undefined) : undefined) };
+}
 
-  const run = useCallback(
-    ({ id, send, invalidate, refreshOnSuccess = true, confirm, onResult, unknown }: PersonalWrite) => {
-      const signal = getSignal();
-      if (!signal || inFlight.current === visit) return;
-      const current = () => getSignal() === signal;
-      const submit = async () => {
-        if (!current() || inFlight.current === visit) return;
-        inFlight.current = visit;
-        setWriting({ visit, id });
-        try {
-          let outcome: 'confirmed' | 'unknown' | 'rejected';
-          let message: string | void;
-          try {
-            message = await send(signal);
-            outcome = 'confirmed';
-          } catch (error) {
-            if (error instanceof StoreError && !error.mayHaveSent) {
-              message = error.message || '操作失败';
-              outcome = 'rejected';
-              if (error.status !== 409 && !error.code.startsWith('COUPON_')) invalidate = undefined;
-            } else {
-              outcome = 'unknown';
-              message = unknown;
-            }
-          }
-          if (current()) {
-            if (outcome !== 'rejected') onResult?.(outcome);
-            if (message) notify(message);
-          }
-          // A complete local update needs no second download. A concurrent read
-          // can still return pre-write data, so supersede it with a fresh read.
-          await Promise.all(
-            invalidate?.map((key) => {
-              const filters = { queryKey: [...queryKey, ...key] };
-              const applied = outcome === 'confirmed' && !refreshOnSuccess && current() && !client.isFetching(filters);
-              return client.invalidateQueries({ ...filters, refetchType: applied ? 'none' : 'active' });
-            }) ?? []
-          );
-        } finally {
-          if (inFlight.current === visit) {
-            inFlight.current = null;
-            setWriting(undefined);
-          }
-        }
-      };
-      if (confirm) {
-        AppDialog.confirm(
+export function usePersonalWrite() {
+  const { notify, queryKey } = useStore();
+  const client = useQueryClient();
+  const action = useStoreAction();
+  const { visit, getSignal } = action;
+  const lock = useRef<AbortSignal | undefined>(undefined);
+  const [pending, show] = useState<{ visit: typeof visit; id: string }>();
+
+  async function run({
+    id,
+    confirm,
+    send,
+    invalidate = [],
+    unknown,
+    onResult,
+    refreshOnSuccess = true
+  }: PersonalWrite) {
+    const signal = getSignal();
+    if (!signal || signal === lock.current) return;
+    lock.current = signal;
+    try {
+      if (
+        confirm &&
+        !(await AppDialog.ask(
           confirm.title,
           confirm.message,
-          { text: confirm.label, style: 'destructive', onPress: submit },
+          { text: confirm.label, style: 'destructive' },
           { signal }
-        );
-      } else {
-        void submit();
+        ))
+      )
+        return;
+      if (signal !== getSignal()) return;
+      show({ visit, id });
+      let outcome: 'confirmed' | 'unknown' = 'confirmed';
+      let message: string | void;
+      try {
+        message = await send(signal);
+      } catch (error) {
+        if (error instanceof StoreError && !error.mayHaveSent) {
+          if (signal !== getSignal()) return;
+          notify(error.message);
+          // Explicit rejection can change visible eligibility. A pre-dispatch error cannot.
+          if (error.status >= 400)
+            for (const key of invalidate)
+              void client.refetchQueries({ queryKey: [...queryKey, ...key], type: 'active' });
+          return;
+        }
+        outcome = 'unknown';
+        message = unknown;
       }
-    },
-    [client, getSignal, notify, queryKey, visit]
-  );
-  return { run, getSignal, visit, pending: writing?.visit === visit ? writing.id : undefined };
+      // Feedback belongs to this visit. A possible write still invalidates the sending account's data.
+      const current = signal === getSignal();
+      if (current) {
+        if (message) notify(message);
+        onResult?.(outcome);
+      }
+      for (const key of invalidate) {
+        const filters = { queryKey: [...queryKey, ...key] };
+        const refresh = !current || outcome !== 'confirmed' || refreshOnSuccess || client.isFetching(filters) > 0;
+        void client.invalidateQueries({ ...filters, refetchType: refresh ? 'active' : 'none' });
+      }
+    } finally {
+      if (lock.current === signal) {
+        lock.current = undefined;
+        if (!signal.aborted) show(undefined);
+      }
+    }
+  }
+  return { ...action, run, pending: pending?.visit === visit ? pending.id : undefined };
 }

@@ -1,6 +1,6 @@
 import { ActivityIndicator, Searchbar } from 'react-native-paper';
 import { AppSwitch } from '@/ui/controls/InputControls';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { createSearchStyles, type SearchStyles } from './styles';
 import type { SearchFilterPlacement } from './SearchFilterSheet';
@@ -33,8 +33,13 @@ import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flas
 import { ChevronRight, ExternalLink, History, Search, Sparkles, X } from 'lucide-react-native';
 import type { FeedSource, SearchTopic, Source, Topic } from '@/domain/forum/models';
 import { sourceFilterItems } from '@/domain/forum/presentation';
-import { buildSearchListItems, searchGroupEmptyText, searchGroupRetryPage, type SearchListItem } from './listItems';
-import type { SearchGroup } from '@/platform/query/searchPages';
+import {
+  buildSearchListItems,
+  searchGroupEmptyText,
+  searchGroupRetryPage,
+  type SearchGroup,
+  type SearchListItem
+} from './listItems';
 import type { LinuxDoAiSearchState } from './aiSearch';
 import { type SourceSearchFilter } from '@/domain/forum/searchFilters';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
@@ -247,20 +252,7 @@ export const SearchScreen = memo(function SearchScreen({
   const listRef = scrollRef || internalListRef;
   const enabledSearchSourceItems = useMemo(() => sourceFilterItems(expectedSearchSources), [expectedSearchSources]);
   const allSourcesDisabled = expectedSearchSources.length === 0;
-  const visibleSearchSource =
-    searchSource === 'all' || expectedSearchSources.includes(searchSource) ? searchSource : 'all';
-  const filterSource =
-    visibleSearchSource !== 'all' && !externalSearchSources.includes(visibleSearchSource) ? visibleSearchSource : null;
-  const visibleSearchGroups = useMemo(
-    () =>
-      visibleSearchSource === 'all'
-        ? expectedSearchSources.flatMap((source) => {
-            const group = searchGroups.find((candidate) => candidate.source === source);
-            return group ? [group] : [];
-          })
-        : searchGroups.filter((group) => group.source === visibleSearchSource),
-    [expectedSearchSources, searchGroups, visibleSearchSource]
-  );
+  const filterSource = searchSource !== 'all' && !externalSearchSources.includes(searchSource) ? searchSource : null;
   const {
     completedPagination,
     resetPaginationFeedback,
@@ -269,8 +261,8 @@ export const SearchScreen = memo(function SearchScreen({
   } = useSearchPagination({
     query,
     readScope,
-    groups: visibleSearchGroups,
-    busy: busy || visibleSearchGroups.some((group) => group.loading || group.loadingMore),
+    groups: searchGroups,
+    busy,
     listRef,
     onLoadMore: onLoadMoreSearchSource
   });
@@ -296,7 +288,7 @@ export const SearchScreen = memo(function SearchScreen({
   );
   const changeSearchSource = useCallback(
     (value: string) => {
-      if (isRouteFocused?.() === false || value === visibleSearchSource) return;
+      if (isRouteFocused?.() === false || value === searchSource) return;
       if (value !== 'all' && !expectedSearchSources.includes(value as Source)) return;
       resetPaginationFeedback();
       scrollSearchToTop();
@@ -308,7 +300,7 @@ export const SearchScreen = memo(function SearchScreen({
       onSearchSourceChange,
       resetPaginationFeedback,
       scrollSearchToTop,
-      visibleSearchSource
+      searchSource
     ]
   );
   const applySearchFilter = useCallback(
@@ -320,43 +312,42 @@ export const SearchScreen = memo(function SearchScreen({
     [onSearchFilterApply, resetPaginationFeedback, scrollSearchToTop]
   );
   const renderTopicCard = useCallback(
-    (item: SearchTopic, testID?: string) => (
+    (item: SearchTopic) => (
       <View style={styles.searchTopicRow}>
         <TopicListCard
           highlightQuery={query}
           matchedReplyAuthor={item.matchedReplyAuthor}
           topicStateIndex={topicStateIndex}
-          showSource={visibleSearchSource === 'all'}
-          testID={testID}
+          showSource={searchSource === 'all'}
           topic={item}
           onOpenTopic={onOpenTopic}
         />
       </View>
     ),
-    [onOpenTopic, query, styles, topicStateIndex, visibleSearchSource]
+    [onOpenTopic, query, styles, topicStateIndex, searchSource]
   );
   const searchTerm = query.trim();
   const hasInputValue = query.length > 0;
   const hasSearchTerm = searchTerm.length > 0;
   const hasSubmittedQuery = hasSearchTerm && submittedQuery === searchTerm;
-  const showSearchGroups = hasSubmittedQuery && visibleSearchGroups.length > 0;
+  const showSearchGroups = hasSubmittedQuery && searchGroups.length > 0;
   const [historyVisible, setHistoryVisible] = useState(Platform.OS !== 'android');
   const showIdleRecentSearches = historyVisible && !allSourcesDisabled && !hasInputValue && recentSearches.length > 0;
   const resultItems = useMemo(
     () =>
       showSearchGroups
         ? buildSearchListItems({
-            groups: visibleSearchGroups,
-            mode: visibleSearchSource === 'all' ? 'overview' : 'source'
+            groups: searchGroups,
+            mode: searchSource === 'all' ? 'overview' : 'source'
           })
         : [],
-    [showSearchGroups, visibleSearchGroups, visibleSearchSource]
+    [showSearchGroups, searchGroups, searchSource]
   );
   const resultItemsWithFeedback = useMemo(() => {
-    if (!showSearchGroups || !completedPagination || visibleSearchSource === 'all') {
+    if (!showSearchGroups || !completedPagination || searchSource === 'all') {
       return resultItems;
     }
-    const completedGroup = visibleSearchGroups.find((group) => group.source === completedPagination.source);
+    const completedGroup = searchGroups.find((group) => group.source === completedPagination.source);
     if (!completedGroup) {
       return resultItems;
     }
@@ -364,7 +355,7 @@ export const SearchScreen = memo(function SearchScreen({
     let insertionIndex = resultItems.length;
     for (let index = 0; index < resultItems.length; index += 1) {
       const item = resultItems[index];
-      if (item?.type !== 'topic' || item.groupSource !== completedPagination.source) continue;
+      if (item?.type !== 'topic') continue;
       completedTopicCount += 1;
       if (completedTopicCount === completedPagination.previousItemCount) {
         insertionIndex = index + 1;
@@ -378,7 +369,7 @@ export const SearchScreen = memo(function SearchScreen({
       page: completedPagination.page
     });
     return items;
-  }, [completedPagination, resultItems, showSearchGroups, visibleSearchGroups, visibleSearchSource]);
+  }, [completedPagination, resultItems, showSearchGroups, searchGroups, searchSource]);
   const recentItems = useMemo(
     () =>
       showIdleRecentSearches
@@ -390,24 +381,17 @@ export const SearchScreen = memo(function SearchScreen({
     [recentSearches, showIdleRecentSearches]
   );
   const listItems = recentItems ?? resultItemsWithFeedback;
-  const settledSearchSources = visibleSearchSource === 'all' ? expectedSearchSources : [visibleSearchSource];
-  const searchGroupsSettled = settledSearchSources.every((source) => {
-    const group = visibleSearchGroups.find((candidate) => candidate.source === source);
-    return Boolean(group && group.settled !== false && !group.loading && !group.loadingMore);
-  });
-  const searchSettled = searchGroupsSettled;
-  const searchBusy = busy;
+  const searchGroupsSettled =
+    allSourcesDisabled || (searchGroups.length > 0 && searchGroups.every((group) => group.settled !== false));
   const completedSearchAccessibilityLabel = allSourcesDisabled
     ? '搜索结果，尚未启用内容源'
     : !searchGroupsSettled
       ? '搜索结果，等待来源结算'
-      : visibleSearchGroups.some((group) => group.items.length > 0 || group.externalSearchUrl)
-        ? visibleSearchGroups.some((group) => group.externalSearchUrl)
+      : searchGroups.some((group) => group.items.length > 0 || group.externalSearchUrl)
+        ? searchGroups.some((group) => group.externalSearchUrl)
           ? '搜索结果，已完成，有可打开入口'
           : '搜索结果，已完成，有可打开结果'
-        : visibleSearchGroups.length > 0 && visibleSearchGroups.every((group) => !group.loading)
-          ? '搜索结果，已完成，结构化回退'
-          : '搜索结果，已完成，缺少结构化结果';
+        : '搜索结果，已完成，结构化回退';
   const linuxDoRelatedEmpty = linuxDoAiState.status === 'empty';
   const renderSearchListItem = useCallback<ListRenderItem<SearchListItem>>(
     ({ index, item }) => {
@@ -509,7 +493,7 @@ export const SearchScreen = memo(function SearchScreen({
         );
       }
       if (item.type === 'externalSearch') {
-        const overview = visibleSearchSource === 'all';
+        const overview = searchSource === 'all';
         return (
           <View style={overview ? styles.searchFilterEntry : styles.sectionHeader}>
             {overview ? (
@@ -532,7 +516,7 @@ export const SearchScreen = memo(function SearchScreen({
       }
       if (item.type === 'groupError') {
         if (item.group.errorKind === 'invalid-query') return <EmptyText text={item.group.error || ''} />;
-        const retryPage = visibleSearchSource === 'all' ? null : searchGroupRetryPage(item.group);
+        const retryPage = searchSource === 'all' ? null : searchGroupRetryPage(item.group);
         return (
           <View style={styles.errorBox}>
             <Text style={styles.errorText}>{item.group.error}</Text>
@@ -556,11 +540,18 @@ export const SearchScreen = memo(function SearchScreen({
         if (!authNotice) {
           return null;
         }
-        return <AuthNoticeBox notice={authNotice} />;
+        return (
+          <AuthNoticeBox notice={authNotice}>
+            {item.group.source === 'yaohuo' &&
+            (authNotice.kind === 'login-required' || authNotice.kind === 'login-expired') ? (
+              <AppButton compact label="登录妖火" onPress={() => onRetrySearchSource('yaohuo')} />
+            ) : null}
+          </AuthNoticeBox>
+        );
       }
       if (item.type === 'groupLoading') {
         const text = item.group.items.length ? '刷新中' : `${item.group.label} 搜索中`;
-        return visibleSearchSource !== 'all' && !item.group.items.length ? (
+        return searchSource !== 'all' && !item.group.items.length ? (
           <TopicListPlaceholder label={text} animating={active} />
         ) : (
           <LoadingState compact text={text} animating={active} />
@@ -569,7 +560,7 @@ export const SearchScreen = memo(function SearchScreen({
       if (item.type === 'groupEmpty') {
         const nextPage = item.group.hasMore && !item.group.error ? item.group.nextPage : null;
         const bothLinuxDoSearchesEmpty =
-          visibleSearchSource === 'linuxdo' &&
+          searchSource === 'linuxdo' &&
           item.group.source === 'linuxdo' &&
           item.group.noMatches === true &&
           !item.group.error &&
@@ -578,11 +569,11 @@ export const SearchScreen = memo(function SearchScreen({
         return (
           <View>
             <EmptyText text={bothLinuxDoSearchesEmpty ? '找不到结果' : searchGroupEmptyText(item.group)} />
-            {visibleSearchSource !== 'all' && nextPage ? (
+            {searchSource !== 'all' && nextPage ? (
               <AppButton
                 label={`继续搜索 ${item.group.label}`}
                 variant="ghost"
-                disabled={busy || item.group.loadingMore}
+                disabled={busy}
                 onPress={() => onLoadMoreSearchSource(item.group.source, nextPage)}
               />
             ) : null}
@@ -590,12 +581,11 @@ export const SearchScreen = memo(function SearchScreen({
         );
       }
       if (item.type === 'groupLoadMore') {
+        const label = `${item.group.loadingMore ? '正在加载更多' : '继续下滑加载更多'} ${item.group.label}`;
         return (
           <View
             accessible
-            accessibilityLabel={
-              item.group.loadingMore ? `正在加载更多 ${item.group.label}` : `继续下滑加载更多 ${item.group.label}`
-            }
+            accessibilityLabel={label}
             accessibilityLiveRegion={item.group.loadingMore ? 'polite' : 'none'}
             accessibilityState={{ busy: Boolean(item.group.loadingMore) }}
             testID={`search-load-more-${item.group.source}-page-${item.page}`}
@@ -608,9 +598,7 @@ export const SearchScreen = memo(function SearchScreen({
                 color={theme.primary}
               />
             ) : null}
-            <Text style={styles.buttonText}>
-              {item.group.loadingMore ? `正在加载更多 ${item.group.label}` : `继续下滑加载更多 ${item.group.label}`}
-            </Text>
+            <Text style={styles.buttonText}>{label}</Text>
           </View>
         );
       }
@@ -630,6 +618,7 @@ export const SearchScreen = memo(function SearchScreen({
       return null;
     },
     [
+      active,
       busy,
       changeSearchSource,
       isRouteFocused,
@@ -643,7 +632,7 @@ export const SearchScreen = memo(function SearchScreen({
       styles,
       submitSearch,
       theme,
-      visibleSearchSource
+      searchSource
     ]
   );
   const keySearchListItem = useCallback((item: SearchListItem) => {
@@ -651,7 +640,7 @@ export const SearchScreen = memo(function SearchScreen({
       return 'recent:header';
     }
     if (item.type === 'recentSearch') {
-      return `recent:${item.query}`;
+      return `recent:item:${item.query}`;
     }
     if (item.type === 'topic') {
       return item.key;
@@ -659,10 +648,7 @@ export const SearchScreen = memo(function SearchScreen({
     if (item.type === 'groupHeader') {
       return `${item.group.source}:header`;
     }
-    if (item.type === 'groupLoadMore') {
-      return `${item.group.source}:${item.type}:${item.page}`;
-    }
-    if (item.type === 'groupPageStatus') {
+    if (item.type === 'groupLoadMore' || item.type === 'groupPageStatus') {
       return `${item.group.source}:${item.type}:${item.page}`;
     }
     return `${item.group.source}:${item.type}`;
@@ -675,7 +661,7 @@ export const SearchScreen = memo(function SearchScreen({
     },
     [styles]
   );
-  const inputSearch = !busy && hasSearchTerm ? submitSearch : undefined;
+  const inputSearch = !allSourcesDisabled && !busy && hasSearchTerm ? submitSearch : undefined;
   const aiControlActive = linuxDoAiVisible && active;
   const retryAi = linuxDoAiVisible && onRetryLinuxDoAiSearch;
   const toggleAi = linuxDoAiVisible && onToggleLinuxDoAiSearch;
@@ -703,7 +689,7 @@ export const SearchScreen = memo(function SearchScreen({
             compactTabs
             variant="tabs"
             items={enabledSearchSourceItems}
-            value={visibleSearchSource}
+            value={searchSource}
             testIDPrefix="search-source"
             onChange={changeSearchSource}
           />
@@ -735,7 +721,7 @@ export const SearchScreen = memo(function SearchScreen({
       filterEntry,
       styles,
       theme,
-      visibleSearchSource
+      searchSource
     ]
   );
 
@@ -749,12 +735,12 @@ export const SearchScreen = memo(function SearchScreen({
       <FlashList
         ref={listRef}
         nativeID="wz-retained-search-scroll"
-        accessibilityLabel={hasSubmittedQuery && !searchBusy ? completedSearchAccessibilityLabel : '搜索结果'}
+        accessibilityLabel={hasSubmittedQuery && !busy ? completedSearchAccessibilityLabel : '搜索结果'}
         accessibilityLiveRegion={hasSubmittedQuery ? 'polite' : 'none'}
-        accessibilityState={{ busy: hasSubmittedQuery && (searchBusy || !searchSettled) }}
+        accessibilityState={{ busy: hasSubmittedQuery && (busy || !searchGroupsSettled) }}
         testID={
-          hasSubmittedQuery && !searchBusy && searchSettled
-            ? visibleSearchSource === 'all'
+          hasSubmittedQuery && !busy && searchGroupsSettled
+            ? searchSource === 'all'
               ? 'search-all-sources-settled'
               : 'search-complete'
             : undefined
@@ -777,7 +763,7 @@ export const SearchScreen = memo(function SearchScreen({
         ListEmptyComponent={
           allSourcesDisabled ? (
             <NoContentSourcesState onManage={onManageContentSources} />
-          ) : showSearchGroups ? null : searchBusy && hasSubmittedQuery ? (
+          ) : showSearchGroups ? null : busy && hasSubmittedQuery ? (
             <TopicListPlaceholder label="搜索中" animating={active} />
           ) : !hasSubmittedQuery ? null : (
             <EmptyText text="暂无搜索结果" />

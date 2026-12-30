@@ -30,17 +30,18 @@ export type AccountSessionSnapshot = SiteSessionState & {
   logoutPending?: true;
 };
 
-export type SiteSessionStates = Record<SessionSite, SiteSessionState>;
 export type SiteSessionViewModel = {
   site: SessionSite;
   status: SiteSessionStatus;
   statusLabel: string;
   summaryLabel: string;
   cookieSummary: string[];
-  isVerified: boolean;
   isLoggedIn: boolean;
   isVerifying: boolean;
   hasConfirmedAccount: boolean;
+  localRestorePending?: true;
+  restoredAccountPending?: true;
+  handoffPending?: true;
   loggingOut?: true;
   restoreFailed?: true;
   logoutPending?: true;
@@ -55,13 +56,12 @@ type CookieObservation = { cookieSummary: string[]; hasVerification: boolean; at
 
 export type SiteSessionEvent =
   | ({ type: 'cookie-loaded' } & CookieObservation)
-  | { type: 'verification-required'; message?: string; at?: string }
-  | { type: 'verification-started'; at?: string }
-  | { type: 'authorization-started'; at?: string }
-  | { type: 'login-expired'; message?: string; at?: string }
-  | { type: 'check-failed'; message: string; at?: string }
-  | { type: 'recovery-failed'; message: string; at?: string }
-  | { type: 'cleared'; at?: string };
+  | { type: 'verification-required'; message?: string }
+  | { type: 'verification-started' }
+  | { type: 'login-expired'; message?: string }
+  | { type: 'check-failed'; message: string }
+  | { type: 'recovery-failed'; message: string }
+  | { type: 'cleared' };
 export type ScopedSiteSessionEvent = SiteSessionEvent & { site: SessionSite };
 
 function cleanCookieSummary(cookieSummary: string[] = []) {
@@ -101,7 +101,37 @@ export function confirmedAccountIdentityKey(view: SiteSessionViewModel) {
   return accountSessionIdentityKey(view);
 }
 
-export function accountSessionAccess(snapshot: AccountSessionSnapshot) {
+export type AccountSessionAccessInput = Pick<
+  AccountSessionSnapshot,
+  'site' | 'status' | 'identityTrust' | 'currentUser' | 'handoffPending' | 'logoutPending' | 'restoreFailed'
+>;
+
+function hasAccountCandidate(snapshot: AccountSessionAccessInput) {
+  return (
+    !snapshot.restoreFailed &&
+    !snapshot.handoffPending &&
+    !snapshot.logoutPending &&
+    snapshot.identityTrust !== 'none' &&
+    hasValidAccountUser(snapshot)
+  );
+}
+
+export type AccountCheckAction = 'initial' | 'retry';
+
+// Unknown identity also blocks notification opt-in when there is no saved user to probe.
+export function accountCheck(session?: AccountSessionSnapshot & { loggingOut?: true }) {
+  const required = session?.identityTrust === 'unknown';
+  const candidate = required && !session.loggingOut && hasAccountCandidate(session);
+  const action: AccountCheckAction | undefined = candidate ? (session.lastError ? 'retry' : 'initial') : undefined;
+  return { required, checking: required && session.isVerifying, action } as const;
+}
+
+// Only authorizes an identity probe. Reading or delivering notifications requires its matching result.
+export function notificationCandidateCurrent(snapshot: AccountSessionAccessInput, identityKey: string) {
+  return hasAccountCandidate(snapshot) && accountSessionIdentityKey(snapshot) === identityKey;
+}
+
+export function accountSessionAccess(snapshot: AccountSessionAccessInput) {
   const identityKey = accountSessionIdentityKey(snapshot);
   const authenticated = identityKey !== `${snapshot.site}:anonymous`;
   const identityTrust =
@@ -135,20 +165,23 @@ export function accountSessionSnapshotFromObservation(
   if (session.status === 'logged-in') {
     const user = session.currentUser;
     const previousUser = previous.currentUser;
-    const knownName =
+    const knownName = previousUser?.displayName || previousUser?.username;
+    snapshot = { ...session, identityTrust: 'confirmed' };
+    if (
       user &&
       previousUser &&
       session.site === 'yaohuo' &&
-      previous.identityTrust === 'confirmed' &&
+      hasAccountCandidate(previous) &&
       user.id === previousUser.id &&
       user.username === user.id &&
-      previousUser.username !== user.id;
-    snapshot = { ...session, identityTrust: 'confirmed' };
-    if (knownName) {
+      (!user.displayName || user.displayName === user.id) &&
+      knownName &&
+      knownName !== user.id
+    ) {
       snapshot.currentUser = {
         ...user,
-        username: previousUser.username,
-        displayName: previousUser.displayName || previousUser.username
+        username: previous.identityTrust === 'confirmed' ? previousUser.username : user.username,
+        displayName: knownName
       };
     }
   } else if (session.status === 'anonymous' || session.status === 'verified' || session.status === 'expired') {
@@ -164,7 +197,7 @@ export function accountSessionSnapshotFromEvent(
   previous: AccountSessionSnapshot,
   event: SiteSessionEvent
 ): AccountSessionSnapshot {
-  if (event.type === 'authorization-started' || event.type === 'verification-started') {
+  if (event.type === 'verification-started') {
     const stage = previous.status === 'logged-in' ? previous : reduceSiteSessionState(previous, event);
     return { ...stage, identityTrust: previous.identityTrust, isVerifying: true, lastError: undefined };
   }
@@ -243,15 +276,6 @@ export function reduceSiteSessionState(state: SiteSessionState, event: SiteSessi
     if (!isVerifying && event.message) next.lastError = event.message;
     return next;
   }
-  if (event.type === 'authorization-started') {
-    return {
-      ...state,
-      status: 'authorizing',
-      isVerifying: true,
-      currentUser: undefined,
-      lastError: undefined
-    };
-  }
   if (event.type === 'login-expired') {
     const expired: SiteSessionState = { ...state, status: 'expired', isVerifying: false, currentUser: undefined };
     if (event.message) expired.lastError = event.message;
@@ -273,14 +297,6 @@ export function reduceSiteSessionState(state: SiteSessionState, event: SiteSessi
   return anonymousSession(state.site);
 }
 
-export function isSiteVerificationReady(state: SiteSessionState) {
-  return state.status === 'verified' || state.status === 'logged-in';
-}
-
-export function isSiteLoggedIn(state: SiteSessionState) {
-  return state.status === 'logged-in';
-}
-
 const statusLabels: Record<SiteSessionStatus, string> = {
   anonymous: '未登录',
   verified: '已验证',
@@ -288,18 +304,16 @@ const statusLabels: Record<SiteSessionStatus, string> = {
   'verification-required': '需要验证',
   verifying: '验证中',
   authorizing: '授权中',
-  expired: '已失效'
+  expired: '登录已失效'
 };
 
 export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot): SiteSessionViewModel {
   const access = accountSessionAccess(snapshot);
   const { status, logoutPending } = snapshot;
-  const isLoggedIn = isSiteLoggedIn(snapshot);
   const statusLabel = Object.hasOwn(statusLabels, status) ? statusLabels[status] : statusLabels.anonymous;
   let summaryLabel = statusLabel;
   if (logoutPending) summaryLabel = '退出待确认';
-  else if (access.identityTrust === 'unknown')
-    summaryLabel = snapshot.lastError ? '本次核对失败，可重试' : '账号状态尚未核对';
+  else if (access.identityTrust === 'unknown') summaryLabel = snapshot.lastError ? '暂时无法确认' : '账号状态尚未核对';
   else if (status === 'anonymous' && snapshot.site === 'linuxdo') summaryLabel = '匿名可用';
   else if (status === 'verification-required' && snapshot.lastError) summaryLabel = snapshot.lastError;
 
@@ -309,8 +323,7 @@ export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot):
     statusLabel,
     summaryLabel,
     cookieSummary: snapshot.cookieSummary,
-    isVerified: isSiteVerificationReady(snapshot),
-    isLoggedIn,
+    isLoggedIn: status === 'logged-in',
     isVerifying: snapshot.isVerifying,
     hasConfirmedAccount: access.hasConfirmedAccount,
     identityTrust: access.identityTrust
@@ -318,6 +331,7 @@ export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot):
   if (snapshot.currentUser) view.currentUser = snapshot.currentUser;
   if (snapshot.lastVerifiedAt) view.lastVerifiedAt = snapshot.lastVerifiedAt;
   if (snapshot.lastError) view.lastError = snapshot.lastError;
+  if (snapshot.handoffPending) view.handoffPending = true;
   if (logoutPending) view.logoutPending = true;
   return snapshot.restoreFailed
     ? { ...view, restoreFailed: true, summaryLabel: snapshot.isVerifying ? '正在读取本地账号' : '本地账号读取失败' }

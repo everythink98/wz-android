@@ -8,7 +8,7 @@ import {
   observePrivateProgress,
   privateTopicReadTarget
 } from './notificationReadReceipt';
-import { createNotificationConversationHistory } from './notificationConversationHistory';
+import { createNotificationConversationHistory, type ConversationHistoryView } from './notificationConversationHistory';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppDialog } from '@/ui/controls/appDialog';
@@ -18,25 +18,25 @@ import { focusManager, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { dispatchTopicRoute } from '@/ui/navigation/appRouteActions';
 import type { Topic, TopicLocationTarget, UserReference } from '@/domain/forum/models';
-import type { ForumNotification, PrivateTopicTimings } from '@/domain/notifications/models';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { ForumNotification, NotificationDetail, PrivateTopicTimings } from '@/domain/notifications/models';
+import type { ReadRecovery } from '@/forum/readRecovery';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
+import { subscribeBackground, useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 import { errorMessage } from '@/platform/network/errors';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { getQueryEntry } from '@/platform/query/queryEntry';
 import { forumQueryKeys } from '@/platform/query/serverState';
-import { forumWrites } from '@/platform/query/forumWrites';
+import { forumWrites } from '@/forum/forumWrites';
 import {
   captureDiscoursePolicyRead,
   readDiscoursePolicyWriteBlock,
   submitDiscoursePolicy,
   selectDiscoursePolicyWriteBlock,
   useDiscoursePolicyState
-} from '@/platform/query/discoursePolicyCache';
+} from '@/forum/discoursePolicyCache';
 import { resumeExactQuery } from '@/platform/query/useFirstPageInfiniteQuery';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
@@ -61,14 +61,26 @@ const historyReadFailure = {
   reset: '重新读取会话失败'
 };
 
-function notificationReplyLocation({ source, target }: ForumNotification) {
+function notificationReplyLocation({ source, id, target }: ForumNotification, detail?: NotificationDetail) {
   if (target.type !== 'topic-post') return;
   const postId = Number(target.postId);
   const commentId = Number.isSafeInteger(postId) && postId > 0 ? postId : undefined;
   if (!commentId && !target.postNumber) return;
+  const resolved = detail?.notification;
+  const sameComment =
+    source === 'nodeseek' &&
+    commentId &&
+    resolved?.source === source &&
+    resolved.id === id &&
+    resolved.target.type === 'topic-post' &&
+    resolved.target.topicId === target.topicId &&
+    resolved.target.postId === target.postId &&
+    detail?.topic?.source === source &&
+    detail.topic.id === target.topicId;
   return topicLocationForReply(source, {
     ...(commentId ? { commentId } : {}),
-    ...(target.postNumber ? { floor: target.postNumber } : {})
+    ...(target.postNumber ? { floor: target.postNumber } : {}),
+    ...(sameComment && detail?.replyPageHint ? { pageHint: detail.replyPageHint } : {})
   });
 }
 
@@ -113,7 +125,6 @@ function EnabledNotificationDetailRoute({
   const gateway = runtime.gateway;
   const notify = runtime.notify;
   const openAccountSurface = runtime.openAccountSurface;
-  const refreshSnapshots = runtime.refreshSnapshots;
   const readTarget = notificationReadTarget(item);
   const privateTopicReceipt = readTarget === privateTarget;
   const writes = forumWrites(queryClient, { source: item.source, identityKey, sessionEpoch: replySessionEpoch });
@@ -147,23 +158,15 @@ function EnabledNotificationDetailRoute({
 
   const [policyError, setPolicyError] = useState('');
 
-  const [historyFlow] = useState(createNotificationConversationHistory);
-  const [historyView, setHistoryView] = useState(historyFlow.snapshot);
-  const { history: messageHistory, busy: historyBusy, error: historyError } = historyView;
-  const publishHistory = useCallback(() => setHistoryView(historyFlow.snapshot), [historyFlow]);
-  useLayoutEffect(() => {
-    historyFlow.observedCommit(messageHistory);
-    publishHistory();
-  }, [historyFlow, messageHistory, publishHistory]);
-  const cancelHistory = useCallback(() => {
-    historyFlow.cancel();
-    publishHistory();
-  }, [historyFlow, publishHistory]);
-  useEffect(() => {
-    historyFlow.resetScope();
-    publishHistory();
-    return cancelHistory;
-  }, [cancelHistory, historyFlow, publishHistory, replySessionEpoch]);
+  const [{ history: messageHistory, busy: historyBusy, error: historyError }, setHistory] =
+    useState<ConversationHistoryView>({
+      history: undefined,
+      busy: false,
+      error: ''
+    });
+  const [historyFlow] = useState(() => createNotificationConversationHistory(setHistory));
+  useLayoutEffect(() => historyFlow.observedCommit(messageHistory), [historyFlow, messageHistory]);
+  useEffect(() => historyFlow.resetScope, [historyFlow, replySessionEpoch]);
   const detailQueryKey = useMemo(
     () =>
       forumQueryKeys.notificationDetail({
@@ -217,7 +220,7 @@ function EnabledNotificationDetailRoute({
     refetchOnMount: 'always',
     refetchOnWindowFocus: true,
     refetchInterval:
-      nodeSeekConversation && routeFocused && canAccessSource && !runtime.getReadBlock(item.source) ? 60_000 : false,
+      nodeSeekConversation && routeFocused && canAccessSource && !runtime.readBlocks[item.source] ? 60_000 : false,
     refetchIntervalInBackground: false
   });
   const { replyProps, removalGuard } = useNotificationConversationReply({
@@ -423,7 +426,6 @@ function EnabledNotificationDetailRoute({
           focusManager.isFocused()
         );
       };
-      publishHistory();
       try {
         if (request.kind === 'reset') {
           const result = await detailQuery.refetch();
@@ -451,16 +453,13 @@ function EnabledNotificationDetailRoute({
             historyFlow.receivedLater(controller, page);
           }
         }
-        publishHistory();
       } catch (error) {
         if (current()) {
           historyFlow.failed(controller, `${historyReadFailure[request.kind]}：${errorMessage(error)}`);
-          publishHistory();
           showDetailVerification(error);
         }
       } finally {
         historyFlow.finished(controller);
-        publishHistory();
       }
     }
   );
@@ -477,8 +476,13 @@ function EnabledNotificationDetailRoute({
       !focusManager.isFocused()
     )
       return;
-    const tailRefresh = historyFlow.latest(replySessionEpoch, messages, pagination.olderCursor, pagination.newerCursor);
-    publishHistory();
+    const tailRefresh = historyFlow.latest(
+      replySessionEpoch,
+      messages,
+      pagination.olderCursor,
+      pagination.newerCursor,
+      detailQuery.data.privatePostIds
+    );
     if (tailRefresh) void loadMessageHistory('later', tailRefresh);
   }, [
     canAccessSource,
@@ -488,7 +492,6 @@ function EnabledNotificationDetailRoute({
     detailQuery.isSuccess,
     historyFlow,
     loadMessageHistory,
-    publishHistory,
     replySessionEpoch,
     routeFocused
   ]);
@@ -523,9 +526,9 @@ function EnabledNotificationDetailRoute({
   }, [identityKey, item.id, policy?.postId, policy?.version, replySessionEpoch, policies]);
   useEffect(() => {
     if (routeFocused && canAccessSource) return;
-    cancelHistory();
+    historyFlow.cancel();
     policies.cancel();
-  }, [canAccessSource, cancelHistory, policies, routeFocused]);
+  }, [canAccessSource, historyFlow, policies, routeFocused]);
   useEffect(() => {
     navigation.setOptions?.({
       title:
@@ -551,14 +554,13 @@ function EnabledNotificationDetailRoute({
   // Backgrounding can end before React commits. Cancel the four active requests on the event itself.
   useLayoutEffect(
     () =>
-      focusManager.subscribe((focused) => {
-        if (focused) return;
-        cancelHistory();
+      subscribeBackground(() => {
+        historyFlow.cancel();
         detailRecoveries.cancel();
         policies.cancel();
         readReceipt.cancel();
       }),
-    [cancelHistory, detailRecoveries, policies, readReceipt]
+    [historyFlow, detailRecoveries, policies, readReceipt]
   );
   useLayoutEffect(
     () => () => {
@@ -578,13 +580,14 @@ function EnabledNotificationDetailRoute({
     [detailQuery.data, item]
   );
   const messageIds = messageTargets?.unread;
+  const visibleChannelMessageId = chatConversation ? displayDetail?.messages?.at(-1)?.id : undefined;
   const settled = mark.phase === 'pending' ? mark.previous : mark;
   const needsReadCheck = messageTargets?.unknown?.some((id) => settled.messages.get(id) !== 'confirmed');
   // A conversation opened from a profile can have unread messages without an unread list item.
   const canMarkRead =
     target.type !== 'chat-thread' &&
     Boolean(detailQuery.data) &&
-    (nodeSeekConversation || item.unread || (privateTopicReceipt && lastPrivateRead !== undefined)) &&
+    (messageTargets || item.unread || (privateTopicReceipt && lastPrivateRead !== undefined)) &&
     (messageIds
       ? messageIds.some((id) => settled.messages.get(id) !== 'confirmed')
       : privateTopicReceipt || settled.phase !== 'confirmed');
@@ -665,7 +668,7 @@ function EnabledNotificationDetailRoute({
         // A canceled response cannot undo a server write. Reconciliation failure
         // must not turn a confirmed write back into a retryable attempt.
         if (attemptedWrite) {
-          await refreshAfterNotificationWrite(queryClient, refreshSnapshots, {
+          await refreshAfterNotificationWrite(queryClient, runtime, {
             source: item.source,
             identityKey,
             sessionEpoch: replySessionEpoch
@@ -687,19 +690,19 @@ function EnabledNotificationDetailRoute({
   });
   useEffect(observePrivatePosts, [canObservePrivateRead, lastPrivateRead, observePrivatePosts, markPhase, readReceipt]);
   useEffect(() => {
-    if (
-      !privateTopicReceipt &&
-      routeFocused &&
-      canAccessSource &&
-      canMarkRead &&
-      detailQuery.data &&
-      !detailQuery.isFetching &&
-      !detailQuery.isError &&
-      readReceipt.canMarkAutomatically(messageIds)
-    ) {
-      void markRead(false);
+    if (privateTopicReceipt || !routeFocused || !appFocused || !canAccessSource || !detailQuery.data) return;
+    if (chatConversation && messageIds && !item.unread) {
+      // A cached window is already visible while its replacement loads. Record
+      // that entry point, but acknowledge only a fresh, displayed message.
+      if (!readReceipt.observeChannelMessage(visibleChannelMessageId) || visibleChannelMessageId !== messageIds[0])
+        return;
     }
+    if (detailQuery.isFetching || detailQuery.isError) return;
+    if (canMarkRead && readReceipt.canMarkAutomatically(messageIds)) void markRead(false);
   }, [
+    appFocused,
+    chatConversation,
+    item.unread,
     canAccessSource,
     canMarkRead,
     detailQuery.data,
@@ -710,6 +713,7 @@ function EnabledNotificationDetailRoute({
     markPhase,
     markRead,
     privateTopicReceipt,
+    visibleChannelMessageId,
     routeFocused,
     readReceipt
   ]);
@@ -780,17 +784,13 @@ function EnabledNotificationDetailRoute({
               expectedSessionEpoch: replySessionEpoch,
               dispatchState
             })
-        ).catch((error: unknown) => {
-          if (
-            !current() ||
-            isLinuxDoCloudflareError(error) ||
-            !readDiscoursePolicyWriteBlock(queryClient, policyAccount, policy)
-          )
-            throw error;
-          return { confirmed: false, message: '操作结果尚未确认，请刷新公告核对' };
-        });
+        );
         if (!current()) return;
-        if (!result.confirmed) setPolicyError(result.message || '原站未确认操作结果，请先重试读取消息核对状态。');
+        if ('error' in result) {
+          if (result.outcome !== 'uncertain' || isLinuxDoCloudflareError(result.error)) throw result.error;
+          setPolicyError('操作结果尚未确认，请刷新公告核对');
+        } else if (result.outcome === 'uncertain')
+          setPolicyError(result.message || '原站未确认操作结果，请先重试读取消息核对状态。');
         const refreshed = await detailQuery.refetch();
         if (!current()) return;
         if (
@@ -829,7 +829,9 @@ function EnabledNotificationDetailRoute({
     if (!navigation.isFocused() || !focusManager.isFocused()) return;
     const topic = linkedTopic || targetTopic;
     if (!topic) return;
-    const location = linkedTopic ? linkedLocation : notificationReplyLocation(item);
+    const confirmed =
+      canAccessSource && detailQuery.isSuccess && !detailQuery.isFetching ? detailQuery.data : undefined;
+    const location = linkedTopic ? linkedLocation : notificationReplyLocation(item, confirmed);
     dispatchTopicRoute(() =>
       navigation.navigate('Topic', {
         topic:
@@ -844,7 +846,7 @@ function EnabledNotificationDetailRoute({
     <>
       <NotificationDetailScreen
         {...replyProps}
-        canOpenTopic={Boolean(targetTopic)}
+        canOpenTopic={canAccessSource && Boolean(targetTopic)}
         openTopicLabel={convertedTopic ? '查看公开主题' : undefined}
         canRetry={canAccessSource || needsLogin}
         retryLabel={needsLogin ? '去登录' : pendingReplySearch ? '继续查找' : notificationErrorAction(detailReadError)}

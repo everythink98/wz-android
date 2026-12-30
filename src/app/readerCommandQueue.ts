@@ -1,92 +1,116 @@
 import { commitContentSources, type CommittedContentSources } from '@/domain/reader/contentSourcePreferences';
+import { readerCollections } from '@/domain/reader/readerData';
 import {
   applyReaderChange,
   createEmptyReaderState,
   projectReaderCommand,
-  projectReaderQueue,
-  confirmsReaderProjection,
   type ReaderChange,
   type ReaderCommand,
   type ReaderState,
   type ReaderStatus
 } from '@/domain/reader/readerRecordState';
 
-type Operation = { readonly command: ReaderCommand; owner: AbortSignal };
+interface Operation {
+  command: ReaderCommand;
+}
+interface Snapshot {
+  data: ReaderState;
+  status: ReaderStatus;
+  committedContentSources?: CommittedContentSources;
+}
+
+// Reuse a published index only when the receipt really confirmed that view.
+// Repeated visits touch no keys. Evictions, imports and rollbacks can change them.
+function sameIndex(a: ReaderState, b: ReaderState) {
+  return (
+    a === b ||
+    (a.settings === b.settings &&
+      readerCollections.every((group) => {
+        if (a.counts[group] !== b.counts[group]) return false;
+        if (a[group] === b[group]) return true;
+        const keys = Object.keys(a[group]);
+        return (
+          keys.length === Object.keys(b[group]).length &&
+          keys.every(
+            (key) => Object.hasOwn(b[group], key) && (group !== 'followedUsers' || a[group][key] === b[group][key])
+          )
+        );
+      }))
+  );
+}
 
 export function createReaderCommandQueue() {
-  let lifetime = new AbortController();
-  let status: ReaderStatus = 'loading';
+  const pending = new Set<Operation>();
   let committed = createEmptyReaderState();
-  let committedContentSources: CommittedContentSources | undefined;
-  const pending: Operation[] = [];
-  let projection = committed;
-  const currentSnapshot = () => ({ data: projection, status, committedContentSources }) as const;
-  let snapshot = currentSnapshot();
-  const acceptCommitted = (next: ReaderState) => {
-    if (status !== 'ready') committedContentSources = undefined;
-    else if (!committedContentSources || next.settings.contentSources !== committed.settings.contentSources)
-      committedContentSources = commitContentSources(next.settings.contentSources, committedContentSources);
-    committed = next;
-  };
+  let snapshot: Snapshot = { data: committed, status: 'loading' };
+  let lifetime = new AbortController();
+
+  function publish(data: ReaderState, status = snapshot.status) {
+    const committedContentSources =
+      status === 'ready'
+        ? commitContentSources(committed.settings.contentSources, snapshot.committedContentSources)
+        : undefined;
+    if (
+      snapshot.data !== data ||
+      snapshot.status !== status ||
+      snapshot.committedContentSources !== committedContentSources
+    )
+      snapshot = { data, status, committedContentSources };
+  }
+  function rebase(base: ReaderState, status = snapshot.status) {
+    committed = base;
+    let data = committed;
+    for (const { command } of pending) data = projectReaderCommand(data, command);
+    publish(data, status);
+  }
   return {
     dataRef: {
       get current() {
-        return projection;
+        return snapshot.data;
       }
     },
     get signal() {
       return lifetime.signal;
     },
-    get active() {
-      return !lifetime.signal.aborted;
-    },
-    get status() {
-      return status;
-    },
     get snapshot() {
-      if (
-        snapshot.data !== projection ||
-        snapshot.status !== status ||
-        snapshot.committedContentSources !== committedContentSources
-      )
-        snapshot = currentSnapshot();
       return snapshot;
     },
+    get status() {
+      return snapshot.status;
+    },
     attached() {
-      if (lifetime.signal.aborted) lifetime = new AbortController();
-      for (const operation of pending) operation.owner = lifetime.signal;
+      lifetime.abort();
+      lifetime = new AbortController();
       return lifetime;
     },
-    current(owner: AbortSignal) {
-      return !owner.aborted && lifetime.signal === owner;
+    current: (owner: AbortSignal) => owner === lifetime.signal && !owner.aborted,
+    restored(data: ReaderState, status: 'ready' | 'recovery') {
+      if (snapshot.status !== 'restart-required') rebase(data, status);
     },
-    restored(data: ReaderState, nextStatus: 'ready' | 'recovery') {
-      if (status === 'restart-required') return;
-      status = nextStatus;
-      acceptCommitted(data);
-      projection = projectReaderQueue(committed, pending);
-    },
-    enqueue(command: ReaderCommand): Readonly<Operation> | null {
-      if (lifetime.signal.aborted || status !== 'ready') return null;
-      const operation: Operation = { command, owner: lifetime.signal };
-      pending.push(operation);
-      projection = projectReaderCommand(projection, command);
+    enqueue(command: ReaderCommand) {
+      if (snapshot.status !== 'ready' || lifetime.signal.aborted) return null;
+      // A local write belongs to the queue across detach/attach cycles.
+      const operation = { command };
+      const next = projectReaderCommand(snapshot.data, command);
+      pending.add(operation);
+      publish(next);
       return operation;
     },
     requireRestart() {
-      status = 'restart-required';
-      committedContentSources = undefined;
+      pending.clear();
+      publish(committed, 'restart-required');
     },
-    settled(operation: Readonly<Operation>, change?: ReaderChange) {
-      const previous = projection;
-      const previousContentSources = committedContentSources;
-      const matches =
-        change && pending[0] === operation && confirmsReaderProjection(committed, operation.command, change);
-      const index = pending.indexOf(operation);
-      if (index >= 0) pending.splice(index, 1);
-      if (change) acceptCommitted(matches && !pending.length ? projection : applyReaderChange(committed, change));
-      if (!matches) projection = projectReaderQueue(committed, pending);
-      return projection !== previous || committedContentSources !== previousContentSources;
+    settled(operation: Operation, receipt?: ReaderChange) {
+      if (!pending.delete(operation)) return;
+      const saved = receipt ? applyReaderChange(committed, receipt) : committed;
+      // The first pending command may have been applied in front of other previews.
+      if (
+        receipt &&
+        sameIndex(saved, pending.size ? projectReaderCommand(committed, operation.command) : snapshot.data)
+      ) {
+        committed = pending.size ? saved : snapshot.data;
+        publish(snapshot.data);
+      } else rebase(saved);
     }
   };
 }

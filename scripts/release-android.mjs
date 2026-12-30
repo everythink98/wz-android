@@ -61,7 +61,6 @@ const windowsNodeCliCommands = new Map([
   ['npm', 'npm-cli.js'],
   ['npx', 'npx-cli.js']
 ]);
-let ordinaryChildEnv = unsignedReleaseChildEnv(process.env, {});
 
 function requestedSmokeApkAbi(value) {
   const abi = String(value || 'arm64-v8a').trim();
@@ -119,19 +118,11 @@ function runCapture(command, args, options = {}) {
     process.exit(1);
   }
   if (result.status !== 0) {
-    if (result.stdout) {
-      if (!failureMessage) {
-        process.stdout.write(result.stdout);
-      }
-    }
-    if (result.stderr) {
-      if (!failureMessage) {
-        process.stderr.write(result.stderr);
-      }
-    }
     if (failureMessage) {
       failReleasePreflight(new Error(failureMessage));
     }
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
     process.exit(result.status ?? 1);
   }
   return `${result.stdout || ''}${result.stderr || ''}`;
@@ -142,8 +133,9 @@ function verifyReleaseApk(apkPath, apkSignerJar, abi) {
     console.error(`未找到 release APK：${apkPath}`);
     process.exit(1);
   }
+  const aapt = aapt2FromApkSigner(apkSignerJar);
   const metadata = parseApkBadging(
-    runCapture(aapt2FromApkSigner(apkSignerJar), ['dump', 'badging', apkPath], {
+    runCapture(aapt, ['dump', 'badging', apkPath], {
       failureMessage: `无法读取 APK 身份：${path.basename(apkPath)}`
     })
   );
@@ -156,6 +148,16 @@ function verifyReleaseApk(apkPath, apkSignerJar, abi) {
     metadata.abis[0] !== abi
   ) {
     failReleasePreflight(new Error(`APK 包名、版本或 ABI 与发布配置不一致：${path.basename(apkPath)}`));
+  }
+  const tree = runCapture(aapt, ['dump', 'xmltree', apkPath, '--file', 'AndroidManifest.xml'], {
+    failureMessage: `无法读取 APK 清单 ${path.basename(apkPath)}`
+  });
+  if (
+    !/^\s*E: manifest\b/mu.test(tree) ||
+    !/^\s*E: application\b/mu.test(tree) ||
+    tree.includes('com.wz.reader.PRIVATE_STORAGE_PROOF')
+  ) {
+    failReleasePreflight(new Error(`APK 清单无效或包含私有存储验收标记 ${path.basename(apkPath)}`));
   }
 }
 
@@ -359,7 +361,7 @@ function gradleWrapperVersion() {
 }
 
 const configuredReleaseEnv = loadReleaseEnvFile();
-ordinaryChildEnv = unsignedReleaseChildEnv(process.env, configuredReleaseEnv);
+const ordinaryChildEnv = unsignedReleaseChildEnv(process.env, configuredReleaseEnv);
 try {
   assertReleaseNodeVersion(process.versions.node);
 } catch (error) {
@@ -386,24 +388,27 @@ const releaseApkAbis = [...new Set([releaseAbi, smokeApkAbi])];
 
 const verification = releaseVerification(rootDir, releaseOptions);
 requireSmokeReplays(rootDir, releaseOptions['replay-directory']);
-const inputs = androidInputs(rootDir);
+const inputs = androidInputs(rootDir, 'index.ts', 'release');
+function assertReleaseInputs() {
+  if (cleanGitSha() !== gitSha) failReleasePreflight(new Error('发布期间 Git revision 已变化。'));
+  assertSameInputs(inputs, androidInputs(rootDir, 'index.ts', 'release'));
+}
 if (verification.offline !== 'verify') {
   console.log('Explicit --skip-verify: using separately completed targeted regression; full verify is not run.');
   run('npm', ['test', '--', 'tests/tooling/patch-artifacts.test.ts']);
   run('npm', ['run', 'build:composer']);
 } else {
-  run('npm', ['run', 'verify']);
+  run('npm', ['run', 'verify', '--', '--require-current']);
 }
+assertReleaseInputs();
 
 const packageJsonBeforePrebuild = readFileSync(packageJsonPath, 'utf8');
-const restorePackageJsonOnPrebuildFailure = () => {
-  writeFileSync(packageJsonPath, packageJsonBeforePrebuild);
-};
-process.once('exit', restorePackageJsonOnPrebuildFailure);
+const restorePackageJson = () => restorePackageJsonAfterPrebuild(packageJsonPath, packageJsonBeforePrebuild);
+process.once('exit', restorePackageJson);
 run('npx', ['expo', 'prebuild', '--platform', 'android', '--clean', '--no-install']);
-process.removeListener('exit', restorePackageJsonOnPrebuildFailure);
+process.removeListener('exit', restorePackageJson);
 try {
-  restorePackageJsonAfterPrebuild(packageJsonPath, packageJsonBeforePrebuild);
+  restorePackageJson();
 } catch (error) {
   failReleasePreflight(error);
 }
@@ -455,7 +460,7 @@ signDevelopmentSmokeApk(smoke.snapshot, smokeApkPath, apkSignerJar);
 const smokeSha256 = fileSha256(smokeApkPath);
 const origin = { ...inputs, buildId, revision: gitSha, dirty: false };
 const smokeIdentity = { ...origin, purpose: 'smoke', sha256: smokeSha256 };
-assertSameInputs(inputs, androidInputs(rootDir));
+assertReleaseInputs();
 recordAndroidArtifact(smokeApkPath, smokeIdentity);
 verifyReleaseApk(smokeApkPath, apkSignerJar, smokeApkAbi);
 const smokeSignerSha256 = verifyReleaseApkSignature(smokeApkPath, apkSignerJar);
@@ -498,7 +503,7 @@ writeReleaseManifest(delivery, {
   builtAbis: releaseApkAbis
 });
 verifyStagedApks();
-assertSameInputs(inputs, androidInputs(rootDir));
+assertReleaseInputs();
 const published = publishRelease({
   buildId,
   delivery,

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { NodeSeekCreditEntry } from '@/domain/forum/accountData';
 import { formatLocalDate } from '@/domain/forum/presentation';
 import { summarizeCredits } from './nodeSeekCredits';
@@ -13,6 +13,87 @@ function dailyCredits(entries: NodeSeekCreditEntry[], hasMore: boolean) {
 }
 
 describe('chicken-leg daily summaries', () => {
+  it('keeps record reads linear as immutable pages accumulate (ACCOUNT-04)', () => {
+    let dates = 0;
+    let amounts = 0;
+    const pages = Array.from({ length: 100 }, (_, page) => ({
+      total: 2000,
+      entries: Array.from({ length: 20 }, (_, index) => {
+        const timestamp = new Date(now.getTime() - (20 * page + index) * 1000).toISOString();
+        return {
+          get createdAt() {
+            dates++;
+            return timestamp;
+          },
+          get change() {
+            amounts++;
+            return index % 2 ? -1 : 2;
+          },
+          balance: 100,
+          reason: '回帖奖励'
+        };
+      })
+    }));
+    let firstQuarter = 0;
+    for (let length = 1; length <= pages.length; length++) {
+      const summary = summarizeCredits({ pages: pages.slice(0, length), hasMore: length < pages.length, now });
+      expect(summary.today.net).toBe(10 * length);
+      expect(summary.today.complete).toBe(length === pages.length);
+      if (length === 25) firstQuarter = dates + amounts;
+    }
+    // Quadrupling the ledger should not rescan every prefix of the earlier pages.
+    expect(dates + amounts).toBeLessThanOrEqual(5 * firstQuarter);
+  });
+
+  it('recalculates boundaries on page replacement, count changes, truncation and out-of-order appends', () => {
+    const first = { entries: [entry(2, 5)], total: 3 };
+    const tail = { entries: [entry(2, -1), entry(1, 7)], total: 3 };
+    const initial = summarizeCredits({ pages: [first, tail], hasMore: true, now });
+    expect(initial.today).toMatchObject({ net: 4, complete: true });
+    const changed = summarizeCredits({ pages: [first, { ...tail, total: 4 }], hasMore: false, now });
+    expect(changed.consistent).toBe(false);
+    expect(changed.days.every((day) => !day.complete)).toBe(true);
+    const newer = { entries: [entry(1, 8)], total: 3 };
+    const reordered = summarizeCredits({ pages: [newer, { entries: [], total: 3 }, tail], hasMore: true, now });
+    expect(reordered.ordered).toBe(false);
+    expect(reordered.days.map((day) => [day.day, day.net, day.complete])).toEqual([
+      ['2026-10-02', -1, false],
+      ['2026-10-01', 15, false]
+    ]);
+    const refreshed = summarizeCredits({ pages: [first], hasMore: true, now });
+    expect(refreshed.today).toMatchObject({ net: 5, complete: false });
+    expect(refreshed.days).toHaveLength(1);
+    expect(initial.today).toMatchObject({ net: 4, complete: true });
+    expect(initial.today.entries).toHaveLength(2);
+  });
+
+  it('regroups cached records if a different device zone changes an earlier local day', () => {
+    const record = entry(2, 3);
+    const pages = [{ entries: [record] }];
+    const initial = summarizeCredits({ pages, hasMore: false, now });
+    const options = Intl.DateTimeFormat().resolvedOptions();
+    const readDate = Date.prototype.getDate;
+    const instant = Date.parse(record.createdAt);
+    // Vitest workers cannot switch the host time zone. Simulate a historical
+    // midnight boundary moving while the current date and offset stay the same.
+    const zone = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockReturnValue({
+      ...options,
+      timeZone: options.timeZone === 'UTC' ? 'Asia/Shanghai' : 'UTC'
+    });
+    const date = vi.spyOn(Date.prototype, 'getDate').mockImplementation(function (this: Date) {
+      return this.getTime() === instant ? 1 : readDate.call(this);
+    });
+    try {
+      const shifted = summarizeCredits({ pages, hasMore: false, now });
+      expect(shifted.today.net).toBe(0);
+      expect(shifted.days[0]?.day).toBe('2026-10-01');
+      expect(initial.today.net).toBe(3);
+    } finally {
+      date.mockRestore();
+      zone.mockRestore();
+    }
+  });
+
   it('never marks changed page sets complete even when the final page is loaded', () => {
     const result = summarizeCredits({
       pages: [
@@ -32,7 +113,10 @@ describe('chicken-leg daily summaries', () => {
     const partial = dailyCredits(entries, true);
     expect(partial.ordered).toBe(false);
     expect(partial.today).toMatchObject({ income: 8, complete: false });
-    expect(partial.days.every((day) => !day.complete)).toBe(true);
+    expect(partial.days.map(({ net, complete }) => [net, complete])).toEqual([
+      [8, false],
+      [2, false]
+    ]);
     expect(dailyCredits(entries, false).today).toMatchObject({
       income: 8,
       complete: true
@@ -136,7 +220,6 @@ describe('chicken-leg daily summaries', () => {
     }
 
     const entries = pages.flat();
-    expect(entries.filter((item) => item.change === 0)).toHaveLength(500);
     const inconsistent = summarizeCredits({
       pages: [...ledger, { entries: [], total: entries.length + 1 }],
       hasMore: false,

@@ -1,7 +1,7 @@
 import type { DiscourseTopicReading, FeedSource, Topic } from '@/domain/forum/models';
 import type { ForumReadOperation } from '@/domain/forum/readPlan';
 import { discourseReadingFromJson, type DiscourseReadingState } from '@/domain/forum/discourseReading';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { fetchLinuxDoJson, type LinuxDoOptions } from './reader';
 import {
   hasTrustedLinuxDoFeedReading,
@@ -64,7 +64,7 @@ export async function getLinuxDoTopicReading(id: string, options: LinuxDoOptions
   const data = await fetchLinuxDoJson<Record<string, unknown>>(
     `/t/${id}.json`,
     options.trackVisit ? { track_visit: 'true', forceLoad: 'true' } : undefined,
-    { ...options, trackView: options.trackVisit, browserFetchIntent: { owner: 'topic', priority: 'foreground' } }
+    { ...options, trackView: options.trackVisit }
   );
   if (String(data.id) !== id) throw new Error('linux.do 返回了其他主题');
   if (data.archetype === 'private_message') return;

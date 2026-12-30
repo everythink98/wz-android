@@ -9,6 +9,8 @@ import { assertProofStorageBindings } from '../reader-storage-proof/bindings';
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { Button, Text, ToastAndroid, View } from 'react-native';
 import { AppComposition } from '@/app/AppComposition';
+import { sourceCatalog } from '@/domain/forum/sourceCatalog';
+import { GITHUB_LATEST_RELEASE_URL } from '@/platform/update/appUpdate';
 import { createEmptyReaderData, MAX_HISTORY_RECORDS, type ReaderData } from '@/domain/reader/readerData';
 import type { ForumNotification, NotificationMarkResult } from '@/domain/notifications/models';
 import {
@@ -23,7 +25,7 @@ import {
 } from '@/features/notifications/NotificationRouteRuntime';
 import { defaultNotificationState, NOTIFICATION_STORAGE_KEY } from '@/platform/notifications/notificationStore';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { readReaderMeta, readReaderSnapshot } from '@/platform/storage/readerDatabase';
+import { readReaderMeta, readVerifiedSnapshot } from '@/platform/storage/readerDatabase';
 import { loadReaderState } from '@/platform/storage/readerDataStore';
 import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJournal';
 import { createNotificationGateway } from '@/sources/notificationGateway';
@@ -48,11 +50,14 @@ function receipt(mode: string, token: string, data: object) {
 async function snapshot() {
   const db = await openDatabaseAsync('reader-data.db', { useNewConnection: true });
   try {
-    return (await readReaderMeta(db)) ? await readReaderSnapshot(db) : null;
+    const meta = await readReaderMeta(db);
+    return meta ? (await readVerifiedSnapshot(db, meta)).data : null;
   } finally {
     await db.closeAsync();
   }
 }
+
+const v2exHost = new URL(sourceCatalog.v2ex.baseUrl).hostname;
 
 export function AcceptanceProof({ mode, token }: { mode: string; token: string }) {
   const [ready, setReady] = useState(false);
@@ -159,12 +164,12 @@ function RecoveryProof({
       if (!active) return;
       check(optIn === control.notifications, 'Could not seed the isolated notification opt-in');
       responder.current = async (input) => {
-        const host = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
-          .hostname;
-        control.hosts.push(host);
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        // The app can check for updates independently of enabled forums.
+        if (url.href !== GITHUB_LATEST_RELEASE_URL) control.hosts.push(url.hostname);
         save('running');
         // No actual traffic; V2EX public reads get a valid empty response.
-        return new Response(host.endsWith('v2ex.com') ? '[]' : '{}', {
+        return new Response(url.hostname === v2exHost ? '[]' : '{}', {
           headers: { 'Content-Type': 'application/json' }
         });
       };
@@ -266,7 +271,7 @@ function RecoveryProof({
   const inspect = async (restored: boolean) => {
     check(control.failures === 1, 'Bootstrap fault was not exercised');
     const actual = await snapshot();
-    const sourceHosts = control.hosts.filter((host) => /nodeseek|linux\.do|yaohuo|v2ex/.test(host));
+    const sourceHosts = control.hosts;
     if (!restored) {
       check(sourceHosts.length === 0, 'Recovery started source business requests');
       if (cold) {
@@ -311,10 +316,7 @@ function RecoveryProof({
           .join() === 'v2ex',
         'Restored source permissions wrong'
       );
-      check(
-        sourceHosts.length > 0 && sourceHosts.every((host) => host.endsWith('v2ex.com')),
-        'Restored source requests wrong'
-      );
+      check(sourceHosts.length > 0 && sourceHosts.every((host) => host === v2exHost), 'Restored source requests wrong');
       control.stages.push('restored-v2ex-only');
     }
     setStatus(restored ? '恢复结果核对通过' : '保护状态核对通过');
@@ -444,6 +446,7 @@ function NotificationProof({ token }: { token: string }) {
     gateway,
     clearReadBlock: () => undefined,
     getReadBlock: () => undefined,
+    readBlocks: {},
     reportReadError: () => undefined,
     sessionEpochs: { nodeseek: 0, linuxdo: 0, yaohuo: 0, v2ex: 0 },
     activeSources: ['nodeseek'],
@@ -458,13 +461,12 @@ function NotificationProof({ token }: { token: string }) {
     retryInitialization: async () => undefined,
     sourceCleanupFailures: {},
     openSystemSettings: async () => undefined,
-    onNavigationReady: () => undefined,
+    notificationOpen: { isCurrent: () => false, blocked: () => undefined, arrived: () => undefined },
     setCenterVisible: () => undefined,
-    requestPermission: async () => ({ status: 'invalidated' }),
-    setGlobalEnabled: async () => ({ status: 'invalidated' }),
+    requestPermission: async () => 'invalidated',
+    setGlobalEnabled: async () => 'invalidated',
     setSourceEnabled: async () => undefined,
     state: defaultNotificationState(),
-    unreadTotal: 1,
     sessions: {
       nodeseek: createAccountSessionViewModel(
         accountSessionSnapshotFromObservation(createAccountSessionSnapshot('nodeseek'), {

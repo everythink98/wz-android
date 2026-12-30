@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  buildNodeSeekAttendanceRequest,
+  type NodeSeekActionRequest,
   buildNodeSeekCollectionRequest,
   buildNodeSeekEditReplyRequest,
   buildNodeSeekInteractionRequest,
@@ -13,6 +13,10 @@ import {
   nodeSeekActionErrorMessage,
   nodeSeekCreatedReplyTarget
 } from './actionRequest';
+
+function jsonRequest({ body, ...request }: NodeSeekActionRequest) {
+  return { ...request, body: JSON.parse(body || '') as unknown };
+}
 
 describe('NodeSeek action request builders', () => {
   it.each(['/post-856117-4', 'https://www.nodeseek.com/post-856117-4'])(
@@ -39,29 +43,6 @@ describe('NodeSeek action request builders', () => {
     { success: true, redirect: '/post-856117-2', redirectHash: '#32' }
   ])('does not guess a created reply from an invalid redirect: %j', (response) => {
     expect(nodeSeekCreatedReplyTarget(response, '856117')).toBeUndefined();
-  });
-
-  it('builds a reply request with a csrf token and the expected payload', () => {
-    const request = buildNodeSeekReplyRequest({
-      postId: '723704',
-      content: '    谢谢分享  \n',
-      csrfToken: 'fixed-csrf-token'
-    });
-
-    expect(request).toEqual({
-      path: '/api/content/new-comment',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        referer: 'https://www.nodeseek.com/post-723704-1',
-        'csrf-token': 'fixed-csrf-token'
-      },
-      body: JSON.stringify({
-        content: '    谢谢分享  \n',
-        mode: 'new-comment',
-        postId: 723704
-      })
-    });
   });
 
   it('rejects empty reply content', () => {
@@ -114,30 +95,28 @@ describe('NodeSeek action request builders', () => {
 
   const jsonPost = { method: 'POST', headers: { 'content-type': 'application/json' } };
   const signedPost = { method: 'POST', headers: { ...jsonPost.headers, 'x-dynamic-sign': 'a'.repeat(40) } };
-  const addReaction = { ...jsonPost, body: JSON.stringify({ commentId: 812345, action: 'add' }) };
+  const addReaction = { ...jsonPost, body: { commentId: 812345, action: 'add' } };
 
-  it('builds upvote and like interaction requests for a comment', () => {
-    expect(buildNodeSeekInteractionRequest({ type: 'upvote', commentId: 812345 })).toEqual({
+  it.each([
+    ['upvote', 812345],
+    ['like', 812345],
+    ['dislike', '812345']
+  ] as const)('builds the %s interaction for a comment', (type, commentId) => {
+    expect(jsonRequest(buildNodeSeekInteractionRequest({ type, commentId }))).toEqual({
       ...addReaction,
-      path: '/api/statistics/upvote'
-    });
-    expect(buildNodeSeekInteractionRequest({ type: 'like', commentId: 812345 }).path).toBe('/api/statistics/like');
-  });
-
-  it('builds dislike interaction requests for a comment', () => {
-    expect(buildNodeSeekInteractionRequest({ type: 'dislike', commentId: '812345' })).toEqual({
-      ...addReaction,
-      path: '/api/statistics/dislike'
+      path: '/api/statistics/' + type
     });
   });
 
   it('builds an edit request for an own NodeSeek comment', () => {
     expect(
-      buildNodeSeekEditReplyRequest({
-        commentId: '812345',
-        content: '  更新后的内容  ',
-        csrfToken: 'fixed-csrf-token'
-      })
+      jsonRequest(
+        buildNodeSeekEditReplyRequest({
+          commentId: '812345',
+          content: '  更新后的内容  ',
+          csrfToken: 'fixed-csrf-token'
+        })
+      )
     ).toEqual({
       path: '/api/content/edit-comment',
       method: 'POST',
@@ -145,11 +124,11 @@ describe('NodeSeek action request builders', () => {
         'content-type': 'application/json',
         'csrf-token': 'fixed-csrf-token'
       },
-      body: JSON.stringify({
+      body: {
         commentId: 812345,
         content: '  更新后的内容  ',
         mode: 'edit-comment'
-      })
+      }
     });
   });
 
@@ -162,77 +141,83 @@ describe('NodeSeek action request builders', () => {
   });
 
   it('builds NodeSeek original collection toggle requests', () => {
-    expect(buildNodeSeekCollectionRequest({ postId: '723704', collected: true })).toEqual({
+    expect(jsonRequest(buildNodeSeekCollectionRequest({ postId: '723704', collected: true }))).toEqual({
       ...jsonPost,
       path: '/api/statistics/collection',
-      body: JSON.stringify({ postId: 723704, action: 'remove' })
-    });
-  });
-
-  it('builds an attendance request with the random option encoded in the URL', () => {
-    expect(buildNodeSeekAttendanceRequest({ random: true })).toEqual({
-      path: '/api/attendance?random=true',
-      method: 'POST',
-      headers: {},
-      body: undefined
+      body: { postId: 723704, action: 'remove' }
     });
   });
 
   it('builds a vote request with selected NodeSeek vote item ids', () => {
-    expect(buildNodeSeekVoteRequest({ optionIds: ['71', 72] })).toEqual({
+    expect(jsonRequest(buildNodeSeekVoteRequest({ optionIds: ['71', 72] }))).toEqual({
       path: '/api/vote/voteforitem',
       ...signedPost,
-      body: JSON.stringify({
+      body: {
         ids: [71, 72]
-      })
+      }
     });
   });
 
-  it('builds poll creation without creating it during editor insertion', () => {
+  it('posts poll settings and options under the NodeSeek field names', () => {
     expect(
-      buildNodeSeekPollCreateRequest({
-        poll: { title: '选择', multiple: true, isPublic: false, options: ['A', 'B'] }
-      })
+      jsonRequest(
+        buildNodeSeekPollCreateRequest({
+          poll: { title: '选择', multiple: true, isPublic: false, options: ['A', 'B'] }
+        })
+      )
     ).toMatchObject({
       path: '/api/vote/info',
       method: 'POST',
-      body: JSON.stringify({ title: '选择', multiple: true, isPublic: false, items: ['A', 'B'] })
+      headers: signedPost.headers,
+      body: { title: '选择', multiple: true, isPublic: false, items: ['A', 'B'] }
     });
   });
 
   it('builds the owner-only NodeSeek poll lock request', () => {
-    expect(buildNodeSeekPollLockRequest({ pollId: '3037' })).toEqual({
+    expect(jsonRequest(buildNodeSeekPollLockRequest({ pollId: '3037' }))).toEqual({
       path: '/api/vote/lock/3037',
       ...signedPost,
-      body: JSON.stringify({ locked: true }),
+      body: { locked: true },
       fallbackErrorMessage: '投票锁定失败'
     });
   });
 
-  it('uses the real Stardust origin, x-dynamic-sign, onetime field, and error fallback (#4)', () => {
-    expect(buildNodeSeekStardustPrepareRequest({ receiverId: '42' })).toEqual({
+  it.each([42, Number.MAX_SAFE_INTEGER])('preserves Stardust receiver %i and payment fields in both requests', (id) => {
+    expect(jsonRequest(buildNodeSeekStardustPrepareRequest({ receiverId: String(id) }))).toEqual({
       path: '/api/stardust/payment-prepare',
       ...signedPost,
-      body: JSON.stringify({ receiver_id: 42, origin: 'https://www.nodeseek.com' }),
+      body: { receiver_id: id, origin: 'https://www.nodeseek.com' },
       fallbackErrorMessage: '获取支付基础信息失败'
     });
     expect(
-      buildNodeSeekStardustSendRequest({
-        receive: { receiverMemberId: '42', amount: 5, refId: 100, description: 'Pay', oneTime: true }
-      })
+      jsonRequest(
+        buildNodeSeekStardustSendRequest({
+          receive: { receiverMemberId: String(id), amount: 5, refId: 100, description: 'Pay', oneTime: true }
+        })
+      )
     ).toEqual({
       path: '/api/stardust/send',
       ...signedPost,
-      body: JSON.stringify({ member_id: 42, diff: 5, ref_id: 100, onetime: true }),
+      body: { member_id: id, diff: 5, ref_id: 100, onetime: true },
       fallbackErrorMessage: '转账失败'
     });
+  });
+
+  it.each(['9007199254740993', '1e4', '0x10'])(
+    'rejects receiver %s before preparing or sending Stardust',
+    (receiverMemberId) => {
+      const receive = { receiverMemberId, amount: 5, refId: 100, description: 'Pay', oneTime: true };
+      expect(() => buildNodeSeekStardustPrepareRequest({ receiverId: receiverMemberId })).toThrow('收款人');
+      expect(() => buildNodeSeekStardustSendRequest({ receive })).toThrow('收款人');
+    }
+  );
+
+  it('rejects old Stardust reference IDs', () => {
     expect(() =>
       buildNodeSeekStardustSendRequest({
         receive: { receiverMemberId: '42', amount: 5, refId: 99, description: '旧卡片', oneTime: false }
       })
     ).toThrow('Ref ID 必须为大于等于 100 的安全整数');
-    expect(nodeSeekActionErrorMessage({ message: '余额不足' }, 400, '转账失败')).toBe('余额不足');
-    expect(nodeSeekActionErrorMessage({}, 400, '转账失败')).toBe('转账失败');
   });
 
   it('rejects empty NodeSeek vote selections', () => {

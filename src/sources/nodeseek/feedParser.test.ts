@@ -3,6 +3,18 @@ import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/h
 import { parseNodeSeekList, parseNodeSeekSearchTopics } from './feedParser';
 import { parseNodeSeekPageDocument } from './protocol';
 
+it.each([
+  ['/post-99-4#35', '/post-12-1'],
+  ['/space/12', '/post-12-1'],
+  ['/post-12-4#35', '/post-12-4#35']
+])('binds the embedded card to its topic even for %s (NAV-02)', (titleLink, expected) => {
+  const [item] = parseNodeSeekList(
+    { ...parseNodeSeekPageDocument(''), embedded: { posts: [{ postId: 12, title: 'Topic', titleLink }] } },
+    'feed'
+  ).items;
+  expect(item).toMatchObject({ id: '12', url: 'https://www.nodeseek.com' + expected });
+});
+
 it('keeps legacy sibling rows in parent order and counts candidates before deduplication', () => {
   const page = parseNodeSeekPageDocument(`
     <aside><ul><li class="post-list-item"><a href="/post-9-1">excluded</a></li></ul></aside>

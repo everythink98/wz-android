@@ -1,95 +1,101 @@
-import type { ForumNotification, NotificationDeliveryRow, NotificationPage } from '@/domain/notifications/models';
+import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import {
   canObserveChat,
-  chatApiId,
-  decideChatDelivery,
-  maxDefined,
   planChatReads,
+  decideChatDelivery,
   prepareChatDelivery,
-  type ChatChannelHistory,
-  type ChatDeliveryObservation,
   type ChatDeliveryReader,
+  type ChatWork,
+  type ChatChannelHistory,
   type ChatNotificationWindow,
   type ChatThreadConfirmation,
-  type ChatThreadTail,
-  type ChatWork
+  type ChatThreadTail
 } from '@/domain/notifications/chatDelivery';
-import { NOTIFICATION_DELIVERY_ROW_LIMIT, notificationPageError } from '@/domain/notifications/notificationQuality';
-import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
+import type {
+  ChatDirectory,
+  NotificationDeliveryRow,
+  NotificationPage,
+  ForumNotification
+} from '@/domain/notifications/models';
+import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
+import type { Fetcher } from '@/platform/network/request';
 import {
   beginDiagnosticTrace,
   finishDiagnosticTrace,
   hintDiagnosticOutcome,
-  markDiagnosticStage,
-  withDiagnosticFetcher
+  markDiagnosticStage
 } from '@/platform/diagnostics/diagnostics';
 import {
   normalizeDiagnosticReason,
   type DiagnosticFields,
+  type DiagnosticReason,
   type DiagnosticTrace
 } from '@/platform/diagnostics/diagnosticPolicy';
-import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { withAbortableTimeout, withFetchGuard, type Fetcher } from '@/platform/network/request';
-import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import { createNotificationWorkerDeadline } from './notificationWorkerDeadline';
-import { createNotificationDeliveryAttempt } from './notificationDeliveryAttempt';
 import {
   advanceNotificationDelivery,
   notificationDeliveryAllowed,
-  notificationDeliveryPlanMatches,
   readNotificationDeliveryScope,
-  type NotificationContentDisableGuard,
-  type NotificationDeliveryCommit,
-  type NotificationDeliveryScanFields,
+  type NotificationState,
   type NotificationDeliveryScope,
-  type NotificationState
+  type NotificationDeliveryScanFields,
+  type NotificationContentDisableGuard,
+  type NotificationDeliveryCommit
 } from './notificationStore';
 
-const actionText = {
-  mention: '提到了你',
-  reply: '发表了回复',
-  'private-message': '发来了私信',
-  chat: '有新聊天消息'
-} as const;
-
-function latestDigestRow(items: readonly NotificationDeliveryRow[]) {
-  if (items.length < 2) return items[0];
-  const times = items.map(({ createdAt }) => (createdAt ? Date.parse(createdAt) : Number.NEGATIVE_INFINITY));
-  const latest = times.reduce((max, time) => Math.max(max, time), Number.NEGATIVE_INFINITY);
-  if (!Number.isNaN(latest)) return items[times.indexOf(latest)];
-  // Keep the original comparison order when malformed dates produce NaN.
-  return times.map((time, index) => ({ item: items[index], time })).sort((a, b) => b.time - a.time)[0]?.item;
-}
+const scanLimit = 60;
+type Deadline = ReturnType<typeof createNotificationWorkerDeadline>;
+type SourceState = NotificationState['sources'][NotificationSource];
 
 export function buildSourceNotificationDigest<Row extends NotificationDeliveryRow>(
   source: NotificationSource,
   items: readonly Row[]
 ) {
-  const latest = latestDigestRow(items);
-  if (!latest || !(latest.kind in actionText)) throw new Error('没有可投递的新消息');
-  const action = actionText[latest.kind as keyof typeof actionText];
-  const extra = items.length > 1 ? `，另有 ${items.length - 1} 条新互动` : '';
+  const first = items[0];
+  if (!first) throw new Error('没有可投递的新消息');
+  let newest = first;
+  let latest = -Infinity;
+  for (const item of items) {
+    const value = item.createdAt;
+    const time = value === null ? -Infinity : Date.parse(value);
+    if (Number.isNaN(time)) break;
+    if (time > latest) {
+      latest = time;
+      newest = item;
+    }
+  }
+  const actor = newest.actor.name || '站内消息';
+  const action =
+    newest.kind === 'chat'
+      ? '有新聊天消息'
+      : newest.kind === 'mention'
+        ? actor + '提到了你'
+        : newest.kind === 'private-message'
+          ? actor + '发来了私信'
+          : newest.kind === 'reply'
+            ? actor + '发表了回复'
+            : actor + '有新互动';
   return {
     title: sourceCatalog[source].label,
-    body: `${latest.kind === 'chat' ? '' : latest.actor.name}${action}${extra}`,
-    data: { source }
+    body: action + (items.length > 1 ? '，另有 ' + (items.length - 1) + ' 条新互动' : '')
   };
 }
 
+export function notificationIdentifiersForIdentity(source: NotificationSource, identityKey: string) {
+  const base = 'wz-message-' + source + '-' + encodeURIComponent(identityKey);
+  return [base, base + '-a', base + '-b'];
+}
 type NotificationDigest = ReturnType<typeof buildSourceNotificationDigest>;
-
 interface NotificationWorkerAccess {
   fetcher: Fetcher;
   identityKey: string;
   userId: string;
   signal?: AbortSignal;
 }
-
 export interface NotificationWorkerDependencies<Access extends NotificationWorkerAccess = NotificationWorkerAccess> {
   sources: readonly NotificationSource[];
-  // null suspends the job without authorizing removal of a previously delivered digest.
   sourceAllowed(source: NotificationSource): boolean | null | Promise<boolean | null>;
-  privateAccessAllowed(source: NotificationSource, identityKey: string): boolean | Promise<boolean>;
+  candidateCurrent(source: NotificationSource, identityKey: string): boolean | Promise<boolean>;
   network: {
     restoreProxy(): Promise<void>;
     probeAccess(
@@ -107,6 +113,7 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
   };
   chat?: {
     reader: ChatDeliveryReader<Access>;
+    foregroundDirectory?: ChatDirectory;
     remember(
       scope: NotificationDeliveryScope,
       work: readonly ChatWork[],
@@ -123,7 +130,11 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
       fields: NotificationDeliveryScanFields,
       delivery?: NotificationDeliveryCommit,
       assertCurrent?: () => Promise<unknown>
-    ): Promise<{ committed: boolean; newIds: string[]; rollback(): Promise<unknown> }>;
+    ): Promise<{
+      committed: boolean;
+      newIds: string[];
+      rollback(): Promise<unknown>;
+    }>;
     clearForContentDisable(source: NotificationSource, guard: NotificationContentDisableGuard): Promise<unknown>;
   };
   system: {
@@ -146,565 +157,403 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
   flow?: 'foreground' | 'background';
   foregroundRows?(source: NotificationSource): readonly NotificationDeliveryRow[] | undefined;
   parentTrace?: DiagnosticTrace;
-  // Foreground scheduling stays occupied until native cleanup and commits release their identity lanes.
   captureDeliverySettlement?(settlement: Promise<void>): void;
-  now?: () => Date;
 }
 
-const deliverableKinds = new Set(['mention', 'reply', 'private-message']);
-const CHAT_SCAN_MAX_MS = 12_000;
-const DELIVERY_RESERVE_MS = 10_000;
-const deliveries = createKeyedSerialRunner<string>();
-
-function projectDeliveryRow(item: ForumNotification): NotificationDeliveryRow {
-  const { target } = item;
-  if (target.type === 'chat-channel') return { ...item, chatTargetKind: 'channel', chatChannelId: target.channelId };
-  if (target.type === 'chat-thread')
-    return { ...item, chatTargetKind: 'thread', chatChannelId: target.channelId, chatThreadId: target.threadId };
-  return item;
-}
-
-function unreadInteractions(rows: Iterable<NotificationDeliveryRow>) {
-  const scanned: NotificationDeliveryRow[] = [];
-  const scannedIds: string[] = [];
-  for (const item of rows) {
-    if (!item.unread || item.chatNotification || item.chatMessageId || item.chatTargetKind) continue;
-    if (!deliverableKinds.has(item.kind)) continue;
-    scanned.push(item);
-    scannedIds.push(item.id);
+class Retired extends Error {}
+class BadPage extends Error {
+  constructor(readonly reason: 'parse_empty' | 'invalid_response') {
+    super(reason);
   }
-  return { scanned, scannedIds };
 }
 
-function deliveryStateChanged(source: NotificationSource) {
-  return Object.assign(new Error('消息投递状态已变化'), { reason: 'private-access-stale', source });
+function asRow(item: ForumNotification): NotificationDeliveryRow {
+  const {
+    id,
+    source,
+    kind,
+    actor: { name },
+    createdAt,
+    unread,
+    chatMessageId,
+    chatNotification,
+    target
+  } = item;
+  const row = { id, source, kind, actor: { name }, createdAt, unread, chatMessageId, chatNotification };
+  switch (target.type) {
+    case 'chat-thread':
+      return { ...row, chatTargetKind: 'thread', chatChannelId: target.channelId, chatThreadId: target.threadId };
+    case 'chat-channel':
+      return { ...row, chatTargetKind: 'channel', chatChannelId: target.channelId };
+    default:
+      return row;
+  }
 }
 
-function deliveryFailureReason(error: unknown) {
-  return error && typeof error === 'object' && 'reason' in error ? error.reason : undefined;
+function splitInbox(rows: readonly NotificationDeliveryRow[], window: ChatNotificationWindow) {
+  const seen = new Set<string>();
+  const chat: NotificationDeliveryRow[] = [];
+  const ordinary: NotificationDeliveryRow[] = [];
+  for (const item of rows) {
+    if (item.chatNotification || item.chatTargetKind || item.kind === 'chat') chat.push(item);
+    else if (
+      !seen.has(item.id) &&
+      item.unread &&
+      (item.kind === 'mention' || item.kind === 'reply' || item.kind === 'private-message')
+    )
+      ordinary.push(item);
+    seen.add(item.id);
+  }
+  return { ordinary, chat, window };
 }
 
-async function scanNotificationChats<Access extends NotificationWorkerAccess>({
-  items,
-  window,
-  sourceState,
-  reader,
-  access,
-  deadline,
-  remember,
-  hintPartial
-}: {
-  items: readonly NotificationDeliveryRow[];
-  window: ChatNotificationWindow;
-  sourceState: NotificationState['sources'][NotificationSource];
-  reader: ChatDeliveryReader<Access>;
-  access: Access;
-  deadline: ReturnType<typeof createNotificationWorkerDeadline>;
-  remember(work: readonly ChatWork[]): Promise<unknown>;
-  hintPartial: (reason: DiagnosticFields['reason']) => void;
-}) {
-  const previous = sourceState.chat;
-  if (!canObserveChat(previous, window)) return undefined;
-  const startedAt = performance.now();
-  const budget = Math.min(CHAT_SCAN_MAX_MS, deadline.remainingMs() - DELIVERY_RESERVE_MS);
+function newestTimestamp(rows: readonly NotificationDeliveryRow[]) {
+  let newest: number | undefined;
+  for (const { createdAt } of rows) {
+    if (!createdAt || !createdAt.endsWith('Z')) continue;
+    const time = Date.parse(createdAt);
+    if (Number.isFinite(time) && createdAt.slice(0, 10) === new Date(time).toISOString().slice(0, 10))
+      newest = Math.max(time, newest ?? time);
+  }
+  return newest;
+}
+
+async function scanInbox<A extends NotificationWorkerAccess>(
+  deps: NotificationWorkerDependencies<A>,
+  site: NotificationSource,
+  access: A,
+  deadline: Deadline,
+  assertCurrent: () => Promise<void>
+) {
+  const pushed = deps.flow === 'foreground' ? deps.foregroundRows?.(site) : undefined;
+  if (pushed)
+    return splitInbox(
+      pushed.slice(0, scanLimit),
+      pushed.length >= scanLimit
+        ? { kind: 'truncated', firstPageTimeMs: newestTimestamp(pushed) }
+        : { kind: 'complete' }
+    );
+  const rows: NotificationDeliveryRow[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let firstPageTimeMs: number | undefined;
+  while (true) {
+    await assertCurrent();
+    const page = await deadline.before(
+      deps.network.listPage(site, access, deadline.signal, cursor, scanLimit - rows.length)
+    );
+    if (page.quality !== 'complete') throw new BadPage(page.quality === 'invalid' ? 'parse_empty' : 'invalid_response');
+    if (cursor === undefined) firstPageTimeMs = page.responseDateMs ?? newestTimestamp(page.items);
+    const left = scanLimit - rows.length;
+    rows.push(...page.items.slice(0, left).map(asRow));
+    if (page.items.length > left || (page.hasMore && rows.length === scanLimit))
+      return splitInbox(rows, { kind: 'truncated', firstPageTimeMs });
+    if (!page.hasMore) return splitInbox(rows, { kind: 'complete', firstPageTimeMs });
+    if (!page.cursor || seen.has(page.cursor)) throw new BadPage('invalid_response');
+    cursor = page.cursor;
+    seen.add(cursor);
+  }
+}
+
+// Chat history is optional. Reserve time for exact thread confirmation and committing ordinary notifications.
+async function chatWindow<T>(deadline: Deadline, reserve: number, read: (signal: AbortSignal) => Promise<T>) {
+  const duration = deadline.remainingMs() - reserve;
+  if (duration <= 0) return;
+  const controller = new AbortController();
+  const canceled = new Promise<undefined>((resolve) =>
+    controller.signal.addEventListener('abort', () => resolve(undefined), { once: true })
+  );
+  const timer = setTimeout(() => controller.abort(), duration);
+  try {
+    return await Promise.race([canceled, read(controller.signal)]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+async function collectChat<A extends NotificationWorkerAccess>(
+  chat: NonNullable<NotificationWorkerDependencies<A>['chat']>,
+  access: A,
+  scope: NotificationDeliveryScope,
+  previous: SourceState,
+  inbox: ReturnType<typeof splitInbox>,
+  deadline: Deadline,
+  assertCurrent: () => Promise<void>,
+  trace: DiagnosticTrace
+) {
   const channels = new Map<string, ChatChannelHistory>();
   const tails = new Map<string, ChatThreadTail>();
   const confirmations = new Map<number, ChatThreadConfirmation>();
-  const observations: ChatDeliveryObservation = { window, notifications: items, channels, tails, confirmations };
-  const known = new Set(sourceState.deliveredIds);
-  const mayConfirm = previous && (previous.pending.length || items.some((item) => item.chatTargetKind === 'thread'));
-  const reserved =
-    budget >= 2 && mayConfirm && decideChatDelivery(previous, observations, known).toConfirm.length
-      ? Math.min(2_000, Math.floor(budget / 2))
-      : 0;
-  const reportFailure = (error: unknown) => {
-    if (deadline.signal.aborted) throw deadline.error;
-    hintPartial(normalizeDiagnosticReason(error));
+  const { reader } = chat;
+  const window = inbox.window;
+  const notifications = inbox.chat;
+  const optional = async <T>(action: () => Promise<T>) => {
+    try {
+      return await action();
+    } catch (error) {
+      if (error instanceof Retired || error === deadline.error) throw error;
+      hintDiagnosticOutcome(trace, 'partial', { reason: normalizeDiagnosticReason(error) });
+    }
   };
-
-  if (items.some((item) => item.unread && item.chatNotification && !chatApiId(item.chatMessageId))) {
-    hintPartial('invalid_response');
-  }
-  if (budget - reserved < 1) hintPartial('timeout');
-  else {
-    await withAbortableTimeout(
-      async (signal) => {
-        const scanAccess = { ...access, signal };
-        const directory = await reader.readDirectory(scanAccess);
-        if (signal.aborted) return;
-        observations.directory = directory;
-        const requests = planChatReads(previous, directory);
-        const tasks = [
-          ...requests.channels.map(
-            (request) => () =>
-              reader.readChannel(request, scanAccess, (result) => {
-                if (!signal.aborted) channels.set(request.channelId, result);
-              })
-          ),
-          ...requests.threads.map(
-            (request) => () =>
-              reader.readThreadTail(request, scanAccess, (result) => {
-                if (!signal.aborted) tails.set(request.channelId + ':' + request.threadId, result);
-              })
-          )
-        ];
-        for (let start = 0; start < tasks.length && !signal.aborted; start += 4) {
-          await Promise.all(
-            tasks.slice(start, start + 4).map((read) =>
-              read().catch((error: unknown) => {
-                if (!signal.aborted) reportFailure(error);
-              })
-            )
-          );
-        }
-      },
-      { signal: deadline.signal, timeoutMs: budget - reserved }
-    ).catch(reportFailure);
-  }
-
-  const scan = prepareChatDelivery(observations);
-  const { work, toConfirm, overflow } = decideChatDelivery(previous, scan, known);
-  if (overflow) hintPartial('busy');
-  if (work.length) await remember(work);
-  if (!toConfirm.length) return scan;
-
-  const remaining = Math.min(
-    CHAT_SCAN_MAX_MS - (performance.now() - startedAt),
-    deadline.remainingMs() - DELIVERY_RESERVE_MS
-  );
-  if (remaining < 1) {
-    hintPartial('timeout');
-    return scan;
-  }
-  await withAbortableTimeout(
-    async (signal) => {
-      for (let start = 0; start < toConfirm.length && !signal.aborted; start += 4) {
-        await Promise.all(
-          toConfirm.slice(start, start + 4).map(async (target) => {
-            try {
-              const confirmed = await reader.confirmThread(target, { ...access, signal });
-              if (!signal.aborted) confirmations.set(target.messageId, confirmed);
-            } catch (error) {
-              if (!signal.aborted) reportFailure(error);
-            }
+  if (!canObserveChat(previous.chat, window)) return;
+  const directory =
+    chat.foregroundDirectory ??
+    (await optional(() => chatWindow(deadline, 5000, (signal) => reader.readDirectory({ ...access, signal }))));
+  if (directory) {
+    const { channels: requests, threads } = planChatReads(previous.chat, directory);
+    await chatWindow(deadline, 12000, async (signal) => {
+      const probe = { ...access, signal };
+      const history = requests.slice(0, scanLimit).map(
+        (request) => () =>
+          reader.readChannel(request, probe, (result) => {
+            if (!signal.aborted) channels.set(request.channelId, result);
           })
-        );
+      );
+      const replies = threads.slice(0, scanLimit).map(
+        (request) => () =>
+          reader.readThreadTail(request, probe, (result) => {
+            if (!signal.aborted) tails.set(request.channelId + ':' + request.threadId, result);
+          })
+      );
+      const queue = [...replies, ...history].values();
+      const drain = async () => {
+        for (const read of queue) {
+          if (signal.aborted) return;
+          await optional(read);
+        }
+      };
+      await Promise.all([drain(), drain(), drain()]);
+    });
+  }
+  await assertCurrent();
+  const observed = prepareChatDelivery({ window, notifications, directory, channels, tails, confirmations });
+  const { toConfirm, work, overflow } = decideChatDelivery(previous.chat, observed, new Set(previous.deliveredIds));
+  if (work.length) await chat.remember(scope, work, assertCurrent);
+  if (overflow || notifications.some((item) => item.chatNotification && !item.chatMessageId))
+    hintDiagnosticOutcome(trace, 'partial', { reason: 'invalid_response' });
+  if (toConfirm.length)
+    await chatWindow(deadline, 5000, async (signal) => {
+      for (const target of toConfirm.slice(0, scanLimit)) {
+        if (signal.aborted) return;
+        const found = await optional(() => reader.confirmThread(target, { ...access, signal }));
+        if (found && !signal.aborted) confirmations.set(target.messageId, found);
       }
-    },
-    { signal: deadline.signal, timeoutMs: remaining }
-  ).catch(reportFailure);
-  return scan;
+    });
+  return observed;
 }
 
-function notificationIdentifierForIdentity(source: NotificationSource, identityKey: string) {
-  return `wz-message-${source}-${encodeURIComponent(identityKey)}`;
-}
+type LedgerChange = { staged?: string; receipt?: { rollback(): Promise<unknown> } };
 
-export function notificationIdentifiersForIdentity(source: NotificationSource, identityKey: string) {
-  const base = notificationIdentifierForIdentity(source, identityKey);
-  return [base, `${base}-a`, `${base}-b`];
-}
-
-function stagingNotificationIdentifier(
-  source: NotificationSource,
-  identityKey: string,
-  previousIdentifier: string | undefined
+async function replaceDigest<A extends NotificationWorkerAccess>(
+  deps: NotificationWorkerDependencies<A>,
+  site: NotificationSource,
+  scope: NotificationDeliveryScope,
+  rows: NotificationDeliveryRow[],
+  fields: NotificationDeliveryScanFields,
+  previous: SourceState,
+  trace: DiagnosticTrace,
+  deadline: Deadline,
+  assertCurrent: () => Promise<void>,
+  validateCommit: () => Promise<void>
 ) {
-  const [, first, second] = notificationIdentifiersForIdentity(source, identityKey);
-  return previousIdentifier === first ? second! : first!;
-}
-
-export async function runNotificationBackgroundWorker<Access extends NotificationWorkerAccess>(
-  dependencies: NotificationWorkerDependencies<Access>
-) {
-  const roundTrace = beginDiagnosticTrace('source', 'notification-worker', {
-    flow: dependencies.flow || 'background',
-    ...(dependencies.parentTrace ? { parentTraceId: dependencies.parentTrace.traceId } : {}),
-    count: dependencies.sources.length
-  });
-  let roundState: DiagnosticFields['state'] = 'proxy-restore';
-  let roundReason: DiagnosticFields['reason'];
-  const finishRound = <
-    T extends { status: 'success' | 'failed'; delivered: number; failedSources: number; reason?: string }
-  >(
-    result: T
+  const { system, store } = deps;
+  const ids = rows.map((row) => row.id);
+  const { newIds, chatRows } = advanceNotificationDelivery(previous, scope.identityKey, ids, fields);
+  const candidates = new Set(newIds);
+  const digestRows = [...rows, ...chatRows].filter((row) => candidates.has(row.id));
+  const previousIdentifier = previous.notificationIdentifier;
+  const change: LedgerChange = {};
+  const stage = async <T>(
+    phase: 'apply' | 'persist' | 'rollback',
+    state: DiagnosticFields['state'],
+    task: () => Promise<T>
   ) => {
-    finishDiagnosticTrace(
-      roundTrace,
-      result.status === 'failed'
-        ? 'failure'
-        : roundReason === 'permission_denied'
-          ? 'blocked'
-          : result.failedSources
-            ? 'partial'
-            : result.delivered
-              ? 'success'
-              : 'noop',
-      {
-        state: roundState,
-        delivered: result.delivered,
-        failedSources: result.failedSources,
-        ...(result.reason === 'deadline' ? { reason: 'timeout' as const } : roundReason ? { reason: roundReason } : {})
-      }
-    );
-    return result;
-  };
-  const deadline = dependencies.deadline ?? createNotificationWorkerDeadline(dependencies.deadlineMs);
-  const deadlineError = deadline.error;
-  const beforeDeadline = deadline.before;
-  const loadState = () => dependencies.store.load();
-  const sourceAllowed = (source: NotificationSource) =>
-    beforeDeadline(Promise.resolve(dependencies.sourceAllowed(source)));
-  const assertSourceCurrent = async (source: NotificationSource) => {
-    if (deadline.signal.aborted) throw deadlineError;
-    const allowed = await sourceAllowed(source);
-    if (allowed === null) throw deliveryStateChanged(source);
-    if (!allowed) {
-      throw Object.assign(new Error('内容源已停用'), { reason: 'source-disabled', source });
+    try {
+      const value = await task();
+      markDiagnosticStage(trace, phase, { state, result: 'success' });
+      return value;
+    } catch (error) {
+      markDiagnosticStage(trace, phase, { state, result: 'failure', reason: normalizeDiagnosticReason(error) });
+      throw error;
     }
-    if (deadline.signal.aborted) throw deadlineError;
-  };
-  const assertPrivateAccessCurrent = async (
-    source: NotificationSource,
-    scope: NotificationDeliveryScope,
-    load = loadState
-  ) => {
-    await assertSourceCurrent(source);
-    const latestState = await beforeDeadline(load());
-    const callerAllows = await beforeDeadline(
-      Promise.resolve(dependencies.privateAccessAllowed(source, scope.identityKey))
-    );
-    await assertSourceCurrent(source);
-    if (!notificationDeliveryAllowed(latestState, source, scope) || !callerAllows) {
-      throw Object.assign(new Error('消息私有访问状态已变化'), {
-        reason: 'private-access-stale',
-        source
-      });
-    }
-    return latestState;
   };
   try {
-    try {
-      markDiagnosticStage(roundTrace, 'guard', { state: roundState });
-      await beforeDeadline(dependencies.network.restoreProxy());
-      if (deadline.signal.aborted) throw deadlineError;
-      roundState = 'permission-check';
-      markDiagnosticStage(roundTrace, 'guard', { state: roundState });
-      if (!(await beforeDeadline(dependencies.system.permissionGranted()))) {
-        roundReason = 'permission_denied';
-        return finishRound({ status: 'success' as const, delivered: 0, failedSources: 0, timedOut: false });
-      }
-    } catch (error) {
-      if (error === deadlineError) throw error;
-      roundReason = normalizeDiagnosticReason(error);
-      return finishRound({
-        status: 'failed' as const,
-        reason: roundState === 'proxy-restore' ? ('proxy' as const) : ('permission' as const),
-        delivered: 0,
-        failedSources: 0
-      });
+    let delivery: NotificationDeliveryCommit | undefined;
+    if (digestRows.length) {
+      const [, a, b] = notificationIdentifiersForIdentity(site, scope.identityKey);
+      const next = (a === previousIdentifier ? b : a)!;
+      change.staged = next;
+      const digest = buildSourceNotificationDigest(site, digestRows);
+      change.staged = await stage('apply', 'present', () => system.presentDigest(site, digest, next, assertCurrent));
+      delivery = { expectedNewIds: newIds, previousIdentifier, notificationIdentifier: change.staged };
     }
-    roundState = 'state-load';
-    markDiagnosticStage(roundTrace, 'persist', { state: roundState });
-    const state = await beforeDeadline(loadState());
-    if (!state.globalEnabled) {
-      roundState = 'global-disabled';
-      return finishRound({ status: 'success' as const, delivered: 0, failedSources: 0, timedOut: false });
-    }
-    const enabledSources = dependencies.sources.flatMap((source) => {
-      const scope = readNotificationDeliveryScope(state, source);
-      return scope ? [{ source, scope }] : [];
-    });
-    roundState = enabledSources.length ? 'applying' : 'no-enabled-sources';
-    markDiagnosticStage(roundTrace, 'guard', { state: roundState, count: enabledSources.length });
-    let delivered = 0;
-    const settlement = Promise.allSettled(
-      enabledSources.map(({ source, scope }) =>
-        deliveries.run(`${source}\u0000${scope.identityKey}`, async () => {
-          const trace = beginDiagnosticTrace('source', 'notification-delivery', {
-            source,
-            parentTraceId: roundTrace.traceId,
-            flow: dependencies.flow || 'background'
-          });
-          const hintParseOutcome = (outcome: 'partial' | 'failure', reason: DiagnosticFields['reason']) => {
-            hintDiagnosticOutcome(trace, outcome, { reason });
-            hintDiagnosticOutcome(roundTrace, outcome, { reason });
-            if (dependencies.parentTrace) hintDiagnosticOutcome(dependencies.parentTrace, outcome, { reason });
-          };
-          const step = async <T>(
-            phase: Parameters<typeof markDiagnosticStage>[1],
-            state: DiagnosticFields['state'],
-            run: () => Promise<T>
-          ) => {
-            markDiagnosticStage(trace, phase, { source, state, isPending: true });
-            try {
-              const result = await run();
-              markDiagnosticStage(trace, phase, { source, state, result: 'success', isPending: false });
-              return result;
-            } catch (error) {
-              markDiagnosticStage(trace, phase, {
-                source,
-                state,
-                result: 'failure',
-                isPending: false,
-                reason: normalizeDiagnosticReason(error)
-              });
-              throw error;
-            }
-          };
-          const { identityKey: capturedIdentityKey } = scope;
-          const loadGuard = dependencies.store.createGuardReader?.();
-          // Keep the guard snapshot private. Consumers and callbacks always get a separate, fresh state.
-          const assertCurrent = () => assertPrivateAccessCurrent(source, scope, loadGuard);
-          const readCurrentState = () => assertPrivateAccessCurrent(source, scope);
-          const guardRead = async () => {
-            await assertCurrent();
-          };
-          try {
-            const currentState = await readCurrentState();
-            // The caller deadline is bounded; started mutations keep the lane until they settle.
-            await step('apply', 'reconcile', () =>
-              dependencies.system.reconcileDigests(
-                source,
-                capturedIdentityKey,
-                currentState.sources[source].notificationIdentifier
-              )
-            );
-            await assertCurrent();
-            const access = await step('credential', 'probe-access', () =>
-              beforeDeadline(dependencies.network.probeAccess(source, deadline.signal, guardRead))
-            );
-            if (
-              !access ||
-              access.identityKey !== capturedIdentityKey ||
-              access.identityKey !== `${source}:${access.userId}`
-            ) {
-              finishDiagnosticTrace(trace, 'blocked', { source, reason: 'not_ready' });
-              return;
-            }
-            const diagnosticAccess = {
-              ...access,
-              fetcher: withFetchGuard(withDiagnosticFetcher(trace, access.fetcher), guardRead),
-              signal: deadline.signal
-            };
-            // Foreground rows and each network page need a fresh check immediately before the read.
-            if (dependencies.foregroundRows) await assertCurrent();
-            const foregroundWindow = dependencies.foregroundRows?.(source);
-            const foregroundRows = foregroundWindow?.slice(0, NOTIFICATION_DELIVERY_ROW_LIMIT);
-            const fetchedRows: NotificationDeliveryRow[] = [];
-            const seenCursors = new Set<string>();
-            let notificationSnapshotMs =
-              source === 'linuxdo' && foregroundRows
-                ? maxDefined(...foregroundRows.map((item) => Date.parse(item.createdAt ?? '')))
-                : undefined;
-            let droppedRowsByLimit = false;
-            let lastPageHasMore = false;
-            let cursor: string | null | undefined;
-            while (!foregroundRows && fetchedRows.length < NOTIFICATION_DELIVERY_ROW_LIMIT) {
-              await assertCurrent();
-              const observeSnapshot = source === 'linuxdo' && cursor === undefined;
-              const page = await beforeDeadline(
-                dependencies.network.listPage(
-                  source,
-                  diagnosticAccess,
-                  deadline.signal,
-                  cursor,
-                  NOTIFICATION_DELIVERY_ROW_LIMIT
-                )
-              );
-              const summary = sourceDiagnosticSummary(page);
-              markDiagnosticStage(trace, 'parse', {
-                source,
-                ...summary,
-                itemCount: page.items.length,
-                hasMore: page.hasMore,
-                hasNextCursor: Boolean(page.cursor),
-                hasRepeatedCursor: Boolean(page.hasMore && page.cursor && seenCursors.has(page.cursor))
-              });
-              const invalidCursor = page.hasMore && (!page.cursor || seenCursors.has(page.cursor));
-              const qualityError = notificationPageError(invalidCursor ? 'partial' : page.quality);
-              if (qualityError) {
-                hintParseOutcome(
-                  page.quality === 'invalid' ? 'failure' : 'partial',
-                  page.quality === 'invalid' ? 'parse_empty' : 'invalid_response'
-                );
-                throw qualityError;
-              }
-              await assertCurrent();
-              const remaining = NOTIFICATION_DELIVERY_ROW_LIMIT - fetchedRows.length;
-              if (page.items.length > remaining) droppedRowsByLimit = true;
-              lastPageHasMore = page.hasMore;
-              const pageRows = page.items.slice(0, remaining);
-              if (observeSnapshot) {
-                notificationSnapshotMs =
-                  page.responseDateMs ?? maxDefined(...pageRows.map((item) => Date.parse(item.createdAt ?? '')));
-              }
-              for (const item of pageRows) fetchedRows.push(projectDeliveryRow(item));
-              const nextCursor = page.hasMore ? page.cursor : null;
-              if (!nextCursor || seenCursors.has(nextCursor)) break;
-              seenCursors.add(nextCursor);
-              cursor = nextCursor;
-            }
-            const rawItems = foregroundRows ?? fetchedRows;
-            const uniqueItems = new Map<string, NotificationDeliveryRow>();
-            for (const item of rawItems) {
-              const key = `${item.source}:${item.id}`;
-              if (!uniqueItems.has(key)) uniqueItems.set(key, item);
-            }
-            const chat = source === 'linuxdo' ? dependencies.chat : undefined;
-            const notificationsTruncated =
-              (foregroundWindow?.length ?? 0) > NOTIFICATION_DELIVERY_ROW_LIMIT ||
-              droppedRowsByLimit ||
-              lastPageHasMore;
-            const window: ChatNotificationWindow = notificationsTruncated
-              ? { kind: 'truncated', firstPageTimeMs: notificationSnapshotMs }
-              : { kind: 'complete', firstPageTimeMs: notificationSnapshotMs };
-            const chatObservation = chat
-              ? await scanNotificationChats({
-                  items: rawItems,
-                  window,
-                  sourceState: (await readCurrentState()).sources[source],
-                  reader: chat.reader,
-                  access: diagnosticAccess,
-                  deadline,
-                  remember: (work) => step('persist', 'applying', () => chat.remember(scope, work, readCurrentState)),
-                  hintPartial: (reason) => hintParseOutcome('partial', reason)
-                })
-              : undefined;
-            const latestState = await readCurrentState();
-            const { scanned, scannedIds } = unreadInteractions(uniqueItems.values());
-            const fields: NotificationDeliveryScanFields = {
-              lastSuccessAt: (dependencies.now?.() || new Date()).toISOString(),
-              ...(chatObservation ? { chat: chatObservation } : {})
-            };
-            const latestSourceState = latestState.sources[source];
-            const preview = advanceNotificationDelivery(latestSourceState, access.identityKey, scannedIds, fields);
-            if (!preview.newIds.length) {
-              const recorded = await step('persist', 'applying', () =>
-                dependencies.store.record(source, scope, scannedIds, fields, undefined, readCurrentState)
-              );
-              if (!recorded.committed) throw deliveryStateChanged(source);
-              finishDiagnosticTrace(trace, 'success', { source, itemCount: uniqueItems.size, count: 0 });
-              return;
-            }
-            const newIds = new Set(preview.newIds);
-            const newItems = scanned.filter((item) => newIds.has(item.id));
-            newItems.push(...preview.chatRows);
-            const previousIdentifier = latestSourceState.notificationIdentifier;
-            const plan = { previousIdentifier, expectedNewIds: preview.newIds };
-            const attempt = createNotificationDeliveryAttempt(
-              stagingNotificationIdentifier(source, access.identityKey, previousIdentifier)
-            );
-            try {
-              attempt.presented(
-                await step('apply', 'present', () =>
-                  dependencies.system.presentDigest(
-                    source,
-                    buildSourceNotificationDigest(source, newItems),
-                    attempt.identifier,
-                    async () => {
-                      await assertCurrent();
-                      const current = await beforeDeadline(loadState());
-                      const advanced = advanceNotificationDelivery(
-                        current.sources[source],
-                        access.identityKey,
-                        scannedIds,
-                        fields
-                      );
-                      if (
-                        !notificationDeliveryAllowed(current, source, scope) ||
-                        !notificationDeliveryPlanMatches(advanced, plan)
-                      ) {
-                        throw deliveryStateChanged(source);
-                      }
-                    }
-                  )
-                )
-              );
-              await assertCurrent();
-              attempt.recording();
-              const recorded = await step('persist', 'applying', () =>
-                dependencies.store.record(source, scope, scannedIds, fields, {
-                  ...plan,
-                  notificationIdentifier: attempt.identifier
-                })
-              );
-              if (!recorded.committed) throw deliveryStateChanged(source);
-              attempt.recorded(recorded.rollback);
-              await assertCurrent();
-              if (previousIdentifier && previousIdentifier !== attempt.identifier) {
-                await step('apply', 'dismiss-previous', () => dependencies.system.dismissDigest(previousIdentifier));
-              }
-              delivered += newItems.length;
-              finishDiagnosticTrace(trace, 'success', { source, itemCount: uniqueItems.size, count: newItems.length });
-            } catch (error) {
-              markDiagnosticStage(trace, 'guard', {
-                source,
-                result: 'failure',
-                reason: normalizeDiagnosticReason(error),
-                isCommitted: attempt.committed
-              });
-              const compensation = attempt.compensation(error === deadlineError);
-              if (compensation.kind === 'retain') throw error;
-              if (compensation.kind === 'rollback') {
-                await step('rollback', 'rollback-delivery', compensation.rollback).catch(() => undefined);
-                // A failed replacement cleanup may leave this digest as the only durable receipt for the new rows.
-                const cause = deliveryFailureReason(error);
-                if (cause !== 'private-access-stale' && cause !== 'source-disabled') {
-                  const permitted = await beforeDeadline(dependencies.system.permissionGranted()).catch(() => false);
-                  const current = permitted ? await readCurrentState().catch(() => null) : null;
-                  if (current?.sources[source].notificationIdentifier === attempt.identifier) throw error;
-                }
-              }
-              await step('rollback', 'dismiss-staged', () =>
-                dependencies.system.dismissDigest(attempt.identifier)
-              ).catch(() => undefined);
-              if (compensation.kind === 'rollback' && deliveryFailureReason(error) === 'source-disabled') {
-                await step('rollback', 'clear-disabled-source', () =>
-                  dependencies.store.clearForContentDisable(source, {
-                    ...scope,
-                    sourceStillDisabled: async () => (await sourceAllowed(source)) === false
-                  })
-                ).catch(() => undefined);
-              }
-              throw error;
-            }
-          } catch (error) {
-            if (deliveryFailureReason(error) === 'private-access-stale') {
-              finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
-              return;
-            }
-            const reason = normalizeDiagnosticReason(error);
-            if (reason === 'source_disabled') {
-              finishDiagnosticTrace(trace, 'stale', { source, reason });
-              return;
-            }
-            const blocked = ['login_required', 'permission_denied', 'verification_required'].includes(reason);
-            finishDiagnosticTrace(trace, reason === 'canceled' ? 'canceled' : blocked ? 'blocked' : 'failure', {
-              source,
-              reason
-            });
-            throw error;
-          }
-        })
-      )
+    await assertCurrent();
+    const receipt = await stage('persist', 'persisted', () =>
+      store.record(site, scope, ids, fields, delivery, delivery ? undefined : validateCommit)
     );
-    dependencies.captureDeliverySettlement?.(settlement.then(() => undefined));
-    const settled = await beforeDeadline(settlement);
-    if (deadline.signal.aborted) throw deadlineError;
-    return finishRound({
-      status: 'success' as const,
-      delivered,
-      failedSources: settled.filter((result) => result.status === 'rejected').length,
-      timedOut: false
-    });
+    if (!receipt.committed) throw new Retired();
+    change.receipt = receipt;
+    await assertCurrent();
+    if (delivery && previousIdentifier && previousIdentifier !== change.staged)
+      await stage('apply', 'dismiss-previous', () => system.dismissDigest(previousIdentifier));
+    return receipt.newIds.length;
   } catch (error) {
-    if (error === deadlineError) {
-      return finishRound({ status: 'failed' as const, reason: 'deadline' as const, delivered: 0, failedSources: 0 });
+    // A successful late commit belongs to the next reconciliation, even if this run can no longer inspect it.
+    if (change.receipt && deadline.signal.aborted) throw error;
+    if (change.receipt) {
+      const receipt = change.receipt;
+      try {
+        await stage('rollback', 'rollback-delivery', () => receipt.rollback());
+      } catch {
+        if (await system.permissionGranted().catch(() => false)) throw error;
+      }
     }
-    finishDiagnosticTrace(roundTrace, 'failure', { state: roundState, reason: normalizeDiagnosticReason(error) });
+    if (change.staged) {
+      const staged = change.staged;
+      await stage('rollback', 'dismiss-staged', () => system.dismissDigest(staged)).catch(() => undefined);
+    }
+    if (change.receipt && (await deps.sourceAllowed(site)) === false) {
+      await stage('rollback', 'clear-disabled-source', () =>
+        store.clearForContentDisable(site, {
+          ...scope,
+          sourceStillDisabled: async () => (await deps.sourceAllowed(site)) === false
+        })
+      );
+    }
     throw error;
+  }
+}
+
+async function deliver<A extends NotificationWorkerAccess>(
+  deps: NotificationWorkerDependencies<A>,
+  site: NotificationSource,
+  scope: NotificationDeliveryScope,
+  trace: DiagnosticTrace,
+  deadline: Deadline
+) {
+  const { network, system, store } = deps;
+  const { identityKey } = scope;
+  const load = store.createGuardReader?.() ?? store.load;
+  const validate = async () => {
+    if (!(await deps.candidateCurrent(site, identityKey))) throw new Retired();
+    const state = await load();
+    if (!notificationDeliveryAllowed(state, site, scope) || (await deps.sourceAllowed(site)) !== true)
+      throw new Retired();
+    return state.sources[site];
+  };
+  const assertCurrent = async () => {
+    if (deadline.signal.aborted) throw deadline.error;
+    await deadline.before(validate());
+  };
+  await assertCurrent();
+  const identity = await deadline.before(network.probeAccess(site, deadline.signal, assertCurrent));
+  if (!identity || identity.identityKey !== identityKey || site + ':' + identity.userId !== identityKey)
+    throw new Retired();
+  const access = {
+    ...identity,
+    signal: deadline.signal,
+    fetcher: async (input: string, init?: RequestInit) => {
+      await assertCurrent();
+      return identity.fetcher(input, init);
+    }
+  };
+  const previous = await deadline.before(validate());
+  await system.reconcileDigests(site, identityKey, previous.notificationIdentifier);
+  await assertCurrent();
+  const inbox = await scanInbox(deps, site, access, deadline, assertCurrent);
+  await assertCurrent();
+  const chat =
+    site === 'linuxdo' && deps.chat
+      ? await collectChat(deps.chat, access, scope, previous, inbox, deadline, assertCurrent, trace)
+      : undefined;
+  const fields = { lastSuccessAt: new Date().toISOString(), chat };
+  const current = await deadline.before(validate());
+  if (!(await deadline.before(system.permissionGranted()))) throw new Retired();
+  return replaceDigest(deps, site, scope, inbox.ordinary, fields, current, trace, deadline, assertCurrent, async () => {
+    await validate();
+  });
+}
+
+// A timed-out worker still owns its account until Android and storage settle.
+const deliveries = createKeyedSerialRunner<string>('after-reaction');
+
+type RoundResult =
+  | { status: 'success'; delivered: number; failedSources: number }
+  | { status: 'failed'; reason: 'permission' | 'proxy' | 'deadline'; delivered: number; failedSources: number };
+
+export async function runNotificationBackgroundWorker<A extends NotificationWorkerAccess>(
+  deps: NotificationWorkerDependencies<A>
+): Promise<RoundResult> {
+  const deadline = deps.deadline ?? createNotificationWorkerDeadline(deps.deadlineMs);
+  const trace = beginDiagnosticTrace('app', 'notification-worker', {
+    parentTraceId: deps.parentTrace?.traceId,
+    flow: deps.flow ?? 'background'
+  });
+  const total = { delivered: 0, failedSources: 0 };
+  const complete = () => ({ status: 'success' as const, ...total });
+  let state: DiagnosticFields['state'] = 'proxy-restore';
+  try {
+    await deadline.before(deps.network.restoreProxy());
+    state = 'permission-check';
+    if (!(await deadline.before(deps.system.permissionGranted()))) {
+      finishDiagnosticTrace(trace, 'blocked', { state, reason: 'permission_denied' });
+      return complete();
+    }
+    state = 'state-load';
+    const initial = await deadline.before(deps.store.load());
+    const eligible = deps.sources.flatMap((site) => {
+      const scope = readNotificationDeliveryScope(initial, site);
+      return scope ? [{ site, scope }] : [];
+    });
+    if (!initial.globalEnabled || !eligible.length) {
+      finishDiagnosticTrace(trace, 'noop', { state: initial.globalEnabled ? 'no-enabled-sources' : 'global-disabled' });
+      return complete();
+    }
+    state = 'active';
+    const jobs = eligible.map(({ site, scope }) =>
+      deliveries.run(scope.identityKey, async () => {
+        const child = beginDiagnosticTrace('source', 'notification-delivery', {
+          source: site,
+          parentTraceId: trace.traceId
+        });
+        try {
+          const delivered = await deliver(deps, site, scope, child, deadline);
+          total.delivered += delivered;
+          finishDiagnosticTrace(child, 'success', { source: site, delivered });
+        } catch (error) {
+          if (error instanceof Retired || error === deadline.error) {
+            finishDiagnosticTrace(child, 'stale', {
+              source: site,
+              reason: error instanceof Retired ? 'stale' : 'timeout'
+            });
+          } else {
+            ++total.failedSources;
+            const reason: DiagnosticReason = error instanceof BadPage ? error.reason : normalizeDiagnosticReason(error);
+            finishDiagnosticTrace(child, 'failure', { source: site, reason });
+            const outcome = reason === 'parse_empty' ? 'failure' : 'partial';
+            hintDiagnosticOutcome(trace, outcome, { reason });
+            if (deps.parentTrace) hintDiagnosticOutcome(deps.parentTrace, outcome, { reason });
+          }
+        }
+      })
+    );
+    const settlement = Promise.all(jobs).then(() => undefined);
+    deps.captureDeliverySettlement?.(settlement);
+    await deadline.before(settlement);
+    finishDiagnosticTrace(trace, 'success', total);
+    return complete();
+  } catch (error) {
+    const timedOut = error === deadline.error || deadline.signal.aborted;
+    finishDiagnosticTrace(trace, 'failure', {
+      ...total,
+      state,
+      reason: timedOut ? 'timeout' : normalizeDiagnosticReason(error)
+    });
+    if (timedOut) return { status: 'failed', reason: 'deadline', ...total };
+    if (state === 'state-load' || state === 'active') throw error;
+    return { status: 'failed', reason: state === 'proxy-restore' ? 'proxy' : 'permission', ...total };
   } finally {
-    if (!dependencies.deadline) deadline.release();
+    if (!deps.deadline) deadline.release();
   }
 }

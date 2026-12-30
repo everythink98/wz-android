@@ -27,9 +27,15 @@ class DiagnosticsModule(context: ReactApplicationContext) : ReactContextBaseJava
   fun recordStartupPhase(phase: String): Boolean = DiagnosticJournal.recordStartupPhase(phase)
 
   @ReactMethod
-  fun snapshot(promise: Promise) {
-    try { DiagnosticJournal.snapshot { promise.resolve(Arguments.makeNativeMap(it)) } }
-    catch (_: Exception) { promise.reject("diagnostic_read_failed", "Diagnostic storage unavailable") }
+  fun snapshot(promise: Promise) = readSnapshot(null, promise)
+
+  @ReactMethod
+  fun networkSnapshot(timeoutMs: Double, promise: Promise) = readSnapshot(timeoutMs, promise)
+
+  private fun readSnapshot(networkTimeoutMs: Double?, promise: Promise) {
+    DiagnosticJournal.snapshot(networkTimeoutMs, { promise.reject(it, "Diagnostic storage unavailable") }) {
+      promise.resolve(Arguments.makeNativeMap(it))
+    }
   }
 }
 

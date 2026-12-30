@@ -55,7 +55,7 @@ function imagesFromHtml(html: string, baseUrl: string) {
 
 const imageMarkup = /img|forum-sticker/i;
 
-export function createNotificationImagePreviewReader(baseUrl: string, exposure: 'copy' | 'readonly' = 'copy') {
+export function createNotificationImagePreviewReader(baseUrl: string) {
   let previous: WeakMap<NotificationMessage, { html: string; images?: ForumImagePreviewDescriptor[] }> | undefined;
   let original: { html: string; images: ForumImagePreviewDescriptor[] } | undefined;
   return (detail: NotificationDetail | undefined) => {
@@ -64,7 +64,7 @@ export function createNotificationImagePreviewReader(baseUrl: string, exposure: 
       original = body && imageMarkup.test(body) ? { html: body, images: imagesFromHtml(body, baseUrl) } : undefined;
     const descriptors: ForumImagePreviewDescriptor[] = [];
     const append = (images?: ForumImagePreviewDescriptor[]) => {
-      if (images) for (const image of images) descriptors.push(exposure === 'readonly' ? image : { ...image });
+      if (images) for (const image of images) descriptors.push(image);
     };
     append(original?.images);
     const messages = detail?.messages ?? [];

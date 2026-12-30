@@ -45,16 +45,14 @@ function accountGateway(
   fetcher: Fetcher,
   options: {
     anonymousFetcher?: Fetcher;
+    getVisibleContentSources?: Parameters<typeof createReadGateway>[0]['getVisibleContentSources'];
     snapshot?: () => SessionRuntimeSnapshot;
     userAgent?: string;
   } = {}
 ) {
   return createReadGateway({
     ...inactiveReadingDependencies(),
-    onSessionExpired: () => undefined,
-    requestAccountRecheck: () => undefined,
-    pendingLinuxDoReadRecheck: () => undefined,
-    getVisibleContentSources: () => sourceValues,
+    getVisibleContentSources: options.getVisibleContentSources ?? (() => sourceValues),
     beforeRequest: async () => undefined,
     fetcher,
     anonymousFetcher: options.anonymousFetcher ?? fetcher,
@@ -187,17 +185,10 @@ describe('managed private account data', () => {
       await proxyReady.promise;
       return nativeFetcher(input, prepareRequestToSend(withNativeForumReadIntent(input, init)));
     };
-    const gateway = createReadGateway({
-      ...inactiveReadingDependencies(),
-      onSessionExpired: () => undefined,
-      requestAccountRecheck: () => undefined,
-      pendingLinuxDoReadRecheck: () => undefined,
-      beforeRequest: async () => undefined,
-      fetcher: networkProxyFetcher,
+    const gateway = accountGateway(networkProxyFetcher, {
       anonymousFetcher: nativeFetcher,
       getVisibleContentSources: () => (sourceEnabled ? ['nodeseek'] : []),
-      nodeSeekUserAgent: () => 'test',
-      readSessionRuntimeSnapshot: () => current
+      snapshot: () => current
     });
     const request =
       currency === 'coin'

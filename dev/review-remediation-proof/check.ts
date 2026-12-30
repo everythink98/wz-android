@@ -1,5 +1,10 @@
 export type ReviewProofCheck = (markStage: (stage: string) => void) => Promise<void>;
 
+export function deferred() {
+  const { promise, resolve: release } = Promise.withResolvers<void>();
+  return { promise, release };
+}
+
 type CheckDetails = { name: string; metrics?: Record<string, unknown> };
 export type ReviewProofCheckResult = CheckDetails &
   (

@@ -2,13 +2,11 @@ type ConversationAutoScrollController = {
   requestFollow: (contentKey: string) => (() => boolean) | null;
   cancelPendingFollow: () => void;
   userScrolled: () => void;
-  viewportChanged: (distanceFromEnd: number) => void;
+  viewportChanged: (distanceFromEnd: number) => boolean;
   reset: () => void;
-  observesViewport: () => boolean;
 };
 
-// A viewport getter can reset observation before the admitted event finishes.
-type ConversationFollowPhase = 'initial-following' | 'initial-reader-controlled' | 'following' | 'reader-controlled';
+type ConversationFollowPhase = 'initial-following' | 'following' | 'reader-controlled';
 
 export function createConversationAutoScrollController(): ConversationAutoScrollController {
   let phase: ConversationFollowPhase = 'initial-following';
@@ -19,7 +17,7 @@ export function createConversationAutoScrollController(): ConversationAutoScroll
 
   return {
     requestFollow(contentKey) {
-      if (!contentKey || (phase !== 'initial-following' && phase !== 'following')) return null;
+      if (!contentKey || phase === 'reader-controlled') return null;
       const request = {};
       pendingFollow = request;
       return () => {
@@ -34,23 +32,15 @@ export function createConversationAutoScrollController(): ConversationAutoScroll
       phase = 'reader-controlled';
     },
     viewportChanged(distanceFromEnd) {
+      if (phase === 'initial-following') return false;
       const away = distanceFromEnd > 80;
       if (away) cancelPendingFollow();
-      const observing = phase === 'following' || phase === 'reader-controlled';
-      phase = away
-        ? observing
-          ? 'reader-controlled'
-          : 'initial-reader-controlled'
-        : observing
-          ? 'following'
-          : 'initial-following';
+      phase = away ? 'reader-controlled' : 'following';
+      return away;
     },
     reset() {
       cancelPendingFollow();
       phase = 'initial-following';
-    },
-    observesViewport() {
-      return phase === 'following' || phase === 'reader-controlled';
     }
   };
 }

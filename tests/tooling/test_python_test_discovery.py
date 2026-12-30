@@ -11,55 +11,41 @@ class PythonTestDiscoveryTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
 
-            def run():
-                return subprocess.run(
+            def run(error=None):
+                result = subprocess.run(
                     [sys.executable, "-B", str(runner), str(root)], capture_output=True, text=True
                 )
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
-            self.assertNotEqual(run().returncode, 0)
-            (root / "test_first.py").write_text(
-                "from pathlib import Path\nimport unittest\nclass First(unittest.TestCase):\n"
-                "    def test_first(self): Path(__file__).with_name('visited').write_text('first', encoding='utf-8')\n",
-                encoding="utf-8"
-            )
-            success = run()
-            self.assertEqual(success.returncode, 0, success.stderr)
-            self.assertEqual((root / "visited").read_text(encoding="utf-8"), "first")
+            run("No Python test files")
+            suite = "import unittest\nclass Cases(unittest.TestCase):\n"
+            (root / "test_first.py").write_text(suite + "    def test_first(self): pass\n", encoding="utf-8")
+            run()
 
-            nested = root / "nested"
-            nested.mkdir()
-            extra = nested / "test_added.py"
-            extra.write_text(
-                "import unittest\nclass Added(unittest.TestCase):\n"
-                "    def test_added(self): self.fail('added case ran')\n", encoding="utf-8"
-            )
-            failure = run()
-            self.assertNotEqual(failure.returncode, 0)
-            self.assertIn("added case ran", failure.stderr)
-
-            extra.write_text("import unittest\n", encoding="utf-8")
-            empty = run()
-            self.assertNotEqual(empty.returncode, 0)
-            self.assertIn(f"No unittest cases discovered in {extra}", empty.stderr)
-
-            extra.write_text(
-                "import unittest\nclass Skipped(unittest.TestCase):\n"
-                "    @classmethod\n    def setUpClass(cls): raise unittest.SkipTest('fixture unavailable')\n"
-                "    def test_setup(self): self.fail('never runs')\n", encoding="utf-8"
-            )
-            skipped = run()
-            self.assertNotEqual(skipped.returncode, 0)
-            self.assertIn(f"No unittest cases ran in {extra}", skipped.stderr)
-
-            extra.write_text(
-                "import unittest\nclass Partial(unittest.TestCase):\n"
-                "    def test_subcases(self):\n"
-                "        with self.subTest(case='optional'): self.skipTest('fixture unavailable')\n"
-                "        with self.subTest(case='portable'): self.assertEqual(__name__, 'nested.test_added')\n",
-                encoding="utf-8"
-            )
-            partial = run()
-            self.assertEqual(partial.returncode, 0, partial.stderr)
+            extra = root / "nested" / "test_added.py"
+            extra.parent.mkdir()
+            for source, error in [
+                ("", f"No unittest cases discovered in {extra}"),
+                ("    def test_added(self): self.fail('added case ran')\n", "added case ran"),
+                (
+                    "    @classmethod\n    def setUpClass(cls): raise unittest.SkipTest('unavailable')\n"
+                    "    def test_setup(self): pass\n",
+                    f"No unittest cases ran in {extra}",
+                ),
+                (
+                    "    def test_subcases(self):\n"
+                    "        with self.subTest(case='optional'): self.skipTest('unavailable')\n"
+                    "        with self.subTest(case='portable'): self.assertEqual(__name__, 'nested.test_added')\n",
+                    None,
+                ),
+            ]:
+                with self.subTest(error=error):
+                    extra.write_text(suite + source if source else "", encoding="utf-8")
+                    run(error)
 
 
 if __name__ == "__main__":

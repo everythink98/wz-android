@@ -1,7 +1,7 @@
 import { nativeHostMocks } from '../nativeHostMocks';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { useState } from 'react';
-import { DeviceEventEmitter, View } from 'react-native';
+import { DeviceEventEmitter, processColor, View } from 'react-native';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { confirmUploadRetry, confirmVideoCompatibility } from '@/ui/composer/UploadFeedback';
@@ -9,18 +9,15 @@ import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
 import { act, fireEvent, render } from '../render';
 import { expectCalledOnce, expectNoCalls } from '../checks';
 
-const mockInputHandle = { blur: jest.fn(), focus: jest.fn(), setSelection: jest.fn() };
+const mockInputHandle = { blur: jest.fn(), setSelection: jest.fn() };
 const originalSetSelection = nativeHostMocks.textInput.setSelection;
-const originalFocus = nativeHostMocks.textInput.focus;
 const originalBlur = nativeHostMocks.textInput.blur;
 beforeAll(() => {
   nativeHostMocks.textInput.setSelection = mockInputHandle.setSelection;
-  nativeHostMocks.textInput.focus = mockInputHandle.focus;
   nativeHostMocks.textInput.blur = mockInputHandle.blur;
 });
 afterAll(() => {
   nativeHostMocks.textInput.setSelection = originalSetSelection;
-  nativeHostMocks.textInput.focus = originalFocus;
   nativeHostMocks.textInput.blur = originalBlur;
 });
 
@@ -145,14 +142,17 @@ describe('Yaohuo reply composer', () => {
   it('uses a translucent text selection with separately visible handles', async () => {
     const view = await render(<Harness />);
     const input = view.getByPlaceholderText('输入回复内容');
-    expect(input.props.selectionColor).not.toBe(input.props.cursorColor);
-    expect(input.props.selectionHandleColor).toBe(input.props.cursorColor);
+    const { selectionColor, selectionHandleColor, cursorColor } = input.props;
+    const alpha = (color: string) => Number(processColor(color)) >>> 24;
+    expect(alpha(selectionColor)).toBeGreaterThan(0);
+    expect(alpha(selectionColor)).toBeLessThan(255);
+    expect(alpha(cursorColor)).toBe(255);
+    expect(alpha(selectionHandleColor)).toBe(255);
   });
 
   it('keeps the input attached until keyboard handoff succeeds', async () => {
     const hidden = Promise.withResolvers<void>();
     const onUploadImage = jest.fn(async () => undefined);
-    mockInputHandle.blur.mockClear();
     const view = await render(
       <YaohuoReplyComposer
         actionBusy={false}
@@ -277,8 +277,8 @@ describe('Yaohuo reply composer', () => {
   });
 
   it.each(['cancel', 'failure'] as const)('preserves message content after an image %s', async (outcome) => {
-    let complete!: (markup: undefined) => void;
-    let fail!: (error: Error) => void;
+    const { promise, resolve: complete, reject: fail } = Promise.withResolvers<undefined>();
+    const upload = jest.fn(() => promise);
     const onContentChange = jest.fn<(value: string) => void>();
     const view = await render(
       <YaohuoReplyComposer
@@ -286,21 +286,17 @@ describe('Yaohuo reply composer', () => {
         actionBusy={false}
         content="保留正文"
         onContentChange={onContentChange}
-        onUploadImage={() =>
-          new Promise<undefined>((resolve, reject) => {
-            complete = resolve;
-            fail = reject;
-          })
-        }
+        onUploadImage={upload}
       />
     );
     await fireEvent.press(view.getByLabelText('图片'));
+    expect(upload).toHaveBeenCalledTimes(1);
     await act(async () => (outcome === 'cancel' ? complete(undefined) : fail(new Error('上传被拒绝'))));
     expect(onContentChange).not.toHaveBeenCalled();
     expect(view.getByLabelText('私信回复内容').props.editable).toBe(true);
     if (outcome === 'failure') expect(view.getByText('上传被拒绝')).toBeTruthy();
   });
-  it.each(['content', 'draft', 'unmount'] as const)(
+  it.each(['content', 'reverted content', 'draft', 'unmount'] as const)(
     'does not open the picker after its %s changes during keyboard handoff',
     async (owner) => {
       const keyboard = Promise.withResolvers<void>();
@@ -318,22 +314,35 @@ describe('Yaohuo reply composer', () => {
       const view = await render(composer('old', '原正文'));
       await fireEvent.press(view.getByLabelText('图片'));
       if (owner === 'unmount') await view.unmount();
-      else
-        await view.rerender(composer(owner === 'draft' ? 'new' : 'old', owner === 'content' ? '改后正文' : '原正文'));
+      else if (owner === 'draft') await view.rerender(composer('new', '原正文'));
+      else {
+        await view.rerender(composer('old', '改后正文'));
+        if (owner === 'reverted content') await view.rerender(composer('old', '原正文'));
+      }
       await act(async () => keyboard.resolve());
       expect(onUploadImage).not.toHaveBeenCalled();
-      if (owner === 'content') expect(view.getByText('正文已变化，请重新选择图片。')).toBeTruthy();
+      if (owner === 'content' || owner === 'reverted content')
+        expect(view.getByText('正文已变化，请重新选择图片。')).toBeTruthy();
     }
   );
 
   it('labels an image upload separately from sending while keeping both actions disabled', async () => {
     const onSubmit = jest.fn();
-    const view = await render(<Harness actionBusy uploadingImage onSubmit={onSubmit} />);
+    const onUploadImage = jest.fn();
+    const actions = { onSubmit, onUploadImage };
+    const view = await render(<Harness {...actions} />);
+    await fireEvent.changeText(view.getByPlaceholderText('输入回复内容'), '待发送正文');
+    expect(view.getByRole('button', { name: '图片' })).toBeEnabled();
+    expect(view.getByRole('button', { name: '发送回复' })).toBeEnabled();
+    await view.rerender(<Harness actionBusy uploadingImage {...actions} />);
     expect(view.queryByText('发送中')).toBeNull();
-    expect(view.getByLabelText('上传中').props.accessibilityState.disabled).toBe(true);
-    await fireEvent.press(view.getByLabelText('上传中'));
-    expect(onSubmit).not.toHaveBeenCalled();
-    await view.rerender(<Harness actionBusy onSubmit={onSubmit} />);
+    for (const name of ['上传中…', '上传中']) {
+      const button = view.getByRole('button', { name });
+      expect(button).toBeDisabled();
+      await fireEvent.press(button);
+    }
+    expectNoCalls(actions);
+    await view.rerender(<Harness actionBusy {...actions} />);
     expect(view.getByLabelText('发送中').props.accessibilityState.disabled).toBe(true);
     expect(view.queryByText('上传中')).toBeNull();
   });
@@ -365,7 +374,7 @@ describe('Yaohuo reply composer', () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps typing current before the parent echoes it through the portal', async () => {
+  it('keeps IME text and native caret current before the portal echoes edits', async () => {
     const onContentChange = jest.fn<(value: string) => void>();
     const composer = (content: string) => (
       <YaohuoReplyComposer actionBusy={false} content={content} onContentChange={onContentChange} />
@@ -373,11 +382,13 @@ describe('Yaohuo reply composer', () => {
     const view = await render(composer('前后'));
     const input = view.getByPlaceholderText('输入回复内容');
     await fireEvent(input, 'selectionChange', { nativeEvent: { selection: { start: 1, end: 1 } } });
-    for (const value of ['前a后', '前ab后', '前abc后', '前ab后']) {
+    for (const value of ['前a后', '前妖后', '前妖火语音后', '前妖火后']) {
       await fireEvent.changeText(input, value);
       expect(input.props.value).toBe(value);
       expect(onContentChange).toHaveBeenLastCalledWith(value);
       expect(input.props.selection).toBeUndefined();
+      const position = value.length - 1;
+      await fireEvent(input, 'selectionChange', { nativeEvent: { selection: { start: position, end: position } } });
       await view.rerender(composer(value));
     }
     expect(mockInputHandle.setSelection).not.toHaveBeenCalled();
@@ -385,23 +396,6 @@ describe('Yaohuo reply composer', () => {
     expect(input.props.value).toBe('');
     await view.rerender(composer('恢复草稿'));
     expect(input.props.value).toBe('恢复草稿');
-  });
-
-  it('leaves the native cursor alone during IME updates', async () => {
-    const view = await render(<Harness />);
-    const input = view.getByPlaceholderText('输入回复内容');
-
-    // IME selection and composing-text events can arrive in either order.
-    await fireEvent(input, 'selectionChange', { nativeEvent: { selection: { start: 1, end: 1 } } });
-    for (const content of ['妖', '妖火连续输入', '妖火语音连续输入。', '妖火语音']) {
-      await fireEvent.changeText(input, content);
-      expect(input.props.value).toBe(content);
-      expect(input.props.selection).toBeUndefined();
-      await fireEvent(input, 'selectionChange', {
-        nativeEvent: { selection: { start: content.length, end: content.length } }
-      });
-    }
-    expect(mockInputHandle.setSelection).not.toHaveBeenCalled();
   });
 
   it('keeps input focused when the IME hides its keyboard', async () => {
@@ -430,38 +424,5 @@ describe('Yaohuo reply composer', () => {
     expect(view.getByText('发送中')).toBeTruthy();
     expect(view.getByLabelText('发送中').props.accessibilityState.disabled).toBe(true);
     expect(view.getByText('正在提交回复…').props.accessibilityLiveRegion).toBe('polite');
-  });
-
-  it('offers the retained upload at the current selection after the owner shortens the draft', async () => {
-    const onUploadImage = jest.fn();
-    const onInsert = jest.fn((_selection: { start: number; end: number }) => ({ cursor: 12 }));
-    const onDismiss = jest.fn();
-    const composer = (content: string, pendingImageMarkup: string | null) => (
-      <YaohuoReplyComposer
-        actionBusy={false}
-        content={content}
-        maxLength={2000}
-        onContentChange={jest.fn(() => undefined)}
-        pendingImageMarkup={pendingImageMarkup}
-        onInsertPendingImage={onInsert}
-        onDismissPendingImage={onDismiss}
-        onUploadImage={onUploadImage}
-        awaitKeyboardSettled={async () => undefined}
-      />
-    );
-    const image = '[img]https://img.meituan.net/pm.jpg[/img]';
-    const view = await render(composer('长'.repeat(1980), image));
-    expect(view.getByLabelText('图片').props.accessibilityState.disabled).toBe(true);
-    await view.rerender(composer('精简正文', image));
-    const input = view.getByLabelText('私信回复内容');
-    await fireEvent(input, 'selectionChange', { nativeEvent: { selection: { start: 2, end: 2 } } });
-    await fireEvent.press(view.getByLabelText('插入已上传图片'));
-    expect(onInsert).toHaveBeenCalledWith({ start: 2, end: 2 });
-    expect(onUploadImage).not.toHaveBeenCalled();
-    await fireEvent.press(view.getByLabelText('放弃图片'));
-    expect(onDismiss).toHaveBeenCalledTimes(1);
-    await view.rerender(composer('精简正文', null));
-    expect(view.queryByTestId('yaohuo-pending-image-banner')).toBeNull();
-    expect(view.getByLabelText('图片').props.accessibilityState.disabled).toBe(false);
   });
 });

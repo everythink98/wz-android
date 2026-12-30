@@ -1,5 +1,5 @@
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
@@ -23,7 +23,7 @@ export function linuxDoUploadByteLimit(value: unknown) {
   return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
 }
 
-function trustLevel(value: unknown) {
+function nonNegativeInteger(value: unknown) {
   if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value.trim()))) return undefined;
   const level = Number(value);
   return Number.isSafeInteger(level) && level >= 0 ? level : undefined;
@@ -53,9 +53,9 @@ export function normalizeLinuxDoPollCapabilities(siteValue: unknown, sessionValu
   const staff = currentUser.staff === true || currentUser.admin === true || currentUser.moderator === true;
   const settings =
     site.site_settings && typeof site.site_settings === 'object' ? (site.site_settings as Record<string, unknown>) : {};
-  const maximum = Number(settings.poll_maximum_options);
-  const minimumTrust = trustLevel(settings.poll_minimum_trust_level_to_create);
-  const currentTrust = trustLevel(currentUser.trust_level);
+  const maximum = nonNegativeInteger(settings.poll_maximum_options);
+  const minimumTrust = nonNegativeInteger(settings.poll_minimum_trust_level_to_create);
+  const currentTrust = nonNegativeInteger(currentUser.trust_level);
   const membership = Array.isArray(currentUser.groups) ? currentUser.groups : undefined;
   const viewerGroups = membership?.every(
     (group) => isRecord(group) && typeof group.name === 'string' && group.name.trim()
@@ -66,7 +66,7 @@ export function normalizeLinuxDoPollCapabilities(siteValue: unknown, sessionValu
     groups,
     ...(viewerGroups ? { viewerGroups } : {}),
     canUseStaffResults: staff,
-    ...(Number.isSafeInteger(maximum) && maximum > 0 ? { maxOptions: maximum } : {}),
+    ...(maximum ? { maxOptions: maximum } : {}),
     ...(typeof settings.poll_default_public === 'boolean' ? { defaultPublic: settings.poll_default_public } : {}),
     ...(minimumTrust !== undefined ? { minTrust: minimumTrust } : {}),
     ...(typeof currentUser.can_create_poll === 'boolean'
@@ -91,32 +91,11 @@ function isLinuxDoResponseOrigin(responseUrl: string) {
   }
 }
 
-function isLinuxDoCurrentSessionResponseUrl(responseUrl: string) {
-  try {
-    const parsed = new URL(responseUrl);
-    return (
-      parsed.origin === LINUXDO_BASE_URL &&
-      !parsed.username &&
-      !parsed.password &&
-      parsed.pathname === LINUXDO_CURRENT_SESSION_PATH &&
-      responseUrl.split(/[?#]/, 1)[0] === `${LINUXDO_BASE_URL}${LINUXDO_CURRENT_SESSION_PATH}`
-    );
-  } catch {
-    return false;
-  }
-}
-
 function assertLinuxDoRuleResponseOrigin(response: Response, { allowEmpty }: { allowEmpty: boolean }) {
   if (!response.url && allowEmpty) return;
   if (isLinuxDoResponseOrigin(response.url)) return;
   rejectForumReadResponse(response);
   throw new Error('linux.do 发帖规则返回了其他站点的页面');
-}
-
-function assertLinuxDoCurrentSessionResponseUrl(response: Response) {
-  if (isLinuxDoCurrentSessionResponseUrl(response.url)) return;
-  rejectForumReadResponse(response);
-  throw new Error('linux.do 当前账号接口返回了其他页面');
 }
 
 export async function loadLinuxDoComposerRules(
@@ -174,9 +153,10 @@ export async function loadLinuxDoComposerRules(
       throw error;
     }
     const result = response;
-    if (!result) throw new Error(invalidUrl);
-    if (currentSession) assertLinuxDoCurrentSessionResponseUrl(result);
-    else assertLinuxDoRuleResponseOrigin(result, { allowEmpty: false });
+    if (!result?.url) {
+      if (result) rejectForumReadResponse(result);
+      throw new Error(invalidUrl);
+    }
     return { value, accept: () => acceptForumReadResponse(result) };
   };
   const [siteResult, sessionResult, bootSettingsResult] = await Promise.all([

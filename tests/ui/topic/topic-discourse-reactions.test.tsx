@@ -1,7 +1,5 @@
 import { queryPlan } from '../../helpers/readPlans';
 import {
-  mockRunLinuxDoAction,
-  runLinuxDoActionActual,
   detail,
   editableReply,
   mockAlertPress,
@@ -17,12 +15,12 @@ import {
   type ActionsHook,
   seedAndRender,
   rerenderActive,
-  seedTopicCache,
   setupTopicActions
 } from './topicActionsFixture';
+import { renderTopicController, waitForReplies, waitForTopicDetail, type TestGetTopic } from './topicReadFixture';
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
-import { testPostInteractionReads } from '../topicInteractionFixture';
+import { testLinuxDoInteractionConfig, testPostInteractionReads } from '../topicInteractionFixture';
 import { describe, expect, it, jest } from '@jest/globals';
 import { act, waitFor } from '@testing-library/react-native';
 import { waitForState, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
@@ -32,30 +30,11 @@ import type { Reply } from '@/domain/forum/models';
 import { prepareReplyContent, type PreparedReply } from '@/domain/forum/topicContentSplit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { expectNoCalls } from '../checks';
-import * as postActions from '@/features/topic/actions/useDiscoursePostActions';
-import type { TopicMutationResult } from '@/features/topic/actions/topicActionRuntime';
-
-function observePostReceipts() {
-  const receipts: TopicMutationResult[] = [];
-  const useActions = postActions.useDiscoursePostActions;
-  jest.spyOn(postActions, 'useDiscoursePostActions').mockImplementation((inputs) =>
-    useActions({
-      ...inputs,
-      executeMutation: async (...args) => {
-        const result = await inputs.executeMutation(...args);
-        receipts.push(result);
-        return result;
-      }
-    })
-  );
-  return receipts;
-}
 
 describe('topic discourse reactions', () => {
   setupTopicActions('linuxdo');
 
   it('reports a failed reaction configuration read as not sent', async () => {
-    const receipts = observePostReceipts();
     const opening = detailFor('linuxdo', {
       canLike: true,
       liked: false,
@@ -72,15 +51,37 @@ describe('topic discourse reactions', () => {
       interactionReads: { getLinuxDoInteractionConfig }
     });
     await act(async () => {
-      await hook.result.current.actions.reactToPost(opening.commentId!);
+      expect(await hook.result.current.actions.reactToPost(opening.commentId!)).toEqual({
+        receipt: 'not-sent',
+        page: 'current'
+      });
     });
     expect(getLinuxDoInteractionConfig).toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
-    expect(receipts).toEqual([{ receipt: 'not-sent', page: 'current' }]);
+  });
+
+  it('reports disabled boosts without blaming valid content or dispatching a write', async () => {
+    const config = await testPostInteractionReads().getLinuxDoInteractionConfig();
+    const opening = detailFor('linuxdo', { siteExtension: { boosts: [], canBoost: true } });
+    const notify = jest.fn();
+    const fetcher = jest.fn<typeof fetch>();
+    const { hook } = await seedAndRender({
+      topicDetail: opening,
+      fetcher,
+      notify,
+      interactionReads: { getLinuxDoInteractionConfig: async () => ({ ...config, boostsEnabled: false }) }
+    });
+    await act(async () => hook.result.current.actions.openBoostComposer(opening.commentId!));
+    await act(async () => hook.result.current.actions.changeBoostContent('好'));
+    await act(async () =>
+      expect(await hook.result.current.actions.submitBoost()).toMatchObject({ receipt: 'not-sent' })
+    );
+    expect(notify).toHaveBeenCalledWith('站点未开启加电');
+    expect(hook.result.current.actions.boostComposer?.content).toBe('好');
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it.each([true, false])('keeps an incomplete boost receipt uncertain with current session %s', async (same) => {
-    const receipts = observePostReceipts();
     const opening = detailFor('linuxdo', { siteExtension: { boosts: [], canBoost: true } });
     let current = true;
     const fetcher = linuxDoCsrfFetcher(() => {
@@ -95,14 +96,15 @@ describe('topic discourse reactions', () => {
     await act(async () => hook.result.current.actions.openBoostComposer(opening.commentId!));
     await act(async () => hook.result.current.actions.changeBoostContent('合影'));
     await act(async () =>
-      expect(await hook.result.current.actions.submitBoost()).toMatchObject({ receipt: 'uncertain' })
+      expect(await hook.result.current.actions.submitBoost()).toEqual({
+        receipt: 'uncertain',
+        page: same ? 'current' : 'stale'
+      })
     );
     expect(fetchCallsByMethod(fetcher, 'POST')).toHaveLength(1);
-    expect(receipts).toEqual([{ receipt: 'uncertain', page: same ? 'current' : 'stale' }]);
   });
 
   it('retains confirmed boost delivery when the account changes before the response returns', async () => {
-    const receipts = observePostReceipts();
     const opening = detailFor('linuxdo', { siteExtension: { boosts: [], canBoost: true } });
     let current = true;
     const fetcher = linuxDoCsrfFetcher(() => {
@@ -124,7 +126,6 @@ describe('topic discourse reactions', () => {
       })
     );
     expect(fetchCallsByMethod(fetcher, 'POST')).toHaveLength(1);
-    expect(receipts).toEqual([{ receipt: 'confirmed', sync: 'skipped', page: 'stale' }]);
   });
 
   function reactionPost(postId: number, id: string | null, count: number) {
@@ -141,16 +142,26 @@ describe('topic discourse reactions', () => {
     };
   }
 
-  it.each(
-    [false, true].flatMap((reactionsEnabled) => [
-      ...[200, 401, 403, 404, 422].map((status) => ({ reactionsEnabled, status, receipt: 'conflict' })),
-      { reactionsEnabled, status: 200, receipt: 'error' },
-      { reactionsEnabled, status: 200, receipt: 'errors' }
-    ])
-  )(
-    'rechecks an uncertain post interaction ($receipt) without toggling again ($status, reactions $reactionsEnabled)',
-    async ({ reactionsEnabled, status, receipt }) => {
+  it.each([
+    { reactionsEnabled: false, status: 401, payload: { success: true } },
+    { reactionsEnabled: false, status: 200, payload: { success: true, errors: ['failed'] } },
+    {
+      reactionsEnabled: false,
+      status: 422,
+      payload: { id: 987654, actions_summary: [{ id: 2, acted: true }], errors: ['failed'] }
+    },
+    { reactionsEnabled: false, status: 200, payload: { error: 'upstream timeout' } },
+    { reactionsEnabled: true, status: 200, payload: { errors: ['upstream timeout'] } },
+    ...[200, 401, 403, 404, 422].map((status) => ({
+      reactionsEnabled: true,
+      status,
+      payload: { ...reactionPost(987654, 'heart', 2), errors: ['failed'] }
+    }))
+  ])(
+    'rechecks a conflicting post interaction without toggling again ($status, reactions $reactionsEnabled, case $#)',
+    async ({ reactionsEnabled, status, payload }) => {
       const opening = detailFor('linuxdo', {
+        commentId: 987654,
         canLike: true,
         liked: false,
         currentUserReaction: null,
@@ -158,36 +169,36 @@ describe('topic discourse reactions', () => {
       });
       const id = opening.commentId!;
       const config = await testPostInteractionReads().getLinuxDoInteractionConfig();
+      const getReply = jest
+        .fn<ReturnType<typeof testPostInteractionReads>['getReply']>()
+        .mockRejectedValue(new Error('offline'));
       const onSessionExpired = jest.fn();
-      const fetcher = linuxDoCsrfFetcher(() =>
-        Response.json(
-          receipt === 'conflict'
-            ? { ...reactionPost(id, 'heart', 2), errors: ['failed'] }
-            : receipt === 'error'
-              ? { error: 'upstream timeout' }
-              : { errors: ['upstream timeout'] },
-          { status }
-        )
-      );
-      const { hook } = await seedAndRender({
+      const fetcher = linuxDoCsrfFetcher(() => Response.json(payload, { status }));
+      const { hook, detailKey } = await seedAndRender({
         topicDetail: opening,
         fetcher,
         onSessionExpired,
-        interactionReads: { getLinuxDoInteractionConfig: async () => ({ ...config, reactionsEnabled }) }
+        interactionReads: { getReply, getLinuxDoInteractionConfig: async () => ({ ...config, reactionsEnabled }) }
       });
       await actAndWait(() =>
         expect(hook.result.current.actions.reactToPost(id)).resolves.toMatchObject({ receipt: 'uncertain' })
       );
       expect(onSessionExpired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
-      expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason === 'verify').toBe(
-        true
-      );
+      expect(cachedTopic(detailKey)).toMatchObject({ liked: false, currentUserReaction: null });
+      expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason).toBe('verify');
+      expect(getReply).not.toHaveBeenCalled();
       await actAndWait(() => hook.result.current.actions.reactToPost(id));
+      expect(getReply).toHaveBeenCalledTimes(1);
+      expect(getReply.mock.calls[0][0]).toMatchObject({ source: 'linuxdo', id: opening.id, floor: 1 });
       expect(fetchCallsByMethod(fetcher, reactionsEnabled ? 'PUT' : 'POST')).toHaveLength(1);
     }
   );
 
-  it.each([false, true].flatMap((reactionsEnabled) => [403, 422, 429].map((status) => ({ reactionsEnabled, status }))))(
+  it.each([
+    { reactionsEnabled: false, status: 403 },
+    { reactionsEnabled: true, status: 422 },
+    { reactionsEnabled: true, status: 429 }
+  ])(
     'rolls back and reports an explicit post rejection once ($status, reactions $reactionsEnabled)',
     async ({ reactionsEnabled, status }) => {
       const opening = detailFor('linuxdo', {
@@ -212,9 +223,7 @@ describe('topic discourse reactions', () => {
       );
       expect(fetchCallsByMethod(fetcher, reactionsEnabled ? 'PUT' : 'POST')).toHaveLength(1);
       expect(cachedTopic(detailKey)?.liked).toBe(false);
-      expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason === 'verify').not.toBe(
-        true
-      );
+      expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason).not.toBe('verify');
       expect(notify).toHaveBeenCalledTimes(1);
       expect(notify).toHaveBeenCalledWith('permission denied');
     }
@@ -224,27 +233,78 @@ describe('topic discourse reactions', () => {
     'reconciles the confirmed reaction when the route resumes before its receipt: %s',
     async (resume) => {
       const opening = detailFor('linuxdo', { canLike: true, currentUserReaction: null, reactionSummary: [] });
-      const receipt = Promise.withResolvers<ReturnType<typeof reactionPost>>();
-      mockRunLinuxDoAction.mockImplementationOnce(async (...args) => {
-        const input = args[0] as Parameters<typeof runLinuxDoActionActual>[0];
-        await input.fetcher!('https://fixture.invalid/reaction', { method: 'PUT' });
-        return receipt.promise;
-      });
-      const fetcher = preparedFetcher(() => new Response('{}'));
+      const receipt = Promise.withResolvers<Response>();
+      const fetcher = linuxDoCsrfFetcher(() => receipt.promise);
       const { hook, detailKey } = await seedAndRender({ topicDetail: opening, fetcher });
       const { pending: writing } = await actStart(() =>
         hook.result.current.actions.reactToPost(opening.commentId!, 'laughing')
       );
-      await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      await waitForState(() => expect(fetchCallsByMethod(fetcher, 'PUT')).toHaveLength(1));
       await rerenderActive(hook, false);
       if (resume) await rerenderActive(hook, true);
-      await actResolveAndWait(receipt, () => writing, reactionPost(opening.commentId!, 'laughing', 7));
+      await actResolveAndWait(receipt, () => writing, Response.json(reactionPost(opening.commentId!, 'laughing', 7)));
       expect(cachedTopic(detailKey)?.reactionSummary).toEqual([{ id: 'laughing', count: 7 }]);
       expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason === 'verify').not.toBe(
         true
       );
     }
   );
+
+  it('likes and then unlikes the same post across whole-topic refreshes (P3-LD-1, WRITE-03)', async () => {
+    const opening = detailFor('linuxdo', {
+      commentId: 987654,
+      canLike: true,
+      liked: false,
+      likeCount: 3,
+      polls: [],
+      replyCompleteness: 'complete'
+    });
+    const liked = { ...opening, liked: true, likeCount: 4 };
+    const getTopic = jest
+      .fn<TestGetTopic>()
+      .mockResolvedValueOnce(opening)
+      .mockResolvedValueOnce(liked)
+      .mockResolvedValue(opening);
+    const reader = await renderTopicController({ topic: opening, readGateway: { getReadPlan: queryPlan, getTopic } });
+    await waitForTopicDetail(reader, opening);
+    const fetcher = linuxDoCsrfFetcher((_input, init) =>
+      Response.json({
+        id: 987654,
+        actions_summary: [{ id: 2, ...(init?.method === 'POST' ? { acted: true, can_undo: true } : { can_act: true }) }]
+      })
+    );
+    const notify = jest.fn();
+    const hook = await renderActions({
+      topicDetail: opening,
+      fetcher,
+      notify,
+      interactionReads: {
+        getLinuxDoInteractionConfig: async () => ({ ...testLinuxDoInteractionConfig, reactionsEnabled: false })
+      }
+    });
+    for (const expected of [liked, opening]) {
+      await actAndWait(() => hook.result.current.actions.reactToPost(987654));
+      await waitForState(() =>
+        expect(reader.result.current.controller.topicDetail).toMatchObject({
+          liked: expected.liked,
+          likeCount: expected.likeCount
+        })
+      );
+      expect(hook.result.current.actions.actionBusy).toBe(false);
+      await actAndWait(() => expect(reader.result.current.controller.refreshWholeTopic()).resolves.toBe('completed'));
+      await waitForTopicDetail(reader, expected);
+    }
+    expect(getTopic).toHaveBeenCalledTimes(3);
+    const posts = fetchCallsByMethod(fetcher, 'POST');
+    expect(posts).toEqual([
+      ['https://linux.do/post_actions', expect.objectContaining({ body: 'id=987654&post_action_type_id=2' })]
+    ]);
+    expect(new Headers(posts[0][1]?.headers).get('content-type')).toBe('application/x-www-form-urlencoded');
+    expect(fetchCallsByMethod(fetcher, 'DELETE').map(([url]) => String(url))).toEqual([
+      'https://linux.do/post_actions/987654?post_action_type_id=2'
+    ]);
+    expect(notify).not.toHaveBeenCalledWith('当前内容不允许此操作');
+  });
 
   it('switches and cancels custom reactions on a comment using one request and the returned counts', async () => {
     const events = captureDiagnosticEvents();
@@ -364,7 +424,6 @@ describe('topic discourse reactions', () => {
   ])(
     'routes a $stage rejection to website verification only for CF ($challenge)',
     async ({ stage, challenge, writes }) => {
-      mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
       const opening = detailFor('linuxdo', { canLike: true, currentUserReaction: null });
       const showLinuxDoVerification = jest.fn();
       const fetcher = preparedFetcher((input) => {
@@ -488,51 +547,46 @@ describe('topic discourse reactions', () => {
     const events = captureDiagnosticEvents();
     const reply: Reply = { ...editableReply, siteExtension: { boosts: [], canBoost: true } };
     const opening = detailFor('linuxdo', { replies: [reply], replyCount: 1 });
-    const { detailKey, repliesKey } = seedTopicCache(opening, [reply]);
+    const refreshed = { ...reply, siteExtension: { ...reply.siteExtension, boostCount: 4 } };
+    const getTopic = jest
+      .fn<TestGetTopic>()
+      .mockResolvedValueOnce(opening)
+      .mockResolvedValue({ ...opening, replies: [refreshed] });
+    const reader = await renderTopicController({ topic: opening, readGateway: { getReadPlan: queryPlan, getTopic } });
+    await waitForReplies(reader, [reply]);
     const created = {
       id: 99,
       cooked: '<p>合影 <img class="emoji" alt=":bili_057:" src="/bili.png"></p>',
       can_delete: true,
       user: { id: 7, username: 'alice' }
     };
-    const fetcher = linuxDoCsrfFetcher(
-      (_input, init) => {
-        if (init?.method === 'POST') {
-          appQueryClient.setQueryData<{ pages: { items: Reply[] }[] }>(
-            repliesKey,
-            (current) =>
-              current && {
-                ...current,
-                pages: current.pages.map((page) => ({
-                  ...page,
-                  items: page.items.map((item) => ({
-                    ...item,
-                    siteExtension: { ...item.siteExtension, boostCount: 4 }
-                  }))
-                }))
-              }
-          );
-        }
-        return jsonTextResponse(created);
-      },
-      { csrf: 'token' }
-    );
+    const response = Promise.withResolvers<Response>();
+    const fetcher = linuxDoCsrfFetcher(() => response.promise, { csrf: 'token' });
     const hook = await renderActions({ topicDetail: opening, topicReplies: [reply], fetcher });
     await act(async () => hook.result.current.actions.openBoostComposer(opening.commentId!));
     await act(async () => hook.result.current.actions.changeBoostContent('主楼草稿'));
     await act(async () => hook.result.current.actions.openBoostComposer(101));
     await act(async () => hook.result.current.actions.changeBoostContent('合影 :bili_057:'));
-    await act(async () =>
-      expect(await hook.result.current.actions.submitBoost()).toMatchObject({ receipt: 'confirmed', page: 'current' })
+    const { pending } = await actStart(() => hook.result.current.actions.submitBoost());
+    await waitForState(() => expect(fetchCallsByMethod(fetcher, 'POST')).toHaveLength(1));
+    await actAndWait(() => expect(reader.result.current.controller.refreshWholeTopic()).resolves.toBe('completed'));
+    await waitForReplies(reader, [refreshed]);
+    await actResolveAndWait(
+      response,
+      () => expect(pending).resolves.toMatchObject({ receipt: 'confirmed', page: 'current' }),
+      jsonTextResponse(created)
     );
-    expect(cachedFirstReply(repliesKey)?.siteExtension).toMatchObject({
-      boostCount: 5,
-      boosts: [
-        { id: 99, content: [{ text: '合影 ' }, { emoji: ':bili_057:', imageUrl: 'https://linux.do/bili.png' }] }
-      ],
-      canBoost: false
-    });
-    expect(cachedTopic(detailKey)?.replyCount).toBe(1);
+    expect(cachedTopic(reader.result.current.controller.topicQueryKey)?.replies[0].siteExtension?.boostCount).toBe(5);
+    await waitForState(() =>
+      expect(reader.result.current.controller.topicReplies[0]?.siteExtension).toMatchObject({
+        boostCount: 5,
+        boosts: [
+          { id: 99, content: [{ text: '合影 ' }, { emoji: ':bili_057:', imageUrl: 'https://linux.do/bili.png' }] }
+        ],
+        canBoost: false
+      })
+    );
+    expect(reader.result.current.controller.topicDetail?.replyCount).toBe(1);
     expect(hook.result.current.actions.boostComposer).toBeNull();
     await act(async () => hook.result.current.actions.openBoostComposer(opening.commentId!));
     expect(hook.result.current.actions.boostComposer?.content).toBe('主楼草稿');
@@ -577,7 +631,11 @@ describe('topic discourse reactions', () => {
         },
         { csrf: 'token' }
       );
-      const { hook } = await seedAndRender({ topicDetail: opening, fetcher });
+      const getReply = jest
+        .fn<ReturnType<typeof testPostInteractionReads>['getReply']>()
+        .mockRejectedValue(new Error('offline'));
+      const options = { topicDetail: opening, fetcher, interactionReads: { getReply } };
+      const { hook } = await seedAndRender(options);
       const composeAndSubmit = async (target: ActionsHook) => {
         await act(async () => target.result.current.actions.openBoostComposer(opening.commentId!));
         await act(async () => target.result.current.actions.changeBoostContent('合影'));
@@ -586,13 +644,18 @@ describe('topic discourse reactions', () => {
       };
       expect(await composeAndSubmit(hook)).toMatchObject({ receipt: 'uncertain' });
       expect(hook.result.current.actions.boostComposer?.content).toBe('合影');
-      expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason === 'verify').toBe(
-        true
-      );
+      expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason).toBe('verify');
+      expect(getReply).not.toHaveBeenCalled();
       await actAndWait(() => hook.result.current.actions.submitBoost());
+      const expectedRead = { source: 'linuxdo', id: opening.id, floor: 1 };
+      expect(getReply).toHaveBeenCalledTimes(1);
+      expect(getReply.mock.calls[0][0]).toMatchObject(expectedRead);
       await hook.unmount();
-      const reopened = await renderActions({ topicDetail: opening, fetcher });
+      const reopened = await renderActions(options);
+      expect(getReply).toHaveBeenCalledTimes(1);
       await composeAndSubmit(reopened);
+      expect(getReply).toHaveBeenCalledTimes(2);
+      expect(getReply.mock.calls[1][0]).toMatchObject(expectedRead);
       expect(fetchCallsByMethod(fetcher, 'POST')).toHaveLength(1);
       expect(events).toContainEqual(
         expect.objectContaining({
@@ -612,7 +675,6 @@ describe('topic discourse reactions', () => {
 
   it('rechecks the specific boost from a delayed delete confirmation and rejects counts alone', async () => {
     const dialog = captureAlert();
-    const receipts = observePostReceipts();
     const boost = {
       id: 91827,
       user: { source: 'linuxdo' as const, username: 'sample', url: 'https://linux.do/u/sample' },
@@ -648,7 +710,6 @@ describe('topic discourse reactions', () => {
     await act(async () => {
       response.resolve(new Response('{}'));
     });
-    await waitFor(() => expect(receipts[0]?.receipt).toBe('uncertain'));
     await waitFor(() => expect(decide()).toBe('verify'));
     await act(async () => {
       delayed();
@@ -666,7 +727,6 @@ describe('topic discourse reactions', () => {
   it.each([204, 200])(
     'checks HTTP %i before applying a boost deletion and keeps private fields out of diagnostics',
     async (status) => {
-      const receipts = observePostReceipts();
       const events = captureDiagnosticEvents();
       const boost = {
         id: 91827,
@@ -690,13 +750,14 @@ describe('topic discourse reactions', () => {
         interactionReads: { getReply }
       });
       await act(async () => hook.result.current.actions.deleteBoost(101, boost.id));
-      await waitFor(() => expect(receipts).toHaveLength(1));
       if (status === 200) {
-        expect(receipts[0]).toMatchObject({ receipt: 'uncertain' });
+        await waitFor(() =>
+          expect(hook.result.current.actions.decisionFor({ action: 'boost', target: reply }).reason).toBe('verify')
+        );
+        expect(fetchCallsByMethod(fetcher, 'DELETE')).toHaveLength(1);
         expect(cachedFirstReply(repliesKey)?.siteExtension).toMatchObject({
           boosts: [boost]
         });
-        expect(hook.result.current.actions.decisionFor({ action: 'boost', target: reply }).reason).toBe('verify');
         expect(getReply).not.toHaveBeenCalled();
         expect(JSON.stringify(events)).not.toMatch(/PRIVATE_|91827/);
         return;
@@ -784,11 +845,13 @@ describe('topic discourse reactions', () => {
     async (result) => {
       const opening = detailFor('linuxdo', { canLike: true, currentUserReaction: null });
       const showLinuxDoVerification = jest.fn();
+      const fetcher = jest.fn<typeof fetch>();
       const loading =
         Promise.withResolvers<
           Awaited<ReturnType<ReturnType<typeof testPostInteractionReads>['getLinuxDoInteractionConfig']>>
         >();
       const { hook } = await seedAndRender({
+        fetcher,
         showLinuxDoVerification,
         topicDetail: opening,
         interactionReads: { getLinuxDoInteractionConfig: () => loading.promise }
@@ -800,7 +863,7 @@ describe('topic discourse reactions', () => {
         else loading.reject(new LinuxDoCloudflareError());
         await expect(pending).resolves.toMatchObject({ receipt: 'not-sent' });
       });
-      expectNoCalls({ mockRunLinuxDoAction, showLinuxDoVerification });
+      expectNoCalls({ fetcher, showLinuxDoVerification });
     }
   );
 
@@ -885,34 +948,6 @@ describe('topic discourse reactions', () => {
     expect(aborted).toBe(true);
     expect(reconciled).toBe('stale');
     expect(fetchCallsByMethod(fetcher, 'PUT')).toHaveLength(1);
-  });
-
-  it('keeps the confirmed reaction in a reply window and topic refreshed during the write (WRITE-03)', async () => {
-    const reply = { ...editableReply, canLike: true, currentUserReaction: null };
-    const opening = detailFor('linuxdo', { replies: [reply] });
-    const write = Promise.withResolvers<Response>();
-    const fetcher = linuxDoCsrfFetcher(() => write.promise, { csrf: 'token' });
-    const { hook, detailKey, repliesKey } = await seedAndRender({
-      topicDetail: opening,
-      topicReplies: [reply],
-      fetcher
-    });
-    const original = appQueryClient.getQueryData(repliesKey)!;
-    const { pending } = await actStart(() => hook.result.current.actions.reactToPost(101, 'laughing'));
-    await waitFor(() => expect(fetchCallsByMethod(fetcher, 'PUT')).toHaveLength(1));
-    const read = Promise.withResolvers<void>();
-    const refresh = Promise.all([
-      appQueryClient.fetchQuery({ queryKey: detailKey, staleTime: 0, queryFn: () => read.promise.then(() => opening) }),
-      appQueryClient.fetchQuery({
-        queryKey: repliesKey,
-        staleTime: 0,
-        queryFn: () => read.promise.then(() => original)
-      })
-    ]);
-    await actResolveAndWait(write, () => pending, jsonTextResponse(reactionPost(101, 'laughing', 1)));
-    await actResolveAndWait(read, () => refresh);
-    expect(cachedTopic(detailKey)?.replies[0].currentUserReaction?.id).toBe('laughing');
-    expect(cachedFirstReply(repliesKey)?.currentUserReaction?.id).toBe('laughing');
   });
 
   it('blocks manual interaction reads while a post mutation is pending', async () => {

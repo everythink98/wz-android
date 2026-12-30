@@ -164,12 +164,16 @@ export function createStoreCatalog(request: StoreRequest) {
       const stats = read.record(data.stats);
       const userId = normalizeStoreId(row.userId ?? row.user_id);
       const site = read.text(row.site);
-      if ((ref.userId && userId !== ref.userId) || (ref.site && site !== ref.site)) return read.invalid();
+      const username = read.requiredText(row.username);
+      const sameAccount = ref.userId
+        ? userId === ref.userId
+        : username.toLowerCase() === ref.username.trim().toLowerCase();
+      if (!sameAccount || (ref.site && site !== ref.site)) return read.invalid();
       const items = read.list(data.products ?? [], readStoreProduct);
       return {
         ...(data.pagination === undefined ? { items } : read.page(items, data.pagination, page)),
         merchant: {
-          username: read.requiredText(row.username),
+          username,
           userId,
           site,
           name: read.text(row.name),

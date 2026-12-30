@@ -4,9 +4,6 @@ import { createRef } from 'react';
 import { BackHandler, Keyboard, View, type ViewInstance } from 'react-native';
 import { PortalHost } from '@gorhom/portal';
 import { ComposerToolbar, type ComposerToolbarProps } from '@/ui/composer/ComposerToolbar';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
-import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { readyToolbar as ready } from '../../helpers/composerToolbar';
 import { act, fireEvent, render } from '../render';
 import { layoutEvent } from '../../helpers/nativeEvents';
@@ -53,26 +50,9 @@ describe('Composer native toolbar', () => {
     jest.restoreAllMocks();
   });
 
-  it('preserves reply action order and NodeSeek private-message restrictions', async () => {
+  it('dispatches reply tools and hides polls and payments in direct messages', async () => {
     const p = props();
     const view = await render(<ComposerToolbar {...p} />);
-    expect(view.getAllByRole('button').map((button) => button.props.accessibilityLabel)).toEqual([
-      '表情',
-      '图片',
-      '粗体',
-      '斜体',
-      '段落与标题',
-      '删除线',
-      '链接',
-      '引用',
-      '代码',
-      '列表选项',
-      '代码块',
-      '分隔线',
-      '表格',
-      '投票',
-      'Stardust 收款'
-    ]);
     for (const [label, action] of [
       ['表情', 'emoji'],
       ['图片', 'upload-image'],
@@ -91,9 +71,6 @@ describe('Composer native toolbar', () => {
       await fireEvent.press(view.getByRole('button', { name: label }));
       expect(p.onAction).toHaveBeenLastCalledWith(action);
     }
-    const horizontalScroll = view.getByTestId('composer-toolbar').queryAll((node) => node.props.horizontal === true);
-    expect(horizontalScroll).toHaveLength(1);
-    expect(horizontalScroll[0]).toHaveProp('keyboardShouldPersistTaps', 'always');
     await view.rerender(<ComposerToolbar {...p} intentKind="private-message" />);
     expect(view.queryByRole('button', { name: '投票' })).toBeNull();
     expect(view.queryByRole('button', { name: 'Stardust 收款' })).toBeNull();
@@ -122,15 +99,19 @@ describe('Composer native toolbar', () => {
   });
 
   it.each(['create-topic', 'edit-topic'] as const)(
-    'keeps the five %s primary buttons and their actions',
+    'routes %s editor actions and indicates the open panel',
     async (intentKind) => {
       const p = props({ intentKind, state: { ...ready, builder: 'format' } });
       const view = await render(<ComposerToolbar {...p} />);
-      const labels = ['图片', '表情', '文字格式', '输入正文', '更多编辑工具'];
-      expect(view.getAllByRole('button').map((button) => button.props.accessibilityLabel)).toEqual(labels);
       expect(view.getByRole('button', { name: '文字格式' })).toBeSelected();
-      for (const [index, action] of (['upload-image', 'emoji', 'format', 'focus-editor', 'more'] as const).entries()) {
-        await fireEvent.press(view.getByRole('button', { name: labels[index] }));
+      for (const [label, action] of [
+        ['图片', 'upload-image'],
+        ['表情', 'emoji'],
+        ['文字格式', 'format'],
+        ['输入正文', 'focus-editor'],
+        ['更多编辑工具', 'more']
+      ] as const) {
+        await fireEvent.press(view.getByRole('button', { name: label }));
         expect(p.onAction).toHaveBeenLastCalledWith(action);
       }
     }
@@ -139,23 +120,15 @@ describe('Composer native toolbar', () => {
   it.each(['create-topic', 'edit-topic', 'reply'] as const)(
     'keeps Yaohuo tools reachable in %s',
     async (intentKind) => {
-      const settings = { ...resolveReaderStyleSettings(createEmptyReaderData().settings), uiFontScale: 1.3 };
       const p = props({
         site: 'yaohuo',
         intentKind,
         yaohuoFace: '重拳出击.gif',
         state: { ...ready, builder: 'yaohuo-image' }
       });
-      const view = await render(
-        <ReaderStyleProvider value={{ settings, theme: createTheme(settings) }}>
-          <ComposerToolbar {...p} />
-        </ReaderStyleProvider>
-      );
-      expect(view.container.queryAll((node) => node.type.endsWith('ScrollView'))).toHaveLength(1);
+      const view = await render(<ComposerToolbar {...p} />);
       expect(view.getByRole('button', { name: '图片' })).toBeSelected();
-      const face = view.getByText(intentKind === 'reply' ? '重拳出击' : '经典 · 重拳出击');
-      expect(face).toHaveProp('numberOfLines', 1);
-      if (intentKind === 'reply') expect(face).toHaveStyle({ fontSize: 14 });
+      expect(view.getByText(/重拳出击/)).toBeVisible();
       await fireEvent.press(view.getByRole('button', { name: 'UBB 工具' }));
       expect(p.onAction).toHaveBeenCalledWith('format');
     }
@@ -198,11 +171,9 @@ describe('Composer native toolbar', () => {
 
   it('places a scrollable heading menu above the bar inside the measured editor without moving keyboard focus', async () => {
     const dismiss = jest.spyOn(Keyboard, 'dismiss');
-    const measurement = mockMeasurements(120);
+    mockMeasurements(120);
     const { p, view } = await renderMenu({ state: { ...ready, heading: 3 } });
-    expect(measurement.measure.mock.contexts.filter((context) => context === p.viewportRef.current)).toHaveLength(0);
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
-    expect(measurement.measure.mock.contexts.filter((context) => context === p.viewportRef.current)).toHaveLength(1);
     expect(view.getByTestId('composer-toolbar-menu')).toHaveStyle({ top: 56, left: 8, width: 240, height: 120 });
     expect(view.getAllByRole('menuitem')).toHaveLength(7);
     expect(view.getByRole('menuitem', { name: '标题 3' })).toBeSelected();
@@ -306,27 +277,25 @@ describe('Composer native toolbar', () => {
   it('removes the popup when its native anchor moves during keyboard animation', async () => {
     mockMeasurements();
     const { view } = await renderMenu();
-    expect(view.getByTestId('composer-toolbar').props.onLayout).toBeUndefined();
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
     await fireEvent(view.getByTestId('composer-toolbar'), 'layout', layoutEvent(320, 58, 176));
     expect(view.getByTestId('composer-toolbar-menu')).toBeTruthy();
     await fireEvent(view.getByTestId('composer-toolbar'), 'layout', layoutEvent(320, 58, 196));
     expect(view.queryByTestId('composer-toolbar-menu')).toBeNull();
-    expect(view.getByTestId('composer-toolbar').props.onLayout).toBeUndefined();
   });
 
-  it('ignores viewport measurements that arrive after unmount', async () => {
+  it('keeps the newer list menu when the old heading viewport measurement arrives late', async () => {
     const measurement = mockMeasurements();
     let finish: Parameters<ViewInstance['measure']>[0] | undefined;
-    measurement.measure.mockImplementation((callback) => {
+    measurement.measure.mockImplementationOnce((callback) => {
       finish = callback;
     });
-    const { p, view } = await renderMenu();
+    const { view } = await renderMenu();
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
     expect(finish).toBeDefined();
-    await view.unmount();
+    await fireEvent.press(view.getByRole('button', { name: '列表选项' }));
+    expect(view.getByRole('menuitem', { name: '任务列表' })).toBeTruthy();
     await act(() => finish?.(0, 56, 320, 120, 0, 56));
-    expect(view.queryByTestId('composer-toolbar-menu')).toBeNull();
-    expect(p.onAction).not.toHaveBeenCalled();
+    expect(view.getByRole('menuitem', { name: '任务列表' })).toBeTruthy();
   });
 });

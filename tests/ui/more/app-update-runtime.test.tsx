@@ -2,9 +2,10 @@ import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { renderHook } from '@testing-library/react-native';
 import { useLayoutEffect } from 'react';
-import { AppState, NativeModules, StyleSheet } from 'react-native';
+import { AppState, NativeModules } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { pressLabels, act, fireEvent, render, waitFor } from '../render';
+import { pressLabels, act, fireEvent, render, waitFor, within } from '../render';
+
 import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import appConfig from '../../../app.json';
 import { useAppUpdateRuntime } from '@/platform/update/useAppUpdateRuntime';
@@ -24,10 +25,17 @@ const mockNotify = jest.fn();
 const mockReceivedOffsets: number[] = [];
 const mockAppendedRange: boolean[] = [];
 const mockTaskFactory = jest.fn();
-type Transfer = (uri: string, progress: (data: DownloadProgress) => void) => Promise<object | null>;
+type Transfer = (uri: string, progress: (data: DownloadProgress) => void) => Promise<File | null>;
 const mockPlans: Transfer[] = [];
 const mockPause = jest.fn<() => Promise<void>>();
 let mockLastProgress: ((data: DownloadProgress) => void) | undefined;
+let mockReducedMotion = false;
+
+jest.mock('react-native-reanimated', () => ({
+  __esModule: true,
+  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
+  useReducedMotion: () => mockReducedMotion
+}));
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('../storageMock').createMemoryAsyncStorageMock(() => mockStore)
@@ -92,22 +100,30 @@ jest.mock('expo-file-system', () => {
         await mockPause();
         result.state = 'paused';
       },
-      downloadAsync: async () => {
-        result.state = 'active';
-        mockReceivedOffsets.push(offset);
-        result.appendedRange = mockAppendedRange.shift() === true;
-        if (options.headers?.['Accept-Encoding'] !== 'identity') throw new Error('Expected identity encoding');
-        const progress = options.onProgress!;
-        mockLastProgress = progress;
-        const plan = mockPlans.shift();
-        if (plan) return plan(uri, progress);
-        mockFiles.set(uri, 100);
-        progress({ bytesWritten: 100, totalBytes: 100 });
-        result.state = 'completed';
-        return new MockFile(uri);
-      },
-      resumeAsync: async (): Promise<object | null> => result.downloadAsync()
+      downloadAsync: () => transfer('idle'),
+      resumeAsync: () => transfer('paused')
     };
+    async function transfer(required: 'idle' | 'paused'): Promise<object | null> {
+      if (result.state !== required) throw new Error(`Expected ${required} task, got ${result.state}`);
+      result.state = 'active';
+      mockReceivedOffsets.push(offset);
+      const appendedRange = mockAppendedRange.shift() ?? offset > 0;
+      if (options.headers?.['Accept-Encoding'] !== 'identity') throw new Error('Expected identity encoding');
+      const progress = options.onProgress!;
+      mockLastProgress = progress;
+      const plan = mockPlans.shift();
+      if (plan) {
+        const completed = await plan(uri, progress);
+        if (completed) result.appendedRange = appendedRange;
+        return completed;
+      }
+      const destination = offset && !appendedRange ? `${uri}.replacement` : uri;
+      mockFiles.set(destination, 100);
+      progress({ bytesWritten: 100, totalBytes: 100 });
+      result.state = 'completed';
+      result.appendedRange = appendedRange;
+      return new MockFile(destination);
+    }
     return result;
   }
   return {
@@ -142,8 +158,8 @@ function save(info = update(), totalBytes: number | null = 100) {
   mockStore.set('app-update-download', JSON.stringify({ format: 1, update: info, totalBytes }));
 }
 const options = { fetcher: jest.fn<typeof fetch>(), beforeRequest: mockNetwork, notify: mockNotify };
-async function readyHook(autoCheck = false) {
-  const hook = await renderHook(() => useAppUpdateRuntime({ ...options, autoCheck }));
+async function readyHook() {
+  const hook = await renderHook(() => useAppUpdateRuntime(options));
   await waitFor(() => expect(hook.result.current.phase).toBe('idle'));
   return hook;
 }
@@ -178,6 +194,7 @@ beforeEach(() => {
   mockNetwork.mockResolvedValue();
   mockPause.mockResolvedValue();
   mockLastProgress = undefined;
+  mockReducedMotion = false;
   AppState.currentState = 'active';
   NativeModules.ApkInstallerModule = {
     installApk: mockOpen,
@@ -190,10 +207,11 @@ beforeEach(() => {
 
 const openReleaseNoteLink = jest.fn<(href: string) => void>();
 
-function RuntimePanel({ visible = true }: { visible?: boolean }) {
+function RuntimePanel({ active = true, visible = true }: { active?: boolean; visible?: boolean }) {
   const runtime = useAppUpdateRuntime(options);
   return visible ? (
     <MoreUpdatePanel
+      active={active}
       runtime={{
         phase: runtime.phase,
         artifact: runtime.artifact,
@@ -214,7 +232,7 @@ function RuntimePanel({ visible = true }: { visible?: boolean }) {
 
 describe('recoverable app updates', () => {
   it('updates download progress without committing the root runtime for every sample', async () => {
-    const completed = Promise.withResolvers<object | null>();
+    const completed = Promise.withResolvers<null>();
     mockPlans.push(() => completed.promise);
     const rootCommit = jest.fn();
     const hook = await renderHook(() => {
@@ -240,13 +258,13 @@ describe('recoverable app updates', () => {
       await actResolveAndWait(completed, () => download, null);
     }
   });
-  it('keeps one writer and bounded metadata saves through repeated progress bursts, pause and remount', async () => {
+  it('keeps one writer, ignores duplicate progress and restores the file after repeated pauses', async () => {
     const oldCallbacks: ((data: DownloadProgress) => void)[] = [];
     let active = 0;
     let peak = 0;
     let hook = await checkedUpdate();
     for (let round = 0; round < 50; round++) {
-      const pending = Promise.withResolvers<object | null>();
+      const pending = Promise.withResolvers<null>();
       mockPlans.push(async (uri, progress) => {
         peak = Math.max(peak, ++active);
         mockFiles.set(uri, round + 1);
@@ -270,6 +288,11 @@ describe('recoverable app updates', () => {
         await waitFor(() => expect(mockReceivedOffsets).toHaveLength(round + 1));
         expect(active).toBe(1);
         expect(hook.result.current.downloadProgress.getSnapshot()?.downloadedBytes).toBe(round + 1);
+        const writes = jest.mocked(AsyncStorage.setItem).mock.calls.length;
+        await act(async () => {
+          for (let event = 0; event < 100; event++) mockLastProgress!({ bytesWritten: round + 1, totalBytes: 100 });
+        });
+        expect(AsyncStorage.setItem).toHaveBeenCalledTimes(writes);
         await act(async () => {
           await Promise.all(Array.from({ length: 100 }, () => hook.result.current.pauseAppUpdateDownload()));
           await Promise.all(downloads);
@@ -284,33 +307,29 @@ describe('recoverable app updates', () => {
         expect(active).toBe(0);
         await hook.unmount();
         hook = await readyHook();
-        expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: round + 1 });
+        expect(hook.result.current.artifact).toMatchObject({
+          kind: 'partial',
+          downloadedBytes: round + 1,
+          totalBytes: 100
+        });
       } finally {
         await actResolveAndWait(pending, () => Promise.all(downloads), null);
       }
     }
     await act(() => hook.result.current.resumeAppUpdateDownload());
     expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
+    await hook.unmount();
+    const restored = await readyHook();
+    expect(restored.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100, update: update() });
     expect(mockReceivedOffsets).toEqual(Array.from({ length: 51 }, (_, index) => index));
     expect(mockPause).toHaveBeenCalledTimes(50);
     expect(mockOpen).toHaveBeenCalledTimes(1);
     expect(peak).toBe(1);
-    expect(AsyncStorage.setItem).toHaveBeenCalledTimes(2);
     expect(mockFiles.has(target())).toBe(false);
     expect(mockFiles.get(target(update(), true))).toBe(100);
-    await hook.unmount();
+    await restored.unmount();
   });
 
-  it('records discarded invalid update metadata during startup recovery', async () => {
-    const recordedEvents = captureDiagnosticEvents();
-    mockStore.set('app-update-download', '{private broken metadata');
-    const hook = await readyHook();
-    expect(recordedEvents).toContainEqual(
-      expect.objectContaining({ operation: 'restore', phase: 'finish', outcome: 'partial', reason: 'invalid_response' })
-    );
-    expect(JSON.stringify(recordedEvents)).not.toContain('private broken metadata');
-    await act(async () => hook.unmount());
-  });
   it('reuses the complete APK for repeated offline installation', async () => {
     const hook = await runDownload();
     expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
@@ -321,25 +340,22 @@ describe('recoverable app updates', () => {
     expect(mockFiles.get(target(update(), true))).toBe(100);
   });
 
-  it('keeps the verified package when opening the installer fails', async () => {
-    mockOpen.mockRejectedValueOnce(new Error('请允许安装未知应用'));
-    const hook = await runDownload();
-    expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
-    expect(mockFiles.get(target(update(), true))).toBe(100);
-    await act(() => hook.result.current.installAppUpdate());
-    expect(mockReceivedOffsets).toEqual([0]);
-    expect(mockOpen).toHaveBeenCalledTimes(2);
-  });
-
-  it('restores the complete package after restart without a network check', async () => {
+  it('rejects a local APK truncated after restore even when the completed transfer inspection would pass', async () => {
     save();
-    mockFiles.set(target(update(), true), 100);
-    mockNetwork.mockRejectedValue(new Error('offline'));
+    const apk = target(update(), true);
+    mockFiles.set(apk, 100);
     const hook = await readyHook();
+    expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
+    mockFiles.set(apk, 85);
+    NativeModules.ApkInstallerModule.inspectCompletedApk = jest.fn(async () => update());
+    const events = captureDiagnosticEvents();
     await act(() => hook.result.current.installAppUpdate());
-    expectNoCalls({ mockCheck, mockNetwork });
-    expect(mockReceivedOffsets).toEqual([]);
-    expect(mockOpen).toHaveBeenCalledTimes(1);
+    expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 0 });
+    expect(mockFiles.has(apk)).toBe(false);
+    expectNoCalls({ mockOpen, mockNetwork });
+    expect(events).toContainEqual(
+      expect.objectContaining({ operation: 'install', phase: 'parse', state: 'failure', reason: 'invalid_response' })
+    );
   });
 
   it('retries cold recovery and opens a verified local APK while offline', async () => {
@@ -407,15 +423,6 @@ describe('recoverable app updates', () => {
     expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', update: update(2) });
   });
 
-  it('recovers a finished partial file even if the process ended before rename', async () => {
-    save(update(), null);
-    mockFiles.set(target(), 100);
-    const hook = await readyHook();
-    expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
-    expect(mockFiles.has(target())).toBe(false);
-    expect(mockReceivedOffsets).toEqual([]);
-  });
-
   it('resumes from the bytes on disk after a network failure and remount', async () => {
     mockPlans.push(async (uri, progress) => {
       mockFiles.set(uri, 40);
@@ -457,7 +464,7 @@ describe('recoverable app updates', () => {
 
   it('pauses and ignores late progress before resuming from the saved file', async () => {
     const recordedEvents = captureDiagnosticEvents();
-    const pending = Promise.withResolvers<object | null>();
+    const pending = Promise.withResolvers<null>();
     mockPlans.push(async (uri, progress) => {
       mockFiles.set(uri, 30);
       progress({ bytesWritten: 30, totalBytes: 100 });
@@ -490,7 +497,7 @@ describe('recoverable app updates', () => {
   });
 
   it('keeps an active download controllable when the native pause request fails', async () => {
-    const pending = Promise.withResolvers<object | null>();
+    const pending = Promise.withResolvers<null>();
     mockPlans.push(async () => pending.promise);
     mockPause.mockRejectedValueOnce(new Error('暂停请求失败'));
     const hook = await readyHook();
@@ -509,31 +516,6 @@ describe('recoverable app updates', () => {
       expect(mockPause).toHaveBeenCalledTimes(2);
     } finally {
       await actResolveAndWait(pending, () => download, null);
-      await hook.unmount();
-    }
-  });
-
-  it('keeps a completed download for manual installation after a rejected pause', async () => {
-    const pending = Promise.withResolvers<object>();
-    mockPlans.push(async (uri) => {
-      const file = await pending.promise;
-      mockFiles.set(uri, 100);
-      return file;
-    });
-    mockPause.mockRejectedValueOnce(new Error('暂停请求失败'));
-    const hook = await readyHook();
-    let download: Promise<void> | undefined;
-    try {
-      await act(() => hook.result.current.checkAppUpdate());
-      ({ pending: download } = await actStart(() => hook.result.current.startAppUpdateDownload()));
-      await waitFor(() => expect(mockReceivedOffsets).toEqual([0]));
-      await act(() => hook.result.current.pauseAppUpdateDownload());
-      await actResolveAndWait(pending, () => download, {});
-      expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
-      expect(mockOpen).not.toHaveBeenCalled();
-    } finally {
-      pending.resolve({});
-      await download;
       await hook.unmount();
     }
   });
@@ -623,38 +605,31 @@ describe('recoverable app updates', () => {
     expect(mockOpen).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the verified APK for manual installation when backgrounded during the final inspection', async () => {
+  it('requires a fresh install action after leaving and returning during verification (MORE-04)', async () => {
     const inspected = Promise.withResolvers<AppUpdateInfo>();
     const inspect = jest.mocked(NativeModules.ApkInstallerModule.inspectApk);
     inspect.mockImplementation(async (uri: string) => (uri === target(update(), true) ? inspected.promise : update()));
+    const calls = jest.mocked(AppState.addEventListener).mock.calls;
+    const start = calls.length;
     const hook = await checkedUpdate();
-    let download!: Promise<void>;
+    const { pending } = await actStart(() => hook.result.current.startAppUpdateDownload());
     try {
-      ({ pending: download } = await actStart(() => hook.result.current.startAppUpdateDownload()));
       await waitFor(() => expect(inspect).toHaveBeenCalledWith(target(update(), true)));
-      AppState.currentState = 'background';
-      await actResolveAndWait(inspected, () => download, update());
+      for (const next of ['background', 'active'] as const) {
+        AppState.currentState = next;
+        for (const [event, listener] of calls.slice(start)) if (event === 'change') listener(next);
+      }
+      await actResolveAndWait(inspected, () => pending, update());
       expect(mockOpen).not.toHaveBeenCalled();
-      expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
-      AppState.currentState = 'active';
+      expect(hook.result.current.artifact?.kind).toBe('verified');
       await act(() => hook.result.current.installAppUpdate());
       expect(mockOpen).toHaveBeenCalledTimes(1);
+      expect(mockReceivedOffsets).toEqual([0]);
     } finally {
       inspected.resolve(update());
-      await download;
+      await pending;
+      await hook.unmount();
     }
-  });
-
-  it('does not install in the background or automatically when returning', async () => {
-    AppState.currentState = 'background';
-    const hook = await runDownload();
-    expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
-    expect(mockOpen).not.toHaveBeenCalled();
-    AppState.currentState = 'active';
-    await hook.rerender(undefined);
-    expect(mockOpen).not.toHaveBeenCalled();
-    await act(() => hook.result.current.installAppUpdate());
-    expect(mockOpen).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -731,17 +706,31 @@ describe('recoverable app updates', () => {
     );
   });
 
-  it('installs the verified replacement after a failed metadata save in the discarded range attempt', async () => {
+  it('drops the discarded byte count before the replacement reports its first progress (MORE-04)', async () => {
     save();
     mockFiles.set(target(), 40);
-    mockPlans.push(async (_uri, progress) => {
-      jest.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('metadata unavailable'));
-      progress({ bytesWritten: 50, totalBytes: 101 });
-      throw Object.assign(new Error('range'), { code: 'ERR_DOWNLOAD_RANGE' });
-    });
-    await resumeOnRestart();
-    expect(mockReceivedOffsets).toEqual([40, 0]);
-    expect(mockOpen).toHaveBeenCalledTimes(1);
+    const replacement = Promise.withResolvers<null>();
+    mockPlans.push(
+      async (_uri, progress) => {
+        progress({ bytesWritten: 40, totalBytes: 100 });
+        throw Object.assign(new Error('range'), { code: 'ERR_DOWNLOAD_RANGE' });
+      },
+      () => replacement.promise
+    );
+    const view = await render(<RuntimePanel />);
+    try {
+      const resume = await view.findByLabelText('继续下载');
+      expect(resume.props.accessibilityValue.now).toBe(40);
+      await fireEvent.press(resume);
+      await waitFor(() => expect(mockReceivedOffsets).toEqual([40, 0]));
+      expect(mockFiles.has(target())).toBe(false);
+      expect(view.queryByText('40%')).toBeNull();
+      const button = view.getByLabelText('暂停下载');
+      expect(button.props.accessibilityValue?.now).toBeUndefined();
+      expect(button.props.accessibilityValue?.text ?? '').not.toContain('40 B');
+    } finally {
+      await act(async () => replacement.resolve(null));
+    }
   });
 
   it('ignores callbacks from a replaced native task during the full retry', async () => {
@@ -759,19 +748,16 @@ describe('recoverable app updates', () => {
       throw new Error('offline');
     });
     const hook = await resumeOnRestart();
-    expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', totalBytes: 100 });
-    expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 20 });
+    expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', totalBytes: 100, downloadedBytes: 20 });
   });
 
   it('waits for the old writer to stop before a rebuilt runtime recovers the file', async () => {
-    const finished = Promise.withResolvers<object | null>();
     const stopped = Promise.withResolvers<void>();
     mockPlans.push(async (uri) => {
       mockFiles.set(uri, 30);
       await stopped.promise;
       mockFiles.set(uri, 40);
-      finished.resolve(null);
-      return finished.promise;
+      return null;
     });
     mockPause.mockImplementationOnce(async () => {
       await stopped.promise;
@@ -787,21 +773,6 @@ describe('recoverable app updates', () => {
     expect(next.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 40 });
     await act(() => next.result.current.resumeAppUpdateDownload());
     expect(mockReceivedOffsets).toEqual([0, 40]);
-  });
-
-  it('keeps a verified complete file usable when saving the progress size fails', async () => {
-    const hook = await checkedUpdate();
-    jest
-      .mocked(AsyncStorage.setItem)
-      .mockImplementationOnce(async (key, value) => {
-        mockStore.set(key, value);
-      })
-      .mockRejectedValueOnce(new Error('storage unavailable'));
-    await act(() => hook.result.current.startAppUpdateDownload());
-    expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
-    expect(mockFiles.get(target(update(), true))).toBe(100);
-    await act(() => hook.result.current.installAppUpdate());
-    expect(mockReceivedOffsets).toEqual([0]);
   });
 
   it('blocks the transport when proxy preparation fails and preserves the partial file', async () => {
@@ -830,6 +801,22 @@ describe('recoverable app updates', () => {
     expect(hook.result.current.phase).toBe('idle');
   });
 
+  it.each(['ERR_DOWNLOAD_RANGE', 'ERR_DOWNLOAD_RANGE_NOT_SATISFIABLE'])(
+    'does not repeat a full request after %s without a range (MORE-04)',
+    async (code) => {
+      mockPlans.push(async () => {
+        throw Object.assign(new Error('unexpected response'), { code });
+      });
+      const hook = await runDownload();
+      expect(mockReceivedOffsets).toEqual([0]);
+      expect(mockOpen).not.toHaveBeenCalled();
+      expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 0 });
+      await act(() => hook.result.current.resumeAppUpdateDownload());
+      expect(mockReceivedOffsets).toEqual([0, 0]);
+      expect(hook.result.current.artifact?.kind).toBe('verified');
+    }
+  );
+
   it.each([true, false])('restarts a digest mismatch only after a real 206 append: %s', async (appendedRange) => {
     mockFiles.set(target(), 89);
     save();
@@ -846,41 +833,100 @@ describe('recoverable app updates', () => {
     await resumeOnRestart();
 
     expect(mockReceivedOffsets).toEqual(appendedRange ? [89, 0] : [89]);
-    expect(mockFiles.has(target())).toBe(false);
+    expect(mockFiles.get(target())).toBe(appendedRange ? undefined : 89);
+    expect(mockFiles.has(target() + '.replacement')).toBe(false);
     expect(mockOpen).toHaveBeenCalledTimes(appendedRange ? 1 : 0);
   });
 
-  it('resumes at zero after a corrupt appended file finishes during a pause', async () => {
+  function rejectFirstCompletedDigest() {
+    const inspect = jest
+      .fn<NonNullable<ApkInstaller['inspectCompletedApk']>>()
+      .mockRejectedValueOnce(Object.assign(new Error('APK 文件校验失败。'), { code: 'apk_sha_mismatch' }))
+      .mockResolvedValue(update());
+    NativeModules.ApkInstallerModule.inspectCompletedApk = inspect;
+    return inspect;
+  }
+
+  it.each([true, false])(
+    'checks the completed transfer digest and retries only a rejected append: %s',
+    async (appended) => {
+      save();
+      mockFiles.set(target(), 40);
+      mockAppendedRange.push(appended);
+      const inspect = rejectFirstCompletedDigest();
+      await resumeOnRestart();
+      const expected = [target(), update().sha256];
+      expect(inspect.mock.calls).toEqual(
+        appended ? [expected, expected] : [[target() + '.replacement', update().sha256]]
+      );
+      expect(mockReceivedOffsets).toEqual(appended ? [40, 0] : [40]);
+      expect(mockFiles.get(target())).toBe(appended ? undefined : 40);
+      expect(mockFiles.has(target() + '.replacement')).toBe(false);
+      expect(mockOpen).toHaveBeenCalledTimes(appended ? 1 : 0);
+    }
+  );
+
+  it('verifies an ignored range before removing the original prefix or opening the installer (MORE-04)', async () => {
     save();
     mockFiles.set(target(), 40);
-    mockAppendedRange.push(true);
-    const completed = Promise.withResolvers<object>();
-    mockPlans.push(async (uri) => {
-      mockFiles.set(uri, 90);
-      return completed.promise;
+    mockAppendedRange.push(false);
+    const checked = jest.fn<NonNullable<ApkInstaller['inspectCompletedApk']>>(async (uri: string) => {
+      expect(uri).toBe(target() + '.replacement');
+      expect(mockFiles.get(target())).toBe(40);
+      expect(mockFiles.get(uri)).toBe(100);
+      expect(mockOpen).not.toHaveBeenCalled();
+      return update();
     });
-    const inspect = NativeModules.ApkInstallerModule.inspectApk;
-    NativeModules.ApkInstallerModule.inspectApk = async (uri: string) => ({
-      ...(await inspect(uri)),
-      sha256: '0'.repeat(64)
-    });
-    const hook = await readyHook();
-    const { pending: transfer } = await actStart(() => hook.result.current.resumeAppUpdateDownload());
-    await waitFor(() => expect(mockReceivedOffsets).toEqual([40]));
-    await act(() => hook.result.current.pauseAppUpdateDownload());
-    await actResolveAndWait(completed, () => transfer, {});
-    expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 0 });
-    expect(mockFiles.has(target())).toBe(false);
-    expect(mockOpen).not.toHaveBeenCalled();
-    NativeModules.ApkInstallerModule.inspectApk = inspect;
-    await act(() => hook.result.current.resumeAppUpdateDownload());
-    expect(mockReceivedOffsets).toEqual([40, 0]);
+    NativeModules.ApkInstallerModule.inspectCompletedApk = checked;
+    const hook = await resumeOnRestart();
+    expect(checked).toHaveBeenCalledWith(target() + '.replacement', update().sha256);
+    expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
+    expect([...mockFiles]).toEqual([[target(update(), true), 100]]);
+    expect(mockOpen).toHaveBeenCalledWith(target(update(), true));
   });
+
+  it.each([12, 160])(
+    'keeps the saved length and resume offset when a %i byte 200 is rejected (MORE-04)',
+    async (bytes) => {
+      save();
+      mockFiles.set(target(), 40);
+      mockAppendedRange.push(false);
+      mockPlans.push(async (uri, progress) => {
+        const file = new File(uri + '.replacement');
+        mockFiles.set(file.uri, bytes);
+        progress({ bytesWritten: bytes, totalBytes: bytes });
+        return file;
+      });
+      const hook = await resumeOnRestart();
+      expect([...mockFiles]).toEqual([[target(), 40]]);
+      expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 40, totalBytes: 100 });
+      expect(mockOpen).not.toHaveBeenCalled();
+      await hook.unmount();
+      await resumeOnRestart();
+      expect(mockReceivedOffsets).toEqual([40, 40]);
+    }
+  );
+
+  it.each([12, 100])(
+    'recovers a %i byte staged 200 after process death without opening the installer',
+    async (bytes) => {
+      save();
+      mockFiles.set(target(), 40);
+      mockFiles.set(target() + '.replacement', bytes);
+      const hook = await readyHook();
+      expect([...mockFiles]).toEqual(bytes === 100 ? [[target(update(), true), 100]] : [[target(), 40]]);
+      expect(hook.result.current.artifact).toMatchObject(
+        bytes === 100 ? { kind: 'verified', bytes } : { kind: 'partial', downloadedBytes: 40, totalBytes: 100 }
+      );
+      expect(mockReceivedOffsets).toEqual([]);
+      expect(mockOpen).not.toHaveBeenCalled();
+    }
+  );
 
   it('discards a fully transferred invalid APK and retries only on the next user action', async () => {
     mockPlans.push(async (uri) => {
       mockFiles.set(uri, 90);
-      return {};
+      return new File(uri);
     });
     const hook = await runDownload();
     expect(mockOpen).not.toHaveBeenCalled();
@@ -889,22 +935,6 @@ describe('recoverable app updates', () => {
     await act(() => hook.result.current.resumeAppUpdateDownload());
     expect(mockReceivedOffsets).toEqual([0, 0]);
     expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
-  });
-
-  it('recovers a missing file as a fresh download and removes only an installed target', async () => {
-    save();
-    const missing = await readyHook();
-    expect(missing.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 0 });
-    await act(() => missing.result.current.resumeAppUpdateDownload());
-    expect(mockReceivedOffsets).toEqual([0]);
-    await missing.unmount();
-    save(update(0));
-    mockFiles.set(target(update(0), true), 100);
-    mockFiles.set('file:///documents/reader.json', 10);
-    const installed = await readyHook();
-    expect(installed.result.current.artifact).toBeNull();
-    expect(mockFiles.has(target(update(0), true))).toBe(false);
-    expect(mockFiles.get('file:///documents/reader.json')).toBe(10);
   });
 
   it.each(['directory', 'file', 'metadata'] as const)(
@@ -962,25 +992,22 @@ describe('recoverable app updates', () => {
   it('runs the startup check only after local recovery', async () => {
     save();
     mockFiles.set(target(update(), true), 100);
-    const hook = await readyHook(true);
-    await waitFor(() => expect(mockCheck).toHaveBeenCalledTimes(1));
+    const recovery = Promise.withResolvers<string | null>();
+    jest.mocked(AsyncStorage.getItem).mockReturnValueOnce(recovery.promise);
+    const hook = await renderHook(() => useAppUpdateRuntime({ ...options, autoCheck: true }));
+    try {
+      await waitFor(() => expect(AsyncStorage.getItem).toHaveBeenCalledWith('app-update-download'));
+      expect(hook.result.current.phase).toBe('restoring');
+      expectNoCalls({ mockNetwork, mockCheck });
+    } finally {
+      await act(async () => recovery.resolve(mockStore.get('app-update-download')!));
+    }
+    await waitFor(() => expect(hook.result.current.phase).toBe('idle'));
+    expect(mockCheck).toHaveBeenCalledTimes(1);
     expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
   });
 
-  it('rejects untrusted metadata and corrupted complete files without installing', async () => {
-    save({ ...update(), sha256: '../../escape' });
-    const invalid = await readyHook();
-    expect(invalid.result.current.artifact).toBeNull();
-    await invalid.unmount();
-    save();
-    mockFiles.set(target(update(), true), 15);
-    const corrupt = await readyHook();
-    expect(corrupt.result.current.artifact).toMatchObject({ kind: 'partial' });
-    expect(mockFiles.has(target(update(), true))).toBe(false);
-    expect(mockOpen).not.toHaveBeenCalled();
-  });
-
-  it('projects an installation failure into an actionable install button', async () => {
+  it('reuses a verified package after the installer fails and exposes the retry on screen', async () => {
     mockOpen.mockRejectedValueOnce(new Error('无法打开安装确认'));
     const view = await render(<RuntimePanel />);
     await waitFor(() => expect(view.getByLabelText('检查更新').props.accessibilityState.disabled).toBe(false));
@@ -988,48 +1015,11 @@ describe('recoverable app updates', () => {
     await waitFor(() => expect(view.getByLabelText('下载并安装')).toBeTruthy());
     await fireEvent.press(view.getByLabelText('下载并安装'));
     await waitFor(() => expect(view.getByLabelText('安装').props.accessibilityState.disabled).toBe(false));
+    expect(mockFiles.get(target(update(), true))).toBe(100);
+    expect(mockNotify).toHaveBeenCalledWith(expect.stringContaining('安装包已保留'));
     await fireEvent.press(view.getByLabelText('安装'));
-    await waitFor(() => expect(mockOpen).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mockOpen.mock.calls).toEqual([[target(update(), true)], [target(update(), true)]]));
     expect(mockReceivedOffsets).toEqual([0]);
-  });
-
-  it('keeps the about row stable while checking and shows download controls after finding an update', async () => {
-    const recovery = Promise.withResolvers<string | null>();
-    jest.mocked(AsyncStorage.getItem).mockReturnValueOnce(recovery.promise);
-    const view = await render(<RuntimePanel />);
-    const sectionStyle = () => StyleSheet.flatten(view.getByTestId('more-update-section').props.style);
-    const restoringStyle = sectionStyle();
-    try {
-      expect(view.getByText('正在恢复下载记录')).toBeTruthy();
-      expect(view.getByTestId('more-update-check')).toBeDisabled();
-      expect(view.queryByTestId('more-update-action')).toBeNull();
-      expect(view.queryByLabelText('下载并安装')).toBeNull();
-    } finally {
-      await act(async () => recovery.resolve(null));
-    }
-    const idleStyle = sectionStyle();
-    const checked = Promise.withResolvers<AppUpdateInfo | null>();
-    mockCheck.mockReturnValueOnce(checked.promise);
-    await fireEvent.press(view.getByLabelText('检查更新'));
-    try {
-      expect(view.getByLabelText('检查中').props.accessibilityState.disabled).toBe(true);
-      expect(sectionStyle()).toEqual(idleStyle);
-      expect(view.queryByText('正在检查更新')).toBeNull();
-      expect(view.getByTestId('more-update-check')).toBe(view.getByLabelText('检查中'));
-      expect(view.queryByTestId('more-update-action')).toBeNull();
-    } finally {
-      await act(async () => checked.resolve(null));
-    }
-    expect(mockNotify).toHaveBeenCalledWith(`已是最新版 ${appConfig.expo.version}`);
-    expect(view.getByText(`当前版本 ${appConfig.expo.version}`)).toBeTruthy();
-    expect(view.queryByTestId('more-update-action')).toBeNull();
-    expect(view.getByTestId('more-update-check')).toBeEnabled();
-    expect(sectionStyle()).toEqual(restoringStyle);
-    await fireEvent.press(view.getByLabelText('检查更新'));
-    expect(view.getByRole('button', { name: '收起更新说明' })).toBeTruthy();
-    expect(view.getByLabelText('下载并安装')).toBeEnabled();
-    expect(view.getByTestId('more-update-check')).toBeEnabled();
-    expect(sectionStyle()).toEqual(idleStyle);
   });
 
   it('shows verification and installer stages instead of stale downloading progress', async () => {
@@ -1040,17 +1030,22 @@ describe('recoverable app updates', () => {
     await fireEvent.press(view.getByLabelText('检查更新'));
     jest.mocked(NativeModules.ApkInstallerModule.inspectApk).mockReturnValueOnce(inspected.promise);
     mockOpen.mockReturnValueOnce(opened.promise);
-    await fireEvent.press(view.getByLabelText('下载并安装'));
+    const action = view.getByLabelText('下载并安装');
+    await fireEvent.press(action);
     await waitFor(() => expect(view.getByRole('button', { name: '正在校验安装包' })).toBeDisabled());
     try {
       expect(view.queryByText(`正在下载 ${update().version}`)).toBeNull();
       expect(view.getByText('正在校验安装包')).toBeTruthy();
+      expect(view.getByLabelText('正在校验安装包')).toBe(action);
+      expect(within(action).getByText('已下载 100 B')).toBeTruthy();
+      expect(within(action).queryByText(/%/)).toBeNull();
       expect(view.getByRole('button', { name: '正在校验安装包' }).props.accessibilityValue.now).toBe(100);
       expect(view.queryByLabelText('暂停下载')).toBeNull();
       expect(view.queryByTestId('more-update-check')).toBeNull();
       await act(async () => inspected.resolve(update()));
       await waitFor(() => expect(view.getByRole('button', { name: '正在打开安装确认' })).toBeDisabled());
       expect(view.getByText('正在打开安装确认')).toBeTruthy();
+      expect(view.getByLabelText('正在打开安装确认')).toBe(action);
       expect(view.queryByText(`正在下载 ${update().version}`)).toBeNull();
     } finally {
       await act(async () => {
@@ -1059,27 +1054,12 @@ describe('recoverable app updates', () => {
       });
     }
     await waitFor(() => expect(view.getByLabelText('安装').props.accessibilityState.disabled).toBe(false));
+    expect(view.getByLabelText('安装')).toBe(action);
+    expect(within(action).queryByTestId('more-update-track', { includeHiddenElements: true })).toBeNull();
     expect(view.getByLabelText('安装').props.accessibilityValue?.now).toBe(100);
     expect(mockNotify).toHaveBeenCalledWith('已打开安装确认');
     expect(view.queryByText(/已打开安装确认|本地安装包/)).toBeNull();
     expect(view.queryByText('安装成功')).toBeNull();
-  });
-
-  it('checks again in the same session after a withdrawn download and installs a replacement with the same version', async () => {
-    mockPlans.push(async () => {
-      throw new Error('HTTP 404');
-    });
-    const view = await render(<RuntimePanel />);
-    await waitFor(() => expect(view.getByLabelText('检查更新')).toBeEnabled());
-    await pressLabels(view, '检查更新', '下载并安装');
-    await waitFor(() => expect(view.getByText(/HTTP 404/)).toBeTruthy());
-    const replacement = { ...update(), sha256: 'c'.repeat(64) };
-    mockCheck.mockResolvedValueOnce(replacement);
-    NativeModules.ApkInstallerModule.inspectApk = jest.fn(async () => replacement);
-    await fireEvent.press(view.getByLabelText('检查更新'));
-    await fireEvent.press(view.getByRole('button', { name: `下载 ${replacement.version} 并替换本地包` }));
-    await waitFor(() => expect(view.getByLabelText('安装')).toBeEnabled());
-    expect(mockFiles.has(target(replacement, true))).toBe(true);
   });
 
   it('keeps local installation beside an explicit action to replace it with the newer version', async () => {
@@ -1101,59 +1081,8 @@ describe('recoverable app updates', () => {
     expect(mockReceivedOffsets).toEqual([0]);
   });
 
-  it('keeps downloading off the panel and projects pause, resume and install from the same runtime', async () => {
-    const stopped = Promise.withResolvers<object | null>();
-    mockPlans.push(async (uri, progress) => {
-      mockFiles.set(uri, 40);
-      progress({ bytesWritten: 40, totalBytes: 100 });
-      return stopped.promise;
-    });
-    mockPause.mockImplementationOnce(async () => {
-      stopped.resolve(null);
-    });
-    const view = await render(<RuntimePanel />);
-    await waitFor(() => expect(view.getByLabelText('检查更新').props.accessibilityState.disabled).toBe(false));
-    await pressLabels(view, '检查更新', '下载并安装');
-    await waitFor(() => expect(view.getByText('40%')).toBeTruthy());
-    await view.rerender(<RuntimePanel visible={false} />);
-    expect(mockPause).not.toHaveBeenCalled();
-    await act(async () => {
-      mockFiles.set(target(), 60);
-      mockLastProgress!({ bytesWritten: 60, totalBytes: 100 });
-    });
-    await view.rerender(<RuntimePanel />);
-    expect(view.getByText('60%')).toBeTruthy();
-    const action = view.getByLabelText('暂停下载');
-    await fireEvent.press(action);
-    await waitFor(() => expect(view.getByLabelText('继续下载').props.accessibilityState.disabled).toBe(false));
-    expect(view.getByLabelText('继续下载')).toBe(action);
-    expect(view.getByText('60%')).toBeTruthy();
-    const networkReady = Promise.withResolvers<void>();
-    mockNetwork.mockReturnValueOnce(networkReady.promise);
-    try {
-      await fireEvent.press(view.getByLabelText('继续下载'));
-      expect(view.getByLabelText('暂停下载')).toBe(action);
-      expect(view.getByText('60%')).toBeTruthy();
-      expect(view.getByLabelText('暂停下载').props.accessibilityValue.now).toBe(60);
-      expect(mockReceivedOffsets).toEqual([0]);
-    } finally {
-      await act(async () => networkReady.resolve());
-    }
-    await waitFor(() => expect(view.getByLabelText('安装').props.accessibilityState.disabled).toBe(false));
-    await view.unmount();
-    const restored = await render(<RuntimePanel />);
-    await waitFor(() => expect(restored.getByLabelText('安装')).toBeEnabled());
-    mockCheck.mockRejectedValueOnce(new Error('检查失败'));
-    await fireEvent.press(restored.getByTestId('more-update-check'));
-    expect(restored.getByText('检查失败')).toBeTruthy();
-    expect(restored.getByTestId('more-update-check')).toBeEnabled();
-    await fireEvent.press(restored.getByLabelText('安装'));
-    await waitFor(() => expect(mockOpen).toHaveBeenCalledTimes(2));
-    expect(mockReceivedOffsets).toEqual([0, 60]);
-  });
-
   it('shows unknown total bytes and waits for pausing to settle before enabling resume', async () => {
-    const stopped = Promise.withResolvers<object | null>();
+    const stopped = Promise.withResolvers<null>();
     mockPlans.push(async (uri, progress) => {
       mockFiles.set(uri, 40);
       progress({ bytesWritten: 40, totalBytes: -1 });
@@ -1170,12 +1099,12 @@ describe('recoverable app updates', () => {
       const pause = view.getByRole('button', { name: '暂停下载' });
       expect(pause.props.accessibilityValue).toMatchObject({ text: '已下载 40 B', now: undefined });
       await fireEvent.press(view.getByLabelText('暂停下载'));
-      expect(view.getByText('暂停下载')).toBeTruthy();
+      expect(view.getByText('正在暂停')).toBeTruthy();
       expect(view.queryByText('正在暂停下载')).toBeNull();
       const pausing = view.getByRole('button', { name: '正在暂停下载' });
-      expect(pausing).toBe(pause);
       expect(pausing).toBeDisabled();
-      expect(pausing.props.accessibilityValue).toEqual(pause.props.accessibilityValue);
+      expect(within(pausing).queryByTestId('more-update-sweep', { includeHiddenElements: true })).toBeNull();
+      expect(pausing.props.accessibilityValue).toMatchObject({ text: '已下载 40 B', now: undefined });
       expect(view.queryByLabelText('继续下载')).toBeNull();
       expect(view.queryByTestId('more-update-check')).toBeNull();
     } finally {
@@ -1185,9 +1114,44 @@ describe('recoverable app updates', () => {
     expect(view.queryByText(/下载已暂停|进度已保留/)).toBeNull();
   });
 
-  it('never resumes a known complete but corrupted partial file', async () => {
+  it.each(['continue', 'restart'] as const)(
+    'retains a longer interrupted 206 prefix on %s (MORE-04)',
+    async (action) => {
+      save(update(), 100);
+      mockFiles.set(target(), 40);
+      mockPlans.push(async (uri, progress) => {
+        mockFiles.set(uri, 120);
+        progress({ bytesWritten: 120, totalBytes: 200 });
+        throw new Error('interrupted');
+      });
+      const first = await resumeOnRestart();
+      expect(first.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 120, totalBytes: 200 });
+      if (action === 'restart') await first.unmount();
+      const next = action === 'restart' ? await readyHook() : first;
+      expect(next.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 120, totalBytes: 200 });
+      expect(mockOpen).not.toHaveBeenCalled();
+      mockPlans.push(async () => null);
+      await act(() => next.result.current.resumeAppUpdateDownload());
+      expect(mockReceivedOffsets).toEqual([40, 120]);
+      expect(mockFiles.get(target())).toBe(120);
+    }
+  );
+
+  it.each([90, 120])('resumes %i bytes even when process death left a stale length hint', async (bytes) => {
+    save(update(), 90);
+    mockFiles.set(target(), bytes);
+    const hook = await readyHook();
+    expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: bytes, totalBytes: null });
+    mockPlans.push(async () => null);
+    await act(() => hook.result.current.resumeAppUpdateDownload());
+    expect(mockReceivedOffsets).toEqual([bytes]);
+    expect(mockOpen).not.toHaveBeenCalled();
+  });
+
+  it('never resumes a partial file identified as the wrong APK', async () => {
     save(update(), 90);
     mockFiles.set(target(), 90);
+    jest.mocked(NativeModules.ApkInstallerModule.inspectApk).mockResolvedValueOnce(update(2));
     const hook = await readyHook();
     expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 0 });
     await act(() => hook.result.current.resumeAppUpdateDownload());

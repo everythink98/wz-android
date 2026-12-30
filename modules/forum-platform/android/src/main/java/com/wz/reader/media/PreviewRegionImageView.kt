@@ -125,11 +125,9 @@ internal object PreviewRegionMath {
   fun uprightSize(sourceWidth: Int, sourceHeight: Int, orientation: Int): PixelSize =
     if (validOrientation(orientation) in 5..8) PixelSize(sourceHeight, sourceWidth) else PixelSize(sourceWidth, sourceHeight)
 
-  fun sampleSize(region: PixelRect, orientation: Int, targetWidth: Double, targetHeight: Double): Int {
+  fun sampleSize(region: PixelSize, targetWidth: Double, targetHeight: Double): Int {
     if (targetWidth <= 0.0 || targetHeight <= 0.0) return 1
-    val swapped = validOrientation(orientation) in 5..8
-    val regionWidth = if (swapped) region.height else region.width
-    val regionHeight = if (swapped) region.width else region.height
+    val (regionWidth, regionHeight) = region
     var sample = 1
     while (sample <= (1 shl 29)) {
       val next = sample * 2
@@ -402,18 +400,16 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
           sourceWidth,
           sourceHeight
         )
-        val swapped = orientation in 5..8
-        val orientedRegionWidth = if (swapped) encodedRect.height else encodedRect.width
-        val orientedRegionHeight = if (swapped) encodedRect.width else encodedRect.height
+        val regionSize = PreviewRegionMath.uprightSize(encodedRect.width, encodedRect.height, orientation)
         val targetWidth = min(
           request.maxDecodeWidth.toDouble(),
-          request.viewWidth * orientedRegionWidth.toDouble() / uprightSize.width * request.scale
+          request.viewWidth * regionSize.width.toDouble() / uprightSize.width * request.scale
         ).coerceAtLeast(1.0)
         val targetHeight = min(
           request.maxDecodeHeight.toDouble(),
-          request.viewHeight * orientedRegionHeight.toDouble() / uprightSize.height * request.scale
+          request.viewHeight * regionSize.height.toDouble() / uprightSize.height * request.scale
         ).coerceAtLeast(1.0)
-        decodeOptions.inSampleSize = PreviewRegionMath.sampleSize(encodedRect, orientation, targetWidth, targetHeight)
+        decodeOptions.inSampleSize = PreviewRegionMath.sampleSize(regionSize, targetWidth, targetHeight)
         decodeRect.set(encodedRect.left, encodedRect.top, encodedRect.right, encodedRect.bottom)
         val bitmap = decoder.decodeRegion(decodeRect, decodeOptions)
         if (bitmap == null) {

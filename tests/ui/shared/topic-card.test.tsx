@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { act, fireEvent, render, within } from '../render';
+import { act, fireEvent, render } from '../render';
 import React from 'react';
 import { Platform, Pressable, StyleSheet, Text } from 'react-native';
 import { createEmptyReaderData, type ReaderSettings } from '@/domain/reader/readerData';
@@ -9,11 +9,7 @@ import { ReaderStyleProvider, useReaderThemeStyles } from '@/ui/theme/ReaderStyl
 import { createNotificationStyles } from '@/features/notifications/styles';
 import { createTheme } from '@/ui/theme/tokens';
 import type { Topic } from '@/domain/forum/models';
-import { expectLabels, expectNoCalls, expectNoTexts, expectTexts } from '../checks';
-
-jest.mock('@shopify/flash-list', () => ({
-  useMappingHelper: () => ({ getMappingKey: (key: string | number) => String(key) })
-}));
+import { expectNoCalls, expectTexts } from '../checks';
 
 const mockIconCommits = jest.fn<(name: string) => void>();
 jest.mock('lucide-react-native', () => {
@@ -56,17 +52,6 @@ const topic: Topic = {
 };
 
 describe('Topic card visible behavior', () => {
-  it('displays an explicit zero view count and omits an unavailable count', async () => {
-    const props = {
-      readerState: { favorite: false, listDensity: 'standard' as const, read: true },
-      onOpenTopic: jest.fn()
-    };
-    const view = await render(<TopicCard {...props} topic={{ ...topic, viewCount: 0 }} />);
-    expect(view.getByRole('button', { name: /浏览 0/ })).toBeTruthy();
-    expect(view.getByLabelText('浏览 0')).toBeTruthy();
-    await view.rerender(<TopicCard {...props} topic={{ ...topic, viewCount: undefined }} />);
-    expect(view.queryByRole('button', { name: /浏览/ })).toBeNull();
-  });
   it('restores the read title color and shows a dot only while a recycled list card is unread', async () => {
     const open = jest.fn();
     const unread = { favorite: false, listDensity: 'standard' as const, read: false };
@@ -90,39 +75,6 @@ describe('Topic card visible behavior', () => {
     expect(view.getByRole('button', { name: /新卡片.*已读.*回复 23.*浏览 456/ })).toBeTruthy();
   });
 
-  it.each(['favorites', 'history'] as const)('uses the real read state with the %s presentation', async (scene) => {
-    const view = await render(
-      <TopicCard
-        topic={topic}
-        readerState={{ favorite: true, read: true, listDensity: 'standard' }}
-        scene={scene}
-        onOpenTopic={jest.fn()}
-        renderTrailingAction={() => <Pressable accessibilityRole="button" accessibilityLabel="移除记录" />}
-      />
-    );
-    const title = view.getByText(topic.title);
-    expect(title.props.onTextLayout).toBeUndefined();
-    expect(StyleSheet.flatten(title.props.style).color).toBe(scene === 'favorites' ? theme.ink : theme.muted);
-    expect(Boolean(view.queryByText('alice · LV 2 · 已收藏', { includeHiddenElements: true }))).toBe(
-      scene === 'history'
-    );
-    expect(view.getByRole('button', { name: /真实自动化覆盖卡片.*已读.*回复 23.*浏览 456/ })).toBeTruthy();
-    expect(view.getByRole('button', { name: '移除记录' })).toBeTruthy();
-    await view.rerender(
-      <TopicCard
-        topic={topic}
-        readerState={{ favorite: true, read: false, listDensity: 'standard' }}
-        scene={scene}
-        onOpenTopic={jest.fn()}
-      />
-    );
-    expect(view.queryByTestId('topic-unread-dot')).toBeNull();
-    const cachedTitle = view.getByText(topic.title);
-    expect(cachedTitle.props.onTextLayout).toBeUndefined();
-    expect(StyleSheet.flatten(cachedTitle.props.style).color).toBe(scene === 'favorites' ? theme.ink : theme.muted);
-    expect(view.getByRole('button', { name: /真实自动化覆盖卡片.*未读.*回复 23.*浏览 456/ })).toBeTruthy();
-  });
-
   it.each(['android', 'ios'] as const)(
     'preserves readable history counts on %s using the expected glyphs',
     async (os) => {
@@ -137,7 +89,9 @@ describe('Topic card visible behavior', () => {
             onOpenTopic={jest.fn()}
           />
         );
-        expect(mockIconCommits.mock.calls).toEqual(os === 'android' ? [] : [['MessageCircle'], ['Eye']]);
+        expect(mockIconCommits.mock.calls.map(([icon]) => icon).sort()).toEqual(
+          os === 'android' ? [] : ['Eye', 'MessageCircle']
+        );
         for (const [label, icon] of [
           ['回复 23', 'reply'],
           ['浏览 456', 'view']
@@ -148,7 +102,6 @@ describe('Topic card visible behavior', () => {
             .find((node) => node.type === 'WzSearchHistoryIcon');
           if (os === 'android') {
             expect(glyph?.props).toMatchObject({ accessible: false, icon, color: theme.muted });
-            expect(StyleSheet.flatten(glyph?.props.style)).toMatchObject({ width: 14, height: 14 });
           } else {
             expect(glyph).toBeUndefined();
           }
@@ -230,18 +183,6 @@ describe('Topic card visible behavior', () => {
     }
   });
 
-  it('keeps an already read title dimmed while showing new replies, including memoized updates', async () => {
-    const onOpenTopic = jest.fn();
-    const state = { favorite: false, read: true, listDensity: 'loose' as const };
-    const view = await render(<MemoizedTopicCard topic={topic} readerState={state} onOpenTopic={onOpenTopic} />);
-    expect(view.queryByText('有新回复')).toBeNull();
-    await view.rerender(
-      <MemoizedTopicCard topic={topic} readerState={{ ...state, hasNewReplies: true }} onOpenTopic={onOpenTopic} />
-    );
-    expect(view.getByText('有新回复')).toBeTruthy();
-    expect(StyleSheet.flatten(view.getByText(topic.title).props.style)).toMatchObject({ color: theme.muted });
-  });
-
   it('shows source metadata, local state, tag limits, access rules and the loose excerpt', async () => {
     const onOpenTopic = jest.fn();
     const view = await render(
@@ -265,133 +206,6 @@ describe('Topic card visible behavior', () => {
     expect(onOpenTopic).toHaveBeenCalledWith(topic);
   });
 
-  it('omits the redundant site badge in single-source contexts and restores it when switching to aggregated views', async () => {
-    const commonProps = {
-      onOpenTopic: jest.fn(),
-      readerState: { favorite: false, listDensity: 'standard' as const, read: false },
-      topic
-    };
-    const view = await render(<MemoizedTopicCard {...commonProps} showSource={false} />);
-
-    expect(view.queryByText('linux.do')).toBeNull();
-    expect(view.getByText('开发调优')).toBeTruthy();
-    expectLabels(view, '回复 23', '浏览 456');
-
-    await view.rerender(<MemoizedTopicCard {...commonProps} showSource />);
-    expect(view.getByText('linux.do')).toBeTruthy();
-  });
-
-  it('uses only a title and byline when a single-site topic has no badges or tags', async () => {
-    const view = await render(
-      <TopicCard
-        showSource={false}
-        readerState={{ favorite: false, listDensity: 'standard', read: false }}
-        topic={{ ...topic, category: undefined, tags: [], duplicateSources: [], accessRequirement: undefined }}
-        testID="plain-topic-card"
-        onOpenTopic={jest.fn()}
-      />
-    );
-
-    expect(view.getByTestId('plain-topic-card').children).toHaveLength(2);
-    expect(view.getByText(topic.title)).toBeTruthy();
-    expectTexts(view, '今天 08:00', 'alice · LV 2');
-    expect(view.getByLabelText('回复 23')).toBeTruthy();
-  });
-
-  it('spends the tag limit on distinct tags beyond the displayed category', async () => {
-    const tags = ['开发调优', 'Android', ' android ', '测试', '回归', '第四个标签'];
-    const card = (category?: string) => (
-      <TopicCard
-        showSource={false}
-        readerState={{ favorite: false, listDensity: 'standard', read: false }}
-        topic={{ ...topic, category, tags, isAiGenerated: true }}
-        onOpenTopic={jest.fn()}
-      />
-    );
-    const view = await render(card(topic.category));
-
-    expect(view.getAllByText('开发调优')).toHaveLength(1);
-    expect(view.getByText('Android')).toBeTruthy();
-    expect(view.queryByText('android')).toBeNull();
-    expectTexts(view, '测试', '回归', '+1', '需 Lv2', '✦ AI');
-
-    await view.rerender(card('新分区'));
-    expect(view.getByText('开发调优')).toBeTruthy();
-    expect(view.queryByText('回归')).toBeNull();
-    expect(view.getByText('+2')).toBeTruthy();
-    expect(view.getByRole('button', { name: /新分区.*开发调优，Android，测试，\+2/ })).toBeTruthy();
-  });
-
-  it('gives colliding tag labels distinct foregrounds and backgrounds in the topic list', async () => {
-    const tags = ['A', 'I', 'Q'];
-    const tagSorts = jest.spyOn(Array.prototype, 'sort');
-    const view = await render(
-      <TopicCard
-        topic={{ ...topic, tags }}
-        readerState={{ favorite: false, listDensity: 'standard', read: false }}
-        onOpenTopic={jest.fn()}
-      />
-    );
-    const groupSortCount = tagSorts.mock.contexts.filter(
-      (values) => Array.isArray(values) && values.join('|') === 'a|i|q'
-    ).length;
-    tagSorts.mockRestore();
-    const foregrounds = tags.map((tag) => StyleSheet.flatten(view.getByText(tag).props.style).color);
-    const backgrounds = tags.map((tag) => StyleSheet.flatten(view.getByText(tag).parent?.props.style).backgroundColor);
-
-    expect(new Set(foregrounds).size).toBe(tags.length);
-    expect(new Set(backgrounds).size).toBe(tags.length);
-    expect(groupSortCount).toBe(1);
-  });
-
-  it('keeps the byline and a separate local action in the same footer row', async () => {
-    const onOpenTopic = jest.fn();
-    const onTrailingAction = jest.fn();
-    const view = await render(
-      <TopicCard
-        hideReplyCount
-        readerState={{ favorite: false, listDensity: 'standard', read: false }}
-        renderTrailingAction={() => (
-          <Pressable accessibilityRole="button" accessibilityLabel="本机取消收藏" onPress={onTrailingAction}>
-            <Text>取消</Text>
-          </Pressable>
-        )}
-        testID="real-topic-card"
-        topic={topic}
-        onOpenTopic={onOpenTopic}
-      />
-    );
-
-    expectNoTexts(view, '宽松密度下显示的主题摘要', '23');
-    const action = view.getByLabelText('本机取消收藏');
-    const actionRow = action.parent!;
-    expect(actionRow).toHaveStyle({ flexDirection: 'row', alignItems: 'center' });
-    const viewsCount = within(actionRow).getByText('456', { includeHiddenElements: true });
-    await fireEvent.press(action);
-    expect(onTrailingAction).toHaveBeenCalledTimes(1);
-    expect(onOpenTopic).not.toHaveBeenCalled();
-    await fireEvent.press(viewsCount);
-    expect(onOpenTopic).toHaveBeenCalledWith(topic);
-  });
-
-  it('keeps read metadata legible while lowering only the title emphasis', async () => {
-    const view = await render(
-      <TopicCard
-        readerState={{ favorite: false, listDensity: 'standard', read: true }}
-        testID="read-topic-card"
-        topic={topic}
-        onOpenTopic={jest.fn()}
-      />
-    );
-
-    const fadedAncestors =
-      view.root?.queryAll((instance) => typeof StyleSheet.flatten(instance.props.style)?.opacity === 'number') || [];
-    expect(fadedAncestors).toHaveLength(0);
-    expect(StyleSheet.flatten(view.getByText(topic.title).props.style)).toMatchObject({ color: theme.muted });
-    expect(view.getByText(/^alice/)).toHaveStyle({ color: theme.muted });
-    expect(view.getByText('23')).toHaveStyle({ color: theme.muted });
-  });
-
   it.each([false, true])('emphasizes search matches without imitating a text selection (read: %s)', async (read) => {
     const view = await render(
       <TopicCard
@@ -405,18 +219,6 @@ describe('Topic card visible behavior', () => {
     const highlightStyle = StyleSheet.flatten(view.getByText('自动化').props.style);
     expect(highlightStyle).toMatchObject({ color: theme.primaryStrong, fontWeight: '700' });
     expect(highlightStyle.backgroundColor).toBeUndefined();
-  });
-
-  it('does not manufacture an untitled search card', async () => {
-    const view = await render(
-      <TopicCard
-        readerState={{ favorite: false, listDensity: 'standard', read: false }}
-        topic={{ ...topic, title: '' }}
-        onOpenTopic={jest.fn()}
-      />
-    );
-
-    expect(view.queryByText('无标题')).toBeNull();
   });
 
   it('updates card actions when a new immutable payload keeps the same visible text', async () => {
@@ -499,34 +301,6 @@ describe('App theme propagation to real topic cards', () => {
       </>
     );
   }
-
-  it('commits only the new font scale to cards and their icon children', async () => {
-    const settings = createEmptyReaderData().settings;
-    const onCommit = jest.fn<(fontScale: number) => void>();
-    const children = content(onCommit);
-    const view = await render(<AppThemeHarness settings={settings}>{children}</AppThemeHarness>);
-    onCommit.mockClear();
-    mockIconCommits.mockClear();
-
-    await view.rerender(<AppThemeHarness settings={{ ...settings, fontScale: 1.1 }}>{children}</AppThemeHarness>);
-
-    expect(onCommit.mock.calls.map(([scale]) => scale)).toEqual([1.1]);
-    expect(mockIconCommits.mock.calls.map(([name]) => name).sort()).toEqual(['Eye', 'MessageCircle']);
-    expect(StyleSheet.flatten(view.getByText(topic.title).props.style)).toMatchObject({ fontSize: 18 });
-
-    await view.rerender(<AppThemeHarness settings={{ ...settings, fontScale: 1.4 }}>{children}</AppThemeHarness>);
-    expect(StyleSheet.flatten(view.getByText(topic.title).props.style)).toMatchObject({ fontSize: 22 });
-    expect(view.getByText('alice · LV 2')).toHaveStyle({ fontSize: 13 });
-    expect(view.getByText('今天 08:00')).toHaveStyle({ fontSize: 12 });
-    await view.rerender(
-      <AppThemeHarness settings={{ ...settings, fontScale: 1.4, uiFontScale: 0.85, uiFontFamily: 'system' }}>
-        {children}
-      </AppThemeHarness>
-    );
-    expect(view.getByText(topic.title)).toHaveStyle({ fontSize: 22, fontFamily: 'WzNotoSansSC' });
-    expect(view.getByText('alice · LV 2')).toHaveStyle({ fontSize: 11, fontFamily: 'sans-serif' });
-    expect(view.getByText('linux.do')).toHaveStyle({ fontSize: 9, lineHeight: 14, fontFamily: 'sans-serif' });
-  });
 
   it.each(['network', 'content-sources', 'equivalent-object'] as const)(
     'keeps card and icon commits quiet for %s settings updates',

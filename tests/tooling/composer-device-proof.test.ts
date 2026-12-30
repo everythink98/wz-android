@@ -1,16 +1,17 @@
-import { androidInputs } from '../../scripts/android-artifact.mjs';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { getEventListeners } from 'node:events';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { expectCauses, rejectionOf, thrownBy } from './proofErrors';
 import {
+  captureComposerExpressionGeometry,
   assertComposerExpressionGeometry,
   assertComposerExpressionInsets
 } from '../../scripts/composer-expression-geometry.mjs';
 import {
   connectComposerImeDom,
+  withPinyinLanguage,
+  withComposerDomEvidence,
+  assertPinyinKeyboard,
   assertComposerClosed,
   openComposerFixture,
   assertComposerFullscreen,
@@ -31,7 +32,9 @@ import {
   assertComposerSubmissionLocked,
   assertComposerSnapshotLimit,
   assertComposerImeDom,
-  assertReopenedDraft,
+  assertComposerDocument,
+  assertComposerInputMode,
+  assertNativeMessageDraft,
   composerCases,
   assertTopicCreationReceipt,
   assertTopicEditReceipt,
@@ -89,12 +92,10 @@ describe('composer device evidence', () => {
       if (condition === 'disabled' || condition === 'title-focus') button.disabled = true;
       if (condition === 'wrong-label') button.setAttribute('aria-label', '斜体');
       if (condition === 'title-focus') document.querySelector('input')?.focus();
-      expect(captureTopicFormatPanel(document)).toMatchObject({
-        panelVisible: condition !== 'hidden',
-        ready: false
-      });
+      const evidence = captureTopicFormatPanel(document);
+      expect(evidence).toMatchObject({ panelVisible: condition !== 'hidden', ready: false });
       if (condition === 'covered')
-        expect(captureTopicFormatPanel(document)).toMatchObject({
+        expect(evidence).toMatchObject({
           target: { id: 'cover', tag: 'div' },
           hit: false,
           centerInViewport: true
@@ -115,31 +116,41 @@ describe('composer device evidence', () => {
     const cover = document.querySelector('aside');
     let target: Element | null = cover;
     image.getBoundingClientRect = () => new DOMRect(4, 8, 128, 96);
-    Object.defineProperties(image, {
-      complete: { value: true },
-      naturalWidth: { value: 128 },
-      naturalHeight: { value: 96 }
-    });
+    const capture = (complete = true, width = 128, height = 96) => {
+      Object.defineProperties(image, {
+        complete: { configurable: true, value: complete },
+        naturalWidth: { configurable: true, value: width },
+        naturalHeight: { configurable: true, value: height }
+      });
+      return captureComposerImageHit(document);
+    };
     Object.defineProperty(document, 'elementFromPoint', { value: () => target });
-    expect(captureComposerImageHit(document)).toMatchObject({ ready: false, hit: 'aside', selected: true });
+    expect(capture()).toMatchObject({ ready: false, hit: 'aside', selected: true });
     target = image;
-    expect(captureComposerImageHit(document)).toMatchObject({ ready: true, hit: 'img', center: { x: 68, y: 56 } });
+    expect(capture(false)).toMatchObject({ ready: false, hit: 'img' });
+    expect(capture(true, 127)).toMatchObject({ ready: false, hit: 'img' });
+    expect(capture(true, 128, 95)).toMatchObject({ ready: false, hit: 'img' });
+    expect(capture()).toMatchObject({ ready: true, hit: 'img', selected: true, center: { x: 68, y: 56 } });
+    image.parentElement!.classList.remove('ProseMirror-selectednode');
+    expect(capture()).toMatchObject({ ready: true, hit: 'img', selected: false });
   });
 
   it('distinguishes actual Chinese composition from ASCII, paste and synthetic composition', () => {
-    for (const events of [
-      null,
-      {},
-      { chineseInput: '你' },
-      { trustedCompositionStarts: 1, chineseInput: '泥' },
-      { trustedCompositionStarts: 1, compositionEnd: { text: '你', trusted: false } }
-    ])
-      expect(() => assertChineseImeCommit('body', 'body你', '你', events)).toThrow();
     const composition = {
       trustedCompositionStarts: 1,
       chineseInput: '你',
       compositionEnd: { text: '你', trusted: false }
     };
+    for (const events of [
+      null,
+      { chineseInput: '你' },
+      { ...composition, trustedCompositionStarts: 0 },
+      { ...composition, chineseInput: '泥' },
+      { ...composition, compositionEnd: { ...composition.compositionEnd, text: '泥' } }
+    ])
+      expect(() => assertChineseImeCommit('body', 'body你', '你', events)).toThrow('No trusted Chinese composition');
+    const ascii = { ...composition, chineseInput: 'ni', compositionEnd: { text: 'ni', trusted: true } };
+    expect(() => assertChineseImeCommit('body', 'bodyni', 'ni', ascii)).toThrow('No trusted Chinese composition');
     expect(() => assertChineseImeCommit('body', 'body你你', '你', composition)).toThrow();
     expect(() => assertChineseImeCommit('body', 'bo你dy', '你', composition)).not.toThrow();
   });
@@ -162,7 +173,7 @@ describe('composer device evidence', () => {
       });
     };
     update('loading', false, 0, 'true');
-    expect(other.complete && other.naturalWidth > 0).toBe(true);
+    expect(captureComposerExpressionTarget(document, 'ac02').ready).toBe(true);
     expect(captureComposerExpressionTarget(document, 'ac01')).toMatchObject({
       label: 'ac01',
       status: 'loading',
@@ -197,43 +208,19 @@ describe('composer device evidence', () => {
     expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(false);
   });
 
-  it.each(['编辑测试主帖', '打开测试发帖'])(
-    'opens %s only after its native accessibility target becomes readable',
-    (launcher) => {
-      let appOpened = false;
-      let targetReadable = false;
-      let presses = 0;
-      openComposerFixture((args: string[]) => {
-        if (args[0] === 'open') {
-          appOpened = true;
-          targetReadable = false;
-        } else if (args[0] === 'wait') {
-          expect(appOpened).toBe(true);
-          expect(args.slice(1)).toEqual(['text', launcher, '15000']);
-          targetReadable = true;
-        } else if (args[0] === 'press') {
-          if (!targetReadable || args[1] !== `text="${launcher}"`)
-            throw new Error('Android snapshot helper returned insufficient foreground app content');
-          presses++;
-        }
-        return '';
-      }, launcher);
-      expect(presses).toBe(1);
-    }
-  );
-  it('preserves the readiness failure without pressing or relaunching the fixture', () => {
-    const failure = new Error('Native entry did not become readable before the deadline');
-    const commands: string[][] = [];
-    expect(() =>
-      openComposerFixture((args: string[]) => {
-        commands.push(args);
-        if (args[0] === 'wait') throw failure;
-        return '';
-      }, '编辑测试主帖')
-    ).toThrow(failure);
-    expect(commands.filter(([command]) => command === 'open')).toHaveLength(1);
-    expect(commands.filter(([command]) => command === 'wait')).toHaveLength(1);
-    expect(commands.some(([command]) => command === 'press')).toBe(false);
+  it('waits for the requested launcher and never presses after a readiness failure', () => {
+    const launcher = '编辑测试主帖';
+    const run = vi.fn((args: string[]) => {
+      if (args[0] === 'wait') throw new Error('not ready');
+      return '';
+    });
+    expect(() => openComposerFixture(run, launcher)).toThrow('not ready');
+    expect(run.mock.calls.map(([[command]]) => command)).toEqual(['open', 'wait']);
+    expect(run.mock.calls[1][0]).toContain(launcher);
+    run.mockClear().mockReturnValue('');
+    openComposerFixture(run, launcher);
+    expect(run.mock.calls.map(([[command]]) => command)).toEqual(['open', 'wait', 'press']);
+    expect(run.mock.calls[2][0]).toContain(`text="${launcher}"`);
   });
   it('captures the matching real bridge reply, forwards every message and restores the public bridge', () => {
     const window = openDom('');
@@ -320,6 +307,12 @@ describe('composer device evidence', () => {
     expect(() => assertComposerSnapshotLimit({ ...reply, type: 'SNAPSHOT' }, expected)).toThrow();
     expect(() => assertComposerSnapshotLimit(reply, { ...expected, requestId: 'expired' })).toThrow();
     expect(() => assertComposerSnapshotLimit(reply, { ...expected, beforeRevision: 2 })).toThrow();
+    for (const revision of [undefined, '3', Number.NaN, Infinity, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() =>
+        assertComposerSnapshotLimit({ ...reply, payload: { ...reply.payload, revision } }, expected)
+      ).toThrow();
+      expect(() => assertComposerSnapshotLimit(reply, { ...expected, beforeRevision: revision })).toThrow();
+    }
   });
   it('checks the actual native picker bottom against the real IME and navigation frames', () => {
     const insets =
@@ -330,6 +323,31 @@ describe('composer device evidence', () => {
     expect(() =>
       assertComposerExpressionInsets([{ ...nodes[0], rect: { y: 1200, height: 997 } }], insets, true)
     ).toThrow('covers');
+  });
+  it('counts only decoded images in fully visible buttons of the selected expression grid', () => {
+    const dom = new JSDOM(`<div class="runtime"><div class="editor-pane active"></div>
+      <div data-expression-cache="stickers"><div class="builder-header">
+        <div class="category-rail"><button aria-pressed="true">洋葱头</button></div>
+        <button aria-label="关闭"></button></div>
+        <div class="builder-body"><div class="expression-grid" hidden><button><img></button></div>
+        <div class="expression-grid"><button><img></button></div></div></div></div>`);
+    onTestFinished(() => dom.window.close());
+    const { document } = dom.window;
+    const grid = document.querySelector('.expression-grid:not([hidden])')!;
+    const image = grid.querySelector('img')!;
+    const capture = () => captureComposerExpressionGeometry(document);
+    const rect = (top: number) => new dom.window.DOMRect(0, top, 60, 60);
+    for (const element of document.querySelectorAll('.builder-body,.expression-grid *')) {
+      element.getBoundingClientRect = () => rect(0);
+    }
+    Object.defineProperty(document.querySelector('img')!, 'naturalWidth', { value: 40 });
+    expect(capture()).toMatchObject({ category: '洋葱头', visibleLoadedImages: 0 });
+    Object.defineProperty(image, 'naturalWidth', { value: 40 });
+    expect(capture().visibleLoadedImages).toBe(1);
+    image.closest('button')!.getBoundingClientRect = () => rect(1);
+    expect(capture().visibleLoadedImages).toBe(0);
+    grid.replaceChildren();
+    expect(capture()).toMatchObject({ visibleLoadedImages: 0, rowCapacity: 0 });
   });
   it('rejects squeezed expression grids, moving tabs and images leaking above the grid', () => {
     const rect = (top: number, height: number) => ({ top, bottom: top + height, width: 400, height });
@@ -351,6 +369,8 @@ describe('composer device evidence', () => {
       'loading feedback'
     );
     expect(() => assertComposerExpressionGeometry({ ...value, rowCapacity: 1 })).toThrow('complete rows');
+    expect(() => assertComposerExpressionGeometry({ ...value, rowCapacity: NaN })).toThrow('complete rows');
+    expect(() => assertComposerExpressionGeometry({ ...value, itemHeight: NaN })).toThrow('touch');
     expect(() => assertComposerExpressionGeometry({ ...value, navigationInScroller: true })).toThrow('overlap');
     expect(() => assertComposerExpressionGeometry({ ...value, leakedGrid: true })).toThrow('overlap');
     expect(() => assertComposerExpressionGeometry({ ...value, editorHidden: false })).toThrow('shares');
@@ -370,12 +390,24 @@ describe('composer device evidence', () => {
     expect(() => assertComposerExpressionGeometry({ ...tall, editorHidden: true })).toThrow('draft preview');
     expect(() => assertComposerExpressionGeometry({ ...tall, header: rect(0, 50) })).toThrow('draft preview');
   });
+  const frame = { identifier: 'structured-composer-webview', rect: { width: 240, height: 90 }, visibleToUser: true };
+  const rich = { className: 'ProseMirror composer-document', visible: true, editable: true, text: '' };
+  const source = { ...rich, className: 'cm-content cm-lineWrapping' };
+  const requestId = 'editor-check';
+  const documentReply = (mode: string, markdown: string) => ({
+    type: 'SNAPSHOT',
+    payload: { requestId, snapshot: { mode, markdown, isEmpty: markdown === '' } }
+  });
+
   it('verifies the visible editable draft even when Android only exposes the WebView', () => {
-    const frame = { identifier: 'structured-composer-webview', rect: { width: 240, height: 90 }, visibleToUser: true };
-    const body = { visible: true, editable: true, text: '另一页保存的新正文' };
+    const body = { ...rich, text: '另一页保存的新正文' };
     const stale = { ...body, text: '旧正文' };
     const hidden = { ...body, visible: false };
-    const check = (editors: (typeof body)[], node = frame) => assertReopenedDraft([node], { editors }, body.text);
+    const check = (editors: (typeof body)[], node = frame) =>
+      assertComposerDocument([node], { editors }, documentReply('rich', body.text), {
+        requestId,
+        plainText: body.text
+      });
     expect(() => check([body])).not.toThrow();
     expect(() => check([body], { ...frame, visibleToUser: false })).toThrow('hidden');
     expect(() => check([body], { ...frame, rect: { width: 0, height: 90 } })).toThrow('hidden');
@@ -387,6 +419,101 @@ describe('composer device evidence', () => {
     ])
       expect(() => check(editors)).toThrow('editable draft');
   });
+  it('checks restored topic markdown exactly even when a source view shows just part of it', () => {
+    const markdown = '  原始正文\n[custom]保留 &amp; 原文[/custom]\n';
+    const observation = { editors: [{ ...source, text: '原始正文' }] };
+    const check = (actual: string) =>
+      assertComposerDocument([frame], observation, documentReply('source', actual), { requestId, markdown });
+    expect(check(markdown)).toMatchObject({ markdown });
+    for (const actual of ['', markdown.trim(), '原始正文']) expect(() => check(actual)).toThrow('editable draft');
+  });
+  it('proves an empty reopened draft in both the visible WebView and the complete document', () => {
+    const blank = documentReply('rich', '');
+    const expected = { requestId, plainText: '' };
+    const observed = { editors: [rich] };
+    expect(() => assertComposerDocument([frame], observed, blank, expected)).not.toThrow();
+    expect(() => assertComposerDocument([], observed, blank, expected)).toThrow('hidden');
+    expect(() => assertComposerDocument([frame], { editors: [] }, blank, expected)).toThrow('editable');
+    expect(() => assertComposerDocument([frame], { editors: [{ ...rich, text: 'x' }] }, blank, expected)).toThrow(
+      'editable'
+    );
+    for (const markdown of ['x', '![old](image.png)'])
+      expect(() => assertComposerDocument([frame], observed, documentReply('rich', markdown), expected)).toThrow(
+        'editable'
+      );
+  });
+  it('ignores only CodeMirror presentation text and refuses hidden editor panes with a layout box', () => {
+    const { document } = openDom(
+      '<div class="cm-content"><span class="cm-placeholder" aria-hidden="true">输入回复内容…</span></div>'
+    );
+    const body = document.querySelector('div')!;
+    Object.defineProperties(body, { isContentEditable: { value: true }, getClientRects: { value: () => [{}] } });
+    const check = () =>
+      assertComposerDocument([frame], captureComposerImeDom(document, 'read'), documentReply('source', ''), {
+        requestId,
+        plainText: ''
+      });
+    expect(check).not.toThrow();
+    body.append('x');
+    expect(check).toThrow('editable draft');
+    body.lastChild?.remove();
+    body.style.visibility = 'hidden';
+    expect(check).toThrow('editable');
+    body.style.visibility = 'visible';
+    body.setAttribute('aria-hidden', 'true');
+    expect(check).toThrow('editable');
+  });
+  it('requires exactly one visible editable IME target and confirms the requested mode in the submit snapshot', () => {
+    const observation = { editors: [source, { ...rich, visible: false }] };
+    expect(() => assertComposerInputMode(observation, 'source')).not.toThrow();
+    expect(() => assertComposerInputMode({ editors: [rich] }, 'rich')).not.toThrow();
+    for (const editors of [
+      [rich],
+      [source, rich],
+      [{ ...source, editable: false }],
+      [{ ...source, className: 'cm-content ProseMirror' }]
+    ])
+      expect(() => assertComposerInputMode({ editors }, 'source')).toThrow('source mode');
+    const expected = { requestId, mode: 'source' } as const;
+    const reply = documentReply('source', 'exact body');
+    expect(assertComposerDocument([frame], observation, reply, expected)).toMatchObject({ mode: 'source' });
+    expect(() => assertComposerDocument([frame], { editors: [rich] }, reply, expected)).toThrow('source mode');
+    for (const mismatch of [
+      undefined,
+      { ...reply, type: 'ERROR' },
+      { ...reply, payload: { ...reply.payload, requestId: 'old' } },
+      documentReply('rich', 'exact body')
+    ])
+      expect(() => assertComposerDocument([frame], observation, mismatch, expected)).toThrow('snapshot');
+  });
+  it('distinguishes the native private-message placeholder from a real or incompletely restored draft', () => {
+    const input = {
+      type: 'android.widget.EditText',
+      focused: true,
+      enabled: true,
+      visibleToUser: true,
+      rect: { width: 220, height: 80 },
+      label: '私信回复内容',
+      value: ''
+    };
+    const send = { label: '发送回复', enabled: false, visibleToUser: true };
+    const placeholder = { ...input, value: '输入回复内容', label: '输入回复内容' };
+    for (const blank of [input, placeholder]) expect(() => assertNativeMessageDraft([blank, send], '')).not.toThrow();
+    for (const fields of [
+      [],
+      [input, input],
+      [{ ...input, enabled: false }],
+      [{ ...input, visibleToUser: false }],
+      [{ ...input, focused: false }],
+      [{ ...input, value: undefined }],
+      [{ ...input, value: 'x' }]
+    ])
+      expect(() => assertNativeMessageDraft([...fields, send], '')).toThrow();
+    expect(() => assertNativeMessageDraft([placeholder, { ...send, enabled: true }], '')).toThrow();
+    const expected = 'Local mock reply; never sent.';
+    expect(() => assertNativeMessageDraft([{ ...input, value: expected }], expected)).not.toThrow();
+    expect(() => assertNativeMessageDraft([{ ...input, value: expected + 'x' }], expected)).toThrow();
+  });
   it('recognizes a base-URL composer whose DevTools URL is about:blank and rejects unrelated pages', () => {
     const window = openDom('<base href="https://composer.local/"><div class="ProseMirror composer-document"></div>');
     const evidence = captureComposerImeDom(window.document, 'read');
@@ -396,50 +523,38 @@ describe('composer device evidence', () => {
     expect(() => assertComposerImeDom({ ...evidence, baseURI: 'https://example.com/' })).toThrow('not the initialized');
     expect(() => assertComposerImeDom({ ...evidence, editors: [] })).toThrow('not the initialized');
   });
-  it('preserves 20 rounds of 512 distinguishable ASCII characters across fresh bounded native input batches', () => {
-    const calls: string[][] = [];
-    const adb = (...args: string[]) => {
-      calls.push(args);
-    };
-    for (let cycle = 1; cycle <= 20; cycle += 1) {
-      const input = composerImeInput(cycle, 512);
-      expect(input).toMatch(/^[a-z0-9]{512}$/);
-      expect(input).toBe(composerImeInput(cycle, 512));
-      expect(input).not.toBe(composerImeInput(cycle + 1, 512));
-      const start = calls.length;
-      expect(injectComposerImeInput(adb, input)).toHaveLength(8);
-      const batches = calls.slice(start);
-      expect(batches.every((args) => args.slice(0, 3).join(' ') === 'shell input text')).toBe(true);
-      expect(batches.map((args) => args[3]).join('')).toBe(input);
-      expect(batches.every((args) => args[3].length === 64)).toBe(true);
-      expect(new Set(batches.map((args) => args[3])).size).toBe(8);
-    }
-    expect(calls).toHaveLength(160);
-    let attempts = 0;
-    expect(() =>
-      injectComposerImeInput(
-        () => {
-          attempts += 1;
-          if (attempts === 2) throw new Error('Native input failed');
-        },
-        composerImeInput(1, 512)
-      )
-    ).toThrow('Native input failed');
-    expect(attempts).toBe(2);
+  it('injects distinguishable, bounded native input batches without retrying partial input', () => {
+    const input = composerImeInput(1, 513);
+    expect(input).toMatch(/^[a-z0-9]{513}$/);
+    expect(composerImeInput(2, 513)).not.toBe(input);
+    const adb = vi.fn((..._args: string[]) => {});
+    injectComposerImeInput(adb, input);
+    const chunks = adb.mock.calls.map(([shell, command, operation, text]) => {
+      expect([shell, command, operation]).toEqual(['shell', 'input', 'text']);
+      expect(text.length).toBeLessThanOrEqual(64);
+      return text;
+    });
+    expect(chunks.join('')).toBe(input);
+    expect(new Set(chunks).size).toBe(chunks.length);
+    adb
+      .mockClear()
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {
+        throw new Error('Native input failed');
+      });
+    expect(() => injectComposerImeInput(adb, input)).toThrow('Native input failed');
+    expect(adb).toHaveBeenCalledTimes(2);
   });
   it('reports missing characters without claiming repeated filler identifies old-text deletion', () => {
     const before = 'Local ' + 'x'.repeat(2589 - 13) + 'r sent.';
     const input = 'wzime006'.padEnd(512, 'x');
     const after = before.slice(0, 2371) + input + before.slice(2582);
-    expect(before).toHaveLength(2589);
-    expect(after).toHaveLength(2890);
     expect(() => assertComposerImeEdit(before, after, input)).toThrow('preserve the complete');
-    expect(composerImeEditEvidence(before, after, input)).toEqual({
+    expect(composerImeEditEvidence(before, after, input)).toMatchObject({
       expectedChars: 3101,
       actualChars: 2890,
       inputOccurrences: 1,
       exactInsertion: false,
-      comparison: 'Remove one full input match; repeated characters cannot identify which copy was lost',
       commonPrefix: 2371,
       unmatchedBefore: 'x'.repeat(211),
       unmatchedAfter: ''
@@ -541,6 +656,7 @@ describe('composer device evidence', () => {
         attempts: {},
         edit: {
           exists: false,
+          savedTitle: '已保存标题',
           bodyExact: true,
           otherDraftRetained: true,
           status: 'saved',
@@ -549,14 +665,17 @@ describe('composer device evidence', () => {
         }
       }
     };
-    expect(() => assertTopicEditReceipt(receipt, { token: 'edit', buildId: 'build', status: 'saved' })).not.toThrow();
-    const repeated = { ...receipt, topic: { ...receipt.topic, edit: { ...receipt.topic.edit, writes: 2 } } };
-    expect(() =>
-      assertTopicEditReceipt(repeated, { token: 'edit', buildId: 'build', status: 'saved', writes: 2 })
-    ).not.toThrow();
-    expect(() =>
-      assertTopicEditReceipt(receipt, { token: 'edit', buildId: 'build', status: 'saved', writes: 2 })
-    ).toThrow();
+    const expected = { token: 'edit', buildId: 'build', status: 'saved', title: '已保存标题' };
+    expect(() => assertTopicEditReceipt(receipt, expected)).not.toThrow();
+    const second = { ...expected, writes: 2, title: '再次编辑标题' };
+    const repeated = (savedTitle: string | undefined) => ({
+      ...receipt,
+      topic: { ...receipt.topic, edit: { ...receipt.topic.edit, writes: 2, savedTitle } }
+    });
+    expect(() => assertTopicEditReceipt(repeated(second.title), second)).not.toThrow();
+    expect(() => assertTopicEditReceipt(receipt, second)).toThrow();
+    for (const stale of [undefined, expected.title])
+      expect(() => assertTopicEditReceipt(repeated(stale), second)).toThrow();
     const retained = {
       ...receipt.topic.edit,
       exists: true,
@@ -571,8 +690,12 @@ describe('composer device evidence', () => {
     });
     const newer = { token: 'edit', buildId: 'build', title: retained.title, newerDraft: true };
     expect(() => assertTopicEditReceipt(resumed({}), newer)).not.toThrow();
-    for (const patch of [{ newerDraft: false }, { newerDraftRebased: false }, { writes: 2 }])
+    for (const patch of [{ newerDraft: false }, { newerDraftRebased: false }, { writes: 2 }, { savedTitle: '旧标题' }])
       expect(() => assertTopicEditReceipt(resumed(patch), newer)).toThrow();
+    const unknown = { ...expected, status: 'unknown' };
+    const unconfirmed = (title: string) => resumed({ title, status: 'unknown', bodyExact: true, savedTitle: '旧标题' });
+    expect(() => assertTopicEditReceipt(unconfirmed(expected.title), unknown)).not.toThrow();
+    expect(() => assertTopicEditReceipt(unconfirmed('旧标题'), unknown)).toThrow();
     for (const patch of [
       { bodyExact: false },
       { otherDraftRetained: false },
@@ -583,10 +706,106 @@ describe('composer device evidence', () => {
       expect(() =>
         assertTopicEditReceipt(
           { ...receipt, topic: { ...receipt.topic, edit: { ...receipt.topic.edit, ...patch } } },
-          { token: 'edit', buildId: 'build', status: 'saved' }
+          expected
         )
       ).toThrow();
   });
+  it('closes the observation even when collecting and persisting the evidence both fail', async () => {
+    const read = new Error('Read subtype failed');
+    const close = new Error('Remove port failed');
+    const write = new Error('Write evidence failed');
+    const dom = {
+      close: vi.fn((): void => {
+        throw close;
+      })
+    };
+    const persist = vi.fn(() => {
+      throw write;
+    });
+    const failure = await rejectionOf(
+      withComposerDomEvidence(dom, persist, async () => {
+        throw read;
+      })
+    );
+    expectCauses(failure, read, close, write);
+    const result = {};
+    recordComposerFailure({ result, error: failure, persist: vi.fn(), evidence: {} });
+    expect(result).toMatchObject({ passed: false, causes: [read.message, close.message, write.message] });
+    dom.close.mockImplementation(() => {});
+    await expect(withComposerDomEvidence(dom, persist, async () => {})).rejects.toBe(write);
+    expect(dom.close).toHaveBeenCalledTimes(2);
+    expect(persist).toHaveBeenCalledTimes(2);
+  });
+
+  function keyboard(original = '42') {
+    const state = { ime: 'fixture.IME', subtype: original, switches: 0, visible: true };
+    const settings = {
+      ime: state.ime,
+      original,
+      subtype: 88,
+      languageSwitch: [250, 2100],
+      taps: [
+        [320, 1700],
+        [330, 2000]
+      ],
+      checkKeyboard: () => {
+        if (!state.visible) throw new Error('Keyboard hidden');
+      },
+      adb: (...args: string[]) => {
+        switch (args.join(' ')) {
+          case 'shell settings get secure default_input_method':
+            return state.ime;
+          case 'shell settings get secure selected_input_method_subtype':
+            return state.subtype;
+          case 'shell input tap 250 2100':
+            state.switches++;
+            state.subtype = state.subtype === original ? '88' : original;
+            return '';
+          default:
+            throw new Error('Unexpected keyboard command');
+        }
+      }
+    };
+    return { state, settings };
+  }
+
+  it('restores a switch made for Pinyin on success and failure without switching an already selected language', async () => {
+    for (const original of ['42', '88']) {
+      const { state, settings } = keyboard(original);
+      await withPinyinLanguage(settings, async () => expect(state.subtype).toBe('88'));
+      expect(state).toMatchObject({ subtype: original, switches: original === '88' ? 0 : 2 });
+    }
+    const { state, settings } = keyboard();
+    const write = new Error('Evidence volume full');
+    await expect(
+      withPinyinLanguage(settings, async () => {
+        throw write;
+      })
+    ).rejects.toBe(write);
+    expect(state).toMatchObject({ subtype: '42', switches: 2 });
+  });
+
+  it('blocks uncertain keyboard restoration without tapping another IME, language or window', async () => {
+    for (const original of ['null', '-1']) {
+      const { state, settings } = keyboard(original);
+      await expect(withPinyinLanguage(settings, vi.fn())).rejects.toThrow('BLOCKED_BY_ENV');
+      expect(state.switches).toBe(0);
+    }
+    for (const changed of [{ ime: 'user.IME' }, { subtype: '23' }, { visible: false }]) {
+      const { state, settings } = keyboard();
+      const error = new Error('Pinyin proof failed');
+      const failure = await rejectionOf(
+        withPinyinLanguage(settings, async () => {
+          Object.assign(state, changed);
+          throw error;
+        })
+      );
+      expect(failure).toMatchObject({ message: expect.stringContaining('BLOCKED_BY_ENV') });
+      expect((failure as AggregateError).errors[0]).toBe(error);
+      expect(state.switches).toBe(1);
+    }
+  });
+
   it('persists the original failure before best-effort evidence and retains capture errors without retrying', () => {
     const result = { passed: true, error: '', detail: '', evidenceError: '' };
     const saved: (typeof result)[] = [];
@@ -624,15 +843,16 @@ describe('composer device evidence', () => {
     });
     expect(saved[1]).toEqual(result);
   });
+  const proofAvds = [
+    'WZ_Performance_Isolated_20261201',
+    'WZ_ComposerInsets_0916',
+    'WZ_TopicCreation_Test_API35',
+    'WZ_ComposerExpressions_Test_API35_20261005',
+    'WZ_StateModel_Composer_API35_20261114',
+    'WZ_Review_Composer_API35'
+  ];
   it('passes the exact allowlisted device into replay context variables', () => {
-    for (const avd of [
-      'WZ_Performance_Isolated_20261201',
-      'WZ_ComposerInsets_0916',
-      'WZ_TopicCreation_Test_API35',
-      'WZ_ComposerExpressions_Test_API35_20261005',
-      'WZ_StateModel_Composer_API35_20261114',
-      'WZ_Review_Composer_API35'
-    ]) {
+    for (const avd of proofAvds) {
       const args = composerReplayArgs({ name: 'submit', avd, submitLabel: '发送回复' });
       expect(args).toContain(`PROOF_DEVICE=${avd}`);
       expect(args.slice(0, 2)).toEqual(['replay', 'dev/composer-proof/submit.ad']);
@@ -650,7 +870,12 @@ describe('composer device evidence', () => {
     expect(isTopicCreationReceiptSettled({ topic: { ...receipt.topic, writes: 1 } }, 'nodeseek', 'posted')).toBe(false);
   });
   it('opens the restored draft for inspection once the user can choose 输入正文', () => {
-    const title = { type: 'android.widget.EditText', value: 'Local nodeseek topic proof' };
+    const title = {
+      type: 'android.widget.EditText',
+      enabled: true,
+      visibleToUser: true,
+      value: 'Local nodeseek topic proof'
+    };
     const toolbar = { label: '发帖常用工具栏' };
     const input = { type: 'android.widget.Button', label: '输入正文', enabled: true, visibleToUser: true };
     const frame = { identifier: 'structured-composer-webview', rect: { width: 240, height: 90 }, visibleToUser: true };
@@ -666,19 +891,14 @@ describe('composer device evidence', () => {
     for (const change of [{ enabled: false }, { visibleToUser: false }, { type: 'android.widget.TextView' }])
       expect(isTopicEditorReady([...reopened, { ...input, ...change }], edited.value)).toBe(false);
     expect(isTopicEditorReady([...reopened, input], edited.value)).toBe(true);
+    for (const change of [{ enabled: false }, { visibleToUser: false }])
+      expect(isTopicEditorReady([{ ...edited, ...change }, toolbar, frame, input], edited.value)).toBe(false);
     expect(isTopicEditorReady([edited, toolbar, input, { ...frame, visibleToUser: false }], edited.value)).toBe(false);
     for (const label of ['正在初始化编辑器…', '编辑器初始化中', '正在恢复草稿…', '正在读取原站发帖规则…'])
       expect(isTopicEditorReady([...nodes, { label }], title.value)).toBe(false);
   });
   it('accepts only the exact isolated proof AVD names', () => {
-    for (const name of [
-      'WZ_ComposerInsets_0916',
-      'WZ_TopicCreation_Test_API35',
-      'WZ_ComposerExpressions_Test_API35_20261005',
-      'WZ_StateModel_Composer_API35_20261114',
-      'WZ_Review_Composer_API35'
-    ])
-      expect(() => assertComposerProofAvd(name)).not.toThrow();
+    for (const name of proofAvds) expect(() => assertComposerProofAvd(name)).not.toThrow();
     for (const name of [
       '',
       'emulator-5554',
@@ -753,12 +973,34 @@ describe('composer device evidence', () => {
     );
     expect(() => composerSafeTop('')).toThrow('geometry unavailable');
   });
+  const windowInsets = (visible: boolean) =>
+    `mCurrentFocus=Window{fixture u0 com.wz.reader/com.wz.reader.MainActivity}
+    mDisplayFrame=Rect(0, 0 - 1080, 2400)
+    InsetsSource id=3 type=ime frame=[0,1517][1080,2400] visible=${visible}
+    InsetsSource id=4 type=navigationBars frame=[0,2337][1080,2400] visible=true`;
+  it('requires the proof window and a visible keyboard around Pinyin taps at the original screen size', () => {
+    const size = { width: 1080, height: 2400 };
+    const points = [[250, 2100]];
+    const visible = windowInsets(true);
+    expect(() => assertPinyinKeyboard(visible, size, points)).not.toThrow();
+    expect(() => assertPinyinKeyboard(visible.replace('MainActivity', 'OtherActivity'), size, points)).toThrow('focus');
+    expect(() => assertPinyinKeyboard(windowInsets(false), size, points)).toThrow('geometry');
+    expect(() => assertPinyinKeyboard(visible, { ...size, width: 1920 }, points)).toThrow('geometry');
+    expect(() => assertPinyinKeyboard(visible, size, [[250, 1500]])).toThrow('geometry');
+  });
+  it('restores the language when candidate taps leave the keyboard but the switch remains reachable', async () => {
+    const { state, settings } = keyboard();
+    const checkKeyboard = (points: number[][]) => {
+      const keyboard = windowInsets(true).replace('1517', state.subtype === '88' ? '1850' : '1517');
+      assertPinyinKeyboard(keyboard, { width: 1080, height: 2400 }, points);
+    };
+    const input = vi.fn();
+    await expect(withPinyinLanguage({ ...settings, checkKeyboard }, input)).rejects.toThrow('geometry');
+    expect(state).toMatchObject({ subtype: '42', switches: 2 });
+    expect(input).not.toHaveBeenCalled();
+  });
+
   it('requires the topic footer and safe area to follow actual IME visibility after a native panel closes', () => {
-    const windowInsets = (visible: boolean) =>
-      `mCurrentFocus=Window{fixture u0 com.wz.reader/com.wz.reader.MainActivity}
-      mDisplayFrame=Rect(0, 0 - 1080, 2400)
-      InsetsSource id=3 type=ime frame=[0,1517][1080,2400] visible=${visible}
-      InsetsSource id=4 type=navigationBars frame=[0,2337][1080,2400] visible=true`;
     const nodes = (height: number, footerBottom: number, footerHeight = 157) => [
       { identifier: 'create-topic-safe-area', rect: { x: 0, y: 0, width: 1080, height } },
       {
@@ -788,38 +1030,25 @@ describe('composer device evidence', () => {
     compressed[2].rect.y = compressed[3].rect.y - 60;
     expect(() => assertTopicCreationKeyboardGeometry(compressed, windowInsets(true), true)).toThrow('editing space');
   });
-  it('covers every structured reply state, submission lock and oversized snapshot exactly once', () => {
-    const ids = composerCases.map((scenario) => scenario.id);
-    expect(new Set(ids).size).toBe(ids.length);
-    const expected = ['nodeseek', 'linuxdo'].flatMap((source) =>
-      ['rich', 'source'].flatMap((mode) =>
-        ['sheet', 'fullscreen'].flatMap((panel) =>
-          ['shown', 'hidden'].map((ime) => `${source}-${mode}-${panel}-${ime}`)
-        )
-      )
-    );
-    expect(
-      new Set(ids.filter((id) => /^(nodeseek|linuxdo)-(rich|source)-(sheet|fullscreen)-(shown|hidden)$/.test(id)))
-    ).toEqual(new Set(expected));
-    expect(
-      new Set(
-        composerCases
-          .filter((scenario) => 'stress' in scenario && scenario.stress === 'submission-lock')
-          .map(({ id }) => id)
-      )
-    ).toEqual(
-      new Set([
-        'submission-lock-nodeseek-rich',
-        'submission-lock-nodeseek-source',
-        'submission-lock-linuxdo-rich',
-        'submission-lock-linuxdo-source'
-      ])
-    );
-    expect(ids).toContain('snapshot-nodeseek-source-over-limit');
+  it('keeps each reply configuration independently selectable, including locked submissions and long drafts', () => {
+    expect(new Set(composerCases.map(({ id }) => id)).size).toBe(composerCases.length);
+    const replies = composerCases.filter((item) => item.entry === 'reply');
+    const ordinary = replies.filter((item) => !('stress' in item) && !('outcome' in item));
+    const fullscreen = { presentation: 'fullscreen', keyboard: 'shown' };
+    for (const source of ['nodeseek', 'linuxdo']) {
+      for (const mode of ['rich', 'source']) {
+        expect(replies).toContainEqual(
+          expect.objectContaining({ ...fullscreen, source, mode, stress: 'submission-lock', outcome: 'success' })
+        );
+        for (const presentation of ['sheet', 'fullscreen'])
+          for (const keyboard of ['shown', 'hidden'])
+            expect(ordinary).toContainEqual(expect.objectContaining({ source, mode, presentation, keyboard }));
+      }
+    }
+    const sourceMode = { ...fullscreen, source: 'nodeseek', mode: 'source' };
+    expect(replies).toContainEqual(expect.objectContaining({ ...sourceMode, stress: 'snapshot-limit' }));
     for (const fontScale of [1, 1.3])
-      expect(composerCases).toContainEqual(
-        expect.objectContaining({ stress: 'long-draft', mode: 'source', fontScale })
-      );
+      expect(replies).toContainEqual(expect.objectContaining({ ...sourceMode, stress: 'long-draft', fontScale }));
   });
   it('requires durable topic outcomes, one dispatch and independent drafts', () => {
     const expectedTopic = { token: 'run-a', buildId: 'build-a', source: 'linuxdo', status: 'enqueued' };
@@ -831,17 +1060,30 @@ describe('composer device evidence', () => {
         writes: 1,
         blockedRequests: 0,
         attempts: { linuxdo: 'enqueued' },
-        drafts: { nodeseek: { retained: true }, linuxdo: { empty: true }, yaohuo: { retained: true } }
+        drafts: { nodeseek: { retained: true }, linuxdo: { exists: false }, yaohuo: { retained: true } }
       }
     };
     expect(() => assertTopicCreationReceipt(proof, expectedTopic)).not.toThrow();
+    for (const [status, target] of [
+      ['posted', 'Topic'],
+      ['enqueued', 'MainTabs']
+    ] as const) {
+      const expected = { ...expectedTopic, status };
+      for (const route of [target, '', undefined, 'Other', status === 'posted' ? 'MainTabs' : 'Topic']) {
+        const value = { ...proof, topic: { ...proof.topic, attempts: { linuxdo: status }, route } };
+        expect(isTopicCreationReceiptSettled(value, 'linuxdo', status)).toBe(route === target);
+        if (route === target) expect(() => assertTopicCreationReceipt(value, expected)).not.toThrow();
+        else expect(() => assertTopicCreationReceipt(value, expected)).toThrow('route');
+      }
+    }
     for (const update of [
       { writes: 2 },
       { blockedRequests: 1 },
       { route: 'TopicComposer' },
       { attempts: { linuxdo: 'unknown' } },
       { drafts: { ...proof.topic.drafts, nodeseek: { retained: false } } },
-      { drafts: { ...proof.topic.drafts, linuxdo: { empty: false } } }
+      { drafts: { ...proof.topic.drafts, linuxdo: { exists: true } } },
+      { drafts: { ...proof.topic.drafts, linuxdo: {} } }
     ])
       expect(() =>
         assertTopicCreationReceipt({ ...proof, topic: { ...proof.topic, ...update } }, expectedTopic)
@@ -859,11 +1101,12 @@ describe('composer device evidence', () => {
     expect(() => assertTopicCreationReceipt(unknown, { ...expectedTopic, noWrites: true })).toThrow();
   });
   it('covers every creation provider, Yaohuo form kind and durable draft transition', () => {
-    expect(new Set(topicCreationCases.map(({ id }) => id)).size).toBe(topicCreationCases.length);
     for (const source of ['nodeseek', 'linuxdo', 'yaohuo'])
       for (const outcome of ['success', 'rejected', 'unconfirmed'])
         expect(topicCreationCases).toContainEqual(expect.objectContaining({ source, outcome }));
-    for (const stress of ['gift', 'poll', 'resources', 'files', 'switch', 'restart', 'panel-keyboard'])
+    for (const stress of ['gift', 'poll', 'resources', 'files'])
+      expect(topicCreationCases).toContainEqual(expect.objectContaining({ source: 'yaohuo', stress }));
+    for (const stress of ['switch', 'restart', 'panel-keyboard'])
       expect(topicCreationCases).toContainEqual(expect.objectContaining({ stress }));
   });
   it('requires Yaohuo active multipart fields and refuses dispatch hidden by a process restart', () => {
@@ -875,7 +1118,7 @@ describe('composer device evidence', () => {
         writes: 1,
         blockedRequests: 0,
         attempts: { yaohuo: 'posted' },
-        drafts: { nodeseek: { retained: true }, linuxdo: { retained: true }, yaohuo: { empty: true } },
+        drafts: { nodeseek: { retained: true }, linuxdo: { retained: true }, yaohuo: { exists: false } },
         lastWrite: {
           path: '/bbs/book_view_addfile.aspx',
           fields: { book_title: 1, book_content: 1, book_file: 1, book_file_info: 1, num: 1 }
@@ -884,6 +1127,11 @@ describe('composer device evidence', () => {
     };
     const expectedTopic = { token: 'run-a', buildId: 'build-a', source: 'yaohuo', status: 'posted', kind: 'files' };
     expect(() => assertTopicCreationReceipt(base, expectedTopic)).not.toThrow();
+    // A file-only draft was previously reported as empty because its two text fields were blank.
+    const residual = { ...base.topic.drafts, yaohuo: { exists: true, empty: true } };
+    expect(() =>
+      assertTopicCreationReceipt({ ...base, topic: { ...base.topic, drafts: residual } }, expectedTopic)
+    ).toThrow('draft');
     for (const change of [
       { path: '/bbs/book_view_add.aspx' },
       { fields: { ...base.topic.lastWrite.fields, book_file: 0 } },
@@ -911,309 +1159,141 @@ describe('composer device evidence', () => {
   });
 });
 
-async function openComposerConnection(configure?: (socket: FakeComposerSocket) => void) {
-  vi.useFakeTimers();
-  const sockets: FakeComposerSocket[] = [];
-  const pending: Promise<unknown>[] = [];
-  const removePort = vi.fn((_endpoint: string) => '');
-  function adb(...args: string[]) {
-    if (args.includes('pidof')) return '1212';
-    if (args[0] === 'forward' && args[1] === 'tcp:0') return '37001';
-    if (args[0] === 'forward' && args[1] === '--remove') return removePort(args[2]);
-    throw new Error(`Unexpected fake adb: ${args.join(' ')}`);
-  }
-  class ConnectionSocket extends FakeComposerSocket {
-    constructor() {
-      super();
-      sockets.push(this);
-      configure?.(this);
-      void Promise.resolve().then(() => this.dispatchEvent(new Event('open')));
-    }
-  }
-  vi.stubGlobal('WebSocket', ConnectionSocket);
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async () => Response.json([{ type: 'page', webSocketDebuggerUrl: 'ws://fake.invalid' }]))
-  );
-  let dom: Awaited<ReturnType<typeof connectComposerImeDom>> | undefined;
-  onTestFinished(async () => {
-    try {
-      removePort.mockImplementation(() => '');
-      for (const socket of sockets) {
-        socket.sendFailure = undefined;
-        socket.closeFailure = undefined;
-      }
-      try {
-        dom?.close();
-      } finally {
-        await vi.advanceTimersByTimeAsync(5000);
-        await Promise.allSettled(pending);
-      }
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-      vi.restoreAllMocks();
-    }
-  });
-
-  dom = await connectComposerImeDom(adb);
-  const socket = sockets[0];
-  if (!socket) throw new Error('No actual connection socket created');
-  function observe(rpc: Promise<unknown>) {
-    const settled = vi.fn();
-    pending.push(
-      rpc.then(
-        () => settled('resolved'),
-        () => settled('rejected')
-      )
-    );
-    return settled;
-  }
-  return { dom, socket, pending, observe, removePort };
-}
-
-class FakeComposerSocket extends EventTarget {
-  initial = true;
-  sendFailure: Error | undefined;
-  closeFailure: Error | undefined;
+class ComposerSocket extends EventTarget {
   requests: number[] = [];
+  close = vi.fn(() => this.dispatchEvent(new Event('close')));
   send = vi.fn((raw: string) => {
-    if (this.sendFailure) throw this.sendFailure;
     const { id } = JSON.parse(raw);
     this.requests.push(id);
-    if (this.initial) {
-      this.initial = false;
-      void Promise.resolve().then(() =>
-        this.reply(id, { baseURI: 'https://composer.local/', editors: [{ className: 'ProseMirror' }] })
-      );
-    }
+    if (this.requests.length === 1)
+      this.reply(id, {
+        result: { value: { baseURI: 'https://composer.local/', editors: [{ className: 'ProseMirror' }] } }
+      });
   });
-  close = vi.fn(() => {
-    if (this.closeFailure) throw this.closeFailure;
-    this.dispatchEvent(new Event('close'));
-  });
-  reply(id: number, value: unknown) {
-    this.replyResult(id, { result: { value } });
-  }
-  replyResult(id: number, result: unknown) {
+  reply(id: number, result: unknown) {
     this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, result }) }));
   }
 }
 
-it('settles public text input with an empty protocol result while preserving evaluated values', async () => {
-  const { dom, socket } = await openComposerConnection();
-  const inserted = dom.insertText('public input 😀');
-  const evaluated = dom.evaluate('document.activeElement.className');
-  expect(socket.send.mock.calls.slice(-2).map(([raw]) => JSON.parse(raw))).toEqual([
-    { id: socket.requests[1], method: 'Input.insertText', params: { text: 'public input 😀' } },
-    {
-      id: socket.requests[2],
-      method: 'Runtime.evaluate',
-      params: { expression: 'document.activeElement.className', returnByValue: true }
+async function openComposerConnection(configure?: (socket: ComposerSocket) => void) {
+  vi.useFakeTimers();
+  const socket = new ComposerSocket();
+  const removePort = vi.fn((_endpoint: string) => '');
+  const adb = (...args: string[]) => {
+    if (args.includes('pidof')) return '1212';
+    if (args[0] === 'forward' && args[1] === 'tcp:0') return '37001';
+    if (args[0] === 'forward' && args[1] === '--remove') return removePort(args[2]);
+    throw new Error(`Unexpected adb command: ${args.join(' ')}`);
+  };
+  vi.stubGlobal(
+    'WebSocket',
+    class {
+      constructor() {
+        configure?.(socket);
+        void Promise.resolve().then(() => socket.dispatchEvent(new Event('open')));
+        return socket;
+      }
     }
-  ]);
-  socket.replyResult(socket.requests[1], {});
-  socket.reply(socket.requests[2], { className: 'cm-content' });
-  expect(await inserted).toEqual({});
-  expect(await evaluated).toEqual({ className: 'cm-content' });
+  );
+  vi.stubGlobal('fetch', async () => Response.json([{ type: 'page', webSocketDebuggerUrl: 'ws://fake.invalid' }]));
+  onTestFinished(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const dom = await connectComposerImeDom(adb);
+  onTestFinished(() => dom.close());
+  return { dom, socket, removePort };
+}
+
+it('matches out-of-order DOM replies to input and evaluation and releases completed listeners', async () => {
+  const { dom, socket } = await openComposerConnection();
+  const idle = getEventListeners(socket, 'message').length;
+  const text = 'public input 😀';
+  const expression = 'document.activeElement.className';
+  const inserted = dom.insertText(text);
+  const evaluated = dom.evaluate(expression);
+  const [input, read] = socket.send.mock.calls.slice(-2).map(([raw]) => JSON.parse(raw));
+  expect(input).toMatchObject({ method: 'Input.insertText', params: { text } });
+  expect(read).toMatchObject({ method: 'Runtime.evaluate', params: { expression, returnByValue: true } });
+  socket.reply(read.id, { result: { value: 'cm-content' } });
+  socket.reply(input.id, {});
+  expect(await Promise.all([inserted, evaluated])).toEqual([{}, 'cm-content']);
+  expect(getEventListeners(socket, 'message')).toHaveLength(idle);
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it.each(['evaluate', 'insertText'] as const)(
-  'retires a failed synchronous %s send timer and response listener',
-  async (method) => {
-    const { dom, socket } = await openComposerConnection();
-    const failure = new Error('controlled send failure');
-    const remove = vi.spyOn(socket, 'removeEventListener');
-    socket.sendFailure = failure;
-    await expect(dom[method]('failed')).rejects.toBe(failure);
-    expect(vi.getTimerCount()).toBe(0);
-    expect(remove.mock.calls.filter(([event]) => event === 'message')).toHaveLength(1);
-  }
-);
-
-it.each(['evaluate', 'insertText'] as const)(
-  'settles an owned pending %s RPC when the connection is closed',
-  async (method) => {
-    const { dom, observe } = await openComposerConnection();
-    const settled = observe(dom[method]('pending'));
-    dom.close();
-    await Promise.resolve();
-    expect(settled).toHaveBeenCalledExactlyOnceWith('rejected');
-    expect(vi.getTimerCount()).toBe(0);
-  }
-);
-
-it('consumes the owned port cleanup once across repeated close', async () => {
-  const { dom, removePort } = await openComposerConnection();
-  dom.close();
-  dom.close();
-  expect(removePort).toHaveBeenCalledExactlyOnceWith('tcp:37001');
-});
-
-it('still removes the owned port when socket close throws', async () => {
-  const { dom, socket, removePort } = await openComposerConnection();
-  const failure = new Error('controlled socket close failure');
-  socket.closeFailure = failure;
-  expect(() => dom.close()).toThrow(failure);
-  expect(removePort).toHaveBeenCalledExactlyOnceWith('tcp:37001');
-  socket.closeFailure = undefined;
-  dom.close();
-  expect(socket.close).toHaveBeenCalledTimes(2);
-  expect(removePort).toHaveBeenCalledExactlyOnceWith('tcp:37001');
-});
-
-it('keeps concurrent RPC identity and the existing request deadline', async () => {
-  const { dom, socket, pending } = await openComposerConnection();
-  const a = dom.evaluate('a');
-  const b = dom.evaluate('b');
-  socket.reply(socket.requests[2], 'b-result');
-  socket.reply(socket.requests[1], 'a-result');
-  expect(await Promise.all([a, b])).toEqual(['a-result', 'b-result']);
-  expect(vi.getTimerCount()).toBe(0);
-  const inputExpired = expect(dom.insertText('expired')).rejects.toThrow('Composer DOM capture timed out');
-  pending.push(inputExpired);
-  const expired = expect(dom.evaluate('expired')).rejects.toThrow('Composer DOM capture timed out');
-  pending.push(expired);
-  await vi.advanceTimersByTimeAsync(5000);
-  await Promise.all([expired, inputExpired]);
-  expect(vi.getTimerCount()).toBe(0);
-});
-
-it.each(['close', 'error'])('settles all owned RPCs after a native socket %s event', async (event) => {
-  const { dom, socket, observe } = await openComposerConnection();
-  const evaluated = observe(dom.evaluate('0'));
-  const inserted = observe(dom.insertText('1'));
-  socket.dispatchEvent(new Event(event));
-  await Promise.resolve();
-  expect(evaluated).toHaveBeenCalledExactlyOnceWith('rejected');
-  expect(inserted).toHaveBeenCalledExactlyOnceWith('rejected');
-  expect(vi.getTimerCount()).toBe(0);
-});
-
-it('rejects a retired connection before allocating another RPC or timer', async () => {
-  const { dom, socket, pending } = await openComposerConnection();
-  dom.close();
-  const rejected = expect(dom.evaluate('retired')).rejects.toThrow('Composer DOM connection closed');
-  pending.push(rejected);
-  expect(socket.send).toHaveBeenCalledTimes(1);
-  expect(vi.getTimerCount()).toBe(0);
-  await rejected;
-});
-
-it('retries only the unconfirmed port cleanup after a successful socket close', async () => {
-  const { dom, socket, removePort } = await openComposerConnection();
-  const failure = new Error('controlled port removal failure');
-  removePort.mockImplementation(() => {
+it('retires failed sends and timed-out RPCs without leaking listeners', async () => {
+  const { dom, socket } = await openComposerConnection();
+  const idle = getEventListeners(socket, 'message').length;
+  const failure = new Error('send failed');
+  socket.send.mockImplementationOnce(() => {
     throw failure;
   });
-  expect(thrownBy(() => dom.close())).toBe(failure);
-  removePort.mockImplementation(() => '');
-  dom.close();
-  expect(socket.close).toHaveBeenCalledTimes(1);
-  expect(removePort.mock.calls).toEqual([['tcp:37001'], ['tcp:37001']]);
+  await expect(dom.insertText('failed')).rejects.toBe(failure);
+  expect(vi.getTimerCount()).toBe(0);
+  const expired = expect(dom.evaluate('expired')).rejects.toThrow('timed out');
+  await vi.advanceTimersByTimeAsync(5000);
+  await expired;
+  expect(getEventListeners(socket, 'message')).toHaveLength(idle);
+  expect(vi.getTimerCount()).toBe(0);
 });
 
-it('preserves both socket and port cleanup failures', async () => {
+it.each(['close', 'error', 'dispose'])('retires all RPCs on %s and refuses further sends', async (event) => {
   const { dom, socket, removePort } = await openComposerConnection();
-  const socketFailure = new Error('controlled socket cleanup');
-  const portFailure = new Error('controlled port cleanup');
-  socket.closeFailure = socketFailure;
-  removePort.mockImplementation(() => {
-    throw portFailure;
-  });
-  expectCauses(
-    thrownBy(() => dom.close()),
-    socketFailure,
-    portFailure
-  );
+  const pending = Promise.allSettled([dom.evaluate('0'), dom.insertText('1')]);
+  if (event === 'dispose') dom.close();
+  else socket.dispatchEvent(new Event(event));
+  expect((await pending).map((r) => r.status)).toEqual(['rejected', 'rejected']);
+  const sent = socket.requests.length;
+  await expect(dom.evaluate('late')).rejects.toThrow();
+  expect(socket.requests).toHaveLength(sent);
+  dom.close();
+  expect(removePort).toHaveBeenCalledExactlyOnceWith('tcp:37001');
+  expect(getEventListeners(socket, 'message')).toHaveLength(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(['socket', 'port', 'both'])('retries only the failed parts of %s cleanup', async (failure) => {
+  const { dom, socket, removePort } = await openComposerConnection();
+  const socketError = new Error('socket');
+  const portError = new Error('port');
+  if (failure !== 'port')
+    socket.close.mockImplementationOnce(() => {
+      throw socketError;
+    });
+  if (failure !== 'socket')
+    removePort.mockImplementationOnce(() => {
+      throw portError;
+    });
+  const error = thrownBy(dom.close);
+  if (failure === 'both') expectCauses(error, socketError, portError);
+  else expect(error).toBe(failure === 'socket' ? socketError : portError);
+  dom.close();
+  expect(socket.close).toHaveBeenCalledTimes(failure === 'port' ? 1 : 2);
+  expect(removePort).toHaveBeenCalledTimes(failure === 'socket' ? 1 : 2);
 });
 
 it('preserves the original connection failure when cleanup also fails', async () => {
-  const original = new Error('controlled initial capture send');
-  const cleanup = new Error('controlled initial capture close');
+  const original = new Error('initial capture failed');
+  const cleanup = new Error('socket close failed');
   const error = await rejectionOf(
     openComposerConnection((socket) => {
-      socket.sendFailure = original;
-      socket.closeFailure = cleanup;
+      socket.send.mockImplementationOnce(() => {
+        throw original;
+      });
+      socket.close.mockImplementationOnce(() => {
+        throw cleanup;
+      });
     })
   );
   expectCauses(error, original, cleanup);
 });
 
-it('retires completed RPC cancellation callbacks before closing the connection', async () => {
-  const { dom, socket } = await openComposerConnection();
-  const remove = vi.spyOn(socket, 'removeEventListener');
-  for (let index = 0; index < 25; index++) {
-    const reply = dom.evaluate(String(index));
-    socket.reply(socket.requests[socket.requests.length - 1], index);
-    expect(await reply).toBe(index);
-  }
-  const removed = () => remove.mock.calls.filter(([event]) => event === 'message').length;
-  expect(removed()).toBe(25);
-  dom.close();
-  expect(removed()).toBe(25);
-  expect(vi.getTimerCount()).toBe(0);
-});
-
-it('retires the opening wait when a native connection error precedes open', async () => {
+it('rejects a connection error before open without leaving a deadline active', async () => {
   await expect(
     openComposerConnection((socket) => {
       void Promise.resolve().then(() => socket.dispatchEvent(new Event('error')));
     })
-  ).rejects.toThrow('Composer DOM connection failed');
-});
-
-it('invalidates a proof APK when native code, resources or its build input changes, without hashing native build output', () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'wz-composer-hash-'));
-  const write = (file: string, contents = '') => {
-    const target = path.join(root, file);
-    mkdirSync(path.dirname(target), { recursive: true });
-    writeFileSync(target, contents);
-  };
-  try {
-    for (const directory of ['src', 'plugins', 'patches', 'dev/composer-proof'])
-      mkdirSync(path.join(root, directory), { recursive: true });
-    for (const name of ['forum-platform', 'forum-content-selection']) {
-      mkdirSync(path.join(root, 'modules', name, 'android/src/main'), { recursive: true });
-      write(`modules/${name}/android/build.gradle`);
-      write(`modules/${name}/expo-module.config.json`, '{}');
-    }
-    for (const file of [
-      'tests/ui/composerSubmissionFixture.tsx',
-      'tests/ui/composerMessageFixture.tsx',
-      'tests/ui/topicCreationFixture.tsx',
-      'tests/helpers/topicCreationTransport.ts',
-      'tests/helpers/uploadReceipt.ts',
-      'tests/helpers/topicEditingTransport.ts',
-      'tests/helpers/jsonResponse.ts',
-      'tests/helpers/accountSessions.ts',
-      'modules/forum-platform/android/consumer-rules.pro',
-      'scripts/device-proof-build.mjs',
-      'scripts/release-environment.mjs',
-      'package-lock.json',
-      'app.json'
-    ])
-      write(file);
-    let previous = androidInputs(root, 'dev/composer-proof/index.tsx').source;
-    for (const file of [
-      'modules/forum-platform/android/src/main/Example.kt',
-      'modules/forum-platform/android/src/main/AndroidManifest.xml',
-      'modules/forum-platform/android/src/main/res/xml/provider.xml',
-      'modules/forum-content-selection/android/src/main/Selection.kt',
-      'tests/helpers/jsonResponse.ts',
-      'scripts/device-proof-build.mjs'
-    ]) {
-      write(file, 'changed build input');
-      const next = androidInputs(root, 'dev/composer-proof/index.tsx').source;
-      expect(next).not.toBe(previous);
-      previous = next;
-    }
-    write('modules/forum-platform/android/build/generated/output.kt', 'generated');
-    write('modules/forum-platform/android/src/test/ExampleTest.kt', 'test-only');
-    expect(androidInputs(root, 'dev/composer-proof/index.tsx').source).toBe(previous);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  ).rejects.toThrow('connection failed');
+  expect(vi.getTimerCount()).toBe(0);
 });

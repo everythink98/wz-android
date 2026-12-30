@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 
 import path from 'node:path';
@@ -51,7 +51,7 @@ function listTrackedFiles(repoRoot: string): string[] {
 }
 
 function listContradictedTrackedFiles(repoRoot: string): string[] {
-  return execFileSync('git', ['ls-files', '-z', '-i', '-c', '--exclude-standard'], {
+  return execFileSync('git', ['ls-files', '-z', '-i', '-c', '--exclude-per-directory=.gitignore'], {
     cwd: repoRoot,
     encoding: 'utf8'
   })
@@ -60,23 +60,20 @@ function listContradictedTrackedFiles(repoRoot: string): string[] {
 }
 
 function listIgnoredPaths(repoRoot: string, samplePaths: readonly string[]): Set<string> {
-  if (samplePaths.length === 0) return new Set();
-  try {
-    return new Set(
-      execFileSync('git', ['check-ignore', '-z', '--no-index', '--stdin'], {
-        cwd: repoRoot,
-        input: `${samplePaths.join('\0')}\0`,
-        encoding: 'utf8'
-      })
-        .split('\0')
-        .filter(Boolean)
-    );
-  } catch (error) {
-    if (typeof error === 'object' && error !== null && 'status' in error && error.status === 1) {
-      return new Set();
-    }
-    throw error;
+  const result = spawnSync('git', ['check-ignore', '-z', '--verbose', '--no-index', '--stdin'], {
+    cwd: repoRoot,
+    input: `${samplePaths.join('\0')}\0`,
+    encoding: 'utf8'
+  });
+  expect([0, 1], result.error?.message ?? result.stderr).toContain(result.status);
+  const ignored = new Set<string>();
+  // With -z --verbose Git returns source, line, pattern and path, including negated matches.
+  const fields = result.stdout.split('\0');
+  for (let index = 0; index + 3 < fields.length; index += 4) {
+    const [source, , pattern, file] = fields.slice(index, index + 4);
+    if (source === '.gitignore' && !pattern.startsWith('!')) ignored.add(file);
   }
+  return ignored;
 }
 
 describe('repository git hygiene and secret-artifact boundaries', () => {
@@ -111,17 +108,21 @@ describe('repository git hygiene and secret-artifact boundaries', () => {
     execFileSync('git', ['init'], { cwd: fixtureRoot, stdio: 'ignore' });
     // Keep Git's default path octal-quoting enabled so global core.quotepath=false cannot mask regressions.
     execFileSync('git', ['config', 'core.quotepath', 'true'], { cwd: fixtureRoot, stdio: 'ignore' });
-    execFileSync('git', ['add', '--', '.gitignore', 'src/正常模块.ts', '阅读记录.db'], {
+    execFileSync('git', ['add', '-f', '--', '.gitignore', 'src/正常模块.ts', '阅读记录.db'], {
       cwd: fixtureRoot,
       stdio: 'ignore'
     });
 
+    writeFileSync(path.join(fixtureRoot, '.git/info/exclude'), '阅读记录.db\n');
+    const personal = path.join(fixtureRoot, 'personal.ignore');
+    writeFileSync(personal, '*.ts\n*.jks\n');
+    execFileSync('git', ['config', 'core.excludesFile', personal], { cwd: fixtureRoot });
     const trackedFiles = listTrackedFiles(fixtureRoot);
     expectIncludes(trackedFiles, '阅读记录.db', 'src/正常模块.ts');
     expectExcludes(trackedFiles, '本地缓存.sqlite', '本地日志.log');
     expect(findForbiddenTrackedFiles(trackedFiles)).toEqual(['阅读记录.db (sqlite-database)']);
     expect(listContradictedTrackedFiles(fixtureRoot)).toEqual([]);
-    expect(listIgnoredPaths(fixtureRoot, ['本地缓存.sqlite', '本地日志.log', '阅读记录.db'])).toEqual(
+    expect(listIgnoredPaths(fixtureRoot, ['本地缓存.sqlite', '本地日志.log', '阅读记录.db', 'signing.jks'])).toEqual(
       new Set(['本地缓存.sqlite', '本地日志.log'])
     );
 

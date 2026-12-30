@@ -1,0 +1,10 @@
+{
+  "group": "com.yuetan.net",
+  "artifact": "transport",
+  "version": "0.1.0-dev.22",
+  "repository": ".build-cache/yuetan-maven",
+  "sha256": {
+    "aar": "784EF4E254F7A54508CFABF3DBCDEBDEABC26619CCBC04561DADB6FF5A6254B5",
+    "pom": "EBD2A31BF98ED335ECBE55102151722B5ADCBF1F879D53C56F809DDDCCBF116E"
+  }
+}

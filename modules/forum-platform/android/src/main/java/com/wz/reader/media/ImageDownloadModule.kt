@@ -84,7 +84,8 @@ internal fun streamImageDownload(
   lateinit var format: SavedImageFormat
   val file = writeTemporaryImage(directory, "image-", checkActive) { partial ->
     call.execute().use { response ->
-      if (!response.isSuccessful) throw IOException("图片下载失败")
+      // 保存原图不发起分段请求。206 的长度只保证本段完整。
+      if (!response.isSuccessful || response.code == 206) throw IOException("图片下载失败")
       val body = response.body ?: throw IOException("图片文件无效")
       checkActive()
       format = downloadImageFormat(response)

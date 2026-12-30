@@ -1,17 +1,13 @@
 import { checkAndroidArtifact, withCandidate } from './android-artifact.mjs';
 import { requireSmokeReplays } from './replay-selection.mjs';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { projectRootFromScript, readAndroidAppConfig, runAdbCommand } from './adb-runtime.mjs';
-import {
-  assertAgentDeviceVersion,
-  deviceSelectionArgs,
-  runAgentDevice,
-  selectedDeviceName
-} from './agent-device-runtime.mjs';
+import { assertAgentDeviceVersion, runAgentDevice, selectedDeviceName } from './agent-device-runtime.mjs';
 import { inspectDeviceApk, installDeviceApk } from './device-apk-install.mjs';
 import { sharedSmokeApkPath } from './release-environment.mjs';
 import { matchingAndroidDevices, parseAgentDeviceList, runDeviceReplay } from './run-device-replay.mjs';
@@ -19,7 +15,6 @@ import { matchingAndroidDevices, parseAgentDeviceList, runDeviceReplay } from '.
 const rootDir = projectRootFromScript(import.meta.url);
 const targetVersion = readAndroidAppConfig(rootDir);
 const { appPackage } = targetVersion;
-const smokeSession = 'wz-apk-sanity';
 
 /** @typedef {{ kind: 'none' } | { kind: 'failed', error: unknown }} SmokeFailure */
 
@@ -57,7 +52,7 @@ function assertNoRuntimeFailure(output, source) {
   }
 }
 
-function waitFor(selector, timeout = 60_000, runAgentDeviceCommand = runAgentDevice) {
+function waitFor(smokeSession, selector, timeout, runAgentDeviceCommand) {
   runAgentDeviceCommand(['wait', selector, String(timeout), '--session', smokeSession, '--platform', 'android'], {
     timeout: timeout + 10000,
     cwd: rootDir
@@ -71,7 +66,7 @@ function appLogPath(output) {
     .find((line) => /app\.log$/i.test(line));
 }
 
-function verifyLogWindow(runAgentDeviceCommand = runAgentDevice) {
+function verifyLogWindow(smokeSession, runAgentDeviceCommand) {
   const output = runAgentDeviceCommand(['logs', 'path', '--session', smokeSession, '--platform', 'android'], {
     capture: true,
     cwd: rootDir
@@ -138,7 +133,8 @@ export function withSmokeSession(
   { selectedDevice, runAdbCommand = runAdb, runAgentDeviceCommand = runAgentDevice },
   action
 ) {
-  const [, configuredDevice] = deviceSelectionArgs(selectedDevice);
+  const configuredDevice = selectedDeviceName(selectedDevice);
+  const smokeSession = `wz-apk-sanity-${randomUUID()}`;
   const configuredSerial = /^emulator-\d+$/.test(configuredDevice) ? configuredDevice : null;
   let deviceName = configuredDevice;
   let expectedSerial = configuredSerial;
@@ -180,7 +176,7 @@ export function withSmokeSession(
     if (!expectedSerial && matchingAndroidDevices([device], configuredDevice).length === 0) {
       throw new Error(`BLOCKED_BY_ENV：启动回执设备名与指定的 ${configuredDevice} 不一致，已停止 Smoke。`);
     }
-    return action(device);
+    return action(device, smokeSession);
   } catch (error) {
     failure = { kind: 'failed', error };
     throw error;
@@ -200,6 +196,7 @@ export function runApkSanity({
   apkPath,
   candidateSha256 = '',
   device,
+  smokeSession,
   marker = `wz-apk-sanity-first-launch-${process.pid}-${Date.now()}`,
   runAdbCommand = runAdb,
   runAgentDeviceCommand = runAgentDevice,
@@ -237,7 +234,7 @@ export function runApkSanity({
     runAgentDeviceCommand(['open', appPackage, '--session', smokeSession, '--platform', 'android', '--relaunch'], {
       cwd: rootDir
     });
-    waitFor('id="main-tab-feed"', 60_000, runAgentDeviceCommand);
+    waitFor(smokeSession, 'id="main-tab-feed"', 60_000, runAgentDeviceCommand);
     const appState = runAgentDeviceCommand(
       ['appstate', '--session', smokeSession, '--platform', 'android', '--serial', device.id, '--json'],
       {
@@ -266,7 +263,7 @@ export function runApkSanity({
           ),
         () =>
           runAgentDeviceCommand(['logs', 'stop', '--session', smokeSession, '--platform', 'android'], { cwd: rootDir }),
-        verifySessionLog || (() => verifyLogWindow(runAgentDeviceCommand))
+        verifySessionLog || (() => verifyLogWindow(smokeSession, runAgentDeviceCommand))
       ]) {
         try {
           cleanup();
@@ -297,9 +294,9 @@ export async function runSmokeChecks(
   { apkPath, selectedDevice, build, replayDirectory, historical },
   { session = withSmokeSession, sanity = runApkSanity, replay = runDeviceReplay } = {}
 ) {
-  const smokeDevice = session({ selectedDevice }, (device) => {
+  const smokeDevice = session({ selectedDevice }, (device, smokeSession) => {
     withCandidate(rootDir, apkPath, build.sha256, (candidate) =>
-      sanity({ apkPath: candidate, device, candidateSha256: build.sha256 })
+      sanity({ apkPath: candidate, device, smokeSession, candidateSha256: build.sha256 })
     );
     return device;
   });

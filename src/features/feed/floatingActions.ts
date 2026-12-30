@@ -1,4 +1,5 @@
 const feedLoadMoreThresholdRatio = 0.6;
+const autoLoadScrollStep = 80;
 
 interface FeedScrollMetrics {
   contentOffset: { y: number };
@@ -25,16 +26,14 @@ export function shouldLoadMoreFeedFromScroll(metrics: FeedScrollMetrics, thresho
 export function shouldAllowFeedAutoLoadRequest({
   pausedAfterFailure,
   lastOffset,
-  offsetY,
-  minStep = 80
+  offsetY
 }: {
   pausedAfterFailure: boolean;
   lastOffset: number | null;
   offsetY: number;
-  minStep?: number;
 }) {
   if (pausedAfterFailure) {
     return false;
   }
-  return lastOffset === null || offsetY > lastOffset + minStep;
+  return lastOffset === null || offsetY > lastOffset + autoLoadScrollStep;
 }

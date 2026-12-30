@@ -1,16 +1,11 @@
 import { hashKey, skipToken } from '@tanstack/react-query';
 import type { FeedSource, Source } from '@/domain/forum/models';
 import { sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
-import { DEFAULT_SEARCH_FILTERS, type SearchFilterState } from '@/domain/forum/searchFilters';
+import { DEFAULT_SEARCH_FILTERS, snapshotSearchFilter, type SearchFilterState } from '@/domain/forum/searchFilters';
 import type { SearchSort } from '@/domain/forum/feed';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { FirstPageInfiniteQueryOptions } from '@/platform/query/useFirstPageInfiniteQuery';
-import {
-  shareSearchPages,
-  nextSearchPageParam,
-  type SearchPage,
-  type SearchPageParam
-} from '@/platform/query/searchPages';
+import { shareV2exSearchPages, nextSearchPageParam, type SearchPage, type SearchPageParam } from '@/forum/searchPages';
 
 export type SearchRunOptions = {
   filters: SearchFilterState;
@@ -20,11 +15,7 @@ export type SearchRunOptions = {
 
 // Submit just what this source will receive. Aggregate previews always use the site's defaults.
 export function siteSearch(source: Source, query: string, filters: SearchFilterState) {
-  const selected = filters[source];
-  const filter =
-    selected.source === 'linuxdo'
-      ? { ...selected, tags: [...selected.tags], visited: [...selected.visited] }
-      : { ...selected };
+  const filter = snapshotSearchFilter(filters[source]);
   const sort: SearchSort = filter.source === 'v2ex' ? filter.sort : 'relevance';
   return { source, query, filter, sort };
 }
@@ -71,9 +62,9 @@ const idleSearchKey = ['forum', 'all', 'search', 'idle'] as const;
 export function searchPagesQuery(request: SearchRequest | null, read: ReadSearchPage) {
   return {
     queryKey: request?.queryKey ?? idleSearchKey,
-    ...(request?.plan.source === 'v2ex' ? { structuralSharing: shareSearchPages } : {}),
+    ...(request?.plan.source === 'v2ex' ? { structuralSharing: shareV2exSearchPages } : {}),
     initialPageParam: 1 as SearchPageParam,
     queryFn: request ? ({ pageParam, signal }) => read(request, pageParam, signal) : skipToken,
-    getNextPageParam: (last, _pages, param) => nextSearchPageParam(last.group, param)
+    getNextPageParam: (last, _pages, param) => nextSearchPageParam(last, param)
   } satisfies Omit<FirstPageInfiniteQueryOptions<SearchPage, SearchPageParam>, 'enabled'>;
 }

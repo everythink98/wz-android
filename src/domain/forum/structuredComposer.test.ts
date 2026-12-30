@@ -5,10 +5,10 @@ import {
   nodeSeekPendingPollToken,
   nodeSeekPendingPollTokenRanges,
   nodeSeekRemotePollMarkerRanges,
+  nodeSeekRemotePollToken,
   nodeSeekStardustMarkerRanges,
   normalizePendingNodeSeekPoll,
   parseNodeSeekStardustReceive,
-  replacePendingNodeSeekPollToken,
   serializeNodeSeekStardustReceive
 } from './structuredComposer';
 
@@ -35,7 +35,8 @@ describe('structured composer protocol values', () => {
       { from: 4, to: 4 + token.length, localId: 'poll_local_1' }
     ]);
     expect(poll).toMatchObject({ title: '选一个', options: ['A', 'B'] });
-    expect(replacePendingNodeSeekPollToken(markdown, poll.localId, '3023')).toContain('nsapp://vote?id=3023');
+    expect(nodeSeekRemotePollToken('3023')).toBe('nsapp://vote?id=3023');
+    expect(() => nodeSeekRemotePollToken('3x')).toThrow('NodeSeek 投票 id 不正确');
     expect(nodeSeekRemotePollMarkerRanges('前 nsapp://vote?id=3023 后 nsapp://vote?id=x')).toEqual([
       { from: 2, to: 22, pollId: '3023' }
     ]);
@@ -90,9 +91,8 @@ describe('structured composer protocol values', () => {
         oneTime: false
       })
     ).toThrow('Ref ID 必须为大于等于 100 的安全整数');
-    expect(
-      parseNodeSeekStardustReceive('nsapp://stardust-receive?member_id=42&ref_id=0&diff=5&onetime=true')
-    ).toBeNull();
+    expect(parseNodeSeekStardustReceive(original.replace('ref_id=1', 'ref_id=0'))).toBeNull();
+    expect(parseNodeSeekStardustReceive(original.replace('&description=Pay%20with%20Stardust', ''))).toBeNull();
   });
 
   it('generates new Ref IDs with the original NodeSeek formula', () => {

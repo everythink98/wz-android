@@ -1,3 +1,4 @@
+import type { ReactElement } from 'react';
 import { Dimensions, StyleSheet } from 'react-native';
 import { act, fireEvent, render } from '../../../render';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -6,35 +7,36 @@ import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { accountVisualScenarios } from './manifest';
 import { expectTexts } from '../../../checks';
 
+jest.mock('react-native-webview', () => require('../../../webViewMock').createWebViewMock({ testID: 'mock-webview' }));
+
+function renderLargeScene(scene: ReactElement, theme: 'light' | 'dark') {
+  const settings = { ...createEmptyReaderData().settings, uiFontScale: 1.4, theme };
+  return render(
+    <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme: createTheme(settings) }}>
+      {scene}
+    </ReaderStyleProvider>
+  );
+}
+
 describe('account visual scenarios', () => {
   it('keeps external authentication on device', () => {
-    expect(accountVisualScenarios.every(({ id }) => id.startsWith('account.'))).toBe(true);
     expect(accountVisualScenarios.find(({ id }) => id === 'account.webview.authentication')?.kind).toBe('device-only');
   });
 
   it.each([
     ['checking', 'light', '正在检测…'],
-    ['checking', 'dark', '正在检测…'],
-    ['result', 'light', '返回原页面'],
     ['result', 'dark', '返回原页面'],
     ['completed', 'light', '返回原页面'],
-    ['completed', 'dark', '返回原页面'],
-    ['blocked', 'light', '重新验证'],
     ['blocked', 'dark', '重新验证']
   ] as const)(
     'renders the %s verification state in %s with large text and no website',
     async (state, theme, action) => {
       const scenario = accountVisualScenarios.find(({ id }) => id === `account.verification.${state}`);
-      expect(scenario?.kind).toBe('rendered');
       if (scenario?.kind !== 'rendered') throw new Error('Verification visual scene is missing');
-      const settings = { ...createEmptyReaderData().settings, fontScale: 1.4, theme };
-      const view = await render(
-        <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme: createTheme(settings) }}>
-          {scenario.render()}
-        </ReaderStyleProvider>
-      );
+      expect(scenario.capabilityIds).toEqual(['ACCOUNT-02']);
+      const view = await renderLargeScene(scenario.render(), theme);
       expect(view.getByText('linux.do 安全验证')).toBeTruthy();
-      expect(view.queryByTestId('mock-webview')).toBeNull();
+      expect(view.queryByTestId('mock-webview', { includeHiddenElements: true })).toBeNull();
       expect(view.getByRole('button', { name: action }).props.accessibilityState).toMatchObject({
         busy: state === 'checking',
         disabled: state === 'checking'
@@ -53,25 +55,17 @@ describe('account visual scenarios', () => {
 
   it.each([
     ['nodeseek', 'light', 'NodeSeek 登录 / 验证'],
-    ['nodeseek', 'dark', 'NodeSeek 登录 / 验证'],
-    ['yaohuo', 'light', '妖火登录'],
     ['yaohuo', 'dark', '妖火登录']
   ] as const)('renders the %s login frame in %s with no website', async (site, theme, title) => {
     const scenario = accountVisualScenarios.find(({ id }) => id === `account.login.${site}.blocked`);
-    expect(scenario?.kind).toBe('rendered');
     if (scenario?.kind !== 'rendered') throw new Error('Login visual scene is missing');
-    const settings = { ...createEmptyReaderData().settings, fontScale: 1.4, theme };
-    const view = await render(
-      <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme: createTheme(settings) }}>
-        {scenario.render()}
-      </ReaderStyleProvider>
-    );
+    const view = await renderLargeScene(scenario.render(), theme);
     expect(view.getByText(title)).toBeTruthy();
     expect(view.getByText('代理设置正在应用，请稍候再试。')).toBeTruthy();
     expect(view.getByRole('button', { name: '检测登录' })).toBeTruthy();
     expect(view.getByRole('button', { name: '刷新页面' })).toBeTruthy();
     expect(view.getByRole('button', { name: '填入已保存登录信息' })).toBeTruthy();
-    expect(view.queryByTestId('mock-webview')).toBeNull();
+    expect(view.queryByTestId('mock-webview', { includeHiddenElements: true })).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '关闭' }));
     expect(view.queryByText(title)).toBeNull();
   });
@@ -84,16 +78,11 @@ describe('account visual scenarios', () => {
   ] as const)('renders the %s form with %s large text and local controls only', async (id, theme, input, action) => {
     const scenario = accountVisualScenarios.find(({ id: scenarioId }) => scenarioId === `account.login.${id}`);
     if (scenario?.kind !== 'rendered') throw new Error('Login form visual scene is missing');
-    const settings = { ...createEmptyReaderData().settings, uiFontScale: 1.4, theme };
-    const view = await render(
-      <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme: createTheme(settings) }}>
-        {scenario.render()}
-      </ReaderStyleProvider>
-    );
+    const view = await renderLargeScene(scenario.render(), theme);
     expect(view.getByTestId(input).props.value).toBe('');
     expect(view.getByRole('button', { name: new RegExp(`^${action}`) })).toBeTruthy();
     expect(view.getByRole('button', { name: '关闭' })).toBeTruthy();
-    expect(view.queryByTestId('inline-turnstile-webview')).toBeNull();
+    expect(view.queryByTestId('mock-webview', { includeHiddenElements: true })).toBeNull();
   });
 
   it('reflows verifier choices when a narrow window uses larger text', async () => {

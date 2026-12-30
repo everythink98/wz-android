@@ -6,29 +6,28 @@ import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCop
 import { NavigationRouteContext, usePreventRemove, type NavigationAction } from '@react-navigation/native';
 import { focusManager, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
-import type {
-  ComposerSnapshot,
-  ComposerSubmissionSettlement,
-  PendingNodeSeekPoll
-} from '@/domain/forum/structuredComposer';
+import type { ComposerSnapshot, ComposerSubmissionSettlement } from '@/domain/forum/structuredComposer';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
+import { notificationOpenReceipt } from '@/ui/navigation/appRouteActions';
 import { linuxDoComposerServices } from '@/ui/composer/linuxDoComposerServices';
-import { useOwnerSignal, useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
+import { subscribeBackground, useOwnerSignal, useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
+import { useDraftState } from '@/ui/hooks/useDraftState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { errorMessage } from '@/platform/network/errors';
 import { RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
-import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
+import { forumQueryKeys } from '@/platform/query/serverState';
+import { linuxDoPollCapabilitiesQuery, readLinuxDoPollCapabilities } from '@/forum/linuxDoPollCapabilities';
 import {
   linuxDoPrivateConversationTarget,
   prepareForumReplySubmission,
   deliverForumReply
-} from '@/platform/query/forumReplySubmission';
-import { createUploadReceiptAttempt, useUploadReceiptLock } from '@/platform/query/forumReplyUpload';
-import type { ForumWrites } from '@/platform/query/forumWrites';
+} from '@/forum/forumReplySubmission';
+import { createUploadReceiptAttempt, useUploadReceiptLock } from '@/forum/forumReplyUpload';
+import type { ForumWrites } from '@/forum/forumWrites';
 import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
 import { confirmUploadRetry } from '@/ui/composer/UploadFeedback';
 import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
@@ -45,7 +44,7 @@ function MessageReplyRemovalGuard({ onRemove }: { onRemove: (action: NavigationA
   return null;
 }
 
-function notificationReplyTarget(item: ForumNotification, memberId: string | undefined) {
+function notificationReplyTarget(item: ForumNotification, expectedMemberId?: string) {
   switch (item.target.type) {
     case 'private-conversation':
       return item.source === 'linuxdo'
@@ -54,10 +53,20 @@ function notificationReplyTarget(item: ForumNotification, memberId: string | und
     case 'chat-channel':
       return `chat:channel:${item.target.channelId}`;
     case 'message-detail':
-      return memberId ? `pm:member:${memberId}` : undefined;
+      if (!item.actor.id || item.actor.id !== expectedMemberId) return undefined;
+      return `pm:member:${item.actor.id}`;
     default:
       return undefined;
   }
+}
+
+type ReplyDraft = {
+  format?: NonNullable<NotificationDetail['reply']>['format'];
+  memberId?: string;
+};
+
+function collapsedDraft(draft: ReplyDraft | null): ReplyDraft | null {
+  return draft && { memberId: draft.memberId };
 }
 
 type ReplyOptions = NativeStackScreenProps<RootStackParamList, 'NotificationDetail'> & {
@@ -90,21 +99,19 @@ export function useNotificationConversationReply({
   const { identityKey, sessionEpoch: replySessionEpoch } = writes.owner;
   const currentIdentityKey = runtime.identityKeys[item.source];
   const currentEpoch = useCommittedRef(replySessionEpoch);
-  const replyTargetKey = notificationReplyTarget(item, detailQuery.data?.notification.actor.id ?? item.actor.id);
+  const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(null);
+  // A Yaohuo inbox row can omit the UID. Text and pending images keep the original recipient across reopenings.
+  const replyItem = item.source === 'yaohuo' ? (detailQuery.data?.notification ?? item) : item;
+  const memberId = replyDraft ? replyDraft.memberId : (item.actor.id ?? replyItem.actor.id);
+  const replyTargetKey = notificationReplyTarget(replyItem, memberId);
   const gateway = runtime.gateway;
-  const refreshSnapshots = runtime.refreshSnapshots;
 
-  const [replyContent, setReplyContent] = useState('');
-  const replyContentRef = useRef('');
-  const replyDraftRevisionRef = useRef(0);
-  const [replyPendingNodeSeekPolls, setReplyPendingNodeSeekPolls] = useState<PendingNodeSeekPoll[]>([]);
+  // Editing and then undoing is still a new draft for a late upload or native send receipt.
+  const [body, currentBody, setBody] = useDraftState({ content: '' });
   const [pendingUploadedImage, setPendingUploadedImage] = useState<string | null>(null);
   const [replyError, setReplyError] = useState('');
   const [replyStatus, setReplyStatus] = useState('');
-  const [openReplyFormat, setOpenReplyFormat] = useState<NonNullable<NotificationDetail['reply']>['format'] | null>(
-    null
-  );
-  const replyVisible = openReplyFormat !== null;
+  const replyVisible = replyDraft?.format !== undefined;
   const replyCloseRequest = useRef<ComposerCloseRequest>(null);
   const navigationRoute = useContext(NavigationRouteContext);
   const replyScope = canAccessSource
@@ -121,17 +128,14 @@ export function useNotificationConversationReply({
   } = useNotificationReplyOperation(routeFocused ? replyScope : null);
   const ownsEditor = useCallback(() => visit.isCurrent() && editorVisit.isCurrent(), [editorVisit, visit]);
   const changeReplyContent = useVisitCallback(editorVisit, (content: string) => {
-    if (replyContentRef.current === content) return;
+    if (currentBody.current.content === content) return;
     reply.cancelChangedDraft(content);
-    replyDraftRevisionRef.current += 1;
-    replyContentRef.current = content;
-    setReplyContent(content);
+    setBody({ content });
   });
 
   useEffect(
     () =>
-      focusManager.subscribe((focused) => {
-        if (focused) return;
+      subscribeBackground(() => {
         reply.cancelConfirmation();
         reply.cancel('sending');
       }),
@@ -150,27 +154,26 @@ export function useNotificationConversationReply({
   const discourseEmojiUrls = (discourseEmojiSource && emojiQuery.data) ?? EMPTY_DISCOURSE_EMOJI_URLS;
   useEffect(() => {
     if (canAccessSource) return;
-    if (currentIdentityKey !== identityKey && !linuxDoPrivateTopic) {
-      replyContentRef.current = '';
-      setReplyContent('');
-      setReplyPendingNodeSeekPolls([]);
-    }
+    if (currentIdentityKey !== identityKey && !linuxDoPrivateTopic) setBody({ content: '' });
     setPendingUploadedImage(null);
     setReplyError('');
     setReplyStatus('');
-    setOpenReplyFormat(null);
-  }, [canAccessSource, currentIdentityKey, identityKey, linuxDoPrivateTopic]);
+    setReplyDraft(currentBody.current.content ? collapsedDraft : null);
+  }, [canAccessSource, currentIdentityKey, identityKey, linuxDoPrivateTopic, currentBody, setBody]);
   const editorSignal = useOwnerSignal(replyVisible && routeFocused ? editorVisit : null);
   const editorServices =
     item.source === 'linuxdo'
       ? linuxDoComposerServices({
-          queryClient,
           getSignal: editorSignal,
           isCurrent: ownsEditor,
           onError: showDetailVerification,
-          pollQuery: () =>
-            linuxDoPollCapabilitiesQuery(identityKey, replySessionEpoch, ({ signal }) =>
-              gateway.loadLinuxDoPollCapabilities(identityKey, signal)
+          loadPollCapabilities: (signal) =>
+            readLinuxDoPollCapabilities(
+              queryClient,
+              linuxDoPollCapabilitiesQuery(identityKey, replySessionEpoch, ({ signal }) =>
+                gateway.loadLinuxDoPollCapabilities(identityKey, signal)
+              ),
+              signal
             ),
           resolveUpload: (url, signal) => gateway.resolveLinuxDoUpload(url, identityKey, signal),
           loadTemplates: (signal) => gateway.loadLinuxDoTemplates(identityKey, signal),
@@ -192,16 +195,15 @@ export function useNotificationConversationReply({
   });
   const submitReply = useCallback(
     (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => {
-      const submittedSnapshot = snapshot && Array.isArray(snapshot.validationIssues) ? snapshot : undefined;
-      const submittedContent = submittedSnapshot?.markdown ?? replyContentRef.current;
-      const submittedDraftRevision = replyDraftRevisionRef.current;
+      const submittedBody = currentBody.current;
+      const submittedContent = snapshot?.markdown ?? submittedBody.content;
       if (
         !ownsEditor() ||
         navigation.isFocused?.() === false ||
         !focusManager.isFocused() ||
         reply.hasOperation() ||
         !submittedContent.trim() ||
-        submittedSnapshot?.validationIssues.length ||
+        snapshot?.validationIssues.length ||
         !detailQuery.data?.reply ||
         detailQuery.data.reply.disabledReason
       ) {
@@ -223,7 +225,7 @@ export function useNotificationConversationReply({
         return deliverForumReply(
           run,
           () =>
-            gateway.replyToConversation(item, submittedContent, {
+            gateway.replyToConversation(replyItem, submittedContent, {
               expectedIdentityKey: identityKey,
               signal: controller.signal,
               dispatchState,
@@ -251,18 +253,11 @@ export function useNotificationConversationReply({
             }
             reply.confirmed(controller);
             const complete = () => {
-              if (
-                !reply.owns(controller) ||
-                (!settleSubmission && replyDraftRevisionRef.current !== submittedDraftRevision)
-              )
-                return false;
-              replyDraftRevisionRef.current += 1;
-              replyContentRef.current = '';
-              setReplyContent('');
-              setReplyPendingNodeSeekPolls([]);
+              if (!reply.owns(controller) || (!settleSubmission && currentBody.current !== submittedBody)) return false;
+              setBody({ content: '' });
               setPendingUploadedImage(null);
               setReplyStatus('');
-              setOpenReplyFormat(null);
+              setReplyDraft(null);
               return true;
             };
             if (!reply.owns(controller)) return;
@@ -277,7 +272,7 @@ export function useNotificationConversationReply({
               runtime.notify('回复已发送');
               await refreshAfterNotificationWrite(
                 queryClient,
-                refreshSnapshots,
+                runtime,
                 { source: item.source, identityKey, sessionEpoch: replySessionEpoch },
                 detailQueryKey
               );
@@ -339,11 +334,13 @@ export function useNotificationConversationReply({
       detailQueryKey,
       gateway,
       identityKey,
-      item,
+      item.source,
       linuxDoPrivateTopic,
       queryClient,
-      refreshSnapshots,
       reply,
+      replyItem,
+      currentBody,
+      setBody,
       replySessionEpoch,
       replyTargetKey,
       writes,
@@ -356,7 +353,7 @@ export function useNotificationConversationReply({
   );
   const applyYaohuoUploadedImage = useCallback(
     (markup: string, selection?: { start: number; end: number }) => {
-      const { content: next, cursor } = replaceComposerSelection(replyContentRef.current, selection, markup);
+      const { content: next, cursor } = replaceComposerSelection(currentBody.current.content, selection, markup);
       const maxLength = detailQuery.data?.reply?.maxLength;
       if (maxLength && next.replace(/\r\n?/g, '\n').length > maxLength) {
         setPendingUploadedImage(markup);
@@ -370,7 +367,7 @@ export function useNotificationConversationReply({
       setReplyStatus('图片已插入草稿');
       return { cursor };
     },
-    [changeReplyContent, detailQuery.data?.reply?.maxLength]
+    [changeReplyContent, detailQuery.data?.reply?.maxLength, currentBody]
   );
   const insertPendingUploadedImage = useCallback(
     (selection?: { start: number; end: number }) => {
@@ -403,15 +400,13 @@ export function useNotificationConversationReply({
         setReplyError('无法核对当前私信会话，请刷新后重试。');
         return undefined;
       }
-      const startedRevision = replyDraftRevisionRef.current;
+      const originalBody = currentBody.current;
       const controller = reply.beginUpload(visit);
       if (!controller) return undefined;
       const receipt = createUploadReceiptAttempt(writes, replyTargetKey);
       const ownsReceipt = () => currentEpoch.current === replySessionEpoch;
       const stopRoute = navigation.addListener?.('blur', () => controller.abort());
-      const stopPreparing = focusManager.subscribe((focused) => {
-        if (!focused) controller.abort();
-      });
+      const stopPreparing = subscribeBackground(() => controller.abort());
       setReplyError('');
       setReplyStatus('');
       try {
@@ -462,9 +457,7 @@ export function useNotificationConversationReply({
             assertCurrent();
             if (!ownsFocus() || picked.canceled || !picked.assets?.[0]) return undefined;
             const file = normalizeReplyImageAsset(picked.assets[0]);
-            const stopSending = focusManager.subscribe((focused) => {
-              if (!focused) controller.abort();
-            });
+            const stopSending = subscribeBackground(() => controller.abort());
             return receipt
               .transfer(controller.signal, ownsReceipt, async (dispatchState) => {
                 const result = await gateway.uploadReplyImage(item.source, {
@@ -484,7 +477,7 @@ export function useNotificationConversationReply({
                 assertCurrent();
                 receipt.confirm();
                 if (item.source === 'yaohuo') {
-                  if (replyDraftRevisionRef.current !== startedRevision) {
+                  if (currentBody.current !== originalBody) {
                     setPendingUploadedImage(result.markup);
                     setReplyStatus('图片已上传，正文已变化暂未插入');
                     return undefined;
@@ -516,6 +509,7 @@ export function useNotificationConversationReply({
     },
     [
       applyYaohuoUploadedImage,
+      currentBody,
       currentEpoch,
       detailQuery,
       gateway,
@@ -544,12 +538,11 @@ export function useNotificationConversationReply({
     },
     replyCloseRequestRef: replyCloseRequest,
     pendingReplyTarget:
-      canAccessSource && openReplyFormat
-        ? { id: item.id, source: item.source, format: openReplyFormat, disabledReason: '请先核对会话后再发送。' }
+      canAccessSource && replyDraft?.format
+        ? { id: item.id, source: item.source, format: replyDraft.format, disabledReason: '请先核对会话后再发送。' }
         : undefined,
     replySessionEpoch,
-    replyContent,
-    replyPendingNodeSeekPolls,
+    replyContent: body.content,
     discourseEmojiUrls,
     replyError: [replyUploadUncertain && UNKNOWN_UPLOAD_MESSAGE, replyError].filter(Boolean).join('\n') || undefined,
     replyStatus,
@@ -559,21 +552,19 @@ export function useNotificationConversationReply({
       if (!visit.isCurrent()) return;
       setReplyError('');
       setReplyStatus('');
-      setOpenReplyFormat(detailQuery.data?.reply?.format ?? null);
+      const format = detailQuery.data?.reply?.format;
+      if (format) setReplyDraft({ format, memberId });
     },
     onReplyClose: () => {
       if (!editorVisit.isCurrent()) return;
       reply.cancelConfirmation();
       setReplyStatus('');
-      setOpenReplyFormat(null);
+      setReplyDraft(currentBody.current.content || pendingUploadedImage ? collapsedDraft : null);
     },
     onBackAfterReplyClose: () => {
       if (visit.isCurrent() && navigation.isFocused()) navigation.goBack();
     },
     onReplyContentChange: changeReplyContent,
-    onReplySnapshot: (snapshot) => {
-      if (editorVisit.isCurrent()) setReplyPendingNodeSeekPolls(snapshot.pendingNodeSeekPolls);
-    },
     onSubmitReply: submitReply,
     ...editorServices,
     onReplyImageInserted: () => {
@@ -587,9 +578,12 @@ export function useNotificationConversationReply({
     navigationRoute?.key === route.key && replyVisible && canAccessSource ? (
       <MessageReplyRemovalGuard
         onRemove={(action) => {
+          const receipt = notificationOpenReceipt(action);
+          if (receipt) return runtime.notificationOpen.blocked(receipt);
           const close = replyCloseRequest.current;
-          if (close) close(() => runAfterReplyClose(action));
-          else runAfterReplyClose(action);
+          const resume = () => runAfterReplyClose(action);
+          if (close) close(resume);
+          else resume();
         }}
       />
     ) : null;

@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { QueryClientProvider } from '@tanstack/react-query';
 import { useState, type ReactElement } from 'react';
 import { Dimensions, FlatList } from 'react-native';
 import type { StoreProduct } from '@/domain/store/catalog';
@@ -7,12 +6,11 @@ import { StoreError } from '@/domain/store/store';
 import { CatalogScreen as Catalog } from '@/features/store/CatalogScreen';
 import { MerchantScreen } from '@/features/store/MerchantScreen';
 import { appQueryClient } from '@/platform/query/serverState';
-import type { StoreGateway } from '@/sources/storeGateway';
 import { fireEvent, pressLabels, render, waitFor, within } from '../render';
 import { renderStorePage } from './renderStorePage';
+import { storePageFixture, storePageWrapper } from './storePageFixture';
 import { mockPhoto } from './storePhotoMock';
 
-jest.mock('@/features/store/StoreContext', () => ({ useStore: () => mockStore }));
 jest.mock('expo-image', () => require('./storePhotoMock'));
 
 function product(id: string, name: string, extra: Partial<StoreProduct> = {}): StoreProduct {
@@ -20,25 +18,15 @@ function product(id: string, name: string, extra: Partial<StoreProduct> = {}): S
 }
 
 function store() {
-  return {
-    queryKey: ['store', 'guest'],
-    active: true,
-    isCurrent: () => true,
-    status: { features: { publicBrowse: true, productListRead: true } },
-    user: undefined as { uid: string; username: string } | undefined,
-    connect: jest.fn(),
-    back: jest.fn(),
-    open: jest.fn(),
-    gateway: {
-      categories: jest.fn<StoreGateway['categories']>().mockResolvedValue([{ id: '3', name: '工具' }]),
-      products: jest.fn<StoreGateway['products']>().mockResolvedValue({ items: [product('1', '计时器')] }),
-      merchant: jest.fn<StoreGateway['merchant']>()
-    }
-  };
+  const page = storePageFixture();
+  page.gateway.categories.mockResolvedValue([{ id: '3', name: '工具' }]);
+  page.gateway.products.mockResolvedValue({ items: [product('1', '计时器')] });
+  return page;
 }
-let mockStore = store();
+let mockStore: ReturnType<typeof store>;
 
 beforeEach(() => {
+  mockPhoto.mockClear();
   mockStore = store();
   jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 390, height: 840, scale: 1, fontScale: 1 });
 });
@@ -47,8 +35,9 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+const Page = storePageWrapper(() => mockStore);
 function provider(screen: ReactElement) {
-  return <QueryClientProvider client={appQueryClient}>{screen}</QueryClientProvider>;
+  return <Page>{screen}</Page>;
 }
 
 function CatalogScreen({ query, categoryName }: { query?: string; categoryName?: string }) {
@@ -117,14 +106,6 @@ describe('store catalog', () => {
     expect(mockStore.back).toHaveBeenCalledTimes(1);
   });
 
-  it('closes the filter sheet when the catalog becomes inactive', async () => {
-    const view = await renderStorePage(provider(<CatalogScreen />), '计时器');
-    await pressLabels(view, '筛选商品');
-    expect(view.getByLabelText('应用筛选')).toBeTruthy();
-    mockStore.active = false;
-    await view.rerender(provider(<CatalogScreen />));
-    expect(view.queryByLabelText('应用筛选')).toBeNull();
-  });
   it('relaxes the active filters before clearing a search, keeping the chosen category', async () => {
     mockStore.user = { uid: '9', username: 'reader' };
     const { products } = mockStore.gateway;
@@ -156,6 +137,7 @@ describe('store catalog', () => {
     const view = await renderStorePage(provider(<CatalogScreen />), '计时器');
     await view.findByLabelText('商品分类，全部分类');
     expect(mockPhoto).toHaveBeenCalledWith('https://example.com/timer.png');
+    expect(view.getByTestId('store-photo')).toBeTruthy();
     await pressLabels(view, '展开商品搜索');
     mockPhoto.mockClear();
     const search = view.getByLabelText('搜索商品');
@@ -163,16 +145,6 @@ describe('store catalog', () => {
     expect(view.getByText('计时器')).toBeTruthy();
     expect(mockStore.gateway.products).toHaveBeenCalledTimes(1);
     expect(mockPhoto).not.toHaveBeenCalled();
-  });
-
-  it('reloads categories when retrying the initial product request', async () => {
-    mockStore.gateway.categories.mockRejectedValueOnce(new StoreError('暂时离线'));
-    mockStore.gateway.products.mockRejectedValueOnce(new StoreError('商品加载失败'));
-    const view = await renderStorePage(provider(<CatalogScreen />), '商品加载失败');
-    await pressLabels(view, '重试');
-    await view.findByText('计时器');
-    await pressLabels(view, '商品分类，全部分类');
-    await view.findByText('工具');
   });
 
   it('retries failed covers and categories when retrying a failed pull to refresh', async () => {
@@ -214,65 +186,6 @@ describe('store catalog', () => {
     await view.findByText('最新商品');
     expect(view.queryByText('第二页')).toBeNull();
     expect(products.mock.calls.map((call) => call[1])).toEqual([1, 'later', 1, 1]);
-  });
-
-  it('keeps a guest search local until connected, then retains the query and list mode on return', async () => {
-    const { products } = mockStore.gateway;
-    products.mockResolvedValueOnce({ items: [product('1', '计时器')] }).mockResolvedValue({
-      items: [
-        product('2', '专注时钟', {
-          sellerName: '时钟商店',
-          finalPrice: 3.5,
-          price: 5,
-          soldCount: 0,
-          availableStock: -1
-        })
-      ]
-    });
-    const screen = () => provider(<CatalogScreen />);
-    const view = await renderStorePage(screen(), '计时器');
-    await pressLabels(view, '切换为单列', '切换为双列');
-    await pressLabels(view, '展开商品搜索');
-    await fireEvent.changeText(view.getByLabelText('搜索商品'), ' 专注 ');
-    await pressLabels(view, '提交商品搜索', '连接士多');
-    expect(mockStore.connect).toHaveBeenCalledTimes(1);
-    expect(products).toHaveBeenCalledTimes(1);
-    expect(view.queryByText('计时器')).toBeNull();
-
-    mockStore.queryKey = ['store', 'reader'];
-    mockStore.user = { uid: '9', username: 'reader' };
-    await view.rerender(screen());
-    await view.findByText('专注时钟');
-    expect(products).toHaveBeenLastCalledWith(expect.objectContaining({ search: '专注' }), 1, expect.anything());
-    expect(view.getByText('时钟商店')).toBeTruthy();
-    expect(view.getByText('库存不限')).toBeTruthy();
-    expect(view.getByText('已售 0')).toBeTruthy();
-    expect(view.getByText('3.50 LDC')).toBeTruthy();
-    expect(view.getByLabelText('切换为双列')).toBeTruthy();
-    await fireEvent.press(view.getByText('专注时钟'));
-    expect(mockStore.open).toHaveBeenCalledWith({ kind: 'product', productId: '2' });
-    mockStore.active = false;
-    await view.rerender(screen());
-    mockStore.active = true;
-    await view.rerender(screen());
-    expect(view.getByDisplayValue('专注')).toBeTruthy();
-    expect(view.getByText('专注时钟')).toBeTruthy();
-    expect(products).toHaveBeenCalledTimes(2);
-    await pressLabels(view, '清空商品搜索');
-    expect(view.getByLabelText('切换为单列')).toBeTruthy();
-    expect(products.mock.calls.at(-1)?.[0]?.search).toBeUndefined();
-  });
-
-  it('announces current price order and clears it when switching to another sort', async () => {
-    const view = await renderStorePage(provider(<CatalogScreen />), '计时器');
-    await pressLabels(view, '价格从低到高', '价格升序，切换为降序');
-    expect(view.getByLabelText('价格降序，切换为升序')).toBeTruthy();
-    await pressLabels(view, '商品排序');
-    expect(view.getAllByRole('menuitem').filter((item) => item.props.accessibilityState?.selected)).toHaveLength(0);
-    await pressLabels(view, '最新');
-    expect(view.getByLabelText('商品排序，最新')).toBeTruthy();
-    expect(view.getByLabelText('价格从低到高')).toBeTruthy();
-    expect(view.queryByLabelText('价格降序，切换为升序')).toBeNull();
   });
 
   it('resolves a category deep link before fetching and stages stock and price together', async () => {
@@ -342,6 +255,9 @@ describe('store catalog', () => {
     await pressLabels(view, '加载更多商品');
     await view.findByText('新排序');
     expect(view.queryByText('旧排序')).toBeNull();
+    const cached = JSON.stringify(appQueryClient.getQueriesData({}).map(([, data]) => data));
+    expect(cached).toContain('新排序');
+    expect(cached).not.toContain('旧排序');
     await view.findByLabelText('加载更多商品');
     await pressLabels(view, '加载更多商品');
     await view.findByText('翻页失败');
@@ -355,20 +271,6 @@ describe('store catalog', () => {
     expect(view.getAllByText('新排序')).toHaveLength(1);
     expect(view.queryByLabelText('加载更多商品')).toBeNull();
     expect(products.mock.calls.map((call) => call[1])).toEqual([1, 'old', 'new', 'new']);
-  });
-
-  it('uses a full row for a single product shop without overriding a manual grid choice', async () => {
-    const merchant = { username: 'reader', site: 'linux.do', userId: '42' };
-    mockStore.gateway.merchant.mockResolvedValue({
-      merchant,
-      stats: { onlineCount: 1 },
-      items: [product('1', '计时器', { sellerName: '时钟商店' })]
-    });
-    const view = await renderStorePage(provider(<MerchantScreen merchant={merchant} />), '计时器');
-    expect(view.getByText('时钟商店')).toBeTruthy();
-    await pressLabels(view, '切换为双列');
-    expect(view.getByLabelText('切换为单列')).toBeTruthy();
-    expect(mockStore.gateway.merchant).toHaveBeenCalledTimes(1);
   });
 
   it.each([

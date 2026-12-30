@@ -6,7 +6,7 @@ import {
   captureDiscoursePolicyRead,
   readDiscoursePolicyWriteBlock,
   submitDiscoursePolicy
-} from '@/platform/query/discoursePolicyCache';
+} from '@/forum/discoursePolicyCache';
 import { setLinuxDoPolicyAcceptance } from './policy';
 
 const policy: DiscoursePostPolicy = {
@@ -79,9 +79,9 @@ describe('linux.do policy acceptance', () => {
       submitDiscoursePolicy(client, account, policy, true, (assertCurrent, dispatchState) =>
         setLinuxDoPolicyAcceptance({ policy, accepted: true, fetcher, assertCurrent, dispatchState })
       );
-    await expect(submit()).resolves.toMatchObject({ confirmed: false });
+    await expect(submit()).resolves.toMatchObject({ outcome: 'uncertain' });
     stale({ policy });
-    await expect(submit()).rejects.toThrow('公告状态已变化');
+    await expect(submit()).resolves.toMatchObject({ outcome: 'not-sent' });
     captureDiscoursePolicyRead(client, account, '123')({ policy });
     expect(readDiscoursePolicyWriteBlock(client, account, policy)).toBeUndefined();
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
@@ -99,8 +99,11 @@ describe('linux.do policy acceptance', () => {
       submitDiscoursePolicy(client, account, policy, true, (assertCurrent, dispatchState) =>
         setLinuxDoPolicyAcceptance({ policy, accepted: true, fetcher, assertCurrent, dispatchState })
       );
-    await expect(submit()).rejects.toMatchObject({ reason: 'http-401', serverRejected: false });
-    await expect(submit()).rejects.toThrow('公告状态已变化');
+    await expect(submit()).resolves.toMatchObject({
+      outcome: 'uncertain',
+      error: { reason: 'http-401', serverRejected: false }
+    });
+    await expect(submit()).resolves.toMatchObject({ outcome: 'not-sent' });
     expect(send).toHaveBeenCalledTimes(1);
     captureDiscoursePolicyRead(client, account, '123')({ policy });
     expect(readDiscoursePolicyWriteBlock(client, account, policy)).toBeUndefined();

@@ -15,22 +15,22 @@ export function beginVerificationDocument(
   source: SessionSite,
   {
     registry,
+    requestIsCurrent,
     readSessionRuntimeSnapshot,
     prepareLinuxDoCookieResponseBarrier,
     linuxDoCookies,
     prepareAnonymousBrowser,
     isLoggingOut,
-    handoffLinuxDoCookies,
-    onClosed
+    handoffLinuxDoCookies
   }: {
     registry: ReturnType<typeof createAuthSurfaceRegistry>;
+    requestIsCurrent: () => boolean;
     readSessionRuntimeSnapshot: (site: SessionSite) => SessionRuntimeSnapshot;
     prepareLinuxDoCookieResponseBarrier: () => Promise<void>;
     linuxDoCookies: Pick<ReturnType<typeof createLinuxDoCookieHandoff>, 'barrierGeneration'>;
     prepareAnonymousBrowser: ReturnType<typeof useAuthSurfacePreparation>['prepareAnonymousBrowser'];
     isLoggingOut: (source: 'linuxdo') => boolean;
     handoffLinuxDoCookies: () => Promise<void>;
-    onClosed: () => void;
   }
 ) {
   if (!canBeginSiteVerification(registry, source)) return null;
@@ -42,7 +42,11 @@ export function beginVerificationDocument(
   const barrier = source === 'linuxdo' ? prepareLinuxDoCookieResponseBarrier() : Promise.resolve();
   const generation = linuxDoCookies.barrierGeneration;
   let closing: Promise<void> | undefined;
-  const ready = prepareAnonymousBrowser(account, barrier, () => !closing && isAuthTicketOpen(registry, ticket));
+  const ready = prepareAnonymousBrowser(
+    account,
+    barrier,
+    () => !closing && isAuthTicketOpen(registry, ticket) && requestIsCurrent()
+  );
   const close = () =>
     (closing ??= (async () => {
       try {
@@ -59,7 +63,6 @@ export function beginVerificationDocument(
       } finally {
         if (registry.active[ticket.surface]?.generation === ticket.generation) {
           finishAuthSurface(registry, ticket.surface, 'authoritative-recovery');
-          onClosed();
         }
       }
     })());

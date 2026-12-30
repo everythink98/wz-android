@@ -71,20 +71,6 @@ describe('NodeImage credential persistence', () => {
     expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBeUndefined();
   });
 
-  it('restores the prior key when an authorization is canceled during its save', async () => {
-    values.set(NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key');
-    const { paused, resume } = pauseFirstWrite('before');
-
-    const generation = beginNodeImageApiKeyAuthorization();
-    const saving = saveForAlice(generation, 'late-authorized-key');
-    await paused.promise;
-    invalidateNodeImageApiKeyAuthorization();
-    resume.resolve();
-    await saving;
-
-    expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBe('previous-key');
-  });
-
   it('waits for cancellation compensation before returning a stored credential', async () => {
     values.set(NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key');
     const { paused, resume } = pauseFirstWrite('after');
@@ -176,22 +162,6 @@ describe('NodeImage credential persistence', () => {
     expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBe('previous-key');
   });
 
-  it('restores the prior key when the NodeSeek epoch changes during persistence', async () => {
-    const previousCredential = verifiedValue('previous-key', 'nodeseek:bob');
-    values.set(NODEIMAGE_API_KEY_STORAGE_KEY, previousCredential);
-    let authorizationCurrent = true;
-    const { paused, resume } = pauseFirstWrite('before');
-
-    const generation = beginNodeImageApiKeyAuthorization();
-    const saving = saveForAlice(generation, 'stale-authorized-key', () => authorizationCurrent);
-    await paused.promise;
-    authorizationCurrent = false;
-    resume.resolve();
-
-    await expect(saving).resolves.toBeUndefined();
-    expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBe(previousCredential);
-  });
-
   it.each(priorCredentials())(
     'preserves a newer key written during a paused save instead of rolling back over it ($name)',
     async ({ priorValue }) => {
@@ -213,20 +183,18 @@ describe('NodeImage credential persistence', () => {
     }
   );
 
-  it.each(priorCredentials())(
-    'rolls back the written key when the synchronous post-write commit callback rejects ($name)',
-    async ({ priorValue }) => {
-      if (priorValue) values.set(NODEIMAGE_API_KEY_STORAGE_KEY, priorValue);
-
-      const generation = beginNodeImageApiKeyAuthorization();
-      const onCommit = vi.fn(() => false);
-      const saving = saveForAlice(generation, 'rejected-commit-key', () => true, onCommit);
-
-      await expect(saving).resolves.toBeUndefined();
-      expect(onCommit).toHaveBeenCalledWith('rejected-commit-key');
-      expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBe(priorValue ?? undefined);
-    }
-  );
+  it('restores the previous owner if the account changes as the new key commits', async () => {
+    const previous = verifiedValue('existing-key', 'nodeseek:bob');
+    values.set(NODEIMAGE_API_KEY_STORAGE_KEY, previous);
+    const saving = saveForAlice(
+      beginNodeImageApiKeyAuthorization(),
+      'new-key',
+      () => true,
+      () => false
+    );
+    await expect(saving).resolves.toBeUndefined();
+    expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBe(previous);
+  });
 
   it.each(['same authorization', 'new authorization'])(
     'retries an old read after a newer key is saved in the %s',

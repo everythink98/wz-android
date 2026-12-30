@@ -1,4 +1,4 @@
-import { isNodeSeekHost, sessionSources, sourceValues as registeredSources } from '@/domain/forum/sourceCatalog';
+import { sourceForForumHost, sessionSources, sourceValues as registeredSources } from '@/domain/forum/sourceCatalog';
 
 export type DiagnosticArea =
   | 'app'
@@ -225,6 +225,7 @@ const operationValues = closedValues(
   'getReply',
   'getTopic',
   'getTopicExtras',
+  'getYaohuoOpeningPage',
   'getUserProfile',
   'guard',
   'hardware-back',
@@ -296,11 +297,20 @@ const sessionStateValues = closedValues(
   'authorizing'
 );
 
+export type DiagnosticScreen = Exclude<ClosedValue<typeof screenValues>, 'unknown'>;
+export type DiagnosticSessionStatus = ClosedValue<typeof sessionStateValues> | 'unknown';
+
+export function safeScreen(value: string | undefined) {
+  return value && screenValues.has(value) ? value : 'unknown';
+}
+
+export function safeSessionStatus(value: string | undefined): DiagnosticSessionStatus {
+  return value && sessionStateValues.has(value) ? value : 'unknown';
+}
+
 const stateValues = closedValues(
   'published',
   'synchronized',
-  'inactive-route',
-  'cache-removed',
   'refresh-unconfirmed',
   'resolve',
   'resuming-read',
@@ -592,11 +602,32 @@ const transitionStates = closedValues(...screenValues, ...sessionStateValues);
 const requestPriorities = closedValues('background', 'foreground', 'write');
 const navigationHosts = closedValues('www.google.com', 'consent.google.com', 'accounts.google.com');
 
+export const nativeSelectionErrorCodes = closedValues(
+  'blank-identity',
+  'duplicate-native-id',
+  'duplicate-row-key',
+  'invalid-selection-token',
+  'revision-reused',
+  'copy-mapping-mismatch',
+  'copy-denied',
+  'system-actions-load',
+  'system-action-run'
+);
+
 const categoricalFieldValues = {
   egressProbeState: closedValues('not-started', 'pending', 'completed'),
   egressCheckpoint: egressCheckpoints,
   probeCancelReason: egressCheckpoints,
   pageStatus: closedValues('logged-in', 'logged-out', 'unknown'),
+  initializationStage: closedValues(
+    'challenge',
+    'page',
+    'initialization',
+    'cookies',
+    'guest',
+    'initialized',
+    'recheck'
+  ),
   verificationPage: closedValues('challenge', 'alternate', 'alternate-login', 'forum', 'login', 'other'),
   verificationAction: closedValues(
     'challenge-open',
@@ -752,7 +783,6 @@ const categoricalFieldValues = {
   terminalReason: closedValues('loaded', 'fallback-loaded', 'native-error', 'fallback-error', 'stale', 'timeout'),
   protocol: closedValues('http', 'socks5'),
   eventType: closedValues(
-    'authorization-started',
     'check-failed',
     'cleared',
     'cookie-loaded',
@@ -785,19 +815,7 @@ const categoricalFieldValues = {
     'image-upload-pending',
     'template-usage-failed'
   ),
-  selectionError: closedValues(
-    'blank-identity',
-    'duplicate-native-id',
-    'duplicate-row-key',
-    'invalid-selection-token',
-    'revision-reused',
-    'copy-mapping-mismatch',
-    'copy-denied',
-    'system-actions-load',
-    'system-action-run',
-    'cancel-command',
-    'module-unavailable'
-  ),
+  selectionError: closedValues(...nativeSelectionErrorCodes, 'cancel-command', 'module-unavailable'),
   origin: closedValues('cold', 'warm'),
   recoveryDecision: closedValues(
     'accepted',
@@ -997,8 +1015,28 @@ type UpperAscii =
   | 'X'
   | 'Y'
   | 'Z';
-type BooleanFieldKey =
-  `${'has' | 'is' | 'can' | 'did' | 'was' | 'should' | 'server' | 'local' | 'refresh' | 'save' | 'message' | 'fresh' | 'native' | 'apiKey' | 'markup'}${UpperAscii}${string}`;
+const booleanFieldPrefixes = [
+  'has',
+  'is',
+  'can',
+  'did',
+  'was',
+  'should',
+  'server',
+  'local',
+  'refresh',
+  'save',
+  'message',
+  'fresh',
+  'native',
+  'apiKey',
+  'markup'
+] as const;
+type BooleanFieldKey = `${(typeof booleanFieldPrefixes)[number]}${UpperAscii}${string}`;
+
+function isBooleanField(key: string) {
+  return booleanFieldPrefixes.some((prefix) => key.startsWith(prefix) && /[A-Z]/.test(key.charAt(prefix.length)));
+}
 
 export type DiagnosticFields = Readonly<
   Partial<
@@ -1118,10 +1156,7 @@ export function safeFields(fields: Readonly<Record<string, unknown>>) {
       safe[key] = filtered;
     } else if (typeof value === 'number' && Number.isFinite(value) && numberFieldKeys.has(key)) {
       safe[key] = value;
-    } else if (
-      typeof value === 'boolean' &&
-      /^(?:has|is|can|did|was|should|server|local|refresh|save|message|fresh|native|apiKey|markup)[A-Z]/.test(key)
-    ) {
+    } else if (typeof value === 'boolean' && isBooleanField(key)) {
       safe[key] = value;
     } else {
       continue;
@@ -1302,15 +1337,7 @@ export function endpointClass(value: string, method?: string) {
     if (host.includes('nodeimage')) return 'upload';
     if (host === 'github.com' || host.endsWith('.github.com') || host.endsWith('.githubusercontent.com'))
       return 'update';
-    if (
-      host === 'linux.do' ||
-      host.endsWith('.linux.do') ||
-      isNodeSeekHost(host) ||
-      host === 'v2ex.com' ||
-      host.endsWith('.v2ex.com') ||
-      host === 'yaohuo.me' ||
-      host.endsWith('.yaohuo.me')
-    ) {
+    if (sourceForForumHost(host)) {
       return endpointTypeFromPath(url.pathname, method);
     }
     return 'external';

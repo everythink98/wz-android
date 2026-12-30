@@ -12,6 +12,7 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import okhttp3.Request
@@ -110,6 +111,7 @@ class ImageDownloadInstrumentedTest {
       for (mib in listOf(1, 25, 100)) {
         val size = mib.toLong() * 1024 * 1024
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+          val firstWrite = CountDownLatch(1)
           val expected = worker.submit<String> {
             val digest = MessageDigest.getInstance("SHA-256")
             server.accept().use { socket ->
@@ -117,7 +119,14 @@ class ImageDownloadInstrumentedTest {
               while (!reader.readLine().isNullOrEmpty()) Unit
               socket.getOutputStream().use { output ->
                 output.write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: $size\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray())
-                repeat((size / block.size).toInt()) { output.write(block); digest.update(block) }
+                repeat((size / block.size).toInt()) { index ->
+                  output.write(block)
+                  digest.update(block)
+                  if (index == 0) {
+                    output.flush()
+                    check(firstWrite.await(5, TimeUnit.SECONDS)) { "body buffered before the first file write" }
+                  }
+                }
                 output.flush()
               }
             }
@@ -134,7 +143,14 @@ class ImageDownloadInstrumentedTest {
           var peakHeap = startHeap
           var peakPss = startPss
           var chunks = 0
-          val result = streamImageDownload(call, directory) {
+          val result = streamImageDownload(call, directory, openOutput = { file ->
+            object : java.io.FileOutputStream(file) {
+              override fun write(buffer: ByteArray, offset: Int, length: Int) {
+                super.write(buffer, offset, length)
+                if (length > 0) firstWrite.countDown()
+              }
+            }
+          }) {
             peakHeap = maxOf(peakHeap, heap())
             if (++chunks % 64 == 0) peakPss = maxOf(peakPss, Debug.getPss())
           }

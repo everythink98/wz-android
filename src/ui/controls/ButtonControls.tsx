@@ -1,5 +1,5 @@
 import { invisible } from '@/ui/theme/layout';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import type { ReactNode } from 'react';
 import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { ActivityIndicator, IconButton as PaperIconButton, TouchableRipple } from 'react-native-paper';

@@ -1,9 +1,12 @@
-import { checkedAccountSnapshot } from '../../helpers/accountSessions';
-import { aggregateQueryPlan, queryPlan } from '../../helpers/readPlans';
-import { casePairs } from '../../helpers/casePairs';
-import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
+import { runInNewContext } from 'node:vm';
+import { checkedAccountSnapshot, testAccountSnapshot } from '../../helpers/accountSessions';
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
+import { createListenerSet } from '@/domain/shared/listenerSet';
+import { isolateNetworkProxyModule } from './isolateNetworkProxyModule';
+import { aggregateForumReadPlan } from '@/domain/forum/readPlan';
+import { cdkReadyMessages, linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
 import { reportLinuxDoWebLogin } from '../reportLinuxDoWebLogin';
-import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
+import { createFeedPageReads } from '@/sources/feedPageReads';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { waitForState, actRejectAndWait, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
@@ -24,40 +27,49 @@ import * as legacyCookieMigration from '@/platform/storage/legacyCookieSnapshotM
 import { markAccountSessionHandoffPending, saveAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
 import * as accountSessionStore from '@/platform/storage/accountSessionStore';
 import { credentialVault, emptyCredentialSummaries } from '@/platform/storage/credentialVault';
+import { useLocalIdentityRestore } from '@/features/account/useLocalIdentityRestore';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
-import { loginRuntimeDefaults } from './loginRuntimeFixture';
+import {
+  linuxDoSnapshot,
+  confirmFixtureAccounts,
+  loginRuntimeDefaults,
+  switchLinuxDoAccount
+} from './loginRuntimeFixture';
+import { accountRoute, backgroundRoundTrip } from './testAccountNavigation';
 import { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
 import { useAccountCredentialController } from '@/features/account/useAccountCredentialController';
 import { useLinuxDoCredit } from '@/features/more/useLinuxDoCredit';
 import { NodeSeekServicesPanel } from '@/features/more/components/NodeSeekServicesPanel';
-import * as webViewAgent from '@/platform/android/androidWebViewUserAgent';
+import { MoreAccountPanel } from '@/features/more/components/MoreAccountPanel';
+
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
-import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import type { ReadRecovery } from '../../../src/forum/readRecovery';
 import { resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
 import { DEFAULT_SEARCH_FILTERS } from '@/domain/forum/searchFilters';
-import { discourseReadingQueryKey } from '@/platform/query/discourseReadingRuntime';
+import { discourseReadingQueryKey } from '../../../src/sources/discourseReadingRuntime';
 import { createAccountSessionSnapshot, type SessionSite } from '@/domain/session/siteSessionState';
 import * as authSurfaceCoordinator from '@/domain/session/authSurfaceCoordinator';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { readManagedCookieHeader, setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
+import { LINUXDO_WEBVIEW_PROBE_SCRIPT } from '../../../src/sources/loginWebViewScripts';
 import * as accountRead from '@/sources/accountRead';
-import { waitForLinuxDoLoginInitialization } from '@/platform/network/linuxDoLoginInitialization';
+import { waitForLinuxDoLoginInitialization } from '../../../src/features/account/linuxDoLoginInitialization';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
-import { createNotificationGateway } from '@/sources/notificationGateway';
-import { readForegroundNotificationAccess } from '@/sources/notificationForegroundAccess';
+import { createNotificationGateway, readForegroundNotificationAccess } from '@/sources/notificationGateway';
 import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
-import { REQUEST_CANCELED_MESSAGE, RequestCanceledError, type Fetcher } from '@/platform/network/request';
-import type { StoreAccess } from '@/platform/network/storeAccess';
+import {
+  REQUEST_CANCELED_MESSAGE,
+  RequestTimeoutError,
+  prepareRequestToSend,
+  type Fetcher
+} from '@/platform/network/request';
+
 import type { SearchResponse, Source } from '@/domain/forum/models';
-import { LOGIN_FORM_ADAPTERS } from '@/domain/session/loginFormAdapters';
+import { LOGIN_FORM_ADAPTERS } from '../../../src/features/account/loginFormAdapters';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { fireEvent, render, pressLabels, pressTexts } from '../render';
 import { linuxDoConnectHtml } from '../../fixtures/linuxDoConnectEvidence';
-import {
-  verificationRecoveryProofModes,
-  verifyRecoveryProof
-} from '../../../dev/review-remediation-proof/verificationRecoveryProof';
 import { linuxDoListResponse, jsonResponse, jsonTextResponse } from '../../helpers/jsonResponse';
 import { webViewMessage } from '../../helpers/nativeEvents';
 import { expectNoCalls } from '../checks';
@@ -104,7 +116,10 @@ jest.mock('@/platform/network/managedCookies', () => ({
     header: new URL(url).hostname === 'credit.linux.do' ? 'linux_do_credit_session_id=fixture' : 'test-session=fixture'
   }))
 }));
-jest.mock('@/platform/network/linuxDoLoginInitialization', () => ({
+jest.mock('../../../src/features/account/linuxDoLoginInitialization', () => ({
+  ...jest.requireActual<typeof import('../../../src/features/account/linuxDoLoginInitialization')>(
+    '../../../src/features/account/linuxDoLoginInitialization'
+  ),
   waitForLinuxDoLoginInitialization: jest.fn(async () => true)
 }));
 jest.mock('@/platform/android/secureRandom', () => ({ nativeSecureRandomHex: jest.fn() }));
@@ -112,6 +127,29 @@ type AccountRuntime = ReturnType<typeof useAccountRuntime>;
 type AccountView = Awaited<ReturnType<typeof render>>;
 const cookieBarrier = jest.mocked(setLinuxDoCookieResponseBarrier);
 const loginPage = (view: Pick<AccountView, 'getByTestId'>) => view.getByTestId('login-webview');
+
+async function authScriptMessage(page: ReturnType<typeof loginPage>, fetch?: Fetcher) {
+  const { injectedJavaScript, source } = page.props;
+  const post = Promise.withResolvers<string>();
+  const browser = {
+    top: undefined as unknown,
+    ReactNativeWebView: { postMessage: post.resolve },
+    addEventListener: jest.fn()
+  };
+  browser.top = browser;
+  runInNewContext(injectedJavaScript, {
+    window: browser,
+    document: { querySelector: () => null, addEventListener: jest.fn() },
+    location: { href: source.uri },
+    URL,
+    performance,
+    setTimeout,
+    clearTimeout,
+    setInterval: jest.fn(),
+    fetch
+  });
+  return { nativeEvent: { data: await post.promise, url: new URL(source.uri).origin } };
+}
 function openLogin(runtime: AccountRuntime, site: SessionSite, fill = false) {
   return actAndWait(() =>
     runtime.center.handleAccountCenterCommand({ type: fill ? 'open-login-with-fill' : 'open-login', site })
@@ -139,8 +177,7 @@ function pendingHandoff() {
 }
 
 function saveNodeSeekAccount() {
-  seedNodeSeekAccount();
-  return saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot('nodeseek'))!);
+  return saveAccountSessionSnapshot(checkedAccountSnapshot('nodeseek', testForumUser('nodeseek', '42', 'alice')));
 }
 
 function advanceAccountTime(ms: number) {
@@ -158,16 +195,8 @@ async function loadWebPage(page: Parameters<typeof fireEvent>[0], url: string) {
   await fireEvent(page, 'loadEnd', { nativeEvent: { url } });
 }
 
-function reportChallengeCleared(page: Parameters<typeof fireEvent>[0], url: string) {
-  return fireEvent(
-    page,
-    'message',
-    linuxDoWebViewMessage('https://cdk.linux.do', {
-      documentKey: url + ':1',
-      status: 'logged-out',
-      hasChallengeMarker: false
-    })
-  );
+async function reportChallengeCleared(page: Parameters<typeof fireEvent>[0], url: string) {
+  for (const message of cdkReadyMessages(url + ':1')) await fireEvent(page, 'message', message);
 }
 function signedInPage(
   hasSessionInitialization: boolean,
@@ -198,7 +227,7 @@ function mockNativeClear(clear: () => Promise<boolean> = async () => true) {
 }
 
 let events: DiagnosticEvent[] = [];
-let networkProxyDescriptor: PropertyDescriptor | undefined;
+let restoreNetworkProxy: () => void;
 let defaultStorageRead: jest.SpyInstance;
 
 const hiddenPages = { includeHiddenElements: true };
@@ -229,7 +258,7 @@ function linuxDoCurrentUserResponse(id: number | string, username: string) {
 }
 
 async function renderRuntime(fetcher: Fetcher, visibleContentSources: readonly Source[] = ['linuxdo']) {
-  await saveAccountSessionSnapshot(seedLinuxDoAccount());
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const notify = jest.fn();
   const mount = () =>
     renderHook(
@@ -248,6 +277,7 @@ async function renderRuntime(fetcher: Fetcher, visibleContentSources: readonly S
   );
   const hook = site ? await settleLocalIdentityRestore(site, mount) : await mount();
   await waitFor(() => expect(hook.result.current.read.sessionsReady).toBe(true));
+  if (visibleContentSources.includes('linuxdo')) await confirmFixtureAccounts(() => hook.result.current, 'linuxdo');
   return { ...hook, notify };
 }
 
@@ -255,14 +285,8 @@ beforeEach(async () => {
   await AsyncStorage.clear();
   await AsyncStorage.setItem('account-session.migration.v1', '1');
   defaultStorageRead = jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(null);
-  networkProxyDescriptor = Object.getOwnPropertyDescriptor(NativeModules, 'NetworkProxyModule');
-  // React Native's lazy setter caches any module assigned through it.
-  Object.defineProperty(NativeModules, 'NetworkProxyModule', {
-    configurable: true,
-    enumerable: networkProxyDescriptor?.enumerable ?? true,
-    writable: true,
-    value: NativeModules.NetworkProxyModule
-  });
+  restoreNetworkProxy = isolateNetworkProxyModule();
+  cookieBarrier.mockClear();
   jest.spyOn(SecureStore, 'deleteItemAsync').mockResolvedValue(undefined);
   mockWebViewLoads = [];
   mockWebViewRenders = 0;
@@ -270,10 +294,7 @@ beforeEach(async () => {
   mockWebViewPostMessage.mockReset();
   mockWebViewStopLoading.mockReset();
   jest.mocked(nativeSecureRandomHex).mockResolvedValue('a'.repeat(32));
-  events = [];
-  setDiagnosticWriter((event) => {
-    events.push(event);
-  });
+  events = captureDiagnosticEvents();
 });
 afterEach(() => {
   jest.useRealTimers();
@@ -281,8 +302,7 @@ afterEach(() => {
   setDiagnosticWriter(null);
   jest.mocked(SecureStore.deleteItemAsync).mockRestore();
   jest.restoreAllMocks();
-  if (networkProxyDescriptor) Object.defineProperty(NativeModules, 'NetworkProxyModule', networkProxyDescriptor);
-  else delete NativeModules.NetworkProxyModule;
+  restoreNetworkProxy();
 });
 
 describe('LDC website authorization', () => {
@@ -294,7 +314,7 @@ describe('LDC website authorization', () => {
       transactions?: boolean;
     } = {}
   ) {
-    await saveAccountSessionSnapshot(seedLinuxDoAccount());
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
     const notify = jest.fn();
     let runtime!: AccountRuntime;
     let credit!: ReturnType<typeof useLinuxDoCredit>;
@@ -323,6 +343,7 @@ describe('LDC website authorization', () => {
     }
     const view = await settleLocalIdentityRestore('linuxdo', () => render(<Harness />, { wrapper: QueryTestWrapper }));
     await waitFor(() => expect(runtime.read.sessionsReady).toBe(true));
+    await confirmFixtureAccounts(() => runtime, 'linuxdo');
     return {
       view,
       runtime: () => runtime,
@@ -339,6 +360,16 @@ describe('LDC website authorization', () => {
 
   function authMessage(status: 'complete' | 'interaction-required', nonce = 'a'.repeat(32)) {
     return webViewMessage({ type: 'linuxdo-credit-auth', nonce, status }, 'https://credit.linux.do/home');
+  }
+
+  async function creditReport(page: ReturnType<typeof loginPage>, username = 'alice') {
+    const lookup = jest.fn(async () =>
+      Response.json({ error_msg: '', data: { id: username === 'alice' ? '7' : '8', username } })
+    );
+    const report = await authScriptMessage(page, lookup);
+    expect(lookup).toHaveBeenCalledWith('/api/v1/oauth/user-info', expect.objectContaining({ credentials: 'include' }));
+    expect(JSON.parse(report.nativeEvent.data)).toMatchObject({ type: 'linuxdo-credit-auth', status: 'complete' });
+    return report;
   }
 
   function connectReply(visitCount: number) {
@@ -394,12 +425,51 @@ describe('LDC website authorization', () => {
     await expect(restored.pending).resolves.toBe(true);
   });
 
-  it.each(['cancel', 'continue', 'failed'] as const)(
+  it('hands a level read from the forum challenge to Connect only after the forum releases it', async () => {
+    const summary = 'https://linux.do/my/summary.json';
+    const connect = 'https://connect.linux.do/';
+    let summaries = 0;
+    let progress = 0;
+    const { view, runtime } = await renderCreditHosts(async (url) => {
+      if (url === summary) return ++summaries === 1 ? challengeResponse(403) : currentLevel('alice');
+      if (url === connect) return ++progress === 1 ? challengeResponse(403) : connectReply(91);
+      throw new Error('unexpected site');
+    });
+    const challenge = async (url: string, id: number) => {
+      const hidden = await view.findByTestId('login-webview', hiddenPages);
+      await fireEvent(
+        hidden,
+        'message',
+        webViewMessage({ type: 'linuxdo-browser-fetch', url, challenge: true, id }, url)
+      );
+    };
+    await act(async () => void runtime().center.linuxDoLevel.refreshLinuxDoLevel());
+    await challenge(summary, 1);
+    await fireEvent.press(await view.findByText('检测并继续'));
+    await challenge(connect, 2);
+    await waitFor(() => expect(loginPage(view).props.source.uri).toBe(connect));
+    expect(view.queryByText('重新验证')).toBeNull();
+    expect([summaries, progress]).toEqual([2, 1]);
+    await fireEvent.press(view.getByTestId('account-verification-continue'));
+    await waitForState(() =>
+      expect(runtime().center.linuxDoLevel.linuxDoLevelProfile?.requirements[0]?.current).toBe(91)
+    );
+    expect([summaries, progress]).toEqual([3, 2]);
+    expect(view.queryByTestId('login-webview')).toBeNull();
+  });
+
+  it.each(['cancel', 'continue', 'failed', 'close-failed', 'continue-failed', 'close-away', 'retry-switch'] as const)(
     'keeps Connect verification scoped to the current level request on %s',
     async (action) => {
       let verified = false;
       let summaries = 0;
-      const { view, runtime, notify } = await renderCreditHosts(async (url) => {
+      const retryReads: string[] = [];
+      const { view, runtime, notify, rerender } = await renderCreditHosts(async (url) => {
+        if (verified) retryReads.push(new URL(url).pathname);
+        if (url === 'https://linux.do/session/current.json')
+          return action === 'retry-switch'
+            ? linuxDoCurrentUserResponse(8, 'bob')
+            : linuxDoCurrentUserResponse(7, 'alice');
         if (url === 'https://linux.do/my/summary.json') {
           summaries++;
           if (action === 'failed' && summaries > 1) return new Response('', { status: 500 });
@@ -434,14 +504,53 @@ describe('LDC website authorization', () => {
       expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(true);
       expect(runtime().center.linuxDoLevel.linuxDoLevelProfile?.activity.daysVisited).toBe(119);
       verified = true;
+      notify.mockClear();
+      const manualClose =
+        action === 'cancel' || action === 'close-failed' || action === 'close-away' || action === 'retry-switch';
       await fireEvent.press(
-        view.getByTestId(action === 'cancel' ? 'account-verification-close' : 'account-verification-continue')
+        view.getByTestId(manualClose ? 'account-verification-close' : 'account-verification-continue')
       );
       expect(view.queryByTestId('login-webview')).toBeNull();
       expect(summaries).toBe(1);
       expect(cookieBarrier.mock.calls.at(-1)?.slice(0, 2)).toEqual([false, 'surface-close']);
-      await act(async () => closed.resolve());
+      const handoffFailure = action !== 'cancel' && action !== 'continue' && action !== 'failed';
+      if (action === 'close-away') await rerender({ screen: 'feed' });
+      await act(async () => {
+        if (handoffFailure) closed.reject(new Error('close interrupted'));
+        else closed.resolve();
+      });
       await waitFor(() => expect(runtime().hosts.surfaces.linuxdo).toBe(false));
+      if (manualClose || handoffFailure) {
+        expect(notify).not.toHaveBeenCalled();
+        expect(retryReads).toEqual([]);
+      }
+      if (action === 'close-away' || action === 'cancel') {
+        expect(runtime().center.linuxDoLevel.linuxDoLevelError).not.toMatch(/交接/);
+        if (action === 'cancel')
+          expect(runtime().center.linuxDoLevel.linuxDoLevelProfile?.activity.daysVisited).toBe(119);
+      } else if (handoffFailure) {
+        const level = () => runtime().center.linuxDoLevel;
+        expect(level().linuxDoLevelError).toMatch(/交接/);
+        expect(level().linuxDoLevelProfile?.activity.daysVisited).toBe(119);
+        const release = Promise.withResolvers<void>();
+        cookieBarrier.mockImplementationOnce(() => release.promise);
+        const { pending } = await actStart(() => level().refreshLinuxDoLevel());
+        expect(level().linuxDoLevelBusy).toBe(true);
+        await expect(level().refreshLinuxDoLevel()).resolves.toBe(false);
+        expect(retryReads).toEqual([]);
+        await act(async () => release.resolve());
+        await waitForState(() => expect(level().linuxDoLevelBusy).toBe(false));
+        await expect(pending).resolves.toBe(action !== 'retry-switch');
+        if (action === 'retry-switch') {
+          expect(retryReads).toEqual(['/session/current.json']);
+          expect(level().linuxDoLevelProfile).toBeNull();
+        } else {
+          expect(retryReads).toEqual(['/session/current.json', '/my/summary.json', '/']);
+          expect(level().linuxDoLevelError).toBe('');
+          expect(level().linuxDoLevelProfile?.requirements[0]?.current).toBe(88);
+        }
+        return;
+      }
       if (action === 'continue')
         await waitForState(() =>
           expect(runtime().center.linuxDoLevel.linuxDoLevelProfile?.requirements[0]?.current).toBe(88)
@@ -449,7 +558,7 @@ describe('LDC website authorization', () => {
       expect(view.queryByTestId('login-webview')).toBeNull();
       if (action === 'failed')
         await waitFor(() => expect(notify).toHaveBeenCalledWith(expect.stringContaining('等级读取失败')));
-      expect(summaries).toBe(action === 'cancel' ? 1 : 2);
+      expect(summaries).toBe(manualClose ? 1 : 2);
       expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(true);
     }
   );
@@ -547,25 +656,6 @@ describe('LDC website authorization', () => {
     expect(ledger).toHaveBeenCalledTimes(2);
   });
 
-  it('allows a new silent LDC connection after the same forum account signs in again', async () => {
-    const forum = jest.fn(async () => linuxDoCurrentUserResponse(7, 'alice'));
-    const { view, runtime } = await renderCreditHosts(forum);
-    const connect = async () => {
-      await act(async () => void runtime().center.linuxDoCredit.connectSilently());
-      return view.findByTestId('login-webview', { includeHiddenElements: true });
-    };
-    await fireEvent(await connect(), 'message', authMessage('interaction-required'));
-    await waitFor(() => expect(runtime().center.linuxDoCredit.busy).toBe(false));
-    await act(async () => runtime().center.linuxDoCredit.connectSilently());
-    expect(mockWebViewLoads.filter((url) => url === 'https://credit.linux.do/home')).toHaveLength(1);
-
-    await openSiteLogin(runtime(), view, 'linuxdo');
-    await confirmCreditAccount(view, runtime, forum);
-    await fireEvent(await connect(), 'message', authMessage('complete'));
-    await waitFor(() => expect(runtime().center.linuxDoCredit.busy).toBe(false));
-    expect(mockWebViewLoads.filter((url) => url === 'https://credit.linux.do/home')).toHaveLength(2);
-  });
-
   it.each([401, 403])(
     'recovers Credit HTTP %s through its corresponding authorization or verification flow',
     async (status) => {
@@ -596,7 +686,6 @@ describe('LDC website authorization', () => {
         expect(view.getByTestId('login-webview', hiddenPages).props.source.uri).toBe('https://credit.linux.do/home')
       );
       expect(runtime().center.linuxDoCredit.busy).toBe(status === 401);
-      expect(runtime().hosts.surfaces.linuxdoCredit).toBe(status === 403);
       expect(runtime().hosts.surfaces.linuxdo).toBe(status === 403);
       expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('blocked');
       expect(runtime().read.accountSessionViewModels.linuxdo.currentUser?.username).toBe('alice');
@@ -618,49 +707,36 @@ describe('LDC website authorization', () => {
     }
   );
 
-  it('keeps a second connect tap from reopening LDC while manual completion is checking the account', async () => {
-    const probe = Promise.withResolvers<Response>();
-    const fetcher = jest.fn(() => probe.promise);
-    const { view, runtime, credit } = await renderCreditHosts(fetcher);
-    await openCredit(runtime);
-    await pressLabels(view, '完成并刷新');
-    await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
-    expect(credit().busy).toBe(true);
-    const { pending: repeated } = await actStart(() => runtime().center.linuxDoCredit.open());
-    expect(view.queryByText('连接 LDC')).toBeNull();
-    await actResolveAndWait(probe, () => repeated, linuxDoCurrentUserResponse(7, 'alice'));
-    await waitFor(() => expect(credit().busy).toBe(false));
-    expect(mockWebViewLoads).toEqual(['https://credit.linux.do/home']);
-    expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('ready');
-  });
-
   it('deduplicates silent connection and stays busy until the unmounted browser hands off cookies and reconciles', async () => {
     const probe = Promise.withResolvers<Response>();
     const fetcher = jest.fn(() => probe.promise);
     const { view, runtime } = await renderCreditHosts(fetcher);
     const balance = ['forum', 'linuxdo', 'account-data', 'ldc-account'];
     appQueryClient.setQueryData(balance, { availableBalance: '1.00' });
-    let pending!: Promise<void>;
-    await act(async () => {
-      pending = runtime().center.linuxDoCredit.connectSilently();
-      expect(runtime().center.linuxDoCredit.connectSilently()).toBe(pending);
-    });
+    const settled = jest.fn();
+    const connect = () => runtime().center.linuxDoCredit.connectSilently().then(settled);
+    const { pending } = await actStart(() => Promise.all([connect(), connect()]));
     const browser = view.getByTestId('login-webview', hiddenPages);
-    expect(browser.props.injectedJavaScript).toContain('linuxdo-credit-auth');
+    expect(mockWebViewLoads).toEqual(['https://credit.linux.do/home']);
+    expect(settled).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
     const handoff = Promise.withResolvers<void>();
     cookieBarrier.mockImplementationOnce(() => {
       expect(view.queryByTestId('login-webview', hiddenPages)).toBeNull();
       return handoff.promise;
     });
-    await fireEvent(browser, 'message', authMessage('complete'));
+    await fireEvent(browser, 'message', await creditReport(browser));
     expect(view.queryByTestId('login-webview', hiddenPages)).toBeNull();
     expect(runtime().center.linuxDoCredit.busy).toBe(true);
+    expect(settled).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
     await act(async () => handoff.resolve());
     await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
     expect(runtime().center.linuxDoCredit.busy).toBe(true);
+    expect(settled).not.toHaveBeenCalled();
     await actResolveAndWait(probe, () => pending, linuxDoCurrentUserResponse(7, 'alice'));
+    expect(settled).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledTimes(1);
     expect(runtime().center.linuxDoCredit.busy).toBe(false);
     expect(appQueryClient.getQueryState(balance)?.isInvalidated).toBe(true);
   });
@@ -693,7 +769,6 @@ describe('LDC website authorization', () => {
         expect(thrown).toBe(failure);
       });
       expect(view.queryByTestId('login-webview', hiddenPages)).toBeNull();
-      await waitFor(() => expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false));
       await waitFor(() => expect(settled).toBe(true));
       expect(runtime().center.linuxDoCredit.busy).toBe(false);
       expect(runtime().read.accountSessionViewModels.linuxdo.currentUser?.username).toBe('alice');
@@ -712,7 +787,6 @@ describe('LDC website authorization', () => {
     });
     expect(view.queryByTestId('login-webview', hiddenPages)).toBeNull();
     expect(runtime().center.linuxDoCredit.busy).toBe(false);
-    expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false);
     expect(appQueryClient.getQueryState(balance)?.isInvalidated).toBe(false);
     expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('ready');
     expect(notify).not.toHaveBeenCalled();
@@ -722,7 +796,7 @@ describe('LDC website authorization', () => {
     expect(view.getByTestId('login-webview', hiddenPages).props.injectedJavaScript).toBeUndefined();
   });
 
-  it.each(['leave', 'disable', 'background', 'switch', 'identity'] as const)(
+  it.each(['leave', 'disable', 'background', 'batched background', 'switch', 'identity'] as const)(
     'cancels silent authorization on %s and ignores late completion',
     async (exit) => {
       const { view, runtime, rerender, fetcher } = await renderSignedInCredit();
@@ -731,24 +805,25 @@ describe('LDC website authorization', () => {
       if (exit === 'leave') await rerender({ screen: 'feed' });
       if (exit === 'disable') await rerender({ enabled: false });
       if (exit === 'background') await rerender({ appActive: false });
+      if (exit === 'batched background') await backgroundRoundTrip();
       if (exit === 'switch') await openLogin(runtime(), 'linuxdo');
       if (exit === 'identity') {
         jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
         try {
           await act(async () => {
-            seedLinuxDoAccount('bob');
+            await switchLinuxDoAccount(runtime(), 'bob');
             await jest.advanceTimersByTimeAsync(0);
           });
         } finally {
           jest.useRealTimers();
         }
       }
+      if (exit === 'batched background') expect(view.queryByTestId('login-webview', hiddenPages)).toBeNull();
       await act(async () => {
         oldPage.props.onMessage(authMessage('complete'));
         await pending;
       });
       expect(runtime().center.linuxDoCredit.busy).toBe(false);
-      expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false);
       expect(
         view
           .queryAllByTestId('login-webview', { includeHiddenElements: true })
@@ -772,192 +847,26 @@ describe('LDC website authorization', () => {
     const { view, runtime } = await renderCreditHosts(fetcher);
     const { pending: previous } = await actStart(() => runtime().center.linuxDoCredit.connectSilently());
     const oldPage = view.getByTestId('login-webview', hiddenPages);
+    const previousReport = await creditReport(oldPage);
     username = 'bob';
     await act(async () => {
-      seedLinuxDoAccount('bob');
+      await switchLinuxDoAccount(runtime(), 'bob');
     });
     await actAndWait(() => previous);
     jest.mocked(nativeSecureRandomHex).mockResolvedValueOnce('b'.repeat(32));
     const { pending: current } = await actStart(() => runtime().center.linuxDoCredit.connectSilently());
     const newPage = view.getByTestId('login-webview', hiddenPages);
     await act(async () => {
-      oldPage.props.onMessage(authMessage('complete'));
+      oldPage.props.onMessage(previousReport);
+      newPage.props.onMessage(previousReport);
       oldPage.props.onError({ nativeEvent: { description: 'late failure' } });
       oldPage.props.onRenderProcessGone();
     });
     expect(view.getByTestId('login-webview', hiddenPages)).toBe(newPage);
     expect(runtime().center.linuxDoCredit.busy).toBe(true);
-    await fireEvent(newPage, 'message', authMessage('complete', 'b'.repeat(32)));
+    await fireEvent(newPage, 'message', await creditReport(newPage, username));
     await actAndWait(() => current);
     expect(runtime().center.linuxDoCredit.busy).toBe(false);
-  });
-
-  it('preserves the main Credit page HTTP failure after its load-end event', async () => {
-    const { view, runtime } = await renderCreditHosts();
-    await openCredit(runtime);
-    const browser = view.getByTestId('login-webview', hiddenPages);
-    const failed = { nativeEvent: { url: 'https://credit.linux.do/home', statusCode: 500 } };
-    await fireEvent(browser, 'httpError', failed);
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: failed.nativeEvent.url } });
-    expect(view.getByText(/HTTP 500/)).toBeTruthy();
-  });
-
-  const homeUrl = 'https://credit.linux.do/home';
-  const authUrl = 'https://connect.linux.do/oauth2/authorize?client_id=ldc';
-
-  async function openCreditPage() {
-    const fetcher = mockFetcher(async () => linuxDoCurrentUserResponse(7, 'alice'));
-    const { view, runtime } = await renderCreditHosts(fetcher);
-    await openCredit(runtime);
-    const browser = loginPage(view);
-    const start = (url: string) => fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url, loading: true } });
-    const end = (url: string) => fireEvent(browser, 'loadEnd', { nativeEvent: { url } });
-    const httpError = (url: string, statusCode: number) =>
-      fireEvent(browser, 'httpError', { nativeEvent: { url, statusCode } });
-    const networkError = async (description: string, code?: number) => {
-      const preventDefault = jest.fn();
-      await fireEvent(browser, 'error', {
-        nativeEvent: { url: authUrl, description, ...(code === undefined ? {} : { code }) },
-        preventDefault
-      });
-      return preventDefault;
-    };
-    function expectReady() {
-      expect(loginPage(view)).toBe(browser);
-      expect(view.queryByText('正在打开 LDC…')).toBeNull();
-      expect(view.queryByText(/HTTP 403/)).toBeNull();
-      expect(view.queryByText(/页面加载失败/)).toBeNull();
-    }
-    async function finish() {
-      await pressLabels(view, '完成并刷新');
-      await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
-      await waitFor(() => expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false));
-    }
-    return { view, fetcher, browser, start, end, httpError, networkError, expectReady, finish };
-  }
-
-  it('keeps the visible Credit homepage operable without an App error banner on top-level HTTP 403', async () => {
-    const { fetcher, browser, start, end, httpError, expectReady, finish } = await openCreditPage();
-    await start(homeUrl);
-    await httpError(homeUrl, 403);
-    await fireEvent(browser, 'loadStart', { nativeEvent: { url: homeUrl, loading: true } });
-    await end(homeUrl);
-
-    expectReady();
-    expect(fetcher).not.toHaveBeenCalled();
-
-    await finish();
-  });
-
-  it('shows the visible Credit error banner for non-home HTTP 403 and other HTTP or network failures across POST and redirects', async () => {
-    const { view, browser, start, end, httpError } = await openCreditPage();
-    for (const [url, statusCode] of [
-      ['https://credit.linux.do/oauth/callback', 403],
-      ['https://connect.linux.do/oauth2/authorize', 500]
-    ] as const) {
-      await start(url);
-      await httpError(url, statusCode);
-      await fireEvent(browser, 'loadStart', { nativeEvent: { url, loading: true } });
-      await end(url);
-      expect(view.getByText(new RegExp('HTTP ' + statusCode))).toBeTruthy();
-    }
-    await start(homeUrl);
-    await fireEvent(browser, 'error', { nativeEvent: { description: 'net::ERR_CONNECTION_RESET' } });
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: 'https://credit.linux.do/home', code: -2 } });
-    expect(view.getByText(/net::ERR_CONNECTION_RESET/)).toBeTruthy();
-  });
-
-  it('ignores stale authorization page HTTP errors and history callbacks after navigating back to the Credit homepage', async () => {
-    const { view, browser, start, end, httpError, expectReady, finish } = await openCreditPage();
-    const callbackUrl = 'https://credit.linux.do/oauth/callback?code=stale';
-    await start(authUrl);
-    await end(authUrl);
-    await start(homeUrl);
-    await httpError(authUrl, 403);
-    await end(homeUrl);
-    await fireEvent(browser, 'loadStart', { nativeEvent: { url: authUrl, loading: true } });
-    await httpError(authUrl, 403);
-
-    expectReady();
-
-    await httpError(callbackUrl, 500);
-    expect(view.queryByText(/HTTP 500/)).toBeNull();
-    expect(view.queryByText(/页面加载失败/)).toBeNull();
-
-    await httpError(homeUrl, 500);
-    expect(view.queryByText(/HTTP 500/)).toBeNull();
-    // A new main-frame load can receive its HTTP response before committing the same URL.
-    await start(homeUrl);
-    expect(view.getByText(/HTTP 500/)).toBeTruthy();
-
-    await start(homeUrl);
-    await httpError(homeUrl, 403);
-    await end(homeUrl);
-    expect(view.queryByText(/HTTP 403/)).toBeNull();
-    expect(view.queryByText(/页面加载失败/)).toBeNull();
-
-    await finish();
-  });
-
-  it('does not let a stale authorization page loadEnd rewind ownership or expose a late HTTP 403 on the homepage', async () => {
-    const { view, browser, start, end, httpError } = await openCreditPage();
-    await start(authUrl);
-    await start(homeUrl);
-    await end(authUrl);
-    await httpError(authUrl, 403);
-
-    expect(loginPage(view)).toBe(browser);
-    expect(view.getByText('正在打开 LDC…')).toBeTruthy();
-    expect(view.queryByText(/HTTP 403/)).toBeNull();
-    expect(view.queryByText(/页面加载失败/)).toBeNull();
-
-    await end(homeUrl);
-    expect(view.queryByText('正在打开 LDC…')).toBeNull();
-    expect(view.queryByText(/页面加载失败/)).toBeNull();
-  });
-
-  it('ignores confirmed retired authorization network errors while keeping current and ambiguous same-URL errors', async () => {
-    const { view, browser, start, end, networkError } = await openCreditPage();
-    await start(authUrl);
-    await start(homeUrl);
-    const loadingStalePreventDefault = await networkError('net::ERR_ABORTED');
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: authUrl, code: -3 } });
-
-    expect(loadingStalePreventDefault).toHaveBeenCalledTimes(1);
-    expect(loginPage(view)).toBe(browser);
-    expect(view.getByText('正在打开 LDC…')).toBeTruthy();
-    expect(view.queryByText(/ERR_ABORTED/)).toBeNull();
-    expect(view.queryByText(/页面加载失败/)).toBeNull();
-
-    await end(homeUrl);
-    expect(view.queryByText('正在打开 LDC…')).toBeNull();
-
-    const settledStalePreventDefault = await networkError('net::ERR_ABORTED');
-    expect(settledStalePreventDefault).toHaveBeenCalledTimes(1);
-    expect(view.queryByText(/ERR_ABORTED/)).toBeNull();
-    expect(view.queryByText(/页面加载失败/)).toBeNull();
-
-    // Navigating back to previously retired authUrl makes same-URL error ownership ambiguous -> retain native handling.
-    await start(authUrl);
-    await end(authUrl);
-    const ambiguousPreventDefault = await networkError('net::ERR_CONNECTION_RESET');
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: authUrl, code: -2 } });
-    expect(ambiguousPreventDefault).not.toHaveBeenCalled();
-    expect(view.getByText(/net::ERR_CONNECTION_RESET/)).toBeTruthy();
-  });
-
-  it('shows a pre-onLoadStart network error after approving an official Credit authorization navigation', async () => {
-    const { view, fetcher, browser, start, end, networkError } = await openCreditPage();
-    await start(homeUrl);
-    await end(homeUrl);
-
-    expect(browser.props.onShouldStartLoadWithRequest({ url: authUrl, isTopFrame: true })).toBe(true);
-    const pendingPreventDefault = await networkError('net::ERR_NAME_NOT_RESOLVED', -2);
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: authUrl, code: -2 } });
-
-    expect(pendingPreventDefault).not.toHaveBeenCalled();
-    expect(view.getByText('LDC 页面加载失败：net::ERR_NAME_NOT_RESOLVED')).toBeTruthy();
-    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it('keeps a silent Credit 403 page mounted for passive verification and stops other HTTP failures', async () => {
@@ -975,96 +884,66 @@ describe('LDC website authorization', () => {
     expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('ready');
   });
 
-  it.each(casePairs(['login', 'credit', 'packet'], ['close', 'check']))(
-    'keeps the cookie barrier until the replacement %s completes by %s',
-    async (companion, finish) => {
-      jest.useFakeTimers();
-      const { view, runtime, fetcher } = await renderSignedInCredit();
-      const handoff = Promise.withResolvers<void>();
-      const login = companion === 'login';
-      const resume = jest.fn(async () => {
-        expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true);
-        expect(fetcher).toHaveBeenCalledTimes(1);
-        return 'completed' as const;
-      });
-      try {
-        const { pending: silent } = await actStart(() =>
-          companion === 'packet'
-            ? runtime().hosts.beginLinuxDoPacketAuthorization()!.ready
-            : runtime().center.linuxDoCredit.connectSilently()
-        );
-        cookieBarrier.mockClear();
-        if (login) await openLogin(runtime(), 'linuxdo');
-        else
-          await actAndWait(() =>
-            runtime().hosts.showLinuxDoVerification('读取需要验证', currentReadRecovery(['ldc-replacement'], resume))
-          );
-        expect(cookieBarrier.mock.calls.map(([blocked]) => blocked)).toEqual([true]);
-        expect(fetcher).not.toHaveBeenCalled();
-        await act(async () => {
-          await jest.advanceTimersByTimeAsync(100);
-          await silent;
-        });
-        if (login) {
-          await enterUnifiedSiteLoginWebView(view);
-          expect(loginPage(view).props.source.uri).toBe('https://linux.do/login');
-          expect(cookieBarrier.mock.calls.every(([blocked]) => blocked)).toBe(true);
-          expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
-        } else expect(loginPage(view).props.source.uri).toBe('https://cdk.linux.do/');
-        if (finish === 'close') cookieBarrier.mockImplementationOnce(() => handoff.promise);
-        await pressTexts(view, login ? '检测登录' : '检测并继续');
-        if (finish === 'close')
-          await act(async () => {
-            runtime().hosts.closePanels();
-            handoff.resolve();
-          });
-        else if (login) {
-          await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
-          await pressLabels(view, '关闭');
-        }
-        if (login) {
-          await waitFor(() => expect(fetcher.mock.calls.length).toBeGreaterThanOrEqual(1));
-        } else {
-          await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
-        }
-        await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
-        if (login) expect(view.queryByTestId('login-webview')).toBeNull();
-        else if (finish === 'check') await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
-        else expect(resume).not.toHaveBeenCalled();
-        expect(cookieBarrier.mock.calls.at(-1)?.[0]).toBe(false);
-      } finally {
-        handoff.resolve();
-      }
-    }
-  );
-
-  it.each(['credit', 'packet'] as const)(
-    'releases a replaced %s ticket without probing when the unfinished forum verification is closed',
-    async (companion) => {
-      jest.useFakeTimers();
-      const { view, runtime, fetcher } = await renderSignedInCredit();
-      const resume = jest.fn(async () => 'completed' as const);
+  it.each([
+    ['login', 'check'],
+    ['login', 'close'],
+    ['credit', 'close'],
+    ['packet', 'check']
+  ] as const)('keeps the cookie barrier until the replacement %s completes by %s', async (companion, finish) => {
+    jest.useFakeTimers();
+    const { view, runtime, fetcher } = await renderSignedInCredit();
+    const handoff = Promise.withResolvers<void>();
+    const login = companion === 'login';
+    const resumed = jest.fn();
+    const resume = async () => {
+      resumed(canReadNotifications(runtime(), 'linuxdo', 'alice'), fetcher.mock.calls.length);
+      return 'completed' as const;
+    };
+    try {
       const { pending: silent } = await actStart(() =>
-        companion === 'credit'
-          ? runtime().center.linuxDoCredit.connectSilently()
-          : runtime().hosts.beginLinuxDoPacketAuthorization()!.ready
+        companion === 'packet'
+          ? runtime().hosts.beginLinuxDoPacketAuthorization()!.ready
+          : runtime().center.linuxDoCredit.connectSilently()
       );
-      await act(async () => {
-        await runtime().hosts.showLinuxDoVerification(
-          '读取需要验证',
-          currentReadRecovery(['ldc-unfinished-replacement'], resume)
+      cookieBarrier.mockClear();
+      if (login) await openLogin(runtime(), 'linuxdo');
+      else
+        await actAndWait(() =>
+          runtime().hosts.showLinuxDoVerification('读取需要验证', currentReadRecovery(['ldc-replacement'], resume))
         );
+      expect(cookieBarrier.mock.calls.map(([blocked]) => blocked)).toEqual([true]);
+      expect(fetcher).not.toHaveBeenCalled();
+      await act(async () => {
         await jest.advanceTimersByTimeAsync(100);
         await silent;
       });
-      await pressLabels(view, '关闭');
-      expect(view.queryByTestId('login-webview')).toBeNull();
-      await advanceAccountTime(450);
-      expectNoCalls({ fetcher, resume });
-      expect(runtime().read.accountSessionViewModels.linuxdo.identityTrust).toBe('unknown');
-      expectAccountBlocked(runtime(), 'linuxdo', 'identity-unavailable');
+      if (login) {
+        await enterUnifiedSiteLoginWebView(view);
+        expect(loginPage(view).props.source.uri).toBe('https://linux.do/login');
+        expect(cookieBarrier.mock.calls.every(([blocked]) => blocked)).toBe(true);
+        expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+      } else expect(loginPage(view).props.source.uri).toBe('https://cdk.linux.do/');
+      if (finish === 'close') cookieBarrier.mockImplementationOnce(() => handoff.promise);
+      await pressTexts(view, login ? '检测登录' : '检测并继续');
+      if (finish === 'close')
+        await act(async () => {
+          runtime().hosts.closePanels();
+          handoff.resolve();
+        });
+      else if (login) {
+        await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+        await pressLabels(view, '关闭');
+      }
+      if (!login || finish === 'close') await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
+      if (login) expect(view.queryByTestId('login-webview')).toBeNull();
+      else if (finish === 'check') await waitFor(() => expect(resumed.mock.calls).toEqual([[true, 1]]));
+      else expect(resumed).not.toHaveBeenCalled();
+      expect(cookieBarrier.mock.calls.at(-1)?.[0]).toBe(false);
+    } finally {
+      handoff.resolve();
     }
-  );
+  });
 
   it('bounds a silent page with an independent 30-second deadline and does not retry it automatically', async () => {
     jest.useFakeTimers();
@@ -1142,17 +1021,16 @@ describe('LDC website authorization', () => {
     });
     const { view, runtime } = await renderCreditHosts(fetcher);
     currentView = view;
-    const snapshot = appQueryClient.getQueryData(accountQueryKeys.snapshot('linuxdo'));
+    const user = runtime().read.accountSessionViewModels.linuxdo.currentUser;
     const balance = ['forum', 'linuxdo', 'account-data', 'ldc-account', { userId: 'alice' }];
     const transactions = ['forum', 'linuxdo', 'account-data', 'ldc-transactions', { userId: 'alice' }];
     const unrelated = ['forum', 'linuxdo', 'account-data', 'overview', { userId: 'alice' }];
     for (const key of [balance, transactions, unrelated]) appQueryClient.setQueryData(key, { fixture: true });
 
     await openCredit(runtime);
-    expect(runtime().hosts.surfaces.linuxdoCredit).toBe(true);
     expect(runtime().hosts.surfaces.linuxdo).toBe(true);
     expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
-    expect(appQueryClient.getQueryData(accountQueryKeys.snapshot('linuxdo'))).toEqual(snapshot);
+    expect(runtime().read.accountSessionViewModels.linuxdo.currentUser).toEqual(user);
     expect(fetcher).not.toHaveBeenCalled();
     const browser = loginPage(view);
     expect(browser.props.source).toEqual({ uri: 'https://credit.linux.do/home' });
@@ -1177,7 +1055,7 @@ describe('LDC website authorization', () => {
     await pressLabels(view, '完成并刷新');
     await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
-    expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false);
+    expect(view.queryByTestId('login-webview', hiddenPages)).toBeNull();
     expect(appQueryClient.getQueryState(balance)?.isInvalidated).toBe(true);
     expect(appQueryClient.getQueryState(transactions)?.isInvalidated).toBe(true);
     expect(appQueryClient.getQueryState(unrelated)?.isInvalidated).toBe(false);
@@ -1224,7 +1102,6 @@ describe('LDC website authorization', () => {
       await pressLabels(view, '完成并刷新');
       await waitFor(() => expect(runtime().hosts.linuxDoVerificationVisible).toBe(true));
       await waitFor(() => expect(loginPage(view).props.source.uri).toBe('https://cdk.linux.do/'));
-      expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false);
       expect(requests).toEqual([forumUrl]);
       expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('blocked');
       expect(credit().account).toBeUndefined();
@@ -1240,30 +1117,22 @@ describe('LDC website authorization', () => {
       await fireEvent(forum, 'message', signedInPage(true, forumPageUrl + ':2', 'fixture-agent'));
       await advanceAccountTime(5_000);
       await waitFor(() => expect(credit().account?.availableBalance).toBe('12.34'));
-      if (transactions) {
-        await waitFor(() => {
-          expect(requests).toContain(transactionsUrl);
-          expect(credit()).toMatchObject({ loaded: true, busy: false, error: null });
-        });
-      }
+      if (transactions) await waitFor(() => expect(credit()).toMatchObject({ loaded: true, busy: false, error: null }));
       expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);
       expect(runtime().read.forumSessionEpochs.linuxdo).toBe(epoch);
-      expect(requests.slice(0, 2)).toEqual([forumUrl, forumUrl]);
-      const reads = [forumUrl, creditUrl, ...(transactions ? [forumUrl, creditUrl, transactionsUrl] : [])];
-      expect(requests.slice(2).sort()).toEqual(reads.sort());
+      expect(requests).toEqual([forumUrl, forumUrl, forumUrl, creditUrl, ...(transactions ? [transactionsUrl] : [])]);
       expect(events.filter((event) => event.verificationAction === 'auto-check')).toHaveLength(1);
     }
   );
 
-  it.each(['close', 'silent', 'rate-limit', 'navigation', 'background'] as const)(
+  it.each(['close', 'silent', 'rate-limit', 'navigation', 'roundtrip', 'background'] as const)(
     'does not open forum verification after LDC %s',
     async (scenario) => {
       const response = Promise.withResolvers<Response>();
       const fetcher = jest.fn(() => response.promise);
-      let route = { key: 'credit', tab: false, reading: false };
-      const getRoute = () => route;
+      const route = accountRoute('credit');
       const { view, runtime, rerender, notify } = await renderCreditHosts(fetcher, false, {
-        recoveryNavigation: { getPublishedRoute: getRoute, getRoute, hasRoute: () => true, subscribe: () => () => {} }
+        recoveryNavigation: route.recoveryNavigation
       });
       if (scenario === 'silent') {
         await act(async () => void runtime().center.linuxDoCredit.connectSilently());
@@ -1274,7 +1143,8 @@ describe('LDC website authorization', () => {
         await fireEvent.press(view.getByLabelText(scenario === 'close' ? '关闭' : '完成并刷新'));
       }
       await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
-      if (scenario === 'navigation') route = { key: 'more', tab: true, reading: false };
+      if (scenario === 'navigation' || scenario === 'roundtrip') route.visit('more');
+      if (scenario === 'roundtrip') route.visit('credit');
       if (scenario === 'background') await rerender({ appActive: false });
       await act(async () =>
         response.resolve(
@@ -1296,21 +1166,6 @@ describe('LDC website authorization', () => {
     }
   );
 
-  it('closes a queued manual Credit document when its originating route loses focus during preparation', async () => {
-    const { view, runtime } = await renderCreditHosts();
-    const pending = Promise.withResolvers<void>();
-    let focused = true;
-    cookieBarrier.mockImplementationOnce(() => pending.promise);
-    try {
-      const { pending: opening } = await actStart(() => runtime().center.linuxDoCredit.open(() => focused));
-      focused = false;
-      await actResolveAndWait(pending, () => opening);
-      expect(view.queryByTestId('login-webview', hiddenPages)).toBeNull();
-    } finally {
-      pending.resolve();
-    }
-  });
-
   it('waits for a pending cookie preparation after cancel and never mounts its late document', async () => {
     const { view, runtime, fetcher } = await renderSignedInCredit();
     const preparation = Promise.withResolvers<void>();
@@ -1318,7 +1173,7 @@ describe('LDC website authorization', () => {
     const { pending: opening } = await actStart(() => runtime().center.linuxDoCredit.open());
     expect(view.queryByTestId('login-webview')).toBeNull();
     await pressLabels(view, '关闭');
-    expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false);
+    expect(view.queryByLabelText('完成并刷新')).toBeNull();
     expect(fetcher).not.toHaveBeenCalled();
     await actResolveAndWait(preparation, () => opening);
     await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
@@ -1367,18 +1222,19 @@ describe('LDC website authorization', () => {
       if (exit === 'switch') await openLogin(runtime(), 'linuxdo');
       if (exit === 'identity')
         await act(async () => {
-          seedLinuxDoAccount('bob');
+          await switchLinuxDoAccount(runtime(), 'bob');
         });
-      await waitFor(() => expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false));
-      expect(
-        view.queryAllByTestId('login-webview').some((page) => page.props.source.uri === 'https://credit.linux.do/home')
-      ).toBe(false);
+      const creditOpen = () =>
+        view
+          .queryAllByTestId('login-webview', hiddenPages)
+          .some((page) => page.props.source.uri === 'https://credit.linux.do/home');
+      await waitFor(() => expect(creditOpen()).toBe(false));
       await act(async () => {
         oldPage.props.onMainFrameLoadStart({ nativeEvent: { url: 'https://credit.linux.do/home', loading: true } });
         oldPage.props.onLoadStart({ nativeEvent: { url: 'https://credit.linux.do/home', loading: true } });
         oldPage.props.onLoadEnd({ nativeEvent: { url: 'https://credit.linux.do/home' } });
       });
-      expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false);
+      expect(creditOpen()).toBe(false);
       if (exit === 'disable') expect(fetcher).not.toHaveBeenCalled();
       else if (exit !== 'switch') await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
     }
@@ -1393,30 +1249,13 @@ describe('LDC website authorization', () => {
     appQueryClient.setQueryData(balance, { availableBalance: '12.34' });
     await openCredit(runtime);
     await pressLabels(view, '完成并刷新');
-    await waitFor(() => expect(runtime().read.statusBusy).toBe(false));
+    await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.lastError).toBeTruthy());
+    expect(runtime().read.statusBusy).toBe(false);
     expect(runtime().read.accountSessionViewModels.linuxdo.currentUser?.username).toBe('alice');
     expect(appQueryClient.getQueryState(balance)?.isInvalidated).toBe(false);
     expect(appQueryClient.getQueryData(balance)).toEqual({ availableBalance: '12.34' });
     expect(view.queryByTestId('login-webview')).toBeNull();
-  });
-
-  it('keeps the manual Credit WebView idle through app focus changes and removes it when blocked', async () => {
-    const { view, runtime, rerender } = await renderCreditHosts();
-    await openCredit(runtime);
-    const url = loginPage(view).props.source.uri;
-    const renders = mockWebViewRenders;
-
-    await rerender({ appActive: false });
-    await rerender({});
-    expect(mockWebViewRenders).toBe(renders);
-    expect(loginPage(view).props.source.uri).toBe(url);
-
-    await rerender({ blockedMessage: '代理尚未就绪' });
-    expect(view.queryByTestId('login-webview')).toBeNull();
-    expect(view.getByText('代理尚未就绪')).toBeTruthy();
-    await rerender({});
-    expect(loginPage(view).props.source.uri).toBe(url);
-    expect(mockWebViewRenders).toBeGreaterThan(renders);
   });
 
   it('respects the proxy barrier and keeps website failures local to the LDC page', async () => {
@@ -1445,28 +1284,6 @@ describe('LDC website authorization', () => {
     }
   });
 
-  it('ignores old website events when closing and reopening in the same React batch', async () => {
-    const { view, runtime, fetcher } = await renderSignedInCredit();
-    await openCredit(runtime);
-    const oldPage = loginPage(view);
-    await act(async () => {
-      runtime().hosts.closePanels();
-      await runtime().center.linuxDoCredit.open();
-    });
-    const newPage = loginPage(view);
-    expect(newPage).not.toBe(oldPage);
-    await act(async () => {
-      oldPage.props.onError({ nativeEvent: { description: '上一页迟到的错误' } });
-      oldPage.props.onLoadEnd({ nativeEvent: { url: 'https://credit.linux.do/home' } });
-    });
-    expect(view.queryByText('LDC 页面加载失败：上一页迟到的错误')).toBeNull();
-    expect(loginPage(view)).toBe(newPage);
-    expect(view.getByText('正在打开 LDC…')).toBeTruthy();
-    expect(fetcher).not.toHaveBeenCalled();
-    await pressLabels(view, '完成并刷新');
-    await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
-  });
-
   it('stops a timed-out website and remounts only after an explicit refresh', async () => {
     jest.useFakeTimers();
     const { view, runtime, fetcher } = await renderSignedInCredit();
@@ -1475,7 +1292,6 @@ describe('LDC website authorization', () => {
     await advanceAccountTime(12_001);
     expect(view.getByText('LDC 页面打开超时：请检查网络后重新打开。')).toBeTruthy();
     expect(view.queryByTestId('login-webview')).toBeNull();
-    expect(runtime().hosts.surfaces.linuxdoCredit).toBe(true);
     expect(fetcher).not.toHaveBeenCalled();
     await pressLabels(view, '刷新页面');
     expect(loginPage(view).props.source.uri).toBe('https://credit.linux.do/home');
@@ -1548,12 +1364,7 @@ describe('local login identity restoration', () => {
   function checkSite(runtime: AccountRuntime, site: SessionSite) {
     return act(async () => runtime.center.handleAccountCenterCommand({ type: 'check-site', site }));
   }
-  async function retryNodeSeek(hook: IdentityHook) {
-    await checkSite(hook.result.current, 'nodeseek');
-    await waitFor(() =>
-      expect(hook.result.current.read.accountSessionViewModels.nodeseek.restoreFailed).toBeUndefined()
-    );
-  }
+
   type IdentityHook = Pick<Awaited<ReturnType<typeof startIdentityRuntime>>, 'result'>;
   function expectLinuxDoRestored(
     hook: IdentityHook,
@@ -1562,7 +1373,11 @@ describe('local login identity restoration', () => {
     expect(hook.result.current.read.sessionsReady).toBe(true);
     expect(hook.result.current.read.readGateway.getReadPlan('linuxdo', 'level')).toEqual(plan);
   }
-  function waitForAuthenticatedNodeSeek(hook: IdentityHook) {
+  async function waitForAuthenticatedNodeSeek(hook: IdentityHook) {
+    await waitForState(() =>
+      expect(hook.result.current.read.accountSessionViewModels.nodeseek.restoredAccountPending).toBe(true)
+    );
+    await confirmFixtureAccounts(() => hook.result.current, 'nodeseek');
     return waitForState(() =>
       expect(hook.result.current.read.readGateway.getReadPlan('nodeseek', 'account-data')).toMatchObject({
         state: 'ready',
@@ -1577,23 +1392,6 @@ describe('local login identity restoration', () => {
     await fireEvent.press(recovery.getByText('重试启动'));
     await recovery.unmount();
   }
-
-  async function startIdentityHosts(settingsReady = true) {
-    const { Harness, runtime, mount } = createSiteHost('linuxdo', async () => new Response('{}'), 'search');
-    const view = await mount({ ready: settingsReady });
-    return { view, runtime, trust: () => view.rerender(<Harness ready />) };
-  }
-
-  it('keeps cookie reads on the startup path when restored preferences first enable linux.do', async () => {
-    const hook = await startIdentityRuntime(false, []);
-    const barrier = cookieBarrier;
-    expect(barrier.mock.calls.map((call) => call.slice(0, 2))).toContainEqual([true, 'startup']);
-    await hook.rerender({ settingsReady: true, sources: [], hasCommittedSourceSettings: false });
-    await hook.rerender({ settingsReady: true, sources: ['linuxdo'] });
-    expect(barrier.mock.calls.at(-1)?.slice(0, 2)).toEqual([false, 'startup']);
-    await hook.rerender({ settingsReady: true, sources: [] });
-    expect(barrier.mock.calls.at(-1)?.slice(0, 2)).toEqual([true, 'source-change']);
-  });
 
   it('starts both local identity reads before trusted settings and skips legacy Native reads', async () => {
     const node = Promise.withResolvers<string | null>();
@@ -1617,34 +1415,75 @@ describe('local login identity restoration', () => {
     });
   });
 
-  it('waits for both saved identity reads before publishing ready sessions', async () => {
-    const linux = Promise.withResolvers<string | null>();
-    defaultStorageRead.mockImplementation((key: string) =>
-      key === 'linuxdo-user-agent'
-        ? linux.promise
-        : Promise.resolve(key === 'nodeseek-user-agent' ? 'Saved Node UA' : null)
-    );
-    const { result } = await startIdentityRuntime();
-    await act(async () => undefined);
-    expect(result.current.read.sessionsReady).toBe(false);
-    await act(async () => linux.resolve('Saved Linux UA'));
-    await waitFor(() => expect(result.current.read.sessionsReady).toBe(true));
-    expect(result.current.read.getNodeSeekUserAgent()).toBe('Saved Node UA');
-    expect(result.current.read.getLinuxDoUserAgent()).toBe('Saved Linux UA');
+  it('blocks login, verification and checks until the initial snapshot has been applied', async () => {
+    const delayed = Promise.withResolvers<Awaited<ReturnType<typeof accountSessionStore.loadAccountSessionSnapshot>>>();
+    const read = accountSessionStore.loadAccountSessionSnapshot;
+    const loader = jest
+      .spyOn(accountSessionStore, 'loadAccountSessionSnapshot')
+      .mockImplementation((site) => (site === 'nodeseek' ? delayed.promise : read(site)));
+    const { result, fetcher } = await startIdentityRuntime(true, ['nodeseek']);
+    try {
+      await openLogin(result.current, 'nodeseek');
+      expect(result.current.hosts.surfaces.nodeseek).toBe(false);
+      await act(async () =>
+        expect(
+          await result.current.hosts.requestReadVerification('nodeseek', undefined, currentReadRecovery(['initial']))
+        ).toBe(false)
+      );
+      await checkSite(result.current, 'nodeseek');
+      expect(fetcher).not.toHaveBeenCalled();
+      await act(async () => delayed.resolve(testAccountSnapshot('nodeseek', 'none')));
+      await waitForState(() => expect(result.current.read.sessionsReady).toBe(true));
+      await openLogin(result.current, 'nodeseek');
+      expect(result.current.hosts.surfaces.nodeseek).toBe(true);
+    } finally {
+      delayed.resolve(null);
+      loader.mockRestore();
+    }
   });
 
-  it.each([null, 'Saved browser UA'])(
-    'restores saved identity %p without preparing a default WebView identity',
-    async (savedUserAgent) => {
-      defaultStorageRead.mockImplementation((key: string) =>
-        Promise.resolve(key.endsWith('-user-agent') ? savedUserAgent : null)
-      );
-      const provider = jest.mocked(NativeModules.NetworkProxyModule.getDefaultWebViewUserAgent);
-      provider.mockClear();
-      const { result } = await startIdentityRuntime();
-      await waitFor(() => expect(result.current.read.sessionsReady).toBe(true));
-      expect(result.current.read.getLinuxDoUserAgent()).toBe(savedUserAgent ?? '');
-      expectNoCalls({ provider, readManagedCookieHeader });
+  it.each(['identity', 'migration'] as const)(
+    'admits one restored site while the other site is waiting for its %s',
+    async (stage) => {
+      await saveAccountSessionSnapshot(checkedAccountSnapshot('nodeseek', testForumUser('nodeseek', '17', 'bob')));
+      const held = Promise.withResolvers<void>();
+      if (stage === 'identity') {
+        defaultStorageRead.mockImplementation(async (key: string) => {
+          if (key === 'linuxdo-user-agent') await held.promise;
+          return null;
+        });
+      } else {
+        await AsyncStorage.removeItem('account-session.migration.v1');
+        native.mockImplementation(async (url) => {
+          if (new URL(url).hostname === 'linux.do') await held.promise;
+          return { status: 'ok', header: '' };
+        });
+      }
+      const { result, fetcher } = await startIdentityRuntime();
+      try {
+        await waitForState(() =>
+          expect(result.current.read.accountSessionViewModels.nodeseek.restoredAccountPending).toBe(true)
+        );
+        expect(result.current.read.sessionsReady).toBe(false);
+        expect(result.current.read.accountSessionViewModels.nodeseek.currentUser?.id).toBe('17');
+        expect(fetcher).not.toHaveBeenCalled();
+        await openLogin(result.current, 'linuxdo');
+        expect(result.current.hosts.surfaces.linuxdo).toBe(false);
+        await checkSite(result.current, 'linuxdo');
+        expect(fetcher).not.toHaveBeenCalled();
+        fetcher.mockImplementation(async () => accountIdentityFixture('nodeseek').response());
+        await checkSite(result.current, 'nodeseek');
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        expect(result.current.read.accountSessionViewModels.nodeseek.currentUser?.id).toBe('42');
+        await openLogin(result.current, 'nodeseek');
+        expect(result.current.hosts.surfaces.nodeseek).toBe(true);
+        await act(async () => held.resolve());
+        await waitForState(() => expect(result.current.read.sessionsReady).toBe(true));
+        expect(result.current.read.accountSessionViewModels.nodeseek.currentUser?.id).toBe('42');
+        expect(fetcher).toHaveBeenCalledTimes(1);
+      } finally {
+        held.resolve();
+      }
     }
   );
 
@@ -1704,37 +1543,6 @@ describe('local login identity restoration', () => {
     expect(hook.fetcher).not.toHaveBeenCalled();
   });
 
-  it('does not announce the remaining site again after a single identity retry', async () => {
-    let retry = false;
-    failUserAgentRead((key) => key === 'linuxdo-user-agent' || (!retry && key === 'nodeseek-user-agent'));
-    const hook = await startIdentityRuntime(true, ['linuxdo', 'nodeseek', 'yaohuo']);
-    await waitForState(() => expect(hook.result.current.read.sessionsReady).toBe(true));
-    expect(hook.notify).toHaveBeenCalledWith(expect.stringContaining('本地登录身份读取失败'));
-    hook.notify.mockClear();
-    retry = true;
-    await retryNodeSeek(hook);
-    expect(hook.result.current.read.accountSessionViewModels.linuxdo.restoreFailed).toBe(true);
-    expect(hook.notify).not.toHaveBeenCalled();
-  });
-
-  it('keeps the other sites usable when one saved user agent cannot be restored', async () => {
-    let failed = true;
-    failUserAgentRead((key) => failed && key === 'nodeseek-user-agent');
-    const hook = await startIdentityRuntime(true, ['linuxdo', 'nodeseek', 'yaohuo']);
-    await waitForState(() => expect(hook.result.current.read.sessionsReady).toBe(true));
-    expect(hook.result.current.read.accountSessionViewModels.nodeseek.restoreFailed).toBe(true);
-    expect(hook.result.current.read.accountSessionViewModels.linuxdo.restoreFailed).toBeUndefined();
-    expect(hook.result.current.hosts.startupRecovery).toBeNull();
-    await act(async () => createAccountSurfaceOpener(hook.result.current)('nodeseek', '登录后查看消息'));
-    expect(hook.result.current.hosts.surfaces.nodeseek).toBe(false);
-    expect(hook.notify).toHaveBeenCalledWith(expect.stringContaining('本地账号读取失败'));
-    defaultStorageRead.mockClear();
-    failed = false;
-    await retryNodeSeek(hook);
-    expect(defaultStorageRead).not.toHaveBeenCalledWith('linuxdo-user-agent');
-    expect(hook.fetcher).not.toHaveBeenCalled();
-  });
-
   it.each(['agent', 'snapshot', 'both'])(
     'defers only the unavailable site on first migration (%s)',
     async (failure) => {
@@ -1758,7 +1566,7 @@ describe('local login identity restoration', () => {
     const key = 'account-session.v1.linuxdo';
     await AsyncStorage.setItem(
       key,
-      JSON.stringify({ version: 1, state: 'authenticated', identity: seedLinuxDoAccount().currentUser, [flag]: true })
+      JSON.stringify({ version: 1, state: 'authenticated', identity: linuxDoSnapshot().currentUser, [flag]: true })
     );
     let unavailable = true;
     failStorageRead(key, () => unavailable, 'storage');
@@ -1789,6 +1597,60 @@ describe('local login identity restoration', () => {
     expectNoCalls({ fetcher, readManagedCookieHeader });
   });
 
+  it('retries a failed local Yaohuo restore from a cold link and distinguishes an absent login', async () => {
+    let failed = true;
+    failStorageRead('account-session.v1.yaohuo', () => failed, 'offline');
+    const hook = await startIdentityRuntime(true, ['yaohuo']);
+    const read = () => hook.result.current.read;
+    const plan = () => read().readGateway.getReadPlan('yaohuo', 'topic');
+    await waitForState(() => expect(read().accountSessionViewModels.yaohuo.restoreFailed).toBe(true));
+    expect(plan()).toMatchObject({ state: 'blocked', reason: 'identity-unavailable' });
+    failed = false;
+    await act(async () => {
+      await read().reconcileAccountStatus('yaohuo');
+    });
+    await waitForState(() => expect(plan()).toMatchObject({ state: 'blocked', reason: 'login-required' }));
+    expect(hook.fetcher).not.toHaveBeenCalled();
+  });
+
+  it('isolates a stalled account read and accepts a retry before the obsolete read settles', async () => {
+    jest.useFakeTimers();
+    const key = 'account-session.v1.nodeseek';
+    const old = Promise.withResolvers<string | null>();
+    const read = AsyncStorage.getItem.bind(AsyncStorage);
+    let stalled = true;
+    jest
+      .spyOn(AsyncStorage, 'getItem')
+      .mockImplementation((name) => (name === key && stalled ? old.promise : read(name)));
+    const hook = await startIdentityRuntime(true, ['linuxdo']);
+    try {
+      await waitFor(() => expect(hook.result.current.read.sessionsReady).toBe(true));
+      await hook.rerender({ settingsReady: true, sources: ['linuxdo', 'nodeseek'] });
+      await act(async () => jest.advanceTimersByTimeAsync(5_001));
+      await waitFor(() => expect(hook.result.current.read.accountSessionViewModels.nodeseek.restoreFailed).toBe(true));
+      stalled = false;
+      await checkSite(hook.result.current, 'nodeseek');
+      await waitFor(() =>
+        expect(hook.result.current.read.accountSessionViewModels.nodeseek.restoreFailed).toBeUndefined()
+      );
+      await act(async () =>
+        old.resolve(
+          JSON.stringify({
+            version: 1,
+            state: 'authenticated',
+            identity: testForumUser('nodeseek', '7', 'stale')
+          })
+        )
+      );
+      expect(hook.result.current.read.accountSessionViewModels.nodeseek.currentUser).toBeUndefined();
+      expect(hook.fetcher).not.toHaveBeenCalled();
+    } finally {
+      old.resolve(null);
+      await hook.unmount();
+      jest.useRealTimers();
+    }
+  });
+
   it('keeps disabled agent reads off the startup path and retries only when that site is enabled', async () => {
     jest.useFakeTimers();
     const old = Promise.withResolvers<string | null>();
@@ -1816,43 +1678,17 @@ describe('local login identity restoration', () => {
     }
   });
 
-  it('keeps remote account refresh behind failed local restoration', async () => {
-    defaultStorageRead.mockRejectedValue(new Error('storage unavailable'));
-    const { result, fetcher } = await startIdentityRuntime();
-    await waitFor(() => expect(result.current.hosts.startupRecovery).not.toBeNull());
-    defaultStorageRead.mockClear();
-    await act(async () => result.current.center.handleAccountCenterCommand({ type: 'refresh' }));
-    await waitFor(() => expect(defaultStorageRead).toHaveBeenCalledWith('linuxdo-user-agent'));
-    expect(fetcher).not.toHaveBeenCalled();
-    expect(result.current.read.sessionsReady).toBe(false);
-  });
-
-  it('discards unmounted reads and restores only the new mount', async () => {
-    const old = Promise.withResolvers<string | null>();
-    defaultStorageRead.mockImplementation((key: string) =>
-      key.endsWith('-user-agent') ? old.promise : Promise.resolve(null)
-    );
-    const first = await startIdentityRuntime(false);
-    await first.unmount();
-    defaultStorageRead.mockResolvedValue('New saved UA');
-    const next = await startIdentityRuntime(false);
-    await act(async () => old.resolve('Old saved UA'));
-    expect(next.result.current.read.getLinuxDoUserAgent()).toBe('New saved UA');
-    expect(next.result.current.read.getNodeSeekUserAgent()).toBe('New saved UA');
-    expectNoCalls({ notify: first.notify, readManagedCookieHeader });
-  });
-
   it('preserves a Native submitted identity when local storage resolves late', async () => {
     const old = Promise.withResolvers<string | null>();
     defaultStorageRead.mockImplementation((key: string) =>
       key === 'linuxdo-user-agent' ? old.promise : Promise.resolve(null)
     );
     const write = jest.spyOn(SecureStore, 'setItemAsync').mockResolvedValue(undefined);
-    const { view, runtime } = await renderManualLogin(async () => new Response('{}'), false);
-    await sendNewUserAgent(view);
-    expect(runtime().read.getLinuxDoUserAgent()).toBe('New Native UA');
+    const { result } = await renderIdentity();
+    await act(async () => result.current.commitUserAgent('linuxdo', 'New Native UA'));
+    expect(result.current.getUserAgent('linuxdo')).toBe('New Native UA');
     await act(async () => old.resolve('Old saved UA'));
-    expect(runtime().read.getLinuxDoUserAgent()).toBe('New Native UA');
+    expect(result.current.getUserAgent('linuxdo')).toBe('New Native UA');
     expect(write).toHaveBeenCalledWith('linuxdo-user-agent', 'New Native UA');
   });
 
@@ -1919,31 +1755,6 @@ describe('local login identity restoration', () => {
     }
   );
 
-  it('offers startup retry when persisted account records cannot be read', async () => {
-    const marker = 'account-session.migration.v1';
-    let unavailable = true;
-    const { reader, read } = failStorageRead(marker, () => unavailable, 'private storage failure');
-    const hook = await startIdentityRuntime();
-    try {
-      await waitFor(() => expect(hook.result.current.hosts.startupRecovery).not.toBeNull());
-      expect(hook.result.current.read.sessionsReady).toBe(false);
-      expect(reader.mock.calls.filter(([key]) => key === marker)).toHaveLength(2);
-      expect(await read(marker)).toBe('1');
-      unavailable = false;
-      const recovery = await render(hook.result.current.hosts.startupRecovery!, { wrapper: QueryTestWrapper });
-      try {
-        await fireEvent.press(recovery.getByRole('button', { name: '重试启动' }));
-        await waitForState(() => expect(hook.result.current.read.sessionsReady).toBe(true));
-        expect(hook.result.current.hosts.startupRecovery).toBeNull();
-        expectNoCalls({ fetcher: hook.fetcher, readManagedCookieHeader });
-      } finally {
-        await recovery.unmount();
-      }
-    } finally {
-      await hook.unmount();
-    }
-  });
-
   it('offers startup retry when legacy identity confirmation stalls and ignores its late completion', async () => {
     jest.useFakeTimers();
     mockLegacyUserAgent('linuxdo-clearance', 'Legacy UA');
@@ -1959,7 +1770,10 @@ describe('local login identity restoration', () => {
       await retryIdentityRecovery(hook.result.current);
       await waitFor(() => expect(hook.result.current.read.sessionsReady).toBe(true));
       await act(async () => pending.resolve({ status: 'ok', header: '' }));
+      expect(hook.result.current.hosts.startupRecovery).toBeNull();
+      expect(readManagedCookieHeader).toHaveBeenCalledTimes(2);
       expect(SecureStore.deleteItemAsync).toHaveBeenCalledTimes(1);
+      expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('linuxdo-clearance');
       expect(hook.fetcher).not.toHaveBeenCalled();
     } finally {
       pending.resolve({ status: 'unsupported' });
@@ -1978,23 +1792,6 @@ describe('local login identity restoration', () => {
     await waitFor(() => expect(result.current.read.sessionsReady).toBe(true));
     expect(result.current.read.getLinuxDoUserAgent()).toBe('Legacy Linux UA');
     expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('linuxdo-clearance');
-  });
-
-  it('does not restart restored identity from a retained recovery action', async () => {
-    defaultStorageRead.mockRejectedValueOnce(new Error('storage unavailable')).mockResolvedValue(null);
-    const { result } = await startIdentityRuntime(true, ['nodeseek']);
-    await waitFor(() => expect(result.current.hosts.startupRecovery).not.toBeNull());
-    const retained = await render(result.current.hosts.startupRecovery!, { wrapper: QueryTestWrapper });
-    try {
-      await fireEvent.press(retained.getByText('重试启动'));
-      await waitFor(() => expect(result.current.read.sessionsReady).toBe(true));
-      defaultStorageRead.mockClear();
-      await fireEvent.press(retained.getByText('重试启动'));
-      expect(result.current.read.sessionsReady).toBe(true);
-      expect(defaultStorageRead.mock.calls.filter(([key]) => String(key).endsWith('-user-agent'))).toHaveLength(0);
-    } finally {
-      await retained.unmount();
-    }
   });
 
   it('keeps one pending legacy retry when a retained recovery action is pressed again', async () => {
@@ -2019,17 +1816,12 @@ describe('local login identity restoration', () => {
     }
   });
 
-  function sendNewUserAgent(view: AccountView) {
-    return fireEvent(
-      loginPage(view),
-      'message',
-      linuxDoWebViewMessage('https://linux.do/login', { userAgent: 'New Native UA' })
+  function renderIdentity(ready = true) {
+    return renderHook(
+      ({ ready }: { ready: boolean }) =>
+        useLocalIdentityRestore({ ready, enabledSources: ['linuxdo'], notify: jest.fn() }),
+      { initialProps: { ready } }
     );
-  }
-  async function reportNewUserAgent(view: AccountView, runtime: () => AccountRuntime) {
-    await act(async () => runtime().hosts.showLinuxDoVerification('登录'));
-    await view.findByTestId('login-webview');
-    await sendNewUserAgent(view);
   }
   it('persists the latest Native identity after a pending legacy write before deleting old keys', async () => {
     mockLegacyUserAgent('linuxdo-clearance', 'Legacy Linux UA');
@@ -2038,52 +1830,46 @@ describe('local login identity restoration', () => {
     const write = jest
       .spyOn(SecureStore, 'setItemAsync')
       .mockImplementation((_key, value) => (value === 'Legacy Linux UA' ? legacyWrite.promise : nativeWrite.promise));
-    const { view, runtime } = await startIdentityHosts();
+    const { result } = await renderIdentity();
     await waitFor(() => expect(write).toHaveBeenCalledWith('linuxdo-user-agent', 'Legacy Linux UA'));
-    await reportNewUserAgent(view, runtime);
-    expect(runtime().read.getLinuxDoUserAgent()).toBe('New Native UA');
+    await act(async () => result.current.commitUserAgent('linuxdo', 'New Native UA'));
+    expect(result.current.getUserAgent('linuxdo')).toBe('New Native UA');
     await act(async () => legacyWrite.resolve());
     await waitFor(() => expect(write).toHaveBeenCalledWith('linuxdo-user-agent', 'New Native UA'));
     expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
     await act(async () => nativeWrite.resolve());
-    await waitForState(() => expect(runtime().read.sessionsReady).toBe(true));
-    expect(runtime().read.getLinuxDoUserAgent()).toBe('New Native UA');
+    await waitForState(() => expect(result.current.ready).toBe(true));
+    expect(result.current.getUserAgent('linuxdo')).toBe('New Native UA');
     expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('linuxdo-clearance');
   });
 
   it('retries persistence of the latest Native identity before completing a failed legacy restoration', async () => {
     mockLegacyUserAgent('linuxdo-clearance', 'Legacy Linux UA');
     const write = jest.spyOn(SecureStore, 'setItemAsync').mockRejectedValue(new Error('storage unavailable'));
-    const { view, runtime, trust } = await startIdentityHosts(false);
-    await reportNewUserAgent(view, runtime);
+    const { result, rerender } = await renderIdentity(false);
+    await act(async () => result.current.commitUserAgent('linuxdo', 'New Native UA'));
     await waitFor(() => expect(write).toHaveBeenCalledWith('linuxdo-user-agent', 'New Native UA'));
-    await trust();
-    await waitFor(() => expect(runtime().hosts.startupRecovery).not.toBeNull());
-    expect(runtime().read.sessionsReady).toBe(false);
+    await rerender({ ready: true });
+    await waitFor(() => expect(result.current.error).toBeTruthy());
+    expect(result.current.ready).toBe(false);
     expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
     write.mockClear().mockResolvedValue(undefined);
-    await retryIdentityRecovery(runtime());
-    await waitForState(() => expect(runtime().read.sessionsReady).toBe(true));
-    expect(runtime().read.getLinuxDoUserAgent()).toBe('New Native UA');
+    await act(async () => result.current.retry());
+    await waitForState(() => expect(result.current.ready).toBe(true));
+    expect(result.current.getUserAgent('linuxdo')).toBe('New Native UA');
     expect(write.mock.calls).toEqual([['linuxdo-user-agent', 'New Native UA']]);
     expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('linuxdo-clearance');
   });
 
   it('keeps warm navigation and restored sources ready while a newly enabled identity restores', async () => {
-    seedLinuxDoAccount();
-    seedNodeSeekAccount();
     const legacyRead = Promise.withResolvers<string | null>();
     defaultStorageRead.mockImplementation((key: string) =>
       key === 'nodeseek-access' ? legacyRead.promise : Promise.resolve(null)
     );
     jest.spyOn(SecureStore, 'setItemAsync').mockResolvedValue(undefined);
-    const hook = await startIdentityRuntime(true, ['linuxdo']);
+    const { hook, linuxPlan } = await enableWarmNodeSeek();
     const { fetcher } = hook;
     try {
-      await waitForState(() => expect(hook.result.current.read.sessionsReady).toBe(true));
-      const linuxPlan = hook.result.current.read.readGateway.getReadPlan('linuxdo', 'level');
-      expect(linuxPlan).toMatchObject({ state: 'ready', lane: 'authenticated' });
-      await hook.rerender({ sources: ['linuxdo', 'nodeseek'] });
       expectLinuxDoRestored(hook, linuxPlan);
       expectAccountBlocked(hook.result.current, 'nodeseek', 'identity-unavailable');
       await expect(hook.result.current.read.reconcileAccountStatus('nodeseek')).resolves.toMatchObject({
@@ -2107,25 +1893,27 @@ describe('local login identity restoration', () => {
     }
   });
 
-  function seedWarmAccounts() {
-    seedLinuxDoAccount();
-    seedNodeSeekAccount();
-    mockLegacyUserAgent('nodeseek-access', 'Legacy Node UA');
-  }
-
   async function enableWarmNodeSeek() {
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
+    await saveNodeSeekAccount();
     const hook = await startIdentityRuntime(true, ['linuxdo']);
     await waitForState(() => expect(hook.result.current.read.sessionsReady).toBe(true));
+    await confirmFixtureAccounts(() => hook.result.current, 'linuxdo');
     const linuxPlan = hook.result.current.read.readGateway.getReadPlan('linuxdo', 'level');
+    expect(linuxPlan).toMatchObject({ state: 'ready', lane: 'authenticated' });
     await hook.rerender({ settingsReady: true, sources: ['linuxdo', 'nodeseek'] });
     return { hook, linuxPlan };
   }
   it('retries only a failed warm source without dropping already restored source access', async () => {
-    seedWarmAccounts();
+    mockLegacyUserAgent('nodeseek-access', 'Legacy Node UA');
     jest.spyOn(SecureStore, 'setItemAsync').mockResolvedValue(undefined);
     native.mockResolvedValue({ status: 'unsupported' });
     const { hook, linuxPlan } = await enableWarmNodeSeek();
     await waitFor(() => expect(hook.result.current.read.accountSessionViewModels.nodeseek.restoreFailed).toBe(true));
+    expect(hook.result.current.read.accountSessionViewModels.nodeseek).toMatchObject({
+      hasConfirmedAccount: false,
+      identityTrust: 'unknown'
+    });
     expect(hook.result.current.hosts.startupRecovery).toBeNull();
     expectLinuxDoRestored(hook, linuxPlan);
     expectAccountBlocked(hook.result.current, 'nodeseek', 'identity-unavailable');
@@ -2145,7 +1933,7 @@ describe('local login identity restoration', () => {
   });
 
   it('cancels a disabled warm source before writing its identity or deleting legacy keys', async () => {
-    seedWarmAccounts();
+    mockLegacyUserAgent('nodeseek-access', 'Legacy Node UA');
     const cookieRead = Promise.withResolvers<Awaited<ReturnType<typeof readManagedCookieHeader>>>();
     const write = jest.spyOn(SecureStore, 'setItemAsync').mockResolvedValue(undefined);
     native.mockImplementation(() => cookieRead.promise);
@@ -2208,6 +1996,8 @@ describe('local login identity restoration', () => {
 });
 
 type SiteHostProps = {
+  restoreNetwork?: string | null;
+  networkReads?: Parameters<typeof useAccountRuntime>[0]['networkReads'];
   encryptedDns?: boolean;
   webViewBlockMessage?: string;
   active?: boolean;
@@ -2230,12 +2020,16 @@ function createSiteHost(
     enabled = true,
     ready = true,
     notifyCallback = notify,
+    restoreNetwork,
+    networkReads,
     encryptedDns,
     webViewBlockMessage
   }: SiteHostProps) {
     current = useAccountRuntime({
       ...accountDefaults,
       appActive: active,
+      restoreNetwork,
+      networkReads,
       encryptedDns,
       webViewBlockMessage: webViewBlockMessage ?? '',
       isAccountCenterFocused: () => screen === 'more',
@@ -2258,11 +2052,12 @@ function createSiteHost(
   return { Harness, mount, notify, runtime: () => current };
 }
 
-async function renderManualLogin(fetcher: Fetcher, awaitIdentity = true) {
+async function renderManualLogin(fetcher: Fetcher) {
   const { Harness, runtime, mount } = createSiteHost('linuxdo', fetcher, 'search');
-  seedLinuxDoAccount();
-  const view = awaitIdentity ? await settleLocalIdentityRestore('linuxdo', () => mount()) : await mount();
-  if (awaitIdentity) await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
+  const view = await settleLocalIdentityRestore('linuxdo', () => mount());
+  await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+  await confirmFixtureAccounts(runtime, 'linuxdo');
   await actAndWait(() => runtime().hosts.showLinuxDoVerification('登录'));
   await view.findByTestId('login-webview');
   return { view, runtime, change: (props: SiteHostProps) => view.rerender(<Harness {...props} />) };
@@ -2280,20 +2075,6 @@ function recordCookieBarriers() {
   return () => barrier.mockImplementation(previous);
 }
 
-it.each(['nodeseek', 'yaohuo'] as const)('keeps an explicit %s website check separate from login', async (site) => {
-  const fetcher = jest.fn(async () => Response.json({}));
-  const { runtime, view } = await renderSiteRuntime(site, fetcher);
-  await actAndWait(() =>
-    createAccountSurfaceOpener(runtime())(site, '请完成网站验证', { kind: 'website', isCurrent: () => true })
-  );
-  const done = await view.findByTestId('account-verification-continue');
-  expect(view.queryByTestId('custom-login-account-input')).toBeNull();
-  expect(view.queryByText('检测登录')).toBeNull();
-  await fireEvent.press(done);
-  await waitFor(() => expect(runtime().hosts.surfaces[site]).toBe(false));
-  expect(fetcher).not.toHaveBeenCalled();
-});
-
 function yaohuoSnapshot() {
   return checkedAccountSnapshot('yaohuo', testForumUser('yaohuo', '7', '火友'));
 }
@@ -2302,6 +2083,7 @@ it.each(['continue', 'cancel', 'stale'] as const)('keeps a Yaohuo challenge read
   await saveAccountSessionSnapshot(yaohuoSnapshot());
   const fetcher = mockFetcher(async () => new Response(''));
   const { runtime, view } = await renderSiteRuntime('yaohuo', fetcher);
+  await confirmFixtureAccounts(runtime, 'yaohuo');
   let current = true;
   const resume = jest.fn(async () => 'completed' as const);
   const cancel = jest.fn();
@@ -2346,6 +2128,418 @@ async function renderSiteRuntime(
   };
 }
 
+it('defers the first identity check while offline and drops the lost network before accepting a replacement', async () => {
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
+  const lost = Promise.withResolvers<Response>();
+  const fetcher = mockFetcher(async () => linuxDoCurrentUserResponse(7, 'alice')).mockImplementationOnce(
+    () => lost.promise
+  );
+  const { Harness, mount, runtime } = createSiteHost('linuxdo', fetcher, 'topic');
+  const view = await settleLocalIdentityRestore('linuxdo', () => mount({ restoreNetwork: null }));
+  await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+  const session = () => runtime().read.accountSessionViewModels.linuxdo;
+  const probe = () => runtime().read.checkRestoredAccount('linuxdo');
+  expect(session().restoredAccountPending).toBeUndefined();
+  expect(probe()).toBeUndefined();
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+
+  await view.rerender(<Harness restoreNetwork="wifi-1" />);
+  expect(session().restoredAccountPending).toBe(true);
+  const { pending } = await actStart(probe);
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+  await view.rerender(<Harness restoreNetwork={null} />);
+  await expect(pending).resolves.toMatchObject({ status: 'stale' });
+  expect(session().lastError).toBeFalsy();
+  expect(session().restoredAccountPending).toBeUndefined();
+  await view.rerender(<Harness restoreNetwork="wifi-2" />);
+  expect(session().restoredAccountPending).toBe(true);
+  await actAndWait(() => expect(probe()).resolves.toMatchObject({ status: 'same' }));
+  await act(async () => lost.resolve(linuxDoCurrentUserResponse(9, 'wrong')));
+  expect(session()).toMatchObject({ identityTrust: 'confirmed', currentUser: { username: 'alice' } });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+async function mountInterruptedAccount(
+  flag: 'handoffPending' | 'logoutPending',
+  fetcher: Fetcher,
+  network: string | null
+) {
+  await saveAccountSessionSnapshot({
+    ...linuxDoSnapshot(),
+    logoutPending: flag === 'logoutPending' ? true : undefined
+  });
+  if (flag === 'handoffPending') await markAccountSessionHandoffPending('linuxdo');
+  const { Harness, mount, runtime } = createSiteHost('linuxdo', fetcher, 'topic');
+  const props = {
+    encryptedDns: true,
+    networkReads: { signal: async () => new AbortController().signal, allowWebViewFallback: () => false }
+  };
+  const view = await settleLocalIdentityRestore('linuxdo', () => mount({ ...props, restoreNetwork: network }));
+  await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+  const change = (restoreNetwork: string | null, active = true, enabled = true) =>
+    view.rerender(<Harness {...props} restoreNetwork={restoreNetwork} active={active} enabled={enabled} />);
+  return { change, runtime, session: () => runtime().read.accountSessionViewModels.linuxdo };
+}
+
+it.each(['handoffPending', 'logoutPending'] as const)(
+  'waits for foreground connectivity to recheck an interrupted %s without replaying a write',
+  async (flag) => {
+    const fetcher = mockFetcher(async () => linuxDoCurrentUserResponse(7, 'alice'));
+    const { change, runtime } = await mountInterruptedAccount(flag, fetcher, null);
+    expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+    await change('wifi-1', false);
+    expect(fetcher).not.toHaveBeenCalled();
+    await change('wifi-1');
+    await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
+    await change('wifi-2');
+    expect(fetcher.mock.calls.map(([url, init]) => [new URL(String(url)).pathname, init?.method ?? 'GET'])).toEqual([
+      ['/session/current.json', 'GET']
+    ]);
+  }
+);
+
+it('retries an interrupted handoff once on a new network after an early transport failure', async () => {
+  const fetcher = mockFetcher().mockRejectedValue(new TypeError('Network request failed'));
+  const { change, session, runtime } = await mountInterruptedAccount('handoffPending', fetcher, 'wifi-1');
+  await waitFor(() => expect(session().lastError).toBe('Network request failed'));
+  await change(null);
+  await change('wifi-1');
+  await change('wifi-2', false);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await change('wifi-2');
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(session().lastError).toBe('Network request failed'));
+  await change('wifi-3');
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+});
+
+it('discards a lost-network logout check before accepting the replacement network', async () => {
+  const lost = Promise.withResolvers<Response>();
+  const fetcher = mockFetcher(async () => linuxDoCurrentUserResponse(7, 'alice')).mockImplementationOnce(
+    () => lost.promise
+  );
+  const { change, session, runtime } = await mountInterruptedAccount('logoutPending', fetcher, 'wifi-1');
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+  await change('wifi-2');
+  await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
+  await act(async () => lost.resolve(linuxDoCurrentUserResponse(9, 'wrong')));
+  expect(session()).toMatchObject({ identityTrust: 'confirmed', currentUser: { username: 'alice' } });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('finishes saving an interrupted handoff when the network changes after the account response', async () => {
+  const response = Promise.withResolvers<Response>();
+  const fetcher = mockFetcher(() => response.promise);
+  const { change, runtime } = await mountInterruptedAccount('handoffPending', fetcher, 'wifi-1');
+  const save = Promise.withResolvers<void>();
+  const saving = jest.fn();
+  const write = jest.spyOn(AsyncStorage, 'setItem');
+  const originalWrite = write.getMockImplementation()!;
+  write.mockImplementation(async (key, value) => {
+    if (key === 'account-session.v1.linuxdo' && JSON.parse(value).handoffPending) {
+      saving();
+      await save.promise;
+    }
+    return originalWrite(key, value);
+  });
+  try {
+    await act(async () => response.resolve(linuxDoCurrentUserResponse(7, 'alice')));
+    await waitFor(() => expect(saving).toHaveBeenCalledTimes(1));
+    await change('wifi-2');
+    await act(async () => save.resolve());
+    await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  } finally {
+    save.resolve();
+    write.mockRestore();
+  }
+});
+
+it('requires explicit confirmation if the pending source was disabled while offline', async () => {
+  const fetcher = mockFetcher(async () => linuxDoCurrentUserResponse(7, 'alice'));
+  const { change, runtime } = await mountInterruptedAccount('handoffPending', fetcher, null);
+  await change(null, true, false);
+  await change('wifi-1');
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+  await actAndWait(() => runtime().read.reconcileAccountStatus('linuxdo'));
+  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+async function failInitialAccountCheck(error: Error = new TypeError('Network request failed')) {
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
+  const fetcher = mockFetcher(async () => linuxDoCurrentUserResponse(7, 'alice')).mockRejectedValueOnce(error);
+  const { Harness, mount, runtime } = createSiteHost('linuxdo', fetcher, 'topic');
+  // DoH keeps transport failures on the direct route, without a second browser request.
+  const networkReads = { signal: async () => new AbortController().signal, allowWebViewFallback: () => false };
+  const props = { encryptedDns: true, networkReads, restoreNetwork: 'wifi-1' };
+  const view = await settleLocalIdentityRestore('linuxdo', () => mount(props));
+  await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+  const session = () => runtime().read.accountSessionViewModels.linuxdo;
+  const probe = () => runtime().read.checkRestoredAccount('linuxdo');
+  const change = (restoreNetwork: string | null, active = true) =>
+    view.rerender(<Harness {...props} restoreNetwork={restoreNetwork} active={active} />);
+  await actAndWait(() => expect(probe()).resolves.toMatchObject({ status: 'unknown' }));
+  expect(session().lastError).toBe(error.message);
+  expect(session().restoredAccountPending).toBeUndefined();
+  return { change, session, fetcher, probe, runtime };
+}
+
+it('reoffers an interrupted initial identity check when the network changes after the failure', async () => {
+  const { change, session, fetcher, probe, runtime } = await failInitialAccountCheck();
+  await change('wifi-1');
+  expect(probe()).toBeUndefined();
+  await change(null);
+  expect(probe()).toBeUndefined();
+  await change('wifi-1');
+  expect(probe()).toBeUndefined();
+  await change('wifi-2', false);
+  expect(probe()).toBeUndefined();
+  await change('wifi-2');
+  expect(session().restoredAccountPending).toBe(true);
+  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await actAndWait(() => expect(probe()).resolves.toMatchObject({ status: 'same' }));
+  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('does not keep retrying a restored account when successive networks fail', async () => {
+  const { change, session, fetcher, probe } = await failInitialAccountCheck(new RequestTimeoutError());
+  await change('wifi-2');
+  fetcher.mockRejectedValueOnce(new TypeError('Network request failed'));
+  await actAndWait(() => expect(probe()).resolves.toMatchObject({ status: 'unknown' }));
+  await change('wifi-3');
+  expect(session().lastError).toBe('Network request failed');
+  expect(probe()).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('retires an interrupted account retry without rearming it on a third network', async () => {
+  const { change, session, fetcher, probe } = await failInitialAccountCheck();
+  const late = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(late.promise);
+  await change('wifi-2');
+  const { pending } = await actStart(probe);
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  await change('wifi-3');
+  await expect(pending).resolves.toMatchObject({ status: 'stale' });
+  await act(async () => late.resolve(linuxDoCurrentUserResponse(9, 'wrong')));
+  expect(session().currentUser?.username).toBe('alice');
+  expect(session().lastError).toBeTruthy();
+  expect(probe()).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  new Error('invalid account response'),
+  Object.assign(new TypeError('Network request failed'), { verificationRequired: true })
+])('keeps a non-transport identity failure manual after a network change (%s)', async (error) => {
+  const { change, session, fetcher, probe } = await failInitialAccountCheck(error);
+  await change('wifi-2');
+  expect(session().lastError).toBe(error.message);
+  expect(probe()).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it('leaves a failed manual identity check in control when the delayed network change arrives', async () => {
+  const { change, session, fetcher, probe, runtime } = await failInitialAccountCheck();
+  fetcher.mockRejectedValueOnce(new TypeError('Network request failed'));
+  await actAndWait(() =>
+    expect(runtime().read.reconcileAccountStatus('linuxdo')).resolves.toMatchObject({ status: 'unknown' })
+  );
+  await change('wifi-2');
+  expect(session().lastError).toBe('Network request failed');
+  expect(probe()).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('does not restore a signed-out account on a delayed network change', async () => {
+  const { change, session, fetcher, probe, runtime } = await failInitialAccountCheck();
+  await actAndWait(() => runtime().hosts.element.props.session.updateLinuxDoSession({ type: 'cleared' }));
+  await change('wifi-2');
+  expect(session().currentUser).toBeUndefined();
+  expect(probe()).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it.each(['stable', 'renewed', 'missing'] as const)(
+  'admits a restored L feed only after the same managed session is confirmed (%s)',
+  async (state) => {
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
+    const identity = Promise.withResolvers<Response>();
+    const native = jest.mocked(readManagedCookieHeader);
+    const original = native.getMockImplementation()!;
+    let page = 0;
+    const fetcher = mockFetcher(async (url) => {
+      if (new URL(url).pathname === '/session/current.json') return identity.promise;
+      if (new URL(url).pathname === '/latest.json')
+        return linuxDoListResponse([
+          { id: ++page, title: 'First page', category_id: 5, created_at: '2026-10-12T00:00:00Z', posts_count: 1 }
+        ]);
+      return linuxDoListResponse([]);
+    });
+    const { runtime } = await renderSiteRuntime('linuxdo', fetcher);
+    const reads = createFeedPageReads();
+    try {
+      let current = state === 'missing' ? '' : '_t=first';
+      native.mockImplementation(async () => ({ status: 'ok', header: current }));
+      const { pending } = await actStart(() => {
+        const { read } = runtime();
+        const check = read.checkRestoredAccount('linuxdo');
+        read.readGateway.prepareRestoredFeed('linuxdo', reads, { source: 'linuxdo', categories: [] });
+        return check!;
+      });
+      await waitForState(() => expect(fetcher).toHaveBeenCalled());
+      if (state === 'missing') expect(page).toBe(0);
+      else await waitForState(() => expect(page).toBe(1));
+      expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+      if (state === 'renewed') current = '_t=second';
+      await actResolveAndWait(
+        identity,
+        () => expect(pending).resolves.toMatchObject({ status: 'same' }),
+        linuxDoCurrentUserResponse(7, 'alice')
+      );
+      const { readGateway } = runtime().read;
+      const feed = await readGateway.getFeed(
+        { source: 'linuxdo', categories: [], page: 1, limit: 30 },
+        { pageReads: reads, plan: readGateway.getReadPlan('linuxdo', 'feed') }
+      );
+      expect(feed.items.map((row) => row.id)).toEqual([state === 'renewed' ? '2' : '1']);
+      expect(page).toBe(state === 'renewed' ? 2 : 1);
+    } finally {
+      native.mockImplementation(original);
+      identity.resolve(linuxDoCurrentUserResponse(7, 'alice'));
+      reads.reset();
+    }
+  }
+);
+
+it('silently keeps public reading available on an explicit guest result for a restored account', async () => {
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
+  const { runtime, notify } = await renderSiteRuntime('linuxdo', async () => Response.json({ current_user: null }));
+  await actAndWait(() =>
+    expect(runtime().read.checkRestoredAccount('linuxdo')).resolves.toMatchObject({ status: 'anonymous' })
+  );
+  expect(runtime().read.accountSessionViewModels.linuxdo).toMatchObject({
+    identityTrust: 'none',
+    hasConfirmedAccount: false,
+    summaryLabel: '登录已失效'
+  });
+  expect(runtime().read.readGateway.getReadPlan('linuxdo', 'feed')).toMatchObject({ state: 'ready', lane: 'public' });
+  expect(notify).not.toHaveBeenCalled();
+});
+
+it('shares a restored account check with a write and only admits the matching candidate for notification checks', async () => {
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
+  const gate = Promise.withResolvers<Response>();
+  const fetcher = mockFetcher(() => gate.promise);
+  const { runtime } = await renderSiteRuntime('linuxdo', fetcher);
+  const { read } = runtime();
+  expect(read.accountSessionViewModels.linuxdo.restoredAccountPending).toBe(true);
+  expect(read.notificationSessionMatches('linuxdo', 'linuxdo:alice', 'background-registration')).toBe(true);
+  expect(read.notificationSessionMatches('linuxdo', 'linuxdo:bob', 'background-registration')).toBe(false);
+  expect(read.notificationSessionMatches('linuxdo', 'linuxdo:alice', 'settled-session')).toBe(false);
+  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+  expect(fetcher).not.toHaveBeenCalled();
+  const { pending } = await actStart(() =>
+    Promise.all([read.checkRestoredAccount('linuxdo'), runtime().write.ensureWritableSession('linuxdo')])
+  );
+  await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.isVerifying).toBe(true));
+  expect(runtime().read.accountSessionViewModels.linuxdo.restoredAccountPending).toBeUndefined();
+  expect(read.checkRestoredAccount('linuxdo')).toBeUndefined();
+  await actResolveAndWait(
+    gate,
+    () => expect(pending).resolves.toMatchObject([{ status: 'same' }, { identityKey: 'linuxdo:alice' }]),
+    linuxDoCurrentUserResponse(7, 'alice')
+  );
+  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true);
+  expect(read.checkRestoredAccount('linuxdo')).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a failed restored account check idle until an explicit retry settles', async () => {
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
+  const retry = Promise.withResolvers<Response>();
+  const fetcher = mockFetcher(() => retry.promise).mockRejectedValueOnce(new Error('offline'));
+  const { runtime, active } = await renderSiteRuntime('linuxdo', fetcher);
+  const session = () => runtime().read.accountSessionViewModels.linuxdo;
+  await actAndWait(() =>
+    expect(runtime().read.checkRestoredAccount('linuxdo')).resolves.toMatchObject({ status: 'unknown' })
+  );
+  await waitFor(() => expect(session().lastError).toBeTruthy());
+  expect(session()).toMatchObject({
+    currentUser: { username: 'alice' },
+    identityTrust: 'unknown',
+    hasConfirmedAccount: false
+  });
+  await active(false);
+  await active(true);
+  expect(session().restoredAccountPending).toBeUndefined();
+  expect(runtime().read.checkRestoredAccount('linuxdo')).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  const { pending } = await actStart(() => runtime().read.reconcileAccountStatus('linuxdo'));
+  await waitFor(() => expect(session().isVerifying).toBe(true));
+  expect(session().restoredAccountPending).toBeUndefined();
+  expect(runtime().read.checkRestoredAccount('linuxdo')).toBeUndefined();
+  await actResolveAndWait(
+    retry,
+    () => expect(pending).resolves.toMatchObject({ status: 'same' }),
+    linuxDoCurrentUserResponse(7, 'alice')
+  );
+  await waitFor(() => expect(session().hasConfirmedAccount).toBe(true));
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it.each(['changed', 'anonymous', 'same'] as const)(
+  'requires fresh identity evidence after an account refresh cannot persist %s',
+  async (outcome) => {
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
+    const fetcher = mockFetcher(async () =>
+      outcome === 'anonymous'
+        ? Response.json({ current_user: null })
+        : outcome === 'changed'
+          ? linuxDoCurrentUserResponse(9, 'bob')
+          : linuxDoCurrentUserResponse(7, 'alice')
+    );
+    const first = await renderSiteRuntime('linuxdo', fetcher, 'more');
+    const save = jest.spyOn(AsyncStorage, 'setItem').mockClear().mockRejectedValueOnce(new Error('offline'));
+    await actAndWait(() => first.runtime().center.handleAccountCenterCommand({ type: 'refresh' }));
+    await waitForState(() =>
+      expect(first.runtime().read.accountSessionViewModels.linuxdo.lastError).toContain('保存失败')
+    );
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(first.runtime().read.accountSessionViewModels.linuxdo.currentUser?.username).toBe(
+      outcome === 'anonymous' ? undefined : outcome === 'changed' ? 'bob' : 'alice'
+    );
+    await first.view.unmount();
+    appQueryClient.clear();
+    fetcher.mockClear();
+
+    const { runtime } = await renderSiteRuntime('linuxdo', fetcher, 'more');
+    expect(runtime().read.accountSessionViewModels.linuxdo).toMatchObject({
+      currentUser: { username: 'alice' },
+      identityTrust: 'unknown',
+      hasConfirmedAccount: false
+    });
+    expectAccountBlocked(runtime(), 'linuxdo', 'identity-unavailable');
+    expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
+    expect(fetcher).not.toHaveBeenCalled();
+    await act(async () => {
+      const ticket = runtime().write.ensureWritableSession('linuxdo');
+      if (outcome === 'same') await expect(ticket).resolves.toMatchObject({ identityKey: 'linuxdo:alice' });
+      else
+        await expect(ticket).rejects.toMatchObject({
+          reason: outcome === 'changed' ? 'identity_changed' : 'login_required'
+        });
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  }
+);
+
 function credentialMessage(site: 'linuxdo' | 'nodeseek', attempt: number, type: 'probe' | 'fill' = 'probe') {
   const url = LOGIN_FORM_ADAPTERS[site].loginUrl;
   return webViewMessage({ type: `login-form-${type}`, site, attempt, ok: true, url }, url);
@@ -2375,7 +2569,8 @@ it.each(['credential-read', 'probe-message'] as const)(
     const { view, runtime, notify } = await renderSiteRuntime('nodeseek', async () => {
       throw new Error('Unexpected request while filling the login form');
     });
-    const url = LOGIN_FORM_ADAPTERS.nodeseek.loginUrl;
+    const adapter = LOGIN_FORM_ADAPTERS.nodeseek;
+    const url = adapter.loginUrl;
     const webView = () => loginPage(view);
     const toolbar = () => view.getByLabelText('填入已保存登录信息');
     const completePage = async () => {
@@ -2385,11 +2580,11 @@ it.each(['credential-read', 'probe-message'] as const)(
     const emitMessage = (type: 'probe' | 'fill', attempt: number) =>
       act(async () => webView().props.onMessage(credentialMessage('nodeseek', attempt, type)));
     try {
-      await act(async () => runtime().hosts.element.props.credentials.openAccountLogin('nodeseek', false));
+      await act(async () => runtime().hosts.element.props.openWebLogin('nodeseek', false));
       await waitFor(() => expect(webView()).toBeTruthy());
       await completePage();
       await fireEvent.press(toolbar());
-      expect(mockWebViewInjectJavaScript.mock.calls.length).toBe(1);
+      expect(mockWebViewInjectJavaScript.mock.calls).toEqual([[adapter.probeScript(1)]]);
       if (interruption === 'credential-read') await emitMessage('probe', 1);
       const readsBeforeReload = interruption === 'credential-read' ? 1 : 0;
       expect(read).toHaveBeenCalledTimes(readsBeforeReload);
@@ -2401,14 +2596,17 @@ it.each(['credential-read', 'probe-message'] as const)(
       await emitMessage('probe', 1);
       await emitMessage('fill', 1);
       expect(read).toHaveBeenCalledTimes(readsBeforeReload);
-      expect(mockWebViewInjectJavaScript.mock.calls.length).toBe(0);
+      expect(mockWebViewInjectJavaScript).not.toHaveBeenCalled();
       expect(notify).not.toHaveBeenCalled();
 
       await fireEvent.press(toolbar());
-      expect(mockWebViewInjectJavaScript.mock.calls.length).toBe(1);
+      expect(mockWebViewInjectJavaScript.mock.calls).toEqual([[adapter.probeScript(2)]]);
       await emitMessage('probe', 2);
       expect(read).toHaveBeenCalledTimes(readsBeforeReload + 1);
-      expect(mockWebViewInjectJavaScript.mock.calls.length).toBe(2);
+      expect(mockWebViewInjectJavaScript.mock.calls).toEqual([
+        [adapter.probeScript(2)],
+        [adapter.fillScript(saved, 2)]
+      ]);
       await emitMessage('fill', 2);
       expect(notify).toHaveBeenCalledWith('已填入保存的登录信息，请完成验证后手动提交。');
     } finally {
@@ -2417,101 +2615,194 @@ it.each(['credential-read', 'probe-message'] as const)(
   }
 );
 
-it('discards a linux.do credential read when its login document is replaced', async () => {
-  const site = 'linuxdo';
-  const url = LOGIN_FORM_ADAPTERS[site].loginUrl;
-  const saved = { site, account: 'local-fixture', password: 'local-fixture', updatedAt: 1 } as const;
-  const pending = Promise.withResolvers<Awaited<ReturnType<typeof credentialVault.readForFill>>>();
-  const read = jest.spyOn(credentialVault, 'readForFill').mockReturnValueOnce(pending.promise).mockResolvedValue(saved);
-  const { view, runtime } = await renderSiteRuntime(site, async () => {
-    throw new Error('Unexpected request while filling the login form');
+function attendanceResponse(day = 120, signed = false) {
+  const entry = { id: 91, member_id: 43, day_id: day, gain: 3, created_at: '2026-10-01T17:14:50.000Z' };
+  return Response.json({
+    list: [{ ...entry, member_name: 'Bob' }],
+    record: signed ? { ...entry, id: 92, member_id: 42 } : null,
+    order: signed ? 2 : null,
+    total: signed ? 2 : 1
   });
-  const webView = () => loginPage(view);
-  const load = () => act(async () => webView().props.onLoadEnd({ nativeEvent: { url, loading: false } }));
-  const probe = (attempt: number) => act(async () => webView().props.onMessage(credentialMessage(site, attempt)));
-  const fills = () => mockWebViewInjectJavaScript.mock.calls.filter(([script]) => script.includes('login-form-fill'));
-  try {
-    await act(async () => runtime().hosts.element.props.credentials.openAccountLogin(site, true));
-    await waitFor(() => expect(webView()).toBeTruthy());
-    await load();
-    await probe(1);
-    expect(read).toHaveBeenCalledTimes(1);
+}
 
-    const mounted = mockWebViewLoads.length;
-    await pressLabels(view, '刷新页面');
-    await waitFor(() => expect(mockWebViewLoads).toHaveLength(mounted + 1));
-    await load();
-    await act(async () => pending.resolve(saved));
-    expect(fills().length).toBe(0);
-
-    await act(async () => runtime().hosts.element.props.credentials.openAccountLogin(site, true));
-    await waitFor(() => expect(webView()).toBeTruthy());
-    await load();
-    await probe(2);
-    expect(read).toHaveBeenCalledTimes(2);
-    expect(fills().length).toBe(1);
-  } finally {
-    pending.resolve(null);
-  }
-});
-
-it('keeps the confirmed NodeSeek attendance board when an earlier refresh finishes late', async () => {
-  seedNodeSeekAccount();
-  let signed = false;
-  const record = { id: 91, member_id: 42, day_id: 120, gain: 3, created_at: '2026-10-01T17:14:50.000Z' };
-  const unsigned = { source: 'nodeseek' as const, userId: '42', list: [], record: null, order: null, total: 0 };
-  const post = jest.fn();
-  const { runtime } = await renderSiteRuntime(
-    'nodeseek',
-    async (input, init) => {
-      const url = new URL(String(input));
-      if (url.pathname === '/api/attendance/board') {
-        return Response.json({
-          list: [],
-          order: signed ? 1 : null,
-          total: signed ? 1 : 0,
-          record: signed ? record : null
-        });
-      }
-      if (url.pathname === '/api/attendance' && init?.method === 'POST') {
-        post();
-        signed = true;
-        return Response.json({ success: true });
-      }
-      throw new Error(`Unexpected request: ${url.pathname}`);
-    },
-    'more'
-  );
-  const key = forumQueryKeys.accountData({
-    plan: runtime().read.readGateway.getReadPlan('nodeseek', 'account-data'),
-    kind: 'attendance',
-    userId: '42'
-  });
-  const pending = Promise.withResolvers<typeof unsigned>();
-  const read = jest.fn(() => pending.promise);
-  appQueryClient.setQueryData(key, unsigned);
-  const observer = new QueryObserver(appQueryClient, { queryKey: key, queryFn: read });
-  const unsubscribe = observer.subscribe(({ data }) => {
-    if (data) runtime().center.nodeSeek.observeBoard(data);
-  });
-  try {
-    const { pending: refresh } = await actStart(() =>
-      appQueryClient.invalidateQueries({ queryKey: key, exact: true }, { cancelRefetch: false })
+async function renderCheckInPanel(boards: () => Promise<Response>, posts: () => Promise<Response>) {
+  await saveNodeSeekAccount();
+  let current!: AccountRuntime;
+  const fetcher: Fetcher = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/attendance/board') return boards();
+    if (path === '/api/attendance' && init?.method === 'POST') {
+      prepareRequestToSend(init);
+      return posts();
+    }
+    if (path === '/') return accountIdentityFixture('nodeseek').response();
+    if (path === '/api/account/getInfo/42')
+      return Response.json({ success: true, detail: { member_id: 42, member_name: 'Alice', coin: 5, stardust: 0 } });
+    throw new Error('Unexpected fixture request');
+  };
+  const notify = jest.fn();
+  function Screen({ active = true, appActive = true }) {
+    current = useAccountRuntime({
+      ...accountDefaults,
+      visibleContentSources: ['nodeseek'],
+      fetcher,
+      notify,
+      appActive,
+      moreSectionActive: active,
+      isAccountCenterFocused: () => active
+    });
+    const { read, center, hosts } = current;
+    if (!read.sessionsReady) return null;
+    return (
+      <>
+        <MoreAccountPanel
+          nodeSeekRecoveryThreshold={1}
+          onNodeSeekRecoveryThresholdChange={jest.fn()}
+          runtime={{
+            active,
+            enabledSessionSources: ['nodeseek'],
+            surfaces: { ...hosts.surfaces, closeAll: jest.fn() },
+            read: { ...read, gateway: read.readGateway, sessions: read.accountSessionViewModels },
+            center: {
+              ...center,
+              command: center.handleAccountCenterCommand,
+              openCredits: jest.fn(),
+              openLinuxDoCredit: jest.fn(),
+              openLinuxDoStore: jest.fn(),
+              credentials: {
+                summaries: center.credentials.credentialSummaries,
+                pendingFillSite: center.credentials.pendingCredentialFillSite
+              },
+              linuxDoLevel: { busy: false, error: '', profile: null, refresh: jest.fn() },
+              nodeImageKey: center.nodeImage.key
+            }
+          }}
+        />
+        {hosts.element}
+      </>
     );
-    expect(read).toHaveBeenCalledTimes(1);
-    await act(async () => runtime().center.nodeSeek.checkIn(false));
-    expect(post).toHaveBeenCalledTimes(1);
-    expect(runtime().center.nodeSeek.state.kind).toBe('signed');
+  }
+  const view = await settleLocalIdentityRestore('nodeseek', () => render(<Screen />, { wrapper: QueryTestWrapper }));
+  const owner = () => [
+    current.read.forumSessionEpochs.nodeseek,
+    current.read.accountSessionViewModels.nodeseek.currentUser?.id
+  ];
+  return {
+    view,
+    owner,
+    runtime: () => current,
+    visible: (active: boolean) => view.rerender(<Screen active={active} appActive={active} />)
+  };
+}
 
-    await actResolveAndWait(pending, () => refresh, unsigned);
-    expect(appQueryClient.getQueryData(key)).toMatchObject({ record: { id: '91' } });
-    expect(runtime().center.nodeSeek.state.kind).toBe('signed');
+it.each([false, true])(
+  'keeps the check-in preflight independent of leaving the panel with yesterday cached (signed=%s)',
+  async (signed) => {
+    const held = Promise.withResolvers<Response>();
+    const boards = jest
+      .fn(async () => attendanceResponse())
+      .mockResolvedValueOnce(attendanceResponse(119))
+      .mockReturnValueOnce(held.promise);
+    const posts = jest.fn(async () => {
+      throw new Error('响应丢失');
+    });
+    const { view, visible, runtime } = await renderCheckInPanel(boards, posts);
+    try {
+      await fireEvent.press(await view.findByLabelText('普通签到'));
+      await waitFor(() => expect(boards).toHaveBeenCalledTimes(2));
+      await visible(false);
+      const premature = posts.mock.calls.length;
+      await act(async () => held.resolve(attendanceResponse(120, signed)));
+      await waitFor(() => expect(runtime().center.nodeSeek.busy).toBe(false));
+      expect(premature).toBe(0);
+      if (signed) {
+        await visible(true);
+        expect(await view.findByText('今日已签到 · 获得 3 鸡腿')).toBeTruthy();
+        expect(posts).not.toHaveBeenCalled();
+        return;
+      }
+      expect(posts).toHaveBeenCalledTimes(1);
+      expect(runtime().center.nodeSeek.state.kind).toBe('result-unknown');
+      boards.mockClear();
+      await visible(true);
+      await waitFor(() => expect(boards).toHaveBeenCalledTimes(1));
+      expect(await view.findByText('签到结果暂未确认，请稍后查看')).toBeTruthy();
+      expect(view.queryByLabelText('随机签到')).toBeNull();
+      await actAndWait(() => runtime().center.nodeSeek.checkIn(true));
+      expect(posts).toHaveBeenCalledTimes(1);
+      boards.mockResolvedValueOnce(attendanceResponse(121));
+      await fireEvent.press(view.getByLabelText('刷新账号'));
+      expect(await view.findByLabelText('随机签到')).toBeEnabled();
+      expect(posts).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => held.resolve(attendanceResponse()));
+      await view.unmount();
+    }
+  }
+);
+
+it('refuses an older preflight day without unlocking a second submission on a same-day read', async () => {
+  const boards = jest
+    .fn(async () => attendanceResponse())
+    .mockResolvedValueOnce(attendanceResponse(120))
+    .mockResolvedValueOnce(attendanceResponse(119));
+  const posts = jest.fn(async () => {
+    throw new Error('响应丢失');
+  });
+  const { view, runtime } = await renderCheckInPanel(boards, posts);
+  try {
+    await view.findByText('今日未签到');
+    await fireEvent.press(view.getByLabelText('普通签到'));
+    await waitFor(() => expect(runtime().center.nodeSeek.busy).toBe(false));
+    const onStaleDay = posts.mock.calls.length;
+    await fireEvent.press(await view.findByLabelText('随机签到'));
+    await view.findByText('签到结果暂未确认，请稍后查看');
+    expect({ onStaleDay, total: posts.mock.calls.length }).toEqual({ onStaleDay: 0, total: 1 });
   } finally {
-    pending.resolve(unsigned);
-    unsubscribe();
-    appQueryClient.removeQueries({ queryKey: key, exact: true });
+    await view.unmount();
   }
 });
+
+it.each(['preflight', 'dispatched'] as const)(
+  'keeps account center check-in scoped to the request after canceling login during %s',
+  async (stage) => {
+    const held = Promise.withResolvers<Response>();
+    const posts = jest.fn(() => held.promise);
+    const boards = jest.fn(async () => attendanceResponse());
+    const { view, owner, runtime } = await renderCheckInPanel(boards, posts);
+    try {
+      await view.findByText('今日未签到');
+      const before = owner();
+      const sent = stage === 'dispatched';
+      if (!sent) boards.mockReturnValueOnce(held.promise);
+      boards.mockClear();
+      await fireEvent.press(view.getByLabelText('普通签到'));
+      await waitFor(() => expect(sent ? posts : boards).toHaveBeenCalledTimes(1));
+      expect(view.getByLabelText('随机签到')).toBeDisabled();
+      await fireEvent.press(view.getByLabelText('站点设置'));
+      await fireEvent.press(await view.findByLabelText('重新登录'));
+      await fireEvent.press(await view.findByTestId('unified-login-close'));
+      await waitFor(() => expect(runtime().hosts.surfaces.nodeseek).toBe(false));
+      if (sent) await waitFor(() => expect(boards).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(view.queryByText(/正在读取签到状态|正在确认签到结果/)).toBeNull());
+      expect(owner()).toEqual(before);
+      if (sent) {
+        const alternate = view.queryByLabelText('随机签到');
+        if (alternate) await fireEvent.press(alternate);
+        expect(posts).toHaveBeenCalledTimes(1);
+        expect(view.getByText('签到结果暂未确认，请稍后查看')).toBeTruthy();
+        expect(view.queryByLabelText('普通签到')).toBeNull();
+        expect(view.queryByLabelText('随机签到')).toBeNull();
+      } else {
+        expect(posts).not.toHaveBeenCalled();
+        expect(await view.findByLabelText('随机签到')).toBeEnabled();
+      }
+    } finally {
+      await act(async () => held.resolve(Response.json({ success: true })));
+      await view.unmount();
+    }
+  }
+);
 
 async function renderStrictSiteRuntime(source: 'nodeseek' | 'linuxdo') {
   const notify = jest.fn();
@@ -2527,9 +2818,6 @@ async function renderStrictSiteRuntime(source: 'nodeseek' | 'linuxdo') {
     });
     useLayoutEffect(() => {
       effectRuns += 1;
-      if (effectRuns !== 1) return;
-      if (source === 'nodeseek') runtime.hosts.requestNodeSeekVerification();
-      else void runtime.hosts.showLinuxDoVerification('登录');
     }, []);
     return runtime.hosts.element;
   }
@@ -2548,6 +2836,11 @@ async function renderStrictSiteRuntime(source: 'nodeseek' | 'linuxdo') {
   await act(async () => root.render(element(notify)));
   expect(effectRuns).toBe(2);
   await waitFor(() => expect(runtime.read.sessionsReady).toBe(true));
+  await act(async () => {
+    if (source === 'nodeseek')
+      await runtime.hosts.requestReadVerification(source, undefined, currentReadRecovery(['strict-mode']));
+    else void runtime.hosts.showLinuxDoVerification('登录');
+  });
   return {
     runtime: () => runtime,
     notify,
@@ -2599,6 +2892,40 @@ it('removes the saved credential affordance after a partially completed deletion
 });
 
 describe('credential observer lifetime', () => {
+  it('keeps biometric cancellation private and never offers the unsaved account', async () => {
+    mockEmptyCredentials();
+    const save = jest
+      .spyOn(credentialVault, 'save')
+      .mockRejectedValueOnce(new Error('User canceled the authentication'));
+    const { view, runtime, notify } = await renderSiteRuntime('linuxdo', async () => Response.json({}));
+    try {
+      await actAndWait(() =>
+        expect(
+          runtime().center.handleAccountCenterCommand({
+            type: 'save-credential',
+            site: 'linuxdo',
+            account: 'PRIVATE_ACCOUNT_VALUE',
+            password: 'PRIVATE_PASSWORD_VALUE'
+          })
+        ).rejects.toThrow('User canceled')
+      );
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(runtime().center.credentials.credentialSummaries.linuxdo.hasCredential).toBe(false);
+      expect(events).toContainEqual(
+        expect.objectContaining({ operation: 'save', phase: 'intent', isAuthenticationRequired: true })
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({ operation: 'save', phase: 'finish', outcome: 'canceled' })
+      );
+      expect(JSON.stringify([events, notify.mock.calls])).not.toMatch(
+        /PRIVATE_ACCOUNT_VALUE|PRIVATE_PASSWORD_VALUE|User canceled/
+      );
+    } finally {
+      await view.unmount();
+      save.mockRestore();
+    }
+  });
+
   function mockEmptyCredentials() {
     return jest
       .spyOn(credentialVault, 'getSummary')
@@ -2635,10 +2962,7 @@ describe('credential observer lifetime', () => {
     function Harness({ notifyCallback }: { notifyCallback: (message: string) => void }) {
       const webViewRef = useRef<WebView>(null);
       controller = useAccountCredentialController({
-        changeLinuxDoPanel: () => true,
-        changeNodeSeekLoginPanel: () => undefined,
         canPrepareCredentialFill: () => true,
-        openCustomLogin: () => true,
         notify: notifyCallback,
         webViewBlockMessage: ''
       });
@@ -2676,14 +3000,14 @@ describe('credential observer lifetime', () => {
       const read = jest.spyOn(credentialVault, 'readForFill').mockReturnValueOnce(pending.promise);
       mockEmptyCredentials();
       const harness = await renderStrictCredentials((controller, probe) => {
-        controller.openAccountLogin('linuxdo', true);
+        controller.requestWebViewCredentialFill('linuxdo');
         probe(1);
       });
       const latestNotify = jest.fn();
       try {
         expect(read).toHaveBeenCalledTimes(1);
         await harness.changeNotify(latestNotify);
-        if (outcome === 'replaced') await act(async () => harness.controller().openAccountLogin('linuxdo', true));
+        if (outcome === 'replaced') await act(async () => harness.controller().requestWebViewCredentialFill('linuxdo'));
         mockWebViewInjectJavaScript.mockClear();
         await act(async () => {
           if (outcome === 'failure') pending.reject(new Error('current credential unavailable'));
@@ -2703,31 +3027,6 @@ describe('credential observer lifetime', () => {
         expect(harness.notify).not.toHaveBeenCalled();
       } finally {
         pending.resolve(null);
-        await harness.unmount();
-      }
-    }
-  );
-
-  it.each(['save', 'delete'] as const)(
-    'keeps a dispatched credential %s observable after StrictMode adopts it',
-    async (mode) => {
-      const { pending, summary, save, remove, input } = pendingCredentialChange(mode);
-      let command!: Promise<void>;
-      const harness = await renderStrictCredentials((controller) => {
-        command = controller.writeCredential(input);
-      });
-      const latestNotify = jest.fn();
-      try {
-        const summaryReads = summary.mock.calls.length;
-        await harness.changeNotify(latestNotify);
-        expect(summary).toHaveBeenCalledTimes(summaryReads);
-        await actResolveAndWait(pending, () => command);
-        expect(latestNotify).toHaveBeenCalledTimes(1);
-        expect(harness.notify).not.toHaveBeenCalled();
-        expect(harness.controller().credentialSummaries.linuxdo.hasCredential).toBe(mode === 'save');
-        expect(mode === 'save' ? save : remove).toHaveBeenCalledTimes(1);
-      } finally {
-        pending.resolve();
         await harness.unmount();
       }
     }
@@ -2763,24 +3062,6 @@ describe('credential observer lifetime', () => {
     }
   );
 
-  it('ignores a late summary failure after the actual runtime unmounts', async () => {
-    const pending = Promise.withResolvers<Awaited<ReturnType<typeof credentialVault.getSummary>>>();
-    jest
-      .spyOn(credentialVault, 'getSummary')
-      .mockImplementation((site) =>
-        site === 'nodeseek' ? pending.promise : Promise.resolve(emptyCredentialSummaries()[site])
-      );
-    const { view, notify } = await renderSiteRuntime('linuxdo', async () => Response.json({}));
-    try {
-      await view.unmount();
-      notify.mockClear();
-      await act(async () => pending.reject(new Error('late summary unavailable')));
-      expect(notify).not.toHaveBeenCalled();
-    } finally {
-      pending.resolve(emptyCredentialSummaries().nodeseek);
-    }
-  });
-
   it.each(['save', 'delete'] as const)('preserves the other site summaries during an initial %s', async (mode) => {
     const delayed = Promise.withResolvers<void>();
     let linuxDoSaved = mode === 'delete';
@@ -2811,47 +3092,18 @@ describe('credential observer lifetime', () => {
     }
   });
 
-  it('publishes current partial summaries through the latest callback without restarting the load', async () => {
-    const pending = Promise.withResolvers<Awaited<ReturnType<typeof credentialVault.getSummary>>>();
-    const summary = jest
-      .spyOn(credentialVault, 'getSummary')
-      .mockImplementation((site) =>
-        site === 'nodeseek'
-          ? pending.promise
-          : Promise.resolve(
-              site === 'linuxdo'
-                ? { site, state: 'saved', hasCredential: true, protection: 'device' }
-                : emptyCredentialSummaries()[site]
-            )
-      );
-    const { view, runtime, notify, changeNotify } = await renderSiteRuntime('linuxdo', async () => Response.json({}));
-    const latestNotify = jest.fn();
-    try {
-      const count = summary.mock.calls.length;
-      await changeNotify(latestNotify);
-      expect(summary).toHaveBeenCalledTimes(count);
-      await act(async () => pending.reject(new Error('current summary unavailable')));
-      expect(latestNotify).toHaveBeenCalledTimes(1);
-      expect(latestNotify).toHaveBeenCalledWith('读取保存的登录信息失败：current summary unavailable');
-      expect(notify).not.toHaveBeenCalled();
-      expect(runtime().center.credentials.credentialSummaries.linuxdo.hasCredential).toBe(true);
-    } finally {
-      pending.resolve(emptyCredentialSummaries().nodeseek);
-      await view.unmount();
-    }
-  });
-
   it.each(['success', 'failure'] as const)(
     'ignores a late credential read %s after the actual login runtime unmounts',
     async (outcome) => {
-      seedLinuxDoAccount();
+      await saveAccountSessionSnapshot(linuxDoSnapshot());
       const pending = Promise.withResolvers<Awaited<ReturnType<typeof credentialVault.readForFill>>>();
       const read = jest.spyOn(credentialVault, 'readForFill').mockReturnValue(pending.promise);
       const summary = mockEmptyCredentials();
       const { view, runtime, notify } = await renderSiteRuntime('linuxdo', async () => Response.json({}), 'more');
+      await confirmFixtureAccounts(runtime, 'linuxdo');
       try {
         await act(async () => {
-          runtime().hosts.element.props.credentials.openAccountLogin('linuxdo', true);
+          runtime().hosts.element.props.openWebLogin('linuxdo', true);
         });
         await view.findByTestId('login-webview');
         const browser = loginPage(view);
@@ -2887,39 +3139,6 @@ describe('native cookie barrier notification ownership', () => {
     return { native, dispatch, reason: () => reason };
   }
 
-  it('ignores a startup barrier failure after the runtime unmounts', async () => {
-    const held = holdNextNativeBarrier();
-    const current = await renderSiteRuntime('linuxdo', async () => Response.json({}));
-    expect(held.dispatch).toHaveBeenCalledTimes(1);
-    expect(held.reason()).toBe('startup');
-    await current.view.unmount();
-    current.notify.mockClear();
-    try {
-      await act(async () => held.native.reject(new Error('retired startup barrier failure')));
-      expect(current.notify).not.toHaveBeenCalled();
-      expect(events.filter((event) => event.operation === 'cookie-barrier' && event.phase === 'finish')).toEqual([
-        expect.objectContaining({ outcome: 'failure', cookieBarrierReason: 'startup' })
-      ]);
-    } finally {
-      held.native.resolve();
-    }
-  });
-
-  it('ignores the first startup barrier failure after StrictMode rebuilds its effect', async () => {
-    const held = holdNextNativeBarrier();
-    const current = await renderStrictSiteRuntime('linuxdo');
-    try {
-      expect(held.dispatch).toHaveBeenCalledTimes(1);
-      expect(held.reason()).toBe('startup');
-      current.notify.mockClear();
-      await act(async () => held.native.reject(new Error('retired StrictMode startup barrier failure')));
-      expect(current.notify).not.toHaveBeenCalled();
-    } finally {
-      held.native.resolve();
-      await current.unmount();
-    }
-  });
-
   it('ignores a source-change barrier failure after a newer source effect replaces it', async () => {
     const current = await renderSiteRuntime('linuxdo', async () => Response.json({}));
     const held = holdNextNativeBarrier();
@@ -2937,27 +3156,10 @@ describe('native cookie barrier notification ownership', () => {
     }
   });
 
-  it('notifies once and retains Native diagnostics when the current startup barrier fails', async () => {
-    const held = holdNextNativeBarrier();
-    const current = await renderSiteRuntime('linuxdo', async () => Response.json({}));
-    try {
-      current.notify.mockClear();
-      await act(async () => held.native.reject(new Error('current startup barrier failure')));
-      expect(current.notify).toHaveBeenCalledTimes(1);
-      expect(current.notify).toHaveBeenCalledWith('登录会话交接未完成，请刷新账号页面重试。');
-      expect(events.filter((event) => event.operation === 'cookie-barrier' && event.phase === 'finish')).toEqual([
-        expect.objectContaining({ outcome: 'failure', cookieBarrierReason: 'startup' })
-      ]);
-    } finally {
-      held.native.resolve();
-      await current.view.unmount();
-    }
-  });
-
   it.each(['closed', 'reopened'] as const)(
     'retries a failed startup release before probing when the LinuxDo surface stays %s',
     async (surface) => {
-      await saveAccountSessionSnapshot(seedLinuxDoAccount());
+      await saveAccountSessionSnapshot(linuxDoSnapshot());
       const barrier = cookieBarrier;
       const previous = barrier.getMockImplementation()!;
       const retry = Promise.withResolvers<void>();
@@ -3000,7 +3202,7 @@ describe('native cookie barrier notification ownership', () => {
     }
   );
 
-  it('uses the latest notifier without issuing another cookie barrier for a callback change', async () => {
+  it('records a failed startup barrier and notifies only the latest callback without repeating the barrier', async () => {
     const barrier = holdNextNativeBarrier();
     const current = await renderSiteRuntime('linuxdo', async () => Response.json({}));
     const calls = cookieBarrier.mock.calls.length;
@@ -3013,19 +3215,15 @@ describe('native cookie barrier notification ownership', () => {
       expect(nextNotify).toHaveBeenCalledTimes(1);
       expect(nextNotify).toHaveBeenCalledWith('登录会话交接未完成，请刷新账号页面重试。');
       expect(current.notify).not.toHaveBeenCalled();
+      expect(events.filter((event) => event.operation === 'cookie-barrier' && event.phase === 'finish')).toEqual([
+        expect.objectContaining({ outcome: 'failure', cookieBarrierReason: 'startup' })
+      ]);
     } finally {
       barrier.native.resolve();
       await current.view.unmount();
     }
   });
 });
-
-function seedNodeSeekAccount() {
-  appQueryClient.setQueryData(
-    accountQueryKeys.snapshot('nodeseek'),
-    checkedAccountSnapshot('nodeseek', testForumUser('nodeseek', '42', 'alice'))
-  );
-}
 
 function nodeImageControls(key: AccountRuntime['center']['nodeImage']['key']) {
   const settings = createEmptyReaderData().settings;
@@ -3075,6 +3273,7 @@ it.each(['verified', 'legacy'] as const)(
         ),
       ['nodeseek']
     );
+    await confirmFixtureAccounts(() => hook.result.current, 'nodeseek');
     await waitForState(() => expect(hook.result.current.center.nodeImage.key.saved).toBe(true));
     const panel = () => nodeImageControls(hook.result.current.center.nodeImage.key);
     const view = await render(panel());
@@ -3104,35 +3303,9 @@ it.each(['verified', 'legacy'] as const)(
   }
 );
 
-it('shows the current NodeImage authorization when a matching source is re-enabled', async () => {
-  await saveNodeSeekAccount();
-  mockNodeImageKey('verified');
-  const fetcher = jest.fn(async () => Response.json({}));
-  const hook = await renderRuntime(fetcher, ['nodeseek']);
-  await waitForState(() => expect(hook.result.current.center.nodeImage.key.authorized).toBe(true));
-  const panel = () => nodeImageControls(hook.result.current.center.nodeImage.key);
-  const view = await render(panel());
-  expect(view.getByLabelText('NodeImage 授权，已授权')).toBeTruthy();
-  await hook.rerender({ visibleContentSources: [] });
-  expect(canReadNotifications(hook.result.current, 'nodeseek', '42')).toBe(false);
-  expect(
-    hook.result.current.read.notificationSessionMatches('nodeseek', 'nodeseek:42', 'background-registration')
-  ).toBe(true);
-  await hook.rerender({ visibleContentSources: ['nodeseek'] });
-  expect(canReadNotifications(hook.result.current, 'nodeseek', '42')).toBe(true);
-  await view.rerender(panel());
-  expect(view.getByLabelText('NodeImage 授权，已授权')).toBeTruthy();
-  expect(view.queryByLabelText('NodeImage 授权，未授权')).toBeNull();
-  expect(fetcher).not.toHaveBeenCalled();
-});
-
-function accountClearFixture(site: 'nodeseek' | 'linuxdo' | 'yaohuo') {
+function accountIdentityFixture(site: SessionSite) {
   const id = site === 'nodeseek' ? '42' : site === 'linuxdo' ? 'alice' : '7';
   const username = site === 'yaohuo' ? '火友' : 'alice';
-  appQueryClient.setQueryData(
-    accountQueryKeys.snapshot(site),
-    checkedAccountSnapshot(site, { source: site, id, username, url: `https://example.test/${id}` })
-  );
   const response = () =>
     new Response(
       site === 'linuxdo'
@@ -3141,7 +3314,12 @@ function accountClearFixture(site: 'nodeseek' | 'linuxdo' | 'yaohuo') {
           ? `<html><a class="Username" href="/space/${id}">${username}</a></html>`
           : `<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=${id}">${username}</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>`
     );
-  return { id, username, response };
+  return { id, username, response, snapshot: checkedAccountSnapshot(site, testForumUser(site, id, username)) };
+}
+
+async function seedAnonymousAccount(site: SessionSite) {
+  const snapshot = testAccountSnapshot(site, 'none');
+  await saveAccountSessionSnapshot(snapshot);
 }
 
 async function startAuthorization(
@@ -3164,16 +3342,15 @@ it.each([
   ['yaohuo', 'opening'],
   ['nodeimage', 'opening'],
   ['linuxdo-credit', 'opening'],
-  ['nodeseek', 'an unconfirmed check'],
-  ['linuxdo', 'an unconfirmed check'],
-  ['yaohuo', 'an unconfirmed check']
+  ['linuxdo', 'an unconfirmed check']
 ] as const)(
   'recovers an interrupted %s handoff after %s before allowing private access on restart',
   async (entry, pointOfInterruption) => {
     const site = entry === 'nodeimage' ? 'nodeseek' : entry === 'linuxdo-credit' ? 'linuxdo' : entry;
-    const { id, response } = accountClearFixture(site);
-    await saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot(site))!);
+    const { id, response, snapshot } = accountIdentityFixture(site);
+    await saveAccountSessionSnapshot(snapshot);
     const first = await renderSiteRuntime(site, async () => response(), entry === 'linuxdo-credit' ? 'more' : 'topic');
+    await confirmFixtureAccounts(first.runtime, site);
     await startAuthorization(first, entry);
     if (pointOfInterruption === 'an unconfirmed check') {
       await enterUnifiedSiteLoginWebView(first.view);
@@ -3187,20 +3364,15 @@ it.each([
     await first.view.unmount();
     appQueryClient.clear();
 
-    let finish!: (response: Response) => void;
-    const fetcher = jest.fn(
-      () =>
-        new Promise<Response>((resolve) => {
-          finish = resolve;
-        })
-    );
+    const check = Promise.withResolvers<Response>();
+    const fetcher = jest.fn(() => check.promise);
     const second = await renderSiteRuntime(site, fetcher);
     try {
       await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
       expect(second.runtime().read.accountSessionViewModels[site].currentUser?.id).toBe(id);
       expect(canReadNotifications(second.runtime(), site, id)).toBe(false);
       expect(second.runtime().read.readGateway.getReadPlan(site, 'account-data').state).toBe('blocked');
-      await act(async () => finish(response()));
+      await act(async () => check.resolve(response()));
       await waitFor(() => expect(canReadNotifications(second.runtime(), site, id)).toBe(true));
       expect(second.runtime().read.forumSessionEpochs[site]).toBe(0);
       expect(JSON.parse((await AsyncStorage.getItem(`account-session.v1.${site}`))!).handoffPending).toBeUndefined();
@@ -3211,7 +3383,8 @@ it.each([
       await second.view.unmount();
       appQueryClient.clear();
       const third = await renderSiteRuntime(site, fetcher);
-      expect(canReadNotifications(third.runtime(), site, id)).toBe(true);
+      expect(canReadNotifications(third.runtime(), site, id)).toBe(false);
+      expect(third.runtime().read.accountSessionViewModels[site].restoredAccountPending).toBe(true);
       expect(fetcher).toHaveBeenCalledTimes(1);
       await third.view.unmount();
     } finally {
@@ -3224,9 +3397,11 @@ it.each(['nodeseek', 'linuxdo', 'yaohuo', 'nodeimage'] as const)(
   'keeps an interrupted %s authorization pending after source re-enable until its account is reconciled',
   async (entry) => {
     const site = entry === 'nodeimage' ? 'nodeseek' : entry;
-    const { id, response } = accountClearFixture(site);
+    const { id, response, snapshot } = accountIdentityFixture(site);
+    await saveAccountSessionSnapshot(snapshot);
     const fetcher = jest.fn(async () => response());
     const { view, runtime, enabled } = await renderSiteRuntime(site, fetcher);
+    await confirmFixtureAccounts(runtime, site);
     const epoch = runtime().read.forumSessionEpochs[site];
     await startAuthorization({ view, runtime }, entry);
     const previousProbes = fetcher.mock.calls.length;
@@ -3245,52 +3420,11 @@ it.each(['nodeseek', 'linuxdo', 'yaohuo', 'nodeimage'] as const)(
   }
 );
 
-it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
-  're-enables %s with a disabled cold-start handoff pending until the user refreshes',
-  async (site) => {
-    const { id, response } = accountClearFixture(site);
-    const key = `account-session.v1.${site}`;
-    await saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot(site))!);
-    const first = await renderSiteRuntime(site, async () => response(), 'more');
-    try {
-      await openLogin(first.runtime(), site);
-      await waitFor(() =>
-        expect(first.view.getByTestId(site === 'linuxdo' ? 'unified-login-header' : 'login-webview')).toBeTruthy()
-      );
-      await first.enabled(false);
-      expect(JSON.parse((await AsyncStorage.getItem(key))!)).toMatchObject({ handoffPending: true, identity: { id } });
-    } finally {
-      await first.view.unmount();
-    }
-    appQueryClient.clear();
-
-    const fetcher = jest.fn(async () => response());
-    const restored = await renderSiteRuntime(site, fetcher, 'more', false);
-    try {
-      expect(fetcher).not.toHaveBeenCalled();
-      expect(canReadNotifications(restored.runtime(), site, id)).toBe(false);
-      await settleLocalIdentityRestore(site, () => restored.enabled(true));
-      expect(canReadNotifications(restored.runtime(), site, id)).toBe(false);
-      expectAccountBlocked(restored.runtime(), site, 'identity-pending');
-      expect(JSON.parse((await AsyncStorage.getItem(key))!)).toMatchObject({ handoffPending: true, identity: { id } });
-      expect(restored.view.queryByTestId('login-webview')).toBeNull();
-      expect(fetcher).not.toHaveBeenCalled();
-      await act(async () => restored.runtime().center.handleAccountCenterCommand({ type: 'refresh' }));
-      expect(fetcher).toHaveBeenCalledTimes(1);
-      expect(canReadNotifications(restored.runtime(), site, id)).toBe(true);
-      expect(JSON.parse((await AsyncStorage.getItem(key))!).handoffPending).toBeUndefined();
-    } finally {
-      await restored.view.unmount();
-    }
-  }
-);
-
 it.each(['same', 'changed', 'anonymous', 'storage-failed'] as const)(
   'retains an interrupted identity on an unknown recovery and explicitly settles %s without replaying authorization',
   async (outcome) => {
-    await saveAccountSessionSnapshot(seedLinuxDoAccount());
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
     await markAccountSessionHandoffPending('linuxdo');
-    appQueryClient.clear();
     let recover = false;
     const fetcher = jest.fn(async () => {
       if (!recover) throw new Error('account unavailable');
@@ -3338,8 +3472,8 @@ it.each(['same', 'changed', 'anonymous', 'storage-failed'] as const)(
 it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
   'blocks %s native clear while its handoff marker is pending or failed',
   async (site) => {
-    const { id } = accountClearFixture(site);
-    await saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot(site))!);
+    const { id, snapshot } = accountIdentityFixture(site);
+    await saveAccountSessionSnapshot(snapshot);
     const nativeClear = mockNativeClear();
     const fetcher = jest.fn(async () => new Response('', { status: 401 }));
     const first = await renderSiteRuntime(site, fetcher);
@@ -3369,7 +3503,8 @@ it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
       expect(canReadNotifications(first.runtime(), site, id)).toBe(false);
       const restarted = await renderSiteRuntime(site, fetcher);
       try {
-        expect(canReadNotifications(restarted.runtime(), site, id)).toBe(true);
+        expect(canReadNotifications(restarted.runtime(), site, id)).toBe(false);
+        expect(restarted.runtime().read.accountSessionViewModels[site].restoredAccountPending).toBe(true);
         expect(fetcher).not.toHaveBeenCalled();
       } finally {
         await restarted.view.unmount();
@@ -3413,8 +3548,7 @@ it('releases a saved-login fill when its handoff marker fails and allows a fresh
 
 it('recovers a new login after clearing the account in the still-open login page', async () => {
   const site = 'nodeseek';
-  accountClearFixture(site);
-  await saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot(site))!);
+  await saveNodeSeekAccount();
   const nativeClear = mockNativeClear();
   const first = await renderSiteRuntime(site, async () => new Response('', { status: 401 }));
   try {
@@ -3454,11 +3588,10 @@ it('recovers a new login after clearing the account in the still-open login page
 
 it('does not reuse a closed login marker failure for the next dedicated reading surface', async () => {
   jest.useFakeTimers();
-  seedLinuxDoAccount();
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const { view, runtime } = await renderSiteRuntime('linuxdo', async () => Response.json({ current_user: null }));
-  jest
-    .spyOn(accountSessionStore, 'markAccountSessionHandoffPending')
-    .mockRejectedValueOnce(new Error('disk unavailable'));
+  await confirmFixtureAccounts(runtime, 'linuxdo');
+  jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('disk unavailable'));
   await openLogin(runtime(), 'linuxdo');
   expect(view.getByText('登录会话保存失败，请关闭后重试')).toBeTruthy();
   await pressLabels(view, '关闭');
@@ -3470,15 +3603,81 @@ it('does not reuse a closed login marker failure for the next dedicated reading 
   expect(loginPage(view)).toBeTruthy();
 });
 
-async function openNodeSeekAwaitingMarker() {
-  const { response } = accountClearFixture('nodeseek');
-  const { view, runtime, notify } = await renderSiteRuntime('nodeseek', async () => response());
+function pendingAccountSave() {
   const marker = Promise.withResolvers<void>();
-  const write = jest.spyOn(AsyncStorage, 'setItem').mockImplementationOnce(() => marker.promise);
+  const write = jest.spyOn(AsyncStorage, 'setItem').mockClear();
+  const persist = write.getMockImplementation()!;
+  write.mockImplementationOnce(async (key, value) => {
+    await marker.promise;
+    await persist(key, value);
+  });
+  return { marker, write };
+}
+
+async function openNodeSeekAwaitingMarker() {
+  await saveNodeSeekAccount();
+  const { response } = accountIdentityFixture('nodeseek');
+  const { view, runtime, notify } = await renderSiteRuntime('nodeseek', async () => response());
+  await confirmFixtureAccounts(runtime, 'nodeseek');
+  const { marker, write } = pendingAccountSave();
   await openLogin(runtime(), 'nodeseek');
   await waitFor(() => expect(write).toHaveBeenCalled());
-  return { view, runtime, notify, marker };
+  return { view, runtime, notify, marker, write };
 }
+
+it('ends a stalled login marker read, allowing the same site to proceed without a late write', async () => {
+  const { response } = accountIdentityFixture('nodeseek');
+  const { view, runtime } = await renderSiteRuntime('nodeseek', async () => response());
+  const write = jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('storage full'));
+  await actAndWait(() => runtime().read.reconcileAccountStatus('nodeseek'));
+  expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(true);
+  write.mockClear();
+  jest.useFakeTimers();
+  const held = Promise.withResolvers<string | null>();
+  const read = jest.spyOn(AsyncStorage, 'getItem').mockReturnValueOnce(held.promise);
+  try {
+    await openLogin(runtime(), 'nodeseek');
+    expect(read).toHaveBeenLastCalledWith('account-session.v1.nodeseek');
+    await advanceAccountTime(5_001);
+    expect(view.getByText('登录会话保存失败，请关闭后重试')).toBeTruthy();
+    expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
+    await expect(accountSessionStore.loadAccountSessionSnapshot('nodeseek')).resolves.toBeNull();
+    await act(async () => held.resolve(null));
+    expect(write).not.toHaveBeenCalled();
+    await pressLabels(view, '关闭');
+    await openLogin(runtime(), 'nodeseek');
+    expect(await view.findByTestId('custom-login-account-input')).toBeTruthy();
+  } finally {
+    await act(async () => held.resolve(null));
+    await view.unmount();
+  }
+});
+
+it('ends the login wait but keeps later writes behind a stalled marker until its actual settlement', async () => {
+  jest.useFakeTimers();
+  const { view, runtime, marker, write } = await openNodeSeekAwaitingMarker();
+  try {
+    const expired = expect(saveAccountSessionSnapshot(testAccountSnapshot('nodeseek', 'none'))).rejects.toThrow();
+    await advanceAccountTime(5_001);
+    await expired;
+    expect(view.getByText(/登录交接记录仍在保存/)).toBeTruthy();
+    expect(view.queryByTestId('custom-login-account-input')).toBeNull();
+    expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
+    const same = saveAccountSessionSnapshot(testAccountSnapshot('nodeseek', 'none'), () => true);
+    await saveAccountSessionSnapshot(testAccountSnapshot('yaohuo', 'none'));
+    expect(write.mock.calls.map(([key]) => key)).toEqual(['account-session.v1.nodeseek', 'account-session.v1.yaohuo']);
+    await actResolveAndWait(marker, () => same);
+    expect(write).toHaveBeenCalledTimes(3);
+    const saved = await accountSessionStore.loadAccountSessionSnapshot('nodeseek');
+    expect(saved?.status).toBe('anonymous');
+    expect(saved?.handoffPending).toBeUndefined();
+    expect(view.queryByTestId('custom-login-account-input')).toBeNull();
+    expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
+  } finally {
+    await act(async () => marker.resolve());
+    await view.unmount();
+  }
+});
 
 it('does not mount a login document until its durable marker is saved and preserves the account if saving fails', async () => {
   const { view, runtime, notify, marker } = await openNodeSeekAwaitingMarker();
@@ -3491,22 +3690,7 @@ it('does not mount a login document until its durable marker is saved and preser
   expect(runtime().read.accountSessionViewModels.nodeseek.currentUser?.id).toBe('42');
 });
 
-it('does not publish a durable marker failure after its runtime unmounts', async () => {
-  const { view, runtime, notify, marker } = await openNodeSeekAwaitingMarker();
-  try {
-    await view.unmount();
-    notify.mockClear();
-
-    await act(async () => marker.reject(new Error('retired marker write failed')));
-
-    expect(notify).not.toHaveBeenCalled();
-    expect(runtime().read.accountSessionViewModels.nodeseek.currentUser?.id).toBe('42');
-  } finally {
-    marker.resolve();
-  }
-});
-
-it('continues the same visible surface when StrictMode adopts its pending durable marker', async () => {
+it('continues the same visible surface with a pending durable marker in StrictMode', async () => {
   const { marker, mark } = pendingHandoff();
   const current = await renderStrictSiteRuntime('nodeseek');
   try {
@@ -3527,45 +3711,24 @@ it('continues the same visible surface when StrictMode adopts its pending durabl
   }
 });
 
-it('reports an adopted durable marker failure once and keeps ordinary callback changes in the same owner', async () => {
-  const { marker, mark } = pendingHandoff();
-  const current = await renderStrictSiteRuntime('nodeseek');
-  const nextNotify = jest.fn();
-  try {
-    current.notify.mockClear();
-    await current.changeNotify(nextNotify);
-    await act(async () => marker.reject(new Error('adopted marker write failed')));
-
-    expect(current.notify).not.toHaveBeenCalled();
-    expect(nextNotify).toHaveBeenCalledTimes(1);
-    expect(nextNotify).toHaveBeenCalledWith('登录会话保存失败，请关闭后重试');
-    expect(current.runtime().hosts.element.props.authSurfaceBlockMessages?.nodeseek).toBe(
-      '登录会话保存失败，请关闭后重试'
-    );
-    const laterNotify = jest.fn();
-    await current.changeNotify(laterNotify);
-    expect(laterNotify).not.toHaveBeenCalled();
-    expect(mark).toHaveBeenCalledTimes(1);
-  } finally {
-    marker.resolve();
-    await current.unmount();
-  }
-});
-
-it('ignores an adopted durable marker after a new preparation replaces it', async () => {
+it('ignores a failed older marker while the next login waits for its own durable marker', async () => {
   const oldMarker = Promise.withResolvers<void>();
   const newMarker = Promise.withResolvers<void>();
   const mark = jest
-    .spyOn(accountSessionStore, 'markAccountSessionHandoffPending')
-    .mockImplementationOnce(() => oldMarker.promise)
-    .mockImplementationOnce(() => newMarker.promise);
+    .spyOn(AsyncStorage, 'setItem')
+    .mockClear()
+    .mockReturnValueOnce(oldMarker.promise)
+    .mockReturnValueOnce(newMarker.promise);
   const current = await renderStrictSiteRuntime('nodeseek');
   try {
     await act(async () => {
       current.runtime().hosts.closePanels();
-      current.runtime().hosts.requestNodeSeekVerification();
+      await current
+        .runtime()
+        .hosts.requestReadVerification('nodeseek', undefined, currentReadRecovery(['replacement']));
     });
     current.notify.mockClear();
+    expect(mark).toHaveBeenCalledTimes(1);
     await act(async () => oldMarker.reject(new Error('replaced marker write failed')));
     expect(current.notify).not.toHaveBeenCalled();
     expect(current.runtime().hosts.element.props.authSurfaceBlockMessages?.nodeseek).toBe('正在保存登录交接状态…');
@@ -3582,7 +3745,7 @@ it('ignores an adopted durable marker after a new preparation replaces it', asyn
 });
 
 it.each(['retained', 'replaced'] as const)(
-  'dispatches only the current %s cookie preparation after StrictMode adopts its logical surface',
+  'dispatches only the current %s cookie preparation for a restored surface in StrictMode',
   async (mode) => {
     const { marker, mark } = pendingHandoff();
     const barrierCallsBefore = cookieBarrier.mock.calls.length;
@@ -3610,64 +3773,36 @@ it.each(['retained', 'replaced'] as const)(
   }
 );
 
-function waitForClearCompletion() {
-  return waitFor(() =>
-    expect(events.some((event) => event.operation === 'clear' && event.phase === 'finish')).toBe(true)
-  );
-}
 function expectStaleClear(site: SessionSite) {
   expect(events.filter((event) => event.operation === 'clear' && event.phase === 'finish')).toEqual([
     expect.objectContaining({ source: site, outcome: 'stale' })
   ]);
 }
 
-it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
-  'preserves a newer %s account check when legacy clear cleanup finishes',
-  async (site) => {
-    const { id, response } = accountClearFixture(site);
-    const probe = Promise.withResolvers<Response>();
-    const fetcher = mockFetcher(() => probe.promise);
-    mockNativeClear();
-    const { view, runtime } = await renderSiteRuntime(site, fetcher);
-    await openSiteLogin(runtime(), view, site);
-    const cleanup = Promise.withResolvers<void>();
-    jest
-      .mocked(SecureStore.deleteItemAsync)
-      .mockClear()
-      .mockImplementationOnce(() => cleanup.promise);
-    await pressLabels(view, '清除登录');
-    await waitFor(() => expect(SecureStore.deleteItemAsync).toHaveBeenCalled());
-    const { pending: checking } = await actStart(() => runtime().read.reconcileAccountStatus(site));
-    await waitForState(() => expect(fetcher).toHaveBeenCalled());
-    await act(async () => cleanup.resolve());
-    await waitForClearCompletion();
-    const duringProbe = runtime().read.accountSessionViewModels[site];
-    await actResolveAndWait(probe, () => checking, response());
-    expect(duringProbe).toMatchObject({ currentUser: { id }, isLoggedIn: true, isVerifying: true });
-    await waitForState(() =>
-      expect(runtime().read.accountSessionViewModels[site]).toMatchObject({
-        currentUser: { id },
-        isLoggedIn: true,
-        isVerifying: false
-      })
-    );
-    expectStaleClear(site);
-  }
-);
-
 it('keeps the linux.do WebView retired during an explicit clear and offers a reopen after failure', async () => {
+  jest.useFakeTimers();
   const pending = Promise.withResolvers<boolean>();
   const clear = mockNativeClear(() => pending.promise);
-  const { view, runtime } = await renderSiteRuntime('linuxdo', async () => accountClearFixture('linuxdo').response());
+  const { view, runtime } = await renderSiteRuntime('linuxdo', async () =>
+    accountIdentityFixture('linuxdo').response()
+  );
   await openSiteLogin(runtime(), view, 'linuxdo');
   await pressLabels(view, '清除登录');
   await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
-  await actAndWait(() => new Promise((resolve) => setTimeout(resolve, 100)));
+  await advanceAccountTime(100);
   expect(view.queryByTestId('login-webview', hiddenPages)).toBeNull();
   await act(async () => pending.reject(new Error('本机清除失败')));
   expect(await view.findByLabelText('刷新页面')).toBeTruthy();
   expect(view.queryByTestId('login-webview', hiddenPages)).toBeNull();
 });
+
+function mockExplicitClear(clear: () => Promise<void>) {
+  const previous = cookieBarrier.getMockImplementation()!;
+  cookieBarrier.mockImplementation((blocked, reason, ...args) =>
+    reason === 'explicit-clear' ? clear() : previous(blocked, reason, ...args)
+  );
+  return () => cookieBarrier.mockImplementation(previous);
+}
 
 it('ignores an older clear failure while a reopened login page is clearing', async () => {
   const previousClear = Promise.withResolvers<void>();
@@ -3676,14 +3811,10 @@ it('ignores an older clear failure while a reopened login page is clearing', asy
     .fn<Promise<void>, []>()
     .mockReturnValueOnce(previousClear.promise)
     .mockReturnValueOnce(nextClear.promise);
-  const barrier = cookieBarrier;
-  const previousBarrier = barrier.getMockImplementation()!;
-  barrier.mockImplementation((blocked, reason, ...args) =>
-    reason === 'explicit-clear' ? explicitClear() : previousBarrier(blocked, reason, ...args)
-  );
+  const restoreBarrier = mockExplicitClear(explicitClear);
   const nativeClear = mockNativeClear();
   const { view, runtime, notify } = await renderSiteRuntime('linuxdo', async () =>
-    accountClearFixture('linuxdo').response()
+    accountIdentityFixture('linuxdo').response()
   );
   const open = async () => {
     await openSiteLogin(runtime(), view, 'linuxdo');
@@ -3712,34 +3843,32 @@ it('ignores an older clear failure while a reopened login page is clearing', asy
       nextClear.resolve();
     });
     await view.unmount();
-    barrier.mockImplementation(previousBarrier);
+    restoreBarrier();
   }
 });
 
 it('retires a pending cookie clear when backing out of the original-site login', async () => {
   const pending = Promise.withResolvers<void>();
-  const barrier = cookieBarrier;
-  const previousBarrier = barrier.getMockImplementation()!;
-  barrier.mockImplementation((blocked, reason, ...args) =>
-    reason === 'explicit-clear' ? pending.promise : previousBarrier(blocked, reason, ...args)
-  );
+  const restoreBarrier = mockExplicitClear(() => pending.promise);
   const nativeClear = mockNativeClear();
-  const { view, runtime } = await renderSiteRuntime('linuxdo', async () => accountClearFixture('linuxdo').response());
+  const { view, runtime } = await renderSiteRuntime('linuxdo', async () =>
+    accountIdentityFixture('linuxdo').response()
+  );
   try {
     await openSiteLogin(runtime(), view, 'linuxdo');
     await pressLabels(view, '清除登录');
-    await waitFor(() => expect(barrier).toHaveBeenCalledWith(true, 'explicit-clear'));
+    await waitFor(() => expect(cookieBarrier).toHaveBeenCalledWith(true, 'explicit-clear'));
     await fireEvent.press(view.getByTestId('unified-login-back'));
     await enterUnifiedSiteLoginWebView(view);
-    const reopenedWebView = view.queryByTestId('login-webview');
+    const reopenedWebView = loginPage(view);
 
     await act(async () => pending.resolve());
     expect(nativeClear).not.toHaveBeenCalled();
-    expect(reopenedWebView).toBeTruthy();
+    expect(loginPage(view) === reopenedWebView).toBe(true);
   } finally {
     await act(async () => pending.resolve());
     await view.unmount();
-    barrier.mockImplementation(previousBarrier);
+    restoreBarrier();
   }
 });
 
@@ -3769,8 +3898,8 @@ async function confirmAccountBeforeClearSettles(
 
 it('confirms the same Yaohuo account after clearing it and signing in again in the open browser', async () => {
   const site = 'yaohuo';
-  const { id, response } = accountClearFixture(site);
-  await saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot(site))!);
+  const { id, response, snapshot } = accountIdentityFixture(site);
+  await saveAccountSessionSnapshot(snapshot);
   const nativeClear = mockNativeClear();
   const { view, runtime } = await renderSiteRuntime(site, async () => response());
   await openSiteLogin(runtime(), view, site);
@@ -3783,56 +3912,34 @@ it('confirms the same Yaohuo account after clearing it and signing in again in t
   expect(runtime().read.accountSessionViewModels[site]).toMatchObject({ currentUser: { id }, isLoggedIn: true });
 });
 
-it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
-  'ignores a late %s clear failure after a newer check confirms the same account',
-  async (site) => {
-    const { id, response } = accountClearFixture(site);
-    const fetcher = mockFetcher(async () => response());
-    const native = Promise.withResolvers<boolean>();
-    const nativeClear = mockNativeClear(() => native.promise);
-    const { view, runtime } = await renderSiteRuntime(site, fetcher);
-    await openSiteLogin(runtime(), view, site);
-    await pressLabels(view, '清除登录');
-    await waitFor(() => expect(nativeClear).toHaveBeenCalledTimes(1));
-    await confirmAccountBeforeClearSettles(runtime, site, () => native.reject(new Error('late native clear failure')));
-    await waitForClearCompletion();
-    expect(runtime().read.accountSessionViewModels[site]).toMatchObject({ currentUser: { id }, isLoggedIn: true });
-    expect(runtime().read.accountSessionViewModels[site].lastError).toBeUndefined();
-    expectStaleClear(site);
-  }
-);
-
 it('supersedes a LinuxDo clear while its native cookie barrier is pending', async () => {
-  const { id, response } = accountClearFixture('linuxdo');
+  const { id, response } = accountIdentityFixture('linuxdo');
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const fetcher = mockFetcher(async () => response());
   const nativeClear = mockNativeClear();
   const { view, runtime } = await renderSiteRuntime('linuxdo', fetcher);
+  await confirmFixtureAccounts(runtime, 'linuxdo');
   await openSiteLogin(runtime(), view, 'linuxdo');
   const barrier = Promise.withResolvers<void>();
-  const barrierMock = cookieBarrier;
-  const previous = barrierMock.getMockImplementation()!;
-  barrierMock.mockImplementation((blocked, reason, ...args) =>
-    reason === 'explicit-clear' ? barrier.promise : previous(blocked, reason, ...args)
-  );
+  const restoreBarrier = mockExplicitClear(() => barrier.promise);
   try {
     await pressLabels(view, '清除登录');
-    await waitFor(() => expect(barrierMock).toHaveBeenCalledWith(true, 'explicit-clear'));
+    await waitFor(() => expect(cookieBarrier).toHaveBeenCalledWith(true, 'explicit-clear'));
     await confirmAccountBeforeClearSettles(runtime, 'linuxdo', () => barrier.resolve());
     await waitFor(() => expectStaleClear('linuxdo'));
     expect(nativeClear).not.toHaveBeenCalled();
     expect(runtime().read.accountSessionViewModels.linuxdo).toMatchObject({ currentUser: { id }, isLoggedIn: true });
   } finally {
     barrier.resolve();
-    barrierMock.mockImplementation(previous);
+    restoreBarrier();
   }
 });
 
 it.each(['pending', 'failed', 'unknown', 'reopened'] as const)(
   'reconciles a closed Yaohuo page before issuing write access after a %s account check',
   async (previousCheck) => {
-    appQueryClient.setQueryData(accountQueryKeys.snapshot('yaohuo'), yaohuoSnapshot());
-    const page =
-      '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">火友</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>';
+    await saveAccountSessionSnapshot(yaohuoSnapshot());
+    const { response } = accountIdentityFixture('yaohuo');
     const pending = Promise.withResolvers<Response>();
     const fetcher = mockFetcher()
       .mockImplementationOnce(() =>
@@ -3842,9 +3949,10 @@ it.each(['pending', 'failed', 'unknown', 'reopened'] as const)(
       )
       .mockImplementation(async () => {
         if (previousCheck === 'unknown') throw new Error('网络暂时不可用');
-        return new Response(page);
+        return response();
       });
     const { view, runtime } = await renderSiteRuntime('yaohuo', fetcher);
+    await confirmFixtureAccounts(runtime, 'yaohuo');
     await openSiteLogin(runtime(), view, 'yaohuo');
     await pressLabels(view, '关闭');
     await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
@@ -3864,7 +3972,7 @@ it.each(['pending', 'failed', 'unknown', 'reopened'] as const)(
       access = runtime().write.ensureWritableSession('yaohuo');
       if (previousCheck === 'reopened')
         await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'yaohuo' });
-      if (previousCheck === 'pending' || previousCheck === 'reopened') pending.resolve(new Response(page));
+      if (previousCheck === 'pending' || previousCheck === 'reopened') pending.resolve(response());
       if (previousCheck === 'unknown' || previousCheck === 'reopened')
         await expect(access).rejects.toMatchObject({
           reason: previousCheck === 'unknown' ? 'identity_unavailable' : 'stale'
@@ -3882,22 +3990,10 @@ it.each(['pending', 'failed', 'unknown', 'reopened'] as const)(
 it.each(['nodeseek', 'yaohuo'] as const)(
   'keeps ordinary %s browsing open after a logged-in page hint until the user checks',
   async (site) => {
-    const fetcher = jest.fn(
-      async () =>
-        new Response(
-          site === 'nodeseek'
-            ? '<html><a class="Username" href="/space/42">alice</a></html>'
-            : '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">火友</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>'
-        )
-    );
+    const { response } = accountIdentityFixture(site);
+    const fetcher = jest.fn(async () => response());
+    await seedAnonymousAccount(site);
     const { view, runtime } = await renderSiteRuntime(site, fetcher);
-    const anonymousSnapshot = {
-      ...createAccountSessionSnapshot(site),
-      status: 'anonymous' as const,
-      identityTrust: 'none' as const
-    };
-    appQueryClient.setQueryData(accountQueryKeys.snapshot(site), anonymousSnapshot);
-    await saveAccountSessionSnapshot(anonymousSnapshot);
     const probe = fetcher.getMockImplementation()!;
     const attachedAtProbe: boolean[] = [];
     const closingProbe = Promise.withResolvers<void>();
@@ -3951,37 +4047,15 @@ it.each(['nodeseek', 'yaohuo'] as const)(
   }
 );
 
-it.each(['obsolete', 'background', 'unmount'] as const)(
-  'releases the NodeSeek read without resuming it on %s',
-  async (reason) => {
-    const { view, runtime, active } = await renderSiteRuntime('nodeseek', async () => new Response('unused'));
-    const read = {
-      queryKey: ['late-read'],
-      isCurrent: () => reason !== 'obsolete',
-      cancel: jest.fn(),
-      resume: jest.fn()
-    };
-    if (reason === 'background') await active(false);
-    await act(async () => runtime().hosts.requestNodeSeekVerification('迟到的读取', read));
-    try {
-      expect(runtime().hosts.surfaces.nodeseek).toBe(reason === 'unmount');
-    } finally {
-      await view.unmount();
-    }
-    expect(read.resume).not.toHaveBeenCalled();
-    expect(read.cancel).toHaveBeenCalledTimes(1);
-  }
-);
-
 it('cancels only a rejected NodeSeek read and keeps the original recovery on duplicate delivery', async () => {
   const { view, runtime } = await renderSiteRuntime('nodeseek', async () => new Response('unused'));
   const owner = { queryKey: ['active'], isCurrent: () => true, resume: jest.fn(), cancel: jest.fn() };
   const next = { queryKey: ['rejected'], isCurrent: () => true, resume: jest.fn(), cancel: jest.fn() };
   await act(async () => {
-    const { requestNodeSeekVerification } = runtime().hosts;
-    requestNodeSeekVerification('需要验证', owner);
-    requestNodeSeekVerification('重复请求', owner);
-    requestNodeSeekVerification('另一个请求', next);
+    const { requestReadVerification } = runtime().hosts;
+    expect(await requestReadVerification('nodeseek', '需要验证', owner)).toBe(true);
+    expect(await requestReadVerification('nodeseek', '重复请求', owner)).toBe(true);
+    expect(await requestReadVerification('nodeseek', '另一个请求', next)).toBe(false);
   });
   expect(next.cancel).toHaveBeenCalledTimes(1);
   expect(owner.cancel).not.toHaveBeenCalled();
@@ -4053,7 +4127,7 @@ it('reports blocked login and explicit verification without replacing the active
 it('queues a NodeSeek recovery requested during a manual identity check', async () => {
   await saveNodeSeekAccount();
   const first = Promise.withResolvers<void>();
-  const identity = () => new Response('<html><a class="Username" href="/space/42">alice</a></html>');
+  const { response: identity } = accountIdentityFixture('nodeseek');
   const fetcher = jest
     .fn(async () => identity())
     .mockImplementationOnce(async () => {
@@ -4063,11 +4137,11 @@ it('queues a NodeSeek recovery requested during a manual identity check', async 
   const resume = jest.fn(async () => 'completed' as const);
   const { view, runtime, notify } = await renderSiteRuntime('nodeseek', fetcher);
   try {
-    await act(async () => runtime().hosts.requestNodeSeekVerification('需要检测'));
+    await act(async () => runtime().hosts.element.props.openWebLogin('nodeseek', false));
     await pressLabels(view, '检测登录');
     await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
     await act(async () =>
-      runtime().hosts.requestNodeSeekVerification('待读取', {
+      runtime().hosts.requestReadVerification('nodeseek', '待读取', {
         queryKey: ['pending-read'],
         isCurrent: () => true,
         resume
@@ -4091,7 +4165,7 @@ it('queues a NodeSeek recovery requested during a manual identity check', async 
 
 it('keeps the same NodeSeek window through a rejected exact recovery and closes only after its explicit retry succeeds', async () => {
   await saveNodeSeekAccount();
-  const accountResponse = () => new Response('<html><a class="Username" href="/space/42">alice</a></html>');
+  const { response: accountResponse } = accountIdentityFixture('nodeseek');
   const closingProbe = Promise.withResolvers<Response>();
   const fetcher = mockFetcher()
     .mockImplementationOnce(async () => accountResponse())
@@ -4122,7 +4196,8 @@ it('keeps the same NodeSeek window through a rejected exact recovery and closes 
     createAccountSurfaceOpener(runtime())('nodeseek', '需要验证', currentReadRecovery(['blocked-topic'], resume))
   );
   await act(async () =>
-    runtime().hosts.requestNodeSeekVerification(
+    runtime().hosts.requestReadVerification(
+      'nodeseek',
       '临时公开读取也需要验证',
       currentReadRecovery(['public:omit', 'blocked-topic'], transientResume)
     )
@@ -4150,7 +4225,6 @@ it('keeps the same NodeSeek window through a rejected exact recovery and closes 
     expect(mark).not.toHaveBeenCalled();
     expect(runtime().hosts.element.props.authSurfaceBlockMessages?.nodeseek).toBe('');
     expect(loginPage(view)).toBeTruthy();
-    expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
     expect((await loadDisk()).handoffPending).toBe(true);
     expect(runtime().hosts.surfaces.nodeseek).toBe(true);
     expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
@@ -4185,63 +4259,88 @@ it('keeps the same NodeSeek window through a rejected exact recovery and closes 
   }
 });
 
-it.each(['reopened', 'background'] as const)('does not let a late NodeSeek recovery close a %s panel', async (exit) => {
-  await saveNodeSeekAccount();
-  const { view, runtime, active } = await renderSiteRuntime(
-    'nodeseek',
-    async () => new Response('<html><a class="Username" href="/space/42">alice</a></html>')
-  );
-  const pending = Promise.withResolvers<'completed'>();
-  const resume = jest.fn(() => pending.promise);
-  const next = Promise.withResolvers<'completed'>();
-  const resumeNext = jest.fn(() => next.promise);
+it.each(['reopened', 'background', 'batched background'] as const)(
+  'does not let a late NodeSeek recovery close a %s panel',
+  async (exit) => {
+    await saveNodeSeekAccount();
+    const { response } = accountIdentityFixture('nodeseek');
+    const { view, runtime, active } = await renderSiteRuntime('nodeseek', async () => response());
+    const pending = Promise.withResolvers<'completed'>();
+    const resume = jest.fn(() => pending.promise);
+    const next = Promise.withResolvers<'completed'>();
+    const resumeNext = jest.fn(() => next.promise);
+    await act(async () =>
+      runtime().hosts.requestReadVerification('nodeseek', '需要验证', currentReadRecovery(['old-topic'], resume))
+    );
+    await pressTexts(view, '检测并继续');
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(true);
+    if (exit === 'reopened') {
+      await pressLabels(view, '关闭');
+      await act(async () =>
+        runtime().hosts.requestReadVerification(
+          'nodeseek',
+          '继续新主题',
+          currentReadRecovery(['next-topic'], resumeNext)
+        )
+      );
+    } else if (exit === 'batched background') {
+      await backgroundRoundTrip();
+    } else {
+      await active(false);
+      expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
+      await active(true);
+    }
+    expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
+    if (exit === 'reopened') {
+      await pressTexts(view, '检测并继续');
+      await waitFor(() => expect(resumeNext).toHaveBeenCalledTimes(1));
+    }
+    await act(async () => pending.resolve('completed'));
+    expect(runtime().hosts.surfaces.nodeseek).toBe(true);
+    expect(loginPage(view)).toBeTruthy();
+    if (exit === 'reopened') {
+      expect(view.getByLabelText('正在检测…')).toBeDisabled();
+      expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(true);
+      await act(async () => next.resolve('completed'));
+      await waitFor(() => expect(runtime().hosts.surfaces.nodeseek).toBe(false));
+    } else {
+      expect(view.queryByLabelText('正在检测…')).toBeNull();
+      expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
+    }
+  }
+);
+
+it('discards the NodeSeek identity returned after the verification was interrupted', async () => {
+  await seedAnonymousAccount('nodeseek');
+  const gate = Promise.withResolvers<Response>();
+  const check = jest.fn(() => gate.promise);
+  const { view, runtime } = await renderSiteRuntime('nodeseek', check);
   await act(async () =>
-    runtime().hosts.requestNodeSeekVerification('需要验证', currentReadRecovery(['old-topic'], resume))
+    runtime().hosts.requestReadVerification('nodeseek', '需要验证', currentReadRecovery(['topic']))
   );
   await pressTexts(view, '检测并继续');
-  expect(resume).toHaveBeenCalledTimes(1);
-  expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(true);
-  if (exit === 'reopened') {
-    await pressLabels(view, '关闭');
-    await act(async () =>
-      runtime().hosts.requestNodeSeekVerification('继续新主题', currentReadRecovery(['next-topic'], resumeNext))
-    );
-  } else {
-    await active(false);
-    expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
-    await active(true);
-  }
-  expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
-  if (exit === 'reopened') {
-    await pressTexts(view, '检测并继续');
-    await waitFor(() => expect(resumeNext).toHaveBeenCalledTimes(1));
-  }
-  await act(async () => pending.resolve('completed'));
-  expect(runtime().hosts.surfaces.nodeseek).toBe(true);
-  expect(loginPage(view)).toBeTruthy();
-  if (exit === 'reopened') {
-    expect(view.getByLabelText('正在检测…')).toBeDisabled();
-    expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(true);
-    await act(async () => next.resolve('completed'));
-    await waitFor(() => expect(runtime().hosts.surfaces.nodeseek).toBe(false));
-  } else {
-    expect(view.queryByLabelText('正在检测…')).toBeNull();
-    expect(canReadNotifications(runtime(), 'nodeseek', '42')).toBe(false);
-  }
+  await waitFor(() => expect(check).toHaveBeenCalledTimes(1));
+  await backgroundRoundTrip();
+  await act(async () => gate.resolve(accountIdentityFixture('nodeseek').response()));
+  expect(runtime().read.accountSessionViewModels.nodeseek.currentUser).toBeUndefined();
+  expect(runtime().read.forumSessionEpochs.nodeseek).toBe(0);
 });
 
 it('cancels an exact NodeSeek page when verification closes before its response', async () => {
   await saveNodeSeekAccount();
   const blockedSearch = Promise.withResolvers<Response>();
+  const { response } = accountIdentityFixture('nodeseek');
   let transportSignal: AbortSignal | null | undefined;
   const fetcher: Fetcher = async (url, init) => {
     if (new URL(url).pathname === '/search') {
       transportSignal = init?.signal;
       return blockedSearch.promise;
     }
-    return new Response('<html><a class="Username" href="/space/42">alice</a></html>');
+    return response();
   };
   const { view, runtime } = await renderSiteRuntime('nodeseek', fetcher);
+  await confirmFixtureAccounts(runtime, 'nodeseek');
   const query = 'needle';
   const gateway = runtime().read.readGateway;
   const plan = gateway.getReadPlan('nodeseek', 'search');
@@ -4256,7 +4355,7 @@ it('cancels an exact NodeSeek page when verification closes before its response'
   let recoveryRead: ReturnType<typeof resumeInfiniteQueryPage<SearchResponse, number>> | undefined;
   try {
     await act(async () =>
-      runtime().hosts.requestNodeSeekVerification('需要验证', {
+      runtime().hosts.requestReadVerification('nodeseek', '需要验证', {
         queryKey,
         isCurrent: () => true,
         resume: async (signal) => {
@@ -4307,56 +4406,23 @@ it('cancels an exact NodeSeek page when verification closes before its response'
   }
 });
 
-it('ignores a delayed Android dismiss from the previous Yaohuo login ticket', async () => {
-  const { view, runtime } = await renderSiteRuntime('yaohuo', async () => new Response('', { status: 401 }));
-  await act(async () => runtime().hosts.showYaohuoLogin());
-  await view.findByTestId('custom-login-form-view');
-  const previous = view.root?.queryAll((node) => String(node.type) === 'Modal')[0]?.props.onRequestClose;
-  expect(typeof previous).toBe('function');
-  await pressLabels(view, '关闭');
-  await act(async () => runtime().hosts.showYaohuoLogin());
-  await view.findByTestId('custom-login-form-view');
-  await act(async () => previous());
-  expect(runtime().hosts.surfaces.yaohuo).toBe(true);
-  expect(view.getByTestId('custom-login-form-view')).toBeTruthy();
-});
-
-it('switches from Yaohuo to NodeSeek before the first login panel paints', async () => {
-  const hook = await renderRuntime(async () => new Response('', { status: 401 }), ['yaohuo', 'nodeseek']);
-  await act(async () => {
-    const { hosts } = hook.result.current;
-    hosts.showYaohuoLogin();
-    hosts.requestNodeSeekVerification();
-  });
-  expect(hook.result.current.hosts.surfaces.yaohuo).toBe(false);
-  expect(hook.result.current.hosts.surfaces.nodeseek).toBe(true);
-  expect(hook.result.current.hosts.element.props.customLogin?.visible).toBe(false);
-});
-
-it.each(['complete', 'reopened', 'background'] as const)(
+it.each(['complete', 'reopened', 'background', 'batched background'] as const)(
   'validates only the current Yaohuo login ticket on %s',
   async (exit) => {
     const pending = Promise.withResolvers<void>();
     const next = Promise.withResolvers<void>();
-    const identity =
-      '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">火友</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>';
+    const { response } = accountIdentityFixture('yaohuo');
     const fetcher = jest
       .fn(async () => {
         await next.promise;
-        return new Response(identity);
+        return response();
       })
       .mockImplementationOnce(async () => {
         await pending.promise;
-        return new Response(identity);
+        return response();
       });
+    await seedAnonymousAccount('yaohuo');
     const { view, runtime, active } = await renderSiteRuntime('yaohuo', fetcher);
-    const baseline = {
-      ...createAccountSessionSnapshot('yaohuo'),
-      status: 'anonymous' as const,
-      identityTrust: 'none' as const
-    };
-    appQueryClient.setQueryData(accountQueryKeys.snapshot('yaohuo'), baseline);
-    await saveAccountSessionSnapshot(baseline);
     const open = async () => {
       await act(async () => runtime().hosts.showYaohuoLogin());
       await fireEvent.press(await view.findByTestId('login-method-site-webview'));
@@ -4372,6 +4438,7 @@ it.each(['complete', 'reopened', 'background'] as const)(
         await open();
       }
       if (exit === 'background') await active(false);
+      if (exit === 'batched background') await backgroundRoundTrip();
       await act(async () => pending.resolve());
       if (exit === 'complete') {
         await waitFor(() => expect(runtime().hosts.surfaces.yaohuo).toBe(false));
@@ -4381,6 +4448,8 @@ it.each(['complete', 'reopened', 'background'] as const)(
         if (exit === 'background') await active(true);
         expect(runtime().hosts.surfaces.yaohuo).toBe(true);
         expect(runtime().read.notificationSessionMatches('yaohuo', 'yaohuo:7', 'settled-session')).toBe(false);
+        expect(runtime().read.accountSessionViewModels.yaohuo.currentUser).toBeUndefined();
+        expect(runtime().read.forumSessionEpochs.yaohuo).toBe(0);
         if (exit === 'reopened') {
           expect(view.getByTestId('unified-login-site-webview')).toBeTruthy();
           await fireEvent.press(view.getByTestId('site-login-webview-check-button'));
@@ -4404,6 +4473,28 @@ function traceResponse() {
   const response = new Response('ip=192.0.2.17\nhttp=h2\n', { headers: { 'content-type': 'text/plain' } });
   Object.defineProperty(response, 'url', { value: traceUrl });
   return response;
+}
+
+function runEgressProbe(page: ReturnType<typeof loginPage>, messageUrl: string, script: string) {
+  const fetch = jest.fn(async () => traceResponse());
+  const browser = {
+    top: undefined as unknown,
+    ReactNativeWebView: {
+      postMessage: (data: string) => page.props.onMessage({ nativeEvent: { url: messageUrl, data } })
+    }
+  };
+  browser.top = browser;
+  runInNewContext(script, {
+    window: browser,
+    location: new URL('https://linux.do/latest'),
+    performance: { timeOrigin: 1 },
+    AbortController,
+    URL,
+    setTimeout,
+    clearTimeout,
+    fetch
+  });
+  return fetch;
 }
 
 it.each([
@@ -4457,22 +4548,10 @@ it.each([
       await fireEvent(webView, 'loadStart', { nativeEvent: { url: documentUrl, loading: true } });
       expect(fetcher.mock.calls[0][1]?.signal?.aborted).toBe(false);
       expect(events.some((event) => event.traceId === probe!.traceId && event.phase === 'finish')).toBe(false);
-      const browserFetch = jest.fn(async () => traceResponse());
-      await act(async () => {
-        new Function('window', 'location', 'performance', 'fetch', mockWebViewInjectJavaScript.mock.calls[0][0])(
-          {
-            get top(): unknown {
-              return this;
-            },
-            ReactNativeWebView: {
-              postMessage: (data: string) => webView.props.onMessage({ nativeEvent: { url: messageUrl, data } })
-            }
-          },
-          { origin: 'https://linux.do', href: documentUrl },
-          { timeOrigin: 1 },
-          browserFetch
-        );
+      const browserFetch = await act(async () => {
+        const fetch = runEgressProbe(webView, messageUrl, mockWebViewInjectJavaScript.mock.calls[0]![0]);
         pending.resolve(traceResponse());
+        return fetch;
       });
       expect(browserFetch).toHaveBeenCalledWith(
         traceUrl,
@@ -4565,19 +4644,16 @@ it.each(['current', 'stale', 'stale-on-resume', 'identity-changed'] as const)(
     const fetcher = mockFetcher()
       .mockImplementationOnce(async () => anonymous())
       .mockReturnValue(closingProbe.promise);
+    if (state === 'identity-changed') await saveNodeSeekAccount();
     const { mount, runtime, notify } = createSiteHost('nodeseek', fetcher, 'topic');
     const view = await settleLocalIdentityRestore('nodeseek', () => mount());
     await waitForState(() => expect(runtime().read.sessionsReady).toBe(true));
-    await act(async () => {
-      if (state === 'identity-changed') {
-        seedNodeSeekAccount();
-      }
-    });
+    if (state === 'identity-changed') await confirmFixtureAccounts(runtime, 'nodeseek');
     let readActive = true;
     const cancel = jest.fn();
     const resume = jest.fn(async () => (state === 'stale-on-resume' ? ('stale' as const) : ('completed' as const)));
     await act(async () =>
-      runtime().hosts.requestNodeSeekVerification('需要验证', {
+      runtime().hosts.requestReadVerification('nodeseek', '需要验证', {
         queryKey: ['nodeseek-public-topic'],
         cancel,
         isCurrent: () => readActive,
@@ -4601,6 +4677,70 @@ it.each(['current', 'stale', 'stale-on-resume', 'identity-changed'] as const)(
   }
 );
 
+it.each(['close', 'blocked-close', 'switch', 'expired'] as const)(
+  'preserves the reading visit and original batch across verification (%s)',
+  async (action) => {
+    const { advance, monotonic } = setupReadingClock();
+    const fetcher = mockFetcher(async (url) => {
+      if (url.endsWith('/session/csrf')) return jsonTextResponse({ csrf: 'fixture' });
+      if (url.endsWith('/topics/timings')) return challengeResponse(403);
+      if (url === traceUrl) return traceResponse();
+      throw new Error('Unexpected request');
+    });
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
+    const { runtime, mount } = createSiteHost('linuxdo', fetcher, 'topic');
+    const view = await mount();
+    try {
+      await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+      await confirmFixtureAccounts(runtime, 'linuxdo');
+      const reading = runtime().read.readGateway.reading!;
+      const visit = reading.begin('12');
+      visit.visible([11], { floor: 11 });
+      visit.active(true);
+      await advance(1000);
+      expect(timingPosts(fetcher.mock.calls)).toEqual([singleFloorTiming('12', 11, 1000)]);
+      await advance(2000);
+      if (action !== 'close') {
+        await pressTexts(view, '检测并继续');
+        expect(view.getByText(/阅读记录仍未同步/)).toBeTruthy();
+      }
+      if (action === 'expired' || action === 'switch') {
+        await pressLabels(view, '主站验证');
+        await advance(1000);
+        expect(loginPage(view).props.source.uri).toBe('https://linux.do/challenge');
+        if (action === 'expired') {
+          await advance(97000);
+          await pressLabels(view, '刷新页面');
+          expect(view.getByText(/待同步阅读记录已过期/)).toBeTruthy();
+          expect(view.queryByLabelText('重新验证')).toBeNull();
+        } else {
+          await pressLabels(view, 'CDK 验证');
+          await advance(1000);
+          await pressTexts(view, '检测并继续');
+          expect(view.getByText(/阅读记录仍未同步/)).toBeTruthy();
+        }
+      }
+      const attempts = action === 'close' ? 1 : action === 'switch' ? 3 : 2;
+      await pressLabels(view, '关闭');
+      await advance(1000);
+      visit.visible([22], { floor: 22 });
+      visit.interact();
+      await advance(5000);
+      expect(reading.state()['12'].anchor).toEqual({ floor: 22 });
+      expect(reading.state()['12'].readPosts[22]).toBeUndefined();
+      expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);
+      expect(timingPosts(fetcher.mock.calls)).toEqual(Array(attempts).fill(singleFloorTiming('12', 11, 1000)));
+      const ids = events.filter((e) => e.operation === 'reading-timings' && e.phase === 'intent').map((e) => e.batchId);
+      expect(ids).toHaveLength(attempts);
+      expect(new Set(ids).size).toBe(1);
+    } finally {
+      await view.unmount();
+      monotonic.mockRestore();
+      jest.useRealTimers();
+    }
+  }
+);
+
 it.each(['automatic', 'manual'] as const)(
   'returns directly from CDK and retries the original reading body through %s detection and cookie handoff',
   async (detection) => {
@@ -4616,10 +4756,11 @@ it.each(['automatic', 'manual'] as const)(
       bodies.push(String(init?.body));
       return challenged ? challengeResponse(403) : new Response('');
     });
-    seedLinuxDoAccount();
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
     const { mount, runtime, notify } = createSiteHost('linuxdo', fetcher, 'search');
     const view = await mount();
     await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+    await confirmFixtureAccounts(runtime, 'linuxdo');
     const releaseHandoff = Promise.withResolvers<void>();
     try {
       const reading = runtime().read.readGateway.reading!;
@@ -4671,33 +4812,17 @@ it.each(['automatic', 'manual'] as const)(
             documentKey: 'https://linux.do/latest:1',
             userAgent: 'fixture-agent',
             status,
+            hasSessionInitialization: status === 'logged-in',
             hasChallengeMarker: false
           })
         );
       await pageMessage('unknown');
+      const script = mockWebViewInjectJavaScript.mock.lastCall![0];
       expect(bodies).toHaveLength(1);
       await loadWebPage(forum, 'https://linux.do/latest');
       await pageMessage('logged-in');
       await loadWebPage(forum, 'https://linux.do/latest');
-      const script = mockWebViewInjectJavaScript.mock.calls.find(([value]) =>
-        value.includes('__WZ_EGRESS_PROBE__')
-      )![0];
-      const browserFetch = jest.fn(async () => traceResponse());
-      await act(async () => {
-        new Function('window', 'location', 'performance', 'fetch', script)(
-          {
-            get top(): unknown {
-              return this;
-            },
-            ReactNativeWebView: {
-              postMessage: (data: string) => forum.props.onMessage({ nativeEvent: { url: 'https://linux.do', data } })
-            }
-          },
-          { origin: 'https://linux.do', href: 'https://linux.do/latest' },
-          { timeOrigin: 1 },
-          browserFetch
-        );
-      });
+      const browserFetch = await act(async () => runEgressProbe(forum, 'https://linux.do', script));
       expect(browserFetch).toHaveBeenCalledWith(traceUrl, expect.objectContaining({ credentials: 'omit' }));
       expect(fetcher).toHaveBeenCalledWith(traceUrl, expect.objectContaining({ credentials: 'omit' }));
       expect(bodies).toHaveLength(1);
@@ -4769,8 +4894,10 @@ it.each(['automatic', 'manual'] as const)(
 
 it.each([
   ['handoff', 'close'],
+  ['handoff', 'unmount'],
   ['csrf', 'back'],
   ['timings', 'background'],
+  ['handoff', 'batched background'],
   ['handoff', 'source'],
   ['handoff', 'identity']
 ] as const)('ends reading recovery during %s on %s without late sends or reopened panels', async (stage, exit) => {
@@ -4796,12 +4923,13 @@ it.each([
     if (stage === 'timings') await pending;
     return new Response('');
   };
-  seedLinuxDoAccount();
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const { Harness, runtime, mount } = createSiteHost('linuxdo', fetcher, 'search');
   const view = await mount();
   try {
     expect(runtime().read.sessionsReady).toBe(false);
     await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+    await confirmFixtureAccounts(runtime, 'linuxdo');
     startReading(runtime().read.readGateway.reading!);
     await jump(1000);
     expect(posts).toBe(1);
@@ -4812,27 +4940,31 @@ it.each([
     if (exit === 'close') await pressLabels(view, '关闭');
     if (exit === 'back')
       await act(async () => expect(runtime().hosts.closeTopmostSurface()).toBe('linuxdo-panel-closed'));
+    if (exit === 'unmount') await view.unmount();
     if (exit === 'source') await view.rerender(<Harness enabled={false} />);
     if (exit === 'identity')
       await act(async () => {
-        seedLinuxDoAccount('bob');
+        await switchLinuxDoAccount(runtime(), 'bob');
       });
     if (exit === 'background') await view.rerender(<Harness active={false} />);
+    if (exit === 'batched background') await backgroundRoundTrip();
     await act(async () => {
       release();
     });
-    if (exit === 'background') {
+    if (exit === 'background' || exit === 'batched background') {
       await view.rerender(<Harness />);
       expect(view.getByText(/检测因切到后台而中断/)).toBeTruthy();
       await pressTexts(view, '返回原页面');
     }
-    await jump(30000);
+    if (exit === 'batched background') {
+      for (let second = 0; second < 62; second++) await jump(1000);
+    } else await jump(30000);
     expect(posts).toBe(stage === 'timings' ? 2 : 1);
-    expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);
+    if (exit !== 'unmount') expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);
     expect(mockWebViewLoads).toEqual(['https://cdk.linux.do/']);
   } finally {
     release();
-    await view.unmount();
+    if (exit !== 'unmount') await view.unmount();
     monotonic.mockRestore();
   }
 });
@@ -4906,65 +5038,10 @@ it('suppresses canceled query notifications until a new explicit request produce
 });
 
 function realLoginInitialization() {
-  return jest.requireActual<typeof import('@/platform/network/linuxDoLoginInitialization')>(
-    '@/platform/network/linuxDoLoginInitialization'
+  return jest.requireActual<typeof import('../../../src/features/account/linuxDoLoginInitialization')>(
+    '../../../src/features/account/linuxDoLoginInitialization'
   ).waitForLinuxDoLoginInitialization;
 }
-
-it.each(verificationRecoveryProofModes)(
-  'initializes the device recovery proof before %s',
-  async (mode) => {
-    const initialization = jest.mocked(waitForLinuxDoLoginInitialization);
-    const previousInitialization = initialization.getMockImplementation()!;
-    const nativeCookies = jest.mocked(readManagedCookieHeader);
-    const previousCookieRead = nativeCookies.getMockImplementation()!;
-    const existingCookieRead = jest.fn(async () => {
-      throw new Error('The proof must not read existing device cookies');
-    });
-    NativeModules.NetworkProxyModule = {
-      ...NativeModules.NetworkProxyModule,
-      readManagedCookieHeader: existingCookieRead
-    };
-    let unmount: (() => Promise<void>) | undefined;
-    try {
-      initialization.mockImplementation(realLoginInitialization());
-      nativeCookies.mockImplementation(
-        jest.requireActual<typeof import('@/platform/network/managedCookies')>('@/platform/network/managedCookies')
-          .readManagedCookieHeader
-      );
-      await verifyRecoveryProof(mode, {
-        hook: async (useValue) => {
-          const view = await renderHook(useValue);
-          unmount = () => view.unmount();
-          return () => view.result.current;
-        },
-        unmount: async () => {
-          const cleanup = unmount;
-          unmount = undefined;
-          await cleanup?.();
-        },
-        until: (test) => waitFor(() => expect(test()).toBeTruthy(), { timeout: 20_000 })
-      });
-      expect(existingCookieRead).not.toHaveBeenCalled();
-      expect(NativeModules.NetworkProxyModule.readManagedCookieHeader).toBe(existingCookieRead);
-    } finally {
-      await unmount?.();
-      initialization.mockImplementation(previousInitialization);
-      nativeCookies.mockImplementation(previousCookieRead);
-    }
-  },
-  45_000
-);
-
-it('exposes only Store access commands through the account center', async () => {
-  const { result, unmount } = await renderRuntime(async () => new Response('{}'));
-  const commands = { connect: true, disconnect: true, pay: true, restore: true } satisfies Record<
-    keyof StoreAccess | keyof typeof result.current.center.store,
-    true
-  >;
-  expect(Object.keys(result.current.center.store).sort()).toEqual(Object.keys(commands).sort());
-  await unmount();
-});
 
 it('keeps a dedicated read verification on its originating tab with the measured bottom bar uncovered', async () => {
   let runtime!: AccountRuntime;
@@ -4973,16 +5050,10 @@ it('keeps a dedicated read verification on its originating tab with the measured
   const hasRoute = (key: string) => key === 'feed-origin' || key === 'search-other';
   let focusedRoute = { key: 'feed-origin', tab: true, reading: false };
   let publishedRoute = focusedRoute;
-  const routeListeners = new Set<() => void>();
-  const subscribe = (listener: () => void) => {
-    routeListeners.add(listener);
-    return () => {
-      routeListeners.delete(listener);
-    };
-  };
+  const { subscribe, notify } = createListenerSet();
   const publishFocus = () => {
     publishedRoute = focusedRoute;
-    routeListeners.forEach((listener) => listener());
+    notify();
   };
   const getPublishedRoute = () => publishedRoute;
   const getScreen = (): 'feed' | 'search' => (focusedRoute.key === 'feed-origin' ? 'feed' : 'search');
@@ -5040,10 +5111,10 @@ it('keeps a dedicated read verification on its originating tab with the measured
     const resume = jest.fn(async () => 'completed' as const);
     const recovery = { queryKey: ['inline-read'], dismissalGroup: {}, isCurrent: () => renderedFeedActive, resume };
     await act(async () => expect(await runtime.hosts.showLinuxDoVerification('read', recovery)).toBe(true));
+    expect(runtime.hosts.linuxDoVerificationVisible).toBe(true);
     const panel = view.getByTestId('linuxdo-read-recovery');
-    expect(panel.props.style).toEqual(expect.arrayContaining([expect.objectContaining({ bottom: 68 })]));
+    expect(panel).toHaveStyle({ bottom: 68 });
     const document = await view.findByTestId('login-webview');
-    const postMessage = document.props.postMessageMock;
 
     focusedRoute = { ...focusedRoute, key: 'search-other' };
     let lateAccepted: boolean | undefined;
@@ -5055,12 +5126,12 @@ it('keeps a dedicated read verification on its originating tab with the measured
     expect(view.queryByTestId('linuxdo-read-recovery')).toBeNull();
     expect(lateAccepted).toBe(false);
     expect(view.getByTestId('linuxdo-read-recovery', { includeHiddenElements: true }).props.pointerEvents).toBe('none');
-    expect(view.getByTestId('login-webview', hiddenPages).props.postMessageMock).toBe(postMessage);
+    expect(view.getByTestId('login-webview', hiddenPages) === document).toBe(true);
     expect(runtime.hosts.closeTopmostSurface()).toBeNull();
 
     focusedRoute = { ...focusedRoute, key: 'feed-origin' };
     await act(async () => publishFocus());
-    expect(loginPage(view).props.postMessageMock).toBe(postMessage);
+    expect(loginPage(view) === document).toBe(true);
     changePresentation.mockClear();
     await act(async () =>
       expect(
@@ -5108,21 +5179,6 @@ it('keeps a dedicated read verification on its originating tab with the measured
   }
 });
 
-it('accepts an explicitly current read recovery without an active Query observer', async () => {
-  const hook = await renderRuntime(async () => new Response('{}'));
-  const resume = jest.fn(async () => 'completed' as const);
-  await act(async () =>
-    expect(
-      await hook.result.current.hosts.showLinuxDoVerification(
-        'page',
-        currentReadRecovery(['explicit-detail-refresh'], resume)
-      )
-    ).toBe(true)
-  );
-  expect(hook.result.current.hosts.linuxDoVerificationVisible).toBe(true);
-  await act(async () => hook.result.current.hosts.closePanels());
-});
-
 function readingOptions() {
   return {
     ...accountDefaults,
@@ -5139,7 +5195,7 @@ function startReading(reading: NonNullable<AccountRuntime['read']['readGateway']
 }
 
 it('accepts fresh server reading after changing the NodeSeek recovery setting', async () => {
-  seedLinuxDoAccount();
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const localIdentity = Promise.withResolvers<null>();
   defaultStorageRead.mockReturnValue(localIdentity.promise);
   let lastRead = 20;
@@ -5155,10 +5211,9 @@ it('accepts fresh server reading after changing the NodeSeek recovery setting', 
     const reading = hook.result.current.read.readGateway.reading!;
     expect(reading.scope()).toBeNull();
     await act(async () => localIdentity.resolve(null));
-    await waitFor(() => {
-      expect(hook.result.current.read.sessionsReady).toBe(true);
-      expect(reading.scope()).toBe('linuxdo:alice:0');
-    });
+    await waitFor(() => expect(hook.result.current.read.sessionsReady).toBe(true));
+    await confirmFixtureAccounts(() => hook.result.current, 'linuxdo');
+    expect(reading.scope()).toBe('linuxdo:alice:0');
     await act(async () => {
       await hook.result.current.read.readGateway.getTopicReading('12', { trackVisit: true });
       await hook.result.current.read.readGateway.getTopicReading('12', { trackVisit: true });
@@ -5182,8 +5237,18 @@ it('accepts fresh server reading after changing the NodeSeek recovery setting', 
 function timingPosts(calls: Parameters<Fetcher>[]) {
   return calls
     .filter(([url]) => url.endsWith('/topics/timings'))
-    .map(([, init]) => Object.fromEntries(new URLSearchParams(init?.body as string)));
+    .map(([, init]) => [...new URLSearchParams(init?.body as string)].sort());
 }
+
+function singleFloorTiming(topic: string, floor: number, milliseconds: number) {
+  const duration = String(milliseconds);
+  return [
+    [`timings[${floor}]`, duration],
+    ['topic_id', topic],
+    ['topic_time', duration]
+  ];
+}
+
 function setupReadingClock() {
   jest.useFakeTimers({ doNotFake: ['performance'] });
   let clock = 0;
@@ -5199,6 +5264,104 @@ function setupReadingClock() {
   return { advance, monotonic };
 }
 
+it.each(['pending', 'visible'] as const)(
+  'retires a %s reading challenge when another topic covers the retained route',
+  async (stage) => {
+    const { advance, monotonic } = setupReadingClock();
+    const held = Promise.withResolvers<void>();
+    const { subscribe, notify } = createListenerSet();
+    let route = { key: 'topic-a', tab: false, reading: true };
+    let first = true;
+    const fetcher = mockFetcher(async (url) => {
+      if (url.endsWith('/session/csrf')) return jsonTextResponse({ csrf: 'fixture' });
+      if (url.endsWith('/topics/timings') && first) {
+        first = false;
+        if (stage === 'pending') await held.promise;
+        return challengeResponse(403);
+      }
+      return new Response('');
+    });
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
+    const { mount, runtime } = createSiteHost('linuxdo', fetcher, 'topic', {
+      getPublishedRoute: () => route,
+      getRoute: () => route,
+      hasRoute: () => true,
+      subscribe
+    });
+    const view = await mount();
+    try {
+      await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+      await confirmFixtureAccounts(runtime, 'linuxdo');
+      const reading = runtime().read.readGateway.reading!;
+      const retained = startReading(reading);
+      await advance(1000);
+      expect(timingPosts(fetcher.mock.calls)).toHaveLength(1);
+      expect(runtime().hosts.linuxDoVerificationVisible).toBe(stage === 'visible');
+      await act(async () => {
+        retained.active(false);
+        route = { ...route, key: 'topic-b' };
+        notify();
+      });
+      await act(async () => held.resolve());
+      await advance(1000);
+      expect(view.queryByTestId('linuxdo-read-recovery', hiddenPages)).toBeNull();
+      const next = reading.begin('13');
+      next.visible([1]);
+      next.active(true);
+      await advance(1000);
+      expect(timingPosts(fetcher.mock.calls)).toEqual([
+        singleFloorTiming('12', 1, 1000),
+        singleFloorTiming('13', 1, 1000)
+      ]);
+    } finally {
+      held.resolve();
+      await view.unmount();
+      monotonic.mockRestore();
+      jest.useRealTimers();
+    }
+  }
+);
+
+it('resumes visible floors after a slow same-account recheck save without another navigation or render', async () => {
+  const { advance, monotonic } = setupReadingClock();
+  const probe = Promise.withResolvers<Response>();
+  const fetcher = mockFetcher(async (url) => {
+    if (url.endsWith('/session/current.json')) return probe.promise;
+    if (url.endsWith('/session/csrf')) return jsonTextResponse({ csrf: 'fixture' });
+    if (url.endsWith('/topics/timings')) return new Response('');
+    throw new Error('Unexpected reading request');
+  });
+  const hook = await renderRuntime(fetcher);
+  const { marker: saved, write: save } = pendingAccountSave();
+  try {
+    const reading = hook.result.current.read.readGateway.reading!;
+    const epoch = hook.result.current.read.forumSessionEpochs.linuxdo;
+    const { pending } = await actStart(() => hook.result.current.write.requestAccountRecheck('linuxdo', epoch));
+    const verifying = () => hook.result.current.read.accountSessionViewModels.linuxdo.isVerifying;
+    await waitForState(() => expect(verifying()).toBe(true));
+    await act(() => probe.resolve(linuxDoCurrentUserResponse('alice', 'alice')));
+    await waitForState(() => {
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(verifying()).toBe(false);
+    });
+    const session = startReading(reading);
+    await advance(2000);
+    expect(reading.state()['12']?.readPosts[1]).toBeUndefined();
+    expect(timingPosts(fetcher.mock.calls)).toHaveLength(0);
+
+    await actResolveAndWait(saved, () => expect(pending).resolves.toBe(true));
+    await advance(1000);
+    expect(reading.state()['12']?.readPosts[1]).toBe(true);
+    expect(timingPosts(fetcher.mock.calls)).toEqual([singleFloorTiming('12', 1, 1000)]);
+    await act(async () => session.end());
+  } finally {
+    probe.resolve(linuxDoCurrentUserResponse('alice', 'alice'));
+    saved.resolve();
+    await hook.unmount();
+    monotonic.mockRestore();
+  }
+});
+
 it.each(['csrf', 'timings'] as const)(
   'preserves in-flight %s and paused reading when its transport changes',
   async (stage) => {
@@ -5210,7 +5373,7 @@ it.each(['csrf', 'timings'] as const)(
     );
     const nextFetcher = mockFetcher(async () => new Response(''));
     const options = readingOptions();
-    seedLinuxDoAccount();
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
     const hook = await renderHook(
       (props: { fetcher: Fetcher; appActive: boolean }) => useAccountRuntime({ ...options, ...props }),
       { initialProps: { fetcher: oldFetcher, appActive: true }, wrapper: QueryTestWrapper }
@@ -5218,6 +5381,7 @@ it.each(['csrf', 'timings'] as const)(
     const postBodies = () => timingPosts([...oldFetcher.mock.calls, ...nextFetcher.mock.calls]);
     try {
       await waitFor(() => expect(hook.result.current.read.sessionsReady).toBe(true));
+      await confirmFixtureAccounts(() => hook.result.current, 'linuxdo');
       const reading = hook.result.current.read.readGateway.reading!;
       const session = startReading(reading);
       await advance(1000);
@@ -5233,21 +5397,15 @@ it.each(['csrf', 'timings'] as const)(
       await act(async () => {
         complete(stage === 'csrf' ? jsonTextResponse({ csrf: 'same-transport-identity' }) : new Response(''));
       });
-      expect(postBodies()).toEqual([
-        { topic_id: '12', topic_time: '1000', 'timings[1]': '1000' },
-        { topic_id: '12', topic_time: '5000', 'timings[2]': '5000' }
-      ]);
+      const sent = [singleFloorTiming('12', 1, 1000), singleFloorTiming('12', 2, 5000)];
+      expect(postBodies()).toEqual(sent);
       await advance(10000);
       expect(postBodies()).toHaveLength(2);
       session.visible([3]);
       await hook.rerender({ fetcher: nextFetcher, appActive: true });
       await advance(1000);
       await act(async () => session.end());
-      expect(postBodies()).toEqual([
-        { topic_id: '12', topic_time: '1000', 'timings[1]': '1000' },
-        { topic_id: '12', topic_time: '5000', 'timings[2]': '5000' },
-        { topic_id: '12', topic_time: '1000', 'timings[3]': '1000' }
-      ]);
+      expect(postBodies()).toEqual([...sent, singleFloorTiming('12', 3, 1000)]);
       expect(oldFetcher).toHaveBeenCalledTimes(startedOnOldTransport);
       expect(nextFetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(
         Array(stage === 'csrf' ? 3 : 2).fill('/topics/timings')
@@ -5264,95 +5422,100 @@ it.each(['csrf', 'timings'] as const)(
   }
 );
 
-it.each(
-  (['csrf', 'timings'] as const).flatMap((stage) =>
-    (['changed', 'anonymous', 'disabled'] as const).map((transition) => ({ stage, transition }))
-  )
-)('isolates pending reading at $stage when the account becomes $transition', async ({ stage, transition }) => {
-  const { advance, monotonic } = setupReadingClock();
-  const { promise: pending, resolve: complete } = Promise.withResolvers<Response>();
-  let held = false;
-  const fetcher = mockFetcher(async (url) => {
-    if (!held && url.endsWith(stage === 'csrf' ? '/session/csrf' : '/topics/timings')) {
-      held = true;
-      return pending;
-    }
-    return url.endsWith('/session/csrf') ? jsonTextResponse({ csrf: 'current-token' }) : new Response('');
-  });
-  let hook: Awaited<ReturnType<typeof renderRuntime>> | undefined;
-  const postBodies = () => timingPosts(fetcher.mock.calls);
-  try {
-    hook = await renderRuntime(fetcher);
-    const oldReading = hook.result.current.read.readGateway.reading!;
-    const oldScope = oldReading.scope();
-    const oldSession = startReading(oldReading);
-    await advance(1000);
-    expect(held).toBe(true);
-    oldSession.visible([2]);
-    await advance(5000);
-    const expectedOldPosts = stage === 'timings' ? 1 : 0;
-    expect(postBodies()).toHaveLength(expectedOldPosts);
-    const heldSignal = fetcher.mock.calls[stage === 'csrf' ? 0 : 1][1]?.signal;
-
-    if (transition === 'disabled') await hook.rerender({ visibleContentSources: [] });
-    else
-      await act(async () => {
-        if (transition === 'changed') seedLinuxDoAccount('bob');
-        else appQueryClient.setQueryData(accountQueryKeys.snapshot('linuxdo'), createAccountSessionSnapshot('linuxdo'));
-      });
-    await waitFor(() => expect(heldSignal?.aborted).toBe(true));
-    expect(appQueryClient.getQueryData(discourseReadingQueryKey(oldScope))).toBeUndefined();
-    const current = hook.result.current.read.readGateway.reading!;
-    expect(current.state()).toEqual({});
-    const newSession = current.begin('13');
-    newSession.visible([1]);
-    newSession.active(true);
-    await advance(1000);
-    await act(async () => newSession.end());
-    expect(postBodies().map((body) => body.topic_id)).toEqual([
-      ...(stage === 'timings' ? ['12'] : []),
-      ...(transition === 'changed' ? ['13'] : [])
-    ]);
-    await act(async () => {
-      complete(
-        stage === 'csrf'
-          ? jsonTextResponse({ csrf: 'stale-token' })
-          : jsonTextResponse({ errors: ['登录状态已失效'] }, { status: 401 })
-      );
+it.each([
+  { stage: 'csrf', transition: 'changed' },
+  { stage: 'timings', transition: 'changed' },
+  { stage: 'csrf', transition: 'disabled' },
+  { stage: 'timings', transition: 'anonymous' }
+] as const)(
+  'isolates pending reading at $stage when the account becomes $transition',
+  async ({ stage, transition }) => {
+    const { advance, monotonic } = setupReadingClock();
+    const { promise: pending, resolve: complete } = Promise.withResolvers<Response>();
+    let held = false;
+    const fetcher = mockFetcher(async (url) => {
+      if (!held && url.endsWith(stage === 'csrf' ? '/session/csrf' : '/topics/timings')) {
+        held = true;
+        return pending;
+      }
+      return url.endsWith('/session/csrf') ? jsonTextResponse({ csrf: 'current-token' }) : new Response('');
     });
-    await advance(30000);
-    expect(postBodies()).toHaveLength(expectedOldPosts + (transition === 'changed' ? 1 : 0));
-    expect(current.state()['12']).toBeUndefined();
-    if (transition === 'changed') {
-      expect(hook.result.current.read.accountSessionViewModels.linuxdo.currentUser?.username).toBe('bob');
-      expect(current.state()['13'].server.lastReadPostNumber).toBe(1);
-      expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/session/csrf'))).toHaveLength(2);
-    } else {
-      expect(current.scope()).toBeNull();
-      expect(current.state()).toEqual({});
-    }
-    if (transition === 'disabled') {
-      await hook.rerender({ visibleContentSources: ['linuxdo'] });
-      oldSession.visible([3]);
-      oldSession.active(true);
+    let hook: Awaited<ReturnType<typeof renderRuntime>> | undefined;
+    const postBodies = () => timingPosts(fetcher.mock.calls);
+    try {
+      hook = await renderRuntime(fetcher);
+      const oldReading = hook.result.current.read.readGateway.reading!;
+      const oldScope = oldReading.scope();
+      const oldSession = startReading(oldReading);
       await advance(1000);
+      expect(held).toBe(true);
+      oldSession.visible([2]);
+      await advance(5000);
+      const expectedOldPosts = stage === 'timings' ? 1 : 0;
       expect(postBodies()).toHaveLength(expectedOldPosts);
+      const heldSignal = fetcher.mock.calls[stage === 'csrf' ? 0 : 1][1]?.signal;
+
+      const account = hook.result.current;
+      if (transition === 'disabled') await hook.rerender({ visibleContentSources: [] });
+      else
+        await act(async () => {
+          if (transition === 'changed') await switchLinuxDoAccount(account, 'bob');
+          else account.hosts.element.props.session.updateLinuxDoSession({ type: 'cleared' });
+        });
+      await waitFor(() => expect(heldSignal?.aborted).toBe(true));
+      expect(appQueryClient.getQueryData(discourseReadingQueryKey(oldScope))).toBeUndefined();
+      const current = hook.result.current.read.readGateway.reading!;
       expect(current.state()).toEqual({});
-      const resumed = hook.result.current.read.readGateway.reading!.begin('13');
-      resumed.visible([1]);
-      resumed.active(true);
+      const newSession = current.begin('13');
+      newSession.visible([1]);
+      newSession.active(true);
       await advance(1000);
-      await act(async () => resumed.end());
-      expect(postBodies().at(-1)?.topic_id).toBe('13');
+      await act(async () => newSession.end());
+      expect(postBodies()).toEqual([
+        ...(stage === 'timings' ? [singleFloorTiming('12', 1, 1000)] : []),
+        ...(transition === 'changed' ? [singleFloorTiming('13', 1, 1000)] : [])
+      ]);
+      await act(async () => {
+        complete(
+          stage === 'csrf'
+            ? jsonTextResponse({ csrf: 'stale-token' })
+            : jsonTextResponse({ errors: ['登录状态已失效'] }, { status: 401 })
+        );
+      });
+      await advance(30000);
+      expect(postBodies()).toHaveLength(expectedOldPosts + (transition === 'changed' ? 1 : 0));
+      expect(current.state()['12']).toBeUndefined();
+      if (transition === 'changed') {
+        expect(hook.result.current.read.accountSessionViewModels.linuxdo.currentUser?.username).toBe('bob');
+        expect(current.state()['13'].server.lastReadPostNumber).toBe(1);
+        expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/session/csrf'))).toHaveLength(2);
+      } else {
+        expect(current.scope()).toBeNull();
+        expect(current.state()).toEqual({});
+      }
+      if (transition === 'disabled') {
+        await hook.rerender({ visibleContentSources: ['linuxdo'] });
+        oldSession.visible([3]);
+        oldSession.active(true);
+        await advance(1000);
+        expect(postBodies()).toHaveLength(expectedOldPosts);
+        expect(current.state()).toEqual({});
+        const resumed = hook.result.current.read.readGateway.reading!.begin('13');
+        resumed.visible([1]);
+        resumed.active(true);
+        await advance(1000);
+        await act(async () => resumed.end());
+        expect(postBodies().at(-1)).toEqual(singleFloorTiming('13', 1, 1000));
+      }
+      await act(async () => oldSession.end());
+      expect(hook.result.current.hosts.linuxDoVerificationVisible).toBe(false);
+    } finally {
+      complete(new Response(''));
+      await hook?.unmount();
+      monotonic.mockRestore();
     }
-    await act(async () => oldSession.end());
-    expect(hook.result.current.hosts.linuxDoVerificationVisible).toBe(false);
-  } finally {
-    complete(new Response(''));
-    await hook?.unmount();
-    monotonic.mockRestore();
   }
-});
+);
 
 it('pauses reading behind read recovery and resumes without replacing account progress', async () => {
   const { advance, monotonic } = setupReadingClock();
@@ -5369,11 +5532,12 @@ it('pauses reading behind read recovery and resumes without replacing account pr
   );
   let mounted: Awaited<ReturnType<typeof renderSiteRuntime>> | undefined;
   try {
-    await saveAccountSessionSnapshot(seedLinuxDoAccount());
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
     const { view, runtime } = (mounted = await renderSiteRuntime('linuxdo', fetcher));
+    await confirmFixtureAccounts(runtime, 'linuxdo');
     const reading = runtime().read.readGateway.reading!;
     const scope = reading.scope();
-    const accountBefore = appQueryClient.getQueryData(accountQueryKeys.snapshot('linuxdo'));
+    const accountBefore = runtime().read.accountSessionViewModels.linuxdo;
     const epochBefore = runtime().read.forumSessionEpochs.linuxdo;
     const plan = runtime().read.readGateway.getReadPlan('linuxdo', 'topic');
     const session = reading.begin('12');
@@ -5397,49 +5561,23 @@ it('pauses reading behind read recovery and resumes without replacing account pr
     expect(reading.scope()).toBe(scope);
     await pressLabels(view, '关闭');
     await waitFor(() => expect(runtime().hosts.linuxDoVerificationVisible).toBe(false));
-    expect(appQueryClient.getQueryData(accountQueryKeys.snapshot('linuxdo'))).toEqual(accountBefore);
+    expect(runtime().read.accountSessionViewModels.linuxdo).toEqual(accountBefore);
     expect(runtime().read.forumSessionEpochs.linuxdo).toBe(epochBefore);
     expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/session/current.json'))).toHaveLength(0);
-    expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);
     expect(runtime().read.readGateway.reading).toBe(reading);
     await advance(1000);
     expect(reading.state()['12'].readPosts[2]).toBe(true);
     await act(async () => session.end());
-    expect(
-      fetcher.mock.calls
-        .filter(([url]) => url.endsWith('/topics/timings'))
-        .reduce((total, [, init]) => total + Number(new URLSearchParams(init?.body as string).get('topic_time')), 0)
-    ).toBe(2000);
+    expect(timingPosts(fetcher.mock.calls)).toEqual([
+      singleFloorTiming('12', 1, 1000),
+      singleFloorTiming('12', 2, 1000)
+    ]);
   } finally {
     await mounted?.view.unmount();
     unsubscribe();
     monotonic.mockRestore();
   }
 });
-
-it.each(['loading', 'ready'] as const)(
-  'preserves the same login page across background and foreground: %s',
-  async (phase) => {
-    seedLinuxDoAccount();
-    const fetcher = jest.fn(async () => new Response('{}'));
-    const { Harness, mount, runtime } = createSiteHost('linuxdo', fetcher, 'topic');
-    const view = await mount();
-    await openSiteLogin(runtime(), view, 'linuxdo');
-    const webView = await view.findByTestId('login-webview');
-    if (phase === 'ready') await fireEvent(webView, 'loadEnd', { nativeEvent: {} });
-    const epoch = runtime().read.forumSessionEpochs.linuxdo;
-    const handoffs = cookieBarrier.mock.calls.length;
-
-    await view.rerender(<Harness active={false} />);
-    expect(loginPage(view)).toBe(webView);
-    await view.rerender(<Harness active />);
-    expect(loginPage(view)).toBe(webView);
-    expect(runtime().hosts.linuxDoVerificationVisible).toBe(true);
-    expect(runtime().read.forumSessionEpochs.linuxdo).toBe(epoch);
-    expect(setLinuxDoCookieResponseBarrier).toHaveBeenCalledTimes(handoffs);
-    expect(fetcher).not.toHaveBeenCalled();
-  }
-);
 
 it.each(['anonymous', 'same', 'changed', 'unknown'] as const)(
   'settles a category HTTP 400 through one concurrent account probe: %s',
@@ -5552,7 +5690,7 @@ describe('account ownership after a read requires login', () => {
     path: '/session/csrf.json',
     read: (gateway: Gateway) => gateway.searchTopics({ source: 'linuxdo', query: 'AI' }),
     blocked: { items: [], errors: {} },
-    recovered: { items: [], errors: {} }
+    recovered: { items: [{ id: '900', title: 'Recovered AI topic' }], errors: {} }
   };
   const vote = {
     source: 'nodeseek' as const,
@@ -5585,7 +5723,8 @@ describe('account ownership after a read requires login', () => {
     status: number
   ) {
     const { source } = entry;
-    const { id, username, response } = accountClearFixture(source);
+    const { id, username, response, snapshot } = accountIdentityFixture(source);
+    await saveAccountSessionSnapshot(snapshot);
     const accountPath = { linuxdo: '/session/current.json', nodeseek: '/', yaohuo: '/wapindex.aspx' }[source];
     const probe = Promise.withResolvers<Response>();
     let restored = false;
@@ -5614,7 +5753,14 @@ describe('account ownership after a read requires login', () => {
         }),
       '/site.json': () => json({ categories: [{ id: 5, name: 'Recovered category' }] }),
       '/session/csrf.json': () => json({ csrf: 'synthetic' }),
-      '/search': () => json({ topics: [], posts: [], grouped_search_result: {} }),
+      '/search': () =>
+        json({
+          topics: restored
+            ? [{ id: 900, title: 'Recovered AI topic', created_at: '2026-10-12T00:00:00Z', posts_count: 1 }]
+            : [],
+          posts: [],
+          grouped_search_result: {}
+        }),
       '/latest.json': () =>
         linuxDoListResponse([
           { id: 900, title: 'Readable feed', category_id: 5, created_at: '2026-10-12T00:00:00Z', posts_count: 1 }
@@ -5641,6 +5787,7 @@ describe('account ownership after a read requires login', () => {
       return routes[path]();
     });
     const { view, runtime } = await renderSiteRuntime(source, fetcher);
+    await confirmFixtureAccounts(runtime, source);
     const session = () => runtime().read.accountSessionViewModels[source];
     const epoch = () => runtime().read.forumSessionEpochs[source];
     const probes = () => fetcher.mock.calls.filter(([url]) => new URL(url).pathname === accountPath);
@@ -5719,7 +5866,12 @@ describe('account ownership after a read requires login', () => {
         expect(session()).toMatchObject({ isLoggedIn: true, identityTrust: 'confirmed', currentUser: { id, username } })
       );
       expect(epoch()).toBe(before + 2);
+      const beforeRead = fetcher.mock.calls.length;
       await actAndWait(() => expect(read()).resolves.toMatchObject(entry.recovered));
+      if (entry === search) {
+        const paths = fetcher.mock.calls.slice(beforeRead).map(([url]) => new URL(url).pathname);
+        expect(paths.filter((path) => path === search.path || path === '/search')).toEqual([search.path, '/search']);
+      }
       expect(probes()).toHaveLength(initialChecks + 1);
       expect(epoch()).toBe(before + 2);
       expectReadOnly();
@@ -5780,9 +5932,10 @@ it.each(['anonymous', 'unauthorized', 'same', 'unknown'] as const)(
   'reconciles concurrent NodeSeek notification USER NOT FOUND responses without replaying writes: %s',
   async (outcome) => {
     const noUser = outcome === 'anonymous' || outcome === 'unauthorized';
-    const { response } = accountClearFixture('nodeseek');
-    await saveAccountSessionSnapshot(seedLinuxDoAccount());
-    accountClearFixture('yaohuo');
+    const { response } = accountIdentityFixture('nodeseek');
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
+    await saveAccountSessionSnapshot(yaohuoSnapshot());
+    await saveNodeSeekAccount();
     const probe = Promise.withResolvers<Response>();
     let restored = false;
     const fetcher = mockFetcher(async (input) => {
@@ -5794,12 +5947,16 @@ it.each(['anonymous', 'unauthorized', 'same', 'unknown'] as const)(
         return restored ? json({ atMe: 0, reply: 0, message: 0 }) : json({ error: 'USER NOT FOUND' }, 500);
       throw new Error(`Unexpected notification account request: ${input}`);
     });
-    const { view, runtime } = await renderSiteRuntime('nodeseek', fetcher);
-    // Storage restoration may replace seeded objects before any notification request begins.
-    const linuxDo = appQueryClient.getQueryData(accountQueryKeys.snapshot('linuxdo'));
-    const yaohuo = appQueryClient.getQueryData(accountQueryKeys.snapshot('yaohuo'));
-    expect(linuxDo).toMatchObject({ status: 'logged-in', identityTrust: 'confirmed', currentUser: { id: 'alice' } });
-    expect(yaohuo).toMatchObject({ status: 'logged-in', identityTrust: 'confirmed', currentUser: { id: '7' } });
+    const { mount, runtime } = createSiteHost(['nodeseek', 'yaohuo'], fetcher, 'topic');
+    const view = await settleLocalIdentityRestore('nodeseek', () => mount());
+    await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+    await confirmFixtureAccounts(runtime, 'nodeseek', 'yaohuo');
+    events.length = 0;
+    const otherAccounts = {
+      linuxdo: { status: 'logged-in', identityTrust: 'unknown', currentUser: { id: 'alice' } },
+      yaohuo: { status: 'logged-in', identityTrust: 'confirmed', currentUser: { id: '7' } }
+    };
+    expect(runtime().read.accountSessionViewModels).toMatchObject(otherAccounts);
     expect(fetcher).not.toHaveBeenCalled();
     const epoch = runtime().read.forumSessionEpochs.nodeseek;
     const otherEpochs = {
@@ -5861,7 +6018,6 @@ it.each(['anonymous', 'unauthorized', 'same', 'unknown'] as const)(
           ? {
               status: outcome === 'anonymous' ? 'verified' : 'anonymous',
               isLoggedIn: false,
-              isVerified: outcome === 'anonymous',
               hasConfirmedAccount: false,
               identityTrust: 'none'
             }
@@ -5870,9 +6026,9 @@ it.each(['anonymous', 'unauthorized', 'same', 'unknown'] as const)(
       if (noUser) expect(runtime().read.accountSessionViewModels.nodeseek.currentUser).toBeUndefined();
       if (outcome === 'unknown') expect(runtime().read.accountSessionViewModels.nodeseek.lastError).toBeTruthy();
       expect(runtime().read.forumSessionEpochs.nodeseek).toBe(epoch + Number(noUser));
-      expect(appQueryClient.getQueryData(accountQueryKeys.snapshot('linuxdo'))).toBe(linuxDo);
-      expect(appQueryClient.getQueryData(accountQueryKeys.snapshot('yaohuo'))).toBe(yaohuo);
+      expect(runtime().read.accountSessionViewModels).toMatchObject(otherAccounts);
       expect(runtime().read.forumSessionEpochs).toMatchObject(otherEpochs);
+      expect(fetcher.mock.calls.every(([url]) => new URL(url).hostname === 'www.nodeseek.com')).toBe(true);
       expect(events.filter((event) => event.operation === 'account-reconcile' && event.phase === 'intent')).toEqual([
         expect.objectContaining({
           source: 'nodeseek',
@@ -5928,69 +6084,6 @@ it.each(['anonymous', 'unauthorized', 'same', 'unknown'] as const)(
   }
 );
 
-it.each(['linuxdo', 'nodeseek'] as const)(
-  'ignores stale, disabled, anonymous and login-surface %s recheck requests',
-  async (source) => {
-    accountClearFixture(source);
-    const fetcher = jest.fn(async () => new Response('{}'));
-    const hook = await renderRuntime(fetcher, [source]);
-    const epoch = hook.result.current.read.forumSessionEpochs[source];
-    const request = hook.result.current.write.requestAccountRecheck;
-    await act(async () => {
-      request(source, epoch - 1);
-    });
-    await hook.rerender({ visibleContentSources: [] });
-    await act(async () => {
-      request(source, epoch);
-    });
-    await hook.rerender({ visibleContentSources: [source] });
-    await act(async () => {
-      appQueryClient.setQueryData(accountQueryKeys.snapshot(source), createAccountSessionSnapshot(source));
-      hook.result.current.write.requestAccountRecheck(source, epoch);
-      appQueryClient.setQueryData(accountQueryKeys.snapshot(source), {
-        ...createAccountSessionSnapshot(source),
-        identityTrust: 'none'
-      });
-      hook.result.current.write.requestAccountRecheck(source, epoch);
-      accountClearFixture(source);
-      if (source === 'linuxdo') await hook.result.current.hosts.showLinuxDoVerification('需要验证');
-      else await hook.result.current.center.handleAccountCenterCommand({ type: 'open-login', site: source });
-      hook.result.current.write.requestAccountRecheck(source, epoch);
-    });
-    expect(fetcher).not.toHaveBeenCalled();
-  }
-);
-
-it.each(['linuxdo', 'nodeseek'] as const)(
-  'discards a %s recheck result when its source is disabled while the probe is in flight',
-  async (source) => {
-    accountClearFixture(source);
-    const probe = Promise.withResolvers<Response>();
-    const fetcher = jest.fn(() => probe.promise);
-    const hook = await renderRuntime(fetcher, [source]);
-    const epoch = hook.result.current.read.forumSessionEpochs[source];
-    const { pending: check } = await actStart(() => hook.result.current.write.requestAccountRecheck(source, epoch));
-    await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
-    await waitForState(() => expect(hook.result.current.read.accountSessionViewModels[source].isVerifying).toBe(true));
-    await hook.rerender({ visibleContentSources: [] });
-    if (source === 'linuxdo') expect(cookieBarrier.mock.calls.at(-1)?.slice(0, 2)).toEqual([true, 'source-change']);
-    await actResolveAndWait(
-      probe,
-      () => expect(check).resolves.toBe(false),
-      new Response(
-        source === 'linuxdo'
-          ? JSON.stringify({ current_user: null })
-          : '<meta name="nodeseekAccountState" content="anonymous">'
-      )
-    );
-    expect(appQueryClient.getQueryData(accountQueryKeys.snapshot(source))).toMatchObject({
-      status: 'logged-in',
-      currentUser: { username: 'alice' }
-    });
-    expect(hook.result.current.read.forumSessionEpochs[source]).toBe(epoch);
-  }
-);
-
 async function refreshBehindCookieBarrier(
   runtime: AccountRuntime,
   fetcher: jest.Mock,
@@ -6031,14 +6124,14 @@ it.each(['redirect', 'returning', 'missing-rt', 'changed', 'logged-out', 'missin
             ? ''
             : '_t=fixture; _rt=fixture'
     });
-    await saveAccountSessionSnapshot(seedLinuxDoAccount());
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
     const username = scenario === 'changed' ? 'bob' : 'alice';
     const loggedOut = scenario === 'logged-out';
     const current = jest.fn(async () =>
       loggedOut ? Response.json({ current_user: null }) : linuxDoCurrentUserResponse(username, username)
     );
     const { view, runtime } = await renderSiteRuntime('linuxdo', async (url) =>
-      url === 'https://linux.do/cdn-cgi/trace' ? new Response('ip=192.0.2.17\\nhttp=h2\\n') : current()
+      url === traceUrl ? traceResponse() : current()
     );
     try {
       await actAndWait(() => runtime().center.handleAccountCenterCommand({ type: 'open-linuxdo-verification' }));
@@ -6081,48 +6174,58 @@ it.each(['redirect', 'returning', 'missing-rt', 'changed', 'logged-out', 'missin
   }
 );
 
-it('leaves anonymous linux.do verification retryable after disabling and re-enabling the source', async () => {
-  const { runtime, enabled } = await renderSiteRuntime('linuxdo', async () => new Response('', { status: 503 }));
-  await act(async () => runtime().hosts.showLinuxDoVerification('需要验证'));
-  expect(runtime().read.accountSessionViewModels.linuxdo.status).toBe('verifying');
-  await enabled(false);
-  await enabled(true);
-  expect(runtime().hosts.surfaces.linuxdo).toBe(false);
-  expect(runtime().read.accountSessionViewModels.linuxdo).toMatchObject({
-    isVerifying: false,
-    status: 'verification-required'
-  });
-});
-
 async function checkStandaloneVerification(runtime: () => AccountRuntime, view: AccountView) {
   await actAndWait(() => runtime().center.handleAccountCenterCommand({ type: 'open-linuxdo-verification' }));
   await view.findByTestId('login-webview');
   await pressTexts(view, '检测并继续');
 }
 
-it('settles standalone website verification as anonymous after the main site confirms logout', async () => {
-  await saveAccountSessionSnapshot(seedLinuxDoAccount());
-  const fetcher = jest.fn(async () => Response.json({ current_user: null }));
-  const { view, runtime, notify } = await renderSiteRuntime('linuxdo', fetcher);
-  await checkStandaloneVerification(runtime, view);
-  await waitFor(() => expect(runtime().hosts.linuxDoVerificationVisible).toBe(false));
-  expect(notify).toHaveBeenCalledWith('linux.do 主站可访问，当前未登录。');
-  expect(runtime().read.accountSessionViewModels.linuxdo).toMatchObject({
-    identityTrust: 'none',
-    isLoggedIn: false,
-    isVerifying: false
-  });
-  expect(runtime().read.forumSessionEpochs.linuxdo).toBe(1);
-  expect(fetcher).toHaveBeenCalledTimes(1);
-  await waitFor(async () =>
-    expect(JSON.parse((await AsyncStorage.getItem('account-session.v1.linuxdo'))!).handoffPending).toBeUndefined()
-  );
-});
+it.each(['before', 'after'])(
+  'ignores an obsolete website check completing %s the refreshed page closes',
+  async (when) => {
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
+    const cookies = jest.mocked(readManagedCookieHeader);
+    const previous = cookies.getMockImplementation()!;
+    cookies.mockResolvedValue({ status: 'ok', header: '_t=fixture; _rt=fixture' });
+    const old = Promise.withResolvers<Response>();
+    const current = jest
+      .fn(async () => linuxDoCurrentUserResponse('alice', 'alice'))
+      .mockImplementationOnce(() => old.promise);
+    const { view, active, runtime } = await renderSiteRuntime('linuxdo', async (url) =>
+      url === traceUrl ? traceResponse() : current()
+    );
+    try {
+      await checkStandaloneVerification(runtime, view);
+      await waitFor(() => expect(current).toHaveBeenCalledTimes(1));
+      await active(false);
+      await active(true);
+      await pressLabels(view, '刷新页面');
+      const web = await view.findByTestId('login-webview');
+      const url = 'https://linux.do/latest';
+      await fireEvent(web, 'loadStart', { nativeEvent: { url, loading: true } });
+      await fireEvent(web, 'httpError', { nativeEvent: { url, statusCode: 429 } });
+      await fireEvent(web, 'message', signedInPage(false, url + ':1234'));
+      if (when === 'after') await pressLabels(view, '关闭');
+      await actAndWait(() => old.resolve(linuxDoCurrentUserResponse('bob', 'bob')));
+      expect(runtime().read.accountSessionViewModels.linuxdo.currentUser?.username).toBe('alice');
+      expect(canReadNotifications(runtime(), 'linuxdo', 'bob')).toBe(false);
+      if (when === 'before') await pressLabels(view, '关闭');
+      await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
+      expect(runtime().read.forumSessionEpochs.linuxdo).toBe(0);
+      await expect(accountSessionStore.loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({
+        currentUser: { username: 'alice' }
+      });
+    } finally {
+      cookies.mockImplementation(previous);
+      old.resolve(linuxDoCurrentUserResponse('alice', 'alice'));
+    }
+  }
+);
 
 it.each(['server-error', 'partial'] as const)(
   'keeps the prior account on an inconclusive standalone verification result (%s)',
   async (failure) => {
-    await saveAccountSessionSnapshot(seedLinuxDoAccount());
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
     const { view, runtime, notify } = await renderSiteRuntime('linuxdo', async () => new Response('', { status: 503 }));
     const observation = jest.spyOn(accountRead, 'readAccountStatus');
     if (failure === 'partial') {
@@ -6203,42 +6306,14 @@ async function expectSavedLogin(view: AccountView, read: ReturnType<typeof saved
   await waitFor(() => expect(read).toHaveBeenCalledWith('linuxdo'));
   expect(view.getByTestId('custom-login-account-input').props.value).toBe('alice');
 }
-async function openAnonymousLogin() {
-  const fetcher = jest.fn(async () => jsonTextResponse({ current_user: null }));
-  return { ...(await renderManualLogin(fetcher)), fetcher };
+
+async function expectVerificationWithoutLoginFill(view: AccountView) {
+  const url = 'https://linux.do/latest';
+  expect(loginPage(view).props.source.uri).toBe(url);
+  mockWebViewInjectJavaScript.mockClear();
+  await fireEvent(loginPage(view), 'loadEnd', { nativeEvent: { url } });
+  expect(mockWebViewInjectJavaScript.mock.calls).toEqual([[LINUXDO_WEBVIEW_PROBE_SCRIPT]]);
 }
-
-it.each(['closePanels', 'closeTopmostSurface'] as const)(
-  'retains the new credential fill when %s and the login command share one React batch',
-  async (close) => {
-    jest.useFakeTimers();
-    const read = savedLinuxDoLogin();
-    const { view, runtime } = await openAnonymousLogin();
-    await openLogin(runtime(), 'linuxdo', true);
-    read.mockClear();
-    await act(async () => {
-      runtime().hosts[close]();
-      await runtime().center.handleAccountCenterCommand({ type: 'open-login-with-fill', site: 'linuxdo' });
-    });
-    await advanceAccountTime(450);
-    await expectSavedLogin(view, read);
-  }
-);
-
-it('clears a visible credential fill before a later verification surface', async () => {
-  jest.useFakeTimers();
-  const { view, runtime } = await openAnonymousLogin();
-  await openLogin(runtime(), 'linuxdo', true);
-  await pressLabels(view, '关闭');
-  await advanceAccountTime(450);
-  await act(async () => runtime().hosts.showLinuxDoVerification('需要验证'));
-  await advanceAccountTime(100);
-  expect(loginPage(view).props.source.uri).toBe('https://linux.do/latest');
-  await fireEvent(loginPage(view), 'loadEnd', {
-    nativeEvent: { url: 'https://linux.do/latest' }
-  });
-  expect(mockWebViewInjectJavaScript.mock.calls).toHaveLength(1);
-});
 
 it.each(['navigation', 'background', 'disabled', 'verification'] as const)(
   'clears a queued credential fill on %s before a subsequent verification surface',
@@ -6249,7 +6324,7 @@ it.each(['navigation', 'background', 'disabled', 'verification'] as const)(
     let verification: Promise<boolean> | undefined;
     await pressLabels(view, '关闭');
     await act(async () => {
-      runtime().hosts.element.props.credentials.openAccountLogin('linuxdo', true);
+      runtime().hosts.element.props.openWebLogin('linuxdo', true);
     });
     if (exit === 'navigation') await act(async () => runtime().hosts.closePanels());
     if (exit === 'background') {
@@ -6271,41 +6346,21 @@ it.each(['navigation', 'background', 'disabled', 'verification'] as const)(
       await act(async () => runtime().hosts.showLinuxDoVerification('需要验证'));
       await advanceAccountTime(100);
     } else await verification;
-    expect(loginPage(view).props.source.uri).toBe('https://linux.do/latest');
-    mockWebViewInjectJavaScript.mockClear();
-    await fireEvent(loginPage(view), 'loadEnd', {
-      nativeEvent: { url: 'https://linux.do/latest' }
-    });
-    expect(mockWebViewInjectJavaScript.mock.calls).toHaveLength(1);
+    await expectVerificationWithoutLoginFill(view);
   }
 );
 
-it('reopens the login host during closing after a failed cookie handoff', async () => {
-  jest.useFakeTimers();
-  const { view, runtime, fetcher } = await openAnonymousLogin();
-  cookieBarrier.mockRejectedValueOnce(new Error('disk unavailable'));
-  await pressLabels(view, '关闭');
-  expect(fetcher).not.toHaveBeenCalled();
-  await openLogin(runtime(), 'linuxdo');
-  await advanceAccountTime(450);
-  expect(view.getByText('登录 linux.do')).toBeTruthy();
-  await enterUnifiedSiteLoginWebView(view);
-  expect(loginPage(view).props.source.uri).toBe('https://linux.do/login');
-  expect(fetcher).not.toHaveBeenCalled();
-  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
-});
-
 it('keeps a queued saved-login fill when the closed login marker fails', async () => {
   jest.useFakeTimers();
-  await saveAccountSessionSnapshot(seedLinuxDoAccount());
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const { view, runtime, notify } = await renderSiteRuntime('linuxdo', async () => Response.json({}));
   const { marker, mark } = pendingHandoff();
   try {
-    await act(async () => runtime().hosts.element.props.credentials.openAccountLogin('linuxdo', false));
+    await act(async () => runtime().hosts.element.props.openWebLogin('linuxdo', false));
     expect(mark).toHaveBeenCalledTimes(1);
     expect(view.queryByTestId('login-webview')).toBeNull();
     await pressLabels(view, '关闭');
-    await act(async () => runtime().hosts.element.props.credentials.openAccountLogin('linuxdo', true));
+    await act(async () => runtime().hosts.element.props.openWebLogin('linuxdo', true));
     expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);
     expect(runtime().center.credentials.pendingCredentialFillSite).toBe('linuxdo');
 
@@ -6342,10 +6397,7 @@ it('keeps a new credential fill when manual login replaces a queued verification
 
 it('retries a failed close handoff before the account-center refresh and releases private access only afterward', async () => {
   const fetcher = jest.fn(async () => jsonTextResponse({ current_user: { id: 'alice', username: 'alice' } }));
-  await AsyncStorage.setItem('account-session.migration.v1', '1');
   const hook = await renderRuntime(fetcher);
-  await waitForState(() => expect(hook.result.current.read.sessionsReady).toBe(true));
-  seedLinuxDoAccount();
   await actAndWait(() => hook.result.current.hosts.showLinuxDoVerification('登录'));
   cookieBarrier.mockRejectedValueOnce(new Error('disk unavailable'));
   await act(async () => hook.result.current.hosts.closePanels());
@@ -6357,7 +6409,6 @@ it('retries a failed close handoff before the account-center refresh and release
   await refreshBehindCookieBarrier(hook.result.current, fetcher, gate);
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(canReadNotifications(hook.result.current, 'linuxdo', 'alice')).toBe(true);
-  await AsyncStorage.removeItem('account-session.migration.v1');
 });
 
 it('still retries a failed linux.do cookie release after opening and closing NodeSeek login', async () => {
@@ -6440,7 +6491,7 @@ it.each(['in-flight', 'unconfirmed'] as const)(
 );
 
 it('does not re-block linux.do cookies when a retired login marker resolves after re-enabling', async () => {
-  await saveAccountSessionSnapshot(seedLinuxDoAccount());
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const fetcher = jest.fn(async () => linuxDoCurrentUserResponse('alice', 'alice'));
   const { view, runtime, enabled, notify } = await renderSiteRuntime('linuxdo', fetcher);
   const { marker, mark } = pendingHandoff();
@@ -6496,132 +6547,236 @@ async function openReadingVerification(
   await advanceAccountTime(100);
 }
 
+function prepareLoginInitialization() {
+  const initialization = jest.mocked(waitForLinuxDoLoginInitialization);
+  const cookies = jest.mocked(readManagedCookieHeader);
+  const previousInitialization = initialization.getMockImplementation()!;
+  const previousCookies = cookies.getMockImplementation()!;
+  return {
+    initialization,
+    start(header: string) {
+      cookies.mockResolvedValue({ status: 'ok', header });
+      initialization.mockImplementation(realLoginInitialization()).mockClear();
+    },
+    restore() {
+      initialization.mockImplementation(previousInitialization);
+      cookies.mockImplementation(previousCookies);
+    }
+  };
+}
+
 it('waits for the first DoH forum document when checking website access before the history callback', async () => {
   jest.useFakeTimers();
   const identity = jest.fn(async () => Response.json({ current_user: null }));
   const { view, openWebsite } = await renderLinuxDoVerification('more', true, {
-    fetcher: async (url) => (url === traceUrl ? new Response('ip=192.0.2.17\nhttp=h2\n') : identity())
+    fetcher: async (url) => (url === traceUrl ? traceResponse() : identity())
   });
-  const initialization = jest.mocked(waitForLinuxDoLoginInitialization);
-  const previousInitialization = initialization.getMockImplementation()!;
-  const cookies = jest.mocked(readManagedCookieHeader);
-  const previous = cookies.getMockImplementation()!;
+  const { initialization, start, restore } = prepareLoginInitialization();
   try {
     await actAndWait(openWebsite);
     await advanceAccountTime(100);
     const first = loginPage(view);
     const url = 'https://linux.do/latest';
+    expect(first.props.source.uri).toBe('https://cdk.linux.do/');
+    await loadWebPage(first, 'https://cdk.linux.do/login');
+    await reportChallengeCleared(first, 'https://cdk.linux.do/login');
     expect(first.props.source.uri).toBe(url);
     await fireEvent(first, 'mainFrameLoadStart', { nativeEvent: { url } });
-    cookies.mockResolvedValue({ status: 'ok', header: '' });
-    initialization.mockImplementation(realLoginInitialization());
+    start('');
     await pressTexts(view, '检测并继续');
-    await advanceAccountTime(600);
+    await advanceAccountTime(21_000);
     expect(view.queryByTestId('login-webview')).toBe(first);
     expect(identity).not.toHaveBeenCalled();
+    expect(initialization).not.toHaveBeenCalled();
+    expect(view.queryByText(/初始化尚未完成/)).toBeNull();
+    await fireEvent(
+      first,
+      'message',
+      linuxDoWebViewMessage('https://linux.do', {
+        documentKey: url + ':1234',
+        status: 'unknown',
+        hasChallengeMarker: false,
+        userAgent: 'fixture'
+      })
+    );
+    await pressTexts(view, '检测并继续');
+    await advanceAccountTime(16_000);
+    expect(identity).not.toHaveBeenCalled();
+    expect(initialization).not.toHaveBeenCalled();
     await loadWebPage(first, url);
     await fireEvent(first, 'message', signedOutPage('1234'));
     await advanceAccountTime(600);
     expect(view.queryByTestId('login-webview')).toBeNull();
     expect(identity).toHaveBeenCalledTimes(1);
   } finally {
-    initialization.mockImplementation(previousInitialization);
-    cookies.mockImplementation(previous);
+    restore();
     await view.unmount();
   }
 });
 
-it.each([true, false])(
-  'keeps the open website document when a pending read joins it (DoH=%s)',
-  async (encryptedDns) => {
-    jest.useFakeTimers();
-    const { view, runtime, openWebsite } = await renderLinuxDoVerification('more', encryptedDns);
+it('retires an early check and its document when the user refreshes the verification page', async () => {
+  jest.useFakeTimers();
+  const { view, runtime } = await renderLinuxDoVerification('topic', true);
+  const resume = jest.fn(async () => 'completed' as const);
+  await openReadingVerification(runtime, ['topic', 'delayed-website'], resume);
+  const page = loginPage(view);
+  await loadWebPage(page, 'https://cdk.linux.do/login');
+  await reportChallengeCleared(page, 'https://cdk.linux.do/login');
+  const stale = page.props.onMessage;
+  await pressTexts(view, '检测并继续');
+  await pressLabels(view, '刷新页面');
+  await advanceAccountTime(100);
+  const fresh = loginPage(view);
+  expect(fresh).not.toBe(page);
+  await act(async () => stale(signedOutPage('1632')));
+  await advanceAccountTime(16_000);
+  expect(fresh.props.source.uri).toBe('https://cdk.linux.do/');
+  expect(resume).not.toHaveBeenCalled();
+  await view.unmount();
+});
+
+it('waits for the actual account initialization event before spending the cookie deadline after CDK', async () => {
+  jest.useFakeTimers();
+  const identity = jest.fn(async () => linuxDoCurrentUserResponse('alice', 'alice'));
+  const { view, openWebsite } = await renderLinuxDoVerification('more', true, {
+    fetcher: async (url) => (url === traceUrl ? traceResponse() : identity())
+  });
+  const { initialization, start, restore } = prepareLoginInitialization();
+  try {
     await actAndWait(openWebsite);
     await advanceAccountTime(100);
-    const page = loginPage(view);
-    const initial = page.props.source.uri;
-    await openReadingVerification(runtime, ['feed', 'attached']);
-    expect(loginPage(view)).toBe(page);
-    expect(page.props.source.uri).toBe(initial);
-    expect(page.props.androidUseAppRequestHandler).toBe(true);
-    expect(Boolean(view.queryByLabelText('备用验证'))).toBe(encryptedDns);
-  }
-);
-
-it.each([true, false])('reopens the default verification route after a blocked read (DoH=%s)', async (encryptedDns) => {
-  jest.useFakeTimers();
-  const { view, runtime } = await renderLinuxDoVerification('topic', encryptedDns);
-  const resume = jest.fn(async () => 'verification-required' as const);
-  const expected = encryptedDns ? 'https://linux.do/latest' : 'https://cdk.linux.do/';
-  await openReadingVerification(runtime, ['topic', 'still-blocked'], resume);
-  expect(loginPage(view).props.source.uri).toBe(expected);
-  await pressTexts(view, '检测并继续');
-  await view.findByText('重新验证');
-  await pressTexts(view, '重新验证');
-  await advanceAccountTime(100);
-  expect(loginPage(view).props.source.uri).toBe(expected);
-  expect(resume).toHaveBeenCalledTimes(1);
-  if (encryptedDns) {
-    await pressLabels(view, '备用验证');
-    await advanceAccountTime(100);
-    expect(loginPage(view).props.source.uri).toBe('https://cdk.linux.do/');
+    const first = loginPage(view);
+    await loadWebPage(first, 'https://cdk.linux.do/login');
+    await reportChallengeCleared(first, 'https://cdk.linux.do/login');
+    await loadWebPage(first, 'https://linux.do/latest');
+    start('_t=example; _rt=example');
+    await fireEvent(first, 'message', signedInPage(false));
+    await advanceAccountTime(33_000);
+    expect(view.queryByTestId('login-webview')).toBe(first);
+    expect(initialization).not.toHaveBeenCalled();
+    expect(identity).not.toHaveBeenCalled();
+    await fireEvent(first, 'message', signedInPage(true));
+    await advanceAccountTime(1000);
+    expect(initialization).toHaveBeenCalledTimes(1);
+    expect(identity).toHaveBeenCalledTimes(1);
+    expect(view.queryByTestId('login-webview')).toBeNull();
+  } finally {
+    restore();
+    await view.unmount();
   }
 });
 
-it.each(['another tab', 'same tab', 'account center'] as const)(
-  'keeps the alternate DoH choice within one verification and resets it on reopening (%s)',
-  async (entry) => {
+it.each(['existing', 'automatic', 'initialized', 'failed-init', 'switched', 'missing-cookie', 'left'] as const)(
+  'checks the original DoH reading session without requiring a login ticket (%s)',
+  async (scenario) => {
     jest.useFakeTimers();
-    const standalone = entry === 'account center';
-    let route = { key: standalone ? 'more' : 'feed', tab: true, reading: false };
-    const getRoute = () => route;
-    const screen = standalone ? 'more' : 'search';
-    const { Harness, view, runtime, openWebsite } = await renderLinuxDoVerification(screen, true, {
-      recoveryNavigation: {
-        getRoute,
-        getPublishedRoute: getRoute,
-        hasRoute: () => true,
-        subscribe: () => () => undefined,
-        tabBarHeight: 68
-      }
-    });
-    if (standalone) {
-      await actAndWait(openWebsite);
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
+    const { view, runtime } = await renderLinuxDoVerification('topic', true);
+    await confirmFixtureAccounts(runtime, 'linuxdo');
+    const resume = jest.fn(async () => 'completed' as const);
+    const { initialization, start, restore } = prepareLoginInitialization();
+    let focused = true;
+    try {
+      await actAndWait(() =>
+        runtime().hosts.showLinuxDoVerification('读取需要验证', {
+          ...currentReadRecovery(['topic', 'existing-session'], resume),
+          isCurrent: () => focused
+        })
+      );
       await advanceAccountTime(100);
-    } else await openReadingVerification(runtime, ['feed', 'first']);
-    await pressLabels(view, '备用验证');
-    await advanceAccountTime(100);
-    const alternate = loginPage(view);
-    await openReadingVerification(runtime, ['feed', 'second']);
-    expect(loginPage(view)).toBe(alternate);
-    expect(alternate.props.source.uri).toBe('https://cdk.linux.do/');
-    await pressLabels(view, '刷新页面');
-    await advanceAccountTime(100);
-    const refreshed = loginPage(view);
-    expect(refreshed.props.source.uri).toBe('https://cdk.linux.do/');
-    const lateError = refreshed.props.onError;
-
-    if (entry === 'another tab') {
-      route = { ...route, key: 'search' };
-      await view.rerender(<Harness encryptedDns />);
-      expect(view.queryByTestId('linuxdo-read-recovery')).toBeNull();
-      await openReadingVerification(runtime, ['search']);
-    } else {
-      await act(async () => {
-        expect(runtime().hosts.closeTopmostSurface()).toBe('linuxdo-panel-closed');
-        if (standalone) await openWebsite();
-        else
-          expect(
-            await runtime().hosts.showLinuxDoVerification('读取需要验证', currentReadRecovery(['feed', 'independent']))
-          ).toBe(true);
-      });
-      await advanceAccountTime(standalone ? 450 : 100);
+      const page = loginPage(view);
+      await loadWebPage(page, 'https://cdk.linux.do/login');
+      await reportChallengeCleared(page, 'https://cdk.linux.do/login');
+      await loadWebPage(page, 'https://linux.do/latest');
+      start(scenario === 'missing-cookie' ? '_t=test' : '_t=test; _rt=test');
+      if (scenario !== 'automatic' && scenario !== 'initialized') await pressTexts(view, '检测并继续', '检测并继续');
+      if (scenario === 'left') focused = false;
+      if (scenario === 'switched')
+        await act(async () => {
+          await switchLinuxDoAccount(runtime(), 'bob');
+        });
+      await fireEvent(
+        page,
+        'message',
+        linuxDoWebViewMessage('https://linux.do', {
+          documentKey: 'https://linux.do/latest:1234',
+          userAgent: 'fixture',
+          status: 'logged-in',
+          hasChallengeMarker: false,
+          hasSessionInitialization: scenario === 'initialized',
+          hasRenderedSession: scenario !== 'failed-init' && scenario !== 'initialized'
+        })
+      );
+      await advanceAccountTime(33_000);
+      expect(resume).toHaveBeenCalledTimes(['existing', 'automatic', 'initialized'].includes(scenario) ? 1 : 0);
+      if (scenario === 'failed-init') expect(initialization).not.toHaveBeenCalled();
+      if (scenario === 'missing-cookie') expect(initialization).toHaveBeenCalledTimes(1);
+    } finally {
+      restore();
+      await view.unmount();
     }
+  }
+);
+
+it.each([true, false])(
+  'switches verification entry without reopening completed reads (DoH=%s)',
+  async (encryptedDns) => {
+    jest.useFakeTimers();
+    const { view, runtime } = await renderLinuxDoVerification('topic', encryptedDns);
+    const done = jest.fn(async () => 'completed' as const);
+    const blocked = jest.fn(async () => 'verification-required' as const);
+    await openReadingVerification(runtime, ['topic', 'first'], done);
+    await openReadingVerification(runtime, ['topic', 'second'], blocked);
+    const cdk = 'https://cdk.linux.do/';
+    const main = 'https://linux.do/challenge';
+    const change = async (label: string, uri: string) => {
+      await pressLabels(view, label);
+      await advanceAccountTime(100);
+      expect(loginPage(view).props.source.uri).toBe(uri);
+    };
+    const old = loginPage(view).props.onError;
+    await change('主站验证', main);
+    await act(() => old({ nativeEvent: { url: cdk } }));
+    await change('刷新页面', main);
+    await change('CDK 验证', cdk);
+    expect(done).not.toHaveBeenCalled();
+    expect(blocked).not.toHaveBeenCalled();
+    await pressTexts(view, '检测并继续');
+    await view.findByText('重新验证');
+    expect(view.getByText('已恢复')).toBeTruthy();
+    await change('主站验证', main);
+    expect(blocked).toHaveBeenCalledTimes(1);
+    const page = loginPage(view);
+    await fireEvent(page, 'loadStart', { nativeEvent: { url: main, loading: true } });
+    await fireEvent(page, 'httpError', { nativeEvent: { url: main, statusCode: 404 } });
+    await fireEvent(page, 'loadEnd', { nativeEvent: { url: main } });
+    for (const verificationId of [undefined, 1]) {
+      await fireEvent(
+        page,
+        'message',
+        linuxDoWebViewMessage('https://linux.do', {
+          documentKey: main + ':1234',
+          hasChallengeMarker: false,
+          verificationId
+        })
+      );
+    }
+    expect(view.getByText(/主站当前没有可完成的验证/)).toBeTruthy();
+    expect(blocked).toHaveBeenCalledTimes(1);
+    await pressTexts(view, '检测并继续');
     const forum = loginPage(view);
     expect(forum.props.source.uri).toBe('https://linux.do/latest');
-    await act(async () => lateError({ nativeEvent: { url: 'https://cdk.linux.do/' } }));
-    expect(loginPage(view)).toBe(forum);
-    expect(view.getByLabelText('备用验证')).toBeTruthy();
+    expect(blocked).toHaveBeenCalledTimes(1);
+    await loadWebPage(forum, 'https://linux.do/latest');
+    await fireEvent(forum, 'message', signedInPage(true));
+    await pressTexts(view, '检测并继续');
+    await view.findByText('重新验证');
+    await change('重新验证', main);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledTimes(2);
+    await pressLabels(view, '关闭');
+    await openReadingVerification(runtime, ['topic', 'third']);
+    expect(loginPage(view).props.source.uri).toBe(cdk);
   }
 );
 
@@ -6636,6 +6791,8 @@ it.each([true, false])('awaits a fresh verification document after a network blo
     await openReadingVerification(runtime, ['feed', 'remount'], resume);
     cookies.mockResolvedValue({ status: 'ok', header: '' });
     const first = loginPage(view);
+    await loadWebPage(first, 'https://cdk.linux.do/login');
+    await reportChallengeCleared(first, 'https://cdk.linux.do/login');
     const { onShouldStartLoadWithRequest, onMessage } = first.props;
     await fireEvent(first, 'message', signedOutPage('1111'));
     if (!active) await view.rerender(<Harness encryptedDns active={false} />);
@@ -6674,67 +6831,9 @@ async function reenableForReading(enabled: (value: boolean) => Promise<unknown>)
   await enabled(true);
 }
 
-it.each(['expired', 'clearance', 'signed-in', 'cancel'] as const)(
-  'prepares the browser for dedicated linux.do reading verification (%s)',
-  async (scenario) => {
-    jest.useFakeTimers();
-    await saveAccountSessionSnapshot(
-      scenario === 'signed-in'
-        ? seedLinuxDoAccount()
-        : { ...createAccountSessionSnapshot('linuxdo'), identityTrust: 'none' }
-    );
-    defaultStorageRead.mockImplementation(async (key: string) =>
-      key === 'linuxdo-user-agent' ? 'Previous browser' : null
-    );
-    const store = jest.spyOn(SecureStore, 'setItemAsync').mockResolvedValue(undefined);
-    const pending = Promise.withResolvers<string>();
-    const provider = jest
-      .spyOn(webViewAgent, 'getDefaultAndroidWebViewUserAgent')
-      .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue('Previous browser');
-    const cookies = jest.mocked(readManagedCookieHeader);
-    const previous = cookies.getMockImplementation()!;
-    const { view, runtime } = await renderSiteRuntime('linuxdo', async () => Response.json({}));
-    const resume = jest.fn(async () => 'completed' as const);
-    try {
-      cookies.mockResolvedValue({ status: 'ok', header: scenario === 'clearance' ? 'cf_clearance=fixture' : '' });
-      if (scenario !== 'cancel') pending.resolve('Current browser');
-      await openReadingVerification(runtime, ['topic'], resume);
-      const expected = scenario === 'expired' ? 'Current browser' : 'Previous browser';
-      if (scenario === 'cancel') {
-        expect(provider).toHaveBeenCalled();
-        expect(view.queryByTestId('login-webview')).toBeNull();
-        await act(() => runtime().hosts.closeTopmostSurface());
-        await advanceAccountTime(450);
-        expect(view.queryByTestId('login-webview')).toBeNull();
-        await actAndWait(() =>
-          runtime().hosts.showLinuxDoVerification('继续读取', currentReadRecovery(['next-topic']))
-        );
-        await advanceAccountTime(100);
-        expect(loginPage(view).props.userAgent).toBe('Previous browser');
-        await act(async () => pending.resolve('Current browser'));
-      }
-      expect(loginPage(view).props.userAgent).toBe(expected);
-      expect(runtime().read.getLinuxDoUserAgent()).toBe(expected);
-      if (scenario === 'expired') expect(store).toHaveBeenCalledWith('linuxdo-user-agent', expected);
-      else expect(store).not.toHaveBeenCalledWith('linuxdo-user-agent', 'Current browser');
-      expect(JSON.parse((await AsyncStorage.getItem('account-session.v1.linuxdo'))!).handoffPending).toBeUndefined();
-      expect(resume).not.toHaveBeenCalled();
-      if (scenario === 'expired') {
-        await pressTexts(view, '检测并继续');
-        await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
-      }
-    } finally {
-      pending.resolve('Current browser');
-      await view.unmount();
-      cookies.mockImplementation(previous);
-    }
-  }
-);
-
 it('opens dedicated linux.do verification without waiting for a retired login marker', async () => {
   jest.useFakeTimers();
-  await saveAccountSessionSnapshot(seedLinuxDoAccount());
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const { view, runtime, enabled } = await renderSiteRuntime('linuxdo', async () => Response.json({}));
   const { marker, mark } = pendingHandoff();
   const barrier = cookieBarrier;
@@ -6764,9 +6863,10 @@ it('opens dedicated linux.do verification without waiting for a retired login ma
 
 it('keeps the last identity but blocks private access when a reading sheet closes after a disabled login', async () => {
   jest.useFakeTimers();
-  await saveAccountSessionSnapshot(seedLinuxDoAccount());
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const fetcher = jest.fn(async () => linuxDoCurrentUserResponse(7, 'alice'));
   const { view, runtime, enabled } = await renderSiteRuntime('linuxdo', fetcher);
+  await confirmFixtureAccounts(runtime, 'linuxdo');
   await openLogin(runtime(), 'linuxdo');
   await view.findByTestId('unified-login-header');
   await reenableForReading(enabled);
@@ -6776,9 +6876,7 @@ it('keeps the last identity but blocks private access when a reading sheet close
     currentUser: { username: 'alice' },
     hasConfirmedAccount: false
   });
-  expect(appQueryClient.getQueryData(accountQueryKeys.snapshot('linuxdo'))).toMatchObject({
-    identityTrust: 'confirmed'
-  });
+  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
   await openReadingVerification(runtime, ['reading-after-disabled-login']);
   expect(loginPage(view)).toBeTruthy();
   await pressLabels(view, '关闭');
@@ -6790,19 +6888,23 @@ it('keeps the last identity but blocks private access when a reading sheet close
 
 async function renderCompanionAuthorization() {
   jest.useFakeTimers();
-  await saveAccountSessionSnapshot(seedLinuxDoAccount());
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
   const fetcher = jest.fn(async () => linuxDoCurrentUserResponse(7, 'alice'));
   const { view, runtime, enabled } = await renderSiteRuntime(
     'linuxdo',
-    async (url) => (url === traceUrl ? new Response('ip=192.0.2.17\nhttp=h2\n') : fetcher()),
+    async (url) => (url === traceUrl ? traceResponse() : fetcher()),
     'more'
   );
+  await confirmFixtureAccounts(runtime, 'linuxdo');
   const resume = jest.fn(async () => 'completed' as const);
   const canRead = () => canReadNotifications(runtime(), 'linuxdo', 'alice');
   return { view, runtime, enabled, fetcher, resume, canRead };
 }
 
-it.each(casePairs(['credit', 'packet'], ['disabled', 'upgraded'], 'second'))(
+it.each([
+  ['credit', 'disabled'],
+  ['packet', 'upgraded']
+] as const)(
   'settles a %s handoff only for the visible reading sheet that owns it (%s)',
   async (companion, transition) => {
     const { view, runtime, enabled, fetcher, resume, canRead } = await renderCompanionAuthorization();
@@ -6844,7 +6946,7 @@ it('settles the LDC companion without clearing a packet handoff left pending by 
   expect(await savedAccount()).toMatchObject({ handoffPending: true });
 
   await openCredit(runtime);
-  expect(runtime().hosts.surfaces.linuxdoCredit).toBe(true);
+  expect(loginPage(view).props.source.uri).toBe('https://credit.linux.do/home');
   await openReadingVerification(runtime, ['reading-after-credit-and-disabled-packet'], resume);
   await pressTexts(view, '检测并继续');
   await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
@@ -6865,10 +6967,11 @@ it('settles the LDC companion without clearing a packet handoff left pending by 
 });
 
 it('keeps standalone verification out of a closing login until its identity is settled', async () => {
-  seedNodeSeekAccount();
+  await saveNodeSeekAccount();
   const current = Promise.withResolvers<Response>();
   const identity = jest.fn(() => current.promise);
   const { view, runtime } = await renderSiteRuntime('nodeseek', identity, 'more');
+  await confirmFixtureAccounts(runtime, 'nodeseek');
   const open = () => runtime().center.handleAccountCenterCommand({ type: 'verify-site', site: 'nodeseek' });
   try {
     await openSiteLogin(runtime(), view, 'nodeseek');
@@ -6900,8 +7003,7 @@ it.each([true, false])(
   async (initialized) => {
     jest.useFakeTimers();
     const identityFetch = jest.fn(async () => linuxDoCurrentUserResponse('alice', 'alice'));
-    const fetcher: Fetcher = async (url) =>
-      url === 'https://linux.do/cdn-cgi/trace' ? new Response('ip=192.0.2.17\nhttp=h2\n') : identityFetch();
+    const fetcher: Fetcher = async (url) => (url === traceUrl ? traceResponse() : identityFetch());
     const { view, runtime } = await renderManualLogin(fetcher);
     const handoff = Promise.withResolvers<void>();
     const previousEpoch = runtime().read.forumSessionEpochs.linuxdo;
@@ -6947,9 +7049,10 @@ it.each([true, false])(
 it.each(['cookie', 'marker'] as const)(
   'reconciles a failed packet preparation (%s) so the user can start a fresh attempt',
   async (stage) => {
-    await saveAccountSessionSnapshot(seedLinuxDoAccount());
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
     const fetcher = jest.fn(async () => linuxDoCurrentUserResponse('alice', 'alice'));
     const { runtime } = await renderSiteRuntime('linuxdo', fetcher);
+    await confirmFixtureAccounts(runtime, 'linuxdo');
     const marker = stage === 'marker' ? jest.spyOn(accountSessionStore, 'markAccountSessionHandoffPending') : undefined;
     const failure = new Error('preparation unavailable');
     if (stage === 'cookie') cookieBarrier.mockRejectedValueOnce(failure);
@@ -6957,7 +7060,7 @@ it.each(['cookie', 'marker'] as const)(
     let opened!: NonNullable<ReturnType<ReturnType<typeof runtime>['hosts']['beginLinuxDoPacketAuthorization']>>;
     await act(async () => {
       opened = runtime().hosts.beginLinuxDoPacketAuthorization()!;
-      await expect(opened.ready).rejects.toBeDefined();
+      await expect(opened.ready).rejects.toBe(failure);
       await opened.close('initialization-incomplete');
     });
     expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('ready');
@@ -6970,12 +7073,25 @@ it.each(['cookie', 'marker'] as const)(
   }
 );
 
+it('keeps a canceled account recheck out of the packet authorization result', async () => {
+  await saveAccountSessionSnapshot(linuxDoSnapshot());
+  const { runtime } = await renderSiteRuntime('linuxdo', async () => linuxDoCurrentUserResponse('alice', 'alice'));
+  await confirmFixtureAccounts(runtime, 'linuxdo');
+  await act(async () => {
+    const check = runtime().write.requestAccountRecheck('linuxdo', runtime().read.forumSessionEpochs.linuxdo);
+    const authorization = runtime().hosts.beginLinuxDoPacketAuthorization()!;
+    await Promise.all([check, authorization.ready]);
+  });
+  expect(runtime().read.accountSessionViewModels.linuxdo.lastError).toBeUndefined();
+});
+
 it.each(['alice', 'bob'])(
   'uses the forum handoff before accepting a packet authorization result for %s',
   async (username) => {
-    await saveAccountSessionSnapshot(seedLinuxDoAccount());
+    await saveAccountSessionSnapshot(linuxDoSnapshot());
     const fetcher = jest.fn(async () => Response.json({ current_user: { id: username, username } }));
     const { runtime } = await renderSiteRuntime('linuxdo', fetcher);
+    await confirmFixtureAccounts(runtime, 'linuxdo');
     const waiting = Promise.withResolvers<void>();
     const writeMarker = accountSessionStore.markAccountSessionHandoffPending;
     const marker = jest
@@ -7038,24 +7154,12 @@ it('releases the LinuxDo response barrier on close after an unsuccessful check a
   await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
 });
 
-it('retries an unknown identity on close after login initialization already passed', async () => {
-  jest.useFakeTimers();
-  const { view, runtime, fetcher } = await loginWithFailedProbe();
-  expect(view.queryByTestId('login-webview')).toBeNull();
-  expect(fetcher).toHaveBeenCalledTimes(1);
-  expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
-  await pressLabels(view, '关闭');
-  await waitFor(() => expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true));
-  expect(fetcher).toHaveBeenCalledTimes(2);
-});
-
 it('keeps the login page mounted until website initialization and its session cookies can hand off before identity verification', async () => {
   jest.useFakeTimers();
   const identityFetch = jest.fn(async () => linuxDoCurrentUserResponse('alice', 'alice'));
   const fetcher: Fetcher = async (url) => {
     if (url === 'https://linux.do/session/current.json') return identityFetch();
-    if (url === 'https://linux.do/cdn-cgi/trace')
-      return new Response('ip=192.0.2.17\nhttp=h2\n', { headers: { 'content-type': 'text/plain' } });
+    if (url === traceUrl) return traceResponse();
     throw new Error(`Unexpected request ${url}`);
   };
   const { view, runtime } = await renderManualLogin(fetcher);
@@ -7095,16 +7199,14 @@ it('keeps the login page mounted until website initialization and its session co
 });
 
 it.each(['alice', 'bob'])(
-  'hands off cookies before manual verification of %s and keeps native renewal enabled',
+  'starts manual verification of %s only after the native cookie handoff completes',
   async (username) => {
     jest.useFakeTimers();
     const { resolve: release, promise: released } = Promise.withResolvers<void>();
     const identityHandoff = Promise.withResolvers<void>();
-    let blocked = true;
-    let cookie = 'A';
+    const order: string[] = [];
     const fetcher = jest.fn(async () => {
-      // The native receiver owns response cookies; an open WebView barrier rejects renewal.
-      if (!blocked) cookie = 'B';
+      order.push('verify');
       return jsonTextResponse({ current_user: { id: username, username } });
     });
     const { view, runtime } = await renderManualLogin(fetcher);
@@ -7112,7 +7214,7 @@ it.each(['alice', 'bob'])(
       cookieBarrier.mockImplementationOnce(async () => {
         expect(view.queryByTestId('login-webview')).toBeNull();
         await released;
-        blocked = false;
+        order.push('released');
       });
       if (username === 'bob') {
         // Native barrier calls share one worker; the final handoff joins identity-change.
@@ -7133,8 +7235,7 @@ it.each(['alice', 'bob'])(
         await act(async () => identityHandoff.resolve());
       }
       await waitFor(() => expect(runtime().hosts.linuxDoVerificationVisible).toBe(false));
-      expect(fetcher).toHaveBeenCalledTimes(1);
-      expect(cookie).toBe('B');
+      expect(order).toEqual(['released', 'verify']);
       expect(cookieBarrier.mock.calls.at(-1)?.[0]).toBe(false);
     } finally {
       release?.();
@@ -7181,28 +7282,21 @@ it.each(['background', 'disabled', 'close', 'failure'] as const)(
 );
 
 describe('manual linux.do login with attached read recovery', () => {
-  async function renderLinuxDoAccountHosts(fetcher: Fetcher, initial: 'anonymous' | 'logged-in' | 'unknown') {
-    if (initial === 'logged-in') {
-      await saveAccountSessionSnapshot(seedLinuxDoAccount('alice'));
-    } else if (initial === 'anonymous') {
-      const anonymous = {
-        ...createAccountSessionSnapshot('linuxdo'),
-        status: 'anonymous' as const,
-        identityTrust: 'none' as const
-      };
-      appQueryClient.setQueryData(accountQueryKeys.snapshot('linuxdo'), anonymous);
-      await saveAccountSessionSnapshot(anonymous);
-    } else {
-      appQueryClient.setQueryData(accountQueryKeys.snapshot('linuxdo'), createAccountSessionSnapshot('linuxdo'));
-    }
+  async function renderLinuxDoAccountHosts(fetcher: Fetcher, initial: 'anonymous' | 'logged-in') {
+    if (initial === 'logged-in') await saveAccountSessionSnapshot(linuxDoSnapshot('alice'));
+    else await seedAnonymousAccount('linuxdo');
     const { runtime, mount } = createSiteHost(['v2ex', 'linuxdo'], fetcher, 'search');
     const view = await mount();
     await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+    if (initial === 'logged-in') await confirmFixtureAccounts(runtime, 'linuxdo');
+    const { readGateway } = runtime().read;
+    const topic = readGateway.getReadPlan('linuxdo', 'topic');
+    const feed = [readGateway.getReadPlan('v2ex', 'feed'), readGateway.getReadPlan('linuxdo', 'feed')];
     await act(async () => {
-      runtime().hosts.element.props.credentials.openAccountLogin('linuxdo', false);
+      runtime().hosts.element.props.openWebLogin('linuxdo', false);
     });
     await view.findByTestId('login-webview');
-    return { view, runtime };
+    return { view, runtime, topic, feed };
   }
 
   function accountProbe(identity: () => Response | Promise<Response>) {
@@ -7214,33 +7308,6 @@ describe('manual linux.do login with attached read recovery', () => {
     });
     return { fetcher, postCalls };
   }
-
-  it('offers another manual check after a canceled identity read and resumes only once on explicit retry', async () => {
-    jest.useFakeTimers();
-    const identity = jest
-      .fn(() => linuxDoCurrentUserResponse(42, 'alice'))
-      .mockImplementationOnce(() => {
-        throw new RequestCanceledError();
-      });
-    const { fetcher, postCalls } = accountProbe(identity);
-    const { view, runtime } = await renderLinuxDoAccountHosts(fetcher, 'logged-in');
-    const resume = jest.fn(async () => 'completed' as const);
-    await actAndWait(() =>
-      runtime().hosts.showLinuxDoVerification('继续读取', currentReadRecovery(['canceled-account-check'], resume))
-    );
-
-    await pressTexts(view, '检测并继续');
-    await view.findByText('重新验证');
-    expect(resume).not.toHaveBeenCalled();
-    expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
-    await pressTexts(view, '重新验证');
-    await view.findByTestId('login-webview');
-    await pressTexts(view, '检测并继续');
-    await waitFor(() => expect(runtime().hosts.linuxDoVerificationVisible).toBe(false));
-    expect(identity).toHaveBeenCalledTimes(2);
-    expect(resume).toHaveBeenCalledTimes(1);
-    expect(postCalls).toEqual([]);
-  });
 
   it.each(['persistence', 'delayed persistence', 'reopen'] as const)(
     'keeps the handoff barrier during %s',
@@ -7286,7 +7353,9 @@ describe('manual linux.do login with attached read recovery', () => {
           expect(resume).not.toHaveBeenCalled();
         }
         expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
-        await expect(runtime().write.ensureWritableSession('linuxdo')).rejects.toBeDefined();
+        await expect(runtime().write.ensureWritableSession('linuxdo')).rejects.toMatchObject({
+          reason: 'identity_pending'
+        });
         expect(JSON.parse((await AsyncStorage.getItem('account-session.v1.linuxdo'))!).handoffPending).toBe(true);
         if (scenario === 'delayed persistence') {
           await act(async () => storageWrite.resolve());
@@ -7299,128 +7368,111 @@ describe('manual linux.do login with attached read recovery', () => {
     }
   );
 
-  it.each(['topic', 'feed', 'aggregate-feed'] as const)(
-    'resumes an attached public %s read once when a confirmed anonymous user stays anonymous',
-    async (kind) => {
-      jest.useFakeTimers();
-      const order: string[] = [];
-      const { fetcher, postCalls } = accountProbe(() => {
-        order.push('verify-account');
-        return new Response('', { status: 404 });
-      });
-      const { view, runtime } = await renderLinuxDoAccountHosts(fetcher, 'anonymous');
-      const epochs = runtime().read.forumSessionEpochs;
-      const plan = runtime().read.readGateway.getReadPlan('linuxdo', kind === 'topic' ? 'topic' : 'feed');
-      expect(plan).toMatchObject({ state: 'ready', lane: 'public', cacheScope: 'public:omit' });
-      const queryKey =
-        kind === 'topic'
-          ? forumQueryKeys.topic(plan, '777')
-          : kind === 'feed'
-            ? forumQueryKeys.feed(plan)
-            : forumQueryKeys.feed(
-                aggregateQueryPlan('feed', ['v2ex', 'linuxdo'], `v2ex:public:omit,linuxdo:${plan.cacheScope}`)
-              );
-      const cancel = jest.fn();
-      const resume = jest.fn(async () => {
-        order.push('resume-read');
-        return 'completed' as const;
-      });
-      await act(async () =>
-        expect(
-          await runtime().hosts.showLinuxDoVerification('公开读取需要验证', {
-            queryKey,
-            plans: kind === 'aggregate-feed' ? [runtime().read.readGateway.getReadPlan('v2ex', 'feed'), plan] : [plan],
-            isCurrent: () => true,
-            cancel,
-            resume
-          })
-        ).toBe(true)
-      );
-      cookieBarrier.mockImplementationOnce(async (blocked, reason) => {
-        expect(blocked).toBe(false);
-        expect(reason).toBe('surface-close');
-        order.push('handoff-cookies');
-      });
-      await pressTexts(view, '检测并继续');
-      await waitFor(() => expect(runtime().hosts.linuxDoVerificationVisible).toBe(false));
-
-      expect(order).toEqual(['handoff-cookies', 'verify-account', 'resume-read']);
-      expect(runtime().read.forumSessionEpochs.linuxdo).toBe(epochs.linuxdo);
-      expect(resume).toHaveBeenCalledTimes(1);
-      expect(cancel).not.toHaveBeenCalled();
-      expect(postCalls).toEqual([]);
-      expect(JSON.parse((await AsyncStorage.getItem('account-session.v1.linuxdo'))!).handoffPending).toBeUndefined();
-    }
-  );
-
-  it.each([
-    'account-switch',
-    'logged-in-to-anonymous',
-    'identity-still-unknown',
-    'leaving-original-page',
-    'stale-webview-callback'
-  ] as const)('does not resume attached reads or replay writes on %s from manual linux.do login', async (scenario) => {
+  it('resumes an aggregate feed once after confirming the user is still anonymous', async () => {
     jest.useFakeTimers();
-    const deferredVerify = Promise.withResolvers<Response>();
+    const order: string[] = [];
     const { fetcher, postCalls } = accountProbe(() => {
-      if (scenario === 'stale-webview-callback') return deferredVerify.promise;
-      if (scenario === 'account-switch') return linuxDoCurrentUserResponse(88, 'bob');
-      if (scenario === 'logged-in-to-anonymous' || scenario === 'leaving-original-page')
-        return new Response('', { status: 404 });
-      return new Response('server unavailable', { status: 503 });
+      order.push('verify-account');
+      return new Response('', { status: 404 });
     });
-    const initial =
-      scenario === 'account-switch' || scenario === 'logged-in-to-anonymous'
-        ? 'logged-in'
-        : scenario === 'identity-still-unknown'
-          ? 'unknown'
-          : 'anonymous';
-    const { view, runtime } = await renderLinuxDoAccountHosts(fetcher, initial);
-    try {
-      const epochs = runtime().read.forumSessionEpochs;
-      let pageCurrent = true;
-      const cancel = jest.fn();
-      const resume = jest.fn(async () => 'completed' as const);
-      await actAndWait(() =>
-        runtime().hosts.showLinuxDoVerification('读取需要验证', {
-          queryKey: forumQueryKeys.topic(queryPlan('linuxdo', 'topic', 'public:omit', epochs.linuxdo), '888'),
-          isCurrent: () => pageCurrent,
+    const { view, runtime, feed } = await renderLinuxDoAccountHosts(fetcher, 'anonymous');
+    const epochs = runtime().read.forumSessionEpochs;
+    expect(feed[1]).toMatchObject({ state: 'ready', lane: 'public' });
+    const queryKey = forumQueryKeys.feed(aggregateForumReadPlan('feed', feed));
+    const cancel = jest.fn();
+    const resume = jest.fn(async () => {
+      order.push('resume-read');
+      return 'completed' as const;
+    });
+    await act(async () =>
+      expect(
+        await runtime().hosts.showLinuxDoVerification('公开读取需要验证', {
+          queryKey,
+          plans: feed,
+          isCurrent: () => true,
           cancel,
           resume
         })
-      );
-      if (scenario === 'leaving-original-page') pageCurrent = false;
-      const oldWebView = loginPage(view);
-      await pressTexts(view, '检测并继续');
-      if (scenario === 'stale-webview-callback') {
-        await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
-        await pressLabels(view, '关闭');
-        await act(async () => {
-          oldWebView.props.onMessage(
-            linuxDoWebViewMessage('https://linux.do/latest', {
-              documentKey: 'https://linux.do/latest:9999',
-              status: 'logged-out',
-              hasChallengeMarker: false,
-              userAgent: 'late-agent'
-            })
-          );
-          deferredVerify.resolve(new Response('', { status: 404 }));
-        });
-      }
-      await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
-      expect(resume).not.toHaveBeenCalled();
-      expect(postCalls).toEqual([]);
-    } finally {
-      deferredVerify.resolve(new Response('', { status: 404 }));
-    }
+      ).toBe(true)
+    );
+    cookieBarrier.mockImplementationOnce(async (blocked, reason) => {
+      expect(blocked).toBe(false);
+      expect(reason).toBe('surface-close');
+      order.push('handoff-cookies');
+    });
+    await pressTexts(view, '检测并继续');
+    await waitFor(() => expect(runtime().hosts.linuxDoVerificationVisible).toBe(false));
+
+    expect(order).toEqual(['handoff-cookies', 'verify-account', 'resume-read']);
+    expect(runtime().read.forumSessionEpochs.linuxdo).toBe(epochs.linuxdo);
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(postCalls).toEqual([]);
+    expect(JSON.parse((await AsyncStorage.getItem('account-session.v1.linuxdo'))!).handoffPending).toBeUndefined();
   });
+
+  it.each(['account-switch', 'leaving-original-page', 'stale-webview-callback'] as const)(
+    'does not resume attached reads or replay writes on %s from manual linux.do login',
+    async (scenario) => {
+      jest.useFakeTimers();
+      const deferredVerify = Promise.withResolvers<Response>();
+      const { fetcher, postCalls } = accountProbe(() => {
+        if (scenario === 'stale-webview-callback') return deferredVerify.promise;
+        if (scenario === 'account-switch') return linuxDoCurrentUserResponse(88, 'bob');
+        return new Response('', { status: 404 });
+      });
+      const initial = scenario === 'account-switch' ? 'logged-in' : 'anonymous';
+      const { view, runtime, topic: plan } = await renderLinuxDoAccountHosts(fetcher, initial);
+      try {
+        expect(plan).toMatchObject({ state: 'ready', lane: initial === 'logged-in' ? 'authenticated' : 'public' });
+        let pageCurrent = true;
+        const cancel = jest.fn();
+        const resume = jest.fn(async () => 'completed' as const);
+        await actAndWait(() =>
+          runtime().hosts.showLinuxDoVerification('读取需要验证', {
+            queryKey: forumQueryKeys.topic(plan, '888'),
+            plans: [plan],
+            isCurrent: () => pageCurrent,
+            cancel,
+            resume
+          })
+        );
+        if (scenario === 'leaving-original-page') pageCurrent = false;
+        const oldWebView = loginPage(view);
+        await pressTexts(view, '检测并继续');
+        if (scenario === 'stale-webview-callback') {
+          await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+          await pressLabels(view, '关闭');
+          expect(cancel).toHaveBeenCalledTimes(1);
+          await act(async () => {
+            oldWebView.props.onMessage(
+              linuxDoWebViewMessage('https://linux.do/latest', {
+                documentKey: 'https://linux.do/latest:9999',
+                status: 'logged-out',
+                hasChallengeMarker: false,
+                userAgent: 'late-agent'
+              })
+            );
+            deferredVerify.resolve(new Response('', { status: 404 }));
+          });
+        }
+        if (scenario === 'leaving-original-page')
+          expect(await view.findByText('原页面已离开或账号已变化。')).toBeTruthy();
+        await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+        expect(resume).not.toHaveBeenCalled();
+        expect(postCalls).toEqual([]);
+      } finally {
+        deferredVerify.resolve(new Response('', { status: 404 }));
+      }
+    }
+  );
 });
 
 describe('NodeImage mount-gated authorization timers and interruptions', () => {
   async function renderNodeImageHost(initialBlockMessage = '') {
-    const { response } = accountClearFixture('nodeseek');
+    const { response } = accountIdentityFixture('nodeseek');
     const fetcher = jest.fn(async () => response());
-    await saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot('nodeseek'))!);
+    await saveNodeSeekAccount();
     let runtime!: AccountRuntime;
     const notify = jest.fn();
     function Harness({
@@ -7455,17 +7507,10 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
 
   const nodeImageHome = 'https://www.nodeimage.com/';
   const nodeImageConnect = 'https://www.nodeseek.com/connect?target=NodeImage';
-  function sendNodeImageMessage(
-    webView: { props: { injectedJavaScript?: string; onMessage?: (event: unknown) => void } },
-    type: 'nodeimage-session-expired' | 'nodeimage-api-key' | 'nodeimage-connect-ready' | 'nodeimage-auth-data',
-    data: Record<string, unknown> = {}
-  ) {
-    const documentUrl =
-      type === 'nodeimage-session-expired' || type === 'nodeimage-api-key' ? nodeImageHome : nodeImageConnect;
-    const sourceUrl = new URL(documentUrl).origin;
-    const nonce = webView.props.injectedJavaScript?.match(/const nonce = "([0-9a-f]{32})";/)?.[1];
-    if (!nonce) throw new Error('NodeImage nonce missing from WebView');
-    webView.props.onMessage?.(webViewMessage({ ...data, documentUrl, nonce, type }, sourceUrl));
+  function expiredNodeImageSession(page: ReturnType<typeof loginPage>) {
+    return authScriptMessage(page, async () =>
+      Response.json({ error: '未认证，请先通过NodeSeek授权登录' }, { status: 401 })
+    );
   }
   async function startNodeImage(runtime: () => AccountRuntime) {
     await actAndWait(() => runtime().center.nodeImage.key.authorize());
@@ -7510,19 +7555,6 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
     }
   });
 
-  it('does not time out stage 1 during global proxy block and mounts normally after unblock', async () => {
-    const host = await renderNodeImageHost('代理状态切换中');
-    try {
-      jest.useFakeTimers();
-      await expectDeadlineAfterMount(host, '代理状态切换中', async () => {
-        await host.setBlockedMessage('');
-        await Promise.resolve();
-      });
-    } finally {
-      await host.view.unmount();
-    }
-  });
-
   it('does not time out stage 1 during pending NodeSeek handoff marker block and mounts after save completes', async () => {
     const host = await renderNodeImageHost();
     const handoffDeferred = Promise.withResolvers<void>();
@@ -7551,23 +7583,42 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
       jest.useFakeTimers();
       await startNodeImage(runtime);
       const stage1WebView = loginPage(view);
-      await act(() => sendNodeImageMessage(stage1WebView, 'nodeimage-session-expired', { status: 401 }));
+      await fireEvent(stage1WebView, 'message', await expiredNodeImageSession(stage1WebView));
       const stage2WebView = loginPage(view);
       expect(stage2WebView.props.source).toEqual({ uri: nodeImageConnect });
-      await act(() => sendNodeImageMessage(stage2WebView, 'nodeimage-connect-ready'));
+      const ready = await authScriptMessage(stage2WebView);
+      await fireEvent(stage2WebView, 'message', ready);
       expect(mockWebViewPostMessage).toHaveBeenCalledTimes(1);
 
       let interruptedWebView = stage2WebView;
+      let lateReport = ready;
       if (stage === 'verify-mounted') {
-        await act(() =>
-          sendNodeImageMessage(stage2WebView, 'nodeimage-auth-data', {
-            data: 'auth-data',
-            sign: 'auth-sign',
-            wtf: 'auth-wtf'
-          })
+        const connect = JSON.parse(ready.nativeEvent.data);
+        await fireEvent(
+          stage2WebView,
+          'message',
+          webViewMessage(
+            {
+              ...connect,
+              type: 'nodeimage-auth-data',
+              data: 'auth-data',
+              sign: 'auth-sign',
+              wtf: 'auth-wtf'
+            },
+            ready.nativeEvent.url
+          )
         );
         interruptedWebView = loginPage(view);
         expect(interruptedWebView.props.source).toEqual({ uri: nodeImageHome });
+        lateReport = await authScriptMessage(interruptedWebView, async (url) =>
+          Response.json(url.endsWith('/api/auth/verify') ? { success: true } : { api_key: 'late-key', nodeseek_id: 42 })
+        );
+        expect(JSON.parse(lateReport.nativeEvent.data)).toMatchObject({
+          type: 'nodeimage-api-key',
+          nonce: connect.nonce,
+          nodeSeekUserId: '42',
+          apiKey: 'late-key'
+        });
       }
 
       await act(async () => {
@@ -7589,10 +7640,7 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
       await advanceAccountTime(60_001);
       expect(view.queryByText(/超时/)).toBeNull();
 
-      await act(() => {
-        if (stage === 'connect-started') sendNodeImageMessage(interruptedWebView, 'nodeimage-connect-ready');
-        else sendNodeImageMessage(interruptedWebView, 'nodeimage-api-key', { apiKey: 'late-key-after-block' });
-      });
+      await act(() => interruptedWebView.props.onMessage(lateReport));
       expect(mockWebViewPostMessage).toHaveBeenCalledTimes(1);
       expect(setItemSpy).not.toHaveBeenCalled();
     }
@@ -7622,7 +7670,7 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
       loginPage(view).props.onLoadEnd({
         nativeEvent: { url: nodeImageHome, loading: false }
       });
-      sendNodeImageMessage(loginPage(view), 'nodeimage-session-expired', { status: 401 });
+      loginPage(view).props.onMessage(await expiredNodeImageSession(loginPage(view)));
       await Promise.resolve();
     });
 

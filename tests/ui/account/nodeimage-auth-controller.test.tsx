@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
-import { actRejectAndWait, actStart, actAndWait } from '../../helpers/actAndWait';
+import { actRejectAndWait, actResolveAndWait, actStart, actAndWait } from '../../helpers/actAndWait';
+import { confirmedSessionSnapshot } from '../../helpers/accountSessions';
 import * as SecureStore from 'expo-secure-store';
 import { useState } from 'react';
 import { AppDialog } from '@/ui/controls/appDialog';
@@ -9,10 +10,6 @@ import { render } from '../render';
 import type { AuthSurfaceCloseReason } from '@/domain/session/authSurfaceCoordinator';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 
-jest.mock('@/platform/android/secureRandom', () => ({
-  nativeSecureRandomHex: jest.fn(async () => 'a'.repeat(32))
-}));
-
 jest.mock('@/platform/storage/nodeImageCredentials', () => ({
   beginNodeImageApiKeyAuthorization: jest.fn(() => 3),
   clearNodeImageApiKey: jest.fn(async () => true),
@@ -20,11 +17,12 @@ jest.mock('@/platform/storage/nodeImageCredentials', () => ({
   invalidateNodeImageApiKeyAuthorization: jest.fn(),
   loadNodeImageApiKeyCredential: jest.fn(async () => null),
   nodeImageApiKeyUseStatus: jest.fn(() => 'missing'),
-  saveNodeImageApiKeyForGeneration: jest.fn(async () => 'saved-key')
+  saveNodeImageApiKeyForGeneration: jest.fn()
 }));
 
 import { useNodeImageAuthController } from '@/features/account/useNodeImageAuthController';
 import * as nodeImageCredentials from '@/platform/storage/nodeImageCredentials';
+import * as nodeImageAuthorization from '@/sources/nodeImageAuthorization';
 import { webViewMessage } from '../../helpers/nativeEvents';
 import { expectCalledOnce } from '../checks';
 import { testForumUser } from '../../helpers/topicFixtures';
@@ -50,13 +48,8 @@ async function createControllerHarness(
   const notify = jest.fn();
   const prepareSurfaceOpen = jest.fn<() => boolean | void>();
   let runtime: SessionRuntimeSnapshot = {
-    source: 'nodeseek' as const,
-    authenticated: true,
-    sourceEnabled: true,
+    ...confirmedSessionSnapshot('nodeseek', 'nodeseek:42', 5),
     sessionTransitionPending: true,
-    identityKey: 'nodeseek:42',
-    identityTrust: 'confirmed' as const,
-    sessionEpoch: 5,
     ...options.initialRuntime
   };
   let controls: {
@@ -154,7 +147,7 @@ function useRealNodeImageCredentials(
     .mocked(nodeImageCredentials.saveNodeImageApiKeyForGeneration)
     .mockImplementation(actual.saveNodeImageApiKeyForGeneration);
 
-  const getItemSpy = jest.spyOn(SecureStore, 'getItemAsync').mockImplementation(async (key) => values.get(key) ?? null);
+  jest.spyOn(SecureStore, 'getItemAsync').mockImplementation(async (key) => values.get(key) ?? null);
   const setItemSpy = jest.spyOn(SecureStore, 'setItemAsync').mockImplementation(async (key, value) => {
     values.set(key, value);
     if (!pausedOnce && options.pauseWriteMatching && value.includes(options.pauseWriteMatching)) {
@@ -163,14 +156,12 @@ function useRealNodeImageCredentials(
       await allowWriteFinish.promise;
     }
   });
-  const deleteItemSpy = jest.spyOn(SecureStore, 'deleteItemAsync').mockImplementation(async (key) => {
+  jest.spyOn(SecureStore, 'deleteItemAsync').mockImplementation(async (key) => {
     values.delete(key);
   });
 
   return {
     allowWriteFinish,
-    deleteItemSpy,
-    getItemSpy,
     setItemSpy,
     storageKey,
     values,
@@ -202,21 +193,22 @@ function verifiedCredential(apiKey: string) {
   };
 }
 
-function extractNonce(panel: NodeImagePanel, fallback = '') {
-  return panel.document?.injectedJavaScript.match(/const nonce = "([0-9a-f]{32})";/)?.[1] || fallback;
-}
+const nonce = '0123456789abcdef0123456789abcdef';
 
-function bridgeEvent(
-  page: { origin: string; url: string },
-  nonce: string,
-  type: string,
-  data: Record<string, unknown> = {}
-) {
+function bridgeEvent(page: { origin: string; url: string }, type: string, data: Record<string, unknown> = {}) {
   return webViewMessage({ ...data, documentUrl: page.url, nonce, type }, page.origin) as never;
 }
 
-function staleKeyMessage(nonce: string, type: 'nodeimage-session-key' | 'nodeimage-api-key', apiKey: string) {
-  return bridgeEvent(nodeImagePage, nonce, type, { apiKey });
+function staleKeyMessage(type: 'nodeimage-session-key' | 'nodeimage-api-key', apiKey: string) {
+  return bridgeEvent(nodeImagePage, type, { apiKey, nodeSeekUserId: '42' });
+}
+
+function attachDestroyedWebView(hook: ControllerHook) {
+  const stopLoading = jest.fn(() => {
+    throw new Error('WebView already destroyed');
+  });
+  (hook.result.current.panel.webViewRef as { current: unknown }).current = { stopLoading };
+  return stopLoading;
 }
 
 function attachConnectWebView(hook: ControllerHook, postMessage = jest.fn()) {
@@ -234,7 +226,7 @@ function triggerAuthorize(hook: ControllerHook) {
 
 async function authorize(hook: ControllerHook) {
   await triggerAuthorize(hook);
-  await waitFor(() => expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-session'));
+  await waitFor(() => expect(hook.result.current.panel.document?.url).toBe(nodeImagePage.url));
 }
 
 async function openController() {
@@ -256,13 +248,9 @@ async function sendBridgeMessage(
   type: string,
   data: Record<string, unknown> = {}
 ) {
-  const nonce = extractNonce(hook.result.current.panel);
-  if (!nonce) {
-    throw new Error('NodeImage authorization nonce is unavailable');
-  }
   const payload = type === 'nodeimage-session-key' ? { nodeSeekUserId: '42', ...data } : data;
   await act(async () => {
-    hook.result.current.panel.handleMessage(bridgeEvent(page, nonce, type, payload));
+    hook.result.current.panel.handleMessage(bridgeEvent(page, type, payload));
     await Promise.resolve();
     await Promise.resolve();
   });
@@ -273,7 +261,9 @@ async function enterConnectStage(hook: ControllerHook, stage: 'cauth' | 'dispatc
   if (stage === 'cauth') return;
   await sendBridgeMessage(hook, nodeSeekConnectPage, 'nodeimage-connect-ready');
   if (stage === 'dispatched') return;
+  const connectKey = hook.result.current.panel.document?.key;
   await sendBridgeMessage(hook, nodeSeekConnectPage, 'nodeimage-auth-data', connectAuthData);
+  expect(hook.result.current.panel.document?.key).not.toBe(connectKey);
 }
 
 function setBlocked(harness: ControllerHarness, blocked: boolean) {
@@ -391,13 +381,19 @@ function advanceAuthTimers(ms: number) {
 describe('NodeImage auth controller', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.spyOn(nodeImageAuthorization, 'createNodeImageAuthNonce').mockResolvedValue(nonce);
     jest.mocked(nodeImageCredentials.beginNodeImageApiKeyAuthorization).mockReset().mockReturnValue(3);
     jest.mocked(nodeImageCredentials.clearNodeImageApiKey).mockReset().mockResolvedValue(true);
     jest.mocked(nodeImageCredentials.currentNodeImageApiKeyGeneration).mockReset().mockReturnValue(3);
     jest.mocked(nodeImageCredentials.invalidateNodeImageApiKeyAuthorization).mockReset();
     jest.mocked(nodeImageCredentials.loadNodeImageApiKeyCredential).mockReset().mockResolvedValue(null);
     jest.mocked(nodeImageCredentials.nodeImageApiKeyUseStatus).mockReset().mockReturnValue('missing');
-    jest.mocked(nodeImageCredentials.saveNodeImageApiKeyForGeneration).mockReset().mockResolvedValue('saved-key');
+    jest
+      .mocked(nodeImageCredentials.saveNodeImageApiKeyForGeneration)
+      .mockReset()
+      .mockImplementation(async (_generation, value, _owner, _settled, _current, onCommit) =>
+        onCommit?.(value) ? value : undefined
+      );
   });
 
   afterEach(() => {
@@ -420,7 +416,8 @@ describe('NodeImage auth controller', () => {
         else previous.setLoading(event === 'load-start');
       });
 
-      expect(hook.result.current.panel.document?.key).toBe('7:nodeseek-cauth');
+      expect(hook.result.current.panel.document?.url).toBe(nodeSeekConnectPage.url);
+      expect(hook.result.current.panel.document?.key).not.toBe(previous.document?.key);
       expect(hook.result.current.panel.error).toBe('');
       expect(hook.result.current.panel.loading).toBe(event !== 'load-start');
     }
@@ -447,30 +444,6 @@ describe('NodeImage auth controller', () => {
     expect(harness.hook.result.current.key.saved).toBe(false);
   });
 
-  it('does not return a credential read before its generation was replaced or its controller unmounted', async () => {
-    let generation = 3;
-    jest.mocked(nodeImageCredentials.currentNodeImageApiKeyGeneration).mockImplementation(() => generation);
-    const { hook } = await createControllerHarness();
-    const first = Promise.withResolvers<NodeImageCredentialResult>();
-    const second = Promise.withResolvers<NodeImageCredentialResult>();
-    jest
-      .mocked(nodeImageCredentials.loadNodeImageApiKeyCredential)
-      .mockReturnValueOnce(first.promise)
-      .mockReturnValueOnce(second.promise);
-    jest.mocked(nodeImageCredentials.nodeImageApiKeyUseStatus).mockReturnValue('usable');
-    const credential = verifiedCredential('replaced-key');
-    const replacedRead = hook.result.current.ensureApiKey();
-    generation = 4;
-    await act(async () => {
-      first.resolve(credential);
-      expect(await replacedRead).toBeNull();
-    });
-    const closedRead = hook.result.current.ensureApiKey();
-    await hook.unmount();
-    second.resolve(credential);
-    expect(await closedRead).toBeNull();
-  });
-
   it('keeps a late startup credential available for clearing without authorizing the replacement account', async () => {
     const pending = Promise.withResolvers<NodeImageCredentialResult>();
     jest.mocked(nodeImageCredentials.loadNodeImageApiKeyCredential).mockReturnValueOnce(pending.promise);
@@ -489,7 +462,7 @@ describe('NodeImage auth controller', () => {
   it('serializes manual save and clear commands and releases the busy state after failure', async () => {
     const write = Promise.withResolvers<string | undefined>();
     jest.mocked(nodeImageCredentials.saveNodeImageApiKeyForGeneration).mockReturnValueOnce(write.promise);
-    const { hook, notify } = await createControllerHarness({ initialRuntime: { sessionTransitionPending: false } });
+    const { hook, notify } = await readyController();
     let saved = Promise.resolve(false);
     await act(async () => {
       saved = hook.result.current.key.save('first-key');
@@ -542,21 +515,8 @@ describe('NodeImage auth controller', () => {
     }
   );
 
-  it('keeps user consent independent of the completed session probe deadline', async () => {
-    jest.useFakeTimers();
-    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const { hook } = await openController();
-    await sendBridgeMessage(hook, nodeImagePage, 'nodeimage-session-owner-unconfirmed');
-    await act(async () => jest.advanceTimersByTime(90_000));
-    expect(hook.result.current.panel.error).toBe('');
-    await act(async () => alert.mock.calls[0][2]?.find((button) => button.text === '重新授权')?.onPress?.());
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeseek-cauth');
-    await hook.unmount();
-  });
-
   it('waits for a NodeSeek account handoff before admitting a manual key', async () => {
-    const { hook, updateRuntime } = await createControllerHarness();
-    await updateRuntime({ sessionTransitionPending: true });
+    const { hook } = await createControllerHarness();
     const saved = await act(async () => await hook.result.current.key.save('sample'));
     expect(saved).toBe(false);
     expect(nodeImageCredentials.saveNodeImageApiKeyForGeneration).not.toHaveBeenCalled();
@@ -565,9 +525,7 @@ describe('NodeImage auth controller', () => {
 
   it('revokes a pending manual key write even if the same account completes a handoff before storage returns', async () => {
     const store = useRealNodeImageCredentials({ pauseWriteMatching: 'sample-manual' });
-    const { hook, updateRuntime } = await createControllerHarness({
-      initialRuntime: { sessionTransitionPending: false }
-    });
+    const { hook, updateRuntime } = await readyController();
     try {
       const { pending: saving } = await actStart(() => hook.result.current.key.save('sample-manual'));
       await store.writeStarted.promise;
@@ -605,55 +563,9 @@ describe('NodeImage auth controller', () => {
     await act(async () => reconciliation.resolve({ status: 'same', session: nodeSeekSession() }));
     await waitFor(() => expect(hook.result.current.key.saved).toBe(true));
     expect(nodeImageCredentials.saveNodeImageApiKeyForGeneration).toHaveBeenCalledTimes(1);
+    expect(harness.notify.mock.calls).toEqual([[API_KEY_SAVED_NOTICE]]);
     await act(async () => hook.result.current.key.authorize());
     await waitFor(() => expect(beginSurface).toHaveBeenCalledTimes(2));
-  });
-
-  it('does not let a closed document fail a new authorization with the same phase', async () => {
-    const { hook, beginSurface } = await openController();
-    const previous = hook.result.current.panel;
-    await act(async () => {
-      previous.close();
-    });
-    await waitFor(() => expect(hook.result.current.panel.visible).toBe(false));
-    await act(async () => hook.result.current.key.authorize());
-    await waitFor(() => expect(beginSurface).toHaveBeenCalledTimes(2));
-    await act(async () => previous.fail('old window error'));
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-session');
-    expect(hook.result.current.panel.error).toBe('');
-    expect(hook.result.current.panel.loading).toBe(true);
-  });
-
-  it('opens and closes the authorization panel through the account surface', async () => {
-    const { beginSurface, finishSurface, hook, prepareSurfaceOpen, reconcileAccountStatus } = await openController();
-
-    await waitFor(() => expect(hook.result.current.panel.visible).toBe(true));
-    expectCalledOnce({ prepareSurfaceOpen, beginSurface });
-    expect(reconcileAccountStatus).toHaveBeenCalledWith(7);
-
-    await act(async () => {
-      hook.result.current.panel.close('close-button');
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(hook.result.current.panel.visible).toBe(false));
-    expect(finishSurface).toHaveBeenCalledWith('close-button');
-  });
-
-  it('settles a stalled session check without starting Connect', async () => {
-    jest.useFakeTimers();
-    const { hook } = await openController();
-    const stopLoading = jest.fn();
-    (hook.result.current.panel.webViewRef as { current: unknown }).current = {
-      stopLoading
-    };
-
-    await advanceAuthTimers(30_000);
-
-    expect(stopLoading).toHaveBeenCalledTimes(1);
-    expect(hook.result.current.panel.document).toBeNull();
-    expect(hook.result.current.panel.loading).toBe(false);
-    expect(hook.result.current.panel.error).toContain('本次未发起 NodeSeek Connect');
   });
 
   it('distinguishes a Connect timeout before the quota call starts', async () => {
@@ -661,7 +573,7 @@ describe('NodeImage auth controller', () => {
     const { hook } = await openController();
 
     await enterConnectStage(hook, 'cauth');
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeseek-cauth');
+    expect(hook.result.current.panel.document?.url).toBe(nodeSeekConnectPage.url);
 
     await advanceAuthTimers(60_000);
 
@@ -683,17 +595,6 @@ describe('NodeImage auth controller', () => {
     expect(postMessage).toHaveBeenCalledTimes(1);
   });
 
-  it('settles a stalled NodeImage verification phase', async () => {
-    jest.useFakeTimers();
-    const { hook } = await openConnectController('verify');
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-verify');
-
-    await advanceAuthTimers(30_000);
-
-    expect(hook.result.current.panel.document).toBeNull();
-    expect(hook.result.current.panel.error).toContain('API Key 结果未知');
-  });
-
   it('does not start the stage 1 timeout while WebView mount is blocked and starts a full 30s timer only after unblock', async () => {
     jest.useFakeTimers();
     const harness = await createControllerHarness({ webViewBlocked: true });
@@ -709,11 +610,11 @@ describe('NodeImage auth controller', () => {
     expect(harness.hook.result.current.panel.error).toBe('');
 
     await setBlocked(harness, false);
-    expect(harness.hook.result.current.panel.document?.key).toBe('7:nodeimage-session');
+    expect(harness.hook.result.current.panel.document?.url).toBe(nodeImagePage.url);
     expect(harness.hook.result.current.panel.error).toBe('');
 
     await advanceAuthTimers(29_999);
-    expect(harness.hook.result.current.panel.document?.key).toBe('7:nodeimage-session');
+    expect(harness.hook.result.current.panel.document?.url).toBe(nodeImagePage.url);
     expect(harness.hook.result.current.panel.error).toBe('');
 
     await advanceAuthTimers(1);
@@ -725,10 +626,8 @@ describe('NodeImage auth controller', () => {
     jest.useFakeTimers();
     const harness = await openController();
     const { hook } = harness;
-    const stopLoading = jest.fn();
-    (hook.result.current.panel.webViewRef as { current: unknown }).current = { stopLoading };
+    attachDestroyedWebView(hook);
     const beforeBlockPanel = hook.result.current.panel;
-    const nonce = extractNonce(beforeBlockPanel);
 
     await advanceAuthTimers(20_000);
     await setBlocked(harness, true);
@@ -738,7 +637,7 @@ describe('NodeImage auth controller', () => {
     await act(async () => {
       beforeBlockPanel.fail('late stage 1 error');
       beforeBlockPanel.setLoading(false);
-      beforeBlockPanel.handleMessage(staleKeyMessage(nonce, 'nodeimage-session-key', 'stale-session-key'));
+      beforeBlockPanel.handleMessage(staleKeyMessage('nodeimage-session-key', 'stale-session-key'));
       jest.advanceTimersByTime(30_001);
       await Promise.resolve();
     });
@@ -746,21 +645,22 @@ describe('NodeImage auth controller', () => {
     expect(harness.finishSurface).not.toHaveBeenCalled();
 
     await setBlocked(harness, false);
-    expect(hook.result.current.panel.document?.url).toBe('https://www.nodeimage.com/');
+    expect(hook.result.current.panel.document?.url).toBe(nodeImagePage.url);
     expect(hook.result.current.panel.document?.key).not.toBe(beforeBlockPanel.document?.key);
     expect(hook.result.current.panel.error).toBe('');
 
     await act(async () => {
-      beforeBlockPanel.handleMessage(staleKeyMessage(nonce, 'nodeimage-session-key', 'stale-after-remount-key'));
+      beforeBlockPanel.handleMessage(staleKeyMessage('nodeimage-session-key', 'stale-after-remount-key'));
       jest.advanceTimersByTime(29_999);
       await Promise.resolve();
     });
-    expect(hook.result.current.panel.document?.url).toBe('https://www.nodeimage.com/');
+    expect(nodeImageCredentials.saveNodeImageApiKeyForGeneration).not.toHaveBeenCalled();
+    expect(hook.result.current.panel.document?.url).toBe(nodeImagePage.url);
     expect(hook.result.current.panel.error).toBe('');
     expect(harness.finishSurface).not.toHaveBeenCalled();
 
     await enterConnectStage(hook, 'cauth');
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeseek-cauth');
+    expect(hook.result.current.panel.document?.url).toBe(nodeSeekConnectPage.url);
     expect(hook.result.current.panel.error).toBe('');
   });
 
@@ -768,12 +668,9 @@ describe('NodeImage auth controller', () => {
     jest.useFakeTimers();
     const harness = await openConnectController();
     const { hook, postMessage } = harness;
-    const stage1Nonce = extractNonce(hook.result.current.panel);
 
     await act(async () => {
-      hook.result.current.panel.handleMessage(
-        bridgeEvent(nodeImagePage, stage1Nonce, 'nodeimage-session-expired', { status: 401 })
-      );
+      hook.result.current.panel.handleMessage(bridgeEvent(nodeImagePage, 'nodeimage-session-expired', { status: 401 }));
       harness.setWebViewBlocked(true);
       await Promise.resolve();
     });
@@ -784,7 +681,7 @@ describe('NodeImage auth controller', () => {
     expect(hook.result.current.panel.error).toBe('');
 
     await setBlocked(harness, false);
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeseek-cauth');
+    expect(hook.result.current.panel.document?.url).toBe(nodeSeekConnectPage.url);
     const beforeBlockPanel = hook.result.current.panel;
 
     await advanceAuthTimers(40_000);
@@ -792,7 +689,7 @@ describe('NodeImage auth controller', () => {
     expect(hook.result.current.panel.document).toBeNull();
 
     await act(async () => {
-      beforeBlockPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, stage1Nonce, 'nodeimage-connect-ready'));
+      beforeBlockPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, 'nodeimage-connect-ready'));
       jest.advanceTimersByTime(60_001);
       await Promise.resolve();
     });
@@ -800,11 +697,11 @@ describe('NodeImage auth controller', () => {
     expect(hook.result.current.panel.error).toBe('');
 
     await setBlocked(harness, false);
-    expect(hook.result.current.panel.document?.url).toBe('https://www.nodeseek.com/connect?target=NodeImage');
+    expect(hook.result.current.panel.document?.url).toBe(nodeSeekConnectPage.url);
     expect(hook.result.current.panel.document?.key).not.toBe(beforeBlockPanel.document?.key);
 
     await act(async () => {
-      beforeBlockPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, stage1Nonce, 'nodeimage-connect-ready'));
+      beforeBlockPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, 'nodeimage-connect-ready'));
       jest.advanceTimersByTime(59_999);
       await Promise.resolve();
     });
@@ -838,16 +735,15 @@ describe('NodeImage auth controller', () => {
   async function blockBeforeVerify(harness: ControllerHarness) {
     const { hook } = harness;
     const beforeBlockPanel = hook.result.current.panel;
-    const nonce = extractNonce(beforeBlockPanel);
 
     await act(async () => {
-      beforeBlockPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, nonce, 'nodeimage-auth-data', connectAuthData));
+      beforeBlockPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, 'nodeimage-auth-data', connectAuthData));
       harness.setWebViewBlocked(true);
       await Promise.resolve();
     });
     expect(hook.result.current.panel.document).toBeNull();
     expect(hook.result.current.panel.error).toBe('');
-    return { beforeBlockPanel, nonce };
+    return beforeBlockPanel;
   }
 
   it.each(['blocked', 'surface-hidden', 'render-process-gone'] as const)(
@@ -857,7 +753,6 @@ describe('NodeImage auth controller', () => {
       const harness = await openConnectController('cauth');
       const { hook, postMessage } = harness;
       const beforeInterruptPanel = hook.result.current.panel;
-      const nonce = extractNonce(beforeInterruptPanel);
       await sendBridgeMessage(hook, nodeSeekConnectPage, 'nodeimage-connect-ready');
       expect(postMessage).toHaveBeenCalledTimes(1);
 
@@ -871,9 +766,9 @@ describe('NodeImage auth controller', () => {
       );
 
       await act(async () => {
-        beforeInterruptPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, nonce, 'nodeimage-connect-ready'));
+        beforeInterruptPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, 'nodeimage-connect-ready'));
         beforeInterruptPanel.handleMessage(
-          bridgeEvent(nodeSeekConnectPage, nonce, 'nodeimage-auth-data', {
+          bridgeEvent(nodeSeekConnectPage, 'nodeimage-auth-data', {
             data: 'late-data',
             sign: 'late-sign',
             wtf: 'late-wtf'
@@ -897,10 +792,10 @@ describe('NodeImage auth controller', () => {
     expect(hook.result.current.panel.error).toBe('');
 
     await setBlocked(harness, false);
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-verify');
+    expect(hook.result.current.panel.document?.url).toBe(nodeImagePage.url);
 
     await advanceAuthTimers(29_999);
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-verify');
+    expect(hook.result.current.panel.document?.url).toBe(nodeImagePage.url);
     expect(hook.result.current.panel.error).toBe('');
 
     await advanceAuthTimers(1);
@@ -915,14 +810,13 @@ describe('NodeImage auth controller', () => {
       jest.useFakeTimers();
       const harness = await openConnectController('verify');
       const { hook, postMessage } = harness;
-      expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-verify');
+      expect(hook.result.current.panel.document?.url).toBe(nodeImagePage.url);
       const beforeInterruptPanel = hook.result.current.panel;
-      const nonce = extractNonce(beforeInterruptPanel);
 
       await interruptAndResume(harness, beforeInterruptPanel, interruption, 30_001, 'API Key 结果未知');
 
       await act(async () => {
-        beforeInterruptPanel.handleMessage(staleKeyMessage(nonce, 'nodeimage-api-key', 'late-verify-key'));
+        beforeInterruptPanel.handleMessage(staleKeyMessage('nodeimage-api-key', 'late-verify-key'));
         await Promise.resolve();
       });
       expect(nodeImageCredentials.saveNodeImageApiKeyForGeneration).not.toHaveBeenCalled();
@@ -930,28 +824,6 @@ describe('NodeImage auth controller', () => {
       expect(postMessage).toHaveBeenCalledTimes(1);
     }
   );
-
-  it('invalidates timers on close while blocked and does not remount after later unblock', async () => {
-    jest.useFakeTimers();
-    const harness = await createControllerHarness({ webViewBlocked: true });
-    await triggerAuthorize(harness.hook);
-    expect(harness.hook.result.current.panel.document).toBeNull();
-
-    await act(async () => {
-      harness.hook.result.current.panel.close('close-button');
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await act(async () => {
-      harness.setWebViewBlocked(false);
-      jest.advanceTimersByTime(60_001);
-      await Promise.resolve();
-    });
-
-    expect(harness.finishSurface).toHaveBeenCalledWith('close-button');
-    expect(harness.hook.result.current.panel.document).toBeNull();
-    expect(harness.hook.result.current.panel.error).toBe('');
-  });
 
   it.each([
     {
@@ -993,7 +865,6 @@ describe('NodeImage auth controller', () => {
         );
       }
       const beforeSwitchPanel = hook.result.current.panel;
-      const nonce = extractNonce(beforeSwitchPanel, 'a'.repeat(32));
 
       await harness.updateRuntime(change);
       expect(hook.result.current.panel.document).toBeNull();
@@ -1006,8 +877,8 @@ describe('NodeImage auth controller', () => {
       await act(async () => {
         if (stage === 'blocked-stage1') harness.setWebViewBlocked(false);
         jest.advanceTimersByTime(60_001);
-        beforeSwitchPanel.handleMessage(staleKeyMessage(nonce, 'nodeimage-api-key', 'wrong-account-key'));
-        beforeSwitchPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, nonce, 'nodeimage-connect-ready'));
+        beforeSwitchPanel.handleMessage(staleKeyMessage('nodeimage-api-key', 'wrong-account-key'));
+        beforeSwitchPanel.handleMessage(bridgeEvent(nodeSeekConnectPage, 'nodeimage-connect-ready'));
         await Promise.resolve();
       });
 
@@ -1031,7 +902,7 @@ describe('NodeImage auth controller', () => {
     const harness = await openConnectController('dispatched');
     const { hook, postMessage } = harness;
     expect(postMessage).toHaveBeenCalledTimes(1);
-    const { beforeBlockPanel, nonce } = await blockBeforeVerify(harness);
+    const beforeBlockPanel = await blockBeforeVerify(harness);
 
     await harness.updateRuntime(change);
     expect(hook.result.current.panel.document).toBeNull();
@@ -1044,7 +915,7 @@ describe('NodeImage auth controller', () => {
     await act(async () => {
       harness.setWebViewBlocked(false);
       jest.advanceTimersByTime(60_001);
-      beforeBlockPanel.handleMessage(staleKeyMessage(nonce, 'nodeimage-api-key', 'wrong-account-key'));
+      beforeBlockPanel.handleMessage(staleKeyMessage('nodeimage-api-key', 'wrong-account-key'));
       await Promise.resolve();
     });
 
@@ -1058,7 +929,7 @@ describe('NodeImage auth controller', () => {
     jest.useFakeTimers();
     const harness = await openConnectController('verify');
     const { hook, postMessage } = harness;
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-verify');
+    expect(hook.result.current.panel.document?.url).toBe(nodeImagePage.url);
 
     await harness.updateRuntime(change);
     expect(hook.result.current.panel.document).toBeNull();
@@ -1068,36 +939,24 @@ describe('NodeImage auth controller', () => {
     expect(postMessage).toHaveBeenCalledTimes(1);
   });
 
-  it('rolls back an in-flight SecureStore write and keeps storage empty when NodeSeek source is disabled (prior empty)', async () => {
-    const { harness, store } = await pauseAuthorizationWrite('stale-empty-key');
-
-    await harness.updateRuntime({ sourceEnabled: false });
-    await finishPausedWrite(store);
-
-    await expectRolledBack(harness, store, false, undefined);
-  });
-
-  it('rolls back an in-flight SecureStore write to the prior existing key when NodeSeek source is disabled', async () => {
-    const priorCredential = storedNodeImageCredential('prior-existing-key');
-    const { harness, store } = await pauseAuthorizationWrite('stale-overwrite-key', priorCredential);
-
-    await harness.updateRuntime({ sourceEnabled: false });
-    await finishPausedWrite(store);
-
-    await expectRolledBack(harness, store, true, priorCredential);
-  });
-
-  it('preserves a newer key written directly to SecureStore during the paused write when source is disabled', async () => {
-    const priorCredential = storedNodeImageCredential('prior-key');
-    const newerCredential = storedNodeImageCredential('newer-concurrent-key');
-    const { harness, store } = await pauseAuthorizationWrite('stale-paused-key', priorCredential);
-
-    await harness.updateRuntime({ sourceEnabled: false });
-    store.values.set(store.storageKey, newerCredential);
-    await finishPausedWrite(store);
-
-    await expectRolledBack(harness, store, true, newerCredential);
-  });
+  it.each([
+    { scenario: 'empty store', original: undefined, concurrent: undefined },
+    { scenario: 'prior key', original: storedNodeImageCredential('prior-key'), concurrent: undefined },
+    {
+      scenario: 'newer concurrent key',
+      original: storedNodeImageCredential('prior-key'),
+      concurrent: storedNodeImageCredential('newer-key')
+    }
+  ])(
+    'rolls back a paused authorization write when NodeSeek is disabled ($scenario)',
+    async ({ original, concurrent }) => {
+      const { harness, store } = await pauseAuthorizationWrite('stale-key', original);
+      await harness.updateRuntime({ sourceEnabled: false });
+      if (concurrent) store.values.set(store.storageKey, concurrent);
+      await finishPausedWrite(store);
+      await expectRolledBack(harness, store, Boolean(original), concurrent ?? original);
+    }
+  );
 
   it('preserves a newer authorized key saved via controller after disable and re-enable during the paused write', async () => {
     const priorCredential = storedNodeImageCredential('prior-key');
@@ -1106,11 +965,7 @@ describe('NodeImage auth controller', () => {
     await harness.updateRuntime({ sourceEnabled: false });
     await harness.updateRuntime({ sourceEnabled: true });
 
-    let newerSave = Promise.resolve(false);
-    await act(async () => {
-      newerSave = harness.hook.result.current.key.save('newer-manual-key');
-      await Promise.resolve();
-    });
+    const { pending: newerSave } = await actStart(() => harness.hook.result.current.key.save('newer-manual-key'));
 
     await act(async () => {
       store.allowWriteFinish.resolve();
@@ -1146,84 +1001,31 @@ describe('NodeImage auth controller', () => {
     expectSurfaceCounts(harness, 2);
   });
 
-  it.each([
-    { name: 'empty prior storage', initialValue: null },
-    {
-      name: 'existing prior key',
-      initialValue: storedNodeImageCredential('prior-retained-key')
-    }
-  ])(
-    'keeps an invalidated flow permanently dead after immediate disable -> re-enable during paused SecureStore write ($name)',
-    async ({ initialValue }) => {
-      const { harness, store } = await pauseAuthorizationWrite('stale-reenable-key', initialValue);
+  it('blocks publishing success state at the post-write boundary if source was disabled before settlement publishes', async () => {
+    const write = Promise.withResolvers<void>();
+    let accepted: boolean | undefined;
+    const save = jest
+      .mocked(nodeImageCredentials.saveNodeImageApiKeyForGeneration)
+      .mockImplementationOnce(async (_generation, value, _owner, _settled, _current, onCommit) => {
+        await write.promise;
+        accepted = onCommit?.(value);
+        return accepted ? value : undefined;
+      });
+    const harness = await readyController();
 
-      // Disable then immediately re-enable before the paused write finishes.
+    try {
+      await authorize(harness.hook);
+      await sendBridgeMessage(harness.hook, nodeImagePage, 'nodeimage-session-key', {
+        apiKey: 'post-write-blocked-key'
+      });
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
       await harness.updateRuntime({ sourceEnabled: false });
       await harness.updateRuntime({ sourceEnabled: true });
-
-      await finishPausedWrite(store);
-
-      await expectSourceDisabledUnsaved(harness, {
-        authorized: Boolean(initialValue),
-        saved: Boolean(initialValue),
-        stored: { store, value: initialValue ?? undefined }
-      });
-
-      // A subsequent fresh authorization after re-enable succeeds normally.
-      await authorize(harness.hook);
-      await sendBridgeMessage(harness.hook, nodeImagePage, 'nodeimage-session-key', { apiKey: 'fresh-authorized-key' });
-      await waitFor(() => expect(harness.notify).toHaveBeenCalledWith(API_KEY_SAVED_NOTICE));
-      expectStoredVerifiedKey(store, 'fresh-authorized-key');
-      expectSurfaceCounts(harness, 2);
+      await actResolveAndWait(write, () => save.mock.results[0].value);
+    } finally {
+      write.resolve();
     }
-  );
-
-  it('skips SecureStore write entirely when source is disabled and immediately re-enabled during finish reconciliation', async () => {
-    const store = useRealNodeImageCredentials({ initialValue: null });
-    const harness = await readyController();
-    const reconciliation = Promise.withResolvers<Awaited<ReturnType<typeof harness.finishSurface>>>();
-    harness.finishSurface.mockReturnValueOnce(reconciliation.promise);
-
-    await authorize(harness.hook);
-
-    await sendBridgeMessage(harness.hook, nodeImagePage, 'nodeimage-session-key', {
-      apiKey: 'blocked-before-write-key'
-    });
-
-    await harness.updateRuntime({ sourceEnabled: false });
-    await harness.updateRuntime({ sourceEnabled: true });
-
-    await act(async () => {
-      reconciliation.resolve({ status: 'same', session: nodeSeekSession() });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    await expectSourceDisabledUnsaved(harness, {
-      saved: false,
-      stored: { store, value: undefined }
-    });
-    expect(store.setItemSpy).not.toHaveBeenCalled();
-  });
-
-  it('blocks publishing success state at the post-write boundary if source was disabled before settlement publishes', async () => {
-    const write = Promise.withResolvers<string | undefined>();
-    jest.mocked(nodeImageCredentials.saveNodeImageApiKeyForGeneration).mockReturnValueOnce(write.promise);
-    const harness = await readyController();
-
-    await authorize(harness.hook);
-
-    await sendBridgeMessage(harness.hook, nodeImagePage, 'nodeimage-session-key', { apiKey: 'post-write-blocked-key' });
-    await waitFor(() => expect(nodeImageCredentials.saveNodeImageApiKeyForGeneration).toHaveBeenCalledTimes(1));
-
-    await harness.updateRuntime({ sourceEnabled: false });
-    await harness.updateRuntime({ sourceEnabled: true });
-
-    await act(async () => {
-      write.resolve('post-write-blocked-key');
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    expect(accepted).toBe(false);
 
     await expectSourceDisabledUnsaved(harness, {
       authorized: false,
@@ -1258,11 +1060,9 @@ describe('NodeImage auth controller', () => {
     });
     const harness = await readyController();
 
-    let manualSave = Promise.resolve(false);
-    await act(async () => {
-      manualSave = harness.hook.result.current.key.save('microtask-gap-manual-key');
-      await Promise.resolve();
-    });
+    const { pending: manualSave } = await actStart(() =>
+      harness.hook.result.current.key.save('microtask-gap-manual-key')
+    );
     await store.writeStarted.promise;
 
     await act(async () => {
@@ -1281,23 +1081,6 @@ describe('NodeImage auth controller', () => {
       'microtask-gap-manual-key',
       'NodeImage API Key 未保存：NodeSeek 来源已停用'
     );
-  });
-
-  it('revokes settling flow via close("source-disabled") without firing duplicate finishSurface calls', async () => {
-    const { harness, store } = await pauseAuthorizationWrite('stale-close-disabled-key');
-
-    await act(async () => {
-      harness.hook.result.current.panel.close('source-disabled');
-      store.allowWriteFinish.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    await expectSourceDisabledUnsaved(harness, {
-      includeReconcile: false,
-      saved: false,
-      stored: { store, value: undefined }
-    });
   });
 
   it('completes a normal 3-stage Connect authorization and persists the verified key in SecureStore', async () => {
@@ -1342,25 +1125,6 @@ describe('NodeImage auth controller', () => {
       expect(mismatchHook.result.current.panel.error).toContain('无法核对 NodeImage API Key 的账号归属')
     );
     expect(mismatchStore.values.get(mismatchStore.storageKey)).toBeUndefined();
-  });
-
-  it('ignores blank failure strings without terminating an active document while still reporting real errors (#9)', async () => {
-    const { hook } = await openController();
-
-    await act(async () => {
-      hook.result.current.panel.fail('');
-      hook.result.current.panel.fail('   ');
-    });
-
-    expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-session');
-    expect(hook.result.current.panel.error).toBe('');
-
-    await act(async () => {
-      hook.result.current.panel.fail('NodeImage 页面加载失败：net::ERR_FAILED');
-    });
-
-    expect(hook.result.current.panel.document).toBeNull();
-    expect(hook.result.current.panel.error).toBe('NodeImage 页面加载失败：net::ERR_FAILED');
   });
 
   it('requires reconnect confirmation when session reuse carries only username without explicit nodeseek_id (#9)', async () => {

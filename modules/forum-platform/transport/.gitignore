@@ -1,0 +1,7 @@
+*.a
+*.aar
+*.class
+*.jar
+*.o
+*.so
+build/

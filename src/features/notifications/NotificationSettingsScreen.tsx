@@ -2,7 +2,7 @@ import { AppSwitch as Switch } from '@/ui/controls/InputControls';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { ScrollView, Text, View } from 'react-native';
 import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
-import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import { accountCheck, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { NotificationPermissionState } from './notificationBootstrap';
 import type { NotificationState } from '@/platform/notifications/notificationStore';
 import { AppButton } from '@/ui/controls/ButtonControls';
@@ -10,11 +10,9 @@ import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createNotificationStyles } from './styles';
 
 function sourceSettingStatus(source: NotificationSource, sessions: SiteSessionViewModels) {
-  if (sessions[source].identityTrust === 'unknown') {
-    return '账号状态暂不可确认';
-  }
-  if (!sessions[source].isLoggedIn || sessions[source].identityTrust !== 'confirmed') return '未登录';
-  return '';
+  const session = sessions[source];
+  if (accountCheck(session).required) return '账号状态暂不可确认';
+  return session.hasConfirmedAccount ? '' : '未登录';
 }
 
 export function NotificationSettingsScreen({
@@ -114,17 +112,10 @@ export function NotificationSettingsScreen({
           {requestPermission ?? <AppButton label="打开系统设置" onPress={onOpenSystemSettings} />}
         </View>
       ) : null}
-      {state.globalEnabled && permission === 'unavailable' && !initializationError ? (
-        <View style={styles.permissionBox} accessibilityLiveRegion="polite">
-          <Text style={styles.stateTitle}>系统通知权限读取失败</Text>
-          <Text style={styles.stateText}>站内消息仍可使用；权限确认前不会注册后台检查，也不会显示 Android 通知。</Text>
-          {requestPermission}
-          {retryInitialization}
-        </View>
-      ) : null}
       {backgroundError ? (
         <View style={styles.permissionBox} accessibilityLiveRegion="polite">
-          <Text style={styles.errorText}>后台任务设置失败：{backgroundError}</Text>
+          <Text style={styles.errorText}>{backgroundError}</Text>
+          {!initializationError ? retryInitialization : null}
         </View>
       ) : null}
     </ScrollView>

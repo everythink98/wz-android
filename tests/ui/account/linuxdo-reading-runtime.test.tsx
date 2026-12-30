@@ -45,8 +45,6 @@ function readingHarness(fetcher: Fetcher, strict = false) {
     return null;
   }
   return {
-    root,
-    snapshot,
     onSessionExpired,
     requestAccountRecheck,
     requestVerification,
@@ -131,6 +129,7 @@ describe('LinuxDo reading runtime owned lifetime', () => {
       await view.render({ appActive: false });
       expect(view.runtime()).toBe(runtime);
       await advance(2000);
+      expect(runtime.state()['12'].readPosts[2]).toBeUndefined();
       await view.render();
       expect(view.runtime()).toBe(runtime);
       await advance(1000);
@@ -140,6 +139,7 @@ describe('LinuxDo reading runtime owned lifetime', () => {
       const replacement = view.runtime();
       expect(replacement).not.toBe(runtime);
       expect(new Set(view.committedFor(client))).toEqual(new Set([replacement]));
+      const beforeNext = fetcher.mock.calls.length;
       session.visible([3]);
       const next = replacement.begin('12');
       next.visible([4]);
@@ -148,6 +148,15 @@ describe('LinuxDo reading runtime owned lifetime', () => {
       expect(replacement.state()['12'].readPosts[3]).toBeUndefined();
       expect(replacement.state()['12'].readPosts[4]).toBe(true);
       next.end();
+      await advance(5000);
+      expect(runtime.state()['12']?.readPosts[3]).toBeUndefined();
+      const sentFloors = fetcher.mock.calls
+        .slice(beforeNext)
+        .filter(([url]) => url.endsWith('/topics/timings'))
+        .flatMap(([, init]) =>
+          [...new URLSearchParams(init?.body as string).keys()].filter((key) => key.startsWith('timings['))
+        );
+      expect(sentFloors).toEqual(['timings[4]']);
     } finally {
       await view.unmount();
       jest.useRealTimers();

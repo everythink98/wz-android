@@ -5,7 +5,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { projectRootFromScript } from './adb-runtime.mjs';
-import { installDeviceApk } from './device-apk-install.mjs';
+import { installCheckedDeviceApk } from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
 import { pollDeviceProofReceipt, readAndroidSdkVersion } from './device-proof-runtime.mjs';
 import { proofDeviceForSerial } from './review-proof-checkpoint.mjs';
@@ -35,9 +35,8 @@ if ([values['journal-only'], values['sidecar-only'], values['seed-only']].filter
   throw new Error('Choose --journal-only, --sidecar-only or --seed-only');
 if (values['seed-only'] && !['ordinary', 'supported', 'large', 'overbytes'].includes(values['seed-only']))
   throw new Error('Unsupported fixture profile');
-let expectedBuildId =
-  values.apk &&
-  checkAndroidArtifact(root, path.resolve(values.apk), { entry: 'dev/reader-storage-proof/index.tsx' }).buildId;
+const entry = 'dev/reader-storage-proof/index.tsx';
+let artifact = values.apk && checkAndroidArtifact(root, path.resolve(values.apk), { entry });
 const api = readAndroidSdkVersion(serial, { timeout: 60000 });
 const device = proofDeviceForSerial(serial, api);
 const { adb, package: pkg } = device;
@@ -45,14 +44,16 @@ const before = device.identity();
 if (values.build) {
   const build = buildDeviceProof(root, {
     name: 'reader-storage-proof',
-    entryFile: 'dev/reader-storage-proof/index.tsx',
+    entryFile: entry,
     scheme: 'wzreaderproofv2'
   });
   values.apk = build.apk;
-  expectedBuildId = build.buildId;
+  artifact = build.artifact;
   console.log(`Proof APK: ${values.apk}`);
 }
-const installation = values.apk && installDeviceApk({ adb, pkg, apk: path.resolve(values.apk), expected: before });
+let expectedBuildId = artifact?.buildId;
+const installation =
+  values.apk && installCheckedDeviceApk(root, artifact, { adb, pkg, apk: path.resolve(values.apk), expected: before });
 const installedIdentity = device.identity();
 if (!isDeepStrictEqual({ ...installedIdentity, apkSha256: before.apkSha256 }, before))
   throw new Error('Installation identity changed; device changes frozen');

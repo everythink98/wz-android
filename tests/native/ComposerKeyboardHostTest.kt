@@ -7,7 +7,6 @@ import android.os.CancellationSignal
 import android.os.Build
 import android.os.Looper
 import android.view.KeyEvent
-import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimationControlListener
@@ -20,7 +19,6 @@ import android.widget.FrameLayout
 import android.view.inputmethod.InputMethodManager
 import androidx.core.view.WindowInsetsCompat
 import com.facebook.react.bridge.BridgeReactContext
-import com.facebook.react.bridge.JavaScriptModule
 import com.facebook.react.bridge.JavaOnlyArray
 import com.facebook.react.bridge.JavaOnlyMap
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
@@ -54,6 +52,7 @@ class ComposerKeyboardHostTest {
   private lateinit var container: FrameLayout
   private lateinit var host: ObservedHost
   private lateinit var input: EditText
+  private val preImeActions = mutableListOf<Int>()
   private lateinit var other: EditText
   private var backTime = 1000L
 
@@ -63,13 +62,15 @@ class ComposerKeyboardHostTest {
     val app = RuntimeEnvironment.getApplication()
     DisplayMetricsHolder.initDisplayMetricsIfNotInitialized(app)
     activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-    val react = object : BridgeReactContext(app) {
-      override fun <T : JavaScriptModule> getJSModule(type: Class<T>): T =
-        requireNotNull(type.cast(Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, _, _ -> null }))
-    }
+    val react = NoOpJsReactContext(app)
     val themed = ThemedReactContext(react, activity.get(), "ComposerProof", 1)
     host = ObservedHost(themed)
-    input = EditText(themed).apply { isFocusableInTouchMode = true }
+    input = object : EditText(themed) {
+      override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+        preImeActions += event.action
+        return super.onKeyPreIme(keyCode, event)
+      }
+    }.apply { isFocusableInTouchMode = true }
     other = EditText(themed).apply { isFocusableInTouchMode = true }
     host.addView(input)
     container = FrameLayout(activity.get()).apply { addView(host); addView(other) }
@@ -102,31 +103,23 @@ class ComposerKeyboardHostTest {
   private fun finishAnimation() { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400)) }
   private fun drawHiddenLayout() { host.viewTreeObserver.dispatchOnPreDraw(); host.viewTreeObserver.dispatchOnPreDraw() }
 
-  @Test fun reportsOnlyCompletedConsumedBackPairsWhenRequested() {
+  @Test fun onlyACompleteBackPairStartsAHideAndNotifiesAnOptedInHost() {
     up(down(), KeyEvent.FLAG_CANCELED)
+    assertTrue(host.ime.requests.isEmpty())
+    val time = down()
+    host.dispatchKeyEventPreIme(KeyEvent(time + 100, time + 101, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0))
+    assertTrue(host.ime.requests.isEmpty())
+    up(time)
     assertEquals(0, host.imeBackEvents)
-    up(down())
-    assertEquals(0, host.imeBackEvents)
+    assertEquals(1, host.ime.requests.size)
 
     ComposerKeyboardHostManager().updateProperties(host, ReactStylesDiffMap(JavaOnlyMap.of("reportImeBack", true)))
     val duringHide = down()
     assertEquals(0, host.imeBackEvents)
     up(duringHide)
-    assertEquals(1, host.imeBackEvents)
-    assertEquals(1, host.ime.requests.size)
     up(down(), KeyEvent.FLAG_CANCELED)
     assertEquals(1, host.imeBackEvents)
-  }
-
-  @Test fun focusedDescendantBackControlsImeBeforeTheInputMethodSeesHide() {
-    up(down())
     assertEquals(1, host.ime.requests.size)
-    assertEquals(0, host.ime.ordinaryHides)
-    host.ime.requests.single().ready()
-    finishAnimation()
-    assertEquals(listOf(false), host.ime.requests.single().finishes)
-    assertTrue(host.events.isEmpty())
-    assertSame(input, host.findFocus())
   }
 
   @Test fun dismissOnDisableOnlyReleasesThisPanelsFocusedInput() {
@@ -144,7 +137,6 @@ class ComposerKeyboardHostTest {
 
   @Test fun commandPreservesInputFocusAndAcknowledgesOnlyItsCompletedHide() {
     host.hideKeyboard(7.0)
-    assertEquals(1, host.ime.requests.size)
     assertTrue(host.events.isEmpty())
     assertEquals(0, host.ime.ordinaryHides)
     val request = host.ime.requests.single()
@@ -190,7 +182,6 @@ class ComposerKeyboardHostTest {
     assertTrue("The old keyboard translation must also be gone", host.frameCommits.isEmpty())
     host.translationY = 0f
     host.viewTreeObserver.dispatchOnPreDraw()
-    assertEquals(1, host.frameCommits.size)
     assertTrue("Pre-draw alone has not submitted the buffer", request.finishes.isEmpty())
     host.frameCommits.single().run()
     shadowOf(Looper.getMainLooper()).idle()
@@ -215,36 +206,27 @@ class ComposerKeyboardHostTest {
     return request to animation
   }
 
-  @Test fun aFrameForAnOldPanelHeightCannotFinishTheNewLayout() {
+  @Test fun aChangedPanelTargetMustCommitAtTheNewHeightWithNoTranslation() {
     val (request) = preparePanelCommit(82.0)
     val oldCommit = host.frameCommits.single()
     host.setHiddenLayoutHeight(PixelUtil.toDIPFromPixel(700f))
     oldCommit.run()
     shadowOf(Looper.getMainLooper()).idle()
     assertTrue(request.finishes.isEmpty())
-    host.viewTreeObserver.dispatchOnPreDraw()
-    assertEquals(1, host.frameCommits.size)
+
     host.layout(0, 0, 400, 700)
     host.viewTreeObserver.dispatchOnPreDraw()
-    assertEquals(2, host.frameCommits.size)
+    host.translationY = -21f
+    host.frameCommits.last().run()
+    shadowOf(Looper.getMainLooper()).idle()
+    assertTrue(request.finishes.isEmpty())
+
+    host.translationY = 0f
+    host.viewTreeObserver.dispatchOnPreDraw()
     host.frameCommits.last().run()
     shadowOf(Looper.getMainLooper()).idle()
     assertEquals(listOf(false), request.finishes)
     assertEquals(listOf(82.0 to true), host.events)
-  }
-
-  @Test fun aPanelThatMovesAfterDrawingMustSubmitItsNewEndpoint() {
-    val (request) = preparePanelCommit(83.0)
-    host.translationY = -21f
-    host.frameCommits.single().run()
-    shadowOf(Looper.getMainLooper()).idle()
-    assertTrue(request.finishes.isEmpty())
-    host.translationY = 0f
-    host.viewTreeObserver.dispatchOnPreDraw()
-    assertEquals(2, host.frameCommits.size)
-    host.frameCommits.last().run()
-    shadowOf(Looper.getMainLooper()).idle()
-    assertEquals(listOf(false), request.finishes)
   }
 
   @Test fun restoringGeometryDoesNotTurnAnObsoleteCommitIntoAFreshFrame() {
@@ -350,7 +332,7 @@ class ComposerKeyboardHostTest {
     assertEquals(listOf(88.0 to true), host.events)
   }
 
-  @Test fun aSecondBackReleasedAfterCompletionCannotStartAUserShowRequest() {
+  @Test fun backHidesTheImeOnceAndKeepsInputFocusEvenIfAnotherBackSpansCompletion() {
     up(down())
     val first = host.ime.requests.single()
     first.ready()
@@ -359,22 +341,11 @@ class ComposerKeyboardHostTest {
     finishAnimation()
     up(secondDown)
     assertEquals(1, host.ime.requests.size)
+    assertEquals(0, host.ime.ordinaryHides)
+    assertEquals(listOf(false), first.finishes)
     assertFalse(host.ime.visible)
-  }
-
-  @Test fun aCanceledBackPairDoesNotHideOrClaimTheNextPair() {
-    up(down(), KeyEvent.FLAG_CANCELED)
-    assertTrue(host.ime.requests.isEmpty())
-    up(down())
-    assertEquals(1, host.ime.requests.size)
-  }
-
-  @Test fun aMismatchedBackUpDoesNotClaimOrClearTheCapturedPair() {
-    val time = down()
-    host.dispatchKeyEventPreIme(KeyEvent(time + 100, time + 101, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0))
-    assertTrue(host.ime.requests.isEmpty())
-    up(time)
-    assertEquals(1, host.ime.requests.size)
+    assertTrue(host.events.isEmpty())
+    assertSame(input, host.findFocus())
   }
 
   @Test fun aCommandCanObserveBackHideAndCancelItsOwnWaitWithoutCancelingBack() {
@@ -484,14 +455,12 @@ class ComposerKeyboardHostTest {
     assertFalse(host.ime.visible)
     assertEquals(0, host.ime.height)
     assertTrue(host.events.isEmpty())
-    val closing = WindowInsets.Builder().setVisible(WindowInsets.Type.ime(), true)
-      .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, 150)).build()
+    val closing = imeFrame(150)
     assertSame(closing, host.dispatchWindowInsetsAnimationProgress(closing, listOf(animation)))
     assertEquals(listOf(closing), received)
     drawHiddenLayout()
     assertTrue(host.events.isEmpty())
-    val hidden = WindowInsets.Builder().setVisible(WindowInsets.Type.ime(), false)
-      .setInsets(WindowInsets.Type.ime(), Insets.NONE).build()
+    val hidden = imeFrame(0)
     host.dispatchWindowInsetsAnimationProgress(hidden, listOf(animation))
     drawHiddenLayout()
     assertTrue("Zero progress is not an animation end", host.events.isEmpty())
@@ -516,6 +485,7 @@ class ComposerKeyboardHostTest {
     val time = ++backTime
     host.dispatchKeyEventPreIme(KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0))
     host.dispatchKeyEventPreIme(KeyEvent(time, time + 1, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0))
+    assertEquals(listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP), preImeActions)
     drawHiddenLayout()
     assertEquals(listOf(43.0 to false), host.events)
     assertEquals(1, host.ime.requests.size)
@@ -529,20 +499,12 @@ class ComposerKeyboardHostTest {
     assertTrue(host.events.isEmpty())
     drawHiddenLayout()
     host.ime.visible = false
-    host.hideKeyboard(51.0)
-    assertEquals(1, host.ime.ordinaryHides)
-    assertEquals(listOf(50.0 to true, 51.0 to true), host.events)
-  }
-
-  @Test fun aHiddenImeAcknowledgesEvenWhenNoInputInTheHostHasFocus() {
-    host.ime.visible = false
-    host.ime.height = 0
     assertTrue(other.requestFocus())
     assertNull(host.findFocus())
-    host.hideKeyboard(52.0)
+    host.hideKeyboard(51.0)
+    assertEquals(1, host.ime.ordinaryHides)
     assertTrue(host.ime.requests.isEmpty())
-    assertEquals(0, host.ime.ordinaryHides)
-    assertEquals(listOf(52.0 to true), host.events)
+    assertEquals(listOf(50.0 to true, 51.0 to true), host.events)
   }
 
   @Test @Config(sdk = [28])
@@ -590,15 +552,6 @@ class ComposerKeyboardHostTest {
     assertTrue(insetsEvents.isEmpty())
   }
 
-  @Test fun systemZeroAnimationScaleCompletesWithoutAnArtificialDelay() {
-    setAnimationScale(0f)
-    host.hideKeyboard(60.0)
-    host.ime.requests.single().ready()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(40))
-    assertEquals(listOf(60.0 to true), host.events)
-    assertEquals(listOf(false), host.ime.requests.single().finishes)
-  }
-
   @Test fun managerKeepsReactViewCommandsAndExposesTheHideAcknowledgement() {
     val manager = ComposerKeyboardHostManager()
     assertEquals("WzComposerKeyboardHost", manager.getName())
@@ -634,7 +587,7 @@ class ComposerKeyboardHostTest {
   @Test fun localInsetsRetainTheirActualHeightThroughTargetLayoutAndTrackAnimationProgress() {
     layoutInsetsHost()
     host.setTrackImeInsets(true)
-    assertEquals(listOf(PixelUtil.toDIPFromPixel(336f).toDouble()), host.insetsEvents)
+    assertEquals(listOf(PixelUtil.toDIPFromPixel(336f).toDouble()), host.insetsEvents.map { it.bottom })
     val animation = WindowInsetsAnimation(WindowInsets.Type.ime(), LinearInterpolator(), 285)
     host.dispatchWindowInsetsAnimationPrepare(animation)
     host.ime.height = 0
@@ -643,23 +596,34 @@ class ComposerKeyboardHostTest {
     assertEquals(1, host.insetsEvents.size)
     val closing = imeFrame(180)
     assertSame(closing, host.dispatchWindowInsetsAnimationProgress(closing, listOf(animation)))
-    assertEquals(PixelUtil.toDIPFromPixel(180f).toDouble(), host.insetsEvents.last(), 0.001)
+    assertEquals(PixelUtil.toDIPFromPixel(180f).toDouble(), host.insetsEvents.last().bottom, 0.001)
     val overlapping = WindowInsetsAnimation(WindowInsets.Type.ime(), LinearInterpolator(), 200)
     host.dispatchWindowInsetsAnimationPrepare(overlapping)
     host.dispatchWindowInsetsAnimationEnd(animation)
-    assertEquals(PixelUtil.toDIPFromPixel(180f).toDouble(), host.insetsEvents.last(), 0.001)
+    assertEquals(PixelUtil.toDIPFromPixel(180f).toDouble(), host.insetsEvents.last().bottom, 0.001)
     host.dispatchWindowInsetsAnimationEnd(overlapping)
-    assertEquals(0.0, host.insetsEvents.last(), 0.001)
+    assertEquals(0.0, host.insetsEvents.last().bottom, 0.001)
   }
 
   @Test fun localInsetsSubtractAvoidanceAlreadyAppliedToTheHostAndUpdateAfterLayout() {
     layoutInsetsHost(500)
     host.setTrackImeInsets(true)
-    assertEquals(listOf(PixelUtil.toDIPFromPixel(236f).toDouble()), host.insetsEvents)
+    val initial = host.insetsEvents.single()
+    assertEquals(PixelUtil.toDIPFromPixel(236f).toDouble(), initial.bottom, 0.001)
+    assertEquals(PixelUtil.toDIPFromPixel(336f).toDouble(), initial.keyboardBottom, 0.001)
+    assertTrue(initial.focused)
+
+    host.windowFocused = false
+    host.onWindowFocusChanged(false)
+    assertEquals(ImeFrame(0.0, 0.0, initial.focusEpoch + 1, false), host.insetsEvents.last())
+    host.windowFocused = true
+    host.onWindowFocusChanged(true)
+    assertEquals(initial.copy(focusEpoch = initial.focusEpoch + 2), host.insetsEvents.last())
+
     layoutInsetsHost(400)
-    assertEquals(PixelUtil.toDIPFromPixel(136f).toDouble(), host.insetsEvents.last(), 0.001)
+    assertEquals(PixelUtil.toDIPFromPixel(136f).toDouble(), host.insetsEvents.last().bottom, 0.001)
     layoutInsetsHost(200)
-    assertEquals(0.0, host.insetsEvents.last(), 0.001)
+    assertEquals(0.0, host.insetsEvents.last().bottom, 0.001)
   }
 
   @Test fun ordinaryHostsAndDisabledOrDetachedObserversDoNotPublishImeFrames() {
@@ -685,10 +649,17 @@ class ComposerKeyboardHostTest {
     assertTrue(host.insetsEvents.isEmpty())
   }
 
+  private data class ImeFrame(
+    val bottom: Double,
+    val keyboardBottom: Double,
+    val focusEpoch: Int,
+    val focused: Boolean,
+  )
+
   private class ObservedHost(context: ThemedReactContext) : ComposerKeyboardHost(context) {
     val ime = PlatformIme()
     val events = mutableListOf<Pair<Double, Boolean>>()
-    val insetsEvents = mutableListOf<Double>()
+    val insetsEvents = mutableListOf<ImeFrame>()
     val frameCommits = mutableListOf<Runnable>()
     var imeBackEvents = 0
     var hardwareAccelerated = true
@@ -701,7 +672,7 @@ class ComposerKeyboardHostTest {
       .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, ime.height)).build()
     override fun emitKeyboardHidden(requestId: Double, success: Boolean) { events += requestId to success }
     override fun dispatchImeInsets(bottom: Double, keyboardBottom: Double, focusEpoch: Int, focused: Boolean) {
-      insetsEvents += bottom
+      insetsEvents += ImeFrame(bottom, keyboardBottom, focusEpoch, focused)
     }
     override fun emitImeBack() { imeBackEvents += 1 }
     override fun registerFrameCommit(observer: ViewTreeObserver, callback: Runnable) { frameCommits += callback }

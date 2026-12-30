@@ -1,4 +1,4 @@
-import type { ReadingBatch } from '@/platform/query/discourseReadingRuntime';
+import type { ReadingBatch } from './discourseReadingRuntime';
 import { withRequestBeforeSend, type Fetcher, RequestCanceledError } from '@/platform/network/request';
 import { withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';

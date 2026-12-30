@@ -1,4 +1,4 @@
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import type {
   StoreCoupon,
   StoreCouponClaim,
@@ -115,7 +115,7 @@ export function createStoreCollections(
     async coupon(token: string, signal?: AbortSignal) {
       return readCoupon(await request(couponPath(token), { signal }));
     },
-    async claimCoupon(token: string, signal?: AbortSignal) {
+    async claimCoupon(token: string, campaignId: string, signal?: AbortSignal) {
       const path = couponPath(token);
       const status = await systemStatus(signal);
       if (!status.features.couponClaim) throw new StoreError(status.message || '暂时无法领取优惠券', 'MAINTENANCE');
@@ -127,7 +127,7 @@ export function createStoreCollections(
         !normalizeStoreId(data.claim.id) ||
         !read.text(data.claim.status) ||
         !isRecord(data.campaign) ||
-        !normalizeStoreId(data.campaign.id)
+        normalizeStoreId(data.campaign.id) !== campaignId
       ) {
         throw new StoreError('领券结果待核对，请先查看券包', 'INVALID_RESPONSE', 0, true);
       }

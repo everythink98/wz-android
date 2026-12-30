@@ -1,12 +1,14 @@
-import { memo, useCallback, useReducer, type ReactElement, type ReactNode, type Ref } from 'react';
+import { memo, useCallback, type ReactElement, type ReactNode, type Ref } from 'react';
 import { FlatList, Pressable, Text, View, useWindowDimensions } from 'react-native';
-import type { StoreProduct } from '@/domain/store/catalog';
+import { LayoutGrid, List } from 'lucide-react-native';
+import { storeProductPrice, type StoreProduct } from '@/domain/store/catalog';
 import { formatStorePrice } from '@/domain/store/store';
+import { IconButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createCatalogStyles } from './catalogStyles';
 import { useStore } from './StoreContext';
-import { storeListProps, type StoreList } from './storeList';
-import { StoreImage, StoreImageRevision } from './StoreImage';
+import { storeListProps, type StoreList, type StoreRefreshSource } from './storeList';
+import { StoreImage, useStoreImages } from './StoreImage';
 
 export function useCanGrid() {
   const { width, fontScale } = useWindowDimensions();
@@ -14,9 +16,21 @@ export function useCanGrid() {
   return width >= 360 && settings.uiFontScale * fontScale < 1.35;
 }
 
+export function ProductGridToggle({ grid, onToggleGrid }: { grid: boolean; onToggleGrid?: () => void }) {
+  if (!onToggleGrid) return null;
+  return (
+    <IconButton
+      icon={grid ? List : LayoutGrid}
+      iconOnly
+      label={grid ? '切换为单列' : '切换为双列'}
+      onPress={onToggleGrid}
+    />
+  );
+}
+
 const ProductSummary = memo(function ProductSummary({ product, grid }: { product: StoreProduct; grid: boolean }) {
   const { styles } = useReaderThemeStyles(createCatalogStyles);
-  const price = product.finalPrice ?? product.price;
+  const price = storeProductPrice(product);
   const external = product.productType === 'store';
   const stock = external ? undefined : product.availableStock;
   const inventory =
@@ -80,14 +94,13 @@ interface ProductListProps {
   grid?: boolean;
   header?: ReactElement;
   empty: ReactElement;
-  onRefresh?: () => void;
+  onRefresh?: (source: StoreRefreshSource) => void;
   renderAction?: (product: StoreProduct) => ReactNode;
 }
 
 export function ProductList({ ref, list, grid = false, header, empty, onRefresh, renderAction }: ProductListProps) {
   const { open, isCurrent } = useStore();
-  // Appending a page must not retry failed covers or redraw the other visible images.
-  const [imageRevision, retryImages] = useReducer((revision: number) => revision + 1, 0);
+  const { retryImages } = useStoreImages();
   const { styles } = useReaderThemeStyles(createCatalogStyles);
   const { height } = useWindowDimensions();
   // FlatList retains its initial rows. Size this for the viewport, not the page size.
@@ -109,30 +122,28 @@ export function ProductList({ ref, list, grid = false, header, empty, onRefresh,
     ),
     [grid, open, renderAction, styles]
   );
-  function refresh() {
+  function refresh(source: StoreRefreshSource) {
     if (!isCurrent()) return;
     retryImages();
-    onRefresh?.();
+    onRefresh?.(source);
     list.onRefresh();
   }
   return (
-    <StoreImageRevision.Provider value={imageRevision}>
-      <FlatList
-        ref={ref}
-        testID="store-products"
-        key={grid ? 'grid' : 'list'}
-        numColumns={grid ? 2 : 1}
-        style={styles.screen}
-        contentContainerStyle={styles.products}
-        {...storeListProps({ ...list, onRefresh: refresh }, empty, header, 'products')}
-        initialNumToRender={initialRows}
-        maxToRenderPerBatch={initialRows}
-        windowSize={5}
-        keyboardDismissMode="on-drag"
-        keyboardShouldPersistTaps="handled"
-        onEndReachedThreshold={0.4}
-        renderItem={renderItem}
-      />
-    </StoreImageRevision.Provider>
+    <FlatList
+      ref={ref}
+      testID="store-products"
+      key={grid ? 'grid' : 'list'}
+      numColumns={grid ? 2 : 1}
+      style={styles.screen}
+      contentContainerStyle={styles.products}
+      {...storeListProps(list, empty, header, 'products', refresh)}
+      initialNumToRender={initialRows}
+      maxToRenderPerBatch={initialRows}
+      windowSize={5}
+      keyboardDismissMode="on-drag"
+      keyboardShouldPersistTaps="handled"
+      onEndReachedThreshold={0.4}
+      renderItem={renderItem}
+    />
   );
 }

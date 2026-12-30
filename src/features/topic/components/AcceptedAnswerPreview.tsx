@@ -8,6 +8,7 @@ import { quotedPostReferenceKey } from '@/domain/forum/quotedPosts';
 import { type ReaderTheme } from '@/ui/theme/tokens';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
+import { ACCEPTED_ANSWER_QUOTE_LIMIT } from '../model/topicListModel';
 
 export function AcceptedAnswerPreview({
   children,
@@ -19,7 +20,6 @@ export function AcceptedAnswerPreview({
   onExpandedChange,
   onLoad,
   onReadMore,
-  onRevealFull,
   quoteAuthorName,
   reply,
   styles,
@@ -32,9 +32,8 @@ export function AcceptedAnswerPreview({
   fullAnswerVisible: boolean;
   loading: boolean;
   onExpandedChange: (expanded: boolean) => void;
-  onLoad?: () => void;
-  onReadMore?: () => void;
-  onRevealFull?: () => void;
+  onLoad: () => void;
+  onReadMore: () => void;
   quoteAuthorName: (quote: QuotedPostMetadata) => string;
   reply?: Reply;
   styles: TopicStyles;
@@ -81,7 +80,7 @@ export function AcceptedAnswerPreview({
               {quotedPosts.length ? (
                 <View style={styles.topicAcceptedAnswerPreview}>
                   <View style={styles.quoteStack}>
-                    {quotedPosts.slice(0, 3).map((quote, index) => (
+                    {quotedPosts.slice(0, ACCEPTED_ANSWER_QUOTE_LIMIT).map((quote, index) => (
                       <View
                         key={`accepted-quote-${quotedPostReferenceKey(quote.reference)}-${index}`}
                         style={[styles.quoteBox, styles.replyQuoteBox]}
@@ -99,8 +98,10 @@ export function AcceptedAnswerPreview({
                         {quote.preview ? <Text style={styles.quotePreviewText}>{quote.preview}</Text> : null}
                       </View>
                     ))}
-                    {quotedPosts.length > 3 ? (
-                      <Text style={styles.quotePreviewText}>另有 {quotedPosts.length - 3} 条引用</Text>
+                    {quotedPosts.length > ACCEPTED_ANSWER_QUOTE_LIMIT ? (
+                      <Text style={styles.quotePreviewText}>
+                        另有 {quotedPosts.length - ACCEPTED_ANSWER_QUOTE_LIMIT} 条引用
+                      </Text>
                     ) : null}
                   </View>
                 </View>
@@ -115,23 +116,17 @@ export function AcceptedAnswerPreview({
               <Text style={styles.topicAcceptedAnswerTime}>采纳答案位于第 {floor} 楼</Text>
             </View>
           )}
-          {reply && floor && (onReadMore || onRevealFull) && !fullAnswerVisible ? (
+          {reply && floor && !fullAnswerVisible ? (
             <Pressable
               accessibilityLabel={`查看完整解决方案，第 ${floor} 楼`}
               accessibilityRole="button"
               style={styles.topicAcceptedAnswerReadMore}
-              onPress={() => {
-                if (onReadMore) {
-                  onReadMore();
-                } else {
-                  onRevealFull?.();
-                }
-              }}
+              onPress={onReadMore}
             >
               <Text style={styles.topicAcceptedAnswerReadMoreText}>查看完整答案 · #{floor}</Text>
               <ChevronRight color={theme.primary} size={17} strokeWidth={2.2} />
             </Pressable>
-          ) : !reply && onLoad ? (
+          ) : !reply ? (
             <Pressable
               accessibilityLabel={`读取已采纳答案，第 ${floor} 楼`}
               accessibilityRole="button"

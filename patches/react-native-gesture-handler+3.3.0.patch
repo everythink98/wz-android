@@ -98,19 +98,17 @@ index 85e8a61..e156c7a 100644
  
      // ScrollView starts a nested scroll on DOWN but never stops it itself. Without this the
 diff --git a/node_modules/react-native-gesture-handler/android/src/main/java/com/swmansion/gesturehandler/react/RNGestureHandlerRootView.kt b/node_modules/react-native-gesture-handler/android/src/main/java/com/swmansion/gesturehandler/react/RNGestureHandlerRootView.kt
-index 15571c4..d66aa4b 100644
+index 15571c4..a4dec34 100644
 --- a/node_modules/react-native-gesture-handler/android/src/main/java/com/swmansion/gesturehandler/react/RNGestureHandlerRootView.kt
 +++ b/node_modules/react-native-gesture-handler/android/src/main/java/com/swmansion/gesturehandler/react/RNGestureHandlerRootView.kt
-@@ -60,6 +60,13 @@ class RNGestureHandlerRootView(context: Context?) : ReactViewGroup(context) {
+@@ -60,6 +60,11 @@ class RNGestureHandlerRootView(context: Context?) : ReactViewGroup(context) {
      }
  
      return if (rootViewEnabled && rootHelper!!.dispatchTouchEvent(event)) {
 +      // System cancellation must also reach native descendants (e.g. Compose pagers).
 +      // Normal UP is already delivered by native handlers; a second terminal event kills fling.
 +      if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
-+        val cancelEvent = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
-+        super.dispatchTouchEvent(cancelEvent)
-+        cancelEvent.recycle()
++        super.dispatchTouchEvent(event)
 +      }
        true
      } else {

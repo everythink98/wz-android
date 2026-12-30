@@ -1,44 +1,29 @@
 import { notifyManager, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
-import type { Reply, ReplyBody, ReplyOrder, TopicDetail } from '@/domain/forum/models';
+import type { Reply, ReplyBody, TopicDetail } from '@/domain/forum/models';
 import { getQueryEntry, markQueryStale, projectQueryData } from '@/platform/query/queryEntry';
 import { authenticatedReadAt, type ForumReadPlans } from '@/domain/forum/readPlan';
-import { forumQueryKeys, forumReplyWindowKeys, forumReplyWindowOwner } from '@/platform/query/serverState';
+import { forumQueryKeys, forumReplyWindowKeys } from '@/platform/query/serverState';
 import {
   mapReplyPages,
   removeReplyFromDetail,
+  topicHasCompleteReplies,
   type ReplyDeletion,
   type ReplyPageChange,
   type ReplyWindow
 } from './replyPagination';
 import type { ReplyEditTarget } from './types';
 
-export type ReplyScope = {
+type ReplyScope = {
   detailKey: QueryKey;
   repliesReadPlanScope: string;
   quotedReplyKey?: QueryKey;
 };
 export type ReplyViewKeys = ReplyScope & { repliesKey: QueryKey };
 
-export function replyViewKeys(
-  access: ForumReadPlans<'topic' | 'replies' | 'reply'>,
-  topicId: string,
-  expectPrivateMessage: boolean | undefined,
-  window: { order: ReplyOrder; owner?: string },
-  quotedFloor?: number
-) {
-  const detailKey = forumQueryKeys.topic(access.topic, topicId, expectPrivateMessage);
-  const repliesReadPlanScope = access.replies.cacheScope;
-  const quotedReplyKey =
-    quotedFloor && access.reply.source === 'linuxdo' && authenticatedReadAt(access.reply, access.topic.sessionEpoch)
-      ? forumQueryKeys.reply(access.reply, topicId, quotedFloor)
-      : undefined;
-  return {
-    detailKey,
-    repliesReadPlanScope,
-    quotedReplyKey,
-    repliesKey: forumQueryKeys.replies(detailKey, window.order, repliesReadPlanScope, window.owner)
-  };
+export function replyQuoteKey(access: ForumReadPlans<'topic' | 'reply'>, topicId: string, floor?: number) {
+  if (floor && access.reply.source === 'linuxdo' && authenticatedReadAt(access.reply, access.topic.sessionEpoch))
+    return forumQueryKeys.reply(access.reply, topicId, floor);
 }
 
 type ReplyUpdate = (replies: Reply[]) => Reply[];
@@ -49,22 +34,8 @@ function windowKeys(client: QueryClient, scope: ReplyScope, includeStaged = fals
   return forumReplyWindowKeys(client, scope.detailKey, scope.repliesReadPlanScope, includeStaged);
 }
 
-export function cancelTopicReads(client: QueryClient, scope: ReplyScope) {
-  return Promise.all(
-    [scope.detailKey, ...windowKeys(client, scope)].map((queryKey) => client.cancelQueries({ queryKey, exact: true }))
-  );
-}
-
 export function markReplyWindowsStale(client: QueryClient, scope: ReplyScope) {
   for (const key of windowKeys(client, scope)) markQueryStale(client, key);
-}
-
-export function retireSharedTopic(client: QueryClient, scope: ReplyScope) {
-  for (const key of windowKeys(client, scope)) {
-    if (forumReplyWindowOwner(key)) markQueryStale(client, key);
-    else client.removeQueries({ queryKey: key, exact: true });
-  }
-  client.removeQueries({ queryKey: scope.detailKey, exact: true });
 }
 
 export function updateReplyWindows(
@@ -74,7 +45,7 @@ export function updateReplyWindows(
   confirmedTarget?: string
 ) {
   for (const key of windowKeys(client, scope, Boolean(confirmedTarget))) {
-    projectQueryData<Pick<ReplyWindow, 'pages'>>(
+    projectQueryData<ReplyWindow>(
       client,
       key,
       (data) => {
@@ -136,9 +107,7 @@ export function commitReplyDeletion(client: QueryClient, scope: ReplyViewKeys, d
         removeReplyFromDetail(
           detail,
           deletion,
-          detail === opening?.data
-            ? { pages }
-            : { confirmedCount: client.getQueryData<TopicDetail>(scope.detailKey)?.replyCount }
+          detail === opening?.data || !topicHasCompleteReplies(detail) ? pages : undefined
         ),
       identity
     );
@@ -168,18 +137,11 @@ export function commitReplyEdit(
     quotedPosts: reply.quotedPosts,
     polls: reply.polls
   };
+  const fields = Object.keys(body) as (keyof BodyRevision)[];
   const identity = 'reply:' + commentId;
   const replace = (items: Reply[]) => {
     const target = findReplyLocation(items, { commentId });
-    if (
-      !target ||
-      (target.contentMarkdown === body.contentMarkdown &&
-        target.contentHtml === body.contentHtml &&
-        target.preparedContent === body.preparedContent &&
-        target.quotedPosts === body.quotedPosts &&
-        target.polls === body.polls)
-    )
-      return items;
+    if (!target || fields.every((field) => target[field] === body[field])) return items;
     return items.map((item) => (item === target ? { ...item, ...body } : item));
   };
   notifyManager.batch(() => {

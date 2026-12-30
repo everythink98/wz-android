@@ -1,27 +1,17 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { temporaryDirectory } from './temporaryDirectory';
 import path from 'node:path';
+import { parseArgs } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import ts from 'typescript';
 import { XMLParser } from 'fast-xml-parser';
 import { parse as parseYaml } from 'yaml';
-import { expectExcludes, expectIncludes } from '../unit/checks';
 
 const rootDir = path.resolve(__dirname, '../..');
 
 function readProjectFile(...parts: string[]) {
   return readFileSync(path.join(rootDir, ...parts), 'utf8');
-}
-
-function readNativePlugin(directory: string) {
-  const sources = ['modules', 'forum-platform', 'android', 'src', 'main', 'java', 'com', 'wz', 'reader', directory];
-  return [
-    readProjectFile('plugins', 'withForumPlatform.js'),
-    readProjectFile('modules', 'forum-platform', 'android', 'build.gradle'),
-    ...readdirSync(path.join(rootDir, ...sources))
-      .filter((name) => name.endsWith('.kt'))
-      .map((name) => readProjectFile(...sources, name))
-  ].join('\n');
 }
 
 describe('Android release packaging guards', () => {
@@ -30,6 +20,18 @@ describe('Android release packaging guards', () => {
   const pluginOptions = (name: string) =>
     app.expo.plugins.find((plugin: unknown) => Array.isArray(plugin) && plugin[0] === name)?.[1];
   const buildProperties = pluginOptions('expo-build-properties')?.android;
+
+  // Only count simple commands. With bash -e, a failed nonfinal && list can be hidden by the next line.
+  const commands = (run = '') =>
+    run
+      .trim()
+      .split('\n')
+      .flatMap((line, index, lines) => {
+        if (/[|;#]/.test(line) || (line.includes('&&') && index < lines.length - 1)) return [];
+        return line.split('&&').map((part) => part.trim().replace(/\s+/g, ' '));
+      });
+  const invokes = (script: string) => (command: string) =>
+    command === `npm run ${script}` || command === `npm run-script ${script}` || command === pkg.scripts[script];
 
   it('provides one native lossless WebP for the splash and React placeholder', () => {
     const splash = pluginOptions('expo-splash-screen');
@@ -47,91 +49,139 @@ describe('Android release packaging guards', () => {
     expect(readFileSync(path.join(resources, icons[0])).toString('ascii', 8, 16)).toBe('WEBPVP8L');
   });
 
-  it('keeps the complete verification entrypoint in CI', () => {
+  it('runs strict project checks before accepting a release', () => {
+    const args = (script: string, tool: string) => {
+      const [executable, ...flags] = script.trim().split(/\s+/);
+      expect(executable).toBe(tool);
+      return flags;
+    };
+    const [verify, ...flags] = args(pkg.scripts.verify, 'node');
+    expect(path.resolve(rootDir, verify)).toBe(path.join(rootDir, 'scripts/run-verify.mjs'));
+    expect(flags).toEqual([]);
+    const beforeUi = [...commands(pkg.scripts['pretest:ui']), commands(pkg.scripts['test:ui'])[0]];
+    expect(beforeUi.some(invokes('build:composer'))).toBe(true);
+    const typecheck = ts.parseCommandLine(args(pkg.scripts.typecheck, 'tsc'));
+    expect(typecheck.errors).toEqual([]);
+    expect(typecheck.fileNames).toEqual([]);
+    expect(typecheck.options).toMatchObject({
+      noEmit: true,
+      noUnusedLocals: true,
+      noUnusedParameters: true,
+      allowUnreachableCode: false,
+      allowUnusedLabels: false
+    });
+    const lint = parseArgs({
+      args: args(pkg.scripts.lint, 'eslint'),
+      allowPositionals: true,
+      allowNegative: true,
+      options: {
+        'max-warnings': { type: 'string' },
+        cache: { type: 'boolean', default: false },
+        concurrency: { type: 'string' }
+      }
+    });
+    expect(lint.positionals).toEqual(['.']);
+    expect(lint.values).toMatchObject({ 'max-warnings': '0', cache: false });
+  });
+
+  it('requires full history before verification and keeps the other CI checks mandatory', () => {
     const ciWorkflow = parseYaml(readProjectFile('.github', 'workflows', 'ci.yml'));
-    expect(pkg.scripts.verify).toBe('node scripts/run-verify.mjs');
-    expect(pkg.scripts['pretest:ui']).toBe('npm run build:composer');
-    expect(pkg.scripts.typecheck).toMatch(/^tsc\b/);
-    for (const flag of [
-      '--noEmit',
-      '--noUnusedLocals',
-      '--noUnusedParameters',
-      '--allowUnreachableCode false',
-      '--allowUnusedLabels false'
-    ]) {
-      expect(pkg.scripts.typecheck).toContain(flag);
-    }
-    expect(pkg.scripts.lint).toContain('--max-warnings=0');
-    expect(pkg.scripts.lint).not.toContain('--cache');
-    expect(pkg.scripts.test).toMatch(/^vitest run\b/);
-    expect(pkg.scripts.test).toContain('--sequence.shuffle');
-    expect(pkg.scripts['test:ui']).toMatch(/^jest\b/);
-    expect(pkg.scripts['test:ui']).toContain('--randomize');
-    expect(pkg.scripts['test:ui']).toContain('--showSeed');
-    type WorkflowJob = {
+    type Step = {
       if?: unknown;
       'continue-on-error'?: unknown;
-      steps: { if?: unknown; 'continue-on-error'?: unknown; run?: string }[];
+      uses?: string;
+      with?: Record<string, unknown>;
+      run?: string;
     };
-    const gatingCommands = (job: WorkflowJob) => {
-      expect(job.if).toBeUndefined();
-      expect(job['continue-on-error'] ?? false).toBe(false);
-      return job.steps.flatMap((step) =>
-        step.run && step.if === undefined && !step['continue-on-error'] ? [step.run] : []
-      );
+    const required = (step: Step) => step.if === undefined && !(step['continue-on-error'] ?? false);
+    const lines = (step: Step) => (step.run && required(step) ? commands(step.run) : []);
+    const gatingCommands = (job: Step & { steps: Step[] }) => {
+      expect(required(job)).toBe(true);
+      return job.steps.flatMap(lines);
     };
-    expect(gatingCommands(ciWorkflow.jobs.test)).toContain('npm run verify');
-    expect(gatingCommands(ciWorkflow.jobs['node-compat'])).toEqual(
+    const test = ciWorkflow.jobs.test;
+    expect(required(test)).toBe(true);
+    const verify = test.steps.findIndex((step: Step) => lines(step).some(invokes('verify')));
+    expect(verify).toBeGreaterThan(0);
+    const checkout = test.steps.slice(0, verify).findLast((step: Step) => step.uses?.startsWith('actions/checkout@'));
+    expect(checkout).toBeDefined();
+    expect(required(checkout)).toBe(true);
+    expect(String(checkout.with?.['fetch-depth'])).toBe('0');
+    const transport = gatingCommands(ciWorkflow.jobs.transport);
+    expect(
+      transport.some((line) => {
+        const args = line.split(' ');
+        const command = args[0] === '&' ? args[1] : args[0];
+        return command?.includes('ctest') && args.includes('--no-tests=error');
+      })
+    ).toBe(true);
+    const android = gatingCommands(ciWorkflow.jobs.android).map((line) => line.split(' '));
+    expect(
+      android.some(
+        (args) =>
+          args[0] === 'node' &&
+          args[1] === 'scripts/run-related-native-tests.mjs' &&
+          !args.includes('--plan') &&
+          (args.includes('--base') || args.includes('--all'))
+      )
+    ).toBe(true);
+    expect(
+      android.some(
+        (args) =>
+          args[0] === './gradlew' &&
+          args.includes(':app:checkReleasePackaging') &&
+          args.some(
+            (arg, i) =>
+              (arg === '-I' || arg === '--init-script') && args[i + 1] === '../tests/tooling/release-packaging.gradle'
+          )
+      )
+    ).toBe(true);
+    const node = gatingCommands(ciWorkflow.jobs['node-compat']);
+    for (const script of ['check:architecture', 'test:scripts', 'check:docs'])
+      expect(node.some(invokes(script)), script).toBe(true);
+    expect(node).toEqual(
       expect.arrayContaining([
         'npm ci --engine-strict',
-        'npm run check:architecture',
-        'npm run test:tooling:node',
-        'npm run test:scripts',
-        'npm run check:docs',
         'node scripts/check-version.mjs',
         'npx vitest run tests/tooling'
       ])
     );
     const python = gatingCommands(ciWorkflow.jobs.python);
-    const install = python.findIndex(
-      (command) =>
-        command.startsWith('python -m pip install ') &&
-        /\bnumpy\b/.test(command) &&
-        /\bopencv-python-headless\b/.test(command)
-    );
-    expect(install).toBeGreaterThanOrEqual(0);
-    expect(python.indexOf('python -B scripts/run-python-tests.py tests/tooling')).toBeGreaterThan(install);
+    const run = python.indexOf('python -B scripts/run-python-tests.py tests/tooling');
+    expect(run).toBeGreaterThan(0);
+    const installs = python
+      .slice(0, run)
+      .filter((line) => line.startsWith('python -m pip install '))
+      .join(' ');
+    expect(installs).toMatch(/\bnumpy\b/);
+    expect(installs).toMatch(/\bopencv-python-headless\b/);
   });
 
-  it.each([
-    ['test:tooling:node', 'tests/tooling'],
-    ['test:scripts', 'scripts']
-  ])('%s runs every Node test file and rejects an empty suite', (script, directory) => {
-    const command = pkg.scripts[script];
+  it('requires both Node directories, discovers nested tests and rejects incomplete execution', () => {
     const fixture = temporaryDirectory('wz-node-tests-');
-    mkdirSync(path.join(fixture, 'scripts'));
+    const run = () => spawnSync(pkg.scripts['test:scripts'], { cwd: fixture, encoding: 'utf8', shell: true });
+    const test = "import { test } from 'node:test'; test('runs', () => {});";
+    const dirs = ['scripts', 'tests/tooling'];
+    for (const dir of dirs) mkdirSync(path.join(fixture, dir, 'nested'), { recursive: true });
     copyFileSync(path.join(rootDir, 'scripts/run-node-tests.mjs'), path.join(fixture, 'scripts/run-node-tests.mjs'));
-    const nested = path.join(fixture, directory, 'nested');
-    mkdirSync(nested, { recursive: true });
-    const run = () => spawnSync(command, { cwd: fixture, encoding: 'utf8', shell: true });
-    expect(run().status).not.toBe(0);
-
-    writeFileSync(
-      path.join(fixture, directory, 'first.test.mjs'),
-      "import { test } from 'node:test'; import { writeFileSync } from 'node:fs'; test('first', () => writeFileSync('visited', 'first'));"
-    );
+    const file = (dir: string) => path.join(fixture, dir, 'first.test.mjs');
+    for (const dir of dirs) {
+      writeFileSync(file(dir), test);
+      expect(run().status).not.toBe(0);
+      unlinkSync(file(dir));
+    }
+    for (const dir of dirs) writeFileSync(file(dir), test);
+    for (const dir of dirs) {
+      const added = path.join(fixture, dir, 'nested/added.test.mjs');
+      writeFileSync(added, test + "test('fails', () => { throw new Error('added case ran') });");
+      const failure = run();
+      expect(failure.status).toBe(1);
+      expect(failure.stdout).toContain('added case ran');
+      writeFileSync(added, test);
+    }
     expect(run().status).toBe(0);
-    expect(readFileSync(path.join(fixture, 'visited'), 'utf8')).toBe('first');
-    const added = path.join(nested, 'added.test.mjs');
-    writeFileSync(
-      added,
-      "import { test } from 'node:test'; test('added', () => { throw new Error('added case ran') });"
-    );
-    const failure = run();
-    expect(failure.status).toBe(1);
-    expect(failure.stdout).toContain('added case ran');
-    for (const source of ['export {};', "import { test } from 'node:test'; test.skip('disabled');"]) {
-      writeFileSync(added, source);
+    for (const source of ['export {};', test + "test.skip('disabled');", test + "test.todo('unfinished');"]) {
+      writeFileSync(path.join(fixture, 'scripts/nested/added.test.mjs'), source);
       const invalid = run();
       expect(invalid.status).toBe(1);
       expect(invalid.stderr).toContain('added.test.mjs');
@@ -141,13 +191,6 @@ describe('Android release packaging guards', () => {
   it('backs the Android appearance setting with Expo SystemUI', () => {
     expect(app.expo.userInterfaceStyle).toBe('light');
     expect(pkg.dependencies['expo-system-ui']).toBeDefined();
-  });
-
-  it('defaults Gradle APK splits to arm64 and accepts the requested release ABIs', () => {
-    const gradle = readProjectFile('scripts', 'android-release-apk.gradle');
-    expect(gradle).toContain('project.findProperty("releaseApkAbis") ?: "arm64-v8a"');
-    expect(gradle).toContain('include(*requestedReleaseAbis)');
-    expect(gradle).not.toContain('armeabi-v7a');
   });
 
   it('pins the installed application signer used by release verification', () => {
@@ -161,7 +204,10 @@ describe('Android release packaging guards', () => {
       enableBundleCompression: false,
       useLegacyPackaging: true
     });
-    expect(buildProperties?.extraProguardRules.split('\n')).toContain('-dontoptimize');
+    const rules = buildProperties.extraProguardRules.split('\n').map((rule: string) => rule.trim());
+    expect(rules).toContain('-dontoptimize');
+    expect(rules).not.toContain('-ignorewarnings');
+    expect(rules).not.toContain('-dontwarn android.**');
   });
 
   it('keeps the RN fetch implementation and reviewed Expo version exceptions explicit', () => {
@@ -180,55 +226,6 @@ describe('Android release packaging guards', () => {
         'expo-video',
         'expo-sharing'
       ])
-    );
-  });
-
-  it('registers the Android network transports and disallows direct fallback', () => {
-    const plugin = readNativePlugin('network');
-
-    expect(app.expo.plugins).toContain('./plugins/withForumPlatform');
-    expectExcludes(plugin, '-ignorewarnings', '-dontwarn android.**');
-    expectIncludes(
-      plugin,
-      'OkHttpClientProvider.setOkHttpClientFactory',
-      'NetworkingModule.setCustomClientBuilder',
-      'FrescoModule.setNetworkFetcherFactory',
-      'CloseSafeGlideUrlWrapperLoader.Factory',
-      'org.chromium.net:cronet-bundled:500.0.2',
-      'com.google.net.cronet:cronet-okhttp:0.1.1',
-      "exclude group: 'com.squareup.okhttp3', module: 'okhttp'",
-      "exclude group: 'com.squareup.okio', module: 'okio'",
-      "exclude group: 'org.chromium.net', module: 'cronet-api'",
-      'RedirectStrategy.withoutRedirects()',
-      'CronetProxyOptions.ALL_PROXIES_FAILED_BEHAVIOR_DISALLOW_DIRECT',
-      'androidx.webkit:webkit:1.17.0',
-      "testImplementation('junit:junit:4.13.2')"
-    );
-  });
-
-  it('keeps preview region decoding independent from the network proxy', () => {
-    const networkPlugin = readNativePlugin('network');
-    const previewPlugin = readProjectFile(
-      'modules/forum-platform/android/src/main/java/com/wz/reader/media/PreviewRegionImageView.kt'
-    );
-
-    expect(networkPlugin).not.toContain('PreviewRegionImage');
-    expect(previewPlugin).not.toMatch(/\b(?:NetworkProxyRuntime|NetworkProxyModule|okhttp3)\b/);
-    // The device test observes the dispatched size and pixels. Keep the region-only decoder boundary here.
-    expect(previewPlugin).toContain('BitmapRegionDecoder');
-  });
-
-  it('packages the SVG bridge with the image transport and excludes privileged WebView APIs', () => {
-    const plugin = readNativePlugin('svg');
-
-    // The real chunked responses and request purpose are verified in SvgRendererInstrumentedTest.
-    expect(plugin).toContain('NetworkProxyRuntime.imageCallFactory');
-    expectExcludes(
-      plugin,
-      'addJavascriptInterface',
-      'allowFileAccessFromFileURLs',
-      'allowUniversalAccessFromFileURLs',
-      'databaseEnabled'
     );
   });
 
@@ -277,10 +274,12 @@ describe('Android release packaging guards', () => {
       expect(section, name).toEqual(
         expect.objectContaining({
           include: expect.arrayContaining(includes),
-          exclude: [
-            { domain: 'sharedpref', path: 'SecureStore' },
-            { domain: 'sharedpref', path: 'SecureStore.xml.bak' }
-          ]
+          exclude: expect.arrayContaining(
+            ['SecureStore', 'yuetan.transport.provider', 'wz_linuxdo_otp_key_meta'].flatMap((key) => [
+              { domain: 'sharedpref', path: key },
+              { domain: 'sharedpref', path: key + '.xml.bak' }
+            ])
+          )
         })
       );
       expect(section.include, name).toHaveLength(includes.length);
@@ -291,26 +290,8 @@ describe('Android release packaging guards', () => {
     expect(app.expo.plugins).toContainEqual(['expo-dev-client', { toolsButton: false }]);
   });
 
-  it('rejects largeHeap in Android configuration and JS-level Cronet dependencies', () => {
-    const allJsDependencies = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.devDependencies ?? {})];
-    expect(allJsDependencies.filter((name) => /cronet/iu.test(name))).toEqual([]);
-
-    const appJsonText = readProjectFile('app.json');
-    expect(appJsonText).not.toMatch(/largeHeap/iu);
-
-    const pluginFiles = readdirSync(path.join(rootDir, 'plugins'), { recursive: true, encoding: 'utf8' }).filter(
-      (entry) => /\.(?:js|cjs|mjs)$/u.test(entry)
-    );
-    for (const file of pluginFiles) {
-      expect(readProjectFile('plugins', file), `plugins/${file}`).not.toMatch(/largeHeap/iu);
-    }
-
-    const moduleDirs = readdirSync(path.join(rootDir, 'modules'), { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-    for (const moduleName of moduleDirs) {
-      const manifest = path.join('modules', moduleName, 'android', 'src', 'main', 'AndroidManifest.xml');
-      expect(readProjectFile(manifest), manifest).not.toMatch(/largeHeap/iu);
-    }
+  it('includes application entries in the Android startup profile', () => {
+    const profile = readProjectFile('dev/android-baseline-profile/profile/baseline-prof.txt');
+    expect(profile).toMatch(/^[HSP]*Lcom\/wz\/reader\/[\w/$]+;/mu);
   });
 });

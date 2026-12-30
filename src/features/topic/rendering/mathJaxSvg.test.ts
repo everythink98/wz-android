@@ -1,7 +1,11 @@
+import { readdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import { HTMLHandler } from '@mathjax/src/js/handlers/html/HTMLHandler.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import { renderMathJaxSvg } from './mathJaxSvg';
+import { mathJaxSvgRanges } from './mathJaxNewcmSvgRanges';
 
 describe('MathJax SVG rendering', () => {
   it('sizes a numbered formula from its intrinsic bounds in a narrow article', async () => {
@@ -67,6 +71,17 @@ describe('MathJax SVG rendering', () => {
       expect((await render('x', false)).xml).toContain('<path');
     } finally {
       create.mockRestore();
+    }
+  });
+
+  it('maps every installed NewCM dynamic SVG range to its own offline module', () => {
+    const load = createRequire(import.meta.url);
+    const base = dirname(load.resolve('@mathjax/mathjax-newcm-font/package.json'));
+    const directory = join(base, 'mjs', 'svg', 'dynamic');
+    const files = readdirSync(directory).filter((file) => file.endsWith('.js'));
+    expect([...mathJaxSvgRanges.keys()].sort()).toEqual(files.sort());
+    for (const [file, loadRange] of mathJaxSvgRanges) {
+      expect(loadRange(), file).toBe(load(join(directory, file)));
     }
   });
 });

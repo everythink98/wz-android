@@ -57,7 +57,8 @@ function CatalogResults({ categoryName, search, onSearchChange }: CatalogProps) 
   const { list } = useCatalogListing(
     [...queryKey, 'catalog', params],
     readable && !missingCategory && !needsConnection,
-    ({ pageParam, signal }) => gateway.products(params, pageParam, signal)
+    ({ pageParam, signal }) => gateway.products(params, pageParam, signal),
+    params
   );
 
   function submit(term: string | null) {
@@ -136,7 +137,9 @@ function CatalogResults({ categoryName, search, onSearchChange }: CatalogProps) 
           ref={products}
           key={JSON.stringify(params)}
           list={list}
-          onRefresh={refreshCategories}
+          onRefresh={(source) => {
+            if (source === 'pull' || categories.isError) refreshCategories();
+          }}
           grid={canGrid && grid}
           header={header}
           empty={

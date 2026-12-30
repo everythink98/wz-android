@@ -4,7 +4,20 @@ import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { startUploadTransportProofServers } from './upload-transport-proof-server.mjs';
+import { startUploadTransportProofServers, uploadProofPorts } from './upload-transport-proof-server.mjs';
+
+test('validates standalone server port arguments without losing ephemeral loopback assignment', () => {
+  assert.deepEqual(uploadProofPorts('0', '0', { allowDynamic: true }), { portA: 0, portB: 0 });
+  for (const options of [
+    { portA: '39082x' },
+    { portB: '39082.9' },
+    { portA: '65536' },
+    { portA: '39083' },
+    { portB: '' }
+  ]) {
+    assert.throws(() => uploadProofPorts(options.portA, options.portB, { allowDynamic: true }), /port/);
+  }
+});
 
 async function startTestServers(t) {
   const servers = await startUploadTransportProofServers({ portA: 0, portB: 0 });
@@ -26,7 +39,7 @@ function pendingUpload(servers, path, payload) {
       },
       () => resolve('unexpected-response')
     );
-    req.on('error', (error) => resolve(error.name));
+    req.on('error', resolve);
     req.end(payload);
   });
   return { controller, result };
@@ -144,7 +157,7 @@ test('hang-after-upload-write drains body, stays silent, and detects client abor
   assert.equal(midMetrics.serverA.requests[0].statusSent, null);
 
   controller.abort();
-  assert.equal(await result, 'AbortError');
+  assert.equal((await result).name, 'AbortError');
 
   await delay(100);
   const afterMetrics = servers.getMetrics();
@@ -220,10 +233,13 @@ test('serves 408, 503 Retry-After:0, drop-after-receive, cf-challenge-403, cance
   const cancel = pendingUpload(servers, '/cancel-mid-upload?targetMs=10000&chunkBytes=16384&intervalMs=50', largeBody);
   await delay(100);
   cancel.controller.abort();
-  assert.equal(await cancel.result, 'AbortError');
+  assert.equal((await cancel.result).name, 'AbortError');
   await delay(100);
 
   // Stall mid-upload pauses socket after initial bytes and /reset cleanly closes it.
+  const closed = new Promise((resolve) =>
+    servers.serverA.once('request', (request) => request.socket.once('close', resolve))
+  );
   const stall = pendingUpload(servers, '/stall-mid-upload?initialBytes=16384', largeBody);
   await delay(100);
   const beforeReset = servers.getMetrics();
@@ -235,7 +251,17 @@ test('serves 408, 503 Retry-After:0, drop-after-receive, cf-challenge-403, cance
   assert.equal(waiting.statusSent, null);
   assert.equal(waiting.drainComplete, false);
 
-  servers.reset();
-  stall.controller.abort();
-  assert.notEqual(await stall.result, 'unexpected-response');
+  try {
+    servers.reset();
+    const disconnect = await Promise.race([stall.result, delay(5000, null, { ref: false })]);
+    assert.ok(disconnect, 'reset did not disconnect the stalled upload');
+    assert.match(disconnect.code, /^(ECONNRESET|EPIPE)$/);
+    await closed;
+    const next = servers.getMetrics();
+    assert.deepEqual(next.serverA.requests, []);
+    assert.equal(next.serverA.disconnectCount, 0);
+    assert.equal(next.serverA.postCount, 0);
+  } finally {
+    stall.controller.abort();
+  }
 });

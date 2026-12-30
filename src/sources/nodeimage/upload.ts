@@ -1,6 +1,7 @@
 import { NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE, type NodeImageUploadError } from '@/sources/nodeImageUploadAccess';
 import {
   fetchWithTimeout,
+  readTextResponse,
   isDefinitiveHttpRejection,
   withUploadTransport,
   type RequestOptions,
@@ -35,7 +36,7 @@ function nodeImageSiteError(data: unknown) {
   return data && typeof data === 'object' && 'error' in data && typeof data.error === 'string' ? data.error.trim() : '';
 }
 
-export function nodeImageUploadErrorMessage(data: unknown, status: number) {
+function nodeImageUploadErrorMessage(data: unknown, status: number) {
   const siteError = nodeImageSiteError(data);
   if (siteError) return siteError;
   if (data && typeof data === 'object' && 'message' in data && typeof data.message === 'string' && data.message.trim())
@@ -71,7 +72,7 @@ export async function uploadNodeSeekReplyImage({
   try {
     const body = new FormData();
     appendFileToFormData(body, 'image', prepared.file);
-    const response = await fetchWithTimeout(
+    const { response, text: bodyText } = await fetchWithTimeout(
       NODEIMAGE_UPLOAD_URL,
       withUploadTransport(
         {
@@ -86,10 +87,12 @@ export async function uploadNodeSeekReplyImage({
         fetcher,
         signal,
         timeoutMs
+      },
+      (response) => {
+        assertUploadResponseOrigin(response, NODEIMAGE_UPLOAD_URL);
+        return readTextResponse(response);
       }
     );
-    assertUploadResponseOrigin(response, NODEIMAGE_UPLOAD_URL);
-    const bodyText = await response.text();
     if (isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText }))
       throw Object.assign(new Error('NodeImage 需要完成 Cloudflare 验证'), { reason: 'verification_required' });
     let data: unknown;

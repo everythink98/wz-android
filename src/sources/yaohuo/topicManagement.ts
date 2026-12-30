@@ -149,21 +149,23 @@ export async function submitYaohuoTopicOperation(
         }),
         { owner: 'write', priority: 'write' }
       ),
-      transport
+      transport,
+      async (response) => {
+        if (response.url && response.url !== url) return {};
+        const next = secret !== undefined && passwordContinuation(response, url);
+        if (next) return { next };
+        return response.ok ? { html: await response.text() } : {};
+      }
     );
   try {
     let url = entry;
-    let response = await send(entry, password);
-    if (response.url && response.url !== entry) return 'unknown';
-    if (password !== undefined) {
-      const next = passwordContinuation(response, entry);
-      if (next) {
-        url = next;
-        response = await send(next);
-      }
+    let receipt = await send(entry, password);
+    if (receipt.next) {
+      url = receipt.next;
+      receipt = await send(url);
     }
-    if (!response.ok || (response.url && response.url !== url)) return 'unknown';
-    const html = await response.text();
+    const { html } = receipt;
+    if (html === undefined) return 'unknown';
     if (yaohuoLoginRequirementReason(html, url)) return 'unknown';
     const root = parseHtml(html);
     if (matchesYaohuoPasswordForm(root, entry) || (url !== entry && matchesYaohuoPasswordForm(root, url)))

@@ -25,7 +25,6 @@ export function expectCauses(error: unknown, ...expected: unknown[]) {
   expect(error).toBeInstanceOf(AggregateError);
   const { errors } = error as AggregateError;
   expect(errors).toHaveLength(expected.length);
-  expect(errors).toEqual(expected);
   expected.forEach((value, index) => expect(errors[index]).toBe(value));
 }
 

@@ -1,66 +1,50 @@
-import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
-import { createListenerSet } from '@/domain/shared/listenerSet';
+import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 
 export type NotificationSourceLifecycle =
   | { phase: 'clean' | 'cleanup-required' }
   | { phase: 'cleanup-failed'; message: string }
   | { phase: 'cleaning'; operation: Promise<void> };
 
-type SourceLifecycles = Readonly<Record<NotificationSource, NotificationSourceLifecycle>>;
+type Sources = Readonly<Record<NotificationSource, NotificationSourceLifecycle>>;
+
+export function notificationSourceCleanupSettled(now: Sources, loaded: Sources, site: NotificationSource) {
+  return now[site].phase === 'clean' && now[site] === loaded[site];
+}
 
 export function createNotificationSourceLifecycleRegistry() {
-  let snapshot = Object.fromEntries(
-    notificationSources.map((source) => [source, { phase: 'clean' }])
-  ) as SourceLifecycles;
-  const listeners = createListenerSet();
-  const publish = (next: SourceLifecycles) => {
-    snapshot = next;
-    listeners.notify();
-  };
-
+  const watchers = new Set<() => void>();
+  let sites: Sources = { linuxdo: { phase: 'clean' }, nodeseek: { phase: 'clean' }, yaohuo: { phase: 'clean' } };
+  function publish(site: NotificationSource, value: NotificationSourceLifecycle) {
+    sites = { ...sites, [site]: value };
+    watchers.forEach((listener) => listener());
+  }
   return {
-    getSnapshot: () => snapshot,
-    subscribe: listeners.subscribe,
-    markCleaning(sources: readonly NotificationSource[]) {
-      let next = snapshot;
-      for (const source of sources) {
-        const { phase } = next[source];
-        if (phase === 'clean' || phase === 'cleanup-failed')
-          next = { ...next, [source]: { phase: 'cleanup-required' } };
-      }
-      if (next !== snapshot) publish(next);
+    getSnapshot: () => sites,
+    subscribe(listener: () => void) {
+      watchers.add(listener);
+      return () => {
+        watchers.delete(listener);
+      };
     },
-    runCleanup(source: NotificationSource, cleanup: () => Promise<void>) {
-      const current = snapshot[source];
-      if (current.phase === 'cleaning') return { operation: current.operation, started: false };
-
+    markCleaning(sources: readonly NotificationSource[]) {
+      for (const site of sources) if (sites[site].phase !== 'cleaning') publish(site, { phase: 'cleanup-required' });
+    },
+    runCleanup(site: NotificationSource, cleanup: () => Promise<void>) {
+      const pending = sites[site];
+      if (pending.phase === 'cleaning') return { operation: pending.operation, started: false };
       const operation = Promise.resolve()
         .then(cleanup)
         .then(
-          () => publish({ ...snapshot, [source]: { phase: 'clean' } }),
+          () => publish(site, { phase: 'clean' }),
           (error) => {
-            publish({
-              ...snapshot,
-              [source]: {
-                phase: 'cleanup-failed',
-                message: error instanceof Error ? error.message : '清理消息通知失败，请重试。'
-              }
-            });
+            publish(site, { phase: 'cleanup-failed', message: '清除系统通知失败，请重试' });
             throw error;
           }
         );
-      publish({ ...snapshot, [source]: { phase: 'cleaning', operation } });
+      publish(site, { phase: 'cleaning', operation });
       return { operation, started: true };
     }
   };
 }
 
 export const notificationSourceLifecycles = createNotificationSourceLifecycleRegistry();
-
-export function notificationSourceCleanupSettled(
-  current: SourceLifecycles,
-  loaded: SourceLifecycles,
-  source: NotificationSource
-) {
-  return current[source].phase === 'clean' && current[source] === loaded[source];
-}

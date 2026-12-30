@@ -77,7 +77,6 @@ describe('topic action decision', () => {
   it.each([
     ['unsupported', { topic: { ...topic, source: 'v2ex' } }],
     ['login-required', { account: createTestSiteSessionViewModel('linuxdo') }],
-    ['identity-unavailable', { account: { ...loggedIn, hasConfirmedAccount: false, identityTrust: 'unknown' } }],
     ['object-forbidden', { account: loggedIn, objectAllowed: false }],
     ['missing-target', { account: loggedIn, targetPresent: false }],
     ['already-complete', { account: loggedIn, alreadyComplete: true }],

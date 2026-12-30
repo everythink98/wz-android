@@ -8,14 +8,13 @@ export function createFeedPageRequests() {
   let work: Work = { kind: 'idle' };
   let admission: Admission = { kind: 'ready', lastOffset: null };
   return {
-    begin(page: number, trigger: 'button' | 'scroll', offsetY: number, minStep: number) {
+    begin(page: number, trigger: 'button' | 'scroll', offsetY: number) {
       if (
         trigger === 'scroll' &&
         !shouldAllowFeedAutoLoadRequest({
           pausedAfterFailure: admission.kind === 'failure-paused',
           lastOffset: admission.kind === 'ready' ? admission.lastOffset : null,
-          offsetY,
-          minStep
+          offsetY
         })
       )
         return null;

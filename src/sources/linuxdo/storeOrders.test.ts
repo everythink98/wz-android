@@ -55,6 +55,28 @@ beforeEach(() => {
 });
 
 describe('LD 士多报价和订单恢复', () => {
+  it.each([true, false])(
+    'uses the couponClaim grant for quotes even when orderCreate differs (%s)',
+    async (couponClaim) => {
+      const { gateway, request } = setup(async () => ({
+        productId: 7,
+        quantity: 5000,
+        productSubtotal: 10,
+        payableAmount: 10,
+        coupons: []
+      }));
+      request.mockResolvedValueOnce({ mode: 'normal', features: { couponClaim, orderCreate: !couponClaim } });
+      const quote = gateway.quoteOrder('7', 5000);
+      if (couponClaim) {
+        await expect(quote).resolves.toHaveProperty('quantity', 5000);
+        expect(request.mock.calls.map(([path]) => path)).toEqual(['/system-status', '/orders/quote']);
+      } else {
+        await expect(quote).rejects.toMatchObject({ code: 'STORE_MAINTENANCE' });
+        expect(request.mock.calls.map(([path]) => path)).toEqual(['/system-status']);
+      }
+    }
+  );
+
   it('keeps zero amounts explicit and omits optional coupon fields in the actual request bodies', async () => {
     const { gateway, request } = setup(async (path) => {
       if (path === '/orders/quote')
@@ -125,11 +147,11 @@ describe('LD 士多报价和订单恢复', () => {
 
   it('persists before dispatch, recovers lost responses without a second write and only releases after detail', async () => {
     const calls: string[] = [];
-    const { gateway, request } = setup(async (path, options) => {
-      expect(options?.private).toBe(true);
+    let journalAtDispatch: string | undefined;
+    const { gateway, request } = setup(async (path) => {
       calls.push(path);
       if (path === '/orders') {
-        expect(storage.records.size).toBe(1);
+        journalAtDispatch = storage.records.get('11');
         throw unconfirmed;
       }
       if (path === detailPath) return { order: detail };
@@ -141,6 +163,7 @@ describe('LD 士多报价和订单恢复', () => {
     await expect(response).resolves.toEqual({ state: 'created', orderNo: created.orderNo });
     const body = request.mock.calls.find(([path]) => path === '/orders')?.[1]?.body;
     expect(body).toEqual({ ...intent, productId: 7, submissionToken: expect.stringMatching(/^ord_[0-9a-f]{32}$/) });
+    expect(JSON.parse(journalAtDispatch ?? 'null')).toEqual([{ intent, submissionToken: body?.submissionToken }]);
     expect(calls).toEqual(['/orders', '/order-submissions/' + body?.submissionToken]);
     expect(await gateway.pendingOrders()).toEqual([intent]);
     await expect(gateway.submitOrder(intent)).rejects.toMatchObject({ code: 'ORDER_UNRESOLVED' });
@@ -148,6 +171,9 @@ describe('LD 士多报价和订单恢复', () => {
     await gateway.order(created.orderNo);
     expect(await gateway.pendingOrders()).toEqual([]);
     expect(calls.filter((path) => path === '/orders')).toHaveLength(1);
+    for (const [path, options] of request.mock.calls) {
+      if (path !== '/system-status') expect(options?.private).toBe(true);
+    }
   });
 
   it('only explicitly retries the original intent following a fresh missing result across gateway recreation', async () => {
@@ -212,6 +238,23 @@ describe('LD 士多报价和订单恢复', () => {
       expect(request).toHaveBeenCalledTimes(calls);
     }
   );
+
+  it.each(['retry', 'remove'] as const)('查无原单返回前，另一页已更换账本记录，停止 %s（STORE-04）', async (action) => {
+    const { gateway, request } = setup(async (path) => {
+      if (path === '/orders') throw unconfirmed;
+      return missing;
+    });
+    const original = missingOrder(await gateway.submitOrder(input));
+    const changed = { ...input, quantity: 1 };
+    request.mockImplementationOnce(async () => {
+      const [record] = JSON.parse(storage.records.get('11')!);
+      storage.records.set('11', JSON.stringify([{ ...record, intent: changed }]));
+      return missing;
+    });
+    await expect(original[action]()).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+    expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(1);
+    expect(await gateway.pendingOrders()).toEqual([changed]);
+  });
 
   it('allows reselecting only after a fresh negative lookup and never creates an order from that choice', async () => {
     let reply: typeof missing | typeof found | undefined = missing;
@@ -292,6 +335,24 @@ describe('LD 士多报价和订单恢复', () => {
       expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(1);
       storage.records.clear();
     }
+  });
+
+  it('does not retry or remove a submission when a negative lookup also includes an order (STORE-04)', async () => {
+    let reply: unknown = missing;
+    const { gateway, request } = setup(async (path) => {
+      if (path === '/orders') throw unconfirmed;
+      return reply as Record<string, unknown>;
+    });
+    const previous = missingOrder(await gateway.submitOrder(input));
+    reply = { exists: false, order: created };
+    for (const action of [previous.retry, previous.remove]) {
+      const result = await action();
+      expect(result?.state).toBe('unknown');
+      expect(result).not.toHaveProperty('retry');
+      expect(result).not.toHaveProperty('remove');
+    }
+    expect(await gateway.pendingOrders()).toEqual([input]);
+    expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(1);
   });
 
   it('does not re-enter the network after a cancelled submission until the same buyer resumes', async () => {
@@ -455,7 +516,7 @@ describe('LD 士多买家订单', () => {
       expect.objectContaining({ private: true })
     );
     expect(page.nextPage).toBe(2);
-    expect(page.orders[0].deliveryContent).toBeUndefined();
+    expect(page.items[0].deliveryContent).toBeUndefined();
     expect(await gateway.order(created.orderNo)).toMatchObject({
       deliveryContent: '示例内容一\n示例内容二',
       canPay: false,
@@ -488,7 +549,7 @@ describe('LD 士多买家订单', () => {
     await expect(gateway.order(created.orderNo)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
     expect(await gateway.pendingOrders()).toEqual([input]);
     request.mockResolvedValueOnce({ order: { ...detail, status: 'paid' } });
-    expect((await gateway.order(created.orderNo)).statusLabel).toBe('待发货');
+    expect(await gateway.order(created.orderNo)).toMatchObject({ displayStatus: 'paid', paymentConfirming: false });
     expect(await gateway.pendingOrders()).toEqual([]);
   });
 
@@ -520,4 +581,71 @@ describe('LD 士多买家订单', () => {
       '/orders/E2E_ORDER_31/cancel'
     ]);
   });
+
+  it.each([
+    [{ quantity: 0 }, 'INVALID_RESPONSE'],
+    [{ productId: 'invalid' }, 'INVALID_RESPONSE'],
+    [{ productId: undefined, product: { id: 0 } }, 'INVALID_RESPONSE'],
+    [{ product: { id: 8 } }, 'INVALID_RESPONSE'],
+    [{ product_id: 8 }, 'INVALID_RESPONSE'],
+    [{ productQuantity: 3 }, 'INVALID_RESPONSE'],
+    [{ order_no: 'E2E_ORDER_57' }, 'INVALID_RESPONSE'],
+    [{ buyer_user_id: 12 }, 'ORDER_OWNER_MISMATCH'],
+    [{ buyer_site: 'idcflare.com' }, 'ORDER_OWNER_MISMATCH']
+  ] as const)('买家详情含非法或矛盾字段时保留待核对记录 %j（STORE-04）', async (patch, code) => {
+    const { gateway, request } = setup(async (path) =>
+      path === '/orders' ? created : { order: { ...detail, ...patch } }
+    );
+    const { orderNo } = created;
+    await gateway.submitOrder(input);
+    await expect(gateway.order(orderNo)).rejects.toMatchObject({ code });
+    await expect(gateway.paymentUrl(orderNo)).rejects.toMatchObject({ code });
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_UNRESOLVED' });
+    expect(await gateway.pendingOrders()).toEqual([input]);
+    expect(request.mock.calls.some(([path]) => path.endsWith('/payment-url'))).toBe(false);
+  });
+
+  it('旧买家详情省略商品和数量时仍按单号和金额核对（STORE-04）', async () => {
+    const { gateway } = setup(async (path) => (path === '/orders' ? created : { order: { ...created, amount: 20 } }));
+    const { orderNo } = created;
+    await gateway.submitOrder(input);
+    expect(await gateway.pendingOrders()).toEqual([input]);
+    await expect(gateway.order(orderNo)).resolves.toMatchObject({ orderNo, amount: 20 });
+    expect(await gateway.pendingOrders()).toEqual([]);
+  });
+
+  it.each([
+    { productId: 8 },
+    { quantity: 1 },
+    { amount: 19 },
+    { amount: 21, status: 'paying' },
+    { quantity: undefined, productId: 8 },
+    { productId: undefined, quantity: 3 },
+    { amount: undefined }
+  ])(
+    'keeps a recovered order locked when the buyer detail conflicts with the purchase %j (STORE-04)',
+    async (patch) => {
+      let mismatch = true;
+      const { gateway, request } = setup(async (path) => {
+        if (path === '/orders') throw unconfirmed;
+        if (path.startsWith('/order-submissions/')) return found;
+        if (path === detailPath) return { order: mismatch ? { ...detail, ...patch } : detail };
+        throw new Error('Unexpected order action');
+      });
+      const { orderNo } = created;
+      await expect(gateway.submitOrder(input)).resolves.toEqual({ state: 'created', orderNo });
+      const resumed = createStoreOrders(request, '11');
+      await expect(resumed.order(orderNo)).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+      await expect(resumed.paymentUrl(orderNo)).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+      await expect(resumed.cancelOrder(orderNo)).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+      await expect(resumed.refreshOrder(orderNo)).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+      await expect(resumed.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_UNRESOLVED' });
+      expect(await resumed.pendingOrders()).toEqual([input]);
+      expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(1);
+      expect(request.mock.calls.some(([path]) => path.startsWith('/orders/' + orderNo + '/'))).toBe(false);
+      mismatch = false;
+      await expect(resumed.order(orderNo)).resolves.toMatchObject({ orderNo, canPay: true });
+      expect(await resumed.pendingOrders()).toEqual([]);
+    }
+  );
 });

@@ -2,10 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ImageURISource } from 'react-native';
 import {
   markOriginalImageDisplayed,
-  originalImageDisplayRevision,
+  lastOriginalImageDisplay,
   originalImageDisplayIdentity,
   subscribeOriginalImageIdentity
 } from './originalImageLoading';
+
+vi.mock('react-native', () => ({ NativeModules: {} }));
 
 describe('original image progressive loading', () => {
   it('isolates displayed originals by the complete media request identity', () => {
@@ -21,54 +23,18 @@ describe('original image progressive loading', () => {
       uri: url
     } as ImageURISource & { cacheKey: string });
 
-    expect(originalImageDisplayRevision(epochOne)).toBe(0);
-    expect(originalImageDisplayRevision(epochTwo)).toBe(0);
+    expect(lastOriginalImageDisplay(epochOne)).toBeUndefined();
+    expect(lastOriginalImageDisplay(epochTwo)).toBeUndefined();
     markOriginalImageDisplayed(epochOne);
-    expect(originalImageDisplayRevision(epochOne)).toBe(1);
-    expect(originalImageDisplayRevision(epochTwo)).toBe(0);
+    expect(lastOriginalImageDisplay(epochOne)).toBeDefined();
+    expect(lastOriginalImageDisplay(epochTwo)).toBeUndefined();
   });
 
-  it('notifies only listeners for the displayed media identity', () => {
-    const sourceA = originalImageDisplayIdentity({ uri: 'https://img.example.com/notified-original-a.png' });
-    const sourceB = originalImageDisplayIdentity({ uri: 'https://img.example.com/notified-original-b.png' });
-    const listenerA = vi.fn();
-    const listenerB = vi.fn();
-    const unsubscribeA = subscribeOriginalImageIdentity(sourceA, listenerA);
-    const unsubscribeB = subscribeOriginalImageIdentity(sourceB, listenerB);
-
-    markOriginalImageDisplayed(sourceA);
-
-    expect(listenerA).toHaveBeenCalledTimes(1);
-    expect(listenerB).not.toHaveBeenCalled();
-    unsubscribeA();
-    unsubscribeB();
-  });
-
-  it('keeps snapshot reads pure and promotes committed subscriptions', () => {
-    const sources = Array.from({ length: 514 }, (_, index) =>
-      originalImageDisplayIdentity({
-        uri: `https://img.example.com/lru-original-${index}.png`
-      })
-    );
-
-    sources.slice(0, 512).forEach(markOriginalImageDisplayed);
-    expect(originalImageDisplayRevision(sources[0])).toBe(1);
-    markOriginalImageDisplayed(sources[512]);
-
-    expect(originalImageDisplayRevision(sources[0])).toBe(0);
-    expect(originalImageDisplayRevision(sources[1])).toBe(1);
-
-    const unsubscribe = subscribeOriginalImageIdentity(sources[1], () => {});
-    unsubscribe();
-    markOriginalImageDisplayed(sources[513]);
-
-    expect(originalImageDisplayRevision(sources[1])).toBe(1);
-    expect(originalImageDisplayRevision(sources[2])).toBe(0);
-  });
-
-  it('retains active revision listeners until they unsubscribe', () => {
+  it('retains active display records until they unsubscribe', () => {
     const activeSource = originalImageDisplayIdentity({ uri: 'https://img.example.com/active-original.png' });
     markOriginalImageDisplayed(activeSource);
+    const display = lastOriginalImageDisplay(activeSource);
+    expect(display).toBeDefined();
     const unsubscribe = subscribeOriginalImageIdentity(activeSource, () => {});
 
     Array.from({ length: 512 }, (_, index) =>
@@ -76,7 +42,7 @@ describe('original image progressive loading', () => {
         uri: `https://img.example.com/active-pressure-${index}.png`
       })
     ).forEach(markOriginalImageDisplayed);
-    expect(originalImageDisplayRevision(activeSource)).toBe(1);
+    expect(lastOriginalImageDisplay(activeSource)).toBe(display);
 
     unsubscribe();
     Array.from({ length: 512 }, (_, index) =>
@@ -84,7 +50,7 @@ describe('original image progressive loading', () => {
         uri: `https://img.example.com/post-unsubscribe-pressure-${index}.png`
       })
     ).forEach(markOriginalImageDisplayed);
-    expect(originalImageDisplayRevision(activeSource)).toBe(0);
+    expect(lastOriginalImageDisplay(activeSource)).toBeUndefined();
   });
 
   it('bounds eviction work while active originals exceed capacity and preserves their release order', () => {
@@ -95,27 +61,28 @@ describe('original image progressive loading', () => {
     const active = sources.slice(0, 1_024);
     let notifications = 0;
     const releases = active.map((source) => subscribeOriginalImageIdentity(source, () => notifications++));
+    const identities = new Set(sources);
     const originalHas = Map.prototype.has;
     let membershipProbes = 0;
     const has = vi.spyOn(Map.prototype, 'has').mockImplementation(function (this: Map<unknown, unknown>, key) {
-      if (typeof key === 'string' && key.startsWith(prefix)) membershipProbes++;
+      if (identities.has(key)) membershipProbes++;
       return originalHas.call(this, key);
     });
     try {
       active.forEach(markOriginalImageDisplayed);
       markOriginalImageDisplayed(active[0]);
       sources.slice(active.length).forEach(markOriginalImageDisplayed);
-      expect(active.map(originalImageDisplayRevision)).toEqual([2, ...Array(1_023).fill(1)]);
-      expect(sources.slice(active.length).map(originalImageDisplayRevision)).toEqual(Array(1_024).fill(0));
+      expect(active.every(lastOriginalImageDisplay)).toBe(true);
+      expect(sources.slice(active.length).some(lastOriginalImageDisplay)).toBe(false);
       expect(notifications).toBe(1_025);
     } finally {
       releases.reverse().forEach((release) => release());
       has.mockRestore();
     }
-    expect(active.map(originalImageDisplayRevision)).toEqual([2, ...Array(511).fill(1), ...Array(512).fill(0)]);
+    expect(active.filter(lastOriginalImageDisplay)).toEqual(active.slice(0, 512));
     markOriginalImageDisplayed(originalImageDisplayIdentity({ uri: `${prefix}next.png` }));
-    expect(originalImageDisplayRevision(active[1])).toBe(0);
-    expect(originalImageDisplayRevision(active[0])).toBe(2);
+    expect(lastOriginalImageDisplay(active[1])).toBeUndefined();
+    expect(lastOriginalImageDisplay(active[0])).toBeDefined();
     expect(membershipProbes).toBeLessThanOrEqual(sources.length * 2);
   });
 
@@ -138,7 +105,7 @@ describe('original image progressive loading', () => {
         })
       ).forEach(markOriginalImageDisplayed);
       expect(listener).toHaveBeenCalledTimes(2);
-      expect(originalImageDisplayRevision(source)).toBe(2);
+      expect(lastOriginalImageDisplay(source)).toBeDefined();
     } finally {
       release();
       retainOtherListener();

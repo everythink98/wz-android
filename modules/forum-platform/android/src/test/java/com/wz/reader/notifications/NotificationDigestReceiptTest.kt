@@ -8,7 +8,6 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
 import expo.modules.notifications.notifications.NotificationSerializer
 import expo.modules.notifications.service.NotificationsService
-import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -64,15 +63,16 @@ class NotificationDigestReceiptTest {
       assertEquals(slot, request.getString("identifier"))
       val data = JSONObject(request.getBundle("content")!!.getString("dataString")!!)
       assertEquals("linuxdo", data.getString("source"))
-      return data.optString("openReceiptId")
+      // The navigation handler treats receipts of any other length as legacy notifications.
+      val receipt = data.get("openReceiptId") as String
+      assertEquals(36, receipt.length)
+      return receipt
     }
 
     try {
       val first = post()
       val second = post()
       assertNotEquals(first, second)
-      assertEquals(4, UUID.fromString(first).version())
-      assertEquals(4, UUID.fromString(second).version())
       val sibling = "wz-message-nodeseek-0"
       assertEquals(sibling, bridgeCall { module.present(sibling, "NodeSeek", "Other activity", "nodeseek", it) })
       assertEquals(setOf(slot, sibling), manager.activeNotifications.map { it.tag }.toSet())

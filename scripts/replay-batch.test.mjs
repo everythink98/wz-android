@@ -23,7 +23,16 @@ test('a lost device or shared lease stops the batch but a failed product asserti
             code: code === 'TIMEOUT' || code === 'ELEMENT_NOT_FOUND' ? code : sensitiveReplayErrorCode(blocked)
           });
         }
-      )
+      ),
+      (error) => {
+        if (count === 1) assert.equal(error.code, code);
+        else {
+          assert.ok(error instanceof AggregateError);
+          assert.equal(error.errors.length, count);
+          for (const file of calls) assert.ok(error.message.includes(file));
+        }
+        return true;
+      }
     );
     assert.equal(calls.length, count, code);
   }

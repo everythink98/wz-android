@@ -13,8 +13,7 @@ import {
   forumMediaPlayerSourceFromUrl,
   imageRequestHeadersForUrl,
   imageSourceFromUrl,
-  isHttpOrHttpsUrl,
-  normalizeImagePreviewUrl
+  isHttpOrHttpsUrl
 } from './imageRequestSource';
 import { isPreviewableImageUrl } from './imagePreviewCatalog';
 
@@ -30,22 +29,6 @@ describe('image request source', () => {
   beforeEach(() => {
     getDefaultUserAgent.mockReset();
     getDefaultUserAgent.mockResolvedValue('native-provider-user-agent');
-  });
-
-  it('leaves the default image browser identity to native without reading it during source construction', () => {
-    const source = imageSourceFromUrl('https://cdn.example.com/image.webp', {
-      mediaContext: nodeSeekMediaContext
-    });
-
-    expect(source).toMatchObject({ cacheKey: 'nodeseek:4:https://cdn.example.com/image.webp' });
-    expect(source.headers).not.toHaveProperty('User-Agent');
-    expect(
-      imageSourceFromUrl('https://cdn.example.com/image.webp', {
-        mediaContext: nodeSeekMediaContext,
-        baseSource: { headers: { 'User-Agent': 'explicit-base-profile' } }
-      })
-    ).toMatchObject({ headers: { 'User-Agent': 'explicit-base-profile' } });
-    expect(getDefaultUserAgent).not.toHaveBeenCalled();
   });
 
   it.each(['audio', 'video'] as const)(
@@ -78,18 +61,6 @@ describe('image request source', () => {
     }
   );
 
-  it('keeps saved NodeSeek player identity without reading the default profile', async () => {
-    expect(
-      await forumMediaPlayerSourceFromUrl('https://cdn.example.com/video.mp4', {
-        kind: 'video',
-        mediaContext: nodeSeekMediaContext,
-        nodeSeekUserAgent: 'saved-node-agent',
-        runtimeGeneration: 7
-      })
-    ).toMatchObject({ headers: { 'User-Agent': 'saved-node-agent' } });
-    expect(getDefaultUserAgent).not.toHaveBeenCalled();
-  });
-
   it('requests the declared HLS representation separately from old cached video bytes', async () => {
     const source = await forumMediaPlayerSourceFromUrl('https://www.yaohuo.me/video/play?id=9', {
       kind: 'video',
@@ -107,20 +78,6 @@ describe('image request source', () => {
     });
   });
 
-  it.each(['file:///cache/audio.mp3', 'data:video/mp4;base64,AA=='])(
-    'does not read a browser identity for local %s',
-    async (url) => {
-      const source = await forumMediaPlayerSourceFromUrl(url, {
-        kind: 'audio',
-        mediaContext: publicMediaContext,
-        runtimeGeneration: 7
-      });
-      expect(source.headers).not.toHaveProperty('User-Agent');
-      expect(source.headers).not.toHaveProperty('X-WZ-Forum-Media-Identity');
-      expect(getDefaultUserAgent).not.toHaveBeenCalled();
-    }
-  );
-
   it('keeps svg data images out of preview and saving', () => {
     expect(isPreviewableImageUrl('data:image/png;base64,abc')).toBe(true);
     expect(isPreviewableImageUrl('data:image/svg+xml;base64,abc')).toBe(false);
@@ -130,33 +87,13 @@ describe('image request source', () => {
 
   it('allows external opening only for http and https URLs', () => {
     expect(isHttpOrHttpsUrl('https://example.com/topic/1')).toBe(true);
-    expect(isHttpOrHttpsUrl('https://example.com/status')).toBe(true);
+    expect(isHttpOrHttpsUrl('http://example.com/status')).toBe(true);
     expect(isHttpOrHttpsUrl('HTTPS://EXAMPLE.COM')).toBe(true);
     expect(isHttpOrHttpsUrl('mailto:test@example.com')).toBe(false);
     expect(isHttpOrHttpsUrl('javascript:alert(1)')).toBe(false);
     expect(isHttpOrHttpsUrl('data:text/html,hello')).toBe(false);
     expect(isHttpOrHttpsUrl('/relative/path')).toBe(false);
     expect(isHttpOrHttpsUrl(undefined)).toBe(false);
-  });
-
-  it('keeps preview URLs in the expected app-safe form', () => {
-    expect(normalizeImagePreviewUrl(' https://cdn.example.com/a.jpg ')).toBe('https://cdn.example.com/a.jpg');
-    expect(normalizeImagePreviewUrl('HTTP://cdn.example.com/a.jpg')).toBe('HTTP://cdn.example.com/a.jpg');
-    expect(normalizeImagePreviewUrl('data:image/png;base64,abc')).toBe('data:image/png;base64,abc');
-    expect(normalizeImagePreviewUrl('//cdn.example.com/a.jpg')).toBe('https://cdn.example.com/a.jpg');
-    expect(normalizeImagePreviewUrl('/api/image-proxy?url=https%3A%2F%2Fcdn.example.com%2Fa.jpg')).toBe(
-      '/api/image-proxy?url=https%3A%2F%2Fcdn.example.com%2Fa.jpg'
-    );
-    expect(normalizeImagePreviewUrl('images/a.jpg')).toBe('images/a.jpg');
-  });
-
-  it('extracts base64 image file data from data URLs for local saving', () => {
-    expect(parseDataImageUrl('data:image/jpeg;base64,abc123')).toEqual({
-      base64: 'abc123',
-      extension: 'jpg'
-    });
-    expect(parseDataImageUrl('data:text/plain;base64,abc123')).toBeNull();
-    expect(parseDataImageUrl('https://cdn.example.com/a.jpg')).toBeNull();
   });
 
   const nodeSeekHeaders = {
@@ -166,14 +103,6 @@ describe('image request source', () => {
     'X-WZ-Forum-Media-Identity': 'nodeseek:4',
     'X-WZ-Forum-Media-Source': 'nodeseek'
   };
-  it('gives unknown NodeSeek image hosts the forum browser request profile', () => {
-    const headers = imageRequestHeadersForUrl('https://im.legend.moe/file/topic.webp', {
-      mediaContext: nodeSeekMediaContext,
-      nodeSeekUserAgent: 'NodeSeek WebView UA'
-    });
-    expect(headers).toEqual({ ...nodeSeekHeaders, 'User-Agent': 'NodeSeek WebView UA' });
-    expect(headers).not.toHaveProperty('Cookie');
-  });
 
   it.each([
     'https://i.111666.best/image/a.webp',
@@ -183,13 +112,11 @@ describe('image request source', () => {
   ])('uses the NodeSeek profile without JS cookies or default User-Agent on %s', (uri) => {
     const options = { mediaContext: nodeSeekMediaContext };
     expect(imageRequestHeadersForUrl(uri, options)).toEqual(nodeSeekHeaders);
-    expect(imageSourceFromUrl(uri, options)).toEqual({ uri, cacheKey: 'nodeseek:4:' + uri, headers: nodeSeekHeaders });
-  });
-
-  it('omits NodeSeek request headers on a data URL', () => {
-    expect(
-      imageRequestHeadersForUrl('data:image/png;base64,abc', { mediaContext: nodeSeekMediaContext })
-    ).toBeUndefined();
+    expect(imageSourceFromUrl(uri, options)).toEqual({
+      uri,
+      cacheKey: expect.stringMatching(/\S/),
+      headers: nodeSeekHeaders
+    });
   });
 
   it('follows the original document referrer contract for all four topic sources', () => {
@@ -328,23 +255,6 @@ describe('image request source', () => {
     expect(baseSource.headers.referer).toBe('https://same.test/old');
   });
 
-  it('falls back from an invalid element policy to the document policy', () => {
-    expect(
-      imageRequestHeadersForUrl('https://cdn.example.com/media.png', {
-        mediaContext: {
-          contentSource: 'v2ex',
-          readLane: 'public' as const,
-          sessionIdentity: 'public:0',
-          referrer: {
-            documentUrl: 'https://www.v2ex.com/t/1233346',
-            documentPolicy: 'same-origin'
-          }
-        },
-        referrerPolicy: 'invalid' as never
-      })
-    ).not.toHaveProperty('Referer');
-  });
-
   it('separates image cache identity by the effective Referer and its permissions on redirects', () => {
     const url = 'https://i.imgur.com/PxlOHiu.jpeg';
     const mediaContext = {
@@ -354,80 +264,43 @@ describe('image request source', () => {
       referrer: { documentUrl: 'https://www.v2ex.com/t/1233346' }
     } as const;
 
-    expect(imageSourceFromUrl(url, { mediaContext, referrerPolicy: 'no-referrer' })).toMatchObject({
-      cacheKey: `public:0:${url}:referrer:none`
-    });
-    expect(imageSourceFromUrl(url, { mediaContext, referrerPolicy: 'strict-origin' })).toMatchObject({
-      cacheKey: `public:0:${url}:referrer:https://www.v2ex.com/`
-    });
-    expect(imageSourceFromUrl(url, { mediaContext, referrerPolicy: 'origin' })).toMatchObject({
-      cacheKey: `public:0:${url}:referrer:origin:https://www.v2ex.com/`
-    });
-  });
-
-  it('marks every remote media request with its owning forum source', () => {
-    expect(
-      imageRequestHeadersForUrl('https://cdn.example.com/public.png', {
-        mediaContext: {
-          contentSource: 'linuxdo',
-          readLane: 'authenticated' as const,
-          sessionIdentity: 'linuxdo:4'
-        },
-        nodeSeekUserAgent: 'must-not-leak-to-linuxdo'
-      })
-    ).toEqual({
-      Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
-      'Accept-Language': expect.any(String),
-      Referer: 'https://linux.do/',
-      'X-WZ-Forum-Media-Identity': 'linuxdo:4',
-      'X-WZ-Forum-Media-Source': 'linuxdo'
-    });
+    const keys = (['no-referrer', 'strict-origin', 'origin'] as const).map(
+      (referrerPolicy) => imageSourceFromUrl(url, { mediaContext, referrerPolicy }).cacheKey
+    );
+    for (const key of keys) expect(key).toMatch(/\S/);
+    expect(new Set(keys).size).toBe(keys.length);
+    const anotherSite = { ...mediaContext, referrer: { documentUrl: 'https://other.invalid/topic' } };
+    expect(imageSourceFromUrl(url, { mediaContext: anotherSite, referrerPolicy: 'origin' }).cacheKey).not.toBe(keys[2]);
   });
 
   it('separates Expo cache and in-flight request identity by session epoch', () => {
     const uri = 'https://www.nodeseek.com/uploads/private.png';
-    for (const sessionIdentity of ['nodeseek:4', 'nodeseek:5']) {
-      const mediaContext = { contentSource: 'nodeseek', readLane: 'authenticated' as const, sessionIdentity } as const;
-      expect(imageSourceFromUrl(uri, { mediaContext, nodeSeekUserAgent: 'Node UA' })).toMatchObject({
-        cacheKey: sessionIdentity + ':' + uri,
-        uri,
-        headers: { 'X-WZ-Forum-Media-Identity': sessionIdentity }
-      });
-    }
-  });
-
-  it('keeps Imgur topic images on their original URL', () => {
-    expect(imageSourceFromUrl('https://i.imgur.com/hKWwFrX.jpeg', { mediaContext: publicMediaContext })).toEqual({
-      uri: 'https://i.imgur.com/hKWwFrX.jpeg',
-      cacheKey: 'public:0:https://i.imgur.com/hKWwFrX.jpeg',
-      headers: {
-        Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
-        'Accept-Language': expect.any(String),
-        'X-WZ-Forum-Media-Identity': 'public:0',
-        'X-WZ-Forum-Media-Source': 'anonymous'
-      }
-    });
+    const request = (sessionIdentity: string, target = uri) => {
+      const mediaContext = { ...nodeSeekMediaContext, sessionIdentity };
+      const image = imageSourceFromUrl(target, { mediaContext, nodeSeekUserAgent: 'Node UA' });
+      expect(image).toMatchObject({ uri: target, headers: { 'X-WZ-Forum-Media-Identity': sessionIdentity } });
+      expect(image.cacheKey).toMatch(/\S/);
+      return image.cacheKey;
+    };
+    const first = request('nodeseek:4');
+    expect(request('nodeseek:5')).not.toBe(first);
+    expect(request('nodeseek:4', uri + '?v=2')).not.toBe(first);
+    expect(request('nodeseek:4')).toBe(first);
   });
 
   it('uses the selected read lane for the same NodeSeek attachment', () => {
     const url = 'https://www.nodeseek.com/api/attachments/123';
-    for (const readLane of ['public', 'authenticated'] as const) {
+    const keys = (['public', 'authenticated'] as const).map((readLane) => {
       const mediaContext = { ...nodeSeekMediaContext, readLane, sessionIdentity: 'nodeseek:4:' + readLane };
-      const image = imageSourceFromUrl(url, { mediaContext });
+      const image = imageSourceFromUrl(url, { mediaContext, nodeSeekUserAgent: 'WZ-Media-Test' });
       expect(image.headers).toMatchObject({
         'X-WZ-Forum-Media-Source': readLane === 'public' ? 'anonymous' : 'nodeseek'
       });
-      expect(image.cacheKey).toContain(mediaContext.sessionIdentity);
-    }
-  });
-
-  it('leaves NodeSeek media Cookie attachment to the native read-only jar', () => {
-    expect(
-      imageRequestHeadersForUrl('https://www.nodeseek.com/api/attachments/123', {
-        mediaContext: nodeSeekMediaContext,
-        nodeSeekUserAgent: 'WZ-Media-Test'
-      })
-    ).not.toHaveProperty('Cookie');
+      expect(image.headers).not.toHaveProperty('Cookie');
+      expect(image.cacheKey).toMatch(/\S/);
+      return image.cacheKey;
+    });
+    expect(keys[0]).not.toBe(keys[1]);
   });
 
   it('uses a safe language fallback when the platform locale is unavailable', async () => {

@@ -1,17 +1,29 @@
 import { evidence, evidenceKey } from './verification-evidence.mjs';
-import { checkAndroidArtifact } from './android-artifact.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
+import { checkAndroidArtifact, checkReplayInputs, recordReplayInput } from './android-artifact.mjs';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
 import path from 'node:path';
-import { installDeviceApk } from './device-apk-install.mjs';
+import { installCheckedDeviceApk } from './device-apk-install.mjs';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { PNG } from 'pngjs';
 import { assertAgentDeviceVersion, assertCompleteDeviceReplay, runAgentDevice } from './agent-device-runtime.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
+import { runProofCleanup } from './proof-cleanup.mjs';
 import { proofDeviceForSerial, withProofCheckpoint } from './review-proof-checkpoint.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
+const captureReplay = 'dev/visual-gallery/capture.ad';
 export const baselineDirectory = path.join(root, '.codex-tmp', 'visual-baselines', 'api35-standard');
 const scenes = [
   'search.idle.recent',
@@ -90,7 +102,7 @@ export function loadApprovedVisualBaseline(directory) {
   return report;
 }
 
-function approveVisualBaseline(candidate) {
+export function approveVisualBaseline(candidate, destination) {
   const report = readJson(path.join(candidate, 'candidate.json'));
   if (
     report.status !== 'NEEDS_REVIEW' ||
@@ -99,6 +111,8 @@ function approveVisualBaseline(candidate) {
     report.restoration?.phase !== 'restored'
   )
     throw new Error('Candidate lacks three stable captures and a completed checkpoint restore');
+  if (report.inputs?.replays?.[captureReplay] !== hashFile(path.join(root, captureReplay)))
+    throw new Error('Visual replay changed since candidate capture');
   for (const frame of visualFrames) {
     const record = report.frames.find((item) => item.name === frame.name);
     if (!record || record.captures?.length !== 3) throw new Error('Incomplete candidate matrix');
@@ -109,37 +123,48 @@ function approveVisualBaseline(candidate) {
     }
   }
   for (let round = 1; round <= 3; round++) assertVisualFontFrames(path.join(candidate, `round-${round}`));
-  mkdirSync(baselineDirectory, { recursive: true });
-  for (const frame of visualFrames)
-    copyFileSync(path.join(candidate, 'round-1', frame.name), path.join(baselineDirectory, frame.name));
-  writeFileSync(
-    path.join(baselineDirectory, 'baseline.json'),
-    JSON.stringify(
-      {
-        ...report,
-        status: 'APPROVED',
-        scope: 'visual:baseline',
-        approvedAt: new Date().toISOString(),
-        candidate: path.resolve(candidate)
+  mkdirSync(path.dirname(destination), { recursive: true });
+  const staged = mkdtempSync(destination + '.pending-');
+  let previous;
+  try {
+    for (const frame of visualFrames)
+      copyFileSync(path.join(candidate, 'round-1', frame.name), path.join(staged, frame.name));
+    writeFileSync(
+      path.join(staged, 'baseline.json'),
+      JSON.stringify(
+        {
+          ...report,
+          status: 'APPROVED',
+          scope: 'visual:baseline',
+          approvedAt: new Date().toISOString(),
+          candidate: path.resolve(candidate)
+        },
+        null,
+        2
+      )
+    );
+    loadApprovedVisualBaseline(staged);
+    // Keep the prior approval available for recovery even if the process stops between renames.
+    if (existsSync(destination)) {
+      const backup = destination + '.previous-' + randomUUID();
+      renameSync(destination, backup);
+      previous = backup;
+    }
+    renameSync(staged, destination);
+  } catch (error) {
+    runProofCleanup({ error }, 'Visual baseline rollback failed. Check ' + (previous ?? staged), [
+      () => {
+        if (previous) renameSync(previous, destination);
       },
-      null,
-      2
-    )
-  );
+      () => rmSync(staged, { recursive: true, force: true })
+    ]);
+    throw error;
+  }
 }
 
-function buildGallery() {
-  const { apk } = buildDeviceProof(root, {
-    name: 'visual-gallery',
-    entryFile: 'dev/visual-gallery/index.ts',
-    scheme: 'wzvisual'
-  });
-  console.log(`Gallery APK: ${apk}`);
-  return apk;
-}
-
-async function main() {
+export async function runVisualDevice(args = process.argv.slice(2)) {
   const { values } = parseArgs({
+    args,
     options: {
       serial: { type: 'string' },
       apk: { type: 'string' },
@@ -153,14 +178,15 @@ async function main() {
     const relative = path.relative(path.join(root, '.codex-tmp', 'visual-runs'), candidate);
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative))
       throw new Error('Approve an existing ignored visual candidate directory');
-    approveVisualBaseline(candidate);
+    approveVisualBaseline(candidate, baselineDirectory);
     console.log(`Approved ${visualFrames.length} reviewed visual baselines: ${baselineDirectory}`);
     return;
   }
   if (!values.serial || Boolean(values.apk) === Boolean(values.build))
     throw new Error('Use --serial and exactly one of --apk / --build');
-  let build =
-    values.apk && checkAndroidArtifact(root, path.resolve(values.apk), { entry: 'dev/visual-gallery/index.ts' });
+  const entry = 'dev/visual-gallery/index.ts';
+  let apk = values.apk && path.resolve(values.apk);
+  let build = apk && checkAndroidArtifact(root, apk, { entry });
   const baseline = values['capture-baseline'] ? undefined : loadApprovedVisualBaseline(baselineDirectory);
   const version = assertAgentDeviceVersion(root);
   const device = proofDeviceForSerial(values.serial);
@@ -191,16 +217,21 @@ async function main() {
   const runs = path.join(root, '.codex-tmp', 'visual-runs');
   mkdirSync(runs, { recursive: true });
   const directory = mkdtempSync(path.join(runs, 'capture-'));
-  const apk = values.build ? buildGallery() : path.resolve(values.apk);
-  build ??= checkAndroidArtifact(root, apk, { entry: 'dev/visual-gallery/index.ts' });
+  if (values.build) {
+    const built = buildDeviceProof(root, { name: 'visual-gallery', entryFile: entry, scheme: 'wzvisual' });
+    apk = built.apk;
+    build = { ...built.artifact, scope: 'current' };
+    console.log(`Gallery APK: ${apk}`);
+  }
   const started = Date.now();
+  const replays = {};
   let report;
   try {
     const outcome = await withProofCheckpoint({
       privateStorage: true,
       directory: path.join(root, '.codex-tmp', 'review-remediation-checkpoints', device.avd),
       device,
-      prepare: () => installDeviceApk({ adb: device.adb, pkg: device.package, apk, expected: before }),
+      prepare: () => installCheckedDeviceApk(root, build, { adb, pkg: device.package, apk, expected: before }),
       run: async () => {
         report = {
           environment,
@@ -218,7 +249,8 @@ async function main() {
           for (const frame of visualFrames) {
             const image = path.join(target, frame.name);
             const session = `visual-${path.basename(directory)}-${round}-${frame.scene}-${frame.theme}-${frame.font}`;
-            const replayFile = path.join(root, 'dev', 'visual-gallery', 'capture.ad');
+            const replayFile = path.join(root, captureReplay);
+            recordReplayInput(root, replays, replayFile);
             const junit = path.join(target, `${frame.name}.junit.xml`);
             const args = [
               'test',
@@ -262,6 +294,7 @@ async function main() {
                 writeFileSync(
                   path.join(target, `failure-${frame.name}`),
                   execFileSync('adb', ['-s', values.serial, 'exec-out', 'screencap', '-p'], {
+                    env: unsignedReleaseChildEnv(process.env, {}),
                     maxBuffer: 16 * 1024 * 1024
                   })
                 );
@@ -298,6 +331,7 @@ async function main() {
         return report;
       }
     });
+    checkReplayInputs(root, replays);
     report = {
       ...outcome.result,
       restoration: outcome.checkpoint,
@@ -306,10 +340,15 @@ async function main() {
         status: baseline ? 'PASS' : 'NEEDS_REVIEW',
         startedAt: started,
         checks: outcome.result.frames.map((f) => f.name),
-        inputs: { build, environment, baseline: baseline ? evidenceKey([baseline.approvedAt, baseline.frames]) : null }
+        inputs: {
+          build,
+          environment,
+          installation: evidenceKey([before.uid, before.firstInstallTime]),
+          replays,
+          baseline: baseline ? evidenceKey([baseline.approvedAt, baseline.frames]) : null
+        }
       }),
-      stable: Boolean(values['capture-baseline']),
-      elapsedMs: Date.now() - started
+      stable: Boolean(values['capture-baseline'])
     };
     writeFileSync(
       path.join(directory, values['capture-baseline'] ? 'candidate.json' : 'result.json'),
@@ -338,4 +377,4 @@ async function main() {
   }
 }
 
-if (import.meta.main) await main();
+if (import.meta.main) await runVisualDevice();

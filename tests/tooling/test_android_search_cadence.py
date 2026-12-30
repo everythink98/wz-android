@@ -124,6 +124,19 @@ class SearchCadenceTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertFalse(self.verify(sample)["fixedPeriodVerified"])
 
+    def test_quarter_second_counts_do_not_hide_repeated_off_grid_intervals(self):
+        rows = self.capture()
+        pulses = [row for row in rows if row["kind"] == "pulse"]
+        pulses[50]["ts"] += 4_000_000  # A delayed notification affects its two neighboring intervals.
+        reference = self.verify(rows)
+        self.assertTrue(reference["fixedPeriodVerified"])
+        for i, pulse in enumerate(pulses):
+            # 120, 120, 60 Hz repeating still gives the same 90 pulses per second.
+            pulse["ts"] = self.start + round((3 * (i // 3) + .4 + .75 * (i % 3)) * self.period)
+        mixed = self.verify(rows)
+        self.assertEqual(mixed["quarterSecondPulseCounts"], reference["quarterSecondPulseCounts"])
+        self.assertFalse(mixed["fixedPeriodVerified"])
+
     def test_a_scheduler_vote_alone_or_a_mixed_rate_cannot_prove_three_seconds_at_fixed_hz(self):
         rows = self.capture()
         cases = {

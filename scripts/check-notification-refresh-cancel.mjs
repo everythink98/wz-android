@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout } from 'node:timers/promises';
 import { withAndroidGestures, prepareDeviceEvidence } from './agent-device-runtime.mjs';
-import { captureRefreshIndicatorBlue, sendMotionEvents } from './feed-gesture-helpers.mjs';
+import { assertPendingRefresh, captureRefreshIndicatorBlue, sendMotionEvents } from './feed-gesture-helpers.mjs';
 
 // Light theme, aggregate notification list at the top. Does not open messages or mark them read.
 const serial = process.env.ANDROID_SERIAL;
@@ -47,6 +47,8 @@ await withAndroidGestures(serial, async ({ run: device, snapshot }) => {
   console.log(JSON.stringify({ baselineBlue: baseline.blue, cancelledBlue: cancelled.blue }));
   assert(cancelled.blue <= baseline.blue + 20, 'Cancelled notification refresh must retract without another touch.');
   device('gesture', 'pan', String(x), String(y), '0', String(end - y), '800');
+  await setTimeout(1000);
+  assertPendingRefresh(capture('refreshing').blue, baseline.blue);
   let refreshed;
   for (let attempt = 0; attempt < 20; attempt++) {
     await setTimeout(3000);

@@ -1,10 +1,14 @@
 import { useCallback } from 'react';
 import { useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import type { SessionSite, SiteSessionViewModel } from '@/domain/session/siteSessionState';
-import type { AccountOverview, NodeSeekAccountOverview } from '@/domain/forum/accountData';
+import type {
+  AccountOverview,
+  NodeSeekAccountOverview,
+  NodeSeekAttendanceBoard,
+  NodeSeekCheckInState
+} from '@/domain/forum/accountData';
 import type { ReadGateway } from '@/sources/readGateway';
 import { forumQueryKeys } from '@/platform/query/serverState';
-import { nodeSeekAttendanceQuery } from '@/sources/accountAttendance';
 import { useAccountQueryLifetime } from './useAccountQueryLifetime';
 
 export type AccountOverviewGateway = Pick<
@@ -25,11 +29,13 @@ function recentNodeSeekHomepage(client: QueryClient, overviewKey: QueryKey, user
 
 export function useAccountOverview({
   active,
+  attendance,
   gateway,
   session,
   site
 }: {
   active: boolean;
+  attendance?: { state: NodeSeekCheckInState; observeBoard: (board: NodeSeekAttendanceBoard) => void };
   gateway: AccountOverviewGateway;
   session: SiteSessionViewModel;
   site: SessionSite;
@@ -42,7 +48,7 @@ export function useAccountOverview({
     'user-profile',
     'account-data'
   );
-  const identityAvailable = session.hasConfirmedAccount && session.identityTrust === 'confirmed' && Boolean(userId);
+  const identityAvailable = session.hasConfirmedAccount && Boolean(userId);
   const enabled = active && identityAvailable;
   const showPrivate = identityAvailable && privatePlan.state === 'ready';
   const showProfile = identityAvailable && profilePlan.state === 'ready';
@@ -73,16 +79,21 @@ export function useAccountOverview({
     queryFn: ({ signal }) =>
       gateway.getUserDetails({ source: site, id: userId, username: user?.username, signal }, { plan: profilePlan })
   });
-  const board = nodeSeekAttendanceQuery({ gateway, userId, plan: privatePlan });
+  const pending = attendance?.state.kind === 'result-unknown' || attendance?.state.kind === 'confirmed-pending';
+  const boardKey = forumQueryKeys.accountData({ plan: privatePlan, kind: 'attendance', userId });
   const boardQuery = useQuery({
-    ...board,
+    gcTime: Infinity,
+    queryKey: boardKey,
+    queryFn: async ({ signal }) => {
+      const result = await gateway.getNodeSeekAttendanceBoard({ userId, signal }, { plan: privatePlan });
+      // The observer was captured when this GET started. A cache hit is never a receipt.
+      if (!signal.aborted) attendance?.observeBoard(result);
+      return result;
+    },
+    ...(pending ? { staleTime: 0, refetchOnMount: true } : {}),
     enabled: enabled && privatePlan.state === 'ready' && site === 'nodeseek'
   });
-  const keys = [
-    profileKey,
-    ...(site === 'linuxdo' ? [] : [privateKey]),
-    ...(site === 'nodeseek' ? [board.queryKey] : [])
-  ];
+  const keys = [profileKey, ...(site === 'linuxdo' ? [] : [privateKey]), ...(site === 'nodeseek' ? [boardKey] : [])];
   const visit = useAccountQueryLifetime(queryClient, enabled, keys);
   const refreshKeys = useCallback(
     async (targets: readonly QueryKey[]) => {
@@ -98,7 +109,7 @@ export function useAccountOverview({
   const refresh = () => refreshKeys(keys);
   const retryOverview = () =>
     refreshKeys([...(profileQuery.error ? [profileKey] : []), ...(overviewQuery.error ? [privateKey] : [])]);
-  const retryAttendance = () => refreshKeys([board.queryKey]);
+  const retryAttendance = () => refreshKeys([boardKey]);
 
   return {
     owner: JSON.stringify([site, userId, privatePlan.sessionEpoch]),
@@ -106,10 +117,9 @@ export function useAccountOverview({
     privatePlan,
     profile: (showPrivate ? overviewQuery.data?.profile : undefined) || (showProfile ? profileQuery.data : undefined),
     overview: showPrivate ? overviewQuery.data : undefined,
-    board: showPrivate && site === 'nodeseek' ? boardQuery.data : undefined,
+    board: showPrivate && site === 'nodeseek' && !pending ? boardQuery.data : undefined,
     boardBusy: enabled && boardQuery.isFetching,
     boardError: enabled ? boardQuery.error : null,
-    boardUpdatedAt: boardQuery.dataUpdatedAt,
     busy: enabled && (profileQuery.isFetching || overviewQuery.isFetching),
     error: (readPublicProfile && profileQuery.error) || overviewQuery.error,
     refresh,

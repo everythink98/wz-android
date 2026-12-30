@@ -36,8 +36,8 @@ internal fun hasOutstandingReadRuntimeWork(
   queued: Int,
   running: Int,
   leases: Int,
-  cronetActive: Int
-): Boolean = queued > 0 || running > 0 || leases > 0 || cronetActive > 0
+  transportActive: Int
+): Boolean = queued > 0 || running > 0 || leases > 0 || transportActive > 0
 
 internal class ReadNetworkGenerationProxySelector(
   private val delegate: ProxySelector,
@@ -76,7 +76,8 @@ internal class ReadNetworkRuntimeGeneration(
   val generation: Long,
   baseClient: OkHttpClient,
   private val cookieJar: CookieJar,
-  proxySelectorDelegate: ProxySelector
+  proxySelectorDelegate: ProxySelector,
+  internal val gateway: ((Long) -> GatewaySender)? = null
 ) {
   private val baseEventListenerFactory = baseClient.eventListenerFactory
   private val originVerifier = DohCallScope.originVerifier(baseClient.hostnameVerifier)
@@ -91,12 +92,12 @@ internal class ReadNetworkRuntimeGeneration(
   val forumConnectionPool = ConnectionPool()
   val mediaConnectionPool = ConnectionPool()
   val proxySelector = ReadNetworkGenerationProxySelector(proxySelectorDelegate, baseClient.dns)
-  private val cronetLock = Any()
+  private val transportLock = Any()
   private var mediaTransportRevision = 0L
-  private sealed class TransportCache(val handle: CronetMediaTransportHandle?) {
+  private sealed class TransportCache(val handle: GatewayTransport?) {
     data object Empty : TransportCache(null)
-    class Ready(handle: CronetMediaTransportHandle) : TransportCache(handle)
-    class Sealed(retained: CronetMediaTransportHandle?) : TransportCache(retained)
+    class Ready(handle: GatewayTransport) : TransportCache(handle)
+    class Sealed(retained: GatewayTransport?) : TransportCache(retained)
   }
   private var transportCache: TransportCache = TransportCache.Empty
   @Volatile private var idleSince = 0L
@@ -104,15 +105,13 @@ internal class ReadNetworkRuntimeGeneration(
   private var lastDrainQueued = -1
   private var lastDrainRunning = -1
   private var lastDrainLeases = -1
-  private var lastDrainCronetActive = -1
+  private var lastDrainTransportActive = -1
   @Volatile var retirementTraceIdentity: String? = null
     private set
   @Volatile var retirementSource: String? = null
     private set
-  @Volatile var retirementDiagnosticsEnabled = true
-    private set
   val mediaClient: OkHttpClient = configureMediaClient(baseClient.newBuilder()).build()
-  val imageClient: OkHttpClient = expoImageClient(mediaClient, generation)
+  val imageClient: OkHttpClient = expoImageClient(mediaClient)
 
   init {
     ReadNetworkVideoClientRegistry.register(generation, mediaClient)
@@ -126,63 +125,62 @@ internal class ReadNetworkRuntimeGeneration(
       // A lost pong is detected in <= 8s, leaving scheduling slack inside the 10s controlled budget.
       .pingInterval(4, TimeUnit.SECONDS)
 
-  fun currentMediaTransportGeneration(): Long = synchronized(cronetLock) {
+  fun currentMediaTransportGeneration(): Long = synchronized(transportLock) {
     generation * 1_000_000L + mediaTransportRevision
   }
 
-  fun currentCronetMediaTransport(
-    create: (Long) -> CronetMediaTransportHandle
-  ): CronetMediaTransportHandle = synchronized(cronetLock) {
+  fun currentGatewayTransport(
+    create: (Long) -> GatewayTransport
+  ): GatewayTransport = synchronized(transportLock) {
     check(transportCache !is TransportCache.Sealed) { "媒体网络 generation 已退休" }
     transportCache.handle?.let { return@synchronized it }
     create(currentMediaTransportGeneration()).also { created ->
       transportCache = TransportCache.Ready(created)
       Log.i(
         NETWORK_PROXY_LOG_TAG,
-        "media-cronet phase=publish generation=" + generation +
+        "media-transport phase=publish generation=" + generation +
           " transportGeneration=" + created.generation
       )
     }
   }
 
-  fun resetCronetMediaTransport(): CronetMediaTransportHandle? = synchronized(cronetLock) {
+  fun resetGatewayTransport(): GatewayTransport? = synchronized(transportLock) {
     mediaTransportRevision += 1
     clearTransportCacheLocked()
   }
 
-  fun retireCronetMediaTransport(): CronetMediaTransportHandle? = synchronized(cronetLock) {
+  fun retireGatewayTransport(): GatewayTransport? = synchronized(transportLock) {
     clearTransportCacheLocked()
   }
 
-  private fun clearTransportCacheLocked(): CronetMediaTransportHandle? {
+  private fun clearTransportCacheLocked(): GatewayTransport? {
     val previous = transportCache
     transportCache = if (previous is TransportCache.Sealed) TransportCache.Sealed(null) else TransportCache.Empty
     return previous.handle
   }
 
-  fun installCronetMediaTransportForTests(transport: CronetMediaTransportHandle): Boolean =
-    synchronized(cronetLock) {
+  fun installGatewayTransportForTests(transport: GatewayTransport): Boolean =
+    synchronized(transportLock) {
       if (transportCache !is TransportCache.Empty) false else {
         transportCache = TransportCache.Ready(transport)
         true
       }
     }
 
-  fun activeCronetCalls(): Int = synchronized(cronetLock) {
+  fun activeTransportCalls(): Int = synchronized(transportLock) {
     transportCache.handle?.activeCallsCount() ?: 0
   }
 
-  fun markRetiring(traceIdentity: String, source: String, diagnosticsEnabled: Boolean = true) {
+  fun markRetiring(traceIdentity: String, source: String) {
     retirementTraceIdentity = traceIdentity
     retirementSource = source
-    retirementDiagnosticsEnabled = diagnosticsEnabled
   }
 
   fun cancelsOnRetirement(request: Request): Boolean = retirementSource?.let { source ->
     isForumReadChannelRequest(source, request) && !isRetainedVideoReadRequest(request)
   } == true
 
-  fun sealRetirement() = synchronized(cronetLock) {
+  fun sealRetirement() = synchronized(transportLock) {
     transportCache = TransportCache.Sealed(transportCache.handle)
   }
 
@@ -201,17 +199,17 @@ internal class ReadNetworkRuntimeGeneration(
 
   fun externalLeases(): Int = externalLeaseCount.get()
 
-  fun shouldRecordDrainState(queued: Int, running: Int, leases: Int, cronetActive: Int): Boolean {
+  fun shouldRecordDrainState(queued: Int, running: Int, leases: Int, transportActive: Int): Boolean {
     if (
       queued == lastDrainQueued &&
       running == lastDrainRunning &&
       leases == lastDrainLeases &&
-      cronetActive == lastDrainCronetActive
+      transportActive == lastDrainTransportActive
     ) return false
     lastDrainQueued = queued
     lastDrainRunning = running
     lastDrainLeases = leases
-    lastDrainCronetActive = cronetActive
+    lastDrainTransportActive = transportActive
     return true
   }
 
@@ -221,7 +219,7 @@ internal class ReadNetworkRuntimeGeneration(
         dispatcher.queuedCallsCount(),
         dispatcher.runningCallsCount(),
         externalLeaseCount.get(),
-        activeCronetCalls()
+        activeTransportCalls()
       )
     ) {
       idleSince = 0L
@@ -238,7 +236,7 @@ internal class ReadNetworkRuntimeGeneration(
     ReadNetworkVideoClientRegistry.unregister(generation, mediaClient)
     forumConnectionPool.evictAll()
     mediaConnectionPool.evictAll()
-    retireCronetMediaTransport()?.retire(cancelActive = false)
+    retireGatewayTransport()?.retire(cancelActive = false)
     dispatcher.executorService.shutdown()
   }
 
@@ -261,7 +259,7 @@ internal class ReadNetworkRuntimeGeneration(
     builder.interceptors().removeAll {
       it is ForumReadRequestInterceptor || it is ForumMediaRequestInterceptor ||
         it is RequestDiagnosticInterceptor || it is SingleShotUploadInterceptor ||
-        it is CookieResponseContextInterceptor || it === DohCallScope
+        it is CookieResponseContextInterceptor || it === DohCallScope || it is GatewayDispatch
     }
     builder.networkInterceptors().removeAll {
       it is CookieResponseInterceptor || it is ForumReadClearanceInterceptor || it === ForumMediaReferrerInterceptor ||
@@ -274,6 +272,10 @@ internal class ReadNetworkRuntimeGeneration(
       .addInterceptor(ForumMediaRequestInterceptor())
       .addInterceptor(CookieResponseContextInterceptor(LinuxDoCookieResponses.store))
     if (lane == "forum") builder.addInterceptor(SingleShotUploadInterceptor())
+    gateway?.let {
+      val source = if (lane == "media") GatewayDispatch.Lane.MEDIA else GatewayDispatch.Lane.FORUM
+      builder.addInterceptor(GatewayDispatch(it(generation), source))
+    }
     builder.addNetworkInterceptor(DohCallScope.beforeSend)
       .addNetworkInterceptor(ForumMediaReferrerInterceptor)
       .addNetworkInterceptor(ForumReadClearanceInterceptor())

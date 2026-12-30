@@ -1,4 +1,4 @@
-import type { Reply, ReplyLocationTarget, ReplyOrder, TopicDetail, Source } from '@/domain/forum/models';
+import type { Reply, ReplyLocationTarget, ReplyOrder, Source } from '@/domain/forum/models';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
@@ -10,9 +10,9 @@ import {
   removeReplyFromPage,
   replyCursor,
   replaceReplyPage,
-  type ReplyCursorPosition,
   type ReplyPage,
   type ReplyPageParam,
+  type ReplyRefreshTarget,
   type ReplyWindow
 } from '../model/replyPagination';
 import type { ReplyRefreshCommand } from '../model/types';
@@ -20,42 +20,11 @@ import { shouldApplyEditedReplyFallback } from './actionHelpers';
 
 export type ReplyWrite = Exclude<ReplyRefreshCommand, { kind: 'manual' | 'partial' }>;
 
-export function replyWriteCursor(
-  command: ReplyWrite,
-  current: ReplyWindow | undefined
-): ReplyCursorPosition | undefined {
-  if (command.kind === 'created') return replyCursor(1, null);
-  const index =
-    current?.pages.findIndex((page) => page.items.some((reply) => matchesReplyRefreshTarget(reply, command.target))) ??
-    -1;
-  const page = current?.pages[index];
-  if (!command.position && !page) return;
-  const existing = command.position ?? current?.pageParams[index];
-  return replyCursor(
-    command.position?.page || page?.currentPage || page?.requestedPage || 1,
-    command.position?.offset ?? page?.currentOffset ?? page?.requestedOffset ?? null,
-    existing?.kind === 'cursor' ? existing.endOffset : undefined
-  );
-}
-
-export function replyWritePosition(
-  command: ReplyWrite,
-  cursor: ReplyCursorPosition,
-  count: number | undefined
-): ReplyCursorPosition | { kind: 'start' } {
-  if (
-    command.kind === 'created' ||
-    (command.kind === 'deleted' &&
-      (count === 0 || (count !== undefined && cursor.offset !== null && cursor.offset >= count)))
-  )
-    return { kind: 'start' };
-  return cursor;
-}
-
-export function usesCreatedReplyTarget(command: ReplyWrite, source: Source) {
-  return (
-    command.kind === 'created' && Boolean(command.createdTarget || source === 'nodeseek' || isDiscourseSource(source))
-  );
+export function replyCursorFor(current: ReplyWindow | undefined, target: ReplyRefreshTarget) {
+  const page = current?.pages.find((page) => page.items.some((reply) => matchesReplyRefreshTarget(reply, target)));
+  if (!page?.currentPage) return;
+  const { position } = page;
+  return replyCursor(page.currentPage, page.currentOffset, position.kind === 'cursor' ? position.endOffset : undefined);
 }
 
 function replyLocationTarget(reply: Reply | undefined, pageHint?: number): ReplyLocationTarget | undefined {
@@ -69,26 +38,19 @@ function replyLocationTarget(reply: Reply | undefined, pageHint?: number): Reply
 
 export async function readAfterReplyWrite(
   command: ReplyWrite,
-  refreshedDetail: TopicDetail,
+  replyCount: number | undefined,
   replyOrder: ReplyOrder,
   position: ReplyPageParam,
-  signal: AbortSignal,
   trace: DiagnosticTrace,
-  loadReplyPage: (
-    detail: TopicDetail,
-    order: ReplyOrder,
-    position: ReplyPageParam,
-    signal: AbortSignal,
-    trace: DiagnosticTrace
-  ) => Promise<ReplyPage>
+  readPage: (order: ReplyOrder, position: ReplyPageParam) => Promise<ReplyPage>
 ): Promise<{ pages: [ReplyPage]; createdTarget?: ReplyLocationTarget }> {
-  async function readPage(order: ReplyOrder, cursor: ReplyPageParam) {
-    const page = await loadReplyPage(refreshedDetail, order, cursor, signal, trace);
-    return command.kind === 'deleted' ? removeReplyFromPage(page, command) : page;
+  if (command.kind !== 'created') {
+    const page = await readPage(replyOrder, position);
+    return { pages: [command.kind === 'deleted' ? removeReplyFromPage(page, command) : page] };
   }
 
-  if (command.kind === 'created' && usesCreatedReplyTarget(command, refreshedDetail.source)) {
-    const target = command.createdTarget;
+  const target = command.createdTarget;
+  if (target !== 'latest') {
     markDiagnosticStage(trace, 'apply', {
       state: 'refresh-unconfirmed',
       hasTarget: Boolean(target)
@@ -110,11 +72,7 @@ export async function readAfterReplyWrite(
 
     return { pages: [page], createdTarget: replyLocationTarget(match, page.currentPage) };
   }
-  const known =
-    typeof refreshedDetail.replyCount === 'number'
-      ? refreshedDetail.replyCount > 0
-      : refreshedDetail.source === 'nodeseek';
-  if (position.kind === 'start' && replyOrder === 'oldest' && known) {
+  if (replyOrder === 'oldest' && (replyCount ?? 0) > 0) {
     const tail = await readPage('newest', { kind: 'start' });
     const createdTarget = replyLocationTarget(tail.items[0], tail.currentPage);
     if (!createdTarget) throw new Error('原站未返回可定位的最新回复');
@@ -122,7 +80,6 @@ export async function readAfterReplyWrite(
     return { pages: [page], createdTarget };
   }
   const page = await readPage(replyOrder, position);
-  if (command.kind !== 'created') return { pages: [page] };
   if (!page.items.length) throw new Error('原站未返回可确认的最新回复');
   return {
     pages: [page],
@@ -136,7 +93,6 @@ export function planReplyWriteUpdate(
   position: ReplyPageParam,
   refreshedPage: ReplyPage
 ) {
-  const deleted = command.kind === 'deleted' ? command : undefined;
   const edited =
     command.kind === 'edited'
       ? { commentId: command.target.commentId, contentMarkdown: command.contentMarkdown }
@@ -147,12 +103,8 @@ export function planReplyWriteUpdate(
       : undefined;
 
   function updateWindow(cached: ReplyWindow | undefined) {
-    if (deleted && cached && position.kind === 'cursor') {
-      const pages = mapReplyPages(cached.pages, deleted);
-      return replaceReplyPage({ ...cached, pages }, position, refreshedPage);
-    }
-    const window = replaceReplyPage(cached, position, refreshedPage);
-    if (position.kind !== 'cursor' || !cached) return window;
+    const window = replaceReplyPage(cached, position, refreshedPage, command.kind === 'deleted');
+    if (!edited || position.kind !== 'cursor' || !cached) return window;
     const update = shouldApplyEditedReplyFallback(refreshedPage.items, edited, source)
       ? createEditedReplyUpdater(edited, source)
       : undefined;

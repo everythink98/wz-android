@@ -306,7 +306,7 @@ describe('topic draft validation and category changes', () => {
     ).toHaveProperty('attachments');
   });
 
-  it('enforces Yaohuo sendmoney 8-digit and freemoney 9-digit maxlength bounds', () => {
+  it('checks the numeric upper bounds for Yaohuo sendmoney and freemoney', () => {
     expect(validateTopicDraft({ ...yaohuoDraft(), kind: 'normal', reward: '99999999' }, yh)).toEqual({});
     expect(validateTopicDraft({ ...yaohuoDraft(), kind: 'normal', reward: '100000000' }, yh)).toHaveProperty('reward');
     expect(

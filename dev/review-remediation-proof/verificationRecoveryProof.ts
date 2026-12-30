@@ -1,68 +1,16 @@
+import { appQueryClient } from '@/platform/query/serverState';
 import { useEffect, useRef } from 'react';
 import { NativeModules } from 'react-native';
 import type WebView from 'react-native-webview';
-import * as SecureStore from 'expo-secure-store';
 import type { WebViewMessageEvent } from 'react-native-webview';
+import { useLinuxDoOperation } from '@/features/account/linuxDoOperation';
 import { useVerificationController } from '@/features/account/useVerificationController';
-import { useLocalIdentityRestore } from '@/features/account/useLocalIdentityRestore';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { ReadRecovery } from '../../src/forum/readRecovery';
 import type { ManagedCookieNativeModule } from '@/platform/network/managedCookies';
 import { check } from '../proofCheck';
 
 export const verificationRecoveryProofModes = ['cancel-reopen', 'inactive', 'scope-change', 'unmount'] as const;
-
-export async function verifyLegacyIdentityDeadline({
-  hook,
-  unmount,
-  until
-}: {
-  hook: (
-    useValue: () => ReturnType<typeof useLocalIdentityRestore>
-  ) => Promise<() => ReturnType<typeof useLocalIdentityRestore>>;
-  unmount: () => void;
-  until: (test: () => unknown, message: string) => Promise<void>;
-}) {
-  const native: ManagedCookieNativeModule | undefined = NativeModules.NetworkProxyModule;
-  check(typeof native?.readManagedCookieHeader === 'function', 'Missing native cookie reader');
-  const readCookie = native.readManagedCookieHeader;
-  const original = { getItemAsync: SecureStore.getItemAsync, deleteItemAsync: SecureStore.deleteItemAsync };
-  const sources = ['linuxdo'] as const;
-  let reads = 0;
-  let deletions = 0;
-  let release!: () => void;
-  const first = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  try {
-    // Supply only fixture values. The store and CookieManager on this device are never queried.
-    Object.assign(SecureStore, {
-      getItemAsync: async (key: string) => (key === 'linuxdo-clearance' ? '{}' : null),
-      deleteItemAsync: async (key: string) => {
-        check(key === 'linuxdo-clearance', 'Unexpected migration key');
-        deletions++;
-      }
-    });
-    native.readManagedCookieHeader = async () => {
-      if (++reads === 1) await first;
-      return { status: 'ok', header: '' };
-    };
-    const get = await hook(() => useLocalIdentityRestore({ ready: true, enabledSources: sources, notify: () => {} }));
-    await until(() => get().error, 'Stalled identity migration did not offer retry');
-    check(!get().ready && deletions === 0, 'Stalled migration changed stored identity');
-    get().retry();
-    await until(() => get().ready, 'Retried identity migration did not open the account gate');
-    release();
-    await first;
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    check(reads === 2 && Number(deletions) === 1 && !get().error, 'Stale migration applied after retry');
-  } finally {
-    unmount();
-    release();
-    Object.assign(SecureStore, original);
-    native.readManagedCookieHeader = readCookie;
-  }
-}
 
 type RecoveryProof = ReturnType<typeof useRecoveryProbe>;
 
@@ -82,7 +30,7 @@ export async function verifyRecoveryProof(
     release = resolve;
   });
   let handoffStarted = false;
-  let resumed = 0;
+  const resumed: string[] = [];
   const control = {
     active: true,
     scope: 'linuxdo:7:0',
@@ -91,14 +39,12 @@ export async function verifyRecoveryProof(
       if (mode !== 'cancel-reopen') await handoff;
     }
   };
-  const get = await host.hook(function useValue() {
-    return useRecoveryProbe(control);
-  });
-  const recovery = (): ReadRecovery => ({
+  let mountedProbe: (() => RecoveryProof) | undefined;
+  const recovery = (attempt: 'initial' | 'reopened'): ReadRecovery => ({
     queryKey: ['device-proof', mode],
     isCurrent: () => control.active,
     resume: async () => {
-      resumed += 1;
+      resumed.push(attempt);
       return 'completed';
     }
   });
@@ -109,8 +55,12 @@ export async function verifyRecoveryProof(
     return { status: 'ok', header: '_t=fixture-auth; _rt=fixture-runtime' };
   };
   try {
+    const get = await host.hook(function useValue() {
+      return useRecoveryProbe(control);
+    });
+    mountedProbe = get;
     const initialSession = get().readSurface().session;
-    check(await get().showLinuxDoVerification('controlled proof', recovery()), 'Verification did not open');
+    check(await get().showLinuxDoVerification('controlled proof', recovery('initial')), 'Verification did not open');
     await host.until(
       () => get().readSurface().visible && get().readSurface().session > initialSession,
       'Verification surface did not become ready'
@@ -119,7 +69,7 @@ export async function verifyRecoveryProof(
       const previousSession = get().readSurface().session;
       get().closeLinuxDoPanel();
       check(
-        await get().showLinuxDoVerification('controlled reopen', recovery()),
+        await get().showLinuxDoVerification('controlled reopen', recovery('reopened')),
         'Canceled verification could not reopen'
       );
       await host.until(
@@ -132,7 +82,7 @@ export async function verifyRecoveryProof(
       checking = get().checkLinuxDoCookie();
       await checking;
       check(
-        resumed === 1,
+        resumed.length === 1 && resumed[0] === 'reopened',
         `Current recovery was not resumed exactly once (handoff=${Number(handoffStarted)}, resume=${resumed})`
       );
     } else {
@@ -147,11 +97,12 @@ export async function verifyRecoveryProof(
       }
       release();
       await checking;
-      check(resumed === 0, 'Invalid recovery resumed its old request');
+      check(resumed.length === 0, 'Invalid recovery resumed its old request');
     }
   } finally {
     try {
-      if (get().readSurface().mounted) get().closeLinuxDoPanel();
+      const probe = mountedProbe?.();
+      if (probe?.readSurface().mounted) probe.closeLinuxDoPanel();
     } finally {
       release();
       try {
@@ -166,13 +117,13 @@ export async function verifyRecoveryProof(
 function useRecoveryProbe(control: { active: boolean; scope: string; handoff: () => Promise<void> }) {
   const visible = useRef(false);
   const mounted = useRef(true);
-  const webViewSession = useRef(0);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
     };
   }, []);
+  const { operation } = useLinuxDoOperation(appQueryClient);
   const controller = useVerificationController({
     getLinuxDoSurfaceGeneration: () => undefined,
     canOpenLinuxDoPanel: () => true,
@@ -181,7 +132,7 @@ function useRecoveryProbe(control: { active: boolean; scope: string; handoff: ()
     isRecoveryRouteFocused: () => true,
     onBeforeLinuxDoSurfaceOpened: () => undefined,
     onQueuedLinuxDoLoginCanceled: () => undefined,
-    onRecoveryStateChanged: () => undefined,
+    operation,
     fetcher: async () => {
       throw new Error('Unexpected live data request in verification proof');
     },
@@ -196,9 +147,7 @@ function useRecoveryProbe(control: { active: boolean; scope: string; handoff: ()
     changeNodeSeekLoginPanel: () => undefined,
     closeYaohuoLoginPanel: () => undefined,
     commitLinuxDoWebViewUserAgent: () => undefined,
-    linuxDoWebViewMountTimerRef: useRef<ReturnType<typeof setTimeout> | null>(null),
     linuxDoWebViewRef: useRef<WebView | null>(null),
-    linuxDoWebViewSessionRef: webViewSession,
     isLinuxDoSurfaceVisible: () => visible.current,
     notify: () => undefined,
     onLoginWebViewFailure: () => undefined,
@@ -219,16 +168,12 @@ function useRecoveryProbe(control: { active: boolean; scope: string; handoff: ()
         currentUser: { source: 'linuxdo', id: '7', username: 'alice', url: 'https://linux.do/u/alice' }
       }
     }),
-    setLinuxDoWebViewError: () => undefined,
-    setLinuxDoWebViewKey: () => undefined,
-    setLoadingLinuxDoPage: () => undefined,
-    setMountLinuxDoWebView: () => undefined,
     updateLinuxDoSession: () => undefined,
     updateNodeSeekSession: () => undefined
   });
   return {
     ...controller,
-    readSurface: () => ({ mounted: mounted.current, visible: visible.current, session: webViewSession.current }),
+    readSurface: () => ({ mounted: mounted.current, visible: visible.current, session: operation.key }),
     observeInitializedPage: () => {
       check(mounted.current && visible.current, 'Cannot initialize a closed verification surface');
       controller.handleLinuxDoMessage(
@@ -237,7 +182,7 @@ function useRecoveryProbe(control: { active: boolean; scope: string; handoff: ()
             url: 'https://linux.do',
             data: JSON.stringify({
               type: 'linuxdo-webview',
-              documentKey: `https://linux.do/latest:${webViewSession.current}`,
+              documentKey: `https://linux.do/latest:${operation.key}`,
               userAgent: 'WebView fixture agent',
               status: 'logged-in',
               hasChallengeMarker: false,
@@ -245,7 +190,7 @@ function useRecoveryProbe(control: { active: boolean; scope: string; handoff: ()
             })
           }
         } as WebViewMessageEvent,
-        webViewSession.current
+        operation.key
       );
     }
   };

@@ -1,0 +1,688 @@
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <future>
+#include <memory>
+#include <signal.h>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "session check failed at %d ms, line %d: %s\n", sim::ms, __LINE__, #expr); \
+    std::exit(1); \
+} } while (false)
+
+namespace sim {
+using namespace std::chrono_literals;
+int ms = 0;
+struct Timer : std::chrono::steady_clock {
+    static time_point now() noexcept { return time_point{} + ms * 1ms; }
+};
+std::string input;
+int writable = INT_MAX;
+int emptyReads = 0;
+bool drainBlocked = false;
+
+enum class Scenario { updated, disabled, repeat, certificate, protocol, timeout, pool, release, disconnected };
+Scenario scenario;
+int attempts=0;
+
+// In the pool test each worker owns one simulated eventfd. Hold the first
+// exiting worker in the JVM until the test releases it.
+constexpr int firstWake=100, poolSize=12;
+int workers=0;
+std::array<std::atomic<bool>,poolSize+1> wake{};
+std::atomic<int> exiting{}, detached{};
+std::promise<void> blocked, resume, othersDetached;
+int deletedAt=-1;
+std::promise<void> pipeBlocked;
+std::atomic<bool> readable{};
+size_t delivered=0;
+} // namespace sim
+
+// Use the real protocol, exchange, clock checks and TLS flush loop. Only
+// the platform operations are substituted. No socket or VM is created.
+struct SSL { int socket=0, reads=0; };
+namespace bssl { template<class T> using UniquePtr = std::unique_ptr<T>; }
+void SSL_get0_peer_application_settings(SSL*, const uint8_t**, size_t*) {}
+void ERR_clear_error() {}
+int SSL_write(SSL*, const uint8_t*, int count) {
+    if (!sim::writable) return -1;
+    count=std::min(count,sim::writable);
+    sim::writable-=count;
+    return count;
+}
+int SSL_read(SSL* ssl, uint8_t* out, int capacity) {
+    CHECK(sim::scenario==sim::Scenario::disconnected);
+    if(ssl->reads++) return ssl->socket==21 ? 0 : -1;
+    // SETTINGS, :status 200, then END_STREAM with 4 KiB still in the pipe.
+    const uint8_t response[]={0,0,0,4,0,0,0,0,0, 0,0,1,1,4,0,0,0,1,0x88, 0,16,0,0,1,0,0,0,1};
+    CHECK(capacity>=int(sizeof(response)+4096));
+    std::memcpy(out,response,sizeof(response));
+    std::memset(out+sizeof(response),0,4096);
+    return sizeof(response)+4096;
+}
+enum { SSL_ERROR_WANT_WRITE = 3, SSL_ERROR_WANT_READ = 2, SSL_ERROR_ZERO_RETURN = 6 };
+int SSL_get_error(SSL*, int result) {
+    if(sim::scenario==sim::Scenario::disconnected) return result==0 ? SSL_ERROR_ZERO_RETURN : SSL_ERROR_WANT_READ;
+    return SSL_ERROR_WANT_WRITE;
+}
+using jclass = void*;
+struct JNIEnv { void DeleteGlobalRef(jclass) { sim::deletedAt=sim::detached.load(); } };
+struct JavaVM {
+    int AttachCurrentThreadAsDaemon(JNIEnv**, void*) { return 0; }
+    void DetachCurrentThread() {
+        if(sim::scenario==sim::Scenario::disconnected || sim::scenario==sim::Scenario::release) return;
+        if(++sim::exiting==1) {
+            sim::blocked.set_value();
+            sim::resume.get_future().wait();
+        }
+        if(++sim::detached==sim::poolSize) sim::othersDetached.set_value();
+    }
+};
+constexpr int JNI_OK = 0;
+int closeTestFd(int);
+#define close closeTestFd
+#include "../../core/session.hpp"
+
+// The pool must not evict the worker while either request pipe is closing.
+namespace sim { const yt::Worker* releasing=nullptr; }
+int closeTestFd(int fd) {
+    if(sim::releasing && (fd==10 || fd==11)) CHECK(!sim::releasing->idle());
+    return 0;
+}
+
+namespace yt {
+#ifdef _WIN32
+using ssize_t = std::ptrdiff_t;
+constexpr int F_GETFL=1, F_SETFL=2, O_NONBLOCK=4, SIGPIPE=13, SIG_BLOCK=1;
+using sigset_t = int;
+void sigemptyset(sigset_t*) {}
+void sigaddset(sigset_t*, int) {}
+void pthread_sigmask(int, sigset_t*, void*) {}
+#endif
+struct pollfd { int fd; short events, revents; };
+constexpr short POLLIN=1, POLLOUT=4;
+constexpr int EFD_CLOEXEC=1, EFD_NONBLOCK=2;
+int eventfd(int, int) {
+    CHECK(sim::workers<static_cast<int>(sim::wake.size()));
+    return sim::firstWake+sim::workers++;
+}
+int poll(pollfd* fds, size_t n, int timeout) {
+    if(timeout==0 && n==1 && (fds[0].fd==10 || fds[0].fd==12)) {
+        fds[0].revents=fds[0].fd==10 && !sim::input.empty() ? POLLIN : 0;
+        return fds[0].revents ? 1 : 0;
+    }
+    if(sim::scenario==sim::Scenario::disconnected) {
+        static std::once_flag firstPoll;
+        if(n==2 && fds[1].fd==11) std::call_once(firstPoll,[]{sim::pipeBlocked.set_value();});
+    } else if(n==2) {
+        sim::ms+=timeout; // No TLS response before the poll deadline.
+        return 0;
+    } else CHECK(n==1);
+    auto& event=sim::wake.at(fds[0].fd-sim::firstWake);
+    while(!event.exchange(false)) event.wait(false);
+    fds[0].revents=POLLIN;
+    return 1;
+}
+int fcntl(int, int, int=0) { return 0; }
+ssize_t read(int fd, void* dest, size_t size) {
+    if(fd>=sim::firstWake) return static_cast<ssize_t>(size);
+    if (fd!=10 || sim::input.empty()) {
+        if(fd==10) ++sim::emptyReads;
+        errno=EAGAIN;
+        return -1;
+    }
+    const size_t count=std::min(size, sim::input.size());
+    std::memcpy(dest, sim::input.data(), count);
+    sim::input.erase(0, count);
+    return static_cast<ssize_t>(count);
+}
+ssize_t write(int fd, const void*, size_t size) {
+    if(fd>=sim::firstWake) {
+        auto& event=sim::wake.at(fd-sim::firstWake);
+        event=true;
+        event.notify_one();
+    }
+    if(sim::scenario==sim::Scenario::disconnected && fd==11) {
+        if(!sim::readable) { errno=EAGAIN; return -1; }
+        sim::delivered+=size;
+    }
+    if (sim::drainBlocked) { errno=EAGAIN; return -1; }
+    return static_cast<ssize_t>(size);
+}
+DialResult dial(const std::vector<Bytes>& addresses, int, int, const std::function<int()>&, const Bytes* defer,
+                const AddressUpdate&) {
+    if(sim::scenario==sim::Scenario::pool || sim::scenario==sim::Scenario::release) throw std::runtime_error("DIAL");
+    if(sim::scenario==sim::Scenario::disconnected) return {20+(++sim::attempts),&addresses.front()};
+    ++sim::attempts;
+    CHECK(addresses.size()==2 && sim::attempts<=3);
+    CHECK(defer==(sim::attempts==2 ? &addresses.front() : nullptr));
+    return {20+sim::attempts, &addresses[defer ? 1 : 0]};
+}
+void establishProxy(const Proxy&, int, std::string_view, int, const std::function<void(short)>&) { std::abort(); }
+TlsResult handshake(JNIEnv*,jclass,int socket,const std::string&,const Bytes& config,int,const std::function<void(short)>& wait) {
+    if(sim::scenario==sim::Scenario::disconnected) return {std::make_unique<SSL>(SSL{socket}),"h2",false,false,{}};
+    const Bytes retry=sim::scenario==sim::Scenario::disabled ? Bytes{} : Bytes{2};
+    CHECK(config==(sim::attempts==3 ? retry : Bytes{1}));
+    if(sim::attempts==1 || (sim::attempts==3 && sim::scenario==sim::Scenario::timeout)) {
+        wait(POLLIN);
+        std::abort();
+    }
+    if(sim::scenario==sim::Scenario::certificate) throw std::runtime_error("TLS_CERTIFICATE");
+    if(sim::scenario==sim::Scenario::protocol) throw std::runtime_error("TLS_HANDSHAKE");
+    if(sim::attempts==2 || sim::scenario==sim::Scenario::repeat) return {nullptr, {}, false, true, retry};
+    return {std::make_unique<SSL>(), "h2", !config.empty(), false, {}};
+}
+#ifndef YT_TEST_H1
+std::unique_ptr<Protocol> makeH1() { std::abort(); }
+#endif
+} // namespace yt
+
+#define Clock sim::Timer
+#include "../../core/exchange.cpp"
+#include "../../core/session.cpp"
+#undef Clock
+
+namespace {
+using namespace yt;
+using sim::ms;
+
+struct Transfer : Session {
+    explicit Transfer(bool h1=false) {
+        ms=0;
+        sim::writable=INT_MAX;
+        sim::input.clear();
+        sim::drainBlocked=false;
+        http=h1 ? makeH1() : makeH2();
+    }
+};
+
+Task request(int64_t length, int budget=100, int idle=100, int inputFd=10) {
+    auto job=std::make_shared<Work>(File(length == -1 ? -1 : inputFd), File(11), budget, idle);
+    job->method=length == -1 ? "GET" : "POST";
+    job->authority="localhost";
+    job->path="/upload";
+    job->length=length;
+    return job;
+}
+
+bool expired(const Task& job) {
+    try { job->remaining(); return false; }
+    catch(const std::runtime_error& e) { return std::string_view(e.what()) == "TIMEOUT"; }
+}
+
+void sustainedUpload(bool h1) {
+    Transfer s(h1);
+    auto job=request(4);
+    s.http->submit(job);
+    s.flush();
+    for (int i=1; i<=4; ++i) {
+        ms=40*i;
+        CHECK(!expired(job));
+        sim::input="x";
+        s.http->pump();
+        CHECK(s.flush() && sim::input.empty());
+    }
+    ms=259;
+    CHECK(job->remaining() == 1);
+    ms=260;
+    CHECK(expired(job));
+}
+
+void stalledWrite(bool h1) {
+    Transfer s(h1);
+    auto job=request(4,100,30);
+    ms=80;
+    CHECK(job->remaining() == 20);
+    s.http->submit(job);
+    sim::writable=0;
+    CHECK(!s.flush());
+    ms=95;
+    CHECK(job->remaining() == 5);
+    sim::writable=INT_MAX;
+    CHECK(s.flush() && job->remaining() == 30);
+    ms=110;
+    sim::input="abcd";
+    sim::writable=0;
+    s.http->pump();
+    CHECK(!s.flush() && s.writing() && sim::input.empty());
+    CHECK(job->remaining() == 15);
+    ms=120;
+    sim::writable=1;
+    CHECK(s.flush() && s.writing() && job->remaining() == 30);
+    ms=149;
+    CHECK(!s.flush() && job->remaining() == 1);
+    ms=150;
+    CHECK(expired(job));
+}
+
+void earlyResponse(bool h1, bool streaming, bool blocked, bool reject) {
+    Transfer s(h1);
+    auto job=request(streaming ? unknownLength : 4);
+    s.http->submit(job);
+    CHECK(s.flush() && job->waitUpload);
+    if(!h1) {
+        const uint8_t settings[]={0,0,0,4,0,0,0,0,0};
+        s.http->receive(settings);
+        CHECK(s.flush());
+    }
+    if(streaming) {
+        sim::input.assign("\0\4abcd",6);
+        s.http->pump();
+        CHECK(s.flush());
+        sim::input.assign("\0\0",2);
+    } else sim::input="abcd";
+    // Either a blocked DATA write or a partial write of the end marker.
+    sim::writable=streaming ? 1 : 0;
+    s.http->pump();
+    s.flush();
+    CHECK(s.writing() && sim::input.empty());
+    if(!blocked) {
+        sim::writable=INT_MAX;
+        CHECK(s.flush() && !s.writing());
+    }
+    if(h1) {
+        std::string reply=reject ? "HTTP/1.1 413 Refused" : "HTTP/1.1 200 OK";
+        reply+="\r\nContent-Length: 0\r\n\r\n";
+        s.http->receive({reinterpret_cast<const uint8_t*>(reply.data()),reply.size()});
+    } else if(reject) {
+        const uint8_t reply[]={0,0,5,1,5,0,0,0,1,0x08,0x03,'4','1','3'};
+        s.http->receive(reply);
+    } else {
+        const uint8_t reply[]={0,0,1,1,5,0,0,0,1,0x88};
+        s.http->receive(reply);
+    }
+    CHECK(job->complete);
+    if(blocked && !reject) {
+        CHECK(job->failure==(h1?"H1_UPLOAD_INCOMPLETE":"H2_UPLOAD_INCOMPLETE"));
+    } else CHECK(job->announced && job->status==(reject?413:200) && job->failure.empty());
+}
+
+void concurrentDownload() {
+    Transfer s;
+    auto upload=request(4), download=request(-1);
+    s.http->submit(upload);
+    s.http->submit(download);
+    CHECK(s.flush() && upload->waitUpload);
+    const uint8_t headers[]={0,0,0,4,0,0,0,0,0, 0,0,1,1,4,0,0,0,3,0x88};
+    s.http->receive(headers);
+    const int before=sim::emptyReads;
+    const std::array<uint8_t,9+4096> part={0,16,0,0,0,0,0,0,3};
+    for(int i=0;i<64;i++){
+        s.http->receive(part);
+        CHECK(download->buffered()==4096);
+        download->drain();
+        s.http->pump();
+        s.flush();
+    }
+    CHECK(sim::emptyReads==before);
+    sim::input="abcd";
+    s.http->pump();
+    CHECK(s.flush() && upload->uploaded && !download->complete);
+}
+
+void unknownLengthUpload(bool h1) {
+    Transfer s(h1);
+    auto job=request(unknownLength);
+    s.http->submit(job);
+    s.flush();
+    ms=80;
+    sim::input.assign("\0\1X",3);
+    s.http->pump();
+    CHECK(s.flush() && job->remaining() == 100 && !job->uploaded);
+    ms=120;
+    sim::input.assign("\0\0",2);
+    s.http->pump();
+    CHECK(s.flush() && job->remaining() == 100 && job->uploaded);
+    ms=220;
+    CHECK(expired(job));
+}
+
+void idleProducer(bool h1) {
+    Transfer s(h1);
+    auto job=request(3,100,30);
+    s.http->submit(job);
+    CHECK(s.flush() && job->waitUpload);
+    for(ms=1; ms<30; ++ms) {
+        s.http->pump();
+        CHECK(!s.flush());
+        CHECK(job->remaining() == 30-ms);
+    }
+    CHECK(expired(job));
+}
+
+void downloadIdle(bool h1) {
+    Transfer s(h1);
+    auto job=request(-1,27,100);
+    ms=20;
+    s.http->submit(job);
+    CHECK(s.flush() && job->remaining() == 7);
+    ms=25;
+    CHECK(job->headers(200,{}) && job->remaining() == 100);
+    ms=95;
+    const std::array<uint8_t,1> part{1};
+    CHECK(job->body(part) && job->remaining() == 100);
+    ms=145;
+    sim::drainBlocked=true;
+    job->drain();
+    CHECK(job->body({}) && job->remaining() == 50);
+    ms=160;
+    sim::drainBlocked=false;
+    job->drain();
+    CHECK(!job->buffered() && job->remaining() == 100);
+    ms=260;
+    CHECK(expired(job));
+}
+
+void isolatedStreams() {
+    Transfer s;
+    auto active=request(3,100,50), stalled=request(3,100,50,12), readOnly=request(-1);
+    ms=40;
+    s.http->submit(active);
+    s.http->submit(stalled);
+    s.http->submit(readOnly);
+    CHECK(s.flush());
+    ms=70;
+    sim::input="x";
+    s.http->pump();
+    CHECK(s.flush());
+    CHECK(active->remaining() == 50 && stalled->remaining() == 20 && readOnly->remaining() == 30);
+    ms=85;
+    // The ACK of the peer's initial SETTINGS must not extend any stream.
+    const std::array<uint8_t,9> settings{0,0,0,4,0,0,0,0,0};
+    s.http->receive(settings);
+    CHECK(s.flush());
+    ms=90;
+    CHECK(expired(stalled) && active->remaining() == 30 && readOnly->remaining() == 10);
+}
+
+void canceledWriteDoesNotCreditNewStream() {
+    Transfer s;
+    auto old=request(2,100,30);
+    s.http->submit(old);
+    s.flush();
+    ms=10;
+    sim::input="x";
+    sim::writable=0;
+    s.http->pump();
+    CHECK(!s.flush() && s.writing());
+    s.http->cancel(old);
+    old->closePipes("CANCELED");
+    auto next=request(3);
+    s.http->submit(next);
+    ms=20;
+    sim::writable=static_cast<int>(s.outgoing.size()-s.sent);
+    CHECK(s.flush() && next->remaining() == 90 && old->remaining() == 10);
+}
+
+void continuedHeaders() {
+    Transfer s;
+    s.flush(); // preface and initial settings
+    auto job=request(5,100,30);
+    job->requestHeaders.emplace_back("x-long",std::string(32000,'~'));
+    s.http->submit(job);
+    ms=10;
+    sim::writable=1;
+    CHECK(s.flush() && job->remaining() == 30);
+    ms=20;
+    sim::writable=static_cast<int>(s.outgoing.size()-s.sent);
+    CHECK(s.flush() && job->remaining() == 30);
+    CHECK(s.writing() && s.outgoing.size()>=9 && s.outgoing[3]==9); // CONTINUATION
+    ms=40;
+    sim::writable=1;
+    CHECK(s.flush() && job->remaining() == 30);
+}
+
+void admissionDuringResponse() {
+    Transfer s;
+    s.tls.protocol="h2";
+    auto slow=request(-1);
+    s.http->submit(slow);
+    s.used=true;
+    CHECK(s.flush());
+    // Allow exactly one stream, restore multiplexing, then retire while
+    // stream 1 is still open. The original response must survive all three.
+    std::array<uint8_t,15> settings{0,0,6,4,0,0,0,0,0,0,3,0,0,0,1};
+    s.http->receive(settings);
+    CHECK(s.capacity(1)==0);
+    settings.back()=4;
+    s.http->receive(settings);
+    CHECK(s.capacity(1)==3);
+    const std::array<uint8_t,17> goaway{0,0,8,7,0,0,0,0,0,0,0,0,1,0,0,0,0};
+    s.http->receive(goaway);
+    CHECK(s.capacity(1)==0 && !slow->complete);
+}
+
+void stalledEch(sim::Scenario scenario, const char* expected, int count=3) {
+    sim::scenario=scenario;
+    sim::attempts=ms=0;
+    Plan plan;
+    plan.config={1};
+    plan.addresses={{1,2,3,4},{5,6,7,8}};
+    auto job=request(4,8000);
+    Session session;
+    std::string result;
+    try {
+        session.open(nullptr,nullptr,plan,19,*job,[&]{return job->remaining();});
+        CHECK(session.capacity(0)==1 && job->remaining()==4500);
+        CHECK(session.peer==plan.addresses.front()); // final connection after ECH retry
+        session.used=true;
+        CHECK(session.capacity(0)==0);
+        result=session.state;
+    } catch(const std::runtime_error& e) {
+        CHECK(!session.http);
+        result=e.what();
+    }
+    if(result!=expected)
+        std::fprintf(stderr,"expected %s, got %s\n",expected,result.c_str());
+    CHECK(ms==(scenario==sim::Scenario::timeout ? 8000 : 3500));
+    CHECK(result==expected && sim::attempts==count && !job->sent && sim::writable==INT_MAX);
+}
+
+void supplementPool() {
+    const Bytes v4{93,90,80,2}, v6(16,1);
+    Plan original;
+    original.host="reader.test";
+    original.addresses={v4};
+    original.config={3};
+    original.scope="native:1:1:CONFIGURED:1";
+
+    // A successful peer may move to the front of the next answer. Keeping the
+    // same addresses must not lose the pool hit or relax the rest of the key.
+    auto both=original;
+    both.addresses.push_back({93,90,80,3});
+    auto preferred=both;
+    std::swap(preferred.addresses[0],preferred.addresses[1]);
+    CHECK(both.sameRoute(preferred) && both.matchesHint(preferred));
+    preferred.capabilities=1;
+    CHECK(!both.sameRoute(preferred) && !both.matchesHint(preferred));
+    preferred.capabilities=0;
+    preferred.addresses[1]={93,90,80,4};
+    CHECK(!both.matchesHint(preferred));
+
+    auto verify=[&](Plan initial, const std::vector<Bytes>& extra, bool valid, bool cancel,
+                    const std::string& error, const std::vector<Bytes>& expected) {
+        auto job=request(-1);
+        const auto old=initial;
+        job->beginResolution(initial);
+        CHECK(initial.fresh && !job->settle(initial));
+        job->other->addresses=extra;
+        job->other->valid=valid;
+        job->other->ready=true;
+        CHECK(!job->settle(initial));
+        job->announced=true;
+        job->finish(error);
+        job->canceled=cancel;
+        const bool settled=job->settle(initial);
+        auto key=old;
+        if(expected.empty()){
+            CHECK(!settled && initial.fresh && initial.addresses==old.addresses);
+        } else {
+            key.addresses=expected;
+            CHECK(settled && initial==key);
+        }
+    };
+    verify(original,{},true,false,"",{v4});
+    verify(original,{v6},true,false,"",{v4,v6});
+    auto full=original;
+    full.addresses.push_back(v6);
+    auto partial=original;
+    CHECK(full.matchesHint(partial) && full.matchesHint(full));
+    partial.addresses={v6};
+    CHECK(full.matchesHint(partial) && full!=partial);
+    partial.scope="other";
+    CHECK(!full.matchesHint(partial));
+    full.addresses.push_back(v4);
+    CHECK(!full.matchesHint(original));
+    verify(original,{},false,false,"",{});
+    verify(original,{v6},true,true,"",{});
+    verify(original,{v6},true,false,"TIMEOUT",{});
+    verify(original,{v4},true,false,"",{});
+    auto reverse=original;
+    reverse.addresses={v6};
+    verify(reverse,{v4},true,false,"",{v4,v6});
+    original.fresh=true;
+    verify(original,{},true,false,"",{});
+}
+
+void disconnectedPipe() {
+    using namespace std::chrono_literals;
+    sim::scenario=sim::Scenario::disconnected;
+    JavaVM vm;
+    JNIEnv env;
+    Engine engine(&vm,nullptr);
+    Plan plan;
+    plan.host="reader.test";
+    plan.addresses={{93,90,80,2}};
+    auto start=[&](int id) {
+        auto job=request(-1,15000,60000);
+        job->response.reset(10+id);
+        engine.begin(id,job);
+        engine.submit(id,plan);
+        return job;
+    };
+    auto check=[](const Task& job) {
+        std::unique_lock lock(job->lock);
+        CHECK(job->notify.wait_for(lock,2s,[&]{return job->terminal;}));
+        CHECK(job->failure.empty() && job->status==200);
+    };
+    auto first=start(1);
+    CHECK(sim::pipeBlocked.get_future().wait_for(2s)==std::future_status::ready);
+    check(start(2));
+    sim::readable=true;
+    yt::write(sim::firstWake,nullptr,1);
+    check(first);
+    engine.close(&env);
+    CHECK(sim::delivered==4096 && sim::attempts==2);
+}
+
+void releaseOrder() {
+    using namespace std::chrono_literals;
+    sim::scenario=sim::Scenario::release;
+    JavaVM vm;
+    JNIEnv env;
+    Engine engine(&vm,nullptr);
+    Worker worker(engine,Plan{});
+    sim::releasing=&worker;
+    auto job=request(1);
+    CHECK(worker.post(job));
+    {
+        std::unique_lock lock(job->lock);
+        CHECK(job->notify.wait_for(lock,2s,[&]{return job->terminal;}));
+        CHECK(job->failure=="DIAL" && worker.idle());
+        CHECK(job->upload.fd<0 && job->response.fd<0);
+    }
+    worker.stopAndJoin();
+    sim::releasing=nullptr;
+    engine.close(&env);
+}
+
+void retiringWorker() {
+    using namespace std::chrono_literals;
+    sim::scenario=sim::Scenario::pool;
+    JavaVM vm;
+    JNIEnv env;
+    Engine engine(&vm,nullptr);
+    auto start=[&](int id) {
+        Plan plan;
+        plan.scope=std::to_string(id);
+        auto job=request(-1);
+        engine.begin(id,job);
+        engine.submit(id,plan);
+        return job;
+    };
+    // A failed connection leaves one idle worker per route.
+    for(int i=0;i<sim::poolSize;++i) {
+        auto job=start(i);
+        std::unique_lock lock(job->lock);
+        CHECK(job->notify.wait_for(lock,2s,[&]{return job->terminal;}));
+        CHECK(job->failure=="DIAL");
+        lock.unlock();
+        engine.forget(i);
+    }
+    auto pending=request(-1);
+    engine.begin(-1,pending);
+    auto replacement=std::async(std::launch::async,[&]{return start(sim::poolSize);});
+    CHECK(sim::blocked.get_future().wait_for(2s)==std::future_status::ready);
+    auto cancel=std::async(std::launch::async,[&]{engine.cancel(-1);});
+    const bool canceled=cancel.wait_for(1s)==std::future_status::ready && pending->canceled;
+    // Closing must stop the other workers while the retired one is blocked.
+    // The global trust reference must outlive every worker.
+    auto closeEngine=std::async(std::launch::async,[&]{engine.close(&env);});
+    const bool stopped=sim::othersDetached.get_future().wait_for(2s)==std::future_status::ready;
+    const bool waiting=closeEngine.wait_for(50ms)==std::future_status::timeout;
+    sim::resume.set_value();
+    replacement.get();
+    cancel.get();
+    closeEngine.get();
+    CHECK(canceled);
+    CHECK(stopped && waiting && sim::deletedAt==sim::poolSize+1);
+}
+} // namespace
+#undef close
+
+int main(int argc,char** argv) {
+    if(argc==2 && std::string_view(argv[1])=="release") { releaseOrder(); return 0; }
+    if(argc==2 && std::string_view(argv[1])=="supplement") { supplementPool(); return 0; }
+    if(argc==2 && std::string_view(argv[1])=="retirement") { retiringWorker(); return 0; }
+    if(argc==2 && std::string_view(argv[1])=="disconnect") { disconnectedPipe(); return 0; }
+    if(argc==2 && std::string_view(argv[1])=="ech") {
+        stalledEch(sim::Scenario::updated,"UPDATED");
+        stalledEch(sim::Scenario::disabled,"FALLBACK");
+        stalledEch(sim::Scenario::repeat,"ECH_REPEAT_REJECTION");
+        stalledEch(sim::Scenario::certificate,"TLS_CERTIFICATE",2);
+        stalledEch(sim::Scenario::protocol,"TLS_HANDSHAKE",2);
+        stalledEch(sim::Scenario::timeout,"TIMEOUT");
+        return 0;
+    }
+    CHECK(argc==1 || (argc==2 && std::string_view(argv[1])=="h1"));
+    const bool h1=argc==2;
+    sustainedUpload(h1);
+    stalledWrite(h1);
+    if(!h1) concurrentDownload();
+    for(bool streaming:{false,true}) {
+        earlyResponse(h1,streaming,false,false);
+        earlyResponse(h1,streaming,true,true);
+        earlyResponse(h1,streaming,true,false);
+    }
+    unknownLengthUpload(h1);
+    idleProducer(h1);
+    downloadIdle(h1);
+    if(!h1) {
+        admissionDuringResponse();
+        isolatedStreams();
+        canceledWriteDoesNotCreditNewStream();
+        continuedHeaders();
+    }
+}

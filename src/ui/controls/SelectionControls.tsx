@@ -113,12 +113,14 @@ export function SettingRail({
   title,
   items,
   value,
+  outlined = true,
   disabled = false,
   onChange
 }: {
   title: string;
   items: readonly { value: string; label: string; icon?: LucideIcon }[];
   value: string;
+  outlined?: boolean;
   disabled?: boolean;
   onChange: (value: string) => void;
 }) {
@@ -127,7 +129,7 @@ export function SettingRail({
     <View style={styles.settingGroup}>
       <Text style={styles.settingTitle}>{title}</Text>
       <View style={styles.settingRail}>
-        <View pointerEvents="none" style={styles.settingOutline} />
+        {outlined && <View pointerEvents="none" style={styles.settingOutline} />}
         {items.map(({ label, value: option, icon: Icon }) => {
           const checked = value === option;
           return (

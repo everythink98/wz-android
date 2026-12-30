@@ -4,8 +4,8 @@ import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
-import { systemProxy } from './loginRuntimeFixture';
-import { accountQueryKeys, appQueryClient } from '@/platform/query/serverState';
+import { systemProxy, confirmFixtureAccounts } from './loginRuntimeFixture';
+import { saveAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import type { Fetcher } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
@@ -28,10 +28,7 @@ describe('account identity reconciliation pressure', () => {
   it('coalesces 2000 rechecks across 20 identity changes and ignores 2000 obsolete requests', async () => {
     await AsyncStorage.setItem('account-session.migration.v1', '1');
     setDiagnosticWriter(() => {});
-    appQueryClient.setQueryData(
-      accountQueryKeys.snapshot('linuxdo'),
-      checkedAccountSnapshot('linuxdo', testForumUser('linuxdo', 'initial', 'initial'))
-    );
+    await saveAccountSessionSnapshot(checkedAccountSnapshot('linuxdo', testForumUser('linuxdo', 'initial', 'initial')));
     let pending = Promise.withResolvers<Response>();
     let active = 0;
     let peak = 0;
@@ -68,6 +65,7 @@ describe('account identity reconciliation pressure', () => {
       { wrapper: QueryTestWrapper }
     );
     await waitFor(() => expect(hook.result.current.read.sessionsReady).toBe(true));
+    await confirmFixtureAccounts(() => hook.result.current, 'linuxdo');
     const initialEpoch = hook.result.current.read.forumSessionEpochs.linuxdo;
     try {
       for (let round = 0; round < 20; round++) {

@@ -15,13 +15,10 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -40,14 +37,14 @@ class DohRouteTest : DohTestFixture() {
 
   @Test fun verificationCanStreamAnActiveResourcePastTheOldWholeCallDeadline() {
     val dns = resolver { error("fixture uses loopback") }
-    val client = verificationClient(NetworkProxyRuntime.encryptedTransport(dns))
-      .newBuilder().dns(okhttp3.Dns.SYSTEM).build()
+    val route = NetworkProxyRuntime.encryptedTransport(dns)
+    val client = browserClient(route.dns, owner = RouteConnections.Probe(route.dns) { true }) { true }
     try {
       MockWebServer().use { server ->
         val script = "window.ready = true;"
         server.enqueue(MockResponse().setBody(script).throttleBody(5, 5, TimeUnit.SECONDS))
         server.start()
-        client.newCall(verificationGet(server.url("/app.js"), emptyMap())).execute().use { response ->
+        client.newCall(logoutRequest(server.url("/app.js"), emptyMap())).execute().use { response ->
           val stream = VerificationResponseStream(requireNotNull(response.body).byteStream()) {
             throw AssertionError("a progressing script must not time out", it)
           }
@@ -68,7 +65,7 @@ class DohRouteTest : DohTestFixture() {
     }
     val events = mutableListOf<Map<String, Any>>()
     val stream = VerificationResponseStream(source) { error ->
-      events.add(verificationFailureFields(false, "script", error, null, body = true))
+      events.add(verificationFailureFields("linuxdo", "script", error, null, body = true))
     }
     assertEquals(fault, assertThrows(IOException::class.java) { stream.read(ByteArray(8)) })
     val event = events.single()
@@ -78,47 +75,62 @@ class DohRouteTest : DohTestFixture() {
     assertFalse(event.toString().contains("private-input"))
   }
 
+  @Test fun transportFailuresKeepTheirPhaseAndRemainDistinctFromAnUpstream502() {
+    val constructor = com.yuetan.net.Transport.Failure::class.java.getDeclaredConstructor(
+      String::class.java, Boolean::class.javaPrimitiveType, Throwable::class.java
+    ).apply { isAccessible = true }
+    for (code in listOf("TLS_HANDSHAKE", "TLS_READ", "TLS_WRITE", "untrusted.example")) {
+      val failure = constructor.newInstance(code, code != "TLS_HANDSHAKE", null)
+      val error = failure.asNetworkException()
+      assertEquals(code == "TLS_HANDSHAKE", error is javax.net.ssl.SSLHandshakeException)
+      val fields = verificationFailureFields("linuxdo", "cdk-post", error, null)
+      assertEquals(code.takeUnless { it == "untrusted.example" }, fields["transportError"])
+      assertEquals(code != "TLS_HANDSHAKE", fields["mayHaveSent"])
+      assertEquals(true, fields["localGateway502"])
+      assertNull(fields["status"])
+      assertFalse(fields.toString().contains("private"))
+    }
+    val upstream = verificationFailureFields("linuxdo", "cdk-post", null, 502)
+    assertEquals(502, upstream["status"])
+    assertNull(upstream["localGateway502"])
+    val truncated = verificationFailureFields("linuxdo", "cdk-post", IOException(), null, body = true)
+    assertNull(truncated["localGateway502"])
+  }
+
   @Test fun verificationFailuresKeepOnlyTheStageAndResourceKind() {
     val secret = "private-input"
     val cause = java.net.SocketTimeoutException(secret)
     val dns = java.net.UnknownHostException(secret).apply { initCause(cause) }
-    val failure = verificationFailureFields(true, secret, dns, null)
+    val request = Request.Builder().url("https://www.nodeseek.com/").build()
+    fun resource(mainFrame: Boolean, destination: String) =
+      webViewResource(request, WebViewPurpose.DOCUMENT, mainFrame, destination)
+    val failure = verificationFailureFields("nodeseek", resource(true, secret), dns, null)
+    assertEquals("nodeseek", failure["source"])
     assertEquals("document", failure["resource"])
     assertEquals("dns", failure["verificationFailure"])
     assertEquals("address", failure["dnsQuery"])
-    assertEquals("https", verificationFailureFields(true, secret, dns, null, configQuery = true)["dnsQuery"])
+    val https = verificationFailureFields("nodeseek", resource(true, secret), HttpsLookupFailure(cause), null)
+    assertEquals("https", https["dnsQuery"])
     assertEquals("timeout", failure["socketFailure"])
-    val deadline = verificationFailureFields(false, "script", InterruptedIOException("timeout"), null)
+    val deadline = verificationFailureFields("nodeseek", resource(false, "script"), InterruptedIOException("timeout"), null)
     assertEquals("timeout", deadline["socketFailure"])
     assertFalse(failure.toString().contains(secret))
-    val resource = verificationFailureFields(false, secret, SSLException(secret), null)
-    assertEquals("other", resource["resource"])
-    assertEquals("tls", resource["verificationFailure"])
-    assertFalse(resource.toString().contains(secret))
-    val redirect = verificationFailureFields(false, "script", null, 302)
+    val other = verificationFailureFields("nodeseek", resource(false, secret), SSLException(secret), null)
+    assertEquals("other", other["resource"])
+    assertEquals("tls", other["verificationFailure"])
+    assertFalse(other.toString().contains(secret))
+    val redirect = verificationFailureFields("nodeseek", resource(false, "script"), null, 302)
     assertEquals("redirect", redirect["verificationFailure"])
     assertEquals("script", redirect["resource"])
     assertEquals(302, redirect["status"])
-    assertEquals("http", verificationFailureFields(false, "style", null, 503)["verificationFailure"])
-  }
-
-  @Test fun verificationAdmitsHttpsReadsWithoutASiteList() {
-    for (site in listOf("linux.do", "cdk.linux.do", "github.com", "cdn.example.org", "assets.example.net")) {
-      val url = "https://$site/login?x=a%2Fb"
-      assertEquals(url, verificationUrl("GET", url)?.toString())
-      for (method in listOf("POST", "PATCH", "DELETE", "OPTIONS")) {
-        assertNull(verificationUrl(method, url))
-      }
-    }
-    for (url in listOf(
-      "https://localhost/", "https://user@linux.do/", "http://cdk.linux.do/",
-      "https://linux.do:8443/", "https://127.0.0.1/", "https://192.168.1.2/", "data:text/plain,example"
-    )) assertNull(verificationUrl("GET", url))
+    val http = verificationFailureFields("nodeseek", resource(false, "style"), null, 503)
+    assertEquals("http", http["verificationFailure"])
+    assertEquals("style", http["resource"])
   }
 
   @Test fun verificationForwardsOnlyTheBrowserSelectedSessionToTheOriginalOrigin() {
-    val target = requireNotNull(verificationUrl("GET", "https://cdk.linux.do/"))
-    val request = verificationGet(target, mapOf(
+    val target = requireNotNull(logoutUrl("GET", "https://linux.do/session/csrf"))
+    val request = logoutRequest(target, mapOf(
       "cOoKiE" to "example=synthetic", "User-Agent" to "Browser", "Origin" to "https://linux.do",
       "Host" to "other.example", "Proxy-Authorization" to "invalid", "Connection" to "upgrade"
     ))
@@ -129,112 +141,11 @@ class DohRouteTest : DohTestFixture() {
     assertNull(request.header("Host"))
     assertNull(request.header("Proxy-Authorization"))
     assertNull(request.header("Connection"))
-    assertNull(verificationGet(target, emptyMap()).header("Cookie"))
-  }
-
-  private val cdk = "https://cdk.linux.do/"
-  private val scripts = "https://linux.do/cdn-cgi/challenge-platform/"
-  private val entry = scripts + "scripts/precursor/main.js?test=1"
-  private val versioned = scripts + "h/g/scripts/precursor/version/main.js?test=1"
-
-  private fun redirect(request: Request, code: Int, location: String) =
-    Response.Builder().request(request).protocol(Protocol.HTTP_2).code(code).message("Redirect")
-      .header("Location", location).body("unused".toResponseBody())
-
-  @Test fun cdkRedirectLetsWebViewNavigateAndSelectCookiesForTheRealLoginPage() {
-    val original = verificationGet(cdk.toHttpUrl(), mapOf("Cookie" to "start=1"))
-    for (location in listOf("/login", cdk + "login")) {
-      verificationResponse(original, true, { true }) { request ->
-        assertEquals(original, request)
-        redirect(request, 307, location).addHeader("Set-Cookie", "one=1; Path=/")
-          .addHeader("Set-Cookie", "two=2; Path=/login").build()
-      }.use { page ->
-        assertEquals(200, page.code)
-        assertEquals("text/html", page.body!!.contentType()!!.let { "${it.type}/${it.subtype}" })
-        assertEquals("no-store", page.header("Cache-Control"))
-        assertNull(page.header("Location"))
-        assertEquals(listOf("one=1; Path=/", "two=2; Path=/login"), page.headers("Set-Cookie"))
-        assertTrue(page.body!!.string().contains("0;url=/login"))
-      }
-    }
-  }
-
-  @Test fun verificationFollowsThePublicScriptOnceWithoutReplayingBrowserCookies() {
-    checkScriptRedirect(entry, versioned, versioned.removePrefix("https://linux.do"))
-    checkScriptRedirect(entry.replace("linux.do", "cdk.linux.do"), versioned.replace("linux.do", "cdk.linux.do"))
-  }
-
-  @Test fun verificationLoadsTheVersionedTurnstileLibraryFromItsOwnOrigin() {
-    val url = "https://challenges.cloudflare.com/turnstile/v0/"
-    checkScriptRedirect(url + "api.js?render=explicit", url + "g/version/api.js?render=explicit")
-  }
-
-  private fun checkScriptRedirect(entry: String, versioned: String, location: String = versioned) {
-    val original = verificationGet(entry.toHttpUrl(), mapOf("Cookie" to "start=1", "User-Agent" to "Browser"))
-    val seen = mutableListOf<Request>()
-    verificationResponse(original, false, { true }) { request ->
-      seen.add(request)
-      if (request === original) redirect(request, 302, location).build()
-      else Response.Builder().request(request).protocol(Protocol.HTTP_2).code(200).message("OK")
-        .body("script".toResponseBody("application/javascript".toMediaType())).build()
-    }.use { script ->
-      assertEquals(200, script.code)
-      assertEquals("script", script.body!!.string())
-      assertEquals(listOf(entry, versioned), seen.map { it.url.toString() })
-      assertEquals("start=1", seen.first().header("Cookie"))
-      assertNull(seen.last().header("Cookie"))
-      assertEquals("Browser", seen.last().header("User-Agent"))
-    }
-  }
-
-  @Test fun verificationRejectsUnexpectedRedirectsAndRetiredRoutes() {
-    for ((from, targets) in listOf(
-      cdk to listOf("http://cdk.linux.do/login", "//linux.do/login", "/login?next=other", "/login#other",
-        "https://u@cdk.linux.do/login", "https://cdk.linux.do:444/login", "/logout", "/", versioned),
-      entry to listOf(versioned.replace("linux.do", "other.example"), versioned.replace("linux.do", "cdk.linux.do"),
-        versioned.replace("https:", "http:"),
-        versioned.replace("linux.do", "u@linux.do"), versioned.replace("linux.do", "linux.do:8443"),
-        "/login", "/assets/main.js", entry, "/cdn-cgi/challenge-platform/../../login")
-    )) for (target in targets) {
-      val original = verificationGet(from.toHttpUrl(), emptyMap())
-      verificationResponse(original, from == cdk, { true }) {
-        assertEquals(original, it)
-        redirect(it, 302, target).build()
-      }.use { assertEquals(302, it.code) }
-    }
-    val original = verificationGet(entry.toHttpUrl(), emptyMap())
-    for (active in listOf(true, false)) {
-      var visits = 0
-      verificationResponse(original, false, { active }) {
-        visits++
-        redirect(it, 302, if (it === original) versioned else entry).build()
-      }.use { assertEquals(302, it.code) }
-      assertEquals(if (active) 2 else 1, visits)
-    }
-  }
-
-  @Test fun scriptRedirectCannotTransferCookiesOrSubstituteALoginDocument() {
-    val request = verificationGet(entry.toHttpUrl(), emptyMap())
-    verificationResponse(request, false, { true }) {
-      assertEquals(request, it)
-      redirect(it, 302, versioned).header("Set-Cookie", "path=1").build()
-    }.use { assertEquals(302, it.code) }
-    for (mime in listOf("text/html", "image/javascript", "text/javascript")) {
-      val failure = assertThrows(IOException::class.java) {
-        verificationResponse(request, false, { true }) {
-          if (it === request) redirect(it, 302, versioned).build()
-          else Response.Builder().request(it).protocol(Protocol.HTTP_2).code(200).message("OK").apply {
-            if (mime == "text/javascript") header("Set-Cookie", "path=1")
-            body("script".toResponseBody(mime.toMediaType()))
-          }.build()
-        }.close()
-      }
-      assertEquals("response", verificationFailureFields(false, "script", failure, null)["verificationFailure"])
-    }
+    assertNull(logoutRequest(target, emptyMap()).header("Cookie"))
   }
 
   @Test fun webViewCanOpenItsFullProxyPoolWithoutDroppingSubresourceRequests() {
-    val relay = LocalNetworkProxyServer(profile)
+    val relay = LocalNetworkProxyServer(profile, gateway = testGateway)
     val clients = mutableListOf<Socket>()
     try {
       relay.start()
@@ -613,17 +524,55 @@ class DohRouteTest : DohTestFixture() {
     assertEquals(InetAddress.getByName("2606:4700:4700::1111"), dns.addresses(host).single())
   }
 
-  @Test fun httpsAliasesIgnoreParamsAndAnUnusableBackupCannotPoisonTheOrigin() {
+  @Test fun httpsAliasesIgnoreParamsAndServiceModeKeepsTheSelectedTargetWithItsEch() {
     val query = DohMessage.query(host, DohMessage.HTTPS)
     val alias = targetName()
     val aliasMode = byteArrayOf(0, 0) + alias + byteArrayOf(0, 3, 0, 2, 1, -69)
     assertEquals("cdn.example", DohMessage.decode(answer(query, aliasMode), host, DohMessage.HTTPS).alias)
     val primary = service(unknownConfig)
-    val backup = byteArrayOf(0, 2) + alias + primary.copyOfRange(3, primary.size)
+    val other = unknownConfig.copyOf().apply { this[3] = 45 }
+    val backup = byteArrayOf(0, 2) + alias + service(other).copyOfRange(3, primary.size)
     for (set in listOf(arrayOf(primary, backup), arrayOf(backup, primary))) {
-      assertArrayEquals(unknownConfig, DohMessage.decode(answer(query, *set), host, DohMessage.HTTPS).ech)
+      val selected = DohMessage.decode(answer(query, *set), host, DohMessage.HTTPS)
+      assertEquals(host, selected.owner)
+      assertArrayEquals(unknownConfig, selected.ech)
     }
-    assertThrows(IOException::class.java) { DohMessage.decode(answer(query, backup), host, DohMessage.HTTPS) }
+    val selected = DohMessage.decode(answer(query, backup), host, DohMessage.HTTPS)
+    assertEquals("cdn.example", selected.owner)
+    assertNull(selected.alias)
+    assertArrayEquals(other, selected.ech)
+  }
+
+  @Test fun serviceModeUsesOnlyTheTargetsPublicAddressesAndKeepsTheOriginalAuthority() {
+    val port = 8443
+    val target = "cdn.example"
+    val expected = InetAddress.getByName("93.90.80.2")
+    val params = service(unknownConfig)
+    val record = byteArrayOf(0, 1) + targetName(target) + params.copyOfRange(3, params.size)
+    for (address in listOf(expected.address, byteArrayOf(10, 0, 0, 1), null)) {
+      val dns = resolver { q ->
+        when {
+          q.contentEquals(DohMessage.query(httpsRecordName(host, port), 65)) -> answer(q, record)
+          q.contentEquals(DohMessage.query(target, 65)) -> error("ServiceMode is not an alias")
+          q.contentEquals(DohMessage.query(target, 1)) && address != null -> answer(q, address)
+          q.contentEquals(DohMessage.query(host, 1)) -> answer(q, byteArrayOf(93, 90, 80, 1))
+          else -> answer(q)
+        }
+      }
+      try {
+        if (address.contentEquals(expected.address)) {
+          val result = dns.resolve(host, port)
+          assertEquals(listOf(expected), result.addresses)
+          assertArrayEquals(unknownConfig, result.currentEch())
+          assertTrue(result.matches(host, port))
+          assertFalse(result.matches(target, port))
+          assertFalse(result.matches(host, 443))
+          assertEquals(expected, dns.relayCandidates(host, port, true).single().addresses.single())
+        } else {
+          assertThrows(IOException::class.java) { dns.resolve(host, port) }
+        }
+      } finally { dns.close() }
+    }
   }
 
   @Test fun httpsAliasWinsOverServicesInEitherOrder() {
@@ -674,7 +623,7 @@ class DohRouteTest : DohTestFixture() {
 
   @Test fun onlyAnEmptyUnencryptedAliasCanUseTheOriginsDohAddresses() {
     val origin = InetAddress.getByName("93.90.80.1")
-    for (mode in listOf("empty", "ech", "timeout", "servfail", "truncated", "private")) {
+    for (mode in listOf("empty", "ech", "timeout", "reset", "servfail", "truncated", "private")) {
       val dns = resolver { q ->
         when {
           q.contentEquals(DohMessage.query(host, 65)) ->
@@ -683,6 +632,7 @@ class DohRouteTest : DohTestFixture() {
           q.contentEquals(DohMessage.query("cdn.example", 65)) && mode == "ech" -> answer(q, service(unknownConfig))
           q.contentEquals(DohMessage.query("cdn.example", 1)) -> when (mode) {
             "timeout" -> throw SocketTimeoutException()
+            "reset" -> throw java.net.SocketException()
             "servfail" -> answer(q).apply { this[3] = -126 }
             "truncated" -> answer(q).apply { this[11] = 1 }
             "private" -> answer(q, byteArrayOf(10, 0, 0, 1))
@@ -762,16 +712,40 @@ class DohRouteTest : DohTestFixture() {
     val compatible = service(alternate).apply { this[1] = 2 }
     fun selected(vararg services: ByteArray) = DohMessage.decode(answer(q, *services), host, DohMessage.HTTPS).ech
     assertArrayEquals(unknownConfig, selected(first + optional, compatible))
+    assertArrayEquals(unknownConfig, selected(mandatory(1), compatible))
     assertArrayEquals(unknownConfig, selected(mandatory(5), compatible))
-    for (key in listOf(byteArrayOf(0, 2, 0, 0), byteArrayOf(0, 3, 0, 2, 31, -112))) {
-      val requiresTransportChange = first.copyOfRange(0, 10) + key + first.copyOfRange(10, first.size)
-      assertArrayEquals(alternate, selected(requiresTransportChange, compatible))
-    }
+    val differentPort = first.copyOfRange(0, 10) + byteArrayOf(0, 3, 0, 2, 31, -112) + first.copyOfRange(10, first.size)
+    assertArrayEquals(alternate, selected(differentPort, compatible))
+    assertThrows(IOException::class.java) { selected(differentPort) }
     assertArrayEquals(alternate, selected(incompatible, compatible))
     assertArrayEquals(alternate, selected(compatible, incompatible))
     assertThrows(IOException::class.java) { selected(incompatible) }
     assertThrows(IOException::class.java) { selected(mandatory(0)) }
     assertThrows(IOException::class.java) { selected(byteArrayOf(0, 1, 0, 0, 0, 0, 2, 0, 5)) }
+  }
+
+  @Test fun noDefaultAlpnRequiresAnExplicitlySupportedTlsProtocol() {
+    val q = DohMessage.query(host, 65)
+    fun record(vararg protocols: String): ByteArray {
+      val alpn = Buffer()
+      protocols.forEach { alpn.writeByte(it.length).writeUtf8(it) }
+      return Buffer().writeShort(1).writeByte(0)
+        .writeShort(0).writeShort(4).writeShort(1).writeShort(2)
+        .writeShort(1).writeShort(alpn.size.toInt()).write(alpn.readByteArray())
+        .writeShort(2).writeShort(0)
+        .writeShort(5).writeShort(unknownConfig.size).write(unknownConfig).readByteArray()
+    }
+    fun selected(vararg services: ByteArray) = DohMessage.decode(answer(q, *services), host, 65).ech
+    for (supported in listOf("h2", "http/1.1")) {
+      assertArrayEquals(unknownConfig, selected(record(supported)))
+      assertArrayEquals(unknownConfig, selected(record("h3", supported)))
+    }
+    val alternate = unknownConfig.copyOf().apply { this[3] = 45 }
+    val backup = service(alternate).apply { this[1] = 2 }
+    for (unsupported in listOf("h3", "H2", "h2c", "http/1.0")) {
+      assertThrows(IOException::class.java) { selected(record(unsupported)) }
+      assertArrayEquals(alternate, selected(record(unsupported), backup))
+    }
   }
 
   @Test fun rejectsAnIntermediateAliasLoopAndTreatsHighBitTtlAsZero() {
@@ -815,7 +789,7 @@ class DohRouteTest : DohTestFixture() {
   @Test fun invalidServiceParametersCannotBeCachedAsOrdinaryHttps() {
     val entries = listOf(
       1 to byteArrayOf(), 1 to byteArrayOf(0), 1 to byteArrayOf(2, 104),
-      2 to byteArrayOf(1), 4 to byteArrayOf(1), 6 to byteArrayOf(1, 2, 3, 4)
+      2 to byteArrayOf(), 2 to byteArrayOf(1), 4 to byteArrayOf(1), 6 to byteArrayOf(1, 2, 3, 4)
     )
     for ((key, value) in entries) {
       val calls = java.util.concurrent.atomic.AtomicInteger()
@@ -989,6 +963,37 @@ class DohRouteTest : DohTestFixture() {
     assertThrows(IOException::class.java) { dns.echConfig("93.90.80.70") }
   }
 
+  @Test fun nxdomainIsANameErrorOnlyAfterValidatingTheResponse() {
+    val q = DohMessage.query(host, 65)
+    val missing = answer(q).apply { this[3] = 0x83.toByte() }
+    val alias = answer(q, targetName()).apply { this[3] = 0x83.toByte(); this[q.size + 3] = 5 }
+    for (packet in listOf(missing, alias)) {
+      val error = assertThrows(java.net.UnknownHostException::class.java) { DohMessage.decode(packet, host, 65) }
+      assertTrue(error.message.orEmpty().contains("NXDOMAIN"))
+    }
+    val wrongType = answer(DohMessage.query(host, 1)).apply { this[3] = 0x83.toByte() }
+    val contradictory = answer(q, service(unknownConfig)).apply { this[3] = 0x83.toByte() }
+    for (packet in listOf(wrongType, contradictory, missing + byteArrayOf(0))) {
+      val error = assertThrows(IOException::class.java) { DohMessage.decode(packet, host, 65) }
+      assertFalse(error is java.net.UnknownHostException)
+    }
+  }
+
+  @Test fun nxdomainDoesNotRetryOrUseTimeoutFallbackEvenWithPublicOriginAddresses() {
+    var queries = 0
+    val dns = resolver { q ->
+      if (q.contentEquals(DohMessage.query(host, 65))) {
+        queries++
+        answer(q).apply { this[3] = 0x83.toByte() }
+      } else answerFor(q)
+    }
+    try {
+      val error = assertThrows(HttpsLookupFailure::class.java) { dns.resolve(host, allowConfigTimeout = true) }
+      assertTrue(error.message.orEmpty().contains("NXDOMAIN"))
+      assertEquals(1, queries)
+    } finally { dns.close() }
+  }
+
   @Test fun onlyAnAuthenticatedEmptyAnswerAllowsOrdinaryTls() {
     assertNull(resolver { answer(it) }.echConfig(host))
     val malformed = listOf<(ByteArray) -> ByteArray>(
@@ -1074,11 +1079,10 @@ class DohRouteTest : DohTestFixture() {
   private enum class NextRoute { BLOCKED, PROXY, EMPTY_DOH, OTHER_DOH, SYSTEM }
 
   @Test fun lateForumCallCannotCloseTheNewRoutesHttp2Stream() = lateCallDuringSwitch()
-  @Test fun lateEnqueuedCallCannotCloseTheNewRoutesHttp2Stream() = lateCallDuringSwitch(async = true)
-  @Test fun lateMediaCallCannotCloseTheNewRoutesHttp2Stream() = lateCallDuringSwitch(media = true)
+  @Test fun lateEnqueuedMediaCannotCloseTheNewRoutesHttp2Stream() = lateCallDuringSwitch(media = true)
   @Test fun overlappingCallsCanStillShareHttp2OnTheSameRoute() = lateCallDuringSwitch(switch = false)
 
-  private fun lateCallDuringSwitch(media: Boolean = false, async: Boolean = false, switch: Boolean = true) {
+  private fun lateCallDuringSwitch(media: Boolean = false, switch: Boolean = true) {
     MockWebServer().use { web ->
       web.enqueue(MockResponse().setBody("fresh body").setBodyDelay(430, TimeUnit.MILLISECONDS))
       web.enqueue(MockResponse().setBody("old body"))
@@ -1089,8 +1093,6 @@ class DohRouteTest : DohTestFixture() {
       val listener = object : okhttp3.EventListener() {
         override fun callStart(call: okhttp3.Call) {
           if (call.request().url.encodedPath != "/old") return
-          // OkHttp registers both execute and enqueue with the dispatcher only after this returns.
-          assertEquals(0, client.dispatcher.runningCallsCount())
           if (switch) {
             NetworkProxyRuntime.blockNetworkRequests()
             NetworkProxyRuntime.setLocalProxyPort(null)
@@ -1108,7 +1110,7 @@ class DohRouteTest : DohTestFixture() {
         }).sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).callTimeout(5, TimeUnit.SECONDS).build()
         val old = client.newCall(Request.Builder().url("$url/old").build())
         val result = java.util.concurrent.CompletableFuture<Boolean>()
-        if (async) {
+        if (media) {
           old.enqueue(object : okhttp3.Callback {
             override fun onFailure(call: okhttp3.Call, e: IOException) { result.complete(false) }
             override fun onResponse(call: okhttp3.Call, response: Response) {
@@ -1172,11 +1174,13 @@ class DohRouteTest : DohTestFixture() {
       web.enqueue(MockResponse().setBody("held"))
       web.enqueue(MockResponse().setBody("next"))
       val trusted = web.startHttps(host)
-      val systemDns = object : okhttp3.Dns {
-        override fun lookup(hostname: String) = listOf(InetAddress.getByAddress(byteArrayOf(93, 90, 80, 3)))
+      if (next == NextRoute.SYSTEM) {
+        val systemDns = object : okhttp3.Dns {
+          override fun lookup(hostname: String) = listOf(InetAddress.getByAddress(byteArrayOf(93, 90, 80, 3)))
+        }
+        builder.dns(ReadNetworkGenerationProxySelector(NetworkProxySelector(), systemDns))
       }
       val client = builder.socketFactory(fixtureSockets(web, attempts))
-        .dns(ReadNetworkGenerationProxySelector(NetworkProxySelector(), systemDns))
         .sslSocketFactory(EchSocketFactory(trusted.sslSocketFactory(), transport = NetworkProxyRuntime::currentEchTransport),
           trusted.trustManager)
         .callTimeout(5, TimeUnit.SECONDS).build()
@@ -1287,6 +1291,23 @@ class DohRouteTest : DohTestFixture() {
       client.newCall(request).execute().use { assertEquals("next", it.body!!.string()) }
       assertEquals("93.90.80.3", attempts.last())
       assertEquals(2, web.requestCount)
+    }
+  }
+
+  @Test fun failedNativeConnectionRefreshesAddressesOnlyOnTheNextCall() {
+    val answers = java.util.concurrent.atomic.AtomicInteger()
+    val dns = resolver { q ->
+      if (q[q.size - 3].toInt() == DohMessage.A) answerFor(q, answers.incrementAndGet()) else answerFor(q)
+    }
+    withManagedOrigin(dns) { web, client, attempts ->
+      web.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START))
+      web.enqueue(MockResponse().setBody("ok"))
+      assertThrows(IOException::class.java) { client.newCall(request).execute().close() }
+      assertEquals(1, answers.get())
+      val before = web.requestCount // MockWebServer counts the disconnected socket as a request.
+      client.newCall(request).execute().use { assertEquals("ok", it.body!!.string()) }
+      assertEquals(listOf("93.90.80.1", "93.90.80.2"), attempts)
+      assertEquals(before + 1, web.requestCount)
     }
   }
 

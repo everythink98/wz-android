@@ -138,23 +138,13 @@ export function useImagePreviewController({
     endPreview();
     setSelection(null);
   }, [endPreview]);
-  const selectPreviewImage = useCallback((index: number) => {
-    setSelection((current) =>
-      current
-        ? {
-            ...current,
-            gallery: { ...current.gallery, index: Math.max(0, Math.min(index, current.gallery.items.length - 1)) }
-          }
-        : current
-    );
-  }, []);
   const savePreviewImage = useCallback(
-    async (displayedCover?: DisplayedPacketCover) => {
+    async (index: number, displayedCover?: DisplayedPacketCover) => {
       const trace = beginDiagnosticTrace('media', 'save-preview', {
         itemCount: imagePreview?.items.length || 0
       });
       if (
-        !imagePreview?.items.length ||
+        !imagePreview?.items[index] ||
         currentPreview.current?.imagePreview !== imagePreview ||
         currentPreview.current?.sessionIdentity !== previewMediaContext.sessionIdentity ||
         currentScope.current !== scope
@@ -180,7 +170,7 @@ export function useImagePreviewController({
         }
       };
       try {
-        const item = imagePreviewItemAt(imagePreview, imagePreview.index) || imagePreview.items[0];
+        const item = imagePreviewItemAt(imagePreview, index);
         let uri = item.originalUri;
         if (previewMediaContext.contentSource === 'linuxdo' && isLinuxDoPacketCover(uri)) {
           if (displayedCover?.cover !== uri) throw new Error('红包封面尚未就绪，请稍后重试。');
@@ -221,7 +211,6 @@ export function useImagePreviewController({
     imagePreview,
     openImagePreview,
     registerImagePreviewDescriptors,
-    savePreviewImage,
-    selectPreviewImage
+    savePreviewImage
   };
 }

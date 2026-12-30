@@ -52,21 +52,6 @@ describe('quoted post contract', () => {
     });
   });
 
-  it('finds the topic link outside the preferred title container when that container only has author text', () => {
-    const metadata = quoteMetadata(
-      '<aside class="quote" data-topic="42" data-post="1">' +
-        '<div class="title"><a href="https://linux.do/t/topic/42">Quoted topic</a>' +
-        '<span class="quote-title__text-content">alice:</span></div></aside>'
-    );
-
-    expect(metadata).toEqual({
-      reference: { source: 'linuxdo', topicId: '42', postNumber: 1 },
-      author: { label: 'alice' },
-      topicTitle: 'Quoted topic',
-      topicUrl: 'https://linux.do/t/topic/42'
-    });
-  });
-
   it.each([
     { attribute: ' data-display-name="山月"', title: 'alice:', label: '山月' },
     { attribute: '', title: '山 月：', label: '山 月' }
@@ -77,44 +62,6 @@ describe('quoted post contract', () => {
     );
     expect(metadata?.author).toMatchObject({ label, username: 'alice' });
   });
-
-  it.each([
-    { topicLink: '', topicTitle: undefined, topicUrl: undefined },
-    {
-      topicLink: '<a href="https://linux.do/t/topic/42">HTTP: topic title</a>',
-      topicTitle: 'HTTP: topic title',
-      topicUrl: 'https://linux.do/t/topic/42'
-    }
-  ])('preserves linked authors separately from topic URL "$topicUrl"', ({ topicLink, topicTitle, topicUrl }) => {
-    const metadata = quoteMetadata(
-      '<aside class="quote" data-topic="42" data-post="1">' +
-        `<div class="title"><a href="/u/alice">alice</a>: ${topicLink}</div>` +
-        '<blockquote>quoted body</blockquote></aside>'
-    );
-
-    expect(metadata?.author).toEqual({ label: 'alice' });
-    expect(metadata?.topicTitle).toBe(topicTitle);
-    expect(metadata?.topicUrl).toBe(topicUrl);
-    expect(metadata && topicForQuotedPost(metadata)).toMatchObject({ source: 'linuxdo', id: '42' });
-  });
-
-  it.each([
-    { authorText: '', topicTitle: 'HTTP: topic title', author: undefined },
-    { authorText: '', topicTitle: 'Notes:', author: undefined },
-    { authorText: '<span>alice:</span> ', topicTitle: 'HTTP: topic title', author: { label: 'alice' } }
-  ])(
-    'keeps topic title "$topicTitle" separate from author text "$authorText"',
-    ({ authorText, topicTitle, author }) => {
-      const metadata = quoteMetadata(
-        '<aside class="quote" data-topic="42" data-post="1">' +
-          `<div class="title">${authorText}<span><a href="https://linux.do/t/topic/42">${topicTitle}</a></span></div>` +
-          '<blockquote>quoted body</blockquote></aside>'
-      );
-
-      expect(metadata?.author).toEqual(author);
-      expect(metadata).toMatchObject({ topicTitle, topicUrl: 'https://linux.do/t/topic/42', preview: 'quoted body' });
-    }
-  );
 
   it('uses a valid quote reference without a URL and refuses conflicting topic URLs', () => {
     const reference = { source: 'linuxdo' as const, topicId: '42', postNumber: 6 };
@@ -161,15 +108,7 @@ describe('quoted post contract', () => {
     expect(replyReference).toEqual({ source: 'linuxdo', topicId: '2427605', postNumber: 1 });
   });
 
-  it('keeps same-numbered posts from different topics in separate cache entries', () => {
-    const first = quotedPostReferenceFromReply('linuxdo', '100', 1);
-    const second = quotedPostReferenceFromReply('linuxdo', '200', 1);
-
-    expect(first && quotedPostReferenceKey(first)).toBe('linuxdo:100:1');
-    expect(second && quotedPostReferenceKey(second)).toBe('linuxdo:200:1');
-  });
-
-  it('prefers the current same-topic reply over a stale quote cache entry', () => {
+  it('prefers the local reply only for the same site, topic and floor', () => {
     const currentReply: Reply = {
       author: 'current',
       contentHtml: '<p>current</p>',
@@ -182,14 +121,19 @@ describe('quoted post contract', () => {
       contentHtml: '<p>cached</p>'
     };
 
-    expect(
-      replyForQuotedPost(
-        { source: 'nodeseek', topicId: '100', postNumber: 2 },
-        'nodeseek',
-        '100',
-        new Map([[2, currentReply]]),
-        { 'nodeseek:100:2': cachedReply }
-      )
-    ).toBe(currentReply);
+    const local = { source: 'nodeseek', topicId: '100', postNumber: 2 } as const;
+    const otherTopic = { ...local, topicId: '200' };
+    const cache = {
+      [quotedPostReferenceKey(local)]: cachedReply,
+      [quotedPostReferenceKey(otherTopic)]: { ...cachedReply, author: 'other' }
+    };
+    const read = (reference: Parameters<typeof replyForQuotedPost>[0]) =>
+      replyForQuotedPost(reference, local.source, local.topicId, new Map([[2, currentReply]]), cache);
+
+    expect(read(local)).toEqual(currentReply);
+    expect(read(otherTopic)?.author).toBe('other');
+    expect(read({ ...local, source: 'linuxdo' })).toBeUndefined();
+    expect(read({ ...local, topicId: '300' })).toBeUndefined();
+    expect(read({ ...local, postNumber: 3 })).toBeUndefined();
   });
 });

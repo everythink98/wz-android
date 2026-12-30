@@ -32,6 +32,7 @@ export function createSettingsStyles(theme: ReaderTheme, settings: ReaderStyleSe
     fluidFace: { paddingHorizontal: 3, gap: 4 },
     disclosure: { ...face, paddingHorizontal: 4, borderWidth: 1, borderColor: 'transparent', overflow: 'hidden' },
     primary: { backgroundColor: theme.primarySoft, borderColor: 'transparent' },
+    plain: { borderColor: 'transparent', paddingHorizontal: 6 },
     confirm: { backgroundColor: accent, borderColor: 'transparent' },
     secondary: { borderColor: theme.lineStrong },
     danger: { borderColor: theme.line },

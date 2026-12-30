@@ -1,20 +1,18 @@
 import { useCallback, useRef, type RefObject } from 'react';
 import { PixelRatio, type NativeScrollEvent } from 'react-native';
 import type { FlashListRef, ScrollPositionSync } from '@shopify/flash-list';
+import type { ReplyCursorPosition } from './model/replyPagination';
 import type { TopicListItem } from './model/topicListModel';
 import type { useTopicController } from './useTopicController';
 
 type EdgeRead = Pick<
   ReturnType<typeof useTopicController>,
   | 'replyPreviousCursor'
-  | 'replyNextPage'
-  | 'replyNextOffset'
+  | 'replyNextCursor'
   | 'loadMoreReplies'
   | 'loadPreviousReplies'
   | 'loadingMoreReplies'
   | 'loadingPreviousReplies'
-  | 'replyHasPrevious'
-  | 'replyHasMore'
   | 'replyStartError'
   | 'replyEndError'
 >;
@@ -22,6 +20,10 @@ type ScrollSample = NativeScrollEvent & { contentOffsetCorrection?: { y: number 
 type Gesture = 'idle' | 'drag' | 'awaiting-momentum' | 'momentum';
 const START_THRESHOLD = 3;
 const END_THRESHOLD = 0.55;
+
+export function replyEdgeKey(cursor: ReplyCursorPosition | undefined) {
+  return cursor && `${cursor.page}:${cursor.offset}`;
+}
 
 export function useTopicReplyEdgeLoad({
   active,
@@ -37,7 +39,7 @@ export function useTopicReplyEdgeLoad({
   list: RefObject<Pick<FlashListRef<TopicListItem>, 'getLayout' | 'getFirstItemOffset'> | null>;
 }) {
   const scroll = useRef({ gesture: 'idle' as Gesture, offset: 0, correction: 0, cycleId: 0, start: '', end: '' });
-  const loadOwner = useRef<object | null>(null);
+  const loading = useRef(false);
   const stop = useCallback(() => {
     scroll.current.gesture = 'idle';
   }, []);
@@ -64,6 +66,8 @@ export function useTopicReplyEdgeLoad({
   const synchronize = useCallback(({ offset, correction, cycleId, newCycle }: ScrollPositionSync) => {
     if (newCycle) Object.assign(scroll.current, { offset, correction, cycleId });
   }, []);
+  const previous = replyEdgeKey(read.replyPreviousCursor);
+  const next = replyEdgeKey(read.replyNextCursor);
   const advance = useCallback(
     (event: ScrollSample) => {
       const current = scroll.current;
@@ -80,7 +84,7 @@ export function useTopicReplyEdgeLoad({
         !active ||
         (current.gesture !== 'drag' && current.gesture !== 'momentum') ||
         movement === 0 ||
-        loadOwner.current ||
+        loading.current ||
         read.loadingMoreReplies ||
         read.loadingPreviousReplies
       )
@@ -88,24 +92,22 @@ export function useTopicReplyEdgeLoad({
       const { contentOffset, contentSize, layoutMeasurement } = event;
       if (layoutMeasurement.height <= 0) return;
       let load: EdgeRead['loadPreviousReplies'] | undefined;
-      if (movement < 0 && read.replyHasPrevious && !read.replyStartError && startIndex >= 0) {
+      if (movement < 0 && previous && !read.replyStartError && startIndex >= 0) {
         const layout = list.current?.getLayout(startIndex);
         if (!layout) return;
         const boundary = (list.current?.getFirstItemOffset() || 0) + layout.y;
-        const cursor = `${read.replyPreviousCursor?.page}:${read.replyPreviousCursor?.offset}`;
         if (
           contentOffset.y + layoutMeasurement.height < boundary ||
           contentOffset.y - boundary > START_THRESHOLD * layoutMeasurement.height ||
-          current.start === cursor
+          current.start === previous
         )
           return;
-        current.start = cursor;
+        current.start = previous;
         load = read.loadPreviousReplies;
-      } else if (movement > 0 && read.replyHasMore && !read.replyEndError) {
-        const cursor = `${read.replyNextPage}:${read.replyNextOffset}`;
+      } else if (movement > 0 && next && !read.replyEndError) {
         if (
           contentOffset.y + layoutMeasurement.height < contentSize.height - END_THRESHOLD * layoutMeasurement.height ||
-          current.end === cursor
+          current.end === next
         )
           return;
         // A scroll event queued before an append can still describe the previous bottom.
@@ -114,30 +116,26 @@ export function useTopicReplyEdgeLoad({
         if (!last) return;
         const bottom = (list.current?.getFirstItemOffset() || 0) + last.y + last.height;
         if (Math.round((bottom - contentSize.height) * PixelRatio.get()) > 0) return;
-        current.end = cursor;
+        current.end = next;
         load = read.loadMoreReplies;
       }
       if (!load) return;
-      const owner = {};
-      loadOwner.current = owner;
+      loading.current = true;
       void load().finally(() => {
-        if (loadOwner.current === owner) loadOwner.current = null;
+        loading.current = false;
       });
     },
     [
       active,
       endIndex,
       list,
+      next,
+      previous,
       read.loadMoreReplies,
       read.loadPreviousReplies,
       read.loadingMoreReplies,
       read.loadingPreviousReplies,
       read.replyEndError,
-      read.replyHasMore,
-      read.replyHasPrevious,
-      read.replyNextOffset,
-      read.replyNextPage,
-      read.replyPreviousCursor,
       read.replyStartError,
       startIndex
     ]

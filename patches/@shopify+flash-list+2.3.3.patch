@@ -1,5 +1,5 @@
 diff --git a/node_modules/@shopify/flash-list/dist/FlashListProps.d.ts b/node_modules/@shopify/flash-list/dist/FlashListProps.d.ts
-index 5e90a5c..4d80d5d 100644
+index 5e90a5c..4ef8e0e 100644
 --- a/node_modules/@shopify/flash-list/dist/FlashListProps.d.ts
 +++ b/node_modules/@shopify/flash-list/dist/FlashListProps.d.ts
 @@ -28,7 +28,19 @@ export interface ViewabilityConfigCallbackPair<TItem> {
@@ -35,7 +35,7 @@ index 5e90a5c..4d80d5d 100644
           * maintainVisibleContentPosition is enabled by default.
           */
          disabled?: boolean;
-+        /** Excludes non-content rows from the visible anchor. Only visible items are inspected. */
++        /** Excludes non-content rows from the visible anchor. */
 +        shouldAnchorItem?: (item: TItem, index: number) => boolean;
          /**
           * When content is added at the top, automatically scroll to maintain position if the user is within this threshold of the top
@@ -910,7 +910,7 @@ index 62d55cd..d03241e 100644
 -//# sourceMappingURL=useRecyclerViewController.d.ts.map
 \ No newline at end of file
 diff --git a/node_modules/@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController.js b/node_modules/@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController.js
-index 08724d1..45f24a9 100644
+index 08724d1..b554255 100644
 --- a/node_modules/@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController.js
 +++ b/node_modules/@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController.js
 @@ -1,10 +1,11 @@
@@ -1707,7 +1707,7 @@ index 08724d1..45f24a9 100644
                          };
                          // Start the scroll animation process
                          performScrollStep(0);
-@@ -451,12 +921,15 @@ export function useRecyclerViewController(recyclerViewManager, ref, scrollViewRe
+@@ -451,11 +921,13 @@ export function useRecyclerViewController(recyclerViewManager, ref, scrollViewRe
                  recyclerViewManager.animationOptimizationsEnabled = true;
              },
          };
@@ -1719,11 +1719,9 @@ index 08724d1..45f24a9 100644
          isUnmounted,
 +        hasPendingCorrection,
          updateScrollOffsetWithCallback,
-+        computeFirstVisibleIndexForOffsetCorrection,
      ]);
      const applyInitialScrollIndex = useCallback(() => {
-         var _a, _b, _c;
-@@ -469,6 +942,8 @@ export function useRecyclerViewController(recyclerViewManager, ref, scrollViewRe
+@@ -469,6 +941,8 @@ export function useRecyclerViewController(recyclerViewManager, ref, scrollViewRe
              recyclerViewManager.getIsFirstLayoutComplete()) {
              // Use setTimeout to ensure that we keep trying to scroll on first few renders
              setTimeout(() => {
@@ -1732,7 +1730,7 @@ index 08724d1..45f24a9 100644
                  recyclerViewManager.isInitialScrollComplete = true;
                  pauseOffsetCorrection.current = false;
              }, 100);
-@@ -478,23 +953,27 @@ export function useRecyclerViewController(recyclerViewManager, ref, scrollViewRe
+@@ -478,23 +952,27 @@ export function useRecyclerViewController(recyclerViewManager, ref, scrollViewRe
                  ? recyclerViewManager.getLayout(initialScrollIndex).x + additionalOffset
                  : recyclerViewManager.getLayout(initialScrollIndex).y +
                      additionalOffset;
@@ -1764,7 +1762,7 @@ index 08724d1..45f24a9 100644
          // Without this the props getter from handlerMethods is evaluated during spread and
          // future updates to props are not reflected in the ref
          Object.defineProperty(imperativeApi, "props", {
-@@ -507,10 +986,17 @@ export function useRecyclerViewController(recyclerViewManager, ref, scrollViewRe
+@@ -507,10 +985,17 @@ export function useRecyclerViewController(recyclerViewManager, ref, scrollViewRe
          return imperativeApi;
      }, [handlerMethods, scrollViewRef, recyclerViewManager]);
      return {
@@ -1810,7 +1808,7 @@ index 67e342b..5a31429 100644
              if (listSize === undefined || !this.shouldListenToVisibleIndices) {
                  return;
 diff --git a/node_modules/@shopify/flash-list/src/FlashListProps.ts b/node_modules/@shopify/flash-list/src/FlashListProps.ts
-index 1dba06c..04199fc 100644
+index 1dba06c..d4a0836 100644
 --- a/node_modules/@shopify/flash-list/src/FlashListProps.ts
 +++ b/node_modules/@shopify/flash-list/src/FlashListProps.ts
 @@ -52,8 +52,22 @@ export interface ViewabilityConfigCallbackPair<TItem> {
@@ -1850,7 +1848,7 @@ index 1dba06c..04199fc 100644
       * maintainVisibleContentPosition is enabled by default.
       */
      disabled?: boolean;
-+    /** Excludes non-content rows from the visible anchor. Only visible items are inspected. */
++    /** Excludes non-content rows from the visible anchor. */
 +    shouldAnchorItem?: (item: TItem, index: number) => boolean;
      /**
       * When content is added at the top, automatically scroll to maintain position if the user is within this threshold of the top
@@ -2689,7 +2687,7 @@ index dd0f21f..deb060f 100644
    // Reset end reached state when data changes
    useMemo(() => {
 diff --git a/node_modules/@shopify/flash-list/src/recyclerview/hooks/useRecyclerViewController.tsx b/node_modules/@shopify/flash-list/src/recyclerview/hooks/useRecyclerViewController.tsx
-index 3689830..e3053aa 100644
+index 3689830..97073c7 100644
 --- a/node_modules/@shopify/flash-list/src/recyclerview/hooks/useRecyclerViewController.tsx
 +++ b/node_modules/@shopify/flash-list/src/recyclerview/hooks/useRecyclerViewController.tsx
 @@ -6,7 +6,7 @@ import {
@@ -3157,9 +3155,9 @@ index 3689830..e3053aa 100644
        }
 +    } else {
 +      firstVisibleItem.current = undefined;
-+    }
-+  }, [recyclerViewManager]);
-+
+     }
+   }, [recyclerViewManager]);
+ 
 +  const syncScrollOffset = useCallback(
 +    (offset: number, timestamp: number, maxOffset: number, stamp: ScrollCorrectionStamp) => {
 +      if (!acceptScrollOffset(offset, timestamp, maxOffset, stamp, true)) return;
@@ -3175,9 +3173,9 @@ index 3689830..e3053aa 100644
 +    if (pendingDataUpdate) {
 +      pendingDataUpdate.finish();
 +      setRenderId((prev) => prev + 1);
-     }
-   }, [recyclerViewManager]);
- 
++    }
++  }, [recyclerViewManager]);
++
 +  const cancelScrollAnchor = useCallback(() => {
 +    const state = correctionState.current;
 +    state.anchor = undefined;
@@ -3719,7 +3717,7 @@ index 3689830..e3053aa 100644
              };
  
              // Start the scroll animation process
-@@ -564,12 +1186,15 @@ export function useRecyclerViewController<T>(
+@@ -564,11 +1186,13 @@ export function useRecyclerViewController<T>(
          recyclerViewManager.animationOptimizationsEnabled = true;
        },
      };
@@ -3731,11 +3729,9 @@ index 3689830..e3053aa 100644
      isUnmounted,
 +    hasPendingCorrection,
      updateScrollOffsetWithCallback,
-+    computeFirstVisibleIndexForOffsetCorrection,
    ]);
  
-   const applyInitialScrollIndex = useCallback(() => {
-@@ -587,6 +1212,7 @@ export function useRecyclerViewController<T>(
+@@ -587,6 +1211,7 @@ export function useRecyclerViewController<T>(
      ) {
        // Use setTimeout to ensure that we keep trying to scroll on first few renders
        setTimeout(() => {
@@ -3743,7 +3739,7 @@ index 3689830..e3053aa 100644
          recyclerViewManager.isInitialScrollComplete = true;
          pauseOffsetCorrection.current = false;
        }, 100);
-@@ -598,42 +1224,51 @@ export function useRecyclerViewController<T>(
+@@ -598,42 +1223,51 @@ export function useRecyclerViewController<T>(
          ? recyclerViewManager.getLayout(initialScrollIndex).x + additionalOffset
          : recyclerViewManager.getLayout(initialScrollIndex).y +
            additionalOffset;

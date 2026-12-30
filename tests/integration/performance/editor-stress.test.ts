@@ -7,28 +7,9 @@ import { EditorView } from '@codemirror/view';
 import type { Editor } from '@tiptap/core';
 import { ComposerEditorRuntime } from '@/ui/composer/editorRuntime';
 import type { ComposerHostMessage } from '@/ui/composer/structuredComposerBridge';
+import { TEST_THEME, stubEditorGeometry } from '../../helpers/editorRuntime';
 
 const mounted: { host: HTMLDivElement; root: ReturnType<typeof createRoot> }[] = [];
-const geometryDescriptors = (
-  [
-    [Range.prototype, 'getClientRects'],
-    [Range.prototype, 'getBoundingClientRect'],
-    [Text.prototype, 'getBoundingClientRect']
-  ] as const
-).map(([target, key]) => ({ target, key, descriptor: Object.getOwnPropertyDescriptor(target, key) }));
-const theme = {
-  dark: false,
-  ink: '#111111',
-  muted: '#666666',
-  surface: '#ffffff',
-  surface2: '#f5f5f5',
-  line: '#dddddd',
-  primary: '#1267d6',
-  primarySoft: '#e8f2ff',
-  danger: '#b3261e',
-  fontScale: 1,
-  uiFontScale: 1
-};
 
 afterEach(async () => {
   for (const { root, host } of mounted.splice(0)) {
@@ -39,10 +20,6 @@ afterEach(async () => {
   document.querySelectorAll('style[data-tiptap-style]').forEach((node) => node.remove());
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  for (const { target, key, descriptor } of geometryDescriptors) {
-    if (descriptor) Object.defineProperty(target, key, descriptor);
-    else Reflect.deleteProperty(target, key);
-  }
 });
 
 // Real Tiptap/CodeMirror and bridge serialization; jsdom does not decode images or measure native frames.
@@ -63,20 +40,7 @@ describe('composer DOM and bridge pressure', () => {
           disconnect() {}
         }
       );
-      const rect = () => ({
-        bottom: 0,
-        height: 0,
-        left: 0,
-        right: 0,
-        top: 0,
-        width: 0,
-        x: 0,
-        y: 0,
-        toJSON: () => ({})
-      });
-      Object.defineProperty(Range.prototype, 'getClientRects', { configurable: true, value: () => [] });
-      Object.defineProperty(Range.prototype, 'getBoundingClientRect', { configurable: true, value: rect });
-      Object.defineProperty(Text.prototype, 'getBoundingClientRect', { configurable: true, value: rect });
+      stubEditorGeometry();
       const imageMarkdown = Array.from(
         { length: images },
         (_, index) => `![image-${index}](https://editor-stress.invalid/image-${index}.png)`
@@ -108,7 +72,7 @@ describe('composer DOM and bridge pressure', () => {
             mode,
             discourseEmoji: [],
             nodeSeekMemberId: '123',
-            theme
+            theme: TEST_THEME
           }
         });
       });
@@ -158,9 +122,18 @@ describe('composer DOM and bridge pressure', () => {
         }
       });
       const acknowledgedBytes = outgoing.reduce((sum, raw) => sum + Buffer.byteLength(raw), 0);
-      const acknowledged = outgoing.map((raw) => JSON.parse(raw));
-      expect(acknowledged[0].payload.snapshot.markdown).toBe(snapshots[0].payload.snapshot.markdown);
-      expect(acknowledged.slice(1).filter(({ type }) => type === 'SNAPSHOT_METADATA')).toHaveLength(99);
+      const acknowledged = outgoing
+        .map((raw) => JSON.parse(raw))
+        .filter(({ type }) => type === 'SNAPSHOT' || type === 'SNAPSHOT_METADATA');
+      expect(acknowledged).toHaveLength(100);
+      for (const [index, { type, payload }] of acknowledged.entries()) {
+        expect(type).toBe(index === 0 ? 'SNAPSHOT' : 'SNAPSHOT_METADATA');
+        expect(payload.requestId).toBe(`ack-${index}`);
+        expect(payload.documentEpoch).toBe(7);
+        expect(payload.snapshot).toMatchObject({ revision: 0, mode });
+        if (index === 0) expect(payload.snapshot.markdown).toBe(snapshots[0].payload.snapshot.markdown);
+        else expect(payload.markdownFrom).toBe(`ack-${index - 1}`);
+      }
       expect(acknowledgedBytes).toBeLessThan(bridgeBytes / 10);
       let sourceToRichMs: number | undefined;
       if (mode === 'source') {

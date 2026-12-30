@@ -1,6 +1,7 @@
 import type { NodeSeekStardustPaymentPage } from '@/domain/forum/nodeSeekStardust';
 import type { NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
-import { isRecord, toIsoString } from '@/domain/forum/html';
+import { toIsoString } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { optionalNonNegativeInteger, NODESEEK_BASE_URL } from './protocol';
 import { isConfirmedNodeSeekAction, NODESEEK_ACTION_HEADERS, readNodeSeekActionPayload } from './actionClient';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
@@ -79,7 +80,7 @@ async function fetchStardustList({ beforeId, fetcher, peerId, receive, signal, u
   if (peerId) params.set('peer_id', peerId);
   if (beforeId !== undefined) params.set('before_id', String(beforeId));
   const url = `${NODESEEK_BASE_URL}/api/stardust/list?${params.toString()}`;
-  const response = await fetchWithTimeout(
+  const { response, data, parsedJson } = await fetchWithTimeout(
     url,
     withBrowserFetchIntent(
       {
@@ -91,9 +92,9 @@ async function fetchStardustList({ beforeId, fetcher, peerId, receive, signal, u
       },
       { owner: 'topic', priority: 'foreground' }
     ),
-    { fetcher, signal }
+    { fetcher, signal },
+    (response) => readNodeSeekActionPayload(response, url)
   );
-  const { data, parsedJson } = await readNodeSeekActionPayload(response, url);
   if (!response.ok)
     throw Object.assign(new Error(`NodeSeek Stardust 状态读取失败：HTTP ${response.status}`), {
       status: response.status

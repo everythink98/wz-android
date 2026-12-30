@@ -1,14 +1,14 @@
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { isDiscourseSource, isSessionSource, sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
 import { yaohuoFileBytePolicy } from '@/domain/forum/topicComposer';
-import { topicKey } from '@/domain/reader/readerData';
+import { topicKey } from '@/domain/forum/entityKeys';
 import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import { errorMessage } from '@/platform/network/errors';
 import { RequestCanceledError, type UploadProgressEvent, withRequestBeforeSend } from '@/platform/network/request';
-import { createUploadReceiptAttempt, useUploadReceiptLock } from '@/platform/query/forumReplyUpload';
-import { forumWrites } from '@/platform/query/forumWrites';
+import { createUploadReceiptAttempt, useUploadReceiptLock } from '@/forum/forumReplyUpload';
+import { forumWrites } from '@/forum/forumWrites';
 import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
 import {
   MAX_YAOHUO_VIDEO_UPLOAD_BYTES,
@@ -24,6 +24,7 @@ import {
 } from '@/sources/imageUpload';
 import { isNodeImageApiKeyExpiredError, NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE } from '@/sources/nodeImageUploadAccess';
 import { confirmUploadRetry, confirmVideoCompatibility } from '@/ui/composer/UploadFeedback';
+import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { focusManager } from '@tanstack/react-query';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
@@ -42,6 +43,8 @@ import type {
 } from './topicActionRuntime';
 import type { TopicSiteRequests } from './useTopicSiteRequests';
 
+const YAOHUO_REPLY_FILE_LIMIT_MESSAGE = `妖火文件回复最多选择 ${YAOHUO_REPLY_FILE_LIMIT} 个附件`;
+
 type ReplyMediaUpload = {
   controller: AbortController;
   phase: 'preparing' | 'picking' | 'uploading';
@@ -58,7 +61,6 @@ export function useTopicReplyMedia(
     ensureWritableSession,
     actionTopic,
     queryClient,
-    topicReplies,
     ensureNodeImageApiKey,
     linuxDoUserAgent,
     fetcher,
@@ -67,9 +69,9 @@ export function useTopicReplyMedia(
     assertWritableTicket,
     assertCurrentReplyEdit,
     assertReplyNotEnded,
-    cacheKeys,
+    writeTarget,
     executeMutation,
-    getReplyComposerIntent,
+    currentViewRef,
     runLinuxDoRequest
   }: TopicMutationTools &
     ReplyEditingTools &
@@ -83,13 +85,14 @@ export function useTopicReplyMedia(
     commands: { composer: topicComposer }
   } = topicSession;
   const replyDismissal = topicComposer.dismissal;
+  const notifyCurrent = useLatestCallback(notify);
   const replyUpload = useRef<ReplyMediaUpload | null>(null);
   const [replyUploadProgress, setReplyUploadProgress] = useState<UploadProgressEvent>();
   const [replyFilePickerPending, setReplyFilePickerPending] = useState(false);
   const cancelReplyUpload = useCallback(() => replyUpload.current?.controller.abort(), []);
   useLayoutEffect(
     () => cancelReplyUpload,
-    [cancelReplyUpload, replyComposerIntent, selectedTopic?.id, selectedTopic?.source]
+    [cancelReplyUpload, replyComposerIntent, selectedTopic.id, selectedTopic.source]
   );
   useEffect(
     () =>
@@ -103,22 +106,20 @@ export function useTopicReplyMedia(
     if (!active && !pickerOwnsFocus) cancelReplyUpload();
   }, [active, cancelReplyUpload, isRouteFocused]);
   const replyUploadUncertain = useUploadReceiptLock(
-    actionTopic && isSessionSource(actionTopic.source)
+    isSessionSource(actionTopic.source)
       ? forumWrites(queryClient, {
           source: actionTopic.source,
           identityKey: accountSessionIdentityKey(siteSessionViewModels[actionTopic.source]),
           sessionEpoch: sessionEpochs[actionTopic.source]
         })
       : undefined,
-    actionTopic
-      ? topicReplyTargetKey(actionTopic, replyComposerIntent.kind === 'edit' ? replyComposerIntent.target : null)
-      : undefined
+    topicReplyTargetKey(actionTopic, replyComposerIntent.kind === 'edit' ? replyComposerIntent.target : null)
   );
   const replyFiles = topicSession.state.replyFiles;
   const stagedFiles = useRef(replyFiles);
   useEffect(() => {
-    if (selectedTopic?.source === 'yaohuo') reclaimOrphanedReplyFiles();
-  }, [selectedTopic?.source]);
+    if (selectedTopic.source === 'yaohuo') reclaimOrphanedReplyFiles();
+  }, [selectedTopic.source]);
   useEffect(() => {
     const retained = new Set(replyFiles.map((file) => file.uri));
     const removed = stagedFiles.current.filter((file) => !retained.has(file.uri));
@@ -132,19 +133,19 @@ export function useTopicReplyMedia(
     []
   );
   const pickReplyFiles = useCallback(async () => {
-    const intent = getReplyComposerIntent();
+    const intent = currentViewRef.current.replyComposerIntent;
     if (
       !active ||
       actionBusy ||
       replyUpload.current ||
       replyDismissal.isClosing() ||
       intent.kind !== 'new' ||
-      actionTopic?.source !== 'yaohuo'
+      actionTopic.source !== 'yaohuo'
     )
       return;
     const maxFiles = YAOHUO_REPLY_FILE_LIMIT - replyFiles.length;
     if (maxFiles <= 0) {
-      notify('妖火文件回复最多选择 9 个附件');
+      notify(YAOHUO_REPLY_FILE_LIMIT_MESSAGE);
       return;
     }
     const controller = new AbortController();
@@ -161,7 +162,7 @@ export function useTopicReplyMedia(
           !focusManager.isFocused() ||
           !isRouteFocused() ||
           replyDismissal.isClosing() ||
-          getReplyComposerIntent() !== intent
+          currentViewRef.current.replyComposerIntent !== intent
         )
           throw new RequestCanceledError();
         assertWritableTicket(ticket);
@@ -176,12 +177,12 @@ export function useTopicReplyMedia(
           multiple: true,
           ...yaohuoFileBytePolicy,
           maxFiles,
-          maxFilesMessage: '妖火文件回复最多选择 9 个附件'
+          maxFilesMessage: YAOHUO_REPLY_FILE_LIMIT_MESSAGE
         },
         async (result) => {
           operation.phase = 'preparing';
           if (result.canceled) return;
-          if (result.assets.length > maxFiles) throw new Error('妖火文件回复最多选择 9 个附件');
+          if (result.assets.length > maxFiles) throw new Error(YAOHUO_REPLY_FILE_LIMIT_MESSAGE);
           for (const asset of result.assets) {
             assertPickerOwner();
             try {
@@ -198,9 +199,9 @@ export function useTopicReplyMedia(
         accepted = topicComposer.changeFiles(next);
         if (accepted) stagedFiles.current = next;
       }
-      if (selectionError) notify(selectionError);
+      if (selectionError) notifyCurrent(selectionError);
     } catch (error) {
-      if (!controller.signal.aborted && !(error instanceof RequestCanceledError)) notify(errorMessage(error));
+      if (!controller.signal.aborted && !(error instanceof RequestCanceledError)) notifyCurrent(errorMessage(error));
     } finally {
       if (!accepted && copies.length) removeReplyAttachmentFiles(copies);
       if (replyUpload.current === operation) {
@@ -211,26 +212,27 @@ export function useTopicReplyMedia(
   }, [
     active,
     actionBusy,
-    actionTopic?.source,
+    actionTopic.source,
     replyFiles,
     notify,
+    notifyCurrent,
     ensureWritableSession,
     isRouteFocused,
-    getReplyComposerIntent,
+    currentViewRef,
     assertWritableTicket,
     topicComposer,
     replyDismissal
   ]);
   const uploadReplyMediaMarkup = useCallback(
     async (kind: 'image' | 'video') => {
-      const trace = beginDiagnosticTrace('reply', 'image-upload', actionTopic ? { source: actionTopic.source } : {});
-      const intent = getReplyComposerIntent();
+      const trace = beginDiagnosticTrace('reply', 'image-upload', { source: actionTopic.source });
+      const intent = currentViewRef.current.replyComposerIntent;
       if (intent.kind === 'closed' || replyDismissal.isClosing()) {
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         return;
       }
       const editTarget = intent.kind === 'edit' ? intent.target : null;
-      if (!actionTopic || (!editTarget && !canSubmitReplyToTopic(actionTopic))) {
+      if (!editTarget && !canSubmitReplyToTopic(actionTopic)) {
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         return;
       }
@@ -251,7 +253,11 @@ export function useTopicReplyMedia(
       replyUpload.current = operation;
       const signal = controller.signal;
       const isCurrent = () =>
-        !signal.aborted && !replyDismissal.isClosing() && getReplyComposerIntent() === intent && isRouteFocused();
+        !signal.aborted &&
+        !replyDismissal.isClosing() &&
+        currentViewRef.current.replyComposerIntent === intent &&
+        isRouteFocused() &&
+        focusManager.isFocused();
       const reportProgress = (progress: UploadProgressEvent) => {
         if (replyUpload.current === operation && !signal.aborted) setReplyUploadProgress(progress);
       };
@@ -264,7 +270,6 @@ export function useTopicReplyMedia(
           busy: true,
           decision: {
             action: 'upload',
-            reply: editTarget ? topicReplies.find((reply) => reply.commentId === editTarget.commentId) : undefined,
             objectAllowed: Boolean(editTarget) || canSubmitReplyToTopic(actionTopic)
           },
           ...(editTarget ? { editTarget } : {}),
@@ -280,7 +285,7 @@ export function useTopicReplyMedia(
               : 'auto';
             if (!bed) throw new HandledMutationError('已取消上传', 'canceled', 'canceled');
             if (signal.aborted) throw new RequestCanceledError();
-            const editRepliesKey = editTarget ? cacheKeys(actionTopic, ticket).repliesKey : null;
+            const editRepliesKey = editTarget ? writeTarget(actionTopic, ticket).repliesKey : null;
             const assertCurrentEditTarget = (serverConfirmed = false) => {
               if (editTarget && editRepliesKey)
                 assertCurrentReplyEdit(
@@ -306,7 +311,7 @@ export function useTopicReplyMedia(
                 throw new HandledMutationError(NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE, 'blocked', 'missing_credential');
               }
             }
-            if (!isCurrent() || !focusManager.isFocused()) throw new RequestCanceledError();
+            if (!isCurrent()) throw new RequestCanceledError();
             operation.phase = 'picking';
             return withPickedAttachmentCopies(
               {
@@ -317,10 +322,13 @@ export function useTopicReplyMedia(
               },
               async (picked) => {
                 operation.phase = 'uploading';
-                if (!isCurrent()) throw new RequestCanceledError();
-                assertWritableTicket(ticket);
-                if (!editTarget) assertReplyNotEnded();
-                assertCurrentEditTarget();
+                const assertUploadOwner = () => {
+                  if (!isCurrent()) throw new RequestCanceledError();
+                  assertWritableTicket(ticket);
+                  assertCurrentEditTarget();
+                  if (!editTarget) assertReplyNotEnded();
+                };
+                assertUploadOwner();
                 if (picked.canceled || !picked.assets?.[0]) {
                   throw new HandledMutationError('已取消选择', 'canceled', 'canceled');
                 }
@@ -328,12 +336,6 @@ export function useTopicReplyMedia(
                   kind === 'video'
                     ? normalizeYaohuoVideoAsset(picked.assets[0])
                     : normalizeReplyImageAsset(picked.assets[0]);
-                const assertUploadOwner = () => {
-                  if (!isCurrent() || !focusManager.isFocused()) throw new RequestCanceledError();
-                  assertWritableTicket(ticket);
-                  assertCurrentEditTarget();
-                  if (!editTarget) assertReplyNotEnded();
-                };
                 return receipt
                   .transfer(
                     signal,
@@ -435,7 +437,7 @@ export function useTopicReplyMedia(
                     if (signal.aborted) throw new TopicWriteFailure(outcome, new RequestCanceledError());
                     if (isNodeImageApiKeyExpiredError(error)) {
                       const message = errorMessage(error);
-                      notify(message);
+                      if (isCurrent() && currentWritableTicket(ticket)) notifyCurrent(message);
                       throw new TopicWriteFailure(
                         outcome,
                         new HandledMutationError(message, 'blocked', 'missing_credential')
@@ -447,7 +449,6 @@ export function useTopicReplyMedia(
             );
           }
         });
-        // The Android picker can end a foreground visit while the same composer still owns the upload.
         if (
           result.receipt !== 'confirmed' ||
           result.sync !== 'applied' ||
@@ -468,7 +469,7 @@ export function useTopicReplyMedia(
     [
       assertReplyNotEnded,
       assertWritableTicket,
-      cacheKeys,
+      writeTarget,
       assertCurrentReplyEdit,
       ensureNodeImageApiKey,
       executeMutation,
@@ -478,12 +479,12 @@ export function useTopicReplyMedia(
       currentWritableTicket,
       isRouteFocused,
       notify,
+      notifyCurrent,
       queryClient,
-      getReplyComposerIntent,
+      currentViewRef,
       replyDismissal,
       runLinuxDoRequest,
-      actionTopic,
-      topicReplies
+      actionTopic
     ]
   );
   const uploadReplyImageMarkup = useCallback(() => uploadReplyMediaMarkup('image'), [uploadReplyMediaMarkup]);

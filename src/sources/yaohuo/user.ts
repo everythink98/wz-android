@@ -12,19 +12,18 @@ import {
   YAOHUO_BASE_URL,
   isYaohuoUserReplyListUrl,
   isYaohuoUserTopicListUrl,
-  queryValue,
+  matchesYaohuoParameter,
   requireYaohuoRequestUrl,
-  yaohuoUserActivityPage,
+  yaohuoPageParameter,
   yaohuoUserProfileActivityUrl,
   yaohuoUserReplyNextPageUrlFromRoot,
-  yaohuoUserTopicNextPageUrlFromRoot
+  yaohuoUserTopicPagination
 } from './protocol';
 
 type UserReadOptions = RequestOptions & { cursor?: string | null };
 type YaohuoActivity = {
   topicsUrl: string;
   repliesUrl: string;
-  inlineTopics?: UserTopicsPage;
   emptyReplies: boolean;
 };
 type YaohuoUserDetails = UserDetails & { yaohuoActivity?: YaohuoActivity };
@@ -34,14 +33,19 @@ type YaohuoUserTopicScan =
   | { kind: 'ready' | 'cycle'; nextUrl: string };
 
 async function readHtml(url: string, options: UserReadOptions, matchesActivity?: (url: URL) => boolean) {
-  const requireActivity = (value: string) => {
-    if (matchesActivity && !matchesActivity(new URL(value))) throw new Error('妖火活动页与当前用户不匹配');
+  const activityPage = (value: string) => {
+    if (!matchesActivity) return;
+    const location = new URL(value);
+    if (!matchesActivity(location)) throw new Error('妖火活动页与当前用户不匹配');
+    const parameter = yaohuoPageParameter(location);
+    if (parameter === null) throw new Error('妖火活动页码不正确');
+    return parameter?.page ?? 1;
   };
   const safeUrl = requireYaohuoRequestUrl(url);
-  requireActivity(safeUrl);
+  const requestedPage = activityPage(safeUrl);
   const { page, root } = await fetchYaohuoDocument(safeUrl, options.fetcher, options);
-  requireActivity(page.url);
-  return { ...page, root };
+  const pageNumber = activityPage(page.url);
+  return { ...page, root, pageNumber, requestedPage };
 }
 
 function profileUrl(id: string) {
@@ -51,7 +55,10 @@ function profileUrl(id: string) {
 export async function getYaohuoUserDetails(id: string, username: string | undefined, options: UserReadOptions) {
   const page = await readHtml(profileUrl(id), options);
   const profileLocation = new URL(page.url);
-  if (profileLocation.pathname.toLowerCase() !== '/bbs/userinfo.aspx' || queryValue(profileLocation, 'touserid') !== id)
+  if (
+    profileLocation.pathname.toLowerCase() !== '/bbs/userinfo.aspx' ||
+    !matchesYaohuoParameter(profileLocation.searchParams, 'touserid', id)
+  )
     throw new Error('妖火资料页与请求的用户不匹配');
   const parsed = parseYaohuoUserProfileDocument(page.root, { id, username });
   const { topics, ...details } = parsed;
@@ -61,13 +68,16 @@ export async function getYaohuoUserDetails(id: string, username: string | undefi
     repliesUrl: yaohuoUserProfileActivityUrl(page.root, id, 'replies', page.url),
     emptyReplies: parsed.replyCount === 0
   };
-  if (!topicsUrl && (topics.length || parsed.topicCount === 0))
-    yaohuoActivity.inlineTopics = copySourceDiagnosticSummary({ items: topics, nextCursor: null }, parsed);
-  return copySourceDiagnosticSummary({ ...details, yaohuoActivity }, parsed);
+  const inlineTopics =
+    !topicsUrl && (topics.length || parsed.topicCount === 0)
+      ? copySourceDiagnosticSummary({ items: topics, nextCursor: null }, parsed)
+      : undefined;
+  return copySourceDiagnosticSummary({ ...details, yaohuoActivity, inlineTopics }, parsed);
 }
 
 async function activityFromProfile(profile: YaohuoUserDetails, options: UserReadOptions) {
-  return profile.yaohuoActivity ?? (await getYaohuoUserDetails(profile.id, profile.username, options)).yaohuoActivity;
+  if (profile.yaohuoActivity) return { yaohuoActivity: profile.yaohuoActivity, inlineTopics: profile.inlineTopics };
+  return getYaohuoUserDetails(profile.id, profile.username, options);
 }
 
 export async function getYaohuoUserTopics(
@@ -83,8 +93,8 @@ export async function getYaohuoUserTopics(
     ? { kind: 'reading', url: options.cursor, read: 0 }
     : { kind: 'discovering' };
   if (scan.kind === 'discovering') {
-    const activity = await activityFromProfile(profile, options);
-    if (activity.inlineTopics) return activity.inlineTopics;
+    const { yaohuoActivity: activity, inlineTopics } = await activityFromProfile(profile, options);
+    if (inlineTopics) return inlineTopics;
     if (!activity.topicsUrl) throw new Error('妖火资料页未提供可确认的主题入口');
     scan = { kind: 'reading', url: activity.topicsUrl, read: 0 };
   }
@@ -95,15 +105,15 @@ export async function getYaohuoUserTopics(
     }
     visited.add(scan.url);
     const page = await readHtml(scan.url, options, matchesActivity);
-    const pageNumber = yaohuoUserActivityPage(new URL(page.url))?.page ?? 1;
-    if (pageNumber !== (yaohuoUserActivityPage(new URL(scan.url))?.page ?? 1)) {
+    if (page.pageNumber !== page.requestedPage) {
       scan = { kind: 'cycle', nextUrl: page.url };
       break;
     }
     const result = parseYaohuoListDocument(page.root, page.html, {
       limit: 30,
-      page: pageNumber,
-      allowEmpty: true
+      page: page.pageNumber,
+      allowEmpty: true,
+      pagination: yaohuoUserTopicPagination(page.root, page.url, profile.id)
     });
     evidence.push(result);
     for (const topic of result.items) {
@@ -111,7 +121,7 @@ export async function getYaohuoUserTopics(
       seen.add(topic.id);
       topics.push(topic.author ? topic : { ...topic, author: profile.displayName || profile.username });
     }
-    const nextUrl = yaohuoUserTopicNextPageUrlFromRoot(page.root, page.url, profile.id, result.items.length, 15);
+    const nextUrl = result.nextCursor || '';
     const read: number = scan.read + 1;
     scan =
       nextUrl && topics.length < 30 && read < (options.cursor ? 1 : 10)
@@ -125,7 +135,7 @@ export async function getYaohuoUserTopics(
     },
     'html-user',
     evidence,
-    { hasRepeatedCursor: scan.kind === 'cycle' }
+    scan.kind === 'cycle' ? { hasRepeatedCursor: true } : undefined
   );
 }
 
@@ -136,7 +146,7 @@ export async function getYaohuoUserReplies(
   const matchesActivity = (url: URL) => isYaohuoUserReplyListUrl(url, profile.id);
   let url = options.cursor || '';
   if (!url) {
-    const activity = await activityFromProfile(profile, options);
+    const { yaohuoActivity: activity } = await activityFromProfile(profile, options);
     url = activity.repliesUrl;
     if (!url) {
       if (!activity.emptyReplies) throw new Error('妖火资料页未提供可确认的回复入口');
@@ -144,7 +154,7 @@ export async function getYaohuoUserReplies(
     }
   }
   const page = await readHtml(url, options, matchesActivity);
-  if ((yaohuoUserActivityPage(new URL(url))?.page ?? 1) !== (yaohuoUserActivityPage(new URL(page.url))?.page ?? 1)) {
+  if (page.pageNumber !== page.requestedPage) {
     return mergeSourceDiagnosticSummaries({ items: [], nextCursor: null }, 'html-user', [], {
       hasRepeatedCursor: true
     });

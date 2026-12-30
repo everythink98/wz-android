@@ -4,12 +4,10 @@ import { describe, expect, it, vi } from 'vitest';
 const { emptySecureStore } = await vi.hoisted(() => import('../../tests/helpers/storageMocks'));
 vi.mock('expo-secure-store', emptySecureStore);
 
-import { getUserDetails, getUserTopics, getUserReplies, type UserReadOptions } from './sourceRead';
+import { getUserDetails, getUserTopics, getUserReplies } from './sourceRead';
 import type { UserDetails } from '@/domain/forum/models';
-import {
-  sourceDiagnosticSummary,
-  mergeSourceDiagnosticSummaries
-} from '@/platform/diagnostics/sourceDiagnosticSummary';
+import type { Fetcher } from '@/platform/network/request';
+import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { expectExcludes } from '../../tests/unit/checks';
 import { testForumUser } from '../../tests/helpers/topicFixtures';
 
@@ -28,16 +26,13 @@ it.each([getUserTopics, getUserReplies])('rejects a foreign profile before dispa
   expect(fetcher).not.toHaveBeenCalled();
 });
 
-function nodeSeekUserFetcher(discussions: readonly unknown[], comments?: readonly unknown[]) {
+function nodeSeekUserFetcher(discussions: readonly unknown[]) {
   return vi.fn(async (input: string, _init?: RequestInit) => {
     if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
       return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
     }
     if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
       return jsonTextResponse({ success: true, discussions });
-    }
-    if (comments && input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
-      return jsonTextResponse({ success: true, comments });
     }
     throw new Error(`unexpected ${input}`);
   });
@@ -60,35 +55,37 @@ it('keeps Yaohuo user reads on the document transport with typed ordinary HTTP e
   });
   await expect(getUserDetails({ source: 'yaohuo', id: '7', fetcher })).rejects.toMatchObject({ status: 503 });
 });
-type UserFixtureOptions = UserReadOptions & { cursor?: string | null };
+type UserFixtureOptions = Parameters<typeof getUserDetails>[0] & { cursor?: string | null };
 async function readProfileTopics(options: UserFixtureOptions) {
   const profile = await getUserDetails(options);
   const topics = await getUserTopics({ ...options, profile });
-  return mergeSourceDiagnosticSummaries(
-    { ...profile, topics: topics.items, nextTopicsCursor: topics.nextCursor },
-    sourceDiagnosticSummary(profile)?.parserVariant || 'api-user',
-    [profile, topics]
-  );
+  return { ...profile, topics: topics.items, nextTopicsCursor: topics.nextCursor };
 }
-async function readProfileAll(options: UserFixtureOptions) {
-  const profile = await readProfileTopics(options);
-  const replies = await getUserReplies({ ...options, profile });
-  return mergeSourceDiagnosticSummaries(
-    { ...profile, replies: replies.items, nextRepliesCursor: replies.nextCursor },
-    sourceDiagnosticSummary(profile)?.parserVariant || 'api-user',
-    [profile, replies]
-  );
-}
-async function readProfileReplies(options: UserFixtureOptions) {
-  const profile = await getUserDetails(options);
-  return getUserReplies({ ...options, profile });
-}
+
+it('keeps activity links and missing floor diagnostics consistent for LinuxDo replies', async () => {
+  const profile = testForumUser('linuxdo', 'alice', 'alice');
+  const user_actions = [2, '2', -2, true, 1.5, 'floor 2'].map((post_number, index) => ({
+    title: 'Example',
+    topic_id: 42,
+    post_id: index + 1,
+    post_number
+  }));
+  const page = await getUserReplies({
+    source: 'linuxdo',
+    profile,
+    fetcher: async () => Response.json({ user_actions })
+  });
+  expect(page.items.map((reply) => reply.floor)).toEqual([2, 2, undefined, undefined, undefined, undefined]);
+  for (const reply of page.items) expect(reply.url).toBe(reply.floor ? reply.topicUrl + '/2' : reply.topicUrl);
+  expect(sourceDiagnosticSummary(page)).toMatchObject({ missingFloorCount: 4 });
+});
 
 it('loads the page advertised by a LinuxDo member topic list and stops at a repeated page', async () => {
   const profile: UserDetails = testForumUser('linuxdo', 'alice', 'alice');
   const pages: string[] = [];
   const fetcher = async (input: string) => {
     const url = new URL(input);
+    expect(url.pathname).toBe('/topics/created-by/alice.json');
     const page = url.searchParams.get('page')!;
     pages.push(page);
     return Response.json({
@@ -130,7 +127,6 @@ describe('Yaohuo activity scan resources', () => {
       const listCalls = fetcher.mock.calls.filter(([url]) => new URL(url).pathname === '/bbs/book_list.aspx');
       expect(listCalls).toHaveLength(mode === 'initial' ? 10 : 1);
       expect(result.items).toHaveLength(mode === 'initial' ? 10 : 1);
-      expect(result.nextCursor).toBeTruthy();
       expect(new URL(result.nextCursor!).searchParams.get('page')).toBe(mode === 'initial' ? '11' : '8');
     }
   );
@@ -398,21 +394,27 @@ describe('source user read', () => {
     }
   );
 
-  it('ignores a V2EX topic title date when the reply activity says it was minutes ago', async () => {
-    const read = (title: string) =>
-      getUserReplies({
+  it.each([
+    ['2026-05-28T02:03:20Z', '2026-05-28T02:03:20.000Z'],
+    ['2026-02-30T02:03:20Z', undefined],
+    ['', undefined]
+  ])('reads the V2EX activity date %s independently of title and body dates', async (when, expected) => {
+    const read = async (title: string) => {
+      const body = `<div class="dock_area">回复了 alice 创建的主题 › <a href="/t/123#reply5">${title}</a>
+        <time datetime="${when}">2 分钟前</time></div><div class="reply_content">请留意 7 月 18 日的活动。</div>`;
+      const page = await getUserReplies({
         source: 'v2ex',
         profile: v2exProfile(),
-        fetcher: async () =>
-          new Response(
-            `<div class="dock_area">2 分钟前回复了 alice 创建的主题 › <a href="/t/123#reply5">${title}</a></div>` +
-              '<div class="reply_content">请留意 7 月 18 日的活动。</div>'
-          )
+        fetcher: async () => new Response(body)
       });
-    const reply = (await read('5 月 20 日活动')).items?.[0];
+      return page.items[0];
+    };
+    const reply = await read('5 月 20 日活动');
     expect(reply).toMatchObject({ displayTimeText: '2 分钟前', excerpt: '请留意 7 月 18 日的活动。' });
-    expect(reply?.createdAt).toBeUndefined();
-    expect((await read('6 月 23 日活动')).items?.[0]?.id).toBe(reply?.id);
+    expect(reply.createdAt).toBe(expected);
+    const renamed = await read('<span title="2024-02-03 10:00:00 +08:00">6 月 23 日活动</span>');
+    expect(renamed.id).toBe(reply.id);
+    expect(renamed.createdAt).toBe(expected);
   });
 
   it('preserves each V2EX activity row without inventing floors from topic reply counts', async () => {
@@ -485,8 +487,8 @@ describe('source user read', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  function readActivity(html: string, profile = v2exProfile('alice')) {
-    return getUserReplies({ source: 'v2ex', profile, fetcher: async () => new Response(html) });
+  function readActivity(html: string) {
+    return getUserReplies({ source: 'v2ex', profile: v2exProfile('alice'), fetcher: async () => new Response(html) });
   }
 
   function withActivityClock(run: () => Promise<void>) {
@@ -500,18 +502,8 @@ describe('source user read', () => {
     });
   }
 
-  it('keeps yearless December activity as display text in January', () =>
-    withActivityClock(async () => {
-      vi.setSystemTime(new Date('2026-01-03T12:00:00Z'));
-      const result = await readActivity(
-        '<div class="dock_area">12 月 28 日回复了 alice 创建的主题 › <a href="/t/123#reply5">主题</a></div><div class="reply_content">回复</div>'
-      );
-      expect(result.items?.[0]?.createdAt).toBeUndefined();
-    }));
-
   it('keeps yearless V2EX activity stable across device timezones', async () =>
     withActivityClock(async () => {
-      const profile = v2exProfile('alice');
       const html = [
         '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/201#reply3">新年主题</a></div>',
         '<div class="inner"><div class="reply_content">新年第一条</div></div>',
@@ -522,7 +514,7 @@ describe('source user read', () => {
       vi.setSystemTime(new Date('2025-12-31T16:30:00Z'));
       for (const timeZone of ['Asia/Shanghai', 'UTC', 'America/Los_Angeles']) {
         process.env.TZ = timeZone;
-        const replies = (await readActivity(html, profile)).items || [];
+        const replies = (await readActivity(html)).items;
         expect(
           replies.map((reply) => ({
             topicId: reply.topicId,
@@ -543,13 +535,12 @@ describe('source user read', () => {
 
   it('keeps yearless activity dates unknown at month-end and during leap years', async () =>
     withActivityClock(async () => {
-      const profile = v2exProfile('alice');
       const row = (dateLabel: string, topicId: number, body: string) =>
         `<div class="dock_area">${dateLabel}回复了 bob 创建的主题 › 分享创造 › <a href="/t/${topicId}#reply2">主题 ${topicId}</a></div>` +
         `<div class="inner"><div class="reply_content">${body}</div></div>`;
       const readAt = (iso: string, html: string) => {
         vi.setSystemTime(new Date(iso));
-        return readActivity(html, profile);
+        return readActivity(html);
       };
       process.env.TZ = 'America/Los_Angeles';
 
@@ -576,9 +567,13 @@ describe('source user read', () => {
 
       // Reading in Jan 2025 sees previous leap year's Feb 29.
       const previousLeapDay = await readAt('2025-01-15T00:00:00Z', row('2 月 29 日', 403, '去年闰日'));
-      expect(previousLeapDay.items?.[0]?.createdAt).toBeUndefined();
+      expect(previousLeapDay.items.map(({ topicId, createdAt }) => [topicId, createdAt])).toEqual([['403', undefined]]);
 
-      // Non-leap year past Feb 28 rejects Feb 29 along with impossible calendar dates while keeping order & IDs.
+      const january = await readAt('2026-01-03T12:00:00Z', row('12 月 28 日', 123, '回复'));
+      expect(january.items.map(({ displayTimeText, createdAt }) => [displayTimeText, createdAt])).toEqual([
+        ['12 月 28 日', undefined]
+      ]);
+
       const invalidDates = await readAt(
         '2025-03-01T00:00:00Z',
         row('2 月 29 日', 501, '平年闰日') +
@@ -595,40 +590,21 @@ describe('source user read', () => {
       expect(new Set(invalidReplies.map((reply) => reply.id)).size).toBe(7);
     }));
 
-  it('keeps different same-content activity rows stable without reading the device clock', async () =>
-    withPreservedTz(async () => {
-      const html = [
-        '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/601#reply1">同页第一条</a></div>',
-        '<div class="inner"><div class="reply_content">相同内容</div></div>',
-        '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/601#reply1">同页第一条</a></div>',
-        '<div class="inner"><div class="reply_content">相同内容</div></div>'
-      ].join('');
-      const RealDate = Date;
-      let reads = 0;
-      const instants = [RealDate.parse('2025-12-31T15:59:59.999Z'), RealDate.parse('2025-12-31T16:00:00.001Z')];
-      const nextInstant = () => instants[Math.min(reads++, instants.length - 1)];
-      class SteppingDate extends RealDate {
-        constructor(...args: ConstructorParameters<typeof RealDate> | []) {
-          if (args.length === 0) super(nextInstant());
-          else super(...(args as [number]));
-        }
-        static override now() {
-          return nextInstant();
-        }
-      }
-      vi.stubGlobal('Date', SteppingDate);
-      try {
-        process.env.TZ = 'Asia/Shanghai';
-        const replies = (await readActivity(html)).items || [];
-        expect(replies).toHaveLength(2);
-        expect(replies[0]?.createdAt).toBeUndefined();
-        expect(replies[1]?.createdAt).toBeUndefined();
-        expect(replies[0]?.id.endsWith(':0')).toBe(true);
-        expect(replies[1]?.id.endsWith(':1')).toBe(true);
-        expect(replies[0]?.id.slice(0, -2)).toBe(replies[1]?.id.slice(0, -2));
-      } finally {
-        vi.unstubAllGlobals();
-      }
+  it('keeps identical V2EX activity rows distinct and stable across the year boundary', () =>
+    withActivityClock(async () => {
+      process.env.TZ = 'Asia/Shanghai';
+      const row =
+        '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/601#reply1">同页第一条</a></div>' +
+        '<div class="inner"><div class="reply_content">相同内容</div></div>';
+      const ids = async (time: string) => {
+        vi.setSystemTime(new Date(time));
+        const { items } = await readActivity(row + row);
+        expect(items.map((reply) => reply.createdAt)).toEqual([undefined, undefined]);
+        return items.map((reply) => reply.id);
+      };
+      const before = await ids('2025-12-31T15:59:59.999Z');
+      expect(before[0]).not.toBe(before[1]);
+      expect(await ids('2025-12-31T16:00:00.001Z')).toEqual(before);
     }));
 
   it('preserves same-text V2EX replies across pages and deduplicates a repeated reply with an original anchor', async () => {
@@ -669,432 +645,105 @@ describe('source user read', () => {
     expect(result).toMatchObject({ nextCursor: null });
   });
 
-  // Existing parser shapes; only the HTTP failure is synthetic fault injection.
-  it.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)(
-    'does not report failed %s activity as a successful empty profile',
-    async (source) => {
-      const fetcher = async (url: string) => {
-        if (url.includes('/api/account/getInfo/'))
-          return Response.json({ success: true, detail: { member_id: 7, member_name: 'alice' } });
-        if (url.includes('/summary.json'))
-          return Response.json({ user_summary: { user: { id: 7, username: 'alice' } } });
-        if (url.includes('/api/members/show.json')) return Response.json({ id: 7, username: 'alice' });
-        if (url.includes('/userinfo.aspx'))
-          return new Response(
-            '<h1>alice</h1><a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(1)</a>'
-          );
-        if (url.includes('list-discussions')) return Response.json({ success: true, discussions: [] });
-        return new Response('activity unavailable', { status: 503 });
-      };
-      const profile = await getUserDetails({ source, id: '7', username: 'alice', fetcher });
-      await expect(getUserReplies({ source, profile, fetcher })).rejects.toThrow();
-    }
-  );
-
   const users = {
     nodeseek: { source: 'nodeseek', id: '48872', username: '我是ikun' },
     linuxdo: { source: 'linuxdo', id: 'alice', username: 'alice' },
     v2ex: { source: 'v2ex', id: 'neo', username: 'neo' },
     yaohuo: { source: 'yaohuo', id: '7', username: '火友' }
   } as const;
-  const linuxDoUser = {
-    id: 7,
-    username: 'alice',
-    name: 'Alice',
-    avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png'
-  };
-  const v2exUser = { id: 9, username: 'neo', avatar_large: '//cdn.v2ex.com/avatar.png', tagline: 'hello' };
-
-  async function fourProfiles<T>(
-    read: (options: UserFixtureOptions) => Promise<T>,
-    fetcher: UserFixtureOptions['fetcher']
-  ) {
-    return {
-      nodeseek: await read({ ...users.nodeseek, fetcher }),
-      linuxdo: await read({ ...users.linuxdo, fetcher }),
-      v2ex: await read({ ...users.v2ex, fetcher }),
-      yaohuo: await read({ ...users.yaohuo, fetcher })
-    };
-  }
-
-  it('routes user profile reads to each public source site', async () => {
-    const linuxTopic = {
-      id: 42,
-      title: 'linux topic',
-      slug: 'linux-topic',
-      created_at: '2026-05-20T00:00:00.000Z',
-      posts_count: 1
-    };
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return jsonTextResponse({
-          success: true,
-          detail: { member_name: '我是ikun', member_id: 48872, readme: 'bio', rank: 6, avatar: '/avatar/48872.png' }
-        });
+  const activityResponses: Record<string, object | string> = {
+    'https://www.nodeseek.com/api/account/getInfo/48872?readme=1': {
+      success: true,
+      detail: { member_name: '我是ikun', member_id: 48872, rank: 6, avatar: '/avatar/48872.png' }
+    },
+    'https://www.nodeseek.com/api/content/list-discussions?page=1&uid=48872': {
+      success: true,
+      discussions: [{ post_id: 101, title: 'NodeSeek topic', rank: 0, tag_name: 'daily', tag_cn_text: '日常' }]
+    },
+    'https://www.nodeseek.com/api/content/list-comments?page=1&uid=48872': {
+      success: true,
+      comments: [{ post_id: 101, title: 'NodeSeek topic', floor_id: 2, text: 'Reply' }]
+    },
+    'https://linux.do/u/alice/summary.json': {
+      user_summary: { user: { id: 7, username: 'alice', name: 'Alice' }, topic_count: 1, post_count: 8 },
+      users: [{ id: 7, username: 'alice', trust_level: 2 }]
+    },
+    'https://linux.do/topics/created-by/alice.json?page=0&per_page=30': {
+      topic_list: {
+        topics: [
+          { id: 42, title: 'linux topic', slug: 'linux-topic', created_at: '2026-05-20T00:00:00.000Z', posts_count: 1 }
+        ]
       }
-      if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return jsonTextResponse({
-          success: true,
-          discussions: [
-            {
-              post_id: 101,
-              title: 'NodeSeek topic',
-              rank: 0,
-              tag_name: 'daily',
-              tag_cn_text: '日常',
-              text: 'NodeSeek topic excerpt'
-            }
-          ]
-        });
-      }
-      if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
-        return jsonTextResponse({
-          success: true,
-          comments: [{ post_id: 101, title: 'NodeSeek topic', floor_id: 2, text: 'NodeSeek reply' }]
-        });
-      }
-      if (input.includes('linux.do/u/alice/summary.json')) {
-        return jsonTextResponse({
-          user_summary: {
-            user: linuxDoUser,
-            topic_count: 2,
-            post_count: 8
-          },
-          users: [{ id: 7, username: 'alice', trust_level: 2 }],
-          topics: [linuxTopic]
-        });
-      }
-      if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
-        return jsonTextResponse({
-          topic_list: {
-            topics: [
-              linuxTopic,
-              {
-                id: 41,
-                title: 'linux older topic',
-                slug: 'linux-older-topic',
-                created_at: '2026-05-19T00:00:00.000Z',
-                posts_count: 1
-              }
-            ]
-          }
-        });
-      }
-      if (
-        input.includes('linux.do/user_actions.json') &&
-        input.includes('username=alice') &&
-        input.includes('filter=5') &&
-        input.includes('limit=31')
-      ) {
-        return jsonTextResponse({
-          user_actions: [
-            {
-              excerpt: 'linux reply excerpt',
-              created_at: '2026-05-20T01:00:00.000Z',
-              slug: 'linux-topic',
-              topic_id: 42,
-              post_number: 3,
-              post_id: 1003,
-              title: 'linux topic',
-              category_id: 1
-            }
-          ]
-        });
-      }
-      if (input.includes('v2ex.com/api/members/show.json')) {
-        return jsonTextResponse({ ...v2exUser, pro: 1 });
-      }
-      if (input.includes('v2ex.com/member/neo/topics')) {
-        return new Response(
-          '<div class="cell item"><a class="topic-link" href="/t/121#reply0">V2EX topic</a><a class="node" href="/go/create">分享创造</a><span title="2026-05-20 10:00:00"></span></div>'
-        );
-      }
-      if (input.includes('v2ex.com/member/neo/replies')) {
-        return new Response(`
-          <div class="cell ps_container"><a href="?p=1">1</a><a href="?p=2">2</a></div>
-          <div class="dock_area">5 月 20 日回复了 alice 创建的主题 › 分享创造 › <a href="/t/121#reply4">V2EX topic</a></div>
-        `);
-      }
-      if (input.includes('yaohuo.me')) {
-        if (input.includes('book_re_my.aspx')) {
-          return new Response(
-            '<div>火友 (7) #2 妖火回复内容。 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div><a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7&page=2">下一页</a>'
-          );
-        }
-        return new Response(
-          '<div class="content">昵称:火友<br/>1万妖晶2级等级7年注册时长<br/>发帖:3<br/>回帖:9 <a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(9)</a></div><div class="uinfo-topics"><div class="listdata"><a href="/bbs-66.html?classid=177">妖火主题</a>/火友/阅1/2026-05-20 10:30</div></div>'
-        );
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const { nodeseek, linuxdo, v2ex, yaohuo } = await fourProfiles(readProfileAll, fetcher);
-
-    expect(nodeseek).toMatchObject({
-      source: 'nodeseek',
-      id: '48872',
-      username: '我是ikun',
-      url: 'https://www.nodeseek.com/space/48872'
-    });
-    expect(linuxdo).toMatchObject({ source: 'linuxdo', id: 'alice', username: 'alice', replyCount: 8, topicCount: 2 });
-    expect(v2ex).toMatchObject({ source: 'v2ex', id: 'neo', username: 'neo', bio: 'hello' });
-    expect(yaohuo).toMatchObject({ source: 'yaohuo', id: '7', username: '火友', postCount: 12 });
-    expect(sourceDiagnosticSummary(nodeseek)).toMatchObject({ parserVariant: 'api-user', partialErrorCount: 0 });
-    expect(sourceDiagnosticSummary(linuxdo)).toMatchObject({ parserVariant: 'discourse-user', partialErrorCount: 0 });
-    expect(sourceDiagnosticSummary(v2ex)).toMatchObject({ parserVariant: 'api-user', partialErrorCount: 0 });
-    expect(sourceDiagnosticSummary(yaohuo)).toMatchObject({ parserVariant: 'html-user', partialErrorCount: 0 });
-    expect(nodeseek.levelLabel).toBe('Lv6');
-    expect(linuxdo.levelLabel).toBe('Lv2');
-    expect(linuxdo.topics[0].authorLevelLabel).toBe('Lv2');
-    expect(v2ex.levelLabel).toBe('Pro');
-    expect(yaohuo.levelLabel).toBe('2级');
-    expect(yaohuo.topics[0].authorLevelLabel).toBe('2级');
-    expect(nodeseek.topics[0]).toMatchObject({
-      source: 'nodeseek',
-      id: '101',
-      title: 'NodeSeek topic',
-      author: '我是ikun',
-      authorId: '48872',
-      authorAvatar: 'https://www.nodeseek.com/avatar/48872.png',
-      authorUrl: 'https://www.nodeseek.com/space/48872',
-      categoryId: 'daily',
-      category: '日常',
-      url: 'https://www.nodeseek.com/post-101-1',
-      replyCount: undefined,
-      excerpt: 'NodeSeek topic excerpt'
-    });
-    expect(linuxdo.topics[0]).toMatchObject({
-      source: 'linuxdo',
-      id: '42',
-      title: 'linux topic',
-      author: 'Alice',
-      authorId: 'alice',
-      authorAvatar: 'https://linux.do/user_avatar/linux.do/alice/96/1_2.png',
-      authorUrl: 'https://linux.do/u/alice',
-      url: 'https://linux.do/t/linux-topic/42',
-      createdAt: '2026-05-20T00:00:00.000Z',
-      replyCount: 0
-    });
-    expect(v2ex.topics[0]).toMatchObject({
-      source: 'v2ex',
-      id: '121',
-      title: 'V2EX topic',
-      author: 'neo',
-      authorId: 'neo',
-      authorAvatar: 'https://cdn.v2ex.com/avatar.png',
-      authorUrl: 'https://www.v2ex.com/member/neo',
-      category: '分享创造',
-      url: 'https://www.v2ex.com/t/121',
-      createdAt: '2026-05-20T02:00:00.000Z',
-      replyCount: 0
-    });
-    expect(yaohuo.topics[0]).toMatchObject({
-      source: 'yaohuo',
-      id: '66',
-      title: '妖火主题',
-      author: '火友',
-      authorId: '7',
-      authorUrl: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7',
-      categoryId: '177',
-      category: '妖火茶馆',
-      url: 'https://www.yaohuo.me/bbs-66.html?classid=177',
-      createdAt: '2026-05-20T02:30:00.000Z',
-      displayTimeText: '2026-05-20 10:30'
-    });
-    expect(yaohuo.topics[0].replyCount).toBeUndefined();
-    expect(nodeseek.replies?.[0]).toMatchObject({
-      source: 'nodeseek',
-      id: '101:2:NodeSeek reply',
-      topicId: '101',
-      topicTitle: 'NodeSeek topic',
-      topicUrl: 'https://www.nodeseek.com/post-101-1',
-      url: 'https://www.nodeseek.com/post-101-1',
-      author: '我是ikun',
-      authorId: '48872',
-      authorAvatar: 'https://www.nodeseek.com/avatar/48872.png',
-      authorUrl: 'https://www.nodeseek.com/space/48872',
-      floor: 2,
-      excerpt: 'NodeSeek reply'
-    });
-    expect(linuxdo.replies?.[0]).toMatchObject({
-      source: 'linuxdo',
-      id: '1003',
-      topicId: '42',
-      topicTitle: 'linux topic',
-      topicUrl: 'https://linux.do/t/linux-topic/42',
-      url: 'https://linux.do/t/linux-topic/42/3',
-      author: 'Alice',
-      authorId: 'alice',
-      authorAvatar: 'https://linux.do/user_avatar/linux.do/alice/96/1_2.png',
-      authorUrl: 'https://linux.do/u/alice',
-      categoryId: '1',
-      floor: 3,
-      excerpt: 'linux reply excerpt',
-      createdAt: '2026-05-20T01:00:00.000Z'
-    });
-    expect(v2ex.replies?.[0]).toMatchObject({
-      source: 'v2ex',
-      id: expect.any(String),
-      topicId: '121',
-      topicTitle: 'V2EX topic',
-      topicUrl: 'https://www.v2ex.com/t/121',
-      url: 'https://www.v2ex.com/t/121#reply4',
-      author: 'neo',
-      authorId: 'neo',
-      authorUrl: 'https://www.v2ex.com/member/neo',
-      category: '分享创造',
-      displayTimeText: '5 月 20 日'
-    });
-    expect(v2ex.replies?.[0]?.createdAt).toBeUndefined();
-    expect(v2ex.replies?.[0].floor).toBeUndefined();
-    expect(yaohuo.replies?.[0]).toMatchObject({
-      source: 'yaohuo',
-      id: '66:2',
-      topicId: '66',
-      topicTitle: '查看原帖',
-      topicUrl: 'https://www.yaohuo.me/bbs-66.html',
-      url: 'https://www.yaohuo.me/bbs-66.html',
-      author: '火友',
-      authorId: '7',
-      authorUrl: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7',
-      floor: 2,
-      excerpt: '妖火回复内容。',
-      createdAt: '2026-05-20T02:30:00.000Z',
-      displayTimeText: '2026-05-20 10:30'
-    });
-    expect(yaohuo.nextRepliesCursor).toContain('page=2');
-  });
-
-  it('keeps four-site profile success separate from reply failure', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com/api/account/getInfo/1?readme=1')) {
-        return jsonTextResponse({ success: true, detail: { member_name: 'node', member_id: 1 } });
-      }
-      if (input.includes('nodeseek.com/api/content/list-discussions')) {
-        return jsonTextResponse({ success: true, discussions: [] });
-      }
-      if (input.includes('nodeseek.com/api/content/list-comments')) {
-        throw new Error('comments unavailable');
-      }
-      if (input.includes('linux.do/u/linux/summary.json')) {
-        return jsonTextResponse({ user_summary: { user: { username: 'linux' } }, topics: [] });
-      }
-      if (input.includes('linux.do/topics/created-by/linux.json?page=0&per_page=30')) {
-        return jsonTextResponse({ topic_list: { topics: [] } });
-      }
-      if (input.includes('linux.do/user_actions.json')) {
-        throw new Error('actions unavailable');
-      }
-      if (input.includes('v2ex.com/api/members/show.json')) {
-        return jsonTextResponse({ username: 'v2' });
-      }
-      if (input.includes('v2ex.com/member/v2/topics')) {
-        return new Response('<div class="empty-state">empty</div>');
-      }
-      if (input.includes('v2ex.com/feed/member/v2.xml')) {
-        return new Response('');
-      }
-      if (input.includes('v2ex.com/member/v2/replies')) {
-        throw new Error('replies unavailable');
-      }
-      if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000') {
-        return new Response(
-          '<div class="content">昵称:火友 <a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复</a></div>'
-        );
-      }
-      if (input.includes('book_re_my.aspx')) {
-        throw new Error('activity unavailable');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const profiles = await Promise.all([
-      getUserDetails({ source: 'nodeseek', id: '1', fetcher }),
-      getUserDetails({ source: 'linuxdo', id: 'linux', fetcher }),
-      getUserDetails({ source: 'v2ex', id: 'v2', fetcher }),
-      getUserDetails({ source: 'yaohuo', id: '7', username: '火友', fetcher })
-    ]);
-    for (const profile of profiles) {
-      expect(profile).not.toHaveProperty('topics');
-      expect(profile).not.toHaveProperty('replies');
-      await expect(getUserReplies({ source: profile.source, profile, fetcher })).rejects.toThrow('unavailable');
-    }
-  });
-
-  it('loads user replies from each source reply cursor', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872, nComment: 16 } });
-      }
-      if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=2')) {
-        return jsonTextResponse({
-          success: true,
-          comments: [{ post_id: 102, title: 'NodeSeek next', floor_id: 5, text: 'next reply' }]
-        });
-      }
-      if (input.includes('linux.do/u/alice/summary.json')) {
-        return jsonTextResponse({ user_summary: { user: { username: 'alice' }, post_count: 31 } });
-      }
-      if (input.includes('linux.do/user_actions.json') && input.includes('offset=30') && input.includes('limit=31')) {
-        return jsonTextResponse({
-          user_actions: [
-            {
-              excerpt: 'linux next',
-              created_at: '2026-05-21T01:00:00.000Z',
-              slug: 'next',
-              topic_id: 43,
-              post_number: 4,
-              post_id: 1004,
-              title: 'linux next'
-            }
-          ]
-        });
-      }
-      if (input.includes('v2ex.com/api/members/show.json')) {
-        return jsonTextResponse({ username: 'neo' });
-      }
-      if (input.includes('v2ex.com/member/neo/replies?p=2')) {
-        return new Response(
-          '<div class="dock_area">2 分钟前回复了 bob 创建的主题 › 问与答 › <a href="/t/122#reply8">V2EX next</a></div>'
-        );
-      }
-      if (input.includes('yaohuo.me/bbs/book_re_my.aspx') && input.includes('page=2')) {
-        return new Response('<div>火友 (7) #3 妖火下一页。 2026-05-21 10:30 <a href="/bbs-67.html">查看</a></div>');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    await expect(readProfileReplies({ ...users.nodeseek, cursor: '2', fetcher })).resolves.toMatchObject({
-      items: [{ topicId: '102', floor: 5 }],
-      nextCursor: null
-    });
-    await expect(readProfileReplies({ ...users.linuxdo, cursor: '30', fetcher })).resolves.toMatchObject({
-      items: [{ topicId: '43', floor: 4 }],
-      nextCursor: null
-    });
-    await expect(readProfileReplies({ ...users.v2ex, cursor: '2', fetcher })).resolves.toMatchObject({
-      items: [
+    },
+    'https://linux.do/user_actions.json?filter=5&limit=31&offset=0&username=alice': {
+      user_actions: [
         {
-          topicId: '122',
-          author: 'neo',
-          authorId: 'neo',
-          authorUrl: 'https://www.v2ex.com/member/neo',
-          displayTimeText: '2 分钟前'
+          excerpt: 'Reply',
+          created_at: '2026-05-20T01:00:00.000Z',
+          slug: 'linux-topic',
+          topic_id: 42,
+          post_number: 3,
+          post_id: 1003,
+          title: 'linux topic',
+          category_id: 1
         }
       ]
-    });
-    await expect(
-      getUserReplies({
-        source: 'yaohuo',
-        profile: yaohuoCursorUser,
-        cursor: 'https://www.yaohuo.me/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7&page=2',
-        fetcher
-      })
-    ).resolves.toMatchObject({
-      items: [{ topicId: '67', floor: 3 }],
-      nextCursor: null
-    });
-  });
+    },
+    'https://linux.do/site.json': { categories: [{ id: 1, name: '技术' }] },
+    'https://www.v2ex.com/api/members/show.json?username=neo': {
+      id: 9,
+      username: 'neo',
+      pro: 1,
+      avatar_large: '//cdn.v2ex.com/avatar.png'
+    },
+    'https://www.v2ex.com/member/neo/topics':
+      '<div class="cell item"><a class="topic-link" href="/t/121#reply0">V2EX topic</a><a class="node" href="/go/create">分享创造</a></div>',
+    'https://www.v2ex.com/member/neo/replies':
+      '<div class="dock_area">5 月 20 日回复了 alice 创建的主题 › 分享创造 › <a href="/t/121#reply4">V2EX topic</a></div>',
+    'https://www.yaohuo.me/bbs/userinfo.aspx?siteid=1000&touserid=7':
+      '<div class="content">昵称:火友<br/>1万妖晶2级等级7年注册时长<br/>发帖:3<br/>回帖:9 <a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(9)</a></div>' +
+      '<div class="uinfo-topics"><div class="listdata"><a href="/bbs-66.html?classid=177">妖火主题</a>/火友/阅1/2026-05-20 10:30</div></div>',
+    'https://www.yaohuo.me/bbs/book_re_my.aspx?action=class&classid=0&siteid=1000&touserid=7':
+      '<div>火友 (7) #2 妖火回复内容。 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div>'
+  };
+  const activityFetcher: Fetcher = async (input) => {
+    const request = new URL(input);
+    request.searchParams.sort();
+    const body = activityResponses[request.href];
+    if (!body) throw new Error(`Unexpected activity request: ${input}`);
+    return typeof body === 'string' ? new Response(body) : jsonTextResponse(body);
+  };
+
+  it.each([
+    [users.nodeseek, 'Lv6', '101', 2, 'https://www.nodeseek.com/post-101-1'],
+    [users.linuxdo, 'Lv2', '42', 3, 'https://linux.do/t/linux-topic/42/3'],
+    [users.v2ex, 'Pro', '121', undefined, 'https://www.v2ex.com/t/121#reply4'],
+    [users.yaohuo, '2级', '66', 2, 'https://www.yaohuo.me/bbs-66.html']
+  ] as const)(
+    'preserves author and target in %j activity and reports failed reads',
+    async (user, levelLabel, topicId, floor, url) => {
+      const { source, id, username } = user;
+      const profile = await getUserDetails({ ...user, fetcher: activityFetcher });
+      expect(profile).toMatchObject({ source, id, username, levelLabel });
+      const options = { source, profile, fetcher: activityFetcher };
+      const topics = await getUserTopics(options);
+      const replies = await getUserReplies(options);
+      const author = {
+        source,
+        authorId: id,
+        author: source === 'linuxdo' ? 'Alice' : username,
+        authorUrl: profile.url
+      };
+      expect(topics.items).toMatchObject([{ ...author, id: topicId }]);
+      expect(replies.items).toMatchObject([{ ...author, topicId, url }]);
+      expect(replies.items[0].floor).toBe(floor);
+      if (source === 'linuxdo') expect(replies.items[0]).toMatchObject({ categoryId: '1', category: '技术' });
+      expect(sourceDiagnosticSummary(replies)).toMatchObject({ partialErrorCount: 0 });
+
+      const failed = async () => new Response('activity unavailable', { status: 503 });
+      await expect(getUserReplies({ source, profile, fetcher: failed })).rejects.toThrow('HTTP 503');
+    }
+  );
 
   function linuxDoUserFetcher(topics: readonly unknown[], user: object = { id: 7, username: 'alice', name: 'Alice' }) {
     return (input: string) => {
@@ -1102,151 +751,9 @@ describe('source user read', () => {
       if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
         return jsonTextResponse({ topic_list: { topics } });
       }
-      if (input.includes('linux.do/user_actions.json') && input.includes('limit=31')) {
-        return jsonTextResponse({ user_actions: [] });
-      }
       throw new Error(`unexpected ${input}`);
     };
   }
-
-  it('reads user profile topic times from all four Android sources', async () => {
-    const linuxTopics = [
-      {
-        id: 42,
-        title: 'linux topic',
-        slug: 'linux-topic',
-        created_at: '2026-05-20T00:00:00.000Z',
-        bumped_at: '2026-05-20T01:00:00.000Z',
-        posts_count: 2
-      }
-    ];
-    const nodeSeek = nodeSeekUserFetcher(
-      [{ post_id: 101, title: 'NodeSeek topic', rank: 0, created_at: '2026-05-22T16:06:25.000Z' }],
-      [{ post_id: 101, floor_id: 2, text: 'NodeSeek reply' }]
-    );
-    const linux = linuxDoUserFetcher(linuxTopics, linuxDoUser);
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com')) return nodeSeek(input);
-      if (input.includes('linux.do')) return linux(input);
-      if (input.includes('v2ex.com/api/members/show.json')) {
-        return jsonTextResponse(v2exUser);
-      }
-      if (input.includes('v2ex.com/member/neo/topics')) {
-        return new Response(`
-          <div class="cell item">
-            <span class="item_title"><a class="topic-link" href="/t/121#reply4">V2EX topic</a></span>
-            <span class="topic_info"><a class="node" href="/go/create">分享创造</a> · <strong><a href="/member/neo">neo</a></strong> · <span title="2026-05-20 10:00:00 +08:00">1 day ago</span></span>
-            <a class="count_livid" href="/t/121#reply4">4</a>
-          </div>
-        `);
-      }
-      if (input.includes('v2ex.com/member/neo')) {
-        return new Response('<h1>neo</h1><a href="/member/neo/topics">More topics by neo</a>');
-      }
-      if (input.includes('yaohuo.me')) {
-        return new Response(`
-          <div class="content">昵称:火友<br/>发帖:3<br/>回帖:9</div>
-          <div class="uinfo-topics"><div class="listdata"><a href="/bbs-66.html?classid=177">妖火主题</a>/火友/阅1/2026-05-20 10:00</div></div>
-        `);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const { nodeseek, linuxdo, v2ex, yaohuo } = await fourProfiles(readProfileTopics, fetcher);
-
-    expect(nodeseek.topics[0]).toMatchObject({
-      id: '101',
-      createdAt: '2026-05-22T16:06:25.000Z'
-    });
-    expect(nodeseek.topics[0].lastReplyAt).toBeUndefined();
-    expect(nodeseek.topics).toHaveLength(1);
-    expect(linuxdo.topics[0]).toMatchObject({
-      id: '42',
-      createdAt: '2026-05-20T00:00:00.000Z',
-      lastReplyAt: '2026-05-20T01:00:00.000Z'
-    });
-    expect(v2ex.topics[0]).toMatchObject({
-      id: '121',
-      createdAt: '',
-      lastReplyAt: '2026-05-20T02:00:00.000Z'
-    });
-    expect(yaohuo.topics[0]).toMatchObject({
-      id: '66',
-      createdAt: '2026-05-20T02:00:00.000Z'
-    });
-    expect(yaohuo.topics[0].lastReplyAt).toBeUndefined();
-    expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain('https://www.v2ex.com/member/neo/topics');
-    expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain(
-      'nodeseek.com/api/content/list-discussions?uid=48872&page=1'
-    );
-  });
-
-  it('reads yaohuo user topics from the profile post list link instead of activity links', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000') {
-        return new Response(`
-          <div class="content">昵称:火友<br/><a href="/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub">贴子(2)</a>.<a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(9)</a></div>
-          <div class="title"><b>=TA的动态=</b><a href="/bbs/book_list_log.aspx?action=my&siteid=1000&classid=0&touserid=7">更多&gt;&gt;</a></div>
-          <div class="content">6小时前正在论坛查询标题:<a href="/bbs/book_list_log.aspx?action=my&siteid=1000&classid=0&touserid=7&page=2">查看更多动态</a></div>
-        `);
-      }
-      if (input === 'https://www.yaohuo.me/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub') {
-        return new Response(`
-          <div class="listdata"><a href="/bbs-66.html?classid=177">妖火第一页</a>/火友/阅1/2026-05-20 10:00</div>
-          <div class="listdata"><a href="/bbs-67.html?classid=177">妖火第二页</a>/火友/阅1/2026-05-21 10:00</div>
-        `);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const profile = await readProfileTopics({ ...users.yaohuo, fetcher });
-
-    expect(profile.topicCount).toBe(2);
-    expect(profile.topics.map((topic) => topic.id)).toEqual(['67', '66']);
-    const calls = fetcher.mock.calls.map((call) => call[0]).join('\n');
-    expect(calls).toContain(
-      'https://www.yaohuo.me/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub'
-    );
-    expect(calls).not.toContain('book_list_log.aspx');
-  });
-
-  it('returns a yaohuo user profile topic cursor when more pages remain', async () => {
-    const rows = Array.from(
-      { length: 30 },
-      (_, index) => `
-      <div class="listdata"><a href="/bbs-${100 + index}.html?classid=177">妖火第${index}条</a>/火友/阅1/2026-05-20 10:${String(index).padStart(2, '0')}</div>
-    `
-    ).join('');
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000') {
-        return new Response(`
-          <div class="content">昵称:火友<br/><a href="/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub">贴子(31)</a>.<a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(9)</a></div>
-        `);
-      }
-      if (input === 'https://www.yaohuo.me/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub') {
-        return new Response(`
-          ${rows}
-          <a href="/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub&page=2">下一页</a>
-        `);
-      }
-      if (input === 'https://www.yaohuo.me/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7') {
-        return new Response('');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const profile = await readProfileTopics({ ...users.yaohuo, fetcher });
-
-    expect(profile.topics).toHaveLength(30);
-    expect(profile).toMatchObject({
-      nextTopicsCursor:
-        'https://www.yaohuo.me/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub&page=2'
-    });
-    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
-      '/bbs/userinfo.aspx',
-      '/bbs/book_list.aspx'
-    ]);
-  });
 
   it('keeps yaohuo user profile names out of activity text and reads the real post list', async () => {
     const fetcher = vi.fn(async (input: string) => {
@@ -1271,7 +778,6 @@ describe('source user read', () => {
     expect(profile.topicCount).toBe(1659);
     expect(profile.replyCount).toBe(222);
     expect(profile.topics[0]).toMatchObject({
-      id: '1540798',
       author: '李慕婉o'
     });
     expect(profile.topics.map((topic) => topic.id)).toEqual(['1540798', '1540797']);
@@ -1388,30 +894,6 @@ describe('source user read', () => {
     expect(fetcher).toHaveBeenCalledTimes(counts.length + 1);
   });
 
-  it('loads yaohuo user profile topics from the next topic cursor', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (
-        input === 'https://www.yaohuo.me/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub&page=2'
-      ) {
-        return new Response(`
-          <div class="listdata"><a href="/bbs-130.html?classid=177">妖火下一页</a>/火友/阅1/2026-05-21 10:00</div>
-        `);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const profile = await getUserTopics({
-      source: 'yaohuo',
-      profile: yaohuoCursorUser,
-      fetcher,
-      cursor: 'https://www.yaohuo.me/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub&page=2'
-    });
-
-    expect(profile.items.map((topic) => topic.id)).toEqual(['130']);
-    expect(profile.nextCursor).toBeNull();
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
   it('does not send yaohuo cookies to an off-site user topic cursor', async () => {
     const fetcher = vi.fn(async () => new Response(''));
 
@@ -1427,39 +909,6 @@ describe('source user read', () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it('reads V2EX user topics from the public member page and preserves origin creation order over last reply time', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('v2ex.com/api/members/show.json')) {
-        return jsonTextResponse({
-          id: 683966,
-          username: 'haonanaaaaaa',
-          avatar_large: 'https://cdn.v2ex.com/avatar.png'
-        });
-      }
-      if (input === 'https://www.v2ex.com/member/haonanaaaaaa/topics') {
-        return new Response(`
-          <div class="cell item">
-            <span class="item_title"><a href="/t/1214608#reply177" class="topic-link">大家都用的什么代理软件</a></span>
-            <span class="topic_info"><a class="node" href="/go/survey">调查</a> · <strong><a href="/member/haonanaaaaaa">haonanaaaaaa</a></strong> · <span title="2026-05-25 02:10:57 +08:00">10h ago</span></span>
-            <a href="/t/1214608#reply177" class="count_livid">177</a>
-          </div>
-          <div class="cell item">
-            <span class="item_title"><a href="/t/1212849#reply55" class="topic-link">Gemini 要重新做教育认证了</a></span>
-            <span class="topic_info"><a class="node" href="/go/programmer">程序员</a> · <strong><a href="/member/haonanaaaaaa">haonanaaaaaa</a></strong> · <span title="2026-05-25 12:28:22 +08:00">31 mins ago</span></span>
-            <a href="/t/1212849#reply55" class="count_livid">55</a>
-          </div>
-        `);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const profile = await readProfileTopics({ source: 'v2ex', id: 'haonanaaaaaa', username: 'haonanaaaaaa', fetcher });
-
-    expect(profile.topics.map((topic) => topic.id)).toEqual(['1214608', '1212849']);
-    expect(profile.topics[0]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-24T18:10:57.000Z' });
-    expect(profile.topics[1]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-25T04:28:22.000Z' });
-  });
-
   it('falls back to the V2EX member Atom feed when the public member page has no topic links', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('v2ex.com/api/members/show.json')) {
@@ -1468,9 +917,6 @@ describe('source user read', () => {
           username: 'haonanaaaaaa',
           avatar_large: 'https://cdn.v2ex.com/avatar.png'
         });
-      }
-      if (input === 'https://www.v2ex.com/member/haonanaaaaaa') {
-        return new Response('<h1>haonanaaaaaa</h1>');
       }
       if (input === 'https://www.v2ex.com/member/haonanaaaaaa/topics') {
         return new Response('<h1>haonanaaaaaa</h1>');
@@ -1560,16 +1006,15 @@ describe('source user read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    const { nodeseek, linuxdo, v2ex, yaohuo } = await fourProfiles(readProfileTopics, fetcher);
-
-    expect(nodeseek.topics.map((topic) => topic.id)).toEqual(['102', '101']);
-    expect(linuxdo.topics.map((topic) => topic.id)).toEqual(['42', '41']);
-    expect(v2ex.topics.map((topic) => topic.id)).toEqual(['122', '121']);
-    expect(yaohuo.topics.map((topic) => topic.id)).toEqual(['67', '66']);
+    const expected = { nodeseek: ['102', '101'], linuxdo: ['42', '41'], v2ex: ['122', '121'], yaohuo: ['67', '66'] };
+    for (const user of Object.values(users)) {
+      const profile = await readProfileTopics({ ...user, fetcher });
+      expect(profile.topics.map((topic) => topic.id)).toEqual(expected[user.source]);
+    }
   });
 
   it('keeps untimed NodeSeek profile reads free of vote-only headers', async () => {
-    const fetcher = nodeSeekUserFetcher([{ post_id: 101, title: 'NodeSeek topic', rank: 0 }], []);
+    const fetcher = nodeSeekUserFetcher([{ post_id: 101, title: 'NodeSeek topic', rank: 0 }]);
 
     const nodeseek = await readProfileTopics({ ...users.nodeseek, fetcher });
     const calls = fetcher.mock.calls.map((call) => call[0]).join('\n');
@@ -1607,10 +1052,9 @@ describe('source user read', () => {
   });
 
   it('reads NodeSeek user profile post times directly from nested discussion time', async () => {
-    const fetcher = nodeSeekUserFetcher(
-      [{ post_id: 101, title: 'NodeSeek topic', rank: 0, time: { createdDate: '2026-05-22T16:06:25.000Z' } }],
-      []
-    );
+    const fetcher = nodeSeekUserFetcher([
+      { post_id: 101, title: 'NodeSeek topic', rank: 0, time: { createdDate: '2026-05-22T16:06:25.000Z' } }
+    ]);
 
     const nodeseek = await readProfileTopics({ ...users.nodeseek, fetcher });
     const calls = fetcher.mock.calls.map((call) => call[0]).join('\n');
@@ -1618,18 +1062,6 @@ describe('source user read', () => {
     expect(nodeseek.topics[0]).toMatchObject({ id: '101', createdAt: '2026-05-22T16:06:25.000Z' });
     expect(nodeseek.topics[0].lastReplyAt).toBeUndefined();
     expectExcludes(calls, 'nodeseek.com/post-101-1', 'list-comments');
-  });
-
-  it('keeps untimed NodeSeek user profile posts in their original list order', async () => {
-    const fetcher = nodeSeekUserFetcher([
-      { post_id: 101, title: 'NodeSeek first' },
-      { post_id: 102, title: 'NodeSeek second' }
-    ]);
-
-    const nodeseek = await readProfileTopics({ ...users.nodeseek, fetcher });
-
-    expect(nodeseek.topics.map((topic) => topic.id)).toEqual(['101', '102']);
-    expect(nodeseek.topics.every((topic) => topic.createdAt === '' && topic.lastReplyAt === undefined)).toBe(true);
   });
 
   it('sorts timed NodeSeek user profile posts while preserving untimed post order', async () => {

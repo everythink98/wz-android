@@ -23,7 +23,6 @@ import { formatDateTime } from '@/domain/forum/presentation';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
 import {
-  discourseReactionStats,
   linuxDoReactionStats,
   type DiscourseEmojiUrlMap,
   type DiscourseReactionStat
@@ -39,12 +38,12 @@ import {
 import { topicStatusBadgeColorStyle, type ReaderTheme } from '@/ui/theme/tokens';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { normalizeUserReference, userFromReply, userReferenceFromUsername } from '@/domain/forum/userNavigation';
-import { topicActionStateKey, type InteractionType } from '@/domain/forum/topicActionState';
-import { TopicPolls, type TopicPollSelections } from './TopicPolls';
+import type { InteractionType } from '@/domain/forum/topicActionState';
+import { TopicPolls, type TogglePollSelection, type TopicPollSelections } from './TopicPolls';
 import { renderQuoteToggle } from './TopicBodyQuoteCard';
 import { DetailActionButton } from './TopicActionBar';
 import { canShowNodeSeekReactions, NodeSeekReactionButtons } from './NodeSeekPostInteractions';
-import { LinuxDoBoostButton, LinuxDoBoosts, LinuxDoReactionButton } from './LinuxDoPostInteractions';
+import { addBoostAction, LinuxDoBoostButton, LinuxDoBoosts, LinuxDoReactionButton } from './LinuxDoPostInteractions';
 import { MemoizedTopicContentBlock } from './TopicContentBlock';
 import { DiscoursePolicyPanel } from '@/ui/content/DiscoursePolicyPanel';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
@@ -90,11 +89,13 @@ function nodeSeekReactionStats(item: Pick<Reply | TopicDetail, 'upvoteCount' | '
 }
 
 export function nodeSeekTopicReactionStats(
-  item: Pick<TopicDetail, 'upvoteCount' | 'likeCount' | 'dislikeCount' | 'collectionCount'>
+  item: Pick<TopicDetail, 'upvoteCount' | 'likeCount' | 'dislikeCount' | 'collectionCount'>,
+  includeCollection: boolean
 ) {
-  return [...nodeSeekReactionStats(item), visibleNodeSeekStat('收藏', item.collectionCount)].filter(
-    (stat): stat is NodeSeekStat => Boolean(stat)
-  );
+  const stats = nodeSeekReactionStats(item);
+  const collection = includeCollection && visibleNodeSeekStat('收藏', item.collectionCount);
+  if (collection) stats.push(collection);
+  return stats;
 }
 
 export function NodeSeekStatPill({
@@ -198,17 +199,17 @@ type ReplyDisplay = {
 type ReplyActions = {
   actionBusy: boolean;
   decisionFor: TopicActionDecisionFor;
-  onTogglePollSelection: (key: string, poll: TopicPoll, optionId: string) => void;
+  onTogglePollSelection: TogglePollSelection;
   onInteract: (type: InteractionType, commentId?: number) => void;
   onDeleteReply: (reply: Reply) => void;
   onEditReply: (reply: Reply) => void;
   onLocateReply: (target: ReplyLocationTarget) => void;
-  onLockPoll?: (poll: TopicPoll) => void;
+  onLockPoll?: (poll: TopicPoll, replyKey?: string) => void;
   onOpenTopic: (topic: Topic, location?: TopicLocationTarget) => void;
   onOpenUser: (user: UserReference) => void;
   onQuoteContentLayout?: (options: { contentToken: string; instanceKey: string }) => void;
   onReplyToFloor: (reply: Reply) => void;
-  onVotePoll: (poll: TopicPoll, optionIds: string[]) => void;
+  onVotePoll: (poll: TopicPoll, optionIds: string[], replyKey?: string) => void;
   onSetPolicyAcceptance?: (policy: DiscoursePostPolicy, accepted: boolean) => void;
   onToggleReplyQuote: (options: ToggleReplyQuoteOptions) => void;
 };
@@ -336,6 +337,7 @@ function renderContentRow(props: ReplyItemProps, section: Extract<ReplyRow, { co
         onVotePoll={onVotePoll}
         pollSelections={pollSelections}
         polls={[section.content.poll]}
+        replyKey={!quote && source === 'nodeseek' ? getReplyKey(reply) : undefined}
         source={quote ? quote.reference.source : source}
         styles={styles}
         theme={theme}
@@ -554,7 +556,7 @@ function renderReplyQuote(
 
 function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKey) {
   const { reply } = props.row;
-  const { source, styles, theme, topicStateKey, discourseEmojiUrls } = props.display;
+  const { source, styles, theme, discourseEmojiUrls } = props.display;
   const { actionBusy, decisionFor, onDeleteReply, onEditReply, onInteract, onReplyToFloor } = props.actions;
   if (source !== 'nodeseek' && source !== 'yaohuo' && !isDiscourseSource(source)) return null;
   const canReply =
@@ -562,22 +564,7 @@ function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKe
     decisionFor({ action: 'reply', reply }).allowed &&
     (source !== 'yaohuo' || Boolean(reply.floor && reply.authorId));
   const canEdit = decisionFor({ action: 'edit-reply', reply }).allowed;
-  const interactionDecision = (interaction: InteractionType) =>
-    decisionFor({
-      action: 'like',
-      ...(reply.commentId && topicStateKey
-        ? {
-            actionKey: topicActionStateKey({
-              topicKey: topicStateKey,
-              targetId: reply.commentId,
-              action: interaction
-            })
-          }
-        : {}),
-      interaction,
-      reply,
-      target: reply
-    });
+  const interactionDecision = (interaction: InteractionType) => decisionFor({ action: 'like', interaction, reply });
 
   const common = { alignStart: true, compact: source === 'nodeseek', disabled: actionBusy, styles, theme };
   const replyButton = canReply ? (
@@ -670,10 +657,8 @@ function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKe
 
   const likeDecision = interactionDecision('like');
   const canLike = likeDecision.allowed || likeDecision.reason === 'pending';
-  const stats =
-    source === 'linuxdo'
-      ? linuxDoReactionStats(reply, discourseEmojiUrls)
-      : discourseReactionStats(reply, discourseEmojiUrls);
+  const boost = addBoostAction(reply, decisionFor);
+  const stats = linuxDoReactionStats(reply, discourseEmojiUrls);
   return (
     <>
       {stats.length ? (
@@ -690,7 +675,7 @@ function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKe
         </View>
       ) : null}
 
-      {replyButton || editButton || deleteButton || canLike || reply.siteExtension?.canBoost ? (
+      {replyButton || editButton || deleteButton || canLike || boost ? (
         <View style={styles.replyActionRow}>
           {replyButton}
           {editButton}
@@ -698,7 +683,6 @@ function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKe
             <LinuxDoReactionButton
               post={reply}
               alignStart
-              active={Boolean(reply.liked)}
               tone="success"
               accessibilityLabel={reply.liked ? '取消赞' : '点赞'}
               icon={ThumbsUp}
@@ -709,7 +693,7 @@ function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKe
               disabled={actionBusy || !likeDecision.allowed}
             />
           ) : null}
-          <LinuxDoBoostButton post={reply} alignStart styles={styles} theme={theme} disabled={actionBusy} />
+          <LinuxDoBoostButton action={boost} alignStart styles={styles} theme={theme} disabled={actionBusy} />
           {deleteButton}
         </View>
       ) : null}

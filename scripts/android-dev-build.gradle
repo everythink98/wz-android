@@ -1,0 +1,33 @@
+// Loaded only by build:android:dev. Never register a preview as an acceptance artifact.
+allprojects { p ->
+    if (p.path != ':app' || p.gradle.parent != null) return
+    def args = p.gradle.startParameter.projectProperties
+    def id = args.wzLocalBuildId
+    if (!(id ==~ /[a-f0-9]{32}/) || !args.wzDevInputs) throw new GradleException('缺少开发包输入或标识')
+    def appRoot = p.rootProject.projectDir.parentFile
+    p.tasks.matching { it.name == 'createBundleReleaseJsAndAssets' }.configureEach { t ->
+        // RN watches JS sources. Also invalidate on asset, patch, generated style and Expo environment changes.
+        t.inputs.property('wzDevInputs', args.wzDevInputs)
+        t.inputs.files(['.env', '.env.local', '.env.production', '.env.production.local',
+            'src/platform/web/styles.generated.json'].collect { new File(appRoot, it) })
+    }
+    def output = p.layout.buildDirectory
+    p.tasks.register('verifyDevApk') { task ->
+        task.dependsOn('assembleRelease')
+        task.doLast {
+            def dir = output.get().asFile
+            def main = new File(dir, 'tmp/kotlin-classes/release/com/wz/reader/MainApplication.class')
+            if (!main.isFile() || !new String(main.bytes, 'ISO-8859-1').contains(id))
+                throw new GradleException('开发包主入口构建标识过期，请使用独立目录重建')
+            def apk = new File(dir, 'outputs/apk/release/app-release.apk')
+            new java.util.zip.ZipFile(apk).withCloseable { zip ->
+                def found = zip.entries().any { entry ->
+                    entry.name ==~ /classes[0-9]*\.dex/ && zip.getInputStream(entry).withCloseable { stream ->
+                        new String(stream.bytes, 'ISO-8859-1').contains(id)
+                    }
+                }
+                if (!found) throw new GradleException('开发包 DEX 中未找到本次构建标识')
+            }
+        }
+    }
+}

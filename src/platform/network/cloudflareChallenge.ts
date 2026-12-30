@@ -32,21 +32,39 @@ function hasCfMitigatedChallenge(headers: Pick<Headers, 'get'> | undefined) {
   return value?.trim().toLowerCase() === 'challenge';
 }
 
-export function cloudflareChallengeDiagnostics(response: Pick<Response, 'status' | 'headers'>, body?: string) {
+function hasChallengePage(
+  response: Pick<Response, 'status' | 'headers'>,
+  body?: string,
+  embeddedTurnstile?: boolean,
+  url?: string
+) {
+  return (
+    typeof body === 'string' &&
+    !/^\s*[{[]/.test(body) &&
+    canContainCloudflareChallengePage(response.headers) &&
+    isCloudflareChallengeBody(body, response.status, embeddedTurnstile, url)
+  );
+}
+
+export function cloudflareChallengeDiagnostics(
+  response: Pick<Response, 'status' | 'headers'>,
+  body?: string,
+  embeddedTurnstile?: boolean
+) {
+  const byHeader = hasCfMitigatedChallenge(response.headers);
+  const byBody = hasChallengePage(response, body, embeddedTurnstile);
+  if (!byHeader && !byBody) return;
   const ray = response.headers.get('cf-ray');
   return {
     status: response.status,
-    hasCfMitigatedChallenge: hasCfMitigatedChallenge(response.headers),
-    ...(body === undefined
-      ? {}
-      : {
-          hasCfChallengeBody:
-            canContainCloudflareChallengePage(response.headers) && isCloudflareChallengeBody(body, response.status)
-        }),
+    hasCfMitigatedChallenge: byHeader,
+    ...(body === undefined ? {} : { hasCfChallengeBody: byBody }),
     retryAfterMs: responseRetryAfterMs(response.headers),
     ...(ray && /^[a-f0-9]{16,32}-[A-Z]{3}$/i.test(ray) ? { cfRay: ray } : {})
   };
 }
+
+export type CloudflareChallengeEvidence = NonNullable<ReturnType<typeof cloudflareChallengeDiagnostics>>;
 
 const challengeMarkers = new Set([
   'cf-browser-verification',
@@ -160,13 +178,8 @@ export function canContainCloudflareChallengePage(headers: Pick<Headers, 'get'> 
 export function isCloudflareChallengeResponse(
   response: Pick<Response, 'status' | 'headers'> & { url?: string; bodyText?: string; embeddedTurnstile?: boolean }
 ) {
-  if (hasCfMitigatedChallenge(response.headers)) return true;
-  if (
-    typeof response.bodyText === 'string' &&
-    !/^\s*[{[]/.test(response.bodyText) &&
-    canContainCloudflareChallengePage(response.headers)
-  ) {
-    return isCloudflareChallengeBody(response.bodyText, response.status, response.embeddedTurnstile, response.url);
-  }
-  return false;
+  return (
+    hasCfMitigatedChallenge(response.headers) ||
+    hasChallengePage(response, response.bodyText, response.embeddedTurnstile, response.url)
+  );
 }

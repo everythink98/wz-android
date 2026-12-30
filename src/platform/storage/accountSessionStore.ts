@@ -4,11 +4,13 @@ import type { UserIdentity } from '@/domain/forum/models';
 import { normalizeInitialAuthBaseline, type InitialAuthBaseline } from '@/domain/session/customLoginMachine';
 import type { AccountSessionSnapshot, SessionSite } from '@/domain/session/siteSessionState';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
+import { withAbortableTimeout } from '@/platform/network/request';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 
 const STORAGE_KEY_PREFIX = 'account-session.v1.';
 const MIGRATION_STORAGE_KEY = 'account-session.migration.v1';
 const PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY = 'account-session.linuxdo-otp-pending.v1';
+const STORAGE_WAIT_MS = 5_000;
 export const PENDING_LINUXDO_OTP_AUTH_TTL_MS = 15 * 60 * 1000;
 const operations = createKeyedSerialRunner<string>();
 // A failed cancellation still revokes the attempt, including a callback already decrypting outside the queue.
@@ -30,31 +32,72 @@ type StoredAccountSessionV1 = (
   { version: 1; state: 'authenticated'; identity: StoredAccountIdentity } | { version: 1; state: 'anonymous' }
 ) & { handoffPending?: true; logoutPending?: true };
 
-function storageKey(site: SessionSite) {
-  return `${STORAGE_KEY_PREFIX}${site}`;
+export class AccountSessionWritePendingError extends Error {
+  constructor() {
+    super('本机账号记录保存结果待确认');
+  }
 }
 
-function readStoredAccountKey(key: string) {
-  return AsyncStorage.getItem(key).catch(() => AsyncStorage.getItem(key));
+type AccountRead = 'restore' | 'before-write';
+
+function readStoredAccountKey(key: string, purpose: AccountRead, signal?: AbortSignal) {
+  return withAbortableTimeout(
+    async (active) => {
+      try {
+        return await AsyncStorage.getItem(key);
+      } catch (error) {
+        if (purpose !== 'restore' || active.aborted) throw error;
+        return AsyncStorage.getItem(key);
+      }
+    },
+    { signal, timeoutMs: signal ? 0 : STORAGE_WAIT_MS }
+  );
 }
 
-function requiredString(value: unknown) {
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
+// The caller can stop waiting in any phase. Only a queued task or its read can be canceled.
+// After setItem starts, the next operation on this site must wait for its actual settlement.
+function runAccountSession<T>(
+  site: SessionSite,
+  task: (
+    read: (purpose: AccountRead) => Promise<string | null>,
+    save: (record: StoredAccountSessionV1) => Promise<void>
+  ) => Promise<T>
+) {
+  const key = STORAGE_KEY_PREFIX + site;
+  let writing = false;
+  return withAbortableTimeout(
+    (signal) =>
+      operations.run(site, async () => {
+        if (signal.aborted) throw new Error('本机账号操作已超时');
+        return task(
+          (purpose) => readStoredAccountKey(key, purpose, signal),
+          (record) => {
+            if (signal.aborted) throw new Error('本机账号操作已超时');
+            writing = true;
+            return AsyncStorage.setItem(key, JSON.stringify(record));
+          }
+        );
+      }),
+    {
+      timeoutMs: STORAGE_WAIT_MS,
+      timeoutError: () => (writing ? new AccountSessionWritePendingError() : new Error('本机账号记录读取超时'))
+    }
+  );
 }
 
-function optionalString(value: unknown) {
-  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+function normalizedString(value: unknown) {
+  return typeof value === 'string' ? value.trim() : '';
 }
 
 function cleanIdentity(value: unknown, site: SessionSite): StoredAccountIdentity | null {
   if (!value || typeof value !== 'object') return null;
   const identity = value as Partial<StoredAccountIdentity>;
-  const id = requiredString(identity.id);
-  const username = requiredString(identity.username);
-  const url = requiredString(identity.url);
+  const id = normalizedString(identity.id);
+  const username = normalizedString(identity.username);
+  const url = normalizedString(identity.url);
   if (identity.source !== site || !id || !username || !url) return null;
-  const displayName = optionalString(identity.displayName);
-  const avatar = optionalString(identity.avatar);
+  const displayName = normalizedString(identity.displayName);
+  const avatar = normalizedString(identity.avatar);
   return {
     source: site,
     id,
@@ -88,7 +131,8 @@ function snapshotFromStored(value: unknown, site: SessionSite): AccountSessionSn
         status: 'logged-in',
         cookieSummary: [],
         isVerifying: false,
-        identityTrust: stored.handoffPending ? 'unknown' : 'confirmed',
+        // A later account change may have failed to persist, leaving this identity on disk.
+        identityTrust: 'unknown',
         ...pending,
         ...(stored.logoutPending === true ? { logoutPending: true as const } : {}),
         currentUser: { ...identity }
@@ -112,11 +156,11 @@ function recordFromSnapshot(snapshot: AccountSessionSnapshot): StoredAccountSess
 }
 
 export function loadAccountSessionSnapshot(site: SessionSite) {
-  return operations.run(site, async () => {
+  return runAccountSession(site, async (read) => {
     const trace = beginDiagnosticTrace('session', 'load', { source: site, store: 'account-session' });
     let parsing = false;
     try {
-      const raw = await readStoredAccountKey(storageKey(site));
+      const raw = await read('restore');
       parsing = true;
       const snapshot = raw ? snapshotFromStored(JSON.parse(raw), site) : null;
       finishDiagnosticTrace(trace, raw && !snapshot ? 'partial' : 'success', {
@@ -138,17 +182,20 @@ export function loadAccountSessionSnapshot(site: SessionSite) {
   });
 }
 
+function priorSession(raw: string | null, site: SessionSite) {
+  try {
+    return raw ? snapshotFromStored(JSON.parse(raw), site) : null;
+  } catch {
+    // Damaged records do not supply a trusted identity or prevent replacement.
+    return null;
+  }
+}
+
 export function markAccountSessionHandoffPending(site: SessionSite) {
-  return operations.run(site, async () => {
+  return runAccountSession(site, async (read, save) => {
     const trace = beginDiagnosticTrace('session', 'save', { source: site, store: 'account-session', isRecovery: true });
     try {
-      const raw = await AsyncStorage.getItem(storageKey(site));
-      let snapshot: AccountSessionSnapshot | null = null;
-      try {
-        snapshot = raw ? snapshotFromStored(JSON.parse(raw), site) : null;
-      } catch {
-        /* Damaged identity stays anonymous. */
-      }
+      const snapshot = priorSession(await read('before-write'), site);
       const identity = cleanIdentity(snapshot?.currentUser, site);
       const record: StoredAccountSessionV1 = identity
         ? {
@@ -159,7 +206,7 @@ export function markAccountSessionHandoffPending(site: SessionSite) {
             ...(snapshot?.logoutPending ? { logoutPending: true } : {})
           }
         : { version: 1, state: 'anonymous', handoffPending: true };
-      await AsyncStorage.setItem(storageKey(site), JSON.stringify(record));
+      await save(record);
       finishDiagnosticTrace(trace, 'success', { source: site, state: 'persisted', isRecovery: true });
     } catch (error) {
       finishDiagnosticTrace(trace, 'failure', { source: site, reason: 'storage_error' });
@@ -173,7 +220,7 @@ export function saveAccountSessionSnapshot(
   completeHandoff?: () => boolean,
   canPersist?: () => boolean
 ) {
-  return operations.run(snapshot.site, async () => {
+  return runAccountSession(snapshot.site, async (read, save) => {
     const trace = beginDiagnosticTrace('session', 'save', { source: snapshot.site, store: 'account-session' });
     const record = recordFromSnapshot(snapshot);
     if (!record) {
@@ -182,20 +229,17 @@ export function saveAccountSessionSnapshot(
     }
     try {
       markDiagnosticStage(trace, 'persist', { state: 'started' });
-      const raw = await AsyncStorage.getItem(storageKey(snapshot.site));
       // Ordinary account saves cannot complete a handoff owned by a still-open page.
-      let pending = snapshot.handoffPending === true;
-      try {
-        pending ||= raw ? snapshotFromStored(JSON.parse(raw), snapshot.site)?.handoffPending === true : false;
-      } catch {
-        /* Replace damaged records with the confirmed identity. */
-      }
+      if (
+        !completeHandoff &&
+        (snapshot.handoffPending || priorSession(await read('before-write'), snapshot.site)?.handoffPending)
+      )
+        record.handoffPending = true;
       if (canPersist?.() === false || completeHandoff?.() === false) {
         finishDiagnosticTrace(trace, 'stale', { source: snapshot.site, reason: 'superseded' });
         return false;
       }
-      if (pending && !completeHandoff) record.handoffPending = true;
-      await AsyncStorage.setItem(storageKey(snapshot.site), JSON.stringify(record));
+      await save(record);
       finishDiagnosticTrace(trace, 'success', { source: snapshot.site, state: 'persisted' });
       return true;
     } catch (error) {
@@ -209,7 +253,7 @@ export function loadPendingAccountMigrations() {
   return operations.run(MIGRATION_STORAGE_KEY, async () => {
     const trace = beginDiagnosticTrace('session', 'load', { store: 'account-session-migration' });
     try {
-      const marker = await readStoredAccountKey(MIGRATION_STORAGE_KEY);
+      const marker = await readStoredAccountKey(MIGRATION_STORAGE_KEY, 'restore');
       // Older installs only recorded completion for the whole app.
       const pending = marker?.startsWith('pending:') ? marker.slice('pending:'.length).split(',') : null;
       const remaining = marker === '1' ? [] : sessionSources.filter((site) => !pending || pending.includes(site));
@@ -239,10 +283,10 @@ function cleanPendingLinuxDoOtpAuth(value: unknown): PendingLinuxDoOtpAuth | nul
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const candidate = value as Partial<PendingLinuxDoOtpAuth>;
   if (candidate.version !== 1) return null;
-  const attemptId = requiredString(candidate.attemptId);
-  const keyAlias = requiredString(candidate.keyAlias);
-  const nonce = requiredString(candidate.nonce);
-  const clientId = requiredString(candidate.clientId);
+  const attemptId = normalizedString(candidate.attemptId);
+  const keyAlias = normalizedString(candidate.keyAlias);
+  const nonce = normalizedString(candidate.nonce);
+  const clientId = normalizedString(candidate.clientId);
   const createdAt =
     typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt) && candidate.createdAt > 0
       ? candidate.createdAt
@@ -300,14 +344,19 @@ export function loadPendingLinuxDoOtpAuth(now = Date.now()) {
   return operations.run(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, async () => {
     const trace = beginDiagnosticTrace('session', 'load', { source: 'linuxdo', store: 'account-session' });
     try {
-      const raw = await readStoredAccountKey(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
+      const raw = await readStoredAccountKey(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, 'restore');
       if (!raw) {
         finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'missing' });
         return null;
       }
       const record = parsePendingLinuxDoOtpAuth(raw);
       if (!record || failedOtpCancellations.has(record.attemptId) || isPendingLinuxDoOtpAuthExpired(record, now)) {
-        await AsyncStorage.removeItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY).catch(() => undefined);
+        try {
+          await AsyncStorage.removeItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
+        } catch {
+          finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: 'storage_error', state: 'failed' });
+          return null;
+        }
         finishDiagnosticTrace(trace, 'partial', {
           source: 'linuxdo',
           state: record ? 'cleared' : 'invalid',
@@ -335,13 +384,13 @@ export function clearPendingLinuxDoOtpAuthIfMatch(attemptId: string) {
 function removeMatchingOtpAuth(attemptId: string, action: { kind: 'claim'; now: number } | { kind: 'clear' }) {
   return operations.run(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, async () => {
     const trace = beginDiagnosticTrace('session', 'clear', { source: 'linuxdo', store: 'account-session' });
-    const targetAttemptId = requiredString(attemptId);
+    const targetAttemptId = normalizedString(attemptId);
     if (!targetAttemptId) {
       finishDiagnosticTrace(trace, 'noop', { source: 'linuxdo', state: 'unchanged', reason: 'invalid_request' });
       return false;
     }
     try {
-      const raw = await AsyncStorage.getItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
+      const raw = await readStoredAccountKey(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, 'before-write');
       const record = parsePendingLinuxDoOtpAuth(raw);
       if (!record || record.attemptId !== targetAttemptId) {
         const claiming = action.kind === 'claim';

@@ -1,9 +1,10 @@
 import { check } from '../proofCheck';
+import { contentSizes, contentWorkProblem, regexWorkLimit } from './contentBudget.mjs';
 import { HTMLElement, Node, TextNode } from 'node-html-parser';
 import { parseHtml } from '@/domain/forum/html';
 import { sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
 import { normalizeForumStickerMediaHtml } from '@/domain/forum/forumContentMedia';
-import { compileForumContent } from '@/domain/forum/topicContentSplit';
+import { compiledForumContent } from '../../tests/helpers/forumContent';
 import { markNodeSeekReplyReferenceNodes, normalizeForumUserMentionNodes } from '@/domain/forum/topicContentHtml';
 import { parseNodeSeekPageDocument } from '@/sources/nodeseek/protocol';
 import { normalizeRenderedNodeSeekPollRoot, parseRenderedNodeSeekTopicHtml } from '@/sources/nodeseek/topicParser';
@@ -25,6 +26,7 @@ export type ContentWork = {
   serializedChars: number;
   replaceInputChars: number;
   sliceOutputChars: number;
+  searchChars?: number;
   regexInputWork: number;
   outputVerified: boolean;
   descriptorsRestored: boolean;
@@ -105,8 +107,7 @@ export function measureContentWork<T>(sample: ContentWork, task: () => T, root?:
   let started: number | undefined;
   let testing = false;
   let taskFailure: { error: unknown } | null = null;
-  const regexBudget =
-    (sample.inputChars + sample.fixtureNodes) * 256 * (1 + Math.ceil(Math.log2(sample.inputChars + 1))) + 10_000;
+  const regexBudget = regexWorkLimit(sample);
   try {
     // Register new nodes as the parser attaches them. Direct walks never need to enter a selector.
     for (const key of ['appendChild', 'querySelector', 'querySelectorAll', 'closest', 'getAttribute', 'hasAttribute']) {
@@ -223,6 +224,32 @@ export function measureContentWork<T>(sample: ContentWork, task: () => T, root?:
         }
       });
     }
+    if (sample.searchChars !== undefined) {
+      // Count the searched span, so an advancing cursor costs one pass even with many matches.
+      for (const key of ['indexOf', 'lastIndexOf', 'split'] as const) {
+        const descriptor = Object.getOwnPropertyDescriptor(String.prototype, key);
+        check(descriptor?.value, `Missing string method: ${key}`);
+        define(String.prototype, key, {
+          ...descriptor,
+          value(this: string, ...args: unknown[]) {
+            const result = Reflect.apply(descriptor.value, this, args);
+            let span = this.length;
+            if (typeof result === 'number' && typeof args[0] === 'string') {
+              const cursor =
+                typeof args[1] === 'number' && !Number.isNaN(args[1])
+                  ? Math.min(this.length, Math.max(0, Math.trunc(args[1])))
+                  : undefined;
+              span =
+                key === 'indexOf'
+                  ? (result < 0 ? this.length : result + args[0].length) - (cursor ?? 0)
+                  : Math.min(this.length, (cursor ?? this.length) + args[0].length) - Math.max(0, result);
+            }
+            sample.searchChars! += span;
+            return result;
+          }
+        });
+      }
+    }
     if (root) register(root);
     started = performance.now();
     return task();
@@ -297,7 +324,6 @@ type Case = {
   fixture: (n: number) => string;
   execute: (html: string) => unknown;
   verify: (output: unknown, n: number) => void;
-  compiler?: boolean;
 };
 const stringOutput = (output: unknown) => {
   check(typeof output === 'string', 'Expected HTML output');
@@ -311,7 +337,9 @@ const references = (html: string) => {
   return root.innerHTML;
 };
 const kept = (output: unknown) => check(stringOutput(output).includes('keep'), 'Surrounding body was lost');
-const cases: Case[] = [
+const verifyCleanBody = (output: unknown) =>
+  check(output === '<section><p>keep</p></section>', 'Wide cleanup changed body');
+export const contentChainCases: readonly Case[] = [
   ...[
     ['wide-hidden', '<div hidden>drop</div>'],
     ['wide-script', '<script>drop</script>'],
@@ -321,7 +349,7 @@ const cases: Case[] = [
     layout,
     fixture: (n: number) => `<section>${fragment.repeat(n)}<p>keep</p></section>`,
     execute: sanitize,
-    verify: (output: unknown) => check(output === '<section><p>keep</p></section>', 'Wide cleanup changed body')
+    verify: verifyCleanBody
   })),
   ...[
     ['wide-cloudflare', '<span class="__cf_email__" data-cfemail="026342602c616d6f">hidden</span>', 'a@b.com'],
@@ -335,16 +363,20 @@ const cases: Case[] = [
     [
       'wide-magic-tabs',
       '<div class="nsk-magic-tabs"><div class="nsk-magic-tab-title">Report</div><div class="nsk-magic-tab-body"><pre>output</pre></div></div>',
-      'output'
+      '<forum-terminal-tab title="Report"><div class="forum-terminal-code">output</div>'
     ],
-    ['wide-ansi-reports', '<section><p>💻 CPU</p><code class="language-ansi">output</code></section>', 'output']
+    [
+      'wide-ansi-reports',
+      '<section><p>💻 CPU</p><code class="language-ansi">output</code></section>',
+      '<div class="forum-terminal-code">output</div>'
+    ]
   ].map(([layout, fragment, required]) => ({
     layout,
     fixture: (n: number) => '<section>' + fragment.repeat(n) + '<p>keep</p></section>',
     execute: sanitize,
-    verify: (output: unknown) => {
+    verify: (output: unknown, n: number) => {
       kept(output);
-      check(stringOutput(output).includes(required), `${layout}: replacement lost`);
+      check(stringOutput(output).split(required).length - 1 === n, `${layout}: replacement count changed`);
     }
   })),
   {
@@ -391,11 +423,10 @@ const cases: Case[] = [
   })),
   ...['span', 'div'].map((tag) => ({
     layout: `compiler-${tag}`,
-    compiler: true,
     fixture: (n: number) => `<${tag}>x`.repeat(n) + 'last' + `</${tag}>`.repeat(n),
-    execute: (html: string) => compileForumContent({ html, role: 'opening', source: 'nodeseek' }),
+    execute: (html: string) => compiledForumContent({ html, role: 'opening', source: 'nodeseek' }),
     verify: (output: unknown, n: number) => {
-      const plan = output as ReturnType<typeof compileForumContent>;
+      const plan = output as ReturnType<typeof compiledForumContent>;
       const text = plan.rows
         .flatMap((row) =>
           (JSON.parse(row.selectionToken) as { owners: { text: string }[] }).owners.map((owner) => owner.text)
@@ -444,7 +475,7 @@ const cases: Case[] = [
       normalizeRenderedNodeSeekPollRoot(root, []);
       return root.innerHTML;
     },
-    verify: kept
+    verify: verifyCleanBody
   })),
   {
     layout: 'nodeseek-nested-replies',
@@ -619,64 +650,56 @@ const cases: Case[] = [
   }
 ];
 
+export function createContentWorkMetrics() {
+  return { workInstrumentation: 'native-array+native-string+real-DOM+decoder-input', samples: [] as ContentWork[] };
+}
+
 export async function verifyContentChain(
   run: (name: string, task: () => Promise<void>, metrics?: Record<string, unknown>) => Promise<void>
 ) {
   const metrics = {
-    workInstrumentation: 'native-array+native-string+real-DOM+decoder-input',
-    samples: [] as ContentWork[],
+    ...createContentWorkMetrics(),
     codeCopiesVerified: 0
   };
   await run(
     'content-hermes-body-poll-chain-audit',
     async () => {
       check('HermesInternal' in globalThis, 'Body/poll chain proof requires Hermes');
-      for (const fixture of cases)
-        for (const size of fixture.compiler ? [2048, 16_384] : [512, 4096]) {
+      for (const fixture of contentChainCases)
+        for (const size of contentSizes(fixture.layout)) {
           const html = fixture.fixture(size);
           const sample = createContentWorkSample(fixture.layout, size, html);
-          const { fixtureNodes } = sample;
           metrics.samples.push(sample);
           const output = measureContentWork(sample, () => fixture.execute(html));
           fixture.verify(output, size);
           sample.outputVerified = true;
-          check(
-            sample.arrayVisits + sample.arrayCopies <= fixtureNodes * 512 + 10_000,
-            `${fixture.layout}: repeated array scans/copies`
-          );
-          check(sample.domReads <= fixtureNodes * 1024 + 10_000, `${fixture.layout}: repeated DOM traversal`);
-          check(
-            sample.decodedInputChars + sample.rawTextChars <= html.length * 64 + 10_000,
-            `${fixture.layout}: repeated decoding/text reads`
-          );
-          check(sample.serializedChars <= html.length * 64 + 10_000, `${fixture.layout}: repeated serialization`);
-          check(sample.replaceInputChars <= html.length * 128 + 10_000, `${fixture.layout}: repeated normalization`);
-          check(sample.sliceOutputChars <= html.length * 64 + 10_000, `${fixture.layout}: repeated HTML slicing`);
+          const problem = contentWorkProblem(sample);
+          if (problem) throw new Error(`${fixture.layout}: ${problem}`);
         }
       for (const role of ['opening', 'reply'] as const)
         for (const prefix of [
           '<a href="/member?t=alice">@alice</a> <a href="/post-2-1#3">#3</a>',
           '<img class="sticker" src="https://www.nodeseek.com/static/image/sticker/1.png">'
         ]) {
-          const plan = compileForumContent({
+          const plan = compiledForumContent({
             role,
             source: 'nodeseek',
             html: `<p>${prefix} <pre><code>&lt;safe&gt;\ncode</code></pre></p>`
           });
           const code = plan.rows.find((row) => row.type === 'codeBlock');
           check(
-            code?.type === 'codeBlock' && code.copyText === '<safe>\ncode',
+            code?.type === 'codeBlock' && code.text === '<safe>\ncode',
             'Replacement changed native code parser mode'
           );
           metrics.codeCopiesVerified++;
-          const literalPlan = compileForumContent({
+          const literalPlan = compiledForumContent({
             role,
             source: 'nodeseek',
             html: `<p>${prefix} <pre><code>&amp;lt;safe&amp;gt;\n&am<span>p;#32;</span></code></pre></p>`
           });
           const literalCode = literalPlan.rows.find((row) => row.type === 'codeBlock');
           check(
-            literalCode?.type === 'codeBlock' && literalCode.copyText === '&lt;safe&gt;\n&amp;#32;',
+            literalCode?.type === 'codeBlock' && literalCode.text === '&lt;safe&gt;\n&amp;#32;',
             'Code copy re-decoded literal entity text'
           );
           metrics.codeCopiesVerified++;

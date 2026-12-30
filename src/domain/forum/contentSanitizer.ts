@@ -468,6 +468,29 @@ function sanitizePlayableAudio(root: HTMLElement, baseUrl: string) {
   });
 }
 
+// Keep the author's fallback prose, including safe links. A fallback cannot introduce another player or fetch.
+function videoFallback(node: HTMLElement, baseUrl: string): Node[] {
+  transformForumDescendants(node, (child) => {
+    switch (child.rawTagName.toLowerCase()) {
+      case 'script':
+      case 'style':
+      case 'template':
+      case 'iframe':
+      case 'source':
+      case 'track':
+        return [];
+      case 'br':
+        return [new TextNode('\n')];
+      case 'a': {
+        const href = resolveSafeLinkUrl(htmlElementAttribute(child, 'href'), baseUrl);
+        if (href) return replacementNodes(`<a href="${escapeHtmlAttribute(href)}">${escapeHtmlText(child.text)}</a>`);
+      }
+    }
+    return child.childNodes;
+  });
+  return node.childNodes;
+}
+
 function sanitizePlayableVideos(root: HTMLElement, baseUrl: string) {
   // Resolve stickers first so an enclosing video cannot borrow a nested sticker's source.
   const videos = root.querySelectorAll('video');
@@ -475,9 +498,7 @@ function sanitizePlayableVideos(root: HTMLElement, baseUrl: string) {
   transformForumElements(root, stickers, (node) => nodeSeekStickerVideo(node, baseUrl));
   transformForumElements(root, videos, (node) => {
     const source = mediaSource(node, baseUrl);
-    if (!source) {
-      return [];
-    }
+    if (!source) return videoFallback(node, baseUrl);
     const poster = sanitizedUrlAttribute('src', htmlElementAttribute(node, 'poster') || '', baseUrl) || '';
     return replacementNodes(
       `<${FORUM_VIDEO_TAG} ${source.attributes}${poster ? ` poster="${escapeHtmlAttribute(poster)}"` : ''}${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}></${FORUM_VIDEO_TAG}>`
@@ -724,8 +745,7 @@ function nodeSeekMagicTabContentHtml(body: HTMLElement) {
         return replacementNodes(root.innerHTML);
       }
     }
-    const replacement = terminalCodeBlockHtml(nodeSeekTerminalText(root));
-    if (replacement) return replacementNodes(replacement);
+    return replacementNodes(terminalCodeBlockHtml(nodeSeekTerminalText(root)));
   });
   return body.innerHTML.trim();
 }
@@ -855,7 +875,6 @@ function sanitizeElementAttributes(
   baseUrl: string,
   absoluteAttributeBase: () => string | undefined
 ) {
-  if (!node.rawAttrs) return;
   const tagName = nodeTagName(node);
   const rawAttributes = node.rawAttributes;
   for (const name of Object.keys(rawAttributes)) {
@@ -959,7 +978,7 @@ export function sanitizeContentHtmlWithRoot(
   if (hasMagicTabs) sanitizeNodeSeekMagicTabs(root);
   if (hasVideo) sanitizePlayableVideos(root, baseUrl);
   if (hasAudio) sanitizePlayableAudio(root, baseUrl);
-  const svgCandidates = hasPicture ? resolvePictureSources(root, baseUrl) : undefined;
+  if (hasPicture) resolvePictureSources(root, baseUrl);
   if (hasIframe) sanitizeIframes(root, baseUrl);
   if (hasBilibili) sanitizeNsVideoImages(root, baseUrl);
   if (hasAside) sanitizeDiscourseOneboxes(root, baseUrl);
@@ -971,7 +990,7 @@ export function sanitizeContentHtmlWithRoot(
     if (node.rawAttrs) sanitizeElementAttributes(node, baseUrl, absoluteAttributeBase);
   });
   afterSanitizeRoot?.(root);
-  return { contentHtml: root.toString(), root, svgCandidates };
+  return { contentHtml: root.toString(), root };
 }
 
 export function sanitizeContentHtml(html: unknown, baseUrl: string, transformRoot?: (root: HTMLElement) => void) {

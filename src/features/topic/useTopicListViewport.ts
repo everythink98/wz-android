@@ -1,8 +1,22 @@
+import type { FlashListRef } from '@shopify/flash-list';
+import type { TopicListItem } from './model/topicListModel';
 import { useCallback, useRef } from 'react';
 import type { NativeScrollEvent } from 'react-native';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import type { useTopicReplyEdgeLoad } from './useTopicReplyEdgeLoad';
+
+// Layout estimates can guide prefetch, but cannot prove arrival or a read.
+export function measuredTopicRow(
+  list: FlashListRef<TopicListItem> | null,
+  index: number,
+  viewport: { offset: number; height: number }
+) {
+  if (!list || viewport.height <= 0) return;
+  const layout = list.getLayout(index);
+  if (!layout?.isHeightMeasured || layout.height <= 0) return;
+  return { top: layout.y + (list.getFirstItemOffset?.() || 0) - viewport.offset, height: layout.height };
+}
 
 // Only native measurements update this viewport. A requested offset is not yet a visible reading position.
 export function useTopicListViewport(topicKey: string, source: Source, topicRef: string) {

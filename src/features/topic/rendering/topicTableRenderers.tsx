@@ -23,6 +23,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 import { TChildrenRenderer, type CustomBlockRenderer } from 'react-native-render-html';
+import { MAX_TABLE_COLUMNS, planForumTableSection, type ForumTableGrid } from '@/domain/forum/forumTableGrid';
 import type { ForumContentPart } from '@/domain/forum/topicContentSplit';
 import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/ForumContentWidth';
 import { useTopicBodyMediaScroll, useTopicHorizontalMediaDrag } from '../media/TopicBodyMediaCoordinator';
@@ -30,7 +31,6 @@ import { TopicSvgViewport } from '../media/TopicSvgOverlay';
 import { useTopicSelectionCancel, useTopicSelectionHorizontalTarget } from '../selection/TopicSelectionSurface';
 import { useTopicSplitDisclosureScopeKey } from './TopicSplitDisclosure';
 
-const MAX_TABLE_COLUMNS = 80;
 const HORIZONTAL_INTENT_LOCK_DISTANCE = 4;
 
 type TopicTableNode = {
@@ -48,13 +48,14 @@ type TopicTableRendererStyles = {
   htmlTableScrollContent: StyleProp<ViewStyle>;
 };
 type TopicTableSemanticIdentity = {
+  cellPositions?: ForumTableGrid;
   columns: number;
   part: ForumContentPart;
   semanticId: string;
 };
 
 const TopicTableLayoutContext = createContext<{
-  cellSpan: (node: TopicTableNode) => number;
+  cells: ReadonlyMap<TopicTableNode, { gap: number; fill: number; span: number; rightEdge: boolean }>;
   terminalRow: TopicTableNode | null;
   unitWidth: number;
   wrap: boolean;
@@ -69,18 +70,17 @@ export function TopicTableScrollProvider({ children }: { children: ReactNode }) 
 }
 
 export function TopicTableSemanticBoundary({
+  cellPositions,
   children,
   columns,
   part,
   semanticId
 }: TopicTableSemanticIdentity & { children: ReactNode }) {
-  const value = useMemo(() => ({ columns, part, semanticId }), [columns, part, semanticId]);
+  const value = useMemo(
+    () => ({ cellPositions, columns, part, semanticId }),
+    [cellPositions, columns, part, semanticId]
+  );
   return <TopicTableSemanticContext.Provider value={value}>{children}</TopicTableSemanticContext.Provider>;
-}
-
-function normalizedSpan(value: string | undefined, maximum: number) {
-  if (!value || !/^\d+$/.test(value)) return 1;
-  return Math.min(Math.max(Number.parseInt(value, 10), 1), maximum);
 }
 
 function tableCells(row: TopicTableNode) {
@@ -90,47 +90,59 @@ function tableCells(row: TopicTableNode) {
   });
 }
 
-function tableDimensions(table: TopicTableNode, part: ForumContentPart, plannedColumns?: number) {
-  const endsTable = part === 'only' || part === 'last';
-  let terminalRow: TopicTableNode | null = null;
-  let columns = plannedColumns || 1;
-  // Walk backwards. A planned table only needs its final row to assign the bottom border.
-  const pending = plannedColumns && !endsTable ? [] : [...(table.children || [])];
+function tableDimensions(table: TopicTableNode, semantic: TopicTableSemanticIdentity | null) {
+  const rows: { node: TopicTableNode; cells: TopicTableNode[] }[] = [];
+  const pending = [...(table.children || [])].reverse();
   while (pending.length) {
     const current = pending.pop()!;
     const tagName = String(current.tagName || '').toLowerCase();
     if (tagName === 'table') continue;
-    if (tagName !== 'tr') {
-      for (const child of current.children || []) pending.push(child);
-      continue;
+    if (tagName === 'tr') rows.push({ node: current, cells: tableCells(current) });
+    else if (current.children) {
+      for (let index = current.children.length - 1; index >= 0; index--) pending.push(current.children[index]);
     }
-    if (endsTable) terminalRow ??= current;
-    if (plannedColumns) break;
-    let rowColumns = 0;
-    for (const cell of tableCells(current)) rowColumns += normalizedSpan(cell.attributes?.colspan, MAX_TABLE_COLUMNS);
-    columns = Math.max(columns, rowColumns);
-    if (columns >= MAX_TABLE_COLUMNS) break;
   }
-  return { columns: Math.min(MAX_TABLE_COLUMNS, Math.max(1, columns)), terminalRow };
+  const planned = semantic?.cellPositions;
+  const limit = Math.min(MAX_TABLE_COLUMNS, Math.max(1, semantic?.columns || MAX_TABLE_COLUMNS));
+  if (planned && planned.length === rows.length && rows.every((row, i) => planned[i].length === row.cells.length))
+    return { columns: limit, rows, grid: planned };
+
+  // Nested tables and uncompiled HTML have their own row groups and no outer table coordinates.
+  const grid: ForumTableGrid[number][] = [];
+  let columns = semantic ? limit : 1;
+  for (let start = 0; start < rows.length;) {
+    let end = start + 1;
+    while (end < rows.length && rows[end].node.parent === rows[start].node.parent) end++;
+    const section = planForumTableSection(
+      rows.slice(start, end).map((row) => row.cells),
+      (cell, name) => cell.attributes?.[name],
+      limit
+    );
+    for (const row of section) {
+      grid.push(row.positions);
+      columns = Math.max(columns, row.columns);
+    }
+    start = end;
+  }
+  return { columns, rows, grid };
 }
 
-function createCellSpanLookup(columns: number) {
-  // Compute a row once per table layout. Reserve one column per cell before distributing extras.
-  const spans = new Map<TopicTableNode, number>();
-  return (node: TopicTableNode) => {
-    const known = spans.get(node);
-    if (known !== undefined) return known;
-    const row = node.parent;
-    if (!row) return normalizedSpan(node.attributes?.colspan, columns);
-    const cells = tableCells(row);
-    let extraColumns = Math.max(0, columns - cells.length);
-    for (const cell of cells) {
-      const span = normalizedSpan(cell.attributes?.colspan, 1 + extraColumns);
-      if (cell.parent === row && !spans.has(cell)) spans.set(cell, span);
-      extraColumns -= span - 1;
-    }
-    return spans.get(node) ?? normalizedSpan(node.attributes?.colspan, columns);
-  };
+function projectTableCells({ rows, grid }: ReturnType<typeof tableDimensions>, lineColumns: number) {
+  const cells = new Map<TopicTableNode, { gap: number; fill: number; span: number; rightEdge: boolean }>();
+  rows.forEach((row, index) => {
+    let cursor = 0;
+    row.cells.forEach((cell, i) => {
+      const position = grid[index][i];
+      const start = position.column % lineColumns;
+      const span = Math.min(position.span, lineColumns - start);
+      const skipped = position.column - cursor;
+      // If a gap crosses a printed line boundary, finish the previous flex line before indenting.
+      const fill = skipped > start && cursor % lineColumns ? lineColumns - (cursor % lineColumns) : 0;
+      cells.set(cell, { gap: Math.min(start, skipped), fill, span, rightEdge: start + span === lineColumns });
+      cursor = position.column + span;
+    });
+  });
+  return cells;
 }
 
 function frameContinuationStyle(part: ForumContentPart, style: ViewStyle): ViewStyle {
@@ -368,23 +380,28 @@ export function createTopicTableRenderers({
     const layout = useContext(TopicTableLayoutContext);
     if (!layout) return <TDefaultRenderer {...props} />;
     const node = props.tnode as TopicTableNode;
-    const width = layout.unitWidth * layout.cellSpan(node);
+    const cell = layout.cells.get(node);
+    const width = layout.unitWidth * (cell?.span ?? 1);
     const cellStyle = [
       props.style,
       { flexBasis: width, flexGrow: 0, flexShrink: 0, width },
+      cell?.gap ? { marginLeft: layout.unitWidth * cell.gap, borderLeftWidth: 1 } : undefined,
       node.parent === layout.terminalRow ? { borderBottomWidth: 0 } : undefined,
-      props.renderIndex === props.renderLength - 1 ? { borderRightWidth: 0 } : undefined
+      cell?.rightEdge ? { borderRightWidth: 0 } : undefined
     ];
     return (
-      <ForumContentWidthBoundary width={width} frameStyle={cellStyle}>
-        <TDefaultRenderer {...props} style={cellStyle}>
-          {tableLayout === 'fit' ? (
-            <FittedCellContent>
-              <TChildrenRenderer tchildren={props.tnode.children} />
-            </FittedCellContent>
-          ) : undefined}
-        </TDefaultRenderer>
-      </ForumContentWidthBoundary>
+      <>
+        {cell?.fill ? <View pointerEvents="none" style={{ width: layout.unitWidth * cell.fill }} /> : null}
+        <ForumContentWidthBoundary width={width} frameStyle={cellStyle}>
+          <TDefaultRenderer {...props} style={cellStyle}>
+            {tableLayout === 'fit' ? (
+              <FittedCellContent>
+                <TChildrenRenderer tchildren={props.tnode.children} />
+              </FittedCellContent>
+            ) : undefined}
+          </TDefaultRenderer>
+        </ForumContentWidthBoundary>
+      </>
     );
   };
 
@@ -394,12 +411,15 @@ export function createTopicTableRenderers({
     const semantic = useContext(TopicTableLayoutContext) ? null : planned;
     const part = semantic?.part || 'only';
     const tableNode = props.tnode as TopicTableNode;
-    const { columns, terminalRow } = tableDimensions(tableNode, part, semantic?.columns);
+    const dimensions = useMemo(() => tableDimensions(tableNode, semantic), [tableNode, semantic]);
+    const { columns, rows } = dimensions;
+    const terminalRow = part === 'only' || part === 'last' ? (rows.at(-1)?.node ?? null) : null;
     const safeContentWidth = Number.isFinite(contentWidth) && contentWidth > 0 ? contentWidth : minColumnWidth;
     const tableWidth =
       tableLayout === 'fit' ? safeContentWidth : Math.max(safeContentWidth, columns * Math.max(1, minColumnWidth));
     // A printed row can shrink to half the reading width (3 em per cell including padding), then must wrap.
     const lineColumns = Math.min(columns, Math.max(1, Math.floor(tableWidth / (minColumnWidth / 2))));
+    const cells = useMemo(() => projectTableCells(dimensions, lineColumns), [dimensions, lineColumns]);
     const overflow = tableWidth > safeContentWidth + StyleSheet.hairlineWidth;
     const frameStyle = StyleSheet.flatten(styles.htmlTableFrame) as ViewStyle;
 
@@ -410,7 +430,7 @@ export function createTopicTableRenderers({
       >
         <TopicTableLayoutContext.Provider
           value={{
-            cellSpan: createCellSpanLookup(lineColumns),
+            cells,
             terminalRow,
             unitWidth: tableWidth / lineColumns,
             wrap: lineColumns < columns

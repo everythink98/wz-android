@@ -74,29 +74,28 @@ class SharingModuleTest {
         share(retry)
         val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
         assertEquals(Intent.ACTION_CHOOSER, request.intent.action)
-        assertEquals(0, retry.resolutions)
+        retry.assertPending()
         val overlapping = RecordingPromise()
         val busy = assertThrows(CodedException::class.java) { share(overlapping) }
         assertEquals("ERR_SHARING_NOT_STARTED", busy.code)
         deliverResult(request.requestCode + 1)
-        assertEquals(0, retry.resolutions)
+        retry.assertPending()
 
         deliverResult(request.requestCode)
         deliverResult(request.requestCode)
-        assertEquals(1, retry.resolutions)
+        retry.assertResolvedOnce()
         assertEquals(0, rejected.resolutions)
         assertEquals(0, overlapping.resolutions)
         val next = RecordingPromise()
-        share(next)
-        deliverResult(requireNotNull(shadowOf(activity).nextStartedActivityForResult).requestCode)
-        assertEquals(1, next.resolutions)
+        deliverResult(launchShare(next))
+        next.assertResolvedOnce()
+        retry.assertResolvedOnce()
     }
 
     @Test
     fun rotatingTheHostKeepsTheChooserAndItsLateDuplicateCannotSettleTheNextShare() {
         val original = RecordingPromise()
-        share(original)
-        val firstCode = requireNotNull(shadowOf(activity).nextStartedActivityForResult).requestCode
+        val firstCode = launchShare(original)
         val previousActivity = activity
         activity.notifyHostDestroyed = {
             assertTrue(previousActivity.isChangingConfigurations)
@@ -110,28 +109,26 @@ class SharingModuleTest {
         activity = controller.configurationChange(rotated).get()
         assertNotSame(previousActivity, activity)
 
-        assertTrue(original.rejections.isEmpty())
-        assertEquals(0, original.resolutions)
+        original.assertPending()
         assertEquals("ERR_SHARING_NOT_STARTED", assertThrows(CodedException::class.java) {
             share(RecordingPromise())
         }.code)
         deliverResult(firstCode)
-        assertEquals(1, original.resolutions)
+        original.assertResolvedOnce()
 
         val next = RecordingPromise()
-        share(next)
-        val secondCode = requireNotNull(shadowOf(activity).nextStartedActivityForResult).requestCode
+        val secondCode = launchShare(next)
         deliverResult(firstCode)
-        assertEquals(0, next.resolutions)
+        next.assertPending()
         deliverResult(secondCode)
-        assertEquals(1, next.resolutions)
+        next.assertResolvedOnce()
+        original.assertResolvedOnce()
     }
 
     @Test
     fun finishingTheHostReleasesTheOpenedChooserWithoutMarkingItSafeToRetry() {
         val first = RecordingPromise()
-        share(first)
-        val staleCode = requireNotNull(shadowOf(activity).nextStartedActivityForResult).requestCode
+        val staleCode = launchShare(first)
         activity.finish()
         holder.post(EventName.ACTIVITY_DESTROYS)
         assertEquals(listOf("ERR_SHARING_RESULT_UNKNOWN"), first.rejections)
@@ -139,20 +136,17 @@ class SharingModuleTest {
 
         activity = Robolectric.buildActivity(ChooserActivity::class.java).setup().get()
         val next = RecordingPromise()
-        share(next)
-        val nextCode = requireNotNull(shadowOf(activity).nextStartedActivityForResult).requestCode
+        val nextCode = launchShare(next)
         deliverResult(staleCode)
-        assertEquals(0, next.resolutions)
+        next.assertPending()
         deliverResult(nextCode)
-        assertEquals(1, next.resolutions)
-        assertTrue(next.rejections.isEmpty())
+        next.assertResolvedOnce()
     }
 
     @Test
     fun destroyingTheModuleAfterLaunchSettlesTheCallerOnceWithAnUnknownOutcome() {
         val promise = RecordingPromise()
-        share(promise)
-        val code = requireNotNull(shadowOf(activity).nextStartedActivityForResult).requestCode
+        val code = launchShare(promise)
         holder.post(EventName.MODULE_DESTROY)
         deliverResult(code)
         assertEquals(listOf("ERR_SHARING_RESULT_UNKNOWN"), promise.rejections)
@@ -177,6 +171,11 @@ class SharingModuleTest {
         holder.call("shareAsync", arrayOf(Uri.fromFile(file).toString(), SharingOptions("image/png", null, "PNG")), promise)
     }
 
+    private fun launchShare(promise: RecordingPromise): Int {
+        share(promise)
+        return requireNotNull(shadowOf(activity).nextStartedActivityForResult).requestCode
+    }
+
     private fun deliverResult(requestCode: Int) {
         harness.deliverActivityResult(requestCode, Activity.RESULT_CANCELED)
     }
@@ -185,6 +184,16 @@ class SharingModuleTest {
         var resolutions = 0
             private set
         val rejections = mutableListOf<String?>()
+
+        fun assertPending() {
+            assertEquals(0, resolutions)
+            assertTrue(rejections.isEmpty())
+        }
+
+        fun assertResolvedOnce() {
+            assertEquals(1, resolutions)
+            assertTrue(rejections.isEmpty())
+        }
 
         override fun resolve(value: Any?) {
             resolutions++

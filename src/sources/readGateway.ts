@@ -1,33 +1,35 @@
-import { accountUserIdentityKey } from '@/domain/session/siteSessionState';
-/* eslint-disable @typescript-eslint/no-require-imports -- Defer non-home source module evaluation across Metro, Jest, and Vitest. */
+import { isOrdinaryHome, type FeedPageReads, type RestoringFeedSession } from './feedPageReads';
+import { prepareForumRead, type DeferReadRecovery } from './forumSourceReadAttempt';
 import { createReadingBatchLoader } from './readingBatches';
-import { getCategories as getForumCategories, getFeed as getForumFeed, getSourceCategories } from './feedRead';
 import {
-  lazyModule,
-  prepareReadUserAgent,
-  READ_PREPARATION_BUDGET_MS,
-  readWithinAggregateSourceBudget,
-  type ReadPreparation
-} from './readAggregation';
+  getCategories as getForumCategories,
+  getFeed as getForumFeed,
+  getAggregateFeed,
+  getFeedSource,
+  type CategoryRequest,
+  type FeedRequest
+} from './feedRead';
+import { READ_PREPARATION_BUDGET_MS, readWithinAggregateSourceBudget } from './readAggregation';
+import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import type { YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 import type {
   getReply as getForumReply,
   getReplies as getForumReplies,
   getTopic as getForumTopic,
-  getUserDetails as getForumUserDetails,
-  getUserTopics as getForumUserTopics
+  TopicRequest,
+  RepliesRequest,
+  ReplyRequest,
+  UserDetailsRequest,
+  UserActivityRequest
 } from './sourceRead';
-import type { searchTopics as searchForumTopics } from './searchRead';
+import type { TopicSearchRequest } from './searchRead';
 import type {
   searchLinuxDoSemantic as searchLinuxDoSemanticDirect,
   searchLinuxDoTags,
   searchLinuxDoUsers
 } from '@/sources/linuxdo/search';
 import { resolveNodeSeekUser as resolveNodeSeekUserDirect } from '@/sources/nodeseek/reader';
-import type { getNodeSeekAccountOverview as getNodeSeekAccountOverviewDirect } from '@/sources/nodeseek/accountData';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
-import type { getLinuxDoLevelProfile as getLocalLinuxDoLevelProfile } from '@/sources/linuxdo/level';
-import { type LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import {
   getLinuxDoEmojiUrls,
   getLinuxDoNewTopics,
@@ -36,25 +38,28 @@ import {
 } from '@/sources/linuxdo/reader';
 import type { NewTopicListener, NewTopicSession } from '@/sources/linuxdo/newTopics';
 import {
+  DEFAULT_REQUEST_TIMEOUT_MS,
   RequestCanceledError,
   RequestTimeoutError,
-  withRequestBeforeSend,
-  type Fetcher
+  withAbortableTimeout,
+  withRequestBeforeSend
 } from '@/platform/network/request';
-import { createReadSession, type ReadSessionDependencies } from './readSession';
-import { withManagedReadIntent, type ReadAttempt, type TopicRecovery } from './readAttempt';
-import { recoverReadNetworkRuntime } from '@/platform/network/networkProxy';
+import { createAccountDataReads } from './accountDataReads';
 import {
-  currentReadNetworkRuntimeGeneration,
-  getReadNetworkRuntimeSnapshot
-} from '@/platform/network/readNetworkRuntime';
+  captureReadSession,
+  type ReadOwner,
+  type ReadGatewayReadContext,
+  type ReadSessionDependencies,
+  type SiteReadAccess
+} from './readSession';
+import { runReadAttempts, type ReadTransport } from './readAttempt';
+import { currentReadNetworkRuntimeGeneration } from '@/platform/network/readNetworkRuntime';
 import { errorRequiresAccountRecheck, sourceErrorFromUnknown } from './sourceErrors';
 import {
   beginDiagnosticTrace,
   finishDiagnosticTrace,
   hintDiagnosticOutcome,
-  markDiagnosticStage,
-  withDiagnosticFetcher
+  markDiagnosticStage
 } from '@/platform/diagnostics/diagnostics';
 import {
   normalizeDiagnosticReason,
@@ -63,8 +68,7 @@ import {
   type DiagnosticTrace
 } from '@/platform/diagnostics/diagnosticPolicy';
 import { copySourceDiagnosticSummary, sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { runForumSourceReadAttempt, withForumSourceReadEligibility } from './forumSourceReadAttempt';
-import type { FeedResponse, FeedSource, Source, SourceErrors, Topic, TopicDetail } from '@/domain/forum/models';
+import type { FeedResponse, FeedSource, Source, Topic, TopicDetail, TopicExtrasTarget } from '@/domain/forum/models';
 import {
   prepareRepliesContent,
   prepareReplyContent,
@@ -75,10 +79,10 @@ import {
 } from '@/domain/forum/topicContentSplit';
 import {
   forumReadPlans,
-  forumReadSites,
   blockedReadError,
   sameReadAccess,
   resolveForumReadPlan,
+  restoringFeedPlan,
   type AggregateForumReadPlan,
   type ForumReadOperation,
   type ForumReadPlan,
@@ -86,72 +90,27 @@ import {
 } from '@/domain/forum/readPlan';
 import {
   isSessionSource,
-  sourceValues,
   sourcesInCatalogOrder,
   type DiscourseSource,
   type SessionSource
 } from '@/domain/forum/sourceCatalog';
 
-import type { DiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
+import type { DiscourseReadingRuntime } from './discourseReadingRuntime';
 import { collectLinuxDoReading, getLinuxDoReadingBatch, getLinuxDoTopicReading } from '@/sources/linuxdo/reading';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
+import type { PagePosition } from '@/domain/forum/pagination';
 
-const loadSourceRead = lazyModule(
-  () => require('./sourceRead'),
-  () => import('./sourceRead')
-);
-const loadSearchRead = lazyModule(
-  () => require('./searchRead'),
-  () => import('./searchRead')
-);
-const loadLinuxDoSearch = lazyModule(
-  () => require('@/sources/linuxdo/search'),
-  () => import('@/sources/linuxdo/search')
-);
-const loadNodeSeekAccountData = lazyModule(
-  () => require('@/sources/nodeseek/accountData'),
-  () => import('@/sources/nodeseek/accountData')
-);
-const loadYaohuoAccountData = lazyModule(
-  () => require('@/sources/yaohuo/accountData'),
-  () => import('@/sources/yaohuo/accountData')
-);
-const loadLinuxDoCredit = lazyModule(
-  () => require('@/sources/linuxdo/credit'),
-  () => import('@/sources/linuxdo/credit')
-);
-const loadLinuxDoLevel = lazyModule(
-  () => require('@/sources/linuxdo/level'),
-  () => import('@/sources/linuxdo/level')
-);
-const loadLinuxDoInteractionConfigModule = lazyModule(
-  () => require('@/sources/linuxdo/interactionConfig'),
-  () => import('@/sources/linuxdo/interactionConfig')
-);
-const loadLinuxDoNewTopics = lazyModule(
-  () => require('@/sources/linuxdo/newTopics'),
-  () => import('@/sources/linuxdo/newTopics')
-);
-const loadLinuxDoTopicCreation = lazyModule(
-  () => require('@/sources/linuxdo/topicCreation'),
-  () => import('@/sources/linuxdo/topicCreation')
-);
-const loadLinuxDoTopicEditing = lazyModule(
-  () => require('@/sources/linuxdo/topicEditing'),
-  () => import('@/sources/linuxdo/topicEditing')
-);
-const loadNodeSeekTopicEditing = lazyModule(
-  () => require('@/sources/nodeseek/topicEditing'),
-  () => import('@/sources/nodeseek/topicEditing')
-);
-const loadYaohuoTopicEditing = lazyModule(
-  () => require('@/sources/yaohuo/topicEditing'),
-  () => import('@/sources/yaohuo/topicEditing')
-);
+const loadSourceRead = () => import('./sourceRead');
+const loadSearchRead = () => import('./searchRead');
+const loadLinuxDoSearch = () => import('@/sources/linuxdo/search');
 
-type GetFeedOptions = Parameters<typeof getForumFeed>[0];
-
-type SearchTopicsOptions = Parameters<typeof searchForumTopics>[0];
+const loadLinuxDoInteractionConfigModule = () => import('@/sources/linuxdo/interactionConfig');
+const loadLinuxDoNewTopics = () => import('@/sources/linuxdo/newTopics');
+const loadLinuxDoTopicCreation = () => import('@/sources/linuxdo/topicCreation');
+const loadLinuxDoTopicEditing = () => import('@/sources/linuxdo/topicEditing');
+const loadNodeSeekTopicEditing = () => import('@/sources/nodeseek/topicEditing');
+const loadYaohuoTopicEditing = () => import('@/sources/yaohuo/topicEditing');
+const loadYaohuoReader = () => import('@/sources/yaohuo/reader');
 
 type GetTopicOptions = Parameters<typeof getForumTopic>[0];
 
@@ -208,51 +167,25 @@ async function getReply(options: Parameters<typeof getForumReply>[0], trace?: Di
 }
 
 type ReadGatewayDependencies = ReadSessionDependencies & {
+  getRestoringFeedSession?: (source: SessionSource) => RestoringFeedSession | undefined;
   reading: DiscourseReadingRuntime;
   beforeRequest: () => Promise<void>;
+  getReadRouteSignal?: () => Promise<AbortSignal>;
   getVisibleContentSources: () => readonly Source[];
   linuxDoUserAgent: () => string;
   nodeSeekUserAgent: () => string;
   readSessionRuntimeSnapshot: (source: SessionSource) => ForumReadSession;
 };
 
-type GetCategoriesOptions = NonNullable<Parameters<typeof getForumCategories>[0]>;
-type GetReplyOptions = Parameters<typeof getForumReply>[0];
-type ManagedReadKeys =
-  | 'topicRecovery'
-  | 'diagnosticTrace'
-  | 'discourseAuth'
-  | 'fetcher'
-  | 'fetcherForSource'
-  | 'nodeSeekAuthenticated'
-  | 'nodeSeekUserAgent'
-  | 'nodeSeekVerifiedTarget'
-  | 'yaohuoLocalCategories'
-  | 'includedSources'
-  | 'aggregateFeedScopes'
-  | 'preparation'
-  | 'onProgress'
-  | 'unavailableSources';
-type ManagedGetCategoriesOptions = Omit<GetCategoriesOptions, ManagedReadKeys>;
-type ManagedGetFeedOptions = Omit<GetFeedOptions, ManagedReadKeys>;
-type ManagedSearchTopicsOptions = Omit<SearchTopicsOptions, ManagedReadKeys>;
 type NodeSeekVerification = { identityKey: string; sessionEpoch: number; commentId?: number };
-type ManagedGetTopicOptions = Omit<GetTopicOptions, ManagedReadKeys> & { nodeSeekVerification?: NodeSeekVerification };
-type ManagedGetRepliesOptions = Omit<GetRepliesOptions, ManagedReadKeys> & {
+type ManagedGetTopicOptions = TopicRequest & { nodeSeekVerification?: NodeSeekVerification };
+type ManagedGetRepliesOptions = RepliesRequest & {
   privateMessageScope?: Topic['privateMessageScope'];
   nodeSeekVerification?: NodeSeekVerification;
 };
-type ManagedGetReplyOptions = Omit<GetReplyOptions, ManagedReadKeys>;
-type ManagedUserDetailsOptions = Omit<Parameters<typeof getForumUserDetails>[0], ManagedReadKeys>;
-type ManagedUserActivityOptions = Omit<Parameters<typeof getForumUserTopics>[0], ManagedReadKeys>;
 type ManagedResolveNodeSeekUserOptions = {
   signal?: AbortSignal;
   username: string;
-};
-type ManagedAccountDataOptions = {
-  userId: string;
-  signal?: AbortSignal;
-  timeoutMs?: number;
 };
 type ManagedDiscourseOptions = Pick<LinuxDoOptions, 'signal' | 'timeoutMs'> & {
   source: DiscourseSource;
@@ -268,25 +201,18 @@ type ManagedSemanticTopicSearchOptions = Omit<
   NonNullable<Parameters<typeof searchLinuxDoSemanticDirect>[1]>,
   'fetcher' | 'linuxDoAccess'
 > & { query: string; source: 'linuxdo' };
-type ManagedLinuxDoLevelProfileOptions = Omit<
-  Parameters<typeof getLocalLinuxDoLevelProfile>[0],
-  'fetcher' | 'userAgent' | 'expectedUsername' | 'isCurrent'
-> & {
-  source: 'linuxdo';
-};
-type ReadGatewayReadContext = {
-  plan?: ForumReadPlan | AggregateForumReadPlan;
-  trace?: DiagnosticTrace;
-  getSelectedFeedTopicIds?: () => ReadonlySet<string>;
-  deferReadingObservation?: boolean;
+type RestoringFeedAccess = ForumReadSession & { matches: (url: string) => Promise<boolean> };
+type ReadResultContext = Pick<ReadGatewayReadContext, 'trace' | 'getSelectedFeedTopicIds'>;
+type FeedContext = ReadResultContext & {
+  plan: ForumReadPlan | AggregateForumReadPlan;
+  pageReads: FeedPageReads;
+  onProgress?: (result: FeedResponse) => void;
 };
 
-function sameEnabledSources(left: readonly Source[], right: readonly Source[]) {
-  return sourceValues.every((source) => left.includes(source) === right.includes(source));
-}
-
-function sourceUsesDirectTimeoutRecovery(source: FeedSource): source is Extract<Source, 'v2ex' | 'yaohuo'> {
-  return source === 'v2ex' || source === 'yaohuo';
+function siteScope(plan: ForumReadPlan, session?: ForumReadSession) {
+  // A public home page stays usable when a pending login expires.
+  const owner = plan.state === 'ready' && plan.operation === 'feed' && plan.lane === 'public' ? undefined : session;
+  return JSON.stringify([plan.cacheScope, owner?.identityKey, owner?.sessionEpoch]);
 }
 
 function summarizeReadResult(result: unknown) {
@@ -367,373 +293,56 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     captureAccess(source, currentEnabledSources()).plan(operation);
   const getReadPlans = <Op extends ForumReadOperation>(source: Source, ...operations: Op[]) =>
     forumReadPlans(operations, captureAccess(source, currentEnabledSources()).plan);
-  const read = async <T>(
+  function feedReadingScope(plan: ForumReadPlan, session?: ForumReadSession) {
+    return `${plan.cacheScope}:${session?.identityKey ?? ''}:${dependencies.reading.scope() ?? ''}`;
+  }
+
+  function trackRead(
     source: FeedSource,
     operationName: DiagnosticOperation,
     readOperation: ForumReadOperation,
-    operation: (
-      credentials: {
-        topicRecovery?: TopicRecovery;
-        aggregateFeedScopes?: Partial<Record<Source, string>>;
-        discourseAuth?: LinuxDoReadAuth;
-        fetcher: Fetcher;
-        fetcherForSource?: (source: Source) => Fetcher;
-        levelOwnership?: { expectedUsername: string; isCurrent: () => boolean };
-        nodeSeekAuthenticated?: boolean;
-        nodeSeekUserAgent?: string;
-        yaohuoLocalCategories?: boolean;
-        preparation?: ReadPreparation;
-        signal?: AbortSignal;
-        trace: DiagnosticTrace;
-        unavailableSources?: readonly Source[];
-      },
-      publishProgress?: (result: T) => void
-    ) => Promise<T>,
-    context?: ReadGatewayReadContext,
-    signal?: AbortSignal,
-    intentFields: DiagnosticFields = {},
-    onBeforeSessionChange?: (result: T) => void,
-    onProgress?: (result: T) => void
-  ) => {
-    const readingRequest = dependencies.reading.startRequest();
-    const preparationDeadline = Date.now() + READ_PREPARATION_BUDGET_MS;
-    let activeSignal = signal;
+    context?: ReadResultContext,
+    intentFields: DiagnosticFields = {}
+  ) {
     const ownsTrace = !context?.trace;
     const trace = context?.trace || beginDiagnosticTrace('source', operationName, { source, ...intentFields });
     if (context?.trace && Object.keys(intentFields).length) {
       markDiagnosticStage(trace, 'guard', { source, ...intentFields });
     }
-    const enabledSnapshot = sourcesInCatalogOrder(currentEnabledSources());
-    const expected = context?.plan;
-    const aggregate = expected?.source === 'all' ? expected : undefined;
-    const includedSources = aggregate
-      ? sourcesInCatalogOrder(aggregate.sites.map((plan) => plan.source))
-      : enabledSnapshot;
-    const cancelSuperseded = (): never => {
-      if (ownsTrace) finishDiagnosticTrace(trace, 'stale', { source, reason: 'superseded' });
-      throw new RequestCanceledError();
-    };
-    if (
-      (expected && (expected.source !== source || expected.operation !== readOperation)) ||
-      (aggregate && !sameEnabledSources(enabledSnapshot, includedSources))
-    )
-      cancelSuperseded();
-    const planSources = source === 'all' ? includedSources : [source];
-    const sites = new Map(planSources.map((site) => [site, captureSite(site, readOperation, enabledSnapshot)]));
-    const planFor = (site: Source) => sites.get(site)?.plan;
-    const sessionFor = (site: Source) => sites.get(site)?.session;
-    const directPlan = source === 'all' ? undefined : planFor(source);
-    if (expected && forumReadSites(expected).some((site) => !sameReadAccess(site, planFor(site.source))))
-      cancelSuperseded();
-    if (source !== 'all' && directPlan?.state === 'blocked') {
-      const error = blockedReadError(directPlan);
-      if (ownsTrace) finishDiagnosticTrace(trace, 'blocked', { reason: normalizeDiagnosticReason(error), source });
-      throw error;
+
+    function cancel(stale: boolean, error?: unknown): never {
+      if (ownsTrace)
+        finishDiagnosticTrace(trace, stale ? 'stale' : 'canceled', {
+          source,
+          reason: stale ? 'superseded' : 'canceled'
+        });
+      throw error instanceof RequestCanceledError ? error : new RequestCanceledError();
     }
-    const identityScoped = readOperation === 'account-data' || readOperation === 'level';
-    const readIsCurrent = (onlySite?: Source) => {
-      const enabled = currentEnabledSources();
-      if (source === 'all' && !sameEnabledSources(enabled, includedSources)) return false;
-      if (source !== 'all' && !enabled.includes(source)) return false;
-      const siteIsCurrent = (site: Source) => {
-        const captured = sites.get(site);
-        if (!captured) return false;
-        const current = captureSite(site, readOperation, enabled);
-        return (
-          sameReadAccess(captured.plan, current.plan) &&
-          (!identityScoped ||
-            (current.session !== undefined && current.session.identityKey === captured.session?.identityKey))
-        );
-      };
-      // Account events affect only their source. A sibling may already have changed its plan.
-      return onlySite === undefined ? planSources.every(siteIsCurrent) : siteIsCurrent(onlySite);
-    };
-    const recoveryCommitIsEligible = () => readIsCurrent() && activeSignal?.aborted !== true;
-    const sessions = createReadSession(dependencies, source, sites, trace.traceId, () => activeSignal, readIsCurrent);
-    try {
-      const unavailablePlanSources = planSources.filter((planSource) => planFor(planSource)?.state === 'blocked');
-      const linuxDoPlan = planFor('linuxdo');
-      const nodeSeekPlan = planFor('nodeseek');
-      const yaohuoPlan = planFor('yaohuo');
-      const linuxDoSession = sessionFor('linuxdo');
-      const linuxDoAuthenticated = Boolean(sessions.authenticated('linuxdo'));
-      const nodeSeekAuthenticated = Boolean(sessions.authenticated('nodeseek'));
-      const discourseAuth: LinuxDoReadAuth | undefined =
-        linuxDoPlan?.state === 'ready'
-          ? {
-              authenticated: linuxDoAuthenticated,
-              categoryCacheScope: linuxDoPlan.cacheScope,
-              identityKey: linuxDoAuthenticated ? linuxDoSession?.identityKey : undefined,
-              sessionEpoch: linuxDoSession?.sessionEpoch,
-              ...(readOperation === 'feed' && linuxDoAuthenticated
-                ? {
-                    readingScope: `${linuxDoPlan.cacheScope}:${linuxDoSession?.identityKey ?? ''}:${dependencies.reading.scope() ?? ''}`
-                  }
-                : {}),
-              onAccountFailure: (reason) => sessions.record('linuxdo', reason),
-              userAgent: dependencies.linuxDoUserAgent()
-            }
-          : undefined;
-      const unavailableSources = source === 'all' ? unavailablePlanSources : [];
-      const aggregateFeedScopes =
-        readOperation === 'feed' || readOperation === 'search'
-          ? Object.fromEntries(
-              planSources.map((planSource) => {
-                const session = isSessionSource(planSource) ? sessionFor(planSource) : undefined;
-                return [
-                  planSource,
-                  JSON.stringify([planFor(planSource)?.cacheScope, session?.identityKey, session?.sessionEpoch])
-                ];
-              })
-            )
-          : undefined;
-      if (!readIsCurrent()) {
-        throw new RequestCanceledError();
+    function fail(error: unknown, info: ReturnType<typeof sourceErrorFromUnknown> | 'blocked'): never {
+      if (ownsTrace) {
+        const reason = normalizeDiagnosticReason(error);
+        const denied =
+          info === 'blocked' ||
+          reason === 'login_required' ||
+          reason === 'verification_required' ||
+          reason === 'permission_denied';
+        finishDiagnosticTrace(trace, denied ? 'blocked' : 'failure', { source, reason });
       }
-      const operationFetcher = sessions.forSource(source);
-      let expectedGeneration = getReadNetworkRuntimeSnapshot().generation;
-      const preparation: ReadPreparation | undefined =
-        (readOperation === 'feed' && source === 'all') || readOperation === 'categories'
-          ? {
-              deadline: preparationDeadline,
-              beforeRequest: async () => {
-                if (!recoveryCommitIsEligible()) throw new RequestCanceledError();
-                await dependencies.beforeRequest();
-                if (!recoveryCommitIsEligible()) throw new RequestCanceledError();
-                expectedGeneration = getReadNetworkRuntimeSnapshot().generation;
-              }
-            }
-          : undefined;
-      markDiagnosticStage(trace, 'credential', {
-        source,
-        hasCredential: Boolean(
-          linuxDoAuthenticated ||
-          nodeSeekAuthenticated ||
-          (yaohuoPlan?.state === 'ready' && yaohuoPlan.lane === 'authenticated')
-        ),
-        isCredentialKnown: unavailablePlanSources.length === 0
-      });
-      if (!preparation) markDiagnosticStage(trace, 'transport', { source, channel: 'direct', state: 'start' });
-      const v2exTopic = source === 'v2ex' && readOperation === 'topic';
-      const interruptedByRotation = (attempt: ReadAttempt, error: unknown) =>
-        source !== 'all' &&
-        (attempt.interruptedRequests.has(error) ||
-          (error instanceof RequestCanceledError && attempt.interruptedRequests.has(error.cause))) &&
-        currentReadNetworkRuntimeGeneration(source) > expectedGeneration &&
-        attempt.requests === 'foreground-read';
-      const topicRecovery = (attempt?: ReadAttempt): TopicRecovery => ({
-        retainResponse() {
-          // A replay by the gateway has already spent the only retry.
-          if (!attempt || !recoveryCommitIsEligible()) return false;
-          attempt.retryOwner = 'source';
-          return true;
-        },
-        canRetryInterruption: (error) =>
-          attempt?.retryOwner === 'source' && interruptedByRotation(attempt, error) && recoveryCommitIsEligible()
-      });
-      const ownFetcher = (fetcher: Fetcher, attempt?: ReadAttempt) =>
-        withForumSourceReadEligibility(
-          withManagedReadIntent(
-            withDiagnosticFetcher(
-              trace,
-              identityScoped || preparation || v2exTopic
-                ? withRequestBeforeSend(fetcher, () => {
-                    if (!recoveryCommitIsEligible()) throw new RequestCanceledError();
-                  })
-                : fetcher
-            ),
-            readOperation,
-            attempt
-          ),
-          recoveryCommitIsEligible
-        );
-      const runOperation = (fetcher: Fetcher, attempt?: ReadAttempt) =>
-        operation(
-          {
-            ...(aggregateFeedScopes ? { aggregateFeedScopes } : {}),
-            discourseAuth,
-            fetcher: ownFetcher(fetcher, attempt),
-            ...(v2exTopic ? { topicRecovery: topicRecovery(attempt) } : {}),
-            ...(source === 'all'
-              ? { fetcherForSource: (planSource: Source) => ownFetcher(sessions.forSource(planSource), attempt) }
-              : {}),
-            ...(readOperation === 'level' && linuxDoSession?.identityKey.startsWith('linuxdo:')
-              ? {
-                  levelOwnership: {
-                    expectedUsername: linuxDoSession.identityKey.slice('linuxdo:'.length),
-                    isCurrent: recoveryCommitIsEligible
-                  }
-                }
-              : {}),
-            nodeSeekAuthenticated,
-            nodeSeekUserAgent: nodeSeekPlan?.state === 'ready' ? dependencies.nodeSeekUserAgent() : undefined,
-            ...(readOperation === 'categories' && yaohuoPlan?.state === 'ready' && yaohuoPlan.lane === 'local'
-              ? { yaohuoLocalCategories: true }
-              : {}),
-            trace,
-            signal: activeSignal,
-            ...(preparation ? { preparation } : {}),
-            ...(source === 'all' ? { includedSources } : {}),
-            ...(unavailableSources.length ? { unavailableSources } : {})
-          },
-          onProgress
-            ? (result) => {
-                if (recoveryCommitIsEligible()) onProgress(result);
-              }
-            : undefined
-        );
-      const runReadAttempt = (attempt?: ReadAttempt) =>
-        source === 'linuxdo' || source === 'nodeseek'
-          ? runForumSourceReadAttempt(
-              source,
-              operationFetcher,
-              (fetcher) => runOperation(fetcher, attempt),
-              recoveryCommitIsEligible
-            )
-          : runOperation(operationFetcher, attempt);
-      const runReadAttempts = async () => {
-        const first: ReadAttempt = { requests: 'none', interruptedRequests: new Set(), retryOwner: 'gateway' };
-        let error: unknown;
-        try {
-          return await runReadAttempt(first);
-        } catch (failure) {
-          error = failure;
-        }
-        const { requests } = first;
-        const runtimeAfterFailure = getReadNetworkRuntimeSnapshot();
-        const recoveryEligible = first.retryOwner === 'gateway' && recoveryCommitIsEligible();
-        const retryAfterRotation = recoveryEligible && interruptedByRotation(first, error);
-        const recoverAfterTimeout =
-          !retryAfterRotation &&
-          error instanceof RequestTimeoutError &&
-          sourceUsesDirectTimeoutRecovery(source) &&
-          requests === 'foreground-read' &&
-          recoveryEligible;
-        markDiagnosticStage(trace, 'guard', {
-          source,
-          state: retryAfterRotation || recoverAfterTimeout ? 'recovery-qualified' : 'recovery-skipped',
-          recoveryDecision:
-            retryAfterRotation || recoverAfterTimeout ? 'commit' : recoveryEligible ? 'rejected' : 'ineligible',
-          reason: normalizeDiagnosticReason(error),
-          previousGeneration: expectedGeneration,
-          generation: runtimeAfterFailure.generation,
-          hasContentRequest: requests === 'foreground-read' || requests === 'mixed',
-          isReplayable: requests === 'none' || requests === 'foreground-read',
-          isEligible: recoveryEligible
-        });
-        if (!retryAfterRotation && !recoverAfterTimeout) {
-          throw error;
-        }
-        if (recoverAfterTimeout) {
-          const recoveryTrace = beginDiagnosticTrace('network', 'rotate-read-runtime', {
-            source,
-            parentTraceId: trace.traceId,
-            generation: expectedGeneration,
-            reason: 'timeout'
-          });
-          try {
-            await recoverReadNetworkRuntime(source, expectedGeneration, { trace: recoveryTrace });
-          } catch (recoveryError) {
-            markDiagnosticStage(trace, 'guard', {
-              source,
-              state: 'recovery-failed',
-              recoveryDecision: 'failed',
-              reason: normalizeDiagnosticReason(recoveryError),
-              generation: getReadNetworkRuntimeSnapshot().generation
-            });
-            if (getReadNetworkRuntimeSnapshot().generation <= expectedGeneration) {
-              throw error;
-            }
-          }
-        }
-        if (!recoveryCommitIsEligible()) {
-          throw new RequestCanceledError();
-        }
-        const generation = getReadNetworkRuntimeSnapshot().generation;
-        markDiagnosticStage(trace, 'transport', {
-          source,
-          channel: 'direct',
-          state: 'retry',
-          reason: recoverAfterTimeout ? 'timeout' : 'runtime_rotation',
-          retryCount: 1,
-          generation
-        });
-        return runReadAttempt();
-      };
-      const remoteCatalog =
-        readOperation === 'categories' &&
-        source !== 'all' &&
-        directPlan?.state === 'ready' &&
-        directPlan.transport !== 'none';
-      const result = remoteCatalog
-        ? await readWithinAggregateSourceBudget(
-            source,
-            signal,
-            (sourceSignal) => {
-              activeSignal = sourceSignal;
-              expectedGeneration = getReadNetworkRuntimeSnapshot().generation;
-              return runReadAttempts();
-            },
-            {
-              preparation,
-              prepare: prepareReadUserAgent(
-                source,
-                'categories',
-                source === 'nodeseek' ? dependencies.nodeSeekUserAgent() : undefined,
-                discourseAuth?.userAgent
-              ),
-              trace
-            }
-          )
-        : await runReadAttempts();
-      if (!readIsCurrent()) {
-        throw new RequestCanceledError();
-      }
-      if (
-        source === 'all' &&
-        result &&
-        typeof result === 'object' &&
-        !Array.isArray(result) &&
-        unavailableSources.length
-      ) {
-        const aggregateResult = result as { errors?: SourceErrors; validSources?: Source[]; items?: unknown[] };
-        const unavailableSourceSet = new Set(unavailableSources);
-        if (Array.isArray(aggregateResult.items)) {
-          aggregateResult.items = aggregateResult.items.filter(
-            (item) =>
-              !item ||
-              typeof item !== 'object' ||
-              Array.isArray(item) ||
-              !unavailableSourceSet.has((item as { source?: Source }).source as Source)
-          );
-        }
-        if (Array.isArray(aggregateResult.validSources))
-          aggregateResult.validSources = aggregateResult.validSources.filter((s) => !unavailableSourceSet.has(s));
-        const aggregateErrors = { ...aggregateResult.errors };
-        unavailablePlanSources.forEach((blockedSource) => {
-          delete aggregateErrors[blockedSource];
-        });
-        aggregateResult.errors = aggregateErrors;
-      }
-      const resultRecord = result && typeof result === 'object' ? (result as Record<string, unknown>) : {};
-      const resultErrors =
-        resultRecord.errors && typeof resultRecord.errors === 'object'
-          ? (resultRecord.errors as Record<string, unknown>)
-          : {};
-      sessions.report(
-        (site) => {
-          const error = resultErrors[site];
-          return error && typeof error === 'object' && 'reason' in error ? error.reason : undefined;
-        },
-        { signal, beforeChange: onBeforeSessionChange && (() => onBeforeSessionChange(result)) }
-      );
-      if (!readIsCurrent()) throw new RequestCanceledError();
-      if (linuxDoAuthenticated && !context?.deferReadingObservation) {
-        if (activeSignal?.aborted) throw new RequestCanceledError();
+      if (info === 'blocked' || error instanceof LinuxDoCreditError) throw error;
+      throw Object.assign(error instanceof Error ? error : new Error(info.message), info);
+    }
+    function complete<T>(
+      result: T,
+      readingRequest?: ReturnType<DiscourseReadingRuntime['startRequest']>,
+      scope?: string,
+      signal?: AbortSignal
+    ): T {
+      if (readingRequest) {
+        if (signal?.aborted) throw new RequestCanceledError();
         const { snapshots, missing } = collectLinuxDoReading(result, {
           source,
           operation: readOperation,
-          scope: discourseAuth?.readingScope,
+          scope,
           state: dependencies.reading.state(),
           getSelectedFeedTopicIds: context?.getSelectedFeedTopicIds
         });
@@ -761,19 +370,180 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         hintDiagnosticOutcome(trace, 'partial', { source });
       }
       return result;
-    } catch (error) {
-      if (signal?.aborted && !(error instanceof RequestTimeoutError)) error = new RequestCanceledError();
-      if (error instanceof RequestCanceledError) {
-        if (ownsTrace) {
-          const stale = !readIsCurrent();
-          finishDiagnosticTrace(trace, stale ? 'stale' : 'canceled', {
-            source,
-            reason: stale ? 'superseded' : 'canceled'
-          });
-        }
-        throw error;
+    }
+    return { trace, cancel, fail, complete };
+  }
+
+  const read = async <T>(
+    source: Source,
+    operationName: DiagnosticOperation,
+    request: ForumReadOperation | { feedPage: ReadOwner; defer?: DeferReadRecovery; timeoutMs?: number },
+    operation: (
+      credentials: ReadTransport &
+        SiteReadAccess & {
+          siteScope?: string;
+          yaohuoLocalCategories?: boolean;
+          beforeRequest?: () => Promise<void>;
+          signal?: AbortSignal;
+          trace: DiagnosticTrace;
+        },
+      isCurrent: () => boolean
+    ) => Promise<T>,
+    context?: ReadGatewayReadContext,
+    signal?: AbortSignal,
+    intentFields: DiagnosticFields = {},
+    restoring?: RestoringFeedAccess
+  ) => {
+    // Reading batches and new-topic probes share feed permissions, but only a
+    // page can be served entirely from the cursor's buffered items.
+    const readOperation = typeof request === 'string' ? request : 'feed';
+    const owner = typeof request === 'string' ? 'request' : request.feedPage;
+    const preparationDeadline = Date.now() + READ_PREPARATION_BUDGET_MS;
+    let activeSignal = signal;
+    const { trace, cancel, fail, complete } = trackRead(source, operationName, readOperation, context, intentFields);
+    const sessions = captureReadSession(
+      restoring
+        ? {
+            ...dependencies,
+            fetcher: async (url, init) => {
+              const owned = await withAbortableTimeout(() => restoring.matches(url), {
+                signal: init?.signal ?? activeSignal,
+                timeoutMs: READ_PREPARATION_BUDGET_MS
+              });
+              if (!owned || init?.signal?.aborted || activeSignal?.aborted) throw new RequestCanceledError();
+              return dependencies.fetcher(url, init);
+            }
+          }
+        : dependencies,
+      source,
+      readOperation,
+      context?.plan,
+      trace.traceId,
+      () => (signal?.aborted ? signal : activeSignal),
+      (site, enabled) => {
+        const current = captureSite(site, readOperation, enabled);
+        if (readOperation !== 'feed' || restoring?.source !== site || !current.session || !enabled.includes(site))
+          return current;
+        const pending = restoringFeedPlan(current.session, restoring);
+        return pending ? { session: current.session, plan: pending } : current;
+      },
+      owner
+    );
+    if (!sessions) return cancel(true);
+    const { plan, session, authenticated, readIsCurrent, eligible, bindRoute } = sessions;
+    if (plan.state === 'blocked') return fail(blockedReadError(plan), 'blocked');
+    const readingRequest =
+      authenticated?.source === 'linuxdo' && !context?.deferReadingObservation
+        ? dependencies.reading.startRequest()
+        : undefined;
+    const needsNetwork = plan.transport !== 'none';
+    const directPage = typeof request !== 'string' && owner === 'request';
+    const bounded = owner === 'provider' || (request === 'categories' && needsNetwork);
+    const immediate = typeof request === 'string' && request !== 'categories';
+    try {
+      if (immediate && needsNetwork) {
+        if (signal?.aborted) throw new RequestCanceledError();
+        const ready = bindRoute();
+        if (ready) await withAbortableTimeout(ready, { signal });
       }
-      if (!readIsCurrent()) cancelSuperseded();
+      const signedIn = Boolean(authenticated || restoring);
+      const discourseAuth: LinuxDoReadAuth | undefined =
+        source === 'linuxdo'
+          ? {
+              authenticated: signedIn,
+              categoryCacheScope: restoring ? undefined : plan.cacheScope,
+              identityKey: signedIn ? session?.identityKey : undefined,
+              sessionEpoch: signedIn || readOperation !== 'feed' ? session?.sessionEpoch : undefined,
+              isCurrent: eligible,
+              ...(readOperation === 'feed' && signedIn && { readingScope: feedReadingScope(plan, session) }),
+              onAccountFailure: sessions.record,
+              userAgent: dependencies.linuxDoUserAgent()
+            }
+          : undefined;
+      if (!readIsCurrent()) throw new RequestCanceledError();
+      let expectedGeneration = currentReadNetworkRuntimeGeneration();
+      const beforeRequest = async () => {
+        if (!eligible()) throw new RequestCanceledError();
+        if (directPage) {
+          const ready = bindRoute();
+          if (ready) await withAbortableTimeout(ready, { signal });
+        } else await Promise.all([bindRoute(), dependencies.beforeRequest()]);
+        if (!eligible()) throw new RequestCanceledError();
+        if (directPage) markDiagnosticStage(trace, 'transport', { source, channel: 'direct', state: 'start' });
+        expectedGeneration = currentReadNetworkRuntimeGeneration();
+      };
+      markDiagnosticStage(trace, 'credential', {
+        source,
+        hasCredential: plan.transport === 'managed-session',
+        isCredentialKnown: true
+      });
+      if (immediate) markDiagnosticStage(trace, 'transport', { source, channel: 'direct', state: 'start' });
+      let nodeSeekUserAgent = bounded && source === 'nodeseek' ? dependencies.nodeSeekUserAgent() : undefined;
+      const execute = () =>
+        runReadAttempts(
+          source,
+          readOperation,
+          trace,
+          sessions.fetcher,
+          eligible,
+          () => expectedGeneration,
+          (transport) =>
+            operation(
+              {
+                ...transport,
+                ...((readOperation === 'feed' || (readOperation === 'search' && source === 'yaohuo')) && {
+                  siteScope: siteScope(plan, session)
+                }),
+                ...(discourseAuth && { discourseAuth }),
+                ...(source === 'nodeseek' && {
+                  nodeSeekAuthenticated: signedIn,
+                  nodeSeekUserAgent: nodeSeekUserAgent ?? dependencies.nodeSeekUserAgent()
+                }),
+                ...(readOperation === 'categories' && plan.lane === 'local' ? { yaohuoLocalCategories: true } : {}),
+                trace,
+                signal: activeSignal,
+                ...(directPage && { beforeRequest })
+              },
+              eligible
+            ),
+          owner,
+          typeof request === 'string' ? undefined : request.defer
+        );
+      const result = bounded
+        ? await readWithinAggregateSourceBudget(
+            source,
+            signal,
+            (sourceSignal) => {
+              activeSignal = sourceSignal;
+              expectedGeneration = currentReadNetworkRuntimeGeneration();
+              return execute();
+            },
+            {
+              preparation: { deadline: preparationDeadline, beforeRequest },
+              prepare: async (signal) => {
+                if (source === 'nodeseek') nodeSeekUserAgent = await resolveWebViewUserAgent(nodeSeekUserAgent, signal);
+                if (discourseAuth)
+                  discourseAuth.userAgent = await resolveWebViewUserAgent(discourseAuth.userAgent, signal);
+              },
+              timeoutMs: typeof request === 'string' ? undefined : request.timeoutMs,
+              trace
+            }
+          )
+        : await execute();
+      if (!readIsCurrent()) throw new RequestCanceledError();
+      const resultRecord = result && typeof result === 'object' ? (result as Record<string, unknown>) : {};
+      const resultErrors =
+        resultRecord.errors && typeof resultRecord.errors === 'object'
+          ? (resultRecord.errors as Record<string, unknown>)
+          : {};
+      const error = resultErrors[source];
+      sessions.report(error && typeof error === 'object' && 'reason' in error ? error.reason : undefined, signal);
+      if (!readIsCurrent()) throw new RequestCanceledError();
+      return complete(result, readingRequest, discourseAuth?.readingScope, activeSignal);
+    } catch (error) {
+      if (error instanceof RequestCanceledError || (signal?.aborted && !(error instanceof RequestTimeoutError)))
+        return cancel(!readIsCurrent(), error);
+      if (!readIsCurrent()) return cancel(true);
       const sourceError = sourceErrorFromUnknown(source, error);
       const recheckAccount =
         source === 'linuxdo' &&
@@ -783,58 +553,90 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             error instanceof Error &&
             'status' in error &&
             error.status === 400));
-      sessions.report((site) =>
-        site === source ? (recheckAccount ? 'account-recheck-required' : sourceError.reason) : undefined
-      );
-      if (!readIsCurrent()) cancelSuperseded();
-      if (ownsTrace) {
-        const reason = normalizeDiagnosticReason(error);
-        finishDiagnosticTrace(
-          trace,
-          reason === 'login_required' || reason === 'verification_required' || reason === 'permission_denied'
-            ? 'blocked'
-            : 'failure',
-          { source, reason }
-        );
-      }
-      if (error instanceof LinuxDoCreditError) throw error;
-      throw Object.assign(error instanceof Error ? error : new Error(sourceError.message), sourceError);
+      sessions.report(recheckAccount ? 'account-recheck-required' : sourceError.reason);
+      if (!readIsCurrent()) return cancel(true);
+      return fail(error, sourceError);
     }
   };
 
-  type AccountAccess = { fetcher: Fetcher; nodeSeekUserAgent?: string; userAgent?: string };
-  const accountDataReader =
-    <Options extends ManagedAccountDataOptions, T>(
-      source: SessionSource,
-      diagnosticOperation: 'getAccountOverview' | 'getAccountLedger' | 'attendance',
-      operation: (input: Options & AccountAccess) => Promise<T>
-    ) =>
-    (options: Options, context?: ReadGatewayReadContext) =>
+  function readFeedProvider(
+    options: FeedRequest,
+    plan: ForumReadPlan,
+    position: PagePosition,
+    signal: AbortSignal,
+    parent?: DiagnosticTrace,
+    restoring?: RestoringFeedAccess
+  ) {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    return prepareForumRead((defer) =>
       read(
-        source,
-        diagnosticOperation,
-        'account-data',
-        (credentials) => {
-          const userId = options.userId.trim();
-          if (
-            !userId ||
-            dependencies.readSessionRuntimeSnapshot(source).identityKey !== accountUserIdentityKey(source, userId)
-          ) {
-            throw new RequestCanceledError();
-          }
-          const access =
-            source === 'linuxdo'
-              ? { fetcher: credentials.fetcher, userAgent: credentials.discourseAuth?.userAgent }
-              : credentials;
-          return operation({ ...options, userId, ...access });
-        },
-        context,
-        options.signal
-      );
+        plan.source,
+        'getFeed',
+        { feedPage: 'provider', defer, timeoutMs },
+        (credentials) =>
+          getFeedSource(
+            { ...options, ...credentials, source: plan.source, timeoutMs, limit: Math.max(30, options.limit ?? 30) },
+            position,
+            'provider'
+          ),
+        { plan, trace: parent, deferReadingObservation: true },
+        signal,
+        {},
+        restoring
+      )
+    );
+  }
 
-  const readUserProfile = <Options extends ManagedUserDetailsOptions | ManagedUserActivityOptions, T>(
+  async function composeFeed(options: FeedRequest, page?: FeedContext) {
+    const { trace, complete, cancel, fail } = trackRead('all', 'getFeed', 'feed', page);
+    if (page?.plan.source !== 'all' || page.plan.operation !== 'feed') return cancel(true);
+    const plans = new Map(page.plan.sites.map((site) => [site.source, site]));
+    // Blocked sites still belong to the selection. Only ready sites own rows and cursors.
+    const currentSites = () => {
+      const enabled = currentEnabledSources();
+      const sources = sourcesInCatalogOrder(enabled);
+      if (sources.length !== plans.size || sources.some((source) => !plans.has(source))) return;
+      const current = sources.map((source) => captureSite(source, 'feed', enabled));
+      if (current.every(({ plan }) => sameReadAccess(plans.get(plan.source)!, plan, 'all'))) return current;
+    };
+    const current = currentSites();
+    if (!current) return cancel(true);
+    if (options.signal?.aborted) return cancel(false);
+    const isCurrent = () => !options.signal?.aborted && !!currentSites();
+    const linuxDo = options.retained?.retainedSources.includes('linuxdo')
+      ? undefined
+      : current.find(
+          ({ plan }) => plan.source === 'linuxdo' && plan.state === 'ready' && plan.lane === 'authenticated'
+        );
+    const readingRequest = linuxDo && dependencies.reading.startRequest();
+    const scope = linuxDo && feedReadingScope(linuxDo.plan, linuxDo.session);
+    try {
+      const result = await getAggregateFeed({
+        ...options,
+        sites: current
+          .filter(({ plan }) => plan.state === 'ready')
+          .map(({ plan, session }) => [plan.source, siteScope(plan, session)]),
+        isCurrent,
+        onProgress: page.onProgress,
+        readSite: (source, position) => {
+          const site = plans.get(source)!;
+          return page.pageReads.read(site, position, (signal) =>
+            readFeedProvider(options, site, position, signal, trace)
+          );
+        }
+      });
+      if (!isCurrent()) throw new RequestCanceledError();
+      return complete(result, readingRequest, scope, options.signal);
+    } catch (error) {
+      const stale = !currentSites();
+      if (stale || error instanceof RequestCanceledError || options.signal?.aborted) return cancel(stale, error);
+      return fail(error, sourceErrorFromUnknown('all', error));
+    }
+  }
+
+  const readUserProfile = <Options extends UserDetailsRequest | UserActivityRequest, T>(
     options: Options,
-    operation: (input: Options) => Promise<T>,
+    operation: (input: Options & SiteReadAccess) => Promise<T>,
     context?: ReadGatewayReadContext
   ) =>
     read(
@@ -881,57 +683,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
 
   return {
     reading: dependencies.reading,
-    getLinuxDoForumIdentity: accountDataReader(
-      'linuxdo',
-      'getAccountOverview',
-      async (input: ManagedAccountDataOptions & { username: string } & AccountAccess) =>
-        (await loadLinuxDoCredit()).readForumIdentity(input)
-    ),
-    getLinuxDoCreditAccount: accountDataReader(
-      'linuxdo',
-      'getAccountOverview',
-      async (input: ManagedAccountDataOptions & { username: string } & AccountAccess) =>
-        (await loadLinuxDoCredit()).getLinuxDoCreditAccount(input)
-    ),
-    getLinuxDoCreditTransactions: accountDataReader(
-      'linuxdo',
-      'getAccountLedger',
-      async (input: ManagedAccountDataOptions & { username: string; page: number } & AccountAccess) =>
-        (await loadLinuxDoCredit()).getLinuxDoCreditTransactions(input)
-    ),
-    getNodeSeekAccountOverview: accountDataReader(
-      'nodeseek',
-      'getAccountOverview',
-      async (
-        input: ManagedAccountDataOptions &
-          Pick<Parameters<typeof getNodeSeekAccountOverviewDirect>[0], 'homepage'> &
-          AccountAccess
-      ) => (await loadNodeSeekAccountData()).getNodeSeekAccountOverview(input)
-    ),
-    getNodeSeekAttendanceBoard: accountDataReader(
-      'nodeseek',
-      'attendance',
-      async (input: ManagedAccountDataOptions & AccountAccess) =>
-        (await loadNodeSeekAccountData()).getNodeSeekAttendanceBoard(input)
-    ),
-    getNodeSeekCredits: accountDataReader(
-      'nodeseek',
-      'getAccountLedger',
-      async (input: ManagedAccountDataOptions & { page?: number } & AccountAccess) =>
-        (await loadNodeSeekAccountData()).getNodeSeekCredits(input)
-    ),
-    getNodeSeekStardustCredits: accountDataReader(
-      'nodeseek',
-      'getAccountLedger',
-      async (input: ManagedAccountDataOptions & { beforeId?: number } & AccountAccess) =>
-        (await loadNodeSeekAccountData()).getNodeSeekStardustCredits(input)
-    ),
-    getYaohuoAccountOverview: accountDataReader(
-      'yaohuo',
-      'getAccountOverview',
-      async (input: ManagedAccountDataOptions & AccountAccess) =>
-        (await loadYaohuoAccountData()).getYaohuoAccountOverview(input)
-    ),
+    ...createAccountDataReads(read, dependencies.readSessionRuntimeSnapshot),
     getTopicReading(id: string, options: { signal?: AbortSignal; trackVisit?: boolean } = {}) {
       return read(
         'linuxdo',
@@ -954,13 +706,21 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           plan.source !== 'linuxdo' ||
           signal.aborted ||
           sessionSignal.aborted ||
-          Date.now() >= (listener.backgroundUntil?.() ?? Infinity)
+          listener.backgroundWindow?.() === 'expired'
         )
           return false;
         const current = captureSite('linuxdo', 'feed', currentEnabledSources());
-        return sameReadAccess(plan, current.plan) && current.session?.identityKey === identityKey;
+        // Restoring a local account candidate doesn't replace an anonymous feed.
+        // Only a signed subscription belongs to a particular identity.
+        return (
+          sameReadAccess(plan, current.plan) &&
+          (plan.lane !== 'authenticated' || current.session?.identityKey === identityKey)
+        );
       };
-      if (!isCurrent()) return;
+      const finishCatchUp = () => {
+        if (listener.cursor !== undefined) listener.onCaughtUp?.();
+      };
+      if (!isCurrent()) return finishCatchUp();
       if (plan.lane !== 'authenticated') linuxDoSubscription = undefined;
       else if (linuxDoSubscription?.scope !== plan.cacheScope || linuxDoSubscription.identityKey !== identityKey)
         linuxDoSubscription = { scope: plan.cacheScope, identityKey, session: {} };
@@ -989,15 +749,10 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
                 : undefined
           })
         )
-        .catch(() => undefined);
+        .catch(finishCatchUp);
     },
     getLinuxDoNewTopics(
-      {
-        ids,
-        category,
-        signal,
-        background
-      }: { ids: string[]; category?: string; signal: AbortSignal; background?: boolean },
+      { ids, category, signal }: { ids: string[]; category?: string; signal: AbortSignal },
       plan: ForumReadPlan
     ) {
       return read(
@@ -1009,50 +764,95 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             category,
             signal,
             fetcher,
-            linuxDoAccess: discourseAuth,
-            browserFetchIntent: background ? { owner: 'feed', priority: 'background' } : undefined
+            linuxDoAccess: discourseAuth
           }),
         { plan },
         signal
       );
     },
-    getCategories(options: ManagedGetCategoriesOptions = {}, context?: ReadGatewayReadContext) {
-      const source = options.source || 'all';
+    getCategories(options: CategoryRequest, context?: ReadGatewayReadContext) {
       return read(
-        source,
+        options.source,
         'getCategories',
         'categories',
-        ({ trace, ...credentials }) =>
-          source === 'all'
-            ? getForumCategories({ ...options, ...credentials, diagnosticTrace: trace })
-            : getSourceCategories({ ...options, ...credentials, source }),
+        (credentials) => getForumCategories({ ...options, ...credentials }),
         context,
         options.signal
       );
     },
-    getFeed(
-      options: ManagedGetFeedOptions,
-      context?: ReadGatewayReadContext & {
-        onBeforeSessionChange?: (response: FeedResponse) => void;
-        onProgress?: (response: FeedResponse) => void;
-      }
+    prepareRestoredFeed(
+      site: SessionSource,
+      pageReads: FeedPageReads,
+      options: Pick<FeedRequest, 'source' | 'categories' | 'category' | 'feedFilter'>
     ) {
+      // Only ordinary home pages. A private filter, continuation or subscription
+      // cannot borrow the probe's transport.
+      if ((options.source !== 'all' && options.source !== site) || !isOrdinaryHome(options)) return;
+      const check = dependencies.getRestoringFeedSession?.(site);
+      if (!check || check.signal.aborted) return;
+      const session = dependencies.readSessionRuntimeSnapshot(site);
+      const plan = restoringFeedPlan(session, session);
+      if (!plan || session.identityTrust !== 'unknown') return;
+      const ready = check.ready.then(
+        (matches) =>
+          matches &&
+          (async (url?: string) => {
+            if (!(await matches(url))) return false;
+            const current = dependencies.readSessionRuntimeSnapshot(site);
+            return (
+              (url !== undefined || current.identityTrust === 'confirmed') && !!restoringFeedPlan(current, session)
+            );
+          })
+      );
+      pageReads.stage(plan, { ...check, ready }, (signal, matches) => {
+        const restoring = { ...session, matches };
+        if (options.source === 'all') return readFeedProvider(options, plan, { page: 1 }, signal, undefined, restoring);
+        return prepareForumRead((defer) =>
+          read(
+            site,
+            'getFeed',
+            { feedPage: 'request', defer },
+            (credentials) => getForumFeed({ ...options, ...credentials, source: site, limit: 30 }),
+            { plan, deferReadingObservation: true },
+            signal,
+            {},
+            restoring
+          )
+        );
+      });
+      return true;
+    },
+    getFeed(
+      ...[options, context]:
+        | [options: FeedRequest & { source: Source }, context?: ReadGatewayReadContext]
+        | [options: FeedRequest, context: FeedContext]
+    ) {
+      const source = options.source;
+      const page = context && 'pageReads' in context ? context : undefined;
+      if (source === 'all') return composeFeed(options, page);
+      const { plan } = context ?? {};
+      if (plan?.source === 'all') return Promise.reject(new RequestCanceledError());
       return read(
-        options.source,
+        source,
         'getFeed',
-        'feed',
-        ({ trace, ...credentials }, onProgress) =>
-          getForumFeed({
-            ...options,
-            ...credentials,
-            diagnosticTrace: trace,
-            onProgress
-          }),
-        context,
-        options.signal,
-        {},
-        context?.onBeforeSessionChange,
-        context?.onProgress
+        { feedPage: 'request' },
+        async ({ trace, ...credentials }, isCurrent) => {
+          const pageReads = page?.pageReads;
+          const firstSite = plan && !options.cursor && (options.page ?? 1) === 1 ? plan : undefined;
+          if (firstSite && pageReads) {
+            await pageReads.admit(firstSite, options.signal);
+            const prepared = await pageReads.take(firstSite, options.signal);
+            if (prepared) {
+              await prepared.accept?.(isCurrent);
+              return prepared.page;
+            }
+          }
+          const response = await getForumFeed({ ...options, ...credentials, source });
+          if (firstSite && pageReads && isCurrent()) pageReads.rememberGuest(firstSite, response);
+          return response;
+        },
+        { ...context, plan },
+        options.signal
       );
     },
     getEmojiUrls(
@@ -1099,18 +899,14 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         options.signal
       );
     },
-    searchTopics(options: ManagedSearchTopicsOptions, context?: ReadGatewayReadContext) {
+    searchTopics(options: TopicSearchRequest, context?: ReadGatewayReadContext) {
       return read(
         options.source,
         'searchTopics',
         'search',
         async (credentials) => {
           const { searchTopics: searchForumTopics } = await loadSearchRead();
-          return searchForumTopics({
-            ...options,
-            ...credentials,
-            yaohuoScope: credentials.aggregateFeedScopes?.yaohuo
-          });
+          return searchForumTopics({ ...options, ...credentials });
         },
         context,
         options.signal
@@ -1205,34 +1001,6 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         options.signal
       );
     },
-    getLinuxDoLevelProfile(
-      { source, ...options }: ManagedLinuxDoLevelProfileOptions,
-      context?: ReadGatewayReadContext
-    ): Promise<LinuxDoLevelProfile> {
-      return read(
-        source,
-        'getLevelProfile',
-        'level',
-        async ({ discourseAuth, fetcher, levelOwnership, signal }) => {
-          if (discourseAuth?.authenticated !== true || !levelOwnership?.expectedUsername) {
-            throw Object.assign(new Error('请先完成 linux.do 登录 / 验证。'), {
-              source: 'linuxdo' as const,
-              loginRequired: true
-            });
-          }
-          const { getLinuxDoLevelProfile } = await loadLinuxDoLevel();
-          return getLinuxDoLevelProfile({
-            ...options,
-            ...levelOwnership,
-            userAgent: discourseAuth.userAgent,
-            fetcher,
-            signal
-          });
-        },
-        context,
-        options.signal
-      );
-    },
     getTopic(options: ManagedGetTopicOptions, context?: ReadGatewayReadContext) {
       return read(
         options.source,
@@ -1255,11 +1023,18 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         options.signal
       );
     },
-    getTopicExtras(
-      pending: NonNullable<TopicDetail['pendingOpening']>,
-      signal: AbortSignal,
-      context: ReadGatewayReadContext
-    ) {
+    getYaohuoOpeningPage(topic: TopicDetail, signal: AbortSignal, context: ReadGatewayReadContext) {
+      return read(
+        'yaohuo',
+        'getYaohuoOpeningPage',
+        'topic',
+        async ({ fetcher, signal }) =>
+          (await loadYaohuoReader()).getYaohuoOpeningPage(topic, { yaohuoFetcher: fetcher, signal }),
+        context,
+        signal
+      );
+    },
+    getTopicExtras(pending: TopicExtrasTarget, signal: AbortSignal, context: ReadGatewayReadContext) {
       return read(
         pending.source,
         'getTopicExtras',
@@ -1313,7 +1088,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         { replyOrder: options.order, positionKind: options.position.kind }
       );
     },
-    getReply(options: ManagedGetReplyOptions, context?: ReadGatewayReadContext) {
+    getReply(options: ReplyRequest, context?: ReadGatewayReadContext) {
       return read(
         options.source,
         'getReply',
@@ -1330,13 +1105,13 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         options.signal
       );
     },
-    getUserDetails(options: ManagedUserDetailsOptions, context?: ReadGatewayReadContext) {
+    getUserDetails(options: UserDetailsRequest, context?: ReadGatewayReadContext) {
       return readUserProfile(options, async (input) => (await loadSourceRead()).getUserDetails(input), context);
     },
-    getUserTopics(options: ManagedUserActivityOptions, context?: ReadGatewayReadContext) {
+    getUserTopics(options: UserActivityRequest, context?: ReadGatewayReadContext) {
       return readUserProfile(options, async (input) => (await loadSourceRead()).getUserTopics(input), context);
     },
-    getUserReplies(options: ManagedUserActivityOptions, context?: ReadGatewayReadContext) {
+    getUserReplies(options: UserActivityRequest, context?: ReadGatewayReadContext) {
       return readUserProfile(options, async (input) => (await loadSourceRead()).getUserReplies(input), context);
     },
     resolveNodeSeekUser(options: ManagedResolveNodeSeekUserOptions, context?: ReadGatewayReadContext) {
@@ -1360,26 +1135,30 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
 
 export type ReadGateway = ReturnType<typeof createReadGateway>;
 
-type ReadPlans = Pick<ReadGateway, 'getReadPlan' | 'getReadPlans'>;
-export type TopicReadGateway = ReadPlans &
-  Pick<
-    ReadGateway,
-    | 'getTopic'
-    | 'getReplies'
-    | 'getReply'
-    | 'getTopicExtras'
-    | 'getTopicReading'
-    | 'reading'
-    | 'getLinuxDoInteractionConfig'
-    | 'getEmojiUrls'
-    | 'getYaohuoTopicManagement'
-  >;
-export type FeedReadGateway = ReadPlans &
-  Pick<ReadGateway, 'getCategories' | 'getFeed' | 'reading' | 'watchLinuxDoNewTopics' | 'getLinuxDoNewTopics'>;
-export type SearchReadGateway = ReadPlans &
-  Pick<
-    ReadGateway,
-    'getCategories' | 'searchTopics' | 'searchSemanticTopics' | 'searchTagOptions' | 'searchUserOptions'
-  >;
-export type UserReadGateway = ReadPlans &
-  Pick<ReadGateway, 'resolveNodeSeekUser' | 'getUserDetails' | 'getUserTopics' | 'getUserReplies'>;
+export type TopicReadGateway = Pick<
+  ReadGateway,
+  | 'getReadPlan'
+  | 'getReadPlans'
+  | 'getTopic'
+  | 'getReplies'
+  | 'getReply'
+  | 'getTopicExtras'
+  | 'getYaohuoOpeningPage'
+  | 'getTopicReading'
+  | 'reading'
+  | 'getLinuxDoInteractionConfig'
+  | 'getEmojiUrls'
+  | 'getYaohuoTopicManagement'
+>;
+export type FeedReadGateway = Partial<Pick<ReadGateway, 'prepareRestoredFeed'>> &
+  Pick<ReadGateway, 'getReadPlan' | 'getCategories' | 'reading' | 'watchLinuxDoNewTopics' | 'getLinuxDoNewTopics'> & {
+    getFeed(options: FeedRequest & { signal: AbortSignal }, context: FeedContext): Promise<FeedResponse>;
+  };
+export type SearchReadGateway = Pick<
+  ReadGateway,
+  'getReadPlan' | 'getCategories' | 'searchTopics' | 'searchSemanticTopics' | 'searchTagOptions' | 'searchUserOptions'
+>;
+export type UserReadGateway = Pick<
+  ReadGateway,
+  'getReadPlan' | 'resolveNodeSeekUser' | 'getUserDetails' | 'getUserTopics' | 'getUserReplies'
+>;

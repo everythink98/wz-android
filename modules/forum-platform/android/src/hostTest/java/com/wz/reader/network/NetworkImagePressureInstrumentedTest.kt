@@ -13,7 +13,6 @@ import com.bumptech.glide.load.DataSource
 import com.bumptech.glide.load.engine.GlideException
 import com.bumptech.glide.request.RequestListener
 import com.bumptech.glide.request.target.Target
-import com.facebook.react.modules.fresco.FrescoModule
 import expo.modules.image.okhttp.GlideUrlWrapper
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
@@ -39,9 +38,7 @@ class NetworkImagePressureInstrumentedTest {
     var peakBitmapBytes = 0
     try {
       awaitImageRuntimeProof(instrumentation, activity)
-      val initialized = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
-      while ((!FrescoModule.hasBeenInitialized() || NetworkProxyRuntime.currentLocalProxy() != null) && System.nanoTime() < initialized) Thread.sleep(100)
-      assertTrue(FrescoModule.hasBeenInitialized()); assertNull(NetworkProxyRuntime.currentLocalProxy())
+      awaitDefaultImageProxy()
       val png = ByteArrayOutputStream().also { output ->
         val bitmap = Bitmap.createBitmap(4096, 2048, Bitmap.Config.ARGB_8888)
         try { bitmap.eraseColor(Color.MAGENTA); assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) }

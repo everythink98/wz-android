@@ -2,6 +2,7 @@ package com.wz.reader
 
 import java.io.IOException
 import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.Locale
 import okio.Buffer
 
@@ -15,6 +16,7 @@ internal object DohMessage {
   private const val CNAME = 5
   private const val SOA = 6
   private const val OPT = 41
+  private const val NXDOMAIN = 3
   private val dnssecMetadata = setOf(24, 25, 30, 46, 47) // SIG, KEY, NXT, RRSIG, NSEC
   private const val MANDATORY = 0
   private const val ALPN = 1
@@ -23,6 +25,8 @@ internal object DohMessage {
   private const val IPV4_HINT = 4
   private const val ECH = 5
   private const val IPV6_HINT = 6
+
+  class NameNotFound : UnknownHostException("加密 DNS 返回域名不存在（NXDOMAIN）")
 
   data class Answer(
     val addresses: List<InetAddress>,
@@ -46,7 +50,8 @@ internal object DohMessage {
     val input = Reader(bytes)
     checkDns(input.short() == 0)
     val flags = input.short()
-    checkDns(flags and 0xfa0f == 0x8000 && input.short() == 1)
+    val rcode = flags and 0x0f
+    checkDns(flags and 0xfa00 == 0x8000 && (rcode == 0 || rcode == NXDOMAIN) && input.short() == 1)
     val count = input.short()
     val authorities = input.short()
     val additional = input.short()
@@ -58,10 +63,11 @@ internal object DohMessage {
       val record = input.record()
       if (record.recordClass == 1) records.getOrPut(record.name) { mutableListOf() }.add(record)
     }
-    val negative = input.authorities(host, authorities, count == 0)
+    val emptySuccess = count == 0 && rcode == 0
+    val negative = input.authorities(host, authorities, emptySuccess)
     repeat(additional) { input.record() }
     checkDns(input.position == bytes.size)
-    if (count == 0) return Answer(emptyList(), null, null, negative, host)
+    if (emptySuccess) return Answer(emptyList(), null, null, negative, host)
 
     val seen = mutableSetOf<String>()
     var owner = host
@@ -80,6 +86,11 @@ internal object DohMessage {
         checkDns(targets.size == 1)
         owner = targets.single()
         continue
+      }
+      // RFC 2308 §2.1: NXDOMAIN may follow a CNAME chain, but never a positive answer.
+      if (rcode == NXDOMAIN) {
+        checkDns(set.all { it.type in dnssecMetadata })
+        throw NameNotFound()
       }
       val answers = set.filter { it.type == type }
       if (answers.isEmpty()) {
@@ -104,32 +115,32 @@ internal object DohMessage {
         ttl = minOf(ttl, alias.ttl)
         continue
       }
-      val ech = selectService(bytes, owner, answers, port)
-      return Answer(emptyList(), ech, null, minOf(ttl, answers.minOf { it.ttl }), owner)
+      // ServiceMode selects the address target and ECH together. It does not start another HTTPS query.
+      val selected = selectService(bytes, owner, answers, port)
+      return Answer(emptyList(), selected?.ech, null, minOf(ttl, answers.minOf { it.ttl }), selected?.target ?: owner)
     }
     throw IOException("DoH 别名循环")
   }
 
-  private fun selectService(bytes: ByteArray, owner: String, services: List<Record>, port: Int): ByteArray? {
+  private fun selectService(bytes: ByteArray, owner: String, services: List<Record>, port: Int): Service? {
     var advertisedEch = false
-    var ech: ByteArray? = null
+    var selected: Service? = null
     var priority = Int.MAX_VALUE
     for (record in services) {
       val rank = record.priority(bytes)
       val params = Reader(bytes, record.start + 2)
-      val target = params.name(compression = false)
-      val service = params.service(record.end, port)
+      val service = params.service(record.end, port, owner)
       checkDns(params.position == record.end)
       if (service.ech != null) {
         advertisedEch = true
-        if (service.compatible && (target.isEmpty() || target == owner) && rank < priority) {
+        if (service.compatible && rank < priority) {
           priority = rank
-          ech = service.ech
+          selected = service
         }
       }
     }
-    checkDns(!advertisedEch || ech != null)
-    return ech
+    checkDns(!advertisedEch || selected != null)
+    return selected
   }
 
   private fun checkDns(valid: Boolean) {
@@ -144,7 +155,7 @@ internal object DohMessage {
       return Reader(bytes, start).short()
     }
   }
-  private data class Service(val ech: ByteArray?, val compatible: Boolean)
+  private data class Service(val target: String, val ech: ByteArray?, val compatible: Boolean)
 
   private class Reader(private val bytes: ByteArray, start: Int = 0) {
     var position = start
@@ -159,11 +170,13 @@ internal object DohMessage {
       return if (value > Int.MAX_VALUE) 0 else value
     }
 
-    fun service(end: Int, port: Int): Service {
+    fun service(end: Int, port: Int, owner: String): Service {
+      val target = name(compression = false).ifEmpty { owner }
       var lastKey = -1
       var ech: ByteArray? = null
       var compatible = true
       var hasAlpn = false
+      var hasTcpAlpn = false
       val required = mutableSetOf<Int>()
       while (position < end) {
         val key = short()
@@ -180,7 +193,7 @@ internal object DohMessage {
               checkDns(value > previous)
               previous = value
               required.add(value)
-              if (value != ECH && value != PORT) compatible = false
+              if (value != ALPN && value != NO_DEFAULT_ALPN && value != ECH && value != PORT) compatible = false
             }
           }
           ALPN -> {
@@ -189,13 +202,16 @@ internal object DohMessage {
             while (position < limit) {
               val length = byte()
               checkDns(length > 0 && position + length <= limit)
+              val protocol = String(bytes, position, length, Charsets.US_ASCII)
+              if (protocol == "h2" || protocol == "http/1.1") hasTcpAlpn = true
               skip(length)
             }
             hasAlpn = true
           }
           NO_DEFAULT_ALPN -> {
             checkDns(size == 0 && hasAlpn)
-            compatible = false
+            // RFC 9460 §§7.1.2, 9: HTTPS includes http/1.1 by default unless this key is present.
+            if (!hasTcpAlpn) compatible = false
           }
           IPV4_HINT, IPV6_HINT -> {
             val width = if (key == IPV4_HINT) 4 else 16
@@ -214,7 +230,7 @@ internal object DohMessage {
         }
       }
       checkDns(required.isEmpty())
-      return Service(ech, compatible)
+      return Service(target, ech, compatible)
     }
 
     fun record(): Record {

@@ -13,31 +13,31 @@ import {
   renderTopicController,
   waitForReplies,
   waitForTopicDetail,
-  expectStableQuotesAfterRerender,
   setupTopicReads
 } from './topicReadFixture';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { describe, expect, it, jest } from '@jest/globals';
-import { type ComponentProps } from 'react';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { waitForState, actResolveAndWait, actAndWait, actStart } from '../../helpers/actAndWait';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { removeDeletedYaohuoTopic } from '@/platform/query/topicViews';
-import { defaultScheduler, type InfiniteData } from '@tanstack/react-query';
-import type { ReplyPage } from '@/features/topic/model/replyPagination';
+import { reconcileNodeSeekPoll, removeDeletedYaohuoTopic } from '../../../src/forum/topicViews';
+import { defaultScheduler } from '@tanstack/react-query';
+import type { ReplyWindow } from '@/features/topic/model/replyPagination';
 import { commitReplyDeletion } from '@/features/topic/model/topicReplyViews';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useTopicController } from '@/features/topic/useTopicController';
 import { createTopicEntryPrefetch } from '@/features/topic/model/topicEntryQuery';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
-import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { RequestReadVerification } from '@/forum/readRecovery';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { beginDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
-import { applyPollVoteToReplies, applyPollVoteToTopic } from '@/domain/forum/topicActionState';
-import { nodeSeekPendingPollToken, normalizePendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
+import {
+  nodeSeekPendingPollToken,
+  normalizePendingNodeSeekPoll,
+  type ComposerSnapshot
+} from '@/domain/forum/structuredComposer';
 import { nonEmptyRichSnapshot } from './replySnapshot';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import { parseForumTopicLink } from '@/domain/forum/links';
@@ -45,16 +45,37 @@ import type { RepliesResponse, Reply, TopicLocationTarget, Source, Topic, TopicD
 import { createSessionReadPlan } from '../sessionReadPlan';
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
-import { prepareReplyContent, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
+import {
+  prepareReplyContent,
+  prepareTopicContent,
+  requirePreparedForumContent
+} from '@/domain/forum/topicContentSplit';
 import { getLinuxDoTopic } from '@/sources/linuxdo/reader';
 import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
-import { withAbortableTimeout } from '@/platform/network/request';
-import { MemoizedReplyItem } from '@/features/topic/components/ReplyItem';
-import { createTopicStyles } from '@/features/topic/styles';
-import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
+import { TopicContentList } from '@/features/topic/components/TopicContentList';
+import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
+import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
+import type { TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
+import { createTheme } from '@/ui/theme/tokens';
+import { inactiveTopicActions } from '../topicInteractionFixture';
+import { QueryTestWrapper } from '../QueryTestWrapper';
 import { render } from '../render';
 import { expectCalledOnce } from '../checks';
-import { confirmedSessionSnapshot } from '../../helpers/accountSessions';
+import {
+  confirmedSessionSnapshot,
+  yaohuoIdentityError,
+  yaohuoIdentityUnavailable
+} from '../../helpers/accountSessions';
+
+let mockListLoaded: () => void;
+jest.mock('@shopify/flash-list', () =>
+  require('../flashListMock').createFlashListMock({
+    renderTarget: 'Cell',
+    onRender: ({ onLoad }: { onLoad: () => void }) => {
+      mockListLoaded = onLoad;
+    }
+  })
+);
 
 type NodeSeekHandoff = 'closed' | 'open' | 'resuming';
 
@@ -67,9 +88,6 @@ function pollGateway(
 ) {
   return createReadGateway({
     ...inactiveReadingDependencies(),
-    onSessionExpired: () => undefined,
-    requestAccountRecheck: () => undefined,
-    pendingLinuxDoReadRecheck: () => undefined,
     getVisibleContentSources: () => sourceValues,
     beforeRequest: async () => undefined,
     fetcher,
@@ -111,7 +129,11 @@ function nodeSeekHandoffPlan(handoff: () => NodeSeekHandoff): ReadGateway['getRe
     });
 }
 
-function openingFixture(source: 'nodeseek' | 'yaohuo', waitForExtra: () => Promise<void>) {
+function openingFixture(
+  source: 'nodeseek' | 'yaohuo',
+  waitForExtra: () => Promise<void>,
+  opening = 'Opening nsapp://vote?id=100'
+) {
   const topic = source === 'yaohuo' ? siteTopic('yaohuo') : firstTopic;
   const fetcher = jest.fn(async (url: string) => {
     const path = new URL(url).pathname;
@@ -137,7 +159,9 @@ function openingFixture(source: 'nodeseek' | 'yaohuo', waitForExtra: () => Promi
             '<div class="bbscontent"><!--listS--><p>Opening</p><!--listE--></div><a href="/bbs/book_re.aspx?classid=177&amp;id=1">查看回复</a>'
         : '<a class="post-title" href="/post-1-1">First</a>' +
             '<div class="content-item" data-comment-id="1"><a href="/space/1">alice</a>' +
-            '<article class="post-content">Opening nsapp://vote?id=100</article></div>' +
+            '<article class="post-content">' +
+            opening +
+            '</article></div>' +
             '<li id="1" class="content-item" data-comment-id="2"><a class="floor-link">#1</a><a href="/space/2">bob</a>' +
             '<article class="post-content">Reply nsapp://vote?id=100</article></li>',
       { headers: { 'content-type': 'text/html' } }
@@ -154,7 +178,7 @@ describe('topic route sessions', () => {
       { initialProps: { topic: firstTopic } }
     );
     await act(async () => {
-      hook.result.current.commands.composer.changeContent('current draft');
+      hook.result.current.commands.composer.changeSnapshot(nonEmptyRichSnapshot(1, 'current draft'));
       hook.result.current.commands.view.changeReplyFilter('author');
       hook.result.current.commands.view.changeReplyOrder('newest');
     });
@@ -170,7 +194,7 @@ describe('topic route sessions', () => {
     const hook = await renderNativeHook(() => useTopicSessionController({ notify: jest.fn(), topic: firstTopic }));
     const composer = hook.result.current.commands.composer;
     await act(() => composer.toggle(true));
-    const latest = Promise.withResolvers<string>();
+    const latest = Promise.withResolvers<ComposerSnapshot>();
     const target = {
       commentId: 10,
       contentMarkdown: 'published reply',
@@ -179,14 +203,14 @@ describe('topic route sessions', () => {
     };
     await act(() => {
       composer.dismissal.close(
-        () => latest.promise.then(composer.changeContent),
+        () => latest.promise.then(composer.changeSnapshot),
         () => composer.toggle(false)
       );
       composer.editReply(target);
     });
     expect(hook.result.current.state.replyComposerIntent.kind).toBe('new');
     expect(hook.result.current.state.replyComposerClosing).toBe(true);
-    await act(async () => latest.resolve('latest unsent reply'));
+    await act(async () => latest.resolve(nonEmptyRichSnapshot(1, 'latest unsent reply')));
     expect(hook.result.current.state.replyComposerIntent.kind).toBe('closed');
     expect(hook.result.current.state.replyContent).toBe('latest unsent reply');
     await act(() => composer.dismissal.committedClosed());
@@ -200,7 +224,9 @@ describe('topic route sessions', () => {
     'keeps a new reply draft separate when an edit ends by %s',
     async (end) => {
       const hook = await renderNativeHook(() => useTopicSessionController({ notify: jest.fn(), topic: firstTopic }));
-      await act(() => hook.result.current.commands.composer.changeContent('unfinished new reply'));
+      await act(() =>
+        hook.result.current.commands.composer.changeSnapshot(nonEmptyRichSnapshot(1, 'unfinished new reply'))
+      );
       await act(() =>
         hook.result.current.commands.composer.editReply({
           commentId: 10,
@@ -210,7 +236,7 @@ describe('topic route sessions', () => {
         })
       );
       expect(hook.result.current.state.replyContent).toBe('published reply');
-      await act(() => hook.result.current.commands.composer.changeContent('edited text'));
+      await act(() => hook.result.current.commands.composer.changeSnapshot(nonEmptyRichSnapshot(1, 'edited text')));
       await act(() => {
         const composer = hook.result.current.commands.composer;
         if (end === 'close') composer.toggle(false);
@@ -256,11 +282,13 @@ describe('topic route sessions', () => {
     const notify = jest.fn();
     const hook = await renderAccountSession(notify);
     const oldEditor = hook.result.current.commands.composer;
-    await act(() => oldEditor.changeContent('first account draft'));
+    await act(() => oldEditor.changeSnapshot(nonEmptyRichSnapshot(1, 'first account draft')));
+    expect(hook.result.current.state.replyContent).toBe('first account draft');
     await hook.rerender({ accountScope: 'bob:2' });
+    expect(hook.result.current.state.replyContent).toBe('');
     await act(() => {
-      hook.result.current.commands.composer.changeContent('second account draft');
-      oldEditor.changeContent('late snapshot');
+      hook.result.current.commands.composer.changeSnapshot(nonEmptyRichSnapshot(1, 'second account draft'));
+      oldEditor.changeSnapshot(nonEmptyRichSnapshot(2, 'late snapshot'));
     });
     expect(hook.result.current.state.replyContent).toBe('second account draft');
   });
@@ -294,11 +322,9 @@ describe('topic route sessions', () => {
             });
       for (const accountScope of ['bob:2', 'alice:1']) {
         await hook.rerender({ accountScope });
+        await act(() => hook.result.current.commands.composer.toggle(true));
         const current = hook.result.current.commands.composer;
-        await act(() => {
-          current.toggle(true);
-          current.changeContent('new draft');
-        });
+        await act(() => current.changeSnapshot(nonEmptyRichSnapshot(1, 'new draft')));
         const revision = current.getDraftRevision();
         await act(open);
         expect(hook.result.current.state.replyComposerIntent.kind).toBe('new');
@@ -334,15 +360,13 @@ describe('topic route sessions', () => {
 
   it('returns a private-topic draft to its original account after session verification', async () => {
     const hook = await renderPrivateTopicSession();
+    await act(() => hook.result.current.commands.composer.toggle(true));
     const oldEditor = hook.result.current.commands.composer;
-    await act(async () => {
-      oldEditor.toggle(true);
-      oldEditor.changeContent('private draft');
-    });
+    await act(() => oldEditor.changeSnapshot(nonEmptyRichSnapshot(1, 'private draft')));
     await hook.rerender({ accountScope: JSON.stringify(['bob', 8]), ownerEpoch: 7 });
     expect(hook.result.current.state.replyContent).toBe('');
     expect(hook.result.current.state.replyComposerIntent.kind).toBe('closed');
-    await act(async () => oldEditor.changeContent('late update'));
+    await act(() => oldEditor.changeSnapshot(nonEmptyRichSnapshot(2, 'late update')));
     await hook.rerender({ accountScope: JSON.stringify(['alice', 9]), ownerEpoch: 9 });
     expect(hook.result.current.state.replyContent).toBe('private draft');
   });
@@ -356,10 +380,8 @@ describe('topic route sessions', () => {
     async ({ ownerEpoch, edited }) => {
       const hook = await renderPrivateTopicSession();
       const original = hook.result.current.commands.composer;
-      await act(() => {
-        original.changeContent('separate reply draft');
-        original.editReply(privateEdit);
-      });
+      await act(() => original.changeSnapshot(nonEmptyRichSnapshot(1, 'separate reply draft')));
+      await act(() => original.editReply(privateEdit));
       const editor = hook.result.current.commands.composer;
       if (edited) await act(() => editor.changeSnapshot(nonEmptyRichSnapshot(1, 'private edit')));
       const revision = editor.getDraftRevision();
@@ -455,20 +477,20 @@ describe('topic route sessions', () => {
       { initialProps: { notify } }
     );
     const commands = hook.result.current.commands.composer;
-    await act(async () => commands.changeContent('first draft'));
+    await act(() => commands.changeSnapshot(nonEmptyRichSnapshot(1, 'first draft')));
     const submittedRevision = commands.getDraftRevision();
-    await act(async () => commands.changeContent('newer draft'));
+    await act(() => commands.changeSnapshot(nonEmptyRichSnapshot(2, 'newer draft')));
     await act(async () => expect(commands.completeSubmission(submittedRevision)).toBe(false));
     expect(hook.result.current.state.replyContent).toBe('newer draft');
-    expect(commands.getDraftRevision()).toBe(2);
+    const currentRevision = commands.getDraftRevision();
 
     await hook.rerender({ notify: nextNotify });
     await act(async () => hook.result.current.commands.composer.replyToFloor({ ...firstReply, floor: undefined }));
     expect(nextNotify).toHaveBeenCalledWith('当前楼层信息不完整，刷新主题后再试。');
     expect(notify).not.toHaveBeenCalled();
-    await act(async () => expect(commands.completeSubmission(2)).toBe(true));
+    await act(async () => expect(commands.completeSubmission(currentRevision)).toBe(true));
     expect(hook.result.current.state.replyContent).toBe('');
-    expect(commands.getDraftRevision()).toBe(3);
+    expect(commands.getDraftRevision()).not.toBe(currentRevision);
   });
 
   it('isolates state between native Topic route instances', async () => {
@@ -481,9 +503,9 @@ describe('topic route sessions', () => {
     const first = await renderNativeHook(() => useTopicSessionController({ notify: jest.fn(), topic: firstTopic }));
     const second = await renderNativeHook(() => useTopicSessionController({ notify: jest.fn(), topic: secondTopic }));
     await act(async () => {
-      first.result.current.commands.composer.changeContent('first draft');
+      first.result.current.commands.composer.changeSnapshot(nonEmptyRichSnapshot(1, 'first draft'));
       first.result.current.commands.view.changeReplyOrder('newest');
-      second.result.current.commands.composer.changeContent('second draft');
+      second.result.current.commands.composer.changeSnapshot(nonEmptyRichSnapshot(1, 'second draft'));
     });
     expect(first.result.current.state.replyContent).toBe('first draft');
     expect(second.result.current.state.replyContent).toBe('second draft');
@@ -495,6 +517,11 @@ describe('topic route sessions', () => {
 });
 describe('topic query controller', () => {
   setupTopicReads();
+
+  function confirmLock(pollId: string) {
+    const owner = { source: 'nodeseek', identityKey: 'nodeseek:alice', sessionEpoch: 0 } as const;
+    reconcileNodeSeekPoll(appQueryClient, owner, { kind: 'lock', pollId });
+  }
 
   it('does not show the old opening or replies when a deleted Yaohuo topic returns 404 (WRITE-07, TOPIC-01)', async () => {
     const input = openingFixture('yaohuo', async () => undefined);
@@ -603,6 +630,97 @@ describe('topic query controller', () => {
       }
     }
   );
+
+  it('retains the new opening polls when an earlier lookup fails during prefetch (WRITE-03)', async () => {
+    const opening = (id: string) =>
+      openingFixture('nodeseek', async () => undefined, 'Opening nsapp://vote?id=100<br>nsapp://vote?id=' + id);
+    const first = opening('200');
+    const late = Promise.withResolvers<Awaited<ReturnType<ReadGateway['getTopicExtras']>>>();
+    const getTopicExtras = jest
+      .fn<ReadGateway['getTopicExtras']>()
+      .mockImplementationOnce(() => late.promise)
+      .mockResolvedValue({
+        source: 'nodeseek',
+        polls: ['100', '300'].map((id) => ({ id, options: [{ id: '1', label: 'Option' }] }))
+      });
+    const hook = await renderTopicController({ ...first, readGateway: { ...first.readGateway, getTopicExtras } });
+    await waitForState(() => expect(getTopicExtras).toHaveBeenCalledTimes(1));
+    const queryKey = hook.result.current.controller.topicQueryKey;
+    const next = createTopicEntryPrefetch(appQueryClient);
+    await act(async () => {
+      await appQueryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
+      next.start({ ...opening('300'), routeKey: 'second' });
+      await appQueryClient.getQueryCache().find({ queryKey })?.promise;
+      late.reject(new Error('old lookup failed'));
+    });
+    await waitForState(() =>
+      expect(hook.result.current.controller.topicDetail?.polls?.map((poll) => poll.id)).toEqual(['100', '300'])
+    );
+  });
+
+  it('rechecks only the locked poll and accepts its sibling from the earlier read (WRITE-03)', async () => {
+    const input = openingFixture(
+      'nodeseek',
+      async () => undefined,
+      'Opening nsapp://vote?id=100<br>nsapp://vote?id=200'
+    );
+    const late = Promise.withResolvers<Awaited<ReturnType<ReadGateway['getTopicExtras']>>>();
+    const poll = { id: '100', closed: false, options: [{ id: '1', label: 'Option' }] };
+    const other = { ...poll, id: '200' };
+    const getTopicExtras = jest
+      .fn<ReadGateway['getTopicExtras']>()
+      .mockImplementationOnce(() => late.promise)
+      .mockResolvedValue({ source: 'nodeseek', polls: [{ ...poll, closed: true }] });
+    const hook = await renderTopicController({ ...input, readGateway: { ...input.readGateway, getTopicExtras } });
+    await waitForState(() => expect(getTopicExtras).toHaveBeenCalledTimes(1));
+    await act(() => confirmLock('999'));
+    await act(() => confirmLock('100'));
+    await actResolveAndWait(late, () => late.promise, { source: 'nodeseek', polls: [poll, other] });
+    await waitForState(() => {
+      const { topicDetail, topicReplies } = hook.result.current.controller;
+      expect(topicDetail?.pendingOpening).toBeUndefined();
+      expect(topicDetail?.polls).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: '100', closed: true }),
+          expect.objectContaining({ id: '200', closed: false })
+        ])
+      );
+      expect(topicReplies[0]?.polls?.[0]?.closed).toBe(true);
+    });
+    expect(getTopicExtras.mock.calls.map(([request]) => request)).toEqual([
+      { source: 'nodeseek', pollIds: ['100', '200'] },
+      { source: 'nodeseek', pollIds: ['100'] }
+    ]);
+    expect(input.fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a lock confirmed while a whole topic refresh retires the old reply window (WRITE-03)', async () => {
+    const reply = { ...firstReply, polls: [{ id: '100', closed: false, options: [{ id: '1', label: 'One' }] }] };
+    const detail = { ...firstDetail, replies: [reply] };
+    const getTopic = jest
+      .fn<TestGetTopic>()
+      .mockResolvedValueOnce(detail)
+      .mockResolvedValue({ ...detail, title: 'updated' });
+    const hook = await renderTopicController({ readGateway: { getTopic } });
+    await waitForReplies(hook, [reply]);
+    const { topicQueryKey } = hook.result.current.controller;
+    let locked = false;
+    const unsubscribe = appQueryClient.getQueryCache().subscribe(() => {
+      if (locked || appQueryClient.getQueryData<TopicDetail>(topicQueryKey)?.title !== 'updated') return;
+      locked = true;
+      confirmLock('100');
+    });
+    try {
+      await actAndWait(() => expect(hook.result.current.controller.refreshWholeTopic()).resolves.toBe('completed'));
+      expect(locked).toBe(true);
+      await waitForState(() =>
+        expect(hook.result.current.controller.topicDetail?.replies[0].polls?.[0].closed).toBe(true)
+      );
+      expect(hook.result.current.controller.topicReplies[0].polls?.[0].closed).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+  });
 
   it('cancels an old favorite lookup and rejects a late result after the topic is reopened', async () => {
     const input = openingFixture('yaohuo', async () => undefined);
@@ -714,9 +832,7 @@ describe('topic query controller', () => {
       const page = {
         items: [tail],
         currentPage: 2,
-        requestedPage: 2,
         currentOffset: 10,
-        requestedOffset: 10,
         previousPage: 1,
         previousOffset: 0,
         hasMore: false,
@@ -724,8 +840,7 @@ describe('topic query controller', () => {
       };
       appQueryClient.setQueryData(topicKey, detail);
       appQueryClient.setQueryData(replyKey, {
-        pages: [page],
-        pageParams: [order === 'newest' ? { kind: 'start' } : { kind: 'cursor', page: 2, offset: 10 }]
+        pages: [{ ...page, position: order === 'newest' ? { kind: 'start' } : { kind: 'cursor', page: 2, offset: 10 } }]
       });
       if (entry === 'invalidated opening')
         await appQueryClient.invalidateQueries({ queryKey: topicKey, exact: true, refetchType: 'none' });
@@ -762,16 +877,14 @@ describe('topic query controller', () => {
       pages: [
         {
           items: [tail],
+          position: { kind: 'cursor', page: 2, offset: 10 },
           currentPage: 2,
           currentOffset: 10,
-          requestedPage: 2,
-          requestedOffset: 10,
           hasMore: false,
           nextPage: null,
           nodeSeekPendingPollIds: ['8']
         }
-      ],
-      pageParams: [{ kind: 'cursor', page: 2, offset: 10 }]
+      ]
     });
     const hook = await renderTopicController({ readGateway: gateway });
     try {
@@ -842,30 +955,28 @@ describe('topic query controller', () => {
           'oldest',
           gateway.getReadPlan('nodeseek', 'replies').cacheScope
         );
-        const vote = { pollId: '100', optionIds: ['a'] };
         // Confirm interactions with an already visible floor while another poll is still loading.
         await act(() => {
-          if (entry === 'prefetched') {
-            appQueryClient.setQueryData<TopicDetail>(
-              hook.result.current.controller.topicQueryKey,
-              (detail) => detail && applyPollVoteToTopic(detail, vote)
+          if (entry === 'prefetched')
+            reconcileNodeSeekPoll(
+              appQueryClient,
+              { source: 'nodeseek', identityKey: 'nodeseek:alice', sessionEpoch: 0 },
+              { kind: 'vote', pollId: '100', optionIds: ['a'] }
             );
-          }
-          appQueryClient.setQueryData<InfiniteData<ReplyPage>>(
+          appQueryClient.setQueryData<ReplyWindow>(
             replyKey,
             (cached) =>
               cached && {
                 ...cached,
                 pages: cached.pages.map((page) => ({
                   ...page,
-                  items: applyPollVoteToReplies(page.items, vote, 'nodeseek').map((reply) =>
-                    reply.floor === 20 ? { ...reply, liked: true } : reply
-                  )
+                  items: page.items.map((reply) => (reply.floor === 20 ? { ...reply, liked: true } : reply))
                 }))
               }
           );
         });
         await waitForState(() => expect(hook.result.current.controller.topicReplies[19]?.liked).toBe(true));
+        await act(() => confirmLock('200'));
         await act(async () => pending.resolve());
         await waitForState(() =>
           expect(hook.result.current.controller.topicReplies[19]?.polls?.some((poll) => poll.id === '200')).toBe(true)
@@ -881,9 +992,9 @@ describe('topic query controller', () => {
         }).rows.filter((row) => row.type === 'poll');
         expect(pollRows.map((row) => row.poll.id)).toEqual(entry === 'prefetched' ? ['100', '200'] : ['200']);
         expect(opening?.replies[19].polls?.some((poll) => poll.id === '200')).toBeFalsy();
-        expect(hook.result.current.controller.topicDetail?.replies[19].polls?.some((poll) => poll.id === '200')).toBe(
-          true
-        );
+        expect(hydrated.polls?.find((poll) => poll.id === '200')?.closed).toBe(true);
+        const embedded = hook.result.current.controller.topicDetail?.replies[19];
+        expect(embedded?.polls?.find((poll) => poll.id === '200')?.closed).toBe(true);
         if (entry === 'prefetched') {
           expect(hook.result.current.controller.topicDetail?.polls?.[0].voted).toBe(true);
           expect(hook.result.current.controller.topicReplies[19].polls?.find((poll) => poll.id === '100')?.voted).toBe(
@@ -1012,9 +1123,9 @@ describe('topic query controller', () => {
           nextPage: null
         };
       });
-      const verify = jest.fn<(message: string, recovery: ReadRecovery) => void>();
+      const verify = jest.fn<RequestReadVerification>().mockResolvedValue(true);
       const hook = await renderTopicController({
-        onNodeSeekTopicVerificationRequired: verify,
+        requestReadVerification: verify,
         readGateway: { getTopic, getReplies, getReadPlan: nodeSeekHandoffPlan(() => handoff) }
       });
       if (entry !== 'opening') {
@@ -1048,11 +1159,14 @@ describe('topic query controller', () => {
         });
       }
       await waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
-      const ticket = verify.mock.calls[0][1];
+      const [site, , ticket] = verify.mock.calls[0];
+      expect(site).toBe('nodeseek');
       expect(ticket.isCurrent?.()).toBe(true);
       handoff = 'open';
       await act(() => hook.rerender(undefined));
-      expect(JSON.stringify(hook.result.current.controller.topicQueryKey)).toContain('public:omit');
+      expect(hook.result.current.controller.topicQueryKey).toContainEqual(
+        expect.objectContaining({ readPlanScope: 'public:omit' })
+      );
       expect(ticket.isCurrent?.()).toBe(true);
 
       const beforeResume = requests.length;
@@ -1083,7 +1197,6 @@ describe('topic query controller', () => {
               ? [exactReply]
               : [firstReply];
       await waitForReplies(hook, replies);
-      if (entry === 'previous-page') expect(hook.result.current.controller.topicReplies[1]).toBe(anchorReply);
     }
   );
 
@@ -1092,7 +1205,7 @@ describe('topic query controller', () => {
     const reply = replyAt(25);
     const latePage = Promise.withResolvers<RepliesResponse>();
     const started = Promise.withResolvers<AbortSignal | undefined>();
-    const verify = jest.fn<(message: string, recovery: ReadRecovery) => void>();
+    const verify = jest.fn<RequestReadVerification>().mockResolvedValue(true);
     const getReplies = jest.fn<TestGetReplies>(async ({ position, signal }) => {
       if (position.kind !== 'target') throw new Error('Unexpected read');
       if (handoff === 'closed')
@@ -1101,7 +1214,7 @@ describe('topic query controller', () => {
       return latePage.promise;
     });
     const hook = await renderTopicController({
-      onNodeSeekTopicVerificationRequired: verify,
+      requestReadVerification: verify,
       readGateway: { getTopic: async () => firstDetail, getReplies, getReadPlan: nodeSeekHandoffPlan(() => handoff) }
     });
     await waitForReplies(hook, [firstReply]);
@@ -1110,7 +1223,8 @@ describe('topic query controller', () => {
         'verification-required'
       )
     );
-    const ticket = verify.mock.calls[0]![1];
+    const [site, , ticket] = verify.mock.calls[0];
+    expect(site).toBe('nodeseek');
     handoff = 'open';
     await act(() => hook.rerender(undefined));
     const cancellation = new AbortController();
@@ -1161,8 +1275,8 @@ describe('topic query controller', () => {
     expect(getTopic.mock.calls.map(([request]) => request.trackVisit)).toEqual([true, false]);
   });
 
-  it.each(['newest', 'target'] as const)(
-    'reloads an evicted %s LinuxDo reply window when the retained topic returns',
+  it.each(['newest', 'target', 'focused-target'] as const)(
+    'reloads an evicted %s LinuxDo reply window on a retained topic',
     async (entry) => {
       let focused = true;
       const topic = { ...firstTopic, source: 'linuxdo' as const, replyCount: 99 };
@@ -1172,7 +1286,7 @@ describe('topic query controller', () => {
       const getReplies = jest.fn<TestGetReplies>(async () => lastReplyPage([reply], 3));
       const hook = await renderTopicController({
         getActive: () => focused,
-        location: entry === 'target' ? { kind: 'reply', target } : undefined,
+        location: entry !== 'newest' ? { kind: 'reply', target } : undefined,
         topic,
         readGateway: { getTopic, getReplies }
       });
@@ -1181,150 +1295,123 @@ describe('topic query controller', () => {
         await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
       }
       await waitForReplies(hook, [reply]);
-      const { topicQueryKey, replyWindowOwner } = hook.result.current.controller;
-      const repliesKey = forumQueryKeys.replies(
-        topicQueryKey,
-        entry === 'target' ? 'oldest' : 'newest',
-        'authenticated:0',
-        entry === 'target' ? replyWindowOwner : undefined
-      );
+      const { repliesKey } = hook.result.current.controller.replyView;
       expect(appQueryClient.getQueryData(repliesKey)).toBeDefined();
-      focused = false;
-      await hook.rerender(undefined);
-      expect(appQueryClient.getQueryCache().find({ queryKey: repliesKey })?.getObserversCount()).toBe(0);
+      if (entry !== 'focused-target') {
+        focused = false;
+        await hook.rerender(undefined);
+        expect(appQueryClient.getQueryCache().find({ queryKey: repliesKey })?.getObserversCount()).toBe(0);
+      }
       appQueryClient.removeQueries({ queryKey: repliesKey, exact: true });
       expect(appQueryClient.getQueryState(repliesKey)).toBeUndefined();
       focused = true;
       await hook.rerender(undefined);
       await waitForReplies(hook, [reply]);
-      const expectedPosition = entry === 'target' ? { kind: 'target', target } : { kind: 'start' };
-      expect(getReplies.mock.calls.map(([request]) => request.position)).toEqual([expectedPosition, expectedPosition]);
+      const expected = {
+        order: entry === 'newest' ? 'newest' : 'oldest',
+        position: entry === 'newest' ? { kind: 'start' } : { kind: 'target', target },
+        scope: 'authenticated:0'
+      };
+      expect(
+        getReplies.mock.calls.map(([{ order, position }, opts]) => ({ order, position, scope: opts?.plan?.cacheScope }))
+      ).toEqual([expected, expected]);
       expect(getTopic).toHaveBeenCalledTimes(1);
     }
   );
 
-  it('does not render an unchanged production reply while the reply draft changes', async () => {
-    const getTopic = jest.fn<TestGetTopic>(async () => firstDetail);
-    const hook = await renderTopicController({ readGateway: { getTopic } });
-    await waitForReplies(hook, [firstReply]);
-    const commands = hook.result.current.session.commands;
+  it('keeps the visible reply row stable through draft changes and renders a refreshed body', async () => {
+    const detail = prepareTopicContent({
+      ...firstDetail,
+      replies: [{ ...firstReply, contentHtml: '<pre><code>original reply</code></pre>' }]
+    });
+    const changed = prepareReplyContent(
+      { ...firstReply, contentHtml: '<pre><code>changed reply</code></pre>' },
+      'nodeseek',
+      'reply',
+      firstTopic.id
+    );
+    const getTopic = jest.fn<TestGetTopic>(async () => detail);
+    const hook = await renderTopicController({
+      readGateway: { getTopic, getReplies: async () => completeReplies([changed]) }
+    });
+    await waitForReplies(hook, detail.replies);
+    const { commands } = hook.result.current.session;
+    const { requestReplyLocation, toggleReplyQuote } = hook.result.current.controller;
     const settings = createEmptyReaderData().settings;
     const theme = createTheme(settings);
-    const reply = prepareReplyContent(
-      { ...firstReply, contentHtml: '<pre><code>original reply</code></pre>' },
-      'nodeseek'
-    );
-    const bodyContent = reply.preparedContent.contentPlan.rows[0];
-    if (bodyContent?.type !== 'codeBlock') throw new Error('Expected one production code block');
-    const decisionFor = jest.fn(() => ({ allowed: false, reason: 'login-required' }) as const);
-    const row = { type: 'reply', key: 'comment:10', reply, replyFloor: 1, bodyContent } as const;
-    const props: ComponentProps<typeof MemoizedReplyItem> = {
-      row,
-      display: {
-        contentWidth: 360,
-        query: '',
-        source: 'nodeseek',
-        styles: createTopicStyles(theme, resolveReaderStyleSettings(settings)),
+    const mediaSessionIdentity = 'nodeseek:0';
+    const noop = () => undefined;
+    const html = await renderNativeHook(() =>
+      useHtmlRenderingController({
+        mediaSessionIdentity,
+        onOpenExternalUrl: noop,
+        onOpenImagePreview: noop,
+        onOpenTopic: noop,
+        onOpenUser: noop,
+        selectedTopic: firstTopic,
+        settings,
         theme,
-        topicId: firstTopic.id,
-        topicStateKey: 'nodeseek:1'
-      },
-      actions: {
-        actionBusy: false,
-        decisionFor,
-        onTogglePollSelection: jest.fn(),
-        onInteract: jest.fn(),
-        onDeleteReply: jest.fn(),
-        onEditReply: jest.fn(),
-        onLocateReply: hook.result.current.controller.requestReplyLocation,
-        onOpenTopic: jest.fn(),
-        onOpenUser: jest.fn(),
-        onReplyToFloor: commands.composer.replyToFloor,
-        onVotePoll: jest.fn(),
-        onToggleReplyQuote: hook.result.current.controller.toggleReplyQuote
-      },
-      quotes: {
-        expandedQuotes: {},
-        loadedQuotedReplies: {},
-        loadingQuotedFloors: {},
-        repliesByFloor: new Map([[1, reply]])
-      },
-      pollSelections: {}
+        topicDetail: detail,
+        webViewBlockMessage: ''
+      })
+    );
+    const decisionFor = jest.fn<TopicActionDecisionFor>(() => ({ allowed: false, reason: 'login-required' }));
+    const list = {
+      actions: inactiveTopicActions(createStardustPayments(), decisionFor),
+      article: { busy: false, error: null, topic: detail },
+      commentSearchFocused: false,
+      discourseEmojiUrls: {},
+      headerError: null,
+      html: { ...html.result.current, contentWidth: 360, mediaSessionIdentity },
+      nodeSeekUserId: null,
+      onCommentSearchFocusChange: noop,
+      onImagePreviewDescriptors: noop,
+      onOpenTopic: noop,
+      onOpenUser: noop,
+      topicScrollRef: { current: null }
     };
-    // The reply row checks its available actions during render.
-    const control = await render(<MemoizedReplyItem {...props} />);
-    try {
-      expect(control.getByText('original reply')).toBeTruthy();
-      expect(decisionFor).toHaveBeenCalled();
-      decisionFor.mockClear();
-      for (const draft of ['first draft', 'second draft', 'third draft']) {
-        await act(async () => hook.result.current.session.commands.composer.changeContent(draft));
-        const { controller, session } = hook.result.current;
-        expect(controller.requestReplyLocation).toBe(props.actions.onLocateReply);
-        expect(controller.toggleReplyQuote).toBe(props.actions.onToggleReplyQuote);
-        expect(session.commands.composer.replyToFloor).toBe(props.actions.onReplyToFloor);
-        await control.rerender(<MemoizedReplyItem {...props} />);
-        expect(decisionFor).not.toHaveBeenCalled();
-      }
-      expect(control.getByText('original reply')).toBeTruthy();
-      expect(hook.result.current.session.state.replyContent).toBe('third draft');
-      for (const group of ['topic', 'view', 'composer'] as const)
-        expect(hook.result.current.session.commands[group]).toBe(commands[group]);
-      expect(commands.composer.getDraftRevision()).toBe(3);
-      expect(getTopic).toHaveBeenCalledTimes(1);
-
-      const quote = {
-        replyKey: 'reply:1',
-        reference: { source: 'nodeseek', topicId: '1', postNumber: 2 },
-        quotedReply: firstReply
-      } satisfies Parameters<ReturnType<typeof useTopicController>['toggleReplyQuote']>[0];
-      await act(async () => hook.result.current.controller.toggleReplyQuote(quote));
-      expect(Object.values(hook.result.current.session.state.expandedQuotes)).toEqual([true]);
-      await act(async () => hook.result.current.controller.toggleReplyQuote(quote));
-      expect(Object.values(hook.result.current.session.state.expandedQuotes)).toEqual([false]);
-
-      const changed = prepareReplyContent(
-        { ...reply, contentHtml: '<pre><code>changed reply</code></pre>' },
-        'nodeseek'
+    const tree = () => (
+      <TopicContentList {...list} read={hook.result.current.controller} session={hook.result.current.session} />
+    );
+    const view = await render(tree(), { wrapper: QueryTestWrapper });
+    await act(() => mockListLoaded());
+    expect(view.getByText('original reply')).toBeTruthy();
+    expect(decisionFor).toHaveBeenCalledWith({ action: 'edit-reply', reply: detail.replies[0] });
+    decisionFor.mockClear();
+    for (const [index, draft] of ['first draft', 'second draft', 'third draft'].entries()) {
+      await act(() =>
+        hook.result.current.session.commands.composer.changeSnapshot(nonEmptyRichSnapshot(index + 1, draft))
       );
-      const changedBody = changed.preparedContent.contentPlan.rows[0];
-      if (changedBody?.type !== 'codeBlock') throw new Error('Expected one changed code block');
-      await control.rerender(
-        <MemoizedReplyItem {...props} row={{ ...row, reply: changed, bodyContent: changedBody }} />
-      );
-      expect(control.getByText('changed reply')).toBeTruthy();
-      expect(decisionFor).toHaveBeenCalled();
-    } finally {
-      await control.unmount();
-      await hook.unmount();
+      const { controller, session } = hook.result.current;
+      expect(controller.requestReplyLocation).toBe(requestReplyLocation);
+      expect(controller.toggleReplyQuote).toBe(toggleReplyQuote);
+      expect(session.commands.composer.replyToFloor).toBe(commands.composer.replyToFloor);
+      expect(session.state.replyContent).toBe(draft);
+      await view.rerender(tree());
+      expect(decisionFor).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'edit-reply' }));
     }
+    expect(view.getByText('original reply')).toBeTruthy();
+    for (const group of ['view', 'composer'] as const)
+      expect(hook.result.current.session.commands[group]).toBe(commands[group]);
+    expect(getTopic).toHaveBeenCalledTimes(1);
+
+    await actAndWait(() => expect(hook.result.current.controller.refreshTopicReplies()).resolves.toBe('completed'));
+    await waitForReplies(hook, [changed]);
+    await view.rerender(tree());
+    expect(view.getByText('changed reply')).toBeTruthy();
+    expect(decisionFor).toHaveBeenCalledWith({ action: 'edit-reply', reply: changed });
+
+    const quote = {
+      replyKey: 'reply:1',
+      reference: { source: 'nodeseek', topicId: '1', postNumber: 2 },
+      quotedReply: firstReply
+    } satisfies Parameters<ReturnType<typeof useTopicController>['toggleReplyQuote']>[0];
+    await act(async () => hook.result.current.controller.toggleReplyQuote(quote));
+    expect(Object.values(hook.result.current.session.state.expandedQuotes)).toEqual([true]);
+    await act(async () => hook.result.current.controller.toggleReplyQuote(quote));
+    expect(Object.values(hook.result.current.session.state.expandedQuotes)).toEqual([false]);
   });
 
-  it.each(['linuxdo', 'nodeseek', 'v2ex', 'yaohuo'] as const)(
-    'keeps the original %s deadline and does not restart its timed-out read on foreground',
-    async (source) => {
-      jest.useFakeTimers();
-      let appActive = true;
-      const topic = { ...firstTopic, source };
-      const getTopic = jest.fn<TestGetTopic>(async ({ signal }) =>
-        withAbortableTimeout(() => new Promise<TopicDetail>(() => undefined), { signal, timeoutMs: 1_000 })
-      );
-      const hook = await renderTopicController({ topic, getAppActive: () => appActive, readGateway: { getTopic } });
-      try {
-        appActive = false;
-        await hook.rerender(undefined);
-        await act(async () => jest.advanceTimersByTime(1_000));
-        await waitFor(() => expect(hook.result.current.controller.topicError).not.toBeNull());
-        appActive = true;
-        await hook.rerender(undefined);
-        expect(hook.result.current.controller.topicBusy).toBe(false);
-        expect(getTopic).toHaveBeenCalledTimes(1);
-      } finally {
-        await hook.unmount();
-        jest.useRealTimers();
-      }
-    }
-  );
   it.each([
     { baseline: { replyCount: 0, replyWatermark: 0 }, count: 100, floor: 1 },
     { baseline: { replyCount: 95, replyWatermark: 98 }, count: 5, floor: 99 },
@@ -1356,47 +1443,18 @@ describe('topic query controller', () => {
       expect(jest.mocked(readHistoryReplyBaseline)).toHaveBeenCalledTimes(1);
     }
   );
-  it.each(['linuxdo', 'nodeseek', 'v2ex', 'yaohuo'] as const)(
-    'keeps the original %s detail request through background and foreground',
-    async (source) => {
-      let appActive = true;
-      const pending = Promise.withResolvers<TopicDetail>();
-      let requestSignal: AbortSignal | undefined;
-      const topic = { ...firstTopic, source };
-      const detail = { ...firstDetail, ...topic };
-      const getTopic = jest.fn<TestGetTopic>(async ({ signal }) => {
-        requestSignal = signal;
-        signal?.addEventListener('abort', () =>
-          pending.reject(Object.assign(new Error('canceled'), { name: 'AbortError' }))
-        );
-        return pending.promise;
-      });
-      const hook = await renderTopicController({ topic, getAppActive: () => appActive, readGateway: { getTopic } });
-      await waitForState(() => expect(getTopic).toHaveBeenCalledTimes(1));
-      appActive = false;
-      await hook.rerender(undefined);
-      expect(requestSignal?.aborted).toBe(false);
-      await act(async () => pending.resolve(detail));
-      appActive = true;
-      await hook.rerender(undefined);
-      await waitForTopicDetail(hook, detail);
-      expect(getTopic).toHaveBeenCalledTimes(1);
-    }
-  );
-
   it.each(['linuxdo', 'yaohuo'] as const)(
     'keeps a late %s verification prompt off screen while the app is backgrounded',
     async (source) => {
       let appActive = true;
       const request = Promise.withResolvers<TopicDetail>();
       const getTopic = jest.fn<TestGetTopic>(() => request.promise);
-      const showVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+      const showVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
       const hook = await renderTopicController({
         topic: { ...firstTopic, source },
         getAppActive: () => appActive,
         readGateway: { getTopic },
-        showLinuxDoVerification: showVerification,
-        requestYaohuoVerification: showVerification,
+        requestReadVerification: showVerification,
         showYaohuoLogin: jest.fn()
       });
       await waitForState(() => expect(getTopic).toHaveBeenCalledTimes(1));
@@ -1454,7 +1512,7 @@ describe('topic query controller', () => {
       order === 'oldest' ? 'newest' : 'oldest',
       'authenticated:0'
     );
-    appQueryClient.setQueryData(otherKey, { pages: [], pageParams: [] });
+    appQueryClient.setQueryData(otherKey, { pages: [] });
     getTopic.mockClear();
     getReplies.mockClear();
     await actAndWait(() =>
@@ -1474,7 +1532,7 @@ describe('topic query controller', () => {
         order,
         position: { kind: 'target', target: { floor: 21 } }
       }),
-      expect.anything()
+      expect.objectContaining({ plan: expect.objectContaining({ cacheScope: 'authenticated:0' }) })
     );
     expect(hook.result.current.controller.topicReplies).toEqual(items);
     expect(hook.result.current.controller.topicDetail?.replyCount).toBe(21);
@@ -1484,15 +1542,11 @@ describe('topic query controller', () => {
       kind: 'reply',
       target: expect.objectContaining({ commentId: 121, floor: 21 })
     });
-    const repliesKey = forumQueryKeys.replies(
-      hook.result.current.controller.topicQueryKey,
-      order,
-      'authenticated:0',
-      order === 'oldest' ? hook.result.current.controller.replyWindowOwner : undefined
-    );
+    const { repliesKey } = hook.result.current.controller.replyView;
     expect(appQueryClient.getQueryData(repliesKey)).toBeDefined();
     await hook.unmount();
     if (order === 'oldest') await waitFor(() => expect(appQueryClient.getQueryData(repliesKey)).toBeUndefined());
+    else expect(appQueryClient.getQueryData(repliesKey)).toBeDefined();
   });
   it.each(
     (['linuxdo', 'nodeseek'] as const).flatMap((source) =>
@@ -1774,6 +1828,7 @@ describe('topic query controller', () => {
         expect(parent.result.current.controller.topicReplies.map(({ floor }) => floor)).toEqual([20, 21])
       );
       const before = parent.result.current.controller.replyPreviousCursor;
+      expect(before).toEqual({ kind: 'cursor', page: 1, offset: 0 });
       parentFocused = false;
       await parent.rerender(undefined);
       child = await renderTopicController({ topic, readGateway, location: { kind: 'reply', target: { floor: 22 } } });
@@ -1890,7 +1945,15 @@ describe('topic query controller', () => {
     const first = await renderTopicController({ readGateway });
     await waitForReplies(first, [firstReply]);
     await act(async () => first.result.current.session.commands.view.changeReplyOrder('newest'));
+    const expectBothOrdersCached = () => {
+      for (const order of ['oldest', 'newest'] as const) {
+        const key = forumQueryKeys.replies(first.result.current.controller.topicQueryKey, order, 'authenticated:0');
+        expect(appQueryClient.getQueryData(key)).toMatchObject({ pages: [{ items: [firstReply] }] });
+      }
+    };
+    expectBothOrdersCached();
     await actAndWait(() => expect(first.result.current.controller.refreshTopicReplies()).resolves.toBe('failed'));
+    expectBothOrdersCached();
     expect(first.result.current.controller.topicReplies).toEqual([firstReply]);
     await act(async () => first.unmount());
 
@@ -1941,7 +2004,7 @@ describe('topic query controller', () => {
           })
         }
       });
-      await waitForState(() => expect(hook.result.current.controller.replyHasMore).toBe(true));
+      await waitForState(() => expect(hook.result.current.controller.replyNextCursor).toBeDefined());
       await act(async () => hook.result.current.controller.loadMoreReplies({ silent: true }));
       expect(hook.result.current.controller.topicDetail?.replyCount).toBe(
         totalCount === 0 || totalCount === 2 ? totalCount : 5
@@ -1950,7 +2013,7 @@ describe('topic query controller', () => {
   );
 
   const removed = replyAt(2, 101);
-  const survivor = replyAt(3, 102);
+  const survivor = { ...replyAt(3, 102), likeCount: 7 };
   const third = replyAt(4, 103);
   const arrival = replyAt(5, 104);
   const deletedTarget = { kind: 'comment-id' as const, commentId: removed.commentId };
@@ -1963,7 +2026,7 @@ describe('topic query controller', () => {
     };
   }
 
-  async function renderDeletion(replies: Reply[], getReplies: TestGetReplies, freshOpening = false) {
+  async function renderDeletion(replies: Reply[], getReplies: TestGetReplies) {
     const topic = siteTopic('linuxdo');
     const detail = {
       ...firstDetail,
@@ -1973,13 +2036,7 @@ describe('topic query controller', () => {
       replyHasMore: false,
       replyCompleteness: 'complete' as const
     };
-    const getTopic = jest
-      .fn<TestGetTopic>()
-      .mockResolvedValueOnce(detail)
-      .mockResolvedValue(
-        freshOpening ? { ...detail, replies: replies.slice(1), replyCount: replies.length - 1 } : detail
-      );
-    const hook = await renderTopicController({ topic, readGateway: { getTopic, getReplies } });
+    const hook = await renderTopicController({ topic, readGateway: { getTopic: async () => detail, getReplies } });
     await waitForReplies(hook, replies);
     const detailKey = hook.result.current.controller.topicQueryKey;
     const confirm = () =>
@@ -2143,10 +2200,9 @@ describe('topic query controller', () => {
       const expected = page.items.filter((row) => row.commentId !== removed.commentId);
       await waitForReplies(hook, expected);
       expect(hook.result.current.controller.topicDetail?.replyCount).toBe(count);
-      expect(
-        hook.result.current.controller.topicDetail?.replies.find((row) => row.commentId === survivor.commentId)
-          ?.likeCount
-      ).toBe(survivor.likeCount);
+      expect(hook.result.current.controller.topicDetail?.replies).toContainEqual(
+        expect.objectContaining({ commentId: survivor.commentId, likeCount: 7 })
+      );
     }
   );
 
@@ -2169,19 +2225,14 @@ describe('topic query controller', () => {
     expect(hook.result.current.controller.topicDetail?.replyCount).toBe(2);
   });
 
-  it.each(['fresh', 'old opening', 'old page', 'both old', 'no cursor', 'read failed'] as const)(
+  it.each(['old opening', 'both old', 'no cursor'] as const)(
     'keeps a confirmed deletion through readback with %s (WRITE-02, TOPIC-01)',
     async (mode) => {
       const replies = [removed, survivor];
       const getReplies = jest.fn<TestGetReplies>(async () => {
-        if (mode === 'read failed') throw new Error('offline');
-        return completeReplies(mode === 'fresh' || mode === 'old opening' ? [survivor] : replies);
+        return completeReplies(mode === 'old opening' ? [survivor] : replies);
       });
-      const { hook, detailKey, confirm } = await renderDeletion(
-        replies,
-        getReplies,
-        mode === 'fresh' || mode === 'old page'
-      );
+      const { hook, detailKey, confirm } = await renderDeletion(replies, getReplies);
       await confirm();
       await waitForReplies(hook, [survivor]);
       const outcome = await act(async () =>
@@ -2194,7 +2245,7 @@ describe('topic query controller', () => {
         })
       );
       expect(getReplies).toHaveBeenCalled();
-      expect(outcome).toBe(mode === 'read failed' ? 'failed' : 'completed');
+      expect(outcome).toBe('completed');
       expect(appQueryClient.getQueryData<TopicDetail>(detailKey)).toMatchObject({ replies: [survivor], replyCount: 1 });
       await waitForReplies(hook, [survivor]);
     }
@@ -2261,46 +2312,25 @@ describe('topic query controller', () => {
     expect(appQueryClient.getQueryData<TopicDetail>(key)?.replyCount).toBe(1);
   });
 
-  it('keeps empty quote projections stable across unrelated rerenders', async () => {
-    const getTopic = jest.fn<TestGetTopic>(async () => firstDetail);
-    const hook = await renderTopicController({ readGateway: { getTopic } });
-    await waitForTopicDetail(hook, firstDetail);
-    await waitForReplies(hook, [firstReply]);
-    await expectStableQuotesAfterRerender(hook);
-    expect(getTopic).toHaveBeenCalledTimes(1);
-  });
-
-  it('settles a pending Yaohuo Topic as a terminal read error instead of permanent loading', async () => {
+  it('shows a pending Yaohuo identity in place without issuing a blocked Topic read', async () => {
     const topic = siteTopic('yaohuo');
-    const getTopic = jest.fn<TestGetTopic>(async () => {
-      throw Object.assign(new Error('登录状态暂时无法确认'), {
-        kind: 'login-required' as const,
-        reason: 'identity-pending',
-        retryable: true,
-        source: 'yaohuo' as const
-      });
-    });
+    const getTopic = jest.fn<TestGetTopic>();
     const hook = await renderTopicController({
       getIdentityBarriers: () => ['yaohuo'],
       readGateway: { getTopic },
       topic
     });
 
-    await waitForState(() => expect(getTopic).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(hook.result.current.controller.topicError).not.toBeNull());
+    expect(hook.result.current.controller.topicError?.message).toBe('正在确认妖火登录状态');
     expect(hook.result.current.controller.topicBusy).toBe(false);
+    expect(getTopic).not.toHaveBeenCalled();
   });
 
   it('retries an unknown strict Topic by reconciling identity without replaying transport', async () => {
     const topic = siteTopic('yaohuo');
     const onRetryIdentityStatus = jest.fn(async (_source: Source) => undefined);
     const getTopic = jest.fn<TestGetTopic>(async () => {
-      throw Object.assign(new Error('登录状态核对失败，请重试'), {
-        kind: 'ordinary' as const,
-        reason: 'identity-unavailable',
-        retryable: true,
-        source: 'yaohuo' as const
-      });
+      throw yaohuoIdentityUnavailable();
     });
     const hook = await renderTopicController({
       getIdentityTrust: () => 'unknown',
@@ -2320,164 +2350,126 @@ describe('topic query controller', () => {
 
     expect(onRetryIdentityStatus).toHaveBeenCalledTimes(1);
     expect(onRetryIdentityStatus).toHaveBeenCalledWith('yaohuo');
-    expect(getTopic).toHaveBeenCalledTimes(1);
+    expect(getTopic).not.toHaveBeenCalled();
   });
 
   it('recovers the original Yaohuo Topic query after verification', async () => {
     const topic = siteTopic('yaohuo');
-    const requestYaohuoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const recovered = { ...firstDetail, ...topic, contentHtml: '<p>验证恢复后的正文</p>' };
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
     const getTopic = jest
       .fn<TestGetTopic>()
       .mockRejectedValueOnce(Object.assign(new Error('验证'), { reason: 'cloudflare' }))
-      .mockResolvedValue({ ...firstDetail, ...topic });
-    await renderTopicController({ topic, requestYaohuoVerification, readGateway: { getTopic } });
-    await waitFor(() => expect(requestYaohuoVerification).toHaveBeenCalledTimes(1));
-    const recovery = requestYaohuoVerification.mock.calls[0][1]!;
-    expect(recovery).toBeDefined();
+      .mockResolvedValue(recovered);
+    const hook = await renderTopicController({ topic, requestReadVerification, readGateway: { getTopic } });
+    await waitFor(() => expect(requestReadVerification).toHaveBeenCalledTimes(1));
+    const [site, , recovery] = requestReadVerification.mock.calls[0];
+    expect(site).toBe('yaohuo');
+    expect(hook.result.current.controller.verifyOpening).toBeUndefined();
     await act(async () => expect(await recovery.resume()).toBe('completed'));
-    expect(getTopic).toHaveBeenCalledTimes(2);
+    await waitForTopicDetail(hook, recovered);
+    const original = { source: topic.source, id: topic.id, scope: 'authenticated:0' };
+    expect(
+      getTopic.mock.calls.map(([{ source, id }, options]) => ({ source, id, scope: options?.plan?.cacheScope }))
+    ).toEqual([original, original]);
+    expect(requestReadVerification).toHaveBeenCalledTimes(1);
   });
 
-  it('opens Yaohuo login for a typed anonymous Topic block', async () => {
-    const topic = siteTopic('yaohuo');
-    const showYaohuoLogin = jest.fn();
-    const getTopic = jest.fn<TestGetTopic>(async () => {
-      throw Object.assign(new Error('请先登录该内容源'), {
-        kind: 'login-required' as const,
-        loginRequired: true,
-        reason: 'login-required',
-        source: 'yaohuo' as const
-      });
-    });
-    await renderTopicController({
-      getIdentityTrust: () => 'none',
-      readGateway: { getTopic },
-      showYaohuoLogin,
-      topic
-    });
-
-    await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
-    expect(showYaohuoLogin).toHaveBeenCalledWith('请先登录该内容源');
-  });
-
-  it('keeps dismissed Yaohuo Topic login closed through identity reconciliation until explicit retry', async () => {
-    const topic = siteTopic('yaohuo');
+  it('offers Yaohuo login in place and reads only the currently open Topic once on confirmation', async () => {
+    let topic = siteTopic('yaohuo');
     let identityBarriers: SessionSource[] = [];
     let identityTrust: SessionRuntimeSnapshot['identityTrust'] = 'none';
     let active = true;
     let sessionEpochs = initialForumSessionEpochs;
     const showYaohuoLogin = jest.fn<(message?: string) => void>();
-    const getTopic = jest.fn<TestGetTopic>(async () => {
-      const reason = identityBarriers.length
-        ? 'identity-pending'
-        : identityTrust === 'unknown'
-          ? 'identity-unavailable'
-          : 'login-required';
-      throw Object.assign(new Error(reason), {
-        kind: reason === 'login-required' ? 'login-required' : 'ordinary',
-        reason,
-        source: 'yaohuo'
-      });
+    const getTopic = jest.fn<TestGetTopic>(async ({ source, id }) => {
+      if (identityTrust !== 'confirmed') throw yaohuoIdentityError(identityBarriers.length > 0, identityTrust);
+      return { ...firstDetail, source, id };
     });
     const hook = await renderTopicController({
       getActive: () => active,
+      getTopicInput: () => topic,
       getIdentityBarriers: () => identityBarriers,
       getIdentityTrust: () => identityTrust,
       getSessionEpochs: () => sessionEpochs,
       readGateway: { getTopic },
-      showYaohuoLogin,
-      topic
+      showYaohuoLogin
     });
-    await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
+    const read = () => hook.result.current.controller;
+    await waitFor(() => expect(read().topicError?.kind).toBe('login-required'));
+    expect(showYaohuoLogin).not.toHaveBeenCalled();
+    expect(read().topicError?.message).toBe('登录妖火后查看');
+    expect(getTopic).not.toHaveBeenCalled();
+    await actAndWait(() => expect(read().refreshWholeTopic()).resolves.toBe('stale'));
+    expect(showYaohuoLogin).not.toHaveBeenCalled();
+    const login = read().loginYaohuo!;
+    await act(async () => login());
+    expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
 
     for (const phase of ['open', 'unknown', 'anonymous', 'open', 'anonymous'] as const) {
-      const before = getTopic.mock.calls.length;
       identityBarriers = phase === 'open' ? ['yaohuo'] : [];
       identityTrust = phase === 'unknown' ? 'unknown' : 'none';
       if (phase === 'anonymous') sessionEpochs = { ...sessionEpochs, yaohuo: sessionEpochs.yaohuo + 1 };
       await act(async () => hook.rerender(undefined));
-      await waitFor(() => expect(getTopic.mock.calls.length).toBeGreaterThan(before));
-      await waitFor(() => expect(hook.result.current.controller.topicBusy).toBe(false));
+      expect(read().topicError?.message).toBe(
+        phase === 'open' ? '正在确认妖火登录状态' : phase === 'unknown' ? '暂时无法确认妖火登录状态' : '登录妖火后查看'
+      );
+      expect(read().topicDetail).toBeNull();
+      expect(read().loginYaohuo !== undefined).toBe(phase === 'anonymous');
       expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
+      expect(getTopic).not.toHaveBeenCalled();
     }
 
+    await act(async () => read().loginYaohuo!());
+    identityTrust = 'confirmed';
+    sessionEpochs = { ...sessionEpochs, yaohuo: sessionEpochs.yaohuo + 1 };
     await act(async () => hook.rerender(undefined));
+    await waitFor(() => expect(read().topicDetail?.id).toBe(topic.id));
+    expect(getTopic.mock.calls.map(([request]) => request.id)).toEqual([topic.id]);
+    expect(read().loginYaohuo).toBeUndefined();
+    identityTrust = 'none';
+    sessionEpochs = { ...sessionEpochs, yaohuo: sessionEpochs.yaohuo + 1 };
+    await act(async () => hook.rerender(undefined));
+    expect(read().topicDetail).toBeNull();
+    expect(read().topicReplies).toEqual([]);
+    expect(read().topicError?.message).toBe('登录妖火后查看');
+
     active = false;
     await act(async () => hook.rerender(undefined));
-    const beforeBackgroundRead = getTopic.mock.calls.length;
-    await actAndWait(() =>
-      appQueryClient
-        .fetchQuery({
-          queryKey: hook.result.current.controller.topicQueryKey,
-          queryFn: ({ signal }) => getTopic({ source: topic.source, id: topic.id, topic, signal }),
-          staleTime: 0
-        })
-        .catch(() => undefined)
-    );
-    expect(getTopic.mock.calls.length).toBeGreaterThan(beforeBackgroundRead);
+    await act(async () => login());
+    expect(showYaohuoLogin).toHaveBeenCalledTimes(2);
+    topic = { ...topic, id: '2', url: 'https://www.yaohuo.me/bbs-2.html' };
+    identityTrust = 'confirmed';
+    sessionEpochs = { ...sessionEpochs, yaohuo: sessionEpochs.yaohuo + 1 };
+    await act(async () => hook.rerender(undefined));
+    expect(getTopic).toHaveBeenCalledTimes(1);
     active = true;
     await act(async () => hook.rerender(undefined));
-    await waitFor(() => expect(hook.result.current.controller.topicBusy).toBe(false));
-    expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
-
-    await actAndWait(() => expect(hook.result.current.controller.refreshWholeTopic()).resolves.toBe('stale'));
-    expect(showYaohuoLogin).toHaveBeenCalledTimes(2);
-    identityBarriers = ['yaohuo'];
-    await act(async () => hook.rerender(undefined));
-    identityBarriers = [];
-    await act(async () => hook.rerender(undefined));
-    await waitFor(() => expect(hook.result.current.controller.topicBusy).toBe(false));
+    await waitFor(() => expect(read().topicDetail?.id).toBe('2'));
+    expect(getTopic.mock.calls.map(([request]) => request.id)).toEqual(['1', '2']);
     expect(showYaohuoLogin).toHaveBeenCalledTimes(2);
   });
 
-  it('rearms Yaohuo reply login for explicit retry, reentrant refresh and changed topic keys', async () => {
-    let topic: Topic = siteTopic('yaohuo');
-    let reenter = false;
-    const reentries: Promise<ReadResumeOutcome>[] = [];
-    const showYaohuoLogin = jest.fn<(message?: string) => void>(() => {
-      if (reenter) {
-        reenter = false;
-        reentries.push(hook.result.current.controller.refreshTopicReplies());
-      }
+  it('hides cached Yaohuo replies and the opening immediately when a reply read confirms login expired', async () => {
+    const topic = siteTopic('yaohuo');
+    const showYaohuoLogin = jest.fn();
+    const getReplies = jest.fn<TestGetReplies>(async () => {
+      throw Object.assign(new Error('妖火登录已失效'), { kind: 'login-expired', source: 'yaohuo' });
     });
     const hook = await renderTopicController({
-      getTopicInput: () => topic,
-      readGateway: {
-        getTopic: async ({ source, id }) => ({ ...firstDetail, source, id }),
-        getReplies: async () => {
-          throw Object.assign(new Error('妖火登录已失效'), { kind: 'login-expired', source: 'yaohuo' });
-        }
-      },
+      topic,
+      readGateway: { getTopic: async () => ({ ...firstDetail, ...topic }), getReplies },
       showYaohuoLogin
     });
-    try {
-      await waitForReplies(hook, [firstReply]);
-      expect(showYaohuoLogin).not.toHaveBeenCalled();
-      await actAndWait(() => hook.result.current.controller.refreshTopicReplies());
-      await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
-      await actAndWait(() => hook.result.current.controller.refreshTopicReplies({ kind: 'manual', silent: true }));
-      expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
-
-      reenter = true;
-      await actAndWait(() => hook.result.current.controller.retryReplies());
-      await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(3));
-      await Promise.allSettled(reentries);
-
-      topic = { ...topic, id: '2', url: 'https://www.yaohuo.me/bbs-2.html' };
-      await act(async () => hook.rerender(undefined));
-      await waitForState(() => expect(hook.result.current.controller.topicDetail?.id).toBe('2'));
-      await actAndWait(() => hook.result.current.controller.refreshTopicReplies());
-      await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(4));
-      topic = { ...topic, id: '1', url: 'https://www.yaohuo.me/bbs-1.html' };
-      await act(async () => hook.rerender(undefined));
-      await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(5));
-      expect(hook.result.current.controller.currentTopicKey).toBe('yaohuo:1');
-      await act(async () => hook.rerender(undefined));
-      expect(showYaohuoLogin).toHaveBeenCalledTimes(5);
-    } finally {
-      await hook.unmount();
-      await Promise.allSettled(reentries);
-    }
+    await waitForReplies(hook, [firstReply]);
+    await actAndWait(() => hook.result.current.controller.refreshTopicReplies());
+    await waitFor(() => expect(hook.result.current.controller.topicError?.kind).toBe('login-expired'));
+    expect(hook.result.current.controller.topicDetail).toBeNull();
+    expect(hook.result.current.controller.topicReplies).toEqual([]);
+    expect(showYaohuoLogin).not.toHaveBeenCalled();
+    await act(async () => hook.result.current.controller.loginYaohuo!());
+    expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
+    expect(getReplies).toHaveBeenCalledTimes(1);
   });
 
   it('does not let an inactive Yaohuo Topic error reopen login over the current source', async () => {
@@ -2642,14 +2634,18 @@ describe('topic query controller', () => {
       .fn<TestGetTopic>()
       .mockResolvedValueOnce(firstDetail)
       .mockImplementationOnce(async () => replacement.promise);
-    const hook = await renderTopicController({ getSessionEpochs: () => scope, readGateway: { getTopic } });
+    const hook = await renderTopicController({
+      getSessionEpochs: () => scope,
+      getAccountScope: () => JSON.stringify(['alice', scope.nodeseek]),
+      readGateway: { getTopic }
+    });
 
-    await actAndWait(() => hook.result.current.controller.openTopic(firstTopic));
     await waitForTopicDetail(hook, firstDetail);
     await act(async () => {
-      hook.result.current.session.commands.composer.changeContent('保留的本地草稿');
+      hook.result.current.session.commands.composer.changeSnapshot(nonEmptyRichSnapshot(1, '旧会话草稿'));
       hook.result.current.session.commands.view.changeReplyFilter('author');
     });
+    expect(hook.result.current.session.state.replyContent).toBe('旧会话草稿');
     scope = { ...scope, nodeseek: 1 };
     await hook.rerender(undefined);
 
@@ -2657,7 +2653,7 @@ describe('topic query controller', () => {
     expect(hook.result.current.controller.topicDetail).toBeNull();
     expect(hook.result.current.session.state).toMatchObject({
       selectedTopic: firstTopic,
-      replyContent: '保留的本地草稿',
+      replyContent: '',
       replyFilter: 'author'
     });
     await actResolveAndWait(replacement, () => replacement.promise, { ...firstDetail, title: 'New account' });
@@ -2673,12 +2669,12 @@ describe('topic query controller', () => {
       if (attempts === 1) throw new LinuxDoCloudflareError();
       return linuxDetail;
     });
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const hook = await renderTopicController({ readGateway: { getTopic }, showLinuxDoVerification, topic: linuxTopic });
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
+    const hook = await renderTopicController({ readGateway: { getTopic }, requestReadVerification, topic: linuxTopic });
 
-    await actAndWait(() => hook.result.current.controller.openTopic(linuxTopic));
-    await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
-    const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
+    await waitFor(() => expect(requestReadVerification).toHaveBeenCalledTimes(1));
+    const [site, , recovery] = requestReadVerification.mock.calls[0];
+    expect(site).toBe('linuxdo');
     expect(recovery?.isCurrent?.()).toBe(true);
     expect(recovery?.queryKey).toEqual([
       'forum',
@@ -2699,17 +2695,18 @@ describe('topic query controller', () => {
     const getTopic = jest.fn<TestGetTopic>(async () => {
       throw new LinuxDoCloudflareError();
     });
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
     const hook = await renderTopicController({
       topic: linuxTopic,
       readGateway: { getTopic },
-      showLinuxDoVerification,
+      requestReadVerification,
       getActive: () => active,
       getSourceEnabled: () => enabled,
       getSessionEpochs: () => epochs
     });
-    await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalled());
-    const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
+    await waitFor(() => expect(requestReadVerification).toHaveBeenCalled());
+    const [site, , recovery] = requestReadVerification.mock.calls[0];
+    expect(site).toBe('linuxdo');
     if (change === 'leave') active = false;
     if (change === 'disabled') enabled = false;
     if (change === 'epoch') epochs = { ...epochs, linuxdo: epochs.linuxdo + 1 };

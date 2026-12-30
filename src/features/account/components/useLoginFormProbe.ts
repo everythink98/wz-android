@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, type RefObject } from 'react';
 import type { WebView } from 'react-native-webview';
-import type { LoginFormAdapter } from '@/domain/session/loginFormAdapters';
+import type { LoginFormAdapter } from '../loginFormAdapters';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 type LoginFormProbe = { attempt: number } & ({ phase: 'bound'; webView: WebView } | { phase: 'retired' });

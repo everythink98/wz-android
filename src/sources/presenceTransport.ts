@@ -1,5 +1,5 @@
 import type { Fetcher } from '@/platform/network/request';
-import { userPresent } from '@/platform/network/userPresence';
+import { userPresent } from '@/platform/activity/userPresence';
 import {
   diagnosticTraceForRequest,
   diagnosticRequestFields,

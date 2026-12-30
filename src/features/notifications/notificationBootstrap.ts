@@ -1,57 +1,32 @@
 import { createListenerSet } from '@/domain/shared/listenerSet';
 
 export type NotificationPermissionState = 'checking' | 'granted' | 'denied' | 'unavailable';
-type Storage = 'unrestored' | 'restored' | 'failed';
-type BootstrapSnapshot = Readonly<{ storage: Storage; permission: NotificationPermissionState }>;
+type Snapshot = Readonly<{
+  storage: 'unrestored' | 'restored' | 'failed' | 'reload-failed';
+  permission: NotificationPermissionState;
+}>;
 
 export function createNotificationBootstrap() {
-  let snapshot: BootstrapSnapshot = { storage: 'unrestored', permission: 'checking' };
-  let pending: Promise<void> | undefined;
+  let snapshot: Snapshot = { storage: 'unrestored', permission: 'checking' };
+  const restored = () => snapshot.storage === 'restored' || snapshot.storage === 'reload-failed';
   const listeners = createListenerSet();
-  const update = (storage: Storage, permission: NotificationPermissionState) => {
+  function update({ storage = snapshot.storage, permission = snapshot.permission }: Partial<Snapshot>) {
     if (storage === snapshot.storage && permission === snapshot.permission) return;
     snapshot = { storage, permission };
     listeners.notify();
-  };
+  }
   return {
     getSnapshot: () => snapshot,
     subscribe: listeners.subscribe,
-    get pending() {
-      return pending;
-    },
     get restored() {
-      return snapshot.storage === 'restored';
+      return restored();
     },
     get granted() {
       return snapshot.permission === 'granted';
     },
-    restoredStorage() {
-      update('restored', snapshot.permission);
-    },
-    failedStorage() {
-      update('failed', snapshot.permission);
-    },
-    observedPermission(granted: boolean) {
-      update(snapshot.storage, granted ? 'granted' : 'denied');
-    },
-    failedPermission() {
-      update(snapshot.storage, 'unavailable');
-    },
-    run(perform: () => Promise<void>) {
-      if (pending) return pending;
-      const result = Promise.withResolvers<void>();
-      pending = result.promise;
-      void perform().then(
-        () => {
-          pending = undefined;
-          result.resolve();
-        },
-        (error) => {
-          pending = undefined;
-          result.reject(error);
-        }
-      );
-      return result.promise;
-    }
+    restoredStorage: () => update({ storage: 'restored' }),
+    failedStorage: () => update({ storage: restored() ? 'reload-failed' : 'failed' }),
+    observedPermission: (granted: boolean) => update({ permission: granted ? 'granted' : 'denied' }),
+    failedPermission: () => update({ permission: 'unavailable' })
   };
 }

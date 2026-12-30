@@ -1,6 +1,7 @@
 package com.wz.reader
 
 import java.net.ProtocolException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.Interceptor
@@ -12,15 +13,10 @@ import okio.BufferedSink
 internal const val UPLOAD_SINGLE_SHOT_HEADER = "X-WZ-Upload-Single-Shot"
 
 private class SingleShotUploadState {
-  sealed interface HeldRetryAfter {
-    data object None : HeldRetryAfter
-    class Stripped(val values: List<String>) : HeldRetryAfter
-    class Masked408(val originalValues: List<String>) : HeldRetryAfter
-  }
-
   val networkAttempts = AtomicInteger(0)
   @Volatile var heldLocations: List<String> = emptyList()
-  @Volatile var heldRetryAfter: HeldRetryAfter = HeldRetryAfter.None
+  // null leaves headers untouched. An empty list restores a 408 with no Retry-After.
+  @Volatile var heldRetryAfter: List<String>? = null
 }
 
 internal class OneShotRequestBody(
@@ -44,13 +40,16 @@ internal class OneShotRequestBody(
   }
 }
 
-internal class SingleShotUploadInterceptor : Interceptor {
+internal class SingleShotUploadInterceptor(private val alwaysOn: Boolean = false) : Interceptor {
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
     val headerValues = request.headers(UPLOAD_SINGLE_SHOT_HEADER)
-    if (headerValues.isEmpty()) return chain.proceed(request)
+    if (!alwaysOn && headerValues.isEmpty()) return chain.proceed(request)
     val sanitizedBuilder = request.newBuilder().removeHeader(UPLOAD_SINGLE_SHOT_HEADER)
-    if (headerValues != listOf("1")) {
+    val marker = headerValues.singleOrNull()
+    val readMs = marker?.takeIf { it.startsWith("1;read-ms=") }
+      ?.substringAfter('=')?.toIntOrNull()?.takeIf { it > 0 }
+    if (!alwaysOn && marker != "1" && readMs == null) {
       return chain.proceed(sanitizedBuilder.tag(SingleShotUploadState::class.java, null).build())
     }
     val state = SingleShotUploadState()
@@ -58,34 +57,28 @@ internal class SingleShotUploadInterceptor : Interceptor {
     request.body?.let { body ->
       sanitizedBuilder.method(
         request.method,
-        if (body is OneShotRequestBody) body else OneShotRequestBody(body)
+        if (body is OneShotRequestBody || (alwaysOn && body.isOneShot())) body else OneShotRequestBody(body)
       )
     }
-    val response = chain.proceed(sanitizedBuilder.build())
+    // React Native leaves the read timeout unset. Keep any shorter caller limit.
+    val next = if (readMs != null && chain.readTimeoutMillis() == 0)
+      chain.withReadTimeout(readMs, TimeUnit.MILLISECONDS) else chain
+    val response = next.proceed(sanitizedBuilder.build())
     return restoreHeldHeaders(response, state)
   }
 
   private fun restoreHeldHeaders(response: Response, state: SingleShotUploadState): Response {
     val heldLocations = state.heldLocations
     val heldRetryAfter = state.heldRetryAfter
-    if (heldLocations.isEmpty() && heldRetryAfter is SingleShotUploadState.HeldRetryAfter.None) {
-      return response
-    }
+    if (heldLocations.isEmpty() && heldRetryAfter == null) return response
     val builder = response.newBuilder()
     if (heldLocations.isNotEmpty()) {
       builder.removeHeader("Location")
       heldLocations.forEach { value -> builder.addHeader("Location", value) }
     }
-    when (heldRetryAfter) {
-      SingleShotUploadState.HeldRetryAfter.None -> Unit
-      is SingleShotUploadState.HeldRetryAfter.Stripped -> {
-        builder.removeHeader("Retry-After")
-        heldRetryAfter.values.forEach { value -> builder.addHeader("Retry-After", value) }
-      }
-      is SingleShotUploadState.HeldRetryAfter.Masked408 -> {
-        builder.removeHeader("Retry-After")
-        heldRetryAfter.originalValues.forEach { value -> builder.addHeader("Retry-After", value) }
-      }
+    if (heldRetryAfter != null) {
+      builder.removeHeader("Retry-After")
+      heldRetryAfter.forEach { value -> builder.addHeader("Retry-After", value) }
     }
     return builder.build()
   }
@@ -110,13 +103,13 @@ internal class SingleShotUploadNetworkGuard : Interceptor {
     if (response.code == 503) {
       val retryAfters = response.headers("Retry-After")
       if (retryAfters.isNotEmpty()) {
-        state.heldRetryAfter = SingleShotUploadState.HeldRetryAfter.Stripped(retryAfters)
+        state.heldRetryAfter = retryAfters
         return response.newBuilder().removeHeader("Retry-After").build()
       }
       return response
     }
     if (response.code == 408) {
-      state.heldRetryAfter = SingleShotUploadState.HeldRetryAfter.Masked408(response.headers("Retry-After"))
+      state.heldRetryAfter = response.headers("Retry-After")
       return response.newBuilder().header("Retry-After", "1").build()
     }
     return response

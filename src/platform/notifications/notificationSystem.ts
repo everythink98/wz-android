@@ -65,7 +65,7 @@ async function canDeliverMessages(permissions: NotificationPermissionsStatus) {
   return !channel || channel.importance !== AndroidImportance.NONE;
 }
 
-function requestOsNotificationPermissionSingleFlight(): Promise<boolean> {
+export async function requestNotificationPermission(): Promise<boolean> {
   if (pendingAndroidPermissionRequest) return pendingAndroidPermissionRequest;
   const trace = beginDiagnosticTrace('app', 'notification-permission', { mode: 'manual' });
   let osCall: Promise<NotificationPermissionsStatus>;
@@ -109,13 +109,6 @@ export async function notificationPermissionGranted() {
   }
 }
 
-export async function requestNotificationPermission(options?: { prepareChannel?: boolean }) {
-  if (options?.prepareChannel !== false) {
-    await ensureMessageNotificationChannel();
-  }
-  return requestOsNotificationPermissionSingleFlight();
-}
-
 export function openNotificationSystemSettings() {
   return Linking.openSettings();
 }
@@ -148,7 +141,7 @@ export function syncNotificationBackgroundRegistration({
 
 export async function presentSourceNotification(
   source: NotificationSource,
-  digest: { title: string; body: string; data: { source: NotificationSource } },
+  digest: { title: string; body: string },
   identifier: string,
   assertCurrent: () => Promise<void>
 ) {

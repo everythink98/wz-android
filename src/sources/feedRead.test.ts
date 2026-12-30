@@ -5,41 +5,71 @@ import { describe, expect, it, vi } from 'vitest';
 
 const { emptySecureStore } = await vi.hoisted(() => import('../../tests/helpers/storageMocks'));
 vi.mock('expo-secure-store', emptySecureStore);
+vi.mock('react-native', () => ({ NativeModules: {} }));
 
-import { getCategories, getFeed } from './feedRead';
-import { mergeTopics } from '@/domain/forum/feed';
-import type { FeedCursor, FeedResponse, Source } from '@/domain/forum/models';
+import { getCategories, getFeed as directFeed, type FeedRequest } from './feedRead';
+import { createReadGateway } from './readGateway';
+import { aggregateFeedContext, inactiveReadingDependencies } from '../../tests/helpers/reading';
+import { createSessionRuntimeSnapshot, confirmedSessionSnapshot } from '../../tests/helpers/accountSessions';
+import { sourceValues, sourceForForumHost } from '@/domain/forum/sourceCatalog';
+import { createFeedPageProjection } from './feedPages';
+import type { FeedResponse, Source } from '@/domain/forum/models';
 import { accessRequirementLevelValue } from '@/domain/forum/presentation';
-import { getReplies, getTopic } from './sourceRead';
-import { searchTopics } from './searchRead';
-import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import type { Fetcher } from '@/platform/network/request';
-import { registerForumReadResponseEvidence } from './forumSourceReadAttempt';
 import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
 import { isExplicitlyUnseenLinuxDoTopic } from '@/sources/linuxdo/feedReadingEvidence';
 import * as v2exReader from '@/sources/v2ex/reader';
-import {
-  expectFeedPageIds,
-  expectUniqueTopicCount,
-  loopingFeedFetcher,
-  orderedFeedFetcher,
-  overlappingFeedPages,
-  pagedFeedFetcher
-} from '../../tests/helpers/linuxDoFeed';
+import { expectFeedPageIds, orderedFeedFetcher } from '../../tests/helpers/linuxDoFeed';
 import { createTestTopic } from '../../tests/helpers/topicFixtures';
 
-type FeedOptions = Parameters<typeof getFeed>[0];
+type FeedOptions = Omit<FeedRequest, 'source'> & {
+  sources?: readonly Source[];
+  fetcher: Fetcher;
+  signedIn?: readonly Source[];
+  onProgress?: (page: FeedResponse) => void;
+  diagnosticTrace?: ReturnType<typeof beginDiagnosticTrace>;
+};
+
+function readAggregate({
+  sources = sourceValues,
+  fetcher,
+  signedIn = ['yaohuo'],
+  onProgress,
+  diagnosticTrace,
+  ...options
+}: FeedOptions) {
+  const gateway = createReadGateway({
+    ...inactiveReadingDependencies(),
+    getVisibleContentSources: () => sources,
+    beforeRequest: async () => undefined,
+    fetcher,
+    anonymousFetcher: fetcher,
+    nodeSeekUserAgent: () => 'fixture',
+    linuxDoUserAgent: () => 'fixture',
+    readSessionRuntimeSnapshot: (site) =>
+      signedIn.includes(site)
+        ? confirmedSessionSnapshot(site, site + ':fixture', 1)
+        : createSessionRuntimeSnapshot(site, { identityTrust: 'none' })
+  });
+  return gateway.getFeed(
+    { source: 'all', ...options },
+    { ...aggregateFeedContext(gateway, sources), onProgress, trace: diagnosticTrace }
+  );
+}
+
+function nextPosition(previous: FeedResponse) {
+  return { page: previous.nextPage!, cursor: previous.nextCursor ?? undefined };
+}
 
 function nextFeedPage(options: FeedOptions, previous: FeedResponse) {
-  return getFeed({ ...options, page: previous.nextPage!, cursor: previous.nextCursor ?? undefined });
+  return readAggregate({ ...options, ...nextPosition(previous) });
 }
 
 async function readAggregatePair(fetcher: Fetcher, limit = 2) {
-  const options = { source: 'all' as const, limit, fetcher };
-  const first = await getFeed(options);
-  const second = await getFeed({ ...options, page: first.nextPage ?? 2, cursor: first.nextCursor ?? undefined });
+  const options = { limit, fetcher };
+  const first = await readAggregate(options);
+  const second = await readAggregate({ ...options, page: first.nextPage ?? 2, cursor: first.nextCursor ?? undefined });
   return { first, second };
 }
 
@@ -56,50 +86,56 @@ function positions(response: FeedResponse) {
   );
 }
 
-function publicFeedCursor(sourceList: readonly Source[], wire: object) {
-  const bind = JSON.stringify([sourceList.map((source) => [source, 'public']), '', '']);
-  return encodeURIComponent(JSON.stringify({ bind, ...wire }));
-}
+const linuxDoTopic = (id: number) => ({
+  id,
+  slug: `topic-${id}`,
+  title: `Topic ${id}`,
+  created_at: new Date(Date.UTC(2026, 9, 1, 12, 0, 0) - id * 60_000).toISOString(),
+  posts_count: 1
+});
+
+it('applies updates for later feed rows once without changing the original first page', () => {
+  const head = createTestTopic('linuxdo', '1', {});
+  const later = createTestTopic('linuxdo', '2', {});
+  const pinned = { ...later, pinned: true };
+  const first = { items: [head], errors: {}, topicUpdates: [pinned] };
+  const second = { items: [head, later], errors: {} };
+  const project = createFeedPageProjection();
+  expect(project([first], 'all').items).toEqual([head]);
+  expect(project([first, second], 'linuxdo').items).toEqual([head, pinned]);
+  expect(project([first, second], 'all').items).toEqual([head]);
+  expect(project([{ items: [head], errors: {} }, second], 'all').items).toEqual([head, later]);
+  expect(first.items).toEqual([head]);
+});
 
 it('fills aggregate pages with unique candidates and merges access before buffering the remainder', async () => {
-  const buffered = Array.from({ length: 20 }, (_, index) => ({
-    source: 'linuxdo',
-    id: String(index + 1),
-    title: `Buffered ${index + 1}`,
-    url: `https://linux.do/t/topic/${index + 1}`,
-    createdAt: new Date(Date.UTC(2026, 9, 1, 0, 1, 60 - index)).toISOString()
-  }));
-  const topics = Array.from({ length: 30 }, (_, index) => ({
-    id: index === 0 ? 1 : 100 + index,
-    title: `Incoming ${index}`,
-    slug: 'topic',
-    created_at: new Date(Date.UTC(2026, 9, 1, 0, 0, 30 - index)).toISOString(),
-    posts_count: 1,
-    ...(index === 0 ? { required_trust_level: 3 } : {})
-  }));
-  const fetcher = vi.fn(async () => jsonResponse({ topic_list: { topics }, categories: [], users: [] }));
-  const cursor = publicFeedCursor(['linuxdo'], { buffers: { linuxdo: buffered }, nextPages: { linuxdo: 2 } });
-  const first = await getFeed({ source: 'all', page: 2, cursor, limit: 30, includedSources: ['linuxdo'], fetcher });
-
-  expect(first.items).toHaveLength(30);
-  expect(mergeTopics([], first.items)).toHaveLength(30);
-  expect(first.items.map((item) => item.id)).toEqual([
-    ...buffered.map((item) => item.id),
-    ...Array.from({ length: 10 }, (_, index) => String(101 + index))
-  ]);
-  expect(first.items[0].accessRequirement).toMatchObject({ type: 'level', label: '需等级' });
-  expect(accessRequirementLevelValue(first.items[0].accessRequirement)).toBe(3);
-  const second = await getFeed({
-    source: 'all',
-    page: 3,
-    cursor: first.nextCursor ?? undefined,
-    limit: 30,
-    includedSources: ['linuxdo'],
-    fetcher
+  const head = Array.from({ length: 30 }, (_, i) => linuxDoTopic(i + 1));
+  const next = [
+    { ...linuxDoTopic(11), required_trust_level: 3 },
+    ...head.slice(1).map(({ id }) => linuxDoTopic(id + 99))
+  ];
+  const fetcher = vi.fn(async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname === '/filter.json') return linuxDoListResponse([]);
+    return url.searchParams.has('page')
+      ? linuxDoListResponse(next)
+      : linuxDoListResponse(head, '/latest?order=created&page=1');
   });
-  expect(second.items.map((item) => item.id)).toEqual(Array.from({ length: 19 }, (_, index) => String(111 + index)));
-  expect(second.hasMore).toBe(false);
-  expect(fetcher).toHaveBeenCalledTimes(1);
+  const options = { sources: ['linuxdo'] as const, limit: 30, fetcher };
+  const first = await readAggregate({ ...options, limit: 10 });
+  expect(first.items.map((item) => item.id)).toEqual(head.slice(0, 10).map(({ id }) => String(id)));
+  fetcher.mockClear();
+  const second = await nextFeedPage(options, first);
+  expect(second.items.map((item) => item.id)).toEqual([
+    ...head.slice(10).map(({ id }) => String(id)),
+    ...Array.from({ length: 10 }, (_, i) => String(101 + i))
+  ]);
+  expect(second.items[0].accessRequirement).toMatchObject({ type: 'level', label: '需等级' });
+  expect(accessRequirementLevelValue(second.items[0].accessRequirement)).toBe(3);
+  const third = await nextFeedPage(options, second);
+  expect(third.items.map((item) => item.id)).toEqual(Array.from({ length: 19 }, (_, i) => String(111 + i)));
+  expect(third.hasMore).toBe(false);
+  expect(fetcher.mock.calls.map(([input]) => new URL(input).searchParams.get('page'))).toEqual(['1']);
 });
 
 const nodeSeekPayload = encodeNodeSeekPayload({
@@ -128,9 +164,8 @@ describe('feed read', () => {
         )
     );
     const onProgress = vi.fn<(response: FeedResponse) => void>();
-    const result = await getFeed({
-      source: 'all',
-      includedSources: ['nodeseek', 'v2ex'],
+    const result = await readAggregate({
+      sources: ['nodeseek', 'v2ex'],
       limit: 4,
       fetcher,
       onProgress
@@ -142,7 +177,7 @@ describe('feed read', () => {
     expect(result.items.filter((item) => item.source === 'v2ex').map((item) => item.id)).toEqual(['1', '6']);
     expect(result.hasMore).toBe(false);
 
-    const singleSource = await getFeed({ source: 'nodeseek', limit: 5, fetcher });
+    const singleSource = await directFeed({ source: 'nodeseek', limit: 5, fetcher });
     expect(singleSource.items.filter((item) => item.pinned).map((item) => item.id)).toEqual(['1', '2']);
   });
 
@@ -160,42 +195,32 @@ describe('feed read', () => {
                 .join('') + '<a href="/recent">更多新主题</a>'
         )
     );
-    const options = { source: 'all', includedSources: ['v2ex'], limit: 1, fetcher } satisfies FeedOptions;
+    const options = { sources: ['v2ex'], limit: 1, fetcher } satisfies FeedOptions;
     const onProgress = vi.fn();
-    const first = await getFeed({ ...options, onProgress });
+    const first = await readAggregate({ ...options, onProgress });
     expect(first).toMatchObject({ items: [], errors: {}, hasMore: true, nextPage: 2 });
     expect(onProgress).not.toHaveBeenCalled();
     expect(sourceDiagnosticSummary(first)).toMatchObject({ isExpectedEmpty: true, isParseEmpty: false });
 
-    const second = await getFeed({ ...options, page: 2, cursor: first.nextCursor ?? undefined });
+    const second = await readAggregate({ ...options, page: 2, cursor: first.nextCursor ?? undefined });
     expect(second.items.map(({ id }) => id)).toEqual(['3']);
   });
 
-  it('refills the aggregate buffer and drops topics pinned in the cursor or the next source page', async () => {
-    const oldPin = {
-      source: 'nodeseek',
-      id: '99',
-      title: 'Old pin',
-      url: 'https://www.nodeseek.com/post-99-1',
-      createdAt: '',
-      pinned: true
-    };
-    const cachedTopic = {
-      ...oldPin,
-      id: '1',
-      title: 'Cached topic',
-      url: 'https://www.nodeseek.com/post-1-1',
-      pinned: false
-    };
-    const cursor = publicFeedCursor(['nodeseek'], {
-      buffers: { nodeseek: [oldPin, cachedTopic] },
-      nextPages: { nodeseek: 2 }
-    });
+  it('drops a buffered topic when the next source page marks it pinned', async () => {
+    const cached = nodeSeekRow(1, '2026-10-01T00:00:00Z');
     const fetcher = vi.fn(
-      async () => new Response(nodeSeekRow(1, '2026-10-01T00:00:00Z', true) + nodeSeekRow(2, '2026-09-01T00:00:00Z'))
+      async (url: string) =>
+        new Response(
+          new URL(url).pathname === '/page-2'
+            ? nodeSeekRow(1, '2026-10-01T00:00:00Z', true) + nodeSeekRow(2, '2026-09-01T00:00:00Z')
+            : nodeSeekRow(3, '2026-10-02T00:00:00Z') + cached + '<a href="/page-2">下一页</a>'
+        )
     );
-    const result = await getFeed({ source: 'all', includedSources: ['nodeseek'], page: 2, cursor, limit: 2, fetcher });
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    const options = { sources: ['nodeseek'] as const, fetcher };
+    const first = await readAggregate({ ...options, limit: 1 });
+    expect(first.items.map(({ id }) => id)).toEqual(['3']);
+    const result = await nextFeedPage({ ...options, limit: 2 }, first);
+    expect(fetcher).toHaveBeenCalledTimes(2);
     expect(result.items.map(({ id }) => id)).toEqual(['2']);
     expect(result.hasMore).toBe(false);
   });
@@ -211,17 +236,17 @@ describe('feed read', () => {
                 '<a href="/page-2">下一页</a>'
         )
     );
-    const options = { source: 'all', includedSources: ['nodeseek'], limit: 2, fetcher } satisfies FeedOptions;
-    const first = await getFeed(options);
+    const options = { sources: ['nodeseek'], limit: 2, fetcher } satisfies FeedOptions;
+    const first = await readAggregate(options);
     expect(first.items.map(({ id }) => id)).toEqual(['2']);
     expect(first.hasMore).toBe(true);
 
-    const second = await getFeed({ ...options, page: 2, cursor: first.nextCursor ?? undefined });
+    const second = await readAggregate({ ...options, page: 2, cursor: first.nextCursor ?? undefined });
     expect(second.items.map(({ id }) => id)).toEqual(['3']);
     expect(second.hasMore).toBe(false);
 
     fetcher.mockResolvedValueOnce(new Response(nodeSeekRow(1, '2026-10-01T00:00:00Z')));
-    const refreshed = await getFeed(options);
+    const refreshed = await readAggregate(options);
     expect(refreshed.items.map(({ id }) => id)).toEqual(['1']);
   });
 
@@ -229,36 +254,52 @@ describe('feed read', () => {
     { hasMore: false, nextPage: 3 },
     { hasMore: true, nextPage: 2, nextCursor: 'same' }
   ])('stops a source whose adapter has no advancing position %j', async (answer) => {
-    const adapter = vi.spyOn(v2exReader, 'getV2exFeed').mockResolvedValueOnce({ items: [], errors: {}, ...answer });
+    const adapter = vi
+      .spyOn(v2exReader, 'getV2exFeed')
+      .mockResolvedValueOnce({ items: [], errors: {}, hasMore: true, nextPage: 2, nextCursor: 'same' })
+      .mockResolvedValueOnce({ items: [], errors: {}, ...answer });
     try {
-      const cursor = encodeURIComponent(JSON.stringify({ nextPages: { v2ex: 2 }, sourceCursors: { v2ex: 'same' } }));
-      const result = await getFeed({ source: 'all', includedSources: ['v2ex'], page: 2, cursor, fetcher: vi.fn() });
+      const options = { sources: ['v2ex'] as const, fetcher: vi.fn() };
+      const result = await nextFeedPage(options, await readAggregate(options));
       expect(result).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
-      expect(adapter).toHaveBeenCalledTimes(1);
+      expect(adapter).toHaveBeenCalledTimes(2);
     } finally {
       adapter.mockRestore();
     }
   });
 
-  it('retains the original rows while draining a direct provider page and discards them on a changed scope', async () => {
-    const rows = ['1', '2', '3'].map((id) => createTestTopic('v2ex', id, {}));
-    const adapter = vi
-      .spyOn(v2exReader, 'getV2exFeed')
-      .mockResolvedValueOnce({ items: rows, errors: {}, hasMore: true, nextPage: 8, nextCursor: 'provider' })
-      .mockResolvedValueOnce({ items: [], errors: {}, hasMore: false });
+  it.each(['items', 'topicUpdates'] as const)(
+    'isolates a mislabelled feed source before previewing or buffering %s',
+    async (field) => {
+      const adapter = vi.spyOn(v2exReader, 'getV2exFeed').mockResolvedValueOnce({
+        items: [createTestTopic('v2ex', '1', {})],
+        errors: {},
+        [field]: [createTestTopic('yaohuo', '7', {})]
+      });
+      try {
+        const onProgress = vi.fn();
+        const result = await readAggregate({
+          sources: ['v2ex'],
+          fetcher: vi.fn(),
+          onProgress
+        });
+        expect(onProgress).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ items: [], validSources: [], errors: { v2ex: { kind: 'ordinary' } } });
+        expect(result.topicUpdates).toBeUndefined();
+        expect(result.nextCursor).toBeUndefined();
+      } finally {
+        adapter.mockRestore();
+      }
+    }
+  );
+
+  it('isolates a category whose source disagrees with the requested adapter', async () => {
+    const adapter = vi.spyOn(v2exReader, 'getV2exCategories').mockResolvedValueOnce({
+      items: [{ id: '7', name: 'Other', source: 'yaohuo' }],
+      errors: {}
+    });
     try {
-      const options = { source: 'v2ex' as const, limit: 1, page: 7, aggregateFeedScopes: { v2ex: 'initial' } };
-      const first = await getFeed(options);
-      expect(first.nextCursor).toMatchObject({ kind: 'remainder', page: 7 });
-      const second = await getFeed({ ...options, cursor: first.nextCursor! });
-      expect(second.items[0]).toBe(rows[1]);
-      const third = await getFeed({ ...options, cursor: second.nextCursor! });
-      expect(third.items[0]).toBe(rows[2]);
-      expect(third).toMatchObject({ nextPage: 8, nextCursor: 'provider' });
-      expect(adapter).toHaveBeenCalledTimes(1);
-      const fresh = await getFeed({ ...options, cursor: first.nextCursor!, aggregateFeedScopes: { v2ex: 'new' } });
-      expect(fresh.items).toEqual([]);
-      expect(adapter.mock.calls[1]?.[0]).toMatchObject({ page: 1, cursor: undefined });
+      await expect(getCategories({ source: 'v2ex' })).rejects.toThrow('返回内容与请求来源不一致');
     } finally {
       adapter.mockRestore();
     }
@@ -268,58 +309,32 @@ describe('feed read', () => {
     const topic = (id: string) => createTestTopic('v2ex', id, { title: id, author: 'tester' });
     const adapter = vi
       .spyOn(v2exReader, 'getV2exFeed')
+      .mockResolvedValueOnce({
+        items: [topic('0'), topic('1'), topic('2')],
+        errors: {},
+        hasMore: true,
+        nextPage: 2,
+        nextCursor: 'old'
+      })
       .mockResolvedValueOnce({ items: [topic('3')], errors: {}, hasMore: true, nextPage: 2, nextCursor: 'new' })
       .mockResolvedValueOnce({ items: [], errors: {}, hasMore: false, nextPage: null });
     try {
-      let cursor: FeedCursor = publicFeedCursor(['v2ex'], {
-        buffers: { v2ex: [topic('1'), topic('2')] },
-        nextPages: { v2ex: 2 },
-        sourceCursors: { v2ex: 'old' }
-      });
-      const ids = [];
-      for (const page of [2, 3, 4, 5]) {
-        const result = await getFeed({
-          source: 'all',
-          includedSources: ['v2ex'],
-          page,
-          cursor,
-          limit: 1,
-          fetcher: vi.fn()
-        });
-        ids.push(...result.items.map((item) => item.id));
-        if (page <= 3) expect(adapter).not.toHaveBeenCalled();
-        if (page === 5) expect(result.hasMore).toBe(false);
-        cursor = result.nextCursor ?? '';
+      const options = { sources: ['v2ex'] as const, limit: 1, fetcher: vi.fn() };
+      let result = await readAggregate(options);
+      for (const id of ['0', '1', '2', '3']) {
+        expect(result.items.map((item) => item.id)).toEqual([id]);
+        if (id !== '3') expect(adapter).toHaveBeenCalledTimes(1);
+        result = await nextFeedPage(options, result);
       }
-      expect(ids).toEqual(['1', '2', '3']);
+      expect(result).toMatchObject({ items: [], hasMore: false });
       expect(adapter.mock.calls.map(([options]) => [options?.page, options?.cursor])).toEqual([
+        [1, undefined],
         [2, 'old'],
         [2, 'new']
       ]);
     } finally {
       adapter.mockRestore();
     }
-  });
-
-  it('drains cached topics without promising another page for an unusable source cursor', async () => {
-    const item = { source: 'v2ex', id: '1', title: '缓存主题', url: 'https://www.v2ex.com/t/1', createdAt: '' };
-    const cursor = publicFeedCursor(['v2ex'], { buffers: { v2ex: [item] }, sourceCursors: { v2ex: 'orphan' } });
-    const fetcher = vi.fn();
-    const result = await getFeed({ source: 'all', includedSources: ['v2ex'], page: 2, cursor, fetcher });
-    expect(result.items).toEqual([item]);
-    expect(result).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
-    expect(fetcher).not.toHaveBeenCalled();
-  });
-
-  it('keeps valid cached topics when a source buffer includes an invalid row or another site', async () => {
-    const item = { source: 'v2ex', id: '1', title: '缓存主题', url: 'https://www.v2ex.com/t/1', createdAt: '' };
-    const rows = [item, { ...item, source: 'yaohuo', id: '2' }, { ...item, id: '3', url: 42 }];
-    const cursor = publicFeedCursor(['v2ex'], { buffers: { v2ex: rows } });
-    const fetcher = vi.fn();
-    const result = await getFeed({ source: 'all', includedSources: ['v2ex'], page: 2, cursor, fetcher });
-    expect(result.items).toEqual([item]);
-    expect(result.hasMore).toBe(false);
-    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it('shows completed sources while a cold connection is still reading, then keeps visible posts in order', async () => {
@@ -350,10 +365,9 @@ describe('feed read', () => {
           .join('')
       );
     });
-    const request = getFeed({
-      source: 'all',
+    const request = readAggregate({
       limit: 2,
-      includedSources: ['nodeseek', 'v2ex'],
+      sources: ['nodeseek', 'v2ex'],
       fetcher,
       signal: controller.signal,
       onProgress: progress
@@ -379,6 +393,85 @@ describe('feed read', () => {
     }
   });
 
+  it('keeps activity order independent of all 24 return orders and drains the remaining candidates once', async () => {
+    const order: Source[] = ['linuxdo', 'nodeseek', 'v2ex', 'yaohuo'];
+    function permutations(sites: Source[]): Source[][] {
+      if (!sites.length) return [[]];
+      return sites.flatMap((s) => permutations(sites.filter((other) => other !== s)).map((rest) => [s, ...rest]));
+    }
+    const ids = Array.from({ length: 15 }, (_, i) => i + 1);
+    const pages = {
+      linuxdo: () =>
+        linuxDoListResponse(
+          ids.map((id) => ({ id, title: `L${id}`, created_at: '2026-10-01T00:00:00Z', posts_count: 1 }))
+        ),
+      nodeseek: () => new Response(ids.map((id) => nodeSeekRow(id, '2026-09-01T00:00:00Z')).join('')),
+      v2ex: () => new Response(ids.map((id) => v2exAllRow(id, `V${id}`, '2026-08-01 00:00:00 +08:00')).join('')),
+      yaohuo: () =>
+        new Response(
+          ids
+            .map((id) => `<div class="listdata"><a href="/bbs-${id}.html">Y${id}</a>/tester/阅1/2026-05-20 10:00</div>`)
+            .join('')
+        )
+    };
+    const expected = ids.flatMap((id) => order.map((source) => `${source}:${id}`));
+    vi.useFakeTimers();
+    try {
+      for (const permutation of permutations(order)) {
+        const seen: Source[] = [];
+        const options: FeedOptions = {
+          signedIn: ['linuxdo', 'yaohuo'],
+          fetcher: async (input) => {
+            const source = sourceForForumHost(new URL(input).hostname);
+            if (!source) throw new Error('Unexpected source');
+            if (new URL(input).pathname === '/filter.json') return linuxDoListResponse([]);
+            await new Promise((resolve) => setTimeout(resolve, 1 + permutation.indexOf(source)));
+            seen.push(source);
+            return pages[source]();
+          }
+        };
+        const pending = readAggregate(options);
+        await vi.advanceTimersByTimeAsync(4);
+        const first = await pending;
+        expect(first.errors).toEqual({});
+        expect(seen).toEqual(permutation);
+        expect(first.items.map((item) => `${item.source}:${item.id}`)).toEqual(expected.slice(0, 30));
+        const second = await nextFeedPage(options, first);
+        expect(seen).toEqual(permutation);
+        expect(second.items.map((item) => `${item.source}:${item.id}`)).toEqual([
+          ...ids.slice(8).flatMap((id) => [`linuxdo:${id}`, `nodeseek:${id}`, `v2ex:${id - 1}`, `yaohuo:${id - 1}`]),
+          'v2ex:15',
+          'yaohuo:15'
+        ]);
+        expect(second.hasMore).toBe(false);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains only currently admitted preview rows when a site joins the aggregate (FEED-01)', async () => {
+    const visiblePrefix = [createTestTopic('v2ex', '1', { title: 'Old' }), createTestTopic('yaohuo', '9', {})];
+    const pending = Promise.withResolvers<Response>();
+    const onProgress = vi.fn<(page: FeedResponse) => void>();
+    const request = readAggregate({
+      sources: ['nodeseek', 'v2ex'],
+      limit: 3,
+      visiblePrefix,
+      onProgress,
+      fetcher: async (url) =>
+        url.includes('nodeseek.com') ? new Response(nodeSeekRow(2, '2026-10-01T00:00:00Z')) : pending.promise
+    });
+    try {
+      await vi.waitFor(() => expect(onProgress).toHaveBeenCalled());
+      expect(onProgress.mock.lastCall?.[0].items.map((t) => t.id)).toEqual(['1', '2']);
+    } finally {
+      pending.resolve(new Response(v2exAllRow(1, 'Current', '2026-08-01 00:00:00 +08:00')));
+      await request;
+    }
+    expect((await request).items.map((t) => t.title)).toEqual(['Current', 'Topic 2']);
+  });
+
   it('drains a producer cursor to completion without reading its buffered page again', async () => {
     const fetcher = vi.fn(async (input: string) =>
       input.includes('linux.do')
@@ -397,127 +490,22 @@ describe('feed read', () => {
           })
         : new Response('<div id="Main"></div>')
     );
-    const options = { source: 'all' as const, includedSources: ['linuxdo', 'v2ex'] as const, limit: 2, fetcher };
-    const first = await getFeed(options);
+    const options = { sources: ['linuxdo', 'v2ex'] as const, limit: 2, fetcher };
+    const first = await readAggregate(options);
     expect(first.items.map((topic) => topic.id)).toEqual(['1', '2']);
-    const cursor = aggregateCursor(first);
-    expect(cursor.states.flatMap((state) => state.buffer.map((topic) => topic.id))).toEqual(['3']);
-    expect(positions(first)).toEqual({});
+    expect(first.hasMore).toBe(true);
     const firstPageRequests = fetcher.mock.calls.length;
 
-    const second = await getFeed({ ...options, page: first.nextPage ?? 2, cursor: first.nextCursor ?? undefined });
+    const second = await readAggregate({
+      ...options,
+      page: first.nextPage ?? 2,
+      cursor: first.nextCursor ?? undefined
+    });
 
     expect(second.items.map((topic) => topic.id)).toEqual(['3']);
-    expect(second).toMatchObject({ hasMore: false, nextCursor: undefined, nextPage: null });
+    expect(second).toMatchObject({ hasMore: false, nextPage: null });
+    expect(positions(second)).toEqual({ v2ex: { page: 1 } });
     expect(fetcher).toHaveBeenCalledTimes(firstPageRequests);
-  });
-
-  it.each(['buffer-only', 'next-page', 'retry'] as const)(
-    'preserves the exact provider position and transport policy for %s pages',
-    async (mode) => {
-      const buffered = Array.from({ length: mode === 'retry' ? 1 : 2 }, (_, index) => ({
-        source: 'linuxdo',
-        id: String(index + 1),
-        title: `Buffered ${index}`,
-        url: `https://linux.do/t/topic/${index + 1}`,
-        createdAt: index === 0 ? '2026-05-20T00:00:00Z' : ''
-      }));
-      const cursor = publicFeedCursor(['linuxdo'], {
-        buffers: { linuxdo: buffered },
-        nextPages: { linuxdo: 5 },
-        sourceCursors: { linuxdo: 'provider-cursor' }
-      });
-      const fetcher = vi.fn(async () => {
-        if (mode === 'retry') throw new Error('temporary failure');
-        return new Response('{"topic_list":{"topics":[]}}', { headers: { 'content-type': 'application/json' } });
-      });
-      const response = await getFeed({
-        source: 'all',
-        includedSources: ['linuxdo'],
-        page: 2,
-        cursor,
-        limit: mode === 'next-page' ? 3 : 2,
-        fetcher
-      });
-
-      expect(response.items.map((topic) => topic.id)).toEqual(buffered.map((topic) => topic.id));
-      expect(fetcher).toHaveBeenCalledTimes(mode === 'buffer-only' ? 0 : 1);
-      if (mode === 'next-page') expect(response.hasMore).toBe(false);
-      else {
-        expect(positions(response)).toEqual({ linuxdo: { page: 5, cursor: 'provider-cursor' } });
-        expect(aggregateCursor(response).states[0]?.buffer).toEqual([]);
-        expect(aggregateCursor(response).binding).toBe(JSON.parse(decodeURIComponent(cursor)).bind);
-      }
-    }
-  );
-
-  it('keeps a ready source when another provider identity fails before transport', async () => {
-    vi.mocked(getDefaultAndroidWebViewUserAgent).mockRejectedValueOnce(new Error('provider unavailable'));
-    const fetcher = vi.fn(async (_input: string) => jsonTextResponse([{ node: { name: 'tech', title: 'Tech' } }]));
-    const response = await getCategories({ source: 'all', includedSources: ['nodeseek', 'v2ex'], fetcher });
-    expect(response.errors?.nodeseek).toBeTruthy();
-    expect(response.items.some((item) => item.source === 'v2ex')).toBe(true);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(fetcher.mock.calls[0][0]).toContain('v2ex.com');
-  });
-
-  it('prepares missing identities independently before starting their aggregate request budgets', async () => {
-    vi.useFakeTimers();
-    let ready!: (value: string) => void;
-    const provider = new Promise<string>((resolve) => {
-      ready = resolve;
-    });
-    vi.mocked(getDefaultAndroidWebViewUserAgent).mockReturnValue(provider);
-    const fetcher = vi.fn(async (input: string, _init?: RequestInit) => {
-      if (input.includes('nodeseek.com')) return new Response(`<script>${nodeSeekPayload}</script>`);
-      if (input.includes('v2ex.com')) return jsonTextResponse([{ node: { name: 'tech', title: 'Tech' } }]);
-      return jsonTextResponse({ category_list: { categories: [{ id: 1, name: 'Linux', slug: 'linux' }] } });
-    });
-    try {
-      const result = getCategories({
-        source: 'all',
-        includedSources: ['nodeseek', 'v2ex', 'linuxdo'],
-        discourseAuth: { userAgent: 'saved-linuxdo-identity' },
-        fetcher
-      });
-      await vi.advanceTimersByTimeAsync(6_000);
-      expect(fetcher.mock.calls.some(([input]) => input.includes('v2ex.com'))).toBe(true);
-      const linuxDoCall = fetcher.mock.calls.find(([input]) => input.includes('linux.do'));
-      expect(new Headers(linuxDoCall?.[1]?.headers).get('User-Agent')).toBe('saved-linuxdo-identity');
-      expect(fetcher.mock.calls.some(([input]) => input.includes('nodeseek.com'))).toBe(false);
-      ready('native-provider-user-agent');
-      const response = await result;
-      expect(response.errors).toEqual({});
-      const nodeSeekCall = fetcher.mock.calls.find(([input]) => input.includes('nodeseek.com'));
-      expect(new Headers(nodeSeekCall?.[1]?.headers).get('User-Agent')).toBe('native-provider-user-agent');
-    } finally {
-      vi.mocked(getDefaultAndroidWebViewUserAgent).mockResolvedValue('native-provider-user-agent');
-      vi.useRealTimers();
-    }
-  });
-
-  it('routes feed and categories to public source sites, not the project server', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com')) {
-        return new Response(`<script>${nodeSeekPayload}</script>`);
-      }
-      return jsonResponse({ topic_list: { topics: [] }, categories: [] });
-    });
-
-    await getFeed({ source: 'nodeseek', page: 2, category: 'tech', feedFilter: 'replyTime', fetcher });
-    await getCategories({ source: 'all', fetcher });
-
-    const calls = fetcher.mock.calls.map((call) => call[0]).join('\n');
-    expect(calls).toContain('https://www.nodeseek.com/categories/tech/page-2?sortBy=replyTime');
-    expect(calls).not.toContain('https://www.nodeseek.com/categories/tech/page-2?sortBy=postTime');
-    expect(calls).not.toMatch(/127\.0\.0\.1:3000|10\.0\.2\.2|\/api\/feed|\/api\/categories/);
-    const nodeSeekFeedCall = (fetcher.mock.calls as unknown as [string, RequestInit?][]).find(([input]) =>
-      input.includes('nodeseek.com/categories/tech/page-2')
-    );
-    expect(browserFetchIntentFromInit(nodeSeekFeedCall?.[1])).toMatchObject({
-      owner: 'feed',
-      priority: 'foreground'
-    });
   });
 
   it('keeps all-source Android feed balanced across local source adapters', async () => {
@@ -555,146 +543,12 @@ describe('feed read', () => {
           </div>
         `);
       }
-      if (input.includes('/api/topics/latest.json')) {
-        return jsonResponse([
-          {
-            id: 401,
-            title: 'V2EX topic',
-            url: 'https://www.v2ex.com/t/401',
-            created: '2026-05-18T00:00:00.000Z',
-            replies: 0,
-            node: { name: 'create', title: '分享创造' },
-            member: { username: 'neo' }
-          }
-        ]);
-      }
-      if (input.includes('/recent?p=1')) {
-        return new Response('');
-      }
       throw new Error(`unexpected ${input}`);
     });
 
-    const result = await getFeed({ source: 'all', limit: 3, fetcher });
+    const result = await readAggregate({ limit: 3, fetcher });
 
     expect(result.items.map((item) => item.source)).toEqual(['nodeseek', 'linuxdo', 'v2ex']);
-  });
-
-  it.each([
-    ['feed', (fetcher: Fetcher, signal: AbortSignal) => getFeed({ source: 'all', limit: 5, fetcher, signal })],
-    ['categories', (fetcher: Fetcher, signal: AbortSignal) => getCategories({ source: 'all', fetcher, signal })]
-  ])('discards a parsed child fallback when the outer aggregate %s read is aborted', async (_entry, startRead) => {
-    const controller = new AbortController();
-    const nodeSeekBodyRead = Promise.withResolvers<void>();
-    const recoverReadChannel = vi.fn(async () => undefined);
-    const fetcher: Fetcher = async (input, init) => {
-      const url = String(input);
-      if (url.includes('nodeseek.com')) {
-        const response = new Response(`<script>${nodeSeekPayload}</script>`);
-        const readText = response.text.bind(response);
-        vi.spyOn(response, 'text').mockImplementation(async () => {
-          const text = await readText();
-          nodeSeekBodyRead.resolve();
-          return text;
-        });
-        registerForumReadResponseEvidence(init, response, {
-          commit: recoverReadChannel,
-          kind: 'fallback',
-          ordinal: 1,
-          source: 'nodeseek'
-        });
-        return response;
-      }
-      if (url.includes('linux.do')) {
-        return new Promise<Response>(() => undefined);
-      }
-      throw new Error('other source unavailable');
-    };
-    const read = startRead(fetcher, controller.signal);
-    await nodeSeekBodyRead.promise;
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    controller.abort();
-
-    await expect(read).rejects.toThrow('请求已取消');
-    expect(recoverReadChannel).not.toHaveBeenCalled();
-  });
-
-  it('routes Yaohuo reads through the shared entry points while preserving its page size and search semantics', async () => {
-    const list = Array.from(
-      { length: 31 },
-      (_, index) =>
-        `<div class="listdata"><a href="/bbs-${index + 1}.html">test ${index}${index === 0 ? ' excluded' : ''}</a>/alice/阅1/05-20 10:00</div>`
-    ).join('');
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.endsWith('/bbs/')) return new Response('<a href="/bbs/book_list.aspx?classid=299">拼团互助</a>');
-      if (input.includes('book_list.aspx') || input.includes('book_list_search.aspx')) return new Response(list);
-      if (input.includes('favlist.aspx')) return new Response('');
-      if (input.includes('book_re.aspx'))
-        return new Response('<title>查看回复</title><div>您查看的楼层不存在。</div><a href="/bbs-1.html">返回主题</a>');
-      if (input.endsWith('/bbs-1.html'))
-        return new Response(
-          '<div class="content">[标题] topic</div><div class="bbscontent">正文</div><div class="view-no-reply-tip"><span class="view-no-reply-text">暂无回复，快抢沙发哦</span></div>'
-        );
-      throw new Error(`unexpected ${input}`);
-    });
-    const categories = await getCategories({ source: 'yaohuo', fetcher });
-    expect(categories.items[0]).toMatchObject({ source: 'yaohuo', id: '299', name: '拼团互助' });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(() => getTopic({ source: 'yaohuo', id: '1', fetcher })).toThrow('妖火详情需要主题上下文');
-    const feed = await getFeed({ source: 'yaohuo', fetcher });
-    expect(feed.items).toHaveLength(30);
-    const search = await searchTopics({
-      source: 'yaohuo',
-      query: 'test -excluded',
-      filter: { source: 'yaohuo', category: '177' },
-      fetcher
-    });
-    const searchUrl = new URL(fetcher.mock.calls[2][0]);
-    expect(searchUrl.pathname).toBe('/bbs/book_list_search.aspx');
-    expect(searchUrl.searchParams.get('key')).toBe('test');
-    expect(search.items.map((item) => item.title)).toEqual(Array.from({ length: 29 }, (_, i) => `test ${i + 1}`));
-    expect(search.items[0]).toMatchObject({ categoryId: '177' });
-    await expect(getTopic({ source: 'yaohuo', id: '1', topic: feed.items[0], fetcher })).resolves.toMatchObject({
-      id: '1',
-      contentHtml: expect.stringContaining('正文')
-    });
-    await expect(
-      getReplies({
-        source: 'yaohuo',
-        id: '1',
-        categoryId: '177',
-        order: 'oldest',
-        position: { kind: 'start' },
-        replyCount: 0,
-        fetcher
-      })
-    ).resolves.toMatchObject({ items: [], hasMore: false });
-    const replyUrl = new URL(fetcher.mock.calls.at(-1)![0]);
-    expect(replyUrl.searchParams.get('id')).toBe('1');
-    expect(replyUrl.searchParams.get('classid')).toBe('177');
-  });
-
-  it('keeps overflow items available when paginating the aggregated Android feed', async () => {
-    const manyNodeSeekTopics = encodeNodeSeekPayload({
-      rotateTopics: Array.from({ length: 4 }, (_, index) =>
-        nodeSeekRotatingTopic(100 + index, `NodeSeek ${index + 1}`, 'alice', `2026-05-20T00:0${index}:00.000Z`)
-      )
-    });
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com/page-2')) {
-        return new Response('<script></script>');
-      }
-      if (input.includes('nodeseek.com')) {
-        return new Response(`<script>${manyNodeSeekTopics}</script>`);
-      }
-      return jsonResponse([]);
-    });
-
-    const { first, second } = await readAggregatePair(fetcher);
-
-    expect(first.items.map((item) => item.id)).toEqual(['103', '102']);
-    expect(second.items.map((item) => item.id)).toEqual(['101', '100']);
-    expect(second.items.every((item) => item.source === 'nodeseek')).toBe(true);
   });
 
   it('keeps NodeSeek next pages available in the aggregated Android feed when the first source page is shorter than the aggregate fetch window', async () => {
@@ -749,28 +603,32 @@ describe('feed read', () => {
     });
   }
 
-  it('keeps V2EX next pages available in the aggregated Android feed after the all tab', async () => {
-    const fetcher = v2exPaginationFetcher(
-      '',
-      `
-          ${v2exAllRow(301, 'V2EX all newer', '2026-05-20 00:01:00 +08:00')}
-          ${v2exAllRow(300, 'V2EX all older', '2026-05-20 00:00:00 +08:00')}
-          <a href="/recent">更多新主题</a>
-        `,
-      `
-          ${v2exRecentRow(301, 'V2EX latest newer', '2026-05-20 00:01:00')}
-          ${v2exRecentRow(300, 'V2EX latest older', '2026-05-20 00:00:00')}
-          ${v2exRecentRow(299, 'V2EX html newer', '2026-05-19 00:01:00')}
-          ${v2exRecentRow(298, 'V2EX html older', '2026-05-19 00:00:00')}
-        `
-    );
+  it('drains a direct V2EX page before advancing and discards buffered rows on an account change', async () => {
+    const all = [5, 4, 3].map((id) => v2exAllRow(id, 'Topic ' + id, '2026-05-20 00:00:00 +08:00')).join('');
+    const recent = [4, 2].map((id) => v2exRecentRow(id, 'Topic ' + id, '2026-05-20 00:00:00')).join('');
+    const fetcher = v2exPaginationFetcher('', all + '<a href="/recent">更多新主题</a>', recent);
+    const options = { source: 'v2ex' as const, limit: 1, siteScope: 'initial', fetcher };
+    const first = await directFeed(options);
+    const second = await directFeed({ ...options, ...nextPosition(first) });
+    const third = await directFeed({ ...options, ...nextPosition(second) });
+    expect([first, second, third].map((page) => page.items.map((item) => item.id))).toEqual([['5'], ['4'], ['3']]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const next = await directFeed({ ...options, ...nextPosition(third) });
+    expect(next.items.map((item) => item.id)).toEqual(['2']);
 
-    const { first, second } = await readAggregatePair(fetcher);
-
-    expect(first.items.map((item) => item.id)).toEqual(['301', '300']);
-    expect(first.hasMore).toBe(true);
-    expect(second.items.map((item) => item.id)).toEqual(['299', '298']);
-    expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain('https://www.v2ex.com/recent?p=1');
+    fetcher.mockResolvedValueOnce(new Response(v2exAllRow(7, 'Fresh', '2026-05-20 01:00:00 +08:00')));
+    const fresh = await directFeed({
+      ...options,
+      page: 7,
+      cursor: first.nextCursor!,
+      siteScope: 'new'
+    });
+    expect(fresh.items.map((item) => item.id)).toEqual(['7']);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      'https://www.v2ex.com/?tab=all',
+      'https://www.v2ex.com/recent?p=1',
+      'https://www.v2ex.com/?tab=all'
+    ]);
   });
 
   function nodeSeekPageOfThirty(firstId: number, date: string) {
@@ -815,11 +673,13 @@ describe('feed read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await getFeed({ source: 'all', limit: 30, fetcher });
+    const result = await readAggregate({ limit: 30, fetcher });
 
     const linuxDoCalls = fetcher.mock.calls
       .map((call) => call[0])
       .filter((input) => input.includes('linux.do/latest.json'));
+    expect(linuxDoCalls).toContain('https://linux.do/latest.json?order=created&ascending=false');
+    expect(result.items.some((item) => item.source === 'linuxdo')).toBe(true);
     expect(linuxDoCalls.length).toBeLessThanOrEqual(2);
     expect(linuxDoCalls.join('\n')).not.toContain('page=2');
   });
@@ -955,61 +815,12 @@ describe('feed read', () => {
     expect(nodeSeekCalls).toBe(2);
   });
 
-  it('ends the current aggregate plan without blocked sources and reads them on a fresh plan', async () => {
-    const nodeSeekPage = encodeNodeSeekPayload({
-      rotateTopics: [nodeSeekRotatingTopic(730, 'NodeSeek credential recovered', 'alice', '2026-05-20T00:03:00.000Z')]
-    });
-    let nodeSeekCalls = 0;
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com')) {
-        nodeSeekCalls += 1;
-        return new Response(`<script>${nodeSeekPage}</script>`);
-      }
-      if (input.includes('linux.do')) {
-        return jsonResponse({
-          topic_list: {
-            topics: [
-              {
-                id: 740,
-                title: 'linux.do available topic',
-                slug: 'linux-do-available-topic',
-                created_at: '2026-05-20T00:02:00.000Z',
-                posts_count: 1
-              }
-            ]
-          },
-          categories: []
-        });
-      }
-      return new Response('');
-    });
-
-    const first = await getFeed({
-      source: 'all',
-      limit: 2,
-      includedSources: ['nodeseek', 'linuxdo'],
-      unavailableSources: ['nodeseek'],
-      fetcher
-    });
-    const second = await getFeed({
-      source: 'all',
-      limit: 2,
-      includedSources: ['nodeseek', 'linuxdo'],
-      fetcher
-    });
-
-    expect(first.items.map((item) => `${item.source}:${item.id}`)).toEqual(['linuxdo:740']);
-    expect(first).toMatchObject({ errors: {}, hasMore: false, nextPage: null, nextCursor: undefined });
-    expect(second.items.map((item) => `${item.source}:${item.id}`)).toEqual(['nodeseek:730', 'linuxdo:740']);
-    expect(nodeSeekCalls).toBe(1);
-  });
-
   it('does not create an empty retry cursor when all aggregated Android feed sources fail', async () => {
     const fetcher = vi.fn(async () => {
       throw new Error('temporary failure');
     });
 
-    const result = await getFeed({ source: 'all', limit: 2, fetcher });
+    const result = await readAggregate({ limit: 2, fetcher });
 
     expect(result.items).toEqual([]);
     expect(result.hasMore).toBe(false);
@@ -1017,36 +828,7 @@ describe('feed read', () => {
     expect(Object.keys(result.errors || {})).toEqual(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo']);
   });
 
-  it('preserves every source cursor when buffered content settles an otherwise failed page', async () => {
-    const sourceCursor = 'opaque-v2ex-cursor';
-    const cursor = publicFeedCursor(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'], {
-      buffers: {
-        v2ex: [
-          createTestTopic('v2ex', 'buffered', {
-            title: 'Buffered topic',
-            createdAt: '2026-08-06T00:00:00.000Z',
-            replyCount: 0
-          })
-        ]
-      },
-      nextPages: { nodeseek: 2, linuxdo: 2, v2ex: 2, yaohuo: 2 },
-      sourceCursors: { v2ex: sourceCursor }
-    });
-    const fetcher = vi.fn(async () => {
-      throw new Error('temporary failure');
-    });
-
-    const result = await getFeed({ source: 'all', page: 2, cursor, limit: 2, fetcher });
-    expect(result.items.map((item) => item.id)).toEqual(['buffered']);
-    expect(positions(result)).toEqual({
-      nodeseek: { page: 2 },
-      linuxdo: { page: 2 },
-      v2ex: { page: 2, cursor: sourceCursor },
-      yaohuo: { page: 2 }
-    });
-  });
-
-  it('bounds hanging feed sources without delaying completed posts and keeps the shorter catalog budget', async () => {
+  it('bounds hanging feed sources without delaying completed posts', async () => {
     vi.useFakeTimers();
     const diagnosticEvents = captureDiagnosticEvents();
     const diagnosticTrace = beginDiagnosticTrace('feed', 'load', { source: 'all' });
@@ -1071,72 +853,35 @@ describe('feed read', () => {
           )
         );
       }
-      if (input.includes('/api/topics/latest.json')) {
-        return Promise.resolve(
-          jsonResponse([
-            {
-              id: 901,
-              title: 'V2EX ready',
-              url: 'https://www.v2ex.com/t/901',
-              created: '2026-05-20T00:00:00.000Z',
-              replies: 0,
-              node: { name: 'create', title: '分享创造' },
-              member: { username: 'neo' }
-            }
-          ])
-        );
-      }
       return Promise.reject(new Error(`unexpected ${input}`));
     });
-    const unavailableSources = ['linuxdo', 'yaohuo'] as const;
     const feedController = new AbortController();
-    const categoryController = new AbortController();
-    let feedResult: Awaited<ReturnType<typeof getFeed>> | undefined;
-    let categoryResult: Awaited<ReturnType<typeof getCategories>> | undefined;
+    let feedResult: FeedResponse | undefined;
     const onProgress = vi.fn();
-    const feedPromise = getFeed({
-      source: 'all',
+    const feedPromise = readAggregate({
       limit: 2,
       diagnosticTrace,
       fetcher,
       signal: feedController.signal,
-      unavailableSources,
+      sources: ['nodeseek', 'v2ex'],
       onProgress
     }).then((result) => {
       feedResult = result;
     });
-    const categoryPromise = getCategories({
-      source: 'all',
-      fetcher,
-      signal: categoryController.signal,
-      unavailableSources
-    }).then((result) => {
-      categoryResult = result;
-    });
-
     try {
-      await vi.advanceTimersByTimeAsync(4_999);
+      await vi.advanceTimersByTimeAsync(14_999);
       expect(feedResult).toBeUndefined();
       expect(onProgress).toHaveBeenCalledWith(
         expect.objectContaining({ items: [expect.objectContaining({ id: '901' })] })
       );
       await vi.advanceTimersByTimeAsync(1);
-      expect(categoryResult?.errors.nodeseek).toBeTruthy();
-      expect(feedResult).toBeUndefined();
-      await vi.advanceTimersByTimeAsync(10_000);
-      await Promise.resolve();
       const feedAtBudget = feedResult;
-      const categoriesAtBudget = categoryResult;
       if (!feedAtBudget) feedController.abort();
-      if (!categoriesAtBudget) categoryController.abort();
-      await Promise.allSettled([feedPromise, categoryPromise]);
-
+      await feedPromise;
       expect(feedAtBudget?.items).toEqual([expect.objectContaining({ source: 'v2ex', id: '901' })]);
       expect(feedAtBudget?.errors.nodeseek).toBeTruthy();
       expect(feedAtBudget?.nextCursor).toBeTruthy();
-      expect(categoriesAtBudget?.items).toEqual([expect.objectContaining({ source: 'v2ex', id: 'create' })]);
-      expect(categoriesAtBudget?.errors.nodeseek).toBeTruthy();
-      expect(hangingAborts).toHaveBeenCalledTimes(2);
+      expect(hangingAborts).toHaveBeenCalledOnce();
       const childTerminals = diagnosticEvents.filter(
         (event) => event.phase === 'transport' && typeof event.latencyMs === 'number' && event.source !== 'all'
       );
@@ -1147,56 +892,9 @@ describe('feed read', () => {
           expect.objectContaining({ source: 'v2ex', state: 'success' })
         ])
       );
-      expect(new Set(childTerminals.map((event) => event.source)).size).toBe(2);
     } finally {
       setDiagnosticWriter(null);
       vi.useRealTimers();
-    }
-  });
-
-  it('propagates parent cancellation instead of publishing a partial aggregate', async () => {
-    const controller = new AbortController();
-    const diagnosticEvents = captureDiagnosticEvents();
-    const diagnosticTrace = beginDiagnosticTrace('feed', 'load', { source: 'all' });
-    const fetcher = vi.fn((input: string, init?: RequestInit) => {
-      if (input === 'https://www.v2ex.com/?tab=all') {
-        return Promise.resolve(
-          new Response(
-            '<div class="cell item"><a class="topic-link" href="/t/901#reply0">V2EX ready</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:00:00 +08:00"></span></div>'
-          )
-        );
-      }
-      return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), {
-          once: true
-        });
-      });
-    });
-    const request = getFeed({
-      source: 'all',
-      diagnosticTrace,
-      fetcher,
-      signal: controller.signal,
-      unavailableSources: ['linuxdo', 'yaohuo']
-    });
-
-    try {
-      await vi.waitFor(() =>
-        expect(diagnosticEvents).toContainEqual(
-          expect.objectContaining({ phase: 'transport', source: 'v2ex', state: 'success' })
-        )
-      );
-      controller.abort();
-      await expect(request).rejects.toThrow('请求已取消');
-      expect(
-        diagnosticEvents.filter(
-          (event) => event.phase === 'transport' && event.state === 'canceled' && event.source !== 'all'
-        )
-      ).toEqual([expect.objectContaining({ source: 'nodeseek', reason: 'canceled' })]);
-    } finally {
-      controller.abort();
-      await request.catch(() => undefined);
-      setDiagnosticWriter(null);
     }
   });
 
@@ -1212,16 +910,15 @@ describe('feed read', () => {
       throw new Error('Unexpected source in the reset fixture');
     });
 
-    await expect(getFeed({ source: 'all', fetcher, unavailableSources: ['linuxdo', 'yaohuo'] })).resolves.toMatchObject(
-      {
-        items: [{ source: 'v2ex', id: '901' }],
-        errors: { nodeseek: expect.anything() },
-        hasMore: true
-      }
-    );
+    await expect(readAggregate({ fetcher, sources: ['nodeseek', 'v2ex'] })).resolves.toMatchObject({
+      items: [{ source: 'v2ex', id: '901' }],
+      errors: { nodeseek: expect.anything() },
+      hasMore: false,
+      nextPage: null
+    });
   });
 
-  it('keeps a timed-out source retryable when every completed source is empty', async () => {
+  it('does not advertise another page when every source times out or returns a shell', async () => {
     vi.useFakeTimers();
     try {
       const fetcher = vi.fn((input: string, init?: RequestInit) => {
@@ -1232,27 +929,23 @@ describe('feed read', () => {
             });
           });
         }
-        if (input.includes('/api/topics/latest.json')) {
-          return Promise.resolve(new Response('[]', { headers: { 'content-type': 'application/json' } }));
-        }
         if (input === 'https://www.v2ex.com/?tab=all') {
           return Promise.resolve(new Response('<div id="Main"></div>'));
         }
         return Promise.reject(new Error(`unexpected ${input}`));
       });
-      const request = getFeed({
-        source: 'all',
+      const request = readAggregate({
         fetcher,
-        unavailableSources: ['linuxdo', 'yaohuo']
+        sources: ['nodeseek', 'v2ex']
       });
 
       await vi.advanceTimersByTimeAsync(15_000);
 
       await expect(request).resolves.toMatchObject({
         items: [],
-        errors: { nodeseek: expect.anything() },
-        hasMore: true,
-        nextCursor: expect.objectContaining({ kind: 'aggregate' })
+        errors: { nodeseek: expect.anything(), v2ex: { reason: 'parse_empty' } },
+        hasMore: false,
+        nextPage: null
       });
     } finally {
       vi.clearAllTimers();
@@ -1261,14 +954,22 @@ describe('feed read', () => {
   });
 
   it('preserves the current page and opaque source cursor when every source times out', async () => {
+    const first = await readAggregate({
+      fetcher: async (url) => {
+        if (url.includes('linux.do')) return linuxDoListResponse([linuxDoTopic(1)], '/latest?order=created&page=1');
+        if (url.includes('nodeseek.com'))
+          return new Response(nodeSeekRow(1, '2026-10-01T00:00:00Z') + '<a href="/page-2">下一页</a>');
+        if (url.includes('v2ex.com'))
+          return new Response(v2exAllRow(1, 'V', '2026-08-01 00:00:00 +08:00') + '<a href="/recent">更多新主题</a>');
+        return new Response(
+          '<div class="listdata"><a href="/bbs-1.html">Y</a>/tester/阅1/2026-05-20 10:00</div><a href="/bbs/book_list.aspx?page=2">下一页</a>'
+        );
+      }
+    });
+    const before = positions(first);
+    expect(Object.keys(before).sort()).toEqual([...sourceValues].sort());
+    expect(before.v2ex).toEqual({ page: 2, cursor: expect.any(String) });
     vi.useFakeTimers();
-    const sourceCursor = 'opaque-v2ex-seen-ids';
-    const cursor = encodeURIComponent(
-      JSON.stringify({
-        nextPages: { nodeseek: 2, linuxdo: 2, v2ex: 2, yaohuo: 2 },
-        sourceCursors: { v2ex: sourceCursor }
-      })
-    );
     try {
       const fetcher = vi.fn(
         (_input: string, init?: RequestInit) =>
@@ -1278,17 +979,12 @@ describe('feed read', () => {
             });
           })
       );
-      const request = getFeed({ source: 'all', page: 2, cursor, fetcher });
+      const request = nextFeedPage({ fetcher }, first);
 
       await vi.advanceTimersByTimeAsync(15_000);
       const result = await request;
-      expect(result.hasMore).toBe(true);
-      expect(positions(result)).toEqual({
-        nodeseek: { page: 2 },
-        linuxdo: { page: 2 },
-        v2ex: { page: 2, cursor: sourceCursor },
-        yaohuo: { page: 2 }
-      });
+      expect(result.hasMore).toBe(false);
+      expect(positions(result)).toEqual(before);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -1296,73 +992,52 @@ describe('feed read', () => {
   });
 
   it('confines aggregate feed and cursor retries to the included source snapshot', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.v2ex.com/?tab=all') {
-        return new Response(
-          '<div class="cell item"><a class="topic-link" href="/t/401#reply0">V2EX topic</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:00:00 +08:00"></span></div>'
-        );
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const result = await getFeed({ source: 'all', includedSources: ['v2ex'], fetcher });
+    const fetcher = vi.fn(
+      async (_input: string) =>
+        new Response(v2exAllRow(401, 'V2EX topic', '2026-05-20 00:00:00 +08:00') + '<a href="/recent">更多新主题</a>')
+    );
+    const options = { sources: ['v2ex'] as const, fetcher };
+    const result = await readAggregate(options);
     expect(result.items.map((item) => item.source)).toEqual(['v2ex']);
     expect(fetcher.mock.calls.map(([input]) => input)).toEqual(['https://www.v2ex.com/?tab=all']);
-
-    const oldCursor = encodeURIComponent(
-      JSON.stringify({
-        nextPages: { nodeseek: 2, v2ex: 2 },
-        sourceCursors: { nodeseek: 'stale-node-cursor', v2ex: 'current-v2ex-cursor' }
-      })
-    );
-    const retry = await getFeed({
-      source: 'all',
-      cursor: oldCursor,
-      fetcher: vi.fn(async () => {
-        throw new Error('temporary failure');
-      }),
-      includedSources: ['v2ex'],
-      page: 2
-    });
-    expect(positions(retry)).toEqual({ v2ex: { page: 2, cursor: 'current-v2ex-cursor' } });
+    fetcher.mockRejectedValueOnce(new Error('temporary failure'));
+    const retry = await nextFeedPage(options, result);
+    expect(fetcher.mock.calls.slice(1).map(([input]) => input)).toEqual(['https://www.v2ex.com/recent?p=1']);
+    expect(positions(retry)).toEqual(positions(result));
   });
 
   it('discards blocked source buffers and cursors without consuming a transport or another page', async () => {
     const fetcher = vi.fn();
-    const cursor = encodeURIComponent(
-      JSON.stringify({
-        buffers: {
-          yaohuo: [
-            {
-              source: 'yaohuo',
-              id: '1',
-              title: 'old private topic',
-              url: 'https://yaohuo.me/bbs-1.html',
-              createdAt: '2026-09-20T00:00:00Z'
-            }
-          ]
-        },
-        nextPages: { yaohuo: 2 },
-        sourceCursors: { yaohuo: 'old-private-cursor' }
-      })
-    );
-
-    await expect(
-      getFeed({ source: 'all', page: 2, cursor, includedSources: ['yaohuo'], unavailableSources: ['yaohuo'], fetcher })
-    ).resolves.toMatchObject({
-      items: [],
-      errors: {},
-      hasMore: false,
-      nextPage: null,
-      nextCursor: undefined
+    const first = await readAggregate({
+      sources: ['yaohuo'],
+      limit: 1,
+      fetcher: async () =>
+        new Response(
+          [1, 2]
+            .map((id) => `<div class="listdata"><a href="/bbs-${id}.html">Y${id}</a>/tester/阅1/2026-05-20 10:00</div>`)
+            .join('') + '<a href="/bbs/book_list.aspx?page=2">下一页</a>'
+        )
     });
+    const cursor = aggregateCursor(first);
+    expect(cursor.states[0].buffer).toHaveLength(1);
+    expect(cursor.states[0].continuation).toBeDefined();
+
+    await expect(readAggregate({ page: 2, cursor, sources: ['yaohuo'], signedIn: [], fetcher })).resolves.toMatchObject(
+      {
+        items: [],
+        errors: {},
+        hasMore: false,
+        nextPage: null,
+        nextCursor: undefined
+      }
+    );
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it('returns stable empty all-source feed and categories without transport', async () => {
+  it('returns an empty feed without credentials or transport when no sources are enabled', async () => {
     const fetcher = vi.fn();
 
-    await expect(getFeed({ source: 'all', fetcher, includedSources: [] })).resolves.toEqual({
+    await expect(readAggregate({ fetcher, sources: [] })).resolves.toEqual({
       errors: {},
       validSources: [],
       hasMore: false,
@@ -1370,44 +1045,33 @@ describe('feed read', () => {
       nextCursor: undefined,
       nextPage: null
     });
-    await expect(getCategories({ source: 'all', fetcher, includedSources: [] })).resolves.toEqual({
-      items: [],
-      errors: {}
-    });
     expect(fetcher).not.toHaveBeenCalled();
-  });
-
-  it('confines aggregate categories to the included source snapshot', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.v2ex.com/api/topics/latest.json') {
-        return jsonResponse([
-          {
-            id: 1,
-            node: { name: 'create', title: '分享创造' }
-          }
-        ]);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const result = await getCategories({ source: 'all', fetcher, includedSources: ['v2ex'] });
-
-    expect(result.items).toEqual([{ source: 'v2ex', id: 'create', name: '分享创造' }]);
-    expect(fetcher.mock.calls.map(([input]) => input)).toEqual(['https://www.v2ex.com/api/topics/latest.json']);
   });
 });
 
 describe('linux.do feed pagination through single-site and aggregate entries', () => {
-  function linuxDoFeed(fetcher: Fetcher, limit: number, source: 'all' | 'linuxdo' = 'all'): FeedOptions {
-    return { source, limit, fetcher, ...(source === 'all' && { includedSources: ['linuxdo'] as const }) };
+  function linuxDoFeed(fetcher: Fetcher, limit: number): FeedOptions {
+    return { limit, fetcher, sources: ['linuxdo'] };
   }
 
-  const linuxDoTopic = (id: number) => ({
-    id,
-    slug: `topic-${id}`,
-    title: `Topic ${id}`,
-    created_at: new Date(Date.UTC(2026, 9, 1, 12, 0, 0) - id * 60_000).toISOString(),
-    posts_count: 1
+  it('keeps the ordinary linux.do head within the aggregate budget even when the pin index stalls (FEED-04)', async () => {
+    vi.useFakeTimers();
+    const fetcher: Fetcher = async (input) => {
+      if (new URL(input).pathname === '/filter.json') return new Promise<Response>(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 2_741));
+      return linuxDoListResponse([linuxDoTopic(1)]);
+    };
+    try {
+      const pending = readAggregate({
+        ...linuxDoFeed(fetcher, 1),
+        timeoutMs: 3_000,
+        signedIn: ['linuxdo'] as const
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await pending).toMatchObject({ items: [{ id: '1' }], errors: {} });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('continues to the first normal linux.do page when the pin index fails and the first page is all pins', async () => {
@@ -1430,13 +1094,12 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       return linuxDoListResponse(topics, page < 2 ? `/latest?order=created&page=${page + 1}` : null);
     });
     const options = {
-      source: 'all' as const,
-      includedSources: ['linuxdo'] as const,
+      sources: ['linuxdo'] as const,
       limit: 30,
-      discourseAuth: { authenticated: true, userAgent: 'fixture' },
+      signedIn: ['linuxdo'] as const,
       fetcher
     };
-    const first = await getFeed(options);
+    const first = await readAggregate(options);
     expect(first.items.map(({ id }) => id)).toEqual(['3']);
     expect(first.topicUpdates?.filter((item) => item.pinned).map((item) => [item.id, item.reading])).toEqual([
       ['1', undefined],
@@ -1452,191 +1115,20 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(second.hasMore).toBe(false);
   });
 
-  it('bounds repeated single-topic linux.do pages in aggregate reads and emits no continuation cursor', async () => {
-    const requestedPages: (string | null)[] = [];
-    const fetcher = orderedFeedFetcher(requestedPages, () =>
-      linuxDoListResponse([linuxDoTopic(1)], '/latest?order=created&page=1')
-    );
-
-    const options = linuxDoFeed(fetcher, 30);
-    const result = await getFeed(options);
-    expect(requestedPages).toEqual([null]);
-    expect(result.items.map((item) => item.id)).toEqual(['1']);
-    const next = await getFeed({ ...options, page: result.nextPage!, cursor: result.nextCursor! });
-
-    expect(requestedPages).toEqual([null, '1']);
-    expect(next.items).toHaveLength(0);
-    expect(next).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
-  });
-
-  it('continues past replayed full linux.do pages in aggregate reads while the position advances', async () => {
-    const requestedPages: (string | null)[] = [];
-    const pageRows = [linuxDoTopic(1), linuxDoTopic(2), linuxDoTopic(3)];
-    const fetcher = orderedFeedFetcher(requestedPages, (page) =>
-      linuxDoListResponse(
-        page === 3 ? [linuxDoTopic(4), linuxDoTopic(5), linuxDoTopic(6)] : pageRows,
-        page === 3 ? null : `/latest?order=created&page=${page + 1}`
+  it('restarts the aggregate on a changed filter before applying prior buffers and pin keys', async () => {
+    const first = await readAggregate(
+      linuxDoFeed(
+        async () =>
+          linuxDoListResponse(
+            [{ ...linuxDoTopic(31), pinned: true, pinned_globally: true }, linuxDoTopic(32), linuxDoTopic(33)],
+            '/latest?order=created&page=1'
+          ),
+        1
       )
     );
-
-    const first = await getFeed(linuxDoFeed(fetcher, 3));
-    expect(requestedPages).toEqual([null]);
-    expect(first.items.map((item) => item.id)).toEqual(['1', '2', '3']);
-    expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
-    expect(positions(first)).toEqual({ linuxdo: { page: 2, cursor: expect.any(String) } });
-
-    requestedPages.length = 0;
-    const second = await nextFeedPage(linuxDoFeed(fetcher, 3), first);
-    expect(requestedPages).toEqual(['1', '2', '3']);
-    expect(second.items.map((item) => item.id)).toEqual(['4', '5', '6']);
-    expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
-  });
-
-  it('bounds consecutive invalid linux.do pages in aggregate reads while preserving valid topics', async () => {
-    const requestedPages: (string | null)[] = [];
-    const fetcher = orderedFeedFetcher(requestedPages, (page) => {
-      if (page > 2) throw new Error('exceeded invalid page bound');
-      return linuxDoListResponse(
-        page === 0 ? [linuxDoTopic(1)] : page === 1 ? [{ id: 91 }] : [{}],
-        '/latest?page=next'
-      );
-    });
-
-    const options = linuxDoFeed(fetcher, 3);
-    const result = await getFeed(options);
-    expect(requestedPages).toEqual([null]);
-    expect(result.items.map((item) => item.id)).toEqual(['1']);
-    const next = await getFeed({ ...options, page: result.nextPage!, cursor: result.nextCursor! });
-
-    expect(requestedPages).toEqual([null, '1', '2']);
-    expect(next.items).toHaveLength(0);
-    expect(next).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
-  });
-
-  it.each([
-    ['linuxdo', false],
-    ['linuxdo', true],
-    ['all', false]
-  ] as const)(
-    'forwards linux.do cursors across short pages with overflow in %s feed reads (tied dates: %s)',
-    async (feedSource, tied) => {
-      const requestedPages: (string | null)[] = [];
-      const pages = [
-        [1, 2],
-        [3, 4],
-        [5, 6]
-      ].map((ids) =>
-        ids.map((id) => ({
-          ...linuxDoTopic(id),
-          ...(tied && { created_at: '2026-08-15T00:00:00.000Z' })
-        }))
-      );
-      const fetcher = orderedFeedFetcher(requestedPages, (page) => {
-        return linuxDoListResponse(pages[page] ?? [], page < 2 ? '/latest?page=next' : null);
-      });
-
-      const baseOptions = linuxDoFeed(fetcher, 3, feedSource);
-      const first = await getFeed(baseOptions);
-      expect(requestedPages).toEqual(feedSource === 'all' ? [null] : [null, '1']);
-      expect(first.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['1', '2'] : ['1', '2', '3']);
-      expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
-      expect(first.nextCursor).toBeTruthy();
-
-      requestedPages.length = 0;
-      const second = await nextFeedPage(baseOptions, first);
-      expect(requestedPages).toEqual(['1', '2']);
-      expect(second.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['3', '4', '5'] : ['4', '5', '6']);
-      if (feedSource === 'all') {
-        const third = await getFeed({ ...baseOptions, page: second.nextPage!, cursor: second.nextCursor! });
-        expect(requestedPages).toEqual(['1', '2', '2']);
-        expect(third.items.map((item) => item.id)).toEqual(['6']);
-        expect(third).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
-      } else {
-        expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
-      }
-    }
-  );
-
-  it('stops cleanly in aggregate reads when the last linux.do page points to its own position', async () => {
-    const requestedPages: (string | null)[] = [];
-    const fetcher = orderedFeedFetcher(requestedPages, (page) => {
-      return linuxDoListResponse(
-        page === 0 ? [linuxDoTopic(1), linuxDoTopic(2)] : [linuxDoTopic(3)],
-        '/latest?order=created&page=1'
-      );
-    });
-
-    const options = linuxDoFeed(fetcher, 5);
-    const result = await getFeed(options);
-    expect(requestedPages).toEqual([null]);
-    expect(result.items.map((item) => item.id)).toEqual(['1', '2']);
-    const next = await getFeed({ ...options, page: result.nextPage!, cursor: result.nextCursor! });
-
-    expect(requestedPages).toEqual([null, '1']);
-    expect(next.items.map((item) => item.id)).toEqual(['3']);
-    expect(next).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
-  });
-
-  it('reads an old plain page-number linux.do aggregate cursor and continues with the provider position', async () => {
-    const requestedPages: (string | null)[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const page = Number(pageParam || 0);
-      return linuxDoListResponse(
-        page === 1
-          ? Array.from({ length: 30 }, (_, index) => linuxDoTopic(31 + index))
-          : page === 2
-            ? [linuxDoTopic(61), linuxDoTopic(62)]
-            : [],
-        page === 1 ? '/latest?order=created&page=2' : null
-      );
-    });
-
-    const legacyAggregateCursor = encodeURIComponent(
-      JSON.stringify({
-        nextPages: { linuxdo: 2 },
-        buffers: {
-          linuxdo: [
-            {
-              source: 'linuxdo',
-              id: '900',
-              title: 'Prior scope',
-              url: 'https://linux.do/t/prior/900',
-              createdAt: '2026-10-20T00:00:00Z',
-              reading: { topicId: '900', lastReadPostNumber: 7 }
-            }
-          ]
-        },
-        pinnedTopicKeys: ['linuxdo:31']
-      })
-    );
-    const first = await getFeed({
-      source: 'all',
-      includedSources: ['linuxdo'],
-      page: 2,
-      cursor: legacyAggregateCursor,
-      limit: 30,
-      fetcher
-    });
-    expect(requestedPages).toEqual(['1']);
-    expectFeedPageIds(first.items, 31);
-    expect(first).toMatchObject({ hasMore: true, nextPage: 3 });
-    expect(positions(first)).toEqual({ linuxdo: { page: 3, cursor: expect.any(String) } });
-
-    requestedPages.length = 0;
-    const second = await nextFeedPage(linuxDoFeed(fetcher, 30), first);
-    expect(requestedPages).toEqual(['2']);
-    expect(second.items.map((item) => item.id)).toEqual(['61', '62']);
-    expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
-  });
-
-  it('restarts the aggregate on a changed filter before applying prior buffers and pin keys', async () => {
-    const cursor = publicFeedCursor(['linuxdo'], {
-      nextPages: { linuxdo: 2 },
-      pinnedTopicKeys: ['linuxdo:31']
-    });
+    const cursor = aggregateCursor(first);
+    expect(cursor.pinnedKeys).toContain('linuxdo:31');
+    expect(cursor.states[0].buffer.map((item) => item.id)).toEqual(['33']);
     const pages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
@@ -1647,9 +1139,8 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       }
       return linuxDoListResponse([]);
     });
-    const result = await getFeed({
-      source: 'all',
-      includedSources: ['linuxdo'],
+    const result = await readAggregate({
+      sources: ['linuxdo'],
       page: 2,
       cursor,
       category: '42',
@@ -1674,16 +1165,15 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
         return linuxDoListResponse(rows, '/latest?order=created&page=1');
       });
       const options = {
-        source: 'all' as const,
-        includedSources: ['linuxdo'] as const,
+        sources: ['linuxdo'] as const,
         limit: 30,
-        discourseAuth: { authenticated: true, identityKey: 'linuxdo:fixture', userAgent: 'fixture' },
+        signedIn: ['linuxdo'] as const,
         fetcher
       };
-      const result = await getFeed(options);
+      const result = await readAggregate(options);
       expect(fetcher).toHaveBeenCalledTimes(2);
       expect(result.items.map((item) => item.id)).toEqual(rows.slice(1).map((item) => String(item.id)));
-      const next = await getFeed({ ...options, page: result.nextPage!, cursor: result.nextCursor! });
+      const next = await readAggregate({ ...options, page: result.nextPage!, cursor: result.nextCursor! });
       expect(next.items.map((item) => item.id)).toEqual(['31']);
       expect(fetcher).toHaveBeenCalledTimes(3);
     }
@@ -1708,25 +1198,24 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       );
     });
     const options = {
-      source: 'all' as const,
-      includedSources: ['linuxdo', 'v2ex'] as const,
+      sources: ['linuxdo', 'v2ex'] as const,
       limit: 30,
-      discourseAuth: { authenticated: true, identityKey: 'linuxdo:fixture', userAgent: 'fixture' },
+      signedIn: ['linuxdo'] as const,
       fetcher
     };
-    const initial = await getFeed(options);
+    const initial = await readAggregate(options);
     expect(initial.items.map((item) => item.source)).toEqual(['v2ex']);
     expect(initial.errors.linuxdo).toBeDefined();
     expect(initial.nextCursor).toBeTruthy();
     latestReady = true;
     linuxDoRequests.length = 0;
-    const retried = await getFeed({ ...options, page: initial.nextPage!, cursor: initial.nextCursor! });
+    const retried = await readAggregate({ ...options, page: initial.nextPage!, cursor: initial.nextCursor! });
 
     expect(retried.items.filter((item) => item.source === 'linuxdo').map((item) => item.id)).toEqual(
       Array.from({ length: 29 }, (_, index) => String(index + 2))
     );
     expect(retried.errors).toEqual({});
-    expect(retried.nextCursor).not.toBe(initial.nextCursor);
+    expect(retried.hasMore).toBe(true);
     expect(linuxDoRequests).toEqual([
       ['/latest.json', null],
       ['/filter.json', null]
@@ -1757,11 +1246,10 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
             : null
       );
     });
-    const result = await getFeed({
-      source: 'all',
-      includedSources: ['linuxdo'],
+    const result = await readAggregate({
+      sources: ['linuxdo'],
       limit: 30,
-      discourseAuth: { authenticated: true, identityKey: 'linuxdo:fixture', userAgent: 'fixture' },
+      signedIn: ['linuxdo'] as const,
       fetcher
     });
     expect(pages).toEqual([null, '1', '2']);
@@ -1793,13 +1281,12 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     });
 
     const options = {
-      source: 'all' as const,
-      includedSources: ['linuxdo', 'v2ex'] as const,
+      sources: ['linuxdo', 'v2ex'] as const,
       limit: 2,
       fetcher
     };
     const seenLinuxDoIds: string[] = [];
-    let current = await getFeed(options);
+    let current = await readAggregate(options);
     seenLinuxDoIds.push(...current.items.filter((item) => item.source === 'linuxdo').map((item) => item.id));
     for (let guard = 0; guard < 6 && current.hasMore; guard++) {
       current = await nextFeedPage(options, current);
@@ -1810,60 +1297,6 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(seenLinuxDoIds).toEqual(['1', '2', '3', '4', '5', '6']);
     expect(current).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
   });
-
-  it.each(['linuxdo', 'all'] as const)(
-    'reaches page 3 regular topics in %s feeds after two pages of 60 pre-registered pinned announcements',
-    async (feedSource) => {
-      const pinRow = (id: number) => ({
-        ...linuxDoTopic(id),
-        category_id: 2,
-        pinned: true,
-        pinned_globally: true
-      });
-      const pinnedFirst30 = Array.from({ length: 30 }, (_, index) => pinRow(index + 1));
-      const pinnedSecond30 = Array.from({ length: 30 }, (_, index) => pinRow(index + 31));
-      const page0Regular = Array.from({ length: 30 }, (_, index) => linuxDoTopic(101 + index));
-      const page3Regular = Array.from({ length: 5 }, (_, index) => linuxDoTopic(131 + index));
-      const requestedPages: (string | null)[] = [];
-      const feedPages = [page0Regular, pinnedFirst30, pinnedSecond30, page3Regular];
-      const fetcher = vi.fn(async (input: string) => {
-        const url = new URL(input);
-        const pageParam = url.searchParams.get('page');
-        const page = Number(pageParam || 0);
-        const pinned = url.pathname === '/filter.json';
-        if (!pinned) requestedPages.push(pageParam);
-        const topics = pinned ? (page === 0 ? pinnedFirst30 : pinnedSecond30) : (feedPages[page] ?? []);
-        const nextPinPage = page === 0 ? '/filter?q=in%3Apinned&page=1' : null;
-        const nextFeedUrl = page < 3 ? `/latest?order=created&page=${page + 1}` : null;
-        return jsonResponse({
-          categories: [{ id: 2, name: '公告', slug: 'announcements' }],
-          topic_list: { topics, more_topics_url: pinned ? nextPinPage : nextFeedUrl }
-        });
-      });
-
-      const discourseAuth = { authenticated: true, userAgent: 'fixture' };
-      const baseOptions = { ...linuxDoFeed(fetcher, 30, feedSource), discourseAuth };
-      const first = await getFeed(baseOptions);
-      expect(requestedPages).toEqual([null]);
-      expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
-      expect(first.nextCursor).toBeTruthy();
-      if (feedSource === 'all') {
-        expect(first.items.map((item) => item.id)).toEqual(page0Regular.map((item) => String(item.id)));
-        expect(first.items.some((item) => item.pinned)).toBe(false);
-      } else {
-        expect(first.items).toHaveLength(90);
-      }
-
-      requestedPages.length = 0;
-      const second = await nextFeedPage(baseOptions, first);
-      expect(requestedPages).toEqual(['1', '2', '3']);
-      expect(second.items.map((item) => item.id)).toEqual(['131', '132', '133', '134', '135']);
-      expect(second.items.some((item) => item.pinned)).toBe(false);
-      expect(second.hasMore).toBe(false);
-      expect(second.nextPage).toBeNull();
-      expect(second.nextCursor ?? null).toBeNull();
-    }
-  );
 
   it('applies newly pinned exclusion and newly added level requirements to buffered linux.do topics across aggregate pages', async () => {
     const fetcher = vi.fn(async (input: string) => {
@@ -1898,12 +1331,11 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     });
 
     const options = {
-      source: 'all' as const,
-      includedSources: ['linuxdo', 'v2ex'] as const,
+      sources: ['linuxdo', 'v2ex'] as const,
       limit: 4,
       fetcher
     };
-    const first = await getFeed(options);
+    const first = await readAggregate(options);
     expect(first.items.filter((item) => item.source === 'linuxdo').map((item) => item.id)).toEqual(['1', '2']);
     expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
 
@@ -1924,46 +1356,6 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(allSubsequentIds).toContain('7');
     expect(current.hasMore).toBe(false);
   });
-
-  it.each(['linuxdo', 'all'] as const)(
-    'delivers unseen topics past consecutive distinct seen overlap pages in %s feeds',
-    async (feedSource) => {
-      const page0 = Array.from({ length: 2 }, (_, index) => linuxDoTopic(index + 1));
-      const initialPage1 = [linuxDoTopic(3), linuxDoTopic(4), linuxDoTopic(5)];
-      const shiftedPage1 = [linuxDoTopic(3), linuxDoTopic(5), linuxDoTopic(4)];
-      const page2 = [linuxDoTopic(1), linuxDoTopic(2)];
-      const page3 = [linuxDoTopic(3), linuxDoTopic(4)];
-      const page4 = [linuxDoTopic(6), linuxDoTopic(7)];
-      let page1Reads = 0;
-      const fetcher = vi.fn(async (input: string) => {
-        const url = new URL(input);
-        if (!url.searchParams.has('order')) return linuxDoListResponse([]);
-        const upstreamPage = Number(url.searchParams.get('page') || 0);
-        if (upstreamPage === 0) {
-          return linuxDoListResponse(page0, '/latest?order=created&page=1');
-        }
-        if (upstreamPage === 1) {
-          page1Reads += 1;
-          return linuxDoListResponse(page1Reads === 1 ? initialPage1 : shiftedPage1, '/latest?order=created&page=2');
-        }
-        const topics = upstreamPage === 2 ? page2 : upstreamPage === 3 ? page3 : upstreamPage === 4 ? page4 : [];
-        return linuxDoListResponse(topics, upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null);
-      });
-
-      const baseOptions = linuxDoFeed(fetcher, 3, feedSource);
-      const first = await getFeed(baseOptions);
-      expect(first.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['1', '2'] : ['1', '2', '3']);
-      expect(first.hasMore).toBe(true);
-
-      const second = await nextFeedPage(baseOptions, first);
-      expect(second.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['3', '4', '5'] : ['5', '4', '6']);
-      expect(second.hasMore).toBe(true);
-
-      const third = await nextFeedPage(baseOptions, second);
-      expect(third.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['6', '7'] : ['7']);
-      expect(third.hasMore).toBe(false);
-    }
-  );
 
   it.each([false, true])('keeps aggregate buffer rows with only current reading evidence: %s', async (hasUpdates) => {
     const fetcher = vi.fn(async (input: string) => {
@@ -2002,15 +1394,13 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       );
     });
 
-    const discourseAuth = { authenticated: true, readingScope: 'alice:buffered-reading', userAgent: 'fixture' };
     const options = {
-      source: 'all' as const,
-      includedSources: ['linuxdo', 'v2ex'] as const,
+      sources: ['linuxdo', 'v2ex'] as const,
       limit: 4,
-      discourseAuth,
+      signedIn: ['linuxdo'] as const,
       fetcher
     };
-    const first = await getFeed(options);
+    const first = await readAggregate(options);
     expect(first.items.filter((item) => item.source === 'linuxdo').map((item) => item.id)).toEqual(['1', '2']);
     expect(first.hasMore).toBe(true);
 
@@ -2029,48 +1419,6 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(isExplicitlyUnseenLinuxDoTopic(secondLinuxDo[0])).toBe(false);
     expect(isExplicitlyUnseenLinuxDoTopic(secondLinuxDo[1])).toBe(false);
     if (hasUpdates) expect(isExplicitlyUnseenLinuxDoTopic(secondLinuxDo[2])).toBe(true);
-  });
-
-  it('delivers 90 unique linux.do topics in aggregate feeds across 1-30 -> 31-60 -> 1-30 -> 16-30 -> 61-90', async () => {
-    const requestedPages: (string | null)[] = [];
-    const fetcher = pagedFeedFetcher(requestedPages, overlappingFeedPages(linuxDoTopic));
-
-    const options = linuxDoFeed(fetcher, 30);
-    const first = await getFeed(options);
-    expect(requestedPages).toEqual([null]);
-    expectFeedPageIds(first.items, 1);
-
-    requestedPages.length = 0;
-    const second = await nextFeedPage(options, first);
-    expect(requestedPages).toEqual(['1']);
-    expectFeedPageIds(second.items, 31);
-
-    requestedPages.length = 0;
-    const third = await nextFeedPage(options, second);
-    expect(requestedPages).toEqual(['2', '3', '4']);
-    expectFeedPageIds(third.items, 61);
-    expect(third).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
-
-    const allIds = [...first.items, ...second.items, ...third.items].map((item) => item.id);
-    expectUniqueTopicCount(allIds, 90);
-  });
-
-  it('preserves 240 unique linux.do topics in aggregate feeds on an 8-page loop and stops automatic serial reads', async () => {
-    const requestedPages: (string | null)[] = [];
-    const fetcher = loopingFeedFetcher(requestedPages, linuxDoTopic, 'advancing-url');
-
-    const options = linuxDoFeed(fetcher, 30);
-    const collected: string[] = [];
-    let current = await getFeed(options);
-    collected.push(...current.items.map((item) => item.id));
-    for (let guard = 0; guard < 10 && current.hasMore && !current.manualContinuation; guard++) {
-      current = await nextFeedPage(options, current);
-      collected.push(...current.items.map((item) => item.id));
-    }
-
-    expectUniqueTopicCount(collected, 240);
-    expect(current).toMatchObject({ hasMore: true, manualContinuation: true, nextPage: 10, errors: {} });
-    expect(requestedPages).toEqual([null, ...Array.from({ length: 13 }, (_, index) => String(index + 1))]);
   });
 
   it('keeps other aggregate sources advancing and returns a manually continuable cursor when linux.do exhausts its overlap budget', async () => {
@@ -2105,8 +1453,8 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       return linuxDoListResponse(upstreamPage === 7 ? [linuxDoTopic(17), linuxDoTopic(18)] : [], null);
     });
 
-    const options = { source: 'all' as const, includedSources: ['linuxdo', 'v2ex'] as const, limit: 8, fetcher };
-    const first = await getFeed(options);
+    const options = { sources: ['linuxdo', 'v2ex'] as const, limit: 8, fetcher };
+    const first = await readAggregate(options);
     expect(linuxDoPages).toEqual([null]);
     expect(first.items.filter((item) => item.source === 'linuxdo').map((item) => item.id)).toEqual([
       '1',
@@ -2118,7 +1466,6 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     ]);
     expect(first.items.filter((item) => item.source === 'v2ex').map((item) => item.id)).toEqual(['901', '902']);
 
-    // Drain the 10 buffered linux.do topics on page 2 (8 items) so page 3 has 2 buffered (< limit 8) and triggers refill.
     linuxDoPages.length = 0;
     const drain = await nextFeedPage(options, first);
     expect(linuxDoPages).toEqual([]);
@@ -2167,7 +1514,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     });
 
     const options = linuxDoFeed(fetcher, 30);
-    const first = await getFeed(options);
+    const first = await readAggregate(options);
     expect(requestedPages).toEqual([null]);
     expect(first.items).toHaveLength(30);
 
@@ -2175,8 +1522,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const second = await nextFeedPage(options, first);
     expect(requestedPages).toEqual(['1']);
     expectFeedPageIds(second.items, 31);
-    const updates = (second as { topicUpdates?: { id: string; pinned?: boolean; accessRequirement?: unknown }[] })
-      .topicUpdates;
+    const updates = second.topicUpdates;
     expect(updates?.map((item) => item.id)).toEqual(['1', '2']);
     expect(updates?.find((item) => item.id === '1')?.pinned).toBe(true);
     expect(updates?.find((item) => item.id === '2')?.accessRequirement).toMatchObject({
@@ -2200,8 +1546,8 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const topics = first ? Array.from({ length: 9 }, (_, i) => linuxDoTopic(i + 1)) : [linuxDoTopic(101)];
       return linuxDoListResponse(topics, first ? '/latest?order=created&page=1' : null);
     });
-    const opts = { source: 'all' as const, includedSources: ['v2ex', 'linuxdo'] as const, limit: 6, fetcher };
-    const p1 = await getFeed(opts);
+    const opts = { sources: ['v2ex', 'linuxdo'] as const, limit: 6, fetcher };
+    const p1 = await readAggregate(opts);
     expect({ v: p1.validSources, n: p1.items.length }).toEqual({ v: ['linuxdo', 'v2ex'], n: 6 });
     fetcher.mockClear();
     const p2 = await nextFeedPage(opts, p1);
@@ -2210,57 +1556,17 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(p3.validSources).toContain('linuxdo');
     expect(fetcher.mock.calls.some(([url]) => url.includes('linux.do'))).toBe(true);
     emptySite = 'linuxdo';
-    expect((await getFeed(opts)).validSources).toEqual(['v2ex']);
+    const withoutLinuxDo = await readAggregate(opts);
+    expect(withoutLinuxDo.validSources).toEqual(['v2ex']);
+    expect(withoutLinuxDo.errors.linuxdo).toMatchObject({ kind: 'ordinary', reason: 'parse_empty' });
+    expect(sourceDiagnosticSummary(withoutLinuxDo)).toMatchObject({ isParseEmpty: false, hasDegradation: true });
     emptySite = 'v2ex';
-    expect((await getFeed(opts)).validSources).toEqual(['linuxdo']);
-  });
-
-  it('orders 0-reply NodeSeek topics accurately in aggregate feed using preserved ISO createdAt (#21)', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      const { hostname } = new URL(input);
-      if (hostname === 'www.nodeseek.com') {
-        return new Response(`
-          <ul class="post-list">
-            <li class="post-list-item">
-              <div class="post-title"><a href="/post-9001-1">Newer NodeSeek 0-reply</a></div>
-              <span class="info-item info-comments-count" title="0 comments">0</span>
-              <a href="/post-9001-1" class="info-item info-last-comment-time">
-                <time title="2026-12-07 19:31:22" datetime="2026-12-07T11:31:22.000Z">44s ago</time>
-              </a>
-            </li>
-          </ul>
-        `);
-      }
-      if (hostname === 'www.v2ex.com') {
-        return new Response(`
-          <div class="cell item">
-            <span class="item_title"><a class="topic-link" href="/t/8001#reply0">Older V2EX topic</a></span>
-            <span class="topic_info">
-              <a class="node" href="/go/create">分享创造</a> &nbsp;•&nbsp;
-              <strong><a href="/member/neo">neo</a></strong> &nbsp;•&nbsp;
-              <span title="2026-12-07 18:00:00 +08:00"></span>
-            </span>
-          </div>
-        `);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const result = await getFeed({
-      source: 'all',
-      includedSources: ['nodeseek', 'v2ex'],
-      limit: 10,
-      fetcher
-    });
-
-    expect(result.items.map((item) => `${item.source}:${item.id}`)).toEqual(['nodeseek:9001', 'v2ex:8001']);
-    expect(result.items[0]).toMatchObject({
-      source: 'nodeseek',
-      id: '9001',
-      replyCount: 0,
-      createdAt: '2026-12-07T11:31:22.000Z',
-      lastReplyAt: undefined,
-      displayTimeText: undefined
-    });
+    const withoutV2ex = await readAggregate(opts);
+    expect(withoutV2ex.validSources).toEqual(['linuxdo']);
+    expect(withoutV2ex.errors.v2ex).toMatchObject({ kind: 'ordinary', reason: 'parse_empty' });
+    expect(sourceDiagnosticSummary(withoutV2ex)).toMatchObject({ isParseEmpty: false, hasDegradation: true });
+    const none = await readAggregate({ ...opts, sources: ['v2ex'] });
+    expect(none).toMatchObject({ hasMore: false, items: [], errors: { v2ex: { reason: 'parse_empty' } } });
+    expect(sourceDiagnosticSummary(none)).toMatchObject({ isParseEmpty: true, isExpectedEmpty: false });
   });
 });

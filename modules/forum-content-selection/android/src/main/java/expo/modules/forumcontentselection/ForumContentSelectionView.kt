@@ -44,16 +44,16 @@ private object LayoutApi34 {
   fun lineBottomWithoutSpacing(layout: Layout, line: Int): Int = layout.getLineBottom(line, false)
 }
 
-class ForumContentSelectionView(
+open class ForumContentSelectionView(
   context: Context,
   appContext: AppContext
 ) : ExpoView(context, appContext),
   ViewTreeObserver.OnPreDrawListener,
   ViewTreeObserver.OnScrollChangedListener {
-  val onAutoScroll by EventDispatcher<Map<String, Any>>()
+  open val onAutoScroll by EventDispatcher<Map<String, Any>>()
   val onSelectionChange by EventDispatcher<Map<String, Any>>()
   val onSelectionError by EventDispatcher<Map<String, Any>>()
-  val onSelectionDragChange by EventDispatcher<Map<String, Any>>()
+  open val onSelectionDragChange by EventDispatcher<Map<String, Any>>()
   val onHorizontalAutoScroll by EventDispatcher<Map<String, Any>>()
   internal var horizontalTargets: Set<String> = emptySet()
 
@@ -191,11 +191,13 @@ class ForumContentSelectionView(
       cancelSelection()
       return
     }
-    val hadActiveSelection = selectionActive || selectionDocument.selection() != null
+    // A delayed long press already belongs to the touched document even
+    // before it has created a logical selection.
+    val hadInteraction = selectionGestureRoot != null || selectionActive || selectionDocument.selection() != null
     when (val update = selectionDocument.replace(pendingRevision, pendingRows)) {
-      ForumSelectionUpdate.Applied -> {
+      ForumSelectionUpdate.Unchanged, ForumSelectionUpdate.Applied -> {
         lastErrorCode = null
-        if (hadActiveSelection && selectionDocument.selection() == null) {
+        if (hadInteraction && update == ForumSelectionUpdate.Applied) {
           cancelSelection()
         } else {
           if (selectionDocument.selection() == null) setSelectionActive(false)
@@ -1010,7 +1012,6 @@ class ForumContentSelectionView(
   }
 
   private fun wordRange(text: String, rawOffset: Int): IntRange {
-    if (text.isEmpty()) return 0 until 0
     val probe = rawOffset.coerceIn(0, text.length - 1)
     val words = BreakIterator.getWordInstance(Locale.getDefault()).apply { setText(text) }
     var start = words.preceding(probe + 1)
@@ -1331,41 +1332,11 @@ class ForumContentSelectionView(
 
   internal fun copySelectionToClipboardForTest(): String? = copyToClipboard()
 
-  internal fun actionModeMenuVisibilityForTest(): Pair<Boolean, Boolean>? = actionMode?.menu?.let { menu ->
-    (menu.findItem(MENU_COPY)?.isVisible == true) to
-      (menu.findItem(MENU_SELECT_ALL)?.isVisible == true)
-  }
-
-  internal fun selectAllFromActionModeForTest(): Boolean =
-    actionMode?.menu?.performIdentifierAction(MENU_SELECT_ALL, 0) == true
-
-  internal fun copyFromActionModeForTest(): Boolean =
-    actionMode?.menu?.performIdentifierAction(MENU_COPY, 0) == true
-
-  internal fun actionModeMenuTitlesForTest(): List<String> = actionMode?.menu?.let { menu ->
-    (0 until menu.size()).map { menu.getItem(it).title.toString() }
-  }.orEmpty()
-
-  internal fun clickActionModeItemWithTitleForTest(title: String): Boolean {
-    val menu = actionMode?.menu ?: return false
-    for (index in 0 until menu.size()) {
-      val item = menu.getItem(index)
-      if (item.title.toString() == title) return menu.performIdentifierAction(item.itemId, 0)
-    }
-    return false
-  }
+  internal val selectionMenu: Menu? get() = actionMode?.menu
 
   internal fun selectAllForTest(): Boolean {
     val documentId = selectionDocument.selection()?.start?.documentId ?: return false
     return selectionDocument.selectAll(documentId).also { changed -> if (changed) refreshOverlay() }
-  }
-
-  internal fun autoScrollFrameForTest(x: Float, y: Float): Map<String, Any>? {
-    lastTouchX = x
-    lastTouchY = y
-    updateDraggedHandle(lastTouchX, lastTouchY)
-    if (!selectionActive || draggingHandle == null) return null
-    return forumAutoScrollPayload(lastTouchY, height, density)?.asEventMap()
   }
 
   internal fun hasSelectionGestureForTest(): Boolean = selectionGestureRoot != null
@@ -1412,17 +1383,16 @@ class ForumContentSelectionView(
     preDrawAttached = false
   }
 
-  private fun failClosed(code: String, rowKey: String? = null) {
-    emitError(code, rowKey)
+  private fun failClosed(code: String) {
+    emitError(code)
     cancelSelection()
   }
 
-  private fun emitError(code: String, rowKey: String? = null) {
-    val diagnosticKey = if (rowKey == null) code else "$code:$rowKey"
-    if (lastErrorCode == diagnosticKey) return
-    lastErrorCode = diagnosticKey
+  private fun emitError(code: String) {
+    if (lastErrorCode == code) return
+    lastErrorCode = code
     onSelectionError(mapOf("code" to code, "revision" to pendingRevision))
-    Log.w(LOG_TAG, if (rowKey == null) "selection-error code=$code" else "selection-error code=$code rowKey=$rowKey")
+    Log.w(LOG_TAG, "selection-error code=$code")
   }
 
   private class CachedMarkedRowAlignment(
@@ -1584,10 +1554,6 @@ private fun resolveTextViewDrawable(context: Context, attribute: Int): Drawable?
   return try { attributes.getDrawable(0)?.mutate() } finally { attributes.recycle() }
 }
 
-internal data class ForumAutoScrollPayload(val deltaDp: Float) {
-  fun asEventMap(): Map<String, Any> = mapOf("delta" to deltaDp)
-}
-
 internal data class ForumSelectionInteractionState(
   val active: Boolean,
   val hasActionMode: Boolean,
@@ -1599,12 +1565,6 @@ private data class BoundForumSelectionSystemAction(
   val request: ForumSelectionSystemActionRequest,
   val action: ForumSelectionSystemAction
 )
-
-internal fun forumAutoScrollPayload(pointerYpx: Float, viewportHeightPx: Int, density: Float): ForumAutoScrollPayload? {
-  if (density <= 0f) return null
-  val deltaPx = forumEdgeScrollDeltaPx(pointerYpx, viewportHeightPx, density)
-  return if (deltaPx == 0f) null else ForumAutoScrollPayload(deltaDp = deltaPx / density)
-}
 
 internal fun forumEdgeScrollDeltaPx(y: Float, height: Int, density: Float): Float {
   if (height <= 0 || density <= 0f) return 0f

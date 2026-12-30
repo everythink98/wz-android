@@ -1,4 +1,5 @@
 import { useInfiniteQuery, useQueryClient, type QueryFunctionContext } from '@tanstack/react-query';
+import { productListMeta } from './productStock';
 import { useCallback, useMemo, type ReactElement } from 'react';
 import { FlatList, type ListRenderItem } from 'react-native';
 import type { StorePage } from '@/domain/store/catalog';
@@ -12,7 +13,8 @@ export function usePersonalCollection<T>(
   key: 'favorites' | 'messages' | 'coupons' | 'orders',
   filter: string,
   load: (page: number, signal: AbortSignal) => Promise<StorePage<T>>,
-  identify: (item: T) => string
+  identify: (item: T) => string,
+  merge?: (previous: T | undefined, next: T) => T
 ) {
   const { user, active, queryKey, status } = useStore();
   const client = useQueryClient();
@@ -24,6 +26,7 @@ export function usePersonalCollection<T>(
     (key !== 'orders' || status?.features.orderRead === true);
   const options = {
     queryKey: collectionKey,
+    meta: key === 'favorites' ? productListMeta : undefined,
     queryFn: ({ pageParam, signal }: QueryFunctionContext<readonly string[], number>) => load(pageParam, signal),
     initialPageParam: 1,
     getNextPageParam: (page: StorePage<T>) => page.nextPage,
@@ -31,7 +34,7 @@ export function usePersonalCollection<T>(
     retry: false
   };
   const query = useInfiniteQuery({ ...options, enabled, refetchOnMount: true });
-  const list = useStoreList(query, enabled, identify, () => client.infiniteQuery({ ...options, pages: 1 }));
+  const list = useStoreList(query, enabled, identify, () => client.infiniteQuery({ ...options, pages: 1 }), merge);
   // A verified receipt remains valid even if the subsequent list refresh fails.
   const applyReceipt = useCallback(
     (change: (items: T[]) => T[]) => {

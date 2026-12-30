@@ -1,6 +1,12 @@
 export const MAX_RECENT_SEARCHES = 20;
 export const MAX_SEARCH_HISTORY_QUERY_LENGTH = 120;
 
+export type SearchHistoryEdits = { entries: string[]; removed: ReadonlySet<string> };
+
+export function mergeSearchHistory(stored: string[], edits: SearchHistoryEdits) {
+  return normalizeSearchHistory([...edits.entries, ...stored], edits.removed);
+}
+
 export function normalizeSearchHistoryEntry(text: string) {
   // In Unicode mode this range matches only unpaired surrogates, including ones saved by older versions.
   const query = text

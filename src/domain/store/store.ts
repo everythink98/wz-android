@@ -9,6 +9,8 @@ export type StoreDestination =
   | { kind: 'coupon'; token: string }
   | { kind: 'orders' | 'personal' | 'messages' | 'favorites' | 'coupons' };
 
+export type StoreEntry = Exclude<StoreDestination, { kind: 'order' }>;
+
 export class StoreError extends Error {
   constructor(
     message: string,
@@ -49,7 +51,7 @@ export function isStorePaymentUrl(value: unknown): value is string {
 }
 
 // Only passive destinations can be opened from forum content.
-export function parseStoreLink(input: string): StoreDestination | undefined {
+export function parseStoreLink(input: string): StoreEntry | undefined {
   const url = trustedAddress(input, STORE_ORIGIN);
   if (!url) return;
   if (url.pathname === '/') return { kind: 'catalog' };

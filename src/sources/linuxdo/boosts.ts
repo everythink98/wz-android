@@ -1,5 +1,7 @@
 import { HTMLElement, TextNode, type Node } from 'node-html-parser';
-import { absoluteUrl, isRecord, parseHtml } from '@/domain/forum/html';
+import { absoluteUrl, parseHtml } from '@/domain/forum/html';
+import { positiveNumber } from '@/domain/forum/numericValues';
+import { isRecord } from '@/domain/shared/record';
 import type { DiscourseBoost, Reply } from '@/domain/forum/models';
 import { discourseDisplayName } from '@/sources/discourse/model';
 import { LINUXDO_BASE_URL, linuxDoAvatarUrl, linuxDoUserUrl } from './protocol';
@@ -8,7 +10,7 @@ export function linuxDoBoostFromData(value: unknown): DiscourseBoost | null {
   if (!isRecord(value) || !Number.isSafeInteger(value.id) || Number(value.id) <= 0 || !isRecord(value.user))
     return null;
   const username = typeof value.user.username === 'string' ? value.user.username.trim() : '';
-  if (!username || typeof value.cooked !== 'string') return null;
+  if (!username || /[\uD800-\uDFFF]/u.test(username) || typeof value.cooked !== 'string') return null;
   const content: DiscourseBoost['content'] = [];
   function visit(node: Node) {
     if (node instanceof TextNode) {
@@ -46,16 +48,26 @@ export function linuxDoBoostFromData(value: unknown): DiscourseBoost | null {
   };
 }
 
+function boostCount(value: unknown) {
+  return Array.isArray(value) ? value.length : positiveNumber(value);
+}
+
 export function linuxDoBoostFields(value: Record<string, unknown>): NonNullable<Reply['siteExtension']> {
   let boosts: Map<number, DiscourseBoost> | undefined;
+  let duplicates = 0;
   if (Array.isArray(value.boosts)) {
     boosts = new Map();
     for (const item of value.boosts) {
       const boost = linuxDoBoostFromData(item);
-      if (boost && !boosts.has(boost.id)) boosts.set(boost.id, boost);
+      if (!boost) continue;
+      if (boosts.has(boost.id)) duplicates++;
+      else boosts.set(boost.id, boost);
     }
   }
+  // Malformed rows still count so an incomplete list cannot confirm a deletion.
+  const count = boostCount(value.boosts) || boostCount(value.boost_count);
   return {
+    ...(count ? { boostCount: count - duplicates } : {}),
     ...(boosts ? { boosts: [...boosts.values()] } : {}),
     ...(typeof value.can_boost === 'boolean' ? { canBoost: value.can_boost } : {})
   };

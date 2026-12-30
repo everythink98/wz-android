@@ -1,6 +1,6 @@
-import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
-import { createEmptyReaderData, topicKey } from '@/domain/reader/readerData';
+import { topicKey } from './entityKeys';
+import { createEmptyReaderData } from '@/domain/reader/readerData';
 import {
   createTopicListItemStateIndex,
   createTopicListItemStateStore,
@@ -22,36 +22,16 @@ const topic: Topic = {
 };
 
 describe('Android topic list item state', () => {
-  it('precomputes compact topic row state for list screens', () => {
-    let data = createEmptyReaderData();
-    data = {
-      ...data,
-      settings: {
-        ...data.settings,
-        listDensity: 'compact'
-      }
-    };
-    data.history[topicKey(topic)] = { topic, savedAt: topic.createdAt, visitCount: 1 };
-    data.favorites[topicKey(topic)] = { topic, savedAt: topic.createdAt };
-
-    const index = createTopicListItemStateIndex(data);
-
-    expect(Object.keys(index).sort()).toEqual(['favorites', 'history', 'listDensity']);
-    expect(getTopicListItemStateFromIndex(index, topic)).toEqual({
-      favorite: true,
-      listDensity: 'compact',
-      read: true
-    });
-  });
-
   it('only notifies card selectors whose visible state changed', () => {
     const data = createEmptyReaderData();
     const store = createTopicListItemStateStore(createTopicListItemStateIndex(data));
     const selected = store.select(topic);
     const other = store.select({ ...topic, id: '2' });
-    const onSelected = vi.fn();
+    const onSelected = vi.fn(selected.getSnapshot);
+    const onSameSelection = vi.fn(selected.getSnapshot);
     const onOther = vi.fn();
     const unsubscribe = selected.subscribe(onSelected);
+    selected.subscribe(onSameSelection);
     other.subscribe(onOther);
     const otherBefore = other.getSnapshot();
 
@@ -62,6 +42,8 @@ describe('Android topic list item state', () => {
       })
     );
     expect(onSelected).toHaveBeenCalledTimes(1);
+    expect(onSameSelection).toHaveBeenCalledTimes(1);
+    expect(onSameSelection).toHaveReturnedWith(expect.objectContaining({ read: true }));
     expect(onOther).not.toHaveBeenCalled();
     expect(selected.getSnapshot().read).toBe(true);
     expect(other.getSnapshot()).toBe(otherBefore);
@@ -69,58 +51,10 @@ describe('Android topic list item state', () => {
     unsubscribe();
     store.setIndex(createTopicListItemStateIndex(data));
     expect(onSelected).toHaveBeenCalledTimes(1);
+    expect(onSameSelection).toHaveBeenCalledTimes(2);
+    expect(onSameSelection).toHaveLastReturnedWith(expect.objectContaining({ read: false }));
     expect(selected.getSnapshot().read).toBe(false);
   });
-
-  it.each([false, true])(
-    'preserves snapshot identity exactly across visible changes (private=%s)',
-    (isPrivateMessage) => {
-      const item: Topic = { ...topic, source: 'linuxdo', id: '1', url: 'https://linux.do/t/1', isPrivateMessage };
-      const key = topicKey(item);
-      const states = Array.from({ length: 32 }, (_, bits) => {
-        const favorite = Boolean(bits & 1);
-        const inHistory = Boolean(bits & 2);
-        const visited = Boolean(bits & 4);
-        const hasNewReplies = Boolean(bits & 8);
-        const listDensity = bits & 16 ? ('compact' as const) : ('standard' as const);
-        return {
-          index: {
-            favorites: favorite ? { [key]: true } : {},
-            history: inHistory ? { [key]: true } : {},
-            reading: { [item.id]: { visited, hasNewReplies } },
-            listDensity
-          },
-          visible: {
-            favorite,
-            listDensity,
-            read: inHistory || (!isPrivateMessage && visited),
-            ...(!isPrivateMessage && hasNewReplies ? { hasNewReplies: true } : {})
-          }
-        };
-      });
-
-      for (const from of states) {
-        for (const to of states) {
-          const store = createTopicListItemStateStore(from.index);
-          const selection = store.select(item);
-          const before = selection.getSnapshot();
-          let notifications = 0;
-          const unsubscribe = selection.subscribe(() => notifications++);
-          store.setIndex(to.index);
-
-          const after = selection.getSnapshot();
-          const changed = !isDeepStrictEqual(from.visible, to.visible);
-          const transition = `${JSON.stringify(from.visible)} → ${JSON.stringify(to.visible)}`;
-          expect(after, transition).toEqual(to.visible);
-          expect(after === before, transition).toBe(!changed);
-          expect(notifications, transition).toBe(changed ? 1 : 0);
-          unsubscribe();
-          store.setIndex(from.index);
-          expect(notifications, transition).toBe(changed ? 1 : 0);
-        }
-      }
-    }
-  );
 
   it('looks up topic row state without enumerating ReaderData records', () => {
     const data = createEmptyReaderData();

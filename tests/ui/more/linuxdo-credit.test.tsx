@@ -11,6 +11,7 @@ import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverSta
 import { LinuxDoCreditError, type LinuxDoCreditEntry } from '@/domain/forum/linuxDoCredit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { useLinuxDoCredit, type LinuxDoCreditGateway } from '@/features/more/useLinuxDoCredit';
+import { creditGateway } from './linuxDoCreditFixture';
 
 const clients: ReturnType<typeof createAppQueryClient>[] = [];
 afterEach(() => {
@@ -44,42 +45,39 @@ async function setup(transactions = true, active = true) {
     total: 2,
     nextPage: page === 1 ? 2 : null
   }));
-  const hook = await renderHook(
-    ({
+  const gateway = creditGateway(getAccount, getTransactions);
+  function useCredit({
+    active,
+    userId,
+    sessionEpoch,
+    connecting = false,
+    details = transactions
+  }: {
+    active: boolean;
+    userId: string;
+    sessionEpoch: number;
+    connecting?: boolean;
+    details?: boolean;
+  }) {
+    return useLinuxDoCredit({
       active,
-      userId,
-      sessionEpoch,
-      connecting = false,
-      details = transactions
-    }: {
-      active: boolean;
-      userId: string;
-      sessionEpoch: number;
-      connecting?: boolean;
-      details?: boolean;
-    }) =>
-      useLinuxDoCredit({
-        active,
-        plan: resolveForumReadPlan(
-          'linuxdo',
-          'account-data',
-          true,
-          confirmedSessionSnapshot('linuxdo', `linuxdo:${userId}`, sessionEpoch)
-        ),
-        gateway: {
-          getLinuxDoCreditAccount: getAccount,
-          getLinuxDoCreditTransactions: getTransactions
-        },
-        user: { id: userId, username: userId },
-        transactions: details,
-        center: { command, linuxDoCredit: { open, connectSilently, busy: connecting } }
-      }),
-    {
-      initialProps: { active, userId: 'alice', sessionEpoch: 0 },
-      wrapper: createQueryTestWrapper(client)
-    }
-  );
-  return { ...hook, client, getAccount, getTransactions, connectSilently, open, command };
+      plan: resolveForumReadPlan(
+        'linuxdo',
+        'account-data',
+        true,
+        confirmedSessionSnapshot('linuxdo', `linuxdo:${userId}`, sessionEpoch)
+      ),
+      gateway,
+      user: { id: userId, username: userId },
+      transactions: details,
+      center: { command, linuxDoCredit: { open, connectSilently, busy: connecting } }
+    });
+  }
+  const initialProps = { active, userId: 'alice', sessionEpoch: 0 };
+  const wrapper = createQueryTestWrapper(client);
+  const hook = await renderHook(useCredit, { initialProps, wrapper });
+  const openOverview = () => renderHook(() => useCredit({ ...initialProps, details: false }), { wrapper });
+  return { ...hook, client, getAccount, getTransactions, gateway, openOverview, connectSilently, open, command };
 }
 
 describe('LDC account and transaction ownership', () => {
@@ -101,54 +99,57 @@ describe('LDC account and transaction ownership', () => {
     }
   });
 
-  it('loads only the balance in the profile and sends nothing while inactive', async () => {
+  it('publishes the balance verified for page one and verifies once per detail refresh (ACCOUNT-04)', async () => {
     const hook = await setup(false, false);
-    expect(hook.getAccount).not.toHaveBeenCalled();
-    await hook.rerender({ active: true, userId: 'alice', sessionEpoch: 0 });
-    await waitFor(() => expect(hook.result.current.account?.availableBalance).toBe('10.25'));
-    expect(hook.getTransactions).not.toHaveBeenCalled();
+    const owner = { active: true, userId: 'alice', sessionEpoch: 0 };
+    hook.getAccount.mockResolvedValueOnce({ ...account, availableBalance: '40.00' });
+    await hook.rerender(owner);
+    await waitFor(() => expect(hook.result.current.account?.availableBalance).toBe('40.00'));
+    hook.getAccount.mockResolvedValue({ ...account, availableBalance: '20.00' });
+    hook.getTransactions.mockResolvedValue({
+      userId: '7',
+      entries: [{ ...entry('1'), amount: '20.00' }],
+      page: 1,
+      total: 1,
+      nextPage: null
+    });
+    await hook.rerender({ ...owner, details: true });
+    await waitFor(() => expect(hook.result.current.entries[0]?.amount).toBe('20.00'));
+    expect(hook.result.current.account?.availableBalance).toBe('20.00');
+    hook.getAccount.mockResolvedValue({ ...account, availableBalance: '18.00' });
+    await act(async () => hook.result.current.refresh());
+    await waitFor(() => expect(hook.result.current.account?.availableBalance).toBe('18.00'));
+    expect(hook.getAccount).toHaveBeenCalledTimes(3);
+    expect(hook.gateway.getLinuxDoCreditAccount).toHaveBeenCalledTimes(1);
+    expect(hook.getTransactions).toHaveBeenCalledTimes(2);
+    await hook.rerender(owner);
+    expect(hook.result.current.account?.availableBalance).toBe('18.00');
   });
 
-  it('paginates explicitly and refreshes from the first page without keeping an old tail', async () => {
+  it('does not roll back a newer balance when a ledger response arrives late (ACCOUNT-04)', async () => {
     const hook = await setup();
-    await waitFor(() => expect(hook.result.current.entries).toHaveLength(1));
-    expect(hook.getTransactions).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+    const overview = await hook.openOverview();
+    const late = Promise.withResolvers<Awaited<ReturnType<LinuxDoCreditGateway['getLinuxDoCreditTransactions']>>>();
+    hook.getTransactions.mockReturnValueOnce(late.promise);
     await act(async () => hook.result.current.loadMore());
+    await waitFor(() => expect(hook.getTransactions).toHaveBeenCalledTimes(2));
+    hook.getAccount.mockResolvedValueOnce({ ...account, availableBalance: '99.00' });
+    await act(async () => overview.result.current.refresh());
+    await waitFor(() => expect(hook.result.current.account?.availableBalance).toBe('99.00'));
+    await act(async () => late.resolve({ userId: '7', entries: [entry('2')], page: 2, total: 2, nextPage: null }));
     await waitFor(() => expect(hook.result.current.entries).toHaveLength(2));
-    expect(hook.result.current.hasMore).toBe(false);
-    await act(async () => hook.result.current.refresh());
-    await waitFor(() => expect(hook.result.current.entries).toHaveLength(1));
-    expect(hook.getTransactions.mock.calls.map(([request]) => request.page)).toEqual([1, 2, 1]);
+    expect(hook.result.current.account?.availableBalance).toBe('99.00');
   });
 
   async function loadBothPages() {
     const hook = await setup();
     await waitFor(() => expect(hook.result.current.entries).toHaveLength(1));
+    expect(hook.getTransactions).toHaveBeenCalledTimes(1);
     await act(async () => hook.result.current.loadMore());
     await waitFor(() => expect(hook.result.current.entries).toHaveLength(2));
     return hook;
   }
-
-  it('keeps all loaded ledger pages when refreshing the balance from the account overview', async () => {
-    const hook = await loadBothPages();
-    const owner = { active: true, userId: 'alice', sessionEpoch: 0 };
-    await hook.rerender({ ...owner, details: false });
-    await act(async () => hook.result.current.refresh());
-    await hook.rerender({ ...owner, details: true });
-    await waitFor(() => expect(hook.result.current.entries.map((item) => item.id)).toEqual(['1', '2']));
-    expect(hook.getTransactions.mock.calls.map(([request]) => request.page)).toEqual([1, 2]);
-  });
-
-  it('keeps both pages if refreshing the ledger fails (ACCOUNT-04)', async () => {
-    const hook = await loadBothPages();
-    const offline = new Error('offline');
-    hook.getTransactions.mockRejectedValueOnce(offline);
-    await act(async () => hook.result.current.refresh());
-    await waitFor(() => expect(hook.result.current.error).toBe(offline));
-    expect(hook.result.current.entries.map((row) => row.id)).toEqual(['1', '2']);
-    expect(hook.result.current.hasMore).toBe(false);
-    expect(hook.getTransactions.mock.calls.map(([request]) => request.page)).toEqual([1, 2, 1]);
-  });
 
   it('keeps both pages on balance failure and reads page one only once when the balance recovers (ACCOUNT-04)', async () => {
     const hook = await loadBothPages();
@@ -160,7 +161,7 @@ describe('LDC account and transaction ownership', () => {
     expect(hook.result.current.hasMore).toBe(false);
     expect(hook.getTransactions.mock.calls.map(([request]) => request.page)).toEqual([1, 2]);
 
-    const failure = new Error('明细读取失败');
+    const failure = new LinuxDoCreditError('unavailable', '明细读取失败');
     hook.getAccount.mockResolvedValueOnce({ ...account, availableBalance: '22' });
     hook.getTransactions.mockRejectedValueOnce(failure);
     await act(async () => hook.result.current.refresh());
@@ -198,7 +199,7 @@ describe('LDC account and transaction ownership', () => {
       const previous = hook.getAccount.mock.calls.length;
       await fireEvent.press(view.getByRole('button', { name: next ? '重试加载更多' : '重试读取' }));
       await waitFor(() => expect(hook.result.current.error).toBeNull());
-      expect(hook.getAccount.mock.calls).toHaveLength(previous + (next ? 0 : 1));
+      expect(hook.getAccount.mock.calls).toHaveLength(previous + 1);
       expect(hook.getTransactions.mock.calls.map(([request]) => request.page)).toEqual(
         next ? [1, 2, 2] : step === 'account' ? [1, 1] : [1, 1, 1]
       );
@@ -230,7 +231,7 @@ describe('LDC account and transaction ownership', () => {
       expect(hook.getTransactions).toHaveBeenCalledTimes(2);
       const renewed = { ...account, availableBalance: '20.00' };
       hook.getAccount.mockResolvedValue(renewed);
-      const offline = new Error('明细读取失败');
+      const offline = new LinuxDoCreditError('unavailable', '明细读取失败');
       hook.getTransactions.mockRejectedValueOnce(offline);
       await act(async () => hook.result.current.refresh());
       await waitFor(() => expect(hook.result.current.error).toBe(offline));
@@ -246,6 +247,7 @@ describe('LDC account and transaction ownership', () => {
   it('retires an outstanding ledger page when an account read rejects its identity (ACCOUNT-04)', async () => {
     const hook = await setup();
     await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+    await hook.openOverview();
     const late = Promise.withResolvers<Awaited<ReturnType<LinuxDoCreditGateway['getLinuxDoCreditTransactions']>>>();
     hook.getTransactions.mockReturnValueOnce(late.promise);
     await act(async () => hook.result.current.loadMore());
@@ -302,27 +304,28 @@ describe('LDC account and transaction ownership', () => {
     await waitFor(() => expect(hook.result.current.entries).toHaveLength(2));
   });
 
-  it('does not retain another forum account data across owner and epoch changes', async () => {
-    const hook = await setup();
-    await waitFor(() => expect(hook.result.current.loaded).toBe(true));
-    hook.getAccount.mockImplementation(() => new Promise(() => undefined));
-    await hook.rerender({ active: true, userId: 'bob', sessionEpoch: 1 });
-    expect(hook.result.current.account).toBeUndefined();
-    expect(hook.result.current.entries).toEqual([]);
-    expect(hook.getTransactions).toHaveBeenCalledTimes(1);
-  });
-
-  it('aborts an in-flight read when leaving the owning screen', async () => {
-    const hook = await setup(false, false);
-    let signal: AbortSignal | undefined;
-    hook.getAccount.mockImplementation((request) => {
-      signal = request.signal;
-      return new Promise(() => undefined);
-    });
+  it('discards the balance staged by a previous owner when their first page arrives late (ACCOUNT-04)', async () => {
+    const hook = await setup(true, false);
+    const late = Promise.withResolvers<Awaited<ReturnType<LinuxDoCreditGateway['getLinuxDoCreditTransactions']>>>();
+    hook.getTransactions.mockReturnValueOnce(late.promise);
     await hook.rerender({ active: true, userId: 'alice', sessionEpoch: 0 });
-    await waitFor(() => expect(signal).toBeDefined());
-    await hook.rerender({ active: false, userId: 'alice', sessionEpoch: 0 });
-    await waitFor(() => expect(signal?.aborted).toBe(true));
+    await waitFor(() => expect(hook.getTransactions).toHaveBeenCalledTimes(1));
+    const signal = hook.getTransactions.mock.calls[0][0].signal;
+    const next = { ...account, userId: '8', username: 'bob', availableBalance: '17.00' };
+    hook.getAccount.mockResolvedValueOnce(next);
+    hook.getTransactions.mockResolvedValueOnce({ userId: '8', entries: [], page: 1, total: 0, nextPage: null });
+    await hook.rerender({ active: true, userId: 'bob', sessionEpoch: 1 });
+    await waitFor(() => expect(hook.result.current.account).toEqual(next));
+    await act(async () => late.resolve({ userId: '7', entries: [entry('1')], page: 1, total: 1, nextPage: null }));
+    expect(signal?.aborted).toBe(true);
+    expect(hook.result.current.account).toEqual(next);
+    expect(hook.result.current.entries).toEqual([]);
+    expect(
+      hook.client
+        .getQueriesData({ queryKey: forumQueryKeys.accountDataPrefix('linuxdo', 'ldc-account') })
+        .map(([, data]) => data)
+        .filter(Boolean)
+    ).toEqual([next]);
   });
 
   it('settles an unauthorized read before requesting silent connection and keeps that command outside query cancellation', async () => {

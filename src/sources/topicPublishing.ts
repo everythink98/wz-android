@@ -1,62 +1,33 @@
 import type { Fetcher } from '@/platform/network/request';
-import type {
-  CreateTopicInput,
-  TopicCreationContext,
-  TopicCreationSource,
-  TopicDraft,
-  TopicEditContext,
-  TopicEditableFields
-} from '@/domain/forum/topicComposer';
-import { createNodeSeekTopic, loadNodeSeekTopicCreationContext } from '@/sources/nodeseek/topicCreation';
-import { editNodeSeekTopic } from '@/sources/nodeseek/topicEditing';
+import type { TopicCreationContext, TopicCreationSource } from '@/domain/forum/topicComposer';
 import { createLinuxDoTopic } from '@/sources/linuxdo/topicCreation';
 import { editLinuxDoTopic } from '@/sources/linuxdo/topicEditing';
+import { createNodeSeekTopic, loadNodeSeekTopicCreationContext } from '@/sources/nodeseek/topicCreation';
+import { editNodeSeekTopic } from '@/sources/nodeseek/topicEditing';
 import { createYaohuoTopic, loadYaohuoTopicCreationContext } from '@/sources/yaohuo/topicCreation';
 import { editYaohuoTopic } from '@/sources/yaohuo/topicEditing';
+export { searchLinuxDoTopicTags } from '@/sources/linuxdo/topicCreation';
 
-type PublishingAccess = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal };
+const publishing = {
+  linuxdo: { create: createLinuxDoTopic, edit: editLinuxDoTopic },
+  nodeseek: { create: createNodeSeekTopic, edit: editNodeSeekTopic },
+  yaohuo: { create: createYaohuoTopic, edit: editYaohuoTopic }
+} satisfies Record<TopicCreationSource, { create: typeof createLinuxDoTopic; edit: typeof editLinuxDoTopic }>;
 
 export function loadTopicCreationRules(
   source: TopicCreationSource,
-  access: PublishingAccess,
+  access: { fetcher: Fetcher; userAgent: string; signal?: AbortSignal },
   readLinuxDoRules: () => Promise<TopicCreationContext>
 ) {
-  switch (source) {
-    case 'nodeseek':
-      return loadNodeSeekTopicCreationContext(access);
-    case 'linuxdo':
-      return readLinuxDoRules();
-    case 'yaohuo':
-      return loadYaohuoTopicCreationContext(access);
-  }
+  return {
+    linuxdo: readLinuxDoRules,
+    nodeseek: loadNodeSeekTopicCreationContext,
+    yaohuo: loadYaohuoTopicCreationContext
+  }[source](access);
 }
-
-export function publishTopic(options: PublishingAccess & { input: CreateTopicInput }) {
-  switch (options.input.draft.source) {
-    case 'nodeseek':
-      return createNodeSeekTopic(options);
-    case 'linuxdo':
-      return createLinuxDoTopic(options);
-    case 'yaohuo':
-      return createYaohuoTopic(options);
-  }
+export function publishTopic(options: Parameters<typeof createLinuxDoTopic>[0]) {
+  return publishing[options.input.draft.source].create(options);
 }
-
-export function saveTopicEdit(
-  options: PublishingAccess & {
-    draft: TopicDraft;
-    context: TopicEditContext;
-    checkpoint: (confirmed: Partial<TopicEditableFields>) => Promise<void>;
-  }
-) {
-  switch (options.draft.source) {
-    case 'nodeseek':
-      return editNodeSeekTopic(options);
-    case 'linuxdo':
-      return editLinuxDoTopic(options);
-    case 'yaohuo':
-      return editYaohuoTopic(options);
-  }
+export function saveTopicEdit(options: Parameters<typeof editLinuxDoTopic>[0]) {
+  return publishing[options.draft.source].edit(options);
 }
-
-export { searchLinuxDoTopicTags } from '@/sources/linuxdo/topicCreation';

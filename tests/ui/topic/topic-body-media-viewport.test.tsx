@@ -4,20 +4,9 @@ import { useEffect } from 'react';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import type { TopicListItem } from '@/features/topic/model/topicListModel';
 import { buildAcceptedAnswerContentItems } from '@/features/topic/model/topicOpeningPresentation';
-import { sameMediaSequence } from '@/features/topic/media/mediaSequence';
 import { useTopicBodyMediaViewport } from '@/features/topic/media/useTopicBodyMediaViewport';
 
 describe('Topic body media viewport', () => {
-  it('skips member reads for an unchanged media sequence', () => {
-    const read = jest.fn(() => 'answer:0');
-    const keys = ['answer:0'];
-    Object.defineProperty(keys, 0, { get: read });
-
-    expect(sameMediaSequence(keys, keys)).toBe(true);
-    expect(read).not.toHaveBeenCalled();
-    expect(sameMediaSequence(keys, ['replacement'])).toBe(false);
-  });
-
   it('keeps the viewport stable without revisiting offscreen rows on repeated observations', async () => {
     let renders = 0;
     const items: TopicListItem[] = Array.from({ length: 128 }, (_, index) => ({

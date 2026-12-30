@@ -1,14 +1,14 @@
-import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import type { MoreScreenStyles } from '../styles';
-import { useContext, useEffect, useMemo, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { NavigationContext } from '@react-navigation/native';
-import { BackHandler, Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
+import { Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { useDraftState } from '@/ui/hooks/useDraftState';
 import { ArrowLeft, Check, Pencil, Plus, Trash2, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { SettingsFormActions } from './SettingsControls';
+import { NetworkField, SettingsFormActions } from './SettingsControls';
+import { useCloseOnBack } from '../useCloseOnBack';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { EmptyText } from '@/ui/controls/FeedbackStates';
 import { SettingRail } from '@/ui/controls/SelectionControls';
@@ -98,22 +98,15 @@ export function NetworkProxyScreen({
     setForm({ ...current, draft: { ...current.draft, ...patch } });
   };
 
+  const clearSelection = useCallback(() => setSelectedIds([]), []);
+  useCloseOnBack(active && selecting, clearSelection);
+
   useEffect(() => {
     if (!active) {
       setForm(null);
-      setSelectedIds([]);
+      clearSelection();
     }
-  }, [active, setForm]);
-
-  useEffect(() => {
-    if (!active || !selecting) return;
-    const back = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (navigation?.isFocused() === false) return false;
-      setSelectedIds([]);
-      return true;
-    });
-    return () => back.remove();
-  }, [active, navigation, selecting]);
+  }, [active, clearSelection, setForm]);
 
   useEffect(() => {
     if (!target) return;
@@ -188,7 +181,7 @@ export function NetworkProxyScreen({
   };
 
   const deleteSelectedProfiles = () =>
-    confirmDeleteProfiles(selectedIds, `确定删除选中的 ${selectedIds.length} 个代理？`, () => setSelectedIds([]));
+    confirmDeleteProfiles(selectedIds, `确定删除选中的 ${selectedIds.length} 个代理？`, clearSelection);
 
   const deleteDraftProfile = () => {
     if (target?.mode === 'edit') confirmDeleteProfiles([target.id], `确定删除代理「${draft.name}」？`, closeDraft);
@@ -208,18 +201,17 @@ export function NetworkProxyScreen({
     const error = visibleErrors[field];
     return (
       <View style={[styles.stack, extra.style]}>
-        <TextInput
+        <NetworkField
           accessibilityLabel={label}
+          multiline={field === 'host' || field === 'name'}
           editable={!busy}
           autoCapitalize={extra.autoCapitalize}
           autoComplete={extra.secureTextEntry ? 'off' : undefined}
           importantForAutofill={extra.secureTextEntry ? 'no' : undefined}
           autoCorrect={false}
           keyboardType={extra.keyboardType}
-          placeholder={extra.placeholder || label}
-          placeholderTextColor={theme.muted}
+          placeholder={extra.placeholder}
           secureTextEntry={extra.secureTextEntry}
-          style={styles.input}
           value={draft[field]}
           onChange={recordUserInteraction}
           onChangeText={(value) => updateDraft({ [field]: value })}
@@ -242,7 +234,7 @@ export function NetworkProxyScreen({
           iconOnly
           icon={selecting ? X : ArrowLeft}
           label={selecting ? '取消选择' : '返回'}
-          onPress={selecting ? () => setSelectedIds([]) : onClose}
+          onPress={selecting ? clearSelection : onClose}
         />
         <Text style={[styles.loginWebViewTitle, proxyStyles.headerTitle]} numberOfLines={1}>
           {selecting ? selectedIds.length : '管理代理'}
@@ -395,6 +387,7 @@ export function NetworkProxyScreen({
         >
           <SettingRail
             title="类型"
+            outlined={false}
             disabled={busy}
             items={[
               { value: 'http', label: 'HTTP' },
@@ -403,10 +396,18 @@ export function NetworkProxyScreen({
             value={draft.protocol}
             onChange={(value) => updateDraft({ protocol: value as NetworkProxyProtocol })}
           />
-          {renderProxyField('name', '名称')}
+          {renderProxyField('name', '名称', { placeholder: '代理名称' })}
           <View style={proxyStyles.fieldRow}>
-            {renderProxyField('host', '服务器', { autoCapitalize: 'none', style: proxyStyles.fieldMain })}
-            {renderProxyField('port', '端口', { keyboardType: 'number-pad', style: proxyStyles.portField })}
+            {renderProxyField('host', '服务器', {
+              autoCapitalize: 'none',
+              placeholder: 'IP 或域名',
+              style: proxyStyles.fieldMain
+            })}
+            {renderProxyField('port', '端口', {
+              keyboardType: 'number-pad',
+              placeholder: '1–65535',
+              style: proxyStyles.portField
+            })}
           </View>
           <View style={proxyStyles.fieldRow}>
             {renderProxyField('username', '用户名', {
@@ -423,6 +424,7 @@ export function NetworkProxyScreen({
           </View>
         </ScrollView>
         <SettingsFormActions
+          plain
           busy={busy}
           confirmLabel="确定"
           onDelete={target?.mode === 'edit' ? deleteDraftProfile : undefined}

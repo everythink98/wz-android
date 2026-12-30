@@ -1,7 +1,8 @@
 import { useWebViewDocumentMount } from './useWebViewDocumentMount';
 import { useEffect, useMemo, useRef } from 'react';
 import { View } from 'react-native';
-import { WebView, type WebViewMessageEvent } from 'react-native-webview';
+import type { WebView, WebViewMessageEvent } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import type { CustomLoginSite, Stage1CaptchaPayload, Stage1CaptchaProvider } from '@/domain/session/customLoginMachine';
 import {
   buildStage1CaptchaHtml,
@@ -10,23 +11,16 @@ import {
   getStage1AllowedSubframeOrigins,
   isTrustedCustomLoginMessageOrigin,
   parseStage1BridgeMessage,
-  type Stage1CaptchaTheme
-} from '@/platform/network/customLoginScripts';
+  type Stage1CaptchaTheme,
+  type Stage1ErrorReason
+} from '../customLoginScripts';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createCaptchaOnlyWebViewStyles } from '../loginStyles';
 
 const ALLOW_ALL_ORIGINS = ['*'] as const;
 
-export type CaptchaOnlyErrorReason =
-  | 'load-timeout'
-  | 'ready-timeout'
-  | 'verify-timeout'
-  | 'sdk-error'
-  | 'verify-failed'
-  | 'widget-error'
-  | 'renderer-gone'
-  | 'webview-error';
+export type CaptchaOnlyErrorReason = Stage1ErrorReason | 'renderer-gone' | 'webview-error';
 
 type CaptchaOnlyError = {
   reason: CaptchaOnlyErrorReason;
@@ -39,13 +33,9 @@ export type CaptchaOnlyWebViewProps = {
   site: CustomLoginSite;
   provider: Stage1CaptchaProvider;
   nonce: string;
-  siteKey?: string;
   theme: Stage1CaptchaTheme;
-  locale?: string;
   containerWidth?: number;
-  action?: string;
   resetTrigger?: number;
-  height?: number;
   fillContainer?: boolean;
   testID?: string;
   onToken: (payload: Stage1CaptchaPayload) => void;
@@ -62,13 +52,9 @@ export function CaptchaOnlyWebView({
   site,
   provider,
   nonce,
-  siteKey,
   theme,
-  locale,
   containerWidth,
-  action,
   resetTrigger = 0,
-  height = 72,
   fillContainer = false,
   testID,
   onToken,
@@ -95,23 +81,13 @@ export function CaptchaOnlyWebView({
   const allowedOrigins = useMemo(() => [targetOrigin] as const, [targetOrigin]);
   const allowedSubframeOrigins = useMemo(() => getStage1AllowedSubframeOrigins(provider), [provider]);
   const html = useMemo(
-    () =>
-      buildStage1CaptchaHtml({
-        site,
-        provider,
-        nonce,
-        siteKey,
-        theme,
-        locale,
-        containerWidth,
-        action
-      }),
-    [site, provider, nonce, siteKey, theme, locale, containerWidth, action]
+    () => buildStage1CaptchaHtml({ site, provider, nonce, theme, containerWidth }),
+    [site, provider, nonce, theme, containerWidth]
   );
   const source = useMemo(() => ({ html, baseUrl: `${targetOrigin}/` }), [html, targetOrigin]);
 
   const generation = `${site}:${provider}:${nonce}`;
-  const isCurrentDocument = useWebViewDocumentMount(onWebViewMount, generation);
+  const { isCurrent: isCurrentDocument } = useWebViewDocumentMount(onWebViewMount, generation);
 
   useEffect(() => {
     if (!isCurrentDocument() || provider !== 'turnstile') return;
@@ -155,20 +131,19 @@ export function CaptchaOnlyWebView({
     if (isCurrentDocument()) callbacks.current.onError?.({ reason, message });
   };
 
-  const containerStyle = fillContainer ? styles.popupHost : [styles.inlineHost, { height }];
+  const containerStyle = fillContainer ? styles.popupHost : styles.inlineHost;
 
   return (
     <View collapsable={false} style={containerStyle} testID={testID ? `${testID}-container` : undefined}>
-      <WebView
+      <AppWebView
+        intent={{ purpose: 'navigation', origins: allowedOrigins, locked: true }}
         userAgent={userAgent || undefined}
         key={generation}
         ref={webViewRef}
         testID={testID ?? `stage1-captcha-webview-${provider}`}
         source={source}
         originWhitelist={ALLOW_ALL_ORIGINS as unknown as string[]}
-        androidNavigationAllowedOrigins={allowedOrigins}
         androidNavigationAllowedSubframeOrigins={allowedSubframeOrigins}
-        androidBlockAllMainFrameNavigations={true}
         androidLayerType="hardware"
         javaScriptEnabled
         javaScriptCanOpenWindowsAutomatically={false}

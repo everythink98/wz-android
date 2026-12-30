@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('expo-secure-store', async () => (await import('../../../tests/helpers/storageMocks')).emptySecureStore());
 import { emptyTopicDraft, type CreateTopicInput } from '@/domain/forum/topicComposer';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { createLinuxDoTopic, loadLinuxDoTopicCreationContext, searchLinuxDoTopicTags } from './topicCreation';
-import { withResponseUrl } from '../../../tests/helpers/linuxDoComposerResponses';
+import { settingsResponse, withResponseUrl } from '../../../tests/helpers/linuxDoComposerResponses';
 
 it('routes an explicit current-session logout from topic rule discovery to account recheck', async () => {
   const fetcher = async (url: string) =>
@@ -104,6 +105,34 @@ describe('linux.do topic creation', () => {
       const result = loadLinuxDoTopicCreationContext({ fetcher, userAgent: 'test' });
       if (status === 200) await expect(result).rejects.toMatchObject({ verificationRequired: true, status });
       else await expect(result).rejects.toThrow('HTTP 503');
+    }
+  );
+
+  it.each([
+    [{ trust_level: true }, 0, false],
+    [{ trust_level: [1] }, 0, false],
+    [{ trust_level: 0 }, true, false],
+    [{ trust_level: 0 }, 0, false],
+    [{ trust_level: '1' }, 0, true],
+    [{ trust_level: 0 }, 1, true],
+    [{ staff: true }, 0, true]
+  ] as const)(
+    'checks attachment access for %j with new-user quota %j',
+    async (user, newuser_max_attachments, expected) => {
+      const fetcher = async (url: string) => {
+        if (url.endsWith('/latest'))
+          return settingsResponse({ authorized_extensions: 'pdf', newuser_max_attachments }, url);
+        return withResponseUrl(
+          Response.json(
+            url.endsWith('/site.json')
+              ? { categories: [{ id: 4, name: '技术' }] }
+              : { current_user: { id: 1, ...user } }
+          ),
+          url
+        );
+      };
+      const context = await loadLinuxDoTopicCreationContext({ fetcher, userAgent: 'test' });
+      expect(context).toMatchObject({ source: 'linuxdo', canUploadAttachments: expected });
     }
   );
 
@@ -313,7 +342,7 @@ describe('linux.do topic creation', () => {
     expect(fetcher.mock.calls).toHaveLength(1);
   });
 
-  it('propagates transport cancellation without retrying', async () => {
+  it('propagates a transport failure without retrying', async () => {
     const failure = new Error('timeout');
     const fetcher = vi.fn(async (url: string) => {
       if (url.endsWith('/session/csrf')) return new Response('{"csrf":"fresh"}');
@@ -321,5 +350,19 @@ describe('linux.do topic creation', () => {
     });
     await expect(createLinuxDoTopic({ input: input(), fetcher, userAgent: 'test' })).rejects.toBe(failure);
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels an in-flight topic POST without retrying', async () => {
+    const controller = new AbortController();
+    const fetcher = vi.fn<Fetcher>(async (url, init) => {
+      if (url.endsWith('/session/csrf')) return Response.json({ csrf: 'fresh' });
+      if (init?.method === 'POST') controller.abort();
+      return Response.json({});
+    });
+    await expect(
+      createLinuxDoTopic({ input: input(), fetcher, userAgent: 'test', signal: controller.signal })
+    ).rejects.toBeInstanceOf(RequestCanceledError);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
   });
 });

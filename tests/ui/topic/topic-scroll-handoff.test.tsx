@@ -1,27 +1,27 @@
-import { expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, expect, it, jest } from '@jest/globals';
 import { fireEvent, render } from '@testing-library/react-native';
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import { useRef } from 'react';
 import { Text } from 'react-native';
+import { replyCursor } from '@/features/topic/model/replyPagination';
 import { useTopicReplyEdgeLoad } from '@/features/topic/useTopicReplyEdgeLoad';
+import { mockListMeasurements } from '../shared/nativeScrollAnchor';
 
-jest.mock('@shopify/flash-list/dist/recyclerview/utils/measureLayout', () => ({
-  ...jest.requireActual<typeof import('@shopify/flash-list/dist/recyclerview/utils/measureLayout')>(
-    '@shopify/flash-list/dist/recyclerview/utils/measureLayout'
-  ),
-  measureParentSize: () => ({ width: 360, height: 600 }),
-  measureFirstChildLayout: () => ({ x: 0, y: 0, width: 360, height: 0 }),
-  measureItemLayout: () => ({ x: 0, y: 0, width: 360, height: 100 })
-}));
-
+const viewport = { width: 360, height: 600 };
 const rows = Array.from({ length: 16 }, (_, index) => String(index));
+const rowHeight = 100;
+
+beforeEach(() => mockListMeasurements(viewport, rowHeight));
+afterEach(() => {
+  jest.restoreAllMocks();
+});
 
 function scrollSample(y: number, timestamp: number, velocity = 0) {
   return {
     nativeEvent: {
       contentOffset: { x: 0, y },
-      contentSize: { width: 360, height: 1600 },
-      layoutMeasurement: { width: 360, height: 600 },
+      contentSize: { width: viewport.width, height: rows.length * rowHeight },
+      layoutMeasurement: viewport,
       velocity: { x: 0, y: velocity },
       timestamp
     },
@@ -40,14 +40,11 @@ it.each(['drag', 'momentum'] as const)('keeps paginating after a retired %s ends
       list,
       read: {
         replyPreviousCursor: undefined,
-        replyNextPage: 2,
-        replyNextOffset: null,
+        replyNextCursor: replyCursor(2, null),
         loadMoreReplies,
         loadPreviousReplies: async () => 'completed',
         loadingMoreReplies: false,
         loadingPreviousReplies: false,
-        replyHasPrevious: false,
-        replyHasMore: true,
         replyStartError: null,
         replyEndError: null
       }

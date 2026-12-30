@@ -1,7 +1,7 @@
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import type { CreateTopicInput, CreateTopicResult, TopicCreationContext } from '@/domain/forum/topicComposer';
-import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, readTextResponse, type Fetcher } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import {
@@ -28,7 +28,7 @@ export async function loadNodeSeekTopicCreationContext({
   userAgent,
   signal
 }: Options): Promise<TopicCreationContext> {
-  const response = await fetchWithTimeout(
+  const { response, text: html } = await fetchWithTimeout(
     `${NODESEEK_BASE_URL}/new-discussion`,
     withBrowserFetchIntent(
       {
@@ -40,9 +40,9 @@ export async function loadNodeSeekTopicCreationContext({
       },
       { owner: 'write', priority: 'write' }
     ),
-    { fetcher, signal }
+    { fetcher, signal },
+    readTextResponse
   );
-  const html = await response.text();
   const document = parseNodeSeekPageDocument(html, response);
   throwIfNodeSeekChallenge(response, html, `${NODESEEK_BASE_URL}/new-discussion`, document);
   const data = document.embedded;

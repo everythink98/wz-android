@@ -1,119 +1,118 @@
 import {
-  StackActions,
   createNavigationContainerRef,
+  StackActions,
   type NavigationState,
   type PartialState
 } from '@react-navigation/native';
 import type { UserActivityTab, UserReference } from '@/domain/forum/models';
+import type { LibraryTab } from '@/domain/forum/feed';
+import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { Screen } from '@/ui/navigation/types';
-import type { NotificationSource } from '@/domain/forum/sourceCatalog';
-import type { LibraryTab } from '@/domain/forum/feed';
-import { dispatchTopicRoute } from '@/ui/navigation/appRouteActions';
+import { dispatchTopicRoute, notificationOpenAction } from '@/ui/navigation/appRouteActions';
 
 export const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
-export function navigateMainTab(screen: keyof MainTabParamList) {
-  if (!navigationRef.isReady()) return;
-  navigationRef.dispatch(StackActions.popTo('MainTabs', { screen }));
-}
+const tabs = { feed: 'feed', search: 'search', more: 'more', notifications: 'notifications' } as const satisfies Record<
+  keyof MainTabParamList,
+  Screen
+>;
+const screens = {
+  ...tabs,
+  MainTabs: 'feed',
+  Library: 'library',
+  User: 'user',
+  Topic: 'topic',
+  TopicComposer: 'topic',
+  ReadingSettings: 'topic',
+  NotificationDetail: 'notifications',
+  NotificationSettings: 'notifications',
+  NetworkSettings: 'more',
+  NodeSeekCredits: 'more',
+  LinuxDoStore: 'more',
+  StorePage: 'more',
+  LinuxDoCredit: 'more'
+} as const satisfies Record<keyof RootStackParamList | keyof MainTabParamList | 'StorePage', Screen>;
 
-function appScreenForRouteName(routeName?: string): Screen {
-  if (routeName === 'Topic' || routeName === 'ReadingSettings' || routeName === 'TopicComposer') return 'topic';
-  if (routeName === 'User') return 'user';
-  if (routeName === 'Library') return 'library';
-  if (routeName === 'NotificationDetail' || routeName === 'NotificationSettings') return 'notifications';
-  if (routeName === 'LinuxDoStore' || routeName === 'StorePage') return 'more';
-  if (routeName === 'NodeSeekCredits' || routeName === 'LinuxDoCredit' || routeName === 'NetworkSettings')
-    return 'more';
-  if (routeName === 'search' || routeName === 'more' || routeName === 'notifications') return routeName;
-  return 'feed';
-}
+const focused = () => (navigationRef.isReady() ? navigationRef.getCurrentRoute() : undefined);
 
 export function currentAppRoute() {
-  const route = navigationRef.isReady() ? navigationRef.getCurrentRoute() : undefined;
+  const route = focused();
   return {
-    routeKey: route?.name === 'ReadingSettings' ? '' : route?.key || '',
-    screen: appScreenForRouteName(route?.name)
+    screen: route ? (screens[route.name] ?? 'feed') : 'feed',
+    routeKey: route && route.name !== 'ReadingSettings' ? route.key : ''
   };
 }
 
 export function currentRecoveryRoute() {
-  const route = navigationRef.getCurrentRoute();
-  if (!route) return undefined;
-  const { key, name, params } = route;
-  const tab = name === 'feed' || name === 'search' || name === 'notifications' || name === 'more';
-  const reading = name === 'Topic' && (params as RootStackParamList['Topic'] | undefined)?.topic.source === 'linuxdo';
-  return { key, tab, reading };
+  const route = focused();
+  if (!route) return;
+  return {
+    key: route.key,
+    tab: Object.hasOwn(tabs, route.name),
+    reading: route.name === 'Topic' && route.params?.topic?.source === 'linuxdo'
+  };
+}
+
+function* keys(state?: NavigationState | PartialState<NavigationState>): Generator<string> {
+  for (const route of state?.routes ?? []) {
+    if (route.key) yield route.key;
+    if (route.state) yield* keys(route.state);
+  }
 }
 
 export function appRouteKeys() {
-  const keys = new Set<string>();
-  function collect(state: NavigationState | PartialState<NavigationState>) {
-    for (const route of state.routes) {
-      if (route.key !== undefined) keys.add(route.key);
-      if (route.state !== undefined) collect(route.state);
-    }
-  }
-  const root = navigationRef.getRootState();
-  if (root) collect(root);
-  return keys;
+  return new Set(keys(navigationRef.getRootState()));
 }
 
 export function hasAppRoute(key: string) {
-  const root = navigationRef.getRootState();
-  const contains = (state: NavigationState | PartialState<NavigationState>): boolean =>
-    state.routes.some((route) => route.key === key || (route.state !== undefined && contains(route.state)));
-  return !!root && contains(root);
+  for (const current of keys(navigationRef.getRootState())) if (current === key) return true;
+  return false;
 }
-
 export function isAccountCenterFocused() {
-  return navigationRef.getCurrentRoute()?.name === 'more';
-}
-
-export function openLibraryRoute(initialTab: LibraryTab = 'favorites') {
-  if (!navigationRef.isReady()) return false;
-  navigationRef.navigate('Library', { initialTab });
-  return true;
+  return focused()?.name === 'more';
 }
 
 export function isNativeStackScreen() {
   if (!navigationRef.isReady()) return false;
   const root = navigationRef.getRootState();
-  const route = root?.routes[root.index];
-  return !!route && route.name !== 'MainTabs';
+  const active = root?.routes[root.index];
+  return !!active && active.name !== 'MainTabs';
 }
 
-export function pushTopicRoute(destination: RootStackParamList['Topic']) {
+function whenReady(open: () => void) {
   if (!navigationRef.isReady()) return false;
-  dispatchTopicRoute(() => navigationRef.dispatch(StackActions.push('Topic', destination)));
+  open();
   return true;
 }
 
-export function pushUserRoute(user: UserReference, initialTab?: UserActivityTab) {
-  if (!navigationRef.isReady()) return false;
-  navigationRef.dispatch(StackActions.push('User', { user, ...(initialTab ? { initialTab } : {}) }));
-  return true;
+export function navigateMainTab(screen: keyof MainTabParamList) {
+  whenReady(() => navigationRef.dispatch(StackActions.popTo('MainTabs', { screen })));
 }
 
-export function openNodeSeekCreditsRoute(destination: RootStackParamList['NodeSeekCredits']) {
-  if (!navigationRef.isReady()) return false;
-  navigationRef.dispatch(StackActions.push('NodeSeekCredits', destination));
-  return true;
+export function openNotificationsRoute(source: NotificationSource, openReceiptId: string) {
+  return whenReady(() => navigationRef.dispatch(notificationOpenAction({ source, openReceiptId })));
 }
 
+export function openLibraryRoute(initialTab: LibraryTab = 'favorites') {
+  return whenReady(() => navigationRef.navigate('Library', { initialTab }));
+}
+
+function push<Name extends keyof RootStackParamList>(name: Name, params: RootStackParamList[Name]) {
+  return whenReady(() => {
+    const dispatch = () => navigationRef.dispatch(StackActions.push(name, params));
+    if (name === 'Topic') dispatchTopicRoute(dispatch);
+    else dispatch();
+  });
+}
+
+export const pushTopicRoute = (destination: RootStackParamList['Topic']) => push('Topic', destination);
+export const pushUserRoute = (user: UserReference, initialTab?: UserActivityTab) =>
+  push('User', initialTab ? { user, initialTab } : { user });
+export const openNodeSeekCreditsRoute = (destination: RootStackParamList['NodeSeekCredits']) =>
+  push('NodeSeekCredits', destination);
+export const openLinuxDoCreditRoute = (destination: RootStackParamList['LinuxDoCredit']) =>
+  push('LinuxDoCredit', destination);
 export function openLinuxDoStoreRoute() {
-  if (navigationRef.isReady()) navigationRef.dispatch(StackActions.push('LinuxDoStore', { kind: 'catalog' }));
-}
-
-export function openLinuxDoCreditRoute(destination: RootStackParamList['LinuxDoCredit']) {
-  if (!navigationRef.isReady()) return false;
-  navigationRef.dispatch(StackActions.push('LinuxDoCredit', destination));
-  return true;
-}
-
-export function openNotificationsRoute(source?: NotificationSource) {
-  if (!navigationRef.isReady()) return false;
-  navigationRef.dispatch(StackActions.popTo('MainTabs', { screen: 'notifications', params: source ? { source } : {} }));
-  return true;
+  push('LinuxDoStore', { kind: 'catalog' });
 }

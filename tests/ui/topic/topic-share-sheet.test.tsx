@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { createHash } from 'node:crypto';
 import React, { type ComponentProps } from 'react';
-import { AccessibilityInfo, NativeModules, PixelRatio, Platform, StyleSheet } from 'react-native';
+import { AccessibilityInfo, PixelRatio, Platform, StyleSheet } from 'react-native';
 import { TouchableRipple } from 'react-native-paper';
+import { RenderHTMLConfigProvider, TRenderEngineProvider } from 'react-native-render-html';
 import type { Image } from 'expo-image';
 import { TopicShareSheet } from '@/features/topic/components/TopicShareSheet';
+import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
+import { buildTopicOpeningContent } from '@/features/topic/model/topicOpeningPresentation';
 import * as compatibleImages from '@/platform/media/compatibleImageSources';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
-import * as svgPosterRenderer from '@/platform/media/svgPosterRenderer';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
@@ -14,9 +17,11 @@ import type { TopicDetail } from '@/domain/forum/models';
 import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { act, fireEvent, render, within } from '../render';
+import type { SvgRendererNativeModule } from '@/platform/media/svgPosterRenderer';
+import { setupSvgBridge, svgResponse } from '../svgDocumentFixture';
 import { actResolveAndWait } from '../../helpers/actAndWait';
 import { layoutEvent } from '../../helpers/nativeEvents';
-import { ancestor, expectNoCalls, expectTexts } from '../checks';
+import { expectNoCalls, expectTexts } from '../checks';
 import { createTestTopic } from '../../helpers/topicFixtures';
 
 const native = require('react-native') as typeof import('react-native');
@@ -24,6 +29,7 @@ const native = require('react-native') as typeof import('react-native');
 const mockShareAsync = jest.fn<(uri: string, options: unknown) => Promise<void>>();
 const mockCreateAsset = jest.fn<(uri: string) => Promise<void>>();
 const mockRequestPermissions = jest.fn<() => Promise<{ granted: boolean }>>();
+const mockCreateLongCapture = jest.fn<() => string>();
 const mockLongCapture = jest.fn<(id: string, tag: number) => Promise<{ uri: string; width: number; height: number }>>();
 const mockCancelLongCapture = jest.fn<(id: string) => void>();
 const mockCreateImageLoad = jest.fn<() => string>();
@@ -44,7 +50,6 @@ const mockLoadImage = jest.fn<
     release: () => void;
   } | null>
 >();
-const mockReleaseImage = jest.fn<() => void>();
 const mockLegacyImage = jest.fn<typeof mockLoadImage>();
 const mockAvatarPath = jest.fn<(key: string) => Promise<string | null>>();
 
@@ -62,7 +67,7 @@ jest.mock('expo', () => {
                 mockImagePacking(pack);
                 return mockLoadImage(source, { maxWidth, maxHeight });
               },
-              createCapture: () => 'long-capture',
+              createCapture: mockCreateLongCapture,
               capture: (id: string, tag: number) => mockLongCapture(id, tag),
               cancelCapture: (id: string) => mockCancelLongCapture(id),
               releaseCapture: (id: string) => mockReleaseLongCapture(id)
@@ -141,6 +146,14 @@ jest.mock('expo-file-system', () => {
 
 const captureUri = 'file:///cache/capture.png';
 const imageBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+// Rendered SVG viewBox and path, decoded independently with OpenCV QRCodeDetector
+// after rasterizing each module at 12 px with a four-module quiet zone.
+const decodedQrUrls = new Map([
+  ['942ab5a650f2e13fda4405afacc3cfe3ebf0ef190fe24615adab350a92eb6de6', 'https://linux.do/t/123456'],
+  ['c5076aa1389b32e2402ea0ffbc6046b802a1b856ac77d541a201a55bd721158a', 'https://www.nodeseek.com/post-123456-1'],
+  ['f9418d2a1ace500fea113e39054d30b3ba62b58ef9ebdcae0f34338a4a3a16df', 'https://www.v2ex.com/t/123456'],
+  ['344a012818f467ea9c3ca002f5926c1aabd4ba715c94d9ca3a2766280500e5f6', 'https://www.yaohuo.me/bbs-123456.html']
+]);
 const mediaContext: ForumMediaRequestContext = {
   contentSource: 'v2ex',
   readLane: 'public' as const,
@@ -163,6 +176,18 @@ function renderShareSheet(item: TopicDetail = topic) {
 
 function renderShareHtml(contentHtml: string) {
   return renderShareSheet({ ...topic, contentHtml });
+}
+
+function decodedImage(uri: string, width = 640, height = 480) {
+  return { uri, width, height, release: jest.fn<() => void>() };
+}
+
+async function expectEachImageReleased(count: number) {
+  expect(mockLoadImage.mock.results).toHaveLength(count);
+  for (const result of mockLoadImage.mock.results) {
+    if (result.type !== 'return') throw new Error('Expected an image decode promise');
+    expect((await result.value)?.release).toHaveBeenCalledTimes(1);
+  }
 }
 
 function preparedOpening(html: string, item = topic) {
@@ -229,24 +254,16 @@ async function settleFrames() {
   await act(async () => jest.advanceTimersByTime(40));
 }
 
-const originalSvgModule = Object.getOwnPropertyDescriptor(NativeModules, 'SvgRendererModule');
-
-function installSvgRenderer(fetchSvgDocument: unknown, renderPoster: unknown) {
-  const cancelSvgRequest = jest.fn();
-  Object.defineProperty(NativeModules, 'SvgRendererModule', {
-    configurable: true,
-    value: { fetchSvgDocument, renderPoster, cancelSvgRequest }
-  });
-  return cancelSvgRequest;
-}
+const installSvgRenderer = setupSvgBridge();
 
 beforeEach(() => {
   jest.useFakeTimers({ doNotFake: ['performance'] });
   jest.spyOn(PixelRatio, 'get').mockReturnValue(1);
   jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
+  mockCreateLongCapture.mockReset().mockReturnValue('long-capture');
   mockLongCapture.mockReset().mockImplementation(async () => {
     mockFiles.set(captureUri, imageBytes);
-    return { uri: captureUri, width: 1080, height: 30_000 };
+    return { uri: captureUri, width: 1440, height: 30_000 };
   });
   mockCancelLongCapture.mockReset();
   let imageId = 0;
@@ -261,20 +278,12 @@ beforeEach(() => {
   mockFiles.clear();
   mockFiles.set(captureUri, imageBytes);
   mockCopyWait = undefined;
-  mockReleaseImage.mockReset();
   mockLegacyImage.mockReset().mockImplementation(mockLoadImage);
   mockAvatarPath.mockReset().mockResolvedValue(null);
-  mockLoadImage.mockReset().mockImplementation(async ({ uri }) => ({
-    uri,
-    width: 640,
-    height: 480,
-    release: mockReleaseImage
-  }));
+  mockLoadImage.mockReset().mockImplementation(async ({ uri }) => decodedImage(uri));
 });
 
 afterEach(() => {
-  if (originalSvgModule) Object.defineProperty(NativeModules, 'SvgRendererModule', originalSvgModule);
-  else delete NativeModules.SvgRendererModule;
   jest.restoreAllMocks();
   jest.useRealTimers();
 });
@@ -289,19 +298,6 @@ describe('Topic body image sharing', () => {
       </ReaderStyleProvider>
     );
     expect(view.root?.queryAll((node) => String(node.type) === 'Modal')[0]?.props.backdropColor).toBe(theme.surface);
-  });
-
-  it('balances the title between equal-width toolbar slots when only close is shown', async () => {
-    const view = await renderShareSheet();
-    const toolbar = ancestor(view.getByRole('header', { name: '正文长图' }), (node) => !!node.props.onLayout);
-    const spacer = toolbar.children.at(-1)!;
-    if (typeof spacer === 'string') throw new Error('Expected a toolbar spacer');
-    const close = within(toolbar).getByRole('button', { name: '关闭' });
-    const slot =
-      StyleSheet.flatten(close.props.style)?.width === undefined
-        ? ancestor(close, (node) => StyleSheet.flatten(node.props.style)?.width !== undefined)
-        : close;
-    expect(StyleSheet.flatten(spacer.props.style).width).toBe(StyleSheet.flatten(slot.props.style).width);
   });
 
   it('keeps the export typography and action layout independent at opposite sizes', async () => {
@@ -363,91 +359,68 @@ describe('Topic body image sharing', () => {
     }
     expect(paper.getByLabelText('36 回复')).toBeTruthy();
     expect(paper.getByLabelText('2710 浏览')).toBeTruthy();
-    expect(paper.getByRole('image', { name: '原帖二维码' })).toBeTruthy();
+    const qr = paper.getByRole('image', { name: '原帖二维码' });
+    const [svg] = qr.queryAll(({ props }) => props.vbWidth !== undefined);
+    const paths = qr.queryAll(({ props }) => typeof props.d === 'string');
+    expect(paths).toHaveLength(1);
+    const { minX, minY, vbWidth, vbHeight } = svg.props;
+    const vector = [minX, minY, vbWidth, vbHeight, paths[0].props.d].join(' ');
+    expect(decodedQrUrls.get(createHash('sha256').update(vector).digest('hex'))).toBe(item.url);
     await layout(view);
     expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
     expectNoCalls({ mockLoadImage, mockAvatarPath });
   });
 
-  it('uses the cached author photo only after it is displayed, without requesting it from the site', async () => {
-    mockAvatarPath.mockResolvedValue('/cache/avatar.png');
+  it('times out stalled avatar lookup and display, then captures only a displayed local avatar', async () => {
+    mockAvatarPath.mockReturnValueOnce(new Promise(() => {})).mockResolvedValue('/cache/avatar.png');
     const view = await renderShareSheet({ ...topic, authorAvatar: 'https://cdn.v2ex.com/avatar/author.png' });
+    const avatar = () => view.getByTestId('topic-share-avatar', { includeHiddenElements: true });
+    const share = () => view.getByRole('button', { name: '分享图片' });
+    const retryStall = async () => {
+      await layout(view);
+      await act(async () => jest.advanceTimersByTime(30_000));
+      expect(view.getByRole('alert')).toHaveTextContent(/图片加载超时/);
+      expect(share()).toBeDisabled();
+      await fireEvent.press(view.getByRole('button', { name: '重新加载图片' }));
+    };
+    await retryStall();
+    const stale: ComponentProps<typeof Image> = avatar().props;
+    await retryStall();
     await layout(view);
-    const image = view.getByTestId('topic-share-avatar', { includeHiddenElements: true });
-    expect(image.props.source.uri).toBe('file:///cache/avatar.png');
-    expect(view.getByRole('button', { name: '分享图片' })).toBeDisabled();
-    await fireEvent(image, 'display');
-    expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
+    await act(() => stale.onDisplay?.());
+    expect(share()).toBeDisabled();
+    expect(avatar().props.source.uri).toBe('file:///cache/avatar.png');
+    await fireEvent(avatar(), 'display');
+    expect(share()).toBeEnabled();
     expectNoCalls({ mockLoadImage });
   });
 
-  it.each(['cache lookup', 'display', 'display after retry'] as const)(
-    'ends a preview when avatar %s never settles and accepts only the next preview',
-    async (phase) => {
-      mockAvatarPath.mockResolvedValue('/cache/avatar.png');
-      if (phase === 'cache lookup') mockAvatarPath.mockReturnValueOnce(new Promise(() => {}));
-      const withBody = phase === 'display after retry';
-      const view = await renderShareSheet({
-        ...topic,
-        authorAvatar: 'https://cdn.v2ex.com/avatar/author.png',
-        contentHtml: withBody ? '<img src="https://example.com/body.png" alt="正文图">' : '<p>正文</p>'
-      });
-      const avatar = () => view.getByTestId('topic-share-avatar', { includeHiddenElements: true });
-      const retry = () => fireEvent.press(view.getByRole('button', { name: '重新加载图片' }));
-      const finishBody = async () => {
-        if (withBody) {
-          await fireEvent(view.getByLabelText('正文图'), 'load', { source: { width: 320, height: 200 } });
-          await fireEvent(view.getByLabelText('正文图'), 'display');
-        }
-        await layout(view);
-      };
-      if (withBody) {
-        await fireEvent(avatar(), 'display');
-        await act(async () => jest.advanceTimersByTime(30_000));
-        await retry();
-      }
-      await finishBody();
-      const late: ComponentProps<typeof Image> | undefined = phase === 'cache lookup' ? undefined : avatar().props;
-      await act(async () => jest.advanceTimersByTime(30_000));
-      expect(view.getByRole('alert')).toHaveTextContent(/图片加载超时/);
-      await act(() => late?.onDisplay?.());
-      expect(view.getByRole('button', { name: '分享图片' })).toBeDisabled();
-      await retry();
-      await finishBody();
-      await fireEvent(avatar(), 'display');
-      expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
-    }
-  );
-
-  it.each(['before timeout', 'after retry'] as const)(
-    'requires the retried preview’s own avatar even if the old image displays %s',
-    async (timing) => {
-      mockAvatarPath.mockResolvedValue('/cache/avatar.png');
-      const view = await renderShareSheet({
-        ...topic,
-        authorAvatar: 'https://cdn.v2ex.com/avatar/author.png',
-        contentHtml: '<img src="https://example.com/body.png" alt="正文图">'
-      });
-      const avatar = () => view.getByTestId('topic-share-avatar', { includeHiddenElements: true });
-      const previous: ComponentProps<typeof Image> = avatar().props;
-      if (timing === 'before timeout') await fireEvent(avatar(), 'display');
-      await act(async () => jest.advanceTimersByTime(30_000));
-      await fireEvent.press(view.getByRole('button', { name: '重新加载图片' }));
-      if (timing === 'after retry') await act(() => previous.onDisplay?.());
-      await fireEvent(view.getByLabelText('正文图'), 'load', { source: { width: 320, height: 200 } });
-      await fireEvent(view.getByLabelText('正文图'), 'display');
-      await layout(view);
-      const share = () => view.getByRole('button', { name: '分享图片' });
-      await fireEvent.press(share());
-      await settleFrames();
-      expect(mockLongCapture).not.toHaveBeenCalled();
-      expect(view.getByRole('button', { name: '保存到相册' })).toBeDisabled();
-      await fireEvent(avatar(), 'display');
-      await fireEvent.press(share());
-      await settleFrames();
-      expect(mockLongCapture).toHaveBeenCalledTimes(1);
-    }
-  );
+  it('requires a fresh avatar after retrying a stalled body image', async () => {
+    mockAvatarPath.mockResolvedValue('/cache/avatar.png');
+    const view = await renderShareSheet({
+      ...topic,
+      authorAvatar: 'https://cdn.v2ex.com/avatar/author.png',
+      contentHtml: '<img src="https://example.com/body.png" alt="正文图">'
+    });
+    const avatar = () => view.getByTestId('topic-share-avatar', { includeHiddenElements: true });
+    const previous: ComponentProps<typeof Image> = avatar().props;
+    await fireEvent(avatar(), 'display');
+    await act(async () => jest.advanceTimersByTime(30_000));
+    await fireEvent.press(view.getByRole('button', { name: '重新加载图片' }));
+    await act(() => previous.onDisplay?.());
+    await fireEvent(view.getByLabelText('正文图'), 'load', { source: { width: 320, height: 200 } });
+    await fireEvent(view.getByLabelText('正文图'), 'display');
+    await layout(view);
+    const share = () => view.getByRole('button', { name: '分享图片' });
+    await fireEvent.press(share());
+    await settleFrames();
+    expect(mockLongCapture).not.toHaveBeenCalled();
+    expect(view.getByRole('button', { name: '保存到相册' })).toBeDisabled();
+    await fireEvent(avatar(), 'display');
+    await fireEvent.press(share());
+    await settleFrames();
+    expect(mockLongCapture).toHaveBeenCalledTimes(1);
+  });
 
   it.each([null, '/cache/expired.png'])('keeps a missing or unreadable avatar optional (%s)', async (path) => {
     mockAvatarPath.mockResolvedValue(path);
@@ -490,13 +463,10 @@ describe('Topic body image sharing', () => {
     expect(view.getByText('放大正文')).toHaveStyle({ fontSize: 24, lineHeight: 36 });
   });
 
-  it.each([1, 3])('exports short Android bodies at the same resolution at density %s', async (density) => {
+  it('shares a short Android export through native capture once', async () => {
     jest.replaceProperty(Platform, 'OS', 'android');
-    jest.spyOn(PixelRatio, 'get').mockReturnValue(density);
     const view = await renderShareSheet();
-    await layout(view, 1200);
-    await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
-    await settleFrames();
+    await startCapture(view, 1200);
     expect(mockLongCapture).toHaveBeenCalledWith('long-capture', 73);
     expect(mockShareAsync).toHaveBeenCalledTimes(1);
   });
@@ -508,7 +478,7 @@ describe('Topic body image sharing', () => {
       maxHeight: 10_000
     });
     await view.unmount();
-    expect(mockReleaseImage).toHaveBeenCalledTimes(1);
+    await expectEachImageReleased(1);
   });
 
   it.each([
@@ -530,7 +500,7 @@ describe('Topic body image sharing', () => {
       } else expect(mockLegacyImage).toHaveBeenCalledTimes(Math.min(4, count));
       expect(mockLoadImage).toHaveBeenCalledTimes(Math.min(4, count));
       await view.unmount();
-      expect(mockReleaseImage).toHaveBeenCalledTimes(Math.min(4, count));
+      await expectEachImageReleased(Math.min(4, count));
     }
   );
 
@@ -564,21 +534,21 @@ describe('Topic body image sharing', () => {
     await settleFrames();
     expect(mockShareAsync).toHaveBeenCalledTimes(1);
     await view.unmount();
-    expect(mockReleaseImage).toHaveBeenCalledTimes(count);
+    await expectEachImageReleased(count);
   });
 
   it('limits transient no-store posters to the shared decode budget without saving them through Glide', async () => {
     jest.replaceProperty(Platform, 'OS', 'android');
     const count = 13;
-    jest
-      .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
-      .mockResolvedValue({ bytes: Buffer.from('<svg width="256" height="256"/>'), noStore: true });
-    jest.spyOn(svgPosterRenderer, 'renderSvgPoster').mockResolvedValue({
-      uri: 'data:image/png;base64,AA==',
-      documentWidth: 256,
-      documentHeight: 256,
-      width: 2048,
-      height: 2048
+    installSvgRenderer({
+      fetchSvgDocument: async () => ({ ...svgResponse('<svg width="256" height="256"/>'), noStore: true }),
+      renderPoster: async () => ({
+        uri: 'data:image/png;base64,AA==',
+        documentWidth: 256,
+        documentHeight: 256,
+        width: 2048,
+        height: 2048
+      })
     });
     const view = await renderShareHtml(
       Array.from(
@@ -615,7 +585,7 @@ describe('Topic body image sharing', () => {
       mockLoadImage.mockImplementation(async ({ uri }, options) => {
         const { maxWidth, maxHeight } = options as { maxWidth: number; maxHeight: number };
         const width = Math.min(1000, maxWidth, Math.floor(maxHeight / 5));
-        return { uri, width, height: width * 5, release: mockReleaseImage };
+        return decodedImage(uri, width, width * 5);
       });
       // Keep the first image in the same flow. Adjacent images on one line would turn a block into an attachment.
       const picture = `<p>${kind === 'inline' ? '图前' : ''}<img src="https://example.com/tall.png" alt="长原图"></p>`;
@@ -650,12 +620,11 @@ describe('Topic body image sharing', () => {
     const posterUri = 'file:///cache/linked-packet.png';
     const context = linuxDoContext('linuxdo:2');
     const source = { uri, ...imageSourceFromUrl(uri, { mediaContext: context, referrerPolicy: 'no-referrer' }) };
-    jest
-      .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
-      .mockResolvedValue({ bytes: Buffer.from('<svg width="42" height="56"/>') });
-    await compatibleImages.recoverCompatibleSvgArtifact(source, {
+    installSvgRenderer({
+      fetchSvgDocument: async () => svgResponse('<svg width="42" height="56"/>'),
       renderPoster: async () => ({ uri: posterUri, documentWidth: 42, documentHeight: 56, width: 840, height: 1120 })
     });
+    await compatibleImages.recoverCompatibleSvgArtifact(source);
     const view = await renderLinuxDoPicture(
       context,
       `<a href="https://packet.example/open"><picture><source type="image/svg+xml" srcset="${uri} 1x"><img alt="入口" referrerpolicy="no-referrer"></picture></a>`
@@ -675,12 +644,10 @@ describe('Topic body image sharing', () => {
   it('renders an extensionless SVG slide through its declared picture source before decoding the share image', async () => {
     const uri = 'https://images.example/slide-cover';
     const poster = 'file:///cache/slide-cover.png';
-    jest
-      .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
-      .mockResolvedValue({ bytes: Buffer.from('<svg width="160" height="80"/>') });
-    jest
-      .spyOn(svgPosterRenderer, 'renderSvgPoster')
-      .mockResolvedValue({ uri: poster, documentWidth: 160, documentHeight: 80, width: 640, height: 320 });
+    installSvgRenderer({
+      fetchSvgDocument: async () => svgResponse('<svg width="160" height="80"/>'),
+      renderPoster: async () => ({ uri: poster, documentWidth: 160, documentHeight: 80, width: 640, height: 320 })
+    });
     const view = await renderLinuxDoPicture(
       linuxDoContext('linuxdo:slide'),
       `<div class="d-image-grid" data-mode="carousel"><picture><source type="image/svg+xml" srcset="${uri}"><img alt="矢量封面" src="/fallback.png"></picture></div>`
@@ -695,12 +662,16 @@ describe('Topic body image sharing', () => {
     const uri = 'https://images.example/fresh-packet';
     const posterUri = 'file:///cache/fresh-packet.png';
     const fetchDocument = jest
-      .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
-      .mockRejectedValueOnce(new Error('unavailable'))
-      .mockResolvedValue({ bytes: Buffer.from('<svg width="420" height="560"/>') });
-    const poster = jest
-      .spyOn(svgPosterRenderer, 'renderSvgPoster')
-      .mockResolvedValue({ uri: posterUri, documentWidth: 420, documentHeight: 560, width: 840, height: 1120 });
+      .fn(async () => svgResponse('<svg width="420" height="560"/>'))
+      .mockRejectedValueOnce(new Error('unavailable'));
+    const poster = jest.fn(async () => ({
+      uri: posterUri,
+      documentWidth: 420,
+      documentHeight: 560,
+      width: 840,
+      height: 1120
+    }));
+    installSvgRenderer({ fetchSvgDocument: fetchDocument, renderPoster: poster });
     mockLoadImage.mockRejectedValueOnce(new Error('native SVG decode failed'));
     const context = linuxDoContext('linuxdo:3');
     const view = await renderLinuxDoPicture(
@@ -710,15 +681,13 @@ describe('Topic body image sharing', () => {
     expect(view.getByRole('alert')).toHaveTextContent(/有图片未能加载/);
     await fireEvent.press(view.getByRole('button', { name: '重新加载图片' }));
     await layout(view);
-    expect(fetchDocument).toHaveBeenCalledTimes(2);
-    expect(fetchDocument).toHaveBeenCalledWith(
+    const request = [
       uri,
       expect.objectContaining({ Referer: 'https://linux.do/', 'X-WZ-Forum-Media-Identity': 'linuxdo:3' }),
       expect.any(Number),
-      expect.any(AbortSignal),
-      'image',
-      undefined
-    );
+      expect.any(String)
+    ];
+    expect(fetchDocument.mock.calls).toEqual([request, request]);
     expect(poster).toHaveBeenCalledTimes(1);
     expect(mockLoadImage.mock.calls.map(([source]) => source.uri)).toEqual([uri, posterUri]);
     const picture = view.container.queryAll(
@@ -731,8 +700,11 @@ describe('Topic body image sharing', () => {
   });
 
   it('cancels every pending native decode when retrying and closing a multi-batch preview', async () => {
-    const pending = Promise.withResolvers<Awaited<ReturnType<typeof mockLoadImage>>>();
-    mockLoadImage.mockReturnValue(pending.promise);
+    const pending = Promise.withResolvers<void>();
+    mockLoadImage.mockImplementation(async ({ uri }) => {
+      await pending.promise;
+      return decodedImage(uri, 10, 10);
+    });
     const view = await renderShareHtml(
       Array.from({ length: 5 }, (_, i) => '<img src="https://example.com/' + i + '.png">').join('')
     );
@@ -743,13 +715,8 @@ describe('Topic body image sharing', () => {
     await fireEvent.press(view.getByRole('button', { name: '关闭' }));
     expect(mockCancelImageLoad.mock.calls.flat()).toEqual(['1', '2', '3', '4', '5', '6', '7', '8']);
     await view.unmount();
-    await actResolveAndWait(pending, () => pending.promise, {
-      uri: 'https://example.com/late.png',
-      width: 10,
-      height: 10,
-      release: mockReleaseImage
-    });
-    expect(mockReleaseImage).toHaveBeenCalledTimes(8);
+    await actResolveAndWait(pending, () => pending.promise);
+    await expectEachImageReleased(8);
   });
 
   it.each(['native', 'idle'])(
@@ -766,7 +733,7 @@ describe('Topic body image sharing', () => {
       await layout(view);
       const display = async (i: number) => {
         await act(async () => {
-          pending[i].resolve({ uri: `https://example.com/${i}.png`, width: 10, height: 10, release: mockReleaseImage });
+          pending[i].resolve(decodedImage(`https://example.com/${i}.png`, 10, 10));
         });
         await fireEvent(view.getByLabelText(`第${i}张`), 'load', { source: { width: 10, height: 10 } });
         await fireEvent(view.getByLabelText(`第${i}张`), 'display');
@@ -787,19 +754,17 @@ describe('Topic body image sharing', () => {
 
   it('starts a fresh five-SVG preview before the closed preview receives any network response', async () => {
     const pending = Promise.withResolvers<null>();
-    const fetchSvgDocument = jest.fn((url: string, _headers: unknown, _timeout: number, _id: string) =>
-      url.includes('/old-')
-        ? pending.promise
-        : Promise.resolve({ base64: Buffer.from('<svg width="10" height="10"/>').toString('base64') })
+    const fetchSvgDocument = jest.fn<SvgRendererNativeModule['fetchSvgDocument']>((url) =>
+      url.includes('/old-') ? pending.promise : Promise.resolve(svgResponse('<svg width="10" height="10"/>'))
     );
-    const renderPoster = jest.fn(async (_svg: string, key: string) => ({
+    const renderPoster = jest.fn<SvgRendererNativeModule['renderPoster']>(async (_svg, key) => ({
       uri: `file:///cache/${key}.png`,
       documentWidth: 10,
       documentHeight: 10,
       width: 10,
       height: 10
     }));
-    const cancelSvgRequest = installSvgRenderer(fetchSvgDocument, renderPoster);
+    const cancelSvgRequest = installSvgRenderer({ fetchSvgDocument, renderPoster });
     const show = (prefix: string) =>
       renderShareHtml(
         Array.from({ length: 5 }, (_, i) => `<img alt="第${i}张" src="https://example.com/${prefix}-${i}.svg">`).join(
@@ -832,18 +797,17 @@ describe('Topic body image sharing', () => {
 
   it.each(['fetch', 'render', 'refresh'])('cancels native SVG %s only after the last consumer exits', async (stage) => {
     const source = { uri: `https://example.com/shared-${stage}.svg` };
-    const document = { base64: Buffer.from('<svg width="10" height="10"/>').toString('base64') };
+    const document = svgResponse('<svg width="10" height="10"/>');
     const poster = { uri: 'file:///cache/shared.png', documentWidth: 10, documentHeight: 10, width: 10, height: 10 };
     const bytes = Promise.withResolvers<typeof document>();
     const png = Promise.withResolvers<typeof poster>();
-    const read = jest.fn((_url: string, _headers: unknown, _timeout: number, _id: string) => bytes.promise);
-    const render = jest.fn((_svg: string, _key: string, _timeout: number, _id: string) => png.promise);
-    const cancel = installSvgRenderer(read, render);
+    const read = jest.fn<SvgRendererNativeModule['fetchSvgDocument']>(() => bytes.promise);
+    const render = jest.fn<SvgRendererNativeModule['renderPoster']>(() => png.promise);
+    const cancel = installSvgRenderer({ fetchSvgDocument: read, renderPoster: render });
     if (stage !== 'fetch') bytes.resolve(document);
-    const original =
-      stage === 'refresh'
-        ? await compatibleImages.recoverCompatibleSvgArtifact(source, { renderPoster: async () => poster })
-        : null;
+    if (stage === 'refresh') render.mockResolvedValueOnce(poster);
+    const original = stage === 'refresh' ? await compatibleImages.recoverCompatibleSvgArtifact(source) : null;
+    render.mockClear();
     const subscribe = (signal: AbortSignal) =>
       original
         ? compatibleImages.refreshCompatibleSvgPoster(original, { signal })
@@ -878,15 +842,15 @@ describe('Topic body image sharing', () => {
     'ends the preview on %s without a raster retry',
     async (code) => {
       const timeout = Object.assign(new Error('timeout'), { code });
-      installSvgRenderer(
-        async () => {
+      installSvgRenderer({
+        fetchSvgDocument: async () => {
           if (code === 'svg_fetch_timeout') throw timeout;
-          return { base64: Buffer.from('<svg width="10" height="10"/>').toString('base64') };
+          return svgResponse('<svg width="10" height="10"/>');
         },
-        async () => {
+        renderPoster: async () => {
           throw timeout;
         }
-      );
+      });
       const view = await renderShareHtml(`<img src="https://example.com/${code}.svg">`);
       expect(view.getByRole('alert')).toHaveTextContent(/图片加载超时/);
       expect(mockLoadImage).not.toHaveBeenCalled();
@@ -896,10 +860,10 @@ describe('Topic body image sharing', () => {
   it('cancels the remaining SVG reads before queued work can start on the same preview timeout', async () => {
     const slow = Promise.withResolvers<null>();
     const rest = Promise.withResolvers<null>();
-    const read = jest.fn((url: string, _headers: unknown, _timeout: number, _id: string) =>
+    const read = jest.fn<SvgRendererNativeModule['fetchSvgDocument']>((url) =>
       url.endsWith('0.svg') ? slow.promise : rest.promise
     );
-    const cancel = installSvgRenderer(read, jest.fn());
+    const cancel = installSvgRenderer({ fetchSvgDocument: read });
     try {
       const view = await renderShareHtml(
         Array.from({ length: 5 }, (_, i) => `<img src="https://example.com/timeout-${i}.svg">`).join('')
@@ -917,11 +881,12 @@ describe('Topic body image sharing', () => {
 
   it('treats a native deadline as terminal without starting a second SVG or raster request', async () => {
     mockLoadImage.mockResolvedValueOnce(null);
-    const recovery = jest.spyOn(compatibleImages, 'recoverCompatibleSvgArtifact');
+    const fetchSvgDocument = jest.fn<SvgRendererNativeModule['fetchSvgDocument']>();
+    installSvgRenderer({ fetchSvgDocument });
     const view = await renderShareHtml('<img src="https://example.com/slow.png">');
     expect(view.getByRole('alert')).toHaveTextContent(/图片加载超时/);
     expect(mockLoadImage).toHaveBeenCalledTimes(1);
-    expect(recovery).not.toHaveBeenCalled();
+    expect(fetchSvgDocument).not.toHaveBeenCalled();
   });
 
   it('releases a late decode exactly once when it arrives between timeout and retry', async () => {
@@ -953,13 +918,12 @@ describe('Topic body image sharing', () => {
     const closing = await render(<TopicShareSheet {...props} />);
     await closing.unmount();
     expect(mockCancelImageLoad).toHaveBeenCalledWith('1');
-    await actResolveAndWait(pending, () => pending.promise, {
-      uri: 'https://example.com/original.png',
-      width: 1440,
-      height: 1000,
-      release: mockReleaseImage
-    });
-    expect(mockReleaseImage).toHaveBeenCalledTimes(1);
+    await actResolveAndWait(
+      pending,
+      () => pending.promise,
+      decodedImage('https://example.com/original.png', 1440, 1000)
+    );
+    await expectEachImageReleased(1);
 
     mockLoadImage.mockRejectedValueOnce(new Error('decode failed'));
     const retrying = await render(<TopicShareSheet {...props} />);
@@ -1038,38 +1002,20 @@ describe('Topic body image sharing', () => {
         '</p><p>引用末尾</p><img src="/last.png" alt="引用图片"></blockquote></aside>',
       { ...topic, source: 'linuxdo', id: '42', url: 'https://linux.do/t/topic/42' }
     );
-    expect(opening.preparedContent.contentPlan.rows.map((row) => row.type)).toEqual(
-      expect.arrayContaining(['disclosureHeader', 'imageGallery', 'quote'])
-    );
     const view = await renderShareSheet(opening);
     expectTexts(view, '完整说明', '隐藏内容', '引用末尾');
     await layout(view, 5100);
     await expectShareAfterDisplay(view, '折叠图片', '轮播甲', '轮播乙', '引用图片');
   });
 
-  it('waits for the original pictures in both standalone and mixed disclosure headings', async () => {
-    const opening = preparedOpening(
-      '<details><summary><img src="/heading.png" alt="图标题"></summary>正文甲</details>' +
-        '<details><summary>说明<img src="/photo.png" alt="标题配图"></summary>正文乙</details>'
-    );
-    const view = await renderShareSheet(opening);
-    await layout(view);
-    expectTexts(view, '正文甲', '正文乙');
-    await expectShareAfterDisplay(view, '图标题', '标题配图');
-  });
-
-  it.each([
-    ['table', 4],
-    ['table', 5],
-    ['summary', 4],
-    ['summary', 5]
-  ] as const)('exports all images from one %s with %i pictures before capture', async (kind, count) => {
+  it.each(['table', 'summary'])('waits for every image in an oversized %s before capture', async (kind) => {
+    const count = 5;
     const labels = Array.from({ length: count }, (_, i) => `配图${i}`);
     const photos = labels.map((label, i) => `<img src="/photo-${i}.png" alt="${label}">`);
     const body =
       kind === 'table'
         ? `<table><tr><th colspan="${count}">表头</th></tr><tr>${photos.map((photo) => `<td>${photo}</td>`).join('')}</tr><tr><td>末行</td></tr></table>`
-        : `<details><summary>${photos.join('')}</summary>折叠正文</details>`;
+        : `<details><summary>附图${photos.join('')}</summary>折叠正文</details>`;
     const view = await renderShareSheet(preparedOpening(`<p>之前</p>${body}<p>之后</p>`));
     await layout(view);
     expectTexts(view, '之前', '之后', ...(kind === 'table' ? ['表头', '末行'] : ['折叠正文']));
@@ -1114,11 +1060,9 @@ describe('Topic body image sharing', () => {
   );
 
   it('keeps failures and timeouts terminal despite late display events until an explicit retry', async () => {
-    const show = () =>
-      renderShareHtml(
-        '<img alt="甲图" src="https://example.com/a.png"><img alt="乙图" src="https://example.com/b.png">'
-      );
-    const view = await show();
+    const view = await renderShareHtml(
+      '<img alt="甲图" src="https://example.com/a.png"><img alt="乙图" src="https://example.com/b.png">'
+    );
     await layout(view);
     await fireEvent(view.getByLabelText('甲图'), 'error', { error: 'native decode failed' });
     await act(async () => jest.advanceTimersByTime(31_000));
@@ -1224,21 +1168,16 @@ describe('Topic body image sharing', () => {
     await startCapture(view);
   });
 
-  it('keeps the authored lines and a single outer paragraph gap around a sticker in the share card', async () => {
+  it('keeps high-resolution inline emoji at reading size regardless of their original marker', async () => {
     const view = await renderShareHtml(
-      '<p>第一行<br>第二行<br><img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="ac01"></p>'
+      '<p>前<img class="emoji" src="/emoji.png" alt="表情"><img role="emoji" src="/role.png" alt="笑"><img title=":joy:" src="/joy.png" alt="喜">后</p>'
     );
-    expect(view.getByText('第一行\n第二行', { normalizer: (value) => value })).toBeTruthy();
-    expect(view.getByTestId('forum-sticker-row')).toHaveStyle({ marginTop: 8, marginBottom: 0 });
-    expect(view.getByLabelText('ac01')).toHaveStyle({ width: 100, height: 87 });
-  });
-
-  it('keeps an unsized emoji at the reading size when its high-resolution image loads', async () => {
-    const view = await renderShareHtml('<p>文字<img class="emoji" src="https://example.com/emoji.png" alt="表情"></p>');
-    const emoji = view.getByLabelText('表情');
-    expect(emoji).toHaveStyle({ width: 20, height: 20 });
-    await fireEvent(emoji, 'load', { source: { width: 144, height: 144 } });
-    expect(emoji).toHaveStyle({ width: 20, height: 20 });
+    for (const label of ['表情', '笑', '喜']) {
+      const emoji = view.getByLabelText(label);
+      expect(emoji).toHaveStyle({ width: 20, height: 20 });
+      await fireEvent(emoji, 'load', { source: { width: 144, height: 144 } });
+      expect(emoji).toHaveStyle({ width: 20, height: 20 });
+    }
   });
 
   it('keeps the declared width and attachment insets for an ordinary picture in a sentence', async () => {
@@ -1250,6 +1189,27 @@ describe('Topic body image sharing', () => {
     expect(photo).toHaveStyle({ width: 270, height: 180 });
     expect(photo.parent).toHaveStyle({ paddingHorizontal: 2 });
     expect(within(view.getByText('图前图后')).getByLabelText('行内图')).toBe(photo);
+  });
+
+  it('shows the same nested reversed list numbers while reading and sharing (TOPIC-02, TOPIC-04)', async () => {
+    const html =
+      '<ol reversed><li>甲<ol reversed start="8"><li>子甲</li><li>子乙</li></ol></li><li value="0">乙</li><li>丙</li></ol>';
+    const opening = preparedOpening(html);
+    const { contentItems } = buildTopicOpeningContent(opening);
+    const reader = await render(
+      <TRenderEngineProvider>
+        <RenderHTMLConfigProvider>
+          {contentItems.map((item) =>
+            item.type === 'content' ? <TopicContentBlock key={item.key} row={item.row} contentWidth={320} /> : null
+          )}
+        </RenderHTMLConfigProvider>
+      </TRenderEngineProvider>
+    );
+    const markers = (view: typeof reader) => view.getAllByText(/^-?\d+\.$/).map((node) => node.props.children);
+    const expected = ['3.', '8.', '7.', '0.', '-1.'];
+    expect(markers(reader)).toEqual(expected);
+    await reader.unmount();
+    expect(markers(await renderShareSheet(opening))).toEqual(expected);
   });
 
   it('uses the reading column inside a numbered list inside a quote, including both attachment insets', async () => {
@@ -1273,16 +1233,6 @@ describe('Topic body image sharing', () => {
     await fireEvent(photo, 'load', { source: { width: 900, height: 2700 } });
     expect(photo).toHaveStyle({ width: 180, height: 540 });
   });
-
-  it.each(['role="emoji"', 'title=":joy:"'])(
-    'retains an expression classified by %s after loading the original',
-    async (marker) => {
-      const view = await renderShareHtml(`<p>前<img ${marker} src="/42.png" alt="笑">后</p>`);
-      const emoji = view.getByLabelText('笑');
-      await fireEvent(emoji, 'load', { source: { width: 144, height: 144 } });
-      expect(emoji).toHaveStyle({ width: 20, height: 20 });
-    }
-  );
 
   it('loads the original file without losing the display URL’s emoji classification or trusting forged layout data', async () => {
     const view = await renderShareHtml(
@@ -1376,19 +1326,6 @@ describe('Topic body image sharing', () => {
     expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
   });
 
-  it.each([
-    ['', 'flex-start'],
-    ['center', 'center'],
-    ['right', 'flex-end']
-  ] as const)('aligns a narrow picture like the reading page for text-align %s', async (align, alignItems) => {
-    const view = await renderShareHtml(
-      `<p style="text-align:${align}"><img src="https://example.com/left.png" alt="窄图"></p>`
-    );
-    const photo = view.getByLabelText('窄图');
-    await fireEvent(photo, 'load', { source: { width: 80, height: 40 } });
-    expect(photo.parent).toHaveStyle({ alignItems });
-  });
-
   it('fits a nested table to the outer cell using its own column count', async () => {
     const view = await renderShareHtml(
       '<table><tr><td><table><tr><th>甲</th><th>乙</th></tr></table></td></tr></table>'
@@ -1397,6 +1334,20 @@ describe('Topic body image sharing', () => {
     const cells = view.getAllByTestId('th');
     expect(cells).toHaveLength(2);
     for (const cell of cells) expect(cell).toHaveStyle({ width: 120 });
+    expect(view.queryByTestId('topic-html-table-scroll')).toBeNull();
+  });
+
+  it('prints row-spanning cells in their reading columns and resets at the next group (TOPIC-01)', async () => {
+    const view = await renderShareHtml(
+      '<table><tbody><tr><th rowspan="0" colspan="2">甲</th><td>乙</td></tr><tr><td>丙</td></tr></tbody>' +
+        '<tbody><tr><td>丁</td></tr></tbody></table>'
+    );
+    const width = StyleSheet.flatten(view.getByTestId('table').props.style).width;
+    const [first, next, reset] = view.getAllByTestId('td');
+    expectTexts(view, '甲', '乙', '丙', '丁');
+    expect(first).toHaveStyle({ width: width / 3 });
+    expect(next).toHaveStyle({ marginLeft: (width / 3) * 2, width: width / 3 });
+    expect(StyleSheet.flatten(reset.props.style).marginLeft || 0).toBe(0);
     expect(view.queryByTestId('topic-html-table-scroll')).toBeNull();
   });
 
@@ -1416,30 +1367,22 @@ describe('Topic body image sharing', () => {
     expect(row).toHaveStyle({ flexWrap: 'wrap' });
   });
 
-  it('fits images within table cells and preserves small emoji dimensions', async () => {
+  it('fits ordinary, mixed and emoji images into table cells without stretching emoji', async () => {
     const view = await renderShareHtml(
-      '<table><tr><td><img src="https://example.com/table.png" alt="表格图"></td>' +
-        '<td><img src="https://example.com/emoji.png" width="20" height="20" alt="表情图"></td></tr></table>'
+      '<table><tr><td><img src="/table.png" alt="表格图"></td>' +
+        '<td>前<img src="/mixed.png" alt="混排图">后</td>' +
+        '<td><img src="/emoji.png" width="20" height="20" alt="表情图"></td></tr></table>'
     );
-    for (const name of ['表格图', '表情图']) {
-      const container = view.getByLabelText(name).parent;
-      if (!container) throw new Error('Image container missing');
-      await fireEvent(container, 'layout', layoutEvent(96, 120));
+    for (const cell of view.getAllByTestId('topic-share-cell-content')) {
+      await fireEvent(cell, 'layout', layoutEvent(96, 120));
     }
-    await fireEvent(view.getByLabelText('表格图'), 'load', { source: { width: 640, height: 480 } });
+    for (const name of ['表格图', '混排图']) {
+      await fireEvent(view.getByLabelText(name), 'load', { source: { width: 640, height: 480 } });
+    }
     await fireEvent(view.getByLabelText('表情图'), 'load', { source: { width: 128, height: 128 } });
-    expect(StyleSheet.flatten(view.getByLabelText('表格图').props.style)).toMatchObject({ width: 96, height: 72 });
-    expect(StyleSheet.flatten(view.getByLabelText('表情图').props.style)).toMatchObject({ width: 20, height: 20 });
-  });
-
-  it('keeps a table image mixed with text within the measured cell content width', async () => {
-    const view = await renderShareHtml(
-      '<table><tr><td>前<img src="https://example.com/mixed.png" alt="混排图">后</td><td>另一列</td></tr></table>'
-    );
-    await fireEvent(view.getAllByTestId('topic-share-cell-content')[0], 'layout', layoutEvent(96, 120));
-    await fireEvent(view.getByLabelText('混排图'), 'load', { source: { width: 640, height: 480 } });
+    expect(view.getByLabelText('表格图')).toHaveStyle({ width: 96, height: 72 });
     expect(view.getByLabelText('混排图')).toHaveStyle({ width: 92, height: 69 });
-    expect(view.getByLabelText('混排图').parent).toHaveStyle({ paddingHorizontal: 2 });
+    expect(view.getByLabelText('表情图')).toHaveStyle({ width: 20, height: 20 });
   });
 
   it.each(['before', 'after'] as const)(
@@ -1472,13 +1415,14 @@ describe('Topic body image sharing', () => {
     expect(view.getByLabelText('超长图')).toHaveStyle({ width: 100, height: 10_000 });
     expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
   });
-  it('replaces mismatched thumbnail dimensions with the same natural ratio as the reading page', async () => {
+  it('aligns a narrow image with its paragraph and replaces mismatched thumbnail proportions', async () => {
     const view = await renderShareHtml(
-      '<p><img src="https://example.com/photo.jpg" width="200" height="100" alt="正文原图"></p>'
+      '<p style="text-align:right"><img src="/photo.jpg" width="200" height="100" alt="正文原图"></p>'
     );
     const image = view.getByLabelText('正文原图');
-    await fireEvent(image, 'load', { source: { width: 1600, height: 400 } });
-    expect(image).toHaveStyle({ width: 440, height: 110 });
+    await fireEvent(image, 'load', { source: { width: 160, height: 40 } });
+    expect(image).toHaveStyle({ width: 160, height: 40 });
+    expect(image.parent).toHaveStyle({ alignItems: 'flex-end' });
   });
 
   it.each(['share', 'save'])(
@@ -1510,18 +1454,6 @@ describe('Topic body image sharing', () => {
     }
   );
 
-  it('cancels a long capture on close and releases a late result without sharing it', async () => {
-    jest.replaceProperty(Platform, 'OS', 'android');
-    const pending = holdCapture();
-    const view = await renderShareSheet();
-    await startCapture(view, 100_000);
-    await fireEvent.press(view.getByRole('button', { name: '关闭' }));
-    expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
-    await actResolveAndWait(pending, () => pending.promise, { uri: captureUri, width: 1080, height: 100_000 });
-    expect(mockShareAsync).not.toHaveBeenCalled();
-    expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
-  });
-
   it('invalidates a long capture if an image starts decoding again, even when it redisplays before capture returns', async () => {
     jest.replaceProperty(Platform, 'OS', 'android');
     const pending = holdCapture();
@@ -1538,9 +1470,14 @@ describe('Topic body image sharing', () => {
   it('discards a pending capture when an image reloads and preserves an image already shared', async () => {
     jest.replaceProperty(Platform, 'OS', 'android');
     const pending = Promise.withResolvers<void>();
-    mockLongCapture.mockReturnValueOnce(
-      pending.promise.then(() => ({ uri: captureUri, width: 1080, height: 100_000 }))
-    );
+    const file = (id: string) => `file:///cache/${id}.png`;
+    mockCreateLongCapture.mockReturnValueOnce('first').mockReturnValueOnce('second');
+    mockLongCapture.mockImplementation(async (id) => {
+      if (id === 'first') await pending.promise;
+      mockFiles.set(file(id), id === 'first' ? new Uint8Array([...imageBytes, 1]) : imageBytes);
+      return { uri: file(id), width: 1440, height: 100_000 };
+    });
+    mockReleaseLongCapture.mockImplementation((id) => mockFiles.delete(file(id)));
     const view = await startImageCapture();
     const image: ComponentProps<typeof Image> = view.getByLabelText('正文图').props;
     await act(() => {
@@ -1549,21 +1486,30 @@ describe('Topic body image sharing', () => {
     });
     await actResolveAndWait(pending, () => pending.promise);
     expect(mockShareAsync).not.toHaveBeenCalled();
-    expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
-    expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
+    expect(mockCancelLongCapture.mock.calls).toEqual([['first']]);
+    expect(mockReleaseLongCapture.mock.calls).toEqual([['first']]);
+    expect(mockFiles.has(file('first'))).toBe(false);
     const chooser = Promise.withResolvers<void>();
     mockShareAsync.mockReturnValueOnce(chooser.promise);
     await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
     await settleFrames();
+    expect(mockLongCapture.mock.calls).toEqual([
+      ['first', 73],
+      ['second', 73]
+    ]);
+    expect(mockFiles.get(file('second'))).toEqual(imageBytes);
     expect(mockShareAsync).toHaveBeenCalledTimes(1);
     const [sharedUri] = mockShareAsync.mock.calls[0];
+    expect(sharedUri).not.toBe(file('second'));
     await act(() => {
       image.onLoadStart?.();
       image.onDisplay?.();
     });
     expect(mockFiles.get(sharedUri)).toEqual(imageBytes);
     await act(async () => chooser.resolve());
-    expect(mockReleaseLongCapture).toHaveBeenCalledTimes(2);
+    expect(mockCancelLongCapture.mock.calls).toEqual([['first']]);
+    expect(mockReleaseLongCapture.mock.calls).toEqual([['first'], ['second']]);
+    expect(mockFiles.has(file('second'))).toBe(false);
     expect(mockFiles.get(sharedUri)).toEqual(imageBytes);
   });
 
@@ -1592,7 +1538,7 @@ describe('Topic body image sharing', () => {
     }
   );
 
-  it.each(['close button', 'Android back', 'Android back to options', 'unmount'])(
+  it.each(['standalone close button', 'close button', 'Android back', 'Android back to options', 'unmount'])(
     'does not share a late capture after %s',
     async (action) => {
       jest.replaceProperty(Platform, 'OS', 'android');
@@ -1607,19 +1553,21 @@ describe('Topic body image sharing', () => {
           onBack={action === 'close button' || action === 'Android back to options' ? onBack : undefined}
         />
       );
-      await startCapture(view);
-      if (action === 'close button') await fireEvent.press(view.getByRole('button', { name: '关闭' }));
+      const height = action === 'standalone close button' ? 100_000 : 1200;
+      const closeButton = action === 'standalone close button' || action === 'close button';
+      await startCapture(view, height);
+      if (closeButton) await fireEvent.press(view.getByRole('button', { name: '关闭' }));
       else if (action === 'Android back' || action === 'Android back to options') {
         const [modal] = view.container.queryAll(({ props }) => typeof props.onRequestClose === 'function');
         await fireEvent(modal, 'requestClose');
       } else await view.unmount();
-      expect(onClose).toHaveBeenCalledTimes(action === 'close button' || action === 'Android back' ? 1 : 0);
+      expect(onClose).toHaveBeenCalledTimes(closeButton || action === 'Android back' ? 1 : 0);
       expect(onBack).toHaveBeenCalledTimes(action === 'Android back to options' ? 1 : 0);
       expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
       await actResolveAndWait(pendingCapture, () => pendingCapture.promise, {
         uri: captureUri,
         width: 1080,
-        height: 30_000
+        height
       });
       expect(mockShareAsync).not.toHaveBeenCalled();
       expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');

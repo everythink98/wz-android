@@ -2,13 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { HTMLContentModel, HTMLElementModel, TRenderEngine, type TNode } from '@native-html/transient-render-engine';
 import { parseHtml } from './html';
 import { FORUM_INLINE_MEDIA_LINE_TAG, INLINE_FORUM_IMAGE_TAG } from './forumContentMedia';
-import { compileForumContent } from './topicContentSplit';
+import { compiledForumContent } from '../../../tests/helpers/forumContent';
 
 function renderedRow(html: string) {
-  const row = compileForumContent({ html, role: 'reply', source: 'v2ex' }).rows.find(
+  const row = compiledForumContent({ html, role: 'reply', source: 'v2ex' }).rows.find(
     (candidate) => candidate.type === 'richText'
   );
-  expect(row?.type).toBe('richText');
   if (!row || row.type !== 'richText') throw new Error('Expected a rendered HTML row.');
   return row;
 }
@@ -33,12 +32,7 @@ function renderedLogicalOwners(root: TNode) {
     return node.children.map(ownerText).join('');
   };
   const visit = (node: TNode) => {
-    if (node.tagName === FORUM_INLINE_MEDIA_LINE_TAG) {
-      const text = ownerText(node);
-      if (text) owners.push(text);
-      return;
-    }
-    if (node.type === 'phrasing') {
+    if (node.tagName === FORUM_INLINE_MEDIA_LINE_TAG || node.type === 'phrasing') {
       const text = ownerText(node);
       if (text) owners.push(text);
       return;
@@ -60,8 +54,8 @@ function metrics(html: string) {
     depth = Math.max(depth, current.depth);
     pending.push(...(current.node.childNodes || []).map((node) => ({ depth: current.depth + 1, node })));
   }
-  const media = body?.querySelectorAll(`img, ${INLINE_FORUM_IMAGE_TAG}`).length || 0;
-  return { chars: html.length, depth, media, nodes };
+  const images = body?.querySelectorAll(`img, ${INLINE_FORUM_IMAGE_TAG}`).map((image) => image.getAttribute('src'));
+  return { chars: html.length, depth, images, nodes };
 }
 
 describe('render-ready forum image placement', () => {
@@ -103,11 +97,11 @@ describe('render-ready forum image placement', () => {
     expect(flowHtml).not.toContain(FORUM_INLINE_MEDIA_LINE_TAG);
     expect(standaloneHtml).not.toContain(FORUM_INLINE_MEDIA_LINE_TAG);
     expect(attachmentHtml).toContain('<figure>');
-    expect(flowHtml.indexOf('before')).toBeLessThan(flowHtml.indexOf(`<${INLINE_FORUM_IMAGE_TAG}`));
-    expect(flowHtml.indexOf(`</${INLINE_FORUM_IMAGE_TAG}>`)).toBeLessThan(flowHtml.indexOf('after'));
+    expect(flowHtml).toContain(`before <${INLINE_FORUM_IMAGE_TAG}`);
+    expect(flowHtml).toContain(`</${INLINE_FORUM_IMAGE_TAG}> after`);
   });
 
-  it('keeps image selection owners stable when natural dimensions become known', () => {
+  it('compiles one selection owner with the inline image alt text on its tape', () => {
     const url = 'https://i.imgur.com/selection-owner.png';
     const row = renderedRow(`<p>before<img class="embedded_image" src="${url}" alt="dynamic">after</p>`);
     const token = JSON.parse(row.selectionToken) as {
@@ -157,10 +151,9 @@ describe('render-ready forum image placement', () => {
 
   it('preserves preformatted code whitespace', () => {
     const html = '<pre><code>A  \r\n B</code></pre>';
-    const row = compileForumContent({ html, role: 'reply', source: 'v2ex' }).rows.find(
+    const row = compiledForumContent({ html, role: 'reply', source: 'v2ex' }).rows.find(
       (candidate) => candidate.type === 'codeBlock'
     );
-    expect(row?.type).toBe('codeBlock');
     if (!row || row.type !== 'codeBlock') throw new Error('Expected a code row.');
     const token = JSON.parse(row.selectionToken) as { owners: { text: string }[] };
     const preformattedEngine = new TRenderEngine({ stylesConfig: { enableUserAgentStyles: true } });
@@ -169,7 +162,7 @@ describe('render-ready forum image placement', () => {
     expect(token.owners.map((owner) => owner.text)).toEqual(['A  \r\n B']);
   });
 
-  it('keeps a bounded four-image presentation independent of natural-size state', () => {
+  it('compiles four ordered images into one row within the render budget', () => {
     const urls = Array.from({ length: 4 }, (_, index) => `https://i.imgur.com/bounded-${index}.png`);
     const row = renderedRow(
       `<p>${urls
@@ -179,7 +172,7 @@ describe('render-ready forum image placement', () => {
     const rowMetrics = metrics(row.html);
     expect(rowMetrics.chars).toBeLessThanOrEqual(16_384);
     expect(rowMetrics.depth).toBeLessThanOrEqual(64);
-    expect(rowMetrics.media).toBeLessThanOrEqual(4);
+    expect(rowMetrics.images).toEqual(urls);
     expect(rowMetrics.nodes).toBeLessThanOrEqual(80);
   });
 
@@ -187,8 +180,8 @@ describe('render-ready forum image placement', () => {
     const urls = ['https://i.imgur.com/first.png', 'https://i.imgur.com/second.png'];
     const rawHtml = `<p>${urls.map((url) => `<img class="embedded_image" src="${url}">`).join('')}</p>`;
     const row = renderedRow(rawHtml);
-    expect(row.html).toContain(`<${INLINE_FORUM_IMAGE_TAG}`);
-    expect(row.html.indexOf(urls[0])).toBeLessThan(row.html.indexOf(urls[1]));
+    const images = parseHtml(row.html).querySelectorAll(INLINE_FORUM_IMAGE_TAG);
+    expect(images.map((image) => image.getAttribute('src'))).toEqual(urls);
   });
 
   it('keeps duplicate URLs at their authored positions regardless of Referer identity', () => {

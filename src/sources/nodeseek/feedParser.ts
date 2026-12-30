@@ -8,10 +8,10 @@ import {
   elementText,
   forumNodeText,
   hasHtmlClass,
-  isRecord,
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { accessRequirementFromObject, accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import { isNodeSeekHost } from '@/domain/forum/sourceCatalog';
 import {
@@ -103,21 +103,9 @@ function normalizeEmbeddedTopics(groups: unknown[][]) {
   return topics;
 }
 
-export function embeddedTopics(data: Record<string, unknown>) {
-  return normalizeEmbeddedTopics(embeddedTopicGroups(data));
-}
-
 export function nodeSeekCarouselTopics({ root, embedded }: NodeSeekPageDocument) {
   if (!root.querySelector('#topic-carousel, .topic-carousel-panel') || !embedded) return [];
   return normalizeEmbeddedTopics([arrayField(embedded.rotateTopics)]);
-}
-
-function nodeSeekSearchTopicUrl(id: string, href: string, url: URL) {
-  try {
-    return safeNodeSeekTopicUrl(id, url.searchParams.get('q') || href);
-  } catch {
-    return safeNodeSeekTopicUrl(id, href);
-  }
 }
 
 function nodeSeekListTopicLink(link: HTMLElement) {
@@ -126,7 +114,7 @@ function nodeSeekListTopicLink(link: HTMLElement) {
     const url = new URL(href, BASE_URL);
     if (url.protocol !== 'https:' || !isNodeSeekHost(url.hostname)) return;
     const id = url.pathname.match(/^\/post-(\d+)-\d+\/?$/i)?.[1];
-    if (id) return { id, href, url, link };
+    if (id) return { id, href, link };
   } catch {
     return undefined;
   }
@@ -192,7 +180,7 @@ function renderTopics(
   for (const row of rows) {
     const topic = renderedTopicLink(row, lookups);
     if (!topic || seen.has(topic.id)) continue;
-    const { id, href, url, link, text } = topic;
+    const { id, href, link, text } = topic;
     const title = elementText(link.querySelector('h3')) || text;
     seen.add(id);
     const authorLink = row.querySelector('.info-author a[href*="/space/"]');
@@ -219,7 +207,7 @@ function renderTopics(
       authorUrl: authorHref ? absoluteUrl(authorHref, BASE_URL) : undefined,
       categoryId,
       category: categoryName,
-      url: nodeSeekSearchTopicUrl(id, href, url),
+      url: safeNodeSeekTopicUrl(id, href),
       createdAt: replyCount === 0 ? parsedRowTime : '',
       lastReplyAt: replyCount === 0 ? undefined : parsedRowTime || undefined,
       displayTimeText: parsedRowTime ? undefined : visibleTime || undefined,
@@ -242,7 +230,7 @@ function parseUnstructuredTopics(root: HTMLElement, secondary: ReturnType<typeof
     if (secondary(link)) continue;
     const topic = nodeSeekListTopicLink(link);
     if (!topic || seen.has(topic.id)) continue;
-    const { id, href, url } = topic;
+    const { id, href } = topic;
     const title = elementText(link.querySelector('h3')) || elementText(link);
     if (!title) continue;
     seen.add(id);
@@ -258,7 +246,7 @@ function parseUnstructuredTopics(root: HTMLElement, secondary: ReturnType<typeof
       id,
       title,
       author: '',
-      url: nodeSeekSearchTopicUrl(id, href, url),
+      url: safeNodeSeekTopicUrl(id, href),
       createdAt: '',
       replyCount: optionalNonNegativeInteger(metadata.match(/(?:^|\s)回复\s*(\d+)(?=\s|$)/)?.[1]),
       excerpt: previous.text ? previous.excerpt : textExcerptFromPlainText(text),
@@ -366,20 +354,18 @@ export function mergeNodeSeekCategories(categories: Category[]) {
 
 export function parseHtmlCategories(document: NodeSeekPageDocument) {
   const { root } = document;
-  return mergeNodeSeekCategories(
-    root.querySelectorAll('a[href*="/categories/"]').flatMap((link) => {
-      const id = link.getAttribute('href')?.match(/\/categories\/([^/?#]+)/)?.[1];
-      const name = elementText(link).replace(/^#/, '').trim();
-      if (!id || !name) {
-        return [];
-      }
-      try {
-        return [{ source: 'nodeseek' as const, id: decodeURIComponent(id), name }];
-      } catch {
-        return [];
-      }
-    })
-  );
+  return root.querySelectorAll('a[href*="/categories/"]').flatMap((link) => {
+    const id = link.getAttribute('href')?.match(/\/categories\/([^/?#]+)/)?.[1];
+    const name = elementText(link).replace(/^#/, '').trim();
+    if (!id || !name) {
+      return [];
+    }
+    try {
+      return [{ source: 'nodeseek' as const, id: decodeURIComponent(id), name }];
+    } catch {
+      return [];
+    }
+  });
 }
 
 export function searchPath(query: string, page = 1, filter?: NodeSeekSearchFilter) {

@@ -45,6 +45,16 @@ describe('submitted search model', () => {
     expect(next.queryKey[3].sessionEpoch).toBe(4);
     expect(canPromotePreview(preview, next)).toBe(false);
     const publicPlan = { ...plan, lane: 'public', transport: 'none', cacheScope: 'public:omit' } as const;
+    expect(canPromotePreview(preview, searchRequest(publicPlan, input))).toBe(false);
+    const blocked: ForumReadPlan = {
+      source: plan.source,
+      operation: plan.operation,
+      sessionEpoch: plan.sessionEpoch,
+      state: 'blocked',
+      reason: 'identity-pending',
+      cacheScope: 'blocked:identity-pending'
+    };
+    expect(canPromotePreview(preview, searchRequest(blocked, input))).toBe(false);
     expect(
       canPromotePreview(
         searchRequest(publicPlan, input, 'preview'),

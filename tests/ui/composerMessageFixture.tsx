@@ -26,19 +26,17 @@ export function MessageSubmissionFixture({
   transport,
   source = 'nodeseek',
   conversationId = '9',
-  epoch = 0,
   onNotice
 }: {
   transport: ComposerTransport;
   source?: SessionSite;
   conversationId?: string;
-  epoch?: number;
   onNotice?: (notice: string) => void;
 }) {
   const [notice, setNotice] = useState('');
   const [touches, setTouches] = useState(0);
   useEffect(() => onNotice?.(notice), [notice, onNotice]);
-  const account = useMemo(() => composerAccount(source, epoch), [source, epoch]);
+  const account = useMemo(() => composerAccount(source, initialForumSessionEpochs[source]), [source]);
   const notification = useMemo<ForumNotification>(
     () => ({
       source,
@@ -91,14 +89,14 @@ export function MessageSubmissionFixture({
         username: 'fixture-user',
         fetcher: transport.fetcher
       }),
-      requestSessionEpoch: () => epoch
+      requestSessionEpoch: () => account.snapshot.sessionEpoch
     });
-  }, [account, epoch, notification, source, transport]);
+  }, [account, notification, source, transport]);
   const runtime = useMemo<NotificationRouteRuntimeValue>(
     () => ({
       gateway,
       sessions: account.sessions,
-      sessionEpochs: { ...initialForumSessionEpochs, [source]: epoch },
+      sessionEpochs: initialForumSessionEpochs,
       activeSources: [source],
       visibleNotificationSources: [source],
       identityKeys: { [source]: account.snapshot.identityKey },
@@ -109,18 +107,18 @@ export function MessageSubmissionFixture({
       backgroundError: '',
       initializationError: '',
       state: defaultNotificationState(),
-      unreadTotal: 0,
       contentWidth: 360,
       clearReadBlock: () => {},
       getReadBlock: () => undefined,
+      readBlocks: {},
       reportReadError: () => {},
-      onNavigationReady: () => {},
+      notificationOpen: { isCurrent: () => false, blocked: () => undefined, arrived: () => undefined },
       setCenterVisible: () => {},
       openSystemSettings: async () => {},
       retryInitialization: async () => {},
       sourceCleanupFailures: {},
-      requestPermission: async () => ({ status: 'invalidated' }),
-      setGlobalEnabled: async () => ({ status: 'invalidated' }),
+      requestPermission: async () => 'invalidated',
+      setGlobalEnabled: async () => 'invalidated',
       setSourceEnabled: async () => {},
       refreshSnapshots: async () => {
         await transport.refresh();
@@ -143,7 +141,7 @@ export function MessageSubmissionFixture({
         isWritableSessionTicketCurrent: (ticket) => validateWritableSessionTicket(ticket, account.snapshot)
       }
     }),
-    [gateway, account, source, epoch, transport]
+    [gateway, account, source, transport]
   );
   return (
     <View style={{ flex: 1 }}>

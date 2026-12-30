@@ -39,6 +39,7 @@ export type StoreAuthorizationOptions = {
   gateway: Pick<ReadGateway, 'getLinuxDoForumIdentity' | 'getLinuxDoCreditAccount'>;
   runtime: () => SessionRuntimeSnapshot;
   pendingHandoff: () => Promise<unknown> | undefined;
+  canOpen?: () => boolean;
   currentUser: () => Pick<UserIdentity, 'source' | 'id' | 'username'> | undefined;
   present: (document: StoreDocument, signal: AbortSignal, onMounted?: () => void) => Promise<string | null>;
   dismiss: () => void;
@@ -74,7 +75,7 @@ export function createStoreAuthorization(options: () => StoreAuthorizationOption
       if (signal.aborted || sessionEpoch !== after.sessionEpoch || identityKey !== after.identityKey)
         throw new RequestCanceledError();
     }
-    const { runtime, currentUser, gateway, fetcher, present } = options();
+    const { runtime, currentUser, gateway, fetcher, present, canOpen } = options();
     if (connection.phase === 'connecting' && !connection.signal.aborted)
       throw new StoreAccessError('正在连接 LD 士多，请稍候');
     const user = currentUser();
@@ -109,8 +110,18 @@ export function createStoreAuthorization(options: () => StoreAuthorizationOption
         assertActive();
         if (!token) return null;
       } else {
-        const authorization = await beginStoreAuth(context);
-        assertActive();
+        // A background round trip invalidates preparation even before a WebView exists.
+        // Once mounted, the surface owns the handoff and may survive backgrounding.
+        const assertPreparing = () => {
+          assertActive();
+          if (canOpen && !canOpen()) throw new RequestCanceledError();
+        };
+        assertPreparing();
+        const authorization = await beginStoreAuth({
+          fetcher: withRequestBeforeSend(fetcher, assertPreparing),
+          signal
+        });
+        assertPreparing();
         const callback = await present(authorization.document, signal);
         assertActive();
         if (!callback) return null;

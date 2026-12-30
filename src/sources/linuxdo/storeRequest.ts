@@ -1,4 +1,4 @@
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { StoreError, STORE_ORIGIN } from '@/domain/store/store';
 import type { StoreSession } from '@/platform/network/storeAccess';
 import {
@@ -26,7 +26,7 @@ export interface StoreRequestContext {
   onExpired: () => void;
 }
 
-const base = 'https://api2.ldspro.qzz.io/api/shop';
+export const STORE_SHOP_API = 'https://api2.ldcstore.com/api/shop';
 const authFailures = new Set([
   'AUTH_REQUIRED',
   'AUTH_INVALID',
@@ -92,8 +92,8 @@ export function createStoreRequest(context: StoreRequestContext): StoreRequest {
     const { session, lifetime } = context;
     const method = options.method ?? 'GET';
     const write = method !== 'GET';
-    const url = base + path;
-    if (!path.startsWith('/') || !new URL(url).href.startsWith(base + '/') || /[\\#]/.test(path))
+    const url = STORE_SHOP_API + path;
+    if (!path.startsWith('/') || !new URL(url).href.startsWith(STORE_SHOP_API + '/') || /[\\#]/.test(path))
       throw new StoreError('商城请求地址无效');
     if ((write || options.private) && !session) throw new StoreError('请先连接 LD 士多', 'AUTH_REQUIRED', 401);
     const dispatch = { mayHaveSent: false };

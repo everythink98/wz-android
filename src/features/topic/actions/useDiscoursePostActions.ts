@@ -2,6 +2,8 @@ import { projectQueryData } from '@/platform/query/queryEntry';
 import {
   canReconcileDiscoursePost,
   type DiscoursePostCheck,
+  BOOSTS_DISABLED_MESSAGE,
+  DISCOURSE_BOOST_LIMITS,
   discourseBoostStats,
   type DiscourseInteractionPatch,
   discourseReactionPreview
@@ -10,7 +12,7 @@ import { canToggleDiscourseLike } from '@/domain/forum/discourseReactions';
 import { mapChanged } from '@/domain/forum/mapChanged';
 import type { Reply, TopicDetail } from '@/domain/forum/models';
 import { topicActionStateKey } from '@/domain/forum/topicActionState';
-import { topicKey } from '@/domain/reader/readerData';
+import { topicKey } from '@/domain/forum/entityKeys';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import {
   diagnosticRef,
@@ -19,13 +21,12 @@ import {
 } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
-import type { ForumWrites } from '@/platform/query/forumWrites';
+import type { ForumWrites } from '@/forum/forumWrites';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { resumeExactQuery } from '@/platform/query/useFirstPageInfiniteQuery';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
 import { type DiscourseAction } from '@/sources/topicActionGateway';
-import { discourseLikeReceipt, discoursePostFields, linuxDoBoostFromData } from '@/sources/topicInteractions';
 import { queryOptions } from '@tanstack/react-query';
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { useDraftState } from '@/ui/hooks/useDraftState';
@@ -36,13 +37,12 @@ import type {
   TopicMutationResult,
   TopicActionsRuntime,
   TopicWriteControls,
-  TopicActionScope,
-  MutationVariables
+  TopicActionScope
 } from './topicActionRuntime';
 import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { TopicSiteRequests } from './useTopicSiteRequests';
 import type { ReplyWindow } from '../model/replyPagination';
-import { updateReplyWindows } from '../model/topicReplyViews';
+import { type ReplyViewKeys, updateReplyWindows } from '../model/topicReplyViews';
 
 type PostAction = Extract<DiscourseAction, { type: 'set-like' | 'toggle-reaction' | 'create-boost' | 'delete-boost' }>;
 
@@ -58,7 +58,7 @@ export function useDiscoursePostActions({
   isRouteFocused,
   ensureWritableSession,
   notify,
-  cacheKeys,
+  writeTarget,
   actionDialogSignal,
   ownsActionVisit,
   assertWritableTicket,
@@ -110,7 +110,7 @@ export function useDiscoursePostActions({
     (
       postId: number,
       patch: PostPatch,
-      keys: Pick<MutationVariables, 'detailKey' | 'repliesReadPlanScope'>,
+      keys: Pick<ReplyViewKeys, 'detailKey' | 'repliesReadPlanScope'>,
       confirmed?: 'reaction' | 'boost'
     ) => {
       // Boosts and reactions serialize on the same post but confirm different fields.
@@ -182,9 +182,8 @@ export function useDiscoursePostActions({
     (postId: number) => {
       const view = currentViewRef.current;
       if (!view.topicDetail || view.topicDetail.source !== 'linuxdo') return null;
-      const keys = cacheKeys(view.topicDetail);
-      const cachedOpening = queryClient.getQueryData<TopicDetail>(keys.detailKey);
-      const cachedReplies = queryClient.getQueryData<ReplyWindow>(keys.repliesKey);
+      const cachedOpening = queryClient.getQueryData<TopicDetail>(view.replyView.detailKey);
+      const cachedReplies = queryClient.getQueryData<ReplyWindow>(view.replyView.repliesKey);
       const opening = cachedOpening || view.topicDetail;
       if (opening.commentId === postId) return { opening, target: opening };
       const matches = (post: Reply) => post.commentId === postId;
@@ -196,7 +195,7 @@ export function useDiscoursePostActions({
       const target = fallback?.find(matches);
       return target ? { opening, target } : null;
     },
-    [cacheKeys, currentViewRef, queryClient]
+    [currentViewRef, queryClient]
   );
 
   useLayoutEffect(
@@ -273,7 +272,7 @@ export function useDiscoursePostActions({
           }
           assertWritableTicket(ticket);
           const check = pendingCheck ?? refreshed;
-          if (check && (check.kind === 'state' || !canReconcileDiscoursePost(check, reply))) {
+          if (check && (check.kind === 'state' || check.kind === 'vote' || !canReconcileDiscoursePost(check, reply))) {
             finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', floor, reason: 'unconfirmed' });
             return 'failed';
           }
@@ -285,7 +284,7 @@ export function useDiscoursePostActions({
             canLike: reply.canLike
           };
           const boosts = { siteExtension: reply.siteExtension };
-          const keys = cacheKeys(opening, ticket);
+          const keys = writeTarget(opening, ticket);
           if (!check) patchLinuxDoPost(postId, { ...reactions, ...boosts }, keys);
           else if (check.kind === 'create-boost' || check.kind === 'delete-boost')
             patchLinuxDoPost(postId, boosts, keys, 'boost');
@@ -318,7 +317,7 @@ export function useDiscoursePostActions({
       writes,
       currentViewRef,
       assertWritableTicket,
-      cacheKeys,
+      writeTarget,
       ownsActionVisit,
       ensureWritableSession,
       getLinuxDoPost,
@@ -359,7 +358,6 @@ export function useDiscoursePostActions({
           ? { receipt: 'checked', sync: 'applied', page: ownsActionVisit() ? 'current' : 'stale' }
           : notSent();
       }
-      const isReaction = intent.kind === 'reaction';
       const permitsIntent = (post: Reply | TopicDetail) => {
         if (intent.kind === 'reaction') return canToggleDiscourseLike(post);
         if (intent.kind === 'create-boost') return post.siteExtension?.canBoost === true;
@@ -367,7 +365,7 @@ export function useDiscoursePostActions({
       };
       const trace = beginDiagnosticTrace('topic', 'interaction', {
         source: 'linuxdo',
-        action: isReaction ? 'like' : 'boost',
+        action,
         requestType: intent.kind === 'reaction' ? 'interaction' : intent.kind,
         topicRef: diagnosticRef('topic', topicKey(opening)),
         floor: opening.commentId === postId ? 1 : 'floor' in target ? target.floor : undefined
@@ -395,13 +393,12 @@ export function useDiscoursePostActions({
         decision: { action, objectAllowed: !opening.archived && permitsIntent(target), target, targetPresent: true },
         trace,
         isCurrent,
-        task: async (ticket, delivery) => {
+        task: async (ticket, delivery, keys) => {
           let resultPatch: PostPatch;
 
           interactionReadsRef.current.get(postId)?.controller.abort();
           interactionReadsRef.current.delete(postId);
           let rollback: DiscourseInteractionPatch | undefined;
-          const keys = cacheKeys(opening, ticket);
           const ownsCache = () => scope === currentViewRef.current.scope && currentWritableTicket(ticket);
           const ownsConfigRead = () => isCurrent() && currentWritableTicket(ticket);
           let request: PostAction | undefined;
@@ -447,8 +444,11 @@ export function useDiscoursePostActions({
                 readGateway.getEmojiUrls({ source: 'linuxdo' })
               ]);
               assertWritableTicket(ticket);
-              if (!config.boostsEnabled || !discourseBoostStats(intent.draft.content, emojis).valid)
-                throw new Error('加电最多 16 个字符、5 个表情，请检查内容');
+              if (!config.boostsEnabled) throw new Error(BOOSTS_DISABLED_MESSAGE);
+              if (!discourseBoostStats(intent.draft.content, emojis).valid)
+                throw new Error(
+                  `加电最多 ${DISCOURSE_BOOST_LIMITS.length} 个字符、${DISCOURSE_BOOST_LIMITS.emojiCount} 个表情，请检查内容`
+                );
               request = { type: 'create-boost', postId, content: intent.draft.content };
             } else request = { type: 'delete-boost', boostId: intent.boostId };
             markDiagnosticStage(trace, 'guard', {
@@ -457,43 +457,15 @@ export function useDiscoursePostActions({
               state: 'ready',
               ...(intent.kind === 'create-boost' ? { contentLength: intent.draft.content.length } : {})
             });
-            let reactionPatch: DiscourseInteractionPatch | undefined;
             const action = request;
-            const boostReceipt: { created?: ReturnType<typeof linuxDoBoostFromData> } = {};
-            await runLinuxDoRequest(request, trace, ticket, {
+            const receipt = await runLinuxDoRequest(action, trace, ticket, {
               beforeSend: currentWriteTarget,
-              interactionReceipt: {
-                delivery,
-                accepts(body, status) {
-                  if (action.type === 'create-boost') {
-                    boostReceipt.created = linuxDoBoostFromData(body);
-                    return boostReceipt.created !== null;
-                  }
-                  // BoostsController#destroy acknowledges deletion with HTTP 204.
-                  if (action.type === 'delete-boost') return status === 204;
-                  if (action.type === 'set-like') {
-                    reactionPatch = discourseLikeReceipt(body, postId, action.active, status);
-                    return Boolean(reactionPatch);
-                  }
-                  const fields = discoursePostFields(body);
-                  if (!fields || fields.commentId !== postId || !('currentUserReaction' in fields)) return false;
-                  reactionPatch = {
-                    currentUserReaction: fields.currentUserReaction,
-                    reactionSummary: fields.reactionSummary || [],
-                    likeCount: fields.likeCount,
-                    liked: fields.liked,
-                    canLike: fields.canLike
-                  };
-                  return true;
-                }
-              }
+              delivery
             });
-            if (intent.kind === 'reaction') {
-              if (!reactionPatch) throw new Error('表情反应返回内容不完整');
-              resultPatch = reactionPatch;
-            } else if (intent.kind === 'create-boost') {
-              const created = boostReceipt.created;
-              if (!created) throw new Error('加电返回内容不完整');
+            if (receipt.type === 'set-like' || receipt.type === 'toggle-reaction') {
+              resultPatch = receipt.patch;
+            } else if (receipt.type === 'create-boost') {
+              const { created } = receipt;
               resultPatch = (post) => {
                 const extension = post.siteExtension;
                 const boosts = extension?.boosts ?? [];
@@ -513,7 +485,7 @@ export function useDiscoursePostActions({
               resultPatch = (post) => {
                 const extension = post.siteExtension;
                 const boosts = extension?.boosts ?? [];
-                const remaining = boosts.filter((item) => item.id !== intent.boostId);
+                const remaining = boosts.filter((item) => item.id !== receipt.boostId);
                 return {
                   siteExtension: {
                     ...extension,
@@ -534,11 +506,9 @@ export function useDiscoursePostActions({
             });
             return {
               receipt: 'confirmed',
-              reconcileCache: () => {
+              applyResult: () => {
                 if (ownsCache())
                   patchLinuxDoPost(postId, resultPatch, keys, intent.kind === 'reaction' ? 'reaction' : 'boost');
-              },
-              applyResult: () => {
                 if (intent.kind !== 'create-boost') return;
                 const editor = currentEditor.current;
                 if (editor.drafts[postId] !== intent.draft) return;
@@ -549,7 +519,7 @@ export function useDiscoursePostActions({
               refresh:
                 intent.kind === 'reaction'
                   ? undefined
-                  : (variables) => recheckLinuxDoPost(postId, variables.ticket, trace, postCheck(action)),
+                  : () => recheckLinuxDoPost(postId, ticket, trace, postCheck(action)),
               successMessage: (sync) =>
                 sync === 'refresh-failed'
                   ? '操作已提交，请刷新核对最新状态'
@@ -594,7 +564,6 @@ export function useDiscoursePostActions({
       currentEditor,
       publishEditor,
       assertWritableTicket,
-      cacheKeys,
       currentWritableTicket,
       executeMutation,
       ownsActionVisit,

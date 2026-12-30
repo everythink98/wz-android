@@ -83,6 +83,19 @@ class SvgRendererPolicyTest {
   }
 
   @Test
+  fun invalidViewBoxComponentsUseTheFallbackInsteadOfChangingThePosterRatio() {
+    for (box in listOf("0 0 invalid 8 1", "NaN 0 8 1", "0 1e999 8 1", "0,,0,8,1", "0 0 8", "0 0 -8 1")) {
+      val svg = """<svg viewBox="$box"/>"""
+      assertNull(box, svgDocumentDimensions(svg))
+      assertEquals(box, PosterDimensions(1080, 540), computeSvgPosterDimensions(1080, svg))
+    }
+    val valid = """<svg viewBox="  -2.4, 1e-1, 8e0, 1  "/>"""
+    assertEquals(PosterDimensions(1080, 135), computeSvgPosterDimensions(1080, valid))
+    val explicit = """<svg width="8" height="1" viewBox="0 0 invalid 3 1"/>"""
+    assertEquals(PosterDimensions(1080, 135), computeSvgPosterDimensions(1080, explicit))
+  }
+
+  @Test
   fun documentDimensionsComeFromTheValidatedDecodedRoot() {
     val encodedHeight = """<svg width="100" height="&#50;00" viewBox="0 0 1 1"></svg>"""
     assertEquals(SvgDocumentDimensions(100.0, 200.0), svgDocumentDimensions(encodedHeight))
@@ -131,8 +144,12 @@ class SvgRendererPolicyTest {
 
   @Test
   fun generatedHtmlCarriesOnlyBase64SvgAndFailClosedPolicy() {
-    val base64 = "PHN2ZyB2aWV3Qm94PVwiMCAwIDEgMVwiPjwvc3ZnPg=="
-    val html = buildSvgPosterHtml(base64, 100, 100)
+    val fixture = checkNotNull(javaClass.classLoader?.getResource("complex-svg-document.svg")).readText()
+    val size = computeSvgPosterDimensions(1080, fixture)
+    assertEquals(PosterDimensions(1080, 608), size)
+    val base64 = java.util.Base64.getEncoder().encodeToString(fixture.toByteArray())
+    val html = buildSvgPosterHtml(base64, size.width, size.height)
+    assertFalse(html.contains("<svg"))
     assertTrue(html.contains("Content-Security-Policy"))
     assertTrue(html.contains("default-src 'none'"))
     assertTrue(html.contains("img-src data:"))
@@ -176,6 +193,21 @@ class SvgRendererPolicyTest {
   }
 
   @Test
+  fun cacheBytesAreBudgetedByRecencyIncludingTheProtectedPoster() {
+    val entries = listOf(
+      SvgPosterCacheEntry("old.png", 40, 10),
+      SvgPosterCacheEntry("middle.png", 50, 20),
+      SvgPosterCacheEntry("new.png", 60, 30)
+    )
+    fun evict(protect: String?, limit: Long) =
+      svgPosterCacheEntriesToEvict(entries, protect, maxFiles = 3, maxBytes = limit)
+    assertEquals(setOf("middle.png"), evict(null, 100))
+    assertEquals(setOf("middle.png"), evict("old.png", 100))
+    assertEquals(setOf("new.png"), evict("middle.png", 100))
+    assertEquals(setOf("middle.png", "new.png"), evict("old.png", 89))
+  }
+
+  @Test
   fun stalePageErrorsCannotFailTheCurrentRenderRequest() {
     val current = "https://svg-renderer.invalid/render/2/"
     assertTrue(isCurrentSvgPageError(current, current, isForMainFrame = true))
@@ -196,15 +228,6 @@ class SvgRendererPolicyTest {
     assertTrue(validCachedPosterBounds(320, 180, dimensions))
     assertFalse(validCachedPosterBounds(321, 180, dimensions))
     assertFalse(validCachedPosterBounds(MAX_POSTER_EDGE + 1, 180, PosterDimensions(MAX_POSTER_EDGE + 1, 180)))
-  }
-
-  @Test
-  fun sharedComplexSvgFixtureUsesItsViewBoxWithoutEmbeddingRawMarkupInHtml() {
-    val fixture = checkNotNull(javaClass.classLoader?.getResource("complex-svg-document.svg"))
-      .readText()
-    assertTrue(fixture.contains("<animate"))
-    assertTrue(fixture.contains("<filter"))
-    assertEquals(PosterDimensions(1080, 608), computeSvgPosterDimensions(1080, fixture))
   }
 
   @Test

@@ -8,8 +8,6 @@ import { PillRail } from '@/ui/controls/SelectionControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { loginFormInsets, createLoginFormLayoutStyles } from '../loginStyles';
 
-export { loginFormInsets };
-
 export function dismissAnd(action: () => void) {
   return () => {
     Keyboard.dismiss();

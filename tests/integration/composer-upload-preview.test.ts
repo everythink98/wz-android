@@ -1,16 +1,29 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { discourseImageUrlFromUploadResponse } from '@/sources/discourse/actionRequest';
 import { replyImageMarkupForSource } from '@/sources/imageUpload';
+import { TEST_THEME } from '../helpers/editorRuntime';
+import type { ComposerHostMessage } from '@/ui/composer/structuredComposerBridge';
 import { ComposerEditorRuntime } from '@/ui/composer/editorRuntime';
 import { resolveLinuxDoUpload } from '@/sources/linuxdo/uploadUrls';
 
 it('carries an upload response through Markdown to the real Composer image view', async () => {
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-  const postMessage = vi.fn();
-  window.ReactNativeWebView = { postMessage };
+  const markdown = replyImageMarkupForSource(
+    'linuxdo',
+    discourseImageUrlFromUploadResponse({ short_url: 'upload://abc123.png' }, 'https://linux.do', 'linux.do'),
+    'photo'
+  );
+  const host = document.createElement('div');
+  onTestFinished(() => {
+    host.remove();
+    vi.unstubAllGlobals();
+  });
+  const postMessage = vi.fn<(message: string) => void>();
+  const messages = () => postMessage.mock.calls.map(([raw]) => JSON.parse(raw));
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('ReactNativeWebView', { postMessage });
   vi.stubGlobal(
     'ResizeObserver',
     class {
@@ -18,15 +31,9 @@ it('carries an upload response through Markdown to the real Composer image view'
       disconnect() {}
     }
   );
-  const host = document.createElement('div');
   document.body.append(host);
   const root = createRoot(host);
-  const markdown = replyImageMarkupForSource(
-    'linuxdo',
-    discourseImageUrlFromUploadResponse({ short_url: 'upload://abc123.png' }, 'https://linux.do', 'linux.do'),
-    'photo'
-  );
-  const send = async (message: unknown) =>
+  const send = async (message: ComposerHostMessage) =>
     act(async () => {
       window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
     });
@@ -41,32 +48,24 @@ it('carries an upload response through Markdown to the real Composer image view'
         pendingNodeSeekPolls: [],
         mode: 'rich',
         discourseEmoji: [],
-        theme: {
-          dark: false,
-          ink: '#111',
-          muted: '#666',
-          surface: '#fff',
-          surface2: '#eee',
-          line: '#ddd',
-          primary: '#1677ff',
-          primarySoft: '#eef',
-          danger: '#f00',
-          fontScale: 1,
-          uiFontScale: 1
-        }
+        theme: TEST_THEME
       }
     });
-    const lookup = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .find((event) => event.payload?.action === 'resolve-linuxdo-upload');
-    expect(lookup?.payload.data).toEqual({ shortUrl: 'upload://abc123.png' });
+    const requests = messages().filter((event) => event.payload?.action === 'resolve-linuxdo-upload');
+    expect(requests).toHaveLength(1);
+    const [lookup] = requests;
+    expect(lookup).toMatchObject({
+      type: 'REQUEST_HOST_ACTION',
+      payload: { requestId: expect.any(String), data: { shortUrl: 'upload://abc123.png' } }
+    });
     const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
-      if (input.endsWith('/session/csrf')) return new Response(JSON.stringify({ csrf: 'test-csrf' }));
+      if (input.endsWith('/session/csrf')) return Response.json({ csrf: 'test-csrf' });
       expect(input).toBe('https://linux.do/uploads/lookup-urls');
       expect(JSON.parse(String(init?.body))).toEqual({ short_urls: ['upload://abc123.png'] });
-      return new Response(
-        JSON.stringify([{ short_url: 'upload://abc123.png', url: 'https://cdn3.ldstatic.com/original/example.png' }])
-      );
+      return Response.json([
+        { short_url: 'upload://other.png', url: 'https://cdn3.ldstatic.com/original/other.png' },
+        { short_url: 'upload://abc123.png', url: 'https://cdn3.ldstatic.com/original/example.png' }
+      ]);
     });
     const url = await resolveLinuxDoUpload({
       shortUrl: lookup.payload.data.shortUrl,
@@ -77,48 +76,33 @@ it('carries an upload response through Markdown to the real Composer image view'
       type: 'COMMAND',
       payload: { name: 'host-action-result', requestId: lookup.payload.requestId, result: { url } }
     });
-    expect(host.querySelector<HTMLImageElement>('.composer-image img')!.src).toBe(
+    expect(host.querySelector<HTMLImageElement>('img[alt="photo"]')?.src).toBe(
       'https://cdn3.ldstatic.com/original/example.png'
     );
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'preview' } });
-    expect(
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(raw))
-        .findLast((event) => event.payload?.requestId === 'preview')
-        .payload.snapshot.markdown.trim()
-    ).toBe(markdown);
+    const snapshot = messages().findLast((event) => event.type === 'SNAPSHOT' && event.payload.requestId === 'preview');
+    expect(snapshot?.payload.snapshot.markdown.trim()).toBe(markdown);
   } finally {
     await act(async () => root.unmount());
-    host.remove();
-    delete window.ReactNativeWebView;
-    vi.unstubAllGlobals();
   }
 });
 
 it('rejects malformed short URLs and unsafe or unrelated lookup results', async () => {
-  const fetcher = vi.fn(
-    async (input: string) =>
-      new Response(
-        JSON.stringify(
-          input.endsWith('/session/csrf')
-            ? { csrf: 'test' }
-            : [{ short_url: 'upload://abc.png', url: 'javascript:alert(1)' }]
-        )
-      )
-  );
-  const lookup = (shortUrl: string) => resolveLinuxDoUpload({ shortUrl, fetcher, userAgent: '' });
-  await expect(lookup('https://other.test/image.png')).rejects.toThrow('图片短地址');
+  const fetcher = vi.fn();
+  await expect(
+    resolveLinuxDoUpload({ shortUrl: 'https://other.test/image.png', fetcher, userAgent: '' })
+  ).rejects.toThrow('图片短地址');
   expect(fetcher).not.toHaveBeenCalled();
-  for (const shortUrl of ['upload://abc.png', 'upload://different.png']) {
-    await expect(lookup(shortUrl), shortUrl).rejects.toThrow('显示地址');
-  }
+  await expect(lookupResource('javascript:alert(1)')).rejects.toThrow('显示地址');
+  await expect(
+    lookupResource('https://cdn3.ldstatic.com/original/other.png', 'upload://different.png')
+  ).rejects.toThrow('显示地址');
 });
 
-function lookupResource(url: string) {
-  const shortUrl = 'upload://abc.png';
+function lookupResource(url: string, responseShortUrl = 'upload://abc.png') {
   const fetcher = async (input: string) =>
-    Response.json(input.endsWith('/session/csrf') ? { csrf: 'fixture' } : [{ short_url: shortUrl, url }]);
-  return resolveLinuxDoUpload({ shortUrl, fetcher, userAgent: '' });
+    Response.json(input.endsWith('/session/csrf') ? { csrf: 'fixture' } : [{ short_url: responseShortUrl, url }]);
+  return resolveLinuxDoUpload({ shortUrl: 'upload://abc.png', fetcher, userAgent: '' });
 }
 
 it.each(['', '   ', '#only', '?only', '/', 'https://'])(

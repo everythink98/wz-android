@@ -25812,10 +25812,6 @@ Lcom/wz/reader/CredentialDeletionModule$definition$lambda$3$$inlined$OnActivityD
 SPLcom/wz/reader/CredentialDeletionModule$definition$lambda$3$$inlined$OnActivityDestroys$1;-><init>(Lcom/wz/reader/CredentialDeletionModule;)V
 Lcom/wz/reader/CredentialDeletionModule$definition$lambda$3$$inlined$OnDestroy$1;
 SPLcom/wz/reader/CredentialDeletionModule$definition$lambda$3$$inlined$OnDestroy$1;-><init>(Lcom/wz/reader/CredentialDeletionModule;)V
-Lcom/wz/reader/CronetMediaTransportHandle;
-Lcom/wz/reader/CronetMediaTransportKt;
-SPLcom/wz/reader/CronetMediaTransportKt;->expoImageClient(Lokhttp3/OkHttpClient;J)Lokhttp3/OkHttpClient;
-PLcom/wz/reader/CronetMediaTransportKt;->isCloudflareMediaChallenge(Lokhttp3/Request;Lokhttp3/Response;)Z
 Lcom/wz/reader/DefaultWebViewUserAgentReader;
 SPLcom/wz/reader/DefaultWebViewUserAgentReader;-><init>()V
 SPLcom/wz/reader/DefaultWebViewUserAgentReader;->read$lambda$4(Lcom/wz/reader/DefaultWebViewUserAgentReader;Lkotlin/jvm/functions/Function0;)Ljava/lang/String;
@@ -26246,7 +26242,6 @@ SPLcom/wz/reader/ManagedCookieResponses;->getBlocked()Z
 SPLcom/wz/reader/ManagedCookieResponses;->getDirty()Ljava/util/Map;
 SPLcom/wz/reader/ManagedCookieResponses;->getPending()Lcom/wz/reader/PendingCookieWrite;
 SPLcom/wz/reader/ManagedCookieResponses;->getSurfaceClearance()Ljava/util/List;
-SPLcom/wz/reader/ManagedCookieResponses;->observed(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
 SPLcom/wz/reader/ManagedCookieResponses;->putRequestFields(Lokhttp3/Request;Lokhttp3/Call;Ljava/util/Map;)V
 SPLcom/wz/reader/ManagedCookieResponses;->receive$lambda$46$record$default(Ljava/util/List;Lcom/wz/reader/ManagedCookieResponses;Ljava/util/Map;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;ILjava/lang/Object;)V
 SPLcom/wz/reader/ManagedCookieResponses;->receive$lambda$46$record(Ljava/util/List;Lcom/wz/reader/ManagedCookieResponses;Ljava/util/Map;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;)V
@@ -26465,14 +26460,6 @@ Lcom/wz/reader/NetworkProxyModuleKt$readProcessDefaultWebViewUserAgent$1;
 SPLcom/wz/reader/NetworkProxyModuleKt$readProcessDefaultWebViewUserAgent$1;-><init>(Ljava/lang/Object;)V
 SPLcom/wz/reader/NetworkProxyModuleKt$readProcessDefaultWebViewUserAgent$1;->invoke(Ljava/lang/Object;)Ljava/lang/Object;
 SPLcom/wz/reader/NetworkProxyModuleKt$readProcessDefaultWebViewUserAgent$1;->invoke(Ljava/lang/Runnable;)Ljava/lang/Boolean;
-Lcom/wz/reader/NetworkProxyPackage;
-SPLcom/wz/reader/NetworkProxyPackage;-><init>()V
-SPLcom/wz/reader/NetworkProxyPackage;->getModule(Ljava/lang/String;Lcom/facebook/react/bridge/ReactApplicationContext;)Lcom/facebook/react/bridge/NativeModule;
-SPLcom/wz/reader/NetworkProxyPackage;->getReactModuleInfoProvider$lambda$0()Ljava/util/Map;
-SPLcom/wz/reader/NetworkProxyPackage;->getReactModuleInfoProvider()Lcom/facebook/react/module/model/ReactModuleInfoProvider;
-Lcom/wz/reader/NetworkProxyPackage$$ExternalSyntheticLambda0;
-SPLcom/wz/reader/NetworkProxyPackage$$ExternalSyntheticLambda0;-><init>()V
-SPLcom/wz/reader/NetworkProxyPackage$$ExternalSyntheticLambda0;->getReactModuleInfos()Ljava/util/Map;
 Lcom/wz/reader/NetworkProxyProfile;
 Lcom/wz/reader/NetworkProxyRuntime;
 SPLcom/wz/reader/NetworkProxyRuntime;-><clinit>()V
@@ -26751,7 +26738,6 @@ SPLcom/wz/reader/ReadNetworkGenerationProxySelector;->select(Ljava/net/URI;)Ljav
 Lcom/wz/reader/ReadNetworkRuntimeGeneration;
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration;-><init>(JLokhttp3/OkHttpClient;Lokhttp3/CookieJar;Ljava/net/ProxySelector;)V
 PLcom/wz/reader/ReadNetworkRuntimeGeneration;->cancelsOnRetirement(Lokhttp3/Request;)Z
-SPLcom/wz/reader/ReadNetworkRuntimeGeneration;->clearTransportCacheLocked()Lcom/wz/reader/CronetMediaTransportHandle;
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration;->configureClient$lambda$11(Lokhttp3/Interceptor;)Z
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration;->configureClient$lambda$12(Lokhttp3/Interceptor;)Z
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration;->configureClient(Lokhttp3/OkHttpClient$Builder;Lokhttp3/ConnectionPool;Ljava/lang/String;)Lokhttp3/OkHttpClient$Builder;
@@ -26765,9 +26751,7 @@ SPLcom/wz/reader/ReadNetworkRuntimeGeneration;->getImageClient()Lokhttp3/OkHttpC
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration;->getMediaClient()Lokhttp3/OkHttpClient;
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration;->getMediaConnectionPool()Lokhttp3/ConnectionPool;
 PLcom/wz/reader/ReadNetworkRuntimeGeneration;->releaseExternalLease()I
-SPLcom/wz/reader/ReadNetworkRuntimeGeneration;->resetCronetMediaTransport()Lcom/wz/reader/CronetMediaTransportHandle;
 PLcom/wz/reader/ReadNetworkRuntimeGeneration;->retainExternalLease()V
-SPLcom/wz/reader/ReadNetworkRuntimeGeneration;->retireCronetMediaTransport()Lcom/wz/reader/CronetMediaTransportHandle;
 Lcom/wz/reader/ReadNetworkRuntimeGeneration$$ExternalSyntheticLambda0;
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration$$ExternalSyntheticLambda0;-><init>()V
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration$$ExternalSyntheticLambda0;->invoke(Ljava/lang/Object;)Ljava/lang/Object;
@@ -26775,9 +26759,6 @@ Lcom/wz/reader/ReadNetworkRuntimeGeneration$$ExternalSyntheticLambda1;
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration$$ExternalSyntheticLambda1;-><init>()V
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration$$ExternalSyntheticLambda1;->invoke(Ljava/lang/Object;)Ljava/lang/Object;
 Lcom/wz/reader/ReadNetworkRuntimeGeneration$TransportCache;
-SPLcom/wz/reader/ReadNetworkRuntimeGeneration$TransportCache;-><init>(Lcom/wz/reader/CronetMediaTransportHandle;)V
-SPLcom/wz/reader/ReadNetworkRuntimeGeneration$TransportCache;-><init>(Lcom/wz/reader/CronetMediaTransportHandle;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
-SPLcom/wz/reader/ReadNetworkRuntimeGeneration$TransportCache;->getHandle()Lcom/wz/reader/CronetMediaTransportHandle;
 Lcom/wz/reader/ReadNetworkRuntimeGeneration$TransportCache$Empty;
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration$TransportCache$Empty;-><clinit>()V
 SPLcom/wz/reader/ReadNetworkRuntimeGeneration$TransportCache$Empty;-><init>()V
@@ -26909,13 +26890,6 @@ SPLcom/wz/reader/SingleShotUploadNetworkGuard;-><init>()V
 SPLcom/wz/reader/SingleShotUploadNetworkGuard;->intercept(Lokhttp3/Interceptor$Chain;)Lokhttp3/Response;
 Lcom/wz/reader/SingleShotUploadState;
 Lcom/wz/reader/SvgRendererModule;
-Lcom/wz/reader/SvgRendererPackage;
-SPLcom/wz/reader/SvgRendererPackage;-><init>()V
-SPLcom/wz/reader/SvgRendererPackage;->getReactModuleInfoProvider$lambda$0()Ljava/util/Map;
-SPLcom/wz/reader/SvgRendererPackage;->getReactModuleInfoProvider()Lcom/facebook/react/module/model/ReactModuleInfoProvider;
-Lcom/wz/reader/SvgRendererPackage$$ExternalSyntheticLambda0;
-SPLcom/wz/reader/SvgRendererPackage$$ExternalSyntheticLambda0;-><init>()V
-SPLcom/wz/reader/SvgRendererPackage$$ExternalSyntheticLambda0;->getReactModuleInfos()Ljava/util/Map;
 Lcom/wz/reader/TemporaryImageOperationRegistry;
 SPLcom/wz/reader/TemporaryImageOperationRegistry;-><init>(Ljava/lang/String;)V
 Lcom/wz/reader/TerminalDocument;

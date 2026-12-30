@@ -4,7 +4,6 @@ import type { Topic, UserDetails, UserTopicsPage, UserRepliesPage, UserReplyActi
 import {
   absoluteUrl,
   elementText,
-  isRecord,
   parseHtml,
   parsePositiveInteger,
   sortTopicsByCreatedAt,
@@ -12,11 +11,14 @@ import {
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
+import { isCanceledRequest } from '@/platform/network/errors';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import {
   isV2exCalendarDate,
   V2EX_BASE_URL as BASE_URL,
   safeV2exTopicUrl as safeTopicUrl,
+  v2exLinkedPage,
   v2exMemberUrl as memberUrl,
   v2exNodeIdFromHref as nodeIdFromHref,
   v2exPageControlHref
@@ -55,7 +57,7 @@ function parseV2exMemberTopics(root: HTMLElement, username: string, avatar?: str
 }
 
 function v2exMemberActivityDate(value: string | undefined) {
-  const full = value?.match(/\b(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})(?:\s*日|\b)(.*)$/);
+  const full = value?.match(/\b(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})(?:\s*日|\b|(?=T\d{2}:\d{2}))(.*)$/);
   if (!full) return '';
   const [, year, month, day, tail] = full;
   if (!isV2exCalendarDate(year, month, day)) return '';
@@ -106,24 +108,8 @@ function nextV2exMemberPageCursor(root: HTMLElement, page: number, activityUrl: 
     if (control.closest('.reply_content, .dock_area, .item')) continue;
     const rawHref = v2exPageControlHref(control);
     if (!rawHref) continue;
-    try {
-      const url = new URL(rawHref, expected);
-      const values = url.searchParams.getAll('p');
-      if (
-        url.origin !== expected.origin ||
-        url.pathname !== expected.pathname ||
-        url.username ||
-        url.password ||
-        values.length !== 1
-      )
-        continue;
-      const candidate = /^\d+$/.test(values[0]) ? Number(values[0]) : NaN;
-      if (Number.isSafeInteger(candidate) && candidate > page && (nextPage === undefined || candidate < nextPage)) {
-        nextPage = candidate;
-      }
-    } catch {
-      // Only the current member activity paginator can advance this lane.
-    }
+    const candidate = v2exLinkedPage(rawHref, expected);
+    if (candidate && candidate > page && (nextPage === undefined || candidate < nextPage)) nextPage = candidate;
   }
   return nextPage === undefined ? null : String(nextPage);
 }
@@ -173,7 +159,9 @@ export async function getV2exUserReplies(profile: UserDetails, options: V2exOpti
     const categoryId = nodeIdFromHref(categoryLink?.getAttribute('href'));
     const category = elementText(categoryLink) || v2exActivityCategory(text);
     const displayTimeText = v2exMemberActivityDisplayTime(element, text);
-    const dateElement = element.querySelector('time[datetime], .ago[title], .fade[title], span[title]');
+    const dateElement = element
+      .querySelectorAll('time[datetime], .ago[title], .fade[title], span[title]')
+      .find((node) => !insideTopicLink(node));
     const createdAt =
       v2exMemberActivityDate(dateElement?.getAttribute('datetime') || dateElement?.getAttribute('title')) ||
       v2exMemberActivityDate(displayTimeText);
@@ -227,16 +215,16 @@ export async function getV2exUserReplies(profile: UserDetails, options: V2exOpti
       parserVariant: 'html-user-replies',
       candidateCount: rows.size,
       validCount: items.length,
-      droppedCount: rows.size - items.length,
       isExpectedEmpty: rows.size === 0
     }
   );
 }
 
 function parseV2exAtomFeed(xml: string, username: string, avatar?: string) {
-  const data = atomParser.parse(xml);
-  const entries = isRecord(data) && isRecord(data.feed) ? data.feed.entry : [];
-  return (Array.isArray(entries) ? entries : [entries])
+  const data = xml ? atomParser.parse(xml) : undefined;
+  const entry = isRecord(data) && isRecord(data.feed) ? data.feed.entry : undefined;
+  const entries = entry === undefined ? [] : Array.isArray(entry) ? entry : [entry];
+  const items = entries
     .map((entry) => {
       if (!isRecord(entry)) {
         return null;
@@ -282,6 +270,7 @@ function parseV2exAtomFeed(xml: string, username: string, avatar?: string) {
       };
     })
     .filter((topic) => topic !== null);
+  return { items, candidateCount: entries.length };
 }
 
 function memberTopicsPage(
@@ -289,7 +278,7 @@ function memberTopicsPage(
   items: Topic[],
   nextCursor: string | null,
   parserVariant: 'html-user-topics' | 'atom-user-topics',
-  candidateCount = items.length
+  candidateCount: number
 ) {
   const ordered =
     parserVariant === 'atom-user-topics' || items.every((topic) => Boolean(topic.createdAt))
@@ -306,7 +295,6 @@ function memberTopicsPage(
       parserVariant,
       candidateCount,
       validCount: items.length,
-      droppedCount: Math.max(0, candidateCount - items.length),
       isExpectedEmpty: candidateCount === 0
     }
   );
@@ -315,8 +303,8 @@ function memberTopicsPage(
 async function fetchV2exMemberFeedTopics(profile: UserDetails, options: V2exOptions, nextCursor: string | null) {
   const { username, avatar } = profile;
   const xml = await fetchText(`${BASE_URL}/feed/member/${encodeURIComponent(username)}.xml`, options);
-  const topics = xml ? parseV2exAtomFeed(xml, username, avatar) : [];
-  return memberTopicsPage(profile, topics, nextCursor, 'atom-user-topics');
+  const { items, candidateCount } = parseV2exAtomFeed(xml, username, avatar);
+  return memberTopicsPage(profile, items, nextCursor, 'atom-user-topics', candidateCount);
 }
 
 export async function getV2exUserDetails(
@@ -380,10 +368,13 @@ export async function getV2exUserTopics(profile: UserDetails, options: V2exOptio
     );
     result = memberTopicsPage(profile, items, nextCursor, 'html-user-topics', candidateCount);
   } catch (error) {
-    if (options.cursor) throw error;
+    if (options.cursor || options.signal?.aborted || isCanceledRequest(error)) throw error;
     return fetchV2exMemberFeedTopics(profile, options, null);
   }
   if (options.cursor || result.items.length) return result;
   // An optional feed failure cannot erase a confirmed empty HTML result or its cursor.
-  return fetchV2exMemberFeedTopics(profile, options, result.nextCursor).catch(() => result);
+  return fetchV2exMemberFeedTopics(profile, options, result.nextCursor).catch((error: unknown) => {
+    if (options.signal?.aborted || isCanceledRequest(error)) throw error;
+    return result;
+  });
 }

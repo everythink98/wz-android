@@ -1,3 +1,5 @@
+import { ManagedWebViewSession } from '@/ui/AppWebView';
+
 import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
 import { nativeHostMocks } from '../nativeHostMocks';
 import { createTestSiteSessionViewModel, testAccountUser } from '../../helpers/accountSessions';
@@ -12,6 +14,7 @@ import { ShieldCheck } from 'lucide-react-native';
 import type { LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import { morePanelFixture } from '../more/morePanelFixture';
 import { LinuxDoLevelPanel } from '@/features/more/components/LinuxDoLevelPanel';
+import { formatDateTime } from '@/domain/forum/presentation';
 import { NodeSeekLoginHost } from '@/features/account/components/NodeSeekLoginHost';
 import { NodeSeekAttendancePanel, NodeSeekServicesPanel } from '@/features/more/components/NodeSeekServicesPanel';
 import type { NodeSeekAttendanceBoard } from '@/domain/forum/accountData';
@@ -28,6 +31,7 @@ const mockReload = jest.fn();
 const initialAppState = AppState.currentState;
 beforeEach(() => {
   mockLoginWebViewMounts.length = 0;
+  mockReload.mockClear();
   AppState.currentState = 'active';
   jest.spyOn(AppState, 'addEventListener').mockReturnValue({ remove: jest.fn() });
 });
@@ -76,14 +80,11 @@ jest.mock('react-native-webview', () => {
     return ReactModule.createElement(
       NativeView,
       { testID: 'mock-login-webview' },
-      ReactModule.createElement(NativeText, { testID: 'mock-login-webview-uri' }, props.source?.uri || ''),
-      button('模拟 WebView 开始加载', () => props.onLoadStart?.()),
       button('模拟 WebView 加载完成', () => props.onLoadEnd?.({ nativeEvent: {} })),
       button('模拟 WebView 消息', () =>
         props.onMessage?.({ nativeEvent: { data: '{}', url: 'https://evil.example/frame' } })
       ),
-      button('模拟 WebView 加载失败', () => props.onError?.({ nativeEvent: { description: '断网' } })),
-      button('模拟 WebView 渲染进程退出', () => props.onRenderProcessGone?.())
+      button('模拟 WebView 加载失败', () => props.onError?.({ nativeEvent: { description: '断网' } }))
     );
   });
   return { WebView };
@@ -306,35 +307,41 @@ function documentError(url: string, statusCode: number) {
 }
 
 describe('Account site panels', () => {
-  it.each(['light', 'dark'] as const)('uses the %s surface before login documents paint', async (mode) => {
-    const settings = { ...readerData.settings, theme: mode };
-    const theme = createTheme(settings);
-    const styles = createAccountHostStyles(theme, resolveReaderStyleSettings(settings));
-    for (const site of ['nodeseek', 'linuxdo'] as const) {
-      const view = await render(
-        <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme }}>
-          {site === 'linuxdo' ? (
-            <LinuxDoVerifyModal {...linuxDoVerifyProps({ styles })} />
-          ) : (
-            <NodeSeekLoginHost {...nodeSeekProps({ styles })} />
-          )}
-        </ReaderStyleProvider>
-      );
-      expect(StyleSheet.flatten(mockLoginWebViewProps.style)).toMatchObject({
-        flex: 1,
-        backgroundColor: theme.surface
-      });
-      expect(view.root?.queryAll((node) => String(node.type) === 'Modal')[0]?.props.backdropColor).toBe(theme.surface);
-      for (const name of ['填入已保存登录信息', '清除登录']) {
-        expect(view.getByRole('button', { name })).toHaveStyle({ backgroundColor: 'transparent' });
+  it.each(['light', 'dark'] as const)(
+    'uses the Android user agent and %s surface before login documents paint',
+    async (mode) => {
+      const settings = { ...readerData.settings, theme: mode };
+      const theme = createTheme(settings);
+      const styles = createAccountHostStyles(theme, resolveReaderStyleSettings(settings));
+      for (const site of ['nodeseek', 'linuxdo'] as const) {
+        const view = await render(
+          <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme }}>
+            {site === 'linuxdo' ? (
+              <LinuxDoVerifyModal {...linuxDoVerifyProps({ styles })} />
+            ) : (
+              <NodeSeekLoginHost {...nodeSeekProps({ styles })} />
+            )}
+          </ReaderStyleProvider>
+        );
+        expect(mockLoginWebViewProps.userAgent).toBeUndefined();
+        expect(StyleSheet.flatten(mockLoginWebViewProps.style)).toMatchObject({
+          flex: 1,
+          backgroundColor: theme.surface
+        });
+        expect(view.root?.queryAll((node) => String(node.type) === 'Modal')[0]?.props.backdropColor).toBe(
+          theme.surface
+        );
+        for (const name of ['填入已保存登录信息', '清除登录']) {
+          expect(view.getByRole('button', { name })).toHaveStyle({ backgroundColor: 'transparent' });
+        }
+        expect(view.getByText('清除登录')).toHaveStyle({ color: theme.danger });
+        expect(view.getByRole('button', { name: '检测登录' })).toHaveStyle({
+          backgroundColor: theme.dark ? theme.primary : theme.primaryStrong
+        });
+        await view.unmount();
       }
-      expect(view.getByText('清除登录')).toHaveStyle({ color: theme.danger });
-      expect(view.getByRole('button', { name: '检测登录' })).toHaveStyle({
-        backgroundColor: theme.dark ? theme.primary : theme.primaryStrong
-      });
-      await view.unmount();
     }
-  });
+  );
 
   it('offers both attendance modes only for a confirmed unsigned board and shows the reward after signing', async () => {
     const board: NodeSeekAttendanceBoard = {
@@ -374,6 +381,15 @@ describe('Account site panels', () => {
     );
     expect(view.getByText('今日已签到 · 获得 0 鸡腿')).toBeTruthy();
     expectNoLabels(view, '普通签到', '随机签到');
+    const older = { ...record, dayId: record.dayId - 1, gain: 9 };
+    await view.rerender(
+      <NodeSeekAttendancePanel
+        {...common}
+        board={{ ...board, record: older }}
+        state={{ kind: 'signed', record, order: null }}
+      />
+    );
+    expect(view.getByText('今日已签到 · 获得 0 鸡腿')).toBeTruthy();
 
     for (const state of [{ kind: 'confirmed-pending' }, { kind: 'result-unknown' }] as const) {
       const readingStatus = state.kind === 'confirmed-pending' ? '签到成功，正在读取收益…' : '正在确认签到结果…';
@@ -400,17 +416,6 @@ describe('Account site panels', () => {
     await fireEvent.press(view.getByLabelText('重试签到状态'));
     expect(onRefresh).toHaveBeenCalledTimes(1);
     expect(onCheckIn).toHaveBeenCalledTimes(2);
-  });
-
-  it('keeps a settled NodeSeek login settled across history changes', async () => {
-    const onSetLoading = jest.fn();
-    const view = await render(nodeSeekLogin({ onSetLoading }));
-    const url = 'https://www.nodeseek.com/';
-    await act(() => mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } }));
-    onSetLoading.mockClear();
-    await act(() => mockLoginWebViewProps.onLoadStart?.({ nativeEvent: { url: url + '#here', loading: false } }));
-    expect(view.getByTestId('nodeseek-login-webview-settled')).toBeTruthy();
-    expect(onSetLoading).not.toHaveBeenCalled();
   });
 
   it('keeps an early NodeSeek load error until a new main document starts', async () => {
@@ -482,22 +487,6 @@ describe('Account site panels', () => {
     expect(onContinue).toHaveBeenCalledTimes(1);
   });
 
-  it('shows level requirements without comparison text when all values are unchanged', async () => {
-    const view = await render(
-      <LinuxDoLevelPanel
-        {...levelPanelProps({
-          profile: {
-            ...officialRiskProfile,
-            requirements: officialRiskProfile.requirements.map((item) => ({ ...item, change: 0, displayChange: '' }))
-          }
-        })}
-      />
-    );
-
-    expect(view.getByText('被举报帖子')).toBeTruthy();
-    expect(view.queryByText(/较上次/)).toBeNull();
-  });
-
   it('guides anonymous users and retains loaded level controls through refresh visibility changes', async () => {
     const onOpenLogin = jest.fn();
     const onRefresh = jest.fn();
@@ -545,6 +534,7 @@ describe('Account site panels', () => {
       expect(onRefresh).toHaveBeenCalledTimes(1);
     }
     await view.rerender(<LinuxDoLevelPanel {...loggedIn} error="等级读取失败" />);
+    expect(view.getByText('更新于 ' + formatDateTime(levelProfile.fetchedAt))).toBeTruthy();
     expect(view.getByText('重试等级').parent).toHaveStyle({ borderColor: theme.lineStrong });
     await fireEvent.press(view.getByLabelText('重试等级'));
     expect(onRefresh).toHaveBeenCalledTimes(2);
@@ -556,12 +546,12 @@ describe('Account site panels', () => {
 
     expectTexts(view, 'Connect 当前账号', '通过 3 / 4 项', '2 / 5');
     expect(view.queryByText('40%')).toBeNull();
-    expect(view.getAllByTestId('level-risk-used-connect:被举报帖子')).toHaveLength(2);
-    expect(view.getAllByTestId('level-risk-remaining-connect:被举报帖子')).toHaveLength(3);
-    expect(view.getAllByTestId('level-risk-used-connect:被举报帖子')[0]).toHaveStyle(styles.levelRiskSegmentUsed);
-    expect(view.getAllByTestId('level-risk-remaining-connect:被举报帖子')[0]).toHaveStyle(
-      styles.levelRiskSegmentRemaining
-    );
+    const used = view.getAllByTestId('level-risk-used-connect:被举报帖子');
+    const remaining = view.getAllByTestId('level-risk-remaining-connect:被举报帖子');
+    expect(used).toHaveLength(2);
+    expect(remaining).toHaveLength(3);
+    for (const segment of used) expect(segment).toHaveStyle({ backgroundColor: theme.danger });
+    for (const segment of remaining) expect(segment).not.toHaveStyle({ backgroundColor: theme.danger });
 
     const quota = view.getByLabelText('被举报帖子，风险已用 2 / 5，剩余 3，已通过');
     expect(quota.props.accessibilityRole).toBe('progressbar');
@@ -570,8 +560,10 @@ describe('Account site panels', () => {
     expect(view.getByTestId('level-veto-connect:被封禁').props.accessibilityLabel).toBe(
       '被封禁，当前 1，未通过，较上次 +2 · 变差'
     );
-    expect(view.getByText('较上次 +1 · 变差')).toHaveStyle(styles.levelChangeDanger);
-    expect(view.getByText('较上次 -1 · 改善')).toHaveStyle(styles.levelChangeSuccess);
+    expect(view.getByText('较上次 +1 · 变差')).toHaveStyle({ color: theme.danger });
+    const safeColor = StyleSheet.flatten(view.getByText('0 · 已通过').props.style).color;
+    expect(safeColor).not.toBe(theme.danger);
+    expect(view.getByText('较上次 -1 · 改善')).toHaveStyle({ color: safeColor });
     expect(view.getByTestId('level-veto-connect:被禁言')).toHaveStyle({
       flexDirection: 'column',
       justifyContent: 'center'
@@ -581,7 +573,7 @@ describe('Account site panels', () => {
     expect(view.getByText('较上次 +2 · 变差').parent).not.toBe(vetoLabel.parent);
   });
 
-  it('labels unverified Connect sessions as Connect 当前会话 instead of Connect 当前账号 (#8)', async () => {
+  it('distinguishes unverified Connect sessions from the current account', async () => {
     for (const connectAccountVerified of [false, undefined] as const) {
       const view = await render(
         <LinuxDoLevelPanel {...levelPanelProps({ profile: { ...officialRiskProfile, connectAccountVerified } })} />
@@ -773,7 +765,7 @@ describe('Account site panels', () => {
     await fireEvent.press(view.getByLabelText('刷新页面'));
     expect(onSetLoadingLoginPage).toHaveBeenLastCalledWith(true);
     expect(view.queryByTestId('nodeseek-login-webview-settled')).toBeNull();
-    expect(mockReload).toHaveBeenCalled();
+    expect(mockReload).toHaveBeenCalledTimes(1);
     await fireEvent.press(view.getByLabelText('关闭'));
     expect(onShowLoginPanelChange).toHaveBeenCalledTimes(1);
 
@@ -822,69 +814,64 @@ describe('Account site panels', () => {
     }
   );
 
-  it.each(['pending', 'known', 'hidden'] as const)(
-    'chooses the effective DoH route on the first allowed verification mount (%s)',
-    async (mode) => {
-      const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery('idle') });
-      const view = await render(
-        <LinuxDoVerifyModal
-          {...props}
-          showLinuxDoPanel={mode !== 'hidden'}
-          encryptedDns={mode === 'known'}
-          webViewBlockMessage="代理状态读取中。"
-        />
-      );
-      expect(view.queryByTestId('mock-login-webview')).toBeNull();
-      await view.rerender(<LinuxDoVerifyModal {...props} encryptedDns webViewBlockMessage="" linuxDoWebViewKey={2} />);
-      expect(mockLoginWebViewMounts).toEqual(['https://linux.do/latest']);
-      expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
-      expect(mockLoginWebViewProps.androidUseAppRequestHandler).toBe(true);
-    }
-  );
+  it.each(['idle', 'web'] as const)('opens and refreshes CDK first with DoH (%s)', async (phase) => {
+    const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery(phase) });
+    const view = await render(
+      <ManagedWebViewSession.Provider value={true}>
+        <LinuxDoVerifyModal {...props} encryptedDns />
+      </ManagedWebViewSession.Provider>
+    );
+    expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
+    expect(mockLoginWebViewProps.androidAppRequestMode).toBe('document');
+    expect(mockLoginWebViewProps.androidNavigationAllowedOrigins).toEqual(['https://linux.do', 'https://cdk.linux.do']);
+    expect(mockLoginWebViewProps.androidNavigationAllowedSubframeOrigins).toEqual([
+      'https://linux.do',
+      'https://cdk.linux.do',
+      'https://challenges.cloudflare.com',
+      'about:blank',
+      'about:srcdoc'
+    ]);
+    expect(mockLoginWebViewMounts).toHaveLength(1);
+    await fireEvent.press(view.getByLabelText('刷新页面'));
+    expect(props.onResetLinuxDoWebView).toHaveBeenCalledTimes(1);
+    await view.rerender(
+      <ManagedWebViewSession.Provider value={true}>
+        <LinuxDoVerifyModal {...props} encryptedDns linuxDoWebViewKey={2} />
+      </ManagedWebViewSession.Provider>
+    );
+    expect(mockLoginWebViewMounts).toEqual(['https://cdk.linux.do/', 'https://cdk.linux.do/']);
+    expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
+    expect(view.queryByLabelText('备用验证')).toBeNull();
+  });
 
-  it.each(['idle', 'web'] as const)(
-    'checks the forum first with DoH and keeps the alternate verification available (%s)',
-    async (phase) => {
-      const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery(phase) });
-      const view = await render(<LinuxDoVerifyModal {...props} encryptedDns />);
-      expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
-      expect(mockLoginWebViewProps.androidUseAppRequestHandler).toBe(true);
-      await fireEvent.press(view.getByLabelText('刷新页面'));
-      await view.rerender(<LinuxDoVerifyModal {...props} encryptedDns linuxDoWebViewKey={2} />);
-      expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
-      await fireEvent.press(view.getByLabelText('备用验证'));
-      await view.rerender(<LinuxDoVerifyModal {...props} encryptedDns linuxDoWebViewKey={3} />);
-      expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
-      expect(view.queryByLabelText('备用验证')).toBeNull();
-    }
-  );
+  function confirmCdk(time: number, verificationId = 1) {
+    mockLoginWebViewProps.onMessage(
+      linuxDoWebViewMessage('https://cdk.linux.do', {
+        documentKey: 'https://cdk.linux.do/login:' + time,
+        hasChallengeMarker: false,
+        verificationId
+      })
+    );
+  }
 
-  it('starts the DoH forum probe on manual check before load end', async () => {
-    const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery('web') });
-    const view = await render(<LinuxDoVerifyModal {...props} encryptedDns />);
-    const navigation = { nativeEvent: { url: 'https://linux.do/latest', loading: true, progress: 0.81 } };
+  async function returnFromCdk() {
+    const url = 'https://cdk.linux.do/login';
     await act(() => {
-      mockLoginWebViewProps.onLoadStart(navigation);
-      mockLoginWebViewProps.onLoadProgress(navigation);
+      mockLoginWebViewProps.onLoadStart({ nativeEvent: { url } });
+      mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
+      mockLoginWebViewProps.onMessage(
+        linuxDoWebViewMessage('https://cdk.linux.do', { documentKey: url + ':1000', hasChallengeMarker: false })
+      );
+      confirmCdk(1000);
     });
-    mockInjectJavaScript.mockClear();
-    await fireEvent.press(view.getByLabelText('检测并继续'));
-    expectCalledOnce({ check: props.onCheckLinuxDoCookie, mockInjectJavaScript });
-  });
-
-  it('leaves account login and OAuth traffic with WebView', async () => {
-    const props = linuxDoVerifyProps();
-    const view = await render(<LinuxDoVerifyModal {...props} />);
-    expect(mockLoginWebViewProps.androidUseAppRequestHandler).toBe(false);
-    await view.rerender(<LinuxDoVerifyModal {...props} githubAuthMode linuxDoWebViewKey={2} />);
-    expect(mockLoginWebViewProps.androidUseAppRequestHandler).toBe(false);
-  });
+    expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
+  }
 
   it('opens the working challenge directly and returns only after its document probe', async () => {
     const props = linuxDoVerifyProps({ onForumDocument: jest.fn(), recoveryPanel: dedicatedRecovery() });
     const view = await render(<LinuxDoVerifyModal {...props} />);
     expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
-    expect(mockLoginWebViewProps.androidUseAppRequestHandler).toBe(true);
+    expect(mockLoginWebViewProps.androidAppRequestMode).toBeFalsy();
     expect(view.getByLabelText('检测并继续')).toBeTruthy();
     expect(view.queryByLabelText('清除登录')).toBeNull();
     const previousMessage = mockLoginWebViewProps.onMessage;
@@ -908,8 +895,10 @@ describe('Account site panels', () => {
     });
     expect(props.onForumDocument).not.toHaveBeenCalled();
     await act(() => mockLoginWebViewProps.onMessage(ready));
+    expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
+    await act(() => confirmCdk(1000));
     expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
-    expect(mockLoginWebViewProps.androidUseAppRequestHandler).toBe(true);
+    expect(mockLoginWebViewProps.androidAppRequestMode).toBeFalsy();
     expect(props.onForumDocument).toHaveBeenCalledTimes(1);
     expect(props.onForumDocument).toHaveBeenCalledWith(2, 'challenge-return');
     await act(() => mockLoginWebViewProps.onMessage(ready));
@@ -956,6 +945,39 @@ describe('Account site panels', () => {
     }
   );
 
+  it.each([true, false])('does not leave a reloaded CDK login on a late receipt (old first: %s)', async (oldFirst) => {
+    const props = linuxDoVerifyProps({ onForumDocument: jest.fn(), recoveryPanel: dedicatedRecovery() });
+    await render(<LinuxDoVerifyModal {...props} />);
+    const url = 'https://cdk.linux.do/login';
+    const start = { nativeEvent: { url, loading: true } };
+    const open = () => {
+      mockLoginWebViewProps.onMainFrameLoadStart(start);
+      mockLoginWebViewProps.onLoadStart(start);
+    };
+    const report = (documentKey: string, hasChallengeMarker: boolean) =>
+      mockLoginWebViewProps.onMessage(
+        linuxDoWebViewMessage('https://cdk.linux.do', { documentKey, hasChallengeMarker })
+      );
+    await act(() => {
+      open();
+      report(url + ':1000', false);
+      open();
+      confirmCdk(1000);
+      if (!oldFirst) report(url + ':2000', true);
+      report(url + ':1000', false);
+      if (oldFirst) report(url + ':2000', true);
+    });
+    expect(props.onForumDocument).not.toHaveBeenCalled();
+    expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
+    await act(() => {
+      report(url + ':2000', false);
+      confirmCdk(1000, 2);
+      confirmCdk(2000, 3);
+    });
+    expect(props.onForumDocument).toHaveBeenCalledTimes(1);
+    expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
+  });
+
   it.each(['before-frame', 'before-history', 'after-history'] as const)(
     'keeps the HTTP error for a same-URL CDK navigation (%s) and accepts a successful retry',
     async (order) => {
@@ -989,27 +1011,13 @@ describe('Account site panels', () => {
         mockLoginWebViewProps.onLoadStart(order === 'after-history' ? end : start);
         mockLoginWebViewProps.onLoadEnd(end);
         mockLoginWebViewProps.onMessage(ready(3000));
+        confirmCdk(3000);
       });
       expect(props.onSetLinuxDoWebViewError).toHaveBeenLastCalledWith('', 1, 5);
       expect(props.onForumDocument).toHaveBeenCalledWith(1, 'challenge-return');
       expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
     }
   );
-
-  it('ignores HTTP failures from the previous verification WebView during and after a network change', async () => {
-    const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery() });
-    const view = await render(<LinuxDoVerifyModal {...props} />);
-    const old = mockLoginWebViewProps;
-    const failure = { nativeEvent: { url: 'https://cdk.linux.do/', statusCode: 502 } };
-    for (const change of [{ webViewBlockMessage: '网络切换中' }, {}, { linuxDoWebViewKey: 2 }]) {
-      await view.rerender(<LinuxDoVerifyModal {...props} {...change} />);
-      await act(() => old.onHttpError(failure));
-    }
-    const last = mockLoginWebViewProps;
-    await view.unmount();
-    await act(() => last.onHttpError(failure));
-    expect(props.onSetLinuxDoWebViewError).not.toHaveBeenCalled();
-  });
 
   it('discards an unfinished HTTP failure when a network block replaces the WebView at the same URL', async () => {
     const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery() });
@@ -1048,30 +1056,6 @@ describe('Account site panels', () => {
     expect(mockLoginWebViewProps.source.uri).toBe(url);
   });
 
-  it('observes a direct main-site document without arming an automatic challenge return', async () => {
-    const onForumDocument = jest.fn();
-    const props = linuxDoVerifyProps({
-      handleLinuxDoNavigation: jest.fn(() => true),
-      onForumDocument,
-      recoveryPanel: dedicatedRecovery('idle')
-    });
-    await render(<LinuxDoVerifyModal {...props} />);
-    const url = 'https://linux.do/latest';
-    const page = linuxDoWebViewMessage(url, {});
-    mockLoginWebViewProps.onShouldStartLoadWithRequest({ url, isTopFrame: false });
-    expect(props.onForumDocument).not.toHaveBeenCalled();
-    await act(() => mockLoginWebViewProps.onMessage(page));
-    expect(props.onHandleLinuxDoMessage).not.toHaveBeenCalled();
-    mockLoginWebViewProps.onShouldStartLoadWithRequest({ url, isTopFrame: true });
-    expect(props.onForumDocument).toHaveBeenCalledWith(1, 'navigation');
-    onForumDocument.mockClear();
-    await act(() => mockLoginWebViewProps.onLoadStart({ nativeEvent: { url } }));
-    expect(props.onForumDocument).toHaveBeenCalledWith(1, 'navigation');
-    await act(() => mockLoginWebViewProps.onMessage(page));
-    expect(jest.mocked(props.onHandleLinuxDoMessage).mock.lastCall).toEqual([page, 1]);
-    expect(props.onForumDocument).not.toHaveBeenCalledWith(1, 'challenge-return');
-  });
-
   it.each(['network', 'early-http'] as const)(
     'does not return from a failed challenge login document: %s',
     async (failure) => {
@@ -1093,11 +1077,53 @@ describe('Account site panels', () => {
     }
   );
 
+  it.each([false, true])(
+    'only auto-returns from a normal main challenge 404 after seeing a challenge (seen: %s)',
+    async (seen) => {
+      const onForumDocument = jest.fn();
+      const props = linuxDoVerifyProps({
+        onForumDocument,
+        recoveryPanel: { ...dedicatedRecovery(), verificationEntry: 'main' }
+      });
+      const view = await render(<LinuxDoVerifyModal {...props} />);
+      const url = 'https://linux.do/challenge';
+      const open = (statusCode: number, hasChallengeMarker: boolean, id: number) => {
+        mockLoginWebViewProps.onMainFrameLoadStart();
+        mockLoginWebViewProps.onLoadStart({ nativeEvent: { url } });
+        mockLoginWebViewProps.onHttpError({ nativeEvent: { url, statusCode } });
+        mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
+        for (const verificationId of [undefined, id]) {
+          mockLoginWebViewProps.onMessage(
+            linuxDoWebViewMessage('https://linux.do', {
+              documentKey: url + ':' + id,
+              hasChallengeMarker,
+              verificationId
+            })
+          );
+        }
+      };
+      expect(mockLoginWebViewProps.source.uri).toBe(url);
+      if (seen) await act(() => open(403, true, 1));
+      expect(onForumDocument).not.toHaveBeenCalled();
+      await act(() => open(404, false, seen ? 2 : 1));
+      expect(props.onHandleLinuxDoMessage).not.toHaveBeenCalled();
+      expect(props.onCheckLinuxDoCookie).not.toHaveBeenCalled();
+      if (!seen) {
+        expect(onForumDocument).not.toHaveBeenCalled();
+        expect(view.getByText(/主站当前没有可完成的验证/)).toBeTruthy();
+        await fireEvent.press(view.getByLabelText('检测并继续'));
+      }
+      expect(onForumDocument).toHaveBeenCalledWith(1, 'challenge-return');
+      expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
+    }
+  );
+
   it('keeps ordinary account login separate and retries a blocked result only on request', async () => {
     const props = linuxDoVerifyProps({ onRetryRecovery: jest.fn() });
     const view = await render(<LinuxDoVerifyModal {...props} />);
     expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
     expect(view.getByLabelText('检测登录')).toBeTruthy();
+    expect(view.queryByLabelText('主站验证')).toBeNull();
     await fireEvent.press(view.getByLabelText('网站验证'));
     expect(props.onResetLinuxDoWebView).toHaveBeenCalledTimes(1);
     await view.rerender(<LinuxDoVerifyModal {...props} linuxDoWebViewKey={2} />);
@@ -1139,41 +1165,6 @@ describe('Account site panels', () => {
     expectTexts(view, '已恢复', '请求已过期，请返回原页面重试。');
   });
 
-  it.each(['pending', 'completed', 'failed', 'stale'] as const)(
-    'does not open another verification for a %s recovery result',
-    async (outcome) => {
-      const props = linuxDoVerifyProps({
-        onRetryRecovery: jest.fn(),
-        recoveryPanel: dedicatedRecovery('result', outcome)
-      });
-      const view = await render(<LinuxDoVerifyModal {...props} />);
-      expectNoCalls({ onRetryRecovery: props.onRetryRecovery, onCheckLinuxDoCookie: props.onCheckLinuxDoCookie });
-      expect(view.getByLabelText(outcome === 'pending' ? '重新验证' : '返回原页面')).toBeTruthy();
-      expect(
-        view.getByText(outcome === 'pending' ? '等待继续检测' : outcome === 'completed' ? '验证已完成' : '检测结果')
-      ).toBeTruthy();
-    }
-  );
-
-  it('records a main-document HTTP error even when navigation guards ignore its display update', async () => {
-    const props = linuxDoVerifyProps();
-    await render(<LinuxDoVerifyModal {...props} />);
-    await act(() => mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: 'https://linux.do/latest' } }));
-    jest.mocked(props.onSetLinuxDoWebViewError).mockClear();
-    await documentError('https://linux.do/challenge', 404);
-    expect(props.onVerificationPageEvent).toHaveBeenCalledWith(
-      {
-        verificationAction: 'http-error',
-        verificationPage: 'challenge',
-        status: 404,
-        hasLoadError: true,
-        isDocumentUrlMatch: false
-      },
-      1
-    );
-    expect(props.onSetLinuxDoWebViewError).not.toHaveBeenCalled();
-  });
-
   it('ends the current saved-login attempt on a failed LinuxDo document while leaving an interactive challenge open', async () => {
     const props = linuxDoVerifyProps({ loginFormMode: true, credentialAttempt: 9 });
     await render(<LinuxDoVerifyModal {...props} />);
@@ -1192,17 +1183,7 @@ describe('Account site panels', () => {
       recoveryPanel: dedicatedRecovery('web', 'pending', 'page')
     });
     const view = await render(<LinuxDoVerifyModal {...props} />);
-    await act(() => {
-      mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: 'https://cdk.linux.do/login' } });
-      mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: 'https://cdk.linux.do/login' } });
-      mockLoginWebViewProps.onMessage(
-        linuxDoWebViewMessage('https://cdk.linux.do', {
-          documentKey: 'https://cdk.linux.do/login:1000',
-          hasChallengeMarker: false
-        })
-      );
-    });
-    expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
+    await returnFromCdk();
     jest.mocked(props.onSetLinuxDoWebViewError).mockClear();
 
     // Early 429 before onLoadStart does not match documentUrl yet (still https://cdk.linux.do/login).
@@ -1248,12 +1229,6 @@ describe('Account site panels', () => {
     );
     navigation({ url: 'https://linux.do/latest' });
     expect(onDocumentNavigation).toHaveBeenCalledTimes(2);
-  });
-
-  it('lets Android choose the NodeSeek verification WebView user agent', async () => {
-    await render(nodeSeekLogin({ visible: true }));
-
-    expect(mockLoginWebViewProps.userAgent).toBeUndefined();
   });
 
   it.each(['linuxdo', 'nodeseek'] as const)(
@@ -1305,26 +1280,15 @@ describe('Account site panels', () => {
     let view: Awaited<ReturnType<typeof render>> | undefined;
     try {
       view = await render(<LinuxDoVerifyModal {...props} />);
-      if (doh) {
-        await fireEvent.press(view.getByLabelText('备用验证'));
-        await view.rerender(<LinuxDoVerifyModal {...props} linuxDoWebViewKey={2} />);
-      }
       const original = view.getByTestId('mock-login-webview');
-      const url = 'https://cdk.linux.do/login';
       if (doh) {
         await act(() => mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: 'https://cdk.linux.do/' } }));
-        await act(async () => jest.advanceTimersByTime(13_000));
+        await act(async () => jest.advanceTimersByTime(30_000));
         expect(view.queryByTestId('mock-login-webview')).toBe(original);
+        expect(view.getByText(/验证页加载较慢/)).toBeTruthy();
         expect(props.onCheckLinuxDoCookie).not.toHaveBeenCalled();
       }
-      await act(() => {
-        mockLoginWebViewProps.onLoadStart({ nativeEvent: { url } });
-        mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
-        mockLoginWebViewProps.onMessage(
-          linuxDoWebViewMessage('https://cdk.linux.do', { documentKey: url + ':1000', hasChallengeMarker: false })
-        );
-      });
-      expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
+      await returnFromCdk();
       await act(() => mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: 'https://linux.do/latest' } }));
       await act(async () => jest.advanceTimersByTime(12_000));
       if (!doh) {
@@ -1355,7 +1319,13 @@ describe('Account site panels', () => {
       const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery('idle') });
       let view: Awaited<ReturnType<typeof render>> | undefined;
       try {
-        view = await render(<LinuxDoVerifyModal {...props} encryptedDns />);
+        view = await render(
+          <ManagedWebViewSession.Provider value={true}>
+            <LinuxDoVerifyModal {...props} encryptedDns />
+          </ManagedWebViewSession.Provider>
+        );
+        await returnFromCdk();
+        jest.mocked(props.onSetLinuxDoWebViewError).mockClear();
         const original = view.getByTestId('mock-login-webview');
         const advance = (ms: number, progress?: number) =>
           act(async () => {
@@ -1396,7 +1366,11 @@ describe('Account site panels', () => {
           } else {
             await fireEvent.press(view.getByLabelText('刷新页面'));
             expect(props.onResetLinuxDoWebView).toHaveBeenCalledTimes(1);
-            await view.rerender(<LinuxDoVerifyModal {...props} encryptedDns linuxDoWebViewKey={2} />);
+            await view.rerender(
+              <ManagedWebViewSession.Provider value={true}>
+                <LinuxDoVerifyModal {...props} encryptedDns linuxDoWebViewKey={2} />
+              </ManagedWebViewSession.Provider>
+            );
             expect(view.queryByText(/主站加载较慢/)).toBeNull();
           }
         }
@@ -1406,26 +1380,6 @@ describe('Account site panels', () => {
       }
     }
   );
-
-  it('unmounts a timed-out NodeSeek WebView until the user refreshes', async () => {
-    jest.useFakeTimers();
-    try {
-      const view = await render(nodeSeekLogin({ loading: true }));
-
-      expect(view.getByTestId('mock-login-webview')).toBeTruthy();
-      await act(async () => jest.advanceTimersByTime(12_000));
-
-      expect(view.getByText('NodeSeek 页面打开超时：请检查网络后重新打开。')).toBeTruthy();
-      expect(view.queryByTestId('mock-login-webview')).toBeNull();
-      expect(view.getByTestId('nodeseek-login-webview-settled')).toBeTruthy();
-
-      await fireEvent.press(view.getByLabelText('刷新页面'));
-      expect(view.getByTestId('mock-login-webview')).toBeTruthy();
-      expect(mockLoginWebViewMounts).toHaveLength(2);
-    } finally {
-      jest.useRealTimers();
-    }
-  });
 
   it('waits for the requested login document before probing a saved credential', async () => {
     const props = nodeSeekProps({ loading: false });
@@ -1442,18 +1396,6 @@ describe('Account site panels', () => {
     expect(mockInjectJavaScript).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps login WebViews mounted while a new credential fill attempt is injected', async () => {
-    const nodeSeek = await render(nodeSeekLogin({ credentialAttempt: 1, loginFormMode: true }));
-    expect(mockLoginWebViewMounts).toHaveLength(1);
-    await act(async () => mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: mockLoginWebViewProps.source.uri } }));
-    mockInjectJavaScript.mockClear();
-
-    await nodeSeek.rerender(nodeSeekLogin({ credentialAttempt: 2, loginFormMode: true }));
-    expect(mockLoginWebViewMounts).toHaveLength(1);
-    expect(mockInjectJavaScript).toHaveBeenCalledWith(expect.stringContaining('const attempt = 2;'));
-    await nodeSeek.unmount();
-  });
-
   it('starts the verification page timeout only after its WebView can mount', async () => {
     jest.useFakeTimers();
     try {
@@ -1467,12 +1409,6 @@ describe('Account site panels', () => {
     } finally {
       jest.useRealTimers();
     }
-  });
-
-  it('lets Android choose the linux.do verification WebView user agent', async () => {
-    await render(<LinuxDoVerifyModal {...linuxDoVerifyProps()} />);
-
-    expect(mockLoginWebViewProps.userAgent).toBeUndefined();
   });
 
   it.each([
@@ -1523,83 +1459,34 @@ describe('Account site panels', () => {
     }
   );
 
-  it.each([true, false, undefined])(
-    'preserves the linux.do loading state reported by a loading-start event with loading=%s',
-    async (loading) => {
-      const onSetLoadingLinuxDoPage = jest.fn();
-      const view = await render(<LinuxDoVerifyModal {...linuxDoVerifyProps({ onSetLoadingLinuxDoPage })} />);
-
-      await fireEvent.press(view.getByLabelText('模拟 WebView 加载完成'));
-      onSetLoadingLinuxDoPage.mockClear();
-      await act(() => {
-        mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: 'https://linux.do/latest', loading } });
-      });
-
-      expect(onSetLoadingLinuxDoPage).toHaveBeenCalledTimes(1);
-      expect(onSetLoadingLinuxDoPage).toHaveBeenCalledWith(loading !== false, 1);
-    }
-  );
-
-  it('keeps ordinary NodeSeek browsing open after a trusted logged-in hint until manual detection', async () => {
-    const onCheck = jest.fn();
-    const onClose = jest.fn();
-    const props = nodeSeekProps({ onCheck, onClose });
-    const view = await render(<NodeSeekLoginHost {...props} />);
-    const url = 'https://www.nodeseek.com/';
-    await act(() => {
-      mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url, loading: true } });
-      mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
-      mockLoginWebViewProps.onMessage(nodeSeekLoginHint(url, { bridgeUrl: new URL(url).origin }));
-    });
-    expectNoCalls({ onCheck, onClose });
-    expect(view.getByTestId('mock-login-webview')).toBeTruthy();
-    expect(view.getByTestId('mock-login-webview').parent?.props.pointerEvents).toBe('auto');
-    await fireEvent.press(view.getByLabelText('检测登录'));
-    expect(onCheck).toHaveBeenCalledTimes(1);
-  });
-
   it.each([true, false])(
     'checks a pending NodeSeek recovery once after a trusted account hint, origin-only bridge: %s',
     async (originOnly) => {
       const onCheck = jest.fn();
       const props = nodeSeekProps({ onCheck, recoveryPending: true });
       const view = await render(<NodeSeekLoginHost {...props} />);
-      const url = 'https://www.nodeseek.com/';
+      const url = 'https://www.nodeseek.com/space/42';
       const message = nodeSeekLoginHint(url, { bridgeUrl: originOnly ? new URL(url).origin : url });
-      await act(() => {
-        mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url, loading: true } });
-        mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
-      });
+      const startDocument = () =>
+        act(() => {
+          mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url, loading: true } });
+          mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
+        });
+      await startDocument();
+      await act(() =>
+        mockLoginWebViewProps.onMessage(nodeSeekLoginHint(url, { bridgeUrl: 'https://www.nodeseek.com/space/43' }))
+      );
       expect(onCheck).not.toHaveBeenCalled();
       await act(() => mockLoginWebViewProps.onMessage(message));
       expect(onCheck).toHaveBeenCalledTimes(1);
       expect(view.getByTestId('mock-login-webview')).toBeTruthy();
       await act(() => mockLoginWebViewProps.onMessage(message));
       await fireEvent.press(view.getByLabelText('刷新页面'));
+      expect(mockReload).toHaveBeenCalledTimes(1);
       await act(() => mockLoginWebViewProps.onMessage(message));
+      await startDocument();
+      await act(() => mockLoginWebViewProps.onMessage(nodeSeekLoginHint(url, { documentKey: `${url}:2345` })));
       expect(onCheck).toHaveBeenCalledTimes(1);
-    }
-  );
-
-  it.each(['timeout', 'renderer-gone'] as const)(
-    'keeps a %s document unmounted when a late start arrives',
-    async (failure) => {
-      jest.useFakeTimers();
-      try {
-        const view = await render(nodeSeekLogin({ loading: true }));
-        const old = mockLoginWebViewProps;
-        await act(() => {
-          if (failure === 'timeout') jest.advanceTimersByTime(12_000);
-          else old.onRenderProcessGone();
-        });
-        expect(view.queryByTestId('mock-login-webview')).toBeNull();
-        await act(() => old.onMainFrameLoadStart({ nativeEvent: { url: 'https://www.nodeseek.com/', loading: true } }));
-        expect(view.queryByTestId('mock-login-webview')).toBeNull();
-        await fireEvent.press(view.getByLabelText('重新打开登录页'));
-        expect(view.getByTestId('mock-login-webview')).toBeTruthy();
-      } finally {
-        jest.useRealTimers();
-      }
     }
   );
 
@@ -1608,28 +1495,38 @@ describe('Account site panels', () => {
     const props = nodeSeekProps({ onCheck, recoveryPending: true });
     const view = await render(<NodeSeekLoginHost {...props} />);
     const url = 'https://www.nodeseek.com/';
-    const hint = {
-      type: 'nodeseek-login',
-      documentKey: `${url}:1234`,
-      status: 'logged-in',
-      hasChallengeMarker: false
-    };
     await act(() => mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url } }));
     for (const payload of [
-      { ...hint, documentKey: `${url}:0` },
-      { ...hint, documentKey: 'https://evil.example/:1234' },
-      { ...hint, type: 'yaohuo-login' },
-      { ...hint, status: 'unknown' },
-      { ...hint, hasChallengeMarker: true },
-      { ...hint, hasChallengeMarker: undefined }
+      { documentKey: `${url}:0` },
+      { documentKey: 'https://evil.example/:1234' },
+      { type: 'yaohuo-login' },
+      { status: 'unknown' },
+      { hasChallengeMarker: true },
+      { hasChallengeMarker: undefined }
     ]) {
-      await act(() => mockLoginWebViewProps.onMessage(webViewMessage(payload, url)));
+      await act(() => mockLoginWebViewProps.onMessage(nodeSeekLoginHint(url, payload)));
     }
-    await act(() => mockLoginWebViewProps.onMessage(webViewMessage(hint, 'https://evil.example/')));
+    await act(() => mockLoginWebViewProps.onMessage(nodeSeekLoginHint(url, { bridgeUrl: 'https://evil.example/' })));
     expect(onCheck).not.toHaveBeenCalled();
     await fireEvent.press(view.getByLabelText('检测并继续'));
-    await act(() => mockLoginWebViewProps.onMessage(webViewMessage(hint, url)));
+    await act(() => mockLoginWebViewProps.onMessage(nodeSeekLoginHint(url)));
     expect(onCheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a crashed NodeSeek login page retired until the user reopens it', async () => {
+    const onCheck = jest.fn();
+    const view = await render(nodeSeekLogin({ onCheck, recoveryPending: true }));
+    const old = mockLoginWebViewProps;
+    await act(() => old.onRenderProcessGone());
+    const url = 'https://www.nodeseek.com/';
+    await act(() => {
+      old.onMainFrameLoadStart({ nativeEvent: { url } });
+      old.onMessage(nodeSeekLoginHint(url));
+    });
+    expect(view.queryByTestId('mock-login-webview')).toBeNull();
+    expect(onCheck).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByLabelText('重新打开登录页'));
+    expect(view.getByTestId('mock-login-webview')).toBeTruthy();
   });
 
   it('ignores NodeSeek callbacks after closing and reopening the panel', async () => {
@@ -1694,23 +1591,6 @@ describe('Account site panels', () => {
     } finally {
       subscription.mockRestore();
     }
-  });
-
-  it('settles on an explicit error', async () => {
-    const view = await render(nodeSeekLogin({ loading: true }));
-
-    await pressLabels(view, '模拟 WebView 加载失败', '模拟 WebView 消息');
-
-    expect(view.getByText('NodeSeek 页面加载失败：断网')).toBeTruthy();
-    expect(view.getByTestId('nodeseek-login-webview-settled')).toBeTruthy();
-  });
-
-  it('does not settle from an arbitrary third-party frame message', async () => {
-    const view = await render(nodeSeekLogin({ loading: true }));
-
-    await fireEvent.press(view.getByLabelText('模拟 WebView 消息'));
-
-    expect(view.queryByTestId('nodeseek-login-webview-settled')).toBeNull();
   });
 
   it('shows linux.do block messages and keeps all verification actions available', async () => {

@@ -1,12 +1,14 @@
-export type MediaReferrerPolicy =
-  | 'no-referrer'
-  | 'no-referrer-when-downgrade'
-  | 'origin'
-  | 'origin-when-cross-origin'
-  | 'same-origin'
-  | 'strict-origin'
-  | 'strict-origin-when-cross-origin'
-  | 'unsafe-url';
+const mediaReferrerPolicies = [
+  'no-referrer',
+  'no-referrer-when-downgrade',
+  'origin',
+  'origin-when-cross-origin',
+  'same-origin',
+  'strict-origin',
+  'strict-origin-when-cross-origin',
+  'unsafe-url'
+] as const;
+export type MediaReferrerPolicy = (typeof mediaReferrerPolicies)[number];
 
 export interface MediaReferrerContext {
   documentUrl: string;
@@ -18,16 +20,7 @@ export function normalizeForumImageUrl(value: string) {
   return clean.startsWith('//') ? `https:${clean}` : clean;
 }
 
-const MEDIA_REFERRER_POLICIES = new Set<MediaReferrerPolicy>([
-  'no-referrer',
-  'no-referrer-when-downgrade',
-  'origin',
-  'origin-when-cross-origin',
-  'same-origin',
-  'strict-origin',
-  'strict-origin-when-cross-origin',
-  'unsafe-url'
-]);
+const MEDIA_REFERRER_POLICIES = new Set(mediaReferrerPolicies);
 
 export function normalizeMediaReferrerPolicy(value: unknown): MediaReferrerPolicy | undefined {
   const candidate = String(value || '').toLowerCase() as MediaReferrerPolicy;

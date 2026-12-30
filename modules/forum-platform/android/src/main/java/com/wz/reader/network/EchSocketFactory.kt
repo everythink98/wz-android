@@ -91,6 +91,12 @@ internal class EchSocketFactory(
     if (encrypted == null && requireEch) throw IOException("站点 ECH 配置已失效")
     val tls = encrypted ?: platform.createSocket(socket, host, port, autoClose) as SSLSocket
     if (route != null) {
+      // OkHttp applies the request read timeout to the socket before TLS, then
+      // resets it for HTTP/1 or switches to per-stream timeouts for HTTP/2.
+      // Leave the final peer and any stricter caller deadline untouched.
+      if (DohCallScope.hasAlternativeForFirstPeer(socket.inetAddress) &&
+        (tls.soTimeout == 0 || tls.soTimeout > DOH_CONNECT_TIMEOUT_MS)
+      ) tls.soTimeout = DOH_CONNECT_TIMEOUT_MS
       DohCallScope.recordTlsSocket(tls)
       val required = encrypted != null
       tls.addHandshakeCompletedListener { onHandshake(host, required) }

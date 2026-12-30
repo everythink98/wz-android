@@ -3,8 +3,8 @@ import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { Category } from '@/domain/forum/models';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
-import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import type { RequestReadVerification } from '@/forum/readRecovery';
+import type { AccountCheckAction, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { SearchReadGateway } from '@/sources/readGateway';
 
 export type SearchRouteRuntimeValue = {
@@ -12,12 +12,10 @@ export type SearchRouteRuntimeValue = {
   account: {
     linuxDoVerificationVisible: boolean;
     readGateway: SearchReadGateway;
-    reconcileAccountStatus: (source: SessionSource) => Promise<AccountReconcileResult>;
-    requestNodeSeekVerification: (message: string, recovery?: ReadRecovery) => void;
+    reconcileAccountStatus: (source: SessionSource, action?: AccountCheckAction) => Promise<AccountReconcileResult>;
+    requestReadVerification: RequestReadVerification;
     sessionViewModels: SiteSessionViewModels;
-    showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
     showYaohuoLogin: (message?: string) => void;
-    requestYaohuoVerification: (message: string, recovery: ReadRecovery) => boolean | void;
   };
   catalogCategories: Category[];
   notify: (message: string) => void;

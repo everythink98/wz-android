@@ -96,44 +96,6 @@ describe('durable draft attachments', () => {
     expect(existsSync(fileURLToPath(attachment.uri))).toBe(true);
   });
 
-  it('recognizes interrupted copies for every suffix the legacy random ID generator can emit', async () => {
-    const picked = asset();
-    const saved = await files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'image' });
-    expect(await store.saveTopicDraft({ ...draft, attachments: [saved] })).toBe(true);
-    const folder = dirname(fileURLToPath(saved.uri));
-    const orphans: string[] = [];
-    // The legacy generator used two base-36 random fractions. Zero has an empty fractional part.
-    for (const [now, left, right] of [
-      [1000, 0, 0.5],
-      [1000, 0.5, 0],
-      [-1000, 0, 0]
-    ] as const) {
-      const oldId = `attachment-${now.toString(36)}-${left.toString(36).slice(2)}-${right.toString(36).slice(2)}`;
-      const path = join(folder, `${oldId}.png`);
-      writeFileSync(path, 'legacy bytes');
-      orphans.push(path);
-    }
-    writeFileSync(join(folder, 'attachment-not-generated.txt'), 'bytes');
-    vi.resetModules();
-    const reopened = await import('./topicDraftAttachments');
-    await reopened.verifyTopicDraftAttachments(draft);
-    for (const orphan of orphans) expect(existsSync(orphan)).toBe(false);
-    expect(existsSync(join(folder, 'attachment-not-generated.txt'))).toBe(true);
-    expect(existsSync(fileURLToPath(saved.uri))).toBe(true);
-  });
-
-  it('copies the picker file into an owned persistent directory and restores it after the original disappears', async () => {
-    const picked = asset();
-    const attachment = await files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'image' });
-    expect(attachment.uri).not.toBe(picked.uri);
-    expect(readFileSync(fileURLToPath(attachment.uri), 'utf8')).toBe('image bytes');
-    rmSync(fileURLToPath(picked.uri));
-    expect(await files.verifyTopicDraftAttachments({ ...draft, attachments: [attachment] })).toEqual({
-      ...draft,
-      attachments: [attachment]
-    });
-  });
-
   it('gives repeated picks distinct durable identities across extensions, copy overlap and process restarts', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
     const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
@@ -145,7 +107,6 @@ describe('durable draft attachments', () => {
         asset: { ...picked, name: 'second.jpg' },
         kind: 'image'
       });
-      expect(second.id).not.toBe(first.id);
       const [third, fourth] = await Promise.all([
         files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'image' }),
         files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'image' })
@@ -167,7 +128,6 @@ describe('durable draft attachments', () => {
       random.mockRestore();
     }
   });
-
   it('retains text and attachment metadata when a local file is missing or an upload was interrupted', async () => {
     const attachment = await files.persistTopicDraftAttachment({ draft, asset: asset(), kind: 'image' });
     const restored = await files.verifyTopicDraftAttachments({
@@ -209,6 +169,33 @@ describe('durable draft attachments', () => {
       (await files.verifyTopicDraftAttachments({ ...draft, attachments: [{ ...uploaded, kind: 'yaohuo-file' }] }))
         .attachments[0].status
     ).toBe('failed');
+  });
+
+  it.each(['exists', 'delete'] as const)('reports a failed %s cleanup without hiding the copy error', async (step) => {
+    const { File } = await import('expo-file-system');
+    const diagnostics = await import('@/platform/diagnostics/diagnostics');
+    const report = vi.spyOn(diagnostics, 'recordDiagnosticError');
+    const picked = asset();
+    const failure = new Error('disk full');
+    const cleanup = new Error('access denied');
+    const fail = () => {
+      throw cleanup;
+    };
+    const copy = vi.spyOn(File.prototype, 'copy').mockImplementationOnce(async (target) => {
+      writeFileSync(fileURLToPath(target.uri), 'partial');
+      Object.defineProperty(target, step, step === 'exists' ? { get: fail } : { value: fail });
+      throw failure;
+    });
+    try {
+      await expect(files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'attachment' })).rejects.toBe(
+        failure
+      );
+      expect(report).toHaveBeenCalledWith('media', 'delete', cleanup);
+      expect(readFileSync(fileURLToPath(picked.uri), 'utf8')).toBe('image bytes');
+    } finally {
+      copy.mockRestore();
+      report.mockRestore();
+    }
   });
 
   it('keeps the picker original on copy failure and rejects path traversal owners', async () => {

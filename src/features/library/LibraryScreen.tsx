@@ -16,7 +16,6 @@ import {
   AppState,
   Platform,
   Pressable,
-  ScrollView,
   Text,
   useWindowDimensions,
   View,
@@ -28,14 +27,14 @@ import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ChevronDown, Star, Trash2, type LucideIcon } from 'lucide-react-native';
-import type { FeedSource, Topic, UserProfile, UserReference } from '@/domain/forum/models';
-import { topicKey, type FollowedUserRecord, type TopicRecord } from '@/domain/reader/readerData';
+import type { FeedSource, Topic, UserReference } from '@/domain/forum/models';
+import { topicKey } from '@/domain/forum/entityKeys';
+import type { FollowedUserRow, TopicRecord } from '@/domain/reader/readerData';
 import { type LibraryTab } from '@/domain/forum/feed';
 import type { libraryCategoryFilterItems } from './model/libraryFilters';
 import { formatDateTime, sourceFilterItems, sourceLabel } from '@/domain/forum/presentation';
 import { sourcesInCatalogOrder, type Source } from '@/domain/forum/sourceCatalog';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
-import { type ReaderTheme } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentLoadingPlaceholder';
@@ -51,10 +50,12 @@ import { reportScrollPositionSync } from '@/ui/list/reportScrollPositionSync';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import {
   createLibraryListItems,
+  createLibraryPageProjection,
   libraryDataItemKey,
   libraryDataItemType,
   type LibraryDataItem,
-  type LibraryListItem
+  type LibraryListItem,
+  type LibraryPage
 } from './libraryScreenItems';
 
 const LibraryRail = memo(PillRail);
@@ -86,23 +87,20 @@ function LibraryIconAction({
   icon,
   androidIcon,
   label,
-  tone = 'primary',
+  color,
   filled = false,
   styles,
-  theme,
   onPress
 }: {
   icon: LucideIcon;
   androidIcon?: 'delete';
   label: string;
-  tone?: 'primary' | 'danger' | 'favorite';
+  color: string;
   filled?: boolean;
   styles: LibraryStyles;
-  theme: ReaderTheme;
   onPress: () => void;
 }) {
   const Icon = icon;
-  const color = tone === 'danger' ? theme.danger : tone === 'favorite' ? theme.favorite : theme.primary;
   return (
     <Pressable
       hitSlop={TOUCH_HIT_SLOP}
@@ -206,8 +204,8 @@ export const LibraryScreen = memo(function LibraryScreen({
   categoryItems,
   enabledSources,
   favoriteRecords,
-  followedUsers,
-  historyRecords,
+  followedUsers: userRecords,
+  historyPages,
   loaded,
   loadingMore,
   scrollRef,
@@ -237,18 +235,18 @@ export const LibraryScreen = memo(function LibraryScreen({
   categoryItems: ReturnType<typeof libraryCategoryFilterItems>;
   enabledSources: readonly Source[];
   favoriteRecords: TopicRecord[];
-  followedUsers: FollowedUserRecord[];
-  historyRecords: TopicRecord[];
+  followedUsers: FollowedUserRow[];
+  historyPages: readonly LibraryPage[];
   loaded: boolean;
   loadingMore: boolean;
-  scrollRef?: RefObject<FlashListRef<FollowedUserRecord | LibraryListItem> | null>;
+  scrollRef?: RefObject<FlashListRef<FollowedUserRow | LibraryListItem> | null>;
   topicStateIndex: TopicListItemStateSource;
   onClearHistory: () => void;
   onManageContentSources: () => void;
   onOpenTopic: (topic: Topic) => void;
   onOpenUser: (user: UserReference) => void;
   onRemove: (topic: Topic, section: 'favorites' | 'history') => void;
-  onRemoveUser: (user: UserProfile) => void;
+  onRemoveUser: (record: FollowedUserRow) => void;
   onTabChange: (tab: LibraryTab) => void;
 }) {
   const { styles, theme } = useReaderThemeStyles(createLibraryStyles);
@@ -259,9 +257,9 @@ export const LibraryScreen = memo(function LibraryScreen({
     if (!active)
       setMountedTabs((current) => (current.length === 1 && current[0] === libraryTab ? current : [libraryTab]));
   }, [active, libraryTab]);
-  const favoriteListRef = useRef<FlashListRef<FollowedUserRecord | LibraryListItem> | null>(null);
-  const historyListRef = useRef<FlashListRef<FollowedUserRecord | LibraryListItem> | null>(null);
-  const userListRef = useRef<FlashListRef<FollowedUserRecord | LibraryListItem> | null>(null);
+  const favoriteListRef = useRef<FlashListRef<FollowedUserRow | LibraryListItem> | null>(null);
+  const historyListRef = useRef<FlashListRef<FollowedUserRow | LibraryListItem> | null>(null);
+  const userListRef = useRef<FlashListRef<FollowedUserRow | LibraryListItem> | null>(null);
   const favoriteCategoryMenuTriggerRef = useRef<ViewInstance>(null);
   const historyCategoryMenuTriggerRef = useRef<ViewInstance>(null);
   const categoryMenuRequestRef = useRef(0);
@@ -271,7 +269,6 @@ export const LibraryScreen = memo(function LibraryScreen({
   } | null>(null);
   const enabledMembershipKey = sourcesInCatalogOrder(enabledSources).join('|');
   const sourceItems = useMemo(() => sourceFilterItems(enabledSources), [enabledSources]);
-  const userRecords = followedUsers;
   const categoryLabel =
     categoryItems.find((item) => item.value === categoryFilter)?.label || categoryItems[0]?.label || '全部';
   const [localDay, setLocalDay] = useState(() => new Date().setHours(0, 0, 0, 0));
@@ -297,9 +294,10 @@ export const LibraryScreen = memo(function LibraryScreen({
     () => createLibraryListItems(favoriteRecords, new Date(localDay)),
     [favoriteRecords, localDay]
   );
-  const historyListItems = useMemo<LibraryListItem[]>(
-    () => createLibraryListItems(historyRecords, new Date(localDay)),
-    [historyRecords, localDay]
+  const projectHistory = useMemo(() => createLibraryPageProjection(), []);
+  const historyListItems = useMemo(
+    () => projectHistory(historyPages, localDay),
+    [historyPages, localDay, projectHistory]
   );
   const positionScope = `${enabledMembershipKey}:${sourceFilter}:${categoryFilter}`;
   const [historyAnchor, setHistoryAnchor] = useState<{ key: string; scope: string }>();
@@ -385,6 +383,10 @@ export const LibraryScreen = memo(function LibraryScreen({
         const minWidth = Math.min(180, end - start);
         const left = Math.max(start, Math.min(x, end - minWidth));
         const verticalPosition = verticalPopupPosition(y, height, windowHeight);
+        const availableHeight =
+          verticalPosition.bottom !== undefined
+            ? windowHeight - verticalPosition.bottom - safeTop
+            : windowHeight - verticalPosition.top - safeBottom;
         setCategoryMenu({
           tab,
           placement: {
@@ -393,10 +395,7 @@ export const LibraryScreen = memo(function LibraryScreen({
             minWidth,
             maxWidth: end - left,
             ...verticalPosition,
-            maxHeight: Math.max(
-              160,
-              'bottom' in verticalPosition ? y - safeTop - margin : windowHeight - y - height - safeBottom - margin
-            )
+            maxHeight: Math.max(0, availableHeight - margin)
           }
         });
       });
@@ -445,8 +444,8 @@ export const LibraryScreen = memo(function LibraryScreen({
   const removeHistory = useLatestCallback((topic: Topic) => {
     if (libraryTab === 'history') onRemove(topic, 'history');
   });
-  const removeUser = useLatestCallback((user: UserProfile) => {
-    if (libraryTab === 'users') onRemoveUser(user);
+  const removeUser = useLatestCallback((record: FollowedUserRow) => {
+    if (libraryTab === 'users') onRemoveUser(record);
   });
   const renderFavoriteTrailingAction = useCallback(
     (topic: Topic) => (
@@ -454,13 +453,12 @@ export const LibraryScreen = memo(function LibraryScreen({
         filled
         icon={Star}
         label="取消收藏"
-        tone="favorite"
+        color={theme.favorite}
         styles={styles}
-        theme={theme}
         onPress={() => confirmRemoveFavorite(topic)}
       />
     ),
-    [confirmRemoveFavorite, styles, theme]
+    [confirmRemoveFavorite, styles, theme.favorite]
   );
   const renderHistoryTrailingAction = useCallback(
     (topic: Topic) => (
@@ -468,13 +466,12 @@ export const LibraryScreen = memo(function LibraryScreen({
         icon={Trash2}
         androidIcon="delete"
         label="删除"
-        tone="danger"
+        color={theme.danger}
         styles={styles}
-        theme={theme}
         onPress={() => removeHistory(topic)}
       />
     ),
-    [removeHistory, styles, theme]
+    [removeHistory, styles, theme.danger]
   );
   const renderTopicItem = useCallback(
     (item: LibraryListItem, tab: 'favorites' | 'history') => {
@@ -512,7 +509,7 @@ export const LibraryScreen = memo(function LibraryScreen({
     if (isCurrentVisit?.() !== false) onOpenUser(user);
   });
   const renderUserItem = useCallback(
-    ({ index, item }: { index: number; item: FollowedUserRecord }) => (
+    ({ index, item }: { index: number; item: FollowedUserRow }) => (
       <View style={styles.libraryUserRow}>
         <Pressable
           testID={index === 0 ? 'library-user-first' : undefined}
@@ -541,7 +538,7 @@ export const LibraryScreen = memo(function LibraryScreen({
           </View>
         </Pressable>
         <View style={styles.libraryUserAction}>
-          <LibraryRowAction label="取消关注" styles={styles} onPress={() => removeUser(item.user)} />
+          <LibraryRowAction label="取消关注" styles={styles} onPress={() => removeUser(item)} />
         </View>
       </View>
     ),
@@ -625,21 +622,20 @@ export const LibraryScreen = memo(function LibraryScreen({
                   <PopupMenu
                     accessibilityLabel="关闭分类菜单"
                     placementStyle={categoryMenu.placement}
+                    scrollable
                     visible
                     onRequestClose={closeCategoryMenu}
                   >
-                    <ScrollView overScrollMode="never">
-                      {categoryItems.map((item, index) => (
-                        <PopupMenuItem
-                          key={item.value}
-                          compact
-                          label={item.label}
-                          last={index === categoryItems.length - 1}
-                          selected={item.value === categoryFilter}
-                          onPress={() => selectCategory(item.value)}
-                        />
-                      ))}
-                    </ScrollView>
+                    {categoryItems.map((item, index) => (
+                      <PopupMenuItem
+                        key={item.value}
+                        compact
+                        label={item.label}
+                        last={index === categoryItems.length - 1}
+                        selected={item.value === categoryFilter}
+                        onPress={() => selectCategory(item.value)}
+                      />
+                    ))}
                   </PopupMenu>
                 ) : null}
               </View>
@@ -673,7 +669,7 @@ export const LibraryScreen = memo(function LibraryScreen({
   const userHeader = useMemo(() => renderHeader('users'), [renderHeader]);
 
   const renderEmpty = useCallback(
-    (viewportTab: LibraryTab, recordCount: number) => {
+    (viewportTab: LibraryTab) => {
       if (!loaded && !error) {
         // The highlight would mount a second skeleton while the local collection is loading.
         return viewportTab === 'users' ? (
@@ -695,7 +691,7 @@ export const LibraryScreen = memo(function LibraryScreen({
       return (
         <View
           style={styles.libraryEmpty}
-          testID={loaded && viewportTab === 'favorites' && !recordCount ? 'library-favorites-empty' : undefined}
+          testID={loaded && viewportTab === 'favorites' ? 'library-favorites-empty' : undefined}
         >
           {error ? (
             <RecoverableEmptyState message="本机资料加载失败" actionLabel="重试" onAction={onRetry} />
@@ -730,15 +726,9 @@ export const LibraryScreen = memo(function LibraryScreen({
       styles
     ]
   );
-  const favoriteEmpty = useMemo(
-    () => renderEmpty('favorites', favoriteListItems.length),
-    [favoriteListItems.length, renderEmpty]
-  );
-  const historyEmpty = useMemo(
-    () => renderEmpty('history', historyListItems.length),
-    [historyListItems.length, renderEmpty]
-  );
-  const userEmpty = useMemo(() => renderEmpty('users', userRecords.length), [renderEmpty, userRecords.length]);
+  const favoriteEmpty = useMemo(() => renderEmpty('favorites'), [renderEmpty]);
+  const historyEmpty = useMemo(() => renderEmpty('history'), [renderEmpty]);
+  const userEmpty = useMemo(() => renderEmpty('users'), [renderEmpty]);
   const populatedListFooter = loadingMore ? (
     <LoadingState compact text="加载更多中" />
   ) : error ? (
@@ -793,10 +783,10 @@ export const LibraryScreen = memo(function LibraryScreen({
           }
           renderItem={
             viewportTab === 'favorites'
-              ? (renderFavoriteItem as ListRenderItem<FollowedUserRecord | LibraryListItem>)
+              ? (renderFavoriteItem as ListRenderItem<FollowedUserRow | LibraryListItem>)
               : viewportTab === 'history'
-                ? (renderHistoryItem as ListRenderItem<FollowedUserRecord | LibraryListItem>)
-                : (renderUserItem as ListRenderItem<FollowedUserRecord | LibraryListItem>)
+                ? (renderHistoryItem as ListRenderItem<FollowedUserRow | LibraryListItem>)
+                : (renderUserItem as ListRenderItem<FollowedUserRow | LibraryListItem>)
           }
           styles={styles}
           tab={viewportTab}

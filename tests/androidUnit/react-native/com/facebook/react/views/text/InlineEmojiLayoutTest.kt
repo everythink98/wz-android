@@ -86,9 +86,12 @@ class InlineEmojiLayoutTest {
         }.`when`(compat).process(Mockito.any())
         Mockito.doAnswer {
           val text = it.getArgument<CharSequence>(0)
+          val start = it.getArgument<Int>(1)
+          val limit = it.getArgument<Int>(2)
+          require(start in 0..limit && limit <= text.length)
           if (text is Spannable) {
-            var index = text.indexOf(emoji)
-            while (index >= 0) {
+            var index = text.indexOf(emoji, start)
+            while (index >= 0 && index + emoji.length <= limit) {
               val end = index + emoji.length
               if (text.getSpans(index, end, SquareEmoji::class.java).isEmpty()) {
                 text.setSpan(SquareEmoji(), index, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)

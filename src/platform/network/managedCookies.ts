@@ -5,6 +5,8 @@ import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 
 type ManagedLoginCookieSource = 'linuxdo' | 'nodeseek' | 'yaohuo';
 
+export const nodeSeekLoginCookies: readonly string[] = ['session', 'connect.sid', 'sid'];
+
 type CookieBarrierReason =
   'startup' | 'source-change' | 'surface-open' | 'surface-close' | 'identity-change' | 'explicit-clear';
 
@@ -107,6 +109,60 @@ export async function readManagedCookieHeader(
   } catch (error) {
     return { status: 'error', message: errorMessage(error) };
   }
+}
+
+// Only compare the login fields observed by the account probe. The native
+// CookieManager remains responsible for selecting and sending cookies.
+function loginFields(source: ManagedLoginCookieSource, result: ManagedCookieReadResult) {
+  if (result.status !== 'ok') return;
+  const names = source === 'nodeseek' ? nodeSeekLoginCookies : source === 'linuxdo' ? ['_t'] : ['sidyaohuo', 'sidwww'];
+  const fields = new Map<string, string>();
+  for (const part of result.header.split(';')) {
+    const separator = part.indexOf('=');
+    if (separator < 1) continue;
+    const key = part.slice(0, separator).trim();
+    const name = source === 'yaohuo' ? key.toLowerCase() : key;
+    if (!names.includes(name)) continue;
+    const value = part.slice(separator + 1).trim();
+    if (!value || (source === 'yaohuo' && value === '-2')) continue;
+    if (fields.has(name) && (source !== 'yaohuo' || fields.get(name) !== value)) return;
+    fields.set(name, value);
+  }
+  if (fields.size) return fields;
+}
+
+// A first-page read can have a different path from the account probe.
+// Only a short-lived equality check leaves this module. Nothing is persisted.
+export function observeManagedLogin(
+  read: (url: string) => Promise<ManagedCookieReadResult>,
+  source: ManagedLoginCookieSource
+) {
+  const observation = Promise.withResolvers<((actualUrl?: string) => Promise<boolean>) | undefined>();
+  function matcher(url: string, original: Map<string, string>) {
+    return async (actualUrl = url) => {
+      try {
+        const target = new URL(actualUrl);
+        if (target.protocol !== 'https:' || target.origin !== new URL(url).origin || target.username || target.password)
+          return false;
+        const current = loginFields(source, await read(actualUrl));
+        if (!current || current.size !== original.size) return false;
+        for (const [name, value] of original) if (current.get(name) !== value) return false;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+  }
+  return {
+    async read(url: string) {
+      const result = await read(url);
+      const original = loginFields(source, result);
+      observation.resolve(original && matcher(url, original));
+      return result;
+    },
+    ready: observation.promise,
+    finish: () => observation.resolve(undefined)
+  };
 }
 
 export async function clearManagedLoginCookies(

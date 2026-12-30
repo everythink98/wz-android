@@ -10,8 +10,8 @@ export type LinuxDoAiSearchState = {
   message?: string;
 };
 
-export function mergeLinuxDoAiTopics(standardTopics: Topic[], aiTopics: Topic[], enabled: boolean) {
-  if (!enabled || !aiTopics.length) return standardTopics;
+export function mergeLinuxDoAiTopics(standardTopics: Topic[], aiTopics: Topic[]) {
+  if (!aiTopics.length) return standardTopics;
   // Only the short AI list needs an index. Consume each unmatched ID on its first appearance.
   const pending: Partial<Record<Topic['source'], Set<string>>> = Object.create(null);
   aiTopics.forEach(({ source, id }) => (pending[source] ??= new Set<string>()).add(String(id)));

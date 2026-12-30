@@ -1,5 +1,6 @@
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import { normalizeStoreId } from '@/domain/store/store';
+import { STORE_MAX_QUANTITY } from '@/domain/store/commerce';
 import type { StoreProduct, StorePurchaseLimit, StoreComment, StorePage } from '@/domain/store/catalog';
 import * as read from './storeFields';
 
@@ -32,7 +33,7 @@ function purchaseLimit(row: Record<string, unknown>, shared: boolean): StorePurc
 // The inventory of independent CDKs can be finite even when the seller's raw stock is -1.
 function quantityLimit(stock: number | undefined, limit: StorePurchaseLimit | undefined) {
   if (stock === undefined || !limit) return;
-  const available = stock === -1 ? 5000 : Math.min(stock, 5000);
+  const available = stock === -1 ? STORE_MAX_QUANTITY : Math.min(stock, STORE_MAX_QUANTITY);
   if (limit.mode === 'none' || limit.bypassed) return available;
   if (limit.mode === 'per_order') return Math.min(available, limit.quantity);
   if (limit.reached) return 0;

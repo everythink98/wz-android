@@ -1,6 +1,5 @@
 import type { SearchSort } from './feed';
-import type { Category, SearchTopic, Source } from './models';
-import { sourceCatalog } from './sourceCatalog';
+import type { Category, SearchResponse, SearchTopic, Source } from './models';
 
 type SearchTimeRange = 'all' | 'day' | 'week' | 'month' | 'year';
 type SearchTextScope = 'all' | 'title';
@@ -13,7 +12,7 @@ type DiscourseSearchStatus =
 type DiscourseDateRelation = 'before' | 'after';
 type NodeSeekSearchSort = 'replyTime' | 'postTime';
 
-export type V2exSearchFilter = {
+type V2exSearchFilter = {
   source: 'v2ex';
   sort: SearchSort;
   timeRange: SearchTimeRange;
@@ -58,16 +57,16 @@ type YaohuoSearchFilter = {
 };
 
 export type SourceSearchFilter = V2exSearchFilter | DiscourseSearchFilter | NodeSeekSearchFilter | YaohuoSearchFilter;
+export type V2exRequestFilter = V2exSearchFilter & { createdSince?: number };
+export type SearchRequestFilter = Exclude<SourceSearchFilter, V2exSearchFilter> | V2exRequestFilter;
 
 export type SearchFilterState = {
   [Site in Source]: Extract<SourceSearchFilter, { source: Site }>;
 };
 
-const defaultsByKind: {
-  [Site in Source as (typeof sourceCatalog)[Site]['searchFilter']]: SearchFilterState[Site];
-} = {
+export const DEFAULT_SEARCH_FILTERS: SearchFilterState = {
   v2ex: { source: 'v2ex', sort: 'time', timeRange: 'all', node: '', username: '', operator: 'or' },
-  discourse: {
+  linuxdo: {
     source: 'linuxdo',
     scope: 'all',
     category: '',
@@ -89,10 +88,6 @@ const defaultsByKind: {
   nodeseek: { source: 'nodeseek', category: '', sort: 'postTime' },
   yaohuo: { source: 'yaohuo', category: '0' }
 };
-
-export const DEFAULT_SEARCH_FILTERS = Object.fromEntries(
-  (Object.keys(sourceCatalog) as Source[]).map((source) => [source, defaultsByKind[sourceCatalog[source].searchFilter]])
-) as SearchFilterState;
 
 export const searchTimeRangeItems: { value: SearchTimeRange; label: string }[] = [
   { value: 'all', label: '不限时间' },
@@ -165,11 +160,6 @@ function categoryLabel(categories: Category[], source: Source, id: string) {
   return categoryForFilter(categories, source, id)?.name || id.trim();
 }
 
-function discourseCategoryToken(categories: Category[], source: 'linuxdo', id: string) {
-  const category = categoryForFilter(categories, source, id);
-  return (category?.id || id).trim();
-}
-
 function cleanDiscourseTags(tags: string[]) {
   return [...new Set(tags.map((tag) => tag.trim().replace(/^#+/, '')).filter(Boolean))];
 }
@@ -181,6 +171,24 @@ function validSearchDate(value: string) {
   }
   const date = new Date(`${clean}T00:00:00.000Z`);
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === clean;
+}
+
+// The draft keeps its relative range. A submitted request and its cache key share
+// the exact date (Discourse) or epoch second (SOV2EX) across every page and retry.
+export function snapshotSearchFilter(filter: SourceSearchFilter): SearchRequestFilter {
+  if (filter.source === 'linuxdo') {
+    const snapshot = { ...filter, tags: [...filter.tags], visited: [...filter.visited] };
+    if (filter.timeRange !== 'all' && !validSearchDate(filter.date)) {
+      snapshot.date = searchTimeRangeStartDate(filter.timeRange);
+      snapshot.dateRelation = 'after';
+      snapshot.timeRange = 'all';
+    }
+    return snapshot;
+  }
+  if (filter.source === 'v2ex' && filter.timeRange !== 'all') {
+    return { ...filter, createdSince: searchTimeRangeStartEpoch(filter.timeRange) };
+  }
+  return { ...filter };
 }
 
 function validRangeValue(value: number | null) {
@@ -223,12 +231,12 @@ export function discourseSearchFilterError(filter: DiscourseSearchFilter): Disco
   return null;
 }
 
-export function buildDiscourseSearchQuery(query: string, filter: DiscourseSearchFilter, categories: Category[]) {
+export function buildDiscourseSearchQuery(query: string, filter: DiscourseSearchFilter) {
   const parts = [query.trim()];
   if (filter.scope === 'title') {
     parts.push('in:title');
   }
-  const category = discourseCategoryToken(categories, filter.source, filter.category);
+  const category = filter.category.trim();
   if (category) {
     parts.push(`category:${category}`);
   }
@@ -349,7 +357,7 @@ export function searchFilterSummary(
   if (source === 'yaohuo' && filter.source === 'yaohuo' && filter.category.trim() && filter.category !== '0') {
     parts.push(categoryLabel(categories, 'yaohuo', filter.category));
   }
-  return parts.length ? parts.join(' · ') : '默认';
+  return parts.join(' · ');
 }
 
 function titleSearchTerms(query: string) {
@@ -359,19 +367,25 @@ function titleSearchTerms(query: string) {
     .map((term) => term.replace(/^"|"$/g, '').toLowerCase());
 }
 
-export function parseSearchExpression(query: string) {
+export function parseSearchExpression(query: string, discourse?: DiscourseSearchFilter) {
   const exclude: string[] = [];
-  if (!query.includes('-')) return { query, adapterQuery: query, exclude };
-
-  const include: string[] = [];
-  for (const part of query.trim().split(/\s+/)) {
-    if (part.startsWith('-') && part.length > 1) exclude.push(part.slice(1).toLowerCase());
-    else include.push(part);
+  let adapterQuery = query;
+  if (query.includes('-')) {
+    const include: string[] = [];
+    for (const part of query.trim().split(/\s+/)) {
+      if (part.startsWith('-') && part.length > 1) exclude.push(part.slice(1).toLowerCase());
+      else include.push(part);
+    }
+    if (exclude.length) adapterQuery = include.join(' ');
   }
-  return { query, adapterQuery: exclude.length ? include.join(' ') : query, exclude };
+  if (discourse && adapterQuery) adapterQuery = buildDiscourseSearchQuery(adapterQuery, discourse);
+  return { query, adapterQuery, exclude };
 }
 
-export type SearchExpression = ReturnType<typeof parseSearchExpression>;
+type SearchExpression = ReturnType<typeof parseSearchExpression>;
+
+/** An explicit exclusion supersedes an older match. A missing or malformed hit does not. */
+export type FilteredSearchResponse = SearchResponse & { excludedIds?: string[] };
 
 export function filterSearchResponseItems(
   items: SearchTopic[],
@@ -382,6 +396,7 @@ export function filterSearchResponseItems(
   const category = filter?.source === 'nodeseek' || filter?.source === 'yaohuo' ? filter.category : '';
   const matchCategory = category.trim() && category !== '0';
   let missingTitleCount = 0;
+  const excludedIds: string[] = [];
   const matches = items.filter((item) => {
     if (!item.title.trim()) {
       missingTitleCount++;
@@ -396,7 +411,12 @@ export function filterSearchResponseItems(
     const account = item.source === 'linuxdo' ? item.authorId || '' : '';
     const text =
       `${item.title} ${item.excerpt || ''} ${item.author || ''} ${item.category || ''} ${account}`.toLowerCase();
-    return exclude.every((term) => !text.includes(term));
+    if (!exclude.some((term) => text.includes(term))) return true;
+    excludedIds.push(item.id);
+    return false;
   });
-  return { items: matches, missingTitleCount };
+  if (missingTitleCount && missingTitleCount === items.length) {
+    throw Object.assign(new Error('搜索结果缺少标题'), { reason: 'parse_empty' });
+  }
+  return { items: matches, missingTitleCount, excludedIds };
 }

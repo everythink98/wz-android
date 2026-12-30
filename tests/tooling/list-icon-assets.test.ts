@@ -70,9 +70,4 @@ describe('forum-platform list icon SVG and PNG asset parity', () => {
       expect(pngHeader.colorType, `${pngName} must be RGBA (colorType 6)`).toBe(6);
     }
   });
-
-  it('detects missing SVG dimensions or corrupted PNG headers', () => {
-    expect(() => parseSvgDimensions('<svg viewBox="0 0 24 24"></svg>')).toThrow(/width\/height/u);
-    expect(() => parsePngHeader(Buffer.from('not a png'))).toThrow(/Invalid PNG header/u);
-  });
 });

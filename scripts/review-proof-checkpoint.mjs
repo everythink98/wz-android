@@ -1,4 +1,6 @@
 import { readInstalledDeviceApk } from './device-apk-install.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
+import { runProofCleanup } from './proof-cleanup.mjs';
 import { sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -60,10 +62,10 @@ function validFileModes(paths, fileHashes, modes) {
     )
   );
 }
-function readModes(device, files) {
-  const paths = Object.keys(files);
+function readModes(device, fileHashes) {
+  const paths = Object.keys(fileHashes);
   const modes = Object.fromEntries(paths.map((file) => [file, device.mode(file)]));
-  if (!validFileModes(paths, hashes(files), modes)) throw new Error('Checkpoint file modes are missing or invalid');
+  if (!validFileModes(paths, fileHashes, modes)) throw new Error('Checkpoint file modes are missing or invalid');
   return modes;
 }
 function assertIdentity(actual, expected) {
@@ -230,9 +232,8 @@ function restore(directory, device, manifest) {
   assertIdentity(device.identity(), manifest.identity);
   device.stop();
   assertIdentity(device.identity(), manifest.identity);
-  const currentFiles = readFiles(device, paths);
-  const current = hashes(currentFiles);
-  const currentModes = readModes(device, currentFiles);
+  const current = hashes(readFiles(device, paths));
+  const currentModes = readModes(device, current);
   const originals = {};
   for (const file of paths) {
     if (
@@ -250,9 +251,10 @@ function restore(directory, device, manifest) {
     else device.write(file, originals[file], manifest.baselineModes[file]);
   }
   const restored = readFiles(device, paths);
+  const restoredHashes = hashes(restored);
   if (
-    !isDeepStrictEqual(hashes(restored), manifest.baseline) ||
-    !isDeepStrictEqual(readModes(device, restored), manifest.baselineModes) ||
+    !isDeepStrictEqual(restoredHashes, manifest.baseline) ||
+    !isDeepStrictEqual(readModes(device, restoredHashes), manifest.baselineModes) ||
     logicalSnapshot(directory, restored, paths) !== manifest.logicalHash
   )
     throw new Error('Checkpoint readback differs from baseline');
@@ -296,14 +298,15 @@ export async function withProofCheckpoint({
       assertIdentity(device.identity(), previousIdentity);
       const paths = privateStorage ? PRIVATE_PROOF_DATABASE_FILES : PROOF_DATABASE_FILES;
       const originals = readFiles(device, paths);
-      const baselineModes = readModes(device, originals);
+      const baseline = hashes(originals);
+      const baselineModes = readModes(device, baseline);
       const logicalHash = logicalSnapshot(directory, originals, paths);
       const manifest = {
         version: privateStorage ? 4 : 3,
         token: randomUUID(),
         identity: previousIdentity,
         phase: 'running',
-        baseline: hashes(originals),
+        baseline,
         baselineModes,
         logicalHash
       };
@@ -318,22 +321,20 @@ export async function withProofCheckpoint({
       saveManifest(directory, manifest);
       const business = await captureProofOutcome(async () => {
         // An overlay install can start the app. Its writes belong to the proof, too.
-        await prepare();
-        const installed = device.identity();
-        assertIdentity(installed, { ...previousIdentity, apkSha256: installed.apkSha256 });
-        manifest.identity = installed;
+        const prepared = await prepare();
+        manifest.identity = { ...previousIdentity, apkSha256: prepared?.apkSha256 ?? previousIdentity.apkSha256 };
+        assertIdentity(device.identity(), manifest.identity);
         saveManifest(directory, manifest);
         device.stop();
-        assertIdentity(device.identity(), installed);
+        assertIdentity(device.identity(), manifest.identity);
         return run();
       });
       const restoration = await captureProofOutcome(() => {
         assertIdentity(device.identity(), manifest.identity);
         device.stop();
         assertIdentity(device.identity(), manifest.identity);
-        const restoreFromFiles = readFiles(device, paths);
-        manifest.restoreFrom = hashes(restoreFromFiles);
-        manifest.restoreFromModes = readModes(device, restoreFromFiles);
+        manifest.restoreFrom = hashes(readFiles(device, paths));
+        manifest.restoreFromModes = readModes(device, manifest.restoreFrom);
         manifest.phase = 'restoring';
         saveManifest(directory, manifest);
         return restore(directory, device, manifest);
@@ -358,8 +359,10 @@ export async function withProofCheckpoint({
 
 // ADB transport is shared by storage acceptance and the deterministic Gallery runner.
 export function proofDeviceForSerial(serial, api = 35) {
+  const env = unsignedReleaseChildEnv(process.env, {});
   const adb = (...args) =>
     execFileSync('adb', ['-s', serial, ...args], {
+      env,
       encoding: 'utf8',
       timeout: 60000,
       stdio: ['ignore', 'pipe', 'pipe']
@@ -434,6 +437,7 @@ export function proofDeviceForSerial(serial, api = 35) {
     read: (file) => {
       if (!fileExists(file)) return null;
       return execFileSync('adb', ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', file], {
+        env,
         timeout: 60000,
         maxBuffer: 128 * 1024 * 1024
       });
@@ -459,19 +463,14 @@ export function proofDeviceForSerial(serial, api = 35) {
       } catch (error) {
         errors.push(error);
       }
-      try {
-        adb('shell', 'rm', '-f', remote);
-      } catch (error) {
-        errors.push(error);
-      }
-      try {
-        rmSync(scratch, { recursive: true, force: true });
-      } catch (error) {
-        errors.push(error);
-      }
-      if (errors.length === 1) throw errors[0];
-      if (errors.length > 1) throw new AggregateError(errors, 'Checkpoint transfer and cleanup failed');
+      runProofCleanup(
+        undefined,
+        'Checkpoint transfer and cleanup failed',
+        [() => adb('shell', 'rm', '-f', remote), () => rmSync(scratch, { recursive: true, force: true })],
+        errors
+      );
       const staged = execFileSync('adb', ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', `${file}.wz-proof-restore`], {
+        env,
         timeout: 60000,
         maxBuffer: 128 * 1024 * 1024
       });

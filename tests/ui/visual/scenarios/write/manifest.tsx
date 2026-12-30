@@ -103,7 +103,6 @@ function ComposerScenario({
       onLoadLinuxDoPollCapabilities={loadEmptyLinuxDoPollCapabilities}
       onLoadLinuxDoTemplates={loadEmptyLinuxDoTemplates}
       onReplyComposerOpenChange={noop}
-      onReplyContentChange={noop}
       onReplyFaceChange={noop}
       onReplyNotifyAuthorChange={noop}
       onReplySnapshot={noop}

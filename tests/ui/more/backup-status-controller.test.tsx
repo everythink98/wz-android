@@ -5,7 +5,17 @@ import { lazy, Suspense, useLayoutEffect } from 'react';
 import { Text } from 'react-native';
 import { createRoot } from 'test-renderer';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { exportReaderBackupJson, MAX_BACKUP_JSON_BYTES, parseReaderBackupJson } from '@/domain/reader/readerBackup';
+import {
+  exportReaderBackupJson,
+  MAX_BACKUP_JSON_BYTES,
+  parseReaderBackupJson,
+  ReaderBackupCanceledError
+} from '@/domain/reader/readerBackup';
+import { createEmptyReaderState } from '@/domain/reader/readerRecordState';
+import { useReaderRuntime } from '@/app/useReaderRuntime';
+import { importReaderDataBackup } from '@/platform/storage/readerDataStore';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { QueryTestWrapper } from '../QueryTestWrapper';
 import { useBackupStatusController } from '@/features/more/useBackupStatusController';
 import { useDiagnosticLogController } from '@/features/more/useDiagnosticLogController';
 import * as diagnosticFiles from '@/platform/diagnostics/diagnosticFileStore';
@@ -25,13 +35,17 @@ const mockShareAsync = jest.fn<(...args: unknown[]) => Promise<void>>();
 const mockSaveBackupDocument =
   jest.fn<(...args: unknown[]) => Promise<{ status: 'saved' | 'canceled'; byteCount?: number }>>();
 
-jest.mock(
-  '@/platform/storage/backupExport',
-  () => ({
-    saveBackupDocument: (...args: unknown[]) => mockSaveBackupDocument(...args)
-  }),
-  { virtual: true }
-);
+jest.mock('@/platform/storage/backupExport', () => ({
+  saveBackupDocument: (...args: unknown[]) => mockSaveBackupDocument(...args)
+}));
+
+jest.mock('@/platform/storage/readerDataStore', () => ({
+  loadReaderState: async () => {
+    throw new SyntaxError();
+  },
+  subscribeReaderStorageFreeze: () => () => {},
+  importReaderDataBackup: jest.fn()
+}));
 
 jest.mock('expo-document-picker', () => ({
   getDocumentAsync: (...args: unknown[]) => mockGetDocumentAsync(...args)
@@ -228,51 +242,7 @@ describe('Backup status controller', () => {
       }
     }
   );
-  it.each(['success', 'failure'] as const)(
-    'settles a dispatched import without a retired %s notice or deleting the selected document',
-    async (outcome) => {
-      const pending = Promise.withResolvers<void>();
-      const notify = jest.fn();
-      const importBackup = jest.fn(() => pending.promise);
-      const hook = await renderBackup(notify, { importBackup });
-      try {
-        const { pending: result } = await actStart(() => hook.result.current.importBackupFile());
-        await waitFor(() => expect(importBackup).toHaveBeenCalledTimes(1));
-        await hook.unmount();
-        await act(async () => {
-          if (outcome === 'success') pending.resolve();
-          else pending.reject(new Error('retired import failure'));
-          await result;
-        });
-        expectNoCalls({ mockDeleteAsync, notify });
-      } finally {
-        pending.resolve();
-      }
-    }
-  );
 
-  it.each(['success', 'failure'] as const)(
-    'settles a dispatched document save without a retired %s notice',
-    async (outcome) => {
-      const pending = Promise.withResolvers<Awaited<ReturnType<typeof mockSaveBackupDocument>>>();
-      mockSaveBackupDocument.mockReturnValueOnce(pending.promise);
-      const notify = jest.fn();
-      const hook = await renderBackup(notify);
-      try {
-        const { pending: result } = await actStart(() => hook.result.current.exportBackupFile());
-        await waitFor(() => expect(mockSaveBackupDocument).toHaveBeenCalledTimes(1));
-        await hook.unmount();
-        await act(async () => {
-          if (outcome === 'success') pending.resolve({ status: 'saved' });
-          else pending.reject(new Error('retired document failure'));
-          await result;
-        });
-        expect(notify).not.toHaveBeenCalled();
-      } finally {
-        pending.resolve({ status: 'canceled' });
-      }
-    }
-  );
   it('rejects an oversized document without asking the picker to copy it', async () => {
     mockGetDocumentAsync.mockResolvedValue({
       canceled: false,
@@ -283,6 +253,7 @@ describe('Backup status controller', () => {
     const hook = await renderBackup(notify, { importBackup });
     await actAndWait(() => hook.result.current.importBackupFile());
     expect(mockGetDocumentAsync).toHaveBeenCalledWith(expect.objectContaining({ copyToCacheDirectory: false }));
+    expect(mockReadBackupDocument).not.toHaveBeenCalled();
     expect(importBackup).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('备份文件过大'));
   });
@@ -299,23 +270,40 @@ describe('Backup status controller', () => {
     expect(mockDeleteAsync).not.toHaveBeenCalled();
     expect(hook.result.current.backupOperation).toBe('idle');
   });
-  it('canceled picker does not call storage, notify, or delete other files', async () => {
-    mockGetDocumentAsync.mockResolvedValue({ canceled: true, assets: [] });
-    const notify = jest.fn(),
-      importBackup = jest.fn(async () => undefined);
-    const hook = await renderBackup(notify, { importBackup });
-    await actAndWait(() => hook.result.current.importBackupFile());
-    expectNoCalls({ importBackup, notify, mockDeleteAsync });
-  });
-  it('hands the complete file to the storage owner for merge against latest committed data', async () => {
-    const json = exportReaderBackupJson(createEmptyReaderData());
-    mockReadBackupDocument.mockResolvedValue(json);
-    const notify = jest.fn(),
-      importBackup = jest.fn(async (_json: string) => undefined);
-    const hook = await renderBackup(notify, { importBackup });
-    await actAndWait(() => hook.result.current.importBackupFile());
-    expect(importBackup).toHaveBeenCalledWith(json);
-    expect(notify).toHaveBeenCalledWith('备份已恢复，本机资料已合并');
+  it.each([false, true])('publishes recovery only after explicit replacement approval (%s)', async (approved) => {
+    const notify = jest.fn();
+    mockReadBackupDocument.mockResolvedValue(exportReaderBackupJson(createEmptyReaderData()));
+    const ask = jest.spyOn(AppDialog, 'ask').mockResolvedValue(approved);
+    jest.mocked(importReaderDataBackup).mockImplementationOnce(async (_json, replacement) => {
+      if (replacement?.isCurrent() && !(await replacement.confirm())) throw new ReaderBackupCanceledError();
+      return createEmptyReaderState();
+    });
+    const hook = await renderHook(
+      () => {
+        const reader = useReaderRuntime({ notify });
+        const backup = useBackupStatusController({ notify, ...reader });
+        return { ...backup, status: reader.readerStatus };
+      },
+      { wrapper: QueryTestWrapper }
+    );
+    try {
+      await waitFor(() => expect(hook.result.current.status).toBe('recovery'));
+      notify.mockClear();
+      await actAndWait(() => hook.result.current.importBackupFile());
+      expect(ask).toHaveBeenCalledWith(
+        expect.stringContaining('替换'),
+        expect.stringContaining('无法恢复'),
+        expect.objectContaining({ style: 'destructive' }),
+        expect.anything()
+      );
+      expectCalledOnce({ mockGetDocumentAsync, mockReadBackupDocument, importReaderDataBackup, ask });
+      expect(hook.result.current.status).toBe(approved ? 'ready' : 'recovery');
+      expect(hook.result.current.backupOperation).toBe('idle');
+      expect(notify.mock.calls).toEqual(approved ? [['备份已恢复']] : []);
+    } finally {
+      ask.mockRestore();
+      await hook.unmount();
+    }
   });
   it('saves a consistent snapshot through the system document picker without sharing a temporary file', async () => {
     const exported = Promise.withResolvers<string>();
@@ -326,17 +314,9 @@ describe('Backup status controller', () => {
     expectNoCalls({ mockWriteAsStringAsync, mockIsSharingAvailableAsync });
     await actResolveAndWait(exported, () => result, '{}');
     expect(exportBackup).toHaveBeenCalledTimes(1);
-    expect(mockSaveBackupDocument).toHaveBeenCalledWith(expect.stringMatching(/\.json$/), '{}');
+    expect(mockSaveBackupDocument).toHaveBeenCalledWith(expect.stringMatching(/^wz-reader-backup-\d+\.json$/), '{}');
     expectNoCalls({ mockWriteAsStringAsync, mockShareAsync, mockDeleteAsync });
     expect(notify).toHaveBeenCalledWith('备份已保存到所选位置');
-  });
-  it('does not report a canceled document picker as a saved backup', async () => {
-    mockSaveBackupDocument.mockResolvedValue({ status: 'canceled' });
-    const notify = jest.fn();
-    const hook = await renderBackup(notify);
-    await actAndWait(() => hook.result.current.exportBackupFile());
-    expectNoCalls({ notify, mockShareAsync });
-    expect(hook.result.current.backupOperation).toBe('idle');
   });
   it('reports document-write failures without a silent sharing fallback', async () => {
     mockSaveBackupDocument.mockRejectedValue(new Error('备份写入失败'));

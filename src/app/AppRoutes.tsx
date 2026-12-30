@@ -57,7 +57,14 @@ export const routeLoaders: RouteLoaders = {
 
 type NavigatorProps = Pick<
   ComponentProps<typeof AppNavigator>,
-  'moreBadgeState' | 'navigationTheme' | 'styles' | 'theme' | 'onReady' | 'onScreenChange' | 'onBottomTabBarLayout'
+  | 'hasUpdateBadge'
+  | 'hasUnreadNotifications'
+  | 'navigationTheme'
+  | 'styles'
+  | 'theme'
+  | 'onReady'
+  | 'onScreenChange'
+  | 'onBottomTabBarLayout'
 >;
 
 export function AppRoutes({
@@ -92,7 +99,12 @@ export function AppRoutes({
                 <MoreRouteRuntimeProvider value={moreRouteRuntime}>
                   <StoreRouteRuntimeProvider value={storeRouteRuntime}>
                     <NotificationRouteRuntimeProvider value={notificationRouteRuntime}>
-                      <AppNavigator {...navigator} FeedRouteComponent={FeedRoute} loaders={routeLoaders} />
+                      <AppNavigator
+                        {...navigator}
+                        notificationOpen={notificationRouteRuntime.notificationOpen}
+                        FeedRouteComponent={FeedRoute}
+                        loaders={routeLoaders}
+                      />
                     </NotificationRouteRuntimeProvider>
                   </StoreRouteRuntimeProvider>
                 </MoreRouteRuntimeProvider>

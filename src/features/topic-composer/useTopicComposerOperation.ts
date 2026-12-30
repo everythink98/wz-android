@@ -1,13 +1,12 @@
 import { useCallback, useRef, useState } from 'react';
 
-type Operation = { kind: 'waiting-upload' | 'travel' | 'submitting' | 'rebasing' };
+type Operation = { kind: 'waiting-upload' | 'travel' | 'discarding' | 'submitting' | 'rebasing' };
 
 export function useTopicComposerOperation(isMounted: React.RefObject<boolean>) {
   const current = useRef<Operation | null>(null);
   const [kind, setKind] = useState<Operation['kind'] | null>(null);
   const isIdle = useCallback(() => current.current === null, []);
   const canChangeDraft = useCallback(() => current.current === null || current.current.kind === 'rebasing', []);
-  const isSubmitting = useCallback(() => current.current?.kind === 'submitting', []);
   const begin = useCallback(
     (kind: Operation['kind']) => {
       if (current.current) return null;
@@ -38,9 +37,8 @@ export function useTopicComposerOperation(isMounted: React.RefObject<boolean>) {
   );
   return {
     busy: kind === 'submitting',
-    traveling: kind === 'travel',
+    traveling: kind === 'travel' || kind === 'discarding',
     isIdle,
-    isSubmitting,
     canChangeDraft,
     begin,
     travelAfterUploads,

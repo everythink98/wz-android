@@ -7,7 +7,7 @@ import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
 import { normalizeUserReference } from '@/domain/forum/userNavigation';
 import { isHttpOrHttpsUrl } from '@/platform/media/imageRequestSource';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
-import { LOGIN_WEBVIEW_ALLOWED_HOSTS, shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
+import { LOGIN_WEBVIEW_ALLOWED_HOSTS, shouldOpenLoginWebViewUrl } from '@/features/account/loginWebViewNavigation';
 import type { Screen } from '@/ui/navigation/types';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { useAppDeepLinkNavigation, type DiscourseAuthRedirectEvent } from './useAppDeepLinkNavigation';
@@ -15,7 +15,7 @@ import { currentRecoveryRoute, navigationRef, pushTopicRoute, pushUserRoute } fr
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { diagnosticRef, type DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { useInitialForegroundRuntime } from './useInitialForegroundRuntime';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { AppDialog } from '@/ui/controls/appDialog';
 
 function initiallyActive() {

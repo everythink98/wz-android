@@ -167,11 +167,7 @@ export async function saveNodeImageApiKeyForGeneration(
     }
     credentialPersistence = { phase: 'restore-required', previousValue, writtenValue: serializedCredential };
     await SecureStore.setItemAsync(NODEIMAGE_API_KEY_STORAGE_KEY, serializedCredential);
-    if (!isCurrent() || !isAuthorizationCurrent()) {
-      await restoreNodeImageCredential();
-      return undefined;
-    }
-    if (onCommit && !onCommit(apiKey)) {
+    if (!isCurrent() || !isAuthorizationCurrent() || (onCommit && !onCommit(apiKey))) {
       await restoreNodeImageCredential();
       return undefined;
     }

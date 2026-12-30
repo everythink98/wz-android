@@ -1,6 +1,6 @@
 import { NODESEEK_VOTE_API_HEADERS } from './polls';
-import { NODESEEK_BASE_URL, NODESEEK_FLOORS_PER_PAGE, nodeSeekTopicPagePath } from './protocol';
-import { isRecord } from '@/domain/forum/html';
+import { NODESEEK_BASE_URL, NODESEEK_FLOORS_PER_PAGE, nodeSeekPositiveId, nodeSeekTopicPagePath } from './protocol';
+import { isRecord } from '@/domain/shared/record';
 import { parseForumTopicDestination } from '@/domain/forum/links';
 import {
   normalizeNodeSeekStardustRefId,
@@ -51,8 +51,8 @@ function nodeSeekInteractionRemovalMessage(type: NodeSeekInteractionType) {
 }
 
 function cleanPositiveInteger(value: string | number, name: string) {
-  const number = typeof value === 'number' ? value : Number(String(value).trim());
-  if (!Number.isInteger(number) || number <= 0) {
+  const number = nodeSeekPositiveId(typeof value === 'string' ? value.trim() : value);
+  if (!number) {
     throw new Error(`${name} 不正确`);
   }
   return number;

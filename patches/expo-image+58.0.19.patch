@@ -1334,30 +1334,6 @@ index e91d777a..40a3e061 100644
          isAnimated?: boolean;
      };
  };
-diff --git a/node_modules/expo-image/src/Image.types.ts b/node_modules/expo-image/src/Image.types.ts
-index 8245446c..cef21440 100644
---- a/node_modules/expo-image/src/Image.types.ts
-+++ b/node_modules/expo-image/src/Image.types.ts
-@@ -468,6 +468,11 @@ export interface ImageProps extends Omit<ViewProps, 'style' | 'children'> {
-    */
-   allowDownscaling?: boolean;
- 
-+  /** Android only. Collect bounded animation data alongside the static SVG. */
-+  collectSvgAnimation?: boolean;
-+  /** Android only. Zoom scale and normalized visible rectangle for a full-screen SVG preview. */
-+  svgPreview?: { scale: number; x: number; y: number; width: number; height: number };
-+
-   /**
-    * The format in which the image data should be decoded.
-    * It's not guaranteed that the platform will use the specified format.
-@@ -822,6 +827,7 @@ export type ImageLoadEventData = {
-     width: number;
-     height: number;
-     mediaType: string | null;
-+    svgAnimation?: string | null;
-     isAnimated?: boolean;
-   };
- };
 diff --git a/node_modules/expo-image/android/src/main/java/com/caverock/androidsvg/SvgRenderCheckpoints.kt b/node_modules/expo-image/android/src/main/java/com/caverock/androidsvg/SvgRenderCheckpoints.kt
 new file mode 100644
 index 00000000..0bc26fa9

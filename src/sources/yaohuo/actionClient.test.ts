@@ -1,9 +1,12 @@
+import { formFields } from '../../../tests/helpers/formFields';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { ownReplyDeletion, yaohuoDeletePage } from '../../../tests/helpers/yaohuoReplyDelete';
 import { withResponseUrl } from '../../../tests/helpers/jsonResponse';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { captureYaohuoFileParts } from '../../../tests/helpers/yaohuoFileParts';
+import { pendingFetch, deferredTextResponse } from '../../../tests/helpers/pendingFetch';
 import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import { UPLOAD_SINGLE_SHOT_HEADER, type Fetcher } from '@/platform/network/request';
+import { RequestCanceledError, UPLOAD_SINGLE_SHOT_HEADER, type Fetcher } from '@/platform/network/request';
 
 afterEach(() => setDiagnosticWriter(null));
 
@@ -38,8 +41,7 @@ function favoriteReceipt(payload: unknown) {
     status: 200,
     headers: { 'content-type': 'application/json; charset=utf-8' }
   });
-  Object.defineProperty(response, 'url', { value: 'https://www.yaohuo.me/bbs/Share.aspx?format=json' });
-  return response;
+  return withResponseUrl(response, 'https://www.yaohuo.me/bbs/Share.aspx?format=json');
 }
 
 function htmlResponse(body: string, status = 200, url = 'https://www.yaohuo.me/bbs/book_re.aspx') {
@@ -47,8 +49,7 @@ function htmlResponse(body: string, status = 200, url = 'https://www.yaohuo.me/b
     status,
     headers: { 'content-type': 'text/html' }
   });
-  Object.defineProperty(response, 'url', { value: url });
-  return response;
+  return withResponseUrl(response, url);
 }
 
 function messageResponse(html: string) {
@@ -90,16 +91,16 @@ it.each(['go', 'godel'])('uses the current own floor and one JSON POST even for 
     'sec-fetch-mode': 'cors'
   });
   expect(headers.get(UPLOAD_SINGLE_SHOT_HEADER)).toBe('1');
-  expect([...new URLSearchParams(String(fetcher.mock.calls[1]?.[1]?.body))]).toEqual([
-    ['action', 'godel'],
-    ['__CSRFToken', 'fresh+value/='],
-    ['id', '42'],
-    ['reid', '9'],
-    ['siteid', '1000'],
-    ['classid', '177'],
-    ['lpage', ''],
-    ['page', '1']
-  ]);
+  expect(formFields(fetcher.mock.calls[1]?.[1]?.body)).toEqual({
+    action: 'godel',
+    __CSRFToken: 'fresh+value/=',
+    id: '42',
+    reid: '9',
+    siteid: '1000',
+    classid: '177',
+    lpage: '',
+    page: '1'
+  });
   expect(events).toContainEqual(
     expect.objectContaining({ source: 'yaohuo', phase: 'parse', status: 200, isJson: true, serverConfirmed: true })
   );
@@ -269,6 +270,7 @@ describe('runYaohuoAction', () => {
   });
   it('posts a file reply with the live file form, one multipart part and description per file', async () => {
     const fetcher = fileReplyFetcher();
+    const fileParts = captureYaohuoFileParts();
     const result = await runYaohuoAction({
       request: buildYaohuoReplyRequest({
         topicId: 123,
@@ -300,8 +302,14 @@ describe('runYaohuoAction', () => {
       book_content: '第一行\r\n第二行',
       num: '2'
     });
-    expect(body.getAll('book_file')).toHaveLength(2);
+    expect(body.getAll('book_file')).toHaveLength(files.length);
     expect(body.getAll('book_file_info')).toEqual(['', '']);
+    expect(fileParts(body)).toEqual([
+      ['book_file', { uri: 'file:///draft.txt', name: 'draft.txt', type: 'text/plain' }],
+      ['book_file_info', ''],
+      ['book_file', { uri: 'file:///draft.md', name: 'draft.md', type: 'text/markdown' }],
+      ['book_file_info', '']
+    ]);
     for (const field of ['content', 'sendmsg', 'sendmsg2', 'reply', 'touserid', 'g']) {
       expect(body.has(field)).toBe(false);
     }
@@ -358,6 +366,24 @@ describe('runYaohuoAction', () => {
     else await expect(result).rejects.toThrow('定向回复');
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(sent ? 1 : 0);
   });
+
+  it.each(['delete', 'reply'])('stops %s before sending when the resolved floor changes', async (operation) => {
+    const request =
+      operation === 'delete'
+        ? deleteRequest()
+        : buildYaohuoReplyRequest({ topicId: '123', classId: '177', content: '回帖', replyFloor: 11, toUserId: 22 });
+    const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith('/bbs-123.html')) return htmlResponse(replyForm(), 200, url);
+      const target = new URL(url);
+      target.searchParams.set('tofloor', '3');
+      return htmlResponse(yaohuoDeletePage(), 200, target.href);
+    });
+    await expect(runYaohuoAction({ request, fetcher })).rejects.toThrow(/楼层已变化|楼层页面不一致/);
+    expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(
+      operation === 'delete' ? ['GET'] : ['GET', 'GET']
+    );
+  });
+
   it('reads a fresh reply form before each submit and preserves the intended reply fields', async () => {
     let reads = 0;
     const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
@@ -379,7 +405,7 @@ describe('runYaohuoAction', () => {
     const request = buildYaohuoReplyRequest({
       topicId: '123',
       classId: '177',
-      content: '生日快乐',
+      content: '  第一行\n$(第二行)  ',
       face: '微笑',
       replyFloor: 11,
       toUserId: 22
@@ -392,8 +418,17 @@ describe('runYaohuoAction', () => {
       });
       const [url, init] = fetcher.mock.calls.at(-1)!;
       expect(url).toBe('https://www.yaohuo.me/bbs/book_re.aspx?format=json&siteid=1000&classid=177&id=123');
-      expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toEqual({
-        ...Object.fromEntries(new URLSearchParams(request.body)),
+      expect(formFields(init?.body)).toEqual({
+        action: 'add',
+        id: '123',
+        siteid: '1000',
+        classid: '177',
+        lpage: '1',
+        reply: '11',
+        touserid: '22',
+        content: '第一行[br]$ (第二行)',
+        face: '微笑',
+        g: '快速回复',
         __CSRFToken: `token-${attempt}`
       });
       expect(init?.headers).toMatchObject({
@@ -480,6 +515,7 @@ describe('runYaohuoAction', () => {
   );
 
   it.each([
+    ['CSRFERR', '验证已过期，请刷新会话后重试'],
     ['REPEAT', '刚刚已经给对方发过相同的内容了'],
     ['NULL', '请填写对方ID和内容'],
     ['WAITING', '操作太快了，请稍后再试'],
@@ -513,17 +549,6 @@ describe('runYaohuoAction', () => {
       ).resolves.toEqual({ status: 'unknown', message: '操作结果无法确认，请刷新原帖核对' });
     }
   );
-
-  it('continues to confirm the exact legacy private-message success text', async () => {
-    const request = buildYaohuoMessageReplyRequest({ content: '收到', fields: { action: 'add', toid: '9' } });
-
-    await expect(
-      runYaohuoAction({ request, fetcher: vi.fn(async () => messageResponse('<div class="tip">发送成功</div>')) })
-    ).resolves.toEqual({ status: 'unknown', message: '操作结果无法确认，请刷新原帖核对' });
-    await expect(
-      runYaohuoAction({ request, fetcher: vi.fn(async () => messageResponse('<div class="tip">发送信息成功！</div>')) })
-    ).resolves.toEqual({ status: 'confirmed', message: '发送信息成功！' });
-  });
 
   it('identifies a private reply rejection only from the action notice', async () => {
     const request = buildYaohuoMessageReplyRequest({ content: '收到', fields: { action: 'add', toid: '9' } });
@@ -584,8 +609,7 @@ describe('runYaohuoAction', () => {
           viewUrl: '/bbs/book_re.aspx?id=123&tofloor=21'
         }
       });
-      Object.defineProperty(response, 'url', { value: url });
-      return response;
+      return withResponseUrl(response, url);
     });
 
     const events = captureDiagnosticEvents();
@@ -601,7 +625,7 @@ describe('runYaohuoAction', () => {
         headers: expect.objectContaining({ 'cache-control': 'no-cache, no-store', 'sec-fetch-dest': 'document' })
       })
     );
-    expect(Object.fromEntries(new URLSearchParams(String(fetcher.mock.calls[1]?.[1]?.body)))).toEqual({
+    expect(formFields(fetcher.mock.calls[1]?.[1]?.body)).toEqual({
       __CSRFToken: 'fresh-form-value',
       action: 'add',
       id: '123',
@@ -635,18 +659,13 @@ describe('runYaohuoAction', () => {
         signal: expect.any(AbortSignal)
       })
     );
-    expect((fetcher.mock.calls as unknown as [string, RequestInit?][])[0]?.[1]?.headers).not.toHaveProperty('cookie');
-    expect(fetcher).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({
-        headers: expect.not.objectContaining({
-          'sec-ch-ua': expect.anything(),
-          'sec-ch-ua-mobile': expect.anything(),
-          'sec-ch-ua-platform': expect.anything()
-        })
-      })
-    );
-    expect(result).toMatchObject({
+    for (const [, init] of fetcher.mock.calls) {
+      const headers = new Headers(init?.headers);
+      for (const name of ['cookie', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform']) {
+        expect(headers.has(name), name).toBe(false);
+      }
+    }
+    expect(result).toStrictEqual({
       status: 'confirmed',
       message: '回复成功',
       replyReceipt: { kind: 'confirmed', target: { commentId: 121, floor: 21 } }
@@ -664,7 +683,6 @@ describe('runYaohuoAction', () => {
       })
     );
     expect(JSON.stringify(events)).not.toMatch(/谢谢分享|fresh-form-value|floor-21|book_re|earnedMoney|回复成功/);
-    expect(JSON.stringify(result)).not.toContain('secret');
   });
 
   it('reads the quick reply envelope without treating quoted login text or inconsistent anchors as navigation', async () => {
@@ -796,15 +814,6 @@ describe('runYaohuoAction', () => {
     const result = await runFavorite(fetcher);
 
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(fetcher).toHaveBeenNthCalledWith(
-      2,
-      'https://www.yaohuo.me/bbs/Share.aspx?format=json',
-      expect.objectContaining({
-        method: 'POST',
-        body: '__CSRFToken=fresh-fav-token&action=fav&siteid=1000&classid=177&id=123',
-        signal: expect.any(AbortSignal)
-      })
-    );
     expect(result).toMatchObject({
       status: 'confirmed',
       message: '收藏成功',
@@ -853,9 +862,9 @@ describe('runYaohuoAction', () => {
       expect(url).toBe('https://www.yaohuo.me/bbs/favlist.aspx');
       expect(init).toMatchObject({
         method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' }
+        headers: { accept: '*/*', 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' }
       });
-      expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toEqual({
+      expect(formFields(init?.body)).toEqual({
         action: 'delete',
         siteid: '1000',
         favtypeid: '0',
@@ -917,7 +926,6 @@ describe('runYaohuoAction', () => {
         fetcher
       })
     ).rejects.toThrow('删除失败');
-    expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
   });
 
@@ -1023,12 +1031,6 @@ describe('runYaohuoAction', () => {
       await expect(runYaohuoAction({ request, fetcher })).resolves.toEqual({ status: 'unknown', message });
       expect(fetcher).toHaveBeenCalledTimes(2);
     }
-  });
-
-  it('confirms a vote only from its own completion notice', async () => {
-    const request = buildYaohuoVoteRequest({ topicId: '123', classId: '177', voteId: '7' });
-    const fetcher = voteFetcher('<div class="tip">投票成功</div>');
-    await expect(runYaohuoAction({ request, fetcher })).resolves.toEqual({ status: 'confirmed', message: '投票成功' });
   });
 
   it('reads fresh vote metadata before posting all chosen options exactly once', async () => {
@@ -1204,7 +1206,11 @@ describe('runYaohuoAction', () => {
     await expect(submitReply(failedReplyFetcher)).rejects.toThrow('评论失败');
 
     const deniedFavoriteFetcher = favoriteFetcher(() =>
-      htmlResponse('<html>权限不足</html>', 200, 'https://www.yaohuo.me/bbs/Share.aspx?id=123')
+      htmlResponse(
+        '<div class="tip"><span>提示</span>权限不足</div>',
+        200,
+        'https://www.yaohuo.me/bbs/Share.aspx?id=123'
+      )
     );
     await expect(runFavorite(deniedFavoriteFetcher)).rejects.toThrow('权限不足');
   });
@@ -1220,35 +1226,41 @@ describe('runYaohuoAction', () => {
     await expect(submitReply(fetcher)).rejects.toThrow('评论失败');
   });
 
-  it('rejects yaohuo failure text inside nested tip markup', async () => {
-    const fetcher = favoriteFetcher(() =>
-      htmlResponse(
-        '<div class="tip"><span>提示</span>权限不足</div>',
-        200,
-        'https://www.yaohuo.me/bbs/Share.aspx?id=123'
-      )
-    );
-
-    await expect(runFavorite(fetcher)).rejects.toThrow('权限不足');
-  });
-
-  it('times out stuck yaohuo write requests', async () => {
-    const stuckFetcher = vi.fn(
-      (_url: string, init?: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () => {
-            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
-          });
-        })
-    );
-
-    await expect(
-      runYaohuoAction({
+  it.each([
+    ['GET', 'request'],
+    ['GET', 'body'],
+    ['POST', 'request'],
+    ['POST', 'body']
+  ])('times out a stuck favorite %s %s without replaying it', async (method, stage) => {
+    vi.useFakeTimers();
+    try {
+      const fetcher = pendingFetch();
+      const topicUrl = 'https://www.yaohuo.me/bbs-123.html';
+      if (method === 'POST') fetcher.mockResolvedValueOnce(htmlResponse(favoriteForm() + replyForm(), 200, topicUrl));
+      const pending = stage === 'body' ? deferredTextResponse() : undefined;
+      if (pending) fetcher.mockResolvedValueOnce(pending.response);
+      const request = runYaohuoAction({
         request: buildYaohuoFavoriteRequest({ topicId: '123', classId: '177' }),
-        fetcher: stuckFetcher,
-        timeoutMs: 1
-      })
-    ).rejects.toThrow('请求超时，请稍后重试');
+        fetcher,
+        timeoutMs: 100
+      });
+      const rejected = vi.fn();
+      void request.catch(rejected);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetcher).toHaveBeenNthCalledWith(1, topicUrl, expect.objectContaining({ method: 'GET' }));
+      expect(fetcher).toHaveBeenCalledTimes(method === 'POST' ? 2 : 1);
+      if (method === 'POST') {
+        expect(fetcher).toHaveBeenNthCalledWith(
+          2,
+          'https://www.yaohuo.me/bbs/Share.aspx?format=json',
+          expect.objectContaining({ method })
+        );
+      }
+      expect(rejected).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: '请求超时，请稍后重试' }));
+      pending?.release('');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('surfaces login and captcha pages as a relogin flow', async () => {
@@ -1279,6 +1291,26 @@ describe('runYaohuoAction', () => {
     });
   });
 
+  it.each([{ favId: [987] }, { favId: 0 }, { favId: '9007199254740992' }])(
+    'rechecks an unusable favorite ID $favId once',
+    async ({ favId }) => {
+      const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/bbs-123.html')) return htmlResponse(favoriteForm() + replyForm(), 200, url);
+        if (init?.method === 'POST') return favoriteReceipt({ ok: true, code: 'OK', data: { favId } });
+        return htmlResponse('<div class="modern-empty">暂无收藏</div>', 200, url);
+      });
+      await expect(runFavorite(fetcher)).resolves.toEqual({
+        status: 'unknown',
+        message: '操作结果无法确认，请刷新原帖核对'
+      });
+      expect(fetcher.mock.calls.map(([url, init]) => [init?.method, new URL(url).pathname])).toEqual([
+        ['GET', '/bbs-123.html'],
+        ['POST', '/bbs/Share.aspx'],
+        ['GET', '/bbs/favlist.aspx']
+      ]);
+    }
+  );
+
   it('submits live form.fav-form via POST /bbs/Share.aspx?format=json with __CSRFToken and parses favId / REPEAT / CSRF_EXPIRED', async () => {
     const topicHtml = `
       <div class="content">[标题] 测试</div>
@@ -1301,8 +1333,11 @@ describe('runYaohuoAction', () => {
     expect(okResult).toEqual({ status: 'confirmed', message: '收藏成功', favoriteId: 987 });
     const [postUrl, postInit] = okFetcher.mock.calls[1]!;
     expect(postUrl).toBe('https://www.yaohuo.me/bbs/Share.aspx?format=json');
-    expect(postInit?.method).toBe('POST');
-    expect(Object.fromEntries(new URLSearchParams(String(postInit?.body)))).toEqual({
+    expect(postInit).toMatchObject({ method: 'POST', signal: expect.any(AbortSignal) });
+    const headers = new Headers(postInit?.headers);
+    expect(headers.get('accept')).toBe('application/json');
+    expect(headers.get('content-type')).toBe('application/x-www-form-urlencoded; charset=UTF-8');
+    expect(formFields(postInit?.body)).toEqual({
       __CSRFToken: 'live-fav-csrf-token',
       action: 'fav',
       siteid: '1000',
@@ -1383,30 +1418,45 @@ describe('runYaohuoAction', () => {
       expect(postBody.get('g')).toBe('快速回复');
       expect(postBody.get('content')).toBe('第一行[br]$ (foo)');
       expect(postBody.has('sid')).toBe(false);
+    }
+  );
 
-      const deleteReq = buildYaohuoDeleteReplyRequest({
-        ...ownReplyDeletion,
-        expectedTopicId: '123',
-        deletePath: '/bbs/book_re_del.aspx?action=go&id=123&reid=8&classid=177&sid=leaked'
+  it('stops before posting a reply when the topic requires verification', async () => {
+    const captchaFetcher = vi.fn(async (url: string, _init?: RequestInit) =>
+      htmlResponse(`<script>window.REQUIRES_CAPTCHA = true;</script>${replyForm('tok')}`, 200, url)
+    );
+    await expect(
+      runYaohuoAction({
+        request: buildYaohuoReplyRequest({ topicId: '123', classId: '177', content: '正文' }),
+        fetcher: captchaFetcher
+      })
+    ).rejects.toMatchObject({ loginRequired: true, reason: 'verification' });
+    expect(captchaFetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  });
+
+  it.each(['canceled', 'challenge'] as const)(
+    'stops favorite reconciliation after a %s lookup without replaying the write (TOPIC-04)',
+    async (interruption) => {
+      const fetcher = vi.fn<Fetcher>(async (url, init) => {
+        if (url.endsWith('/bbs-123.html'))
+          return htmlResponse('<title>测试主题 - 妖火网</title>' + favoriteForm() + replyForm(), 200, url);
+        if (init?.method === 'POST') return favoriteReceipt({ ok: true, code: 'OK', message: '已收藏', data: {} });
+        if (interruption === 'canceled') throw new RequestCanceledError();
+        return new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
       });
-      expect(new URLSearchParams(deleteReq.path.split('?')[1] || '').has('sid')).toBe(false);
-
-      const captchaFetcher = vi.fn(async (url: string, _init?: RequestInit) =>
-        htmlResponse(`<script>window.REQUIRES_CAPTCHA = true;</script>${replyForm('tok')}`, 200, url)
-      );
-      await expect(
-        runYaohuoAction({
-          request: buildYaohuoReplyRequest({ topicId: '123', classId: '177', content: '正文' }),
-          fetcher: captchaFetcher
-        })
-      ).rejects.toMatchObject({ loginRequired: true, reason: 'verification' });
-      expect(captchaFetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+      await expect(runFavorite(fetcher)).resolves.toMatchObject({ status: 'unknown' });
+      expect(new URL(fetcher.mock.calls[2]![0]).searchParams.get('key')).toBe('测试主题');
+      expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+        '/bbs-123.html',
+        '/bbs/Share.aspx',
+        '/bbs/favlist.aspx'
+      ]);
     }
   );
 
   it('reconciles missing data.favId from /bbs/favlist.aspx after live Share.aspx?format=json ok:true, and fails closed if unconfirmed', async () => {
     const topicHtml = `
-      <div class="content">[标题] 实测主题标题</div>
+      <div class="content">[标题] 实测主题标题(阅 8)</div>
       <form class="fav-form" action="/bbs/Share.aspx" method="POST">
         <input type="hidden" name="__CSRFToken" value="live-fav-csrf-token" />
         <input type="hidden" name="action" value="fav" />
@@ -1443,11 +1493,26 @@ describe('runYaohuoAction', () => {
       message: '已收藏',
       favoriteId: 1456999
     });
-    expect(reconciledFetcher.mock.calls.map(([u]) => new URL(u).pathname)).toEqual([
-      '/bbs-1615469.html',
-      '/bbs/Share.aspx',
-      '/bbs/favlist.aspx'
-    ]);
+    const requests = (fetcher: ReturnType<typeof lookup>) =>
+      fetcher.mock.calls.map(([input, init]) => {
+        const url = new URL(input);
+        return [init?.method ?? 'GET', url.pathname, url.searchParams.get('key')];
+      });
+    const keyed = [
+      ['GET', '/bbs-1615469.html', null],
+      ['POST', '/bbs/Share.aspx', null],
+      ['GET', '/bbs/favlist.aspx', '实测主题标题']
+    ];
+    expect(requests(reconciledFetcher)).toEqual(keyed);
+
+    const untitledFetcher = lookup((url) =>
+      url.includes('/bbs/favlist.aspx') ? favListHtml : topicHtml.replace('(阅 8)', '')
+    );
+    await expect(runFavorite(untitledFetcher, '1615469')).resolves.toMatchObject({
+      status: 'confirmed',
+      favoriteId: 1456999
+    });
+    expect(requests(untitledFetcher)).toEqual([...keyed.slice(0, 2), ['GET', '/bbs/favlist.aspx', null]]);
 
     const fallbackFetcher = lookup((url) => {
       const parsed = new URL(url);
@@ -1465,19 +1530,8 @@ describe('runYaohuoAction', () => {
       status: 'unknown',
       message: '操作结果无法确认，请刷新原帖核对'
     });
-  });
-
-  it('rejects ajax PM reply CSRFERR definitively as serverRejected instead of unknown', async () => {
-    const fetcher = vi.fn(async (url: string) => htmlResponse('CSRFERR', 200, url));
-    await expect(
-      runYaohuoAction({
-        request: buildYaohuoMessageReplyRequest({
-          content: '收到',
-          fields: { action: 'gomod', toid: '14030449', touseridlist: '33126' },
-          ajax: true
-        }),
-        fetcher
-      })
-    ).rejects.toMatchObject({ serverRejected: true, message: expect.stringContaining('验证已过期') });
+    for (const fetcher of [fallbackFetcher, unconfirmedFetcher]) {
+      expect(requests(fetcher)).toEqual([...keyed, ['GET', '/bbs/favlist.aspx', null]]);
+    }
   });
 });

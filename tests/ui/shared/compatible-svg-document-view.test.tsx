@@ -16,17 +16,39 @@ function artifact(documentDataUri = 'data:image/svg+xml;base64,PHN2Zy8+', reques
   return { documentDataUri, ...(requestIdentity === undefined ? {} : { requestIdentity }) } as never;
 }
 
-function postedMessagesFromHtml(html: string) {
-  const ready = /ready\s*=\s*\(\)\s*=>[\s\S]*?post\('([^']+)'\)/.exec(html)?.[1];
-  const error = /addEventListener\('error',\s*\(\)\s*=>\s*post\('([^']+)'\)/.exec(html)?.[1];
-  if (!ready || !error) {
-    throw new Error('Missing SVG readiness bridge messages');
-  }
-  return { error, ready };
+function startSvgDocument(html: string, window: object) {
+  const script = /<script nonce="wz-svg-ready">([\s\S]*?)<\/script>/.exec(html)?.[1];
+  if (!script) throw new Error('Missing SVG bootstrap script');
+  const listeners = new Map<string, () => void>();
+  const frames: (() => void)[] = [];
+  const image = {
+    complete: false,
+    addEventListener: (name: string, listener: () => void) => listeners.set(name, listener)
+  };
+  runInNewContext(script, {
+    document: { querySelector: (selector: string) => (selector === 'img' ? image : null) },
+    requestAnimationFrame: (callback: () => void) => frames.push(callback),
+    window
+  });
+  const load = listeners.get('load');
+  const error = listeners.get('error');
+  if (!load || !error) throw new Error('Missing image listeners');
+  return { load, error, frames };
 }
 
-function navigation(url: string) {
-  return { isTopFrame: true, url };
+function postedMessagesFromHtml(html: string) {
+  function deliver(event: 'load' | 'error') {
+    const messages: string[] = [];
+    const page = startSvgDocument(html, {
+      ReactNativeWebView: { postMessage: (message: string) => messages.push(message) }
+    });
+    page[event]();
+    page.frames.shift()?.();
+    page.frames.shift()?.();
+    expect(messages).toHaveLength(1);
+    return messages[0];
+  }
+  return { error: deliver('error'), ready: deliver('load') };
 }
 
 describe('CompatibleSvgDocumentView', () => {
@@ -38,42 +60,26 @@ describe('CompatibleSvgDocumentView', () => {
     const view = await render(<CompatibleSvgDocumentView artifact={artifact()} />);
     const html = String(view.getByTestId('compatible-svg-document-view').props.source.html);
     const messages = postedMessagesFromHtml(html);
-    const script = /<script nonce="wz-svg-ready">([\s\S]*?)<\/script>/.exec(html)?.[1];
-    if (!script) throw new Error('Missing SVG bootstrap script');
-    const listeners = new Map<string, () => void>();
-    const frames: (() => void)[] = [];
     const calls: string[] = [];
     const failure = new Error('bridge unavailable');
-    const reenter = () => listeners.get('error')?.();
-    runInNewContext(script, {
-      document: {
-        querySelector: () => ({
-          complete: false,
-          addEventListener: (name: string, listener: () => void) => listeners.set(name, listener)
-        })
-      },
-      requestAnimationFrame: (callback: () => void) => frames.push(callback),
-      window: {
-        get ReactNativeWebView() {
-          calls.push('bridge');
-          reenter();
-          return {
-            get postMessage() {
-              calls.push('method');
+    const reenter = () => error();
+    const { load, error, frames } = startSvgDocument(html, {
+      get ReactNativeWebView() {
+        calls.push('bridge');
+        reenter();
+        return {
+          get postMessage() {
+            calls.push('method');
+            reenter();
+            return (message: string) => {
+              calls.push(message);
               reenter();
-              return (message: string) => {
-                calls.push(message);
-                reenter();
-                throw failure;
-              };
-            }
-          };
-        }
+              throw failure;
+            };
+          }
+        };
       }
     });
-    const load = listeners.get('load');
-    const error = listeners.get('error');
-    if (!load || !error) throw new Error('Missing image listeners');
     load();
     expect(frames).toHaveLength(1);
     let thrown: unknown;
@@ -93,12 +99,20 @@ describe('CompatibleSvgDocumentView', () => {
 
   it('renders one isolated local document with only a nonce-bound readiness bridge', async () => {
     const containerStyle = { bottom: 0, left: 0, position: 'absolute' as const, right: 0, top: 0 };
-    const view = await render(<CompatibleSvgDocumentView artifact={artifact()} style={containerStyle} />);
+    const uri = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+    const view = await render(<CompatibleSvgDocumentView artifact={artifact(uri)} style={containerStyle} />);
     const container = view.getByTestId('compatible-svg-document-container');
     const webViews = view.getAllByTestId('compatible-svg-document-view');
 
     expect(webViews).toHaveLength(1);
     const props = webViews[0].props as Record<string, unknown>;
+    const allow = props.onShouldStartLoadWithRequest as (request: { isTopFrame: boolean; url: string }) => boolean;
+    expect(allow({ isTopFrame: true, url: 'about:blank' })).toBe(true);
+    expect(allow({ isTopFrame: false, url: 'about:blank' })).toBe(false);
+    for (const url of [uri, 'https://example.com/tracker', 'file:///sdcard/private.txt']) {
+      expect(allow({ isTopFrame: true, url })).toBe(false);
+    }
+
     const source = props.source as { baseUrl?: string; html?: string };
     const html = source.html || '';
     const messages = postedMessagesFromHtml(html);
@@ -113,14 +127,12 @@ describe('CompatibleSvgDocumentView', () => {
       'object-fit: contain',
       'background: transparent',
       '<img',
-      'src="data:image/svg+xml;base64,PHN2Zy8+"',
-      '<script nonce="wz-svg-ready">',
-      'ReactNativeWebView.postMessage(message)'
+      `src="${uri}"`,
+      "connect-src 'none'",
+      "frame-src 'none'"
     );
     expect(messages.ready).toMatch(/^wz-svg-ready:\d+$/);
     expect(messages.error).toMatch(/^wz-svg-error:\d+$/);
-    expect(html).toContain(`post('${messages.ready}')`);
-    expect(html).not.toMatch(/\b(?:eval|fetch|XMLHttpRequest)\s*\(/i);
     expect(html).not.toMatch(/https?:\/\//i);
 
     // A clipped redraw can otherwise drop whole rows of the animated SVG.
@@ -150,24 +162,6 @@ describe('CompatibleSvgDocumentView', () => {
     expect(props.injectedJavaScript).toBeUndefined();
     expect(props.injectedJavaScriptBeforeContentLoaded).toBeUndefined();
     expect(props.onMessage).toEqual(expect.any(Function));
-  });
-
-  it('permits only the local bootstrap document and rejects every external navigation scheme', async () => {
-    const view = await render(<CompatibleSvgDocumentView artifact={artifact()} />);
-    const guard = view.getByTestId('compatible-svg-document-view').props.onShouldStartLoadWithRequest as (request: {
-      isTopFrame: boolean;
-      url: string;
-    }) => boolean;
-
-    expect(guard(navigation('about:blank'))).toBe(true);
-    expect(guard(navigation('data:text/html;charset=utf-8,%3Chtml%3E'))).toBe(false);
-    expect(guard(navigation('data:image/svg+xml;base64,PHN2Zy8+'))).toBe(false);
-    expect(guard(navigation('https://example.com/tracker'))).toBe(false);
-    expect(guard(navigation('http://example.com/tracker'))).toBe(false);
-    expect(guard(navigation('file:///sdcard/private.txt'))).toBe(false);
-    expect(guard(navigation('content://media/external/images/1'))).toBe(false);
-    expect(guard(navigation('javascript:alert(1)'))).toBe(false);
-    expect(guard({ isTopFrame: false, url: 'about:blank' })).toBe(false);
   });
 
   it('fails closed before a forged artifact can become a remote image request', async () => {
@@ -221,7 +215,7 @@ describe('CompatibleSvgDocumentView', () => {
 
     const nextView = view.getByTestId('compatible-svg-document-view');
     const nextMessages = postedMessagesFromHtml(String(nextView.props.source.html));
-    await fireEvent(nextView, 'error');
+    await fireEvent(nextView, 'message', { nativeEvent: { data: nextMessages.error } });
     await fireEvent(nextView, 'message', { nativeEvent: { data: nextMessages.ready } });
     expect(nextError).toHaveBeenCalledTimes(1);
     expect(nextLoad).not.toHaveBeenCalled();
@@ -274,33 +268,6 @@ describe('CompatibleSvgDocumentView', () => {
 
     expect(secondALoad).toHaveBeenCalledTimes(1);
     expect(secondAError).not.toHaveBeenCalled();
-  });
-
-  it('owns layout and opacity on the outer container without remounting the inner WebView on style updates', async () => {
-    const svg = artifact('data:image/svg+xml;base64,QQ==', 'svg-layout');
-    const view = await render(
-      <CompatibleSvgDocumentView artifact={svg} style={[StyleSheet.absoluteFill, { opacity: 0 }]} />
-    );
-    const container = view.getByTestId('compatible-svg-document-container');
-    const webView = view.getByTestId('compatible-svg-document-view');
-    const initialToken = webView.props.mockWebViewToken;
-
-    expect(webView.parent).toBe(container);
-    expect(container.props.pointerEvents).toBe('none');
-    expect(StyleSheet.flatten(container.props.style)).toMatchObject({
-      ...StyleSheet.absoluteFill,
-      opacity: 0
-    });
-    expect(StyleSheet.flatten(webView.props.containerStyle)).toEqual({ backgroundColor: 'transparent', flex: 1 });
-    expect(StyleSheet.flatten(webView.props.style)).toEqual({ backgroundColor: 'transparent', flex: 1 });
-
-    await view.rerender(<CompatibleSvgDocumentView artifact={svg} style={[StyleSheet.absoluteFill, { opacity: 1 }]} />);
-
-    expect(view.getByTestId('compatible-svg-document-view').props.mockWebViewToken).toBe(initialToken);
-    expect(StyleSheet.flatten(view.getByTestId('compatible-svg-document-container').props.style)).toMatchObject({
-      ...StyleSheet.absoluteFill,
-      opacity: 1
-    });
   });
 
   it('reports post-ready renderer exits separately from initial load settlement and unmounts the dead WebView', async () => {

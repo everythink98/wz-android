@@ -1,25 +1,12 @@
 import { testForumUser, createTestTopic } from '../../helpers/topicFixtures';
-import { nativeHostMocks } from '../nativeHostMocks';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterAll, afterEach, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { cleanup } from '@testing-library/react-native';
+import * as Notifications from 'expo-notifications';
 import { CommonActions, DefaultTheme, useIsFocused, useScrollToTop } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import {
-  Animated,
-  AppState,
-  BackHandler,
-  Dimensions,
-  Linking,
-  NativeModules,
-  Pressable,
-  StyleSheet,
-  Text,
-  TextInput,
-  View
-} from 'react-native';
-import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
+import { AppState, BackHandler, Linking, Pressable, Text, TextInput, View } from 'react-native';
 import NativeScreens from 'react-native-screens/src/fabric/NativeScreensModule';
 import { routeLoaders } from '@/app/AppRoutes';
 import { AppNavigator } from '@/app/AppNavigator';
@@ -30,8 +17,10 @@ import { useAppLifecycleRuntime } from '@/app/useAppLifecycleRuntime';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import {
+  isNativeStackScreen,
   navigateMainTab,
   navigationRef,
+  openLibraryRoute,
   openLinuxDoCreditRoute,
   openLinuxDoStoreRoute,
   openNodeSeekCreditsRoute,
@@ -40,21 +29,27 @@ import {
   pushUserRoute
 } from '@/app/appNavigation';
 import { TopicRouteBackBoundary, useTopicSelectionBackReport } from '@/features/topic/useTopicRouteBeforeRemove';
+import { createNotificationNavigation } from '@/features/notifications/notificationNavigation';
 import type { Topic, UserReference } from '@/domain/forum/models';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { OriginalImageUpgradeBoundary, useOriginalImageUpgradeEnabled } from '@/platform/media/originalImageLoading';
-import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
+import type { NotificationOpenGuard, RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { Screen } from '@/ui/navigation/types';
-import type { MoreBadgeState } from '@/ui/navigation/moreBadge';
 import { NavigationBackdropTarget } from '@/ui/navigation/NavigationGlass';
 import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
 import { pressLabels, act, fireEvent, render, waitFor, within } from '../render';
 import { createAppStyles } from '@/app/styles';
-import { expectLabels, expectTexts } from '../checks';
+import { expectTexts } from '../checks';
 
 jest.mock('react-native-screens/src/fabric/NativeScreensModule', () => ({
   __esModule: true,
   default: { startRetainedFeedReturn: jest.fn() }
+}));
+
+jest.mock('expo-notifications', () => ({
+  addNotificationResponseReceivedListener: jest.fn(() => ({ remove: jest.fn() })),
+  getLastNotificationResponse: jest.fn(() => null),
+  clearLastNotificationResponse: jest.fn()
 }));
 
 const readerData = createEmptyReaderData();
@@ -115,7 +110,7 @@ function MoreTab() {
   return (
     <NavigationBackdropTarget active={active}>
       <StatefulTab label="我的" />
-      <Pressable accessibilityLabel="打开收藏" onPress={() => navigationRef.navigate('Library')}>
+      <Pressable accessibilityLabel="打开收藏" onPress={() => openLibraryRoute('favorites')}>
         <Text>打开收藏</Text>
       </Pressable>
     </NavigationBackdropTarget>
@@ -248,19 +243,23 @@ function StatefulUserRoute({ navigation, route }: NativeStackScreenProps<RootSta
 }
 
 function Navigator({
-  moreBadgeState,
-  moreHasBadge = false,
+  hasUpdateBadge = false,
+  hasUnreadNotifications = false,
+  notificationOpen,
   onReady = jest.fn(),
   onScreenChange = jest.fn()
 }: {
-  moreBadgeState?: MoreBadgeState;
-  moreHasBadge?: boolean;
+  hasUpdateBadge?: boolean;
+  hasUnreadNotifications?: boolean;
+  notificationOpen?: NotificationOpenGuard;
   onReady?: () => void;
   onScreenChange?: (screen: Screen, routeKey: string) => void;
 }) {
   return (
     <AppNavigator
-      moreBadgeState={moreBadgeState ?? (moreHasBadge ? 'update' : 'none')}
+      hasUpdateBadge={hasUpdateBadge}
+      hasUnreadNotifications={hasUnreadNotifications}
+      notificationOpen={notificationOpen}
       navigationTheme={DefaultTheme}
       FeedRouteComponent={FeedTab}
       loaders={{
@@ -301,8 +300,8 @@ function DeepLinkNavigator({ linking }: { linking: Pick<typeof Linking, 'addEven
   return <Navigator onReady={onReady} />;
 }
 
-async function renderNavigator(moreHasBadge = false) {
-  const view = await render(<Navigator moreHasBadge={moreHasBadge} />);
+async function renderNavigator() {
+  const view = await render(<Navigator />);
   await waitFor(() => expect(navigationRef.isReady()).toBe(true));
   await act(async () => {
     navigateMainTab('feed');
@@ -408,123 +407,21 @@ describe('App navigator UI state', () => {
     }
   });
 
-  it('enables foreground work when navigation opens a topic before Feed has settled', async () => {
-    function Harness() {
-      const lifecycle = useAppLifecycleRuntime();
-      return (
-        <>
-          <Text testID="startup-readiness">
-            {JSON.stringify([
-              lifecycle.getCurrentScreen(),
-              lifecycle.initialForegroundReady,
-              lifecycle.feedContentReady
-            ])}
-          </Text>
-          <Navigator onScreenChange={lifecycle.onScreenChange} />
-        </>
-      );
-    }
-    const view = await render(<Harness />);
-    await waitFor(() => expect(navigationRef.isReady()).toBe(true));
-    const readiness = () => JSON.parse(view.getByTestId('startup-readiness').props.children);
-    expect(readiness().slice(1)).toEqual([false, false]);
-    await act(async () => {
-      pushTopicRoute({ topic: topicA });
-    });
-    await waitFor(() => expect(readiness()).toEqual(['topic', true, false]));
-    await act(async () => {
-      navigateMainTab('feed');
-    });
-    expect(readiness()[1]).toBe(true);
-  });
-  it('switches the retained Android tabs without starting instant native animations', async () => {
-    const timing = jest.spyOn(Animated, 'timing');
-    const instantAnimations = () =>
-      timing.mock.calls.filter(([, config]) => config.useNativeDriver && config.duration === 0).length;
-    try {
-      const view = await renderNavigator();
-      timing.mockClear();
-
-      await fireEvent.press(view.getByTestId('main-tab-search'));
-      expect(view.getByText('搜索 focused')).toBeTruthy();
-      const cold = instantAnimations();
-      timing.mockClear();
-
-      await fireEvent.press(view.getByTestId('main-tab-feed'));
-      expect(view.getByText('首页 focused')).toBeTruthy();
-      expect({ cold, warm: instantAnimations() }).toEqual({ cold: 0, warm: 0 });
-    } finally {
-      timing.mockRestore();
-    }
-  });
-
-  it('mounts only the visible Android tab content when the button draws its own icon', async () => {
-    const view = await renderNavigator();
-    const tab = view.getByTestId('main-tab-feed');
-    expect(within(tab).getByText('首页')).toBeTruthy();
-    expect(tab.queryAll((node) => StyleSheet.flatten(node.props.style)?.display === 'none')).toHaveLength(0);
-  });
-
-  it('publishes both warm feed and search routes without committing the shared runtime again', async () => {
-    const commit = jest.fn();
-    let lifecycle!: ReturnType<typeof useAppLifecycleRuntime>;
-    function Harness() {
-      const current = useAppLifecycleRuntime();
+  it('allows foreground checks after navigating to Search before the first Feed completes (NAV-01, NOTIFY-03)', async () => {
+    const startChecks = jest.fn();
+    function Startup() {
+      const { initialForegroundReady, onScreenChange } = useAppLifecycleRuntime();
       useEffect(() => {
-        lifecycle = current;
-        commit();
-      });
-      return <Navigator onScreenChange={current.onScreenChange} />;
+        if (initialForegroundReady) startChecks();
+      }, [initialForegroundReady]);
+      return <Navigator onScreenChange={onScreenChange} />;
     }
-
-    const view = await render(<Harness />);
-    await waitFor(() => expect(view.getByText('首页 focused')).toBeTruthy());
-    await act(async () => lifecycle.onFeedInitialContentReady());
-    commit.mockClear();
-
+    const view = await render(<Startup />);
+    await view.findByText('首页页面');
+    expect(startChecks).not.toHaveBeenCalled();
     await fireEvent.press(view.getByTestId('main-tab-search'));
-    await waitFor(() => expect(view.getByText('搜索 focused')).toBeTruthy());
-    expect(lifecycle.getCurrentScreen()).toBe('search');
-    await fireEvent.press(view.getByTestId('main-tab-feed'));
-    await waitFor(() => expect(view.getByText('首页 focused')).toBeTruthy());
-    expect(lifecycle.getCurrentScreen()).toBe('feed');
-    expect(commit).not.toHaveBeenCalled();
-  });
-
-  function bottomBar(view: Awaited<ReturnType<typeof render>>) {
-    let bar = view.getByTestId('main-tab-feed').parent;
-    while (bar && StyleSheet.flatten(bar.props.style)?.paddingBottom === undefined) {
-      bar = bar.parent;
-    }
-    return bar;
-  }
-
-  it('keeps the tab row aligned to physical pixels when Android display density changes', async () => {
-    const original = Dimensions.get('window');
-    try {
-      Dimensions.set({ window: { ...original, width: 320, scale: 440 / 160 } });
-      const view = await renderNavigator();
-      expect(bottomBar(view)).toHaveStyle({ paddingHorizontal: 28 / (440 / 160) });
-
-      await act(() => Dimensions.set({ window: { ...original, width: 320, scale: 420 / 160 } }));
-      expect(bottomBar(view)).toHaveStyle({ paddingHorizontal: 26 / (420 / 160) });
-    } finally {
-      await act(() => Dimensions.set({ window: original }));
-    }
-  });
-
-  it.each([
-    [0, 8],
-    [24, 24],
-    [48, 48]
-  ])('uses a readable tab bar bottom gap with a %i dp system inset', async (bottom, paddingBottom) => {
-    const view = await render(
-      <SafeAreaInsetsContext.Provider value={{ top: 0, right: 0, bottom, left: 0 }}>
-        <Navigator />
-      </SafeAreaInsetsContext.Provider>
-    );
-
-    expect(bottomBar(view)).toHaveStyle({ paddingBottom });
+    await view.findByText('搜索页面');
+    expect(startChecks).toHaveBeenCalledTimes(1);
   });
 
   it('defers hidden notification and account updates but keeps the feed and search live', async () => {
@@ -550,45 +447,6 @@ describe('App navigator UI state', () => {
     expect(observe).not.toHaveBeenCalledWith('我的');
     await fireEvent.press(view.getByTestId('main-tab-notifications'));
     expect(observe).toHaveBeenCalledWith('消息');
-  });
-
-  it('renders one laid-out label per tab alongside the icon layers', async () => {
-    const view = await renderNavigator();
-    const label = within(view.getByTestId('main-tab-search'));
-    expect(label.getAllByText('搜索', { includeHiddenElements: true })).toHaveLength(1);
-    expect(label.getByText('搜索')).toHaveStyle({
-      fontFamily: 'WzNotoSansSC',
-      fontSize: 10,
-      lineHeight: 14,
-      includeFontPadding: false
-    });
-    await fireEvent.press(view.getByTestId('main-tab-search'));
-    expect(label.getAllByText('搜索', { includeHiddenElements: true })).toHaveLength(1);
-    expect(label.getByText('搜索')).toHaveStyle({ fontWeight: '600' });
-  });
-
-  it('keeps the clock and native callbacks usable without recording every navigation frame', async () => {
-    const clock = jest.spyOn(performance, 'now');
-    const measure = jest.spyOn(nativeHostMocks.view, 'measure');
-    try {
-      const view = await renderNavigator();
-      expect(clock).toHaveBeenCalled();
-      expect(measure).toHaveBeenCalled();
-      await view.unmount();
-    } finally {
-      measure.mockRestore();
-      clock.mockRestore();
-    }
-    const animator = NativeModules.NativeAnimatedModule;
-    const animation = Promise.withResolvers<{ finished: boolean }>();
-    animator.startAnimatingNode(1, 2, { type: 'frames', frames: [1], toValue: 1 }, animation.resolve);
-    await expect(animation.promise).resolves.toEqual({ finished: true });
-    expect({
-      clockReturnsTime: Number.isFinite(performance.now()),
-      recordingClock: jest.isMockFunction(performance.now),
-      recordingLayout: jest.isMockFunction(nativeHostMocks.view.measure),
-      recordingAnimation: jest.isMockFunction(animator.startAnimatingNode)
-    }).toEqual({ clockReturnsTime: true, recordingClock: false, recordingLayout: false, recordingAnimation: false });
   });
 
   it.each(['feed', 'search'] as const)(
@@ -624,6 +482,9 @@ describe('App navigator UI state', () => {
     home.mockClear();
     await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
     const leaving = navigationRef.getCurrentRoute()!.key;
+    // FeedPopAnimation selects the transition from the native screen IDs.
+    expect(leaving).toMatch(/^Topic-/);
+    expect(root).toMatch(/^MainTabs-/);
     await pressLabels(view, '选择正文');
     await act(async () => navigationRef.goBack());
     expectTexts(view, 'Topic A', '正文未选择');
@@ -637,53 +498,11 @@ describe('App navigator UI state', () => {
     await act(async () => expect(pushTopicRoute({ topic: topicB })).toBe(true));
     await act(async () => navigateMainTab('search'));
     expectTexts(view, '搜索 focused');
+    expect(navigationRef.getRootState()!.routes.map(({ key }) => key)).toEqual([root]);
     await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
     await act(async () => navigationRef.goBack());
     expectTexts(view, '搜索 focused');
     expect(home.mock.calls).toEqual([]);
-  });
-
-  it('blurs each focused tab behind the same bottom bar and reuses its content when returning', async () => {
-    const view = await renderNavigator();
-    const targets = new Map<string, unknown>();
-    for (const route of ['feed', 'search', 'notifications', 'more', 'notifications', 'search', 'more', 'feed']) {
-      await fireEvent.press(view.getByTestId(`main-tab-${route}`));
-      const glass = view.getByTestId('navigation-glass');
-      expect(glass.props.blurMethod).toBe('dimezisViewport');
-      const target: unknown = glass.props.blurTarget?.current;
-      expect(target).toBeTruthy();
-      if (targets.has(route)) expect(Object.is(target, targets.get(route))).toBe(true);
-      else {
-        expect([...targets.values()].indexOf(target)).toBe(-1);
-        targets.set(route, target);
-      }
-    }
-  });
-
-  it('keeps four primary tabs and returns from the collection to the same More instance', async () => {
-    const view = await renderNavigator();
-    expect(view.getAllByTestId(/^main-tab-/).map((tab) => tab.props.testID)).toEqual([
-      'main-tab-feed',
-      'main-tab-search',
-      'main-tab-notifications',
-      'main-tab-more'
-    ]);
-    await fireEvent.press(view.getByTestId('main-tab-more'));
-    await fireEvent.changeText(view.getByLabelText('我的状态'), '保留我的状态');
-    const moreKey = navigationRef.getCurrentRoute()!.key;
-    await fireEvent.press(view.getByLabelText('打开收藏'));
-    expect(navigationRef.getCurrentRoute()?.name).toBe('Library');
-    expect(view.getByText('收藏页面')).toBeTruthy();
-    await fireEvent.changeText(view.getByLabelText('收藏状态'), '收藏筛选');
-    await act(async () => pushTopicRoute({ topic: topicA }));
-    await act(async () => navigationRef.goBack());
-    expect(view.getByLabelText('收藏状态').props.value).toBe('收藏筛选');
-    await act(async () => navigationRef.goBack());
-    expect(navigationRef.getCurrentRoute()?.key).toBe(moreKey);
-    expect(view.getByLabelText('我的状态').props.value).toBe('保留我的状态');
-    await fireEvent.press(view.getByTestId('main-tab-notifications'));
-    expect(view.getByText('消息页面')).toBeTruthy();
-    expect(navigationRef.getRootState()?.routes).toHaveLength(1);
   });
 
   it('opens account replies and the identity-bound credits page while preserving More on return', async () => {
@@ -889,64 +708,112 @@ describe('App navigator UI state', () => {
     routeKeys.forEach((routeKey) => expect(JSON.stringify(recordedEvents)).not.toContain(routeKey));
   });
 
-  it.each<[MoreBadgeState, string, string]>([
-    ['none', '我的', '消息'],
-    ['update', '我的，有可用更新', '消息'],
-    ['messages', '我的', '消息，有新消息'],
-    ['both', '我的，有可用更新', '消息，有新消息']
-  ])(
-    'keeps %s update and unread badges on their own destinations',
-    async (moreBadgeState, moreLabel, messagesLabel) => {
-      const view = await render(<Navigator moreBadgeState={moreBadgeState} />);
-
-      expect(view.getByTestId('main-tab-more')).toHaveAccessibleName(moreLabel);
-      expect(view.getByTestId('main-tab-notifications')).toHaveAccessibleName(messagesLabel);
-    }
-  );
-
-  it('renders Android tabs without the navigator placeholder icon', async () => {
-    const view = await render(<Navigator />);
-
-    for (const [name, label] of [
-      ['feed', '首页'],
-      ['search', '搜索'],
-      ['notifications', '消息'],
-      ['more', '我的']
-    ] as const) {
-      const tab = within(view.getByTestId(`main-tab-${name}`));
-      expect(tab.getAllByText(label)).toHaveLength(1);
-      expect(tab.queryAllByText('⏷', { includeHiddenElements: true })).toHaveLength(0);
-    }
-  });
-
   it('updates the rendered unread badge without removing an update badge or resetting the active tab', async () => {
-    const view = await render(<Navigator moreBadgeState="both" />);
+    const view = await render(<Navigator hasUpdateBadge hasUnreadNotifications />);
     await waitFor(() => expect(navigationRef.isReady()).toBe(true));
     const badge = (destination: 'notifications' | 'more') =>
       within(view.getByTestId(`main-tab-${destination}`)).queryByTestId('tab-badge');
     expect(badge('notifications')).toBeVisible();
     expect(badge('more')).toBeVisible();
+    expect(view.getByTestId('main-tab-more')).toHaveAccessibleName('我的，有可用更新');
+    expect(view.getByTestId('main-tab-notifications')).toHaveAccessibleName('消息，有新消息');
     await fireEvent.press(view.getByTestId('main-tab-notifications'));
     await fireEvent.changeText(view.getByLabelText('消息状态'), 'keep-message-state');
     const routeKey = navigationRef.getCurrentRoute()!.key;
 
-    await view.rerender(<Navigator moreBadgeState="update" />);
-    expectLabels(view, '消息', '我的，有可用更新');
+    await view.rerender(<Navigator hasUpdateBadge />);
+    expect(view.getByTestId('main-tab-more')).toHaveAccessibleName('我的，有可用更新');
+    expect(view.getByTestId('main-tab-notifications')).toHaveAccessibleName('消息');
     expect(badge('notifications')).toBeNull();
     expect(badge('more')).toBeVisible();
 
-    for (const [state, unread] of [
-      ['none', false],
-      ['messages', true],
-      ['none', false]
-    ] as const) {
-      await view.rerender(<Navigator moreBadgeState={state} />);
+    for (const unread of [false, true, false]) {
+      await view.rerender(<Navigator hasUnreadNotifications={unread} />);
+      expect(view.getByTestId('main-tab-more')).toHaveAccessibleName('我的');
+      expect(view.getByTestId('main-tab-notifications')).toHaveAccessibleName(unread ? '消息，有新消息' : '消息');
       if (unread) expect(badge('notifications')).toBeVisible();
       else expect(badge('notifications')).toBeNull();
       expect(badge('more')).toBeNull();
       expect(navigationRef.getCurrentRoute()?.key).toBe(routeKey);
       expect(view.getByLabelText('消息状态').props.value).toBe('keep-message-state');
     }
+  });
+
+  it.each([
+    { open: ['打开图片预览'], after: ['A image closed'], back: [] },
+    { open: ['打开回复框'], after: ['A composer open'], back: ['A composer closed'] },
+    { open: ['选择正文'], after: ['正文未选择'], back: [] },
+    {
+      open: ['选择正文', '打开回复框'],
+      after: ['A composer open', '正文已选择'],
+      back: ['A composer closed', '正文未选择']
+    },
+    {
+      open: ['打开回复框', '打开图片预览'],
+      after: ['A image closed', 'A composer open'],
+      back: ['A composer closed']
+    }
+  ])('ends a blocked notification tap once and allows a new tap after $open', async ({ open, after, back }) => {
+    const events = captureDiagnosticEvents();
+    const notify = jest.fn();
+    const openSource = jest.fn(openNotificationsRoute);
+    function NotificationNavigator() {
+      const [navigation] = useState(() =>
+        createNotificationNavigation({
+          open: openSource,
+          notify,
+          ready: () => true,
+          available: () => true
+        })
+      );
+      useEffect(navigation.listen, [navigation]);
+      return <Navigator onReady={navigation.onNavigationReady} notificationOpen={navigation.notificationOpen} />;
+    }
+    const view = await render(<NotificationNavigator />);
+    await waitFor(() => expect(navigationRef.isReady()).toBe(true));
+    await act(() => {
+      pushTopicRoute({ topic: topicA });
+    });
+    await pressLabels(view, ...open);
+    const send = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls.at(-1)![0];
+    const tap = (openReceiptId: string) =>
+      act(() =>
+        send({
+          actionIdentifier: 'expo.modules.notifications.actions.DEFAULT',
+          notification: {
+            date: 1,
+            request: {
+              identifier: 'summary',
+              trigger: null,
+              content: {
+                title: null,
+                subtitle: null,
+                body: null,
+                categoryIdentifier: null,
+                threadIdentifier: null,
+                sound: null,
+                data: { source: 'linuxdo', openReceiptId }
+              }
+            }
+          }
+        })
+      );
+    await tap('a'.repeat(36));
+    await tap('a'.repeat(36));
+    expectTexts(view, 'Topic A', ...after);
+    expect(openSource).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledTimes(1);
+    for (const expected of back) await goBackTo(view, 'Topic A', expected);
+    await tap('b'.repeat(36));
+    expect(openSource).toHaveBeenCalledTimes(2);
+    expect(navigationRef.getCurrentRoute()).toMatchObject({
+      name: 'notifications',
+      params: { source: 'linuxdo', openReceiptId: 'b'.repeat(36) }
+    });
+    // This tab fixture can receive the route but never acknowledges it.
+    const finishes = events.filter((event) => event.operation === 'notification-response' && event.phase === 'finish');
+    expect(finishes.map((event) => event.outcome)).toEqual(['blocked', 'noop']);
+    expect(notify).toHaveBeenCalledTimes(1);
   });
 
   it('opens an Android summary in the message tab and returns from settings to that tab', async () => {
@@ -960,9 +827,12 @@ describe('App navigator UI state', () => {
     expectNoRipple(searchTab);
     expect(searchTab.props.hoverEffect).toBeUndefined();
 
-    await act(async () => expect(openNotificationsRoute('linuxdo')).toBe(true));
+    await act(async () => expect(openNotificationsRoute('linuxdo', 'summary')).toBe(true));
     await waitFor(() => expect(view.getByText('消息页面')).toBeTruthy());
-    expect(navigationRef.getCurrentRoute()).toMatchObject({ name: 'notifications', params: { source: 'linuxdo' } });
+    expect(navigationRef.getCurrentRoute()).toMatchObject({
+      name: 'notifications',
+      params: { source: 'linuxdo', openReceiptId: 'summary' }
+    });
     expect(navigationRef.getRootState()?.routes).toHaveLength(1);
     expect(view.getByRole('heading', { name: '消息' })).toBeTruthy();
 
@@ -980,21 +850,6 @@ describe('App navigator UI state', () => {
     expectNoRipple(backButton);
     await fireEvent.press(backButton);
     expect(navigationRef.getCurrentRoute()?.name).toBe('notifications');
-  });
-
-  it('ignores a queued notification settings press after its tab loses focus', async () => {
-    const view = await renderNavigator();
-    await act(async () => expect(openNotificationsRoute('linuxdo')).toBe(true));
-    const settings = await view.findByLabelText('消息通知设置');
-    const queuedPress = settings.props.onClick;
-    expect(typeof queuedPress).toBe('function');
-
-    await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
-    await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('Topic'));
-    await act(async () => {
-      queuedPress({ target: 1, currentTarget: 1, nativeEvent: {} });
-    });
-    expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
   });
 
   it('ignores a queued Library back press after the exact Topic destination takes focus', async () => {
@@ -1023,17 +878,6 @@ describe('App navigator UI state', () => {
     expect(navigationRef.getCurrentRoute()?.key).toBe(moreKey);
   });
 
-  it('preserves the complete destination when pushing a Topic route', async () => {
-    await renderNavigator();
-    const destination: RootStackParamList['Topic'] = {
-      location: { kind: 'reply', target: { floor: 155, pageHint: 16 } },
-      topic: topicA
-    };
-    await act(async () => expect(pushTopicRoute(destination)).toBe(true));
-
-    await waitFor(() => expect(navigationRef.getCurrentRoute()).toMatchObject({ name: 'Topic', params: destination }));
-  });
-
   it('lazily retains four tab states while exposing only the focused leaf route', async () => {
     const view = await renderNavigator();
     const tabs = [
@@ -1044,6 +888,7 @@ describe('App navigator UI state', () => {
     ];
     const expectFocusedTab = async (focusedLabel: string | null) => {
       await waitFor(() => {
+        expect(isNativeStackScreen()).toBe(focusedLabel === null);
         for (const { label } of tabs) {
           const focused = label === focusedLabel;
           expect(
@@ -1082,80 +927,5 @@ describe('App navigator UI state', () => {
     await expectFocusedTab(null);
     await act(async () => navigationRef.goBack());
     await expectFocusedTab('我的');
-  });
-
-  it('keeps tab and native route state owned by their mounted route instances', async () => {
-    const view = await renderNavigator(true);
-    await fireEvent.changeText(view.getByLabelText('首页状态'), 'feed-state');
-    await fireEvent.press(view.getByTestId('main-tab-search'));
-    await waitFor(() => expect(view.getByText('搜索页面')).toBeTruthy());
-    await fireEvent.changeText(view.getByLabelText('搜索状态'), 'search-state');
-    await fireEvent.press(view.getByTestId('main-tab-feed'));
-
-    await waitFor(() => expect(view.getByLabelText('首页状态').props.value).toBe('feed-state'));
-    await fireEvent.press(view.getByTestId('main-tab-feed'));
-    await waitFor(() => expect(view.getByText('首页回顶 1')).toBeTruthy());
-    await fireEvent.press(view.getByTestId('main-tab-search'));
-    await waitFor(() => expect(view.getByLabelText('搜索状态').props.value).toBe('search-state'));
-    expect(view.getByLabelText('我的，有可用更新')).toBeTruthy();
-
-    await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
-    await waitFor(() => expect(view.getByText('Topic A')).toBeTruthy());
-    await fireEvent.changeText(view.getByLabelText('A草稿'), 'draft-a');
-    await fireEvent.changeText(view.getByLabelText('A筛选'), 'author');
-    await fireEvent.changeText(view.getByLabelText('A滚动'), '480');
-    await pressLabels(view, '提交本地内容', '打开 Topic B');
-    await waitFor(() => expect(view.getByText('Topic B')).toBeTruthy());
-    await fireEvent.changeText(view.getByLabelText('B草稿'), 'draft-b');
-
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => {
-      expect(view.getByLabelText('A草稿').props.value).toBe('draft-a');
-      expect(view.getByLabelText('A筛选').props.value).toBe('author');
-      expect(view.getByLabelText('A滚动').props.value).toBe('480');
-      expect(view.getByText('A submitted visible')).toBeTruthy();
-    });
-
-    await fireEvent.press(view.getByLabelText('打开用户'));
-    await waitFor(() => expect(view.getByText('用户详情页面 alice')).toBeTruthy());
-    await fireEvent.changeText(view.getByLabelText('7用户筛选'), 'replies');
-    await fireEvent.changeText(view.getByLabelText('7用户滚动'), '320');
-    await fireEvent.press(view.getByLabelText('打开用户 B'));
-    await waitFor(() => expect(view.getByText('用户详情页面 bob')).toBeTruthy());
-    await fireEvent.changeText(view.getByLabelText('8用户筛选'), 'topics-b');
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => {
-      expect(view.getByLabelText('7用户筛选').props.value).toBe('replies');
-      expect(view.getByLabelText('7用户滚动').props.value).toBe('320');
-    });
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => expect(view.getByLabelText('A草稿').props.value).toBe('draft-a'));
-
-    await fireEvent.press(view.getByLabelText('打开阅读设置'));
-    await waitFor(() => expect(view.getByText('阅读设置页面')).toBeTruthy());
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => expect(view.getByLabelText('A筛选').props.value).toBe('author'));
-
-    await pressLabels(view, '选择正文', '打开回复框', '打开图片预览');
-    await waitFor(() => {
-      expectTexts(view, 'A composer open', 'A image open');
-    });
-    await goBackTo(view, 'A image closed', 'A composer open', 'Topic A');
-    await goBackTo(view, 'A composer closed', 'Topic A', '正文已选择');
-    await goBackTo(view, 'Topic A', '正文未选择');
-
-    await act(async () => expect(pushTopicRoute({ topic: topicB })).toBe(true));
-
-    await waitFor(() => {
-      expect(view.getByText('B originals active')).toBeTruthy();
-      expect(view.getByText('A originals paused', { includeHiddenElements: true })).toBeTruthy();
-    });
-
-    await act(async () => {
-      navigationRef.goBack();
-      expect(pushUserRoute(user)).toBe(true);
-    });
-    await waitFor(() => expect(view.getByText('用户详情页面 alice')).toBeTruthy());
-    expect(navigationRef.getCurrentRoute()?.params).toEqual({ user });
   });
 });

@@ -80,12 +80,7 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
   private var dismissOnDisable = false
   private val defaultDescendantFocusability = descendantFocusability
   private var hiddenLayoutHeight = 0
-  private sealed class HideCycle(val request: HideRequest?) {
-    data object Idle : HideCycle(null)
-    class Active(request: HideRequest) : HideCycle(request)
-  }
-  private var hideCycle: HideCycle = HideCycle.Idle
-  private val pending: HideRequest? get() = hideCycle.request
+  private var pending: HideRequest? = null
   private sealed class BackPair(val downTime: Long?) {
     data object Idle : BackPair(null)
     class Armed(downTime: Long, val focus: View, val token: IBinder?) : BackPair(downTime)
@@ -372,7 +367,7 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
     if (focus == null || token == null) { reply(false); return }
     val request = HideRequest(focus, token, requestId == null)
     requestId?.let(request.commands::add)
-    hideCycle = HideCycle.Active(request)
+    pending = request
     if (Build.VERSION.SDK_INT < 30 || !canControlVisibleIme() || windowInsetsController == null) {
       fallback(request)
       return
@@ -522,7 +517,7 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
 
   private fun complete(request: HideRequest, success: Boolean) {
     if (pending !== request) return
-    hideCycle = HideCycle.Idle
+    pending = null
     stopAnimator(request)
     clearDrawWait(request)
     request.commands.forEach { emitKeyboardHidden(it, success) }

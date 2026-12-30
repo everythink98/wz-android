@@ -136,8 +136,7 @@ export function useComposerHostActionBridge(
               if (!service.onUseLinuxDoTemplate) throw new Error('当前入口不支持动态模板');
               const id = String((data as { id?: unknown } | undefined)?.id || '').trim();
               if (!id) throw new Error('模板 id 不正确');
-              await service.onUseLinuxDoTemplate(id);
-              return { used: true };
+              return service.onUseLinuxDoTemplate(id);
             }
             default:
               throw new Error('当前入口不支持此操作');

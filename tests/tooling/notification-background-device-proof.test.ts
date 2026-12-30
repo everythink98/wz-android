@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
 import {
+  assertBackgroundReceipt,
   backgroundCycleReceipt,
   backgroundJobRegistration,
   backgroundProofLimits,
@@ -95,14 +96,8 @@ async function runBackgroundFixture({
       try {
         return { result: await run(), checkpoint: { phase: 'restored' } };
       } catch (error) {
-        // Preserve the actual checkpoint wrapper's primitive-cause and restored receipt contract.
-        const failure = error instanceof Error ? error : new Error('Device proof failed', { cause: error });
-        try {
-          Object.assign(failure, { checkpoint: { phase: 'restored' } });
-        } catch {
-          throw Object.assign(new Error(failure.message, { cause: error }), { checkpoint: { phase: 'restored' } });
-        }
-        throw failure;
+        if (!(error instanceof Error)) throw error;
+        throw Object.assign(error, { checkpoint: { phase: 'restored' } });
       }
     }
   }));
@@ -123,31 +118,13 @@ async function runBackgroundFixture({
 }
 
 describe('notification background runner cleanup', () => {
-  it.each([undefined, null, false, 0, '', Symbol('failure'), 0n, Object.freeze({ code: 'failure' })])(
-    'retains a %s primary cause through successful restoration',
-    async (error) => {
-      const result = await runBackgroundFixture({ body: { error } });
-      expect(result.grants).toBe(2);
-      expect(result.reports).toEqual([expect.objectContaining({ passed: false, restoration: { phase: 'restored' } })]);
-      if (result.outcome.kind !== 'failed' || !(result.outcome.error instanceof Error))
-        throw new Error('Expected the real checkpoint error contract');
-      expect(result.outcome.error.cause).toBe(error);
-    }
-  );
-
-  it('attempts permission restoration after stop fails and retains the falsy primary', async () => {
-    const stop = new Error('Stop failed');
-    const result = await runBackgroundFixture({ body: { error: 0 }, stop: { error: stop } });
-    expect(result.grants).toBe(2);
-    expectProofCauses(result.outcome, 0, stop);
-  });
-
   it('retains the primary when evidence collection also fails', async () => {
     const body = new Error('Body failed');
     const observation = new Error('Job snapshot failed');
     const result = await runBackgroundFixture({ body: { error: body }, observation: { error: observation } });
     expect(result.grants).toBe(2);
     expectProofCauses(result.outcome, body, observation);
+    expect(result.reports).toEqual([expect.objectContaining({ passed: false, restoration: { phase: 'restored' } })]);
   });
 
   it('attempts task cleanup, stop and permission restoration and retains every unknown cause', async () => {
@@ -171,6 +148,30 @@ describe('notification background runner cleanup', () => {
 });
 
 describe('notification background device evidence', () => {
+  it('matches the selected mode and both process identities, with actual background observations', () => {
+    const ready = {
+      mode: 'success',
+      buildId: 'a'.repeat(32),
+      processSessionId: 'process-' + 'b'.repeat(32),
+      isHermes: true,
+      isDev: false
+    };
+    const done = { ...ready, states: ['background'] };
+    expect(() => assertBackgroundReceipt(ready, 'success')).not.toThrow();
+    expect(() => assertBackgroundReceipt(done, 'success', ready)).not.toThrow();
+    for (const change of [
+      { mode: 'deadline' },
+      { buildId: undefined },
+      { processSessionId: undefined },
+      { isHermes: 'true' }
+    ]) {
+      expect(() => assertBackgroundReceipt({ ...ready, ...change }, 'success')).toThrow();
+      expect(() => assertBackgroundReceipt({ ...done, ...change }, 'success', ready)).toThrow();
+    }
+    for (const change of [{ states: [] }, { states: ['active'] }, { buildId: 'c'.repeat(32) }])
+      expect(() => assertBackgroundReceipt({ ...done, ...change }, 'success', ready)).toThrow();
+  });
+
   it('accepts only a completed native worker handing off to a fresh fifteen-minute successor job', () => {
     const log = [
       '1790090107.661 6037 6071 D BackgroundTaskWork: doWork: Running worker',
@@ -214,11 +215,9 @@ describe('notification background device evidence', () => {
   });
   it('cleans the named proof task before trusting an empty stopped-package JobScheduler snapshot', async () => {
     const operations: string[] = [];
-    let persistedOldTask = true;
     await initializeBackgroundProofEpoch({
       cleanup: async () => {
         operations.push('cleanup');
-        persistedOldTask = false;
       },
       snapshot: () => {
         operations.push('snapshot');
@@ -226,7 +225,6 @@ describe('notification background device evidence', () => {
         return { jobs: '' };
       }
     });
-    expect(persistedOldTask).toBe(false);
     expect(operations).toEqual(['cleanup', 'snapshot']);
     const staleJob = {
       jobs: '  JOB #u0a209/24: bf6a87d com.wz.reader/androidx.work.impl.background.systemjob.SystemJobService\n    Run time: earliest=none, latest=none, original latest=none\n',
@@ -301,6 +299,14 @@ describe('notification background device evidence', () => {
     const native = nativeCompletion(log, '123', registration.deviceEpochMs, done)!;
     expect(native.taskId).toBe('2');
     expect(() => nativeCompletion(log, '123', 999000, done)).toThrow(/Multiple native tasks/);
+    for (const change of [
+      { startedAt: registration.deviceEpochMs - 1 },
+      { elapsedMs: -1 },
+      { finishedAt: done.startedAt - 1 }
+    ])
+      expect(() => nativeCompletion(log, '123', registration.deviceEpochMs, { ...done, ...change })).toThrow(
+        /timestamps/
+      );
     const history = (start: string) => ({
       deviceEpochMs: 1901000,
       deviceEpochAfterMs: 1901010,

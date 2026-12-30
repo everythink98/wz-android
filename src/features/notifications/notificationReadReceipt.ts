@@ -4,295 +4,226 @@ import type {
   NotificationMarkResult,
   PrivateTopicTimings
 } from '@/domain/notifications/models';
-import type { RequestDispatchState } from '@/platform/network/request';
-import type { ForumWrites, NotificationReadState, SettledMark } from '@/platform/query/forumWrites';
+import { privateTopicConversationId, privateTopicNotificationId } from '@/domain/notifications/conversations';
+import type { ForumWrites, NotificationReadState, SettledMark } from '@/forum/forumWrites';
 
 type Attempt = {
   token: symbol;
   controller: AbortController;
-  dispatch: RequestDispatchState;
+  dispatch: { mayHaveSent: boolean };
   messageIds: string[];
-  privateReading?: ViewportReading & { through: number };
+  reading?: PrivateTopicTimings;
 };
-type ViewportReading = { topicTime: number; timings: Record<number, number> };
-const privateReadDwellMs = 1000;
-const idle: SettledMark = { phase: 'idle', messages: new Map(), confirmedPrivateFloor: 0 };
 
-// Discourse confirms a private topic through a floor. A later read can settle an earlier lost receipt.
-function privateReadProgress(previous: SettledMark, confirmed: number, attempted = 0): SettledMark {
-  const confirmedPrivateFloor = Math.max(previous.confirmedPrivateFloor, confirmed);
-  const through = Math.max(previous.unconfirmedPrivateFloor ?? 0, attempted);
-  if (through > confirmedPrivateFloor)
-    return { ...previous, phase: 'retryable', confirmedPrivateFloor, unconfirmedPrivateFloor: through };
-  return { phase: 'confirmed', messages: previous.messages, confirmedPrivateFloor };
-}
-
-export function privateTopicReadTarget(conversationId: string) {
-  return JSON.stringify(['private-topic', conversationId]);
-}
-
-export function notificationReadTarget({ source, target, id, remoteReadId }: ForumNotification) {
-  if (source === 'nodeseek' && target.type === 'private-conversation')
+export const privateTopicReadTarget = privateTopicNotificationId;
+export function notificationReadTarget(item: ForumNotification) {
+  if (item.source === 'linuxdo' && item.remoteReadId) return JSON.stringify(['remote', item.remoteReadId]);
+  const topic = privateTopicConversationId(item);
+  if (topic) return privateTopicReadTarget(topic);
+  const { target } = item;
+  if (item.source === 'nodeseek' && target.type === 'private-conversation')
     return JSON.stringify([target.type, target.conversationId]);
-  if (target.type === 'chat-channel' && !remoteReadId) return JSON.stringify([target.type, target.channelId]);
-  if (source === 'linuxdo') {
-    // Discourse can present one notification in several menus under different display IDs.
-    if (remoteReadId) return JSON.stringify(['item', remoteReadId]);
-    if (target.type === 'private-conversation' && id === `private-topic:${target.conversationId}`)
-      return privateTopicReadTarget(target.conversationId);
-  }
-  // NodeSeek can reuse the same server row for a different delivery.
-  return JSON.stringify(['item', id]);
+  if (target.type === 'chat-channel') return JSON.stringify([target.type, target.channelId]);
+  return item.id;
 }
 
 export function notificationReadTargets(item: ForumNotification, detail: NotificationDetail) {
   if (item.source === 'nodeseek' && item.target.type === 'private-conversation') {
     const unread = detail.unreadMessageIds ?? [];
     const unknown = detail.unknownReadMessageIds;
-    // Only explicit unread IDs can be sent. An unresolved incoming message still needs a read.
-    return { unread, unknown, pending: unknown ? [...unread, ...unknown] : unread };
+    return { unread, unknown, pending: unread.concat(unknown ?? []) };
   }
   if (item.target.type === 'chat-channel' && !item.remoteReadId) {
-    const latest = detail.messages?.at(-1);
-    const unread = latest ? [latest.id] : [];
+    const latest = detail.messages?.at(-1)?.id;
+    const unread = latest ? [latest] : [];
     return { unread, pending: unread };
   }
 }
 
-function publishMark(session: ForumWrites, target: string, state: NotificationReadState) {
-  if (!session.active) return;
-  session.marks.set(target, state);
+const empty: SettledMark = { phase: 'idle', messages: new Map(), confirmedPrivateFloor: 0 };
+function settled(value: NotificationReadState) {
+  return value.phase === 'pending' ? value.previous : value;
+}
+export function observePrivateProgress(session: ForumWrites, target: string, lastRead: number | undefined) {
+  if (!session.active || !lastRead) return;
+  const state = session.marks.get(target) ?? empty;
+  const previous = settled(state);
+  if (lastRead <= previous.confirmedPrivateFloor) return;
+  const next = { ...previous, confirmedPrivateFloor: lastRead };
+  if (lastRead >= (next.unconfirmedPrivateFloor ?? 0)) {
+    next.phase = 'confirmed';
+    delete next.unconfirmedPrivateFloor;
+  }
+  session.marks.set(target, state.phase === 'pending' ? { ...state, previous: next } : next);
   session.notify();
 }
 
-export function observePrivateProgress(session: ForumWrites, target: string, lastRead: number | undefined) {
-  if (!session.active || lastRead === undefined) return;
-  const state = session.marks.get(target) ?? idle;
-  const previous = state.phase === 'pending' ? state.previous : state;
-  if (lastRead <= previous.confirmedPrivateFloor) return;
-  const progress = privateReadProgress(previous, lastRead);
-  const next: NotificationReadState = state.phase === 'pending' ? { ...state, previous: progress } : progress;
-  publishMark(session, target, next);
-}
-
 export function createNotificationReadReceipt(session: ForumWrites, target: string) {
-  // Only the initiating view owns the request and its reading time.
-  const read = () => session.marks.get(target) ?? idle;
-  const publish = (state: NotificationReadState) => publishMark(session, target, state);
-  const confirmedFloor = () => {
-    const state = read();
-    return (state.phase === 'pending' ? state.previous : state).confirmedPrivateFloor;
-  };
+  const snapshot = () => session.marks.get(target) ?? empty;
+  const prior = () => settled(snapshot());
   let active: Attempt | undefined;
-  let viewport: { floors: readonly number[]; at: number } | undefined;
+  const owns = (attempt: Attempt) => {
+    const state = snapshot();
+    return session.active && active === attempt && state.phase === 'pending' && state.token === attempt.token;
+  };
+  function publish(mark: NotificationReadState) {
+    session.marks.set(target, mark);
+    session.notify();
+  }
+
+  // Time belongs to the mounted conversation. Only server evidence and submitted ids cross views.
+  let visible: readonly number[] = [];
+  let since = 0;
   let topicTime = 0;
-  let timings: Record<number, number> = {};
-  const qualifiedFloors = new Set<number>();
-  let dispatchedReading: ViewportReading | undefined;
-  let privateWake: ReturnType<typeof setTimeout> | undefined;
-  let privateObservation: { lastRead: number | undefined; onReady: (reading: PrivateTopicTimings) => void } | undefined;
-  const cancelPrivateWake = () => {
-    if (privateWake !== undefined) clearTimeout(privateWake);
-    privateWake = undefined;
-  };
-  const advanceViewport = (at: number) => {
-    if (!viewport || at < viewport.at) return;
-    const elapsed = Math.floor(at) - Math.floor(viewport.at);
-    if (viewport.floors.length) topicTime += elapsed;
-    const confirmedPrivateFloor = confirmedFloor();
-    for (const floor of viewport.floors) {
-      if (floor <= confirmedPrivateFloor) continue;
-      const dwell = (timings[floor] || 0) + elapsed;
-      timings[floor] = dwell;
-      if (dwell >= privateReadDwellMs) qualifiedFloors.add(floor);
+  const dwell = new Map<number, number>();
+  const sent = new Map<number, number>();
+  let wake: ReturnType<typeof setTimeout> | undefined;
+  let ready: ((reading: PrivateTopicTimings) => void) | undefined;
+  let entry: string | null | undefined;
+  function observePrivatePosts(floors: readonly number[], at: number) {
+    const elapsed = Math.max(0, at - since);
+    if (visible.length) topicTime += elapsed;
+    for (const floor of visible) dwell.set(floor, (dwell.get(floor) ?? 0) + elapsed);
+    visible = floors;
+    since = at;
+  }
+  function privateTopicTimings(lastRead: number | undefined, at = since): PrivateTopicTimings | undefined {
+    observePrivatePosts(visible, at);
+    const floor = Math.max(lastRead ?? 0, prior().confirmedPrivateFloor);
+    const timings: Record<number, number> = {};
+    for (const [n, total] of dwell) {
+      if (n <= floor || total < 1000) continue;
+      const additional = Math.floor(Math.min(topicTime, total - (sent.get(n) ?? 0)));
+      if (additional > 0) timings[n] = additional;
     }
-    viewport.at = at;
-  };
-  const stopPrivateReading = () => {
-    cancelPrivateWake();
-    privateObservation = undefined;
-    if (viewport) advanceViewport(performance.now());
-    viewport = undefined;
-  };
-  const clearViewport = () => {
-    stopPrivateReading();
-    topicTime = 0;
-    timings = {};
-    qualifiedFloors.clear();
-    dispatchedReading = undefined;
-  };
-  const owned = (attempt: Attempt) => {
-    const state = read();
-    if (
-      active === attempt &&
-      !attempt.controller.signal.aborted &&
-      state.phase === 'pending' &&
-      state.token === attempt.token
-    )
-      return state.previous;
-  };
-  const finishAttempt = (attempt: Attempt) => {
-    const previous = owned(attempt);
-    if (active === attempt) active = undefined;
-    // A lost POST can already have counted this interval. A read-only preflight consumes no time.
-    if (previous && attempt.dispatch.mayHaveSent && attempt.privateReading) dispatchedReading = attempt.privateReading;
-    return previous;
-  };
-  const requireRetry = (previous: SettledMark, attempt: Attempt) => {
-    if (attempt.privateReading) {
-      publish(privateReadProgress(previous, 0, attempt.privateReading.through));
-      return;
-    }
-    const messages = new Map(previous.messages);
-    for (const id of attempt.messageIds) messages.set(id, 'attempted');
-    publish({ ...previous, phase: 'retryable', messages });
-  };
-  const privateTopicTimings = (lastRead: number | undefined, at?: number): PrivateTopicTimings | undefined => {
-    if (at !== undefined) advanceViewport(at);
-    const readThrough = Math.max(lastRead ?? 0, confirmedFloor());
-    const duration = topicTime - (dispatchedReading?.topicTime ?? 0);
-    let visited: Record<number, number> | undefined;
-    for (const floor of qualifiedFloors) {
-      if (floor <= readThrough) continue;
-      const elapsed = timings[floor]! - (dispatchedReading?.timings[floor] ?? 0);
-      if (elapsed > 0) (visited ??= {})[floor] = elapsed;
-    }
-    return visited ? { topicTime: duration, timings: visited } : undefined;
-  };
-  const recheckPrivateRead = () => {
-    cancelPrivateWake();
-    const state = read();
-    if (!session.active || !viewport?.floors.length || !privateObservation || state.phase === 'pending') return;
-    const { lastRead, onReady } = privateObservation;
-    const readThrough = Math.max(lastRead ?? 0, state.confirmedPrivateFloor, state.unconfirmedPrivateFloor ?? 0);
-    advanceViewport(performance.now());
-    const reading = privateTopicTimings(readThrough);
+    // Keep fractional dwell until dispatch so only the whole milliseconds sent are deducted.
+    if (Object.keys(timings).length) return { topicTime: Math.floor(topicTime), timings };
+  }
+  function schedule() {
+    clearTimeout(wake);
+    if (!ready || !session.active || !visible.length || snapshot().phase === 'pending') return;
+    const { confirmedPrivateFloor, unconfirmedPrivateFloor = 0 } = prior();
+    const floor = Math.max(confirmedPrivateFloor, unconfirmedPrivateFloor);
+    const reading = privateTopicTimings(floor, performance.now());
     if (reading) {
-      onReady(reading);
-      return;
+      const notify = ready;
+      ready = undefined;
+      notify(reading);
+    } else {
+      const wait = Math.min(...visible.filter((n) => n > floor).map((n) => 1000 - (dwell.get(n) ?? 0)));
+      if (Number.isFinite(wait)) wake = setTimeout(schedule, Math.max(1, Math.ceil(wait)));
     }
-    let delay = Infinity;
-    for (const floor of viewport.floors) {
-      if (floor > readThrough) delay = Math.min(delay, privateReadDwellMs - (timings[floor] || 0));
+  }
+  function stopPrivateReading() {
+    clearTimeout(wake);
+    ready = undefined;
+    observePrivatePosts([], performance.now());
+  }
+  function settle(attempt: Attempt, result: NotificationMarkResult, pending?: readonly string[]) {
+    if (!owns(attempt)) return false;
+    active = undefined;
+    const previous = prior();
+    const messages = new Map(previous.messages);
+    for (const id of attempt.messageIds) messages.set(id, result.confirmed ? 'confirmed' : 'attempted');
+    let incomplete = !result.confirmed || !!pending?.some((id) => messages.get(id) !== 'confirmed');
+    const next: SettledMark = { ...previous, messages };
+    const reading = attempt.reading;
+    if (reading) {
+      if (attempt.dispatch.mayHaveSent) {
+        topicTime = Math.max(0, topicTime - reading.topicTime);
+        for (const [key, time] of Object.entries(reading.timings)) sent.set(+key, (sent.get(+key) ?? 0) + time);
+      }
+      const through = Math.max(0, ...Object.keys(reading.timings).map(Number));
+      next.confirmedPrivateFloor = Math.max(
+        next.confirmedPrivateFloor,
+        result.privateLastReadPostNumber ?? (result.confirmed ? through : 0)
+      );
+      next.unconfirmedPrivateFloor = Math.max(next.unconfirmedPrivateFloor ?? 0, through);
+      incomplete = next.unconfirmedPrivateFloor > next.confirmedPrivateFloor;
+      if (!incomplete) delete next.unconfirmedPrivateFloor;
     }
-    if (Number.isFinite(delay)) privateWake = setTimeout(recheckPrivateRead, delay);
-  };
+    next.phase = incomplete ? 'retryable' : 'confirmed';
+    publish(next);
+    schedule();
+    return incomplete || !!result.remainingUnread;
+  }
   return {
     subscribe: session.subscribe,
-    snapshot: read,
-    owns: (attempt: Attempt) => Boolean(owned(attempt)),
+    snapshot,
+    owns,
+    get phase() {
+      return snapshot().phase;
+    },
+    privateTopicTimings,
+    observePrivatePosts,
     stopPrivateReading,
     schedulePrivateRead(lastRead: number | undefined, onReady: (reading: PrivateTopicTimings) => void) {
       observePrivateProgress(session, target, lastRead);
-      privateObservation = { lastRead, onReady };
-      recheckPrivateRead();
+      ready = onReady;
+      schedule();
     },
-    privateTopicTimings,
     preparePrivateRead(attempt: Attempt, reading: PrivateTopicTimings, lastRead: number | undefined) {
-      if (!owned(attempt)) return;
-      observePrivateProgress(session, target, lastRead);
-      const through = confirmedFloor();
-      const entries = Object.entries(reading.timings).filter(([floor]) => Number(floor) > through);
-      if (!entries.length) return;
-      return {
-        topicTime: reading.topicTime,
-        timings: Object.fromEntries(entries),
-        // The preflight is authoritative even if the subsequent POST or readback fails.
-        reconcileProgress(floor: number) {
-          if (!owned(attempt)) return floor;
-          observePrivateProgress(session, target, floor);
-          return confirmedFloor();
-        }
+      if (!owns(attempt)) return;
+      const reconcileProgress = (floor: number) => {
+        if (owns(attempt)) observePrivateProgress(session, target, floor);
+        return prior().confirmedPrivateFloor;
       };
+      const progress = reconcileProgress(lastRead ?? 0);
+      const timings = Object.fromEntries(Object.entries(reading.timings).filter(([n]) => +n > progress));
+      if (!Object.keys(timings).length) return;
+      attempt.reading = { topicTime: reading.topicTime, timings };
+      return { ...attempt.reading, reconcileProgress };
     },
-    get phase() {
-      return read().phase;
-    },
-    observePrivatePosts(floors: readonly number[], at: number) {
-      advanceViewport(at);
-      viewport = { floors, at };
-      if (!floors.length) cancelPrivateWake();
+    observeChannelMessage(latest: string | undefined) {
+      if (entry === undefined) entry = latest ?? null;
+      return !!latest && latest !== entry;
     },
     canMarkAutomatically(ids?: readonly string[]) {
-      if (!session.active) return false;
-      const state = read();
+      const state = snapshot();
       return (
-        state.phase === 'idle' || (state.phase !== 'pending' && Boolean(ids?.some((id) => !state.messages.has(id))))
+        session.active &&
+        state.phase !== 'pending' &&
+        (ids ? ids.some((id) => !state.messages.has(id)) : state.phase === 'idle')
       );
     },
-    begin(privateTimings?: PrivateTopicTimings) {
-      const state = read();
-      if (!session.active || state.phase === 'pending') return null;
-      cancelPrivateWake();
-      const privateReading = privateTimings && {
-        through: Math.max(...Object.keys(privateTimings.timings).map(Number)),
-        topicTime,
-        timings: { ...timings }
-      };
-      const attempt: Attempt = {
-        token: Symbol(),
-        controller: new AbortController(),
-        dispatch: { mayHaveSent: false },
-        messageIds: [],
-        privateReading
-      };
-      active = attempt;
-      publish({ phase: 'pending', previous: state, token: attempt.token });
-      return attempt;
+    begin(reading?: PrivateTopicTimings) {
+      const previous = snapshot();
+      if (!session.active || previous.phase === 'pending') return null;
+      const token = Symbol();
+      active = { token, controller: new AbortController(), dispatch: { mayHaveSent: false }, messageIds: [], reading };
+      publish({ phase: 'pending', token, previous });
+      return active;
     },
-    select(attempt: Attempt, ids: readonly string[] | undefined, explicitRetry: boolean) {
-      const previous = owned(attempt);
-      if (!previous) return [];
-      const selected = (ids || []).filter((id) =>
-        explicitRetry ? previous.messages.get(id) !== 'confirmed' : !previous.messages.has(id)
-      );
-      attempt.messageIds = selected;
-      return selected;
+    select(attempt: Attempt, ids: readonly string[] | undefined, explicit: boolean) {
+      if (!owns(attempt)) return [];
+      const { messages } = prior();
+      return (attempt.messageIds = (ids ?? []).filter((id) =>
+        explicit ? messages.get(id) !== 'confirmed' : !messages.has(id)
+      ));
     },
     noMessages(attempt: Attempt, ids: readonly string[] | undefined) {
-      const previous = finishAttempt(attempt);
-      if (previous) {
-        const remaining = ids?.some((id) => previous.messages.get(id) !== 'confirmed');
-        publish({ ...previous, phase: remaining ? 'retryable' : 'confirmed' });
-      }
-      return read().phase;
+      settle(attempt, { confirmed: true }, ids);
+      return snapshot().phase;
     },
-    completed(attempt: Attempt, result: NotificationMarkResult, remainingIds?: readonly string[]) {
-      const previous = finishAttempt(attempt);
-      if (!previous) return false;
-      if (attempt.privateReading) {
-        const { through } = attempt.privateReading;
-        const confirmed = result.privateLastReadPostNumber ?? (result.confirmed ? through : 0);
-        const progress = privateReadProgress(previous, confirmed, through);
-        for (const floor of qualifiedFloors) if (floor <= progress.confirmedPrivateFloor) qualifiedFloors.delete(floor);
-        publish(progress);
-        recheckPrivateRead();
-        return result.remainingUnread || progress.phase === 'retryable';
-      }
-      if (!result.confirmed) {
-        requireRetry(previous, attempt);
-        return true;
-      }
-      const messages = new Map(previous.messages);
-      attempt.messageIds.forEach((id) => messages.set(id, 'confirmed'));
-      const remaining = result.remainingUnread || Boolean(remainingIds?.some((id) => messages.get(id) !== 'confirmed'));
-      publish({ ...previous, phase: remaining ? 'retryable' : 'confirmed', messages });
-      return remaining;
-    },
+    completed: settle,
     failed(attempt: Attempt) {
-      const previous = finishAttempt(attempt);
-      if (previous) requireRetry(previous, attempt);
+      settle(attempt, { confirmed: false });
     },
     cancel() {
-      if (active) {
-        const attempt = active;
-        const previous = finishAttempt(attempt);
-        // Losing focus cancels a viewport, but cannot retract a write already handed to the transport.
-        if (previous && attempt.dispatch.mayHaveSent) requireRetry(previous, attempt);
-        else if (previous) publish(previous);
-        attempt.controller.abort();
+      stopPrivateReading();
+      entry = undefined;
+      topicTime = 0;
+      dwell.clear();
+      sent.clear();
+      if (!active || !owns(active)) return;
+      const attempt = active;
+      if (attempt.dispatch.mayHaveSent) settle(attempt, { confirmed: false });
+      else {
+        active = undefined;
+        publish(prior());
       }
-      clearViewport();
+      sent.clear();
+      attempt.controller.abort();
     }
   };
 }

@@ -94,34 +94,15 @@ describe('notification source lifecycle', () => {
     expect(paths.length - 1).toBe(1025);
   });
 
-  it('requires a fresh store read only for the source whose cleanup finished', async () => {
+  it('shares one failing cleanup and requires a fresh read for that source after retry', async () => {
     const registry = createNotificationSourceLifecycleRegistry();
     const loaded = registry.getSnapshot();
-    expect(notificationSourceCleanupSettled(registry.getSnapshot(), loaded, 'nodeseek')).toBe(true);
+    const gate = Promise.withResolvers<void>();
+    const cleanup = vi.fn(() => gate.promise);
     registry.markCleaning(['nodeseek']);
-    expect(notificationSourceCleanupSettled(registry.getSnapshot(), loaded, 'nodeseek')).toBe(false);
-    await registry.runCleanup('nodeseek', async () => undefined).operation;
-    expect(notificationSourceCleanupSettled(registry.getSnapshot(), loaded, 'nodeseek')).toBe(false);
-    expect(notificationSourceCleanupSettled(registry.getSnapshot(), loaded, 'linuxdo')).toBe(true);
-    const reloaded = registry.getSnapshot();
-    expect(notificationSourceCleanupSettled(registry.getSnapshot(), reloaded, 'nodeseek')).toBe(true);
-  });
-
-  it('serializes cleanup and keeps failures paused until a successful retry', async () => {
-    const registry = createNotificationSourceLifecycleRegistry();
-    let rejectCleanup!: (error: Error) => void;
-    const cleanup = vi.fn(
-      () =>
-        new Promise<void>((_resolve, reject) => {
-          rejectCleanup = reject;
-        })
-    );
-    registry.markCleaning(['nodeseek']);
-
     const first = registry.runCleanup('nodeseek', cleanup);
     const duplicate = registry.runCleanup('nodeseek', cleanup);
-    await Promise.resolve();
-    rejectCleanup(new Error('cleanup failed'));
+    gate.reject(new Error('cleanup failed'));
     await expect(first.operation).rejects.toThrow('cleanup failed');
 
     expect(duplicate).toEqual({ operation: first.operation, started: false });
@@ -130,6 +111,9 @@ describe('notification source lifecycle', () => {
 
     const retry = registry.runCleanup('nodeseek', async () => undefined);
     await expect(retry.operation).resolves.toBeUndefined();
-    expect(registry.getSnapshot().nodeseek.phase).toBe('clean');
+    const reloaded = registry.getSnapshot();
+    expect(notificationSourceCleanupSettled(reloaded, loaded, 'nodeseek')).toBe(false);
+    expect(notificationSourceCleanupSettled(reloaded, loaded, 'linuxdo')).toBe(true);
+    expect(notificationSourceCleanupSettled(reloaded, reloaded, 'nodeseek')).toBe(true);
   });
 });

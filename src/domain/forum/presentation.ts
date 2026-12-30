@@ -13,12 +13,13 @@ export function sourceFilterItems(sources: readonly Source[]) {
   return values.map((value) => ({ value, label: sourceLabel(value) }));
 }
 
+export const requiredLevelPattern = /需要[^。；\n]{0,40}?(\d+)\s*级[^。；\n]{0,24}(?:查看|阅读|才能|才可|以上|可见)/;
+
 function accessLevelDigits(text: string) {
   return (
     text.match(/(?:lv|level)\s*(?:of\s+|[:：#-]\s*)?(\d+)/i)?.[1] ||
-    text.match(/trust level\s*(\d+)/i)?.[1] ||
     text.match(/等级(?:达到|达|至少|要求|需|需要|不低于|高于|大于)?\s*(\d+)/i)?.[1] ||
-    text.match(/需要[^。；\n]{0,24}(\d+)\s*级[^。；\n]{0,16}(?:查看|阅读|才能|才可|以上)/i)?.[1]
+    text.match(requiredLevelPattern)?.[1]
   );
 }
 
@@ -84,7 +85,7 @@ function formatRelativeTime(value?: string) {
   return `${Math.floor(diff / (24 * 60 * 60_000))} 天前`;
 }
 
-export function topicListDisplayTime(topic: { source: Source; createdAt: string; lastReplyAt?: string }) {
+function topicListDisplayTime(topic: { source: Source; createdAt: string; lastReplyAt?: string }) {
   return topic.lastReplyAt || topic.createdAt;
 }
 
@@ -97,7 +98,7 @@ export function topicListDisplayTimeText(topic: {
   return topic.displayTimeText?.trim() || formatRelativeTime(topicListDisplayTime(topic));
 }
 
-export function dateTime(value?: string) {
+function dateTime(value?: string) {
   const time = value ? Date.parse(value) : 0;
   return Number.isFinite(time) ? time : 0;
 }

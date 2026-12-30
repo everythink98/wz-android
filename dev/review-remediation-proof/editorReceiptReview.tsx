@@ -92,7 +92,6 @@ export async function verifyEditorReceiptReview(host: {
         active: true,
         onPosted: unexpected,
         isRouteFocused: () => true,
-        refreshSavedTopic: unexpected,
         closeEditor: unexpected
       });
     });

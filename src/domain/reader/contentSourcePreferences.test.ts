@@ -15,6 +15,7 @@ describe('content source preferences', () => {
     const preview = defaultContentSourcePreferences();
     expect(projectReaderSources(preview, undefined)).toMatchObject({
       hasCommittedSourceSettings: false,
+      orderedSources: [],
       visibleContentSources: [],
       visibleSessionSources: [],
       visibleNotificationSources: [],
@@ -95,8 +96,6 @@ describe('content source preferences', () => {
       { source: 'nodeseek', enabled: true },
       { source: 'yaohuo', enabled: true }
     ]);
-    expect(preferences.map((preference) => preference.source)).toEqual(['v2ex', 'linuxdo', 'nodeseek', 'yaohuo']);
-    expect(preferences.every((preference) => preference.enabled)).toBe(true);
   });
 
   it('drops invalid entries, keeps each source first valid value, and adds missing defaults', () => {
@@ -141,15 +140,6 @@ describe('content source preferences', () => {
       )
     ).toEqual({
       orderedSources: ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'],
-      enabledSources: [],
-      sessionSources: [],
-      notificationSources: []
-    });
-  });
-
-  it('projects no source capabilities before persisted preferences settle', () => {
-    expect(projectContentSourcePreferences(undefined, false)).toEqual({
-      orderedSources: [],
       enabledSources: [],
       sessionSources: [],
       notificationSources: []

@@ -7,13 +7,14 @@ import {
   type ForumContentMediaSource
 } from '@/ui/content/ForumContentVideo';
 import { StyleSheet } from 'react-native';
-import { useTopicBodyMediaLease } from './TopicBodyMediaCoordinator';
-import { useTopicAudioControl } from './TopicAudioSession';
+import { useTopicBodyMediaLease, useTopicMediaRowVisible } from './TopicBodyMediaCoordinator';
+import { useTopicAudioControl, useTopicAudioSelection } from './TopicAudioSession';
 import { linkDiagnosticRefs } from '@/platform/diagnostics/diagnosticPolicy';
 import { ManagedTopicMediaImage } from './ManagedTopicMediaImage';
 
 export function ManagedTopicContentVideo({ poster, ...props }: ForumContentMediaProps & { poster?: string }) {
-  const { admission } = useMediaAdmission('video', props);
+  const requestIdentity = useMediaIdentity('video', props);
+  const admission = useTopicBodyMediaLease({ automaticRetry: false, kind: 'video', requestIdentity });
   return (
     <ForumContentVideo
       {...props}
@@ -37,12 +38,21 @@ export function ManagedTopicContentVideo({ poster, ...props }: ForumContentMedia
 }
 
 export function ManagedTopicContentAudio({ boundarySpacing, theme, ...source }: ForumContentMediaProps) {
-  const { admission, requestIdentity } = useMediaAdmission('audio', source);
-  const control = useTopicAudioControl({ ...source, admission, id: requestIdentity });
+  const requestIdentity = useMediaIdentity('audio', source);
+  const visible = useTopicMediaRowVisible();
+  const audio = useTopicAudioSelection(requestIdentity, source.mediaContext, visible);
+  const admission = useTopicBodyMediaLease({
+    automaticRetry: false,
+    bindAudio: audio.selection?.bindAudio,
+    enabled: visible && !!audio.selection,
+    kind: 'audio',
+    requestIdentity
+  });
+  const control = useTopicAudioControl({ ...source, admission, audio });
   return <ForumContentAudio boundarySpacing={boundarySpacing} theme={theme} {...control} />;
 }
 
-function useMediaAdmission(
+function useMediaIdentity(
   kind: 'audio' | 'video',
   { contentType, src, mediaContext, nodeSeekMediaUserAgent, referrerPolicy }: ForumContentMediaSource
 ) {
@@ -57,10 +67,5 @@ function useMediaAdmission(
   useLayoutEffect(() => {
     linkDiagnosticRefs('media', [src, requestIdentity]);
   }, [requestIdentity, src]);
-  const admission = useTopicBodyMediaLease({
-    automaticRetry: false,
-    kind,
-    requestIdentity
-  });
-  return { admission, requestIdentity };
+  return requestIdentity;
 }

@@ -3,8 +3,7 @@ import { sanitizeWebViewUserAgent } from './userAgent';
 
 describe('WebView user agent', () => {
   it('normalizes whitespace without inventing a user agent', () => {
-    expect(sanitizeWebViewUserAgent('  Mozilla/5.0   ( Android )  ')).toBe('Mozilla/5.0 (Android)');
-    expect(sanitizeWebViewUserAgent('  Mozilla/5.0   ( Linux )  ')).toBe('Mozilla/5.0 (Linux)');
+    expect(sanitizeWebViewUserAgent('  Mozilla/5.0   ( Linux ) ( Android )  ')).toBe('Mozilla/5.0 (Linux) (Android)');
     expect(sanitizeWebViewUserAgent()).toBe('');
   });
 });

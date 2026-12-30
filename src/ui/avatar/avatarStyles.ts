@@ -6,7 +6,6 @@ export function createAvatarStyles(theme: ReaderTheme, settings: ReaderStyleSett
   return StyleSheet.create({
     avatar: {
       ...centered,
-      ...avatarFrame(34),
       overflow: 'hidden',
       backgroundColor: theme.surface2,
       borderColor: theme.line,

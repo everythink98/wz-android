@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from android_fluidity import gesture_events, phase_boundaries, query, target_cadence
+from android_fluidity import frame_data_lost, gesture_events, phase_boundaries, query, target_cadence, trace_errors
 from android_return_pixels import frame_times_ns, gray_decode_command
 
 
@@ -224,14 +224,16 @@ def analyze(manifest, processor, ffmpeg, region):
         clock = query(processor, trace, "SELECT int_value FROM metadata WHERE name='trace_time_clock_id'")
         if len(clock) != 1 or int(clock[0]["int_value"]) != 6:
             raise ValueError("Perfetto and Winscope must both use BOOTTIME")
-        errors = query(processor, trace, "SELECT name,value FROM stats WHERE value>0 AND severity IN ('data_loss','error')")
+        errors = trace_errors(processor, trace)
+        lost = frame_data_lost(errors)
         cadence_samples = query(processor, trace, """
           SELECT DISTINCT e.ts,e.dur FROM expected_frame_timeline_slice e JOIN process p USING(upid)
           WHERE p.name GLOB '*surfaceflinger' AND e.surface_frame_token IS NULL ORDER BY e.ts
         """)
         cadence = target_cadence([(int(r["ts"]), int(r["dur"])) for r in cadence_samples], period)
         events = gesture_events(processor, trace, data["pid"])
-        presented, unresolved = app_presentations(processor, trace, data["pid"])
+        if not lost:
+            presented, unresolved = app_presentations(processor, trace, data["pid"])
         times = frame_times_ns(clip.read_bytes())
         clips.append({"clip": entry["video"], "frames": len(times), "displayTargetCadence": cadence, "traceErrors": errors})
         offsets = clip_offsets(clip, ffmpeg, region, len(times), cv2, np)
@@ -249,7 +251,10 @@ def analyze(manifest, processor, ffmpeg, region):
                 else:
                     bounds = None
             result = classify(times, offsets, action["direction"], bounds, period)
-            pacing = present_gaps(presented, unresolved, events["scroll"], active, times, offsets, action["direction"], period)
+            if lost:
+                pacing = {"status": "unknown", "reason": "frameTimelineDataLoss"}
+            else:
+                pacing = present_gaps(presented, unresolved, events["scroll"], active, times, offsets, action["direction"], period)
             if not cadence["fixedPeriodVerified"]:
                 result = {"status": "unknown", "reason": "unverifiedDisplayCadence"}
                 for gap in pacing.get("gaps", ()):

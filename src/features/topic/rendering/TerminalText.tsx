@@ -1,6 +1,7 @@
 import { requireNativeViewManager, requireOptionalNativeModule, type SharedObject } from 'expo-modules-core';
 import { PixelRatio, Platform, processColor, type ViewProps } from 'react-native';
 import type { CompiledForumContentRow, ForumCodeTextRun } from '@/domain/forum/topicContentSplit';
+import { highlightTextParts } from '@/ui/text/highlight';
 
 type CodeRow = Extract<CompiledForumContentRow, { type: 'codeBlock' }>;
 export type TerminalDocument = SharedObject & { readonly width: number; readonly height: number };
@@ -40,16 +41,11 @@ export const NativeTerminalReportHeader = createTerminalReportPresentation
 const documents = new WeakMap<readonly ForumCodeTextRun[], CachedText>();
 
 export function highlightedCodeRuns(runs: readonly ForumCodeTextRun[], query: string, highlightColor: string) {
-  const needle = query.trim();
-  if (!needle) return runs;
-  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`(${escaped})`, 'gi');
-  const normalizedNeedle = needle.toLocaleLowerCase();
+  if (!query.trim()) return runs;
   return runs.flatMap((run) =>
-    run.text.split(pattern).map((text) => ({
+    highlightTextParts(run.text, query).map(({ text, highlighted }) => ({
       text,
-      style:
-        text.toLocaleLowerCase() === normalizedNeedle ? { ...run.style, backgroundColor: highlightColor } : run.style
+      style: highlighted ? { ...run.style, backgroundColor: highlightColor } : run.style
     }))
   );
 }

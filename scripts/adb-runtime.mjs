@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,6 +54,7 @@ export function parseRetainedInstallation(dump, pkg, phase = '') {
 
 export function runAdbCommand(args, { cwd, allowFailure = false, maxBuffer } = {}) {
   const result = spawnSync('adb', args, {
+    env: unsignedReleaseChildEnv(process.env, {}),
     cwd,
     encoding: 'utf8',
     ...(maxBuffer ? { maxBuffer } : {}),

@@ -1,8 +1,8 @@
 import { queryPlan } from '../../helpers/readPlans';
 import { jsonTextResponse } from '../../helpers/jsonResponse';
-import './mockMessageReplySheet';
 import {
   renderWithQuery,
+  runtimeNotificationGateway,
   mockDetailNavigationProps,
   notification,
   type FocusTestStackParamList,
@@ -24,10 +24,9 @@ import {
   captureDiscoursePolicyRead,
   readDiscoursePolicyWriteBlock,
   submitDiscoursePolicy
-} from '@/platform/query/discoursePolicyCache';
+} from '../../../src/forum/discoursePolicyCache';
 import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
 import { prepareRequestToSend } from '@/platform/network/request';
-import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { act, fireEvent, render, waitFor } from '../render';
 import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
@@ -39,9 +38,10 @@ describe('notification announcement policy', () => {
     let revoked = false;
     let runtime: NotificationRouteRuntimeValue;
     let failRead = false;
-    let response = { success: 'OK' };
+    let response: { success?: string } = { success: 'OK' };
     let applyUnconfirmedWrite = false;
     let pendingWrite: Promise<void> | undefined;
+    let pendingCsrf: Promise<void> | undefined;
     const writes: { path: string; body: string; signal: AbortSignal | null | undefined }[] = [];
     const item: ForumNotification = {
       ...notification,
@@ -66,7 +66,10 @@ describe('notification announcement policy', () => {
     const fetcher = jest.fn(async (url: string, init?: RequestInit) => {
       const path = new URL(url).pathname;
       prepareRequestToSend(init);
-      if (path === '/session/csrf') return jsonTextResponse({ csrf: 'policy-test-csrf' });
+      if (path === '/session/csrf') {
+        await pendingCsrf;
+        return jsonTextResponse({ csrf: 'policy-test-csrf' });
+      }
       if (path === '/policy/accept' || path === '/policy/unaccept') {
         expect(init?.method).toBe('PUT');
         writes.push({ path, body: String(init?.body), signal: init?.signal });
@@ -89,21 +92,9 @@ describe('notification announcement policy', () => {
         policy: readPolicy()
       };
     });
-    const gateway = createNotificationGateway({
-      privateWriteAllowed: (source, identityKey) =>
-        source === 'linuxdo' &&
-        runtime.identityKeys.linuxdo === identityKey &&
-        runtime.activeSources.includes('linuxdo'),
-      requestSessionEpoch: (source) => runtime.sessionEpochs[source],
-      onSessionExpired: () => undefined,
-      requestAccountRecheck: () => undefined,
+    const gateway = runtimeNotificationGateway('linuxdo', () => runtime, {
       adapters: { ...notificationAdapters, linuxdo: { ...notificationAdapters.linuxdo, loadDetail, markRead } },
-      privateAccessAllowed: (source, identityKey) =>
-        source === 'linuxdo' &&
-        runtime.identityKeys.linuxdo === identityKey &&
-        runtime.activeSources.includes('linuxdo'),
-      readAccess: async () => ({ identityKey: 'linuxdo:7', username: 'policy-reader', userId: '7', fetcher }),
-      sourceAllowed: (source) => source === 'linuxdo'
+      readAccess: async () => ({ identityKey: 'linuxdo:7', username: 'policy-reader', userId: '7', fetcher })
     });
     runtime = {
       ...routeRuntime(gateway),
@@ -115,7 +106,10 @@ describe('notification announcement policy', () => {
     const tree = () => linuxDoDetailTree(runtime, item, navigation);
     const view = await renderWithQuery(tree());
     await waitFor(() => expect(view.getByText('阅读确认')).toBeTruthy());
+    const initialRead = loadDetail.mock.results[0];
+    if (initialRead?.type !== 'return') throw new Error('Expected the opening announcement read');
     return {
+      initialDetail: await initialRead.value,
       view,
       navigation,
       markRead,
@@ -134,10 +128,14 @@ describe('notification announcement policy', () => {
       holdWrite(value: Promise<void>) {
         pendingWrite = value;
       },
+      holdCsrf(value: Promise<void>) {
+        pendingCsrf = value;
+        return fetcher;
+      },
       failRead(value: boolean) {
         failRead = value;
       },
-      respond(value: { success: string }, applyWrite = false) {
+      respond(value: typeof response, applyWrite = false) {
         response = value;
         applyUnconfirmedWrite = applyWrite;
       }
@@ -161,12 +159,8 @@ describe('notification announcement policy', () => {
 
   it('confirms an already-read announcement through its policy without duplicate submissions', async () => {
     const owner = await renderAnnouncementPolicy();
-    let settle!: () => void;
-    owner.holdWrite(
-      new Promise<void>((resolve) => {
-        settle = resolve;
-      })
-    );
+    const write = Promise.withResolvers<void>();
+    owner.holdWrite(write.promise);
     expect(owner.markRead).not.toHaveBeenCalled();
     expect(owner.view.getByText('尚未确认阅读当前版本')).toBeTruthy();
     await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
@@ -174,10 +168,9 @@ describe('notification announcement policy', () => {
     await waitFor(() => expect(owner.writes).toHaveLength(1));
     expect(owner.writes[0]).toMatchObject({ path: '/policy/accept', body: 'post_id=77' });
     expect(owner.view.getByText('尚未确认阅读当前版本')).toBeTruthy();
-    await act(async () => {
-      settle();
-    });
+    await act(async () => write.resolve());
     await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
+    expect(owner.writes).toHaveLength(1);
     expect(owner.markRead).not.toHaveBeenCalled();
     expect(owner.view.getByLabelText('等我再仔细阅读一番')).toBeTruthy();
   });
@@ -190,7 +183,7 @@ describe('notification announcement policy', () => {
       const original = appQueryClient.getQueryData<NotificationDetail>(owner.queryKey)!.policy!;
       const write = Promise.withResolvers<void>();
       owner.holdWrite(write.promise);
-      owner.respond({ success: 'unconfirmed' });
+      owner.respond({});
       owner.failRead(true);
       await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
       await waitFor(() => expect(owner.writes).toHaveLength(1));
@@ -295,9 +288,7 @@ describe('notification announcement policy', () => {
   it('does not resubmit an acknowledged announcement from stale data after re-enabling linux.do', async () => {
     const owner = await renderAnnouncementPolicy();
     const firstRead = Promise.withResolvers<void>();
-    const initialRead = owner.loadDetail.mock.results[0];
-    if (initialRead?.type !== 'return') throw new Error('Expected the opening announcement read');
-    const detail = await initialRead.value;
+    const detail = owner.initialDetail;
     owner.loadDetail.mockImplementationOnce(async () => {
       await firstRead.promise;
       return detail;
@@ -338,9 +329,7 @@ describe('notification announcement policy', () => {
   it('blocks an old announcement version while the same post has a newer acknowledgement to reconcile', async () => {
     const owner = await renderAnnouncementPolicy(true);
     const account = { identityKey: 'linuxdo:7', sessionEpoch: 0 };
-    const initial = owner.loadDetail.mock.results[0];
-    if (initial?.type !== 'return') throw new Error('Opening announcement read missing');
-    const stale = await initial.value;
+    const stale = owner.initialDetail;
     const newer = { ...stale.policy, version: '2604181601', revokeLabel: '撤销新版阅读确认' };
     const readStarted = Promise.withResolvers<void>();
     const releaseRead = Promise.withResolvers<void>();
@@ -376,9 +365,7 @@ describe('notification announcement policy', () => {
     const account = { identityKey: 'linuxdo:7', sessionEpoch: 0 };
     const topicId = '293017';
     const topicKey = forumQueryKeys.topic(queryPlan('linuxdo', 'topic', 'authenticated:0'), topicId);
-    const initial = owner.loadDetail.mock.results[0];
-    if (initial?.type !== 'return') throw new Error('Opening announcement read missing');
-    const stale = await initial.value;
+    const stale = owner.initialDetail;
     const accepted = { ...stale.policy, accepted: true, canAccept: false, canRevoke: true };
     const readStarted = Promise.withResolvers<void>();
     const releaseRead = Promise.withResolvers<void>();
@@ -501,6 +488,25 @@ describe('notification announcement policy', () => {
       write.resolve();
       alert.mockRestore();
     }
+  });
+
+  it('cancels a pending policy preflight even when both focus events land in one render', async () => {
+    const owner = await renderAnnouncementPolicy();
+    const csrf = Promise.withResolvers<void>();
+    const fetcher = owner.holdCsrf(csrf.promise);
+    const accept = () => owner.view.getByLabelText('我已知晓此更新内容');
+    await fireEvent.press(accept());
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      csrf.resolve();
+    });
+    await waitFor(() => expect(accept()).toBeEnabled());
+    expect(owner.writes).toHaveLength(0);
+    await fireEvent.press(accept());
+    await owner.view.findByText('已确认阅读当前版本');
+    expect(owner.writes).toHaveLength(1);
   });
 
   it.each(['background', 'account'] as const)(

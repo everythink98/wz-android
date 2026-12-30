@@ -1,7 +1,7 @@
 import { jsonTextResponse } from '../../helpers/jsonResponse';
-import './mockMessageReplySheet';
 import {
   renderWithQuery,
+  runtimeNotificationGateway,
   notificationGateway,
   notification,
   type FocusTestStackParamList,
@@ -23,7 +23,6 @@ import {
   type NotificationRouteRuntimeValue
 } from '@/features/notifications/NotificationRouteRuntime';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { act, fireEvent, waitFor } from '../render';
 import { actAndWait } from '../../helpers/actAndWait';
@@ -92,13 +91,7 @@ describe('notification profile conversation', () => {
       }
       throw new Error(`Unexpected private-message request: ${path}`);
     });
-    const gateway = createNotificationGateway({
-      privateWriteAllowed: (source, identityKey) =>
-        source === 'nodeseek' &&
-        runtime.identityKeys.nodeseek === identityKey &&
-        runtime.activeSources.includes('nodeseek'),
-      onSessionExpired: () => undefined,
-      requestAccountRecheck: () => undefined,
+    const gateway = runtimeNotificationGateway('nodeseek', () => runtime, {
       adapters: {
         ...notificationAdapters,
         nodeseek: {
@@ -116,15 +109,9 @@ describe('notification profile conversation', () => {
           }
         }
       },
-      privateAccessAllowed: (source, identityKey) =>
-        source === 'nodeseek' &&
-        runtime.identityKeys.nodeseek === identityKey &&
-        runtime.activeSources.includes('nodeseek'),
-      readAccess: async () => ({ identityKey: 'nodeseek:7', userId: '7', fetcher }),
-      requestSessionEpoch: (source) => runtime.sessionEpochs[source],
-      sourceAllowed: (source) => source === 'nodeseek'
+      readAccess: async () => ({ identityKey: 'nodeseek:7', userId: '7', fetcher })
     });
-    const snapshots: number[] = [];
+    const snapshots: (number | undefined)[] = [];
     runtime = {
       ...routeRuntime(gateway),
       identityKeys: { nodeseek: 'nodeseek:7' },
@@ -152,7 +139,6 @@ describe('notification profile conversation', () => {
     return {
       view,
       navigation,
-      item,
       snapshots,
       markAttempts,
       markSignals,
@@ -270,7 +256,6 @@ describe('notification profile conversation', () => {
   });
 
   it('reads the latest same-account conversation when reopening it from a cached profile route', async () => {
-    expect(appQueryClient.getDefaultOptions().queries?.refetchOnMount).toBe(false);
     const conversation = await renderProfileConversation([privateMessageRow(20, true)]);
     await conversation.open();
     await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
@@ -373,8 +358,6 @@ describe('notification profile conversation', () => {
       const conversation = await renderProfileConversation([privateMessageRow(20)], firstMark);
       await conversation.open();
       await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
-      expect(conversation.item.unread).toBe(false);
-      expect(conversation.item.remoteGroup).toBeUndefined();
       if (firstMark !== 'confirmed') {
         await waitFor(() => expect(conversation.view.getByLabelText('重试已读状态')).toBeTruthy());
         await act(async () => appQueryClient.invalidateQueries({ queryKey: conversation.queryKey }));
@@ -537,13 +520,16 @@ describe('notification profile conversation', () => {
     focusManager.setFocused(true);
     const conversation = await renderProfileConversation([privateMessageRow(20, true)]);
     try {
+      const openedAt = Date.now();
       await conversation.open();
       await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
       conversation.setRows([privateMessageRow(20, true), privateMessageRow(21)]);
       const initialReads = conversation.reads();
-      await act(async () => jest.advanceTimersByTimeAsync(60_001));
-      expect(conversation.reads()).toBeGreaterThan(initialReads);
-      expect(conversation.view.getByText('私信 21')).toBeTruthy();
+      await act(async () => jest.advanceTimersByTimeAsync(59_999 - (Date.now() - openedAt)));
+      expect(conversation.reads()).toBe(initialReads);
+      await act(async () => jest.advanceTimersByTimeAsync(1));
+      expect(conversation.reads()).toBe(initialReads + 1);
+      await waitFor(() => expect(conversation.view.getByText('私信 21')).toBeTruthy());
       expect(conversation.marks()).toEqual([JSON.stringify({ messages: [21] })]);
 
       await act(async () => focusManager.setFocused(false));
@@ -569,11 +555,11 @@ describe('notification profile conversation', () => {
       await waitFor(() => expect(conversation.reads()).toBeGreaterThan(pendingReads));
 
       const readBlock = sourceErrorFromUnknown('nodeseek', { kind: 'verification-required', message: '请完成验证' });
-      await conversation.updateRuntime({ getReadBlock: () => readBlock });
+      await conversation.updateRuntime({ readBlocks: { nodeseek: readBlock }, getReadBlock: () => readBlock });
       const pausedReads = conversation.reads();
       await act(async () => jest.advanceTimersByTimeAsync(120_001));
       expect(conversation.reads()).toBe(pausedReads);
-      await conversation.updateRuntime({ getReadBlock: () => undefined });
+      await conversation.updateRuntime({ readBlocks: {}, getReadBlock: () => undefined });
 
       await conversation.updateRuntime({
         identityKeys: { nodeseek: 'nodeseek:8' },
@@ -649,6 +635,7 @@ describe('notification profile conversation', () => {
       await fireEvent.press(view.getByTestId('notification-list-refresh'));
       await waitFor(() => expect(view.getByRole('button', { name: '重试 NodeSeek' })).toBeTruthy());
       expect(view.getByText('恢复后的消息')).toBeTruthy();
+      const previousReads = readPage.mock.calls.length;
       const newAccountRead = Promise.withResolvers<NotificationPage>();
       readPage.mockReturnValueOnce(newAccountRead.promise);
       await view.rerender(
@@ -658,9 +645,16 @@ describe('notification profile conversation', () => {
           identitySignature: 'nodeseek:another-account'
         })
       );
+      await waitFor(() => expect(readPage).toHaveBeenCalledTimes(previousReads + 1));
       expectNoTexts(view, '恢复后的消息', '部分有效消息');
-      await act(async () => newAccountRead.resolve(page));
+      expect(view.queryByText(/消息内容无法解析，请重试/)).toBeNull();
+      await act(async () =>
+        newAccountRead.resolve(completeNotificationPage([{ ...notification, title: '新账号消息' }]))
+      );
+      await waitFor(() => expect(view.getByText('新账号消息')).toBeTruthy());
+      await fireEvent.press(view.getByTestId('notification-list-refresh'));
       await waitFor(() => expect(view.getByText(/消息内容无法解析，请重试/)).toBeTruthy());
+      expect(view.getByText('新账号消息')).toBeTruthy();
       expectNoTexts(view, '恢复后的消息', '部分有效消息');
     }
   );

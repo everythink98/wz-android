@@ -44,8 +44,7 @@ public class RetainedFeedStackTest {
           fixture.tabs.getImportantForAccessibility());
       assertEquals(ViewGroup.FOCUS_BLOCK_DESCENDANTS, fixture.tabs.getDescendantFocusability());
 
-      fixture.stack.removeScreenAt(1);
-      fixture.stack.performUpdates();
+      fixture.remove(1);
       assertFalse(home.isHidden());
       assertTrue(home.isResumed());
       assertSame(original, home.requireView());
@@ -66,10 +65,8 @@ public class RetainedFeedStackTest {
       fixture.push("Topic-first");
       fixture.push("Topic-second");
       assertFalse(fixture.tabs.getFragment().isAdded());
-      fixture.stack.removeScreenAt(2);
-      fixture.stack.performUpdates();
-      fixture.stack.removeScreenAt(1);
-      fixture.stack.performUpdates();
+      fixture.remove(2);
+      fixture.remove(1);
       assertSame(fixture.tabs, fixture.stack.getTopScreen());
       assertTrue("The re-added Feed must receive resumed lifecycle events", fixture.tabs.getFragment().isResumed());
     }
@@ -115,8 +112,7 @@ public class RetainedFeedStackTest {
       fixture.stack.onChildUpdate();
       fixture.stack.startRetainedFeedReturn(topic, "MainTabs-root");
       assertEquals(1, fixture.stack.getFragments().size());
-      fixture.stack.removeScreenAt(1);
-      fixture.stack.performUpdates();
+      fixture.remove(1);
       fixture.settle();
       assertEquals(1, resumes[0]);
       assertEquals(1, fixture.stack.getScreenCount());
@@ -156,8 +152,7 @@ public class RetainedFeedStackTest {
       assertEquals(1f, poster.getAlpha(), 0f);
       assertEquals(View.VISIBLE, unrelated.getVisibility());
       assertEquals(0f, unrelated.getAlpha(), 0f);
-      fixture.stack.removeScreenAt(1);
-      fixture.stack.performUpdates();
+      fixture.remove(1);
       fixture.settle();
     }
   }
@@ -170,8 +165,7 @@ public class RetainedFeedStackTest {
       home.clearAnimation();
       assertEquals(0f, home.getAlpha(), 0f);
       assertEquals(ViewGroup.FOCUS_BLOCK_DESCENDANTS, fixture.tabs.getDescendantFocusability());
-      fixture.stack.removeScreenAt(1);
-      fixture.stack.performUpdates();
+      fixture.remove(1);
       fixture.settle();
       home.clearAnimation();
       assertSame(fixture.tabs, fixture.stack.getTopScreen());
@@ -190,8 +184,7 @@ public class RetainedFeedStackTest {
       Screen previous = fixture.stack.getTopScreen();
       previous.markAsBeingRemoved();
       previous.startRemovalTransition();
-      fixture.stack.removeScreenAt(1);
-      fixture.stack.performUpdates();
+      fixture.remove(1);
       fixture.settle();
       fixture.push("Topic-second");
       fixture.settle();
@@ -249,6 +242,11 @@ public class RetainedFeedStackTest {
 
     void push(String id) {
       stack.addScreen(screen(id), stack.getScreenCount());
+      stack.performUpdates();
+    }
+
+    void remove(int index) {
+      stack.removeScreenAt(index);
       stack.performUpdates();
     }
   }

@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-require-imports -- Defer user-account module evaluation across Metro, Jest, and Vitest. */
 import {
   getNodeSeekCurrentUserIdentity,
   getNodeSeekLinkedPolls,
@@ -18,7 +17,7 @@ import {
   getYaohuoRepliesDirect
 } from '@/sources/yaohuo/reader';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { getLinuxDoReplies, getLinuxDoReply, getLinuxDoTopic, type LinuxDoReadAuth } from '@/sources/linuxdo/reader';
+import { getLinuxDoReplies, getLinuxDoReply, getLinuxDoTopic } from '@/sources/linuxdo/reader';
 import { isDiscourseSource, supportsRemoteReply } from '@/domain/forum/sourceCatalog';
 import type {
   Reply,
@@ -28,41 +27,29 @@ import type {
   Source,
   Topic,
   TopicDetail,
+  TopicExtrasTarget,
   UserIdentity,
   UserDetails,
   UserActivityTab,
   UserTopicsPage,
   UserRepliesPage
 } from '@/domain/forum/models';
-import { type RequestOptions } from '@/platform/network/request';
+import type { ReadRequest, SiteReadAccess } from './readSession';
 import type { BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import { lazyModule, unsupportedSourceRead } from './readAggregation';
-import type { TopicRecovery } from './readAttempt';
+import { unsupportedSourceRead } from './readAggregation';
+import type { TopicRecovery } from './readContract';
 
-type ReadOptions = RequestOptions & {
-  source: Source;
-  discourseAuth?: LinuxDoReadAuth;
-};
-
-type SiteReadOptions = ReadOptions & {
-  nodeSeekAuthenticated?: boolean;
-  nodeSeekUserAgent?: string;
-};
-
-type TopicReadOptions = SiteReadOptions & {
-  id: string;
-  nodeSeekVerifiedTarget?: NodeSeekOptions['verification'];
+type TopicTarget = ReadRequest & { source: Source; id: string; pendingReplyDeletions?: number[] };
+type TopicAccess = SiteReadAccess & { nodeSeekVerifiedTarget?: NodeSeekOptions['verification'] };
+export type TopicRequest = TopicTarget & {
+  topic?: Topic;
+  deferTopicExtras?: boolean;
+  trackVisit?: boolean;
 };
 
 export function getTopic(
-  input: TopicReadOptions & {
-    topicRecovery?: TopicRecovery;
-    topic?: Topic;
-    diagnosticTrace?: DiagnosticTrace;
-    deferTopicExtras?: boolean;
-    trackVisit?: boolean;
-  }
+  input: TopicRequest & TopicAccess & { topicRecovery?: TopicRecovery; diagnosticTrace?: DiagnosticTrace }
 ): Promise<TopicDetail> {
   const { source, id, topic, fetcher, signal, timeoutMs } = input;
   if (source === 'yaohuo') {
@@ -79,6 +66,7 @@ export function getTopic(
     const privateMessage = topic?.isPrivateMessage === true;
     const trackVisit = input.trackVisit && !privateMessage;
     return getLinuxDoTopic(id, {
+      pendingReplyDeletions: input.pendingReplyDeletions,
       linuxDoAccess: input.discourseAuth,
       expectPrivateMessage: privateMessage,
       trackVisit,
@@ -88,26 +76,27 @@ export function getTopic(
       timeoutMs
     });
   }
-  const options = {
-    authenticated: input.nodeSeekAuthenticated,
-    fetcher,
-    nodeSeekUserAgent: input.nodeSeekUserAgent,
-    signal,
-    timeoutMs
-  };
-  if (source === 'v2ex') return getV2exTopic(id, { ...options, topicRecovery: input.topicRecovery });
+  if (source === 'v2ex') return getV2exTopic(id, { fetcher, signal, timeoutMs, topicRecovery: input.topicRecovery });
   if (source === 'nodeseek')
     return getNodeSeekTopic(
       id,
-      { ...options, deferPolls: input.deferTopicExtras, verification: input.nodeSeekVerifiedTarget },
+      {
+        fetcher,
+        signal,
+        timeoutMs,
+        authenticated: input.nodeSeekAuthenticated,
+        nodeSeekUserAgent: input.nodeSeekUserAgent,
+        deferPolls: input.deferTopicExtras,
+        verification: input.nodeSeekVerifiedTarget
+      },
       input.diagnosticTrace
     );
   return unsupportedSourceRead(source);
 }
 
 export async function getTopicExtras(
-  pending: NonNullable<TopicDetail['pendingOpening']>,
-  { fetcher, signal, nodeSeekAuthenticated, nodeSeekUserAgent }: Omit<SiteReadOptions, 'source'>
+  pending: TopicExtrasTarget,
+  { fetcher, signal, nodeSeekAuthenticated, nodeSeekUserAgent }: ReadRequest & SiteReadAccess
 ) {
   if (pending.source === 'yaohuo') {
     const favorite = await getYaohuoTopicFavorite({ ...pending, yaohuoFetcher: fetcher, signal });
@@ -136,18 +125,17 @@ export async function getTopicExtras(
   );
 }
 
-export function getReplies(
-  input: TopicReadOptions & {
-    categoryId?: string;
-    order: ReplyOrder;
-    position: ReplyWindowPosition;
-    limit?: number;
-    isPrivateMessage?: boolean;
-    fillPages?: boolean;
-    nodeSeekTopicPage?: NodeSeekTopicReplyPage;
-    replyCount?: number;
-  }
-): Promise<RepliesResponse> {
+export type RepliesRequest = TopicTarget & {
+  categoryId?: string;
+  order: ReplyOrder;
+  position: ReplyWindowPosition;
+  limit?: number;
+  isPrivateMessage?: boolean;
+  fillPages?: boolean;
+  nodeSeekTopicPage?: NodeSeekTopicReplyPage;
+  replyCount?: number;
+};
+export function getReplies(input: RepliesRequest & TopicAccess): Promise<RepliesResponse> {
   const {
     source,
     id,
@@ -161,6 +149,7 @@ export function getReplies(
   } = input;
   if (isDiscourseSource(source)) {
     return getLinuxDoReplies(id, {
+      pendingReplyDeletions: input.pendingReplyDeletions,
       linuxDoAccess: input.discourseAuth,
       expectPrivateMessage: input.isPrivateMessage,
       fetcher,
@@ -183,28 +172,22 @@ export function getReplies(
       signal,
       timeoutMs
     });
-  const options = {
-    authenticated: input.nodeSeekAuthenticated,
-    order,
-    position,
-    limit,
-    fetcher,
-    nodeSeekUserAgent: input.nodeSeekUserAgent,
-    fillPages: input.fillPages,
-    replyCount,
-    signal,
-    timeoutMs
-  };
-  if (source === 'v2ex') return getV2exReplies(id, options);
+  const page = { order, position, fetcher, replyCount, signal, timeoutMs };
+  if (source === 'v2ex') return getV2exReplies(id, page);
   if (source === 'nodeseek')
     return getNodeSeekReplies(id, {
-      ...options,
+      ...page,
+      limit,
+      fillPages: input.fillPages,
+      authenticated: input.nodeSeekAuthenticated,
+      nodeSeekUserAgent: input.nodeSeekUserAgent,
       topicPage: input.nodeSeekTopicPage,
       verification: input.nodeSeekVerifiedTarget
     });
   return unsupportedSourceRead(source);
 }
 
+export type ReplyRequest = TopicTarget & { floor: number };
 export function getReply({
   source,
   id,
@@ -213,39 +196,39 @@ export function getReply({
   discourseAuth,
   signal,
   timeoutMs
-}: ReadOptions & { id: string; floor: number }): Promise<Reply> {
+}: ReplyRequest & Pick<SiteReadAccess, 'fetcher' | 'discourseAuth'>): Promise<Reply> {
   if (!supportsRemoteReply(source)) throw new Error('该来源不支持按楼层读取引用');
   return getLinuxDoReply(id, floor, { linuxDoAccess: discourseAuth, fetcher, signal, timeoutMs });
 }
 
-type UserAccess = SiteReadOptions & { browserFetchIntent?: BrowserFetchIntent };
-export type UserReadOptions = UserAccess & { id: string; username?: string };
-type UserActivityReadOptions = UserAccess & {
+type UserRequest = ReadRequest & { source: Source };
+export type UserDetailsRequest = UserRequest & { id: string; username?: string };
+export type UserActivityRequest = UserRequest & {
   profile: UserDetails;
   cursor?: string | null;
 };
 
-const loadLinuxDoAccount = lazyModule(
-  () => require('@/sources/linuxdo/account'),
-  () => import('@/sources/linuxdo/account')
-);
-const loadV2exAccount = lazyModule(
-  () => require('@/sources/v2ex/account'),
-  () => import('@/sources/v2ex/account')
-);
-const loadYaohuoUser = lazyModule(
-  () => require('@/sources/yaohuo/user'),
-  () => import('@/sources/yaohuo/user')
-);
+type UserAccess = UserRequest & SiteReadAccess & { browserFetchIntent?: BrowserFetchIntent };
+type UserActivityReadOptions = UserActivityRequest & SiteReadAccess;
 
-export async function getUserDetails(options: UserReadOptions): Promise<UserDetails> {
-  const { source, id, username, discourseAuth, nodeSeekAuthenticated, ...request } = options;
+const loadLinuxDoAccount = () => import('@/sources/linuxdo/account');
+const loadV2exAccount = () => import('@/sources/v2ex/account');
+const loadYaohuoUser = () => import('@/sources/yaohuo/user');
+
+export async function getUserDetails(options: UserDetailsRequest & SiteReadAccess): Promise<UserDetails> {
+  const { source, id, username, fetcher, signal, timeoutMs } = options;
+  const request = { fetcher, signal, timeoutMs };
   if (source === 'linuxdo')
     return (await loadLinuxDoAccount()).getLinuxDoUserDetails(id, username || id, {
       ...request,
-      linuxDoAccess: discourseAuth
+      linuxDoAccess: options.discourseAuth
     });
-  if (source === 'nodeseek') return getNodeSeekUserDetails(id, { ...request, authenticated: nodeSeekAuthenticated });
+  if (source === 'nodeseek')
+    return getNodeSeekUserDetails(id, {
+      ...request,
+      authenticated: options.nodeSeekAuthenticated,
+      nodeSeekUserAgent: options.nodeSeekUserAgent
+    });
   if (source === 'v2ex') return (await loadV2exAccount()).getV2exUserDetails(id, username || id, request);
   if (source === 'yaohuo') return (await loadYaohuoUser()).getYaohuoUserDetails(id, username, request);
   return unsupportedSourceRead(source);
@@ -254,16 +237,21 @@ export async function getUserDetails(options: UserReadOptions): Promise<UserDeta
 function getUserActivity(tab: 'topics', options: UserActivityReadOptions): Promise<UserTopicsPage>;
 function getUserActivity(tab: 'replies', options: UserActivityReadOptions): Promise<UserRepliesPage>;
 async function getUserActivity(tab: UserActivityTab, options: UserActivityReadOptions) {
-  const { source, profile, discourseAuth, nodeSeekAuthenticated, ...request } = options;
+  const { source, profile, cursor, fetcher, signal, timeoutMs } = options;
+  const request = { cursor, fetcher, signal, timeoutMs };
   if (profile.source !== source) throw new Error('用户活动来源不匹配');
   if (source === 'linuxdo') {
     const site = await loadLinuxDoAccount();
     const read = tab === 'topics' ? site.getLinuxDoUserTopics : site.getLinuxDoUserReplies;
-    return read(profile, { ...request, linuxDoAccess: discourseAuth });
+    return read(profile, { ...request, linuxDoAccess: options.discourseAuth });
   }
   if (source === 'nodeseek') {
     const read = tab === 'topics' ? getNodeSeekUserTopics : getNodeSeekUserReplies;
-    return read(profile, { ...request, authenticated: nodeSeekAuthenticated });
+    return read(profile, {
+      ...request,
+      authenticated: options.nodeSeekAuthenticated,
+      nodeSeekUserAgent: options.nodeSeekUserAgent
+    });
   }
   if (source === 'v2ex') {
     const site = await loadV2exAccount();
@@ -281,12 +269,7 @@ async function getUserActivity(tab: UserActivityTab, options: UserActivityReadOp
 export const getUserTopics = (options: UserActivityReadOptions) => getUserActivity('topics', options);
 export const getUserReplies = (options: UserActivityReadOptions) => getUserActivity('replies', options);
 
-export function getCurrentUserIdentity(
-  input: SiteReadOptions & {
-    browserFetchIntent?: NodeSeekOptions['browserFetchIntent'];
-    onHomepageUser?: NonNullable<Parameters<typeof getNodeSeekCurrentUserIdentity>[0]>['onHomepageUser'];
-  }
-): Promise<UserIdentity> {
+export function getCurrentUserIdentity(input: UserAccess): Promise<UserIdentity> {
   const { source, browserFetchIntent, fetcher, signal, timeoutMs } = input;
   if (isDiscourseSource(source)) {
     return loadLinuxDoAccount().then(({ getLinuxDoCurrentUserIdentity }) =>
@@ -302,7 +285,6 @@ export function getCurrentUserIdentity(
   if (source === 'nodeseek')
     return getNodeSeekCurrentUserIdentity({
       browserFetchIntent,
-      onHomepageUser: input.onHomepageUser,
       authenticated: input.nodeSeekAuthenticated,
       fetcher,
       nodeSeekUserAgent: input.nodeSeekUserAgent,
@@ -314,7 +296,7 @@ export function getCurrentUserIdentity(
   return unsupportedSourceRead(source);
 }
 
-async function readYaohuoIdentity({ fetcher, signal, timeoutMs }: ReadOptions): Promise<UserIdentity> {
+async function readYaohuoIdentity({ fetcher, signal, timeoutMs }: UserAccess): Promise<UserIdentity> {
   const check = await checkYaohuoLoginDirect({ yaohuoFetcher: fetcher, signal, timeoutMs });
   if (check.currentUser) return check.currentUser;
   if (check.loginRequired) {

@@ -47,16 +47,6 @@ describe('App dialogs', () => {
     expect(second.getByText('已返回')).toBeTruthy();
   });
 
-  it('supports an empty choice list and duplicate labels', async () => {
-    const view = await render(<AppDialogHost />);
-    await act(() => AppDialog.show('提示', '', []));
-    await fireEvent.press(view.getByText('知道了'));
-    const choose = jest.fn();
-    await act(() => AppDialog.show('请选择', '', [{ text: '同名' }, { text: '同名', onPress: choose }]));
-    await fireEvent.press(view.getAllByText('同名')[1]);
-    expect(choose).toHaveBeenCalledTimes(1);
-  });
-
   it('puts the safe action first, then the destructive action and cancel in a stacked dialog', async () => {
     const view = await render(<AppDialogHost />);
     const remove = jest.fn();

@@ -11,3 +11,14 @@ export function pendingFetch(nativeAbort = true) {
       })
   );
 }
+
+export function deferredTextResponse(init?: ResponseInit) {
+  const response = new Response(null, init);
+  const reading = Promise.withResolvers<void>();
+  const body = Promise.withResolvers<string>();
+  vi.spyOn(response, 'text').mockImplementation(() => {
+    reading.resolve();
+    return body.promise;
+  });
+  return { response, reading: reading.promise, release: body.resolve };
+}

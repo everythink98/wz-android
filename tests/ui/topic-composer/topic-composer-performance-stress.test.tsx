@@ -1,4 +1,4 @@
-import { composerHostMessages } from '../composerHostMessages';
+import { composerHostMessages, initialDocumentJson } from '../composerHostMessages';
 import { nonEmptyRichSnapshot } from '../topic/replySnapshot';
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -27,12 +27,10 @@ async function editor(view: Rendered) {
   await fireEvent(view.getByLabelText('帖子标题'), 'appear');
   await waitFor(() => expect(view.getByTestId('structured-composer-webview')).toBeTruthy());
   await fireEvent(view.getByTestId('structured-composer-webview'), 'loadEnd');
-  const serialized = view
-    .getByTestId('structured-composer-webview')
-    .props.source.html.match(/id="composer-initial-document">(.*?)<\/script>/s)?.[1];
-  const init = JSON.parse(serialized) as Extract<ComposerHostMessage, { type: 'INIT' }>;
-  expect(init).toBeDefined();
-  const onMessage = view.getByTestId('structured-composer-webview').props.onMessage;
+  const webView = view.getByTestId('structured-composer-webview');
+  const init = initialDocumentJson(webView).parsed as Extract<ComposerHostMessage, { type: 'INIT' }> | null;
+  if (init?.type !== 'INIT') throw new Error('Missing initial editor document');
+  const onMessage = webView.props.onMessage;
   const send = (type: string, payload: object) =>
     onMessage(webViewMessage({ type, payload: { documentEpoch: init.payload.documentEpoch, ...payload } }));
   await act(() => send('READY', { revision: 0 }));
@@ -69,7 +67,7 @@ async function respondToSnapshot(view: Rendered, current: Editor, body: string) 
 function rejection(source: TopicCreationSource) {
   return new Response(
     source === 'yaohuo'
-      ? '<div class="tip">发帖失败：Mock 拒绝</div>'
+      ? '<div class="tip">妖晶不足</div>'
       : '{"errors":["Mock rejected"],"success":false,"message":"Mock rejected"}',
     { status: 422 }
   );

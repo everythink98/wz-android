@@ -1,5 +1,6 @@
 import { linuxDoPreloadedData, parseLinuxDoRecord } from './preloadedData';
 import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
+import { isDiscourseReactionId } from '@/sources/discourse/reactions';
 import type { DiscourseInteractionConfig } from '@/domain/forum/discourseInteractions';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
@@ -17,13 +18,13 @@ export function linuxDoInteractionConfig(settings: Record<string, unknown>): Dis
     typeof settings.discourse_reactions_reaction_for_like === 'string'
       ? settings.discourse_reactions_reaction_for_like.trim()
       : 'heart';
-  if (!/^[a-z0-9_+-]+$/.test(reactionForLike)) throw new Error('linux.do 默认反应配置不正确');
+  if (!isDiscourseReactionId(reactionForLike)) throw new Error('linux.do 默认反应配置不正确');
   const enabledReactions = reactionsEnabled
     ? [
         ...new Set(
           [reactionForLike, ...String(settings.discourse_reactions_enabled_reactions || '').split('|')]
             .map((id) => id.trim())
-            .filter((id) => /^[a-z0-9_+-]+$/.test(id))
+            .filter(isDiscourseReactionId)
         )
       ]
     : [];

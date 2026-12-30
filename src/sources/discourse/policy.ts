@@ -1,6 +1,7 @@
 import { parse, type HTMLElement } from 'node-html-parser';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
-import { isRecord, transformForumElements } from '@/domain/forum/html';
+import { transformForumElements } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 
 export function discoursePostPolicy(raw: unknown): DiscoursePostPolicy | undefined {
   if (!isRecord(raw) || typeof raw.cooked !== 'string') return undefined;

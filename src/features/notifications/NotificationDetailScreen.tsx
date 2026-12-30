@@ -26,7 +26,7 @@ import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCat
 import { parseForumTopicDestination } from '@/domain/forum/links';
 import type { TopicLocationTarget, Topic, UserReference } from '@/domain/forum/models';
 import type { ForumNotification, NotificationDetail, NotificationMessage } from '@/domain/notifications/models';
-import { recordUserInteraction } from '@/platform/network/userPresence';
+import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { AppButton, FloatingIconButton } from '@/ui/controls/ButtonControls';
 import { LoadingState } from '@/ui/controls/FeedbackStates';
@@ -404,7 +404,7 @@ const DetailHtml = memo(function DetailHtml({
 });
 
 function createImageCatalogReader(documentUrl: string) {
-  const read = createNotificationImagePreviewReader(documentUrl, 'readonly');
+  const read = createNotificationImagePreviewReader(documentUrl);
   let previous: ReturnType<typeof prepareImagePreviewCatalog> | undefined;
   return (value: NotificationDetail | undefined, width: number) => {
     previous = prepareImagePreviewCatalog(read(value), width, PixelRatio.get(), previous);
@@ -694,7 +694,6 @@ export function NotificationDetailScreen({
   const composerTarget = detail
     ? detail.reply && { ...detail.reply, id: detail.notification.id, source: detail.notification.source }
     : pendingReplyTarget;
-  const yaohuoMessage = composerTarget?.source === 'yaohuo' && composerTarget.format === 'plain-text';
   const composerSheet = composerTarget ? (
     <MessageReplyComposerSheet
       {...reply}
@@ -702,9 +701,6 @@ export function NotificationDetailScreen({
       target={composerTarget}
       dismissal={replyDismissal}
       routeActive={routeActive}
-      onUploadReplyImage={composerTarget.format === 'markdown' || yaohuoMessage ? reply.onUploadReplyImage : undefined}
-      onInsertPendingReplyImage={yaohuoMessage ? reply.onInsertPendingReplyImage : undefined}
-      onDismissPendingReplyImage={yaohuoMessage ? reply.onDismissPendingReplyImage : undefined}
     />
   ) : null;
   if (loading && !detail) {
@@ -825,11 +821,10 @@ export function NotificationDetailScreen({
             if (onPrivateVisiblePosts) {
               scroll(nativeEvent.contentOffset.y, nativeEvent.layoutMeasurement.height);
             }
-            if (!conversation || !conversationAutoScroll.observesViewport()) return;
+            if (!conversation) return;
             const distance =
               nativeEvent.contentSize.height - nativeEvent.layoutMeasurement.height - nativeEvent.contentOffset.y;
-            conversationAutoScroll.viewportChanged(distance);
-            setShowLatestMessage(distance > 80);
+            setShowLatestMessage(conversationAutoScroll.viewportChanged(distance));
           }}
         >
           <View key="header" collapsable={false} style={styles.detailHeaderContent}>
@@ -1050,9 +1045,6 @@ export function NotificationDetailScreen({
       <ImagePreviewModal
         preview={routeActive && imagePreview?.scope === previewScope ? imagePreview.gallery : null}
         onClose={() => setImagePreview(null)}
-        onSelect={(index) =>
-          setImagePreview((current) => (current ? { ...current, gallery: { ...current.gallery, index } } : null))
-        }
       />
     </View>
   );

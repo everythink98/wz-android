@@ -93,7 +93,7 @@ internal class YaohuoVerificationCookies(
     fun record(result: String, outcome: String = "noop", lifetime: String = "unknown") {
       runCatching {
         report(mapOf("source" to "yaohuo", "operation" to "cookie-response", "phase" to "finish",
-          "cookieEndpoint" to endpoint, "cookieTransport" to "okhttp", "status" to response.code,
+          "cookieEndpoint" to endpoint, "cookieTransport" to request.cookieTransport(), "status" to response.code,
           "cookieCount" to values.size, "cookieResult" to result, "cookieLifetime" to lifetime, "outcome" to outcome))
       }
     }

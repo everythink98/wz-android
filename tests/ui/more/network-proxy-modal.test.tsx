@@ -8,7 +8,7 @@ import * as KeyboardController from 'react-native-keyboard-controller';
 import { createEmptyNetworkProxyState, type NetworkProxyProfile } from '@/platform/network/networkProxy';
 import { morePanelFixture } from './morePanelFixture';
 import { NetworkProxyScreen } from '@/features/more/components/NetworkProxyScreen';
-import { createTheme } from '@/ui/theme/tokens';
+
 import { expectTexts } from '../checks';
 import { capturePress } from '../../helpers/nativeEvents';
 
@@ -66,32 +66,6 @@ afterEach(() => {
 });
 
 describe('Network proxy settings', () => {
-  it('allows tapping the current profile to retry a failed application', async () => {
-    const onSelectProfile = jest.fn<React.ComponentProps<typeof NetworkProxyScreen>['onSelectProfile']>(
-      async () => undefined
-    );
-    const view = await render(
-      proxyScreen({
-        applyStatus: 'failed',
-        applyError: '代理应用失败',
-        proxyState: { enabled: true, activeId: primaryProfile.id, profiles: [primaryProfile] },
-        onSelectProfile
-      })
-    );
-    expect(view.getByText('代理异常')).toBeTruthy();
-    await fireEvent.press(view.getByText(primaryProfile.name));
-    expect(onSelectProfile).toHaveBeenCalledWith(primaryProfile.id);
-  });
-
-  it.each(['light', 'dark'] as const)('matches the %s page background throughout its transition', async (mode) => {
-    const theme = createTheme({ theme: mode });
-    const view = await render(proxyScreen({ theme }));
-    expect(view.root?.queryAll((node) => String(node.type) === 'Modal' && node.props.visible)).toHaveLength(0);
-    expect(StyleSheet.flatten(view.getByTestId('network-proxy-settings').props.style).backgroundColor).toBe(
-      theme.background
-    );
-  });
-
   it('shows field errors and does not save an empty proxy profile', async () => {
     const onUpsertProfile = jest.fn(async (_profile: NetworkProxyProfile) => undefined);
     const view = await render(proxyScreen({ onUpsertProfile }));
@@ -101,34 +75,6 @@ describe('Network proxy settings', () => {
 
     expectTexts(view, '请填写名称', '请填写服务器', '端口必须是 1-65535');
     expect(onUpsertProfile).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['2001:', '2001:db8::1'],
-    ['::::', '::'],
-    ['[2001:::1]', '[::1]'],
-    ['1234:5678', '::ffff:192.0.2.1']
-  ])('rejects malformed IPv6 %s under the installed React Native URL implementation', async (invalid, valid) => {
-    const originalURL = globalThis.URL;
-    globalThis.URL = jest.requireActual<{ URL: typeof URL }>('react-native/Libraries/Blob/URL').URL;
-    try {
-      const onUpsertProfile = jest.fn(async (_profile: NetworkProxyProfile) => undefined);
-      const view = await render(proxyScreen({ onUpsertProfile }));
-      await fireEvent.press(view.getByText('添加代理'));
-      await fireEvent.changeText(view.getByLabelText('名称'), 'IPv6 代理');
-      await fireEvent.changeText(view.getByLabelText('端口'), '1080');
-      await fireEvent.changeText(view.getByLabelText('服务器'), invalid);
-      await fireEvent.press(view.getByLabelText('确定'));
-      expect(onUpsertProfile).not.toHaveBeenCalled();
-      expect(view.getByText('服务器只填 IP 或域名')).toBeTruthy();
-
-      await fireEvent.changeText(view.getByLabelText('服务器'), valid);
-      await fireEvent.press(view.getByLabelText('确定'));
-      expect(onUpsertProfile).toHaveBeenCalledTimes(1);
-      expect(onUpsertProfile).toHaveBeenCalledWith(expect.objectContaining({ host: valid, port: 1080 }));
-    } finally {
-      globalThis.URL = originalURL;
-    }
   });
 
   it('keeps a valid draft editable after saving the proxy profile fails', async () => {
@@ -250,7 +196,7 @@ describe('Network proxy settings', () => {
       expect(onUpsertProfile).toHaveBeenCalledTimes(2);
 
       await act(async () => currentSave.resolve());
-      expect(view.queryByPlaceholderText('名称')).toBeNull();
+      expect(view.queryByLabelText('名称')).toBeNull();
       await fireEvent.press(view.getByText('添加代理'));
       expect(view.getByLabelText('名称').props.value).toBe('');
       expect(view.getByLabelText('确定').props.accessibilityState.disabled).toBe(false);

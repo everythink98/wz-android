@@ -1,3 +1,4 @@
+import { formFields } from '../../../tests/helpers/formFields';
 import { inactiveReadingDependencies } from '../../../tests/helpers/reading';
 import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -73,6 +74,16 @@ async function collectTopics(
 }
 
 afterEach(() => vi.useRealTimers());
+
+it('keeps polling after the wall clock moves backwards during a request', async () => {
+  vi.useFakeTimers();
+  const fetcher = pollSequence().mockImplementationOnce(async () => {
+    vi.setSystemTime(Date.now() - 3_600_000);
+    return pollResponse([]);
+  });
+  await collectTopics(fetcher, 501, { cursor: 80 });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
 
 describe('linux.do new topics', () => {
   it.each([
@@ -213,14 +224,54 @@ describe('linux.do new topics', () => {
     const fetcher = pollSequence([{ channel: '/__status', data: { '/new': 80 } }], replay);
     const onTopics = await collectTopics(fetcher, 1000, { since });
     expect(onTopics.mock.calls).toEqual([[ids.map((id) => ({ id, createdAt: created })), position]]);
-    expect(fetcher.mock.calls.at(-1)?.[1]?.body).toBe('%2Fnew=' + position + '&__seq=3');
+    expect(formFields(fetcher.mock.calls.at(-1)?.[1]?.body)).toEqual({ '/new': String(position), __seq: '3' });
+  });
+
+  it.each(['empty', 'arrivals', 'offline'] as const)('settles the resume barrier once after %s', async (scenario) => {
+    vi.useFakeTimers();
+    const onCaughtUp = vi.fn();
+    const fetcher =
+      scenario === 'offline'
+        ? pollSequence().mockRejectedValueOnce(new Error('offline'))
+        : pollSequence(scenario === 'arrivals' ? [event(81, 1)] : [], [event(82, 2)]);
+    const deliveries = await collectTopics(fetcher, 1000, { cursor: 80, onCaughtUp });
+    expect(onCaughtUp).toHaveBeenCalledTimes(1);
+    if (scenario === 'offline') expect(deliveries).not.toHaveBeenCalled();
+    if (scenario === 'arrivals')
+      expect(deliveries.mock.invocationCallOrder[0]).toBeLessThan(onCaughtUp.mock.invocationCallOrder[0]!);
+  });
+
+  it('does not wait a poll interval between the initial position and the missing history', async () => {
+    vi.useFakeTimers();
+    const fetcher = pollSequence(
+      [{ channel: '/__status', data: { '/new': 84 } }],
+      [event(84, 1)],
+      [event(54, 2), event(84, 1)]
+    );
+    const deliveries = await collectTopics(fetcher, 1, { since });
+    expect(deliveries).toHaveBeenCalledTimes(1);
+    expect(deliveries.mock.calls[0]![0]).toHaveLength(2);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it('resumes the same cursor after a short transport gap and still backs off on server errors', async () => {
+    vi.useFakeTimers();
+    const fetcher = pollSequence()
+      .mockRejectedValueOnce(new TypeError('Network request failed'))
+      .mockResolvedValueOnce(pollResponse({}, { status: 503 }))
+      .mockResolvedValueOnce(pollResponse([event(81, 42)]));
+    const received = await collectTopics(fetcher, 6001, { cursor: 80 });
+    expect(
+      fetcher.mock.calls.slice(0, 3).map(([url, init]) => [String(url).endsWith('?dlp=t'), formFields(init?.body)])
+    ).toEqual([1, 2, 3].map((sequence) => [true, { '/new': '80', __seq: String(sequence) }]));
+    expect(received).toHaveBeenCalledWith([{ id: '42', createdAt: created, backlog: true }], 81);
   });
 
   it('honors a live status reset and accepts the next publication on the reset channel', async () => {
     vi.useFakeTimers();
     const fetcher = pollSequence([{ channel: '/__status', data: { '/new': 4 } }], [event(5, 42)]);
     const onTopics = await collectTopics(fetcher, 1000, { cursor: 80 });
-    expect(fetcher.mock.calls[1]?.[1]?.body).toBe('%2Fnew=4&__seq=2');
+    expect(formFields(fetcher.mock.calls[1]?.[1]?.body)).toEqual({ '/new': '4', __seq: '2' });
     expect(onTopics.mock.calls).toEqual([
       [[], 4],
       [[{ id: '42', createdAt: created }], 5]
@@ -278,10 +329,10 @@ describe('linux.do new topics', () => {
         [[], 50],
         [[{ id: '11', createdAt: created }], 53]
       ]);
-      expect(poll.mock.calls.map(([, init]) => init?.body)).toEqual([
-        '%2Fnew=-1&__seq=1',
-        '%2Fnew=50&__seq=2',
-        '%2Fnew=53&__seq=3'
+      expect(poll.mock.calls.map(([, init]) => formFields(init?.body))).toEqual([
+        { '/new': '-1', __seq: '1' },
+        { '/new': '50', __seq: '2' },
+        { '/new': '53', __seq: '3' }
       ]);
       for (const [url, init] of poll.mock.calls) {
         expect(url).toBe('https://ping.ldstatic.com/message-bus/' + 'a'.repeat(32) + '/poll');
@@ -289,7 +340,7 @@ describe('linux.do new topics', () => {
         const headers = new Headers(init?.headers);
         expect(headers.get('cookie')).toBeNull();
         expect(headers.get('Dont-Chunk')).toBe('true');
-        expect(headers.get(UPLOAD_SINGLE_SHOT_HEADER)).toBe('1');
+        expect(headers.get(UPLOAD_SINGLE_SHOT_HEADER)).toBe('1;read-ms=90000');
         expect(headers.get('X-Shared-Session-Key')).toBe(authenticated ? 'test-only' : null);
       }
       controller.abort();
@@ -430,11 +481,11 @@ describe('linux.do new topics', () => {
     let epoch = 1;
     let account = 'alice';
     const seen: (string | null)[] = [];
+    const loadSubscription = vi.fn(async () =>
+      bootstrap('https://ping.ldstatic.com', undefined, account + '-' + epoch)
+    );
     const gateway = createReadGateway({
       ...inactiveReadingDependencies(),
-      onSessionExpired: () => undefined,
-      requestAccountRecheck: () => undefined,
-      pendingLinuxDoReadRecheck: () => undefined,
       getVisibleContentSources: () => sourceValues,
       beforeRequest: async () => undefined,
       readSessionRuntimeSnapshot: (source) => ({
@@ -448,7 +499,7 @@ describe('linux.do new topics', () => {
       }),
       linuxDoUserAgent: () => 'agent',
       nodeSeekUserAgent: () => 'agent',
-      fetcher: async () => bootstrap('https://ping.ldstatic.com', undefined, account + '-' + epoch),
+      fetcher: loadSubscription,
       anonymousFetcher: async (_url, init) => {
         seen.push(new Headers(init?.headers).get('X-Shared-Session-Key'));
         return new Promise<never>(() => {});
@@ -465,15 +516,25 @@ describe('linux.do new topics', () => {
       } finally {
         controller.abort();
       }
+      return plan;
     };
     await reconnect();
+    const previous = await reconnect();
+    expect(loadSubscription).toHaveBeenCalledTimes(1);
     epoch++;
+    const onCaughtUp = vi.fn();
+    gateway.watchLinuxDoNewTopics(
+      { signal: new AbortController().signal, cursor: 5, onTopics: vi.fn(), onCaughtUp },
+      previous
+    );
     await reconnect();
+    expect(onCaughtUp).toHaveBeenCalledTimes(1);
     account = 'bob';
     await reconnect();
     account = '';
     await reconnect();
-    expect(seen).toEqual(['alice-1', 'alice-2', 'bob-2', null]);
+    expect(seen).toEqual(['alice-1', 'alice-1', 'alice-2', 'bob-2', null]);
+    expect(loadSubscription).toHaveBeenCalledTimes(3);
   });
 
   it('discards rejected credentials before reconnecting and does not let an old owner overwrite a new one', async () => {
@@ -498,6 +559,17 @@ describe('linux.do new topics', () => {
     const previous = connect(first);
     await vi.advanceTimersByTimeAsync(1);
     first.abort();
+    const background = new AbortController();
+    const onCaughtUp = vi.fn();
+    const waiting = watchLinuxDoNewTopics(
+      { signal: background.signal, backgroundWindow: () => 'open', cursor: 80, onCaughtUp, onTopics: vi.fn() },
+      { session, userAgent: 'agent', isCurrent: () => true, loadSubscription: load, fetcher: poll }
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    background.abort();
+    await waiting;
+    expect(onCaughtUp).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(1);
     const next = new AbortController();
     const connected = connect(next);
     await vi.advanceTimersByTimeAsync(5001);

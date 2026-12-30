@@ -5,7 +5,6 @@ import {
   commitNotificationSourceRetry,
   findNotificationSourceRetryTarget,
   notificationPageFeedback,
-  previousAggregateSourcePage,
   resolveNotificationNextPage,
   retainNotificationSourceChains,
   type NotificationListPage,
@@ -89,39 +88,6 @@ describe('notification pagination', () => {
     });
   });
 
-  it('restores an exact aggregate page before falling back to a matching source cursor', () => {
-    const pageParams = [
-      {},
-      { allCursors: { linuxdo: 'A', yaohuo: '1' } },
-      { allCursors: { linuxdo: 'A', yaohuo: '2' } }
-    ];
-    const pages = pageParams.map(() => ({ items: [], errors: {}, nextPage: {}, hasMore: false }));
-    const data = { pages, pageParams };
-    expect(previousAggregateSourcePage(data, {}, 'linuxdo')).toBe(pages[0]);
-    expect(previousAggregateSourcePage(data, pageParams[2]!, 'linuxdo')).toBe(pages[2]);
-    expect(previousAggregateSourcePage(data, { allCursors: { linuxdo: 'A' } }, 'linuxdo')).toBe(pages[1]);
-    expect(previousAggregateSourcePage(data, { allCursors: { yaohuo: 'A' } }, 'yaohuo')).toBeUndefined();
-  });
-
-  it.each([false, true])('continues a single source only with an unconsumed cursor (hasMore=%s)', (hasMore) => {
-    const cursors = [undefined, 'A', 'B'];
-    for (const previous of cursors) {
-      for (const offered of cursors) {
-        const result = resolveNotificationNextPage({
-          source: 'linuxdo',
-          hasMore,
-          nextPage: { sourceCursor: offered },
-          consumedPages: [{ sourceCursor: previous }]
-        });
-        const repeated = hasMore && offered !== undefined && previous === offered;
-        expect(result, `${previous} → ${offered}`).toEqual({
-          nextPage: hasMore && offered !== undefined && !repeated ? { sourceCursor: offered } : undefined,
-          repeatedSources: repeated ? ['linuxdo'] : []
-        });
-      }
-    }
-  });
-
   it('continues each aggregate source independently across offered, consumed and retry states', () => {
     type SourceCase = { source: NotificationSource; consumed: boolean; offered: boolean; retrying: boolean };
     let combinations: SourceCase[][] = [[]];
@@ -151,17 +117,15 @@ describe('notification pagination', () => {
         consumedPages: [{ allCursors: consumed }],
         retainedFailures: [{ items: [], errors: {}, hasMore: false, nextPage: {}, retryTargets }]
       });
-      const available = entries.filter((entry) => entry.offered && !entry.retrying);
-      const continuing = available.filter((entry) => !entry.consumed).map((entry) => entry.source);
+      const continuing = entries
+        .filter((entry) => entry.offered && !entry.retrying && !entry.consumed)
+        .map((entry) => entry.source);
       const label = JSON.stringify(entries);
       expect(
-        notificationSources.filter((source) => result.nextPage?.allCursors?.[source]),
+        notificationSources.filter((source) => result?.allCursors?.[source]),
         label
       ).toEqual(continuing);
-      expect(Boolean(result.nextPage), label).toBe(continuing.length > 0);
-      expect(result.repeatedSources, label).toEqual(
-        available.filter((entry) => entry.consumed).map((entry) => entry.source)
-      );
+      expect(Boolean(result), label).toBe(continuing.length > 0);
     }
   });
 
@@ -207,27 +171,6 @@ describe('notification pagination', () => {
     }
   );
 
-  it('merges another partial source page without losing valid messages or advancing that source', () => {
-    const known = item('linuxdo', 'known');
-    const next = item('linuxdo', 'new');
-    const other = item('nodeseek', 'other');
-    const error = { kind: 'ordinary' as const, message: '部分消息内容无法解析', retryable: true };
-    const cached = {
-      pages: [page({ linuxdo: null, nodeseek: '30' }, [known, other], { linuxdo: error })],
-      pageParams: [{}]
-    };
-    const target = findNotificationSourceRetryTarget(cached, 'all', 'linuxdo');
-    const result = commitNotificationSourceRetry(cached, target, {
-      page: { items: [next], cursor: '24', hasMore: true, quality: 'partial' },
-      error
-    });
-
-    expect(result?.pages[0]?.items).toEqual(expect.arrayContaining([known, next, other]));
-    expect(result?.pages[0]?.items).toHaveLength(3);
-    expect(result?.pages[0]?.nextPage).toEqual(cached.pages[0]?.nextPage);
-    expect(findNotificationSourceRetryTarget(result, 'all', 'linuxdo')).toEqual(target);
-  });
-
   it('preserves the actual failed refreshed cursor independently of retained rows', () => {
     const error = { kind: 'ordinary' as const, message: 'linux.do unreadable page' };
     const result = retainNotificationSourceChains(
@@ -258,67 +201,18 @@ describe('notification pagination', () => {
         nextPage: { sourceCursor: 'A' },
         consumedPages: [{}, { sourceCursor: 'A' }, { sourceCursor: 'B' }]
       })
-    ).toEqual({ nextPage: undefined, repeatedSources: ['yaohuo'] });
+    ).toBeUndefined();
   });
 
   function aggregateNext(nextPage: NotificationPageParam, consumedPages: NotificationPageParam[]) {
     return resolveNotificationNextPage({ source: 'all', hasMore: true, nextPage, consumedPages });
   }
 
-  it('continues unfinished aggregate sources while stopping a source whose cursor repeats', () => {
-    const offered: NotificationPageParam = { allCursors: { nodeseek: 'A', linuxdo: '90', yaohuo: null } };
-    expect(
-      aggregateNext(offered, [
-        {},
-        { allCursors: { nodeseek: 'A', linuxdo: '30', yaohuo: null } },
-        { allCursors: { nodeseek: 'B', linuxdo: '60', yaohuo: null } }
-      ])
-    ).toEqual({
-      nextPage: { allCursors: { nodeseek: null, linuxdo: '90', yaohuo: null } },
-      repeatedSources: ['nodeseek']
-    });
-    expect(offered.allCursors?.nodeseek).toBe('A');
-  });
-
-  it('finishes aggregate pagination when every remaining source repeats or has ended', () => {
-    expect(
-      aggregateNext({ allCursors: { nodeseek: 'A', linuxdo: 'B', yaohuo: null } }, [
-        { allCursors: { nodeseek: 'A', linuxdo: 'B' } }
-      ])
-    ).toEqual({ nextPage: undefined, repeatedSources: ['nodeseek', 'linuxdo'] });
-  });
-
-  it.each([undefined, null, ''])('does not continue a missing or ended cursor %s', (cursor) => {
-    for (const source of ['nodeseek', 'all'] as const) {
-      expect(
-        resolveNotificationNextPage({
-          source,
-          hasMore: true,
-          nextPage: { sourceCursor: cursor, allCursors: { nodeseek: cursor } },
-          consumedPages: [{}]
-        })
-      ).toEqual({ nextPage: undefined, repeatedSources: [] });
-    }
-  });
-
   it('does not confuse equal cursor values belonging to different sources', () => {
     expect(
       aggregateNext({ allCursors: { nodeseek: null, linuxdo: 'shared' } }, [
         { allCursors: { nodeseek: 'shared', linuxdo: 'previous' } }
       ])
-    ).toEqual({ nextPage: { allCursors: { nodeseek: null, linuxdo: 'shared' } }, repeatedSources: [] });
-  });
-
-  it('follows a new single-source cursor and respects the source end marker', () => {
-    const nextPage = { sourceCursor: 'next' };
-    const consumedPages = [{ sourceCursor: 'previous' }];
-    expect(resolveNotificationNextPage({ source: 'nodeseek', hasMore: true, nextPage, consumedPages })).toEqual({
-      nextPage,
-      repeatedSources: []
-    });
-    expect(resolveNotificationNextPage({ source: 'nodeseek', hasMore: false, nextPage, consumedPages })).toEqual({
-      nextPage: undefined,
-      repeatedSources: []
-    });
+    ).toEqual({ allCursors: { nodeseek: null, linuxdo: 'shared' } });
   });
 });

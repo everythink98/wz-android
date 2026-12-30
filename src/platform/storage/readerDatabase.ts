@@ -1,36 +1,43 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
-import { isRecord } from '@/domain/forum/html';
+import { isRecord } from '@/domain/shared/record';
 import type { Category } from '@/domain/forum/models';
 import { sourceValues } from '@/domain/forum/sourceCatalog';
+import { categoryKey, topicKey, userKey } from '@/domain/forum/entityKeys';
 import {
   createEmptyReaderData,
+  followKey,
+  followProfile,
+  groupFollows,
+  resolveFollowChange,
   MAX_DELETED_RECORDS,
   historyRetentionLimit,
   hasMissingStoredTopicTitle,
   hasPrivateFollowedTopics,
   privateReaderTopicKeys,
+  readerCollections,
   readerDataVersion,
-  topicKey,
   topicSummaryForStorage,
-  userKey,
   userSummary,
   sanitizeReaderSettings,
   readStoredReaderSnapshot,
   validateStoredReaderRecords,
+  type FollowIdentityRow,
+  type ReaderCollection,
   type ReaderData,
   type ReaderSettings,
   type TopicRecord,
-  type FollowedUserRecord
+  type FollowedUserRecord,
+  type FollowedUserRow
 } from '@/domain/reader/readerData';
 import { MAX_BACKUP_JSON_BYTES, utf8ByteLength } from '@/domain/reader/readerBackup';
 import {
   applyReaderSettings,
   historyChangedMessage,
   matchesConfirmedHistory,
-  readerCollections,
+  parseReaderCategoryFilter,
   readerCommandTargetsPrivateTopic,
+  type ReaderCategory,
   type ReaderChange,
-  type ReaderCollection,
   type ReaderCommand,
   type ReaderPageRequest,
   type ReaderState
@@ -47,7 +54,7 @@ interface ReaderMeta {
 type RecordRow = { kind: ReaderCollection; key: string; value: string; time: number; ordinal: number; bytes: number };
 type CountRow = { kind: ReaderCollection; records: number; deleted: number };
 type RecordCount = Pick<CountRow, 'kind' | 'records'>;
-type MutableReaderMembership = Record<ReaderCollection, Record<string, true>>;
+type MutableReaderMembership = Record<ReaderCollection, Record<string, true | string>>;
 type PayloadRow = Pick<RecordRow, 'kind' | 'key' | 'value'>;
 type SnapshotRow = PayloadRow & Pick<RecordRow, 'ordinal'>;
 type SnapshotRows = { records: SnapshotRow[]; deleted: SnapshotRow[] };
@@ -90,7 +97,54 @@ PRAGMA user_version = ${READER_DATABASE_VERSION};
 `;
 
 export async function readReaderMeta(sql: ReaderSql) {
-  return sql.getFirstAsync<ReaderMeta>('SELECT status, settings, bytes, nextOrdinal FROM reader_meta WHERE id = 1');
+  const meta = await sql.getFirstAsync<ReaderMeta>(
+    'SELECT status, settings, bytes, nextOrdinal FROM reader_meta WHERE id = 1'
+  );
+  if (meta && meta.status !== 'ready' && meta.status !== 'cleanup_pending')
+    throw new Error('本机资料状态不完整，未重置。');
+  return meta;
+}
+
+// Local-only, optional on existing v4 databases. Keep this out of reader_meta so visits never rewrite a large index.
+// A private backup can remove portable markers, never the original local clear of a public visit.
+export async function readHistoryClears(sql: ReaderSql) {
+  const exists = await sql.getFirstAsync(
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reader_history_clears'"
+  );
+  if (!exists) return undefined;
+  const row = await sql.getFirstAsync<{ value: string }>('SELECT value FROM reader_history_clears WHERE id = 1');
+  const entries: unknown = row && JSON.parse(row.value);
+  const invalid = '本机历史清空记录无效，未修改原资料。';
+  if (!isRecord(entries)) throw new Error(invalid);
+  const cleared = new Map<string, number>();
+  for (const [key, time] of Object.entries(entries)) {
+    if (!key || typeof time !== 'number' || !Number.isFinite(time) || time <= 0) throw new Error(invalid);
+    cleared.set(key, time);
+  }
+  return cleared;
+}
+
+async function writeHistoryClears(sql: ReaderSql, cleared: ReadonlyMap<string, number>) {
+  await sql.runAsync(
+    'INSERT INTO reader_history_clears(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
+    JSON.stringify(Object.fromEntries(cleared))
+  );
+}
+
+async function rememberHistoryClear(sql: ReaderSql, rows: DeletionRow[], time: number) {
+  const previous = await readHistoryClears(sql);
+  if (!previous) {
+    await sql.execAsync(
+      'CREATE TABLE reader_history_clears (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL)'
+    );
+  }
+  const limit = historyRetentionLimit(rows.length, previous?.size);
+  const cleared = new Map(rows.map(({ key }) => [key, time] as const));
+  for (const [key, at] of previous ?? []) {
+    if (cleared.size >= limit) break;
+    if (!cleared.has(key)) cleared.set(key, at);
+  }
+  await writeHistoryClears(sql, cleared);
 }
 
 export function parseStoredReaderSettings(
@@ -114,11 +168,16 @@ function readerRecordIndex(record: StoredReaderRecord) {
   const category = 'topic' in record ? record.topic.categoryId || record.topic.category || '' : '';
   const label = 'topic' in record ? record.topic.category || '' : '';
   const time = Date.parse('savedAt' in record ? record.savedAt : record.followedAt);
-  return [source, `${source}:${category}`, label, time] as const;
+  return [source, categoryKey({ source, id: category }), label, time] as const;
 }
 
 function readerRowBytes(key: string, value: string) {
   return utf8ByteLength(`${JSON.stringify(key)}:${value}`);
+}
+
+// Capacity is measured against v2 JSON. Its user id may differ from the local follow key.
+function backupRecordKey(key: string, value: StoredReaderRecord | string) {
+  return typeof value !== 'string' && 'user' in value ? userKey(value.user) : key;
 }
 
 function snapshotPrefixOrdinals(keys: string[], prior: ReadonlyMap<string, SnapshotRow>, upperBound: number) {
@@ -218,20 +277,22 @@ export async function validatePrivateReaderCleanupInput(
   if (groups.some((rows) => rows.some((row) => row.key === '__proto__'))) {
     throw new Error('本机资料记录或删除标记包含保留键，未修改原资料。');
   }
-  // The logical total has been checked against the registered bytes. Verify those against raw storage before decoding.
-  if (groups.some((rows) => rows.some((row) => readerRowBytes(row.key, row.value) !== row.bytes))) {
-    throw new Error('本机资料记录字节数核对失败，未修改原资料。');
-  }
   const raw = decodeReaderSnapshot(settings, records, deleted);
   const {
     data: { followedUsers },
     privateTopicKeys: privateKeys
   } = readStoredReaderSnapshot(raw, knownPrivateKeys);
+  for (const rows of groups) {
+    for (const row of rows) {
+      const key = rows === records && row.kind === 'followedUsers' ? userKey(followedUsers[row.key]!.user) : row.key;
+      if (readerRowBytes(key, row.value) !== row.bytes) throw new Error('本机资料记录字节数核对失败，未修改原资料。');
+    }
+  }
   const followedUpdates: PrivateReaderCleanup['followedUpdates'] = [];
   for (const [key, record] of Object.entries(raw.followedUsers)) {
     if (!hasPrivateFollowedTopics(record, privateKeys)) continue;
     const value = JSON.stringify(followedUsers[key]);
-    followedUpdates.push({ key, value, bytes: readerRowBytes(key, value) });
+    followedUpdates.push({ key, value, bytes: readerRowBytes(userKey(followedUsers[key]!.user), value) });
   }
   return { privateKeys: [...privateKeys], followedUpdates };
 }
@@ -277,30 +338,9 @@ function decodeReaderSnapshot(settings: ReaderSettings, records: PayloadRow[], d
   };
 }
 
-async function readSnapshot(sql: ReaderSql, settings: ReaderSettings, counts?: ReaderState['counts']) {
-  const records = await sql.getAllAsync<SnapshotRow>(
-    'SELECT kind, key, value, ordinal FROM reader_records ORDER BY ordinal'
-  );
-  if (counts) verifyRecordCounts(counts, records);
-  const deleted = await sql.getAllAsync<SnapshotRow>(
-    'SELECT kind, key, value, ordinal FROM reader_deleted ORDER BY ordinal'
-  );
-  return {
-    ...readStoredReaderSnapshot(decodeReaderSnapshot(settings, records, deleted)),
-    rows: { records, deleted }
-  };
-}
-
-export async function readReaderSnapshot(sql: ReaderSql): Promise<ReaderData> {
-  const meta = await readReaderMeta(sql);
-  if (!meta) throw new Error('本机资料尚未完成迁移。');
-  const snapshot = await readSnapshot(sql, parseStoredReaderSettings(meta.settings));
-  return snapshot.data;
-}
-
 async function readReaderHeader(sql: ReaderSql, current?: ReaderMeta) {
   const meta = current ?? (await readReaderMeta(sql));
-  if (!meta || !['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整，未重置。');
+  if (!meta) throw new Error('本机资料状态不完整，未重置。');
   const settings = parseStoredReaderSettings(meta.settings);
   const rows = await sql.getAllAsync<RecordCount>('SELECT kind, records FROM reader_counts');
   const missing = readerCollections.some((kind) => !rows.some((row) => row.kind === kind));
@@ -322,7 +362,17 @@ function verifyRecordCounts(counts: ReaderState['counts'], rows: SnapshotRow[] |
 
 export async function readVerifiedSnapshot(sql: ReaderSql, current?: ReaderMeta) {
   const { settings, counts } = await readReaderHeader(sql, current);
-  return readSnapshot(sql, settings, counts);
+  const records = await sql.getAllAsync<SnapshotRow>(
+    'SELECT kind, key, value, ordinal FROM reader_records ORDER BY ordinal'
+  );
+  verifyRecordCounts(counts, records);
+  const deleted = await sql.getAllAsync<SnapshotRow>(
+    'SELECT kind, key, value, ordinal FROM reader_deleted ORDER BY ordinal'
+  );
+  return {
+    ...readStoredReaderSnapshot(decodeReaderSnapshot(settings, records, deleted)),
+    rows: { records, deleted }
+  };
 }
 
 // A NUL can be part of a key or the aggregate's marker for a long or non-text key.
@@ -345,31 +395,58 @@ async function readKeysByKind(sql: ReaderSql, kind: ReaderCollection): Promise<s
   return rows.map(({ key, quotedKey }) => (quotedKey === null ? key : JSON.parse(quotedKey)));
 }
 
+const followFields = `key, json_extract(value, '$.user.source') AS source,
+  json_extract(value, '$.user.id') AS id, json_extract(value, '$.user.username') AS username`;
+const numericFollow = "key GLOB 'linuxdo:[0-9]*' AND substr(key,9) NOT GLOB '*[^0-9]*'";
+
+async function readLinuxDoFollows(sql: ReaderSql, includeProfileKeys = false) {
+  const numericOnly = `AND EXISTS (SELECT 1 FROM reader_records WHERE kind='followedUsers' AND ${numericFollow})`;
+  const rows = await sql.getAllAsync<FollowIdentityRow>(
+    `SELECT ${followFields} FROM reader_records WHERE kind='followedUsers' AND source='linuxdo'
+     ${includeProfileKeys ? '' : numericOnly}
+     ORDER BY time DESC, ordinal ASC`
+  );
+  return groupFollows(rows);
+}
+
 export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> {
   const { settings, counts } = await readReaderHeader(sql);
   const membership: MutableReaderMembership = { favorites: {}, history: {}, followedUsers: {} };
-  const rows = await sql.getAllAsync<RecordCount & { keys: Uint8Array }>(
+  // Imported numbered profiles can be stored under a username in existing v4 libraries.
+  const hasProfileKeys = counts.followedUsers
+    ? `EXISTS (SELECT 1 FROM reader_records WHERE kind='followedUsers' AND source='linuxdo'
+        AND key <> 'linuxdo:' || json_extract(value,'$.user.id'))`
+    : '0';
+  const rows = await sql.getAllAsync<RecordCount & { keys: Uint8Array; profileKeys: number }>(
     `SELECT kind, COUNT(*) AS records, CAST(json_group_array(
        iif(typeof(key)='text' AND length(CAST(key AS BLOB))<=256, key, char(0))
-     ) AS BLOB) AS keys FROM reader_records GROUP BY kind`
+     ) AS BLOB) AS keys, ${hasProfileKeys} AS profileKeys FROM reader_records GROUP BY kind`
   );
   verifyRecordCounts(counts, rows);
-  for (const { kind, keys } of rows) {
+  for (const { kind, keys, profileKeys } of rows) {
     const ids = decodeReaderKeys(keys) ?? (await readKeysByKind(sql, kind));
     for (const id of ids) membership[kind][id] = true;
+    if (kind === 'followedUsers' && (profileKeys || ids.some((key) => /^linuxdo:\d+$/.test(key)))) {
+      const { members, logical, hidden } = await readLinuxDoFollows(sql, true);
+      for (const key of logical.keys()) delete membership.followedUsers[key];
+      Object.assign(membership.followedUsers, members);
+      counts.followedUsers -= hidden.length;
+    }
   }
   return { ...membership, settings, counts };
 }
 
 export interface ReaderPage {
-  records: StoredReaderRecord[];
+  records: (TopicRecord | FollowedUserRow)[];
   next?: { time: number; ordinal: number };
 }
+
+const hasCategoryId = `COALESCE(json_extract(value, '$.topic.categoryId'), '') <> ''`;
 
 export async function readReaderCategories(
   sql: ReaderSql,
   request: Pick<ReaderPageRequest, 'collection' | 'sources'>
-): Promise<Category[]> {
+): Promise<ReaderCategory[]> {
   if (request.collection === 'followedUsers' || !request.sources.length) return [];
   // Group once by key so the common case can seek the latest timestamp and scan ordinal backwards.
   // For a subset, unary + keeps the value but lets SQLite filter with the source index first.
@@ -397,19 +474,65 @@ export async function readReaderCategories(
      ) ORDER BY source, categoryKey`,
     [request.collection, ...request.sources]
   );
-  return rows.map((row) => {
+  const categories = rows.map<ReaderCategory>((row) => {
     const id = row.categoryKey.slice(row.source.length + 1);
     return { source: row.source, id, name: row.categoryLabel || id };
   });
+  // The old index uses the label as a fallback ID. An actual ID can also equal that label.
+  const byName = new Map<string, ReaderCategory[]>();
+  for (const category of categories) {
+    const key = categoryKey({ source: category.source, id: category.name });
+    const group = byName.get(key);
+    if (group) group.push(category);
+    else byName.set(key, [category]);
+  }
+  const ambiguous = [...byName].filter(([, group]) => group.length > 1 && group.some((item) => item.id === item.name));
+  if (!ambiguous.length) return categories;
+  // Only inspect payloads for colliding keys. Keep distinct real IDs separate, including after renames.
+  const identified = new Set<string>();
+  const nameOnly = new Set<string>();
+  for (const batch of readerBatches(ambiguous, maxReaderParameters - 1)) {
+    const ids = await sql.getAllAsync<{ categoryKey: string; hasId: number }>(
+      `SELECT DISTINCT categoryKey, ${hasCategoryId} AS hasId FROM reader_records
+       WHERE kind = ? AND categoryKey IN (${batch.map(() => '?').join(',')})`,
+      [request.collection, ...batch.map(([key]) => key)]
+    );
+    for (const row of ids) (row.hasId ? identified : nameOnly).add(row.categoryKey);
+  }
+  const merged = new Set<ReaderCategory>();
+  for (const [key, group] of ambiguous) {
+    if (!nameOnly.has(key)) continue;
+    const legacy = group.find((item) => item.id === item.name)!;
+    if (identified.has(key)) {
+      legacy.match = 'id';
+      categories.push({ ...legacy, match: 'name' });
+    } else if (group.length === 2) {
+      group.find((item) => item !== legacy)!.legacyCategoryKey = key;
+      merged.add(legacy);
+    } else legacy.match = 'name';
+  }
+  return categories.filter((category) => !merged.has(category));
 }
 
-export function readerPageQuery(request: ReaderPageRequest) {
+export function readerPageQuery(request: ReaderPageRequest, hidden: string[] = []) {
+  // A qualified category belongs to one site. Apply that restriction once so both category indexes
+  // can still seek the requested timestamp and ordinal without competing source predicates.
+  const { match, key } = parseReaderCategoryFilter(request.category);
+  const categorySource =
+    request.collection !== 'followedUsers' && request.category !== 'all'
+      ? sourceValues.find((source) => key.startsWith(`${source}:`))
+      : undefined;
   const sources = [...new Set(request.sources)].filter(
-    (source) => request.source === 'all' || source === request.source
+    (source) =>
+      (request.source === 'all' || source === request.source) && (!categorySource || categorySource === source)
   );
   if (!sources.length) return null;
   const params: Record<string, string | number> = { $kind: request.collection };
   let select = 'SELECT value, time, ordinal, key FROM reader_records WHERE kind = $kind';
+  if (hidden.length) {
+    params.$hidden = JSON.stringify(hidden);
+    select += ' AND key NOT IN (SELECT value FROM json_each($hidden))';
+  }
   let branches = [select];
   if (!sourceValues.every((source) => sources.includes(source))) {
     const names = sources.map((source, index) => {
@@ -426,12 +549,24 @@ export function readerPageQuery(request: ReaderPageRequest) {
     }
   }
   // Seek each index separately. A legacy label can also match the category key of the same row.
-  if (request.collection !== 'followedUsers' && request.category !== 'all') {
+  if (match && categorySource) {
+    params.$category = key;
+    params.$hasId = match === 'id' ? 1 : 0;
+    branches = [`${select} AND categoryKey = $category AND (${hasCategoryId}) = $hasId`];
+  } else if (request.collection !== 'followedUsers' && request.category !== 'all') {
     params.$category = request.category;
     branches = [
       `${select} AND categoryKey = $category`,
       `${select} AND categoryLabel = $category AND categoryKey <> $category`
     ];
+    if (
+      categorySource &&
+      request.legacyCategoryKey?.startsWith(`${categorySource}:`) &&
+      request.legacyCategoryKey !== request.category
+    ) {
+      params.$legacyCategory = request.legacyCategoryKey;
+      branches.push(`${select} AND categoryKey = $legacyCategory AND categoryLabel <> $category`);
+    }
   }
   if (request.after) {
     params.$time = request.after.time;
@@ -445,7 +580,11 @@ export function readerPageQuery(request: ReaderPageRequest) {
 }
 
 export async function readReaderPage(sql: ReaderSql, request: ReaderPageRequest): Promise<ReaderPage> {
-  const statement = readerPageQuery(request);
+  const legacy =
+    request.collection === 'followedUsers' &&
+    request.sources.includes('linuxdo') &&
+    (request.source === 'all' || request.source === 'linuxdo');
+  const statement = readerPageQuery(request, legacy ? (await readLinuxDoFollows(sql)).hidden : []);
   if (!statement) return { records: [] };
   const rows = await sql.getAllAsync<Pick<RecordRow, 'value' | 'time' | 'ordinal' | 'key'>>(
     statement.query,
@@ -486,6 +625,9 @@ function visitRecord(
   };
 }
 
+// Budget for the whole settings object, including source preferences and both local font identifiers.
+const SETTINGS_BUDGET_BYTES = 1024;
+
 // One transaction owns both record changes and their byte/count deltas.
 export class ReaderTransaction {
   readonly change: ReaderChange = { membership: [], counts: {}, changed: [] };
@@ -523,21 +665,20 @@ export class ReaderTransaction {
     return ReaderTransaction.open(sql);
   }
 
-  private mark(kind: ReaderCollection, key: string, present: boolean) {
+  private mark(kind: ReaderCollection, key: string, present: boolean, followName?: string) {
     this.changed.add(kind);
-    this.membership.set(`${kind}/${key}`, { collection: kind, key, present });
+    this.membership.set(`${kind}/${key}`, { collection: kind, key, present, ...(followName ? { followName } : {}) });
   }
 
   // Updating a topic can use both summaries. Only the target collection can lose a deletion marker.
-  private async readForWrite(key: string, target: ReaderCollection | 'topic-summary') {
-    const records = target === 'followedUsers' ? "kind = 'followedUsers'" : topicCollectionRows;
+  private async readForWrite(key: string, target: 'favorites' | 'history' | 'topic-summary') {
     const restore = target !== 'topic-summary';
     const marker = restore
       ? "UNION ALL SELECT 'deleted', key, value, ordinal, bytes FROM reader_deleted WHERE kind = ? AND key = ?"
       : '';
     type Kind = ReaderCollection | 'deleted';
     const rows = await this.sql.getAllAsync<PriorRow & { kind: Kind }>(
-      `SELECT kind, key, value, ordinal, bytes FROM reader_records WHERE ${records} AND key = ? ${marker}`,
+      `SELECT kind, key, value, ordinal, bytes FROM reader_records WHERE ${topicCollectionRows} AND key = ? ${marker}`,
       restore ? [key, target, key] : [key]
     );
     const prior: Partial<Record<Kind, PriorRow>> = {};
@@ -557,7 +698,7 @@ export class ReaderTransaction {
   private async put(kind: ReaderCollection, key: string, value: StoredReaderRecord, old?: PriorRow) {
     const json = JSON.stringify(value);
     if (old?.value === json) return;
-    const bytes = readerRowBytes(key, json);
+    const bytes = readerRowBytes(backupRecordKey(key, value), json);
     this.accountWrite(kind, 'records', bytes, old?.bytes);
     const ordinal = old?.ordinal ?? this.meta.nextOrdinal++;
     await this.sql.runAsync(upsertRecord, kind, key, json, ...readerRecordIndex(value), ordinal, bytes);
@@ -640,12 +781,18 @@ export class ReaderTransaction {
     )
       throw new Error(historyChangedMessage);
     if (!rows.length) return;
-    await this.removeRows(kind, rows, clear ? 'all-records' : 'records');
-    const json = JSON.stringify(at);
     const time = Date.parse(at);
+    if (clear) await rememberHistoryClear(this.sql, rows, time);
+    await this.removeRows(kind, rows, clear ? 'all-records' : 'records');
+    await this.writeDeletionMarkers(kind, at, rows);
+  }
+
+  private async writeDeletionMarkers(kind: ReaderCollection, at: string, markers: Omit<DeletionRow, 'bytes'>[]) {
+    const time = Date.parse(at);
+    const json = JSON.stringify(at);
     let appended = 0;
     const width = insertColumns.deleted.length;
-    for (const batch of readerBatches(rows, Math.floor(maxReaderParameters / width))) {
+    for (const batch of readerBatches(markers, Math.floor(maxReaderParameters / width))) {
       const params: (string | number)[] = [];
       for (const row of batch) {
         if (row.markerValue === json) continue;
@@ -664,6 +811,85 @@ export class ReaderTransaction {
       }
     }
     await this.trim(kind, 'deleted', MAX_DELETED_RECORDS);
+  }
+
+  private async updateFollow(command: Extract<ReaderCommand, { type: 'follow' | 'unfollow' }>) {
+    const kind = 'followedUsers';
+    const selected = command.type === 'unfollow' ? command.record : undefined;
+    const user = command.type === 'follow' ? followProfile(command.user) : command.record.user;
+    const raw = userKey(user);
+    const key = followKey(user);
+    const params: Record<string, string> = { $raw: raw, $name: key, $target: selected?.storageKey ?? raw };
+    const linuxDo = user.source === 'linuxdo';
+    if (linuxDo) {
+      params.$username = user.username;
+      params.$id = user.id;
+    }
+    // Include the stored name of a confirmed id, even when the live profile has been renamed.
+    const related = linuxDo
+      ? `OR (source='linuxdo' AND json_extract(value,'$.user.username') IN (
+          SELECT $username UNION ALL
+          SELECT json_extract(value,'$.user.username') FROM reader_records
+          WHERE kind='followedUsers' AND source='linuxdo' AND json_extract(value,'$.user.id')=$id
+        ))`
+      : '';
+    // Read only candidate identities, timestamps and their deletion markers in one trip.
+    type Entry = FollowIdentityRow & { bytes: number; at: string; ordinal: number; deleted: number };
+    const rows = await this.sql.getAllAsync<Entry>(
+      `WITH candidates AS (
+        SELECT ${followFields}, bytes, json_extract(value,'$.followedAt') AS at, ordinal, time
+        FROM reader_records WHERE kind='followedUsers' AND (key IN ($raw,$name,$target) ${related})
+      )
+      SELECT *, 0 AS deleted FROM candidates
+      UNION ALL
+      SELECT key, NULL, NULL, NULL, bytes, value, ordinal, time, 1 FROM reader_deleted
+      WHERE kind='followedUsers' AND (key IN ($raw,$name,$target)
+        ${linuxDo ? "OR key IN (SELECT 'linuxdo:' || id FROM candidates UNION ALL SELECT 'linuxdo:' || username FROM candidates)" : ''})
+      ORDER BY time DESC, ordinal ASC`,
+      params
+    );
+    const records = rows.filter((row) => !row.deleted);
+    const deleted = rows.filter((row) => row.deleted);
+    const { members: before, group, markerKeys, canAdd } = resolveFollowChange(records, user, selected);
+    const updateMembers = (remaining: FollowIdentityRow[]) => {
+      const { members } = groupFollows(remaining);
+      for (const key of Object.keys(before)) if (!members[key]) this.mark(kind, key, false);
+      for (const [key, alias] of Object.entries(members))
+        if (before[key] !== alias) this.mark(kind, key, true, alias === true ? undefined : alias);
+    };
+    if (command.type === 'follow' && command.enabled) {
+      if (!canAdd) return;
+      // Only imported profiles can retain historical activity.
+      await this.put(kind, raw, { user: userSummary({ ...user, topics: [] }), followedAt: command.at });
+      updateMembers([{ key: raw, ...user }, ...records]);
+      const replaced = deleted.filter((row) => row.key === raw);
+      if (replaced.length) await this.removeRows(kind, replaced, 'deleted');
+      return;
+    }
+    if (!group.length) return;
+    if (
+      selected &&
+      !group.some(
+        (row) =>
+          row.key === selected.storageKey &&
+          row.at === selected.followedAt &&
+          userKey(row) === raw &&
+          row.username === user.username
+      )
+    )
+      return;
+    await this.removeRows(kind, group, 'records');
+    const markers = [...markerKeys].map((key) => {
+      const old = deleted.find((row) => row.key === key);
+      return {
+        key,
+        markerValue: old?.at ?? null,
+        markerOrdinal: old?.ordinal ?? null,
+        markerBytes: old?.bytes ?? null
+      };
+    });
+    await this.writeDeletionMarkers(kind, command.at, markers);
+    updateMembers(records.filter((row) => !group.includes(row)));
   }
 
   private async updateTopic(command: Extract<ReaderCommand, { type: 'visit' | 'topic-summary' }>) {
@@ -703,21 +929,19 @@ export class ReaderTransaction {
       case 'delete':
       case 'clear-history':
         return this.deleteRecords(command);
-      case 'favorite':
-      case 'follow': {
-        const kind = command.type === 'favorite' ? 'favorites' : 'followedUsers';
-        const key = command.type === 'favorite' ? topicKey(command.topic) : userKey(command.user);
+      case 'follow':
+      case 'unfollow':
+        return this.updateFollow(command);
+      case 'favorite': {
+        const kind = 'favorites';
+        const key = topicKey(command.topic);
         if (!command.enabled)
           return this.deleteRecords({ type: 'delete', collection: kind, keys: [key], at: command.at });
         const prior = await this.readForWrite(key, kind);
         if (!prior[kind]) {
-          if (command.type === 'favorite') {
-            const previous: TopicRecord | undefined = prior.history ? JSON.parse(prior.history.value) : undefined;
-            const topic = topicSummaryForStorage(command.topic, previous?.topic);
-            await this.put(kind, key, { topic, savedAt: command.at });
-          } else {
-            await this.put(kind, key, { user: userSummary(command.user), followedAt: command.at });
-          }
+          const previous: TopicRecord | undefined = prior.history ? JSON.parse(prior.history.value) : undefined;
+          const topic = topicSummaryForStorage(command.topic, previous?.topic);
+          await this.put(kind, key, { topic, savedAt: command.at });
         }
         if (prior.deleted) await this.removeRows(kind, [prior.deleted], 'deleted');
       }
@@ -736,13 +960,6 @@ export class ReaderTransaction {
     if (readerCollections.some((kind) => this.counts[kind].records || this.counts[kind].deleted)) {
       throw new Error('拒绝覆盖已存在的迁移资料。');
     }
-    await this.writeSnapshot(snapshot, { records: [], deleted: [] });
-  }
-
-  // The isolated device fixtures restore a complete snapshot and its order.
-  async replaceBackupSnapshot(snapshot: ReaderData) {
-    await this.sql.execAsync('DELETE FROM reader_records; DELETE FROM reader_deleted;');
-    this.meta.nextOrdinal = 1;
     await this.writeSnapshot(snapshot, { records: [], deleted: [] });
   }
 
@@ -788,14 +1005,15 @@ export class ReaderTransaction {
       const old = prior.get(key);
       const ordinal = ordinals[index] ?? this.meta.nextOrdinal++;
       const json = JSON.stringify(value);
+      const portableKey = backupRecordKey(key, value);
       if (old?.ordinal === ordinal && old.value === json) {
-        unchanged += `${JSON.stringify(key)}:${json}`;
+        unchanged += `${JSON.stringify(portableKey)}:${json}`;
         if (unchanged.length >= 32 * 1024) {
           collectionBytes += utf8ByteLength(unchanged);
           unchanged = '';
         }
       } else {
-        const bytes = readerRowBytes(key, json);
+        const bytes = readerRowBytes(portableKey, json);
         collectionBytes += bytes;
         params.push(kind, key, json);
         if (typeof value === 'string') {
@@ -817,11 +1035,21 @@ export class ReaderTransaction {
     return collectionBytes + (unchanged ? utf8ByteLength(unchanged) : 0);
   }
 
-  async finish(previousBytes = this.original.bytes) {
-    if (this.meta.bytes > Math.max(MAX_BACKUP_JSON_BYTES, previousBytes)) {
-      throw new Error('本机资料超过备份容量，请减少历史记录后重试。');
-    }
+  async finish({
+    previousBytes = this.original.bytes,
+    reserveForSettings = false
+  }: {
+    previousBytes?: number;
+    reserveForSettings?: boolean;
+  } = {}) {
     const { bytes, nextOrdinal } = this.meta;
+    if (bytes > previousBytes) {
+      const reserve = reserveForSettings ? Math.max(0, SETTINGS_BUDGET_BYTES - utf8ByteLength(this.meta.settings)) : 0;
+      if (bytes > MAX_BACKUP_JSON_BYTES - reserve) {
+        const reason = bytes > MAX_BACKUP_JSON_BYTES ? '本机资料超过备份容量' : '需为设置保留空间';
+        throw new Error(`${reason}，未保存。当前占用 ${previousBytes} 字节，请先清理不需要的收藏、关注或历史记录。`);
+      }
+    }
     const settings = this.meta.settings === this.original.settings ? null : this.meta.settings;
     if (settings !== null || bytes !== this.original.bytes || nextOrdinal !== this.original.nextOrdinal) {
       await this.sql.runAsync(
@@ -841,7 +1069,8 @@ export class ReaderTransaction {
     }
     this.change.changed = [...this.changed];
     this.change.membership = [...this.membership.values()];
-    for (const kind of this.changed) this.change.counts[kind] = this.counts[kind].records;
+    // Follow membership is projected from identities, while SQLite counts physical rows.
+    for (const kind of this.changed) if (kind !== 'followedUsers') this.change.counts[kind] = this.counts[kind].records;
     return this.change;
   }
 }

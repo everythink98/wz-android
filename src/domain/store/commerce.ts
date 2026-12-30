@@ -42,7 +42,6 @@ export interface StoreOrder {
   orderNo: string;
   status: string;
   displayStatus: string;
-  statusLabel: string;
   refundStatus?: string;
   productName: string;
   productId?: string;
@@ -68,11 +67,6 @@ export interface StoreOrder {
   paymentConfirming: boolean;
 }
 
-export interface StoreOrderPage {
-  orders: StoreOrder[];
-  nextPage?: number;
-}
-
 const labels = new Map([
   ['pending', '待支付'],
   ['paying', '支付中'],
@@ -93,8 +87,9 @@ export function isStoreOrderStatus(status: string) {
   return labels.has(status);
 }
 
-export function storeOrderStatusLabel(status: string) {
-  return labels.get(status) ?? '未知状态';
+export function storeOrderStatus(order: StoreOrder) {
+  const status = order.paymentConfirming ? 'paying' : order.displayStatus;
+  return { status, label: labels.get(status) ?? '未知状态' };
 }
 
 export function isStoreAmount(value: unknown): value is number {
@@ -106,8 +101,10 @@ export function isStoreAmount(value: unknown): value is number {
   );
 }
 
+export const STORE_MAX_QUANTITY = 5000;
+
 export function isStoreQuantity(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 5000;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= STORE_MAX_QUANTITY;
 }
 
 export function isStoreOrderNo(value: unknown): value is string {

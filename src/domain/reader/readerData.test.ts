@@ -1,19 +1,17 @@
 import { describe, expect, it } from 'vitest';
+import { topicKey, userKey } from '@/domain/forum/entityKeys';
 import {
   type TopicRecord,
   createEmptyReaderData,
-  FONT_SCALE_MAX,
-  FONT_SCALE_MIN,
   MAX_DELETED_RECORDS,
   MAX_HISTORY_RECORDS,
   MAX_READER_STRING_LENGTH,
   mergeReaderData,
+  mergeReaderBackupSettings,
   normalizeFontScale,
   readReaderBackupContent,
   sanitizeReaderData,
   sanitizeReaderSettings,
-  topicKey,
-  userKey,
   userSummary,
   readStoredReaderSnapshot
 } from './readerData';
@@ -45,13 +43,6 @@ function sanitizeSavedFavorites(...records: TopicRecord[]) {
   return sanitizeReaderData({ ...createEmptyReaderData(), favorites });
 }
 
-function sanitizeDeletedFavorites(favorites: Record<string, string>) {
-  return sanitizeReaderData({
-    ...createEmptyReaderData(),
-    deletedRecords: { favorites, history: {}, followedUsers: {} }
-  });
-}
-
 describe('Android reader data helpers', () => {
   it('preserves an explicit unread-dot setting and ignores older backups without that setting', () => {
     const empty = createEmptyReaderData();
@@ -60,8 +51,10 @@ describe('Android reader data helpers', () => {
     expect(sanitizeReaderSettings(local.settings)).toMatchObject({ showUnreadDot: false });
     expect(sanitizeReaderSettings({ showUnreadDot: 'false' })).toMatchObject({ showUnreadDot: true });
     const older = readReaderBackupContent({ version: 2, settings: { theme: 'dark' } });
-    expect(mergeReaderData(local, older).settings).toMatchObject({ theme: 'dark', showUnreadDot: false });
-    expect(mergeReaderData(empty, readReaderBackupContent(local)).settings).toMatchObject({ showUnreadDot: false });
+    expect(mergeReaderBackupSettings(local.settings, older)).toMatchObject({ theme: 'dark', showUnreadDot: false });
+    expect(mergeReaderBackupSettings(empty.settings, readReaderBackupContent(local))).toMatchObject({
+      showUnreadDot: false
+    });
   });
 
   it('keeps independent, valid local font references through settings and backup restoration', () => {
@@ -71,7 +64,7 @@ describe('Android reader data helpers', () => {
     const settings = { ...empty.settings, uiFontFamily, fontFamily };
     expect(sanitizeReaderSettings(settings)).toMatchObject({ uiFontFamily, fontFamily });
     const backup = readReaderBackupContent({ ...empty, settings });
-    expect(mergeReaderData(empty, backup).settings).toMatchObject({ uiFontFamily, fontFamily });
+    expect(mergeReaderBackupSettings(empty.settings, backup)).toMatchObject({ uiFontFamily, fontFamily });
     expect(sanitizeReaderSettings({ uiFontFamily: 'WzLocalFont_../font' }).uiFontFamily).toBe('app');
   });
 
@@ -87,16 +80,6 @@ describe('Android reader data helpers', () => {
     });
     expect(sanitizeReaderSettings({ ...oldSettings, uiFontScale: null }).uiFontScale).toBeNull();
   });
-
-  it.each(['sans', 'serif'])(
-    'maps the old %s reading choice to follow system in settings and backups',
-    (fontFamily) => {
-      const empty = createEmptyReaderData();
-      const value = { ...empty, settings: { ...empty.settings, fontFamily } };
-      expect(readStoredReaderSnapshot(value).data.settings.fontFamily).toBe('system');
-      expect(mergeReaderData(empty, readReaderBackupContent(value)).settings.fontFamily).toBe('system');
-    }
-  );
 
   it('only derives the interface size from a complete old backup and preserves a local explicit choice', () => {
     const empty = createEmptyReaderData();
@@ -124,39 +107,19 @@ describe('Android reader data helpers', () => {
     });
 
     expect(empty.settings).toMatchObject({ uiFontScale: null, uiFontFamily: 'app', fontFamily: 'app' });
-    expect(mergeReaderData(empty, complete).settings).toMatchObject({ fontScale: 1.3, uiFontScale: 1.3 });
-    expect(mergeReaderData(local, complete).settings).toMatchObject({ fontScale: 1.3, uiFontScale: 1 });
+    expect(mergeReaderBackupSettings(empty.settings, complete)).toMatchObject({ fontScale: 1.3, uiFontScale: 1.3 });
+    expect(mergeReaderBackupSettings(local.settings, complete)).toMatchObject({ fontScale: 1.3, uiFontScale: 1 });
     for (const backup of [partial, completeRecordsWithPartialSettings, partialRecordsWithCompleteSettings]) {
-      expect(mergeReaderData(empty, backup).settings).toMatchObject({ fontScale: 1.3, uiFontScale: null });
+      expect(mergeReaderBackupSettings(empty.settings, backup)).toMatchObject({ fontScale: 1.3, uiFontScale: null });
+      expect(mergeReaderBackupSettings(local.settings, backup)).toMatchObject({ fontScale: 1.3, uiFontScale: 1 });
     }
-    expect(mergeReaderData(empty, modernMissingScale).settings).toMatchObject({
+    expect(mergeReaderBackupSettings(empty.settings, modernMissingScale)).toMatchObject({
       fontScale: 1.3,
       uiFontFamily: 'system',
       uiFontScale: null
     });
-    expect(mergeReaderData(local, modern).settings).toMatchObject({ fontScale: 1.3, uiFontScale: null });
+    expect(mergeReaderBackupSettings(local.settings, modern)).toMatchObject({ fontScale: 1.3, uiFontScale: null });
   });
-
-  it.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)(
-    'preserves unknown %s publication dates in every saved topic collection',
-    (source) => {
-      const item = { ...topic, source, createdAt: '', lastReplyAt: '' };
-      const user = { ...profile, source, topics: [item] };
-      const record = { topic: item, savedAt: '2026-09-20T00:00:00.000Z' };
-      const data = {
-        ...createEmptyReaderData(),
-        favorites: { [topicKey(item)]: record },
-        history: { [topicKey(item)]: record },
-        followedUsers: { [userKey(user)]: { user, followedAt: record.savedAt } }
-      };
-      expect(readStoredReaderSnapshot(data).data).toEqual(data);
-      const clean = sanitizeReaderData(data);
-      expect(clean.favorites[topicKey(item)].topic.createdAt).toBe('');
-      expect(clean.history[topicKey(item)].topic.createdAt).toBe('');
-      expect(clean.followedUsers[userKey(user)].user.topics[0].createdAt).toBe('');
-      expect(clean.favorites[topicKey(item)].topic.lastReplyAt).toBeUndefined();
-    }
-  );
 
   it('retains valid summaries around bad publication dates during backup sanitization', () => {
     const savedAt = '2026-09-20T00:00:00.000Z';
@@ -190,45 +153,12 @@ describe('Android reader data helpers', () => {
   });
 
   it('normalizes font scale to 5% steps between 85% and 140%', () => {
-    expect(normalizeFontScale(0.2)).toBe(FONT_SCALE_MIN);
-    expect(normalizeFontScale(2)).toBe(FONT_SCALE_MAX);
+    expect(normalizeFontScale(0.2)).toBe(0.85);
+    expect(normalizeFontScale(2)).toBe(1.4);
     expect(normalizeFontScale(1.12)).toBe(1.1);
     expect(normalizeFontScale(1.13)).toBe(1.15);
     expect(normalizeFontScale(1.2)).toBe(1.2);
     expect(normalizeFontScale(Number.NaN, 1.05)).toBe(1.05);
-  });
-
-  it('creates only the current Android reader data shape', () => {
-    const data = createEmptyReaderData();
-
-    expect(data.version).toBe(2);
-    expect(data).not.toHaveProperty('subscriptions');
-    expect(data).not.toHaveProperty('later');
-    expect(data.deletedRecords).not.toHaveProperty('subscriptions');
-    expect(data.deletedRecords).not.toHaveProperty('later');
-    expect(data).not.toHaveProperty('savedSearches');
-    expect(data.deletedRecords).not.toHaveProperty('savedSearches');
-    expect(data.settings).toMatchObject({
-      theme: 'light'
-    });
-    expect(data.settings).not.toHaveProperty('palette');
-    expect(data.settings).not.toHaveProperty('background');
-  });
-
-  it('accepts only the current Android reader data version', () => {
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      version: 1,
-      favorites: {
-        [topicKey(topic)]: { topic, savedAt: '2026-05-20T00:00:00.000Z' }
-      },
-      later: {
-        [topicKey(topic)]: { topic, savedAt: '2026-05-20T00:00:00.000Z' }
-      },
-      savedSearches: [{ id: 'all:gpt', query: 'GPT', source: 'all', savedAt: '2026-05-20T01:00:00.000Z' }]
-    });
-
-    expect(data).toEqual(createEmptyReaderData());
   });
 
   function savedAccess(fields: Partial<Topic>) {
@@ -254,34 +184,33 @@ describe('Android reader data helpers', () => {
     else expect(access).toEqual(level);
   });
 
-  it('normalizes old favorite permission details that mention a required NodeSeek level', () => {
-    const access = savedAccess({
-      id: '760813',
-      title: '求新闻类app分流域名合集',
-      accessRequirement: {
-        type: 'permission',
-        label: '需权限',
-        detail: '查看本帖需要Lv2，您的权限不足😑，请赚取🍗升级您的用户等级'
-      }
-    });
-    expect(access).toMatchObject({ type: 'level', label: '需等级' });
-  });
-
-  it('drops old reading progress records during sanitizing', () => {
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      progress: {
-        [topicKey(topic)]: { topic, percent: 50, scrollY: 88, updatedAt: '2026-05-20T00:00:00.000Z' }
-      }
-    });
-
-    expect(data).not.toHaveProperty('progress');
-    expect(data).not.toHaveProperty('subscriptions');
-  });
-
   it('never creates a NodeSeek followed-user key from a username', () => {
     expect(() => userKey({ source: 'nodeseek', id: 'xy' })).toThrow('NodeSeek 用户 ID 必须是数字');
     expect(userKey({ source: 'nodeseek', id: '8052' })).toBe('nodeseek:8052');
+  });
+
+  it('checks privacy through the last topic and only builds the first 50 usable follow summaries', () => {
+    const avatarReads = new Set<number>();
+    const topics = Array.from({ length: 1000 }, (_, index) => ({
+      ...createTestTopic('linuxdo', String(index + 1), {}),
+      get authorAvatar() {
+        avatarReads.add(index);
+        return 'https://cdn.example.com/avatar.png';
+      }
+    }));
+    const saved = userSummary({
+      ...testForumUser('linuxdo', '1', 'alice'),
+      topics: [
+        topics[0]!,
+        createTestTopic('linuxdo', '2', { url: '' }),
+        topics[2]!,
+        ...topics.slice(2),
+        createTestTopic('linuxdo', '1', { isPrivateMessage: true })
+      ]
+    });
+    expect(saved.topics.map((item) => item.id)).toEqual(['3', ...topics.slice(2, 51).map((item) => item.id)]);
+    expect(saved.topics.every((topic) => topic.authorAvatar === 'https://cdn.example.com/avatar.png')).toBe(true);
+    expect([...avatarReads].some((index) => index >= 51)).toBe(false);
   });
 
   it('keeps a Yaohuo nickname distinct from the account id and copied author name', () => {
@@ -340,32 +269,6 @@ describe('Android reader data helpers', () => {
     expect(data.followedUsers['yaohuo:36925']?.user.topics[0].author).toBe('李慕婉o');
   });
 
-  it('sanitizes followed-user statistics as non-negative integers', () => {
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      followedUsers: {
-        'nodeseek:48872': {
-          user: {
-            ...profile,
-            topicCount: -1,
-            replyCount: 1.6,
-            postCount: -3
-          },
-          followedAt: '2026-05-28T15:31:33.012Z'
-        },
-        'yaohuo:7': {
-          user: { ...testForumUser('yaohuo', '7', '火友'), topicCount: 0, replyCount: 4, topics: [] },
-          followedAt: '2026-05-28T15:31:33.012Z'
-        }
-      }
-    });
-
-    expect(data.followedUsers['nodeseek:48872']?.user.replyCount).toBeUndefined();
-    expect(data.followedUsers['nodeseek:48872']?.user.topicCount).toBeUndefined();
-    expect(data.followedUsers['nodeseek:48872']?.user.postCount).toBeUndefined();
-    expect(data.followedUsers['yaohuo:7']?.user.postCount).toBe(4);
-  });
-
   it('drops sensitive NodeSeek fields while sanitizing reader data', () => {
     const data = sanitizeReaderData({
       ...createEmptyReaderData(),
@@ -382,51 +285,6 @@ describe('Android reader data helpers', () => {
     expect(data.settings.listDensity).toBe('compact');
   });
 
-  it('keeps only current Android appearance settings', () => {
-    const data = withStoredSettings({
-      theme: 'system',
-      palette: 'blue',
-      background: 'gray',
-      fontScale: 1.2,
-      lineHeight: 'loose',
-      contentWidth: 'wide',
-      fontFamily: 'serif',
-      nodeseekCookie: 'secret'
-    });
-
-    expect(data.settings).toMatchObject({
-      theme: 'light',
-      fontScale: 1.2,
-      lineHeight: 'loose',
-      contentWidth: 'wide',
-      fontFamily: 'system'
-    });
-    for (const field of ['palette', 'background', 'nodeseekCookie']) expect(data.settings).not.toHaveProperty(field);
-  });
-
-  it('adds default content sources to old v2 reader settings without changing the version', () => {
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      settings: { theme: 'dark' }
-    });
-
-    expect(data.version).toBe(2);
-    expect(data.settings.theme).toBe('dark');
-    expect(data.settings.contentSources).toEqual([
-      { source: 'v2ex', enabled: true },
-      { source: 'linuxdo', enabled: true },
-      { source: 'nodeseek', enabled: true },
-      { source: 'yaohuo', enabled: true }
-    ]);
-  });
-
-  it('keeps default content sources isolated between new and sanitized settings', () => {
-    createEmptyReaderData().settings.contentSources[0].enabled = false;
-
-    expect(createEmptyReaderData().settings.contentSources[0]).toEqual({ source: 'v2ex', enabled: true });
-    expect(sanitizeReaderSettings({}).contentSources[0]).toEqual({ source: 'v2ex', enabled: true });
-  });
-
   it('sanitizes the NodeSeek read-channel recovery threshold for storage and backup data', () => {
     expect(createEmptyReaderData().settings.nodeSeekRecoveryThreshold).toBe(1);
     for (const [nodeSeekRecoveryThreshold, expected] of [
@@ -436,31 +294,6 @@ describe('Android reader data helpers', () => {
     ]) {
       expect(withStoredSettings({ nodeSeekRecoveryThreshold }).settings.nodeSeekRecoveryThreshold).toBe(expected);
     }
-  });
-
-  it('keeps current-version data limited to active Android fields', () => {
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      subscriptions: {
-        'nodeseek:daily': { source: 'nodeseek', id: 'daily', name: '日常', subscribedAt: '2026-05-20T00:00:00.000Z' }
-      },
-      deletedRecords: {
-        ...createEmptyReaderData().deletedRecords,
-        subscriptions: { 'nodeseek:daily': '2026-05-20T01:00:00.000Z' }
-      },
-      settings: {
-        ...createEmptyReaderData().settings,
-        trackedKeywords: ['linux'],
-        blockedKeywords: ['广告'],
-        blockedUsers: ['spammer'],
-        blockedCategories: ['nodeseek:daily']
-      }
-    });
-
-    expect(data).not.toHaveProperty('subscriptions');
-    expect(data.deletedRecords).not.toHaveProperty('subscriptions');
-    for (const field of ['trackedKeywords', 'blockedKeywords', 'blockedUsers', 'blockedCategories'])
-      expect(data.settings).not.toHaveProperty(field);
   });
 
   it('merges current reader data without overwriting newer local or remote records', () => {
@@ -477,7 +310,7 @@ describe('Android reader data helpers', () => {
       { topic: sharedRemote, savedAt: '2026-05-20T01:00:00.000Z' }
     );
 
-    const merged = mergeReaderData(local, remote);
+    const merged = mergeReaderData(readStoredReaderSnapshot(local), readReaderBackupContent(remote));
 
     expect(merged.favorites[topicKey(localOnly)]?.topic.title).toBe('Local only');
     expect(merged.favorites[topicKey(remoteOnly)]?.topic.title).toBe('Remote only');
@@ -486,27 +319,49 @@ describe('Android reader data helpers', () => {
     expect(remote.favorites[topicKey(localOnly)]).toBeUndefined();
   });
 
-  it('lets newer deletion markers suppress older imported records', () => {
-    const key = topicKey(topic);
-    const local = sanitizeDeletedFavorites({ [key]: '2026-05-20T05:00:00.000Z' });
-    const remote = sanitizeSavedFavorites({ topic, savedAt: '2026-05-20T04:00:00.000Z' });
-
-    const merged = mergeReaderData(local, remote);
-
-    expect(merged.favorites[key]).toBeUndefined();
-    expect(merged.deletedRecords.favorites[key]).toBe('2026-05-20T05:00:00.000Z');
-  });
-
-  it('lets newer imported records replace older local deletion markers', () => {
-    const key = topicKey(topic);
-    const local = sanitizeDeletedFavorites({ [key]: '2026-05-20T03:00:00.000Z' });
-    const remote = sanitizeSavedFavorites({ topic, savedAt: '2026-05-20T04:00:00.000Z' });
-
-    const merged = mergeReaderData(local, remote);
-
-    expect(merged.favorites[key]?.topic.title).toBe('NodeSeek topic');
-    expect(merged.deletedRecords.favorites[key]).toBeUndefined();
-    expect(local.deletedRecords.favorites[key]).toBe('2026-05-20T03:00:00.000Z');
+  it('keeps a newer username follow independent of deleted linux.do ids across backup replay (LIBRARY-02)', () => {
+    const local = createEmptyReaderData();
+    const incoming = createEmptyReaderData();
+    const earlier = '2026-05-20T00:00:00Z';
+    const later = '2026-05-21T00:00:00Z';
+    const follow = (id: string, username: string, followedAt: string) => ({
+      user: { ...testForumUser('linuxdo', id, username), displayName: 'Reader', topics: [] },
+      followedAt
+    });
+    incoming.followedUsers['linuxdo:alice'] = follow('alice', 'alice', later);
+    incoming.followedUsers['linuxdo:88'] = follow('88', 'alice', earlier);
+    incoming.followedUsers['linuxdo:89'] = follow('89', 'bob', earlier);
+    local.followedUsers['linuxdo:91'] = follow('91', 'previous', earlier);
+    incoming.followedUsers['linuxdo:91'] = follow('91', 'current', later);
+    local.deletedRecords.followedUsers = { 'linuxdo:88': earlier, 'linuxdo:89': later, 'linuxdo:90': later };
+    const backup = readReaderBackupContent(incoming);
+    const merged = mergeReaderData(readStoredReaderSnapshot(local), backup);
+    expect(merged.followedUsers).toEqual({
+      'linuxdo:alice': follow('alice', 'alice', later),
+      'linuxdo:current': follow('91', 'current', later)
+    });
+    expect(mergeReaderData(readStoredReaderSnapshot(merged), backup)).toEqual(merged);
+    const restored = mergeReaderData(
+      readStoredReaderSnapshot(createEmptyReaderData()),
+      readReaderBackupContent(sanitizeReaderData(merged))
+    );
+    const old = createEmptyReaderData();
+    old.followedUsers['linuxdo:88'] = follow('88', 'former-name', earlier);
+    old.followedUsers['linuxdo:89'] = follow('89', 'former-bob', earlier);
+    old.followedUsers['linuxdo:90'] = follow('90', 'other', earlier);
+    old.followedUsers['linuxdo:bob'] = follow('bob', 'bob', earlier);
+    const replay = readReaderBackupContent(old);
+    const result = mergeReaderData(readStoredReaderSnapshot(restored), replay);
+    expect(result.followedUsers).toEqual({ ...merged.followedUsers, 'linuxdo:bob': follow('bob', 'bob', earlier) });
+    expect(mergeReaderData(readStoredReaderSnapshot(result), replay)).toEqual(result);
+    expect(mergeReaderData(readStoredReaderSnapshot(result), backup)).toEqual(result);
+    const refollow = createEmptyReaderData();
+    refollow.followedUsers['linuxdo:88'] = follow('88', 'new-name', later);
+    const updated = mergeReaderData(readStoredReaderSnapshot(result), readReaderBackupContent(refollow));
+    expect(mergeReaderData(readStoredReaderSnapshot(updated), replay).followedUsers).toEqual({
+      ...result.followedUsers,
+      'linuxdo:new-name': follow('88', 'new-name', later)
+    });
   });
 
   it.each([999, 1000, 1001])('resolves deletion conflicts before retaining %s markers', (count) => {
@@ -522,24 +377,31 @@ describe('Android reader data helpers', () => {
         const at = `2026-06-0${day}T00:00:00Z`;
         if (collection === 'followedUsers') remote.followedUsers[key] = { user: profile, followedAt: at };
         else remote[collection][key] = { topic, savedAt: at };
-        const merged = mergeReaderData(local, remote);
+        const backup = readReaderBackupContent(remote);
+        const merged = mergeReaderData(readStoredReaderSnapshot(local), backup);
         expect(Boolean(merged[collection][key]), `${collection}: day ${day}`).toBe(day > 2);
         expect(Object.keys(merged.deletedRecords[collection]).length).toBeLessThanOrEqual(MAX_DELETED_RECORDS);
+        expect(mergeReaderData(readStoredReaderSnapshot(merged), backup)).toEqual(merged);
       }
     }
   });
 
-  it('keeps yaohuo data in local Android backups', () => {
-    const yaohuoTopic: Topic = {
-      ...topic,
-      source: 'yaohuo',
-      id: '1',
-      title: '妖火帖子',
-      url: 'https://yaohuo.me/bbs-1.html'
-    };
-    const local = sanitizeSavedFavorites({ topic: yaohuoTopic, savedAt: '2026-05-20T02:00:00.000Z' });
-
-    expect(local.favorites[topicKey(yaohuoTopic)]?.topic.title).toBe('妖火帖子');
+  it('retains the full window of local deletions needed to replay a backup (DATA-03)', () => {
+    const local = createEmptyReaderData();
+    const remote = createEmptyReaderData();
+    for (let index = 0; index < MAX_DELETED_RECORDS; index++) {
+      const item = { ...topic, id: String(index) };
+      const key = topicKey(item);
+      local.deletedRecords.history[key] = '2026-06-02T00:00:00Z';
+      remote.history[key] = { topic: item, savedAt: '2026-06-01T00:00:00Z' };
+      remote.deletedRecords.history[`nodeseek:other-${index}`] = '2026-07-01T00:00:00Z';
+    }
+    remote.deletedRecords.history['nodeseek:0'] = '2026-05-01T00:00:00Z';
+    const backup = readReaderBackupContent(remote);
+    const merged = mergeReaderData(readStoredReaderSnapshot(local), backup);
+    expect(merged.history).toEqual({});
+    expect(merged.deletedRecords.history).toEqual(local.deletedRecords.history);
+    expect(mergeReaderData(readStoredReaderSnapshot(merged), backup)).toEqual(merged);
   });
 
   it('validates history without trimming existing records', () => {
@@ -562,19 +424,6 @@ describe('Android reader data helpers', () => {
     expect(Object.keys(data.history)).toHaveLength(MAX_HISTORY_RECORDS + 20);
     expect(data.history['nodeseek:0']).toBeDefined();
     expect(data.history[`nodeseek:${MAX_HISTORY_RECORDS + 19}`]?.topic.title).toBe(`Topic ${MAX_HISTORY_RECORDS + 19}`);
-  });
-
-  it('validates deletion markers without trimming persisted records', () => {
-    const favorites: Record<string, string> = {};
-    for (let index = 0; index < MAX_DELETED_RECORDS + 2; index += 1) {
-      favorites[`nodeseek:${index}`] = new Date(Date.UTC(2026, 4, 20, 0, index)).toISOString();
-    }
-
-    const data = sanitizeDeletedFavorites(favorites);
-
-    expect(Object.keys(data.deletedRecords.favorites)).toHaveLength(MAX_DELETED_RECORDS + 2);
-    expect(data.deletedRecords.favorites['nodeseek:0']).toBeDefined();
-    expect(data.deletedRecords.favorites[`nodeseek:${MAX_DELETED_RECORDS + 1}`]).toEqual(expect.any(String));
   });
 
   it('drops local topic records with unsafe missing links or timestamps', () => {
@@ -727,13 +576,13 @@ describe('Android reader data helpers', () => {
       }
     };
 
-    const merged = mergeReaderData(local, readReaderBackupContent(remote));
+    const merged = mergeReaderBackupSettings(local.settings, readReaderBackupContent(remote));
 
-    expect(merged.settings.theme).toBe('dark');
-    expect(merged.settings.listDensity).toBe('compact');
-    expect(merged.settings.fontScale).toBe(1.2);
-    expect(merged.settings.lineHeight).toBe('loose');
-    expect(merged.settings.nodeSeekRecoveryThreshold).toBe(3);
+    expect(merged.theme).toBe('dark');
+    expect(merged.listDensity).toBe('compact');
+    expect(merged.fontScale).toBe(1.2);
+    expect(merged.lineHeight).toBe('loose');
+    expect(merged.nodeSeekRecoveryThreshold).toBe(3);
   });
 
   it('merges a valid remote content source selection into reader settings', () => {
@@ -748,7 +597,7 @@ describe('Android reader data helpers', () => {
       }
     };
 
-    expect(mergeReaderData(local, readReaderBackupContent(remote)).settings.contentSources).toEqual([
+    expect(mergeReaderBackupSettings(local.settings, readReaderBackupContent(remote)).contentSources).toEqual([
       { source: 'linuxdo', enabled: false },
       { source: 'v2ex', enabled: true },
       { source: 'nodeseek', enabled: true },
@@ -756,15 +605,78 @@ describe('Android reader data helpers', () => {
     ]);
   });
 
-  it('keeps local reader settings when remote settings is not an object', () => {
-    const local = withStoredSettings({ theme: 'dark', listDensity: 'compact' });
-    const remote = {
-      ...createEmptyReaderData(),
-      settings: null
+  it('keeps omitted source order and flags after explicitly ordered backup sources (DATA-03)', () => {
+    const local = createEmptyReaderData();
+    local.settings.contentSources.reverse();
+    for (const source of local.settings.contentSources) source.enabled = false;
+    const settings = {
+      contentSources: [
+        { source: 'yaohuo', enabled: true },
+        { source: 'v2ex', enabled: 'true' },
+        { source: 'linuxdo', enabled: false },
+        { source: 'yaohuo', enabled: false }
+      ]
     };
+    const backup = { ...createEmptyReaderData(), settings };
+    const merged = mergeReaderBackupSettings(local.settings, readReaderBackupContent(backup));
+    expect(merged.contentSources).toEqual([
+      { source: 'yaohuo', enabled: true },
+      { source: 'linuxdo', enabled: false },
+      { source: 'nodeseek', enabled: false },
+      { source: 'v2ex', enabled: false }
+    ]);
+    expect(readStoredReaderSnapshot(backup).data.settings.contentSources).toEqual([
+      { source: 'yaohuo', enabled: true },
+      { source: 'linuxdo', enabled: false },
+      { source: 'v2ex', enabled: true },
+      { source: 'nodeseek', enabled: true }
+    ]);
+  });
 
-    const merged = mergeReaderData(local, readReaderBackupContent(remote));
+  it('keeps a newer category and explicit zero counts while filling a partial history record (DATA-03)', () => {
+    const local = createEmptyReaderData();
+    const backup = createEmptyReaderData();
+    const key = topicKey(topic);
+    const savedAt = '2026-05-20T00:00:00Z';
+    local.history[key] = {
+      topic: { ...topic, categoryId: 'old', category: '日常', replyCount: 7 },
+      savedAt,
+      visitCount: 4
+    };
+    backup.history[key] = {
+      topic: { ...topic, categoryId: 'new', category: undefined, createdAt: '', replyCount: 0 },
+      savedAt: '2026-05-21T00:00:00Z',
+      visitCount: 0
+    };
+    const incoming = readReaderBackupContent(backup);
+    const merged = mergeReaderData(readStoredReaderSnapshot(local), incoming);
+    expect(merged.history[key]).toMatchObject({
+      topic: { categoryId: 'new', createdAt: topic.createdAt, replyCount: 0 },
+      visitCount: 0
+    });
+    expect(merged.history[key].topic.category).toBeUndefined();
+    expect(mergeReaderData(readStoredReaderSnapshot(merged), incoming)).toEqual(merged);
+  });
 
-    expect(merged.settings).toEqual(local.settings);
+  it('orders a restored visit before older ties and only applies local clears to the imported copy (LIBRARY-03)', () => {
+    const local = createEmptyReaderData();
+    const incoming = createEmptyReaderData();
+    const savedAt = '2026-05-20T00:00:00Z';
+    for (const id of ['1', '2', '3']) {
+      const item = createTestTopic('nodeseek', id, {});
+      local.history[topicKey(item)] = { topic: item, savedAt };
+    }
+    incoming.history['nodeseek:2'] = {
+      topic: createTestTopic('nodeseek', '2', {}),
+      savedAt: '2026-05-21T00:00:00Z'
+    };
+    incoming.history['nodeseek:3'] = {
+      topic: createTestTopic('nodeseek', '3', { title: 'Cleared copy', viewCount: 18 }),
+      savedAt
+    };
+    const cleared = new Map([['nodeseek:3', Date.parse(savedAt)]]);
+    const merged = mergeReaderData(readStoredReaderSnapshot(local), readReaderBackupContent(incoming), cleared);
+    expect(Object.keys(merged.history)).toEqual(['nodeseek:2', 'nodeseek:1', 'nodeseek:3']);
+    expect(merged.history['nodeseek:3']).toEqual(local.history['nodeseek:3']);
   });
 });

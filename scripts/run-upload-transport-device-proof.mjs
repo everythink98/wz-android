@@ -1,4 +1,6 @@
 import { checkAndroidArtifact } from './android-artifact.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
+import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -7,20 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { uploadProofCases } from '../dev/upload-transport-proof/cases.mjs';
-import {
-  assertSameInstalledApk,
-  installDeviceApk,
-  readInstalledDeviceApk,
-  readIsolatedDeviceApk
-} from './device-apk-install.mjs';
+import { deviceBlockCode } from './agent-device-runtime.mjs';
+import { installCheckedDeviceApk, readIsolatedDeviceApk, recheckInstalledDeviceApk } from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
 import { readProofAvd, selectConnectedProofDevice, sharedApi35Avd } from './isolated-proof-avd.mjs';
+import { runProofCleanup } from './proof-cleanup.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
-import {
-  DEFAULT_ORIGIN_PORT,
-  DEFAULT_SINK_PORT,
-  startUploadTransportProofServers
-} from './upload-transport-proof-server.mjs';
+import { uploadProofPorts, startUploadTransportProofServers } from './upload-transport-proof-server.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PACKAGE_NAME = 'com.wz.reader';
@@ -28,20 +23,14 @@ const PACKAGE_NAME = 'com.wz.reader';
 const DEFAULT_LARGE_BYTES = 16 * 1024 * 1024;
 const PROOF_SCHEME = 'wzuploadproof';
 
-export { uploadProofCases as UPLOAD_TRANSPORT_CASE_VERIFICATION_KIND };
-
-export const UPLOAD_TRANSPORT_PROOF_CASES = Object.freeze(Object.keys(uploadProofCases));
+export { uploadProofCases as UPLOAD_TRANSPORT_PROOF_CASES };
 
 export const NOT_VERIFIED_ON_ANDROID_FULL_CHAIN = Object.freeze([
   Object.freeze({
     id: 'native-unknown-total-stream',
     reason:
-      'Android local file fixtures expose known Content-Length; unknown-total (total<=0) and loaded>total progress handling are verified via Android simulated upload.progress events (android-simulated-event) plus Vitest unit tests.',
-    coveredBy: [
-      'android-simulated-event:unknown-total-indeterminate',
-      'android-simulated-event:loaded-gt-total-then-valid-progress',
-      'src/platform/network/uploadTransport.test.ts'
-    ]
+      'Android file uploads have a known length. Vitest covers indeterminate progress, loaded > total and recovery on the next valid event.',
+    coveredBy: ['src/platform/network/uploadTransport.test.ts']
   }),
   Object.freeze({
     id: 'https-linuxdo-include-cookie',
@@ -79,8 +68,7 @@ export function verifyUploadTransportCase({
   portB,
   largeBytes = DEFAULT_LARGE_BYTES
 }) {
-  const expectedVerificationKind = uploadProofCases[caseId];
-  check(Boolean(expectedVerificationKind), `Unknown upload transport proof case: ${caseId}`);
+  check(uploadProofCases.includes(caseId), `Unknown upload transport proof case: ${caseId}`);
   const expectedMayHaveSent = caseId !== 'cancel-in-sending-before-send';
   const expectedServerAPostCount = caseId === 'cancel-in-sending-before-send' ? 0 : 1;
 
@@ -88,8 +76,8 @@ export function verifyUploadTransportCase({
   check(receipt.token === expectedToken, `[${caseId}] receipt token mismatch`);
   check(receipt.caseId === caseId, `[${caseId}] receipt caseId mismatch: ${String(receipt.caseId)}`);
   check(
-    receipt.verificationKind === expectedVerificationKind,
-    `[${caseId}] expected verificationKind=${expectedVerificationKind}, got ${String(receipt.verificationKind)}`
+    receipt.verificationKind === 'android-full-chain',
+    `[${caseId}] expected verificationKind=android-full-chain, got ${String(receipt.verificationKind)}`
   );
   check(
     receipt.checkpoint === 'completed',
@@ -105,6 +93,16 @@ export function verifyUploadTransportCase({
   );
   check(receipt.progress?.anyNaN === false, `[${caseId}] observed NaN/non-finite upload progress`);
   check(receipt.progress?.anyFractionOutOfRange === false, `[${caseId}] observed out-of-range progress fraction`);
+  const phases = receipt.progress.phasesSeen;
+  const order = ['preparing', 'sending', 'uploading', 'waiting-response', 'receiving'];
+  check(
+    Array.isArray(phases) &&
+      phases.every((phase, index) => {
+        const rank = order.indexOf(phase);
+        return rank >= 0 && (!index || rank > order.indexOf(phases[index - 1]));
+      }),
+    `[${caseId}] out-of-order upload phases`
+  );
 
   check(
     metrics?.serverA?.postCount === expectedServerAPostCount,
@@ -228,31 +226,26 @@ export function verifyUploadTransportCase({
       );
       break;
     }
-    case 'status-408-default': {
-      checkSinglePost('/status-408');
-      check(receipt.outcome === 'load' && receipt.status === 408, `[${caseId}] expected HTTP 408`);
-      check(receipt.headers?.['retry-after'] === null, `[${caseId}] expected no Retry-After header`);
-      check(receipt.responseUrl === `${baseUrlA}/status-408`, `[${caseId}] unexpected responseUrl`);
-      break;
-    }
-    case 'status-408-retry-after-0': {
-      checkSinglePost('/status-408');
-      check(receipt.outcome === 'load' && receipt.status === 408, `[${caseId}] expected HTTP 408`);
-      check(receipt.headers?.['retry-after'] === '0', `[${caseId}] expected Retry-After: 0 preserved`);
-      check(receipt.responseUrl === `${baseUrlA}/status-408?retryAfter=0`, `[${caseId}] unexpected responseUrl`);
-      break;
-    }
+    case 'status-408-default':
+    case 'status-408-retry-after-0':
     case 'status-503-retry-after-0': {
-      checkSinglePost('/status-503-retry-after-0');
-      check(receipt.outcome === 'load' && receipt.status === 503, `[${caseId}] expected HTTP 503`);
-      check(receipt.headers?.['retry-after'] === '0', `[${caseId}] expected Retry-After: 0 preserved`);
-      check(receipt.responseUrl === `${baseUrlA}/status-503-retry-after-0`, `[${caseId}] unexpected responseUrl`);
+      const [pathname, status, retryAfter, query] = {
+        'status-408-default': ['/status-408', 408, null, ''],
+        'status-408-retry-after-0': ['/status-408', 408, '0', '?retryAfter=0'],
+        'status-503-retry-after-0': ['/status-503-retry-after-0', 503, '0', '']
+      }[caseId];
+      checkSinglePost(pathname);
+      check(receipt.outcome === 'load' && receipt.status === status, `[${caseId}] expected HTTP ${status}`);
+      check(receipt.headers?.['retry-after'] === retryAfter, `[${caseId}] expected Retry-After=${String(retryAfter)}`);
+      check(receipt.responseUrl === `${baseUrlA}${pathname}${query}`, `[${caseId}] unexpected responseUrl`);
       break;
     }
     case 'drop-after-receive': {
       check(receipt.warmupStatus === 200, `[${caseId}] expected keep-alive warmup 200`);
       check(
-        metrics.serverA.requests.some((item) => item.method === 'GET' && item.path === '/warmup'),
+        metrics.serverA.requests
+          .slice(0, metrics.serverA.requests.indexOf(postRecord))
+          .some((item) => item.method === 'GET' && item.path === '/warmup'),
         `[${caseId}] missing GET /warmup before POST /drop-after-receive`
       );
       checkSinglePost('/drop-after-receive');
@@ -328,63 +321,6 @@ export function verifyUploadTransportCase({
       );
       break;
     }
-    case 'unknown-total-indeterminate': {
-      checkSinglePost('/slow-upload-exceeds-fixed-timeout');
-      check(receipt.outcome === 'load' && receipt.status === 200, `[${caseId}] expected HTTP 200`);
-      check(receipt.progress.uploadingCount >= 1, `[${caseId}] expected >= 1 indeterminate uploading event`);
-      const uploadingSamples = receipt.progress.samples.filter((sample) => sample.phase === 'uploading');
-      check(uploadingSamples.length >= 1, `[${caseId}] missing uploading samples`);
-      for (const sample of uploadingSamples) {
-        check(
-          sample.indeterminate === true &&
-            sample.total === undefined &&
-            sample.fraction === undefined &&
-            typeof sample.loaded === 'number' &&
-            sample.loaded > 0,
-          `[${caseId}] expected indeterminate uploading sample without total/fraction, got ${JSON.stringify(sample)}`
-        );
-      }
-      break;
-    }
-    case 'loaded-gt-total-then-valid-progress': {
-      checkSinglePost('/slow-upload-exceeds-fixed-timeout');
-      check(receipt.outcome === 'load' && receipt.status === 200, `[${caseId}] expected HTTP 200`);
-      check(
-        !receipt.progress.phasesSeen.includes('waiting-response'),
-        `[${caseId}] loaded>total must never transition into waiting-response (phases=${JSON.stringify(receipt.progress.phasesSeen)})`
-      );
-      check(
-        receipt.progress.phasesSeen.includes('sending') &&
-          receipt.progress.phasesSeen.includes('uploading') &&
-          receipt.progress.phasesSeen.includes('receiving'),
-        `[${caseId}] expected sending -> uploading -> receiving phases, got ${JSON.stringify(receipt.progress.phasesSeen)}`
-      );
-      const uploadingSamples = receipt.progress.samples.filter((sample) => sample.phase === 'uploading');
-      check(
-        uploadingSamples.length >= 2,
-        `[${caseId}] expected >= 2 uploading samples, got ${uploadingSamples.length}`
-      );
-      const [firstSample, secondSample] = uploadingSamples;
-      check(
-        firstSample.phase === 'uploading' &&
-          firstSample.loaded === 20 &&
-          firstSample.total === undefined &&
-          firstSample.fraction === undefined &&
-          firstSample.indeterminate === true,
-        `[${caseId}] expected first sample indeterminate uploading (loaded=20, no total/fraction), got ${JSON.stringify(firstSample)}`
-      );
-      check(
-        secondSample.phase === 'uploading' &&
-          secondSample.loaded === 21 &&
-          secondSample.total === 30 &&
-          typeof secondSample.fraction === 'number' &&
-          Math.abs(secondSample.fraction - 21 / 30) < 1e-4 &&
-          secondSample.indeterminate === false,
-        `[${caseId}] expected second sample determinate uploading (loaded=21, total=30, fraction=21/30), got ${JSON.stringify(secondSample)}`
-      );
-      check(receipt.progress.lateProgressCount === 0, `[${caseId}] unexpected late progress after completion`);
-      break;
-    }
     case 'cf-challenge-403': {
       checkSinglePost('/cf-challenge-403');
       check(receipt.outcome === 'load' && receipt.status === 403, `[${caseId}] expected HTTP 403`);
@@ -411,7 +347,7 @@ export function verifyUploadTransportCase({
 
   return {
     caseId,
-    verificationKind: expectedVerificationKind,
+    verificationKind: receipt.verificationKind,
     buildId: receipt.buildId,
     passed: true,
     durationMs: receipt.durationMs,
@@ -440,19 +376,14 @@ export function formatUploadTransportProofSummary({
   notVerifiedOnAndroidFullChain = NOT_VERIFIED_ON_ANDROID_FULL_CHAIN
 }) {
   const fullChainCount = summaries.filter((item) => item.verificationKind === 'android-full-chain').length;
-  const simulatedEventCount = summaries.filter((item) => item.verificationKind === 'android-simulated-event').length;
   const lines = [
-    `Upload Transport Proof Summary (buildId=${String(buildId)}, total=${summaries.length}, android-full-chain=${fullChainCount}, android-simulated-event=${simulatedEventCount}):`,
+    `Upload Transport Proof Summary (buildId=${String(buildId)}, total=${summaries.length}, android-full-chain=${fullChainCount}):`,
     '| Case | verificationKind | Server A POST | Server B req/bytes | clientOutcome / status / error | mayHaveSent | buildId |',
     '| --- | --- | ---: | --- | --- | --- | --- |'
   ];
   for (const item of summaries) {
-    const kindLabel =
-      item.verificationKind === 'android-simulated-event'
-        ? 'android-simulated-event (Android 模拟事件验证)'
-        : item.verificationKind;
     lines.push(
-      `| ${item.caseId} | ${kindLabel} | ${item.serverAPostCount} | ${item.serverBRequestCount} / ${item.serverBReceivedBytes} | ` +
+      `| ${item.caseId} | ${item.verificationKind} | ${item.serverAPostCount} | ${item.serverBRequestCount} / ${item.serverBReceivedBytes} | ` +
         `${item.outcome} / ${String(item.status)} / ${String(item.errorName)} | ${String(item.mayHaveSent)} | ${item.buildId} |`
     );
   }
@@ -465,6 +396,16 @@ export function formatUploadTransportProofSummary({
 
 export function selectUploadProofDevice(devicesOutput, readAvdName, requestedSerial) {
   return selectConnectedProofDevice(devicesOutput, readAvdName, sharedApi35Avd, requestedSerial);
+}
+
+export function uploadProofLimits(values) {
+  const ports = uploadProofPorts(values['port-a'], values['port-b']);
+  const raw = values['large-bytes'] ?? String(DEFAULT_LARGE_BYTES);
+  const largeBytes = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(largeBytes) || largeBytes < 65536) {
+    throw new Error('--large-bytes must be a decimal integer >= 65536');
+  }
+  return { ...ports, largeBytes };
 }
 
 async function runUploadTransportDeviceProof() {
@@ -483,29 +424,21 @@ async function runUploadTransportDeviceProof() {
   if (Boolean(values.build) === Boolean(values.apk)) {
     throw new Error('Pass exactly one of --build or --apk');
   }
-  const portA = values['port-a'] ? Number.parseInt(values['port-a'], 10) : DEFAULT_ORIGIN_PORT;
-  const portB = values['port-b'] ? Number.parseInt(values['port-b'], 10) : DEFAULT_SINK_PORT;
-  const largeBytes = values['large-bytes'] ? Number.parseInt(values['large-bytes'], 10) : DEFAULT_LARGE_BYTES;
-  if (!Number.isSafeInteger(portA) || portA <= 0 || !Number.isSafeInteger(portB) || portB <= 0) {
-    throw new Error('--port-a and --port-b must be positive integers');
-  }
-  if (!Number.isSafeInteger(largeBytes) || largeBytes < 65536) {
-    throw new Error('--large-bytes must be >= 65536');
-  }
+  const { portA, portB, largeBytes } = uploadProofLimits(values);
 
   const chosenCases = values.cases
     ? values.cases.split(',').map((name) => {
         const trimmed = name.trim();
-        if (!UPLOAD_TRANSPORT_PROOF_CASES.includes(trimmed)) {
+        if (!uploadProofCases.includes(trimmed)) {
           throw new Error(`Unknown upload transport proof case: ${trimmed}`);
         }
         return trimmed;
       })
-    : [...UPLOAD_TRANSPORT_PROOF_CASES];
+    : uploadProofCases;
 
-  let expectedBuildId =
-    values.apk &&
-    checkAndroidArtifact(root, path.resolve(values.apk), { entry: 'dev/upload-transport-proof/index.tsx' }).buildId;
+  const entry = 'dev/upload-transport-proof/index.tsx';
+  let apkPath = values.apk && path.resolve(values.apk);
+  let artifact = apkPath && checkAndroidArtifact(root, apkPath, { entry });
   const scratchRoot = path.join(root, '.codex-tmp');
   mkdirSync(scratchRoot, { recursive: true });
   const outputPath = resolveNewScratchOutput(
@@ -514,8 +447,10 @@ async function runUploadTransportDeviceProof() {
     'Use a new output path under .codex-tmp'
   );
 
+  const env = unsignedReleaseChildEnv(process.env, {});
   const execAdb = (args) =>
     execFileSync('adb', args, {
+      env,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 60000,
@@ -530,48 +465,67 @@ async function runUploadTransportDeviceProof() {
   const adb = (...args) => execAdb(['-s', selected.serial, ...args]);
 
   const initialInstallation = readIsolatedDeviceApk(adb, PACKAGE_NAME);
-  let apkPath = values.apk ? path.resolve(values.apk) : '';
   if (values.build) {
     const built = buildDeviceProof(root, {
       name: 'upload-transport-proof',
-      entryFile: 'dev/upload-transport-proof/index.tsx',
+      entryFile: entry,
       scheme: PROOF_SCHEME,
       allowLoopbackCleartext: true
     });
     apkPath = built.apk;
-    expectedBuildId = built.buildId;
-    console.log(`Built upload transport proof APK: ${apkPath} (buildId=${expectedBuildId})`);
+    artifact = built.artifact;
+    console.log(`Built upload transport proof APK: ${apkPath} (buildId=${artifact.buildId})`);
   }
 
-  const installedIdentity = installDeviceApk({
+  const installedIdentity = installCheckedDeviceApk(root, artifact, {
     adb,
     pkg: PACKAGE_NAME,
     apk: apkPath,
-    allowNew: true,
+    allowNew: initialInstallation === null,
     expected: initialInstallation
   });
 
   const servers = await startUploadTransportProofServers({ portA, portB });
+  return runUploadProofCases({
+    adb,
+    servers,
+    installedIdentity,
+    chosenCases,
+    largeBytes,
+    expectedBuildId: artifact.buildId,
+    selected,
+    outputPath
+  });
+}
+
+export async function runUploadProofCases({
+  adb,
+  servers,
+  installedIdentity,
+  chosenCases,
+  largeBytes,
+  expectedBuildId,
+  selected,
+  outputPath
+}) {
   const reversedPorts = [];
   const summaries = [];
   const detailedResults = [];
   const errors = [];
+  const readCurrentInstallation = () => recheckInstalledDeviceApk(adb, PACKAGE_NAME, installedIdentity);
 
   try {
+    readCurrentInstallation();
     adb('reverse', '--no-rebind', `tcp:${servers.portA}`, `tcp:${servers.portA}`);
     reversedPorts.push(servers.portA);
     adb('reverse', '--no-rebind', `tcp:${servers.portB}`, `tcp:${servers.portB}`);
     reversedPorts.push(servers.portB);
 
-    const readReceipt = () => {
-      try {
-        return JSON.parse(adb('shell', 'run-as', PACKAGE_NAME, 'cat', 'cache/upload-transport-proof.json'));
-      } catch {
-        return null;
-      }
-    };
+    const readReceipt = () =>
+      readDeviceProofReceipt(() => adb('shell', 'run-as', PACKAGE_NAME, 'cat', 'cache/upload-transport-proof.json'));
 
     for (const caseId of chosenCases) {
+      if (summaries.length) readCurrentInstallation();
       adb('shell', 'am', 'force-stop', PACKAGE_NAME);
       servers.reset();
       const token = randomUUID().replaceAll('-', '');
@@ -622,87 +576,80 @@ async function runUploadTransportDeviceProof() {
         portB: servers.portB,
         largeBytes
       });
-      expectedBuildId = receipt.buildId;
       summaries.push(summary);
       detailedResults.push({ summary, receipt, metrics });
       console.log(
-        `PASS ${caseId} [${summary.verificationKind}]: buildId=${summary.buildId} ` +
+        `CASE ${caseId} [${summary.verificationKind}]: buildId=${summary.buildId} ` +
           `client=${summary.outcome}/${String(summary.status)}/${String(summary.errorName)} ` +
           `mayHaveSent=${String(summary.mayHaveSent)} duration=${summary.durationMs}ms ` +
           `serverA.POST=${summary.serverAPostCount} serverA.xWz=${summary.serverAXWzHeaders} ` +
           `serverB.req=${summary.serverBRequestCount} serverB.bytes=${summary.serverBReceivedBytes}`
       );
     }
-
-    adb('shell', 'am', 'force-stop', PACKAGE_NAME);
-    const finalIdentity = readInstalledDeviceApk(adb, PACKAGE_NAME, '后');
-    assertSameInstalledApk(finalIdentity, installedIdentity);
-
-    const counts = {
-      total: summaries.length,
-      androidFullChain: summaries.filter((item) => item.verificationKind === 'android-full-chain').length,
-      androidSimulatedEvent: summaries.filter((item) => item.verificationKind === 'android-simulated-event').length
-    };
-    mkdirSync(path.dirname(outputPath), { recursive: true });
-    writeFileSync(
-      outputPath,
-      `${JSON.stringify(
-        {
-          passed: true,
-          serial: selected.serial,
-          avd: selected.avd,
-          portA: servers.portA,
-          portB: servers.portB,
-          largeBytes,
-          buildId: expectedBuildId,
-          counts,
-          installation: {
-            uid: finalIdentity.uid,
-            firstInstallTime: finalIdentity.firstInstallTime,
-            apkSha256: finalIdentity.apkSha256
-          },
-          notVerifiedOnAndroidFullChain: NOT_VERIFIED_ON_ANDROID_FULL_CHAIN,
-          summaries,
-          detailedResults
-        },
-        null,
-        2
-      )}\n`
-    );
-    console.log(
-      formatUploadTransportProofSummary({
-        buildId: expectedBuildId,
-        summaries,
-        notVerifiedOnAndroidFullChain: NOT_VERIFIED_ON_ANDROID_FULL_CHAIN
-      })
-    );
-    console.log(
-      `ALL ${summaries.length}/${chosenCases.length} upload transport Android E2E cases PASSED -> ${outputPath}`
-    );
   } catch (error) {
     errors.push(error);
-  } finally {
+  }
+  if (!errors.some(deviceBlockCode)) {
     try {
-      adb('shell', 'am', 'force-stop', PACKAGE_NAME);
-    } catch (error) {
-      errors.push(error);
-    }
-    for (const port of reversedPorts) {
-      try {
-        adb('reverse', '--remove', `tcp:${port}`);
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    try {
-      await servers.close();
+      readCurrentInstallation();
+      runProofCleanup(undefined, 'Upload transport device cleanup failed', [
+        () => adb('shell', 'am', 'force-stop', PACKAGE_NAME),
+        ...reversedPorts.map((port) => () => adb('reverse', '--remove', `tcp:${port}`))
+      ]);
     } catch (error) {
       errors.push(error);
     }
   }
+  try {
+    await servers.close();
+  } catch (error) {
+    errors.push(error);
+  }
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1)
     throw new AggregateError(errors, 'Upload transport proof or cleanup failed', { cause: errors[0] });
+
+  const finalIdentity = readCurrentInstallation();
+  const counts = {
+    total: summaries.length,
+    androidFullChain: summaries.filter((item) => item.verificationKind === 'android-full-chain').length
+  };
+  mkdirSync(path.dirname(outputPath), { recursive: true });
+  writeFileSync(
+    outputPath,
+    `${JSON.stringify(
+      {
+        passed: true,
+        serial: selected.serial,
+        avd: selected.avd,
+        portA: servers.portA,
+        portB: servers.portB,
+        largeBytes,
+        buildId: expectedBuildId,
+        counts,
+        installation: {
+          uid: finalIdentity.uid,
+          firstInstallTime: finalIdentity.firstInstallTime,
+          apkSha256: finalIdentity.apkSha256
+        },
+        notVerifiedOnAndroidFullChain: NOT_VERIFIED_ON_ANDROID_FULL_CHAIN,
+        summaries,
+        detailedResults
+      },
+      null,
+      2
+    )}\n`,
+    { flag: 'wx' }
+  );
+  console.log(
+    formatUploadTransportProofSummary({
+      buildId: expectedBuildId,
+      summaries
+    })
+  );
+  console.log(
+    `ALL ${summaries.length}/${chosenCases.length} upload transport Android E2E cases PASSED -> ${outputPath}`
+  );
 }
 
 if (import.meta.main) {

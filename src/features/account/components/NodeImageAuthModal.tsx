@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import { StyleSheet, View } from 'react-native';
-import { WebView } from 'react-native-webview';
+import { AppWebView } from '@/ui/AppWebView';
 import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
 import { LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
 import type { AccountHostStyles } from '../accountHostStyles';
@@ -46,7 +46,7 @@ export function NodeImageAuthModal({
     >
       {document ? (
         <>
-          <WebView
+          <AppWebView
             userAgent={userAgent || undefined}
             style={styles.webView}
             key={document.key}

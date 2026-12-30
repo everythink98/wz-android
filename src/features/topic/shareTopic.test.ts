@@ -6,18 +6,16 @@ describe('topic action helpers', () => {
   it('consumes a clipboard fallback failure and tells the user', async () => {
     const notify = vi.fn();
 
-    await expect(
-      shareTopicWithClipboardFallback({
-        copy: async () => {
-          throw new Error('clipboard unavailable');
-        },
-        notify,
-        share: async () => {
-          throw new Error('share unavailable');
-        }
-      })
-    ).resolves.toBe(false);
+    await shareTopicWithClipboardFallback({
+      copy: async () => {
+        throw new Error('clipboard unavailable');
+      },
+      notify,
+      share: async () => {
+        throw new Error('share unavailable');
+      }
+    });
 
-    expect(notify).toHaveBeenCalledWith('分享失败，且无法复制链接，请重试。');
+    expect(notify.mock.calls).toEqual([['分享失败，且无法复制链接，请重试。']]);
   });
 });

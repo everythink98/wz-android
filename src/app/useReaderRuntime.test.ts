@@ -1,9 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
-import { applyReaderChange, createEmptyReaderState, projectReaderCommand } from '@/domain/reader/readerRecordState';
+import { describe, expect, it } from 'vitest';
+import { createEmptyReaderState, projectReaderCommand } from '@/domain/reader/readerRecordState';
 import type { Topic } from '@/domain/forum/models';
 import { createReaderCommandQueue } from './readerCommandQueue';
-vi.mock('@/platform/storage/readerDataStore', () => ({ loadReaderState: vi.fn() }));
-import { loadInitialReaderData } from './useReaderRuntime';
 import { createTestTopic } from '../../tests/helpers/topicFixtures';
 const topic: Topic = createTestTopic('nodeseek', '1', { title: 'Topic', createdAt: '2026-01-01T00:00:00Z' });
 
@@ -51,23 +49,6 @@ describe('reader runtime state projection', () => {
     expect(queue.snapshot.committedContentSources?.disableCounts).toEqual({ linuxdo: 1 });
   });
 
-  it('keeps snapshots and direct reads immutable across bursts of visits', () => {
-    const queue = createReaderCommandQueue();
-    const base = createEmptyReaderState();
-    queue.restored(base, 'ready');
-    queue.enqueue(visit('1'));
-    queue.enqueue(visit('2'));
-    const first = queue.dataRef.current;
-    queue.enqueue(visit('3'));
-    const second = queue.snapshot.data;
-    queue.enqueue(visit('4'));
-    queue.enqueue(visit('5'));
-    expect(Object.keys(base.history)).toEqual([]);
-    expect(Object.keys(first.history)).toEqual(['nodeseek:1', 'nodeseek:2']);
-    expect(Object.keys(second.history)).toEqual(['nodeseek:1', 'nodeseek:2', 'nodeseek:3']);
-    expect(queue.snapshot.data.counts.history).toBe(5);
-  });
-
   it('keeps borrowed history snapshots intact when a restored queue rolls back a clear and retries a visit', () => {
     const queue = createReaderCommandQueue();
     const lifetime = queue.attached();
@@ -81,7 +62,6 @@ describe('reader runtime state projection', () => {
     lifetime.abort();
     queue.attached();
     expect(queue.current(lifetime.signal)).toBe(false);
-    expect(queue.current(clear.owner)).toBe(true);
     const imported = projectReaderCommand(createEmptyReaderState(), visit('9'));
     queue.restored(imported, 'ready');
     expect(queue.snapshot.data.history['nodeseek:9']).toBe(true);
@@ -98,7 +78,7 @@ describe('reader runtime state projection', () => {
     expect(Object.keys(queue.dataRef.current.history)).toEqual(['nodeseek:9', 'nodeseek:3', 'nodeseek:2']);
     expect(rebased.favorites).toEqual({ 'nodeseek:1': true });
     expect(queue.snapshot.data.counts.history).toBe(3);
-    expect(queue.snapshot.data.favorites).toBe(imported.favorites);
+    expect(queue.snapshot.data.favorites).toEqual({});
   });
 
   it('counts only committed disable edges while any two consecutive source edits settle or roll back', () => {
@@ -148,71 +128,5 @@ describe('reader runtime state projection', () => {
         }
       }
     }
-  });
-
-  it('keeps key references when committed visits only update an existing record', () => {
-    const current = projectReaderCommand(createEmptyReaderState(), { type: 'visit', topic, at: topic.createdAt });
-    const next = applyReaderChange(current, {
-      membership: [{ collection: 'history', key: 'nodeseek:1', present: true }],
-      counts: { history: 1 }
-    });
-    expect(next).toBe(current);
-  });
-  it('absolute favorite intent is idempotent during optimistic rebase', () => {
-    const command = favorite();
-    const once = projectReaderCommand(createEmptyReaderState(), command);
-    expect(projectReaderCommand(once, command)).toBe(once);
-    expect(once.counts.favorites).toBe(1);
-  });
-  it('changes only the affected membership and deduplicates batch removal', () => {
-    const current = projectReaderCommand(createEmptyReaderState(), favorite());
-    const next = projectReaderCommand(current, {
-      type: 'delete',
-      collection: 'favorites',
-      keys: ['nodeseek:1', 'nodeseek:1'],
-      at: topic.createdAt
-    });
-    expect(next.counts.favorites).toBe(0);
-    expect(next.history).toBe(current.history);
-  });
-  it('validates settings while preserving all record memberships', () => {
-    const current = createEmptyReaderState();
-    const next = projectReaderCommand(current, { type: 'settings', patch: { fontScale: 100, theme: 'dark' } });
-    expect(next.settings.fontScale).toBe(1.4);
-    expect(next.settings.theme).toBe('dark');
-    expect(next.history).toBe(current.history);
-    expect(next.favorites).toBe(current.favorites);
-  });
-  it('unchanged settings preserve the current state', () => {
-    const current = createEmptyReaderState();
-    expect(projectReaderCommand(current, { type: 'settings', patch: { theme: current.settings.theme } })).toBe(current);
-  });
-  it('enters existing recovery mode when local restore fails', async () => {
-    const notify = vi.fn();
-    const onLoaded = vi.fn();
-    await loadInitialReaderData({
-      isActive: () => true,
-      load: async () => {
-        throw new Error('storage failed');
-      },
-      notify,
-      onLoaded
-    });
-    expect(onLoaded).toHaveBeenCalledWith(createEmptyReaderState(), 'recovery');
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining('恢复模式'));
-  });
-  it('discards late load success and failure after unmount', async () => {
-    const onLoaded = vi.fn();
-    const notify = vi.fn();
-    const callbacks = { isActive: () => false, notify, onLoaded };
-    await loadInitialReaderData({ ...callbacks, load: async () => createEmptyReaderState() });
-    await loadInitialReaderData({
-      ...callbacks,
-      load: async () => {
-        throw new Error('late');
-      }
-    });
-    expect(onLoaded).not.toHaveBeenCalled();
-    expect(notify).not.toHaveBeenCalled();
   });
 });

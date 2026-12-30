@@ -1,5 +1,5 @@
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
-import type { NotificationDeliveryRow } from '@/domain/notifications/models';
+import type { ChatDirectory, NotificationDeliveryRow } from '@/domain/notifications/models';
 import type { NotificationDeliveryScope } from '@/platform/notifications/notificationStore';
 import type { NotificationSourceLifecycle } from '@/platform/notifications/notificationSourceLifecycle';
 
@@ -8,42 +8,43 @@ export type ForegroundDelivery = NotificationDeliveryScope & {
   epoch: number;
   generation: number;
   lifecycle: NotificationSourceLifecycle;
-  snapshotWindow?: { revision: number; rows: readonly NotificationDeliveryRow[] };
+  snapshotWindow?: { revision: number; rows?: readonly NotificationDeliveryRow[]; chatDirectory?: ChatDirectory };
 };
+
+type Deliver = (jobs: ReadonlyMap<NotificationSource, ForegroundDelivery>) => Promise<void>;
 
 export function createNotificationForegroundDeliveries() {
   let generation = 0;
+  let next = new Map<NotificationSource, ForegroundDelivery>();
   let running = false;
-  let pending = new Map<NotificationSource, ForegroundDelivery>();
-  const drain = (
-    consume: (batch: ReadonlyMap<NotificationSource, ForegroundDelivery>) => Promise<void>,
-    failed: (error: unknown) => void
-  ): void => {
+  // While Android settles the current batch, only retain each site's latest observation.
+  async function drain(consume: Deliver, failed: (error: unknown) => void) {
     if (running) return;
     running = true;
-    void (async () => {
-      while (pending.size) {
-        const batch = pending;
-        pending = new Map();
-        await consume(batch);
+    try {
+      while (next.size) {
+        const batch = next;
+        next = new Map();
+        try {
+          await consume(batch);
+        } catch (error) {
+          failed(error);
+        }
       }
-    })()
-      .catch(failed)
-      .finally(() => {
-        running = false;
-        if (pending.size) drain(consume, failed);
-      });
-  };
+    } finally {
+      running = false;
+    }
+  }
   return {
     get generation() {
       return generation;
     },
     enqueue(job: ForegroundDelivery) {
-      pending.set(job.source, job);
+      if (job.generation === generation) next.set(job.source, job);
     },
     invalidate() {
-      generation += 1;
-      pending.clear();
+      generation++;
+      next.clear();
     },
     drain
   };

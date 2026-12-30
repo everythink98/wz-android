@@ -1,6 +1,6 @@
 import { findClusterBreak } from '@marijn/find-cluster-break';
 import type { Reply } from './models';
-import type { DiscourseEmojiUrlMap } from './discourseReactions';
+import { emojiShortcodes, type DiscourseEmojiUrlMap } from './discourseReactions';
 
 export type DiscourseInteractionPatch = Partial<
   Pick<Reply, 'currentUserReaction' | 'reactionSummary' | 'likeCount' | 'liked' | 'canLike' | 'siteExtension'>
@@ -60,13 +60,20 @@ export type DiscourseInteractionConfig = {
   maxBoostsPerPost: number;
 };
 
+export const DISCOURSE_BOOST_LIMITS = { length: 16, emojiCount: 5, rawLength: 1000 } as const;
+export const BOOSTS_DISABLED_MESSAGE = '站点未开启加电';
+
 export function discourseBoostStats(content: string, emojiUrls: DiscourseEmojiUrlMap) {
   let emojiCount = 0;
-  const text = content.trim().replace(/:([a-z0-9_+-]+)(?::t\d)?:/g, (shortcode, name: string) => {
-    if (!Object.hasOwn(emojiUrls, name)) return shortcode;
-    emojiCount += 1;
-    return '\uFFFC';
-  });
+  const input = content.trim();
+  let text = '';
+  let offset = 0;
+  for (const { start, label } of emojiShortcodes(input, emojiUrls)) {
+    text += input.slice(offset, start) + '\uFFFC';
+    offset = start + label.length;
+    emojiCount++;
+  }
+  text += input.slice(offset);
   let length = 0;
   for (let start = 0; start < text.length; length += 1) {
     const end = findClusterBreak(text, start);
@@ -74,5 +81,11 @@ export function discourseBoostStats(content: string, emojiUrls: DiscourseEmojiUr
     if (/[\p{Extended_Pictographic}\p{Regional_Indicator}]|[0-9#*]\uFE0F?\u20E3/u.test(cluster)) emojiCount += 1;
     start = end;
   }
-  return { length, emojiCount, valid: length > 0 && length <= 16 && emojiCount <= 5 && content.length <= 1000 };
+  const limits = DISCOURSE_BOOST_LIMITS;
+  return {
+    length,
+    emojiCount,
+    valid:
+      length > 0 && length <= limits.length && emojiCount <= limits.emojiCount && content.length <= limits.rawLength
+  };
 }

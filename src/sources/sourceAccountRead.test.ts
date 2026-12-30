@@ -1,13 +1,14 @@
-import { guestPages, signedInHome, signedInPages } from '../../tests/helpers/yaohuoAccountPages';
+import { guestPages, signedInHome } from '../../tests/helpers/yaohuoAccountPages';
 import { jsonResponse, jsonTextResponse } from '../../tests/helpers/jsonResponse';
 import { encodeNodeSeekPayload } from '../../tests/helpers/nodeSeekPayload';
-import type { Fetcher } from '@/platform/network/request';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { describe, expect, it, vi } from 'vitest';
 
 const { emptySecureStore } = await vi.hoisted(() => import('../../tests/helpers/storageMocks'));
 vi.mock('expo-secure-store', emptySecureStore);
 
-import { getCurrentUserIdentity } from './sourceRead';
+import { getCurrentUserIdentity, getUserDetails, getUserTopics } from './sourceRead';
+import { testForumUser } from '../../tests/helpers/topicFixtures';
 
 function currentUserPayload(name: string) {
   return encodeNodeSeekPayload({
@@ -32,6 +33,40 @@ function readNodeSeekIdentity(fetcher: Fetcher) {
 }
 
 describe('source account read', () => {
+  it.each(['linuxdo', 'nodeseek', 'yaohuo', 'v2ex', 'v2ex-topics'] as const)(
+    'keeps cancellation attached to the %s account body after headers (ACCOUNT-01, USER-01)',
+    async (source) => {
+      const controller = new AbortController();
+      const body = Promise.withResolvers<string>();
+      const started = Promise.withResolvers<void>();
+      const fetcher = vi.fn<Fetcher>(async () => {
+        const response = new Response('');
+        vi.spyOn(response, 'text').mockImplementation(() => {
+          started.resolve();
+          return body.promise;
+        });
+        return response;
+      });
+      const options = { signal: controller.signal, fetcher };
+      const read =
+        source === 'v2ex'
+          ? getUserDetails({ ...options, source, id: 'alice' })
+          : source === 'v2ex-topics'
+            ? getUserTopics({
+                ...options,
+                source: 'v2ex',
+                profile: { ...testForumUser('v2ex', '7', 'alice'), displayName: 'Alice' }
+              })
+            : getCurrentUserIdentity({ ...options, source });
+      await started.promise;
+      controller.abort();
+      body.resolve('');
+      await expect(read).rejects.toBeInstanceOf(RequestCanceledError);
+      expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it('reads all three current identities only from their proven session seams', async () => {
     const nodeSeekCurrentUserPayload = currentUserPayload('我是ikun');
     const fetcher = vi.fn(async (input: string, options?: RequestInit) => {
@@ -50,19 +85,7 @@ describe('source account read', () => {
           }
         });
       }
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response(`
-          <div class="top2">
-            <a href="/myfile.aspx">我的地盘</a>
-            <a href="/bbs/userinfo.aspx?touserid=7">空间</a>
-            <a href="/bbs/book_list_search.aspx">帖子</a>
-            <a href="/bbs/messagelist.aspx">信箱</a>
-          </div>
-        `);
-      }
-      if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000') {
-        return new Response('<div class="content">昵称:火友<br/>贴子(0).回复(0)</div>');
-      }
+      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') return signedInHome('7', '空间');
       throw new Error(`unexpected ${input}`);
     });
 
@@ -93,7 +116,6 @@ describe('source account read', () => {
       username: '7',
       url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7'
     });
-    for (const identity of [nodeseek, linuxdo, yaohuo]) expect(identity).not.toHaveProperty('topics');
     expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
       'https://www.nodeseek.com/',
       'https://linux.do/session/current.json',
@@ -169,6 +191,21 @@ describe('source account read', () => {
     });
   });
 
+  it.each([true, {}, 12345, '   '])(
+    'rejects a malformed current username %j without declaring logout',
+    async (username) => {
+      const check = readAuthenticatedLinuxDoIdentity(async () => jsonResponse({ current_user: { username } }));
+      await expect(check).rejects.toThrow('用户名');
+      await expect(check).rejects.not.toHaveProperty('loginRequired', true);
+    }
+  );
+
+  it('accepts a numeric username returned as text', async () => {
+    await expect(
+      readAuthenticatedLinuxDoIdentity(async () => jsonResponse({ current_user: { username: '12345' } }))
+    ).resolves.toMatchObject({ username: '12345', id: '12345' });
+  });
+
   it('keeps a malformed successful linux.do current-session body unknown', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ csrf: 'present-without-user' }));
     const check = readAuthenticatedLinuxDoIdentity(fetcher);
@@ -232,24 +269,6 @@ describe('source account read', () => {
       loginRequired: true,
       reason: 'expired'
     });
-  });
-
-  it('reads the current NodeSeek identity from the current page without probing a user-id profile route', async () => {
-    const payload = currentUserPayload('当前账号');
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.nodeseek.com/') {
-        return new Response(`<script id="temp-script">${payload}</script>`);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    await expect(readNodeSeekIdentity(fetcher)).resolves.toMatchObject({
-      source: 'nodeseek',
-      id: '48872',
-      username: '当前账号'
-    });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(fetcher).toHaveBeenCalledWith('https://www.nodeseek.com/', expect.anything());
   });
 
   it('keeps the proven NodeSeek current user when guest controls coexist in the document', async () => {
@@ -361,50 +380,6 @@ describe('source account read', () => {
       id: '15105',
       username: '新账号'
     });
-  });
-
-  it('keeps a proven Yaohuo identity without reading profile or activity pages', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return signedInHome('45245', '空间');
-      }
-      if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=45245&siteid=1000') {
-        return new Response(`
-          <div class="content">用户:45245人气值1空间人气1今日人气留言板</div>
-          <div class="content">
-            <a href="/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=45245&type=pub">贴子(1)</a>
-            <a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=45245">回复(1)</a>
-          </div>
-        `);
-      }
-      if (input === 'https://www.yaohuo.me/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=45245&type=pub') {
-        return new Response(
-          '<div class="listdata"><a href="/bbs/book_view.aspx?siteid=1000&classid=177&id=1">主题</a>/流金岁月/阅1/2026-05-20 10:00</div>'
-        );
-      }
-      if (input === 'https://www.yaohuo.me/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=45245') {
-        return new Response('<div>45245 #71 阿根廷没问题。 2026-07-03 13:45 <a href="/bbs-66.html">查看</a></div>');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    await expect(getCurrentUserIdentity({ source: 'yaohuo', fetcher })).resolves.toMatchObject({
-      source: 'yaohuo',
-      id: '45245',
-      username: '45245'
-    });
-    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['https://www.yaohuo.me/wapindex.aspx?sid=-2']);
-  });
-
-  it('does not depend on optional profile enrichment for a proven Yaohuo identity', async () => {
-    const fetcher = signedInPages('火友', () => new Response('temporarily unavailable', { status: 503 }));
-
-    await expect(getCurrentUserIdentity({ source: 'yaohuo', fetcher })).resolves.toMatchObject({
-      source: 'yaohuo',
-      id: '7',
-      username: '火友'
-    });
-    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['https://www.yaohuo.me/wapindex.aspx?sid=-2']);
   });
 
   it('uses the canonical Yaohuo login-form protocol for current-user reads', async () => {
