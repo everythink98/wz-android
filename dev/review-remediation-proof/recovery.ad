@@ -5,7 +5,7 @@ env VALID_FILE=acceptance-valid.json
 env INVALID_FILE=acceptance-invalid.json
 
 # Launch the isolated recovery URL and stage its two JSON files before replay.
-open com.wz.reader
+open com.wz.reader.probe
 wait id="main-tab-more" 60000
 press id="main-tab-more"
 wait label="核对保护" 10000

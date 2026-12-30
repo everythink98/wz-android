@@ -9,7 +9,7 @@ import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { retryEmojiCatalog } from '@/sources/emojiCatalog';
 import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { YaohuoEditPasswordRequired, type YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 
 type Failure = { kind: 'none' } | { kind: 'error' | 'login' | 'verification'; message: string };
@@ -71,7 +71,7 @@ export function useTopicDraftContext(input: {
   );
   const key = useMemo(() => keyForDraft(draft?.id), [keyForDraft, draft?.id]);
   const keyRef = useCommittedRef(key);
-  const [snapshot, current, publish] = useDraftState<State>(initialState);
+  const [snapshot, current, publish] = useImmediateState<State>(initialState);
   const category = useRef<object | null>(null);
   const reset = useCallback(() => {
     const state = current.current;

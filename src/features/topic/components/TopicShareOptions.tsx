@@ -1,4 +1,4 @@
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import { Copy, Image, Share2, ChevronRight } from 'lucide-react-native';
@@ -119,7 +119,7 @@ export function TopicShareOptions({
           >
             <View style={styles.icon}>
               {showBusy && busy === key ? (
-                <ActivityIndicator color={theme.primary} />
+                <BusyIndicator color={theme.primary} />
               ) : (
                 <Icon size={22} color={theme.primary} strokeWidth={1.8} />
               )}

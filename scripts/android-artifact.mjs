@@ -61,6 +61,7 @@ const appInputs = [
   'scripts/build-composer-editor.mjs',
   'scripts/release-environment.mjs',
   'scripts/device-proof-build.mjs',
+  'scripts/isolated-proof-avd.mjs',
   'scripts/android-release-apk.gradle',
   'scripts/android-test-build.gradle'
 ];

@@ -40,17 +40,17 @@ async function runFixture(
   let animation = '1';
   const exec = vi.fn((_command: string, args: readonly string[], _options: { env?: NodeJS.ProcessEnv }) => {
     if (_command.endsWith('aapt2') || _command.endsWith('aapt2.exe'))
-      return "package: name='com.wz.reader' versionCode='42' versionName='fixture'";
+      return "package: name='com.wz.reader.probe' versionCode='42' versionName='fixture'";
     const command = args.slice(2).join(' ');
     if (command === 'get-state') return 'device';
     if (command.startsWith('shell sha256sum')) return createHash('sha256').update(bytes).digest('hex');
     if (args.includes('screencap')) return image;
     if (command === 'emu avd name') return 'WZ_ComposerInsets_0916\nOK\n';
-    if (command === 'shell dumpsys package com.wz.reader')
+    if (command === 'shell dumpsys package com.wz.reader.probe')
       return `firstInstallTime=${failures.installedAt ?? '2026-01-01 00:00:00'}\nappId=${failures.uid ?? '10123'}\nUser 0: installed=true\n`;
     if (command === 'shell settings get secure default_input_method') return 'fixture.RealIME';
     if (command === 'shell settings get global window_animation_scale') return animation;
-    if (command === 'shell pm path com.wz.reader') return 'package:/data/app/fixture/base.apk';
+    if (command === 'shell pm path com.wz.reader.probe') return 'package:/data/app/fixture/base.apk';
     if (command.startsWith('shell am start')) throw launchFailure;
     if (command === 'shell ime set fixture.RealIME' && failures.ime) throw failures.ime.error;
     if (command.startsWith('shell settings put global window_animation_scale ')) {

@@ -1,8 +1,7 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { buildDeviceProof, deviceProofFixture } from '../../scripts/device-proof-build.mjs';
 import { checkAndroidArtifact } from '../../scripts/android-artifact.mjs';
@@ -83,7 +82,6 @@ it('builds a normal proof with its own entry and identity, without signing crede
   const init = readFileSync(path.join(directory, 'init.gradle'), 'utf8');
   expect(manifest).toContain('android:scheme="wzcomposerproof"');
   expect(manifest).not.toContain('DiagnosticsProofFaultActivity');
-  expect(manifest).not.toContain('PRIVATE_STORAGE_PROOF');
   expect(init).toContain('dev/composer-proof/index.tsx');
   expect(init).toContain(buildId);
   expect(init).not.toContain('diagnostics-proof');
@@ -111,49 +109,22 @@ it('builds a normal proof with its own entry and identity, without signing crede
   expect(process.env.ENTRY_FILE).toBe('unexpected-entry.ts');
 });
 
-it('enables only the project storage override for a build with private storage', () => {
-  const root = temporaryDirectory('wz-private-proof-');
-  vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'unexpected-metro-config.cjs');
-  mockProofBuild(root, 'private-proof-apk');
-  buildDeviceProof(root, {
-    name: 'reader-storage-proof',
-    entryFile: 'dev/reader-storage-proof/index.tsx',
-    scheme: 'wzproof'
-  });
-  const options = vi.mocked(execFileSync).mock.calls.find(([cmd]) => cmd === 'java')![2] as { env: NodeJS.ProcessEnv };
-  expect(options.env.EXPO_OVERRIDE_METRO_CONFIG).toBe(path.join(root, 'dev/reader-storage-proof/metro.config.cjs'));
-  expect(process.env.EXPO_OVERRIDE_METRO_CONFIG).toBe('unexpected-metro-config.cjs');
-});
-
 it.each([
   'dev/reader-storage-proof/index.tsx',
   'dev/review-remediation-proof/index.tsx',
   'dev/visual-gallery/index.ts'
-])('selects a private native sidecar and redirects SQLite for %s', (entryFile) => {
-  const root = process.cwd();
-  const fixture = deviceProofFixture(path.join(root, 'android'), path.join(root, '.codex-tmp/fixture'), {
+])('builds %s with the ordinary storage modules in the isolated app', (entryFile) => {
+  const root = temporaryDirectory('wz-isolated-proof-');
+  vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'unexpected-metro-config.cjs');
+  mockProofBuild(root, 'proof-apk');
+  const { apk } = buildDeviceProof(root, { name: 'storage', entryFile, scheme: 'wzfixturev2' });
+  const options = vi.mocked(execFileSync).mock.calls.find(([cmd]) => cmd === 'java')![2] as { env: NodeJS.ProcessEnv };
+  expect(options.env).not.toHaveProperty('EXPO_OVERRIDE_METRO_CONFIG');
+  const { manifest, init } = deviceProofFixture(path.join(root, 'android'), path.dirname(apk), {
     entryFile,
     scheme: 'wzfixturev2'
   });
-  expect(fixture.privateStorage).toBe(true);
-  expect(fixture.manifest).toContain('android:name="com.wz.reader.PRIVATE_STORAGE_PROOF" android:value="true"');
-  const config = createRequire(import.meta.url)('../../dev/reader-storage-proof/metro.config.cjs');
-  const native = { type: 'sourceFile', filePath: 'native-module' };
-  // Metro shares a bare import's resolution between siblings in the same directory.
-  const cache = new Map<string, typeof native>();
-  const resolveFrom = (originModulePath: string, name: string) => {
-    const key = path.join(path.dirname(originModulePath), name);
-    if (!cache.has(key))
-      cache.set(
-        key,
-        config.resolver.resolveRequest({ originModulePath, resolveRequest: () => native }, name, 'android')
-      );
-    return cache.get(key)!;
-  };
-  const binding = resolveFrom(path.join(root, 'dev/reader-storage-proof/bindings.ts'), 'expo-sqlite');
-  const sql = resolveFrom(path.join(root, 'src/platform/storage/readerDataStore.ts'), 'expo-sqlite');
-  expect(sql.filePath).toBe(realpathSync(path.join(root, 'dev/reader-storage-proof/sqlite/index.ts')));
-  expect(binding).toEqual(sql);
-  expect(resolveFrom(sql.filePath, 'expo-sqlite')).toEqual(native);
-  expect(resolveFrom(path.join(root, entryFile), '@react-native-async-storage/async-storage')).toEqual(native);
+  expect(init).toContain("applicationId = 'com.wz.reader.probe'");
+  expect(manifest).toContain('android:name="com.wz.reader.MainActivity" tools:node="replace"');
+  expect(manifest.match(/android:scheme="[^"]*"/gu)).toEqual(['android:scheme="wzfixturev2"']);
 });

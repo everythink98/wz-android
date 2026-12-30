@@ -4,7 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Dimensions, Pressable, ScrollView, Text, View, type ViewStyle, type ViewInstance } from 'react-native';
 import { useSafeAreaInsets, type EdgeInsets } from 'react-native-safe-area-context';
-import { ActivityIndicator, Divider, ProgressBar } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
+import { Divider, ProgressBar } from 'react-native-paper';
 import { Check, FilePlus2, Minus, Moon, Plus, Sun } from 'lucide-react-native';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { SettingRail } from '@/ui/controls/SelectionControls';
@@ -560,12 +561,7 @@ const FontMenuRow = memo(function FontMenuRow({
         {action ? (
           <View style={styles.appearanceFontAction}>
             {progress?.phase === 'installing' ? (
-              <ActivityIndicator
-                testID="appearance-font-installing"
-                accessible={false}
-                size={14}
-                color={theme.primary}
-              />
+              <BusyIndicator testID="appearance-font-installing" accessible={false} size={14} color={theme.primary} />
             ) : null}
             <Text style={[styles.appearanceFontMeta, styles.appearanceFontActionText]}>
               {progress?.phase === 'downloading' ? `${progress.percent}%` : action}

@@ -1,3 +1,9 @@
+// The application id owns data and permissions. Native classes keep their original namespace.
+export const proofPackage = 'com.wz.reader.probe';
+export const proofActivity = `${proofPackage}/com.wz.reader.MainActivity`;
+export const hostPackage = `${proofPackage}.host`;
+export const proofTestPackage = `${hostPackage}.test`;
+
 export const sharedApi35Avd = 'WZ_Performance_Isolated_20261201';
 
 export function readProofAvd(adb) {

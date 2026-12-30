@@ -27,7 +27,7 @@ import { sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
 import { type DiscourseAction } from '@/sources/topicActionGateway';
 import { queryOptions } from '@tanstack/react-query';
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { confirmTopicAction } from './topicActionConfirmation';
 import { HandledMutationError, TopicWriteFailure, mutationFailure, writeDeliveryOutcome } from './topicActionDelivery';
 import type {
@@ -84,7 +84,7 @@ export function useDiscoursePostActions({
   Pick<TopicSiteRequests, 'runLinuxDoRequest'>) {
   type BoostDraft = { postId: number; content: string };
   type BoostEditor = { opening?: { postId: number }; drafts: Record<number, BoostDraft> };
-  const [boostEditor, currentEditor, publishEditor] = useDraftState<BoostEditor>({ drafts: {} });
+  const [boostEditor, currentEditor, publishEditor] = useImmediateState<BoostEditor>({ drafts: {} });
   const { opening } = boostEditor;
   const boostComposer = opening ? boostEditor.drafts[opening.postId] : null;
   const closeBoostComposer = useCallback(

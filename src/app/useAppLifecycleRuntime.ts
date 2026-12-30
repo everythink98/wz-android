@@ -11,7 +11,7 @@ import { LOGIN_WEBVIEW_ALLOWED_HOSTS, shouldOpenLoginWebViewUrl } from '@/featur
 import type { Screen } from '@/ui/navigation/types';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { useAppDeepLinkNavigation, type DiscourseAuthRedirectEvent } from './useAppDeepLinkNavigation';
-import { currentRecoveryRoute, navigationRef, pushTopicRoute, pushUserRoute } from './appNavigation';
+import { currentAppRoute, pushTopicRoute, pushUserRoute } from './appNavigation';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { diagnosticRef, type DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { useInitialForegroundRuntime } from './useInitialForegroundRuntime';
@@ -33,7 +33,7 @@ export function useAppLifecycleRuntime() {
   const navigationSnapshot = useRef<{
     screen: Screen;
     routeKey: string;
-    recoveryRoute: ReturnType<typeof currentRecoveryRoute>;
+    recoveryRoute: ReturnType<typeof currentAppRoute>['recoveryRoute'];
   }>({ screen: 'feed', routeKey: '', recoveryRoute: undefined });
   const [{ subscribe: subscribeNavigation, notify: publishNavigation }] = useState(createListenerSet);
   const [discourseAuthRedirect, setDiscourseAuthRedirect] = useState<DiscourseAuthRedirectEvent | null>(null);
@@ -67,57 +67,53 @@ export function useAppLifecycleRuntime() {
     },
     [notify]
   );
-  const onScreenChange = useCallback(
-    (nextScreen: Screen, routeKey: string) => {
-      const previous = navigationSnapshot.current;
-      const previousScreen = previous.screen;
-      const route = navigationRef.getCurrentRoute();
-      if (routeKey && route?.key === routeKey) onDestinationReady(nextScreen);
-      const recoveryRoute = currentRecoveryRoute();
-      const previousRecoveryRoute = previous.recoveryRoute;
-      const sameRecoveryRoute =
-        previousRecoveryRoute?.key === recoveryRoute?.key &&
-        previousRecoveryRoute?.tab === recoveryRoute?.tab &&
-        previousRecoveryRoute?.reading === recoveryRoute?.reading;
-      const topicDestination = route?.name === 'Topic' ? (route.params as RootStackParamList['Topic']) : undefined;
-      const userDestination = route?.name === 'User' ? (route.params as RootStackParamList['User']) : undefined;
-      const topic = topicDestination?.topic;
-      const user = userDestination?.user;
-      const fields: DiagnosticFields = {
-        previousState: previousScreen,
-        nextState: nextScreen,
-        routeKind: route?.name === nextScreen ? 'tab' : 'stack',
-        ...(topic
+  const onScreenChange = useCallback(() => {
+    const { route, screen: nextScreen, routeKey, recoveryRoute } = currentAppRoute();
+    const previous = navigationSnapshot.current;
+    const previousScreen = previous.screen;
+    if (routeKey) onDestinationReady(nextScreen);
+    const previousRecoveryRoute = previous.recoveryRoute;
+    const sameRecoveryRoute =
+      previousRecoveryRoute?.key === recoveryRoute?.key &&
+      previousRecoveryRoute?.tab === recoveryRoute?.tab &&
+      previousRecoveryRoute?.reading === recoveryRoute?.reading;
+    const topicDestination = route?.name === 'Topic' ? (route.params as RootStackParamList['Topic']) : undefined;
+    const userDestination = route?.name === 'User' ? (route.params as RootStackParamList['User']) : undefined;
+    const topic = topicDestination?.topic;
+    const user = userDestination?.user;
+    const fields: DiagnosticFields = {
+      previousState: previousScreen,
+      nextState: nextScreen,
+      routeKind: recoveryRoute?.tab ? 'tab' : 'stack',
+      ...(topic
+        ? {
+            source: topic.source,
+            topicRef: diagnosticRef('topic', `${topic.source}:${topic.id}`),
+            hasTargetReply: topicDestination?.location?.kind === 'reply'
+          }
+        : user
           ? {
-              source: topic.source,
-              topicRef: diagnosticRef('topic', `${topic.source}:${topic.id}`),
-              hasTargetReply: topicDestination?.location?.kind === 'reply'
+              source: user.source,
+              userRef: diagnosticRef('user', `${user.source}:${user.id || user.username}`)
             }
-          : user
-            ? {
-                source: user.source,
-                userRef: diagnosticRef('user', `${user.source}:${user.id || user.username}`)
-              }
-            : {})
+          : {})
+    };
+    const trace = beginDiagnosticTrace('navigation', 'screen-change', fields);
+    const sameRoute = previousScreen === nextScreen && previous.routeKey === routeKey;
+    if (!sameRoute || !sameRecoveryRoute) {
+      navigationSnapshot.current = {
+        screen: nextScreen,
+        routeKey,
+        recoveryRoute: sameRecoveryRoute ? previousRecoveryRoute : recoveryRoute
       };
-      const trace = beginDiagnosticTrace('navigation', 'screen-change', fields);
-      const sameRoute = previousScreen === nextScreen && previous.routeKey === routeKey;
-      if (!sameRoute || !sameRecoveryRoute) {
-        navigationSnapshot.current = {
-          screen: nextScreen,
-          routeKey,
-          recoveryRoute: sameRecoveryRoute ? previousRecoveryRoute : recoveryRoute
-        };
-      }
-      finishDiagnosticTrace(trace, sameRoute ? 'noop' : 'success', {
-        ...fields,
-        state: sameRoute ? 'same-screen' : 'applied'
-      });
-      if (!sameRoute) AppDialog.dismiss();
-      if (!sameRoute || !sameRecoveryRoute) publishNavigation();
-    },
-    [onDestinationReady, publishNavigation]
-  );
+    }
+    finishDiagnosticTrace(trace, sameRoute ? 'noop' : 'success', {
+      ...fields,
+      state: sameRoute ? 'same-screen' : 'applied'
+    });
+    if (!sameRoute) AppDialog.dismiss();
+    if (!sameRoute || !sameRecoveryRoute) publishNavigation();
+  }, [onDestinationReady, publishNavigation]);
 
   useEffect(() => {
     const initialActive = initiallyActive();

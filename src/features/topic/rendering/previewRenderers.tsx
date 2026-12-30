@@ -1,5 +1,5 @@
 import { centered } from '@/ui/theme/layout';
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { TerminalImageResult, TerminalImageLayer } from './TerminalImagePanel';
 import { CircleAlert, RotateCw } from 'lucide-react-native';
 import {
@@ -763,7 +763,7 @@ function PreviewImageLayers({
                 {imageState.alt || '图片加载失败'}
               </Text>
             ) : (
-              <ActivityIndicator color={loadingColor} size="small" />
+              <BusyIndicator color={loadingColor} />
             )}
           </View>
         ),
@@ -1191,7 +1191,7 @@ function ManagedMixedForumImage(
       {original.layer(
         (lease.admitted || original.active) && !imageDisplayed ? (
           <View style={[StyleSheet.absoluteFill, centered, { backgroundColor: frameBackgroundColor }]}>
-            <ActivityIndicator color={loadingColor} size="small" />
+            <BusyIndicator color={loadingColor} />
           </View>
         ) : null
       )}

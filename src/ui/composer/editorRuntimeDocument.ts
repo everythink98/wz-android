@@ -63,7 +63,11 @@ export function editorRuntimeDocumentSite(state: EditorRuntimeDocumentState): Si
 
 type Submission = { phase: 'collecting' | 'locked'; requestId: string };
 
-export function createEditorRuntimeDocument(initialSite?: Site, send?: (request: ComposerHostActionRequest) => void) {
+export function createEditorRuntimeDocument(
+  initialSite?: Site,
+  send?: (request: ComposerHostActionRequest) => void,
+  publish?: (next: EditorRuntimeDocumentState) => void
+) {
   const pendingPolls = new Map<string, PendingNodeSeekPoll>();
   const requests = new Map<string, { resolve: (result: unknown) => void; reject: (reason: unknown) => void }>();
   let state: EditorRuntimeDocumentState = { kind: 'empty', site: initialSite };
@@ -72,6 +76,11 @@ export function createEditorRuntimeDocument(initialSite?: Site, send?: (request:
   let submission: Submission | undefined;
   let baseline: { id: string; markdown: string } | undefined;
   let projection: Mode | undefined;
+
+  function replace(next: EditorRuntimeDocumentState) {
+    state = next;
+    publish?.(next);
+  }
 
   function config() {
     return state.kind === 'empty' ? null : state.config;
@@ -157,7 +166,7 @@ export function createEditorRuntimeDocument(initialSite?: Site, send?: (request:
     queue(next: Config) {
       if (state.kind === 'destroyed') return false;
       retireRequests();
-      state = { kind: 'queued', config: config(), next };
+      replace({ kind: 'queued', config: config(), next });
       return true;
     },
     installing(next: Config) {
@@ -167,18 +176,18 @@ export function createEditorRuntimeDocument(initialSite?: Site, send?: (request:
       for (const poll of next.pendingNodeSeekPolls) pendingPolls.set(poll.localId, poll);
     },
     installed() {
-      if (state.kind === 'installing') state = { kind: 'ready', config: state.config };
+      if (state.kind === 'installing') replace({ kind: 'ready', config: state.config });
     },
     installationFailed() {
       if (state.kind !== 'installing') return;
       retireRequests();
       pendingPolls.clear();
-      state = { kind: 'failed', config: state.config };
+      replace({ kind: 'failed', config: state.config });
     },
     destroyed() {
       retireRequests();
       pendingPolls.clear();
-      state = { kind: 'destroyed', config: config(), site: editorRuntimeDocumentSite(state) };
+      replace({ kind: 'destroyed', config: config(), site: editorRuntimeDocumentSite(state) });
     },
 
     changeOrigin,
@@ -199,26 +208,28 @@ export function createEditorRuntimeDocument(initialSite?: Site, send?: (request:
     },
     modeChanged(mode: Mode) {
       const current = editable();
-      if (current && current.mode !== mode) state = { kind: 'ready', config: { ...current, mode } };
+      if (current && current.mode !== mode) replace({ kind: 'ready', config: { ...current, mode } });
     },
     readOnlyChanged(readOnly: boolean, preview?: true, sourceFallback = false) {
       if (state.kind !== 'ready') return;
-      state = { kind: 'ready', config: { ...state.config, readOnly, preview }, sourceFallback };
+      replace({ kind: 'ready', config: { ...state.config, readOnly, preview }, sourceFallback });
     },
     emojiChanged(discourseEmoji: Config['discourseEmoji']) {
       if (state.kind !== 'ready') return null;
-      state = { ...state, config: { ...state.config, discourseEmoji } };
-      return state.config;
+      const config = { ...state.config, discourseEmoji };
+      replace({ ...state, config });
+      return config;
     },
-    yaohuoFaceChanged(yaohuoFace: string) {
+    yaohuoFaceChanged(yaohuoFace: string, documentEpoch?: number) {
       if (state.kind !== 'ready' || state.config.site !== 'yaohuo') return false;
-      state = { ...state, config: { ...state.config, yaohuoFace } };
+      if (documentEpoch !== undefined && documentEpoch !== (state.config.documentEpoch ?? 0)) return false;
+      replace({ ...state, config: { ...state.config, yaohuoFace } });
       return true;
     },
     nodeSeekMemberChanged(documentEpoch: number, memberId: string | null) {
       if (state.kind !== 'ready' || state.config.site !== 'nodeseek') return false;
       if ((state.config.documentEpoch ?? 0) !== documentEpoch) return false;
-      state = { ...state, config: { ...state.config, nodeSeekMemberId: memberId ?? undefined } };
+      replace({ ...state, config: { ...state.config, nodeSeekMemberId: memberId ?? undefined } });
       return true;
     },
 

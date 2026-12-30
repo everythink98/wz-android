@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TopicDetail, ReplyLocationTarget } from '@/domain/forum/models';
 import { discourseReplyReadingFloor } from '@/domain/forum/discourseReading';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
+import { quotedPostReferenceKey } from '@/domain/forum/quotedPosts';
 import type { TopicScreenRead } from './useTopicController';
 import type { TopicListItem } from './model/topicListModel';
 import { buildAcceptedAnswerContentItems, buildAcceptedAnswerPresentation } from './model/topicOpeningPresentation';
@@ -23,7 +24,7 @@ export function useTopicAcceptedAnswer(
     [topic, sourceReplies, loadedQuotedReplies, showsAccessNotice]
   );
   const reply = answer?.reply;
-  const loading = Boolean(answer && loadingQuotedFloors[answer.instanceKey]);
+  const loading = Boolean(answer && !reply && loadingQuotedFloors[quotedPostReferenceKey(answer.reference)]);
   const viewKey = answer ? JSON.stringify([session, answer.instanceKey]) : '';
   const [view, setView] = useState({ key: '', expanded: true, content: 'preview' as 'preview' | 'full' });
   const lastRequested = useRef('');

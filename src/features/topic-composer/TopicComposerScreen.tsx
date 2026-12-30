@@ -5,7 +5,7 @@ import {
   type PublishKeyboardSource
 } from '@/ui/hooks/useComposerKeyboardSource';
 import { AppSwitch as Switch } from '@/ui/controls/InputControls';
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { focusManager } from '@tanstack/react-query';
 import {
@@ -606,11 +606,7 @@ export function TopicComposerScreen({
         >
           {rulesLoading ? (tags ? '加载标签…' : '加载版块…') : text}
         </Text>
-        {rulesLoading ? (
-          <ActivityIndicator size="small" color={theme.muted} />
-        ) : (
-          <ChevronDown size={14} color={theme.muted} />
-        )}
+        {rulesLoading ? <BusyIndicator color={theme.muted} /> : <ChevronDown size={14} color={theme.muted} />}
       </Pressable>
     );
   }

@@ -4,7 +4,7 @@ import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import { withAbortableTimeout } from '@/platform/network/request';
 import { projectQueryData } from '@/platform/query/queryEntry';
 import { RestrictedTopicError, sourceErrorFromUnknown, sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { useOwnerSignal } from '@/ui/hooks/useScopedVisit';
 import type { Visit } from './topicAccess';
 
@@ -21,7 +21,7 @@ export function useYaohuoOpeningPage(
 ) {
   const client = useQueryClient();
   const owner = useOwnerSignal(cursor ?? null);
-  const [attempt, current, publish] = useDraftState<Attempt | undefined>(undefined);
+  const [attempt, current, publish] = useImmediateState<Attempt | undefined>(undefined);
   if (!cursor) return;
   const plan = visit.access.topic;
   // A refresh gets a new cursor even when it returns the same page numbers.

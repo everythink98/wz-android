@@ -52,6 +52,7 @@ export function inactiveTopicRead(topic: PreparedTopicDetail): TopicContentProps
     continueReplySearch: undefined,
     replyFloorMenuQuery: undefined,
     loadedQuotedReplies: {},
+    expandedQuotes: {},
     loadingQuotedFloors: {},
     authorOnlyQuotedReferences: undefined,
     loadingPreviousReplies: false,

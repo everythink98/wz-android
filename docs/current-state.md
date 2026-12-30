@@ -16,7 +16,7 @@
 
 ## 先确定要做的事
 
-- [全项目架构清理与验收记录](architecture.md)汇总 14 个阶段的用户行为、维护成本和回归范围。第 11 至 14 阶段完成本地选测，设备、真站和发布证据仍须匹配具体构建。
+- [全项目架构清理与验收记录](architecture.md)汇总前 14 个阶段和本轮 12 项改动的用户行为、维护成本与回归范围。本轮完成本地选测及专项构建身份核对，设备、真站和发布证据仍须匹配具体构建。
 - [领域契约](domain-contracts.md)记录当前行为。主题阅读由定位决策、列表确认和媒体生命周期各自负责。恢复读取必须检查原请求是否仍有效，写入结果不明时保留待核对状态。原生持久改动遵守 [AGENTS.md](../AGENTS.md) 的生成边界。
 - [未决清单](code-cleanup-map.md)是唯一的结案依据。先看所在分组和关闭条件。已有修复的条目先补证据，原症状重现后再定位。按日期命名的报告只描述当时的样本。
 - [千图往返复验](performance/refactoring-followup-2026-12-20.md#千图帖往返)后，用户接受主模拟器表现，允许偶发波动。保留四并发、原图质量和重试规则。首访快滑仍会等图，完整验收仍按 `REG-PERF-025` 判断。持续卡顿复现、资源持续增长、重复完整下载或需求改变时再开调查，先看[已证伪路线](performance/README.md)。
@@ -79,6 +79,18 @@ npm run test:offline-device -- check <apk> --serial <serial>
 在独立包首页打开「音轨切换」，用两段本机静音文件依次播放 A、B、A，再暂停。检查总时长分别为 30、45 秒、同一时刻只有一轨计时、切回 A 能续播，暂停后两轨计时都停止。
 
 额外指定 `--scenario frames` 复验同一独立包内的 14 帧能否稳定重复三轮。该结果不能批准视觉基线。发布清单单列现场、独立包和视觉基线结果。独立包不能替代日常版 Smoke 或真站回执。
+
+### 专项构建的安装身份
+
+日常包继续用 `com.wz.reader`。由 [专项构建脚本](../scripts/device-proof-build.mjs) 生成的联网专项使用 `com.wz.reader.probe`，启动组件为 `com.wz.reader.probe/com.wz.reader.MainActivity`。原生测试宿主与测试包分别用 `com.wz.reader.probe.host` 和 `com.wz.reader.probe.host.test`。离线独立包仍用 `com.wz.reader.e2e`。包名决定数据和权限归属，启动类保留原命名空间。专项结束后无需重装日常包。
+
+先核对各脚本允许的模拟器和安装身份。仅在指定隔离模拟器上首次安装存储专项且已获准时，才可用以下命令准备普通样本。评审、视觉和通知专项若依赖该检查点，先核对同一设备上的专项包和数据库标记。日常包中的旧样本不能作为新检查点。
+
+```sh
+node scripts/run-reader-storage-device-proof.mjs --serial <serial> --output .codex-tmp/<new>.json --build --first-install --seed-only ordinary
+```
+
+已有专项包时省略 `--first-install`，只允许覆盖安装。安装前后核对 UID、首次安装时间和构建摘要。身份异常即停止设备变更。命令会写入专项样本，单纯检查构建无需安装或写样本。
 
 ## 先核对输入和证据
 

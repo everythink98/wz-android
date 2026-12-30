@@ -23,7 +23,7 @@ export type AccountSessionScope = {
   isLoggingOut: (source: SessionSite) => boolean;
   registry: ReturnType<typeof createAuthSurfaceRegistry>;
   isSourceIdentityReady: (source: SessionSite) => boolean;
-  isSiteRestoreFailed: (source: SessionSite) => boolean;
+  isSourceIdentityFailed: (source: SessionSite) => boolean;
   isSiteReady: (source: SessionSite) => boolean;
   readSessionEpoch: (source: SessionSite) => number;
 };
@@ -34,8 +34,11 @@ type Inputs = {
 };
 
 export function useAccountSessionAccess({ scope, verificationAppActiveRef, nodeSeekRecoveryResumeScope }: Inputs) {
-  function session(source: SessionSite, sourceEnabled: boolean): SessionRuntimeSnapshot {
-    const record = scope.readAccountSessionSnapshot(source);
+  function session(
+    source: SessionSite,
+    sourceEnabled: boolean,
+    record = scope.readAccountSessionSnapshot(source)
+  ): SessionRuntimeSnapshot {
     const identityReady = scope.isSourceIdentityReady(source);
     const { authenticated, identityKey, identityTrust } = accountSessionAccess(record);
     return {
@@ -59,16 +62,17 @@ export function useAccountSessionAccess({ scope, verificationAppActiveRef, nodeS
     session(site, scope.isSourceEnabled(site))
   );
   const getLinuxDoRecoveryScope = useLatestCallback(() => {
-    const current = readSessionRuntimeSnapshot('linuxdo');
     const record = scope.readAccountSessionSnapshot('linuxdo');
+    const current = session('linuxdo', scope.isSourceEnabled('linuxdo'), record);
     // A handoff may withhold access to an unchanged account while its marker is being saved.
     return record.handoffPending ? { ...current, identityTrust: record.identityTrust } : current;
   });
   const readForegroundSessionSnapshot = useLatestCallback((site: SessionSite): ForumReadSession => {
-    const now = readSessionRuntimeSnapshot(site);
+    const record = scope.readAccountSessionSnapshot(site);
+    const now = session(site, scope.isSourceEnabled(site), record);
     if (site === 'yaohuo' && now.identityTrust === 'unknown') {
-      const record = scope.readAccountSessionSnapshot(site);
-      if (scope.isSiteRestoreFailed(site)) return { ...now, identityBlock: 'identity-unavailable' };
+      if (record.restoreFailed || scope.isSourceIdentityFailed(site))
+        return { ...now, identityBlock: 'identity-unavailable' };
       if (!scope.isSiteReady(site) || record.isVerifying || accountCheck(record).action === 'initial')
         return { ...now, identityBlock: 'identity-pending' };
       if (!now.sessionTransitionPending && !now.authenticated && !record.lastError)
@@ -85,13 +89,15 @@ export function useAccountSessionAccess({ scope, verificationAppActiveRef, nodeS
   });
   const notificationSessionMatches = useLatestCallback(
     (site: SessionSite, identityKey: string, purpose: NotificationSessionAccess) => {
-      const now = readForegroundSessionSnapshot(site);
-      if (purpose === 'background-registration')
+      if (purpose === 'background-registration') {
+        const record = scope.readAccountSessionSnapshot(site);
         return (
           scope.isSourceIdentityReady(site) &&
-          !now.sessionTransitionPending &&
-          notificationCandidateCurrent(scope.readAccountSessionSnapshot(site), identityKey)
+          notificationCandidateCurrent(record, identityKey) &&
+          !session(site, scope.isSourceEnabled(site), record).sessionTransitionPending
         );
+      }
+      const now = readForegroundSessionSnapshot(site);
       if (!now.sourceEnabled || now.identityKey !== identityKey) return false;
       return (
         isConfirmedWritableSnapshot(now) ||

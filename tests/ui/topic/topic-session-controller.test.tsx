@@ -1407,9 +1407,9 @@ describe('topic query controller', () => {
       quotedReply: firstReply
     } satisfies Parameters<ReturnType<typeof useTopicController>['toggleReplyQuote']>[0];
     await act(async () => hook.result.current.controller.toggleReplyQuote(quote));
-    expect(Object.values(hook.result.current.session.state.expandedQuotes)).toEqual([true]);
+    expect(Object.values(hook.result.current.controller.expandedQuotes)).toEqual([true]);
     await act(async () => hook.result.current.controller.toggleReplyQuote(quote));
-    expect(Object.values(hook.result.current.session.state.expandedQuotes)).toEqual([false]);
+    expect(Object.values(hook.result.current.controller.expandedQuotes)).toEqual([false]);
   });
 
   it.each([

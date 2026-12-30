@@ -1,4 +1,4 @@
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import {
   createContext,
@@ -659,7 +659,7 @@ function TopicShareAttempt({
           ) : null}
           {!error && !shareError && !ready ? (
             <View pointerEvents="none" style={styles.statusOverlay}>
-              <ActivityIndicator accessible={false} size={15} color={theme.primary} />
+              <BusyIndicator accessible={false} size={15} color={theme.primary} />
               <Text accessibilityLiveRegion="polite" style={styles.status}>
                 {imageCount ? `加载图片 ${completed.size}/${imageCount}` : '生成预览中'}
               </Text>

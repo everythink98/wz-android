@@ -186,7 +186,7 @@ describe('topic quote reads', () => {
       active = true;
       await hook.rerender(undefined);
       expect(hook.result.current.controller.loadedQuotedReplies[key]).toBeDefined();
-      if (mode === 'manual') expect(hook.result.current.session.state.expandedQuotes[request.instanceKey]).toBe(true);
+      if (mode === 'manual') expect(hook.result.current.controller.expandedQuotes[request.instanceKey]).toBe(true);
       const previous = hook.result.current.controller.toggleTopicBodyQuote;
       active = false;
       await hook.rerender(undefined);
@@ -195,7 +195,7 @@ describe('topic quote reads', () => {
       active = true;
       await hook.rerender(undefined);
       await waitFor(() => expect(hook.result.current.controller.topicError).toBeTruthy());
-      expect(hook.result.current.session.state.expandedQuotes).toEqual({});
+      expect(hook.result.current.controller.expandedQuotes).toEqual({});
       expect(hook.result.current.controller.loadedQuotedReplies).toEqual({});
       await expect(load()).resolves.toBe('stale');
       expect(getReply).toHaveBeenCalledTimes(1);
@@ -361,7 +361,7 @@ describe('topic quote reads', () => {
       )
     );
     expect(getReply).toHaveBeenCalledTimes(1);
-    expect(hook.result.current.session.state.expandedQuotes[instanceKey]).toBeUndefined();
+    expect(hook.result.current.controller.expandedQuotes[instanceKey]).toBeUndefined();
     expect(notify).not.toHaveBeenCalled();
   });
 
@@ -374,7 +374,7 @@ describe('topic quote reads', () => {
     await waitFor(() => expect(getReply).toHaveBeenCalledTimes(1));
     await actAndWait(() => Promise.resolve());
 
-    expect(hook.result.current.session.state.expandedQuotes[instanceKey]).toBeUndefined();
+    expect(hook.result.current.controller.expandedQuotes[instanceKey]).toBeUndefined();
     expectNoCalls({ notify, requestReadVerification });
   });
 
@@ -413,7 +413,7 @@ describe('topic quote reads', () => {
       );
       await actAndWait(() => new Promise((resolve) => setTimeout(resolve, 0)));
       expect(getReply).toHaveBeenCalledTimes(expectedCalls);
-      expect(hook.result.current.session.state.expandedQuotes[quoteInstanceKey]).toBe(true);
+      expect(hook.result.current.controller.expandedQuotes[quoteInstanceKey]).toBe(true);
       expect(notify).not.toHaveBeenCalled();
     }
   );
@@ -583,7 +583,7 @@ describe('topic quote reads', () => {
     }
   });
 
-  it('restores the second occurrence of a quote when its read request is missing', async () => {
+  it('opens the second occurrence independently while another target is already open', async () => {
     const topic = siteTopic('linuxdo');
     const reference = { source: 'linuxdo' as const, topicId: '100', postNumber: 7 };
     const restored = { ...reference, postNumber: 9 };
@@ -606,11 +606,13 @@ describe('topic quote reads', () => {
     );
 
     await act(() =>
-      hook.result.current.session.commands.quotes.changeExpanded(replyQuotedPostInstanceKey(key, restored, 1), true)
+      hook.result.current.controller.toggleReplyQuote({ replyKey: key, reference: restored, occurrence: 1 })
     );
     await waitForState(() =>
       expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(restored)]).toBeDefined()
     );
+    expect(hook.result.current.controller.expandedQuotes[replyQuotedPostInstanceKey(key, restored, 1)]).toBe(true);
+    expect(hook.result.current.controller.expandedQuotes[replyQuotedPostInstanceKey(key, restored)]).toBeUndefined();
     expect(getReply.mock.calls.map(([request]) => request.floor)).toEqual([7, 9]);
   });
 
@@ -647,7 +649,7 @@ describe('topic quote reads', () => {
     await waitForState(() =>
       expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toEqual(quoted)
     );
-    expect(hook.result.current.session.state.expandedQuotes).toMatchObject({
+    expect(hook.result.current.controller.expandedQuotes).toMatchObject({
       [replyQuotedPostInstanceKey('comment:30', reference)]: true,
       [replyQuotedPostInstanceKey('comment:80', reference)]: true
     });
@@ -690,7 +692,7 @@ describe('topic quote reads', () => {
         floor: 1
       })
     );
-    expect(hook.result.current.session.state.expandedQuotes[replyQuotedPostInstanceKey('comment:22', reference)]).toBe(
+    expect(hook.result.current.controller.expandedQuotes[replyQuotedPostInstanceKey('comment:22', reference)]).toBe(
       true
     );
     expect(getReply).not.toHaveBeenCalled();
@@ -743,7 +745,7 @@ describe('topic quote reads', () => {
       expect(hook.result.current.controller.loadedQuotedReplies[quotedPostReferenceKey(reference)]).toEqual(quoted)
     );
     expect(
-      hook.result.current.session.state.expandedQuotes[replyQuotedPostInstanceKey(replyKey(quotingReply), reference)]
+      hook.result.current.controller.expandedQuotes[replyQuotedPostInstanceKey(replyKey(quotingReply), reference)]
     ).toBe(true);
     expect(onOpenTopic).toHaveBeenCalledWith(targetTopic);
     expect(getReply).toHaveBeenCalledTimes(1);
@@ -775,7 +777,7 @@ describe('topic quote reads', () => {
     await toggle();
     await waitFor(() => expect(notify).toHaveBeenCalledWith('引用读取失败'));
     await toggle();
-    expect(hook.result.current.session.state.expandedQuotes[quote.instanceKey]).toBeFalsy();
+    expect(hook.result.current.controller.expandedQuotes[quote.instanceKey]).toBeFalsy();
 
     focused = false;
     await act(() => hook.rerender(undefined));

@@ -2,5 +2,5 @@ context platform=android
 context device="${PROOF_DEVICE}"
 context timeout=45000
 context retries=0
-open com.wz.reader
+open com.wz.reader.probe
 wait text="touches=0" 30000

@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import MaskedView from '@react-native-masked-view/masked-view';
-import { LinearGradient } from 'expo-linear-gradient';
 import { Animated, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 import Reanimated, {
   cancelAnimation,
@@ -115,14 +114,13 @@ function SkeletonHighlight({ children, color }: { children: ReactNode; color: st
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
     >
-      <Reanimated.View style={[StyleSheet.absoluteFill, sweep]}>
-        <LinearGradient
-          style={StyleSheet.absoluteFill}
-          colors={[transparent, color, transparent]}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 0 }}
-        />
-      </Reanimated.View>
+      <Reanimated.View
+        style={[
+          StyleSheet.absoluteFill,
+          { backgroundImage: `linear-gradient(90deg, ${transparent}, ${color}, ${transparent})` },
+          sweep
+        ]}
+      />
     </MaskedView>
   );
 }

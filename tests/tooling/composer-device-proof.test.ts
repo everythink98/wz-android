@@ -974,7 +974,7 @@ describe('composer device evidence', () => {
     expect(() => composerSafeTop('')).toThrow('geometry unavailable');
   });
   const windowInsets = (visible: boolean) =>
-    `mCurrentFocus=Window{fixture u0 com.wz.reader/com.wz.reader.MainActivity}
+    `mCurrentFocus=Window{fixture u0 com.wz.reader.probe/com.wz.reader.MainActivity}
     mDisplayFrame=Rect(0, 0 - 1080, 2400)
     InsetsSource id=3 type=ime frame=[0,1517][1080,2400] visible=${visible}
     InsetsSource id=4 type=navigationBars frame=[0,2337][1080,2400] visible=true`;

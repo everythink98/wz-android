@@ -19,7 +19,7 @@ import { verifyTopicDraftAttachments } from '@/platform/media/topicDraftAttachme
 import { errorMessage } from '@/platform/network/errors';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { isUnresolvedSubmission, restoredSubmission } from '@/domain/forum/topicDraftState';
 import type { TopicDraftBodySource } from './useTopicDraftPersistence';
 
@@ -92,7 +92,7 @@ export function useTopicDraftHydration(input: {
     [source, identityKey, target, editTopicId]
   );
   const keyRef = useCommittedRef(key);
-  const [snapshot, current, publish] = useDraftState<State>(() => ({ phase: 'waiting', key: '', request: {} }));
+  const [snapshot, current, publish] = useImmediateState<State>(() => ({ phase: 'waiting', key: '', request: {} }));
   const request = snapshot.request;
   const resumeVerifiedEdit = (context: TopicEditContext) => {
     const state = current.current;

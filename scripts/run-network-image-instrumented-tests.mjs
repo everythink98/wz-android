@@ -1,3 +1,10 @@
+import {
+  hostPackage as proofPackage,
+  proofTestPackage,
+  readProofAvd,
+  selectConnectedProofDevice
+} from './isolated-proof-avd.mjs';
+import { proofManifest } from './device-proof-build.mjs';
 import { runProofCleanup } from './proof-cleanup.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -6,7 +13,6 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installDeviceApk, readIsolatedDeviceApk } from './device-apk-install.mjs';
-import { readProofAvd, selectConnectedProofDevice } from './isolated-proof-avd.mjs';
 import {
   androidInstrumentationCases,
   selectedAndroidInstrumentationCases,
@@ -84,7 +90,7 @@ function runInstrumentation(classes, args, timeout) {
       '-e',
       'class',
       classes,
-      'com.wz.reader.test/androidx.test.runner.AndroidJUnitRunner'
+      `${proofTestPackage}/androidx.test.runner.AndroidJUnitRunner`
     ],
     timeout
   );
@@ -128,9 +134,9 @@ const fixture = mkdtempSync(path.join(scratchRoot, 'network-image-test-'));
 try {
   const buildDir = path.join(fixture, 'build');
   const packages = [
-    { pkg: 'com.wz.reader', apk: path.join(buildDir, 'outputs/apk/release/app-release.apk') },
+    { pkg: proofPackage, apk: path.join(buildDir, 'outputs/apk/release/app-release.apk') },
     {
-      pkg: 'com.wz.reader.test',
+      pkg: proofTestPackage,
       apk: path.join(buildDir, 'outputs/apk/androidTest/release/app-release-androidTest.apk')
     }
   ].map((artifact) => ({ ...artifact, expected: readIsolatedDeviceApk(adb, artifact.pkg) }));
@@ -146,12 +152,11 @@ try {
   );
   writeFileSync(
     path.join(fixture, 'AndroidManifest.xml'),
-    '<manifest xmlns:android="http://schemas.android.com/apk/res/android">' +
-      '<application android:networkSecurityConfig="@xml/image_runtime_test_network_config">' +
-      (platformProof
-        ? '<activity android:name="com.wz.reader.MainActivity"><intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="wzreviewproof"/></intent-filter></activity>'
-        : '') +
-      '</application></manifest>'
+    proofManifest({
+      networkConfig: registrySettlement ? '' : 'image_runtime_test_network_config',
+      scheme: platformProof ? 'wzreviewproof' : '',
+      debuggable: false
+    })
   );
   // Only this invocation overlays the local fixture; app.json and production manifests stay unchanged.
   const relativeFixture = path.relative(android, fixture).replaceAll('\\', '/').replaceAll("'", "\\'");
@@ -175,9 +180,12 @@ ${
     def config = p.extensions.getByName('android')
     config.testBuildType = 'release'
     p.extensions.getByName('androidComponents').finalizeDsl { dsl ->
+      dsl.defaultConfig.applicationId = '${proofPackage}'
+      dsl.defaultConfig.testApplicationId = '${proofTestPackage}'
       dsl.defaultConfig.buildConfigField('String', 'DIAGNOSTIC_BUILD_ID', '"${proofBuildId}"')
     }
     def fixture = new File(p.rootDir, '${relativeFixture}')
+    config.sourceSets.getByName('release').manifest.srcFile(new File(fixture, 'AndroidManifest.xml'))
 ${
   registrySettlement
     ? `
@@ -186,7 +194,6 @@ ${
     config.sourceSets.getByName('androidTest').java.srcDir(new File(registry, 'androidTest'))
 `
     : `
-    config.sourceSets.getByName('release').manifest.srcFile(new File(fixture, 'AndroidManifest.xml'))
     config.sourceSets.getByName('release').res.srcDir(new File(fixture, 'res'))
     p.afterEvaluate { p.extensions.getByName('react').entryFile.set(new File(p.rootDir.parentFile, '${platformProof ? 'dev/review-remediation-proof/index.tsx' : topicShare ? 'dev/topic-share-capture-proof/index.tsx' : 'dev/image-runtime-proof/index.tsx'}')) }
 `
@@ -218,12 +225,12 @@ ${
     installDeviceApk({ adb, ...artifact, allowNew: true });
   }
   if (platformExports) {
-    const packageState = adb('shell', 'dumpsys', 'package', 'com.wz.reader');
+    const packageState = adb('shell', 'dumpsys', 'package', proofPackage);
     imagePermissionPolicy = /android\.permission\.READ_MEDIA_IMAGES: granted=true/.test(packageState)
       ? 'unchanged'
       : 'revoke-required';
     if (imagePermissionPolicy === 'revoke-required')
-      adb('shell', 'pm', 'grant', 'com.wz.reader', 'android.permission.READ_MEDIA_IMAGES');
+      adb('shell', 'pm', 'grant', proofPackage, 'android.permission.READ_MEDIA_IMAGES');
   }
   const primaryClasses = topicShare
     ? 'com.wz.reader.TopicShareCaptureInstrumentedTest'
@@ -258,7 +265,7 @@ ${
       'com.wz.reader.PlatformExportInstrumentedTest#safRoundTripCancellationRecreationAndDelayedSharingUseRealExpoBridges'
     );
   for (const classes of batches) {
-    if (platformExports || hardwarePressure) adb('shell', 'am', 'force-stop', 'com.wz.reader');
+    if (platformExports || hardwarePressure) adb('shell', 'am', 'force-stop', proofPackage);
     runInstrumentation(
       classes,
       ['-e', 'proofBuildId', proofBuildId],
@@ -269,7 +276,7 @@ ${
     const webViewFailures = [];
     for (const [argument, value, method] of cookieStages) {
       // These stages must run in separate processes against the same synthetic origin.
-      adb('shell', 'am', 'force-stop', 'com.wz.reader');
+      adb('shell', 'am', 'force-stop', proofPackage);
       try {
         runInstrumentation(`${cookieClass}#${method}`, ['-e', argument, value], 60_000);
       } catch (error) {
@@ -280,7 +287,7 @@ ${
     if (webViewFailures.length)
       throw new AggregateError(webViewFailures, 'WebView cookie restart instrumentation failed');
     // Isolate real decode pressure from the identity owner's late-registered decoder and cached Glide LoadPaths.
-    adb('shell', 'am', 'force-stop', 'com.wz.reader');
+    adb('shell', 'am', 'force-stop', proofPackage);
     runInstrumentation('com.wz.reader.NetworkImagePressureInstrumentedTest', [], 180_000);
   }
 } catch (error) {
@@ -290,7 +297,7 @@ ${
   runProofCleanup(businessFailure, 'Image proof and cleanup failed', [
     () => {
       if (imagePermissionPolicy === 'revoke-required')
-        adb('shell', 'pm', 'revoke', 'com.wz.reader', 'android.permission.READ_MEDIA_IMAGES');
+        adb('shell', 'pm', 'revoke', proofPackage, 'android.permission.READ_MEDIA_IMAGES');
     },
     () => {
       if (path.dirname(path.resolve(fixture)) !== path.resolve(scratchRoot))

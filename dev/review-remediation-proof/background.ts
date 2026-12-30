@@ -108,7 +108,7 @@ TaskManager.defineTask(taskName, async () => {
   const states = [AppState.currentState];
   const subscription = AppState.addEventListener('change', (state) => states.push(state));
   try {
-    await assertProofStorageBindings(config.token);
+    assertProofStorageBindings(config.token);
     check((await AsyncStorage.getItem('reader-storage-proof-owner')) === 'isolated', 'Unowned device');
     check(config.mode === 'success' || config.mode === 'deadline', 'Invalid mode');
     check(Number.isSafeInteger(config.run) && config.run > 0, 'Invalid periodic run sequence');
@@ -167,7 +167,7 @@ TaskManager.defineTask(taskName, async () => {
 });
 
 export async function prepareBackgroundProof(mode: 'success' | 'deadline' | 'cleanup', token: string) {
-  await assertProofStorageBindings(token);
+  assertProofStorageBindings(token);
   check((await AsyncStorage.getItem('reader-storage-proof-owner')) === 'isolated', 'Unowned device');
   if (mode === 'cleanup') {
     await BackgroundTask.unregisterTaskAsync(taskName);

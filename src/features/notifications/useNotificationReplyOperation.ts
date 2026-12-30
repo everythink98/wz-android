@@ -1,3 +1,4 @@
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { useLayoutEffect, useState } from 'react';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import type { prepareForumReplySubmission } from '@/forum/forumReplySubmission';
@@ -25,20 +26,15 @@ type Operation =
       visit: ScopedVisit;
     };
 
-function createReplyOperation(publish: (next: Operation) => void) {
-  let operation: Operation = { phase: 'idle' };
-  const commit = (next: Operation) => {
-    operation = next;
-    publish(next);
-  };
+function createReplyOperation(active: { readonly current: Operation }, commit: (next: Operation) => void) {
   const owns = (controller: AbortController) =>
-    'controller' in operation &&
-    operation.controller === controller &&
+    'controller' in active.current &&
+    active.current.controller === controller &&
     !controller.signal.aborted &&
-    operation.visit.isCurrent();
+    active.current.visit.isCurrent();
   const cancelConfirmation = () => {
-    if (operation.phase !== 'confirming') return;
-    const { request } = operation;
+    if (active.current.phase !== 'confirming') return;
+    const { request } = active.current;
     commit({ phase: 'idle' });
     request.controller.abort();
     request.resolve();
@@ -46,9 +42,9 @@ function createReplyOperation(publish: (next: Operation) => void) {
   return {
     owns,
     cancelConfirmation,
-    hasOperation: () => operation.phase !== 'idle',
+    hasOperation: () => active.current.phase !== 'idle',
     beginSend(visit: ScopedVisit, submission: Submission, approval?: 'retry-confirmed') {
-      if (operation.phase !== 'idle' || !visit.isCurrent()) return null;
+      if (active.current.phase !== 'idle' || !visit.isCurrent()) return null;
       const attempt = submission.begin(approval);
       if (!attempt) return null;
       const controller = new AbortController();
@@ -56,39 +52,39 @@ function createReplyOperation(publish: (next: Operation) => void) {
       return { controller, ...attempt };
     },
     beginUpload(visit: ScopedVisit) {
-      if (operation.phase !== 'idle' || !visit.isCurrent()) return null;
+      if (active.current.phase !== 'idle' || !visit.isCurrent()) return null;
       const controller = new AbortController();
       commit({ phase: 'uploading', controller, visit });
       return controller;
     },
     reportUploadProgress(controller: AbortController, progress: UploadProgressEvent) {
-      if (operation.phase === 'uploading' && owns(controller)) commit({ ...operation, progress });
+      if (active.current.phase === 'uploading' && owns(controller)) commit({ ...active.current, progress });
     },
     confirmed(controller: AbortController) {
-      if (operation.phase === 'sending' && owns(controller))
-        commit({ phase: 'confirmed', controller, visit: operation.visit });
+      if (active.current.phase === 'sending' && owns(controller))
+        commit({ phase: 'confirmed', controller, visit: active.current.visit });
     },
     finish(controller: AbortController) {
-      if ('controller' in operation && operation.controller === controller) commit({ phase: 'idle' });
+      if ('controller' in active.current && active.current.controller === controller) commit({ phase: 'idle' });
     },
     cancelChangedDraft(content: string) {
-      if (operation.phase === 'confirming' && operation.request.content !== content) cancelConfirmation();
+      if (active.current.phase === 'confirming' && active.current.request.content !== content) cancelConfirmation();
     },
     beginConfirmation(visit: ScopedVisit, content: string) {
-      if (operation.phase !== 'idle' || !visit.isCurrent()) return null;
+      if (active.current.phase !== 'idle' || !visit.isCurrent()) return null;
       const request = { content, visit, controller: new AbortController(), ...Promise.withResolvers<void>() };
       commit({ phase: 'confirming', request });
       return request;
     },
     consumeConfirmation(request: Confirmation) {
-      if (operation.phase !== 'confirming' || operation.request !== request) return false;
+      if (active.current.phase !== 'confirming' || active.current.request !== request) return false;
       commit({ phase: 'idle' });
       if (request.visit.isCurrent()) return true;
       request.resolve();
       return false;
     },
     cancel(phase?: 'sending' | 'uploading') {
-      const current = operation;
+      const current = active.current;
       if (phase && phase !== current.phase) return;
       if (current.phase === 'confirming') return cancelConfirmation();
       if (current.phase === 'idle') return;
@@ -102,8 +98,8 @@ function createReplyOperation(publish: (next: Operation) => void) {
 
 export function useNotificationReplyOperation(scope: string | null) {
   const visit = useScopedVisit(scope);
-  const [snapshot, publish] = useState<Operation>({ phase: 'idle' });
-  const [reply] = useState(() => createReplyOperation(publish));
+  const [snapshot, active, publish] = useImmediateState<Operation>({ phase: 'idle' });
+  const [reply] = useState(() => createReplyOperation(active, publish));
   useLayoutEffect(() => () => reply.cancel(), [reply, visit]);
   return {
     visit,

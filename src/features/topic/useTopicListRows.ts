@@ -156,11 +156,12 @@ export function useTopicListRows({
   fontScale: number;
   highlightColor: string;
 }) {
-  const { selectedTopic, expandedQuotes, debouncedCommentQuery: replyHighlightQuery, replyFilter } = state;
+  const { selectedTopic, debouncedCommentQuery: replyHighlightQuery, replyFilter } = state;
   const {
     topicReplies: sourceReplies,
     loadedQuotedReplies,
     loadingQuotedFloors,
+    expandedQuotes,
     replyRowsPartial,
     replyNextCursor,
     repliesLoading,

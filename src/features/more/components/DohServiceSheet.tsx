@@ -1,6 +1,6 @@
 import { Keyboard, Pressable, ScrollView, Text, View } from 'react-native';
 import { ArrowLeft, Info, Plus, SlidersHorizontal } from 'lucide-react-native';
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
 import {
   customDohServices,
@@ -246,7 +246,7 @@ function DohComparison({
   return (
     <View style={styles.dohTest} accessibilityLiveRegion="polite">
       <View style={styles.dohResult}>
-        {measuring && <ActivityIndicator size={16} color={theme.accent} accessible={false} />}
+        {measuring && <BusyIndicator size={16} color={theme.accent} accessible={false} />}
         <Text style={[styles.title, styles.rowCopy]}>
           {recommendation
             ? `组合复测 · ${recommendation.connectedSites}/${sourceValues.length} 站有响应`

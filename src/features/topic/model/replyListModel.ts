@@ -10,7 +10,12 @@ import {
   type CompiledForumContent,
   type CompiledForumContentRow
 } from '@/domain/forum/topicContentSplit';
-import { quotedPostsForSource, replyForQuotedPost, replyQuotedPostInstanceKey } from '@/domain/forum/quotedPosts';
+import {
+  quotedPostReferenceKey,
+  quotedPostsForSource,
+  replyForQuotedPost,
+  replyQuotedPostInstanceKey
+} from '@/domain/forum/quotedPosts';
 import { stableTextHash } from './contentIdentity';
 
 type ReplyQuoteContent = Exclude<CompiledForumContentRow, { type: 'quote' }>;
@@ -62,6 +67,21 @@ export type ReplyQuoteState = {
   loadingQuotedFloors: Record<string, boolean>;
   repliesByFloor: Map<number, Reply>;
 };
+
+// 同一楼层共用请求，展开意图属于每一处摘录。只预取作者时不占用展开按钮。
+export function quoteSummary(
+  instanceKey: string,
+  reference: QuotedPostReference,
+  { expandedQuotes, loadedQuotedReplies, loadingQuotedFloors, repliesByFloor }: ReplyQuoteState,
+  source: Source | undefined,
+  topicId: string | undefined
+) {
+  const expanded = Boolean(expandedQuotes[instanceKey]);
+  const quotedReply = replyForQuotedPost(reference, source, topicId, repliesByFloor, loadedQuotedReplies);
+  const loading =
+    expanded && !quotedReply?.preparedContent && Boolean(loadingQuotedFloors[quotedPostReferenceKey(reference)]);
+  return { expanded, quotedReply, loading };
+}
 
 export const getReplyKey = replyKey;
 
@@ -307,10 +327,14 @@ type ReplyListOptions = ReplyQuoteState & {
 };
 
 function appendQuoteRows(rows: ReplyRow[], reply: Reply, { key, quote }: QuoteSlot, options: ReplyListOptions) {
-  const { source, topicId, expandedQuotes, loadingQuotedFloors, repliesByFloor, loadedQuotedReplies } = options;
   const replyFloor = reply.floor ?? 0;
-  const expanded = Boolean(expandedQuotes[key]);
-  const quotedReply = replyForQuotedPost(quote.reference, source, topicId, repliesByFloor, loadedQuotedReplies);
+  const { expanded, quotedReply, loading } = quoteSummary(
+    key,
+    quote.reference,
+    options,
+    options.source,
+    options.topicId
+  );
   const entry =
     expanded && quotedReply?.preparedContent ? quotedPostContent(quotedReply, quote.reference.source) : undefined;
   rows.push({
@@ -321,7 +345,7 @@ function appendQuoteRows(rows: ReplyRow[], reply: Reply, { key, quote }: QuoteSl
     quote,
     quotedReply,
     expanded,
-    loading: Boolean(loadingQuotedFloors[key]),
+    loading,
     hasContent: Boolean(entry?.rows.length)
   });
   if (!entry) return;

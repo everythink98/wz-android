@@ -974,27 +974,13 @@ describe('diagnostic file store', () => {
     expect(boundary.shared.at(-1)!.content).toContain('"sequence":2');
   });
 
-  it('preserves an availability failure when deleting its unshared file also fails', async () => {
-    const Sharing = await import('expo-sharing');
-    const available = vi.mocked(Sharing.isAvailableAsync);
-    const originalAvailable = available.getMockImplementation();
-    const deletion = vi.spyOn(File.prototype, 'delete');
+  it('does not write a diagnostic copy when the availability check fails', async () => {
+    const sharing = await import('expo-sharing');
     const failure = new Error('availability failed');
-    available.mockRejectedValueOnce(failure);
-    boundary.failDeletes = true;
-    try {
-      await expect(exportDiagnosticLog(metadata)).rejects.toBe(failure);
-      const files = [...boundary.files.keys()].filter((uri) => uri.endsWith('.txt'));
-      expect(files).toHaveLength(1);
-      expect(deletion).toHaveBeenCalledTimes(1);
-      expect(deletion).toHaveBeenCalledWith();
-      expect(boundary.shared).toHaveLength(0);
-    } finally {
-      available.mockReset();
-      if (originalAvailable) available.mockImplementation(originalAvailable);
-      deletion.mockRestore();
-      boundary.failDeletes = false;
-    }
+    vi.mocked(sharing.isAvailableAsync).mockRejectedValueOnce(failure);
+    await expect(exportDiagnosticLog(metadata)).rejects.toBe(failure);
+    expect([...boundary.files.keys()].filter((uri) => uri.endsWith('.txt'))).toHaveLength(0);
+    expect(boundary.shared).toHaveLength(0);
   });
 
   it('keeps secrets, ids, content, URLs and paths out of the final exported file', async () => {

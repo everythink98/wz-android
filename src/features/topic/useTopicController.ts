@@ -130,7 +130,7 @@ export function useTopicController(input: TopicAccess) {
     publish.restricted(error.topic);
     return true;
   }
-  const quotes = useTopicQuotes(visit, admission.owner, readable ? detail : null, topicReplies, restrictCurrentTopic);
+  const quotes = useTopicQuotes(visit, admission.owner, readable ? detail : null, restrictCurrentTopic);
   useTopicExtras(
     readGateway,
     window.view,

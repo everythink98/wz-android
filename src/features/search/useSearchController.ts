@@ -97,8 +97,9 @@ function restrict(search: Search, enabled: readonly Source[], yaohuo?: ForumRead
   return { ...search, run: sites.length ? { ...run, sites } : null };
 }
 
-function isPublic(plan: ForumReadPlan) {
-  return isExternalForumSearchSource(plan.source) && (plan.state === 'blocked' || plan.lane !== 'authenticated');
+function externalSearchSource(plan: ForumReadPlan): ExternalForumSearchSource | undefined {
+  if (isExternalForumSearchSource(plan.source) && (plan.state === 'blocked' || plan.lane !== 'authenticated'))
+    return plan.source;
 }
 
 class SearchFailure extends Error {
@@ -277,13 +278,13 @@ export function useSearchController(options: Options) {
   const plans = enabled.map((site) => readGateway.getReadPlan(site, 'search'));
   const yaohuo = plans.find((plan) => plan.source === 'yaohuo');
   const blocked = yaohuo && yaohuoReadBlock(yaohuo);
-  const canRead = (plan: ForumReadPlan) => !isPublic(plan) && !(plan.source === 'yaohuo' && blocked);
+  const canRead = (plan: ForumReadPlan) => !externalSearchSource(plan) && !(plan.source === 'yaohuo' && blocked);
   const draft = restrict(input, enabled, yaohuo);
   if (input !== draft) setInput(draft);
   const { query, source, filters, run } = draft;
   const current = useCommittedRef(draft);
   const selected = (site: Source) => plans.find((p) => p.source === site)!;
-  const externalSearchSources = plans.filter(isPublic).map((p) => p.source as ExternalForumSearchSource);
+  const externalSearchSources = plans.map(externalSearchSource).filter((source) => source !== undefined);
   const audience = plans.filter(
     (plan) => (source === 'all' || source === plan.source) && run?.sites.includes(plan.source)
   );
@@ -382,10 +383,11 @@ export function useSearchController(options: Options) {
         authNotice: authNoticeForSourceError(blocked) ?? undefined
       };
     }
-    if (isExternalForumSearchSource(site) && isPublic(plan))
+    const external = externalSearchSource(plan);
+    if (external)
       return {
         ...base(site),
-        externalSearchUrl: buildExternalForumSearchUrl(site, submitted!.query),
+        externalSearchUrl: buildExternalForumSearchUrl(external, submitted!.query),
         authNotice: authNoticeForSource(site, sessionViewModels) ?? undefined
       };
     if (direct)
@@ -513,8 +515,9 @@ export function useSearchController(options: Options) {
     }
     const entry = select(next, 'submit');
     history.addRecentSearch(next.query);
-    if (next.source !== 'all' && isExternalForumSearchSource(next.source) && isPublic(selected(next.source))) {
-      await onOpenExternalSearch?.(buildExternalForumSearchUrl(next.source, next.query));
+    const external = externalSearchSources.find((site) => site === next.source);
+    if (external) {
+      await onOpenExternalSearch?.(buildExternalForumSearchUrl(external, next.query));
       return 'completed';
     }
     if (directEnabled && !entry.run.restartCached) {

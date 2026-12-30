@@ -1,4 +1,4 @@
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { AppWebView } from '@/ui/AppWebView';
@@ -192,7 +192,7 @@ function ForumVideoStickerDocument({
       />
       {status === 'loading' ? (
         <View style={embedStyles.stickerVideoLoading}>
-          <ActivityIndicator color={loadingColor} size="small" />
+          <BusyIndicator color={loadingColor} />
         </View>
       ) : null}
     </>

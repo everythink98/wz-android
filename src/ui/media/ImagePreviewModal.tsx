@@ -1,4 +1,4 @@
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import { createListenerSet } from '@/domain/shared/listenerSet';
@@ -1913,7 +1913,7 @@ function PreviewPage({
       ) : null}
       {active && status === 'loading' && !suppressLoadingOverlay ? (
         <View accessibilityLiveRegion="polite" pointerEvents="none" style={styles.imagePreviewState}>
-          <ActivityIndicator color={theme.onOverlay} />
+          <BusyIndicator color={theme.onOverlay} />
           <Text style={styles.imagePreviewStateText}>图片加载中...</Text>
         </View>
       ) : null}

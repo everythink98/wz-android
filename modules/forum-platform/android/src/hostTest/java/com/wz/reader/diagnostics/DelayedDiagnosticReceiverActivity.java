@@ -70,7 +70,7 @@ public class DelayedDiagnosticReceiverActivity extends Activity {
         result = "READ_FAILED\n" + error.getClass().getSimpleName() + ":" + error.getMessage();
       }
       sendBroadcast(new Intent("com.wz.reader.PLATFORM_DIAGNOSTIC_RECEIVED")
-        .setPackage("com.wz.reader").putExtra("result", result));
+        .setPackage("com.wz.reader.probe.host").putExtra("result", result));
       stopSelf(startId);
     }
 

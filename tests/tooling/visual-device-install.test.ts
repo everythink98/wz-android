@@ -52,7 +52,7 @@ async function runVisualFixture(installation?: { uid: string; firstInstallTime: 
   vi.doMock('../../scripts/review-proof-checkpoint.mjs', () => ({
     proofDeviceForSerial: () => {
       if (!installation) writeFileSync(apk, 'different gallery with the same signer');
-      return { adb, package: 'com.wz.reader', avd: 'fixture', identity: () => installation ?? {} };
+      return { adb, package: 'com.wz.reader.probe', avd: 'fixture', identity: () => installation ?? {} };
     },
     withProofCheckpoint: async ({ prepare, run }: { prepare: () => unknown; run: () => unknown }) => {
       if (installation) return { result: { frames: [{ name: 'fixture.png' }] }, checkpoint: { phase: 'restored' } };

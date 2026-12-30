@@ -166,7 +166,7 @@ function BrowserProbe({
 }
 
 async function execute(token: string, mount: (node: ReactNode) => void, status: (text: string) => void) {
-  await assertProofStorageBindings(token);
+  assertProofStorageBindings(token);
   check((await AsyncStorage.getItem('reader-storage-proof-owner')) === 'isolated', 'Refusing unowned device storage');
   const environment = await acquireReviewProofEnvironment(
     () => AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY),

@@ -1,3 +1,4 @@
+import { proofActivity, proofPackage as pkg, readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { checkAndroidArtifact } from './android-artifact.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
@@ -10,10 +11,8 @@ import { parseArgs } from 'node:util';
 import pngjs from 'pngjs';
 import { parseAndroidVersionCode, parseInstalledBaseApkPath, parseRetainedInstallation } from './adb-runtime.mjs';
 import { runAgentDevice } from './agent-device-runtime.mjs';
-import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { inspectMediaPressureClip, recordMediaPressureEntry } from './media-pressure-clip.mjs';
 
-const pkg = 'com.wz.reader';
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const check = (value, message) => {
   if (!value) throw new Error(message);
@@ -410,7 +409,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     safeToDrive = true;
     evidence('000-before');
     const url = `wzmediapressure://run?token=${token}&rounds=${rounds}&minSeconds=180&externalEvery=${externalEvery}`;
-    shell('am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', `'${url}'`, '-n', `${pkg}/.MainActivity`);
+    shell('am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', `'${url}'`, '-n', proofActivity);
     let previous = '';
     let sampled = false;
     let backgroundStarted;
@@ -486,7 +485,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
         } else if (receipt.phase === 'await-foreground') {
           backgroundStarted = Date.now();
           await delay(2_500);
-          shell('am', 'start', '-W', '-n', `${pkg}/.MainActivity`);
+          shell('am', 'start', '-W', '-n', proofActivity);
           appendFileSync(
             path.join(output, 'actions.jsonl'),
             JSON.stringify({ phase: 'foreground-return', heldMs: Date.now() - backgroundStarted }) + '\n'

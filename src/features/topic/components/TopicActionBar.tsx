@@ -1,4 +1,4 @@
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import type { TopicStyles } from '../styles';
 import { Pressable, Text, View, type GestureResponderEvent } from 'react-native';
 import type { ReactNode } from 'react';
@@ -105,7 +105,7 @@ export function DetailActionButton({
     >
       <View style={[styles.detailActionIconSlot, compact && styles.replyCompactActionIconSlot]}>
         {pending ? (
-          <ActivityIndicator accessible={false} size={resolvedIconSize} color={color} />
+          <BusyIndicator accessible={false} size={resolvedIconSize} color={color} />
         ) : iconContent ? (
           iconContent
         ) : (

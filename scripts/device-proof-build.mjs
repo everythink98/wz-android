@@ -1,3 +1,4 @@
+import { proofPackage } from './isolated-proof-avd.mjs';
 import { execFileSync } from 'node:child_process';
 import { androidInputs, checkoutIdentity, finishAndroidBuild, generateAndroidAssets } from './android-artifact.mjs';
 import { randomUUID } from 'node:crypto';
@@ -9,9 +10,22 @@ export const offlineEntry = 'dev/e2e/index.tsx';
 export const offlinePackage = 'com.wz.reader.e2e';
 
 // Keep the Android namespace (native classes) but never claim the reader's login callbacks.
-const offlineManifest = `<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
-  <uses-permission android:name="android.permission.INTERNET" tools:node="remove"/>
-  <application android:label="阅坛离线验收" android:allowBackup="false" tools:replace="android:label,android:allowBackup">
+export function proofManifest({
+  offline = false,
+  scheme = '',
+  javaFault = false,
+  networkConfig = '',
+  debuggable = true
+} = {}) {
+  if (scheme && !/^[a-z][a-z0-9.+-]*$/u.test(scheme)) throw new Error('Invalid proof scheme');
+  const label = offline ? '阅坛离线验收' : '阅坛专项验收';
+  const debug = !offline && debuggable;
+  return `<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+  ${offline ? '<uses-permission android:name="android.permission.INTERNET" tools:node="remove"/>' : ''}
+  <application android:label="${label}" android:allowBackup="false" tools:replace="android:label,android:allowBackup${debug ? ',android:debuggable' : ''}"
+    ${debug ? 'android:debuggable="true" tools:ignore="HardcodedDebugMode"' : ''}
+    ${networkConfig ? `android:networkSecurityConfig="@xml/${networkConfig}"` : ''}>
+    ${javaFault ? '<activity android:name="com.wz.reader.DiagnosticsProofFaultActivity" android:exported="true"/>' : ''}
     <activity android:name="com.wz.reader.MainActivity" tools:node="replace" android:exported="true"
       android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|assetsPaths"
       android:launchMode="singleTask" android:windowSoftInputMode="adjustResize"
@@ -20,9 +34,20 @@ const offlineManifest = `<manifest xmlns:android="http://schemas.android.com/apk
         <action android:name="android.intent.action.MAIN"/>
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
+      ${
+        scheme
+          ? `<intent-filter>
+        <action android:name="android.intent.action.VIEW"/>
+        <category android:name="android.intent.category.DEFAULT"/>
+        <category android:name="android.intent.category.BROWSABLE"/>
+        <data android:scheme="${scheme}"/>
+      </intent-filter>`
+          : ''
+      }
     </activity>
   </application>
 </manifest>`;
+}
 
 export function deviceProofFixture(
   android,
@@ -34,14 +59,8 @@ export function deviceProofFixture(
   const offline = entryFile === offlineEntry;
   if (offline && (javaFault || allowLoopbackCleartext || scheme))
     throw new Error('Offline tests cannot register external entry points or network access');
-  const privateStorage = [
-    'dev/reader-storage-proof/index.tsx',
-    'dev/review-remediation-proof/index.tsx',
-    'dev/visual-gallery/index.ts'
-  ].includes(entryFile);
   return {
     buildId,
-    privateStorage,
     networkSecurityConfig: allowLoopbackCleartext
       ? '<?xml version="1.0" encoding="utf-8"?>\n' +
         '<network-security-config>\n' +
@@ -57,20 +76,12 @@ export function deviceProofFixture(
         '  </domain-config>\n' +
         '</network-security-config>\n'
       : undefined,
-    manifest: offline
-      ? offlineManifest
-      : '<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">' +
-        '<application android:debuggable="true" tools:replace="android:debuggable" tools:ignore="HardcodedDebugMode"' +
-        (allowLoopbackCleartext ? ' android:networkSecurityConfig="@xml/wz_loopback_proof_network_security"' : '') +
-        '>' +
-        (privateStorage ? '<meta-data android:name="com.wz.reader.PRIVATE_STORAGE_PROOF" android:value="true"/>' : '') +
-        (javaFault
-          ? '<activity android:name="com.wz.reader.DiagnosticsProofFaultActivity" android:exported="true"/>'
-          : '') +
-        '<activity android:name="com.wz.reader.MainActivity"><intent-filter>' +
-        '<action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/>' +
-        `<category android:name="android.intent.category.BROWSABLE"/><data android:scheme="${scheme}"/>` +
-        '</intent-filter></activity></application></manifest>',
+    manifest: proofManifest({
+      offline,
+      scheme,
+      javaFault,
+      networkConfig: allowLoopbackCleartext ? 'wz_loopback_proof_network_security' : ''
+    }),
     java: javaFault
       ? `package com.wz.reader;
 public final class DiagnosticsProofFaultActivity extends android.app.Activity {
@@ -84,7 +95,7 @@ public final class DiagnosticsProofFaultActivity extends android.app.Activity {
     init: `beforeProject { p ->
   p.plugins.withId('com.android.application') {
     def config = p.extensions.getByName('android')
-${offline ? `    p.extensions.getByName('androidComponents').finalizeDsl { it.defaultConfig.applicationId = '${offlinePackage}' }` : ''}
+    p.extensions.getByName('androidComponents').finalizeDsl { it.defaultConfig.applicationId = '${offline ? offlinePackage : proofPackage}' }
     def fixture = new File(p.rootDir, '${relative}')
     config.sourceSets.getByName('release').manifest.srcFile(new File(fixture, 'AndroidManifest.xml'))
     config.sourceSets.getByName('release').java.srcDir(new File(fixture, 'java'))
@@ -141,12 +152,7 @@ export function buildDeviceProof(root, { name, entryFile, scheme, allowLoopbackC
       ],
       {
         cwd: android,
-        env: {
-          ...env,
-          ...(config.privateStorage
-            ? { EXPO_OVERRIDE_METRO_CONFIG: path.join(root, 'dev/reader-storage-proof/metro.config.cjs') }
-            : {})
-        },
+        env,
         stdio: 'inherit',
         windowsHide: true
       }

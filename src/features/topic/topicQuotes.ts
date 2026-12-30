@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import { useQueries, useQueryClient, type Query, type QueryFunctionContext } from '@tanstack/react-query';
 import type { QuotedPostReference, Reply, TopicDetail } from '@/domain/forum/models';
 import {
-  quotedPostReferenceKey,
   replyQuotedPostInstanceKey,
   topicOpeningPostAsReply,
   type ToggleReplyQuoteOptions,
@@ -26,42 +25,31 @@ export function useTopicQuotes(
   visit: Visit,
   scope: string,
   detail: TopicDetail | null,
-  replies: Reply[],
   restrictCurrentTopic: (error: RestrictedTopicError) => boolean
 ) {
   const client = useQueryClient();
   const {
-    input: { readGateway, topicSession, focused },
+    input: { readGateway, focused },
     permits,
     failure
   } = visit;
-  const { quotes } = topicSession.commands;
   const [selection, select] = useState(() => emptyQuotes(scope));
   const [handled] = useState(() => new WeakMap<Query, number>());
-  const expanded = useLatestCallback(
-    (key: string, request: QuoteRequest) =>
-      !!topicSession.state.expandedQuotes[key] && selection.requests[key] === request
-  );
+  const expanded = useLatestCallback((key: string, request: QuoteRequest) => selection.requests[key] === request);
   const current = scope === selection.scope;
-  useEffect(() => {
-    if (current) return;
-    select(emptyQuotes(scope));
-    quotes.clear();
-  }, [scope, current, quotes]);
+  if (!current) select(emptyQuotes(scope));
   const visibleVisit = useScopedVisit(focused && detail ? scope : null);
   const allowed = () => current && visibleVisit.isCurrent() && permits(visit.access.reply);
+  const expandedQuotes = useMemo(() => {
+    const expanded: Record<string, boolean> = {};
+    for (const [key, request] of Object.entries(selection.requests)) {
+      if (request.state !== 'accepted-answer') expanded[key] = request.state === 'expanded';
+    }
+    return expanded;
+  }, [selection.requests]);
   const planned = useMemo(
-    () =>
-      !detail || !focused || !current
-        ? []
-        : planQuoteReads({
-            authorRequests: selection.authors,
-            quoteRequests: selection.requests,
-            expandedQuotes: topicSession.state.expandedQuotes,
-            source: detail.source,
-            replies
-          }),
-    [current, detail, focused, replies, selection, topicSession.state.expandedQuotes]
+    () => (visibleVisit.scope && current ? planQuoteReads(selection.authors, selection.requests) : []),
+    [current, visibleVisit.scope, selection]
   );
 
   function quoteQuery(reference: QuotedPostReference) {
@@ -104,9 +92,10 @@ export function useTopicQuotes(
   });
   useEffect(() => {
     reads.forEach((result, i) => {
-      const { interactive, requestedInstances, reference } = planned[i];
+      const { requestedInstances, reference } = planned[i];
       const { queryKey } = requests[i];
-      if (!result.error || !interactive || !claimReadError(client, handled, queryKey, result.error)) return;
+      if (!result.error || !requestedInstances.length || !claimReadError(client, handled, queryKey, result.error))
+        return;
       const isCurrent = () => allowed() && requestedInstances.some((key) => expanded(key, selection.requests[key]));
       if (!isCurrent()) return;
       failure(result.error, {
@@ -133,11 +122,10 @@ export function useTopicQuotes(
     });
   });
 
-  const authorOnlyQuotedReferences = new Set<string>();
-  const previouslyOpened = new Set(Object.values(selection.requests).map((q) => quotedPostReferenceKey(q.reference)));
-  planned.forEach(({ key, authorOnly }) => {
-    if (authorOnly && !previouslyOpened.has(key)) authorOnlyQuotedReferences.add(key);
-  });
+  const authorOnlyQuotedReferences = useMemo(() => {
+    const keys = planned.filter((read) => read.authorOnly).map((read) => read.key);
+    return keys.length ? new Set(keys) : undefined;
+  }, [planned]);
 
   async function toggleTopicBodyQuote({
     instanceKey,
@@ -146,11 +134,9 @@ export function useTopicQuotes(
     quotedPost
   }: ToggleTopicBodyQuoteOptions): Promise<ReadResumeOutcome> {
     if (!allowed()) return 'stale';
-    if (!prefetch) {
-      const old = quotes.isExpanded(instanceKey);
-      quotes.changeExpanded(instanceKey, !old);
-      if (old) return 'completed';
-    }
+    const state = prefetch ?? (expandedQuotes[instanceKey] ? 'collapsed' : 'expanded');
+    select((prev) => ({ ...prev, requests: { ...prev.requests, [instanceKey]: { state, reference } } }));
+    if (state === 'collapsed') return 'completed';
     const query = quoteQuery(reference);
     if (quotedPost) {
       client.setQueryData<Reply>(query.queryKey, (previous) =>
@@ -166,13 +152,13 @@ export function useTopicQuotes(
         else void client.fetchQuery(query).catch(() => {});
       }
     }
-    select((prev) => ({ ...prev, requests: { ...prev.requests, [instanceKey]: { prefetch, reference } } }));
     return 'completed';
   }
   return {
     loadedQuotedReplies,
     loadingQuotedFloors,
-    authorOnlyQuotedReferences: authorOnlyQuotedReferences.size ? authorOnlyQuotedReferences : undefined,
+    authorOnlyQuotedReferences,
+    expandedQuotes,
     showVisibleQuoteAuthors(references: readonly QuotedPostReference[]) {
       if (!allowed()) return false;
       const authors = visibleAuthorRequests(references);

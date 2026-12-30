@@ -37,7 +37,7 @@ async function runBackgroundFixture({
   const finalStop = stage === 'grant' ? 1 : 4;
   const device = {
     avd: 'WZ_ReaderStorage_API35_20260910',
-    package: 'com.wz.reader',
+    package: 'com.wz.reader.probe',
     identity: () => ({}),
     stop: () => {
       operations.push('stop');
@@ -46,9 +46,9 @@ async function runBackgroundFixture({
     adb: (...args: string[]) => {
       const operation = args.join(' ');
       operations.push(operation);
-      if (operation === 'shell dumpsys package com.wz.reader')
+      if (operation === 'shell dumpsys package com.wz.reader.probe')
         return 'android.permission.POST_NOTIFICATIONS: granted=true';
-      if (operation === 'shell pm grant com.wz.reader android.permission.POST_NOTIFICATIONS') {
+      if (operation === 'shell pm grant com.wz.reader.probe android.permission.POST_NOTIFICATIONS') {
         grants++;
         if (grants === 1 && stage === 'grant') throw body.error;
         if (grants === 2 && permission) throw permission.error;
@@ -61,9 +61,9 @@ async function runBackgroundFixture({
         if (++cleanups > 1 && unregister) throw unregister.error;
         return '';
       }
-      if (operation === 'shell run-as com.wz.reader cat cache/background-proof.json')
+      if (operation === 'shell run-as com.wz.reader.probe cat cache/background-proof.json')
         return JSON.stringify({ token, checkpoint: 'cleaned' });
-      if (operation === 'shell pidof com.wz.reader') return '';
+      if (operation === 'shell pidof com.wz.reader.probe') return '';
       if (operation === 'shell date +%s%3N') {
         if (observation && (stage === 'grant' || cleanups > 0)) throw observation.error;
         return '1000000';
@@ -185,7 +185,7 @@ describe('notification background device evidence', () => {
     const done = { startedAt: 1790090109765, finishedAt: 1790090110315, elapsedMs: 548 };
     const registration = { deviceEpochMs: 1790088984843, earliestEpochMs: 1790089884843 };
     const native = nativeCompletion(log, '6037', registration.deviceEpochMs, done)!;
-    const service = 'com.wz.reader/androidx.work.impl.background.systemjob.SystemJobService';
+    const service = 'com.wz.reader.probe/androidx.work.impl.background.systemjob.SystemJobService';
     const snapshot = {
       deviceEpochMs: 1790090122740,
       deviceEpochAfterMs: 1790090122878,
@@ -227,7 +227,7 @@ describe('notification background device evidence', () => {
     });
     expect(operations).toEqual(['cleanup', 'snapshot']);
     const staleJob = {
-      jobs: '  JOB #u0a209/24: bf6a87d com.wz.reader/androidx.work.impl.background.systemjob.SystemJobService\n    Run time: earliest=none, latest=none, original latest=none\n',
+      jobs: '  JOB #u0a209/24: bf6a87d com.wz.reader.probe/androidx.work.impl.background.systemjob.SystemJobService\n    Run time: earliest=none, latest=none, original latest=none\n',
       deviceEpochMs: 1790088725698,
       deviceEpochAfterMs: 1790088725970
     };
@@ -273,12 +273,14 @@ describe('notification background device evidence', () => {
 
   it('requires exactly one freshly rescheduled periodic job after each completion', () => {
     const jobs =
-      '  JOB #u0a123/9: com.wz.reader/androidx.work.impl.background.systemjob.SystemJobService\n' +
+      '  JOB #u0a123/9: com.wz.reader.probe/androidx.work.impl.background.systemjob.SystemJobService\n' +
       '    Run time: earliest=+14m59s999ms, latest=none\n';
     const snapshot = { jobs, deviceEpochMs: 1000000, deviceEpochAfterMs: 1000100 };
     expect(backgroundJobRegistration(snapshot)).toMatchObject({ jobId: '9', earliestEpochMs: 1899999 });
     const namespace = 'androidx.work.systemjobscheduler';
-    const scoped = jobs.replace('#u', `${namespace}:u`).replace('com.wz.reader', `@${namespace}@com.wz.reader`);
+    const scoped = jobs
+      .replace('#u', `${namespace}:u`)
+      .replace('com.wz.reader.probe', `@${namespace}@com.wz.reader.probe`);
     expect(backgroundJobRegistration({ ...snapshot, jobs: scoped })).toMatchObject({ jobId: '9', namespace });
     expect(() => backgroundJobRegistration({ ...snapshot, jobs: jobs + scoped })).toThrow();
     for (const replacement of ['', jobs + jobs, jobs.replace('14m59s999ms', '1m'), jobs.replace('14m', '16m')])
@@ -310,12 +312,12 @@ describe('notification background device evidence', () => {
     const history = (start: string) => ({
       deviceEpochMs: 1901000,
       deviceEpochAfterMs: 1901010,
-      jobs: `Job history:\n  -${start} START: #u0a123/9 com.wz.reader/androidx.work.impl.background.systemjob.SystemJobService\n  -200ms STOP: #u0a123/9 com.wz.reader/androidx.work.impl.background.systemjob.SystemJobService app called jobFinished\nPending queue:`
+      jobs: `Job history:\n  -${start} START: #u0a123/9 com.wz.reader.probe/androidx.work.impl.background.systemjob.SystemJobService\n  -200ms STOP: #u0a123/9 com.wz.reader.probe/androidx.work.impl.background.systemjob.SystemJobService app called jobFinished\nPending queue:`
     });
     expect(verifyJobHistory(history('1s'), '9', registration, native, done, true).events).toHaveLength(2);
     const namespace = 'androidx.work.systemjobscheduler';
     const scoped = history('1s');
-    scoped.jobs = scoped.jobs.replaceAll('com.wz.reader', `@${namespace}@com.wz.reader`);
+    scoped.jobs = scoped.jobs.replaceAll('com.wz.reader.probe', `@${namespace}@com.wz.reader.probe`);
     expect(verifyJobHistory(scoped, '9', { ...registration, namespace }, native, done, true).events).toHaveLength(2);
     expect(() => verifyJobHistory(scoped, '9', registration, native, done, true)).toThrow();
     expect(() => verifyJobHistory(history('2s'), '9', registration, native, done, true)).toThrow(

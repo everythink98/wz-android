@@ -1,3 +1,4 @@
+import { proofActivity } from './isolated-proof-avd.mjs';
 import { checkAndroidArtifact } from './android-artifact.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -17,6 +18,7 @@ const { values } = parseArgs({
     output: { type: 'string' },
     apk: { type: 'string' },
     build: { type: 'boolean' },
+    'first-install': { type: 'boolean' },
     'journal-only': { type: 'boolean' },
     'sidecar-only': { type: 'boolean' },
     'seed-only': { type: 'string' }
@@ -40,7 +42,9 @@ let artifact = values.apk && checkAndroidArtifact(root, path.resolve(values.apk)
 const api = readAndroidSdkVersion(serial, { timeout: 60000 });
 const device = proofDeviceForSerial(serial, api);
 const { adb, package: pkg } = device;
-const before = device.identity();
+const firstInstall = Boolean(values['first-install']);
+if (firstInstall && !values.build && !values.apk) throw new Error('First install requires --build or --apk');
+const before = firstInstall ? null : device.identity();
 if (values.build) {
   const build = buildDeviceProof(root, {
     name: 'reader-storage-proof',
@@ -53,9 +57,16 @@ if (values.build) {
 }
 let expectedBuildId = artifact?.buildId;
 const installation =
-  values.apk && installCheckedDeviceApk(root, artifact, { adb, pkg, apk: path.resolve(values.apk), expected: before });
+  values.apk &&
+  installCheckedDeviceApk(root, artifact, {
+    adb,
+    pkg,
+    apk: path.resolve(values.apk),
+    expected: before,
+    allowNew: firstInstall
+  });
 const installedIdentity = device.identity();
-if (!isDeepStrictEqual({ ...installedIdentity, apkSha256: before.apkSha256 }, before))
+if (before && !isDeepStrictEqual({ ...installedIdentity, apkSha256: before.apkSha256 }, before))
   throw new Error('Installation identity changed; device changes frozen');
 if (installation && installedIdentity.apkSha256 !== installation.apkSha256)
   throw new Error('Installed proof APK checksum mismatch');
@@ -88,7 +99,7 @@ async function launch(mode, profile, checkpoint = 'passed') {
     'start',
     '-W',
     '-n',
-    `${pkg}/.MainActivity`,
+    proofActivity,
     '-a',
     'android.intent.action.VIEW',
     '-d',

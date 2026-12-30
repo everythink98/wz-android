@@ -3,7 +3,7 @@ context timeout=120000
 context retries=0
 
 # Runner launches the isolated notification URL before replay.
-open com.wz.reader
+open com.wz.reader.probe
 wait text="受控消息正文" 30000
 press label="覆盖详情"
 wait "label=\"Navigate up\"" 10000

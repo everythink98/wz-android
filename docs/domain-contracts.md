@@ -157,7 +157,7 @@
 - **构建环境**。普通包、专项包与正式包统一固定 `EXPO_PUBLIC_USE_RN_FETCH=1`。普通包的源码指纹包含项目 Baseline Profile 的 Gradle 配置和规则目录。普通包和专项包复用本机 Android 工程，构建前后和复用时还须核对工程与应用的 Gradle 脚本、应用混淆规则以及 `app/src/main`、`app/src/release` 下的源码、清单和资源。生成的 `MainApplication.kt` 与 `MainActivity.kt` 必须可读。正式包和冒烟包共用重新生成的工程。设备验证和发布流程移除继承的入口、Metro 配置、请求实现与发布签名覆盖项，包括对应的 Gradle 项目属性环境变量。含有这些覆盖项的 JVM 参数变量整项移除，避免启动日志打印敏感值。正式组装时仅注入已核验的签名配置。
 - **发布时的验证结果**。本地验证期间工作区变化时保留历史记录。默认发布要求本轮离线检查全部通过且输入仍然匹配。进入构建、登记冒烟包和最终交付前均复核工作区、Git 提交与构建输入，显式缩小验证范围也保留这三次复核。
 
-- **存储验证隔离**。只有带私有验证标记的构建才能使用验证库。通过 Room 已有连接核对旧版 AsyncStorage 的实际路径，核对失败时停止写入。不要再用 `expo-sqlite` 打开同一个文件。两份 SQLite 无法共享文件锁记录，关闭一方可能删除另一方仍在使用的 WAL 和 SHM 文件。见 [SQLite 的说明](https://www.sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application)和 [Expo 在 iOS 上的同类案例](https://github.com/beebeeb-io/mobile/pull/185)。
+- **存储验证隔离**。专项用[独立安装身份](current-state.md#专项构建的安装身份)隔离数据。写入样本前核对运行身份、`com.wz.reader.probe` 的默认数据库目录和目标库路径。新建样本只接管空库与空存储。已有样本须同时核对数据库 `application_id` 和 AsyncStorage 归属，异常时停止。旧版 AsyncStorage 只由其自身连接读写。不要再用 `expo-sqlite` 打开同一个文件。两份 SQLite 无法共享文件锁记录，关闭一方可能删除另一方仍在使用的 WAL 和 SHM 文件。见 [SQLite 的说明](https://www.sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application)和 [Expo 在 iOS 上的同类案例](https://github.com/beebeeb-io/mobile/pull/185)。
 
 - 代码评审聚焦用户指定的风险和受影响的调用链，区分已证实的缺陷和待验证的风险。修复已授权的问题后，按原触发条件逐项复查，并检查共用入口是否出现回归。
 - 把正常、异常和边界行为放在能可靠检出错误、维护成本最低的层。上层只补跨模块协作或平台差异。例如[连续两次跳到同一楼层](../tests/ui/topic/topic-reading-entry.test.tsx)时，第一次的反馈迟到，第二次定位仍须等列表确认本次目标可见。验证这个时序即可，定位序号起点可以改变。

@@ -1,6 +1,5 @@
-import { ActivityIndicator, Searchbar } from 'react-native-paper';
-import { AppSwitch } from '@/ui/controls/InputControls';
-import { recordUserInteraction } from '@/platform/activity/userPresence';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
+import { AppSwitch, SearchField } from '@/ui/controls/InputControls';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { createSearchStyles, type SearchStyles } from './styles';
 import type { SearchFilterPlacement } from './SearchFilterSheet';
@@ -13,7 +12,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ComponentRef,
   type ReactNode,
   type RefObject
 } from 'react';
@@ -30,7 +28,7 @@ import {
   type ViewProps
 } from 'react-native';
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
-import { ChevronRight, ExternalLink, History, Search, Sparkles, X } from 'lucide-react-native';
+import { ChevronRight, ExternalLink, History, Sparkles, X } from 'lucide-react-native';
 import type { FeedSource, SearchTopic, Source, Topic } from '@/domain/forum/models';
 import { sourceFilterItems } from '@/domain/forum/presentation';
 import {
@@ -71,70 +69,44 @@ const NativeRecentFrame = requireNativeComponent<
 function SearchInputField({
   query,
   styles,
-  theme,
   onQueryChange,
   onSearch
 }: {
   query: string;
   styles: SearchStyles;
-  theme: ReaderTheme;
   onQueryChange: (value: string) => void;
   onSearch?: () => void;
 }) {
-  const inputRef = useRef<ComponentRef<typeof Searchbar>>(null);
   const submitSearch = () => onSearch?.();
   return (
-    <Searchbar
-      ref={inputRef}
+    <SearchField
       testID="search-query"
       accessibilityLabel="搜索关键词"
-      searchAccessibilityLabel="聚焦搜索关键词"
-      icon={() => <Search size={18} color={theme.muted} strokeWidth={1.9} accessible={false} />}
-      clearIcon={() => null}
+      focusLabel="聚焦搜索关键词"
       style={styles.searchInputShell}
       inputStyle={styles.searchInput}
       value={query}
-      onChange={recordUserInteraction}
       onChangeText={onQueryChange}
       placeholder="输入关键词"
-      placeholderTextColor={theme.muted}
-      selectionColor={theme.primarySoft}
-      cursorColor={theme.primaryStrong}
-      selectionHandleColor={theme.primaryStrong}
-      autoCapitalize="none"
-      autoCorrect={false}
-      returnKeyType="search"
       onSubmitEditing={submitSearch}
-      onIconPress={() => {
-        recordUserInteraction();
-        inputRef.current?.focus();
-      }}
-      right={() => (
-        <View style={styles.searchInputActions}>
-          {query ? (
-            <IconButton
-              label="清空搜索关键词"
-              icon={X}
-              iconSize={18}
-              iconOnly
-              ghost
-              onPress={() => onQueryChange('')}
-            />
-          ) : null}
-          <View style={styles.searchSubmitSlot}>
-            <AppButton
-              testID="search-submit"
-              accessibilityLabel="提交搜索"
-              size="lg"
-              label="搜索"
-              variant="ghost"
-              disabled={!onSearch}
-              onPress={submitSearch}
-            />
-          </View>
+    >
+      <View style={styles.searchInputActions}>
+        {query ? (
+          <IconButton label="清空搜索关键词" icon={X} iconSize={18} iconOnly ghost onPress={() => onQueryChange('')} />
+        ) : null}
+        <View style={styles.searchSubmitSlot}>
+          <AppButton
+            testID="search-submit"
+            accessibilityLabel="提交搜索"
+            size="lg"
+            label="搜索"
+            variant="ghost"
+            disabled={!onSearch}
+            onPress={submitSearch}
+          />
         </View>
-      )}
-    />
+      </View>
+    </SearchField>
   );
 }
 function LinuxDoAiControl({
@@ -163,7 +135,7 @@ function LinuxDoAiControl({
     <View style={styles.searchFilterTrigger}>
       <View style={styles.searchFilterEntryIcon}>
         {state.status === 'loading' ? (
-          <ActivityIndicator animating={active} size={16} color={theme.primary} />
+          <BusyIndicator animating={active} size={16} color={theme.primary} />
         ) : (
           <Sparkles size={16} color={theme.primary} strokeWidth={1.8} accessible={false} />
         )}
@@ -592,9 +564,9 @@ export const SearchScreen = memo(function SearchScreen({
             style={[styles.button, styles.buttonGhost]}
           >
             {item.group.loadingMore ? (
-              <ActivityIndicator
+              <BusyIndicator
                 testID={`search-load-more-spinner-${item.group.source}`}
-                size="small"
+
                 color={theme.primary}
               />
             ) : null}
@@ -677,13 +649,7 @@ export const SearchScreen = memo(function SearchScreen({
   const header = useMemo(
     () => (
       <View style={[styles.stack, styles.listHeader]}>
-        <SearchInputField
-          query={query}
-          styles={styles}
-          theme={theme}
-          onQueryChange={onQueryChange}
-          onSearch={inputSearch}
-        />
+        <SearchInputField query={query} styles={styles} onQueryChange={onQueryChange} onSearch={inputSearch} />
         <View style={styles.searchScopeBar}>
           <PillRail
             compactTabs

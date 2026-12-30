@@ -20,7 +20,6 @@ import type {
 } from '@/domain/forum/models';
 import { stripHtml } from '@/domain/forum/text';
 import { formatDateTime } from '@/domain/forum/presentation';
-import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
 import {
   linuxDoReactionStats,
@@ -32,7 +31,6 @@ import {
   referencedPostAuthorName,
   replyForQuotedPost,
   replyTargetPost,
-  topicForQuotedPost,
   type ToggleReplyQuoteOptions
 } from '@/domain/forum/quotedPosts';
 import { topicStatusBadgeColorStyle, type ReaderTheme } from '@/ui/theme/tokens';
@@ -40,7 +38,7 @@ import { Avatar } from '@/ui/avatar/Avatar';
 import { normalizeUserReference, userFromReply, userReferenceFromUsername } from '@/domain/forum/userNavigation';
 import type { InteractionType } from '@/domain/forum/topicActionState';
 import { TopicPolls, type TogglePollSelection, type TopicPollSelections } from './TopicPolls';
-import { renderQuoteToggle } from './TopicBodyQuoteCard';
+import { quoteNavigation, renderQuoteToggle } from './TopicBodyQuoteCard';
 import { DetailActionButton } from './TopicActionBar';
 import { canShowNodeSeekReactions, NodeSeekReactionButtons } from './NodeSeekPostInteractions';
 import { addBoostAction, LinuxDoBoostButton, LinuxDoBoosts, LinuxDoReactionButton } from './LinuxDoPostInteractions';
@@ -466,8 +464,8 @@ function renderReplyQuote(
   summary: Extract<ReplyRow, { type: 'replyQuoteSummary' }>
 ) {
   const { reply, replyFloor, quote, quotedReply, expanded, loading, hasContent } = summary;
-  const { source, styles, theme, topicBaseUrl, topicId } = display;
-  const { onOpenTopic, onOpenUser, onLocateReply, onToggleReplyQuote } = actions;
+  const { styles, theme } = display;
+  const { onOpenUser, onToggleReplyQuote } = actions;
   const replyInstanceKey = getReplyKey(reply);
   const { reference } = quote;
   const quotedAuthorName = referencedPostAuthorName(quotedReply, quote.author?.label) || '未知作者';
@@ -479,12 +477,7 @@ function renderReplyQuote(
   const openQuotedAuthor = () => {
     if (quotedUser) onOpenUser({ ...quotedUser, displayName: quotedAuthorName });
   };
-  const sameTopic = reference.source === source && reference.topicId === topicId;
-  const quotedTopic = !sameTopic ? topicForQuotedPost(quote, topicBaseUrl) : null;
-  const openReference = () => {
-    if (quotedTopic) onOpenTopic(quotedTopic, topicLocationForReply(reference.source, { floor: reference.postNumber }));
-    else if (sameTopic) onLocateReply({ floor: reference.postNumber });
-  };
+  const { quotedTopic, openReference } = quoteNavigation(quote, display, actions);
   return (
     <View style={styles.quoteStack}>
       <View
@@ -507,12 +500,7 @@ function renderReplyQuote(
                   {quotedAuthorName}
                 </Text>
               </Pressable>
-              <Pressable
-                accessibilityRole="link"
-                hitSlop={8}
-                disabled={!sameTopic && !quotedTopic}
-                onPress={openReference}
-              >
+              <Pressable accessibilityRole="link" hitSlop={8} disabled={!openReference} onPress={openReference}>
                 <Text style={[styles.replyMeta, styles.quoteMeta]}>
                   引用 #{reference.postNumber}
                   {quotedReply?.postType === 4 ? ' · 工作人员私语' : ''}

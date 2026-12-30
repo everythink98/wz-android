@@ -788,6 +788,7 @@ function TopicScreenHarness({
   expandedQuotes,
   getDiscourseEmojiUrls = getEmptyDiscourseEmojiUrls,
   loadedQuotedReplies = {},
+  loadingQuotedFloors = {},
   authorOnlyQuotedReferences,
   loadingMoreReplies = false,
   mediaSessionIdentity,
@@ -851,6 +852,7 @@ function TopicScreenHarness({
   expandedQuotes?: Record<string, boolean>;
   getDiscourseEmojiUrls?: (options: { signal?: AbortSignal; source: DiscourseSource }) => Promise<DiscourseEmojiUrlMap>;
   loadedQuotedReplies?: Record<string, Reply>;
+  loadingQuotedFloors?: ScreenRead['loadingQuotedFloors'];
   authorOnlyQuotedReferences?: ScreenRead['authorOnlyQuotedReferences'];
   loadingMoreReplies?: boolean;
   mediaSessionIdentity?: string;
@@ -895,8 +897,7 @@ function TopicScreenHarness({
   const session = sessionOverride ?? {
     state: {
       ...localSession.state,
-      debouncedCommentQuery: filteredCommentQuery ?? localSession.state.debouncedCommentQuery,
-      expandedQuotes: expandedQuotes ?? localSession.state.expandedQuotes
+      debouncedCommentQuery: filteredCommentQuery ?? localSession.state.debouncedCommentQuery
     },
     commands: {
       ...localSession.commands,
@@ -998,11 +999,12 @@ function TopicScreenHarness({
       await onLoadMoreReplies(options);
       return 'completed';
     },
+    expandedQuotes: expandedQuotes ?? {},
     loadedQuotedReplies: preparedLoadedQuotedReplies,
     authorOnlyQuotedReferences,
     loadingMoreReplies,
     loadingPreviousReplies: false,
-    loadingQuotedFloors: {},
+    loadingQuotedFloors,
     retryReplies: async (edge?: 'start' | 'end') => {
       onRetryReplies(edge);
       return 'completed';
@@ -4074,6 +4076,31 @@ describe('topic screen and reply list', () => {
     }
   });
 
+  it('lets only the expanded excerpt show a pending shared read and allows collapsing it (TOPIC-02)', async () => {
+    const reference = linuxDoPost('42', 9);
+    const quote = '<aside class="quote" data-post="9" data-topic="42"><blockquote>摘要</blockquote></aside>';
+    const owner = { ...topicWithReplies('linuxdo', '88', []), contentHtml: quote + '<p>正文</p>' + quote };
+    const onToggleTopicBodyQuote = jest.fn<(options: ToggleTopicBodyQuoteOptions) => void>();
+    const props = {
+      selectedTopic: owner,
+      topicDetail: owner,
+      topicReplies: [],
+      loadingQuotedFloors: { [quotedPostReferenceKey(reference)]: true },
+      onToggleTopicBodyQuote
+    };
+    const view = await renderTopic(props);
+    expect(view.queryByText('读取中')).toBeNull();
+    const key = topicQuotedPostInstanceKey(owner.id, reference, 1);
+    await rerenderTopic(view, { ...props, expandedQuotes: { [key]: true } });
+    const [first, second] = view.getAllByTestId('topic-quote-42-9');
+    expect(within(first).getByText('展开')).toBeTruthy();
+    expect(within(second).getByText('读取中')).toBeTruthy();
+    await fireEvent.press(within(second).getByLabelText('收起'));
+    expect(onToggleTopicBodyQuote).toHaveBeenCalledWith(expect.objectContaining({ instanceKey: key }));
+    await rerenderTopic(view, props);
+    expect(view.queryByText('读取中')).toBeNull();
+  });
+
   it('keeps an opening quote header mounted while its preview selection follows expansion', async () => {
     const avatar = 'https://img.example.com/stable-opening-quote-author.png';
     const replyAvatar = 'https://img.example.com/unselected-comment-author.png';
@@ -4628,6 +4655,17 @@ describe('topic screen and reply list', () => {
         reference
       })
     );
+
+    await rerenderTopic(view, {
+      onToggleTopicBodyQuote,
+      topicDetail: solvedTopic,
+      topicReplies: [sourceReplies[0]],
+      loadingQuotedFloors: { [quotedPostReferenceKey(reference)]: true }
+    });
+    expect(view.getByText('正在读取解决方案')).toBeTruthy();
+    expect(view.getByLabelText(`读取已采纳答案，第 ${acceptedFloor} 楼`)).toBeDisabled();
+    await pressLabels(view, '收起已采纳答案', '展开已采纳答案');
+    expect(onToggleTopicBodyQuote).toHaveBeenCalledTimes(1);
 
     const loadedAnswer: Reply = {
       ...sourceReplies[1],

@@ -1,4 +1,4 @@
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import {
   useCallback,
   useEffect,
@@ -416,7 +416,7 @@ function ForumContentVideoRuntime({
           {failed || admission.failure ? (
             <Text style={{ color: theme.muted }}>视频加载失败</Text>
           ) : (
-            <ActivityIndicator color={theme.primary} />
+            <BusyIndicator color={theme.primary} />
           )}
         </View>
       ) : null}

@@ -823,6 +823,7 @@ function ProductionContentList({
   scrollRef?: RefObject<FlashListRef<TopicListItem> | null>;
 }) {
   const session = useTopicSessionController({ topic, notify: () => undefined });
+  const [expandedQuotes, setExpandedQuotes] = React.useState<Record<string, boolean>>({});
   const topicScrollRef = React.useRef<FlashListRef<TopicListItem> | null>(
     readingRuntime ? ({ getLayout: measuredReadingRow } as FlashListRef<TopicListItem>) : null
   );
@@ -889,9 +890,10 @@ function ProductionContentList({
         ...inactiveTopicRead(topic),
         readingRuntime,
         cancelReplyLocation: jest.fn(),
+        expandedQuotes,
         loadedQuotedReplies: quotedReplies,
         toggleTopicBodyQuote: ({ instanceKey }) => {
-          session.commands.quotes.changeExpanded(instanceKey, !session.commands.quotes.isExpanded(instanceKey));
+          setExpandedQuotes((current) => ({ ...current, [instanceKey]: !current[instanceKey] }));
           return Promise.resolve('completed');
         }
       }}

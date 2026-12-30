@@ -211,7 +211,8 @@ class ForumPlayerCacheTest {
           }
 
           override fun onContinueLoadingRequested(source: MediaPeriod) {
-            window.complete(current)
+            // HLS can request loading before track selection. Both fixtures buffer from zero.
+            if (source.bufferedPositionUs > 0L) window.complete(current)
           }
         }, 0L)
       }

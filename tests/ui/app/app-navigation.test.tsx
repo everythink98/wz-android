@@ -53,14 +53,18 @@ describe('current app route', () => {
       routes,
       routeNames: routes.map((route) => route.name)
     });
-    expect(currentAppRoute()).toEqual({ screen, routeKey: name === 'ReadingSettings' ? '' : 'route-key' });
+    expect(currentAppRoute()).toMatchObject({
+      screen,
+      routeKey: name === 'ReadingSettings' ? '' : 'route-key',
+      recoveryRoute: { key: 'route-key', tab, reading: false }
+    });
     expect(isNativeStackScreen()).toBe(!tab);
   });
 
   it('leaves Back to the system and defers page changes until navigation is ready', () => {
     const ready = jest.spyOn(navigationRef, 'isReady').mockReturnValue(false);
     const currentRoute = jest.spyOn(currentRouteReader, 'getCurrentRoute');
-    expect(currentAppRoute()).toEqual({ screen: 'feed', routeKey: '' });
+    expect(currentAppRoute()).toMatchObject({ screen: 'feed', routeKey: '', recoveryRoute: undefined });
     expect(currentRoute).not.toHaveBeenCalled();
     const root = jest.spyOn(navigationRef, 'getRootState');
     const navigate = jest.spyOn(navigationRef, 'navigate').mockImplementation(() => undefined);

@@ -1,6 +1,7 @@
 import { useSyncExternalStore, type ReactNode } from 'react';
 import { Dimensions, PixelRatio, Text, View, type StyleProp, type ViewStyle } from 'react-native';
-import { ActivityIndicator, List } from 'react-native-paper';
+import { BusyIndicator } from './BusyIndicator';
+import { List } from 'react-native-paper';
 import { ChevronDown, ChevronRight, type LucideIcon } from 'lucide-react-native';
 import Animated, {
   Easing,
@@ -146,7 +147,7 @@ export function MenuButton({
           ) : null}
           <View style={[styles.menuChevron, quiet && styles.quietChevron]}>
             {busy ? (
-              <ActivityIndicator size={16} color={theme.primary} accessible={false} />
+              <BusyIndicator size={16} color={theme.primary} accessible={false} />
             ) : expanded === undefined ? (
               <ChevronRight size={18} color={elementColor} strokeWidth={1.8} accessible={false} />
             ) : (

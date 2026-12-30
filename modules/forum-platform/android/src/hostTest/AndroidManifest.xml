@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-  <queries><package android:name="com.wz.reader" /></queries>
+  <queries><package android:name="com.wz.reader.probe.host" /></queries>
   <application>
-    <provider android:name="com.wz.reader.PlatformFileFaultProvider" android:authorities="com.wz.reader.test.file-faults" android:exported="true" />
+    <provider android:name="com.wz.reader.PlatformFileFaultProvider" android:authorities="com.wz.reader.probe.host.test.file-faults" android:exported="true" />
     <activity android:name="com.wz.reader.DelayedDiagnosticReceiverActivity" android:exported="true" android:label="Delayed diagnostic proof">
       <intent-filter>
         <action android:name="android.intent.action.SEND" />

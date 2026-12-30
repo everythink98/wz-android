@@ -42,7 +42,8 @@ import { EditorView, placeholder, keymap } from '@codemirror/view';
 import { createEditorRuntimePanels, type PanelSnapshot } from './editorRuntimePanels';
 import { parseLinuxDoPoll, serializeLinuxDoPoll } from '@/domain/forum/linuxDoPoll';
 import { createLinuxDoPollForm, LinuxDoPollPanel } from './LinuxDoPollPanel';
-import { createEditorPollCapabilities, createEditorTemplateCatalog } from './editorRuntimeCatalogs';
+import { useEditorCatalog } from './editorRuntimeCatalogs';
+import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import { NODESEEK_STICKER_CATEGORIES } from '@/domain/forum/nodeSeekStickers';
 import {
   yaohuoRichExtensions,
@@ -237,28 +238,26 @@ function initialRuntimeSite(): RuntimeConfig['site'] | undefined {
 }
 
 export function ComposerEditorRuntime() {
+  const [documentState, setDocumentState] = useState<EditorRuntimeDocumentState>(() => ({
+    kind: 'empty',
+    site: initialRuntimeSite()
+  }));
   const [runtimeDocument] = useState(() =>
-    createEditorRuntimeDocument(initialRuntimeSite(), (request) => postMessage('REQUEST_HOST_ACTION', request))
+    createEditorRuntimeDocument(
+      editorRuntimeDocumentSite(documentState),
+      (request) => postMessage('REQUEST_HOST_ACTION', request),
+      setDocumentState
+    )
   );
-  const [documentState, setDocumentState] = useState(runtimeDocument.state);
-  const publishDocument = useCallback(() => setDocumentState(runtimeDocument.state), [runtimeDocument]);
   if (documentState.kind === 'destroyed') return null;
-  return (
-    <ActiveComposerEditorRuntime
-      documentState={documentState}
-      publishDocument={publishDocument}
-      runtimeDocument={runtimeDocument}
-    />
-  );
+  return <ActiveComposerEditorRuntime documentState={documentState} runtimeDocument={runtimeDocument} />;
 }
 
 function ActiveComposerEditorRuntime({
   documentState,
-  publishDocument,
   runtimeDocument
 }: {
   documentState: Exclude<EditorRuntimeDocumentState, { kind: 'destroyed' }>;
-  publishDocument: () => void;
   runtimeDocument: EditorRuntimeDocument;
 }) {
   useEffect(() => {
@@ -366,21 +365,15 @@ function ActiveComposerEditorRuntime({
   const [pollMultiple, setPollMultiple] = useState(false);
   const [pollPublic, setPollPublic] = useState(false);
   const [linuxPoll, setLinuxPoll] = useState(() => createLinuxDoPollForm(null));
-  const [pollCapabilities] = useState(createEditorPollCapabilities);
-  const [pollCapabilitiesSnapshot, setPollCapabilitiesSnapshot] = useState(pollCapabilities.snapshot);
-  const publishPollCapabilities = useCallback(
-    () => setPollCapabilitiesSnapshot(pollCapabilities.snapshot),
-    [pollCapabilities]
-  );
+  const [pollCapabilitiesSnapshot, pollCapabilities] = useEditorCatalog<LinuxDoPollCapabilities | null>(null, 'clear');
   const [stardustAmount, setStardustAmount] = useState('1');
   const [stardustRefId, setStardustRefId] = useState('');
   const [stardustDescription, setStardustDescription] = useState('Pay with Stardust');
   const [stardustOneTime, setStardustOneTime] = useState(false);
-  const [templateCatalog] = useState(createEditorTemplateCatalog);
-  const [templateSnapshot, setTemplateSnapshot] = useState(templateCatalog.snapshot);
-  const { templates, busy: templateBusy } = templateSnapshot;
-  const templateError = builderError || templateSnapshot.error;
-  const publishTemplates = useCallback(() => setTemplateSnapshot(templateCatalog.snapshot), [templateCatalog]);
+  const [{ value: templates, busy: templateBusy, error: catalogError }, templateCatalog] = useEditorCatalog<
+    LinuxDoTemplate[]
+  >([], 'retain');
+  const templateError = builderError || catalogError;
   const [stickerCategory, setStickerCategory] = useState(NODESEEK_STICKER_CATEGORIES[0]!.label);
   const [emojiQuery, setEmojiQuery] = useState('');
   const [emojiLimit, setEmojiLimit] = useState(120);
@@ -876,9 +869,8 @@ function ActiveComposerEditorRuntime({
         return postSnapshot();
       }
       const commitMode = () => {
-        runtimeDocument.modeChanged(nextMode);
         // Focus requires the target pane to be committed synchronously.
-        flushSync(publishDocument);
+        flushSync(() => runtimeDocument.modeChanged(nextMode));
         focusPane();
         postSnapshot();
         postState();
@@ -928,8 +920,7 @@ function ActiveComposerEditorRuntime({
       runtimeDocument,
       runtimeError,
       runtimePanels,
-      pendingUpload,
-      publishDocument
+      pendingUpload
     ]
   );
 
@@ -964,10 +955,8 @@ function ActiveComposerEditorRuntime({
         setExpressionsOpened(false);
         setBuilderError('');
         templateCatalog.reset();
-        publishTemplates();
         setEmojiLimit(120);
         pollCapabilities.reset();
-        publishPollCapabilities();
         applyTheme(next.theme);
         // An empty state retires the previous document's history and NodeView requests, even for identical text.
         const rich = editorRef.current;
@@ -990,12 +979,10 @@ function ActiveComposerEditorRuntime({
         syncEditability(!next.readOnly);
       } catch {
         runtimeDocument.installationFailed();
-        publishDocument();
         runtimeError('document-init-failed', '编辑器无法加载这份草稿');
         return;
       }
       runtimeDocument.installed();
-      publishDocument();
       postMessage('READY', { documentEpoch: next.documentEpoch ?? 0, revision: 0 });
       postState();
     },
@@ -1007,11 +994,8 @@ function ActiveComposerEditorRuntime({
       setSource,
       runtimeDocument,
       runtimeError,
-      publishDocument,
       pollCapabilities,
-      publishPollCapabilities,
       templateCatalog,
-      publishTemplates,
       syncEditability
     ]
   );
@@ -1021,7 +1005,6 @@ function ActiveComposerEditorRuntime({
       if (message.type === 'INIT') {
         if (!runtimeDocument.queue(message.payload)) return;
         clearEditorOperations();
-        publishDocument();
         const current = editorRef.current;
         if (
           current &&
@@ -1036,7 +1019,6 @@ function ActiveComposerEditorRuntime({
         const panelWasOpen = runtimePanels.snapshot.builder !== null || runtimePanels.snapshot.pending;
         const epoch = runtimeDocument.config?.documentEpoch ?? 0;
         runtimeDocument.destroyed();
-        publishDocument();
         sourceStateHandoffRef.current = null;
         clearEditorOperations();
         if (panelWasOpen) postMessage('PANEL_CHANGED', { documentEpoch: epoch, open: false });
@@ -1059,16 +1041,11 @@ function ActiveComposerEditorRuntime({
         return;
       }
       if (message.type === 'SET_NODESEEK_MEMBER') {
-        if (runtimeDocument.nodeSeekMemberChanged(message.payload.documentEpoch, message.payload.memberId))
-          publishDocument();
+        runtimeDocument.nodeSeekMemberChanged(message.payload.documentEpoch, message.payload.memberId);
         return;
       }
       if (message.type === 'SET_YAOHUO_FACE') {
-        if (
-          message.payload.documentEpoch === (runtimeDocument.config?.documentEpoch ?? 0) &&
-          runtimeDocument.yaohuoFaceChanged(message.payload.face)
-        )
-          publishDocument();
+        runtimeDocument.yaohuoFaceChanged(message.payload.face, message.payload.documentEpoch);
         return;
       }
       if (message.type === 'RELEASE_SUBMISSION') return runtimeDocument.releaseSubmission(draftView, message.payload);
@@ -1090,7 +1067,6 @@ function ActiveComposerEditorRuntime({
             }
           }
           runtimeDocument.readOnlyChanged(readOnly, preview, sourceFallback);
-          publishDocument();
         }
         syncEditability();
         if (readOnly) {
@@ -1113,7 +1089,6 @@ function ActiveComposerEditorRuntime({
         const currentConfig = runtimeDocument.config;
         if (!currentConfig || currentConfig.site !== 'linuxdo') return;
         const nextConfig = runtimeDocument.emojiChanged(command.discourseEmoji);
-        publishDocument();
         setExpressionConfig(editorRef.current, nextConfig);
       } else if (command.name === 'insert-markdown') {
         insertAtSelection(command.markdown, false);
@@ -1184,8 +1159,7 @@ function ActiveComposerEditorRuntime({
       syncEditability,
       runtimeDocument,
       runtimeError,
-      runtimePanels,
-      publishDocument
+      runtimePanels
     ]
   );
 
@@ -1456,28 +1430,19 @@ function ActiveComposerEditorRuntime({
     }
   };
 
-  const loadLinuxDoPollCapabilities = useCallback(() => {
+  const loadLinuxDoPollCapabilities = () => {
     if (pollCapabilities.pending) return;
     const request = runtimeDocument.requestHostAction(runtimeDocument.config, 'load-linuxdo-poll-capabilities');
-    pollCapabilities.begin(request);
-    publishPollCapabilities();
-    void request
-      .then((result) => {
-        if (!pollCapabilities.owns(request)) return;
+    void pollCapabilities.load(
+      request,
+      (result) => {
         const parsed = linuxDoPollCapabilitiesSchema.safeParse(result);
         if (!parsed.success) throw new Error('原站投票配置格式不正确');
-        pollCapabilities.received(request, parsed.data);
-        publishPollCapabilities();
-      })
-      .catch((error) => {
-        pollCapabilities.failed(request, error instanceof Error ? error.message : '用户组加载失败');
-        publishPollCapabilities();
-      })
-      .finally(() => {
-        pollCapabilities.settled(request);
-        publishPollCapabilities();
-      });
-  }, [pollCapabilities, publishPollCapabilities, runtimeDocument]);
+        return parsed.data;
+      },
+      '用户组加载失败'
+    );
+  };
 
   const openLinuxPoll = () => {
     const selected = runtimeDocument.mode === 'rich' ? currentAtom(editor, 'forumPrivateBlock') : null;
@@ -1516,25 +1481,17 @@ function ActiveComposerEditorRuntime({
     closeBuilder();
   };
 
-  const loadTemplates = async () => {
-    const request = runtimeDocument.requestHostAction(runtimeDocument.config, 'load-linuxdo-templates');
-    templateCatalog.begin(request);
-    publishTemplates();
+  const loadTemplates = () => {
     setBuilderError('');
-    try {
-      const result = (await request) as { templates?: LinuxDoTemplate[] };
-      if (templateCatalog.owns(request)) {
-        templateCatalog.received(request, Array.isArray(result?.templates) ? result.templates : []);
-        publishTemplates();
-      }
-    } catch (error) {
-      templateCatalog.failed(request, error instanceof Error ? error.message : '模板读取失败');
-    } finally {
-      if (templateCatalog.owns(request)) {
-        templateCatalog.settled(request);
-        publishTemplates();
-      }
-    }
+    const request = runtimeDocument.requestHostAction(runtimeDocument.config, 'load-linuxdo-templates');
+    return templateCatalog.load(
+      request,
+      (result) => {
+        const data = result as { templates?: LinuxDoTemplate[] };
+        return Array.isArray(data?.templates) ? data.templates : [];
+      },
+      '模板读取失败'
+    );
   };
 
   const insertTemplate = (template: LinuxDoTemplate) => {
@@ -1565,12 +1522,11 @@ function ActiveComposerEditorRuntime({
         generation === runtimeDocument.generation &&
         runtimeDocument.yaohuoFaceChanged(data)
       ) {
-        publishDocument();
         if (panel.builder === 'yaohuo-face' && runtimePanels.snapshot === panel) closeBuilder();
       }
       return result;
     },
-    [emojiPreviews, runtimeDocument, runtimePanels, publishDocument, closeBuilder]
+    [emojiPreviews, runtimeDocument, runtimePanels, closeBuilder]
   );
   const transformYaohuoSelection = (value: string | ((selected: string) => string), emptyPrefix?: string) => {
     if (runtimeDocument.mode === 'rich') {

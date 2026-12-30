@@ -2,7 +2,7 @@ context platform=android
 context timeout=90000
 context retries=0
 
-open com.wz.reader
+open com.wz.reader.probe
 wait id="visual-gallery-search" 30000
 fill id="visual-gallery-search" "${SCENE}"
 press label="${THEME_LABEL}"

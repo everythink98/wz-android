@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { Pressable, Text, TextInput, type TextInputProps, View } from 'react-native';
 import { Check, ChevronRight, type LucideIcon } from 'lucide-react-native';
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -125,7 +125,7 @@ export function SettingsAction({
           ]}
         >
           {loading ? (
-            <ActivityIndicator accessible={false} size={16} color={color} />
+            <BusyIndicator accessible={false} size={16} color={color} />
           ) : Icon ? (
             <Icon size={16} strokeWidth={1.8} color={color} accessible={false} />
           ) : null}

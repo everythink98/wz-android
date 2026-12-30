@@ -95,7 +95,7 @@ function instrumentationInstallTransport(permissionGranted = false) {
   const digest = createHash('sha256').update('fixture-apk').digest('hex');
   return (command: string, args: readonly string[]) => {
     const testPackage = args.at(-1)?.endsWith('androidTest.apk');
-    const pkg = testPackage ? 'com.wz.reader.test' : 'com.wz.reader';
+    const pkg = testPackage ? 'com.wz.reader.probe.host.test' : 'com.wz.reader.probe.host';
     if (/aapt2(?:\.exe)?$/.test(command)) return `package: name='${pkg}' versionCode='${testPackage ? '' : '42'}'`;
     if (command === 'java') return `Signer #1 certificate SHA-256 digest: ${'a'.repeat(64)}`;
     if (args.includes('packages')) return [...installed].map((name) => `package:${name}`).join('\n');
@@ -500,7 +500,9 @@ describe('image instrumentation runner mode isolation', () => {
           "getByName('release').java.srcDir(new File(registry, 'java'))",
           "getByName('androidTest').java.srcDir(new File(registry, 'androidTest'))"
         );
-        expect(init).not.toMatch(/entryFile|manifest\.srcFile|res\.srcDir/);
+        expect(init).not.toMatch(/entryFile|res\.srcDir/);
+        expect(init).toContain("applicationId = 'com.wz.reader.probe.host'");
+        expect(init).toContain('manifest.srcFile');
         expect(
           exec.mock.calls.some(([, args]) =>
             args.some((arg) => ['force-stop', 'cookieProofStage', 'grant', 'revoke'].includes(arg))
@@ -581,7 +583,7 @@ file(GENERATE OUTPUT "\${CMAKE_BINARY_DIR}/target.txt" CONTENT "$<TARGET_PROPERT
 });
 
 describe('image instrumentation permission lease cleanup', () => {
-  it.each(['com.wz.reader', 'com.wz.reader.test'])(
+  it.each(['com.wz.reader.probe.host', 'com.wz.reader.probe.host.test'])(
     'releases the fixture without changing the device when %s identity is missing',
     async (unreadablePackage) => {
       const { running, exec, spawn, remove, write } = runInstrumentation('--platform-exports', undefined, {
@@ -619,8 +621,8 @@ describe('image instrumentation permission lease cleanup', () => {
         .filter(([, args]) => args.includes('grant') || args.includes('revoke'))
         .map(([, args]) => args.slice(2))
     ).toEqual([
-      ['shell', 'pm', 'grant', 'com.wz.reader', 'android.permission.READ_MEDIA_IMAGES'],
-      ['shell', 'pm', 'revoke', 'com.wz.reader', 'android.permission.READ_MEDIA_IMAGES']
+      ['shell', 'pm', 'grant', 'com.wz.reader.probe.host', 'android.permission.READ_MEDIA_IMAGES'],
+      ['shell', 'pm', 'revoke', 'com.wz.reader.probe.host', 'android.permission.READ_MEDIA_IMAGES']
     ]);
     expect(result.exec.mock.calls.some(([, args]) => args.includes('instrument'))).toBe(false);
     if (result.outcome.kind !== 'failed') throw new Error('Expected grant failure');

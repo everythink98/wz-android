@@ -27,7 +27,7 @@ import {
   type LayoutRectangle
 } from 'react-native';
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useQuery } from '@tanstack/react-query';
 import { useFlashListContext, useLayoutState } from '@shopify/flash-list';
@@ -380,7 +380,7 @@ type ReactionPickerSelection = { postId: number; x: number; y: number };
 type ReactionPickerRequest = { selection: ReactionPickerSelection };
 type ReactionPickerState = { picker: ReactionPickerSelection | null; request: ReactionPickerRequest | null };
 function useReactionPicker() {
-  const [snapshot, current, publish] = useDraftState<ReactionPickerState>({ picker: null, request: null });
+  const [snapshot, current, publish] = useImmediateState<ReactionPickerState>({ picker: null, request: null });
   const open = useCallback(
     (selection: ReactionPickerSelection) => publish({ ...current.current, picker: selection }),
     [current, publish]

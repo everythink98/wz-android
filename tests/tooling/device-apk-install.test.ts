@@ -5,7 +5,7 @@ import { apkDigest } from '../../scripts/android-artifact.mjs';
 import { installCheckedDeviceApk, installDeviceApk } from '../../scripts/device-apk-install.mjs';
 import { temporaryDirectory } from './temporaryDirectory';
 
-const pkg = 'com.wz.reader.test';
+const pkg = 'com.wz.reader.probe.host.test';
 const apk = 'instrumentation.apk';
 const metadata = { package: pkg, versionCode: 0, certificate: 'a'.repeat(64), apkSha256: 'b'.repeat(64) };
 

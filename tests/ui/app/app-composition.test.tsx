@@ -76,7 +76,12 @@ describe('App composition bootstrap', () => {
     const settings = createEmptyReaderData().settings;
     const theme = createTheme(settings);
     return {
-      forumCatalog,
+      forumCatalog: {
+        getCurrentScreen: () => 'feed' as const,
+        subscribeNavigation: () => () => undefined,
+        moreBusy: false,
+        forScreen: () => forumCatalog
+      },
       startupRecovery: null,
       onUserInteraction: jest.fn(),
       accountHost: (<Text>{label}</Text>) as ReturnType<typeof useAppRuntime>['accountHost'],

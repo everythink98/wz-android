@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit;
 // This provider is packaged only in androidTest. It owns no user documents or real disk quota.
 // Java keeps its separate test-APK process independent of the target app's Kotlin runtime.
 public final class PlatformFileFaultProvider extends ContentProvider {
-  public static final String AUTHORITY = "com.wz.reader.test.file-faults";
+  public static final String AUTHORITY = "com.wz.reader.probe.host.test.file-faults";
   public static final int QUOTA_BYTES = 8192;
   public static final int CLOSE_ERROR_BYTES = 32768;
   private final ConcurrentHashMap<String, Transfer> transfers = new ConcurrentHashMap<>();
@@ -59,7 +59,7 @@ public final class PlatformFileFaultProvider extends ContentProvider {
     if (uid == android.os.Process.myUid()) return;
     try {
       PackageManager pm = getContext().getPackageManager();
-      if (uid == pm.getApplicationInfo("com.wz.reader", 0).uid
+      if (uid == pm.getApplicationInfo("com.wz.reader.probe.host", 0).uid
           && pm.checkSignatures(uid, android.os.Process.myUid()) == PackageManager.SIGNATURE_MATCH) return;
     } catch (PackageManager.NameNotFoundException ignored) { }
     throw new SecurityException("Only the matching instrumented app may use this test provider");

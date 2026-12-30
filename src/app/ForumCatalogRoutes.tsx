@@ -1,4 +1,5 @@
-import { useMemo, type ReactNode } from 'react';
+import { usePageDiagnostics } from './useAppDiagnosticsRuntime';
+import { useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import type { SearchRouteRuntimeValue } from '@/features/search/SearchRouteRuntime';
 import { useForumCatalogRuntime } from './useForumCatalogRuntime';
@@ -22,11 +23,14 @@ export function ForumCatalogRoutes({
     }
   ) => ReactNode;
 }) {
-  const { categories } = useForumCatalogRuntime(options);
-  const { titleEmojiActive } = options;
+  const screen = useSyncExternalStore(options.subscribeNavigation, options.getCurrentScreen);
+  usePageDiagnostics(screen, options.moreBusy);
+  const catalog = options.forScreen(screen);
+  const { categories } = useForumCatalogRuntime(catalog);
+  const { titleEmojiActive, readGateway } = catalog;
   const emojiQuery = useMemo(
-    () => titleEmojiQuery(options.readGateway.getEmojiUrls, titleEmojiActive),
-    [options.readGateway.getEmojiUrls, titleEmojiActive]
+    () => titleEmojiQuery(readGateway.getEmojiUrls, titleEmojiActive),
+    [readGateway.getEmojiUrls, titleEmojiActive]
   );
   const feed = routes?.feedRouteRuntime;
   const search = routes?.searchRouteRuntime;

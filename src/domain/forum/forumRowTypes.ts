@@ -158,6 +158,16 @@ export type PreparedTopicDetail = TopicDetail & {
 export type PreparedRepliesResponse = RepliesResponse & {
   items: PreparedReply[];
 };
+export const forumRowLimits = {
+  depth: 64,
+  nodes: 80,
+  media: 4,
+  text: 12000,
+  markup: 16384,
+  frames: 16384,
+  breakAfter: 2200
+};
+
 type FragmentMetrics = {
   domNodes: number;
   inlineImages: number;

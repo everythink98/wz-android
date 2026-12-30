@@ -29,7 +29,8 @@ import type {
   TopicDetail,
   TopicPoll
 } from './models';
-import { limits, pieces, element, literal, fallbackPieces, balancedMarkup } from './forumRowNodes';
+import { forumRowLimits as limits } from './forumRowTypes';
+import { pieces, element, literal, fallbackPieces, balancedMarkup } from './forumRowNodes';
 import { inlinePollAttribute, RowLayout } from './forumRowLayout';
 import { emptyToken } from './forumRowSelection';
 import type {

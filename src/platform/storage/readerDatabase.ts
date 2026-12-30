@@ -1,10 +1,12 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { isRecord } from '@/domain/shared/record';
-import type { Category } from '@/domain/forum/models';
+import type { Category, Topic } from '@/domain/forum/models';
 import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { categoryKey, topicKey, userKey } from '@/domain/forum/entityKeys';
 import {
   createEmptyReaderData,
+  mergeReaderData,
+  mergeReaderBackupSettings,
   followKey,
   followProfile,
   groupFollows,
@@ -29,7 +31,7 @@ import {
   type FollowedUserRecord,
   type FollowedUserRow
 } from '@/domain/reader/readerData';
-import { MAX_BACKUP_JSON_BYTES, utf8ByteLength } from '@/domain/reader/readerBackup';
+import { MAX_BACKUP_JSON_BYTES, utf8ByteLength, type parseReaderBackupJson } from '@/domain/reader/readerBackup';
 import {
   applyReaderSettings,
   historyChangedMessage,
@@ -66,7 +68,7 @@ type DeletionRow = Pick<RecordRow, 'key' | 'bytes'> & {
   markerBytes: number | null;
 };
 interface PrivateReaderCleanup {
-  privateKeys: string[];
+  privateKeys: Set<string>;
   followedUpdates: Omit<CleanupRow, 'kind'>[];
 }
 
@@ -107,7 +109,7 @@ export async function readReaderMeta(sql: ReaderSql) {
 
 // Local-only, optional on existing v4 databases. Keep this out of reader_meta so visits never rewrite a large index.
 // A private backup can remove portable markers, never the original local clear of a public visit.
-export async function readHistoryClears(sql: ReaderSql) {
+async function readHistoryClears(sql: ReaderSql) {
   const exists = await sql.getFirstAsync(
     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reader_history_clears'"
   );
@@ -223,17 +225,22 @@ const readerBytesExpression = `${readerBytesWithoutSettings} + length(CAST(setti
   + COALESCE((SELECT SUM(bytes) + COUNT(*) - COUNT(DISTINCT kind) FROM reader_records), 0)
   + COALESCE((SELECT SUM(bytes) + COUNT(*) - COUNT(DISTINCT kind) FROM reader_deleted), 0)`;
 
-export async function removePrivateReaderRecords(
-  sql: ReaderSql,
-  { privateKeys, followedUpdates }: PrivateReaderCleanup
-) {
-  if (!privateKeys.length && !followedUpdates.length) return;
-  for (const keys of readerBatches(privateKeys, maxReaderParameters)) {
+// 调用者只能执行一次完整的升级。清理前核对原账，清理后独立回读，再允许合并备份。
+export async function upgradeReaderRecords(sql: ReaderSql, legacyPrivateKeys: ReadonlySet<string>) {
+  const plan = await validatePrivateReaderCleanupInput(sql, legacyPrivateKeys);
+  await removePrivateReaderRecords(sql, plan);
+  await verifyPrivateReaderCleanup(sql, plan.privateKeys);
+  return plan.privateKeys;
+}
+
+async function removePrivateReaderRecords(sql: ReaderSql, { privateKeys, followedUpdates }: PrivateReaderCleanup) {
+  if (!privateKeys.size && !followedUpdates.length) return;
+  for (const keys of readerBatches([...privateKeys], maxReaderParameters)) {
     const where = `${topicCollectionRows} AND key IN (${keys.map(() => '?').join(',')})`;
     await sql.runAsync(`DELETE FROM reader_deleted WHERE ${where}`, keys);
     await sql.runAsync(`DELETE FROM reader_records WHERE ${where}`, keys);
   }
-  if (privateKeys.length) {
+  if (privateKeys.size) {
     await sql.runAsync(`UPDATE reader_counts SET
       records = (SELECT COUNT(*) FROM reader_records WHERE kind = reader_counts.kind),
       deleted = (SELECT COUNT(*) FROM reader_deleted WHERE kind = reader_counts.kind)`);
@@ -266,9 +273,9 @@ async function validateReaderCleanupAccounting(sql: ReaderSql) {
   return settings;
 }
 
-export async function validatePrivateReaderCleanupInput(
+async function validatePrivateReaderCleanupInput(
   sql: ReaderSql,
-  knownPrivateKeys?: ReadonlySet<string>
+  knownPrivateKeys: ReadonlySet<string>
 ): Promise<PrivateReaderCleanup> {
   const settings = await validateReaderCleanupAccounting(sql);
   const records = await sql.getAllAsync<CleanupRow>('SELECT kind, key, value, bytes FROM reader_records');
@@ -294,10 +301,10 @@ export async function validatePrivateReaderCleanupInput(
     const value = JSON.stringify(followedUsers[key]);
     followedUpdates.push({ key, value, bytes: readerRowBytes(userKey(followedUsers[key]!.user), value) });
   }
-  return { privateKeys: [...privateKeys], followedUpdates };
+  return { privateKeys, followedUpdates };
 }
 
-export async function verifyPrivateReaderCleanup(sql: ReaderSql, knownPrivateKeys: ReadonlySet<string>) {
+async function verifyPrivateReaderCleanup(sql: ReaderSql, knownPrivateKeys: ReadonlySet<string>) {
   await validateReaderCleanupAccounting(sql);
   const records = decodeReaderCollections(
     await sql.getAllAsync<PayloadRow>('SELECT kind, key, value FROM reader_records')
@@ -443,6 +450,19 @@ export interface ReaderPage {
 }
 
 const hasCategoryId = `COALESCE(json_extract(value, '$.topic.categoryId'), '') <> ''`;
+
+export async function readHistoryBaseline(
+  sql: ReaderSql,
+  key: string
+): Promise<Pick<Topic, 'replyCount' | 'replyWatermark'> | undefined> {
+  const row = await sql.getFirstAsync<{ value: string }>(
+    "SELECT value FROM reader_records WHERE kind='history' AND key=?",
+    key
+  );
+  if (!row) return;
+  const { replyCount, replyWatermark } = JSON.parse(row.value).topic as Topic;
+  return { replyCount, replyWatermark };
+}
 
 export async function readReaderCategories(
   sql: ReaderSql,
@@ -653,7 +673,8 @@ export class ReaderTransaction {
     return new ReaderTransaction(sql, meta, rows);
   }
 
-  static async initialize(sql: ReaderSql, settings: ReaderSettings) {
+  static async initialize(sql: ReaderSql, snapshot: ReaderData, previousBytes: number) {
+    const { settings } = snapshot;
     const empty = { ...createEmptyReaderData(), settings };
     await sql.runAsync(
       'INSERT INTO reader_meta(id,status,settings,bytes,nextOrdinal) VALUES(1,?,?,?,1)',
@@ -663,7 +684,10 @@ export class ReaderTransaction {
     );
     for (const kind of readerCollections)
       await sql.runAsync('INSERT INTO reader_counts(kind,records,deleted) VALUES(?,0,0)', kind);
-    return ReaderTransaction.open(sql);
+    const writer = await ReaderTransaction.open(sql);
+    if (readerCollections.some((kind) => writer.counts[kind].records || writer.counts[kind].deleted))
+      throw new Error('拒绝覆盖已存在的迁移资料。');
+    await writer.writeSnapshot(snapshot, { records: [], deleted: [] }, previousBytes);
   }
 
   private mark(kind: ReaderCollection, key: string, present: boolean, followName?: string) {
@@ -909,7 +933,13 @@ export class ReaderTransaction {
     if (command.type === 'visit') await this.trim('history', 'records', historyLimit);
   }
 
-  async apply(command: ReaderCommand) {
+  static async commit(sql: ReaderSql, command: ReaderCommand) {
+    const writer = await ReaderTransaction.open(sql);
+    await writer.apply(command);
+    return writer.finish({ reserveForSettings: command.type !== 'settings' });
+  }
+
+  private async apply(command: ReaderCommand) {
     if (readerCommandTargetsPrivateTopic(command)) return;
     switch (command.type) {
       case 'topic-summary':
@@ -940,7 +970,7 @@ export class ReaderTransaction {
     }
   }
 
-  setSettings(settings: ReaderSettings) {
+  private setSettings(settings: ReaderSettings) {
     const json = JSON.stringify(settings);
     if (json === this.meta.settings) return;
     this.meta.bytes += utf8ByteLength(json) - utf8ByteLength(this.meta.settings);
@@ -948,14 +978,25 @@ export class ReaderTransaction {
     this.change.settings = settings;
   }
 
-  async seed(snapshot: ReaderData) {
-    if (readerCollections.some((kind) => this.counts[kind].records || this.counts[kind].deleted)) {
-      throw new Error('拒绝覆盖已存在的迁移资料。');
+  static async merge(
+    sql: ReaderSql,
+    current: ReaderMeta,
+    backup: ReturnType<typeof parseReaderBackupJson>,
+    excluded: ReadonlySet<string>
+  ) {
+    const writer = await ReaderTransaction.open(sql, current);
+    if (backup.kind === 'settings') {
+      writer.setSettings(mergeReaderBackupSettings(parseStoredReaderSettings(current.settings), backup));
+      await writer.finish();
+      return;
     }
-    await this.writeSnapshot(snapshot, { records: [], deleted: [] });
+    const snapshot = await readVerifiedSnapshot(sql, current);
+    for (const key of excluded) snapshot.privateTopicKeys.add(key);
+    const merged = mergeReaderData(snapshot, backup, await readHistoryClears(sql));
+    await writer.writeSnapshot(merged, snapshot.rows);
   }
 
-  async writeSnapshot(snapshot: ReaderData, stored: SnapshotRows) {
+  async writeSnapshot(snapshot: ReaderData, stored: SnapshotRows, previousBytes = this.original.bytes) {
     this.setSettings(snapshot.settings);
     let bytes = readerBytesWithoutSettings + utf8ByteLength(this.meta.settings);
     for (const kind of readerCollections) {
@@ -964,6 +1005,7 @@ export class ReaderTransaction {
       }
     }
     this.meta.bytes = bytes;
+    await this.finish({ previousBytes });
   }
 
   private async writeSnapshotCollection(
@@ -1027,7 +1069,7 @@ export class ReaderTransaction {
     return collectionBytes + (unchanged ? utf8ByteLength(unchanged) : 0);
   }
 
-  async finish({
+  private async finish({
     previousBytes = this.original.bytes,
     reserveForSettings = false
   }: {

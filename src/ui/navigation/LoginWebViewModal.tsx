@@ -2,7 +2,7 @@ import { actionTarget, transparentBackground } from '@/ui/theme/layout';
 import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { type ComponentProps, type ReactNode } from 'react';
 import { Modal, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { CircleAlert, X, type LucideIcon } from 'lucide-react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
@@ -154,7 +154,7 @@ export function LoginWebViewSurface({
       <View style={[styles.loginWebViewBody, loadingBackground]} testID="login-webview-content">
         {loading ? (
           <View pointerEvents="none" style={styles.loading} accessibilityLiveRegion="polite">
-            <ActivityIndicator size="small" color={theme.primary} accessible={false} />
+            <BusyIndicator color={theme.primary} accessible={false} />
             <Text style={styles.loadingText}>{loadingText}</Text>
           </View>
         ) : null}

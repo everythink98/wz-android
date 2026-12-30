@@ -1,4 +1,4 @@
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from './BusyIndicator';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import {
   goBackFromFocusedRoute,
@@ -73,7 +73,7 @@ export function LoadingState({
     >
       {animating ? (
         <View style={styles.indicatorSlot}>
-          <ActivityIndicator accessible={false} color={theme.primary} size={18} />
+          <BusyIndicator accessible={false} color={theme.primary} size={18} />
         </View>
       ) : (
         <View testID="loading-indicator-space" style={styles.indicatorSpace} />

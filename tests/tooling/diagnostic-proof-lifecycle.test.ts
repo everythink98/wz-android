@@ -19,7 +19,6 @@ async function fixture(
     proofBuild?: { error: unknown };
     coldStop?: { error: unknown };
     stop?: { error: unknown };
-    composer?: { error: unknown };
     report?: { error: unknown };
     identityChangesAfterInstall?: boolean;
     identityChangesDuringBuild?: boolean;
@@ -44,24 +43,24 @@ async function fixture(
   const delay = vi.fn(async () => {
     now += failures.incompleteSnapshotReads ? 100 : 60_000;
   });
-  let report: { restorePassed: boolean } | undefined;
+  let report: { status: string } | undefined;
   type ExecOptions = { maxBuffer?: number; env?: NodeJS.ProcessEnv };
   const exec = vi.fn((command: string, args: readonly string[], options: ExecOptions = {}) => {
     if (command === process.execPath && args[0] === 'scripts/build-composer-editor.mjs') return '';
     if (command === 'git') return 'fixture-revision';
     if (args.join(' ') === 'devices') return 'emulator-7777 device\n';
     if (command.endsWith('aapt2') || command.endsWith('aapt2.exe'))
-      return "package: name='com.wz.reader' versionCode='42' versionName='fixture'";
+      return "package: name='com.wz.reader.probe' versionCode='42' versionName='fixture'";
     const operation = args.slice(2).join(' ');
-    if (operation === 'shell pm list packages -u') return 'package:android\npackage:com.wz.reader';
-    if (operation === 'shell pm path com.wz.reader') return 'package:/data/app/fixture/base.apk';
+    if (operation === 'shell pm list packages -u') return 'package:android\npackage:com.wz.reader.probe';
+    if (operation === 'shell pm path com.wz.reader.probe') return 'package:/data/app/fixture/base.apk';
     if (operation.startsWith('shell sha256sum'))
       return createHash('sha256')
         .update(JSON.stringify({ buildId: 'a'.repeat(32) }))
         .digest('hex');
     if (operation.startsWith('pull ')) return '';
     if (operation === 'emu avd name') return 'WZ_ImageRuntime_Test_API35\nOK\n';
-    if (operation === 'shell pidof com.wz.reader') {
+    if (operation === 'shell pidof com.wz.reader.probe') {
       if (failures.pidFailure === 'empty') return '';
       if (failures.pidFailure === 'offline')
         throw Object.assign(new Error('offline'), { status: 1, stderr: 'device offline', stdout: '' });
@@ -70,7 +69,7 @@ async function fixture(
       if (running) return '12345';
       throw Object.assign(new Error('no matching pid'), { status: 1, stdout: '', stderr: '' });
     }
-    if (operation === 'shell dumpsys package com.wz.reader')
+    if (operation === 'shell dumpsys package com.wz.reader.probe')
       return `firstInstallTime=${(installs && failures.identityChangesAfterInstall) || (proofBuilt && failures.identityChangesDuringBuild) ? '2026-01-02' : '2026-01-01'} 00:00:00\nappId=10123\nUser 0: installed=true\n`;
     if (operation.startsWith('install -r ')) {
       installs++;
@@ -80,7 +79,10 @@ async function fixture(
     if (operation.startsWith('shell am start ')) {
       if (operation.includes('.DiagnosticsProofFaultActivity') && failures.pidFailure === 'exit') return '';
       launchStates.push(running ? 'warm' : 'cold');
-      if (operation.includes('/.MainActivity') && (failures.snapshotBytes || failures.snapshotError)) {
+      if (
+        operation.includes('com.wz.reader.probe/com.wz.reader.MainActivity') &&
+        (failures.snapshotBytes || failures.snapshotError)
+      ) {
         const url = args[args.indexOf('-d') + 1];
         snapshot = JSON.stringify({
           proofToken: url.slice(url.lastIndexOf('/') + 1),
@@ -92,7 +94,7 @@ async function fixture(
       }
       throw false;
     }
-    if (operation === 'shell run-as com.wz.reader cat cache/diagnostic-proof.json') {
+    if (operation === 'shell run-as com.wz.reader.probe cat cache/diagnostic-proof.json') {
       snapshotReads++;
       if (failures.incompleteSnapshotReads && snapshotReads === 1)
         throw Object.assign(new Error('Snapshot not written yet'), { code: 'ENOENT' });
@@ -106,7 +108,7 @@ async function fixture(
         });
       return snapshot;
     }
-    if (operation === 'shell am force-stop com.wz.reader') {
+    if (operation === 'shell am force-stop com.wz.reader.probe') {
       stops++;
       if (stops === 1 && failures.coldStop) throw failures.coldStop.error;
       if (stops > 1 && failures.stop) throw failures.stop.error;
@@ -117,7 +119,6 @@ async function fixture(
   });
   const spawn = vi.fn((command: string, args: readonly string[], _options: { env?: NodeJS.ProcessEnv }) => {
     if (command.includes('gradlew') && args.includes('-I')) proofBuilt = true;
-    if (command.includes('npm') && failures.composer) return { error: failures.composer.error, status: 1 };
     if (command.includes('gradlew') && args.includes('-I') && failures.proofBuild)
       return { error: failures.proofBuild.error, status: 1 };
     return { status: 0 };
@@ -229,7 +230,7 @@ it.each(['prepare', 'proofBuild'] as const)(
       false
     );
     expect(result.remove).toHaveBeenCalledWith(result.temporary, { recursive: true, force: true });
-    expect(result.report?.restorePassed).toBe(true);
+    expect(result.report?.status).toBe('FAILED');
     if (result.outcome.kind !== 'failed') throw new Error('Expected setup failure');
     expect(result.outcome.error).toBe(failure);
   }
@@ -249,45 +250,47 @@ it('does not relaunch the exporter after an interrupted process-exit check', asy
   const result = await fixture({ snapshotBytes: 100, pidFailure: 'exit' });
   expect(result.outcome).toMatchObject({ kind: 'failed', error: expect.objectContaining({ message: 'timeout' }) });
   expect(result.launchStates).toEqual(['cold']);
-  expect(result.report?.restorePassed).toBe(true);
+  expect(result.report?.status).toBe('FAILED');
 });
 
 it('starts the first proof from a cold process even when installation restarted the app', async () => {
   const result = await fixture({ startsAfterInstall: true });
   expect(result.launchStates).toEqual(['cold']);
   expect(result.outcome).toEqual({ kind: 'failed', error: false });
-  expect(result.report?.restorePassed).toBe(true);
+  expect(result.report?.status).toBe('FAILED');
 });
 
-it('restores the ordinary entry without launching when the initial cold stop fails', async () => {
+it('does not launch or install a second APK when the initial cold stop fails', async () => {
   const coldStop = new Error('Initial stop failed');
   const result = await fixture({ coldStop: { error: coldStop } });
   expect(result.launchStates).toEqual([]);
   expect(result.outcome).toEqual({ kind: 'failed', error: coldStop });
-  expect(result.installs).toBe(2);
-  expect(result.report?.restorePassed).toBe(true);
+  expect(result.installs).toBe(1);
+  expect(result.report?.status).toBe('FAILED');
 });
 
-it('restores the ordinary entry after a failure to stop the proof app during cleanup', async () => {
+it('preserves cleanup failures without rebuilding or replacing any app', async () => {
   const stop = new Error('Stop failed');
   const result = await fixture({ stop: { error: stop } });
-  expect(result.spawn.mock.calls.filter(([command]) => command.includes('gradlew'))).toHaveLength(2);
-  expect(result.installs).toBe(2);
+  expect(result.spawn.mock.calls.filter(([command]) => command.includes('gradlew'))).toHaveLength(1);
+  expect(result.installs).toBe(1);
   expectProofCauses(result.outcome, false, stop);
 });
 
 it('reads a multi-megabyte valid snapshot and reaches the native fault action', async () => {
   const result = await fixture({ snapshotBytes: 2 * 1024 * 1024 });
   expect(result.outcome).toEqual({ kind: 'failed', error: false });
-  expect(result.exec.mock.calls.some(([, args]) => args.includes('com.wz.reader/.DiagnosticsProofFaultActivity'))).toBe(
-    true
-  );
+  expect(
+    result.exec.mock.calls.some(([, args]) =>
+      args.includes('com.wz.reader.probe/com.wz.reader.DiagnosticsProofFaultActivity')
+    )
+  ).toBe(true);
   expect(result.snapshotReads).toBe(1);
-  expect(result.report?.restorePassed).toBe(true);
+  expect(result.report?.status).toBe('FAILED');
 });
 
 it.each(['ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'] as const)(
-  'reports %s immediately without exposing subprocess output and restores the ordinary entry',
+  'reports %s immediately without exposing subprocess output',
   async (snapshotError) => {
     const result = await fixture({ snapshotError });
     if (result.outcome.kind !== 'failed' || !(result.outcome.error instanceof Error))
@@ -297,8 +300,8 @@ it.each(['ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'] as const)(
     expect(result.outputLines.join('')).not.toContain('SYNTHETIC_PRIVATE_LOG_FRAGMENT');
     expect(result.snapshotReads).toBe(1);
     expect(result.delay).not.toHaveBeenCalled();
-    expect(result.installs).toBe(2);
-    expect(result.report?.restorePassed).toBe(true);
+    expect(result.installs).toBe(1);
+    expect(result.report?.status).toBe('FAILED');
   }
 );
 
@@ -307,15 +310,7 @@ it('keeps polling a missing or partially written snapshot until valid JSON arriv
   expect(result.outcome).toEqual({ kind: 'failed', error: false });
   expect(result.snapshotReads).toBe(3);
   expect(result.delay).toHaveBeenCalledTimes(2);
-  expect(result.report?.restorePassed).toBe(true);
-});
-
-it('retains the original failure when the ordinary entry cannot be rebuilt', async () => {
-  const composer = new Error('Composer restoration failed');
-  const result = await fixture({ composer: { error: composer } });
-  expect(result.installs).toBe(1);
-  expect(result.remove).toHaveBeenCalledOnce();
-  expectProofCauses(result.outcome, false, composer);
+  expect(result.report?.status).toBe('FAILED');
 });
 
 it('removes only its owned temporary directory when report persistence fails', async () => {
@@ -326,11 +321,11 @@ it('removes only its owned temporary directory when report persistence fails', a
   expectProofCauses(result.outcome, false, report);
 });
 
-it('preserves a falsy primary error after successful ordinary restoration', async () => {
+it('preserves a falsy primary error after successful cleanup', async () => {
   const result = await fixture();
   expect(result.outcome).toEqual({ kind: 'failed', error: false });
-  expect(result.report?.restorePassed).toBe(true);
-  expect(result.installs).toBe(2);
+  expect(result.report?.status).toBe('FAILED');
+  expect(result.installs).toBe(1);
   expect(result.remove).toHaveBeenCalledWith(result.temporary, { recursive: true, force: true });
 });
 
@@ -338,10 +333,10 @@ it('keeps device mutations frozen after an installation identity anomaly', async
   const result = await fixture({ identityChangesAfterInstall: true });
   expect(result.installs).toBe(1);
   expect(
-    result.exec.mock.calls.some(([, args]) => args.slice(2).join(' ') === 'shell am force-stop com.wz.reader')
+    result.exec.mock.calls.some(([, args]) => args.slice(2).join(' ') === 'shell am force-stop com.wz.reader.probe')
   ).toBe(false);
   expect(result.spawn.mock.calls.filter(([command]) => command.includes('gradlew'))).toHaveLength(1);
-  expect(result.report?.restorePassed).toBe(false);
+  expect(result.report?.status).toBe('FAILED');
   expect(result.remove).toHaveBeenCalledOnce();
   if (result.outcome.kind !== 'failed' || !(result.outcome.error instanceof Error))
     throw new Error('Expected identity failure');
@@ -361,15 +356,13 @@ it('detects a replaced installation during the proof build before changing the d
 it.each(['launch', 'cold-stop'] as const)(
   'retains a falsy %s primary and every independent cleanup failure in attempt order',
   async (stage) => {
-    const composer = new Error('Composer restoration failed');
     const result = await fixture({
       ...(stage === 'cold-stop' ? { coldStop: { error: false } } : {}),
       stop: { error: undefined },
-      composer: { error: composer },
       report: { error: 0 }
     });
     expect(result.installs).toBe(1);
     expect(result.remove).toHaveBeenCalledOnce();
-    expectProofCauses(result.outcome, false, undefined, composer, 0);
+    expectProofCauses(result.outcome, false, undefined, 0);
   }
 );

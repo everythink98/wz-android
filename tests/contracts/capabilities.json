@@ -2,7 +2,7 @@
   "app": {
     "NAV-01": {
       "title": "底栏整格点击与角标",
-      "owners": ["src/app/AppNavigator.tsx"],
+      "owners": ["src/app/AppNavigator.tsx", "src/ui/navigation/NavBar.tsx", "src/ui/navigation/RetainedTabScene.tsx"],
       "tests": ["tests/ui/app/app-navigator.test.tsx"],
       "aliases": ["底部导航", "底部栏", "导航栏", "热区"]
     },
@@ -22,7 +22,10 @@
         "src/app/AppNavigator.tsx",
         "src/app/AppRoutes.tsx",
         "src/app/AppComposition.tsx",
-        "src/app/useAppRuntime.ts"
+        "src/app/useAppRuntime.ts",
+        "src/app/appNavigation.ts",
+        "src/app/useAppLifecycleRuntime.ts",
+        "src/app/ForumCatalogRoutes.tsx"
       ],
       "tests": [
         "tests/ui/app/app-navigation.test.tsx",
@@ -101,9 +104,14 @@
         "src/sources/searchRead.ts",
         "src/sources/readAggregation.ts",
         "src/features/search/SearchRoute.tsx",
-        "src/app/routes/useReadingRoutes.ts"
+        "src/app/routes/useReadingRoutes.ts",
+        "src/ui/controls/InputControls.tsx"
       ],
-      "tests": ["tests/ui/search/search-screen.test.tsx", "tests/ui/search/search-controller-ai.test.tsx"],
+      "tests": [
+        "tests/ui/search/search-screen.test.tsx",
+        "tests/ui/search/search-controller-ai.test.tsx",
+        "tests/ui/shared/button-and-input-controls.test.tsx"
+      ],
       "aliases": ["全站搜索"]
     },
     "SEARCH-02": {
@@ -242,8 +250,19 @@
         },
         {
           "aliases": ["引用", "附件"],
-          "owners": ["src/features/topic/components/TopicContentList.tsx"],
-          "tests": ["tests/ui/topic/topic-rich-text-selection.test.tsx"]
+          "owners": [
+            "src/features/topic/components/TopicContentList.tsx",
+            "src/features/topic/topicQuotes.ts",
+            "src/features/topic/model/quoteReads.ts",
+            "src/features/topic/components/TopicBodyQuoteCard.tsx",
+            "src/features/topic/model/replyListModel.ts"
+          ],
+          "tests": [
+            "tests/ui/topic/topic-rich-text-selection.test.tsx",
+            "src/features/topic/model/quoteReads.test.ts",
+            "tests/ui/topic/topic-quote-reads.test.tsx",
+            "src/features/topic/model/replyListModel.test.ts"
+          ]
         }
       ]
     },
@@ -259,7 +278,9 @@
         "src/features/topic/components/ReplyItem.tsx",
         "src/features/topic/useTopicReplyWindow.ts",
         "src/features/topic/useTopicReadingEntry.ts",
-        "src/sources/replyWindows.ts"
+        "src/sources/replyWindows.ts",
+        "src/ui/text/highlight.ts",
+        "src/features/topic/model/replySearch.ts"
       ],
       "tests": [
         "src/sources/nodeseek/reader.test.ts",
@@ -267,7 +288,8 @@
         "tests/ui/topic/topic-reply-pagination.test.tsx",
         "tests/ui/topic/topic-reply-filters.test.tsx",
         "tests/ui/shared/flash-list-scroll-correction.test.tsx",
-        "tests/ui/topic/topic-reading-entry.test.tsx"
+        "tests/ui/topic/topic-reading-entry.test.tsx",
+        "tests/integration/feature-helper-contracts.test.ts"
       ],
       "aliases": ["评论", "评论区", "回帖", "楼层", "回复列表", "滚动锚点", "评论补页"]
     },
@@ -284,7 +306,9 @@
         "src/features/topic/rendering/TopicBodyRenderer.tsx",
         "src/features/topic/components/TopicShareSheet.tsx",
         "src/features/topic/components/TopicSharePaper.tsx",
-        "src/platform/media/topicShareCapture.ts"
+        "src/platform/media/topicShareCapture.ts",
+        "src/features/topic/shareTopicImageFile.ts",
+        "src/platform/android/shareFile.ts"
       ],
       "tests": [
         "tests/ui/topic/topic-reply-pagination.test.tsx",
@@ -292,7 +316,8 @@
         "tests/ui/topic/topic-route-external-links.test.tsx",
         "src/features/topic/topicShareContent.test.ts",
         "tests/ui/topic/topic-share-sheet.test.tsx",
-        "tests/ui/topic/topic-action-bar.test.tsx"
+        "tests/ui/topic/topic-action-bar.test.tsx",
+        "src/features/topic/shareTopicImageFile.test.ts"
       ]
     },
     "USER-01": {
@@ -733,7 +758,9 @@
         "src/ui/composer/StructuredReplyComposer.tsx",
         "scripts/run-composer-device-proof.mjs",
         "src/ui/composer/editorRuntime.tsx",
-        "src/ui/composer/css.d.ts"
+        "src/ui/composer/css.d.ts",
+        "src/ui/composer/editorRuntimeDocument.ts",
+        "src/ui/composer/editorRuntimeCatalogs.ts"
       ],
       "tests": [
         "tests/ui/topic/composer-keyboard-viewport.test.tsx",
@@ -935,7 +962,8 @@
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/ReadNetworkDiagnostics.kt",
         "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohRanking.kt",
         "tests/fixtures/native-network-diagnostics.json",
-        "src/app/useAppDiagnosticsRuntime.ts"
+        "src/app/useAppDiagnosticsRuntime.ts",
+        "src/platform/android/shareFile.ts"
       ],
       "tests": [
         "tests/ui/more/more-screen.test.tsx",

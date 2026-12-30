@@ -4,7 +4,6 @@ import { Dimensions, StyleSheet, Text } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { TouchableRipple } from 'react-native-paper';
 import { act, fireEvent, render } from '../render';
-import { ancestor } from '../checks';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { AppSwitch, AppTextInput } from '@/ui/controls/InputControls';
 import { PopupMenu, PopupMenuItem } from '@/ui/controls/PopupMenu';
@@ -107,8 +106,7 @@ describe('Shared action and form controls', () => {
     try {
       await act(async () => Dimensions.set({ window: { ...original, fontScale: 0.9 } }));
       const view = await render(<AppTextInput label="缩放测试" />);
-      const field = () =>
-        ancestor(view.getByText('缩放测试', { includeHiddenElements: true }), (node) => !!node.props.onLayout);
+      const field = () => view.getByLabelText('缩放测试');
       expect(field()).toHaveStyle({ minHeight: 51 });
       await act(async () => Dimensions.set({ window: { ...original, fontScale: 2 } }));
       expect(field()).toHaveStyle({ minHeight: 112 });

@@ -6,12 +6,15 @@ import type { MainTabParamList } from './appRouteTypes';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createNavBarStyles } from './styles';
 
-export const tabNavItems: { value: keyof MainTabParamList; label: string; icon: LucideIcon }[] = [
-  { value: 'feed', label: '首页', icon: Home },
-  { value: 'search', label: '搜索', icon: Search },
-  { value: 'notifications', label: '消息', icon: Bell },
-  { value: 'more', label: '我的', icon: UserRound }
-];
+export const tabNavItems = {
+  feed: { label: '首页', icon: Home, freezeOnBlur: false, ownBackdrop: true },
+  search: { label: '搜索', icon: Search, freezeOnBlur: false, ownBackdrop: false },
+  notifications: { label: '消息', icon: Bell, freezeOnBlur: true, ownBackdrop: false },
+  more: { label: '我的', icon: UserRound, freezeOnBlur: true, ownBackdrop: true }
+} satisfies Record<
+  keyof MainTabParamList,
+  { label: string; icon: LucideIcon; freezeOnBlur: boolean; ownBackdrop: boolean }
+>;
 
 const tabIconSize = 24;
 
@@ -37,7 +40,7 @@ function TabBarLabel({ focused, label }: { focused: boolean; label: string }) {
 }
 
 export function MainTabButton(
-  props: BottomTabBarButtonProps & { item: (typeof tabNavItems)[number]; showBadge: boolean }
+  props: BottomTabBarButtonProps & { item: (typeof tabNavItems)[keyof MainTabParamList]; showBadge: boolean }
 ) {
   const focused = props['aria-selected'] === true;
   const scale = useSharedValue(1);

@@ -101,22 +101,6 @@ export function useMoreRoutes({
   const { networkProxyFetcher } = networkRuntime;
   const accountCommand = useLatestCallback(center.handleAccountCenterCommand);
   const moreProxyRuntime = useMoreProxy(networkRuntime);
-  const gateway = useMemo<MoreRouteRuntimeValue['account']['read']['gateway']>(
-    () => ({
-      getReadPlan: readGateway.getReadPlan,
-      getReadPlans: readGateway.getReadPlans,
-      getUserDetails: readGateway.getUserDetails,
-      getNodeSeekAccountOverview: readGateway.getNodeSeekAccountOverview,
-      getYaohuoAccountOverview: readGateway.getYaohuoAccountOverview,
-      getNodeSeekAttendanceBoard: readGateway.getNodeSeekAttendanceBoard,
-      getNodeSeekCredits: readGateway.getNodeSeekCredits,
-      getNodeSeekStardustCredits: readGateway.getNodeSeekStardustCredits,
-      getLinuxDoCreditAccount: readGateway.getLinuxDoCreditAccount,
-      getLinuxDoCreditTransactions: readGateway.getLinuxDoCreditTransactions
-    }),
-    [readGateway]
-  );
-
   const refreshMoreLinuxDoLevel = useLatestCallback(center.linuxDoLevel.refreshLinuxDoLevel);
   const closeMoreAccountPanels = useLatestCallback(closePanels);
   const moreAccountRuntime = useMemo<MoreRouteRuntimeValue['account']>(
@@ -125,7 +109,7 @@ export function useMoreRoutes({
       startupRecovery,
       enabledSessionSources,
       read: {
-        gateway,
+        gateway: readGateway,
         sessions: accountSessionViewModels,
         checkRestoredAccount,
         statusBusy
@@ -169,7 +153,7 @@ export function useMoreRoutes({
       appActive,
       startupRecovery,
       enabledSessionSources,
-      gateway,
+      readGateway,
       accountSessionViewModels,
       checkRestoredAccount,
       statusBusy,

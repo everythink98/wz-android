@@ -1,5 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { StoreError } from '@/domain/store/store';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -8,34 +9,6 @@ import { useStore } from './StoreContext';
 
 export function orderError(error: unknown) {
   return error instanceof StoreError ? error.message : '暂时无法核对订单，请重试。';
-}
-
-// 操作必须消费用户点击时看到的那一版。提交给 React 之前先同步替换，连点不能再消费一次。
-function orderVisit<S>(initial: S) {
-  let value = initial;
-  let controller = new AbortController();
-  let notify: (() => void) | undefined;
-  function set(next: S) {
-    value = next;
-    notify?.();
-  }
-  return {
-    subscribe(listener: () => void) {
-      notify = listener;
-      return () => {
-        notify = undefined;
-      };
-    },
-    read: () => value,
-    signal: () => controller.signal,
-    set,
-    reset(next: S) {
-      controller.abort();
-      controller = new AbortController();
-      set(next);
-    },
-    close: () => controller.abort()
-  };
 }
 
 export function useOrderVisit<S extends { phase: string }>(
@@ -48,25 +21,30 @@ export function useOrderVisit<S extends { phase: string }>(
   const client = useQueryClient();
 
   // 结算和订单详情的页面 key 已区分访问范围与商品或订单。这里处理同页暂停和恢复。
-  const [visit] = useState(() => orderVisit(initial));
-  const state = useSyncExternalStore(visit.subscribe, visit.read);
+  const [state, latest, publish] = useImmediateState<S>(initial);
+  const controller = useRef<AbortController | null>(null);
+  const reset = useLatestCallback((next: S) => {
+    controller.current?.abort();
+    controller.current = new AbortController();
+    publish(next);
+  });
   const pause = useLatestCallback(() => {
-    const next = suspend(visit.read());
-    // 唯一例外是已经挂载且仍属于当前页面的收银台。
-    if (next !== undefined) visit.reset(next);
+    const next = suspend(latest.current);
+    // 已挂载的收银台继续持有原操作。
+    if (next !== undefined) reset(next);
   });
   useLayoutEffect(() => {
-    if (visit.signal().aborted) visit.reset(initial);
+    if (!controller.current || controller.current.signal.aborted) reset(initial);
     const unsubscribe = subscribeBackground(pause);
     return () => {
       unsubscribe();
-      visit.close();
+      controller.current?.abort();
     };
-  }, [visit, pause, initial]);
+  }, [pause, initial, reset]);
   useLayoutEffect(() => {
-    if (!store.owned) visit.reset(initial);
+    if (!store.owned) reset(initial);
     else if (!store.active) pause();
-  }, [store.owned, store.active, pause, initial, visit]);
+  }, [store.owned, store.active, pause, initial, reset]);
 
   // 挂载的收银台未回到初始阶段，恢复前台时不抢先查单。
   const resume = useLatestCallback(open);
@@ -76,24 +54,24 @@ export function useOrderVisit<S extends { phase: string }>(
   }, [readable, state, initial, resume]);
 
   function activeSignal() {
-    const signal = visit.signal();
-    if (state === visit.read() && !signal.aborted && live.current.active) return signal;
+    const signal = controller.current?.signal;
+    if (signal && state === latest.current && !signal.aborted && live.current.active) return signal;
   }
   function ready() {
     const signal = activeSignal();
     if (signal && live.current.isCurrent()) return signal;
   }
   function edit(next: S) {
-    if (ready()) visit.set(next);
+    if (ready()) publish(next);
   }
   function begin(next: S) {
     const signal = activeSignal();
     if (!signal) return;
-    visit.set(next);
+    publish(next);
     return {
       signal,
       set: (result: S) => {
-        if (!signal.aborted) visit.set(result);
+        if (!signal.aborted) publish(result);
       },
       current: (error?: unknown) =>
         !signal.aborted &&

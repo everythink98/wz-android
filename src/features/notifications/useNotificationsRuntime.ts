@@ -1,3 +1,4 @@
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useQueries, useQueryClient, type QueryClient, type QueryObserverResult } from '@tanstack/react-query';
 import type { SourceErrorInfo } from '@/domain/forum/models';
@@ -190,14 +191,13 @@ type Background = { backgroundEnabled: boolean; backgroundError: string };
 function createInbox(
   initial: Input,
   client: QueryClient,
-  initialValue: StoreView,
+  storage: { readonly current: StoreView },
   publish: (view: StoreView) => void,
   setBackground: (value: (before: Background) => Background) => void
 ) {
   const token = Symbol('inbox');
   const alive = () => activeInbox === token;
   let input = initial;
-  let value = initialValue;
   const bootstrap = createNotificationBootstrap();
   const blocks = createNotificationReadBlocks();
   const deliveries = createNotificationForegroundDeliveries();
@@ -215,7 +215,7 @@ function createInbox(
   const projection = () =>
     project(
       input,
-      value,
+      storage.current,
       registry.getSnapshot(),
       blocks.getSnapshot(),
       bootstrap.restored,
@@ -223,18 +223,17 @@ function createInbox(
     );
   const enabled = (s: NotificationSource) =>
     input.hasCommittedSourceSettings && input.persistedNotificationAccess.enabled.includes(s);
-  function apply(state: NotificationState, loaded = value.loaded) {
+  function apply(state: NotificationState, loaded = storage.current.loaded) {
     if (!alive()) return;
-    value = { state, loaded };
-    publish(value);
+    publish({ state, loaded });
   }
   async function reload() {
     if (pendingPreference) await pendingPreference.catch(() => undefined);
-    const before = value;
+    const before = storage.current;
     const loaded = registry.getSnapshot();
     const next = await loadNotificationState();
-    if (before === value) apply(next, loaded);
-    else if (alive() && value.loaded !== loaded) await reload();
+    if (before === storage.current) apply(next, loaded);
+    else if (alive() && storage.current.loaded !== loaded) await reload();
   }
 
   function failure(error: unknown) {
@@ -261,7 +260,7 @@ function createInbox(
   async function sync() {
     const registration = projection().registration;
     if (!registration || !alive()) return;
-    const key = JSON.stringify([value.state.globalEnabled, registration]);
+    const key = JSON.stringify([storage.current.state.globalEnabled, registration]);
     if (lastRegistration?.key === key) return;
     const attempt = { key, failed: false };
     lastRegistration = attempt;
@@ -305,8 +304,8 @@ function createInbox(
     const saved = await operation.marker;
     if (storageRead) await storageRead;
     if (!alive()) return 'invalidated';
-    if (saved && !value.state.androidPermissionRequestStarted)
-      apply({ ...value.state, androidPermissionRequestStarted: true });
+    if (saved && !storage.current.state.androidPermissionRequestStarted)
+      apply({ ...storage.current.state, androidPermissionRequestStarted: true });
     if (observation && pendingPermission === observation) observePermission(granted);
     await sync();
     return permissionOutcome();
@@ -320,7 +319,11 @@ function createInbox(
   async function preparePermissionRequest(): Promise<NotificationOperationOutcome> {
     if (!alive()) return 'invalidated';
     if (!prompt) {
-      if (!value.state.globalEnabled || value.state.androidPermissionRequestStarted || bootstrap.granted)
+      if (
+        !storage.current.state.globalEnabled ||
+        storage.current.state.androidPermissionRequestStarted ||
+        bootstrap.granted
+      )
         return permissionOutcome();
       try {
         await ensureMessageNotificationChannel();
@@ -330,7 +333,9 @@ function createInbox(
         observePermission(undefined);
         return permissionOutcome();
       }
-      const latest = pendingPreference ? await pendingPreference.catch(() => value.state) : value.state;
+      const latest = pendingPreference
+        ? await pendingPreference.catch(() => storage.current.state)
+        : storage.current.state;
       if (!alive() || !bootstrap.restored) return 'invalidated';
       if (!latest.globalEnabled || latest.androidPermissionRequestStarted || bootstrap.granted)
         return permissionOutcome();
@@ -425,7 +430,7 @@ function createInbox(
     client.removeQueries(filter);
   }
   function cleanup(source: NotificationSource) {
-    const saved = value.state.sources[source];
+    const saved = storage.current.state.sources[source];
     return registry.runCleanup(source, async () => {
       await dismissSourceNotification(source, saved.notificationIdentifier, saved.identityKey);
       const next = await clearNotificationSourceForContentDisable(source, {
@@ -455,7 +460,7 @@ function createInbox(
   async function reconcile(source: NotificationSource, identity: string | undefined, epoch: number) {
     const previous = reconciling.get(source);
     if (previous && previous.identity === identity && previous.epoch === epoch) return;
-    const saved = value.state.sources[source];
+    const saved = storage.current.state.sources[source];
     if (identity === saved.identityKey) {
       reconciling.delete(source);
       return;
@@ -502,7 +507,7 @@ function createInbox(
     const lifecycle = registry.getSnapshot();
     const scan = projection();
     const disabled = notificationSources.filter((s) => {
-      const row = value.state.sources[s];
+      const row = storage.current.state.sources[s];
       return previous
         ? (previous.enabled.includes(s) && !enabled(s)) ||
             (committed!.disableCounts[s] ?? 0) > (previous.disableCounts[s] ?? 0)
@@ -536,13 +541,13 @@ function createInbox(
         continue;
       }
       if (!enabled(source) || status.phase !== 'clean') continue;
-      const saved = value.state.sources[source];
+      const saved = storage.current.state.sources[source];
       if (
         (!previous || resumed) &&
-        (!value.state.globalEnabled || !saved.intentEnabled) &&
+        (!storage.current.state.globalEnabled || !saved.intentEnabled) &&
         saved.notificationIdentifier
       )
-        void dismiss(source, value.state, true).catch(failure);
+        void dismiss(source, storage.current.state, true).catch(failure);
       const session = input.sessions[source];
       const epoch = input.sessionEpochs[source];
       if (
@@ -576,7 +581,8 @@ function createInbox(
         committed.enabled.some((source) => !previous?.enabled.includes(source))) &&
       notificationSources.some(
         (source) =>
-          lifecycle[source].phase === 'clean' && !notificationSourceCleanupSettled(lifecycle, value.loaded, source)
+          lifecycle[source].phase === 'clean' &&
+          !notificationSourceCleanupSettled(lifecycle, storage.current.loaded, source)
       )
     )
       void restoreStorage();
@@ -606,7 +612,7 @@ function createInbox(
       epoch === input.sessionEpochs[source] &&
       generation === deliveries.generation &&
       lifecycle === registry.getSnapshot()[source] &&
-      notificationDeliveryAllowed(value.state, source, job) &&
+      notificationDeliveryAllowed(storage.current.state, source, job) &&
       (!snapshotWindow || snapshotWindow.revision === latest.get(source))
     );
   }
@@ -669,7 +675,7 @@ function createInbox(
   }
 
   function deliveryScope(source: NotificationSource, identityKey: string) {
-    const scope = readNotificationDeliveryScope(value.state, source);
+    const scope = readNotificationDeliveryScope(storage.current.state, source);
     return scope?.identityKey === identityKey && eligible(source, identityKey) ? scope : undefined;
   }
 
@@ -735,7 +741,7 @@ function createInbox(
     const state = client.getQueryState<Snapshot>(forumQueryKeys.notificationSnapshot(target));
     if (state?.status !== 'success' || state.isInvalidated || state.data?.snapshot.total !== 0) return false;
     const age = Date.now() - state.dataUpdatedAt;
-    if (age < 0 || age >= 15_000 || value.state.sources[target.source].chat?.pending.length) return false;
+    if (age < 0 || age >= 15_000 || storage.current.state.sources[target.source].chat?.pending.length) return false;
     for (const mark of forumWrites(client, target).marks.values())
       if (mark.phase === 'pending' || mark.phase === 'retryable') return false;
     return true;
@@ -814,10 +820,13 @@ function createInbox(
 
 export function useNotificationsRuntime(input: Input) {
   const client = useQueryClient();
-  const [storage, publish] = useState(() => ({ state: defaultNotificationState(), loaded: registry.getSnapshot() }));
+  const [storage, currentStorage, publish] = useImmediateState<StoreView>(() => ({
+    state: defaultNotificationState(),
+    loaded: registry.getSnapshot()
+  }));
   const [background, setBackground] = useState({ backgroundEnabled: false, backgroundError: '' });
   const [centerVisible, setCenterVisible] = useState(false);
-  const [inbox] = useState(() => createInbox(input, client, storage, publish, setBackground));
+  const [inbox] = useState(() => createInbox(input, client, currentStorage, publish, setBackground));
   const { bootstrap, blocks, open } = inbox;
   const status = useSyncExternalStore(bootstrap.subscribe, bootstrap.getSnapshot);
   const errors = useSyncExternalStore(blocks.subscribe, blocks.getSnapshot);

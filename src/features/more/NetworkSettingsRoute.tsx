@@ -30,7 +30,7 @@ import {
 } from '@/platform/diagnostics/networkLog';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useOwnerSignal, useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { errorMessage } from '@/platform/network/errors';
@@ -278,7 +278,7 @@ function useConnectivityTest({
     results: Partial<Record<Source, Awaited<ReturnType<typeof checkForumConnectivity>>>>;
     controller?: AbortController;
   };
-  const [report, latest, publish] = useDraftState<Report | undefined>(undefined);
+  const [report, latest, publish] = useImmediateState<Report | undefined>(undefined);
   const shown = report?.target === target ? report : undefined;
 
   const test = async () => {
@@ -388,7 +388,7 @@ function NetworkSettingsOverview({
   openVerification?: () => void;
 }) {
   const { styles } = useReaderThemeStyles(createNetworkSettingsStyles);
-  const [change, latest, setChange] = useDraftState<NetworkChange | undefined>(undefined);
+  const [change, latest, setChange] = useImmediateState<NetworkChange | undefined>(undefined);
   const active = focused && !change?.visit.aborted ? change : undefined;
   const { systemNetwork, readSignal } = runtime;
   // Saved names and inactive profiles can change without replacing the admitted route.

@@ -1,6 +1,6 @@
 import { File, type FileHandle, Paths } from 'expo-file-system';
-import { createDiagnosticExport, discardDiagnosticExport } from './diagnosticExportFiles';
-import { androidShareDidNotStart } from '@/platform/android/shareChooserError';
+import { createDiagnosticExport } from './diagnosticExportFiles';
+import { prepareFileShare } from '@/platform/android/shareFile';
 import {
   safeScreen,
   safeSessionStatus,
@@ -515,21 +515,7 @@ export function initializeDiagnosticFileLogging() {
 }
 
 async function shareDiagnosticExport(content: string) {
-  const file = await createDiagnosticExport(content);
-  const sharing = await import('expo-sharing')
-    .then(async (module) => {
-      if (!(await module.isAvailableAsync())) throw new Error('当前设备不支持分享诊断日志');
-      return module;
-    })
-    .catch((error) => {
-      discardDiagnosticExport(file);
-      throw error;
-    });
-  // Android recipients can still open the file after the chooser returns.
-  try {
-    await sharing.shareAsync(file.uri, { mimeType: 'text/plain', dialogTitle: '分享诊断日志' });
-  } catch (error) {
-    if (androidShareDidNotStart(error)) discardDiagnosticExport(file);
-    throw error;
-  }
+  const share = await prepareFileShare('当前设备不支持分享诊断日志');
+  if (share)
+    await share(await createDiagnosticExport(content), { mimeType: 'text/plain', dialogTitle: '分享诊断日志' });
 }

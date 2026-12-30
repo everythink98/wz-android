@@ -124,6 +124,14 @@ describe('forum text and search results', () => {
     expect(stripHtml(highlightedPreEntity)).toBe(stripHtml(preHtml));
   });
 
+  it('counts whitespace between inline nodes when limiting highlights', () => {
+    const row = '<p>' + '<b>甲</b> '.repeat(25) + '</p>';
+    const result = highlightHtml(row, '甲');
+    expect(result).toContain('<mark>甲</mark>');
+    expect(htmlDomNodeCount(result)).toBeLessThanOrEqual(80);
+    expect(stripHtml(result)).toBe(stripHtml(row));
+  });
+
   it('keeps dense planned-row highlights inside serialized and DOM budgets', () => {
     const html = `<p>${'a '.repeat(6_000)}</p>`;
 

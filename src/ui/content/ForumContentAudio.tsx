@@ -1,4 +1,4 @@
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import Slider from '@react-native-community/slider';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { Platform, Pressable, Text, View, type StyleProp, type ViewStyle } from 'react-native';
@@ -92,7 +92,7 @@ export function ForumContentAudio({
           testID="forum-content-audio-play-glyph"
         >
           {waitingForLoad ? (
-            <ActivityIndicator color={theme.onPrimary} />
+            <BusyIndicator color={theme.onPrimary} />
           ) : failed ? (
             <RotateCcw color={theme.onPrimary} size={18} strokeWidth={2} />
           ) : playWhenReady ? (
@@ -156,7 +156,7 @@ export function ForumContentAudio({
               <Text style={[styles.time, { color: theme.muted }]}>{timeText}</Text>
               {loading || buffering ? (
                 <View style={styles.statusRow} accessibilityLiveRegion="polite">
-                  {buffering ? <ActivityIndicator size={11} color={theme.primary} /> : null}
+                  {buffering ? <BusyIndicator size={11} color={theme.primary} /> : null}
                   <Text style={[styles.time, { color: theme.muted }]}>{loading ? '加载中' : '缓冲中'}</Text>
                 </View>
               ) : null}

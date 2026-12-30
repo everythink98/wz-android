@@ -19,9 +19,8 @@ import { IconButton } from '@/ui/controls/ButtonControls';
 import { goBackFromFocusedRoute, NotificationOpenGuardContext } from '@/ui/navigation/appRouteActions';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import type { ReaderTheme } from '@/ui/theme/tokens';
-import type { Screen } from '@/ui/navigation/types';
 import type { MainTabParamList, NotificationOpenGuard, RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { currentAppRoute, navigationRef } from './appNavigation';
+import { navigationRef } from './appNavigation';
 import { ChevronLeft, Settings } from 'lucide-react-native';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -74,14 +73,15 @@ function MainTabsHost({
         detachInactiveScreens={false}
         safeAreaInsets={bottom === undefined ? undefined : { bottom: Math.max(bottom, MIN_TAB_BAR_BOTTOM_PADDING) }}
         screenLayout={({ children, route }) =>
-          route.name === 'feed' || route.name === 'more' ? children : <RouteBackdrop>{children}</RouteBackdrop>
+          tabNavItems[route.name].ownBackdrop ? children : <RouteBackdrop>{children}</RouteBackdrop>
         }
         screenOptions={({ route }) => {
-          const item = tabNavItems.find((entry) => entry.value === route.name) || tabNavItems[0];
+          const item = tabNavItems[route.name];
           const showBadge =
-            item.value === 'more' ? hasUpdateBadge : item.value === 'notifications' && hasUnreadNotifications;
+            route.name === 'more' ? hasUpdateBadge : route.name === 'notifications' && hasUnreadNotifications;
           return {
-            freezeOnBlur: route.name !== 'feed' && route.name !== 'search',
+            freezeOnBlur: item.freezeOnBlur,
+            title: item.label,
             headerShown: false,
             headerTitleStyle: styles.headerTitle,
             headerTitleAllowFontScaling: true,
@@ -95,9 +95,9 @@ function MainTabsHost({
             ),
             tabBarItemStyle: styles.navItem,
             tabBarButton: (props) => <MainTabButton {...props} item={item} showBadge={showBadge} />,
-            tabBarButtonTestID: `main-tab-${item.value}`,
+            tabBarButtonTestID: `main-tab-${route.name}`,
             tabBarAccessibilityLabel: showBadge
-              ? item.value === 'more'
+              ? route.name === 'more'
                 ? '我的，有可用更新'
                 : '消息，有新消息'
               : item.label,
@@ -105,15 +105,14 @@ function MainTabsHost({
           };
         }}
       >
-        <Tab.Screen name="feed" component={FeedRouteComponent} options={{ title: '首页' }} />
-        <Tab.Screen name="search" getComponent={loaders.search} options={{ title: '搜索' }} />
+        <Tab.Screen name="feed" component={FeedRouteComponent} />
+        <Tab.Screen name="search" getComponent={loaders.search} />
         <Tab.Screen
           name="notifications"
           getComponent={loaders.notifications}
           options={({ navigation }) => ({
             headerShown: true,
             headerShadowVisible: false,
-            title: '消息',
             headerRight: () => (
               <IconButton
                 icon={Settings}
@@ -126,7 +125,7 @@ function MainTabsHost({
             )
           })}
         />
-        <Tab.Screen name="more" getComponent={loaders.more} options={{ title: '我的' }} />
+        <Tab.Screen name="more" getComponent={loaders.more} />
       </Tab.Navigator>
     </NavigationBackdropProvider>
   );
@@ -163,23 +162,19 @@ export const AppNavigator = memo(function AppNavigator({
   notificationOpen?: NotificationOpenGuard;
   theme: ReaderTheme;
   onReady: () => void;
-  onScreenChange: (screen: Screen, routeKey: string) => void;
+  onScreenChange: () => void;
 }) {
   const { loaders } = tabs;
-  const publishCurrentScreen = () => {
-    const route = currentAppRoute();
-    onScreenChange(route.screen, route.routeKey);
-  };
   const navigator = (
     <NavigationBackdropProvider>
       <NavigationContainer
         ref={navigationRef}
         theme={navigationTheme}
         onReady={() => {
-          publishCurrentScreen();
+          onScreenChange();
           onReady();
         }}
-        onStateChange={publishCurrentScreen}
+        onStateChange={onScreenChange}
       >
         <Stack.Navigator
           screenLayout={({ children, route }) =>

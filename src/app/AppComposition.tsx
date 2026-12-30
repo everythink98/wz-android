@@ -70,13 +70,10 @@ export function AppComposition() {
   const startup = useAppStartupRuntime(runtime.routes?.onReady);
   const publishScreen = runtime.routes?.onScreenChange;
   const onRouteChange = startup.onRouteChange;
-  const onScreenChange = useCallback<ComponentProps<typeof AppRoutes>['onScreenChange']>(
-    (screen, routeKey) => {
-      publishScreen?.(screen, routeKey);
-      onRouteChange();
-    },
-    [onRouteChange, publishScreen]
-  );
+  const onScreenChange = useCallback(() => {
+    publishScreen?.();
+    onRouteChange();
+  }, [onRouteChange, publishScreen]);
   const renderRoutes = useCallback(
     (routes: ComponentProps<typeof AppRoutes>) => (
       <StartupPageLayoutProvider value={startup.onLayout}>

@@ -69,7 +69,7 @@ async function execute(mode: string, profile: string, token: string, status: (te
     status(checkpoint);
   };
   try {
-    await assertProofStorageBindings(token);
+    assertProofStorageBindings(token);
     if (mode === 'seed') {
       const data = fixture(profile);
       await seedReaderProof(data, token);

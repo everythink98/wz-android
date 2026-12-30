@@ -56,15 +56,15 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
   const state = {
     avd: 'WZ_ReaderStorage_API30_20260910',
     sdk: '30',
-    apkPath: '/data/app/~~fixture/com.wz.reader-fixture/base.apk',
+    apkPath: '/data/app/~~fixture/com.wz.reader.probe-fixture/base.apk',
     hash: digest,
     uid: '10167',
     packageUid: '10167',
     firstInstallTime: '2026-09-10 04:02:17',
     installed: true,
-    activity: 'com.wz.reader/com.wz.reader.MainActivity',
+    activity: 'com.wz.reader.probe/com.wz.reader.MainActivity',
     signerMismatch: false,
-    candidatePackage: 'com.wz.reader',
+    candidatePackage: 'com.wz.reader.probe',
     candidateVersion: 158,
     candidateBadging: true,
     replaceAfterPreflight: false,
@@ -85,7 +85,7 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
       return `Signer #1 certificate SHA-256 digest: ${(state.signerMismatch && candidate ? 'b' : 'a').repeat(64)}`;
     if (command === aapt) {
       if (candidate && !state.candidateBadging) return '';
-      return `package: name='${candidate ? state.candidatePackage : 'com.wz.reader'}' versionCode='${candidate ? state.candidateVersion : 155}' versionName='fixture'`;
+      return `package: name='${candidate ? state.candidatePackage : 'com.wz.reader.probe'}' versionCode='${candidate ? state.candidateVersion : 155}' versionName='fixture'`;
     }
     const operation = args?.slice(2).join(' ');
     if (operation === 'emu avd name') return `${state.avd}\nOK\n`;
@@ -93,10 +93,10 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
       if (state.replaceAfterPreflight) writeFileSync(apk, 'different signed proof');
       return state.sdk;
     }
-    if (operation === 'shell pm path com.wz.reader') return state.apkPath ? `package:${state.apkPath}\n` : '';
-    if (operation === 'shell dumpsys package com.wz.reader')
+    if (operation === 'shell pm path com.wz.reader.probe') return state.apkPath ? `package:${state.apkPath}\n` : '';
+    if (operation === 'shell dumpsys package com.wz.reader.probe')
       return `${state.sdk === '30' ? 'userId' : 'appId'}=${state.packageUid}\nfirstInstallTime=${state.firstInstallTime}\nUser 0: installed=${state.installed} hidden=false\n`;
-    if (operation === 'shell run-as com.wz.reader id -u') return state.uid;
+    if (operation === 'shell run-as com.wz.reader.probe id -u') return state.uid;
     if (operation?.startsWith('shell sha256sum ')) return `${state.hash}  ${state.apkPath}`;
     if (operation?.startsWith('shell cmd package resolve-activity ')) return state.activity;
     if (operation?.startsWith('pull ')) {
@@ -113,7 +113,7 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
       state.hash = state.hashAfterInstall;
       return 'Success';
     }
-    if (operation === 'shell am force-stop com.wz.reader') return '';
+    if (operation === 'shell am force-stop com.wz.reader.probe') return '';
     if (operation?.startsWith('shell am start ')) {
       state.launches++;
       const launch = new URL(String(args?.at(-1)));
@@ -121,12 +121,12 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
       [, state.profile, state.token] = launch.pathname.split('/');
       return '';
     }
-    if (operation === 'shell pidof com.wz.reader') {
+    if (operation === 'shell pidof com.wz.reader.probe') {
       const result = state.pidResults.shift();
       if (result instanceof Error) throw result;
       return result ?? String(123 + state.launches);
     }
-    if (operation === 'shell run-as com.wz.reader cat cache/reader-storage-proof.json')
+    if (operation === 'shell run-as com.wz.reader.probe cat cache/reader-storage-proof.json')
       return JSON.stringify({
         token: state.token,
         mode: state.mode,

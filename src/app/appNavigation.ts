@@ -39,18 +39,16 @@ const focused = () => (navigationRef.isReady() ? navigationRef.getCurrentRoute()
 export function currentAppRoute() {
   const route = focused();
   return {
+    route,
+    recoveryRoute: route
+      ? {
+          key: route.key,
+          tab: Object.hasOwn(tabs, route.name),
+          reading: route.name === 'Topic' && route.params?.topic?.source === 'linuxdo'
+        }
+      : undefined,
     screen: route ? (screens[route.name] ?? 'feed') : 'feed',
     routeKey: route && route.name !== 'ReadingSettings' ? route.key : ''
-  };
-}
-
-export function currentRecoveryRoute() {
-  const route = focused();
-  if (!route) return;
-  return {
-    key: route.key,
-    tab: Object.hasOwn(tabs, route.name),
-    reading: route.name === 'Topic' && route.params?.topic?.source === 'linuxdo'
   };
 }
 

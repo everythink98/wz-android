@@ -61,23 +61,6 @@ export function useTopicRoutes({
 }: TopicInputs) {
   const nodeSeekMediaUserAgent = getNodeSeekUserAgent();
   const effectiveNodeSeekUserId = confirmedNodeSeekUserId(accountSessionViewModels.nodeseek);
-  const topicReadGateway = useMemo<TopicRouteRuntimeValue['account']['readGateway']>(
-    () => ({
-      getReadPlan: readGateway.getReadPlan,
-      getReadPlans: readGateway.getReadPlans,
-      getTopic: readGateway.getTopic,
-      getReplies: readGateway.getReplies,
-      getReply: readGateway.getReply,
-      getTopicExtras: readGateway.getTopicExtras,
-      getYaohuoOpeningPage: readGateway.getYaohuoOpeningPage,
-      getTopicReading: readGateway.getTopicReading,
-      reading: readGateway.reading,
-      getLinuxDoInteractionConfig: readGateway.getLinuxDoInteractionConfig,
-      getEmojiUrls: readGateway.getEmojiUrls,
-      getYaohuoTopicManagement: readGateway.getYaohuoTopicManagement
-    }),
-    [readGateway]
-  );
   const topicRouteRuntime = useMemo<TopicRouteRuntimeValue>(
     () => ({
       enabledSources,
@@ -86,7 +69,7 @@ export function useTopicRoutes({
         requestReadVerification,
         showLinuxDoVerification,
         showYaohuoLogin,
-        readGateway: topicReadGateway,
+        readGateway,
         openLogin: openAccountSurface,
         sessionEpochs: forumSessionEpochs,
         beginLinuxDoPacketAuthorization,
@@ -114,7 +97,7 @@ export function useTopicRoutes({
       requestReadVerification,
       showLinuxDoVerification,
       showYaohuoLogin,
-      topicReadGateway,
+      readGateway,
       openAccountSurface,
       forumSessionEpochs,
       readerContext,

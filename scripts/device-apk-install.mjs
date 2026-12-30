@@ -1,3 +1,4 @@
+import { proofTestPackage } from './isolated-proof-avd.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -21,7 +22,7 @@ export function inspectDeviceApk(apk, signer = findApkSignerJar()) {
   if (
     !metadata ||
     !Number.isSafeInteger(metadata.versionCode) ||
-    (metadata.versionCode === 0 && metadata.package !== 'com.wz.reader.test') ||
+    (metadata.versionCode === 0 && metadata.package !== proofTestPackage) ||
     !certificate
   )
     throw new Error('Missing APK package, versionCode or signer; installation frozen');

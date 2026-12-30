@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { useIsFocused, useNavigation } from '@react-navigation/native';
 import { errorMessage } from '@/platform/network/errors';
@@ -14,7 +14,9 @@ export function NotificationSettingsRoute() {
   const navigation = useNavigation();
   const runtime = useNotificationSettingsRuntime();
   const latestRuntimeRef = useCommittedRef(runtime);
-  const [operation, currentOperation, setOperation] = useDraftState<{ phase: 'confirming' | 'running' } | null>(null);
+  const [operation, currentOperation, setOperation] = useImmediateState<{ phase: 'confirming' | 'running' } | null>(
+    null
+  );
   const focused = useIsFocused();
   const visit = useScopedVisit(focused ? 'settings' : null);
   const current = useCallback(() => visit.isCurrent() && navigation.isFocused(), [navigation, visit]);

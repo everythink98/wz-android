@@ -6,7 +6,6 @@ import type { ReadGateway } from '@/sources/readGateway';
 import type { Source } from '@/domain/forum/models';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { installTopicRouteDispatch } from '@/ui/navigation/appRouteActions';
-import type { Screen } from '@/ui/navigation/types';
 import { appRouteKeys, hasAppRoute, navigationRef } from './appNavigation';
 
 export function useAppTopicNavigationRuntime({
@@ -22,7 +21,7 @@ export function useAppTopicNavigationRuntime({
   readGateway: Pick<ReadGateway, 'getReadPlan' | 'getTopic'>;
   sessions: SiteSessionViewModels;
   sessionsReady: boolean;
-  publishNavigationScreen: (screen: Screen, routeKey: string) => void;
+  publishNavigationScreen: () => void;
 }) {
   const queryClient = useQueryClient();
   const [entryPrefetch] = useState(() => createTopicEntryPrefetch(queryClient));
@@ -45,8 +44,8 @@ export function useAppTopicNavigationRuntime({
   });
   useLayoutEffect(() => installTopicRouteDispatch(dispatchTopic), [dispatchTopic]);
   useLayoutEffect(() => () => entryPrefetch.discardRemoved(() => false), [entryPrefetch]);
-  const onScreenChange = useLatestCallback((screen: Screen, routeKey: string) => {
-    publishNavigationScreen(screen, routeKey);
+  const onScreenChange = useLatestCallback(() => {
+    publishNavigationScreen();
     entryPrefetch.discardRemoved(hasAppRoute, appRouteKeys);
   });
   return { entryPrefetch, onScreenChange };

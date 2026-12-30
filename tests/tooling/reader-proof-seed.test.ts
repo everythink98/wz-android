@@ -12,17 +12,14 @@ const harness = vi.hoisted(() => ({
   root: '',
   sandbox: '',
   failWrite: false,
-  crossDriverOpens: 0,
-  wrongBinding: false,
   processIdentity: 'process-' + 'b'.repeat(32),
-  validBuild: true,
-  nativeSidecar: ''
+  validBuild: true
 }));
-function storage(name: string) {
+function storage() {
   function withSidecar<T>(read: (db: DatabaseSync) => T): T {
-    const directory = path.join(harness.sandbox, 'databases');
+    const directory = path.join(harness.root, '../../databases');
     mkdirSync(directory, { recursive: true });
-    const db = new DatabaseSync(path.join(directory, name || harness.nativeSidecar));
+    const db = new DatabaseSync(path.join(directory, 'AsyncStorage'));
     try {
       db.exec('CREATE TABLE IF NOT EXISTS Storage(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
       return read(db);
@@ -31,23 +28,8 @@ function storage(name: string) {
     }
   }
   return {
-    getItem: async (key: string) => {
-      const probe = !name && /^reader-storage-proof-binding:process-[a-f0-9]{32}:[a-f0-9]{32}$/u.test(key);
-      if (probe && harness.nativeSidecar !== namespace.sidecar) return null;
-      return withSidecar((db) => {
-        const row = db.prepare('SELECT value FROM Storage WHERE key=?').get(key);
-        if (probe) {
-          if (row) throw new Error('Occupied proof binding');
-          const file = harness.wrongBinding ? 'default' : namespace.sidecar;
-          return `${harness.sandbox}/databases/${file}:${key}`;
-        }
-        return row?.value ?? null;
-      });
-    },
-    removeItem: async (key: string) =>
-      withSidecar((db) => {
-        db.prepare('DELETE FROM Storage WHERE key=?').run(key);
-      }),
+    getItem: async (key: string) =>
+      withSidecar((db) => db.prepare('SELECT value FROM Storage WHERE key=?').get(key)?.value ?? null),
     getAllKeys: async () =>
       withSidecar((db) =>
         db
@@ -65,7 +47,7 @@ function storage(name: string) {
   };
 }
 vi.mock('@react-native-async-storage/async-storage', () => ({
-  default: storage('')
+  default: storage()
 }));
 vi.mock('expo-sqlite', async () => {
   const { wrapSqliteDatabaseSync } = await import('../helpers/fileBackedSqlite');
@@ -75,7 +57,6 @@ vi.mock('expo-sqlite', async () => {
     },
     deleteDatabaseAsync: async (name: string, directory = harness.root) => rmSync(path.join(directory, name)),
     openDatabaseAsync: async (name: string, _options?: unknown, directory = harness.root) => {
-      if (name === namespace.sidecar) harness.crossDriverOpens++;
       mkdirSync(directory, { recursive: true });
       const databasePath = directory + '/' + name;
       return {
@@ -117,66 +98,30 @@ function rows(directory: string) {
 }
 beforeEach(() => {
   harness.sandbox = mkdtempSync(path.join(tmpdir(), 'wz-reader-proof-seed-')).replaceAll('\\', '/');
-  harness.root = harness.sandbox + '/files/SQLite';
-  harness.nativeSidecar = namespace.sidecar;
+  harness.root = harness.sandbox + '/' + namespace.package + '/files/SQLite';
   harness.validBuild = true;
   harness.failWrite = false;
-  harness.crossDriverOpens = 0;
-  harness.wrongBinding = false;
-  harness.processIdentity = 'process-' + 'b'.repeat(32);
-  existingRecords(harness.root);
 });
-it('checks the same live Room database twice without opening its WAL with a second SQLite driver', async () => {
-  const { assertPrivateSidecar } = await import('../../dev/reader-storage-proof/asyncStorage');
-  const sidecar = storage(namespace.sidecar);
-  await assertPrivateSidecar('3'.repeat(32));
-  await assertPrivateSidecar('3'.repeat(32));
-  expect(harness.crossDriverOpens).toBe(0);
-  expect(await sidecar.getAllKeys()).toEqual([]);
-});
-it('rejects a mismatched native path before removing any interrupted challenge or seeding data', async () => {
-  const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
-  const sidecar = storage(namespace.sidecar);
-  const key = 'reader-storage-proof-sidecar-challenge';
-  const previous = `v2:process-${'c'.repeat(32)}:${'7'.repeat(32)}`;
-  await sidecar.setMany({ [key]: previous });
-  harness.wrongBinding = true;
-  await expect(seedReaderProof(createEmptyReaderData(), '8'.repeat(32))).rejects.toThrow('outside the private');
-  expect(await sidecar.getItem(key)).toBe(previous);
-  expect(existsSync(path.join(harness.root, namespace.directory))).toBe(false);
-});
-it('can seed after an older process died between probe insertion and removal without touching original records', async () => {
-  const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
-  const original = rows(harness.root);
-  const sidecar = storage(namespace.sidecar);
-  const key = 'reader-storage-proof-sidecar-challenge';
-  await sidecar.setMany({ [key]: `v2:process-${'c'.repeat(32)}:${'7'.repeat(32)}` });
-  await seedReaderProof(createEmptyReaderData(), '8'.repeat(32));
-  expect(await sidecar.getItem(key)).toBeNull();
-  expect(rows(harness.root)).toEqual(original);
-});
-it.each([
-  ['foreign', 'unrelated'],
-  ['live', `v2:process-${'b'.repeat(32)}:${'1'.repeat(32)}`]
-])('preserves a %s sidecar challenge', async (_kind, value) => {
-  const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
-  const sidecar = storage(namespace.sidecar);
-  const key = 'reader-storage-proof-sidecar-challenge';
-  const original = rows(harness.root);
-  await sidecar.setMany({ [key]: value });
-  await expect(seedReaderProof(createEmptyReaderData(), '9'.repeat(32))).rejects.toThrow('Unowned or active');
-  expect(await sidecar.getItem(key)).toBe(value);
-  expect(rows(harness.root)).toEqual(original);
-});
+it.each(['com.wz.reader', 'com.wz.reader.e2e', 'com.wz.reader.probe.other'])(
+  'declines a proof in %s before opening storage',
+  async (pkg) => {
+    harness.root = harness.sandbox + '/' + pkg + '/files/SQLite';
+    const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
+    await expect(seedReaderProof(createEmptyReaderData(), '8'.repeat(32))).rejects.toThrow(
+      'Missing isolated proof storage bindings'
+    );
+    expect(existsSync(path.join(harness.sandbox, pkg))).toBe(false);
+  }
+);
 it.each(['empty', 'stale marker'])('refuses an occupied private database with %s', async (mode) => {
   const { seedReaderProof, ownerKey } = await import('../../dev/reader-storage-proof/seed');
-  const directory = path.join(harness.root, namespace.directory);
+  const directory = harness.root;
   existingRecords(directory);
-  if (mode === 'stale marker') await storage(namespace.sidecar).setMany({ [ownerKey]: 'isolated' });
+  if (mode === 'stale marker') await storage().setMany({ [ownerKey]: 'isolated' });
   const before = rows(directory);
   await expect(seedReaderProof(createEmptyReaderData(), '2'.repeat(32))).rejects.toThrow('unowned proof database');
   expect(rows(directory)).toEqual(before);
-  expect(await storage(namespace.sidecar).getItem('reader-data')).toBeNull();
+  expect(await storage().getItem('reader-data')).toBeNull();
 });
 it('requires authenticated storage for recovery and a valid run identity before claiming a new database', async () => {
   const { stageProofReader } = await import('../../dev/reader-storage-proof/seed');
@@ -185,15 +130,14 @@ it('requires authenticated storage for recovery and a valid run identity before 
   await expect(stageProofReader(data, 'bad', true)).rejects.toThrow('run identity');
   harness.validBuild = false;
   await expect(stageProofReader(data, '3'.repeat(32), true)).rejects.toThrow('run identity');
-  expect(existsSync(path.join(harness.root, namespace.directory))).toBe(false);
+  expect(existsSync(harness.root)).toBe(false);
 });
 it('seeds a fresh private store, preserves migrated data on write failure, then restages only its owned database', async () => {
   const { seedReaderProof, stageProofReader } = await import('../../dev/reader-storage-proof/seed');
-  const { openDatabaseAsync } = await import('../../dev/reader-storage-proof/sqlite');
-  const original = rows(harness.root);
+  const { openDatabaseAsync } = await import('expo-sqlite');
   const data = createEmptyReaderData();
   await seedReaderProof(data, '4'.repeat(32));
-  const sidecar = storage(namespace.sidecar);
+  const sidecar = storage();
   expect(JSON.parse(String(await sidecar.getItem('reader-data')))).toEqual(data);
   const db = await openDatabaseAsync('reader-data.db');
   try {
@@ -210,62 +154,12 @@ it('seeds a fresh private store, preserves migrated data on write failure, then 
     expect(await db.getFirstAsync("SELECT name FROM sqlite_schema WHERE name='reader_counts'")).toBeNull();
     expect(JSON.parse(String(await sidecar.getItem('reader-settings')))).toEqual(data.settings);
     await seedReaderProof(data, '7'.repeat(32));
-    expect(rows(harness.root)).toEqual(original);
+    expect(await db.getFirstAsync('PRAGMA application_id')).toEqual({ application_id: namespace.applicationId });
   } finally {
     await db.closeAsync();
   }
 });
-it('refuses a proof entry compiled against the default application stores', async () => {
-  const { assertProofStorageBindings } = await import('../../dev/reader-storage-proof/bindings');
-  await expect(assertProofStorageBindings('8'.repeat(32))).rejects.toThrow('Missing isolated proof storage bindings');
-});
 afterEach(() => {
   expect(path.dirname(path.resolve(harness.sandbox))).toBe(path.resolve(tmpdir()));
   rmSync(harness.sandbox, { recursive: true, force: true });
-});
-it.each(['empty', 'stale marker'])(
-  'preserves every existing record with %s in the production sidecar',
-  async (mode) => {
-    const { seedReaderProof, ownerKey } = await import('../../dev/reader-storage-proof/seed');
-    const sidecar = storage('default');
-    const records: Record<string, string> =
-      mode === 'stale marker' ? { [ownerKey]: 'isolated', 'keep-me': 'original' } : {};
-    await sidecar.setMany(records);
-    const previous = rows(harness.root);
-    await seedReaderProof(createEmptyReaderData(), '1'.repeat(32));
-    expect(rows(harness.root)).toEqual(previous);
-    expect(await sidecar.getAllKeys()).toEqual(Object.keys(records).sort());
-    for (const [key, value] of Object.entries(records)) expect(await sidecar.getItem(key)).toBe(value);
-  }
-);
-it('rejects a mixed build before the first probe can create the default database', async () => {
-  const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
-  harness.nativeSidecar = 'default';
-  const original = rows(harness.root);
-  await expect(seedReaderProof(createEmptyReaderData(), '9'.repeat(32))).rejects.toThrow('outside the private');
-  expect(existsSync(path.join(harness.sandbox, 'databases', 'default'))).toBe(false);
-  expect(existsSync(path.join(harness.root, namespace.directory))).toBe(false);
-  expect(rows(harness.root)).toEqual(original);
-});
-it('does not accept a stored binding value in place of a live private connection', async () => {
-  const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
-  const token = 'a'.repeat(32);
-  const key = `reader-storage-proof-binding:${harness.processIdentity}:${token}`;
-  const value = `${harness.sandbox}/databases/${namespace.sidecar}:${key}`;
-  const sidecar = storage(namespace.sidecar);
-  await sidecar.setMany({ [key]: value });
-  await expect(seedReaderProof(createEmptyReaderData(), token)).rejects.toThrow('Occupied proof binding');
-  expect(await sidecar.getItem(key)).toBe(value);
-  expect(existsSync(path.join(harness.root, namespace.directory))).toBe(false);
-});
-it('rejects a mixed build even with stale private and default sidecar markers', async () => {
-  const { seedReaderProof, ownerKey } = await import('../../dev/reader-storage-proof/seed');
-  const original = rows(harness.root);
-  await storage(namespace.sidecar).setMany({ [ownerKey]: 'isolated' });
-  harness.nativeSidecar = 'default';
-  await storage('default').setMany({ [ownerKey]: 'isolated', 'reader-data': 'user-sidecar' });
-  await expect(seedReaderProof(createEmptyReaderData(), '9'.repeat(32))).rejects.toThrow('outside the private');
-  expect(await storage('default').getItem('reader-data')).toBe('user-sidecar');
-  expect(await storage(namespace.sidecar).getAllKeys()).toEqual([ownerKey]);
-  expect(rows(harness.root)).toEqual(original);
 });

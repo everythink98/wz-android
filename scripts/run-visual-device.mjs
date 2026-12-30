@@ -1,3 +1,4 @@
+import { proofActivity } from './isolated-proof-avd.mjs';
 import { evidence, evidenceKey } from './verification-evidence.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { checkAndroidArtifact, checkReplayInputs, recordReplayInput } from './android-artifact.mjs';
@@ -228,7 +229,6 @@ export async function runVisualDevice(args = process.argv.slice(2)) {
   let report;
   try {
     const outcome = await withProofCheckpoint({
-      privateStorage: true,
       directory: path.join(root, '.codex-tmp', 'review-remediation-checkpoints', device.avd),
       device,
       prepare: () => installCheckedDeviceApk(root, build, { adb, pkg: device.package, apk, expected: before }),
@@ -241,7 +241,7 @@ export async function runVisualDevice(args = process.argv.slice(2)) {
           dirty: build.dirty,
           frames: []
         };
-        adb('shell', 'am', 'start', '-n', `${device.package}/.MainActivity`, '-f', '0x10008000');
+        adb('shell', 'am', 'start', '-n', proofActivity, '-f', '0x10008000');
         const rounds = visualRounds(values);
         for (let round = 1; round <= rounds; round++) {
           const target = path.join(directory, `round-${round}`);

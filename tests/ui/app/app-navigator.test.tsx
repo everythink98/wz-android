@@ -34,7 +34,6 @@ import type { Topic, UserReference } from '@/domain/forum/models';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { OriginalImageUpgradeBoundary, useOriginalImageUpgradeEnabled } from '@/platform/media/originalImageLoading';
 import type { NotificationOpenGuard, RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import type { Screen } from '@/ui/navigation/types';
 import { NavigationBackdropTarget } from '@/ui/navigation/NavigationGlass';
 import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
 import { pressLabels, act, fireEvent, render, waitFor, within } from '../render';
@@ -253,7 +252,7 @@ function Navigator({
   hasUnreadNotifications?: boolean;
   notificationOpen?: NotificationOpenGuard;
   onReady?: () => void;
-  onScreenChange?: (screen: Screen, routeKey: string) => void;
+  onScreenChange?: () => void;
 }) {
   return (
     <AppNavigator

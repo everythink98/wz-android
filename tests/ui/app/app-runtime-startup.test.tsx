@@ -91,6 +91,7 @@ let mockSessionsReady = true;
 let mockInitialForegroundReady = false;
 let mockFeedContentReady = false;
 let mockScreen = 'feed';
+const mockScreenListeners = new Set<() => void>();
 let mockDiscourseReading: ReadGateway['reading'] | undefined;
 const mockReadGateway = {
   ...inactiveNewTopics,
@@ -135,7 +136,10 @@ jest.mock('@/app/useAppLifecycleRuntime', () => ({
       onReady: mockHandleNavigationReady,
       onScreenChange: jest.fn(),
       openUserRoute: jest.fn(),
-      subscribeNavigation: () => () => undefined,
+      subscribeNavigation: (listener: () => void) => {
+        mockScreenListeners.add(listener);
+        return () => mockScreenListeners.delete(listener);
+      },
       width: 400
     };
     const stable = ReactModule.useRef(value);
@@ -480,6 +484,26 @@ describe('app runtime startup', () => {
   function renderAppWithRevision() {
     return renderHook((_props: { revision: number }) => useAppRuntime(), { initialProps: { revision: 0 } });
   }
+
+  it('keeps route changes local unless the account center becomes active or leaves', async () => {
+    const hook = await renderAppWithRevision();
+    const go = (screen: string) =>
+      act(async () => {
+        mockScreen = screen;
+        for (const listener of [...mockScreenListeners]) listener();
+      });
+    try {
+      mockUseAccountRuntime.mockClear();
+      for (const screen of ['topic', 'user', 'search', 'library', 'feed']) await go(screen);
+      expect(mockUseAccountRuntime).not.toHaveBeenCalled();
+      await go('more');
+      expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ moreSectionActive: true }));
+      await go('feed');
+      expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ moreSectionActive: false }));
+    } finally {
+      await hook.unmount();
+    }
+  });
 
   it('keeps technical identifiers and URL paths intact alongside real title emojis', async () => {
     const technical =
@@ -1000,7 +1024,7 @@ describe('app runtime startup', () => {
         showYaohuoLogin: mockNotify,
         readGateway: feed?.account.readGateway ?? mockReadGateway
       });
-      return { routes: app.routes, forumCatalog: app.forumCatalog, home };
+      return { routes: app.routes, forumCatalog: app.forumCatalog.forScreen('feed'), home };
     });
   }
 
@@ -1151,7 +1175,11 @@ describe('app runtime startup', () => {
   it('starts foreground transport immediately and background work after first Feed content', async () => {
     const { result: app, rerender } = await renderAppWithRevision();
 
-    expect(app.current.forumCatalog).toMatchObject({ active: true, deferSecondary: true, titleEmojiActive: false });
+    expect(app.current.forumCatalog.forScreen('feed')).toMatchObject({
+      active: true,
+      deferSecondary: true,
+      titleEmojiActive: false
+    });
     expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ readerDataLoaded: true }));
     expect(mockUseAppUpdateRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ autoCheck: false }));
 
@@ -1159,7 +1187,7 @@ describe('app runtime startup', () => {
     const sessionEpoch = mockForumSessionEpochs[source];
     const feed = app.current.routes!.feedRouteRuntime.account.readGateway;
     const topic = app.current.routes!.topicRouteRuntime.account.readGateway;
-    expect(app.current.forumCatalog.readGateway.getReadPlan(source, 'categories')).toMatchObject({
+    expect(app.current.forumCatalog.forScreen('feed').readGateway.getReadPlan(source, 'categories')).toMatchObject({
       source,
       sessionEpoch,
       operation: 'categories'
@@ -1180,7 +1208,7 @@ describe('app runtime startup', () => {
 
     await act(async () => app.current.routes!.feedRouteRuntime.onInitialContentReady());
     await act(async () => rerender({ revision: 1 }));
-    expect(app.current.forumCatalog).toMatchObject({ active: true, deferSecondary: false });
+    expect(app.current.forumCatalog.forScreen('feed')).toMatchObject({ active: true, deferSecondary: false });
     expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ readerDataLoaded: true }));
     expect(mockUseAppUpdateRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ autoCheck: true }));
   });
@@ -1257,7 +1285,7 @@ describe('app runtime startup', () => {
     const { result: app, rerender } = await renderAppWithRevision();
 
     expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ readerDataLoaded: true }));
-    expect(app.current.forumCatalog).toMatchObject({ active: false, titleEmojiActive: false });
+    expect(app.current.forumCatalog.forScreen('feed')).toMatchObject({ active: false, titleEmojiActive: false });
     expect(app.current.routes?.feedRouteRuntime.enabledSources).toEqual(['v2ex']);
     expect(mockUseNotificationsRuntime).toHaveBeenLastCalledWith(
       expect.objectContaining({ sessionsReady: false, remoteReady: false })
@@ -1266,7 +1294,7 @@ describe('app runtime startup', () => {
     mockSessionsReady = true;
     await act(async () => rerender({ revision: 1 }));
 
-    expect(app.current.forumCatalog.active).toBe(true);
+    expect(app.current.forumCatalog.forScreen('feed').active).toBe(true);
     expect(app.current.routes).not.toBeNull();
   });
 });

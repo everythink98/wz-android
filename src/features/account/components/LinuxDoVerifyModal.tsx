@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { ScrollView, Text, View } from 'react-native';
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { AppWebView } from '@/ui/AppWebView';
 import { getStage1AllowedSubframeOrigins } from '../customLoginScripts';
 import { LINUXDO_VERIFICATION_ORIGINS } from './linuxDoVerificationDocument';
@@ -215,7 +215,7 @@ export function LinuxDoVerifyModal(props: Props) {
         >
           <View style={styles.verificationContent}>
             <View style={styles.verificationStatusIcon}>
-              <ActivityIndicator size={28} color={styles.verificationAccent.color} accessible={false} />
+              <BusyIndicator size={28} color={styles.verificationAccent.color} accessible={false} />
             </View>
             <Text style={styles.verificationTitle}>正在确认{recovery ? '访问是否恢复' : '登录状态'}</Text>
             <Text style={styles.verificationBody}>

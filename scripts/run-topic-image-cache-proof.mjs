@@ -1,3 +1,4 @@
+import { proofPackage as pkg, readProofAvd } from './isolated-proof-avd.mjs';
 import { checkAndroidArtifact } from './android-artifact.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
@@ -10,7 +11,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PNG } from 'pngjs';
 import { assertMediaPressureAvd, readMediaPressureIdentity } from './run-media-pressure-device-proof.mjs';
-import { readProofAvd } from './isolated-proof-avd.mjs';
 
 const { values } = parseArgs({
   options: {
@@ -39,7 +39,6 @@ const output = resolveNewScratchOutput(
   values.output,
   'Use a new directory inside .codex-tmp'
 );
-const pkg = 'com.wz.reader';
 const adb = (args, binary = false) =>
   execFileSync('adb', ['-s', values.serial, ...args], {
     env: unsignedReleaseChildEnv(process.env, {}),

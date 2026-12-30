@@ -1,3 +1,9 @@
+import {
+  readProofAvd,
+  selectConnectedProofDevice,
+  proofPackage as packageName,
+  proofActivity
+} from './isolated-proof-avd.mjs';
 import ts from 'typescript';
 import { checkoutIdentity, finishAndroidBuild } from './android-artifact.mjs';
 import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
@@ -5,7 +11,6 @@ import { runProofCleanup } from './proof-cleanup.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { installDeviceApk, readIsolatedDeviceApk } from './device-apk-install.mjs';
-import { readProofAvd, selectConnectedProofDevice } from './isolated-proof-avd.mjs';
 import { deviceProofFixture, prepareProofInputs } from './device-proof-build.mjs';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,7 +24,6 @@ import {
 } from './diagnostic-symbols.mjs';
 
 const expectedAvd = 'WZ_ImageRuntime_Test_API35';
-const packageName = 'com.wz.reader';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** @param {string} [requestedSerial] */
@@ -221,8 +225,6 @@ export async function runDiagnosticDeviceProof() {
   const fixture = mkdtempSync(path.join(scratchRoot, 'diagnostic-device-proof-'));
   const reportPath = path.join(scratchRoot, `diagnostic-device-proof-report-${randomUUID()}.json`);
   const proofDir = path.join(fixture, 'build');
-  const ordinaryDir = path.join(fixture, 'ordinary', 'build');
-  const productionApk = path.join(ordinaryDir, 'outputs/apk/release/app-release.apk');
   const isolatedArgs = (dir) => [
     process.platform === 'win32' ? `"-PwzProofBuildDir=${dir}"` : `-PwzProofBuildDir=${dir}`,
     '-I',
@@ -243,11 +245,8 @@ export async function runDiagnosticDeviceProof() {
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`Gradle failed: ${result.status}`);
   };
-  let proofInstallation;
-  /** @type {'unchanged' | 'rebuild-and-reinstall' | 'device-frozen'} */
-  let restorePolicy = 'unchanged';
+  let installed = false;
   let proofPassed = false;
-  let restorePassed = false;
   let symbols;
   const results = [];
   let primaryFailure;
@@ -282,19 +281,15 @@ export async function runDiagnosticDeviceProof() {
       gitSha: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', env }).trim()
     });
     symbols = JSON.parse(readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
-    proofInstallation = installDeviceApk({
+    installDeviceApk({
       adb,
       pkg: packageName,
       apk: proofApk,
       allowNew: true,
       expected: initialInstallation,
-      previousApk: path.join(fixture, 'previous.apk'),
-      install: () => {
-        restorePolicy = 'device-frozen';
-        adb('install', '-r', proofApk);
-      }
+      previousApk: path.join(fixture, 'previous.apk')
     });
-    restorePolicy = 'rebuild-and-reinstall';
+    installed = true;
     // Installation can restart the process; this fixture reads its deep link only on mount.
     adb('shell', 'am', 'force-stop', packageName);
     const readSnapshot = () =>
@@ -309,7 +304,7 @@ export async function runDiagnosticDeviceProof() {
         'am',
         'start',
         '-n',
-        `${packageName}/.MainActivity`,
+        proofActivity,
         '-a',
         'android.intent.action.VIEW',
         '-d',
@@ -326,7 +321,8 @@ export async function runDiagnosticDeviceProof() {
     for (const mode of ['java', 'js', 'renderer', 'promise']) {
       process.stdout.write(`Diagnostic proof: ${mode}\n`);
       const ready = await launch(mode === 'java' ? 'export' : mode, mode === 'promise' ? 'settled' : 'ready');
-      if (mode === 'java') adb('shell', 'am', 'start', '-n', `${packageName}/.DiagnosticsProofFaultActivity`);
+      if (mode === 'java')
+        adb('shell', 'am', 'start', '-n', `${packageName}/com.wz.reader.DiagnosticsProofFaultActivity`);
       if (mode === 'promise') adb('shell', 'am', 'force-stop', packageName);
       await waitFor(`${mode} process exit`, pid, (value) => value === '');
       // ActivityManager exit attribution is collected after the crashed process has gone away.
@@ -340,35 +336,13 @@ export async function runDiagnosticDeviceProof() {
     throw error;
   } finally {
     const errors = [];
-    const status = () => (proofPassed && restorePassed && errors.length === 0 ? 'PASS' : 'FAILED');
+    const status = () => (proofPassed && errors.length === 0 ? 'PASS' : 'FAILED');
     runProofCleanup(
       primaryFailure,
       'Diagnostic proof cleanup failed',
       [
         () => {
-          if (restorePolicy === 'rebuild-and-reinstall') adb('shell', 'am', 'force-stop', packageName);
-        },
-        () => {
-          // Only a successful proof installation requires restoring the ordinary entry.
-          if (restorePolicy === 'rebuild-and-reinstall') {
-            const composer = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build:composer'], {
-              cwd: root,
-              env: buildEnv,
-              shell: process.platform === 'win32',
-              stdio: 'inherit'
-            });
-            if (composer.error) throw composer.error;
-            if (composer.status !== 0) throw new Error('Composer build failed while restoring the production entry.');
-            gradle([...isolatedArgs(ordinaryDir), ':app:assembleRelease']);
-            installDeviceApk({
-              adb,
-              pkg: packageName,
-              apk: productionApk,
-              expected: proofInstallation,
-              previousApk: path.join(fixture, 'installed-proof.apk')
-            });
-          }
-          restorePassed = restorePolicy !== 'device-frozen';
+          if (installed) adb('shell', 'am', 'force-stop', packageName);
         },
         () => {
           if (path.dirname(path.resolve(fixture)) !== path.resolve(scratchRoot))
@@ -378,7 +352,7 @@ export async function runDiagnosticDeviceProof() {
         () => {
           writeFileSync(
             reportPath,
-            `${JSON.stringify({ status: status(), serial, symbols, scenarios: results, restorePassed }, null, 2)}\n`
+            `${JSON.stringify({ status: status(), serial, symbols, scenarios: results }, null, 2)}\n`
           );
         },
         () => {

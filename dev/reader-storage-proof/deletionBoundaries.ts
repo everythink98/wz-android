@@ -19,7 +19,6 @@ export async function withReaderFixture(
       );
       const writer = await ReaderTransaction.open(db);
       await writer.writeSnapshot(data, { records: [], deleted: [] });
-      await writer.finish();
       await db.execAsync('COMMIT');
     } catch (error) {
       try {

@@ -1,6 +1,6 @@
 import { Fragment, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import { Image, Pressable, Text, View } from 'react-native';
-import { ActivityIndicator } from 'react-native-paper';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import {
   Check,
   CornerDownLeft,
@@ -437,7 +437,7 @@ export function TopicAttachmentPanel({
                 {file.name}
               </Text>
               <View style={styles.saveLine}>
-                {file.status === 'uploading' ? <ActivityIndicator size="small" color={theme.primary} /> : null}
+                {file.status === 'uploading' ? <BusyIndicator color={theme.primary} /> : null}
                 <Text
                   accessibilityLiveRegion="polite"
                   style={file.status === 'failed' || file.status === 'unknown' ? styles.error : styles.muted}

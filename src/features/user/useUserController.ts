@@ -197,8 +197,9 @@ export function useUserController(options: Options) {
     subscribed: active && !!id,
     refetchOnMount: true
   });
-  const error = needsId && !id ? resolution.error : profile.error;
-  const profileError = error ? sourceErrorFromUnknown(source, error) : null;
+  const resolving = needsId && !id;
+  const primary = resolving ? resolution : profile;
+  const profileError = primary.error ? sourceErrorFromUnknown(source, primary.error) : null;
   const denied = blocked ?? yaohuoReadBlock(plan, profileError);
   const access = { key, active, profile: denied ? undefined : profile.data, plan, current };
   const topics = useActivity(
@@ -251,9 +252,7 @@ export function useUserController(options: Options) {
     }
     try {
       if (!profile.data) {
-        await (needsId && !id
-          ? resolution.refetch({ throwOnError: true, cancelRefetch: false })
-          : profile.refetch({ throwOnError: true, cancelRefetch: false }));
+        await primary.refetch({ throwOnError: true, cancelRefetch: false });
         return current() ? 'completed' : 'stale';
       }
       const entry = getQueryEntry<UserRefresh>(client, staging.queryKey);
@@ -310,7 +309,7 @@ export function useUserController(options: Options) {
       resume: (signal) => resumeExactQuery(client, detail, current, signal)
     };
     let ordinary = '';
-    for (const failed of needsId && !id ? [lookupTask] : [task, topics.task, replies.task]) {
+    for (const failed of resolving ? [lookupTask] : [task, topics.task, replies.task]) {
       const error = client.getQueryState(failed.queryKey)?.error;
       if (!error || !claimReadError(client, handled, failed.queryKey, error)) continue;
       const info = sourceErrorFromUnknown(source, error);

@@ -14,7 +14,7 @@ import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { notificationOpenReceipt } from '@/ui/navigation/appRouteActions';
 import { linuxDoComposerServices } from '@/ui/composer/linuxDoComposerServices';
 import { subscribeBackground, useOwnerSignal, useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { errorMessage } from '@/platform/network/errors';
 import { RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
@@ -107,7 +107,7 @@ export function useNotificationConversationReply({
   const gateway = runtime.gateway;
 
   // Editing and then undoing is still a new draft for a late upload or native send receipt.
-  const [body, currentBody, setBody] = useDraftState({ content: '' });
+  const [body, currentBody, setBody] = useImmediateState({ content: '' });
   const [pendingUploadedImage, setPendingUploadedImage] = useState<string | null>(null);
   const [replyError, setReplyError] = useState('');
   const [replyStatus, setReplyStatus] = useState('');

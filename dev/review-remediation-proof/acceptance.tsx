@@ -71,7 +71,7 @@ export function AcceptanceProof({ mode, token }: { mode: string; token: string }
       throw new Error('Remote network denied by device acceptance');
     };
     void (async () => {
-      await assertProofStorageBindings(token);
+      assertProofStorageBindings(token);
       if (!active) return;
       const owner = await AsyncStorage.getItem('reader-storage-proof-owner');
       if (!active) return;

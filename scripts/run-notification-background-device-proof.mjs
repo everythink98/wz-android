@@ -1,3 +1,4 @@
+import { proofActivity } from './isolated-proof-avd.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
 import { randomUUID } from 'node:crypto';
@@ -80,7 +81,7 @@ function duration(text) {
 }
 function ownedJobs(jobs) {
   const header =
-    /^  JOB (?:#|(androidx\.work\.systemjobscheduler):)u\d+a\d+\/(\d+):[^\r\n]*com\.wz\.reader\/androidx\.work/gmu;
+    /^  JOB (?:#|(androidx\.work\.systemjobscheduler):)u\d+a\d+\/(\d+):[^\r\n]*com\.wz\.reader\.probe\/androidx\.work/gmu;
   return [...jobs.matchAll(header)].map(({ index, 1: namespace, 2: jobId }) => ({ index, namespace, jobId }));
 }
 export function nativeCompletion(log, processId, cutoff, done) {
@@ -170,7 +171,7 @@ export function verifyJobHistory(snapshot, jobId, registration, native, done, na
     .split(/\r?\n/u)
     .flatMap((line) => {
       const match =
-        /^\s*-([\da-z]+)\s+(START|STOP)(?:-P)?:\s+#u\d+a\d+\/(\d+)\s+(?:@([^@]+)@)?com\.wz\.reader\/androidx\.work\.impl\.background\.systemjob\.SystemJobService(?:\s+(.*))?$/u.exec(
+        /^\s*-([\da-z]+)\s+(START|STOP)(?:-P)?:\s+#u\d+a\d+\/(\d+)\s+(?:@([^@]+)@)?com\.wz\.reader\.probe\/androidx\.work\.impl\.background\.systemjob\.SystemJobService(?:\s+(.*))?$/u.exec(
           line
         );
       if (!match || match[3] !== jobId || match[4] !== registration.namespace) return [];
@@ -398,7 +399,7 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
       'start',
       '-W',
       '-n',
-      `${pkg}/.MainActivity`,
+      proofActivity,
       '-a',
       'android.intent.action.VIEW',
       '-d',
@@ -408,7 +409,6 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
   }
   try {
     const outcome = await withProofCheckpoint({
-      privateStorage: true,
       directory: path.resolve('.codex-tmp', 'review-remediation-checkpoints', device.avd),
       device,
       run: async () => {

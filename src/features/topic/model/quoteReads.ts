@@ -1,80 +1,46 @@
-import { replyKey } from '@/domain/forum/feed';
-import type { QuotedPostReference, Reply, Source } from '@/domain/forum/models';
-import {
-  quotedPostReferenceKey,
-  quotedPostsForSource,
-  replyQuotedPostInstanceKey,
-  type ToggleTopicBodyQuoteOptions
-} from '@/domain/forum/quotedPosts';
+import type { QuotedPostReference } from '@/domain/forum/models';
+import { quotedPostReferenceKey } from '@/domain/forum/quotedPosts';
 
-export type QuoteRequest = Pick<ToggleTopicBodyQuoteOptions, 'prefetch' | 'reference'>;
-type AuthorRequest = { prefetch: 'author'; reference: QuotedPostReference };
+export type QuoteRequest = {
+  reference: QuotedPostReference;
+  state: 'expanded' | 'collapsed' | 'accepted-answer';
+};
 
 export function visibleAuthorRequests(references: readonly QuotedPostReference[]) {
-  const requests: Record<string, AuthorRequest> = {};
+  const authors: Record<string, QuotedPostReference> = {};
   for (const reference of references) {
-    if (reference.source !== 'linuxdo') continue;
-    requests['author:' + quotedPostReferenceKey(reference)] = { prefetch: 'author', reference };
+    if (reference.source === 'linuxdo') authors[quotedPostReferenceKey(reference)] = reference;
   }
-  return requests;
+  return authors;
 }
 
 type QuoteRead = {
   key: string;
   reference: QuotedPostReference;
   requestedInstances: string[];
-  interactive: boolean;
   authorOnly: boolean;
 };
 
-export function planQuoteReads({
-  authorRequests,
-  quoteRequests,
-  expandedQuotes,
-  replies,
-  source
-}: {
-  authorRequests?: ReturnType<typeof visibleAuthorRequests>;
-  quoteRequests: Record<string, QuoteRequest>;
-  expandedQuotes: Record<string, boolean>;
-  replies: readonly Reply[];
-  source: Source;
-}) {
-  const active: Record<string, QuoteRequest | AuthorRequest> = {
-    ...authorRequests,
-    ...quoteRequests
-  };
-  // A tap already supplied its reference. Only restored expansions may need to look it up in the reply window.
-  const missing = new Set(Object.keys(expandedQuotes).filter((key) => expandedQuotes[key] && !active[key]));
-  for (const reply of replies) {
-    if (!missing.size) break;
-    if (!reply.quotedPosts?.length) continue;
-    const key = replyKey(reply);
-    for (const { reference, occurrence } of quotedPostsForSource(reply, source)) {
-      const instance = replyQuotedPostInstanceKey(key, reference, occurrence);
-      if (missing.delete(instance)) active[instance] = { reference };
-    }
+// Visibility owns author reads. A tap owns one occurrence, including its target
+// and the fact that the user has already revealed its images.
+export function planQuoteReads(
+  authors: ReturnType<typeof visibleAuthorRequests>,
+  requests: Record<string, QuoteRequest>
+) {
+  const reads = new Map<string, QuoteRead>();
+  for (const [key, reference] of Object.entries(authors)) {
+    reads.set(key, { key, reference, requestedInstances: [], authorOnly: true });
   }
-
-  // Multiple excerpts share one read, while loading and expansion remain local to each excerpt.
-  const byReference = new Map<string, QuoteRead>();
-  const previouslyOpened = new Set<string>();
-  for (const [instance, { reference, prefetch }] of Object.entries(active)) {
+  for (const [instance, { reference, state }] of Object.entries(requests)) {
     const key = quotedPostReferenceKey(reference);
-    if (!prefetch && !expandedQuotes[instance]) {
-      previouslyOpened.add(key);
-      continue;
-    }
-    let read = byReference.get(key);
+    let read = reads.get(key);
     if (!read) {
-      read = { key, reference, requestedInstances: [], interactive: false, authorOnly: true };
-      byReference.set(key, read);
+      if (state === 'collapsed') continue;
+      read = { key, reference, requestedInstances: [], authorOnly: false };
+      reads.set(key, read);
     }
-    read.requestedInstances.push(instance);
-    read.interactive ||= !prefetch;
-    read.authorOnly &&= prefetch === 'author';
+    read.authorOnly = false;
+    if (state === 'expanded') read.requestedInstances.push(instance);
   }
-  // A collapsed quote can still be visible as an author, with its images already revealed.
-  for (const read of byReference.values()) if (previouslyOpened.has(read.key)) read.authorOnly = false;
-  return [...byReference.values()];
+  return [...reads.values()];
 }

@@ -1,6 +1,31 @@
 # 阅坛全项目架构清理与验收记录
 
-**当前进度**　2026-12-31，14 个阶段的实现与针对性回归已完成。本轮完成第 11 至 14 阶段，待用户验收。各阶段的测试结果只覆盖当时的改动和说明中列出的环境。缺陷及现场证据以[未决清单](code-cleanup-map.md)为准。
+**当前进度**　2026-12-31，前 14 个阶段的代码已保存为 `31b85652`。以下记录本轮按维护成本复核后的 12 项改动。原阶段验收结果仅对应各自的构建和环境。缺陷及现场证据以[未决清单](code-cleanup-map.md)为准。
+
+## 本轮改动如何减少后续维护
+
+| 需求变化或风险 | 以前要同步的地方 | 现在的修改入口和保留的约束 |
+| --- | --- | --- |
+| 1　同一楼层多次引用 | 展开表、读取表和页面会话分别记录意图 | [引用请求](../src/features/topic/model/quoteReads.ts)按出现位置记录展开和收起，按楼层合并读取。作者预取和采纳答案有独立触发条件，收起保留已查看的图片。 |
+| 2　增加一项设备专项 | 复用日常包，另调 Metro、SQLite 别名和原生存储补丁来隔离数据 | [构建脚本](../scripts/device-proof-build.mjs)分配独立安装身份。删除三份存储适配代码，直接走正式存储实现。保留样本归属检查和超大旧值迁移。 |
+| 3　普通页面切换 | 根组件跟随所有页面名更新 | [根组件](../src/app/useAppRuntime.ts)只关注是否在「我的」。目录和诊断在需要实际页面名的位置订阅。 |
+| 4　登录文档挂载或离开 | 两组等待者与组件副作用分别处理 | [账号运行时](../src/features/account/useAccountRuntime.ts)由文档挂载和分离通知等待者。保留身份复核、登录交接和一次性只读续接。 |
+| 5　增加读取参数 | 页面路由逐项转发网关字段，多处拼装返回值 | [读取路由](../src/app/routes/useReadingRoutes.ts)直接传入受类型约束的读取接口。首页首轮竞速、后续刷新穿插、搜索取消和用户页重试仍由各场景决定。 |
+| 6　同一帧连续提交 | 草稿、消息和订单各自同步界面值与操作使用的值 | [即时状态](../src/ui/hooks/useImmediateState.ts)一次发布两个视图。订单离开时取消读取，支付确认、回执和写入权限仍由业务层决定。 |
+| 7　输入框或加载样式升级 | 同步维护 Paper 补丁和第三方渐变组件 | [输入控件](../src/ui/controls/InputControls.tsx)、[加载指示器](../src/ui/controls/BusyIndicator.tsx)和占位组件使用原生基础控件。撤销 Paper 补丁并移除 `expo-linear-gradient`，仍使用 Paper 的列表和菜单。 |
+| 8　分享取消或系统接管文件 | 图片和诊断导出分别判定能否分享、何时删除 | [分享入口](../src/platform/android/shareFile.ts)在写文件前检查可用性。确认未交给系统时才立即清理，各业务保留各自的容量和时限。 |
+| 9　本机资料迁移与写入 | 外层与数据库分别推进迁移和收尾 | [数据库](../src/platform/storage/readerDatabase.ts)统一迁移顺序、核对、合并、限额和事务收尾。保留数据库版本与已有备份格式。 |
+| 10　新增标签页或调整返回行为 | 栈顶信息跨层传递，标签配置分散 | [当前路由](../src/app/appNavigation.ts)统一读取页面和恢复目标，[标签配置](../src/ui/navigation/NavBar.tsx)集中定义显示与冻结行为，保留首页和搜索页驻留。 |
+| 11　正文高亮的长度与节点预算 | 命中后额外解析整行 DOM，并缓存 256 份标记 | [高亮](../src/ui/text/highlight.ts)直接统计序列化片段，与排版共用上限，计入空白文本节点。分享清洗仍需解析结构和属性。 |
+| 12　编辑器目录刷新与迟到结果 | 模板和投票各自维护任务、结果与发布流程 | [编辑器目录](../src/ui/composer/editorRuntimeCatalogs.ts)共用请求身份和发布流程。刷新时保留旧模板，投票资格重新确认，文档状态随编辑操作发布。 |
+
+**受控对照**　相同的五次普通页面切换，根组件因页面名变化产生的额外渲染由 5 次降为 0 次。进入和离开「我的」仍更新。普通文本、实体、表格和密集空白四类高亮命中样本，额外 DOM 解析由每次 1 次降为 0 次，未命中仍为 0 次，标记数一致。这两项只证明减少了工作量，实际帧耗时仍需匹配构建的设备采样。
+
+**针对性回归**　按测试文件去重，Jest 88 个文件 4,198 项，Vitest 50 个文件 1,562 项，Node 8 个文件 117 项，原生 JVM 8 组 1,032 项，合计 6,909 项通过。首页覆盖慢站完成前后刷新以及连续两次下拉。HLS 和 DASH 的共用测试改为等首段产生有效缓冲，避免 HLS 选轨前的通知让测试提前结束。两次播放各读取清单、分片仅请求一次的断言保持不变。
+
+**构建与边界**　类型、架构、改动文件静态检查、文档检查、编辑器构建和 Android 发布打包检查通过。实构并核对存储专项、原生宿主和测试包的身份，宿主包只作为安装身份与入口的构建证据。旧版同包名存储专项仍由最终 APK 检查拦截。没有执行全量 `verify`、安装、真站读写或发布。输入法、字号与焦点、设备上的覆盖安装和登录回调尚无本轮现场证据。
+
+**引用提示复验**　`REG-TOPIC-167` 经延迟响应复现后修复。正文与回复的每处引用独立展开，共用目标楼层的加载状态。只展开的位置显示「读取中」并允许收起。已采纳答案加载时可收起，禁止重复请求。六个相关界面测试文件 539 项、两个模型测试文件 21 项通过。
 
 ## 什么算业务不变
 
@@ -256,7 +281,7 @@
 
 ## 第 12 阶段　启动、导航与外观
 
-[应用装配](../src/app/useAppRuntime.ts)读取当前页面一次，直接决定目录、次要内容和标题表情何时可加载。诊断和「更多」共用同一个页面值。删掉两处重复订阅，保留离页时必须立即停止的工作。以后调整首屏推迟加载的条件，无需再同步目录组件和诊断组件的页面判断。
+第 12 阶段曾由[应用装配](../src/app/useAppRuntime.ts)统一订阅页面名，缩减了重复订阅，却使普通切页也触发根组件渲染。本轮已将页面名订阅移到目录和诊断所在的子树，根组件只接收「我的」是否激活。首屏加载条件仍集中维护。
 
 [阅读路由](../src/app/routes/useReadingRoutes.ts)从收藏、历史、密度和已读记录构建卡片索引。[主题导航](../src/app/useAppTopicNavigationRuntime.ts)保留进入页面时的预取和来源、身份检查，避免等到首帧以后才开始读取。[外观](../src/app/useAppTheme.ts)只从九项显示偏好派生样式，修改其他设置不会重建整套样式。深链仍需等导航就绪，登录跳转仍核对允许的目标。
 
@@ -311,7 +336,7 @@
 | 6　正文与媒体 | `forum-selection-proof`、`inline-layout-proof`、`image-runtime-proof`、`media-pressure-proof`、`topic-share-capture-proof` | `@mathjax/src`、`react-native-render-html`、`@react-native-community/slider`、`expo-image`、`expo-video`、`expo-sharing` | 依次核对公式缺省环境与字体、按需导入、拖动取消、图片重绑与账号隔离、全屏回拖与释放、分享中断时的单次回执。 |
 | 7　编辑与上传 | `composer-proof`、`upload-transport-proof` | `expo-document-picker` | 未知长度、超限或取消后再次选择。附件、字体及备份导入均要限量且清除本次临时文件。 |
 | 10　旧资料迁移 | `reader-storage-proof` | `@react-native-async-storage/async-storage` | 用隔离库迁移含多字节字符的超大旧值，内容一致且不接触用户库。 |
-| 12　导航与界面 | — | `@react-navigation/bottom-tabs`、`react-native-screens`、`expo-blur`、`react-native-paper`、`@react-native-masked-view/masked-view` | 反复切页、返回和中断转场，检查首帧、位置及模糊暂停。另验输入焦点、大字号和占位组件类型。 |
+| 12　导航与界面 | — | `@react-navigation/bottom-tabs`、`react-native-screens`、`expo-blur`、`@react-native-masked-view/masked-view` | 反复切页、返回和中断转场，检查首帧、位置及模糊暂停。另验输入焦点、大字号和占位组件类型。 |
 | 13　网络与更新 | `certificate-trust-proof`、`webview-gateway-proof`、`diagnostics-proof`、`app-update-proof` | `expo-file-system` | 更新和图片保存分别核对范围错位、截断、任务取消和进度归属。保留 200、206、416 的不同处理。 |
 | 14　共用运行时 | — | `react-native`、`react-native-reanimated`、`react-native-worklets` | 按改动块核对 Hermes 构建、网络取消、图片回收、滚动、行内布局及输入。动画另验空闲调度、重入、旧属性和事件回收。 |
 

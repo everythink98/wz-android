@@ -1,7 +1,7 @@
 import { readInstalledDeviceApk } from './device-apk-install.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { runProofCleanup } from './proof-cleanup.mjs';
-import { sharedApi35Avd } from './isolated-proof-avd.mjs';
+import { sharedApi35Avd, proofActivity, proofPackage } from './isolated-proof-avd.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,19 +15,11 @@ const proofNamespace = JSON.parse(
 );
 
 const databaseFiles = (file) => [file, `${file}-wal`, `${file}-shm`];
-const version2Files = [
+const PROOF_DATABASE_FILES = [
   'files/SQLite/reader-data.db',
   'databases/AsyncStorage',
-  'files/SQLite/composer-journal.db'
-].flatMap(databaseFiles);
-const PROOF_DATABASE_FILES = [...version2Files, ...databaseFiles('files/SQLite/topic-drafts.db')];
-const privateReader = `files/SQLite/${proofNamespace.directory}/reader-data.db`;
-const privateSidecar = `databases/${proofNamespace.sidecar}`;
-export const PRIVATE_PROOF_DATABASE_FILES = [
-  privateReader,
-  privateSidecar,
-  `files/SQLite/${proofNamespace.directory}/composer-journal.db`,
-  `files/SQLite/${proofNamespace.directory}/topic-drafts.db`
+  'files/SQLite/composer-journal.db',
+  'files/SQLite/topic-drafts.db'
 ].flatMap(databaseFiles);
 
 const hash = (bytes) => (bytes === null ? null : createHash('sha256').update(bytes).digest('hex'));
@@ -71,7 +63,7 @@ function readModes(device, fileHashes) {
 function assertIdentity(actual, expected) {
   if (
     ![...storageAvds.values()].some((names) => names.includes(actual.avd)) ||
-    actual.package !== 'com.wz.reader' ||
+    actual.package !== proofPackage ||
     !actual.uid ||
     !actual.firstInstallTime ||
     !actual.apkSha256 ||
@@ -150,7 +142,6 @@ function logicalSnapshot(directory, files, paths) {
       writeFileSync(target, bytes);
     }
     const [readerFile, , , storageFile, , , journalFile, , , draftFile] = paths;
-    const privateFixture = readerFile === privateReader;
     if (files[draftFile]) {
       const drafts = new DatabaseSync(path.join(scratch, draftFile), { readOnly: true });
       try {
@@ -163,14 +154,10 @@ function logicalSnapshot(directory, files, paths) {
     const reader = new DatabaseSync(path.join(scratch, readerFile), { readOnly: true });
     let tables;
     try {
-      if (
-        privateFixture &&
-        reader.prepare('PRAGMA application_id').get()?.application_id !== proofNamespace.applicationId
-      )
+      if (reader.prepare('PRAGMA application_id').get()?.application_id !== proofNamespace.applicationId)
         throw new Error('Refusing data without the private Reader database owner');
       // A newly staged private fixture has its owner and legacy sidecar before the first migration creates any tables.
       const fresh =
-        privateFixture &&
         reader.prepare('PRAGMA user_version').get()?.user_version === 0 &&
         !reader.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get();
       tables = fresh
@@ -215,14 +202,9 @@ function logicalSnapshot(directory, files, paths) {
 }
 
 function restore(directory, device, manifest) {
-  const paths =
-    manifest.version === 4
-      ? PRIVATE_PROOF_DATABASE_FILES
-      : manifest.version === 2
-        ? version2Files
-        : PROOF_DATABASE_FILES;
+  const paths = PROOF_DATABASE_FILES;
   if (
-    ![2, 3, 4].includes(manifest.version) ||
+    manifest.version !== 5 ||
     manifest.phase !== 'restoring' ||
     !validFileModes(paths, manifest.baseline, manifest.baselineModes) ||
     !validFileModes(paths, manifest.restoreFrom, manifest.restoreFromModes)
@@ -281,7 +263,6 @@ export async function resumeProofCheckpoint({ directory, device, leasePort = DEF
 export async function withProofCheckpoint({
   directory,
   device,
-  privateStorage = false,
   prepare = () => {},
   run,
   leasePort = DEFAULT_LEASE_PORT
@@ -296,13 +277,13 @@ export async function withProofCheckpoint({
       assertIdentity(previousIdentity);
       device.stop();
       assertIdentity(device.identity(), previousIdentity);
-      const paths = privateStorage ? PRIVATE_PROOF_DATABASE_FILES : PROOF_DATABASE_FILES;
+      const paths = PROOF_DATABASE_FILES;
       const originals = readFiles(device, paths);
       const baseline = hashes(originals);
       const baselineModes = readModes(device, baseline);
       const logicalHash = logicalSnapshot(directory, originals, paths);
       const manifest = {
-        version: privateStorage ? 4 : 3,
+        version: 5,
         token: randomUUID(),
         identity: previousIdentity,
         phase: 'running',
@@ -367,7 +348,7 @@ export function proofDeviceForSerial(serial, api = 35) {
       timeout: 60000,
       stdio: ['ignore', 'pipe', 'pipe']
     });
-  const pkg = 'com.wz.reader';
+  const pkg = proofPackage;
   const environment = () => {
     const avd = adb('emu', 'avd', 'name').split(/\r?\n/u)[0].trim();
     if (!storageAvds.get(api)?.includes(avd) || adb('shell', 'getprop', 'ro.build.version.sdk').trim() !== String(api))
@@ -376,8 +357,7 @@ export function proofDeviceForSerial(serial, api = 35) {
   };
   const avd = environment();
   const fixedFile = (file) => {
-    if (!PROOF_DATABASE_FILES.includes(file) && !PRIVATE_PROOF_DATABASE_FILES.includes(file))
-      throw new Error('Not a checkpoint database file');
+    if (!PROOF_DATABASE_FILES.includes(file)) throw new Error('Not a checkpoint database file');
     return file;
   };
   const fileExists = (file) => {
@@ -415,7 +395,7 @@ export function proofDeviceForSerial(serial, api = 35) {
         'android.intent.category.LAUNCHER',
         pkg
       );
-      if (runAsUid !== uid || !/^com\.wz\.reader\/(?:\.|com\.wz\.reader\.)MainActivity\s*$/mu.test(activity))
+      if (runAsUid !== uid || !activity.trim().split(/\r?\n/u).includes(proofActivity))
         throw new Error('Incomplete installed proof identity or missing MainActivity; device changes frozen');
       return {
         avd,

@@ -231,27 +231,27 @@ export function useFeedController(options: FeedOptions) {
   const network = useScopedVisit(options.availableNetwork ?? null);
   const current = useCommittedRef(options);
   const account = options.account;
-  const visibleSites =
-    enabled && !accountSurfaceActive
-      ? sessionSources.filter((site) => enabledSources.includes(site) && (all || site === feedSource))
-      : [];
-  const pendingSites = useStableQueryValue(
-    visibleSites.filter((site) => account?.sessions[site]?.restoredAccountPending)
-  );
-  const restoringSites = useStableQueryValue(
-    visibleSites.filter(
-      (site) =>
-        pendingSites.includes(site) ||
-        (account?.sessions[site]?.isVerifying && account.sessions[site]?.identityTrust === 'unknown')
-    )
-  );
-  const homeAdmission = useStableQueryValue(
-    isOrdinaryHome({ category, feedFilter })
-      ? visibleSites.filter(
-          (site) => site !== 'yaohuo' && (account?.sessions[site]?.localRestorePending || restoringSites.includes(site))
-        )
-      : []
-  );
+  const ordinaryHome = isOrdinaryHome({ category, feedFilter });
+  const pending: SessionSource[] = [];
+  const restoring: SessionSource[] = [];
+  const waitingForRestore: SessionSource[] = [];
+  if (enabled && !accountSurfaceActive && account) {
+    for (const site of sessionSources) {
+      if (!enabledSources.includes(site) || (!all && site !== feedSource)) continue;
+      const state = account.sessions[site];
+      if (!state) continue;
+      const checking = state.restoredAccountPending || (state.isVerifying && state.identityTrust === 'unknown');
+      if (state.restoredAccountPending) pending.push(site);
+      if (!ordinaryHome) continue;
+      if (checking) restoring.push(site);
+      if (site !== 'yaohuo' && (state.localRestorePending || checking)) waitingForRestore.push(site);
+    }
+  }
+  const { pendingSites, restoringSites, homeAdmission } = useStableQueryValue({
+    pendingSites: pending,
+    restoringSites: restoring,
+    homeAdmission: waitingForRestore
+  });
   const checkRestored = useLatestCallback((site: SessionSource, action?: 'retry') => {
     if (action) return account?.checkRestoredAccount(site, action);
     return account?.checkRestoredAccount(site);

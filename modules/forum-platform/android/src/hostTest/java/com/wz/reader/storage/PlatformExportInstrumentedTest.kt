@@ -239,7 +239,7 @@ class PlatformExportInstrumentedTest {
       awaitNode("diagnostic-passed")
       val exported = newExports()
       assertEquals(1, exported.size)
-      context.sendBroadcast(Intent("com.wz.reader.PLATFORM_DIAGNOSTIC_READ").setPackage("com.wz.reader.test"))
+      context.sendBroadcast(Intent("com.wz.reader.PLATFORM_DIAGNOSTIC_READ").setPackage("com.wz.reader.probe.host.test"))
       val deadline = SystemClock.elapsedRealtime() + 10000
       while (receiverResult.get() == null && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
       assertTrue("delayed receiver must read the file: ${receiverResult.get()}", receiverResult.get()?.startsWith("READ_OK\n") == true)

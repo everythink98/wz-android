@@ -1,3 +1,4 @@
+import { proofPackage as pkg, readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { checkAndroidArtifact } from './android-artifact.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import assert from 'node:assert/strict';
@@ -11,16 +12,16 @@ import { runProofCleanup } from './proof-cleanup.mjs';
 import { runAgentDevice } from './agent-device-runtime.mjs';
 import { installCheckedDeviceApk, readInstalledDeviceApk } from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
-import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { compileTouchTrace, touchTraceTimes } from './touch-trace.mjs';
 
 const {
-  values: { serial, apk: suppliedApk, match, code, repeat }
+  values: { serial, apk: suppliedApk, match, code, repeat, 'first-install': firstInstall }
 } = parseArgs({
   options: {
     serial: { type: 'string' },
     apk: { type: 'string' },
     match: { type: 'string' },
+    'first-install': { type: 'boolean' },
     code: { type: 'boolean', default: false },
     repeat: { type: 'string', default: '1' }
   }
@@ -43,8 +44,7 @@ const adb = (...args) =>
   }).trim();
 const avd = readProofAvd(adb);
 assert(['WZ_ForumSelection_Test_API35', sharedApi35Avd].includes(avd), 'Expected an isolated selection AVD');
-const pkg = 'com.wz.reader';
-const identity = readInstalledDeviceApk(adb, pkg);
+const identity = firstInstall ? null : readInstalledDeviceApk(adb, pkg);
 const originalIme = adb('shell', 'settings', 'get', 'secure', 'default_input_method');
 if (!apk) {
   const built = buildDeviceProof(root, {
@@ -55,7 +55,13 @@ if (!apk) {
   apk = built.apk;
   artifact = built.artifact;
 }
-const installed = installCheckedDeviceApk(root, artifact, { adb, pkg, apk, expected: identity });
+const installed = installCheckedDeviceApk(root, artifact, {
+  adb,
+  pkg,
+  apk,
+  expected: identity,
+  allowNew: identity === null
+});
 const scratch = path.resolve('.codex-tmp');
 mkdirSync(scratch, { recursive: true });
 const evidence = mkdtempSync(path.join(scratch, 'table-gesture-replay-'));

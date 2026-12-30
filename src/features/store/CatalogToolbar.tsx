@@ -9,12 +9,11 @@ import {
   UserRound,
   X
 } from 'lucide-react-native';
-import { useRef, useState, type ComponentRef } from 'react';
+import { useState } from 'react';
 import { Keyboard, Pressable, ScrollView, Text, View, useWindowDimensions } from 'react-native';
-import { Searchbar } from 'react-native-paper';
+import { SearchField } from '@/ui/controls/InputControls';
 import type { StoreCategory, StoreSort } from '@/domain/store/catalog';
 import { formatStorePrice } from '@/domain/store/store';
-import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { PopupMenu, PopupMenuItem } from '@/ui/controls/PopupMenu';
@@ -78,8 +77,7 @@ export function CatalogSearch({
 }) {
   const [draft, setDraft] = useState<{ search: string; text: string }>();
   const value = draft?.search === search ? draft.text : search;
-  const input = useRef<ComponentRef<typeof Searchbar>>(null);
-  const { styles, theme } = useReaderThemeStyles(createCatalogStyles);
+  const { styles } = useReaderThemeStyles(createCatalogStyles);
   function onChange(text: string) {
     setDraft(text ? { search, text } : undefined);
     if (!text && search) onSubmit('');
@@ -91,43 +89,30 @@ export function CatalogSearch({
     onSubmit(term);
   }
   return (
-    <Searchbar
-      ref={input}
+    <SearchField
       testID={target === '商品' ? 'store-search' : 'store-favorites-search'}
       accessibilityLabel={`搜索${target}`}
-      searchAccessibilityLabel={`聚焦搜索${target}`}
-      icon={() => <Search size={18} color={theme.muted} accessible={false} />}
-      clearIcon={() => null}
+      focusLabel={`聚焦搜索${target}`}
       style={styles.searchShell}
       inputStyle={styles.searchInput}
       autoFocus={target === '商品' && !search}
       value={value}
-      onChange={recordUserInteraction}
       onChangeText={onChange}
       placeholder={`搜索${target}`}
-      placeholderTextColor={theme.muted}
-      selectionColor={theme.primarySoft}
-      cursorColor={theme.primaryStrong}
-      selectionHandleColor={theme.primaryStrong}
-      autoCapitalize="none"
-      autoCorrect={false}
-      returnKeyType="search"
       onSubmitEditing={submit}
-      onIconPress={() => input.current?.focus()}
-      right={() => (
-        <View style={styles.row}>
-          {value ? <IconButton icon={X} iconOnly label={`清空${target}搜索`} onPress={() => onChange('')} /> : null}
-          <View style={styles.separator} />
-          <AppButton
-            label="搜索"
-            accessibilityLabel={`提交${target}搜索`}
-            variant="primary"
-            style={styles.submit}
-            onPress={submit}
-          />
-        </View>
-      )}
-    />
+    >
+      <View style={styles.row}>
+        {value ? <IconButton icon={X} iconOnly label={`清空${target}搜索`} onPress={() => onChange('')} /> : null}
+        <View style={styles.separator} />
+        <AppButton
+          label="搜索"
+          accessibilityLabel={`提交${target}搜索`}
+          variant="primary"
+          style={styles.submit}
+          onPress={submit}
+        />
+      </View>
+    </SearchField>
   );
 }
 

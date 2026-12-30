@@ -2,8 +2,6 @@ import { useTopicReplyOrder } from '../useTopicReplyOrder';
 import { useTopicVisibleAuthors } from '../useTopicVisibleAuthors';
 import { useTopicViewportPosition } from '../useTopicViewportPosition';
 import { replyEdgeKey, useTopicReplyEdgeLoad } from '../useTopicReplyEdgeLoad';
-import { recordUserInteraction } from '@/platform/activity/userPresence';
-import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { useTopicListRows } from '../useTopicListRows';
 import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentLoadingPlaceholder';
 import { TopicOpeningTitle, useOpeningTitle } from './TopicOpeningTitle';
@@ -12,7 +10,6 @@ import {
   createContext,
   memo,
   type ComponentProps,
-  type ComponentRef,
   type ReactNode,
   type RefObject,
   useCallback,
@@ -39,13 +36,14 @@ import {
   ToastAndroid,
   useWindowDimensions,
   View,
+  type TextInputInstance,
   type ViewInstance
 } from 'react-native';
-import { Searchbar } from 'react-native-paper';
+import { SearchField } from '@/ui/controls/InputControls';
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
 import * as Clipboard from 'expo-clipboard';
 import { type CustomBlockRenderer } from 'react-native-render-html';
-import { Bookmark, BookmarkCheck, ChevronDown, Search, ThumbsUp, X } from 'lucide-react-native';
+import { Bookmark, BookmarkCheck, ChevronDown, ThumbsUp, X } from 'lucide-react-native';
 import { useTopicReadingViewport } from '../useTopicReadingViewport';
 import { stableTextHash } from '../model/contentIdentity';
 import type {
@@ -92,7 +90,7 @@ import {
   LinuxDoReactionButton,
   useLinuxDoInteractionOverlayOpen
 } from './LinuxDoPostInteractions';
-import { referencedPostAuthorName, replyForQuotedPost, topicForQuotedPost } from '@/domain/forum/quotedPosts';
+import { referencedPostAuthorName, replyForQuotedPost } from '@/domain/forum/quotedPosts';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import {
   TopicPolls,
@@ -104,7 +102,7 @@ import {
 import { AcceptedAnswerPreview } from './AcceptedAnswerPreview';
 import { DetailActionButton } from './TopicActionBar';
 import { canShowNodeSeekReactions, NodeSeekReactionButtons } from './NodeSeekPostInteractions';
-import { TopicBodyQuoteCard } from './TopicBodyQuoteCard';
+import { OpeningQuote } from './TopicBodyQuoteCard';
 import { MemoizedTopicContentBlock } from './TopicContentBlock';
 import { DiscourseReactionPill, MemoizedReplyItem, NodeSeekStatPill, nodeSeekTopicReactionStats } from './ReplyItem';
 import { TopicCopySurface } from './TopicCopySurface';
@@ -505,20 +503,12 @@ export const TopicContentList = memo(function TopicContentList({
     policySubmissions,
     setPolicyAcceptance: onSetPolicyAcceptance
   } = actions;
-  const {
-    selectedTopic,
-    commentQuery,
-    expandedQuotes,
-    debouncedCommentQuery: replyHighlightQuery,
-    replyFilter,
-    replyOrder
-  } = state;
+  const { selectedTopic, commentQuery, debouncedCommentQuery: replyHighlightQuery, replyFilter, replyOrder } = state;
   const {
     topicReplies: sourceReplies,
     loadedQuotedReplies,
     loadingMoreReplies,
     loadingPreviousReplies,
-    loadingQuotedFloors,
     replyStartError,
     replyEndError,
     replyRowsPartial,
@@ -550,7 +540,7 @@ export const TopicContentList = memo(function TopicContentList({
     mediaSessionIdentity,
     nodeSeekMediaUserAgent
   } = html;
-  const commentSearchRef = useRef<ComponentRef<typeof Searchbar>>(null);
+  const commentSearchRef = useRef<TextInputInstance>(null);
   const commentSearchContainerRef = useRef<ViewInstance>(null);
   const commentSearchMeasureRequestRef = useRef(0);
   const commentSearchActive = active && commentSearchFocused && state.replyComposerIntent.kind === 'closed';
@@ -1602,81 +1592,15 @@ export const TopicContentList = memo(function TopicContentList({
       if (listItem.type === 'topicContent' || listItem.type === 'topicQuoteContent')
         return renderOpeningContent(listItem, listItem.content, index);
       if (listItem.type === 'topicQuoteSummary') {
-        const { instanceKey, quote } = listItem.content;
-        const { reference } = quote;
-        const quotedPost = replyForQuotedPost(reference, itemSource, item.id, repliesByFloor, loadedQuotedReplies);
-        const expanded = Boolean(expandedQuotes[instanceKey]);
-        const authorName = referencedPostAuthorName(quotedPost, quote.author?.label) || '引用内容';
-        const sameTopic = reference.source === itemSource && reference.topicId === item.id;
-        const quotedTopic = sameTopic ? null : topicForQuotedPost(quote, item.url);
-        const canOpenReference = sameTopic || Boolean(quotedTopic);
-        const openReference = () => {
-          if (sameTopic) {
-            requestReplyLocation({ floor: reference.postNumber });
-          } else if (quotedTopic) {
-            onOpenTopic(quotedTopic, topicLocationForReply(reference.source, { floor: reference.postNumber }));
-          }
-        };
         return renderTopicListItemFrame(
           <View style={[styles.replyListItem, topicColumnStyle]}>
-            <TopicBodyQuoteCard
-              completeContentMountedExternally={expanded && Boolean(quotedPost)}
-              expanded={expanded}
-              header={
-                <>
-                  <Avatar
-                    contentSource={reference.source}
-                    small
-                    name={authorName}
-                    uri={quote.author?.avatar || quotedPost?.authorAvatar}
-                  />
-                  <Pressable
-                    accessibilityLabel={`${authorName}，${
-                      sameTopic
-                        ? `定位引用回复，第 ${reference.postNumber} 楼`
-                        : `打开引用楼层，第 ${reference.postNumber} 楼`
-                    }`}
-                    accessibilityRole={canOpenReference ? 'button' : undefined}
-                    disabled={!canOpenReference}
-                    style={[styles.quoteAuthorTextBlock, styles.quoteTopicLink]}
-                    onPress={openReference}
-                  >
-                    <Text style={styles.quoteAuthorText} numberOfLines={1}>
-                      {authorName}
-                    </Text>
-                    <Text style={[styles.replyMeta, styles.quoteMeta]} numberOfLines={1}>
-                      引用 #{reference.postNumber}
-                      {quotedPost?.postType === 4 ? ' · 工作人员私语' : ''}
-                    </Text>
-                  </Pressable>
-                </>
-              }
-              loading={Boolean(loadingQuotedFloors[instanceKey])}
-              preview={quote.preview ? <Text style={styles.quotePreviewText}>{quote.preview}</Text> : undefined}
-              previewTestID={`topic-quote-preview-${reference.topicId}-${reference.postNumber}`}
-              styles={styles}
-              testID={`topic-quote-${reference.topicId}-${reference.postNumber}`}
-              theme={theme}
-              title={
-                quote.topicTitle ? (
-                  <Pressable
-                    accessibilityLabel={
-                      sameTopic
-                        ? `定位引用主题，${quote.topicTitle}，第 ${reference.postNumber} 楼`
-                        : `打开引用主题，${quote.topicTitle}`
-                    }
-                    accessibilityRole={canOpenReference ? 'button' : undefined}
-                    disabled={!canOpenReference}
-                    style={styles.quoteTopicLink}
-                    onPress={openReference}
-                  >
-                    <Text style={styles.quoteTopicLinkText} numberOfLines={2}>
-                      {quote.topicTitle}
-                    </Text>
-                  </Pressable>
-                ) : undefined
-              }
-              onToggle={() => onToggleTopicBodyQuote({ instanceKey, reference, quotedPost })}
+            <OpeningQuote
+              instanceKey={listItem.content.instanceKey}
+              quote={listItem.content.quote}
+              quotes={replyQuotes}
+              display={replyDisplay}
+              actions={replyActions}
+              onToggle={onToggleTopicBodyQuote}
             />
           </View>,
           listItem.key
@@ -1800,43 +1724,33 @@ export const TopicContentList = memo(function TopicContentList({
                   }}
                 >
                   <View pointerEvents="none" style={styles.replySearchBackground} />
-                  <Searchbar
-                    ref={commentSearchRef}
+                  <SearchField
+                    inputRef={commentSearchRef}
+                    iconStyle={styles.replySearchIcon}
+                    selectionColor={theme.accent}
                     testID="topic-reply-search"
                     accessibilityLabel="评论内查找"
-                    searchAccessibilityLabel="查找评论"
-                    icon={() => (
-                      <View style={styles.replySearchIcon}>
-                        <Search size={18} color={theme.muted} strokeWidth={1.8} accessible={false} />
-                      </View>
-                    )}
-                    clearIcon={({ color }) => <X size={18} color={color} strokeWidth={1.8} />}
+                    focusLabel="查找评论"
                     style={styles.replySearchShell}
                     inputStyle={styles.replySearchInput}
                     value={commentQuery}
-                    onChange={recordUserInteraction}
                     onChangeText={onCommentQueryChange}
                     onFocus={() => onCommentSearchFocusChange(true)}
                     onBlur={() => onCommentSearchFocusChange(false)}
-                    onIconPress={() => commentSearchRef.current?.focus()}
                     placeholder="评论内查找"
-                    placeholderTextColor={theme.muted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
                     submitBehavior="blurAndSubmit"
-                    right={() =>
-                      commentQuery ? (
-                        <IconButton
-                          icon={X}
-                          iconOnly
-                          ghost
-                          iconSize={18}
-                          label="清空查找"
-                          onPress={() => onCommentQueryChange('')}
-                        />
-                      ) : null
-                    }
-                  />
+                  >
+                    {commentQuery ? (
+                      <IconButton
+                        icon={X}
+                        iconOnly
+                        ghost
+                        iconSize={18}
+                        label="清空查找"
+                        onPress={() => onCommentQueryChange('')}
+                      />
+                    ) : null}
+                  </SearchField>
                 </View>
               </>
             ) : null}
@@ -1901,20 +1815,15 @@ export const TopicContentList = memo(function TopicContentList({
       commentQuery,
       clearReplyFilters,
       copyAcceptedAnswerToClipboard,
-      expandedQuotes,
       listHeader,
-      item.id,
-      item.url,
       loadedQuotedReplies,
       loadedAcceptedReplyTarget,
-      loadingQuotedFloors,
       loadAcceptedAnswer,
       read.hasNewReplies,
       newReplyFloorStart,
       onCommentQueryChange,
       onCommentSearchFocusChange,
       revealCommentSearch,
-      onOpenTopic,
       onToggleTopicBodyQuote,
       openReplyOrderMenu,
       onReplyFilterChange,
@@ -1923,8 +1832,6 @@ export const TopicContentList = memo(function TopicContentList({
       renderOpeningContent,
       renderTopicListItemFrame,
       renderWindowLoad,
-      requestReplyLocation,
-      itemSource,
       replyActions,
       replyDisplay,
       replyQuotes,

@@ -1,13 +1,11 @@
-import { escapeHtmlText, parseForumContentHtml, visitDecodedHtmlText } from '@/domain/forum/html';
+import { escapeHtmlText, visitDecodedHtmlText } from '@/domain/forum/html';
 import { transformHtmlSegments } from '@/domain/forum/htmlSegments';
 import { escapeSearchTerm, searchTerms } from '@/domain/forum/text';
 
-const MAX_HIGHLIGHTED_HTML_CHARS = 16_384;
-const MAX_HIGHLIGHTED_DOM_NODES = 80;
+import { forumRowLimits } from '@/domain/forum/forumRowTypes';
 const HIGHLIGHT_MARKUP_CHARS = '<mark></mark>'.length;
 const MAX_DOM_NODE_GROWTH_PER_HIGHLIGHT = 3;
 const MAX_COMPILED_QUERY_CACHE = 8;
-const MAX_DOM_NODE_COUNT_CACHE = 256;
 
 interface HighlightPart {
   text: string;
@@ -15,7 +13,6 @@ interface HighlightPart {
 }
 
 const compiledQueryCache = new Map<string, RegExp | null>();
-const domNodeCountCache = new Map<string, number>();
 
 function compiledHighlightQuery(query: string) {
   const cached = compiledQueryCache.get(query);
@@ -30,39 +27,18 @@ function compiledHighlightQuery(query: string) {
   return compiled;
 }
 
-function htmlDomNodeCount(html: string) {
-  if (!html.includes('<')) return 1;
-  const cached = domNodeCountCache.get(html);
-  if (cached !== undefined) return cached;
-  let result: number;
-  try {
-    const root = parseForumContentHtml(`<body>${html}</body>`);
-    const first = root.childNodes[0];
-    const body =
-      first && 'rawTagName' in first && String(first.rawTagName).toLowerCase() === 'body'
-        ? first
-        : root.querySelector('body');
-    const pending = [...(body?.childNodes || [])];
-    let count = 0;
-    while (pending.length) {
-      if (count + pending.length >= MAX_HIGHLIGHTED_DOM_NODES) {
-        count = MAX_HIGHLIGHTED_DOM_NODES;
-        break;
-      }
-      const current = pending.pop()!;
-      count += 1;
-      if (current.childNodes?.length) pending.push(...current.childNodes);
-    }
-    result = count;
-  } catch {
-    result = MAX_HIGHLIGHTED_DOM_NODES;
-  }
-  if (domNodeCountCache.size >= MAX_DOM_NODE_COUNT_CACHE) {
-    const oldest = domNodeCountCache.keys().next().value;
-    if (oldest !== undefined) domNodeCountCache.delete(oldest);
-  }
-  domNodeCountCache.set(html, result);
-  return result;
+// 高亮插入到序列化后的行。行间空白也是文本节点，不能套用排版时忽略空白的计数。
+function highlightBudget(html: string) {
+  let nodes = 0;
+  const countText = (text: string) => {
+    if (text) nodes++;
+    return '';
+  };
+  transformHtmlSegments(html, countText, (tag) => {
+    if (!tag.startsWith('</')) nodes++;
+    return '';
+  });
+  return Math.max(0, Math.floor((forumRowLimits.nodes - nodes) / MAX_DOM_NODE_GROWTH_PER_HIGHLIGHT));
 }
 
 function isInsideSurrogatePair(text: string, offset: number) {
@@ -124,7 +100,7 @@ export function highlightTextParts(text: string, query: string): HighlightPart[]
 
 export function highlightHtml(html: string, query: string) {
   if (!html || !query) return html;
-  let remainingChars = MAX_HIGHLIGHTED_HTML_CHARS - html.length;
+  let remainingChars = forumRowLimits.markup - html.length;
   if (remainingChars < HIGHLIGHT_MARKUP_CHARS) return html;
   const pattern = compiledHighlightQuery(query);
   if (!pattern) return html;
@@ -146,9 +122,7 @@ export function highlightHtml(html: string, query: string) {
         const start = match.index;
         const end = pattern.lastIndex;
         if (isInsideSurrogatePair(decoded, start) || isInsideSurrogatePair(decoded, end)) continue;
-        remainingHighlights ??= Math.floor(
-          (MAX_HIGHLIGHTED_DOM_NODES - htmlDomNodeCount(html)) / MAX_DOM_NODE_GROWTH_PER_HIGHLIGHT
-        );
+        remainingHighlights ??= highlightBudget(html);
         if (remainingHighlights === 0) break;
         const overhead = lastEnd ? 0 : (spans?.overhead ?? 0) + (text.match(/[<>]/g)?.length ?? 0) * 3;
         const cost = HIGHLIGHT_MARKUP_CHARS + overhead;

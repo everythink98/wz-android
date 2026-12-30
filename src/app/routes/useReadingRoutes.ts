@@ -35,40 +35,6 @@ type ReadingInputs = {
   notify: FeedRouteRuntimeValue['notify'];
 };
 
-function readingGateways({
-  getReadPlan,
-  getCategories,
-  reading,
-  getReadingBatch,
-  getFeed,
-  prepareRestoredFeed,
-  watchLinuxDoNewTopics,
-  getLinuxDoNewTopics,
-  resolveNodeSeekUser,
-  getUserDetails,
-  getUserTopics,
-  getUserReplies,
-  searchTopics,
-  searchSemanticTopics,
-  searchTagOptions,
-  searchUserOptions
-}: ReadingInputs['read']['readGateway']) {
-  return {
-    feed: {
-      getReadPlan,
-      getCategories,
-      getFeed,
-      prepareRestoredFeed,
-      reading,
-      watchLinuxDoNewTopics,
-      getLinuxDoNewTopics
-    },
-    search: { getReadPlan, getCategories, searchTopics, searchSemanticTopics, searchTagOptions, searchUserOptions },
-    user: { getReadPlan, resolveNodeSeekUser, getUserDetails, getUserTopics, getUserReplies },
-    library: { getReadingBatch, reading }
-  };
-}
-
 export function useReadingRoutes({
   availableNetwork,
   enabledSources,
@@ -107,7 +73,6 @@ export function useReadingRoutes({
   const messagingIdentity = notifications.identityKeys.nodeseek;
   const messagingAvailable = notifications.activeSources.includes('nodeseek');
   const yaohuoSession = accountSessionViewModels.yaohuo;
-  const gateways = useMemo(() => readingGateways(readGateway), [readGateway]);
 
   const userRouteRuntime = useMemo<UserRouteRuntimeValue>(
     () => ({
@@ -115,7 +80,7 @@ export function useReadingRoutes({
       account: {
         requestReadVerification,
         showYaohuoLogin,
-        readGateway: gateways.user,
+        readGateway,
         yaohuoSession,
         openLogin: openAccountSurface,
         reconcileAccountStatus
@@ -131,7 +96,7 @@ export function useReadingRoutes({
     [
       requestReadVerification,
       showYaohuoLogin,
-      gateways.user,
+      readGateway,
       yaohuoSession,
       openAccountSurface,
       commitReaderData,
@@ -153,7 +118,7 @@ export function useReadingRoutes({
       account: {
         requestReadVerification,
         showYaohuoLogin,
-        readGateway: gateways.feed,
+        readGateway,
         sessions: accountSessionViewModels,
         sessionsReady,
         checkRestoredAccount,
@@ -171,7 +136,7 @@ export function useReadingRoutes({
     [
       requestReadVerification,
       showYaohuoLogin,
-      gateways.feed,
+      readGateway,
       accountSessionViewModels,
       sessionsReady,
       checkRestoredAccount,
@@ -193,7 +158,7 @@ export function useReadingRoutes({
       account: {
         requestReadVerification,
         showYaohuoLogin,
-        readGateway: gateways.search,
+        readGateway,
         linuxDoVerificationVisible: showLinuxDoPanel,
         reconcileAccountStatus,
         sessionViewModels: accountSessionViewModels
@@ -204,7 +169,7 @@ export function useReadingRoutes({
     [
       requestReadVerification,
       showYaohuoLogin,
-      gateways.search,
+      readGateway,
       enabledSources,
       accountSessionViewModels,
       notify,
@@ -216,7 +181,7 @@ export function useReadingRoutes({
 
   const libraryRouteRuntime = useMemo<LibraryRouteRuntimeValue>(
     () => ({
-      readingGateway: gateways.library,
+      readingGateway: readGateway,
       enabledSources,
       notify,
       reader: {
@@ -228,7 +193,7 @@ export function useReadingRoutes({
       topicStateIndex
     }),
     [
-      gateways.library,
+      readGateway,
       commitReaderData,
       enabledSources,
       notify,

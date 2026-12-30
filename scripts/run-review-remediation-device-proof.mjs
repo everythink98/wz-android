@@ -1,3 +1,4 @@
+import { proofActivity } from './isolated-proof-avd.mjs';
 import { checkAndroidArtifact, checkReplayInputs, recordReplayInput } from './android-artifact.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
@@ -247,7 +248,6 @@ if (values.acceptance) {
     );
   try {
     const outcome = await withProofCheckpoint({
-      privateStorage: true,
       directory: checkpointDirectory,
       device: checkpointDevice,
       prepare: install,
@@ -262,7 +262,7 @@ if (values.acceptance) {
             'am',
             'start',
             '-n',
-            `${pkg}/.MainActivity`,
+            proofActivity,
             '-f',
             '0x10008000',
             '-a',
@@ -359,7 +359,6 @@ if (values.acceptance) {
 } else {
   try {
     const outcome = await withProofCheckpoint({
-      privateStorage: true,
       directory: checkpointDirectory,
       device: checkpointDevice,
       prepare: install,
@@ -374,7 +373,7 @@ if (values.acceptance) {
             'start',
             '-W',
             '-n',
-            `${pkg}/.MainActivity`,
+            proofActivity,
             '-a',
             'android.intent.action.VIEW',
             '-d',

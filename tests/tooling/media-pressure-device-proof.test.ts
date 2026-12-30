@@ -162,7 +162,7 @@ it.each([
         if (shell.startsWith('shell dumpsys package '))
           return 'userId=10123\nfirstInstallTime=fixed\nversionCode=7\nUser 0: installed=true';
         if (shell === 'shell date +%s') return epoch;
-        if (shell === 'shell pidof com.wz.reader') return '123';
+        if (shell === 'shell pidof com.wz.reader.probe') return '123';
         if (shell.startsWith('shell dumpsys meminfo ')) return 'Native Heap: 120 150';
         if (shell.startsWith('shell am start ')) {
           token = shell.match(/token=([^&]+)/)?.[1];
@@ -303,7 +303,7 @@ function complete(externalEvery: 1 | 5 = 5) {
 }
 
 const fullscreenButton = (label = 'Enter fullscreen', y = 1084) => ({
-  identifier: 'com.wz.reader:id/exo_fullscreen',
+  identifier: 'com.wz.reader.probe:id/exo_fullscreen',
   label,
   enabled: true,
   visibleToUser: true,
@@ -356,7 +356,7 @@ it('recovers one missed fullscreen click by revealing actual controls and taking
   const receipt = enteringFullscreen();
   let current: ReturnType<typeof enteringFullscreen> | ReturnType<typeof retainedFullscreen> = receipt;
   const frame = {
-    identifier: 'com.wz.reader:id/texture_player_view',
+    identifier: 'com.wz.reader.probe:id/texture_player_view',
     enabled: true,
     visibleToUser: true,
     rect: { x: 33, y: 709, width: 921, height: 517 }
@@ -479,7 +479,7 @@ it('restricts driving to the dedicated AVD and a complete installed APK identity
   expect(() => assertMediaPressureAvd('WZ_ReaderStorage_Test_API35')).toThrow('Refusing');
   const dump =
     '  userId=10234\n  versionCode=7 minSdk=24\n  firstInstallTime=2026-09-22 18:00:00\n  User 0: installed=true hidden=false';
-  const apk = '/data/app/~~proof/com.wz.reader-proof/base.apk';
+  const apk = '/data/app/~~proof/com.wz.reader.probe-proof/base.apk';
   const identity = (info = dump, paths = 'package:' + apk, hash = 'c'.repeat(64)) =>
     readMediaPressureIdentity((command: string) => {
       if (command === 'dumpsys') return info;

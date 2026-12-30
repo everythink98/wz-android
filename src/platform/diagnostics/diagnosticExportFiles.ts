@@ -1,3 +1,4 @@
+import { discardShareCopy } from '@/platform/android/shareFile';
 import { Directory, File, Paths } from 'expo-file-system';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
@@ -7,14 +8,6 @@ const retention = 24 * 60 * 60 * 1000;
 const maxBytes = 128 * 1024 * 1024;
 const directory = () => new Directory(Paths.document, 'diagnostic-exports');
 
-export function discardDiagnosticExport(file: File) {
-  try {
-    file.delete();
-  } catch {
-    /* A later maintenance pass can reclaim this copy. */
-  }
-}
-
 function inventory(folder: Directory, now: number) {
   let bytes = 0,
     count = 0;
@@ -22,7 +15,7 @@ function inventory(folder: Directory, now: number) {
     for (const file of folder.list()) {
       if (!(file instanceof File)) continue;
       const timestamp = /^diagnostic-(-?\d+)-[a-f0-9]+\.txt$/i.exec(file.name)?.[1];
-      if (timestamp && now - Number(timestamp) >= retention) discardDiagnosticExport(file);
+      if (timestamp && now - Number(timestamp) >= retention) discardShareCopy(file);
       if (file.exists) {
         count++;
         bytes += file.size;
@@ -50,7 +43,7 @@ export function createDiagnosticExport(content: string) {
       await file.write(content);
       return file;
     } catch (error) {
-      discardDiagnosticExport(file);
+      discardShareCopy(file);
       throw error;
     }
   });

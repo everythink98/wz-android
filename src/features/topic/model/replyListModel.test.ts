@@ -284,7 +284,7 @@ describe('topic reply list model', () => {
     const afterSessionChange = preparedReplyRows({
       ...replyListOptions('linuxdo', topic.id, [quotingReply]),
       expandedQuotes: { [instanceKey]: true },
-      loadingQuotedFloors: { [instanceKey]: true },
+      loadingQuotedFloors: { [quotedPostReferenceKey(reference)]: true },
       repliesByFloor: new Map([[1, localOpening]])
     });
     expect(afterSessionChange.find((item) => item.type === 'replyQuoteSummary')).toMatchObject({

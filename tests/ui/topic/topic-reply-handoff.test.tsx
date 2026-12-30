@@ -82,7 +82,7 @@ it.each(['receipt first', 'quote first', 'wrong topic', 'different floor'] as co
     });
     await waitFor(() => expect(reader.result.current.controller.topicDetail?.id).toBe(other.id));
     const row = () => {
-      const { controller, session } = reader.result.current;
+      const { controller } = reader.result.current;
       const props = replyProps({
         reply,
         source: 'linuxdo',
@@ -91,7 +91,7 @@ it.each(['receipt first', 'quote first', 'wrong topic', 'different floor'] as co
         quotes: {
           loadedQuotedReplies: controller.loadedQuotedReplies,
           loadingQuotedFloors: controller.loadingQuotedFloors,
-          expandedQuotes: session.state.expandedQuotes,
+          expandedQuotes: controller.expandedQuotes,
           repliesByFloor: new Map([[2, reply]])
         },
         actions: { onToggleReplyQuote: controller.toggleReplyQuote }
@@ -101,6 +101,9 @@ it.each(['receipt first', 'quote first', 'wrong topic', 'different floor'] as co
     const view = await render(row());
     await fireEvent.press(view.getByText('展开'));
     await waitFor(() => expect(getReply).toHaveBeenCalledTimes(1));
+    await view.rerender(row());
+    expect(view.getByText('读取中')).toBeTruthy();
+    expect(view.getByLabelText('收起')).toBeEnabled();
     const resolveQuote = async () => {
       await act(async () => {
         late.resolve(response);
@@ -132,6 +135,7 @@ it.each(['receipt first', 'quote first', 'wrong topic', 'different floor'] as co
       })
     );
     await view.rerender(row());
+    expect(view.queryByText('读取中')).toBeNull();
     expect(view.getByText(expected)).toBeTruthy();
     expect(view.queryByText(expected === text ? 'old' : text)).toBeNull();
     expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);

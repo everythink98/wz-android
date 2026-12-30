@@ -5,7 +5,7 @@ import { Activity, CalendarCheck, Check, Dices, Image } from 'lucide-react-nativ
 import { Menu } from 'react-native-paper';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState } from '@/domain/forum/accountData';
 import { AppTextInput } from '@/ui/controls/InputControls';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 import { DisclosureChevron, ExpandableContent } from '@/ui/controls/ExpandableControls';
 import type { ReaderTheme } from '@/ui/theme/tokens';
@@ -42,7 +42,9 @@ export function NodeSeekServicesPanel({
   onSaveApiKey: (value: string) => Promise<boolean>;
 }) {
   const [expansion, setExpansion] = useState<DisclosureState>('unopened');
-  const [manual, currentManual, setManual] = useDraftState<'unopened' | 'collapsed' | { value: string }>('unopened');
+  const [manual, currentManual, setManual] = useImmediateState<'unopened' | 'collapsed' | { value: string }>(
+    'unopened'
+  );
   const [thresholdMenuOpen, setThresholdMenuOpen] = useState(false);
   const keyInput = useRef<TextInputInstance>(null);
   const { styles: settingStyles } = useReaderThemeStyles(createSettingsStyles);
@@ -170,7 +172,6 @@ export function NodeSeekServicesPanel({
             <ExpandableContent expanded={!!draft} style={settingStyles.manualEntry}>
               <AppTextInput
                 ref={keyInput}
-                variant="outlined"
                 label="NodeImage API Key"
                 accessibilityLabel="NodeImage API Key 输入"
                 aria-label="NodeImage API Key 输入"

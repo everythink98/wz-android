@@ -1,11 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
-import type { Topic } from '@/domain/forum/models';
 import { isRecord } from '@/domain/shared/record';
 import { normalizeContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import {
   createEmptyReaderData,
-  mergeReaderBackupSettings,
   mergeReaderData,
   privateReaderTopicKeys,
   readStoredReaderSnapshot,
@@ -36,10 +34,8 @@ import {
   readReaderBootstrap,
   readReaderCategories,
   readReaderPage,
-  readHistoryClears,
-  validatePrivateReaderCleanupInput,
-  removePrivateReaderRecords,
-  verifyPrivateReaderCleanup,
+  readHistoryBaseline,
+  upgradeReaderRecords,
   parseStoredReaderSettings
 } from './readerDatabase';
 
@@ -50,7 +46,6 @@ const { assertUsable, enqueue, transaction, subscribeToFreeze } = createSqliteEx
 export const subscribeReaderStorageFreeze = subscribeToFreeze;
 const keys = ['reader-data', 'reader-settings'];
 type Backup = ReturnType<typeof parseReaderBackupJson>;
-type Meta = NonNullable<Awaited<ReturnType<typeof readReaderMeta>>>;
 type Replacement = { isCurrent: () => boolean; confirm: () => Promise<boolean> };
 type Original = { records: string | null; settings: string | null };
 type Import = { backup: Backup; approved?: Original; replacement?: Replacement };
@@ -113,22 +108,20 @@ async function initialize(db: SQLiteDatabase, job?: Import) {
     ? sanitizeReaderSettings(settingsValue)
     : { ...data.settings, contentSources: createEmptyReaderData().settings.contentSources };
   const seed = backup ? mergeReaderData(snapshot, backup) : data;
-  const writer = await ReaderTransaction.initialize(db, seed.settings);
-  await writer.seed(seed);
-  await writer.finish({ previousBytes: utf8ByteLength(JSON.stringify(data)) });
+  await ReaderTransaction.initialize(db, seed, utf8ByteLength(JSON.stringify(data)));
 }
 
-async function mergeBackup(db: SQLiteDatabase, current: Meta, backup: Backup, excluded: ReadonlySet<string>) {
-  const writer = await ReaderTransaction.open(db, current);
-  if (backup.kind === 'settings') {
-    writer.setSettings(mergeReaderBackupSettings(parseStoredReaderSettings(current.settings), backup));
-  } else {
-    const snapshot = await readVerifiedSnapshot(db, current);
-    for (const key of excluded) snapshot.privateTopicKeys.add(key);
-    const merged = mergeReaderData(snapshot, backup, await readHistoryClears(db));
-    await writer.writeSnapshot(merged, snapshot.rows);
+async function pendingPrivateKeys(upgrading: boolean) {
+  const raw = await bounded(AsyncStorage.getItem('reader-data'));
+  if (raw !== null) {
+    try {
+      return privateReaderTopicKeys(JSON.parse(raw));
+    } catch (error) {
+      // 用户已确认替换的损坏原件可能尚未清完。升级前仍须能读取原件。
+      if (upgrading || !(error instanceof SyntaxError)) throw error;
+    }
   }
-  await writer.finish({ previousBytes: current.bytes });
+  return new Set<string>();
 }
 
 async function prepare(db: SQLiteDatabase, version: number, job?: Import) {
@@ -141,31 +134,17 @@ async function prepare(db: SQLiteDatabase, version: number, job?: Import) {
       if (job?.approved) changed();
       const cleanup = current.status === 'cleanup_pending';
       const incoming = job?.backup;
-      const excluded = new Set<string>();
       const upgrading = version < READER_DATABASE_VERSION;
-      // A completed schema upgrade can still leave the old copy pending removal.
-      if (cleanup && (upgrading || (incoming && incoming.kind !== 'settings'))) {
-        const raw = await bounded(AsyncStorage.getItem('reader-data'));
-        if (raw !== null) {
-          try {
-            for (const key of privateReaderTopicKeys(JSON.parse(raw))) excluded.add(key);
-          } catch (error) {
-            // A confirmed replacement can leave its malformed original pending cleanup.
-            if (upgrading || !(error instanceof SyntaxError)) throw error;
-          }
-        }
-      }
-      if (upgrading) {
-        const plan = await validatePrivateReaderCleanupInput(db, excluded);
-        for (const key of plan.privateKeys) excluded.add(key);
-        await removePrivateReaderRecords(db, plan);
-        await verifyPrivateReaderCleanup(db, excluded);
-      }
+      const original =
+        cleanup && (upgrading || (incoming && incoming.kind !== 'settings'))
+          ? await pendingPrivateKeys(upgrading)
+          : new Set<string>();
+      const excluded = upgrading ? await upgradeReaderRecords(db, original) : original;
       if (incoming) {
         if (cleanup && incoming.kind === 'settings') await readVerifiedSnapshot(db);
         const meta = upgrading ? await readReaderMeta(db) : current;
         if (!meta) changed();
-        await mergeBackup(db, meta, incoming, excluded);
+        await ReaderTransaction.merge(db, meta, incoming, excluded);
       }
     }
     // Publish exactly the index produced by this commit. A failed projection aborts the import.
@@ -273,11 +252,7 @@ export function loadReaderState() {
 export function commitReaderCommand(command: ReaderCommand) {
   return enqueue(async () => {
     const { db } = await database();
-    return transaction(db, true, async () => {
-      const writer = await ReaderTransaction.open(db);
-      await writer.apply(command);
-      return writer.finish({ reserveForSettings: command.type !== 'settings' });
-    });
+    return transaction(db, true, () => ReaderTransaction.commit(db, command));
   });
 }
 export function queryReaderPage(request: ReaderPageRequest) {
@@ -287,15 +262,7 @@ export function queryReaderCategories(request: Pick<ReaderPageRequest, 'collecti
   return read((db) => readReaderCategories(db, request));
 }
 export function readHistoryReplyBaseline(key: string) {
-  return read(async (db): Promise<Pick<Topic, 'replyCount' | 'replyWatermark'> | undefined> => {
-    const row = await db.getFirstAsync<{ value: string }>(
-      "SELECT value FROM reader_records WHERE kind='history' AND key=?",
-      key
-    );
-    if (!row) return;
-    const { replyCount, replyWatermark } = JSON.parse(row.value).topic as Topic;
-    return { replyCount, replyWatermark };
-  });
+  return read((db) => readHistoryBaseline(db, key));
 }
 export function exportReaderDataBackup() {
   return read(async (db) => exportReaderBackupJson((await readVerifiedSnapshot(db)).data));

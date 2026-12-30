@@ -187,7 +187,6 @@ export function useTopicSessionController({
   }, [composerState.owner.scope, dismissal, dispatchReplyComposer, draftScope, expiredPrivateEdit, ownsDraft, scope]);
   const [commentQuery, setCommentQuery] = useState('');
   const [debouncedCommentQuery, setDebouncedCommentQuery] = useState('');
-  const [expandedQuotes, setExpandedQuotes] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (commentQuery === debouncedCommentQuery) return;
@@ -352,10 +351,6 @@ export function useTopicSessionController({
     [dispatchReplyComposer, draftScope, draftVisit, replyIntent]
   );
 
-  const changeQuoteExpanded = useCallback((key: string, expanded: boolean) => {
-    setExpandedQuotes((current) => ({ ...current, [key]: expanded }));
-  }, []);
-
   const composerCommands = useMemo(
     () => ({
       changeSnapshot: changeReplySnapshot,
@@ -386,14 +381,6 @@ export function useTopicSessionController({
       toggleReplyComposer
     ]
   );
-  const quoteCommands = useMemo(
-    () => ({
-      changeExpanded: changeQuoteExpanded,
-      clear: () => setExpandedQuotes({}),
-      isExpanded: (key: string) => Boolean(expandedQuotes[key])
-    }),
-    [changeQuoteExpanded, expandedQuotes]
-  );
   const viewCommands = useMemo(
     () => ({
       changeCommentQuery: setCommentQuery,
@@ -411,7 +398,6 @@ export function useTopicSessionController({
     state: {
       commentQuery,
       debouncedCommentQuery,
-      expandedQuotes,
       replyComposerIntent: replyIntent,
       replyComposerClosing,
       replyContent: replyDraft.content,
@@ -427,7 +413,6 @@ export function useTopicSessionController({
     },
     commands: {
       composer: composerCommands,
-      quotes: quoteCommands,
       view: viewCommands
     }
   };

@@ -90,6 +90,27 @@ type LinuxDoRecoveryNavigation = {
   tabBarHeight?: number;
 };
 
+// A closed ticket waits for the WebView it actually owned. A replacement
+// resolves the old wait, then the ticket check rejects stale work.
+function createLoginDocumentRef() {
+  let document: WebView | null = null;
+  let detached: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  return {
+    get current() {
+      return document;
+    },
+    set current(next: WebView | null) {
+      if (document === next) return;
+      document = next;
+      detached?.resolve();
+      detached = undefined;
+    },
+    whenDetached() {
+      return document ? (detached ??= Promise.withResolvers<void>()).promise : Promise.resolve();
+    }
+  };
+}
+
 export function useAccountRuntime({
   appActive,
   beforeRequest,
@@ -150,8 +171,8 @@ export function useAccountRuntime({
     (site: SessionSite) => getVisibleContentSources().includes(site),
     [getVisibleContentSources]
   );
-  const webViewRef = useRef<WebView>(null);
-  const yaohuoDocumentRef = useRef<WebView>(null);
+  const [loginDocuments] = useState(() => ({ nodeseek: createLoginDocumentRef(), yaohuo: createLoginDocumentRef() }));
+  const { nodeseek: webViewRef, yaohuo: yaohuoDocumentRef } = loginDocuments;
   const linuxDoWebViewRef = useRef<WebView>(null);
   const nodeSeekBrowserWebViewRef = useRef<WebView>(null);
   const linuxDoBrowserWebViewRef = useRef<WebView>(null);
@@ -241,34 +262,6 @@ export function useAccountRuntime({
   const showNodeImagePanel = visibleAuthSurface === 'nodeimage-auth';
   const showLinuxDoCreditPanel = visibleAuthSurface === 'linuxdo-credit';
   const showStorePanel = visibleAuthSurface === 'linuxdo-store';
-  const [loginUnmountWaiters] = useState(() => ({ nodeseek: new Set<() => void>(), yaohuo: new Set<() => void>() }));
-  const releaseLoginUnmountWaiters = useCallback(
-    (source: 'nodeseek' | 'yaohuo') => {
-      const waiters = loginUnmountWaiters[source];
-      waiters.forEach((resolve) => resolve());
-      waiters.clear();
-    },
-    [loginUnmountWaiters]
-  );
-  useLayoutEffect(() => {
-    if (!showLoginPanel || surfaces.active['nodeseek-login']?.phase === 'open') releaseLoginUnmountWaiters('nodeseek');
-    if (!showYaohuoLoginPanel || surfaces.active['yaohuo-login']?.phase === 'open')
-      releaseLoginUnmountWaiters('yaohuo');
-  }, [surfaces, releaseLoginUnmountWaiters, showLoginPanel, showYaohuoLoginPanel]);
-  useEffect(
-    () => () => {
-      releaseLoginUnmountWaiters('nodeseek');
-      releaseLoginUnmountWaiters('yaohuo');
-    },
-    [releaseLoginUnmountWaiters]
-  );
-  const awaitLoginUnmount = useCallback(
-    (source: 'nodeseek' | 'yaohuo') =>
-      (source === 'nodeseek' ? webViewRef : yaohuoDocumentRef).current
-        ? new Promise<void>((resolve) => loginUnmountWaiters[source].add(resolve))
-        : Promise.resolve(),
-    [loginUnmountWaiters, webViewRef, yaohuoDocumentRef]
-  );
   const authSurfaceVisible = useCallback((surface: AuthSurface) => isAuthSurfaceVisible(registry, surface), [registry]);
   const {
     checking: nodeSeekChecking,
@@ -287,7 +280,7 @@ export function useAccountRuntime({
     registry,
     isSourceIdentityReady,
     isSiteReady: accounts.commands.isSiteReady,
-    isSiteRestoreFailed,
+    isSourceIdentityFailed,
     readSessionEpoch
   };
   const {
@@ -416,7 +409,7 @@ export function useAccountRuntime({
     getActiveLogin,
     linuxDoCookies,
     authSurfaceLifetimeRef,
-    awaitLoginUnmount,
+    awaitLoginUnmount: (source) => loginDocuments[source].whenDetached(),
     initialAuthDeepLinkSettled,
     appActive,
     surfaces

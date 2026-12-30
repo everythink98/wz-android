@@ -2,7 +2,8 @@ import { invisible } from '@/ui/theme/layout';
 import { recordUserInteraction } from '@/platform/activity/userPresence';
 import type { ReactNode } from 'react';
 import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
-import { ActivityIndicator, IconButton as PaperIconButton, TouchableRipple } from 'react-native-paper';
+import { BusyIndicator } from './BusyIndicator';
+import { IconButton as PaperIconButton, TouchableRipple } from 'react-native-paper';
 import type { LucideIcon } from 'lucide-react-native';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { COMPACT_BUTTON_HIT_SLOP, TOUCH_HIT_SLOP } from './touchTarget';
@@ -219,7 +220,7 @@ function TextButton({
         {Icon ? (
           <View style={[styles.iconSlot, { width: glyphSize, height: glyphSize }]}>
             {busy ? (
-              <ActivityIndicator accessible={false} size={glyphSize} color={color} />
+              <BusyIndicator accessible={false} size={glyphSize} color={color} />
             ) : (
               <Icon
                 size={glyphSize}
@@ -245,7 +246,7 @@ function TextButton({
         </Text>
         {busy && !Icon ? (
           <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.iconSlot]}>
-            <ActivityIndicator accessible={false} size={glyphSize} color={color} />
+            <BusyIndicator accessible={false} size={glyphSize} color={color} />
           </View>
         ) : null}
       </View>

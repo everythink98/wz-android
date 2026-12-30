@@ -12,31 +12,20 @@ import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnost
 
 interface AppDiagnostics {
   accountSessionViewModels: SiteSessionViewModels;
-  appUpdateBusy: boolean;
   height: number;
   width: number;
   fontScale: number;
-  screen: Screen;
   proxyEnabled: boolean;
-  statusBusy: boolean;
   themeDark: boolean;
 }
 export function useAppDiagnosticsRuntime({
   accountSessionViewModels,
-  appUpdateBusy,
   width,
   height,
   fontScale,
-  screen,
   proxyEnabled,
-  statusBusy,
   themeDark
 }: AppDiagnostics) {
-  const isBusy = screen === 'more' ? appUpdateBusy || statusBusy : undefined;
-  useEffect(() => {
-    const state = isBusy === undefined ? { emptyReason: 'route-owned' as const } : { isBusy };
-    finishDiagnosticTrace(beginDiagnosticTrace('app', 'page-state', { screen, ...state }), 'success');
-  }, [screen, isBusy]);
   const { linuxdo, nodeseek, yaohuo } = accountSessionViewModels;
   return useMemo(
     () => ({
@@ -57,4 +46,12 @@ export function useAppDiagnosticsRuntime({
     }),
     [width, height, fontScale, proxyEnabled, themeDark, linuxdo.status, nodeseek.status, yaohuo.status]
   );
+}
+
+export function usePageDiagnostics(screen: Screen, moreBusy: boolean) {
+  const isBusy = screen === 'more' ? moreBusy : undefined;
+  useEffect(() => {
+    const state = isBusy === undefined ? { emptyReason: 'route-owned' as const } : { isBusy };
+    finishDiagnosticTrace(beginDiagnosticTrace('app', 'page-state', { screen, ...state }), 'success');
+  }, [screen, isBusy]);
 }

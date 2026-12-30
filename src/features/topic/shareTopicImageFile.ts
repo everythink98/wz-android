@@ -1,7 +1,6 @@
 import { Directory, File, Paths } from 'expo-file-system';
-import * as Sharing from 'expo-sharing';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
-import { androidShareDidNotStart } from '@/platform/android/shareChooserError';
+import { discardShareCopy, prepareFileShare } from '@/platform/android/shareFile';
 
 const RETENTION_MS = 24 * 60 * 60 * 1000;
 const MAX_DATE_MS = 8_640_000_000_000_000;
@@ -13,9 +12,8 @@ export async function shareTopicImageFile(
   isCurrent: () => boolean = () => true
 ): Promise<void> {
   if (!isCurrent()) return;
-  const available = await Sharing.isAvailableAsync();
-  if (!isCurrent()) return;
-  if (!available) throw new Error('当前设备不支持分享图片。');
+  const share = await prepareFileShare('当前设备不支持分享图片。', isCurrent);
+  if (!share) return;
   if (!uri.startsWith('file://')) throw new Error('分享图片必须是本机文件。');
 
   const original = new File(uri);
@@ -44,30 +42,16 @@ export async function shareTopicImageFile(
   const target = new File(directory, `topic-${now}-${suffix}.png`);
   if (target.exists || pendingCopies.has(target.uri)) throw new Error('分享图片文件已存在，请重试。');
   pendingCopies.set(target.uri, originalBytes);
-  let preserveForReceiver = false;
   try {
-    await original.copy(target);
-    if (!target.exists || target.size <= 0) throw new Error('图片复制失败，请重试。');
-    if (!isCurrent()) return;
-
-    // The receiving app may still need the copy after the chooser rejects or closes.
-    preserveForReceiver = true;
-    await Sharing.shareAsync(target.uri, {
-      dialogTitle: title,
-      mimeType: 'image/png',
-      UTI: 'public.png'
-    });
-  } catch (error) {
-    if (androidShareDidNotStart(error)) preserveForReceiver = false;
-    throw error;
+    try {
+      await original.copy(target);
+      if (!target.exists || target.size <= 0) throw new Error('图片复制失败，请重试。');
+    } catch (error) {
+      discardShareCopy(target);
+      throw error;
+    }
+    await share(target, { dialogTitle: title, mimeType: 'image/png', UTI: 'public.png' });
   } finally {
     pendingCopies.delete(target.uri);
-    if (!preserveForReceiver) {
-      try {
-        if (target.exists) target.delete();
-      } catch {
-        // Keep the original copy failure or cancellation even if cleanup fails.
-      }
-    }
   }
 }

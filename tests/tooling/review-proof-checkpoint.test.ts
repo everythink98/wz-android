@@ -8,7 +8,6 @@ import { createServer, Server } from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
 import { expectCauses, thrownBy } from './proofErrors';
 import {
-  PRIVATE_PROOF_DATABASE_FILES,
   proofDeviceForSerial,
   resumeProofCheckpoint,
   withProofCheckpoint
@@ -64,7 +63,7 @@ it.each([false, true])(
       checkAndroidArtifact: () => ({ sha256: 'proof' })
     }));
     vi.doMock('../../scripts/review-proof-checkpoint.mjs', () => ({
-      proofDeviceForSerial: () => ({ avd: 'controlled', package: 'com.wz.reader', identity, adb: () => '{}' }),
+      proofDeviceForSerial: () => ({ avd: 'controlled', package: 'com.wz.reader.probe', identity, adb: () => '{}' }),
       withProofCheckpoint: async () => ({ result: { checkpoint: 'passed' }, checkpoint: { phase: 'restored' } }),
       resumeProofCheckpoint: vi.fn()
     }));
@@ -117,7 +116,7 @@ function fixture() {
   }
   sql(
     reader,
-    "CREATE TABLE reader_meta (id PRIMARY KEY, settings); INSERT INTO reader_meta VALUES(1, 'original'); CREATE TABLE reader_counts(kind); CREATE TABLE reader_records(kind, key, value); CREATE TABLE reader_deleted(kind, key, value);"
+    `PRAGMA application_id = ${proofNamespace.applicationId}; CREATE TABLE reader_meta (id PRIMARY KEY, settings); INSERT INTO reader_meta VALUES(1, 'original'); CREATE TABLE reader_counts(kind); CREATE TABLE reader_records(kind, key, value); CREATE TABLE reader_deleted(kind, key, value);`
   );
   sql(
     storage,
@@ -125,7 +124,7 @@ function fixture() {
   );
   const identity = {
     avd: 'WZ_ReaderStorage_API35_20260910',
-    package: 'com.wz.reader',
+    package: 'com.wz.reader.probe',
     uid: '10123',
     firstInstallTime: '2026-09-10',
     apkSha256: 'fixture-apk'
@@ -190,19 +189,14 @@ describe('isolated device proof checkpoint', () => {
     'opens only the named fixture files and requires the SQLite owner (owned: %s)',
     async (owned) => {
       const context = fixture();
-      const readerFile = PRIVATE_PROOF_DATABASE_FILES[0]!;
-      const storageFile = PRIVATE_PROOF_DATABASE_FILES[3]!;
-      context.sql(readerFile, `PRAGMA application_id = ${owned ? proofNamespace.applicationId : 1234}`);
-      context.sql(
-        storageFile,
-        "CREATE TABLE Storage(key TEXT PRIMARY KEY, value TEXT); INSERT INTO Storage VALUES('reader-storage-proof-owner','isolated')"
-      );
+      const storageFile = storage;
+      context.sql(reader, `PRAGMA application_id = ${owned ? proofNamespace.applicationId : 1234}`);
       const before = context.device.read(storageFile);
       const read = vi.spyOn(context.device, 'read');
       const write = vi.spyOn(context.device, 'write');
       const remove = vi.spyOn(context.device, 'remove');
       const run = vi.fn(() => context.sql(storageFile, "INSERT INTO Storage VALUES('temporary','value')"));
-      const operation = withProofCheckpoint({ ...context, privateStorage: true, run });
+      const operation = withProofCheckpoint({ ...context, run });
       if (owned) {
         await expect(operation).resolves.toMatchObject({ checkpoint: { phase: 'restored' } });
         expect(run).toHaveBeenCalledOnce();
@@ -212,7 +206,9 @@ describe('isolated device proof checkpoint', () => {
         expectNoCalls({ run, write });
       }
       for (const [file] of [...read.mock.calls, ...write.mock.calls, ...remove.mock.calls]) {
-        expect(PRIVATE_PROOF_DATABASE_FILES).toContain(file);
+        expect([reader, storage, 'files/SQLite/composer-journal.db', 'files/SQLite/topic-drafts.db']).toContain(
+          file.replace(/-(wal|shm)$/u, '')
+        );
       }
     }
   );
@@ -351,24 +347,13 @@ describe('isolated device proof checkpoint', () => {
     });
   }
 
-  it('resumes a version 2 checkpoint without touching drafts it never captured', async () => {
+  it('never restores a checkpoint from a previous package into the dedicated app', async () => {
     const context = fixture();
     await context.run();
-    const manifest = context.readManifest();
-    const drafts = 'files/SQLite/topic-drafts.db';
-    for (const entries of [
-      manifest.baseline,
-      manifest.baselineModes,
-      manifest.restoreFrom,
-      manifest.restoreFromModes
-    ]) {
-      for (const suffix of ['', '-wal', '-shm']) delete entries[drafts + suffix];
-    }
-    expect(Object.keys(manifest.baseline)).toHaveLength(9);
-    context.saveManifest({ ...manifest, version: 2, phase: 'restoring' });
-    context.write(drafts, 'draft created after legacy replay');
-    await expect(resumeProofCheckpoint(context)).resolves.toMatchObject({ phase: 'restored', fileCount: 9 });
-    expect(context.device.read(drafts)?.toString()).toBe('draft created after legacy replay');
+    context.saveManifest({ ...context.readManifest(), version: 4, phase: 'restoring' });
+    const write = vi.spyOn(context.device, 'write');
+    await expect(resumeProofCheckpoint(context)).rejects.toThrow('Invalid or non-resumable');
+    expect(write).not.toHaveBeenCalled();
   });
 
   it('passes only unsigned build settings and ordinary tooling options to adb', () => {
@@ -439,11 +424,11 @@ describe('isolated device proof checkpoint', () => {
         .mock.calls.filter(([, args]) => args?.some((arg) => ['chmod', 'cat', 'stat', 'mv'].includes(arg)))
         .map(([, args]) => args?.slice(2).join(' '));
       const expected = [
-        `shell run-as com.wz.reader chmod 600 ${staged}`,
-        `exec-out run-as com.wz.reader cat ${staged}`
+        `shell run-as com.wz.reader.probe chmod 600 ${staged}`,
+        `exec-out run-as com.wz.reader.probe cat ${staged}`
       ];
-      if (result !== 'checksum mismatch') expected.push(`shell run-as com.wz.reader stat -c %a ${staged}`);
-      if (result === 'matching') expected.push(`shell run-as com.wz.reader mv ${staged} ${file}`);
+      if (result !== 'checksum mismatch') expected.push(`shell run-as com.wz.reader.probe stat -c %a ${staged}`);
+      if (result === 'matching') expected.push(`shell run-as com.wz.reader.probe mv ${staged} ${file}`);
       expect(operations).toEqual(expected);
     }
   );
@@ -671,7 +656,7 @@ describe('isolated device proof checkpoint', () => {
       result: 'new acceptance',
       checkpoint: { phase: 'restored' }
     });
-    expect(context.readManifest().version).toBe(3);
+    expect(context.readManifest().version).toBe(5);
   });
 
   it('freezes restore writes if installation identity changes', async () => {

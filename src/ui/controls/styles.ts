@@ -1,4 +1,4 @@
-import { StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
+import { I18nManager, StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
 import { sheetBackdrop, sheetCorners, sheetHandle } from '@/ui/sheets/styles';
 import {
   actionTarget,
@@ -353,8 +353,15 @@ export function createInputControlsStyles(theme: ReaderTheme, settings: ReaderSt
   const ui = createUiTypography(settings);
   return StyleSheet.create({
     container: { backgroundColor: theme.surface, borderRadius: readerRadii.control },
-    field: { ...ui.text(theme.ink, 14), borderRadius: readerRadii.control },
-    label: { fontSize: 16 * settings.uiFontScale }
+    outline: { ...StyleSheet.absoluteFill, borderRadius: readerRadii.control },
+    field: { ...ui.text(theme.ink, 14), paddingHorizontal: 16 },
+    labelSlot: { position: 'absolute', top: 0, start: 12, end: 12, justifyContent: 'center', alignItems: 'flex-start' },
+    label: {
+      ...ui.text(theme.muted, 16),
+      backgroundColor: theme.surface,
+      paddingHorizontal: 4,
+      transformOrigin: I18nManager.isRTL ? 'right center' : 'left center'
+    }
   });
 }
 

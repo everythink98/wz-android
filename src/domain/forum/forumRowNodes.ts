@@ -12,7 +12,7 @@ import { transformHtmlSegments, htmlTagAttribute } from './htmlSegments';
 import { isInlineForumImage } from './forumContentMedia';
 import type { ForumContentMaterializationBudget, ForumContentPart, NodeMetrics, ForumProseTag } from './forumRowTypes';
 
-export const limits = { depth: 64, nodes: 80, media: 4, text: 12000, markup: 16384, frames: 16384, breakAfter: 2200 };
+import { forumRowLimits as limits } from './forumRowTypes';
 export const complex = '内容过于复杂，请在原站查看。';
 
 export function measure(): NodeMetrics {

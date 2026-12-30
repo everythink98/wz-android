@@ -14,7 +14,6 @@ afterEach(() => {
   vi.doUnmock('../../scripts/feed-gesture-helpers.mjs');
   vi.doUnmock('../../scripts/device-screenshot.mjs');
   vi.doUnmock('../../scripts/touch-trace.mjs');
-  vi.doUnmock('../../scripts/isolated-proof-avd.mjs');
   vi.doUnmock('../../scripts/android-artifact.mjs');
   vi.doUnmock('../../scripts/device-apk-install.mjs');
   vi.doUnmock('../../scripts/device-proof-build.mjs');
@@ -231,10 +230,6 @@ it('restores the input method and keeps all failures when the table report and j
   const wait = new Error('wait');
   const report = new Error('report');
   const remove = new Error('remove');
-  vi.doMock('../../scripts/isolated-proof-avd.mjs', () => ({
-    readProofAvd: () => 'WZ_ForumSelection_Test_API35',
-    sharedApi35Avd: 'shared'
-  }));
   vi.doMock('../../scripts/android-artifact.mjs', () => ({ checkAndroidArtifact: () => ({}) }));
   vi.doMock('../../scripts/device-apk-install.mjs', () => ({
     readInstalledDeviceApk: () => ({}),
@@ -253,6 +248,7 @@ it('restores the input method and keeps all failures when the table report and j
   });
   let ime = 'original';
   adb.mockImplementation((...args) => {
+    if (args[0] === 'emu' && args[1] === 'avd') return 'WZ_ForumSelection_Test_API35';
     if (args.at(-1) === 'default_input_method') return ime;
     if (args[0] === 'push') ime = 'test';
     if (args[1] === 'rm') throw remove;

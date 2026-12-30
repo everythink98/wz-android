@@ -40,7 +40,6 @@ import {
   fits,
   isProse,
   join,
-  limits,
   notice,
   splitFlow,
   textOf,
@@ -48,6 +47,7 @@ import {
   withChildren,
   type Piece
 } from './forumRowNodes';
+import { forumRowLimits as limits } from './forumRowTypes';
 import { codeBlock, tableFragments } from './forumRowBlocks';
 import { emptyToken, flowTokens, textToken, tokenFor } from './forumRowSelection';
 

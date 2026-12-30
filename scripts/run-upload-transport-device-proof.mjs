@@ -1,3 +1,10 @@
+import {
+  proofActivity,
+  proofPackage as PACKAGE_NAME,
+  readProofAvd,
+  selectConnectedProofDevice,
+  sharedApi35Avd
+} from './isolated-proof-avd.mjs';
 import { checkAndroidArtifact } from './android-artifact.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
@@ -12,13 +19,11 @@ import { uploadProofCases } from '../dev/upload-transport-proof/cases.mjs';
 import { deviceBlockCode } from './agent-device-runtime.mjs';
 import { installCheckedDeviceApk, readIsolatedDeviceApk, recheckInstalledDeviceApk } from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
-import { readProofAvd, selectConnectedProofDevice, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { runProofCleanup } from './proof-cleanup.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { uploadProofPorts, startUploadTransportProofServers } from './upload-transport-proof-server.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PACKAGE_NAME = 'com.wz.reader';
 // Stop-reading cases need a body larger than the in-flight adb reverse buffers.
 const DEFAULT_LARGE_BYTES = 16 * 1024 * 1024;
 const PROOF_SCHEME = 'wzuploadproof';
@@ -530,18 +535,7 @@ export async function runUploadProofCases({
       servers.reset();
       const token = randomUUID().replaceAll('-', '');
       const deepLink = `${PROOF_SCHEME}://case/${caseId}/${token}/${servers.portA}/${servers.portB}/${largeBytes}`;
-      adb(
-        'shell',
-        'am',
-        'start',
-        '-W',
-        '-n',
-        `${PACKAGE_NAME}/.MainActivity`,
-        '-a',
-        'android.intent.action.VIEW',
-        '-d',
-        deepLink
-      );
+      adb('shell', 'am', 'start', '-W', '-n', proofActivity, '-a', 'android.intent.action.VIEW', '-d', deepLink);
 
       // ADB may still buffer writes after the server stops consuming the multipart body.
       const deadline = Date.now() + (caseId === 'stall-mid-upload' ? 150000 : 45000);

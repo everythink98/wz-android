@@ -101,16 +101,16 @@ it.each([
         });
       }
       if (command === 'exec-out screencap -p') return Buffer.alloc(0);
-      if (command === 'shell pidof com.wz.reader')
+      if (command === 'shell pidof com.wz.reader.probe')
         return scenario === 'restarted-during-dump' && memoryCommands.length ? '42' : '41';
       if (command === 'shell cat /proc/41/stat') {
         const started = scenario === 'reused-pid' && memoryCommands.length ? '900' : '800';
-        return `41 (com.wz.reader) S ${Array(18).fill('0').join(' ')} ${started} 0 0`;
+        return `41 (com.wz.reader.probe) S ${Array(18).fill('0').join(' ')} ${started} 0 0`;
       }
       if (command.startsWith('shell dumpsys meminfo ')) {
         memoryCommands.push(command);
         const local = command.includes('--local -s');
-        const name = scenario === 'wrong-process' ? 'other' : 'com.wz.reader';
+        const name = scenario === 'wrong-process' ? 'other' : 'com.wz.reader.probe';
         return (
           `Uptime: ${clock} Realtime: ${clock}\n** MEMINFO in pid 41 [${name}] **\n` +
           (local ? '' : ' Native Heap 1 2 3 4 5 6 500 400 100\n Dalvik Heap 1 2 3 4 5 6 800 600 200\n') +

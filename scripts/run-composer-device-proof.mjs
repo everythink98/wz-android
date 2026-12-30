@@ -1,3 +1,4 @@
+import { proofActivity, proofPackage as pkg, readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { evidence, evidenceKey } from './verification-evidence.mjs';
 import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
 import { checkAndroidArtifact, checkReplayInputs, recordReplayInput } from './android-artifact.mjs';
@@ -20,10 +21,8 @@ import {
   assertComposerExpressionInsets
 } from './composer-expression-geometry.mjs';
 import { installCheckedDeviceApk, readInstalledDeviceApk } from './device-apk-install.mjs';
-import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const pkg = 'com.wz.reader';
 const allowedProofAvds = [
   sharedApi35Avd,
   'WZ_ComposerInsets_0916',
@@ -1144,7 +1143,7 @@ function topicKeyboardWindow(windowInsets) {
   const display = windowInsets.match(/mDisplayFrame=Rect\(0, 0 - (\d+), (\d+)\)/);
   const ime = windowInsets.match(/type=ime[^\r\n]*?\bframe=\[0,(\d+)\]\[(\d+),(\d+)\][^\r\n]*?\bvisible=(true|false)/);
   if (!display || !ime) throw new Error('Topic native window geometry unavailable');
-  if (!/mCurrentFocus=Window\{[^\r\n]*com\.wz\.reader\/com\.wz\.reader\.MainActivity\}/.test(windowInsets))
+  if (!/mCurrentFocus=Window\{[^\r\n]*com\.wz\.reader\.probe\/com\.wz\.reader\.MainActivity\}/.test(windowInsets))
     throw new Error('Topic activity has not regained window focus');
   const width = Number(display[1]);
   const height = Number(display[2]);
@@ -1213,6 +1212,7 @@ export async function runComposerDeviceProof() {
       serial: { type: 'string' },
       output: { type: 'string' },
       build: { type: 'boolean' },
+      'first-install': { type: 'boolean' },
       apk: { type: 'string' },
       'require-cutout': { type: 'boolean' },
       cases: { type: 'string' },
@@ -1248,7 +1248,7 @@ export async function runComposerDeviceProof() {
     }).trim();
   const avd = readProofAvd(adb);
   assertComposerProofAvd(avd);
-  const before = readInstalledDeviceApk(adb, pkg);
+  const before = values['first-install'] ? null : readInstalledDeviceApk(adb, pkg);
   const ime = adb('shell', 'settings', 'get', 'secure', 'default_input_method');
   if (ime.includes('imehelper')) throw new Error('Select a real keyboard on the isolated device before running');
   const originalSubtype = pinyin ? readImeSubtype(adb) : undefined;
@@ -1292,6 +1292,7 @@ export async function runComposerDeviceProof() {
     pkg,
     apk,
     expected: before,
+    allowNew: before === null,
     previousApk: path.join(output, 'previous.apk')
   });
   const report = {
@@ -1341,7 +1342,7 @@ export async function runComposerDeviceProof() {
   };
   const launch = (url) => {
     adb('shell', 'am', 'force-stop', pkg);
-    adb('shell', 'am', 'start', '-n', `${pkg}/.MainActivity`, '-a', 'android.intent.action.VIEW', '-d', url);
+    adb('shell', 'am', 'start', '-n', proofActivity, '-a', 'android.intent.action.VIEW', '-d', url);
   };
   const capture = (directory, name) => {
     const image = execFileSync('adb', ['-s', values.serial, 'exec-out', 'screencap', '-p'], {
@@ -2324,7 +2325,7 @@ export async function runComposerDeviceProof() {
               'am',
               'start',
               '-n',
-              `${pkg}/.MainActivity`,
+              proofActivity,
               '-a',
               'android.intent.action.VIEW',
               '-d',

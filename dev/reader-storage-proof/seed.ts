@@ -2,20 +2,20 @@ import type { ReaderData } from '@/domain/reader/readerData';
 import { READER_DATABASE_VERSION } from '@/platform/storage/readerDatabase';
 import { check } from '../proofCheck';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { assertPrivateSidecar } from './asyncStorage';
+import { assertProofStorageBindings } from './bindings';
 import namespace from './namespace.json';
-import { openDatabaseAsync, proofDatabaseDirectory } from './sqlite';
+import { openDatabaseAsync, defaultDatabaseDirectory } from 'expo-sqlite';
 
 export const ownerKey = 'reader-storage-proof-owner';
 
 export async function stageProofReader(data: ReaderData, token: string, allowFresh: boolean) {
-  await assertPrivateSidecar(token);
+  assertProofStorageBindings(token);
   const keys = await AsyncStorage.getAllKeys();
   const ownedKeys = (await AsyncStorage.getItem(ownerKey)) === 'isolated';
   check(ownedKeys || (allowFresh && !keys.length), 'Refusing unowned proof sidecar');
   const db = await openDatabaseAsync('reader-data.db', { useNewConnection: true });
   try {
-    check(db.databasePath === proofDatabaseDirectory() + '/reader-data.db', 'Unexpected proof database path');
+    check(db.databasePath === defaultDatabaseDirectory + '/reader-data.db', 'Unexpected proof database path');
     await db.execAsync('BEGIN IMMEDIATE');
     try {
       const owner = await db.getFirstAsync<{ application_id: number }>('PRAGMA application_id');

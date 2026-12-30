@@ -1,89 +1,43 @@
-import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
+import { useState } from 'react';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 
-type Work = { kind: 'idle' } | { kind: 'pending'; request: Promise<unknown> } | { kind: 'retired' };
-type PollResult =
-  { kind: 'empty' } | { kind: 'loaded'; value: LinuxDoPollCapabilities } | { kind: 'failed'; error: string };
-export type PollSnapshot = Readonly<{ value: LinuxDoPollCapabilities | null; busy: boolean; error: string }>;
+type Catalog<T> = Readonly<{ value: T; busy: boolean; error: string }>;
+export type PollSnapshot = Catalog<LinuxDoPollCapabilities | null>;
 
-export function createEditorPollCapabilities() {
-  let work: Work = { kind: 'idle' };
-  let result: PollResult = { kind: 'empty' };
-  let snapshot: PollSnapshot = { value: null, busy: false, error: '' };
-  const owns = (request: Promise<unknown>) => work.kind === 'pending' && work.request === request;
-  return {
-    owns,
-    get pending() {
-      return work.kind === 'pending';
-    },
-    get snapshot() {
-      const value = result.kind === 'loaded' ? result.value : null;
-      const error = result.kind === 'failed' ? result.error : '';
-      const busy = work.kind !== 'idle';
-      if (snapshot.value !== value || snapshot.error !== error || snapshot.busy !== busy)
-        snapshot = { value, busy, error };
-      return snapshot;
-    },
-    begin(request: Promise<unknown>) {
-      work = { kind: 'pending', request };
-      result = { kind: 'empty' };
-    },
-    received(request: Promise<unknown>, value: LinuxDoPollCapabilities) {
-      if (owns(request)) result = { kind: 'loaded', value };
-    },
-    failed(request: Promise<unknown>, error: string) {
-      if (owns(request)) result = { kind: 'failed', error };
-    },
-    settled(request: Promise<unknown>) {
-      if (owns(request)) work = { kind: 'idle' };
-    },
-    retire() {
-      // Reconstructing the source view withdraws the observer, not its last published busy notice.
-      if (work.kind === 'pending') work = { kind: 'retired' };
-    },
-    reset() {
-      work = { kind: 'idle' };
-      result = { kind: 'empty' };
-    }
-  };
-}
-
-type TemplateSnapshot = Readonly<{ templates: LinuxDoTemplate[]; busy: boolean; error: string }>;
-
-export function createEditorTemplateCatalog() {
-  let work: Work = { kind: 'idle' };
-  let templates: LinuxDoTemplate[] = [];
-  let error = '';
-  let snapshot: TemplateSnapshot = { templates, busy: false, error };
-  const owns = (request: Promise<unknown>) => work.kind === 'pending' && work.request === request;
-  return {
-    owns,
-    get snapshot() {
-      const busy = work.kind !== 'idle';
-      if (snapshot.templates !== templates || snapshot.busy !== busy || snapshot.error !== error)
-        snapshot = { templates, busy, error };
-      return snapshot;
-    },
-    begin(request: Promise<unknown>) {
-      work = { kind: 'pending', request };
-      error = '';
-    },
-    failed(request: Promise<unknown>, message: string) {
-      if (owns(request)) error = message;
-    },
-    received(request: Promise<unknown>, next: LinuxDoTemplate[]) {
-      if (owns(request)) templates = next;
-    },
-    settled(request: Promise<unknown>) {
-      if (owns(request)) work = { kind: 'idle' };
-    },
-    retire() {
-      if (work.kind === 'pending') work = { kind: 'retired' };
-    },
-    reset() {
-      work = { kind: 'idle' };
-      templates = [];
-      error = '';
-    }
-  };
+// 模板重试时仍展示上次结果，投票权限每次都从空值重新确认。
+// 编辑器重挂仅撤销请求归属。新文档才会重置屏幕上已显示的内容。
+export function useEditorCatalog<T>(initial: T, reload: 'retain' | 'clear') {
+  const [snapshot, publish] = useState<Catalog<T>>({ value: initial, busy: false, error: '' });
+  const [catalog] = useState(() => {
+    let pending: Promise<unknown> | undefined;
+    return {
+      get pending() {
+        return !!pending;
+      },
+      async load(request: Promise<unknown>, decode: (value: unknown) => T, failure: string) {
+        pending = request;
+        publish((previous) => ({ value: reload === 'retain' ? previous.value : initial, busy: true, error: '' }));
+        try {
+          const result = await request;
+          if (pending !== request) return;
+          const value = decode(result);
+          publish({ value, busy: false, error: '' });
+        } catch (error) {
+          if (pending !== request) return;
+          const message = error instanceof Error ? error.message : failure;
+          publish((previous) => ({ ...previous, busy: false, error: message }));
+        } finally {
+          if (pending === request) pending = undefined;
+        }
+      },
+      retire() {
+        pending = undefined;
+      },
+      reset() {
+        pending = undefined;
+        publish({ value: initial, busy: false, error: '' });
+      }
+    };
+  });
+  return [snapshot, catalog] as const;
 }

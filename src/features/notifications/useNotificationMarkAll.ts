@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect } from 'react';
-import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { focusManager, useQueryClient } from '@tanstack/react-query';
 import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
@@ -20,7 +20,7 @@ export function useNotificationMarkAll(
 ) {
   const runtime = useNotificationRouteRuntime();
   const queryClient = useQueryClient();
-  const [operation, active, setOperation] = useDraftState<MarkAllRun | null>(null);
+  const [operation, active, setOperation] = useImmediateState<MarkAllRun | null>(null);
   const cancel = useCallback(() => {
     const run = active.current;
     if (!run) return;

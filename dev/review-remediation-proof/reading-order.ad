@@ -2,7 +2,7 @@ context platform=android
 context timeout=60000
 context retries=0
 
-open com.wz.reader
+open com.wz.reader.probe
 wait "label=\"回复排序，当前${FROM}\"" 15000
 screenshot "${BEFORE}"
 find "label=\"回复排序，当前${FROM}\"" click

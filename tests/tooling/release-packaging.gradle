@@ -105,15 +105,6 @@ static void checkDependencies(deps, runtime, File lock, List abis) {
     }
 }
 
-static boolean hasPrivateStorageProof(org.w3c.dom.Element application) {
-    def metadata = application.getElementsByTagName('meta-data')
-    for (int i = 0; i < metadata.length; i++) {
-        if (metadata.item(i).getAttributeNS('http://schemas.android.com/apk/res/android', 'name') ==
-                'com.wz.reader.PRIVATE_STORAGE_PROOF') return true
-    }
-    return false
-}
-
 static void checkDiscourseCallback(org.w3c.dom.Element application) {
     def android = 'http://schemas.android.com/apk/res/android'
     def data = application.getElementsByTagName('data')
@@ -136,16 +127,7 @@ static void checkManifest(File manifest) {
     xml.namespaceAware = true
     def application = xml.newDocumentBuilder().parse(manifest).getElementsByTagName('application').item(0)
     assert !application.hasAttributeNS('http://schemas.android.com/apk/res/android', 'largeHeap')
-    assert !hasPrivateStorageProof(application) : 'Private storage proof metadata in release manifest'
     checkDiscourseCallback(application)
-
-    // Only the in-memory control contains the test marker.
-    def sample = application.cloneNode(true)
-    def marker = sample.ownerDocument.createElement('meta-data')
-    marker.setAttributeNS('http://schemas.android.com/apk/res/android', 'android:name',
-            'com.wz.reader.PRIVATE_STORAGE_PROOF')
-    sample.appendChild(marker)
-    assert hasPrivateStorageProof(sample)
 }
 
 gradle.projectsEvaluated {

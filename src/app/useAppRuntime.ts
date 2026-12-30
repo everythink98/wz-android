@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import { topicMediaLanes } from '@/domain/forum/readPlan';
 import { useStableQueryValue } from '@/ui/hooks/useStableQueryValue';
+import type { Screen } from '@/ui/navigation/types';
 import type { ReadGateway } from '@/sources/readGateway';
 import { canReadTitleEmoji } from '@/sources/emojiCatalog';
 import type { ForumCatalogRuntimeOptions } from './useForumCatalogRuntime';
@@ -14,7 +15,7 @@ import { useEffectiveReaderFontSettings } from '@/ui/theme/useReaderFonts';
 import { useAppBackHandler } from './useAppBackHandler';
 import { useAppDiagnosticsRuntime } from './useAppDiagnosticsRuntime';
 import { useAppLifecycleRuntime } from './useAppLifecycleRuntime';
-import { currentRecoveryRoute, hasAppRoute, isAccountCenterFocused } from './appNavigation';
+import { currentAppRoute, hasAppRoute, isAccountCenterFocused } from './appNavigation';
 import { useContentSourceQueryCleanup } from './useContentSourceQueryCleanup';
 import { withLinuxDoPresence } from '@/sources/presenceTransport';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -65,7 +66,7 @@ export function useAppRuntime() {
   const { hasCommittedSourceSettings, visibleContentSources, visibleSessionSources } = contentSources;
   useContentSourceQueryCleanup(visibleContentSources);
 
-  const screen = useSyncExternalStore(subscribeNavigation, getCurrentScreen);
+  const moreSectionActive = useSyncExternalStore(subscribeNavigation, () => getCurrentScreen() === 'more');
   const accountRuntime = useAccountRuntime({
     appActive,
     beforeRequest: ensureNetworkProxyReady,
@@ -88,12 +89,12 @@ export function useAppRuntime() {
     readerDataLoaded,
     recoveryNavigation: {
       getPublishedRoute: lifecycle.getPublishedRecoveryRoute,
-      getRoute: currentRecoveryRoute,
+      getRoute: () => currentAppRoute().recoveryRoute,
       hasRoute: hasAppRoute,
       subscribe: subscribeNavigation,
       tabBarHeight: lifecycle.tabBarHeight
     },
-    moreSectionActive: screen === 'more',
+    moreSectionActive,
     webViewBlockMessage: networkProxyWebViewBlockMessage
   });
   const updateRuntime = useAppUpdateRuntime({
@@ -137,31 +138,35 @@ export function useAppRuntime() {
   const { linuxdo, nodeseek, yaohuo } = accountRuntime.hosts.surfaces;
   const accountSurfaceActive = linuxdo || nodeseek || yaohuo;
   const catalogReady = hasCommittedSourceSettings && sessionsReady && !accountSurfaceActive;
-  const listScreen = screen === 'feed' || screen === 'search';
-  const firstFeed = screen === 'feed' && !feedContentReady;
-  const forumCatalog: CatalogOptions = {
-    active: catalogReady && listScreen,
-    deferSecondary: firstFeed,
-    enabledFeedSources: visibleContentSources,
-    onSettled: readerDataLoaded && sessionsReady ? onCatalogSettled : undefined,
-    readGateway,
-    titleEmojiActive:
-      catalogReady &&
-      appActive &&
-      !firstFeed &&
-      (listScreen || screen === 'user') &&
-      canReadTitleEmoji(visibleContentSources, accountSessionViewModels.linuxdo)
-  };
   const { appUpdateBusy, appUpdateInfo } = updateRuntime;
+  const forumCatalog = {
+    getCurrentScreen,
+    subscribeNavigation,
+    moreBusy: appUpdateBusy || statusBusy,
+    forScreen(screen: Screen): CatalogOptions {
+      const listScreen = screen === 'feed' || screen === 'search';
+      const firstFeed = screen === 'feed' && !feedContentReady;
+      return {
+        active: catalogReady && listScreen,
+        deferSecondary: firstFeed,
+        enabledFeedSources: visibleContentSources,
+        onSettled: readerDataLoaded && sessionsReady ? onCatalogSettled : undefined,
+        readGateway,
+        titleEmojiActive:
+          catalogReady &&
+          appActive &&
+          !firstFeed &&
+          (listScreen || screen === 'user') &&
+          canReadTitleEmoji(visibleContentSources, accountSessionViewModels.linuxdo)
+      };
+    }
+  };
   const diagnosticMetadata = useAppDiagnosticsRuntime({
     accountSessionViewModels,
-    appUpdateBusy,
     height: lifecycle.height,
     width,
     fontScale: settings.fontScale,
-    screen,
     proxyEnabled: networkProxyState.enabled,
-    statusBusy,
     themeDark: theme.dark
   });
 
