@@ -149,7 +149,11 @@ export function nodeSeekPostPages(document: NodeSeekPageDocument, id: string, cu
       if (page > lastPage) lastPage = page;
     }
   }
-  return { nextPage, lastPage };
+  const postData = document.embedded?.postData;
+  const pageCount = isRecord(postData) ? nodeSeekEmbeddedPostPageCount(postData) : undefined;
+  if (pageCount && pageCount > lastPage) lastPage = pageCount;
+  if (!nextPage && currentPage < lastPage) nextPage = currentPage + 1;
+  return { nextPage, lastPage, pageCount };
 }
 
 export function nextNodeSeekListPage(document: NodeSeekPageDocument, currentPage = 1) {
@@ -169,20 +173,13 @@ export function nextNodeSeekListPage(document: NodeSeekPageDocument, currentPage
   return nextPage;
 }
 
-export function withNodeSeekReplyPagination(
-  topic: TopicDetail,
-  linkedNextPage: number | null,
-  postData: Record<string, unknown> | null,
-  currentPage = 1
-) {
-  const pageCount = postData ? nodeSeekEmbeddedPostPageCount(postData) : undefined;
-  const nextPage = linkedNextPage || (pageCount && currentPage < pageCount ? currentPage + 1 : null);
+export function withNodeSeekReplyPagination(topic: TopicDetail, nextPage: number | null) {
   if (!topic.replyHasMore && nextPage) {
     return {
       ...topic,
       replyHasMore: true,
       replyNextPage: nextPage,
-      replyNextOffset: currentPage * NODESEEK_FLOORS_PER_PAGE
+      replyNextOffset: NODESEEK_FLOORS_PER_PAGE
     };
   }
   return topic;

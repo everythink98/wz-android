@@ -1405,13 +1405,51 @@ describe('Android local sources', () => {
     await expect(readFourthPage('', embeddedComments([]))).rejects.toThrow('回复窗口为空');
   });
 
+  const openingFloor = nodeSeekComment(101, 'author', 'opening', { floorIndex: 0 });
+  const singlePage = { postPage: 1, postPageCount: 1 };
+
   it.each([
-    ['with a continuation', nextToSecond],
-    ['without an authoritative zero count', '']
-  ])('rejects an empty first NodeSeek window %s', async (_case, pager) => {
-    const fetcher = vi.fn(async () => replyPage(1, pager, embeddedComments([])));
-    await expect(readNodeSeekPage('852808', { fetcher, order: 'oldest' })).rejects.toThrow('回复窗口为空');
+    ['only floor zero', openingFloor, singlePage],
+    ['explicit count', nodeSeekComment(102, 'author', 'opening'), { postPage: 1, replyCount: 0 }]
+  ] as const)('confirms a NodeSeek opening with no replies (%s)', async (_name, opening, metadata) => {
+    const fetcher = async () => replyPage(1, '', embeddedComments([opening], metadata));
+    const topic = await getNodeSeekTopic('852808', { fetcher });
+    expect(topic).toMatchObject({ replyCount: 0, replies: [], replyWatermark: 0, replyCompleteness: 'complete' });
+    for (const order of ['oldest', 'newest'] as const) {
+      await expect(readNodeSeekPage('852808', { fetcher, order })).resolves.toMatchObject({
+        items: [],
+        hasMore: false,
+        replyWatermark: 0,
+        completeness: 'complete'
+      });
+    }
   });
+
+  it('does not reuse a NodeSeek opening as an empty thread when the response points to another page', async () => {
+    const fetcher = async () => replyPage(2, '', embeddedComments([openingFloor], singlePage));
+    const topic = await getNodeSeekTopic('852808', { fetcher });
+    expect(topic.replyCount).toBeUndefined();
+    await expectUnconfirmedPage(readNodeSeekPage('852808', { fetcher, order: 'newest' }));
+  });
+
+  it.each([
+    ['missing opening', [], singlePage],
+    ['nonzero first floor', [{ ...openingFloor, floorIndex: 1 }], singlePage],
+    ['conflicting count', [openingFloor], { ...singlePage, replyCount: 1 }],
+    ['unreadable reply', [openingFloor, null], singlePage],
+    ['unknown page count', [openingFloor], { postPage: 1 }],
+    ['continuation', [openingFloor], singlePage, nextToSecond]
+  ] as const)(
+    'keeps a NodeSeek window retryable despite a previous zero count (%s)',
+    async (_name, comments, metadata, pager: string = '') => {
+      const fetcher = async () => replyPage(1, pager, embeddedComments([...comments], metadata));
+      const topic = await getNodeSeekTopic('852808', { fetcher });
+      expect(topic.replyCount).not.toBe(0);
+      await expect(readNodeSeekPage('852808', { fetcher, order: 'oldest', replyCount: 0 })).rejects.toThrow(
+        '回复窗口为空'
+      );
+    }
+  );
 
   it.each([{ kind: 'start' }, { kind: 'cursor', page: 1, offset: 0 }] as const)(
     'keeps the first position and every confirmed NodeSeek floor when filling $kind',

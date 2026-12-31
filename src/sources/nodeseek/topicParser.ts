@@ -895,8 +895,11 @@ export function normalizePostData(
   url: string,
   replyLimit = 30,
   rendered?: TopicDetail,
-  hasLaterPage = false,
-  isAdmin = false
+  { isAdmin, nextPage, replyCount }: { isAdmin: boolean; nextPage: number | null; replyCount?: number } = {
+    isAdmin: false,
+    nextPage: null,
+    replyCount: nodeSeekExplicitReplyCount(data)
+  }
 ): TopicDetail {
   const closed = optionalBoolean(data.locked);
   const lockedForEdit = closed === true && !isAdmin;
@@ -926,14 +929,13 @@ export function normalizePostData(
     lockedForEdit
   });
   const replies = allReplies.slice(0, replyLimit);
-  const replyCount = nodeSeekExplicitReplyCount(data);
   const hasLocalRemainder = allReplies.length > replyLimit;
   const createdAt = nodeSeekCreatedAt(first) || nodeSeekCreatedAt(data);
   const lastComment = comments.length > 1 ? comments.at(-1) : undefined;
   const pageCount = nodeSeekEmbeddedPostPageCount(data);
   const updatedAt = toIsoString(data.lastReplyAt ?? data.updatedDate);
   const completePage =
-    !hasLaterPage &&
+    !nextPage &&
     (pageCount === 1 || pageCount === undefined) &&
     (replyCount === undefined ? pageCount === 1 : replyCount === comments.length - 1);
   const lastReplyAt =
@@ -1236,7 +1238,7 @@ export function parseRenderedNodeSeekTopicHtml(
   id: string,
   replyLimit = 30,
   page = 1,
-  linkedLastPage?: number
+  lastPage = nodeSeekPostPages(document, id, page).lastPage
 ): TopicDetail | null {
   const { html, root } = document;
   const contentRows = root.querySelectorAll(
@@ -1387,13 +1389,9 @@ export function parseRenderedNodeSeekTopicHtml(
       ...(preparedSignature ? { preparedSignature } : {})
     };
   });
-  const finalPage = Math.max(
-    linkedLastPage ?? nodeSeekPostPages(document, id, page).lastPage,
-    isRecord(postData) ? (nodeSeekEmbeddedPostPageCount(postData) ?? page) : page
-  );
   const declaredCount = isRecord(postData) ? nodeSeekExplicitReplyCount(postData) : undefined;
   const lastReplyAt =
-    finalPage === page && (page > 1 || declaredCount === undefined || declaredCount === replyRows.length)
+    lastPage === page && (page > 1 || declaredCount === undefined || declaredCount === replyRows.length)
       ? renderedNodeSeekTime(elements.first('time', replyRows.at(-1))) || undefined
       : undefined;
   return {

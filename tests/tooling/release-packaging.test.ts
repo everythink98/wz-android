@@ -197,7 +197,7 @@ describe('Android release packaging guards', () => {
     expect(app.expo.extra.releaseSignerSha256).toBe('6cb2f2a6034e18b7b82315e46e515b909817b9a211ee0f02c3c39224ef5bdd66');
   });
 
-  it('compresses release native libraries and leaves the JS bundle uncompressed', () => {
+  it('enables release optimization, compresses native libraries and leaves the JS bundle uncompressed', () => {
     expect(buildProperties).toMatchObject({
       enableMinifyInReleaseBuilds: true,
       enableShrinkResourcesInReleaseBuilds: true,
@@ -205,7 +205,7 @@ describe('Android release packaging guards', () => {
       useLegacyPackaging: true
     });
     const rules = buildProperties.extraProguardRules.split('\n').map((rule: string) => rule.trim());
-    expect(rules).toContain('-dontoptimize');
+    expect(rules).not.toContain('-dontoptimize');
     expect(rules).not.toContain('-ignorewarnings');
     expect(rules).not.toContain('-dontwarn android.**');
   });

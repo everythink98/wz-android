@@ -52,6 +52,12 @@
 - `npm run test:native:related -- --forks 3` 可手动设置 forum-platform 的并发上限，范围 1 到 6。默认在非 CI、至少 24 个逻辑处理器、30 GiB 总内存且至少 8 GiB 可用时启用 6 个进程，其他情况沿用 Gradle 原上限。每个测试类仍使用独立进程。
 - 设备上已有匹配的开发客户端时，改 JS 或界面可用 `npm start`。需要独立运行的预览包时用 `npm run build:android:dev`，默认 x86_64，ARM64 加 `-- --abi arm64-v8a`。按架构复用 `.build-cache/android-dev`，每次使用新的构建标识，校验主入口和 DEX 后更新 `dist/android/dev` 下的预览包。命令不安装应用，也不生成验收记录。需要冒烟验收时使用 `npm run build:android:test`。
 
+### Android Release 的 R8 优化
+
+发布构建启用 R8 优化。早期[撤回打包改动](emulator-baseline.md#2026-09-06-废弃打包优化并修复首页下拉刷新)后长按复制恢复，当时同时撤回了多项改动。用 `81d44546` 的选区行模型、Expo Modules Core 57.0.15 的注解和旧版反射读取方式做最小复现，R8 8.12.14 优化后在读取缓存的 `Field.key` 处抛空指针。关闭优化或精确保留 `Field` 均能读出四个字段，仅保留 `Record` 接口仍失败。
+
+[正文选区](../modules/forum-content-selection/android/src/main/java/expo/modules/forumcontentselection/ForumContentSelectionModule.kt)已直接读取行数组。Expo Modules Core 58.2.1 也已包含[记录转换修复](https://github.com/expo/expo/pull/46852)和[注解保留规则](https://github.com/expo/expo/pull/51206)。升级时用优化包长按正文、跨行扩选，再将复制结果粘贴到本地查找框核对。后台任务另由系统按清单类名加载，保留 `RNHeadlessAppLoader` 及无参构造。核对反射构造只能证明入口可用，完整冷启动还需在隔离设备上验证系统调度和任务回执。
+
 ### 测试迁移与独立包
 
 大批迁移测试时，可在变更前后分别运行 `npm run test:coverage -- before` 和 `npm run test:coverage -- after before` 辅助排查遗漏。每轮换新名称，采集时保持工作区不变。产品源码、生成物、采集配置和环境须匹配，报告须完整。Jest 的 Babel 与 Vitest 的 V8 插桩不同，分别在 `coverage/<轮次>/*-comparison.json` 列出新增、减少的命中和未观测文件。命中减少会提示 `REVIEW`，按受影响的行为和故障反例核实，允许在测试层之间迁移。日常与 PR 运行 `verify`。

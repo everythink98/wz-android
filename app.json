@@ -2,7 +2,7 @@
   "expo": {
     "name": "阅坛",
     "slug": "wz-android",
-    "version": "1.3.188",
+    "version": "1.3.189",
     "icon": "./assets/icon.png",
     "orientation": "portrait",
     "platforms": ["android"],
@@ -12,7 +12,7 @@
     },
     "android": {
       "package": "com.wz.reader",
-      "versionCode": 192,
+      "versionCode": 193,
       "softwareKeyboardLayoutMode": "resize",
       "blockedPermissions": ["android.permission.SYSTEM_ALERT_WINDOW"],
       "adaptiveIcon": {
@@ -38,7 +38,7 @@
             "minSdkVersion": 29,
             "enableMinifyInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true,
-            "extraProguardRules": "-dontoptimize\n-keep class expo.modules.adapters.react.apploader.RNHeadlessAppLoader { public <init>(); }",
+            "extraProguardRules": "-keep class expo.modules.adapters.react.apploader.RNHeadlessAppLoader { public <init>(); }",
             "enableBundleCompression": false,
             "useLegacyPackaging": true
           }

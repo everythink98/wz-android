@@ -46,7 +46,7 @@ import {
   throwIfNodeSeekChallenge,
   nodeSeekPostPages,
   nextNodeSeekListPage,
-  nodeSeekEmbeddedPostPageCount,
+  nodeSeekExplicitReplyCount,
   nodeSeekEmbeddedUserId,
   nodeSeekPositiveId,
   nodeSeekTopicPagePath,
@@ -411,24 +411,53 @@ async function fetchTopicHtml(id: string, page: number, options: NodeSeekOptions
   return { ...result, pageDocument };
 }
 
-function readTopicPage(pageDocument: NodeSeekPageDocument, id: string, page: number, replyLimit: number) {
+async function fetchTopicPageData(
+  id: string,
+  page: number,
+  options: NodeSeekOptions,
+  replyLimit = Number.MAX_SAFE_INTEGER,
+  trace?: DiagnosticTrace
+) {
+  const { pageDocument, response, responseUrl } = await fetchTopicHtml(id, page, options, trace);
   const { embedded } = pageDocument;
   const postData = embedded && isRecord(embedded.postData) ? embedded.postData : null;
   const isAdmin = isRecord(embedded?.user) && optionalBoolean(embedded.user.isAdmin) === true;
-  const pages = nodeSeekPostPages(pageDocument, id, page);
-  const rendered = parseRenderedNodeSeekTopicHtml(pageDocument, id, replyLimit, page, pages.lastPage);
-  return { postData, isAdmin, pages, rendered };
-}
-
-async function fetchTopicPageData(id: string, page: number, options: NodeSeekOptions) {
-  const { pageDocument, response, responseUrl } = await fetchTopicHtml(id, page, options);
-  const data = readTopicPage(pageDocument, id, page, Number.MAX_SAFE_INTEGER);
-  if (!data.postData && !data.rendered) {
-    rejectForumReadResponse(response);
-    throw new Error('NodeSeek 主题解析失败');
-  }
-  acceptForumReadResponse(response);
-  return { ...data, resolvedPage: resolvedNodeSeekPostPage(pageDocument, id, responseUrl) };
+  const { pageCount, lastPage, nextPage } = nodeSeekPostPages(pageDocument, id, page);
+  const rendered = parseRenderedNodeSeekTopicHtml(pageDocument, id, replyLimit, page, lastPage);
+  const resolvedPage = resolvedNodeSeekPostPage(pageDocument, id, responseUrl);
+  const confirmedFirstPage =
+    page === 1 &&
+    resolvedPage === 1 &&
+    [postData?.postPage, postData?.post_page].every((value) => value === undefined || nodeSeekPositiveId(value) === 1);
+  const comments = arrayField(postData?.comments);
+  const opening = comments.length === 1 && isRecord(comments[0]) ? comments[0] : undefined;
+  const floor = opening?.floorIndex ?? opening?.floor;
+  const declaredCount = postData ? nodeSeekExplicitReplyCount(postData) : undefined;
+  // Without a count from this response, only floor zero on a confirmed single page proves an empty thread.
+  const floorZero = optionalNonNegativeInteger(floor) === 0;
+  const empty =
+    confirmedFirstPage &&
+    !nextPage &&
+    !rendered?.replies.length &&
+    opening &&
+    (declaredCount === 0
+      ? floor === undefined || floorZero
+      : declaredCount === undefined && pageCount === 1 && floorZero);
+  const replyCount = empty ? 0 : declaredCount || undefined;
+  return {
+    response,
+    responseUrl,
+    postData,
+    comments,
+    isAdmin,
+    rendered,
+    resolvedPage,
+    confirmedFirstPage,
+    pageCount,
+    lastPage,
+    nextPage,
+    replyCount
+  };
 }
 
 export async function getNodeSeekTopic(
@@ -436,19 +465,12 @@ export async function getNodeSeekTopic(
   options: NodeSeekOptions & { replyLimit?: number; deferPolls?: boolean } = {},
   trace?: DiagnosticTrace
 ) {
-  const { pageDocument, response, responseUrl } = await fetchTopicHtml(id, 1, options, trace);
+  const replyLimit = options.replyLimit || 30;
+  const page = await fetchTopicPageData(id, 1, options, replyLimit, trace);
+  const { response, responseUrl, postData, comments, rendered, confirmedFirstPage, pageCount, lastPage } = page;
   const documentUrl = responseUrl || nodeSeekTopicUrl(id);
-  const { postData, isAdmin, pages, rendered } = readTopicPage(pageDocument, id, 1, options.replyLimit || 30);
   const embeddedTopic = postData
-    ? normalizePostData(
-        postData,
-        id,
-        nodeSeekTopicUrl(id),
-        options.replyLimit || 30,
-        rendered ?? undefined,
-        Boolean(pages.nextPage),
-        isAdmin
-      )
+    ? normalizePostData(postData, id, nodeSeekTopicUrl(id), replyLimit, rendered ?? undefined, page)
     : undefined;
   let topic = rendered ? mergeRenderedNodeSeekTopic(rendered, embeddedTopic) : embeddedTopic;
   if (!topic) {
@@ -499,8 +521,7 @@ export async function getNodeSeekTopic(
       networkMediaCount: contentPlan.previewImages.length
     });
   }
-  const paged = withNodeSeekReplyPagination(preparedTopic, pages.nextPage, postData);
-  const comments = postData ? arrayField(postData.comments) : [];
+  const paged = withNodeSeekReplyPagination(preparedTopic, page.nextPage);
   const replyCandidates = Math.max(rendered?.replies.length ?? 0, comments.length - 1);
   const renderedReplies = rendered?.replies.length ? rendered.replies : undefined;
   const replyComments = comments.slice(1);
@@ -516,19 +537,15 @@ export async function getNodeSeekTopic(
     : replyComments.filter(
         (comment) => isRecord(comment) && optionalNonNegativeInteger(comment.floorIndex ?? comment.floor) === undefined
       ).length;
-  const confirmedFirstPage =
-    resolvedNodeSeekPostPage(pageDocument, id, responseUrl) === 1 &&
-    [postData?.postPage, postData?.post_page].every((page) => page === undefined || nodeSeekPositiveId(page) === 1);
-  const pageCount = postData && nodeSeekEmbeddedPostPageCount(postData);
   const complete = paged.replies.length === replyCandidates && paged.replyNextPage !== 1;
   const result = {
     ...paged,
-    ...(confirmedFirstPage && pageCount && pageCount >= pages.lastPage ? { nodeSeekLastPage: pageCount } : {}),
+    ...(confirmedFirstPage && pageCount === lastPage ? { nodeSeekLastPage: lastPage } : {}),
     ...(confirmedFirstPage && complete
       ? {
           nodeSeekFirstPage: {
             confirmedFloors: renderedReplies ? confirmedFloors.concat(embeddedFloors) : confirmedFloors,
-            linkedPage: pages.lastPage
+            linkedPage: lastPage
           }
         }
       : {}),
@@ -536,17 +553,15 @@ export async function getNodeSeekTopic(
       ? deferOpening({ source: 'nodeseek', pollIds: pollOwners.pendingOpening })
       : {}),
     ...(options.deferPolls && pollOwners.pendingIds.length ? { nodeSeekReplyPollIds: pollOwners.pendingIds } : {}),
-    replyWatermark: confirmedNodeSeekWatermark(
-      {
-        items: paged.replies,
-        confirmedFloors,
-        currentPage: 1,
-        resolvedPageConfirmed: confirmedFirstPage,
-        hasMore: Boolean(paged.replyHasMore) || !complete,
-        nextPage: paged.replyNextPage ?? null
-      },
-      paged.replyCount === 0
-    ),
+    replyWatermark: confirmedNodeSeekWatermark({
+      items: paged.replies,
+      confirmedFloors,
+      currentPage: 1,
+      resolvedPageConfirmed: confirmedFirstPage,
+      hasMore: Boolean(paged.replyHasMore) || !complete,
+      nextPage: paged.replyNextPage ?? null,
+      totalCount: paged.replyCount
+    }),
     mediaReferrer: { documentUrl },
     replyCompleteness: complete ? ('complete' as const) : ('partial' as const)
   };
@@ -571,7 +586,6 @@ type NodeSeekChronologicalRepliesOptions = NodeSeekOptions & {
   limit?: number;
   offset?: number | null;
   orderedWindow?: boolean;
-  replyCount?: number;
   targetReply?: ReplyLocationTarget;
   initialTopic?: NodeSeekInitialTopic;
 };
@@ -583,11 +597,11 @@ type NodeSeekChronologicalReplies = RepliesResponse & {
   resolvedPageConfirmed?: boolean;
 };
 
-function confirmedNodeSeekWatermark(result: NodeSeekChronologicalReplies, knownEmpty = false): number | undefined {
+function confirmedNodeSeekWatermark(result: NodeSeekChronologicalReplies): number | undefined {
   if (!result.resolvedPageConfirmed || result.hasMore || result.nextPage) return undefined;
   const page = result.currentPage;
   if (!page) return undefined;
-  if (!result.items.length) return page === 1 && knownEmpty ? 0 : undefined;
+  if (!result.items.length) return page === 1 && result.totalCount === 0 ? 0 : undefined;
   const summary = sourceDiagnosticSummary(result);
   if (summary?.droppedCount || summary?.missingFloorCount) return undefined;
   const unseen = new Set(result.confirmedFloors);
@@ -713,9 +727,6 @@ async function resolveNodeSeekTailChronological(
   initialPage: number,
   initial: NodeSeekChronologicalReplies
 ) {
-  assertNodeSeekAdjacentPageEvidence(initial, initialPage, {
-    allowEmpty: initialPage === 1 && options.replyCount === 0 && !initial.hasMore && !initial.nextPage
-  });
   const page = Math.max(initialPage, initial.nodeSeekLastPage || initialPage, initial.nextPage || initialPage);
   const result =
     page > initialPage
@@ -732,7 +743,7 @@ async function resolveNodeSeekTailChronological(
         )
       : initial;
   assertNodeSeekTerminalWindow(result, page);
-  return { page, result };
+  return result;
 }
 
 async function fillNodeSeekRepliesLimit(
@@ -929,16 +940,18 @@ async function getNodeSeekRepliesChronological(
   }
   const page = options.page || 1;
   const limit = options.limit || 30;
-  const { postData, isAdmin, pages, rendered, resolvedPage } = await fetchTopicPageData(id, page, requestOptions);
+  const data = await fetchTopicPageData(id, page, requestOptions);
+  const { response, postData, comments, isAdmin, rendered, resolvedPage } = data;
+  if (!postData && !rendered) {
+    rejectForumReadResponse(response);
+    throw new Error('NodeSeek 主题解析失败');
+  }
+  acceptForumReadResponse(response);
   const lockedForEdit = Boolean(postData && optionalBoolean(postData.locked) === true && !isAdmin);
   const hasOffset = typeof options.offset === 'number' && options.offset >= 0;
   const offset = hasOffset ? (options.offset as number) : 0;
   const floorOffset = hasOffset ? offset : (page - 1) * NODESEEK_FLOORS_PER_PAGE;
-  const originLastPage = Math.max(pages.lastPage, postData ? nodeSeekEmbeddedPostPageCount(postData) || page : page);
-  const originNextPage = pages.nextPage || (page < originLastPage ? page + 1 : null);
   const renderedRows = rendered && (rendered.replies.length || !postData) ? rendered.replies : undefined;
-  if (!renderedRows && !postData) throw new Error('NodeSeek 主题解析失败');
-  const comments = postData ? arrayField(postData.comments) : [];
   const firstPage = page <= 1;
   const verifiedId = options.verification?.commentId;
   const candidateCount = renderedRows?.length ?? Math.max(0, comments.length - (firstPage ? 1 : 0));
@@ -985,13 +998,14 @@ async function getNodeSeekRepliesChronological(
   const items = firstPage ? ordered.slice(offset, offset + limit) : ordered;
   const consumed = offset + items.length;
   const withinPage = firstPage && consumed < ordered.length;
-  const nextPage = withinPage ? page : originNextPage;
+  const nextPage = withinPage ? page : data.nextPage;
   const partial = (!renderedRows && rows.length !== candidateCount) || ordered.length !== rows.length;
   const result = {
     confirmedFloors: [...confirmed],
     currentPage: resolvedPage || page,
     currentOffset: floorOffset,
-    nodeSeekLastPage: originLastPage,
+    nodeSeekLastPage: data.lastPage,
+    ...(data.replyCount === 0 ? { totalCount: 0 } : {}),
     previousPage: page > 1 ? page - 1 : null,
     previousOffset: page > 1 ? Math.max(0, floorOffset - NODESEEK_FLOORS_PER_PAGE) : null,
     responsePageResolved: Boolean(resolvedPage),
@@ -1083,24 +1097,20 @@ export async function getNodeSeekReplies(
     orderedWindow: position.kind !== 'target'
   });
   const projected = position.kind !== 'target' ? projectNodeSeekOrderedPage(initial, requestPosition.page) : initial;
-  const { page, result: chronological } =
-    position.kind === 'start' && order === 'newest'
-      ? await resolveNodeSeekTailChronological(id, options, requestPosition.page, projected)
-      : { page: requestPosition.page, result: projected };
+  const newest = position.kind === 'start' && order === 'newest';
   const fill = order === 'oldest' && position.kind !== 'target' && options.fillPages;
   if (
+    newest ||
     position.kind === 'cursor' ||
-    (position.kind === 'start' && (!chronological.items.length || (fill && chronological.responsePageResolved)))
+    (position.kind === 'start' && (!projected.items.length || (fill && projected.responsePageResolved)))
   ) {
-    assertNodeSeekAdjacentPageEvidence(chronological, page, {
-      allowEmpty:
-        position.kind === 'start' &&
-        options.replyCount === 0 &&
-        page === 1 &&
-        !chronological.hasMore &&
-        !chronological.nextPage
+    assertNodeSeekAdjacentPageEvidence(projected, requestPosition.page, {
+      allowEmpty: position.kind === 'start' && projected.totalCount === 0
     });
   }
+  const chronological = newest
+    ? await resolveNodeSeekTailChronological(id, options, requestPosition.page, projected)
+    : projected;
   const { result, tail } = fill
     ? await fillNodeSeekRepliesLimit(id, options, chronological)
     : { result: chronological, tail: chronological };
@@ -1109,7 +1119,7 @@ export async function getNodeSeekReplies(
     copySourceDiagnosticSummary(
       {
         ...replyWindow,
-        replyWatermark: confirmedNodeSeekWatermark(tail, options.replyCount === 0),
+        replyWatermark: confirmedNodeSeekWatermark(tail),
         completeness: replyWindow.completeness || 'partial'
       },
       result

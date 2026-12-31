@@ -67,12 +67,7 @@ export function createButtonControlsStyles(theme: ReaderTheme, settings: ReaderS
       borderRadius: readerRadii.pill,
       backgroundColor: accent,
       borderColor: alphaColor(theme.ink, theme.dark ? 0.16 : 0.1),
-      borderWidth: StyleSheet.hairlineWidth,
-      elevation: 2,
-      shadowColor: theme.primaryStrong,
-      shadowOffset: { width: 0, height: 3 },
-      shadowOpacity: 0.12,
-      shadowRadius: 8
+      borderWidth: StyleSheet.hairlineWidth
     },
     button: {
       ...clipped,
