@@ -36,9 +36,9 @@
 
     <!-- Middle row: unified client bar -->
     <g>
-      <rect x="16" y="90" width="528" height="58" rx="10" fill="#EFF5FF" stroke="#BFD8FF" stroke-width="1"/>
-      <text x="280" y="109" text-anchor="middle" dominant-baseline="central" fill="#1C2024" font-size="14.5" font-weight="600">阅坛 · 按站隔离协议与统一阅读层</text>
-      <text x="280" y="130" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">WebView / CookieManager 按站隔离 · 离线编辑 · 可选代理</text>
+      <rect x="16" y="90" width="528" height="58" rx="10" fill="#EFF6F3" stroke="#BAD4CC" stroke-width="1"/>
+      <text x="280" y="109" text-anchor="middle" dominant-baseline="central" fill="#1C2024" font-size="14.5" font-weight="600">阅坛 · 跨站浏览与搜索</text>
+      <text x="280" y="130" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">各站分别维护登录状态、访问验证与缓存</text>
     </g>
 
     <!-- Vertical connectors: middle -> bottom -->
@@ -59,6 +59,6 @@
     </g>
 
     <!-- Footer caption -->
-    <text x="280" y="239" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">全流程直连原站 · 无自建后端或云端账号 · 单站异常互不影响</text>
+    <text x="280" y="239" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">无自建后端或云端账号 · 部分功能会访问第三方服务</text>
   </g>
 </svg>

@@ -27,6 +27,8 @@ docs/*
 !docs/domain-contracts.md
 !docs/code-cleanup-map.md
 !docs/current-state.md
+!docs/site-guide.md
+!docs/privacy.md
 !docs/forum-dom-plan.md
 !docs/performance/
 docs/performance/*
@@ -35,6 +37,7 @@ docs/performance/*
 docs/assets/*
 !docs/assets/*.png
 !docs/assets/*.svg
+!docs/assets/yuetan.mp4
 .idea/
 tmp/*
 代码审查报告-*.md

@@ -1,10 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 184 40" width="184" height="40" role="img" aria-label="下载最新 APK">
-  <title>下载最新 APK</title>
-  <rect x="0" y="0" width="184" height="40" rx="10" fill="#5B9CFF"/>
-  <g transform="translate(39, 12)" fill="none" stroke="#111113" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M2.5 10.5v2a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5v-2"/>
-    <path d="M8 2.5v7.5"/>
-    <path d="M5 7.25L8 10.25L11 7.25"/>
-  </g>
-  <text x="62" y="20.5" text-anchor="start" dominant-baseline="central" fill="#111113" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif' font-size="14" font-weight="600">下载最新 APK</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="158" height="44" viewBox="0 0 158 44" role="img" aria-label="下载最新版 APK">
+  <title>下载最新版 APK</title>
+  <rect width="158" height="44" rx="11" fill="#FFF1D8"/>
+  <path d="M24 13v11m-4.5-4.5L24 24l4.5-4.5M16 25v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="#112734" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="92" y="27.5" fill="#112734" font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="15" font-weight="600" text-anchor="middle">下载最新版 APK</text>
 </svg>
