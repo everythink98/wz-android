@@ -99,10 +99,10 @@ function normalizeUserActionReply(
 export async function getLinuxDoUserDetails(
   id: string,
   username: string,
-  options: LinuxDoOptions = {}
+  options: LinuxDoOptions & Pick<UserDetails, 'linuxDoUserId'> = {}
 ): Promise<UserDetails> {
   const name = (username || id).trim();
-  const expected = linkedLinuxDoId(id.trim(), name);
+  const expected = linkedLinuxDoId(id.trim(), name, options.linuxDoUserId);
   if (!name) throw new Error('linux.do 用户信息不完整');
   const data = await fetchLinuxDoJson<Record<string, unknown>>(
     `/u/${encodeURIComponent(name)}/summary.json`,
@@ -119,8 +119,10 @@ export async function getLinuxDoUserDetails(
   // Match each id to its own username before combining optional profile fields.
   const ids = new Set<number>();
   function noteIdentity(row: Record<string, unknown>) {
-    if (matchesAccount(row) && typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0)
-      ids.add(row.id);
+    if (!matchesAccount(row) || typeof row.id !== 'number' || !Number.isSafeInteger(row.id) || row.id <= 0) return;
+    if (expected && String(row.id) !== expected)
+      throw new ProfileOwnerMismatch('用户编号与原记录不一致，请核对后重试。');
+    ids.add(row.id);
   }
   for (const row of [summaryUser, dataUser, ...listedUsers]) noteIdentity(row);
   const listedUser =
@@ -129,14 +131,16 @@ export async function getLinuxDoUserDetails(
   const hasProfile =
     Boolean(user.username || user.name || user.id) ||
     (typeof summary.can_see_summary_stats === 'boolean' && typeof summary.can_see_user_actions === 'boolean');
-  // Standard Discourse summaries can contain only stats and unrelated badge grantors.
-  if (hasProfile && !('name' in user) && !discourseDisplayName(user)) {
+  // A summary can contain only stats and unrelated badge grantors. A saved UID
+  // then requires the profile even if we already have a display name.
+  const needsOwner = !!expected && !ids.size;
+  if (hasProfile && (needsOwner || (!('name' in user) && !discourseDisplayName(user)))) {
     const profile = await fetchLinuxDoJson<Record<string, unknown>>(
       `/u/${encodeURIComponent(name)}.json`,
       undefined,
       options
     ).catch((error: unknown) => {
-      if (options.signal?.aborted || isCanceledRequest(error)) throw error;
+      if (needsOwner || options.signal?.aborted || isCanceledRequest(error)) throw error;
       return null;
     });
     if (isRecord(profile?.user) && matchesAccount(profile.user)) {
@@ -146,8 +150,8 @@ export async function getLinuxDoUserDetails(
   }
   const resolvedUsername = recordText(user, 'username') || name;
   const linuxDoUserId = matchesAccount(user) && ids.size === 1 ? [...ids][0]! : null;
-  if (resolvedUsername.toLowerCase() !== name.toLowerCase() || (expected && expected !== String(linuxDoUserId)))
-    throw new ProfileOwnerMismatch('无法确认该用户名仍属于原用户，请刷新后重试。');
+  if (resolvedUsername.toLowerCase() !== name.toLowerCase() || (expected && !linuxDoUserId))
+    throw new ProfileOwnerMismatch('未能核对该用户的资料，请重试。');
   const displayName = discourseDisplayName(user) || resolvedUsername;
   const avatar = avatarUrl(user.avatar_template);
   const levelLabel = linuxDoLevelLabel(user);

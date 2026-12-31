@@ -1,10 +1,8 @@
-import type { ReaderMembership } from '@/domain/reader/readerRecordState';
 import { categoryKey, topicKey } from './entityKeys';
 import type { Category, FeedResponse, FeedSourcePosition, Reply, Topic } from './models';
 import { shouldUpdateAccessRequirement } from './accessRequirements';
 import { sourceLabel } from './presentation';
-import { isTopicVisited } from './topicListItemState';
-import type { DiscourseVisitedState } from './discourseReading';
+import { isTopicVisited, type TopicListItemStateIndex } from './topicListItemState';
 import { sortTopicsByTime } from './html';
 import { sha256Hex } from '@/domain/network/sha256';
 
@@ -45,20 +43,23 @@ export function removeFeedTopic(target: Pick<Topic, 'source' | 'id'>) {
   };
 }
 
-export function applyFeedFilter(
-  items: Topic[],
-  data: Pick<ReaderMembership, 'favorites' | 'history'>,
-  filter: ReadingFilter,
-  reading?: DiscourseVisitedState
-) {
-  if (filter === 'read' || filter === 'unread') {
-    const read = filter === 'read';
-    return items.filter((topic) => isTopicVisited(data.history, topic, reading) === read);
-  }
-  if (filter === 'favorite') {
-    return items.filter((topic) => Boolean(data.favorites[topicKey(topic)]));
-  }
-  return items;
+type FilterIndex = Pick<TopicListItemStateIndex, 'favorites' | 'history' | 'reading'>;
+
+// Each filter depends only on the membership facts it actually tests.
+export function createFeedFilter(items: Topic[], filter: Exclude<ReadingFilter, 'all'>) {
+  let previous: FilterIndex | undefined;
+  let visible = items;
+  return (index: FilterIndex) => {
+    if (filter === 'favorite') {
+      if (previous?.favorites !== index.favorites)
+        visible = items.filter((topic) => Object.hasOwn(index.favorites, topicKey(topic)));
+    } else if (previous?.history !== index.history || previous.reading?.visited !== index.reading?.visited) {
+      const read = filter === 'read';
+      visible = items.filter((topic) => isTopicVisited(index.history, topic, index.reading?.visited) === read);
+    }
+    previous = index;
+    return visible;
+  };
 }
 
 // Keep counts local to one list, without hashing freshly formatted row keys.

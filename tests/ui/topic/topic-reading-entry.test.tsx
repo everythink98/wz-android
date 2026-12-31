@@ -21,7 +21,7 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useTopicController } from '@/features/topic/useTopicController';
 import {
   useTopicLocationRequest,
-  useTopicPositionOwner,
+  useTopicReplyView,
   type LocationRecovery
 } from '@/features/topic/useTopicLocationRequest';
 import { createEmptyReaderState, projectReaderCommand } from '@/domain/reader/readerRecordState';
@@ -60,9 +60,8 @@ describe('topic reading entry', () => {
       useTopicLocationRequest({
         active: focused,
         focused,
-        owner: useTopicPositionOwner(jest.fn()),
+        session: useTopicReplyView(),
         input: 'read',
-        order: 'oldest',
         ownsVisit: () => focused,
         detail: firstDetail,
         replies: firstDetail.replies,
@@ -864,6 +863,60 @@ describe('topic reading entry', () => {
       }
     }
   );
+
+  it('[TOPIC-01, TOPIC-03] keeps the filtered window if the resume page only has a hidden successor', async () => {
+    const topic = siteTopic('linuxdo');
+    const reading = createAliceReadingRuntime();
+    const opening = replyAt(2);
+    const successor = { ...replyAt(182), contentHtml: '<p>later</p>' };
+    const getReplies = jest.fn<TestGetReplies>(async () => lastReplyPage([successor], 6));
+    let epoch = 0;
+    let focused = true;
+    const hook = await renderTopicController({
+      topic,
+      getActive: () => focused,
+      getSessionEpochs: () => ({ ...initialForumSessionEpochs, linuxdo: epoch }),
+      readGateway: {
+        reading,
+        getReplies,
+        getTopic: async () => ({
+          ...firstDetail,
+          ...topic,
+          replies: [opening],
+          replyCount: 199,
+          replyHasMore: true,
+          replyNextPage: 1,
+          replyNextOffset: 1
+        })
+      }
+    });
+    try {
+      await waitForReplies(hook, [opening]);
+      await act(() => hook.result.current.session.commands.view.changeCommentQuery('first'));
+      observedReadingWindow(reading);
+      epoch++;
+      await hook.rerender(undefined);
+      await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
+      expect(getReplies.mock.calls[0][0].position).toEqual({
+        kind: 'target',
+        target: { floor: 181, readingResume: true }
+      });
+      await waitForState(() => expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(true));
+      await waitForReplies(hook, [opening]);
+      focused = false;
+      await hook.rerender(undefined);
+      focused = true;
+      await hook.rerender(undefined);
+      expect(hook.result.current.session.state.filters.commentQuery).toBe('first');
+      await act(() => hook.result.current.session.commands.view.clearReplyFilters());
+      expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
+      expect(reading.state()[topic.id].server.lastReadPostNumber).toBe(180);
+      expect(getReplies).toHaveBeenCalledTimes(1);
+    } finally {
+      await hook.unmount();
+      reading.dispose();
+    }
+  });
 
   it('reuses a cached reading window and loads only a new cross-device target on re-entry', async () => {
     const topic = siteTopic('linuxdo');

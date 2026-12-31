@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
@@ -63,15 +63,49 @@ for (const [purpose, entry] of [
     ]) {
       const source = path.join(root, file);
       mkdirSync(path.dirname(source), { recursive: true });
-      writeFileSync(source, 'original');
+      if (!existsSync(source)) writeFileSync(source, file.endsWith('.xml') ? '<manifest/>' : 'original');
       const inputs = androidInputs(root, entry, purpose);
       const build = () => finishAndroidBuild(root, apk, inputs, 'fixture', purpose, {});
       build();
-      writeFileSync(source, 'changed');
+      appendFileSync(source, '\n');
       assert.throws(build, /source/, file);
       assert.throws(() => checkAndroidArtifact(root, apk, { entry }), /source/, file);
       assert.equal(checkAndroidArtifact(root, apk, { entry, historical: true }).scope, 'historical');
     }
+  });
+
+  test(`${purpose} rejects stale generated backup rules before assembly, registration and reuse (RELEASE-01)`, (t) => {
+    const { root, apk } = localProject(t);
+    const main = path.join(root, 'android/app/src/main');
+    const inputs = () => androidInputs(root, entry, purpose);
+    const original = inputs();
+    finishAndroidBuild(root, apk, original, 'fixture', purpose, {});
+    const stale = /BLOCKED_BY_ENV.*备份.*重新生成/;
+    const oldRule = '<include domain="sharedpref" path="."/>';
+    const legacy = 'res/xml/reader_backup_rules.xml';
+    const modern = 'res/xml/reader_data_extraction_rules.xml';
+    for (const [file, before, after] of [
+      ['AndroidManifest.xml', '@xml/reader_backup_rules', '@xml/obsolete'],
+      ['AndroidManifest.xml', 'android:dataExtractionRules', 'android:unrelated'],
+      ['AndroidManifest.xml', '<application ', '<application android:allowBackup="false" '],
+      [legacy, '</full-backup-content>', oldRule + '</full-backup-content>'],
+      [modern, '</cloud-backup>', oldRule + '</cloud-backup>'],
+      [modern, '</device-transfer>', oldRule + '</device-transfer>'],
+      [modern, 'SQLite/reader-data.db-wal', 'SQLite/reader-data.db'],
+      [legacy, '</full-backup-content>', ''],
+      [legacy, 'domain="file"', 'domain="database"']
+    ]) {
+      const target = path.join(main, file);
+      const valid = readFileSync(target, 'utf8');
+      writeFileSync(target, valid.replace(before, after));
+      assert.throws(inputs, stale, file);
+      assert.throws(() => finishAndroidBuild(root, apk, original, 'fixture', purpose, {}), stale);
+      assert.throws(() => checkAndroidArtifact(root, apk, { entry }), stale);
+      writeFileSync(target, valid);
+    }
+    assert.equal(checkAndroidArtifact(root, apk, { entry }).scope, 'current');
+    rmSync(path.join(main, modern));
+    assert.throws(inputs, stale);
   });
 
   test(`${purpose} receipts without startup inputs are historical only (RELEASE-02)`, (t) => {
@@ -83,6 +117,28 @@ for (const [purpose, entry] of [
     assert.equal(checkAndroidArtifact(root, apk, { entry, historical: true }).scope, 'historical');
   });
 }
+
+test('checks release manifest and qualified XML overrides of the default backup scope (RELEASE-01)', (t) => {
+  const { root } = localProject(t);
+  const inputs = () => androidInputs(root, 'index.ts', 'local');
+  const src = path.join(root, 'android/app/src');
+  const rule = 'reader_backup_rules.xml';
+  const valid = readFileSync(path.join(src, 'main/res/xml', rule), 'utf8');
+  for (const folder of ['main/res/xml-v30', 'release/res/xml']) {
+    const target = path.join(src, folder, rule);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, valid.replace('domain="file"', 'domain="sharedpref"'));
+    assert.throws(inputs, /备份/);
+    writeFileSync(target, valid);
+    assert.doesNotThrow(inputs);
+  }
+  const manifest = path.join(src, 'release/AndroidManifest.xml');
+  writeFileSync(
+    manifest,
+    '<manifest xmlns:tools="http://schemas.android.com/tools"><application tools:remove="android:fullBackupContent"/></manifest>'
+  );
+  assert.throws(inputs, /备份/);
+});
 
 test('release and smoke sample the same inputs independently of an existing prebuild (RELEASE-01)', (t) => {
   const { root, apk, startup } = localProject(t);

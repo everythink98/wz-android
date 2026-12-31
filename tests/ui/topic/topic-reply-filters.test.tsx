@@ -59,6 +59,8 @@ import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { buildHtmlRenderingStyles } from '@/ui/content/forumHtmlStyles';
 import { TOPIC_DETAIL_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
 import { TopicScreen } from '@/features/topic/TopicScreen';
+import { emojiRequestKey } from '@/platform/query/emojiCatalog';
+import { readEmojiCatalogOnce } from '@/forum/emojiCatalog';
 import { NavigationBackdropProvider } from '@/ui/navigation/NavigationGlass';
 import { resolveReaderStyleSettings, createTheme, readerRadii } from '@/ui/theme/tokens';
 import { decideTopicAction, type TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
@@ -891,7 +893,6 @@ function TopicScreenHarness({
   yaohuoVisualBookmarked?: boolean;
 } = {}) {
   const localSession = useTopicSessionController({ topic: selectedTopic, notify: noop });
-  const { replyOrder } = localSession.state;
   const [stardustPayments] = useState(createStardustPayments);
   const topicScrollRef = useRef(null);
   const session = sessionOverride ?? {
@@ -950,8 +951,7 @@ function TopicScreenHarness({
   const destination = location || (targetReply ? { kind: 'reply' as const, target: targetReply } : undefined);
   const position = useTopicLocationRequest({
     input: JSON.stringify([selectedTopic.id, effectiveMediaSessionIdentity, targetReplyRequestId, destination]),
-    order: replyOrder,
-    owner: localSession.commands.position,
+    session,
     active,
     focused: active,
     ownsVisit: () => active,
@@ -4849,7 +4849,7 @@ describe('topic screen and reply list', () => {
   });
 
   const emojiQuery = forumQueryKeys.emojiUrls('linuxdo');
-  const clearEmojiCatalog = () => appQueryClient.removeQueries({ queryKey: emojiQuery, exact: true });
+  const clearEmojiCatalog = () => appQueryClient.removeQueries({ queryKey: emojiQuery });
   const reactionHeart = (view: TopicView) => view.getByTestId('reaction-heart').props.children;
 
   function reactionPage(
@@ -4924,6 +4924,40 @@ describe('topic screen and reply list', () => {
       expect(reactionHeart(view)).not.toContain('https://linux.do/heart.png');
       await act(async () => recovered.resolve({ heart: 'https://linux.do/heart.png' }));
       await waitFor(() => expect(reactionHeart(view)).toContain('https://linux.do/heart.png'));
+    } finally {
+      await view.unmount();
+      clearEmojiCatalog();
+    }
+  });
+
+  it('shows an independent catalog success despite a simultaneous challenge and keeps it on refresh', async () => {
+    clearEmojiCatalog();
+    const subscription = Promise.withResolvers<DiscourseEmojiUrlMap>();
+    const action = Promise.withResolvers<DiscourseEmojiUrlMap>();
+    const getDiscourseEmojiUrls = jest
+      .fn(async (): Promise<DiscourseEmojiUrlMap> => ({ heart: 'https://linux.do/late.png' }))
+      .mockReturnValueOnce(subscription.promise)
+      .mockReturnValueOnce(action.promise);
+    const onRefreshWholeTopic = jest.fn();
+    const view = await renderTopic({
+      ...reactionPage(getDiscourseEmojiUrls),
+      onRefreshWholeTopic,
+      topicError: { kind: 'ordinary', message: 'temporary topic failure', retryable: true }
+    });
+    try {
+      await waitFor(() => expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1));
+      const accepted = 'https://linux.do/heart.png';
+      await act(async () => {
+        const direct = readEmojiCatalogOnce(appQueryClient, getDiscourseEmojiUrls);
+        subscription.reject(Object.assign(new Error('验证'), { kind: 'verification-required' }));
+        action.resolve({ heart: accepted });
+        await direct;
+      });
+      await waitFor(() => expect(reactionHeart(view)).toContain(accepted));
+      await fireEvent.press(view.getByText('重试'));
+      expect(onRefreshWholeTopic).toHaveBeenCalledTimes(1);
+      expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(2);
+      expect(reactionHeart(view)).toContain(accepted);
     } finally {
       await view.unmount();
       clearEmojiCatalog();
@@ -5041,7 +5075,7 @@ describe('topic screen and reply list', () => {
     });
     clearEmojiCatalog();
     const view = await renderTopic({ getDiscourseEmojiUrls, topicDetail: linuxDoTopic });
-    await waitFor(() => expect(appQueryClient.getQueryState(emojiQuery)?.status).toBe('error'));
+    await waitFor(() => expect(appQueryClient.getQueryState(emojiRequestKey('linuxdo'))?.status).toBe('error'));
     jest.useFakeTimers();
     try {
       await act(async () => jest.advanceTimersByTimeAsync(60_000));
@@ -5432,6 +5466,64 @@ describe('topic screen and reply list', () => {
     });
     expect(floorLabel(view)).toBe('第 2 楼');
   });
+
+  it.each(['menu', 'reference', 'automatic'] as const)(
+    '[TOPIC-01, TOPIC-03] wakes idle reading only for user jumps (%s)',
+    async (action) => {
+      let now = 0;
+      const queryClient = new QueryClient();
+      const send = jest.fn(async (_batch: { timings: Record<number, number> }) => undefined);
+      const reading = createDiscourseReadingRuntime({
+        onVerificationRequired: () => undefined,
+        queryClient,
+        scope: () => 'idle-reader',
+        send,
+        now: () => now
+      });
+      const replies = [{ ...sourceReplies[1], replyTarget: { floor: 3 } }, sourceReplies[2]];
+      const props = {
+        topicDetail: topicWithReplies('linuxdo', '123', replies),
+        topicReplies: replies,
+        readingRuntime: reading
+      };
+      const view = await renderTopic(props);
+      const showFloor = (floor: number) =>
+        act(() => {
+          const rows = currentRows();
+          const index = rows.findIndex((row) => topicListReadingFloor(row) === floor);
+          expect(index).toBeGreaterThanOrEqual(0);
+          scrollWithViewport(index * 900, 800);
+          reportVisibleIndices(rows, index);
+        });
+      try {
+        await showFloor(1);
+        now = 181000;
+        await showFloor(1);
+        expect(reading.state()['123']?.anchor?.floor).toBe(1);
+        if (action === 'menu') {
+          await pressLabels(view, '跳到楼层');
+          await fireEvent.changeText(view.getByLabelText('楼层编号'), '3');
+          await fireEvent.press(view.getByRole('button', { name: '跳转' }));
+        } else if (action === 'reference')
+          await fireEvent.press(view.getByRole('link', { name: '定位回复目标，第 3 楼' }));
+        else await rerenderTopic(view, { ...props, targetReply: { floor: 3, readingResume: true } });
+        expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+        await showFloor(3);
+        now += 2000;
+        await view.unmount();
+        const result = reading.state()['123'];
+        expect(result?.anchor?.floor).toBe(action === 'automatic' ? 1 : 3);
+        expect(result?.readPosts[3]).toBe(action === 'automatic' ? undefined : true);
+        expect(result?.readPosts[2]).toBeUndefined();
+        expect(send.mock.calls.reduce((sum, [batch]) => sum + (batch.timings[3] ?? 0), 0)).toBe(
+          action === 'automatic' ? 0 : 2000
+        );
+      } finally {
+        reading.dispose();
+        queryClient.clear();
+      }
+    }
+  );
 
   it.each(['separator', 'unmeasured row'])('anchors at the first readable reply after a %s', async (previous) => {
     let now = 0;

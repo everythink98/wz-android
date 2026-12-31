@@ -35,7 +35,7 @@ type Props = LinuxDoVerificationPageProps & {
   styles: AccountHostStyles;
   onClearLinuxDoCookie: () => void;
   onRequestCredentialFill: () => void;
-  onShowLinuxDoPanelChange: (value: boolean) => void;
+  onClose: () => void;
 };
 
 type RecoveryEntry = LinuxDoRecoveryPanel['results'][number];
@@ -92,7 +92,7 @@ export function LinuxDoVerifyModal(props: Props) {
     webViewBlockMessage,
     onClearLinuxDoCookie,
     onRequestCredentialFill,
-    onShowLinuxDoPanelChange
+    onClose
   } = props;
   const recovery = recoveryPanel && recoveryPanel.phase !== 'idle' ? recoveryPanel : undefined;
   const web = !recovery || recovery.phase === 'web';
@@ -113,7 +113,6 @@ export function LinuxDoVerifyModal(props: Props) {
       ? styles.verificationSuccess.color
       : styles.verificationAccent.color;
   const needsReopen = page.needsRemount || (!mountLinuxDoWebView && !!linuxDoWebViewError);
-  const close = () => onShowLinuxDoPanelChange(false);
   const primaryLabel = busy
     ? '正在检测…'
     : result
@@ -130,7 +129,7 @@ export function LinuxDoVerifyModal(props: Props) {
   const primaryAction = result
     ? canRetry && props.onRetryRecovery
       ? page.retryRecovery
-      : close
+      : onClose
     : needsReopen
       ? page.refresh
       : page.check;
@@ -146,7 +145,7 @@ export function LinuxDoVerifyModal(props: Props) {
       loading={web && !busy && !webViewBlockMessage && loadingLinuxDoPage && !page.slow}
       loadingText={page.stage === 'returning' ? '正在返回主站…' : verifying ? '正在打开验证页面…' : '正在打开登录页面…'}
       error={web && !busy ? webViewBlockMessage || linuxDoWebViewError : ''}
-      onClose={close}
+      onClose={onClose}
       headerAction={
         !busy &&
         !loginFormMode &&
@@ -168,13 +167,19 @@ export function LinuxDoVerifyModal(props: Props) {
                 label="填入已保存登录信息"
                 displayLabel="填入"
                 disabled={busy || credentialFillPending || !mountLinuxDoWebView}
-                onPress={onRequestCredentialFill}
+                onPress={page.action(onRequestCredentialFill)}
               />
             ) : null}
             {!loginFormMode ? (
               <LoginWebViewAction icon={ShieldCheck} label="网站验证" disabled={busy} onPress={page.openWebsite} />
             ) : null}
-            <LoginWebViewAction icon={LogOut} label="清除登录" danger disabled={busy} onPress={onClearLinuxDoCookie} />
+            <LoginWebViewAction
+              icon={LogOut}
+              label="清除登录"
+              danger
+              disabled={busy}
+              onPress={page.action(onClearLinuxDoCookie)}
+            />
           </>
         ) : undefined
       }

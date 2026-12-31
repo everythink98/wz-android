@@ -333,6 +333,59 @@ const loadNextReplies = () => act(() => read().loadMoreReplies({ silent: true })
 const replyStream = (length: number) => Array.from({ length }, (_, index) => 100 + index);
 const deletedPost = (id: number) => ({ ...replyPost(id), deleted_at: '2026-05-20T00:03:00.000Z', user_deleted: true });
 
+it.each([
+  { filter: 'author', resume: 2, hidden: true },
+  { filter: 'query', resume: 2, hidden: true },
+  { filter: 'author', resume: 3, hidden: false },
+  { filter: 'none', resume: 2, hidden: false }
+])('[TOPIC-01, TOPIC-03] respects $filter on account recovery at floor $resume', async ({ filter, resume, hidden }) => {
+  const posts = [body.post_stream.posts[0], replyPost(101), { ...replyPost(102), username: 'alice' }];
+  const check = async () => Response.json({ current_user: { id: 1, username: 'alice' } });
+  await mount(
+    async () =>
+      jsonTextResponse({
+        ...body,
+        archetype: 'regular',
+        posts_count: posts.length,
+        last_read_post_number: resume - 1,
+        highest_post_number: posts.length,
+        post_stream: { stream: replyStream(posts.length), posts }
+      }),
+    undefined,
+    check,
+    undefined,
+    'restored'
+  );
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
+  const mounts = mockTopicScreenMount.mock.calls.length;
+  const session = () => mockTopicScreenProps!.session;
+  if (filter === 'author') await act(() => session().commands.view.changeReplyFilter('author'));
+  if (filter === 'query') {
+    await act(() => session().commands.view.changeCommentQuery('102'));
+    await waitFor(() => expect(session().state.debouncedCommentQuery).toBe('102'));
+  }
+  const filters = session().state.filters;
+  const account = mockTopicScreenProps!.chrome.accountCheck!;
+  await act(async () => {
+    await account.reconcile(account.session.site);
+  });
+  await waitFor(() => {
+    expect(read().readingRuntime?.state()[topic.id]?.server.lastReadPostNumber).toBe(resume - 1);
+    expect(visibleReplyIds()).toEqual([101, 102]);
+    expect(read().readingEntry.ready).toBe(true);
+  });
+  if (!hidden) {
+    await waitFor(() => expect(read().readingEntry.targetReplyKey).toBe('comment:' + (resume + 99)));
+    expect(read().readingEntry.canShowTopic).toBe(false);
+    await act(() => read().readingEntry.onViewportConfirmed());
+  }
+  expect(mockTopicScreenMount).toHaveBeenCalledTimes(mounts);
+  expect(session().state.filters).toEqual(filters);
+  expect(read().readingEntry.canShowTopic).toBe(true);
+  await act(() => session().commands.view.clearReplyFilters());
+  expect(read().readingEntry.location).toBeUndefined();
+});
+
 function mountReplyWindow(
   stream: number[],
   initial: ReturnType<typeof replyPost>[],
@@ -1815,6 +1868,44 @@ it('keeps a covered topic from opening the browser through either of its existin
   });
   expect(openOriginal).toHaveBeenCalledWith(topic.url);
   expect(openBrowser).toHaveBeenCalledWith(externalUrl);
+});
+
+it('[TOPIC-01, TOPIC-03] rejects same-topic jumps outside the active visit and keeps mounted HTML links usable', async () => {
+  const stream = replyStream(3);
+  const { view, Harness, navigationRef } = await mountReplyWindow(stream, stream.map(replyPost), (ids) =>
+    ids.map(replyPost)
+  );
+  await waitFor(() => expect(visibleReplyIds()).toEqual([101, 102]));
+  const { chrome, html, session } = mockTopicScreenProps!;
+  const wake = jest.spyOn(session.commands.position, 'interact');
+  const jump = () => chrome.openTopic(topic, { kind: 'opening' });
+  const pressLink = () => {
+    html.htmlRenderersProps.a?.onPress?.(
+      { stopPropagation: jest.fn() } as never,
+      'https://linux.do/t/42/3',
+      {} as never,
+      {} as never
+    );
+  };
+  await act(() => session.commands.view.changeReplyFilter('images'));
+  const before = navigationRef.getCurrentRoute()?.params;
+  await view.rerender(<Harness active={false} />);
+  await act(() => {
+    jump();
+    pressLink();
+  });
+  expect(wake).not.toHaveBeenCalled();
+  await view.rerender(<Harness />);
+  await act(jump);
+  expect(wake).not.toHaveBeenCalled();
+  expect(navigationRef.getCurrentRoute()?.params).toEqual(before);
+  expect(mockTopicScreenProps!.session.state.filters.replyFilter).toBe('images');
+  expect(mockTopicScreenProps!.html.htmlRenderers).toBe(html.htmlRenderers);
+  expect(mockTopicScreenProps!.html.htmlRenderersProps).toBe(html.htmlRenderersProps);
+  await act(pressLink);
+  expect(wake).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(read().readingEntry.targetReplyKey).toBe('comment:102'));
+  expect(mockTopicScreenProps!.session.state.filters.replyFilter).toBe('all');
 });
 
 it('retains the real route detail transport when the app backgrounds and displays its original result on return', async () => {

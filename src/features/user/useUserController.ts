@@ -12,7 +12,7 @@ import {
 import { sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
 import { createTopicPageProjection, createUniquePageProjection } from '@/domain/forum/feed';
 import { normalizeUserReference } from '@/domain/forum/userNavigation';
-import { ProfileOwnerMismatch, userProfileIdentity } from '@/domain/forum/entityKeys';
+import { userProfileIdentity } from '@/domain/forum/entityKeys';
 import { isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalog';
 import type {
   UserDetails,
@@ -24,18 +24,14 @@ import type {
 import type { ReaderView } from '@/domain/reader/readerRecordState';
 import { isUserFollowed } from '@/domain/reader/readerData';
 import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
-import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
-import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { claimReadError, getQueryEntry } from '@/platform/query/queryEntry';
 import type { ReadRecovery, RequestReadVerification } from '@/forum/readRecovery';
-import { forumQueryKeys } from '@/platform/query/serverState';
 import {
   resumeExactQuery,
   resumeInfiniteQueryPage,
   useFirstPageInfiniteQuery
 } from '@/platform/query/useFirstPageInfiniteQuery';
-import type { UserRefresh } from '@/forum/userActivity';
+import { userProfileQuery, userQueryKeys, type UserRefresh } from '@/forum/userActivity';
 import type { UserReadGateway } from '@/sources/readGateway';
 import { sourceErrorFromUnknown, sourceReadAction, sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -85,9 +81,10 @@ function useActivity<T>(
   read: (...args: Parameters<UserReadGateway['getUserTopics']>) => Promise<UserActivityPage<T>>,
   project: (pages: readonly (readonly T[])[]) => T[]
 ) {
-  const { profile, active, plan, current } = owner;
+  const { profile, active, plan } = owner;
   const client = useQueryClient();
-  const queryKey = forumQueryKeys.userLane(owner.key, lane);
+  const queryKey = userQueryKeys.lane(owner.key, lane);
+  const current = () => !!profile && owner.current() && client.getQueryData(owner.key) === profile;
   const readPage = (user: UserDetails, cursor: Cursor, signal: AbortSignal) =>
     read({ source: plan.source, profile: user, cursor, signal }, { plan });
   const options = {
@@ -157,41 +154,24 @@ export function useUserController(options: Options) {
   const needsId = source === 'nodeseek' && !!reference && !reference.id;
   const plan = useStableQueryValue(readGateway.getReadPlan(source, 'user-profile'));
   const lookupPlan = useStableQueryValue(readGateway.getReadPlan('nodeseek', 'user-resolution'));
-  const identity = userProfileIdentity(source, reference?.id, username);
-  const visit = useScopedVisit(active && reference ? hashKey([source, identity, plan.sessionEpoch]) : null);
+  const visit = useScopedVisit(
+    active && reference ? hashKey([source, userProfileIdentity(source, reference), plan.sessionEpoch]) : null
+  );
   const blocked = yaohuoReadBlock(plan);
   const current = () =>
     visit.isCurrent() &&
     sameReadAccess(plan, readGateway.getReadPlan(source, 'user-profile')) &&
     (!needsId || sameReadAccess(lookupPlan, readGateway.getReadPlan('nodeseek', 'user-resolution')));
   const lookup = {
-    queryKey: forumQueryKeys.userResolution(lookupPlan, username),
+    queryKey: userQueryKeys.resolution(lookupPlan, username),
     queryFn: ({ signal }: { signal: AbortSignal }) =>
       readGateway.resolveNodeSeekUser({ username, signal }, { plan: lookupPlan })
   };
   const resolution = useQuery({ ...lookup, enabled: active && needsId, subscribed: active && needsId });
   const selectedUser = needsId ? (resolution.data ?? reference) : reference;
   const id = selectedUser?.id ?? '';
-  const key = forumQueryKeys.user(plan, id, selectedUser?.username);
-  const details = async (signal: AbortSignal, refresh = false) => {
-    if (!id) throw new CancelledError();
-    const trace = beginDiagnosticTrace('user', refresh ? 'refresh' : 'load', { source });
-    try {
-      const profile = await readGateway.getUserDetails(
-        { source, id, username: selectedUser?.username, signal },
-        { plan, trace }
-      );
-      if (sourceDiagnosticSummary(profile)?.isParseEmpty) throw new Error('用户资料解析为空');
-      finishDiagnosticTrace(trace, 'success');
-      return profile;
-    } catch (error) {
-      finishDiagnosticTrace(trace, signal.aborted ? 'canceled' : 'failure', {
-        reason: normalizeDiagnosticReason(error)
-      });
-      throw error;
-    }
-  };
-  const detail = { queryKey: key, queryFn: ({ signal }: { signal: AbortSignal }) => details(signal) };
+  const { detail, refresh } = userProfileQuery(client, readGateway, plan, selectedUser);
+  const key = detail.queryKey;
   const profile = useQuery({
     ...detail,
     enabled: active && !!id && !blocked,
@@ -205,7 +185,7 @@ export function useUserController(options: Options) {
   const access = {
     key,
     active,
-    profile: denied || profile.error instanceof ProfileOwnerMismatch ? undefined : profile.data,
+    profile: denied ? undefined : profile.data,
     plan,
     current
   };
@@ -224,10 +204,11 @@ export function useUserController(options: Options) {
   const restricted = denied ?? yaohuoReadBlock(plan, topics.view.error, replies.view.error);
   const userError = restricted ?? profileError;
   // 首次访问允许两栏各自到达。手动刷新以完整快照为提交单位，失败只公布出错的部分。
+  const refreshKey = userQueryKeys.refresh(key, owner);
   const staging = {
-    queryKey: forumQueryKeys.userRefresh(key, owner),
+    queryKey: refreshKey,
     queryFn: async ({ signal }: { signal: AbortSignal }): Promise<UserRefresh> => {
-      const fresh = await details(signal, true);
+      const fresh = await refresh(signal, refreshKey);
       if (signal.aborted) throw new CancelledError();
       const [posts, comments] = await Promise.allSettled([topics.first(fresh, signal), replies.first(fresh, signal)]);
       if (posts.status === 'rejected' || comments.status === 'rejected') throw new FailedActivity(posts, comments);
@@ -239,7 +220,6 @@ export function useUserController(options: Options) {
     const entry = getQueryEntry(client, queryKey);
     if (!entry) return;
     entry.setState({
-      ...(reason instanceof ProfileOwnerMismatch ? { data: undefined } : {}),
       status: 'error',
       error: reason instanceof Error ? reason : new Error(String(reason)),
       errorUpdatedAt: Date.now(),
@@ -318,7 +298,9 @@ export function useUserController(options: Options) {
     };
     let ordinary = '';
     for (const failed of resolving ? [lookupTask] : [task, topics.task, replies.task]) {
-      const error = client.getQueryState(failed.queryKey)?.error;
+      const entry = getQueryEntry(client, failed.queryKey);
+      if (!entry) continue;
+      const error = entry.state.error;
       if (!error || !claimReadError(client, handled, failed.queryKey, error)) continue;
       const info = sourceErrorFromUnknown(source, error);
       const action = sourceReadAction(source, info);
@@ -327,12 +309,25 @@ export function useUserController(options: Options) {
         continue;
       }
       if (action.type === 'login') continue;
+      // Another challenge can replace the error. A new page of data or a new
+      // query under the same key ends the original recovery.
+      const revision = entry.state.dataUpdateCount;
+      const outstanding = () =>
+        getQueryEntry(client, failed.queryKey) === entry &&
+        entry.state.dataUpdateCount === revision &&
+        sourceErrorFromUnknown(source, entry.state.error).verificationRequired === true;
       const recovery: ReadRecovery = {
         queryKey: failed.queryKey,
         plans: [failed.plan],
         isCurrent: () =>
-          visit.isCurrent() && readGateway.getReadPlan(source, 'user-profile').sessionEpoch === plan.sessionEpoch,
+          outstanding() &&
+          visit.isCurrent() &&
+          readGateway.getReadPlan(source, 'user-profile').sessionEpoch === plan.sessionEpoch,
+        cancel: () => {
+          if (entry.state.dataUpdateCount === revision) void entry.cancel({ revert: true });
+        },
         resume: async (signal) => {
+          if (!outstanding() || entry.state.fetchStatus !== 'idle') return 'stale';
           const result = await failed.resume(signal);
           if (result.kind === 'stale' || !current()) return 'stale';
           if (result.kind === 'success') return 'completed';

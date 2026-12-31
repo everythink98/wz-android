@@ -192,9 +192,14 @@ export function isAuthSurfaceVisible(registry: AuthSurfaceRegistry, surface: Aut
   return registry.visible === surface;
 }
 
+// Preparation, the active document and reconciliation can hold different copies of one opening.
+export function isSameAuthTicket(expected: AuthSurfaceTicket, current: AuthSurfaceTicket | undefined) {
+  return current?.generation === expected.generation && current.surface === expected.surface;
+}
+
 export function isAuthTicketOpen(registry: AuthSurfaceRegistry, ticket: AuthSurfaceTicket) {
   const active = registry.active[ticket.surface];
-  return active?.phase === 'open' && active.generation === ticket.generation;
+  return active?.phase === 'open' && isSameAuthTicket(ticket, active);
 }
 
 export function openSurfacePreparation(registry: AuthSurfaceRegistry, source: SessionSite) {
@@ -273,7 +278,7 @@ export function finishAuthSurface(
   const visible = registry.visible === surface;
   const active = registry.active[surface];
   const ticket = active?.phase === 'open' ? active : undefined;
-  if (owner === 'linuxdo-reading' ? !visible || ticket : ticket?.generation !== owner.generation) return null;
+  if (owner === 'linuxdo-reading' ? !visible || ticket : !isSameAuthTicket(owner, ticket)) return null;
   if (visible) registry.visible = null;
   // A reading challenge can own companion documents without owning a login ticket.
   const companions =
@@ -351,7 +356,7 @@ export function claimAuthSurfaceReconciliation(
   origin?: AuthReconciliationOrigin
 ) {
   const contains = (tickets: readonly AuthSurfaceTicket[], ticket: AuthSurfaceTicket) =>
-    tickets.some((candidate) => candidate.surface === ticket.surface && candidate.generation === ticket.generation);
+    tickets.some((candidate) => isSameAuthTicket(ticket, candidate));
   const reconciling = () =>
     Object.values(registry.active).filter(
       (ticket): ticket is AuthSurfaceLifecycle => ticket?.source === source && ticket.phase !== 'open'

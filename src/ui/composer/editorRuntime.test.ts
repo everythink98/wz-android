@@ -3617,6 +3617,30 @@ describe('Composer editor runtime codec', () => {
     }
   );
 
+  it.each([
+    ['`', 'chart``x'],
+    ['```', 'mermaid`a``b'],
+    ['`', 'graphviz``x'],
+    ['`', 'plain``x'],
+    ['`', '[spoiler]literal[/spoiler]'],
+    ['```', 'chart`a``[details]sample[/details]']
+  ])(
+    '[WRITE-05] keeps inline code and the next block separate after another paragraph is edited and reopened (#%#)',
+    async (delimiter, text) => {
+      const markdown = 'intro\n\nP' + delimiter + text + delimiter + 'Q\n\n```js\nbody\n```';
+      const { host, send, readDraft } = await mountRuntime({ markdown });
+      const editor = editorDocument(host).editor;
+      const untouched = editor.getJSON().content!.slice(1);
+      expect(untouched[0]?.content?.[1]).toEqual({ type: 'text', text, marks: [{ type: 'code' }] });
+      expect(untouched[1]).toMatchObject({ type: 'codeBlock', attrs: { language: 'js' } });
+      await act(async () => editor.view.dispatch(editor.state.tr.insertText('新增', 1)));
+      const draft = await readDraft('after');
+      expect(draft.markdown).toContain('新增intro');
+      await send(initMessage({ markdown: draft.markdown }));
+      expect(editor.getJSON().content!.slice(1)).toEqual(untouched);
+    }
+  );
+
   it('turns an image gap into one text paragraph and preserves images through undo and mode switches', async () => {
     const markdown = '![第一张](https://example.com/one.png)\n\n![第二张](https://example.com/two.png)';
     const { host, send, command } = await mountRuntime({ markdown });
@@ -4086,6 +4110,16 @@ describe('Composer editor runtime codec', () => {
     expect(editor.getMarkdown()).toBe(markdown);
   });
 
+  it('ignores private tags inside code at the start of a paragraph and keeps a following real card (WRITE-05)', () => {
+    const example = '[details]example[/details]';
+    const real = '[details]actual[/details]';
+    const editor = createMarkdownEditor('`' + example + '`' + real + 'tail');
+    const nodes = editor.getJSON().content!;
+    expect(nodes[0]?.content?.[0]).toEqual({ type: 'text', text: example, marks: [{ type: 'code' }] });
+    expect(nodes[1]).toMatchObject({ type: 'forumPrivateBlock', attrs: { raw: real } });
+    expect(nodes[2]?.content).toEqual([{ type: 'text', text: 'tail' }]);
+  });
+
   it('keeps private block boundaries local to each nested quotation (WRITE-05)', () => {
     const inner = '[details]inner[/details]';
     const outer = '[DETAILS]outer quote[/details]';
@@ -4166,6 +4200,32 @@ describe('Composer editor runtime codec', () => {
     expect(output).toContain('[link](https://example.com)');
     expect(output).toContain('remains ordinary text');
     expect(output).toContain('const example = "[spoiler]code[/spoiler]";');
+  });
+
+  it.each([
+    ['```chart\nx\n```', 'chart'],
+    ['````MeRmAiD\nx\n```\nmore\n`````', 'mermaid'],
+    ['  ```graphviz\nx\n  ```', 'graphviz']
+  ])('[WRITE-05] keeps only the complete diagram fence in %j as a card', (raw, kind) => {
+    const editor = createMarkdownEditor('intro\n' + raw + '\nnext');
+    const nodes = editor.getJSON().content!;
+    expect(nodes.map((node) => node.type)).toEqual(['paragraph', 'forumPrivateBlock', 'paragraph']);
+    expect(nodes[1]?.attrs).toMatchObject({ kind, raw });
+    expect(nodes[2]?.content).toEqual([{ type: 'text', text: 'next' }]);
+    expect(createMarkdownEditor(editor.getMarkdown()).getJSON()).toEqual(editor.getJSON());
+  });
+
+  it.each([
+    ['```chart\nx', 'x'],
+    ['````mermaid\nx\n```', 'x\n```'],
+    ['~~~graphviz\nx\n~~~', 'x'],
+    ['  ```js\n  x\n  ```', 'x']
+  ])('[WRITE-05] keeps ordinary code and incomplete diagrams editable in %j', (raw, text) => {
+    const editor = createMarkdownEditor(raw);
+    const code = editor.getJSON().content![0]!;
+    expect(code.type).toBe('codeBlock');
+    expect(code.content).toEqual([{ type: 'text', text }]);
+    expect(createMarkdownEditor(editor.getMarkdown()).getJSON().content![0]).toEqual(code);
   });
 
   it('round-trips GFM and protected site syntax without losing attributes or escaping emoji', () => {
@@ -4754,6 +4814,18 @@ describe('Composer editor runtime codec', () => {
     await send(modeMessage('rich'));
     const doc = editorDocument(host);
     expect(Array.from(doc.querySelectorAll('code'), (code) => code.textContent)).toEqual([text]);
+  });
+
+  it('[WRITE-05] formats a diagram example as inline code without swallowing the next fence', async () => {
+    const text = 'chart`a``b';
+    const { host, toolbarAction, send } = await mountSource('前' + text + '后\n\n```js\nbody\n```');
+    const view = sourceView(host);
+    await act(async () => view.dispatch({ selection: { anchor: 1, head: 1 + text.length } }));
+    await toolbarAction('code');
+    await send(modeMessage('rich'));
+    const doc = editorDocument(host);
+    expect(doc.querySelector('p code')?.textContent).toBe(text);
+    expect(doc.querySelector('pre code')?.textContent).toBe('body');
   });
 
   it('excludes rich-to-source synchronization from CodeMirror undo', async () => {

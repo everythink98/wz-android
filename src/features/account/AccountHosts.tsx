@@ -42,6 +42,7 @@ type AccountHostsView = {
   hasPendingNodeSeekRecovery: boolean;
   closeNodeSeekLoginPanel: () => void;
   closeLinuxDoPanel: () => void;
+  isCurrentLinuxDoPage: () => boolean;
   linuxDoBrowserWebViewRef: RefObject<WebView | null>;
   linuxDoWebViewError: string;
   linuxDoWebViewKey: number;
@@ -152,7 +153,7 @@ export function AccountHosts({
   const customLoginSessionSummary = customLogin?.site ? accountSessionViewModels[customLogin.site].summaryLabel : '';
 
   return (
-    <ManagedWebViewSession.Provider value={Boolean(encryptedDns)}>
+    <ManagedWebViewSession value={Boolean(encryptedDns)}>
       {customLogin ? (
         <UnifiedLoginModal
           controller={customLogin}
@@ -245,7 +246,8 @@ export function AccountHosts({
         onResetLinuxDoWebView={verification.resetLinuxDoWebView}
         onSetLinuxDoWebViewError={verification.setLinuxDoWebViewErrorForSession}
         onSetLoadingLinuxDoPage={verification.setLoadingLinuxDoPageForSession}
-        onShowLinuxDoPanelChange={view.closeLinuxDoPanel}
+        isCurrentLinuxDoPage={view.isCurrentLinuxDoPage}
+        onClose={view.closeLinuxDoPanel}
       />
       <MemoizedNodeImageAuthModal
         userAgent={view.nodeSeekWebViewUserAgent}
@@ -274,6 +276,6 @@ export function AccountHosts({
         onRequestCredentialFill={handleRequestNodeSeekCredentialFill}
         onWebViewState={nodeSeekLogin.recordNodeSeekLoginWebViewState}
       />
-    </ManagedWebViewSession.Provider>
+    </ManagedWebViewSession>
   );
 }

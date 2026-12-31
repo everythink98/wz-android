@@ -1,6 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query';
 import {
-  discourseReadingBadge,
   EMPTY_DISCOURSE_READING_STATE,
   selectDiscourseVisited,
   type DiscourseReadingState,
@@ -39,15 +38,7 @@ export function discourseReadingCache(client: QueryClient) {
     publish(identity: string, source: DiscourseReadingState, changes: DiscourseReadingState) {
       const next = { ...source, ...changes };
       const previous = badges.get(source);
-      if (previous) {
-        let updates: Record<string, DiscourseVisitedState[string]> | undefined;
-        for (const [id, row] of Object.entries(changes)) {
-          const badge = discourseReadingBadge(row);
-          if (previous[id]?.visited !== badge.visited || previous[id]?.hasNewReplies !== badge.hasNewReplies)
-            (updates ??= {})[id] = badge;
-        }
-        badges.set(next, updates ? { ...previous, ...updates } : previous);
-      }
+      if (previous) badges.set(next, selectDiscourseVisited(next, previous, changes));
       client.setQueryData(discourseReadingQueryKey(identity), next);
     }
   };

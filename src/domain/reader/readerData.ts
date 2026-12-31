@@ -405,6 +405,9 @@ export function userSummary(user: UserDetails & { topics?: Topic[] }, privateKey
   const { source } = user;
   const username = text(user.username);
   const id = (text(user.id) || username).trim();
+  // A v2 username-only link also has id === username. Only in this case
+  // must the snapshot keep the explicit profile id to prove ownership.
+  const sameNumber = source === 'linuxdo' && id === username && linkedLinuxDoId(id, username, user.linuxDoUserId);
   const yaohuo = source === 'yaohuo';
   const nickname = yaohuo ? yaohuoProfileName(user.displayName) || yaohuoProfileName(username) || id : undefined;
   const statistic = (n?: number) => (yaohuo && n !== undefined && n >= 1_000_000 ? undefined : count(n));
@@ -415,6 +418,7 @@ export function userSummary(user: UserDetails & { topics?: Topic[] }, privateKey
     source,
     id,
     username,
+    ...(sameNumber ? { linuxDoUserId: user.linuxDoUserId } : {}),
     displayName: nickname ?? optional(user.displayName),
     avatar: avatar(source, user.avatar),
     levelLabel: optional(user.levelLabel, 32),
@@ -442,7 +446,7 @@ export function followProfile<T extends FollowIdentity>(user: T): T {
 // which still identifies the original portable record when it is exported.
 function numberedFollowName(user: FollowIdentity) {
   const name = user.username?.trim();
-  if (user.source === 'linuxdo' && name && linkedLinuxDoId(user.id, name)) {
+  if (user.source === 'linuxdo' && name && linkedLinuxDoId(user.id, name, user.linuxDoUserId)) {
     // Numeric names occupy the same v2 namespace as ids. They are never safe aliases.
     return userKey({ source: user.source, id: /^\d+$/.test(name) ? user.id : name });
   }
@@ -450,6 +454,14 @@ function numberedFollowName(user: FollowIdentity) {
 
 export function followKey(user: FollowIdentity) {
   return numberedFollowName(user) ?? userKey(user);
+}
+
+// v2 records still travel under source:id. Deletions have no profile, so use
+// distinct prefixes outside every site's key space for the two numeric cases.
+export const linuxDoUidRemovalPrefix = 'linuxdo-uid:';
+export function followRemovalKey(user: FollowIdentity) {
+  if (user.source !== 'linuxdo' || !/^\d+$/.test(user.id)) return userKey(user);
+  return (numberedFollowName(user) ? linuxDoUidRemovalPrefix : 'linuxdo-name:') + user.id;
 }
 
 // Only a profile containing both fields proves a link. A reused name cannot join two accounts.
@@ -502,7 +514,7 @@ export function isUserFollowed(data: { followedUsers: Readonly<Record<string, un
   return followMembership(data.followedUsers, user).followed;
 }
 
-export type FollowIdentityRow = Identity & { key: string; username: string };
+export type FollowIdentityRow = FollowIdentity & { key: string; username: string };
 
 // A v4 library may contain both numeric and profile keys. Rows arrive newest first.
 // Use the latest profile per id for alias conflicts, but keep every physical key for removal.
@@ -561,6 +573,7 @@ export function resolveFollowChange<T extends FollowIdentityRow & { at: string }
       row.at !== selected.followedAt ||
       userKey(row) !== raw ||
       row.username !== user.username ||
+      followRemovalKey(row) !== followRemovalKey(user) ||
       linked.get(row.key) !== selected.linkedUserId
     )
       return;
@@ -571,8 +584,14 @@ export function resolveFollowChange<T extends FollowIdentityRow & { at: string }
   const group = identities.flatMap((name) => groups.get(name) ?? []);
   if (!group.length && rows.some((row) => row.key === raw)) return;
   // A disputed username can be a storage key without being a safe deletion marker.
-  const markerKeys = new Set([...group.map(userKey), ...identities]);
-  if (!selected && user.linuxDoUserId) markerKeys.add(raw);
+  const markerKeys = new Set(group.map(followRemovalKey));
+  for (const row of group) {
+    const alias = names.get(userKey(row));
+    if (alias) markerKeys.add(alias);
+  }
+  // A live profile can confirm the id behind an old, name-only follow.
+  if (!selected && user.linuxDoUserId && !group.some((row) => userKey(row) === raw))
+    markerKeys.add(followRemovalKey(user));
   return { members, group, markerKeys };
 }
 
@@ -706,10 +725,7 @@ function readTopics(rows: Fields, other: Fields, mode: ReadMode, keys: ReadonlyS
 // A single portable key cannot represent both a legacy numeric name and a
 // different profile with that id. Timestamps only order updates to the same user.
 function checkPortableFollow(a: FollowedUserRecord, b: FollowedUserRecord) {
-  if (
-    a.user.source === 'linuxdo' &&
-    linkedLinuxDoId(a.user.id, a.user.username) !== linkedLinuxDoId(b.user.id, b.user.username)
-  )
+  if (followRemovalKey(a.user) !== followRemovalKey(b.user))
     throw new Error('linux.do 数字用户名与用户编号共用同一备份键，无法无损合并。请先在关注列表中核对，原资料未修改。');
 }
 
@@ -838,18 +854,26 @@ function fillMissingTitles(records: ReaderData['history'], counterparts: ReaderD
 }
 
 function mergeFollows(local: ReaderRecords, remote: ReaderRecords) {
-  // v2 removal markers identify only their own keys. Deriving another marker
-  // from a stale profile can delete a namesake on a subsequent import.
-  const { records: portable, markers } = mergeCollection(
-    local.followedUsers,
-    remote.followedUsers,
-    local.deletedRecords.followedUsers,
-    remote.deletedRecords.followedUsers,
-    (newer, older, removed) => {
-      if (!removed || savedTime(older) > Date.parse(removed)) checkPortableFollow(newer, older);
-      return newer;
-    }
-  );
+  // Apply cancellations to their owners before requiring the survivors to
+  // share v2's single namespace. An older file may contain both the typed
+  // marker and the stale record because the older app only knew source:id.
+  const byOwner = ({ followedUsers }: ReaderRecords) =>
+    Object.fromEntries(Object.values(followedUsers).map((row) => [followRemovalKey(row.user), row]));
+  const deleted = local.deletedRecords.followedUsers;
+  const removed = remote.deletedRecords.followedUsers;
+  const { records: live, markers } = mergeCollection(byOwner(local), byOwner(remote), deleted, removed, (row) => row);
+  const portable: ReaderRecords['followedUsers'] = {};
+  for (const row of Object.values(live)) {
+    const key = userKey(row.user);
+    // Check both original maps even if retention has since evicted a marker.
+    if (
+      (deleted[key] && Date.parse(deleted[key]) >= savedTime(row)) ||
+      (removed[key] && Date.parse(removed[key]) >= savedTime(row))
+    )
+      throw new Error('旧版 linux.do 删除标记无法区分数字用户名和用户编号。请先核对关注记录，原资料未修改。');
+    if (portable[key]) checkPortableFollow(portable[key], row);
+    portable[key] = row;
+  }
   const names = followAliases(Object.values(portable).map(({ user }) => user));
   const records: ReaderRecords['followedUsers'] = {};
   for (const [key, row] of Object.entries(portable)) {
@@ -866,7 +890,7 @@ function mergeCollection<T extends RecordValue>(
   incoming: Record<string, T>,
   deleted: Deletions,
   removed: Deletions,
-  combine: (newer: T, older: T, removed?: string) => T,
+  combine: (newer: T, older: T) => T,
   cleared?: ReadonlyMap<string, number>
 ) {
   const records = { ...current };
@@ -879,7 +903,7 @@ function mergeCollection<T extends RecordValue>(
     if (when <= (cleared?.get(key) ?? 0)) continue;
     const old = current[key];
     if (!old) records[key] = item;
-    else records[key] = when > savedTime(old) ? combine(item, old, markers[key]) : combine(old, item, markers[key]);
+    else records[key] = when > savedTime(old) ? combine(item, old) : combine(old, item);
   }
 
   // Resolve every conflict before limiting markers. Dropping a local marker needed

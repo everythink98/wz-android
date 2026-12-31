@@ -254,7 +254,8 @@ export function useTopicViewportPosition({
       if (position.current.phase !== 'interrupted') return;
     }
     if (targetIndex < 0 && !opening) {
-      if (ordering || (command.kind === 'refresh' && targetReplyKey) || (lostRow && readingEntry.canResolveTarget)) {
+      // A resolved key absent from the rendered projection cannot be measured.
+      if (ordering || targetReplyKey || (lostRow && readingEntry.canResolveTarget)) {
         position.current = { phase: 'handled' };
         readingEntry.failed();
       }

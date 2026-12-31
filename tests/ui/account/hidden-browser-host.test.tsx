@@ -53,25 +53,25 @@ describe('HiddenBrowserHost', () => {
       const url = 'https://www.nodeseek.com/';
       props.requests.nodeSeek = { id: 8, url, owner };
       const view = await render(
-        <ManagedWebViewSession.Provider value={true}>
+        <ManagedWebViewSession value={true}>
           <HiddenBrowserHost {...props} />
-        </ManagedWebViewSession.Provider>
+        </ManagedWebViewSession>
       );
       const read = mockWebViewPropsByUrl.get(url)!;
       expect(read.androidAppRequestOrigin).toBe('https://www.nodeseek.com');
       expect(read.androidAppRequestMode).toBe('read');
       expect(read.onShouldStartLoadWithRequest({ url: 'https://other.example/' })).toBe(false);
       await view.rerender(
-        <ManagedWebViewSession.Provider value={false}>
+        <ManagedWebViewSession value={false}>
           <HiddenBrowserHost {...props} />
-        </ManagedWebViewSession.Provider>
+        </ManagedWebViewSession>
       );
       expect(mockWebViewPropsByUrl.get(url)!.androidAppRequestMode).toBeUndefined();
       props.requests.nodeSeek = { id: 9, url, owner: 'feed' };
       await view.rerender(
-        <ManagedWebViewSession.Provider value={true}>
+        <ManagedWebViewSession value={true}>
           <HiddenBrowserHost {...props} />
-        </ManagedWebViewSession.Provider>
+        </ManagedWebViewSession>
       );
       expect(mockWebViewPropsByUrl.get(url)!.androidAppRequestOrigin).toBeUndefined();
     }
@@ -84,9 +84,9 @@ describe('HiddenBrowserHost', () => {
     props.requests.linuxDo = { id: 1, url: forum, owner: 'account' };
     props.requests.nodeSeek = { id: 2, url: node, owner: 'write' };
     await render(
-      <ManagedWebViewSession.Provider value={true}>
+      <ManagedWebViewSession value={true}>
         <HiddenBrowserHost {...props} />
-      </ManagedWebViewSession.Provider>
+      </ManagedWebViewSession>
     );
     expect(mockWebViewPropsByUrl.get(forum)).toMatchObject({
       androidAppRequestOrigin: 'https://linux.do',

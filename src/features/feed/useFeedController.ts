@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useReducer, useSyncExternalStore } from 'react';
 import { focusManager, hashKey, useQuery, useQueryClient, type InfiniteData, type Query } from '@tanstack/react-query';
 import { topicKey } from '@/domain/forum/entityKeys';
-import { applyFeedFilter, mergeCategories } from '@/domain/forum/feed';
+import { createFeedFilter, mergeCategories } from '@/domain/forum/feed';
 import {
   shouldAllowFeedRemotePagination,
   shouldUseReadingFilter,
@@ -486,22 +486,21 @@ export function useFeedController(options: FeedOptions) {
               queryFailed: !!error || !!blocked || !!accountRecovery,
               partialAuth: all && enabledSources.some((source) => !isAuth(errors[source]))
             });
-  // Cards subscribe individually. Only a membership filter changes which rows the list displays.
-  const filterIndex = shouldUseReadingFilter(feedSource) && readingFilter !== 'all' ? topicStateIndex : null;
-  const membership = useSyncExternalStore(
-    filterIndex && 'subscribe' in filterIndex ? filterIndex.subscribe : noSubscription,
-    () => filterIndex && ('getSnapshot' in filterIndex ? filterIndex.getSnapshot() : filterIndex)
-  );
-  const shownFeedItems = useMemo(
-    () => (membership ? applyFeedFilter(items, membership, readingFilter, membership.reading) : items),
-    [items, membership, readingFilter]
+  const filter = shouldUseReadingFilter(feedSource) ? readingFilter : 'all';
+  const select = useMemo(() => filter !== 'all' && createFeedFilter(items, filter), [filter, items]);
+  const membership = () => ('getSnapshot' in topicStateIndex ? topicStateIndex.getSnapshot() : topicStateIndex);
+  const head = shown?.pages[0];
+  const shownFeedItems = useSyncExternalStore(
+    select && 'subscribe' in topicStateIndex ? topicStateIndex.subscribe : noSubscription,
+    () => (select ? select(refresh.filterIndex(head, membership())) : items)
   );
   const preservePosition = useLatestCallback((page: Page) => {
     const anchor = options.visibleAnchor?.(shownFeedItems);
     if (!anchor || !options.restoreAnchor) return false;
     const next = createFeedPageProjection()([page], feedSource).items;
-    const visible = membership ? applyFeedFilter(next, membership, readingFilter, membership.reading) : next;
-    if (!visible.some((row) => topicKey(row) === anchor.key)) return false;
+    // A replacement must contain the post. Only the committed list can tell
+    // whether it still passes the filter after the response updates read status.
+    if (!next.some((row) => topicKey(row) === anchor.key)) return false;
     refresh.preserve(anchor);
     return true;
   });
@@ -653,7 +652,7 @@ export function useFeedController(options: FeedOptions) {
 
   const refreshFeed = async (origin: 'pull' | 'foreground' | { retry: Source } = 'pull') => {
     if (!access.isCurrent()) return;
-    const mine = refresh.begin(origin);
+    const mine = refresh.begin(origin, all && head ? { page: head, reading: membership().reading } : undefined);
     let replacement: Page | undefined;
 
     verification.reset(feedScope, verify);

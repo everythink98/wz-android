@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { strictPositiveInteger as chatApiNumericId } from '@/domain/forum/numericValues';
-import { NOTIFICATION_DELIVERY_ROW_LIMIT as limit } from './notificationQuality';
+import { NOTIFICATION_DELIVERY_ROW_LIMIT as limit, NOTIFICATION_RECEIPT_LIMIT } from './notificationQuality';
 import type { ChatChannel, ChatDirectory, ChatThread, NotificationDeliveryRow } from './models';
 
 export const CHAT_HISTORY_PAGE_LIMIT = 3;
@@ -489,22 +489,37 @@ export function decideChatDelivery(
   const work: ChatWork[] = [];
   const toConfirm: ChatThreadTarget[] = [];
   const candidates = collectCandidates(previous, scan);
-  const overflow = candidates.size > limit;
+  let overflow = false;
+  let position = 0;
   let historyCount = 0;
   if (!previous && state) for (const item of scan.unlocated) settled.add(receipt(item.messageId));
   for (const candidate of candidates.values()) {
     const { target, saved, message } = candidate;
     const id = receipt(target.messageId);
-    if (!saved && !candidate.notice) historyCount++;
+    // Keep the same bounded window on replay. Otherwise an evicted receipt
+    // outside it could displace another and trigger the same digest every poll.
+    if (message || candidate.notice) position++;
+    if (position > NOTIFICATION_RECEIPT_LIMIT && !saved) {
+      overflow = true;
+      continue;
+    }
     if (known.has(id)) {
       settled.add(id);
       continue;
     }
-    if (historyCount > limit || !state) continue;
+    if (!state) continue;
     const rule = deliveryRule(candidate, previous, state);
     const next: ChatWork = { target, rule, ...(message || saved?.seenInChannel ? { seenInChannel: true } : {}) };
     if (!message && (candidate.notice?.unread === 'conflict' || saved?.unreadConflict)) next.unreadConflict = true;
     const outcome = resolveMessage(next, scan, message);
+    // Charge new history only when it can be delivered or seeds the initial
+    // baseline. Staging a pending row between planning and commit must not
+    // open a second batch, and unresolved channels cannot block another one.
+    if (message && !candidate.notice && (!previous || outcome === 'deliver') && ++historyCount > limit) {
+      if (saved) state.pending.push(next);
+      overflow = true;
+      continue;
+    }
     if (outcome === 'wait' || outcome === 'confirm') {
       state.pending.push(next);
       if (outcome === 'confirm' && target.kind === 'thread') toConfirm.push(target);

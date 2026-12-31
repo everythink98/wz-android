@@ -9,7 +9,9 @@ import {
   mergeReaderBackupSettings,
   followKey,
   followProfile,
+  followRemovalKey,
   groupFollows,
+  linuxDoUidRemovalPrefix,
   resolveFollowChange,
   MAX_DELETED_RECORDS,
   historyRetentionLimit,
@@ -126,14 +128,7 @@ async function readHistoryClears(sql: ReaderSql) {
   return cleared;
 }
 
-async function writeHistoryClears(sql: ReaderSql, cleared: ReadonlyMap<string, number>) {
-  await sql.runAsync(
-    'INSERT INTO reader_history_clears(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
-    JSON.stringify(Object.fromEntries(cleared))
-  );
-}
-
-async function rememberHistoryClear(sql: ReaderSql, rows: DeletionRow[], time: number) {
+async function historyClearSnapshot(sql: ReaderSql, rows: DeletionRow[], time: number) {
   const previous = await readHistoryClears(sql);
   if (!previous) {
     await sql.execAsync(
@@ -146,7 +141,7 @@ async function rememberHistoryClear(sql: ReaderSql, rows: DeletionRow[], time: n
     if (cleared.size >= limit) break;
     if (!cleared.has(key)) cleared.set(key, at);
   }
-  await writeHistoryClears(sql, cleared);
+  return JSON.stringify(Object.fromEntries(cleared));
 }
 
 export function parseStoredReaderSettings(
@@ -403,20 +398,25 @@ async function readKeysByKind(sql: ReaderSql, kind: ReaderCollection): Promise<s
 }
 
 const followFields = `key, json_extract(value, '$.user.source') AS source,
-  json_extract(value, '$.user.id') AS id, json_extract(value, '$.user.username') AS username`;
+  json_extract(value, '$.user.id') AS id, json_extract(value, '$.user.username') AS username,
+  CASE WHEN json_type(value, '$.user.linuxDoUserId') IN ('integer', 'real')
+    THEN json_extract(value, '$.user.linuxDoUserId') END AS linuxDoUserId`;
 // A projection can be discarded at any time. Keep only folded keys and their
 // owners, never the directory. Compare revisions on the same connection only.
-const revisionQuery = "SELECT total_changes() || ':' || data_version AS revision FROM pragma_data_version";
-type FollowProjection = { revision: string; hidden?: string; linked?: ReadonlyMap<string, string> };
+const revisionFields = 'total_changes() AS localWrites, (SELECT data_version FROM pragma_data_version) AS external';
+type Revision = { localWrites: number; external: number };
+type FollowProjection = Revision & { hidden?: string; linked?: ReadonlyMap<string, string> };
 const followPages = new WeakMap<ReaderSql, FollowProjection>();
 
-async function readLinuxDoFollows(sql: ReaderSql, revision: string) {
+async function readLinuxDoFollows(sql: ReaderSql, revision: Revision) {
   const rows = await sql.getAllAsync<FollowIdentityRow>(
     `SELECT ${followFields} FROM reader_records WHERE kind='followedUsers' AND source='linuxdo'
      ORDER BY time DESC, ordinal ASC`
   );
   const { members, hidden, linked } = groupFollows(rows);
-  const projection = hidden.length ? { revision, hidden: JSON.stringify(hidden), linked } : { revision };
+  const projection: FollowProjection = hidden.length
+    ? { ...revision, hidden: JSON.stringify(hidden), linked }
+    : revision;
   return { rows, members, hidden, projection };
 }
 
@@ -429,16 +429,17 @@ export async function readReaderBootstrap(sql: ReaderSql) {
     ? `EXISTS (SELECT 1 FROM reader_records WHERE kind='followedUsers' AND source='linuxdo'
         AND key <> 'linuxdo:' || json_extract(value,'$.user.id'))`
     : '0';
-  const rows = await sql.getAllAsync<RecordCount & { keys: Uint8Array; profileKeys: number; revision: string }>(
+  const rows = await sql.getAllAsync<RecordCount & Revision & { keys: Uint8Array; profileKeys: number }>(
     `SELECT kind, COUNT(*) AS records, CAST(json_group_array(
        iif(typeof(key)='text' AND length(CAST(key AS BLOB))<=256, key, char(0))
-     ) AS BLOB) AS keys, ${hasProfileKeys} AS profileKeys, (${revisionQuery}) AS revision FROM reader_records GROUP BY kind`
+     ) AS BLOB) AS keys, ${hasProfileKeys} AS profileKeys, ${revisionFields} FROM reader_records GROUP BY kind`
   );
   verifyRecordCounts(counts, rows);
-  for (const { kind, keys, profileKeys, revision } of rows) {
+  for (const { kind, keys, profileKeys, localWrites, external } of rows) {
     const ids = decodeReaderKeys(keys) ?? (await readKeysByKind(sql, kind));
     for (const id of ids) membership[kind][id] = true;
     if (kind !== 'followedUsers') continue;
+    const revision = { localWrites, external };
     if (profileKeys || ids.some((key) => /^linuxdo:\d+$/.test(key))) {
       const index = await readLinuxDoFollows(sql, revision);
       for (const { key } of index.rows) delete membership.followedUsers[key];
@@ -446,21 +447,36 @@ export async function readReaderBootstrap(sql: ReaderSql) {
       counts.followedUsers -= index.hidden.length;
       projection = index.projection;
     } else {
-      projection = { revision };
+      projection = revision;
     }
   }
   return { sql, projection, state: { ...membership, settings, counts } satisfies ReaderState };
 }
 
 // A rolled-back import can still advance total_changes(). Never publish its index.
-export function publishReaderBootstrap({
-  sql,
-  projection,
-  state
-}: Awaited<ReturnType<typeof readReaderBootstrap>>): ReaderState {
-  if (projection) followPages.set(sql, projection);
+export function publishReaderBootstrap(
+  { sql, projection, state }: Awaited<ReturnType<typeof readReaderBootstrap>>,
+  metadataWrites = 0
+): ReaderState {
+  if (projection) cacheProjection(sql, projection, metadataWrites);
   else followPages.delete(sql);
   return state;
+}
+
+// Carry forward only known, committed writes outside the follow collection.
+// Triggers, rolled-back statements and other connections still invalidate.
+function cacheProjection(sql: ReaderSql, projection: FollowProjection, directWrites: number) {
+  followPages.set(sql, { ...projection, localWrites: projection.localWrites + directWrites });
+}
+
+export function publishReaderChange({
+  sql,
+  change,
+  directWrites
+}: Awaited<ReturnType<typeof ReaderTransaction.commit>>) {
+  const projection = followPages.get(sql);
+  if (projection && !change.changed.includes('followedUsers')) cacheProjection(sql, projection, directWrites);
+  return change;
 }
 
 export interface ReaderPage {
@@ -470,11 +486,11 @@ export interface ReaderPage {
 
 async function followProjection(sql: ReaderSql) {
   // Read both local writes and other connections' commits inside this page's read transaction.
-  const current = await sql.getFirstAsync<{ revision: string }>(revisionQuery);
+  const current = await sql.getFirstAsync<Revision>(`SELECT ${revisionFields}`);
   if (!current) throw new Error('本机资料变更状态无法核对');
   const previous = followPages.get(sql);
-  if (previous?.revision === current.revision) return previous;
-  const { projection } = await readLinuxDoFollows(sql, current.revision);
+  if (previous?.localWrites === current.localWrites && previous.external === current.external) return previous;
+  const { projection } = await readLinuxDoFollows(sql, current);
   followPages.set(sql, projection);
   return projection;
 }
@@ -682,6 +698,7 @@ const SETTINGS_BUDGET_BYTES = 1024;
 
 // One transaction owns both record changes and their byte/count deltas.
 export class ReaderTransaction {
+  private directWrites = 0;
   readonly change: ReaderChange = { membership: [], counts: {}, changed: [] };
   private readonly changed = new Set<ReaderCollection>();
   private readonly membership = new Map<string, ReaderChange['membership'][number]>();
@@ -726,6 +743,11 @@ export class ReaderTransaction {
     this.membership.set(`${kind}/${key}`, { collection: kind, key, present, ...(followName ? { followName } : {}) });
   }
 
+  private async write(statement: string, params: (string | number | null)[]) {
+    const { changes } = await this.sql.runAsync(statement, params);
+    this.directWrites += changes;
+  }
+
   // Updating a topic can use both summaries. Only the target collection can lose a deletion marker.
   private async readForWrite(key: string, target: 'favorites' | 'history' | 'topic-summary') {
     const restore = target !== 'topic-summary';
@@ -757,7 +779,7 @@ export class ReaderTransaction {
     const bytes = readerRowBytes(backupRecordKey(key, value), json);
     this.accountWrite(kind, 'records', bytes, old?.bytes);
     const ordinal = old?.ordinal ?? this.meta.nextOrdinal++;
-    await this.sql.runAsync(upsertRecord, kind, key, json, ...readerRecordIndex(value), ordinal, bytes);
+    await this.write(upsertRecord, [kind, key, json, ...readerRecordIndex(value), ordinal, bytes]);
     this.mark(kind, key, true);
   }
 
@@ -774,7 +796,7 @@ export class ReaderTransaction {
     }
     this.dirtyCounts.add(kind);
     if (target === 'all-records') {
-      await this.sql.runAsync('DELETE FROM reader_records WHERE kind = ?', kind);
+      await this.write('DELETE FROM reader_records WHERE kind = ?', [kind]);
       return;
     }
     await this.deleteKeys(kind, column, rows);
@@ -783,10 +805,10 @@ export class ReaderTransaction {
   private async deleteKeys(kind: ReaderCollection, column: keyof SnapshotRows, rows: { key: string }[]) {
     for (const batch of readerBatches(rows, maxReaderParameters - 1)) {
       const keys = batch.map((row) => row.key);
-      await this.sql.runAsync(
-        `DELETE FROM reader_${column} WHERE kind = ? AND key IN (${keys.map(() => '?').join(',')})`,
-        [kind, ...keys]
-      );
+      await this.write(`DELETE FROM reader_${column} WHERE kind = ? AND key IN (${keys.map(() => '?').join(',')})`, [
+        kind,
+        ...keys
+      ]);
     }
   }
 
@@ -838,7 +860,12 @@ export class ReaderTransaction {
       throw new Error(historyChangedMessage);
     if (!rows.length) return;
     const time = Date.parse(at);
-    if (clear) await rememberHistoryClear(this.sql, rows, time);
+    if (clear) {
+      await this.write(
+        'INSERT INTO reader_history_clears(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
+        [await historyClearSnapshot(this.sql, rows, time)]
+      );
+    }
     await this.removeRows(kind, rows, clear ? 'all-records' : 'records');
     await this.writeDeletionMarkers(kind, at, rows);
   }
@@ -863,7 +890,7 @@ export class ReaderTransaction {
         params.push(kind, row.key, json, time, ordinal, bytes);
       }
       if (params.length) {
-        await this.sql.runAsync(readerInsertSql('deleted', params.length / width, 'keep-order'), params);
+        await this.write(readerInsertSql('deleted', params.length / width, 'keep-order'), params);
       }
     }
     await this.trim(kind, 'deleted', MAX_DELETED_RECORDS);
@@ -875,11 +902,18 @@ export class ReaderTransaction {
     const user = command.type === 'follow' ? followProfile(command.user) : command.record.user;
     const raw = userKey(user);
     const key = followKey(user);
-    const params: Record<string, string> = { $raw: raw, $name: key, $target: selected?.storageKey ?? raw };
+    const marker = followRemovalKey(user);
+    const params: Record<string, string> = {
+      $raw: raw,
+      $name: key,
+      $target: selected?.storageKey ?? raw,
+      $marker: marker
+    };
     const linuxDo = user.source === 'linuxdo';
     if (linuxDo) {
       params.$username = user.username;
       params.$id = user.id;
+      params.$uidPrefix = linuxDoUidRemovalPrefix;
     }
     // Include the stored name of a confirmed id, even when the live profile has been renamed.
     const related = linuxDo
@@ -888,6 +922,12 @@ export class ReaderTransaction {
           SELECT json_extract(value,'$.user.username') FROM reader_records
           WHERE kind='followedUsers' AND source='linuxdo' AND json_extract(value,'$.user.id')=$id
         ))`
+      : '';
+    // A folded numbered row may contribute an id absent from the selected profile.
+    const relatedRemovals = linuxDo
+      ? `OR key IN (SELECT $uidPrefix || id FROM candidates
+          UNION ALL SELECT 'linuxdo:' || id FROM candidates
+          UNION ALL SELECT 'linuxdo:' || username FROM candidates)`
       : '';
     // Read only candidate identities, timestamps and their deletion markers in one trip.
     type Entry = FollowIdentityRow & { bytes: number; at: string; ordinal: number; deleted: number };
@@ -898,9 +938,8 @@ export class ReaderTransaction {
       )
       SELECT *, 0 AS deleted FROM candidates
       UNION ALL
-      SELECT key, NULL, NULL, NULL, bytes, value, ordinal, time, 1 FROM reader_deleted
-      WHERE kind='followedUsers' AND (key IN ($raw,$name,$target)
-        ${linuxDo ? "OR key IN (SELECT 'linuxdo:' || id FROM candidates UNION ALL SELECT 'linuxdo:' || username FROM candidates)" : ''})
+      SELECT key, NULL, NULL, NULL, NULL, bytes, value, ordinal, time, 1 FROM reader_deleted
+      WHERE kind='followedUsers' AND (key IN ($marker,$name,$target) ${relatedRemovals})
       ORDER BY time DESC, ordinal ASC`,
       params
     );
@@ -920,7 +959,7 @@ export class ReaderTransaction {
       // Only imported profiles can retain historical activity.
       await this.put(kind, raw, { user: userSummary({ ...user, topics: [] }), followedAt: command.at });
       updateMembers([{ key: raw, ...user }, ...records]);
-      const replaced = deleted.filter((row) => row.key === raw);
+      const replaced = deleted.filter((row) => row.key === marker);
       if (replaced.length) await this.removeRows(kind, replaced, 'deleted');
       return;
     }
@@ -967,7 +1006,8 @@ export class ReaderTransaction {
   static async commit(sql: ReaderSql, command: ReaderCommand) {
     const writer = await ReaderTransaction.open(sql);
     await writer.apply(command);
-    return writer.finish({ reserveForSettings: command.type !== 'settings' });
+    const change = await writer.finish({ reserveForSettings: command.type !== 'settings' });
+    return { sql, change, directWrites: writer.directWrites };
   }
 
   private async apply(command: ReaderCommand) {
@@ -1089,7 +1129,7 @@ export class ReaderTransaction {
       }
       const batchSize = params.length / width;
       if (batchSize === batchLimit || (index === keys.length - 1 && batchSize)) {
-        await this.sql.runAsync(readerInsertSql(column, batchSize, conflict), params);
+        await this.write(readerInsertSql(column, batchSize, conflict), params);
         params = [];
       }
     }
@@ -1117,20 +1157,18 @@ export class ReaderTransaction {
     }
     const settings = this.meta.settings === this.original.settings ? null : this.meta.settings;
     if (settings !== null || bytes !== this.original.bytes || nextOrdinal !== this.original.nextOrdinal) {
-      await this.sql.runAsync(
-        'UPDATE reader_meta SET settings=COALESCE(?,settings),bytes=?,nextOrdinal=? WHERE id=1',
+      await this.write('UPDATE reader_meta SET settings=COALESCE(?,settings),bytes=?,nextOrdinal=? WHERE id=1', [
         settings,
         bytes,
         nextOrdinal
-      );
+      ]);
     }
     for (const kind of this.dirtyCounts) {
-      await this.sql.runAsync(
-        'UPDATE reader_counts SET records=?,deleted=? WHERE kind=?',
+      await this.write('UPDATE reader_counts SET records=?,deleted=? WHERE kind=?', [
         this.counts[kind].records,
         this.counts[kind].deleted,
         kind
-      );
+      ]);
     }
     this.change.changed = [...this.changed];
     this.change.membership = [...this.membership.values()];

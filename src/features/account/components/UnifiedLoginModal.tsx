@@ -179,14 +179,15 @@ export function UnifiedLoginModal({
     controller.mountWebViewDocument({ site: state.site, sessionId: state.sessionId, slot });
 
   const dismissView = (action: 'back' | 'close-button' | 'hardware-back') => {
-    if (!controller.isCurrentView()) return;
+    const back = action === 'back' || (action === 'hardware-back' && controller.canGoBack);
+    if (!controller.canDismiss(back ? 'step' : 'opening')) return;
     if (action === 'hardware-back' && captchaPopup) {
       if (captchaExpanded) setExpandedCaptchaAttempt(null);
       else controller.onStage1Close('userDismiss');
       return;
     }
     Keyboard.dismiss();
-    if (action === 'back' || (action === 'hardware-back' && controller.canGoBack)) controller.goBack();
+    if (back) controller.goBack();
     else controller.closeCustomLogin(action);
   };
   const handleBack = () => dismissView('back');
@@ -286,13 +287,6 @@ export function UnifiedLoginModal({
       {scrollBody}
     </ScrollView>
   );
-  const resetSiteLoginDocument = (action: () => void) => {
-    setSiteLoginLoadState(null);
-    lastProbedUrlRef.current = '';
-    siteLoginForm.retire();
-    action();
-  };
-
   return (
     <Modal
       visible={visible}
@@ -338,14 +332,14 @@ export function UnifiedLoginModal({
                   }
                 : undefined
             }
-            onOpenSitePage={() => resetSiteLoginDocument(controller.onSiteLoginWebViewOpenSitePage)}
+            onOpenSitePage={controller.onSiteLoginWebViewOpenSitePage}
             onClear={controller.onSiteLoginWebViewClearLogin}
             onCheck={
               controller.ambiguousAccountUser
                 ? controller.onConfirmAmbiguousAccount
                 : controller.onSiteLoginWebViewCheckLogin
             }
-            onRefresh={() => resetSiteLoginDocument(controller.onSiteLoginWebViewRefresh)}
+            onRefresh={controller.onSiteLoginWebViewRefresh}
           >
             {shouldMountSiteLoginOrGitHub ? (
               <View
@@ -397,7 +391,7 @@ export function UnifiedLoginModal({
                           const kind = siteLoginMainFrameStarted.current ? 'navigation' : 'initial-load';
                           siteLoginMainFrameStarted.current = true;
                           ++probeSequence.current;
-                          controller.onSiteLoginNavigation(fallbackState.attemptId, kind);
+                          controller.onSiteLoginNavigation(kind);
                           setSiteLoginLoadState((previous) => ({
                             key: siteLoginWebViewKey,
                             loading: true,
@@ -442,7 +436,7 @@ export function UnifiedLoginModal({
                             credentials.handleCredentialLoginFormMessage(event, siteLoginForm.currentDocument())
                           )
                             return;
-                          controller.onSiteLoginWebViewMessage(event, fallbackState.attemptId, probeSequence.current);
+                          controller.onSiteLoginWebViewMessage(event, probeSequence.current);
                         }}
                         onError={(event) =>
                           failSiteLoginDocument(

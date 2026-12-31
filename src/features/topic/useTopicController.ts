@@ -41,7 +41,7 @@ type Move = { kind: 'location'; target: ReplyLocationTarget; recovery: LocationR
 type Read = RefreshRequest | Move | (Extract<ReplyFailure['retry'], { kind: 'edge' }> & { silent?: boolean });
 type Progress = TopicReadRun & { read: Read; owner: string };
 
-export type TopicScreenRead = Omit<ReturnType<typeof useTopicController>, 'replyView'>;
+export type TopicScreenRead = Omit<ReturnType<typeof useTopicController>, 'replyView' | 'foreground'>;
 
 export function useTopicController(input: TopicAccess) {
   const visit = useTopicAccess(input);
@@ -170,8 +170,7 @@ export function useTopicController(input: TopicAccess) {
   }, [progress, owner, focused, stopPages]);
   const intent = useTopicLocationRequest({
     input: selection,
-    order,
-    owner: position,
+    session: topicSession,
     active: focused && appActive,
     focused,
     detail,
@@ -299,33 +298,36 @@ export function useTopicController(input: TopicAccess) {
       if (moving) {
         if (!detail) return outcome;
         window.setEntrySettled(true);
-        if (
+        if (fallback) publish.opening(fallback, seedUpdatedAt);
+        let matched =
           !client.getQueryState(repliesKey)?.isInvalidated &&
-          resolveReplyTarget(topicReplies, command.target, 'cache')
-        )
-          return commit();
-        if (!available && fallback) {
-          publish.opening(fallback, seedUpdatedAt);
-          if (resolveReplyTarget(mergedReplyPages(fallback), command.target, 'cache')) return commit();
-        }
-        const staged = readMenuWindow(client, replyFloorMenuQuery, order);
-        if (staged && resolveReplyTarget(staged.items, command.target, 'cache')) page = staged;
-        let target = command.target;
-        if (!page && target.readingResume && !resuming) page = await preview(target, current);
-        while (!page && current()) {
-          try {
-            const result = await requests.target(detail, target);
-            page = result();
-          } catch (error) {
-            if (!(error instanceof NodeSeekReplySearchIncomplete)) throw error;
-            if (!(await position.waitForContinuation(current, resuming?.signal))) return outcome;
-            target = { ...target, nodeSeekScan: error.cursor };
-            retry = { ...command, target };
+          resolveReplyTarget(fallback ? mergedReplyPages(fallback) : topicReplies, command.target, 'cache');
+        if (!matched) {
+          const staged = readMenuWindow(client, replyFloorMenuQuery, order);
+          if (staged && resolveReplyTarget(staged.items, command.target, 'cache')) page = staged;
+          let target = command.target;
+          if (!page && target.readingResume && !resuming) page = await preview(target, current);
+          while (!page && current()) {
+            try {
+              const result = await requests.target(detail, target);
+              page = result();
+            } catch (error) {
+              if (!(error instanceof NodeSeekReplySearchIncomplete)) throw error;
+              if (!(await position.waitForContinuation(current, resuming?.signal))) return outcome;
+              target = { ...target, nodeSeekScan: error.cursor };
+              retry = { ...command, target };
+            }
           }
+          if (!current() || !page) return outcome;
+          matched = resolveReplyTarget(page.items, command.target, 'window');
+          if (!matched) throw new Error('目标楼层未找到');
         }
-        if (!current() || !page) return outcome;
-        if (!resolveReplyTarget(page.items, command.target, 'window')) throw new Error('目标楼层未找到');
-        publish.location(detail, page, entry.ordinaryLinuxDoTopic && !location && !!readGateway.reading.scope());
+        if (!command.recovery.accepts(matched)) {
+          if (!available && !fallback) window.setEntrySettled(false);
+          return outcome;
+        }
+        if (page)
+          publish.location(detail, page, entry.ordinaryLinuxDoTopic && !location && !!readGateway.reading.scope());
         return commit();
       }
       const receipt = edge
@@ -456,6 +458,7 @@ export function useTopicController(input: TopicAccess) {
   }
   return {
     ...quotes,
+    foreground,
     ...(openingPage && { openingPage }),
     requestReplyLocation: intent.requestReplyLocation,
     cancelReplyLocation: intent.cancel,

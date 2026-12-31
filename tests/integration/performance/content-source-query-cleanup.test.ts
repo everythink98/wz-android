@@ -17,11 +17,13 @@ describe('content source query cleanup', () => {
       Response.json(++reads === 1 ? {} : { standard: [{ name: 'heart', url: '/heart.png' }] });
     const read = ({ signal }: { signal?: AbortSignal }) => getLinuxDoEmojiUrls({ fetcher, signal });
     try {
-      await expect(client.fetchQuery(titleEmojiQuery(read, true))).resolves.toEqual({});
+      await client.fetchQuery(titleEmojiQuery(read, true).request);
+      expect(client.getQueryData(forumQueryKeys.emojiUrls('linuxdo'))).toEqual({});
       cleanupContentSourceQueries(client, ['linuxdo', 'v2ex'], ['v2ex']);
-      expect(client.getQueryData(forumQueryKeys.emojiUrls('linuxdo'))).toBeUndefined();
+      expect(client.getQueryCache().findAll({ queryKey: forumQueryKeys.emojiUrls('linuxdo') })).toHaveLength(0);
       cleanupContentSourceQueries(client, ['v2ex'], ['linuxdo', 'v2ex']);
-      await expect(client.fetchQuery(discourseEmojiQuery('linuxdo', read))).resolves.toEqual({
+      await client.fetchQuery(discourseEmojiQuery('linuxdo', read).request);
+      expect(client.getQueryData(forumQueryKeys.emojiUrls('linuxdo'))).toEqual({
         heart: 'https://linux.do/heart.png'
       });
       expect(reads).toBe(2);

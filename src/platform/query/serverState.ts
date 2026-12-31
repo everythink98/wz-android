@@ -1,5 +1,4 @@
 import { hashKey, QueryClient, type QueryKey } from '@tanstack/react-query';
-import { userProfileIdentity } from '@/domain/forum/entityKeys';
 import type { SearchSort } from '@/domain/forum/feed';
 import type { SearchRequestFilter } from '@/domain/forum/searchFilters';
 import { accountUserIdentityKey } from '@/domain/session/siteSessionState';
@@ -53,7 +52,7 @@ type SearchKeyOptions = {
   sort: SearchSort;
 };
 
-function readIdentity(plan: ForumReadPlan) {
+export function readIdentity(plan: ForumReadPlan) {
   return { sessionEpoch: plan.sessionEpoch, readPlanScope: plan.cacheScope };
 }
 
@@ -173,17 +172,6 @@ export const forumQueryKeys = {
     [...replyPageRead(repliesQueryKey, 'refresh'), { limit, position }] as const,
   reply: (plan: ForumReadPlan, topicId: string, postNumber: number) =>
     ['forum', plan.source, 'topic-reply', { ...readIdentity(plan), postNumber, topicId }] as const,
-  user: (plan: ForumReadPlan, id: string, username?: string) =>
-    [
-      'forum',
-      plan.source,
-      'user',
-      { ...readIdentity(plan), ...userProfileIdentity(plan.source, id, username) }
-    ] as const,
-  userResolution: (plan: ForumReadPlan, username: string) =>
-    ['forum', plan.source, 'user-resolution', { ...readIdentity(plan), username: username.trim() }] as const,
-  userRefresh: (userKey: QueryKey, owner: string) => [...userKey, 'refresh', { owner }] as const,
-  userLane: (userKey: readonly unknown[], lane: 'topics' | 'replies') => [...userKey, lane] as const,
   emojiUrls: (source: DiscourseSource | null) => ['forum', source || 'none', 'emoji-urls'] as const,
   interactionConfig: (sessionEpoch: number) => ['forum', 'linuxdo', 'interaction-config', { sessionEpoch }] as const,
   notifications: (source: NotificationSource | 'all') => ['forum', source, 'notifications'] as const,

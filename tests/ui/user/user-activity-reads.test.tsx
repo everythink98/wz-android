@@ -8,7 +8,9 @@ import { useAccountOverview } from '@/features/more/useAccountOverview';
 import { appQueryClient } from '@/platform/query/serverState';
 import { invalidateTopicLists, removeDeletedYaohuoTopic } from '../../../src/forum/topicViews';
 import { parseForumUserLink } from '@/domain/forum/links';
-import type { UserReference } from '@/domain/forum/models';
+import { normalizeUserReference } from '@/domain/forum/userNavigation';
+import { followedUserOwner } from '@/domain/reader/readerData';
+import type { UserIdentity, UserReference, UserTopicsPage } from '@/domain/forum/models';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { fireEvent } from '../render';
 import {
@@ -45,6 +47,15 @@ function setup(...args: Parameters<typeof userActivityFixture>) {
   };
 }
 
+function mountAccount(fixture: ReturnType<typeof setup>, currentUser: UserIdentity) {
+  const session = projectTestAccountSessions(
+    createSiteSessionStates({ linuxdo: createLoggedInSession('linuxdo', { currentUser }) })
+  ).linuxdo;
+  return renderHook(() => useAccountOverview({ active: true, gateway: fixture.gateway, session, site: 'linuxdo' }), {
+    wrapper: QueryTestWrapper
+  });
+}
+
 it.each([false, true])(
   'separates a linux.do follow from a numeric username in both directions (link first %s, USER-01, USER-02)',
   async (linkFirst) => {
@@ -74,15 +85,7 @@ it.each([false, true])(
         await page.unmount();
       }
     }
-    const session = projectTestAccountSessions(
-      createSiteSessionStates({
-        linuxdo: createLoggedInSession('linuxdo', { currentUser: testForumUser('linuxdo', '888', '888') })
-      })
-    ).linuxdo;
-    const account = await renderHook(
-      () => useAccountOverview({ active: true, gateway: fixture.gateway, session, site: 'linuxdo' }),
-      { wrapper: QueryTestWrapper }
-    );
+    const account = await mountAccount(fixture, testForumUser('linuxdo', '888', '888'));
     expect(account.result.current.profile?.username).toBe('888');
     expect(fixture.urls.filter((url) => url.includes('/summary.json'))).toHaveLength(2);
     await account.unmount();
@@ -99,36 +102,199 @@ it('does not read activity for the new owner of a saved linux.do name (USER-01, 
   expect(fixture.urls.map(laneFor)).not.toContain('replies');
 });
 
-it('withdraws the old linux.do follow and activity when refresh disproves the owner (USER-02)', async () => {
-  let owner = 7;
+it('keeps an explicit linux.do UID separate from a link with the same digits (USER-01, USER-02)', async () => {
+  const saved = normalizeUserReference(
+    followedUserOwner({
+      storageKey: 'linuxdo:888',
+      followedAt: '2026-12-01T00:00:00Z',
+      user: { ...testForumUser('linuxdo', '888', '888'), linuxDoUserId: 888, topics: [] }
+    })
+  )!;
+  const link = parseForumUserLink('https://linux.do/u/888')!;
+  let owner = 999;
   const fixture = setup('linuxdo', false, (url) => {
-    if (laneFor(url) === 'details')
-      return Response.json({ user_summary: { user: { id: owner, username: 'alice', name: 'Reader' } } });
+    const path = new URL(url).pathname;
+    if (path === '/u/888/summary.json')
+      return Response.json({ user_summary: { can_see_summary_stats: true, can_see_user_actions: true } });
+    if (path === '/u/888.json') return Response.json({ user: { username: '888', id: owner, name: 'Reader' } });
+    if (path === '/topics/created-by/888.json') return Response.json({ topic_list: { topics: [] } });
   });
-  fixture.runtime.reader.data.followedUsers = { 'linuxdo:7': 'linuxdo:alice' };
-  const page = await fixture.mount(testForumUser('linuxdo', '7', 'alice'));
-  await waitFor(() => expect(page.result.current.activity.replies.items).toHaveLength(1));
-  expect(page.result.current.currentUserFollowed).toBe(true);
-  owner = 8;
-  await actAndWait(() => expect(page.result.current.refreshUser()).resolves.toBe('failed'));
-  await waitFor(() => expect(page.result.current.userError).not.toBeNull());
+  const ordinary = await fixture.mount(link);
+  await waitFor(() => expect(ordinary.result.current.activity.replies.items).toHaveLength(1));
+  expect(ordinary.result.current.userProfile?.linuxDoUserId).toBe(999);
+  await ordinary.unmount();
+  const page = await fixture.mount(saved);
+  await waitFor(() => expect(page.result.current.userBusy).toBe(false));
   expect(page.result.current.userProfile).toBeNull();
-  expect(page.result.current.currentUserFollowed).toBe(false);
-  expect(page.result.current.activity.replies.items).toBeUndefined();
-  expect(fixture.urls.filter((url) => laneFor(url) === 'replies')).toHaveLength(1);
-  owner = 7;
-  await actAndWait(() => expect(page.result.current.retryUserProfile()).resolves.toBe('completed'));
-  await waitFor(() => expect(page.result.current.currentUserFollowed).toBe(true));
+  expect(page.result.current.userError).not.toBeNull();
+  expect(fixture.urls.filter((url) => url.includes('/user_actions.json'))).toHaveLength(1);
+  owner = 888;
+  await actAndWait(() => page.result.current.retryUserProfile());
+  await waitFor(() => expect(page.result.current.activity.replies.items).toHaveLength(1));
+  expect(page.result.current.userProfile?.linuxDoUserId).toBe(888);
+  expect(fixture.urls.filter((url) => url.includes('/user_actions.json'))).toHaveLength(2);
+});
+
+describe('linux.do saved profile ownership (USER-01, USER-02)', () => {
+  const follow = testForumUser('linuxdo', '7', 'alice');
+  const summary = (count: number) =>
+    Response.json({
+      user_summary: { can_see_summary_stats: true, can_see_user_actions: true, topic_count: count, post_count: count }
+    });
+  const challenge = () => new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+  const activity = (urls: string[]) => urls.map(laneFor).filter((lane) => lane === 'topics' || lane === 'replies');
+
+  it.each(['verification', 'offline'] as const)('preserves %s during the required UID read', async (failure) => {
+    let blocked = true;
+    const fixture = setup('linuxdo', false, (url) => {
+      if (laneFor(url) === 'details') return summary(1);
+      if (blocked && laneFor(url) === 'nickname') {
+        if (failure === 'verification') return challenge();
+        throw new TypeError('Network request failed');
+      }
+    });
+    const page = await fixture.mount(follow);
+    await waitFor(() => expect(page.result.current.userError).not.toBeNull());
+    expect(page.result.current.userProfile).toBeNull();
+    expect(activity(fixture.urls)).toEqual([]);
+    if (failure === 'verification') {
+      await waitFor(() => expect(fixture.requestReadVerification).toHaveBeenCalledTimes(1));
+      const [site, , recovery] = fixture.requestReadVerification.mock.calls[0];
+      expect(site).toBe('linuxdo');
+      await actAndWait(() => expect(recovery.resume()).resolves.toBe('verification-required'));
+      expect(recovery.isCurrent()).toBe(true);
+      blocked = false;
+      await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
+      expect(fixture.requestReadVerification).toHaveBeenCalledTimes(1);
+      await actAndWait(() => expect(recovery.resume()).resolves.toBe('stale'));
+    } else {
+      expect(page.result.current.userError).toMatchObject({ kind: 'ordinary', reason: 'network_error' });
+      expect(fixture.requestReadVerification).not.toHaveBeenCalled();
+      blocked = false;
+      await actAndWait(() => expect(page.result.current.retryUserProfile()).resolves.toBe('completed'));
+    }
+    await waitFor(() => expect(page.result.current.activity.topics.items).toHaveLength(1));
+    expect(page.result.current.userProfile?.linuxDoUserId).toBe(7);
+    expect(fixture.urls.filter((url) => laneFor(url) === 'nickname')).toHaveLength(failure === 'verification' ? 3 : 2);
+    expect(activity(fixture.urls).sort()).toEqual(['replies', 'topics']);
+  });
+
+  it.each(['conflict', 'verification'] as const)(
+    'rebuilds both activity lanes after a refresh blocked by %s',
+    async (failure) => {
+      let phase: 'first' | 'blocked' | 'restored' = 'first';
+      const empty = createUserActivityResponse('linuxdo', true);
+      const fixture = setup('linuxdo', false, (url) => {
+        const lane = laneFor(url);
+        if (lane === 'details') return summary(phase === 'first' ? 0 : 1);
+        if (lane === 'nickname' && phase === 'blocked')
+          return failure === 'verification' ? challenge() : Response.json({ user: { id: 8, username: 'alice' } });
+        if (phase === 'first') return empty(url);
+      });
+      fixture.runtime.reader.data.followedUsers = { 'linuxdo:7': 'linuxdo:alice' };
+      const page = await fixture.mount(follow);
+      for (const lane of ['topics', 'replies'] as const)
+        await waitFor(() => expect(page.result.current.activity[lane].items).toEqual([]));
+      expect(page.result.current.currentUserFollowed).toBe(true);
+      phase = 'blocked';
+      await actAndWait(() =>
+        expect(page.result.current.refreshUser()).resolves.toBe(
+          failure === 'verification' ? 'verification-required' : 'failed'
+        )
+      );
+      await waitFor(() => expect(page.result.current.userError).not.toBeNull());
+      expect(page.result.current.userProfile).toBeNull();
+      expect(page.result.current.currentUserFollowed).toBe(false);
+      expect(page.result.current.activity.replies.items).toBeUndefined();
+      expect(activity(fixture.urls).sort()).toEqual(['replies', 'topics']);
+      phase = 'restored';
+      if (failure === 'verification') {
+        expect(fixture.requestReadVerification).toHaveBeenCalledTimes(1);
+        const [, , recovery] = fixture.requestReadVerification.mock.calls[0];
+        await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
+      } else {
+        expect(fixture.requestReadVerification).not.toHaveBeenCalled();
+        await actAndWait(() => expect(page.result.current.retryUserProfile()).resolves.toBe('completed'));
+      }
+      await waitFor(() => expect(page.result.current.currentUserFollowed).toBe(true));
+      expect(page.result.current.userProfile).toMatchObject({ topicCount: 1, replyCount: 1 });
+      for (const lane of ['topics', 'replies'] as const)
+        await waitFor(() => expect(page.result.current.activity[lane].items).toHaveLength(1));
+      expect(activity(fixture.urls).sort()).toEqual(['replies', 'replies', 'topics', 'topics']);
+    }
+  );
+
+  it('retires pending activity and its verification when a saved name changes hands', async () => {
+    let owner = 7;
+    let first = true;
+    const fixture = setup('linuxdo', false, (url) => {
+      if (laneFor(url) === 'details')
+        return Response.json({ user_summary: { user: { id: owner, username: 'alice', name: 'Reader' } } });
+      if (first && laneFor(url) === 'replies') return challenge();
+    });
+    const late = Promise.withResolvers<UserTopicsPage>();
+    const topics = jest.spyOn(fixture.gateway, 'getUserTopics').mockImplementationOnce(() => late.promise);
+    const page = await fixture.mount(follow);
+    try {
+      await waitFor(() => expect(fixture.requestReadVerification).toHaveBeenCalledTimes(1));
+      const [, , oldRecovery] = fixture.requestReadVerification.mock.calls[0];
+      const oldRetry = page.result.current.activity.replies.retry;
+      const signal = topics.mock.calls[0][0].signal;
+      owner = 8;
+      await actAndWait(() => expect(page.result.current.refreshUser()).resolves.toBe('failed'));
+      await waitFor(() => expect(page.result.current.userProfile).toBeNull());
+      expect(signal?.aborted).toBe(true);
+      expect(oldRecovery.isCurrent()).toBe(false);
+      first = false;
+      owner = 7;
+      await actAndWait(() => page.result.current.retryUserProfile());
+      await waitFor(() => expect(page.result.current.activity.topics.items).toHaveLength(1));
+      await waitFor(() => expect(page.result.current.activity.replies.items).toHaveLength(1));
+      await actAndWait(() => oldRetry());
+      await actAndWait(() => expect(oldRecovery.resume()).resolves.toBe('stale'));
+      await actResolveAndWait(late, () => late.promise, { items: [], nextCursor: null });
+      expect(page.result.current.activity.topics.items).toHaveLength(1);
+      expect(activity(fixture.urls).sort()).toEqual(['replies', 'replies', 'topics']);
+    } finally {
+      late.resolve({ items: [], nextCursor: null });
+    }
+  });
+
+  it('does not publish an old refresh after the shared Account profile loses its owner', async () => {
+    let owner = 7;
+    const fixture = setup('linuxdo', false, (url) => {
+      if (laneFor(url) === 'details')
+        return Response.json({ user_summary: { user: { id: owner, username: 'alice', name: 'Reader' } } });
+    });
+    const topics = jest.spyOn(fixture.gateway, 'getUserTopics');
+    const page = await fixture.mount(follow);
+    await waitFor(() => expect(page.result.current.activity.topics.items).toHaveLength(1));
+    const account = await mountAccount(fixture, follow);
+    expect(account.result.current.profile?.linuxDoUserId).toBe(7);
+    const late = Promise.withResolvers<UserTopicsPage>();
+    topics.mockClear().mockImplementationOnce(() => late.promise);
+    const { pending } = await actStart(() => page.result.current.refreshUser());
+    try {
+      await waitFor(() => expect(topics).toHaveBeenCalledTimes(1));
+      owner = 8;
+      await actAndWait(() => account.result.current.refresh());
+      await waitFor(() => expect(account.result.current.profile).toBeUndefined());
+      await waitFor(() => expect(page.result.current.userProfile).toBeNull());
+      expect(topics.mock.calls[0][0].signal?.aborted).toBe(true);
+      owner = 7;
+      await actAndWait(() => account.result.current.retryOverview());
+      await waitFor(() => expect(page.result.current.activity.topics.items).toHaveLength(1));
+      await actResolveAndWait(late, () => expect(pending).resolves.toBe('stale'), { items: [], nextCursor: null });
+      expect(page.result.current.activity.topics.items).toHaveLength(1);
+    } finally {
+      late.resolve({ items: [], nextCursor: null });
+    }
+  });
 });
 
 it('keeps a User activity error out of the shared Account profile status', async () => {
   const fixture = setup('linuxdo');
   const user = testForumUser('linuxdo', 'alice', 'alice');
-  const session = projectTestAccountSessions(
-    createSiteSessionStates({
-      linuxdo: createLoggedInSession('linuxdo', { currentUser: user })
-    })
-  ).linuxdo;
   const userPage = await fixture.mount(user);
   try {
     await waitFor(() => expect(userPage.result.current.activity.replies.items).toHaveLength(1));
@@ -139,16 +305,7 @@ it('keeps a User activity error out of the shared Account profile status', async
   } finally {
     await userPage.unmount();
   }
-  const account = await renderHook(
-    () =>
-      useAccountOverview({
-        active: true,
-        gateway: fixture.gateway,
-        session,
-        site: 'linuxdo'
-      }),
-    { wrapper: QueryTestWrapper }
-  );
+  const account = await mountAccount(fixture, user);
   try {
     await waitFor(() => expect(account.result.current.profile?.id).toBe('alice'));
     expect(account.result.current.error).toBeNull();

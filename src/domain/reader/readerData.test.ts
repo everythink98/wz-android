@@ -333,7 +333,11 @@ describe('Android reader data helpers', () => {
     incoming.followedUsers['linuxdo:89'] = follow('89', 'bob', earlier);
     local.followedUsers['linuxdo:91'] = follow('91', 'previous', earlier);
     incoming.followedUsers['linuxdo:91'] = follow('91', 'current', later);
-    local.deletedRecords.followedUsers = { 'linuxdo:88': earlier, 'linuxdo:89': later, 'linuxdo:90': later };
+    local.deletedRecords.followedUsers = {
+      'linuxdo-uid:88': earlier,
+      'linuxdo-uid:89': later,
+      'linuxdo-uid:90': later
+    };
     const backup = readReaderBackupContent(incoming);
     const merged = mergeReaderData(readStoredReaderSnapshot(local), backup);
     expect(merged.followedUsers).toEqual({
@@ -363,6 +367,33 @@ describe('Android reader data helpers', () => {
       'linuxdo:new-name': follow('88', 'new-name', later)
     });
   });
+
+  it.each(['52', 'renamed'])(
+    'checks only surviving linux.do follows against old numeric removals (%s, DATA-03)',
+    (username) => {
+      const before = '2026-06-01T00:00:00Z';
+      const at = '2026-06-02T00:00:00Z';
+      const after = '2026-06-03T00:00:00Z';
+      const legacy = createEmptyReaderData();
+      legacy.deletedRecords.followedUsers = { 'linuxdo:52': at, 'linuxdo:alice': at };
+      const backup = readReaderBackupContent(legacy);
+      const original = createEmptyReaderData();
+      const row = { user: { ...testForumUser('linuxdo', '52', username), topics: [] }, followedAt: before };
+      original.followedUsers['linuxdo:52'] = row;
+      expect(() => mergeReaderData(readStoredReaderSnapshot(original), backup)).toThrow('删除标记');
+      const owner = username === '52' ? 'linuxdo-name:52' : 'linuxdo-uid:52';
+      // A pre-upgrade client can return a typed cancellation alongside the stale row.
+      original.deletedRecords.followedUsers[owner] = at;
+      const canceled = mergeReaderData(readStoredReaderSnapshot(original), backup);
+      expect(canceled.followedUsers).toEqual({});
+      expect(canceled.deletedRecords.followedUsers[owner]).toEqual(at);
+      row.followedAt = after;
+      const newer = mergeReaderData(readStoredReaderSnapshot(original), backup);
+      expect(sanitizeReaderData(newer).followedUsers).toEqual(original.followedUsers);
+      expect(newer.deletedRecords.followedUsers[owner]).toBeUndefined();
+      expect(mergeReaderData(readStoredReaderSnapshot(newer), backup)).toEqual(newer);
+    }
+  );
 
   it.each([999, 1000, 1001])('resolves deletion conflicts before retaining %s markers', (count) => {
     for (const collection of ['favorites', 'history', 'followedUsers'] as const) {

@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
 import { useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import type { SessionSite, SiteSessionViewModel } from '@/domain/session/siteSessionState';
-import { ProfileOwnerMismatch } from '@/domain/forum/entityKeys';
+import { userProfileQuery } from '@/forum/userActivity';
 import type {
   AccountOverview,
   NodeSeekAccountOverview,
@@ -53,7 +53,8 @@ export function useAccountOverview({
   const enabled = active && identityAvailable;
   const showPrivate = identityAvailable && privatePlan.state === 'ready';
   const showProfile = identityAvailable && profilePlan.state === 'ready';
-  const profileKey = forumQueryKeys.user(profilePlan, userId, user?.username);
+  const { detail } = userProfileQuery(queryClient, gateway, profilePlan, user);
+  const profileKey = detail.queryKey;
   const privateKey = forumQueryKeys.accountData({ plan: privatePlan, kind: 'overview', userId });
   const overviewQuery = useQuery<AccountOverview>({
     gcTime: Infinity,
@@ -75,10 +76,8 @@ export function useAccountOverview({
     ((overviewQuery.isError || overviewQuery.isSuccess) && !overviewQuery.data?.profile);
   const profileQuery = useQuery({
     gcTime: Infinity,
-    queryKey: profileKey,
-    enabled: enabled && showProfile && readPublicProfile,
-    queryFn: ({ signal }) =>
-      gateway.getUserDetails({ source: site, id: userId, username: user?.username, signal }, { plan: profilePlan })
+    ...detail,
+    enabled: enabled && showProfile && readPublicProfile
   });
   const pending = attendance?.state.kind === 'result-unknown' || attendance?.state.kind === 'confirmed-pending';
   const boardKey = forumQueryKeys.accountData({ plan: privatePlan, kind: 'attendance', userId });
@@ -116,9 +115,7 @@ export function useAccountOverview({
     owner: JSON.stringify([site, userId, privatePlan.sessionEpoch]),
     visit,
     privatePlan,
-    profile:
-      (showPrivate ? overviewQuery.data?.profile : undefined) ||
-      (showProfile && !(profileQuery.error instanceof ProfileOwnerMismatch) ? profileQuery.data : undefined),
+    profile: (showPrivate ? overviewQuery.data?.profile : undefined) || (showProfile ? profileQuery.data : undefined),
     overview: showPrivate ? overviewQuery.data : undefined,
     board: showPrivate && site === 'nodeseek' && !pending ? boardQuery.data : undefined,
     boardBusy: enabled && boardQuery.isFetching,

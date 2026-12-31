@@ -243,7 +243,8 @@ function LinuxDoVerificationScenario({ state }: { state: 'checking' | 'result' |
         onResetLinuxDoWebView={noop}
         onSetLinuxDoWebViewError={noop}
         onSetLoadingLinuxDoPage={noop}
-        onShowLinuxDoPanelChange={setVisible}
+        isCurrentLinuxDoPage={() => visible}
+        onClose={() => setVisible(false)}
       />
     </SafeAreaProvider>
   );

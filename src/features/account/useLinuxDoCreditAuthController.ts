@@ -2,7 +2,11 @@ import type { QueryClient } from '@tanstack/react-query';
 import { createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
 import type { ForumReadPlan } from '@/domain/forum/readPlan';
-import type { AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
+import {
+  isSameAuthTicket,
+  type AuthSurfaceCloseReason,
+  type AuthSurfaceTicket
+} from '@/domain/session/authSurfaceCoordinator';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import {
@@ -311,7 +315,7 @@ export function useLinuxDoCreditAuthController({
   const panel = useMemo(() => {
     const attempt = opening(state);
     const document = state.phase === 'prepared' ? state.document : null;
-    const ownsDocument = () => !!attempt && opening(auth.current.state) === attempt;
+    const ownsDocument = () => auth.current.state === state && state.phase === 'prepared';
     return {
       visible: surfaceVisible,
       preparing: state.phase === 'preparing',
@@ -319,7 +323,10 @@ export function useLinuxDoCreditAuthController({
       document,
       generation: attempt?.ticket.generation ?? 0,
       webViewRef: attempt?.webViewRef ?? createRef<WebView>(),
-      close: (reason?: 'success') => (ownsDocument() ? close(reason) : Promise.resolve()),
+      close: (reason?: 'success') =>
+        attempt && isSameAuthTicket(attempt.ticket, opening(auth.current.state)?.ticket)
+          ? close(reason)
+          : Promise.resolve(),
       retry() {
         if (state.phase !== 'failed' || auth.current.state !== state) return;
         state.attempt.controller.abort();

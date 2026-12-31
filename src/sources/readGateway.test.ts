@@ -2269,7 +2269,9 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
         readPosts: { 1: true, 3: true },
         server: { lastReadPostNumber: 3, highestPostNumber: 7 }
       });
-      expect(selectDiscourseVisited(reading.state())['101']).toEqual({ visited: true, hasNewReplies: true });
+      const badges = selectDiscourseVisited(reading.state());
+      expect(badges.visited.has('101')).toBe(true);
+      expect(badges.hasNewReplies.has('101')).toBe(true);
     }));
 
   it('still backfills unknown reading progress when unseen is not explicitly true and isolates aggregate unseen state across account scopes', async () => {
@@ -2626,7 +2628,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
             page1Batches,
             allBatches: batchRequests,
             state: reading.state(),
-            visited: selectDiscourseVisited(reading.state())
+            badges: selectDiscourseVisited(reading.state())
           };
         }
       );
@@ -2643,7 +2645,8 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
     expect(authed.allRequests.filter((url) => url.startsWith('linux.do'))).toHaveLength(3);
     expect(authed.state['602']).toMatchObject(visitedTopic(7, 12));
     expect(readingResumeAnchor(authed.state['602'])).toEqual({ floor: 8 });
-    expect(authed.visited['602']).toEqual({ visited: true, hasNewReplies: true });
+    expect(authed.badges.visited.has('602')).toBe(true);
+    expect(authed.badges.hasNewReplies.has('602')).toBe(true);
     expect(authed.state['603']).toBeUndefined();
 
     const confirmed = await runScenario(true, 7);

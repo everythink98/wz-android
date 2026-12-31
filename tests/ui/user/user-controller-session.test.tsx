@@ -4,7 +4,8 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { actStart, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
 import { QueryObserver } from '@tanstack/react-query';
-import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { appQueryClient } from '@/platform/query/serverState';
+import { userQueryKeys } from '@/forum/userActivity';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 import { useUserController } from '@/features/user/useUserController';
@@ -45,7 +46,7 @@ function nodeSeekMember(username: string): UserReference {
 }
 
 function nodeSeekProfileKey(id: string) {
-  return forumQueryKeys.user(queryPlan('nodeseek', 'user-profile', 'authenticated:0'), id);
+  return userQueryKeys.profile(queryPlan('nodeseek', 'user-profile', 'authenticated:0'), { id });
 }
 
 function nodeSeekProfile(id: string, username: string) {
@@ -959,7 +960,7 @@ describe('user query controller', () => {
       const loadedActivity = hook.result.current.activity;
       const cachedLanes = () =>
         (['topics', 'replies'] as const).map((lane) =>
-          appQueryClient.getQueryData(forumQueryKeys.userLane(profileKey, lane))
+          appQueryClient.getQueryData(userQueryKeys.lane(profileKey, lane))
         );
       const lanes = cachedLanes();
       for (const data of lanes) expect(data).toMatchObject({ pages: [expect.anything(), expect.anything()] });
@@ -1022,7 +1023,7 @@ describe('user query controller', () => {
           await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
           await waitFor(() => expect(hook.result.current.userError?.message).toBe('上次刷新失败'));
         }
-        const laneKey = forumQueryKeys.userLane(profileKey, 'topics');
+        const laneKey = userQueryKeys.lane(profileKey, 'topics');
         const loaded = appQueryClient.getQueryData(laneKey);
         expect(loaded).toBeDefined();
         const { pending: refreshing } = await actStart(() => hook.result.current.refreshUser());

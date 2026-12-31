@@ -4,7 +4,7 @@ import { useCallback, useContext, useEffect, useRef, useState, type ComponentPro
 import { AppDialog } from '@/ui/controls/appDialog';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import { NavigationRouteContext, usePreventRemove, type NavigationAction } from '@react-navigation/native';
-import { focusManager, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
+import { focusManager, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { isRecord } from '@/domain/shared/record';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
@@ -32,6 +32,7 @@ import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
 import { confirmUploadRetry } from '@/ui/composer/UploadFeedback';
 import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
 import { discourseEmojiQuery } from '@/forum/emojiCatalog';
+import { useEmojiCatalog } from '@/platform/query/emojiCatalog';
 import { MAX_REPLY_IMAGE_UPLOAD_BYTES, normalizeReplyImageAsset } from '@/sources/imageUpload';
 import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
 import { NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE } from '@/sources/nodeImageUploadAccess';
@@ -150,7 +151,7 @@ export function useNotificationConversationReply({
     isDiscourseSource(item.source)
       ? item.source
       : null;
-  const emojiQuery = useQuery(discourseEmojiQuery(discourseEmojiSource, runtime.composer.getDiscourseEmojiUrls));
+  const emojiQuery = useEmojiCatalog(discourseEmojiQuery(discourseEmojiSource, runtime.composer.getDiscourseEmojiUrls));
   const discourseEmojiUrls = (discourseEmojiSource && emojiQuery.data) ?? EMPTY_DISCOURSE_EMOJI_URLS;
   useEffect(() => {
     if (canAccessSource) return;

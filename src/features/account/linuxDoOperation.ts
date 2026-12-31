@@ -1,7 +1,7 @@
 import type { LinuxDoReadingRecovery } from '@/domain/session/sessionContracts';
 import type { AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
 import type { QueryClient } from '@tanstack/react-query';
-import { useState, useSyncExternalStore } from 'react';
+import { useCallback, useState, useSyncExternalStore } from 'react';
 import type { startCloudflareEgressProbe } from './cloudflareEgressDiagnostics';
 import type { LinuxDoLoginPage } from './linuxDoLoginInitialization';
 import { createLinuxDoCloseHandoff } from './linuxDoCloseHandoff';
@@ -319,5 +319,14 @@ export function createLinuxDoOperation(client: QueryClient) {
 
 export function useLinuxDoOperation(client: QueryClient) {
   const [operation] = useState(() => createLinuxDoOperation(client));
-  return { operation, ...useSyncExternalStore(operation.subscribe, operation.snapshot) };
+  const view = useSyncExternalStore(operation.subscribe, operation.snapshot);
+  const { openingGeneration } = view.recoveryPanel;
+  const { key } = view.browser;
+  // An opening survives refresh and cookie handoff. Page commands belong to the displayed document only.
+  const ownsOpening = useCallback(
+    () => openingGeneration !== undefined && operation.panel.openingGeneration === openingGeneration,
+    [openingGeneration, operation]
+  );
+  const ownsPage = useCallback(() => ownsOpening() && operation.key === key, [key, operation, ownsOpening]);
+  return { operation, ...view, ownsOpening, ownsPage };
 }

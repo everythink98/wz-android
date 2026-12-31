@@ -1,19 +1,21 @@
 # 阅坛全项目架构清理与验收记录
 
-**当前进度**　2027-01-01。本轮起点为本地提交 `1b30a1e6`。前 14 个阶段保存在 `31b85652`，随后两批改动保存在 `16468772`。以下结果只对应各自的构建和环境。缺陷及现场证据以[未决清单](code-cleanup-map.md)为准。
+**当前进度**　2027-01-01。本轮从 `4aaea0c2` 继续，前一轮起点为 `1b30a1e6`。前 14 个阶段保存在 `31b85652`，随后两批改动保存在 `16468772`。以下结果只对应各自的构建和环境。缺陷及现场证据以[未决清单](code-cleanup-map.md)为准。
 
 ## 2027-01-01　定位、账号和依赖
 
 | 需求变化 | 应修改的入口 | 已经删除的重复职责与保留条件 |
 | --- | --- | --- |
-| 按指定作者筛选回复 | [筛选命令](../src/features/topic/useTopicSessionController.ts)、选择界面和回复匹配规则 | 路由和手动跳转都由[定位命令](../src/features/topic/useTopicLocationRequest.ts)决定何时解除筛选。改条件立即结束旧定位，输入后又清空也有效。[视口](../src/features/topic/useTopicListViewport.ts)保留手势、测量和原生校正顺序，不能改筛选。[行模型](../src/features/topic/useTopicListRows.ts)持有显示顺序与间距。 |
-| 积分授权返回时只允许发起页继续验证 | [积分业务条件](../src/features/account/useLinuxDoCreditAuthController.ts)和对应行为用例 | [面板协调器](../src/domain/session/authSurfaceCoordinator.ts)核对发起时的票据，关闭、清理、账号核对与交接不能临时认领后来打开的同类面板。硬件返回仍选择当前面板。会话和网页准备各自保留提交前复核。账号入口仍承担装配，新增判断用于处理无身份回执和旧回调。 |
-| 调整首页已读、未读与收藏 | [卡片状态](../src/forum/useTopicListItemStates.ts)和[首页筛选](../src/features/feed/useFeedController.ts) | 删除从应用根节点另传一份历史和收藏的路径，以及筛选单独订阅的站点已读查询。仅筛选需要时订阅卡片共用索引，普通卡片只更新自己的状态。 |
+| 按指定作者筛选回复 | [定位与筛选命令](../src/features/topic/useTopicLocationRequest.ts)、选择界面和回复匹配规则 | 显式跳楼清筛选，隐式续读只在目标可展示时接纳所在窗口，缺失楼层先取实际继任楼。改筛选当场取消未完成的操作。[列表](../src/features/topic/components/TopicContentList.tsx)拥有阅读会话，只在用户主动跳转时通知会话，布局校正不能改变筛选或产生阅读记录。 |
+| 授权返回时只允许发起页继续验证 | [面板协调器](../src/domain/session/authSurfaceCoordinator.ts)、[登录状态机](../src/domain/session/customLoginMachine.ts)和[积分业务条件](../src/features/account/useLinuxDoCreditAuthController.ts) | 同一轮关闭跟随面板票据，网页操作跟随具体文档，重新登录的判断还要区分最初账号、最近核对的账号和本人刚同意的对象。仅账号宿主设置受管网页会话，其他组件通过钩子读取。 |
+| 从新入口打开已知 UID 的资料页 | [用户查询](../src/forum/userActivity.ts)和[资料读取](../src/sources/linuxdo/account.ts) | 用户查询自行构造身份键，通用查询层不再依赖资料身份。个人页和账号概览共用失效决定。发生冲突时一并取消同身份的刷新和两栏动态，保留原请求的错误与验证入口。 |
+| 调整首页已读、未读与收藏 | [卡片状态](../src/forum/useTopicListItemStates.ts)和[首页筛选](../src/features/feed/useFeedController.ts) | 卡片和筛选使用同一份阅读状态。收藏只观察收藏，已读与未读不受新回复角标干扰。刷新期间保留原可见行，按提交后列表中的帖子身份恢复，筛掉的锚点不再滚动。 |
+| 调整表情读取或失败重试 | [目录](../src/forum/emojiCatalog.ts)和[订阅](../src/platform/query/emojiCatalog.ts) | 目录只保存成功值。标题与详情共用的订阅请求单独保存尝试结果，更新失败不能使另一调用已提交的目录失效。停用站点一并撤回。 |
 | 改一条视频缓存规则 | [应用媒体源](../modules/forum-platform/android/src/main/java/com/wz/reader/media/ForumVideoSources.kt)的 `ResponseCacheSink` | 播放器不再维护另一张网络客户端表。取流按原网络代次查现有客户端，过期后不得借新线路联网。HLS 清单和密钥、DASH 清单直接走上游。沿用原缓存实例、变体键和容量。应用模块直接声明播放器已有的三个 Media3 编译依赖，播放器不依赖应用。 |
 
 **维护成本对照**　用真实应用运行时和组件模拟三次历史写入，新增两条、重复访问一条。默认筛选首页的更新从 2 次降至 0 次，消息与设置订阅者保持 0 次。账号宿主仍提交 3 次，已打开的 NodeSeek 验证网页从更新 3 次降至 0 次，没有重新挂载。这里只测组件更新，不能据此推断设备帧率。
 
-**关注列表**　初始化只保留折叠行的键和已证明的编号关联。每页在同一读事务内核对本连接写入与其他连接的提交，版本不符就重算。写事务回滚不能发布新索引。[本机数据测试](../src/platform/storage/readerDataStore.test.ts)覆盖重排、导入、回滚和旧行操作。主机 SQLite 在 1,500 条关注、每页 50 条时，有一个或全部是数字键的样本，完整翻页从返回 46,529 行降至 1,559 行。纯名称对照从 1,529 行变为 1,559 行，增加的是每页一个版本值。这些是返回行数，不表示底层扫描次数。
+**关注列表**　初始化只保留折叠行的键和已证明的编号关联。每页在同一读事务内核对本连接写入与其他连接的提交，版本不符就重算。写事务回滚不能发布新索引。[本机数据测试](../src/platform/storage/readerDataStore.test.ts)覆盖重排、导入、回滚和旧行操作。主机 SQLite 在 1,500 条关注、每页 50 条时，有一个或全部是数字键的样本，完整翻页从返回 46,529 行降至 1,559 行。纯名称对照从 1,529 行变为 1,559 行，增加的是每页一个版本值。这些是返回行数，不表示底层扫描次数。本轮再核对浏览后翻页。提交时只抵扣同一连接上已知的无关直接写入，外部提交、回滚和未知写入仍触发重算。1,500 条关注的受控样本再读一页从 1,552 行降至 52 行以内，含一行版本值。
 
 **补丁维护**　22 个包仍有现用约束。按补丁自身的加减行计，三项改动合计从 3,653 行减至 1,928 行。全部补丁从 187 个文件、8,698 行变为 173 个文件、6,973 行。对照见下，其他包在[原有表格](#按阶段核对专项和补丁)逐项列出撤除条件。
 
@@ -29,6 +31,7 @@
 | 滑动预览，松手后保存图片 | [翻页](../src/ui/media/usePreviewPager.ts)根据页码分配三个槽位。手指能提前移动窗口，保存仍用已选页，阅读计时要等[原图显示](../src/ui/media/previewLoad.ts)。修改重试规则时在请求结束处检查超时、换图和迟到回调。离线包的 `image-preview` 场景能核对槽位复用和回滑后的画面。 |
 | 调整评论查找和主楼末尾的操作 | [查找框](../src/features/topic/components/TopicReplySearch.tsx)负责焦点和键盘测量，失效的结果不能滚动列表。[主楼末尾](../src/features/topic/components/TopicPostlude.tsx)用实际渲染内容决定是否占一行。增删操作时一起验空主楼、楼层跳转和原文选择。 |
 | 调整投票表单或插图回填 | [NodeSeek 投票面板](../src/ui/composer/NodeSeekPollPanel.tsx)负责初值和输入，保存时交给编辑器写入文档。[上传](../src/ui/composer/editorRuntimeUploads.ts)根据[当前编辑区](../src/ui/composer/editorRuntimePanes.ts)的占位判断是否忙碌。换文档后拒收旧结果，选区被修改时保留用户新输入。离线包的 `edit-upload` 场景覆盖富文本、源码与撤销。 |
+| 调整代码样例与图表识别 | [编辑器](../src/ui/composer/markdownComposerEditors.ts)只从 Markdown 已识别的代码块中选取闭合图表。论坛扩展识别跳过行内代码。复验应改动其他段落并保存重开，核对未修改内容的结构。 |
 
 ## 账号和读取的维护入口
 

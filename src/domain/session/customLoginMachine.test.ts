@@ -81,10 +81,12 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
     expect(evaluateLoginOutcome(createUnknownAuthBaseline('nodeseek'), receipt, current).kind).toBe(
       'choose-current-account'
     );
-    expect(evaluateLoginOutcome(previous, { ...receipt, userId: '8' }, current, '7')).toMatchObject({
-      confirmed: false,
-      reason: 'credential-receipt-mismatch'
-    });
+    expect(evaluateLoginOutcome(previous, { ...receipt, userId: '8' }, current, { approvedUserId: '7' })).toMatchObject(
+      {
+        confirmed: false,
+        reason: 'credential-receipt-mismatch'
+      }
+    );
   });
 
   it('rejects a Yaohuo receipt for a different account from either trusted baseline', () => {

@@ -37,8 +37,8 @@ export function getTopicListItemStateFromIndex(index: TopicListItemStateIndex, t
   return {
     favorite: Object.hasOwn(index.favorites, key),
     listDensity: index.listDensity,
-    read: isTopicVisited(index.history, topic, index.reading),
-    ...(topic.source === 'linuxdo' && !topic.isPrivateMessage && index.reading?.[topic.id]?.hasNewReplies
+    read: isTopicVisited(index.history, topic, index.reading?.visited),
+    ...(topic.source === 'linuxdo' && !topic.isPrivateMessage && index.reading?.hasNewReplies.has(topic.id)
       ? { hasNewReplies: true }
       : {})
   };
@@ -90,7 +90,13 @@ export function createTopicListItemStateStore(initial: TopicListItemStateIndex) 
       };
     },
     setIndex(next: TopicListItemStateIndex) {
-      if (next === index) return;
+      if (
+        next.history === index.history &&
+        next.favorites === index.favorites &&
+        next.listDensity === index.listDensity &&
+        next.reading === index.reading
+      )
+        return;
       index = next;
       listeners.notify();
     }
@@ -107,9 +113,9 @@ export function selectTopicListItemState(source: TopicListItemStateSource, topic
   return { getSnapshot: () => snapshot, subscribe: () => () => undefined };
 }
 
-export function isTopicVisited(history: ReaderMembership['history'], topic: Topic, reading?: DiscourseVisitedState) {
+export function isTopicVisited(history: ReaderMembership['history'], topic: Topic, visited?: ReadonlySet<string>) {
   return (
     Object.hasOwn(history, topicKey(topic)) ||
-    (topic.source === 'linuxdo' && !topic.isPrivateMessage && Boolean(reading?.[topic.id]?.visited))
+    (topic.source === 'linuxdo' && !topic.isPrivateMessage && !!visited?.has(topic.id))
   );
 }

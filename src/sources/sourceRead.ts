@@ -202,7 +202,7 @@ export function getReply({
 }
 
 type UserRequest = ReadRequest & { source: Source };
-export type UserDetailsRequest = UserRequest & { id: string; username?: string };
+export type UserDetailsRequest = UserRequest & { id: string; username?: string; linuxDoUserId?: number | null };
 export type UserActivityRequest = UserRequest & {
   profile: UserDetails;
   cursor?: string | null;
@@ -221,6 +221,7 @@ export async function getUserDetails(options: UserDetailsRequest & SiteReadAcces
   if (source === 'linuxdo')
     return (await loadLinuxDoAccount()).getLinuxDoUserDetails(id, username || id, {
       ...request,
+      linuxDoUserId: options.linuxDoUserId,
       linuxDoAccess: options.discourseAuth
     });
   if (source === 'nodeseek')

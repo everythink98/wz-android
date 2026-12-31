@@ -73,7 +73,7 @@ import { QueryTestWrapper } from '../QueryTestWrapper';
 import { fireEvent, render, pressLabels, pressTexts } from '../render';
 import { linuxDoConnectHtml } from '../../fixtures/linuxDoConnectEvidence';
 import { linuxDoListResponse, jsonResponse, jsonTextResponse } from '../../helpers/jsonResponse';
-import { webViewMessage } from '../../helpers/nativeEvents';
+import { capturePress, webViewMessage } from '../../helpers/nativeEvents';
 import { expectNoCalls } from '../checks';
 import { testForumUser } from '../../helpers/topicFixtures';
 
@@ -1314,12 +1314,15 @@ describe('LDC website authorization', () => {
       expect(view.getByText('LDC 页面准备失败，请刷新重试。')).toBeTruthy();
       expect(view.queryByTestId('login-webview')).toBeNull();
       expect(view.getByLabelText('刷新页面').props.accessibilityState.disabled).toBe(false);
+      const dismiss = capturePress(view.getByLabelText('关闭'));
       await pressLabels(view, '刷新页面');
       const browser = loginPage(view);
       await fireEvent(browser, 'error', { nativeEvent: { description: '网络不可用' } });
       expect(view.getByText('LDC 页面加载失败：网络不可用')).toBeTruthy();
       expect(fetcher).not.toHaveBeenCalled();
       expect(runtime().read.accountSessionViewModels.linuxdo.currentUser?.username).toBe('alice');
+      await act(async () => dismiss());
+      expect(view.queryByText('连接 LDC')).toBeNull();
     } finally {
       barrier.mockReset();
       if (defaultBarrier) barrier.mockImplementation(defaultBarrier);
@@ -6798,6 +6801,30 @@ it.each(['existing', 'automatic', 'initialized', 'failed-init', 'switched', 'mis
   }
 );
 
+it.each(['主站验证', '检测并继续', '刷新页面'])(
+  'ignores a late %s tap from reading verification after the account page takes over',
+  async (label) => {
+    jest.useFakeTimers();
+    const fetcher = jest.fn(async () => accountIdentityFixture('linuxdo').response());
+    const { view, runtime, openWebsite } = await renderLinuxDoVerification('more', false, { fetcher });
+    const resume = jest.fn(async () => 'completed' as const);
+    await openReadingVerification(runtime, ['topic', 'previous'], resume);
+    const tap = capturePress(view.getByLabelText(label));
+    await act(async () => {
+      await openWebsite();
+      tap();
+    });
+    await advanceAccountTime(450);
+    expect(resume).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(loginPage(view).props.source.uri).toBe('https://cdk.linux.do/');
+    expect(mockWebViewLoads).toHaveLength(2);
+    await pressTexts(view, '检测并继续');
+    await waitFor(() => expect(runtime().hosts.linuxDoVerificationVisible).toBe(false));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  }
+);
+
 it.each([true, false])(
   'switches verification entry without reopening completed reads (DoH=%s)',
   async (encryptedDns) => {
@@ -7618,6 +7645,25 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
     expect(view.queryByTestId('login-webview')).toBeNull();
     expect(view.getByText(/本次未发起 NodeSeek Connect/)).toBeTruthy();
   }
+
+  it.each(['button', 'back'])('accepts a pending NodeImage %s dismissal only for that opening', async (source) => {
+    const { view, runtime, fetcher } = await renderNodeImageHost();
+    const identity = Promise.withResolvers<Response>();
+    fetcher.mockReturnValueOnce(identity.promise);
+    await startNodeImage(runtime);
+    const dismiss =
+      source === 'button'
+        ? capturePress(view.getByLabelText('关闭'))
+        : view.container.queryAll(({ props }) => typeof props.onRequestClose === 'function')[0].props.onRequestClose;
+    await act(async () => identity.resolve(accountIdentityFixture('nodeseek').response()));
+    await view.findByTestId('login-webview');
+    await act(() => dismiss());
+    expect(view.queryByText('NodeImage 授权')).toBeNull();
+    await startNodeImage(runtime);
+    const replacement = await view.findByTestId('login-webview');
+    await act(() => dismiss());
+    expect(loginPage(view)).toBe(replacement);
+  });
 
   it('uses the saved NodeSeek agent for NodeImage authorization', async () => {
     defaultStorageRead.mockImplementation(async (key: string) =>

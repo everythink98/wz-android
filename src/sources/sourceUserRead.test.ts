@@ -377,6 +377,19 @@ describe('source user read', () => {
     expect(sourceDiagnosticSummary(profile)).toMatchObject({ validCount: 0, isParseEmpty: true });
   });
 
+  it('requires a linux.do UID independently of whether the nickname is available', async () => {
+    const fetcher = vi.fn(async (input: string) =>
+      input.endsWith('/summary.json')
+        ? Response.json({ user_summary: { user: { username: 'alice', name: '青禾' } } })
+        : Response.json({ user: { id: 7, username: 'alice' } })
+    );
+    await expect(getUserDetails({ source: 'linuxdo', id: '7', username: 'alice', fetcher })).resolves.toMatchObject({
+      linuxDoUserId: 7,
+      displayName: '青禾'
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
   it.each([false, true])(
     'keeps linux.do stats and the requested account when profile enrichment is unavailable or mismatched (%s)',
     async (unavailable) => {

@@ -107,7 +107,7 @@ function Probe() {
     <View style={{ flex: 1, backgroundColor: 'white', paddingTop: 48 }}>
       <Text style={{ color: 'black', fontSize: 18 }}>阅坛 · 本机网络验证</Text>
       <Text style={{ color: 'black' }}>{status}</Text>
-      <ManagedWebViewSession.Provider value>
+      <ManagedWebViewSession value>
         {current &&
           (current.trial.page === 'parallel' ? [0, 1] : [0]).map((slot) => (
             <AppWebView
@@ -142,7 +142,7 @@ function Probe() {
               }}
             />
           ))}
-      </ManagedWebViewSession.Provider>
+      </ManagedWebViewSession>
     </View>
   );
 }

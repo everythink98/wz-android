@@ -3,7 +3,11 @@ import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
 import { NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
 import { errorMessage } from '@/platform/network/errors';
-import type { AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
+import {
+  isSameAuthTicket,
+  type AuthSurfaceCloseReason,
+  type AuthSurfaceTicket
+} from '@/domain/session/authSurfaceCoordinator';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import {
@@ -776,7 +780,10 @@ export function useNodeImageAuthController({
   const panel = useMemo(
     () => ({
       close: (reason?: AuthSurfaceCloseReason) => {
-        if ('flow' in host && requestIsCurrent(host.flow)) close(reason);
+        // Reconciliation replaces the flow with one carrying its owner. Both belong to this opening.
+        const current = hostRef.current;
+        if ('flow' in host && 'flow' in current && isSameAuthTicket(host.flow.ticket, current.flow.ticket))
+          close(reason);
       },
       document: mountedDocument,
       error: host.phase === 'failed' ? host.error : '',
@@ -787,7 +794,7 @@ export function useNodeImageAuthController({
       visible: surfaceVisible,
       webViewRef
     }),
-    [close, documentCommands, host, mountedDocument, requestIsCurrent, surfaceVisible]
+    [close, documentCommands, host, mountedDocument, surfaceVisible]
   );
   return useMemo(() => ({ key, panel, close, ensureApiKey: ensure }), [close, ensure, key, panel]);
 }

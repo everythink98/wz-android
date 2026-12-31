@@ -1,7 +1,6 @@
 import { useLayoutEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { EMPTY_DISCOURSE_READING_STATE } from '@/domain/forum/discourseReading';
-import { createTopicListItemStateIndex, createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
+import { QueryObserver, useQueryClient } from '@tanstack/react-query';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
 import { discourseVisitedQueryOptions } from '@/platform/query/discourseReading';
 
@@ -10,13 +9,22 @@ export function useTopicListItemStates(
   { favorites, history, settings: { listDensity } }: Pick<ReaderView, 'favorites' | 'history' | 'settings'>,
   scope: string | null | undefined
 ) {
-  const options = useMemo(() => discourseVisitedQueryOptions(scope || null), [scope]);
-  const { data: reading = EMPTY_DISCOURSE_READING_STATE } = useQuery(options);
-  const index = useMemo(
-    () => createTopicListItemStateIndex({ favorites, history, settings: { listDensity }, reading }),
-    [favorites, history, listDensity, reading]
+  const client = useQueryClient();
+  const observer = useMemo(
+    () => new QueryObserver(client, discourseVisitedQueryOptions(scope || null)),
+    [client, scope]
   );
-  const [store] = useState(() => createTopicListItemStateStore(index));
-  useLayoutEffect(() => store.setIndex(index), [index, store]);
+  const [store] = useState(() =>
+    createTopicListItemStateStore({ favorites, history, listDensity, reading: observer.getCurrentResult().data })
+  );
+  // A response publishes its reading facts before delivering the new page.
+  // Do not wait for a parent render to pass those facts on to the list.
+  useLayoutEffect(
+    () => observer.subscribe(({ data }) => store.setIndex({ ...store.getSnapshot(), reading: data })),
+    [observer, store]
+  );
+  useLayoutEffect(() => {
+    store.setIndex({ favorites, history, listDensity, reading: observer.getCurrentResult().data });
+  }, [favorites, history, listDensity, observer, store]);
   return store;
 }

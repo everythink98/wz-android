@@ -440,6 +440,66 @@ describe('notification gateway', () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it.each(['recheck', 'preparation', 'receipt', 'unchanged'] as const)(
+    'keeps the private reply on the route of its first read (switch during %s)',
+    async (phase) => {
+      const route = new AbortController();
+      const admission = vi.fn(async () => route.signal);
+      const methods: string[] = [];
+      const gateway = fetcherGateway(
+        'linuxdo',
+        async (url, init) => {
+          const write = init?.method === 'POST';
+          if (write && phase === 'preparation') route.abort();
+          prepareRequestToSend(init);
+          methods.push(init?.method ?? 'GET');
+          if (methods.length === 1) return new Response('unauthorized', { status: 401 });
+          if (write && phase === 'receipt') route.abort();
+          if (url.endsWith('/t/9.json')) return Response.json(privateReplyTopic(9));
+          return Response.json(write ? {} : { csrf: 'fixture' });
+        },
+        {
+          getReadRouteSignal: admission,
+          requestAccountRecheck: async () => {
+            if (phase === 'recheck') route.abort();
+            return true;
+          }
+        }
+      );
+      const options = { ...writeOptions(0), expectedIdentityKey: 'linuxdo:7' };
+      const result = gateway.replyToConversation(privateMessageItem('linuxdo'), 'fixture', options);
+      const dispatched = phase === 'receipt' || phase === 'unchanged';
+      if (dispatched) await expect(result).resolves.toMatchObject({ kind: 'unconfirmed' });
+      else await expect(result).rejects.toMatchObject({ name: 'RequestCanceledError' });
+      expect(options.dispatchState.mayHaveSent).toBe(dispatched);
+      expect(methods.filter((method) => method === 'POST')).toHaveLength(dispatched ? 1 : 0);
+      if (phase === 'recheck') expect(methods).toEqual(['GET']);
+      expect(admission).toHaveBeenCalledOnce();
+    }
+  );
+
+  it.each([1, 2, 3])('stops unsent NodeSeek mark-all groups when the route changes after POST %i', async (sent) => {
+    const route = new AbortController();
+    const paths: string[] = [];
+    const gateway = fetcherGateway(
+      'nodeseek',
+      async (url, init) => {
+        prepareRequestToSend(init);
+        if (init?.method === 'POST') paths.push(new URL(url).pathname);
+        if (paths.length === sent) route.abort();
+        return Response.json({ success: true });
+      },
+      { getReadRouteSignal: async () => route.signal }
+    );
+    const request = { ...writeOptions(0), expectedIdentityKey: 'nodeseek:7' };
+    const result = gateway.markAllRead('nodeseek', request);
+    if (sent === 3) await expect(result).resolves.toEqual({ confirmed: true });
+    else await expect(result).rejects.toMatchObject({ name: 'RequestCanceledError' });
+    expect(paths).toHaveLength(sent);
+    expect(new Set(paths).size).toBe(sent);
+    expect(request.dispatchState.mayHaveSent).toBe(true);
+  });
+
   it.each(notificationSources)('tracks only the dispatched private-reply POST for %s', async (source) => {
     const dispatchState = { mayHaveSent: false };
     let stopBeforeDispatch = true;

@@ -451,18 +451,20 @@ function createOwnershipChecks(checker, localModule) {
     return value(parts[2])?.literal === 'snapshot';
   }
 
-  function providesManagedSession(node) {
-    if (!ts.isJsxOpeningElement(node) && !ts.isJsxSelfClosingElement(node)) return false;
-    const tag = node.tagName;
-    const context = ts.isPropertyAccessExpression(tag) && tag.name.text === 'Provider' ? tag.expression : tag;
-    const declaration = bindingDeclaration(checker.getSymbolAtLocation(context), checker);
+  // Restrict acquisition of the actual context. Rendering it can take many
+  // equivalent forms (JSX, a local alias, createElement, or a namespace).
+  function importsManagedSession(node) {
+    if (ts.isImportSpecifier(node)) {
+      if (node.isTypeOnly || node.parent.parent.isTypeOnly) return false;
+    } else if (!ts.isPropertyAccessExpression(node) || node.name.text !== 'ManagedWebViewSession') return false;
+    const declaration = bindingDeclaration(checker.getSymbolAtLocation(node.name), checker);
     return (
       declaration?.name?.text === 'ManagedWebViewSession' &&
       declaration.getSourceFile() === localModule(node.getSourceFile().fileName, '@/ui/AppWebView')
     );
   }
 
-  return { readsNativeOrderJournal, writesAccountSnapshot, providesManagedSession };
+  return { readsNativeOrderJournal, writesAccountSnapshot, importsManagedSession };
 }
 
 function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, checker, ownership) {
@@ -534,9 +536,11 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
 
   const checkDialog = createDialogCheck(sourceFile, fromFile, issues, checker);
   let reportedSnapshotWrite = fromFile === 'features/account/useAccountStatusController.ts';
+  let reportedManagedSession = fromFile === 'features/account/AccountHosts.tsx';
   const visit = (node, inJsxKey = false, inJsonStringify = false) => {
     checkDialog(node);
-    if (fromFile !== 'features/account/AccountHosts.tsx' && ownership.providesManagedSession(node)) {
+    if (!reportedManagedSession && ownership.importsManagedSession(node)) {
+      reportedManagedSession = true;
       issues.push(violation('webview-host-owner', `${fromFile} 只有账号宿主可启用受管网页会话`));
     }
     if (!reportedSnapshotWrite && ownership.writesAccountSnapshot(node)) {
@@ -1050,7 +1054,27 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile, checker) {
   return issues;
 }
 
-function staticReadPath(argument, filePath, projectRoot) {
+function staticReadPath(argument, filePath, projectRoot, checker) {
+  if (!argument) return;
+  function localValue(node) {
+    const seen = new Set();
+    node = unwrapProjection(node);
+    while (node && ts.isIdentifier(node)) {
+      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      if (
+        !declaration ||
+        !ts.isVariableDeclaration(declaration) ||
+        !(declaration.parent.flags & ts.NodeFlags.Const) ||
+        declaration.getSourceFile().fileName !== filePath ||
+        seen.has(declaration)
+      )
+        break;
+      seen.add(declaration);
+      node = unwrapProjection(declaration.initializer);
+    }
+    return node;
+  }
+  argument = localValue(argument);
   if (!argument) return;
   let target;
   if (ts.isStringLiteralLike(argument)) {
@@ -1058,7 +1082,9 @@ function staticReadPath(argument, filePath, projectRoot) {
   } else if (ts.isCallExpression(argument) && ts.isPropertyAccessExpression(argument.expression)) {
     const method = argument.expression.name.text;
     if (method !== 'join' && method !== 'resolve') return;
-    const parts = argument.arguments.map((part) => {
+    const parts = argument.arguments.map((value) => {
+      const part = localValue(value);
+      if (!part) return;
       if (ts.isStringLiteralLike(part)) return part.text;
       if (ts.isIdentifier(part) && part.text === '__dirname') return path.dirname(filePath);
     });
@@ -1104,7 +1130,7 @@ function readsOutsideFixtures(sourceFile, projectRoot, checker) {
       const call = node.parent;
       const target =
         ts.isCallExpression(call) && call.expression === node
-          ? staticReadPath(call.arguments[0], sourceFile.fileName, projectRoot)
+          ? staticReadPath(call.arguments[0], sourceFile.fileName, projectRoot, checker)
           : undefined;
       // Colocated storage and file tests also inspect temporary files and run native assets.
       if (

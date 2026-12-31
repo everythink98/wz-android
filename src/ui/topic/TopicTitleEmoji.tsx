@@ -1,15 +1,9 @@
 import { createContext, memo, useContext, type ReactNode } from 'react';
-import { useQuery, useQueryClient, type UseQueryOptions } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
-import type { forumQueryKeys } from '@/platform/query/serverState';
+import { useEmojiCatalog, type EmojiCatalog as EmojiQuery } from '@/platform/query/emojiCatalog';
 import { linuxDoEmojiParts, LinuxDoTitleParts } from '@/ui/text/LinuxDoEmoji';
 
-type EmojiQuery = UseQueryOptions<
-  DiscourseEmojiUrlMap,
-  Error,
-  DiscourseEmojiUrlMap,
-  ReturnType<typeof forumQueryKeys.emojiUrls>
->;
 export const TopicTitleEmojiQueryContext = createContext<EmojiQuery | null>(null);
 
 type TitleProps = { text: string; fontSize: number; renderText?: (text: string) => ReactNode };
@@ -19,7 +13,7 @@ const TitleText = memo(function TitleText({ text, urls, ...props }: TitleProps &
 });
 
 function TitleWithCatalog({ query, ...props }: TitleProps & { query: EmojiQuery }) {
-  const { data } = useQuery(query);
+  const { data } = useEmojiCatalog(query);
   return <TitleText {...props} urls={data} />;
 }
 

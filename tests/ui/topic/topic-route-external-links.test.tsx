@@ -23,6 +23,7 @@ import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { saveImageUriToLibrary } from '@/platform/media/imageSave';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { userQueryKeys } from '@/forum/userActivity';
 import { createReadGateway, type TopicReadGateway } from '@/sources/readGateway';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
@@ -250,7 +251,10 @@ it('drops the cached opening, replies and list entry only after a confirmed Yaoh
   const key = forumQueryKeys.topic(plan, opening.id);
   const replies = forumQueryKeys.replies(key, 'oldest', plan.cacheScope, 'visit');
   const feed = forumQueryKeys.feed(aggregateQueryPlan('feed'));
-  const user = forumQueryKeys.userLane(forumQueryKeys.user(queryPlan('yaohuo', 'user-profile'), owner.id), 'topics');
+  const user = userQueryKeys.lane(
+    userQueryKeys.profile(queryPlan('yaohuo', 'user-profile'), { id: owner.id }),
+    'topics'
+  );
   const other = createTestTopic('nodeseek', opening.id, {});
   appQueryClient.setQueryData(replies, { pages: [{ items: [], position: { kind: 'start' } }] });
   appQueryClient.setQueryData(feed, { pages: [{ items: [other, opening] }], pageParams: [1] });

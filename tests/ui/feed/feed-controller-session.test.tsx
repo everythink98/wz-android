@@ -1501,6 +1501,47 @@ describe('Feed controller sessions', () => {
     expect(session.current).toMatchObject({ feedBusy: false, feedOutcomeKind: 'empty' });
   });
 
+  it('keeps filtered rows stable for unrelated card changes (FEED-02, FEED-03)', async () => {
+    const readerData = readerDataWithEnabledSources(['linuxdo']);
+    const rows = Array.from({ length: 30 }, (_, index) => feedTopic('linuxdo', String(index + 1), 'post'));
+    readerData.favorites[topicKey(rows[0]!)] = { topic: rows[0]!, savedAt: rows[0]!.createdAt };
+    const reading = createDiscourseReadingRuntime({
+      queryClient: appQueryClient,
+      scope: () => 'reader',
+      send: async () => undefined,
+      onVerificationRequired: () => undefined
+    });
+    const getFeed = mockGetFeed(async () => feedPage(rows));
+    const session = await mountFeedRuntime({ readerData, readGateway: { ...feedGateway({ getFeed }), reading } });
+    const markRead = async (highestPostNumber: number) => {
+      await act(() =>
+        reading.observe([{ topicId: '10', lastReadPostNumber: 1, highestPostNumber }], reading.startRequest())
+      );
+      await session.rerender();
+    };
+    try {
+      await session.waitForItems(...rows);
+      await act(() => session.current.setReadingFilter('favorite'));
+      const favorites = session.current.shownFeedItems;
+      expect(favorites).toEqual([rows[0]]);
+      await markRead(1);
+      expect(session.current.shownFeedItems).toBe(favorites);
+      await act(() => session.current.setReadingFilter('read'));
+      const read = session.current.shownFeedItems;
+      expect(read).toEqual([rows[9]]);
+      await markRead(2);
+      expect(session.current.shownFeedItems).toBe(read);
+      await session.update({
+        readerData: { ...readerData, favorites: {}, settings: { ...readerData.settings, listDensity: 'loose' } }
+      });
+      expect(session.current.shownFeedItems).toBe(read);
+      expect(getFeed).toHaveBeenCalledTimes(1);
+    } finally {
+      await session.unmount();
+      reading.dispose();
+    }
+  });
+
   it.each(casePairs(['focus', 'source'], ['loadFeed', 'refreshFeed']))(
     'ignores a queued viewport read after the %s changes (%s)',
     async (change, read) => {

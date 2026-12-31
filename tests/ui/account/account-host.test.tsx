@@ -70,22 +70,22 @@ function nodeSeekLoginProps() {
 it('uses the same forum transport for the NodeSeek recovery page and the original login form', async () => {
   const { props } = nodeSeekLoginProps();
   const view = await render(
-    <ManagedWebViewSession.Provider value={true}>
+    <ManagedWebViewSession value={true}>
       <NodeSeekLoginHost {...props} />
-    </ManagedWebViewSession.Provider>
+    </ManagedWebViewSession>
   );
   expect(nodeImageWebViewProps.androidAppRequestOrigin).toBe('https://www.nodeseek.com');
   expect(nodeImageWebViewProps.androidAppRequestMode).toBe('document');
   await view.rerender(
-    <ManagedWebViewSession.Provider value={true}>
+    <ManagedWebViewSession value={true}>
       <NodeSeekLoginHost {...props} loginFormMode />
-    </ManagedWebViewSession.Provider>
+    </ManagedWebViewSession>
   );
   expect(nodeImageWebViewProps.androidAppRequestOrigin).toBe('https://www.nodeseek.com');
   await view.rerender(
-    <ManagedWebViewSession.Provider value={false}>
+    <ManagedWebViewSession value={false}>
       <NodeSeekLoginHost {...props} loginFormMode />
-    </ManagedWebViewSession.Provider>
+    </ManagedWebViewSession>
   );
   expect(nodeImageWebViewProps.androidAppRequestOrigin).toBeUndefined();
   expect(nodeImageWebViewProps.androidAppRequestMode).toBeUndefined();

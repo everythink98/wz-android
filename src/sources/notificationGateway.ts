@@ -148,6 +148,10 @@ type NotificationWriteRequest = {
   dispatchState: RequestDispatchState;
 };
 
+function isReadRequest(init?: RequestInit) {
+  return /^(GET|HEAD)$/i.test(init?.method ?? 'GET');
+}
+
 function trackNotificationWrite(
   access: NotificationAdapterAccess,
   dispatchState: RequestDispatchState
@@ -155,7 +159,7 @@ function trackNotificationWrite(
   const write = withRequestBeforeSend(access.fetcher, () => assertNotAborted(access.signal), dispatchState);
   return {
     ...access,
-    fetcher: (url, init) => (/^(GET|HEAD)$/i.test(init?.method ?? 'GET') ? access.fetcher : write)(url, init)
+    fetcher: (url, init) => (isReadRequest(init) ? access.fetcher : write)(url, init)
   };
 }
 
@@ -218,28 +222,30 @@ export function createNotificationGateway({
     const { signal, expectedIdentityKey, expectedSessionEpoch } = request;
     const receiptMethod =
       operation === 'notification-reply' ? 'POST' : operation === 'notification-policy' ? 'PUT' : undefined;
-    const receiptDispatch = receiptMethod && 'dispatchState' in request ? request.dispatchState : undefined;
+    const dispatch = 'dispatchState' in request ? request.dispatchState : undefined;
+    const receiptDispatch = receiptMethod ? dispatch : undefined;
     const trace = beginDiagnosticTrace('source', operation, { source, parentTraceId: parentTrace?.traceId });
     const read = notificationAccess[operation] === 'read';
-    const route = read && getReadRouteSignal ? captureReadRoute(getReadRouteSignal) : undefined;
+    const route = captureReadRoute(getReadRouteSignal);
     const requestEpoch = read ? (expectedSessionEpoch ?? requestSessionEpoch(source)) : expectedSessionEpoch;
     const accessAllowed = read ? privateAccessAllowed : privateWriteAllowed;
     let identityKey = expectedIdentityKey;
-    const accessError = () => {
+    const accessError = (phase: 'request' | 'result') => {
       assertNotAborted(signal);
-      if (route?.signal?.aborted) return new RequestCanceledError();
+      if (route.signal?.aborted && (phase === 'request' || !dispatch?.mayHaveSent)) return new RequestCanceledError();
       if (!sourceAllowed(source))
         return Object.assign(new Error('内容源已停用'), { reason: 'source-disabled', source });
       if (requestSessionEpoch(source) !== requestEpoch || (identityKey && !accessAllowed(source, identityKey)))
         return staleNotificationAccess(source);
     };
-    const assertCurrent = (failure?: unknown) => {
-      const error = accessError();
+    const checkAccess = (phase: 'request' | 'result', failure?: unknown) => {
+      const error = accessError(phase);
       if (!error) return;
       // Retain only the rejection verdict, never the previous account's message.
       if (receiptDispatch?.mayHaveSent && isWriteRejected(failure)) Object.assign(error, { serverRejected: true });
       throw error;
     };
+    const assertCurrent = () => checkAccess('request');
     try {
       if (requestEpoch === undefined || (!read && !expectedIdentityKey)) throw staleNotificationAccess(source);
       assertCurrent();
@@ -253,8 +259,8 @@ export function createNotificationGateway({
         try {
           return await authenticatedTransport(input, init);
         } catch (error) {
-          if (forumSessionFailure(error) !== 'http-401' || accessError()) throw error;
-          if (await accountRecheck.canResume(init?.method, init?.signal ?? signal, route?.signal)) {
+          if (forumSessionFailure(error) !== 'http-401' || accessError('request')) throw error;
+          if (await accountRecheck.canResume(init?.method, init?.signal ?? signal, route.signal)) {
             assertCurrent();
             return authenticatedTransport(input, init);
           }
@@ -266,18 +272,21 @@ export function createNotificationGateway({
         withRequestBeforeSend(source === 'linuxdo' ? linuxDoTransport : authenticatedTransport, assertCurrent)
       );
       const fetcher: Fetcher = async (input, init) => {
-        const ready = route?.bindRoute();
+        // A private write can start with several reads. A route change must
+        // retire those reads before dispatch, without discarding a sent receipt.
+        const ready = route.bindRoute();
         if (ready) await withAbortableTimeout(ready, { signal: init?.signal ?? signal });
         const response = await transport(input, init);
         // Keep the original delivery receipt even when the session closes while the write is in flight.
-        if (!receiptDispatch?.mayHaveSent || init?.method !== receiptMethod) assertCurrent();
+        if (!receiptDispatch?.mayHaveSent || init?.method !== receiptMethod)
+          checkAccess(isReadRequest(init) ? 'request' : 'result');
         return response;
       };
       let result: T;
       try {
         result = await run({ ...access, fetcher, ...(signal ? { signal } : {}) }, adapters[source], assertCurrent);
       } catch (error) {
-        assertCurrent(error);
+        checkAccess('result', error);
         if (!accountRecheck.requested) {
           reportForumSessionFailure(
             forumSessionFailure(error),
@@ -288,7 +297,7 @@ export function createNotificationGateway({
         }
         throw error;
       }
-      if (!receiptDispatch?.mayHaveSent) assertCurrent();
+      if (!receiptDispatch?.mayHaveSent) checkAccess('result');
 
       const summary = sourceDiagnosticSummary(result);
       const fields = summarize(result);

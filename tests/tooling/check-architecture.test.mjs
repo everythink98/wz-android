@@ -205,11 +205,18 @@ test('bootstrap files enforce the same WebView host, network and process state p
 
 test('only the account host can opt a WebView into the managed session', () => {
   const provider =
-    "import { ManagedWebViewSession as Scope } from '@/ui/AppWebView'; export const View = () => <Scope.Provider value />;";
+    "import { ManagedWebViewSession as Scope } from '@/ui/AppWebView'; export const View = () => <Scope value />;";
   const issues = architectureIssues({
-    'ui/AppWebView.tsx': 'export const ManagedWebViewSession = createContext(false);',
+    'ui/AppWebView.tsx':
+      'const Session = createContext(false); export const ManagedWebViewSession = Session.Provider; export const useManagedWebViewSession = () => useContext(Session);',
+    'features/account/Reader.tsx':
+      "import { useManagedWebViewSession } from '@/ui/AppWebView'; const Reader = () => useManagedWebViewSession();",
     'features/account/AccountHosts.tsx': provider,
     'features/account/Child.tsx': provider,
+    'features/account/Alias.tsx':
+      "import { ManagedWebViewSession as Scope } from '@/ui/AppWebView'; const Session = Scope; const child = <Session value />;",
+    'features/account/Factory.tsx':
+      "import * as shared from '@/ui/AppWebView'; createElement(shared.ManagedWebViewSession, { value: true });",
     'features/account/Mock.test.tsx': provider,
     'features/account/Local.tsx':
       'const ManagedWebViewSession = createContext(false); const child = <ManagedWebViewSession value />;',
@@ -217,7 +224,9 @@ test('only the account host can opt a WebView into the managed session', () => {
       "import * as Shared from '../AppWebView'; const child = <Shared.ManagedWebViewSession value />;"
   });
   assert.deepEqual(ruleFiles(issues, 'webview-host-owner'), [
+    'features/account/Alias.tsx',
     'features/account/Child.tsx',
+    'features/account/Factory.tsx',
     'ui/composer/StructuredReplyComposer.tsx'
   ]);
 });
@@ -791,6 +800,8 @@ test('allows data fixtures in behavior tests without allowing production source 
   const issues = projectIssues({
     'tests/tooling/source.test.ts': source,
     'src/app/source.test.ts': source,
+    'src/app/path.test.ts':
+      "import { readFileSync } from 'node:fs'; import path from 'node:path'; const target = path.join(__dirname, 'Root.tsx'); readFileSync(target);",
     'src/platform/state.test.ts': "import { readFileSync } from 'node:fs'; readFileSync(dbPath);",
     'src/platform/bridge.test.ts':
       "import * as fs from 'node:fs'; runInNewContext(fs.readFileSync('modules/platform/assets/bridge.js', 'utf8'));",
@@ -811,6 +822,7 @@ test('allows data fixtures in behavior tests without allowing production source 
       "import { readFile as read } from 'node:fs/promises'; read('tests/fixtures/../../src/app/AppRoutes.tsx');"
   });
   assert.deepEqual(ruleFiles(issues, 'behavior-test-source-read'), [
+    'src/app/path.test.ts',
     'src/app/source.test.ts',
     'src/features/folder.test.tsx',
     'tests/integration/direct.test.ts',

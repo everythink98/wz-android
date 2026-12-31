@@ -43,7 +43,7 @@ import { GapCursor } from '@tiptap/pm/gapcursor';
 import { createParagraphNear } from '@tiptap/pm/commands';
 import { DecorationSet, Decoration } from '@tiptap/pm/view';
 import { createPendingNodeSeekPollNode } from './editorPendingPolls';
-import { markdownBlockStart } from './markdownBlockStart';
+import { markdownBlockStart, readBlockStart } from './markdownBlockStart';
 import { type EditorRuntimeDocument, createEditorRuntimeDocument } from './editorRuntimeDocument';
 import { Paragraph } from '@tiptap/extension-paragraph';
 import { Link } from '@tiptap/extension-link';
@@ -545,9 +545,6 @@ function privateBlockFromStart(source: string, tokens: MarkdownToken[]): Private
     const lineEnd = source.indexOf('\n');
     const closeAt = source.indexOf('\n:::', lineEnd < 0 ? 3 : lineEnd);
     if (closeAt >= 0) return { kind: 'private-block', raw: source.slice(0, closeAt + 4) };
-  } else if (first === '`') {
-    const fenced = /^```(mermaid|chart|graphviz)\b[^\n]*\n[\s\S]*?\n```(?=\n|$)/i.exec(source);
-    if (fenced) return { kind: fenced[1]!.toLowerCase(), raw: fenced[0] };
   } else if (first === '<') {
     const toc = /^<!-- toc -->/i.exec(source);
     if (toc) return { kind: 'toc', raw: toc[0] };
@@ -557,7 +554,7 @@ function privateBlockFromStart(source: string, tokens: MarkdownToken[]): Private
 
 // Known markers may interrupt a paragraph. Unknown tags must occupy their own line.
 const privateBlockStart = markdownBlockStart(
-  /\[(?:poll|details|spoiler|math|wrap=|toc\])|\$\$|:::|```(?:mermaid|chart|graphviz)|<!-- toc -->|^\[(?!date=)[a-z][^\]\n]*\](?:\n|$)/im
+  /\[(?:poll|details|spoiler|math|wrap=|toc\])|\$\$|:::|<!-- toc -->|^\[(?!date=)[a-z][^\]\n]*\](?:\n|$)/im
 );
 
 function privateBlockPresentation(kind: string, raw: string) {
@@ -863,20 +860,36 @@ function plainParagraphText(blocks: JSONContent[]) {
   return paragraphs.join('\n\n');
 }
 
-function codeDelimiter(text: string, minimum: number) {
-  let width = minimum;
-  for (const run of text.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1);
-  return '`'.repeat(width);
+const diagramLanguage = /^(mermaid|chart|graphviz)(?=[ \t]|$)/i;
+
+// Only Marked's block tokens can be diagrams. An inline example must never interrupt a paragraph.
+function diagramBlock(token: MarkdownToken) {
+  const kind = diagramLanguage.exec(token.lang ?? '')?.[1]?.toLowerCase();
+  if (!kind || !token.raw) return;
+  const raw = token.raw.replace(/\n$/, '');
+  const open = /^ {0,3}(`{3,})/.exec(raw);
+  if (!open) return;
+  // Marked also emits a code token when the closing fence is missing.
+  const close = /\n {0,3}(`{3,})[ \t]*$/.exec(raw);
+  if (close?.[1]?.startsWith(open[1]!)) return { kind, raw };
 }
 
 export function markdownCodeBlock(text: string, language = '') {
-  const fence = codeDelimiter(text, 3);
+  // A diagram card writes its own raw source. Editable examples must stay ordinary code when reopened.
+  const tilde = diagramLanguage.test(language) || language.includes('`');
+  let width = 3;
+  for (const run of text.matchAll(tilde ? /~+/g : /`+/g)) width = Math.max(width, run[0].length + 1);
+  const fence = (tilde ? '~' : '`').repeat(width);
   return fence + language + '\n' + text + '\n' + fence;
 }
 
 export function markdownCodeSpan(text: string) {
+  // Inline delimiters close only on a run of exactly the same length.
+  const runs = new Set(text.match(/`+/g)?.map((run) => run.length));
   // An extra inner delimiter also prevents Tiptap from moving edge whitespace outside the mark.
-  const fence = codeDelimiter(text, /^\s|\s$/.test(text) ? 2 : 1);
+  let width = /^[\s`]|[\s`]$/.test(text) ? 2 : 1;
+  while (runs.has(width)) width++;
+  const fence = '`'.repeat(width);
   // CommonMark removes one surrounding space unless the entire span is spaces.
   const pad =
     text.startsWith('`') || text.endsWith('`') || (text.startsWith(' ') && text.endsWith(' ') && /[^ ]/.test(text))
@@ -903,6 +916,12 @@ const ComposerStarterKit = StarterKit.extend({
       if (!(extension instanceof TiptapNode)) return extension;
       if (extension.name === 'codeBlock') {
         return extension.extend({
+          parseMarkdown(token, helpers) {
+            const diagram = diagramBlock(token);
+            if (diagram) return helpers.createNode('forumPrivateBlock', diagram);
+            // Tiptap 3.31 checks for a fence at column zero and drops indented fences.
+            return extension.config.parseMarkdown!({ ...token, raw: token.raw?.trimStart() }, helpers);
+          },
           renderMarkdown(node, helpers) {
             return markdownCodeBlock(helpers.renderChildren(node.content ?? []), node.attrs?.language ?? '');
           }
@@ -1368,7 +1387,13 @@ export function composerEditorExtensions(runtimeDocument: EditorRuntimeDocument 
       heading: { levels: [1, 2, 3, 4, 5, 6] },
       hardBreak: { keepMarks: true }
     }),
-    Markdown.configure({ markedOptions: { gfm: true, breaks: true } }),
+    Markdown.configure({
+      markedOptions: {
+        gfm: true,
+        breaks: true,
+        extensions: { renderers: {}, childTokens: {}, block: [readBlockStart] }
+      }
+    }),
     paragraph,
     attachmentLink,
     TableKit.configure({ table: false }),

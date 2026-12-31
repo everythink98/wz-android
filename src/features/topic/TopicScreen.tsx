@@ -5,7 +5,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import { useScrollActionVisibility } from '@/ui/hooks/useScrollActionVisibility';
 import { ChevronDown, ChevronLeft, MoreHorizontal, SquarePen, Star } from 'lucide-react-native';
-import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueries } from '@tanstack/react-query';
 
 import { sourceLabel } from '@/domain/forum/presentation';
 import { topicWithAuthorFallback } from '@/domain/forum/userNavigation';
@@ -22,7 +22,7 @@ import {
 import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
 import { discourseEmojiQuery } from '@/forum/emojiCatalog';
 import type { ReadGateway } from '@/sources/readGateway';
-import { forumQueryKeys } from '@/platform/query/serverState';
+import { useEmojiCatalog } from '@/platform/query/emojiCatalog';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { AuthNoticeBox, LoadingState } from '@/ui/controls/FeedbackStates';
 import { ScreenTopBar, ScreenTopBarActions, ScreenTopBarTitle } from '@/ui/controls/ScreenTopBar';
@@ -71,7 +71,6 @@ export const TopicScreen = memo(function TopicScreen({
   };
 }) {
   const { actions, article, html, nodeSeekUserId, read, session } = contentProps;
-  const queryClient = useQueryClient();
   const onPageLayout = useStartupPageLayout();
   const { state, commands } = session;
   const { actionBusy, decisionFor } = actions;
@@ -138,7 +137,7 @@ export const TopicScreen = memo(function TopicScreen({
     });
   }, []);
   const discourseEmojiSource = isDiscourseSource(itemSource) ? itemSource : null;
-  const { data: discourseEmojiData, refetch: refetchDiscourseEmojiUrls } = useQuery(
+  const { data: discourseEmojiData, retry: retryDiscourseEmojiUrls } = useEmojiCatalog(
     discourseEmojiQuery(discourseEmojiSource, chrome.getDiscourseEmojiUrls, active)
   );
   const discourseEmojiUrls = (discourseEmojiSource && discourseEmojiData) ?? EMPTY_DISCOURSE_EMOJI_URLS;
@@ -181,10 +180,7 @@ export const TopicScreen = memo(function TopicScreen({
       try {
         const anchor = refreshPosition.current?.();
         const request = section === 'topic' ? refreshTopic(anchor) : refreshReplies(anchor);
-        if (section === 'topic' && discourseEmojiSource) {
-          void queryClient.cancelQueries({ queryKey: forumQueryKeys.emojiUrls(discourseEmojiSource), exact: true });
-          void refetchDiscourseEmojiUrls();
-        }
+        if (section === 'topic') retryDiscourseEmojiUrls?.();
         await request;
       } finally {
         if (refreshFlight.current === flight) {
@@ -193,7 +189,7 @@ export const TopicScreen = memo(function TopicScreen({
         }
       }
     },
-    [active, refreshTopic, refreshReplies, discourseEmojiSource, queryClient, refetchDiscourseEmojiUrls]
+    [active, refreshTopic, refreshReplies, retryDiscourseEmojiUrls]
   );
 
   const canWrite = Boolean(topic && decisionFor({ action: 'reply' }).allowed);

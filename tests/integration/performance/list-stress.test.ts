@@ -3,7 +3,7 @@ import type { Topic, UserReplyActivity } from '@/domain/forum/models';
 import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
 import { topicKey } from '@/domain/forum/entityKeys';
 import {
-  applyFeedFilter,
+  createFeedFilter,
   balanceTopicsBySource,
   createTopicPageProjection,
   createUniquePageProjection,
@@ -71,6 +71,10 @@ describe('large production list derivations (host JS, without native cell render
       const items = topics(count);
       const originalKeys = items.map(topicKey);
       const data = {
+        reading: {
+          visited: new Set(items.filter((item) => item.source === 'linuxdo').map((item) => item.id)),
+          hasNewReplies: new Set<string>()
+        },
         history: Object.fromEntries(
           items.filter((item) => Number(item.id) % 3 === 0).map((item) => [topicKey(item), true])
         ),
@@ -78,14 +82,9 @@ describe('large production list derivations (host JS, without native cell render
           items.filter((item) => Number(item.id) % 5 === 0).map((item) => [topicKey(item), true])
         )
       };
-      const reading = Object.fromEntries(
-        items.filter((item) => item.source === 'linuxdo').map((item) => [item.id, { visited: true }])
-      );
-      const read = measure(`feed.read-filter.${count}`, () => applyFeedFilter(items, data, 'read', reading));
-      const unread = measure(`feed.unread-filter.${count}`, () => applyFeedFilter(items, data, 'unread', reading));
-      const favorite = measure(`feed.favorite-filter.${count}`, () =>
-        applyFeedFilter(items, data, 'favorite', reading)
-      );
+      const read = measure(`feed.read-filter.${count}`, () => createFeedFilter(items, 'read')(data));
+      const unread = measure(`feed.unread-filter.${count}`, () => createFeedFilter(items, 'unread')(data));
+      const favorite = measure(`feed.favorite-filter.${count}`, () => createFeedFilter(items, 'favorite')(data));
       const wasRead = (item: Topic) =>
         Number(item.id) % 3 === 0 || (item.source === 'linuxdo' && !item.isPrivateMessage);
       expect(read.map(topicKey)).toEqual(items.filter(wasRead).map(topicKey));

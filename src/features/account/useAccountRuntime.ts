@@ -195,7 +195,7 @@ export function useAccountRuntime({
   );
   const client = useQueryClient();
   const linuxDo = useLinuxDoOperation(client);
-  const { operation, recoveryPanel, browser } = linuxDo;
+  const { operation, recoveryPanel, browser, ownsOpening, ownsPage } = linuxDo;
   const mountLinuxDoWebView = browser.phase === 'loading' || browser.phase === 'ready';
   const [linuxDoCookies] = useState(createLinuxDoCookieHandoff);
   useEffect(
@@ -1059,22 +1059,18 @@ export function useAccountRuntime({
     () => closeNodeSeekLoginPanel('close-button', nodeSeekPanel),
     [closeNodeSeekLoginPanel, nodeSeekPanel]
   );
-  const { openingGeneration } = recoveryPanel;
   const dismissLinuxDo = useCallback(() => {
-    if (openingGeneration !== undefined && operation.panel.openingGeneration === openingGeneration) closeLinuxDoPanel();
-  }, [closeLinuxDoPanel, openingGeneration, operation]);
+    if (ownsOpening()) closeLinuxDoPanel();
+  }, [closeLinuxDoPanel, ownsOpening]);
   const clearPanelLogin = useCallback(
     (site: 'nodeseek' | 'linuxdo') => {
       const ticket = surfaces.active[`${site}-login`];
       return clearLoginState(
         site,
-        () =>
-          !!ticket &&
-          isAuthTicketOpen(registry, ticket) &&
-          (site !== 'linuxdo' || operation.panel.openingGeneration === openingGeneration)
+        () => !!ticket && isAuthTicketOpen(registry, ticket) && (site !== 'linuxdo' || ownsOpening())
       );
     },
-    [clearLoginState, openingGeneration, operation, registry, surfaces.active]
+    [clearLoginState, ownsOpening, registry, surfaces.active]
   );
   const loginClear = useLoginClearCommands({
     clearLoginState: clearPanelLogin,
@@ -1140,6 +1136,7 @@ export function useAccountRuntime({
       hasPendingNodeSeekRecovery,
       closeNodeSeekLoginPanel: dismissNodeSeek,
       closeLinuxDoPanel: dismissLinuxDo,
+      isCurrentLinuxDoPage: ownsPage,
       linuxDoBrowserWebViewRef,
       linuxDoWebViewError: browser.error,
       linuxDoWebViewKey: browser.key,

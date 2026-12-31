@@ -8,6 +8,7 @@ import { prepareTopicContent } from '@/domain/forum/topicContentSplit';
 import { createTestReply, createTestTopic } from '../../tests/helpers/topicFixtures';
 import { parseYaohuoTopicHtml, yaohuoOpeningPageHtml } from '../../tests/helpers/yaohuoHtml';
 import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { userQueryKeys } from '@/forum/userActivity';
 import { initialForumSessionEpochs as scope } from '@/platform/query/sessionEpochs';
 import {
   discardYaohuoUserTopics,
@@ -225,9 +226,9 @@ it.each(['empty', 'restricted'])('handles %s Yaohuo responses after editing (WRI
 });
 it.each(['posted', 'saved'] as const)('updates the affected topic lists for a %s receipt', (receipt) => {
   const client = createAppQueryClient();
-  const author = forumQueryKeys.user(queryPlan(source, 'user-profile', '', scope.yaohuo), '7');
+  const author = userQueryKeys.profile(queryPlan(source, 'user-profile', '', scope.yaohuo), { id: '7' });
   const shared = [
-    forumQueryKeys.userLane(author, 'topics'),
+    userQueryKeys.lane(author, 'topics'),
     forumQueryKeys.feed(queryPlan(source, 'feed', '', scope.yaohuo)),
     forumQueryKeys.feed(aggregateQueryPlan('feed', ['v2ex', 'yaohuo']))
   ];
@@ -242,8 +243,11 @@ it.each(['posted', 'saved'] as const)('updates the affected topic lists for a %s
     forumQueryKeys.feed(aggregateQueryPlan('feed', ['v2ex'])),
     forumQueryKeys.feed(aggregateQueryPlan('feed', [])),
     author,
-    forumQueryKeys.userLane(forumQueryKeys.user(queryPlan(source, 'user-profile', '', scope.yaohuo), '8'), 'topics'),
-    forumQueryKeys.userLane(author, 'replies'),
+    userQueryKeys.lane(
+      userQueryKeys.profile(queryPlan(source, 'user-profile', '', scope.yaohuo), { id: '8' }),
+      'topics'
+    ),
+    userQueryKeys.lane(author, 'replies'),
     forumQueryKeys.feed(queryPlan('v2ex', 'feed'))
   ];
   for (const key of [...shared, ...editOnly, ...unrelated]) client.setQueryData(key, { pages: [], pageParams: [] });
@@ -256,14 +260,17 @@ it.each(['posted', 'saved'] as const)('updates the affected topic lists for a %s
 
 it('only resets the current author’s topic pages for publication review (WRITE-07, USER-02)', () => {
   const client = createAppQueryClient();
-  const author = forumQueryKeys.user(queryPlan(source, 'user-profile', 'authenticated:0', scope.yaohuo), '7');
-  const key = forumQueryKeys.userLane(author, 'topics');
+  const author = userQueryKeys.profile(queryPlan(source, 'user-profile', 'authenticated:0', scope.yaohuo), { id: '7' });
+  const key = userQueryKeys.lane(author, 'topics');
   const keep = [
     author,
-    forumQueryKeys.userLane(author, 'replies'),
-    forumQueryKeys.userLane(forumQueryKeys.user(queryPlan(source, 'user-profile', '', scope.yaohuo), '8'), 'topics'),
-    forumQueryKeys.userLane(
-      forumQueryKeys.user(queryPlan(source, 'user-profile', '', otherSession.yaohuo), '7'),
+    userQueryKeys.lane(author, 'replies'),
+    userQueryKeys.lane(
+      userQueryKeys.profile(queryPlan(source, 'user-profile', '', scope.yaohuo), { id: '8' }),
+      'topics'
+    ),
+    userQueryKeys.lane(
+      userQueryKeys.profile(queryPlan(source, 'user-profile', '', otherSession.yaohuo), { id: '7' }),
       'topics'
     )
   ];
@@ -470,9 +477,9 @@ it.each([true, false])(
 
 it('keeps a deleted topic out of unfinished search previews and an author refresh that publish later', async () => {
   const client = createAppQueryClient();
-  const author = forumQueryKeys.user(queryPlan(source, 'user-profile'), '7');
-  const user = forumQueryKeys.userRefresh(author, 'route');
-  const topics = forumQueryKeys.userLane(author, 'topics');
+  const author = userQueryKeys.profile(queryPlan(source, 'user-profile'), { id: '7' });
+  const user = userQueryKeys.refresh(author, 'route');
+  const topics = userQueryKeys.lane(author, 'topics');
   const search = (lane: 'preview' | 'pages') =>
     forumQueryKeys.search(queryPlan(source, 'search'), { lane, query: 'term', sort: 'time' });
   const items = [deleted, kept];

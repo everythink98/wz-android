@@ -283,7 +283,8 @@ function linuxDoVerifyProps(
     onResetLinuxDoWebView: jest.fn(),
     onSetLinuxDoWebViewError: jest.fn(),
     onSetLoadingLinuxDoPage: jest.fn(),
-    onShowLinuxDoPanelChange: jest.fn(),
+    isCurrentLinuxDoPage: () => true,
+    onClose: jest.fn(),
     showLinuxDoPanel: true,
     styles: accountHostStyles,
     webViewBlockMessage: '',
@@ -819,9 +820,9 @@ describe('Account site panels', () => {
   it.each(['idle', 'web'] as const)('opens and refreshes CDK first with DoH (%s)', async (phase) => {
     const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery(phase) });
     const view = await render(
-      <ManagedWebViewSession.Provider value={true}>
+      <ManagedWebViewSession value={true}>
         <LinuxDoVerifyModal {...props} encryptedDns />
-      </ManagedWebViewSession.Provider>
+      </ManagedWebViewSession>
     );
     expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
     expect(mockLoginWebViewProps.androidAppRequestMode).toBe('document');
@@ -837,9 +838,9 @@ describe('Account site panels', () => {
     await fireEvent.press(view.getByLabelText('刷新页面'));
     expect(props.onResetLinuxDoWebView).toHaveBeenCalledTimes(1);
     await view.rerender(
-      <ManagedWebViewSession.Provider value={true}>
+      <ManagedWebViewSession value={true}>
         <LinuxDoVerifyModal {...props} encryptedDns linuxDoWebViewKey={2} />
-      </ManagedWebViewSession.Provider>
+      </ManagedWebViewSession>
     );
     expect(mockLoginWebViewMounts).toEqual(['https://cdk.linux.do/', 'https://cdk.linux.do/']);
     expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
@@ -1322,9 +1323,9 @@ describe('Account site panels', () => {
       let view: Awaited<ReturnType<typeof render>> | undefined;
       try {
         view = await render(
-          <ManagedWebViewSession.Provider value={true}>
+          <ManagedWebViewSession value={true}>
             <LinuxDoVerifyModal {...props} encryptedDns />
-          </ManagedWebViewSession.Provider>
+          </ManagedWebViewSession>
         );
         await returnFromCdk();
         jest.mocked(props.onSetLinuxDoWebViewError).mockClear();
@@ -1369,9 +1370,9 @@ describe('Account site panels', () => {
             await fireEvent.press(view.getByLabelText('刷新页面'));
             expect(props.onResetLinuxDoWebView).toHaveBeenCalledTimes(1);
             await view.rerender(
-              <ManagedWebViewSession.Provider value={true}>
+              <ManagedWebViewSession value={true}>
                 <LinuxDoVerifyModal {...props} encryptedDns linuxDoWebViewKey={2} />
-              </ManagedWebViewSession.Provider>
+              </ManagedWebViewSession>
             );
             expect(view.queryByText(/主站加载较慢/)).toBeNull();
           }

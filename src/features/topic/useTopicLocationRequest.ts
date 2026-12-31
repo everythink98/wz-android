@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState, useReducer } from 'react';
+import { createRef, useCallback, useEffect, useLayoutEffect, useState, useReducer } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { findReadingResumeReply } from '@/domain/forum/discourseReading';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
@@ -15,22 +15,26 @@ import type {
 } from '@/domain/forum/models';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import type { RefreshAnchor } from './model/replyPagination';
+import { filterTopicReplies } from './model/topicDerivedData';
+import type { ReplyFilter } from './model/types';
 
-export type EntryChoice = {
-  location?: TopicLocationTarget;
-  anchor?: ReadingAnchor;
-  waitFor?: 'window' | 'viewport';
-};
+export type EntryChoice =
+  | { location?: TopicLocationTarget; waitFor?: 'window' | 'viewport' }
+  | { anchor: ReadingAnchor; waitFor: 'window' | 'viewport' };
 export type PositionCommand =
   | { kind: 'manual' | 'entry'; location: TopicLocationTarget }
+  | { kind: 'resume'; location: TopicLocationTarget; anchor: ReadingAnchor }
   | { kind: 'refresh'; location: TopicLocationTarget; anchor: RefreshAnchor }
   | { kind: 'order' };
 export type ReplyLocationRequestOutcome = 'window-ready' | Exclude<ReadResumeOutcome, 'completed'>;
-export type LocationRecovery = { settle: (outcome: ReadResumeOutcome) => void; defer: (present: () => void) => void };
+export type LocationRecovery = {
+  accepts: (reply: Reply) => boolean;
+  settle: (outcome: ReadResumeOutcome) => void;
+  defer: (present: () => void) => void;
+};
 type Options = {
   input: string;
-  order: ReplyOrder;
-  owner: ReturnType<typeof useTopicPositionOwner>;
+  session: ReturnType<typeof useTopicReplyView>;
   active: boolean;
   focused: boolean;
   ownsVisit: () => boolean;
@@ -53,7 +57,7 @@ export function resolveReplyTarget(replies: readonly Reply[], target: ReplyLocat
 }
 
 type Position = Pick<Options, 'input'> &
-  Pick<EntryChoice, 'anchor' | 'waitFor'> & {
+  Pick<EntryChoice, 'waitFor'> & {
     command?: PositionCommand;
     opened?: Extract<TopicLocationTarget, { kind: 'opening' }>;
     phase: 'choose' | 'requested' | 'loading' | 'verifying' | 'positioning' | 'finished';
@@ -71,14 +75,35 @@ function requeue(state: Position): Position {
   // A retained destination is a new request after a route or window handoff.
   return { ...state, command: { ...command }, phase: 'requested', present: undefined };
 }
-function start(state: Position, kind: 'manual' | 'entry', location?: TopicLocationTarget): Position {
-  if (!location) return finished(state);
-  return { ...state, command: { kind, location }, phase: location.kind === 'reply' ? 'requested' : 'positioning' };
+function enter(state: Position, choice: EntryChoice, detail: TopicDetail | null, previous?: Position): Position {
+  let command: PositionCommand;
+  if ('anchor' in choice) {
+    const { anchor } = choice;
+    const location: TopicLocationTarget =
+      anchor.floor <= 1 ? { kind: 'opening' } : { kind: 'reply', target: { floor: anchor.floor, readingResume: true } };
+    command = { kind: 'resume', location, anchor };
+  } else {
+    const location = resolveTopicLocation(detail, choice.location);
+    if (!location) return finished(state);
+    command = { kind: 'entry', location };
+  }
+  if (!detail) return state;
+  const needsReply = command.location.kind === 'reply';
+  const replacingWindow = needsReply && previous?.waitFor === 'window' && previous.phase === 'loading';
+  return {
+    input: state.input,
+    waitFor: replacingWindow ? 'window' : choice.waitFor,
+    command,
+    phase: needsReply ? 'requested' : 'positioning'
+  };
 }
 
 // An edit can be undone in the same batch, before another render. Revoke the
 // pending operation here, at the event, including a paused scan or verification.
 function positionStore(changed: () => void, clearFilters: () => void) {
+  // Only the mounted list owns a reading session. A menu can pause sampling
+  // while the user is still able to jump from it.
+  const readerInteraction = createRef<() => void>();
   let current: Position | undefined;
   let read: { stop?: () => void; choice?: { dismiss: () => void; proceed: () => void } } | undefined;
   function retirePositionRead(abort: boolean) {
@@ -94,12 +119,14 @@ function positionStore(changed: () => void, clearFilters: () => void) {
     if (command !== current?.command || current?.input !== next.input) {
       // A new jump to the same floor can still reuse the in-flight query.
       retirePositionRead(false);
-      if ((command?.kind === 'manual' || command?.kind === 'entry') && !next.anchor) clearFilters();
+      if (command?.kind === 'manual' || command?.kind === 'entry') clearFilters();
     }
     current = next;
     changed();
   }
   return {
+    readerInteraction,
+    interact: () => readerInteraction.current?.(),
     get: () => current,
     set,
     cancel() {
@@ -140,26 +167,60 @@ function positionStore(changed: () => void, clearFilters: () => void) {
     }
   };
 }
-export function useTopicPositionOwner(clearFilters: () => void) {
+const ALL_REPLIES: { replyFilter: ReplyFilter; commentQuery: string } = { replyFilter: 'all', commentQuery: '' };
+
+export function useTopicReplyView() {
+  const [filters, setFilters] = useState(ALL_REPLIES);
+  const [replyOrder, setReplyOrder] = useState<ReplyOrder>('oldest');
+  const [debouncedCommentQuery, setDebouncedCommentQuery] = useState('');
+  const { commentQuery } = filters;
+  useEffect(() => {
+    if (commentQuery === debouncedCommentQuery) return;
+    const timer = setTimeout(() => setDebouncedCommentQuery(commentQuery), 180);
+    return () => clearTimeout(timer);
+  }, [commentQuery, debouncedCommentQuery]);
+
   const [, changed] = useReducer((n: number) => n + 1, 0);
-  return useState(() => positionStore(changed, clearFilters))[0];
+  const [commands] = useState(() => {
+    function showAll() {
+      setFilters(ALL_REPLIES);
+      setDebouncedCommentQuery('');
+    }
+    const position = positionStore(changed, showAll);
+    function changeFilters(change?: Partial<typeof ALL_REPLIES>) {
+      position.cancel();
+      if (change) setFilters((current) => ({ ...current, ...change }));
+      else showAll();
+    }
+    const view = {
+      changeCommentQuery: (commentQuery: string) => changeFilters({ commentQuery }),
+      changeReplyFilter: (replyFilter: ReplyFilter) => changeFilters({ replyFilter }),
+      clearReplyFilters: () => changeFilters(),
+      changeReplyOrder(value: ReplyOrder) {
+        position.orderReplies();
+        setReplyOrder(value);
+      }
+    };
+    return { position, view };
+  });
+  return { commands, state: { filters, debouncedCommentQuery, replyOrder } };
 }
 
 export function useTopicLocationRequest(options: Options) {
-  const { active, focused, detail, input, order, owner, choose, load, ownsVisit } = options;
-  const visit = useScopedVisit(active ? input + order : null);
+  const { active, focused, detail, input, session, choose, load, ownsVisit } = options;
+  const {
+    state: view,
+    commands: { position: owner }
+  } = session;
+  const visit = useScopedVisit(active ? input + view.replyOrder : null);
   const saved = owner.get();
   let state: Position = saved?.input === input ? saved : { input, phase: 'choose' };
   if (state.phase === 'choose') {
     const choice = choose();
-    if (choice && (detail || !choice.location)) {
-      const { location, ...rest } = choice;
-      if (saved?.waitFor === 'window' && saved.phase === 'loading' && location?.kind === 'reply')
-        rest.waitFor = 'window';
-      state = start({ ...state, ...rest }, 'entry', resolveTopicLocation(detail, location));
-    }
+    if (choice) state = enter(state, choice, detail, saved);
   }
-  const { command, anchor, phase, waitFor } = state;
+  const { command, phase, waitFor } = state;
+  const anchor = command?.kind === 'resume' ? command.anchor : undefined;
   const location = destination(state);
   const target = location?.kind === 'reply' ? location.target : undefined;
   const ownsPosition = () => visit.isCurrent() && owner.get()?.command === command;
@@ -195,6 +256,17 @@ export function useTopicLocationRequest(options: Options) {
       }
     }
     const result = await load(target, {
+      // Keep the user's projection on an implicit resume. Decide on the
+      // actual readable successor, before replacing the current window.
+      accepts: (reply) =>
+        request.command?.kind !== 'resume' ||
+        (!!detail &&
+          filterTopicReplies({
+            ...view.filters,
+            source: detail.source,
+            topicDetail: detail,
+            topicReplies: [reply]
+          }).length > 0),
       settle,
       defer(present) {
         const current = owner.get();
@@ -226,8 +298,9 @@ export function useTopicLocationRequest(options: Options) {
 
   async function requestReplyLocation(target: ReplyLocationTarget): Promise<ReplyLocationRequestOutcome> {
     if (!detail || !visit.isCurrent() || !ownsVisit()) return 'stale';
+    owner.interact();
     const location = topicLocationForReply(detail.source, target, detail);
-    const next = start(finished(state), 'manual', location);
+    const next: Position = { input, phase: 'positioning', command: { kind: 'manual', location } };
     if (location.kind === 'reply') return read(next, location.target);
     owner.set(next);
     return 'window-ready';
@@ -242,7 +315,10 @@ export function useTopicLocationRequest(options: Options) {
   // the wrong index. Only a first mount can start directly before acceptance.
   const accepted = !saved || command === saved.command;
   const ready = phase !== 'choose' && accepted;
-  const canResolveTarget = ready && (waitFor !== 'window' || phase === 'positioning');
+  const canResolveTarget =
+    ready &&
+    (waitFor !== 'window' || phase === 'positioning') &&
+    (!anchor || view.filters.commentQuery === view.debouncedCommentQuery);
   // Only a confirmed resume window can tell us which row replaces a missing floor.
   const match = canResolveTarget && target && resolveReplyTarget(options.replies, target, 'window');
   return {

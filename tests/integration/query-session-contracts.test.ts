@@ -4,6 +4,7 @@ import { sessionSources } from '@/domain/forum/sourceCatalog';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { onlineManager, InfiniteQueryObserver, QueryObserver } from '@tanstack/react-query';
 import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { userQueryKeys } from '@/forum/userActivity';
 import { createUploadReceiptAttempt } from '../../src/forum/forumReplyUpload';
 import { forumWrites } from '../../src/forum/forumWrites';
 import { resumeExactQuery, resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
@@ -164,9 +165,9 @@ describe('forum server state', () => {
     const reply = (readPlanScope: string) =>
       forumQueryKeys.reply(queryPlan('linuxdo', 'reply', readPlanScope), '42', 7);
     const user = (readPlanScope: string) =>
-      forumQueryKeys.user(queryPlan('linuxdo', 'user-profile', readPlanScope), '7');
+      userQueryKeys.profile(queryPlan('linuxdo', 'user-profile', readPlanScope), { id: '7' });
     const resolution = (readPlanScope: string) =>
-      forumQueryKeys.userResolution(queryPlan('nodeseek', 'user-resolution', readPlanScope), 'alice');
+      userQueryKeys.resolution(queryPlan('nodeseek', 'user-resolution', readPlanScope), 'alice');
     const search = (readPlanScope: string) =>
       forumQueryKeys.search(queryPlan('nodeseek', 'search', readPlanScope), {
         lane: 'pages',
@@ -199,8 +200,8 @@ describe('forum server state', () => {
         resolveForumReadPlan('v2ex', 'feed', true)
       ]);
       return {
-        alice: forumQueryKeys.userResolution(user, 'alice'),
-        bob: forumQueryKeys.userResolution(user, 'bob'),
+        alice: userQueryKeys.resolution(user, 'alice'),
+        bob: userQueryKeys.resolution(user, 'bob'),
         feed: forumQueryKeys.feed(feed)
       };
     }

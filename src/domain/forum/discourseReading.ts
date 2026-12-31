@@ -36,37 +36,44 @@ interface DiscourseReadingEntry {
 }
 
 export type DiscourseReadingState = Readonly<Record<string, DiscourseReadingEntry>>;
-type ReadingBadge = Readonly<{ visited: boolean; hasNewReplies?: boolean }>;
-export type DiscourseVisitedState = Readonly<Record<string, ReadingBadge>>;
 export const EMPTY_DISCOURSE_READING_STATE: DiscourseReadingState = {};
 
-// Query observers can compare these four values by reference even as anchors move.
-function readingBadges(visited: boolean) {
-  return {
-    current: Object.freeze({ visited, hasNewReplies: false }),
-    updated: Object.freeze({ visited, hasNewReplies: true })
-  };
-}
-const visitedBadges = readingBadges(true);
-const unvisitedBadges = readingBadges(false);
+export type DiscourseVisitedState = {
+  readonly visited: ReadonlySet<string>;
+  readonly hasNewReplies: ReadonlySet<string>;
+};
+const empty: DiscourseVisitedState = { visited: new Set(), hasNewReplies: new Set() };
 
-export function discourseReadingBadge({ visited, highestKnown, server }: DiscourseReadingEntry): ReadingBadge {
-  const badges = visited ? visitedBadges : unvisitedBadges;
-  return highestKnown > 0 && (server.highestPostNumber || 0) > highestKnown ? badges.updated : badges.current;
-}
-
+// A new reply can change a card without changing any read/unread filter.
+// Runtime writes supply the changed rows. Replacements can also remove topics.
 export function selectDiscourseVisited(
   state: DiscourseReadingState,
-  previous?: DiscourseVisitedState
+  previous: DiscourseVisitedState = empty,
+  changes?: DiscourseReadingState
 ): DiscourseVisitedState {
-  const ids = Object.keys(state);
-  if (
-    previous &&
-    ids.length === Object.keys(previous).length &&
-    ids.every((id) => previous[id] === discourseReadingBadge(state[id]))
-  )
-    return previous;
-  return Object.fromEntries(ids.map((id) => [id, discourseReadingBadge(state[id])]));
+  const rows = Object.entries(changes ?? state);
+  function select(ids: ReadonlySet<string>, matches: (entry: DiscourseReadingEntry) => boolean) {
+    let next: Set<string> | undefined;
+    if (!changes) {
+      for (const id of ids) if (!Object.hasOwn(state, id)) (next ??= new Set(ids)).delete(id);
+    }
+    for (const [id, row] of rows) {
+      const included = matches(row);
+      if (included === ids.has(id)) continue;
+      next ??= new Set(ids);
+      if (included) next.add(id);
+      else next.delete(id);
+    }
+    return next ?? ids;
+  }
+  const visited = select(previous.visited, (row) => row.visited);
+  const hasNewReplies = select(
+    previous.hasNewReplies,
+    ({ highestKnown, server }) => highestKnown > 0 && (server.highestPostNumber ?? 0) > highestKnown
+  );
+  return visited === previous.visited && hasNewReplies === previous.hasNewReplies
+    ? previous
+    : { visited, hasNewReplies };
 }
 
 export function discourseReplyReadingFloor(reply: Reply) {

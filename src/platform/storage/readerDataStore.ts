@@ -33,6 +33,7 @@ import {
   readVerifiedSnapshot,
   readReaderBootstrap,
   publishReaderBootstrap,
+  publishReaderChange,
   readReaderCategories,
   readReaderPage,
   readHistoryBaseline,
@@ -153,8 +154,8 @@ async function prepare(db: SQLiteDatabase, version: number, job?: Import) {
     return { pending: current?.status !== 'ready', imported };
   });
   if (version < READER_DATABASE_VERSION) await scrub(db, version);
-  if (!foreground && result.pending) await releaseLegacy(db);
-  return { db, imported: result.imported && publishReaderBootstrap(result.imported) };
+  const metadataWrites = !foreground && result.pending ? await releaseLegacy(db) : 0;
+  return { db, imported: result.imported && publishReaderBootstrap(result.imported, metadataWrites) };
 }
 
 async function scrub(db: SQLiteDatabase, version: number) {
@@ -180,11 +181,15 @@ async function releaseLegacy(db: SQLiteDatabase) {
     await bounded(AsyncStorage.removeMany(keys));
     const remaining = await bounded(AsyncStorage.getAllKeys());
     if (keys.some((key) => remaining.includes(key))) throw new Error('旧资料清理未完成');
-    await transaction(db, true, () => db.runAsync("UPDATE reader_meta SET status='ready' WHERE id=1"));
+    const { changes } = await transaction(db, true, () =>
+      db.runAsync("UPDATE reader_meta SET status='ready' WHERE id=1")
+    );
     finishDiagnosticTrace(trace, 'success');
+    return changes;
   } catch (error) {
     finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
     assertUsable();
+    return 0;
   }
 }
 
@@ -253,7 +258,7 @@ export function loadReaderState() {
 export function commitReaderCommand(command: ReaderCommand) {
   return enqueue(async () => {
     const { db } = await database();
-    return transaction(db, true, () => ReaderTransaction.commit(db, command));
+    return transaction(db, true, () => ReaderTransaction.commit(db, command)).then(publishReaderChange);
   });
 }
 export function queryReaderPage(request: ReaderPageRequest) {

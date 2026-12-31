@@ -896,7 +896,58 @@ it('keeps the full chat window across a new reply and reordered channel response
   await seedChatDelivery({ baselineReady: false });
   expectDelivery(await poll(200, 1), 0);
   expectDelivery(await poll(200, 1, [3, 2, 1]), 0);
+
+  // A burst can span more than one history batch without exceeding the receipt window.
+  for (const count of [121, 200, 201]) {
+    await seedChatBaseline();
+    const rounds = [];
+    for (let round = 0; round < 6; round++) rounds.push((await poll(count)).delivered);
+    expect(rounds).toEqual(count === 121 ? [60, 60, 1, 0, 0, 0] : [60, 60, 60, 20, 0, 0]);
+    const ledger = await readChatLedger();
+    expect(ledger.deliveredIds).toHaveLength(Math.min(count, 200));
+    expect(ledger.backgroundCheck?.outcome).toBe(count > 200 ? 'chat-incomplete' : 'success');
+  }
 });
+
+it.each([59, 60, 200])(
+  'delivers another channel once while %i chat messages remain unresolved (NOTIFY-03)',
+  async (size) => {
+    const ids = idsFrom(91, size);
+    const channel = observedChannel(90);
+    // Without overlap or a timestamp on the old anchor, these messages must wait.
+    // The largest case represents older pending batches no longer in this scan.
+    const archived = size === 200;
+    await seedChatBaseline({
+      channels: { 71: channel },
+      pending: archived
+        ? ids.map((messageId) => ({
+            target: { kind: 'channel', channelId: '71', messageId },
+            rule: { kind: 'after-baseline', anchor: channel.anchor },
+            seenInChannel: true
+          }))
+        : []
+    });
+    const fresh = { id: 72, head: 300, unread: 1 };
+    const fetcher = chatFetcher((url) => {
+      if (url.pathname === '/notifications') return forumNotifications();
+      if (url.pathname === '/chat/api/me/channels')
+        return chatDirectory(archived ? [fresh] : [{ id: 71, head: ids.at(-1)!, unread: size }, fresh]);
+      if (url.pathname === '/chat/api/channels/72/messages') return chatPage([chatMessage(300, 72)]);
+      expect(url.pathname).toBe('/chat/api/channels/71/messages');
+      const cursor = targetMessageId(url);
+      const page = cursor ? ids.slice(0, ids.indexOf(Number(cursor))) : ids.slice(-30);
+      return chatPage(
+        page.map((id) => chatMessage(id, 71, nextChatTime)),
+        !cursor
+      );
+    });
+    for (let round = 0; round < 4; round++) expect((await runChatDelivery(fetcher)).failedSources).toBe(0);
+    const ledger = await readChatLedger();
+    expect(ledger.chat?.pending.map(({ target }) => target.messageId).sort((a, b) => a - b)).toEqual(ids);
+    expect(ledger.deliveredIds).toEqual(['chat-message:300']);
+    expect(native.present).toHaveBeenCalledOnce();
+  }
+);
 
 function expectDelivery(result: Awaited<ReturnType<typeof runChatDelivery>>, delivered: number, failedSources = 0) {
   expect(result).toMatchObject({ status: 'success', delivered, failedSources });

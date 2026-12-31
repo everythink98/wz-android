@@ -43,22 +43,13 @@ export function useTopicReadingEntry({
   const canRegister = visit.cached || Boolean(detail);
   function choose(): EntryChoice | undefined {
     if (!ordinaryTopic) return { location };
+    if (location) return { location, waitFor: location.kind === 'reply' ? 'viewport' : undefined };
     const current = reading.state()[topic.id];
     const cached =
       visit.cached && detail && current?.anchor && (current.anchor.floor <= 1 || hasCachedFloor(current.anchor.floor));
-    if (!location && reading.scope() && !cached && !(active && (visit.settled || decisionReleased === visit))) return;
-    const anchor = location ? undefined : readingResumeAnchor(current);
-    return {
-      location:
-        location ??
-        (anchor &&
-          (anchor.floor <= 1
-            ? { kind: 'opening' }
-            : { kind: 'reply', target: { floor: anchor.floor, readingResume: true } })),
-      anchor,
-      waitFor:
-        anchor && anchor.floor > 1 && !cached ? 'window' : anchor || location?.kind === 'reply' ? 'viewport' : undefined
-    };
+    if (reading.scope() && !cached && !(active && (visit.settled || decisionReleased === visit))) return;
+    const anchor = readingResumeAnchor(current);
+    return anchor ? { anchor, waitFor: anchor.floor > 1 && !cached ? 'window' : 'viewport' } : {};
   }
 
   // Non-Discourse unread counts compare against the value before this visit.

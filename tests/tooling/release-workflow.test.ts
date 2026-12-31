@@ -387,7 +387,7 @@ function release(
         if (name.startsWith('./') || name.startsWith('../')) {
           const script = path.resolve(path.dirname(filename), name);
           if (
-            script.startsWith(path.join(root, 'scripts') + path.sep) &&
+            ['scripts', 'plugins'].some((directory) => script.startsWith(path.join(root, directory) + path.sep)) &&
             ['.mjs', '.cjs', '.js'].includes(path.extname(script))
           )
             return load(script);

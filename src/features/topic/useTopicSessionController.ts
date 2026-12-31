@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { createComposerDismissal } from '@/ui/sheets/composerDismissal';
-import type { ReplyEditTarget, ReplyFilter, ReplyTarget } from './model/types';
-import { useTopicPositionOwner } from './useTopicLocationRequest';
-import type { Reply, ReplyOrder, Topic } from '@/domain/forum/models';
+import type { ReplyEditTarget, ReplyTarget } from './model/types';
+import { useTopicReplyView } from './useTopicLocationRequest';
+import type { Reply, Topic } from '@/domain/forum/models';
 import type { ComposerSnapshot, PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
 import { replyEditRecoveryText, sameDraftItems } from '@/domain/forum/structuredComposer';
 import type { YaohuoReplyFile } from '@/sources/composerGateway';
@@ -136,8 +136,6 @@ export function transitionReplyComposer(
   }
 }
 
-const ALL_REPLIES: { replyFilter: ReplyFilter; commentQuery: string } = { replyFilter: 'all', commentQuery: '' };
-
 export function useTopicSessionController({
   notify,
   topic,
@@ -147,8 +145,7 @@ export function useTopicSessionController({
   topic: Topic;
   accountScope?: string;
 }) {
-  const [filters, setFilters] = useState(ALL_REPLIES);
-  const [replyOrder, setReplyOrder] = useState<ReplyOrder>('oldest');
+  const view = useTopicReplyView();
   const scope = JSON.stringify([topic.source, topic.id, accountScope]);
   const privateOwner = topic.privateMessageScope;
   const draftScope = privateOwner ? JSON.stringify([topic.source, topic.id, privateOwner.identityKey]) : scope;
@@ -188,15 +185,6 @@ export function useTopicSessionController({
     else if (composer.current.state.mode.kind === 'edit') dispatchReplyComposer({ type: 'detach-edit' });
     else composer.current.revision += 1;
   }, [composerState.owner.scope, dismissal, dispatchReplyComposer, draftScope, expiredPrivateEdit, ownsDraft, scope]);
-  const { commentQuery } = filters;
-  const [debouncedCommentQuery, setDebouncedCommentQuery] = useState('');
-
-  useEffect(() => {
-    if (commentQuery === debouncedCommentQuery) return;
-    const timer = setTimeout(() => setDebouncedCommentQuery(commentQuery), 180);
-    return () => clearTimeout(timer);
-  }, [commentQuery, debouncedCommentQuery]);
-
   const toggleReplyComposer = useCallback(
     (open: boolean) => {
       if (!draftVisit.isCurrent()) return;
@@ -384,32 +372,10 @@ export function useTopicSessionController({
       toggleReplyComposer
     ]
   );
-  const showAll = useCallback(() => {
-    setFilters(ALL_REPLIES);
-    setDebouncedCommentQuery('');
-  }, []);
-  const position = useTopicPositionOwner(showAll);
-  const viewCommands = useMemo(() => {
-    function changeFilters(change?: Partial<typeof ALL_REPLIES>) {
-      position.cancel();
-      if (change) setFilters((current) => ({ ...current, ...change }));
-      else showAll();
-    }
-    return {
-      changeCommentQuery: (commentQuery: string) => changeFilters({ commentQuery }),
-      changeReplyFilter: (replyFilter: ReplyFilter) => changeFilters({ replyFilter }),
-      clearReplyFilters: () => changeFilters(),
-      changeReplyOrder(value: ReplyOrder) {
-        position.orderReplies();
-        setReplyOrder(value);
-      }
-    };
-  }, [position, showAll]);
 
   return {
     state: {
-      filters,
-      debouncedCommentQuery,
+      ...view.state,
       replyComposerIntent: replyIntent,
       replyComposerClosing,
       replyContent: replyDraft.content,
@@ -419,13 +385,11 @@ export function useTopicSessionController({
       replyPendingNodeSeekPolls: replyDraft.polls,
       replyEditRecovery: mode.kind === 'recovery' ? mode.content : null,
       replyComposerScope: scope,
-      replyOrder,
       selectedTopic: topic
     },
     commands: {
-      composer: composerCommands,
-      position,
-      view: viewCommands
+      ...view.commands,
+      composer: composerCommands
     }
   };
 }

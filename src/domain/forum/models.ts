@@ -363,6 +363,8 @@ export interface TopicDetail extends Topic, ForumPost, PostBody {
 
 interface UserReferenceBase {
   source: Source;
+  // A numeric username alone cannot prove ownership of a saved linux.do profile.
+  linuxDoUserId?: number | null;
   displayName?: string;
   avatar?: string;
   url: string;
@@ -380,8 +382,6 @@ export type UserActivityTab = 'topics' | 'replies';
 
 // Local read interfaces: existing canonical profile fields, without activity placeholders.
 export interface UserDetails extends UserIdentity {
-  // Profile reads use the username for navigation. Only local follows need a verified numeric id.
-  linuxDoUserId?: number | null;
   inlineTopics?: UserTopicsPage;
   bio?: string;
   joinedAt?: string;

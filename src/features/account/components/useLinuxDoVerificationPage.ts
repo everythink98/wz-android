@@ -54,6 +54,7 @@ export type LinuxDoVerificationPageProps = {
   loadingLinuxDoPage: boolean;
   mountLinuxDoWebView: boolean;
   showLinuxDoPanel: boolean;
+  isCurrentLinuxDoPage: () => boolean;
   webViewBlockMessage: string;
   handleLinuxDoNavigation: (request: LoginNavigationRequest) => boolean;
   onCheckLinuxDoCookie: () => void;
@@ -87,6 +88,7 @@ export function useLinuxDoVerificationPage({
   linuxDoWebViewRef,
   loadingLinuxDoPage,
   showLinuxDoPanel: visible,
+  isCurrentLinuxDoPage,
   handleLinuxDoNavigation,
   onCheckLinuxDoCookie,
   onHandleLinuxDoMessage,
@@ -120,7 +122,12 @@ export function useLinuxDoVerificationPage({
   const loadingRef = useRef(loadingLinuxDoPage);
   useCommitRefValue(loadingRef, loadingLinuxDoPage);
   const lastProbeUrl = useRef('');
-  const isCurrent = () => mount !== null && currentMount.current === mount;
+  // Results and failed documents can still be retried without a mounted WebView.
+  const ownsPage = () => currentMount.current === mount && isCurrentLinuxDoPage();
+  const isCurrent = () => mount !== null && ownsPage();
+  const action = (run: () => void) => () => {
+    if (ownsPage()) run();
+  };
   const form = useLoginFormProbe({
     adapter: LOGIN_FORM_ADAPTERS.linuxdo,
     enabled: active && loginFormMode,
@@ -366,7 +373,8 @@ export function useLinuxDoVerificationPage({
   };
   return {
     active,
-    check,
+    action,
+    check: action(check),
     stage,
     mainSite,
     mainChallenge,
@@ -374,20 +382,20 @@ export function useLinuxDoVerificationPage({
     denied: renderer === 'denied',
     needsRemount,
     slow: dohVerification && renderer === 'slow',
-    openWebsite: () => restart('challenge'),
-    refresh: () => restart(entry === 'returning' ? 'challenge' : entry),
-    switchEntry: () => {
+    openWebsite: action(() => restart('challenge')),
+    refresh: action(() => restart(entry === 'returning' ? 'challenge' : entry)),
+    switchEntry: action(() => {
       const target = mainSite ? 'cdk' : 'main';
       if (web) restart('challenge', target);
       else {
         setEntry('challenge');
         onRetryRecovery?.(target);
       }
-    },
-    retryRecovery: () => {
+    }),
+    retryRecovery: action(() => {
       setEntry('challenge');
       onRetryRecovery?.();
-    },
+    }),
     webViewProps
   };
 }

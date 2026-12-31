@@ -131,6 +131,8 @@ type CustomLoginBaseState = {
   site: CustomLoginSite;
   entryMode: CreateCustomLoginStateOptions['entryMode'];
   baseline: InitialAuthBaseline;
+  // Keep the last account seen during this login across retries, even when the form discards its receipt.
+  lastObservedUserId?: string;
   yaohuoEngine: YaohuoCaptchaEngine;
   inlineCaptchaGeneration: number;
   attemptId: string | null;
@@ -200,9 +202,13 @@ type CustomLoginTwoFactorState = CustomLoginBaseState & {
   selectedMethod?: DiscourseSecondFactorMethod;
 };
 
+// Returning from verification can reuse an attempt but always opens a new document.
+type LoginDocument = { revision: number; alternate?: boolean; status?: 'clearing' | 'failed' };
+
 type CustomLoginGitHubOAuthState = CustomLoginBaseState & {
   phase: 'github_oauth';
   attemptId: string;
+  document: LoginDocument;
 };
 
 type CustomLoginBrowserOtpWaitState = CustomLoginBaseState & {
@@ -237,6 +243,7 @@ type CustomLoginAccessChallengeState = CustomLoginBaseState & {
 type SiteLoginWebViewState = CustomLoginBaseState & {
   phase: 'site_login_webview';
   attemptId: string;
+  document: LoginDocument;
   returnToEmail?: EmailReturn;
 };
 
@@ -245,7 +252,7 @@ type LoginVerification = {
   verificationChallengeHandled?: true;
   approvedUserId?: string;
   pendingReceipt: LoginSubmissionReceipt;
-  returnOnUnconfirmed: { kind: 'custom_form' | 'site_login_webview' } | EmailReturn;
+  returnOnUnconfirmed: { kind: 'custom_form' } | { kind: 'site_login_webview'; alternate?: boolean } | EmailReturn;
 };
 
 type CustomLoginSessionInitState = CustomLoginBaseState & {
@@ -347,10 +354,12 @@ type LoginAttemptEvent =
   | { type: 'browser-otp-uncertain'; reason?: string }
   | { type: 'browser-otp-rejected'; message: string }
   | { type: 'open-site-login-webview' }
-  | { type: 'site-login-webview-login-cleared' }
+  | { type: 'site-login-webview-clear' }
+  | { type: 'site-login-webview-clear-finished'; result: 'cleared' | 'cancelled' | 'failed' }
+  | { type: 'login-webview-session'; status: 'navigated'; reload?: 'current' | 'alternate' }
   | {
       type: 'login-webview-session';
-      status: 'navigated' | 'logged-out' | 'initialization-pending' | 'initialization-completed';
+      status: 'logged-out' | 'initialization-pending' | 'initialization-completed';
     }
   | { type: 'site-login-webview-login-detected'; needsSessionInit: boolean }
   | { type: 'session-init-completed' | 'session-init-challenge' | 'session-init-challenge-cleared' }
@@ -491,7 +500,7 @@ export function evaluateLoginOutcome(
   baseline: InitialAuthBaseline | null | undefined,
   receipt: LoginSubmissionReceipt | null | undefined,
   reconciled: AccountReconcileResult,
-  approvedUserId?: string
+  { approvedUserId, lastObservedUserId }: { approvedUserId?: string; lastObservedUserId?: string } = {}
 ): LoginOutcomeEvaluation {
   function unconfirmed(reason: string): LoginOutcomeEvaluation {
     return { kind: 'unconfirmed', confirmed: false, reason };
@@ -523,18 +532,6 @@ export function evaluateLoginOutcome(
     };
   }
 
-  if (baseline && baseline.status !== 'logged-in' && baseline.identityTrust === 'none') {
-    return {
-      kind: 'confirmed-login',
-      confirmed: true,
-      actualUser
-    };
-  }
-
-  const confirmedPreviousId =
-    baseline?.status === 'logged-in' && baseline.identityTrust === 'confirmed'
-      ? trimNonEmpty(baseline.userId)
-      : undefined;
   // Approval is for the account displayed at the time of the tap, never a later one.
   if (approvedUserId && approvedUserId !== actualUser.id) {
     return {
@@ -543,13 +540,17 @@ export function evaluateLoginOutcome(
       actualUser
     };
   }
-  if (confirmedPreviousId && actualUser.id !== confirmedPreviousId) {
-    return { kind: 'confirmed-switch', confirmed: true, actualUser };
-  }
-
-  if (target === 'matches' || approvedUserId === actualUser.id) {
+  const initialId =
+    baseline?.status === 'logged-in' && baseline.identityTrust === 'confirmed'
+      ? trimNonEmpty(baseline.userId)
+      : undefined;
+  const initiallyAnonymous = baseline && baseline.status !== 'logged-in' && baseline.identityTrust === 'none';
+  const switched = initialId && actualUser.id !== initialId;
+  // A change since opening identifies a new login only if the latest check did not already see this account.
+  const newLogin = (initiallyAnonymous || switched) && actualUser.id !== lastObservedUserId;
+  if (target === 'matches' || approvedUserId === actualUser.id || newLogin) {
     return {
-      kind: confirmedPreviousId ? 'confirmed-reauth' : 'confirmed-login',
+      kind: switched ? 'confirmed-switch' : initialId ? 'confirmed-reauth' : 'confirmed-login',
       confirmed: true,
       actualUser
     };
@@ -557,7 +558,7 @@ export function evaluateLoginOutcome(
 
   if (target === 'unidentified') return { kind: 'choose-current-account', confirmed: false, actualUser };
   return {
-    kind: confirmedPreviousId ? 'still-previous-account' : 'ambiguous-baseline-account',
+    kind: actualUser.id === initialId ? 'still-previous-account' : 'ambiguous-baseline-account',
     confirmed: false,
     actualUser
   };
@@ -677,6 +678,7 @@ function baseFields(state: CustomLoginBaseState): CustomLoginBaseState {
     lastOutcome: state.lastOutcome
   };
   if (state.resendAt) base.resendAt = state.resendAt;
+  if (state.lastObservedUserId) base.lastObservedUserId = state.lastObservedUserId;
   if (state.linuxDoInitialization) base.linuxDoInitialization = state.linuxDoInitialization;
   return base;
 }
@@ -686,7 +688,7 @@ function emailReturn(enteredAccount: string): EmailReturn {
 }
 
 function verificationReturn(state: CustomLoginState): LoginVerification['returnOnUnconfirmed'] {
-  if (state.phase === 'site_login_webview') return { kind: 'site_login_webview' };
+  if (state.phase === 'site_login_webview') return { kind: 'site_login_webview', alternate: state.document.alternate };
   if (state.phase === 'clean_submit_stage2' && state.submitKind === 'email-login')
     return emailReturn(state.enteredAccount);
   return { kind: 'custom_form' };
@@ -729,6 +731,7 @@ function toSiteLoginWebView(
   options: {
     attemptId: string;
     returnToEmail?: EmailReturn;
+    alternate?: boolean;
     notice?: CustomLoginNotice | null;
     lastOutcome?: LoginOutcomeEvaluation | null;
   }
@@ -737,6 +740,7 @@ function toSiteLoginWebView(
     ...baseFields(state),
     phase: 'site_login_webview',
     attemptId: options.attemptId,
+    document: { revision: 0, alternate: options.alternate },
     ...(options.returnToEmail ? { returnToEmail: options.returnToEmail } : {}),
     ...(options.notice !== undefined ? { notice: options.notice } : {}),
     ...(options.lastOutcome !== undefined ? { lastOutcome: options.lastOutcome } : {})
@@ -937,6 +941,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     if (
       (state.site !== 'linuxdo' && event.status !== 'navigated') ||
       (state.phase !== 'site_login_webview' && state.phase !== 'github_oauth') ||
+      state.document.status === 'clearing' ||
       !matchesEventAttempt(state, event)
     )
       return state;
@@ -949,8 +954,16 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       return state.linuxDoInitialization === linuxDoInitialization ? state : { ...state, linuxDoInitialization };
     }
 
-    if (!state.lastOutcome && !state.lastReceipt) return state;
-    return { ...state, notice: state.lastOutcome ? null : state.notice, lastOutcome: null, lastReceipt: null };
+    if (!event.reload && !state.lastOutcome && !state.lastReceipt) return state;
+    const alternate = event.reload === 'alternate' || state.document.alternate;
+    if (alternate && (state.phase !== 'site_login_webview' || state.site === 'nodeseek')) return state;
+    return {
+      ...state,
+      document: event.reload ? { revision: state.document.revision + 1, alternate } : state.document,
+      notice: state.lastOutcome ? null : state.notice,
+      lastOutcome: null,
+      lastReceipt: null
+    };
   }
 
   if (
@@ -1068,7 +1081,14 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       if (event.type === 'start-github-oauth') {
         const attemptId = trimNonEmpty(event.attemptId);
         if (state.site !== 'linuxdo' || !attemptId) return state;
-        return { ...baseFields(state), phase: 'github_oauth', attemptId, notice: null, lastOutcome: null };
+        return {
+          ...baseFields(state),
+          phase: 'github_oauth',
+          attemptId,
+          document: { revision: 0 },
+          notice: null,
+          lastOutcome: null
+        };
       }
       if (event.type === 'start-browser-otp') {
         const attemptId = trimNonEmpty(event.attemptId);
@@ -1288,7 +1308,9 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       }
       if (event.type === 'browser-otp-switch-github') {
         const attemptId = trimNonEmpty(event.attemptId);
-        return attemptId ? { ...baseFields(state), phase: 'github_oauth', attemptId, notice: null } : state;
+        return attemptId
+          ? { ...baseFields(state), phase: 'github_oauth', attemptId, document: { revision: 0 }, notice: null }
+          : state;
       }
       if (event.type === 'browser-otp-cancel-wait') {
         return toCustomForm(state, { notice: event.notice ?? null });
@@ -1392,11 +1414,21 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     }
 
     case 'site_login_webview': {
-      if (event.type === 'site-login-webview-login-cleared') {
-        if (!matchesEventAttempt(state, event)) return state;
+      if (event.type === 'site-login-webview-clear') {
+        if (!matchesEventAttempt(state, event) || state.document.status === 'clearing') return state;
+        return { ...state, document: { ...state.document, status: 'clearing' } };
+      }
+      if (event.type === 'site-login-webview-clear-finished') {
+        if (!matchesEventAttempt(state, event) || state.document.status !== 'clearing') return state;
+        if (event.result !== 'cleared') {
+          const status = event.result === 'failed' && state.site === 'linuxdo' ? 'failed' : undefined;
+          return { ...state, document: { ...state.document, status } };
+        }
         return {
           ...state,
+          document: { revision: state.document.revision + 1 },
           baseline: createInitialAuthBaseline({ site: state.site, status: 'anonymous', identityTrust: 'none' }),
+          lastObservedUserId: undefined,
           returnToEmail: undefined,
           linuxDoInitialization: undefined,
           notice: null,
@@ -1405,7 +1437,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         };
       }
       if (event.type === 'site-login-webview-login-detected') {
-        if (!matchesEventAttempt(state, event)) return state;
+        if (!matchesEventAttempt(state, event) || state.document.status === 'clearing') return state;
         return beginReceiptVerification(
           state,
           { kind: 'uncertain', site: state.site, reason: 'site-login-webview' },
@@ -1465,7 +1497,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       }
       if (event.type === 'restart-login') {
         if (state.returnOnUnconfirmed.kind === 'email') return toEmailForm(state, state.returnOnUnconfirmed);
-        return toCustomForm(state, { notice: null, bumpInlineGeneration: true });
+        return toCustomForm(state, { notice: null, lastOutcome: null, lastReceipt: null, bumpInlineGeneration: true });
       }
       return state;
     }
@@ -1480,12 +1512,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
           notice: { tone: 'warning', message: event.reopenError }
         };
       }
-      const outcome = evaluateLoginOutcome(
-        state.baseline,
-        state.pendingReceipt,
-        event.reconciled,
-        state.approvedUserId
-      );
+      const outcome = evaluateLoginOutcome(state.baseline, state.pendingReceipt, event.reconciled, state);
       if (outcome.confirmed) {
         return {
           ...baseFields(state),
@@ -1497,6 +1524,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
           outcome
         };
       }
+      const observed = outcome.actualUser ? { ...state, lastObservedUserId: outcome.actualUser.id } : state;
       const notice = formatLoginOutcomeNotice(outcome);
       if (
         outcome.kind === 'choose-current-account' ||
@@ -1531,7 +1559,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
             notice
           };
         }
-        return { ...state, phase: 'confirmation_pending', retryPhase: 'verifying', notice, lastOutcome: outcome };
+        return { ...observed, phase: 'confirmation_pending', retryPhase: 'verifying', notice, lastOutcome: outcome };
       }
       const needsYaohuoVerification =
         state.site === 'yaohuo' &&
@@ -1540,20 +1568,21 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         !outcome.actualUser;
       // Keep the candidate on the native form once inspected, so it cannot outlive a WebView account change.
       if (state.returnOnUnconfirmed.kind === 'email' && outcome.kind !== 'ambiguous-baseline-account') {
-        return toEmailForm(state, { enteredAccount: state.returnOnUnconfirmed.enteredAccount, notice });
+        return toEmailForm(observed, { enteredAccount: state.returnOnUnconfirmed.enteredAccount, notice });
       }
       const confirmWithoutWebView = state.site === 'linuxdo' && outcome.kind === 'ambiguous-baseline-account';
       if (
         (state.returnOnUnconfirmed.kind === 'site_login_webview' && !confirmWithoutWebView) ||
         needsYaohuoVerification
       ) {
-        return toSiteLoginWebView(state, {
+        return toSiteLoginWebView(observed, {
           attemptId: state.attemptId,
+          alternate: state.returnOnUnconfirmed.kind === 'site_login_webview' && state.returnOnUnconfirmed.alternate,
           notice,
           lastOutcome: outcome
         });
       }
-      return toCustomForm(state, { notice, lastOutcome: outcome, bumpInlineGeneration: true });
+      return toCustomForm(observed, { notice, lastOutcome: outcome, bumpInlineGeneration: true });
     }
   }
 }

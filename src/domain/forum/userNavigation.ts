@@ -27,6 +27,7 @@ export function normalizeUserReference(user: UserReference): UserReference | nul
   return {
     source: user.source,
     ...identity,
+    ...(user.source === 'linuxdo' && user.linuxDoUserId != null && { linuxDoUserId: user.linuxDoUserId }),
     displayName: user.displayName,
     avatar: user.avatar,
     url: user.url || ''

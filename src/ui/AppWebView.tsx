@@ -4,7 +4,12 @@ import { sourceCatalog, type SessionSource } from '@/domain/forum/sourceCatalog'
 
 // The Android proxy owns all HTTPS connections. This context only controls
 // whether the account host can use its protected request-body bridge.
-export const ManagedWebViewSession = createContext(false);
+const Session = createContext(false);
+export const ManagedWebViewSession = Session.Provider;
+
+export function useManagedWebViewSession() {
+  return useContext(Session);
+}
 
 type Intent =
   | { purpose: 'login'; site: SessionSource }
@@ -43,7 +48,7 @@ function requestMode(task: Intent): WebViewProps['androidAppRequestMode'] {
 }
 
 export function AppWebView({ intent, ...props }: Props) {
-  const managed = useContext(ManagedWebViewSession);
+  const managed = useManagedWebViewSession();
   const mode = managed && intent ? requestMode(intent) : undefined;
   const navigation = intent && 'origins' in intent ? intent : undefined;
   // WebView reuses this event for onLoadEnd, cancellation and the error page.

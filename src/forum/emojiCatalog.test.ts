@@ -7,13 +7,46 @@ import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverSta
 import { discourseEmojiQuery, readEmojiCatalogOnce, retryEmojiCatalog, titleEmojiQuery } from './emojiCatalog';
 
 describe('emoji catalog ownership', () => {
+  it.each(['observer', 'action'] as const)(
+    'keeps the accepted catalog when a challenge and an action finish together (%s first, TOPIC-01)',
+    async (first) => {
+      const client = createAppQueryClient();
+      const pending = Promise.withResolvers<DiscourseEmojiUrlMap>();
+      const direct = Promise.withResolvers<DiscourseEmojiUrlMap>();
+      const challenge = new LinuxDoCloudflareError({ status: 403, headers: new Headers() });
+      const catalog = { heart: 'first' };
+      const read = vi
+        .fn(async (): Promise<DiscourseEmojiUrlMap> => ({ heart: 'late' }))
+        .mockImplementationOnce(() => pending.promise)
+        .mockImplementationOnce(() => direct.promise);
+      const query = discourseEmojiQuery('linuxdo', read);
+      const topic = client.fetchQuery(query.request).catch((error: unknown) => error);
+      const action = readEmojiCatalogOnce(client, read);
+      if (first === 'observer') pending.reject(challenge);
+      direct.resolve(catalog);
+      if (first === 'action') pending.reject(challenge);
+      await expect(action).resolves.toEqual(catalog);
+      expect(await topic).toBe(challenge);
+      expect(client.getQueryState(query.queryKey)).toMatchObject({
+        data: catalog,
+        status: 'success',
+        isInvalidated: false
+      });
+
+      await expect(readEmojiCatalogOnce(client, read)).resolves.toEqual(catalog);
+      await client.fetchQuery({ ...query.request, staleTime: 0 });
+      expect(client.getQueryData(query.queryKey)).toEqual(catalog);
+      expect(read).toHaveBeenCalledTimes(2);
+    }
+  );
+
   it('keeps the draft result when a parallel title read subsequently fails', async () => {
     const client = createAppQueryClient();
     const pending = Promise.withResolvers<DiscourseEmojiUrlMap>();
-    const title = client.fetchQuery(titleEmojiQuery(() => pending.promise, true));
+    const title = client.fetchQuery(titleEmojiQuery(() => pending.promise, true).request);
     await readEmojiCatalogOnce(client, async () => ({}));
     pending.reject(new Error('offline'));
-    await expect(title).resolves.toEqual({});
+    await expect(title).rejects.toThrow('offline');
     const next = vi.fn(async () => ({ heart: 'late' }));
     await expect(readEmojiCatalogOnce(client, next)).resolves.toEqual({});
     expect(next).not.toHaveBeenCalled();
@@ -23,11 +56,12 @@ describe('emoji catalog ownership', () => {
     const client = createAppQueryClient();
     const initial = Promise.withResolvers<DiscourseEmojiUrlMap>();
     const next = Promise.withResolvers<DiscourseEmojiUrlMap>();
-    const topic = client.fetchQuery(discourseEmojiQuery('linuxdo', () => initial.promise));
+    const topic = client.fetchQuery(discourseEmojiQuery('linuxdo', () => initial.promise).request);
     const action = readEmojiCatalogOnce(client, () => next.promise);
     initial.resolve({});
     next.resolve({ heart: 'late' });
-    await expect(Promise.all([topic, action])).resolves.toEqual([{}, {}]);
+    await topic;
+    await expect(action).resolves.toEqual({});
     expect(client.getQueryData(forumQueryKeys.emojiUrls('linuxdo'))).toEqual({});
   });
 
@@ -40,7 +74,8 @@ describe('emoji catalog ownership', () => {
       const failure = new Error('offline');
       const old = readEmojiCatalogOnce(client, () => pending.promise, controller.signal);
       const read = vi.fn(async () => ({}));
-      await expect(client.fetchQuery(titleEmojiQuery(read, true))).resolves.toEqual({});
+      await client.fetchQuery(titleEmojiQuery(read, true).request);
+      expect(client.getQueryData(forumQueryKeys.emojiUrls('linuxdo'))).toEqual({});
       if (outcome === 'failed') {
         pending.reject(failure);
         await expect(old).rejects.toBe(failure);
@@ -67,7 +102,8 @@ describe('emoji catalog ownership', () => {
     await expect(readEmojiCatalogOnce(client, read)).resolves.toEqual(catalog);
     pending.resolve({ heart: 'stale' });
     await expect(old).rejects.toBeInstanceOf(RequestCanceledError);
-    await expect(client.fetchQuery(discourseEmojiQuery('linuxdo', read))).resolves.toEqual(catalog);
+    await client.fetchQuery(discourseEmojiQuery('linuxdo', read).request);
+    expect(client.getQueryData(queryKey)).toEqual(catalog);
     expect(read).toHaveBeenCalledTimes(2);
     await readEmojiCatalogOnce(createAppQueryClient(), read);
     await client.invalidateQueries({ queryKey });

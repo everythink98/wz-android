@@ -26,6 +26,9 @@ import expo.modules.video.managers.VideoManager
 import expo.modules.video.mediaSourceProvider
 import expo.modules.video.records.VideoSource
 import java.io.IOException
+import java.net.ProxySelector
+import java.security.Security
+import javax.net.ssl.TrustManagerFactory
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -52,9 +55,13 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
+// OkHttp selects a JVM provider once per process. Its Conscrypt adapter assumes
+// the default trust manager never changes, unlike the app's WebView startup.
+@ConscryptMode(ConscryptMode.Mode.OFF)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class ForumPlayerCacheTest {
   private val context = RuntimeEnvironment.getApplication()
@@ -426,6 +433,46 @@ class ForumPlayerCacheTest {
   fun transportStreamCanStartAsSoonAsItsFirstByteArrives() {
     val item = source("master", ContentType.HLS, hlsAccept)
     segment(item, Uri.parse(origin + "stream")).use { assertEquals(0x47, it.read()) }
+  }
+
+  @Test
+  fun installedVideoProviderFollowsRotationWithoutMovingAnOldPlayerToTheNewClient() {
+    val selector = ProxySelector.getDefault()
+    val algorithm = TrustManagerFactory.getDefaultAlgorithm()
+    try {
+      mediaSourceProvider = null
+      NetworkProxyRuntime.install(context)
+      MockWebServer().use { loopback ->
+        fun playlist(sequence: Long) = MockResponse().setBody(
+          "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:$sequence\n#EXTINF:10,\npart.ts\n"
+        )
+        fun player() = source("live", ContentType.HLS, hlsAccept).apply {
+          uri = Uri.parse(loopback.url("/live.m3u8").toString())
+          headers = requireNotNull(headers) + (FORUM_MEDIA_GENERATION_HEADER to NetworkProxyRuntime.currentReadNetworkGeneration().toString())
+        }
+        val generation = NetworkProxyRuntime.currentReadNetworkGeneration()
+        val first = player()
+        loopback.enqueue(playlist(10))
+        assertEquals(10L, firstLiveSequence(first))
+        val request = requireNotNull(loopback.takeRequest(1, TimeUnit.SECONDS))
+        assertEquals(null, request.getHeader(FORUM_MEDIA_GENERATION_HEADER))
+        assertEquals(null, request.getHeader(FORUM_MEDIA_SOURCE_HEADER))
+        NetworkProxyRuntime.recoverForumReadChannel("linuxdo")
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (NetworkProxyRuntime.mediaClientForGeneration(generation) != null && System.nanoTime() < deadline) Thread.sleep(25)
+        assertEquals(null, NetworkProxyRuntime.mediaClientForGeneration(generation))
+        loopback.enqueue(playlist(11))
+        val error = assertThrows(ExecutionException::class.java) { firstWindow(first) }
+        assertTrue(error.cause is IOException)
+        assertEquals(1, loopback.requestCount)
+        assertEquals(11L, firstLiveSequence(player()))
+        assertEquals(2, loopback.requestCount)
+      }
+    } finally {
+      ProxySelector.setDefault(selector)
+      Security.setProperty("ssl.TrustManagerFactory.algorithm", algorithm)
+      Security.removeProvider("WzWebViewGateway")
+    }
   }
 
   @Test

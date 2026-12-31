@@ -17,6 +17,8 @@ import { FeedScreen } from '@/features/feed/FeedScreen';
 import { FeedRoute, FeedRouteRuntimeProvider, type FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import type { RequestReadVerification } from '@/forum/readRecovery';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
+import { createDiscourseReadingRuntime } from '@/sources/discourseReadingRuntime';
+import { useTopicListItemStates } from '@/forum/useTopicListItemStates';
 import { RequestCanceledError } from '@/platform/network/request';
 import { appQueryClient } from '@/platform/query/serverState';
 import { defaultScheduler, focusManager, notifyManager } from '@tanstack/react-query';
@@ -54,7 +56,7 @@ let mockTabViewProps: MockTabViewProps | null = null;
 let mockPagerPosition: Animated.Value;
 let mockFlashListMountCount = 0;
 let mockFeedPagerRenders = 0;
-const mockRefreshLocation = jest.fn<(id: string, top: number) => void>();
+const mockRefreshLocation = jest.fn<(index: number, top: number) => void>();
 const mockFlashListScrollToOffset = jest.fn<(options: { animated: boolean; offset: number }) => void>();
 const mockActionOpacityTiming = jest.fn<(value: unknown, options?: unknown) => unknown>((value) => value);
 const mockRepeatAnimation = jest.fn((reverse?: boolean) => reverse);
@@ -120,6 +122,7 @@ jest.mock('@shopify/flash-list', () => {
             ? ReactModule.createElement(NativeView, { testID: 'mock-feed-first-visible' })
             : null,
         containerProps: {
+          rows: data,
           accessibilityLabel: props.refreshControl ? '列表，支持下拉刷新' : '列表，无下拉刷新',
           accessibilityElementsHidden: props.accessibilityElementsHidden,
           contentContainerStyle: props.contentContainerStyle,
@@ -142,7 +145,7 @@ jest.mock('@shopify/flash-list', () => {
             data[index] && cellsReady ? { isHeightMeasured: true, y: 100 * index, height: 100 } : undefined,
           getFirstItemOffset: () => 32,
           scrollToIndex: ({ index, viewOffset }: { index: number; viewOffset: number }) => {
-            mockRefreshLocation((data[index] as { id: string }).id, viewOffset);
+            mockRefreshLocation(index, viewOffset);
             setOffsetY(32 + 100 * index - viewOffset);
           },
           scrollToOffset: (options: { animated: boolean; offset: number }) => {
@@ -260,6 +263,7 @@ function createTestFeedGateway(
     identityTrust?: 'confirmed' | 'unknown' | 'none';
     userAgent?: string;
     includeLinuxDoUserAgent?: boolean;
+    reading?: ReadGateway['reading'];
   } = {}
 ) {
   const enabledSources = options.enabledSources ?? defaultControllerSources;
@@ -267,6 +271,7 @@ function createTestFeedGateway(
   const userAgent = options.userAgent ?? 'saved';
   return createReadGateway({
     ...inactiveReadingDependencies(),
+    ...(options.reading && { reading: options.reading }),
     beforeRequest: async () => undefined,
     fetcher,
     anonymousFetcher: fetcher,
@@ -333,7 +338,7 @@ function ControllerFeed({
   dispatch = jest.fn(),
   enabledSources = defaultControllerSources,
   gateway,
-  index = topicStateIndex,
+  index,
   requestReadVerification = async () => true
 }: {
   active?: boolean;
@@ -348,6 +353,7 @@ function ControllerFeed({
   index?: FeedRouteRuntimeValue['topicStateIndex'];
   requestReadVerification?: RequestReadVerification;
 }) {
+  const cards = useTopicListItemStates(readerData, gateway.reading.scope());
   const navigation = {
     ...createNavigationContainerRef<ParamListBase>(),
     dispatch,
@@ -360,7 +366,7 @@ function ControllerFeed({
     notify: jest.fn(),
     onInitialContentReady: jest.fn(),
     readerDataLoaded: true,
-    topicStateIndex: index,
+    topicStateIndex: index ?? cards,
     account: {
       accountSurfaceActive,
       sessions: { yaohuo: yaohuoSession },
@@ -493,11 +499,78 @@ describe('feed initial content readiness', () => {
       });
       if (present) {
         await view.findByText('主题第4条');
-        expect(mockRefreshLocation.mock.calls).toEqual([['2', -15]]);
+        expect(mockRefreshLocation.mock.calls.map(([index, top]) => [list().props.rows[index].id, top])).toEqual([
+          ['2', -15]
+        ]);
       } else {
         expect(view.queryByText('主题第4条')).toBeNull();
         expect(view.getByText('主题第2条')).toBeTruthy();
         expect(mockRefreshLocation).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  it.each([
+    { select: 'before', visited: [1, 2] },
+    { select: 'before', visited: [5] },
+    { select: 'before', visited: [10] },
+    { select: 'during', visited: [1, 2] },
+    { select: 'during', visited: [5] }
+  ])(
+    'restores by identity when unread is selected $select a refresh marking $visited read (FEED-02, FEED-04)',
+    async ({ select, visited }) => {
+      appQueryClient.clear();
+      mockRefreshLocation.mockClear();
+      const reading = createDiscourseReadingRuntime({
+        queryClient: appQueryClient,
+        scope: () => 'linuxdo:7',
+        send: async () => undefined,
+        onVerificationRequired: () => undefined
+      });
+      const first = Array.from({ length: 10 }, (_, index) => index + 1);
+      const page = (ids: number[], read: number[] = []) =>
+        jsonResponse({
+          topic_list: {
+            topics: ids.map((id, index) => ({
+              id,
+              title: `主题第${id}条`,
+              created_at: new Date(Date.UTC(2026, 9, 10, 12, 0, 0) - index * 60_000).toISOString(),
+              posts_count: 2,
+              highest_post_number: 2,
+              last_read_post_number: read.includes(id) ? 1 : null
+            }))
+          }
+        });
+      const pending = Promise.withResolvers<Response>();
+      const read = jest.fn(() => pending.promise).mockResolvedValueOnce(page(first));
+      const gateway = createTestFeedGateway(
+        async (url) => (new URL(url).pathname === '/filter.json' ? page([]) : read()),
+        { authenticated: true, reading }
+      );
+      const view = await renderControllerFeed({ gateway });
+      try {
+        await view.findByText('主题第5条');
+        if (select === 'before') await fireEvent.press(view.getByText('未读'));
+        const list = () => view.getByLabelText('列表，支持下拉刷新');
+        let refresh: Promise<void> | undefined;
+        await act(async () => {
+          refresh = list().props.refreshControl.props.onRefresh();
+        });
+        await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+        if (select === 'during') await fireEvent.press(view.getByText('未读'));
+        await fireEvent.scroll(list(), scrollEvent(447));
+        await act(async () => {
+          pending.resolve(page([99, ...first], visited));
+          await refresh;
+        });
+        const rows = () => (list().props.rows as Topic[]).map((item) => item.id);
+        await waitFor(() => expect(rows()).toEqual([99, ...first].filter((id) => !visited.includes(id)).map(String)));
+        expect(mockRefreshLocation.mock.calls.map(([index, top]) => [rows()[index], top])).toEqual(
+          visited.includes(5) ? [] : [['5', -15]]
+        );
+      } finally {
+        await view.unmount();
+        reading.dispose();
       }
     }
   );

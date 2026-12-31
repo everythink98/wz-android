@@ -414,7 +414,8 @@ describe('Discourse reading lifecycle', () => {
     try {
       const initial = app.getCurrentResult().data!;
       expect(feed.getCurrentResult().data).toBe(initial);
-      expect(initial['1']).toEqual({ visited: true, hasNewReplies: true });
+      expect(initial.visited.has('1')).toBe(true);
+      expect(initial.hasNewReplies.has('1')).toBe(true);
       expect(unrelatedReads).toBe(9999);
       unrelatedReads = 0;
       const session = start('1', [1], { floor: 1, offset: 20 });
@@ -426,8 +427,9 @@ describe('Discourse reading lifecycle', () => {
       session.visible([2]);
       await advance(1000);
       const updated = app.getCurrentResult().data!;
-      expect(updated['1']).toEqual({ visited: true, hasNewReplies: false });
-      expect(initial['1'].hasNewReplies).toBe(true);
+      expect(updated.visited).toBe(initial.visited);
+      expect(updated.hasNewReplies.has('1')).toBe(false);
+      expect(initial.hasNewReplies.has('1')).toBe(true);
       expect(feed.getCurrentResult().data).toBe(updated);
       expect(unrelatedReads).toBe(0);
     } finally {
@@ -448,13 +450,13 @@ describe('Discourse reading lifecycle', () => {
       queryClient.setQueryData(key, { '1': { ...entry, anchor: { floor: 1, offset: 10 } } });
       expect(observer.getCurrentResult().data).toBe(initial);
       queryClient.setQueryData(key, { '2': { ...entry, server: { ...entry.server, topicId: '2' } } });
-      expect(Object.keys(observer.getCurrentResult().data!)).toEqual(['2']);
+      expect([...observer.getCurrentResult().data!.visited]).toEqual(['2']);
       switchAccount();
       observer.setOptions(discourseVisitedQueryOptions('bob'));
       expect(observer.getCurrentResult().data).toBeUndefined();
       runtime.observe([{ topicId: '1', lastReadPostNumber: 0 }], runtime.startRequest());
-      expect(observer.getCurrentResult().data).toEqual({ '1': { visited: false, hasNewReplies: false } });
-      expect(initial['1'].visited).toBe(true);
+      expect(observer.getCurrentResult().data).toEqual({ visited: new Set(), hasNewReplies: new Set() });
+      expect(initial.visited.has('1')).toBe(true);
     } finally {
       stop();
     }

@@ -270,6 +270,7 @@ export function useTopicListViewport({
     stopReplyScroll: stop,
     reportDisplayedRows,
     captureRefreshPosition,
+    interact,
     listProps: {
       initialScrollIndex: directStart && directStart.index >= 0 ? directStart.index : undefined,
       initialScrollIndexParams,

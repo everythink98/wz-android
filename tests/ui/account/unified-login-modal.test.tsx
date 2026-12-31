@@ -46,7 +46,7 @@ import { credentialVault } from '@/platform/storage/credentialVault';
 import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
 
 import { createLoginWebViewFixture } from './loginWebViewFixture';
-import { layoutEvent } from '../../helpers/nativeEvents';
+import { capturePress, layoutEvent } from '../../helpers/nativeEvents';
 import { htmlResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { yaohuoLoginWithTurnstile } from '../../helpers/yaohuoLogin';
 import { expectExcludes, expectNoCalls } from '../checks';
@@ -1037,6 +1037,54 @@ describe('Account confirmation requests', () => {
     await sendSubmitReady('nodeseek', attemptId);
     await sendSubmitReady('nodeseek', attemptId);
     expect(mockStage2InjectedScripts).toHaveLength(1);
+  });
+
+  it.each([
+    ['clear', 'reopen'],
+    ['check', 'reopen'],
+    ['refresh', 'reopen'],
+    ['clear', 'switch'],
+    ['clear', 'reload']
+  ] as const)(
+    'discards a delayed %s button from the previous site login document after %s',
+    async (action, replacement) => {
+      const fetcher = jest.fn<Fetcher>(async () => siteAccountResponse('nodeseek'));
+      const ui = await renderUnifiedRuntime('nodeseek', fetcher, { visibleContentSources: ['nodeseek', 'yaohuo'] });
+      const { view } = ui;
+      await openLoginMethod(ui, 'nodeseek');
+      const tap = capturePress(view.getByTestId(`site-login-webview-${action}-button`));
+      const refresh = () => fireEvent.press(view.getByTestId('site-login-webview-refresh-button'));
+      if (replacement === 'reload') await refresh();
+      else {
+        await fireEvent.press(view.getByTestId('unified-login-close'));
+        await openLoginMethod(ui, replacement === 'switch' ? 'yaohuo' : 'nodeseek');
+      }
+      const mounts = mountCount('login-webview');
+      fetcher.mockClear();
+      const clear = jest.mocked(clearManagedLoginCookies).mockClear();
+      await act(async () => tap());
+      expectNoCalls({ clear, fetcher });
+      expect(mountCount('login-webview')).toBe(mounts);
+      await refresh();
+      expect(mountCount('login-webview')).toBe(mounts + 1);
+    }
+  );
+
+  it('honors the login close button when its opening changes steps before the event arrives', async () => {
+    const ui = await renderUnifiedRuntime('nodeseek');
+    const { view, runtime } = ui;
+    await openFixtureLogin(runtime, 'nodeseek');
+    const close = capturePress(await view.findByTestId('unified-login-close'));
+    await fireEvent.press(await view.findByTestId('login-method-site-webview'));
+    await act(async () => close());
+    expect(view.queryByTestId('unified-login-header')).toBeNull();
+    await openLoginMethod(ui, 'nodeseek');
+    await act(async () => close());
+    expect(view.getByTestId('unified-login-site-webview')).toBeTruthy();
+    const back = capturePress(view.getByTestId('unified-login-back'));
+    await fireEvent.press(view.getByTestId('site-login-webview-refresh-button'));
+    await act(async () => back());
+    expect(view.getByTestId('custom-login-form-view')).toBeTruthy();
   });
 
   it.each(ALL_LOGIN_SITES)(
@@ -2345,6 +2393,8 @@ describe('Account switching and recovery', () => {
       await openLoginMethod(ui, site);
       await fireEvent(view.getByTestId('login-webview'), 'mainFrameLoadStart', { nativeEvent: { url } });
       fetcher.mockReturnValueOnce(identity.promise).mockImplementation(async () => new Response(body));
+      const clear = jest.mocked(clearManagedLoginCookies).mockClear();
+      const retiredClear = capturePress(view.getByTestId('site-login-webview-clear-button'));
       await fireEvent.press(view.getByText('检测登录'));
       expect(view.queryByTestId('login-webview')).toBeNull();
       await act(() => identity.resolve(new Response(body)));
@@ -2352,6 +2402,8 @@ describe('Account switching and recovery', () => {
 
       const remounted = view.getByTestId('login-webview');
       await fireEvent(remounted, 'mainFrameLoadStart', { nativeEvent: { url } });
+      await act(async () => retiredClear());
+      expect(clear).not.toHaveBeenCalled();
       const confirm = view.getByText(/^确认使用 @/);
       if (action === 'confirm') {
         await fireEvent.press(confirm);
@@ -3200,7 +3252,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
   });
 
-  it.each(['same', 'other'] as const)(
+  it.each(['same', 'other', 'new-account'] as const)(
     'rechecks the selected NodeSeek account after an email receipt without an identity (%s)',
     async (probe) => {
       await seedSiteAccount('nodeseek', '7', 'alice');
@@ -3209,27 +3261,48 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
       const ticket = await runtime().write.ensureWritableSession('nodeseek');
       await openFixtureLogin(runtime, 'nodeseek');
       await fireEvent.press(await view.findByTestId('login-method-email'));
-      await fireEvent.changeText(view.getByLabelText('邮箱地址'), 'address@example.org');
-      await fireEvent.changeText(view.getByLabelText('邮箱验证码'), '123456');
-      await fireEvent.press(view.getByRole('button', { name: '验证并登录' }));
-      await waitForCleanSubmit(view);
-      await sendSubmitResult('nodeseek', extractStage2AttemptId(), { outcome: 'credential-submit', writeSent: true });
+      const submitEmail = async (email: string) => {
+        await fireEvent.changeText(view.getByLabelText('邮箱地址'), email);
+        await fireEvent.changeText(view.getByLabelText('邮箱验证码'), '123456');
+        await fireEvent.press(view.getByRole('button', { name: '验证并登录' }));
+        await waitForCleanSubmit(view);
+        await sendSubmitResult('nodeseek', extractStage2AttemptId(), { outcome: 'credential-submit', writeSent: true });
+      };
+      await submitEmail('address@example.org');
       expect(view.queryByText(/尚未确认切换/)).toBeNull();
       expect(canReadPrivate(runtime, 'nodeseek', 'nodeseek:7')).toBe(false);
       expect(notify).not.toHaveBeenCalledWith(expect.stringMatching(/已登录|已切换|已确认/));
       const confirm = await view.findByRole('button', { name: '确认使用 @alice' });
       const previous = runtime().hosts.element.props.customLogin!;
       fetcher.mockClear();
-      if (probe === 'other') fetcher.mockImplementation(async () => siteAccountResponse('nodeseek', '8', 'bob'));
+      if (probe !== 'same') fetcher.mockImplementation(async () => siteAccountResponse('nodeseek', '8', 'bob'));
       await fireEvent.press(confirm);
       expect(fetcher).toHaveBeenCalledTimes(1);
       expect(mountCount(submitWebView)).toBe(1);
-      if (probe === 'other') {
+      if (probe !== 'same') {
         expect(await view.findByRole('button', { name: '确认使用 @bob' })).toBeTruthy();
         await act(async () => previous.onPendingConfirmation('retry-confirmation'));
         expect(fetcher).toHaveBeenCalledTimes(1);
         expect(canReadPrivate(runtime, 'nodeseek', 'nodeseek:8')).toBe(false);
         expect(notify).not.toHaveBeenCalledWith(expect.stringMatching(/已登录|已切换|已确认/));
+        await fireEvent.press(view.getByRole('button', { name: '重新登录' }));
+        if (probe === 'new-account')
+          fetcher.mockImplementation(async () => siteAccountResponse('nodeseek', '9', 'carol'));
+        await submitEmail('retry@example.org');
+        if (probe === 'other') {
+          expect(canReadPrivate(runtime, 'nodeseek', 'nodeseek:8')).toBe(false);
+          await expect(runtime().write.ensureWritableSession('nodeseek')).rejects.toMatchObject({
+            reason: 'identity_pending'
+          });
+          expect(notify).not.toHaveBeenCalledWith(expect.stringMatching(/已登录|已切换|已确认/));
+          await fireEvent.press(await view.findByRole('button', { name: '确认使用 @bob' }));
+        }
+        const expected = probe === 'other' ? 'nodeseek:8' : 'nodeseek:9';
+        expect(canReadPrivate(runtime, 'nodeseek', expected)).toBe(true);
+        await expect(runtime().write.ensureWritableSession('nodeseek')).resolves.toMatchObject({
+          identityKey: expected
+        });
+        expect(mountCount(submitWebView)).toBe(2);
         return;
       }
       expect(view.queryByTestId('unified-login-header')).toBeNull();

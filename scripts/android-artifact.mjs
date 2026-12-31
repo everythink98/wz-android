@@ -12,7 +12,10 @@ import {
   mkdirSync
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
+import { XMLParser, XMLValidator } from 'fast-xml-parser';
+import backupRules from '../plugins/readerBackupRules.js';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -109,6 +112,69 @@ function matchesPurpose(entry, purpose) {
   return entry === 'index.ts' ? ['local', 'release', 'smoke'].includes(purpose) : !!entry && purpose === 'proof';
 }
 
+// Compare XML structure without treating indentation, attribute order or include order as policy.
+function backupScope(node) {
+  if (Array.isArray(node)) return new Set(node.map(backupScope));
+  if (!node || typeof node !== 'object') return node;
+  return Object.fromEntries(
+    Object.entries(node)
+      .filter(([key, value]) => key !== '#text' || value.trim())
+      .map(([key, value]) => [key, backupScope(value)])
+  );
+}
+
+function assertBackupRules(root, allowBackup = true) {
+  const parser = new XMLParser({
+    ignoreAttributes: false,
+    ignoreDeclaration: true,
+    trimValues: false,
+    parseTagValue: false
+  });
+  function invalid(file) {
+    throw new Error(
+      `BLOCKED_BY_ENV Android 备份规则不符或不可读（${path.relative(root, file)}），请重新生成 Android 工程。`
+    );
+  }
+  function readXml(file) {
+    try {
+      const xml = readFileSync(file, 'utf8');
+      if (XMLValidator.validate(xml) === true) return parser.parse(xml);
+    } catch {
+      // Missing or malformed generated files need the same recovery.
+    }
+    invalid(file);
+  }
+
+  const expected = backupRules.map((rule) => ({ ...rule, scope: backupScope(parser.parse(rule.xml)) }));
+  for (const source of ['main', 'release']) {
+    const directory = path.join(root, 'android/app/src', source);
+    const manifest = path.join(directory, 'AndroidManifest.xml');
+    if (source === 'main' || existsSync(manifest)) {
+      const app = readXml(manifest).manifest?.application;
+      const removed = app?.['@_tools:remove']?.split(',').map((name) => name.trim()) ?? [];
+      if (Array.isArray(app) || ['remove', 'removeAll'].includes(app?.['@_tools:node'])) invalid(manifest);
+      const required = source === 'main' || app?.['@_tools:node'] === 'replace';
+      const enabled = app?.['@_android:allowBackup'];
+      if ((required || enabled !== undefined) && (enabled ?? 'true') !== String(allowBackup)) invalid(manifest);
+      for (const { attribute, resource } of expected) {
+        const value = app?.['@_' + attribute];
+        if (removed.includes(attribute) || ((required || value !== undefined) && value !== '@xml/' + resource))
+          invalid(manifest);
+      }
+    }
+    // A qualified resource or a release override can supersede the default XML.
+    const res = path.join(directory, 'res');
+    const folders = existsSync(res) ? readdirSync(res).filter((name) => name.startsWith('xml-')) : [];
+    for (const folder of ['xml', ...folders]) {
+      for (const { resource, scope } of expected) {
+        const file = path.join(res, folder, resource + '.xml');
+        if ((source !== 'main' || folder !== 'xml') && !existsSync(file)) continue;
+        if (!isDeepStrictEqual(backupScope(readXml(file)), scope)) invalid(file);
+      }
+    }
+  }
+}
+
 export function androidInputs(root, entry, purpose) {
   if (!matchesPurpose(entry, purpose)) throw new Error('BLOCKED_BY_ENV APK 用途与入口不符');
   const inputs =
@@ -119,6 +185,7 @@ export function androidInputs(root, entry, purpose) {
   const required = [];
   if (purpose === 'local' || purpose === 'proof') {
     const { expo } = JSON.parse(readFileSync(path.join(root, 'app.json'), 'utf8'));
+    assertBackupRules(root, expo.android.allowBackup);
     const main = 'android/app/src/main/java/' + expo.android.package.replaceAll('.', '/');
     required.push(main + '/MainApplication.kt', main + '/MainActivity.kt');
     inputs.push(

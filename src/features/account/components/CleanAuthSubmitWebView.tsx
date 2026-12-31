@@ -1,8 +1,8 @@
 import { useWebViewDocumentMount } from './useWebViewDocumentMount';
-import { useCallback, useContext, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { View } from 'react-native';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
-import { AppWebView, ManagedWebViewSession } from '@/ui/AppWebView';
+import { AppWebView, useManagedWebViewSession } from '@/ui/AppWebView';
 import {
   buildStage2ShellHtml,
   getCustomLoginSiteOrigin,
@@ -45,7 +45,7 @@ export function CleanAuthSubmitWebView({
   const callbacks = useCommittedRef({ onResult, canSubmit });
   const requestRef = useCommittedRef(request);
 
-  const protectedWrite = useContext(ManagedWebViewSession);
+  const protectedWrite = useManagedWebViewSession();
   const targetOrigin = getCustomLoginSiteOrigin(request.site);
   const allowedOrigins = useMemo(() => [targetOrigin] as const, [targetOrigin]);
   const html = useMemo(

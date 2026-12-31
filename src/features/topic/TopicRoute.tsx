@@ -157,7 +157,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   });
   const {
     state: { replyComposerIntent, replyEditRecovery, selectedTopic },
-    commands: { composer: topicComposer }
+    commands: { composer: topicComposer, position }
   } = topicSession;
   const openTopicRoute = useCallback(
     (nextTopic: Topic, location?: TopicLocationTarget) => {
@@ -184,12 +184,13 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     if (navigation.isFocused()) navigation.push('User', { user });
   });
   const requestTopicLocation = useCallback(
-    (location: TopicLocationTarget) => {
+    (location: TopicLocationTarget, origin: 'reader' | 'receipt') => {
       if (!navigation.isFocused()) return;
+      if (origin === 'reader') position.interact();
       locationRequestIdRef.current = Math.max(locationRequestIdRef.current, route.params.locationRequestId ?? 0) + 1;
       navigation.setParams({ location, locationRequestId: locationRequestIdRef.current });
     },
-    [navigation, route.params.locationRequestId]
+    [navigation, position, route.params.locationRequestId]
   );
   const linuxDoSession = runtime.account.sessionViewModels.linuxdo;
   const topicController = useTopicController({
@@ -203,7 +204,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     notify: runtime.notify,
     onRetryIdentityStatus: runtime.account.reconcileAccountStatus,
     onOpenTopic: openTopicRoute,
-    onReplyLocationResolved: requestTopicLocation,
+    onReplyLocationResolved: (target) => requestTopicLocation(target, 'receipt'),
     readerData: runtime.reader.data,
     requestReadVerification: runtime.account.requestReadVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
@@ -213,6 +214,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     topicSession
   });
   const {
+    foreground,
     openTopic,
     refreshTopicReplies,
     refreshWholeTopic,
@@ -223,19 +225,22 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     topicQueryKey,
     topicReplies
   } = topicController;
+  // Related links remain usable after navigating back. A jump changes the
+  // current list and its filters, so it belongs to the visit that issued it.
+  const openRelatedTopic = useLatestCallback((target: Topic, location?: TopicLocationTarget) => {
+    if (!foreground.isCurrent()) return;
+    if (location) openTopicRoute(target, location);
+    else void openTopic(target);
+  });
   const openTopicDestination = useCallback(
     (nextTopic: Topic, location?: TopicLocationTarget) => {
-      if (!location) {
-        void openTopic(nextTopic);
+      if (location && nextTopic.source === topic.source && nextTopic.id === topic.id) {
+        if (foreground.isCurrent()) requestTopicLocation(location, 'reader');
         return;
       }
-      if (nextTopic.source === topic.source && nextTopic.id === topic.id) {
-        requestTopicLocation(location);
-        return;
-      }
-      openTopicRoute(nextTopic, location);
+      openRelatedTopic(nextTopic, location);
     },
-    [openTopic, openTopicRoute, requestTopicLocation, topic.id, topic.source]
+    [foreground, openRelatedTopic, requestTopicLocation, topic.id, topic.source]
   );
   const topicLayoutDetail = useStableTopicLayoutDetail(topicDetail);
   const mediaSessionIdentity = useForumMediaSessionIdentity(topic.source);
@@ -429,7 +434,6 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   const openTopicShare = () => {
     if (shareScope) setShareSelection({ kind: 'options', topic: currentDetail || topic, scope: shareScope });
   };
-  const stableOpenTopic = useLatestCallback(openTopicDestination);
   type RefreshPosition = Parameters<typeof topicController.refreshFromMenu>[1];
   const stableRefreshReplies = useLatestCallback((anchor?: RefreshPosition) =>
     topicController.refreshFromMenu('replies', anchor)
@@ -511,7 +515,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                   openReadingSettings: () => {
                     if (navigation.isFocused()) navigation.push('ReadingSettings');
                   },
-                  openTopic: stableOpenTopic,
+                  openTopic: openTopicDestination,
                   openUser: stableOpenUser,
                   refreshReplies: stableRefreshReplies,
                   refreshTopic: stableMenuTopic,

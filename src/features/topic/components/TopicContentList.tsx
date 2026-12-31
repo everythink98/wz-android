@@ -545,6 +545,7 @@ export const TopicContentList = memo(function TopicContentList({
     stopReplyScroll,
     reportDisplayedRows,
     captureRefreshPosition,
+    interact,
     listProps
   } = useTopicListViewport({
     active,
@@ -562,6 +563,7 @@ export const TopicContentList = memo(function TopicContentList({
     revealSearch: revealCommentSearch
   });
   useImperativeHandle(refreshPosition, () => captureRefreshPosition, [captureRefreshPosition]);
+  useImperativeHandle(commands.position.readerInteraction, () => interact, [interact]);
   const entryLoadingLabel =
     topic && read.readingEntry?.canShowTopic === false && read.readingEntry.location
       ? '正在定位阅读位置'

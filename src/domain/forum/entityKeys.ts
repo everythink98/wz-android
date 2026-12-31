@@ -1,4 +1,4 @@
-import type { Category, Source, Topic, UserProfile } from './models';
+import type { Category, Source, Topic, UserProfile, UserReference } from './models';
 
 // These strings also identify existing on-device records and backup entries.
 function forumKey({ source, id }: { source: Source; id: string }) {
@@ -22,15 +22,27 @@ export function userKey(user: Pick<UserProfile, 'source' | 'id'>) {
 
 // linux.do addresses profiles by name. Keep a separate reference distinct even
 // when it is not sufficient to prove which account owns that name.
-export function userProfileIdentity(source: Source, id?: string, username?: string) {
+export type UserProfileReference = Pick<UserReference, 'id' | 'username' | 'linuxDoUserId'>;
+
+export function userProfileIdentity(source: Source, reference: UserProfileReference) {
+  const { id, username, linuxDoUserId } = reference;
   const name = source === 'linuxdo' && username?.trim();
-  if (name && id && id !== name) return { userId: name, referenceId: id };
+  if (name && id && (id !== name || linkedLinuxDoId(id, name, linuxDoUserId))) return { userId: name, referenceId: id };
   return { userId: id ?? username ?? '' };
 }
 
-// A /u/ link puts its username in both fields, including for a numeric name.
-export function linkedLinuxDoId(id: string, username?: string) {
-  return username && id !== username && /^\d+$/.test(id) ? id : undefined;
+// A /u/ link puts its username in both fields. Equal digits require the
+// separate numeric id observed on the actual profile.
+export function linkedLinuxDoId(id: string, username?: string, linuxDoUserId?: number | null) {
+  if (!username || !/^\d+$/.test(id)) return;
+  if (id !== username) return id;
+  if (
+    typeof linuxDoUserId === 'number' &&
+    Number.isSafeInteger(linuxDoUserId) &&
+    linuxDoUserId > 0 &&
+    String(linuxDoUserId) === id
+  )
+    return id;
 }
 
 export class ProfileOwnerMismatch extends Error {}

@@ -186,7 +186,7 @@ export const UserScreen = memo(function UserScreen({
   const [topBarHeight, setTopBarHeight] = useState(56);
   const routeUser = requestedUser || profile;
   const userIdentity = routeUser
-    ? JSON.stringify([routeUser.source, userProfileIdentity(routeUser.source, routeUser.id, routeUser.username)])
+    ? JSON.stringify([routeUser.source, userProfileIdentity(routeUser.source, routeUser)])
     : '';
   const displayName = user?.displayName || user?.username || user?.id || '用户';
   const userSubtitle = user

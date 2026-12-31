@@ -553,6 +553,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       !state ||
       !current ||
       !isSameLoginView(current, state) ||
+      siteLoginView(current)?.document !== siteLoginView(state)?.document ||
       current.inlineCaptchaGeneration !== state.inlineCaptchaGeneration ||
       login.signal.aborted ||
       !optionsRef.current.isSourceEnabled(current.site)
@@ -960,22 +961,22 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   );
 
   // Site login and GitHub OAuth callbacks
-  const { isSiteLoginClearing, siteLoginBlockMessage, ...siteLoginPage } = useSiteLoginPage(
+  const { currentSiteLogin, siteLoginBlockMessage, ...siteLoginPage } = useSiteLoginPage(
     state,
+    renderedAttempt,
     optionsRef,
     dispatch,
     forgetObservation
   );
 
   const onSiteLoginWebViewCheckLogin = useCallback(async () => {
-    const current = siteLoginView(login.current);
-    if (!current || isSiteLoginClearing()) return;
+    const current = currentSiteLogin();
+    if (!current) return;
     const page = sessionInitPageRef.current;
     let initialized = false;
     if (current.site === 'linuxdo' && page && linuxDoSessionCheck(page) === 'initialized') {
       initialized = await checkLoginPageCookies(page);
-      if (!isSameLoginView(login.current, current) || sessionInitPageRef.current !== page || login.signal.aborted)
-        return;
+      if (!currentSiteLogin() || sessionInitPageRef.current !== page) return;
     }
     const { sessionId, attemptId } = current;
     if (current.phase === 'github_oauth') dispatch({ type: 'github-oauth-landed', sessionId, attemptId, initialized });
@@ -986,12 +987,12 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         attemptId,
         needsSessionInit: current.site === 'linuxdo' && !initialized
       });
-  }, [dispatch, isSiteLoginClearing, login]);
+  }, [currentSiteLogin, dispatch]);
 
   const onSiteLoginWebViewMessage = useCallback(
-    (event: WebViewMessageEvent, attemptId: string, probeId: number) => {
-      const current = siteLoginView(login.current);
-      if (current?.attemptId !== attemptId) return;
+    (event: WebViewMessageEvent, probeId: number) => {
+      const current = currentSiteLogin();
+      if (!current) return;
       if (current.site === 'linuxdo') {
         const parsed = parseSessionInitProbeMessage(event, probeId);
         if (!parsed) return;
@@ -999,7 +1000,11 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         if (sameLoginPageReport(sessionInitPageRef.current, parsed.page)) return;
         sessionInitPageRef.current = parsed.page;
         if (parsed.page.hasChallengeMarker !== false) return;
-        const evidence = { type: 'login-webview-session', sessionId: current.sessionId, attemptId } as const;
+        const evidence = {
+          type: 'login-webview-session',
+          sessionId: current.sessionId,
+          attemptId: current.attemptId
+        } as const;
         if (parsed.page.pageStatus === 'logged-out') {
           dispatch({ ...evidence, status: 'logged-out' });
           return;
@@ -1018,7 +1023,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           void onSiteLoginWebViewCheckLogin();
         } else if (linuxDoSessionCheck(parsed.page) === 'initialized') {
           void checkLoginPageCookies(parsed.page).then((initialized) => {
-            if (initialized && sessionInitPageRef.current === parsed.page && !login.signal.aborted) {
+            if (initialized && sessionInitPageRef.current === parsed.page && currentSiteLogin()) {
               dispatch({ ...evidence, status: 'initialization-completed' });
             }
           });
@@ -1037,7 +1042,13 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         }
       }
     },
-    [commitLinuxDoWebViewUserAgent, commitNodeSeekWebViewUserAgent, dispatch, login, onSiteLoginWebViewCheckLogin]
+    [
+      commitLinuxDoWebViewUserAgent,
+      commitNodeSeekWebViewUserAgent,
+      currentSiteLogin,
+      dispatch,
+      onSiteLoginWebViewCheckLogin
+    ]
   );
 
   // Derived view values
@@ -1149,16 +1160,16 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
 
   const siteLoginWebViewNavigation = useCallback(
     (request: LoginNavigationRequest) => {
-      const current = login.current;
+      const current = currentSiteLogin();
       if (!current) return false;
-      if (current.site === 'linuxdo' && (current.phase === 'github_oauth' || current.phase === 'site_login_webview')) {
+      if (current.site === 'linuxdo') {
         return loginNavigation.linuxdoOAuth
           ? loginNavigation.linuxdoOAuth(request)
           : shouldOpenLinuxDoLoginWebViewUrl(request.url, 'github-oauth');
       }
       return loginNavigation[current.site](request);
     },
-    [login, loginNavigation]
+    [currentSiteLogin, loginNavigation]
   );
 
   const credentialSaved = site ? credentialSummaries[site].hasCredential : false;
@@ -1199,7 +1210,10 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     openCustomLogin,
     ...browser.controls,
     closeCustomLogin,
-    isCurrentView: () => isSameLoginView(login.current, state),
+    canDismiss: (scope: 'opening' | 'step') =>
+      scope === 'opening'
+        ? !!state && isActiveCustomLoginSession(login.current, state.sessionId)
+        : isSameLoginView(login.current, state),
     onAccessChallengeContinue: () => {
       if (state?.phase !== 'access_challenge' || !isSameLoginView(login.current, state)) return;
       const next = state.continuation;
