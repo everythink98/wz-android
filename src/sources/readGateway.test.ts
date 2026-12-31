@@ -171,7 +171,6 @@ it('does not publish a superseded emoji read over a newer session success (ACCOU
   ]);
   first.resolve(response('old'));
   await expect(previous).rejects.toBeInstanceOf(RequestCanceledError);
-  await expect(gateway.getEmojiUrls({ source: 'linuxdo' })).resolves.toEqual(current);
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 

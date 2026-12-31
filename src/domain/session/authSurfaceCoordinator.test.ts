@@ -41,7 +41,7 @@ describe('auth surface coordinator', () => {
     const registry = createAuthSurfaceRegistry();
     const prepare = vi.fn(async () => undefined);
     const first = beginAccountSurface(registry, 'linuxdo-store', true, account, prepare);
-    finishAuthSurface(registry, first.ticket.surface, 'cancel');
+    finishAuthSurface(registry, first.ticket, 'cancel');
     const closing = claimAuthSurfaceReconciliation(registry, 'linuxdo', {
       kind: 'closed',
       ticket: first.ticket,
@@ -50,7 +50,7 @@ describe('auth surface coordinator', () => {
     expect(closing.untouchedTicket).toEqual(first.ticket);
     expect(closing.ownsDocuments()).toBe(true);
     const next = beginAccountSurface(registry, 'linuxdo-login', true, account, prepare);
-    finishAuthSurface(registry, next.ticket.surface, 'authoritative-recovery');
+    finishAuthSurface(registry, next.ticket, 'authoritative-recovery');
     expect(closing.isCurrent()).toBe(false);
     expect(closing.canComplete()).toBe(false);
     expect(closing.ownsDocuments()).toBe(false);
@@ -65,7 +65,7 @@ describe('auth surface coordinator', () => {
     expect(prepare).toHaveBeenCalledOnce();
     expect(replacement.ticket).toEqual(first.ticket);
     expect(openSurfacePreparation(registry, 'linuxdo')).toBe(first.preparation);
-    finishAuthSurface(registry, first.ticket.surface, 'cancel');
+    finishAuthSurface(registry, first.ticket, 'cancel');
     expect(openSurfacePreparation(registry, 'linuxdo')).toBeUndefined();
     expect(
       claimAuthSurfaceReconciliation(registry, 'linuxdo', {
@@ -99,7 +99,7 @@ describe('auth surface coordinator', () => {
   it('keeps a failed companion blocked through retry without interrupting other sites', async () => {
     const registry = createAuthSurfaceRegistry();
     const ticket = beginAuthSurface(registry, { ...nodeSeek, surface: 'nodeimage-auth', sessionEpoch: 1 });
-    finishAuthSurface(registry, ticket.surface, 'close-button');
+    finishAuthSurface(registry, ticket, 'close-button');
     const stillSaving = Promise.withResolvers<void>();
     const first = trackAuthReconciliation(registry, ticket.source, stillSaving.promise);
     await trackAuthReconciliation(registry, ticket.source, Promise.resolve());
@@ -121,12 +121,13 @@ describe('auth surface coordinator', () => {
   it('blocks a second linux.do document until the reading handoff settles', async () => {
     const registry = createAuthSurfaceRegistry();
     beginAuthSurface(registry, { ...linuxDo, surface: 'linuxdo-credit' }, false);
-    closeOtherAuthSurfaces(registry, 'linuxdo-login', (surface, reason) =>
-      finishAuthSurface(registry, surface, reason)
-    );
+    closeOtherAuthSurfaces(registry, 'linuxdo-login', (surface, reason) => {
+      const ticket = registry.active[surface];
+      if (ticket) finishAuthSurface(registry, ticket, reason);
+    });
     showAuthSurface(registry, 'linuxdo-login');
     await trackAuthReconciliation(registry, 'linuxdo', Promise.resolve());
-    const closed = finishAuthSurface(registry, 'linuxdo-login', 'authoritative-recovery');
+    const closed = finishAuthSurface(registry, 'linuxdo-reading', 'authoritative-recovery');
     expect(closed?.companions).toMatchObject([{ surface: 'linuxdo-credit' }]);
     const check = Promise.withResolvers<void>();
     const active = trackAuthReconciliation(registry, 'linuxdo', check.promise);
@@ -162,7 +163,7 @@ describe('auth surface coordinator', () => {
         sessionEpoch: 4
       });
 
-      expect(finishAuthSurface(registry, surface, reason)).toMatchObject({
+      expect(finishAuthSurface(registry, ticket, reason)).toMatchObject({
         shouldReconcile: false
       });
       expect(registry.visible).toBeNull();
@@ -208,16 +209,16 @@ describe('auth surface coordinator', () => {
   it('offers one retry when a disabled reading document leaves a companion without work', async () => {
     const registry = createAuthSurfaceRegistry();
     const ticket = beginAuthSurface(registry, { ...linuxDo, surface: 'linuxdo-store' });
-    closeOtherAuthSurfaces(registry, 'linuxdo-login', (surface, reason) =>
-      finishAuthSurface(registry, surface, reason)
-    );
+    closeOtherAuthSurfaces(registry, 'linuxdo-login', (surface, reason) => {
+      if (surface === ticket.surface) finishAuthSurface(registry, ticket, reason);
+    });
     showAuthSurface(registry, 'linuxdo-login');
     await trackAuthReconciliation(registry, ticket.source, Promise.resolve());
     expect(needsAccountHandoff(registry, ticket.source)).toBe(false);
     expect(canBeginSiteVerification(registry, ticket.source)).toBe(false);
 
     discardLinuxDoHandoffs(registry);
-    expect(finishAuthSurface(registry, 'linuxdo-login', 'source-disabled')?.companions).toEqual([]);
+    expect(finishAuthSurface(registry, 'linuxdo-reading', 'source-disabled')?.companions).toEqual([]);
     expect(promoteUnresolvedReconciliations(registry, ticket.source)).toBe(true);
     expect(pendingAuthHandoff(registry, ticket.source)).toBeUndefined();
     expect(needsAccountHandoff(registry, ticket.source)).toBe(true);
@@ -229,20 +230,23 @@ describe('auth surface coordinator', () => {
   it('does not transfer a replacement document to an earlier login', () => {
     const registry = createAuthSurfaceRegistry();
     const credit = { ...linuxDo, surface: 'linuxdo-credit' } as const;
-    beginAuthSurface(registry, credit, false);
-    closeOtherAuthSurfaces(registry, 'linuxdo-login', (name, reason) => finishAuthSurface(registry, name, reason));
+    const first = beginAuthSurface(registry, credit, false);
+    closeOtherAuthSurfaces(registry, 'linuxdo-login', (name, reason) => {
+      if (name === first.surface) finishAuthSurface(registry, first, reason);
+    });
     showAuthSurface(registry, 'linuxdo-login');
     const replacement = beginAuthSurface(registry, credit, false);
-    expect(finishAuthSurface(registry, 'linuxdo-login', 'close-button')?.companions).toEqual([]);
+    expect(finishAuthSurface(registry, first, 'success')).toBeNull();
+    expect(finishAuthSurface(registry, 'linuxdo-reading', 'close-button')?.companions).toEqual([]);
     expect(isAuthTicketOpen(registry, replacement)).toBe(true);
   });
 
   it('allows one visible surface while older close barriers reconcile', () => {
     const registry = createAuthSurfaceRegistry();
-    beginAuthSurface(registry, { ...nodeLogin });
+    const first = beginAuthSurface(registry, { ...nodeLogin });
 
     closeOtherAuthSurfaces(registry, 'yaohuo-login', (surface, reason) => {
-      finishAuthSurface(registry, surface, reason);
+      if (surface === first.surface) finishAuthSurface(registry, first, reason);
     });
     beginAuthSurface(registry, {
       source: 'yaohuo',

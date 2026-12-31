@@ -145,6 +145,7 @@ export type ChatDeliveryScan = ChatDeliveryObservation | PreparedChatDelivery;
 const threadKey = ({ channelId, threadId }: ChatThread) => channelId + ':' + threadId;
 const receiptPrefix = 'chat-message:';
 const receipt = (messageId: number) => receiptPrefix + messageId;
+export const isChatReceipt = (id: string) => id.startsWith(receiptPrefix);
 export function chatHistoryAnchor(messages: readonly { id: number; createdAtMs?: number }[]): HistoryAnchor {
   return {
     orderedIds: [...new Set(messages.map((m) => m.id))].slice(-historyLimit),
@@ -531,9 +532,5 @@ export function decideChatDelivery(
       work.push(next);
   }
   for (const id of scan.retained.values()) if (known.has(id)) settled.add(id);
-  // During an outage the missing directory cannot tell us which unread chat IDs have disappeared.
-  if (scan.incomplete) {
-    for (const id of known) if (id.startsWith(receiptPrefix)) settled.add(id);
-  }
   return { state, settled, rows, work, toConfirm, overflow };
 }

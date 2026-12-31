@@ -4737,6 +4737,25 @@ describe('Composer editor runtime codec', () => {
     }
   );
 
+  it.each([
+    ['code', 'a`b'],
+    ['code', '`a``b`'],
+    ['code', ' a`b '],
+    ['code', 'a\n```\nb'],
+    ['code-block', 'a\n````\nb']
+  ] as const)('preserves backticks in %s selections %j (WRITE-05)', async (action, text) => {
+    const { host, toolbarAction, send, command } = await mountSource('前' + text + '后');
+    const view = sourceView(host);
+    await act(async () => view.dispatch({ selection: { anchor: 1, head: 1 + text.length } }));
+    await toolbarAction(action);
+    await command({ name: 'undo' });
+    expect(view.state.doc.toString()).toBe('前' + text + '后');
+    await command({ name: 'redo' });
+    await send(modeMessage('rich'));
+    const doc = editorDocument(host);
+    expect(Array.from(doc.querySelectorAll('code'), (code) => code.textContent)).toEqual([text]);
+  });
+
   it('excludes rich-to-source synchronization from CodeMirror undo', async () => {
     const { send, command, readDraft } = await mountRuntime({ markdown: '保留正文' });
 

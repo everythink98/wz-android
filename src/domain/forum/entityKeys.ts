@@ -19,3 +19,18 @@ export function userKey(user: Pick<UserProfile, 'source' | 'id'>) {
   }
   return forumKey(user);
 }
+
+// linux.do addresses profiles by name. Keep a separate reference distinct even
+// when it is not sufficient to prove which account owns that name.
+export function userProfileIdentity(source: Source, id?: string, username?: string) {
+  const name = source === 'linuxdo' && username?.trim();
+  if (name && id && id !== name) return { userId: name, referenceId: id };
+  return { userId: id ?? username ?? '' };
+}
+
+// A /u/ link puts its username in both fields, including for a numeric name.
+export function linkedLinuxDoId(id: string, username?: string) {
+  return username && id !== username && /^\d+$/.test(id) ? id : undefined;
+}
+
+export class ProfileOwnerMismatch extends Error {}

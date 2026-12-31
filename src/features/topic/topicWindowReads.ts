@@ -364,13 +364,11 @@ export function topicWindowReads(
       const message = refreshMessage(before, second ? [page, second] : [page], detail, whole ? topicNow : undefined);
       if (!anchor) return { message };
       const displayed = inOpening || !second ? page : second;
-      const { replyFilter, commentQuery } = input.topicSession.state;
       const rows = filterTopicReplies({
         source,
         topicDetail: topicNow,
         topicReplies: displayed.items,
-        replyFilter,
-        commentQuery
+        ...input.topicSession.state.filters
       });
       const match = findReplyLocation(rows, anchor);
       if (match) return { message, anchor: { ...anchor, commentId: match.commentId, floor: match.floor } };

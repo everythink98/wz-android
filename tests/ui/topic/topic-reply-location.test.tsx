@@ -391,37 +391,72 @@ describe('topic reply location', () => {
     await waitForReplies(hook, [firstReply]);
   });
 
-  it.each([false, true])('keeps a late target window subordinate to reader cancellation=%s', async (cancelled) => {
-    const target = { ...firstReply, floor: 50, commentId: 150, author: 'late-target' };
-    const detail: TopicDetail = pagedFirstDetail(50, 10);
-    const targetPage: RepliesResponse = tenReplyPage([target], { current: 5, previous: 4, next: null });
-    const pending = Promise.withResolvers<RepliesResponse>();
-    const getReplies = jest.fn<TestGetReplies>(async (request) => {
-      if (replyRequestTarget(request)?.floor === 50) return pending.promise;
-      return { items: [firstReply], currentPage: 1, hasMore: true, nextPage: 2, nextOffset: 10 };
-    });
-    const hook = await renderTopicController({
-      readGateway: replyPageGateway(detail, getReplies)
-    });
-    let request: Promise<ReplyLocationRequestOutcome> | undefined;
-    try {
-      await waitForReplies(hook, [firstReply]);
-      const originalReplies = hook.result.current.controller.topicReplies;
-      ({ pending: request } = await actStart(() => hook.result.current.controller.requestReplyLocation({ floor: 50 })));
-      await waitFor(() =>
-        expect(getReplies.mock.calls.some(([value]) => replyRequestTarget(value)?.floor === 50)).toBe(true)
-      );
-      await waitForState(() => expect(hook.result.current.controller.loadingMoreReplies).toBe(true));
-      if (cancelled) hook.result.current.controller.cancelReplyLocation();
-      if (cancelled) await waitFor(() => expect(hook.result.current.controller.loadingMoreReplies).toBe(false));
-      await actResolveAndWait(pending, () => request, targetPage);
-      if (cancelled) expect(hook.result.current.controller.topicReplies).toBe(originalReplies);
-      else await waitForReplies(hook, [target]);
-      await expect(request).resolves.toBe(cancelled ? 'stale' : 'window-ready');
-    } finally {
-      await actResolveAndWait(pending, () => request, targetPage);
-      await hook.unmount();
+  it.each(['none', 'drag', 'query', 'filter', 'round trip'])(
+    'keeps a late target window subordinate to %s',
+    async (action) => {
+      const target = { ...firstReply, floor: 50, commentId: 150, author: 'late-target' };
+      const detail: TopicDetail = pagedFirstDetail(50, 10);
+      const targetPage: RepliesResponse = tenReplyPage([target], { current: 5, previous: 4, next: null });
+      const pending = Promise.withResolvers<RepliesResponse>();
+      const getReplies = jest.fn<TestGetReplies>(async (request) => {
+        if (replyRequestTarget(request)?.floor === 50) return pending.promise;
+        return { items: [firstReply], currentPage: 1, hasMore: true, nextPage: 2, nextOffset: 10 };
+      });
+      const hook = await renderTopicController({
+        readGateway: replyPageGateway(detail, getReplies)
+      });
+      let request: Promise<ReplyLocationRequestOutcome> | undefined;
+      try {
+        await waitForReplies(hook, [firstReply]);
+        const originalReplies = hook.result.current.controller.topicReplies;
+        ({ pending: request } = await actStart(() =>
+          hook.result.current.controller.requestReplyLocation({ floor: 50 })
+        ));
+        await waitFor(() =>
+          expect(getReplies.mock.calls.some(([value]) => replyRequestTarget(value)?.floor === 50)).toBe(true)
+        );
+        await waitForState(() => expect(hook.result.current.controller.loadingMoreReplies).toBe(true));
+        const cancelled = action !== 'none';
+        await act(() => {
+          const { session, controller } = hook.result.current;
+          if (action === 'drag') controller.cancelReplyLocation();
+          if (action === 'filter') session.commands.view.changeReplyFilter('images');
+          if (action === 'query' || action === 'round trip') session.commands.view.changeCommentQuery('new');
+          if (action === 'round trip') session.commands.view.changeCommentQuery('');
+        });
+        expect(hook.result.current.controller.loadingMoreReplies).toBe(!cancelled);
+        await actResolveAndWait(pending, () => request, targetPage);
+        if (cancelled) expect(hook.result.current.controller.topicReplies).toBe(originalReplies);
+        else await waitForReplies(hook, [target]);
+        await expect(request).resolves.toBe(cancelled ? 'stale' : 'window-ready');
+      } finally {
+        await actResolveAndWait(pending, () => request, targetPage);
+        await hook.unmount();
+      }
     }
+  );
+
+  it('[TOPIC-03] a new filter retires a jump waiting for verification, even if changed back', async () => {
+    const topic = siteTopic('linuxdo');
+    const verify = jest.fn<RequestReadVerification>().mockResolvedValue(true);
+    const getReplies = jest.fn<TestGetReplies>().mockRejectedValueOnce(new LinuxDoCloudflareError());
+    const hook = await renderTopicController({
+      topic,
+      requestReadVerification: verify,
+      readGateway: replyPageGateway({ ...firstDetail, ...topic }, getReplies)
+    });
+    await waitForReplies(hook, [firstReply]);
+    await actAndWait(() => hook.result.current.controller.requestReplyLocation({ floor: 90 }));
+    await waitForState(() => expect(verify).toHaveBeenCalledTimes(1));
+    const [, , recovery] = verify.mock.calls[0];
+    await act(async () => {
+      const { view } = hook.result.current.session.commands;
+      view.changeReplyFilter('author');
+      view.changeReplyFilter('all');
+      await expect(recovery.resume()).resolves.toBe('stale');
+    });
+    expect(getReplies).toHaveBeenCalledTimes(1);
+    expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
   });
 
   it('rejects a queued floor tap from a previous visit to the same topic (TOPIC-03)', async () => {

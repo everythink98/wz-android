@@ -185,7 +185,7 @@ describe('topic route sessions', () => {
     const refreshedTopic = { ...firstTopic, title: 'Refreshed title' };
     await hook.rerender({ topic: refreshedTopic });
     expect(hook.result.current.state.replyContent).toBe('current draft');
-    expect(hook.result.current.state.replyFilter).toBe('author');
+    expect(hook.result.current.state.filters.replyFilter).toBe('author');
     expect(hook.result.current.state.replyOrder).toBe('newest');
     expect(hook.result.current.state.selectedTopic).toEqual(refreshedTopic);
   });
@@ -2654,7 +2654,7 @@ describe('topic query controller', () => {
     expect(hook.result.current.session.state).toMatchObject({
       selectedTopic: firstTopic,
       replyContent: '',
-      replyFilter: 'author'
+      filters: { replyFilter: 'author' }
     });
     await actResolveAndWait(replacement, () => replacement.promise, { ...firstDetail, title: 'New account' });
     await waitForState(() => expect(hook.result.current.controller.topicDetail?.title).toBe('New account'));

@@ -3,12 +3,14 @@ import { hashKey, type QueryClient, type QueryKey } from '@tanstack/react-query'
 import type { Reply, ReplyOrder, SourceErrorInfo, TopicDetail } from '@/domain/forum/models';
 import type { ForumReadPlans } from '@/domain/forum/readPlan';
 import { markQueryStale, projectQueryData } from '@/platform/query/queryEntry';
+import { samePageParam } from '@/platform/query/useFirstPageInfiniteQuery';
 import { forumQueryKeys, forumReplyWindowOwner } from '@/platform/query/serverState';
 import { restrictTopic } from '@/forum/topicViews';
 import { applyReplyDeletions } from '@/sources/sourceErrors';
 import type { ReplyRefreshCommand } from './model/types';
 import {
   replyCursor,
+  pageCursor,
   REPLY_PAGE_SIZE,
   type ReplyWindow,
   type ReplyWindowEdge,
@@ -30,45 +32,6 @@ export type ReplyFailure = {
 };
 type ReplyWindowFailures = Record<ReplyWindowErrorSlot, ReplyFailure | null>;
 const EMPTY_FAILURES: ReplyWindowFailures = { start: null, end: null, refresh: null };
-type ReplySearchChoice = { proceed: () => void };
-
-function createWindowLifecycle(client: QueryClient, publishChoice: (choice: ReplySearchChoice | null) => void) {
-  type Intent = { targetKey?: QueryKey; dismiss?: () => void };
-  let current: Intent | undefined;
-  return {
-    // A verification retry belongs to the original intent. Only a new read replaces it.
-    beginRead(targetKey?: QueryKey) {
-      current?.dismiss?.();
-      const intent = { targetKey };
-      current = intent;
-      return () => current === intent;
-    },
-    cancelLocation() {
-      if (!current?.targetKey) return;
-      const { targetKey, dismiss } = current;
-      current = undefined;
-      dismiss?.();
-      void client.cancelQueries({ queryKey: targetKey });
-    },
-    waitForContinuation(owns: () => boolean, signal?: AbortSignal): Promise<boolean> {
-      const intent = current;
-      if (!intent || !owns()) return Promise.resolve(false);
-      return new Promise((resolve) => {
-        const dismiss = () => finish(false);
-        const finish = (proceed: boolean) => {
-          if (intent.dismiss !== dismiss) return;
-          signal?.removeEventListener('abort', dismiss);
-          intent.dismiss = undefined;
-          publishChoice(null);
-          resolve(proceed && owns());
-        };
-        intent.dismiss = dismiss;
-        signal?.addEventListener('abort', dismiss, { once: true });
-        publishChoice({ proceed: () => finish(true) });
-      });
-    }
-  };
-}
 
 export function useTopicReplyWindow(
   client: QueryClient,
@@ -78,8 +41,6 @@ export function useTopicReplyWindow(
   focused: boolean,
   isSoleTopicRoute: () => boolean
 ) {
-  const [searchChoice, publishChoice] = useState<ReplySearchChoice | null>(null);
-  const [lifecycle] = useState(() => createWindowLifecycle(client, publishChoice));
   // A route owns an order only after it publishes a confirmed window. Cache
   // eviction must not silently switch readers or editors back to another route.
   const owner = useId();
@@ -173,10 +134,12 @@ export function useTopicReplyWindow(
       window: ReplyWindow | ((previous?: ReplyWindow) => ReplyWindow | undefined),
       isolate?: { openingStale: boolean }
     ) {
-      client.setQueryData<ReplyWindow>(isolate ? local : active, window);
-      if (!isolate) return;
-      if (isolate.openingStale) markQueryStale(client, shared);
-      setOwned((current) => (current[order] === scope ? current : { ...current, [order]: scope }));
+      const published = client.setQueryData<ReplyWindow>(isolate ? local : active, window);
+      if (isolate) {
+        if (isolate.openingStale) markQueryStale(client, shared);
+        setOwned((current) => (current[order] === scope ? current : { ...current, [order]: scope }));
+      }
+      return published;
     }
     return {
       invalidateOther,
@@ -250,10 +213,22 @@ export function useTopicReplyWindow(
           invalidateOther();
         } else {
           const centered = position.kind === 'start' && order === 'oldest';
-          replace(updateWindow, centered ? { openingStale: true } : undefined);
+          const next = replace(updateWindow, centered ? { openingStale: true } : undefined);
           commitPage(detail, page);
+          // Only changed page boundaries retire their retry. A body edit
+          // can update every cached copy without advancing either cursor.
+          setFailures((current) => {
+            const failed = current[orderScope];
+            if (!failed) return current;
+            const keep = (edge: ReplyWindowEdge) => {
+              const retry = failed[edge]?.retry;
+              return retry?.kind === 'edge' && samePageParam(retry.position, pageCursor(edge, next))
+                ? failed[edge]
+                : null;
+            };
+            return { ...current, [orderScope]: { ...failed, start: keep('start'), end: keep('end') } };
+          });
         }
-        setFailures({});
         return true;
       }
     };
@@ -263,8 +238,6 @@ export function useTopicReplyWindow(
     reads,
     owner: active === local ? owner : undefined,
     publish,
-    lifecycle,
-    searchChoice,
     entrySettled: entry.settled,
     setEntrySettled,
     failures: failuresByKey[orderScope] || EMPTY_FAILURES,

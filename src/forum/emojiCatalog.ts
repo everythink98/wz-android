@@ -1,7 +1,7 @@
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import { isCanceledRequest } from '@/platform/network/errors';
 import { RequestCanceledError, waitForNextRequest, withAbortableTimeout } from '@/platform/network/request';
-import { queryOptions } from '@tanstack/react-query';
+import { queryOptions, type QueryClient } from '@tanstack/react-query';
 import { EMPTY_DISCOURSE_EMOJI_URLS, type DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import type { DiscourseSource, Source } from '@/domain/forum/sourceCatalog';
 import { forumQueryKeys } from '@/platform/query/serverState';
@@ -12,12 +12,45 @@ export function canReadTitleEmoji(enabled: readonly Source[], session: SiteSessi
   return enabled.includes('linuxdo') && !session.isVerifying && session.status !== 'verification-required';
 }
 
+// A draft or boost must not join an observer's retry loop. Each operation owns
+// its cancellation, but the first successful catalog lives only in this query.
+export async function readEmojiCatalogOnce(
+  client: QueryClient,
+  read: ReadGateway['getEmojiUrls'],
+  signal?: AbortSignal,
+  caller: 'title' | 'topic' | 'direct' = 'direct'
+): Promise<DiscourseEmojiUrlMap> {
+  if (signal?.aborted) throw new RequestCanceledError();
+  const queryKey = forumQueryKeys.emojiUrls('linuxdo');
+  const cache = client.getQueryCache();
+  const entry = cache.build(client, client.defaultQueryOptions<DiscourseEmojiUrlMap>({ queryKey, gcTime: Infinity }));
+  const accepted = () => (entry.state.isInvalidated ? undefined : entry.state.data);
+  const current = accepted();
+  if (current) return current;
+  let result: DiscourseEmojiUrlMap;
+  try {
+    result = await read({ source: 'linuxdo', signal, ...(caller === 'title' && { background: true }) });
+  } catch (error) {
+    // A failed query would invalidate data that a parallel user action already supplied.
+    // Direct callers still receive their own transport error.
+    const concurrent = accepted();
+    if (caller === 'direct' || !concurrent) throw error;
+    result = concurrent;
+  }
+  if (signal?.aborted || cache.get(entry.queryHash) !== entry) throw new RequestCanceledError();
+  const concurrent = accepted();
+  if (concurrent) return concurrent;
+  // Publish before yielding to the query runner. A direct read can settle in the same turn.
+  client.setQueryData(queryKey, result);
+  return result;
+}
+
 // A recycled list row must not restart a failed catalog read or a verification loop.
 // Topic and composer readers still populate the same cache on foreground success.
 export function titleEmojiQuery(read: ReadGateway['getEmojiUrls'], active: boolean) {
   return queryOptions({
     queryKey: forumQueryKeys.emojiUrls('linuxdo'),
-    queryFn: ({ signal }) => read({ source: 'linuxdo', background: true, signal }),
+    queryFn: ({ client, signal }) => readEmojiCatalogOnce(client, read, signal, 'title'),
     gcTime: Infinity,
     enabled: (query) =>
       active &&
@@ -34,8 +67,10 @@ export function discourseEmojiQuery(source: DiscourseSource | null, read: ReadGa
     gcTime: Infinity,
     enabled: active && Boolean(source),
     subscribed: active,
-    queryFn: ({ signal }) =>
-      source ? retryEmojiCatalog(() => read({ source, signal }), signal) : Promise.resolve(EMPTY_DISCOURSE_EMOJI_URLS)
+    queryFn: ({ client, signal }) =>
+      source
+        ? retryEmojiCatalog(() => readEmojiCatalogOnce(client, read, signal, 'topic'), signal)
+        : Promise.resolve(EMPTY_DISCOURSE_EMOJI_URLS)
   });
 }
 

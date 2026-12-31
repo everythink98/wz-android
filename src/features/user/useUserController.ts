@@ -12,6 +12,7 @@ import {
 import { sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
 import { createTopicPageProjection, createUniquePageProjection } from '@/domain/forum/feed';
 import { normalizeUserReference } from '@/domain/forum/userNavigation';
+import { ProfileOwnerMismatch, userProfileIdentity } from '@/domain/forum/entityKeys';
 import { isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalog';
 import type {
   UserDetails,
@@ -156,8 +157,8 @@ export function useUserController(options: Options) {
   const needsId = source === 'nodeseek' && !!reference && !reference.id;
   const plan = useStableQueryValue(readGateway.getReadPlan(source, 'user-profile'));
   const lookupPlan = useStableQueryValue(readGateway.getReadPlan('nodeseek', 'user-resolution'));
-  const identity = hashKey([source, reference?.id || username]);
-  const visit = useScopedVisit(active && reference ? hashKey([identity, plan.sessionEpoch]) : null);
+  const identity = userProfileIdentity(source, reference?.id, username);
+  const visit = useScopedVisit(active && reference ? hashKey([source, identity, plan.sessionEpoch]) : null);
   const blocked = yaohuoReadBlock(plan);
   const current = () =>
     visit.isCurrent() &&
@@ -171,7 +172,7 @@ export function useUserController(options: Options) {
   const resolution = useQuery({ ...lookup, enabled: active && needsId, subscribed: active && needsId });
   const selectedUser = needsId ? (resolution.data ?? reference) : reference;
   const id = selectedUser?.id ?? '';
-  const key = forumQueryKeys.user(plan, id);
+  const key = forumQueryKeys.user(plan, id, selectedUser?.username);
   const details = async (signal: AbortSignal, refresh = false) => {
     if (!id) throw new CancelledError();
     const trace = beginDiagnosticTrace('user', refresh ? 'refresh' : 'load', { source });
@@ -201,7 +202,13 @@ export function useUserController(options: Options) {
   const primary = resolving ? resolution : profile;
   const profileError = primary.error ? sourceErrorFromUnknown(source, primary.error) : null;
   const denied = blocked ?? yaohuoReadBlock(plan, profileError);
-  const access = { key, active, profile: denied ? undefined : profile.data, plan, current };
+  const access = {
+    key,
+    active,
+    profile: denied || profile.error instanceof ProfileOwnerMismatch ? undefined : profile.data,
+    plan,
+    current
+  };
   const topics = useActivity(
     profile.data?.inlineTopics && profile.isFetching ? { ...access, profile: undefined } : access,
     'topics',
@@ -232,6 +239,7 @@ export function useUserController(options: Options) {
     const entry = getQueryEntry(client, queryKey);
     if (!entry) return;
     entry.setState({
+      ...(reason instanceof ProfileOwnerMismatch ? { data: undefined } : {}),
       status: 'error',
       error: reason instanceof Error ? reason : new Error(String(reason)),
       errorUpdatedAt: Date.now(),
@@ -339,13 +347,13 @@ export function useUserController(options: Options) {
   useEffect(() => {
     handleErrors();
   });
+  const userProfile = restricted ? null : (access.profile ?? null);
   async function loadMoreActivity(tab: UserActivityTab): Promise<ReadResumeOutcome> {
-    if (!current() || restricted || snapshot.isFetching) return 'stale';
+    if (!current() || !userProfile || snapshot.isFetching) return 'stale';
     const result = await (tab === 'topics' ? topics : replies).more();
     if (!result || !current()) return 'stale';
     return result.isError ? sourceReadRecoveryOutcome(source, result.error) : 'completed';
   }
-  const userProfile = restricted ? null : (profile.data ?? null);
   return {
     currentUserFollowed: !!userProfile && isUserFollowed(readerData, userProfile),
     loadMoreActivity,
@@ -353,7 +361,7 @@ export function useUserController(options: Options) {
     selectedUser,
     userBusy: active && (snapshot.isFetching || profile.isFetching || (needsId && resolution.isFetching)),
     userError,
-    activity: restricted
+    activity: !userProfile
       ? { topics: hiddenActivity, replies: hiddenActivity }
       : { topics: topics.view, replies: replies.view },
     retryUserProfile: async (): Promise<ReadResumeOutcome> => {

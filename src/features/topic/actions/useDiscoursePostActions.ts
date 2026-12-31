@@ -1,3 +1,4 @@
+import { readEmojiCatalogOnce } from '@/forum/emojiCatalog';
 import {
   canReconcileDiscoursePost,
   type DiscoursePostCheck,
@@ -432,7 +433,7 @@ export function useDiscoursePostActions({
             } else if (intent.kind === 'create-boost') {
               const [config, emojis] = await Promise.all([
                 loadLinuxDoInteractionConfig(ownsConfigRead),
-                readGateway.getEmojiUrls({ source: 'linuxdo' })
+                readEmojiCatalogOnce(queryClient, readGateway.getEmojiUrls)
               ]);
               assertWritableTicket(ticket);
               if (!config.boostsEnabled) throw new Error(BOOSTS_DISABLED_MESSAGE);
@@ -563,6 +564,7 @@ export function useDiscoursePostActions({
       writes,
       notify,
       patchLinuxDoPost,
+      queryClient,
       readGateway,
       recheckLinuxDoPost,
       runLinuxDoRequest

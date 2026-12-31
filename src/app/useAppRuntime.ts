@@ -124,6 +124,7 @@ export function useAppRuntime() {
     hasUnreadNotifications
   } = useNotificationRoute({
     appActive,
+    getReadRouteSignal: networkRuntime.networkReads.signal,
     contentSources,
     read: accountRuntime.read,
     write: accountRuntime.write,

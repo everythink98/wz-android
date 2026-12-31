@@ -17,6 +17,7 @@ import {
   categoryMapForTopics,
   categoryMapFromData,
   fetchLinuxDoJson,
+  getLinuxDoEmojiUrls,
   getLinuxDoCategories
 } from './reader';
 import { getLinuxDoFeed } from './feed';
@@ -2108,10 +2109,8 @@ describe('linux.do response body lifecycle', () => {
   });
 });
 
-describe('linux.do successful emoji cache', () => {
-  it('does not seed an empty cache from an expired session even when it finishes first (ACCOUNT-01)', async () => {
-    vi.resetModules();
-    const { getLinuxDoEmojiUrls } = await import('./reader');
+describe('linux.do emoji request', () => {
+  it('rejects expired reads before dispatch and after receiving an empty response (ACCOUNT-01)', async () => {
     let current = true;
     const fetcher = vi
       .fn<Fetcher>()
@@ -2128,58 +2127,7 @@ describe('linux.do successful emoji cache', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['failed', 'canceled'])(
-    'keeps a successful empty emoji catalog when a concurrent reader is %s',
-    async (outcome) => {
-      vi.resetModules();
-      const { getLinuxDoEmojiUrls } = await import('./reader');
-      const controller = new AbortController();
-      const pending = Promise.withResolvers<Response>();
-      const failure = new Error('old emoji request failed');
-      const fetcher = vi
-        .fn<Fetcher>()
-        .mockImplementationOnce(() => pending.promise)
-        .mockResolvedValue(jsonResponse({}));
-      const first = getLinuxDoEmojiUrls({ fetcher, signal: controller.signal });
-      const second = getLinuxDoEmojiUrls({ fetcher });
-      try {
-        await expect(second).resolves.toEqual({});
-        if (outcome === 'canceled') {
-          controller.abort();
-          pending.resolve(jsonResponse({ standard: [{ name: 'heart', url: '/heart.png' }] }));
-          await expect(first).rejects.toThrow('请求已取消');
-        } else {
-          pending.reject(failure);
-          await expect(first).rejects.toBe(failure);
-        }
-        const retry = vi.fn<Fetcher>();
-        await expect(getLinuxDoEmojiUrls({ fetcher: retry })).resolves.toEqual({});
-        expect(retry).not.toHaveBeenCalled();
-      } finally {
-        pending.reject(failure);
-        await Promise.allSettled([first, second]);
-      }
-    }
-  );
-
-  it('retries a failed emoji request and then serves the successful catalog from cache', async () => {
-    vi.resetModules();
-    const { getLinuxDoEmojiUrls } = await import('./reader');
-    const failure = new Error('emoji unavailable');
-    const fetcher = vi
-      .fn<Fetcher>()
-      .mockRejectedValueOnce(failure)
-      .mockResolvedValue(jsonResponse({ standard: [{ name: 'heart', url: '/heart.png' }] }));
-    await expect(getLinuxDoEmojiUrls({ fetcher })).rejects.toBe(failure);
-    const result = await getLinuxDoEmojiUrls({ fetcher });
-    expect(result).toEqual({ heart: 'https://linux.do/heart.png' });
-    await expect(getLinuxDoEmojiUrls({ fetcher })).resolves.toEqual(result);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-  });
-
   it.each(['', 'null'])('retries an emoji response with a missing catalog document (%j)', async (body) => {
-    vi.resetModules();
-    const { getLinuxDoEmojiUrls } = await import('./reader');
     const fetcher = vi
       .fn<Fetcher>()
       .mockResolvedValueOnce(new Response(body, { status: 200 }))

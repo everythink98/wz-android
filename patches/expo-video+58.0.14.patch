@@ -1166,336 +1166,71 @@ index 2cbc397..a0d80f1 100644
  class StatusChangedEventPayload(
    @Field val status: PlayerStatus,
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
-index 0f1207c..8076e44 100644
+index 0f1207c..ad19995 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
-@@ -3,25 +3,38 @@ package expo.modules.video
- import android.content.Context
- import android.content.pm.ApplicationInfo
- import androidx.annotation.OptIn
-+import androidx.media3.common.C
-+import androidx.media3.common.MediaItem
- import androidx.media3.common.util.UnstableApi
- import androidx.media3.common.util.Util
-+import androidx.media3.datasource.DataSink
- import androidx.media3.datasource.DataSource
-+import androidx.media3.datasource.DataSpec
-+import androidx.media3.datasource.HttpDataSource
- import androidx.media3.datasource.DefaultDataSource
-+import androidx.media3.datasource.cache.Cache
-+import androidx.media3.datasource.cache.CacheDataSink
- import androidx.media3.datasource.cache.CacheDataSource
- import androidx.media3.datasource.okhttp.OkHttpDataSource
-+import androidx.media3.exoplayer.dash.DashMediaSource
-+import androidx.media3.exoplayer.dash.DefaultDashChunkSource
-+import androidx.media3.exoplayer.hls.HlsDataSourceFactory
-+import androidx.media3.exoplayer.hls.HlsMediaSource
- import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
- import androidx.media3.exoplayer.source.MediaSource
-+import com.facebook.react.modules.network.OkHttpClientProvider
- import expo.modules.video.cache.CachePolicy
- import expo.modules.video.cache.CacheVariantIndex
+@@ -16,6 +16,7 @@ import expo.modules.video.cache.CacheVariantIndex
  import expo.modules.video.cache.ExpoVideoCacheKeyFactory
-+import expo.modules.video.enums.ContentType
  import expo.modules.video.records.VideoSource
  import expo.modules.video.managers.VideoManager
++import okhttp3.Call
  import okhttp3.Interceptor
--import okhttp3.OkHttpClient
+ import okhttp3.OkHttpClient
  import okhttp3.Response
- import okhttp3.ResponseBody.Companion.asResponseBody
- import okio.ForwardingSource
- import okio.buffer
-+import java.security.MessageDigest
- import java.util.concurrent.ConcurrentHashMap
- 
- @OptIn(UnstableApi::class)
-@@ -43,11 +56,13 @@ fun buildOkHttpDataSourceFactory(
-   videoSource: VideoSource,
-   cacheStorageKey: String? = null
- ): OkHttpDataSource.Factory {
--  val clientBuilder = OkHttpClient.Builder()
--  if (videoSource.useCaching) {
--    clientBuilder.addNetworkInterceptor(buildCacheVariantRecorder(context, videoSource, cacheStorageKey))
-+  val generation = videoSource.readNetworkGeneration()
-+  val selectedClient = ReadNetworkVideoClientRegistry.clientForGeneration(generation) ?: OkHttpClientProvider.createClient()
-+  val client = if (videoSource.useCaching && generation == null) {
-+    selectedClient.newBuilder().addNetworkInterceptor(buildCacheVariantRecorder(context, videoSource, cacheStorageKey)).build()
-+  } else {
-+    selectedClient
+@@ -47,8 +48,15 @@ fun buildOkHttpDataSourceFactory(
+   if (videoSource.useCaching) {
+     clientBuilder.addNetworkInterceptor(buildCacheVariantRecorder(context, videoSource, cacheStorageKey))
    }
 -  val client = clientBuilder.build()
++  return buildOkHttpDataSourceFactory(context, clientBuilder.build(), videoSource.headers)
++}
  
++@OptIn(UnstableApi::class)
++fun buildOkHttpDataSourceFactory(
++  context: Context,
++  client: Call.Factory,
++  headers: Map<String, String>?
++): OkHttpDataSource.Factory {
    // If the application name has ANY non-ASCII characters, we need to strip them out. This is because using non-ASCII characters
    // in the User-Agent header can cause issues with getting the media to play.
-@@ -56,7 +71,7 @@ fun buildOkHttpDataSourceFactory(
+   val applicationName = getApplicationName(context).filter { it.code in 0..127 }
+@@ -56,7 +64,6 @@ fun buildOkHttpDataSourceFactory(
    val defaultUserAgent = Util.getUserAgent(context, applicationName)
  
    return OkHttpDataSource.Factory(client).apply {
 -    val headers = videoSource.headers
-+    val headers = videoSource.headers?.filterKeys { !it.equals(READ_NETWORK_GENERATION_HEADER, ignoreCase = true) }
      headers?.takeIf { it.isNotEmpty() }?.let {
        setDefaultRequestProperties(it)
      }
-@@ -70,6 +85,9 @@ fun buildCacheDataSourceFactory(
-   context: Context,
-   videoSource: VideoSource
- ): DataSource.Factory {
-+  if (videoSource.readNetworkGeneration() != null) {
-+    return ForumVideoDataSourceFactory(context, videoSource)
-+  }
-   val requestHeaders = videoSource.headers ?: emptyMap()
-   val sourceUrl = videoSource.uri?.toString()
-   val storageKeyResult = sourceUrl?.let { CacheVariantIndex.storageKeyResult(context, it, requestHeaders) }
-@@ -95,6 +113,94 @@ fun buildCacheDataSourceFactory(
-   }
- }
- 
-+private fun VideoSource.readNetworkGeneration(): String? =
-+  headers?.entries?.firstOrNull { it.key.equals(READ_NETWORK_GENERATION_HEADER, ignoreCase = true) }?.value
-+
-+@OptIn(UnstableApi::class)
-+private class ForumVideoDataSourceFactory(context: Context, private val videoSource: VideoSource) :
-+  DataSource.Factory, HlsDataSourceFactory {
-+  private val upstreamFactory = buildBaseDataSourceFactory(context, videoSource)
-+  private val cache = VideoManager.cache.instance
-+  private val sinks = CacheDataSink.Factory().setCache(cache)
-+
-+  // Keep manifest and key reads off disk even when a URI already has cached media bytes.
-+  // DASH takes separate factories. HLS supplies the request role to createDataSource.
-+  fun adaptiveMediaSourceFactory(item: MediaItem): MediaSource.Factory? {
-+    val local = item.localConfiguration ?: return null
-+    return when (Util.inferContentTypeForUriAndMimeType(local.uri, local.mimeType)) {
-+      C.CONTENT_TYPE_HLS -> HlsMediaSource.Factory(this as HlsDataSourceFactory)
-+      C.CONTENT_TYPE_DASH -> DashMediaSource.Factory(DefaultDashChunkSource.Factory(this), upstreamFactory)
-+      else -> null
-+    }
-+  }
-+
-+  override fun createDataSource(dataType: Int): DataSource =
-+    if (dataType == C.DATA_TYPE_MEDIA) createDataSource() else upstreamFactory.createDataSource()
-+
-+  override fun createDataSource(): DataSource {
-+    val upstream = upstreamFactory.createDataSource()
-+    return CacheDataSource.Factory()
-+      .setCache(cache)
-+      .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-+      .setCacheKeyFactory { spec -> forumVideoCacheKey(videoSource, spec.uri.toString()) }
-+      .setUpstreamDataSourceFactory { upstream }
-+      .setCacheWriteDataSinkFactory {
-+        val sink = sinks.createDataSink()
-+        if (upstream is HttpDataSource) ForumVideoCacheSink(cache, upstream, sink) else sink
-+      }
-+      .createDataSource()
-+  }
-+}
-+
-+// TeeDataSource opens the upstream before its cache sink, so this sees the final response even
-+// when the selected transport handles redirects or fulfills the request in an interceptor.
-+@OptIn(UnstableApi::class)
-+private class ForumVideoCacheSink(
-+  private val cache: Cache,
-+  private val upstream: HttpDataSource,
-+  private val sink: DataSink
-+) : DataSink {
-+  private var activeSink: DataSink? = null
-+
-+  override fun open(dataSpec: DataSpec) {
-+    val headers = upstream.responseHeaders.mapValues { (_, values) -> values.joinToString(",") }
-+    if (CachePolicy.evaluate(headers, upstream.responseCode).isCacheable) {
-+      activeSink = sink
-+      sink.open(dataSpec)
-+    } else {
-+      dataSpec.key?.let(cache::removeResource)
-+    }
-+  }
-+
-+  override fun write(buffer: ByteArray, offset: Int, length: Int) {
-+    activeSink?.write(buffer, offset, length)
-+  }
-+
-+  override fun close() {
-+    val active = activeSink
-+    activeSink = null
-+    active?.close()
-+  }
-+}
-+
-+// Hash the complete representation identity; transport rotation does not change the resource.
-+fun forumVideoCacheKey(videoSource: VideoSource, resourceUri: String): String {
-+  val digest = MessageDigest.getInstance("SHA-256")
-+  fun field(value: String) {
-+    val bytes = value.toByteArray(Charsets.UTF_8)
-+    digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
-+    digest.update(bytes)
-+  }
-+  field("wz-media-v1")
-+  field(resourceUri)
-+  field(videoSource.contentType.value)
-+  videoSource.headers.orEmpty().entries
-+    .filterNot { it.key.equals(READ_NETWORK_GENERATION_HEADER, ignoreCase = true) }
-+    .sortedBy { it.key.lowercase(java.util.Locale.ROOT) }
-+    .forEach { field(it.key.lowercase(java.util.Locale.ROOT)); field(it.value) }
-+  return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
-+}
-+
- @OptIn(UnstableApi::class)
- private fun buildCacheVariantRecorder(
-   context: Context,
-@@ -177,9 +283,11 @@ private fun evictCacheEntry(url: String, storageKey: String) {
+@@ -177,20 +184,26 @@ private fun evictCacheEntry(url: String, storageKey: String) {
  fun buildMediaSourceFactory(
    context: Context,
    dataSourceFactory: DataSource.Factory,
-+  mediaItem: MediaItem,
-   fallbackOnTransportError: Boolean = false
+-  fallbackOnTransportError: Boolean = false
++  fallbackOnTransportError: Boolean = false,
++  customFactory: MediaSource.Factory? = null
  ): MediaSource.Factory {
 -  val factory = DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory)
-+  val factory = (dataSourceFactory as? ForumVideoDataSourceFactory)?.adaptiveMediaSourceFactory(mediaItem)
-+    ?: DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory)
++  val factory = customFactory ?: DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory)
    if (fallbackOnTransportError) {
      factory.setLoadErrorHandlingPolicy(TransportFallbackLoadErrorHandlingPolicy())
    }
-@@ -198,12 +306,18 @@ fun buildExpoVideoMediaSource(
-   }
-   // With caching on, some renditions may be servable from the cache while the network is gone.
-   // Let a rendition that cannot be reached fall back to another one instead of failing playback.
-+  val mediaItem = videoSource.toMediaItem(context)
-   val mediaSourceFactory = buildMediaSourceFactory(
-     context,
-     dataSourceFactory,
-+    mediaItem,
-     fallbackOnTransportError = videoSource.useCaching
-   )
--  val mediaItem = videoSource.toMediaItem(context)
-+  if (dataSourceFactory is ForumVideoDataSourceFactory && videoSource.contentType == ContentType.HLS &&
-+    mediaSourceFactory is HlsMediaSource.Factory
-+  ) {
-+    return DeclaredHlsMediaSource(mediaItem, mediaSourceFactory, dataSourceFactory)
-+  }
-   return mediaSourceFactory.createMediaSource(mediaItem)
+   return factory
  }
  
-diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DeclaredHlsMediaSource.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DeclaredHlsMediaSource.kt
-new file mode 100644
-index 0000000..629ef83
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DeclaredHlsMediaSource.kt
-@@ -0,0 +1,87 @@
-+package expo.modules.video
++// A provider can handle selected sources. Returning null keeps the usual Expo pipeline.
++@Volatile
++var mediaSourceProvider: ((Context, VideoSource) -> MediaSource?)? = null
 +
-+import androidx.annotation.OptIn
-+import androidx.media3.common.C
-+import androidx.media3.common.MediaItem
-+import androidx.media3.common.MimeTypes
-+import androidx.media3.common.ParserException
-+import androidx.media3.common.Timeline
-+import androidx.media3.common.util.UnstableApi
-+import androidx.media3.datasource.DataSource
-+import androidx.media3.datasource.TransferListener
-+import androidx.media3.exoplayer.hls.HlsMediaSource
-+import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistParserFactory
-+import androidx.media3.exoplayer.hls.playlist.HlsPlaylist
-+import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParserFactory
-+import androidx.media3.exoplayer.source.CompositeMediaSource
-+import androidx.media3.exoplayer.source.MediaPeriod
-+import androidx.media3.exoplayer.source.MediaSource
-+import androidx.media3.exoplayer.source.ProgressiveMediaSource
-+import androidx.media3.exoplayer.upstream.Allocator
-+import androidx.media3.exoplayer.upstream.ParsingLoadable
-+import androidx.media3.extractor.DefaultExtractorInput
-+import androidx.media3.extractor.mp4.Sniffer
-+import okio.ByteString.Companion.encodeUtf8
-+import okio.buffer
-+import okio.source
-+
-+// Only the initial parser can select a different container. Variant playlists, refreshes,
-+// keys and segments stay with the HLS implementation.
-+@OptIn(UnstableApi::class)
-+private class Mp4InsteadOfPlaylist : ParserException("Expected HLS, received MP4", null, true, C.DATA_TYPE_MANIFEST)
-+
-+@OptIn(UnstableApi::class)
-+private object InitialPlaylistParser : HlsPlaylistParserFactory by DefaultHlsPlaylistParserFactory() {
-+  private val fileType = "ftyp".encodeUtf8()
-+
-+  override fun createPlaylistParser(): ParsingLoadable.Parser<HlsPlaylist> {
-+    val parser = DefaultHlsPlaylistParserFactory().createPlaylistParser()
-+    return ParsingLoadable.Parser { uri, stream ->
-+      val body = stream.source().buffer()
-+      if (body.rangeEquals(4, fileType)) {
-+        val probe = body.peek()
-+        val input = DefaultExtractorInput(probe::read, 0, C.LENGTH_UNSET.toLong())
-+        if (Sniffer.sniffUnfragmented(input, false) == null) throw Mp4InsteadOfPlaylist()
-+      }
-+      parser.parse(uri, body.inputStream())
-+    }
-+  }
-+}
-+
-+@OptIn(UnstableApi::class)
-+internal class DeclaredHlsMediaSource(
-+  private val item: MediaItem,
-+  factory: HlsMediaSource.Factory,
-+  private val dataSources: DataSource.Factory
-+) : CompositeMediaSource<Unit>() {
-+  private val hls = factory.setPlaylistParserFactory(InitialPlaylistParser).createMediaSource(item)
-+  private var active: MediaSource = hls
-+
-+  override fun getMediaItem() = item
-+
-+  override fun prepareSourceInternal(mediaTransferListener: TransferListener?) {
-+    super.prepareSourceInternal(mediaTransferListener)
-+    active = hls
-+    prepareChildSource(Unit, active)
-+  }
-+
-+  // This happens on the playback thread before any timeline or period has been published.
-+  override fun maybeThrowSourceInfoRefreshError() {
-+    try {
-+      super.maybeThrowSourceInfoRefreshError()
-+    } catch (_: Mp4InsteadOfPlaylist) {
-+      releaseChildSource(Unit)
-+      active = ProgressiveMediaSource.Factory(dataSources)
-+        .createMediaSource(item.buildUpon().setMimeType(MimeTypes.VIDEO_MP4).build())
-+      prepareChildSource(Unit, active)
-+    }
-+  }
-+
-+  override fun onChildSourceInfoRefreshed(id: Unit, source: MediaSource, timeline: Timeline) =
-+    refreshSourceInfo(timeline)
-+
-+  override fun createPeriod(id: MediaSource.MediaPeriodId, allocator: Allocator, startPositionUs: Long) =
-+    active.createPeriod(id, allocator, startPositionUs)
-+
-+  override fun releasePeriod(mediaPeriod: MediaPeriod) = active.releasePeriod(mediaPeriod)
-+}
-diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/ReadNetworkVideoClientRegistry.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/ReadNetworkVideoClientRegistry.kt
-new file mode 100644
-index 0000000..6910017
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/ReadNetworkVideoClientRegistry.kt
-@@ -0,0 +1,23 @@
-+package expo.modules.video
-+
-+import java.util.concurrent.ConcurrentHashMap
-+import okhttp3.OkHttpClient
-+
-+const val READ_NETWORK_GENERATION_HEADER = "X-WZ-Read-Network-Generation"
-+
-+object ReadNetworkVideoClientRegistry {
-+  private val clients = ConcurrentHashMap<Long, OkHttpClient>()
-+
-+  fun register(generation: Long, client: OkHttpClient) {
-+    clients[generation] = client
-+  }
-+
-+  fun unregister(generation: Long, client: OkHttpClient) {
-+    clients.remove(generation, client)
-+  }
-+
-+  fun clientForGeneration(value: String?): OkHttpClient? {
-+    val generation = value?.toLongOrNull()?.takeIf { candidate -> candidate >= 0L } ?: return null
-+    return clients[generation]
-+  }
-+}
+ @OptIn(UnstableApi::class)
+ fun buildExpoVideoMediaSource(
+   context: Context,
+   videoSource: VideoSource
+ ): MediaSource {
++  mediaSourceProvider?.invoke(context, videoSource)?.let { return it }
+   val dataSourceFactory = if (videoSource.useCaching) {
+     buildCacheDataSourceFactory(context, videoSource)
+   } else {
 diff --git a/node_modules/expo-video/android/src/main/res/values/styles.xml b/node_modules/expo-video/android/src/main/res/values/styles.xml
 index aea6151..a80f686 100644
 --- a/node_modules/expo-video/android/src/main/res/values/styles.xml

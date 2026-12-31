@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useReducer } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useReducer, useSyncExternalStore } from 'react';
 import { focusManager, hashKey, useQuery, useQueryClient, type InfiniteData, type Query } from '@tanstack/react-query';
 import { topicKey } from '@/domain/forum/entityKeys';
 import { applyFeedFilter, mergeCategories } from '@/domain/forum/feed';
@@ -30,7 +30,7 @@ import type {
   SourceFeedFilter,
   Topic
 } from '@/domain/forum/models';
-import type { ReaderView } from '@/domain/reader/readerRecordState';
+import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import { accountCheck, type SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import type { AccountReconcileResult, ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
@@ -40,7 +40,6 @@ import { isCanceledRequest } from '@/platform/network/errors';
 import { claimReadError, getQueryEntry, projectReadResult } from '@/platform/query/queryEntry';
 import type { ReadRecovery, RequestReadVerification } from '@/forum/readRecovery';
 import { forumQueryKeys } from '@/platform/query/serverState';
-import { useDiscourseVisited } from '@/forum/useDiscourseVisited';
 import {
   useFirstPageInfiniteQuery,
   resumeExactQuery,
@@ -100,7 +99,7 @@ type FeedOptions = {
   accountSurfaceActive: boolean;
   account?: FeedAccount;
   notify: (message: string) => void;
-  readerData: Pick<ReaderView, 'history' | 'favorites'>;
+  topicStateIndex: TopicListItemStateSource;
   readerDataLoaded: boolean;
   requestReadVerification: RequestReadVerification;
   showYaohuoLogin: (message?: string) => void;
@@ -108,6 +107,7 @@ type FeedOptions = {
 };
 
 const first: Position = { page: 1 };
+const noSubscription = () => () => {};
 
 function after(page: Page, position: Position) {
   return nextPagePosition(page, position, samePageParam);
@@ -205,7 +205,7 @@ export function useFeedController(options: FeedOptions) {
     notify,
     accountSurfaceActive,
     readerDataLoaded,
-    readerData
+    topicStateIndex
   } = options;
   const client = useQueryClient();
   const selection = useFeedSelection(options.feedLayoutKey ?? '');
@@ -486,20 +486,21 @@ export function useFeedController(options: FeedOptions) {
               queryFailed: !!error || !!blocked || !!accountRecovery,
               partialAuth: all && enabledSources.some((source) => !isAuth(errors[source]))
             });
-  const visited = useDiscourseVisited(
-    all && (readingFilter === 'read' || readingFilter === 'unread') ? readGateway.reading.scope() : null
+  // Cards subscribe individually. Only a membership filter changes which rows the list displays.
+  const filterIndex = shouldUseReadingFilter(feedSource) && readingFilter !== 'all' ? topicStateIndex : null;
+  const membership = useSyncExternalStore(
+    filterIndex && 'subscribe' in filterIndex ? filterIndex.subscribe : noSubscription,
+    () => filterIndex && ('getSnapshot' in filterIndex ? filterIndex.getSnapshot() : filterIndex)
   );
   const shownFeedItems = useMemo(
-    () => (shouldUseReadingFilter(feedSource) ? applyFeedFilter(items, readerData, readingFilter, visited) : items),
-    [items, readerData, readingFilter, visited, feedSource]
+    () => (membership ? applyFeedFilter(items, membership, readingFilter, membership.reading) : items),
+    [items, membership, readingFilter]
   );
   const preservePosition = useLatestCallback((page: Page) => {
     const anchor = options.visibleAnchor?.(shownFeedItems);
     if (!anchor || !options.restoreAnchor) return false;
     const next = createFeedPageProjection()([page], feedSource).items;
-    const visible = shouldUseReadingFilter(feedSource)
-      ? applyFeedFilter(next, readerData, readingFilter, visited)
-      : next;
+    const visible = membership ? applyFeedFilter(next, membership, readingFilter, membership.reading) : next;
     if (!visible.some((row) => topicKey(row) === anchor.key)) return false;
     refresh.preserve(anchor);
     return true;

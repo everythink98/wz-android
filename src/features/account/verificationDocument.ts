@@ -61,9 +61,7 @@ export function beginVerificationDocument(
         )
           await handoffLinuxDoCookies();
       } finally {
-        if (registry.active[ticket.surface]?.generation === ticket.generation) {
-          finishAuthSurface(registry, ticket.surface, 'authoritative-recovery');
-        }
+        finishAuthSurface(registry, ticket, 'authoritative-recovery');
       }
     })());
   const isCurrent = () => {

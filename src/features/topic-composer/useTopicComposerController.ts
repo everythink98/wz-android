@@ -61,6 +61,7 @@ import { ComposerNotReadyError } from '@/ui/composer/composerDocumentLifecycle';
 import type { StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
 import { useTopicComposerOperation } from './useTopicComposerOperation';
 import { refreshEditedTopic } from './refreshEditedTopic';
+import { readEmojiCatalogOnce } from '@/forum/emojiCatalog';
 import { useTopicAttachmentUploadController, type UploadReceipt } from './useTopicAttachmentUploadController';
 import { useTopicDraftContext } from './useTopicDraftContext';
 import { useTopicDraftHydration } from './useTopicDraftHydration';
@@ -289,7 +290,7 @@ export function useTopicComposerController(input: Input) {
       return { context, editing: null };
     },
     async readEmojis(signal) {
-      return runtimeRef.current.getEmojiUrls({ source: 'linuxdo', signal });
+      return readEmojiCatalogOnce(client, runtimeRef.current.getEmojiUrls, signal);
     },
     rulesReady(value, context) {
       if (

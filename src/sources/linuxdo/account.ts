@@ -1,4 +1,5 @@
 import { normalizeTopicId } from '@/domain/forum/numericValues';
+import { linkedLinuxDoId, ProfileOwnerMismatch } from '@/domain/forum/entityKeys';
 import { discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { fetchWithTimeout, readTextResponse } from '@/platform/network/request';
@@ -101,6 +102,7 @@ export async function getLinuxDoUserDetails(
   options: LinuxDoOptions = {}
 ): Promise<UserDetails> {
   const name = (username || id).trim();
+  const expected = linkedLinuxDoId(id.trim(), name);
   if (!name) throw new Error('linux.do 用户信息不完整');
   const data = await fetchLinuxDoJson<Record<string, unknown>>(
     `/u/${encodeURIComponent(name)}/summary.json`,
@@ -143,6 +145,9 @@ export async function getLinuxDoUserDetails(
     }
   }
   const resolvedUsername = recordText(user, 'username') || name;
+  const linuxDoUserId = matchesAccount(user) && ids.size === 1 ? [...ids][0]! : null;
+  if (resolvedUsername.toLowerCase() !== name.toLowerCase() || (expected && expected !== String(linuxDoUserId)))
+    throw new ProfileOwnerMismatch('无法确认该用户名仍属于原用户，请刷新后重试。');
   const displayName = discourseDisplayName(user) || resolvedUsername;
   const avatar = avatarUrl(user.avatar_template);
   const levelLabel = linuxDoLevelLabel(user);
@@ -151,7 +156,7 @@ export async function getLinuxDoUserDetails(
     {
       source: 'linuxdo',
       id: resolvedUsername,
-      linuxDoUserId: matchesAccount(user) && ids.size === 1 ? [...ids][0]! : null,
+      linuxDoUserId,
       username: resolvedUsername,
       displayName,
       avatar,

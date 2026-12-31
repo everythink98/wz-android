@@ -36,6 +36,7 @@ export function inactiveTopicRead(topic: PreparedTopicDetail): TopicContentProps
     wholeTopicRevision: 0,
     readingRuntime: undefined,
     readingEntry: {
+      ownsPosition: () => false,
       ready: true,
       canShowTopic: true,
       canResolveTarget: true,

@@ -46,6 +46,7 @@ import { saveNotificationState } from '../helpers/notificationState';
 import { notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { linuxDoNotificationAdapter } from '@/sources/linuxdo/notifications';
+import { yaohuoNotificationAdapter } from '@/sources/yaohuo/notifications';
 import {
   runNotificationBackgroundWorker,
   type NotificationWorkerDependencies
@@ -187,6 +188,15 @@ function noticePage(
   );
 }
 const forumNotifications = (...notifications: ChatNotice[]) => noticePage(notifications);
+
+function notificationsPage(url: URL, rows: ChatNotice[]) {
+  const offset = Number(url.searchParams.get('offset'));
+  const limit = Number(url.searchParams.get('limit'));
+  return noticePage(rows.slice(offset, offset + limit), {
+    total: rows.length,
+    date: new Date(Date.parse(chatTime) - 1000).toUTCString()
+  });
+}
 
 const idsFrom = (from: number, length = 90) => Array.from({ length }, (_, i) => from + i);
 const observedChannel = (id: number, time?: string) => ({
@@ -707,39 +717,133 @@ it('uses the previous anchors to settle old notices in the same round a long thr
   expect(ledger.deliveredIds).toContain('chat-message:104');
 });
 
+it.each([
+  [140, 60],
+  [141, 60],
+  [200, 1]
+])(
+  'does not replay any of %i ordinary replies after reading %i channel messages (NOTIFY-03)',
+  async (replyCount, chatCount) => {
+    await seedChatDelivery({ baselineReady: false });
+    const replies = idsFrom(1, replyCount).map((id) => ({ id, notification_type: 2 }));
+    let unread: number | undefined;
+    const fetcher = chatFetcher((url) => {
+      if (url.pathname === '/notifications') return notificationsPage(url, replies);
+      if (url.pathname === '/chat/api/me/channels')
+        return chatDirectory(
+          unread === undefined ? [] : [{ id: 71, head: chatCount, unread, readThrough: chatCount - unread }]
+        );
+      expect(url.pathname).toBe('/chat/api/channels/71/messages');
+      const end = Number(targetMessageId(url) || chatCount + 1);
+      const start = Math.max(1, end - 30);
+      return chatPage(
+        idsFrom(start, end - start).map((id) => chatMessage(id, 71)),
+        start > 1
+      );
+    });
+    expectDelivery(await runChatDelivery(fetcher), 0);
+    unread = chatCount;
+    expectDelivery(await runChatDelivery(fetcher), chatCount);
+    unread = 0;
+    expectDelivery(await runChatDelivery(fetcher), 0);
+    expect(native.present).toHaveBeenCalledOnce();
+  }
+);
+
+it.each([40, 37])(
+  'shares the first 200 Yaohuo inbox positions across worker and foreground (%i per page)',
+  async (size) => {
+    const identityKey = 'yaohuo:7';
+    const state = defaultNotificationState();
+    state.globalEnabled = true;
+    state.sources.yaohuo = { ...state.sources.yaohuo, intentEnabled: true, identityKey };
+    await saveNotificationState(state);
+    const messages = idsFrom(1, 203);
+    messages[1] = 1; // Repeated read rows still occupy inbox positions.
+    const unread = (id: number) => id === 17 || id >= 199;
+    const requestedPages: number[] = [];
+    const fetcher: Fetcher = async (url) => {
+      const page = Number(new URL(url).searchParams.get('page'));
+      requestedPages.push(page);
+      const rows = messages
+        .slice((page - 1) * size, page * size)
+        .map(
+          (id) =>
+            `<a class="msglist-row${unread(id) ? ' is-unread' : ''}" href="/bbs/messagelist_view.aspx?id=${id}">` +
+            `<span class="msglist-from">${id === 199 ? '系统' : '张三'}</span></a>`
+        );
+      return new Response(
+        `<div class="msglist-rows">${rows.join('')}</div><div class="showpage">${page}/${Math.ceil(messages.length / size)} 页</div>`
+      );
+    };
+    const access = { fetcher, identityKey, userId: '7' };
+    const poll = async (flow: 'foreground' | 'background') => {
+      const snapshot =
+        flow === 'foreground'
+          ? await yaohuoNotificationAdapter.readUnreadSnapshot({
+              ...access,
+              includeDeliveryRows: true
+            })
+          : undefined;
+      if (snapshot) expect(snapshot).toMatchObject({ total: messages.filter(unread).length });
+      const result = await runNotificationBackgroundWorker({
+        flow,
+        sources: ['yaohuo'],
+        candidateCurrent: () => true,
+        sourceAllowed: () => true,
+        foregroundSnapshot: () => snapshot,
+        network: {
+          restoreProxy: async () => undefined,
+          probeAccess: async () => access,
+          listPage: (_source, current, _signal, cursor, limit) =>
+            yaohuoNotificationAdapter.listPage({ ...current, cursor, limit })
+        },
+        store: notificationWorkerStore,
+        system: notificationWorkerSystem
+      });
+      const positions = flow === 'background' ? 200 : messages.length;
+      expect(requestedPages.splice(0)).toEqual(idsFrom(1, Math.ceil(positions / size)));
+      return result;
+    };
+    expectDelivery(await poll('background'), 0);
+    expect((await loadNotificationState()).sources.yaohuo.deliveredIds).toEqual(['17', '200']);
+    expectDelivery(await poll('foreground'), 0);
+    messages.unshift(204);
+    expectDelivery(await poll('foreground'), 1);
+    expectDelivery(await poll('background'), 0);
+    expect(native.present).toHaveBeenCalledOnce();
+  }
+);
+
 it('keeps chat receipts during an outage when ordinary unread rows fill the ledger (NOTIFY-03)', async () => {
   await seedChatBaseline();
   const replies = Array.from({ length: 200 }, (_, i) => ({ id: 1000 + i, notification_type: 2, read: false }));
   let offline = false;
   const fetcher = chatFetcher((url) => {
-    if (url.pathname === '/notifications') {
-      const offset = Number(url.searchParams.get('offset'));
-      const limit = Number(url.searchParams.get('limit'));
-      return noticePage(replies.slice(offset, offset + limit), { total: replies.length });
-    }
+    if (url.pathname === '/notifications') return notificationsPage(url, replies);
     if (url.pathname === '/chat/api/me/channels')
       return offline ? new Response('{}', { status: 503 }) : chatDirectory([{ id: 71, head: 101, unread: 1 }]);
     expect(url.pathname).toBe('/chat/api/channels/71/messages');
     return chatPage([chatMessage(101, 71)]);
   });
-  for (const count of [61, 60, 60, 19, 0]) expectDelivery(await runChatDelivery(fetcher), count);
+  for (const count of [61, 60, 60, 20, 0]) expectDelivery(await runChatDelivery(fetcher), count);
   const full = (await readChatLedger()).deliveredIds;
-  expect(full).toHaveLength(200);
+  expect(full).toHaveLength(201);
   expect(full).toContain('chat-message:101');
+  expect(full).toContain('1199');
   offline = true;
   expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).deliveredIds).toEqual(full);
   offline = false;
   expectDelivery(await runChatDelivery(fetcher), 0);
   replies[0]!.read = true;
-  expectDelivery(await runChatDelivery(fetcher), 1);
-  expect((await readChatLedger()).deliveredIds).toContain('1199');
   expectDelivery(await runChatDelivery(fetcher), 0);
 });
 
-it('keeps the current chat candidates when 201 unread rows compete for 200 receipts (NOTIFY-03)', async () => {
+it('keeps the full chat window across a new reply and reordered channel responses (NOTIFY-03)', async () => {
   await seedChatDelivery({ baselineReady: false });
-  const poll = (count: number, reply = false, order = [1, 2, 3]) => {
+  const poll = (count: number, replyCount = 0, order = [1, 2, 3]) => {
+    const replies = idsFrom(800, replyCount).map((id) => ({ id, notification_type: 2 }));
     const ids = idsFrom(1, count);
     const groups = [ids.slice(0, 65), ids.slice(65, 130), ids.slice(130)].map((group, index) =>
       group.map((id) => chatMessage(id, index + 1, new Date(Date.parse(chatTime) + id * 1000).toISOString()))
@@ -748,8 +852,7 @@ it('keeps the current chat candidates when 201 unread rows compete for 200 recei
     gates[0]!.resolve();
     return runChatDelivery(
       chatFetcher(async (url) => {
-        if (url.pathname === '/notifications')
-          return reply ? forumNotifications({ id: 800, notification_type: 2 }) : forumNotifications();
+        if (url.pathname === '/notifications') return notificationsPage(url, replies);
         if (url.pathname === '/chat/api/me/channels')
           return chatDirectory(
             groups.map((rows, index) => ({ id: index + 1, unread: rows.length, head: rows.at(-1)?.id ?? 1 }))
@@ -773,21 +876,26 @@ it('keeps the current chat candidates when 201 unread rows compete for 200 recei
   for (const count of [60, 120, 180]) expectDelivery(await poll(count), 60);
   expectDelivery(await poll(200), 20);
   expect((await readChatLedger()).deliveredIds).toHaveLength(200);
-  expectDelivery(await poll(200, true), 1);
+  expectDelivery(await poll(200, 1), 1);
   for (const order of [
     [1, 2, 3],
     [3, 2, 1],
     [1, 2, 3]
   ])
-    expectDelivery(await poll(200, true, order), 0);
-  const { deliveredIds } = await readChatLedger();
-  expect(deliveredIds).toHaveLength(200);
-  expect(deliveredIds).toContain('800');
-  expect(deliveredIds).toEqual(expect.arrayContaining(idsFrom(141, 60).map((id) => `chat-message:${id}`)));
+    expectDelivery(await poll(200, 1, order), 0);
+  for (const delivered of [60, 60, 60, 19, 0]) expectDelivery(await poll(200, 200), delivered);
+  // A previously delivered message outside the latest 60 becomes the last unread item.
+  expectDelivery(await poll(1, 200), 0);
+  expectDelivery(await poll(200, 200), 0);
+  expectDelivery(await poll(201, 200), 1);
+  expectDelivery(await poll(201, 200), 0);
+  const rotated = (await readChatLedger()).deliveredIds;
+  expect(rotated).toHaveLength(400);
+  expect(rotated).toEqual(expect.arrayContaining(['800', '999', 'chat-message:201']));
 
   await seedChatDelivery({ baselineReady: false });
-  expectDelivery(await poll(200, true), 0);
-  expectDelivery(await poll(200, true, [3, 2, 1]), 0);
+  expectDelivery(await poll(200, 1), 0);
+  expectDelivery(await poll(200, 1, [3, 2, 1]), 0);
 });
 
 function expectDelivery(result: Awaited<ReturnType<typeof runChatDelivery>>, delivered: number, failedSources = 0) {

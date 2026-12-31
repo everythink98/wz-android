@@ -228,13 +228,14 @@ export function UnifiedLoginModal({
         </View>
       );
     }
-    if (state.phase === 'confirmation_pending')
+    if (state.phase === 'confirmation_pending') {
+      const account = state.lastOutcome?.kind === 'choose-current-account' ? state.lastOutcome.actualUser : undefined;
       return (
         <View style={styles.centerContent} accessibilityLiveRegion="polite" testID="login-confirmation-pending">
           <Text style={styles.verificationHint}>{state.notice?.message || '登录已提交，当前账号待确认。'}</Text>
           <AppButton
             style={styles.confirmationAction}
-            label="重新核对当前账号"
+            label={account ? `确认使用 @${account.username}` : '重新核对当前账号'}
             variant="primary"
             onPress={() => controller.onPendingConfirmation('retry-confirmation')}
           />
@@ -245,6 +246,7 @@ export function UnifiedLoginModal({
           />
         </View>
       );
+    }
     if (state.phase === 'two_factor' || (state.phase === 'clean_submit_stage2' && state.submitKind === 'two-factor')) {
       const challenge = state.phase === 'two_factor' ? state.challenge : state.twoFactorChallenge;
       if (challenge) {

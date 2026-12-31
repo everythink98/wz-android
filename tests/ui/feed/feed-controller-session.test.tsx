@@ -17,6 +17,7 @@ import type { SiteSessionState } from '@/domain/session/siteSessionState';
 import { useForumCatalogRuntime } from '@/app/useForumCatalogRuntime';
 import { topicKey } from '@/domain/forum/entityKeys';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { useTopicListItemStates } from '@/forum/useTopicListItemStates';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
@@ -64,7 +65,9 @@ type FirstFeedPageWithCursor<T> = {
 
 type CategoryList<T> = { items: T[]; errors: Record<string, never> };
 
-type FeedControllerOptions = Parameters<typeof useFeedController>[0] & { readerData: ReaderView };
+type FeedControllerOptions = Omit<Parameters<typeof useFeedController>[0], 'topicStateIndex'> & {
+  readerData: ReaderView;
+};
 type FeedRuntimeOptions = Omit<FeedControllerOptions, 'catalogCategories' | 'enabledSources'> & {
   sessionEpochs?: ForumSessionEpochs;
   anonymousSources?: readonly SessionSource[];
@@ -263,8 +266,10 @@ function requestedRead(request: jest.MockedFunction<RequestReadVerification>, si
 function useDirectFeedController(
   options: Partial<FeedControllerOptions> & Pick<FeedControllerOptions, 'readGateway' | 'readerData'>
 ) {
+  const topicStateIndex = useTopicListItemStates(options.readerData, options.readGateway.reading.scope());
   return useFeedController({
     ...options,
+    topicStateIndex,
     active: options.active ?? true,
     catalogCategories: options.catalogCategories ?? [],
     accountSurfaceActive: options.accountSurfaceActive ?? false,
@@ -3289,7 +3294,9 @@ describe('Feed controller sessions', () => {
         requestedPages.length = 0;
 
         await session.loadMore();
-        await waitFor(() => expect(session.current.activeFeedState.loadingMore).toBe(false));
+        // loadingMore can still be false before the query observer publishes the next page.
+        await waitForState(() => expect(session.items).toHaveLength(mode === 'linuxdo' ? 60 : 59));
+        expect(session.current.activeFeedState.loadingMore).toBe(false);
         expect(requestedPages).toEqual(['1']);
 
         const items = session.items;
@@ -3300,13 +3307,8 @@ describe('Feed controller sessions', () => {
           label: '需等级',
           detail: 'Lv3'
         });
-        if (mode === 'linuxdo') {
-          expect(items).toHaveLength(60);
-          expect(items.find((item) => item.id === '1')?.pinned).toBe(true);
-        } else {
-          expect(items).toHaveLength(59);
-          expect(ids).not.toContain('1');
-        }
+        if (mode === 'linuxdo') expect(items.find((item) => item.id === '1')?.pinned).toBe(true);
+        else expect(ids).not.toContain('1');
       } finally {
         await session.unmount();
       }
@@ -3373,17 +3375,18 @@ describe('Feed controller sessions', () => {
       await waitFor(() => expect(session.items).toHaveLength(30));
       expect(batchRequests).toEqual([]);
       expect(readingResumeAnchor(reading.state()['1'])).toEqual({ floor: 8 });
-      expect(observers('alice')).toBe(0);
+      // The shared card index observes Alice throughout. No filter adds a second query subscription.
+      expect(observers('alice')).toBe(1);
 
       await act(() => session.current.setReadingFilter('favorite'));
-      expect(observers('alice')).toBe(0);
+      expect(observers('alice')).toBe(1);
 
       await act(() => session.current.setReadingFilter('read'));
       expect(observers('alice')).toBe(1);
       expect(session.current.shownFeedItems.map((item) => item.id)).toEqual(['1']);
 
       await act(() => session.current.setReadingFilter('all'));
-      expect(observers('alice')).toBe(0);
+      expect(observers('alice')).toBe(1);
       await session.loadMore();
       await waitFor(() => expect(session.items).toHaveLength(31));
       await waitFor(() => expect(reading.state()['2']?.server.lastReadPostNumber).toBe(7));
@@ -3400,7 +3403,7 @@ describe('Feed controller sessions', () => {
       expect(observers('alice')).toBe(1);
       expect(session.current.shownFeedItems.map((item) => item.id)).not.toContain('2');
       await act(() => session.current.changeFeedSource('linuxdo'));
-      expect(observers('alice')).toBe(0);
+      expect(observers('alice')).toBe(1);
       await act(() => session.current.changeFeedSource('all'));
       expect(observers('alice')).toBe(1);
       await waitFor(() => expect(session.items).toHaveLength(30));
@@ -3789,7 +3792,6 @@ describe('Feed controller sessions', () => {
         isRecoveryRouteFocused: (key: string) => boolean = () => true
       ): Parameters<typeof useVerificationController>[0] {
         return {
-          getLinuxDoSurfaceGeneration: () => undefined,
           canOpenLinuxDoPanel: () => true,
           getReadingRouteKey: () => undefined,
           canRecheckPreviousAccount: () => false,
@@ -3801,8 +3803,7 @@ describe('Feed controller sessions', () => {
           awaitLinuxDoCookieHandoff: async () => undefined,
           fetcher: jest.fn(),
           handoffLinuxDoCookies: async () => undefined,
-          changeNodeSeekLoginPanel: noop,
-          closeYaohuoLoginPanel: noop,
+          openNodeSeekLoginPanel: noop,
           commitLinuxDoWebViewUserAgent: noop,
           getRecoveryScope: () => ({
             sourceEnabled: true,
@@ -3820,6 +3821,7 @@ describe('Feed controller sessions', () => {
           onLinuxDoSurfaceOpened: () => {
             visibleRef.current = true;
             setPanelVisible(true);
+            return undefined;
           },
           onLoginWebViewFailure: noop,
           operation,

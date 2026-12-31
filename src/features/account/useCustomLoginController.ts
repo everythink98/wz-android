@@ -3,7 +3,7 @@ import { Keyboard } from 'react-native';
 import type { WebViewMessageEvent } from 'react-native-webview';
 import type { UserIdentity } from '@/domain/forum/models';
 import { LINUXDO_URL } from '@/domain/forum/sourceUrls';
-import type { AuthSurface, AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
+import type { AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
 import {
   createCustomLoginState,
   createInitialAuthBaseline,
@@ -211,7 +211,7 @@ type UseCustomLoginControllerOptions = SiteLoginPageActions &
       isCurrent?: () => boolean
     ) => Promise<boolean>;
     finishAuthSurfaceTicket: (
-      surface: AuthSurface,
+      ticket: AuthSurfaceTicket,
       reason: AuthSurfaceCloseReason,
       options?: { parentTraceId?: string; untouchedLogin?: boolean }
     ) => Promise<AccountReconcileResult> | null;
@@ -254,15 +254,15 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     sessionInitPageRef.current = null;
   }, []);
   const [mountedDocuments] = useState(() => new Set<LoginWebViewDocument>());
-  const lastSessionDocumentOwner = useRef<string | undefined>(undefined);
+  const surfaceOwner = useRef<{ sessionId: string; ticket: AuthSurfaceTicket; openedDocument: boolean } | null>(null);
 
   const optionsRef = useCommittedRef(options);
 
   const mountWebViewDocument = useCallback(
     (document: LoginWebViewDocument) => {
       mountedDocuments.add(document);
-      if (document.slot !== 'stage1' && login.current?.sessionId === document.sessionId)
-        lastSessionDocumentOwner.current = document.sessionId;
+      if (document.slot !== 'stage1' && surfaceOwner.current?.sessionId === document.sessionId)
+        surfaceOwner.current.openedDocument = true;
       const publish = () => {
         let hasStage1 = false;
         let hasLinuxDo = false;
@@ -279,7 +279,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         if (mountedDocuments.delete(document)) publish();
       };
     },
-    [login, mountedDocuments, optionsRef]
+    [mountedDocuments, optionsRef]
   );
 
   const resetFormFields = useCallback((includeAccount: boolean) => {
@@ -353,7 +353,11 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       resetFormFields(true);
       const surface = `${initial.site}-login` as const;
       optionsRef.current.prepareAuthSurfaceOpen(surface);
-      optionsRef.current.beginAuthSurfaceTicket(surface);
+      surfaceOwner.current = {
+        sessionId: initial.sessionId,
+        ticket: optionsRef.current.beginAuthSurfaceTicket(surface),
+        openedDocument: false
+      };
       commitState(initial);
     },
     [commitState, optionsRef, resetFormFields]
@@ -381,6 +385,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
 
   const finishLoginCheck = useCallback(
     (next: CustomLoginState | null, sessionId: string) => {
+      const owner = surfaceOwner.current;
+      if (owner?.sessionId !== sessionId) return;
       if (next?.phase === 'confirmed') {
         resetFormFields(false);
         const displayName = next.confirmedUser.displayName || next.confirmedUser.username;
@@ -391,7 +397,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         } else {
           optionsRef.current.notify(`已登录 ${displayName}`);
         }
-        optionsRef.current.finishAuthSurfaceTicket(`${next.site}-login`, 'authoritative-recovery');
+        optionsRef.current.finishAuthSurfaceTicket(owner.ticket, 'authoritative-recovery');
       }
       // Revoke only after the confirmed identity and surface have been published.
       browser.finish({ reason: 'checked', next, sessionId });
@@ -499,10 +505,10 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   const closeCustomLogin = useCallback(
     (reason: AuthSurfaceCloseReason = 'close-button') => {
       const current = login.current;
-      if (!current) return;
+      const owner = surfaceOwner.current;
+      if (!current || owner?.sessionId !== current.sessionId) return;
       const { site, sessionId } = current;
       browser.finish({ reason: 'closed', current });
-      const sessionDocumentOpened = lastSessionDocumentOwner.current === sessionId;
       const sessionInitializationPending = isSessionInitializationPending(current);
       resetFormFields(false);
       optionsRef.current.clearCredentialLoginIntent(site);
@@ -515,9 +521,9 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
             ? 'initialization-incomplete'
             : reason;
         dispatch({ type: 'cancel', sessionId });
-        optionsRef.current.finishAuthSurfaceTicket(`${site}-login`, effectiveReason, {
+        optionsRef.current.finishAuthSurfaceTicket(owner.ticket, effectiveReason, {
           untouchedLogin:
-            !sessionDocumentOpened &&
+            !owner.openedDocument &&
             (current.phase === 'custom_form' ||
               current.phase === 'email_form' ||
               current.phase === 'preparing' ||
@@ -546,9 +552,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     if (
       !state ||
       !current ||
-      current.sessionId !== state.sessionId ||
-      current.phase !== state.phase ||
-      current.attemptId !== state.attemptId ||
+      !isSameLoginView(current, state) ||
       current.inlineCaptchaGeneration !== state.inlineCaptchaGeneration ||
       login.signal.aborted ||
       !optionsRef.current.isSourceEnabled(current.site)
@@ -747,7 +751,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   }, [dispatch, renderedAttempt, nextAttemptId]);
 
   const onConfirmAmbiguousAccount = useCallback(async () => {
-    const current = login.current;
+    const current = renderedAttempt();
     if (
       !current ||
       (current.phase !== 'custom_form' && current.phase !== 'site_login_webview') ||
@@ -764,14 +768,14 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       attemptId: nextAttemptId(),
       needsSessionInit
     });
-  }, [dispatch, login, nextAttemptId]);
+  }, [dispatch, login, renderedAttempt, nextAttemptId]);
 
   const onRetryAmbiguousAccount = useCallback(() => {
-    const current = login.current;
-    if (!current || current.phase !== 'custom_form') return;
+    const current = renderedAttempt();
+    if (current?.phase !== 'custom_form' || current.lastOutcome?.kind !== 'ambiguous-baseline-account') return;
     browser.finish({ reason: 'restart', current });
     dispatch({ type: 'retry-ambiguous-account', sessionId: current.sessionId });
-  }, [browser, dispatch, login]);
+  }, [browser, dispatch, renderedAttempt]);
 
   const goBack = useCallback(() => {
     const current = login.current;
@@ -1162,8 +1166,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
 
   const ambiguousAccountUser: UserIdentity | null =
     (state?.phase === 'custom_form' || state?.phase === 'site_login_webview') &&
-    state.lastOutcome?.kind === 'ambiguous-baseline-account' &&
-    state.lastOutcome.actualUser
+    state.lastOutcome?.kind === 'ambiguous-baseline-account'
       ? state.lastOutcome.actualUser
       : null;
 
@@ -1249,8 +1252,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         dispatch({ type: 'session-init-challenge', sessionId: current.sessionId, attemptId });
     },
     onPendingConfirmation: (action: 'retry-confirmation' | 'restart-login') => {
-      const current = login.current;
-      if (current?.phase === 'confirmation_pending') {
+      const current = renderedAttempt();
+      if (current?.phase === 'confirmation_pending' && current === state) {
         if (action === 'restart-login') {
           if (current.site === 'linuxdo') {
             if (!openCustomLogin('linuxdo', false, { restart: true })) browser.finish({ reason: 'restart', current });

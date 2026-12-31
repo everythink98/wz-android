@@ -5,7 +5,6 @@ import type { FlashListRef } from '@shopify/flash-list';
 import { topicKey } from '@/domain/forum/entityKeys';
 import type { Category, Topic } from '@/domain/forum/models';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
-import type { ReaderView } from '@/domain/reader/readerRecordState';
 import type { RequestReadVerification } from '@/forum/readRecovery';
 import type { FeedReadGateway } from '@/sources/readGateway';
 import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
@@ -26,10 +25,7 @@ export type FeedRouteRuntimeValue = {
   notify: (message: string) => void;
   onInitialContentReady: () => void;
   topicStateIndex: TopicListItemStateSource;
-  reader: {
-    data: Pick<ReaderView, 'history' | 'favorites'>;
-    loaded: boolean;
-  };
+  readerDataLoaded: boolean;
 };
 
 const { Provider: FeedRouteRuntimeProvider, useRuntime: useFeedRouteRuntime } =
@@ -71,8 +67,8 @@ export function FeedRoute() {
     accountSurfaceActive: runtime.account.accountSurfaceActive,
     account: runtime.account,
     notify: runtime.notify,
-    readerData: runtime.reader.data,
-    readerDataLoaded: runtime.reader.loaded,
+    topicStateIndex: runtime.topicStateIndex,
+    readerDataLoaded: runtime.readerDataLoaded,
     requestReadVerification: runtime.account.requestReadVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway

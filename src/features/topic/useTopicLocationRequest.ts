@@ -23,14 +23,14 @@ export type EntryChoice = {
 };
 export type PositionCommand =
   | { kind: 'manual' | 'entry'; location: TopicLocationTarget }
-  | { kind: 'refresh'; location: TopicLocationTarget; anchor: RefreshAnchor; filters: string }
-  | { kind: 'order'; filters: string };
+  | { kind: 'refresh'; location: TopicLocationTarget; anchor: RefreshAnchor }
+  | { kind: 'order' };
 export type ReplyLocationRequestOutcome = 'window-ready' | Exclude<ReadResumeOutcome, 'completed'>;
 export type LocationRecovery = { settle: (outcome: ReadResumeOutcome) => void; defer: (present: () => void) => void };
 type Options = {
   input: string;
   order: ReplyOrder;
-  filters: string;
+  owner: ReturnType<typeof useTopicPositionOwner>;
   active: boolean;
   focused: boolean;
   ownsVisit: () => boolean;
@@ -38,7 +38,6 @@ type Options = {
   replies: readonly Reply[];
   choose: () => EntryChoice | undefined;
   load: (target: ReplyLocationTarget, recovery: LocationRecovery) => Promise<ReadResumeOutcome>;
-  clearFilters: () => void;
 };
 
 // A cache miss cannot prove a resume floor disappeared. Only the requested
@@ -53,7 +52,7 @@ export function resolveReplyTarget(replies: readonly Reply[], target: ReplyLocat
   if (id !== undefined && Number.isSafeInteger(id) && id > 0) return findReplyLocation(replies, target);
 }
 
-type Position = Pick<Options, 'input' | 'order'> &
+type Position = Pick<Options, 'input'> &
   Pick<EntryChoice, 'anchor' | 'waitFor'> & {
     command?: PositionCommand;
     opened?: Extract<TopicLocationTarget, { kind: 'opening' }>;
@@ -63,8 +62,8 @@ type Position = Pick<Options, 'input' | 'order'> &
 function destination(state: Position) {
   return state.command?.kind === 'order' ? undefined : (state.command?.location ?? state.opened);
 }
-function finished({ input, order }: Position): Position {
-  return { input, order, phase: 'finished' };
+function finished({ input }: Position): Position {
+  return { input, phase: 'finished' };
 }
 function requeue(state: Position): Position {
   const { command } = state;
@@ -77,28 +76,80 @@ function start(state: Position, kind: 'manual' | 'entry', location?: TopicLocati
   return { ...state, command: { kind, location }, phase: location.kind === 'reply' ? 'requested' : 'positioning' };
 }
 
-// Each list acknowledgment and read completion carries the command instance that issued it.
-function positionStore(changed: () => void) {
+// An edit can be undone in the same batch, before another render. Revoke the
+// pending operation here, at the event, including a paused scan or verification.
+function positionStore(changed: () => void, clearFilters: () => void) {
   let current: Position | undefined;
+  let read: { stop?: () => void; choice?: { dismiss: () => void; proceed: () => void } } | undefined;
+  function retirePositionRead(abort: boolean) {
+    if (!read?.stop) return;
+    const { stop, choice } = read;
+    read = undefined;
+    choice?.dismiss();
+    if (abort) stop();
+  }
+  function set(next: Position) {
+    if (current === next) return;
+    const { command } = next;
+    if (command !== current?.command || current?.input !== next.input) {
+      // A new jump to the same floor can still reuse the in-flight query.
+      retirePositionRead(false);
+      if ((command?.kind === 'manual' || command?.kind === 'entry') && !next.anchor) clearFilters();
+    }
+    current = next;
+    changed();
+  }
   return {
     get: () => current,
-    set(next: Position) {
-      if (current === next) return;
-      current = next;
-      changed();
+    set,
+    cancel() {
+      retirePositionRead(true);
+      if (current && current.phase !== 'finished') set(finished(current));
+    },
+    orderReplies() {
+      retirePositionRead(true);
+      if (current) set({ ...finished(current), phase: 'positioning', command: { kind: 'order' } });
+    },
+    // Paging and ordinary refresh supersede older reads, but are not
+    // themselves positioning operations. Dragging must leave them alone.
+    beginRead(stop?: () => void) {
+      read?.choice?.dismiss();
+      const request = { stop };
+      read = request;
+      return () => read === request;
+    },
+    get continueReplySearch() {
+      return read?.choice?.proceed;
+    },
+    waitForContinuation(owns: () => boolean, signal?: AbortSignal): Promise<boolean> {
+      const request = read;
+      if (!request || !owns()) return Promise.resolve(false);
+      return new Promise((resolve) => {
+        const dismiss = () => finish(false);
+        const finish = (accepted: boolean) => {
+          if (request.choice?.dismiss !== dismiss) return;
+          signal?.removeEventListener('abort', dismiss);
+          request.choice = undefined;
+          changed();
+          resolve(accepted && owns());
+        };
+        request.choice = { dismiss, proceed: () => finish(true) };
+        signal?.addEventListener('abort', dismiss, { once: true });
+        changed();
+      });
     }
   };
 }
-export function useTopicLocationRequest(options: Options) {
-  const { active, focused, detail, input, order, filters, choose, load, ownsVisit, clearFilters } = options;
-  const visit = useScopedVisit(active ? input + order : null);
+export function useTopicPositionOwner(clearFilters: () => void) {
   const [, changed] = useReducer((n: number) => n + 1, 0);
-  const [owner] = useState(() => positionStore(changed));
+  return useState(() => positionStore(changed, clearFilters))[0];
+}
+
+export function useTopicLocationRequest(options: Options) {
+  const { active, focused, detail, input, order, owner, choose, load, ownsVisit } = options;
+  const visit = useScopedVisit(active ? input + order : null);
   const saved = owner.get();
-  let state: Position = saved?.input === input ? saved : { input, order, phase: 'choose' };
-  if (state.order !== order)
-    state = { ...finished(state), order, phase: 'positioning', command: { kind: 'order', filters } };
-  if (state.command && 'filters' in state.command && state.command.filters !== filters) state = finished(state);
+  let state: Position = saved?.input === input ? saved : { input, phase: 'choose' };
   if (state.phase === 'choose') {
     const choice = choose();
     if (choice && (detail || !choice.location)) {
@@ -111,6 +162,7 @@ export function useTopicLocationRequest(options: Options) {
   const { command, anchor, phase, waitFor } = state;
   const location = destination(state);
   const target = location?.kind === 'reply' ? location.target : undefined;
+  const ownsPosition = () => visit.isCurrent() && owner.get()?.command === command;
 
   const finish = useCallback(
     (confirmed = false) => {
@@ -122,7 +174,7 @@ export function useTopicLocationRequest(options: Options) {
   );
   const forgetWindow = useCallback(() => {
     const current = owner.get();
-    if (current && current.phase !== 'requested') owner.set(requeue(current));
+    if (current?.phase === 'positioning') owner.set(requeue(current));
   }, [owner]);
 
   async function read(request: Position, target: ReplyLocationTarget): Promise<ReplyLocationRequestOutcome> {
@@ -175,7 +227,6 @@ export function useTopicLocationRequest(options: Options) {
   async function requestReplyLocation(target: ReplyLocationTarget): Promise<ReplyLocationRequestOutcome> {
     if (!detail || !visit.isCurrent() || !ownsVisit()) return 'stale';
     const location = topicLocationForReply(detail.source, target, detail);
-    clearFilters();
     const next = start(finished(state), 'manual', location);
     if (location.kind === 'reply') return read(next, location.target);
     owner.set(next);
@@ -187,17 +238,21 @@ export function useTopicLocationRequest(options: Options) {
     (target: ReplyLocationTarget) => (visit.isCurrent() ? manual.current(target) : Promise.resolve('stale' as const)),
     [visit, manual]
   );
-  const ready = phase !== 'choose';
+  // On re-entry the previous projection may still contain the right key at
+  // the wrong index. Only a first mount can start directly before acceptance.
+  const accepted = !saved || command === saved.command;
+  const ready = phase !== 'choose' && accepted;
   const canResolveTarget = ready && (waitFor !== 'window' || phase === 'positioning');
   // Only a confirmed resume window can tell us which row replaces a missing floor.
   const match = canResolveTarget && target && resolveReplyTarget(options.replies, target, 'window');
   return {
     entry: {
-      command,
+      command: accepted ? command : undefined,
       location,
       anchor,
       ready,
       canResolveTarget,
+      ownsPosition,
       targetReplyKey: match ? replyKey(match) : undefined,
       canShowTopic: ready && (!waitFor || phase === 'finished'),
       onViewportConfirmed: () => finish(true),
@@ -212,10 +267,10 @@ export function useTopicLocationRequest(options: Options) {
       owner.set({
         ...finished(current),
         phase: 'positioning',
-        command: { kind: 'refresh', location: { kind: 'reply', target: { commentId, floor } }, anchor, filters }
+        command: { kind: 'refresh', location: { kind: 'reply', target: { commentId, floor } }, anchor }
       });
     },
-    cancel: () => finish(),
+    cancel: owner.cancel,
     forgetWindow
   };
 }

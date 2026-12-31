@@ -1463,13 +1463,7 @@ const proofStyle = {
   settings: resolveReaderStyleSettings(proofReader.settings),
   theme: createTheme(proofReader.settings)
 };
-const feedReader = {
-  ...proofReader,
-  settings: {
-    ...proofReader.settings,
-    contentSources: proofReader.settings.contentSources.map((item) => ({ ...item, enabled: item.source === 'linuxdo' }))
-  }
-};
+const feedIndex = { favorites: {}, history: {}, listDensity: proofReader.settings.listDensity };
 function FeedProbe({
   gateway,
   scrollRef,
@@ -1485,7 +1479,7 @@ function FeedProbe({
     catalogCategories: [],
     accountSurfaceActive: false,
     notify: () => undefined,
-    readerData: feedReader,
+    topicStateIndex: feedIndex,
     readerDataLoaded: true,
     requestReadVerification: async () => false,
     showYaohuoLogin: () => undefined,
@@ -1507,7 +1501,7 @@ function FeedProbe({
       enabledFeedSources={controller.enabledFeedSources}
       loadMoreFailureSignal={controller.activeFeedState.loadMoreFailureSignal}
       loadingMore={controller.activeFeedState.loadingMore}
-      topicStateIndex={{ favorites: {}, history: {}, listDensity: proofReader.settings.listDensity }}
+      topicStateIndex={feedIndex}
       readingFilter={controller.readingFilter}
       refreshing={controller.activeFeedState.refreshing}
       scrollRef={scrollRef}

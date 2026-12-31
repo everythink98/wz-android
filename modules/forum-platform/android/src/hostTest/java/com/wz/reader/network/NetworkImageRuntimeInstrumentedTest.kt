@@ -26,7 +26,6 @@ import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.modules.fresco.FrescoModule
 import com.facebook.react.modules.network.OkHttpClientProvider
 import expo.modules.image.okhttp.GlideUrlWrapper
-import expo.modules.video.ReadNetworkVideoClientRegistry
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.ServerSocket
@@ -329,7 +328,7 @@ class NetworkImageRuntimeInstrumentedTest {
     }
     fun assertInstalledMediaFactory() {
       val generation = NetworkProxyRuntime.currentReadNetworkGeneration()
-      val current = requireNotNull(ReadNetworkVideoClientRegistry.clientForGeneration(generation.toString()))
+      val current = requireNotNull(NetworkProxyRuntime.mediaClientForGeneration(generation))
       assertSame("React Native must use the active media client", current, OkHttpClientProvider.createClient())
     }
     fun rotateAndDrain() {

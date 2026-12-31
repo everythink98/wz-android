@@ -23,6 +23,7 @@ type StoreAccessOptions = Omit<StoreAuthorizationOptions, 'present' | 'dismiss'>
   appActive: boolean;
   beginSurface: () => AuthSurfaceTicket | null;
   finishSurface: (
+    ticket: AuthSurfaceTicket,
     reason: AuthSurfaceCloseReason,
     options: { untouchedLogin: boolean }
   ) => Promise<AccountReconcileResult> | null;
@@ -83,7 +84,7 @@ export function useStoreAccess(options: StoreAccessOptions) {
     }
     setPrepared(null);
     // The account host records the WebView unmount and hands cookies back before reconciliation finishes.
-    void Promise.resolve(options.finishSurface(reason, { untouchedLogin: surface.phase === 'preparing' }))
+    void Promise.resolve(options.finishSurface(ticket, reason, { untouchedLogin: surface.phase === 'preparing' }))
       .then((settled) => {
         if (signal.aborted || !sameOwner(ticket) || reason === 'navigation-away' || reason === 'switch-surface') {
           throw new RequestCanceledError();

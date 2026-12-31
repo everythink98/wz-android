@@ -48,7 +48,8 @@ export function useTopicController(input: TopicAccess) {
   const { topic, key, owns, access, permits } = visit;
   const { focused, appActive, readGateway, topicSession, location } = input;
   const { source } = topic;
-  const { replyOrder: order, commentQuery, replyFilter } = topicSession.state;
+  const { replyOrder: order } = topicSession.state;
+  const { position } = topicSession.commands;
   const client = useQueryClient();
   const admission = useTopicAdmission(visit);
   const { entry, topicQueryKey } = admission;
@@ -65,7 +66,7 @@ export function useTopicController(input: TopicAccess) {
     structuralSharing: false
   });
   const window = useTopicReplyWindow(client, topicQueryKey, access, order, focused, input.isSoleTopicRoute);
-  const { reads, lifecycle, publish, failures } = window;
+  const { reads, publish, failures } = window;
   const { repliesKey } = window.view;
   const openingPage = useYaohuoOpeningPage(
     visit,
@@ -148,13 +149,11 @@ export function useTopicController(input: TopicAccess) {
     commit: input.commitReaderData,
     hasCachedFloor: (floor) => !!resolveReplyTarget(topicReplies, { floor, readingResume: true }, 'cache')
   });
-  const selection = JSON.stringify([admission.owner, location, input.locationRequestId]);
-  const selectionVisit = useScopedVisit(focused ? selection : null);
-  const menuVisit = useScopedVisit(
-    focused && appActive ? JSON.stringify([selection, order, replyFilter, commentQuery]) : null
-  );
-  const foreground = useScopedVisit(focused && appActive ? JSON.stringify([key, access.topic.sessionEpoch]) : null);
-  const orderVisit = useScopedVisit(focused ? JSON.stringify([key, access.topic.sessionEpoch, order]) : null);
+  // Verification can temporarily switch to a public cache in the same visit.
+  // A jump belongs to the route and account, while permits() guards each read.
+  const selection = JSON.stringify([visit.scope, location, input.locationRequestId]);
+  const foreground = useScopedVisit(focused && appActive ? visit.scope : null);
+  const orderVisit = useScopedVisit(focused ? visit.scope + order : null);
   const owner = hashKey(repliesKey);
   const stopPages = useCallback(
     (task?: Progress) => {
@@ -172,21 +171,16 @@ export function useTopicController(input: TopicAccess) {
   const intent = useTopicLocationRequest({
     input: selection,
     order,
-    filters: JSON.stringify([replyFilter, commentQuery]),
+    owner: position,
     active: focused && appActive,
     focused,
     detail,
     replies: topicReplies,
     ownsVisit: owns,
     choose: reading.choose,
-    clearFilters: topicSession.commands.view.clearReplyFilters,
     load: (target, recovery) => run({ kind: 'location', target, recovery })
   });
 
-  function cancelReplyLocation() {
-    lifecycle.cancelLocation();
-    intent.cancel();
-  }
   const cursors = { start: pageCursor('start', visible), end: pageCursor('end', visible) };
 
   const verifyOpening =
@@ -252,11 +246,16 @@ export function useTopicController(input: TopicAccess) {
       if (!cursor || !samePageParam(command.position, cursor)) return 'stale';
     }
     const targetKey = moving ? [...reads.target, command.target] : undefined;
-    const ownsIntent = resuming?.owns ?? lifecycle.beginRead(menu ? reads.rebuild : targetKey);
+    if (!resuming && !moving && !edge && command.kind !== 'partial' && (command.kind !== 'manual' || !command.silent))
+      intent.cancel();
+    const cancelKey = menu ? reads.rebuild : targetKey;
+    const ownsIntent =
+      resuming?.owns ??
+      position.beginRead(cancelKey ? () => void client.cancelQueries({ queryKey: cancelKey }) : undefined);
     const current = () => {
       if (!ownsIntent() || !ownsRead()) return false;
       if (resuming) return !resuming.signal?.aborted;
-      return menu ? menuVisit.isCurrent() : !moving || selectionVisit.isCurrent();
+      return !menu || foreground.isCurrent();
     };
     stopPages(progress);
     const token: Progress = {
@@ -295,9 +294,6 @@ export function useTopicController(input: TopicAccess) {
       return outcome;
     }
     const requests = topicWindowReads(client, visit, window, token, trace);
-    if (!moving && !edge && command.kind !== 'partial') {
-      if (command.kind !== 'manual' || !command.silent) intent.cancel();
-    }
     setProgress(token);
     try {
       if (moving) {
@@ -322,8 +318,7 @@ export function useTopicController(input: TopicAccess) {
             page = result();
           } catch (error) {
             if (!(error instanceof NodeSeekReplySearchIncomplete)) throw error;
-            const ownsScan = () => current() && selectionVisit.isCurrent();
-            if (!(await lifecycle.waitForContinuation(ownsScan, resuming?.signal))) return outcome;
+            if (!(await position.waitForContinuation(current, resuming?.signal))) return outcome;
             target = { ...target, nodeSeekScan: error.cursor };
             retry = { ...command, target };
           }
@@ -378,10 +373,7 @@ export function useTopicController(input: TopicAccess) {
               plans: [plan],
               isCurrent,
               cancel: () => {
-                if (moving && isCurrent()) {
-                  lifecycle.cancelLocation();
-                  command.recovery.settle('stale');
-                }
+                if (moving && isCurrent()) intent.cancel();
               },
               async resume(signal) {
                 if (!isCurrent()) return 'stale';
@@ -466,7 +458,7 @@ export function useTopicController(input: TopicAccess) {
     ...quotes,
     ...(openingPage && { openingPage }),
     requestReplyLocation: intent.requestReplyLocation,
-    cancelReplyLocation,
+    cancelReplyLocation: intent.cancel,
     readingEntry: intent.entry,
     readingRuntime:
       source === 'linuxdo' && topicEntryVisibility(topic, detail).kind === 'public' ? readGateway.reading : undefined,
@@ -519,7 +511,7 @@ export function useTopicController(input: TopicAccess) {
     hasNewReplies: unreadReplyCount > 0,
     newReplyFloorStart:
       reading.baseline?.replyWatermark === undefined ? undefined : reading.baseline.replyWatermark + 1,
-    continueReplySearch: window.searchChoice?.proceed,
+    continueReplySearch: position.continueReplySearch,
     loadPreviousReplies: (options?: { silent?: boolean }) => loadEdge('start', options),
     loadMoreReplies: (options?: { silent?: boolean }) => loadEdge('end', options),
     replyFloorMenuQuery

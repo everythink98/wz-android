@@ -63,6 +63,8 @@ export function createTopicListItemStateStore(initial: TopicListItemStateIndex) 
   let index = initial;
   const listeners = createListenerSet();
   return {
+    getSnapshot: () => index,
+    subscribe: listeners.subscribe,
     select(topic: Topic): TopicListItemSelection {
       let currentIndex = index;
       let snapshot = getTopicListItemStateFromIndex(index, topic);
@@ -96,7 +98,8 @@ export function createTopicListItemStateStore(initial: TopicListItemStateIndex) 
 }
 
 export type TopicListItemStateSource =
-  TopicListItemStateIndex | Pick<ReturnType<typeof createTopicListItemStateStore>, 'select'>;
+  | TopicListItemStateIndex
+  | Pick<ReturnType<typeof createTopicListItemStateStore>, 'select' | 'getSnapshot' | 'subscribe'>;
 
 export function selectTopicListItemState(source: TopicListItemStateSource, topic: Topic): TopicListItemSelection {
   if ('select' in source) return source.select(topic);

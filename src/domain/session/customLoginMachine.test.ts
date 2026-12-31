@@ -72,6 +72,21 @@ function makeLoggedInReconcile(
 }
 
 describe('customLoginMachine baseline & outcome evaluation', () => {
+  it('keeps a NodeSeek email receipt distinct from a proven account change or a conflicting receipt', () => {
+    const current = makeLoggedInReconcile('nodeseek', makeUser('nodeseek', '7', 'alice'), 'same');
+    const receipt = { kind: 'credential-submit', site: 'nodeseek', enteredAccount: 'address@example.org' } as const;
+    const previous = confirmedBaseline('nodeseek', '8');
+    expect(evaluateLoginOutcome(previous, receipt, current).kind).toBe('confirmed-switch');
+    expect(evaluateLoginOutcome(anonymousBaseline('nodeseek'), receipt, current).kind).toBe('confirmed-login');
+    expect(evaluateLoginOutcome(createUnknownAuthBaseline('nodeseek'), receipt, current).kind).toBe(
+      'choose-current-account'
+    );
+    expect(evaluateLoginOutcome(previous, { ...receipt, userId: '8' }, current, '7')).toMatchObject({
+      confirmed: false,
+      reason: 'credential-receipt-mismatch'
+    });
+  });
+
   it('rejects a Yaohuo receipt for a different account from either trusted baseline', () => {
     const actual = makeUser('yaohuo', '3', 'gamma');
     const receipt = { kind: 'credential-submit', site: 'yaohuo', userId: '2', username: 'beta' } as const;

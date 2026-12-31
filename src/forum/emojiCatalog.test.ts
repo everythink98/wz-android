@@ -3,7 +3,78 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RequestCanceledError } from '@/platform/network/request';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
-import { retryEmojiCatalog } from './emojiCatalog';
+import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { discourseEmojiQuery, readEmojiCatalogOnce, retryEmojiCatalog, titleEmojiQuery } from './emojiCatalog';
+
+describe('emoji catalog ownership', () => {
+  it('keeps the draft result when a parallel title read subsequently fails', async () => {
+    const client = createAppQueryClient();
+    const pending = Promise.withResolvers<DiscourseEmojiUrlMap>();
+    const title = client.fetchQuery(titleEmojiQuery(() => pending.promise, true));
+    await readEmojiCatalogOnce(client, async () => ({}));
+    pending.reject(new Error('offline'));
+    await expect(title).resolves.toEqual({});
+    const next = vi.fn(async () => ({ heart: 'late' }));
+    await expect(readEmojiCatalogOnce(client, next)).resolves.toEqual({});
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('shares the first successful response if a topic and a user action finish together', async () => {
+    const client = createAppQueryClient();
+    const initial = Promise.withResolvers<DiscourseEmojiUrlMap>();
+    const next = Promise.withResolvers<DiscourseEmojiUrlMap>();
+    const topic = client.fetchQuery(discourseEmojiQuery('linuxdo', () => initial.promise));
+    const action = readEmojiCatalogOnce(client, () => next.promise);
+    initial.resolve({});
+    next.resolve({ heart: 'late' });
+    await expect(Promise.all([topic, action])).resolves.toEqual([{}, {}]);
+    expect(client.getQueryData(forumQueryKeys.emojiUrls('linuxdo'))).toEqual({});
+  });
+
+  it.each(['failed', 'canceled', 'late success'])(
+    'retains the first empty success when a separate draft read ends with %s (TOPIC-01)',
+    async (outcome) => {
+      const client = createAppQueryClient();
+      const controller = new AbortController();
+      const pending = Promise.withResolvers<DiscourseEmojiUrlMap>();
+      const failure = new Error('offline');
+      const old = readEmojiCatalogOnce(client, () => pending.promise, controller.signal);
+      const read = vi.fn(async () => ({}));
+      await expect(client.fetchQuery(titleEmojiQuery(read, true))).resolves.toEqual({});
+      if (outcome === 'failed') {
+        pending.reject(failure);
+        await expect(old).rejects.toBe(failure);
+      } else {
+        if (outcome === 'canceled') controller.abort();
+        pending.resolve({ heart: 'old' });
+        if (controller.signal.aborted) await expect(old).rejects.toBeInstanceOf(RequestCanceledError);
+        else await expect(old).resolves.toEqual({});
+      }
+      await expect(readEmojiCatalogOnce(client, read)).resolves.toEqual({});
+      expect(read).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('isolates clients, retries failures and rejects an old read after removal (MORE-05)', async () => {
+    const client = createAppQueryClient();
+    const pending = Promise.withResolvers<DiscourseEmojiUrlMap>();
+    const old = readEmojiCatalogOnce(client, () => pending.promise);
+    const queryKey = forumQueryKeys.emojiUrls('linuxdo');
+    client.removeQueries({ queryKey });
+    const catalog = { heart: 'new' };
+    const read = vi.fn(async () => catalog).mockRejectedValueOnce(new Error('offline'));
+    await expect(readEmojiCatalogOnce(client, read)).rejects.toThrow('offline');
+    await expect(readEmojiCatalogOnce(client, read)).resolves.toEqual(catalog);
+    pending.resolve({ heart: 'stale' });
+    await expect(old).rejects.toBeInstanceOf(RequestCanceledError);
+    await expect(client.fetchQuery(discourseEmojiQuery('linuxdo', read))).resolves.toEqual(catalog);
+    expect(read).toHaveBeenCalledTimes(2);
+    await readEmojiCatalogOnce(createAppQueryClient(), read);
+    await client.invalidateQueries({ queryKey });
+    await readEmojiCatalogOnce(client, read);
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+});
 
 describe('emoji catalog retry resources', () => {
   afterEach(() => {

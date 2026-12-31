@@ -1,4 +1,5 @@
 import type { LinuxDoReadingRecovery } from '@/domain/session/sessionContracts';
+import type { AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
 import type { QueryClient } from '@tanstack/react-query';
 import { useState, useSyncExternalStore } from 'react';
 import type { startCloudflareEgressProbe } from './cloudflareEgressDiagnostics';
@@ -31,8 +32,12 @@ export type PanelOpening =
   { purpose: 'login' | 'website'; recovery?: RecoverySession } | { purpose: 'recovery'; recovery: RecoverySession };
 
 export type LinuxDoPanel =
-  | { purpose: 'closed'; openingGeneration?: never; recovery?: never }
-  | (PanelOpening & { openingGeneration: number; verificationEntry?: LinuxDoVerificationEntry });
+  | { purpose: 'closed'; openingGeneration?: never; recovery?: never; ticket?: never }
+  | (PanelOpening & {
+      openingGeneration: number;
+      verificationEntry?: LinuxDoVerificationEntry;
+      ticket: AuthSurfaceTicket | undefined;
+    });
 
 export type LinuxDoCheckOwner = {
   webViewSession: number;
@@ -230,8 +235,8 @@ export function createLinuxDoOperation(client: QueryClient) {
     get check() {
       return check;
     },
-    open(next: PanelOpening) {
-      replace({ ...next, openingGeneration: generation + 1 });
+    open(next: PanelOpening, ticket: AuthSurfaceTicket | undefined) {
+      replace({ ...next, ticket, openingGeneration: generation + 1 });
     },
     close() {
       replace({ purpose: 'closed' });

@@ -40,7 +40,8 @@ function nodeSeekSession() {
 async function createControllerHarness(
   options: { webViewBlocked?: boolean; initialRuntime?: Partial<SessionRuntimeSnapshot> } = {}
 ) {
-  const beginSurface = jest.fn(() => ({ generation: 7 }));
+  let generation = 6;
+  const beginSurface = jest.fn(() => ({ ...runtime, generation: ++generation, surface: 'nodeimage-auth' as const }));
   const finishSurface = jest.fn(async (_reason: AuthSurfaceCloseReason) => ({
     status: 'same' as const,
     session: nodeSeekSession()
@@ -77,7 +78,7 @@ async function createControllerHarness(
         setSurfaceVisible(true);
         return ticket;
       },
-      finishSurface: (reason) => {
+      finishSurface: (_ticket, reason) => {
         setSurfaceVisible(false);
         return finishSurface(reason);
       },
@@ -541,6 +542,17 @@ describe('NodeImage auth controller', () => {
       store.allowWriteFinish.resolve();
       await hook.unmount();
     }
+  });
+
+  it('ignores a second dismissal from the previous NodeImage authorization', async () => {
+    const { hook, finishSurface } = await openController();
+    const original = hook.result.current.panel;
+    await act(async () => original.close());
+    await authorize(hook);
+    const replacement = hook.result.current.panel.document;
+    await act(async () => original.close());
+    expect(hook.result.current.panel.document).toBe(replacement);
+    expect(finishSurface).toHaveBeenCalledTimes(1);
   });
 
   it('keeps one authorization while the successful surface is reconciling and saving', async () => {

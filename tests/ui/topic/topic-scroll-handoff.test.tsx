@@ -60,7 +60,7 @@ it.each(['drag', 'momentum'] as const)('keeps paginating after a retired %s ends
         onScrollEndDrag={(event) => edge.dragEnd(event.nativeEvent)}
         onMomentumScrollBegin={edge.momentumBegin}
         onMomentumScrollEnd={edge.momentumEnd}
-        onScroll={(event) => edge.advance(event.nativeEvent)}
+        onScroll={({ nativeEvent }) => edge.advance(nativeEvent, edge.movement(nativeEvent))}
       />
     );
   }

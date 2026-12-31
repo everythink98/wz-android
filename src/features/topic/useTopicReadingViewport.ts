@@ -14,7 +14,8 @@ import {
 } from './model/topicListModel';
 import type { VisibleTopicRows } from './useTopicVisibleAuthors';
 import type { RefreshAnchor } from './model/replyPagination';
-import { measuredTopicRow, type useTopicListViewport } from './useTopicListViewport';
+import { measuredTopicRow, type TopicViewport } from './useTopicViewportPosition';
+import { topicSeparatorHeight } from './useTopicListRows';
 
 type Viewable = { index?: number | null; isViewable?: boolean; item: TopicListItem };
 
@@ -28,8 +29,7 @@ export function useTopicReadingViewport({
   active,
   onFloor,
   listRef,
-  viewportRef,
-  separatorHeight
+  viewportRef
 }: {
   topicId: string;
   topicKey: string;
@@ -40,8 +40,7 @@ export function useTopicReadingViewport({
   active: boolean;
   onFloor?: (topicKey: string, floor: TopicViewportFloor) => void;
   listRef: RefObject<FlashListRef<TopicListItem> | null>;
-  viewportRef: ReturnType<typeof useTopicListViewport>['viewport'];
-  separatorHeight: (item: TopicListItem, next?: TopicListItem) => number;
+  viewportRef: RefObject<TopicViewport>;
 }) {
   const readingSessionRef = useRef<ReadingSession | null>(null);
   const visible = useRef<VisibleTopicRows>({ topicKey: '', rows: [] });
@@ -70,7 +69,7 @@ export function useTopicReadingViewport({
       if (
         !layout ||
         layout.top >= viewport.height ||
-        layout.top + layout.height <= separatorHeight(item, items[index + 1])
+        layout.top + layout.height <= topicSeparatorHeight(item, items[index + 1])
       )
         continue;
       if (item.type.startsWith('topic')) return;
@@ -119,7 +118,7 @@ export function useTopicReadingViewport({
       if (!floor && jumpFloor === undefined) continue;
       const layout = measuredTopicRow(list, index, viewport);
       if (!layout) continue;
-      const bottom = layout.top + layout.height - separatorHeight(item, currentRows.current[index + 1]);
+      const bottom = layout.top + layout.height - topicSeparatorHeight(item, currentRows.current[index + 1]);
       const visibleHeight = Math.min(bottom, viewport.height) - Math.max(layout.top, 0);
       if (PixelRatio.roundToNearestPixel(visibleHeight) <= 0) continue;
       const offset = Math.max(0, -layout.top);
@@ -138,17 +137,7 @@ export function useTopicReadingViewport({
       reportedFloor.current = { key: topicKey, floor: bottomFloor };
       onFloor(topicKey, bottomFloor);
     }
-  }, [
-    onFloor,
-    topicKey,
-    sessionKey,
-    currentSession,
-    readingLayout,
-    currentRows,
-    listRef,
-    viewportRef,
-    separatorHeight
-  ]);
+  }, [onFloor, topicKey, sessionKey, currentSession, readingLayout, currentRows, listRef, viewportRef]);
 
   const reportDisplayedRows = useCallback(
     (rows: ReadonlySet<string>) => {

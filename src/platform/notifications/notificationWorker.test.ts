@@ -881,7 +881,7 @@ describe('background notification digest', () => {
     'seeds history, then delivers a late unread row once (%s)',
     async (flow) => {
       const state = enabledNodeSeekState();
-      const items: (ForumNotification & NotificationDeliveryRow)[] = Array.from({ length: 60 }, (_, i) => ({
+      const items: (ForumNotification & NotificationDeliveryRow)[] = Array.from({ length: 200 }, (_, i) => ({
         ...unreadReply(String(i)),
         unread: false
       }));
@@ -899,7 +899,7 @@ describe('background notification digest', () => {
       expect((await poll()).delivered).toBe(0);
       expect(state.sources.nodeseek.deliveredIds).toEqual(['old']);
       items.splice(
-        60,
+        200,
         0,
         unreadReply('new'),
         unreadReply('0'),

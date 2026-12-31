@@ -99,6 +99,29 @@ describe('Avatar image fallback', () => {
     expect(cancel.mock.calls).toEqual(fetchAvatarSvgDocument.mock.calls.map(([, , , id]) => [id]));
   });
 
+  it('keeps failed avatar requests inside the registered transport, including during cleanup', async () => {
+    const fallback = jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null));
+    try {
+      const view = await render(avatar(firstUri, 2));
+      await fireEvent(view.getByTestId('native-avatar', includeHidden), 'error');
+      reset();
+      await fireEvent(view.getByTestId('native-avatar', includeHidden), 'error');
+      expect(view.getByText('A', includeHidden)).toBeTruthy();
+      expect(fallback).not.toHaveBeenCalled();
+      expect(fetchAvatarSvgDocument).not.toHaveBeenCalled();
+
+      reset = setDefaultAvatarFetcher(head);
+      await view.rerender(avatar(firstUri, 3));
+      await fireEvent(view.getByTestId('native-avatar', includeHidden), 'error');
+      const retired = view.getByTestId('native-avatar', includeHidden).props.onError;
+      await view.unmount();
+      await act(async () => retired());
+      expect(head).not.toHaveBeenCalled();
+    } finally {
+      fallback.mockRestore();
+    }
+  });
+
   it('retries a warm cached avatar after the proxy transport becomes ready', async () => {
     const uri = 'https://www.nodeseek.com/avatar/58164.png';
     const avatar = (transportIdentity: string) => (

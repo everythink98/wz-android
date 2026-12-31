@@ -191,6 +191,7 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
         prepareCookieBarrier: prepare,
         getUserAgent: () => 'test-agent',
         finishSurface: finish,
+        showVerification: () => false,
         forumLoginGeneration: undefined,
         notify: jest.fn(),
         readRuntime: () => owner
@@ -211,7 +212,7 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
     expect(finish).toHaveBeenCalledTimes(1);
     expect(hook.result.current.panel.document).toBe(replacement);
     await act(async () => hook.result.current.panel.close('success'));
-    expect(finish).toHaveBeenLastCalledWith('success');
+    expect(finish).toHaveBeenLastCalledWith(expect.objectContaining({ generation: 2 }), 'success', expect.anything());
   });
 
   type NativeWebView = ReturnType<Awaited<ReturnType<typeof render>>['getByTestId']>;

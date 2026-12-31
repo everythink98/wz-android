@@ -137,6 +137,11 @@ jobs:
         working-directory: android
         env:
           NODE_ENV: production
+      - name: Compile playback device tests with the app's native controls
+        run: ./gradlew -PreactNativeArchitectures=x86_64 -I ../tests/native/expo-video.gradle :expo-video:assembleDebugAndroidTest --no-daemon --console=plain
+        working-directory: android
+        env:
+          NODE_ENV: production
       - name: Compile the certificate and WebView gateway probes
         run: |
           node dev/certificate-trust-proof/build.mjs .codex-tmp/ci-certificate-proof

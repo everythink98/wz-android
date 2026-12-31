@@ -32,6 +32,7 @@ import {
   readReaderMeta,
   readVerifiedSnapshot,
   readReaderBootstrap,
+  publishReaderBootstrap,
   readReaderCategories,
   readReaderPage,
   readHistoryBaseline,
@@ -153,7 +154,7 @@ async function prepare(db: SQLiteDatabase, version: number, job?: Import) {
   });
   if (version < READER_DATABASE_VERSION) await scrub(db, version);
   if (!foreground && result.pending) await releaseLegacy(db);
-  return { db, imported: result.imported };
+  return { db, imported: result.imported && publishReaderBootstrap(result.imported) };
 }
 
 async function scrub(db: SQLiteDatabase, version: number) {
@@ -247,7 +248,7 @@ export function loadReaderState() {
   return read((db) => {
     recordStartupPhase('reader-read');
     return readReaderBootstrap(db);
-  });
+  }).then(publishReaderBootstrap);
 }
 export function commitReaderCommand(command: ReaderCommand) {
   return enqueue(async () => {

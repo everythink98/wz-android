@@ -4,10 +4,12 @@ import type { AccountRuntime as Account } from '@/features/account/accountCapabi
 import type { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
 import type { NotificationRouteRuntimeValue } from '@/features/notifications/NotificationRouteRuntime';
+import type { NetworkReads } from '@/platform/network/useNetworkProxyRuntime';
 import { openNotificationsRoute } from '../appNavigation';
 
 type NotificationInputs = {
   appActive: boolean;
+  getReadRouteSignal: NetworkReads['signal'];
   contentSources: Pick<
     ReturnType<typeof useReaderRuntime>['contentSources'],
     'hasCommittedSourceSettings' | 'visibleNotificationSources' | 'persistedNotificationAccess'
@@ -41,6 +43,7 @@ type NotificationInputs = {
 
 export function useNotificationRoute({
   appActive,
+  getReadRouteSignal,
   contentSources: { hasCommittedSourceSettings, visibleNotificationSources, persistedNotificationAccess },
   read,
   write,
@@ -56,6 +59,7 @@ export function useNotificationRoute({
     visibleNotificationSources,
     persistedNotificationAccess,
     fetcher: read.notificationFetcher,
+    getReadRouteSignal,
     checkRestoredAccount: read.checkRestoredAccount,
     getLinuxDoUserAgent: read.getLinuxDoUserAgent,
     getNodeSeekUserAgent: read.getNodeSeekUserAgent,

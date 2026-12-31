@@ -3200,6 +3200,55 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
   });
 
+  it.each(['same', 'other'] as const)(
+    'rechecks the selected NodeSeek account after an email receipt without an identity (%s)',
+    async (probe) => {
+      await seedSiteAccount('nodeseek', '7', 'alice');
+      const fetcher = jest.fn<Fetcher>(async () => siteAccountResponse('nodeseek'));
+      const { view, runtime, notify } = await renderSignedInRuntime('nodeseek', fetcher);
+      const ticket = await runtime().write.ensureWritableSession('nodeseek');
+      await openFixtureLogin(runtime, 'nodeseek');
+      await fireEvent.press(await view.findByTestId('login-method-email'));
+      await fireEvent.changeText(view.getByLabelText('邮箱地址'), 'address@example.org');
+      await fireEvent.changeText(view.getByLabelText('邮箱验证码'), '123456');
+      await fireEvent.press(view.getByRole('button', { name: '验证并登录' }));
+      await waitForCleanSubmit(view);
+      await sendSubmitResult('nodeseek', extractStage2AttemptId(), { outcome: 'credential-submit', writeSent: true });
+      expect(view.queryByText(/尚未确认切换/)).toBeNull();
+      expect(canReadPrivate(runtime, 'nodeseek', 'nodeseek:7')).toBe(false);
+      expect(notify).not.toHaveBeenCalledWith(expect.stringMatching(/已登录|已切换|已确认/));
+      const confirm = await view.findByRole('button', { name: '确认使用 @alice' });
+      const previous = runtime().hosts.element.props.customLogin!;
+      fetcher.mockClear();
+      if (probe === 'other') fetcher.mockImplementation(async () => siteAccountResponse('nodeseek', '8', 'bob'));
+      await fireEvent.press(confirm);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(mountCount(submitWebView)).toBe(1);
+      if (probe === 'other') {
+        expect(await view.findByRole('button', { name: '确认使用 @bob' })).toBeTruthy();
+        await act(async () => previous.onPendingConfirmation('retry-confirmation'));
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        expect(canReadPrivate(runtime, 'nodeseek', 'nodeseek:8')).toBe(false);
+        expect(notify).not.toHaveBeenCalledWith(expect.stringMatching(/已登录|已切换|已确认/));
+        return;
+      }
+      expect(view.queryByTestId('unified-login-header')).toBeNull();
+      expect(notify).toHaveBeenCalledWith('已确认当前账号 alice');
+      expect(runtime().write.isWritableSessionTicketCurrent(ticket)).toBe(false);
+      await expect(runtime().write.ensureWritableSession('nodeseek')).resolves.toEqual({
+        ...ticket,
+        sessionEpoch: ticket.sessionEpoch + 1
+      });
+    }
+  );
+
+  it('starts a blank email form when NodeSeek redirects without an address', async () => {
+    const ui = await renderUnifiedRuntime('nodeseek');
+    const submit = await submitFixtureLogin('nodeseek', ui, 'prior@example.org');
+    await submit({ outcome: 'require-email', targetUrl: '/emailSignIn.html' });
+    expect(ui.view.getByLabelText('邮箱地址').props.value).toBe('');
+  });
+
   it('continues a trusted NodeSeek email redirect in the native form, without sending or opening a website', async () => {
     const markHandoff = trackSpy(jest.spyOn(accountSessionStore, 'markAccountSessionHandoffPending'));
     const fetcher = jest.fn<Fetcher>(emptyJsonFetcher);

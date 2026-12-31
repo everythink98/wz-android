@@ -19,7 +19,11 @@ import { waitForState, actStart, actResolveAndWait, actAndWait } from '../../hel
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useTopicController } from '@/features/topic/useTopicController';
-import { useTopicLocationRequest, type LocationRecovery } from '@/features/topic/useTopicLocationRequest';
+import {
+  useTopicLocationRequest,
+  useTopicPositionOwner,
+  type LocationRecovery
+} from '@/features/topic/useTopicLocationRequest';
 import { createEmptyReaderState, projectReaderCommand } from '@/domain/reader/readerRecordState';
 import { type ReadGateway } from '@/sources/readGateway';
 import { parseForumTopicLink } from '@/domain/forum/links';
@@ -56,10 +60,9 @@ describe('topic reading entry', () => {
       useTopicLocationRequest({
         active: focused,
         focused,
-        clearFilters: jest.fn(),
+        owner: useTopicPositionOwner(jest.fn()),
         input: 'read',
         order: 'oldest',
-        filters: '',
         ownsVisit: () => focused,
         detail: firstDetail,
         replies: firstDetail.replies,

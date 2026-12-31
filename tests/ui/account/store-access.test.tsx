@@ -730,17 +730,30 @@ describe('LD store windows', () => {
     expect(exchanges()).toBe(1);
   });
 
-  it('drops the callback instead of exchanging it after the website switches the forum account', async () => {
-    const { access, controller, view, fetcher } = await mount();
-    const { pending } = await actStart(() => access.connect(controller.signal).catch((error: unknown) => error));
-    const page = await view.findByTestId('store-connect-webview');
-    fetcher.mockResolvedValueOnce(Response.json({ current_user: { id: 8, username: 'bob' } }));
-    await act(async () => {
-      page.props.onMainFrameLoadStart({ nativeEvent: { url: callback } });
-    });
-    expect(await pending).toBeInstanceOf(RequestCanceledError);
-    expect(fetcher.mock.calls.some(([url]) => url === shop + 'auth/exchange')).toBe(false);
-  });
+  it.each(['account switch', 'same-account reauthentication'])(
+    'drops a pending Connect callback after %s during the forum handoff',
+    async (change) => {
+      const { access, controller, view, fetcher, runtime } = await mount();
+      const { pending } = await actStart(() => access.connect(controller.signal).catch((error: unknown) => error));
+      const page = await view.findByTestId('store-connect-webview');
+      const released = Promise.withResolvers<void>();
+      jest.mocked(setLinuxDoCookieResponseBarrier).mockImplementationOnce(() => released.promise);
+      await act(async () => {
+        page.props.onMainFrameLoadStart({ nativeEvent: { url: callback } });
+      });
+      expect(view.queryByTestId('store-connect-webview')).toBeNull();
+      await act(async () => {
+        if (change === 'account switch') {
+          fetcher.mockResolvedValueOnce(Response.json({ current_user: { id: 8, username: 'bob' } }));
+        } else {
+          runtime().hosts.element.props.status.onConfirmedReauthentication('linuxdo');
+        }
+        released.resolve();
+      });
+      expect(await pending).toBeInstanceOf(RequestCanceledError);
+      expect(fetcher.mock.calls.some(([url]) => url === shop + 'auth/exchange')).toBe(false);
+    }
+  );
 
   it('closes a pending payment if the store session expires and cannot resume from the old WebView', async () => {
     const { access, controller, view, fetcher } = await mount();

@@ -1,10 +1,23 @@
-import { measuredTopicRow } from './useTopicListViewport';
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { PixelRatio } from 'react-native';
 import type { FlashListRef } from '@shopify/flash-list';
 import type { PositionCommand, useTopicLocationRequest } from './useTopicLocationRequest';
 import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { topicListReadingFloor, topicListReadingRevision, type TopicListItem } from './model/topicListModel';
+
+export type TopicViewport = { topicKey: string; offset: number; height: number };
+
+// Layout estimates can guide prefetch, but cannot prove arrival or a read.
+export function measuredTopicRow(
+  list: FlashListRef<TopicListItem> | null,
+  index: number,
+  viewport: { offset: number; height: number }
+) {
+  if (!list || viewport.height <= 0) return;
+  const layout = list.getLayout(index);
+  if (!layout?.isHeightMeasured || layout.height <= 0) return;
+  return { top: layout.y + (list.getFirstItemOffset?.() || 0) - viewport.offset, height: layout.height };
+}
 
 type RecordScroll = (
   reason: NonNullable<DiagnosticFields['scrollReason']>,
@@ -13,7 +26,7 @@ type RecordScroll = (
 
 type PositionRequest = {
   topicKey: string;
-  mediaSessionIdentity: string | undefined;
+  sessionKey: string | undefined;
   command: PositionCommand;
   rowKey?: string;
   offset: number;
@@ -27,7 +40,7 @@ type PositionState =
 
 type ReadingEntry = Pick<
   ReturnType<typeof useTopicLocationRequest>['entry'],
-  'command' | 'location' | 'anchor' | 'onViewportConfirmed' | 'ready' | 'canResolveTarget' | 'failed'
+  'command' | 'location' | 'anchor' | 'onViewportConfirmed' | 'ownsPosition' | 'ready' | 'canResolveTarget' | 'failed'
 > & { targetReplyKey?: string };
 
 function listDestination(
@@ -90,31 +103,25 @@ function positionRowIndex(items: readonly TopicListItem[], targetIndex: number, 
 export function useTopicViewportPosition({
   active,
   topicKey,
-  loadedDetailKey,
+  listLoaded,
   orderReady,
-  canShowReplies,
-  filtersActive,
-  clearFilters,
   readingEntry,
   readingLayout,
   items,
-  mediaSessionIdentity,
+  sessionKey,
   viewport,
   list,
   recordScroll
 }: {
   active: boolean;
   topicKey: string;
-  loadedDetailKey: string;
+  listLoaded: boolean;
   orderReady: boolean;
-  canShowReplies: boolean;
-  filtersActive: boolean;
-  clearFilters: () => void;
   readingEntry: ReadingEntry;
   readingLayout: string;
   items: readonly TopicListItem[];
-  mediaSessionIdentity: string | undefined;
-  viewport: RefObject<{ topicKey: string; offset: number; height: number }>;
+  sessionKey: string | undefined;
+  viewport: RefObject<TopicViewport>;
   list: RefObject<FlashListRef<TopicListItem> | null>;
   recordScroll: RecordScroll;
 }) {
@@ -130,19 +137,17 @@ export function useTopicViewportPosition({
   // FlashList can start at the very same destination we later verify. Never
   // reuse its initial layout for a replacement session, command or row.
   const ready =
-    mediaSessionIdentity !== undefined &&
+    sessionKey !== undefined &&
     readingEntry?.ready !== false &&
     readingEntry?.canResolveTarget !== false &&
     (location?.kind !== 'reply' || targetIndex >= 0);
   const [initial] = useState(() =>
-    active && ready
-      ? { topicKey, mediaSessionIdentity, command, rowKey, index: targetIndex, offset: targetOffset }
-      : null
+    active && ready ? { topicKey, sessionKey, command, rowKey, index: targetIndex, offset: targetOffset } : null
   );
   const directStart =
     ready &&
     initial?.topicKey === topicKey &&
-    initial.mediaSessionIdentity === mediaSessionIdentity &&
+    initial.sessionKey === sessionKey &&
     initial.command === command &&
     initial.rowKey === rowKey &&
     initial.index === targetIndex &&
@@ -156,7 +161,7 @@ export function useTopicViewportPosition({
   if (
     highlight &&
     (highlight.topicKey !== topicKey ||
-      highlight.mediaSessionIdentity !== mediaSessionIdentity ||
+      highlight.sessionKey !== sessionKey ||
       (command && highlight.command !== command))
   ) {
     setHighlight(undefined);
@@ -173,21 +178,22 @@ export function useTopicViewportPosition({
       !command &&
       current.phase === 'positioned' &&
       current.request.topicKey === topicKey &&
-      current.request.mediaSessionIdentity === mediaSessionIdentity
+      current.request.sessionKey === sessionKey
     )
       return;
     position.current = { phase: 'idle' };
-  }, [topicKey, mediaSessionIdentity, command]);
+  }, [topicKey, sessionKey, command]);
   const confirm = useCallback(() => {
     const pending = position.current;
     const native = viewport.current;
     if (
       !active ||
-      loadedDetailKey !== topicKey ||
+      !listLoaded ||
       (pending.phase !== 'awaiting-viewport' && pending.phase !== 'interrupted') ||
       pending.request.topicKey !== topicKey ||
-      pending.request.mediaSessionIdentity !== mediaSessionIdentity ||
+      pending.request.sessionKey !== sessionKey ||
       pending.request.command !== command ||
+      !readingEntry.ownsPosition() ||
       native.topicKey !== topicKey ||
       native.height <= 0
     )
@@ -215,18 +221,7 @@ export function useTopicViewportPosition({
     position.current = { phase: 'positioned', request };
     if (request.highlight) setHighlight(request);
     readingEntry?.onViewportConfirmed();
-  }, [
-    active,
-    command,
-    items,
-    list,
-    loadedDetailKey,
-    mediaSessionIdentity,
-    readingEntry,
-    targetIndex,
-    topicKey,
-    viewport
-  ]);
+  }, [active, command, items, list, listLoaded, sessionKey, readingEntry, targetIndex, topicKey, viewport]);
   const cancel = useCallback(() => {
     position.current = { phase: 'handled' };
   }, []);
@@ -249,19 +244,14 @@ export function useTopicViewportPosition({
       if (current.phase === 'awaiting-viewport') position.current = { ...current, phase: 'interrupted' };
       return;
     }
-    if (loadedDetailKey !== topicKey || !command) return;
+    if (!listLoaded || !command || !readingEntry.ownsPosition()) return;
     const ordering = reason === 'reply-order';
-    if (ordering ? !orderReady : !canShowReplies) return;
-    const blockedByFilters = filtersActive && !ordering && command.kind !== 'refresh';
+    if (ordering && !orderReady) return;
     const pendingRow = current.phase === 'awaiting-viewport' ? current.request.rowKey : undefined;
-    const lostRow = pendingRow && !blockedByFilters && positionRowIndex(items, targetIndex, pendingRow) < 0;
+    const lostRow = pendingRow && positionRowIndex(items, targetIndex, pendingRow) < 0;
     if (current.phase !== 'idle' && !lostRow) {
       confirm();
       if (position.current.phase !== 'interrupted') return;
-    }
-    if (blockedByFilters) {
-      if (opening || targetReplyKey) clearFilters();
-      return;
     }
     if (targetIndex < 0 && !opening) {
       if (ordering || (command.kind === 'refresh' && targetReplyKey) || (lostRow && readingEntry.canResolveTarget)) {
@@ -283,7 +273,7 @@ export function useTopicViewportPosition({
     const highlight = reason === 'reply-location' && command.kind !== 'refresh';
     position.current = {
       phase: 'awaiting-viewport',
-      request: { topicKey, mediaSessionIdentity, command, rowKey, offset: targetOffset, highlight }
+      request: { topicKey, sessionKey, command, rowKey, offset: targetOffset, highlight }
     };
     recordScroll(reason, { ...(rowKey ? { targetIndex } : {}), offset: targetOffset });
     void list.current?.scrollToIndex({
@@ -295,16 +285,13 @@ export function useTopicViewportPosition({
     confirm();
   }, [
     active,
-    canShowReplies,
     orderReady,
-    clearFilters,
     command,
     confirm,
-    filtersActive,
     items,
     list,
-    loadedDetailKey,
-    mediaSessionIdentity,
+    listLoaded,
+    sessionKey,
     readingEntry,
     recordScroll,
     targetIndex,

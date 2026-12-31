@@ -9,6 +9,7 @@ import {
   addChatWork,
   chatDeliveryStateSchema,
   decideChatDelivery,
+  isChatReceipt,
   type ChatDeliveryScan,
   type ChatDeliveryState,
   type ChatWork
@@ -97,15 +98,20 @@ function positiveGeneration(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-function normalizeDeliveredIds(values: unknown) {
+// Keep the v1 keys. Channel history and the inbox advance independently, so neither
+// window can invalidate the other's receipts when the process restarts.
+function normalizeDeliveredIds(values: unknown, linuxDo: boolean) {
   if (!Array.isArray(values) || !values.length) return [];
-  const ids = new Set<string>();
+  const inbox = new Set<string>();
+  const chat = linuxDo ? new Set<string>() : undefined;
   for (const value of values) {
     const id = shortString(value);
-    if (id) ids.add(id);
-    if (ids.size === MAX_DELIVERED_IDS) break;
+    if (!id) continue;
+    const receipts = chat && isChatReceipt(id) ? chat : inbox;
+    if (receipts.size < MAX_DELIVERED_IDS) receipts.add(id);
+    if (inbox.size === MAX_DELIVERED_IDS && (!chat || chat.size === MAX_DELIVERED_IDS)) break;
   }
-  return [...ids];
+  return chat ? [...inbox, ...chat] : [...inbox];
 }
 
 function normalizeSourceState(source: NotificationSource, value: unknown): NotificationSourceState {
@@ -132,7 +138,7 @@ function normalizeSourceState(source: NotificationSource, value: unknown): Notif
     ...(deliveryGeneration ? { deliveryGeneration } : {}),
     baselineReady,
     ...(chat?.success ? { chat: chat.data } : {}),
-    deliveredIds: normalizeDeliveredIds(data.deliveredIds),
+    deliveredIds: normalizeDeliveredIds(data.deliveredIds, source === 'linuxdo'),
     ...(nodeSeekV2 ? { nodeSeekDeliveryVersion: 2 as const } : {}),
     ...(nodeSeekEmptyAt ? { nodeSeekEmptyAt } : {}),
     ...(lastSuccessAt ? { lastSuccessAt } : {}),
@@ -329,16 +335,12 @@ export function advanceNotificationDelivery(
     }
   }
   const existingChat = baselineReady ? previous?.chat : undefined;
-  const chatDelivery =
-    chat && identityKey.startsWith('linuxdo:') ? decideChatDelivery(existingChat, chat, known) : undefined;
-  // Keep room for the active chat batch even when ordinary notifications fill the ledger.
-  const chatSlots = chatDelivery
-    ? Math.max(chatDelivery.rows.length, Math.min(chatDelivery.settled.size, NOTIFICATION_DELIVERY_ROW_LIMIT))
-    : 0;
+  const linuxDo = identityKey.startsWith('linuxdo:');
+  const chatDelivery = chat && linuxDo ? decideChatDelivery(existingChat, chat, known) : undefined;
   const delivered = new Set<string>();
   const newIds: string[] = [];
   for (const id of scannedIds) {
-    if (delivered.size >= MAX_DELIVERED_IDS - chatSlots) break;
+    if (delivered.size >= MAX_DELIVERED_IDS) break;
     if (!id || delivered.has(id)) continue;
     // Seed the whole observed window silently. A deferred new ID must remain unacknowledged for the next poll.
     if (baselineReady && !known.has(id)) {
@@ -354,11 +356,6 @@ export function advanceNotificationDelivery(
     }
     for (const id of chatDelivery.settled) delivered.add(id);
   }
-  // Reserve space for this scan and settled chat IDs before carrying older receipts forward.
-  for (const id of known) {
-    if (delivered.size >= MAX_DELIVERED_IDS) break;
-    delivered.add(id);
-  }
   return {
     newIds,
     chatRows: chatDelivery?.rows ?? [],
@@ -368,7 +365,7 @@ export function advanceNotificationDelivery(
       baselineReady: true,
       chat: chatDelivery?.state ?? existingChat,
       ...(nodeSeek ? { nodeSeekDeliveryVersion: 2 as const } : {}),
-      deliveredIds: [...delivered].slice(0, MAX_DELIVERED_IDS)
+      deliveredIds: normalizeDeliveredIds([...delivered, ...known], linuxDo)
     }
   };
 }

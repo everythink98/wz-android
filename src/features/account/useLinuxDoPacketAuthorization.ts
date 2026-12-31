@@ -21,7 +21,7 @@ export function useLinuxDoPacketAuthorization({
   prepareAuthSurfaceOpen: (surface: 'linuxdo-packet') => boolean;
   beginAuthSurfaceTicket: (surface: 'linuxdo-packet', visible: false) => AuthSurfaceTicket;
   finishAuthSurfaceTicket: (
-    surface: 'linuxdo-packet',
+    ticket: AuthSurfaceTicket,
     reason: AuthSurfaceCloseReason
   ) => Promise<AccountReconcileResult> | null;
   prepareLinuxDoCookieResponseBarrier: () => Promise<void>;
@@ -50,7 +50,7 @@ export function useLinuxDoPacketAuthorization({
         if (reconciliation) return reconciliation;
         if (packetAuthorizationRef.current !== authorization) return Promise.resolve(false);
         packetAuthorizationRef.current = null;
-        const result = finishAuthSurfaceTicket('linuxdo-packet', reason);
+        const result = finishAuthSurfaceTicket(ticket, reason);
         reconciliation = Promise.resolve(result).then((outcome) => {
           const latest = readSessionRuntimeSnapshot('linuxdo');
           return (

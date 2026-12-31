@@ -157,7 +157,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   });
   const {
     state: { replyComposerIntent, replyEditRecovery, selectedTopic },
-    commands: { composer: topicComposer, view: topicView }
+    commands: { composer: topicComposer }
   } = topicSession;
   const openTopicRoute = useCallback(
     (nextTopic: Topic, location?: TopicLocationTarget) => {
@@ -186,11 +186,10 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   const requestTopicLocation = useCallback(
     (location: TopicLocationTarget) => {
       if (!navigation.isFocused()) return;
-      topicView.clearReplyFilters();
       locationRequestIdRef.current = Math.max(locationRequestIdRef.current, route.params.locationRequestId ?? 0) + 1;
       navigation.setParams({ location, locationRequestId: locationRequestIdRef.current });
     },
-    [navigation, route.params.locationRequestId, topicView]
+    [navigation, route.params.locationRequestId]
   );
   const linuxDoSession = runtime.account.sessionViewModels.linuxdo;
   const topicController = useTopicController({

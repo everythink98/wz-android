@@ -1,6 +1,5 @@
 package com.wz.reader
 
-import expo.modules.video.ReadNetworkVideoClientRegistry
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
@@ -1150,7 +1149,7 @@ class DohRouteTest : DohTestFixture() {
     switchDuringBody(NextRoute.OTHER_DOH, NetworkProxyRuntime.imageClientForTests().newBuilder())
   @Test fun aRetainedVideoClientUsesTheNewResolver() {
     val generation = NetworkProxyRuntime.currentReadNetworkGeneration()
-    val video = requireNotNull(ReadNetworkVideoClientRegistry.clientForGeneration(generation.toString()))
+    val video = requireNotNull(NetworkProxyRuntime.mediaClientForGeneration(generation))
     switchDuringBody(NextRoute.OTHER_DOH, video.newBuilder())
   }
 

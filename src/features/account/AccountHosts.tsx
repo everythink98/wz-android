@@ -32,6 +32,7 @@ import type { useVerificationController } from './useVerificationController';
 
 const MemoizedLinuxDoCreditAuthModal = memo(LinuxDoCreditAuthModal);
 const MemoizedNodeImageAuthModal = memo(NodeImageAuthModal);
+const MemoizedNodeSeekLoginHost = memo(NodeSeekLoginHost);
 
 type AccountHostsView = {
   recoveryPanel: import('./linuxDoOperation').LinuxDoRecoveryPanel;
@@ -39,7 +40,8 @@ type AccountHostsView = {
   nodeSeekChecking: boolean;
   checkNodeSeekLoginAndRetry: () => unknown;
   hasPendingNodeSeekRecovery: boolean;
-  changeNodeSeekLoginPanel: (visible: boolean) => void;
+  closeNodeSeekLoginPanel: () => void;
+  closeLinuxDoPanel: () => void;
   linuxDoBrowserWebViewRef: RefObject<WebView | null>;
   linuxDoWebViewError: string;
   linuxDoWebViewKey: number;
@@ -52,7 +54,7 @@ type AccountHostsView = {
   nodeSeekBrowserWebViewRef: RefObject<WebView | null>;
   nodeSeekWebViewUserAgent: string;
   showLinuxDoPanel: boolean;
-  showLoginPanel: boolean;
+  nodeSeekPanelGeneration?: number;
   webViewRef: RefObject<WebView | null>;
   yaohuoDocumentRef: RefObject<WebView | null>;
 };
@@ -111,26 +113,14 @@ export function AccountHosts({
   const linuxDoBlock = blockedMessage || authSurfaceBlockMessages.linuxdo || '';
   const nodeSeekBlock = blockedMessage || authSurfaceBlockMessages.nodeseek || '';
 
-  const { clearLinuxDoCookie, clearLogin } = loginClear;
   const { retireCredentialFillDocument } = credentials;
-  const { changeNodeSeekLoginPanel, checkNodeSeekLoginAndRetry } = view;
 
-  const handleClearLinuxDoCookie = useCallback(() => {
-    void clearLinuxDoCookie();
-  }, [clearLinuxDoCookie]);
   const handleLinuxDoLoginFormDocumentRetired = useCallback(
     (attempt: number) => retireCredentialFillDocument('linuxdo', attempt),
     [retireCredentialFillDocument]
   );
   const handleRequestLinuxDoCredentialFill = useCallback(() => openWebLogin('linuxdo', true), [openWebLogin]);
 
-  const handleCheckNodeSeekLogin = useCallback(() => {
-    void checkNodeSeekLoginAndRetry();
-  }, [checkNodeSeekLoginAndRetry]);
-  const handleClearNodeSeekLogin = useCallback(() => {
-    void clearLogin();
-  }, [clearLogin]);
-  const handleCloseNodeSeekLogin = useCallback(() => changeNodeSeekLoginPanel(false), [changeNodeSeekLoginPanel]);
   const handleNodeSeekLoginFormDocumentRetired = useCallback(
     (attempt: number) => retireCredentialFillDocument('nodeseek', attempt),
     [retireCredentialFillDocument]
@@ -159,8 +149,6 @@ export function AccountHosts({
         ? { userAgent: view.nodeSeekWebViewUserAgent, commitUserAgent: view.commitNodeSeekWebViewUserAgent }
         : { userAgent: view.linuxDoWebViewUserAgent, commitUserAgent: view.commitLinuxDoWebViewUserAgent })
   });
-  const customLoginLinuxDoActive = Boolean(customLogin?.visible && customLogin.site === 'linuxdo');
-  const customLoginNodeSeekActive = Boolean(customLogin?.visible && customLogin.site === 'nodeseek');
   const customLoginSessionSummary = customLogin?.site ? accountSessionViewModels[customLogin.site].summaryLabel : '';
 
   return (
@@ -245,11 +233,11 @@ export function AccountHosts({
         linuxDoWebViewRef={view.linuxDoWebViewRef}
         mountLinuxDoWebView={view.mountLinuxDoWebView}
         loadingLinuxDoPage={view.loadingLinuxDoPage}
-        showLinuxDoPanel={view.showLinuxDoPanel && !customLoginLinuxDoActive}
+        showLinuxDoPanel={view.showLinuxDoPanel}
         webViewBlockMessage={linuxDoBlock}
         styles={styles}
         onCheckLinuxDoCookie={verification.checkLinuxDoCookie}
-        onClearLinuxDoCookie={handleClearLinuxDoCookie}
+        onClearLinuxDoCookie={loginClear.clearLinuxDoCookie}
         handleLinuxDoNavigation={loginNavigation.linuxdo}
         onHandleLinuxDoMessage={verification.handleLinuxDoMessage}
         onLoginFormDocumentRetired={handleLinuxDoLoginFormDocumentRetired}
@@ -257,7 +245,7 @@ export function AccountHosts({
         onResetLinuxDoWebView={verification.resetLinuxDoWebView}
         onSetLinuxDoWebViewError={verification.setLinuxDoWebViewErrorForSession}
         onSetLoadingLinuxDoPage={verification.setLoadingLinuxDoPageForSession}
-        onShowLinuxDoPanelChange={verification.changeLinuxDoPanel}
+        onShowLinuxDoPanelChange={view.closeLinuxDoPanel}
       />
       <MemoizedNodeImageAuthModal
         userAgent={view.nodeSeekWebViewUserAgent}
@@ -266,19 +254,20 @@ export function AccountHosts({
         webViewBlockMessage={nodeSeekBlock}
         onNavigation={loginNavigation.nodeimage}
       />
-      <NodeSeekLoginHost
+      <MemoizedNodeSeekLoginHost
+        key={view.nodeSeekPanelGeneration}
         userAgent={view.nodeSeekWebViewUserAgent}
         recoveryPending={view.hasPendingNodeSeekRecovery}
         checking={view.nodeSeekChecking}
         {...loginFormProps('nodeseek')}
         session={accountSessionViewModels.nodeseek}
         styles={styles}
-        visible={view.showLoginPanel && !customLoginNodeSeekActive}
+        visible={view.nodeSeekPanelGeneration !== undefined}
         webViewBlockMessage={nodeSeekBlock}
         webViewRef={view.webViewRef}
-        onCheck={handleCheckNodeSeekLogin}
-        onClear={handleClearNodeSeekLogin}
-        onClose={handleCloseNodeSeekLogin}
+        onCheck={view.checkNodeSeekLoginAndRetry}
+        onClear={loginClear.clearLogin}
+        onClose={view.closeNodeSeekLoginPanel}
         onHandleMessage={nodeSeekLogin.handleLoginMessage}
         onLoginFormDocumentRetired={handleNodeSeekLoginFormDocumentRetired}
         onNavigation={loginNavigation.nodeseek}

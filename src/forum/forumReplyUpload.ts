@@ -32,13 +32,14 @@ export function createUploadReceiptAttempt(session: ForumWrites, targetKey: stri
     },
     async transfer<T>(
       signal: AbortSignal,
-      ownsReceipt: () => boolean,
+      canStart: () => boolean,
       task: (dispatch: RequestDispatchState, received: () => void) => Promise<T>
     ): Promise<T> {
-      if (phase !== 'ready' || signal.aborted || !session.active || !ownsReceipt()) throw new RequestCanceledError();
+      if (phase !== 'ready' || signal.aborted || !session.active || !canStart()) throw new RequestCanceledError();
       phase = 'sending';
       const interrupted = (error?: unknown) => {
-        if (phase !== 'sending' || !uploadOutcomeIsUnknown(dispatch, error) || !ownsReceipt()) return;
+        // A handoff can pause new writes without ending the session that owns this upload.
+        if (phase !== 'sending' || !uploadOutcomeIsUnknown(dispatch, error)) return;
         phase = 'uncertain';
         // A retry replaces only the warnings the user already reviewed.
         publish([...pending().filter((id) => !reviewed.has(id)), uploadId]);

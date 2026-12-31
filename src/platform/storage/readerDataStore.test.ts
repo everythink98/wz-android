@@ -2342,6 +2342,134 @@ describe('reader data storage authority', () => {
     expect(JSON.stringify(saved)).not.toMatch(/fake-|authorization|subscriptions/);
   });
 
+  it.each([1, 1500])(
+    'pages 1500 linux.do follows with %i v4 numeric keys in linear reads (LIBRARY-02)',
+    async (numbered) => {
+      const original = createEmptyReaderData();
+      for (let i = 0; i < 1500; i++) {
+        const username = 'name' + i;
+        const id = i < numbered ? String(888 + i) : username;
+        original.followedUsers['linuxdo:' + id] = {
+          user: { ...testForumUser('linuxdo', id, username), topics: [] },
+          followedAt: at
+        };
+      }
+      seed(original);
+      const store = await openLoadedStore();
+      const request = { collection: 'followedUsers', sources: ['linuxdo'], source: 'all', category: 'all' } as const;
+      const { reads, result } = await observeReads(async () => {
+        const ids: string[] = [];
+        let after: ReaderPageRequest['after'];
+        do {
+          const page = await store.queryReaderPage({ ...request, after });
+          for (const row of page.records) if ('user' in row) ids.push(row.user.id);
+          after = page.next;
+        } while (after);
+        return ids;
+      });
+      const rows = reads.reduce((n, read) => n + read.rows, 0);
+      expect(result).toEqual(Object.values(original.followedUsers).map(({ user }) => user.id));
+      expect(rows).toBeLessThan(result.length * 3);
+    }
+  );
+
+  it('keeps follow page ownership in sync across rollback, import and deletion (LIBRARY-02)', async () => {
+    const data = createEmptyReaderData();
+    const follow = (id: string, username: string, followedAt = at) => ({
+      user: { ...testForumUser('linuxdo', id, username), topics: [] },
+      followedAt
+    });
+    for (let i = 0; i < 50; i++) data.followedUsers['linuxdo:name' + i] = follow('name' + i, 'name' + i);
+    data.followedUsers['linuxdo:alice'] = follow('alice', 'alice');
+    data.followedUsers['linuxdo:88'] = follow('88', 'alice');
+    seed(data);
+    const store = await openLoadedStore();
+    const request = { collection: 'followedUsers', sources: ['linuxdo'], source: 'all', category: 'all' } as const;
+    let { next } = await store.queryReaderPage(request);
+    expect(next).toBeDefined();
+    const tail = async () => (await store.queryReaderPage({ ...request, after: next })).records;
+    const [previous] = await tail();
+    if (!previous || !('user' in previous)) throw new Error('Missing follow');
+    expect(previous).toMatchObject({ user: { id: 'alice' }, linkedUserId: '88' });
+    const added = JSON.stringify({ version: 2, followedUsers: { 'linuxdo:89': follow('89', 'alice') } });
+    harness.fail = ['COMMIT'];
+    await expect(store.importReaderDataBackup(added)).rejects.toThrow('injected');
+    expect(await tail()).toHaveLength(1);
+    next = (await store.queryReaderPage(request)).next;
+    const secondConnection = await reopen();
+    const imported = await secondConnection.importReaderDataBackup(added);
+    expect(imported.counts.followedUsers).toBe(53);
+    const rows = await tail();
+    expect(rows.map((row) => 'user' in row && row.user.id)).toEqual(['alice', '88', '89']);
+    const record = rows[1]!;
+    next = (await store.queryReaderPage(request)).next;
+    if (!('user' in record)) throw new Error('Missing follow');
+    const remove = { type: 'unfollow', record, at: '2026-10-01T00:00:00Z' } as const;
+    const state = applyReaderChange(imported, await store.commitReaderCommand(remove));
+    expect(state.counts.followedUsers).toBe(51);
+    expect(await tail()).toMatchObject([{ user: { id: 'alice' }, linkedUserId: '89' }]);
+    const stale = { ...remove, record: previous };
+    const queue = createReaderCommandQueue();
+    queue.restored(state, 'ready');
+    const pending = queue.enqueue(stale)!;
+    expect(queue.dataRef.current).toEqual(state);
+    queue.settled(pending, await store.commitReaderCommand(stale));
+    expect(queue.dataRef.current).toEqual(state);
+    expect(await store.importReaderDataBackup(added)).toEqual(state);
+  });
+
+  it.each([false, true])(
+    'prevents silently overwriting a numeric legacy name in v2 (legacy first: %s, DATA-02)',
+    async (legacyFirst) => {
+      const backup = (username: string, followedAt: string) =>
+        JSON.stringify({
+          version: 2,
+          followedUsers: { 'linuxdo:888': { user: testForumUser('linuxdo', '888', username), followedAt } }
+        });
+      const store = await openLoadedStore();
+      await store.importReaderDataBackup(backup(legacyFirst ? '888' : 'alice', at));
+      const before = await store.exportReaderDataBackup();
+      await expect(
+        store.importReaderDataBackup(backup(legacyFirst ? 'alice' : '888', '2026-10-01T00:00:00Z'))
+      ).rejects.toThrow('数字用户名');
+      expect(await store.exportReaderDataBackup()).toBe(before);
+    }
+  );
+
+  it.each([false, true])(
+    'keeps the other follow when a linux.do username equals a UID (remove by name %s, USER-02)',
+    async (removeNumericName) => {
+      const alice = { ...testForumUser('linuxdo', 'alice', 'alice'), linuxDoUserId: 888 };
+      const numeric = { ...testForumUser('linuxdo', '888', '888'), linuxDoUserId: 999 };
+      const [removed, kept] = removeNumericName ? [numeric, alice] : [alice, numeric];
+      const store = await openLoadedStore();
+      const command = { type: 'follow', enabled: true, at } as const;
+      for (const user of [removed, kept]) await store.commitReaderCommand({ ...command, user });
+      const backup = await store.exportReaderDataBackup();
+      expect(Object.keys(JSON.parse(backup).followedUsers).sort()).toEqual(['linuxdo:888', 'linuxdo:999']);
+      const request = { collection: 'followedUsers', sources: ['linuxdo'], source: 'all', category: 'all' } as const;
+      const both = await store.importReaderDataBackup(backup);
+      expect((await store.queryReaderPage(request)).records).toHaveLength(2);
+      const change = await store.commitReaderCommand({
+        ...command,
+        user: removed,
+        enabled: false,
+        at: '2026-10-01T00:00:00Z'
+      });
+      const state = applyReaderChange(both, change);
+      expect(state.counts.followedUsers).toBe(1);
+      expect(isUserFollowed(state, removed)).toBe(false);
+      expect(isUserFollowed(state, kept)).toBe(true);
+      const restarted = await reopen();
+      const saved = await restarted.exportReaderDataBackup();
+      expect(await restarted.importReaderDataBackup(backup)).toEqual(state);
+      expect(await restarted.importReaderDataBackup(backup)).toEqual(state);
+      expect(await restarted.exportReaderDataBackup()).toEqual(saved);
+      expect((await restarted.queryReaderPage(request)).records).toMatchObject([{ user: { username: kept.username } }]);
+      expectStoredBytes(saved);
+    }
+  );
+
   it('restores one linux.do follow across profile reads, removal and reimport (USER-02, LIBRARY-02)', async () => {
     const store = await openLoadedStore();
     const { getLinuxDoUserDetails } = await import('@/sources/linuxdo/account');
@@ -2687,6 +2815,33 @@ describe('reader data storage authority', () => {
         await restarted.commitReaderCommand(remove);
         expect((await restarted.loadReaderState()).counts.followedUsers).toBe(1);
       }
+    }
+  );
+
+  it.each([true, false])(
+    'ignores a second removal after the selected row was folded away (newer number %s, LIBRARY-02)',
+    async (newerNumber) => {
+      const data = createEmptyReaderData();
+      for (const id of ['alice', '88', '89']) {
+        data.followedUsers['linuxdo:' + id] = {
+          user: { ...testForumUser('linuxdo', id, 'alice'), topics: [] },
+          followedAt: (id === 'alice') === newerNumber ? at : '2026-09-11T00:00:00Z'
+        };
+      }
+      const store = await openLoadedStore();
+      await store.importReaderDataBackup(exportReaderBackupJson(data));
+      const request = { collection: 'followedUsers', sources: ['linuxdo'], source: 'all', category: 'all' } as const;
+      const { records } = await store.queryReaderPage(request);
+      const remove = (id: string) => {
+        const record = records.find((item) => 'user' in item && item.user.id === id);
+        if (!record || !('user' in record)) throw new Error('Missing follow');
+        return store.commitReaderCommand({ type: 'unfollow', record, at: '2026-10-01T00:00:00Z' });
+      };
+      await Promise.all([remove('88'), remove(newerNumber ? 'alice' : '89')]);
+      expect((await store.queryReaderPage(request)).records).toHaveLength(1);
+      const saved = await exportedData(store);
+      expect(Object.keys(saved.followedUsers).sort()).toEqual(['linuxdo:89', 'linuxdo:alice']);
+      expect(Object.keys(saved.deletedRecords.followedUsers)).toEqual(['linuxdo:88']);
     }
   );
 

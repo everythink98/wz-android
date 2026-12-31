@@ -1,6 +1,5 @@
 package com.wz.reader
 
-import expo.modules.video.ReadNetworkVideoClientRegistry
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ProtocolException
@@ -112,10 +111,6 @@ internal class ReadNetworkRuntimeGeneration(
     private set
   val mediaClient: OkHttpClient = configureMediaClient(baseClient.newBuilder()).build()
   val imageClient: OkHttpClient = expoImageClient(mediaClient)
-
-  init {
-    ReadNetworkVideoClientRegistry.register(generation, mediaClient)
-  }
 
   fun configureManagedClient(builder: OkHttpClient.Builder): OkHttpClient.Builder =
     configureClient(builder, forumConnectionPool, "forum")
@@ -233,7 +228,6 @@ internal class ReadNetworkRuntimeGeneration(
   }
 
   fun finishRetirement() {
-    ReadNetworkVideoClientRegistry.unregister(generation, mediaClient)
     forumConnectionPool.evictAll()
     mediaConnectionPool.evictAll()
     retireGatewayTransport()?.retire(cancelActive = false)

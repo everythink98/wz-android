@@ -23,7 +23,7 @@ it.each(['command', 'topic', 'session'] as const)(
       } as unknown as FlashListRef<TopicListItem>
     };
     const committed: (string | undefined)[] = [];
-    const initial = { topicKey: 'linuxdo:42', mediaSessionIdentity: 'linuxdo:reader' };
+    const initial = { topicKey: 'linuxdo:42', sessionKey: 'linuxdo:reader' };
     type Props = typeof initial & { command?: typeof command };
     const { result, rerender } = await renderHook(
       (props: Props) => {
@@ -33,13 +33,11 @@ it.each(['command', 'topic', 'session'] as const)(
           list,
           active: true,
           topicKey: props.topicKey,
-          loadedDetailKey: props.topicKey,
-          mediaSessionIdentity: props.mediaSessionIdentity,
+          listLoaded: true,
+          sessionKey: props.sessionKey,
           orderReady: true,
-          canShowReplies: true,
-          filtersActive: false,
-          clearFilters: () => undefined,
           readingEntry: {
+            ownsPosition: () => true,
             command: props.command,
             location: props.command?.location,
             anchor: undefined,
@@ -64,7 +62,7 @@ it.each(['command', 'topic', 'session'] as const)(
     getLayout.mockReturnValue({ y: 0, height: 100, isHeightMeasured: false });
     const next = {
       topicKey: replacement === 'topic' ? 'linuxdo:43' : initial.topicKey,
-      mediaSessionIdentity: replacement === 'session' ? 'linuxdo:other' : initial.mediaSessionIdentity
+      sessionKey: replacement === 'session' ? 'linuxdo:other' : initial.sessionKey
     };
     await rerender({ ...next, command: replacement === 'command' ? { ...command } : undefined });
     await rerender(next);
@@ -88,12 +86,10 @@ it('does not restore a saved fragment over a readable successor after its reply 
       items,
       active: true,
       topicKey: 'linuxdo:42',
-      loadedDetailKey: 'linuxdo:42',
+      listLoaded: true,
       orderReady: true,
-      canShowReplies: true,
-      filtersActive: false,
-      clearFilters: () => undefined,
       readingEntry: {
+        ownsPosition: () => true,
         command,
         location,
         targetReplyKey: 'row-11',
@@ -103,7 +99,7 @@ it('does not restore a saved fragment over a readable successor after its reply 
         canResolveTarget: true,
         failed: jest.fn()
       },
-      mediaSessionIdentity: 'linuxdo:reader',
+      sessionKey: 'linuxdo:reader',
       viewport: { current: { topicKey: 'linuxdo:42', offset: 0, height: 500 } },
       list: { current: null },
       recordScroll: jest.fn()
@@ -143,7 +139,7 @@ it.each(['entry', 'order'] as const)(
       } as unknown as FlashListRef<TopicListItem>
     };
     const location = { kind: 'reply', target: { floor: 1200, readingResume: true } } as const;
-    const command = kind === 'entry' ? { kind, location } : { kind, filters: '' };
+    const command = kind === 'entry' ? { kind, location } : { kind };
     const { result, rerender } = await renderHook(
       (props: { items: readonly TopicListItem[] }) =>
         useTopicViewportPosition({
@@ -151,12 +147,10 @@ it.each(['entry', 'order'] as const)(
           ...props,
           active: true,
           topicKey: 'linuxdo:42',
-          loadedDetailKey: 'linuxdo:42',
+          listLoaded: true,
           orderReady: true,
-          canShowReplies: true,
-          filtersActive: false,
-          clearFilters: () => undefined,
           readingEntry: {
+            ownsPosition: () => true,
             command,
             location: command.location,
             targetReplyKey: kind === 'entry' ? 'row-1199' : undefined,
@@ -166,7 +160,7 @@ it.each(['entry', 'order'] as const)(
             canResolveTarget: true,
             failed: jest.fn()
           },
-          mediaSessionIdentity: 'linuxdo:reader',
+          sessionKey: 'linuxdo:reader',
           viewport: { current: { topicKey: 'linuxdo:42', offset: 1190, height: 500 } },
           list,
           recordScroll: jest.fn()

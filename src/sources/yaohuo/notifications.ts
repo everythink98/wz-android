@@ -2,7 +2,7 @@ import { elementText, hasRenderableHtmlContent, parseHtml, toIsoString } from '@
 import { isRecord } from '@/domain/shared/record';
 import { parseForumUserLink } from '@/domain/forum/links';
 import {
-  NOTIFICATION_RECEIPT_LIMIT,
+  createInboxWindow,
   notificationPageError,
   notificationPageQuality
 } from '@/domain/notifications/notificationQuality';
@@ -74,7 +74,7 @@ function senderProfileId(href: string) {
   return id && Number.isSafeInteger(Number(id)) && Number(id) > 0 ? id : undefined;
 }
 
-type DeliveryWindow = { seen: Set<string>; rows: NotificationDeliveryRow[] };
+type DeliveryWindow = { inbox: ReturnType<typeof createInboxWindow>; rows: NotificationDeliveryRow[] };
 
 function parsePage(
   root: ReturnType<typeof parseHtml>,
@@ -97,8 +97,7 @@ function parsePage(
     const id = messageId(row.getAttribute('href') || '');
     if (!id) return [];
     const unread = /(?:^|\s)is-unread(?:\s|$)/.test(row.getAttribute('class') || '');
-    const capture = delivery && delivery.rows.length < NOTIFICATION_RECEIPT_LIMIT && !delivery.seen.has(id);
-    if (capture) delivery.seen.add(id);
+    const capture = delivery && delivery.inbox.firstOccurrence(id);
     if (unreadOnly && !unread) {
       filteredCount += 1;
       return [];
@@ -561,7 +560,7 @@ export const yaohuoNotificationAdapter = {
 
   async readUnreadSnapshot(options: NotificationSnapshotOptions) {
     const delivery: DeliveryWindow | undefined = options.includeDeliveryRows
-      ? { seen: new Set(), rows: [] }
+      ? { inbox: createInboxWindow('yaohuo'), rows: [] }
       : undefined;
     const pages: NotificationPage[] = [];
     const ids = new Set<string>();
@@ -571,13 +570,13 @@ export const yaohuoNotificationAdapter = {
       const page = await readListPage(options, cursor, true, 'all', delivery);
       const qualityError = notificationPageError(page.quality);
       if (qualityError) throw qualityError;
-      // The scan cap counts returned rows, even when two pages contain the same message ID.
+      // The badge may need later pages even when delivery has reached its inbox boundary.
       unreadRows += page.items.length;
       pages.push(page);
       for (const item of page.items) ids.add(item.id);
       if (
         !page.hasMore ||
-        unreadRows >= (delivery ? NOTIFICATION_RECEIPT_LIMIT : maxUnreadRows) ||
+        (delivery ? !delivery.inbox.remaining && unreadRows > maxUnreadRows : unreadRows >= maxUnreadRows) ||
         pages.length >= maxUnreadScanPages
       )
         break;

@@ -107,10 +107,9 @@ internal class ForumMediaRequestInterceptor(
       .tag(ForumMediaReferrer::class.java, referrer)
       .cacheControl(NO_STORE_CACHE_CONTROL)
       .build()
-    val response = MediaRequestCookieContext.withPolicy(policy) {
+    return MediaRequestCookieContext.withPolicy(policy) {
       chain.proceed(sanitized)
     }
-    return if (kind == "video") response.forPlayerCache() else response
   }
 }
 

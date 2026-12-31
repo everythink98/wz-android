@@ -29,7 +29,6 @@ import {
   preferredLinuxDoAccessRequirement
 } from './protocol';
 import { discourseEmojiUrlMapFromData } from '@/sources/discourse/reactions';
-import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import {
@@ -447,15 +446,11 @@ export function normalizeTopic(
   };
 }
 
-let emojiUrlCache: DiscourseEmojiUrlMap | undefined;
-
 export async function getLinuxDoEmojiUrls(options: LinuxDoOptions = {}) {
   if (!isCurrentReader(options)) throw new RequestCanceledError();
-  if (emojiUrlCache) return emojiUrlCache;
   const data = await fetchLinuxDoJson<Record<string, unknown>>('/emojis.json', undefined, options, {
     requireObject: true
   });
   if (!isCurrentReader(options)) throw new RequestCanceledError();
-  // Concurrent initial readers share the first accepted result, including a valid empty catalog.
-  return (emojiUrlCache ??= discourseEmojiUrlMapFromData(data, BASE_URL));
+  return discourseEmojiUrlMapFromData(data, BASE_URL);
 }

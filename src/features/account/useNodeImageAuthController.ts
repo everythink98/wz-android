@@ -3,7 +3,7 @@ import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
 import { NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
 import { errorMessage } from '@/platform/network/errors';
-import type { AuthSurfaceCloseReason } from '@/domain/session/authSurfaceCoordinator';
+import type { AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import {
@@ -62,7 +62,7 @@ type NodeImageAuthRequest = Pick<ReturnType<typeof createNodeImageAuthResult>, '
   nonce: string;
   revokedGeneration: number | null;
   revokedReason: NodeImageAuthRevocationReason | null;
-  surfaceGeneration: number;
+  ticket: AuthSurfaceTicket;
   trace: DiagnosticTrace;
 };
 type ActiveNodeImageAuthFlow = NodeImageAuthRequest & NodeImageAuthFlow;
@@ -153,7 +153,7 @@ function nodeImageAuthOwnerIsCurrent(
 function nodeImageAuthDocumentForFlow(flow: ActiveNodeImageAuthFlow, mountAttempt = 0): NodeImageAuthDocument | null {
   const { state } = flow;
   if (state.phase === 'terminal') return null;
-  const key = `${flow.surfaceGeneration}:${state.phase}${mountAttempt > 0 ? `:${mountAttempt}` : ''}`;
+  const key = `${flow.ticket.generation}:${state.phase}${mountAttempt > 0 ? `:${mountAttempt}` : ''}`;
   if (state.phase === 'nodeimage-session') {
     return { injectedJavaScript: nodeImageSessionScript(flow.nonce), key, url: NODEIMAGE_URL };
   }
@@ -196,8 +196,8 @@ export function useNodeImageAuthController({
   webViewBlocked
 }: {
   access: SessionRuntimeSnapshot;
-  beginSurface: () => { generation: number };
-  finishSurface: (reason: AuthSurfaceCloseReason) => Promise<AccountReconcileResult> | null;
+  beginSurface: () => AuthSurfaceTicket;
+  finishSurface: (ticket: AuthSurfaceTicket, reason: AuthSurfaceCloseReason) => Promise<AccountReconcileResult> | null;
   notify: (message: string) => void;
   prepareSurfaceOpen: () => boolean | void;
   readRuntime: () => SessionRuntimeSnapshot;
@@ -474,7 +474,10 @@ export function useNodeImageAuthController({
       if (conclusion.kind === 'canceled' && flow.revokedReason === null) invalidateNodeImageApiKeyAuthorization();
       let usableApiKey: string | null = null;
       try {
-        const reconciliation = finishSurface(conclusion.kind === 'success' ? 'success' : conclusion.reason);
+        const reconciliation = finishSurface(
+          flow.ticket,
+          conclusion.kind === 'success' ? 'success' : conclusion.reason
+        );
         const result = reconciliation ? await reconciliation : { status: 'stale' as const };
         if (conclusion.kind === 'success' && (result.status === 'same' || result.status === 'changed')) {
           const { owner } = conclusion;
@@ -581,13 +584,13 @@ export function useNodeImageAuthController({
           resolve,
           revokedGeneration: null,
           revokedReason: null,
-          surfaceGeneration: surfaceTicket.generation,
+          ticket: surfaceTicket,
           trace
         };
         publishHost({ phase: 'reconciling', flow });
         void (async () => {
           try {
-            const result = await reconcileAccountStatus(flow.surfaceGeneration);
+            const result = await reconcileAccountStatus(flow.ticket.generation);
             if (!requestIsCurrent(flow)) return;
             if (result.status === 'unknown') {
               failFlow(flow, `NodeSeek 身份暂时无法确认：${result.error}`);
@@ -772,7 +775,9 @@ export function useNodeImageAuthController({
   );
   const panel = useMemo(
     () => ({
-      close,
+      close: (reason?: AuthSurfaceCloseReason) => {
+        if ('flow' in host && requestIsCurrent(host.flow)) close(reason);
+      },
       document: mountedDocument,
       error: host.phase === 'failed' ? host.error : '',
       ...documentCommands,
@@ -782,7 +787,7 @@ export function useNodeImageAuthController({
       visible: surfaceVisible,
       webViewRef
     }),
-    [close, documentCommands, host, mountedDocument, surfaceVisible]
+    [close, documentCommands, host, mountedDocument, requestIsCurrent, surfaceVisible]
   );
-  return useMemo(() => ({ key, panel, ensureApiKey: ensure }), [ensure, key, panel]);
+  return useMemo(() => ({ key, panel, close, ensureApiKey: ensure }), [close, ensure, key, panel]);
 }

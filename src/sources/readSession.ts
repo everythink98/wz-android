@@ -51,6 +51,24 @@ const local: Fetcher = async () => {
   throw new Error('本地读取不得发起网络请求');
 };
 
+// Bind once at the first network request. Local results need no route, and
+// a recheck between requests must never move the read to a replacement route.
+export function captureReadRoute(getRoute: ReadSessionDependencies['getReadRouteSignal']) {
+  let signal: AbortSignal | undefined;
+  let admission: Promise<void> | undefined;
+  return {
+    get signal() {
+      return signal;
+    },
+    bindRoute() {
+      if (!getRoute) return;
+      return (admission ??= getRoute().then((route) => {
+        signal = route;
+      }));
+    }
+  };
+}
+
 export function captureReadSession(
   dependencies: ReadSessionDependencies,
   capture: () => { plan: ForumReadPlan; session?: ForumReadSession },
@@ -68,20 +86,10 @@ export function captureReadSession(
       : undefined;
   const identityScoped = readOperation === 'account-data' || readOperation === 'level' || readOperation === 'emoji';
 
-  // One route owns the whole read, including account checks between HTTP requests.
-  // Buffered pages and local catalogs must not wait for the network.
-  const getRoute = dependencies.getReadRouteSignal;
-  let route: AbortSignal | undefined;
-  let admission: Promise<void> | undefined;
-  const bindRoute = () => {
-    if (!getRoute) return;
-    admission ??= getRoute().then((routeSignal) => {
-      route = routeSignal;
-    });
-    return admission;
-  };
+  const route = captureReadRoute(dependencies.getReadRouteSignal);
+  const { bindRoute } = route;
   const readIsCurrent = () => {
-    if (route?.aborted) return false;
+    if (route.signal?.aborted) return false;
     const current = capture();
     return (
       sameReadAccess(plan, current.plan) &&
@@ -127,7 +135,7 @@ export function captureReadSession(
       const requestIsCurrent = () => !requestSignal?.aborted && eligible();
       const pending = linuxDo && dependencies.pendingLinuxDoReadRecheck(linuxDo.sessionEpoch, linuxDo.identityKey);
       if (pending) {
-        await withAbortableTimeout(pending, { signal: requestSignal, scopeSignal: route });
+        await withAbortableTimeout(pending, { signal: requestSignal, scopeSignal: route.signal });
         if (!requestIsCurrent()) throw new RequestCanceledError();
       }
       const response = await dependencies.fetcher(input, init);
@@ -137,7 +145,7 @@ export function captureReadSession(
       if (reason === 'account-recheck-required') return response;
       if (reason === 'http-401' && recheck && /^(GET|HEAD)$/i.test(init?.method ?? 'GET') && requestIsCurrent()) {
         failure = { phase: 'reported', reason };
-        const confirmed = await recheck.canResume(init?.method, requestSignal, route);
+        const confirmed = await recheck.canResume(init?.method, requestSignal, route.signal);
         // This read may resume once. Its second response cannot trigger a second recheck.
         if (confirmed && requestIsCurrent())
           return rejectUnauthorizedResponse(source, dependencies.fetcher)(input, init);

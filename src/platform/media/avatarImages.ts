@@ -16,24 +16,24 @@ const RETRY_LATER_AVATAR_RESULT = { text: null, cacheable: false };
 const AVATAR_SVG_TEXT_CACHE_LIMIT = 200;
 const AVATAR_SVG_TIMEOUT_MS = 4000;
 const avatarSvgTextCache = new LRUCache<string, SharedSvgRequest<string | null>>({ max: AVATAR_SVG_TEXT_CACHE_LIMIT });
-let defaultAvatarFetcher: Fetcher = fetch;
+let defaultAvatarFetcher: Fetcher | undefined;
 
 export function setDefaultAvatarFetcher(fetcher: Fetcher) {
   defaultAvatarFetcher = fetcher;
   return () => {
     if (defaultAvatarFetcher === fetcher) {
-      defaultAvatarFetcher = fetch;
+      defaultAvatarFetcher = undefined;
     }
   };
 }
 
 export async function loadRemoteAvatarSvgText(
   uri: string,
-  fetcher: Fetcher = defaultAvatarFetcher,
+  fetcher: Fetcher | undefined = defaultAvatarFetcher,
   options: AvatarLoadOptions
 ): Promise<string | null> {
   const clean = normalizeImagePreviewUrl(uri);
-  if (options.signal?.aborted || !isNodeSeekAvatarUrl(clean)) {
+  if (!fetcher || options.signal?.aborted || !isNodeSeekAvatarUrl(clean)) {
     return null;
   }
   return cachedAvatarSvg(clean, fetcher, options.mediaContext).subscribe(options.signal);

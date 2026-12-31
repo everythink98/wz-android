@@ -1,8 +1,30 @@
+import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { NotificationPage } from './models';
 
 export const NOTIFICATION_DELIVERY_ROW_LIMIT = 60;
-// Never scan a larger batch of active IDs than the ledger can remember on replay.
+// Per inbox or chat history. Both must retain their own current observations on replay.
 export const NOTIFICATION_RECEIPT_LIMIT = 200;
+
+export function createInboxWindow(source: NotificationSource) {
+  let scanned = 0;
+  const seen = new Set<string>();
+  return {
+    get scanned() {
+      return scanned;
+    },
+    get remaining() {
+      return Math.max(0, NOTIFICATION_RECEIPT_LIMIT - scanned);
+    },
+    firstOccurrence(id: string) {
+      // Paged inboxes count positions before filtering read, system or duplicate rows.
+      // NodeSeek supplies a complete snapshot, so its limit applies to eligible IDs.
+      scanned++;
+      if ((source !== 'nodeseek' && scanned > NOTIFICATION_RECEIPT_LIMIT) || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    }
+  };
+}
 
 export function notificationPageQuality(
   candidateCount: number,

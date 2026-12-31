@@ -5,19 +5,18 @@ import { errorMessage } from '@/platform/network/errors';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { accountSessionAccess, accountSessionIdentityKey, type SessionSite } from '@/domain/session/siteSessionState';
 import {
-  accountSurfaceSource,
+  canContinueAuthSurface,
   advanceAuthSurfaceGeneration,
   finishAuthSurface,
   promoteUnresolvedReconciliations,
-  type AuthSurface,
+  type AuthSurfaceOwner,
   type AuthSurfaceSnapshot,
   type AuthSurfaceCloseReason,
   claimAuthSurfaceReconciliation,
   trackAuthReconciliation,
   type AuthReconciliationOrigin,
   hasOpenAuthSurfaceTicket,
-  releaseAuthSurfaceTickets,
-  type AuthSurfaceTicket
+  releaseAuthSurfaceTickets
 } from '@/domain/session/authSurfaceCoordinator';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -286,20 +285,20 @@ export function useAccountReconciliation({
   );
   const finishAuthSurfaceTicket = useLatestCallback(
     (
-      surface: AuthSurface,
+      owner: AuthSurfaceOwner,
       reason: AuthSurfaceCloseReason,
       options?: {
         parentTraceId?: string;
-        onVerificationRequired?: (ticket: AuthSurfaceTicket) => boolean;
+        onVerificationRequired?: () => boolean;
         untouchedLogin?: boolean;
         recheckPrevious?: true;
       }
     ) => {
+      const closed = finishAuthSurface(registry, owner, reason);
+      if (!closed) return null;
+      const { surface, ticket, companions } = closed;
       const login = surface === 'linuxdo-login';
       const incomplete = login && reason === 'initialization-incomplete';
-      const closed = finishAuthSurface(registry, surface, reason);
-      const ticket = closed?.ticket;
-      const companions = closed?.companions ?? [];
       if (incomplete && (ticket || companions.length)) {
         status.beginAccountIdentityCheck('linuxdo', advanceAuthSurfaceGeneration(registry));
         status.applyAccountSessionEvent({
@@ -309,6 +308,8 @@ export function useAccountReconciliation({
         });
       }
       if (ticket && closed.shouldReconcile) {
+        const lifetime = authSurfaceLifetimeRef.current.signal;
+        const preparation = registry.preparations[ticket.source];
         const reconciliation = reconcileAccountStatus(
           ticket.source,
           {
@@ -320,6 +321,12 @@ export function useAccountReconciliation({
           isCancelledError(error) ? { status: 'stale' } : unknownReconcileResult(ticket.source, error)
         );
         void reconciliation.then((result) => {
+          if (
+            lifetime.aborted ||
+            !isSourceEnabled(ticket.source) ||
+            registry.preparations[ticket.source] !== preparation
+          )
+            return;
           if (result.status === 'changed') {
             const username =
               result.session?.currentUser?.displayName || result.session?.currentUser?.username || '新账号';
@@ -327,19 +334,28 @@ export function useAccountReconciliation({
           } else if (result.status === 'anonymous' && ticket.identityKey !== `${ticket.source}:anonymous`) {
             notify('已退出登录，已切换为匿名模式');
           } else if (result.status === 'unknown') {
-            if (result.errorInfo.kind === 'verification-required' && options?.onVerificationRequired?.(ticket)) return;
+            if (
+              isVerificationRequiredResult(result) &&
+              options?.onVerificationRequired &&
+              canContinueAuthSurface(registry, ticket, {
+                identityKey: accountSessionIdentityKey(readAccountSessionSnapshot(ticket.source)),
+                sessionEpoch: readSessionEpoch(ticket.source)
+              }) &&
+              options.onVerificationRequired()
+            )
+              return;
             notify('登录状态暂时无法确认；写入已暂停，可稍后重试账号核对');
           }
         });
         return reconciliation;
       }
 
-      if (surface === 'site-verification' || accountSurfaceSource(surface) !== 'linuxdo') return null;
-      const handoff = closed ? handoffLinuxDoCookies(options?.parentTraceId) : undefined;
-      void handoff?.catch(notifyLinuxDoHandoffError);
-      if (!login) return null;
+      if (!login && ticket?.source !== 'linuxdo') return null;
+      const handoff = handoffLinuxDoCookies(options?.parentTraceId);
+      const settled = handoff.catch(notifyLinuxDoHandoffError);
+      if (!login) return settled.then(() => ({ status: 'stale' }) as const);
       // Reading verification can replace a companion page without opening a login ticket.
-      if (!handoff || !companions.length || (!incomplete && !isSourceEnabled('linuxdo'))) {
+      if (!companions.length || (!incomplete && !isSourceEnabled('linuxdo'))) {
         promoteUnresolvedReconciliations(registry, 'linuxdo');
         return null;
       }

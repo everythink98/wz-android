@@ -20,12 +20,12 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.trackselection.FixedTrackSelection
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.ParsingLoadable
-import expo.modules.video.ReadNetworkVideoClientRegistry
 import expo.modules.video.VideoCache
-import expo.modules.video.buildCacheDataSourceFactory
 import expo.modules.video.enums.ContentType
 import expo.modules.video.managers.VideoManager
+import expo.modules.video.mediaSourceProvider
 import expo.modules.video.records.VideoSource
+import java.io.IOException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -140,19 +140,24 @@ class ForumPlayerCacheTest {
   }
   private val legacy = OkHttpClient.Builder().addInterceptor(server).build()
   private val current = OkHttpClient.Builder().addInterceptor(ForumMediaRequestInterceptor()).addInterceptor(server).build()
+  private val sources = ForumVideoSources { generation ->
+    when (generation) {
+      8L -> legacy
+      9L -> current
+      else -> null
+    }
+  }
 
   @Before
   fun setup() {
     context.applicationInfo.nonLocalizedLabel = "Reader"
     VideoManager.cache = VideoCache(context)
-    ReadNetworkVideoClientRegistry.register(8, legacy)
-    ReadNetworkVideoClientRegistry.register(9, current)
+    mediaSourceProvider = sources::createMediaSource
   }
 
   @After
   fun release() {
-    ReadNetworkVideoClientRegistry.unregister(8, legacy)
-    ReadNetworkVideoClientRegistry.unregister(9, current)
+    mediaSourceProvider = null
     VideoManager.cache.release()
     legacy.dispatcher.executorService.shutdown()
     current.dispatcher.executorService.shutdown()
@@ -173,12 +178,12 @@ class ForumPlayerCacheTest {
   )
 
   private fun file(source: VideoSource) = DataSourceInputStream(
-    buildCacheDataSourceFactory(context, source).createDataSource(),
+    requireNotNull(sources.dataSources(context, source)).createDataSource(),
     DataSpec(requireNotNull(source.uri))
   )
 
   private fun hls(source: VideoSource, type: Int) =
-    (buildCacheDataSourceFactory(context, source) as HlsDataSourceFactory).createDataSource(type)
+    (sources.dataSources(context, source) as HlsDataSourceFactory).createDataSource(type)
 
   private fun segment(source: VideoSource, uri: Uri) =
     DataSourceInputStream(hls(source, C.DATA_TYPE_MEDIA), DataSpec(uri))
@@ -363,7 +368,8 @@ class ForumPlayerCacheTest {
     for (type in listOf(ContentType.AUTO, ContentType.HLS)) {
       val path = if (type == ContentType.AUTO) "old.m3u8" else "old"
       val accept = if (type == ContentType.AUTO) videoAccept else hlsAccept
-      firstError["/$path"] = "text/html"
+      // Seed a stale login body using a cacheable MIME type. Explicit HTML is rejected at the sink.
+      firstError["/$path"] = "application/octet-stream"
       val old = source(path, type, accept, generation = 8)
       repeat(2) { assertEquals("<html>Sign in</html>", file(old).use { it.reader().readText() }) }
       assertEquals(1, requests["/$path"])
@@ -420,6 +426,38 @@ class ForumPlayerCacheTest {
   fun transportStreamCanStartAsSoonAsItsFirstByteArrives() {
     val item = source("master", ContentType.HLS, hlsAccept)
     segment(item, Uri.parse(origin + "stream")).use { assertEquals(0x47, it.read()) }
+  }
+
+  @Test
+  fun retiredGenerationCanReplayCachedBytesButCannotBorrowTheCurrentRouteOnAMiss() {
+    MockWebServer().use { fallback ->
+      fallback.enqueue(MockResponse().setBody("wrong route"))
+      fun item(generation: Int) = source("clip.mp4", ContentType.AUTO, videoAccept, generation).apply {
+        uri = Uri.parse(fallback.url("/clip.mp4").toString())
+      }
+      val retired = item(10)
+      assertThrows(IOException::class.java) { file(retired).use { it.readBytes() } }
+      assertEquals(0, fallback.requestCount)
+      assertEquals("stable-/clip.mp4", file(item(9)).use { it.reader().readText() })
+      assertEquals("stable-/clip.mp4", file(retired).use { it.reader().readText() })
+      assertEquals(mapOf("/clip.mp4" to 1), requests)
+      assertEquals(0, fallback.requestCount)
+    }
+  }
+
+  @Test
+  fun anExpiredPlaylistOwnerStopsAfterOneLookup() {
+    var lookups = 0
+    mediaSourceProvider = ForumVideoSources {
+      lookups++
+      null
+    }::createMediaSource
+    val error = assertThrows(ExecutionException::class.java) {
+      firstWindow(source("master", ContentType.HLS, hlsAccept))
+    }
+    assertTrue(error.cause is IOException)
+    assertEquals(1, lookups)
+    assertTrue(requests.isEmpty())
   }
 
   @Test

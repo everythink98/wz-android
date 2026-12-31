@@ -16,7 +16,10 @@ type EdgeRead = Pick<
   | 'replyStartError'
   | 'replyEndError'
 >;
-type ScrollSample = NativeScrollEvent & { contentOffsetCorrection?: { y: number }; scrollCorrectionCycle?: number };
+export type ScrollSample = NativeScrollEvent & {
+  contentOffsetCorrection?: { y: number };
+  scrollCorrectionCycle?: number;
+};
 type Gesture = 'idle' | 'drag' | 'awaiting-momentum' | 'momentum';
 const START_THRESHOLD = 3;
 const END_THRESHOLD = 0.55;
@@ -66,33 +69,31 @@ export function useTopicReplyEdgeLoad({
   const synchronize = useCallback(({ offset, correction, cycleId, newCycle }: ScrollPositionSync) => {
     if (newCycle) Object.assign(scroll.current, { offset, correction, cycleId });
   }, []);
+  // A native correction can share a frame with a drag. Only its residual
+  // movement, rounded once in physical pixels, belongs to the reader.
+  const movement = useCallback((event: ScrollSample) => {
+    const current = scroll.current;
+    const correction = event.contentOffsetCorrection?.y || 0;
+    const cycleId = event.scrollCorrectionCycle ?? 0;
+    const pixels =
+      current.cycleId === cycleId && (current.gesture === 'drag' || current.gesture === 'momentum')
+        ? Math.round((event.contentOffset.y - current.offset - (correction - current.correction)) * PixelRatio.get())
+        : 0;
+    current.offset = event.contentOffset.y;
+    current.correction = correction;
+    current.cycleId = cycleId;
+    return pixels;
+  }, []);
   const previous = replyEdgeKey(read.replyPreviousCursor);
   const next = replyEdgeKey(read.replyNextCursor);
   const advance = useCallback(
-    (event: ScrollSample) => {
+    (event: ScrollSample, pixels: number) => {
       const current = scroll.current;
-      const correction = event.contentOffsetCorrection?.y || 0;
-      const cycleId = event.scrollCorrectionCycle ?? 0;
-      const movement =
-        cycleId === current.cycleId
-          ? Math.round((event.contentOffset.y - current.offset - (correction - current.correction)) * PixelRatio.get())
-          : 0;
-      current.offset = event.contentOffset.y;
-      current.correction = correction;
-      current.cycleId = cycleId;
-      if (
-        !active ||
-        (current.gesture !== 'drag' && current.gesture !== 'momentum') ||
-        movement === 0 ||
-        loading.current ||
-        read.loadingMoreReplies ||
-        read.loadingPreviousReplies
-      )
-        return;
+      if (!active || pixels === 0 || loading.current || read.loadingMoreReplies || read.loadingPreviousReplies) return;
       const { contentOffset, contentSize, layoutMeasurement } = event;
       if (layoutMeasurement.height <= 0) return;
       let load: EdgeRead['loadPreviousReplies'] | undefined;
-      if (movement < 0 && previous && !read.replyStartError && startIndex >= 0) {
+      if (pixels < 0 && previous && !read.replyStartError && startIndex >= 0) {
         const layout = list.current?.getLayout(startIndex);
         if (!layout) return;
         const boundary = (list.current?.getFirstItemOffset() || 0) + layout.y;
@@ -104,7 +105,7 @@ export function useTopicReplyEdgeLoad({
           return;
         current.start = previous;
         load = read.loadPreviousReplies;
-      } else if (movement > 0 && next && !read.replyEndError) {
+      } else if (pixels > 0 && next && !read.replyEndError) {
         if (
           contentOffset.y + layoutMeasurement.height < contentSize.height - END_THRESHOLD * layoutMeasurement.height ||
           current.end === next
@@ -144,5 +145,5 @@ export function useTopicReplyEdgeLoad({
     () => (scroll.current.gesture === 'awaiting-momentum' ? 'idle' : scroll.current.gesture),
     []
   );
-  return { stop, begin, momentumBegin, momentumEnd, dragEnd, synchronize, advance, phase };
+  return { stop, begin, momentumBegin, momentumEnd, dragEnd, synchronize, movement, advance, phase };
 }

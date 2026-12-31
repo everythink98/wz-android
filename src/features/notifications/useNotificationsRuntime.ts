@@ -62,6 +62,7 @@ type Input = {
   visibleNotificationSources: readonly NotificationSource[];
   persistedNotificationAccess: { enabled: readonly NotificationSource[]; disableCounts: BySource<number> };
   fetcher: Fetcher;
+  getReadRouteSignal?: Parameters<typeof createNotificationGateway>[0]['getReadRouteSignal'];
   checkRestoredAccount: (source: NotificationSource) => Promise<AccountReconcileResult> | undefined;
   getLinuxDoUserAgent: () => string;
   getNodeSeekUserAgent: () => string;
@@ -413,6 +414,7 @@ function createInbox(
       input.visibleNotificationSources.includes(source) &&
       registry.getSnapshot()[source].phase === 'clean',
     readAccess,
+    getReadRouteSignal: input.getReadRouteSignal,
     requestSessionEpoch: (source) => input.sessionEpochs[source],
     privateAccessAllowed: (source, key) => input.privateAccessAllowed(source, key, 'foreground-read'),
     privateWriteAllowed: (source, key) => input.privateAccessAllowed(source, key, 'settled-session'),

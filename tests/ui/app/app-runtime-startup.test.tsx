@@ -32,7 +32,7 @@ import { View } from 'react-native';
 import { defaultScheduler, notifyManager } from '@tanstack/react-query';
 import type { Category, Topic } from '@/domain/forum/models';
 import type { DiscourseReadingState } from '@/domain/forum/discourseReading';
-import { selectTopicListItemState } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateIndex, selectTopicListItemState } from '@/domain/forum/topicListItemState';
 import { createDiscourseReadingRuntime } from '@/sources/discourseReadingRuntime';
 import { discourseReadingQueryKey } from '@/platform/query/discourseReading';
 import { TopicListCard } from '@/ui/topic/TopicCard';
@@ -213,6 +213,7 @@ jest.mock('@/platform/network/useNetworkProxyRuntime', () => ({
         }),
       loaded: mockNetworkReady,
       networkProxyFetcher: mockNetworkFetcher,
+      networkReads: { signal: async () => new AbortController().signal },
       proxyState: { enabled: false, activeId: null, profiles: [] },
       selectProxyProfile: jest.fn(),
       setNetworkMode: jest.fn(),
@@ -929,8 +930,8 @@ describe('app runtime startup', () => {
         catalogCategories,
         accountSurfaceActive: false,
         notify: runtime.notify,
-        readerData: runtime.reader.data,
-        readerDataLoaded: runtime.reader.loaded,
+        topicStateIndex: runtime.topicStateIndex,
+        readerDataLoaded: runtime.readerDataLoaded,
         requestReadVerification: runtime.account.requestReadVerification,
         showYaohuoLogin: runtime.account.showYaohuoLogin,
         readGateway: runtime.account.readGateway
@@ -1024,15 +1025,15 @@ describe('app runtime startup', () => {
   });
 
   function renderFeedAtStartup() {
-    const empty = createEmptyReaderState();
+    const empty = createTopicListItemStateIndex(createEmptyReaderState());
     return renderHook(() => {
       const app = useAppRuntime();
       const feed = app.routes?.feedRouteRuntime;
       const home = useFeedController({
         active: true,
         enabledSources: feed?.enabledSources || [],
-        readerData: feed?.reader.data || empty,
-        readerDataLoaded: feed?.reader.loaded || false,
+        topicStateIndex: feed?.topicStateIndex ?? empty,
+        readerDataLoaded: feed?.readerDataLoaded ?? false,
         catalogCategories: [],
         accountSurfaceActive: false,
         notify: mockNotify,

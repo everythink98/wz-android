@@ -451,7 +451,18 @@ function createOwnershipChecks(checker, localModule) {
     return value(parts[2])?.literal === 'snapshot';
   }
 
-  return { readsNativeOrderJournal, writesAccountSnapshot };
+  function providesManagedSession(node) {
+    if (!ts.isJsxOpeningElement(node) && !ts.isJsxSelfClosingElement(node)) return false;
+    const tag = node.tagName;
+    const context = ts.isPropertyAccessExpression(tag) && tag.name.text === 'Provider' ? tag.expression : tag;
+    const declaration = bindingDeclaration(checker.getSymbolAtLocation(context), checker);
+    return (
+      declaration?.name?.text === 'ManagedWebViewSession' &&
+      declaration.getSourceFile() === localModule(node.getSourceFile().fileName, '@/ui/AppWebView')
+    );
+  }
+
+  return { readsNativeOrderJournal, writesAccountSnapshot, providesManagedSession };
 }
 
 function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, checker, ownership) {
@@ -525,6 +536,9 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
   let reportedSnapshotWrite = fromFile === 'features/account/useAccountStatusController.ts';
   const visit = (node, inJsxKey = false, inJsonStringify = false) => {
     checkDialog(node);
+    if (fromFile !== 'features/account/AccountHosts.tsx' && ownership.providesManagedSession(node)) {
+      issues.push(violation('webview-host-owner', `${fromFile} 只有账号宿主可启用受管网页会话`));
+    }
     if (!reportedSnapshotWrite && ownership.writesAccountSnapshot(node)) {
       reportedSnapshotWrite = true;
       issues.push(violation('account-snapshot-owner', `${fromFile} 必须通过账号状态控制器提交快照`));
@@ -1036,26 +1050,27 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile, checker) {
   return issues;
 }
 
-function isFixturePath(argument, filePath, projectRoot) {
-  if (!argument) return false;
+function staticReadPath(argument, filePath, projectRoot) {
+  if (!argument) return;
   let target;
   if (ts.isStringLiteralLike(argument)) {
     target = path.resolve(projectRoot, argument.text);
   } else if (ts.isCallExpression(argument) && ts.isPropertyAccessExpression(argument.expression)) {
     const method = argument.expression.name.text;
-    if (method !== 'join' && method !== 'resolve') return false;
+    if (method !== 'join' && method !== 'resolve') return;
     const parts = argument.arguments.map((part) => {
       if (ts.isStringLiteralLike(part)) return part.text;
       if (ts.isIdentifier(part) && part.text === '__dirname') return path.dirname(filePath);
     });
-    if (parts.includes(undefined)) return false;
+    if (parts.includes(undefined)) return;
     target =
       method === 'resolve' ? path.resolve(projectRoot, ...parts) : path.resolve(projectRoot, path.join(...parts));
   }
-  return target && relativePath(projectRoot, target).startsWith('tests/fixtures/');
+  return target && relativePath(projectRoot, target);
 }
 
 function readsOutsideFixtures(sourceFile, projectRoot, checker) {
+  const colocated = relativePath(projectRoot, sourceFile.fileName).startsWith('src/');
   const readers = new Set();
   const namespaces = new Set();
   const isReader = (name) => name === 'readFile' || name === 'readFileSync';
@@ -1087,10 +1102,13 @@ function readsOutsideFixtures(sourceFile, projectRoot, checker) {
     if (ts.isImportDeclaration(node)) return;
     if (referencesReader(node)) {
       const call = node.parent;
+      const target =
+        ts.isCallExpression(call) && call.expression === node
+          ? staticReadPath(call.arguments[0], sourceFile.fileName, projectRoot)
+          : undefined;
+      // Colocated storage and file tests also inspect temporary files and run native assets.
       if (
-        !ts.isCallExpression(call) ||
-        call.expression !== node ||
-        !isFixturePath(call.arguments[0], sourceFile.fileName, projectRoot)
+        colocated ? /^(src\/|docs\/|App\.tsx$|index\.ts$)/.test(target ?? '') : !target?.startsWith('tests/fixtures/')
       )
         return true;
     }
@@ -1296,6 +1314,7 @@ export function analyzeArchitecture(srcDir) {
   const filesByPath = new Map(files.map((file) => [normalizedPath(file), file]));
   const behaviorReaders = ['tests/integration', 'tests/ui']
     .flatMap((directory) => listCodeFiles(path.join(projectRoot, directory)))
+    .concat(files.filter((file) => !isProductionSourceFile(file)))
     .filter((file) => /\breadFile(?:Sync)?\b/.test(readFileSync(file, 'utf8')));
   // Bind imports to the same local files the dependency graph uses, without loading node_modules.
   const options = {
@@ -1315,7 +1334,11 @@ export function analyzeArchitecture(srcDir) {
       const target = resolveInternalModule(fromFile, text, resolvedSrcDir, filesByPath);
       return { resolvedModule: target ? { resolvedFileName: target, extension: path.extname(target) } : undefined };
     });
-  const program = ts.createProgram([urlTypes, ...files, ...behaviorReaders, ...bootstrapFiles], options, host);
+  const program = ts.createProgram(
+    [urlTypes, ...new Set([...files, ...behaviorReaders]), ...bootstrapFiles],
+    options,
+    host
+  );
   const checker = program.getTypeChecker();
   if (main || existsSync(path.resolve(projectRoot, entry))) {
     for (const file of testOnlyImports(projectRoot, entry, program)) {

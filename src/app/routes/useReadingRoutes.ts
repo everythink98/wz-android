@@ -1,6 +1,5 @@
-import { useLayoutEffect, useMemo, useState } from 'react';
-import { createTopicListItemStateIndex, createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
-import { useDiscourseVisited } from '@/forum/useDiscourseVisited';
+import { useMemo } from 'react';
+import { useTopicListItemStates } from '@/forum/useTopicListItemStates';
 import type { useReaderRuntime } from '../useReaderRuntime';
 import type { AccountRuntime as Account } from '@/features/account/accountCapabilities';
 import type { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
@@ -55,21 +54,9 @@ export function useReadingRoutes({
   onFeedInitialContentReady,
   notify
 }: ReadingInputs) {
-  const {
-    favorites,
-    history,
-    followedUsers,
-    settings: { listDensity }
-  } = readerData;
-  const reading = useDiscourseVisited(readGateway.reading?.scope());
-  const cardIndex = useMemo(
-    () => createTopicListItemStateIndex({ favorites, history, settings: { listDensity }, reading }),
-    [favorites, history, listDensity, reading]
-  );
-  const [topicStateIndex] = useState(() => createTopicListItemStateStore(cardIndex));
-  useLayoutEffect(() => topicStateIndex.setIndex(cardIndex), [cardIndex, topicStateIndex]);
+  const { followedUsers } = readerData;
+  const topicStateIndex = useTopicListItemStates(readerData, readGateway.reading?.scope());
   const userMembership = useMemo(() => ({ followedUsers }), [followedUsers]);
-  const feedMembership = useMemo(() => ({ favorites, history }), [favorites, history]);
   const messagingIdentity = notifications.identityKeys.nodeseek;
   const messagingAvailable = notifications.activeSources.includes('nodeseek');
   const yaohuoSession = accountSessionViewModels.yaohuo;
@@ -126,10 +113,7 @@ export function useReadingRoutes({
         accountSurfaceActive
       },
       notify,
-      reader: {
-        data: feedMembership,
-        loaded: readerDataLoaded
-      },
+      readerDataLoaded,
       onInitialContentReady: onFeedInitialContentReady,
       topicStateIndex
     }),
@@ -145,7 +129,6 @@ export function useReadingRoutes({
       enabledSources,
       onFeedInitialContentReady,
       notify,
-      feedMembership,
       readerDataLoaded,
       accountSurfaceActive,
       topicStateIndex

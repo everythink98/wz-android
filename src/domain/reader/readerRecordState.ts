@@ -1,7 +1,8 @@
 import type { Category, Source, Topic, UserDetails } from '@/domain/forum/models';
-import { categoryKey, topicKey } from '@/domain/forum/entityKeys';
+import { categoryKey, topicKey, userKey } from '@/domain/forum/entityKeys';
 import {
   createEmptyReaderData,
+  followedUserOwner,
   followMembership,
   historyRetentionLimit,
   readerCollections,
@@ -173,11 +174,11 @@ export function projectReaderCommand(current: ReaderState, command: ReaderComman
         counts: {},
         settings: applyReaderSettings(current.settings, command.patch)
       });
-    case 'follow':
-    case 'unfollow': {
-      const user = command.type === 'follow' ? command.user : command.record.user;
-      const { keys, followed, followName } = followMembership(current.followedUsers, user);
-      const present = command.type === 'follow' && command.enabled;
+    case 'unfollow':
+      return set('followedUsers', [userKey(followedUserOwner(command.record))], false);
+    case 'follow': {
+      const { keys, followed, followName } = followMembership(current.followedUsers, command.user);
+      const present = command.enabled;
       if (!keys || followed === present) return current;
       if (!present) return set('followedUsers', keys, false);
       return applyReaderChange(current, {

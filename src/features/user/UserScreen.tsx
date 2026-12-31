@@ -13,6 +13,7 @@ import type {
   UserReplyActivity
 } from '@/domain/forum/models';
 import { formatDateTime, sourceLabel } from '@/domain/forum/presentation';
+import { userProfileIdentity } from '@/domain/forum/entityKeys';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
@@ -184,7 +185,9 @@ export const UserScreen = memo(function UserScreen({
   const activityHasMore = Boolean(nextCursor);
   const [topBarHeight, setTopBarHeight] = useState(56);
   const routeUser = requestedUser || profile;
-  const userIdentity = routeUser ? `${routeUser.source}:${routeUser.id || routeUser.username}` : '';
+  const userIdentity = routeUser
+    ? JSON.stringify([routeUser.source, userProfileIdentity(routeUser.source, routeUser.id, routeUser.username)])
+    : '';
   const displayName = user?.displayName || user?.username || user?.id || '用户';
   const userSubtitle = user
     ? [sourceLabel(user.source), user.username && user.username !== displayName ? user.username : '']

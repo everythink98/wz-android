@@ -1,6 +1,6 @@
 import { accessRequirementFromObject } from '@/domain/forum/accessRequirements';
 import { parseForumUserLink } from '@/domain/forum/links';
-import { topicKey, userKey } from '@/domain/forum/entityKeys';
+import { linkedLinuxDoId, topicKey, userKey } from '@/domain/forum/entityKeys';
 import type { AccessRequirement, Source, Topic, UserDetails, UserProfile } from '@/domain/forum/models';
 import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
 import { shouldUseFallbackAccessRequirement, yaohuoProfileName } from '@/domain/forum/userNavigation';
@@ -35,6 +35,8 @@ export interface FollowedUserRecord {
 }
 export interface FollowedUserRow extends FollowedUserRecord {
   storageKey: string;
+  // The newest visible row can be name-only, with its verified owner on a folded row.
+  linkedUserId?: string;
 }
 export interface ReaderSettings {
   listDensity: 'compact' | 'standard' | 'loose';
@@ -428,15 +430,26 @@ export function userSummary(user: UserDetails & { topics?: Topic[] }, privateKey
 
 type FollowIdentity = Identity & { username?: string; linuxDoUserId?: number | null };
 
+export function followedUserOwner({ user, linkedUserId }: FollowedUserRow) {
+  return linkedUserId ? { ...user, id: linkedUserId } : user;
+}
+
 export function followProfile<T extends FollowIdentity>(user: T): T {
   return user.source === 'linuxdo' && user.linuxDoUserId ? { ...user, id: String(user.linuxDoUserId) } : user;
 }
 
 // linux.do profiles use usernames. A v2 snapshot may also carry a numeric id,
 // which still identifies the original portable record when it is exported.
+function numberedFollowName(user: FollowIdentity) {
+  const name = user.username?.trim();
+  if (user.source === 'linuxdo' && name && linkedLinuxDoId(user.id, name)) {
+    // Numeric names occupy the same v2 namespace as ids. They are never safe aliases.
+    return userKey({ source: user.source, id: /^\d+$/.test(name) ? user.id : name });
+  }
+}
+
 export function followKey(user: FollowIdentity) {
-  const name = user.source === 'linuxdo' && /^\d+$/.test(user.id) && user.username?.trim();
-  return userKey(name && !/^\d+$/.test(name) ? { source: user.source, id: name } : user);
+  return numberedFollowName(user) ?? userKey(user);
 }
 
 // Only a profile containing both fields proves a link. A reused name cannot join two accounts.
@@ -457,12 +470,6 @@ function followAliases(profiles: Iterable<FollowIdentity>) {
     }
   }
   return byId;
-}
-
-// Store a numbered follow under its id in the membership index. Its value is
-// the profile key, so two owners of one name can still be distinguished.
-function numberedFollowName(user: FollowIdentity) {
-  if (user.source === 'linuxdo' && /^\d+$/.test(user.id) && user.id !== user.username) return followKey(user);
 }
 
 function followMemberKeys(members: Readonly<Record<string, unknown>>, user: FollowIdentity, alias: string | undefined) {
@@ -525,12 +532,16 @@ export function groupFollows<T extends FollowIdentityRow>(rows: readonly T[]) {
     } else groups.set(name, [row]);
   }
   const members: Record<string, true | string> = {};
+  const linked = new Map<string, string>();
   for (const [name, group] of groups) {
     const owner = group.find(numberedFollowName);
-    if (owner) members[userKey(owner)] = followKey(owner);
-    else members[name] = true;
+    if (owner) {
+      members[userKey(owner)] = followKey(owner);
+      const visible = group[0]!;
+      if (visible.id !== owner.id) linked.set(visible.key, owner.id);
+    } else members[name] = true;
   }
-  return { groups, hidden, names, members };
+  return { groups, hidden, names, members, linked };
 }
 
 export function resolveFollowChange<T extends FollowIdentityRow & { at: string }>(
@@ -538,12 +549,21 @@ export function resolveFollowChange<T extends FollowIdentityRow & { at: string }
   user: FollowIdentity,
   selected?: FollowedUserRow
 ) {
-  const { groups, names, members } = groupFollows(rows);
+  const { groups, names, members, linked } = groupFollows(rows);
   const raw = userKey(user);
-  // A list action belongs to that exact saved row, even after a refollow under the same key.
+  // Removing a namesake can fold a previously independent row into another
+  // account's group. Only the row still representing that group owns its action.
   if (selected) {
-    const row = rows.find((item) => item.key === selected.storageKey);
-    if (!row || row.at !== selected.followedAt || userKey(row) !== raw || row.username !== user.username) return;
+    const row = groups.get(names.get(raw) ?? raw)?.[0];
+    if (
+      !row ||
+      row.key !== selected.storageKey ||
+      row.at !== selected.followedAt ||
+      userKey(row) !== raw ||
+      row.username !== user.username ||
+      linked.get(row.key) !== selected.linkedUserId
+    )
+      return;
   }
   const targets = selected ? [raw] : followMemberKeys(members, user, numberedFollowName(user));
   if (!targets) throw new Error('无法确认该用户的编号，请刷新个人页重试，或在关注列表中核对原记录。');
@@ -683,12 +703,23 @@ function readTopics(rows: Fields, other: Fields, mode: ReadMode, keys: ReadonlyS
   return records;
 }
 
+// A single portable key cannot represent both a legacy numeric name and a
+// different profile with that id. Timestamps only order updates to the same user.
+function checkPortableFollow(a: FollowedUserRecord, b: FollowedUserRecord) {
+  if (
+    a.user.source === 'linuxdo' &&
+    linkedLinuxDoId(a.user.id, a.user.username) !== linkedLinuxDoId(b.user.id, b.user.username)
+  )
+    throw new Error('linux.do 数字用户名与用户编号共用同一备份键，无法无损合并。请先在关注列表中核对，原资料未修改。');
+}
+
 function readFollows(rows: Fields, mode: ReadMode, keys: ReadonlySet<string>) {
   const records: ReaderData['followedUsers'] = {};
   for (const [key, value] of Object.entries(rows)) {
     const row = followRecord(key, value, mode, keys);
     if (!row) continue;
     const id = mode === 'stored' ? key : userKey(row.user);
+    if (records[id]) checkPortableFollow(records[id], row);
     if (!records[id] || savedTime(row) > savedTime(records[id])) records[id] = row;
   }
   return records;
@@ -697,11 +728,17 @@ function readFollows(rows: Fields, mode: ReadMode, keys: ReadonlySet<string>) {
 export function validateStoredReaderRecords(
   collection: ReaderCollection,
   records: Fields,
-  counterparts: Fields = {}
+  counterparts: Fields = {},
+  linked?: ReadonlyMap<string, string>
 ): (TopicRecord | FollowedUserRow)[] {
   const keys = new Set<string>();
   if (collection === 'followedUsers')
-    return Object.entries(readFollows(records, 'stored', keys)).map(([storageKey, row]) => ({ ...row, storageKey }));
+    return Object.entries(readFollows(records, 'stored', keys)).map(([storageKey, { user, followedAt }]) => ({
+      user,
+      followedAt,
+      storageKey,
+      linkedUserId: linked?.get(storageKey)
+    }));
   return Object.values(readTopics(records, counterparts, 'stored', keys));
 }
 
@@ -808,7 +845,10 @@ function mergeFollows(local: ReaderRecords, remote: ReaderRecords) {
     remote.followedUsers,
     local.deletedRecords.followedUsers,
     remote.deletedRecords.followedUsers,
-    (newer) => newer
+    (newer, older, removed) => {
+      if (!removed || savedTime(older) > Date.parse(removed)) checkPortableFollow(newer, older);
+      return newer;
+    }
   );
   const names = followAliases(Object.values(portable).map(({ user }) => user));
   const records: ReaderRecords['followedUsers'] = {};
@@ -826,7 +866,7 @@ function mergeCollection<T extends RecordValue>(
   incoming: Record<string, T>,
   deleted: Deletions,
   removed: Deletions,
-  combine: (newer: T, older: T) => T,
+  combine: (newer: T, older: T, removed?: string) => T,
   cleared?: ReadonlyMap<string, number>
 ) {
   const records = { ...current };
@@ -839,7 +879,7 @@ function mergeCollection<T extends RecordValue>(
     if (when <= (cleared?.get(key) ?? 0)) continue;
     const old = current[key];
     if (!old) records[key] = item;
-    else records[key] = when > savedTime(old) ? combine(item, old) : combine(old, item);
+    else records[key] = when > savedTime(old) ? combine(item, old, markers[key]) : combine(old, item, markers[key]);
   }
 
   // Resolve every conflict before limiting markers. Dropping a local marker needed

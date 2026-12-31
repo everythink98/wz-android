@@ -261,11 +261,19 @@ export function beginAuthSurface(
   return ticket;
 }
 
-export function finishAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSurface, reason: AuthSurfaceCloseReason) {
+// Only a dedicated reading challenge has a visible document without an account ticket.
+export type AuthSurfaceOwner = AuthSurfaceTicket | 'linuxdo-reading';
+
+export function finishAuthSurface(
+  registry: AuthSurfaceRegistry,
+  owner: AuthSurfaceOwner,
+  reason: AuthSurfaceCloseReason
+) {
+  const surface = owner === 'linuxdo-reading' ? 'linuxdo-login' : owner.surface;
   const visible = registry.visible === surface;
   const active = registry.active[surface];
   const ticket = active?.phase === 'open' ? active : undefined;
-  if (!ticket && !visible) return null;
+  if (owner === 'linuxdo-reading' ? !visible || ticket : ticket?.generation !== owner.generation) return null;
   if (visible) registry.visible = null;
   // A reading challenge can own companion documents without owning a login ticket.
   const companions =
@@ -282,7 +290,24 @@ export function finishAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSu
     else registry.active[surface] = { ...ticket, phase: shouldReconcile ? 'reconciling' : 'awaiting-retry' };
   }
   registry.publish();
-  return { ticket, shouldReconcile, companions };
+  return { surface, ticket, shouldReconcile, companions };
+}
+
+// Reconciliation may still finish in the background, but only the most recent
+// dismissed document can ask for a follow-up on the original login session.
+export function canContinueAuthSurface(
+  registry: AuthSurfaceRegistry,
+  ticket: AuthSurfaceTicket,
+  current: Pick<SessionRuntimeSnapshot, 'identityKey' | 'sessionEpoch'>
+) {
+  const pending = registry.active[ticket.surface];
+  return (
+    registry.visible === null &&
+    registry.generation === ticket.generation &&
+    pending?.generation === ticket.generation &&
+    pending.phase === 'awaiting-retry' &&
+    isSameSessionScope(current, ticket)
+  );
 }
 
 export function releaseAuthSurfaceTickets(registry: AuthSurfaceRegistry, tickets: readonly AuthSurfaceTicket[]) {

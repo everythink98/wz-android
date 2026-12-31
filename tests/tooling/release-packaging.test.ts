@@ -119,6 +119,14 @@ describe('Android release packaging guards', () => {
     expect(
       android.some(
         (args) =>
+          args[0] === './gradlew' &&
+          args.includes(':expo-video:assembleDebugAndroidTest') &&
+          args.some((arg, index) => arg === '-I' && args[index + 1] === '../tests/native/expo-video.gradle')
+      )
+    ).toBe(true);
+    expect(
+      android.some(
+        (args) =>
           args[0] === 'node' &&
           args[1] === 'scripts/run-related-native-tests.mjs' &&
           !args.includes('--plan') &&
@@ -234,7 +242,7 @@ describe('Android release packaging guards', () => {
     expect(app.expo.android.blockedPermissions).toEqual(['android.permission.SYSTEM_ALERT_WINDOW']);
   });
 
-  it('applies the private-store exclusion and Reader database backup rules to each Android backup path', async () => {
+  it('allows only Reader database files on every Android backup and transfer path', async () => {
     expect(app.expo.plugins).toContainEqual(['expo-secure-store', { configureAndroidBackup: false }]);
     expect(app.expo.plugins).toContain('./plugins/withReaderDataBackup');
     expect(app.expo.plugins.some((plugin: unknown) => Array.isArray(plugin) && plugin[0] === 'expo-video')).toBe(false);
@@ -261,7 +269,6 @@ describe('Android release packaging guards', () => {
     const legacy = readRules(appAttributes['android:fullBackupContent'])['full-backup-content'];
     const modern = readRules(appAttributes['android:dataExtractionRules'])['data-extraction-rules'];
     const includes = [
-      { domain: 'sharedpref', path: '.' },
       { domain: 'file', path: 'SQLite/reader-data.db' },
       { domain: 'file', path: 'SQLite/reader-data.db-wal' },
       { domain: 'file', path: 'SQLite/reader-data.db-shm' }
@@ -271,17 +278,7 @@ describe('Android release packaging guards', () => {
       'cloud-backup': modern['cloud-backup'],
       'device-transfer': modern['device-transfer']
     })) {
-      expect(section, name).toEqual(
-        expect.objectContaining({
-          include: expect.arrayContaining(includes),
-          exclude: expect.arrayContaining(
-            ['SecureStore', 'yuetan.transport.provider', 'wz_linuxdo_otp_key_meta'].flatMap((key) => [
-              { domain: 'sharedpref', path: key },
-              { domain: 'sharedpref', path: key + '.xml.bak' }
-            ])
-          )
-        })
-      );
+      expect(section, name).toEqual({ include: expect.arrayContaining(includes) });
       expect(section.include, name).toHaveLength(includes.length);
     }
   });

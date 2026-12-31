@@ -24,7 +24,7 @@ import * as secureRandom from '@/platform/android/secureRandom';
 import { htmlResponse, jsonResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { setStartupTimingRecorder, type StartupPhase } from '@/platform/diagnostics/startupTiming';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateIndex, createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { topicKey } from '@/domain/forum/entityKeys';
 import { defaultFeedFilters } from '@/domain/forum/feedOptions';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
@@ -333,7 +333,7 @@ function ControllerFeed({
   dispatch = jest.fn(),
   enabledSources = defaultControllerSources,
   gateway,
-  membership = readerData,
+  index = topicStateIndex,
   requestReadVerification = async () => true
 }: {
   active?: boolean;
@@ -345,7 +345,7 @@ function ControllerFeed({
   dispatch?: ReturnType<typeof createNavigationContainerRef<ParamListBase>>['dispatch'];
   enabledSources?: Source[];
   gateway: FeedRouteRuntimeValue['account']['readGateway'];
-  membership?: FeedRouteRuntimeValue['reader']['data'];
+  index?: FeedRouteRuntimeValue['topicStateIndex'];
   requestReadVerification?: RequestReadVerification;
 }) {
   const navigation = {
@@ -359,8 +359,8 @@ function ControllerFeed({
     catalogCategories,
     notify: jest.fn(),
     onInitialContentReady: jest.fn(),
-    reader: { data: membership, loaded: true },
-    topicStateIndex: createTopicListItemStateIndex({ ...membership, settings: readerData.settings }),
+    readerDataLoaded: true,
+    topicStateIndex: index,
     account: {
       accountSurfaceActive,
       sessions: { yaohuo: yaohuoSession },
@@ -1820,18 +1820,19 @@ describe('Feed loading', () => {
       .mockResolvedValue({ items: [createTestTopic('v2ex', '2', { title: '第二页' })], errors: {}, hasMore: false });
     const dispatch = jest.fn();
     const visited = { [topicKey(topic)]: true };
-    const screen = (active: boolean, read = true) => (
+    const index = createTopicListItemStateStore(topicStateIndex);
+    const screen = (active: boolean) => (
       <QueryTestWrapper>
         <ControllerFeed
           active={active}
           gateway={gateway}
           enabledSources={enabledSources}
           dispatch={dispatch}
-          membership={{ favorites: visited, history: read ? visited : {} }}
+          index={index}
         />
       </QueryTestWrapper>
     );
-    const view = await render(screen(true, false));
+    const view = await render(screen(true));
     try {
       await waitFor(() => expect(view.getByText('加载第 2 页')).toBeTruthy());
       await fireEvent.press(view.getByText('未读'));
@@ -1843,6 +1844,7 @@ describe('Feed loading', () => {
       await fireEvent.press(view.getByText(topic.title));
       expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ payload: { name: 'Topic', params: { topic } } }));
       await view.rerender(screen(false));
+      await act(() => index.setIndex({ ...topicStateIndex, history: visited, favorites: visited }));
       await view.rerender(screen(true));
       expect(view.queryByText(topic.title)).toBeNull();
       expect(view.getByText('当前筛选没有匹配主题')).toBeTruthy();
@@ -1851,6 +1853,10 @@ describe('Feed loading', () => {
         expect(view.getByText(topic.title)).toBeTruthy();
         expect(view.queryByText('加载第 2 页')).toBeNull();
       }
+      await act(() => index.setIndex({ ...topicStateIndex, history: visited }));
+      expect(view.queryByText(topic.title)).toBeNull();
+      await act(() => index.setIndex({ ...topicStateIndex, history: visited, favorites: visited }));
+      expect(view.getByText(topic.title)).toBeTruthy();
       expect(getFeed).toHaveBeenCalledTimes(1);
       await fireEvent.press(view.getByTestId('feed-source-v2ex'));
       await waitFor(() => expect(view.getByText('加载第 2 页')).toBeTruthy());

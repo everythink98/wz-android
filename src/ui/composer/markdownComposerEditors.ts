@@ -863,6 +863,28 @@ function plainParagraphText(blocks: JSONContent[]) {
   return paragraphs.join('\n\n');
 }
 
+function codeDelimiter(text: string, minimum: number) {
+  let width = minimum;
+  for (const run of text.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1);
+  return '`'.repeat(width);
+}
+
+export function markdownCodeBlock(text: string, language = '') {
+  const fence = codeDelimiter(text, 3);
+  return fence + language + '\n' + text + '\n' + fence;
+}
+
+export function markdownCodeSpan(text: string) {
+  // An extra inner delimiter also prevents Tiptap from moving edge whitespace outside the mark.
+  const fence = codeDelimiter(text, /^\s|\s$/.test(text) ? 2 : 1);
+  // CommonMark removes one surrounding space unless the entire span is spaces.
+  const pad =
+    text.startsWith('`') || text.endsWith('`') || (text.startsWith(' ') && text.endsWith(' ') && /[^ ]/.test(text))
+      ? ' '
+      : '';
+  return fence + pad + text + pad + fence;
+}
+
 // Tiptap 3.31 renders a code mark around a placeholder with one backtick
 // per side (upstream #8298). Add any extra delimiters to the serialized
 // copy while the actual span text is available. Code excludes other marks.
@@ -871,24 +893,21 @@ function prepareCodeSpans(node: JSONContent): JSONContent {
   const text = node.text;
   if (!text || !node.marks?.some((mark) => mark.type === 'code')) return node;
 
-  // An extra inner delimiter also prevents Tiptap from moving edge whitespace outside the mark.
-  const runs = new Set(text.match(/`+/g)?.map((run) => run.length));
-  let width = /^[\s`]|[\s`]$/.test(text) ? 2 : 1;
-  while (runs.has(width)) width++;
-  if (width === 1) return node;
-  const extra = '`'.repeat(width - 1);
-  // CommonMark removes one surrounding space unless the entire span is spaces.
-  const pad =
-    text.startsWith('`') || text.endsWith('`') || (text.startsWith(' ') && text.endsWith(' ') && /[^ ]/.test(text))
-      ? ' '
-      : '';
-  return { ...node, text: extra + pad + text + pad + extra };
+  const encoded = markdownCodeSpan(text);
+  return encoded.length === text.length + 2 ? node : { ...node, text: encoded.slice(1, -1) };
 }
 
 const ComposerStarterKit = StarterKit.extend({
   addExtensions() {
     return (this.parent?.() ?? []).map((extension) => {
       if (!(extension instanceof TiptapNode)) return extension;
+      if (extension.name === 'codeBlock') {
+        return extension.extend({
+          renderMarkdown(node, helpers) {
+            return markdownCodeBlock(helpers.renderChildren(node.content ?? []), node.attrs?.language ?? '');
+          }
+        });
+      }
       if (extension.name === 'doc') {
         return extension.extend({
           renderMarkdown(node, helpers, context) {

@@ -73,6 +73,7 @@ export function useLinuxDoCreditAuthController({
   prepareCookieBarrier,
   prepareSurfaceOpen,
   readRuntime,
+  showVerification,
   isScreenActive,
   subscribeNavigation,
   surfaceVisible
@@ -81,7 +82,12 @@ export function useLinuxDoCreditAuthController({
   appActive: boolean;
   beginSurface: (mode: CreditAuthMode) => AuthSurfaceTicket;
   canStartSilent: () => boolean;
-  finishSurface: (reason: AuthSurfaceCloseReason) => Promise<AccountReconcileResult> | null;
+  finishSurface: (
+    ticket: AuthSurfaceTicket,
+    reason: AuthSurfaceCloseReason,
+    options?: { onVerificationRequired: () => boolean }
+  ) => Promise<AccountReconcileResult> | null;
+  showVerification: () => boolean;
   forumLoginGeneration: number | undefined;
   getUserAgent: () => string;
   notify: (message: string) => void;
@@ -126,7 +132,27 @@ export function useLinuxDoCreditAuthController({
       try {
         attempt.webViewRef.current?.stopLoading();
       } finally {
-        const reconciliation = finishSurface(reason);
+        const manualSuccess = attempt.mode === 'manual' && reason === 'success';
+        const reconciliation = finishSurface(
+          attempt.ticket,
+          reason,
+          manualSuccess
+            ? {
+                onVerificationRequired: () => {
+                  if (
+                    auth.current.state !== closing ||
+                    !appActiveRef.current ||
+                    !isScreenActive() ||
+                    attempt.originIsFocused?.() === false ||
+                    !showVerification()
+                  )
+                    return false;
+                  invalidateLinuxDoCreditQueries(client, 'none');
+                  return true;
+                }
+              }
+            : undefined
+        );
         void Promise.resolve(reconciliation)
           .then((result) => {
             if (
@@ -152,7 +178,7 @@ export function useLinuxDoCreditAuthController({
       }
       return attempt.completion.promise;
     },
-    [client, finishSurface, publish, readRuntime]
+    [appActiveRef, client, finishSurface, isScreenActive, publish, readRuntime, showVerification]
   );
   const prepareDocument = useCallback(
     async (attempt: CreditAttempt) => {

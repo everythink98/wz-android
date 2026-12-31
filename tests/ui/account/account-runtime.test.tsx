@@ -1165,7 +1165,7 @@ describe('LDC website authorization', () => {
     }
   );
 
-  it.each(['close', 'silent', 'rate-limit', 'navigation', 'roundtrip', 'background'] as const)(
+  it.each(['close', 'silent', 'rate-limit', 'navigation', 'roundtrip', 'background', 'origin lost'] as const)(
     'does not open forum verification after LDC %s',
     async (scenario) => {
       const response = Promise.withResolvers<Response>();
@@ -1174,18 +1174,20 @@ describe('LDC website authorization', () => {
       const { view, runtime, rerender, notify } = await renderCreditHosts(fetcher, false, {
         recoveryNavigation: route.recoveryNavigation
       });
+      let originFocused = true;
       if (scenario === 'silent') {
         await act(async () => void runtime().center.linuxDoCredit.connectSilently());
         const browser = await view.findByTestId('login-webview', { includeHiddenElements: true });
         await fireEvent(browser, 'message', authMessage('complete'));
       } else {
-        await openCredit(runtime);
+        await actAndWait(() => runtime().center.linuxDoCredit.open(() => originFocused));
         await fireEvent.press(view.getByLabelText(scenario === 'close' ? '关闭' : '完成并刷新'));
       }
       await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
       if (scenario === 'navigation' || scenario === 'roundtrip') route.visit('more');
       if (scenario === 'roundtrip') route.visit('credit');
       if (scenario === 'background') await rerender({ appActive: false });
+      if (scenario === 'origin lost') originFocused = false;
       await act(async () =>
         response.resolve(
           scenario === 'rate-limit'
@@ -4087,6 +4089,41 @@ it.each(['nodeseek', 'yaohuo'] as const)(
     } finally {
       await act(async () => closingProbe.resolve());
     }
+  }
+);
+
+it.each(['nodeseek', 'linuxdo'] as const)(
+  'keeps a new %s verification open when the previous page dismisses again',
+  async (site) => {
+    const { view, runtime } = await renderSiteRuntime(
+      site,
+      async () => accountIdentityFixture(site).response(),
+      'more'
+    );
+    const open = (key: string) => runtime().hosts.requestReadVerification(site, undefined, currentReadRecovery([key]));
+    await act(async () => open('first'));
+    await view.findByTestId('login-webview');
+    const oldClose = view.container.queryAll(({ props }) => typeof props.onRequestClose === 'function')[0].props
+      .onRequestClose;
+    const oldClear = runtime().hosts.element.props.loginClear.clearLogin;
+    const clear = mockNativeClear();
+    const fail = loginPage(view).props.onError;
+    await act(async () => {
+      runtime().hosts.closeTopmostSurface();
+      await open('second');
+    });
+    const second = await view.findByTestId('login-webview');
+    if (site === 'nodeseek') {
+      await actAndWait(oldClear);
+      expect(clear).not.toHaveBeenCalled();
+    }
+    await act(async () => {
+      fail({ nativeEvent: { description: 'retired document' } });
+      oldClose();
+    });
+    expect(view.queryByText(/retired document/)).toBeNull();
+    expect(loginPage(view)).toBe(second);
+    expect(mockWebViewLoads).toHaveLength(2);
   }
 );
 

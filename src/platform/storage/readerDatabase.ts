@@ -404,49 +404,79 @@ async function readKeysByKind(sql: ReaderSql, kind: ReaderCollection): Promise<s
 
 const followFields = `key, json_extract(value, '$.user.source') AS source,
   json_extract(value, '$.user.id') AS id, json_extract(value, '$.user.username') AS username`;
-const numericFollow = "key GLOB 'linuxdo:[0-9]*' AND substr(key,9) NOT GLOB '*[^0-9]*'";
+// A projection can be discarded at any time. Keep only folded keys and their
+// owners, never the directory. Compare revisions on the same connection only.
+const revisionQuery = "SELECT total_changes() || ':' || data_version AS revision FROM pragma_data_version";
+type FollowProjection = { revision: string; hidden?: string; linked?: ReadonlyMap<string, string> };
+const followPages = new WeakMap<ReaderSql, FollowProjection>();
 
-async function readLinuxDoFollows(sql: ReaderSql, includeProfileKeys = false) {
-  const numericOnly = `AND EXISTS (SELECT 1 FROM reader_records WHERE kind='followedUsers' AND ${numericFollow})`;
+async function readLinuxDoFollows(sql: ReaderSql, revision: string) {
   const rows = await sql.getAllAsync<FollowIdentityRow>(
     `SELECT ${followFields} FROM reader_records WHERE kind='followedUsers' AND source='linuxdo'
-     ${includeProfileKeys ? '' : numericOnly}
      ORDER BY time DESC, ordinal ASC`
   );
-  const { members, hidden } = groupFollows(rows);
-  return { rows, members, hidden };
+  const { members, hidden, linked } = groupFollows(rows);
+  const projection = hidden.length ? { revision, hidden: JSON.stringify(hidden), linked } : { revision };
+  return { rows, members, hidden, projection };
 }
 
-export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> {
+export async function readReaderBootstrap(sql: ReaderSql) {
   const { settings, counts } = await readReaderHeader(sql);
   const membership: MutableReaderMembership = { favorites: {}, history: {}, followedUsers: {} };
+  let projection: FollowProjection | undefined;
   // Imported numbered profiles can be stored under a username in existing v4 libraries.
   const hasProfileKeys = counts.followedUsers
     ? `EXISTS (SELECT 1 FROM reader_records WHERE kind='followedUsers' AND source='linuxdo'
         AND key <> 'linuxdo:' || json_extract(value,'$.user.id'))`
     : '0';
-  const rows = await sql.getAllAsync<RecordCount & { keys: Uint8Array; profileKeys: number }>(
+  const rows = await sql.getAllAsync<RecordCount & { keys: Uint8Array; profileKeys: number; revision: string }>(
     `SELECT kind, COUNT(*) AS records, CAST(json_group_array(
        iif(typeof(key)='text' AND length(CAST(key AS BLOB))<=256, key, char(0))
-     ) AS BLOB) AS keys, ${hasProfileKeys} AS profileKeys FROM reader_records GROUP BY kind`
+     ) AS BLOB) AS keys, ${hasProfileKeys} AS profileKeys, (${revisionQuery}) AS revision FROM reader_records GROUP BY kind`
   );
   verifyRecordCounts(counts, rows);
-  for (const { kind, keys, profileKeys } of rows) {
+  for (const { kind, keys, profileKeys, revision } of rows) {
     const ids = decodeReaderKeys(keys) ?? (await readKeysByKind(sql, kind));
     for (const id of ids) membership[kind][id] = true;
-    if (kind === 'followedUsers' && (profileKeys || ids.some((key) => /^linuxdo:\d+$/.test(key)))) {
-      const { members, rows: profiles, hidden } = await readLinuxDoFollows(sql, true);
-      for (const { key } of profiles) delete membership.followedUsers[key];
-      Object.assign(membership.followedUsers, members);
-      counts.followedUsers -= hidden.length;
+    if (kind !== 'followedUsers') continue;
+    if (profileKeys || ids.some((key) => /^linuxdo:\d+$/.test(key))) {
+      const index = await readLinuxDoFollows(sql, revision);
+      for (const { key } of index.rows) delete membership.followedUsers[key];
+      Object.assign(membership.followedUsers, index.members);
+      counts.followedUsers -= index.hidden.length;
+      projection = index.projection;
+    } else {
+      projection = { revision };
     }
   }
-  return { ...membership, settings, counts };
+  return { sql, projection, state: { ...membership, settings, counts } satisfies ReaderState };
+}
+
+// A rolled-back import can still advance total_changes(). Never publish its index.
+export function publishReaderBootstrap({
+  sql,
+  projection,
+  state
+}: Awaited<ReturnType<typeof readReaderBootstrap>>): ReaderState {
+  if (projection) followPages.set(sql, projection);
+  else followPages.delete(sql);
+  return state;
 }
 
 export interface ReaderPage {
   records: (TopicRecord | FollowedUserRow)[];
   next?: { time: number; ordinal: number };
+}
+
+async function followProjection(sql: ReaderSql) {
+  // Read both local writes and other connections' commits inside this page's read transaction.
+  const current = await sql.getFirstAsync<{ revision: string }>(revisionQuery);
+  if (!current) throw new Error('本机资料变更状态无法核对');
+  const previous = followPages.get(sql);
+  if (previous?.revision === current.revision) return previous;
+  const { projection } = await readLinuxDoFollows(sql, current.revision);
+  followPages.set(sql, projection);
+  return projection;
 }
 
 const hasCategoryId = `COALESCE(json_extract(value, '$.topic.categoryId'), '') <> ''`;
@@ -535,7 +565,7 @@ export async function readReaderCategories(
   return categories.filter((category) => !merged.has(category));
 }
 
-export function readerPageQuery(request: ReaderPageRequest, hidden: string[] = []) {
+export function readerPageQuery(request: ReaderPageRequest, hidden?: string) {
   // A qualified category belongs to one site. Apply that restriction once so both category indexes
   // can still seek the requested timestamp and ordinal without competing source predicates.
   const { match, key } = parseReaderCategoryFilter(request.category);
@@ -550,8 +580,8 @@ export function readerPageQuery(request: ReaderPageRequest, hidden: string[] = [
   if (!sources.length) return null;
   const params: Record<string, string | number> = { $kind: request.collection };
   let select = 'SELECT value, time, ordinal, key FROM reader_records WHERE kind = $kind';
-  if (hidden.length) {
-    params.$hidden = JSON.stringify(hidden);
+  if (hidden) {
+    params.$hidden = hidden;
     select += ' AND key NOT IN (SELECT value FROM json_each($hidden))';
   }
   let branches = [select];
@@ -605,7 +635,8 @@ export async function readReaderPage(sql: ReaderSql, request: ReaderPageRequest)
     request.collection === 'followedUsers' &&
     request.sources.includes('linuxdo') &&
     (request.source === 'all' || request.source === 'linuxdo');
-  const statement = readerPageQuery(request, legacy ? (await readLinuxDoFollows(sql)).hidden : []);
+  const projection = legacy ? await followProjection(sql) : undefined;
+  const statement = readerPageQuery(request, projection?.hidden);
   if (!statement) return { records: [] };
   const rows = await sql.getAllAsync<Pick<RecordRow, 'value' | 'time' | 'ordinal' | 'key'>>(
     statement.query,
@@ -625,7 +656,7 @@ export async function readReaderPage(sql: ReaderSql, request: ReaderPageRequest)
       )
     : undefined;
   return {
-    records: validateStoredReaderRecords(request.collection, records, counterparts),
+    records: validateStoredReaderRecords(request.collection, records, counterparts, projection?.linked),
     ...(rows.length > 50 && last ? { next: { time: last.time, ordinal: last.ordinal } } : {})
   };
 }

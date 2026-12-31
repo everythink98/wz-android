@@ -877,7 +877,7 @@ function TopicScreenHarness({
   onToggleTopicBodyQuote?: (options: ToggleTopicBodyQuoteOptions) => void;
   showVisibleQuoteAuthors?: ScreenRead['showVisibleQuoteAuthors'];
   preparedTopic?: ReturnType<typeof prepareTopicContent>;
-  readingEntry?: Omit<ScreenRead['readingEntry'], 'command' | 'targetReplyKey'>;
+  readingEntry?: Omit<ScreenRead['readingEntry'], 'command' | 'targetReplyKey' | 'ownsPosition'>;
   sessionOverride?: TopicSessionController;
   screenKey?: string;
   selectedTopic?: Topic;
@@ -891,7 +891,7 @@ function TopicScreenHarness({
   yaohuoVisualBookmarked?: boolean;
 } = {}) {
   const localSession = useTopicSessionController({ topic: selectedTopic, notify: noop });
-  const { commentQuery, replyFilter, replyOrder } = localSession.state;
+  const { replyOrder } = localSession.state;
   const [stardustPayments] = useState(createStardustPayments);
   const topicScrollRef = useRef(null);
   const session = sessionOverride ?? {
@@ -951,14 +951,13 @@ function TopicScreenHarness({
   const position = useTopicLocationRequest({
     input: JSON.stringify([selectedTopic.id, effectiveMediaSessionIdentity, targetReplyRequestId, destination]),
     order: replyOrder,
-    filters: JSON.stringify([replyFilter, commentQuery]),
+    owner: localSession.commands.position,
     active,
     focused: active,
     ownsVisit: () => active,
     detail: preparedTopicDetail,
     replies: preparedTopicReplies,
     choose: () => ({ location: destination }),
-    clearFilters: localSession.commands.view.clearReplyFilters,
     load: async (target) => ((await onLocateReply(target)) === 'completed' ? 'completed' : 'failed')
   });
   const unexpectedRead = (): never => {
@@ -1100,6 +1099,14 @@ function spyOnReplyItem() {
     '@/features/topic/components/ReplyItem'
   );
   return jest.spyOn(replies, 'MemoizedReplyItem').mockImplementation(actual.ReplyItem);
+}
+
+function replyTargetLink(view: TopicView, floor: number) {
+  const links = view
+    .getAllByTestId('reply-content-area')
+    .flatMap((area) => within(area).queryAllByRole('link', { name: `#${floor}` }));
+  expect(links).toHaveLength(1);
+  return links[0];
 }
 
 function replyHighlight(view: TopicView, floor: number) {
@@ -2227,14 +2234,8 @@ describe('topic screen and reply list', () => {
           topicDetail: targetTopic,
           topicReplies: replies
         });
-        const areas = view.getAllByTestId('reply-content-area');
-        const link = (floor: number) => {
-          const links = areas.flatMap((area) => within(area).queryAllByRole('link', { name: `#${floor}` }));
-          expect(links).toHaveLength(1);
-          return links[0];
-        };
-        const target = link(3);
-        const otherTarget = link(4);
+        const target = replyTargetLink(view, 3);
+        const otherTarget = replyTargetLink(view, 4);
 
         await fireEvent.press(target);
         await waitFor(() => {
@@ -2539,6 +2540,42 @@ describe('topic screen and reply list', () => {
     }
   });
 
+  it('locates an already visible route target once at its unfiltered row index', async () => {
+    const view = await renderTopic();
+    await pressLabels(view, '只看楼主');
+    expect(lastReplyListIndex(2)).toBe(-1);
+    await rerenderTopic(view, { targetReply: { floor: 3 }, targetReplyRequestId: 2 });
+    expectLabels(view, '全部，已选择');
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+    expectJumpToFloor(3);
+  });
+
+  it('rejects a late measurement in the same batch as a new search', async () => {
+    const renderer = spyOnReplyItem();
+    let measured = false;
+    mockGetLayout.mockImplementation((index) => ({
+      x: 0,
+      y: index * 900,
+      width: 320,
+      height: 900,
+      isHeightMeasured: measured
+    }));
+    try {
+      const view = await renderTopic({ targetReply: { floor: 3 } });
+      expectJumpToFloor(3);
+      expect(replyHighlight(view, 3)).toBeUndefined();
+      const input = view.getByLabelText('评论内查找');
+      await act(() => {
+        input.props.onChangeText('needle');
+        measured = true;
+        lastFlashListProps.onContentSizeChange(320, 10000);
+      });
+      expect(replyHighlight(view, 3)).toBeUndefined();
+    } finally {
+      renderer.mockRestore();
+    }
+  });
+
   it('keeps new filters after a missing floor request has finished', async () => {
     const replies = [...sourceReplies, { ...sourceReplies[0], floor: 10, replyTarget: { floor: 181 } }];
     const selected = { ...topic, source: 'nodeseek' as const, replies, replyCount: 250 };
@@ -2550,7 +2587,7 @@ describe('topic screen and reply list', () => {
     expect(view.getByLabelText('评论内查找').props.value).toBe('新的查找词');
   });
 
-  it.each([false, true])('keeps a late reply location subordinate to a newer reader drag=%s', async (readerDragged) => {
+  it.each(['none', 'drag', 'query', 'filter'])('keeps a late reply location subordinate to %s', async (action) => {
     const targetWindow = Promise.withResolvers<string>();
     const requestReplyLocation = jest.fn(() => targetWindow.promise);
     const cancelReplyLocation = jest.fn();
@@ -2569,29 +2606,38 @@ describe('topic screen and reply list', () => {
         onCancelReplyLocation={cancelReplyLocation}
       />
     );
-    const view = await render(tree(replies));
+    const renderer = spyOnReplyItem();
     try {
-      await fireEvent.press(view.getByRole('link', { name: '定位回复目标，第 181 楼' }));
+      const view = await render(tree(replies));
+      await fireEvent.press(replyTargetLink(view, 181));
       expect(requestReplyLocation).toHaveBeenCalledTimes(1);
       expect(mockScrollToIndex).not.toHaveBeenCalled();
       expect(lastFlashListProps.pointerEvents).toBe('auto');
-      if (readerDragged) await act(() => dragReplies(900, 1200));
-      expect(cancelReplyLocation).toHaveBeenCalledTimes(readerDragged ? 1 : 0);
+      if (action === 'drag') await act(() => dragReplies(900, 1200));
+      if (action === 'query') await fireEvent.changeText(view.getByLabelText('评论内查找'), 'late target');
+      if (action === 'filter') await pressLabels(view, '只看楼主');
+      if (action === 'drag') expect(cancelReplyLocation).toHaveBeenCalledTimes(1);
       await actResolveAndWait(targetWindow, () => targetWindow.promise, 'completed');
       await view.rerender(tree([...replies, lateTarget]));
       await act(() => {
         lastFlashListProps.onContentSizeChange(320, 10000);
         lastFlashListProps.onScroll(mockReplyListScrollEvent(1400));
       });
-      expect(mockScrollToIndex).toHaveBeenCalledTimes(readerDragged ? 0 : 1);
+      if (action === 'query') expect(view.getByLabelText('评论内查找').props.value).toBe('late target');
+      if (action === 'filter') expectLabels(view, '只看楼主，已选择');
+      expect(mockScrollToIndex).toHaveBeenCalledTimes(action === 'none' ? 1 : 0);
       expect(mockScrollToOffset).not.toHaveBeenCalled();
-      if (readerDragged) {
-        await fireEvent.press(view.getByRole('link', { name: '定位回复目标，第 181 楼' }));
+      if (action !== 'none') {
+        expect(replyHighlight(view, 181)).toBeUndefined();
+        if (action === 'query') await fireEvent.changeText(view.getByLabelText('评论内查找'), '');
+        if (action === 'filter') await pressLabels(view, '全部');
+        await fireEvent.press(await waitFor(() => replyTargetLink(view, 181)));
         expect(requestReplyLocation).toHaveBeenCalledTimes(2);
         expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
       }
       expectJumpToFloor(181);
     } finally {
+      renderer.mockRestore();
       targetWindow.resolve('completed');
       await targetWindow.promise;
     }
@@ -6103,6 +6149,16 @@ describe('topic screen and reply list', () => {
       expect(onLoadMoreReplies).not.toHaveBeenCalled();
       await scrollReplies(9024, 12, 1);
     }
+    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the drag that interrupted a jump eligible for the next page', async () => {
+    const onLoadMoreReplies = jest.fn<() => void>();
+    mockScrollToIndex.mockImplementation(() => undefined);
+    await renderTopic({ targetReply: { floor: 3 }, replyNextCursor: replyCursor(2, null), onLoadMoreReplies });
+    expectJumpToFloor(3);
+    await beginReplyDrag(8900);
+    await scrollReplies(9000);
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
   });
 

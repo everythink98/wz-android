@@ -498,6 +498,46 @@ async function settleStartedRuntimeTasks(unmount = true) {
 }
 
 describe('notification runtime', () => {
+  it.each([true, false])('resumes a same-account 401 only on its original route (replaced %s)', async (replace) => {
+    mockNotificationPersistence(twoSiteNotificationState());
+    let route = new AbortController();
+    const requests: AbortSignal[] = [];
+    const checking = Promise.withResolvers<boolean>();
+    const requestAccountRecheck = jest.fn(() => checking.promise);
+    const runtime = await mountTwoSites({
+      getReadRouteSignal: async () => route.signal,
+      requestAccountRecheck,
+      fetcher: async () => {
+        requests.push(route.signal);
+        return requests.length === 1
+          ? new Response('unauthorized', { status: 401 })
+          : Response.json({ notifications: [] });
+      }
+    });
+    const first = route.signal;
+    const list = () => runtime.current.gateway.listPage('linuxdo');
+    const pending = list();
+    try {
+      await waitFor(() => expect(requestAccountRecheck).toHaveBeenCalledTimes(1));
+      if (replace) {
+        route.abort();
+        route = new AbortController();
+        // Waiting ends with the original route, even while the account check is still persisting.
+        await expect(pending).rejects.toMatchObject({ name: 'RequestCanceledError' });
+      }
+      checking.resolve(true);
+      if (!replace) await expect(pending).resolves.toMatchObject({ items: [] });
+      await expect(list()).resolves.toMatchObject({ items: [] });
+      expect(requests).toEqual(replace ? [first, route.signal] : [first, first, first]);
+      expect(requests.at(-1)).toBe(route.signal);
+      expect(requestAccountRecheck).toHaveBeenCalledTimes(1);
+    } finally {
+      checking.resolve(true);
+      await pending.catch(() => undefined);
+      await runtime.unmount();
+    }
+  });
+
   it.each([
     [401, 'expired'],
     [403, 'anonymous'],

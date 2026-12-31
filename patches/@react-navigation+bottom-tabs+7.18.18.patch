@@ -1,7 +1,8 @@
 diff --git a/node_modules/@react-navigation/bottom-tabs/lib/module/views/BottomTabView.js b/node_modules/@react-navigation/bottom-tabs/lib/module/views/BottomTabView.js
+index f66619e..6279948 100644
 --- a/node_modules/@react-navigation/bottom-tabs/lib/module/views/BottomTabView.js
 +++ b/node_modules/@react-navigation/bottom-tabs/lib/module/views/BottomTabView.js
-@@ -84,7 +84,7 @@
+@@ -84,7 +84,7 @@ export function BottomTabView(props) {
            target: focusedRouteKey
          });
        }
@@ -10,7 +11,7 @@ diff --git a/node_modules/@react-navigation/bottom-tabs/lib/module/views/BottomT
          const {
            options
          } = descriptors[route.key];
-@@ -100,11 +100,15 @@
+@@ -100,11 +100,15 @@ export function BottomTabView(props) {
          }
          spec = spec ?? NAMED_TRANSITIONS_PRESETS.none.transitionSpec;
          const toValue = index === state.index ? 0 : index >= state.index ? 1 : -1;
@@ -28,7 +29,7 @@ diff --git a/node_modules/@react-navigation/bottom-tabs/lib/module/views/BottomT
        });
        Animated.parallel(animations).start(({
          finished
-@@ -144,7 +148,7 @@
+@@ -144,7 +148,7 @@ export function BottomTabView(props) {
          clearTimeout(timer);
        }
      };
@@ -37,15 +38,16 @@ diff --git a/node_modules/@react-navigation/bottom-tabs/lib/module/views/BottomT
    const dimensions = SafeAreaProviderCompat.initialMetrics.frame;
    const [tabBarHeight, setTabBarHeight] = React.useState(() => getTabBarHeight({
      state,
-@@ -180,6 +184,7 @@
+@@ -180,6 +184,8 @@ export function BottomTabView(props) {
    const {
      tabBarPosition = 'bottom'
    } = descriptors[focusedRouteKey].options;
++  // Without transitions, activityState already hides the other retained screens.
 +  const retainLayerOrder = Platform.OS === 'android' && !detachInactiveScreens && hasTwoStates;
    const tabBarElement = /*#__PURE__*/_jsx(BottomTabBarHeightCallbackContext.Provider, {
      value: setTabBarHeight,
      children: renderTabBar()
-@@ -233,7 +238,7 @@
+@@ -233,7 +239,7 @@ export function BottomTabView(props) {
          : animationEnabled && isAnimatingRoute ? STATE_TRANSITIONING_OR_BELOW_TOP // screen visible during transition
          : STATE_INACTIVE;
          return /*#__PURE__*/_jsx(MaybeScreen, {
@@ -54,74 +56,3 @@ diff --git a/node_modules/@react-navigation/bottom-tabs/lib/module/views/BottomT
              zIndex: isFocused ? 0 : -1
            }],
            active: activityState,
-diff --git a/node_modules/@react-navigation/bottom-tabs/src/views/BottomTabView.tsx b/node_modules/@react-navigation/bottom-tabs/src/views/BottomTabView.tsx
---- a/node_modules/@react-navigation/bottom-tabs/src/views/BottomTabView.tsx
-+++ b/node_modules/@react-navigation/bottom-tabs/src/views/BottomTabView.tsx
-@@ -127,7 +127,7 @@
-         });
-       }
- 
--      const animations = state.routes.map((route, index) => {
-+      const animations = state.routes.flatMap((route, index) => {
-         const { options } = descriptors[route.key];
-         const {
-           animation = 'none',
-@@ -147,11 +147,22 @@
-         const toValue =
-           index === state.index ? 0 : index >= state.index ? 1 : -1;
- 
--        return Animated[spec.animation](tabAnims[route.key], {
--          ...spec.config,
--          toValue,
--          useNativeDriver,
--        });
-+        if (
-+          Platform.OS === 'android' &&
-+          !detachInactiveScreens &&
-+          spec === NAMED_TRANSITIONS_PRESETS.none.transitionSpec
-+        ) {
-+          tabAnims[route.key].setValue(toValue);
-+          return [];
-+        }
-+
-+        return [
-+          Animated[spec.animation](tabAnims[route.key], {
-+            ...spec.config,
-+            toValue,
-+            useNativeDriver,
-+          }),
-+        ];
-       });
- 
-       Animated.parallel(animations).start(({ finished }) => {
-@@ -206,6 +217,7 @@
-     };
-   }, [
-     descriptors,
-+    detachInactiveScreens,
-     focusedRouteKey,
-     navigation,
-     state.index,
-@@ -256,6 +268,9 @@
- 
-   const { tabBarPosition = 'bottom' } = descriptors[focusedRouteKey].options;
- 
-+  // Without transitions, activityState already hides the other retained screens.
-+  const retainLayerOrder =
-+    Platform.OS === 'android' && !detachInactiveScreens && hasTwoStates;
-   const tabBarElement = (
-     <BottomTabBarHeightCallbackContext.Provider
-       key="tabbar"
-@@ -341,7 +356,11 @@
-           return (
-             <MaybeScreen
-               key={route.key}
--              style={[StyleSheet.absoluteFill, { zIndex: isFocused ? 0 : -1 }]}
-+              style={
-+                retainLayerOrder
-+                  ? StyleSheet.absoluteFill
-+                  : [StyleSheet.absoluteFill, { zIndex: isFocused ? 0 : -1 }]
-+              }
-               active={activityState}
-               enabled={detachInactiveScreens}
-               freezeOnBlur={freezeOnBlur}

@@ -36,7 +36,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { interruptDispatchedUpload, mockYaohuoUploadCapability } from '../../helpers/uploadReceipt';
 import { appQueryClient } from '@/platform/query/serverState';
 import { createUploadReceiptAttempt } from '../../../src/forum/forumReplyUpload';
-import { forumWrites } from '../../../src/forum/forumWrites';
+import { endForumWrites, forumWrites } from '../../../src/forum/forumWrites';
 import { focusManager } from '@tanstack/react-query';
 import { prepareRequestToSend } from '@/platform/network/request';
 import { YAOHUO_REPLY_FILE_LIMIT } from '@/sources/composerGateway';
@@ -445,7 +445,11 @@ describe('topic reply uploads', () => {
       });
       focused = false;
       if (owner === 'rotated key') generation++;
-      if (owner === 'changed identity') ticketCurrent = false;
+      if (owner === 'changed identity') {
+        ticketCurrent = false;
+        // A real identity change retires the old write session. A temporary handoff only blocks new writes.
+        await act(() => endForumWrites(appQueryClient, 'nodeseek'));
+      }
       await actResolveAndWait(
         receipt,
         () => expect(pending).resolves.toBeUndefined(),
@@ -595,6 +599,31 @@ describe('topic reply uploads', () => {
     expect(notify).toHaveBeenCalledTimes(1);
     expect(notify).toHaveBeenCalledWith('图片上传结果不正确');
     expectUploadEvent(events, 'nodeseek', 'failure', 'invalid_response');
+  });
+
+  it('keeps an unknown receipt during a temporary account handoff until the user checks it (WRITE-04)', async () => {
+    let ready = true;
+    const sent = Promise.withResolvers<Response>();
+    const fetcher = linuxDoUploadFetcher(() => sent.promise);
+    const alert = mockAlertCancel();
+    mockNextPngPick();
+    const { hook } = await seedAndRenderReply({
+      topicDetail: detailFor('linuxdo', { canCreatePost: true }),
+      fetcher,
+      isWritableSessionTicketCurrent: () => ready
+    });
+    const { pending } = await actStart(() => hook.result.current.actions.uploadReplyImageMarkup());
+    await waitFor(() => expect(fetchCallsByMethod(fetcher, 'POST')).toHaveLength(1));
+    ready = false;
+    await act(async () => {
+      sent.reject(new Error('连接中断'));
+      await expect(pending).resolves.toBeUndefined();
+    });
+    ready = true;
+    await act(() => hook.result.current.actions.uploadReplyImageMarkup());
+    expect(alert.mock.calls.map(([title]) => title)).toEqual(['核对上次上传结果']);
+    expect(mockGetDocument).toHaveBeenCalledTimes(1);
+    expect(fetchCallsByMethod(fetcher, 'POST')).toHaveLength(1);
   });
 
   it('preserves a prior uncertain Linux.do reply upload lock after a later HTTP 422 explicit rejection', async () => {

@@ -182,6 +182,10 @@ describe('chat delivery persistence', () => {
     const confirmed = advanceNotificationDelivery(previous, scope.identityKey, [], { chat });
     expect(confirmed.newIds).toEqual(['chat-message:91', 'chat-message:92']);
     expect(advanceNotificationDelivery(confirmed.state, scope.identityKey, [], { chat }).newIds).toEqual([]);
+    const switched = advanceNotificationDelivery(previous, 'linuxdo:bob', ['bob-only'], { chat });
+    expect(switched.newIds).toEqual([]);
+    expect(switched.state.deliveredIds).toEqual(['bob-only', 'chat-message:92']);
+    expect(switched.state.chat?.pending).toEqual([]);
   });
 
   it('commits tail completion and quiet IDs together, then restores the exact pending work on rollback', async () => {

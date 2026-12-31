@@ -250,7 +250,7 @@ const feedRuntime = {
   catalogCategories: [],
   notify: jest.fn(),
   onInitialContentReady: jest.fn(),
-  reader: { data: readerData, loaded: true },
+  readerDataLoaded: true,
   topicStateIndex
 } as FeedRouteRuntimeValue;
 const FeedTestRuntimeContext = React.createContext(feedRuntime);
@@ -781,8 +781,7 @@ describe('content-source management navigation', () => {
     const { enabledSources } = projectContentSourcePreferences(disabledTopicReaderData.settings.contentSources);
     const disabledRuntime = {
       ...initialRuntime,
-      enabledSources,
-      reader: { data: disabledTopicReaderData, loaded: true }
+      enabledSources
     };
     const view = await render(<Navigator feedRuntimeValue={initialRuntime} />);
     try {

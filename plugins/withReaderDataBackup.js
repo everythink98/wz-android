@@ -3,14 +3,8 @@ const path = require('node:path');
 const { withAndroidManifest, withDangerousMod } = require('@expo/config-plugins');
 
 // Expo SQLite stores this database in files/SQLite, not Android's databases/.
-const readerRules = `    <include domain="sharedpref" path="." />
-    <exclude domain="sharedpref" path="SecureStore" />
-    <exclude domain="sharedpref" path="SecureStore.xml.bak" />
-    <exclude domain="sharedpref" path="yuetan.transport.provider" />
-    <exclude domain="sharedpref" path="yuetan.transport.provider.xml.bak" />
-    <exclude domain="sharedpref" path="wz_linuxdo_otp_key_meta" />
-    <exclude domain="sharedpref" path="wz_linuxdo_otp_key_meta.xml.bak" />
-    <include domain="file" path="SQLite/reader-data.db" />
+// The explicit file list also excludes device-bound preferences of new native modules.
+const readerRules = `    <include domain="file" path="SQLite/reader-data.db" />
     <include domain="file" path="SQLite/reader-data.db-wal" />
     <include domain="file" path="SQLite/reader-data.db-shm" />`;
 

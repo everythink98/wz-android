@@ -93,6 +93,8 @@ describe('FlashList layout correction', () => {
 
   it('ignores a duplicate receipt after the reader has moved in the same cycle', async () => {
     const manager = createList();
+    const onScrollPositionSync = jest.fn();
+    manager.updateProps({ ...manager.props, onScrollPositionSync });
     const { hook, nativeAnchor: anchor } = await mountScroller(manager, null);
     const controller = hook.result.current;
     try {
@@ -112,6 +114,10 @@ describe('FlashList layout correction', () => {
       });
       expect(manager.getAbsoluteLastScrollOffset()).toBe(1240);
       expect(controller.acceptScrollOffset(1180, 4, manager.getMaxScrollOffset(), scrollStamp(1, 0))).toBe(false);
+      expect(onScrollPositionSync.mock.calls).toEqual([
+        [expect.objectContaining({ cycleId: 1, newCycle: true, previousOffset: 0, offset: 1200 })],
+        [expect.objectContaining({ cycleId: 1, newCycle: false, previousOffset: 1200, offset: 1200 })]
+      ]);
     } finally {
       await hook.unmount();
       manager.dispose();

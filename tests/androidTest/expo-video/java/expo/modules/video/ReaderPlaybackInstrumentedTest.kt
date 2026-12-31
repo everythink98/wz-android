@@ -32,6 +32,7 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import android.app.UiModeManager
 import android.content.res.Configuration
+import com.wz.reader.ForumVideoSources
 import com.wz.reader.installReaderVideoLayouts
 import com.wz.reader.platform.R as ReaderR
 import expo.modules.kotlin.AppContext
@@ -91,6 +92,7 @@ class ReaderPlaybackInstrumentedTest {
       override fun source() = counted
     }).build()
   }.build()
+  private val sources = ForumVideoSources { generation -> client.takeIf { generation == 9L } }
 
   @Before fun setup() {
     installReaderVideoLayouts()
@@ -120,12 +122,12 @@ class ReaderPlaybackInstrumentedTest {
       }
     }
     server.start()
-    ReadNetworkVideoClientRegistry.register(9L, client)
+    mediaSourceProvider = sources::createMediaSource
   }
 
   @After fun teardown() {
     VideoManager.cache.release()
-    ReadNetworkVideoClientRegistry.unregister(9L, client)
+    mediaSourceProvider = null
     client.dispatcher.executorService.shutdown()
     client.connectionPool.evictAll()
     server.shutdown()
@@ -136,7 +138,7 @@ class ReaderPlaybackInstrumentedTest {
     useCaching = cached,
     contentType = expo.modules.video.enums.ContentType.PROGRESSIVE,
     headers = mapOf(
-      READ_NETWORK_GENERATION_HEADER to "9",
+      "X-WZ-Read-Network-Generation" to "9",
       "X-WZ-Forum-Media-Source" to "nodeseek",
       "X-WZ-Forum-Media-Identity" to identity,
       "Referer" to referer
@@ -144,7 +146,7 @@ class ReaderPlaybackInstrumentedTest {
   )
 
   private fun read(source: VideoSource, start: Long, length: Long) {
-    val factory = if (source.useCaching) buildCacheDataSourceFactory(context, source) else buildBaseDataSourceFactory(context, source)
+    val factory = sources.dataSources(context, source) ?: buildCacheDataSourceFactory(context, source)
     val data = factory.createDataSource()
     val output = Buffer()
     try {
@@ -306,7 +308,7 @@ class ReaderPlaybackInstrumentedTest {
     read(cached, 0, bytes.size.toLong())
     val loadedRequests = ranges.size
     for (position in listOf(6000L, 1000L, 18000L, 0L)) read(cached, position, 4000)
-    cached.headers = cached.headers!! + (READ_NETWORK_GENERATION_HEADER to "10")
+    cached.headers = cached.headers!! + ("X-WZ-Read-Network-Generation" to "10")
     read(cached, 8000, 4000)
     assertEquals(loadedRequests, ranges.size)
     Log.i("ReaderPlaybackProof", "cached-seek upstreamRequests=0 ranges=$ranges")
@@ -320,17 +322,17 @@ class ReaderPlaybackInstrumentedTest {
     read(source(identity = "forum:epoch-2"), 0, 4000)
     read(source(referer = "https://other.invalid/"), 0, 4000)
     assertEquals(4, ranges.size)
-    val key = forumVideoCacheKey(cached, cached.uri.toString())
-    assertTrue(key.matches(Regex("[0-9a-f]{64}")))
+    val variants = VideoManager.cache.instance.keys
+    assertEquals(3, variants.size)
+    assertTrue(variants.all { it.matches(Regex("[0-9a-f]{64}")) })
   }
 
   @Test fun privateResponseDirectivesPreventCachedReadsAndWrites() {
     for ((header, value) in listOf("Vary" to "*", "Cache-Control" to "no-store")) {
       val cached = source().apply { uri = Uri.parse(server.url("/policy-$header.wav").toString()) }
-      val key = forumVideoCacheKey(cached, cached.uri.toString())
       responsePolicyHeader = null
       read(cached, 0, 4000)
-      assertFalse(VideoManager.cache.instance.getCachedSpans(key).isEmpty())
+      val key = VideoManager.cache.instance.keys.single { VideoManager.cache.instance.getCachedSpans(it).isNotEmpty() }
       responsePolicyHeader = header to value
       val before = ranges.size
       read(cached, 8000, 4000)
@@ -378,7 +380,7 @@ class ReaderPlaybackInstrumentedTest {
   @Test fun missingCacheFileFallsBackToUpstream() {
     val cached = source()
     read(cached, 0, 4000)
-    val key = forumVideoCacheKey(cached, cached.uri.toString())
+    val key = VideoManager.cache.instance.keys.single()
     val span = VideoManager.cache.instance.getCachedSpans(key).first()
     assertTrue(span.file!!.delete())
     read(cached, 0, 4000)

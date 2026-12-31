@@ -394,6 +394,41 @@ describe('topic reply pagination', () => {
     return { topic, detail, page, getReplies, hook, read, readGateway };
   }
 
+  it('[TOPIC-03, WRITE-02] keeps both failed edges through an edit readback and retries each separately', async () => {
+    const { read, getReplies, page } = await readLinuxDoWindow(30, 17);
+    getReplies.mockRejectedValueOnce(new Error('previous failed')).mockRejectedValueOnce(new Error('next failed'));
+    await actAndWait(() => read().loadPreviousReplies());
+    await actAndWait(() => read().loadMoreReplies());
+    const errors = () => [read().replyStartError?.message, read().replyEndError?.message];
+    expect(errors()).toEqual(['previous failed', 'next failed']);
+    const current = page(17, 37);
+    const edit = { ...replyAt(30), contentMarkdown: 'edited', contentHtml: '<p>edited</p>' };
+    getReplies.mockResolvedValueOnce({
+      ...current,
+      items: current.items.map((row) => (row.floor === 30 ? edit : row))
+    });
+    await actAndWait(() =>
+      read().refreshTopicReplies({
+        kind: 'edited',
+        silent: true,
+        target: { kind: 'comment-id', commentId: edit.commentId! },
+        contentMarkdown: edit.contentMarkdown
+      })
+    );
+    await waitForState(() => expect(read().topicReplies).toContainEqual(expect.objectContaining(edit)));
+    expect(errors()).toEqual(['previous failed', 'next failed']);
+    getReplies.mockClear().mockResolvedValueOnce(page(37, 67)).mockResolvedValueOnce(page(0, 17));
+    await actAndWait(() => read().retryReplies('end'));
+    expect(errors()).toEqual(['previous failed', undefined]);
+    await actAndWait(() => read().retryReplies('start'));
+    expect(errors()).toEqual([undefined, undefined]);
+    expect(getReplies.mock.calls.map(([{ position }]) => position)).toEqual([
+      expect.objectContaining({ kind: 'cursor', offset: 37 }),
+      expect.objectContaining({ kind: 'cursor', offset: 0 })
+    ]);
+    await waitForState(() => expect(read().topicReplies).toEqual([...replyRange(2, 29), edit, ...replyRange(31, 68)]));
+  });
+
   it('[TOPIC-03, WRITE-02] accepts a confirmed edit while a second gap is pending and retries only that gap', async () => {
     const { read, getReplies, page } = await readLinuxDoWindow(30, 17);
     const older = page(0, 17);

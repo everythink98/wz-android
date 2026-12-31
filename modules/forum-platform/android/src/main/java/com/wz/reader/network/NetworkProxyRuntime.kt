@@ -3,6 +3,7 @@ package com.wz.reader
 import android.content.Context
 import com.facebook.react.modules.network.NetworkingModule
 import com.facebook.react.modules.network.OkHttpClientProvider
+import expo.modules.video.mediaSourceProvider
 import java.io.IOException
 import java.net.Proxy
 import java.net.ProxySelector
@@ -259,6 +260,7 @@ object NetworkProxyRuntime {
       nextGenerationNumber = maxOf(nextGenerationNumber, installedGeneration.generation + 1L)
       applicationContext = appContext
       OkHttpClientProvider.setOkHttpClientFactory { currentGeneration.mediaClient }
+      mediaSourceProvider = ForumVideoSources(::mediaClientForGeneration)::createMediaSource
       NetworkingModule.setCustomClientBuilder { builder ->
         configureManagedClient(builder)
       }
@@ -333,6 +335,8 @@ object NetworkProxyRuntime {
     currentGeneration.configureMediaClient(builder)
 
   internal fun currentReadNetworkGeneration(): Long = currentGeneration.generation
+
+  internal fun mediaClientForGeneration(id: Long): OkHttpClient? = generation(id)?.mediaClient
 
   internal fun activeNetworkHandle(): Long {
     val context = applicationContext ?: return 0L

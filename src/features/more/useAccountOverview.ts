@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import { useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import type { SessionSite, SiteSessionViewModel } from '@/domain/session/siteSessionState';
+import { ProfileOwnerMismatch } from '@/domain/forum/entityKeys';
 import type {
   AccountOverview,
   NodeSeekAccountOverview,
@@ -52,7 +53,7 @@ export function useAccountOverview({
   const enabled = active && identityAvailable;
   const showPrivate = identityAvailable && privatePlan.state === 'ready';
   const showProfile = identityAvailable && profilePlan.state === 'ready';
-  const profileKey = forumQueryKeys.user(profilePlan, userId);
+  const profileKey = forumQueryKeys.user(profilePlan, userId, user?.username);
   const privateKey = forumQueryKeys.accountData({ plan: privatePlan, kind: 'overview', userId });
   const overviewQuery = useQuery<AccountOverview>({
     gcTime: Infinity,
@@ -115,7 +116,9 @@ export function useAccountOverview({
     owner: JSON.stringify([site, userId, privatePlan.sessionEpoch]),
     visit,
     privatePlan,
-    profile: (showPrivate ? overviewQuery.data?.profile : undefined) || (showProfile ? profileQuery.data : undefined),
+    profile:
+      (showPrivate ? overviewQuery.data?.profile : undefined) ||
+      (showProfile && !(profileQuery.error instanceof ProfileOwnerMismatch) ? profileQuery.data : undefined),
     overview: showPrivate ? overviewQuery.data : undefined,
     board: showPrivate && site === 'nodeseek' && !pending ? boardQuery.data : undefined,
     boardBusy: enabled && boardQuery.isFetching,

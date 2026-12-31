@@ -29,7 +29,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ChevronDown, Star, Trash2, type LucideIcon } from 'lucide-react-native';
 import type { FeedSource, Topic, UserReference } from '@/domain/forum/models';
 import { topicKey } from '@/domain/forum/entityKeys';
-import type { FollowedUserRow, TopicRecord } from '@/domain/reader/readerData';
+import { followedUserOwner, type FollowedUserRow, type TopicRecord } from '@/domain/reader/readerData';
 import { type LibraryTab } from '@/domain/forum/feed';
 import type { libraryCategoryFilterItems } from './model/libraryFilters';
 import { formatDateTime, sourceFilterItems, sourceLabel } from '@/domain/forum/presentation';
@@ -515,7 +515,7 @@ export const LibraryScreen = memo(function LibraryScreen({
           testID={index === 0 ? 'library-user-first' : undefined}
           accessibilityRole="button"
           style={[styles.menuButton, styles.libraryUserButton]}
-          onPress={() => openUser(item.user)}
+          onPress={() => openUser(followedUserOwner(item))}
         >
           <Avatar
             contentSource={item.user.source}

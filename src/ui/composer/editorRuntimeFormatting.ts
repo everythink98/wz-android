@@ -2,14 +2,14 @@ import type { Editor as TiptapEditor } from '@tiptap/core';
 import type { ComposerToolbarState, ComposerToolbarAction } from './structuredComposerBridge';
 import type { EditorPanes } from './editorRuntimePanes';
 import type { EditorRuntimeDocument } from './editorRuntimeDocument';
-import { insertMarkdown } from './markdownComposerEditors';
+import { insertMarkdown, markdownCodeBlock, markdownCodeSpan } from './markdownComposerEditors';
 import { markdownLink } from './markdownLink';
 
 type SourceFormat = string | ((selected: string) => string | { block: string });
 type FormatChain = ReturnType<TiptapEditor['chain']>;
 
 function fencedCode(text: string) {
-  return { block: '```\n' + (text || '代码') + '\n```' };
+  return { block: markdownCodeBlock(text || '代码') };
 }
 
 function wrapSelection(marker: string, placeholder: string) {
@@ -109,7 +109,7 @@ export function markdownFormatting(
         return applyFormat(prefixLines('- [ ] ', '任务项'), (chain) => chain.toggleTaskList(), 'block');
       case 'code':
         return applyFormat(
-          (text) => (text.includes('\n') ? fencedCode(text) : '`' + (text || '代码') + '`'),
+          (text) => (text.includes('\n') ? fencedCode(text) : markdownCodeSpan(text || '代码')),
           (chain) => chain.toggleCode()
         );
       case 'code-block':

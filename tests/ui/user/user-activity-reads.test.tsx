@@ -7,7 +7,7 @@ import { useUserController } from '@/features/user/useUserController';
 import { useAccountOverview } from '@/features/more/useAccountOverview';
 import { appQueryClient } from '@/platform/query/serverState';
 import { invalidateTopicLists, removeDeletedYaohuoTopic } from '../../../src/forum/topicViews';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { parseForumUserLink } from '@/domain/forum/links';
 import type { UserReference } from '@/domain/forum/models';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { fireEvent } from '../render';
@@ -33,7 +33,7 @@ function setup(...args: Parameters<typeof userActivityFixture>) {
             onRetryIdentityStatus: () => undefined,
             active: true,
             notify,
-            readerData: createEmptyReaderData(),
+            readerData: fixture.runtime.reader.data,
             readGateway: gateway,
             openLogin: jest.fn(),
             requestReadVerification,
@@ -44,6 +44,82 @@ function setup(...args: Parameters<typeof userActivityFixture>) {
       )
   };
 }
+
+it.each([false, true])(
+  'separates a linux.do follow from a numeric username in both directions (link first %s, USER-01, USER-02)',
+  async (linkFirst) => {
+    const follow = testForumUser('linuxdo', '888', 'alice');
+    const link = parseForumUserLink('https://linux.do/u/888')!;
+    const fixture = setup('linuxdo', false, (url) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/summary.json')) {
+        const user =
+          path === '/u/alice/summary.json'
+            ? { id: 888, username: 'alice', name: 'Alice' }
+            : { id: 999, username: '888', name: 'Bob' };
+        return Response.json({ user_summary: { user } });
+      }
+      if (path === '/topics/created-by/888.json') return Response.json({ topic_list: { topics: [] } });
+    });
+    fixture.runtime.reader.data.followedUsers = { 'linuxdo:888': 'linuxdo:alice' };
+    for (const reference of linkFirst ? [link, follow] : [follow, link]) {
+      const page = await fixture.mount(reference);
+      try {
+        await waitFor(() => expect(page.result.current.activity.replies.items).toHaveLength(1));
+        expect(page.result.current.userProfile?.username).toBe(reference.username);
+        expect(page.result.current.activity.replies.items![0]?.authorId).toBe(reference.username);
+        expect(page.result.current.activity.topics.items).toHaveLength(reference === follow ? 1 : 0);
+        expect(page.result.current.currentUserFollowed).toBe(reference === follow);
+      } finally {
+        await page.unmount();
+      }
+    }
+    const session = projectTestAccountSessions(
+      createSiteSessionStates({
+        linuxdo: createLoggedInSession('linuxdo', { currentUser: testForumUser('linuxdo', '888', '888') })
+      })
+    ).linuxdo;
+    const account = await renderHook(
+      () => useAccountOverview({ active: true, gateway: fixture.gateway, session, site: 'linuxdo' }),
+      { wrapper: QueryTestWrapper }
+    );
+    expect(account.result.current.profile?.username).toBe('888');
+    expect(fixture.urls.filter((url) => url.includes('/summary.json'))).toHaveLength(2);
+    await account.unmount();
+  }
+);
+
+it('does not read activity for the new owner of a saved linux.do name (USER-01, USER-02)', async () => {
+  const fixture = setup('linuxdo');
+  const page = await fixture.mount(testForumUser('linuxdo', '88', 'alice'));
+  await waitFor(() => expect(page.result.current.userBusy).toBe(false));
+  expect(page.result.current.userProfile).toBeNull();
+  expect(page.result.current.userError).not.toBeNull();
+  expect(fixture.urls.map(laneFor)).not.toContain('topics');
+  expect(fixture.urls.map(laneFor)).not.toContain('replies');
+});
+
+it('withdraws the old linux.do follow and activity when refresh disproves the owner (USER-02)', async () => {
+  let owner = 7;
+  const fixture = setup('linuxdo', false, (url) => {
+    if (laneFor(url) === 'details')
+      return Response.json({ user_summary: { user: { id: owner, username: 'alice', name: 'Reader' } } });
+  });
+  fixture.runtime.reader.data.followedUsers = { 'linuxdo:7': 'linuxdo:alice' };
+  const page = await fixture.mount(testForumUser('linuxdo', '7', 'alice'));
+  await waitFor(() => expect(page.result.current.activity.replies.items).toHaveLength(1));
+  expect(page.result.current.currentUserFollowed).toBe(true);
+  owner = 8;
+  await actAndWait(() => expect(page.result.current.refreshUser()).resolves.toBe('failed'));
+  await waitFor(() => expect(page.result.current.userError).not.toBeNull());
+  expect(page.result.current.userProfile).toBeNull();
+  expect(page.result.current.currentUserFollowed).toBe(false);
+  expect(page.result.current.activity.replies.items).toBeUndefined();
+  expect(fixture.urls.filter((url) => laneFor(url) === 'replies')).toHaveLength(1);
+  owner = 7;
+  await actAndWait(() => expect(page.result.current.retryUserProfile()).resolves.toBe('completed'));
+  await waitFor(() => expect(page.result.current.currentUserFollowed).toBe(true));
+});
 
 it('keeps a User activity error out of the shared Account profile status', async () => {
   const fixture = setup('linuxdo');

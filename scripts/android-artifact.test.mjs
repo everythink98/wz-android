@@ -52,6 +52,7 @@ for (const [purpose, entry] of [
     const { root, apk } = localProject(t);
     for (const file of [
       'android/settings.gradle',
+      'android/gradle.properties',
       'android/build.gradle',
       'android/app/build.gradle',
       'android/app/proguard-rules.pro',

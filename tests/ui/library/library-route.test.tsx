@@ -2,6 +2,7 @@ import { inactiveReading } from '../../helpers/reading';
 import { nativeHostMocks } from '../nativeHostMocks';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { StackActions } from '@react-navigation/native';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { pressTestIds, act, fireEvent, render, waitFor } from '../render';
@@ -153,6 +154,23 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 describe('Library route database query lifecycle', () => {
+  it('opens a folded name-only row with its linked owner and removes the exact selected row (LIBRARY-02)', async () => {
+    mockInitialTab = 'users';
+    const record = {
+      storageKey: 'linuxdo:alice',
+      followedAt: '2026-09-10T00:00:00Z',
+      linkedUserId: '888',
+      user: { ...testForumUser('linuxdo', 'alice', 'alice'), topics: [] }
+    };
+    query.mockResolvedValue({ records: [record] });
+    await withLibrary(mount(['linuxdo']), async (view) => {
+      await fireEvent.press(await view.findByTestId('library-user-first'));
+      expect(StackActions.push).toHaveBeenCalledWith('User', { user: testForumUser('linuxdo', '888', 'alice') });
+      await fireEvent.press(view.getByLabelText('取消关注'));
+      expect(view.runtime.reader.commit).toHaveBeenCalledWith(expect.objectContaining({ type: 'unfollow', record }));
+    });
+  });
+
   it('removes only the selected namesake without opening a profile (LIBRARY-02)', async () => {
     mockInitialTab = 'users';
     const first = {

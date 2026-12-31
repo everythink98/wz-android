@@ -123,6 +123,7 @@ export function androidInputs(root, entry, purpose) {
     required.push(main + '/MainApplication.kt', main + '/MainActivity.kt');
     inputs.push(
       'android/settings.gradle',
+      'android/gradle.properties',
       'android/build.gradle',
       'android/app/build.gradle',
       'android/app/proguard-rules.pro',

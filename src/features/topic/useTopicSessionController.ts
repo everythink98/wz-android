@@ -3,6 +3,7 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { createComposerDismissal } from '@/ui/sheets/composerDismissal';
 import type { ReplyEditTarget, ReplyFilter, ReplyTarget } from './model/types';
+import { useTopicPositionOwner } from './useTopicLocationRequest';
 import type { Reply, ReplyOrder, Topic } from '@/domain/forum/models';
 import type { ComposerSnapshot, PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
 import { replyEditRecoveryText, sameDraftItems } from '@/domain/forum/structuredComposer';
@@ -135,6 +136,8 @@ export function transitionReplyComposer(
   }
 }
 
+const ALL_REPLIES: { replyFilter: ReplyFilter; commentQuery: string } = { replyFilter: 'all', commentQuery: '' };
+
 export function useTopicSessionController({
   notify,
   topic,
@@ -144,7 +147,7 @@ export function useTopicSessionController({
   topic: Topic;
   accountScope?: string;
 }) {
-  const [replyFilter, setReplyFilter] = useState<ReplyFilter>('all');
+  const [filters, setFilters] = useState(ALL_REPLIES);
   const [replyOrder, setReplyOrder] = useState<ReplyOrder>('oldest');
   const scope = JSON.stringify([topic.source, topic.id, accountScope]);
   const privateOwner = topic.privateMessageScope;
@@ -185,7 +188,7 @@ export function useTopicSessionController({
     else if (composer.current.state.mode.kind === 'edit') dispatchReplyComposer({ type: 'detach-edit' });
     else composer.current.revision += 1;
   }, [composerState.owner.scope, dismissal, dispatchReplyComposer, draftScope, expiredPrivateEdit, ownsDraft, scope]);
-  const [commentQuery, setCommentQuery] = useState('');
+  const { commentQuery } = filters;
   const [debouncedCommentQuery, setDebouncedCommentQuery] = useState('');
 
   useEffect(() => {
@@ -381,22 +384,31 @@ export function useTopicSessionController({
       toggleReplyComposer
     ]
   );
-  const viewCommands = useMemo(
-    () => ({
-      changeCommentQuery: setCommentQuery,
-      changeReplyFilter: setReplyFilter,
-      changeReplyOrder: setReplyOrder,
-      clearReplyFilters() {
-        setCommentQuery('');
-        setReplyFilter('all');
+  const showAll = useCallback(() => {
+    setFilters(ALL_REPLIES);
+    setDebouncedCommentQuery('');
+  }, []);
+  const position = useTopicPositionOwner(showAll);
+  const viewCommands = useMemo(() => {
+    function changeFilters(change?: Partial<typeof ALL_REPLIES>) {
+      position.cancel();
+      if (change) setFilters((current) => ({ ...current, ...change }));
+      else showAll();
+    }
+    return {
+      changeCommentQuery: (commentQuery: string) => changeFilters({ commentQuery }),
+      changeReplyFilter: (replyFilter: ReplyFilter) => changeFilters({ replyFilter }),
+      clearReplyFilters: () => changeFilters(),
+      changeReplyOrder(value: ReplyOrder) {
+        position.orderReplies();
+        setReplyOrder(value);
       }
-    }),
-    []
-  );
+    };
+  }, [position, showAll]);
 
   return {
     state: {
-      commentQuery,
+      filters,
       debouncedCommentQuery,
       replyComposerIntent: replyIntent,
       replyComposerClosing,
@@ -407,12 +419,12 @@ export function useTopicSessionController({
       replyPendingNodeSeekPolls: replyDraft.polls,
       replyEditRecovery: mode.kind === 'recovery' ? mode.content : null,
       replyComposerScope: scope,
-      replyFilter,
       replyOrder,
       selectedTopic: topic
     },
     commands: {
       composer: composerCommands,
+      position,
       view: viewCommands
     }
   };

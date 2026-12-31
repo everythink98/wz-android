@@ -159,7 +159,6 @@ type ControllerOptions = Partial<
   Pick<
     Parameters<typeof useVerificationController>[0],
     | 'fetcher'
-    | 'getLinuxDoSurfaceGeneration'
     | 'onBeforeLinuxDoSurfaceOpened'
     | 'prepareLinuxDoCookieResponseBarrier'
     | 'reconcileAccountStatus'
@@ -184,6 +183,7 @@ function createController(options: ControllerOptions = {}) {
     commitUserAgent: vi.fn<(userAgent: string) => void>(),
     opened: vi.fn(() => {
       panel.visible.current = true;
+      return undefined;
     }),
     closed: vi.fn(() => {
       panel.visible.current = false;
@@ -205,7 +205,6 @@ function createController(options: ControllerOptions = {}) {
     updateLinuxDoSession: vi.fn<(event: SiteSessionEvent) => void>()
   };
   const inputs: Parameters<typeof useVerificationController>[0] = {
-    getLinuxDoSurfaceGeneration: () => undefined,
     canOpenLinuxDoPanel: () => true,
     canRecheckPreviousAccount: () => false,
     awaitLinuxDoWebViewUnmount: async () => undefined,
@@ -219,8 +218,7 @@ function createController(options: ControllerOptions = {}) {
     ...cookieHandoff,
     ...callbacks,
     getRecoveryScope: options.getRecoveryScope ?? (() => recoveryScope('linuxdo:test')),
-    changeNodeSeekLoginPanel: vi.fn(),
-    closeYaohuoLoginPanel: vi.fn(),
+    openNodeSeekLoginPanel: vi.fn(),
     linuxDoWebViewRef: nativeViewRef as { current: WebView },
     isLinuxDoSurfaceVisible: () => panel.visible.current,
     onLinuxDoSurfaceClosed: panel.closed,

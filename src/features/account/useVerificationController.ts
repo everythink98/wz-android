@@ -24,7 +24,7 @@ import {
 import type { Fetcher } from '@/platform/network/request';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { LinuxDoVerificationRequest } from '@/forum/readRecovery';
-import type { AuthSurfaceCloseReason } from '@/domain/session/authSurfaceCoordinator';
+import type { AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
 
 import type {
   createLinuxDoOperation,
@@ -66,6 +66,7 @@ export type LinuxDoForumDocumentEvent = 'navigation' | 'challenge-return';
 
 function interruptedRecoveryClose(panel: LinuxDoPanel) {
   return {
+    ticket: panel.ticket,
     reason: panel.purpose === 'recovery' ? 'authoritative-recovery' : 'initialization-incomplete'
   } as const;
 }
@@ -74,7 +75,6 @@ export type LinuxDoRecoveryScope = RecoveryScope;
 
 type VerificationInputs = {
   fetcher: Fetcher;
-  getLinuxDoSurfaceGeneration: () => number | undefined;
   canOpenLinuxDoPanel: () => boolean;
   canRecheckPreviousAccount: () => boolean;
   capturePausedVerification?: () => (() => void) | undefined;
@@ -84,8 +84,7 @@ type VerificationInputs = {
   getRecoveryScope: () => LinuxDoRecoveryScope;
   getReadingRouteKey: () => string | undefined;
   operation: ReturnType<typeof createLinuxDoOperation>;
-  changeNodeSeekLoginPanel: (visible: boolean, closeReason?: AuthSurfaceCloseReason) => void;
-  closeYaohuoLoginPanel: (reason?: AuthSurfaceCloseReason) => void;
+  openNodeSeekLoginPanel: () => void;
   commitLinuxDoWebViewUserAgent: (userAgent: string) => void;
   linuxDoWebViewRef: Ref<WebView | null>;
   isLinuxDoSurfaceVisible: () => boolean;
@@ -95,12 +94,13 @@ type VerificationInputs = {
   onBeforeLinuxDoSurfaceOpened: () => void;
   onLoginWebViewFailure: (site: 'linuxdo', attempt: number, reason: LoginWebViewFailureReason) => void;
   onLinuxDoSurfaceClosed: (options: {
+    ticket: AuthSurfaceTicket | undefined;
     handoff?: { keepTicket: boolean };
     recheckPrevious?: true;
     reason: AuthSurfaceCloseReason;
     parentTraceId?: string;
   }) => void;
-  onLinuxDoSurfaceOpened: (options: { accountBarrier: boolean }) => void;
+  onLinuxDoSurfaceOpened: (options: { accountBarrier: boolean }) => AuthSurfaceTicket | undefined;
   prepareLinuxDoCookieResponseBarrier: () => Promise<void>;
   reconcileAccountStatus: (
     source: 'linuxdo',
@@ -192,7 +192,7 @@ function createController(operation: VerificationInputs['operation'], ports: () 
     if (trace && (reason === 'check' || current.phase === 'active')) {
       markDiagnosticStage(trace, 'guard', {
         source: 'linuxdo',
-        surfaceGeneration: ports().getLinuxDoSurfaceGeneration(),
+        surfaceGeneration: operation.panel.ticket?.generation,
         egressCheckpoint: reason,
         egressProbeState: snapshot ? (snapshot.completedAt === undefined ? 'pending' : 'completed') : 'not-started',
         ...(snapshot
@@ -265,7 +265,7 @@ function createController(operation: VerificationInputs['operation'], ports: () 
       source: 'linuxdo',
       mode,
       parentTraceId: operation.panel.recovery?.lastCheckTraceId,
-      surfaceGeneration: ports().getLinuxDoSurfaceGeneration()
+      surfaceGeneration: operation.panel.ticket?.generation
     });
     operation.trace = trace;
     return trace;
@@ -391,7 +391,7 @@ function createController(operation: VerificationInputs['operation'], ports: () 
       channel: 'webview',
       webViewKey,
       isCurrent,
-      surfaceGeneration: ports().getLinuxDoSurfaceGeneration()
+      surfaceGeneration: operation.panel.ticket?.generation
     });
   };
 
@@ -483,18 +483,21 @@ function createController(operation: VerificationInputs['operation'], ports: () 
     const decision = operation.prepareDocument(from, ports().getRecoveryScope, operation.trace, verificationEntry);
     if (decision === 'skip') return;
     if (decision === 'expired') {
-      replaceBrowser('refresh');
+      const key = replaceBrowser('refresh');
       void ports()
         .awaitLinuxDoWebViewUnmount()
         .then(() => {
-          if (operation.panel.recovery === session && ports().isLinuxDoSurfaceVisible())
+          if (operation.key === key && operation.panel.recovery === session && ports().isLinuxDoSurfaceVisible())
             ports().onLinuxDoSurfaceClosed(interruptedRecoveryClose(operation.panel));
         });
       return;
     }
     if (from === 'result') {
       ports().onBeforeLinuxDoSurfaceOpened();
-      ports().onLinuxDoSurfaceOpened({ accountBarrier: operation.panel.purpose !== 'recovery' });
+      if (operation.panel.purpose === 'closed') return;
+      operation.panel.ticket = ports().onLinuxDoSurfaceOpened({
+        accountBarrier: operation.panel.purpose !== 'recovery'
+      });
     }
     const trace =
       operation.trace || (ports().isLinuxDoSurfaceVisible() ? currentLinuxDoVerificationTrace('open') : null);
@@ -524,7 +527,7 @@ function createController(operation: VerificationInputs['operation'], ports: () 
     reason: AuthSurfaceCloseReason = 'close-button',
     handoff?: { keepTicket: boolean }
   ) => {
-    const session = operation.panel.recovery;
+    const { recovery: session, ticket } = operation.panel;
     if (!ports().isLinuxDoSurfaceVisible() && !session && !operation.closing.isClosing()) return;
     const userDismissed = reason === 'close-button' || reason === 'hardware-back';
     const cancelOnClose = userDismissed ? reads.dismiss : cancelRecoveryTarget;
@@ -565,6 +568,7 @@ function createController(operation: VerificationInputs['operation'], ports: () 
     } finally {
       if (wasVisible)
         ports().onLinuxDoSurfaceClosed({
+          ticket,
           reason,
           ...(handoff && { handoff }),
           ...(recheckPrevious && { recheckPrevious: true })
@@ -603,9 +607,7 @@ function createController(operation: VerificationInputs['operation'], ports: () 
   }
 
   const showNodeSeekVerification = (message = 'NodeSeek 需要完成 Cloudflare 验证') => {
-    closeLinuxDoPanel(true, 'switch-surface');
-    ports().changeNodeSeekLoginPanel(true);
-    ports().closeYaohuoLoginPanel('switch-surface');
+    ports().openNodeSeekLoginPanel();
     ports().updateNodeSeekSession({ type: 'verification-required', message });
     ports().notify(message);
     return true;
@@ -627,9 +629,11 @@ function createController(operation: VerificationInputs['operation'], ports: () 
     const accountBarrier = next.purpose !== 'recovery';
     const takingOverDedicatedRecovery = accountBarrier && operation.panel.purpose === 'recovery';
     cancelPendingTargets(operation.panel.recovery);
-    operation.open(next);
-    if (!ports().isLinuxDoSurfaceVisible() || takingOverDedicatedRecovery)
-      ports().onLinuxDoSurfaceOpened({ accountBarrier });
+    const ticket =
+      !ports().isLinuxDoSurfaceVisible() || takingOverDedicatedRecovery
+        ? ports().onLinuxDoSurfaceOpened({ accountBarrier })
+        : operation.panel.ticket;
+    operation.open(next, ticket);
     resetLinuxDoWebView();
     return true;
   };
@@ -689,8 +693,6 @@ function createController(operation: VerificationInputs['operation'], ports: () 
       if (!opening) return true;
       next = opening;
     }
-    ports().changeNodeSeekLoginPanel(false, 'switch-surface');
-    ports().closeYaohuoLoginPanel('switch-surface');
     if (!openLinuxDoPanel(next)) return false;
     if (!request) {
       ports().updateLinuxDoSession({ type: 'verification-started' });
@@ -904,6 +906,7 @@ function createController(operation: VerificationInputs['operation'], ports: () 
         anonymousOnly = decision === 'public';
       }
       ports().onLinuxDoSurfaceClosed({
+        ticket: operation.panel.ticket,
         reason: 'authoritative-recovery',
         parentTraceId: trace.traceId
       });

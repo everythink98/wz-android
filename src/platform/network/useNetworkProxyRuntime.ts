@@ -61,7 +61,7 @@ export function useNetworkProxyRuntime({
     [baseFetcher, decorateTransport, defaultTransport, session]
   );
 
-  useEffect(() => setDefaultAvatarFetcher(networkProxyFetcher), [networkProxyFetcher]);
+  useLayoutEffect(() => setDefaultAvatarFetcher(networkProxyFetcher), [networkProxyFetcher]);
 
   return { ...view, ...session.actions, networkProxyFetcher };
 }

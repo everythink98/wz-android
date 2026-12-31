@@ -3,11 +3,33 @@ import { describe, expect, it } from 'vitest';
 import { isNotificationSource } from '@/domain/forum/sourceCatalog';
 import { readerLibraryQueryKeys, forumQueryKeys } from '@/platform/query/serverState';
 import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
+import { discourseEmojiQuery, titleEmojiQuery } from '@/forum/emojiCatalog';
+import { getLinuxDoEmojiUrls } from '@/sources/linuxdo/reader';
 import { sources, sourceSelection, topicKey, feedKey } from '../../helpers/contentSourceQueries';
 import { createQueryScope } from '../../helpers/pendingQueries';
 import { expectNoCalls } from '../../unit/checks';
 
 describe('content source query cleanup', () => {
+  it('releases a successful empty title catalog when linux.do is disabled (MORE-05, TOPIC-01)', async () => {
+    const { client } = createQueryScope();
+    let reads = 0;
+    const fetcher = async () =>
+      Response.json(++reads === 1 ? {} : { standard: [{ name: 'heart', url: '/heart.png' }] });
+    const read = ({ signal }: { signal?: AbortSignal }) => getLinuxDoEmojiUrls({ fetcher, signal });
+    try {
+      await expect(client.fetchQuery(titleEmojiQuery(read, true))).resolves.toEqual({});
+      cleanupContentSourceQueries(client, ['linuxdo', 'v2ex'], ['v2ex']);
+      expect(client.getQueryData(forumQueryKeys.emojiUrls('linuxdo'))).toBeUndefined();
+      cleanupContentSourceQueries(client, ['v2ex'], ['linuxdo', 'v2ex']);
+      await expect(client.fetchQuery(discourseEmojiQuery('linuxdo', read))).resolves.toEqual({
+        heart: 'https://linux.do/heart.png'
+      });
+      expect(reads).toBe(2);
+    } finally {
+      client.clear();
+    }
+  });
+
   it('bounds cached queries and pending reads across repeated source disable and enable cycles', async () => {
     const { client, start, cancelAll } = createQueryScope();
     const allSources = sourceSelection();

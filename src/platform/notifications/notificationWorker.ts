@@ -2,6 +2,7 @@ import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCat
 import {
   NOTIFICATION_DELIVERY_ROW_LIMIT as scanLimit,
   NOTIFICATION_RECEIPT_LIMIT,
+  createInboxWindow,
   notificationPageError
 } from '@/domain/notifications/notificationQuality';
 import {
@@ -230,24 +231,22 @@ async function scanInbox<A extends NotificationWorkerAccess>(
   const ordinary: NotificationDeliveryRow[] = [];
   const chat: NotificationDeliveryRow[] = [];
   const known = new Set(previous.deliveredIds);
-  const seen = new Set<string>();
-  let scanned = 0;
+  const inbox = createInboxWindow(site);
   let fresh = 0;
   function collect(row: NotificationDeliveryRow) {
-    scanned++;
+    const first = inbox.firstOccurrence(row.id);
     if (row.chatNotification || row.chatTargetKind || row.kind === 'chat') {
       // Chat's baseline uses the first raw window, independent of ordinary delivery.
-      if (scanned <= scanLimit) chat.push(row);
+      if (inbox.scanned <= scanLimit) chat.push(row);
     } else if (
       ordinary.length < NOTIFICATION_RECEIPT_LIMIT &&
-      !seen.has(row.id) &&
+      first &&
       row.unread &&
       (row.kind === 'mention' || row.kind === 'reply' || row.kind === 'private-message')
     ) {
       ordinary.push(row);
       if (!known.has(row.id)) fresh++;
     }
-    seen.add(row.id);
   }
 
   let window: ChatNotificationWindow;
@@ -265,14 +264,14 @@ async function scanInbox<A extends NotificationWorkerAccess>(
   let firstPageTimeMs: number | undefined;
   while (true) {
     await assertCurrent();
-    const limit = Math.min(scanLimit, NOTIFICATION_RECEIPT_LIMIT - scanned);
+    const limit = Math.min(scanLimit, inbox.remaining);
     const page = await deadline.before(network.listPage(site, access, deadline.signal, cursor, limit));
     const error = notificationPageError(page.quality);
     if (error) throw error;
     if (cursor === undefined) firstPageTimeMs = page.responseDateMs ?? newestTimestamp(page.items);
     for (const item of page.items) collect(asRow(item));
-    if (!page.hasMore || scanned >= NOTIFICATION_RECEIPT_LIMIT || (previous.baselineReady && fresh >= scanLimit)) {
-      window = { kind: page.hasMore || scanned > scanLimit ? 'truncated' : 'complete', firstPageTimeMs };
+    if (!page.hasMore || !inbox.remaining || (previous.baselineReady && fresh >= scanLimit)) {
+      window = { kind: page.hasMore || inbox.scanned > scanLimit ? 'truncated' : 'complete', firstPageTimeMs };
       return { ordinary, chat, window, nodeSeekCountOnly };
     }
     if (!page.cursor || cursors.has(page.cursor)) throw notificationPageError('partial');

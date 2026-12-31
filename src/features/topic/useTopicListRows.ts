@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import type { Reply, TopicDetail, Source } from '@/domain/forum/models';
 import { topicKey } from '@/domain/forum/entityKeys';
 import { quotedPostReferenceKey, replyForQuotedPost, topicOpeningPostAsReply } from '@/domain/forum/quotedPosts';
@@ -9,12 +9,21 @@ import type { TopicScreenRead } from './useTopicController';
 import { useTopicQuoteLayout } from './useTopicQuoteLayout';
 import { useTopicAcceptedAnswer } from './useTopicAcceptedAnswer';
 import { createReplySearchCache } from './model/replySearch';
-import { createReplyListProjector, imagePreviewDescriptorsForReplies } from './model/replyListModel';
+import {
+  createReplyListProjector,
+  imagePreviewDescriptorsForReplies,
+  topicListItemSpacing,
+  type TopicReplyListItem
+} from './model/replyListModel';
+import type { CompiledForumContentRow, ForumContentPart } from '@/domain/forum/topicContentSplit';
+import { contentBoundaryForContinuation } from './rendering/htmlStyles';
 import {
   terminalImagePairs,
   projectTopicListItems,
   topicListCompiledRow,
   topicListContentScope,
+  topicListItemKey,
+  topicListItemType,
   type TopicListItem
 } from './model/topicListModel';
 import {
@@ -28,6 +37,70 @@ import {
   useTopicSplitDisclosureStore,
   topicSemanticRowVisible
 } from './rendering/TopicSplitDisclosure';
+
+export const TOPIC_LIST_ROW_PROPS = {
+  keyExtractor: topicListItemKey,
+  getItemType: topicListItemType,
+  maintainVisibleContentPosition: {
+    shouldAnchorItem: (item: TopicListItem) =>
+      item.type !== 'topicHeader' && item.type !== 'replyControls' && item.type !== 'replyWindowStart'
+  }
+};
+
+function terminalReportId(row: CompiledForumContentRow) {
+  return row.type === 'terminalReportHeader'
+    ? row.semanticId
+    : row.ancestorFrames.find((frame) => frame.kind === 'terminalTab')?.reportSemanticId;
+}
+
+function continuesSameLogicalContentGroup(leading: CompiledForumContentRow, trailing: CompiledForumContentRow) {
+  const reportId = terminalReportId(leading);
+  if (reportId && reportId === terminalReportId(trailing)) return true;
+
+  let ancestorParts: Map<string, ForumContentPart> | undefined;
+  for (const frame of trailing.ancestorFrames) {
+    ancestorParts ??= new Map();
+    ancestorParts.set(frame.semanticId, frame.part);
+  }
+  const continues = ({ semanticId, part }: Pick<CompiledForumContentRow, 'semanticId' | 'part'>) => {
+    if (!contentBoundaryForContinuation(part).trimTrailing) return false;
+    const next = ancestorParts?.get(semanticId) ?? (semanticId === trailing.semanticId ? trailing.part : undefined);
+    return next !== undefined && contentBoundaryForContinuation(next).trimLeading;
+  };
+  return continues(leading) || leading.ancestorFrames.some(continues);
+}
+
+export function rowPresentationPart(row: CompiledForumContentRow) {
+  return row.ancestorFrames[0]?.part || row.part;
+}
+
+function isOpeningItem(item: TopicListItem): item is Exclude<TopicListItem, TopicReplyListItem> {
+  return item.type.startsWith('topic');
+}
+
+export function topicSeparatorHeight(leading: TopicListItem, trailing?: TopicListItem) {
+  if (!trailing || leading.type === 'topicHeader' || trailing.type === 'topicHeader') return 0;
+  if (trailing.type === 'topicQuoteContent' && topicListContentScope(leading) === topicListContentScope(trailing))
+    return 0;
+  const article =
+    leading.type === 'topicContent' &&
+    trailing.type === 'topicContent' &&
+    leading.content.type !== 'poll' &&
+    trailing.content.type !== 'poll';
+  const spacing = article
+    ? 0
+    : isOpeningItem(leading) || isOpeningItem(trailing)
+      ? 10
+      : topicListItemSpacing(leading, trailing);
+  const left = topicListCompiledRow(leading);
+  const right = topicListCompiledRow(trailing);
+  if (!left || !right) return spacing;
+  // Continuation can only remove space. Two independent tables are the sole exception.
+  const tables = left.type === 'table' && right.type === 'table';
+  if (!spacing && !tables) return 0;
+  if (topicListContentScope(leading) !== topicListContentScope(trailing)) return spacing;
+  return continuesSameLogicalContentGroup(left, right) ? 0 : tables ? 12 : spacing;
+}
 
 type Visibility = Parameters<typeof topicSemanticRowVisible>[2];
 
@@ -139,7 +212,6 @@ export function useTopicListRows({
   active,
   mediaSessionIdentity,
   nodeSeekUserId,
-  canShowReplies,
   topicPostludeVisible,
   fontScale,
   highlightColor
@@ -151,12 +223,15 @@ export function useTopicListRows({
   active: boolean;
   mediaSessionIdentity: string;
   nodeSeekUserId: number | null;
-  canShowReplies: boolean;
   topicPostludeVisible: boolean;
   fontScale: number;
   highlightColor: string;
 }) {
-  const { selectedTopic, debouncedCommentQuery: replyHighlightQuery, replyFilter } = state;
+  const {
+    selectedTopic,
+    debouncedCommentQuery: replyHighlightQuery,
+    filters: { replyFilter }
+  } = state;
   const {
     topicReplies: sourceReplies,
     loadedQuotedReplies,
@@ -213,7 +288,8 @@ export function useTopicListRows({
     () => topicOpeningListItems.find((row) => row.type === 'topicContent' && row.content.type === 'content')?.key,
     [topicOpeningListItems]
   );
-  const showReplies = canShowReplies && !showsAccessNotice;
+  // A background refetch leaves the displayed detail and its native viewport intact.
+  const showReplies = !!topic && !showsAccessNotice;
   const searchCache = useMemo(
     () => (active ? createReplySearchCache() : undefined),
     // Discard the index immediately on an account or topic change.
@@ -308,11 +384,20 @@ export function useTopicListRows({
       openingProjection.items.length ? openingProjection.items.concat(replyProjection.items) : replyProjection.items,
     [openingProjection, replyProjection]
   );
+  // Neighbours are determined after applying disclosure and tab visibility.
+  const quoteBoundary = useCallback(
+    (instanceKey: string, index: number) => {
+      const same = (row?: TopicListItem) => row?.type === 'topicQuoteContent' && row.instanceKey === instanceKey;
+      return { first: !same(openingProjection.items[index - 1]), last: !same(openingProjection.items[index + 1]) };
+    },
+    [openingProjection]
+  );
   const openingMedia = openingProjection.mediaPlanStats;
   const replyMedia = replyProjection.mediaPlanStats;
   return {
     topicListItems,
-    visibleOpeningItems: openingProjection.items,
+    showReplies,
+    quoteBoundary,
     showOpening,
     firstArticleBodyKey,
     topicSelectionItems: openingProjection.selectionItems,

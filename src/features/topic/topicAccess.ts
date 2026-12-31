@@ -42,17 +42,15 @@ export function useTopicAccess(input: TopicAccess) {
   const { source } = topic;
   const access = readGateway.getReadPlans(source, 'topic', 'replies', 'reply');
   const key = topicKey(topic);
-  const visit = useScopedVisit(
-    focused
-      ? JSON.stringify([
-          key,
-          access.topic.sessionEpoch,
-          input.routeKey,
-          topic.privateMessageScope,
-          source === 'linuxdo' && input.linuxDoIdentityKey
-        ])
-      : null
-  );
+  const scope = JSON.stringify([
+    key,
+    access.topic.sessionEpoch,
+    input.routeKey,
+    topic.isPrivateMessage,
+    topic.privateMessageScope,
+    source === 'linuxdo' && input.linuxDoIdentityKey
+  ]);
+  const visit = useScopedVisit(focused ? scope : null);
   const owns = () =>
     visit.isCurrent() && readGateway.getReadPlan(source, 'topic').sessionEpoch === access.topic.sessionEpoch;
   function permits(plan: ForumReadPlan) {
@@ -73,6 +71,6 @@ export function useTopicAccess(input: TopicAccess) {
     if (action?.type === 'verify') void verify(action.source, action.message, recovery);
     else if (!silent) input.notify(info.message);
   }
-  return { input, topic, key, access, owns, permits, failure, verify };
+  return { input, topic, key, scope, access, owns, permits, failure, verify };
 }
 export type Visit = ReturnType<typeof useTopicAccess>;

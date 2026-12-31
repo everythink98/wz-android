@@ -32,7 +32,6 @@ import com.bumptech.glide.load.model.GlideUrl
 import com.bumptech.glide.load.model.Headers
 import expo.modules.image.okhttp.GlideUrlWrapper
 import expo.modules.image.okhttp.GlideUrlWithCustomCacheKey
-import expo.modules.video.ReadNetworkVideoClientRegistry
 import okhttp3.Cache
 import okhttp3.Call
 import okhttp3.Callback
@@ -2100,7 +2099,7 @@ class NetworkProxyRuntimeTest {
   @Test
   fun aHealthyVideoRuntimeSurvivesRecoveryUntilItsLastOwnerReleasesIt() {
     val expectedGeneration = NetworkProxyRuntime.currentReadNetworkGeneration()
-    val leasedClient = ReadNetworkVideoClientRegistry.clientForGeneration(expectedGeneration.toString())
+    val leasedClient = NetworkProxyRuntime.mediaClientForGeneration(expectedGeneration)
     assertNotNull(leasedClient)
     val started = CountDownLatch(1)
     val release = CountDownLatch(1)
@@ -2131,11 +2130,11 @@ class NetworkProxyRuntimeTest {
       assertSame(
         "the retained player generation must still resolve its exact client after publication",
         leasedClient,
-        ReadNetworkVideoClientRegistry.clientForGeneration(expectedGeneration.toString())
+        NetworkProxyRuntime.mediaClientForGeneration(expectedGeneration)
       )
       assertNotSame(
         leasedClient,
-        ReadNetworkVideoClientRegistry.clientForGeneration(recovery.generation.toString())
+        NetworkProxyRuntime.mediaClientForGeneration(recovery.generation)
       )
       assertFalse(videoCall.isCanceled())
       assertEquals(0, recovery.canceledQueued)
@@ -2145,12 +2144,12 @@ class NetworkProxyRuntimeTest {
       assertTrue(NetworkProxyRuntime.releaseReadNetworkGeneration(expectedGeneration))
       leases--
       assertFalse("another player still owns the runtime", oldDispatcher.executorService.awaitTermination(1, TimeUnit.SECONDS))
-      assertSame(leasedClient, ReadNetworkVideoClientRegistry.clientForGeneration(expectedGeneration.toString()))
+      assertSame(leasedClient, NetworkProxyRuntime.mediaClientForGeneration(expectedGeneration))
 
       assertTrue(NetworkProxyRuntime.releaseReadNetworkGeneration(expectedGeneration))
       leases--
       awaitRuntimeRetirement(oldDispatcher, "the old runtime retires after its last player is released")
-      assertNull(ReadNetworkVideoClientRegistry.clientForGeneration(expectedGeneration.toString()))
+      assertNull(NetworkProxyRuntime.mediaClientForGeneration(expectedGeneration))
     } finally {
       release.countDown()
       videoCall.cancel()

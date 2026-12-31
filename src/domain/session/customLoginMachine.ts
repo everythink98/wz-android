@@ -97,21 +97,15 @@ type UncertainReceipt = {
 type LoginSubmissionReceipt =
   DiscourseSessionReceipt | OtpRedirectedReceipt | CredentialSubmitReceipt | RejectedReceipt | UncertainReceipt;
 
-type LoginOutcomeKind =
-  | 'confirmed-login'
-  | 'confirmed-switch'
-  | 'confirmed-reauth'
-  | 'still-previous-account'
-  | 'ambiguous-baseline-account'
-  | 'still-logged-out'
-  | 'unconfirmed';
-
-type LoginOutcomeEvaluation = {
-  kind: LoginOutcomeKind;
-  confirmed: boolean;
-  actualUser?: UserIdentity;
-  reason?: string;
-};
+type LoginOutcomeEvaluation =
+  | { kind: 'confirmed-login' | 'confirmed-switch' | 'confirmed-reauth'; confirmed: true; actualUser: UserIdentity }
+  | {
+      kind: 'still-previous-account' | 'choose-current-account' | 'ambiguous-baseline-account';
+      confirmed: false;
+      actualUser: UserIdentity;
+    }
+  | { kind: 'still-logged-out'; confirmed: false; actualUser?: never }
+  | { kind: 'unconfirmed'; confirmed: false; actualUser?: UserIdentity; reason: string };
 
 type NodeSeekSecondFactorChallenge = {
   site: 'nodeseek';
@@ -471,38 +465,33 @@ function matchesDiscourseSessionReceipt(receipt: DiscourseSessionReceipt, actual
   return actualId === receiptUserId || actualId.toLowerCase() === receiptUsername;
 }
 
-function matchesCredentialSubmitReceipt(receipt: CredentialSubmitReceipt, actualUser: UserIdentity) {
-  if (receipt.site !== actualUser.source) return false;
-  const receiptUserId = trimNonEmpty(receipt.userId);
-  const receiptUsername = trimNonEmpty(receipt.username);
-  if (receiptUserId || receiptUsername) {
-    if (receiptUserId && receiptUserId !== actualUser.id.trim()) return false;
-    if (receiptUsername && receiptUsername.toLowerCase() !== actualUser.username.trim().toLowerCase()) return false;
-    return true;
-  }
-  const entered = trimNonEmpty(receipt.enteredAccount)?.toLowerCase();
-  if (!entered) return false;
-  return entered === actualUser.id.trim().toLowerCase() || entered === actualUser.username.trim().toLowerCase();
-}
-
-function matchesTargetIdentityReceipt(
+function loginTarget(
   receipt: LoginSubmissionReceipt | null | undefined,
   actualUser: UserIdentity
-): boolean {
-  if (!receipt) return false;
-  if (receipt.kind === 'discourse-session') {
-    return matchesDiscourseSessionReceipt(receipt, actualUser);
+): 'matches' | 'conflicts' | 'unidentified' | 'unverified' {
+  if (receipt?.kind === 'discourse-session') {
+    return matchesDiscourseSessionReceipt(receipt, actualUser) ? 'matches' : 'conflicts';
   }
-  if (receipt.kind === 'credential-submit') {
-    return matchesCredentialSubmitReceipt(receipt, actualUser);
+  if (receipt?.kind !== 'credential-submit') return 'unverified';
+  const id = trimNonEmpty(receipt.userId);
+  const name = trimNonEmpty(receipt.username)?.toLowerCase();
+  if (id || name) {
+    if ((id && id !== actualUser.id) || (name && name !== actualUser.username.toLowerCase())) return 'conflicts';
+    return 'matches';
   }
-  return false;
+  const entered = trimNonEmpty(receipt.enteredAccount)?.toLowerCase();
+  // A NodeSeek email address cannot identify the account shown on the forum.
+  if (receipt.site === 'nodeseek' && (!entered || isLoginEmail(entered))) return 'unidentified';
+  return entered === actualUser.id.toLowerCase() || entered === actualUser.username.toLowerCase()
+    ? 'matches'
+    : 'unverified';
 }
 
 export function evaluateLoginOutcome(
   baseline: InitialAuthBaseline | null | undefined,
   receipt: LoginSubmissionReceipt | null | undefined,
-  reconciled: AccountReconcileResult
+  reconciled: AccountReconcileResult,
+  approvedUserId?: string
 ): LoginOutcomeEvaluation {
   function unconfirmed(reason: string): LoginOutcomeEvaluation {
     return { kind: 'unconfirmed', confirmed: false, reason };
@@ -513,7 +502,8 @@ export function evaluateLoginOutcome(
 
   // Explicitly ignore reconciled.status === 'same' | 'changed' and evaluate directly against session.currentUser.
   const session = reconciled.session;
-  if (baseline && session.site !== baseline.site) return unconfirmed('site-mismatch');
+  if ((baseline && session.site !== baseline.site) || (receipt && session.site !== receipt.site))
+    return unconfirmed('site-mismatch');
 
   const actualUser = session.status === 'logged-in' ? validUserForSite(session.site, session.currentUser) : undefined;
   if (session.status !== 'logged-in' || !actualUser) {
@@ -523,15 +513,13 @@ export function evaluateLoginOutcome(
     };
   }
 
-  const hasReceiptIdentity =
-    receipt?.kind === 'discourse-session' ||
-    (receipt?.kind === 'credential-submit' && Boolean(trimNonEmpty(receipt.userId) || trimNonEmpty(receipt.username)));
-  if (hasReceiptIdentity && !matchesTargetIdentityReceipt(receipt, actualUser)) {
+  const target = loginTarget(receipt, actualUser);
+  if (target === 'conflicts') {
     return {
       kind: 'unconfirmed',
       confirmed: false,
       actualUser,
-      reason: receipt.kind === 'discourse-session' ? 'discourse-session-mismatch' : 'credential-receipt-mismatch'
+      reason: receipt?.kind === 'discourse-session' ? 'discourse-session-mismatch' : 'credential-receipt-mismatch'
     };
   }
 
@@ -547,11 +535,19 @@ export function evaluateLoginOutcome(
     baseline?.status === 'logged-in' && baseline.identityTrust === 'confirmed'
       ? trimNonEmpty(baseline.userId)
       : undefined;
+  // Approval is for the account displayed at the time of the tap, never a later one.
+  if (approvedUserId && approvedUserId !== actualUser.id) {
+    return {
+      kind: target === 'unidentified' ? 'choose-current-account' : 'ambiguous-baseline-account',
+      confirmed: false,
+      actualUser
+    };
+  }
   if (confirmedPreviousId && actualUser.id !== confirmedPreviousId) {
     return { kind: 'confirmed-switch', confirmed: true, actualUser };
   }
 
-  if (matchesTargetIdentityReceipt(receipt, actualUser)) {
+  if (target === 'matches' || approvedUserId === actualUser.id) {
     return {
       kind: confirmedPreviousId ? 'confirmed-reauth' : 'confirmed-login',
       confirmed: true,
@@ -559,6 +555,7 @@ export function evaluateLoginOutcome(
     };
   }
 
+  if (target === 'unidentified') return { kind: 'choose-current-account', confirmed: false, actualUser };
   return {
     kind: confirmedPreviousId ? 'still-previous-account' : 'ambiguous-baseline-account',
     confirmed: false,
@@ -569,15 +566,20 @@ export function evaluateLoginOutcome(
 export function formatLoginOutcomeNotice(outcome: LoginOutcomeEvaluation): CustomLoginNotice | null {
   if (outcome.confirmed) return null;
   switch (outcome.kind) {
+    case 'choose-current-account':
+      return {
+        tone: 'warning',
+        message: `站点当前登录的是 @${outcome.actualUser.username}，无法确认是否对应提交的邮箱。请确认使用此账号，或重新登录。`
+      };
     case 'still-previous-account':
       return {
         tone: 'warning',
-        message: `当前登录账号仍为 ${outcome.actualUser ? `@${outcome.actualUser.username}` : '原账号'}，尚未确认切换到新账号，请检查后重试。`
+        message: `当前登录账号仍为 @${outcome.actualUser.username}，尚未确认切换到新账号，请检查后重试。`
       };
     case 'ambiguous-baseline-account':
       return {
         tone: 'warning',
-        message: `当前读取到的账号为 ${outcome.actualUser ? `@${outcome.actualUser.username}` : '未知账号'}。由于登录前基线未能核实，请确认这是你要使用的账号，或重新登录。`
+        message: `当前读取到的账号为 @${outcome.actualUser.username}。由于登录前基线未能核实，请确认这是你要使用的账号，或重新登录。`
       };
     case 'still-logged-out':
       return { tone: 'warning', message: '站点尚未确认登录状态，请检查凭据或重新完成验证后重试。' };
@@ -956,12 +958,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     (state.phase === 'custom_form' || state.phase === 'site_login_webview')
   ) {
     const attemptId = trimNonEmpty(event.attemptId);
-    if (
-      !attemptId ||
-      !state.lastReceipt ||
-      state.lastOutcome?.kind !== 'ambiguous-baseline-account' ||
-      !state.lastOutcome.actualUser
-    ) {
+    if (!attemptId || !state.lastReceipt || state.lastOutcome?.kind !== 'ambiguous-baseline-account') {
       return state;
     }
     const initialize =
@@ -1153,7 +1150,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         }
       } else if (event.type === 'stage2-require-email' && state.site === 'nodeseek') {
         return toEmailForm(state, {
-          enteredAccount: event.email ?? state.enteredAccount,
+          enteredAccount: event.email ?? '',
           notice: { tone: 'info', message: 'NodeSeek 需要邮箱验证，请使用绑定的邮箱继续登录。' }
         });
       }
@@ -1458,6 +1455,10 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       if (event.type === 'retry-confirmation') {
         return {
           ...verificationFields(state),
+          ...(state.lastOutcome?.kind === 'choose-current-account' && {
+            approvedUserId: state.lastOutcome.actualUser.id,
+            lastOutcome: null
+          }),
           ...(state.retryPhase === 'session_init' ? { phase: 'session_init' } : { phase: 'verifying' }),
           notice: null
         };
@@ -1479,16 +1480,13 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
           notice: { tone: 'warning', message: event.reopenError }
         };
       }
-      let outcome = evaluateLoginOutcome(state.baseline, state.pendingReceipt, event.reconciled);
-      if (
-        state.approvedUserId &&
-        outcome.actualUser &&
-        (outcome.confirmed || outcome.kind === 'ambiguous-baseline-account')
-      ) {
-        const confirmed = outcome.actualUser.id === state.approvedUserId;
-        outcome = { ...outcome, confirmed, kind: confirmed ? 'confirmed-login' : 'ambiguous-baseline-account' };
-      }
-      if (outcome.confirmed && outcome.actualUser) {
+      const outcome = evaluateLoginOutcome(
+        state.baseline,
+        state.pendingReceipt,
+        event.reconciled,
+        state.approvedUserId
+      );
+      if (outcome.confirmed) {
         return {
           ...baseFields(state),
           phase: 'confirmed',
@@ -1500,7 +1498,11 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         };
       }
       const notice = formatLoginOutcomeNotice(outcome);
-      if (event.reconciled.status === 'unknown' || event.reconciled.status === 'stale') {
+      if (
+        outcome.kind === 'choose-current-account' ||
+        event.reconciled.status === 'unknown' ||
+        event.reconciled.status === 'stale'
+      ) {
         if (
           !state.verificationChallengeHandled &&
           event.reconciled.status === 'unknown' &&

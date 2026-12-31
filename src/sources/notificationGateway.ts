@@ -1,6 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { replyAccepted } from '@/domain/forum/replyReceipt';
 import { forumSessionFailure, linuxDoRecheck, reportForumSessionFailure } from './sessionFailure';
+import { captureReadRoute, type ReadSessionDependencies } from './readSession';
 import {
   accountUserIdentityKey,
   confirmedAccountIdentityKey,
@@ -42,6 +43,8 @@ import { notificationAdapters } from './notificationAdapters';
 import type { NormalizedReplyImageAsset } from './imageUpload';
 import type { YaohuoImageBed } from '@/sources/yaohuo/imageUpload';
 import {
+  RequestCanceledError,
+  withAbortableTimeout,
   withRequestBeforeSend,
   type Fetcher,
   type RequestDispatchState,
@@ -183,6 +186,7 @@ function finishNotificationFailure(trace: DiagnosticTrace, source: NotificationS
 
 export function createNotificationGateway({
   adapters = notificationAdapters,
+  getReadRouteSignal,
   onSessionExpired,
   privateAccessAllowed,
   privateWriteAllowed,
@@ -192,6 +196,7 @@ export function createNotificationGateway({
   sourceAllowed
 }: {
   adapters?: Record<NotificationSource, NotificationAdapter>;
+  getReadRouteSignal?: ReadSessionDependencies['getReadRouteSignal'];
   onSessionExpired: (source: NotificationSource, requestSessionEpoch: number) => void;
   privateAccessAllowed: NotificationPrivateAccessAllowed;
   privateWriteAllowed: NotificationPrivateAccessAllowed;
@@ -216,11 +221,13 @@ export function createNotificationGateway({
     const receiptDispatch = receiptMethod && 'dispatchState' in request ? request.dispatchState : undefined;
     const trace = beginDiagnosticTrace('source', operation, { source, parentTraceId: parentTrace?.traceId });
     const read = notificationAccess[operation] === 'read';
+    const route = read && getReadRouteSignal ? captureReadRoute(getReadRouteSignal) : undefined;
     const requestEpoch = read ? (expectedSessionEpoch ?? requestSessionEpoch(source)) : expectedSessionEpoch;
     const accessAllowed = read ? privateAccessAllowed : privateWriteAllowed;
     let identityKey = expectedIdentityKey;
     const accessError = () => {
       assertNotAborted(signal);
+      if (route?.signal?.aborted) return new RequestCanceledError();
       if (!sourceAllowed(source))
         return Object.assign(new Error('内容源已停用'), { reason: 'source-disabled', source });
       if (requestSessionEpoch(source) !== requestEpoch || (identityKey && !accessAllowed(source, identityKey)))
@@ -247,7 +254,7 @@ export function createNotificationGateway({
           return await authenticatedTransport(input, init);
         } catch (error) {
           if (forumSessionFailure(error) !== 'http-401' || accessError()) throw error;
-          if (await accountRecheck.canResume(init?.method, init?.signal ?? signal)) {
+          if (await accountRecheck.canResume(init?.method, init?.signal ?? signal, route?.signal)) {
             assertCurrent();
             return authenticatedTransport(input, init);
           }
@@ -259,6 +266,8 @@ export function createNotificationGateway({
         withRequestBeforeSend(source === 'linuxdo' ? linuxDoTransport : authenticatedTransport, assertCurrent)
       );
       const fetcher: Fetcher = async (input, init) => {
+        const ready = route?.bindRoute();
+        if (ready) await withAbortableTimeout(ready, { signal: init?.signal ?? signal });
         const response = await transport(input, init);
         // Keep the original delivery receipt even when the session closes while the write is in flight.
         if (!receiptDispatch?.mayHaveSent || init?.method !== receiptMethod) assertCurrent();
