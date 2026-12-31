@@ -6,33 +6,27 @@
 </p>
 
 <p align="center">
-  <strong>阅坛</strong> · 本地优先的 Android 论坛客户端<br>
-  跨站搜帖，分站提醒，收藏留在本机。
+  <strong>阅坛</strong> · Android 多论坛客户端<br>
+  跨站搜帖，分站提醒，本机收藏
 </p>
 
 <p align="center">
-  <a href="https://github.com/everythink98/wz-android/releases/latest/download/app-arm64-v8a-release.apk"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cta-download-dark.svg">
-    <img src="docs/assets/cta-download-light.svg" width="158" alt="下载最新版 APK">
-  </picture></a>&nbsp;&nbsp;<a href="https://github.com/everythink98/wz-android/releases"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cta-releases-dark.svg">
-    <img src="docs/assets/cta-releases-light.svg" width="108" alt="全部版本">
-  </picture></a>
+  <a href="https://github.com/everythink98/wz-android/releases/latest/download/app-arm64-v8a-release.apk"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/cta-download-dark.svg"><img src="docs/assets/cta-download-light.svg" width="124" alt="下载最新版 APK"></picture></a>&nbsp;&nbsp;<a href="https://github.com/everythink98/wz-android/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/cta-releases-dark.svg"><img src="docs/assets/cta-releases-light.svg" width="98" alt="全部版本"></picture></a>
   <br>
-  <sub>Android 10+ · arm64-v8a &nbsp;·&nbsp; <a href="#四站对照">四站对照</a> &nbsp;·&nbsp; <a href="docs/privacy.md">隐私说明</a></sub>
+  <sub>Android 10+ · arm64-v8a · <a href="#四站对照">四站对照</a> · <a href="docs/privacy.md">隐私</a></sub>
 </p>
 
-## DoH + ECH 与请求指纹
+## DoH 与请求指纹
 
 <picture>
   <source media="(max-width: 560px)" srcset="docs/assets/network-small.png">
   <img src="docs/assets/network.png" width="100%" alt="DoH + ECH 一键优选。用示例数据对照四站当前线路与加密组合的响应时间。">
 </picture>
 
-**换了网络，先看看哪条线路更快。** 在「我的 → 网络设置 → DoH + ECH」点「一键优选」，对比四站的响应时间和 HTTP 状态。只有复测时四站都能连通的组合才会入选。当前线路更好时，阅坛会建议保留。点「应用」才会切换。
+**换了网络，哪条线路更快？** 在「我的 → 网络设置 → DoH + ECH」点「一键优选」，对比四站的响应时间和 HTTP 状态。只有复测时四站都能连通的组合才会入选。当前线路更好时，阅坛会建议保留。点「应用」才会切换。
 
 <details>
-<summary><strong>如何选择服务、判断结果和使用代理</strong></summary>
+<summary><strong>服务选择、测速结果与代理</strong></summary>
 
 - **域名解析**　DoH 通过 HTTPS 加密查询。网站支持时，阅坛会尝试用 ECH 隐藏握手中的域名。两项可以使用同一家服务，也可以分别选用内置或自定义服务。
 - **怎么看结果**　「测试当前网络」可单独检查四站。优选表格显示收到响应头的耗时，下方另列查询成功次数和耗时中位数。401 或 403 也算可达，阅读时可能还要登录或验证。
@@ -103,7 +97,7 @@
 
 ## 安装与隐私
 
-阅坛没有自建后端和云端账号。各站分别管理会话、验证和缓存。浏览、搜索、上传及更新会按功能访问原站或第三方服务。[本机资料](docs/privacy.md#本机资料)　·　[第三方服务与隐私](docs/privacy.md)
+阅坛采用本地优先的设计，没有自建后端和云端账号。各站分别管理会话、验证和缓存。浏览、搜索、上传及更新会按功能访问原站或第三方服务。[本机资料](docs/privacy.md#本机资料)　·　[第三方服务与隐私](docs/privacy.md)
 
 <details>
 <summary><strong>安装要求与更新校验</strong></summary>

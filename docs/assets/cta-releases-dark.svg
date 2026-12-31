@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="108" height="44" viewBox="0 0 108 44" role="img" aria-label="全部版本">
+<svg xmlns="http://www.w3.org/2000/svg" width="98" height="44" viewBox="0 0 98 44" role="img" aria-label="全部版本">
   <title>全部版本</title>
-  <rect x=".5" y=".5" width="107" height="43" rx="10.5" fill="#112734" stroke="#526875"/>
-  <text x="45" y="27.5" fill="#FFF1D8" font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="15" font-weight="600" text-anchor="middle">全部版本</text>
-  <path d="M84 17h9v9m0-9L83 27" fill="none" stroke="#FFF1D8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x=".5" y=".5" width="97" height="43" rx="10.5" fill="#112734" stroke="#526875"/>
+  <text x="40" y="27.5" fill="#FFF1D8" font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="15" font-weight="600" text-anchor="middle">全部版本</text>
+  <path transform="translate(-10)" d="M84 17h9v9m0-9L83 27" fill="none" stroke="#FFF1D8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

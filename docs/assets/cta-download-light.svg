@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="158" height="44" viewBox="0 0 158 44" role="img" aria-label="下载最新版 APK">
+<svg xmlns="http://www.w3.org/2000/svg" width="124" height="44" viewBox="0 0 124 44" role="img" aria-label="下载最新版 APK">
   <title>下载最新版 APK</title>
-  <rect width="158" height="44" rx="11" fill="#153A44"/>
-  <path d="M24 13v11m-4.5-4.5L24 24l4.5-4.5M16 25v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="92" y="27.5" fill="#FFFFFF" font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="15" font-weight="600" text-anchor="middle">下载最新版 APK</text>
+  <rect width="124" height="44" rx="11" fill="#153A44"/>
+  <path transform="translate(-4)" d="M24 13v11m-4.5-4.5L24 24l4.5-4.5M16 25v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="74" y="27.5" fill="#FFFFFF" font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="15" font-weight="600" text-anchor="middle">下载 APK</text>
 </svg>
