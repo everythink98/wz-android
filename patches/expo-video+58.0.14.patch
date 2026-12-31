@@ -1,26 +1,3 @@
-diff --git a/node_modules/expo-video/android/build.gradle b/node_modules/expo-video/android/build.gradle
-index dcbcd7a..02a77d1 100644
---- a/node_modules/expo-video/android/build.gradle
-+++ b/node_modules/expo-video/android/build.gradle
-@@ -11,10 +11,18 @@ android {
-   defaultConfig {
-     versionCode 1
-     versionName '58.0.14'
-+    testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
-   }
-+  def playbackTests = new File(rootProject.projectDir.parentFile, 'tests/androidTest/expo-video')
-+  sourceSets.getByName('androidTest').java.srcDir(new File(playbackTests, 'java'))
-+  sourceSets.getByName('androidTest').manifest.srcFile(new File(playbackTests, 'AndroidManifest.xml'))
-+  packaging { jniLibs.pickFirsts += ['**/libc++_shared.so', '**/libfbjni.so'] }
- }
- 
- dependencies {
-+  androidTestImplementation 'androidx.test.ext:junit:1.3.0'
-+  androidTestImplementation 'androidx.test:runner:1.7.0'
-+  androidTestImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
-   implementation 'com.facebook.react:react-android'
- 
-   // Remember to keep this in sync with the version in `expo-audio`
 diff --git a/node_modules/expo-video/android/src/main/AndroidManifest.xml b/node_modules/expo-video/android/src/main/AndroidManifest.xml
 index bc475ac..91fcd41 100644
 --- a/node_modules/expo-video/android/src/main/AndroidManifest.xml
@@ -35,7 +12,7 @@ index bc475ac..91fcd41 100644
    </application>
  </manifest>
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
-index d37251b5..7764d5c4 100644
+index d37251b..6bb6463 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
 @@ -6,14 +6,20 @@ import android.content.res.Configuration
@@ -117,7 +94,7 @@ index d37251b5..7764d5c4 100644
        )
        orientationHelper?.startOrientationEventListener()
 -    } catch (e: CodedException) {
-+      setContentView(R.layout.fullscreen_player_activity)
++      setContentView(PlayerViewLayouts.current.fullscreen)
 +      mContentView = findViewById(R.id.enclosing_layout)
 +      playerView = findViewById(R.id.player_view)
 +      playerView.setKeepContentOnPlayerReset(true)
@@ -416,34 +393,15 @@ index d37251b5..7764d5c4 100644
 +  }
 +}
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt
-index 235844e..f14dab3 100644
+index 235844e..e369938 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt
-@@ -1,8 +1,17 @@
- package expo.modules.video
- 
- import android.graphics.Color
-+import android.view.View
- import androidx.media3.ui.DefaultTimeBar
- import androidx.media3.ui.PlayerView
-+import androidx.media3.ui.R as Media3R
-+
-+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-+internal fun PlayerView.applyReaderControls(fullscreen: Boolean) {
-+  val button = findViewById<View>(Media3R.id.exo_play_pause) ?: return
-+  val padding = ((if (fullscreen) 4 else 8) * resources.displayMetrics.density).toInt()
-+  button.setPadding(padding, padding, padding, padding)
-+}
- 
- @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
- internal fun PlayerView.applyRequiresLinearPlayback(requireLinearPlayback: Boolean) {
-@@ -35,6 +44,20 @@ internal fun PlayerView.setFullscreenButtonVisibility(visible: Boolean) {
+@@ -35,6 +35,19 @@ internal fun PlayerView.setFullscreenButtonVisibility(visible: Boolean) {
    }
  }
  
 +@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 +internal fun PlayerView.syncFullscreenButtonState(isFullscreen: Boolean) {
-+  applyReaderControls(isFullscreen)
 +  val fullscreenButton = findViewById<android.widget.ImageButton>(androidx.media3.ui.R.id.exo_fullscreen) ?: return
 +  fullscreenButton.setImageResource(
 +    if (isFullscreen) androidx.media3.ui.R.drawable.exo_icon_fullscreen_exit
@@ -458,15 +416,37 @@ index 235844e..f14dab3 100644
  @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
  internal fun PlayerView.setSettingsButtonVisibility(visible: Boolean) {
    val settingsButton = findViewById<android.widget.ImageButton>(androidx.media3.ui.R.id.exo_settings)
-@@ -57,7 +80,7 @@ internal fun PlayerView.setPlayPauseButtonVisibility(visible: Boolean) {
+@@ -57,7 +70,7 @@ internal fun PlayerView.setPlayPauseButtonVisibility(visible: Boolean) {
  
  @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
  internal fun PlayerView.setBottomBarVisibility(visible: Boolean) {
 -  val bottomBar = findViewById<android.view.ViewGroup>(androidx.media3.ui.R.id.exo_bottom_bar)
-+  val bottomBar = findViewById<android.view.ViewGroup>(R.id.wz_video_actions)
++  val bottomBar = findViewById<android.view.ViewGroup>(PlayerViewLayouts.current.bottomBar)
    bottomBar?.visibility = if (visible) {
      android.view.View.VISIBLE
    } else {
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewLayouts.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewLayouts.kt
+new file mode 100644
+index 0000000..5d05dc3
+--- /dev/null
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewLayouts.kt
+@@ -0,0 +1,16 @@
++package expo.modules.video
++
++import androidx.annotation.IdRes
++import androidx.annotation.LayoutRes
++
++/** Install before creating video views. Fullscreen layouts retain the player_view and enclosing_layout IDs. */
++class PlayerViewLayouts(
++  @LayoutRes val texture: Int = R.layout.texture_player_view,
++  @LayoutRes val surface: Int = R.layout.surface_player_view,
++  @LayoutRes val fullscreen: Int = R.layout.fullscreen_player_activity,
++  @IdRes val bottomBar: Int = androidx.media3.ui.R.id.exo_bottom_bar
++) {
++  companion object {
++    @Volatile var current = PlayerViewLayouts()
++  }
++}
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoCache.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoCache.kt
 index a648bc0..0b94e78 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoCache.kt
@@ -502,7 +482,7 @@ index c271134..6fe7439 100644
    )
    Prop("player") { view: T, player: VideoPlayer? ->
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt
-index bc00806..8c99f97 100644
+index bc00806..a402888 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt
 @@ -10,7 +10,6 @@ import android.view.LayoutInflater
@@ -513,7 +493,7 @@ index bc00806..8c99f97 100644
  import androidx.media3.common.Tracks
  import androidx.media3.ui.PlayerView
  import com.facebook.react.bridge.ReactContext
-@@ -52,6 +51,7 @@
+@@ -52,6 +51,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
    val onFullscreenEnter by EventDispatcher<Unit>()
    val onFullscreenExit by EventDispatcher<Unit>()
    val onFirstFrameRender by EventDispatcher<Unit>()
@@ -547,16 +527,15 @@ index bc00806..8c99f97 100644
      }
  
    var useNativeControls: Boolean = true
-@@ -191,6 +189,8 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -191,6 +189,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
    }
  
    init {
-+    playerView.applyReaderControls(false)
 +    playerView.setKeepContentOnPlayerReset(true)
      VideoManager.registerVideoView(this)
      playerView.setFullscreenButtonClickListener { enterFullscreen() }
      // The prop `useNativeControls` prop is sometimes applied after the view is created, and sometimes there is a visible
-@@ -223,17 +223,25 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -223,17 +222,25 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
    }
  
    fun enterFullscreen() {
@@ -587,7 +566,7 @@ index bc00806..8c99f97 100644
        @Suppress("DEPRECATION")
        currentActivity.overridePendingTransition(0, 0)
      }
-@@ -245,11 +253,10 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -245,11 +252,10 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
      videoPlayer?.changeVideoView(this)
    }
  
@@ -602,7 +581,7 @@ index bc00806..8c99f97 100644
      onFullscreenExit(Unit)
      isInFullscreen = false
      pipParams = pipParams.copy(blocksAppFromEntering = false)
-@@ -300,6 +307,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -300,6 +306,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
      // while the new stream buffers — e.g. switching from a higher-resolution URL to a lower one.
      // See https://github.com/expo/expo/issues/44385
      if (player == videoPlayer && oldSource != null) {
@@ -610,7 +589,7 @@ index bc00806..8c99f97 100644
        shouldHideSurfaceView = true
        applySurfaceViewVisibility()
      }
-@@ -344,6 +352,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -344,6 +351,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
      // Code borrowed from:
      // https://github.com/facebook/react-native/blob/d19afc73f5048f81656d0b4424232ce6d69a6368/ReactAndroid/src/main/java/com/facebook/react/views/toolbar/ReactToolbar.java#L166
      // This fixes some layout issues with the exoplayer which caused the resizeMode to not work properly
@@ -618,7 +597,7 @@ index bc00806..8c99f97 100644
      post(mLayoutRunnable)
    }
  
-@@ -379,6 +388,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -379,6 +387,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
    }
  
    override fun onDetachedFromWindow() {
@@ -626,6 +605,18 @@ index bc00806..8c99f97 100644
      super.onDetachedFromWindow()
  
      // Clean up captioning change listener
+@@ -424,9 +433,9 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+ 
+   private fun getPlayerViewLayoutId(useTextureView: Boolean): Int {
+     return if (useTextureView) {
+-      R.layout.texture_player_view
++      PlayerViewLayouts.current.texture
+     } else {
+-      R.layout.surface_player_view
++      PlayerViewLayouts.current.surface
+     }
+   }
+ 
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CachePolicy.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CachePolicy.kt
 index 78550eb..fd0b7bd 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CachePolicy.kt
@@ -1505,84 +1496,6 @@ index 0000000..6910017
 +    return clients[generation]
 +  }
 +}
-diff --git a/node_modules/expo-video/android/src/main/res/drawable/wz_media_pause.xml b/node_modules/expo-video/android/src/main/res/drawable/wz_media_pause.xml
-new file mode 100644
-index 0000000..ca64e26
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/res/drawable/wz_media_pause.xml
-@@ -0,0 +1,4 @@
-+<vector xmlns:android="http://schemas.android.com/apk/res/android"
-+  android:width="28dp" android:height="28dp" android:viewportWidth="24" android:viewportHeight="24">
-+  <path android:fillColor="#FFFFFFFF" android:pathData="M6,5 H10 V19 H6 Z M14,5 H18 V19 H14 Z" />
-+</vector>
-diff --git a/node_modules/expo-video/android/src/main/res/drawable/wz_media_play.xml b/node_modules/expo-video/android/src/main/res/drawable/wz_media_play.xml
-new file mode 100644
-index 0000000..bf7f83f
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/res/drawable/wz_media_play.xml
-@@ -0,0 +1,4 @@
-+<vector xmlns:android="http://schemas.android.com/apk/res/android"
-+  android:width="28dp" android:height="28dp" android:viewportWidth="24" android:viewportHeight="24">
-+  <path android:fillColor="#FFFFFFFF" android:pathData="M8,5 L19,12 L8,19 Z" />
-+</vector>
-diff --git a/node_modules/expo-video/android/src/main/res/layout/fullscreen_player_activity.xml b/node_modules/expo-video/android/src/main/res/layout/fullscreen_player_activity.xml
-index f0d98a7..547932b 100644
---- a/node_modules/expo-video/android/src/main/res/layout/fullscreen_player_activity.xml
-+++ b/node_modules/expo-video/android/src/main/res/layout/fullscreen_player_activity.xml
-@@ -9,12 +9,18 @@
-   android:keepScreenOn="true"
-   tools:context=".FullscreenPlayerActivity">
- 
--  <androidx.media3.ui.PlayerView
-+  <expo.modules.video.ReaderPlayerView
-     android:id="@+id/player_view"
-     android:layout_width="match_parent"
-     android:layout_height="match_parent"
-     android:background="@android:color/black"
-     android:keepScreenOn="true"
-+    app:surface_type="texture_view"
-+    app:controller_layout_id="@layout/wz_video_controls"
-+    app:show_timeout="3000"
-+    app:play_icon="@drawable/wz_media_play"
-+    app:pause_icon="@drawable/wz_media_pause"
-+    app:show_buffering="when_playing"
-     app:use_controller="true" />
- 
- </FrameLayout>
-diff --git a/node_modules/expo-video/android/src/main/res/layout/surface_player_view.xml b/node_modules/expo-video/android/src/main/res/layout/surface_player_view.xml
-index 51a7571..ccc9ccb 100644
---- a/node_modules/expo-video/android/src/main/res/layout/surface_player_view.xml
-+++ b/node_modules/expo-video/android/src/main/res/layout/surface_player_view.xml
-@@ -1,7 +1,11 @@
- <?xml version="1.0" encoding="utf-8"?>
--<androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android"
-+<expo.modules.video.ReaderPlayerView xmlns:android="http://schemas.android.com/apk/res/android"
-   xmlns:app="http://schemas.android.com/apk/res-auto"
-   android:id="@+id/surface_player_view"
-   android:layout_width="match_parent"
-   android:layout_height="match_parent"
-+  app:controller_layout_id="@layout/wz_video_controls"
-+  app:show_timeout="3000"
-+  app:play_icon="@drawable/wz_media_play"
-+  app:pause_icon="@drawable/wz_media_pause"
-   app:surface_type="surface_view" />
-diff --git a/node_modules/expo-video/android/src/main/res/layout/texture_player_view.xml b/node_modules/expo-video/android/src/main/res/layout/texture_player_view.xml
-index d5199a9..b93bd40 100644
---- a/node_modules/expo-video/android/src/main/res/layout/texture_player_view.xml
-+++ b/node_modules/expo-video/android/src/main/res/layout/texture_player_view.xml
-@@ -1,7 +1,11 @@
- <?xml version="1.0" encoding="utf-8"?>
--<androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android"
-+<expo.modules.video.ReaderPlayerView xmlns:android="http://schemas.android.com/apk/res/android"
-   xmlns:app="http://schemas.android.com/apk/res-auto"
-   android:id="@+id/texture_player_view"
-   android:layout_width="match_parent"
-   android:layout_height="match_parent"
-+  app:controller_layout_id="@layout/wz_video_controls"
-+  app:show_timeout="3000"
-+  app:play_icon="@drawable/wz_media_play"
-+  app:pause_icon="@drawable/wz_media_pause"
-   app:surface_type="texture_view" />
 diff --git a/node_modules/expo-video/android/src/main/res/values/styles.xml b/node_modules/expo-video/android/src/main/res/values/styles.xml
 index aea6151..a80f686 100644
 --- a/node_modules/expo-video/android/src/main/res/values/styles.xml
@@ -1636,474 +1549,3 @@ index f2970f5..664aee3 100644
      /**
       * A callback to call after the mounted `VideoPlayer` has rendered the first frame into the `VideoView`.
       * This event can be used to hide any cover images that conceal the initial loading of the player.
-diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/ReaderVideoGestures.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/ReaderVideoGestures.kt
-new file mode 100644
-index 0000000..994d508
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/ReaderVideoGestures.kt
-@@ -0,0 +1,240 @@
-+package expo.modules.video
-+
-+import android.app.Activity
-+import android.content.Context
-+import android.graphics.Color
-+import android.graphics.Typeface
-+import android.graphics.drawable.GradientDrawable
-+import android.media.AudioManager
-+import android.os.SystemClock
-+import android.provider.Settings
-+import android.view.GestureDetector
-+import android.view.Gravity
-+import android.view.MotionEvent
-+import android.view.View
-+import android.view.ViewConfiguration
-+import android.widget.FrameLayout
-+import android.widget.TextView
-+import androidx.media3.common.PlaybackParameters
-+import androidx.media3.common.Player
-+import androidx.media3.common.util.Util
-+import androidx.media3.ui.DefaultTimeBar
-+import androidx.media3.ui.PlayerView
-+import androidx.media3.ui.TimeBar
-+import androidx.media3.ui.R as Media3R
-+import java.util.Formatter
-+import kotlin.math.abs
-+import kotlin.math.roundToInt
-+import kotlin.math.roundToLong
-+
-+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-+internal class ReaderVideoGestures(private val view: PlayerView, fullscreen: Boolean) {
-+  private sealed interface Gesture {
-+    data object Idle : Gesture
-+    class Press(val x: Float, val y: Float, val onBar: Boolean) : Gesture
-+    data object Scrubbing : Gesture
-+    class Seeking(val x: Float, val start: Long, val duration: Long, var target: Long = start) : Gesture
-+    class Boost(val previous: PlaybackParameters) : Gesture
-+    class Adjust(val y: Float, val start: Float, val level: VideoLevel) : Gesture
-+  }
-+
-+  private var gesture: Gesture = Gesture.Idle
-+  private val bar = view.findViewById<DefaultTimeBar>(Media3R.id.exo_progress)
-+  private val positionLabel = view.findViewById<TextView>(Media3R.id.exo_position)
-+  private val timeText = StringBuilder()
-+  private val timeFormatter = Formatter(timeText)
-+  private val slop = ViewConfiguration.get(view.context).scaledTouchSlop
-+  private val window = if (fullscreen) (view.context as? Activity)?.window else null
-+  private val hint = TextView(view.context).apply {
-+    val density = resources.displayMetrics.density
-+    val h = (12 * density).roundToInt()
-+    val v = (6 * density).roundToInt()
-+    setPadding(h, v, h, v)
-+    setTextColor(Color.WHITE)
-+    textSize = 14f
-+    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-+    fontFeatureSettings = "tnum"
-+    background = GradientDrawable().apply { setColor(0xCC101216.toInt()); cornerRadius = 8 * density }
-+    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-+    visibility = View.GONE
-+    view.addView(this, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-+      topMargin = if (fullscreen) h * 3 else v
-+    })
-+  }
-+
-+  private val taps = GestureDetector(view.context, object : GestureDetector.SimpleOnGestureListener() {
-+    override fun onDown(e: MotionEvent) = true
-+    override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-+      if (view.isAttachedToWindow && view.useController) view.performClick()
-+      return true
-+    }
-+    override fun onDoubleTap(e: MotionEvent) = true
-+    override fun onDoubleTapEvent(e: MotionEvent): Boolean {
-+      if (e.actionMasked == MotionEvent.ACTION_UP) {
-+        val player = view.player ?: return false
-+        Util.handlePlayPauseButtonAction(player, false)
-+        if (player.playWhenReady) view.hideController() else view.showController()
-+      }
-+      return true
-+    }
-+    override fun onLongPress(e: MotionEvent) {
-+      val player = view.player ?: return
-+      if (gesture !is Gesture.Press || !player.isPlaying ||
-+        !player.isCommandAvailable(Player.COMMAND_SET_SPEED_AND_PITCH) || player.playbackParameters.speed >= 2f) return
-+      gesture = Gesture.Boost(player.playbackParameters)
-+      view.parent?.requestDisallowInterceptTouchEvent(true)
-+      player.setPlaybackSpeed(2f)
-+      show(view.context.getString(R.string.wz_holding_speed))
-+    }
-+  })
-+
-+  init {
-+    bar.setOnTouchListener { _, event -> touch(event, onBar = true) }
-+    bar.addListener(object : TimeBar.OnScrubListener {
-+      override fun onScrubStart(timeBar: TimeBar, position: Long) = preview(position)
-+      override fun onScrubMove(timeBar: TimeBar, position: Long) = preview(position)
-+      override fun onScrubStop(timeBar: TimeBar, position: Long, canceled: Boolean) {
-+        hint.visibility = View.GONE
-+        if (canceled) {
-+          // Media3 leaves the scrub position on screen until its next progress tick.
-+          positionLabel.text = formatTime(view.player?.contentPosition ?: 0L)
-+          bar.requestLayout()
-+        }
-+      }
-+    })
-+  }
-+
-+  fun onPictureTouch(event: MotionEvent) = touch(event, onBar = false)
-+
-+  private fun touch(event: MotionEvent, onBar: Boolean): Boolean {
-+    when (event.actionMasked) {
-+      MotionEvent.ACTION_DOWN -> {
-+        if (onBar || gesture !== Gesture.Idle) cancel()
-+        gesture = Gesture.Press(event.x, event.y, onBar)
-+        if (!onBar) taps.onTouchEvent(event)
-+      }
-+      MotionEvent.ACTION_MOVE -> {
-+        val press = gesture as? Gesture.Press
-+        if (press != null) {
-+          val dx = abs(event.x - press.x)
-+          val dy = abs(event.y - press.y)
-+          if (maxOf(dx, dy) <= slop) return true
-+          cancelTaps()
-+          val player = view.player
-+          gesture = when {
-+            dy >= dx -> if (onBar || window == null) Gesture.Idle else {
-+              val level = fullscreenLevel(window, press.x < view.width / 2f)
-+              if (level == null) Gesture.Idle else Gesture.Adjust(press.y, level.read(), level)
-+            }
-+            player == null || !canSeek(player) -> Gesture.Idle
-+            onBar -> startBar(press, event)
-+            else -> Gesture.Seeking(press.x, player.currentPosition, player.duration)
-+          }
-+          if (gesture !== Gesture.Idle) view.parent?.requestDisallowInterceptTouchEvent(true)
-+        }
-+        when (val active = gesture) {
-+          Gesture.Scrubbing -> bar.onTouchEvent(event)
-+          is Gesture.Seeking -> {
-+            // Small clips span the width. Cap long clips for fine adjustments, leaving the bar for large jumps.
-+            val delta = (event.x - active.x) / view.width.coerceAtLeast(1) * minOf(active.duration, 90_000L)
-+            active.target = (active.start + delta.roundToLong()).coerceIn(0, active.duration)
-+            preview(active.target)
-+          }
-+          is Gesture.Adjust -> {
-+            val delta = (active.y - event.y) / view.height.coerceAtLeast(1)
-+            show(active.level.set((active.start + delta).coerceIn(0f, 1f)))
-+          }
-+          else -> Unit
-+        }
-+      }
-+      MotionEvent.ACTION_UP -> {
-+        when (val active = gesture) {
-+          is Gesture.Press -> if (active.onBar) {
-+            if (startBar(active, event) === Gesture.Scrubbing) bar.onTouchEvent(event)
-+          } else taps.onTouchEvent(event)
-+          Gesture.Scrubbing -> bar.onTouchEvent(event)
-+          is Gesture.Seeking -> view.player?.takeIf(::canSeek)?.seekTo(active.target)
-+          is Gesture.Boost -> cancelTaps()
-+          else -> Unit
-+        }
-+        finish()
-+      }
-+      MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> cancel()
-+    }
-+    return true
-+  }
-+
-+  private fun canSeek(player: Player) = bar.isEnabled && player.duration > 0 &&
-+    player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-+
-+  // DefaultTimeBar takes exclusive ownership on DOWN. Delay that until a tap or horizontal drag is confirmed.
-+  private fun startBar(press: Gesture.Press, event: MotionEvent): Gesture {
-+    val down = MotionEvent.obtain(event.downTime, event.eventTime, MotionEvent.ACTION_DOWN, press.x, press.y, 0)
-+    return try {
-+      if (bar.onTouchEvent(down)) Gesture.Scrubbing else Gesture.Idle
-+    } finally { down.recycle() }
-+  }
-+
-+  fun cancel() {
-+    cancelTaps()
-+    if (gesture === Gesture.Scrubbing) sendCancel(bar::onTouchEvent)
-+    finish()
-+  }
-+
-+  private fun cancelTaps() = sendCancel(taps::onTouchEvent)
-+
-+  private fun sendCancel(dispatch: (MotionEvent) -> Boolean) {
-+    val time = SystemClock.uptimeMillis()
-+    val event = MotionEvent.obtain(time, time, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
-+    try { dispatch(event) } finally { event.recycle() }
-+  }
-+
-+  private fun finish() {
-+    val active = gesture
-+    gesture = Gesture.Idle
-+    if (active is Gesture.Boost && view.player?.playbackParameters?.speed == 2f) {
-+      view.player?.playbackParameters = active.previous
-+    }
-+    if (active !== Gesture.Idle) view.parent?.requestDisallowInterceptTouchEvent(false)
-+    hint.visibility = View.GONE
-+  }
-+
-+  private fun formatTime(ms: Long) = Util.getStringForTime(timeText, timeFormatter, ms)
-+
-+  private fun preview(position: Long) {
-+    val duration = view.player?.duration ?: return
-+    show(formatTime(position) + " / " + formatTime(duration))
-+  }
-+
-+  private fun show(text: String) {
-+    if (hint.text != text) hint.text = text
-+    hint.visibility = View.VISIBLE
-+  }
-+}
-+
-+private class VideoLevel(val read: () -> Float, val set: (Float) -> String)
-+
-+private fun fullscreenLevel(window: android.view.Window, brightness: Boolean): VideoLevel? {
-+  val context = window.context
-+  if (brightness) {
-+    return VideoLevel(read = {
-+      window.attributes.screenBrightness.takeIf { it >= 0 } ?:
-+        Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f
-+    }, set = { value ->
-+      val level = value.coerceAtLeast(0.01f)
-+      window.attributes = window.attributes.apply { screenBrightness = level }
-+      context.getString(R.string.wz_brightness, (level * 100).roundToInt())
-+    })
-+  }
-+  val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
-+  val stream = AudioManager.STREAM_MUSIC
-+  val max = audio.getStreamMaxVolume(stream)
-+  if (audio.isVolumeFixed || max <= 0) return null
-+  return VideoLevel(read = { audio.getStreamVolume(stream).toFloat() / max }, set = { value ->
-+    val level = (value * max).roundToInt()
-+    if (audio.getStreamVolume(stream) != level) {
-+      try { audio.setStreamVolume(stream, level, 0) } catch (_: SecurityException) { /* Device policy owns volume. */ }
-+    }
-+    context.getString(R.string.wz_volume, (audio.getStreamVolume(stream) * 100f / max).roundToInt())
-+  })
-+}
-diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/ReaderPlayerView.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/ReaderPlayerView.kt
-new file mode 100644
-index 0000000..c510d1e
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/ReaderPlayerView.kt
-@@ -0,0 +1,117 @@
-+package expo.modules.video
-+
-+import android.content.Context
-+import android.util.AttributeSet
-+import android.view.MotionEvent
-+import android.view.View
-+import android.widget.LinearLayout
-+import android.widget.TextView
-+import androidx.media3.common.MediaItem
-+import androidx.media3.common.PlaybackParameters
-+import androidx.media3.common.Player
-+import androidx.media3.ui.PlayerView
-+import androidx.media3.ui.R as Media3R
-+
-+/** The controller and gestures follow the player currently bound to this surface. */
-+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-+class ReaderPlayerView(context: Context, attrs: AttributeSet) : PlayerView(context, attrs) {
-+  private val speed = findViewById<TextView>(Media3R.id.exo_playback_speed)
-+  private val jumps = findViewById<LinearLayout>(R.id.wz_video_jumps)
-+  private val settings = findViewById<View>(Media3R.id.exo_settings)
-+  private val clock = findViewById<ReaderVideoClock>(R.id.wz_video_clock)
-+  private val buttons = listOf(
-+    findViewById<View>(Media3R.id.exo_play_pause), settings,
-+    findViewById<View>(Media3R.id.exo_subtitle), findViewById<View>(Media3R.id.exo_fullscreen)
-+  )
-+  private val gestures = ReaderVideoGestures(this, id == R.id.player_view)
-+  private val events = object : Player.Listener {
-+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = gestures.cancel()
-+    override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) = updateSpeed()
-+    override fun onPlaybackStateChanged(playbackState: Int) {
-+      if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) gestures.cancel()
-+    }
-+  }
-+
-+  init {
-+    // Media3's stock slide moves the time bar across the buttons of a custom bottom row.
-+    setControllerAnimationEnabled(false)
-+  }
-+
-+  override fun setUseController(useController: Boolean) {
-+    if (!useController) gestures.cancel()
-+    super.setUseController(useController)
-+  }
-+
-+  override fun setPlayer(player: Player?) {
-+    if (this.player === player) return
-+    gestures.cancel()
-+    this.player?.removeListener(events)
-+    super.setPlayer(player)
-+    if (isAttachedToWindow) player?.addListener(events)
-+    updateSpeed()
-+  }
-+
-+  override fun onAttachedToWindow() {
-+    super.onAttachedToWindow()
-+    player?.addListener(events)
-+    updateSpeed()
-+  }
-+
-+  override fun onDetachedFromWindow() {
-+    gestures.cancel()
-+    player?.removeListener(events)
-+    super.onDetachedFromWindow()
-+  }
-+
-+  override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-+    super.onWindowFocusChanged(hasWindowFocus)
-+    if (!hasWindowFocus) gestures.cancel()
-+  }
-+
-+  override fun onTouchEvent(event: MotionEvent): Boolean {
-+    if (!useController || player == null) return super.onTouchEvent(event)
-+    return gestures.onPictureTouch(event)
-+  }
-+
-+  private fun updateSpeed() {
-+    val rate = player?.playbackParameters?.speed ?: 1f
-+    val name = context.getString(R.string.wz_playback_speed)
-+    val value = rate.toString().removeSuffix(".0") + "×"
-+    speed.text = if (rate == 1f) name else value
-+    speed.contentDescription = "$name $value"
-+  }
-+
-+  private fun buttonWidth(button: View): Int {
-+    if (button.visibility == GONE) return 0
-+    val params = button.layoutParams as MarginLayoutParams
-+    return params.width + params.leftMargin + params.rightMargin
-+  }
-+
-+  override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-+    // Drop shortcuts before truncating timestamps. Speed is always available under settings.
-+    val available = MeasureSpec.getSize(widthMeasureSpec) - buttons.sumOf(::buttonWidth) - clock.fullWidth
-+    val showSpeed = settings.visibility == VISIBLE && speed.layoutParams.width <= available &&
-+      speed.paint.measureText("1.25×") <= speed.layoutParams.width
-+    speed.visibility = if (showSpeed) VISIBLE else GONE
-+    val jumpsWidth = (0 until jumps.childCount).sumOf { buttonWidth(jumps.getChildAt(it)) }
-+    jumps.visibility = if (jumpsWidth <= available - buttonWidth(speed)) VISIBLE else GONE
-+    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-+  }
-+}
-+
-+/** Hide the whole duration suffix if a long timestamp or larger font cannot fit. */
-+class ReaderVideoClock(context: Context, attrs: AttributeSet) : LinearLayout(context, attrs) {
-+  val fullWidth: Int
-+    get() = (0 until childCount).sumOf {
-+      val text = getChildAt(it) as TextView
-+      val label = text.text.toString().ifEmpty { "00:00" }
-+      kotlin.math.ceil(text.paint.measureText(label)).toInt() + text.paddingLeft + text.paddingRight
-+    }
-+
-+  override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-+    val suffix = if (fullWidth <= MeasureSpec.getSize(widthMeasureSpec)) VISIBLE else GONE
-+    getChildAt(1).visibility = suffix
-+    getChildAt(2).visibility = suffix
-+    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-+  }
-+}
-diff --git a/node_modules/expo-video/android/src/main/res/layout/wz_video_controls.xml b/node_modules/expo-video/android/src/main/res/layout/wz_video_controls.xml
-new file mode 100644
-index 0000000..ebb8fd4
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/res/layout/wz_video_controls.xml
-@@ -0,0 +1,65 @@
-+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-+  xmlns:app="http://schemas.android.com/apk/res-auto"
-+  android:id="@id/exo_controls_background"
-+  android:layout_width="match_parent"
-+  android:layout_height="match_parent"
-+  android:layoutDirection="ltr">
-+
-+  <View android:layout_width="match_parent" android:layout_height="116dp"
-+    android:layout_gravity="bottom" android:background="@drawable/wz_video_shade" />
-+
-+  <androidx.media3.ui.DefaultTimeBar
-+    android:id="@id/exo_progress"
-+    android:layout_width="match_parent"
-+    android:layout_height="48dp"
-+    android:layout_marginBottom="40dp"
-+    android:layout_gravity="bottom"
-+    android:paddingHorizontal="6dp"
-+    app:bar_height="3dp"
-+    app:touch_target_height="48dp"
-+    app:played_color="#5B9CFF"
-+    app:buffered_color="#99FFFFFF"
-+    app:unplayed_color="#52FFFFFF"
-+    app:scrubber_color="#FFFFFF"
-+    app:scrubber_enabled_size="10dp"
-+    app:scrubber_dragged_size="16dp" />
-+
-+  <LinearLayout
-+    android:id="@+id/wz_video_actions"
-+    android:layout_width="match_parent"
-+    android:layout_height="56dp"
-+    android:layout_gravity="bottom"
-+    android:gravity="center_vertical">
-+
-+    <ImageButton android:id="@id/exo_play_pause"
-+      android:layout_width="56dp" android:layout_height="56dp"
-+      android:background="?android:attr/selectableItemBackground"
-+      android:scaleType="fitCenter" android:padding="8dp" />
-+
-+    <LinearLayout android:id="@+id/wz_video_jumps"
-+      android:layout_width="wrap_content" android:layout_height="wrap_content"
-+      android:visibility="gone">
-+      <include layout="@layout/exo_player_control_rewind_button" />
-+      <include layout="@layout/exo_player_control_ffwd_button" />
-+    </LinearLayout>
-+
-+    <expo.modules.video.ReaderVideoClock android:id="@+id/wz_video_clock"
-+      android:layout_width="0dp" android:layout_weight="1"
-+      android:layout_height="wrap_content" android:gravity="center_vertical">
-+      <TextView android:id="@id/exo_position" style="@style/WzVideoTime" android:textColor="#FFFFFF" />
-+      <TextView android:id="@+id/wz_video_separator" style="@style/WzVideoTime"
-+        android:paddingHorizontal="4dp" android:text="/" />
-+      <TextView android:id="@id/exo_duration" style="@style/WzVideoTime" />
-+    </expo.modules.video.ReaderVideoClock>
-+
-+    <TextView android:id="@id/exo_playback_speed"
-+      android:layout_width="52dp" android:layout_height="48dp" android:gravity="center"
-+      android:background="?android:attr/selectableItemBackground"
-+      android:focusable="true" android:singleLine="true" android:fontFamily="sans-serif-medium"
-+      android:textSize="14sp" android:textColor="#FFFFFF" android:text="@string/wz_playback_speed"
-+      android:contentDescription="@string/exo_controls_playback_speed" />
-+    <ImageButton android:id="@id/exo_subtitle" style="@style/ExoStyledControls.Button.Bottom.CC" />
-+    <ImageButton android:id="@id/exo_settings" style="@style/ExoStyledControls.Button.Bottom.Settings" />
-+    <ImageButton android:id="@id/exo_fullscreen" style="@style/ExoStyledControls.Button.Bottom.FullScreen" />
-+  </LinearLayout>
-+</FrameLayout>
-diff --git a/node_modules/expo-video/android/src/main/res/drawable/wz_video_shade.xml b/node_modules/expo-video/android/src/main/res/drawable/wz_video_shade.xml
-new file mode 100644
-index 0000000..c406fc3
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/res/drawable/wz_video_shade.xml
-@@ -0,0 +1,4 @@
-+<shape xmlns:android="http://schemas.android.com/apk/res/android">
-+  <gradient android:angle="90" android:startColor="#D9000000"
-+    android:centerColor="#99000000" android:endColor="#00000000" />
-+</shape>
-diff --git a/node_modules/expo-video/android/src/main/res/values/wz_video_controls.xml b/node_modules/expo-video/android/src/main/res/values/wz_video_controls.xml
-new file mode 100644
-index 0000000..fd9608a
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/res/values/wz_video_controls.xml
-@@ -0,0 +1,15 @@
-+<resources>
-+  <string name="wz_playback_speed">倍速</string>
-+  <string name="wz_holding_speed">2× 快进中</string>
-+  <string name="wz_brightness">亮度  %1$d%%</string>
-+  <string name="wz_volume">音量  %1$d%%</string>
-+  <style name="WzVideoTime">
-+    <item name="android:layout_width">wrap_content</item>
-+    <item name="android:layout_height">wrap_content</item>
-+    <item name="android:fontFamily">sans-serif-medium</item>
-+    <item name="android:fontFeatureSettings">tnum</item>
-+    <item name="android:textSize">13sp</item>
-+    <item name="android:textColor">#E6FFFFFF</item>
-+    <item name="android:singleLine">true</item>
-+  </style>
-+</resources>

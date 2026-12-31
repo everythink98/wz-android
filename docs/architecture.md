@@ -2,6 +2,26 @@
 
 **当前进度**　2026-12-31。前 14 个阶段保存在 `31b85652`，上轮十二项改动与本轮引用提示修复保存在 `16468772`。以下验收结果只对应各自的构建和环境。缺陷及现场证据以[未决清单](code-cleanup-map.md)为准。
 
+## 阅读和编辑的维护入口
+
+| 要改的行为 | 决定位置和复验要点 |
+| --- | --- |
+| 滑动预览，松手后保存图片 | [翻页](../src/ui/media/usePreviewPager.ts)根据页码分配三个槽位。手指能提前移动窗口，保存仍用已选页，阅读计时要等[原图显示](../src/ui/media/previewLoad.ts)。修改重试规则时在请求结束处检查超时、换图和迟到回调。离线包的 `image-preview` 场景能核对槽位复用和回滑后的画面。 |
+| 调整评论查找和主楼末尾的操作 | [查找框](../src/features/topic/components/TopicReplySearch.tsx)负责焦点和键盘测量，失效的结果不能滚动列表。[主楼末尾](../src/features/topic/components/TopicPostlude.tsx)用实际渲染内容决定是否占一行。增删操作时一起验空主楼、楼层跳转和原文选择。 |
+| 调整投票表单或插图回填 | [NodeSeek 投票面板](../src/ui/composer/NodeSeekPollPanel.tsx)负责初值和输入，保存时交给编辑器写入文档。[上传](../src/ui/composer/editorRuntimeUploads.ts)根据[当前编辑区](../src/ui/composer/editorRuntimePanes.ts)的占位判断是否忙碌。换文档后拒收旧结果，选区被修改时保留用户新输入。离线包的 `edit-upload` 场景覆盖富文本、源码与撤销。 |
+
+## 账号和读取的维护入口
+
+| 要改的行为 | 决定位置和复验要点 |
+| --- | --- |
+| 重试登录或刷新网页 | [登录状态机](../src/domain/session/customLoginMachine.ts)决定下一阶段。[阶段执行](../src/features/account/useLoginSteps.ts)只接收当前阶段的异步结果。[站点登录页](../src/features/account/useSiteLoginPage.ts)管理刷新与清理。复验同账号重登、切后台和刷新后旧页面报错。 |
+| 调整 linux.do 浏览器授权 | [浏览器授权](../src/features/account/useLinuxDoBrowserLogin.ts)负责打开、重开、接收回跳和结束授权。登录阶段仍由登录状态机持有。复验撤销后迟到回跳、旧授权清理与下一次启动重叠，以及冷启动回跳。 |
+| 修改论坛 401 判定 | [论坛授权](../src/sources/forumAuthorization.ts)判定响应来源、区分验证与未授权，并保留写入回执。[通用请求](../src/platform/network/request.ts)处理传输、超时和取消。复验异源跳转、验证页和写入失败后的回读。 |
+| 调整 linux.do 首页或楼层 | [首页与新帖](../src/sources/linuxdo/feed.ts)维护排序和翻页，[主题与回复](../src/sources/linuxdo/topic.ts)维护楼层、私信和阅读证据。两者复用[站内读取](../src/sources/linuxdo/reader.ts)的请求约束和分类数据。复验跨页置顶、新帖补齐、切账号和定向读楼。 |
+| 启动时恢复账号或下拉刷新 | [恢复与重试](../src/features/account/useAccountRestore.ts)区分本机记录重读和远端核对。单站失败时，其他已恢复站点应能继续使用。核对时还要检查首页能否读取、通知是否仍属当前账号、旧写入凭证是否失效。 |
+| 切页后返回验证窗口 | [验证页与路由](../src/features/account/useRecoveryRoutes.ts)区分当前焦点和已发布的页面。读帖验证可以随页面留在返回栈中。仅同步阅读计时的验证在离开该次访问时结束。复验切换标签、原路返回和系统返回键。 |
+| 调整读取超时、取消或结果归属 | [读取网关](../src/sources/readGateway.ts)负责首页合并与入口装配。[单站读取](../src/sources/siteRead.ts)选择网络准备时机并复核会话。改动时同时验证首页缓存足够、聚合中一站超时和搜索取消。[主题与回复](../src/sources/topicReads.ts)还要验证私信归属及 NodeSeek 操作后回读。 |
+
 ## 本轮六个阶段
 
 | 用户操作或维护需求 | 改动后的职责与验收依据 |
@@ -357,6 +377,31 @@
 | Android 工程生成 | — | `@expo/config-plugins` | [Windows 路径问题](https://github.com/expo/expo/issues/53888)修复后，在项目根目录有、无目录链接两种情况下运行预构建。确认能结束，且 debug 和 release 源码的包名、目录均已更新后撤除。 |
 
 升级时用同一锁文件、同一组输入和构建条件，在隔离副本中只撤目标改动块，逐一比较原包、现用补丁和候选版本。涉及原生代码时用[原生用例计划](../scripts/native-test-plan.mjs)确认编译任务及用例。排版、手势、选区和输入法还须补同条件设备证据。
+
+### 原生能力和应用提示的分工
+
+[文件选择补丁](../patches/expo-document-picker+58.0.5.patch)在复制前检查数量并返回 `ERR_PICKER_FILE_COUNT`。[附件入口](../src/platform/media/pickedAttachmentCopies.ts)选择业务提示或默认提示。上游能在复制前执行同等限制、取消时释放临时文件后，复验超限、部分复制失败和正常上传。
+
+[WebView 补丁](../patches/react-native-webview+14.0.1.patch)在注入内容前拒绝不允许的主框架，错误域为 `RNCWebViewMainFrameRejected`。[应用入口](../src/ui/AppWebView.tsx)只翻译这个原因，普通协议错误沿用原描述。上游能在相同时点拦截并传递独立原因后，复验主框架、子框架、事件取消、加载结束和自定义错误页。导航限制与共享站点数据的保护分别核对。
+
+### React Native 源码编译的撤除条件
+
+[原生图片加载器](../modules/forum-platform/android/src/main/java/com/wz/reader/network/NetworkImageLoaders.kt)直接调用 [React Native 补丁](../patches/react-native+0.88.1.patch)的 `FrescoModule.setNetworkFetcherFactory`。保留[源码编译](../app.json)。各组原生改动都能用预编译依赖提供的接口替代后，再用相同 ABI 对照源码和预编译构建，验证干净安装依赖、增量构建、原生测试和设备行为。单独替换文案或某个属性无法消除这项依赖。
+
+| 改动组与入口 | 上游满足什么条件后可撤 | 撤除时的反例和验收 |
+| --- | --- | --- |
+| Windows 构建与 Hermes | Gradle 能按 ABI 更新 Prefab 产物，Hermes 下载可校验归档并离线复用，CMake 能处理 Windows 长路径、宿主与 Android 编译参数 | 先切换 ABI 再增量编译，检查 jsi、reactnative 和 hermesvm 链接。缺失或损坏的缓存不得通过校验。分别验证 debug 与 release。 |
+| Fabric 提交 | Kotlin 与 C++ 两侧的 `preventShadowTreeCommitExhaustion` 默认值一致且能保障提交进度 | 两侧一起对照。滚动叠加动画与布局更新，核对停手后的最终位置、丢帧和提交停滞。 |
+| 请求、图片下载与上传进度 | 支持接入应用的图片网络栈，取消能结束对应请求，批量写入只累计一次 | 在请求复用、切换账号、取消和重试时检查旧结果。复验 [Fresco 和上传进度](../tests/androidUnit/react-native/com/facebook/react/modules/)及图片回收。 |
+| [正文图片](../src/features/topic/rendering/previewRenderers.tsx) | 能逐请求返回标识，换源后旧事件仍携带原标识，普通图片无须传值 | [原生事件](../tests/androidUnit/react-native/com/facebook/react/views/image/ReactImageViewEventTest.kt)覆盖迟到回调。离线包 `image-preview` 复验同视图连续换源。若切换 Fabric 属性差量传递，复查 C++ ImageProps 的解析与序列化。 |
+| 滚动与刷新 | RN 和 FlashList 能共同识别锚点修正前后的偏移，取消拖动能结束手势且不会触发刷新 | 两端同时核对，覆盖列表复用、惯性期间插入、原生视图替换和嵌套手势取消。复验[滚动](../tests/androidUnit/react-native/com/facebook/react/views/scroll/)与[下拉刷新](../tests/androidUnit/react-native/com/facebook/react/views/swiperefresh/)。 |
+| 输入与命令 | 隐藏下划线时原生背景可单独撤除和恢复，公开类型覆盖[编辑器键盘命令](../src/ui/composer/ComposerKeyboardHost.tsx) | 分开核对类型与运行时。验证[输入框背景](../tests/androidUnit/react-native/com/facebook/react/views/textinput/)、焦点切换、收起与取消收起。 |
+| 行内排版 | Fabric 的测量、挂载和复用能保持相同的字体、行高和附件坐标 | [文字排版](../tests/androidUnit/react-native/com/facebook/react/views/text/)和设备对照均要覆盖表情与图片混排、等宽段落换图、窄行以及复用回普通文本。 |
+| 滚动条属性 | 重新显示时可单独抑制自动闪现，属性新增、变更、复位都能送达 Android | 联查声明、Fabric 属性差量和视图管理器。[首页](../src/features/feed/FeedScreen.tsx)与[搜索](../src/features/search/SearchScreen.tsx)返回时不闪现，主动滑动仍应显示滚动条。 |
+
+切换页面时，[根栈](../src/ui/navigation/RetainedTabScene.tsx)按路由声明保留上一页、对齐动画和退出时切换的视图。[转场目标](../src/ui/navigation/transitionTargets.ts)由页面和根栈共用。首页与搜索页在滚动视图上声明恢复显示时抑制滚动条。变更页面名称或适用范围只改应用侧，升级原生补丁时复验锚点不可见、返回中断和离开动态 SVG 的场景。
+
+视频控件和手势由 [forum-platform](../modules/forum-platform/android/src/main/java/com/wz/reader/media/) 提供。注册原生包时指定内联与全屏布局，未注册时 `expo-video` 使用上游布局。设备测试通过[测试专用 Gradle 脚本](../tests/native/expo-video.gradle)接入应用控件。在已生成的 `android/` 下为 x86_64 模拟器构建测试包用 `./gradlew -PreactNativeArchitectures=x86_64 -I ../tests/native/expo-video.gradle :expo-video:assembleDebugAndroidTest --no-daemon`。构建只能验证编译和打包。在隔离设备运行后，将原始 instrumentation 输出通过标准输入传给仓库根目录的 `node scripts/verify-android-instrumentation.mjs tests/androidTest/expo-video/java expo.modules.video.ReaderPlaybackInstrumentedTest`，逐项核对执行结果。
 
 [独立包](../dev/e2e/)验证安装与进程行为，[视觉画廊](../dev/visual-gallery/)提供可重复的界面输入，[启动配置](../dev/android-baseline-profile/)和[性能采样](../dev/android-hermes-sampling/)分别用于启动测量及定位运行开销。常规组件测试无法提供这些设备证据。涉及原生生成时，改动落在持久配置、插件、自研模块或必要补丁中。按[性能采样说明](performance/README.md)复用可比证据。
 

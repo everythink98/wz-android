@@ -17,13 +17,10 @@ import {
   categoryMapForTopics,
   categoryMapFromData,
   fetchLinuxDoJson,
-  getLinuxDoCategories,
-  getLinuxDoConversationPage,
-  getLinuxDoFeed,
-  getLinuxDoReplies,
-  getLinuxDoReply,
-  getLinuxDoTopic
+  getLinuxDoCategories
 } from './reader';
+import { getLinuxDoFeed } from './feed';
+import { getLinuxDoConversationPage, getLinuxDoReplies, getLinuxDoReply, getLinuxDoTopic } from './topic';
 import {
   hasTrustedLinuxDoFeedReading,
   isExplicitlyUnseenLinuxDoTopic,

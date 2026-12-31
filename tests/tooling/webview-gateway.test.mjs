@@ -7,7 +7,7 @@ const plan = routeDTrials().filter((trial) => ['browser-forms-accept', 'browser-
 const [forms, files] = plan;
 const hit = (trial, method, path, owner = trial.id, peer = 'true portal.probe.test', session = false, size = 9) =>
   `hit ${owner} 1 ${peer} ${method} ${path} true ${session} false true ${size} HTTP/2.0 ${trial.id}`;
-const begin = (trial) => `mark ${trial.id} ${trial.run}  0 0 11111 false`;
+const begin = (trial, features = '11111') => `mark ${trial.id} ${trial.run}  0 0 ${features} false`;
 const ready = (trial) => `mark ${trial.id}  ready 42 0  false`;
 const dns = (trial, host = 'portal.probe.test') =>
   [1, 65].map((type) => `dns ${trial.id} ${trial.mode} ${host} ${type}`);
@@ -130,6 +130,23 @@ test('does not attribute DNS to pages in a different order from the run', () => 
 test('a DNS receipt after the first HTTP receipt cannot establish that request’s route', () => {
   const lines = [begin(read), hit(read, 'GET', '/ready'), ...dns(read), ready(read), ...done];
   assert.throws(() => checkGatewaySession(lines, [read]), /DoH/);
+});
+
+test('an unsupported managed submission fails before DNS and only names a confirmed missing feature', () => {
+  const trial = routeDTrials().find((entry) => entry.purpose === 'credentials');
+  const check = (features, ...events) => checkGatewaySession([begin(trial, features), ...events, ...done], [trial]);
+  const unsupported = failed(trial, 0, 'unsupported');
+  assert.throws(() => check('10111', unsupported), /unsupported.*COOKIE_INTERCEPT/);
+  assert.throws(() => check('10', unsupported), /invalid WebView features/);
+  assert.throws(
+    () => check('11111', ...dns(trial), unsupported),
+    (error) => {
+      assert.match(error.message, /unsupported/);
+      assert.doesNotMatch(error.message, /COOKIE_INTERCEPT/);
+      return true;
+    }
+  );
+  assert.throws(() => check('10111', ready(trial)), /HTTPS RR/);
 });
 
 test('a managed disconnect must follow the preparation GET on its own connection', () => {

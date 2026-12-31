@@ -1,10 +1,12 @@
 import type { FlashListRef } from '@shopify/flash-list';
 import type { TopicListItem } from './model/topicListModel';
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import type { NativeScrollEvent } from 'react-native';
-import type { Source } from '@/domain/forum/sourceCatalog';
+import type { ReplyOrder, Source } from '@/domain/forum/models';
+import { diagnosticRef, type DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
-import type { useTopicReplyEdgeLoad } from './useTopicReplyEdgeLoad';
+import { replyEdgeKey, type useTopicReplyEdgeLoad } from './useTopicReplyEdgeLoad';
+import type { TopicScreenRead } from './useTopicController';
 
 // Layout estimates can guide prefetch, but cannot prove arrival or a read.
 export function measuredTopicRow(
@@ -18,8 +20,47 @@ export function measuredTopicRow(
   return { top: layout.y + (list.getFirstItemOffset?.() || 0) - viewport.offset, height: layout.height };
 }
 
-// Only native measurements update this viewport. A requested offset is not yet a visible reading position.
-export function useTopicListViewport(topicKey: string, source: Source, topicRef: string) {
+export function useTopicListViewport(
+  topicKey: string,
+  source: Source,
+  replyOrder: ReplyOrder,
+  {
+    topicReplies,
+    replyPreviousCursor,
+    replyNextCursor
+  }: Pick<TopicScreenRead, 'topicReplies' | 'replyPreviousCursor' | 'replyNextCursor'>
+) {
+  const topicRef = diagnosticRef('topic', topicKey);
+  const logScroll = useCallback(
+    (operation: 'scroll-command' | 'scroll-window' | 'scroll-position', details: DiagnosticFields) => {
+      const fields = { source, topicRef, ...details };
+      const trace = beginDiagnosticTrace('topic', operation, fields);
+      finishDiagnosticTrace(trace, 'success', fields);
+    },
+    [source, topicRef]
+  );
+  const itemCount = topicReplies.length;
+  const firstFloor = topicReplies[0]?.floor;
+  const lastFloor = topicReplies.at(-1)?.floor;
+  const cursor = `${topicKey}:${replyOrder}:${replyEdgeKey(replyPreviousCursor)}:${replyEdgeKey(replyNextCursor)}`;
+  useEffect(() => {
+    logScroll('scroll-window', {
+      cursorRef: diagnosticRef('cursor', cursor),
+      replyOrder,
+      itemCount,
+      firstFloor,
+      lastFloor
+    });
+  }, [logScroll, cursor, replyOrder, itemCount, firstFloor, lastFloor]);
+  const recordScrollCommand = useCallback(
+    (
+      scrollReason: NonNullable<DiagnosticFields['scrollReason']>,
+      target: Pick<DiagnosticFields, 'targetIndex' | 'offset'>
+    ) => logScroll('scroll-command', { scrollReason, ...target }),
+    [logScroll]
+  );
+
+  // Only native measurements update this viewport. A requested offset is not yet a visible reading position.
   const viewport = useRef({ topicKey, offset: 0, height: 0 });
   const recordLayout = useCallback(
     (height: number) => {
@@ -46,22 +87,18 @@ export function useTopicListViewport(topicKey: string, source: Source, topicRef:
         previousViewport.offset > nativeEvent.layoutMeasurement.height &&
         nativeEvent.contentOffset.y <= 24
       ) {
-        const fields = {
-          source,
-          topicRef,
+        logScroll('scroll-position', {
           previousOffset: previousViewport.offset,
           offset: nativeEvent.contentOffset.y,
           contentHeight: nativeEvent.contentSize.height,
           viewportHeight: nativeEvent.layoutMeasurement.height,
           correction: nativeEvent.contentOffsetCorrection?.y || 0,
           scrollPhase: replyScrollPhase()
-        };
-        const trace = beginDiagnosticTrace('topic', 'scroll-position', fields);
-        finishDiagnosticTrace(trace, 'success', fields);
+        });
       }
       recordPosition(nativeEvent.contentOffset.y, nativeEvent.layoutMeasurement.height);
     },
-    [recordPosition, source, topicKey, topicRef]
+    [recordPosition, logScroll, topicKey]
   );
-  return { viewport, recordLayout, recordPosition, recordScroll };
+  return { topicRef, viewport, recordLayout, recordPosition, recordScroll, recordScrollCommand };
 }

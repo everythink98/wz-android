@@ -80,6 +80,8 @@ npm run test:offline-device -- check <apk> --serial <serial>
 
 单独运行 `--scenario edit-upload`，用本机图片模拟延迟回填。富文本和源码各跑两次。未改动的选区应被图片替换，已修改的文字应保留在图片前，撤销插图后都能恢复回填前的正文。
 
+单独运行 `--scenario image-preview`，用四张本地图片检验三个槽位的复用。连续滑至第 4 张，退回第 3 张后下拉关闭。逐页核对页码和屏幕中心颜色，关闭后核对实际显示回调的顺序为 1 → 2 → 3 → 4 → 3。随后在同一个原生图片视图上依次加载两张图，核对应用收到的请求标识为 1 → 2，覆盖 Fabric 的属性下发和事件返回。
+
 `--scenario notification-open` 用 Expo 的 JS 监听器接收两次模拟点击。第一次由主题回复框拦截，重开应保留草稿。收起后再次点击，消息页应选中 linux.do 并显示列表，合计一次拦截、一次抵达。系统通知栏需另验。
 
 在独立包首页打开「音轨切换」，用两段本机静音文件依次播放 A、B、A，再暂停。检查总时长分别为 30、45 秒、同一时刻只有一轨计时、切回 A 能续播，暂停后两轨计时都停止。
@@ -88,7 +90,9 @@ npm run test:offline-device -- check <apk> --serial <serial>
 
 ### 专项构建的安装身份
 
-日常包继续用 `com.wz.reader`。由 [专项构建脚本](../scripts/device-proof-build.mjs) 生成的联网专项使用 `com.wz.reader.probe`，启动组件为 `com.wz.reader.probe/com.wz.reader.MainActivity`。原生测试宿主与测试包分别用 `com.wz.reader.probe.host` 和 `com.wz.reader.probe.host.test`。离线独立包仍用 `com.wz.reader.e2e`。包名决定数据和权限归属，启动类保留原命名空间。专项结束后无需重装日常包。
+日常包继续用 `com.wz.reader`。[专项构建脚本](../scripts/device-proof-build.mjs)默认使用 `com.wz.reader.probe` 作为联网专项的包名，启动组件为 `com.wz.reader.probe/com.wz.reader.MainActivity`。原生测试宿主与测试包分别用 `com.wz.reader.probe.host` 和 `com.wz.reader.probe.host.test`。离线独立包仍用 `com.wz.reader.e2e`。包名决定数据和权限归属，启动类保留原命名空间。专项结束后无需重装日常包。
+
+[证书验证](../dev/certificate-trust-proof/README.md)使用 `com.wz.reader.trustprobe`，检查真实 WebView 和 Android Keystore 在进程重启及不同安装下的身份。[网页网关验证](../dev/webview-gateway-proof/README.md#复验与回退)使用 `com.wz.reader.gatewayprobe.dual`，由受控服务端核对请求内容和收件次数。跨应用验收前，两台设备都要安装本轮 `--route-d` 受控包。`--sites` 和 `--resolvers` 与受控包同名，仅在需要联网对照时单独构建和启动。
 
 先核对各脚本允许的模拟器和安装身份。仅在指定隔离模拟器上首次安装存储专项且已获准时，才可用以下命令准备普通样本。存储、评审与后台通知共用同一专项包和设备锁。评审自行准备阅读样本，评审和通知结束后恢复原有数据库。检查点尚未恢复时，先用评审脚本的 `--resume-restore` 恢复，禁止重新播种覆盖现场。日常包中的旧样本不能作为新检查点。视觉采集走离线独立包，无需准备存储样本。
 

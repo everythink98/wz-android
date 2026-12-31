@@ -1,5 +1,10 @@
 import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import {
+  NOTIFICATION_DELIVERY_ROW_LIMIT as scanLimit,
+  NOTIFICATION_RECEIPT_LIMIT,
+  notificationPageError
+} from '@/domain/notifications/notificationQuality';
+import {
   canObserveChat,
   planChatReads,
   decideChatDelivery,
@@ -12,9 +17,9 @@ import {
   type ChatThreadTail
 } from '@/domain/notifications/chatDelivery';
 import type {
-  ChatDirectory,
   NotificationDeliveryRow,
   NotificationPage,
+  NotificationUnreadSnapshot,
   ForumNotification
 } from '@/domain/notifications/models';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
@@ -23,7 +28,8 @@ import {
   beginDiagnosticTrace,
   finishDiagnosticTrace,
   hintDiagnosticOutcome,
-  markDiagnosticStage
+  markDiagnosticStage,
+  recordDiagnosticError
 } from '@/platform/diagnostics/diagnostics';
 import {
   normalizeDiagnosticReason,
@@ -37,15 +43,17 @@ import {
   notificationDeliveryAllowed,
   readNotificationDeliveryScope,
   type NotificationState,
+  type recordNotificationDelivery,
   type NotificationDeliveryScope,
   type NotificationDeliveryScanFields,
   type NotificationContentDisableGuard,
   type NotificationDeliveryCommit
 } from './notificationStore';
 
-const scanLimit = 60;
+const nodeSeekFullCheckIntervalMs = 30 * 60_000;
 type Deadline = ReturnType<typeof createNotificationWorkerDeadline>;
 type SourceState = NotificationState['sources'][NotificationSource];
+type DeliverySnapshot = Pick<NotificationUnreadSnapshot, 'total' | 'deliveryRows' | 'deliveryChatDirectory'>;
 
 export function buildSourceNotificationDigest<Row extends NotificationDeliveryRow>(
   source: NotificationSource,
@@ -92,6 +100,7 @@ interface NotificationWorkerAccess {
   userId: string;
   signal?: AbortSignal;
 }
+
 export interface NotificationWorkerDependencies<Access extends NotificationWorkerAccess = NotificationWorkerAccess> {
   sources: readonly NotificationSource[];
   sourceAllowed(source: NotificationSource): boolean | null | Promise<boolean | null>;
@@ -103,6 +112,7 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
       signal: AbortSignal,
       assertCurrent: () => Promise<void>
     ): Promise<Access | null>;
+    readNodeSeekUnreadCount?(access: Access): Promise<number | undefined>;
     listPage(
       source: NotificationSource,
       access: Access,
@@ -113,7 +123,6 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
   };
   chat?: {
     reader: ChatDeliveryReader<Access>;
-    foregroundDirectory?: ChatDirectory;
     remember(
       scope: NotificationDeliveryScope,
       work: readonly ChatWork[],
@@ -123,14 +132,7 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
   store: {
     load(): Promise<NotificationState>;
     createGuardReader?(): () => Promise<NotificationState>;
-    record(
-      source: NotificationSource,
-      scope: NotificationDeliveryScope,
-      scannedIds: string[],
-      fields: NotificationDeliveryScanFields,
-      delivery?: NotificationDeliveryCommit,
-      assertCurrent?: () => Promise<unknown>
-    ): Promise<{
+    record(...args: Parameters<typeof recordNotificationDelivery>): Promise<{
       committed: boolean;
       newIds: string[];
       rollback(): Promise<unknown>;
@@ -155,16 +157,25 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
   deadlineMs?: number;
   deadline?: ReturnType<typeof createNotificationWorkerDeadline>;
   flow?: 'foreground' | 'background';
-  foregroundRows?(source: NotificationSource): readonly NotificationDeliveryRow[] | undefined;
+  onBackgroundFailure?(source: NotificationSource, scope: NotificationDeliveryScope, error: unknown): Promise<unknown>;
+  foregroundSnapshot?(source: NotificationSource): DeliverySnapshot | undefined;
   parentTrace?: DiagnosticTrace;
   captureDeliverySettlement?(settlement: Promise<void>): void;
 }
 
+interface DeliveryRun<A> {
+  site: NotificationSource;
+  scope: NotificationDeliveryScope;
+  access: A;
+  snapshot?: DeliverySnapshot;
+  deadline: Deadline;
+  trace: DiagnosticTrace;
+  assertCurrent(): Promise<void>;
+}
+
 class Retired extends Error {}
-class BadPage extends Error {
-  constructor(readonly reason: 'parse_empty' | 'invalid_response') {
-    super(reason);
-  }
+class UnconfirmedAccount extends Retired {
+  readonly reason = 'account-recheck-required';
 }
 
 function asRow(item: ForumNotification): NotificationDeliveryRow {
@@ -190,23 +201,6 @@ function asRow(item: ForumNotification): NotificationDeliveryRow {
   }
 }
 
-function splitInbox(rows: readonly NotificationDeliveryRow[], window: ChatNotificationWindow) {
-  const seen = new Set<string>();
-  const chat: NotificationDeliveryRow[] = [];
-  const ordinary: NotificationDeliveryRow[] = [];
-  for (const item of rows) {
-    if (item.chatNotification || item.chatTargetKind || item.kind === 'chat') chat.push(item);
-    else if (
-      !seen.has(item.id) &&
-      item.unread &&
-      (item.kind === 'mention' || item.kind === 'reply' || item.kind === 'private-message')
-    )
-      ordinary.push(item);
-    seen.add(item.id);
-  }
-  return { ordinary, chat, window };
-}
-
 function newestTimestamp(rows: readonly NotificationDeliveryRow[]) {
   let newest: number | undefined;
   for (const { createdAt } of rows) {
@@ -219,39 +213,71 @@ function newestTimestamp(rows: readonly NotificationDeliveryRow[]) {
 }
 
 async function scanInbox<A extends NotificationWorkerAccess>(
-  deps: NotificationWorkerDependencies<A>,
-  site: NotificationSource,
-  access: A,
-  deadline: Deadline,
-  assertCurrent: () => Promise<void>
+  network: NotificationWorkerDependencies<A>['network'],
+  { site, access, deadline, assertCurrent, snapshot }: DeliveryRun<A>,
+  previous: SourceState
 ) {
-  const pushed = deps.flow === 'foreground' ? deps.foregroundRows?.(site) : undefined;
-  if (pushed)
-    return splitInbox(
-      pushed.slice(0, scanLimit),
-      pushed.length >= scanLimit
-        ? { kind: 'truncated', firstPageTimeMs: newestTimestamp(pushed) }
-        : { kind: 'complete' }
-    );
-  const rows: NotificationDeliveryRow[] = [];
+  // Only a full scan with no eligible unread rows starts this interval. A count cannot extend it.
+  const emptyAge = previous.nodeSeekEmptyAt ? Date.now() - Date.parse(previous.nodeSeekEmptyAt) : Infinity;
+  const nodeSeekCountOnly =
+    site === 'nodeseek' &&
+    emptyAge >= 0 &&
+    emptyAge < nodeSeekFullCheckIntervalMs &&
+    (snapshot
+      ? snapshot.total === 0
+      : !!network.readNodeSeekUnreadCount && (await deadline.before(network.readNodeSeekUnreadCount(access))) === 0);
+  const supplied = nodeSeekCountOnly ? [] : snapshot?.deliveryRows;
+  const ordinary: NotificationDeliveryRow[] = [];
+  const chat: NotificationDeliveryRow[] = [];
+  const known = new Set(previous.deliveredIds);
   const seen = new Set<string>();
+  let scanned = 0;
+  let fresh = 0;
+  function collect(row: NotificationDeliveryRow) {
+    scanned++;
+    if (row.chatNotification || row.chatTargetKind || row.kind === 'chat') {
+      // Chat's baseline uses the first raw window, independent of ordinary delivery.
+      if (scanned <= scanLimit) chat.push(row);
+    } else if (
+      ordinary.length < NOTIFICATION_RECEIPT_LIMIT &&
+      !seen.has(row.id) &&
+      row.unread &&
+      (row.kind === 'mention' || row.kind === 'reply' || row.kind === 'private-message')
+    ) {
+      ordinary.push(row);
+      if (!known.has(row.id)) fresh++;
+    }
+    seen.add(row.id);
+  }
+
+  let window: ChatNotificationWindow;
+  if (supplied) {
+    supplied.forEach(collect);
+    window =
+      supplied.length >= scanLimit
+        ? { kind: 'truncated', firstPageTimeMs: newestTimestamp(supplied) }
+        : { kind: 'complete' };
+    return { ordinary, chat, window, nodeSeekCountOnly };
+  }
+
+  const cursors = new Set<string>();
   let cursor: string | undefined;
   let firstPageTimeMs: number | undefined;
   while (true) {
     await assertCurrent();
-    const page = await deadline.before(
-      deps.network.listPage(site, access, deadline.signal, cursor, scanLimit - rows.length)
-    );
-    if (page.quality !== 'complete') throw new BadPage(page.quality === 'invalid' ? 'parse_empty' : 'invalid_response');
+    const limit = Math.min(scanLimit, NOTIFICATION_RECEIPT_LIMIT - scanned);
+    const page = await deadline.before(network.listPage(site, access, deadline.signal, cursor, limit));
+    const error = notificationPageError(page.quality);
+    if (error) throw error;
     if (cursor === undefined) firstPageTimeMs = page.responseDateMs ?? newestTimestamp(page.items);
-    const left = scanLimit - rows.length;
-    rows.push(...page.items.slice(0, left).map(asRow));
-    if (page.items.length > left || (page.hasMore && rows.length === scanLimit))
-      return splitInbox(rows, { kind: 'truncated', firstPageTimeMs });
-    if (!page.hasMore) return splitInbox(rows, { kind: 'complete', firstPageTimeMs });
-    if (!page.cursor || seen.has(page.cursor)) throw new BadPage('invalid_response');
+    for (const item of page.items) collect(asRow(item));
+    if (!page.hasMore || scanned >= NOTIFICATION_RECEIPT_LIMIT || (previous.baselineReady && fresh >= scanLimit)) {
+      window = { kind: page.hasMore || scanned > scanLimit ? 'truncated' : 'complete', firstPageTimeMs };
+      return { ordinary, chat, window, nodeSeekCountOnly };
+    }
+    if (!page.cursor || cursors.has(page.cursor)) throw notificationPageError('partial');
     cursor = page.cursor;
-    seen.add(cursor);
+    cursors.add(cursor);
   }
 }
 
@@ -274,13 +300,9 @@ async function chatWindow<T>(deadline: Deadline, reserve: number, read: (signal:
 
 async function collectChat<A extends NotificationWorkerAccess>(
   chat: NonNullable<NotificationWorkerDependencies<A>['chat']>,
-  access: A,
-  scope: NotificationDeliveryScope,
+  { access, scope, deadline, assertCurrent, trace, snapshot }: DeliveryRun<A>,
   previous: SourceState,
-  inbox: ReturnType<typeof splitInbox>,
-  deadline: Deadline,
-  assertCurrent: () => Promise<void>,
-  trace: DiagnosticTrace
+  inbox: Awaited<ReturnType<typeof scanInbox>>
 ) {
   const channels = new Map<string, ChatChannelHistory>();
   const tails = new Map<string, ChatThreadTail>();
@@ -288,29 +310,38 @@ async function collectChat<A extends NotificationWorkerAccess>(
   const { reader } = chat;
   const window = inbox.window;
   const notifications = inbox.chat;
+  let incomplete = false;
+  const partial = (reason: DiagnosticReason) => {
+    incomplete = true;
+    hintDiagnosticOutcome(trace, 'partial', { reason });
+  };
   const optional = async <T>(action: () => Promise<T>) => {
     try {
       return await action();
     } catch (error) {
       if (error instanceof Retired || error === deadline.error) throw error;
-      hintDiagnosticOutcome(trace, 'partial', { reason: normalizeDiagnosticReason(error) });
+      partial(normalizeDiagnosticReason(error));
     }
   };
-  if (!canObserveChat(previous.chat, window)) return;
+  if (!canObserveChat(previous.chat, window)) {
+    partial('unconfirmed');
+    return { window, notifications, directory: undefined, channels, tails, confirmations, incomplete };
+  }
   const directory =
-    chat.foregroundDirectory ??
+    snapshot?.deliveryChatDirectory ??
     (await optional(() => chatWindow(deadline, 5000, (signal) => reader.readDirectory({ ...access, signal }))));
   if (directory) {
-    const { channels: requests, threads } = planChatReads(previous.chat, directory);
+    const { channels: requests, threads, overflow } = planChatReads(previous.chat, directory);
+    if (overflow) partial('unconfirmed');
     await chatWindow(deadline, 12000, async (signal) => {
       const probe = { ...access, signal };
-      const history = requests.slice(0, scanLimit).map(
+      const history = requests.map(
         (request) => () =>
           reader.readChannel(request, probe, (result) => {
             if (!signal.aborted) channels.set(request.channelId, result);
           })
       );
-      const replies = threads.slice(0, scanLimit).map(
+      const replies = threads.map(
         (request) => () =>
           reader.readThreadTail(request, probe, (result) => {
             if (!signal.aborted) tails.set(request.channelId + ':' + request.threadId, result);
@@ -325,13 +356,19 @@ async function collectChat<A extends NotificationWorkerAccess>(
       };
       await Promise.all([drain(), drain(), drain()]);
     });
-  }
+    if (!incomplete && (channels.size < requests.length || tails.size < threads.length)) partial('timeout');
+    if (
+      [...channels.values()].some((entry) => entry.coverage === 'interrupted') ||
+      [...tails.values()].some((entry) => entry.progress.kind === 'continue')
+    )
+      partial('unconfirmed');
+  } else if (!incomplete) partial('timeout');
   await assertCurrent();
   const observed = prepareChatDelivery({ window, notifications, directory, channels, tails, confirmations });
   const { toConfirm, work, overflow } = decideChatDelivery(previous.chat, observed, new Set(previous.deliveredIds));
   if (work.length) await chat.remember(scope, work, assertCurrent);
-  if (overflow || notifications.some((item) => item.chatNotification && !item.chatMessageId))
-    hintDiagnosticOutcome(trace, 'partial', { reason: 'invalid_response' });
+  if (notifications.some((item) => item.chatNotification && !item.chatMessageId)) partial('invalid_response');
+  else if (overflow) partial('unconfirmed');
   if (toConfirm.length)
     await chatWindow(deadline, 5000, async (signal) => {
       for (const target of toConfirm.slice(0, scanLimit)) {
@@ -340,22 +377,19 @@ async function collectChat<A extends NotificationWorkerAccess>(
         if (found && !signal.aborted) confirmations.set(target.messageId, found);
       }
     });
-  return observed;
+  if (!incomplete && confirmations.size < toConfirm.length) partial('timeout');
+  return { ...observed, incomplete };
 }
 
 type LedgerChange = { staged?: string; receipt?: { rollback(): Promise<unknown> } };
 
 async function replaceDigest<A extends NotificationWorkerAccess>(
   deps: NotificationWorkerDependencies<A>,
-  site: NotificationSource,
-  scope: NotificationDeliveryScope,
+  { site, scope, trace, deadline, assertCurrent }: DeliveryRun<A>,
   rows: NotificationDeliveryRow[],
   fields: NotificationDeliveryScanFields,
   previous: SourceState,
-  trace: DiagnosticTrace,
-  deadline: Deadline,
-  assertCurrent: () => Promise<void>,
-  validateCommit: () => Promise<void>
+  validateCommit: () => Promise<unknown>
 ) {
   const { system, store } = deps;
   const ids = rows.map((row) => row.id);
@@ -449,7 +483,7 @@ async function deliver<A extends NotificationWorkerAccess>(
   await assertCurrent();
   const identity = await deadline.before(network.probeAccess(site, deadline.signal, assertCurrent));
   if (!identity || identity.identityKey !== identityKey || site + ':' + identity.userId !== identityKey)
-    throw new Retired();
+    throw new UnconfirmedAccount();
   const access = {
     ...identity,
     signal: deadline.signal,
@@ -461,18 +495,20 @@ async function deliver<A extends NotificationWorkerAccess>(
   const previous = await deadline.before(validate());
   await system.reconcileDigests(site, identityKey, previous.notificationIdentifier);
   await assertCurrent();
-  const inbox = await scanInbox(deps, site, access, deadline, assertCurrent);
+  const snapshot = deps.flow === 'foreground' ? deps.foregroundSnapshot?.(site) : undefined;
+  const run = { site, scope, access, snapshot, deadline, trace, assertCurrent };
+  const inbox = await scanInbox(network, run, previous);
   await assertCurrent();
-  const chat =
-    site === 'linuxdo' && deps.chat
-      ? await collectChat(deps.chat, access, scope, previous, inbox, deadline, assertCurrent, trace)
-      : undefined;
-  const fields = { lastSuccessAt: new Date().toISOString(), chat };
+  const chat = site === 'linuxdo' && deps.chat ? await collectChat(deps.chat, run, previous, inbox) : undefined;
+  const fields = {
+    lastSuccessAt: new Date().toISOString(),
+    flow: deps.flow ?? 'background',
+    nodeSeekCountOnly: inbox.nodeSeekCountOnly,
+    chat
+  };
   const current = await deadline.before(validate());
   if (!(await deadline.before(system.permissionGranted()))) throw new Retired();
-  return replaceDigest(deps, site, scope, inbox.ordinary, fields, current, trace, deadline, assertCurrent, async () => {
-    await validate();
-  });
+  return replaceDigest(deps, run, inbox.ordinary, fields, current, validate);
 }
 
 // A timed-out worker still owns its account until Android and storage settle.
@@ -527,13 +563,21 @@ export async function runNotificationBackgroundWorker<A extends NotificationWork
               source: site,
               reason: error instanceof Retired ? 'stale' : 'timeout'
             });
+            if (error instanceof Retired && !(error instanceof UnconfirmedAccount)) return;
           } else {
             ++total.failedSources;
-            const reason: DiagnosticReason = error instanceof BadPage ? error.reason : normalizeDiagnosticReason(error);
+            const reason = normalizeDiagnosticReason(error);
             finishDiagnosticTrace(child, 'failure', { source: site, reason });
             const outcome = reason === 'parse_empty' ? 'failure' : 'partial';
             hintDiagnosticOutcome(trace, outcome, { reason });
             if (deps.parentTrace) hintDiagnosticOutcome(deps.parentTrace, outcome, { reason });
+          }
+          if (deps.flow !== 'foreground' && deps.onBackgroundFailure) {
+            try {
+              await deps.onBackgroundFailure(site, scope, error);
+            } catch (writeError) {
+              recordDiagnosticError('app', 'notification-background-task', writeError);
+            }
           }
         }
       })

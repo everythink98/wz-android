@@ -461,7 +461,8 @@ export function ExpressionButton({
 }
 
 export function BuilderPanel({
-  actions,
+  submit,
+  footer,
   children,
   expanded = false,
   expression = false,
@@ -470,7 +471,8 @@ export function BuilderPanel({
   onClose,
   title
 }: {
-  actions?: React.ReactNode;
+  submit?: { label: string; disabled?: boolean; save: () => void; fallback: string };
+  footer?: React.ReactNode;
   children: React.ReactNode;
   expanded?: boolean;
   expression?: boolean;
@@ -479,8 +481,18 @@ export function BuilderPanel({
   onClose: () => void;
   title: string;
 }) {
+  const [error, setError] = useState('');
+  function onSubmit() {
+    if (!submit) return;
+    try {
+      submit.save();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : submit.fallback);
+    }
+  }
   return (
     <div
+      onInputCapture={error ? () => setError('') : undefined}
       className="builder-backdrop"
       data-expanded={expanded || undefined}
       data-expression={Boolean(navigation) || expression || undefined}
@@ -494,8 +506,18 @@ export function BuilderPanel({
             <EditorIcon name="close" />
           </EditorButton>
         </EditorCardHeader>
-        <EditorCardBody className="builder-body">{children}</EditorCardBody>
-        {actions ? <div className="builder-actions">{actions}</div> : null}
+        <EditorCardBody className="builder-body">
+          {children}
+          {error ? <p className="error">{error}</p> : null}
+          {footer}
+        </EditorCardBody>
+        {submit ? (
+          <div className="builder-actions">
+            <EditorButton className="primary" type="button" disabled={submit.disabled} onClick={onSubmit}>
+              {submit.label}
+            </EditorButton>
+          </div>
+        ) : null}
       </EditorCard>
     </div>
   );

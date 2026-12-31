@@ -1514,6 +1514,16 @@ describe('topic screen and reply list', () => {
       expect(mockScrollToOffset).not.toHaveBeenCalled();
 
       await fireEvent(view.getByLabelText('评论内查找'), 'focus');
+      // A viewport measurement from a previous focus must not move the new search.
+      const pendingViewport: Parameters<ViewInstance['measureInWindow']>[0][] = [];
+      mockMeasureTopicViewport.mockImplementationOnce((callback) => pendingViewport.push(callback));
+      await measureSearch(480);
+      expect(pendingViewport).toHaveLength(1);
+      await fireEvent(view.getByLabelText('评论内查找'), 'blur');
+      await fireEvent(view.getByLabelText('评论内查找'), 'focus');
+      await act(() => pendingViewport[0](0, 80, 400, 420));
+      expect(mockScrollToOffset).not.toHaveBeenCalled();
+
       await searchContentChanged();
       await rerenderTopic(view, { active: false, topicDetail: detail, topicReplies: [] });
       await measureSearch(480);
@@ -6723,6 +6733,20 @@ describe('topic screen and reply list', () => {
 
     await rerenderTopic(view, { topicFavorite: true, onToggleFavorite });
     expect(view.getByLabelText('已收藏到本机')).toBeTruthy();
+  });
+
+  it('[TOPIC-01] shows a Yaohuo attachment change in the edit history without duplicating the raw notice', async () => {
+    const html =
+      '<body><div class="content"><div class="bbscontent"><!--listS-->正文<!--listE-->' +
+      '<div class="attachment"><a href="/bbs/download.aspx?id=9">下载附件</a></div></div></div>' +
+      '<div class="tipmini">{火友(ID42)修改附件12-31 13:43}</div>' +
+      '<div class="louzhuxinxi subtitle"></div></body>';
+    const topicDetail = parseYaohuoTopicHtml(html, createYaohuoTopic());
+    const view = await renderTopic({ topicDetail });
+    expect(view.getByRole('header', { name: '修改记录' })).toBeVisible();
+    expect(view.getByText(/下载附件/)).toBeVisible();
+    expect(view.getByText('火友 · 修改附件 · 12-31 13:43')).toBeVisible();
+    expect(view.queryByText(/ID42/)).toBeNull();
   });
 
   it('[TOPIC-01] renders a separate Yaohuo article page action with a retry after failure', async () => {

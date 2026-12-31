@@ -143,6 +143,8 @@ type CustomLoginBaseState = {
   notice: CustomLoginNotice | null;
   lastReceipt: LoginSubmissionReceipt | null;
   lastOutcome: LoginOutcomeEvaluation | null;
+  // NodeSeek shares one send deadline across all methods in this login session.
+  resendAt?: number;
   linuxDoInitialization?: LinuxDoInitialization;
 };
 
@@ -156,6 +158,15 @@ type CustomLoginFormState = CustomLoginBaseState & {
   inlineCaptcha: TurnstileCaptchaPayload | null;
 };
 
+type EmailReturn = { kind: 'email'; enteredAccount: string };
+
+type EmailLoginFormState = CustomLoginBaseState & {
+  site: 'nodeseek';
+  phase: 'email_form';
+  enteredAccount: string;
+  inlineCaptcha: TurnstileCaptchaPayload | null;
+};
+
 type CustomLoginCaptchaPopupState = CustomLoginBaseState & {
   phase: 'captcha_popup_stage1';
   attemptId: string;
@@ -163,17 +174,31 @@ type CustomLoginCaptchaPopupState = CustomLoginBaseState & {
   enteredAccount: string;
 };
 
-type CustomLoginStage2State = CustomLoginBaseState & {
+type SubmissionState = CustomLoginBaseState & {
   phase: 'clean_submit_stage2';
   submissionDispatched?: true;
   attemptId: string;
-  submitKind: 'credentials' | 'two-factor';
   enteredAccount: string;
+  stageStatusText: string;
+};
+
+type CredentialSubmissionState = SubmissionState & {
+  submitKind: 'credentials' | 'two-factor';
   captchaPayload: Stage1CaptchaPayload | null;
   twoFactorChallenge: SecondFactorChallenge | null;
   selectedSecondFactorMethod?: DiscourseSecondFactorMethod;
-  stageStatusText: string;
 };
+
+type EmailSubmissionState = SubmissionState & {
+  site: 'nodeseek';
+  twoFactorChallenge: null;
+  selectedSecondFactorMethod?: never;
+} & (
+    | { submitKind: 'email-send'; captchaPayload: TurnstileCaptchaPayload }
+    | { submitKind: 'email-login'; captchaPayload: null }
+  );
+
+type CustomLoginStage2State = CredentialSubmissionState | EmailSubmissionState;
 
 type CustomLoginTwoFactorState = CustomLoginBaseState & {
   phase: 'two_factor';
@@ -208,8 +233,9 @@ type CustomLoginAccessChallengeState = CustomLoginBaseState & {
   phase: 'access_challenge';
   attemptId: string;
   continuation:
-    | ({ kind: 'check' } & Pick<LoginVerification, 'pendingReceipt' | 'approvedUserId' | 'returnPhaseOnUnconfirmed'>)
+    | ({ kind: 'check' } & Pick<LoginVerification, 'pendingReceipt' | 'approvedUserId' | 'returnOnUnconfirmed'>)
     | { kind: 'restart' }
+    | EmailReturn
     | { kind: 'submit'; payload: Stage1CaptchaPayload; enteredAccount: string }
     | { kind: 'two-factor'; challenge: LinuxDoSecondFactorChallenge; method?: DiscourseSecondFactorMethod };
 };
@@ -217,7 +243,7 @@ type CustomLoginAccessChallengeState = CustomLoginBaseState & {
 type SiteLoginWebViewState = CustomLoginBaseState & {
   phase: 'site_login_webview';
   attemptId: string;
-  targetUrl?: string;
+  returnToEmail?: EmailReturn;
 };
 
 type LoginVerification = {
@@ -225,7 +251,7 @@ type LoginVerification = {
   verificationChallengeHandled?: true;
   approvedUserId?: string;
   pendingReceipt: LoginSubmissionReceipt;
-  returnPhaseOnUnconfirmed: 'custom_form' | 'site_login_webview';
+  returnOnUnconfirmed: { kind: 'custom_form' | 'site_login_webview' } | EmailReturn;
 };
 
 type CustomLoginSessionInitState = CustomLoginBaseState & {
@@ -253,6 +279,7 @@ type CustomLoginCancelledState = CustomLoginBaseState & {
 export type CustomLoginState =
   | CustomLoginPreparingState
   | CustomLoginFormState
+  | EmailLoginFormState
   | CustomLoginCaptchaPopupState
   | CustomLoginStage2State
   | CustomLoginTwoFactorState
@@ -279,6 +306,9 @@ type LoginSessionEvent =
       notice?: CustomLoginNotice | null;
     }
   | { type: 'select-yaohuo-engine'; engine: YaohuoCaptchaEngine }
+  | { type: 'open-email-login'; enteredAccount: string; now: number }
+  | { type: 'edit-email'; enteredAccount: string }
+  | { type: 'email-back-to-form' }
   | { type: 'select-two-factor-method'; method: DiscourseSecondFactorMethod }
   | { type: 'two-factor-back-to-form'; notice?: CustomLoginNotice | null }
   | { type: 'github-oauth-back-to-form'; notice?: CustomLoginNotice | null }
@@ -289,6 +319,9 @@ type LoginSessionEvent =
 
 type LoginAttemptEvent =
   | { type: 'submit-form'; enteredAccount: string }
+  | { type: 'submit-email'; action: EmailSubmissionState['submitKind']; now: number }
+  | { type: 'stage2-require-email'; email?: string }
+  | { type: 'stage2-email-delivery'; delivery: 'sent' | 'uncertain'; now: number }
   | { type: 'captcha-popup-succeeded'; captchaPayload: Exclude<Stage1CaptchaPayload, TurnstileCaptchaPayload> }
   | { type: 'captcha-popup-dismissed' }
   | { type: 'captcha-popup-failed'; message: string; tone?: 'warning' | 'error' }
@@ -300,7 +333,6 @@ type LoginAttemptEvent =
   | { type: 'stage2-rejected'; receipt: RejectedReceipt }
   | {
       type: 'stage2-redirect-site-login';
-      targetUrl?: string;
       message?: string;
     }
   | { type: 'stage2-discourse-session-ok'; receipt: DiscourseSessionReceipt }
@@ -642,8 +674,20 @@ function baseFields(state: CustomLoginBaseState): CustomLoginBaseState {
     lastReceipt: state.lastReceipt,
     lastOutcome: state.lastOutcome
   };
+  if (state.resendAt) base.resendAt = state.resendAt;
   if (state.linuxDoInitialization) base.linuxDoInitialization = state.linuxDoInitialization;
   return base;
+}
+
+function emailReturn(enteredAccount: string): EmailReturn {
+  return { kind: 'email', enteredAccount };
+}
+
+function verificationReturn(state: CustomLoginState): LoginVerification['returnOnUnconfirmed'] {
+  if (state.phase === 'site_login_webview') return { kind: 'site_login_webview' };
+  if (state.phase === 'clean_submit_stage2' && state.submitKind === 'email-login')
+    return emailReturn(state.enteredAccount);
+  return { kind: 'custom_form' };
 }
 
 function beginReceiptVerification(
@@ -660,7 +704,7 @@ function beginReceiptVerification(
     attemptId: state.attemptId,
     pendingReceipt: receipt,
     lastReceipt: receipt,
-    returnPhaseOnUnconfirmed: state.phase === 'site_login_webview' ? 'site_login_webview' : 'custom_form',
+    returnOnUnconfirmed: verificationReturn(state),
     notice: null
   };
 }
@@ -682,7 +726,7 @@ function toSiteLoginWebView(
   state: CustomLoginBaseState,
   options: {
     attemptId: string;
-    targetUrl?: string;
+    returnToEmail?: EmailReturn;
     notice?: CustomLoginNotice | null;
     lastOutcome?: LoginOutcomeEvaluation | null;
   }
@@ -691,7 +735,7 @@ function toSiteLoginWebView(
     ...baseFields(state),
     phase: 'site_login_webview',
     attemptId: options.attemptId,
-    ...(options.targetUrl ? { targetUrl: options.targetUrl } : {}),
+    ...(options.returnToEmail ? { returnToEmail: options.returnToEmail } : {}),
     ...(options.notice !== undefined ? { notice: options.notice } : {}),
     ...(options.lastOutcome !== undefined ? { lastOutcome: options.lastOutcome } : {})
   };
@@ -710,7 +754,7 @@ function toCleanSubmitStage2(
     bumpInlineGeneration?: boolean;
     clearLastOutcome?: boolean;
   }
-): CustomLoginStage2State {
+): CredentialSubmissionState {
   return {
     ...baseFields(state),
     phase: 'clean_submit_stage2',
@@ -748,7 +792,7 @@ function verificationFields(state: CustomLoginBaseState & LoginVerification): Cu
     ...baseFields(state),
     attemptId: state.attemptId,
     pendingReceipt: state.pendingReceipt,
-    returnPhaseOnUnconfirmed: state.returnPhaseOnUnconfirmed
+    returnOnUnconfirmed: state.returnOnUnconfirmed
   };
   if (state.verificationChallengeHandled) fields.verificationChallengeHandled = true;
   if (state.approvedUserId) fields.approvedUserId = state.approvedUserId;
@@ -780,7 +824,66 @@ function matchesEventAttempt(state: CustomLoginState, event: CustomLoginEvent) {
   return 'attemptId' in event && Boolean(event.attemptId) && state.attemptId === event.attemptId;
 }
 
+export function isLoginEmail(value: string) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}
+
+export function emailResendRemainingMs(resendAt: number | undefined, now: number) {
+  return Math.max(0, (resendAt ?? 0) - now);
+}
+
+function toEmailForm(
+  state: CustomLoginState,
+  options: { enteredAccount: string; notice?: CustomLoginNotice | null; keepPendingCaptcha?: boolean }
+): EmailLoginFormState {
+  const { enteredAccount, notice = null, keepPendingCaptcha } = options;
+  return {
+    ...baseFields(state),
+    site: 'nodeseek',
+    phase: 'email_form',
+    enteredAccount: isLoginEmail(enteredAccount) ? enteredAccount.trim() : '',
+    inlineCaptcha: null,
+    inlineCaptchaGeneration: keepPendingCaptcha ? state.inlineCaptchaGeneration : state.inlineCaptchaGeneration + 1,
+    attemptId: null,
+    lastOutcome: null,
+    lastReceipt: null,
+    notice
+  };
+}
+
+function submitEmail(
+  state: EmailLoginFormState,
+  event: Extract<CustomLoginEvent, { type: 'submit-email' }>
+): EmailLoginFormState | EmailSubmissionState {
+  if (!event.attemptId || !isLoginEmail(state.enteredAccount)) return state;
+  const submission = {
+    ...baseFields(state),
+    phase: 'clean_submit_stage2' as const,
+    site: 'nodeseek' as const,
+    enteredAccount: state.enteredAccount.trim(),
+    attemptId: event.attemptId,
+    twoFactorChallenge: null,
+    notice: null
+  };
+  if (event.action === 'email-send') {
+    if (!state.inlineCaptcha || emailResendRemainingMs(state.resendAt, event.now) > 0) return state;
+    return {
+      ...submission,
+      submitKind: event.action,
+      captchaPayload: state.inlineCaptcha,
+      stageStatusText: '正在发送验证码…'
+    };
+  }
+  return { ...submission, submitKind: event.action, captchaPayload: null, stageStatusText: '正在验证邮箱验证码…' };
+}
+
 function expiredCaptcha(state: CustomLoginState) {
+  if (state.phase === 'clean_submit_stage2' && state.submitKind === 'email-send') {
+    return toEmailForm(state, {
+      enteredAccount: state.enteredAccount,
+      notice: { tone: 'warning', message: '人机验证已过期，请重新验证。' }
+    });
+  }
   return toCustomForm(state, {
     bumpInlineGeneration: true,
     notice: { tone: 'warning', message: '上次人机验证已过期，请重新验证。' }
@@ -816,12 +919,13 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
   }
 
   if (event.type === 'open-site-login-webview') {
-    if (state.phase !== 'custom_form' && state.phase !== 'two_factor') return state;
+    if (state.phase !== 'custom_form' && state.phase !== 'two_factor' && state.phase !== 'email_form') return state;
     const attemptId = trimNonEmpty(event.attemptId);
     if (!attemptId) return state;
     const fromForm = state.phase === 'custom_form';
     return toSiteLoginWebView(state, {
       attemptId,
+      ...(state.phase === 'email_form' ? { returnToEmail: emailReturn(state.enteredAccount) } : {}),
       notice: null,
       lastOutcome: fromForm ? null : state.lastOutcome
     });
@@ -869,7 +973,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       notice: null,
       approvedUserId: state.lastOutcome.actualUser.id,
       pendingReceipt: state.lastReceipt,
-      returnPhaseOnUnconfirmed: state.phase
+      returnOnUnconfirmed: { kind: state.phase }
     };
   }
 
@@ -881,6 +985,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       return state;
     }
 
+    case 'email_form':
     case 'custom_form': {
       if (event.type === 'inline-captcha-ready') {
         if (
@@ -907,6 +1012,21 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
             event.remount === true ? state.inlineCaptchaGeneration + 1 : state.inlineCaptchaGeneration,
           notice: event.notice === undefined ? state.notice : event.notice && { ...event.notice, source: 'captcha' }
         };
+      }
+      if (state.phase === 'email_form') {
+        if (event.type === 'email-back-to-form')
+          return toCustomForm(state, { notice: null, bumpInlineGeneration: !!state.inlineCaptcha });
+        if (event.type === 'edit-email') return { ...state, enteredAccount: event.enteredAccount, notice: null };
+        if (event.type === 'submit-email') return submitEmail(state, event);
+        return state;
+      }
+      if (event.type === 'open-email-login' && state.site === 'nodeseek') {
+        // During the cooldown the email form removes the widget. Retire it now,
+        // even if the user stays here until a new widget appears.
+        return toEmailForm(state, {
+          enteredAccount: event.enteredAccount,
+          keepPendingCaptcha: !state.inlineCaptcha && emailResendRemainingMs(state.resendAt, event.now) === 0
+        });
       }
       if (event.type === 'select-yaohuo-engine') {
         if (state.site !== 'yaohuo' || event.engine === state.yaohuoEngine) return state;
@@ -1002,8 +1122,43 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     case 'clean_submit_stage2': {
       if (!matchesEventAttempt(state, event)) return state;
       if (event.type === 'stage2-captcha-expired' && !state.submissionDispatched) return expiredCaptcha(state);
+      if (state.submitKind === 'email-send' || state.submitKind === 'email-login') {
+        if (event.type === 'stage2-rejected') {
+          return toEmailForm(state, {
+            enteredAccount: state.enteredAccount,
+            notice: { tone: 'error', message: event.receipt.message }
+          });
+        }
+        // Sending a code can never authenticate. Even a lost delivery response must not start an identity read.
+        if (state.submitKind === 'email-send') {
+          if (event.type === 'stage2-email-delivery') {
+            const notice: CustomLoginNotice =
+              event.delivery === 'sent'
+                ? { tone: 'info', message: '验证码已发送，请查收邮件。' }
+                : { tone: 'warning', message: '暂时无法确认是否发送成功，请先检查邮箱。' };
+            return {
+              ...toEmailForm(state, { enteredAccount: state.enteredAccount, notice }),
+              resendAt: event.now + 60_000
+            };
+          }
+          if (event.type === 'stage2-access-challenge') {
+            return {
+              ...baseFields(state),
+              phase: 'access_challenge',
+              attemptId: state.attemptId,
+              continuation: emailReturn(state.enteredAccount)
+            };
+          }
+          return state;
+        }
+      } else if (event.type === 'stage2-require-email' && state.site === 'nodeseek') {
+        return toEmailForm(state, {
+          enteredAccount: event.email ?? state.enteredAccount,
+          notice: { tone: 'info', message: 'NodeSeek 需要邮箱验证，请使用绑定的邮箱继续登录。' }
+        });
+      }
       if (event.type === 'stage2-require-2fa') {
-        if (event.challenge.site !== state.site) return state;
+        if (event.challenge.site !== state.site || state.submitKind === 'email-login') return state;
         return {
           ...baseFields(state),
           phase: 'two_factor',
@@ -1035,7 +1190,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
                   site: state.site,
                   reason: 'cf-challenge'
                 },
-                returnPhaseOnUnconfirmed: 'custom_form'
+                returnOnUnconfirmed: verificationReturn(state)
               }
             : !event.captchaUnused
               ? { kind: 'restart' }
@@ -1050,7 +1205,6 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       if (event.type === 'stage2-redirect-site-login') {
         return toSiteLoginWebView(state, {
           attemptId: state.attemptId,
-          targetUrl: event.targetUrl,
           notice: event.message ? { tone: 'info', message: event.message } : null
         });
       }
@@ -1191,6 +1345,12 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     case 'access_challenge': {
       if (event.type === 'site-login-webview-back-to-form') {
         if (state.continuation.kind === 'check') return state;
+        if (state.continuation.kind === 'email') {
+          return toEmailForm(state, {
+            enteredAccount: state.continuation.enteredAccount,
+            notice: { tone: 'info', message: '请检查邮箱。如未收到验证码，请重新验证后再发送。' }
+          });
+        }
         return toCustomForm(state, {
           notice: { tone: 'info', message: '请重新完成人机验证后登录。' },
           bumpInlineGeneration: true
@@ -1227,7 +1387,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         attemptId: state.attemptId,
         pendingReceipt: next.pendingReceipt,
         lastReceipt: next.pendingReceipt,
-        returnPhaseOnUnconfirmed: next.returnPhaseOnUnconfirmed,
+        returnOnUnconfirmed: next.returnOnUnconfirmed,
         approvedUserId: next.approvedUserId,
         verificationChallengeHandled: true,
         notice: null
@@ -1240,6 +1400,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         return {
           ...state,
           baseline: createInitialAuthBaseline({ site: state.site, status: 'anonymous', identityTrust: 'none' }),
+          returnToEmail: undefined,
           linuxDoInitialization: undefined,
           notice: null,
           lastReceipt: null,
@@ -1257,6 +1418,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         );
       }
       if (event.type === 'site-login-webview-back-to-form') {
+        if (state.returnToEmail) return toEmailForm(state, state.returnToEmail);
         return toCustomForm(state, { notice: event.notice ?? null, bumpInlineGeneration: true });
       }
       return state;
@@ -1300,7 +1462,10 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
           notice: null
         };
       }
-      if (event.type === 'restart-login') return toCustomForm(state, { notice: null, bumpInlineGeneration: true });
+      if (event.type === 'restart-login') {
+        if (state.returnOnUnconfirmed.kind === 'email') return toEmailForm(state, state.returnOnUnconfirmed);
+        return toCustomForm(state, { notice: null, bumpInlineGeneration: true });
+      }
       return state;
     }
 
@@ -1351,7 +1516,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
                 kind: 'check',
                 pendingReceipt: state.pendingReceipt,
                 approvedUserId: state.approvedUserId,
-                returnPhaseOnUnconfirmed: state.returnPhaseOnUnconfirmed
+                returnOnUnconfirmed: state.returnOnUnconfirmed
               },
               notice
             };
@@ -1372,9 +1537,12 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         state.pendingReceipt.reason === 'yaohuo-risk' &&
         !outcome.actualUser;
       // Keep the candidate on the native form once inspected, so it cannot outlive a WebView account change.
+      if (state.returnOnUnconfirmed.kind === 'email' && outcome.kind !== 'ambiguous-baseline-account') {
+        return toEmailForm(state, { enteredAccount: state.returnOnUnconfirmed.enteredAccount, notice });
+      }
       const confirmWithoutWebView = state.site === 'linuxdo' && outcome.kind === 'ambiguous-baseline-account';
       if (
-        (state.returnPhaseOnUnconfirmed === 'site_login_webview' && !confirmWithoutWebView) ||
+        (state.returnOnUnconfirmed.kind === 'site_login_webview' && !confirmWithoutWebView) ||
         needsYaohuoVerification
       ) {
         return toSiteLoginWebView(state, {

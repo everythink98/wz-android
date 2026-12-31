@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
-import { prepareRequestToSend, rejectUnauthorizedResponse } from '@/platform/network/request';
+import { prepareRequestToSend } from '@/platform/network/request';
+import { rejectUnauthorizedResponse } from '@/sources/forumAuthorization';
 import {
   captureDiscoursePolicyRead,
   readDiscoursePolicyWriteBlock,

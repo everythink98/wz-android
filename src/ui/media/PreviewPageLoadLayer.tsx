@@ -1,37 +1,18 @@
 import { observeImage } from '@/platform/media/imageObservation';
-import { useMemo, useEffect } from 'react';
-import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
+import { useMemo, useEffect, type Ref } from 'react';
+import { previewImagePolicy, type ImagePreviewItem } from '@/platform/media/imagePreviewCatalog';
+import type { DisplayedPacketCover } from '@/platform/media/linuxDoPacketDocument';
+import { LinuxDoPacketCover } from '@/ui/content/LinuxDoPacketCover';
 import { Platform, StyleSheet, type ImageURISource } from 'react-native';
-import { Image as ExpoImage, type ImageLoadEventData, type ImageProgressEventData } from 'expo-image';
-
+import { Image as ExpoImage } from 'expo-image';
+import type { PreviewLoad } from './previewLoad';
 import { compatibleImageRequestIdentity, type CompatibleSvgArtifact } from '@/platform/media/compatibleImageSources';
-import type { ImagePreviewItem } from '@/platform/media/imagePreviewCatalog';
 import { useImageLoadDiagnostics } from '@/platform/media/imageLoadDiagnostics';
 import { type PreviewBitmapDecodeTarget, withPreviewBitmapDecodeTarget } from '@/platform/media/previewBitmapBudget';
 import type { PreviewRegion } from './PreviewRegionImage';
 import { previewStyles as styles } from './styles';
 
-export function PreviewPageLoadLayer({
-  active,
-  showSvgDocument,
-  showContinuityPoster,
-  svgRegion,
-  displaySource,
-  item,
-  decodeTarget,
-  index,
-  knownArtifact,
-  mediaSessionIdentity,
-  originalSource,
-  requestIdentity,
-  retryVersion,
-  sourceIdentity,
-  onDisplay,
-  onError,
-  onLoad,
-  onLoadStart,
-  onProgress
-}: {
+type PreviewImageProps = {
   active: boolean;
   showSvgDocument: boolean;
   showContinuityPoster: boolean;
@@ -42,16 +23,54 @@ export function PreviewPageLoadLayer({
   index: number;
   knownArtifact: CompatibleSvgArtifact | null;
   mediaSessionIdentity: string;
-  originalSource: ImageURISource;
-  requestIdentity: string;
-  retryVersion: number;
-  sourceIdentity: string;
-  onDisplay: () => void;
-  onError: (diagnosticSource: ImageURISource) => void;
-  onLoad: (event: ImageLoadEventData) => void;
-  onLoadStart: () => void;
-  onProgress: (event: ImageProgressEventData) => void;
+  load: PreviewLoad;
+  reducedMotion: boolean;
+};
+
+export function PreviewPageLoadLayer({
+  packetExportRef,
+  imageSize,
+  ...props
+}: PreviewImageProps & {
+  packetExportRef?: Ref<DisplayedPacketCover>;
+  imageSize: { width: number; height: number };
 }) {
+  const { item, load, mediaSessionIdentity } = props;
+  const policy = previewImagePolicy(item.originalUri, load.request.contentSource);
+  if (policy.kind === 'packet-cover') {
+    return (
+      <LinuxDoPacketCover
+        exportRef={packetExportRef}
+        key={JSON.stringify([mediaSessionIdentity, load.sourceIdentity, load.retryVersion])}
+        cover={item.originalUri}
+        dimensions={imageSize}
+        settle={(outcome) => (outcome === 'displayed' ? load.displayed() : load.fail('native-error'))}
+      />
+    );
+  }
+  return <PreviewImage {...props} cachePolicy={policy.cachePolicy} />;
+}
+
+function PreviewImage({
+  active,
+  showSvgDocument,
+  showContinuityPoster,
+  svgRegion,
+  displaySource,
+  item,
+  decodeTarget,
+  index,
+  knownArtifact,
+  mediaSessionIdentity,
+  load,
+  reducedMotion,
+  cachePolicy
+}: PreviewImageProps & { cachePolicy: 'none' | 'disk' }) {
+  const {
+    request: { source: originalSource, identity: requestIdentity },
+    retryVersion,
+    sourceIdentity
+  } = load;
   const svgPreview = useMemo(() => ({ scale: svgRegion.scale, ...svgRegion.viewport }), [svgRegion]);
   const source = knownArtifact?.posterSource ?? originalSource;
   const boundedSource = useMemo(() => withPreviewBitmapDecodeTarget(source, decodeTarget), [source, decodeTarget]);
@@ -78,13 +97,16 @@ export function PreviewPageLoadLayer({
     return () => observeImage(owner, underlayIdentity, 'preview-underlay', 'released');
   }, [underlayIdentity]);
 
+  const animatedPoster = active && !!knownArtifact?.animated && !reducedMotion;
   function handleDisplay() {
     diagnostic.displayed();
-    onDisplay();
+    if (knownArtifact) load.posterDisplayed(knownArtifact, active, animatedPoster);
+    else load.displayed();
   }
   function handleError(error: unknown) {
     diagnostic.failed(error);
-    onError(diagnostic.source);
+    if (knownArtifact) void load.posterFailed(knownArtifact, active, animatedPoster);
+    else void load.nativeError(diagnostic.source);
   }
 
   if (knownArtifact) {
@@ -121,7 +143,7 @@ export function PreviewPageLoadLayer({
         allowDownscaling
         key="display-underlay"
         testID={underlay ? `preview-display-underlay-${index}` : `preview-hidden-underlay-owner-${index}`}
-        cachePolicy={isLinuxDoPacketCover(item.displayUri) ? 'none' : 'disk'}
+        cachePolicy={previewImagePolicy(item.displayUri).cachePolicy}
         contentFit="contain"
         pointerEvents="none"
         priority={underlay && active ? 'high' : 'low'}
@@ -139,7 +161,7 @@ export function PreviewPageLoadLayer({
         collectSvgAnimation
         svgPreview={Platform.OS === 'android' ? svgPreview : undefined}
         testID={`preview-image-${index}`}
-        cachePolicy={isLinuxDoPacketCover(item.originalUri) ? 'none' : 'disk'}
+        cachePolicy={cachePolicy}
         contentFit="contain"
         priority={active ? 'high' : 'low'}
         recyclingKey={`${requestIdentity}:${retryVersion}:native`}
@@ -149,10 +171,10 @@ export function PreviewPageLoadLayer({
         onError={handleError}
         onLoad={(event) => {
           diagnostic.loaded(event.cacheType);
-          onLoad(event);
+          load.loaded(event, reducedMotion);
         }}
-        onLoadStart={onLoadStart}
-        onProgress={onProgress}
+        onLoadStart={() => load.begin()}
+        onProgress={({ loaded, total }) => load.progress(loaded, total)}
       />
     </>
   );

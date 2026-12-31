@@ -23,6 +23,7 @@ import com.facebook.react.bridge.JavaOnlyMap
 import com.facebook.react.bridge.UIManager
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlags
 import com.facebook.react.uimanager.DisplayMetricsHolder
+import com.facebook.react.uimanager.ReactStylesDiffMap
 import com.facebook.react.uimanager.UIManagerHelper
 import com.facebook.react.uimanager.common.UIManagerType
 import com.facebook.react.uimanager.events.EventDispatcher
@@ -72,6 +73,41 @@ class MaintainVisibleScrollPositionHelperTest {
     flags.close()
     maps.close()
     DisplayMetricsHolder.setScreenDisplayMetrics(null)
+  }
+
+  @Test
+  fun onlyTheOptedInRevealSuppressesTheAutomaticScrollbarFlash() {
+    val flashes = mutableListOf<Boolean>()
+    val scroll = object : ReactScrollView(context) {
+      override fun awakenScrollBars(startDelay: Int, invalidate: Boolean): Boolean =
+          super.awakenScrollBars(startDelay, invalidate).also { flashes.add(it) }
+
+      fun flashWhileScrolling() = awakenScrollBars(0, true)
+    }
+    val manager = ReactScrollViewManager()
+    fun suppress(value: Boolean?) {
+      manager.updateProperties(scroll, ReactStylesDiffMap(JavaOnlyMap.of("suppressScrollbarOnReveal", value)))
+    }
+    fun reveal(): Boolean {
+      scroll.onVisibilityAggregated(false)
+      flashes.clear()
+      scroll.onVisibilityAggregated(true)
+      return flashes.single()
+    }
+    val activity = Robolectric.buildActivity(Activity::class.java).setup()
+    try {
+      scroll.isVerticalScrollBarEnabled = true
+      scroll.isScrollbarFadingEnabled = true
+      activity.get().setContentView(scroll)
+      assertTrue(reveal())
+      suppress(true)
+      assertFalse(reveal())
+      assertTrue(scroll.flashWhileScrolling())
+      suppress(null)
+      assertTrue(reveal())
+    } finally {
+      activity.pause().stop().destroy()
+    }
   }
 
   @Test

@@ -139,12 +139,12 @@ describe('notification screens', () => {
   it('reports visible private floors on layout and stops measuring when stationary or covered', async () => {
     jest.useFakeTimers();
     const onPrivateVisiblePosts = jest.fn<(floors: readonly number[]) => void>();
+    const contentHtml = '<img src="https://linux.do/uploads/photo.png" alt="楼层图片">';
     const props = detailProps({
-      detail: {
-        notification: { ...notification, kind: 'private-message' as const },
-        title: '私信',
-        messages: [{ id: 'read-2', postNumber: 2, author: 'alice', createdAt: null, contentText: '正文' }]
-      },
+      detail: privateMessageDetail({
+        source: 'linuxdo',
+        messages: [{ id: 'read-2', postNumber: 2, author: 'alice', createdAt: null, contentHtml }]
+      }),
       onPrivateVisiblePosts
     });
     try {
@@ -169,6 +169,17 @@ describe('notification screens', () => {
       await act(() => jest.advanceTimersByTime(3000));
       expect(onPrivateVisiblePosts).not.toHaveBeenCalled();
       await view.rerender(<NotificationDetailScreen {...props} />);
+      await act(() => jest.advanceTimersByTime(30));
+      expect(onPrivateVisiblePosts).toHaveBeenLastCalledWith([2]);
+
+      const lateLayout = view.getByTestId('notification-message-read-2').props.onLayout;
+      await fireEvent.press(view.getByLabelText('预览图片：楼层图片'));
+      expect(onPrivateVisiblePosts).toHaveBeenLastCalledWith([]);
+      onPrivateVisiblePosts.mockClear();
+      await act(() => lateLayout(layoutEvent(360, 120, 30)));
+      await act(() => jest.advanceTimersByTime(30));
+      expect(onPrivateVisiblePosts).not.toHaveBeenCalled();
+      await fireEvent.press(view.getByLabelText('关闭图片预览'));
       await act(() => jest.advanceTimersByTime(30));
       expect(onPrivateVisiblePosts).toHaveBeenLastCalledWith([2]);
       await view.unmount();

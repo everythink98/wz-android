@@ -14,7 +14,10 @@ import type { LinuxDoVerificationRequest, RequestReadVerification } from '@/foru
 import type { ReadGateway } from '@/sources/readGateway';
 import type { RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import type { AccountHostsProps } from './AccountHosts';
+import type { useAccountCredentialController } from './useAccountCredentialController';
+import type { useLinuxDoCreditAuthController } from './useLinuxDoCreditAuthController';
 import type { useLinuxDoLevel } from './useLinuxDoLevel';
+import type { useNodeImageAuthController } from './useNodeImageAuthController';
 import type { useNodeSeekAttendance } from './useNodeSeekAttendance';
 import type { useStoreAccess } from './useStoreAccess';
 
@@ -50,12 +53,15 @@ export type AccountRuntime = {
   };
   center: {
     store: ReturnType<typeof useStoreAccess>['access'];
-    linuxDoCredit: Pick<AccountHostsProps['linuxDoCredit'], 'open' | 'connectSilently' | 'busy'>;
+    linuxDoCredit: Pick<ReturnType<typeof useLinuxDoCreditAuthController>, 'open' | 'connectSilently' | 'busy'>;
     linuxDoLevel: ReturnType<typeof useLinuxDoLevel>['level'];
     nodeSeek: ReturnType<typeof useNodeSeekAttendance>;
-    credentials: Pick<AccountHostsProps['credentials'], 'credentialSummaries' | 'pendingCredentialFillSite'>;
+    credentials: Pick<
+      ReturnType<typeof useAccountCredentialController>,
+      'credentialSummaries' | 'pendingCredentialFillSite'
+    >;
     handleAccountCenterCommand: (command: AccountCenterCommand) => Promise<void>;
-    nodeImage: Pick<AccountHostsProps['nodeImage'], 'key'>;
+    nodeImage: Pick<ReturnType<typeof useNodeImageAuthController>, 'key'>;
   };
   hosts: {
     beginLinuxDoPacketAuthorization: () => LinuxDoPacketAuthorization | null;

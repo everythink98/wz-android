@@ -6,7 +6,8 @@ import { type LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import type { ForumReadSession } from '@/domain/forum/readPlan';
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
-import type { ReadGatewayReadContext, SiteReadAccess } from './readSession';
+import type { ReadGatewayReadContext } from './readSession';
+import type { SiteRead } from './siteRead';
 
 const loadNodeSeekAccountData = () => import('@/sources/nodeseek/accountData');
 const loadYaohuoAccountData = () => import('@/sources/yaohuo/accountData');
@@ -26,18 +27,10 @@ type ManagedLinuxDoLevelProfileOptions = Omit<
 };
 
 type AccountDiagnostic = 'getAccountOverview' | 'getAccountLedger' | 'attendance';
-type ReadAccount = <T>(
-  source: SessionSource,
-  diagnostic: AccountDiagnostic | 'getLevelProfile',
-  request: 'account-data' | 'level',
-  load: (credentials: SiteReadAccess & { fetcher: Fetcher; signal?: AbortSignal }) => Promise<T>,
-  context?: ReadGatewayReadContext,
-  signal?: AbortSignal
-) => Promise<T>;
 
 // Account endpoints bind userId to the session actually used for the request.
 // Level data is keyed by the confirmed forum username instead.
-export function createAccountDataReads(read: ReadAccount, current: (source: SessionSource) => ForumReadSession) {
+export function createAccountDataReads(read: SiteRead, current: (source: SessionSource) => ForumReadSession) {
   type AccountAccess = { fetcher: Fetcher; nodeSeekUserAgent?: string; userAgent?: string };
   const forAccount =
     <Options extends ManagedAccountDataOptions, T>(
@@ -47,10 +40,9 @@ export function createAccountDataReads(read: ReadAccount, current: (source: Sess
     ) =>
     (options: Options, context?: ReadGatewayReadContext) =>
       read(
-        source,
-        diagnosticOperation,
-        'account-data',
-        (credentials) => {
+        { source, signal: options.signal },
+        { diagnostic: diagnosticOperation, operation: 'account-data', context },
+        ({ source, ...credentials }) => {
           const userId = options.userId.trim();
           if (!userId || current(source).identityKey !== accountUserIdentityKey(source, userId)) {
             throw new RequestCanceledError();
@@ -60,9 +52,7 @@ export function createAccountDataReads(read: ReadAccount, current: (source: Sess
               ? { fetcher: credentials.fetcher, userAgent: credentials.discourseAuth?.userAgent }
               : credentials;
           return operation({ ...options, userId, ...access });
-        },
-        context,
-        options.signal
+        }
       );
 
   return {
@@ -122,9 +112,8 @@ export function createAccountDataReads(read: ReadAccount, current: (source: Sess
       context?: ReadGatewayReadContext
     ): Promise<LinuxDoLevelProfile> {
       return read(
-        source,
-        'getLevelProfile',
-        'level',
+        { source, signal: options.signal },
+        { diagnostic: 'getLevelProfile', operation: 'level', context },
         async ({ discourseAuth, fetcher, signal }) => {
           const identity = discourseAuth?.identityKey;
           const expectedUsername = identity?.startsWith('linuxdo:') ? identity.slice('linuxdo:'.length) : undefined;
@@ -143,9 +132,7 @@ export function createAccountDataReads(read: ReadAccount, current: (source: Sess
             fetcher,
             signal
           });
-        },
-        context,
-        options.signal
+        }
       );
     }
   };

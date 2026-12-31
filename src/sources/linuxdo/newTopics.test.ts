@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { htmlResponse, jsonResponse, linuxDoListResponse, withResponseUrl } from '../../../tests/helpers/jsonResponse';
 import { UPLOAD_SINGLE_SHOT_HEADER, type Fetcher } from '@/platform/network/request';
 import { readLinuxDoSubscription, watchLinuxDoNewTopics, type NewTopicListener } from './newTopics';
-import { getLinuxDoNewTopics } from './reader';
+import { getLinuxDoNewTopics } from './feed';
 import { createReadGateway } from '@/sources/readGateway';
 import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
 

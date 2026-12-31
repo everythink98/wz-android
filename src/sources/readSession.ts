@@ -9,13 +9,12 @@ import { isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalo
 import type { RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import { FORUM_READ_COOKIE_POLICY_HEADER } from '@/platform/network/browserFetchIntent';
 import {
-  rejectUnauthorizedResponse,
-  requireForumAuthorization,
   RequestCanceledError,
   withAbortableTimeout,
   type Fetcher,
   type RequestOptions
 } from '@/platform/network/request';
+import { rejectUnauthorizedResponse, requireForumAuthorization } from './forumAuthorization';
 import { classifyForumSessionResponse, linuxDoRecheck } from './sessionFailure';
 import type { LinuxDoReadAuth } from '@/sources/linuxdo/reader';
 

@@ -722,30 +722,38 @@ function xtermRowsTerminalHtml(xtermRows: HTMLElement) {
   return terminalCodeBlockContentHtml(rows.map(xtermRowHtml).join('<br />'));
 }
 
+function terminalRootHtml(root: HTMLElement) {
+  const xtermRows = root.matches('.xterm-rows') ? root : root.querySelector('.xterm-rows');
+  if (xtermRows) {
+    const replacement = xtermRowsTerminalHtml(xtermRows);
+    if (root === xtermRows) return replacement || undefined;
+    if (replacement) transformForumElements(root, [xtermRows], () => replacementNodes(replacement));
+    return root.innerHTML;
+  }
+  if (root.matches('.terminal-container')) {
+    const nested = root.querySelectorAll('pre, textarea');
+    if (nested.length) {
+      transformForumElements(root, nested, (node) =>
+        replacementNodes(terminalCodeBlockHtml(nodeSeekTerminalText(node)))
+      );
+      return root.innerHTML;
+    }
+  }
+  return terminalCodeBlockHtml(nodeSeekTerminalText(root));
+}
+
 function nodeSeekMagicTabContentHtml(body: HTMLElement) {
   const roots = body.querySelectorAll('.terminal-container, .xterm-rows, pre, textarea');
-  if (!roots.length) {
-    const children = body.childNodes.filter((node) => node.toString().trim());
-    if (children.length === 1 && nodeTagName(children[0]) === 'code') roots.push(children[0] as HTMLElement);
+  const children = body.childNodes.filter((node) => !(node instanceof TextNode && !node.rawText.trim()));
+  const only = children.length === 1 ? children[0] : undefined;
+  // A standalone block can go straight into the report. Parsing it here too would
+  // build and serialize a second DOM with a node for every line break.
+  if (only instanceof HTMLElement && (only === roots[0] || (!roots.length && nodeTagName(only) === 'code'))) {
+    return (terminalRootHtml(only) ?? body.innerHTML).trim();
   }
   transformForumElements(body, roots, (root) => {
-    const xtermRows = root.matches('.xterm-rows') ? root : root.querySelector('.xterm-rows');
-    if (xtermRows) {
-      const replacement = xtermRowsTerminalHtml(xtermRows);
-      if (root === xtermRows) return replacement ? replacementNodes(replacement) : undefined;
-      if (replacement) transformForumElements(root, [xtermRows], () => replacementNodes(replacement));
-      return replacementNodes(root.innerHTML);
-    }
-    if (root.matches('.terminal-container')) {
-      const nestedTerminalRoots = root.querySelectorAll('pre, textarea');
-      if (nestedTerminalRoots.length) {
-        transformForumElements(root, nestedTerminalRoots, (nestedRoot) =>
-          replacementNodes(terminalCodeBlockHtml(nodeSeekTerminalText(nestedRoot)))
-        );
-        return replacementNodes(root.innerHTML);
-      }
-    }
-    return replacementNodes(terminalCodeBlockHtml(nodeSeekTerminalText(root)));
+    const html = terminalRootHtml(root);
+    return html === undefined ? undefined : replacementNodes(html);
   });
   return body.innerHTML.trim();
 }

@@ -1,8 +1,8 @@
-diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/FeedPopAnimation.java b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/FeedPopAnimation.java
+diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/PixelAlignedSlide.java b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/PixelAlignedSlide.java
 new file mode 100644
-index 0000000..0c98bee
+index 0000000..13cb80c
 --- /dev/null
-+++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/FeedPopAnimation.java
++++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/PixelAlignedSlide.java
 @@ -0,0 +1,124 @@
 +package com.swmansion.rnscreens;
 +
@@ -21,49 +21,49 @@ index 0000000..0c98bee
 +import org.xmlpull.v1.XmlPullParserException;
 +
 +/** Keeps both moving screens one viewport apart at whole physical pixels. */
-+public final class FeedPopAnimation {
++public final class PixelAlignedSlide {
 +    private final int viewportWidth;
-+    private final boolean openingLibrary;
++    private final boolean pushing;
 +    private final float[] values = new float[9];
-+    private Runnable onLibraryExitOffscreen;
++    private Runnable onExitOffscreen;
 +    private boolean enteringInitialized;
 +    private boolean supported = true;
 +    private long drawingTime = Long.MIN_VALUE;
 +    private int displacement;
 +
-+    private FeedPopAnimation(int viewportWidth, boolean openingLibrary, Runnable onLibraryExitOffscreen) {
++    private PixelAlignedSlide(int viewportWidth, boolean pushing, Runnable onExitOffscreen) {
 +        this.viewportWidth = viewportWidth;
-+        this.openingLibrary = openingLibrary;
-+        this.onLibraryExitOffscreen = onLibraryExitOffscreen;
++        this.pushing = pushing;
++        this.onExitOffscreen = onExitOffscreen;
 +    }
 +
-+    static FeedPopAnimation select(boolean standardPop, String from, String to, View root, int width) {
-+        if (!standardPop || width < 1 || from == null || !from.startsWith("Topic-") ||
-+                to == null || !to.startsWith("MainTabs-")) return null;
-+        return hasVisibleFeed(root) ? new FeedPopAnimation(width, false, null) : null;
++    static PixelAlignedSlide selectPop(boolean standard, boolean retainPreviousScreen, String anchorID,
++                                        View root, int width) {
++        if (!standard || !retainPreviousScreen || width < 1) return null;
++        return hasVisibleAnchor(root, anchorID) ? new PixelAlignedSlide(width, false, null) : null;
 +    }
 +
-+    static boolean hasVisibleFeed(View root) {
-+        View feed = ReactFindViewUtil.findView(root, "wz-retained-feed-scroll");
-+        // A detached MainTabs fragment can still own the screen. Check only its local ancestor chain.
-+        while (feed != null && feed != root) {
-+            if (feed.getVisibility() != View.VISIBLE || feed.getAlpha() == 0f) return false;
-+            ViewParent parent = feed.getParent();
-+            feed = parent instanceof View ? (View) parent : null;
++    static boolean hasVisibleAnchor(View root, String anchorID) {
++        if (anchorID == null || anchorID.isEmpty()) return false;
++        View anchor = ReactFindViewUtil.findView(root, anchorID);
++        // A detached fragment can still own the screen. Check only its local ancestor chain.
++        while (anchor != null && anchor != root) {
++            if (anchor.getVisibility() != View.VISIBLE || anchor.getAlpha() == 0f) return false;
++            ViewParent parent = anchor.getParent();
++            anchor = parent instanceof View ? (View) parent : null;
 +        }
-+        return feed == root;
++        return anchor == root;
 +    }
 +
-+    static FeedPopAnimation selectLibraryPush(boolean standardPush, String from, String to, int width,
-+                                              Runnable onExitOffscreen) {
-+        if (!standardPush || width < 1 || from == null || !from.startsWith("MainTabs-") ||
-+                to == null || !to.startsWith("Library-")) return null;
-+        return new FeedPopAnimation(width, true, onExitOffscreen);
++    static PixelAlignedSlide selectPush(boolean standard, String from, String to, int width,
++                                         Runnable onExitOffscreen) {
++        if (!standard || width < 1 || !"source".equals(from) || !"target".equals(to)) return null;
++        return new PixelAlignedSlide(width, true, onExitOffscreen);
 +    }
 +
 +    Animation load(Context context, boolean entering, int resource) {
 +        if (!supported) return null;
-+        int expected = openingLibrary
++        int expected = pushing
 +                ? (entering ? R.anim.rns_slide_in_from_right : R.anim.rns_slide_out_to_left)
 +                : (entering ? R.anim.rns_slide_in_from_left : R.anim.rns_slide_out_to_right);
 +        if (resource == expected) {
@@ -108,7 +108,7 @@ index 0000000..0c98bee
 +            return;
 +        }
 +        float raw = values[Matrix.MTRANS_X];
-+        int origin = entering != openingLibrary ? viewportWidth : 0;
++        int origin = entering != pushing ? viewportWidth : 0;
 +        int nearest = Math.round(raw + origin);
 +        if (drawingTime != frame) {
 +            drawingTime = frame;
@@ -120,59 +120,55 @@ index 0000000..0c98bee
 +            return;
 +        }
 +        if (raw != aligned) matrix.setTranslate(aligned, 0f);
-+        if (openingLibrary && !entering && enteringInitialized && aligned == -viewportWidth &&
-+                onLibraryExitOffscreen != null) {
-+            Runnable hide = onLibraryExitOffscreen;
-+            onLibraryExitOffscreen = null;
++        if (pushing && !entering && enteringInitialized && aligned == -viewportWidth &&
++                onExitOffscreen != null) {
++            Runnable hide = onExitOffscreen;
++            onExitOffscreen = null;
 +            hide.run();
 +        }
 +    }
 +}
 diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
-index 10b64cf..a471e53 100644
+index 10b64cf..c8146f5 100644
 --- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
 +++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
-@@ -54,6 +54,7 @@ class KeyboardVisible(
- class ScreenStackFragment :
+@@ -55,4 +55,5 @@ class ScreenStackFragment :
      ScreenFragment,
      ScreenStackFragmentWrapper {
-+    internal var feedPopAnimation: FeedPopAnimation? = null
++    internal var pixelAlignedSlide: PixelAlignedSlide? = null
      private var appBarLayout: AppBarLayout? = null
      private var toolbar: Toolbar? = null
-     private var isToolbarShadowHidden = false
-@@ -352,8 +353,10 @@ class ScreenStackFragment :
-         enter: Boolean,
+@@ -353,6 +354,8 @@ class ScreenStackFragment :
          nextAnim: Int,
      ): Animation? {
 -        // Ensure onCreateAnimator is called
 -        return null
-+        val feedPop = feedPopAnimation
-+        feedPopAnimation = null
++        val slide = pixelAlignedSlide
++        pixelAlignedSlide = null
 +        // A null result preserves FragmentManager's standard animation or animator.
-+        return feedPop?.load(requireContext(), enter, nextAnim)
++        return slide?.load(requireContext(), enter, nextAnim)
      }
  
-     override fun onCreateAnimator(
 diff --git a/node_modules/react-native-screens/android/src/fabric/java/com/swmansion/rnscreens/NativeProxy.kt b/node_modules/react-native-screens/android/src/fabric/java/com/swmansion/rnscreens/NativeProxy.kt
-index 2f298744..e035fdd2 100644
+index 2f29874..7255c7e 100644
 --- a/node_modules/react-native-screens/android/src/fabric/java/com/swmansion/rnscreens/NativeProxy.kt
 +++ b/node_modules/react-native-screens/android/src/fabric/java/com/swmansion/rnscreens/NativeProxy.kt
 @@ -30,4 +30,13 @@ class NativeProxy {
          private val viewsMap = ConcurrentHashMap<Int, WeakReference<Screen>>()
  
 +        // Run on the UI thread. A prior mount or a superseded stack makes this a no-op.
-+        internal fun startRetainedFeedReturn(topicKey: String, rootKey: String) {
++        internal fun startRetainedPop(screenKey: String, rootKey: String) {
 +            for (ref in viewsMap.values) {
 +                val screen = ref.get() ?: continue
-+                if (screen.screenId != topicKey) continue
-+                (screen.container as? ScreenStack)?.startRetainedFeedReturn(screen, rootKey)
++                if (screen.screenId != screenKey) continue
++                (screen.container as? ScreenStack)?.startRetainedPop(screen, rootKey)
 +            }
 +        }
 +
          fun addScreenToMap(
              tag: Int,
 diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
-index 2372cac6..7379f170 100644
+index 2372cac..bafedc3 100644
 --- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
 +++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
 @@ -5,4 +5,5 @@ import android.graphics.Canvas
@@ -185,8 +181,8 @@ index 2372cac6..7379f170 100644
      }
  
 +    // The router has committed Back. The corresponding Fabric mount can arrive later.
-+    // Limit early dismissal to a fully attached Topic over a retained Feed.
-+    fun startRetainedFeedReturn(screen: Screen, rootKey: String) {
++    // Only a fully attached top screen over a retained root may be dismissed early.
++    fun startRetainedPop(screen: Screen, rootKey: String) {
 +        if (!isAttachedToWindow || width <= 0 || removalTransitionStarted ||
 +            dismissedWrappers.isNotEmpty() || fragmentManager?.isStateSaved != false ||
 +            fragmentManager?.isDestroyed != false || screenWrappers.size != 2 || stack.size != 2
@@ -195,11 +191,11 @@ index 2372cac6..7379f170 100644
 +        val top = stack[1]
 +        if (screenWrappers[0] !== root || screenWrappers[1] !== top || topScreenWrapper !== top ||
 +            top.screen !== screen || !screen.isAttachedToWindow ||
-+            screen.stackAnimation != StackAnimation.SLIDE_FROM_RIGHT || screen.screenId?.startsWith("Topic-") != true ||
++            screen.stackAnimation != StackAnimation.SLIDE_FROM_RIGHT || !screen.retainPreviousScreen ||
 +            !top.fragment.isResumed || top.fragment.view?.animation?.hasEnded() == false ||
-+            root.screen.screenId != rootKey || !rootKey.startsWith("MainTabs-") || root.screen.isBeingRemoved ||
++            root.screen.screenId != rootKey || root.screen.isBeingRemoved ||
 +            !root.fragment.isAdded || !root.fragment.isHidden || root.screen.activityState != Screen.ActivityState.ON_TOP ||
-+            !FeedPopAnimation.hasVisibleFeed(root.screen)
++            !PixelAlignedSlide.hasVisibleAnchor(root.screen, root.screen.retentionAnchorID)
 +        ) return
 +
 +        screen.startRemovalTransition()
@@ -208,27 +204,25 @@ index 2372cac6..7379f170 100644
 +
      override val topScreen: Screen?
          get() = topScreenWrapper?.screen
-@@ -216,4 +239,38 @@ class ScreenStack(
+@@ -216,4 +239,37 @@ class ScreenStack(
          }
  
-+        // A normal Topic covers Feed completely. Preserve the existing native view so showing
-+        // it on Back does not rebuild the whole Feed drawing tree at the start of the slide.
-+        val retainedFeed = screenWrappers.firstOrNull()?.takeIf { root ->
++        // Keep the root drawing tree across a single opaque push only while its anchor is visible.
++        val retainedRoot = screenWrappers.firstOrNull()?.takeIf { root ->
 +            screenWrappers.size == 2 && visibleBottom == null &&
-+                newTop?.screen?.screenId?.startsWith("Topic-") == true &&
++                newTop?.screen?.retainPreviousScreen == true &&
 +                newTop.screen.stackAnimation == StackAnimation.SLIDE_FROM_RIGHT &&
-+                root.screen.screenId?.startsWith("MainTabs-") == true &&
 +                root.fragment.isAdded && !dismissedWrappers.contains(root) &&
 +                root.screen.activityState !== Screen.ActivityState.INACTIVE &&
 +                ((root === topScreenWrapper && stack.size == 1 && !newTopAlreadyInStack) ||
 +                    (!topScreenWillChange && root.fragment.isHidden)) &&
-+                FeedPopAnimation.hasVisibleFeed(root.screen)
++                PixelAlignedSlide.hasVisibleAnchor(root.screen, root.screen.retentionAnchorID)
 +        }
 +
 +        if (topScreenWillChange) {
 +            val leaving = topScreenWrapper?.fragment as? ScreenStackFragment
 +            val arriving = newTop?.fragment as? ScreenStackFragment
-+            (arriving?.view as? ScreensCoordinatorLayout)?.restoreLibraryExitContent()
++            (arriving?.view as? ScreensCoordinatorLayout)?.restoreExitContent()
 +            // Replace, multi-pop and nested transitions keep FragmentManager's animations.
 +            val alignedSlide = if (leaving != null && arriving != null && stackAnimation == StackAnimation.SLIDE_FROM_RIGHT) {
 +                val standardPop = newTopAlreadyInStack && !shouldUseOpenAnimation && stack.size == 2 &&
@@ -237,22 +231,23 @@ index 2372cac6..7379f170 100644
 +                    stack[0] === topScreenWrapper && screenWrappers.size == 2 &&
 +                    screenWrappers[0] === topScreenWrapper && screenWrappers[1] === newTop
 +                val outgoingView = leaving.view as? ScreensCoordinatorLayout
-+                FeedPopAnimation.select(standardPop, leaving.screen.screenId, arriving.screen.screenId, arriving.screen, width)
-+                    ?: FeedPopAnimation.selectLibraryPush(standardPush, leaving.screen.screenId, arriving.screen.screenId, width) {
-+                        outgoingView?.hideOffscreenLibraryExitContent()
-+                    }
++                PixelAlignedSlide.selectPop(
++                    standardPop, leaving.screen.retainPreviousScreen, arriving.screen.retentionAnchorID, arriving.screen, width,
++                ) ?: PixelAlignedSlide.selectPush(
++                    standardPush, leaving.screen.pixelAlignedPush, arriving.screen.pixelAlignedPush, width,
++                ) { outgoingView?.hideOffscreenExitContent() }
 +            } else null
-+            leaving?.feedPopAnimation = alignedSlide
-+            arriving?.feedPopAnimation = alignedSlide
++            leaving?.pixelAlignedSlide = alignedSlide
++            arriving?.pixelAlignedSlide = alignedSlide
 +        }
          goingForward = shouldUseOpenAnimation
  
-@@ -276,5 +333,27 @@ class ScreenStack(
+@@ -276,5 +332,27 @@ class ScreenStack(
                  .takeWhile { it !== visibleBottom }
                  .filter { (it !== newTop && !dismissedWrappers.contains(it)) || it.screen.activityState === Screen.ActivityState.INACTIVE }
 -                .forEach { wrapper -> transaction.remove(wrapper.fragment) }
 +                .forEach { wrapper ->
-+                    if (wrapper === retainedFeed) {
++                    if (wrapper === retainedRoot) {
 +                        if (!wrapper.fragment.isHidden) {
 +                            wrapper.screen.changeAccessibilityMode(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS)
 +                            changeScreenFocusability(wrapper.screen, false)
@@ -276,7 +271,7 @@ index 2372cac6..7379f170 100644
 +            }
  
              // attach screens that just became visible
-@@ -301,5 +380,11 @@ class ScreenStack(
+@@ -301,5 +379,11 @@ class ScreenStack(
              topScreenWrapper = newTop as? ScreenStackFragmentWrapper
              stack.clear()
 -            stack.addAll(screenWrappers.asSequence().map { it as ScreenStackFragmentWrapper })
@@ -290,20 +285,20 @@ index 2372cac6..7379f170 100644
  
              // All screens that were displayed at some point in time should, confusingly,
 diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreensModule.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreensModule.kt
-index dfe947a9..212a70f7 100644
+index dfe947a..b9481fa 100644
 --- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreensModule.kt
 +++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreensModule.kt
 @@ -69,4 +69,8 @@ class ScreensModule(
      override fun getName(): String = NAME
  
-+    override fun startRetainedFeedReturn(topicKey: String, rootKey: String) {
-+        UiThreadUtil.runOnUiThread { NativeProxy.startRetainedFeedReturn(topicKey, rootKey) }
++    override fun startRetainedPop(screenKey: String, rootKey: String) {
++        UiThreadUtil.runOnUiThread { NativeProxy.startRetainedPop(screenKey, rootKey) }
 +    }
 +
      @DoNotStrip
      private fun startTransition(reactTag: Int?): IntArray {
 diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
-index d2156873..5f234136 100644
+index d215687..a522ca3 100644
 --- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
 +++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
 @@ -2,8 +2,11 @@ package com.swmansion.rnscreens.stack.views
@@ -321,11 +316,11 @@ index d2156873..5f234136 100644
 @@ -24,6 +27,46 @@ internal class ScreensCoordinatorLayout(
      )
  
-+    // FragmentManager hides the retained home while the opaque topic is on top.
++    // FragmentManager hides the retained root under an opaque screen.
 +    // GONE discards its drawing tree. Keep it non-interactive and transparent
 +    // after the exit slide, so a pop can reuse the original display lists.
 +    override fun setVisibility(visibility: Int) {
-+        if (isAttachedToWindow && fragment.screen.screenId?.startsWith("MainTabs-") == true) {
++        if (isAttachedToWindow && fragment.screen.retentionAnchorID != null) {
 +            if (visibility == GONE && fragment.isHidden && !fragment.isRemoving) {
 +                if (animation?.hasEnded() != false) alpha = 0f
 +                return
@@ -343,25 +338,25 @@ index d2156873..5f234136 100644
 +
      internal var blockFrameworkTransitionFinalization = false
      internal var needsTransitionFinalization = false
-+    private var libraryExitContentHidden = false
++    private var exitContentHidden = false
 +
-+    internal fun hideOffscreenLibraryExitContent() {
-+        if (fragment.isRemoving && !libraryExitContentHidden) {
-+            libraryExitContentHidden = true
++    internal fun hideOffscreenExitContent() {
++        if (fragment.isRemoving && !exitContentHidden) {
++            exitContentHidden = true
 +            invalidate()
 +        }
 +    }
 +
-+    internal fun restoreLibraryExitContent() {
-+        if (libraryExitContentHidden) {
-+            libraryExitContentHidden = false
++    internal fun restoreExitContent() {
++        if (exitContentHidden) {
++            exitContentHidden = false
 +            invalidate()
 +        }
 +    }
 +
 +    override fun dispatchDraw(canvas: Canvas) {
 +        // Keep ViewGroup's animation and detach callbacks while the off-screen subtree stops drawing.
-+        if (!libraryExitContentHidden || !fragment.isRemoving) super.dispatchDraw(canvas)
++        if (!exitContentHidden || !fragment.isRemoving) super.dispatchDraw(canvas)
 +    }
  
      override fun onApplyWindowInsets(insets: WindowInsets?): WindowInsets = super.onApplyWindowInsets(insets)
@@ -374,7 +369,7 @@ index d2156873..5f234136 100644
 @@ -48,4 +92,5 @@ internal class ScreensCoordinatorLayout(
  
      override fun startAnimation(animation: Animation) {
-+        restoreLibraryExitContent()
++        restoreExitContent()
          // For some reason View##onAnimationEnd doesn't get called for
          // exit transitions so we explicitly attach animation listener.
 @@ -97,4 +142,5 @@ internal class ScreensCoordinatorLayout(
@@ -402,7 +397,7 @@ index fcd9a7b8..cac1e181 100644
  )
  
 diff --git a/node_modules/react-native-screens/src/fabric/NativeScreensModule.ts b/node_modules/react-native-screens/src/fabric/NativeScreensModule.ts
-index d95e19c5..8cbf9501 100644
+index d95e19c..48bb497 100644
 --- a/node_modules/react-native-screens/src/fabric/NativeScreensModule.ts
 +++ b/node_modules/react-native-screens/src/fabric/NativeScreensModule.ts
 @@ -4,5 +4,7 @@ import type { TurboModule } from 'react-native';
@@ -410,36 +405,124 @@ index d95e19c5..8cbf9501 100644
  
 -export interface Spec extends TurboModule {}
 +export interface Spec extends TurboModule {
-+  startRetainedFeedReturn?(topicKey: string, rootKey: string): void;
++  startRetainedPop?(screenKey: string, rootKey: string): void;
 +}
  
  export default TurboModuleRegistry.get<Spec>('RNSModule');
 diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/Screen.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/Screen.kt
-index 2f2133bf..a4f8bfb7 100644
+index 2f2133b..87a39c0 100644
 --- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/Screen.kt
 +++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/Screen.kt
-@@ -500,7 +500,23 @@ class Screen(
-                     // TODO: find a better way to handle this scenario
+@@ -71,4 +71,9 @@ class Screen(
+         private set
+     var screenId: String? = null
++    var retentionAnchorID: String? = null
++    var retainPreviousScreen = false
++    var pixelAlignedPush: String? = null
++    var hideOnRemovalID: String? = null
++    var revealOnRemovalID: String? = null
+     var isStatusBarAnimated: Boolean? = null
+ 
+@@ -501,5 +506,23 @@ class Screen(
                      it.addView(View(context))
                  } else {
 -                    child?.let { view -> it.startViewTransition(view) }
 +                    child?.let { view ->
-+                        // Removal is committed. Stop compositing the animated SVG before
-+                        // the outgoing frame is retained, even if Fabric is still mounting.
-+                        when (view.getTag(com.facebook.react.R.id.view_tag_native_id)) {
-+                            "topic-svg-overlay" -> {
-+                                android.os.Trace.beginSection("WZ.Image.RetireSvgOverlay")
-+                                view.visibility = View.INVISIBLE
-+                                android.os.Trace.endSection()
-+                            }
-+                            "topic-svg-poster" -> {
-+                                android.os.Trace.beginSection("WZ.Image.ShowSvgPoster")
-+                                view.alpha = 1f
-+                                android.os.Trace.endSection()
++                        // Swap the outgoing layers before the framework retains this frame.
++                        val id = view.getTag(com.facebook.react.R.id.view_tag_native_id) as? String
++                        if (id != null) {
++                            when (id) {
++                                hideOnRemovalID -> {
++                                    android.os.Trace.beginSection("RNS.Screen.HideOnRemoval")
++                                    view.visibility = View.INVISIBLE
++                                    android.os.Trace.endSection()
++                                }
++                                revealOnRemovalID -> {
++                                    android.os.Trace.beginSection("RNS.Screen.RevealOnRemoval")
++                                    view.alpha = 1f
++                                    android.os.Trace.endSection()
++                                }
 +                            }
 +                        }
 +                        it.startViewTransition(view)
 +                    }
                  }
  
-                 if (child is ScreenStackHeaderConfig) {
+diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenViewManager.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenViewManager.kt
+index df9e242..97a0305 100644
+--- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenViewManager.kt
++++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenViewManager.kt
+@@ -393,4 +393,24 @@ open class ScreenViewManager :
+     }
+ 
++    override fun setRetentionAnchorID(view: Screen, value: String?) {
++        view.retentionAnchorID = value?.takeIf { it.isNotEmpty() }
++    }
++
++    override fun setRetainPreviousScreen(view: Screen, value: Boolean) {
++        view.retainPreviousScreen = value
++    }
++
++    override fun setPixelAlignedPush(view: Screen, value: String?) {
++        view.pixelAlignedPush = value
++    }
++
++    override fun setHideOnRemovalID(view: Screen, value: String?) {
++        view.hideOnRemovalID = value?.takeIf { it.isNotEmpty() }
++    }
++
++    override fun setRevealOnRemovalID(view: Screen, value: String?) {
++        view.revealOnRemovalID = value?.takeIf { it.isNotEmpty() }
++    }
++
+     override fun getExportedCustomDirectEventTypeConstants(): MutableMap<String, Any> =
+         mutableMapOf(
+diff --git a/node_modules/react-native-screens/src/types.tsx b/node_modules/react-native-screens/src/types.tsx
+index 3ec38fa..09824f3 100644
+--- a/node_modules/react-native-screens/src/types.tsx
++++ b/node_modules/react-native-screens/src/types.tsx
+@@ -389,4 +389,9 @@ export interface ScreenProps extends ViewProps {
+    */
+   screenId?: string | undefined;
++  retentionAnchorID?: string | undefined;
++  retainPreviousScreen?: boolean | undefined;
++  pixelAlignedPush?: 'none' | 'source' | 'target' | undefined;
++  hideOnRemovalID?: string | undefined;
++  revealOnRemovalID?: string | undefined;
+   /**
+    * In which orientation should the screen appear.
+diff --git a/node_modules/react-native-screens/lib/typescript/types.d.ts b/node_modules/react-native-screens/lib/typescript/types.d.ts
+index e0d2524..5500d1a 100644
+--- a/node_modules/react-native-screens/lib/typescript/types.d.ts
++++ b/node_modules/react-native-screens/lib/typescript/types.d.ts
+@@ -304,4 +304,9 @@ export interface ScreenProps extends ViewProps {
+      */
+     screenId?: string | undefined;
++    retentionAnchorID?: string | undefined;
++    retainPreviousScreen?: boolean | undefined;
++    pixelAlignedPush?: 'none' | 'source' | 'target' | undefined;
++    hideOnRemovalID?: string | undefined;
++    revealOnRemovalID?: string | undefined;
+     /**
+      * In which orientation should the screen appear.
+diff --git a/node_modules/react-native-screens/src/fabric/ScreenNativeComponent.ts b/node_modules/react-native-screens/src/fabric/ScreenNativeComponent.ts
+index 0d0085c..979eca3 100644
+--- a/node_modules/react-native-screens/src/fabric/ScreenNativeComponent.ts
++++ b/node_modules/react-native-screens/src/fabric/ScreenNativeComponent.ts
+@@ -67,4 +67,6 @@ type ReplaceAnimation = 'pop' | 'push';
+ type ScrollEdgeEffect = 'automatic' | 'hard' | 'soft' | 'hidden';
+ 
++type PixelAlignedPush = 'none' | 'source' | 'target';
++
+ type OptionalBoolean = 'undefined' | 'false' | 'true';
+ 
+@@ -90,4 +92,9 @@ export interface NativeProps extends ViewProps {
+     | undefined;
+   screenId?: CT.WithDefault<string, ''>;
++  retentionAnchorID?: CT.WithDefault<string, ''>;
++  retainPreviousScreen?: CT.WithDefault<boolean, false>;
++  pixelAlignedPush?: CT.WithDefault<PixelAlignedPush, 'none'>;
++  hideOnRemovalID?: CT.WithDefault<string, ''>;
++  revealOnRemovalID?: CT.WithDefault<string, ''>;
+   sheetAllowedDetents?: number[] | undefined;
+   sheetLargestUndimmedDetent?: CT.WithDefault<CT.Int32, -1>;

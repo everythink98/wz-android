@@ -1,12 +1,12 @@
 import {
   fetchWithTimeout,
   isDefinitiveHttpRejection,
-  unauthorizedResponse,
   withUploadTransport,
   type Fetcher,
   type RequestOptions,
   type UploadProgressEvent
 } from '@/platform/network/request';
+import { unauthorizedResponse } from '@/sources/forumAuthorization';
 import { isRecord } from '@/domain/shared/record';
 import { positiveInteger } from '@/domain/forum/numericValues';
 import { assertUploadResponseOrigin } from '@/platform/network/uploadOutcome';

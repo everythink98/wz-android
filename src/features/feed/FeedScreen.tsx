@@ -1,4 +1,5 @@
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
+import { transitionTargets } from '@/ui/navigation/transitionTargets';
 import { createFeedStyles } from './styles';
 import { recordStartupPhase } from '@/platform/diagnostics/startupTiming';
 import {
@@ -489,7 +490,8 @@ export const FeedScreen = memo(function FeedScreen({
           {activeSource && showList ? (
             <FlashList
               renderScrollComponent={ScrollView}
-              nativeID="wz-retained-feed-scroll"
+              nativeID={transitionTargets.feedList}
+              suppressScrollbarOnReveal
               testID={
                 !busy && feedOutcomeKind
                   ? `feed-outcome-${feedOutcomeKind}-${feedSource}-${feedFilter ?? 'default'}`

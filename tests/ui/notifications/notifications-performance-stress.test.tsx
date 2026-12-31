@@ -285,7 +285,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
               row(4, true, '系统') +
               Array.from({ length: 55 }, (_, n) => row(100_000 + n, false, 'already-read')).join('') +
               row(2, true) +
-              row(5, true, 'beyond-window');
+              row(5, true, 'after-read-rows');
         const payload = rows + `<div class="showpage">${page}/2 页</div>`;
         return page === 2 ? slowResponse(payload, init?.signal) : response(payload);
       });
@@ -294,7 +294,9 @@ describe('notification runtime repeated lifecycle pressure', () => {
       await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(1));
       await settleWorkers();
       expect(presentSourceNotification).not.toHaveBeenCalled();
-      let expectedIds = ['1', '2'];
+      const eligible = (n: number) =>
+        (source === 'linuxdo' ? [1, 2] : [1, 2, 5]).map((suffix) => String(n * 10 + suffix));
+      let expectedIds = eligible(0);
       let expectedWorkers = 1;
 
       for (let cycle = 1; cycle <= 20; cycle += 1) {
@@ -320,7 +322,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
         });
         await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(expectedWorkers));
         await settleWorkers();
-        expectedIds = [String(id * 10 + 1), String(id * 10 + 2), ...expectedIds];
+        expectedIds = [...eligible(id), ...expectedIds];
         const unreadCount = source === 'linuxdo' ? 50 + id : 4;
         expect(hook.result.current.hasUnreadNotifications).toBe(true);
         expect((await loadNotificationState()).sources[source]).toMatchObject({
@@ -335,7 +337,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
             source,
             {
               title: source === 'linuxdo' ? 'linux.do' : '妖火',
-              body: `actor-${id}${source === 'linuxdo' ? '发表了回复' : '发来了私信'}，另有 1 条新互动`
+              body: `actor-${id}${source === 'linuxdo' ? '发表了回复，另有 1 条新互动' : '发来了私信，另有 2 条新互动'}`
             },
             expect.stringContaining(encodeURIComponent(`${source}:${42 + Math.floor(cycle / 5) * 5}`)),
             expect.any(Function)

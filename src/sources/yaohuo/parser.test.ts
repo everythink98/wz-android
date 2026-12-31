@@ -107,6 +107,30 @@ it.each([
   expect(topic.contentHtml).not.toContain(author);
 });
 
+it.each([true, false])('preserves Yaohuo edit actions and only separates site notices (marked=%s)', (marked) => {
+  const example = '<div class="tipmini">{示例(ID7)修改附件12-11 08:02}</div>';
+  const body = marked ? '<!--listS-->正文<!--listE-->' : '正文';
+  const html =
+    '<body><div class="bbscontent">' +
+    body +
+    '</div>' +
+    '<section>' +
+    example +
+    '补充说明</section>' +
+    '<div class="tipmini">{甲(ID12)修改附件12-11 09:05}</div>' +
+    '<div class="tipmini">{乙(ID32) 文字续帖 2026-12-11 09:15}</div>' +
+    '<div class="tipmini">{甲(ID12)结束原因：已解决 12-11 10:00}</div>' +
+    '<div class="louzhuxinxi subtitle"></div></body>';
+  const topic = parseYaohuoTopicHtml(html, { id: '42' });
+  expect(topic.editHistory).toEqual([
+    { author: '甲', authorId: '12', action: '修改附件', time: '12-11 09:05' },
+    { author: '乙', authorId: '32', action: '文字续帖', time: '2026-12-11 09:15' }
+  ]);
+  expect(topic.closed).toBe(true);
+  expectIncludes(topic.contentHtml, '正文', '示例', '补充说明');
+  expectExcludes(topic.contentHtml, '甲', '乙');
+});
+
 it('selects a positive board for the current topic even after a global navigation link', () => {
   const global = '<a href="/bbs/book_list.aspx?classid=0">首页</a>';
   const article = '<div class="bbscontent"><a href="/bbs/book_list.aspx?classid=999">示例</a></div>';

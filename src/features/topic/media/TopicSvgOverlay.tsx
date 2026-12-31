@@ -3,6 +3,7 @@ import { Dimensions, StyleSheet, View } from 'react-native';
 import { useReducedMotion } from 'react-native-reanimated';
 import { useOriginalImageUpgradeEnabled } from '@/platform/media/originalImageLoading';
 import { CompatibleSvgDocumentView, useSvgForeground } from '@/ui/content/CompatibleSvgDocumentView';
+import { transitionTargets } from '@/ui/navigation/transitionTargets';
 import { topicSvgDistance } from './TopicSvgPlayback';
 import { useTopicMediaRowVisible, useTopicSvgPlayback } from './TopicBodyMediaCoordinator';
 
@@ -56,7 +57,7 @@ export function TopicSvgOverlay({
   return (
     <View
       ref={ref}
-      nativeID={mounted ? 'topic-svg-overlay' : undefined}
+      nativeID={mounted ? transitionTargets.topicSvgOverlay : undefined}
       collapsable={false}
       pointerEvents="none"
       style={StyleSheet.absoluteFill}

@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createTopicEditTransport } from '../../../tests/helpers/topicEditingTransport';
 import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
-import { rejectUnauthorizedResponse, RequestTimeoutError, withRequestBeforeSend } from '@/platform/network/request';
+import { RequestTimeoutError, withRequestBeforeSend } from '@/platform/network/request';
+import { rejectUnauthorizedResponse } from '@/sources/forumAuthorization';
 import { editLinuxDoTopic, loadLinuxDoTopicEditContext } from './topicEditing';
 
 const target = { userAgent: 'test', topicId: '123', identityKey: 'linuxdo:42' };

@@ -9,8 +9,7 @@ class ReaderPlaybackTestActivity : Activity() {
   lateinit var playerView: PlayerView
   override fun onCreate(state: Bundle?) {
     super.onCreate(state)
-    playerView = layoutInflater.inflate(R.layout.texture_player_view, null) as PlayerView
-    playerView.applyReaderControls(false)
+    playerView = layoutInflater.inflate(PlayerViewLayouts.current.texture, null) as PlayerView
     setContentView(playerView)
   }
 }

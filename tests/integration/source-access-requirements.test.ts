@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 const { emptySecureStore } = await vi.hoisted(() => import('../helpers/storageMocks'));
 vi.mock('expo-secure-store', emptySecureStore);
 
-import { getLinuxDoFeed, getLinuxDoTopic } from '@/sources/linuxdo/reader';
+import { getLinuxDoFeed } from '@/sources/linuxdo/feed';
+import { getLinuxDoTopic } from '@/sources/linuxdo/topic';
 import { getNodeSeekFeed, getNodeSeekTopic } from '@/sources/nodeseek/reader';
 import { getV2exFeed, getV2exTopic } from '@/sources/v2ex/reader';
 import {

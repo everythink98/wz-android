@@ -33,5 +33,5 @@ export {
   linuxDoEditedReplyFromAction,
   readLinuxDoReplyEditTarget,
   readLinuxDoReplyTarget
-} from '@/sources/linuxdo/reader';
+} from '@/sources/linuxdo/topic';
 export { extractYaohuoSid, yaohuoReplyDeleteIdentity } from '@/sources/yaohuo/actionRequest';

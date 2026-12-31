@@ -24,7 +24,7 @@ import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { AccountSessionScope } from './useAccountSessionAccess';
 import type { useLinuxDoCookieBarrier } from './useLinuxDoCookieBarrier';
 import type { useAccountStatusController } from './useAccountStatusController';
-import type { CustomLoginCheck } from './useCustomLoginController';
+import type { CustomLoginCheck } from './useLoginSteps';
 import type { createLinuxDoCookieHandoff } from './linuxDoCookieHandoff';
 import type { useSessionController } from './useSessionController';
 

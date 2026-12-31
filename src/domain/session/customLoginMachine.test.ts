@@ -11,6 +11,7 @@ import {
   normalizeInitialAuthBaseline,
   reduceCustomLoginState,
   type CustomLoginSite,
+  type CustomLoginState,
   type InitialAuthBaseline
 } from './customLoginMachine';
 import { testAccountSnapshot, createLoggedInSession } from '../../../tests/helpers/accountSessions';
@@ -28,18 +29,19 @@ function preparedAccountForm(sessionId: string, baseline: InitialAuthBaseline) {
   return reduceCustomLoginState(initial, { type: 'prepare-ready', sessionId });
 }
 
+function completeInlineCaptcha(form: CustomLoginState) {
+  return reduceCustomLoginState(form, {
+    type: 'inline-captcha-ready',
+    sessionId: form.sessionId,
+    inlineGeneration: form.inlineCaptchaGeneration,
+    captcha: { provider: 'turnstile', token: 'inline', obtainedAt: 1000 }
+  });
+}
+
 function submitLoginForm(site: CustomLoginSite, ids: { sessionId: string; attemptId: string }) {
   const form = preparedAccountForm(ids.sessionId, anonymousBaseline(site));
   const submit = { type: 'submit-form' as const, ...ids, enteredAccount: 'alice' };
-  if (site !== 'linuxdo') {
-    const ready = reduceCustomLoginState(form, {
-      type: 'inline-captcha-ready',
-      sessionId: ids.sessionId,
-      inlineGeneration: form.inlineCaptchaGeneration,
-      captcha: { provider: 'turnstile', token: 'inline', obtainedAt: 1000 }
-    });
-    return reduceCustomLoginState(ready, submit);
-  }
+  if (site !== 'linuxdo') return reduceCustomLoginState(completeInlineCaptcha(form), submit);
   const popup = reduceCustomLoginState(form, submit);
   return reduceCustomLoginState(popup, {
     type: 'captcha-popup-succeeded',
@@ -363,6 +365,76 @@ describe('customLoginMachine explicit transitions & guards', () => {
     });
     expect(coldState.phase).toBe('confirmed');
     if (coldState.phase === 'confirmed') expect(coldState.confirmedUser).toEqual(bob);
+  });
+
+  it('enforces the original send deadline when a password submission redirects back to email', () => {
+    const sessionId = 'ns-redirect';
+    const enteredAccount = 'reader@example.org';
+    const initial = preparedAccountForm(sessionId, anonymousBaseline('nodeseek'));
+    const email = reduceCustomLoginState(initial, { type: 'open-email-login', sessionId, enteredAccount, now: 500 });
+    const send = { type: 'submit-email', action: 'email-send', sessionId, attemptId: 'first', now: 1000 } as const;
+    const sent = reduceCustomLoginState(completeInlineCaptcha(email), send);
+    const delivered = reduceCustomLoginState(sent, {
+      type: 'stage2-email-delivery',
+      sessionId,
+      attemptId: send.attemptId,
+      delivery: 'sent',
+      now: 2000
+    });
+    const password = reduceCustomLoginState(delivered, { type: 'email-back-to-form', sessionId });
+    const submitted = reduceCustomLoginState(completeInlineCaptcha(password), {
+      type: 'submit-form',
+      sessionId,
+      attemptId: 'password',
+      enteredAccount
+    });
+    const redirected = reduceCustomLoginState(submitted, {
+      type: 'stage2-require-email',
+      sessionId,
+      attemptId: 'password',
+      email: enteredAccount
+    });
+    expect(redirected.phase).toBe('email_form');
+    const ready = completeInlineCaptcha(redirected);
+    const retry = { ...send, attemptId: 'second' };
+    expect(reduceCustomLoginState(ready, { ...retry, now: 61_999 })).toBe(ready);
+    expect(reduceCustomLoginState(ready, { ...retry, now: 62_000 })).toMatchObject({
+      phase: 'clean_submit_stage2',
+      submitKind: 'email-send'
+    });
+  });
+
+  it('keeps the active NodeSeek email form when a code submission cannot confirm a login', () => {
+    const sessionId = 'ns-email';
+    const password = { sessionId, attemptId: 'password' };
+    const submitted = submitLoginForm('nodeseek', password);
+    expect(reduceCustomLoginState(submitted, { type: 'stage2-require-email', sessionId, attemptId: 'stale' })).toBe(
+      submitted
+    );
+    const form = reduceCustomLoginState(submitted, { type: 'stage2-require-email', ...password });
+    expect(form).toMatchObject({ phase: 'email_form', enteredAccount: '', inlineCaptcha: null });
+    const enteredAccount = 'reader@example.org';
+    const edited = reduceCustomLoginState(form, { type: 'edit-email', sessionId, enteredAccount });
+    const login = { sessionId, attemptId: 'code' };
+    const entering = reduceCustomLoginState(edited, {
+      type: 'submit-email',
+      ...login,
+      action: 'email-login',
+      now: 1000
+    });
+    const verifying = reduceCustomLoginState(entering, {
+      type: 'stage2-submit-completed',
+      ...login,
+      receipt: { kind: 'uncertain', site: 'nodeseek', reason: 'timeout' }
+    });
+    expect(verifying.phase).toBe('verifying');
+    const retry = reduceCustomLoginState(verifying, {
+      type: 'verify-resolved',
+      ...login,
+      reconciled: { status: 'anonymous', session: testAccountSnapshot('nodeseek', 'none') }
+    });
+    expect(retry).toMatchObject({ phase: 'email_form', enteredAccount, inlineCaptcha: null });
+    expect(retry.notice?.message).toBeTruthy();
   });
 
   it('uses the selected two-factor method and ignores a successful receipt after cancellation', () => {

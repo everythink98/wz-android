@@ -4,6 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as waitFor } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { PNG } from 'pngjs';
 import { apkDigest, checkAndroidArtifact, withCandidate } from './android-artifact.mjs';
 import { readAndroidAppConfig } from './adb-runtime.mjs';
 import { buildDeviceProof, offlineEntry, offlinePackage } from './device-proof-build.mjs';
@@ -98,6 +99,12 @@ export const offlineCapabilities = {
   'ns-floors': {
     ids: ['TOPIC-03'],
     checks: 'NodeSeek 从第一页楼层菜单直达第四页的第 32 楼',
+    explicit: true
+  },
+  'image-preview': {
+    ids: ['TOPIC-02'],
+    checks:
+      '用四张本地图片检查三个槽位的复用，逐页核对页码和画面颜色，反向翻页并下拉关闭后核对显示回调与原生图片换源回执',
     explicit: true
   },
   'new-topics': {
@@ -432,6 +439,45 @@ export async function replayOffline({ serial, adb, sha256, scenario, visual }) {
           await actionRect('正在校验安装包');
           press('模拟失败');
           await actionRect('继续下载');
+        } else if (name === 'image-preview') {
+          press('图片预览');
+          const { rect } = await waitForControl('图片预览区域', (row) => row.label?.startsWith('图片预览，第 '));
+          const x = (fraction) => String(Math.round(rect.x + rect.width * fraction));
+          const y = (fraction) => String(Math.round(rect.y + rect.height * fraction));
+          // The counter and the display callback can both be correct while a recycled view shows the wrong image.
+          const expectPage = async (page, rgb) => {
+            wait(label(page + '/4'));
+            const deadline = Date.now() + 10000;
+            do {
+              checkDevice(serial, adb);
+              requireOfflineFocus(adb);
+              const frame = execFileSync('adb', ['-s', serial, 'exec-out', 'screencap', '-p'], {
+                windowsHide: true,
+                maxBuffer: 16 * 1024 * 1024,
+                env: unsignedReleaseChildEnv(process.env, {})
+              });
+              const { width, height, data } = PNG.sync.read(frame);
+              const center = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 4;
+              if (rgb.every((value, i) => Math.abs(value - data[center + i]) <= 4)) return;
+              await waitFor(120);
+            } while (Date.now() < deadline);
+            throw new Error('图片预览画面与页码不符，第 ' + page + ' 张');
+          };
+          const colors = [
+            [0, 118, 116],
+            [23, 34, 168],
+            [136, 41, 155],
+            [178, 28, 44]
+          ];
+          for (const [index, color] of colors.entries()) {
+            if (index > 0) step('swipe', x(0.8), y(0.5), x(0.2), y(0.5));
+            await expectPage(index + 1, color);
+          }
+          step('swipe', x(0.2), y(0.5), x(0.8), y(0.5));
+          await expectPage(3, colors[2]);
+          step('swipe', x(0.5), y(0.28), x(0.5), y(0.78));
+          wait(label('已显示 1 → 2 → 3 → 4 → 3'));
+          wait(label('图片加载回执 1 → 2'));
         } else if (name === 'ns-floors') {
           press('多页楼层');
           wait('id="topic-screen-nodeseek-42"');

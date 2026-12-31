@@ -532,7 +532,7 @@ it.each([118, 320])(
       const image = screen.getAllByTestId('topic-inline-image')[index]!;
       await fireEvent(image, 'load', {
         nativeEvent: {
-          requestGeneration: image.props.internal_analyticTag,
+          requestGeneration: image.props.requestGeneration,
           source: { width: 72, height: 72, uri: image.props.source.uri }
         }
       });
@@ -982,7 +982,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     expect(view.getByTestId('topic-inline-image')).toBe(image);
     expect(waiting.height).toBeLessThanOrEqual(48);
     await fireEvent(image, 'load', {
-      nativeEvent: { requestGeneration: image.props.internal_analyticTag, source: { width, height, uri } }
+      nativeEvent: { requestGeneration: image.props.requestGeneration, source: { width, height, uri } }
     });
     const decoded = frame();
     expect(decoded).toEqual(beforeLoad);

@@ -700,7 +700,7 @@ export const SearchScreen = memo(function SearchScreen({
     <View style={styles.content} testID="search-screen" onLayout={onSearchLayout}>
       <FlashList
         ref={listRef}
-        nativeID="wz-retained-search-scroll"
+        suppressScrollbarOnReveal
         accessibilityLabel={hasSubmittedQuery && !busy ? completedSearchAccessibilityLabel : '搜索结果'}
         accessibilityLiveRegion={hasSubmittedQuery ? 'polite' : 'none'}
         accessibilityState={{ busy: hasSubmittedQuery && (busy || !searchGroupsSettled) }}

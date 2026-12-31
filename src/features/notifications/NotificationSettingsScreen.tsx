@@ -2,17 +2,54 @@ import { AppSwitch as Switch } from '@/ui/controls/InputControls';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { ScrollView, Text, View } from 'react-native';
 import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
-import { accountCheck, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import {
+  accountCheck,
+  confirmedAccountIdentityKey,
+  type SiteSessionViewModels
+} from '@/domain/session/siteSessionState';
+import { formatDateTime } from '@/domain/forum/presentation';
 import type { NotificationPermissionState } from './notificationBootstrap';
-import type { NotificationState } from '@/platform/notifications/notificationStore';
+import {
+  readNotificationDeliveryScope,
+  type NotificationBackgroundFailure,
+  type NotificationState
+} from '@/platform/notifications/notificationStore';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createNotificationStyles } from './styles';
 
-function sourceSettingStatus(source: NotificationSource, sessions: SiteSessionViewModels) {
+const failureLabels = {
+  verification: '请先完成原站验证',
+  login: '请到账号中心核对登录状态',
+  denied: '原站拒绝访问',
+  network: '无法连接到原站',
+  timeout: '检查超时',
+  response: '原站响应异常',
+  storage: '本地存储读写失败',
+  unknown: '未能完成检查，原因未知'
+} satisfies Record<NotificationBackgroundFailure, string>;
+
+function sourceSettingStatus(source: NotificationSource, sessions: SiteSessionViewModels, state: NotificationState) {
   const session = sessions[source];
-  if (accountCheck(session).required) return '账号状态暂不可确认';
-  return session.hasConfirmedAccount ? '' : '未登录';
+  if (accountCheck(session).required) return ['账号状态暂不可确认'];
+  if (!session.hasConfirmedAccount) return ['未登录'];
+  const scope = readNotificationDeliveryScope(state, source);
+  if (!scope || scope.identityKey !== confirmedAccountIdentityKey(session)) return [];
+  const check = state.sources[source].backgroundCheck;
+  if (!check) return ['暂无后台检查记录'];
+  const time = formatDateTime(check.at);
+  if (check.outcome === 'success') return [`后台检查成功 · ${time}`];
+  if (check.outcome === 'chat-incomplete')
+    return [
+      `后台检查部分完成 · ${time}`,
+      '普通通知已检查，聊天消息未能完整检查',
+      check.lastSuccessAt ? `上次完整成功 · ${formatDateTime(check.lastSuccessAt)}` : '暂无完整成功记录'
+    ];
+  return [
+    `后台检查失败 · ${time}`,
+    failureLabels[check.outcome],
+    check.lastSuccessAt ? `上次成功 · ${formatDateTime(check.lastSuccessAt)}` : '暂无成功记录'
+  ];
 }
 
 export function NotificationSettingsScreen({
@@ -83,12 +120,16 @@ export function NotificationSettingsScreen({
           />
         </View>
         {enabledSources.map((source) => {
-          const status = sourceSettingStatus(source, sessions);
+          const status = sourceSettingStatus(source, sessions, state);
           return (
             <View key={source} style={styles.settingRow}>
               <View style={styles.settingBody}>
                 <Text style={styles.settingLabel}>{sourceCatalog[source].label}</Text>
-                {status ? <Text style={styles.settingMeta}>{status}</Text> : null}
+                {status.map((line) => (
+                  <Text key={line} style={styles.settingMeta}>
+                    {line}
+                  </Text>
+                ))}
               </View>
               <Switch
                 testID={`notification-source-switch-${source}`}

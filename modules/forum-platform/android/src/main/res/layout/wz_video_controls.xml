@@ -1,0 +1,65 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:app="http://schemas.android.com/apk/res-auto"
+  android:id="@id/exo_controls_background"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent"
+  android:layoutDirection="ltr">
+
+  <View android:layout_width="match_parent" android:layout_height="116dp"
+    android:layout_gravity="bottom" android:background="@drawable/wz_video_shade" />
+
+  <androidx.media3.ui.DefaultTimeBar
+    android:id="@id/exo_progress"
+    android:layout_width="match_parent"
+    android:layout_height="48dp"
+    android:layout_marginBottom="40dp"
+    android:layout_gravity="bottom"
+    android:paddingHorizontal="6dp"
+    app:bar_height="3dp"
+    app:touch_target_height="48dp"
+    app:played_color="#5B9CFF"
+    app:buffered_color="#99FFFFFF"
+    app:unplayed_color="#52FFFFFF"
+    app:scrubber_color="#FFFFFF"
+    app:scrubber_enabled_size="10dp"
+    app:scrubber_dragged_size="16dp" />
+
+  <LinearLayout
+    android:id="@+id/wz_video_actions"
+    android:layout_width="match_parent"
+    android:layout_height="56dp"
+    android:layout_gravity="bottom"
+    android:gravity="center_vertical">
+
+    <ImageButton android:id="@id/exo_play_pause"
+      android:layout_width="56dp" android:layout_height="56dp"
+      android:background="?android:attr/selectableItemBackground"
+      android:scaleType="fitCenter" android:padding="8dp" />
+
+    <LinearLayout android:id="@+id/wz_video_jumps"
+      android:layout_width="wrap_content" android:layout_height="wrap_content"
+      android:visibility="gone">
+      <include layout="@layout/exo_player_control_rewind_button" />
+      <include layout="@layout/exo_player_control_ffwd_button" />
+    </LinearLayout>
+
+    <com.wz.reader.ReaderVideoClock android:id="@+id/wz_video_clock"
+      android:layout_width="0dp" android:layout_weight="1"
+      android:layout_height="wrap_content" android:gravity="center_vertical">
+      <TextView android:id="@id/exo_position" style="@style/WzVideoTime" android:textColor="#FFFFFF" />
+      <TextView android:id="@+id/wz_video_separator" style="@style/WzVideoTime"
+        android:paddingHorizontal="4dp" android:text="/" />
+      <TextView android:id="@id/exo_duration" style="@style/WzVideoTime" />
+    </com.wz.reader.ReaderVideoClock>
+
+    <TextView android:id="@id/exo_playback_speed"
+      android:layout_width="52dp" android:layout_height="48dp" android:gravity="center"
+      android:background="?android:attr/selectableItemBackground"
+      android:focusable="true" android:singleLine="true" android:fontFamily="sans-serif-medium"
+      android:textSize="14sp" android:textColor="#FFFFFF" android:text="@string/wz_playback_speed"
+      android:contentDescription="@string/exo_controls_playback_speed" />
+    <ImageButton android:id="@id/exo_subtitle" style="@style/ExoStyledControls.Button.Bottom.CC" />
+    <ImageButton android:id="@id/exo_settings" style="@style/ExoStyledControls.Button.Bottom.Settings" />
+    <ImageButton android:id="@id/exo_fullscreen" style="@style/ExoStyledControls.Button.Bottom.FullScreen" />
+  </LinearLayout>
+</FrameLayout>

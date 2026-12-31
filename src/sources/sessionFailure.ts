@@ -2,11 +2,8 @@ import { isRecord } from '@/domain/shared/record';
 import type { SessionSource, Source } from '@/domain/forum/sourceCatalog';
 import type { RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import { isCloudflareChallengeResponse } from '@/platform/network/cloudflareChallenge';
-import {
-  classifyForumUnauthorizedResponse,
-  isForumResponseOrigin,
-  withAbortableTimeout
-} from '@/platform/network/request';
+import { withAbortableTimeout } from '@/platform/network/request';
+import { classifyForumUnauthorizedResponse, isForumResponseOrigin } from './forumAuthorization';
 import { discourseActionResponseMessage } from '@/sources/discourse/actionRequest';
 import { isRawUnauthorized } from '@/platform/network/writeOutcome';
 import { isLinuxDoCloudflareError } from './errors';

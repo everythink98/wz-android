@@ -173,6 +173,7 @@ describe('production startup Metro transform', () => {
         notificationSourceLifecycles: createNotificationSourceLifecycleRegistry()
       },
       '@/domain/session/siteSessionState': { notificationCandidateCurrent },
+      '@/sources/sourceErrors': { sourceErrorFromUnknown: vi.fn() },
       '@/platform/concurrency/keyedSerialRunner': { createKeyedSerialRunner },
       './networkProxy': {
         activeNetworkRoute: () => null,

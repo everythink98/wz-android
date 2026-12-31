@@ -87,7 +87,11 @@ test('coverage receipts bind the runtime inputs and the two reports actually com
     writeFileSync(target, content);
   };
   execFileSync('git', ['init', '-q'], { cwd: root });
-  const generated = ['src/platform/web/styles.generated.json', 'src/ui/composer/generated/editorDocument.js'];
+  const generated = [
+    'src/platform/web/styles.generated.json',
+    'src/platform/web/nodeSeekIntegrity.generated.json',
+    'src/ui/composer/generated/editorDocument.js'
+  ];
   write('.gitignore', ['coverage/', 'node_modules/', ...generated, ''].join('\n'));
   mkdirSync(path.join(root, 'scripts'));
   for (const name of ['test-coverage.mjs', 'verification-evidence.mjs'])

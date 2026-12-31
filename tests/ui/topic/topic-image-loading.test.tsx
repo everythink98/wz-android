@@ -7,6 +7,7 @@ import {
   VIDEO_STICKER_PROGRESS_MESSAGE
 } from '@/features/topic/rendering/videoStickerDocument';
 import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
+import { transitionTargets } from '@/ui/navigation/transitionTargets';
 import {
   projectTopicListItems,
   terminalImagePairs,
@@ -797,12 +798,12 @@ function reportImageDimensions(
 }
 
 function fireInlineLoad(
-  node: { props: { internal_analyticTag?: string } },
+  node: { props: { requestGeneration?: string } },
   dimensions: { height: number; width: number },
   uri: string
 ) {
   return fireEvent(node as never, 'load', {
-    nativeEvent: { requestGeneration: node.props.internal_analyticTag as string, source: { ...dimensions, uri } }
+    nativeEvent: { requestGeneration: node.props.requestGeneration as string, source: { ...dimensions, uri } }
   });
 }
 
@@ -2207,7 +2208,7 @@ describe('topic media', () => {
         const fail = () => {
           if (rendererKey === 'img') return act(() => latestImageProps(src).onError?.({ error: 'decode failed' }));
           const { props } = view.getByTestId('topic-inline-image');
-          return act(() => props.onError({ nativeEvent: { requestGeneration: props.internal_analyticTag } }));
+          return act(() => props.onError({ nativeEvent: { requestGeneration: props.requestGeneration } }));
         };
         const thumbnail = rendererKey === 'img' ? 'expo-image' : 'topic-inline-image';
         const attempt = () => (rendererKey === 'img' ? latestImageProps(src).source : view.getByTestId(thumbnail));
@@ -5130,13 +5131,13 @@ describe('topic media', () => {
             nativeEvent: { data: ready }
           });
           expect(flatStyle(latestImageProps(url)).opacity).toBe(0);
-          expect(latestImageProps(url)).toMatchObject({ nativeID: 'topic-svg-poster' });
+          expect(latestImageProps(url)).toMatchObject({ nativeID: transitionTargets.topicSvgPoster });
           const overlay = view.getByTestId('compatible-svg-document-container').parent!;
-          expect(overlay.props).toMatchObject({ nativeID: 'topic-svg-overlay', collapsable: false });
+          expect(overlay.props).toMatchObject({ nativeID: transitionTargets.topicSvgOverlay, collapsable: false });
           if (during === 'reappearing') await drag('touchStart');
           await drag('touchMove');
           expect(flatStyle(latestImageProps(url)).opacity).not.toBe(0);
-          expect(latestImageProps(url)).not.toMatchObject({ nativeID: 'topic-svg-poster' });
+          expect(latestImageProps(url)).not.toMatchObject({ nativeID: transitionTargets.topicSvgPoster });
           expect(overlay.props.nativeID).toBeUndefined();
           expect(player()).toBeNull();
           await view.rerender(row(false));
@@ -5502,14 +5503,14 @@ describe('topic media', () => {
     const frame = () => frameStyle(view, 'topic-inline-image-attachment');
     const first = view.getByTestId('topic-inline-image');
     const stale = first.props.onLoad;
-    const requestGeneration = first.props.internal_analyticTag;
+    const requestGeneration = first.props.requestGeneration;
     const headers = first.props.source.headers;
     expect(frame()).toMatchObject({ width: 24, height: 20 });
     await act(() => first.props.onError({ nativeEvent: { requestGeneration } }));
     await waitFor(() => expect(view.getByTestId('topic-inline-image')).not.toBe(first));
     expect(frame().height).toBe(20);
     const retry = view.getByTestId('topic-inline-image');
-    await act(() => retry.props.onError({ nativeEvent: { requestGeneration: retry.props.internal_analyticTag } }));
+    await act(() => retry.props.onError({ nativeEvent: { requestGeneration: retry.props.requestGeneration } }));
     const failure = await waitFor(() => view.getByLabelText('图片加载失败，点按重试'));
     expect(flatStyle(failure).height).toBeGreaterThanOrEqual(48);
     await fireEvent.press(failure);
@@ -5635,7 +5636,7 @@ describe('topic media', () => {
     await waitFor(() => expect(view.getAllByTestId('topic-inline-image')).toHaveLength(4));
     expect(view.getByTestId('topic-inline-image-waiting').props.source).toBeUndefined();
     const firstAttachment = view.getAllByTestId('topic-inline-image')[0];
-    const requestGeneration = firstAttachment.props.internal_analyticTag as string;
+    const requestGeneration = firstAttachment.props.requestGeneration as string;
     await fireEvent(firstAttachment, 'progress', { nativeEvent: { loaded: 12, requestGeneration, total: 24 } });
     expect(view.getAllByTestId('topic-inline-image')).toHaveLength(4);
     await fireInlineLoad(firstAttachment, { height: 24, width: 24 }, urls[0]!);
@@ -5671,7 +5672,7 @@ describe('topic media', () => {
       const tree = inlineEmojiRow('stale-callback-row', 'stale-callback-emoji', 'stale callback emoji');
       const view = await render(tree('visible'));
       const firstAttempt = view.getByTestId('topic-inline-image');
-      const staleRequestGeneration = firstAttempt.props.internal_analyticTag as string;
+      const staleRequestGeneration = firstAttempt.props.requestGeneration as string;
       const stableUri = firstAttempt.props.source.uri;
 
       await view.rerender(tree('hidden'));
@@ -5698,7 +5699,7 @@ describe('topic media', () => {
     const view = await renderMediaRow('inline-retry-row', row);
     await waitFor(() => expect(view.getAllByTestId('topic-inline-image')).toHaveLength(4));
     const failedSpan = view.getAllByTestId('topic-inline-image')[0];
-    const failedRequestGeneration = failedSpan.props.internal_analyticTag as string;
+    const failedRequestGeneration = failedSpan.props.requestGeneration as string;
     const staleLoad = failedSpan.props.onLoad as (event: { nativeEvent: { requestGeneration: string } }) => void;
     const stableUri = failedSpan.props.source.uri;
 
@@ -5711,7 +5712,7 @@ describe('topic media', () => {
     expect(view.getAllByTestId('topic-inline-image')).toHaveLength(4);
 
     await act(() =>
-      retrySpan.props.onLoad({ nativeEvent: { requestGeneration: retrySpan.props.internal_analyticTag as string } })
+      retrySpan.props.onLoad({ nativeEvent: { requestGeneration: retrySpan.props.requestGeneration as string } })
     );
     await waitFor(() => expect(view.getAllByTestId('topic-inline-image')).toHaveLength(5));
   });

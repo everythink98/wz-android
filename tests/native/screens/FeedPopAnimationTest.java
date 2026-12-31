@@ -28,18 +28,18 @@ public class FeedPopAnimationTest {
     FrameLayout tabs = new FrameLayout(context);
     FrameLayout retained = new FrameLayout(context);
     ScrollView feed = new ScrollView(context);
-    feed.setTag(com.facebook.react.R.id.view_tag_native_id, "wz-retained-feed-scroll");
+    feed.setTag(com.facebook.react.R.id.view_tag_native_id, "list-underlay");
     retained.addView(feed);
     retained.setVisibility(feedVisible ? View.VISIBLE : View.INVISIBLE);
     tabs.addView(retained);
     return tabs;
   }
 
-  private FeedPopAnimation select(boolean standard, String from, String to, View root) {
-    return FeedPopAnimation.select(standard, from, to, root, 1080);
+  private PixelAlignedSlide select(boolean standard, boolean retain, String anchor, View root) {
+    return PixelAlignedSlide.selectPop(standard, retain, anchor, root, 1080);
   }
 
-  private Animation load(FeedPopAnimation selection, boolean entering, int id) {
+  private Animation load(PixelAlignedSlide selection, boolean entering, int id) {
     if (selection != null) {
       Animation chosen = selection.load(context, entering, id);
       if (chosen != null) return chosen;
@@ -63,7 +63,7 @@ public class FeedPopAnimationTest {
   }
 
   @Test public void actualFrameworkResourcesKeepTimingAndBothSidesAlign() {
-    FeedPopAnimation pair = select(true, "Topic-id", "MainTabs-id", tabs(true));
+    PixelAlignedSlide pair = select(true, true, "list-underlay", tabs(true));
     Animation raw = AnimationUtils.loadAnimation(context, exit);
     Animation in = load(pair, true, enter);
     Animation out = load(pair, false, exit);
@@ -85,22 +85,23 @@ public class FeedPopAnimationTest {
   }
 
   @Test public void otherRoutesAndInactiveFeedUseTheirOriginalAnimations() {
-    assertNull(select(false, "Topic-id", "MainTabs-id", tabs(true)));
-    assertNull(select(true, "TopicComposer-id", "MainTabs-id", tabs(true)));
-    assertNull(select(true, "Topic-id", "Topic-id2", tabs(true)));
-    assertNull(select(true, "Topic-id", "MainTabs-id", tabs(false)));
-    assertNull(select(true, "Topic-id", "MainTabs-id", new FrameLayout(context)));
+    assertNull(select(false, true, "list-underlay", tabs(true)));
+    assertNull(select(true, false, "list-underlay", tabs(true)));
+    assertNull(select(true, true, "unrelated", tabs(true)));
+    assertNull(select(true, true, null, tabs(true)));
+    assertNull(select(true, true, "list-underlay", tabs(false)));
+    assertNull(select(true, true, "list-underlay", new FrameLayout(context)));
     FrameLayout detachedTabs = tabs(true);
     detachedTabs.setVisibility(View.INVISIBLE);
-    assertNotNull(select(true, "Topic-id", "MainTabs-id", detachedTabs));
+    assertNotNull(select(true, true, "list-underlay", detachedTabs));
   }
 
   @Test public void standardLibraryPushAlignsBothSidesUsingTheOriginalTiming() {
-    assertNull(FeedPopAnimation.selectLibraryPush(false, "MainTabs-id", "Library-id", 1080, null));
-    assertNull(FeedPopAnimation.selectLibraryPush(true, "Topic-id", "Library-id", 1080, null));
-    assertNull(FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Search-id", 1080, null));
-    assertNull(FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Library-id", 0, null));
-    FeedPopAnimation pair = FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Library-id", 1080, null);
+    assertNull(PixelAlignedSlide.selectPush(false, "source", "target", 1080, null));
+    assertNull(PixelAlignedSlide.selectPush(true, null, "target", 1080, null));
+    assertNull(PixelAlignedSlide.selectPush(true, "source", "none", 1080, null));
+    assertNull(PixelAlignedSlide.selectPush(true, "source", "target", 0, null));
+    PixelAlignedSlide pair = PixelAlignedSlide.selectPush(true, "source", "target", 1080, null);
     assertNotNull(pair);
 
     int enter = R.anim.rns_slide_in_from_right;
@@ -125,7 +126,7 @@ public class FeedPopAnimationTest {
   }
 
   @Test public void changedAnimationResourceReturnsBothSidesToFragmentManager() {
-    FeedPopAnimation pair = select(true, "Topic-id", "MainTabs-id", tabs(true));
+    PixelAlignedSlide pair = select(true, true, "list-underlay", tabs(true));
     assertNull(pair.load(context, true, exit));
     assertNull(pair.load(context, false, exit));
   }
@@ -133,7 +134,7 @@ public class FeedPopAnimationTest {
   @Test public void libraryExitCanSuppressContentOnlyOnceBothSidesLeaveNoVisibleOldPixels() {
     AtomicInteger hidden = new AtomicInteger();
     Runnable onHidden = hidden::incrementAndGet;
-    FeedPopAnimation pair = FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Library-id", 1080, onHidden);
+    PixelAlignedSlide pair = PixelAlignedSlide.selectPush(true, "source", "target", 1080, onHidden);
     Animation in = load(pair, true, R.anim.rns_slide_in_from_right);
     Animation out = load(pair, false, R.anim.rns_slide_out_to_left);
     reset(1080, in, out);
@@ -147,7 +148,7 @@ public class FeedPopAnimationTest {
     x(out, end + 16);
     assertEquals(1, hidden.get());
 
-    FeedPopAnimation incompatible = FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Library-id", 1080, onHidden);
+    PixelAlignedSlide incompatible = PixelAlignedSlide.selectPush(true, "source", "target", 1080, onHidden);
     Animation mismatchedIn = load(incompatible, true, R.anim.rns_slide_in_from_right);
     Animation normalOut = load(incompatible, false, R.anim.rns_slide_out_to_left);
     reset(997, mismatchedIn);
@@ -159,13 +160,13 @@ public class FeedPopAnimationTest {
   @Test public void retainedTransparentFeedUsesTheOriginalAnimation() {
     FrameLayout retainedTabs = tabs(true);
     retainedTabs.getChildAt(0).setAlpha(0f);
-    assertNull(select(true, "Topic-id", "MainTabs-id", retainedTabs));
+    assertNull(select(true, true, "list-underlay", retainedTabs));
     retainedTabs.getChildAt(0).setAlpha(1f);
-    assertNotNull(select(true, "Topic-id", "MainTabs-id", retainedTabs));
+    assertNotNull(select(true, true, "list-underlay", retainedTabs));
   }
 
   @Test public void unexpectedWidthUsesOriginalFractionalTranslation() {
-    FeedPopAnimation pair = select(true, "Topic-id", "MainTabs-id", tabs(true));
+    PixelAlignedSlide pair = select(true, true, "list-underlay", tabs(true));
     Animation raw = AnimationUtils.loadAnimation(context, exit);
     Animation candidate = load(pair, false, exit);
     reset(997, raw, candidate);

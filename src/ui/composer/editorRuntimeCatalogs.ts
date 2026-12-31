@@ -14,6 +14,9 @@ export function useEditorCatalog<T>(initial: T, reload: 'retain' | 'clear') {
       get pending() {
         return !!pending;
       },
+      reportError(error: string) {
+        publish((previous) => ({ ...previous, error }));
+      },
       async load(request: Promise<unknown>, decode: (value: unknown) => T, failure: string) {
         pending = request;
         publish((previous) => ({ value: reload === 'retain' ? previous.value : initial, busy: true, error: '' }));

@@ -48,7 +48,6 @@ function nodeSeekLoginProps() {
     credentialFillPending: false,
     credentialSaved: true,
     loginFormMode: false,
-    loading: false,
     visible: true,
     webViewBlockMessage: '',
     webViewRef: { current: { injectJavaScript } as unknown as WebView },
@@ -63,7 +62,6 @@ function nodeSeekLoginProps() {
     onLoginFormMessage: jest.fn(() => false),
     onNavigation: jest.fn(() => true),
     onRequestCredentialFill: jest.fn(),
-    onSetLoading: jest.fn(),
     onWebViewState: jest.fn()
   } satisfies ComponentProps<typeof NodeSeekLoginHost>;
   return { props, injectJavaScript };

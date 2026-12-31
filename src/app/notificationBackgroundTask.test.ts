@@ -8,7 +8,8 @@ import { notificationSourceLifecycles } from '@/platform/notifications/notificat
 import {
   clearNotificationSourceForContentDisable,
   defaultNotificationState,
-  loadNotificationState
+  loadNotificationState,
+  recordNotificationSnapshot
 } from '@/platform/notifications/notificationStore';
 import { saveNotificationState } from '../../tests/helpers/notificationState';
 import type {
@@ -26,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   dismissExact: vi.fn(async () => undefined),
   loadReaderSettings: vi.fn(),
   listPage: vi.fn<NotificationAdapter['listPage']>(),
+  readUnreadSnapshot: vi.fn<NotificationAdapter['readUnreadSnapshot']>(),
   readChatDirectory: vi.fn<NonNullable<NotificationAdapter['chatDelivery']>['readDirectory']>(),
   probeAccess: vi.fn<NotificationWorkerDependencies['network']['probeAccess']>(),
   presentDigest: vi.fn<NotificationWorkerDependencies['system']['presentDigest']>(),
@@ -54,7 +56,7 @@ vi.mock('@/platform/network/networkProxy', () => ({
 vi.mock('@/sources/notificationAdapters', () => ({
   notificationAdapters: {
     linuxdo: { listPage: mocks.listPage, chatDelivery: { readDirectory: mocks.readChatDirectory } },
-    nodeseek: { listPage: mocks.listPage },
+    nodeseek: { listPage: mocks.listPage, readUnreadSnapshot: mocks.readUnreadSnapshot },
     yaohuo: { listPage: mocks.listPage }
   }
 }));
@@ -91,6 +93,7 @@ beforeEach(() => {
   mocks.loadReaderSettings.mockReset();
   vi.mocked(withReaderSettings).mockClear();
   mocks.listPage.mockReset();
+  mocks.readUnreadSnapshot.mockReset().mockResolvedValue({ total: 0, checkedAt: new Date().toISOString() });
   mocks.readChatDirectory.mockReset().mockResolvedValue({ channels: [], unreadThreads: [] });
   mocks.probeAccess.mockReset();
   mocks.presentDigest.mockReset().mockImplementation(async (_source, _digest, identifier) => identifier);
@@ -251,6 +254,59 @@ async function prepareBackgroundDelivery(source: NotificationSource) {
 }
 
 describe('notification background task account handoff', () => {
+  it('rechecks NodeSeek lists after 30 minutes even if the unread count stays zero', async () => {
+    await prepareBackgroundDelivery('nodeseek');
+    mocks.listPage.mockResolvedValueOnce(completeNotificationPage([]));
+    await runTask();
+    await runTask();
+    expect(mocks.listPage).toHaveBeenCalledOnce();
+    expect(mocks.presentDigest).not.toHaveBeenCalled();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 30 * 60_000);
+    try {
+      await runTask();
+      expect(mocks.presentDigest).toHaveBeenCalledOnce();
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('stops at verification, preserves the last full background check and falls back on network errors', async () => {
+    await prepareBackgroundDelivery('nodeseek');
+    const status = async () => (await loadNotificationState()).sources.nodeseek.backgroundCheck;
+    mocks.listPage.mockResolvedValueOnce(completeNotificationPage([]));
+    await runTask();
+    const first = await status();
+    mocks.readUnreadSnapshot.mockRejectedValueOnce(Object.assign(new Error(), { verificationRequired: true }));
+    await runTask();
+    expect(mocks.listPage).toHaveBeenCalledOnce();
+    expect(mocks.presentDigest).not.toHaveBeenCalled();
+    await recordNotificationSnapshot('nodeseek', 'nodeseek:7', 0, '2030-01-01T00:00:00Z');
+    expect(await status()).toEqual({ at: expect.any(String), outcome: 'verification', lastSuccessAt: first!.at });
+    mocks.readUnreadSnapshot.mockRejectedValueOnce(new TypeError('Network request failed'));
+    await runTask();
+    expect(await status()).toEqual({ at: expect.any(String), outcome: 'success' });
+    expect(mocks.presentDigest).toHaveBeenCalledOnce();
+  });
+
+  it('records a network failure without changing existing delivery progress', async () => {
+    await prepareBackgroundDelivery('yaohuo');
+    mocks.probeAccess.mockRejectedValueOnce(new TypeError('Network request failed'));
+    await runTask();
+    const row = (await loadNotificationState()).sources.yaohuo;
+    expect(row.backgroundCheck).toEqual({ at: expect.any(String), outcome: 'network' });
+    expect(row.deliveredIds).toEqual(['previous']);
+  });
+
+  it('reports a different remote account without checking its messages', async () => {
+    await prepareBackgroundDelivery('linuxdo');
+    mocks.probeAccess.mockResolvedValueOnce({ fetcher: unexpectedFetch, identityKey: 'linuxdo:8', userId: '8' });
+    await runTask();
+    const row = (await loadNotificationState()).sources.linuxdo;
+    expect(row.backgroundCheck?.outcome).toBe('login');
+    expect(row.identityKey).toBe('linuxdo:7');
+    expectNoCalls(delivery);
+  });
+
   it('pauses headless reads during foreground disable cleanup and rebuilds a silent baseline afterwards', async () => {
     await prepareBackgroundDelivery('nodeseek');
     const release = Promise.withResolvers<void>();

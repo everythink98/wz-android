@@ -24,6 +24,7 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import type { Topic } from '@/domain/forum/models';
 import { notificationSources } from '@/domain/forum/sourceCatalog';
+import { formatDateTime } from '@/domain/forum/presentation';
 import { NotificationSettingsRoute } from '@/features/notifications/NotificationSettingsRoute';
 import {
   NotificationRouteRuntimeProvider,
@@ -176,7 +177,53 @@ function prepareNotificationOptIn() {
   };
 }
 
+function settingsRoute(runtime: NotificationRouteRuntimeValue) {
+  return (
+    <NotificationRouteRuntimeProvider value={runtime}>
+      <NavigationContainer>
+        <FocusTestStack.Navigator>
+          <FocusTestStack.Screen name="NotificationSettings" component={NotificationSettingsRoute} />
+        </FocusTestStack.Navigator>
+      </NavigationContainer>
+    </NotificationRouteRuntimeProvider>
+  );
+}
+
 describe('notification settings route', () => {
+  it('shows the last background failure and success for the current account only', async () => {
+    const runtime = routeRuntime();
+    runtime.state.globalEnabled = true;
+    runtime.permission = 'granted';
+    runtime.backgroundEnabled = true;
+    const sessions = (id: string) =>
+      projectTestAccountSessions(
+        createSiteSessionStates({
+          nodeseek: createLoggedInSession('nodeseek', { currentUser: testForumUser('nodeseek', id, 'alice') }),
+          linuxdo: createLoggedInSession('linuxdo', { currentUser: testForumUser('linuxdo', 'bob', 'bob') })
+        })
+      );
+    const at = '2026-12-31T06:15:00.000Z';
+    const lastSuccessAt = '2026-12-31T06:00:00.000Z';
+    const { sources } = runtime.state;
+    sources.nodeseek.intentEnabled = true;
+    sources.linuxdo.intentEnabled = true;
+    sources.nodeseek.identityKey = 'nodeseek:42';
+    sources.linuxdo.identityKey = 'linuxdo:bob';
+    sources.nodeseek.backgroundCheck = { at, outcome: 'verification', lastSuccessAt };
+    sources.linuxdo.backgroundCheck = { at, outcome: 'chat-incomplete', lastSuccessAt };
+    const view = await renderWithQuery(settingsRoute({ ...runtime, sessions: sessions('42') }));
+    expect(view.getByText(`后台检查失败 · ${formatDateTime(at)}`)).toBeTruthy();
+    expect(view.getByText('请先完成原站验证')).toBeTruthy();
+    expect(view.getByText(`上次成功 · ${formatDateTime(lastSuccessAt)}`)).toBeTruthy();
+    expect(view.getByText(`后台检查部分完成 · ${formatDateTime(at)}`)).toBeTruthy();
+    expect(view.getByText('普通通知已检查，聊天消息未能完整检查')).toBeTruthy();
+    expect(view.getByText(`上次完整成功 · ${formatDateTime(lastSuccessAt)}`)).toBeTruthy();
+    await view.rerender(settingsRoute({ ...runtime, sessions: sessions('other') }));
+    expect(view.queryByText('请先完成原站验证')).toBeNull();
+    expect(view.queryByText(/上次成功/)).toBeNull();
+    expect(view.getByText('普通通知已检查，聊天消息未能完整检查')).toBeTruthy();
+  });
+
   it.each(['same', 'changed'] as const)(
     'verifies the restored account before enabling its source (%s)',
     async (status) => {
@@ -188,15 +235,7 @@ describe('notification settings route', () => {
       };
       const check = Promise.withResolvers<Awaited<ReturnType<typeof runtime.reconcileAccountStatus>>>();
       runtime.reconcileAccountStatus = jest.fn(() => check.promise);
-      const view = await renderWithQuery(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <FocusTestStack.Navigator>
-              <FocusTestStack.Screen name="NotificationSettings" component={NotificationSettingsRoute} />
-            </FocusTestStack.Navigator>
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
+      const view = await renderWithQuery(settingsRoute(runtime));
       expect(runtime.reconcileAccountStatus).not.toHaveBeenCalled();
       await fireEvent(view.getByTestId('notification-source-switch-nodeseek'), 'valueChange', true);
       expect(runtime.reconcileAccountStatus).toHaveBeenCalledWith('nodeseek');
@@ -211,15 +250,7 @@ describe('notification settings route', () => {
     runtime.state = { ...defaultNotificationState(), hasOptedIn: true };
     const pending = Promise.withResolvers<NotificationOperationOutcome>();
     runtime.setGlobalEnabled = jest.fn(() => pending.promise);
-    const view = await renderWithQuery(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <FocusTestStack.Navigator>
-            <FocusTestStack.Screen name="NotificationSettings" component={NotificationSettingsRoute} />
-          </FocusTestStack.Navigator>
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
+    const view = await renderWithQuery(settingsRoute(runtime));
     const toggle = view.getByTestId('notification-global-switch').props.onChange;
     const event = { nativeEvent: { value: true } };
     await act(async () => {

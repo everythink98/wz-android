@@ -9,6 +9,10 @@ import com.facebook.react.uimanager.ViewManager
 import com.wz.reader.composer.ComposerKeyboardHostManager
 
 class ForumPlatformPackage : BaseReactPackage() {
+  init {
+    installReaderVideoLayouts()
+  }
+
   private class Bridge(
     val type: Class<out NativeModule>,
     val create: (ReactApplicationContext) -> NativeModule,

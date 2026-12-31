@@ -500,7 +500,7 @@ index 80c6803..48d1603 100644
                  // Post to main thread because `mWebView.getUrl()` requires to be executed on main.
                  mWebView.post(() -> mWebView.onMessage(message, mWebView.getUrl()));
 diff --git a/node_modules/react-native-webview/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java b/node_modules/react-native-webview/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
-index 209b855..0acdb33 100644
+index 209b855..119702e 100644
 --- a/node_modules/react-native-webview/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
 +++ b/node_modules/react-native-webview/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
 @@ -1,6 +1,7 @@
@@ -557,7 +557,7 @@ index 209b855..0acdb33 100644
          }
  
          if (!mLastLoadFailed) {
-@@ -80,21 +96,110 @@ public class RNCWebViewClient extends WebViewClient {
+@@ -80,21 +96,111 @@ public class RNCWebViewClient extends WebViewClient {
        mLastLoadFailed = false;
  
        RNCWebView reactWebView = (RNCWebView) webView;
@@ -570,7 +570,8 @@ index 209b855..0acdb33 100644
 +        if (dispatcher != null) {
 +          WritableMap error = createWebViewEvent(webView, url);
 +          error.putInt("code", ERROR_UNSUPPORTED_SCHEME);
-+          error.putString("description", "无法在应用内确认此验证页面，请重试或打开官网。");
++          error.putString("domain", "RNCWebViewMainFrameRejected");
++          error.putString("description", "Main frame navigation rejected by policy.");
 +          dispatcher.dispatchEvent(new TopLoadingErrorEvent(reactTag, error));
 +        }
 +        return;
@@ -670,7 +671,7 @@ index 209b855..0acdb33 100644
              rncWebView.dispatchDirectShouldStartLoadWithRequest(event);
  
              try {
-@@ -121,23 +226,24 @@ public class RNCWebViewClient extends WebViewClient {
+@@ -121,23 +227,24 @@ public class RNCWebViewClient extends WebViewClient {
  
              return shouldOverride;
          } else {
@@ -702,7 +703,7 @@ index 209b855..0acdb33 100644
      @Override
      public void onReceivedHttpAuthRequest(WebView view, HttpAuthHandler handler, String host, String realm) {
          if (basicAuthCredential != null) {
-@@ -259,6 +365,19 @@ public class RNCWebViewClient extends WebViewClient {
+@@ -259,6 +366,19 @@ public class RNCWebViewClient extends WebViewClient {
              WritableMap eventData = createWebViewEvent(webView, request.getUrl().toString());
              eventData.putInt("statusCode", errorResponse.getStatusCode());
              eventData.putString("description", errorResponse.getReasonPhrase());

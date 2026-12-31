@@ -86,7 +86,6 @@ const yaohuoPostSectionSelector =
   'footer, form, nav, .footer, .header, .nav, .pager, .line1, .line2, .recontent, .list-reply, .forum-post, .louzhuxinxi';
 
 const yaohuoStreamSelector = '[data-yh-stream="hls"][data-src], [data-yh-stream="flv"][data-src]';
-const yaohuoRawNoticePattern = /<div\b[^>]*\sclass\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([^<]*)<\/div\s*>/gi;
 
 const yaohuoRawPostBoundaryPatterns = [
   /<(?:footer|form|nav)\b[^>]*>/i,
@@ -101,25 +100,6 @@ function extractMarkedContentBounds(html: string, start: string, end: string) {
   return startIndex >= 0 && endIndex > contentStart
     ? { content: html.slice(contentStart, endIndex), endIndex: endIndex + end.length }
     : null;
-}
-
-function firstYaohuoRawPostBoundaryIndex(html: string) {
-  const boundaryIndex =
-    yaohuoRawPostBoundaryPatterns
-      .map((pattern) => html.search(pattern))
-      .filter((index) => index >= 0)
-      .sort((left, right) => left - right)[0] ?? -1;
-  const content = boundaryIndex < 0 ? html : html.slice(0, boundaryIndex);
-  for (const match of content.matchAll(yaohuoRawNoticePattern)) {
-    const [, doubleQuotedClasses, singleQuotedClasses, text] = match;
-    if (
-      (doubleQuotedClasses ?? singleQuotedClasses).split(/\s+/).includes('tipmini') &&
-      yaohuoEditRecord(textContentFromHtml(text))
-    ) {
-      return match.index;
-    }
-  }
-  return boundaryIndex;
 }
 
 function hasRenderableYaohuoPostContent(html: string) {
@@ -137,11 +117,11 @@ function extractRawYaohuoPostContent(html: string) {
   const marked = extractMarkedContentBounds(html, '<!--listS-->', '<!--listE-->');
   if (!marked) return;
   const rest = html.slice(marked.endIndex);
-  const boundaryIndex = firstYaohuoRawPostBoundaryIndex(rest);
-  const followingContent = (boundaryIndex >= 0 ? rest.slice(0, boundaryIndex) : rest).replace(
-    /^\s*(?:<\/div>\s*)+/,
-    ''
-  );
+  const boundaryIndex = yaohuoRawPostBoundaryPatterns
+    .map((pattern) => rest.search(pattern))
+    .filter((index) => index >= 0)
+    .sort((left, right) => left - right)[0];
+  const followingContent = rest.slice(0, boundaryIndex).replace(/^\s*(?:<\/div>\s*)+/, '');
   return { article: marked.content, following: followingContent };
 }
 
@@ -152,7 +132,7 @@ function hasExcludedYaohuoClass(node: HTMLElement) {
     .some((name) => yaohuoNonPostClassNames.has(name));
 }
 
-function collectFollowingYaohuoPostContent(mainContent: HTMLElement | null | undefined) {
+function collectFollowingYaohuoPostContent(mainContent: HTMLElement | null | undefined, firstEdit?: HTMLElement) {
   const parent = mainContent?.parentNode;
   if (!parent) {
     return [];
@@ -167,10 +147,10 @@ function collectFollowingYaohuoPostContent(mainContent: HTMLElement | null | und
     if (!afterMainContent) {
       continue;
     }
+    if (node === firstEdit) break;
     const html = node.toString();
     const text = forumNodeText(node).replace(/\s+/g, ' ').trim();
     const element = node instanceof HTMLElement ? node : undefined;
-    if (element?.matches('.tipmini') && yaohuoEditRecord(text)) break;
     if (!hasRenderableYaohuoPostContent(html)) continue;
     if (yaohuoPostBoundaryTextPattern.test(text) && !yaohuoDownloadContentPattern.test(`${text} ${html}`)) break;
     if (
@@ -191,17 +171,40 @@ function collectFollowingYaohuoPostContent(mainContent: HTMLElement | null | und
   return chunks;
 }
 
-function yaohuoEditRecord(text: string) {
-  const match = /^\{\s*(.+?)\(ID([1-9]\d*)\)\s*修改此帖\s*((?:\d{4}-)?\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2})\s*\}$/u.exec(
-    text
-  );
-  return match && { author: match[1].trim(), authorId: match[2], time: match[3] };
+function yaohuoPostNotices(root: HTMLElement, notices: HTMLElement[], main: HTMLElement | null) {
+  const editHistory: NonNullable<TopicDetail['editHistory']> = [];
+  let firstEdit: HTMLElement | undefined;
+  let closed = false;
+  for (const node of notices) {
+    if (node.parentNode !== root && node.parentNode?.tagName !== 'BODY') continue;
+    if (!node.matches('div.tipmini')) continue;
+    const text = elementText(node);
+    if (/\(ID\d+\)结束原因[:：]/.test(text)) {
+      closed = true;
+      continue;
+    }
+    if (main && node.range[0] < main.range[0]) continue;
+    const match =
+      /^\{\s*(.+?)\(ID([1-9]\d*)\)\s*(修改\p{Script=Han}+|\p{Script=Han}+续帖)\s*((?:\d{4}-)?\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2})\s*\}$/u.exec(
+        text
+      );
+    if (!match) continue;
+    const [, author, authorId, action, time] = match;
+    firstEdit ??= node;
+    editHistory.push({ author: author.trim(), authorId, time, ...(action === '修改此帖' ? {} : { action }) });
+  }
+  return { closed, firstEdit, editHistory };
 }
 
-function collectYaohuoDownloadContent(root: ReturnType<typeof parseHtml>, mainContent: HTMLElement | null | undefined) {
+function collectYaohuoDownloadContent(
+  root: ReturnType<typeof parseHtml>,
+  mainContent: HTMLElement | null | undefined,
+  firstEdit?: HTMLElement
+) {
   const mainAncestors = new Set<HTMLElement>();
   for (let node = mainContent; node; node = node.parentNode) mainAncestors.add(node);
   const boundaries = new Set(root.querySelectorAll(yaohuoPostSectionSelector));
+  if (firstEdit) boundaries.add(firstEdit);
   const boundaryAncestors = new Set<HTMLElement>();
   for (const section of boundaries)
     for (let parent = section.parentNode; parent && !boundaryAncestors.has(parent); parent = parent.parentNode)
@@ -290,10 +293,13 @@ function collectYaohuoDownloadContent(root: ReturnType<typeof parseHtml>, mainCo
 function appendYaohuoPostContent(
   contentHtml: string,
   root: ReturnType<typeof parseHtml>,
-  mainContent: HTMLElement | null | undefined
+  mainContent: HTMLElement | null | undefined,
+  firstEdit?: HTMLElement
 ) {
-  const followingContent = collectFollowingYaohuoPostContent(mainContent);
-  const extraHtml = followingContent.length ? followingContent : collectYaohuoDownloadContent(root, mainContent);
+  const followingContent = collectFollowingYaohuoPostContent(mainContent, firstEdit);
+  const extraHtml = followingContent.length
+    ? followingContent
+    : collectYaohuoDownloadContent(root, mainContent, firstEdit);
   return [contentHtml, ...extraHtml].filter(hasRenderableYaohuoPostContent).join('\n');
 }
 
@@ -973,11 +979,13 @@ export function parseYaohuoTopicDocument(root: HTMLElement, html: string, { id, 
   const board = yaohuoTopicCategoryId(root, id, url, links);
   const pageLinks = yaohuoOpeningLinks(bbsContentElement);
   const control = yaohuoPageControl(pageLinks, id, board);
+  const { closed, firstEdit, editHistory } = yaohuoPostNotices(root, siteNotices, bbsContentElement);
+  const beforeEdits = html.slice(0, firstEdit?.range[0]);
   // Attachments can follow .bbscontent inside the same #book-view-content.
   const raw = extractRawYaohuoPostContent(
     pageLinks.length && bbsContentElement?.parentNode
-      ? html.slice(bbsContentElement.range[0], bbsContentElement.parentNode.range[1])
-      : html
+      ? beforeEdits.slice(bbsContentElement.range[0], bbsContentElement.parentNode.range[1])
+      : beforeEdits
   );
   const firstPage = raw && control?.page === 1 && control.page < control.total ? control : undefined;
   const postContentHtml =
@@ -987,7 +995,8 @@ export function parseYaohuoTopicDocument(root: HTMLElement, html: string, { id, 
         appendYaohuoPostContent(
           extractMarkedContent(bbsContent, '<!--listS-->', '<!--listE-->'),
           root,
-          bbsContentElement
+          bbsContentElement,
+          firstEdit
         );
   const contentHtml = [activitySummaryHtml, postContentHtml].filter(hasRenderableYaohuoPostContent).join('\n');
   const { title, contentText } = yaohuoTopicHeader(root);
@@ -1002,11 +1011,6 @@ export function parseYaohuoTopicDocument(root: HTMLElement, html: string, { id, 
   const polls = parseVotePolls(root, String(id || ''), voteContainer, legacyVotes);
   const accessRequirement = yaohuoOpeningAccess(bbsContentElement, siteNotices);
   const { canEdit, yaohuoManagement, latestReplyFloor, replyCount } = yaohuoReplyNavigation(root, links, String(id));
-  const siteElements = (selector: string) =>
-    root.querySelectorAll(selector).filter((node) => node.parentNode === root || node.parentNode?.tagName === 'BODY');
-  const notices = siteElements('div.tipmini').map(elementText);
-  const closed = notices.some((text) => /\(ID\d+\)结束原因[:：]/.test(text));
-  const editHistory = notices.flatMap((text) => yaohuoEditRecord(text) || []);
   const options = {
     baseUrl: BASE_URL,
     polls,

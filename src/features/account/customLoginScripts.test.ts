@@ -7,6 +7,7 @@ import {
   buildLinuxDoOtpRedeemScript,
   buildLinuxDoTwoFactorSubmitScript,
   buildNodeSeekCredentialSubmitScript,
+  buildNodeSeekEmailScript,
   buildNodeSeekTwoFactorSubmitScript,
   buildSiteLogoutScript,
   buildStage1CaptchaHtml,
@@ -15,7 +16,6 @@ import {
   buildYaohuoCredentialSubmitScript,
   computeAliyunCaptchaRem,
   computeHCaptchaSize,
-  computeTurnstileScale,
   getCustomLoginSiteOrigin,
   getStage1AllowedSubframeOrigins,
   getStage1ContentSecurityPolicy,
@@ -27,6 +27,18 @@ import {
   validateSameOriginRedirectUrl
 } from './customLoginScripts';
 import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
+
+// The browser identifier stays in the WebView. Use a deterministic provider in the VM without fingerprinting CI.
+vi.mock('@/platform/web/nodeSeekIntegrity.generated.json', () => ({
+  default: {
+    source: `const FingerprintJS = {
+      load: async options => {
+        if (options.monitoring !== false) throw new Error('Monitoring must be disabled');
+        return { get: async () => ({ visitorId: 'local-browser' }) };
+      }
+    };`
+  }
+}));
 
 function jsonReply(data: object, status = 200) {
   return new Response(JSON.stringify(data), { status });
@@ -441,11 +453,73 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
     expect(parse('webview-error')).toBeNull();
   });
 
-  it('keeps a rendered Turnstile widget ready while the user waits, including after reset', () => {
+  it('resizes Turnstile in the document without reloading its script or widget', () => {
+    const options = { site: 'nodeseek', provider: 'turnstile', nonce: 'resizing' } as const;
+    const html = buildStage1CaptchaHtml(options);
+    expect(buildStage1CaptchaHtml({ ...options, containerWidth: 260 }) === html).toBe(true);
+    const parsed = new DOMParser().parseFromString(html, 'text/html');
+    document.body.innerHTML = parsed.body.innerHTML;
+    const root = document.getElementById('turnstile-wrap')!;
+    const render = vi.fn(() => 'widget');
+    const sandbox = createBrowserSandbox('nodeseek', { innerWidth: 360, turnstile: { render } });
+    runInNewContext(extractInlineScript(html), sandbox.context);
+    for (const [width, scale] of [
+      [240, 0.7895],
+      [180, 0.72],
+      [360, 1]
+    ]) {
+      sandbox.browserWindow.innerWidth = width;
+      sandbox.windowEvents.dispatchEvent(new Event('resize'));
+      expect(root.style.getPropertyValue('--captcha-scale')).toBe(String(scale));
+    }
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes a late SDK from a slow check and bounds repeated Turnstile errors', () => {
     vi.useFakeTimers();
-    expect(computeTurnstileScale(360)).toBe(1);
-    expect(computeTurnstileScale(240)).toBeCloseTo(240 / 304, 3);
-    expect(computeTurnstileScale(180)).toBe(0.72);
+    const options = { site: 'nodeseek', provider: 'turnstile', nonce: 'slow_check' } as const;
+    document.body.innerHTML = '<div id="turnstile-slot"></div>';
+    const sandbox = createBrowserSandbox(options.site);
+    const last = () => parseStage1BridgeMessage(sandbox.postMessage.mock.calls.at(-1)![0], options.site, options.nonce);
+    runInNewContext(extractInlineScript(buildStage1CaptchaHtml(options)), sandbox.context);
+    vi.advanceTimersByTime(15_000);
+    expect(last()).toMatchObject({ type: 'stage1-status', status: 'slow' });
+
+    const render = vi.fn((_el: unknown, _params: Record<string, () => void>) => 'existing-widget');
+    const reset = vi.fn();
+    sandbox.browserWindow.turnstile = { render, reset };
+    (sandbox.browserWindow.__wzTurnstileOnLoad as () => void)();
+    const params = render.mock.calls[0][1];
+    vi.advanceTimersByTime(7999);
+    expect(last()).toMatchObject({ type: 'stage1-status', status: 'loading' });
+    vi.advanceTimersByTime(1);
+    expect(last()).toMatchObject({ type: 'stage1-status', status: 'checking-slow' });
+    expect(reset).not.toHaveBeenCalled();
+
+    params['error-callback']();
+    expect(last()).toMatchObject({ type: 'stage1-error', reason: 'widget-error' });
+    runInNewContext(buildStage1TurnstileResetScript(), sandbox.context);
+    expect(reset).toHaveBeenCalledWith('existing-widget');
+    vi.advanceTimersByTime(8000);
+    expect(last()).toMatchObject({ type: 'stage1-status', status: 'slow' });
+    for (let i = 0; i < 2; i++) {
+      vi.advanceTimersByTime(8000);
+      params['error-callback']();
+      expect(last()).toMatchObject({ type: 'stage1-status', status: 'slow' });
+    }
+    vi.advanceTimersByTime(6000);
+    expect(last()).toMatchObject({ type: 'stage1-error', reason: 'load-timeout' });
+    params['error-callback']();
+    expect(last()).toMatchObject({ type: 'stage1-error', reason: 'load-timeout' });
+    params['before-interactive-callback']();
+    expect(last()).toMatchObject({ type: 'stage1-status', status: 'ready' });
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(sandbox.fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('only times the work before and after interaction and ignores a reset arriving after success', () => {
+    vi.useFakeTimers();
 
     const html = buildStage1CaptchaHtml({
       site: 'yaohuo',
@@ -478,8 +552,26 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
     });
 
     sandbox.postMessage.mockClear();
+    vi.advanceTimersByTime(8000);
+    expect(sandbox.postMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(sandbox.postMessage.mock.calls[0][0])).toMatchObject({
+      type: 'stage1-status',
+      status: 'checking-slow'
+    });
+    const interactive = capturedOptions!['before-interactive-callback'] as () => void;
+    interactive();
+    expect(JSON.parse(sandbox.postMessage.mock.calls.at(-1)![0])).toMatchObject({
+      type: 'stage1-status',
+      status: 'ready'
+    });
+    sandbox.postMessage.mockClear();
     vi.advanceTimersByTime(31_000);
     expect(sandbox.postMessage).not.toHaveBeenCalled();
+
+    const leftInteractive = capturedOptions!['after-interactive-callback'] as () => void;
+    leftInteractive();
+    vi.advanceTimersByTime(8000);
+    expect(JSON.parse(sandbox.postMessage.mock.calls.at(-1)![0])).toMatchObject({ status: 'checking-slow' });
 
     // Turnstile completes -> emits stage1-token only, ZERO fetch/POST calls (LIVE-ACCOUNT-02)
     (capturedOptions!.callback as (token: string) => void)('cf-turnstile-tok');
@@ -494,14 +586,48 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
       provider: 'turnstile',
       payload: { provider: 'turnstile', token: 'cf-turnstile-tok' }
     });
-
-    runInNewContext(buildStage1TurnstileResetScript(), sandbox.context);
-    expect(reset).toHaveBeenCalledWith('widget-1');
     sandbox.postMessage.mockClear();
+    leftInteractive();
     vi.advanceTimersByTime(31_000);
     expect(sandbox.postMessage).not.toHaveBeenCalled();
+
+    // A retry tap already crossing the bridge must not reset a newly solved challenge.
+    runInNewContext(buildStage1TurnstileResetScript(), sandbox.context);
+    expect(reset).not.toHaveBeenCalled();
     sandbox.windowEvents.dispatchEvent(new Event('pagehide'));
     expect(remove).toHaveBeenCalledWith('widget-1');
+  });
+
+  it('resets an idle challenge on demand and offers a fresh load if the SDK can no longer reset it', () => {
+    vi.useFakeTimers();
+    const options = { site: 'nodeseek', provider: 'turnstile', nonce: 'idle_widget' } as const;
+    const render = vi.fn((_el: unknown, _params: Record<string, () => void>) => 'widget');
+    const reset = vi.fn();
+    const sandbox = createBrowserSandbox(options.site, { turnstile: { render, reset } });
+    const last = () => parseStage1BridgeMessage(sandbox.postMessage.mock.calls.at(-1)![0], options.site, options.nonce);
+    document.body.innerHTML = '<div id="turnstile-slot"></div>';
+    runInNewContext(extractInlineScript(buildStage1CaptchaHtml(options)), sandbox.context);
+    const params = render.mock.calls[0][1];
+    expect(params['refresh-timeout']).toBe('never');
+    params['before-interactive-callback']();
+    params['timeout-callback']();
+    params['after-interactive-callback']();
+    vi.advanceTimersByTime(31_000);
+    expect(last()).toMatchObject({ type: 'stage1-error', reason: 'verify-timeout' });
+    expect(reset).not.toHaveBeenCalled();
+    runInNewContext(buildStage1TurnstileResetScript(), sandbox.context);
+    expect(reset).toHaveBeenCalledWith('widget');
+    params['before-interactive-callback']();
+    vi.advanceTimersByTime(31_000);
+    expect(last()).toMatchObject({ type: 'stage1-status', status: 'ready' });
+    params['timeout-callback']();
+    reset.mockImplementation(() => {
+      throw new Error('SDK unavailable');
+    });
+    runInNewContext(buildStage1TurnstileResetScript(), sandbox.context);
+    expect(last()).toMatchObject({ type: 'stage1-error', reason: 'sdk-error' });
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(sandbox.fetchMock).not.toHaveBeenCalled();
   });
 
   it('reports hCaptcha opening and closing its challenge while keeping its compact widget and timeout', () => {
@@ -898,7 +1024,9 @@ describe('Stage 2 clean submission scripts execution', () => {
     // Second leg 2FA -> emailSignIn redirect
     const twoFaSandbox = createBrowserSandbox('nodeseek');
     twoFaSandbox.storageMap.set('security_token', 'sec-new-2');
-    twoFaSandbox.fetchMock.mockResolvedValueOnce(jsonReply({ success: true, redirect: '/emailSignIn.html?ticket=t1' }));
+    twoFaSandbox.fetchMock.mockResolvedValueOnce(
+      jsonReply({ success: true, redirect: '/emailSignIn.html?email=test%2Bns%40example.org&other=discard' })
+    );
     const twoFaMessage = await twoFaSandbox.submit(
       buildNodeSeekTwoFactorSubmitScript('att_ns_2', 'otp-sess-99', '654321')
     );
@@ -917,11 +1045,9 @@ describe('Stage 2 clean submission scripts execution', () => {
       type: 'stage2-result',
       site: 'nodeseek',
       attemptId: 'att_ns_2',
-      outcome: 'redirect-site-login',
+      outcome: 'require-email',
       writeSent: true,
-      reason: 'nodeseek-email-signin',
-      targetUrl: 'https://www.nodeseek.com/emailSignIn.html?ticket=t1',
-      message: '需要完成邮箱验证，正在跳转验证页面。'
+      email: 'test+ns@example.org'
     });
 
     // Opaque 403 -> nodeseek-risk-403
@@ -936,6 +1062,95 @@ describe('Stage 2 clean submission scripts execution', () => {
       reason: 'nodeseek-risk-403',
       status: 403
     });
+  });
+
+  it('keeps the NodeSeek delivery request independent of login', async () => {
+    const sandbox = createBrowserSandbox('nodeseek');
+    sandbox.fetchMock.mockResolvedValueOnce(jsonReply({ success: true }));
+    const email = 'reader+ns@example.org';
+    const message = await sandbox.submit(
+      buildNodeSeekEmailScript('att_mail', email, { kind: 'email-send', turnstileToken: 'widget' })
+    );
+    expect(sandbox.fetchMock).toHaveBeenCalledTimes(1);
+    const [path, request] = sandbox.fetchMock.mock.calls[0];
+    expect(path).toBe('/api/email');
+    expect(request).toMatchObject({ method: 'POST', credentials: 'include', redirect: 'error' });
+    expect(request.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(JSON.parse(request.body)).toEqual({
+      email,
+      mode: 'totp',
+      token: 'widget',
+      source: 'turnstile',
+      version: 'v3'
+    });
+    expect(parseStage2BridgeMessage(message, 'nodeseek', 'att_mail')).toMatchObject({
+      outcome: 'email-code-sent',
+      writeSent: true
+    });
+  });
+
+  it('posts only the email and code for NodeSeek sign-in and keeps browser headers out of the result', async () => {
+    const sandbox = createBrowserSandbox('nodeseek');
+    sandbox.storageMap.set('security_token', 'local-session');
+    sandbox.fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: true }), {
+        headers: { 'x-security-token': 'rotated', 'x-csrf-token': 'csrf' }
+      })
+    );
+    const email = 'reader+ns@example.org';
+    const code = '00aBcD';
+    const message = await sandbox.submit(buildNodeSeekEmailScript('mail_auth', email, { kind: 'email-login', code }));
+    expect(sandbox.fetchMock).toHaveBeenCalledTimes(1);
+    const [path, request] = sandbox.fetchMock.mock.calls[0];
+    expect(path).toBe('/api/account/emailSignIn');
+    expect(request).toMatchObject({ method: 'POST', credentials: 'include', redirect: 'error' });
+    expect(request.headers).toEqual({
+      'Content-Type': 'application/json',
+      'x-integrity-token': 'local-browser',
+      'x-security-token': 'local-session'
+    });
+    expect(JSON.parse(request.body)).toEqual({ email, code });
+    expect(sandbox.storageMap.get('security_token')).toBe('rotated');
+    expect(sandbox.storageMap.get('csrf_token')).toBe('csrf');
+    expect(JSON.parse(message)).toEqual({
+      type: 'stage2-result',
+      site: 'nodeseek',
+      attemptId: 'mail_auth',
+      writeSent: true,
+      outcome: 'credential-submit'
+    });
+  });
+
+  it('limits email handoff to a submitted NodeSeek login with a trusted email destination', async () => {
+    const sandbox = createBrowserSandbox('nodeseek');
+    sandbox.fetchMock.mockResolvedValueOnce(jsonReply({ success: true, redirect: '/emailSignIn.html' }));
+    const result = await sandbox.submit(buildNodeSeekCredentialSubmitScript('mail_step', 'alice', 'fixture', 'widget'));
+    expect(parseStage2BridgeMessage(result, 'nodeseek', 'mail_step')).toEqual({
+      type: 'stage2-result',
+      site: 'nodeseek',
+      attemptId: 'mail_step',
+      outcome: 'require-email',
+      writeSent: true
+    });
+    expect(parseStage2BridgeMessage({ ...JSON.parse(result), site: 'linuxdo' })).toBeNull();
+    expect(parseStage2BridgeMessage({ ...JSON.parse(result), writeSent: false })).toBeNull();
+    for (const targetUrl of [
+      '//evil.example/emailSignIn.html',
+      'https://other.example/emailSignIn.html',
+      '/signIn.html',
+      'https://fake@www.nodeseek.com/emailSignIn.html'
+    ]) {
+      expect(
+        parseStage2BridgeMessage({
+          type: 'stage2-result',
+          site: 'nodeseek',
+          attemptId: 'test',
+          outcome: 'require-email',
+          writeSent: true,
+          targetUrl
+        })
+      ).toBeNull();
+    }
   });
 
   it.each([

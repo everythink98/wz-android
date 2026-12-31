@@ -78,7 +78,7 @@ index 80e6094..389a7af 100644
 +  private fun Cursor.column(name: String): Int? = getColumnIndex(name).takeIf { it >= 0 && !isNull(it) }
  }
 diff --git a/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt b/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt
-index 6ee5e2d..3655271 100644
+index 6ee5e2d..da9af44 100644
 --- a/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt
 +++ b/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt
 @@ -4,135 +4,266 @@ import android.app.Activity
@@ -358,7 +358,7 @@ index 6ee5e2d..3655271 100644
 +    val count = clip?.itemCount ?: 1
 +    val limits = options.copyLimits.takeIf { options.copyToCacheDirectory }
 +    if (limits?.maxFiles?.let { count > it } == true) {
-+      throw CodedException("ERR_PICKER_FILE_COUNT", "选择的文件数量超出上限", null)
++      throw CodedException("ERR_PICKER_FILE_COUNT", "File count exceeds the configured limit", null)
 +    }
 +    val reader = DocumentDetailsReader(context)
 +    val assets = List(count) { index ->

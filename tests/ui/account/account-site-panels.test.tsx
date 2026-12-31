@@ -240,7 +240,6 @@ function nodeSeekProps(
     credentialAttempt: 3,
     credentialFillPending: false,
     credentialSaved: true,
-    loading: false,
     loginFormMode: false,
     onCheck: jest.fn(),
     onClear: jest.fn(),
@@ -249,7 +248,6 @@ function nodeSeekProps(
     onLoginFormMessage: () => false,
     onNavigation: () => true,
     onRequestCredentialFill: jest.fn(),
-    onSetLoading: jest.fn(),
     onWebViewState: jest.fn(),
     session: session('nodeseek', 'anonymous'),
     styles: accountHostStyles,
@@ -711,15 +709,40 @@ describe('Account site panels', () => {
     expect(view.getByLabelText('NodeImage API Key 输入').props.value).toBe('local-test-key');
   });
 
+  it('waits for a fresh NodeSeek navigation after a settled page is temporarily blocked', async () => {
+    jest.useFakeTimers();
+    const view = await render(nodeSeekLogin({}));
+    try {
+      const url = mockLoginWebViewProps.source.uri;
+      await act(() => mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } }));
+      expect(view.queryByText('正在打开登录页面…')).toBeNull();
+      await view.rerender(nodeSeekLogin({ webViewBlockMessage: '网络切换中' }));
+      expect(view.queryByTestId('mock-login-webview')).toBeNull();
+      await view.rerender(nodeSeekLogin({}));
+      await act(() => {
+        jest.advanceTimersByTime(12_000);
+      });
+      expect(view.getByTestId('mock-login-webview')).toBeTruthy();
+      expect(view.queryByText('正在打开登录页面…')).toBeNull();
+      expect(view.queryByTestId('nodeseek-login-webview-settled')).toBeNull();
+      await act(() => mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url } }));
+      expect(view.getByText('正在打开登录页面…')).toBeTruthy();
+      await act(() => {
+        jest.advanceTimersByTime(12_000);
+      });
+      expect(view.getByText(/NodeSeek 页面打开超时/)).toBeTruthy();
+    } finally {
+      await view.unmount();
+      jest.useRealTimers();
+    }
+  });
+
   it('settles the App-owned NodeSeek WebView flow and detects only after the user asks', async () => {
     const onCheckLogin = jest.fn();
-    const onSetLoadingLoginPage = jest.fn();
     const onShowLoginPanelChange = jest.fn();
     const onWebViewState = jest.fn();
     const props = nodeSeekProps({
-      loading: true,
       onCheck: onCheckLogin,
-      onSetLoading: onSetLoadingLoginPage,
       onClose: onShowLoginPanelChange,
       onWebViewState
     });
@@ -739,10 +762,10 @@ describe('Account site panels', () => {
     expect(view.getByText('NodeSeek 页面加载失败：断网')).toBeTruthy();
     expect(view.getByTestId('nodeseek-login-webview-settled')).toBeTruthy();
     expect(onWebViewState).toHaveBeenCalledWith('error', 3);
-    expect(onSetLoadingLoginPage).toHaveBeenCalledWith(false);
+    expect(view.queryByText('正在打开登录页面…')).toBeNull();
 
     await fireEvent.press(view.getByLabelText('刷新页面'));
-    expect(onSetLoadingLoginPage).toHaveBeenLastCalledWith(true);
+    expect(view.getByText('正在打开登录页面…')).toBeTruthy();
     expect(view.queryByTestId('nodeseek-login-webview-settled')).toBeNull();
     expect(mockReload).toHaveBeenCalledTimes(1);
     await fireEvent.press(view.getByLabelText('关闭'));
@@ -1233,7 +1256,7 @@ describe('Account site panels', () => {
             />
           );
         }
-        return <NodeSeekLoginHost {...nodeSeekProps({ loading, onSetLoading: setLoading })} />;
+        return nodeSeekLogin({});
       }
       jest.useFakeTimers();
       try {
@@ -1361,7 +1384,7 @@ describe('Account site panels', () => {
   );
 
   it('waits for the requested login document before probing a saved credential', async () => {
-    const props = nodeSeekProps({ loading: false });
+    const props = nodeSeekProps();
     const view = await render(<NodeSeekLoginHost {...props} />);
     await act(async () => mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: 'https://www.nodeseek.com/' } }));
     mockInjectJavaScript.mockClear();

@@ -27,7 +27,7 @@ const harness = vi.hoisted(() => ({
   presentations: [] as { source: NotificationSource; body: string; at: number }[],
   sqliteOpens: 0,
   sqlStatements: [] as string[],
-  storageWrites: [] as { key: string; before: string | null; after: string }[],
+  storageWrites: [] as string[],
   registeredTask: undefined as (() => Promise<unknown>) | undefined
 }));
 vi.mock('expo-sqlite', () => ({
@@ -42,7 +42,7 @@ vi.mock('@react-native-async-storage/async-storage', () => ({
   default: {
     getItem: async (key: string) => harness.storage.get(key) ?? null,
     setItem: async (key: string, value: string) => {
-      harness.storageWrites.push({ key, before: harness.storage.get(key) ?? null, after: value });
+      harness.storageWrites.push(key);
       harness.storage.set(key, value);
     }
   }
@@ -124,9 +124,13 @@ async function seed(enabled: boolean) {
   await saveNotificationState(state);
 }
 
-// All three wire formats deliberately include a read row, a previously delivered ID, and the same two new IDs.
-function responseBody(url: URL, hasNew: boolean): { identity: boolean; text: string; format: 'html' | 'json' } {
-  const rows = hasNew ? [11, 11, 12, 10, 13] : [10, 13];
+// All three formats use 13 as a read row and 10 as an existing receipt.
+const batches = { empty: [13], known: [10, 13], new: [11, 11, 12, 10, 13] };
+function responseBody(
+  url: URL,
+  batch: keyof typeof batches
+): { identity: boolean; text: string; format: 'html' | 'json' } {
+  const rows = batches[batch];
   const json = (value: unknown, identity = false) => ({
     text: JSON.stringify(value),
     format: 'json' as const,
@@ -155,6 +159,8 @@ function responseBody(url: URL, hasNew: boolean): { identity: boolean; text: str
       const identity = encodeNodeSeekPayload({ user: { member_id: 7, member_name: 'fixture' } });
       return html(`<script id="temp-script">${identity}</script>`, true);
     }
+    if (url.pathname === '/api/notification/unread-count')
+      return json({ atMe: 0, reply: 0, message: new Set(rows.filter((id) => id !== 13)).size });
     if (url.pathname === '/api/notification/at-me/list') return json({ atList: [] });
     if (url.pathname === '/api/notification/reply-to-me/list') return json({ replyList: [] });
     if (url.pathname === '/api/notification/message/list') {
@@ -186,8 +192,8 @@ function responseBody(url: URL, hasNew: boolean): { identity: boolean; text: str
 
 type NetworkMode = 'immediate' | 'delayed' | 'stalled';
 const fixedReplies = new Map<string, ReturnType<typeof responseBody>>();
-function round(hasNew: boolean, mode: NetworkMode = 'immediate') {
-  const requests = { identity: 0, inbox: 0, aborted: 0, responseBodyBytes: 0 };
+function round(batch: keyof typeof batches, mode: NetworkMode = 'immediate') {
+  const requests = { identity: 0, inbox: 0, counts: 0, aborted: 0, responseBodyBytes: 0 };
   const inboxStarted = Promise.withResolvers<void>();
   const unexpected: unknown[] = [];
   harness.presentations.length = 0;
@@ -199,8 +205,9 @@ function round(hasNew: boolean, mode: NetworkMode = 'immediate') {
     try {
       if ((init?.method ?? 'GET') !== 'GET') throw new Error('Fixture accepts only GET');
       const canonical = new URL(input);
-      const key = `${hasNew}:${canonical.origin}${canonical.pathname}`;
-      reply = fixedReplies.get(key) ?? responseBody(canonical, hasNew);
+      if (canonical.pathname === '/api/notification/unread-count') requests.counts++;
+      const key = `${batch}:${canonical.origin}${canonical.pathname}`;
+      reply = fixedReplies.get(key) ?? responseBody(canonical, batch);
       fixedReplies.set(key, reply);
     } catch (error) {
       unexpected.push(error);
@@ -242,8 +249,7 @@ function round(hasNew: boolean, mode: NetworkMode = 'immediate') {
   return { done, requests, inboxStarted: inboxStarted.promise };
 }
 
-async function assertDelivered(hasNew: boolean) {
-  const state = await loadNotificationState();
+function assertDelivered(state: NotificationState, hasNew: boolean) {
   for (const source of notificationSources) {
     const expected = (hasNew ? [10, 11, 12] : [10]).map((id) => messageId(source, id));
     expect(state.sources[source].deliveredIds.toSorted()).toEqual(expected.toSorted());
@@ -269,46 +275,39 @@ function sqliteCall(sql: string) {
   return 'other';
 }
 
-function changedKeys(before: object, after: object) {
-  const oldFields = new Map(Object.entries(before));
-  const nextFields = new Map(Object.entries(after));
-  return [...new Set([...oldFields.keys(), ...nextFields.keys()])].filter(
-    (key) => JSON.stringify(oldFields.get(key)) !== JSON.stringify(nextFields.get(key))
-  );
-}
-
-function ledgerWriteFields(write: { before: string | null; after: string }) {
-  if (write.before === write.after) return 'unchanged';
-  if (write.before === null) return 'created';
-  const before: NotificationState = JSON.parse(write.before);
-  const after: NotificationState = JSON.parse(write.after);
-  const fields = changedKeys(before, after).filter((key) => key !== 'sources');
-  for (const source of notificationSources) fields.push(...changedKeys(before.sources[source], after.sources[source]));
-  return [...new Set(fields)].sort().join('+') || 'serialization';
-}
-
 describe('registered background task through source transports and digest storage', () => {
+  it('rechecks identity and fresh counts on an empty NodeSeek inbox, then catches new private messages once', async () => {
+    await seed(true);
+    expect(await round('empty').done).toMatchObject({ identity: 3, counts: 0, inbox: 6, presentations: [] });
+    expect(await round('empty').done).toMatchObject({ identity: 3, counts: 1, inbox: 4, presentations: [] });
+    const newMail = await round('new').done;
+    expect(newMail).toMatchObject({ identity: 3, counts: 1, inbox: 7 });
+    expect(newMail.presentations.map(({ source }) => source).sort()).toEqual([...notificationSources].sort());
+    assertDelivered(await loadNotificationState(), true);
+    expect((await round('new').done).presentations).toEqual([]);
+  });
+
   it.each(['disabled', 'no-new', 'new', 'replay', 'delayed'] as const)(
     'measures %s with three enabled fixture accounts',
     async (scenario) => {
-      const hasNew = scenario !== 'no-new';
+      const batch = scenario === 'no-new' ? 'known' : 'new';
       const allowed = scenario !== 'disabled';
       const delivers = scenario === 'new' || scenario === 'delayed';
       const network = scenario === 'delayed' ? 'delayed' : 'immediate';
       await seed(allowed);
-      if (scenario === 'replay') await round(true).done;
+      if (scenario === 'replay') await round('new').done;
       const initialLedger = harness.storage.get(NOTIFICATION_STORAGE_KEY)!;
       const before: NotificationState = JSON.parse(initialLedger);
-      await round(hasNew, network).done;
+      await round(batch, network).done;
       const samples = [];
       const cpuStart = process.cpuUsage();
       for (let iteration = 0; iteration < 31; iteration++) {
         harness.storage.set(NOTIFICATION_STORAGE_KEY, initialLedger);
-        const result = await round(hasNew, network).done;
+        const result = await round(batch, network).done;
         samples.push({ ...result, ledger: harness.storage.get(NOTIFICATION_STORAGE_KEY)! });
       }
       const { user, system } = process.cpuUsage(cpuStart);
-      const expectedUnread = !allowed ? [] : hasNew ? [11, 11, 12, 10] : [10];
+      const expectedUnread = allowed ? batches[batch].filter((id) => id !== 13) : [];
       const uniqueUnread = [...new Set(expectedUnread)];
       const expectedNew = notificationSources.flatMap((source) =>
         uniqueUnread
@@ -341,14 +340,15 @@ describe('registered background task through source transports and digest storag
         );
         expect(result.sqliteOpens).toBe(1);
         expect(result.sqlStatements.map(sqliteCall)).not.toContain('other');
-        expect(result.storageWrites.every(({ key }) => key === NOTIFICATION_STORAGE_KEY)).toBe(true);
-        expect(tally(result.storageWrites.map(ledgerWriteFields))).toEqual(
-          allowed ? { [delivers ? 'deliveredIds+lastSuccessAt+notificationIdentifier' : 'lastSuccessAt']: 3 } : {}
-        );
+        expect(result.storageWrites).toEqual(allowed ? notificationSources.map(() => NOTIFICATION_STORAGE_KEY) : []);
+        assertDelivered(ledger, delivers || scenario === 'replay');
+        for (const source of notificationSources) {
+          const row = ledger.sources[source];
+          expect(row.backgroundCheck).toEqual(allowed ? { at: row.lastSuccessAt, outcome: 'success' } : undefined);
+        }
         for (const entry of result.presentations) expect(entry.body).toContain('另有 1 条新互动');
       }
       expect({ missedIds, extraDigests }).toEqual({ missedIds: 0, extraDigests: 0 });
-      await assertDelivered(delivers || scenario === 'replay');
       const { identity, inbox, responseBodyBytes, sqliteOpens, sqlStatements, storageWrites } = samples[0]!;
       const elapsed = samples.map((entry) => entry.elapsedMs);
       const arrivals = samples.flatMap((entry) => entry.presentations.map((digest) => digest.elapsedMs));
@@ -363,7 +363,6 @@ describe('registered background task through source transports and digest storag
           sqliteCalls: sqlStatements.length,
           sqliteCallTypes: tally(sqlStatements.map(sqliteCall)),
           ledgerWrites: storageWrites.length,
-          ledgerWriteFields: tally(storageWrites.map(ledgerWriteFields)),
           digestCalls: samples[0]!.presentations.length,
           eligibleNewIds: expectedNew.length,
           duplicateInputPerRound: (expectedUnread.length - uniqueUnread.length) * notificationSources.length,
@@ -382,9 +381,10 @@ describe('registered background task through source transports and digest storag
 
   it('aborts five in-flight inbox reads at the production deadline, then recovers every unique eligible ID on retry', async () => {
     await seed(true);
+    const before = await loadNotificationState();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const pending = round(true, 'stalled');
+      const pending = round('new', 'stalled');
       await pending.inboxStarted;
       const virtualDeadlineMs = 50_000;
       await vi.advanceTimersByTimeAsync(virtualDeadlineMs - 1);
@@ -397,10 +397,16 @@ describe('registered background task through source transports and digest storag
         identity: 3,
         inbox: 5,
         aborted: 5,
-        storageWrites: [],
         presentations: []
       });
-      await assertDelivered(false);
+      expect(result.storageWrites).toEqual(notificationSources.map(() => NOTIFICATION_STORAGE_KEY));
+      const timedOut = await loadNotificationState();
+      for (const source of notificationSources) {
+        expect(timedOut.sources[source]).toEqual({
+          ...before.sources[source],
+          backgroundCheck: { at: expect.any(String), outcome: 'timeout' }
+        });
+      }
       process.stdout.write(
         `PERF ${JSON.stringify({
           scenario: 'deadline',
@@ -417,9 +423,9 @@ describe('registered background task through source transports and digest storag
     } finally {
       vi.useRealTimers();
     }
-    const retry = await round(true).done;
+    const retry = await round('new').done;
     expect(retry.presentations).toHaveLength(3);
-    await assertDelivered(true);
-    expect((await round(true).done).presentations).toEqual([]);
+    assertDelivered(await loadNotificationState(), true);
+    expect((await round('new').done).presentations).toEqual([]);
   });
 });

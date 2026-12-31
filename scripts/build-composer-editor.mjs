@@ -11,6 +11,7 @@ const defaultRoot = path.resolve(path.dirname(scriptPath), '..');
 const editorEntry = 'ui/composer/editorRuntime.tsx';
 const editorOutput = 'ui/composer/generated/editorDocument.js';
 const webOutput = 'platform/web/styles.generated.json';
+const integrityOutput = 'platform/web/nodeSeekIntegrity.generated.json';
 
 // Generated assets are leaves in the Android bundle, but callers depend on their source inputs.
 export function generatedSourceGraph(srcDir) {
@@ -20,6 +21,7 @@ export function generatedSourceGraph(srcDir) {
   if (existsSync(path.join(srcDir, web))) {
     const styles = readdirSync(path.join(srcDir, web)).filter((file) => file.endsWith('.less'));
     graph.set(webOutput, new Set(styles.map((file) => web + '/' + file)));
+    if (existsSync(path.join(srcDir, integrityOutput))) graph.set(integrityOutput, new Set());
   }
   return graph;
 }
@@ -28,17 +30,24 @@ function compileStyle(filename) {
   return less.render(readFileSync(filename, 'utf8'), { filename });
 }
 
-async function buildWebViewStyles() {
-  const output = path.join(defaultRoot, 'src', webOutput);
-  const dir = path.dirname(output);
+function writeWebAsset(name, value) {
+  const output = path.join(defaultRoot, 'src', name);
+  const json = JSON.stringify(value);
+  if (!existsSync(output) || readFileSync(output, 'utf8') !== json) writeFileSync(output, json);
+}
+
+async function buildWebViewAssets() {
+  const dir = path.join(defaultRoot, 'src', path.dirname(webOutput));
   const styles = {};
   for (const name of readdirSync(dir).sort()) {
     if (!name.endsWith('.less') || name.startsWith('_')) continue;
     const { css } = await compileStyle(path.join(dir, name));
     styles[path.basename(name, '.less')] = css.trim();
   }
-  const json = JSON.stringify(styles);
-  if (!existsSync(output) || readFileSync(output, 'utf8') !== json) writeFileSync(output, json);
+  writeWebAsset(webOutput, styles);
+  // Bundle the pinned browser distribution with its license. Login shells cannot load remote scripts.
+  const fp = import.meta.resolve('@fingerprintjs/fingerprintjs/dist/fp.min.js');
+  writeWebAsset(integrityOutput, { source: readFileSync(new URL(fp), 'utf8') });
 }
 
 function pathSignature(filePath) {
@@ -192,7 +201,7 @@ export async function buildComposerEditor({
 }
 
 if (import.meta.main) {
-  await buildWebViewStyles();
+  await buildWebViewAssets();
   const force = process.argv.includes('--force');
   const { compressedBytes, rebuilt } = await buildComposerEditor({ force });
   console.log(`Composer editor: ${compressedBytes} compressed bytes${rebuilt ? '' : ' (cached)'}`);

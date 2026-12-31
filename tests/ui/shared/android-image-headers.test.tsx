@@ -10,6 +10,29 @@ const AndroidImage = jest.requireActual<{ default: React.ComponentType<ImageProp
   'react-native/Libraries/Image/Image.android'
 ).default;
 
+it('keeps image request generations independent of analytics through Android attribute updates', async () => {
+  const { __INTERNAL_VIEW_CONFIG } = jest.requireActual<{
+    __INTERNAL_VIEW_CONFIG: { validAttributes: object };
+  }>('react-native/Libraries/Image/ImageViewNativeComponent');
+  const { create, diff } = jest.requireActual<{
+    create(props: object, attributes: object): object | null;
+    diff(previous: object, next: object, attributes: object): object | null;
+  }>('react-native/Libraries/ReactNative/ReactFabricPublicInstance/ReactNativeAttributePayload');
+  const attributes = __INTERNAL_VIEW_CONFIG.validAttributes;
+  const source = { uri: 'https://example.test/same.png' };
+  const image = (generation?: string) => (
+    <AndroidImage testID="image" source={source} internal_analyticTag="analytics" requestGeneration={generation} />
+  );
+  const view = await render(image('first'));
+  const first = view.getByTestId('image').props;
+  expect(create(first, attributes)).toMatchObject({ internal_analyticTag: 'analytics', requestGeneration: 'first' });
+  await view.rerender(image('second'));
+  const second = view.getByTestId('image').props;
+  expect(diff(first, second, attributes)).toMatchObject({ requestGeneration: 'second' });
+  await view.rerender(image());
+  expect(diff(second, view.getByTestId('image').props, attributes)).toMatchObject({ requestGeneration: null });
+});
+
 it('forwards scalar image credentials and diagnostic markers to the native request', async () => {
   const headers = { Cookie: 'test-only', 'X-WZ-Image-Trace': 'trace-123' };
   const source = { uri: 'https://example.com/image.png', headers };

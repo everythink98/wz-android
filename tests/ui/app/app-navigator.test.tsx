@@ -35,6 +35,7 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { OriginalImageUpgradeBoundary, useOriginalImageUpgradeEnabled } from '@/platform/media/originalImageLoading';
 import type { NotificationOpenGuard, RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { NavigationBackdropTarget } from '@/ui/navigation/NavigationGlass';
+import { transitionTargets } from '@/ui/navigation/transitionTargets';
 import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
 import { pressLabels, act, fireEvent, render, waitFor, within } from '../render';
 import { createAppStyles } from '@/app/styles';
@@ -42,7 +43,7 @@ import { expectTexts } from '../checks';
 
 jest.mock('react-native-screens/src/fabric/NativeScreensModule', () => ({
   __esModule: true,
-  default: { startRetainedFeedReturn: jest.fn() }
+  default: { startRetainedPop: jest.fn() }
 }));
 
 jest.mock('expo-notifications', () => ({
@@ -477,13 +478,17 @@ describe('App navigator UI state', () => {
   it('confirms the exact home stack after Back clears the selection and the topic in order', async () => {
     const view = await renderNavigator();
     const root = navigationRef.getRootState()!.routes[0]!.key;
-    const home = jest.mocked(NativeScreens!.startRetainedFeedReturn!);
+    const home = jest.mocked(NativeScreens!.startRetainedPop!);
     home.mockClear();
     await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
     const leaving = navigationRef.getCurrentRoute()!.key;
-    // FeedPopAnimation selects the transition from the native screen IDs.
-    expect(leaving).toMatch(/^Topic-/);
-    expect(root).toMatch(/^MainTabs-/);
+    const rootScreen = view.root?.queryAll((node) => node.props.screenId === root)[0];
+    expect(rootScreen?.props.retentionAnchorID).toBe(transitionTargets.feedList);
+    expect(rootScreen?.props.pixelAlignedPush).toBe('source');
+    const topicScreen = view.root?.queryAll((node) => node.props.screenId === leaving)[0];
+    expect(topicScreen?.props.retainPreviousScreen).toBe(true);
+    expect(topicScreen?.props.hideOnRemovalID).toBe(transitionTargets.topicSvgOverlay);
+    expect(topicScreen?.props.revealOnRemovalID).toBe(transitionTargets.topicSvgPoster);
     await pressLabels(view, '选择正文');
     await act(async () => navigationRef.goBack());
     expectTexts(view, 'Topic A', '正文未选择');
@@ -857,7 +862,10 @@ describe('App navigator UI state', () => {
     const moreKey = navigationRef.getCurrentRoute()?.key;
     await fireEvent.press(view.getByLabelText('打开收藏'));
     await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('Library'));
-    const libraryKey = navigationRef.getCurrentRoute()?.key;
+    const libraryKey = navigationRef.getCurrentRoute()!.key;
+    const library = view.root?.queryAll((node) => node.props.screenId === libraryKey)[0];
+    expect(library?.props.pixelAlignedPush).toBe('target');
+    expect(library?.props.retainPreviousScreen).toBeUndefined();
     const queuedPress = view.getByLabelText('返回').props.onClick;
     expect(typeof queuedPress).toBe('function');
 

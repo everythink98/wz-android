@@ -1,4 +1,5 @@
 import webStyles from '@/platform/web/styles.generated.json';
+import { nodeSeekLoginJs } from './nodeSeekLoginScript';
 import { safeInjectedJson } from '@/domain/network/scriptEncoding';
 import { LINUXDO_URL, NODESEEK_URL, YAOHUO_URL } from '@/domain/forum/sourceUrls';
 import type {
@@ -35,10 +36,11 @@ const STAGE1_ERROR_REASONS = [
   'widget-error'
 ] as const;
 export type Stage1ErrorReason = (typeof STAGE1_ERROR_REASONS)[number];
+export type Stage1Status = 'loading' | 'ready' | 'slow' | 'checking-slow';
 
 type Stage1BridgeMessage = Stage1CaptchaContext &
   (
-    | { type: 'stage1-status'; status: 'loading' | 'ready' | 'slow' }
+    | { type: 'stage1-status'; status: Stage1Status }
     | { type: 'stage1-challenge'; site: 'linuxdo'; provider: 'hcaptcha'; open: boolean }
     | { type: 'stage1-token'; payload: Stage1CaptchaPayload }
     | { type: 'stage1-expired' }
@@ -51,7 +53,7 @@ type Stage1BridgeMessage = Stage1CaptchaContext &
       }
   );
 
-type Stage2SiteLoginRedirectReason = 'nodeseek-email-signin' | 'nodeseek-risk-403' | 'yaohuo-risk' | 'cf-challenge';
+type Stage2SiteLoginRedirectReason = 'nodeseek-risk-403' | 'yaohuo-risk' | 'cf-challenge';
 
 type Stage2Submission = { writeSent: true } & (
   | {
@@ -64,6 +66,8 @@ type Stage2Submission = { writeSent: true } & (
   | { outcome: 'otp-redirected'; site: 'linuxdo' }
   | { outcome: 'credential-submit'; site: CustomLoginSite; userId?: string; username?: string; status?: number }
   | { outcome: 'require-2fa'; site: 'nodeseek'; otpSession: string }
+  | { outcome: 'require-email'; site: 'nodeseek'; email?: string }
+  | { outcome: 'email-code-sent'; site: 'nodeseek' }
   | {
       outcome: 'require-2fa';
       site: 'linuxdo';
@@ -84,7 +88,6 @@ type Stage2RedirectOrFailure = {
       outcome: 'redirect-site-login';
       reason: Stage2SiteLoginRedirectReason;
       captchaUnused?: true;
-      targetUrl?: string;
       message?: string;
     }
   | { outcome: 'rejected'; message: string; code?: string; reason?: string }
@@ -106,6 +109,7 @@ export const STAGE1_CAPTCHA_DEFAULTS = {
     yaohuoAction: 'login',
     language: 'zh-cn',
     slowNoticeMs: 15_000,
+    slowCheckMs: 8_000,
     timeoutMs: 30_000,
     clientTtlMs: 270_000
   },
@@ -209,11 +213,6 @@ function isPositiveFinite(value?: number): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
-export function computeTurnstileScale(containerWidth?: number): number {
-  if (!isPositiveFinite(containerWidth) || containerWidth >= 304) return 1;
-  return Number(Math.max(0.72, Math.min(1, containerWidth / 304)).toFixed(4));
-}
-
 export function computeHCaptchaSize(containerWidth?: number): 'compact' | 'normal' {
   return isPositiveFinite(containerWidth) && containerWidth < 304 ? 'compact' : 'normal';
 }
@@ -254,13 +253,20 @@ export function validateSameOriginRedirectUrl(
   }
 }
 
-function stage1HtmlDocument(csp: string, bodyStyles: string, bodyMarkup: string, scriptBody: string) {
+function stage1HtmlDocument(
+  csp: string,
+  bodyStyles: string,
+  bodyMarkup: string,
+  scriptBody: string,
+  preconnect?: string
+) {
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
 <meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(csp)}" />
+${preconnect ? `<link rel="preconnect" href="${escapeHtmlAttribute(preconnect)}" />` : ''}
 <style>${bodyStyles}</style>
 </head>
 <body>
@@ -345,7 +351,6 @@ function buildTurnstileStage1Html(options: Stage1CaptchaHtmlOptions) {
       : STAGE1_CAPTCHA_DEFAULTS.turnstile.nodeseekSiteKey);
   const action = options.site === 'yaohuo' ? STAGE1_CAPTCHA_DEFAULTS.turnstile.yaohuoAction : null;
   const theme = options.theme ?? 'light';
-  const scale = computeTurnstileScale(options.containerWidth);
   const csp = getStage1ContentSecurityPolicy('turnstile');
 
   const scriptBody = `
@@ -356,20 +361,42 @@ function buildTurnstileStage1Html(options: Stage1CaptchaHtmlOptions) {
   const theme = ${safeInjectedJson(theme)};
   const language = ${safeInjectedJson(STAGE1_CAPTCHA_DEFAULTS.turnstile.language)};
   const slowMs = ${STAGE1_CAPTCHA_DEFAULTS.turnstile.slowNoticeMs};
+  const slowCheckMs = ${STAGE1_CAPTCHA_DEFAULTS.turnstile.slowCheckMs};
   const timeoutMs = ${STAGE1_CAPTCHA_DEFAULTS.turnstile.timeoutMs};
   let widgetId = null;
   let cleaned = false;
+  // Resize the existing document. Updating WebView.source would reload the SDK and the challenge.
+  const wrap = document.getElementById('turnstile-wrap');
+  const resize = () => {
+    const width = window.innerWidth;
+    const scale = width > 0 ? Math.max(0.72, Math.min(1, width / 304)) : 1;
+    wrap?.style.setProperty('--captcha-scale', String(Number(scale.toFixed(4))));
+  };
+  resize();
+  window.addEventListener('resize', resize);
   ${stage1TimersJs(['slowTimer', 'timeoutTimer'])}
-  const armTimers = () => {
+  // Only time SDK work. Turnstile itself decides when an interactive prompt expires.
+  let phase = 'sdk';
+  const enterPhase = (next) => {
     clearTimers();
+    phase = next;
+  };
+  const waitFor = (step) => {
+    if (cleaned) return;
+    enterPhase(step);
+    post({ type: 'stage1-status', status: 'loading' });
     slowTimer = setTimeout(() => {
-      if (!cleaned) post({ type: 'stage1-status', status: 'slow' });
-    }, slowMs);
+      // A stalled reset needs a fresh document. Never keep asking the same widget to reset.
+      if (phase === step) post({ type: 'stage1-status', status: step === 'checking' ? 'checking-slow' : 'slow' });
+    }, step === 'sdk' ? slowMs : slowCheckMs);
     timeoutTimer = setTimeout(() => {
-      if (!cleaned) {
-        post({ type: 'stage1-error', reason: 'load-timeout', message: 'Cloudflare 人机验证超时，请重试或切换其他方式。' });
-      }
+      enterPhase('timed-out');
+      post({ type: 'stage1-error', reason: 'load-timeout', message: '验证等待超时，请检查网络后重试。' });
     }, timeoutMs);
+  };
+  const sdkError = (message) => {
+    enterPhase('failed');
+    post({ type: 'stage1-error', reason: 'sdk-error', message });
   };
   const renderWidget = () => {
     if (cleaned || !window.turnstile || typeof window.turnstile.render !== 'function') return;
@@ -382,74 +409,89 @@ function buildTurnstileStage1Html(options: Stage1CaptchaHtmlOptions) {
         theme,
         size: 'flexible',
         language,
+        // The app offers a manual reset after inactivity. Keep automatic retries for transient errors.
+        'refresh-timeout': 'never',
+        'before-interactive-callback': () => {
+          enterPhase('interactive');
+          post({ type: 'stage1-status', status: 'ready' });
+        },
+        'after-interactive-callback': () => {
+          if (phase === 'interactive') waitFor('checking');
+        },
         callback: (token) => {
           if (cleaned || typeof token !== 'string' || !token.trim()) return;
-          clearTimers();
+          enterPhase('solved');
           post({ type: 'stage1-token', token: token.trim(), obtainedAt: Date.now() });
         },
         'expired-callback': () => {
           post({ type: 'stage1-expired' });
         },
         'timeout-callback': () => {
-          clearTimers();
+          enterPhase('failed');
           post({ type: 'stage1-error', reason: 'verify-timeout', message: '人机验证已超时，请重试。' });
         },
         'error-callback': (code) => {
-          clearTimers();
+          // Turnstile can report the same failure on each automatic retry. Keep the original deadline.
+          if (phase === 'interactive') waitFor('checking');
+          if (phase === 'resetting') {
+            phase = 'recovering';
+            post({ type: 'stage1-status', status: 'slow' });
+            return;
+          }
+          if (phase !== 'checking') return;
+          phase = 'recovering';
           post({
             type: 'stage1-error',
             reason: 'widget-error',
             code: code != null ? String(code) : undefined,
-            message: '人机验证加载失败，请重试。'
+            message: '验证遇到问题，可稍候或重试。'
           });
         }
       };
       if (action) params.action = action;
+      waitFor('checking');
       widgetId = window.turnstile.render(slot, params);
-      clearTimers();
-      post({ type: 'stage1-status', status: 'ready' });
     } catch {
-      clearTimers();
-      post({ type: 'stage1-error', reason: 'sdk-error', message: '人机验证初始化失败，请重试。' });
+      sdkError('人机验证初始化失败，请重试。');
     }
   };
   window.__wzTurnstileReset = () => {
-    if (cleaned) return;
+    if (cleaned || phase === 'solved' || phase === 'interactive') return;
     if (window.turnstile && widgetId !== null && typeof window.turnstile.reset === 'function') {
       try {
+        waitFor('resetting');
         window.turnstile.reset(widgetId);
         return;
       } catch {}
     }
-    armTimers();
-    renderWidget();
+    sdkError('无法重置验证，请重试以重新加载。');
   };
   ${stage1BindCleanupJs(`() => {
     cleaned = true;
     clearTimers();
+    window.removeEventListener('resize', resize);
     if (window.turnstile && widgetId !== null && typeof window.turnstile.remove === 'function') {
       try { window.turnstile.remove(widgetId); } catch {}
     }
     widgetId = null;
   }`)}
   window.__wzTurnstileOnLoad = () => renderWidget();
-  post({ type: 'stage1-status', status: 'loading' });
-  armTimers();
+  waitFor('sdk');
   ${stage1ScriptLoaderJs({
     src: STAGE1_CAPTCHA_DEFAULTS.turnstile.scriptUrl,
     readyCheck: "window.turnstile && typeof window.turnstile.render === 'function'",
     onReady: 'renderWidget()',
     defer: true,
-    onError:
-      "clearTimers();\n    post({ type: 'stage1-error', reason: 'sdk-error', message: 'Cloudflare 验证脚本加载失败，请检查网络或切换验证方式。' });"
+    onError: "sdkError('Cloudflare 验证脚本加载失败，请检查网络或切换验证方式。');"
   })}
 })();`;
 
   return stage1HtmlDocument(
     csp,
-    webStyles.turnstile.replace('var(--captcha-scale)', String(scale)),
+    webStyles.turnstile,
     '<div id="turnstile-wrap"><div id="turnstile-slot"></div></div>',
-    scriptBody
+    scriptBody,
+    new URL(STAGE1_CAPTCHA_DEFAULTS.turnstile.scriptUrl).origin
   );
 }
 
@@ -1173,87 +1215,16 @@ export function buildLinuxDoOtpRedeemScript(attemptId: string, otp: string): str
   );
 }
 
-function nodeSeekSignInResponseHandlerJs() {
-  return `
-  const persistSecurityToken = (res, data) => {
-    try {
-      const fromHeader = trimStr(res?.headers?.get?.('x-security-token'));
-      const fromBody = isObject(data) ? trimStr(data.security_token) || trimStr(data.securityToken) : '';
-      const nextToken = (fromBody || fromHeader).trim();
-      if (nextToken && window.localStorage) {
-        window.localStorage.setItem('security_token', nextToken);
-      }
-    } catch {}
-  };
-  const handleNodeSeekResponse = async (res) => {
-    const { rawText, data } = await readJsonResponse(res);
-    persistSecurityToken(res, data);
-    const bodyMessage = isObject(data) ? trimStr(data.message) : '';
-    if (isCloudflareChallengeBody(res, rawText)) {
-      return post({ outcome: 'redirect-site-login', writeSent: true, reason: 'cf-challenge', status: res.status });
-    }
-    if (/high risk action/i.test(bodyMessage) || /high risk action/i.test(rawText)) {
-      return post({
-        outcome: 'redirect-site-login',
-        writeSent: true,
-        reason: 'nodeseek-risk-403',
-        status: res.status,
-        message: bodyMessage || 'NodeSeek 触发风控限制，请改用原站网页登录。'
-      });
-    }
-    if (res.ok && isObject(data) && data.success === true) {
-      const redirect = trimStr(data.redirect);
-      if (redirect) {
-        try {
-          const resolved = new URL(redirect, expectedOrigin + '/');
-          if (resolved.origin === expectedOrigin && resolved.pathname.toLowerCase() === '/emailsignin.html') {
-            return post({
-              outcome: 'redirect-site-login',
-              writeSent: true,
-              reason: 'nodeseek-email-signin',
-              targetUrl: resolved.href,
-              message: '需要完成邮箱验证，正在跳转验证页面。'
-            });
-          }
-        } catch {}
-      }
-      const otpSession = trimStr(data.otpSession);
-      if (data.need2FA === true && otpSession) {
-        return post({ outcome: 'require-2fa', writeSent: true, otpSession });
-      }
-      return post({ outcome: 'credential-submit', writeSent: true });
-    }
-    if (isObject(data) && data.success === false && (res.ok || bodyMessage)) {
-      return post({
-        outcome: 'rejected',
-        writeSent: true,
-        message: bodyMessage || '登录失败，请检查账号或密码后重试。',
-        code: typeof data.code === 'string' ? data.code : undefined,
-        status: res.status
-      });
-    }
-    if (res.ok && isObject(data)) {
-      return post({ outcome: 'uncertain', writeSent: true, reason: 'unexpected-json', status: res.status });
-    }
-    post({ outcome: 'uncertain', writeSent: true, reason: data ? 'http-error' : 'non-json', status: res.status });
-  };`;
-}
-
-function nodeSeekSignInJs(payloadAndHeaders: string) {
-  return `      let storedSecurityToken = '';
-      try {
-        storedSecurityToken = String((window.localStorage && window.localStorage.getItem('security_token')) || '').trim();
-      } catch {}
-${payloadAndHeaders}
-      if (storedSecurityToken) headers['x-security-token'] = storedSecurityToken;
-      writeSent = true;
-      const res = await fetchWithTimeout('/api/account/signIn', {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: JSON.stringify(payload)
-      });
-      await handleNodeSeekResponse(res);`;
+export function buildNodeSeekEmailScript(
+  attemptId: string,
+  email: string,
+  submission: { kind: 'email-send'; turnstileToken: string } | { kind: 'email-login'; code: string }
+) {
+  return loginSubmissionScript(
+    stage2CommonPreamble('nodeseek', attemptId),
+    nodeSeekLoginJs({ ...submission, email }),
+    false
+  );
 }
 
 export function buildNodeSeekCredentialSubmitScript(
@@ -1263,35 +1234,15 @@ export function buildNodeSeekCredentialSubmitScript(
   turnstileToken: string
 ): string {
   return loginSubmissionScript(
-    `${stage2CommonPreamble('nodeseek', attemptId)}
-${nodeSeekSignInResponseHandlerJs()}
-  const account = ${safeInjectedJson(account)};
-  const secret = ${safeInjectedJson(secret)};
-  const turnstileToken = ${safeInjectedJson(turnstileToken)};`,
-    nodeSeekSignInJs(`      const payload = { username: account, password: secret };
-      const headers = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'x-captcha-token': turnstileToken,
-        'x-captcha-source': 'turnstile'
-      };`)
+    stage2CommonPreamble('nodeseek', attemptId),
+    nodeSeekLoginJs({ kind: 'credentials', account, secret, turnstileToken })
   );
 }
 
 export function buildNodeSeekTwoFactorSubmitScript(attemptId: string, otpSession: string, otpCode: string): string {
   return loginSubmissionScript(
-    `${stage2CommonPreamble('nodeseek', attemptId)}
-${nodeSeekSignInResponseHandlerJs()}
-  const otpSession = ${safeInjectedJson(otpSession)};
-  const otpCode = ${safeInjectedJson(otpCode)};`,
-    nodeSeekSignInJs(`      const payload = {
-        otp_code: otpCode,
-        otp_session: otpSession
-      };
-      const headers = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json'
-      };`)
+    stage2CommonPreamble('nodeseek', attemptId),
+    nodeSeekLoginJs({ kind: 'two-factor', otpSession, otpCode })
   );
 }
 
@@ -1593,7 +1544,6 @@ export function buildSiteLogoutScript(site: CustomLoginSite, attemptId: string, 
 }
 
 const STAGE2_SITE_LOGIN_REDIRECT_REASONS = new Set<Stage2SiteLoginRedirectReason>([
-  'nodeseek-email-signin',
   'nodeseek-risk-403',
   'yaohuo-risk',
   'cf-challenge'
@@ -1649,7 +1599,10 @@ export function parseStage1BridgeMessage(
 
   switch (msg.type) {
     case 'stage1-status':
-      return msg.status === 'loading' || msg.status === 'ready' || msg.status === 'slow'
+      return msg.status === 'loading' ||
+        msg.status === 'ready' ||
+        msg.status === 'slow' ||
+        (msg.provider === 'turnstile' && msg.status === 'checking-slow')
         ? { ...base, type: 'stage1-status', status: msg.status }
         : null;
     case 'stage1-challenge':
@@ -1785,18 +1738,20 @@ export function parseStage2BridgeMessage(
       }
       return null;
     }
+    case 'email-code-sent':
+      return msg.site === 'nodeseek' && writeSent
+        ? { ...base, outcome: 'email-code-sent', site: msg.site, writeSent }
+        : null;
+    case 'require-email': {
+      if (msg.site !== 'nodeseek' || !writeSent || typeof msg.targetUrl !== 'string') return null;
+      const target = validateSameOriginRedirectUrl(msg.site, msg.targetUrl, '/emailSignIn.html');
+      if (!target) return null;
+      const email = new URL(target).searchParams.get('email')?.trim();
+      return { ...base, outcome: 'require-email', site: msg.site, writeSent, ...(email ? { email } : {}) };
+    }
     case 'redirect-site-login': {
       if (typeof msg.reason !== 'string' || !STAGE2_SITE_LOGIN_REDIRECT_REASONS.has(msg.reason as never)) return null;
       const reason = msg.reason as Stage2SiteLoginRedirectReason;
-      const rawTargetUrl = nonEmptyString(msg.targetUrl);
-      const targetUrl = rawTargetUrl
-        ? (validateSameOriginRedirectUrl(
-            reason === 'nodeseek-email-signin' ? 'nodeseek' : msg.site,
-            rawTargetUrl,
-            reason === 'nodeseek-email-signin' ? '/emailSignIn.html' : undefined
-          ) ?? undefined)
-        : undefined;
-      if (reason === 'nodeseek-email-signin' && !targetUrl) return null;
       const message = nonEmptyString(msg.message);
       return {
         ...base,
@@ -1805,7 +1760,6 @@ export function parseStage2BridgeMessage(
         ...(!writeSent && reason === 'cf-challenge' && msg.captchaUnused === true
           ? { captchaUnused: true as const }
           : {}),
-        ...(targetUrl ? { targetUrl } : {}),
         ...(message ? { message } : {}),
         ...statusField
       };

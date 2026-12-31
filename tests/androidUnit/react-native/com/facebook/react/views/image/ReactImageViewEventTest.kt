@@ -15,6 +15,7 @@ import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.bridge.JavaOnlyArray
 import com.facebook.react.bridge.JavaOnlyMap
 import com.facebook.react.uimanager.DisplayMetricsHolder
+import com.facebook.react.uimanager.ReactStylesDiffMap
 import com.facebook.react.uimanager.events.EventDispatcher
 import com.facebook.react.uimanager.events.EventDispatcherProvider
 import org.junit.After
@@ -32,6 +33,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
 class ReactImageViewEventTest {
+  private val manager = ReactImageManager()
   private val events = mutableListOf<ImageLoadEvent>()
   private val listeners = mutableListOf<ControllerListener<ImageInfo>>()
   private lateinit var view: ReactImageView
@@ -63,8 +65,8 @@ class ReactImageViewEventTest {
 
   @Test
   fun lateCallbacksKeepTheGenerationAndSourceOfTheirOwnRequest() {
-    val oldId = "wz-inline-attempt-old"
-    val currentId = "wz-inline-attempt-current"
+    val oldId = "old"
+    val currentId = "current"
     val old = request(oldId, "https://example.test/old.png")
     val current = request(currentId, "https://example.test/current.png")
     val info = mock<ImageInfo> {
@@ -94,9 +96,9 @@ class ReactImageViewEventTest {
 
   @Test
   fun pendingPropChangesCannotRetagAFailureFromTheDisplayedRequest() {
-    request("wz-inline-attempt-displayed", "https://example.test/displayed.png")
+    request("displayed", "https://example.test/displayed.png")
     // Props arrive before the next request is built, while the current drawable may still draw.
-    ReactImageManager().setInternal_AnalyticsTag(view, "wz-inline-attempt-next")
+    manager.setRequestGeneration(view, "next")
     view.setImageDrawable(object : Drawable() {
       override fun draw(canvas: Canvas) { throw IllegalStateException("draw failed") }
       override fun setAlpha(alpha: Int) = Unit
@@ -105,22 +107,29 @@ class ReactImageViewEventTest {
     })
     view.onDraw(Canvas())
     assertEquals("topError", events.single().eventName)
-    assertEquals("wz-inline-attempt-displayed", events.single().internal_getEventData()!!.getString("requestGeneration"))
+    assertEquals("displayed", events.single().internal_getEventData()!!.getString("requestGeneration"))
   }
 
   @Test
-  fun differentRequestGenerationsCannotCoalesceAwayEachOthersProgress() {
-    val first = ImageLoadEvent.createProgressEvent(1, 42, "https://example.test/same.png", 1, 4)
-      .withRequestGeneration("wz-inline-attempt-first")
-    val second = ImageLoadEvent.createProgressEvent(1, 42, "https://example.test/same.png", 2, 4)
-      .withRequestGeneration("wz-inline-attempt-second")
-    assertFalse(first.canCoalesce())
-    assertFalse(second.canCoalesce())
+  fun changingOnlyTheGenerationRestartsTheSameSourceAndKeepsProgressSeparate() {
+    val first = request("first", "https://example.test/same.png")
+    update("requestGeneration", "second")
+    val second = listeners.last()
+    (first as ReactImageDownloadListener<ImageInfo>).onProgressChange(1, 4)
+    (second as ReactImageDownloadListener<ImageInfo>).onProgressChange(2, 4)
+    assertEquals(listOf("first", "second"), events.map { it.internal_getEventData()!!.getString("requestGeneration") })
+    assertTrue(events.none { it.canCoalesce() })
+
+    update("requestGeneration", null)
+    listeners.last().onSubmit("plain", null)
+    assertFalse(events.last().internal_getEventData()!!.hasKey("requestGeneration"))
+    assertTrue(events.last().canCoalesce())
   }
 
   @Test
   fun ordinaryRequestsRetainStandardCoalescingAndDisabledNotificationsDoNotAttachAListener() {
-    request("unrelated-analytics-tag", "https://example.test/plain.png").onSubmit("plain", null)
+    update("source", JavaOnlyArray.of(JavaOnlyMap.of("uri", "https://example.test/plain.png")), "internal_analyticTag", "analytics")
+    listeners.last().onSubmit("plain", null)
     assertFalse(events.single().internal_getEventData()!!.hasKey("requestGeneration"))
     assertTrue(events.single().canCoalesce())
     val count = listeners.size
@@ -132,16 +141,22 @@ class ReactImageViewEventTest {
     view.hierarchy.setProgress(0.5f, true)
     assertTrue("A quiet source must not emit the previous request's progress", events.isEmpty())
     view.setShouldNotifyLoadEvents(true)
-    request("wz-inline-attempt-next", "https://example.test/next.png")
+    request("next", "https://example.test/next.png")
     events.clear()
     view.hierarchy.setProgress(0.75f, true)
-    assertEquals("wz-inline-attempt-next", events.single().internal_getEventData()!!.getString("requestGeneration"))
+    assertEquals("next", events.single().internal_getEventData()!!.getString("requestGeneration"))
+  }
+
+  private fun update(vararg props: Any?) {
+    manager.updateProperties(view, ReactStylesDiffMap(JavaOnlyMap.of(*props)))
   }
 
   private fun request(generation: String, uri: String): ControllerListener<ImageInfo> {
-    ReactImageManager().setInternal_AnalyticsTag(view, generation)
-    view.setSource(JavaOnlyArray.of(JavaOnlyMap.of("uri", uri)))
-    view.maybeUpdateView()
+    update(
+        "source", JavaOnlyArray.of(JavaOnlyMap.of("uri", uri)),
+        "requestGeneration", generation,
+        "internal_analyticTag", "analytics",
+    )
     return listeners.last()
   }
 

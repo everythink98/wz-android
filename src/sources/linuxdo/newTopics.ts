@@ -18,7 +18,8 @@ import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { linuxDoSubscription, LINUXDO_MESSAGE_BUS_ORIGIN as BUS_ORIGIN } from './preloadedData';
 import { LINUXDO_BASE_URL } from './protocol';
-import { LIST_PAGE_SIZE, matchesLinuxDoFeedCategory } from './reader';
+import { LIST_PAGE_SIZE } from './reader';
+import { matchesLinuxDoFeedCategory } from './feed';
 
 const CHANNEL = '/new';
 // Discourse renews the Redis binding for seven days when issuing the document.

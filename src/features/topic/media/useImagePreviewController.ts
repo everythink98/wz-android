@@ -3,12 +3,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { PixelRatio } from 'react-native';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
 import { isHttpOrHttpsUrl } from '@/platform/media/imageRequestSource';
-import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import type { DisplayedPacketCover } from '@/platform/media/linuxDoPacketDocument';
 import {
   imagePreviewItemAt,
   imagePreviewListFromCatalog,
   prepareImagePreviewCatalog,
+  previewImagePolicy,
   projectImagePreviewCatalog,
   type ImagePreviewCatalog,
   type ImagePreviewList,
@@ -172,7 +172,7 @@ export function useImagePreviewController({
       try {
         const item = imagePreviewItemAt(imagePreview, index);
         let uri = item.originalUri;
-        if (previewMediaContext.contentSource === 'linuxdo' && isLinuxDoPacketCover(uri)) {
+        if (previewImagePolicy(uri, previewMediaContext.contentSource).kind === 'packet-cover') {
           if (displayedCover?.cover !== uri) throw new Error('红包封面尚未就绪，请稍后重试。');
           uri = await displayedCover.readPng(abortController.signal);
         } else if (isHttpOrHttpsUrl(uri)) {

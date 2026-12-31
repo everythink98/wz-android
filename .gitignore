@@ -63,6 +63,7 @@ coverage/
 diagnostic-symbols/
 src/ui/composer/generated/
 src/platform/web/styles.generated.json
+src/platform/web/nodeSeekIntegrity.generated.json
 dogfood-output/
 recording-*.gesture-telemetry.json
 recording-*.mp4

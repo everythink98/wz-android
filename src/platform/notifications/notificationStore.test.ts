@@ -17,6 +17,7 @@ import {
   NOTIFICATION_STORAGE_KEY,
   normalizeNotificationState,
   notificationWorkerStore,
+  recordBackgroundFailure,
   type NotificationDeliveryCommit,
   readNotificationDeliveryScope,
   recordNotificationDelivery,
@@ -40,6 +41,31 @@ const legacyNodeSeekScope = { identityKey: 'nodeseek:7', deliveryGeneration: 0 }
 
 const firstScanAt = '2026-08-03T00:00:00Z';
 const nextScanAt = '2026-08-03T00:01:00Z';
+
+it('isolates background status across disable, account replacement and stale completion', async () => {
+  const source = 'nodeseek';
+  await setGlobalNotificationIntent(true);
+  const first = await resetNotificationSourceIdentity(source, 'nodeseek:7');
+  const scope = readNotificationDeliveryScope(first, source)!;
+  await recordNotificationDelivery(source, scope, [], { lastSuccessAt: firstScanAt, flow: 'background' });
+  await recordBackgroundFailure(source, scope, 'network');
+  await recordNotificationDelivery(source, scope, [], { lastSuccessAt: nextScanAt, flow: 'foreground' });
+  expect((await loadNotificationState()).sources.nodeseek.backgroundCheck).toMatchObject({
+    outcome: 'network',
+    lastSuccessAt: firstScanAt
+  });
+  const again = await recordBackgroundFailure(source, scope, 'timeout');
+  expect(again.sources.nodeseek.backgroundCheck?.lastSuccessAt).toBe(firstScanAt);
+  await setSourceNotificationIntent(source, false);
+  const enabled = await setSourceNotificationIntent(source, true);
+  expect(enabled.sources.nodeseek.backgroundCheck).toBeUndefined();
+  const current = readNotificationDeliveryScope(enabled, source)!;
+  await recordNotificationDelivery(source, current, [], { lastSuccessAt: nextScanAt, flow: 'background' });
+  await resetNotificationSourceIdentity(source, 'nodeseek:8');
+  await resetNotificationSourceIdentity(source, 'nodeseek:7');
+  const stale = await recordBackgroundFailure(source, current, 'network');
+  expect(stale.sources.nodeseek.backgroundCheck).toBeUndefined();
+});
 
 function commitNodeSeek(lastSuccessAt: string, scannedIds: string[], delivery: NotificationDeliveryCommit) {
   return recordNotificationDelivery('nodeseek', legacyNodeSeekScope, scannedIds, { lastSuccessAt }, delivery);
@@ -279,7 +305,9 @@ describe('notification delivery state', () => {
     await expect(guard()).rejects.toMatchObject({ reason: 'invalid_response' });
     state.sources.nodeseek.deliveryGeneration = 1;
     const legacy = { ...state, hasOptedIn: true, androidPermissionRequestStarted: undefined };
-    storage.set(NOTIFICATION_STORAGE_KEY, JSON.stringify(legacy));
+    const invalid = { at: firstScanAt, outcome: 'private detail' };
+    const nodeseek = { ...state.sources.nodeseek, backgroundCheck: invalid };
+    storage.set(NOTIFICATION_STORAGE_KEY, JSON.stringify({ ...legacy, sources: { ...state.sources, nodeseek } }));
     await expect(guard()).resolves.toEqual({ ...legacy, androidPermissionRequestStarted: true });
     expect(vi.mocked(AsyncStorage.getItem).mock.calls).toHaveLength(reads + 6);
   });
@@ -381,14 +409,15 @@ describe('notification delivery state', () => {
     expect(baseline.newIds).toEqual([]);
     expect(baseline.state).toMatchObject({ identityKey: 'nodeseek:7', baselineReady: true, deliveredIds: ['a', 'b'] });
 
-    const next = advanceNotificationDelivery(baseline.state, 'nodeseek:7', [
-      'c',
-      'a',
-      ...Array.from({ length: 205 }, (_, index) => `old-${index}`)
-    ]);
-    expect(next.newIds[0]).toBe('c');
-    expect(next.state.deliveredIds).toHaveLength(200);
-    expect(advanceNotificationDelivery(next.state, 'nodeseek:7', ['c', 'a']).newIds).toEqual([]);
+    let state = baseline.state;
+    for (let batch = 0; batch < 4; batch++) {
+      const ids = Array.from({ length: 50 }, (_, i) => `batch-${batch}-${i}`);
+      const next = advanceNotificationDelivery(state, 'nodeseek:7', ['c', 'a', ...ids]);
+      expect(next.newIds).toEqual(batch === 0 ? ['c', ...ids] : ids);
+      state = next.state;
+    }
+    expect(state.deliveredIds).toHaveLength(200);
+    expect(advanceNotificationDelivery(state, 'nodeseek:7', ['c', 'a']).newIds).toEqual([]);
   });
 
   it.each(['at-me', 'reply-to-me'])(
@@ -635,18 +664,27 @@ describe('notification delivery state', () => {
 
   it('atomically commits delivered ids with the native-acked identifier', async () => {
     const state = storedNodeSeekDelivery('old-id');
+    state.sources.nodeseek.backgroundCheck = { at: firstScanAt, outcome: 'network' };
     await saveNotificationState(state);
 
-    const committed = await commitNodeSeek(nextScanAt, ['new'], stagedDigest('old-id'));
+    const committed = await recordNotificationDelivery(
+      'nodeseek',
+      legacyNodeSeekScope,
+      ['new'],
+      { lastSuccessAt: nextScanAt, flow: 'background' },
+      stagedDigest('old-id')
+    );
 
     expect(committed.committed).toBe(true);
     expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
+      backgroundCheck: { at: nextScanAt, outcome: 'success' },
       deliveredIds: ['new', 'old'],
       notificationIdentifier: 'staged-id'
     });
 
     await committed.rollback();
     expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
+      backgroundCheck: { at: firstScanAt, outcome: 'network' },
       deliveredIds: ['old'],
       notificationIdentifier: 'old-id'
     });

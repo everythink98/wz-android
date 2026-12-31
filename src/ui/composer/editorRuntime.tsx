@@ -2,77 +2,35 @@ import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
 import './editorRuntime.less';
 import {
   type ComposerInitPayload as RuntimeConfig,
-  type ComposerToolbarState as HostToolbarState,
   type ComposerToolbarAction,
   type ComposerHostMessage,
-  composerHostMessageSchema,
   linuxDoPollCapabilitiesSchema
 } from './structuredComposerBridge';
-import { useState, useCallback, useEffect, useRef, useMemo, useSyncExternalStore } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import {
   createEditorRuntimeDocument,
-  type EditorDraftView,
   type EditorRuntimeDocumentState,
   type EditorRuntimeDocument,
   editorRuntimeDocumentSite
 } from './editorRuntimeDocument';
-import { Compartment, EditorState } from '@codemirror/state';
-import {
-  type YaohuoLineBreak,
-  type YaohuoEmoji,
-  normalizeYaohuoEmoji,
-  yaohuoUbbAtoms,
-  type YaohuoMention
-} from '@/domain/forum/yaohuoUbbDocument';
-import { type Editor as TiptapEditor, Extension } from '@tiptap/core';
 import {
   type ComposerMode,
-  NODESEEK_POLL_LIMITS,
-  NODESEEK_PENDING_POLL_PREFIX as pendingPollPrefix,
-  composerMarkdownIsEmpty,
-  isTopicReplyIntent,
   generateNodeSeekPendingPollId,
   normalizePendingNodeSeekPoll,
-  nodeSeekPendingPollToken,
-  generateNodeSeekStardustRefId,
-  serializeNodeSeekStardustReceive
+  nodeSeekPendingPollToken
 } from '@/domain/forum/structuredComposer';
 import { flushSync } from 'react-dom';
-import { EditorView, placeholder, keymap } from '@codemirror/view';
-import { createEditorRuntimePanels, type PanelSnapshot } from './editorRuntimePanels';
-import { parseLinuxDoPoll, serializeLinuxDoPoll } from '@/domain/forum/linuxDoPoll';
-import { createLinuxDoPollForm, LinuxDoPollPanel } from './LinuxDoPollPanel';
+import { EditorContent } from '@tiptap/react';
+import { postMessage, useEditorBridge } from './editorRuntimeBridge';
+import { useEditorPanes, isTopicDocument, isYaohuoTopic, useEditorTools } from './editorRuntimePanes';
+import { createEditorUploads } from './editorRuntimeUploads';
+import { useEditorPanels } from './editorRuntimePanels';
+import { LinuxDoPollPanel } from './LinuxDoPollPanel';
+import { NodeSeekPollPanel, type NodeSeekPollForm } from './NodeSeekPollPanel';
+import { NodeSeekStardustPanel, stardustCardFromForm } from './NodeSeekStardustPanel';
 import { useEditorCatalog } from './editorRuntimeCatalogs';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
-import { NODESEEK_STICKER_CATEGORIES } from '@/domain/forum/nodeSeekStickers';
-import {
-  yaohuoRichExtensions,
-  serializeYaohuoRich,
-  yaohuoLineBreaksField,
-  serializeYaohuoSource,
-  yaohuoSourceExtensions,
-  insertYaohuoRich,
-  yaohuoSourceChange,
-  yaohuoSourceRange
-} from './yaohuoUbbEditors';
 import { YaohuoTopicPreview } from './YaohuoTopicPreview';
-import { EditorState as RichEditorState, Plugin } from '@tiptap/pm/state';
-import { closeHistory, undoDepth, redoDepth } from '@tiptap/pm/history';
-import { useEditor, useEditorState, EditorContent } from '@tiptap/react';
-import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
-import { readPollsFromEditor } from './editorPendingPolls';
-import { markdown as markdownLanguage } from '@codemirror/lang-markdown';
-import {
-  history,
-  isolateHistory,
-  defaultKeymap,
-  historyKeymap,
-  indentWithTab,
-  undo,
-  redo,
-  undoDepth as sourceUndoDepth,
-  redoDepth as sourceRedoDepth
-} from '@codemirror/commands';
 import {
   type YaohuoPanelRequest,
   YaohuoMediaPanel,
@@ -81,55 +39,20 @@ import {
   YaohuoMentionPanel,
   YaohuoToolsPanel
 } from './yaohuoUbbPanels';
-import { EditorButton, EditorLinkForm, EditorInput } from './tiptapUi';
+import { EditorButton, EditorLinkForm } from './tiptapUi';
 import { createRoot } from 'react-dom/client';
-import {
-  analyzeMarkdown,
-  ComposerImageUpload,
-  composerEditorExtensions,
-  sanitizePastedHtml,
-  htmlHasMergedTableCells,
-  validateMarkdown,
-  flushEditorInput,
-  createSourcePollProtectionField,
-  sourceUploadField,
-  sourceKeyboardPolicyField,
-  replaceCodeMirrorDocument,
-  sourceKeyboardPolicyEffect,
-  imageUploadKey,
-  createUploadPlaceholder,
-  uploadTarget,
-  insertionRange,
-  sourceUploadEffect,
-  ensureTextSelectionAfterBlock,
-  setExpressionConfig,
-  replaceRichMarkdownDocument,
-  insertMarkdown,
-  currentAtom,
-  insertBlockContent,
-  discourseDateMarkup
-} from './markdownComposerEditors';
-import { markdownLink } from './markdownLink';
+import { currentAtom, insertBlockContent, discourseDateMarkup, setExpressionConfig } from './markdownComposerEditors';
+import { markdownFormatting } from './editorRuntimeFormatting';
+import { useYaohuoEmojiPreviews, yaohuoSelection } from './editorRuntimeYaohuo';
+import { EditorExpressions } from './EditorExpressions';
 import {
   type ToolbarState,
   EMPTY_TOOLBAR_STATE,
   MarkdownToolbar,
   EditorIcon,
   TableContextMenu,
-  BuilderPanel,
-  PollOptionFields,
-  ExpressionButton
+  BuilderPanel
 } from './markdownComposerPanels';
-
-declare global {
-  interface Window {
-    ReactNativeWebView?: { postMessage: (value: string) => void };
-  }
-}
-
-type RuntimeTheme = RuntimeConfig['theme'];
-const sourceEditability = new Compartment();
-
 const linuxDoBodyTools = [
   { label: 'Details', block: '[details="详情"]\n在这里输入内容\n[/details]' },
   { label: 'Spoiler', block: '[spoiler]\n在这里输入隐藏内容\n[/spoiler]' },
@@ -143,95 +66,6 @@ const linuxDoBodyTools = [
   { label: 'Graphviz', block: '```graphviz\ndigraph G { A -> B }\n```' },
   { label: '硬换行', hardBreak: '\\\n' }
 ] as const;
-
-type ComposerBuilder = HostToolbarState['builder'];
-type SourceFormat = string | ((selected: string) => string | { block: string });
-type FormatChain = ReturnType<TiptapEditor['chain']>;
-
-function fencedCode(text: string) {
-  return { block: '```\n' + (text || '代码') + '\n```' };
-}
-
-function wrapSelection(marker: string, placeholder: string) {
-  return (selected: string) => `${marker}${selected || placeholder}${marker}`;
-}
-
-function mapLines(text: string, format: (line: string, index: number) => string) {
-  return text.split('\n').map(format).join('\n');
-}
-
-function prefixLines(prefix: string, placeholder: string) {
-  return (selected: string) => prefix + (selected || placeholder).replaceAll('\n', '\n' + prefix);
-}
-
-function sourceUploadText(state: EditorState, from: number, to: number) {
-  return state.field(yaohuoLineBreaksField, false) ? yaohuoSourceRange(state, from, to) : state.sliceDoc(from, to);
-}
-
-// Respond inline when possible. A pending IME commit can change the upload range or snapshot.
-function afterEditorInput(
-  view: EditorView | TiptapEditor['view'],
-  isCurrent: () => boolean,
-  apply: () => void,
-  reject: () => void
-) {
-  const deadline = performance.now() + 600;
-  const capture = () => {
-    if (!isCurrent()) return reject();
-    try {
-      if (flushEditorInput(view)) return isCurrent() ? apply() : reject();
-      if (performance.now() < deadline) {
-        window.setTimeout(capture, 20);
-        return;
-      }
-    } catch {
-      // A replaced or unavailable input observer cannot confirm this document.
-    }
-    reject();
-  };
-  capture();
-}
-
-function sourceHistoryState(state?: EditorState | null) {
-  return { canUndo: !!state && sourceUndoDepth(state) > 0, canRedo: !!state && sourceRedoDepth(state) > 0 };
-}
-
-function richHistoryState(editor: TiptapEditor | null) {
-  if (!editor || editor.isDestroyed) {
-    const commands = editor?.can();
-    return { canUndo: commands?.undo() ?? false, canRedo: commands?.redo() ?? false };
-  }
-  const { state } = editor;
-  return { canUndo: undoDepth(state) > 0, canRedo: redoDepth(state) > 0 };
-}
-
-function postMessage(type: string, payload: unknown) {
-  window.ReactNativeWebView?.postMessage(JSON.stringify({ type, payload }));
-}
-
-function applyTheme(theme: RuntimeTheme) {
-  const root = document.documentElement;
-  root.style.colorScheme = theme.dark ? 'dark' : 'light';
-  root.style.setProperty('--ink', theme.ink);
-  root.style.setProperty('--muted', theme.muted);
-  root.style.setProperty('--surface', theme.surface);
-  root.style.setProperty('--surface-2', theme.surface2);
-  root.style.setProperty('--line', theme.line);
-  root.style.setProperty('--primary', theme.primary);
-  root.style.setProperty('--primary-soft', theme.primarySoft);
-  root.style.setProperty('--danger', theme.danger);
-  root.style.setProperty('--font-scale', String(theme.fontScale));
-  root.style.setProperty('--ui-font-scale', String(theme.uiFontScale));
-}
-
-function isTopicDocument(config: RuntimeConfig | null) {
-  return config?.intentKind === 'create-topic' || config?.intentKind === 'edit-topic';
-}
-
-function isYaohuoTopic(config: RuntimeConfig) {
-  return config.site === 'yaohuo' && isTopicDocument(config);
-}
-
 function initialRuntimeSite(): RuntimeConfig['site'] | undefined {
   const site = document.getElementById('root')?.dataset.site;
   return site === 'yaohuo' || site === 'linuxdo' || site === 'nodeseek' ? site : undefined;
@@ -260,26 +94,8 @@ function ActiveComposerEditorRuntime({
   documentState: Exclude<EditorRuntimeDocumentState, { kind: 'destroyed' }>;
   runtimeDocument: EditorRuntimeDocument;
 }) {
-  useEffect(() => {
-    const onInput = (event: Event) => {
-      if (event.isTrusted) postMessage('USER_INTERACTION', {});
-    };
-    document.addEventListener('input', onInput, { capture: true, passive: true });
-    return () => document.removeEventListener('input', onInput, true);
-  }, []);
   const config = documentState.kind === 'ready' ? documentState.config : null;
   const yaohuoSchema = editorRuntimeDocumentSite(documentState) === 'yaohuo';
-  const markdownAnalysisRef = useRef<ReturnType<typeof analyzeMarkdown> | null>(null);
-  const sourceMarkdownRef = useRef<{
-    document: EditorState['doc'];
-    breaks?: readonly YaohuoLineBreak[];
-    markdown: string;
-  } | null>(null);
-  const richMarkdownRef = useRef<{
-    editor: TiptapEditor;
-    document: TiptapEditor['state']['doc'];
-    markdown: string;
-  } | null>(null);
   const mode = config?.mode ?? 'rich';
   const topicEditor = isTopicDocument(config);
   const yaohuoTopic = config && isYaohuoTopic(config);
@@ -298,58 +114,37 @@ function ActiveComposerEditorRuntime({
     },
     [runtimeDocument]
   );
-  const sourceHostRef = useRef<HTMLDivElement | null>(null);
-  const sourceViewRef = useRef<EditorView | null>(null);
-  const sourceStateHandoffRef = useRef<EditorState | null>(null);
-  const imageKeyboardPolicyRef = useRef<{ id: string; element: HTMLElement; policy: string | null } | null>(null);
-  const uploadSequenceRef = useRef(0);
-  const autosaveTimerRef = useRef<number | null>(null);
-  const stateTimerRef = useRef<number | null>(null);
-  const scheduleSignalsRef = useRef<() => void>(() => undefined);
-  const toolbarActionRef = useRef<(action: ComposerToolbarAction) => void>(() => undefined);
-  const [{ builder, pending: panelPending }, setPanelSnapshot] = useState<PanelSnapshot>({ builder: null });
-  const [runtimePanels] = useState(() => createEditorRuntimePanels(setPanelSnapshot));
+  const emojiPreviews = useYaohuoEmojiPreviews(runtimeDocument);
+  const { editor, panes, sourceHostRef } = useEditorPanes(
+    runtimeDocument,
+    yaohuoSchema,
+    emojiPreviews.matches,
+    runtimeError
+  );
+  const {
+    runtimePanels,
+    active,
+    builder,
+    expressionsOpened,
+    yaohuoReply,
+    expandedPanel,
+    expressionPanel,
+    showBuilder,
+    returnToEditor
+  } = useEditorPanels(config, topicEditor, runtimeDocument, panes, runtimeError);
   const closeBuilder = runtimePanels.close;
-  const yaohuoReply = config?.site === 'yaohuo' && config.intentKind === 'reply';
-  const expandedPanel =
-    builder === 'link' ||
-    builder === 'nodeseek-poll' ||
-    builder === 'linuxdo-poll' ||
-    builder === 'stardust' ||
-    (!yaohuoReply &&
-      (builder === 'yaohuo-image' ||
-        builder === 'yaohuo-video' ||
-        builder === 'yaohuo-mention' ||
-        builder === 'yaohuo-tools'));
-  const expressionPanel =
-    builder === 'emoji' || builder === 'stickers' || builder === 'yaohuo-emoji' || builder === 'yaohuo-face';
-  const [expressionsOpened, setExpressionsOpened] = useState(false);
-  const [pageVisible, setPageVisible] = useState(() => document.visibilityState !== 'hidden');
-  useEffect(() => {
-    const updateVisibility = () => setPageVisible(document.visibilityState !== 'hidden');
-    document.addEventListener('visibilitychange', updateVisibility);
-    return () => document.removeEventListener('visibilitychange', updateVisibility);
-  }, []);
-  const panelLayout = expandedPanel ? 'form' : expressionPanel ? 'expression' : undefined;
-  useEffect(() => {
-    // begin() announces the pending panel synchronously before the keyboard moves.
-    if (panelPending) return;
-    postMessage('PANEL_CHANGED', {
-      documentEpoch: config?.documentEpoch ?? 0,
-      open: builder !== null,
-      layout: panelLayout
-    });
-  }, [builder, config?.documentEpoch, panelLayout, panelPending]);
-  useEffect(() => {
-    if (!builder || expandedPanel || (!topicEditor && !yaohuoReply && !expressionPanel)) return;
-    const closePanel = (event: FocusEvent) => {
-      if ((event.target as HTMLElement)?.closest('.ProseMirror, .cm-content')) closeBuilder();
-    };
-    document.addEventListener('focusin', closePanel);
-    return () => document.removeEventListener('focusin', closePanel);
-  }, [builder, closeBuilder, expandedPanel, expressionPanel, topicEditor, yaohuoReply]);
-  const [builderError, setBuilderError] = useState('');
-  const [imageBusy, setImageBusy] = useState(false);
+  const { insertAtSelection } = panes;
+  const [pollCapabilitiesSnapshot, pollCapabilities] = useEditorCatalog<LinuxDoPollCapabilities | null>(null, 'clear');
+  const [{ value: templates, busy: templateBusy, error: templateError }, templateCatalog] = useEditorCatalog<
+    LinuxDoTemplate[]
+  >([], 'retain');
+  const [uploads] = useState(() => createEditorUploads(runtimeDocument, panes, runtimeError));
+  const { toolHistory, imageBusy } = useEditorTools(
+    panes,
+    editor,
+    mode,
+    builder === 'more' || builder === 'yaohuo-tools'
+  );
   const publishToolbarState = useCallback(
     (state: ToolbarState) => {
       if (!runtimeDocument.initialized || !config) return;
@@ -360,901 +155,27 @@ function ActiveComposerEditorRuntime({
     },
     [builder, config, imageBusy, mode, runtimeDocument]
   );
-  const [pollTitle, setPollTitle] = useState('');
-  const [pollOptions, setPollOptions] = useState(['选项一', '选项二']);
-  const [pollMultiple, setPollMultiple] = useState(false);
-  const [pollPublic, setPollPublic] = useState(false);
-  const [linuxPoll, setLinuxPoll] = useState(() => createLinuxDoPollForm(null));
-  const [pollCapabilitiesSnapshot, pollCapabilities] = useEditorCatalog<LinuxDoPollCapabilities | null>(null, 'clear');
-  const [stardustAmount, setStardustAmount] = useState('1');
-  const [stardustRefId, setStardustRefId] = useState('');
-  const [stardustDescription, setStardustDescription] = useState('Pay with Stardust');
-  const [stardustOneTime, setStardustOneTime] = useState(false);
-  const [{ value: templates, busy: templateBusy, error: catalogError }, templateCatalog] = useEditorCatalog<
-    LinuxDoTemplate[]
-  >([], 'retain');
-  const templateError = builderError || catalogError;
-  const [stickerCategory, setStickerCategory] = useState(NODESEEK_STICKER_CATEGORIES[0]!.label);
-  const [emojiQuery, setEmojiQuery] = useState('');
-  const [emojiLimit, setEmojiLimit] = useState(120);
-  const filteredEmoji = useMemo(() => {
-    const query = emojiQuery.trim().toLowerCase();
-    const catalog: { name: string; url: string }[] = config?.discourseEmoji || [];
-    return catalog.filter((item) => !query || item.name.toLowerCase().includes(query));
-  }, [config?.discourseEmoji, emojiQuery]);
-  const visibleEmoji = filteredEmoji.slice(0, emojiLimit);
-  const loadMoreEmoji = () => setEmojiLimit((limit) => Math.min(limit + 120, filteredEmoji.length));
 
-  const emojiPreviews = useMemo(() => {
-    const urls = new Set<string>();
-    const categories = new Map<string, YaohuoEmoji[]>();
-    const read = async (category: string) => {
-      const known = categories.get(category);
-      if (known) return known;
-      const result = await runtimeDocument.requestHostAction(runtimeDocument.config, 'load-yaohuo-emoji', category);
-      const items: YaohuoEmoji[] = Array.isArray(result)
-        ? result.flatMap((entry) => normalizeYaohuoEmoji(entry) ?? [])
-        : [];
-      for (const emoji of items) for (const url of emoji.urls) urls.add(url);
-      if (category !== 'recent') categories.set(category, items);
-      return items;
-    };
-    let recent: Promise<unknown> | undefined;
-    return {
-      read,
-      matches(src: string) {
-        if (urls.has(src)) return true;
-        // Restore previously used CDN images without fetching public catalogs.
-        recent ??= read('recent').catch(() => {
-          recent = undefined;
-        });
-        return recent.then(() => urls.has(src));
-      }
-    };
-  }, [runtimeDocument]);
-  const extensions = useMemo(
-    () => [
-      ...(yaohuoSchema
-        ? [...yaohuoRichExtensions(emojiPreviews.matches), ComposerImageUpload]
-        : composerEditorExtensions(runtimeDocument)),
-      Extension.create({
-        name: 'submissionLock',
-        addProseMirrorPlugins: () => [
-          new Plugin({
-            filterTransaction: (transaction) =>
-              !transaction.docChanged || runtimeDocument.changeOrigin('rich') !== 'blocked'
-          })
-        ]
-      })
-    ],
-    [emojiPreviews, runtimeDocument, yaohuoSchema]
-  );
-  const editor = useEditor(
-    {
-      extensions,
-      ...(yaohuoSchema
-        ? { content: { type: 'doc', content: [{ type: 'paragraph' }] } }
-        : { content: '', contentType: 'markdown' as const }),
-      enableInputRules: !yaohuoSchema,
-      enablePasteRules: !yaohuoSchema,
-      injectNonce: 'wz-composer-runtime',
-      editorProps: {
-        transformPastedHTML: yaohuoSchema ? () => '' : sanitizePastedHtml,
-        handlePaste: (_view, event) => {
-          if (yaohuoSchema) return false;
-          const html = event.clipboardData?.getData('text/html') || '';
-          if (!html || !htmlHasMergedTableCells(html)) return false;
-          event.preventDefault();
-          runtimeError('merged-table-paste', '合并单元格无法无损发布为 GFM，已拒绝粘贴该表格。');
-          return true;
-        },
-        handleClickOn: (_view, _pos, _node, _nodePos, event) => {
-          if ((event.target as HTMLElement | null)?.closest('a')) {
-            event.preventDefault();
-            return true;
-          }
-          return false;
-        },
-        attributes: ({ doc }) => ({
-          class: yaohuoSchema ? 'ProseMirror composer-document yaohuo-ubb' : 'ProseMirror composer-document',
-          'data-empty':
-            doc.childCount === 1 && doc.firstChild?.isTextblock && doc.firstChild.content.size === 0 ? 'true' : 'false',
-          'aria-label': isTopicDocument(runtimeDocument.config) ? '主题正文富文本编辑器' : '回复正文富文本编辑器',
-          'data-placeholder': isTopicDocument(runtimeDocument.config) ? '输入正文内容…' : '输入回复内容…',
-          spellcheck: 'true'
-        })
-      },
-      onUpdate: () => {
-        if (runtimeDocument.recordInput('rich')) scheduleSignalsRef.current();
-      }
-    },
-    [yaohuoSchema]
-  );
-  const historyVisible = builder === 'more' || builder === 'yaohuo-tools';
-  const sourceHistoryListener = useRef<(() => void) | null>(null);
-  const subscribeToSource = useCallback((listener: () => void) => {
-    sourceHistoryListener.current = listener;
-    return () => {
-      sourceHistoryListener.current = null;
-    };
-  }, []);
-  const sourceHistory = useSyncExternalStore(subscribeToSource, () =>
-    historyVisible && mode === 'source' ? sourceViewRef.current?.state : null
-  );
-  const richHistory = useEditorState({
-    editor,
-    selector: ({ editor: currentEditor }) =>
-      historyVisible && mode === 'rich' ? richHistoryState(currentEditor) : null
-  });
-  const toolHistory = mode === 'source' ? sourceHistoryState(sourceHistory) : richHistory;
-  const editorRef = useCommittedRef(editor);
-  const focusPane = useCallback(() => {
-    if (runtimeDocument.mode === 'rich') editorRef.current?.commands.focus();
-    else sourceViewRef.current?.focus();
-  }, [editorRef, runtimeDocument]);
-
-  const blurPanes = useCallback(() => {
-    // Tiptap defers its blur command to the next frame, which can clear a newer focus request.
-    editorRef.current?.view.dom.blur();
-    sourceViewRef.current?.contentDOM.blur();
-  }, [editorRef]);
-
-  const insertAtSelection = useCallback(
-    (markdown: string, focusSource = true) => {
-      if (runtimeDocument.mode === 'rich') {
-        if (editorRef.current) insertMarkdown(editorRef.current, markdown);
-        return;
-      }
-      const view = sourceViewRef.current;
-      if (!view) return;
-      if (view.state.field(yaohuoLineBreaksField, false)) {
-        const { from, to } = view.state.selection.main;
-        const change = yaohuoSourceChange(view.state, from, to, markdown);
-        view.dispatch({ ...change, selection: { anchor: from + change.changes.insert.length } });
-      } else view.dispatch(view.state.replaceSelection(markdown));
-      if (focusSource) view.focus();
-    },
-    [editorRef, runtimeDocument]
-  );
-
-  const getRichMarkdown = useCallback(() => {
-    const current = editorRef.current;
-    if (!current) return '';
-    const document = current.state.doc;
-    // Programmatic replacements may change the document without advancing the host revision.
-    if (richMarkdownRef.current?.editor !== current || richMarkdownRef.current.document !== document) {
-      const markdown = current.schema.nodes.yaohuoVideo ? serializeYaohuoRich(document.content) : current.getMarkdown();
-      richMarkdownRef.current = { editor: current, document, markdown };
-    }
-    return richMarkdownRef.current.markdown;
-  }, [editorRef]);
-
-  const getSourceMarkdown = useCallback((document = sourceViewRef.current?.state.doc) => {
-    if (!document) return '';
-    const state = sourceViewRef.current?.state;
-    const breaks = state?.doc === document ? state.field(yaohuoLineBreaksField, false) : undefined;
-    if (sourceMarkdownRef.current?.document !== document || sourceMarkdownRef.current.breaks !== breaks) {
-      sourceMarkdownRef.current = {
-        document,
-        breaks,
-        markdown: breaks ? serializeYaohuoSource(document, breaks) : document.toString()
-      };
-    }
-    return sourceMarkdownRef.current.markdown;
-  }, []);
-  const getMarkdownAnalysis = useCallback(
-    (markdown: string) => {
-      const site = runtimeDocument.config?.site;
-      if (markdownAnalysisRef.current?.markdown !== markdown || markdownAnalysisRef.current.site !== site) {
-        markdownAnalysisRef.current = analyzeMarkdown(markdown, site);
-      }
-      const analysis = markdownAnalysisRef.current;
-      return {
-        isEmpty: analysis.isEmpty,
-        hasPollMarker: analysis.hasPollMarker,
-        sourcePolls: analysis.sourcePolls,
-        validationIssues: validateMarkdown(analysis, runtimeDocument.config, runtimeDocument.pendingPolls)
-      };
-    },
-    [runtimeDocument]
-  );
-
-  const syncEditability = useCallback(
-    (editable = Boolean(runtimeDocument.editableConfig)) => {
-      const editor = editorRef.current;
-      if (editor && editor.options.editable !== editable) editor.setEditable(editable, false);
-      const source = sourceViewRef.current;
-      if (source && source.state.facet(EditorView.editable) !== editable)
-        source.dispatch({ effects: sourceEditability.reconfigure(EditorView.editable.of(editable)) });
-    },
-    [editorRef, runtimeDocument]
-  );
-
-  const draftView = useMemo<EditorDraftView>(
-    () => ({
-      isTopic: () => isTopicDocument(runtimeDocument.config),
-      readMarkdown: () => (runtimeDocument.mode === 'source' ? getSourceMarkdown() : getRichMarkdown()),
-      analysis: getMarkdownAnalysis,
-      rich: () => editorRef.current,
-      post: ({ type, payload }) => postMessage(type, payload),
-      syncEditability,
-      input() {
-        const editor = editorRef.current;
-        const pane =
-          runtimeDocument.mode === 'source'
-            ? sourceViewRef.current
-            : editor && !editor.isDestroyed
-              ? editor.view
-              : null;
-        if (!pane) return null;
-        return {
-          blur: () => (pane instanceof EditorView ? pane.contentDOM : pane.dom).blur(),
-          after: (current, done, reject) => afterEditorInput(pane, current, done, reject)
-        };
-      }
-    }),
-    [runtimeDocument, getSourceMarkdown, getRichMarkdown, getMarkdownAnalysis, editorRef, syncEditability]
-  );
-  const postSnapshot = useCallback(() => {
-    runtimeDocument.sendSnapshot(draftView);
-  }, [runtimeDocument, draftView]);
-
-  const postState = useCallback(() => {
-    if (!runtimeDocument.initialized) return;
-    const currentEditor = editorRef.current;
-    const currentMode = runtimeDocument.mode;
-    const isEmpty = () => {
-      if (currentMode === 'rich') {
-        const first = currentEditor?.state.doc.firstChild;
-        if (first?.type.name === 'paragraph' && /^\S/.test(first.firstChild?.text ?? '')) return false;
-        if (!currentEditor || currentEditor.isEmpty) return true;
-        return currentEditor.state.doc.content.content.every(
-          (node) =>
-            node.type.name === 'pendingNodeSeekPoll' ||
-            (node.type.name === 'paragraph' &&
-              node.content.content.every((child) => child.isText && !child.text?.trim()))
-        );
-      }
-      const document = sourceViewRef.current?.state.doc;
-      if (!document) return true;
-      for (const part of document.iter()) {
-        const text = part.trimStart();
-        if (text)
-          return (
-            runtimeDocument.config?.site !== 'yaohuo' &&
-            text.startsWith(pendingPollPrefix) &&
-            composerMarkdownIsEmpty(getSourceMarkdown(document))
-          );
-      }
-      return true;
-    };
-    postMessage('STATE_CHANGED', {
-      documentEpoch: runtimeDocument.config?.documentEpoch ?? 0,
-      revision: runtimeDocument.revision,
-      mode: currentMode,
-      isEmpty: isEmpty(),
-      ...(currentMode === 'source' ? sourceHistoryState(sourceViewRef.current?.state) : richHistoryState(currentEditor))
-    });
-  }, [editorRef, getSourceMarkdown, runtimeDocument]);
-
-  const scheduleSignals = useCallback(() => {
-    if (!runtimeDocument.initialized) return;
-    const generation = runtimeDocument.generation;
-    if (autosaveTimerRef.current === null && runtimeDocument.config?.intentKind === 'edit-topic') postState();
-    if (stateTimerRef.current !== null) window.clearTimeout(stateTimerRef.current);
-    stateTimerRef.current = window.setTimeout(() => {
-      if (runtimeDocument.generation === generation) postState();
-    }, 100);
-    if (autosaveTimerRef.current !== null) window.clearTimeout(autosaveTimerRef.current);
-    autosaveTimerRef.current = window.setTimeout(() => {
-      autosaveTimerRef.current = null;
-      if (runtimeDocument.generation === generation) postSnapshot();
-    }, 600);
-  }, [postSnapshot, postState, runtimeDocument]);
-  useCommitRefValue(scheduleSignalsRef, scheduleSignals);
-
-  const ensureSourceView = useCallback(
-    (initialMarkdown = '', newDocument = false) => {
-      const existing = sourceViewRef.current;
-      if (existing && !newDocument) return existing;
-      const host = sourceHostRef.current;
-      if (!host) return null;
-      const sourcePollProtectionField = createSourcePollProtectionField(getSourceMarkdown);
-      const yaohuo = runtimeDocument.config?.site === 'yaohuo';
-      const state =
-        sourceStateHandoffRef.current ??
-        EditorState.create({
-          doc: initialMarkdown,
-          extensions: [
-            ...(yaohuo ? yaohuoSourceExtensions(initialMarkdown) : [markdownLanguage(), sourcePollProtectionField]),
-            ...(yaohuo && runtimeDocument.config?.intentKind === 'reply' ? [placeholder('输入回复内容…')] : []),
-            history(),
-            sourceUploadField,
-            sourceKeyboardPolicyField,
-            sourceEditability.of(EditorView.editable.of(true)),
-            keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
-            EditorView.lineWrapping,
-            EditorView.cspNonce.of('wz-composer-runtime'),
-            EditorView.contentAttributes.of(() => ({
-              'aria-label': isTopicDocument(runtimeDocument.config) ? '主题正文源码编辑器' : '回复正文源码编辑器'
-            })),
-            EditorState.changeFilter.of((transaction) => {
-              if (!transaction.docChanged) return true;
-              const origin = runtimeDocument.changeOrigin('source');
-              if (origin !== 'input') return origin === 'projection';
-              if (yaohuo) return true;
-              const { ranges } = transaction.startState.field(sourcePollProtectionField);
-              let allowed = true;
-              transaction.changes.iterChangedRanges((fromA, toA) => {
-                ranges.forEach((range) => {
-                  const intersects = fromA < range.to && toA > range.from;
-                  const removesWholeToken = fromA <= range.from && toA >= range.to;
-                  if (intersects && !removesWholeToken) allowed = false;
-                });
-              });
-              return allowed;
-            }),
-            EditorView.updateListener.of((update) => {
-              if (update.docChanged && runtimeDocument.recordInput('source')) {
-                sourceHistoryListener.current?.();
-                scheduleSignalsRef.current();
-              }
-            })
-          ]
-        });
-      if (existing) {
-        existing.setState(state);
-        return existing;
-      }
-      const view = new EditorView({ parent: host, state });
-      sourceStateHandoffRef.current = null;
-      sourceViewRef.current = view;
-      return view;
-    },
-    [getSourceMarkdown, runtimeDocument]
-  );
-
-  const setSource = useCallback(
-    (value: string) => {
-      if (!sourceViewRef.current && !sourceStateHandoffRef.current) {
-        ensureSourceView(value);
-        return;
-      }
-      const view = ensureSourceView();
-      if (!view || getSourceMarkdown() === value) return;
-      runtimeDocument.project('source', () => replaceCodeMirrorDocument(view, value));
-    },
-    [ensureSourceView, getSourceMarkdown, runtimeDocument]
-  );
-
-  const restoreImageKeyboardPolicy = useCallback((id?: string) => {
-    const owner = imageKeyboardPolicyRef.current;
-    if (!owner || (id !== undefined && owner.id !== id)) return;
-    imageKeyboardPolicyRef.current = null;
-    const source = sourceViewRef.current;
-    if (source?.contentDOM === owner.element) source.dispatch({ effects: sourceKeyboardPolicyEffect.of(owner.policy) });
-    else if (owner.policy === null) owner.element.removeAttribute('virtualkeyboardpolicy');
-    else owner.element.setAttribute('virtualkeyboardpolicy', owner.policy);
-  }, []);
-
-  const pendingUpload = useCallback(() => {
-    const editor = editorRef.current;
-    return runtimeDocument.mode === 'rich'
-      ? editor && !editor.isDestroyed
-        ? imageUploadKey.getState(editor.state)
-        : null
-      : sourceViewRef.current?.state.field(sourceUploadField);
-  }, [editorRef, runtimeDocument]);
-
-  const beginImageUpload = useCallback(
-    (id: string, visible = true) => {
-      if (!runtimeDocument.editableConfig) return false;
-      const editor = editorRef.current;
-      const source = sourceViewRef.current;
-      const held = pendingUpload();
-      if (held && (!visible || held.id !== id || held.placeholder)) return false;
-      const input = runtimeDocument.mode === 'rich' ? editor?.view.dom : source?.contentDOM;
-      if (!input) return false;
-      if (!visible) {
-        // Chromium's gesture tail may show IME for an input that stayed focused
-        // after Back. Hold its current keyboard state until native handoff ends.
-        imageKeyboardPolicyRef.current = { id, element: input, policy: input.getAttribute('virtualkeyboardpolicy') };
-        if (runtimeDocument.mode === 'rich') input.setAttribute('virtualkeyboardpolicy', 'manual');
-      }
-      try {
-        if (visible) {
-          input.blur();
-          restoreImageKeyboardPolicy(id);
-        }
-        // Blur can synchronously commit an edit. Keep the first slice and its newly mapped coordinates.
-        const pending = held && pendingUpload();
-        if (held && pending?.id !== id) return false;
-        const placeholder = visible
-          ? createUploadPlaceholder(isTopicReplyIntent(runtimeDocument.config?.intentKind))
-          : undefined;
-        // The hidden anchor maps through IME edits without content/selection writes.
-        // Only the host's acknowledged activation may blur and render its widget.
-        if (runtimeDocument.mode === 'rich' && editor) {
-          const { from, to } = pending ?? insertionRange(editor.state.selection);
-          const original = pending?.original ?? editor.state.doc.slice(from, to, true);
-          editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, { id, from, to, original, placeholder }));
-        } else if (source) {
-          const { from, to } = pending ?? source.state.selection.main;
-          const original = pending?.original ?? sourceUploadText(source.state, from, to);
-          source.dispatch({
-            effects: [
-              sourceUploadEffect.of({ id, from, to, original, placeholder }),
-              ...(!visible ? [sourceKeyboardPolicyEffect.of('manual')] : [])
-            ]
-          });
-        }
-      } catch (error) {
-        restoreImageKeyboardPolicy(id);
-        throw error;
-      }
-      setImageBusy(true);
-      return true;
-    },
-    [editorRef, pendingUpload, restoreImageKeyboardPolicy, runtimeDocument]
-  );
-
-  const finishImageUpload = useCallback(
-    (id: string, markdown?: string) => {
-      const editor = editorRef.current;
-      const source = sourceViewRef.current;
-      const pending = pendingUpload();
-      if (pending?.id !== id) return false;
-      restoreImageKeyboardPolicy(id);
-      // Release the UI even if parsing or inserting a confirmed upload throws.
-      setImageBusy(false);
-      if (runtimeDocument.mode === 'rich' && editor) {
-        if (markdown) {
-          try {
-            const range = uploadTarget(pending, editor.state.doc.slice(pending.from, pending.to, true));
-            if (editor.schema.nodes.yaohuoVideo) {
-              editor.view.dispatch(closeHistory(editor.state.tr));
-              insertYaohuoRich(editor, markdown, range);
-            } else {
-              const applied = editor
-                .chain()
-                .insertContentAt(range, markdown, { contentType: 'markdown' })
-                .command(({ tr }) => {
-                  closeHistory(tr).setMeta(imageUploadKey, null);
-                  return true;
-                })
-                .run();
-              if (!applied) return false;
-              ensureTextSelectionAfterBlock(editor);
-            }
-          } finally {
-            // Subsequent typing must also be a separate undo step.
-            editor.view.dispatch(closeHistory(editor.state.tr).setMeta(imageUploadKey, null));
-          }
-        } else editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
-      } else if (source) {
-        if (!markdown) {
-          source.dispatch({ effects: sourceUploadEffect.of(null) });
-          return true;
-        }
-        const previous = source.state.doc;
-        const { from, to } = uploadTarget(pending, sourceUploadText(source.state, pending.from, pending.to));
-        const ubb = source.state.field(yaohuoLineBreaksField, false)
-          ? yaohuoSourceChange(source.state, from, to, markdown)
-          : undefined;
-        const changes = ubb?.changes ?? { from, to, insert: source.state.toText(markdown) };
-        source.dispatch({
-          effects: ubb ? [sourceUploadEffect.of(null), ubb.effects] : sourceUploadEffect.of(null),
-          changes,
-          selection: { anchor: from + changes.insert.length },
-          annotations: isolateHistory.of('full')
-        });
-        if (source.state.doc === previous) {
-          source.dispatch({ effects: sourceUploadEffect.of(null) });
-          return false;
-        }
-      } else return false;
-      return true;
-    },
-    [editorRef, pendingUpload, restoreImageKeyboardPolicy, runtimeDocument]
-  );
-
-  const changeMode = useCallback(
-    (nextMode: ComposerMode) => {
-      runtimePanels.cancelPending();
-      if (!runtimeDocument.editableConfig) return;
-      flushSync(closeBuilder);
-      if (nextMode === runtimeDocument.mode) return postSnapshot();
-      if (pendingUpload()) {
-        runtimeError('image-upload-pending', '图片上传完成后再切换编辑模式');
-        return postSnapshot();
-      }
-      const commitMode = () => {
-        // Focus requires the target pane to be committed synchronously.
-        flushSync(() => runtimeDocument.modeChanged(nextMode));
-        focusPane();
-        postSnapshot();
-        postState();
-      };
-      if (nextMode === 'source') {
-        const markdown = getRichMarkdown();
-        readPollsFromEditor(editorRef.current, markdown.includes(pendingPollPrefix), runtimeDocument.pendingPolls);
-        setSource(markdown);
-        commitMode();
-        return;
-      }
-      const markdown = getSourceMarkdown();
-      const issues = getMarkdownAnalysis(markdown).validationIssues;
-      if (issues.length) {
-        const issue = issues[0]!;
-        const view = sourceViewRef.current;
-        if (view && issue.from !== undefined) {
-          const anchor = Math.max(0, Math.min(issue.from, view.state.doc.length));
-          const head = Math.max(anchor, Math.min(issue.to ?? anchor, view.state.doc.length));
-          view.dispatch({ selection: { anchor, head }, scrollIntoView: true });
-          view.focus();
-        }
-        runtimeError('markdown-invalid', issue.message);
-        postSnapshot();
-        return;
-      }
-      try {
-        runtimeDocument.project('rich', () => {
-          setExpressionConfig(editorRef.current, runtimeDocument.config);
-          if (getRichMarkdown() !== markdown) replaceRichMarkdownDocument(editorRef.current, markdown);
-        });
-        commitMode();
-      } catch {
-        runtimeError('markdown-parse-failed', 'Markdown 无法解析，已保留源码');
-      }
-    },
-    [
-      closeBuilder,
-      editorRef,
-      focusPane,
-      getMarkdownAnalysis,
-      getRichMarkdown,
-      getSourceMarkdown,
-      postSnapshot,
-      postState,
-      setSource,
-      runtimeDocument,
-      runtimeError,
-      runtimePanels,
-      pendingUpload
-    ]
-  );
-
-  const clearEditorOperations = useCallback(() => {
-    if (autosaveTimerRef.current !== null) window.clearTimeout(autosaveTimerRef.current);
-    if (stateTimerRef.current !== null) window.clearTimeout(stateTimerRef.current);
-    autosaveTimerRef.current = null;
-    stateTimerRef.current = null;
+  function changeMode(nextMode: ComposerMode) {
     runtimePanels.cancelPending();
-    restoreImageKeyboardPolicy();
-    const editor = editorRef.current;
-    if (editor && !editor.isDestroyed && imageUploadKey.getState(editor.state)) {
-      editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
-    }
-    const source = sourceViewRef.current;
-    if (source?.state.field(sourceUploadField)) source.dispatch({ effects: sourceUploadEffect.of(null) });
-    setImageBusy(false);
+    if (!runtimeDocument.editableConfig) return;
+    flushSync(closeBuilder);
+    panes.changeMode(nextMode, !!uploads.pending());
+  }
+  const clearEditorOperations = useCallback(() => {
+    panes.cancelSignals();
+    runtimePanels.cancelPending();
+    uploads.cancel();
     pollCapabilities.retire();
     templateCatalog.retire();
-  }, [editorRef, restoreImageKeyboardPolicy, runtimePanels, pollCapabilities, templateCatalog]);
+  }, [panes, runtimePanels, uploads, pollCapabilities, templateCatalog]);
 
-  const applyInit = useCallback(
-    (next: RuntimeConfig) => {
-      const previous = runtimeDocument.config;
-      try {
-        runtimeDocument.installing(next);
-        sourceStateHandoffRef.current = null;
-        markdownAnalysisRef.current = null;
-        sourceMarkdownRef.current = null;
-        richMarkdownRef.current = null;
-        closeBuilder();
-        setExpressionsOpened(false);
-        setBuilderError('');
-        templateCatalog.reset();
-        setEmojiLimit(120);
-        pollCapabilities.reset();
-        applyTheme(next.theme);
-        // An empty state retires the previous document's history and NodeView requests, even for identical text.
-        const rich = editorRef.current;
-        if (previous && rich) {
-          const { schema, plugins } = rich.state;
-          rich.view.updateState(RichEditorState.create({ schema, plugins }));
-        }
-        setExpressionConfig(editorRef.current, next);
-        if (next.mode === 'rich' || (next.readOnly && !isYaohuoTopic(next)))
-          replaceRichMarkdownDocument(editorRef.current, next.markdown);
-        const existingSource = sourceViewRef.current;
-        const sourceState = existingSource?.state;
-        if (existingSource && previous && previous.documentEpoch !== next.documentEpoch)
-          ensureSourceView(next.markdown, true);
-        else if (next.mode === 'source' || existingSource) setSource(next.markdown);
-        // A document replacement already updates content attributes. An identical draft may still need the new label.
-        if (existingSource && existingSource.state === sourceState && previous?.intentKind !== next.intentKind) {
-          existingSource.dispatch({});
-        }
-        syncEditability(!next.readOnly);
-      } catch {
-        runtimeDocument.installationFailed();
-        runtimeError('document-init-failed', '编辑器无法加载这份草稿');
-        return;
-      }
-      runtimeDocument.installed();
-      postMessage('READY', { documentEpoch: next.documentEpoch ?? 0, revision: 0 });
-      postState();
-    },
-    [
-      closeBuilder,
-      editorRef,
-      ensureSourceView,
-      postState,
-      setSource,
-      runtimeDocument,
-      runtimeError,
-      pollCapabilities,
-      templateCatalog,
-      syncEditability
-    ]
-  );
+  const resetTools = useCallback(() => {
+    runtimePanels.reset();
+    templateCatalog.reset();
+    pollCapabilities.reset();
+  }, [runtimePanels, templateCatalog, pollCapabilities]);
 
-  const handleHostMessage = useCallback(
-    (message: ComposerHostMessage) => {
-      if (message.type === 'INIT') {
-        if (!runtimeDocument.queue(message.payload)) return;
-        clearEditorOperations();
-        const current = editorRef.current;
-        if (
-          current &&
-          !current.isDestroyed &&
-          Boolean(current.schema.nodes.yaohuoVideo) === (message.payload.site === 'yaohuo')
-        )
-          applyInit(message.payload);
-        return;
-      }
-      if (message.type === 'REQUEST_SNAPSHOT') return runtimeDocument.requestSnapshot(draftView, message.payload);
-      if (message.type === 'DESTROY') {
-        const panelWasOpen = runtimePanels.snapshot.builder !== null || runtimePanels.snapshot.pending;
-        const epoch = runtimeDocument.config?.documentEpoch ?? 0;
-        runtimeDocument.destroyed();
-        sourceStateHandoffRef.current = null;
-        clearEditorOperations();
-        if (panelWasOpen) postMessage('PANEL_CHANGED', { documentEpoch: epoch, open: false });
-        markdownAnalysisRef.current = null;
-        sourceMarkdownRef.current = null;
-        richMarkdownRef.current = null;
-        editorRef.current?.destroy();
-        sourceViewRef.current?.destroy();
-        sourceViewRef.current = null;
-        return;
-      }
-      if (!runtimeDocument.initialized) return;
-      if (message.type === 'SET_THEME') {
-        applyTheme(message.payload);
-        sourceViewRef.current?.requestMeasure();
-        return;
-      }
-      if (message.type === 'SET_MODE') {
-        changeMode(message.payload.mode);
-        return;
-      }
-      if (message.type === 'SET_NODESEEK_MEMBER') {
-        runtimeDocument.nodeSeekMemberChanged(message.payload.documentEpoch, message.payload.memberId);
-        return;
-      }
-      if (message.type === 'SET_YAOHUO_FACE') {
-        runtimeDocument.yaohuoFaceChanged(message.payload.face, message.payload.documentEpoch);
-        return;
-      }
-      if (message.type === 'RELEASE_SUBMISSION') return runtimeDocument.releaseSubmission(draftView, message.payload);
-      if (message.type === 'SET_READ_ONLY') {
-        const current = runtimeDocument.config;
-        if (!current) return;
-        const { readOnly, preview } = message.payload;
-        if (readOnly !== current.readOnly || preview !== current.preview) {
-          let sourceFallback = false;
-          if (readOnly && runtimeDocument.mode === 'source' && !isYaohuoTopic(current)) {
-            // Preview the source without changing its mode or replacing its undo history.
-            try {
-              runtimeDocument.project('rich', () =>
-                replaceRichMarkdownDocument(editorRef.current, getSourceMarkdown())
-              );
-            } catch {
-              sourceFallback = true;
-              runtimeError('markdown-parse-failed', '预览无法解析，已保留源码');
-            }
-          }
-          runtimeDocument.readOnlyChanged(readOnly, preview, sourceFallback);
-        }
-        syncEditability();
-        if (readOnly) {
-          closeBuilder();
-          blurPanes();
-        }
-        return;
-      }
-      if (message.type === 'REQUEST_EDIT_RECOVERY') return runtimeDocument.recoverEdit(draftView, message.payload);
-      const command = message.payload;
-      if (command.name === 'toolbar-action') {
-        const current = runtimeDocument.config;
-        if (!current || command.documentEpoch !== (current.documentEpoch ?? 0)) return;
-        toolbarActionRef.current(command.action);
-        return;
-      }
-      if (!runtimeDocument.editableConfig && ['insert-markdown', 'undo', 'redo', 'focus'].includes(command.name))
-        return;
-      if (command.name === 'set-discourse-emoji') {
-        const currentConfig = runtimeDocument.config;
-        if (!currentConfig || currentConfig.site !== 'linuxdo') return;
-        const nextConfig = runtimeDocument.emojiChanged(command.discourseEmoji);
-        setExpressionConfig(editorRef.current, nextConfig);
-      } else if (command.name === 'insert-markdown') {
-        insertAtSelection(command.markdown, false);
-      } else if (command.name === 'upload-feedback') {
-        const current = runtimeDocument.config;
-        if (!current || command.documentEpoch !== (current.documentEpoch ?? 0)) return;
-        const pending = pendingUpload();
-        if (!pending?.placeholder || pending.id !== command.uploadId) return;
-        pending.placeholder.update?.({
-          label: command.label,
-          fraction: command.fraction,
-          cancel: command.cancelable
-            ? () => runtimeDocument.requestHostAction(current, 'cancel-upload', { uploadId: pending.id })
-            : undefined
-        });
-      } else if (command.name === 'begin-image-upload' || command.name === 'finish-image-upload') {
-        const { documentEpoch, uploadId, name } = command;
-        const reply = (accepted: boolean) =>
-          postMessage('UPLOAD_COMMAND_RESULT', { documentEpoch, uploadId, command: name, accepted });
-        if (documentEpoch !== (runtimeDocument.config?.documentEpoch ?? 0)) return reply(false);
-        if (command.name === 'finish-image-upload' && command.markdown) {
-          const { generation, mode } = runtimeDocument;
-          const editor = editorRef.current;
-          const view = mode === 'source' ? sourceViewRef.current : editor && !editor.isDestroyed ? editor.view : null;
-          if (!view) return reply(false);
-          return afterEditorInput(
-            view,
-            () =>
-              runtimeDocument.generation === generation &&
-              runtimeDocument.mode === mode &&
-              !!runtimeDocument.editableConfig &&
-              pendingUpload()?.id === uploadId,
-            () => reply(finishImageUpload(uploadId, command.markdown)),
-            () => reply(false)
-          );
-        }
-        try {
-          reply(name === 'begin-image-upload' ? beginImageUpload(uploadId) : finishImageUpload(uploadId));
-        } catch {
-          reply(false);
-        }
-      } else if (command.name === 'focus') {
-        focusPane();
-      } else if (command.name === 'blur') {
-        closeBuilder();
-        blurPanes();
-      } else if (command.name === 'undo' || command.name === 'redo') {
-        if (runtimeDocument.mode === 'rich') editorRef.current?.commands[command.name]();
-        else if (sourceViewRef.current) (command.name === 'undo' ? undo : redo)(sourceViewRef.current);
-      } else if (command.name === 'host-action-result') {
-        runtimeDocument.settleHostAction(command.requestId, command.result, command.error);
-      }
-    },
-    [
-      applyInit,
-      beginImageUpload,
-      blurPanes,
-      focusPane,
-      insertAtSelection,
-      clearEditorOperations,
-      changeMode,
-      closeBuilder,
-      editorRef,
-      finishImageUpload,
-      draftView,
-      getSourceMarkdown,
-      pendingUpload,
-      syncEditability,
-      runtimeDocument,
-      runtimeError,
-      runtimePanels
-    ]
-  );
-
-  useEffect(() => {
-    const receive = (event: Event) => {
-      const raw = (event as MessageEvent).data;
-      if (typeof raw !== 'string') return;
-      try {
-        const parsed = composerHostMessageSchema.safeParse(JSON.parse(raw));
-        if (!parsed.success) {
-          runtimeError('bridge-invalid', '编辑器收到无效消息');
-          return;
-        }
-        handleHostMessage(parsed.data);
-      } catch {
-        runtimeError('bridge-invalid-json', '编辑器收到无效消息');
-      }
-    };
-    window.addEventListener('message', receive);
-    document.addEventListener('message', receive);
-    return () => {
-      window.removeEventListener('message', receive);
-      document.removeEventListener('message', receive);
-    };
-  }, [handleHostMessage, runtimeError]);
-
-  useEffect(() => {
-    if (sourceStateHandoffRef.current) ensureSourceView();
-    return () => {
-      runtimeDocument.retireRequests();
-      clearEditorOperations();
-      const view = sourceViewRef.current;
-      if (!view) return;
-      sourceViewRef.current = null;
-      if (runtimeDocument.initialized) sourceStateHandoffRef.current = view.state;
-      view.destroy();
-    };
-  }, [clearEditorOperations, ensureSourceView, runtimeDocument]);
-
-  useEffect(() => {
-    const initialDocument = document.getElementById('composer-initial-document');
-    if (!editor || !initialDocument) return;
-    const serialized = initialDocument.textContent;
-    initialDocument.remove();
-    try {
-      const message = composerHostMessageSchema.parse(JSON.parse(serialized || 'null'));
-      if (message.type !== 'INIT') throw new Error('Expected initial document');
-      handleHostMessage(message);
-    } catch {
-      runtimeError('bridge-invalid-initial-document', '编辑器收到无效初始草稿');
-    }
-  }, [editor, handleHostMessage, runtimeError]);
-
-  useEffect(() => {
-    const current = runtimeDocument.state;
-    if (
-      current.kind === 'queued' &&
-      editor &&
-      !editor.isDestroyed &&
-      Boolean(editor.schema.nodes.yaohuoVideo) === (current.next.site === 'yaohuo')
-    )
-      applyInit(current.next);
-  }, [applyInit, documentState, editor, runtimeDocument]);
-
-  const showBuilder = (next: Exclude<ComposerBuilder, null>) => {
-    const current = runtimeDocument.editableConfig;
-    if (!current) return;
-    const request = runtimePanels.begin(next, runtimeDocument.generation);
-    if (!request) return;
-    // Keep Topic metadata folded before the host starts hiding the keyboard.
-    postMessage('PANEL_CHANGED', {
-      documentEpoch: current.documentEpoch ?? 0,
-      open: true,
-      layout: panelLayout
-    });
-    void runtimeDocument.requestHostAction(current, 'prepare-panel').then(
-      () => {
-        const show = !!runtimeDocument.editableConfig;
-        if (!runtimePanels.settle(request, runtimeDocument.generation, show) || !show) return;
-        if (request.target === 'emoji' || request.target === 'stickers') setExpressionsOpened(true);
-        setBuilderError('');
-        blurPanes();
-      },
-      (error: unknown) => {
-        if (!runtimePanels.settle(request, runtimeDocument.generation, false)) return;
-        runtimeError('panel-open-failed', error instanceof Error ? error.message : '无法打开编辑工具');
-      }
-    );
-  };
-
-  const returnToEditor = () => {
-    postMessage('RETURN_TO_EDITOR', { documentEpoch: runtimeDocument.config?.documentEpoch ?? 0 });
-    flushSync(closeBuilder);
-    focusPane();
-  };
   const previewTopic = () => {
     closeBuilder();
     const generation = runtimeDocument.generation;
@@ -1264,172 +185,26 @@ function ActiveComposerEditorRuntime({
     });
   };
 
-  const insertExpression = (raw: string) => {
-    if (runtimeDocument.mode === 'source' || !editorRef.current) {
-      const view = sourceViewRef.current;
-      if (view) view.dispatch(view.state.replaceSelection(raw));
-    } else {
-      editorRef.current
-        .chain()
-        .insertContent({
-          type: 'forumExpression',
-          attrs: { raw }
-        })
-        .run();
-    }
-  };
-
-  const transformSourceSelection = (format: SourceFormat, layout: 'inline' | 'block' = 'inline') => {
-    const view = sourceViewRef.current;
-    if (!view) return false;
-    const { state } = view;
-    const { from, to } = state.selection.main;
-    const formatted = typeof format === 'string' ? format : format(state.sliceDoc(from, to));
-    let insert = typeof formatted === 'string' ? formatted : formatted.block;
-    if (layout === 'block' || typeof formatted !== 'string') {
-      // Only the two adjacent line breaks can affect paragraph separation.
-      const before = state.sliceDoc(Math.max(0, from - 2), from);
-      const after = state.sliceDoc(to, Math.min(to + 2, state.doc.length));
-      if (before && !before.endsWith('\n\n')) insert = (before.endsWith('\n') ? '\n' : '\n\n') + insert;
-      if (after && !after.startsWith('\n\n')) insert += after.startsWith('\n') ? '\n' : '\n\n';
-    }
-    view.dispatch({
-      changes: { from, to, insert },
-      selection: { anchor: from + insert.length },
-      scrollIntoView: true
-    });
-    if (view.state.doc === state.doc) return false;
-    if (builder !== 'format' && !expandedPanel) view.focus();
-    return true;
-  };
-
-  const insertSourceBlock = (markdown: string) => transformSourceSelection(markdown, 'block');
-
-  const applyFormat = (
-    source: SourceFormat,
-    rich: (chain: FormatChain, editor: TiptapEditor) => FormatChain | null,
-    layout: 'inline' | 'block' = 'inline'
-  ) => {
-    if (runtimeDocument.mode === 'source') return transformSourceSelection(source, layout);
-    const current = editorRef.current;
-    if (!current) return;
-    const chain = current.chain();
-    if (builder !== 'format') chain.focus();
-    rich(chain, current)?.run();
-  };
-
-  const applyLink = (href: string) => {
-    if (runtimeDocument.mode === 'source') {
-      transformSourceSelection((selected) => markdownLink(selected || '链接文字', href));
-    } else {
-      const current = editorRef.current;
-      if (!current) return;
-      if (current.state.selection.empty && !current.isActive('link'))
-        insertMarkdown(current, markdownLink('链接文字', href));
-      else current.chain().focus().extendMarkRange('link').setLink({ href }).run();
-    }
-  };
-
-  const uploadImage = async (kind: 'image' | 'video' = 'image') => {
-    const documentGeneration = runtimeDocument.generation;
-    const isCurrentDocument = () => runtimeDocument.generation === documentGeneration;
-    const uploadId = `reply-upload-${documentGeneration}-${++uploadSequenceRef.current}`;
-    if (!beginImageUpload(uploadId, false)) return;
-    try {
-      await runtimeDocument.requestHostAction(
-        runtimeDocument.config,
-        kind === 'video' ? 'upload-video' : 'upload-image',
-        { uploadId }
-      );
-    } catch (error) {
-      if (isCurrentDocument())
-        runtimeError('image-upload-failed', error instanceof Error ? error.message : '媒体上传失败');
-    } finally {
-      if (isCurrentDocument()) {
-        finishImageUpload(uploadId);
-      }
-    }
-  };
-
-  const openNodeSeekPoll = () => {
-    const node = runtimeDocument.mode === 'rich' ? currentAtom(editor, 'pendingNodeSeekPoll') : null;
-    if (node) {
-      setPollTitle(String(node.attrs.title || ''));
-      setPollMultiple(Boolean(node.attrs.multiple));
-      setPollPublic(Boolean(node.attrs.isPublic));
-      try {
-        const options = JSON.parse(String(node.attrs.options || '[]'));
-        setPollOptions(Array.isArray(options) ? options.map(String) : ['选项一', '选项二']);
-      } catch {
-        setPollOptions(['选项一', '选项二']);
-      }
-    } else {
-      setPollTitle('');
-      setPollOptions(['选项一', '选项二']);
-      setPollMultiple(false);
-      setPollPublic(false);
-    }
-    showBuilder('nodeseek-poll');
-  };
-
+  const { insertSourceBlock, applyLink, format } = markdownFormatting(runtimeDocument, panes, builder, expandedPanel);
+  const selectedAttrs = (type: string) =>
+    runtimeDocument.mode === 'rich' ? currentAtom(editor, type)?.attrs : undefined;
   const insertNodeSeekSourceBlock = (markdown: string) => {
     if (!insertSourceBlock(markdown)) throw new Error('请将光标移到投票占位符外，或选中整个占位符后重试');
   };
 
-  const saveNodeSeekPoll = () => {
-    try {
-      const selected = runtimeDocument.mode === 'rich' ? currentAtom(editor, 'pendingNodeSeekPoll') : null;
-      const localId = String(selected?.attrs.localId || generateNodeSeekPendingPollId());
-      const previousRemoteId = String(selected?.attrs.remoteId || '');
-      const poll = normalizePendingNodeSeekPoll({
-        localId,
-        title: pollTitle,
-        multiple: pollMultiple,
-        isPublic: pollPublic,
-        options: pollOptions,
-        fingerprint: '',
-        ...(previousRemoteId ? { remoteId: previousRemoteId } : {})
-      });
-      if (runtimeDocument.mode === 'source') insertNodeSeekSourceBlock(nodeSeekPendingPollToken(poll.localId));
-      else if (editor)
-        insertBlockContent(editor, 'pendingNodeSeekPoll', { ...poll, options: JSON.stringify(poll.options) });
-      runtimeDocument.pendingPolls.set(poll.localId, poll);
-      returnToEditor();
-    } catch (error) {
-      setBuilderError(error instanceof Error ? error.message : '投票内容不正确');
-    }
-  };
-
-  const openStardust = () => {
-    const node = runtimeDocument.mode === 'rich' ? currentAtom(editor, 'nodeSeekStardust') : null;
-    setStardustAmount(String(node?.attrs.amount || 1));
-    setStardustRefId(String(node?.attrs.refId ?? generateNodeSeekStardustRefId()));
-    setStardustDescription(String(node?.attrs.description || 'Pay with Stardust'));
-    setStardustOneTime(Boolean(node?.attrs.oneTime));
-    showBuilder('stardust');
-  };
-
-  const saveStardust = () => {
-    try {
-      const receiverMemberId = runtimeDocument.config?.nodeSeekMemberId;
-      if (!receiverMemberId) throw new Error('当前 NodeSeek 账号尚未确认');
-      const receive = {
-        receiverMemberId,
-        amount: Number(stardustAmount),
-        refId: Number(stardustRefId),
-        description: stardustDescription,
-        oneTime: stardustOneTime
-      };
-      const marker = serializeNodeSeekStardustReceive(receive);
-      const attrs = { ...receive, modified: true, rawMarker: marker };
-      if (runtimeDocument.mode === 'source') insertNodeSeekSourceBlock(marker);
-      else if (editor) insertBlockContent(editor, 'nodeSeekStardust', attrs);
-      returnToEditor();
-    } catch (error) {
-      setBuilderError(error instanceof Error ? error.message : '收款卡片不正确');
-    }
-  };
-
+  function saveNodeSeekPoll(fields: NodeSeekPollForm) {
+    const selected = selectedAttrs('pendingNodeSeekPoll');
+    const poll = normalizePendingNodeSeekPoll({
+      ...fields,
+      localId: String(selected?.localId || generateNodeSeekPendingPollId()),
+      ...(selected?.remoteId ? { remoteId: String(selected.remoteId) } : {})
+    });
+    if (runtimeDocument.mode === 'source') insertNodeSeekSourceBlock(nodeSeekPendingPollToken(poll.localId));
+    else if (editor)
+      insertBlockContent(editor, 'pendingNodeSeekPoll', { ...poll, options: JSON.stringify(poll.options) });
+    runtimeDocument.pendingPolls.set(poll.localId, poll);
+    returnToEditor();
+  }
   const loadLinuxDoPollCapabilities = () => {
     if (pollCapabilities.pending) return;
     const request = runtimeDocument.requestHostAction(runtimeDocument.config, 'load-linuxdo-poll-capabilities');
@@ -1444,33 +219,6 @@ function ActiveComposerEditorRuntime({
     );
   };
 
-  const openLinuxPoll = () => {
-    const selected = runtimeDocument.mode === 'rich' ? currentAtom(editor, 'forumPrivateBlock') : null;
-    const parsed = selected?.attrs.kind === 'linuxdo-poll' ? parseLinuxDoPoll(String(selected.attrs.raw || '')) : null;
-    setLinuxPoll(createLinuxDoPollForm(parsed));
-    showBuilder('linuxdo-poll');
-    loadLinuxDoPollCapabilities();
-  };
-
-  const saveLinuxPoll = () => {
-    try {
-      const { draft, editing } = linuxPoll;
-      const { value: capabilities } = pollCapabilitiesSnapshot;
-      const publicPoll = draft.publicPoll ?? capabilities?.defaultPublic;
-      if (publicPoll === undefined) throw new Error('请选择投票结果是否显示投票人');
-      if (!editing && capabilities?.canCreate !== true) throw new Error('原站尚未确认可创建投票，请重试加载投票配置');
-      const raw = serializeLinuxDoPoll(
-        { ...draft, publicPoll },
-        capabilities && editing ? { ...capabilities, canCreate: undefined } : capabilities
-      );
-      if (runtimeDocument.mode === 'source') insertSourceBlock(raw);
-      else if (editor) insertBlockContent(editor, 'forumPrivateBlock', { kind: 'linuxdo-poll', raw });
-      returnToEditor();
-    } catch (error) {
-      setBuilderError(error instanceof Error ? error.message : '投票内容不正确');
-    }
-  };
-
   const insertPrivate = (tool: (typeof linuxDoBodyTools)[number]) => {
     if ('block' in tool) {
       if (runtimeDocument.mode === 'source') insertSourceBlock(tool.block);
@@ -1482,7 +230,6 @@ function ActiveComposerEditorRuntime({
   };
 
   const loadTemplates = () => {
-    setBuilderError('');
     const request = runtimeDocument.requestHostAction(runtimeDocument.config, 'load-linuxdo-templates');
     return templateCatalog.load(
       request,
@@ -1496,7 +243,7 @@ function ActiveComposerEditorRuntime({
 
   const insertTemplate = (template: LinuxDoTemplate) => {
     if (!template.content) {
-      setBuilderError('模板没有返回正文');
+      templateCatalog.reportError('模板没有返回正文');
       return;
     }
     insertAtSelection(template.content);
@@ -1522,49 +269,20 @@ function ActiveComposerEditorRuntime({
         generation === runtimeDocument.generation &&
         runtimeDocument.yaohuoFaceChanged(data)
       ) {
-        if (panel.builder === 'yaohuo-face' && runtimePanels.snapshot === panel) closeBuilder();
+        if (panel.active?.target === 'yaohuo-face' && runtimePanels.snapshot === panel) closeBuilder();
       }
       return result;
     },
     [emojiPreviews, runtimeDocument, runtimePanels, closeBuilder]
   );
-  const transformYaohuoSelection = (value: string | ((selected: string) => string), emptyPrefix?: string) => {
-    if (runtimeDocument.mode === 'rich') {
-      const current = editorRef.current;
-      if (!current) return;
-      const range = typeof value === 'string' ? insertionRange(current.state.selection) : current.state.selection;
-      const raw =
-        typeof value === 'string'
-          ? value
-          : value(serializeYaohuoRich(current.state.doc.slice(range.from, range.to).content));
-      insertYaohuoRich(current, raw, range, range.from === range.to ? emptyPrefix : undefined);
-    } else {
-      const source = sourceViewRef.current;
-      if (!source) return;
-      const { from, to } = source.state.selection.main;
-      const raw = typeof value === 'string' ? value : value(yaohuoSourceRange(source.state, from, to));
-      const change = yaohuoSourceChange(source.state, from, to, raw);
-      const offset =
-        from === to && emptyPrefix ? source.state.toText(emptyPrefix).length : change.changes.insert.length;
-      source.dispatch({ ...change, selection: { anchor: from + offset }, scrollIntoView: true });
-    }
-    returnToEditor();
-  };
-  const mentionIds = () => {
-    const raw = runtimeDocument.mode === 'rich' ? getRichMarkdown() : getSourceMarkdown();
-    return new Set(yaohuoUbbAtoms(raw).flatMap((atom) => (atom.kind === 'mention' ? [atom.id] : [])));
-  };
-  const insertYaohuoMention = ({ id, nick }: YaohuoMention) => {
-    const ids = mentionIds();
-    if (ids.size >= 5 && !ids.has(id)) return;
-    transformYaohuoSelection('[url=/bbs/userinfo.aspx?touserid=' + id + ']@' + nick + '[/url] ');
-  };
-
-  function runToolbarAction(current: RuntimeConfig, action: ComposerToolbarAction) {
+  const { transformYaohuoSelection, mentionIds, insertYaohuoMention } = yaohuoSelection(panes.draft, returnToEditor);
+  function runToolbarAction(action: ComposerToolbarAction, documentEpoch?: number) {
+    const current = runtimeDocument.editableConfig;
+    if (!current || (documentEpoch !== undefined && documentEpoch !== (current.documentEpoch ?? 0))) return;
     const isTopic = isTopicDocument(current);
     if (current.site === 'yaohuo') {
-      if (action === 'upload-image' && !pendingUpload()) showBuilder('yaohuo-image');
-      else if (action === 'upload-video' && !pendingUpload() && current.intentKind !== 'private-message')
+      if (action === 'upload-image' && !uploads.pending()) showBuilder('yaohuo-image');
+      else if (action === 'upload-video' && !uploads.pending() && current.intentKind !== 'private-message')
         showBuilder('yaohuo-video');
       else if (action === 'emoji') showBuilder('yaohuo-emoji');
       else if (action === 'yaohuo-face') showBuilder('yaohuo-face');
@@ -1580,73 +298,21 @@ function ActiveComposerEditorRuntime({
         showBuilder(current.site === 'linuxdo' ? 'emoji' : 'stickers');
         break;
       case 'upload-image':
-        void uploadImage();
+        void uploads.start();
         break;
-      case 'bold':
-        return applyFormat(wrapSelection('**', '粗体'), (chain) => chain.toggleBold());
-      case 'italic':
-        return applyFormat(wrapSelection('*', '斜体'), (chain) => chain.toggleItalic());
-      case 'strike':
-        return applyFormat(wrapSelection('~~', '删除线'), (chain) => chain.toggleStrike());
-      case 'underline':
-        if (current.site === 'linuxdo') applyFormat(wrapSelection('++', '下划线'), (chain) => chain.toggleUnderline());
-        break;
-      case 'quote':
-        return applyFormat(prefixLines('> ', '引用内容'), (chain) => chain.toggleBlockquote(), 'block');
-      case 'list':
-        return applyFormat(prefixLines('- ', '列表项'), (chain) => chain.toggleBulletList(), 'block');
-      case 'ordered-list':
-        return applyFormat(
-          (text) => mapLines(text || '列表项', (line, index) => `${index + 1}. ${line}`),
-          (chain) => chain.toggleOrderedList(),
-          'block'
-        );
-      case 'task-list':
-        return applyFormat(prefixLines('- [ ] ', '任务项'), (chain) => chain.toggleTaskList(), 'block');
-      case 'code':
-        return applyFormat(
-          (text) => (text.includes('\n') ? fencedCode(text) : '`' + (text || '代码') + '`'),
-          (chain) => chain.toggleCode()
-        );
-      case 'code-block':
-        return applyFormat(fencedCode, (chain) => chain.toggleCodeBlock());
-      case 'divider':
-        return applyFormat('---', (chain) => chain.setHorizontalRule(), 'block');
-      case 'heading-0':
-        return applyFormat(
-          (text) => (text || '标题').replace(/^#{1,6}\s+/gm, ''),
-          (chain) => chain.setParagraph()
-        );
-      case 'heading-1':
-      case 'heading-2':
-      case 'heading-3':
-      case 'heading-4':
-      case 'heading-5':
-      case 'heading-6': {
-        const level = Number(action.slice(-1)) as 1 | 2 | 3 | 4 | 5 | 6;
-        const prefix = '#'.repeat(level) + ' ';
-        return applyFormat(
-          (text) => mapLines(text || '标题', (line) => prefix + line.replace(/^#{1,6}\s+/, '')),
-          (chain) => chain.setHeading({ level }),
-          'block'
-        );
-      }
       case 'link':
         showBuilder('link');
         break;
-      case 'table':
-        return applyFormat(
-          '| 表头 1 | 表头 2 |\n| --- | --- |\n| 内容 | 内容 |',
-          (chain, editor) =>
-            editor.isActive('table') ? null : chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }),
-          'block'
-        );
       case 'poll':
-        if (current.site === 'linuxdo') openLinuxPoll();
-        else if (current.intentKind !== 'private-message') openNodeSeekPoll();
+        if (current.site === 'linuxdo') {
+          showBuilder('linuxdo-poll', selectedAttrs('forumPrivateBlock'));
+          loadLinuxDoPollCapabilities();
+        } else if (current.intentKind !== 'private-message')
+          showBuilder('nodeseek-poll', selectedAttrs('pendingNodeSeekPoll'));
         break;
       case 'stardust':
-        if (current.site === 'nodeseek' && current.intentKind !== 'private-message') openStardust();
+        if (current.site === 'nodeseek' && current.intentKind !== 'private-message')
+          showBuilder('stardust', selectedAttrs('nodeSeekStardust'));
         break;
       case 'private':
         if (current.site === 'linuxdo') showBuilder('private');
@@ -1664,18 +330,100 @@ function ActiveComposerEditorRuntime({
       case 'focus-editor':
         returnToEditor();
         break;
+      default:
+        return format(action);
     }
   }
 
-  useCommitRefValue(toolbarActionRef, (action) => {
-    const current = runtimeDocument.editableConfig;
-    if (current) runToolbarAction(current, action);
-  });
+  function handleHostMessage(message: ComposerHostMessage) {
+    if (message.type === 'INIT') {
+      if (!runtimeDocument.queue(message.payload)) return;
+      clearEditorOperations();
+      panes.installQueued(resetTools);
+      return;
+    }
+    if (message.type === 'DESTROY') {
+      const panelWasOpen = runtimePanels.snapshot.active || runtimePanels.snapshot.pending;
+      const epoch = runtimeDocument.config?.documentEpoch ?? 0;
+      runtimeDocument.destroyed();
+      clearEditorOperations();
+      if (panelWasOpen) postMessage('PANEL_CHANGED', { documentEpoch: epoch, open: false });
+      panes.destroy();
+      return;
+    }
+    if (message.type === 'REQUEST_SNAPSHOT') return runtimeDocument.requestSnapshot(panes.draft, message.payload);
+    if (!runtimeDocument.initialized) return;
+    if (message.type === 'SET_THEME') {
+      panes.theme(message.payload);
+      return;
+    }
+    if (message.type === 'SET_MODE') {
+      changeMode(message.payload.mode);
+      return;
+    }
+    if (message.type === 'SET_NODESEEK_MEMBER') {
+      runtimeDocument.nodeSeekMemberChanged(message.payload.documentEpoch, message.payload.memberId);
+      return;
+    }
+    if (message.type === 'SET_YAOHUO_FACE') {
+      runtimeDocument.yaohuoFaceChanged(message.payload.face, message.payload.documentEpoch);
+      return;
+    }
+    if (message.type === 'RELEASE_SUBMISSION') return runtimeDocument.releaseSubmission(panes.draft, message.payload);
+    if (message.type === 'SET_READ_ONLY') {
+      panes.setReadOnly(message.payload.readOnly, message.payload.preview);
+      if (message.payload.readOnly) {
+        closeBuilder();
+        panes.blurPanes();
+      }
+      return;
+    }
+    if (message.type === 'REQUEST_EDIT_RECOVERY') return runtimeDocument.recoverEdit(panes.draft, message.payload);
+    const command = message.payload;
+    if (command.name === 'toolbar-action') {
+      runToolbarAction(command.action, command.documentEpoch);
+      return;
+    }
+    if (command.name === 'set-discourse-emoji') {
+      const currentConfig = runtimeDocument.config;
+      if (!currentConfig || currentConfig.site !== 'linuxdo') return;
+      const nextConfig = runtimeDocument.emojiChanged(command.discourseEmoji);
+      setExpressionConfig(panes.draft.rich(), nextConfig);
+    } else if (command.name === 'insert-markdown') {
+      if (runtimeDocument.editableConfig) insertAtSelection(command.markdown, false);
+    } else if (
+      command.name === 'upload-feedback' ||
+      command.name === 'begin-image-upload' ||
+      command.name === 'finish-image-upload'
+    ) {
+      uploads.command(command);
+    } else if (command.name === 'focus') {
+      if (runtimeDocument.editableConfig) panes.focusPane();
+    } else if (command.name === 'blur') {
+      closeBuilder();
+      panes.blurPanes();
+    } else if (command.name === 'undo' || command.name === 'redo') {
+      panes.history(command.name);
+    } else if (command.name === 'host-action-result') {
+      runtimeDocument.settleHostAction(command.requestId, command.result, command.error);
+    }
+  }
+  useEditorBridge(!!editor, handleHostMessage, runtimeError);
+  useEffect(() => {
+    panes.resume();
+    return () => {
+      runtimeDocument.retireRequests();
+      clearEditorOperations();
+      panes.detach();
+    };
+  }, [panes, clearEditorOperations, runtimeDocument]);
+  useEffect(() => {
+    panes.installQueued(resetTools);
+  }, [documentState, editor, panes, resetTools]);
 
   return (
     <main
       className={`runtime${topicEditor ? ' topic-runtime' : ''}${yaohuoReply ? ' yaohuo-reply-runtime' : ''}${expandedPanel ? ' form-open' : ''}${expressionPanel && !yaohuoReply ? ' expression-open' : ''}`}
-      onInputCapture={() => builderError && setBuilderError('')}
     >
       <div className={showRich ? 'editor-pane active' : 'editor-pane'} aria-hidden={expandedPanel || !showRich}>
         <EditorContent className="editor-content" editor={editor} />
@@ -1687,11 +435,7 @@ function ActiveComposerEditorRuntime({
         aria-hidden={expandedPanel || !showSource}
       />
       {yaohuoPreview ? (
-        <YaohuoTopicPreview
-          key={config.documentEpoch}
-          read={mode === 'source' ? getSourceMarkdown : getRichMarkdown}
-          lookup={emojiPreviews.matches}
-        />
+        <YaohuoTopicPreview key={config.documentEpoch} read={panes.draft.readMarkdown} lookup={emojiPreviews.matches} />
       ) : null}
       {!config ? <div className="loading">正在初始化编辑器…</div> : null}
 
@@ -1702,7 +446,7 @@ function ActiveComposerEditorRuntime({
           rich={mode === 'rich'}
           site={config.site}
           privateMessage={config.intentKind === 'private-message'}
-          onAction={(action) => runToolbarAction(config, action)}
+          onAction={runToolbarAction}
           onChange={publishToolbarState}
           onClose={returnToEditor}
         />
@@ -1724,7 +468,7 @@ function ActiveComposerEditorRuntime({
             <EditorButton
               disabled={!toolHistory?.canUndo}
               onClick={() => {
-                handleHostMessage({ type: 'COMMAND', payload: { name: 'undo' } });
+                panes.history('undo');
               }}
             >
               <EditorIcon name="undo" />
@@ -1733,7 +477,7 @@ function ActiveComposerEditorRuntime({
             <EditorButton
               disabled={!toolHistory?.canRedo}
               onClick={() => {
-                handleHostMessage({ type: 'COMMAND', payload: { name: 'redo' } });
+                panes.history('redo');
               }}
             >
               <EditorIcon name="redo" />
@@ -1747,7 +491,7 @@ function ActiveComposerEditorRuntime({
         <BuilderPanel
           expanded={expandedPanel}
           title={builder === 'yaohuo-video' ? '视频' : '图片'}
-          onClose={() => closeBuilder()}
+          onClose={closeBuilder}
         >
           <YaohuoMediaPanel
             key={builder}
@@ -1756,7 +500,7 @@ function ActiveComposerEditorRuntime({
             upload={() => {
               const kind = builder === 'yaohuo-video' ? 'video' : 'image';
               closeBuilder();
-              void uploadImage(kind);
+              void uploads.start(kind);
             }}
           />
         </BuilderPanel>
@@ -1787,27 +531,23 @@ function ActiveComposerEditorRuntime({
         </BuilderPanel>
       ) : null}
       {builder === 'yaohuo-mention' ? (
-        <BuilderPanel expanded={expandedPanel} title="提及用户" onClose={() => closeBuilder()}>
+        <BuilderPanel expanded={expandedPanel} title="提及用户" onClose={closeBuilder}>
           <YaohuoMentionPanel request={requestYaohuoPanel} insert={insertYaohuoMention} getRaw={mentionIds} />
         </BuilderPanel>
       ) : null}
       {builder === 'yaohuo-tools' ? (
-        <BuilderPanel expanded={expandedPanel} title="UBB 工具" onClose={() => closeBuilder()}>
+        <BuilderPanel expanded={expandedPanel} title="UBB 工具" onClose={closeBuilder}>
           <YaohuoToolsPanel
             topic={topicEditor}
             transform={transformYaohuoSelection}
-            undo={
-              toolHistory?.canUndo ? () => handleHostMessage({ type: 'COMMAND', payload: { name: 'undo' } }) : undefined
-            }
-            redo={
-              toolHistory?.canRedo ? () => handleHostMessage({ type: 'COMMAND', payload: { name: 'redo' } }) : undefined
-            }
+            undo={toolHistory?.canUndo ? () => panes.history('undo') : undefined}
+            redo={toolHistory?.canRedo ? () => panes.history('redo') : undefined}
           />
         </BuilderPanel>
       ) : null}
 
       {builder === 'link' ? (
-        <BuilderPanel expanded title="链接设置" onClose={() => closeBuilder()}>
+        <BuilderPanel expanded title="链接设置" onClose={closeBuilder}>
           <EditorLinkForm
             initialHref={mode === 'rich' ? String(editor?.getAttributes('link').href || 'https://') : 'https://'}
             onApply={(href) => {
@@ -1827,104 +567,44 @@ function ActiveComposerEditorRuntime({
       ) : null}
 
       {builder === 'nodeseek-poll' ? (
-        <BuilderPanel
-          expanded
-          actions={
-            <EditorButton className="primary" type="button" onClick={saveNodeSeekPoll}>
-              插入投票
-            </EditorButton>
-          }
-          title="NodeSeek 投票"
-          onClose={() => closeBuilder()}
-        >
-          <label className="tiptap-field">
-            标题
-            <EditorInput
-              aria-label="投票标题"
-              value={pollTitle}
-              onChange={(event) => setPollTitle(event.target.value)}
-            />
-          </label>
-          <PollOptionFields
-            options={pollOptions}
-            maxOptions={NODESEEK_POLL_LIMITS.maxOptions}
-            onChange={setPollOptions}
-          />
-          <label className="tiptap-field check">
-            <input type="checkbox" checked={pollMultiple} onChange={(event) => setPollMultiple(event.target.checked)} />
-            允许多选
-          </label>
-          <label className="tiptap-field check">
-            <input type="checkbox" checked={pollPublic} onChange={(event) => setPollPublic(event.target.checked)} />
-            公开投票人
-          </label>
-          {builderError ? <p className="error">{builderError}</p> : null}
-          <p className="hint">这里只保存本地草稿；发表前不会创建远端投票。</p>
-        </BuilderPanel>
+        <NodeSeekPollPanel
+          key={active?.key}
+          initial={active?.initial}
+          onSave={saveNodeSeekPoll}
+          onClose={closeBuilder}
+        />
       ) : null}
-
       {builder === 'stardust' ? (
-        <BuilderPanel
-          expanded
-          actions={
-            <EditorButton className="primary" type="button" onClick={saveStardust}>
-              生成付款码
-            </EditorButton>
-          }
-          title="Stardust 收款卡片"
-          onClose={() => closeBuilder()}
-        >
-          <label className="tiptap-field">
-            收款人
-            <EditorInput disabled value={config?.nodeSeekMemberId || '账号待确认'} />
-          </label>
-          <label className="tiptap-field">
-            数额
-            <EditorInput
-              inputMode="numeric"
-              value={stardustAmount}
-              onChange={(event) => setStardustAmount(event.target.value)}
-            />
-          </label>
-          <label className="tiptap-field">
-            Ref ID
-            <EditorInput
-              inputMode="numeric"
-              value={stardustRefId}
-              onChange={(event) => setStardustRefId(event.target.value)}
-            />
-          </label>
-          <label className="tiptap-field">
-            备注
-            <EditorInput value={stardustDescription} onChange={(event) => setStardustDescription(event.target.value)} />
-          </label>
-          <label className="tiptap-field check">
-            <input
-              type="checkbox"
-              checked={stardustOneTime}
-              onChange={(event) => setStardustOneTime(event.target.checked)}
-            />
-            一次性付款
-          </label>
-          {builderError ? <p className="error">{builderError}</p> : null}
-          <p className="hint">生成卡片不会扣款，也不会发出网络请求。</p>
-        </BuilderPanel>
+        <NodeSeekStardustPanel
+          key={active?.key}
+          initial={active?.initial}
+          memberId={config?.nodeSeekMemberId}
+          onClose={closeBuilder}
+          onSave={(form) => {
+            const attrs = stardustCardFromForm(form, runtimeDocument.config?.nodeSeekMemberId);
+            if (runtimeDocument.mode === 'source') insertNodeSeekSourceBlock(attrs.rawMarker);
+            else if (editor) insertBlockContent(editor, 'nodeSeekStardust', attrs);
+            returnToEditor();
+          }}
+        />
       ) : null}
-
       {builder === 'linuxdo-poll' ? (
         <LinuxDoPollPanel
-          form={linuxPoll}
-          setForm={setLinuxPoll}
+          key={active?.key}
+          initial={active?.initial}
           snapshot={pollCapabilitiesSnapshot}
-          error={builderError}
           onRetry={loadLinuxDoPollCapabilities}
-          onSave={saveLinuxPoll}
           onClose={closeBuilder}
+          onSave={(raw) => {
+            if (runtimeDocument.mode === 'source') insertSourceBlock(raw);
+            else if (editor) insertBlockContent(editor, 'forumPrivateBlock', { kind: 'linuxdo-poll', raw });
+            returnToEditor();
+          }}
         />
       ) : null}
 
       {builder === 'private' ? (
-        <BuilderPanel title="LinuxDo 正文工具" onClose={() => closeBuilder()}>
+        <BuilderPanel title="LinuxDo 正文工具" onClose={closeBuilder}>
           <div className="tool-grid">
             {linuxDoBodyTools.map((tool) => (
               <EditorButton type="button" key={tool.label} onClick={() => insertPrivate(tool)}>
@@ -1936,7 +616,7 @@ function ActiveComposerEditorRuntime({
       ) : null}
 
       {builder === 'templates' ? (
-        <BuilderPanel title="动态模板" onClose={() => closeBuilder()}>
+        <BuilderPanel title="动态模板" onClose={closeBuilder}>
           {templateBusy ? <p>正在读取模板…</p> : null}
           {!templateBusy && templateError ? (
             <div className="inline-retry" role="alert">
@@ -1962,109 +642,13 @@ function ActiveComposerEditorRuntime({
         </BuilderPanel>
       ) : null}
 
-      {config?.site === 'nodeseek' && expressionsOpened ? (
-        <div data-expression-cache="stickers" hidden={builder !== 'stickers'}>
-          <BuilderPanel
-            title="NodeSeek 贴纸"
-            onClose={() => closeBuilder()}
-            navigation={
-              <div className="category-rail">
-                {NODESEEK_STICKER_CATEGORIES.map((category) => (
-                  <EditorButton
-                    active={category.label === stickerCategory}
-                    type="button"
-                    key={category.label}
-                    onClick={(event) => {
-                      if (category.label === stickerCategory) return;
-                      setStickerCategory(category.label);
-                      const body = event.currentTarget
-                        .closest('.builder-panel')
-                        ?.querySelector<HTMLElement>('.builder-body');
-                      if (body) body.scrollTop = 0;
-                    }}
-                  >
-                    {category.label}
-                  </EditorButton>
-                ))}
-              </div>
-            }
-          >
-            {NODESEEK_STICKER_CATEGORIES.map((category) => (
-              <div className="expression-grid" hidden={category.label !== stickerCategory} key={category.label}>
-                {category.items.map((item) => (
-                  <ExpressionButton
-                    label={item.label}
-                    src={item.imageUrl}
-                    visible={pageVisible && builder === 'stickers' && category.label === stickerCategory}
-                    key={item.code}
-                    onInsert={() => insertExpression(item.code)}
-                  />
-                ))}
-              </div>
-            ))}
-          </BuilderPanel>
-        </div>
-      ) : null}
-
-      {config?.site === 'linuxdo' && expressionsOpened ? (
-        <div
-          data-expression-cache="emoji"
-          hidden={builder !== 'emoji'}
-          onScrollCapture={(event) => {
-            const target = event.target as HTMLElement;
-            if (
-              target.classList.contains('builder-body') &&
-              target.scrollHeight - target.scrollTop - target.clientHeight <= 96 &&
-              visibleEmoji.length < filteredEmoji.length
-            ) {
-              loadMoreEmoji();
-            }
-          }}
-        >
-          <BuilderPanel
-            title="LinuxDo Emoji"
-            onClose={() => closeBuilder()}
-            navigation={
-              <div className="expression-search">
-                <EditorIcon name="search" />
-                <EditorInput
-                  aria-label="搜索 Emoji"
-                  autoComplete="off"
-                  placeholder="搜索表情"
-                  type="search"
-                  value={emojiQuery}
-                  onChange={(event) => setEmojiQuery(event.target.value)}
-                />
-              </div>
-            }
-          >
-            <div className="expression-grid emoji-grid">
-              {visibleEmoji.map((item) => (
-                <ExpressionButton
-                  label={item.name.replace(/_/g, ' ')}
-                  src={item.url}
-                  visible={pageVisible && builder === 'emoji'}
-                  key={`${item.name}:${item.url}`}
-                  onInsert={() => insertExpression(`:${item.name}:`)}
-                />
-              ))}
-            </div>
-            {!visibleEmoji.length ? (
-              <p className="hint">{config.discourseEmoji.length ? '没有匹配的 Emoji' : '正在读取表情目录…'}</p>
-            ) : null}
-            {visibleEmoji.length < filteredEmoji.length ? (
-              <EditorButton
-                aria-label="加载更多 Emoji"
-                className="expression-load-more"
-                type="button"
-                onClick={loadMoreEmoji}
-              >
-                加载更多
-              </EditorButton>
-            ) : null}
-          </BuilderPanel>
-        </div>
-      ) : null}
+      <EditorExpressions
+        config={config}
+        builder={builder}
+        opened={expressionsOpened}
+        closeBuilder={closeBuilder}
+        panes={panes}
+      />
     </main>
   );
 }

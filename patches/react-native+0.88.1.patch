@@ -16,7 +16,7 @@ index 6efbf57..e8243e7 100644
      decelerationRate: true,
      disableIntervalMomentum: true,
 diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js
-index eeee1a6..8676cb5 100644
+index eeee1a6..05f5f3c 100644
 --- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js
 +++ b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js
 @@ -32,6 +32,9 @@ export const __INTERNAL_VIEW_CONFIG: PartialViewConfig =
@@ -29,6 +29,14 @@ index eeee1a6..8676cb5 100644
            topScrollBeginDrag: {
              registrationName: 'onScrollBeginDrag',
            },
+@@ -65,6 +68,7 @@ export const __INTERNAL_VIEW_CONFIG: PartialViewConfig =
+           borderColor: colorAttribute,
+           borderBottomColor: colorAttribute,
+           persistentScrollbar: true,
++          suppressScrollbarOnReveal: true,
+           horizontal: true,
+           endFillColor: colorAttribute,
+           fadingEdgeLength: true,
 diff --git a/node_modules/react-native/Libraries/Image/Image.android.js b/node_modules/react-native/Libraries/Image/Image.android.js
 index ff7c94c..62f2143 100644
 --- a/node_modules/react-native/Libraries/Image/Image.android.js
@@ -53,6 +61,56 @@ index ff7c94c..62f2143 100644
    if (onLoad != null) {
      nativeProps.shouldNotifyLoadEvents = true;
      nativeProps.onLoad = onLoad;
+diff --git a/node_modules/react-native/Libraries/Image/ImageProps.js b/node_modules/react-native/Libraries/Image/ImageProps.js
+index 3dd4213..a3276d2 100644
+--- a/node_modules/react-native/Libraries/Image/ImageProps.js
++++ b/node_modules/react-native/Libraries/Image/ImageProps.js
+@@ -30,6 +30,7 @@
+ export type ImageSourcePropType = ImageSource;
+ 
+ type ImageProgressEventDataIOS = {
++  requestGeneration?: string,
+   loaded: number,
+   total: number,
+ };
+@@ -42,6 +43,7 @@
+ >;
+ 
+ type ImageErrorEventData = {
++  requestGeneration?: string,
+   error: string,
+ };
+ 
+@@ -50,6 +52,7 @@
+ >;
+ 
+ type ImageLoadEventData = {
++  requestGeneration?: string,
+   source: {
+     height: number,
+     width: number,
+@@ -85,6 +88,9 @@
+ }>;
+ 
+ export type ImagePropsAndroid = Readonly<{
++  /** Opaque ID returned with this Android image request's events. */
++  requestGeneration?: ?string,
++
+   /**
+    * Resource used to render a loading indicator for the image, displayed
+    * until the image is ready to be displayed.
+diff --git a/node_modules/react-native/Libraries/Image/ImageViewNativeComponent.js b/node_modules/react-native/Libraries/Image/ImageViewNativeComponent.js
+index 94e6970..0911ebc 100644
+--- a/node_modules/react-native/Libraries/Image/ImageViewNativeComponent.js
++++ b/node_modules/react-native/Libraries/Image/ImageViewNativeComponent.js
+@@ -82,6 +82,7 @@
+           blurRadius: true,
+           defaultSource: true,
+           internal_analyticTag: true,
++          requestGeneration: true,
+           resizeMethod: true,
+           resizeMode: true,
+           resizeMultiplier: true,
 diff --git a/node_modules/react-native/ReactAndroid/build.gradle.kts b/node_modules/react-native/ReactAndroid/build.gradle.kts
 index 8942123..316b2b7 100644
 --- a/node_modules/react-native/ReactAndroid/build.gradle.kts
@@ -562,17 +620,21 @@ index bf4e438..8f705d6 100644
      public const val ON_ERROR: Int = 1
      public const val ON_LOAD: Int = 2
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageManager.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageManager.kt
-index 6fe4df7..3ee601a 100644
+index 6fe4df7..44f2978 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageManager.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageManager.kt
-@@ -124,6 +124,7 @@ public constructor(
+@@ -121,6 +121,11 @@
+     view.setBlurRadius(blurRadius)
+   }
+ 
++  @ReactProp(name = "requestGeneration")
++  public fun setRequestGeneration(view: ReactImageView, requestGeneration: String?) {
++    view.setRequestGeneration(requestGeneration)
++  }
++
    @Suppress("FunctionName")
    @ReactProp(name = "internal_analyticTag")
    public fun setInternal_AnalyticsTag(view: ReactImageView, analyticTag: String?) {
-+    view.setRequestGeneration(analyticTag?.takeIf { it.startsWith("wz-inline-attempt-") })
-     if (callerContextFactory != null) {
-       view.updateCallerContext(
-           callerContextFactory.getOrCreateCallerContext(
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageView.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageView.kt
 index 252681d..92bb5d5 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageView.kt
@@ -1132,20 +1194,29 @@ index d5a3740..44b3cdd 100644
              mapOf("registrationName" to "onScrollBeginDrag"),
          getJSEventName(ScrollEventType.END_DRAG) to mapOf("registrationName" to "onScrollEndDrag"),
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
-index b553f6a..1e052d9 100644
+index b553f6a..191028e 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
-@@ -187,6 +187,9 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -187,6 +187,10 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
        }
    private var dragging = false
    private var pagingEnabled = false
-+  private enum class AggregatedVisibility { NEVER_SHOWN, VISIBLE, HIDDEN, REVEALING_RETAINED_TAB }
++  private enum class AggregatedVisibility { NEVER_SHOWN, VISIBLE, HIDDEN, REVEALING }
 +
 +  private var aggregatedVisibility = AggregatedVisibility.NEVER_SHOWN
++  internal var suppressScrollbarOnReveal = false
    private var postTouchRunnable: Runnable? = null
    private var sendMomentumEvents = false
    private var scrollPerfTag: String? = null
-@@ -265,6 +268,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -239,6 +243,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+     scrollEnabled = true
+     sendMomentumEvents = false
+     scrollPerfTag = null
++    suppressScrollbarOnReveal = false
+     endBackground = null
+     endFillColor = Color.TRANSPARENT
+     disableIntervalMomentum = false
+@@ -265,6 +270,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
  
    internal fun recycleView() {
      initView()
@@ -1153,7 +1224,7 @@ index b553f6a..1e052d9 100644
      if (parent != null) {
        (parent as ViewGroup).removeView(this)
      }
-@@ -401,6 +405,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -401,6 +407,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
        maintainVisibleContentPositionHelper =
            MaintainVisibleScrollPositionHelper(this, false).also { it.start() }
      } else if (config == null && maintainVisibleContentPositionHelper != null) {
@@ -1161,37 +1232,34 @@ index b553f6a..1e052d9 100644
        maintainVisibleContentPositionHelper?.stop()
        maintainVisibleContentPositionHelper = null
      }
-@@ -440,6 +445,29 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -440,6 +447,26 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
      _virtualViewContainerState?.updateState()
    }
  
-+  private fun isRetainedTab(nativeId: Any?): Boolean =
-+      nativeId == "wz-retained-feed-scroll" || nativeId == "wz-retained-search-scroll"
-+
 +  override fun onVisibilityAggregated(isVisible: Boolean) {
 +    aggregatedVisibility = when {
 +      !isVisible && aggregatedVisibility == AggregatedVisibility.NEVER_SHOWN -> AggregatedVisibility.NEVER_SHOWN
 +      !isVisible -> AggregatedVisibility.HIDDEN
-+      aggregatedVisibility == AggregatedVisibility.HIDDEN &&
-+          isRetainedTab(getTag(R.id.view_tag_native_id)) -> AggregatedVisibility.REVEALING_RETAINED_TAB
++      aggregatedVisibility == AggregatedVisibility.HIDDEN && suppressScrollbarOnReveal ->
++          AggregatedVisibility.REVEALING
 +      else -> AggregatedVisibility.VISIBLE
 +    }
 +    try {
 +      super.onVisibilityAggregated(isVisible)
 +    } finally {
-+      if (aggregatedVisibility == AggregatedVisibility.REVEALING_RETAINED_TAB) {
++      if (aggregatedVisibility == AggregatedVisibility.REVEALING) {
 +        aggregatedVisibility = AggregatedVisibility.VISIBLE
 +      }
 +    }
 +  }
 +
 +  override fun awakenScrollBars(startDelay: Int, invalidate: Boolean): Boolean =
-+      aggregatedVisibility != AggregatedVisibility.REVEALING_RETAINED_TAB && super.awakenScrollBars(startDelay, invalidate)
++      aggregatedVisibility != AggregatedVisibility.REVEALING && super.awakenScrollBars(startDelay, invalidate)
 +
    override fun onAttachedToWindow() {
      super.onAttachedToWindow()
      if (_removeClippedSubviews) {
-@@ -450,6 +478,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -450,6 +477,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
  
    override fun onDetachedFromWindow() {
      super.onDetachedFromWindow()
@@ -1199,7 +1267,7 @@ index b553f6a..1e052d9 100644
      maintainVisibleContentPositionHelper?.stop()
    }
  
-@@ -534,6 +563,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -534,6 +562,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
    }
  
    override fun onScrollChanged(x: Int, y: Int, oldX: Int, oldY: Int) {
@@ -1207,7 +1275,7 @@ index b553f6a..1e052d9 100644
      Systrace.beginSection(Systrace.TRACE_TAG_REACT, "ReactScrollView.onScrollChanged")
      try {
        super.onScrollChanged(x, y, oldX, oldY)
-@@ -590,16 +620,19 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -590,16 +619,19 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
  
      velocityHelper.calculateVelocity(ev)
      val action = ev.actionMasked
@@ -1231,7 +1299,7 @@ index b553f6a..1e052d9 100644
      }
  
      if (action == MotionEvent.ACTION_DOWN) {
-@@ -1171,8 +1204,12 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -1171,8 +1203,12 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
    }
  
    override fun scrollToPreservingMomentum(x: Int, y: Int) {
@@ -1356,10 +1424,22 @@ index e6e0660..8321d5f 100644
    }
  }
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewManager.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewManager.kt
-index 2f8df41..5eec09d 100644
+index 2f8df41..9a3dd71 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewManager.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewManager.kt
-@@ -444,6 +444,7 @@ constructor(private val fpsListener: FpsListener? = null) :
+@@ -326,6 +326,11 @@ constructor(private val fpsListener: FpsListener? = null) :
+     }
+   }
+ 
++  @ReactProp(name = "suppressScrollbarOnReveal")
++  public fun setSuppressScrollbarOnReveal(view: ReactScrollView, value: Boolean) {
++    view.suppressScrollbarOnReveal = value
++  }
++
+   @ReactProp(name = "persistentScrollbar")
+   public fun setPersistentScrollbar(view: ReactScrollView, value: Boolean) {
+     view.isScrollbarFadingEnabled = !value
+@@ -444,6 +449,7 @@ constructor(private val fpsListener: FpsListener? = null) :
  
      public fun createExportedCustomDirectEventTypeConstants(): Map<String, Any> = mapOf(
          getJSEventName(ScrollEventType.SCROLL) to mapOf("registrationName" to "onScroll"),
@@ -2025,10 +2105,19 @@ index 17b14c4..a23ca03 100644
        // for the paragraph. Measure now, if this is the case.
        // T223634461: This would ideally happen lazily, in case the view may be
 diff --git a/node_modules/react-native/types_generated/Libraries/Components/ScrollView/ScrollView.d.ts b/node_modules/react-native/types_generated/Libraries/Components/ScrollView/ScrollView.d.ts
-index 2b6a58c..f063306 100644
+index 2b6a58c..00693f1 100644
 --- a/node_modules/react-native/types_generated/Libraries/Components/ScrollView/ScrollView.d.ts
 +++ b/node_modules/react-native/types_generated/Libraries/Components/ScrollView/ScrollView.d.ts
-@@ -481,6 +481,7 @@ type ScrollViewBaseProps = Readonly<{
+@@ -306,6 +306,8 @@ export type ScrollViewPropsAndroid = Readonly<{
+    * @platform android
+    */
+   persistentScrollbar?: boolean | undefined;
++  /** Skip the automatic vertical indicator flash when a hidden Android view reappears. */
++  suppressScrollbarOnReveal?: boolean | undefined;
+   /**
+    * Controls the fading effect at the edges of the scroll content.
+    *
+@@ -481,6 +483,7 @@ type ScrollViewBaseProps = Readonly<{
     * Fires at most once per frame during scrolling.
     */
    onScroll?: ((event: ScrollEvent) => void) | undefined;
@@ -2036,6 +2125,41 @@ index 2b6a58c..f063306 100644
    /**
     * Called when the user begins to drag the scroll view.
     */
+diff --git a/node_modules/react-native/types_generated/Libraries/Image/ImageProps.d.ts b/node_modules/react-native/types_generated/Libraries/Image/ImageProps.d.ts
+index 89b1b90..6403ba5 100644
+--- a/node_modules/react-native/types_generated/Libraries/Image/ImageProps.d.ts
++++ b/node_modules/react-native/types_generated/Libraries/Image/ImageProps.d.ts
+@@ -20,6 +20,7 @@
+ import * as React from "react";
+ export type ImageSourcePropType = ImageSource;
+ type ImageProgressEventDataIOS = {
++  requestGeneration?: string | undefined;
+   loaded: number;
+   total: number;
+ };
+@@ -28,10 +29,12 @@
+  */
+ export type ImageProgressEventIOS = NativeSyntheticEvent<Readonly<ImageProgressEventDataIOS>>;
+ type ImageErrorEventData = {
++  requestGeneration?: string | undefined;
+   error: string;
+ };
+ export type ImageErrorEvent = NativeSyntheticEvent<Readonly<ImageErrorEventData>>;
+ type ImageLoadEventData = {
++  requestGeneration?: string | undefined;
+   source: {
+     height: number;
+     width: number;
+@@ -62,6 +65,9 @@
+   onProgress?: ((event: ImageProgressEventIOS) => void) | undefined;
+ }>;
+ export type ImagePropsAndroid = Readonly<{
++  /** Opaque ID returned with this Android image request's events. */
++  requestGeneration?: string | undefined;
++
+   /**
+    * Resource used to render a loading indicator for the image, displayed
+    * until the image is ready to be displayed.
 diff --git a/node_modules/react-native/types_generated/Libraries/ReactNative/UIManager.d.ts b/node_modules/react-native/types_generated/Libraries/ReactNative/UIManager.d.ts
 index 994afa8..5ae736a 100644
 --- a/node_modules/react-native/types_generated/Libraries/ReactNative/UIManager.d.ts
@@ -2052,3 +2176,76 @@ index 994afa8..5ae736a 100644
  declare const $$UIManager: typeof UIManager;
  declare type $$UIManager = typeof $$UIManager;
  export default $$UIManager;
+diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js b/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js
+index 5c7974f..b6afee8 100644
+--- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js
++++ b/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js
+@@ -442,6 +442,8 @@ export type ScrollViewPropsAndroid = Readonly<{
+    * @platform android
+    */
+   persistentScrollbar?: ?boolean,
++  /** Skip the automatic vertical indicator flash when a hidden Android view reappears. */
++  suppressScrollbarOnReveal?: ?boolean,
+   /**
+    * Controls the fading effect at the edges of the scroll content.
+    *
+diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
+index 6762a52..1841e42 100644
+--- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
++++ b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
+@@ -59,6 +59,7 @@ export type ScrollViewNativeProps = Readonly<{
+   overScrollMode?: ?('auto' | 'always' | 'never'),
+   pagingEnabled?: ?boolean,
+   persistentScrollbar?: ?boolean,
++  suppressScrollbarOnReveal?: ?boolean,
+   pinchGestureEnabled?: ?boolean,
+   scrollEnabled?: ?boolean,
+   scrollEventThrottle?: ?number,
+diff --git a/node_modules/react-native/ReactCommon/react/renderer/components/scrollview/platform/android/react/renderer/components/scrollview/HostPlatformScrollViewProps.h b/node_modules/react-native/ReactCommon/react/renderer/components/scrollview/platform/android/react/renderer/components/scrollview/HostPlatformScrollViewProps.h
+index cf52e0d..b33a981 100644
+--- a/node_modules/react-native/ReactCommon/react/renderer/components/scrollview/platform/android/react/renderer/components/scrollview/HostPlatformScrollViewProps.h
++++ b/node_modules/react-native/ReactCommon/react/renderer/components/scrollview/platform/android/react/renderer/components/scrollview/HostPlatformScrollViewProps.h
+@@ -31,6 +31,7 @@ class HostPlatformScrollViewProps : public BaseScrollViewProps {
+ 
+   bool sendMomentumEvents{};
+   bool nestedScrollEnabled{};
++  bool suppressScrollbarOnReveal{};
+   folly::dynamic fadingEdgeLength{};
+   std::string overScrollMode{"auto"};
+   SharedColor endFillColor{clearColor()};
+diff --git a/node_modules/react-native/ReactCommon/react/renderer/components/scrollview/platform/android/react/renderer/components/scrollview/HostPlatformScrollViewProps.cpp b/node_modules/react-native/ReactCommon/react/renderer/components/scrollview/platform/android/react/renderer/components/scrollview/HostPlatformScrollViewProps.cpp
+index d881279..6ef3da6 100644
+--- a/node_modules/react-native/ReactCommon/react/renderer/components/scrollview/platform/android/react/renderer/components/scrollview/HostPlatformScrollViewProps.cpp
++++ b/node_modules/react-native/ReactCommon/react/renderer/components/scrollview/platform/android/react/renderer/components/scrollview/HostPlatformScrollViewProps.cpp
+@@ -32,6 +32,12 @@ HostPlatformScrollViewProps::HostPlatformScrollViewProps(
+           "nestedScrollEnabled",
+           sourceProps.nestedScrollEnabled,
+           true)),
++      suppressScrollbarOnReveal(convertRawProp(
++          context,
++          rawProps,
++          "suppressScrollbarOnReveal",
++          sourceProps.suppressScrollbarOnReveal,
++          false)),
+       fadingEdgeLength(convertRawProp(
+           context,
+           rawProps,
+@@ -66,6 +72,7 @@ void HostPlatformScrollViewProps::setProp(
+   switch (hash) {
+     RAW_SET_PROP_SWITCH_CASE_BASIC(sendMomentumEvents);
+     RAW_SET_PROP_SWITCH_CASE_BASIC(nestedScrollEnabled);
++    RAW_SET_PROP_SWITCH_CASE_BASIC(suppressScrollbarOnReveal);
+     RAW_SET_PROP_SWITCH_CASE_BASIC(fadingEdgeLength);
+     RAW_SET_PROP_SWITCH_CASE_BASIC(overScrollMode);
+     RAW_SET_PROP_SWITCH_CASE_BASIC(endFillColor);
+@@ -368,6 +375,10 @@ folly::dynamic HostPlatformScrollViewProps::getDiffProps(
+     result["nestedScrollEnabled"] = nestedScrollEnabled;
+   }
+ 
++  if (suppressScrollbarOnReveal != oldProps->suppressScrollbarOnReveal) {
++    result["suppressScrollbarOnReveal"] = suppressScrollbarOnReveal;
++  }
++
+   if (fadingEdgeLength != oldProps->fadingEdgeLength) {
+     result["fadingEdgeLength"] = fadingEdgeLength;
+   }

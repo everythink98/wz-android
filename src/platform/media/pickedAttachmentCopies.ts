@@ -21,14 +21,8 @@ export async function withPickedAttachmentCopies<T>(
     copyToCacheDirectory: true,
     copyLimits
   }).catch((error: unknown) => {
-    if (
-      maxFilesMessage &&
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'ERR_PICKER_FILE_COUNT'
-    ) {
-      throw new Error(maxFilesMessage, { cause: error });
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ERR_PICKER_FILE_COUNT') {
+      throw new Error(maxFilesMessage || '选择的文件数量超出上限', { cause: error });
     }
     throw error;
   });

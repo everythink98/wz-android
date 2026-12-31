@@ -16,6 +16,7 @@ import com.facebook.react.internal.AndroidChoreographerProvider;
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests;
 import com.facebook.react.modules.core.ReactChoreographer;
 import com.facebook.react.uimanager.ThemedReactContext;
+import com.facebook.react.uimanager.ViewManagerDelegate;
 import com.facebook.react.uimanager.events.EventDispatcher;
 import com.facebook.react.uimanager.events.EventDispatcherProvider;
 import org.junit.Test;
@@ -35,7 +36,7 @@ public class RetainedFeedStackTest {
       Fragment home = fixture.tabs.getFragment();
       View original = home.requireView();
 
-      fixture.push("Topic-first");
+      fixture.push("first-key");
       assertTrue("Feed must stay attached when covered by a single Topic", home.isAdded());
       assertTrue(home.isHidden());
       assertFalse(home.isResumed());
@@ -54,16 +55,27 @@ public class RetainedFeedStackTest {
     }
   }
 
+  @Test public void routeNamesAloneDoNotEnableRetention() {
+    try (ActivityController<FragmentActivity> controller = activity()) {
+      Fixture fixture = new Fixture(controller.get(), true);
+      fixture.tabs.setScreenId("MainTabs-root");
+      Screen next = fixture.screen("Topic-first");
+      fixture.stack.addScreen(next, 1);
+      fixture.stack.performUpdates();
+      assertFalse(fixture.tabs.getFragment().isAdded());
+    }
+  }
+
   @Test public void aDifferentTabOrADeeperStackUsesNormalFragmentRemoval() {
     try (ActivityController<FragmentActivity> controller = activity()) {
       Fixture fixture = new Fixture(controller.get(), false);
-      fixture.push("Topic-first");
+      fixture.push("first-key");
       assertFalse(fixture.tabs.getFragment().isAdded());
     }
     try (ActivityController<FragmentActivity> controller = activity()) {
       Fixture fixture = new Fixture(controller.get(), true);
-      fixture.push("Topic-first");
-      fixture.push("Topic-second");
+      fixture.push("first-key");
+      fixture.push("second-key");
       assertFalse(fixture.tabs.getFragment().isAdded());
       fixture.remove(2);
       fixture.remove(1);
@@ -77,7 +89,7 @@ public class RetainedFeedStackTest {
       Fixture fixture = new Fixture(controller.get(), true);
       Fragment home = fixture.tabs.getFragment();
       View original = home.requireView();
-      fixture.push("Topic-first");
+      fixture.push("first-key");
       fixture.settle();
       Screen topic = fixture.stack.getTopScreen();
       assertEquals(0f, original.getAlpha(), 0f);
@@ -91,11 +103,11 @@ public class RetainedFeedStackTest {
             }
           }, false);
 
-      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-other");
+      fixture.stack.startRetainedPop(topic, "other-key");
       assertSame("The current topic still owns the screen", topic, fixture.stack.getTopScreen());
       assertTrue(home.isHidden());
 
-      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-root");
+      fixture.stack.startRetainedPop(topic, "root-key");
       assertTrue(topic.isBeingRemoved());
       assertSame(fixture.tabs, fixture.stack.getTopScreen());
       assertSame("Fabric must still own its child tag until mount", topic, fixture.stack.getScreenAt(1));
@@ -110,7 +122,7 @@ public class RetainedFeedStackTest {
       topic.markAsBeingRemoved();
       topic.startRemovalTransition();
       fixture.stack.onChildUpdate();
-      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-root");
+      fixture.stack.startRetainedPop(topic, "root-key");
       assertEquals(1, fixture.stack.getFragments().size());
       fixture.remove(1);
       fixture.settle();
@@ -124,14 +136,14 @@ public class RetainedFeedStackTest {
   @Test public void onlyConfirmedBackReplacesThePlayingSvgWithItsPoster() {
     try (ActivityController<FragmentActivity> controller = activity()) {
       Fixture fixture = new Fixture(controller.get(), true);
-      fixture.push("Topic-first");
+      fixture.push("first-key");
       Screen topic = fixture.stack.getTopScreen();
       FrameLayout row = new FrameLayout(fixture.context);
       ImageView poster = new ImageView(fixture.context);
-      poster.setTag(com.facebook.react.R.id.view_tag_native_id, "topic-svg-poster");
+      poster.setTag(com.facebook.react.R.id.view_tag_native_id, "still");
       poster.setAlpha(0f);
       FrameLayout overlay = new FrameLayout(fixture.context);
-      overlay.setTag(com.facebook.react.R.id.view_tag_native_id, "topic-svg-overlay");
+      overlay.setTag(com.facebook.react.R.id.view_tag_native_id, "moving");
       ImageView unrelated = new ImageView(fixture.context);
       unrelated.setAlpha(0f);
       row.addView(poster);
@@ -140,12 +152,12 @@ public class RetainedFeedStackTest {
       topic.addView(row);
       fixture.settle();
 
-      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-other");
+      fixture.stack.startRetainedPop(topic, "other-key");
       assertSame(topic, fixture.stack.getTopScreen());
       assertEquals(View.VISIBLE, overlay.getVisibility());
       assertEquals(0f, poster.getAlpha(), 0f);
 
-      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-root");
+      fixture.stack.startRetainedPop(topic, "root-key");
       assertSame(fixture.tabs, fixture.stack.getTopScreen());
       assertEquals(View.INVISIBLE, overlay.getVisibility());
       assertEquals(View.VISIBLE, poster.getVisibility());
@@ -161,7 +173,7 @@ public class RetainedFeedStackTest {
     try (ActivityController<FragmentActivity> controller = activity()) {
       Fixture fixture = new Fixture(controller.get(), true);
       View home = fixture.tabs.getFragment().requireView();
-      fixture.push("Topic-first");
+      fixture.push("first-key");
       home.clearAnimation();
       assertEquals(0f, home.getAlpha(), 0f);
       assertEquals(ViewGroup.FOCUS_BLOCK_DESCENDANTS, fixture.tabs.getDescendantFocusability());
@@ -179,17 +191,17 @@ public class RetainedFeedStackTest {
   @Test public void staleRemovalCannotDismissTheNextTopic() {
     try (ActivityController<FragmentActivity> controller = activity()) {
       Fixture fixture = new Fixture(controller.get(), true);
-      fixture.push("Topic-first");
+      fixture.push("first-key");
       fixture.settle();
       Screen previous = fixture.stack.getTopScreen();
       previous.markAsBeingRemoved();
       previous.startRemovalTransition();
       fixture.remove(1);
       fixture.settle();
-      fixture.push("Topic-second");
+      fixture.push("second-key");
       fixture.settle();
       Screen current = fixture.stack.getTopScreen();
-      fixture.stack.startRetainedFeedReturn(previous, "MainTabs-root");
+      fixture.stack.startRetainedPop(previous, "root-key");
       assertSame(current, fixture.stack.getTopScreen());
       assertTrue(fixture.tabs.getFragment().isHidden());
     }
@@ -207,6 +219,7 @@ public class RetainedFeedStackTest {
     final ThemedReactContext context;
     final ScreenStack stack;
     final Screen tabs;
+    final ViewManagerDelegate<Screen> props = new ScreenViewManager().getDelegate();
 
     Fixture(FragmentActivity activity, boolean feedVisible) {
       context = new ThemedReactContext(new TestReactContext(activity), activity, "RetainedFeedStackTest", 1);
@@ -215,10 +228,11 @@ public class RetainedFeedStackTest {
       stack.setId(View.generateViewId());
       root.addView(stack);
       activity.setContentView(root);
-      tabs = screen("MainTabs-root");
+      tabs = screen("root-key");
+      props.setProperty(tabs, "retentionAnchorID", "list-underlay");
       ScrollView feed = new ScrollView(context);
       feed.setVisibility(feedVisible ? View.VISIBLE : View.INVISIBLE);
-      feed.setTag(com.facebook.react.R.id.view_tag_native_id, "wz-retained-feed-scroll");
+      feed.setTag(com.facebook.react.R.id.view_tag_native_id, "list-underlay");
       tabs.addView(feed);
       stack.addScreen(tabs, 0);
       stack.performUpdates();
@@ -241,7 +255,11 @@ public class RetainedFeedStackTest {
     }
 
     void push(String id) {
-      stack.addScreen(screen(id), stack.getScreenCount());
+      Screen next = screen(id);
+      props.setProperty(next, "retainPreviousScreen", true);
+      props.setProperty(next, "hideOnRemovalID", "moving");
+      props.setProperty(next, "revealOnRemovalID", "still");
+      stack.addScreen(next, stack.getScreenCount());
       stack.performUpdates();
     }
 

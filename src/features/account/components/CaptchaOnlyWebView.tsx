@@ -12,7 +12,8 @@ import {
   isTrustedCustomLoginMessageOrigin,
   parseStage1BridgeMessage,
   type Stage1CaptchaTheme,
-  type Stage1ErrorReason
+  type Stage1ErrorReason,
+  type Stage1Status
 } from '../customLoginScripts';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -39,7 +40,7 @@ export type CaptchaOnlyWebViewProps = {
   fillContainer?: boolean;
   testID?: string;
   onToken: (payload: Stage1CaptchaPayload) => void;
-  onStatus?: (status: 'loading' | 'ready' | 'slow') => void;
+  onStatus?: (status: Stage1Status) => void;
   onChallengeChange?: (open: boolean) => void;
   onExpired?: () => void;
   onClose?: (reason: 'userDismiss') => void;

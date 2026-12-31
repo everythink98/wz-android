@@ -10,7 +10,7 @@ type AutomaticCheckPhase = 'available' | 'consumed' | 'failed' | 'failed-consume
 type LoginPage = {
   error: string;
   key: number;
-  stage: 'unsettled' | 'settled' | 'remount-required';
+  stage: 'waiting-for-start' | 'loading' | 'settled' | 'remount-required';
 };
 
 const AUTOMATIC_CHECK_TRANSITIONS = {
@@ -24,26 +24,23 @@ export function useNodeSeekLoginWebView({
   checking,
   recoveryPending = false,
   credentialAttempt,
-  loading,
   visible,
   webViewBlockMessage,
   webViewRef,
   onCheck,
-  onSetLoading,
   onWebViewState
 }: {
   checking: boolean;
   recoveryPending?: boolean;
   credentialAttempt: number;
-  loading: boolean;
   visible: boolean;
   webViewBlockMessage: string;
   webViewRef: RefObject<WebView | null>;
   onCheck: () => void;
-  onSetLoading: (value: boolean) => void;
   onWebViewState: (state: LoginTransportState, attempt?: number) => void;
 }) {
-  const [page, setPage] = useState<LoginPage>({ error: '', key: 0, stage: 'unsettled' });
+  const [page, setPage] = useState<LoginPage>({ error: '', key: 0, stage: 'loading' });
+  const loading = page.stage === 'loading';
   const current = useCommittedRef({ visible: visible && !webViewBlockMessage, key: page.key });
   const documentStateRef = useRef<{ phase: AutomaticCheckPhase; url: string }>({ phase: 'available', url: '' });
   const transitionCheck = (action: 'consume' | 'fail' | 'clearFailure') => {
@@ -61,7 +58,12 @@ export function useNodeSeekLoginWebView({
     documentStateRef.current.url = '';
     if (visible) transitionCheck('clearFailure');
     else documentStateRef.current.phase = 'available';
-    setPage((current) => ({ key: current.key + 1, error: '', stage: 'unsettled' }));
+    // A temporary block retires the document. A finished load only restarts its deadline on navigation.
+    setPage((current) => ({
+      key: current.key + 1,
+      error: '',
+      stage: visible && current.stage !== 'loading' ? 'waiting-for-start' : 'loading'
+    }));
   }, [visible, webViewBlockMessage]);
   useEffect(() => {
     if (!visible) return;
@@ -73,7 +75,6 @@ export function useNodeSeekLoginWebView({
   const failForRemount = (state: LoginTransportState, error: string) => {
     transitionCheck('fail');
     onWebViewState(state, credentialAttempt);
-    onSetLoading(false);
     setPage((current) => ({ ...current, key: current.key + 1, stage: 'remount-required', error }));
   };
   const updateDeadline = useWebViewLoadDeadline({
@@ -85,8 +86,9 @@ export function useNodeSeekLoginWebView({
   return {
     error: page.error,
     key: page.key,
+    loading,
     needsRemount: page.stage === 'remount-required',
-    settled: page.stage !== 'unsettled',
+    settled: page.stage === 'settled' || page.stage === 'remount-required',
     isCurrent,
     check: () => {
       if (!isCurrent() || checking) return;
@@ -148,24 +150,21 @@ export function useNodeSeekLoginWebView({
       setPage((current) => ({
         error: '',
         key: current.key + Number(current.stage === 'remount-required'),
-        stage: 'unsettled'
+        stage: 'loading'
       }));
-      onSetLoading(true);
       if (page.stage !== 'remount-required') webViewRef.current?.reload();
     },
-    start: (url = '', loading = true) => {
+    start: (url: string) => {
       if (!isCurrent()) return;
-      updateDeadline(page.key, loading);
-      if (url !== documentStateRef.current.url || loading) transitionCheck('clearFailure');
+      updateDeadline(page.key, true);
+      transitionCheck('clearFailure');
       documentStateRef.current.url = url;
       onWebViewState('start', credentialAttempt);
-      setPage((current) => ({ ...current, error: '', stage: 'unsettled' }));
-      onSetLoading(loading);
+      setPage((current) => ({ ...current, error: '', stage: 'loading' }));
     },
     loadEnd: (failed: boolean) => {
       if (!isCurrent()) return;
       updateDeadline(page.key, false);
-      onSetLoading(false);
       setPage((current) => ({
         ...current,
         stage: current.stage === 'remount-required' ? 'remount-required' : 'settled',
@@ -179,7 +178,6 @@ export function useNodeSeekLoginWebView({
       updateDeadline(page.key, false);
       transitionCheck('fail');
       onWebViewState('error', credentialAttempt);
-      onSetLoading(false);
       setPage((current) => ({
         ...current,
         stage: current.stage === 'remount-required' ? 'remount-required' : 'settled',

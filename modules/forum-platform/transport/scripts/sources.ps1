@@ -42,7 +42,7 @@ $dependencies = @(
 function Get-SourceDigest([string]$Directory, [bool]$BoostHeaders) {
     $root = (Resolve-Path -LiteralPath $Directory).Path
     $files = [IO.Directory]::GetFiles($root, '*', [IO.SearchOption]::AllDirectories)
-    $paths = [string[]]($files | ForEach-Object { [IO.Path]::GetRelativePath($root, $_).Replace('\', '/') })
+    $paths = [string[]]@($files | ForEach-Object { [IO.Path]::GetRelativePath($root, $_).Replace('\', '/') })
     [Array]::Sort($paths, [StringComparer]::Ordinal)
     $hash = [Security.Cryptography.IncrementalHash]::CreateHash('SHA256')
     try {
@@ -60,6 +60,7 @@ function Get-SourceDigest([string]$Directory, [bool]$BoostHeaders) {
 }
 
 function Confirm-Export([string]$Directory, [hashtable]$Dependency) {
+    Write-Host "Checking $($Dependency.Repo) source digest"
     if ((Get-SourceDigest $Directory ($Dependency.Repo -eq 'Boost')) -ne $Dependency.Digest) {
         throw "Unexpected source tree in $Directory for $($Dependency.Repo)@$($Dependency.Commit)."
     }
@@ -86,17 +87,22 @@ foreach ($dependency in $dependencies) {
         if ($dependency.Repo -eq 'Boost') {
             $prefix = $dependency.Directory
             $url = "https://archives.boost.io/release/$($dependency.Commit)/source/$prefix.tar.bz2"
-            $archive = "$scratch/source.tar.bz2"
-            Invoke-WebRequest -Uri $url -OutFile $archive
+        } else {
+            $url = "https://codeload.github.com/$($dependency.Repo)/zip/$($dependency.Commit)"
+        }
+        Write-Host "Downloading $($dependency.Repo) at $($dependency.Commit)"
+        $archive = "$scratch/source"
+        & curl.exe --disable --fail --silent --show-error --location --proto '=https' `
+            --connect-timeout 30 --max-time 240 --retry 1 --retry-delay 3 --output $archive $url
+        Write-Host "Unpacking $($dependency.Repo)"
+        if ($dependency.Repo -eq 'Boost') {
             if ((Get-FileHash -LiteralPath $archive).Hash -ne $dependency.ArchiveSha256) {
                 throw 'Unexpected Boost archive digest'
             }
             [void][IO.Directory]::CreateDirectory("$scratch/unpacked")
             & tar.exe -xjf $archive -C "$scratch/unpacked" "$prefix/boost" "$prefix/LICENSE_1_0.txt"
         } else {
-            $url = "https://codeload.github.com/$($dependency.Repo)/zip/$($dependency.Commit)"
-            Invoke-WebRequest -Uri $url -OutFile "$scratch/source.zip"
-            [IO.Compression.ZipFile]::ExtractToDirectory("$scratch/source.zip", "$scratch/unpacked")
+            [IO.Compression.ZipFile]::ExtractToDirectory($archive, "$scratch/unpacked")
         }
         $tree = Get-ChildItem -LiteralPath "$scratch/unpacked" -Directory -Force
         if (@($tree).Count -ne 1) { throw "Unexpected archive layout for $url." }
@@ -110,6 +116,7 @@ foreach ($dependency in $dependencies) {
 }
 if ($BuildRoot) {
     # Keep the verified upstream cache immutable. Both ABIs use this same copy.
+    Write-Host "Preparing and checking the patched BoringSSL build tree"
     $patch = Join-Path $PSScriptRoot 'boringssl-signature-grease.patch'
     $expected = ($dependencies | Where-Object Directory -eq 'bsrc').PatchedDigest
     $build = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildRoot)

@@ -339,7 +339,7 @@ export interface TopicDetail extends Topic, ForumPost, PostBody {
     total: number;
     insertAt: number;
   };
-  editHistory?: { author: string; authorId: string; time: string }[];
+  editHistory?: { author: string; authorId: string; time: string; action?: string }[];
   postType?: Reply['postType'];
   mediaReferrer?: MediaReferrerContext;
   replies: Reply[];

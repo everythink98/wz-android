@@ -57,14 +57,8 @@ import type {
 } from '@/sources/notificationAdapter';
 import { discourseAvatarUrl } from '@/sources/discourse/content';
 import { discourseDisplayName, discoursePostId } from '@/sources/discourse/model';
-import {
-  fetchLinuxDoJson,
-  fetchLinuxDoJsonWithMeta,
-  getLinuxDoConversationPage,
-  getLinuxDoReply,
-  linuxDoPrivateReadFloor,
-  readLinuxDoReplyTarget
-} from './reader';
+import { fetchLinuxDoJson, fetchLinuxDoJsonWithMeta } from './reader';
+import { getLinuxDoConversationPage, getLinuxDoReply, linuxDoPrivateReadFloor, readLinuxDoReplyTarget } from './topic';
 import { linuxDoAccountRecheckError, LINUXDO_BASE_URL } from './protocol';
 import { fetchLinuxDoCurrentUser } from './account';
 import { getLinuxDoCsrfToken, runLinuxDoAction } from './actionClient';

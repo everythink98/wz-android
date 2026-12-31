@@ -30,11 +30,13 @@ function Build-StaticLibraries {
     $output = "$BuildRoot/$abi/${Name}obj"
     [void][System.IO.Directory]::CreateDirectory($output)
     $log = "$output/build.log"
+    Write-Host "$abi configuring $($Targets -join ', ')"
     $temp = $env:TEMP
     $tmp = $env:TMP
     try {
         $env:TEMP = $env:TMP = $output
         & "$bin/cmake.exe" -S $source -B $output @common "-DANDROID_ABI=$abi" @Options *> $log
+        Write-Host "$abi building $($Targets -join ', ')"
         & "$bin/ninja.exe" -C $output -j $Jobs @Targets *>> $log
     } catch {
         throw "Build failed for $abi/${Name}obj. See $log. $_"

@@ -123,13 +123,19 @@ Wi-Fi 无 VPN 下，在同一测试 APK 的合成服务上依次跑隧道、网�
 
 可先在仓库根目录运行 `go test dev/webview-gateway-proof/server.go dev/webview-gateway-proof/server_test.go` 和 `node --test tests/tooling/webview-gateway.test.mjs`，离线核对请求归属。合成 POST 用查询参数 `n` 标识发起页面，307 和子框架沿用同一编号。接收端在 `hit` 首列编号中记录写入归属，末列另记收完正文时的活动场景。两个编号必须一致，并且该场景尚未结束。检查器拒绝预期之外的写入。主动取消的 `/abort` 可以在收件前取消或只收到一次。旧格式缺少收件时的场景编号，须重新构建验证包和接收端后复验。
 
-1. 按[安装实例证书验证](../certificate-trust-proof/README.md)检查两台设备。验证包只读安装身份和公钥摘要，不清除已有应用数据。
-2. 在仓库 `.codex-tmp` 下新建空目录。使用 Go 1.27.5 编译 `dev/webview-gateway-proof/server.go`，在该目录运行 `peer.exe`，将标准错误保存为本地文件。等到出现 `ready`。
-3. 在仓库根目录用 `pwsh -File modules/forum-platform/transport/prepare.ps1` 校验[正式依赖锁](../../modules/forum-platform/android/transport-lock.json)指定的本地 AAR 与 POM，再执行 `node dev/webview-gateway-proof/build.mjs <目录> --route-d`。每次重建使用独立目录和同一次测试服务生成的公开证书。验证包只替换 `:forum-platform` 的源码目录，沿用正式模块的依赖和校验。测试服务的第三份证书只用于错误签发方反例，不进入信任库。
+**主机编译**。按[证书验证的主机步骤](../certificate-trust-proof/README.md#主机检查与构建)，在仓库根目录用 `pwsh -File modules/forum-platform/transport/prepare.ps1` 校验本地 AAR 和 POM，再构建证书验证包。复验 Android CI 的网关编译时，运行 `node dev/webview-gateway-proof/build.mjs .codex-tmp/ci-gateway-proof --route-d --compile-only`。每次使用新目录。此命令只编译受控包的原生模块，无需启动测试服务，不生成网关 APK。
 
-   受控构建用 `files.peer.test` 模拟挑战服务。[ProbeSockets](./ProbeSockets.kt) 只把来自五个合成域名、唯一解析地址为 `93.90.80.2`、目标端口为 443 的 Yuetan 请求映射到 `127.0.0.1:19443`。原始 TLS 主机名和 ECH 配置保持不变。AAR 使用实际端口生成 HTTP 请求的目标地址。接收端仅当域名与 TLS 主机名一致时接受 `:19443` 后缀，并按原域名记录。浏览器隧道仍可使用未带端口的测试域名。
-4. 建立 `adb -s <设备> reverse --no-rebind tcp:19443 tcp:19443`。检查构建记录、签名和包名，使用 `install -r` 安装 `gateway/probe.apk`。核对安装前后身份和 APK 摘要后，启动 `com.wz.reader.gatewayprobe.dual/com.wz.reader.MainActivity`。一次只运行一台。结束后移除本轮反向转发并停止测试服务。
-5. 对从首条 `mark` 到 `mark 0  done` 的完整单轮输出运行 `node tests/live/webview-gateway.mjs <单轮输出> --route-d`。当前 31 个场景包括首次握手无响应、文件上传、取消、多次重定向、HTTP/2 流式上传、并发双页、HTTP/1.1 与 HTTP/2 分段读取、同源 307、验证服务例外、同域名的未受信证书、ECH 拒绝、受信任拒绝后的回退和丢失回执。旧记录缺少独立回退场景和 DoH 失败状态码，需同时更新接收端与验证包。
+**双设备验收**。使用同一份证书验证包和同一份受控包。
+
+1. 在仓库 `.codex-tmp` 下新建空目录。使用 Go 1.27.5 编译 `dev/webview-gateway-proof/server.go`，在该目录运行 `peer.exe`，将标准错误保存为本地文件。等到出现 `ready`。
+2. 在仓库根目录执行 `node dev/webview-gateway-proof/build.mjs <目录> --route-d`。每次重建使用独立目录和同一次测试服务生成的公开证书。验证包只替换 `:forum-platform` 的源码目录，沿用正式模块的[依赖锁](../../modules/forum-platform/android/transport-lock.json)和校验。测试服务的第三份证书只用于错误签发方反例，不进入信任库。
+
+   受控构建用 `files.peer.test` 模拟挑战服务。[ProbeSockets](./ProbeSockets.kt) 只把五个合成域名下唯一解析地址为 `93.90.80.2`、目标端口为 443 的 Yuetan 请求映射到 `127.0.0.1:19443`。[YuetanExchange](../../modules/forum-platform/android/src/main/java/com/wz/reader/network/YuetanExchange.kt) 仍按正式逻辑构造 `Transport.Request`，保留 TLS 主机名、ECH 配置和超时参数。AAR 使用实际端口生成 HTTP 请求的目标地址。接收端仅当域名与 TLS 主机名一致时接受 `:19443` 后缀，并按原域名记录。浏览器隧道仍可使用未带端口的测试域名。
+3. 检查构建记录、签名和包名。在两台设备上用 `install -r` 安装同一份 `gateway/probe.apk`，核对安装前后的 UID、首次安装时间和 APK 摘要，不清除已有数据。按[双设备验收](../certificate-trust-proof/README.md#双设备验收)运行 `--foreign`，检查证书验证包与受控包的身份隔离。
+4. 一次只测一台设备。建立 `adb -s <设备> reverse --no-rebind tcp:19443 tcp:19443`，启动 `com.wz.reader.gatewayprobe.dual/com.wz.reader.MainActivity`。每轮结束后移除本轮反向转发。两台设备都完成后停止测试服务。
+5. 对每台设备从首条 `mark` 到 `mark 0  done` 的完整单轮输出运行 `node tests/live/webview-gateway.mjs <单轮输出> --route-d`。当前 31 个场景包括首次握手无响应、文件上传、取消、多次重定向、HTTP/2 流式上传、并发双页、HTTP/1.1 与 HTTP/2 分段读取、同源 307、验证服务例外、同域名的未受信证书、ECH 拒绝、受信任拒绝后的回退和丢失回执。旧记录缺少独立回退场景和 DoH 失败状态码，需同时更新接收端与验证包。
+
+[DoH 服务对照](#如何比较-doh-服务)和[四站只读复测](#怎样复测真实站点)按需单独构建，启动后会访问真实站点。两种只读包与 `--route-d` 的包名相同，覆盖安装后不能用于 `--foreign`。上述受控验收不会启动这两项对照。
 
 回退使用上一个已验证版本的完整构建，按版本发布流程交付。当前代码只保留一种 DoH 网关。禁止在同一请求上失败后改走隧道。升级 Android WebView 或 OkHttp 时应重跑上述检查，尤其是主机名校验与 HTTP/2 帧处理。应用使用固定版本 OkHttp 的内部 HTTP/2 接口，调用集中在 [GatewayHttp2](../../modules/forum-platform/android/src/main/java/com/wz/reader/network/GatewayHttp2.java)。
 
@@ -170,7 +176,7 @@ Wi-Fi 无 VPN 下，在同一测试 APK 的合成服务上依次跑隧道、网�
 
 1. 在 `.codex-tmp` 下创建全新的目录。使用 `node dev/webview-gateway-proof/build.mjs <目录> --sites` 构建独立 arm64-v8a 验证包。每包每站只发送一次，遇到站点验证或限流时停止。它沿用 `com.wz.reader.gatewayprobe.dual` 的安装身份，只引用平台默认信任库，不带测试签发方、测试网络映射或登录回调。与 `--route-d` 分开构建和运行。正式 AAR 没有强制 HTTP/1.1 的选项，旧的 `--sites-h1` 会直接报错。受控构建的 `-http1` 场景仍可由本机接收端限制协议。
 2. 核对包名、签名、安装记录和构建指纹。真机保持 Wi-Fi，关闭 VPN，使用 `install -r` 覆盖独立包。再次核对 APK 摘要、UID 与首次安装时间。启动独立包，不改日常包的设置或账号。若不是 Wi-Fi，启动页只报告网络类型，不访问站点。
-3. [只读入口](./sites.tsx)从站点目录取公开首页，调用实际的线路选择函数。验证包构建时从相同目录生成固定允许访问的主机集合。[原生读取](./ReadOnlySites.kt)只发无 Cookie 的 HTTPS GET，禁用重定向。界面显示协商协议、状态、是否读到正文以及是否收到验证挑战标识。ECH 另按同进程的握手结果核对，不能仅凭 HTTP 200 推断。出现挑战或限流时停止该站后续尝试，不自动点选或换线路重发。
+3. [只读入口](./sites.tsx)调用正式的线路选择函数，把站点目录中的 `info.baseUrl` 交给[原生读取](./ReadOnlySites.kt)。原生端只接受与 [forumSites](../../modules/forum-platform/android/src/main/java/com/wz/reader/network/ForumNetworkSites.kt) 登记的主站来源完全匹配的地址，只发无 Cookie 的 HTTPS GET，禁用重定向。界面显示协商协议、状态、是否读到正文以及是否收到验证挑战标识。ECH 另按同进程的握手结果核对，不能仅凭 HTTP 200 推断。出现挑战或限流时停止该站后续尝试，不自动点选或换线路重发。
 
 ### HTTP/1.1 的客户端边界
 

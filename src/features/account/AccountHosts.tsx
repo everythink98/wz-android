@@ -6,7 +6,7 @@ import {
   type AccountVerificationPageProps,
   type VerificationBrowser
 } from './components/AccountVerificationPage';
-import { memo, useCallback, type RefObject } from 'react';
+import { memo, useCallback, type ComponentProps, type RefObject } from 'react';
 import type { WebView } from 'react-native-webview';
 import type { LoginNavigationHandlers } from '@/domain/session/loginNavigation';
 import type { Stage2ResultMessage } from './customLoginScripts';
@@ -26,8 +26,6 @@ import type { useLoginClearCommands } from './useLoginClearCommands';
 import type { useAccountCredentialController } from './useAccountCredentialController';
 import type { useAccountStatusController } from './useAccountStatusController';
 import type { CustomLoginController } from './useCustomLoginController';
-import type { useNodeImageAuthController } from './useNodeImageAuthController';
-import type { useLinuxDoCreditAuthController } from './useLinuxDoCreditAuthController';
 import type { useStoreAccess } from './useStoreAccess';
 import type { useSessionController } from './useSessionController';
 import type { useVerificationController } from './useVerificationController';
@@ -50,11 +48,9 @@ type AccountHostsView = {
   commitLinuxDoWebViewUserAgent?: (value: string) => void;
   commitNodeSeekWebViewUserAgent?: (value: string) => void;
   loadingLinuxDoPage: boolean;
-  loadingLoginPage: boolean;
   mountLinuxDoWebView: boolean;
   nodeSeekBrowserWebViewRef: RefObject<WebView | null>;
   nodeSeekWebViewUserAgent: string;
-  setLoadingLoginPage: (value: boolean) => void;
   showLinuxDoPanel: boolean;
   showLoginPanel: boolean;
   webViewRef: RefObject<WebView | null>;
@@ -70,7 +66,8 @@ export type AccountHostsProps = {
   loginClear: ReturnType<typeof useLoginClearCommands>;
   blockedMessage: string;
   encryptedDns?: boolean;
-  credentials: ReturnType<typeof useAccountCredentialController>;
+  credentials: ComponentProps<typeof UnifiedLoginModal>['credentials'] &
+    Pick<ReturnType<typeof useAccountCredentialController>, 'credentialFillAttempt' | 'credentialSummaries'>;
   openWebLogin: (site: 'linuxdo' | 'nodeseek', fill: boolean) => void;
   customLogin?: CustomLoginController;
   verificationPage?: AccountVerificationPageProps;
@@ -80,8 +77,8 @@ export type AccountHostsProps = {
     canSubmit: () => boolean | 'already-sent';
   }[];
   loginNavigation: LoginNavigationHandlers;
-  nodeImage: ReturnType<typeof useNodeImageAuthController>;
-  linuxDoCredit: ReturnType<typeof useLinuxDoCreditAuthController>;
+  nodeImagePanel: ComponentProps<typeof NodeImageAuthModal>['panel'];
+  linuxDoCreditPanel: ComponentProps<typeof LinuxDoCreditAuthModal>['panel'];
   storePanel?: ReturnType<typeof useStoreAccess>['panel'];
   session: ReturnType<typeof useSessionController>;
   status: ReturnType<typeof useAccountStatusController>;
@@ -101,9 +98,9 @@ export function AccountHosts({
   verificationPage,
   logouts,
   loginNavigation,
-  linuxDoCredit,
+  linuxDoCreditPanel,
   storePanel,
-  nodeImage,
+  nodeImagePanel,
   session,
   status,
   verification,
@@ -141,6 +138,18 @@ export function AccountHosts({
   const handleRequestNodeSeekCredentialFill = useCallback(() => openWebLogin('nodeseek', true), [openWebLogin]);
 
   const browserMessages = useHiddenBrowserFetchController(session);
+
+  const loginFormProps = (site: 'linuxdo' | 'nodeseek') => {
+    const attempt = credentials.credentialFillAttempt;
+    const loginFormMode = attempt?.site === site;
+    return {
+      credentialAttempt: loginFormMode ? attempt.attempt : 0,
+      credentialFillPending: credentials.pendingCredentialFillSite === site,
+      credentialSaved: credentials.credentialSummaries[site].hasCredential,
+      loginFormMode,
+      onLoginFormMessage: credentials.handleCredentialLoginFormMessage
+    };
+  };
 
   const verificationBrowser = (target?: string): VerificationBrowser => ({
     encryptedDns,
@@ -196,8 +205,8 @@ export function AccountHosts({
         />
       ))}
       <MemoizedLinuxDoCreditAuthModal
-        key={linuxDoCredit.panel.generation}
-        panel={linuxDoCredit.panel}
+        key={linuxDoCreditPanel.generation}
+        panel={linuxDoCreditPanel}
         styles={styles}
         webViewBlockMessage={linuxDoBlock}
       />
@@ -229,12 +238,7 @@ export function AccountHosts({
         inlineRecovery={view.inlineRecovery}
         onRetryRecovery={verification.retryLinuxDoRecovery}
         checking={verification.checking}
-        credentialAttempt={
-          credentials.credentialFillAttempt?.site === 'linuxdo' ? credentials.credentialFillAttempt.attempt : 0
-        }
-        credentialFillPending={credentials.pendingCredentialFillSite === 'linuxdo'}
-        credentialSaved={credentials.credentialSummaries.linuxdo.hasCredential}
-        loginFormMode={credentials.credentialLoginSite === 'linuxdo'}
+        {...loginFormProps('linuxdo')}
         linuxDoSession={accountSessionViewModels.linuxdo}
         linuxDoWebViewError={view.linuxDoWebViewError}
         linuxDoWebViewKey={view.linuxDoWebViewKey}
@@ -249,7 +253,6 @@ export function AccountHosts({
         handleLinuxDoNavigation={loginNavigation.linuxdo}
         onHandleLinuxDoMessage={verification.handleLinuxDoMessage}
         onLoginFormDocumentRetired={handleLinuxDoLoginFormDocumentRetired}
-        onLoginFormMessage={credentials.handleCredentialLoginFormMessage}
         onRequestCredentialFill={handleRequestLinuxDoCredentialFill}
         onResetLinuxDoWebView={verification.resetLinuxDoWebView}
         onSetLinuxDoWebViewError={verification.setLinuxDoWebViewErrorForSession}
@@ -258,7 +261,7 @@ export function AccountHosts({
       />
       <MemoizedNodeImageAuthModal
         userAgent={view.nodeSeekWebViewUserAgent}
-        panel={nodeImage.panel}
+        panel={nodeImagePanel}
         styles={styles}
         webViewBlockMessage={nodeSeekBlock}
         onNavigation={loginNavigation.nodeimage}
@@ -267,13 +270,7 @@ export function AccountHosts({
         userAgent={view.nodeSeekWebViewUserAgent}
         recoveryPending={view.hasPendingNodeSeekRecovery}
         checking={view.nodeSeekChecking}
-        credentialAttempt={
-          credentials.credentialFillAttempt?.site === 'nodeseek' ? credentials.credentialFillAttempt.attempt : 0
-        }
-        credentialFillPending={credentials.pendingCredentialFillSite === 'nodeseek'}
-        credentialSaved={credentials.credentialSummaries.nodeseek.hasCredential}
-        loginFormMode={credentials.credentialLoginSite === 'nodeseek'}
-        loading={view.loadingLoginPage}
+        {...loginFormProps('nodeseek')}
         session={accountSessionViewModels.nodeseek}
         styles={styles}
         visible={view.showLoginPanel && !customLoginNodeSeekActive}
@@ -284,10 +281,8 @@ export function AccountHosts({
         onClose={handleCloseNodeSeekLogin}
         onHandleMessage={nodeSeekLogin.handleLoginMessage}
         onLoginFormDocumentRetired={handleNodeSeekLoginFormDocumentRetired}
-        onLoginFormMessage={credentials.handleCredentialLoginFormMessage}
         onNavigation={loginNavigation.nodeseek}
         onRequestCredentialFill={handleRequestNodeSeekCredentialFill}
-        onSetLoading={view.setLoadingLoginPage}
         onWebViewState={nodeSeekLogin.recordNodeSeekLoginWebViewState}
       />
     </ManagedWebViewSession.Provider>

@@ -2,7 +2,7 @@ import { elementText, hasRenderableHtmlContent, parseHtml, toIsoString } from '@
 import { isRecord } from '@/domain/shared/record';
 import { parseForumUserLink } from '@/domain/forum/links';
 import {
-  NOTIFICATION_DELIVERY_ROW_LIMIT,
+  NOTIFICATION_RECEIPT_LIMIT,
   notificationPageError,
   notificationPageQuality
 } from '@/domain/notifications/notificationQuality';
@@ -74,12 +74,14 @@ function senderProfileId(href: string) {
   return id && Number.isSafeInteger(Number(id)) && Number(id) > 0 ? id : undefined;
 }
 
+type DeliveryWindow = { seen: Set<string>; rows: NotificationDeliveryRow[] };
+
 function parsePage(
   root: ReturnType<typeof parseHtml>,
   requestedPage: number,
   unreadOnly: boolean,
   categoryId: string,
-  deliveryRowLimit: number
+  delivery?: DeliveryWindow
 ) {
   const marker = elementText(root.querySelector('.showpage')).match(/(\d+)\s*\/\s*(\d+)\s*页/);
   const current = Number(marker?.[1]) || requestedPage;
@@ -91,14 +93,16 @@ function parsePage(
   const rows = root.querySelectorAll('.msglist-rows .msglist-row');
   const explicitEmpty = Boolean(root.querySelector('.msglist-page .msglist-empty'));
   let filteredCount = 0;
-  const deliveryRows: NotificationDeliveryRow[] = [];
   const items = rows.flatMap((row) => {
     const id = messageId(row.getAttribute('href') || '');
     if (!id) return [];
     const unread = /(?:^|\s)is-unread(?:\s|$)/.test(row.getAttribute('class') || '');
-    const filtered = unreadOnly && !unread;
-    if (filtered) filteredCount += 1;
-    if (filtered && deliveryRows.length >= deliveryRowLimit) return [];
+    const capture = delivery && delivery.rows.length < NOTIFICATION_RECEIPT_LIMIT && !delivery.seen.has(id);
+    if (capture) delivery.seen.add(id);
+    if (unreadOnly && !unread) {
+      filteredCount += 1;
+      return [];
+    }
     const time = row.querySelector('.msglist-time');
     const displayTime = time?.getAttribute('title') || elementText(time);
     const actor = elementText(row.querySelector('.msglist-from')) || '妖火用户';
@@ -106,10 +110,9 @@ function parsePage(
     const actorId = senderId && Number.isSafeInteger(Number(senderId)) && Number(senderId) > 0 ? senderId : undefined;
     const kind = actor === '系统' && !actorId ? 'system' : 'private-message';
     const createdAt = toIsoString(displayTime, '+08:00') || null;
-    if (deliveryRows.length < deliveryRowLimit) {
-      deliveryRows.push({ source: 'yaohuo', id, kind, unread, createdAt, actor: { name: actor } });
+    if (capture && kind === 'private-message') {
+      delivery.rows.push({ source: 'yaohuo', id, kind, unread, createdAt, actor: { name: actor } });
     }
-    if (filtered) return [];
     const title = elementText(row.querySelector('.msglist-text')) || '站内消息';
     return [
       {
@@ -140,7 +143,6 @@ function parsePage(
       items,
       cursor: hasMore ? String(current + 1) : null,
       hasMore,
-      ...(deliveryRowLimit ? { deliveryRows } : {}),
       quality: notificationPageQuality(rows.length, validCount)
     },
     {
@@ -531,7 +533,7 @@ async function readListPage(
   page: number,
   unreadOnly = false,
   categoryId = 'all',
-  deliveryRowLimit = 0
+  delivery?: DeliveryWindow
 ) {
   if (!yaohuoNotificationCategories.some((category) => category.id === categoryId)) {
     throw new Error('妖火消息分类不正确');
@@ -544,7 +546,7 @@ async function readListPage(
     signal: options.signal,
     timeoutMs: options.timeoutMs
   });
-  return parsePage(root, page, unreadOnly, categoryId, deliveryRowLimit);
+  return parsePage(root, page, unreadOnly, categoryId, delivery);
 }
 
 export const yaohuoNotificationAdapter = {
@@ -558,22 +560,27 @@ export const yaohuoNotificationAdapter = {
   },
 
   async readUnreadSnapshot(options: NotificationSnapshotOptions) {
-    const deliveryRows: NotificationDeliveryRow[] | undefined = options.includeDeliveryRows ? [] : undefined;
+    const delivery: DeliveryWindow | undefined = options.includeDeliveryRows
+      ? { seen: new Set(), rows: [] }
+      : undefined;
     const pages: NotificationPage[] = [];
     const ids = new Set<string>();
     let unreadRows = 0;
     let cursor = 1;
     for (;;) {
-      const remainingRows = deliveryRows ? NOTIFICATION_DELIVERY_ROW_LIMIT - deliveryRows.length : 0;
-      const page = await readListPage(options, cursor, true, 'all', remainingRows);
+      const page = await readListPage(options, cursor, true, 'all', delivery);
       const qualityError = notificationPageError(page.quality);
       if (qualityError) throw qualityError;
       // The scan cap counts returned rows, even when two pages contain the same message ID.
       unreadRows += page.items.length;
       pages.push(page);
       for (const item of page.items) ids.add(item.id);
-      if (page.deliveryRows) deliveryRows?.push(...page.deliveryRows);
-      if (!page.hasMore || unreadRows >= maxUnreadRows || pages.length >= maxUnreadScanPages) break;
+      if (
+        !page.hasMore ||
+        unreadRows >= (delivery ? NOTIFICATION_RECEIPT_LIMIT : maxUnreadRows) ||
+        pages.length >= maxUnreadScanPages
+      )
+        break;
       cursor++;
     }
     const capped = pages.at(-1)?.hasMore || unreadRows > maxUnreadRows;
@@ -582,7 +589,7 @@ export const yaohuoNotificationAdapter = {
       {
         ...(capped ? { hasUnread: true as const } : { total: ids.size }),
         checkedAt: new Date().toISOString(),
-        ...(deliveryRows ? { deliveryRows } : {})
+        ...(delivery ? { deliveryRows: delivery.rows } : {})
       },
       'yaohuo-notifications',
       pages

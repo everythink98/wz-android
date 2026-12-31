@@ -1532,8 +1532,28 @@ describe('Composer editor runtime codec', () => {
     expect(host.querySelector('.editor-pane img')?.getAttribute('src')).toBe(url);
   });
 
+  it('captures the selected poll before the keyboard handoff and starts a fresh form on reactivation', async () => {
+    const poll = publicNodeSeekPoll();
+    const { host, command, respondTo, requestsFor, toolbarAction, readDraft } = await mountPoll(
+      'rich',
+      poll,
+      nodeSeekPendingPollToken(poll.localId) + '\n\n正文'
+    );
+    const { editor } = editorDocument(host);
+    await act(async () => editor.commands.setNodeSelection(0));
+    await command({ name: 'toolbar-action', documentEpoch: 0, action: 'poll' });
+    await act(async () => editor.commands.setTextSelection(editor.state.doc.content.size - 1));
+    await respondTo(requestsFor('prepare-panel')[0]);
+    const title = () => host.querySelector<HTMLInputElement>('input[aria-label="投票标题"]')!;
+    expect(title().value).toBe(poll.title);
+    await act(async () => setInputValue(title(), '暂未保存'));
+    await toolbarAction('poll');
+    expect(title().value).toBe('');
+    expect((await readDraft('reactivated')).pendingNodeSeekPolls).toEqual([poll]);
+  });
+
   it('updates the receive tool for the current member and ignores a stale document message', async () => {
-    const { host, posted, send, toolbarAction } = await mountSource('账号切换时保留', {
+    const { host, posted, send, toolbarAction, readDraft } = await mountSource('账号切换时保留', {
       site: 'nodeseek',
       documentEpoch: 7,
       nodeSeekMemberId: '42'
@@ -1552,6 +1572,14 @@ describe('Composer editor runtime codec', () => {
     expect(members()).toContain('账号待确认');
     await send(snapshotMessage('member-change'));
     expect(posted().findLast((entry) => entry.type === 'SNAPSHOT')?.payload.snapshot.markdown).toBe('账号切换时保留');
+    const save = host.querySelector<HTMLButtonElement>('[aria-label="Stardust 收款卡片"] .primary')!;
+    await act(async () => save.click());
+    expect(host.textContent).toContain('当前 NodeSeek 账号尚未确认');
+    await act(async () => {
+      dispatchHostMessage({ type: 'SET_NODESEEK_MEMBER', payload: { documentEpoch: 7, memberId: '126' } });
+      save.click();
+    });
+    expect((await readDraft('confirmed-member')).markdown).toContain('nsapp://stardust-receive?member_id=126&');
   });
 
   it('preserves nested task items and checked states in editable Markdown', async () => {
@@ -4420,7 +4448,7 @@ describe('Composer editor runtime codec', () => {
     expect(document.activeElement).toBe(editable);
   });
 
-  it('preserves the recipient and edited Ref in a NodeSeek payment card', async () => {
+  it('preserves the recipient and all edited fields when reopening a NodeSeek payment card', async () => {
     const { host, readDraft, toolbarAction } = await mountRuntime({ site: 'nodeseek' });
     const originalURL = URL;
     vi.stubGlobal(
@@ -4430,17 +4458,27 @@ describe('Composer editor runtime codec', () => {
       })
     );
     await toolbarAction('stardust');
-    const stardustRef = () =>
-      [...host.querySelectorAll('[aria-label="Stardust 收款卡片"] label')]
-        .find((label) => label.textContent?.includes('Ref ID'))!
-        .querySelector<HTMLInputElement>('input')!;
-    const refInput = stardustRef();
-    expect(refInput.value).toMatch(/^\d+$/);
-    await act(async () => setInputValue(refInput!, '123456'));
+    const field = (name: string) =>
+      [...findDialog(host, 'Stardust 收款卡片')!.querySelectorAll('label')]
+        .find((label) => label.textContent.trim() === name)!
+        .querySelector('input')!;
+    expect(field('Ref ID').value).toMatch(/^\d+$/);
+    await act(async () => {
+      setInputValue(field('数额'), '17');
+      setInputValue(field('备注'), 'Book club');
+      field('一次性付款').click();
+      setInputValue(field('Ref ID'), '123456');
+    });
     await clickButton(host, '[aria-label="Stardust 收款卡片"] .primary');
     vi.stubGlobal('URL', originalURL);
     const stardustCard = host.querySelector<HTMLElement>('[data-composer-node="nodeseek-stardust"]');
-    expectIncludes(stardustCard?.textContent, '1 Stardust 收款卡片', '收款人 #54874 · Ref 123456');
+    expectIncludes(
+      stardustCard?.textContent,
+      '17 Stardust 收款卡片',
+      '收款人 #54874 · Ref 123456',
+      'Book club',
+      '一次性付款'
+    );
     const elementFromPoint = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
     Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => stardustCard });
     try {
@@ -4457,11 +4495,15 @@ describe('Composer editor runtime codec', () => {
       else Reflect.deleteProperty(document, 'elementFromPoint');
     }
     await toolbarAction('stardust');
-    expect(stardustRef().value).toBe('123456');
+    expect(field('收款人').value).toBe('54874');
+    expect(field('数额').value).toBe('17');
+    expect(field('备注').value).toBe('Book club');
+    expect(field('一次性付款').checked).toBe(true);
+    expect(field('Ref ID').value).toBe('123456');
     await clickButton(host, '[aria-label="Stardust 收款卡片"] button[aria-label="关闭"]');
     const snapshot = await readDraft('node-capabilities', 'SNAPSHOT');
     expect(snapshot.markdown).toContain(
-      'nsapp://stardust-receive?member_id=54874&ref_id=123456&description=Pay+with+Stardust&diff=1&onetime=false'
+      'nsapp://stardust-receive?member_id=54874&ref_id=123456&description=Book+club&diff=17&onetime=true'
     );
   });
 

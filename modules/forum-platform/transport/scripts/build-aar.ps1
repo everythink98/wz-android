@@ -49,6 +49,7 @@ function Confirm-NativeLibrary([string]$File, [string]$Abi) {
 }
 
 function Build-ProductionLibrary([string]$Abi) {
+    Write-Host "$Abi building production JNI library"
     $native = "$BuildRoot/production-$Abi"
     [void][IO.Directory]::CreateDirectory($native)
     # Boost and the C++ runtime have visible RTTI even with -fvisibility=hidden.
@@ -108,6 +109,7 @@ try {
     [void][IO.Directory]::CreateDirectory($prepared)
     $env:TMP = $env:TEMP = $prepared
     foreach ($abi in $abis) { Build-ProductionLibrary $abi }
+    Write-Host "Compiling Java, checking R8 rules and packaging $artifact"
     [void][IO.Directory]::CreateDirectory($output)
     Build-JavaClasses
     Copy-Item -LiteralPath "$project/android/consumer-rules.pro" -Destination "$bundle/proguard.txt"

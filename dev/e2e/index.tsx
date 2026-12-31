@@ -11,12 +11,23 @@ import { DownloadPreview } from './DownloadPreview';
 import { PrivateConversation } from './PrivateConversation';
 import { UploadEdit } from './UploadEdit';
 import { AudioSwitch } from './AudioSwitch';
+import { ImagePreview } from './ImagePreview';
 import App from '../../App';
 
 function OfflineReader() {
   const [mode, setMode] = useState<
-    'guest' | 'gallery' | 'conversation' | 'new-topics' | 'ns-floors' | 'download' | 'rich' | 'source' | 'audio'
+    | 'guest'
+    | 'gallery'
+    | 'conversation'
+    | 'new-topics'
+    | 'ns-floors'
+    | 'download'
+    | 'rich'
+    | 'source'
+    | 'audio'
+    | 'preview'
   >();
+  if (mode === 'preview') return <ImagePreview />;
   if (mode === 'audio') return <AudioSwitch />;
   if (mode === 'rich' || mode === 'source') return <UploadEdit mode={mode} onClose={() => setMode(undefined)} />;
   if (mode === 'download') return <DownloadPreview />;
@@ -37,7 +48,10 @@ function OfflineReader() {
       <Button title="更新预览" onPress={() => setMode('download')} />
       <Button title="私信与主题" onPress={() => setMode('conversation')} />
       <Button title="视觉画廊" onPress={() => setMode('gallery')} />
-      <Button title="音轨切换" onPress={() => setMode('audio')} />
+      <View style={{ flexDirection: 'row', justifyContent: 'space-evenly' }}>
+        <Button title="音轨切换" onPress={() => setMode('audio')} />
+        <Button title="图片预览" onPress={() => setMode('preview')} />
+      </View>
       <View style={{ flexDirection: 'row', justifyContent: 'space-evenly' }}>
         <Button title="插图富文本" onPress={() => setMode('rich')} />
         <Button title="插图源码" onPress={() => setMode('source')} />

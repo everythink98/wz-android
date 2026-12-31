@@ -12,9 +12,9 @@ import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.os.Looper
 import android.view.LayoutInflater
+import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
-import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.media3.common.MediaItem
@@ -22,14 +22,17 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.VideoSize
+import androidx.media3.ui.PlayerView
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.ModulesProvider
 import expo.modules.kotlin.modules.Module
 import expo.modules.video.FullscreenPlayerActivity
+import expo.modules.video.PlayerViewLayouts
 import expo.modules.video.VideoView
 import expo.modules.video.listeners.VideoManagerListener
 import expo.modules.video.managers.VideoManager
 import expo.modules.video.player.VideoPlayer
+import expo.modules.video.records.ButtonOptions
 import java.lang.ref.WeakReference
 import java.time.Duration
 import java.util.UUID
@@ -38,6 +41,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -52,14 +56,37 @@ import org.robolectric.annotation.LooperMode
 @LooperMode(LooperMode.Mode.PAUSED)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class FullscreenPlayerActivityEarlyExitTest {
+  @Before
+  fun registerNativePackage() {
+    ForumPlatformPackage()
+  }
+
+  @Test
+  fun inlineControlsFollowButtonOptionsOnBothVideoSurfaces() {
+    for (texture in listOf(false, true)) {
+      val host = Robolectric.buildActivity(Activity::class.java).setup().get()
+      withVideoView(host, useTextureView = texture) { view, _ ->
+        val player = view.playerView
+        assertTrue(if (texture) player.videoSurfaceView is TextureView else player.videoSurfaceView is SurfaceView)
+        val controls = requireNotNull(player.findViewById<View>(com.wz.reader.platform.R.id.wz_video_actions))
+        val progress = requireNotNull(player.findViewById<View>(androidx.media3.ui.R.id.exo_progress))
+        for (visible in listOf(false, true)) {
+          view.buttonOptions = ButtonOptions(showBottomBar = visible)
+          val expected = if (visible) View.VISIBLE else View.GONE
+          assertEquals(expected, controls.visibility)
+          assertEquals(expected, progress.visibility)
+        }
+      }
+    }
+  }
+
   @Test
   fun fullscreenShowsTheNativeBufferingSpinnerOnlyWhileTryingToPlay() {
     val context = RuntimeEnvironment.getApplication()
     val screen = LayoutInflater.from(context)
-      .inflate(expo.modules.video.R.layout.fullscreen_player_activity, null)
-    val target = screen.findViewById<ViewGroup>(expo.modules.video.R.id.player_view)
-    val bufferingId = context.resources.getIdentifier("exo_buffering", "id", context.packageName)
-    val spinner = requireNotNull(target.findViewById<View>(bufferingId))
+      .inflate(PlayerViewLayouts.current.fullscreen, null)
+    val target = screen.findViewById<PlayerView>(expo.modules.video.R.id.player_view)
+    val spinner = requireNotNull(target.findViewById<View>(androidx.media3.ui.R.id.exo_buffering))
     val player = object : SimpleBasePlayer(Looper.getMainLooper()) {
       private var playbackState = Player.STATE_BUFFERING
       private var playWhenReady = true
@@ -76,8 +103,7 @@ class FullscreenPlayerActivityEarlyExitTest {
         invalidateState()
       }
     }
-    val setPlayer = target.javaClass.getMethod("setPlayer", Player::class.java)
-    setPlayer.invoke(target, player)
+    target.player = player
     try {
       assertEquals(View.VISIBLE, spinner.visibility)
       player.update(Player.STATE_BUFFERING, false)
@@ -85,7 +111,7 @@ class FullscreenPlayerActivityEarlyExitTest {
       player.update(Player.STATE_READY, true)
       assertEquals(View.GONE, spinner.visibility)
     } finally {
-      setPlayer.invoke(target, null)
+      target.player = null
     }
   }
 
@@ -166,7 +192,7 @@ class FullscreenPlayerActivityEarlyExitTest {
       val root = FrameLayout(host)
       host.setContentView(root)
       root.addView(view)
-      val inline = requireNotNull(view.findViewById<ViewGroup>(expo.modules.video.R.id.texture_player_view))
+      val inline = view.playerView
       val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
       // A previous paused return can still be covering the inline texture.
       val image = showPreview(inline, bitmap)
@@ -183,7 +209,7 @@ class FullscreenPlayerActivityEarlyExitTest {
       try {
         val activity = controller.create().get()
         assertFalse(activity.isFinishing)
-        val target = activity.findViewById<ViewGroup>(expo.modules.video.R.id.player_view)
+        val target = activity.findViewById<PlayerView>(expo.modules.video.R.id.player_view)
         val overlay = overlayOf(target)
         if (hideBeforeClaim) {
           assertEquals("Fullscreen must not resurrect a hidden source", 0, overlay.childCount)
@@ -205,11 +231,9 @@ class FullscreenPlayerActivityEarlyExitTest {
   fun losingTheFullscreenTextureDuringScaledReadbackStillRestoresTheInlinePlayer() {
     val controller = Robolectric.buildActivity(Activity::class.java).setup()
     val host = controller.get()
-    val inline = host.layoutInflater.inflate(expo.modules.video.R.layout.texture_player_view, null) as ViewGroup
-    val fullscreen = host.layoutInflater.inflate(expo.modules.video.R.layout.texture_player_view, null) as ViewGroup
-    val type = Class.forName("androidx.media3.ui.PlayerView")
-    val bind = type.getMethod("setPlayer", Player::class.java)
-    val boundPlayer = type.getMethod("getPlayer")
+    val inline = host.layoutInflater.inflate(PlayerViewLayouts.current.texture, null) as PlayerView
+    val fullscreen = host.layoutInflater.inflate(PlayerViewLayouts.current.fullscreen, null)
+      .findViewById<PlayerView>(expo.modules.video.R.id.player_view)
     val video = object : SimpleBasePlayer(Looper.getMainLooper()) {
       override fun getState(): State = State.Builder()
         .setPlaylist(listOf(MediaItemData.Builder("paused").build()))
@@ -229,19 +253,18 @@ class FullscreenPlayerActivityEarlyExitTest {
     }
     try {
       host.setContentView(inline)
-      (type.getMethod("getVideoSurfaceView").invoke(inline) as TextureView).layout(0, 0, 160, 90)
+      (inline.videoSurfaceView as TextureView).layout(0, 0, 160, 90)
       lost.layout(0, 0, 320, 180)
-      bind.invoke(fullscreen, video)
-      type.getDeclaredField("surfaceView").apply { isAccessible = true }.set(fullscreen, lost)
-      Class.forName("expo.modules.video.FullscreenPlayerActivityKt")
-        .getMethod("restoreInlinePlayerFrom", type, type, Player::class.java)
+      fullscreen.player = video
+      playerViewClass.getDeclaredField("surfaceView").apply { isAccessible = true }.set(fullscreen, lost)
+      handoff.getMethod("restoreInlinePlayerFrom", playerViewClass, playerViewClass, Player::class.java)
         .invoke(null, inline, fullscreen, video)
       assertEquals(1, attempts)
-      assertSame(video, boundPlayer.invoke(inline))
-      assertNull(boundPlayer.invoke(fullscreen))
+      assertSame(video, inline.player)
+      assertNull(fullscreen.player)
     } finally {
-      bind.invoke(inline, null)
-      bind.invoke(fullscreen, null)
+      inline.player = null
+      fullscreen.player = null
       controller.pause().stop().destroy()
     }
   }
@@ -257,7 +280,7 @@ class FullscreenPlayerActivityEarlyExitTest {
         view.videoPlayer = player
         host.setContentView(view)
         engine.setMediaItem(MediaItem.fromUri("file:///first.mp4"))
-        val inline = requireNotNull(view.findViewById<ViewGroup>(expo.modules.video.R.id.texture_player_view))
+        val inline = view.playerView
         val previousImage = showPreview(inline, Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888))
         view.shouldHideSurfaceView = false
         view.enterFullscreen()
@@ -271,7 +294,7 @@ class FullscreenPlayerActivityEarlyExitTest {
         try {
           val activity = controller.create().get()
           assertFalse(activity.isFinishing)
-          val target = activity.findViewById<ViewGroup>(expo.modules.video.R.id.player_view)
+          val target = activity.findViewById<PlayerView>(expo.modules.video.R.id.player_view)
           assertEquals("A changed item must not read back the previous overlay", 0, overlayOf(target).childCount)
         } finally {
           controller.destroy()
@@ -351,15 +374,13 @@ class FullscreenPlayerActivityEarlyExitTest {
     assertEarlyExit(intent)
   }
 
-  // The app does not expose Media3 UI on the test compile classpath. Exercise
-  // the same handoff functions as the activity, with a real attached PlayerView.
-  private val playerViewClass = Class.forName("androidx.media3.ui.PlayerView")
+  // Handoff extensions are internal to expo-video.
+  private val playerViewClass = PlayerView::class.java
   private val handoff = Class.forName("expo.modules.video.FullscreenPlayerActivityKt")
 
-  private fun overlayOf(target: ViewGroup) =
-    playerViewClass.getMethod("getOverlayFrameLayout").invoke(target) as FrameLayout
+  private fun overlayOf(target: PlayerView) = requireNotNull(target.overlayFrameLayout)
 
-  private fun showPreview(target: ViewGroup, bitmap: Bitmap, player: Player? = null): ImageView {
+  private fun showPreview(target: PlayerView, bitmap: Bitmap, player: Player? = null): ImageView {
     handoff.getMethod("showHandoffFrame", playerViewClass, Player::class.java, Bitmap::class.java)
       .invoke(null, target, player, bitmap)
     val overlay = overlayOf(target)
@@ -367,7 +388,7 @@ class FullscreenPlayerActivityEarlyExitTest {
     return overlay.getChildAt(0) as ImageView
   }
 
-  private fun clearPreview(target: ViewGroup) {
+  private fun clearPreview(target: PlayerView) {
     handoff.getMethod("clearVideoHandoffFrame", playerViewClass).invoke(null, target)
   }
 
@@ -405,7 +426,7 @@ class FullscreenPlayerActivityEarlyExitTest {
   fun aFailedDecoderCannotRemoveItsReplacementAndOnlyTheNewFrameReleasesThePreview() {
     val controller = Robolectric.buildActivity(Activity::class.java).setup()
     val host = controller.get()
-    val target = host.layoutInflater.inflate(expo.modules.video.R.layout.texture_player_view, null) as ViewGroup
+    val target = host.layoutInflater.inflate(PlayerViewLayouts.current.texture, null) as PlayerView
     host.setContentView(target)
     val main = shadowOf(Looper.getMainLooper())
     val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)

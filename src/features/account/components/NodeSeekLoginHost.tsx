@@ -24,7 +24,6 @@ export function NodeSeekLoginHost({
   credentialFillPending,
   credentialSaved,
   loginFormMode,
-  loading,
   session,
   styles,
   visible,
@@ -39,7 +38,6 @@ export function NodeSeekLoginHost({
   onLoginFormMessage,
   onNavigation,
   onRequestCredentialFill,
-  onSetLoading,
   onWebViewState
 }: {
   recoveryPending?: boolean;
@@ -48,7 +46,6 @@ export function NodeSeekLoginHost({
   credentialFillPending: boolean;
   credentialSaved: boolean;
   loginFormMode: boolean;
-  loading: boolean;
   session: SiteSessionViewModel;
   styles: AccountHostStyles;
   visible: boolean;
@@ -63,7 +60,6 @@ export function NodeSeekLoginHost({
   onLoginFormMessage: LoginFormMessageHandler;
   onNavigation: (request: LoginNavigationRequest) => boolean;
   onRequestCredentialFill: () => void;
-  onSetLoading: (value: boolean) => void;
   onWebViewState: (state: LoginTransportState, attempt?: number) => void;
 }) {
   const adapter = LOGIN_FORM_ADAPTERS.nodeseek;
@@ -76,11 +72,9 @@ export function NodeSeekLoginHost({
     recoveryPending,
     onCheck,
     credentialAttempt,
-    loading,
     visible,
     webViewBlockMessage,
     webViewRef,
-    onSetLoading,
     onWebViewState
   });
   const {
@@ -108,9 +102,9 @@ export function NodeSeekLoginHost({
   }, [page.key, retireDocument, visible, webViewBlockMessage]);
 
   useEffect(() => {
-    if (!loading && loadedDocument?.key === page.key && loadedDocument === currentDocument.current)
+    if (!page.loading && loadedDocument?.key === page.key && loadedDocument === currentDocument.current)
       probe(loadedDocument.url, credentialAttempt);
-  }, [credentialAttempt, loadedDocument, loading, page.key, probe]);
+  }, [credentialAttempt, loadedDocument, page.loading, page.key, probe]);
 
   const refresh = () => {
     if (!page.isCurrent() || checking) return;
@@ -124,7 +118,7 @@ export function NodeSeekLoginHost({
       visible={visible}
       title="NodeSeek 登录 / 验证"
       subtitle={session.summaryLabel}
-      loading={!webViewBlockMessage && loading && !checking}
+      loading={!webViewBlockMessage && page.loading && !checking}
       loadingText="正在打开登录页面…"
       error={webViewBlockMessage || page.error}
       onClose={onClose}

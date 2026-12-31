@@ -148,6 +148,7 @@
   },
   "devDependencies": {
     "@babel/plugin-transform-dynamic-import": "7.27.1",
+    "@fingerprintjs/fingerprintjs": "5.2.0",
     "@react-native/jest-preset": "0.88.1",
     "@testing-library/react-native": "^14.0.1",
     "@types/jest": "30.0.0",

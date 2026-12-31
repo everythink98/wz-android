@@ -1,12 +1,15 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { generateAndroidAssets } from '../../scripts/android-artifact.mjs';
 import { unsignedReleaseChildEnv } from '../../scripts/release-environment.mjs';
 
 const root = path.resolve(import.meta.dirname, '../..');
 const scratch = path.resolve(process.argv[2]);
 if (!scratch.startsWith(path.join(root, '.codex-tmp') + path.sep))
   throw new Error('Expected private scratch directory');
+const env = unsignedReleaseChildEnv(process.env, {});
+generateAndroidAssets(root, env);
 mkdirSync(path.join(scratch, 'src/main/java/com/wz/reader/trustprobe'), { recursive: true });
 copyFileSync(
   path.join(import.meta.dirname, 'MainActivity.java'),
@@ -29,6 +32,9 @@ writeFileSync(
 writeFileSync(
   path.join(scratch, 'build.gradle'),
   `apply plugin: 'com.android.application'
+// Use the repository and artifact verification configured by :forum-platform.
+// Depending on that Android library itself would also merge its services and permissions.
+def transport = new groovy.json.JsonSlurper().parse(project(':forum-platform').file('transport-lock.json'))
 android {
   namespace 'com.wz.reader.trustprobe'
   compileSdk rootProject.ext.compileSdkVersion
@@ -36,6 +42,9 @@ android {
   packagingOptions { resources { merges += ['META-INF/LICENSE.md', 'META-INF/NOTICE.md'] } }
 }
 dependencies {
+  implementation(transport.group + ':' + transport.artifact) {
+    version { strictly(transport.version) }
+  }
   implementation 'org.bouncycastle:bcpkix-jdk18on:1.87'
   implementation 'androidx.annotation:annotation:1.9.1'
 }
@@ -65,7 +74,8 @@ execFileSync(
   ],
   {
     cwd: path.join(root, 'android'),
-    env: unsignedReleaseChildEnv(process.env, {}),
+    env,
+    windowsHide: true,
     stdio: 'inherit'
   }
 );

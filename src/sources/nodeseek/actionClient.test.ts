@@ -11,7 +11,8 @@ import {
   buildNodeSeekStardustSendRequest
 } from './actionRequest';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
-import { requireForumAuthorization, RequestTimeoutError, type Fetcher } from '@/platform/network/request';
+import { RequestTimeoutError, type Fetcher } from '@/platform/network/request';
+import { requireForumAuthorization } from '@/sources/forumAuthorization';
 import { deferredTextResponse } from '../../../tests/helpers/pendingFetch';
 import { textFetcher } from '../../../tests/helpers/textFetcher';
 import { jsonResponse } from '../../../tests/helpers/jsonResponse';

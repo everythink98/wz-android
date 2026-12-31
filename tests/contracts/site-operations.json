@@ -101,6 +101,20 @@
   },
   {
     "site": "nodeseek",
+    "operation": "邮箱验证码登录",
+    "access": "write",
+    "capabilityIds": ["ACCOUNT-02"],
+    "owners": [
+      "src/features/account/nodeSeekLoginScript.ts",
+      "src/features/account/components/NodeSeekEmailLoginForm.tsx",
+      "src/domain/session/customLoginMachine.ts"
+    ],
+    "tests": ["src/features/account/customLoginScripts.test.ts", "tests/ui/account/unified-login-modal.test.tsx"],
+    "check": "核对原站邮箱表单、发码和登录两个独立回执。密码登录明确要求邮箱验证时转入同一表单。只有本人可操作发信和登录，发信不核对账号，验证码登录后再核对。",
+    "terms": ["邮箱验证", "邮箱发码", "emailSignIn"]
+  },
+  {
+    "site": "nodeseek",
     "operation": "账号、网页验证与读取恢复",
     "access": "read",
     "capabilityIds": ["ACCOUNT-01", "ACCOUNT-02", "TOPIC-01"],
@@ -221,7 +235,7 @@
     "operation": "新帖横幅",
     "access": "read",
     "capabilityIds": ["FEED-02", "FEED-04"],
-    "owners": ["src/sources/linuxdo/newTopics.ts", "src/sources/linuxdo/reader.ts"],
+    "owners": ["src/sources/linuxdo/newTopics.ts", "src/sources/linuxdo/feed.ts"],
     "tests": ["src/sources/linuxdo/newTopics.test.ts", "src/sources/linuxdo/reader.test.ts"],
     "check": "按发布消息去重计数，回到前台合并。点击前不查帖子列表，点击后只取可见的最新一页，成功后清除本次已计数的全部提示。翻页不能解除订阅阻断。",
     "terms": ["首页", "刷新"]

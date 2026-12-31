@@ -4,16 +4,45 @@ import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePr
 import { notificationCandidateCurrent } from '@/domain/session/siteSessionState';
 import { restoreBackgroundNetworkProxy } from '@/platform/network/networkProxyAuthority';
 import { notificationAdapters } from '@/sources/notificationAdapters';
+import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
+import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import { probeBackgroundNotificationAccess } from '@/sources/notificationBackgroundAccess';
 import { notificationSourceLifecycles } from '@/platform/notifications/notificationSourceLifecycle';
-import { notificationWorkerStore } from '@/platform/notifications/notificationStore';
+import {
+  notificationWorkerStore,
+  recordBackgroundFailure,
+  type NotificationBackgroundFailure
+} from '@/platform/notifications/notificationStore';
 import { NOTIFICATION_BACKGROUND_TASK, notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 import { runNotificationBackgroundWorker } from '@/platform/notifications/notificationWorker';
 import { createNotificationWorkerDeadline } from '@/platform/notifications/notificationWorkerDeadline';
 import { withReaderSettings } from '@/platform/storage/readerDataStore';
 import { loadAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
-import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
+import { normalizeDiagnosticReason, type DiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
+
+const failureByReason: Partial<Record<DiagnosticReason, NotificationBackgroundFailure>> = {
+  verification_required: 'verification',
+  login_required: 'login',
+  missing_credential: 'login',
+  permission_denied: 'denied',
+  timeout: 'timeout',
+  network_error: 'network',
+  dns_error: 'network',
+  tls_error: 'network',
+  http_error: 'response',
+  parse_empty: 'response',
+  invalid_response: 'response',
+  storage_error: 'storage'
+};
+
+function backgroundFailure(source: NotificationSource, error: unknown): NotificationBackgroundFailure {
+  const { kind } = sourceErrorFromUnknown(source, error);
+  if (kind === 'verification-required') return 'verification';
+  if (kind === 'login-required' || kind === 'login-expired') return 'login';
+  if (kind === 'permission-denied') return 'denied';
+  return failureByReason[normalizeDiagnosticReason(error)] ?? 'unknown';
+}
 
 export async function runNotificationBackgroundTask(
   settingsSession = withReaderSettings,
@@ -47,6 +76,8 @@ export async function runNotificationBackgroundTask(
         sources,
         deadline,
         parentTrace: trace,
+        onBackgroundFailure: (source, scope, error) =>
+          recordBackgroundFailure(source, scope, backgroundFailure(source, error)),
         sourceAllowed: async (source) => (await loadEnabledNotificationSources()).includes(source),
         candidateCurrent: async (source, identityKey) => {
           const snapshot = await loadAccountSessionSnapshot(source).catch(() => null);
@@ -56,6 +87,15 @@ export async function runNotificationBackgroundTask(
         network: {
           restoreProxy: () => restoreBackgroundNetworkProxy(assertActive),
           probeAccess: probeBackgroundNotificationAccess,
+          async readNodeSeekUnreadCount(access) {
+            try {
+              return (await notificationAdapters.nodeseek.readUnreadSnapshot(access)).total;
+            } catch (error) {
+              if (access.signal?.aborted || sourceErrorFromUnknown('nodeseek', error).kind !== 'ordinary') throw error;
+              // A missing or malformed count is not evidence of an empty inbox.
+              return undefined;
+            }
+          },
           listPage: (source, access, _signal, cursor, limit) =>
             notificationAdapters[source].listPage({ ...access, cursor, limit })
         },

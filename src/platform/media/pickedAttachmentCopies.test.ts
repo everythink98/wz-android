@@ -97,6 +97,18 @@ describe('withPickedAttachmentCopies', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('explains a native file count rejection when the caller has no custom limit message', async () => {
+    const consume = vi.fn();
+    vi.mocked(DocumentPicker.getDocumentAsync).mockRejectedValueOnce({ code: 'ERR_PICKER_FILE_COUNT' });
+    await expect(
+      withPickedAttachmentCopies(
+        { type: 'image/*', maxFiles: 1, maxBytes: 1024, signal: new AbortController().signal },
+        consume
+      )
+    ).rejects.toThrow('选择的文件数量超出上限');
+    expectNoCalls({ consume, delete: fsMock.delete });
+  });
+
   function pickInBackground() {
     vi.useFakeTimers();
     const controller = new AbortController();

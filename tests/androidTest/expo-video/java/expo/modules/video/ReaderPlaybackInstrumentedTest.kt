@@ -32,6 +32,8 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import android.app.UiModeManager
 import android.content.res.Configuration
+import com.wz.reader.installReaderVideoLayouts
+import com.wz.reader.platform.R as ReaderR
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.ModulesProvider
 import expo.modules.kotlin.modules.Module
@@ -91,6 +93,7 @@ class ReaderPlaybackInstrumentedTest {
   }.build()
 
   @Before fun setup() {
+    installReaderVideoLayouts()
     VideoManager.cache = VideoCache(context)
     VideoManager.cache.setMaxCacheSize(256 * 1024 * 1024L)
     VideoManager.cache.clear()
@@ -413,23 +416,23 @@ class ReaderPlaybackInstrumentedTest {
       assertEquals(requests, ranges.size)
       scenario.onActivity { activity ->
         player!!.pause()
-        for (fullscreen in listOf(false, true)) {
-          activity.playerView.applyReaderControls(fullscreen)
-          activity.playerView.showController()
-          val button = activity.playerView.findViewById<android.widget.ImageButton>(androidx.media3.ui.R.id.exo_play_pause)
-          val density = activity.resources.displayMetrics.density
-          assertEquals((56 * density).toInt(), button.layoutParams.width)
-          val expectedIcon = ((if (fullscreen) 48 else 40) * density).toInt()
-          assertTrue(kotlin.math.abs(expectedIcon - (button.layoutParams.width - button.paddingLeft - button.paddingRight)) <= 1)
-          assertNotNull(button.contentDescription)
-        }
-        activity.playerView.applyReaderControls(false)
+        activity.playerView.showController()
+        assertPlayControl(activity.playerView, 40)
       }
       instrumentation.waitForIdleSync()
     } finally {
       instrumentation.runOnMainSync { player?.release() }
       scenario.close()
     }
+  }
+
+  private fun assertPlayControl(view: PlayerView, iconDp: Int) {
+    val button = view.findViewById<android.widget.ImageButton>(androidx.media3.ui.R.id.exo_play_pause)
+    val density = view.resources.displayMetrics.density
+    assertEquals((56 * density).toInt(), button.layoutParams.width)
+    val width = button.layoutParams.width - button.paddingLeft - button.paddingRight
+    assertTrue(kotlin.math.abs((iconDp * density).toInt() - width) <= 1)
+    assertNotNull(button.contentDescription)
   }
 
   private data class TimeBarShape(val length: Int, val thickness: Int, val thumbHeight: Int)
@@ -476,7 +479,7 @@ class ReaderPlaybackInstrumentedTest {
         scenario.onActivity { activity ->
           val view = activity.playerView
           assertEquals((heightDp * view.resources.displayMetrics.density).toInt(), view.height)
-          val actions = view.findViewById<android.view.ViewGroup>(R.id.wz_video_actions)
+          val actions = view.findViewById<android.view.ViewGroup>(ReaderR.id.wz_video_actions)
           val play = view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_play_pause)
           val fullscreen = view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_fullscreen)
           assertTrue("Missing bottom actions", actions.isShown && play.isShown && fullscreen.isShown)
@@ -613,10 +616,12 @@ class ReaderPlaybackInstrumentedTest {
   @Test fun fullscreenVerticalSwipesAreScopedToTheirOwnSide() = withInlineVideo { scenario, active ->
     lateinit var full: PlayerView
     scenario.onActivity { activity ->
-      activity.setContentView(R.layout.fullscreen_player_activity)
+      activity.setContentView(PlayerViewLayouts.current.fullscreen)
       full = activity.findViewById(R.id.player_view)
       full.controllerAutoShow = false
       PlayerView.switchTargetView(active, activity.playerView, full)
+      full.showController()
+      assertPlayControl(full, 48)
       full.hideController()
       activity.window.attributes = activity.window.attributes.apply { screenBrightness = 0.4f }
     }
@@ -660,7 +665,7 @@ class ReaderPlaybackInstrumentedTest {
       instrumentation.waitForIdleSync()
       scenario.onActivity { activity ->
         val view = activity.playerView
-        val actions = view.findViewById<android.view.View>(R.id.wz_video_actions)
+        val actions = view.findViewById<android.view.View>(ReaderR.id.wz_video_actions)
         val position = view.findViewById<android.widget.TextView>(androidx.media3.ui.R.id.exo_position)
         val settings = view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_settings)
         val fullscreen = view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_fullscreen)
@@ -1041,7 +1046,7 @@ class ReaderPlaybackInstrumentedTest {
         val root = inline.parent as FrameLayout
         // API 35 lays this test window edge-to-edge beneath its framework action bar.
         inline.layoutParams = FrameLayout.LayoutParams(320, 192).apply { topMargin = 320 }
-        fullscreen = activity.layoutInflater.inflate(R.layout.texture_player_view, root, false) as PlayerView
+        fullscreen = activity.layoutInflater.inflate(PlayerViewLayouts.current.texture, root, false) as PlayerView
         root.addView(fullscreen, FrameLayout.LayoutParams(320, 192).apply { topMargin = 540 })
         for (view in listOf(inline, fullscreen)) {
           view.useController = false

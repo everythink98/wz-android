@@ -84,5 +84,10 @@ export function useTopicAcceptedAnswer(
           },
     [content, expanded, floor, preview, confirmedFloor]
   );
-  return { answer, reply, expanded, viewKey, card, loadedTarget, loading, expand, revealFull, load };
+  // Keep controls out of the projected row. A loading change should not rebuild the selection or media plan.
+  const presentation = useMemo(
+    () => answer && { ...answer, expanded, viewKey, loadedTarget, loading, expand, revealFull, load },
+    [answer, expanded, viewKey, loadedTarget, loading, expand, revealFull, load]
+  );
+  return { card, answer: presentation };
 }

@@ -22,7 +22,8 @@ import {
 import { RequestCanceledError } from '@/platform/network/request';
 import { isCanceledRequest } from '@/platform/network/errors';
 import { getNodeSeekCategories, getNodeSeekFeed } from '@/sources/nodeseek/reader';
-import { getLinuxDoCategories, getLinuxDoFeed } from '@/sources/linuxdo/reader';
+import { getLinuxDoCategories } from '@/sources/linuxdo/reader';
+import { getLinuxDoFeed } from '@/sources/linuxdo/feed';
 import { getV2exCategories, getV2exFeed } from '@/sources/v2ex/reader';
 import { getYaohuoCategoriesDirect, getYaohuoFeedDirect } from '@/sources/yaohuo/reader';
 import {

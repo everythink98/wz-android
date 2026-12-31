@@ -1,45 +1,41 @@
-import type { TopicStyles } from '../styles';
 import type { ReactNode } from 'react';
 import { ActivityIndicator, Pressable, Text, View } from 'react-native';
 import { CheckCircle, ChevronRight } from 'lucide-react-native';
-import type { QuotedPostMetadata, Reply, Source } from '@/domain/forum/models';
+import type { QuotedPostMetadata, ReplyLocationTarget, TopicDetail } from '@/domain/forum/models';
 import { formatDateTime } from '@/domain/forum/presentation';
-import { quotedPostReferenceKey } from '@/domain/forum/quotedPosts';
-import { type ReaderTheme } from '@/ui/theme/tokens';
+import { quotedPostReferenceKey, referencedPostAuthorName, replyForQuotedPost } from '@/domain/forum/quotedPosts';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
+import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import { replyBodyCopyText, type ReplyQuoteState } from '../model/replyListModel';
 import { ACCEPTED_ANSWER_QUOTE_LIMIT } from '../model/topicListModel';
+import { createTopicStyles } from '../styles';
+import type { useTopicAcceptedAnswer } from '../useTopicAcceptedAnswer';
+import { copyReplyToClipboard, TopicCopySurface } from './TopicCopySurface';
 
 export function AcceptedAnswerPreview({
+  answer,
   children,
-  contentSource,
-  expanded,
-  floor,
   fullAnswerVisible,
-  loading,
-  onExpandedChange,
-  onLoad,
-  onReadMore,
-  quoteAuthorName,
-  reply,
-  styles,
-  theme
+  onLocateReply,
+  quotes,
+  topic
 }: {
+  answer: NonNullable<ReturnType<typeof useTopicAcceptedAnswer>['answer']>;
   children?: ReactNode;
-  contentSource: Source;
-  expanded: boolean;
-  floor: number;
   fullAnswerVisible: boolean;
-  loading: boolean;
-  onExpandedChange: (expanded: boolean) => void;
-  onLoad: () => void;
-  onReadMore: () => void;
-  quoteAuthorName: (quote: QuotedPostMetadata) => string;
-  reply?: Reply;
-  styles: TopicStyles;
-  theme: ReaderTheme;
+  onLocateReply: (target: ReplyLocationTarget) => void;
+  quotes: Pick<ReplyQuoteState, 'repliesByFloor' | 'loadedQuotedReplies'>;
+  topic: Pick<TopicDetail, 'source' | 'id'>;
 }) {
+  const { styles, theme } = useReaderThemeStyles(createTopicStyles);
+  const { expanded, floor, loadedTarget, loading, reply } = answer;
   const quotedPosts = reply?.quotedPosts || [];
+  const quoteAuthorName = (quote: QuotedPostMetadata) =>
+    referencedPostAuthorName(
+      replyForQuotedPost(quote.reference, topic.source, topic.id, quotes.repliesByFloor, quotes.loadedQuotedReplies),
+      quote.author?.label
+    );
 
   return (
     <View style={styles.topicAcceptedAnswer} testID="topic-accepted-answer">
@@ -48,9 +44,7 @@ export function AcceptedAnswerPreview({
         accessibilityRole="button"
         accessibilityState={{ expanded }}
         style={styles.topicAcceptedAnswerHeader}
-        onPress={() => {
-          onExpandedChange(!expanded);
-        }}
+        onPress={() => answer.expand(!expanded)}
       >
         <View style={styles.topicAcceptedAnswerHeaderLead}>
           <CheckCircle color={theme.primary} size={18} strokeWidth={2.2} />
@@ -66,7 +60,7 @@ export function AcceptedAnswerPreview({
           {reply ? (
             <>
               <View style={styles.topicAcceptedAnswerAuthorRow}>
-                <Avatar contentSource={contentSource} small name={reply.author} uri={reply.authorAvatar} />
+                <Avatar contentSource={topic.source} small name={reply.author} uri={reply.authorAvatar} />
                 <View style={styles.topicAcceptedAnswerAuthorMeta}>
                   <Text style={styles.topicAcceptedAnswerAuthor} numberOfLines={1}>
                     {reply.author || '未知作者'}
@@ -106,7 +100,14 @@ export function AcceptedAnswerPreview({
                   </View>
                 </View>
               ) : null}
-              {children}
+              {children ? (
+                <TopicCopySurface
+                  ownerKey={answer.viewKey}
+                  onCopy={() => copyReplyToClipboard(replyBodyCopyText(reply))}
+                >
+                  {children}
+                </TopicCopySurface>
+              ) : null}
             </>
           ) : (
             <View accessibilityLiveRegion="polite" style={styles.topicAcceptedAnswerAuthorMeta}>
@@ -121,7 +122,7 @@ export function AcceptedAnswerPreview({
               accessibilityLabel={`查看完整解决方案，第 ${floor} 楼`}
               accessibilityRole="button"
               style={styles.topicAcceptedAnswerReadMore}
-              onPress={onReadMore}
+              onPress={loadedTarget ? () => onLocateReply(loadedTarget) : answer.revealFull}
             >
               <Text style={styles.topicAcceptedAnswerReadMoreText}>查看完整答案 · #{floor}</Text>
               <ChevronRight color={theme.primary} size={17} strokeWidth={2.2} />
@@ -133,7 +134,7 @@ export function AcceptedAnswerPreview({
               accessibilityState={{ busy: loading, disabled: loading }}
               disabled={loading}
               style={styles.topicAcceptedAnswerReadMore}
-              onPress={onLoad}
+              onPress={answer.load}
             >
               <Text style={styles.topicAcceptedAnswerReadMoreText}>读取答案 · #{floor}</Text>
               {loading ? (

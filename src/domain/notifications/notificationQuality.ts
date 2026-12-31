@@ -1,6 +1,8 @@
 import type { NotificationPage } from './models';
 
 export const NOTIFICATION_DELIVERY_ROW_LIMIT = 60;
+// Never scan a larger batch of active IDs than the ledger can remember on replay.
+export const NOTIFICATION_RECEIPT_LIMIT = 200;
 
 export function notificationPageQuality(
   candidateCount: number,

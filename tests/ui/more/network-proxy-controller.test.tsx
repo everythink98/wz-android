@@ -454,14 +454,24 @@ describe('network proxy controller', () => {
     expect(applyProxy.mock.calls).toEqual([[null]]);
     expect(hook.result.current.proxyState).toEqual(DOH_STATE);
     expect(hook.result.current.summary).toContain('VPN');
-    expect(readCurrentNetworkProxyStatus()).toEqual({ mode: 'system', applyKind: 'disabled', blockMessage: '' });
+    expect(readCurrentNetworkProxyStatus()).toEqual({
+      mode: 'system',
+      applyKind: 'disabled',
+      blockMessage: '',
+      networkType: 'vpn'
+    });
     expect(networkReads.allowWebViewFallback(dohUrl, 'transport')).toBe(true);
     const viaVpn = await networkReads.signal();
     await changeSystemNetwork('vpn');
     expect(viaVpn.aborted).toBe(false);
     await changeSystemNetwork('wifi');
     expect(viaVpn.aborted).toBe(true);
-    expect(readCurrentNetworkProxyStatus()).toEqual({ mode: 'doh', applyKind: 'applied', blockMessage: '' });
+    expect(readCurrentNetworkProxyStatus()).toEqual({
+      mode: 'doh',
+      applyKind: 'applied',
+      blockMessage: '',
+      networkType: 'wifi'
+    });
     expect(networkReads.allowWebViewFallback(dohUrl, 'transport')).toBe(false);
     const encrypted = await networkReads.signal();
     await changeSystemNetwork('vpn');
@@ -1476,7 +1486,7 @@ describe('network proxy controller', () => {
           loaded: hook.result.current.loaded
         };
 
-        expect(readStatus()).toEqual({
+        expect(readStatus()).toMatchObject({
           mode: 'proxy',
           applyKind: 'applying',
           blockMessage: hook.result.current.webViewBlockMessage
@@ -1487,7 +1497,7 @@ describe('network proxy controller', () => {
         expect(pendingApply).toEqual({ status: 'applying', error: '', loaded: true });
         await waitForProxyRuntime(hook, 'applied');
         expect(hook.result.current.confirmedState).toEqual(hook.result.current.proxyState);
-        expect(readStatus()).toEqual({ mode: 'proxy', applyKind: 'applied', blockMessage: '' });
+        expect(readStatus()).toMatchObject({ mode: 'proxy', applyKind: 'applied', blockMessage: '' });
         expect(baseFetcher).toHaveBeenCalledTimes(1);
         expect(notify).not.toHaveBeenCalled();
       } finally {

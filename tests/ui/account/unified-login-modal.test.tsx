@@ -1699,12 +1699,13 @@ describe('Account confirmation requests', () => {
     expect(ui.view.getByTestId('custom-login-account-input')).toBeTruthy();
   });
 
-  it('keeps the original linux.do form until the current initialization page explicitly reports a challenge', async () => {
+  it('keeps the linux.do form on retry until the current initialization page reports a challenge', async () => {
     await seedAnonymousAccount('linuxdo');
     const initialization = Promise.withResolvers<boolean>();
     jest
       .mocked(waitForLinuxDoLoginInitialization)
-      .mockImplementationOnce(() => initialization.promise)
+      .mockReturnValueOnce(initialization.promise)
+      .mockReturnValueOnce(initialization.promise)
       .mockImplementationOnce(waitForActualLinuxDoInitialization);
     const ui = await renderUnifiedRuntime(
       'linuxdo',
@@ -1714,14 +1715,26 @@ describe('Account confirmation requests', () => {
     await submit({ outcome: 'discourse-session', userId: '7', username: 'alice' });
     expect(ui.view.getByTestId('custom-login-form-view')).toBeTruthy();
     const id = 'linuxdo-session-init-webview';
-    const page = ui.view.getByTestId(id, { includeHiddenElements: true });
     const url = 'https://linux.do/latest';
+    const previous = ui.view.getByTestId(id, { includeHiddenElements: true }).props;
+    await act(() => previous.onError({ nativeEvent: { url, code: -2 } }));
+    await fireEvent.press(ui.view.getByRole('button', { name: '重新核对当前账号' }));
+
+    const challenge = { nativeEvent: { url, statusCode: 403, hasCfMitigatedChallenge: true } };
+    await act(() => {
+      previous.onRenderProcessGone({ nativeEvent: { didCrash: true } });
+      previous.onHttpError(challenge);
+    });
+    expect(ui.view.queryByTestId('login-confirmation-pending')).toBeNull();
+    expect(ui.view.queryByText('linux.do 安全验证')).toBeNull();
+    const page = ui.view.getByTestId(id, { includeHiddenElements: true });
     await fireEvent(page, 'httpError', { nativeEvent: { url, statusCode: 403 } });
     expect(ui.view.queryByText('linux.do 安全验证')).toBeNull();
-    await fireEvent(page, 'httpError', { nativeEvent: { url, statusCode: 403, hasCfMitigatedChallenge: true } });
+    await fireEvent(page, 'httpError', challenge);
     expect(await ui.view.findByText('linux.do 安全验证')).toBeTruthy();
     await act(async () => initialization.resolve(true));
     expect(ui.view.getByTestId(id)).toBeTruthy();
+    expect(mountCount(id)).toBe(2);
     expect(mountCount(submitWebView)).toBe(1);
     await reportLinuxDoLoginPage(ui.view, '/latest', 'logged-in', true, id);
     await waitFor(() => expect(ui.view.queryByTestId('unified-login-header')).toBeNull());
@@ -2613,6 +2626,67 @@ describe('OTP preparation, browser authorization and revocation', () => {
     }
   );
 
+  async function interruptBrowserReopen(failKeyCleanup?: () => Promise<void>) {
+    const openBrowserUrl = jest.fn(async () => ({ type: 'opened' }));
+    const ui = await renderUnifiedRuntime('linuxdo', emptyJsonFetcher, { openBrowserUrl });
+    await openFixtureLogin(ui.runtime, 'linuxdo');
+    await fireEvent.press(await ui.view.findByTestId('login-method-browser-otp'));
+    const reopen = await ui.view.findByTestId('browser-otp-reopen');
+    const key = Promise.withResolvers<string>();
+    mockGenerateKeyPair.mockReturnValueOnce(key.promise);
+    try {
+      await fireEvent.press(reopen);
+      await waitFor(() => expect(mockGenerateKeyPair).toHaveBeenCalledTimes(2));
+      // The old attempt has been retired. Interrupt only the new one.
+      await ui.rerender({ webViewBlockMessage: '网络切换中' });
+      if (failKeyCleanup) {
+        trackSpy(jest.spyOn(AsyncStorage, 'removeItem')).mockRejectedValueOnce(new Error('storage unavailable'));
+        mockDeleteKeyAlias.mockImplementationOnce(failKeyCleanup);
+      }
+      await act(async () => key.resolve(VALID_PEM));
+      await waitFor(() => expect(mockDeleteKeyAlias).toHaveBeenCalledTimes(2));
+      return { ...ui, openBrowserUrl };
+    } finally {
+      key.resolve(VALID_PEM);
+    }
+  }
+
+  it.each([
+    ['cleared', undefined, '网络切换中'],
+    ['failed', () => Promise.reject(new Error('key store unavailable')), '浏览器授权记录和密钥均未能清除']
+  ] as const)(
+    'ends a blocked browser reopen once and waits for a manual retry when cleanup %s',
+    async (_, failKeyCleanup, warning) => {
+      const { view, notify, rerender, openBrowserUrl } = await interruptBrowserReopen(failKeyCleanup);
+      expect(view.queryByTestId('browser-otp-wait-view')).toBeNull();
+      expect(view.getByTestId('login-method-browser-otp')).toBeDisabled();
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining(warning));
+      await rerender({ webViewBlockMessage: '' });
+      expect(openBrowserUrl).toHaveBeenCalledTimes(1);
+      await fireEvent.press(view.getByTestId('login-method-browser-otp'));
+      expect(await view.findByTestId('browser-otp-reopen')).toBeEnabled();
+      expect(openBrowserUrl).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it.each(['close', 'switch'] as const)('ignores late blocked browser reopen cleanup after %s', async (action) => {
+    const deletion = Promise.withResolvers<void>();
+    try {
+      const { view, notify, rerender, openBrowserUrl } = await interruptBrowserReopen(() => deletion.promise);
+      await rerender({ webViewBlockMessage: '' });
+      await fireEvent.press(view.getByTestId(action === 'close' ? 'unified-login-close' : 'browser-otp-switch-github'));
+      const noticesBeforeCleanup = notify.mock.calls.length;
+      await act(async () => deletion.reject(new Error('key store unavailable')));
+      if (action === 'close') expect(view.queryByTestId('unified-login-header')).toBeNull();
+      else expect(view.getByTestId('unified-login-github-oauth')).toBeTruthy();
+      expect(notify).toHaveBeenCalledTimes(noticesBeforeCleanup);
+      expect(openBrowserUrl).toHaveBeenCalledTimes(1);
+    } finally {
+      deletion.resolve();
+    }
+  });
+
   it('warns when neither authorization record nor key could be deleted and refuses the late browser callback', async () => {
     const openBrowserUrl = jest.fn(async (_url: string) => ({ type: 'opened' }));
     const { view, runtime, notify, rerender } = await renderUnifiedRuntime('linuxdo', emptyJsonFetcher, {
@@ -3126,7 +3200,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
   });
 
-  it('transitions NodeSeek /emailSignIn.html same-origin redirect to site login WebView under the same auth ticket', async () => {
+  it('continues a trusted NodeSeek email redirect in the native form, without sending or opening a website', async () => {
     const markHandoff = trackSpy(jest.spyOn(accountSessionStore, 'markAccountSessionHandoffPending'));
     const fetcher = jest.fn<Fetcher>(emptyJsonFetcher);
     const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
@@ -3136,18 +3210,193 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     const attemptId = await submitInlineTurnstile('nodeseek', view, 'ns_alice', 'ns-secret', 'tok-email');
     expect(markHandoff.mock.calls).toEqual([['nodeseek']]);
     await sendSubmitResult('nodeseek', attemptId, {
-      outcome: 'redirect-site-login',
+      outcome: 'require-email',
       writeSent: true,
-      reason: 'nodeseek-email-signin',
-      targetUrl: '/emailSignIn.html?token=abc123',
-      message: '请完成邮箱验证以继续登录。'
+      targetUrl: '/emailSignIn.html?email=alice%2Bns%40example.org'
     });
 
-    await waitFor(() => expect(view.getByTestId('unified-login-site-webview')).toBeTruthy());
-    expect(getWebViewUri('login-webview')).toBe('https://www.nodeseek.com/emailSignIn.html?token=abc123');
+    expect(view.queryByTestId('unified-login-site-webview')).toBeNull();
+    expect(view.getByLabelText('邮箱地址').props.value).toBe('alice+ns@example.org');
+    expect(view.getByLabelText('邮箱验证码').props.value).toBe('');
+    expect(view.queryByTestId('custom-login-secret-input')).toBeNull();
+    expect(view.getByRole('button', { name: '发送验证码' })).toBeDisabled();
+    expect(mockMountedWebViews.has(submitWebView)).toBe(false);
     expect(runtime().hosts.surfaces.nodeseek).toBe(true);
     expect(markHandoff.mock.calls).toEqual([['nodeseek']]);
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('keeps one pending NodeSeek widget through layout and manual login method changes', async () => {
+    const { view, runtime } = await renderUnifiedRuntime('nodeseek');
+    await openFixtureLogin(runtime, 'nodeseek');
+    const id = 'inline-turnstile-webview';
+    await view.findByTestId(id);
+    const original = getWebViewHtml(id);
+    const nonce = extractStage1Nonce(id);
+    await fireEvent.press(view.getByTestId('login-method-email'));
+    expect(mountCount(id)).toBe(1);
+    expect(getWebViewHtml(id)).toBe(original);
+    await fireEvent.press(view.getByTestId('unified-login-back'));
+    expect(mountCount(id)).toBe(1);
+    await sendCaptchaToken('nodeseek', nonce, 'active');
+    expect(view.getByText('验证已通过')).toBeTruthy();
+    expect(mountCount(submitWebView)).toBe(0);
+  });
+
+  it('accepts an existing email code independently of Turnstile and discards it on edit and back', async () => {
+    const { view, runtime } = await renderUnifiedRuntime('nodeseek');
+    await openFixtureLogin(runtime, 'nodeseek');
+    await fireEvent.changeText(await view.findByTestId('custom-login-account-input'), 'username');
+    await fireEvent.press(view.getByTestId('login-method-email'));
+    expect(view.getByLabelText('邮箱地址').props.value).toBe('');
+    await fireEvent.changeText(view.getByLabelText('邮箱地址'), 'first@example.org');
+    await fireEvent.changeText(view.getByLabelText('邮箱验证码'), '123');
+    expect(view.getByRole('button', { name: '验证并登录' })).toBeEnabled();
+    expect(view.getByRole('button', { name: '发送验证码' })).toBeDisabled();
+    await fireEvent.changeText(view.getByLabelText('邮箱地址'), 'next@example.org');
+    expect(view.getByLabelText('邮箱验证码').props.value).toBe('');
+    await fireEvent.changeText(view.getByLabelText('邮箱验证码'), '456');
+    await fireEvent.press(view.getByTestId('unified-login-back'));
+    expect(view.getByTestId('custom-login-account-input').props.value).toBe('username');
+    await fireEvent.press(view.getByTestId('login-method-email'));
+    expect(view.getByLabelText('邮箱验证码').props.value).toBe('');
+    expect(mockStage2InjectedScripts).toHaveLength(0);
+  });
+
+  async function startNodeSeekEmailDelivery() {
+    const fetcher = jest.fn<Fetcher>(emptyJsonFetcher);
+    const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
+    const email = 'ns@example.org';
+    await openFixtureLogin(runtime, 'nodeseek');
+    await fireEvent.press(await view.findByTestId('login-method-email'));
+    await fireEvent.changeText(view.getByLabelText('邮箱地址'), email);
+    const nonce = extractStage1Nonce('inline-turnstile-webview');
+    await sendCaptchaToken('nodeseek', nonce, 'first');
+    await fireEvent.press(view.getByRole('button', { name: '发送验证码' }));
+    await waitForCleanSubmit(view);
+    const attempt = extractStage2AttemptId();
+    await sendSubmitReady('nodeseek', attempt);
+    return { view, email, nonce, attempt, fetcher };
+  }
+
+  it('keeps the pending NodeSeek widget across login methods after the resend deadline', async () => {
+    const { view, attempt } = await startNodeSeekEmailDelivery();
+    const id = 'inline-turnstile-webview';
+    jest.useFakeTimers();
+    try {
+      await sendSubmitResult('nodeseek', attempt, { outcome: 'email-code-sent', writeSent: true });
+      await act(async () => jest.advanceTimersByTimeAsync(59_125));
+      await fireEvent.press(view.getByTestId('unified-login-back'));
+      const retired = extractStage1Nonce(id);
+      await fireEvent.press(view.getByTestId('login-method-email'));
+      expect(view.queryByTestId(id)).toBeNull();
+      await fireEvent.press(view.getByTestId('unified-login-back'));
+      await sendCaptchaToken('nodeseek', retired, 'retired');
+      expect(view.queryByText('验证已通过')).toBeNull();
+      const pending = extractStage1Nonce(id);
+      const mounts = mountCount(id);
+      jest.setSystemTime(Date.now() + 1_250);
+      await fireEvent.press(view.getByTestId('login-method-email'));
+      expect(view.getByRole('button', { name: '重新发送' })).toBeDisabled();
+      expect(mountCount(id)).toBe(mounts);
+      await fireEvent.press(view.getByTestId('unified-login-back'));
+      expect(mountCount(id)).toBe(mounts);
+      await sendCaptchaToken('nodeseek', pending, 'active');
+      expect(view.getByText('验证已通过')).toBeTruthy();
+      expect(mockMountedWebViews.has(submitWebView)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['stay', 'switch'])('keeps the resend deadline after uncertain email delivery (%s)', async (route) => {
+    const { view, email, nonce, attempt, fetcher } = await startNodeSeekEmailDelivery();
+    jest.useFakeTimers();
+    try {
+      await sendSubmitResult('nodeseek', attempt, { outcome: 'uncertain', writeSent: true, reason: 'timeout' });
+      const deadline = Date.now() + 60_000;
+      expect(view.getByText(/暂时无法确认是否发送成功/)).toBeTruthy();
+      expect(view.getByRole('button', { name: /重新发送.*60 秒/ })).toBeDisabled();
+      if (route === 'switch') {
+        await act(async () => jest.advanceTimersByTimeAsync(5_125));
+        await fireEvent.press(view.getByTestId('unified-login-back'));
+        expect(view.getByTestId('custom-login-account-input')).toBeTruthy();
+        await act(async () => jest.advanceTimersByTimeAsync(7_250));
+        await fireEvent.press(view.getByTestId('login-method-email'));
+        await fireEvent.changeText(view.getByLabelText('邮箱地址'), email);
+        expect(view.getByRole('button', { name: /重新发送.*48 秒/ })).toBeDisabled();
+        expect(view.queryByTestId('inline-turnstile-webview')).toBeNull();
+      }
+      await act(async () => jest.advanceTimersByTimeAsync(deadline - 1 - Date.now()));
+      expect(view.getByRole('button', { name: /重新发送.*1 秒/ })).toBeDisabled();
+      expect(view.queryByTestId('inline-turnstile-webview')).toBeNull();
+      await act(async () => jest.advanceTimersByTimeAsync(1));
+      expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy();
+      const next = extractStage1Nonce('inline-turnstile-webview');
+      expect(next).not.toBe(nonce);
+      expect(view.getByRole('button', { name: '重新发送' })).toBeDisabled();
+      await sendCaptchaToken('nodeseek', next, 'second');
+      expect(view.getByRole('button', { name: '重新发送' })).toBeEnabled();
+      expect(mockMountedWebViews.has(submitWebView)).toBe(false);
+      expect(fetcher).not.toHaveBeenCalled();
+      await fireEvent.press(view.getByRole('button', { name: '重新发送' }));
+      await waitForCleanSubmit(view);
+      await sendSubmitResult('nodeseek', extractStage2AttemptId(), {
+        outcome: 'redirect-site-login',
+        writeSent: true,
+        reason: 'cf-challenge'
+      });
+      await fireEvent.press(await view.findByText('返回邮箱登录'));
+      expect(view.getByLabelText('邮箱地址').props.value).toBe(email);
+      expect(mockMountedWebViews.has(submitWebView)).toBe(false);
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('sends NodeSeek mail only on request and checks identity only after the code is submitted', async () => {
+    await seedAnonymousAccount('nodeseek');
+    const fetcher = jest.fn<Fetcher>(async () => new Response(nodeSeekAccountHtml()));
+    const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
+    await openFixtureLogin(runtime, 'nodeseek');
+    await view.findByTestId('inline-turnstile-webview');
+    const original = extractStage1Nonce('inline-turnstile-webview');
+    await enterCredentials(view, 'alice@example.org', 'password-only');
+    await sendCaptchaToken('nodeseek', original, 'already-completed');
+    await fireEvent.press(view.getByText('邮箱验证码登录'));
+    expect(view.getByLabelText('邮箱地址').props.value).toBe('alice@example.org');
+    await sendCaptchaToken('nodeseek', original, 'stale-widget');
+    expect(view.getByRole('button', { name: '发送验证码' })).toBeDisabled();
+    await sendCaptchaToken('nodeseek', extractStage1Nonce('inline-turnstile-webview'), 'mail-widget');
+    expect(mockMountedWebViews.has(submitWebView)).toBe(false);
+    await fireEvent.press(view.getByRole('button', { name: '发送验证码' }));
+    await waitForCleanSubmit(view);
+    const sent = extractStage2AttemptId();
+    await sendSubmitReady('nodeseek', sent);
+    await sendSubmitReady('nodeseek', sent);
+    expect(mockStage2InjectedScripts).toHaveLength(1);
+    await sendSubmitResult('nodeseek', sent, { outcome: 'email-code-sent', writeSent: true });
+    expect(view.getByRole('button', { name: /重新发送.*秒/ })).toBeDisabled();
+    expect(view.queryByTestId('inline-turnstile-webview')).toBeNull();
+    expect(fetcher).not.toHaveBeenCalled();
+    await fireEvent.changeText(view.getByLabelText('邮箱验证码'), '00aBcD');
+    await fireEvent.press(view.getByRole('button', { name: '验证并登录' }));
+    await waitForCleanSubmit(view);
+    const login = extractStage2AttemptId();
+    expect(login).not.toBe(sent);
+    await sendSubmitReady('nodeseek', login);
+    await sendSubmitResult('nodeseek', login, { outcome: 'rejected', writeSent: true, message: '验证码错误' });
+    expect(view.getByText('验证码错误')).toBeTruthy();
+    expect(view.getByLabelText('邮箱验证码').props.value).toBe('');
+    expect(view.getByRole('button', { name: /重新发送.*秒/ })).toBeDisabled();
+    expect(fetcher).not.toHaveBeenCalled();
+    await fireEvent.changeText(view.getByLabelText('邮箱验证码'), '009876');
+    await fireEvent.press(view.getByRole('button', { name: '验证并登录' }));
+    await waitForCleanSubmit(view);
+    await sendSubmitResult('nodeseek', extractStage2AttemptId(), { outcome: 'credential-submit', writeSent: true });
+    await waitFor(() => expect(view.queryByTestId('unified-login-header')).toBeNull());
+    expect(runtime().read.accountSessionViewModels.nodeseek.currentUser?.username).toBe('alice');
   });
 
   it('intercepts discourse://auth_redirect on cold & warm start without triggering topic navigation', async () => {
@@ -3271,13 +3520,12 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
     const attemptId = await submitInlineTurnstile('nodeseek', view, 'ns_alice', 'ns-secret', 'tok-cross');
     await sendSubmitResult('nodeseek', attemptId, {
-      outcome: 'redirect-site-login',
+      outcome: 'require-email',
       writeSent: true,
-      reason: 'nodeseek-email-signin',
-      targetUrl: 'https://evil.example/emailSignIn.html?token=steal',
-      message: '请完成邮箱验证。'
+      targetUrl: 'https://evil.example/emailSignIn.html?email=foreign%40example.org'
     });
     expect(view.queryByTestId('unified-login-site-webview')).toBeNull();
+    expect(view.queryByLabelText('邮箱验证码')).toBeNull();
     expect(mockMountedWebViews.has('login-webview')).toBe(false);
 
     await sendSubmitResult('nodeseek', attemptId, {
@@ -3288,6 +3536,54 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     });
     await waitFor(() => expect(view.getByTestId('unified-login-site-webview')).toBeTruthy());
     expect(getWebViewUri('login-webview')).toBe('https://www.nodeseek.com/signIn.html');
+  });
+
+  it('keeps a slow check across login methods and offers a fresh load only if reset stalls too', async () => {
+    let networkType = 'vpn';
+    const { view, runtime, rerender } = await renderUnifiedRuntime('nodeseek', emptyJsonFetcher, {
+      readCurrentNetworkProxyStatus: () => ({ ...SYSTEM_PROXY_IDLE, networkType })
+    });
+    await openFixtureLogin(runtime, 'nodeseek');
+    const id = 'inline-turnstile-webview';
+    await view.findByTestId(id);
+    const nonce = extractStage1Nonce(id);
+    const inject = mockMountedWebViews.get(id)!.injectJavaScript;
+    await sendCaptchaEvent('nodeseek', 'turnstile', nonce, { type: 'stage1-status', status: 'checking-slow' });
+    await fireEvent.press(view.getByTestId('login-method-email'));
+    expect(view.getByText('验证用时较长，可稍候或检查 VPN 线路。')).toBeTruthy();
+    await fireEvent.changeText(view.getByLabelText('邮箱地址'), 'alice@example.org');
+    networkType = 'cellular';
+    await rerender({});
+    expect(view.getByText('验证用时较长，可稍候或重试。')).toBeTruthy();
+    expect(inject).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByTestId('inline-turnstile-retry-button'));
+    expect(inject).toHaveBeenCalledTimes(1);
+    expect(inject).toHaveBeenCalledWith(buildStage1TurnstileResetScript());
+    expect(mountCount(id)).toBe(1);
+    expect(extractStage1Nonce(id)).toBe(nonce);
+    expect(view.queryByTestId('inline-turnstile-retry-button')).toBeNull();
+    await sendCaptchaEvent('nodeseek', 'turnstile', nonce, { type: 'stage1-status', status: 'slow' });
+    expect(mountCount(id)).toBe(1);
+    await fireEvent.press(view.getByRole('button', { name: '重新加载' }));
+    expect(mountCount(id)).toBe(2);
+    expect(view.getByLabelText('邮箱地址').props.value).toBe('alice@example.org');
+    expect(mountCount(submitWebView)).toBe(0);
+  });
+
+  it('starts a fresh load on manual retry while the Turnstile SDK is still pending', async () => {
+    const { view, runtime } = await renderUnifiedRuntime('nodeseek');
+    await openFixtureLogin(runtime, 'nodeseek');
+    const id = 'inline-turnstile-webview';
+    await view.findByTestId(id);
+    const nonce = extractStage1Nonce(id);
+    await sendCaptchaEvent('nodeseek', 'turnstile', nonce, { type: 'stage1-status', status: 'slow' });
+    expect(mountCount(id)).toBe(1);
+    await fireEvent.press(view.getByTestId('inline-turnstile-retry-button'));
+    expect(extractStage1Nonce(id)).not.toBe(nonce);
+    expect(mountCount(id)).toBe(2);
+    await sendCaptchaToken('nodeseek', nonce, 'old');
+    expect(view.queryByText('验证已通过')).toBeNull();
+    expect(mountCount(submitWebView)).toBe(0);
   });
 
   it.each(['sdk-error', 'load-timeout'] as const)(
@@ -3356,8 +3652,14 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     expect(stage1Inject).not.toHaveBeenCalled();
 
     const nonce = extractStage1Nonce('inline-turnstile-webview');
-    await sendCaptchaEvent('nodeseek', 'turnstile', nonce, { type: 'stage1-status', status: 'slow' });
+    await sendCaptchaEvent('nodeseek', 'turnstile', nonce, {
+      type: 'stage1-error',
+      reason: 'widget-error',
+      message: '人机验证加载失败，请重试。'
+    });
+    expect(view.getAllByText('人机验证加载失败，请重试。')).toHaveLength(1);
     await fireEvent.press(view.getByTestId('inline-turnstile-retry-button'));
+    expect(view.queryByText('人机验证加载失败，请重试。')).toBeNull();
     await waitFor(() => expect(stage1Inject).toHaveBeenCalledTimes(1));
     expect(stage1Inject).toHaveBeenCalledWith(buildStage1TurnstileResetScript());
     expect(mountCount('inline-turnstile-webview')).toBe(1);

@@ -50,25 +50,43 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-37.0 build-tools;37.0.0 ndk;27.1.12297006 cmake;3.30.5'
-      - name: Rebuild and verify the locked transport dependency
+      - uses: actions/cache@v5
+        id: transport-cache
+        with:
+          path: |
+            ${{ runner.temp }}/src
+            ${{ runner.temp }}/yuetan-transport
+          key: transport-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml', '.gitattributes', 'modules/forum-platform/android/transport-lock.json', 'modules/forum-platform/transport/**') }}
+      - name: Prepare and verify the locked transport dependency
+        shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.transport-cache.outputs.cache-hit }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sources = "$env:RUNNER_TEMP/src"
+          $package = "$env:RUNNER_TEMP/yuetan-transport"
+          $transport = './modules/forum-platform/transport'
+          if ($env:CACHE_HIT -eq 'true') {
+            & "$transport/prepare.ps1" -From $package
+            & "$transport/scripts/sources.ps1" -SourceRoot $sources
+          } else {
+            $version = & "$transport/prepare.ps1" -Rebuild -FetchMissing -SourceRoot $sources -BuildRoot "$env:RUNNER_TEMP/yt"
+            $null = New-Item -ItemType Directory -Path $package
+            foreach ($ext in 'aar', 'pom') {
+              $files = @(Get-ChildItem -LiteralPath $version -File -Filter "*.$ext")
+              if ($files.Count -ne 1) { throw "Expected one verified .$ext" }
+              Copy-Item -LiteralPath $files[0].FullName -Destination $package
+            }
+          }
+      - name: Build and run the transport tests
         shell: pwsh
         run: |
-          $paths = @{
-            BuildRoot = "$env:RUNNER_TEMP/yt"
-            SourceRoot = "$env:RUNNER_TEMP/src"
-          }
-          $version = & ./modules/forum-platform/transport/prepare.ps1 -Rebuild -FetchMissing @paths
+          $PSNativeCommandUseErrorActionPreference = $true
           $nativeTests = "$env:RUNNER_TEMP/yt-tests"
           $bin = "$env:ANDROID_HOME/cmake/3.30.5/bin"
-          & "$bin/cmake.exe" -S modules/forum-platform/transport/tests -B $nativeTests -G 'Visual Studio 17 2022' -A x64 "-DYT_SOURCE_ROOT=$($paths.SourceRoot)"
+          & "$bin/cmake.exe" -S modules/forum-platform/transport/tests -B $nativeTests -G 'Visual Studio 17 2022' -A x64 "-DYT_SOURCE_ROOT=$env:RUNNER_TEMP/src"
           & "$bin/cmake.exe" --build $nativeTests --config Release --target transport_tests --parallel 4
-          & "$bin/ctest.exe" --test-dir $nativeTests -C Release --output-on-failure --no-tests=error
-          $package = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/yuetan-transport"
-          foreach ($ext in 'aar', 'pom') {
-            $files = @(Get-ChildItem -LiteralPath $version -File -Filter "*.$ext")
-            if ($files.Count -ne 1) { throw "Expected one verified .$ext" }
-            Copy-Item -LiteralPath $files[0].FullName -Destination $package.FullName
-          }
+          & "$bin/ctest.exe" --test-dir $nativeTests -C Release --output-on-failure --no-tests=error --timeout 60
       - uses: actions/upload-artifact@v4
         with:
           name: yuetan-transport
@@ -117,6 +135,12 @@ jobs:
           ./gradlew -I ../tests/tooling/hermes-download.gradle :react-native:packages:react-native:ReactAndroid:hermes-engine:checkHermesDownload --no-daemon --console=plain
           ./gradlew -I ../tests/tooling/release-packaging.gradle :app:compileReleaseKotlin :app:checkReleasePackaging --no-daemon --console=plain
         working-directory: android
+        env:
+          NODE_ENV: production
+      - name: Compile the certificate and WebView gateway probes
+        run: |
+          node dev/certificate-trust-proof/build.mjs .codex-tmp/ci-certificate-proof
+          node dev/webview-gateway-proof/build.mjs .codex-tmp/ci-gateway-proof --route-d --compile-only
         env:
           NODE_ENV: production
 

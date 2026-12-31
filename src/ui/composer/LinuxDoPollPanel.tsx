@@ -1,12 +1,17 @@
 import React, { useState } from 'react';
-import { emptyLinuxDoPoll, type LinuxDoPollDraft } from '@/domain/forum/linuxDoPoll';
+import {
+  emptyLinuxDoPoll,
+  parseLinuxDoPoll,
+  serializeLinuxDoPoll,
+  type LinuxDoPollDraft
+} from '@/domain/forum/linuxDoPoll';
 import type { PollSnapshot } from './editorRuntimeCatalogs';
 import { BuilderPanel, EditorIcon, PollOptionFields } from './markdownComposerPanels';
 import { EditorButton, EditorDropdown, EditorDropdownChoice, EditorInput } from './tiptapUi';
 
 type PollDraft = Omit<LinuxDoPollDraft, 'publicPoll'> & { publicPoll?: boolean };
 
-export function createLinuxDoPollForm(existing: LinuxDoPollDraft | null) {
+function createLinuxDoPollForm(existing: LinuxDoPollDraft | null) {
   const draft: PollDraft = existing ?? { ...emptyLinuxDoPoll(), publicPoll: undefined };
   const advanced = Boolean(
     draft.type === 'number' ||
@@ -19,8 +24,6 @@ export function createLinuxDoPollForm(existing: LinuxDoPollDraft | null) {
   );
   return { draft, advanced, editing: Boolean(existing) };
 }
-
-type PollForm = ReturnType<typeof createLinuxDoPollForm>;
 
 const POLL_TYPES = [
   ['regular', '单选'],
@@ -96,22 +99,21 @@ function PollRetry({ error, onRetry }: { error: string; onRetry: () => void }) {
 }
 
 export function LinuxDoPollPanel({
-  form: { draft, advanced, editing },
-  setForm,
+  initial,
   snapshot,
-  error,
   onRetry,
   onSave,
   onClose
 }: {
-  form: PollForm;
-  setForm: React.Dispatch<React.SetStateAction<PollForm>>;
+  initial?: Record<string, unknown>;
   snapshot: PollSnapshot;
-  error: string;
   onRetry: () => void;
-  onSave: () => void;
+  onSave: (raw: string) => void;
   onClose: () => void;
 }) {
+  const [{ draft, advanced, editing }, setForm] = useState(() =>
+    createLinuxDoPollForm(initial?.kind === 'linuxdo-poll' ? parseLinuxDoPoll(String(initial.raw || '')) : null)
+  );
   const { value: capabilities, busy, error: loadError } = snapshot;
   const blocked = !editing && capabilities?.canCreate === false;
   const update = React.useCallback(
@@ -120,14 +122,22 @@ export function LinuxDoPollPanel({
   );
   const { date, time } = linuxDoPollCloseParts(draft.close);
   const hideStaff = !capabilities?.canUseStaffResults;
+  function save() {
+    const publicPoll = draft.publicPoll ?? capabilities?.defaultPublic;
+    if (publicPoll === undefined) throw new Error('请选择投票结果是否显示投票人');
+    if (!editing && capabilities?.canCreate !== true) throw new Error('原站尚未确认可创建投票，请重试加载投票配置');
+    onSave(
+      serializeLinuxDoPoll(
+        { ...draft, publicPoll },
+        capabilities && editing ? { ...capabilities, canCreate: undefined } : capabilities
+      )
+    );
+  }
   return (
     <BuilderPanel
       expanded
-      actions={
-        <EditorButton className="primary" type="button" disabled={blocked} onClick={onSave}>
-          {editing ? '保存投票' : '插入投票'}
-        </EditorButton>
-      }
+      submit={{ label: editing ? '保存投票' : '插入投票', disabled: blocked, save, fallback: '投票内容不正确' }}
+      footer={blocked ? <p className="error">当前账号不能创建投票</p> : null}
       title="LinuxDo 投票"
       onClose={onClose}
     >
@@ -268,8 +278,6 @@ export function LinuxDoPollPanel({
       {draft.unknownAttributes.length ? (
         <p className="hint">将保留 {draft.unknownAttributes.length} 个原站未知属性。</p>
       ) : null}
-      {error ? <p className="error">{error}</p> : null}
-      {blocked ? <p className="error">当前账号不能创建投票</p> : null}
     </BuilderPanel>
   );
 }

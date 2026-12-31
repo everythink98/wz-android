@@ -1,5 +1,10 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { z } from 'zod';
 import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
+import {
+  NOTIFICATION_DELIVERY_ROW_LIMIT,
+  NOTIFICATION_RECEIPT_LIMIT as MAX_DELIVERED_IDS
+} from '@/domain/notifications/notificationQuality';
 import {
   addChatWork,
   chatDeliveryStateSchema,
@@ -11,8 +16,30 @@ import {
 import { recordDiagnosticError } from '@/platform/diagnostics/diagnostics';
 
 export const NOTIFICATION_STORAGE_KEY = 'wz.notifications.v1';
-const MAX_DELIVERED_IDS = 200;
 const firstOptInSources = new Set<NotificationSource>(['nodeseek', 'linuxdo', 'yaohuo']);
+
+// Never persist an exception, site response or foreground timestamp as a background result.
+const backgroundCheck = z.object({
+  at: z.iso.datetime(),
+  outcome: z.enum([
+    'success',
+    'chat-incomplete',
+    'verification',
+    'login',
+    'denied',
+    'network',
+    'timeout',
+    'response',
+    'storage',
+    'unknown'
+  ]),
+  lastSuccessAt: z.iso.datetime().optional()
+});
+export type NotificationBackgroundCheck = z.infer<typeof backgroundCheck>;
+export type NotificationBackgroundFailure = Exclude<
+  NotificationBackgroundCheck['outcome'],
+  'success' | 'chat-incomplete'
+>;
 
 interface NotificationSourceState {
   intentEnabled: boolean;
@@ -23,7 +50,9 @@ interface NotificationSourceState {
   chat?: ChatDeliveryState;
   deliveredIds: string[];
   nodeSeekDeliveryVersion?: 2;
+  nodeSeekEmptyAt?: string;
   lastSuccessAt?: string;
+  backgroundCheck?: NotificationBackgroundCheck;
   unreadCount?: number;
   notificationIdentifier?: string;
 }
@@ -81,27 +110,33 @@ function normalizeDeliveredIds(values: unknown) {
 
 function normalizeSourceState(source: NotificationSource, value: unknown): NotificationSourceState {
   const data = stateFields(value);
-  const identityKey = shortString(data.identityKey);
+  const key = shortString(data.identityKey);
+  const identityKey = key?.startsWith(`${source}:`) ? key : undefined;
   const lastSuccessAt = shortString(data.lastSuccessAt);
   const notificationIdentifier = shortString(data.notificationIdentifier);
   const unreadCount = Number(data.unreadCount);
   const deliveryGeneration = positiveGeneration(data.deliveryGeneration);
   const identityGeneration = positiveGeneration(data.identityGeneration);
   const baselineReady = data.baselineReady === true;
+  const nodeSeekV2 = source === 'nodeseek' && data.nodeSeekDeliveryVersion === 2;
+  const nodeSeekEmptyAt = nodeSeekV2 && baselineReady && identityKey && shortString(data.nodeSeekEmptyAt);
+  const check = identityKey && data.backgroundCheck ? backgroundCheck.safeParse(data.backgroundCheck) : undefined;
   const chat =
-    baselineReady && source === 'linuxdo' && identityKey?.startsWith('linuxdo:') && data.chat != null
+    baselineReady && source === 'linuxdo' && identityKey && data.chat != null
       ? chatDeliveryStateSchema.safeParse(data.chat)
       : undefined;
   return {
     intentEnabled: data.intentEnabled === true,
-    ...(identityKey?.startsWith(`${source}:`) ? { identityKey } : {}),
+    ...(identityKey ? { identityKey } : {}),
     ...(identityGeneration ? { identityGeneration } : {}),
     ...(deliveryGeneration ? { deliveryGeneration } : {}),
     baselineReady,
     ...(chat?.success ? { chat: chat.data } : {}),
     deliveredIds: normalizeDeliveredIds(data.deliveredIds),
-    ...(source === 'nodeseek' && data.nodeSeekDeliveryVersion === 2 ? { nodeSeekDeliveryVersion: 2 as const } : {}),
+    ...(nodeSeekV2 ? { nodeSeekDeliveryVersion: 2 as const } : {}),
+    ...(nodeSeekEmptyAt ? { nodeSeekEmptyAt } : {}),
     ...(lastSuccessAt ? { lastSuccessAt } : {}),
+    ...(check?.success ? { backgroundCheck: check.data } : {}),
     ...(Number.isInteger(unreadCount) && unreadCount >= 0 ? { unreadCount } : {}),
     ...(notificationIdentifier ? { notificationIdentifier } : {})
   };
@@ -177,6 +212,8 @@ function replaceSourceState(current: NotificationState, source: NotificationSour
 function restartNotificationDelivery(previous: NotificationSourceState) {
   return {
     deliveryGeneration: (previous.deliveryGeneration ?? 0) + 1,
+    backgroundCheck: undefined,
+    nodeSeekEmptyAt: undefined,
     baselineReady: false,
     chat: undefined,
     deliveredIds: []
@@ -272,7 +309,7 @@ export function advanceNotificationDelivery(
   previous: NotificationSourceState | undefined,
   identityKey: string,
   scannedIds: string[],
-  { chat }: Omit<NotificationDeliveryScanFields, 'lastSuccessAt'> = {}
+  { chat }: Pick<NotificationDeliveryScanFields, 'chat'> = {}
 ) {
   const identityChanged = previous?.identityKey !== identityKey;
   // Older NodeSeek clients persisted timestamp fallbacks before recognizing the site's max_id.
@@ -291,18 +328,30 @@ export function advanceNotificationDelivery(
       if (!scanned.has(legacy) && known.delete(legacy)) known.add(id);
     }
   }
-  const delivered = new Set<string>();
-  const newIds: string[] = [];
-  for (const id of scannedIds) {
-    if (!id || delivered.has(id)) continue;
-    delivered.add(id);
-    if (baselineReady && !known.has(id)) newIds.push(id);
-  }
   const existingChat = baselineReady ? previous?.chat : undefined;
   const chatDelivery =
     chat && identityKey.startsWith('linuxdo:') ? decideChatDelivery(existingChat, chat, known) : undefined;
+  // Keep room for the active chat batch even when ordinary notifications fill the ledger.
+  const chatSlots = chatDelivery
+    ? Math.max(chatDelivery.rows.length, Math.min(chatDelivery.settled.size, NOTIFICATION_DELIVERY_ROW_LIMIT))
+    : 0;
+  const delivered = new Set<string>();
+  const newIds: string[] = [];
+  for (const id of scannedIds) {
+    if (delivered.size >= MAX_DELIVERED_IDS - chatSlots) break;
+    if (!id || delivered.has(id)) continue;
+    // Seed the whole observed window silently. A deferred new ID must remain unacknowledged for the next poll.
+    if (baselineReady && !known.has(id)) {
+      if (newIds.length >= NOTIFICATION_DELIVERY_ROW_LIMIT) continue;
+      newIds.push(id);
+    }
+    delivered.add(id);
+  }
   if (chatDelivery) {
-    for (const row of chatDelivery.rows) newIds.push(row.id);
+    for (const row of chatDelivery.rows) {
+      newIds.push(row.id);
+      delivered.add(row.id);
+    }
     for (const id of chatDelivery.settled) delivered.add(id);
   }
   // Reserve space for this scan and settled chat IDs before carrying older receipts forward.
@@ -332,7 +381,9 @@ export interface NotificationDeliveryCommit {
 
 export interface NotificationDeliveryScanFields {
   lastSuccessAt: string;
+  flow?: 'foreground' | 'background';
   chat?: ChatDeliveryScan;
+  nodeSeekCountOnly?: boolean;
 }
 
 export type NotificationDeliveryScope = Readonly<{ identityKey: string; deliveryGeneration: number }>;
@@ -383,6 +434,31 @@ export function notificationDeliveryAllowed(
   return current !== undefined && ownsNotificationDelivery(current, scope);
 }
 
+function backgroundResult(
+  before: NotificationBackgroundCheck | undefined,
+  at: string,
+  outcome: NotificationBackgroundCheck['outcome']
+): NotificationBackgroundCheck {
+  const lastSuccessAt = before?.outcome === 'success' ? before.at : before?.lastSuccessAt;
+  return { at, outcome, ...(outcome !== 'success' && lastSuccessAt ? { lastSuccessAt } : {}) };
+}
+
+export function recordBackgroundFailure(
+  source: NotificationSource,
+  scope: NotificationDeliveryScope,
+  outcome: NotificationBackgroundFailure
+) {
+  const at = new Date().toISOString();
+  return updateNotificationState((state) => {
+    if (!notificationDeliveryAllowed(state, source, scope)) return state;
+    const row = state.sources[source];
+    return replaceSourceState(state, source, {
+      ...row,
+      backgroundCheck: backgroundResult(row.backgroundCheck, at, outcome)
+    });
+  });
+}
+
 function notificationDeliveryPlanMatches(
   advanced: ReturnType<typeof advanceNotificationDelivery>,
   plan?: Pick<NotificationDeliveryCommit, 'expectedNewIds' | 'previousIdentifier'>
@@ -401,7 +477,7 @@ const currentDelivery = new Map<string, symbol>();
 // Rollback may restore delivery progress, never a newer permission or unread snapshot.
 type DeliveryProgress = Pick<
   NotificationSourceState,
-  'baselineReady' | 'deliveredIds' | 'chat' | 'nodeSeekDeliveryVersion'
+  'baselineReady' | 'deliveredIds' | 'chat' | 'nodeSeekDeliveryVersion' | 'nodeSeekEmptyAt' | 'backgroundCheck'
 >;
 
 export function recordNotificationDelivery(
@@ -421,13 +497,27 @@ export function recordNotificationDelivery(
     const advanced = advanceNotificationDelivery(sourceState, scope.identityKey, scannedIds, fields);
     newIds = advanced.newIds;
     if (!notificationDeliveryPlanMatches(advanced, delivery)) return current;
-    const { baselineReady, chat, nodeSeekDeliveryVersion, deliveredIds } = sourceState;
-    previous = { baselineReady, chat, nodeSeekDeliveryVersion, deliveredIds };
-    return replaceSourceState(current, source, {
-      ...advanced.state,
-      lastSuccessAt: fields.lastSuccessAt,
-      ...(delivery ? { notificationIdentifier: delivery.notificationIdentifier } : {})
-    });
+    const { baselineReady, chat, nodeSeekDeliveryVersion, nodeSeekEmptyAt, deliveredIds, backgroundCheck } =
+      sourceState;
+    const background = fields.flow === 'background';
+    previous = {
+      baselineReady,
+      chat,
+      nodeSeekDeliveryVersion,
+      nodeSeekEmptyAt,
+      deliveredIds,
+      ...(background ? { backgroundCheck } : {})
+    };
+    const next = advanced.state;
+    next.lastSuccessAt = fields.lastSuccessAt;
+    if (source === 'nodeseek' && !fields.nodeSeekCountOnly)
+      next.nodeSeekEmptyAt = scannedIds.length ? undefined : fields.lastSuccessAt;
+    if (background) {
+      const outcome = fields.chat?.incomplete ? 'chat-incomplete' : 'success';
+      next.backgroundCheck = backgroundResult(backgroundCheck, fields.lastSuccessAt, outcome);
+    }
+    if (delivery) next.notificationIdentifier = delivery.notificationIdentifier;
+    return replaceSourceState(current, source, next);
   });
   return operation.then((state) => {
     const token = delivery ? Symbol() : undefined;
@@ -495,7 +585,12 @@ export function recordNotificationSnapshot(
     return replaceSourceState(current, source, {
       ...previous,
       ...(previous.identityKey !== identityKey
-        ? { identityGeneration: (previous.identityGeneration ?? 0) + 1, chat: undefined }
+        ? {
+            identityGeneration: (previous.identityGeneration ?? 0) + 1,
+            chat: undefined,
+            backgroundCheck: undefined,
+            nodeSeekEmptyAt: undefined
+          }
         : {}),
       identityKey,
       unreadCount,

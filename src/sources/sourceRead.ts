@@ -17,7 +17,7 @@ import {
   getYaohuoRepliesDirect
 } from '@/sources/yaohuo/reader';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { getLinuxDoReplies, getLinuxDoReply, getLinuxDoTopic } from '@/sources/linuxdo/reader';
+import { getLinuxDoReplies, getLinuxDoReply, getLinuxDoTopic } from '@/sources/linuxdo/topic';
 import { isDiscourseSource, supportsRemoteReply } from '@/domain/forum/sourceCatalog';
 import type {
   Reply,

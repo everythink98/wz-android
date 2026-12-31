@@ -1,4 +1,5 @@
 import { isAllowedDataImageUrl } from '@/domain/forum/html';
+import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import {
   activeForumImagePreviewUrl as activePreviewUrl,
   createForumImageUrlResolver,
@@ -50,6 +51,15 @@ export interface ImagePreviewItem {
   originalUri: string;
   displaySize?: ImageDisplaySize;
   referrerPolicy?: MediaReferrerPolicy;
+}
+
+// 封面地址在任意站点都禁盘。只有 linux.do 内的封面按当前登录身份渲染，保存时导出实际显示的画面。
+export function previewImagePolicy(uri: string, source: ForumMediaRequestContext['contentSource'] = null) {
+  const packet = isLinuxDoPacketCover(uri);
+  return {
+    kind: packet && source === 'linuxdo' ? 'packet-cover' : 'image',
+    cachePolicy: packet ? 'none' : 'disk'
+  } as const;
 }
 
 export interface ImagePreviewList {

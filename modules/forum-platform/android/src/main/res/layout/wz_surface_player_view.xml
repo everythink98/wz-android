@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.wz.reader.ReaderPlayerView xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:app="http://schemas.android.com/apk/res-auto"
+  android:id="@id/surface_player_view"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent"
+  app:controller_layout_id="@layout/wz_video_controls"
+  app:show_timeout="3000"
+  app:play_icon="@drawable/wz_media_play"
+  app:pause_icon="@drawable/wz_media_pause"
+  app:surface_type="surface_view" />

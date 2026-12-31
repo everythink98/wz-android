@@ -9,7 +9,7 @@ import type { NormalizedReplyImageAsset } from './imageUpload';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
 import { loadLinuxDoUploadRules, prepareLinuxDoUploadImage } from '@/sources/linuxdo/imageUpload';
 import { LINUXDO_BASE_URL } from '@/sources/linuxdo/protocol';
-import { readLinuxDoReplyTarget } from '@/sources/linuxdo/reader';
+import { readLinuxDoReplyTarget } from '@/sources/linuxdo/topic';
 import { uploadNodeSeekReplyImage } from '@/sources/nodeimage/upload';
 import { uploadYaohuoReplyImage, uploadYaohuoVideo, type YaohuoImageBed } from '@/sources/yaohuo/imageUpload';
 

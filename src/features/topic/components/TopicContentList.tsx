@@ -1,7 +1,9 @@
-import { useTopicReplyOrder } from '../useTopicReplyOrder';
+import { useTopicPostlude } from './TopicPostlude';
+import { TopicReplySelection } from './TopicReplySelection';
+import { useTopicReplySearch } from './TopicReplySearch';
 import { useTopicVisibleAuthors } from '../useTopicVisibleAuthors';
 import { useTopicViewportPosition } from '../useTopicViewportPosition';
-import { replyEdgeKey, useTopicReplyEdgeLoad } from '../useTopicReplyEdgeLoad';
+import { useTopicReplyEdgeLoad } from '../useTopicReplyEdgeLoad';
 import { useTopicListRows } from '../useTopicListRows';
 import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentLoadingPlaceholder';
 import { TopicOpeningTitle, useOpeningTitle } from './TopicOpeningTitle';
@@ -14,7 +16,6 @@ import {
   type RefObject,
   useCallback,
   useContext,
-  useEffect,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -25,25 +26,17 @@ import {
   type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
-  type NativeTouchEvent,
   type StyleProp,
   type ViewStyle,
-  Keyboard,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  ToastAndroid,
   useWindowDimensions,
-  View,
-  type TextInputInstance,
-  type ViewInstance
+  View
 } from 'react-native';
-import { SearchField } from '@/ui/controls/InputControls';
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
-import * as Clipboard from 'expo-clipboard';
 import { type CustomBlockRenderer } from 'react-native-render-html';
-import { Bookmark, BookmarkCheck, ChevronDown, ThumbsUp, X } from 'lucide-react-native';
 import { useTopicReadingViewport } from '../useTopicReadingViewport';
 import { stableTextHash } from '../model/contentIdentity';
 import type {
@@ -58,67 +51,33 @@ import type {
 import { topicKey } from '@/domain/forum/entityKeys';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
 import type { HtmlRenderers } from '../rendering/types';
-import type { ReplyFilter } from '../model/types';
 import { formatDateTime, forumAccessRequirementText } from '@/domain/forum/presentation';
 import { contentBoundaryForContinuation } from '../rendering/htmlStyles';
 
 import { FORUM_NODESEEK_STARDUST_TAG as NODESEEK_STARDUST_PLACEHOLDER_TAG } from '@/domain/forum/contentTags';
 import { nodeSeekStardustReceiveFromAttributes } from '@/domain/forum/structuredComposer';
-import {
-  topicStatusBadgeColorStyle,
-  topicStatusBadgeTextColorStyle,
-  topicTagColorStyles,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
-import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
+import { topicStatusBadgeColorStyle, topicStatusBadgeTextColorStyle, topicTagColorStyles } from '@/ui/theme/tokens';
+import { AppButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
-import { PopupMenu, PopupMenuItem } from '@/ui/controls/PopupMenu';
-import { PillRail } from '@/ui/controls/SelectionControls';
-import { TOUCH_HIT_SLOP } from '@/ui/controls/touchTarget';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { TOPIC_DETAIL_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
 import { reportScrollPositionSync } from '@/ui/list/reportScrollPositionSync';
 import { topicWithAuthorFallback, userFromTopic } from '@/domain/forum/userNavigation';
-import type { InteractionType } from '@/domain/forum/topicActionState';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { linuxDoReactionStats, type DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
-import {
-  addBoostAction,
-  LinuxDoBoostButton,
-  LinuxDoBoosts,
-  LinuxDoReactionButton,
-  useLinuxDoInteractionOverlayOpen
-} from './LinuxDoPostInteractions';
-import { referencedPostAuthorName, replyForQuotedPost } from '@/domain/forum/quotedPosts';
-import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
-import {
-  TopicPolls,
-  pollSelectionBaseline,
-  selectedPollOptions,
-  type TogglePollSelection,
-  type TopicPollSelections
-} from './TopicPolls';
+import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
+import { useLinuxDoInteractionOverlayOpen } from './LinuxDoPostInteractions';
+import { TopicPolls, useTopicPollSelections } from './TopicPolls';
 import { AcceptedAnswerPreview } from './AcceptedAnswerPreview';
-import { DetailActionButton } from './TopicActionBar';
-import { canShowNodeSeekReactions, NodeSeekReactionButtons } from './NodeSeekPostInteractions';
 import { OpeningQuote } from './TopicBodyQuoteCard';
 import { MemoizedTopicContentBlock } from './TopicContentBlock';
-import { DiscourseReactionPill, MemoizedReplyItem, NodeSeekStatPill, nodeSeekTopicReactionStats } from './ReplyItem';
-import { TopicCopySurface } from './TopicCopySurface';
+import { MemoizedReplyItem } from './ReplyItem';
 import { topicStatusBadges } from '../model/topicHeaderModel';
 import type { TopicActionsController } from '../actions/useTopicActionsController';
 import type { useHtmlRenderingController } from '../rendering/useHtmlRenderingController';
 import { type TopicSessionController } from '../useTopicSessionController';
 import type { TopicScreenRead } from '../useTopicController';
 import { buildTopicOpeningContent, type TopicContentItem } from '../model/topicOpeningPresentation';
-import {
-  getReplyKey,
-  replyBodyCopyText,
-  topicListItemSpacing,
-  type ReplyRow,
-  type TopicReplyListItem
-} from '../model/replyListModel';
+import { getReplyKey, topicListItemSpacing, type ReplyRow, type TopicReplyListItem } from '../model/replyListModel';
 import {
   topicListCompiledRow,
   terminalImagePanelFrame,
@@ -139,14 +98,12 @@ import {
 import { ManagedTopicContentVideo } from '../media/ManagedTopicContentVideo';
 import { TopicListMediaProvider, TopicMediaFlashList } from '../media/TopicMediaFlashList';
 import { useTopicListViewport } from '../useTopicListViewport';
-import { diagnosticRef, type DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { TopicSplitDisclosureProvider, TopicSplitDisclosureScope } from '../rendering/TopicSplitDisclosure';
 import { TopicBodyEngine, TopicBodyConfig, useTopicBodyRenderers } from '../rendering/TopicBodyRenderer';
 import type { CompiledForumContentRow, ForumContentPart } from '@/domain/forum/topicContentSplit';
 import { TopicTableScrollProvider } from '../rendering/topicTableRenderers';
 import { NodeSeekStardustCard } from './NodeSeekStardustCard';
-import { DiscoursePolicyPanel } from '@/ui/content/DiscoursePolicyPanel';
 import {
   TopicSelectionRowProvider,
   TopicSelectionSurface,
@@ -396,43 +353,6 @@ function TopicListItemFrame({
   );
 }
 
-function YaohuoFavoriteButton({
-  actionBusy,
-  bookmarked,
-  pending,
-  verify,
-  onPress,
-  styles,
-  theme
-}: {
-  actionBusy: boolean;
-  bookmarked?: boolean;
-  pending: boolean;
-  verify?: boolean;
-  onPress: () => void;
-  styles: TopicStyles;
-  theme: ReaderTheme;
-}) {
-  const stateKnown = bookmarked !== undefined;
-  return (
-    <DetailActionButton
-      active={bookmarked === true}
-      tone={stateKnown ? 'favorite' : 'primary'}
-      accessibilityLabel={
-        verify ? '核对妖火收藏状态' : stateKnown ? (bookmarked ? '取消收藏' : '收藏') : '收藏状态未加载'
-      }
-      icon={Bookmark}
-      activeIcon={BookmarkCheck}
-      label={verify ? '核对收藏状态' : stateKnown ? '收藏' : '状态未知'}
-      styles={styles}
-      theme={theme}
-      pending={pending}
-      disabled={actionBusy || pending || (!stateKnown && !verify)}
-      onPress={onPress}
-    />
-  );
-}
-
 export type TopicContentProps = {
   active?: boolean;
   actions: TopicActionsController;
@@ -495,9 +415,6 @@ export const TopicContentList = memo(function TopicContentList({
     deleteReply: onDeleteReply,
     editReply: onEditReply,
     interactOnNodeSeek: onInteract,
-    bookmarkOnDiscourseSite: onDiscourseBookmark,
-    collectOnNodeSeekSite: onNodeSeekCollection,
-    favoriteOnYaohuoSite: onYaohuoFavorite,
     lockNodeSeekPoll: onLockPoll,
     votePoll: onVotePoll,
     policySubmissions,
@@ -506,7 +423,6 @@ export const TopicContentList = memo(function TopicContentList({
   const { selectedTopic, commentQuery, debouncedCommentQuery: replyHighlightQuery, replyFilter, replyOrder } = state;
   const {
     topicReplies: sourceReplies,
-    loadedQuotedReplies,
     loadingMoreReplies,
     loadingPreviousReplies,
     replyStartError,
@@ -540,22 +456,33 @@ export const TopicContentList = memo(function TopicContentList({
     mediaSessionIdentity,
     nodeSeekMediaUserAgent
   } = html;
-  const commentSearchRef = useRef<TextInputInstance>(null);
-  const commentSearchContainerRef = useRef<ViewInstance>(null);
-  const commentSearchMeasureRequestRef = useRef(0);
-  const commentSearchActive = active && commentSearchFocused && state.replyComposerIntent.kind === 'closed';
-  const commentSearchScopeRef = useCommittedRef(commentSearchActive);
-  const commentSearchTouchRef = useRef<NativeTouchEvent | null>(null);
+  const {
+    field: commentSearch,
+    reveal: revealCommentSearch,
+    onListTouchStart
+  } = useTopicReplySearch({
+    active: active && commentSearchFocused && state.replyComposerIntent.kind === 'closed',
+    list: topicScrollRef,
+    value: commentQuery,
+    onChangeText: onCommentQueryChange,
+    onFocusChange: onCommentSearchFocusChange
+  });
   const endedEmpty = topic?.source === 'yaohuo' && topic.closed && topic.replyCount === 0 && sourceReplies.length === 0;
   const { settings, styles, theme } = useReaderThemeStyles(createTopicStyles);
-  const { fontScale: systemFontScale, height: windowHeight, width: windowWidth } = useWindowDimensions();
-  const replyOrderMenuTriggerRef = useRef<ViewInstance>(null);
+  const { fontScale: systemFontScale } = useWindowDimensions();
   const item = useMemo(() => topicWithAuthorFallback(topic, selectedTopic) || selectedTopic, [topic, selectedTopic]);
   // Removing the live rows while the opening refetches clamps the native
   // viewport to the end of the opening, before a refresh can restore it.
   const canShowReplies = Boolean(topic);
   const detailTopicStateKey = topicKey(item);
-  const detailTopicDiagnosticRef = diagnosticRef('topic', detailTopicStateKey);
+  const {
+    topicRef: detailTopicDiagnosticRef,
+    viewport: nativeViewportRef,
+    recordLayout,
+    recordPosition,
+    recordScroll,
+    recordScrollCommand
+  } = useTopicListViewport(detailTopicStateKey, item.source, replyOrder, read);
   const topicResponseReadyRef = useRef<{ readyAt: number; topicKey: string } | null>(null);
   const topicResponseReadyCandidate = topic
     ? topicResponseReadyRef.current?.topicKey === detailTopicStateKey
@@ -575,8 +502,6 @@ export const TopicContentList = memo(function TopicContentList({
     }
   }, [detailTopicStateKey, topic, topicResponseReadyCandidate]);
 
-  const repliesPartialStatus =
-    replyRowsPartial && sourceReplies.length > 0 ? `部分评论未能读取，已显示 ${sourceReplies.length} 条` : '';
   const renderReplyErrorState = useCallback(
     (error: SourceErrorInfo | null, edge?: 'start' | 'end') =>
       error ? (
@@ -588,75 +513,10 @@ export const TopicContentList = memo(function TopicContentList({
     [retryReplies, styles]
   );
   const itemSource = topic?.source;
-  const recordScrollCommand = useCallback(
-    (
-      scrollReason: NonNullable<DiagnosticFields['scrollReason']>,
-      target: Pick<DiagnosticFields, 'targetIndex' | 'offset'>
-    ) => {
-      const fields = { source: item.source, topicRef: detailTopicDiagnosticRef, scrollReason, ...target };
-      const trace = beginDiagnosticTrace('topic', 'scroll-command', fields);
-      finishDiagnosticTrace(trace, 'success', fields);
-    },
-    [detailTopicDiagnosticRef, item.source]
-  );
   const loadedReplyCount = sourceReplies.length;
-  const firstReplyFloor = sourceReplies[0]?.floor;
-  const lastReplyFloor = sourceReplies.at(-1)?.floor;
-  const replyWindowCursor = `${replyEdgeKey(read.replyPreviousCursor)}:${replyEdgeKey(read.replyNextCursor)}`;
-  useEffect(() => {
-    const fields = {
-      source: item.source,
-      topicRef: detailTopicDiagnosticRef,
-      cursorRef: diagnosticRef('cursor', `${detailTopicStateKey}:${replyOrder}:${replyWindowCursor}`),
-      replyOrder,
-      itemCount: loadedReplyCount,
-      firstFloor: firstReplyFloor,
-      lastFloor: lastReplyFloor
-    };
-    const trace = beginDiagnosticTrace('topic', 'scroll-window', fields);
-    finishDiagnosticTrace(trace, 'success', fields);
-  }, [
-    detailTopicDiagnosticRef,
-    detailTopicStateKey,
-    firstReplyFloor,
-    item.source,
-    lastReplyFloor,
-    loadedReplyCount,
-    replyOrder,
-    replyWindowCursor
-  ]);
   const newReplyFloorStart = read.newReplyFloorStart ?? Number.POSITIVE_INFINITY;
   const topicSessionKey = JSON.stringify([detailTopicStateKey, mediaSessionIdentity]);
-  const [localPolls, setLocalPolls] = useState<{ owner: string; selections: TopicPollSelections }>({
-    owner: topicSessionKey,
-    selections: {}
-  });
-  if (localPolls.owner !== topicSessionKey) setLocalPolls({ owner: topicSessionKey, selections: {} });
-  const pollSelections = localPolls.selections;
-  const togglePollSelection = useCallback<TogglePollSelection>(
-    (key, poll, optionId) => {
-      setLocalPolls((current) => {
-        if (current.owner !== topicSessionKey) return current;
-        if (optionId === null) {
-          if (!current.selections[key]) return current;
-          const selections = { ...current.selections };
-          delete selections[key];
-          return { owner: topicSessionKey, selections };
-        }
-        const selected = selectedPollOptions(poll, current.selections[key]);
-        const next = poll.multiple
-          ? selected.includes(optionId)
-            ? selected.filter((id) => id !== optionId)
-            : [...selected, optionId]
-          : [optionId];
-        return {
-          owner: topicSessionKey,
-          selections: { ...current.selections, [key]: { baseline: pollSelectionBaseline(poll), choices: next } }
-        };
-      });
-    },
-    [topicSessionKey]
-  );
+  const { pollSelections, togglePollSelection } = useTopicPollSelections(topicSessionKey);
 
   const topicColumnStyle = useMemo(() => ({ width: contentWidth }), [contentWidth]);
   const { accessRequirement, contentHtml = '', id = '', polls, preparedContent } = topic || {};
@@ -669,146 +529,6 @@ export const TopicContentList = memo(function TopicContentList({
   );
   const { contentItems: topicContentItems, standalonePolls, showsAccessNotice: topicShowsAccessNotice } = opening;
   const titleOnlyV2ex = topic?.source === 'v2ex' && !topicContentItems.length && !standalonePolls;
-  const topicPostActions = useMemo(() => {
-    if (!topic || topicShowsAccessNotice) return null;
-    if (topic.source === 'v2ex') {
-      return !titleOnlyV2ex && typeof topic.upvoteCount === 'number' ? (
-        <View style={styles.topicStatRail}>
-          <NodeSeekStatPill label="UP 票" value={topic.upvoteCount} styles={styles} />
-        </View>
-      ) : null;
-    }
-    if (topic.source === 'yaohuo') {
-      const bookmarkDecision = decisionFor({ action: 'bookmark' });
-      if (!bookmarkDecision.allowed && bookmarkDecision.reason !== 'pending') return null;
-      return (
-        <View style={styles.topicPrimaryActions}>
-          <YaohuoFavoriteButton
-            actionBusy={actionBusy}
-            pending={bookmarkDecision.reason === 'pending'}
-            bookmarked={yaohuoBookmarked ?? topic.bookmarked}
-            verify={bookmarkDecision.reason === 'verify'}
-            onPress={onYaohuoFavorite}
-            styles={styles}
-            theme={theme}
-          />
-        </View>
-      );
-    }
-    const interactionDecision = (interaction: InteractionType) =>
-      decisionFor({ action: 'like', interaction, target: topic });
-    const bookmarkDecision = decisionFor({ action: 'bookmark' });
-    const canBookmark = bookmarkDecision.allowed || bookmarkDecision.reason === 'pending';
-    const renderBookmark = () => {
-      const { allowed, reason } = bookmarkDecision;
-      const nodeSeek = topic.source === 'nodeseek';
-      const bookmarked = Boolean(nodeSeek ? topic.collected : topic.bookmarked);
-      return (
-        <DetailActionButton
-          active={bookmarked}
-          tone="favorite"
-          accessibilityLabel={reason === 'verify' ? '核对收藏状态' : bookmarked ? '取消收藏' : '收藏'}
-          count={nodeSeek ? topic.collectionCount : undefined}
-          icon={Bookmark}
-          activeIcon={BookmarkCheck}
-          label={reason === 'verify' ? '收藏待核对' : '收藏'}
-          pending={reason === 'pending'}
-          styles={styles}
-          theme={theme}
-          disabled={actionBusy || !allowed}
-          onPress={nodeSeek ? onNodeSeekCollection : onDiscourseBookmark}
-        />
-      );
-    };
-    if (topic.source === 'nodeseek') {
-      const upvoteDecision = interactionDecision('upvote');
-      const likeDecision = interactionDecision('like');
-      const dislikeDecision = interactionDecision('dislike');
-      const canReact = canShowNodeSeekReactions(upvoteDecision, likeDecision, dislikeDecision);
-      const stats = canReact ? [] : nodeSeekTopicReactionStats(topic, !canBookmark);
-      if (!canReact && !canBookmark && !stats.length) return null;
-      return (
-        <>
-          {stats.length ? (
-            <View style={styles.topicStatRail}>
-              {stats.map((stat) => (
-                <NodeSeekStatPill key={stat.label} label={stat.label} value={stat.value} styles={styles} />
-              ))}
-            </View>
-          ) : null}
-          {canReact || canBookmark ? (
-            <View style={styles.topicPrimaryActions}>
-              {canReact ? (
-                <NodeSeekReactionButtons
-                  post={topic}
-                  upvote={upvoteDecision}
-                  like={likeDecision}
-                  dislike={dislikeDecision}
-                  actionBusy={actionBusy}
-                  onInteract={onInteract}
-                  styles={styles}
-                  theme={theme}
-                />
-              ) : null}
-              {canBookmark ? renderBookmark() : null}
-            </View>
-          ) : null}
-        </>
-      );
-    }
-    if (!isDiscourseSource(topic.source)) return null;
-    const likeDecision = interactionDecision('like');
-    const canLike = likeDecision.allowed || likeDecision.reason === 'pending';
-    const boost = addBoostAction(topic, decisionFor);
-    const stats = linuxDoReactionStats(topic, discourseEmojiUrls);
-    const showActions = canLike || canBookmark || boost;
-    if (!showActions && !stats.length && !topic.siteExtension?.boosts?.length) return null;
-    return (
-      <>
-        {stats.length ? (
-          <View style={styles.topicStatRail}>
-            {stats.map((stat) => (
-              <DiscourseReactionPill compact contentSource={topic.source} key={stat.id} stat={stat} styles={styles} />
-            ))}
-          </View>
-        ) : null}
-        {showActions ? (
-          <View style={styles.topicPrimaryActions}>
-            {canLike ? (
-              <LinuxDoReactionButton
-                post={topic}
-                tone="success"
-                accessibilityLabel={topic.liked ? '取消赞' : '点赞'}
-                icon={ThumbsUp}
-                label="赞"
-                pending={likeDecision.reason === 'pending'}
-                styles={styles}
-                theme={theme}
-                disabled={actionBusy || !likeDecision.allowed}
-              />
-            ) : null}
-            <LinuxDoBoostButton action={boost} styles={styles} theme={theme} disabled={actionBusy} />
-            {canBookmark ? renderBookmark() : null}
-          </View>
-        ) : null}
-        {topic.source === 'linuxdo' ? <LinuxDoBoosts post={topic} /> : null}
-      </>
-    );
-  }, [
-    actionBusy,
-    decisionFor,
-    discourseEmojiUrls,
-    onDiscourseBookmark,
-    onInteract,
-    onNodeSeekCollection,
-    onYaohuoFavorite,
-    styles,
-    theme,
-    titleOnlyV2ex,
-    topic,
-    topicShowsAccessNotice,
-    yaohuoBookmarked
-  ]);
   const firstOpeningRowKey = topicContentItems[0]?.key;
   const renderTopicListItemFrame = useCallback(
     (children: ReactNode, key?: string) => {
@@ -850,96 +570,18 @@ export const TopicContentList = memo(function TopicContentList({
     ),
     [actionBusy, decisionFor, onLockPoll, onVotePoll, pollSelections, styles, theme, togglePollSelection]
   );
-  const openingPage = read.openingPage;
-  const topicPostlude = useMemo(() => {
-    const policy = topic?.source === 'linuxdo' ? topic.policy : undefined;
-    const cursor = !topicShowsAccessNotice && topic?.yaohuoContinuation;
-    if (
-      !(cursor && openingPage) &&
-      !topic?.editHistory?.length &&
-      !standalonePolls &&
-      !topicPostActions &&
-      !(policy && !topicShowsAccessNotice)
-    )
-      return null;
-    const policySubmission = policy ? policySubmissions[policy.postId] : undefined;
-    return (
-      <>
-        {cursor && openingPage
-          ? renderTopicListItemFrame(
-              <View style={[styles.topicFooter, topicColumnStyle]}>
-                <AppButton
-                  variant="ghost"
-                  label={openingPage.error ? '重试加载正文' : `加载更多(${cursor.page}/${cursor.total})`}
-                  loading={openingPage.loading}
-                  onPress={() => void openingPage.load()}
-                />
-              </View>,
-              'topic-opening-page'
-            )
-          : null}
-        {topic?.editHistory?.length
-          ? renderTopicListItemFrame(
-              <View style={[styles.editHistory, topicColumnStyle]}>
-                <Text accessibilityRole="header" style={styles.pollMetaSummary}>
-                  修改记录
-                </Text>
-                <View style={styles.editHistoryEntries}>
-                  {topic.editHistory.map((entry, index) => (
-                    <Text key={index} style={styles.editHistoryEntry}>
-                      <Text style={styles.editHistoryAuthor}>{entry.author}</Text> · {entry.time}
-                    </Text>
-                  ))}
-                </View>
-              </View>,
-              'topic-edit-history'
-            )
-          : null}
-        {policy
-          ? renderTopicListItemFrame(
-              <View style={[styles.replyListItem, topicColumnStyle]}>
-                <DiscoursePolicyPanel
-                  policy={policy}
-                  busy={actionBusy}
-                  disabled={!decisionFor({ action: 'policy' }).allowed || Boolean(policySubmission)}
-                  status={policySubmission ? '请刷新公告核对阅读状态' : undefined}
-                  onSetAcceptance={(accepted) => void onSetPolicyAcceptance(policy, accepted)}
-                />
-              </View>,
-              'topic-policy'
-            )
-          : null}
-        {standalonePolls
-          ? renderTopicListItemFrame(
-              <View style={[styles.replyListItem, topicColumnStyle]}>
-                <View style={styles.articleBody}>{renderPolls(standalonePolls, 'topic', topic?.source)}</View>
-              </View>,
-              'topic-polls'
-            )
-          : null}
-        {topicPostActions
-          ? renderTopicListItemFrame(
-              <View style={[styles.topicPostActionArea, topicColumnStyle]}>{topicPostActions}</View>,
-              'topic-actions'
-            )
-          : null}
-      </>
-    );
-  }, [
-    actionBusy,
-    decisionFor,
-    standalonePolls,
-    openingPage,
-    onSetPolicyAcceptance,
-    policySubmissions,
+  const topicPostlude = useTopicPostlude({
+    actions,
+    columnStyle: topicColumnStyle,
+    discourseEmojiUrls,
+    opening,
+    openingPage: read.openingPage,
+    renderFrame: renderTopicListItemFrame,
     renderPolls,
-    renderTopicListItemFrame,
-    styles,
+    titleOnlyV2ex,
     topic,
-    topicColumnStyle,
-    topicPostActions,
-    topicShowsAccessNotice
-  ]);
+    yaohuoBookmarked
+  });
   const positionCommand = read.readingEntry?.command;
   const {
     topicListItems,
@@ -973,18 +615,6 @@ export const TopicContentList = memo(function TopicContentList({
     fontScale: settings.fontScale,
     highlightColor: theme.primarySoft
   });
-  const { repliesByFloor } = replyQuotes;
-  const {
-    answer: acceptedAnswer,
-    reply: acceptedAnswerReply,
-    expanded: acceptedAnswerExpanded,
-    viewKey: acceptedAnswerViewKey,
-    loading: acceptedAnswerLoading,
-    loadedTarget: loadedAcceptedReplyTarget,
-    expand: changeAcceptedAnswerExpanded,
-    revealFull: revealAcceptedAnswerFull,
-    load: loadAcceptedAnswer
-  } = accepted;
   const catalogReadyElapsedRef = useRef<{ elapsedMs?: number; topicRef: string }>({ topicRef: '' });
   useLayoutEffect(() => {
     onImagePreviewDescriptors(imagePreviewDescriptors);
@@ -999,13 +629,6 @@ export const TopicContentList = memo(function TopicContentList({
       topicRef: detailTopicDiagnosticRef
     };
   }, [detailTopicDiagnosticRef, imagePreviewDescriptors, onImagePreviewDescriptors, topicResponseReadyCandidate]);
-  const copyAcceptedAnswerToClipboard = useCallback(() => {
-    const copyText = acceptedAnswerReply && replyBodyCopyText(acceptedAnswerReply);
-    if (!copyText) return;
-    void Clipboard.setStringAsync(copyText)
-      .then(() => ToastAndroid.show('评论已复制', ToastAndroid.SHORT))
-      .catch(() => ToastAndroid.show('复制失败', ToastAndroid.SHORT));
-  }, [acceptedAnswerReply]);
   const layout = `${contentWidth}:${systemFontScale}:${settings.fontFamily}:${settings.fontScale}:${settings.lineHeight}`;
   const readingLayout = 'r2-' + stableTextHash(layout) + '-';
   const topicSelectionSessionKey = detailTopicStateKey + ':' + layout;
@@ -1038,65 +661,6 @@ export const TopicContentList = memo(function TopicContentList({
     if (!topic) setLoadedDetailKey('');
   }, [topic]);
   const onListLoad = useCallback(() => setLoadedDetailKey(detailTopicStateKey), [detailTopicStateKey]);
-  const {
-    visible: replyOrderMenuOpen,
-    placement: replyOrderMenuPlacement,
-    open: openReplyOrderMenu,
-    close: closeReplyOrderMenu,
-    select: selectReplyOrder
-  } = useTopicReplyOrder({
-    active,
-    windowHeight,
-    windowWidth,
-    trigger: replyOrderMenuTriggerRef,
-    order: replyOrder,
-    changeOrder: onReplyOrderChange
-  });
-  const replyOrderLabel = replyOrder === 'newest' ? '倒序' : '正序';
-  const {
-    viewport: nativeViewportRef,
-    recordLayout,
-    recordPosition,
-    recordScroll
-  } = useTopicListViewport(detailTopicStateKey, item.source, detailTopicDiagnosticRef);
-  const revealCommentSearch = useCallback(() => {
-    const request = ++commentSearchMeasureRequestRef.current;
-    if (!commentSearchScopeRef.current || !Keyboard.isVisible()) return;
-    const container = commentSearchContainerRef.current;
-    const scroller = topicScrollRef.current?.getNativeScrollRef()?.getNativeScrollRef();
-    if (!container || !scroller) return;
-    container.measureInWindow((_x, y, _width, height) => {
-      const keyboard = Keyboard.metrics();
-      if (!keyboard || y + height + 12 <= keyboard.screenY) return;
-      // Android can scroll for focus before FlashList accepts that offset.
-      container.measureLayout(scroller, (_left, contentY, _contentWidth, contentHeight) => {
-        scroller.measureInWindow((_scrollX, viewportY, _viewportWidth, viewportHeight) => {
-          const currentKeyboard = Keyboard.metrics();
-          if (
-            !currentKeyboard ||
-            !commentSearchScopeRef.current ||
-            request !== commentSearchMeasureRequestRef.current ||
-            container !== commentSearchContainerRef.current ||
-            scroller !== topicScrollRef.current?.getNativeScrollRef()?.getNativeScrollRef()
-          )
-            return;
-          const visibleHeight = Math.min(viewportHeight, currentKeyboard.screenY - viewportY);
-          if (visibleHeight <= 0) return;
-          topicScrollRef.current?.scrollToOffset({
-            animated: false,
-            offset: Math.max(0, contentY + contentHeight + 12 - visibleHeight)
-          });
-        });
-      });
-    });
-  }, [commentSearchScopeRef, topicScrollRef]);
-  useLayoutEffect(() => {
-    if (commentSearchActive) revealCommentSearch();
-  }, [commentSearchActive, revealCommentSearch]);
-  useEffect(() => {
-    const subscription = Keyboard.addListener('keyboardDidShow', revealCommentSearch);
-    return () => subscription.remove();
-  }, [revealCommentSearch]);
   const {
     confirm: confirmTargetPosition,
     cancel: cancelTargetPosition,
@@ -1165,8 +729,8 @@ export const TopicContentList = memo(function TopicContentList({
     topicKey: detailTopicStateKey,
     sessionIdentity: quoteSessionIdentity,
     viewport: readingVisibleRef,
-    expandedAnswer: acceptedAnswerExpanded ? acceptedAnswerReply : undefined,
-    repliesByFloor,
+    expandedAnswer: accepted?.expanded ? accepted.reply : undefined,
+    repliesByFloor: replyQuotes.repliesByFloor,
     showAuthors: read.showVisibleQuoteAuthors
   });
   const handleViewableItemsChanged = useCallback(
@@ -1202,11 +766,13 @@ export const TopicContentList = memo(function TopicContentList({
     },
     [beginEdgeScroll, cancelTargetPosition, interact, onCancelReplyLocation]
   );
-  const scrollToAcceptedAnswer = useCallback(() => {
-    if (!loadedAcceptedReplyTarget) return;
-    stopReplyScroll();
-    requestReplyLocation(loadedAcceptedReplyTarget);
-  }, [loadedAcceptedReplyTarget, requestReplyLocation, stopReplyScroll]);
+  const scrollToAcceptedAnswer = useCallback(
+    (target: ReplyLocationTarget) => {
+      stopReplyScroll();
+      requestReplyLocation(target);
+    },
+    [requestReplyLocation, stopReplyScroll]
+  );
   const renderWindowLoad = useCallback(
     (edge: 'start' | 'end') => {
       const start = edge === 'start';
@@ -1586,6 +1152,85 @@ export const TopicContentList = memo(function TopicContentList({
       end: styles.replyLocationEnd
     };
   }, [contentWidth, highlightedTargetKey, styles]);
+  const replyStatus = useMemo(() => {
+    const error = renderReplyErrorState(repliesError);
+    const partial = replyRowsPartial && loadedReplyCount > 0;
+    const updates = read.hasNewReplies ? '有新回复' : unreadReplyCount > 0 ? `较上次多 ${unreadReplyCount} 条回复` : '';
+    const replyControls = (
+      <View style={[styles.replyHeader, topicColumnStyle]}>
+        <View style={styles.sectionHeader}>
+          <Text style={titleOnlyV2ex ? styles.panelTitle : styles.sectionTitle}>
+            {titleOnlyV2ex ? '回复' : '回复列表'}
+            {typeof replyDisplayCount === 'number' ? (
+              <Text style={styles.countText}> {replyDisplayCount} 条</Text>
+            ) : null}
+          </Text>
+        </View>
+        {partial ? (
+          <Text style={[styles.noticeText, titleOnlyV2ex && styles.titleOnlyNoticeText]}>
+            {`部分评论未能读取，已显示 ${loadedReplyCount} 条`}
+          </Text>
+        ) : null}
+        {!endedEmpty ? (
+          <>
+            <TopicReplySelection
+              active={active}
+              filter={replyFilter}
+              order={replyOrder}
+              onFilterChange={onReplyFilterChange}
+              onOrderChange={onReplyOrderChange}
+            />
+            {updates ? <Text style={styles.noticeText}>{updates}</Text> : null}
+            {commentSearch}
+          </>
+        ) : null}
+        {hasReplies ? error : null}
+      </View>
+    );
+    if (hasReplies) return { replyControls, emptyReplies: null };
+
+    const empty = repliesLoading ? (
+      <TopicRepliesPlaceholder
+        active={active && listVisible}
+        label={replyOrder === 'newest' ? '正在读取最新回复' : '加载回复中'}
+        styles={styles}
+      />
+    ) : error ? (
+      error
+    ) : loadedReplyCount > 0 ? (
+      <RecoverableEmptyState
+        message="已加载的回复中没有匹配项"
+        actionLabel="显示全部回复"
+        onAction={clearReplyFilters}
+      />
+    ) : (
+      <EmptyText text="暂无回复" />
+    );
+    return { replyControls, emptyReplies: <View style={[styles.replyListItem, topicColumnStyle]}>{empty}</View> };
+  }, [
+    active,
+    clearReplyFilters,
+    commentSearch,
+    endedEmpty,
+    hasReplies,
+    listVisible,
+    loadedReplyCount,
+    onReplyFilterChange,
+    onReplyOrderChange,
+    read.hasNewReplies,
+    renderReplyErrorState,
+    repliesError,
+    repliesLoading,
+    replyDisplayCount,
+    replyFilter,
+    replyOrder,
+    replyRowsPartial,
+    styles,
+    titleOnlyV2ex,
+    topicColumnStyle,
+    unreadReplyCount
+  ]);
+
   const renderListItem = useCallback<ListRenderItem<TopicListItem>>(
     ({ index, item: listItem }) => {
       if (listItem.type === 'topicHeader') return listHeader;
@@ -1607,183 +1252,29 @@ export const TopicContentList = memo(function TopicContentList({
         );
       }
       if (listItem.type === 'topicAcceptedAnswer') {
-        if (!acceptedAnswer || !topic) return null;
+        if (!accepted || !topic) return null;
         return renderTopicListItemFrame(
           <View style={[styles.replyListItem, topicColumnStyle]}>
             <AcceptedAnswerPreview
-              key={acceptedAnswer.instanceKey}
-              contentSource={topic.source}
-              expanded={acceptedAnswerExpanded}
-              floor={acceptedAnswer.floor}
+              key={accepted.instanceKey}
+              answer={accepted}
+              topic={topic}
+              quotes={replyQuotes}
               fullAnswerVisible={!listItem.preview}
-              loading={acceptedAnswerLoading}
-              quoteAuthorName={(quote) =>
-                referencedPostAuthorName(
-                  replyForQuotedPost(quote.reference, topic.source, topic.id, repliesByFloor, loadedQuotedReplies),
-                  quote.author?.label
-                )
-              }
-              reply={acceptedAnswerReply}
-              styles={styles}
-              theme={theme}
-              onExpandedChange={changeAcceptedAnswerExpanded}
-              onLoad={loadAcceptedAnswer}
-              onReadMore={loadedAcceptedReplyTarget ? scrollToAcceptedAnswer : revealAcceptedAnswerFull}
+              onLocateReply={scrollToAcceptedAnswer}
             >
-              {listItem.content.length ? (
-                <TopicCopySurface ownerKey={acceptedAnswerViewKey} onCopy={copyAcceptedAnswerToClipboard}>
-                  {listItem.content.map((content) => renderOpeningContent(listItem, content))}
-                </TopicCopySurface>
-              ) : null}
+              {listItem.content.length
+                ? listItem.content.map((content) => renderOpeningContent(listItem, content))
+                : null}
             </AcceptedAnswerPreview>
           </View>,
           listItem.key
         );
       }
-      if (listItem.type === 'topicPostlude') {
-        return topicPostlude;
-      }
-      if (listItem.type === 'replyControls') {
-        return renderTopicListItemFrame(
-          <View style={[styles.replyHeader, topicColumnStyle]}>
-            <View style={styles.sectionHeader}>
-              <Text style={titleOnlyV2ex ? styles.panelTitle : styles.sectionTitle}>
-                {titleOnlyV2ex ? '回复' : '回复列表'}
-                {typeof replyDisplayCount === 'number' ? (
-                  <Text style={styles.countText}> {replyDisplayCount} 条</Text>
-                ) : null}
-              </Text>
-            </View>
-            {repliesPartialStatus ? (
-              <Text style={[styles.noticeText, titleOnlyV2ex && styles.titleOnlyNoticeText]}>
-                {repliesPartialStatus}
-              </Text>
-            ) : null}
-            {!endedEmpty ? (
-              <>
-                <View style={styles.replySelectionRow}>
-                  <View style={styles.replyFilterRailSlot}>
-                    <PillRail
-                      layout="wrap"
-                      variant="subtabs"
-                      items={[
-                        { value: 'all', label: '全部' },
-                        { value: 'author', label: '只看楼主' },
-                        { value: 'images', label: '只看带图' }
-                      ]}
-                      value={replyFilter}
-                      onChange={(value) => onReplyFilterChange(value as ReplyFilter)}
-                    />
-                  </View>
-                  <Pressable
-                    ref={replyOrderMenuTriggerRef}
-                    collapsable={false}
-                    accessibilityRole="button"
-                    accessibilityLabel={`回复排序，当前${replyOrderLabel}`}
-                    accessibilityState={{ expanded: replyOrderMenuOpen }}
-                    hitSlop={TOUCH_HIT_SLOP}
-                    style={styles.replyOrderButton}
-                    onPress={openReplyOrderMenu}
-                  >
-                    <Text style={styles.replyOrderButtonText}>{replyOrderLabel}</Text>
-                    <ChevronDown size={14} color={theme.primary} strokeWidth={1.8} />
-                  </Pressable>
-                  <PopupMenu
-                    scrollable
-                    accessibilityLabel="关闭回复排序菜单"
-                    placementStyle={replyOrderMenuPlacement}
-                    visible={active && replyOrderMenuOpen}
-                    onRequestClose={closeReplyOrderMenu}
-                  >
-                    <PopupMenuItem
-                      compact
-                      label="正序"
-                      selected={replyOrder === 'oldest'}
-                      onPress={() => selectReplyOrder('oldest')}
-                    />
-                    <PopupMenuItem
-                      compact
-                      label="倒序"
-                      last
-                      selected={replyOrder === 'newest'}
-                      onPress={() => selectReplyOrder('newest')}
-                    />
-                  </PopupMenu>
-                </View>
-                {read.hasNewReplies ? (
-                  <Text style={styles.noticeText}>有新回复</Text>
-                ) : unreadReplyCount > 0 ? (
-                  <Text style={styles.noticeText}>较上次多 {unreadReplyCount} 条回复</Text>
-                ) : null}
-                <View
-                  ref={commentSearchContainerRef}
-                  collapsable={false}
-                  onLayout={revealCommentSearch}
-                  onTouchStart={({ nativeEvent }) => {
-                    commentSearchTouchRef.current = nativeEvent;
-                  }}
-                >
-                  <View pointerEvents="none" style={styles.replySearchBackground} />
-                  <SearchField
-                    inputRef={commentSearchRef}
-                    iconStyle={styles.replySearchIcon}
-                    selectionColor={theme.accent}
-                    testID="topic-reply-search"
-                    accessibilityLabel="评论内查找"
-                    focusLabel="查找评论"
-                    style={styles.replySearchShell}
-                    inputStyle={styles.replySearchInput}
-                    value={commentQuery}
-                    onChangeText={onCommentQueryChange}
-                    onFocus={() => onCommentSearchFocusChange(true)}
-                    onBlur={() => onCommentSearchFocusChange(false)}
-                    placeholder="评论内查找"
-                    submitBehavior="blurAndSubmit"
-                  >
-                    {commentQuery ? (
-                      <IconButton
-                        icon={X}
-                        iconOnly
-                        ghost
-                        iconSize={18}
-                        label="清空查找"
-                        onPress={() => onCommentQueryChange('')}
-                      />
-                    ) : null}
-                  </SearchField>
-                </View>
-              </>
-            ) : null}
-            {hasReplies ? renderReplyErrorState(repliesError) : null}
-          </View>
-        );
-      }
-
+      if (listItem.type === 'topicPostlude') return topicPostlude;
+      if (listItem.type === 'replyControls' || listItem.type === 'emptyReplies')
+        return renderTopicListItemFrame(replyStatus[listItem.type]);
       if (listItem.type === 'replyWindowStart') return renderTopicListItemFrame(renderWindowLoad('start'));
-
-      if (listItem.type === 'emptyReplies') {
-        return renderTopicListItemFrame(
-          <View style={[styles.replyListItem, topicColumnStyle]}>
-            {repliesLoading ? (
-              <TopicRepliesPlaceholder
-                active={active && listVisible}
-                label={replyOrder === 'newest' ? '正在读取最新回复' : '加载回复中'}
-                styles={styles}
-              />
-            ) : repliesError ? (
-              renderReplyErrorState(repliesError)
-            ) : sourceReplies.length > 0 ? (
-              <RecoverableEmptyState
-                message="已加载的回复中没有匹配项"
-                actionLabel="显示全部回复"
-                onAction={clearReplyFilters}
-              />
-            ) : (
-              <EmptyText text="暂无回复" />
-            )}
-          </View>
-        );
-      }
 
       return renderTopicListItemFrame(
         <ReplyLocationFrame row={listItem} style={[styles.replyListItem, topicColumnStyle]}>
@@ -1802,31 +1293,10 @@ export const TopicContentList = memo(function TopicContentList({
       );
     },
     [
-      acceptedAnswer,
-      acceptedAnswerExpanded,
-      acceptedAnswerLoading,
-      acceptedAnswerReply,
-      acceptedAnswerViewKey,
-      changeAcceptedAnswerExpanded,
-      revealAcceptedAnswerFull,
-      active,
-      endedEmpty,
-      closeReplyOrderMenu,
-      commentQuery,
-      clearReplyFilters,
-      copyAcceptedAnswerToClipboard,
+      accepted,
       listHeader,
-      loadedQuotedReplies,
-      loadedAcceptedReplyTarget,
-      loadAcceptedAnswer,
-      read.hasNewReplies,
       newReplyFloorStart,
-      onCommentQueryChange,
-      onCommentSearchFocusChange,
-      revealCommentSearch,
       onToggleTopicBodyQuote,
-      openReplyOrderMenu,
-      onReplyFilterChange,
       policySubmissions,
       pollSelections,
       renderOpeningContent,
@@ -1835,30 +1305,13 @@ export const TopicContentList = memo(function TopicContentList({
       replyActions,
       replyDisplay,
       replyQuotes,
-      replyFilter,
-      replyOrderLabel,
-      replyOrder,
-      replyOrderMenuOpen,
-      replyOrderMenuPlacement,
-      renderReplyErrorState,
-      repliesError,
-      hasReplies,
-      repliesByFloor,
-      replyDisplayCount,
-      repliesLoading,
-      listVisible,
-      repliesPartialStatus,
+      replyStatus,
       scrollToAcceptedAnswer,
-      selectReplyOrder,
-      sourceReplies.length,
       styles,
       terminalReplyItemKey,
-      theme,
-      topicColumnStyle,
-      topicPostlude,
-      titleOnlyV2ex,
       topic,
-      unreadReplyCount
+      topicColumnStyle,
+      topicPostlude
     ]
   );
 
@@ -1882,11 +1335,6 @@ export const TopicContentList = memo(function TopicContentList({
     confirmTargetPosition();
     revealCommentSearch();
   }, [confirmTargetPosition, revealCommentSearch]);
-  const handleListTouchStart = useCallback(({ nativeEvent }: NativeSyntheticEvent<NativeTouchEvent>) => {
-    // Exempt the same bubbling touch from the search field and its controls.
-    if (commentSearchTouchRef.current !== nativeEvent) commentSearchRef.current?.blur();
-    commentSearchTouchRef.current = null;
-  }, []);
   const handleListScrollPositionSync = useCallback<
     NonNullable<ComponentProps<typeof FlashList<TopicListItem>>['onScrollPositionSync']>
   >(
@@ -2004,7 +1452,7 @@ export const TopicContentList = memo(function TopicContentList({
                       ItemSeparatorComponent={TopicItemSeparator}
                       keyboardShouldPersistTaps="handled"
                       keyboardDismissMode="on-drag"
-                      onTouchStart={handleListTouchStart}
+                      onTouchStart={onListTouchStart}
                       onScrollPositionSync={handleListScrollPositionSync}
                       onScroll={handleListScroll}
                       scrollEventThrottle={16}

@@ -498,6 +498,8 @@ function createInbox(
     if (lostFocus || !input.hasCommittedSourceSettings) deliveries.invalidate();
     if (resumed) {
       pendingPermission = undefined;
+      // The headless task can finish while the foreground inbox stays mounted.
+      if (bootstrap.getSnapshot().storage === 'restored' && storage.current.state.globalEnabled) void restoreStorage();
       void retryInitialization();
     }
     if (!bootstrap.restored || !input.hasCommittedSourceSettings) return;
@@ -514,6 +516,7 @@ function createInbox(
         : !enabled(s) &&
             !!(
               row.baselineReady ||
+              row.backgroundCheck ||
               row.notificationIdentifier ||
               row.unreadCount !== undefined ||
               row.deliveredIds.length
@@ -629,7 +632,7 @@ function createInbox(
       sources,
       sourceAllowed: async (source) => enabled(source),
       candidateCurrent: async (source, key) => allowed(source, key),
-      foregroundRows: (source) => batch.get(source)?.snapshotWindow?.rows,
+      foregroundSnapshot: (source) => batch.get(source)?.snapshotWindow?.snapshot,
       store: notificationWorkerStore,
       system: notificationWorkerSystem,
       network: {
@@ -645,7 +648,6 @@ function createInbox(
       },
       chat: {
         reader: notificationAdapters.linuxdo.chatDelivery,
-        foregroundDirectory: batch.get('linuxdo')?.snapshotWindow?.chatDirectory,
         remember: notificationWorkerStore.rememberChatDeliveryWork
       },
       captureDeliverySettlement: (settlement) => settlements.push(settlement)
@@ -665,8 +667,8 @@ function createInbox(
     }
     if (!valid() || !delivery || (!snapshot.deliveryRows && snapshot.hasUnread)) return;
     const snapshotWindow =
-      snapshot.deliveryRows || snapshot.deliveryChatDirectory
-        ? { revision, rows: snapshot.deliveryRows, chatDirectory: snapshot.deliveryChatDirectory }
+      source === 'nodeseek' || snapshot.deliveryRows || snapshot.deliveryChatDirectory
+        ? { revision, snapshot }
         : undefined;
     const job = { ...delivery, snapshotWindow };
     if (!current(job)) return;

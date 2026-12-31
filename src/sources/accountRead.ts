@@ -1,7 +1,8 @@
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import { expiredSiteSession, type AccountStatusObservation } from '@/domain/session/siteSessionState';
 import type { ManagedCookieReadResult } from '@/platform/network/managedCookies';
-import { rejectUnauthorizedResponse, type Fetcher } from '@/platform/network/request';
+import { type Fetcher } from '@/platform/network/request';
+import { rejectUnauthorizedResponse } from './forumAuthorization';
 import { isRawUnauthorized } from '@/platform/network/writeOutcome';
 import { readLinuxDoAccountStatus } from '@/sources/linuxdo/accountStatus';
 import { readNodeSeekAccountStatus } from '@/sources/nodeseek/accountStatus';

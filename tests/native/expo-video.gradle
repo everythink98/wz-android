@@ -1,0 +1,19 @@
+// Test the patched library together with the application's real controls, without adding a production dependency.
+beforeProject { p ->
+    if (p.path != ':expo-video') return
+    p.plugins.withId('com.android.library') {
+        def tests = new File(p.rootDir.parentFile, 'tests/androidTest/expo-video')
+        def android = p.extensions.getByName('android')
+        android.defaultConfig.testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
+        def source = android.sourceSets.getByName('androidTest')
+        source.java.srcDir(new File(tests, 'java'))
+        source.manifest.srcFile(new File(tests, 'AndroidManifest.xml'))
+        android.packaging.jniLibs.pickFirsts.addAll(['**/libc++_shared.so', '**/libfbjni.so'])
+
+        // The test APK already contains expo-video and Media3. Omit the platform's unrelated runtime dependencies.
+        p.dependencies.add('androidTestImplementation', p.project(':forum-platform')) { transitive = false }
+        p.dependencies.add('androidTestImplementation', 'androidx.test.ext:junit:1.3.0')
+        p.dependencies.add('androidTestImplementation', 'androidx.test:runner:1.7.0')
+        p.dependencies.add('androidTestImplementation', 'com.squareup.okhttp3:mockwebserver:4.12.0')
+    }
+}

@@ -171,8 +171,14 @@ export function useTopicListRows({
   const { source, id: topicId, replyCount } = topic ?? selectedTopic;
   const detailTopicStateKey = topicKey(topic ?? selectedTopic);
   const quoteSessionIdentity = JSON.stringify([mediaSessionIdentity, read.topicQueryKey]);
-  const accepted = useTopicAcceptedAnswer(topic, read, showsAccessNotice, active, quoteSessionIdentity);
-  const imagePreviewDescriptors = useTopicGallery(source, topicId, opening.previewImages, read, accepted.answer);
+  const { card, answer: accepted } = useTopicAcceptedAnswer(
+    topic,
+    read,
+    showsAccessNotice,
+    active,
+    quoteSessionIdentity
+  );
+  const imagePreviewDescriptors = useTopicGallery(source, topicId, opening.previewImages, read, accepted);
   const repliesByFloor = useMemo(() => {
     const byFloor = new Map<number, Reply>();
     if (topic) byFloor.set(1, topicOpeningPostAsReply(topic));
@@ -251,7 +257,6 @@ export function useTopicListRows({
     !replyNextCursor &&
     !repliesLoading &&
     !repliesError;
-  const { card } = accepted;
   const imagePairs = useMemo(
     () => terminalImagePairs(topicOpeningListItems, replyListItems),
     [topicOpeningListItems, replyListItems]

@@ -34,7 +34,8 @@ import type { WritableSessionTicket } from '@/domain/session/writableSessionGate
 import { type DiagnosticTrace, normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
-import { rejectUnauthorizedResponse, RequestCanceledError } from '@/platform/network/request';
+import { RequestCanceledError } from '@/platform/network/request';
+import { rejectUnauthorizedResponse } from '@/sources/forumAuthorization';
 import { claimReadError } from '@/platform/query/queryEntry';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { linuxDoPollCapabilitiesQuery, readLinuxDoPollCapabilities } from '@/forum/linuxDoPollCapabilities';

@@ -43,7 +43,7 @@ module.exports = defineConfig([
     files: [
       'src/features/more/components/ContentSourcesPanel.tsx',
       'src/features/topic/rendering/topicTableRenderers.tsx',
-      'src/ui/media/ImagePreviewModal.tsx'
+      'src/ui/media/usePreviewPager.ts'
     ],
     rules: {
       'react-hooks/immutability': 'off'

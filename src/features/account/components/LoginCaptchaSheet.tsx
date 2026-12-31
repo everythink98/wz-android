@@ -5,6 +5,7 @@ import { Maximize2, Minimize2, X } from 'lucide-react-native';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { AuthNoticeBox } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import type { Stage1Status } from '../customLoginScripts';
 import { CaptchaOnlyWebView, type CaptchaOnlyWebViewProps } from './CaptchaOnlyWebView';
 import { createLoginCaptchaSheetStyles } from '../loginStyles';
 
@@ -35,7 +36,7 @@ export function LoginCaptchaSheet({
   const { styles, theme } = useReaderThemeStyles(createLoginCaptchaSheetStyles);
   const { width } = useWindowDimensions();
   const insets = useContext(SafeAreaInsetsContext);
-  const [status, setStatus] = useState<'loading' | 'ready' | 'slow'>('loading');
+  const [status, setStatus] = useState<Stage1Status>('loading');
   const contentWidth = Math.max(1, width - (insets?.left ?? 0) - (insets?.right ?? 0));
   const ExpansionIcon = expanded ? Minimize2 : Maximize2;
 

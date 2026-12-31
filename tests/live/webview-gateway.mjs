@@ -56,10 +56,18 @@ export function checkGatewaySession(lines, plan) {
         if (rows[next - 1]?.mode !== row.mode) questions.clear();
         row.begun = true;
         row.features = data[4];
+        assert(/^[01]{5}$/.test(row.features), row.run + ' invalid WebView features');
       } else {
         assert(active, 'Result outside its case');
-        if (row.mode !== 'cancel') assert(questions.has('portal.probe.test/65'), row.run + ' HTTPS RR');
         [row.outcome, row.ms, row.code] = data.slice(1, 4);
+        // The managed page checks body transfer before its first fetch, so no DNS lookup is expected yet.
+        if (row.purpose === 'credentials' && row.outcome === 'unsupported') {
+          const [, cookieIntercept] = row.features;
+          const reason =
+            cookieIntercept === '0' ? 'WebView 缺少 Cookie 拦截能力（COOKIE_INTERCEPT）' : '受管请求正文转交不可用';
+          assert.fail(`${row.run} unsupported，${reason}`);
+        }
+        if (row.mode !== 'cancel') assert(questions.has('portal.probe.test/65'), row.run + ' HTTPS RR');
         next++;
       }
     } else if (kind === 'tls-stage') {
@@ -107,10 +115,7 @@ export function checkGatewaySession(lines, plan) {
       });
     }
   }
-  assert(
-    done && rows.every((r) => r.begun && r.outcome && /^[01]{5}$/.test(r.features)),
-    'Incomplete session or unsupported proxy'
-  );
+  assert(done && rows.every((r) => r.begun && r.outcome), 'Incomplete session or unsupported proxy');
   const features = rows[0].features;
   assert(
     rows.every((r) => r.features === features),

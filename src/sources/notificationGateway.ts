@@ -42,12 +42,12 @@ import { notificationAdapters } from './notificationAdapters';
 import type { NormalizedReplyImageAsset } from './imageUpload';
 import type { YaohuoImageBed } from '@/sources/yaohuo/imageUpload';
 import {
-  rejectUnauthorizedResponse,
   withRequestBeforeSend,
   type Fetcher,
   type RequestDispatchState,
   type UploadProgressEvent
 } from '@/platform/network/request';
+import { rejectUnauthorizedResponse } from './forumAuthorization';
 
 const loadImageUpload = () => import('./imageUpload');
 const loadComposerMedia = () => import('./composerMedia');

@@ -1,11 +1,10 @@
 import { invisible } from '@/ui/theme/layout';
 import type { TopicStyles } from '../styles';
 import { memo } from 'react';
-import { Pressable, Text, ToastAndroid, View } from 'react-native';
-import { TopicCopySurface } from './TopicCopySurface';
+import { Pressable, Text, View } from 'react-native';
+import { copyReplyToClipboard, TopicCopySurface } from './TopicCopySurface';
 import { useMappingHelper } from '@shopify/flash-list';
 import { Image as ExpoImage } from 'expo-image';
-import * as Clipboard from 'expo-clipboard';
 import { CheckCircle, Heart, MessageCircle, Pencil, Smile, ThumbsUp, Trash2 } from 'lucide-react-native';
 import type {
   Reply,
@@ -223,14 +222,6 @@ type ReplyItemProps = {
   policySubmission?: TopicActionsController['policySubmissions'][string];
 };
 
-function copyReplyText({ row: { reply }, display, quotes }: ReplyItemProps) {
-  const text = replyCopyText(reply, display, quotes);
-  if (!text) return;
-  void Clipboard.setStringAsync(text)
-    .then(() => ToastAndroid.show('评论已复制', ToastAndroid.SHORT))
-    .catch(() => ToastAndroid.show('复制失败', ToastAndroid.SHORT));
-}
-
 function renderReplyContent(props: ReplyItemProps, content: ReplyRenderableContent, part: 'body' | 'signature') {
   const {
     row,
@@ -258,7 +249,7 @@ function renderReplyContent(props: ReplyItemProps, content: ReplyRenderableConte
         <TopicCopySurface
           ownerKey={JSON.stringify([copyScope, topicStateKey, replyKey])}
           style={quote ? undefined : styles.replyBody}
-          onCopy={() => copyReplyText(props)}
+          onCopy={() => copyReplyToClipboard(replyCopyText(row.reply, props.display, props.quotes))}
         >
           {block}
         </TopicCopySurface>

@@ -1373,6 +1373,19 @@ describe('notification runtime', () => {
     }
   });
 
+  it('reloads background results on resume even when foreground reads cannot run', async () => {
+    const initial = optedInNodeSeekState();
+    mockNotificationPersistence(initial);
+    const runtime = await mountNodeSeekRuntime({ appActive: true, remoteReady: false });
+    await waitFor(() => expect(runtime.current.ready).toBe(true));
+    await runtime.update({ appActive: false });
+    const check = { at: '2026-12-31T06:15:00.000Z', outcome: 'success' } as const;
+    initial.sources.nodeseek.backgroundCheck = check;
+    mockNotificationPersistence(initial);
+    await runtime.update({ appActive: true });
+    await waitFor(() => expect(runtime.current.state.sources.nodeseek.backgroundCheck).toEqual(check));
+  });
+
   it('runs one source read and one persistence per ready, resume, and explicit refresh event', async () => {
     useSnapshotClock();
     jest
@@ -2812,12 +2825,11 @@ describe('notification runtime', () => {
   }
 
   it.each([
-    { total: 81, unread: 1, pages: 80, baselineReady: true, alerts: 1 },
-    { total: 61, unread: 'all', pages: 60, baselineReady: true, alerts: 1 },
-    { total: 81, unread: 65, pages: 80, baselineReady: true, alerts: 0 },
+    { total: 61, unread: 'all', pages: 61, baselineReady: true, alerts: 1 },
+    { total: 81, unread: 65, pages: 80, baselineReady: true, alerts: 1 },
     { total: 81, unread: 1, pages: 80, baselineReady: false, alerts: 0 }
   ])(
-    'keeps a capped Yaohuo badge without extra reads or an invented count ($unread, baseline $baselineReady)',
+    'keeps a capped Yaohuo badge and delivers unread IDs without refetching pages ($unread, baseline $baselineReady)',
     async ({ total, unread, pages, baselineReady, alerts }) => {
       useSnapshotClock();
       const requested: number[] = [];
@@ -2834,72 +2846,60 @@ describe('notification runtime', () => {
       expect(runtime.current.hasUnreadNotifications).toBe(true);
       expect(requested).toEqual(pass);
       expect(presentSourceNotification).toHaveBeenCalledTimes(alerts);
+      const expected = unread === 'all' ? pass.map(String) : [String(unread)];
+      expect((await loadNotificationState()).sources.yaohuo.deliveredIds).toEqual(expected.slice(0, 60));
       await act(async () => runtime.current.setCenterVisible(true));
       await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(2));
       expect(requested).toEqual([...pass, ...pass]);
       expect(recordSnapshot).not.toHaveBeenCalled();
-      expect((await loadNotificationState()).sources.yaohuo).toMatchObject({ unreadCount: 0, baselineReady: true });
-      expect(presentSourceNotification).toHaveBeenCalledTimes(alerts);
+      expect((await loadNotificationState()).sources.yaohuo).toMatchObject({
+        unreadCount: 0,
+        baselineReady: true,
+        deliveredIds: expected
+      });
+      expect(presentSourceNotification).toHaveBeenCalledTimes(unread === 'all' ? 2 : alerts);
     }
   );
 
-  it('ignores the last page of a capped Yaohuo scan after a change of account', async () => {
+  it('ignores a late Yaohuo page after a change of account', async () => {
     useSnapshotClock();
     const last = Promise.withResolvers<Response>();
     const requested = jest.fn(async (input: string) => {
       const page = Number(new URL(input).searchParams.get('page'));
-      return page === 60 ? last.promise : inboxPage(page, 61, true);
+      return page === 2 ? last.promise : inboxPage(page, 2, true);
     });
     const runtime = await renderYaohuoDeliveryRuntime(requested);
-    await waitFor(() => expect(requested).toHaveBeenCalledTimes(60));
+    await waitFor(() => expect(requested).toHaveBeenCalledTimes(2));
     await runtime.update({
       sessions: projectTestAccountSessions(
         createSiteSessionStates({ yaohuo: loggedInSiteSession('yaohuo', '8', 'bob') })
       ),
       fetcher: async () => inboxPage(1, 1, false)
     });
-    await act(async () => last.resolve(inboxPage(60, 61, true)));
+    await act(async () => last.resolve(inboxPage(2, 2, true)));
     await waitFor(() => expect(runtime.current.state.sources.yaohuo.identityKey).toBe('yaohuo:8'));
     await settleStartedRuntimeTasks(false);
     expect(runtime.current.hasUnreadNotifications).toBe(false);
     expect(presentSourceNotification).not.toHaveBeenCalled();
   });
 
-  it('reads each Yaohuo inbox page once per foreground round and delivers only within the first 60 raw rows', async () => {
+  it('keeps the last complete Yaohuo count and delivery when a refreshed tail is broken', async () => {
     useSnapshotClock();
-    let unreadPage = 65;
-    let brokenTail = false;
-    const requestedPages: number[] = [];
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
-      expect(url.pathname).toBe('/bbs/messagelist.aspx');
-      const page = Number(url.searchParams.get('page'));
-      requestedPages.push(page);
-      if (brokenTail && page === 65) return new Response('<p>无法识别的收件箱</p>');
-      return inboxPage(page, 65, page === unreadPage);
-    };
+    let broken = false;
+    const fetcher = jest.fn(async (input: string) => {
+      const page = Number(new URL(input).searchParams.get('page'));
+      if (broken && page === 2) return new Response('<p>无法识别的收件箱</p>');
+      return inboxPage(page, 2, broken || page === 2);
+    });
     const runtime = await renderYaohuoDeliveryRuntime(fetcher);
     await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(1));
-    expect(runtime.current.hasUnreadNotifications).toBe(true);
-    expect((await loadNotificationState()).sources.yaohuo).toMatchObject({ unreadCount: 1, deliveredIds: [] });
-    expect(presentSourceNotification).not.toHaveBeenCalled();
-    const onePass = Array.from({ length: 65 }, (_, i) => i + 1);
-    expect(requestedPages).toEqual(onePass);
-
-    unreadPage = 60;
+    broken = true;
     await actAndWait(() => runtime.current.refreshSnapshots());
-    await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(2));
-    expect(requestedPages).toEqual([...onePass, ...onePass]);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(recordSnapshot).toHaveBeenCalledTimes(1);
+    expect(recordNotificationDelivery).toHaveBeenCalledTimes(1);
     expect(presentSourceNotification).toHaveBeenCalledTimes(1);
-    expect((await loadNotificationState()).sources.yaohuo).toMatchObject({ unreadCount: 1, deliveredIds: ['60'] });
-
-    unreadPage = 1;
-    brokenTail = true;
-    await actAndWait(() => runtime.current.refreshSnapshots());
-    expect(requestedPages).toEqual([...onePass, ...onePass, ...onePass]);
-    expect(recordSnapshot).toHaveBeenCalledTimes(2);
-    expect(recordNotificationDelivery).toHaveBeenCalledTimes(2);
-    expect(presentSourceNotification).toHaveBeenCalledTimes(1);
+    expect((await loadNotificationState()).sources.yaohuo).toMatchObject({ unreadCount: 1, deliveredIds: ['2'] });
   });
 
   it('drops a Yaohuo delivery waiting on Android after a new snapshot sees the message was read', async () => {
@@ -3053,6 +3053,30 @@ describe('notification runtime', () => {
       }
     }
   );
+
+  it('uses the current NodeSeek zero only after checking the lists and never skips unchanged positive totals', async () => {
+    useSnapshotClock();
+    probePermission.mockResolvedValue(true);
+    const stored = mockNotificationPersistence(optedInNodeSeekState({ baselineReady: false, deliveredIds: [] }));
+    let id = '';
+    const listPage = jest.fn(async () =>
+      completeNotificationPage(id ? [sampleReplyNotification('nodeseek', id, 'Alice')] : [])
+    );
+    mockWorkerListPage(listPage);
+    const fetcher = jest.fn(async () => nodeSeekUnreadResponse({ reply: id ? 1 : 0 }));
+    const runtime = await mountNodeSeekRuntime({ appActive: true, fetcher });
+    await waitFor(() => expect(stored().sources.nodeseek.baselineReady).toBe(true));
+    for (const next of ['', 'one', 'two', 'two']) {
+      id = next;
+      await actAndWait(() => runtime.current.refreshSnapshots());
+      await settleStartedRuntimeTasks(false);
+      if (!id) expect(listPage).toHaveBeenCalledTimes(1);
+    }
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    expect(listPage).toHaveBeenCalledTimes(4);
+    expect(stored().sources.nodeseek.deliveredIds).toEqual(['two', 'one']);
+    expect(presentSourceNotification).toHaveBeenCalledTimes(2);
+  });
 
   it('replaces an in-flight read on re-enable and delivers only the first new reply once', async () => {
     useSnapshotClock();

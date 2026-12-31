@@ -43,7 +43,6 @@ export function useAccountCredentialController(options: Inputs) {
   }, [controller]);
   return {
     ...snapshot,
-    credentialLoginSite: snapshot.credentialFillAttempt?.site ?? null,
     credentialSummaries,
     ...controller.actions
   };

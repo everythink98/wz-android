@@ -1,7 +1,6 @@
 package com.wz.reader
 
-import com.yuetan.net.Transport
-import java.io.InputStream
+import android.content.Context
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -15,19 +14,25 @@ internal object ProbeSockets {
     "portal.probe.test", "files.peer.test", "sub.files.peer.test", "otherfiles.peer.test", "files.peer.test.extra.test"
   )
 
+  // The baseline uses the same page but sends the portal through the challenge tunnel.
+  fun gateway(context: Context, route: NetworkRoute): DohWebGateway? {
+    if (route !is EncryptedDnsProfile) return null
+    val challenge = if (route.endpoint.encodedPath == "/dns/baseline") "portal.probe.test" else "files.peer.test"
+    return WebViewTlsGateway(GatewayCertificateIdentity.load(context), challenge)
+  }
+
   fun connect(socket: Socket, endpoint: InetSocketAddress, timeout: Int) {
     require(endpoint.port == 443 && endpoint.address?.address.contentEquals(answer))
     socket.connect(InetSocketAddress(InetAddress.getByAddress(loopback), PORT), timeout)
   }
 
-  fun request(
-    host: String, port: Int, addresses: List<ByteArray>, echConfig: ByteArray?, scope: String,
-    capabilities: Int, method: String, path: String, headers: Array<String>, body: InputStream?,
-    length: Long, timeoutMs: Int, fresh: Boolean
-  ): Transport.Request {
-    require(host in origins && port == 443 && addresses.singleOrNull().contentEquals(answer))
-    return Transport.Request(
-      host, PORT, listOf(loopback), echConfig, scope, capabilities, method, path, headers, body, length, timeoutMs, fresh
-    )
+  fun port(host: String, port: Int): Int {
+    require(host in origins && port == 443)
+    return PORT
+  }
+
+  fun addresses(resolved: List<ByteArray>): List<ByteArray> {
+    require(resolved.singleOrNull().contentEquals(answer))
+    return listOf(loopback)
   }
 }

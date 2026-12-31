@@ -3,6 +3,7 @@ import React, { useState } from 'react';
 import { StyleSheet } from 'react-native';
 import { act, fireEvent, render, within } from '../render';
 import { FeedScreen } from '@/features/feed/FeedScreen';
+import { transitionTargets } from '@/ui/navigation/transitionTargets';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { defaultFeedFilters } from '@/domain/forum/feedOptions';
@@ -83,8 +84,9 @@ function FeedNavigationHarness({
 describe('Feed navigation motion', () => {
   it('exposes the retained feed marker on the scroll view used by Android stack transitions', async () => {
     const view = await render(<FeedNavigationHarness busy={false} onFeedSourceChange={jest.fn()} />);
-    const marked = view.root?.queryAll((node) => node.props.nativeID === 'wz-retained-feed-scroll');
+    const marked = view.root?.queryAll((node) => node.props.nativeID === transitionTargets.feedList);
     expect(marked?.map((node) => node.type)).toEqual(['RCTScrollView']);
+    expect(marked?.[0].props.suppressScrollbarOnReveal).toBe(true);
   });
 
   it('moves the indicator and aligned label emphasis with native progress before committing the source', async () => {

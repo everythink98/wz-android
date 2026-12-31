@@ -2,12 +2,8 @@ import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import { nodeSeekActionErrorMessage, nodeSeekCreatedReplyTarget, type NodeSeekActionRequest } from './actionRequest';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { NODESEEK_VOTE_API_HEADERS, normalizeNodeSeekVoteInfo } from './polls';
-import {
-  fetchWithTimeout,
-  isDefinitiveHttpRejection,
-  type RequestOptions,
-  unauthorizedResponse
-} from '@/platform/network/request';
+import { fetchWithTimeout, isDefinitiveHttpRejection, type RequestOptions } from '@/platform/network/request';
+import { unauthorizedResponse } from '@/sources/forumAuthorization';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { isRecord } from '@/domain/shared/record';
 import { isNodeSeekChallengeResponse, NODESEEK_BASE_URL } from './protocol';

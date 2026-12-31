@@ -390,17 +390,11 @@ export async function claimDiscourseAuthRedirectCallback(
 
 export async function cancelLinuxDoBrowserOtpAuth(
   attemptId: string,
-  {
-    keyAlias,
-    crypto = getDefaultUserApiKeyCryptoAdapter()
-  }: {
-    keyAlias?: string;
-    crypto?: UserApiKeyCryptoAdapter;
-  } = {}
+  { crypto = getDefaultUserApiKeyCryptoAdapter() }: { crypto?: UserApiKeyCryptoAdapter } = {}
 ) {
   const cleanAttemptId = trimString(attemptId);
   if (!cleanAttemptId) return false;
-  const targetKeyAlias = trimString(keyAlias) || buildLinuxDoOtpKeyAlias(cleanAttemptId);
+  const targetKeyAlias = buildLinuxDoOtpKeyAlias(cleanAttemptId);
   // A cold start needs both the matching record and the private key. Retire each independently.
   const [record, key] = await Promise.allSettled([
     clearPendingLinuxDoOtpAuthIfMatch(cleanAttemptId),

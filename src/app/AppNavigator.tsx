@@ -13,7 +13,7 @@ import {
 import { createBottomTabNavigator, type BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator, type NativeStackScreenProps } from '@react-navigation/native-stack';
 import { ScreenContext } from 'react-native-screens';
-import { MainTabScreen, startRetainedFeedReturn } from '@/ui/navigation/RetainedTabScene';
+import { MainTabScreen, RootStackScreen, startRetainedPop } from '@/ui/navigation/RetainedTabScene';
 import { MainTabButton, tabNavItems } from '@/ui/navigation/NavBar';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { goBackFromFocusedRoute, NotificationOpenGuardContext } from '@/ui/navigation/appRouteActions';
@@ -144,7 +144,7 @@ function handleTopicBack(event: EventArg<'beforeRemove', true, { action: Navigat
     const routes = navigationRef.getRootState()?.routes;
     const root = routes?.length === 1 ? routes[0] : undefined;
     if (root?.name === 'MainTabs' && navigationRef.getCurrentRoute()?.name === 'feed') {
-      startRetainedFeedReturn(topicKey, root.key);
+      startRetainedPop(topicKey, root.key);
     }
   });
 }
@@ -261,7 +261,7 @@ export const AppNavigator = memo(function AppNavigator({
   );
   return (
     <NotificationOpenGuardContext.Provider value={notificationOpen ?? null}>
-      {navigator}
+      <ScreenContext.Provider value={RootStackScreen}>{navigator}</ScreenContext.Provider>
     </NotificationOpenGuardContext.Provider>
   );
 });

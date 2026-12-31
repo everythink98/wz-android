@@ -4,7 +4,7 @@ import { assert, describe, expect, it, vi } from 'vitest';
 
 import { beginDiagnosticTrace, finishDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import type { ForumNotification, NotificationPage } from '@/domain/notifications/models';
+import type { ForumNotification, NotificationDeliveryRow, NotificationPage } from '@/domain/notifications/models';
 import {
   buildSourceNotificationDigest,
   runNotificationBackgroundWorker,
@@ -378,7 +378,7 @@ describe('background notification digest', () => {
     async ({ flow, allowed }) => {
       const state = enabledNodeSeekState({ baselineReady: true, deliveredIds: ['old'] });
       let accessCurrent = true;
-      const foregroundRows = vi.fn(() => []);
+      const foregroundSnapshot = vi.fn(() => ({ deliveryRows: [] }));
       const listPage = vi.fn(async () => completeNotificationPage());
       const record = vi.fn(testRecord(state));
       const clearForContentDisable = vi.fn();
@@ -391,14 +391,14 @@ describe('background notification digest', () => {
         },
         listPage,
         flow,
-        foregroundRows: flow === 'foreground' ? foregroundRows : undefined,
+        foregroundSnapshot,
         clearForContentDisable,
         record
       });
 
       expect(result).toMatchObject({ status: 'success', failedSources: 0, delivered: 0 });
       expect(accessCurrent).toBe(allowed);
-      expect(foregroundRows).toHaveBeenCalledTimes(allowed && flow === 'foreground' ? 1 : 0);
+      expect(foregroundSnapshot).toHaveBeenCalledTimes(allowed && flow === 'foreground' ? 1 : 0);
       expect(listPage).toHaveBeenCalledTimes(allowed && flow === 'background' ? 1 : 0);
       expect(record).toHaveBeenCalledTimes(allowed ? 1 : 0);
       expect(clearForContentDisable).not.toHaveBeenCalled();
@@ -877,38 +877,52 @@ describe('background notification digest', () => {
     expect(presentDigest).toHaveBeenCalledTimes(1);
   });
 
-  it('deduplicates foreground rows before checking unread status and keeps chat out of the regular digest', async () => {
-    const state = enabledNodeSeekState({ baselineReady: true });
-    const reply = (await unreadNodeSeekReplyPage()).items[0]!;
-    const record = vi.fn(testRecord(state));
-    const listPage = vi.fn();
-    const presentDigest = vi.fn(async (_source, _digest, identifier) => identifier);
-    const result = await runWorker(state, {
-      flow: 'foreground',
-      foregroundRows: () => [
-        { ...reply, id: 'seen', unread: false },
-        { ...reply, id: 'seen' },
-        { ...reply, id: 'chat', chatNotification: true },
-        { ...reply, id: 'thread', chatTargetKind: 'thread' },
-        reply,
-        { ...reply, actor: { name: '重复' } }
-      ],
-      listPage,
-      record,
-      presentDigest
-    });
-    expect(result).toMatchObject({ delivered: 1, failedSources: 0 });
-    expect(listPage).not.toHaveBeenCalled();
-    expect(record.mock.calls[0]?.[2]).toEqual(['new']);
-    expect(presentDigest.mock.calls[0]?.[1].body).toBe('甲发表了回复');
-  });
+  it.each(['foreground', 'background'] as const)(
+    'seeds history, then delivers a late unread row once (%s)',
+    async (flow) => {
+      const state = enabledNodeSeekState();
+      const items: (ForumNotification & NotificationDeliveryRow)[] = Array.from({ length: 60 }, (_, i) => ({
+        ...unreadReply(String(i)),
+        unread: false
+      }));
+      items.push(unreadReply('old'));
+      const listPage = vi.fn(async () => completeNotificationPage(items));
+      const presentDigest = vi.fn<Worker['system']['presentDigest']>(async (_source, _digest, id) => id);
+      const poll = () =>
+        runWorker(state, {
+          flow,
+          foregroundSnapshot: () => ({ deliveryRows: items }),
+          listPage,
+          record: testRecord(state),
+          presentDigest
+        });
+      expect((await poll()).delivered).toBe(0);
+      expect(state.sources.nodeseek.deliveredIds).toEqual(['old']);
+      items.splice(
+        60,
+        0,
+        unreadReply('new'),
+        unreadReply('0'),
+        unreadReply('new', '重复'),
+        { ...unreadReply('chat'), chatNotification: true },
+        { ...unreadReply('thread'), target: { type: 'chat-thread', threadId: '7' }, chatTargetKind: 'thread' }
+      );
+      expect((await poll()).delivered).toBe(1);
+      expect((await poll()).delivered).toBe(0);
+      expect(state.sources.nodeseek.deliveredIds).toEqual(['new', 'old']);
+      expect(presentDigest).toHaveBeenCalledOnce();
+      expect(presentDigest.mock.calls[0]?.[1].body).toBe('甲发表了回复');
+      expect(listPage).toHaveBeenCalledTimes(flow === 'background' ? 3 : 0);
+    }
+  );
 
   it.each([
-    { source: 'nodeseek', count: 61, lastSecond: 60, cursors: [undefined] },
-    { source: 'yaohuo', count: 70, lastSecond: 70, cursors: [undefined, '2'] }
+    { source: 'nodeseek', count: 61, cursors: [undefined] },
+    { source: 'linuxdo', count: 121, cursors: [undefined] },
+    { source: 'yaohuo', count: 200, cursors: [undefined, '2'] }
   ] as const)(
-    'delivers at most the latest 60 $source items across pages',
-    async ({ source, count, lastSecond, cursors }) => {
+    'delivers up to 60 new $source items per round and drains the remaining backlog once',
+    async ({ source, count, cursors }) => {
       const state = defaultNotificationState();
       state.globalEnabled = true;
       state.sources[source] = {
@@ -925,33 +939,42 @@ describe('background notification digest', () => {
           actor: { name: '用户' + index },
           title: 'title-' + index,
           ...(source === 'yaohuo' ? { kind: 'private-message' as const } : { preview: 'preview-' + index }),
-          createdAt: new Date(Date.UTC(2026, 7, 3, 2, 0, lastSecond - index)).toISOString(),
+          createdAt: new Date(Date.UTC(2026, 7, 3, 2, 0, count - index)).toISOString(),
           unread: true
         })
       );
       const listPage = vi.fn<Worker['network']['listPage']>(async (_site, _access, _signal, cursor) => {
         if (source === 'nodeseek') return completeNotificationPage(items);
-        return cursor === '2'
-          ? completeNotificationPage(items.slice(35))
-          : completeNotificationPage(items.slice(0, 35), '2');
+        const page = Number(cursor ?? 1);
+        const size = source === 'linuxdo' ? 60 : 35;
+        return completeNotificationPage(
+          items.slice((page - 1) * size, page * size),
+          page * size < items.length ? String(page + 1) : null
+        );
       });
-      const presentDigest = vi.fn<Worker['system']['presentDigest']>(async () => 'android-id');
+      const presentDigest = vi.fn<Worker['system']['presentDigest']>(async (_site, _digest, id) => id);
       const record = vi.fn(testRecord(state));
-      const result = await runWorker(state, {
-        sources: [source],
-        probeAccess: async () => ({ fetcher: unexpectedFetch, identityKey: source + ':7', userId: '7' }),
-        listPage,
-        record,
-        presentDigest
-      });
-      expect(result).toEqual({ status: 'success', delivered: 60, failedSources: 0 });
+      const poll = () =>
+        runWorker(state, {
+          sources: [source],
+          probeAccess: async () => ({ fetcher: unexpectedFetch, identityKey: source + ':7', userId: '7' }),
+          listPage,
+          record,
+          presentDigest
+        });
+      expect(await poll()).toEqual({ status: 'success', delivered: 60, failedSources: 0 });
       expect(listPage.mock.calls.map((args) => args[3])).toEqual(cursors);
       expect(record).toHaveBeenCalledOnce();
-      const recordedIds = record.mock.calls[0][2];
-      expect(recordedIds).toEqual(items.slice(0, 60).map((item) => item.id));
+      expect(state.sources[source].deliveredIds).toEqual([...items.slice(0, 60).map((item) => item.id), 'old']);
       expect(presentDigest).toHaveBeenCalledTimes(1);
       if (source === 'nodeseek')
         expect(presentDigest.mock.calls[0][1]).toMatchObject({ body: '用户0发表了回复，另有 59 条新互动' });
+      for (let offset = 60; offset < count; offset += 60) {
+        expect((await poll()).delivered).toBe(Math.min(60, count - offset));
+      }
+      expect((await poll()).delivered).toBe(0);
+      expect(presentDigest).toHaveBeenCalledTimes(Math.ceil(count / 60));
+      expect(state.sources[source].deliveredIds).toEqual([...items.map((item) => item.id), 'old'].slice(0, 200));
     }
   );
 

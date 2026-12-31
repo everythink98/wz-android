@@ -39,6 +39,8 @@
         "src/features/feed/FeedRoute.tsx",
         "src/features/feed/useFeedSelection.ts",
         "src/features/feed/useFeedController.ts",
+        "src/sources/readGateway.ts",
+        "src/sources/siteRead.ts",
         "src/sources/feedRead.ts",
         "src/app/routes/useReadingRoutes.ts",
         "src/sources/feedPageReads.ts"
@@ -58,6 +60,7 @@
         "src/features/feed/FeedScreen.tsx",
         "src/features/feed/useFeedController.ts",
         "src/features/feed/useLinuxDoNewTopics.ts",
+        "src/sources/linuxdo/feed.ts",
         "src/forum/topicViews.ts",
         "src/ui/avatar/Avatar.tsx",
         "patches/expo-image+58.0.19.patch"
@@ -85,6 +88,7 @@
         "src/features/feed/newTopicLifecycle.ts",
         "src/sources/linuxdo/newTopics.ts",
         "src/features/feed/useFeedSelection.ts",
+        "src/sources/readGateway.ts",
         "src/sources/feedRead.ts",
         "src/app/useForumCatalogRuntime.ts"
       ],
@@ -101,6 +105,8 @@
       "owners": [
         "src/features/search/useSearchController.ts",
         "src/features/search/SearchScreen.tsx",
+        "src/sources/readGateway.ts",
+        "src/sources/siteRead.ts",
         "src/sources/searchRead.ts",
         "src/sources/readAggregation.ts",
         "src/features/search/SearchRoute.tsx",
@@ -110,6 +116,7 @@
       "tests": [
         "tests/ui/search/search-screen.test.tsx",
         "tests/ui/search/search-controller-ai.test.tsx",
+        "src/sources/readGatewayContract.test.ts",
         "tests/ui/shared/button-and-input-controls.test.tsx"
       ],
       "aliases": ["全站搜索"]
@@ -151,8 +158,13 @@
         "src/features/topic/useTopicController.ts",
         "src/features/topic/useTopicReadingEntry.ts",
         "src/features/topic/components/TopicContentList.tsx",
+        "src/features/topic/components/TopicPostlude.tsx",
+        "src/features/topic/components/TopicCopySurface.tsx",
         "src/features/topic/rendering/TopicBodyRenderer.tsx",
         "src/sources/readGateway.ts",
+        "src/sources/siteRead.ts",
+        "src/sources/topicReads.ts",
+        "src/sources/linuxdo/topic.ts",
         "src/sources/readingDelivery.ts",
         "src/sources/discourseReadingRuntime.ts",
         "src/platform/query/discourseReading.ts",
@@ -164,6 +176,8 @@
         "tests/ui/topic/topic-components.test.tsx",
         "tests/ui/topic/topic-rich-text-selection.test.tsx",
         "src/domain/forum/topicContentSplit.test.ts",
+        "src/sources/readGatewayContract.test.ts",
+        "tests/integration/source-read-contracts/gateway.test.ts",
         "src/sources/discourseReadingRuntime.test.ts",
         "tests/ui/topic/topic-reply-pagination.test.tsx"
       ],
@@ -188,6 +202,9 @@
             "src/features/topic/media/ManagedTopicContentVideo.tsx",
             "src/features/topic/media/TopicBodyMediaCoordinator.tsx",
             "src/platform/media/mediaPlaybackSession.tsx",
+            "modules/forum-platform/android/src/main/java/com/wz/reader/media/ReaderPlayerView.kt",
+            "modules/forum-platform/android/src/main/java/com/wz/reader/media/ReaderVideoGestures.kt",
+            "modules/forum-platform/android/src/main/res/layout/wz_video_controls.xml",
             "patches/expo-video+58.0.14.patch"
           ],
           "tests": [
@@ -196,6 +213,7 @@
             "tests/tooling/media-pressure-device-proof.test.ts",
             "src/platform/media/mediaPlaybackSession.test.ts",
             "modules/forum-platform/android/src/test/java/com/wz/reader/media/ForumPlayerCacheTest.kt",
+            "modules/forum-platform/android/src/test/java/com/wz/reader/media/FullscreenPlayerActivityEarlyExitTest.kt",
             "tests/androidTest/expo-video/java/expo/modules/video/ReaderPlaybackInstrumentedTest.kt",
             "tests/ui/topic/topic-image-loading.test.tsx"
           ]
@@ -206,6 +224,8 @@
             "src/features/topic/media/TopicBodyMediaCoordinator.tsx",
             "src/features/topic/media/TopicSvgPlayback.ts",
             "src/features/topic/media/TopicSvgOverlay.tsx",
+            "src/ui/navigation/RetainedTabScene.tsx",
+            "src/ui/navigation/transitionTargets.ts",
             "src/features/topic/media/TopicMediaFlashList.tsx",
             "src/features/topic/components/TopicImageGallery.tsx",
             "src/features/topic/rendering/topicTableRenderers.tsx",
@@ -240,6 +260,10 @@
           "aliases": ["图片预览", "千图预览", "原图", "缩略图", "保存图片"],
           "owners": [
             "src/ui/media/ImagePreviewModal.tsx",
+            "src/ui/media/PreviewPage.tsx",
+            "src/ui/media/usePreviewPager.ts",
+            "src/ui/media/previewLoad.ts",
+            "src/platform/media/imagePreviewCatalog.ts",
             "src/features/topic/media/useImagePreviewController.ts",
             "src/ui/media/PreviewPageLoadLayer.tsx",
             "src/ui/content/CompatibleSvgDocumentView.tsx",
@@ -247,7 +271,11 @@
             "src/features/topic/components/TopicImageGallery.tsx",
             "src/platform/media/svgPosterRenderer.ts"
           ],
-          "tests": ["tests/ui/topic/image-preview.test.tsx", "tests/ui/topic/image-preview-controller.test.tsx"]
+          "tests": [
+            "tests/ui/topic/image-preview.test.tsx",
+            "tests/ui/topic/image-preview-controller.test.tsx",
+            "tests/ui/notifications/notifications-screen.test.tsx"
+          ]
         },
         {
           "aliases": ["引用", "附件"],
@@ -274,8 +302,11 @@
         "src/features/topic/useTopicController.ts",
         "src/sources/nodeseek/reader.ts",
         "src/features/topic/components/TopicContentList.tsx",
+        "src/features/topic/components/TopicReplySelection.tsx",
+        "src/features/topic/components/TopicReplySearch.tsx",
         "src/features/topic/useTopicLocationRequest.ts",
         "src/features/topic/useTopicViewportPosition.ts",
+        "src/features/topic/useTopicListViewport.ts",
         "src/features/topic/components/ReplyItem.tsx",
         "src/features/topic/useTopicReplyWindow.ts",
         "src/features/topic/useTopicReadingEntry.ts",
@@ -327,6 +358,8 @@
         "src/features/user/UserScreen.tsx",
         "src/features/user/useUserController.ts",
         "src/features/user/UserRoute.tsx",
+        "src/sources/readGateway.ts",
+        "src/sources/siteRead.ts",
         "src/app/routes/useReadingRoutes.ts"
       ],
       "tests": ["tests/ui/user/user-controller-session.test.tsx", "tests/ui/user/user-activity-reads.test.tsx"]
@@ -384,7 +417,11 @@
       "title": "账号状态与会话隔离",
       "owners": [
         "src/features/account/useAccountRuntime.ts",
+        "src/features/account/useAccountRestore.ts",
+        "src/sources/siteRead.ts",
+        "src/sources/accountDataReads.ts",
         "src/sources/accountRead.ts",
+        "src/sources/forumAuthorization.ts",
         "src/features/account/useLocalIdentityRestore.ts",
         "src/features/account/openAccountSurface.ts",
         "src/sources/presenceTransport.ts",
@@ -402,12 +439,14 @@
       "tests": [
         "tests/ui/account/account-runtime.test.tsx",
         "tests/ui/account/account-status-controller.test.tsx",
+        "src/sources/readGatewayAccountData.test.ts",
         "tests/ui/account/unified-login-modal.test.tsx",
         "modules/forum-platform/android/src/test/java/com/wz/reader/network/WebViewGatewayTest.kt",
         "modules/forum-platform/android/src/test/java/com/wz/reader/network/ForumNetworkSitesTest.kt",
         "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohVerificationTest.kt",
         "tests/live/webview-gateway.mjs",
         "src/features/account/customLoginScripts.test.ts",
+        "src/sources/forumAuthorization.test.ts",
         "src/platform/storage/accountSessionStore.test.ts"
       ],
       "aliases": ["登录态", "账号恢复", "账号核对", "退出登录", "退出站点"]
@@ -416,10 +455,19 @@
       "title": "站点登录、浏览器交接与验证恢复",
       "actions": [
         {
-          "aliases": ["账号登录", "站点登录", "浏览器交接"],
+          "aliases": ["账号登录", "站点登录", "浏览器交接", "邮箱验证码登录", "邮箱验证"],
           "owners": [
             "plugins/withDiscourseAuthRedirect.js",
             "src/features/account/useCustomLoginController.ts",
+            "src/features/account/useLinuxDoBrowserLogin.ts",
+            "src/features/account/useLoginSteps.ts",
+            "src/features/account/useSiteLoginPage.ts",
+            "src/features/account/AccountHosts.tsx",
+            "src/features/account/components/CustomLoginFormView.tsx",
+            "src/features/account/components/NodeSeekEmailLoginForm.tsx",
+            "src/features/account/components/UnifiedLoginModal.tsx",
+            "src/features/account/components/InlineTurnstile.tsx",
+            "src/features/account/nodeSeekLoginScript.ts",
             "src/features/account/components/CleanAuthSubmitWebView.tsx",
             "src/features/account/customLoginScripts.ts",
             "modules/forum-platform/android/src/main/java/com/wz/reader/network/WebViewGateway.kt",
@@ -435,6 +483,7 @@
             "tests/tooling/discourse-auth-redirect-plugin.test.ts",
             "src/domain/session/customLoginMachine.test.ts",
             "src/features/account/customLoginScripts.test.ts",
+            "tests/ui/account/site-login-webview-surface.test.tsx",
             "modules/forum-platform/android/src/test/java/com/wz/reader/network/WebViewGatewayTest.kt",
             "modules/forum-platform/android/src/test/java/com/wz/reader/network/ForumNetworkSitesTest.kt",
             "tests/ui/account/unified-login-modal.test.tsx",
@@ -447,6 +496,9 @@
           "owners": [
             "src/features/account/useAccountRuntime.ts",
             "src/features/account/verificationRecovery.ts",
+            "src/features/account/useRecoveryRoutes.ts",
+            "src/features/account/components/NodeSeekLoginHost.tsx",
+            "src/features/account/components/useNodeSeekLoginWebView.ts",
             "src/features/account/useAccountVerification.ts",
             "src/features/account/useVerificationController.ts",
             "src/features/account/useNodeSeekRecoveryIntent.ts",
@@ -469,6 +521,7 @@
             "tests/ui/account/account-runtime.test.tsx",
             "src/features/account/verificationRecovery.test.ts",
             "tests/ui/account/verification-handoff.test.tsx",
+            "tests/ui/account/account-host.test.tsx",
             "tests/live/webview-gateway.mjs",
             "tests/integration/source-read-contracts/gateway.test.ts",
             "tests/ui/account/account-site-panels.test.tsx",
@@ -502,6 +555,7 @@
     "ACCOUNT-04": {
       "title": "站点服务与签到",
       "owners": [
+        "src/sources/accountDataReads.ts",
         "src/features/account/useLinuxDoCreditAuthController.ts",
         "src/features/account/components/LinuxDoCreditAuthModal.tsx",
         "src/features/account/components/connectNavigation.ts",
@@ -515,6 +569,7 @@
       "tests": [
         "tests/ui/account/account-runtime.test.tsx",
         "tests/ui/account/nodeseek-check-in-controller.test.tsx",
+        "src/sources/readGatewayLinuxDoCredit.test.ts",
         "tests/ui/more/nodeseek-credits.test.tsx",
         "tests/ui/account/linuxdo-credit-auth-modal.test.tsx",
         "tests/ui/account/account-site-panels.test.tsx"
@@ -652,6 +707,7 @@
       "owners": [
         "src/sources/nodeseek/notifications.ts",
         "src/features/notifications/NotificationDetailRoute.tsx",
+        "src/features/notifications/NotificationDetailScreen.tsx",
         "src/features/notifications/useNotificationConversationReply.tsx",
         "src/features/notifications/useNotificationReplyOperation.ts",
         "src/sources/notificationGateway.ts"
@@ -659,6 +715,7 @@
       "tests": [
         "src/sources/nodeseek/notifications.test.ts",
         "tests/ui/notifications/notification-detail-route.test.tsx",
+        "tests/ui/notifications/notifications-screen.test.tsx",
         "tests/ui/notifications/private-reply-handoff.test.tsx",
         "tests/ui/notifications/notification-reply-route.test.tsx"
       ],
@@ -721,6 +778,7 @@
     "WRITE-03": {
       "title": "互动与投票",
       "owners": [
+        "src/features/topic/components/TopicPolls.tsx",
         "src/features/topic/actions/useTopicActionsController.ts",
         "src/sources/topicInteractions.ts",
         "src/features/topic/actions/useTopicInteractions.ts",
@@ -741,11 +799,13 @@
         "src/features/topic-composer/useTopicAttachmentUploadController.ts",
         "src/features/topic-composer/useTopicComposerController.ts",
         "src/features/topic/actions/useTopicReplyMedia.ts",
+        "src/ui/composer/editorRuntimeUploads.ts",
         "src/sources/imageUpload.ts",
         "src/sources/composerMedia.ts"
       ],
       "tests": [
         "tests/ui/topic/topic-reply-uploads.test.tsx",
+        "src/ui/composer/editorRuntime.test.ts",
         "tests/ui/topic-composer/topic-draft-controller.test.tsx",
         "tests/ui/topic-composer/create-topic-screen.test.tsx"
       ],
@@ -759,6 +819,16 @@
         "src/ui/composer/StructuredReplyComposer.tsx",
         "scripts/run-composer-device-proof.mjs",
         "src/ui/composer/editorRuntime.tsx",
+        "src/ui/composer/editorRuntimeBridge.ts",
+        "src/ui/composer/editorRuntimeFormatting.ts",
+        "src/ui/composer/editorRuntimePanes.ts",
+        "src/ui/composer/editorRuntimePanels.ts",
+        "src/ui/composer/editorRuntimeUploads.ts",
+        "src/ui/composer/editorRuntimeYaohuo.ts",
+        "src/ui/composer/EditorExpressions.tsx",
+        "src/ui/composer/LinuxDoPollPanel.tsx",
+        "src/ui/composer/NodeSeekPollPanel.tsx",
+        "src/ui/composer/NodeSeekStardustPanel.tsx",
         "src/ui/composer/css.d.ts",
         "src/ui/composer/editorRuntimeDocument.ts",
         "src/ui/composer/editorRuntimeCatalogs.ts"

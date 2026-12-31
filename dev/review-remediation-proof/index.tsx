@@ -24,7 +24,7 @@ import { createForumTextIndex, parseForumContentHtml, parseHtml } from '@/domain
 import { isRecord } from '@/domain/shared/record';
 import { prepareSanitizedForumContent, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { sanitizeContentHtml, sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
-import { getLinuxDoTopic } from '@/sources/linuxdo/reader';
+import { getLinuxDoTopic } from '@/sources/linuxdo/topic';
 import { normalizeNodeSeekPollPlaceholderNodes, normalizeNodeSeekVoteMarkers } from '@/sources/nodeseek/polls';
 import { parseNodeSeekPageDocument } from '@/sources/nodeseek/protocol';
 import {

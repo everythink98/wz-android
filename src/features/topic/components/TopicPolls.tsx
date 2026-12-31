@@ -1,5 +1,5 @@
 import type { TopicStyles } from '../styles';
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useMappingHelper } from '@shopify/flash-list';
 import { CheckCircle, CheckSquare, Circle, Square } from 'lucide-react-native';
@@ -29,10 +29,44 @@ export function pollSelectionBaseline(poll: TopicPoll) {
   ]);
 }
 
-export function selectedPollOptions(poll: TopicPoll, selection?: TopicPollSelections[string]) {
+function selectedPollOptions(poll: TopicPoll, selection?: TopicPollSelections[string]) {
   if (selection && !poll.closed && !poll.voted && selection.baseline === pollSelectionBaseline(poll))
     return selection.choices;
   return poll.options.filter((option) => option.selected).map((option) => option.id);
+}
+
+// Rows can be recycled. The topic session owns choices for both the opening and its replies.
+export function useTopicPollSelections(topicSessionKey: string) {
+  const [localPolls, setLocalPolls] = useState<{ owner: string; selections: TopicPollSelections }>({
+    owner: topicSessionKey,
+    selections: {}
+  });
+  if (localPolls.owner !== topicSessionKey) setLocalPolls({ owner: topicSessionKey, selections: {} });
+  const togglePollSelection = useCallback<TogglePollSelection>(
+    (key, poll, optionId) => {
+      setLocalPolls((current) => {
+        if (current.owner !== topicSessionKey) return current;
+        if (optionId === null) {
+          if (!current.selections[key]) return current;
+          const selections = { ...current.selections };
+          delete selections[key];
+          return { owner: topicSessionKey, selections };
+        }
+        const selected = selectedPollOptions(poll, current.selections[key]);
+        const next = poll.multiple
+          ? selected.includes(optionId)
+            ? selected.filter((id) => id !== optionId)
+            : [...selected, optionId]
+          : [optionId];
+        return {
+          owner: topicSessionKey,
+          selections: { ...current.selections, [key]: { baseline: pollSelectionBaseline(poll), choices: next } }
+        };
+      });
+    },
+    [topicSessionKey]
+  );
+  return { pollSelections: localPolls.selections, togglePollSelection };
 }
 
 function pollChoiceRangeLabel(poll: TopicPoll) {

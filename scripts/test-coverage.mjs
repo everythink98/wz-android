@@ -152,7 +152,11 @@ if (import.meta.main) {
   mkdirSync(dir); // A rerun must never overwrite a baseline or reuse a stale result.
   const run = (...args) => execFileSync(process.execPath, args, { cwd: root, stdio: 'inherit' });
   run('scripts/build-composer-editor.mjs');
-  const assets = ['src/platform/web/styles.generated.json', 'src/ui/composer/generated/editorDocument.js'];
+  const assets = [
+    'src/platform/web/styles.generated.json',
+    'src/platform/web/nodeSeekIntegrity.generated.json',
+    'src/ui/composer/generated/editorDocument.js'
+  ];
   const generated = fingerprint(assets);
   if (base && prior.generated !== generated) throw new Error('Different generated assets');
   const assertUnchanged = () => {

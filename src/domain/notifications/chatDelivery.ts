@@ -131,6 +131,7 @@ export interface ChatDeliveryReader<Access> {
   confirmThread(target: ChatThreadTarget, access: Access): Promise<ChatThreadConfirmation>;
 }
 interface ChatDeliveryObservation {
+  incomplete?: boolean;
   window: ChatNotificationWindow;
   notifications: readonly NotificationDeliveryRow[];
   directory: ChatDirectory | undefined;
@@ -142,7 +143,8 @@ type PreparedChatDelivery = ReturnType<typeof prepareChatDelivery>;
 export type ChatDeliveryScan = ChatDeliveryObservation | PreparedChatDelivery;
 
 const threadKey = ({ channelId, threadId }: ChatThread) => channelId + ':' + threadId;
-const receipt = (messageId: number) => 'chat-message:' + messageId;
+const receiptPrefix = 'chat-message:';
+const receipt = (messageId: number) => receiptPrefix + messageId;
 export function chatHistoryAnchor(messages: readonly { id: number; createdAtMs?: number }[]): HistoryAnchor {
   return {
     orderedIds: [...new Set(messages.map((m) => m.id))].slice(-historyLimit),
@@ -177,7 +179,11 @@ export function planChatReads(state: ChatDeliveryState | undefined, directory: C
     if (!muted.has(thread.channelId) && (!state || saved?.phase === 'pending'))
       threads.push({ ...thread, cursor: saved?.phase === 'pending' ? saved.cursor : undefined });
   }
-  return { channels: channels.slice(0, limit), threads: threads.slice(0, limit) };
+  return {
+    channels: channels.slice(0, limit),
+    threads: threads.slice(0, limit),
+    overflow: channels.length > limit || threads.length > limit
+  };
 }
 
 type Notice = { target: ChatTarget; unread: boolean | 'conflict'; createdAt: string | null };
@@ -525,5 +531,9 @@ export function decideChatDelivery(
       work.push(next);
   }
   for (const id of scan.retained.values()) if (known.has(id)) settled.add(id);
+  // During an outage the missing directory cannot tell us which unread chat IDs have disappeared.
+  if (scan.incomplete) {
+    for (const id of known) if (id.startsWith(receiptPrefix)) settled.add(id);
+  }
   return { state, settled, rows, work, toConfirm, overflow };
 }

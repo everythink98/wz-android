@@ -45,6 +45,7 @@
 
 下列服务在对应的登录或访问验证页面加载。用户在页面中完成验证。
 
+- **NodeSeek 邮箱登录**　点「发送验证码」时，阅坛把邮箱和人机验证结果提交给 NodeSeek。点「验证并登录」时，阅坛按原站要求，使用随应用打包的 FingerprintJS 在登录窗口内根据浏览器特征生成标识，与邮箱和验证码一起提交给 NodeSeek。已关闭该库的使用统计。阅坛不保存邮箱验证码，也不会自动发信或重发。
 - **Cloudflare**　NodeSeek 或妖火的登录表单可从 `challenges.cloudflare.com` 加载 Turnstile。NodeSeek、linux.do 或 NodeImage 网页要求访问验证时，WebView 也可能访问该域名。
 - **hCaptcha**　linux.do 的账号密码登录触发人机验证时，WebView 从 `hcaptcha.com` 及其子域名加载组件，并与验证服务交互。
 - **EngageLab**　在妖火登录中选择 EngageLab 验证时，WebView 从 `*.engagelab.com` 加载组件，并与验证服务交互。

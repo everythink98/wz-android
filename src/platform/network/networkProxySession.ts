@@ -67,6 +67,7 @@ export type NetworkReads = {
 
 export type CurrentNetworkProxyStatus = {
   mode: NetworkMode;
+  networkType?: SystemNetwork['type'];
   applyKind: Connection['kind'];
   blockMessage: string;
 };
@@ -631,6 +632,7 @@ export function createNetworkProxySession(notify: (message: string) => void) {
       networkReads,
       readCurrentNetworkProxyStatus: (): CurrentNetworkProxyStatus => ({
         mode: snapshot.mode,
+        networkType: snapshot.systemNetwork?.type,
         applyKind: snapshot.connection.kind,
         blockMessage: snapshot.admission.message
       }),

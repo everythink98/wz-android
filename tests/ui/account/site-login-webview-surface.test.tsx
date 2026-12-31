@@ -168,6 +168,39 @@ describe('UnifiedLoginModal site login and GitHub OAuth', () => {
     }
   );
 
+  it('keeps the current page error through loadEnd and ignores old page events after refresh', async () => {
+    const fetcher = jest.fn<Fetcher>(async () => Response.json({}));
+    const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
+    try {
+      await actAndWait(() => runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' }));
+      await fireEvent.press(await view.findByTestId('login-method-site-webview'));
+      const page = await view.findByTestId('login-webview');
+      const { onError, onLoadEnd } = page.props;
+      const failure = { nativeEvent: { code: -2, description: '页面暂时不可用' } };
+      await actAndWait(() => {
+        onError(failure);
+        onLoadEnd(failure);
+      });
+      expect(view.getByText(/页面暂时不可用/)).toBeTruthy();
+      expect(view.queryByText('正在打开登录页面…')).toBeNull();
+
+      await fireEvent.press(view.getByTestId('site-login-webview-refresh-button'));
+      expect(view.queryByText(/页面暂时不可用/)).toBeNull();
+      expect(view.getByText('正在打开登录页面…')).toBeTruthy();
+      const refreshed = view.getByTestId('login-webview');
+      await fireEvent(refreshed, 'loadEnd', { nativeEvent: { url: refreshed.props.source.uri } });
+      expect(view.queryByText('正在打开登录页面…')).toBeNull();
+      await actAndWait(() => {
+        onError(failure);
+        onLoadEnd(failure);
+      });
+      expect(view.queryByText(/页面暂时不可用/)).toBeNull();
+      expect(view.queryByText('正在打开登录页面…')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it('opens https://cdk.linux.do/login on 网站验证 in linux.do site login, keeps 填入 visible, and resets after going back', async () => {
     await saveAccountSessionSnapshot(linuxDoSnapshot());
     const getSummary = savedDeviceCredential();
@@ -223,7 +256,7 @@ describe('UnifiedLoginModal site login and GitHub OAuth', () => {
     }
   });
 
-  it('shows email guidance until the submitted login needs a read-only identity retry', async () => {
+  it('allows an explicit email web fallback without exposing saved passwords or replaying the redirect query', async () => {
     const getSummary = savedDeviceCredential();
     const fetcher = jest.fn<Fetcher>(async () => new Response('<html>not logged in</html>'));
     const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher, {}, { mode: 'light' });
@@ -234,18 +267,20 @@ describe('UnifiedLoginModal site login and GitHub OAuth', () => {
 
       const finish = await submitFixtureCredentials('nodeseek', view, 'ns_alice');
       await finish({
-        outcome: 'redirect-site-login',
-        reason: 'nodeseek-email-signin',
-        targetUrl: '/emailSignIn.html?token=abc123',
-        message: '请完成邮箱验证以继续登录。'
+        outcome: 'require-email',
+        targetUrl: '/emailSignIn.html?email=reader%40example.org'
       });
 
+      expect(view.getByLabelText('邮箱地址').props.value).toBe('reader@example.org');
+      expect(view.queryByLabelText('填入已保存登录信息')).toBeNull();
+      await fireEvent.press(view.getByText('原站网页登录'));
       await waitFor(() => expect(view.getByTestId('unified-login-site-webview')).toBeTruthy());
-      const promptNode = view.getByText('请完成邮箱验证以继续登录。');
-      expect(promptNode).toHaveStyle({ color: theme.muted });
+      expect((mockMountedWebViews.get('login-webview')?.props.source as { uri?: string })?.uri).toBe(
+        'https://www.nodeseek.com/emailSignIn.html'
+      );
       expect(view.getByLabelText('填入已保存登录信息')).toBeDisabled();
       await fireEvent(view.getByTestId('login-webview'), 'loadEnd', {
-        nativeEvent: { url: 'https://www.nodeseek.com/emailSignIn.html?token=abc123' }
+        nativeEvent: { url: 'https://www.nodeseek.com/emailSignIn.html' }
       });
       expect(view.getByLabelText('填入已保存登录信息')).toBeDisabled();
 
@@ -254,7 +289,7 @@ describe('UnifiedLoginModal site login and GitHub OAuth', () => {
       expect(view.getByText(/暂时无法确认登录状态/)).toHaveStyle({ color: theme.muted });
       expect(view.getByRole('button', { name: '重新核对当前账号' })).toBeEnabled();
       expect(view.queryByTestId('unified-login-site-webview')).toBeNull();
-      expect(view.queryByText('请完成邮箱验证以继续登录。')).toBeNull();
+      expect(view.queryByLabelText('邮箱验证码')).toBeNull();
     } finally {
       getSummary.mockRestore();
       await view.unmount();

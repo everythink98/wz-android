@@ -378,9 +378,12 @@ class CustomLoginWebViewLockTest {
     manager.setAndroidBlockAllMainFrameNavigations(wrapper, true)
 
     // Unarmed onPageStarted fails closed even for the allowed origin.
+    wrapper.id = 42
     client.onPageStarted(webView, "https://linux.do/", null)
     assertEquals(1, webView.stoppedLoads)
     assertEquals(0, webView.startInjections)
+    assertEquals("RNCWebViewMainFrameRejected", httpEvents.single().getString("domain"))
+    assertEquals(android.webkit.WebViewClient.ERROR_UNSUPPORTED_SCHEME, httpEvents.single().getInt("code"))
     client.onPageFinished(webView, "https://linux.do/")
     assertEquals(0, webView.finishInjections)
 

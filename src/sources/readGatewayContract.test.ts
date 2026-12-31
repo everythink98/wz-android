@@ -81,11 +81,7 @@ vi.mock('expo-secure-store', async () => (await import('../../tests/helpers/stor
 vi.mock('./feedRead', () => forumMocks);
 vi.mock('./searchRead', () => forumMocks);
 vi.mock('./sourceRead', () => forumMocks);
-vi.mock('@/sources/linuxdo/reader', () => ({
-  getLinuxDoEmojiUrls: linuxDoMocks.getLinuxDoEmojiUrls,
-  isExplicitlyUnseenLinuxDoTopic: () => false,
-  linuxDoTopicRequiresReadingConfirmation: () => false
-}));
+vi.mock('@/sources/linuxdo/reader', () => linuxDoMocks);
 vi.mock('@/sources/linuxdo/level', () => linuxDoLevelMocks);
 vi.mock('@/platform/network/networkProxy', () => ({ recoverReadNetworkRuntime }));
 

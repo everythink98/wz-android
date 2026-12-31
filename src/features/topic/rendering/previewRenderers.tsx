@@ -1,4 +1,5 @@
 import { centered } from '@/ui/theme/layout';
+import { transitionTargets } from '@/ui/navigation/transitionTargets';
 import { BusyIndicator } from '@/ui/controls/BusyIndicator';
 import { TerminalImageResult, TerminalImageLayer } from './TerminalImagePanel';
 import { CircleAlert, RotateCw } from 'lucide-react-native';
@@ -335,7 +336,7 @@ function ManagedOriginalImageLayer({
     <>
       <ExpoImage
         testID="topic-image-original"
-        nativeID={displayed && hidden ? 'topic-svg-poster' : undefined}
+        nativeID={displayed && hidden ? transitionTargets.topicSvgPoster : undefined}
         collectSvgAnimation
         allowDownscaling
         cachePolicy="disk"
@@ -737,7 +738,7 @@ function PreviewImageLayers({
           allowDownscaling
           cachePolicy={activeArtifact?.noStore ? 'none' : 'disk'}
           collectSvgAnimation={'rowKey' in bodyMediaLease}
-          nativeID={hidePoster && !original.display ? 'topic-svg-poster' : undefined}
+          nativeID={hidePoster && !original.display ? transitionTargets.topicSvgPoster : undefined}
           contentFit="contain"
           contentPosition={keepGroupTarget ? 'top' : undefined}
           priority="normal"
@@ -993,26 +994,26 @@ function useInlineImage(source: ImageURISource) {
 function inlineImageProps(
   lease: ImageLease,
   source: ImageURISource,
-  generation: string,
+  requestGeneration: string,
   accepts: () => boolean,
   onLoad: NonNullable<ImageProps['onLoad']>,
   onError: NonNullable<ImageProps['onError']>
 ) {
-  function guarded<E>(handler: (event: E) => void) {
+  function guarded<E extends { nativeEvent: { requestGeneration?: string } }>(handler: (event: E) => void) {
     if (!lease.admitted) return undefined;
     return (event: E) => {
-      if (isInlineImageRequestEvent(event, generation) && accepts()) handler(event);
+      if (event?.nativeEvent?.requestGeneration === requestGeneration && accepts()) handler(event);
     };
   }
   return {
-    internal_analyticTag: generation,
+    requestGeneration,
     resizeMode: 'contain' as const,
     testID: lease.admitted ? 'topic-inline-image' : 'topic-inline-image-waiting',
     source: lease.admitted ? source : undefined,
     onError: guarded(onError),
     onLoad: guarded(onLoad),
     onProgress: guarded((event) => lease.progress(event.nativeEvent.loaded))
-  } satisfies ImageProps & { internal_analyticTag: string };
+  } satisfies ImageProps;
 }
 
 function ManagedSemanticInlineForumImage({
@@ -1032,7 +1033,7 @@ function ManagedSemanticInlineForumImage({
 }) {
   const { naturalDimensions, measure, lease, requestIdentity } = useInlineImage(source);
   const eventIdentity = lease.attemptId === 'unmanaged' ? requestIdentity : lease.attemptId;
-  const requestGeneration = useMemo(() => `wz-inline-attempt-${stableImageRequestKey(eventIdentity)}`, [eventIdentity]);
+  const requestGeneration = useMemo(() => stableImageRequestKey(eventIdentity), [eventIdentity]);
   const currentRequest = useActiveImageIdentity(lease.admitted ? eventIdentity : null);
   const nativeSource = useMemo(
     () => ({ ...source, uri: inlineFrescoSourceUri(source.uri, requestIdentity) }),
@@ -1119,7 +1120,7 @@ function ManagedMixedForumImage(
   const { activeArtifact, activeSource, diagnostic, handleError, isCurrent, settle, imageVisualIdentity, failed } =
     useBodyImageAttempt({ lease, imageConsumer: 'fresco', requestIdentity, source });
   const requestGeneration = useMemo(
-    () => `wz-inline-attempt-${stableImageRequestKey(`${lease.attemptId}:${imageVisualIdentity}`)}`,
+    () => stableImageRequestKey(`${lease.attemptId}:${imageVisualIdentity}`),
     [imageVisualIdentity, lease.attemptId]
   );
   const nativeSource = useMemo(
@@ -1196,13 +1197,6 @@ function ManagedMixedForumImage(
         ) : null
       )}
     </ImagePreviewPressable>
-  );
-}
-
-function isInlineImageRequestEvent(event: unknown, requestGeneration: string) {
-  return (
-    (event as { nativeEvent?: { requestGeneration?: unknown } } | null)?.nativeEvent?.requestGeneration ===
-    requestGeneration
   );
 }
 

@@ -1,0 +1,15 @@
+<resources>
+  <string name="wz_playback_speed">倍速</string>
+  <string name="wz_holding_speed">2× 快进中</string>
+  <string name="wz_brightness">亮度  %1$d%%</string>
+  <string name="wz_volume">音量  %1$d%%</string>
+  <style name="WzVideoTime">
+    <item name="android:layout_width">wrap_content</item>
+    <item name="android:layout_height">wrap_content</item>
+    <item name="android:fontFamily">sans-serif-medium</item>
+    <item name="android:fontFeatureSettings">tnum</item>
+    <item name="android:textSize">13sp</item>
+    <item name="android:textColor">#E6FFFFFF</item>
+    <item name="android:singleLine">true</item>
+  </style>
+</resources>

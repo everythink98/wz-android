@@ -50,7 +50,7 @@ import {
   prepareTopicContent,
   requirePreparedForumContent
 } from '@/domain/forum/topicContentSplit';
-import { getLinuxDoTopic } from '@/sources/linuxdo/reader';
+import { getLinuxDoTopic } from '@/sources/linuxdo/topic';
 import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
 import { TopicContentList } from '@/features/topic/components/TopicContentList';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';

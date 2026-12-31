@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import React, { createRef } from 'react';
-import { AppState } from 'react-native';
+import { AppState, Text } from 'react-native';
 import * as networkProxy from '@/platform/network/networkProxy';
 import { renderHook } from '@testing-library/react-native';
 import { WebView } from 'react-native-webview';
@@ -9,6 +9,7 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createAccountHostStyles } from '@/features/account/accountHostStyles';
 import { useLinuxDoCreditAuthController } from '@/features/account/useLinuxDoCreditAuthController';
 import { confirmedSessionSnapshot } from '../../helpers/accountSessions';
+import { AppWebView } from '@/ui/AppWebView';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { act, fireEvent, render } from '../render';
@@ -113,6 +114,46 @@ function emitMainFrameLoadStart(
   expect(typeof handler).toBe('function');
   (handler as (event: unknown) => void)(navigationEvent(url, { loading: true, ...overrides }));
 }
+
+describe('AppWebView main frame errors', () => {
+  const uri = 'https://reader.example.test';
+  const props = { source: { uri }, intent: { purpose: 'verification', origins: [uri] } } as const;
+  const domain = 'RNCWebViewMainFrameRejected';
+  const message = '无法在应用内确认此验证页面，请重试或打开官网。';
+
+  it('only translates policy rejections on the default error page, even with the same code', async () => {
+    const view = await render(<AppWebView {...props} />);
+    const report = view.getByTestId('rnc-native-webview').props.onLoadingError;
+    await act(() => report(loadErrorEvent(uri, -10, 'net::ERR_UNKNOWN_URL_SCHEME')));
+    expect(view.getByText(/net::ERR_UNKNOWN_URL_SCHEME/)).toBeTruthy();
+    await act(() => report(navigationEvent(uri, { domain, code: -10, description: 'Blocked' })));
+    expect(view.getByText(message, { exact: false })).toBeTruthy();
+    expect(view.queryByText(domain, { exact: false })).toBeNull();
+  });
+
+  it.each([true, false])('keeps the event and respects custom error handling (cancel=%s)', async (cancel) => {
+    const rejected = navigationEvent(uri, { domain, code: -10, description: 'Blocked' });
+    const received: string[] = [];
+    const view = await render(
+      <AppWebView
+        {...props}
+        onError={(event) => {
+          expect(event).toBe(rejected);
+          received.push(`error ${event.nativeEvent.description}`);
+          if (cancel) event.preventDefault();
+        }}
+        onLoadEnd={(event) => {
+          expect(event).toBe(rejected);
+          if ('description' in event.nativeEvent) received.push(`end ${event.nativeEvent.description}`);
+        }}
+        renderError={(_, code, description) => <Text>{`${code} ${description}`}</Text>}
+      />
+    );
+    await act(() => view.getByTestId('rnc-native-webview').props.onLoadingError(rejected));
+    expect(received).toEqual([`error ${message}`, `end ${message}`]);
+    expect(!!view.queryByText(`-10 ${message}`)).toBe(!cancel);
+  });
+});
 
 describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
   const initialAppState = AppState.currentState;

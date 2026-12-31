@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { Keyboard, Text, View, type LayoutChangeEvent } from 'react-native';
+import { useState, type ReactNode } from 'react';
+import { Keyboard, Text, View } from 'react-native';
 import {
   CheckCircle2,
   Cloud,
@@ -12,7 +12,7 @@ import {
   KeyRound,
   LockKeyhole,
   Puzzle,
-  RefreshCw,
+  Mail,
   Shield,
   UserRound,
   type LucideIcon
@@ -29,29 +29,22 @@ import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { MenuButton } from '@/ui/controls/ExpandableControls';
 import { AuthNoticeBox, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { CaptchaOnlyWebView, type CaptchaOnlyErrorReason } from './CaptchaOnlyWebView';
+import {
+  NodeSeekEmailAddress,
+  NodeSeekEmailActions,
+  useResendCountdown,
+  type EmailForm
+} from './NodeSeekEmailLoginForm';
+import { InlineTurnstile, type InlineCaptchaForm } from './InlineTurnstile';
 import type { CustomLoginController } from '../useCustomLoginController';
 import { dismissAnd, LoginField, LoginFields, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
 import { createCustomLoginFormViewStyles } from '../loginStyles';
-
-const REMOUNT_ERROR_REASONS = new Set<CaptchaOnlyErrorReason>([
-  'sdk-error',
-  'load-timeout',
-  'webview-error',
-  'renderer-gone'
-]);
 
 const YAOHUO_ENGINE_ITEMS: { value: YaohuoCaptchaEngine; label: string; icon: LucideIcon }[] = [
   { value: 'cloudflare', label: 'Cloudflare', icon: Cloud },
   { value: 'engagelab', label: 'EngageLab', icon: Puzzle },
   { value: 'aliyun', label: '阿里云', icon: CloudCog }
 ];
-
-type InlineWidgetStatus =
-  | { kind: 'loading' }
-  | { kind: 'ready' }
-  | { kind: 'slow' }
-  | { kind: 'error'; reason: CaptchaOnlyErrorReason; message: string };
 
 function blockNotice(message: string): AuthNotice {
   return { kind: 'verification-required', tone: 'danger', message };
@@ -65,35 +58,31 @@ function LiveNotice({ notice, testID, children }: { notice: AuthNotice; testID?:
   );
 }
 
-type LoginForm = Pick<
-  CustomLoginController,
-  | 'accountValue'
-  | 'secretValue'
-  | 'credentialSaved'
-  | 'credentialFillBusy'
-  | 'proxyEnabled'
-  | 'browserOtpBlockMessage'
-  | 'webViewBlockMessage'
-  | 'inlineCaptchaNonce'
-  | 'shouldMountInlineStage1'
-  | 'onAccountChange'
-  | 'onSecretChange'
-  | 'onFillSavedCredential'
-  | 'onSelectYaohuoEngine'
-  | 'onStage1Token'
-  | 'onStage1Expired'
-  | 'onStage1Error'
-  | 'onInlineCaptchaReset'
-  | 'onSubmitForm'
-  | 'onStartBrowserOtp'
-  | 'onReopenBrowserOtp'
-  | 'onSwitchBrowserOtpToGitHub'
-  | 'onCancelBrowserOtpWait'
-  | 'onOpenGitHubPathA'
-  | 'onOpenSiteLoginWebView'
-  | 'onConfirmAmbiguousAccount'
-  | 'onRetryAmbiguousAccount'
->;
+type LoginForm = InlineCaptchaForm &
+  EmailForm &
+  Pick<
+    CustomLoginController,
+    | 'accountValue'
+    | 'secretValue'
+    | 'credentialSaved'
+    | 'credentialFillBusy'
+    | 'proxyEnabled'
+    | 'browserOtpBlockMessage'
+    | 'onAccountChange'
+    | 'onSecretChange'
+    | 'onFillSavedCredential'
+    | 'onSelectYaohuoEngine'
+    | 'onOpenEmailLogin'
+    | 'onSubmitForm'
+    | 'onStartBrowserOtp'
+    | 'onReopenBrowserOtp'
+    | 'onSwitchBrowserOtpToGitHub'
+    | 'onCancelBrowserOtpWait'
+    | 'onOpenGitHubPathA'
+    | 'onOpenSiteLoginWebView'
+    | 'onConfirmAmbiguousAccount'
+    | 'onRetryAmbiguousAccount'
+  >;
 
 export function CustomLoginFormView({
   state,
@@ -106,24 +95,14 @@ export function CustomLoginFormView({
   userAgent?: string;
   onInlineCaptchaMount?: () => () => void;
 }) {
-  const { webViewBlockMessage, browserOtpBlockMessage, inlineCaptchaNonce, accountValue, secretValue } = form;
+  const { webViewBlockMessage, browserOtpBlockMessage, accountValue, secretValue } = form;
   const { styles, theme } = useReaderThemeStyles(createCustomLoginFormViewStyles);
-  const [secretVisible, setSecretVisible] = useState(false);
-  const [inlineContainerWidth, setInlineContainerWidth] = useState<number>();
-  const [inlineStatus, setInlineStatus] = useState<InlineWidgetStatus>({ kind: 'loading' });
-  const [localResetTrigger, setLocalResetTrigger] = useState(0);
-
-  useEffect(() => {
-    setInlineStatus({ kind: 'loading' });
-  }, [state.site, state.yaohuoEngine, state.inlineCaptchaGeneration, localResetTrigger]);
-
-  const handleInlineSlotLayout = (event: LayoutChangeEvent) => {
-    const nextWidth = Math.round(event.nativeEvent.layout.width);
-    if (nextWidth > 0 && nextWidth !== inlineContainerWidth) {
-      setInlineContainerWidth(nextWidth);
-    }
-  };
-
+  const email =
+    state.phase === 'email_form' ||
+    (state.phase === 'clean_submit_stage2' && (state.submitKind === 'email-send' || state.submitKind === 'email-login'))
+      ? state
+      : null;
+  const remaining = useResendCountdown(email?.resendAt ?? 0);
   if (state.phase === 'browser_otp_wait') {
     const browserBlockMessage = browserOtpBlockMessage || webViewBlockMessage;
     return (
@@ -207,7 +186,6 @@ export function CustomLoginFormView({
 
   const isBusy = state.phase === 'clean_submit_stage2' || state.phase === 'session_init' || state.phase === 'verifying';
   const inlineProvider = getCustomLoginInlineProvider(state.site, state.yaohuoEngine);
-  const isInlineSolved = state.phase === 'custom_form' && state.inlineCaptcha !== null;
   const primaryLabel = getCustomLoginPrimaryButtonLabel(state);
   const canPressSubmit =
     !form.credentialFillBusy &&
@@ -221,22 +199,6 @@ export function CustomLoginFormView({
       ? state.lastOutcome.actualUser
       : undefined;
 
-  const accountLabel =
-    state.site === 'linuxdo' ? '用户名或邮箱' : state.site === 'nodeseek' ? '邮箱或用户名' : '账号 / 手机号 / ID';
-  const inlineHintMessage = isInlineSolved
-    ? '验证已通过'
-    : inlineStatus.kind === 'error'
-      ? state.site === 'yaohuo'
-        ? '验证加载失败。可以重试或切换验证方式。'
-        : inlineStatus.message || '验证加载失败。可以重试或改用原站网页登录。'
-      : inlineStatus.kind === 'slow'
-        ? state.site === 'yaohuo'
-          ? '验证加载较慢。可以稍候或切换验证方式。'
-          : '验证加载较慢。可以稍候或重试。'
-        : inlineStatus.kind === 'loading' && form.shouldMountInlineStage1 && !webViewBlockMessage
-          ? '正在加载人机验证…'
-          : '';
-
   const handlePrimarySubmit = () => {
     if (!canPressSubmit) return;
     Keyboard.dismiss();
@@ -244,259 +206,238 @@ export function CustomLoginFormView({
   };
 
   return (
-    <View style={styles.container} testID="custom-login-form-view">
-      {webViewBlockMessage ? <LiveNotice notice={blockNotice(webViewBlockMessage)} /> : null}
+    <View style={styles.container} testID={email ? 'email-login-form-view' : 'custom-login-form-view'}>
+      {email ? (
+        <NodeSeekEmailAddress state={email} form={form} />
+      ) : (
+        <>
+          {webViewBlockMessage ? <LiveNotice notice={blockNotice(webViewBlockMessage)} /> : null}
 
-      {ambiguousUser ? (
-        <LiveNotice
-          testID="ambiguous-baseline-banner"
-          notice={{
-            kind: 'identity-unavailable',
-            tone: 'warning',
-            message: `当前读取到的账号为 @${ambiguousUser.username}。由于登录前账号基线未能核实，请确认这是你要使用的账号，或重新登录。`
-          }}
-        >
-          <View style={styles.ambiguousActions}>
-            <AppButton
-              testID="confirm-ambiguous-account-button"
-              label={`确认使用 @${ambiguousUser.username}`}
-              icon={CheckCircle2}
-              variant="primary"
-              style={styles.ambiguousAction}
-              onPress={form.onConfirmAmbiguousAccount}
-            />
-            <AppButton
-              testID="retry-ambiguous-account-button"
-              label="重新登录"
-              variant="default"
-              style={styles.ambiguousAction}
-              onPress={form.onRetryAmbiguousAccount}
-            />
-          </View>
-        </LiveNotice>
-      ) : state.notice ? (
-        <LiveNotice testID="custom-login-notice" notice={toAuthNotice(state.notice)} />
-      ) : null}
-
-      <View style={styles.credentialsSection}>
-        {form.credentialSaved ? (
-          <View style={styles.savedCredentialRow} testID="saved-credential-row">
-            <View style={styles.savedCredentialCopy}>
-              <KeyRound size={17} strokeWidth={1.8} color={theme.primary} accessible={false} />
-              <Text style={styles.savedCredentialText}>已保存登录信息</Text>
-            </View>
-            <AppButton
-              testID="fill-saved-credential-button"
-              label="填入"
-              accessibilityLabel="填入已保存登录信息"
-              accessibilityHint="将本站已保存的账号和密码填入表单"
-              variant="primary"
-              style={styles.savedCredentialFillButton}
-              loading={form.credentialFillBusy}
-              disabled={isBusy || form.credentialFillBusy}
-              onPress={form.onFillSavedCredential}
-            />
-          </View>
-        ) : null}
-        <LoginFields>
-          <LoginField
-            testID="custom-login-account-input"
-            label={accountLabel}
-            icon={UserRound}
-            placeholder="输入账号"
-            value={accountValue}
-            onChangeText={form.onAccountChange}
-            autoCapitalize="none"
-            autoCorrect={false}
-            autoComplete="off"
-            importantForAutofill="no"
-            returnKeyType="next"
-            editable={!isBusy}
-          />
-          <LoginField
-            testID="custom-login-secret-input"
-            separated
-            label="密码"
-            icon={LockKeyhole}
-            placeholder="输入密码"
-            value={secretValue}
-            onChangeText={form.onSecretChange}
-            secureTextEntry={state.phase === 'captcha_popup_stage1' || !secretVisible}
-            autoCapitalize="none"
-            autoCorrect={false}
-            autoComplete="off"
-            importantForAutofill="no"
-            returnKeyType="done"
-            editable={!isBusy}
-            onSubmitEditing={handlePrimarySubmit}
-            accessory={
-              <IconButton
-                testID="custom-login-secret-toggle"
-                iconOnly
-                icon={secretVisible ? EyeOff : Eye}
-                label={secretVisible ? '隐藏密码' : '显示密码'}
-                disabled={isBusy}
-                onPress={() => setSecretVisible((visible) => !visible)}
-              />
-            }
-          />
-        </LoginFields>
-      </View>
-
-      <View style={styles.captchaSection}>
-        <Text accessibilityRole="header" style={styles.sectionLabel}>
-          人机验证
-        </Text>
-        {state.site === 'yaohuo' ? (
-          <LoginVerificationOptions
-            items={YAOHUO_ENGINE_ITEMS}
-            value={state.yaohuoEngine}
-            disabled={isBusy}
-            testIDPrefix="yaohuo-captcha-engine"
-            onChange={(value) => {
-              if (value === 'cloudflare' || value === 'engagelab' || value === 'aliyun') {
-                form.onSelectYaohuoEngine(value);
-              }
-            }}
-          />
-        ) : null}
-
-        {inlineProvider === 'turnstile' ? (
-          <>
-            <View style={styles.inlineCaptchaSlot} onLayout={handleInlineSlotLayout} testID="inline-turnstile-slot">
-              {form.shouldMountInlineStage1 && !webViewBlockMessage ? (
-                <CaptchaOnlyWebView
-                  userAgent={userAgent}
-                  key={`${state.site}:turnstile:${state.inlineCaptchaGeneration}:${inlineCaptchaNonce}`}
-                  site={state.site}
-                  provider="turnstile"
-                  nonce={inlineCaptchaNonce}
-                  theme={theme.dark ? 'dark' : 'light'}
-                  containerWidth={inlineContainerWidth}
-                  resetTrigger={localResetTrigger}
-                  testID="inline-turnstile-webview"
-                  onStatus={(status) => {
-                    setInlineStatus({ kind: status });
-                  }}
-                  onToken={(payload) => {
-                    if (payload.provider === 'turnstile') {
-                      setInlineStatus({ kind: 'ready' });
-                      form.onStage1Token(payload);
-                    }
-                  }}
-                  onExpired={() => {
-                    setInlineStatus({ kind: 'ready' });
-                    form.onStage1Expired();
-                  }}
-                  onError={(error) => {
-                    setInlineStatus({ kind: 'error', reason: error.reason, message: error.message });
-                    form.onStage1Error(error.message);
-                  }}
-                  onWebViewMount={onInlineCaptchaMount}
+          {ambiguousUser ? (
+            <LiveNotice
+              testID="ambiguous-baseline-banner"
+              notice={{
+                kind: 'identity-unavailable',
+                tone: 'warning',
+                message: `当前读取到的账号为 @${ambiguousUser.username}。由于登录前账号基线未能核实，请确认这是你要使用的账号，或重新登录。`
+              }}
+            >
+              <View style={styles.ambiguousActions}>
+                <AppButton
+                  testID="confirm-ambiguous-account-button"
+                  label={`确认使用 @${ambiguousUser.username}`}
+                  icon={CheckCircle2}
+                  variant="primary"
+                  style={styles.ambiguousAction}
+                  onPress={form.onConfirmAmbiguousAccount}
                 />
-              ) : (
-                <LoadingState compact text={isBusy ? primaryLabel : '等待加载人机验证…'} />
-              )}
-            </View>
-            {inlineHintMessage ? (
-              <View style={styles.captchaHintRow} accessibilityLiveRegion="polite">
-                {isInlineSolved ? (
-                  <CheckCircle2 size={17} strokeWidth={1.8} color={theme.accent} accessible={false} />
-                ) : null}
-                <Text
-                  style={[
-                    styles.captchaHintText,
-                    isInlineSolved && styles.captchaReadyText,
-                    (inlineStatus.kind === 'slow' || inlineStatus.kind === 'error') && styles.captchaWarningText
-                  ]}
-                >
-                  {inlineHintMessage}
-                </Text>
-                {inlineStatus.kind === 'error' || inlineStatus.kind === 'slow' ? (
-                  <AppButton
-                    testID="inline-turnstile-retry-button"
-                    label="重试"
-                    icon={RefreshCw}
-                    variant="primary"
-                    style={styles.captchaRetryButton}
-                    disabled={isBusy}
-                    onPress={() => {
-                      const needsRemount =
-                        inlineStatus.kind === 'error' && REMOUNT_ERROR_REASONS.has(inlineStatus.reason);
-                      setInlineStatus({ kind: 'loading' });
-                      if (needsRemount) {
-                        form.onInlineCaptchaReset();
-                      } else {
-                        setLocalResetTrigger((value) => value + 1);
-                      }
-                    }}
-                  />
-                ) : null}
+                <AppButton
+                  testID="retry-ambiguous-account-button"
+                  label="重新登录"
+                  variant="default"
+                  style={styles.ambiguousAction}
+                  onPress={form.onRetryAmbiguousAccount}
+                />
               </View>
-            ) : null}
-          </>
-        ) : state.site === 'yaohuo' ? (
-          <View style={styles.captchaStatusRow} testID={`yaohuo-captcha-status-${state.yaohuoEngine}`}>
-            <Shield size={17} strokeWidth={1.8} color={theme.muted} accessible={false} />
-            <Text style={styles.captchaStatusText}>点击「登录」后完成验证。</Text>
-          </View>
-        ) : (
-          <Text style={styles.captchaHintText} testID="linuxdo-hcaptcha-hint">
-            点击「登录」后完成 hCaptcha 验证。
+            </LiveNotice>
+          ) : state.notice ? (
+            <LiveNotice testID="custom-login-notice" notice={toAuthNotice(state.notice)} />
+          ) : null}
+
+          <PasswordFields state={state} form={form} isBusy={isBusy} onSubmit={handlePrimarySubmit} />
+        </>
+      )}
+      {/* Keep one Turnstile document in the same slot while switching between unsubmitted forms. */}
+      {(!email || (!remaining && !isBusy)) && (
+        <View style={styles.captchaSection}>
+          <Text accessibilityRole="header" style={styles.sectionLabel}>
+            人机验证
           </Text>
-        )}
-      </View>
-
-      <AppButton
-        testID="custom-login-submit-button"
-        label={primaryLabel}
-        variant="solid"
-        size="lg"
-        style={styles.primaryButton}
-        loading={isBusy}
-        disabled={!canPressSubmit}
-        onPress={handlePrimarySubmit}
-      />
-
-      <View style={styles.otherMethodsSection}>
-        <Text accessibilityRole="header" style={styles.otherMethodsHeading}>
-          其他登录方式
-        </Text>
-        {state.site === 'linuxdo' ? (
-          <>
-            <MenuButton
-              testID="login-method-browser-otp"
-              icon={ExternalLink}
-              label="浏览器授权登录"
-              valueBelow
-              value={
-                browserOtpBlockMessage ||
-                (form.proxyEnabled ? '系统浏览器无法使用应用内代理，暂不可用' : '支持 GitHub 和通行密钥')
-              }
-              disabled={form.proxyEnabled || Boolean(browserOtpBlockMessage || webViewBlockMessage) || isBusy}
-              onPress={dismissAnd(form.onStartBrowserOtp)}
-            />
-            <View style={styles.divider} />
-            <MenuButton
-              testID="login-method-github-oauth"
-              icon={GitFork}
-              label="应用内 GitHub 登录"
-              valueBelow
-              value="可切到后台完成 GitHub 二步验证"
+          {state.site === 'yaohuo' ? (
+            <LoginVerificationOptions
+              items={YAOHUO_ENGINE_ITEMS}
+              value={state.yaohuoEngine}
               disabled={isBusy}
-              onPress={dismissAnd(form.onOpenGitHubPathA)}
+              testIDPrefix="yaohuo-captcha-engine"
+              onChange={(value) => {
+                if (value === 'cloudflare' || value === 'engagelab' || value === 'aliyun') {
+                  form.onSelectYaohuoEngine(value);
+                }
+              }}
             />
-            <View style={styles.divider} />
-          </>
-        ) : null}
-        <MenuButton
-          testID="login-method-site-webview"
-          icon={Globe}
-          label="原站网页登录"
-          disabled={isBusy}
-          onPress={dismissAnd(form.onOpenSiteLoginWebView)}
+          ) : null}
+
+          {inlineProvider === 'turnstile' ? (
+            <InlineTurnstile
+              state={state}
+              form={form}
+              userAgent={userAgent}
+              onInlineCaptchaMount={onInlineCaptchaMount}
+            />
+          ) : state.site === 'yaohuo' ? (
+            <View style={styles.captchaStatusRow} testID={`yaohuo-captcha-status-${state.yaohuoEngine}`}>
+              <Shield size={17} strokeWidth={1.8} color={theme.muted} accessible={false} />
+              <Text style={styles.captchaStatusText}>点击「登录」后完成验证。</Text>
+            </View>
+          ) : (
+            <Text style={styles.captchaHintText} testID="linuxdo-hcaptcha-hint">
+              点击「登录」后完成 hCaptcha 验证。
+            </Text>
+          )}
+        </View>
+      )}
+      {email ? (
+        <NodeSeekEmailActions state={email} form={form} remaining={remaining} />
+      ) : (
+        <>
+          <AppButton
+            testID="custom-login-submit-button"
+            label={primaryLabel}
+            variant="solid"
+            size="lg"
+            style={styles.primaryButton}
+            loading={isBusy}
+            disabled={!canPressSubmit}
+            onPress={handlePrimarySubmit}
+          />
+
+          <View style={styles.otherMethodsSection}>
+            <Text accessibilityRole="header" style={styles.otherMethodsHeading}>
+              其他登录方式
+            </Text>
+            {state.site === 'nodeseek' ? (
+              <>
+                <MenuButton
+                  testID="login-method-email"
+                  icon={Mail}
+                  label="邮箱验证码登录"
+                  disabled={isBusy}
+                  onPress={dismissAnd(form.onOpenEmailLogin)}
+                />
+                <View style={styles.divider} />
+              </>
+            ) : null}
+            {state.site === 'linuxdo' ? (
+              <>
+                <MenuButton
+                  testID="login-method-browser-otp"
+                  icon={ExternalLink}
+                  label="浏览器授权登录"
+                  valueBelow
+                  value={
+                    browserOtpBlockMessage ||
+                    (form.proxyEnabled ? '系统浏览器无法使用应用内代理，暂不可用' : '支持 GitHub 和通行密钥')
+                  }
+                  disabled={form.proxyEnabled || Boolean(browserOtpBlockMessage || webViewBlockMessage) || isBusy}
+                  onPress={dismissAnd(form.onStartBrowserOtp)}
+                />
+                <View style={styles.divider} />
+                <MenuButton
+                  testID="login-method-github-oauth"
+                  icon={GitFork}
+                  label="应用内 GitHub 登录"
+                  valueBelow
+                  value="可切到后台完成 GitHub 二步验证"
+                  disabled={isBusy}
+                  onPress={dismissAnd(form.onOpenGitHubPathA)}
+                />
+                <View style={styles.divider} />
+              </>
+            ) : null}
+            <MenuButton
+              testID="login-method-site-webview"
+              icon={Globe}
+              label="原站网页登录"
+              disabled={isBusy}
+              onPress={dismissAnd(form.onOpenSiteLoginWebView)}
+            />
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
+
+function PasswordFields({
+  state,
+  form,
+  isBusy,
+  onSubmit
+}: {
+  state: CustomLoginState;
+  form: LoginForm;
+  isBusy: boolean;
+  onSubmit: () => void;
+}) {
+  const { styles, theme } = useReaderThemeStyles(createCustomLoginFormViewStyles);
+  const { accountValue, secretValue } = form;
+  const [secretVisible, setSecretVisible] = useState(false);
+  const accountLabel =
+    state.site === 'linuxdo' ? '用户名或邮箱' : state.site === 'nodeseek' ? '邮箱或用户名' : '账号 / 手机号 / ID';
+  return (
+    <View style={styles.credentialsSection}>
+      {form.credentialSaved ? (
+        <View style={styles.savedCredentialRow} testID="saved-credential-row">
+          <View style={styles.savedCredentialCopy}>
+            <KeyRound size={17} strokeWidth={1.8} color={theme.primary} accessible={false} />
+            <Text style={styles.savedCredentialText}>已保存登录信息</Text>
+          </View>
+          <AppButton
+            testID="fill-saved-credential-button"
+            label="填入"
+            accessibilityLabel="填入已保存登录信息"
+            accessibilityHint="将本站已保存的账号和密码填入表单"
+            variant="primary"
+            style={styles.savedCredentialFillButton}
+            loading={form.credentialFillBusy}
+            disabled={isBusy || form.credentialFillBusy}
+            onPress={form.onFillSavedCredential}
+          />
+        </View>
+      ) : null}
+      <LoginFields>
+        <LoginField
+          testID="custom-login-account-input"
+          label={accountLabel}
+          icon={UserRound}
+          placeholder="输入账号"
+          value={accountValue}
+          onChangeText={form.onAccountChange}
+          autoCapitalize="none"
+          autoCorrect={false}
+          autoComplete="off"
+          importantForAutofill="no"
+          returnKeyType="next"
+          editable={!isBusy}
         />
-      </View>
+        <LoginField
+          testID="custom-login-secret-input"
+          separated
+          label="密码"
+          icon={LockKeyhole}
+          placeholder="输入密码"
+          value={secretValue}
+          onChangeText={form.onSecretChange}
+          secureTextEntry={state.phase === 'captcha_popup_stage1' || !secretVisible}
+          autoCapitalize="none"
+          autoCorrect={false}
+          autoComplete="off"
+          importantForAutofill="no"
+          returnKeyType="done"
+          editable={!isBusy}
+          onSubmitEditing={onSubmit}
+          accessory={
+            <IconButton
+              testID="custom-login-secret-toggle"
+              iconOnly
+              icon={secretVisible ? EyeOff : Eye}
+              label={secretVisible ? '隐藏密码' : '显示密码'}
+              disabled={isBusy}
+              onPress={() => setSecretVisible((visible) => !visible)}
+            />
+          }
+        />
+      </LoginFields>
     </View>
   );
 }

@@ -259,7 +259,6 @@ function LoginBlockedScenario({ site }: { site: 'nodeseek' | 'yaohuo' }) {
     credentialFillPending: false,
     credentialSaved: true,
     loginFormMode: false,
-    loading: false,
     session: createAnonymousSessions()[site],
     styles,
     visible,
@@ -271,7 +270,6 @@ function LoginBlockedScenario({ site }: { site: 'nodeseek' | 'yaohuo' }) {
     onLoginFormMessage: () => false,
     onNavigation: () => false,
     onRequestCredentialFill: noop,
-    onSetLoading: noop,
     onWebViewState: noop
   };
   return (
@@ -342,6 +340,7 @@ function LoginFormScenario({ site, twoFactor }: { site: SessionSite; twoFactor?:
               credentialSaved: true,
               credentialFillBusy: false,
               proxyEnabled: false,
+              viaVpn: false,
               browserOtpBlockMessage: '',
               webViewBlockMessage: '',
               inlineCaptchaNonce: '',
@@ -355,6 +354,11 @@ function LoginFormScenario({ site, twoFactor }: { site: SessionSite; twoFactor?:
               onStage1Error: noop,
               onInlineCaptchaReset: noop,
               onSubmitForm: noop,
+              onOpenEmailLogin: noop,
+              verificationCode: '',
+              onVerificationCodeChange: noop,
+              onEmailChange: noop,
+              onSubmitEmail: noop,
               onStartBrowserOtp: noop,
               onReopenBrowserOtp: noop,
               onSwitchBrowserOtpToGitHub: noop,

@@ -46,10 +46,19 @@ export function AppWebView({ intent, ...props }: Props) {
   const managed = useContext(ManagedWebViewSession);
   const mode = managed && intent ? requestMode(intent) : undefined;
   const navigation = intent && 'origins' in intent ? intent : undefined;
+  // WebView reuses this event for onLoadEnd, cancellation and the error page.
+  const onNavigationError: WebViewProps['onError'] = (event) => {
+    if (event.nativeEvent.domain === 'RNCWebViewMainFrameRejected') {
+      delete event.nativeEvent.domain;
+      event.nativeEvent.description = '无法在应用内确认此验证页面，请重试或打开官网。';
+    }
+    props.onError?.(event);
+  };
   return (
     <WebView
       {...props}
       incognito={false}
+      onError={navigation ? onNavigationError : props.onError}
       androidAppRequestMode={mode}
       androidAppRequestOrigin={mode && intent && 'site' in intent ? sourceCatalog[intent.site].baseUrl : undefined}
       androidNavigationAllowedOrigins={navigation?.origins}

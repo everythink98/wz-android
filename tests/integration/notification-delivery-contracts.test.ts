@@ -235,11 +235,17 @@ it.each([true, false])('defers only chat delivery while the directory is unavail
     return chatDirectory([{ id: 71, head: 90, unread: 0, muted }]);
   });
   expectDelivery(await runChatDelivery(fetcher), 0);
+  const lastSuccessAt = (await readChatLedger()).backgroundCheck?.at;
+  expect(lastSuccessAt).toBeDefined();
   poll = 1;
   expectDelivery(await runChatDelivery(fetcher), 1);
-  expect((await readChatLedger()).deliveredIds).toEqual(['552']);
+  expect(await readChatLedger()).toMatchObject({
+    deliveredIds: ['552'],
+    backgroundCheck: { outcome: 'chat-incomplete', lastSuccessAt }
+  });
   poll = 2;
   expectDelivery(await runChatDelivery(fetcher), muted ? 0 : 1);
+  expect((await readChatLedger()).backgroundCheck?.outcome).toBe('success');
   expectDelivery(await runChatDelivery(fetcher), 0);
   expect(native.present).toHaveBeenCalledTimes(muted ? 1 : 2);
 });
@@ -701,6 +707,36 @@ it('uses the previous anchors to settle old notices in the same round a long thr
   expect(ledger.deliveredIds).toContain('chat-message:104');
 });
 
+it('keeps chat receipts during an outage when ordinary unread rows fill the ledger (NOTIFY-03)', async () => {
+  await seedChatBaseline();
+  const replies = Array.from({ length: 200 }, (_, i) => ({ id: 1000 + i, notification_type: 2, read: false }));
+  let offline = false;
+  const fetcher = chatFetcher((url) => {
+    if (url.pathname === '/notifications') {
+      const offset = Number(url.searchParams.get('offset'));
+      const limit = Number(url.searchParams.get('limit'));
+      return noticePage(replies.slice(offset, offset + limit), { total: replies.length });
+    }
+    if (url.pathname === '/chat/api/me/channels')
+      return offline ? new Response('{}', { status: 503 }) : chatDirectory([{ id: 71, head: 101, unread: 1 }]);
+    expect(url.pathname).toBe('/chat/api/channels/71/messages');
+    return chatPage([chatMessage(101, 71)]);
+  });
+  for (const count of [61, 60, 60, 19, 0]) expectDelivery(await runChatDelivery(fetcher), count);
+  const full = (await readChatLedger()).deliveredIds;
+  expect(full).toHaveLength(200);
+  expect(full).toContain('chat-message:101');
+  offline = true;
+  expectDelivery(await runChatDelivery(fetcher), 0);
+  expect((await readChatLedger()).deliveredIds).toEqual(full);
+  offline = false;
+  expectDelivery(await runChatDelivery(fetcher), 0);
+  replies[0]!.read = true;
+  expectDelivery(await runChatDelivery(fetcher), 1);
+  expect((await readChatLedger()).deliveredIds).toContain('1199');
+  expectDelivery(await runChatDelivery(fetcher), 0);
+});
+
 it('keeps the current chat candidates when 201 unread rows compete for 200 receipts (NOTIFY-03)', async () => {
   await seedChatDelivery({ baselineReady: false });
   const poll = (count: number, reply = false, order = [1, 2, 3]) => {
@@ -763,7 +799,7 @@ function runChatDelivery(
   options: Partial<
     Pick<
       NotificationWorkerDependencies,
-      'deadlineMs' | 'flow' | 'foregroundRows' | 'store' | 'sourceAllowed' | 'candidateCurrent'
+      'deadlineMs' | 'flow' | 'foregroundSnapshot' | 'store' | 'sourceAllowed' | 'candidateCurrent'
     >
   > = {}
 ) {
@@ -1389,20 +1425,22 @@ it.each(['fast channel scan', 'consecutive slow channel scans', 'foreground rows
         ...(scenario === 'foreground rows'
           ? {
               flow: 'foreground',
-              foregroundRows: () => [
-                {
-                  source: chatSource,
-                  id: String(id),
-                  kind: 'chat',
-                  unread: true,
-                  actor: { name: '' },
-                  createdAt: chatTime,
-                  chatMessageId: String(id),
-                  chatChannelId: '71',
-                  chatThreadId: '7',
-                  chatTargetKind: 'thread'
-                }
-              ]
+              foregroundSnapshot: () => ({
+                deliveryRows: [
+                  {
+                    source: chatSource,
+                    id: String(id),
+                    kind: 'chat',
+                    unread: true,
+                    actor: { name: '' },
+                    createdAt: chatTime,
+                    chatMessageId: String(id),
+                    chatChannelId: '71',
+                    chatThreadId: '7',
+                    chatTargetKind: 'thread'
+                  }
+                ]
+              })
             }
           : {})
       });
@@ -1562,6 +1600,7 @@ it.each(['chat times out', 'account switches', 'reserve already reached'] as con
       const committed = (await loadNotificationState()).sources[source];
       expect(committed.chat).toBeUndefined();
       expect(committed.deliveredIds).toEqual(['1']);
+      expect(committed.backgroundCheck).toEqual({ at: expect.any(String), outcome: 'chat-incomplete' });
     }
     if (scenario === 'reserve already reached') expect(readDirectory).not.toHaveBeenCalled();
     else expect(readDirectory.mock.calls[0]?.[0].signal?.aborted).toBe(true);
@@ -1708,20 +1747,18 @@ describe('notification delivery settlement', () => {
 
   it('keeps the raw scan budget when every row repeats an earlier identity', async () => {
     const worker = await delivery(
-      [
+      Array.from({ length: 4 }, (_, page) =>
         completeNotificationPage(
-          Array.from({ length: 30 }, () => item('a')),
-          '1'
-        ),
-        completeNotificationPage(
-          Array.from({ length: 30 }, () => item('a')),
-          '2'
+          Array.from({ length: 50 }, () => item('a')),
+          String(page + 1)
         )
-      ],
+      ),
       true
     );
     expect(await worker.run()).toMatchObject({ delivered: 1 });
-    expect(worker.listPage).toHaveBeenCalledTimes(2);
+    expect(worker.listPage).toHaveBeenCalledTimes(4);
+    expect(await worker.run()).toMatchObject({ delivered: 0 });
+    expect(worker.presentDigest).toHaveBeenCalledOnce();
   });
 
   it.each(['global switch', 'source switch', 'content source cleanup', 'identity round trip'] as const)(
@@ -1816,7 +1853,7 @@ describe('notification delivery settlement', () => {
   );
 
   it.each([
-    { total: 80, scanned: 60, unread: true },
+    { total: 280, scanned: 200, unread: true },
     { total: 1, scanned: 20, unread: false }
   ])(
     'preserves authoritative unread total $total after scanning $scanned items',
@@ -1828,7 +1865,7 @@ describe('notification delivery settlement', () => {
       await saveNotificationState(state);
       await recordNotificationSnapshot('nodeseek', identityKey, total, '2026-09-16T00:00:00.000Z');
       const rows = Array.from({ length: scanned }, (_, index) => item(String(index), unread));
-      const listPage = vi.fn(async () => completeNotificationPage(rows, scanned === 60 ? 'next' : null));
+      const listPage = vi.fn(async () => completeNotificationPage(rows, scanned === 200 ? 'next' : null));
       const result = await runNotificationBackgroundWorker(nodeSeekWorker(listPage));
       expectDelivery(result, 0);
       expect(listPage).toHaveBeenCalledOnce();

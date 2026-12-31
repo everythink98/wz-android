@@ -6,12 +6,8 @@ import { isRecord } from '@/domain/shared/record';
 import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { errorMessage } from '@/platform/network/errors';
-import {
-  rejectUnauthorizedResponse,
-  waitForNextRequest,
-  withRequestBeforeSend,
-  type Fetcher
-} from '@/platform/network/request';
+import { waitForNextRequest, withRequestBeforeSend, type Fetcher } from '@/platform/network/request';
+import { rejectUnauthorizedResponse } from '@/sources/forumAuthorization';
 import { isRawUnauthorized, writeFailureOutcome } from '@/platform/network/writeOutcome';
 import { submitNodeSeekAttendance } from '@/sources/accountAttendance';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';

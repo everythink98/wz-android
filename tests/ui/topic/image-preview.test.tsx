@@ -1993,6 +1993,22 @@ describe('Image preview', () => {
     expect(fetchSvgDocument).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps packet URLs off disk even when another forum embeds them as ordinary images or thumbnails', async () => {
+    const cover = new URL('https://hb.lafi.sh/🧧/🍎/🖼.svg').href;
+    const photo = 'https://example.com/photo.png';
+    const view = await renderPreview({
+      contentSource: 'nodeseek',
+      index: 0,
+      items: [previewItem(cover, photo), previewItem(photo, cover)]
+    });
+
+    expect(view.queryByTestId('linuxdo-packet-cover')).toBeNull();
+    expect(previewImage(view, 0).props.cachePolicy).toBe('none');
+    expect(view.getByTestId('preview-display-underlay-0').props.cachePolicy).toBe('disk');
+    expect(previewImage(view, 1).props.cachePolicy).toBe('disk');
+    expect(view.getByTestId('preview-display-underlay-1').props.cachePolicy).toBe('none');
+  });
+
   it('exports only the selected displayed packet when save is pressed and cancels an export on close', async () => {
     const first = new URL('https://hb.lafi.sh/🧧/🍎/🖼.svg').href;
     const second = new URL('https://hb.lafi.sh/🧧/🌙/🖼.svg').href;

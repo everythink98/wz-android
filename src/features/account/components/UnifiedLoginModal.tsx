@@ -1,5 +1,5 @@
 import { useAndroidModalKeyboard } from '@/ui/controls/useAndroidModalKeyboard';
-import { useCallback, useContext, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Keyboard, Modal, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaInsetsContext, SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import type { WebView } from 'react-native-webview';
@@ -19,7 +19,6 @@ import {
 import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { AuthNoticeBox, LoadingState } from '@/ui/controls/FeedbackStates';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import type { useAccountCredentialController } from '../useAccountCredentialController';
 import { useWebViewDocumentMount } from './useWebViewDocumentMount';
@@ -34,8 +33,10 @@ import { TwoFactorStepView } from './TwoFactorStepView';
 import { hiddenBrowserStyles } from '../accountHostStyles';
 import { useLoginFormProbe } from './useLoginFormProbe';
 import { createUnifiedLoginModalStyles } from '../loginStyles';
+import { siteLoginView } from '../useSiteLoginPage';
 
 const accessChallengeActions = {
+  email: { subtitle: '验证后返回邮箱登录，不会自动重发验证码。', actionLabel: '返回邮箱登录' },
   check: { subtitle: '验证后仅核对登录结果，不会重复提交。', actionLabel: '验证后核对登录' },
   restart: { subtitle: '上次人机验证已提交，需返回登录重新验证。', actionLabel: '返回登录' },
   submit: { subtitle: '上次人机验证尚未提交，过期后需重新验证。', actionLabel: '验证后继续登录' },
@@ -67,9 +68,19 @@ function buildHeaderSubtitle(state: CustomLoginState, sessionSummary: string, pr
   return base ? `${base} · 已启用代理` : '已启用代理';
 }
 
-function WebViewMountTracker({ onMount, generation }: { onMount: () => () => void; generation: string }) {
-  useWebViewDocumentMount(onMount, generation);
-  return null;
+// A retry can mount a new WebView for the very same attempt. Its callbacks
+// belong to this mount, even when the next document reuses the same key.
+function LoginDocument({
+  onMount,
+  generation,
+  children
+}: {
+  onMount: () => () => void;
+  generation: string;
+  children?: (isMounted: () => boolean) => ReactNode;
+}) {
+  const { isCurrent } = useWebViewDocumentMount(onMount, generation);
+  return children?.(isCurrent) ?? null;
 }
 
 type UnifiedLoginModalProps = {
@@ -86,6 +97,13 @@ type UnifiedLoginModalProps = {
   activeDocumentRef?: RefObject<WebView | null>;
 };
 
+type SiteLoginLoad = {
+  key: string;
+  loading: boolean;
+  error?: string;
+  form?: { url: string; webView: WebView };
+};
+
 export function UnifiedLoginModal({
   controller,
   verificationBrowser,
@@ -99,9 +117,7 @@ export function UnifiedLoginModal({
   const siteLoginWebViewRef = useRef<WebView | null>(null);
   const sessionInitWebViewRef = useRef<WebView | null>(null);
   const [expandedCaptchaAttempt, setExpandedCaptchaAttempt] = useState<string | null>(null);
-  const [webViewError, setWebViewError] = useState('');
-  const [siteLoginLoadState, setSiteLoginLoadState] = useState<{ key: string; loading: boolean } | null>(null);
-  const [loadedLoginForm, setLoadedLoginForm] = useState<{ key: string; url: string; webView: WebView } | null>(null);
+  const [siteLoginLoadState, setSiteLoginLoadState] = useState<SiteLoginLoad | null>(null);
   const lastProbedUrlRef = useRef('');
   const probeSequence = useRef(0);
   const siteLoginMainFrameStarted = useRef(false);
@@ -127,16 +143,10 @@ export function UnifiedLoginModal({
   const site = state?.site ?? null;
   const siteLoginWebViewKey = `${site}:${state?.sessionId}:${phase}:${attemptId}:${controller.siteLoginWebViewKey}`;
   const sessionInitKey = `${site}:${state?.sessionId}:session-init:${attemptId}`;
-  const currentSessionInitKey = useCommittedRef(
-    visible && phase === 'session_init' && !controller.webViewBlockMessage ? sessionInitKey : null
-  );
-  const currentSiteLoginKey = useCommittedRef(
-    visible && (phase === 'site_login_webview' || phase === 'github_oauth') && !controller.webViewBlockMessage
-      ? siteLoginWebViewKey
-      : null
-  );
+  const fallbackState = siteLoginView(state);
+  const shouldMountSiteLoginOrGitHub = visible && !!fallbackState && !controller.webViewBlockMessage;
   const loginFormAdapter = LOGIN_FORM_ADAPTERS[site ?? 'nodeseek'];
-  const siteLoginFormEnabled = visible && phase === 'site_login_webview' && !controller.webViewBlockMessage;
+  const siteLoginFormEnabled = shouldMountSiteLoginOrGitHub && phase === 'site_login_webview';
   const siteLoginForm = useLoginFormProbe({
     adapter: loginFormAdapter,
     enabled: siteLoginFormEnabled,
@@ -146,33 +156,17 @@ export function UnifiedLoginModal({
       if (site) credentials.retireCredentialFillDocument(site, attempt);
     }
   });
-  const currentLoginForm =
-    siteLoginFormEnabled && loadedLoginForm?.key === siteLoginWebViewKey ? loadedLoginForm : null;
-
-  const retireSiteLoginForm = () => {
-    siteLoginForm.retire();
-    setLoadedLoginForm(null);
-  };
-
-  const fallbackState = state?.phase === 'site_login_webview' || state?.phase === 'github_oauth' ? state : null;
+  const load = siteLoginLoadState?.key === siteLoginWebViewKey ? siteLoginLoadState : null;
+  const currentLoginForm = siteLoginFormEnabled ? load?.form : null;
   const keyboard = useAndroidModalKeyboard(visible && !fallbackState && phase !== 'access_challenge');
 
   // The verification sheet covers the form while its keyboard is dismissed.
+  const browserPhase = visible && (captchaPopup || fallbackState || phase === 'session_init') ? phase : null;
   useEffect(() => {
-    if (!visible) return;
-    if (
-      phase === 'captcha_popup_stage1' ||
-      phase === 'site_login_webview' ||
-      phase === 'github_oauth' ||
-      phase === 'session_init'
-    ) {
-      Keyboard.dismiss();
-    }
-  }, [phase, visible]);
+    if (browserPhase) Keyboard.dismiss();
+  }, [browserPhase]);
 
   useEffect(() => {
-    setWebViewError('');
-    setLoadedLoginForm(null);
     setSiteLoginLoadState(null);
     lastProbedUrlRef.current = '';
   }, [controller.webViewBlockMessage, siteLoginWebViewKey, visible]);
@@ -183,10 +177,6 @@ export function UnifiedLoginModal({
 
   const trackDocument = (slot: LoginWebViewDocument['slot']) => () =>
     controller.mountWebViewDocument({ site: state.site, sessionId: state.sessionId, slot });
-  const siteLoginDocumentIsCurrent = () =>
-    currentSiteLoginKey.current === siteLoginWebViewKey && !!siteLoginWebViewRef.current;
-  const sessionInitDocumentIsCurrent = () =>
-    currentSessionInitKey.current === sessionInitKey && !!sessionInitWebViewRef.current;
 
   const dismissView = (action: 'back' | 'close-button' | 'hardware-back') => {
     if (!controller.isCurrentView()) return;
@@ -229,20 +219,15 @@ export function UnifiedLoginModal({
   const resumeBrowserOtp = state.phase === 'session_init' && state.resumeOtp === true;
   const interactiveChallenge = state.phase === 'session_init' && (state.challengeVisible === true || resumeBrowserOtp);
   const subtitle = buildHeaderSubtitle(state, sessionSummary, controller.proxyEnabled);
-  const shouldMountSiteLoginOrGitHub = fallbackState !== null && !controller.webViewBlockMessage;
-  const siteLoginLoading =
-    shouldMountSiteLoginOrGitHub &&
-    (siteLoginLoadState?.key === siteLoginWebViewKey ? siteLoginLoadState.loading : true);
-  const failSiteLoginDocument = (message: string) => {
-    if (!siteLoginDocumentIsCurrent()) return;
-    setSiteLoginLoadState({ key: siteLoginWebViewKey, loading: false });
-    retireSiteLoginForm();
-    setWebViewError(message);
-  };
-  const failSessionInit = (message: string) => {
-    if (sessionInitDocumentIsCurrent()) controller.onSessionInitError(message, state.attemptId || '');
-  };
+  const siteLoginLoading = shouldMountSiteLoginOrGitHub && (load?.loading ?? true);
   const scrollBody = (() => {
+    if (state.phase === 'verifying' && state.returnOnUnconfirmed.kind === 'email') {
+      return (
+        <View style={styles.centerContent}>
+          <LoadingState text="正在确认登录状态…" />
+        </View>
+      );
+    }
     if (state.phase === 'confirmation_pending')
       return (
         <View style={styles.centerContent} accessibilityLiveRegion="polite" testID="login-confirmation-pending">
@@ -267,10 +252,10 @@ export function UnifiedLoginModal({
           <TwoFactorStepView
             challenge={challenge}
             selectedMethod={state.phase === 'two_factor' ? state.selectedMethod : state.selectedSecondFactorMethod}
-            codeValue={controller.twoFactorCode}
+            codeValue={controller.verificationCode}
             notice={state.notice}
             submitting={state.phase === 'clean_submit_stage2'}
-            onCodeChange={controller.onTwoFactorCodeChange}
+            onCodeChange={controller.onVerificationCodeChange}
             onSelectMethod={controller.onSelectTwoFactorMethod}
             onSubmit={dismissAnd(controller.onSubmitTwoFactor)}
             onOpenSiteLogin={dismissAnd(controller.onOpenSiteLoginWebView)}
@@ -300,9 +285,9 @@ export function UnifiedLoginModal({
     </ScrollView>
   );
   const resetSiteLoginDocument = (action: () => void) => {
-    setWebViewError('');
+    setSiteLoginLoadState(null);
     lastProbedUrlRef.current = '';
-    retireSiteLoginForm();
+    siteLoginForm.retire();
     action();
   };
 
@@ -320,7 +305,7 @@ export function UnifiedLoginModal({
         {state.phase === 'access_challenge' ? (
           <>
             {!controller.webViewBlockMessage && (
-              <WebViewMountTracker onMount={trackDocument('site-login')} generation={siteLoginWebViewKey} />
+              <LoginDocument onMount={trackDocument('site-login')} generation={siteLoginWebViewKey} />
             )}
             <AccountVerificationPage
               target={state.site}
@@ -337,7 +322,7 @@ export function UnifiedLoginModal({
             sessionSummary={sessionSummary}
             loading={siteLoginLoading}
             checking={controller.siteLoginWebViewChecking}
-            error={controller.webViewBlockMessage || webViewError}
+            error={controller.webViewBlockMessage || load?.error || ''}
             canFill={!!currentLoginForm && credentials.pendingCredentialFillSite !== fallbackState.site}
             ambiguousUser={controller.ambiguousAccountUser?.username}
             onBack={controller.canGoBack ? handleBack : undefined}
@@ -366,80 +351,109 @@ export function UnifiedLoginModal({
                 style={styles.flex}
                 pointerEvents={controller.siteLoginWebViewChecking ? 'none' : 'auto'}
               >
-                <WebViewMountTracker onMount={trackDocument('site-login')} generation={siteLoginWebViewKey} />
-                <AppWebView
-                  intent={{ purpose: 'login', site: fallbackState.site }}
-                  userAgent={userAgent}
+                <LoginDocument
                   key={siteLoginWebViewKey}
-                  ref={bindSiteLoginWebView}
-                  testID="login-webview"
-                  source={{ uri: controller.siteLoginWebViewUrl }}
-                  androidLayerType="hardware"
-                  javaScriptEnabled
-                  javaScriptCanOpenWindowsAutomatically={false}
-                  domStorageEnabled
-                  cacheEnabled
-                  sharedCookiesEnabled
-                  thirdPartyCookiesEnabled
-                  setSupportMultipleWindows={false}
-                  injectedJavaScript={
-                    fallbackState.site === 'nodeseek'
-                      ? NODESEEK_LOGIN_PROBE_SCRIPT
-                      : fallbackState.site === 'linuxdo' &&
-                          controller.siteLoginWebViewUrl.startsWith('https://cdk.linux.do/')
-                        ? LINUXDO_WEBVIEW_PROBE_SCRIPT
-                        : undefined
-                  }
-                  injectedJavaScriptBeforeContentLoaded={
-                    fallbackState.site === 'linuxdo' ? LINUXDO_SESSION_INIT_OBSERVER_SCRIPT : undefined
-                  }
-                  onShouldStartLoadWithRequest={controller.siteLoginWebViewNavigation}
-                  onMainFrameLoadStart={() => {
-                    if (!siteLoginDocumentIsCurrent()) return;
-                    const kind = siteLoginMainFrameStarted.current ? 'navigation' : 'initial-load';
-                    siteLoginMainFrameStarted.current = true;
-                    ++probeSequence.current;
-                    controller.onSiteLoginNavigation(fallbackState.attemptId, kind);
-                    setSiteLoginLoadState({ key: siteLoginWebViewKey, loading: true });
-                    lastProbedUrlRef.current = '';
-                    retireSiteLoginForm();
+                  onMount={trackDocument('site-login')}
+                  generation={siteLoginWebViewKey}
+                >
+                  {(isMounted) => {
+                    const isCurrent = () => isMounted() && !!siteLoginWebViewRef.current;
+                    const failSiteLoginDocument = (message: string) => {
+                      if (!isCurrent()) return;
+                      setSiteLoginLoadState({ key: siteLoginWebViewKey, loading: false, error: message });
+                      siteLoginForm.retire();
+                    };
+                    return (
+                      <AppWebView
+                        intent={{ purpose: 'login', site: fallbackState.site }}
+                        userAgent={userAgent}
+                        ref={bindSiteLoginWebView}
+                        testID="login-webview"
+                        source={{ uri: controller.siteLoginWebViewUrl }}
+                        androidLayerType="hardware"
+                        javaScriptEnabled
+                        javaScriptCanOpenWindowsAutomatically={false}
+                        domStorageEnabled
+                        cacheEnabled
+                        sharedCookiesEnabled
+                        thirdPartyCookiesEnabled
+                        setSupportMultipleWindows={false}
+                        injectedJavaScript={
+                          fallbackState.site === 'nodeseek'
+                            ? NODESEEK_LOGIN_PROBE_SCRIPT
+                            : fallbackState.site === 'linuxdo' &&
+                                controller.siteLoginWebViewUrl.startsWith('https://cdk.linux.do/')
+                              ? LINUXDO_WEBVIEW_PROBE_SCRIPT
+                              : undefined
+                        }
+                        injectedJavaScriptBeforeContentLoaded={
+                          fallbackState.site === 'linuxdo' ? LINUXDO_SESSION_INIT_OBSERVER_SCRIPT : undefined
+                        }
+                        onShouldStartLoadWithRequest={controller.siteLoginWebViewNavigation}
+                        onMainFrameLoadStart={() => {
+                          if (!isCurrent()) return;
+                          const kind = siteLoginMainFrameStarted.current ? 'navigation' : 'initial-load';
+                          siteLoginMainFrameStarted.current = true;
+                          ++probeSequence.current;
+                          controller.onSiteLoginNavigation(fallbackState.attemptId, kind);
+                          setSiteLoginLoadState((previous) => ({
+                            key: siteLoginWebViewKey,
+                            loading: true,
+                            error: previous?.key === siteLoginWebViewKey ? previous.error : undefined
+                          }));
+                          lastProbedUrlRef.current = '';
+                          siteLoginForm.retire();
+                        }}
+                        onLoadEnd={(event) => {
+                          if (!isCurrent()) return;
+                          const url = event.nativeEvent.url || '';
+                          if ('code' in event.nativeEvent) {
+                            // An error can also deliver loadEnd in the same render. Keep its message.
+                            setSiteLoginLoadState((previous) =>
+                              previous?.key === siteLoginWebViewKey
+                                ? { ...previous, loading: false }
+                                : { key: siteLoginWebViewKey, loading: false }
+                            );
+                            return;
+                          }
+                          const webView = siteLoginWebViewRef.current;
+                          setSiteLoginLoadState({
+                            key: siteLoginWebViewKey,
+                            loading: false,
+                            form:
+                              siteLoginFormEnabled && webView && loginFormAdapter.matchesUrl(url)
+                                ? { url, webView }
+                                : undefined
+                          });
+                          if (fallbackState.site === 'linuxdo') {
+                            injectLinuxDoProbeOnce(
+                              siteLoginWebViewRef.current,
+                              url,
+                              `${fallbackState.phase}:${controller.siteLoginWebViewKey}`
+                            );
+                          }
+                        }}
+                        onMessage={(event) => {
+                          if (!isCurrent()) return;
+                          if (
+                            siteLoginFormEnabled &&
+                            credentials.handleCredentialLoginFormMessage(event, siteLoginForm.currentDocument())
+                          )
+                            return;
+                          controller.onSiteLoginWebViewMessage(event, fallbackState.attemptId, probeSequence.current);
+                        }}
+                        onError={(event) =>
+                          failSiteLoginDocument(
+                            `登录页面加载失败：${event.nativeEvent.description || '请检查网络后重试。'}`
+                          )
+                        }
+                        onRenderProcessGone={() => failSiteLoginDocument('登录页面已停止，请点击刷新重试。')}
+                        style={styles.modalSurface}
+                        renderError={() => <View style={styles.modalSurface} />}
+                      />
+                    );
                   }}
-                  onLoadEnd={(event) => {
-                    if (!siteLoginDocumentIsCurrent()) return;
-                    const url = event.nativeEvent.url || '';
-                    setSiteLoginLoadState({ key: siteLoginWebViewKey, loading: false });
-                    if ('code' in event.nativeEvent) return;
-                    setWebViewError('');
-                    if (siteLoginFormEnabled) {
-                      const webView = siteLoginWebViewRef.current;
-                      setLoadedLoginForm(
-                        webView && loginFormAdapter.matchesUrl(url) ? { key: siteLoginWebViewKey, url, webView } : null
-                      );
-                    }
-                    if (fallbackState.site === 'linuxdo') {
-                      injectLinuxDoProbeOnce(
-                        siteLoginWebViewRef.current,
-                        url,
-                        `${fallbackState.phase}:${controller.siteLoginWebViewKey}`
-                      );
-                    }
-                  }}
-                  onMessage={(event) => {
-                    if (!siteLoginDocumentIsCurrent()) return;
-                    if (
-                      siteLoginFormEnabled &&
-                      credentials.handleCredentialLoginFormMessage(event, siteLoginForm.currentDocument())
-                    )
-                      return;
-                    controller.onSiteLoginWebViewMessage(event, fallbackState.attemptId, probeSequence.current);
-                  }}
-                  onError={(event) =>
-                    failSiteLoginDocument(`登录页面加载失败：${event.nativeEvent.description || '请检查网络后重试。'}`)
-                  }
-                  onRenderProcessGone={() => failSiteLoginDocument('登录页面已停止，请点击刷新重试。')}
-                  style={styles.modalSurface}
-                  renderError={() => <View style={styles.modalSurface} />}
-                />
+                </LoginDocument>
               </View>
             ) : null}
           </SiteLoginWebViewSurface>
@@ -548,62 +562,70 @@ export function UnifiedLoginModal({
                 ) : null}
               </SafeAreaView>
             ) : null}
-            <WebViewMountTracker onMount={trackDocument('sessionInit')} generation={sessionInitKey} />
-            <AppWebView
-              intent={{ purpose: 'session', origins: SESSION_ORIGINS }}
-              userAgent={userAgent}
-              key={sessionInitKey}
-              ref={bindSessionInitWebView}
-              testID="linuxdo-session-init-webview"
-              source={{ uri: `${LINUXDO_URL}/latest` }}
-              androidLayerType="hardware"
-              javaScriptEnabled
-              javaScriptCanOpenWindowsAutomatically={false}
-              domStorageEnabled
-              sharedCookiesEnabled
-              thirdPartyCookiesEnabled
-              setSupportMultipleWindows={false}
-              injectedJavaScriptBeforeContentLoaded={
-                useLoginTransport ? LINUXDO_DOH_LOGIN_START_SCRIPT : LINUXDO_SESSION_INIT_OBSERVER_SCRIPT
-              }
-              onShouldStartLoadWithRequest={(request) => shouldOpenLinuxDoLoginWebViewUrl(request.url, 'default')}
-              onHttpError={({ nativeEvent }) => {
-                if (!sessionInitDocumentIsCurrent()) return;
-                if (
-                  nativeEvent.hasCfMitigatedChallenge === true &&
-                  isLinuxDoDocumentUrl(nativeEvent.url) &&
-                  state.attemptId
-                )
-                  controller.onSessionInitChallenge(state.attemptId);
+            <LoginDocument key={sessionInitKey} onMount={trackDocument('sessionInit')} generation={sessionInitKey}>
+              {(isMounted) => {
+                const isCurrent = () => isMounted() && !!sessionInitWebViewRef.current;
+                const failSessionInit = (message: string) => {
+                  if (isCurrent()) controller.onSessionInitError(message, state.attemptId || '');
+                };
+                return (
+                  <AppWebView
+                    intent={{ purpose: 'session', origins: SESSION_ORIGINS }}
+                    userAgent={userAgent}
+                    ref={bindSessionInitWebView}
+                    testID="linuxdo-session-init-webview"
+                    source={{ uri: `${LINUXDO_URL}/latest` }}
+                    androidLayerType="hardware"
+                    javaScriptEnabled
+                    javaScriptCanOpenWindowsAutomatically={false}
+                    domStorageEnabled
+                    sharedCookiesEnabled
+                    thirdPartyCookiesEnabled
+                    setSupportMultipleWindows={false}
+                    injectedJavaScriptBeforeContentLoaded={
+                      useLoginTransport ? LINUXDO_DOH_LOGIN_START_SCRIPT : LINUXDO_SESSION_INIT_OBSERVER_SCRIPT
+                    }
+                    onShouldStartLoadWithRequest={(request) => shouldOpenLinuxDoLoginWebViewUrl(request.url, 'default')}
+                    onHttpError={({ nativeEvent }) => {
+                      if (!isCurrent()) return;
+                      if (
+                        nativeEvent.hasCfMitigatedChallenge === true &&
+                        isLinuxDoDocumentUrl(nativeEvent.url) &&
+                        state.attemptId
+                      )
+                        controller.onSessionInitChallenge(state.attemptId);
+                    }}
+                    onMainFrameLoadStart={() => {
+                      if (!isCurrent()) return;
+                      ++probeSequence.current;
+                      controller.onSessionInitNavigation();
+                      lastProbedUrlRef.current = '';
+                    }}
+                    onLoadEnd={(event) => {
+                      if (!isCurrent()) return;
+                      const url = event.nativeEvent.url || '';
+                      if ('code' in event.nativeEvent) return;
+                      probeSessionDocument(url);
+                    }}
+                    onMessage={(event) => {
+                      if (!isCurrent()) return;
+                      if (useLoginTransport && event.nativeEvent.data === SESSION_DOCUMENT_READY) {
+                        probeSessionDocument(event.nativeEvent.url);
+                        return;
+                      }
+                      controller.onSessionInitMessage(event, state.attemptId || '', probeSequence.current);
+                    }}
+                    onError={(event) =>
+                      failSessionInit(`主站会话初始化失败：${event.nativeEvent.description || '请检查网络后重试。'}`)
+                    }
+                    onRenderProcessGone={() => failSessionInit('主站会话初始化页面已停止，请重试。')}
+                    style={interactiveChallenge ? styles.modalSurface : hiddenBrowserStyles.webView}
+                    containerStyle={interactiveChallenge ? styles.modalSurface : hiddenBrowserStyles.webView}
+                    renderError={() => <View style={styles.modalSurface} />}
+                  />
+                );
               }}
-              onMainFrameLoadStart={() => {
-                if (!sessionInitDocumentIsCurrent()) return;
-                ++probeSequence.current;
-                controller.onSessionInitNavigation();
-                lastProbedUrlRef.current = '';
-              }}
-              onLoadEnd={(event) => {
-                if (!sessionInitDocumentIsCurrent()) return;
-                const url = event.nativeEvent.url || '';
-                if ('code' in event.nativeEvent) return;
-                probeSessionDocument(url);
-              }}
-              onMessage={(event) => {
-                if (!sessionInitDocumentIsCurrent()) return;
-                if (useLoginTransport && event.nativeEvent.data === SESSION_DOCUMENT_READY) {
-                  probeSessionDocument(event.nativeEvent.url);
-                  return;
-                }
-                controller.onSessionInitMessage(event, state.attemptId || '', probeSequence.current);
-              }}
-              onError={(event) =>
-                failSessionInit(`主站会话初始化失败：${event.nativeEvent.description || '请检查网络后重试。'}`)
-              }
-              onRenderProcessGone={() => failSessionInit('主站会话初始化页面已停止，请重试。')}
-              style={interactiveChallenge ? styles.modalSurface : hiddenBrowserStyles.webView}
-              containerStyle={interactiveChallenge ? styles.modalSurface : hiddenBrowserStyles.webView}
-              renderError={() => <View style={styles.modalSurface} />}
-            />
+            </LoginDocument>
           </View>
         ) : null}
       </SafeAreaProvider>

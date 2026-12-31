@@ -19,7 +19,7 @@ $prepare = './modules/forum-platform/transport/prepare.ps1'
 Windows x64 构建机需备好以下环境。安装工具和下载依赖都与应用运行分开。
 
 - `ANDROID_HOME` 指向包含 Platform 37.0、Build Tools 37.0.0、NDK 27.1.12297006 和 CMake 3.30.5 的 SDK。使用 SDK 自带的 Ninja。
-- `PATH` 提供 `java.exe`、`javac.exe`、`jar.exe`、`tar.exe` 和 `git.exe`。本地核验使用 JDK 21.0.10，Java 编译目标为 17。此构建关闭 BoringSSL 测试且未启用 FIPS，无需安装 Go。
+- `PATH` 提供 `java.exe`、`javac.exe`、`jar.exe`、`tar.exe` 和 `git.exe`。下载缺失源码时还要有 `curl.exe`。本地核验使用 JDK 21.0.10，Java 编译目标为 17。此构建关闭 BoringSSL 测试且未启用 FIPS，无需安装 Go。
 
 [sources.ps1](scripts/sources.ps1) 校验上游 BoringSSL 后，在独立构建副本应用[签名算法 GREASE 补丁](scripts/boringssl-signature-grease.patch)，并校验补丁后的源码摘要。两种 ABI 共用该副本。只有本机 WebView 连续三次观测都表明签名算法列表不带随机保留值时，传输库才省略这一项。升级前的能力缓存需要重新观测，检测失败时沿用库默认行为。
 
@@ -47,7 +47,9 @@ $prepare = './modules/forum-platform/transport/prepare.ps1'
 
 ## CI 和更新
 
-Windows 构建任务可把 `$directory = & $prepare -Rebuild -FetchMissing` 返回目录中的 AAR、POM 交给下游任务。Ubuntu 应用任务下载这两个文件后运行 `-From`。缓存缺失时必须提供可信包，或在有完整工具链和已核实源码的 Windows 环境重建。实际托管执行器、上游可用性及不同 JDK 的字节一致性以 CI 结果为准。
+Windows 任务按系统、架构、CI 配置、锁文件和传输库目录内容缓存上游原始源码及 AAR、POM。命中时重新校验源码和两个成品的摘要。缺项或校验失败时停止，核实后移除损坏的 CI 缓存再重跑。未命中时从源码重建，下载只允许 HTTPS，每次连接最多 30 秒，单次下载最多 240 秒，遇到临时故障重试一次。
+
+两条路径都编译并运行完整 CTest。Windows 任务成功后才保存新缓存，Ubuntu 应用任务只接收 AAR、POM，并通过 `-From` 再次校验和导入。
 
 修改生产源码或依赖时，先在锁文件中选择新版本，用新的构建目录重建。旧摘要会拒绝新包，候选文件保留在 `<BuildRoot>/candidate/<版本>/`。核对代码、依赖、打包内容与验收结果后再更新锁文件中的两个摘要，重新导入并校验。应用不会直接编译此目录中的 Java 或 C++ 文件。
 
@@ -69,16 +71,18 @@ Windows 构建任务可把 `$directory = & $prepare -Rebuild -FetchMissing` 返�
 
 `Call.execute(released)` 在本次调用的 JNI 任务、上传生产者和响应体全部结束后通知一次。提交前拒绝也会通知，调用方应在回调里归还并发名额。请求的 `timeoutMs` 是排队和建连剩余时间，`idleMs` 是独立的传输空闲时限。旧构造参数沿用同一个时长。上传续期依据本流实际写入 TLS 的字节，下载依据最终响应头、收包和向调用方交付正文的进展。
 
-Windows 构建任务会运行离线拨号、[HTTP/2](tests/h2/README.md) 和[传输超时回归](tests/timeout/timeout_test.cpp)。本机安装 Visual Studio 2022 C++ 工具后，可从仓库根目录运行以下命令。`$source` 指向重建时使用的源码目录。如果 Boost 位于独立目录，配置时追加 `"-DYT_BOOST=$boost"` 以覆盖 HTTP/1.1 超时测试。
+Windows 完整套件包含离线拨号、[HTTP/2](tests/h2/README.md)、代理和[传输超时回归](tests/timeout/timeout_test.cpp)。本机安装 Visual Studio 2022 C++ 工具后，可从仓库根目录运行以下命令。`$source` 指向重建时使用的源码目录。如果 Boost 位于独立目录，配置时追加 `"-DYT_BOOST=$boost"`。缺少 Boost 时完整套件会在配置阶段停止，避免漏跑代理和 HTTP/1.1 测试。
 
 ```powershell
 $repo = (Get-Content -Raw 'modules/forum-platform/android/transport-lock.json' | ConvertFrom-Json).repository
 $source = Join-Path (Split-Path (Join-Path $PWD $repo) -Parent) 'yuetan-build' 'sources'
 $build = Join-Path $env:LOCALAPPDATA 'yuetan/transport-tests'
 $bin = Join-Path $env:ANDROID_HOME 'cmake/3.30.5/bin'
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 & "$bin/cmake.exe" -S modules/forum-platform/transport/tests -B $build -G 'Visual Studio 17 2022' -A x64 "-DYT_SOURCE_ROOT=$source"
 & "$bin/cmake.exe" --build $build --config Release --target transport_tests --parallel 4
-& "$bin/ctest.exe" --test-dir $build -C Release --output-on-failure --no-tests=error
+& "$bin/ctest.exe" --test-dir $build -C Release --output-on-failure --no-tests=error --timeout 60
 ```
 
 设备验收还要用同一版 AAR 连接可控的本机 HTTPS 服务，按请求和连接分别记录收件数。先在同一连接上让 4 个请求同时等待响应头，再发第 5 个请求。确认第 5 个请求能在前四个结束前收到响应，原有请求全部完成，每个请求只收到一次。再让单条已建立的连接停止回包，确认下一笔独立请求使用新连接。若慢请求等待期间同连接仍有其他响应进展，确认仍可复用。

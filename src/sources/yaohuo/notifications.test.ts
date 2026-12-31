@@ -158,7 +158,9 @@ describe('Yaohuo notifications', () => {
         checkedAt: expect.any(String),
         deliveryRows: expect.any(Array)
       });
-      expect(result.deliveryRows?.map(({ id }) => id)).toEqual(Array.from({ length: 60 }, (_, i) => String(i + 1)));
+      expect(result.deliveryRows?.map(({ id }) => id)).toEqual(
+        Array.from({ length: 50 + lastPageSize }, (_, i) => String(i + 1))
+      );
       expect(fetcher).toHaveBeenCalledTimes(2);
     }
   );
@@ -992,7 +994,7 @@ describe('Yaohuo unread snapshot scan', () => {
   });
 
   it.each([false, true])(
-    'parses each of 65 inbox pages once and counts unread beyond the delivery window (capture %s)',
+    'parses each of 65 inbox pages once and captures an unread message behind 64 read rows (capture %s)',
     async (includeDeliveryRows) => {
       const documents = new Set<string>();
       const fetcher = vi.fn(async (input: string) => {
@@ -1010,8 +1012,7 @@ describe('Yaohuo unread snapshot scan', () => {
           includeDeliveryRows
         });
         expect(result).toMatchObject({ total: 1 });
-        if (includeDeliveryRows)
-          expect(result.deliveryRows?.map(({ id }) => id)).toEqual(Array.from({ length: 60 }, (_, n) => String(n + 1)));
+        if (includeDeliveryRows) expect(result.deliveryRows?.map(({ id }) => id)).toEqual(['65']);
         else expect(result).not.toHaveProperty('deliveryRows');
         expect(fetcher).toHaveBeenCalledTimes(65);
         const builtDocuments = parse.mock.calls
@@ -1025,7 +1026,7 @@ describe('Yaohuo unread snapshot scan', () => {
     }
   );
 
-  it('takes the raw delivery prefix before filtering and deduplication but counts unread across the page boundary', async () => {
+  it('honors the first read state of duplicate IDs without losing a later private message', async () => {
     const fetcher = vi.fn(async (url: string) => {
       const page = Number(new URL(url).searchParams.get('page'));
       const rows =
@@ -1040,18 +1041,9 @@ describe('Yaohuo unread snapshot scan', () => {
       includeDeliveryRows: true
     });
     expect(result).toMatchObject({ total: 2 });
-    expect(result.deliveryRows).toHaveLength(60);
-    expect(result.deliveryRows?.slice(-2)).toEqual([
+    expect(result.deliveryRows).toEqual([
       {
-        id: '59',
-        source: 'yaohuo',
-        kind: 'private-message',
-        unread: false,
-        actor: { name: '张三' },
-        createdAt: '2026-10-04T05:46:00.000Z'
-      },
-      {
-        id: '59',
+        id: '60',
         source: 'yaohuo',
         kind: 'private-message',
         unread: true,

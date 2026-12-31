@@ -9,7 +9,7 @@ allprojects { p ->
         // RN watches JS sources. Also invalidate on asset, patch, generated style and Expo environment changes.
         t.inputs.property('wzDevInputs', args.wzDevInputs)
         t.inputs.files(['.env', '.env.local', '.env.production', '.env.production.local',
-            'src/platform/web/styles.generated.json'].collect { new File(appRoot, it) })
+            'src/platform/web/styles.generated.json', 'src/platform/web/nodeSeekIntegrity.generated.json'].collect { new File(appRoot, it) })
     }
     def output = p.layout.buildDirectory
     p.tasks.register('verifyDevApk') { task ->
