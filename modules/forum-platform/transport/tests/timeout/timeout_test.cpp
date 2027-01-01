@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <future>
 #include <memory>
@@ -33,9 +34,23 @@ int writable = INT_MAX;
 int emptyReads = 0;
 bool drainBlocked = false;
 
-enum class Scenario { updated, disabled, repeat, certificate, protocol, timeout, pool, release, disconnected };
+enum class Scenario { updated, disabled, repeat, certificate, protocol, timeout, pool, release, disconnected, resume };
 Scenario scenario;
 int attempts=0;
+std::atomic<int> asleepMs{};
+std::promise<void> parked;
+std::atomic<int> sent{};
+
+#ifndef CLOCK_BOOTTIME
+constexpr int CLOCK_BOOTTIME=7;
+#endif
+int bootClock(int clock, timespec* result) {
+    CHECK(clock==CLOCK_BOOTTIME);
+    const int elapsed=ms+asleepMs.load();
+    result->tv_sec=elapsed/1000;
+    result->tv_nsec=elapsed%1000*1000000;
+    return 0;
+}
 
 // In the pool test each worker owns one simulated eventfd. Hold the first
 // exiting worker in the JVM until the test releases it.
@@ -52,17 +67,31 @@ size_t delivered=0;
 
 // Use the real protocol, exchange, clock checks and TLS flush loop. Only
 // the platform operations are substituted. No socket or VM is created.
-struct SSL { int socket=0, reads=0; };
+struct SSL { int socket=0, reads=0; uint8_t stream=0; };
 namespace bssl { template<class T> using UniquePtr = std::unique_ptr<T>; }
 void SSL_get0_peer_application_settings(SSL*, const uint8_t**, size_t*) {}
 void ERR_clear_error() {}
-int SSL_write(SSL*, const uint8_t*, int count) {
+int SSL_write(SSL* ssl, const uint8_t* data, int count) {
+    if(sim::scenario==sim::Scenario::resume && count>=9 && data[3]==1) {
+        ++sim::sent;
+        ssl->stream=data[8];
+    }
     if (!sim::writable) return -1;
     count=std::min(count,sim::writable);
     sim::writable-=count;
     return count;
 }
 int SSL_read(SSL* ssl, uint8_t* out, int capacity) {
+    if(sim::scenario==sim::Scenario::resume) {
+        if(!ssl->stream || (ssl->socket==21 && sim::asleepMs>=20000)) return -1;
+        // SETTINGS once per connection, then an empty 200 for each submitted stream.
+        const uint8_t reply[]={0,0,0,4,0,0,0,0,0, 0,0,1,1,5,0,0,0,ssl->stream,0x88};
+        const int offset=ssl->reads++ ? 9 : 0;
+        CHECK(capacity>=int(sizeof(reply)));
+        std::memcpy(out,reply+offset,sizeof(reply)-offset);
+        ssl->stream=0;
+        return int(sizeof(reply))-offset;
+    }
     CHECK(sim::scenario==sim::Scenario::disconnected);
     if(ssl->reads++) return ssl->socket==21 ? 0 : -1;
     // SETTINGS, :status 200, then END_STREAM with 4 KiB still in the pipe.
@@ -74,6 +103,7 @@ int SSL_read(SSL* ssl, uint8_t* out, int capacity) {
 }
 enum { SSL_ERROR_WANT_WRITE = 3, SSL_ERROR_WANT_READ = 2, SSL_ERROR_ZERO_RETURN = 6 };
 int SSL_get_error(SSL*, int result) {
+    if(sim::scenario==sim::Scenario::resume) return SSL_ERROR_WANT_READ;
     if(sim::scenario==sim::Scenario::disconnected) return result==0 ? SSL_ERROR_ZERO_RETURN : SSL_ERROR_WANT_READ;
     return SSL_ERROR_WANT_WRITE;
 }
@@ -82,7 +112,7 @@ struct JNIEnv { void DeleteGlobalRef(jclass) { sim::deletedAt=sim::detached.load
 struct JavaVM {
     int AttachCurrentThreadAsDaemon(JNIEnv**, void*) { return 0; }
     void DetachCurrentThread() {
-        if(sim::scenario==sim::Scenario::disconnected || sim::scenario==sim::Scenario::release) return;
+        if(sim::scenario!=sim::Scenario::pool) return;
         if(++sim::exiting==1) {
             sim::blocked.set_value();
             sim::resume.get_future().wait();
@@ -123,7 +153,10 @@ int poll(pollfd* fds, size_t n, int timeout) {
         fds[0].revents=fds[0].fd==10 && !sim::input.empty() ? POLLIN : 0;
         return fds[0].revents ? 1 : 0;
     }
-    if(sim::scenario==sim::Scenario::disconnected) {
+    if(sim::scenario==sim::Scenario::resume) {
+        static std::once_flag idle;
+        if(sim::sent==2 && n==2) std::call_once(idle,[]{sim::parked.set_value();});
+    } else if(sim::scenario==sim::Scenario::disconnected) {
         static std::once_flag firstPoll;
         if(n==2 && fds[1].fd==11) std::call_once(firstPoll,[]{sim::pipeBlocked.set_value();});
     } else if(n==2) {
@@ -164,7 +197,8 @@ ssize_t write(int fd, const void*, size_t size) {
 DialResult dial(const std::vector<Bytes>& addresses, int, int, const std::function<int()>&, const Bytes* defer,
                 const AddressUpdate&) {
     if(sim::scenario==sim::Scenario::pool || sim::scenario==sim::Scenario::release) throw std::runtime_error("DIAL");
-    if(sim::scenario==sim::Scenario::disconnected) return {20+(++sim::attempts),&addresses.front()};
+    if(sim::scenario==sim::Scenario::disconnected || sim::scenario==sim::Scenario::resume)
+        return {20+(++sim::attempts),&addresses.front()};
     ++sim::attempts;
     CHECK(addresses.size()==2 && sim::attempts<=3);
     CHECK(defer==(sim::attempts==2 ? &addresses.front() : nullptr));
@@ -172,7 +206,9 @@ DialResult dial(const std::vector<Bytes>& addresses, int, int, const std::functi
 }
 void establishProxy(const Proxy&, int, std::string_view, int, const std::function<void(short)>&) { std::abort(); }
 TlsResult handshake(JNIEnv*,jclass,int socket,const std::string&,const Bytes& config,int,const std::function<void(short)>& wait) {
-    if(sim::scenario==sim::Scenario::disconnected) return {std::make_unique<SSL>(SSL{socket}),"h2",false,false,{}};
+    if(sim::scenario==sim::Scenario::resume && sim::attempts==1) ++sim::ms;
+    if(sim::scenario==sim::Scenario::disconnected || sim::scenario==sim::Scenario::resume)
+        return {std::make_unique<SSL>(SSL{socket}),"h2",false,false,{}};
     const Bytes retry=sim::scenario==sim::Scenario::disabled ? Bytes{} : Bytes{2};
     CHECK(config==(sim::attempts==3 ? retry : Bytes{1}));
     if(sim::attempts==1 || (sim::attempts==3 && sim::scenario==sim::Scenario::timeout)) {
@@ -190,8 +226,13 @@ std::unique_ptr<Protocol> makeH1() { std::abort(); }
 } // namespace yt
 
 #define Clock sim::Timer
+#define clock_gettime sim::bootClock
+#ifndef CLOCK_BOOTTIME
+using sim::CLOCK_BOOTTIME;
+#endif
 #include "../../core/exchange.cpp"
 #include "../../core/session.cpp"
+#undef clock_gettime
 #undef Clock
 
 namespace {
@@ -587,6 +628,38 @@ void disconnectedPipe() {
     CHECK(sim::delivered==4096 && sim::attempts==2);
 }
 
+void resumeAfterSleep() {
+    using namespace std::chrono_literals;
+    sim::scenario=sim::Scenario::resume;
+    JavaVM vm;
+    JNIEnv env;
+    Engine engine(&vm,nullptr);
+    Plan plan;
+    plan.host="reader.test";
+    plan.addresses={{93,90,80,2}};
+    auto fetch=[&](int id) {
+        auto job=request(-1,15000,15000);
+        engine.begin(id,job);
+        engine.submit(id,plan);
+        std::unique_lock lock(job->lock);
+        CHECK(job->notify.wait_for(lock,2s,[&]{return job->terminal;}));
+        CHECK(job->failure.empty() && job->status==200);
+        return job->reused;
+    };
+    CHECK(!fetch(1));
+    sim::asleepMs=19999;
+    CHECK(fetch(2));
+    // Time passes in suspend without waking poll or advancing the request clock.
+    CHECK(sim::parked.get_future().wait_for(2s)==std::future_status::ready);
+    CHECK(engine.idleSetupMs(plan)>0);
+    sim::asleepMs+=42*60*1000;
+    const int hint=engine.idleSetupMs(plan);
+    CHECK(!fetch(3));
+    CHECK(hint==0);
+    engine.close(&env);
+    CHECK(sim::attempts==2 && sim::sent==3);
+}
+
 void releaseOrder() {
     using namespace std::chrono_literals;
     sim::scenario=sim::Scenario::release;
@@ -657,6 +730,7 @@ int main(int argc,char** argv) {
     if(argc==2 && std::string_view(argv[1])=="supplement") { supplementPool(); return 0; }
     if(argc==2 && std::string_view(argv[1])=="retirement") { retiringWorker(); return 0; }
     if(argc==2 && std::string_view(argv[1])=="disconnect") { disconnectedPipe(); return 0; }
+    if(argc==2 && std::string_view(argv[1])=="resume") { resumeAfterSleep(); return 0; }
     if(argc==2 && std::string_view(argv[1])=="ech") {
         stalledEch(sim::Scenario::updated,"UPDATED");
         stalledEch(sim::Scenario::disabled,"FALLBACK");

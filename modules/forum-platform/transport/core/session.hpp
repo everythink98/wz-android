@@ -9,6 +9,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <unistd.h>
@@ -108,6 +109,8 @@ private:
     // The I/O thread owns the plan. Published changes and pool readers share gate.
     Plan plan;
     int availableMs=0;
+    std::optional<std::chrono::nanoseconds> idleSince;
+    int idleRemainingMs() const;
     void publish(const Work&, int setupMs);
     File wake;
     std::atomic<bool> stopping{false}, ended{false};

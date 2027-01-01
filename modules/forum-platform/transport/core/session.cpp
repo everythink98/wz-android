@@ -3,6 +3,7 @@
 #include <sys/eventfd.h>
 #include <poll.h>
 #include <signal.h>
+#include <time.h>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -12,6 +13,14 @@
 namespace yt {
 using namespace std::chrono_literals;
 namespace {
+constexpr auto idleLimit=20'000ms;
+// The peer's idle timeout keeps running while Android is suspended.
+std::optional<std::chrono::nanoseconds> bootTime() {
+    timespec time{};
+    if(clock_gettime(CLOCK_BOOTTIME,&time)!=0) return std::nullopt;
+    return std::chrono::seconds(time.tv_sec)+std::chrono::nanoseconds(time.tv_nsec);
+}
+
 void consumeWake(int fd) {
     uint64_t tick;
     while (read(fd,&tick,sizeof tick)<0 && errno==EINTR) {}
@@ -213,9 +222,17 @@ bool Plan::matchesHint(const Plan& partial) const {
     return known.sameRoute(partial);
 }
 
+int Worker::idleRemainingMs() const {
+    if(!idleSince) return int(idleLimit.count());
+    const auto now=bootTime();
+    if(!now || *now<*idleSince || *now-*idleSince>=idleLimit) return 0;
+    return int(std::chrono::ceil<std::chrono::milliseconds>(idleLimit-(*now-*idleSince)).count());
+}
+
 int Worker::idleSetupMs(const Plan& expected) {
     std::lock_guard hold(gate);
-    return !population && accepting && !stopping && availableMs && plan.matchesHint(expected) ? availableMs : 0;
+    return !population && accepting && !stopping && availableMs && plan.matchesHint(expected) &&
+        idleRemainingMs() ? availableMs : 0;
 }
 
 void Work::beginResolution(Plan& plan) {
@@ -251,6 +268,12 @@ bool Worker::post(const Task& job, const Plan* expected) {
     // during the first handshake. Engine::submit can then use another matching worker.
     if(!accepting || stopping || population>=streamLimit) return false;
     if(expected && !plan.sameRoute(*expected)) return false;
+    // A new request can wake the worker before its idle poll times out.
+    if(!population && !idleRemainingMs()){
+        accepting=false;
+        signal();
+        return false;
+    }
     availableMs=0;
     inbound.push_back(job);
     ++population;
@@ -287,10 +310,16 @@ void Worker::distribute(size_t slots) {
 void Worker::release(const Task& job,const std::string& error) {
     job->closePipes(error);
     {
-        std::lock_guard hold(job->lock);
+        std::lock_guard hold(gate);
         // A caller observing terminal can unregister and submit on another route.
         // Return the slot after closing both pipes, before publishing completion.
-        --population;
+        if(--population==0){
+            idleSince=bootTime();
+            if(!idleSince || plan.fresh) accepting=false;
+        }
+    }
+    {
+        std::lock_guard hold(job->lock);
         job->terminal=true;
     }
     job->notify.notify_all();
@@ -320,8 +349,6 @@ void Worker::run() noexcept {
 
 void Worker::process(JNIEnv* env) {
     std::unique_ptr<Session> conn;
-    auto idleSince=Clock::now();
-    bool served=false;
     auto resetConnection=[&]{
         conn.reset();
         std::lock_guard hold(gate);
@@ -346,7 +373,7 @@ void Worker::process(JNIEnv* env) {
     };
     active.reserve(maxStreamsPerConnection);
     while(!stopping){
-        int waitMs=pendingWait(20000,false);
+        int waitMs=pendingWait(int(idleLimit.count()),false);
         for(auto i=active.begin();i!=active.end();){
             auto& job=*i;
             std::string abort;
@@ -377,12 +404,11 @@ void Worker::process(JNIEnv* env) {
         if(conn && active.empty() && (conn->http->draining() || (conn->used && conn->ephemeral)))
             resetConnection();
         if(active.empty() && waiting.empty()){
-            if(!accepting || (plan.fresh && served) || Clock::now()-idleSince>=20s){
-                std::lock_guard hold(gate);
-                if(inbound.empty() && !population){accepting=false;break;}
-                continue;
-            }
-        } else { idleSince=Clock::now(); served=true; }
+            std::lock_guard hold(gate);
+            if(!inbound.empty()) continue;
+            waitMs=idleRemainingMs();
+            if(!accepting || !waitMs){accepting=false;break;}
+        }
 
         if(!conn && active.empty() && !waiting.empty()){
             auto first=waiting.front();
