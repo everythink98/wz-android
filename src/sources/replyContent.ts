@@ -1,7 +1,6 @@
 import { mapChanged } from '@/domain/forum/mapChanged';
 import type { Reply, Source } from '@/domain/forum/models';
-import { nodeSeekMarkdownToHtml } from '@/sources/nodeseek/markdown';
-import { extractNodeSeekVoteIds, prepareNodeSeekForumContent } from '@/sources/nodeseek/topicParser';
+import { nodeSeekReplyEdit } from '@/sources/nodeseek/topicParser';
 
 export { fillNodeSeekOpeningPolls, fillNodeSeekReplyPolls, indexNodeSeekPolls } from '@/sources/nodeseek/topicParser';
 
@@ -11,21 +10,11 @@ export function createEditedReplyUpdater(
   source: Source
 ): (replies: Reply[]) => Reply[] {
   if (source !== 'nodeseek' || !contentMarkdown.trim()) return (replies) => replies;
-  const contentHtml = nodeSeekMarkdownToHtml(contentMarkdown);
-  const pollIds = new Set(extractNodeSeekVoteIds(contentHtml));
+  const prepare = nodeSeekReplyEdit(contentMarkdown);
   return (replies) =>
-    mapChanged(replies, (reply) => {
-      if (reply.commentId !== commentId) return reply;
-      const polls = reply.polls?.filter((poll) => poll.id && pollIds.has(poll.id));
-      const preparedContent = prepareNodeSeekForumContent(contentHtml, { polls, role: 'reply' });
-      return {
-        ...reply,
-        contentHtml: preparedContent.contentHtml,
-        contentMarkdown,
-        polls,
-        preparedContent
-      };
-    });
+    mapChanged(replies, (reply) =>
+      reply.commentId === commentId ? { ...reply, contentMarkdown, ...prepare(reply.polls) } : reply
+    );
 }
 
 export { loadLinuxDoReplyEditSource } from '@/sources/linuxdo/actionClient';

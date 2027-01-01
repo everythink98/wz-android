@@ -33,7 +33,7 @@ export type LocationRecovery = {
   defer: (present: () => void) => void;
 };
 type Options = {
-  input: { scope: string; entry?: string };
+  input: { scope: string; entry?: string; reader?: string; confirmed?: boolean };
   session: ReturnType<typeof useTopicReplyView>;
   active: boolean;
   focused: boolean;
@@ -72,7 +72,18 @@ function finished({ input }: Position): Position {
 }
 function positionForVisit(saved: Position | undefined, input: Options['input']): Position {
   if (saved && saved.input.entry === input.entry) {
-    if (saved.input.scope === input.scope) return saved;
+    // A link can briefly have no detail while the authenticated query opens.
+    // Discard the retained public target before a newly private detail can start a read.
+    if (saved.input.scope === input.scope && saved.input.reader === input.reader) return saved;
+    if (
+      saved.command?.kind === 'manual' &&
+      saved.command.location.kind === 'reply' &&
+      input.confirmed &&
+      !saved.input.confirmed &&
+      input.reader &&
+      input.reader === saved.input.reader
+    )
+      return requeue({ ...saved, input });
     // Account confirmation can supply a new implicit anchor or unblock an
     // outstanding deep link. It cannot replay a consumed route destination.
     if (input.entry && saved.phase !== 'choose' && saved.phase !== 'unresolved' && saved.command?.kind !== 'entry')
@@ -263,7 +274,11 @@ export function useTopicLocationRequest(options: Options) {
           owner.set({ ...latest, phase: 'verifying' });
           break;
         default:
-          owner.set(latest.command?.kind === 'entry' ? { input, phase: 'unresolved' } : finished(latest));
+          owner.set(
+            latest.command?.kind === 'entry' || latest.command?.kind === 'resume'
+              ? { input, phase: 'unresolved' }
+              : finished(latest)
+          );
       }
     }
     const result = await load(target, {
@@ -353,6 +368,7 @@ export function useTopicLocationRequest(options: Options) {
       failed: () => finish()
     },
     target,
+    unresolved: phase === 'unresolved',
     requestLocation,
     locateCreatedReply: (target: ReplyLocationTarget) => void jump({ kind: 'reply', target }, 'receipt'),
     restoreRefreshPosition(anchor: RefreshAnchor) {

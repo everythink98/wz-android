@@ -185,7 +185,9 @@ describe('topic discourse reactions', () => {
       );
       expect(onSessionExpired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
       expect(cachedTopic(detailKey)).toMatchObject({ liked: false, currentUserReaction: null });
-      expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason).toBe('verify');
+      await waitForState(() =>
+        expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason).toBe('verify')
+      );
       expect(getReply).not.toHaveBeenCalled();
       await actAndWait(() => hook.result.current.actions.reactToPost(id));
       expect(getReply).toHaveBeenCalledTimes(1);
@@ -644,7 +646,9 @@ describe('topic discourse reactions', () => {
       };
       expect(await composeAndSubmit(hook)).toMatchObject({ receipt: 'uncertain' });
       expect(hook.result.current.actions.boostComposer?.content).toBe('合影');
-      expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason).toBe('verify');
+      await waitForState(() =>
+        expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason).toBe('verify')
+      );
       expect(getReply).not.toHaveBeenCalled();
       await actAndWait(() => hook.result.current.actions.submitBoost());
       const expectedRead = { source: 'linuxdo', id: opening.id, floor: 1 };
@@ -806,8 +810,8 @@ describe('topic discourse reactions', () => {
           receipt: 'uncertain'
         })
       );
-      expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason === 'verify').toBe(
-        true
+      await waitForState(() =>
+        expect(hook.result.current.actions.decisionFor({ action: 'like', target: opening }).reason).toBe('verify')
       );
       expect(events).toContainEqual(
         expect.objectContaining({ phase: 'finish', outcome: 'failure', reason: 'invalid_response' })

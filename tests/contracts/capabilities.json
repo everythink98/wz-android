@@ -317,13 +317,15 @@
       "tests": [
         "src/sources/nodeseek/reader.test.ts",
         "tests/ui/topic/topic-reply-location.test.tsx",
+        "tests/ui/topic/topic-route-verification.test.tsx",
+        "tests/ui/topic/topic-session-controller.test.tsx",
         "tests/ui/topic/topic-reply-pagination.test.tsx",
         "tests/ui/topic/topic-reply-filters.test.tsx",
         "tests/ui/shared/flash-list-scroll-correction.test.tsx",
         "tests/ui/topic/topic-reading-entry.test.tsx",
         "tests/integration/feature-helper-contracts.test.ts"
       ],
-      "aliases": ["评论", "评论区", "回帖", "楼层", "回复列表", "滚动锚点", "评论补页"]
+      "aliases": ["评论", "评论区", "回帖", "楼层", "跳楼", "回复列表", "滚动锚点", "评论补页"]
     },
     "TOPIC-04": {
       "title": "主题收藏、分享与刷新",
@@ -736,7 +738,8 @@
         "tests/ui/notifications/notifications-route.test.tsx",
         "src/platform/notifications/notificationWorker.test.ts",
         "tests/ui/notifications/notifications-runtime.test.tsx",
-        "src/domain/notifications/chatDelivery.test.ts"
+        "src/domain/notifications/chatDelivery.test.ts",
+        "tests/integration/notification-delivery-contracts.test.ts"
       ],
       "aliases": ["推送", "后台通知"]
     },

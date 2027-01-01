@@ -5,6 +5,7 @@ import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { categoryKey, topicKey, userKey } from '@/domain/forum/entityKeys';
 import {
   assertFollowAfterLegacyRemoval,
+  newerDeletion,
   createEmptyReaderData,
   mergeReaderData,
   mergeReaderBackupSettings,
@@ -962,8 +963,9 @@ export class ReaderTransaction {
     }
     if (!group.length) return;
     await this.removeRows(kind, group, 'records');
-    const markers = [...markerKeys].map((key) => {
+    const markers = [...markerKeys].flatMap((key) => {
       const old = deleted.find((row) => row.key === key);
+      if (old && !newerDeletion(command.at, JSON.parse(old.at))) return [];
       return {
         key,
         markerValue: old?.at ?? null,

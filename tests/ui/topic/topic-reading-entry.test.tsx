@@ -1264,22 +1264,29 @@ describe('topic reading entry', () => {
     }
   );
 
-  it('settles the loading indicator when an explicit missing reply has no seeded window', async () => {
-    const notify = jest.fn();
-    const getReplies = jest.fn<TestGetReplies>(async () => {
-      throw new Error('目标楼层未找到');
-    });
-    const hook = await renderTopicController({
-      location: { kind: 'reply', target: { floor: 90 } },
-      notify,
-      readGateway: { getTopic: async () => ({ ...firstDetail, replies: [] }), getReplies }
-    });
-    await waitFor(() => expect(notify).toHaveBeenCalled());
-    await waitFor(() => expect(hook.result.current.controller.repliesLoading).toBe(false));
-    expect(hook.result.current.controller.topicDetail).not.toBeNull();
-    expect(hook.result.current.controller.topicReplies).toEqual([]);
-    expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['target']);
-  });
+  it.each(['immediate', 'delayed'])(
+    'settles the loading indicator when an explicit missing reply has no seeded window (%s)',
+    async (timing) => {
+      const notify = jest.fn();
+      const failure = Promise.withResolvers<void>();
+      const getReplies = jest.fn<TestGetReplies>(async () => {
+        if (timing === 'delayed') await failure.promise;
+        throw new Error('目标楼层未找到');
+      });
+      const hook = await renderTopicController({
+        location: { kind: 'reply', target: { floor: 90 } },
+        notify,
+        readGateway: { getTopic: async () => ({ ...firstDetail, replies: [] }), getReplies }
+      });
+      await waitForState(() => expect(getReplies).toHaveBeenCalled());
+      await act(() => failure.resolve());
+      await waitFor(() => expect(notify).toHaveBeenCalled());
+      await waitFor(() => expect(hook.result.current.controller.repliesLoading).toBe(false));
+      expect(hook.result.current.controller.topicDetail).not.toBeNull();
+      expect(hook.result.current.controller.topicReplies).toEqual([]);
+      expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['target']);
+    }
+  );
 
   it.each<TopicLocationTarget>([{ kind: 'opening' }, { kind: 'reply', target: { commentId: 100 } }])(
     'keeps the opening authoritative when a previous reply location finishes late: %j',

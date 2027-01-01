@@ -7,6 +7,7 @@ import {
   siteTopic,
   replyAt,
   lastReplyPage,
+  tenReplyPage,
   type TestGetTopic,
   type TestGetReplies,
   type ReplyRequest,
@@ -2440,6 +2441,77 @@ describe('topic query controller', () => {
     expect(getTopic.mock.calls.map(([request]) => request.id)).toEqual(['1', '2']);
     expect(showYaohuoLogin).toHaveBeenCalledTimes(2);
   });
+
+  it('[TOPIC-03] recovers the requested order if a cancelled jump interrupted the first descending page', async () => {
+    const first = Promise.withResolvers<void>();
+    const jump = Promise.withResolvers<void>();
+    const last = { ...firstReply, floor: 32, commentId: 320 };
+    let starts = 0;
+    const getReplies = jest.fn<TestGetReplies>(async ({ position }) => {
+      if (position.kind === 'target') {
+        await jump.promise;
+        return lastReplyPage([{ ...firstReply, floor: 11 }], 3);
+      }
+      if (++starts === 1) await first.promise;
+      return tenReplyPage([last], { current: 1, next: 2, totalCount: 32 });
+    });
+    const hook = await renderTopicController({
+      readGateway: { getTopic: async () => ({ ...firstDetail, replyCount: 32, replyHasMore: true }), getReplies }
+    });
+    await waitForReplies(hook, [firstReply]);
+    await act(() => hook.result.current.session.commands.view.changeReplyOrder('newest'));
+    await waitFor(() => expect(starts).toBe(1));
+    await act(() => {
+      void hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 11 } });
+    });
+    await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(2));
+    await act(() => hook.result.current.session.commands.view.clearReplyFilters());
+    await act(() => {
+      first.resolve();
+      jump.resolve();
+    });
+    await waitForReplies(hook, [last]);
+    expect(getReplies.mock.calls.every(([request]) => request.order === 'newest')).toBe(true);
+  });
+
+  it.each(['drag', 'filter'])(
+    '[TOPIC-03] restores the first reply window after cancelling a jump by %s',
+    async (reason) => {
+      const topic = siteTopic('yaohuo');
+      const loading = Promise.withResolvers<void>();
+      const getReplies = jest.fn<TestGetReplies>(async ({ position }) => {
+        if (position.kind === 'target') {
+          await loading.promise;
+          return lastReplyPage([{ ...firstReply, floor: 41 }], 5);
+        }
+        return tenReplyPage([firstReply], { current: 1, next: 2, totalCount: 42 });
+      });
+      const hook = await renderTopicController({
+        topic,
+        location: { kind: 'reply', target: { floor: 41 } },
+        readGateway: {
+          getTopic: async () => ({ ...firstDetail, ...topic, replies: [], replyCount: 42, replyHasMore: true }),
+          getReplies
+        }
+      });
+      await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(1));
+      await act(() => {
+        const { controller, session } = hook.result.current;
+        if (reason === 'drag') controller.cancelReplyLocation();
+        else {
+          session.commands.view.changeReplyFilter('author');
+          session.commands.view.clearReplyFilters();
+        }
+      });
+      await act(() => loading.resolve());
+      await waitFor(() =>
+        expect(getReplies.mock.calls.map(([{ position }]) => position.kind)).toEqual(['target', 'start'])
+      );
+      await waitFor(() => expect(hook.result.current.controller.repliesLoading).toBe(false));
+      expect(hook.result.current.controller.repliesError).toBeNull();
+      await waitForReplies(hook, [firstReply]);
+    }
+  );
 
   it('hides cached Yaohuo replies and the opening immediately when a reply read confirms login expired', async () => {
     const topic = siteTopic('yaohuo');

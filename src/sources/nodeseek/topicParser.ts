@@ -176,6 +176,38 @@ export function prepareNodeSeekForumContent(
   });
 }
 
+/** Reuse only layout within this edit. Poll values still belong to the individual window. */
+export function nodeSeekReplyEdit(markdown: string) {
+  const html = nodeSeekMarkdownCandidateHtml(markdown);
+  const layouts = new Map<string, ReturnType<typeof prepareSanitizedForumContent>>();
+  let referenced: Set<string> | undefined;
+  return (known?: TopicPoll[]) => {
+    const polls = known?.filter((poll) => poll.id && referenced?.has(poll.id)) ?? [];
+    const key = () => polls.map((poll) => poll.id).join(',');
+    let preparedContent = layouts.get(key());
+    if (!preparedContent) {
+      preparedContent = prepareSanitizedForumContent(html, {
+        baseUrl: BASE_URL,
+        source: 'nodeseek',
+        role: 'reply',
+        polls,
+        transformRoot: mayContainNodeSeekMarkers(html) ? normalizeNodeSeekStardustMarkers : undefined,
+        afterSanitizeRoot(root) {
+          const ids = (known ?? []).flatMap(({ id }) => (id ? [id] : []));
+          const found = normalizeNodeSeekVoteMarkers(root, ids);
+          if (!referenced) {
+            referenced = new Set(found);
+            for (const poll of known ?? []) if (poll.id && referenced.has(poll.id)) polls.push(poll);
+          }
+          if (polls.length) normalizeRenderedNodeSeekPollRoot(root, ids);
+        }
+      });
+      layouts.set(key(), preparedContent);
+    }
+    return { preparedContent, contentHtml: preparedContent.contentHtml, polls: known && polls };
+  };
+}
+
 function nodeSeekDisplayContent(content: unknown, markdown: unknown) {
   return prepareNodeSeekForumContent(nodeSeekContentCandidateHtml(content, markdown), { role: 'reply' });
 }

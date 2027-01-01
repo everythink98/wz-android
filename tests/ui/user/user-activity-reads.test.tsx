@@ -144,6 +144,47 @@ describe('linux.do saved profile ownership (USER-01, USER-02)', () => {
   const challenge = () => new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
   const activity = (urls: string[]) => urls.map(laneFor).filter((lane) => lane === 'topics' || lane === 'replies');
 
+  it.each(['cached', 'in-flight', 'reopen'])(
+    'changes both activity lanes when a name is reassigned (%s)',
+    async (mode) => {
+      let uid = 7;
+      const empty = createUserActivityResponse('linuxdo', true);
+      const fixture = setup('linuxdo', false, (url) => {
+        if (laneFor(url) === 'details')
+          return Response.json({
+            user_summary: {
+              user: { id: uid, username: 'alice', name: 'Reader' },
+              topic_count: uid === 7 ? 1 : 0,
+              post_count: uid === 7 ? 1 : 0
+            }
+          });
+        if (uid === 8) return empty(url);
+      });
+      const account = await mountAccount(fixture, testForumUser('linuxdo', 'alice', 'alice'));
+      await waitFor(() => expect(account.result.current.profile?.linuxDoUserId).toBe(7));
+      const user = parseForumUserLink('https://linux.do/u/alice')!;
+      const release = Promise.withResolvers<void>();
+      const read = fixture.gateway.getUserTopics;
+      if (mode === 'in-flight')
+        jest.spyOn(fixture.gateway, 'getUserTopics').mockImplementationOnce(async (...args) => {
+          const page = await read(...args);
+          await release.promise;
+          return page;
+        });
+      let page = await fixture.mount(user);
+      await waitFor(() => expect(page.result.current.activity.replies.items).toHaveLength(1));
+      if (mode !== 'in-flight') await waitFor(() => expect(page.result.current.activity.topics.items).toHaveLength(1));
+      if (mode === 'reopen') await page.unmount();
+      uid = 8;
+      await actAndWait(() => account.result.current.refresh());
+      if (mode === 'reopen') page = await fixture.mount(user);
+      await waitFor(() => expect(page.result.current.userProfile?.linuxDoUserId).toBe(8));
+      await act(() => release.resolve());
+      for (const lane of ['replies', 'topics'] as const)
+        await waitFor(() => expect(page.result.current.activity[lane].items).toEqual([]));
+    }
+  );
+
   it.each([
     { uid: 7, lane: 'topics' },
     { uid: 7, lane: 'replies' },
@@ -182,8 +223,12 @@ describe('linux.do saved profile ownership (USER-01, USER-02)', () => {
         expect(recovery.isCurrent()).toBe(uid === 7);
         blocked = false;
         if (uid !== 7) {
+          await waitFor(() =>
+            expect(activity(fixture.urls).sort()).toEqual(['replies', 'replies', 'topics', 'topics'])
+          );
+          const count = fixture.urls.length;
           await actAndWait(() => expect(recovery.resume()).resolves.toBe('stale'));
-          expect(activity(fixture.urls).sort()).toEqual(['replies', 'topics']);
+          expect(fixture.urls).toHaveLength(count);
           return;
         }
         await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));

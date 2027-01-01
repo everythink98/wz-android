@@ -162,7 +162,7 @@ export function useTopicReplyActions({
   assertCurrentReplyEdit,
   active,
   readGateway,
-  reject401Fetcher,
+  linuxDoTransport,
   linuxDoUserAgent,
   reportAccountError,
   openLogin,
@@ -194,7 +194,7 @@ export function useTopicReplyActions({
   Pick<TopicActionsRuntime, 'openLogin' | 'showLinuxDoVerification' | 'readGateway'> &
   Pick<TopicWriteControls, 'ownsActionVisit' | 'reportAccountError'> &
   Pick<TopicActionScope, 'actionDialogSignal' | 'decisionFor'> &
-  Pick<TopicSiteRequests, 'materializeNodeSeekPolls'> & { actionVisit: ScopedVisit }) {
+  Pick<TopicSiteRequests, 'materializeNodeSeekPolls' | 'linuxDoTransport'> & { actionVisit: ScopedVisit }) {
   const {
     state: { replyComposerIntent, replyFace, replyFiles, replyNotifyAuthor, selectedTopic },
     commands: { composer: topicComposer }
@@ -278,18 +278,20 @@ export function useTopicReplyActions({
         let contentMarkdown = cachedMarkdown;
         if (!contentMarkdown) {
           if (!currentReplyMatches(undefined)) throw new Error(STALE_REPLY_EDIT_MESSAGE);
+          const { fetcher, route } = linuxDoTransport(undefined, target.isPrivateMessage, request.controller.signal);
           contentMarkdown = await loadLinuxDoReplyEditSource({
             topicId: actionTopic.id,
             commentId,
             floor,
             signal: request.controller.signal,
             userAgent: linuxDoUserAgent(),
-            fetcher: withRequestBeforeSend(reject401Fetcher, () => {
+            fetcher: withRequestBeforeSend(fetcher, () => {
               if (!ownsRequest() || !isWritableSessionTicketCurrent(checkedTicket))
                 throw new WritableSessionBlockedError('编辑读取已失效', 'stale');
               if (!currentReplyMatches(undefined)) throw new Error(STALE_REPLY_EDIT_MESSAGE);
             })
           });
+          route?.assertCurrent();
         }
         if (!ownsRequest() || !isWritableSessionTicketCurrent(ticket)) return;
         if (!currentReplyMatches(contentMarkdown)) throw new Error(STALE_REPLY_EDIT_MESSAGE);
@@ -314,7 +316,7 @@ export function useTopicReplyActions({
     },
     [
       active,
-      reject401Fetcher,
+      linuxDoTransport,
       writeTarget,
       actionVisit,
       ownsActionVisit,

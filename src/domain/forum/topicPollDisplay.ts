@@ -1,5 +1,20 @@
 import type { TopicPoll } from './models';
 
+export function pollSelectionBaseline(poll: TopicPoll) {
+  return JSON.stringify([
+    poll.id,
+    poll.postId,
+    poll.name,
+    poll.title,
+    !!poll.closed,
+    !!poll.voted,
+    !!poll.multiple,
+    poll.min,
+    poll.max,
+    poll.options.map((option) => [option.id, option.label, Boolean(option.selected)])
+  ]);
+}
+
 export function pollTotalVotes(poll: TopicPoll) {
   if (!poll.options.length) return undefined;
   let total = 0;

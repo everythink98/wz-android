@@ -50,7 +50,7 @@ import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { fireEvent, render } from '../render';
 import { replyProps, VirtualizedReplyRows } from './replyRowFixture';
 import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
-import { pollSelectionBaseline } from '@/features/topic/components/TopicPolls';
+import { pollSelectionBaseline } from '@/domain/forum/topicPollDisplay';
 import { mergedReplyPages, type ReplyWindow } from '@/features/topic/model/replyPagination';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { waitForState, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
@@ -584,6 +584,35 @@ describe('topic polls', () => {
     expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
     expect(cachedTopic(detailKey)?.polls?.[0]?.participantCount).toBe(10);
   });
+
+  it.each(['replacement', 'closed', 'unchanged'])(
+    'rechecks the selected linux.do poll at dispatch after %s',
+    async (change) => {
+      const target = { ...poll, id: '4', name: 'choice', postId: '987654', voted: false };
+      const opening = detailFor('linuxdo', { commentId: 987654, polls: [target] });
+      const ready = Promise.withResolvers<Response>();
+      const sent = jest.fn();
+      mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+      const fetcher = jest.fn<typeof fetch>(async (input, init) => {
+        if (new URL(String(input)).pathname === '/session/csrf') return ready.promise;
+        prepareRequestToSend(init);
+        sent(init?.method);
+        return new Response('');
+      });
+      const { hook, detailKey } = await seedAndRender({ topicDetail: opening, fetcher });
+      const { pending } = await actStart(() => hook.result.current.actions.votePoll(target, ['1']));
+      await waitForState(() => expect(fetcher).toHaveBeenCalled());
+      const updated = change === 'replacement' ? { ...target, id: '5' } : { ...target, closed: change === 'closed' };
+      const next = { ...opening, polls: [updated] };
+      appQueryClient.setQueryData(detailKey, next);
+      await hook.rerender({ sessionEpochs: initialForumSessionEpochs, topicDetail: next });
+      await actAndWait(() => {
+        ready.resolve(Response.json({ csrf: 'fixture' }));
+        return pending;
+      });
+      expect(sent.mock.calls).toEqual(change === 'unchanged' ? [['PUT']] : []);
+    }
+  );
 
   it('checks same-named linux.do polls independently by post', async () => {
     const first = { ...poll, id: 'choice', name: 'choice', postId: '987654' };

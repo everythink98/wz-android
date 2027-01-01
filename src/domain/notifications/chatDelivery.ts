@@ -258,18 +258,6 @@ export function prepareChatDelivery(observation: ChatDeliveryObservation) {
   return { ...observation, channelDirectory, unmutedThreads, notices, unlocated, retained, observedMessages };
 }
 
-export function addChatWork(
-  state: ChatDeliveryState,
-  work: readonly ChatWork[],
-  known: ReadonlySet<string>
-): ChatDeliveryState {
-  const pending = new Map<number, ChatWork>();
-  for (const item of [...state.pending, ...work]) {
-    if (!known.has(receipt(item.target.messageId))) pending.set(item.target.messageId, item);
-  }
-  return { ...state, pending: [...pending.values()] };
-}
-
 function advanceBoundaries(
   previous: ChatDeliveryState | undefined,
   scan: PreparedChatDelivery
@@ -377,6 +365,23 @@ type Rule = ChatWork['rule'];
 const skip = { kind: 'skip-digest' } as const;
 const confirm = { kind: 'confirm-message' } as const;
 const fromNotice = { kind: 'unread-notice' } as const;
+// v4 calls this "await-thread-tail". Both old and current readers resolve
+// this marker from the target's shared history on the next scan.
+const recheckBaseline = { kind: 'await-thread-tail' } as const;
+
+function pendingWork(work: ChatWork, previous: ChatDeliveryState | undefined, state: ChatDeliveryState) {
+  const { rule, target } = work;
+  if (rule.kind !== 'after-baseline' || !rule.anchor || rule.anchorScope || rule.cutoffSecond !== undefined)
+    return work;
+  // Native failure keeps the pre-scan ledger. A tail learned in this scan
+  // is still provisional and must travel with the pending item.
+  const owner = target.kind === 'channel' ? state.channels[target.channelId] : previous?.threads[threadKey(target)];
+  if (owner?.phase !== 'observed' || !owner.anchor || ('bounded' in owner && !owner.bounded)) return work;
+  // A removed channel or a different legacy anchor still needs its own copy.
+  return owner.anchor === rule.anchor || JSON.stringify(owner.anchor) === JSON.stringify(rule.anchor)
+    ? { ...work, rule: recheckBaseline }
+    : work;
+}
 
 function deliveryRule(
   { saved, notice, target, message }: Evidence,
@@ -385,7 +390,7 @@ function deliveryRule(
 ): Rule {
   if (!previous || notice?.unread === false || saved?.rule.kind === 'skip-digest') return skip;
   // 重试继承首次确认的边界。只有新证据能把普通通知识别为频道广播或已知话题。
-  if (saved?.target.kind === target.kind && saved.rule.kind !== 'await-thread-tail') {
+  if (saved?.target.kind === target.kind && saved.rule.kind !== recheckBaseline.kind) {
     const broadcast = target.kind === 'thread' && message && !saved.seenInChannel && !state.threads[threadKey(target)];
     if (!broadcast) return saved.rule;
   }
@@ -397,7 +402,7 @@ function deliveryRule(
     const key = threadKey(target);
     const thread = state.threads[key];
     if (previous.threads[key]?.anchor?.orderedIds.includes(target.messageId)) return skip;
-    if (thread?.phase === 'pending') return { kind: 'await-thread-tail' };
+    if (thread?.phase === 'pending') return recheckBaseline;
     if (thread) return { kind: 'after-baseline', anchor: thread.anchor };
     if (message && anchor) return { kind: 'after-baseline', anchor, anchorScope: 'channel' };
     if (cutoffSecond !== undefined && (window.kind === 'truncated' || channel))
@@ -447,7 +452,7 @@ function resolveMessage(
   )
     return 'absorb';
   // A failed directory read cannot establish that the channel allows notifications.
-  if (!scan.directory || channel?.muted || rule.kind === 'await-thread-tail') return 'wait';
+  if (!scan.directory || channel?.muted || rule.kind === recheckBaseline.kind) return 'wait';
   if (rule.kind === 'after-baseline' && rule.anchor?.orderedIds.includes(messageId)) return 'absorb';
   // A thread lookup confirms the author and time, but cannot prove unread progress.
   if (unreadConflict && !message) return scan.confirmations.get(messageId)?.status === 'skip' ? 'absorb' : 'wait';
@@ -505,7 +510,7 @@ export function planChatDelivery(
 ) {
   const scan = 'observedMessages' in observation ? observation : prepareChatDelivery(observation);
   const state = advanceBoundaries(previous, scan);
-  const entries: { candidate: Evidence; next: ChatWork; outcome: Outcome }[] = [];
+  const entries: { candidate: Evidence; next: ChatWork; outcome: Outcome; checkpoint: ChatWork }[] = [];
   const work: ChatWork[] = [];
   const toConfirm: ChatThreadTarget[] = [];
   const candidates = collectCandidates(previous, scan);
@@ -524,34 +529,32 @@ export function planChatDelivery(
     const rule = deliveryRule(candidate, previous, state);
     const next: ChatWork = { target, rule, ...(message || saved?.seenInChannel ? { seenInChannel: true } : {}) };
     if (!message && (candidate.notice?.unread === 'conflict' || saved?.unreadConflict)) next.unreadConflict = true;
-    if (!message && target === saved?.target && saved.confirmedHistoryAt !== undefined && !next.unreadConflict)
+    if (target === saved?.target && saved.confirmedHistoryAt !== undefined && !next.unreadConflict)
       next.confirmedHistoryAt = saved.confirmedHistoryAt;
     const outcome = resolveMessage(next, scan, message);
     if (visible && saved && outcome === 'wait') waiting++;
     if (beyondWindow && outcome !== 'deliver') continue;
     if (outcome === 'absorb') next.rule = skip;
     if (outcome === 'confirm' && target.kind === 'thread') toConfirm.push(target);
-    if (!candidate.notice && target.kind === 'channel' && message && outcome === 'deliver')
-      next.confirmedHistoryAt = message.createdAtMs ?? null;
-    entries.push({ candidate, next, outcome });
-    if (
-      previous &&
-      (outcome !== 'absorb' || saved) &&
-      (target !== saved?.target ||
-        next.rule !== saved.rule ||
-        next.seenInChannel !== saved.seenInChannel ||
-        next.unreadConflict !== saved.unreadConflict ||
-        next.confirmedHistoryAt !== saved.confirmedHistoryAt)
-    )
-      work.push(next);
+    if (message && outcome === 'deliver') {
+      next.confirmedHistoryAt = message.createdAtMs ?? next.confirmedHistoryAt ?? null;
+      // The boundary has already proved eligibility. Recheck unread status and
+      // ownership on each attempt without persisting the entire history per row.
+      if (rule.kind === 'after-baseline') next.rule = confirm;
+    }
+    const checkpoint = pendingWork(next, previous, state);
+    entries.push({ candidate, next, outcome, checkpoint });
+    // collectCandidates also enumerates every outstanding item outside the
+    // live window. This is the complete checkpoint, including deferred skips.
+    if (previous && (outcome !== 'absorb' || saved)) work.push(checkpoint);
   }
   function finish() {
     const settled = new Set<string>(!previous && state ? scan.unlocated : []);
-    const rows: NotificationDeliveryRow[] = [];
     const pending: ChatWork[] = [];
+    const rows: NotificationDeliveryRow[] = [];
     let overflow = position > NOTIFICATION_RECEIPT_LIMIT;
     let historyCount = 0;
-    for (const { candidate, next, outcome } of entries) {
+    for (const { candidate, next, outcome, checkpoint } of entries) {
       const { messageId } = next.target;
       const result =
         outcome === 'confirm' && scan.confirmations.has(messageId)
@@ -559,14 +562,14 @@ export function planChatDelivery(
           : outcome;
       // Only eligible history consumes this batch. Stage it before presenting
       // so native failure cannot drop it when the next three pages move on.
-      const history = !candidate.notice && (candidate.message || next.confirmedHistoryAt !== undefined);
+      const history = !candidate.notice && next.seenInChannel;
       if (history && (!previous || result === 'deliver') && ++historyCount > limit) {
         overflow = true;
-        if (previous) pending.push(next);
+        if (previous) pending.push(checkpoint);
         continue;
       }
       if (result === 'wait' || result === 'confirm') {
-        pending.push(next);
+        pending.push(checkpoint);
         continue;
       }
       const id = receipt(messageId);
@@ -581,8 +584,11 @@ export function planChatDelivery(
           createdAt: deliveryTime(candidate, scan)
         });
     }
-    for (const id of scan.retained) if (known.has(id)) settled.add(id);
-    return { state: state && { ...state, pending }, settled, rows, work, toConfirm, overflow };
+    // Protect receipts still in either live window before admitting late deliveries.
+    const receipts = new Set<string>();
+    for (const id of scan.retained) if (known.has(id) || settled.has(id)) receipts.add(id);
+    for (const id of settled) receipts.add(id);
+    return { state: state && { ...state, pending }, settled: receipts, rows, overflow };
   }
   return { work, toConfirm, finish };
 }

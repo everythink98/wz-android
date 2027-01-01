@@ -883,6 +883,10 @@ function mergeFollows(local: ReaderRecords, remote: ReaderRecords) {
   return { records, markers };
 }
 
+export function newerDeletion(at: string, previous?: string) {
+  return previous === undefined || Date.parse(at) > Date.parse(previous);
+}
+
 function mergeCollection<T extends RecordValue>(
   current: Record<string, T>,
   incoming: Record<string, T>,
@@ -894,7 +898,7 @@ function mergeCollection<T extends RecordValue>(
   const records = { ...current };
   const markers = { ...deleted };
   for (const [key, at] of Object.entries(removed)) {
-    if (!Object.hasOwn(markers, key) || Date.parse(at) > Date.parse(markers[key])) markers[key] = at;
+    if (!Object.hasOwn(markers, key) || newerDeletion(at, markers[key])) markers[key] = at;
   }
   for (const [key, item] of Object.entries(incoming)) {
     const when = savedTime(item);

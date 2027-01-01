@@ -27,6 +27,7 @@ import { CancelledError, type QueryClient } from '@tanstack/react-query';
 import {
   AccountSessionWritePendingError,
   loadAccountSessionSnapshot,
+  markAccountSessionHandoffPending,
   loadPendingAccountMigrations,
   saveAccountSessionSnapshot,
   savePendingAccountMigrations
@@ -69,6 +70,7 @@ type ProbeOptions = {
   surfaceGeneration?: number;
   parentTraceId?: string;
   beforeProbe?(): Promise<void>;
+  choicePending?: boolean;
   decideLogin?(result: AccountReconcileResult): 'accept' | 'choose' | 'retry';
   clearPendingLogout?(owns: () => boolean): Promise<boolean>;
   prepareReadRecheck?(): { ready: Promise<void>; release(): Promise<void> };
@@ -448,7 +450,14 @@ function createAccountOwner(client: QueryClient) {
         else finishDiagnosticTrace(trace, result.partial ? 'partial' : 'success', { didPersist: true });
         return result;
       });
-    publish({ ...snapshot(source), isVerifying: true, lastError: undefined });
+    // Opening a browser only prepares the durable recovery marker. Once the
+    // login check starts, closing the browser cannot settle it in its place.
+    publish({
+      ...snapshot(source),
+      ...(options.choicePending && { handoffPending: 'choice' as const }),
+      isVerifying: true,
+      lastError: undefined
+    });
     return check.result;
   }
 
@@ -713,6 +722,7 @@ function createAccountOwner(client: QueryClient) {
     beginAccountSessionClear,
     beginAccountIdentityCheck,
     setLogoutPending,
+    prepareAccountChoice: (site: Site) => markAccountSessionHandoffPending(site, 'choice'),
     settleAccountSessionHandoff,
     retryStoredAccounts,
     retryStoredSite,

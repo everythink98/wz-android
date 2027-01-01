@@ -1,6 +1,7 @@
+import type { TopicSiteRequests } from './useTopicSiteRequests';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
+import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
 import { type Fetcher, withFetchGuard, withRequestBeforeSend } from '@/platform/network/request';
 import {
@@ -25,13 +26,16 @@ export function useTopicEditorTools(
     reject401Fetcher,
     ownsActionVisit,
     reportAccountError,
-    actionTopic
+    actionTopic,
+    linuxDoTransport
   }: Pick<TopicActionsRuntime, 'linuxDoUserAgent' | 'openLogin' | 'ensureWritableSession' | 'fetcher'> &
     Pick<TopicWriteControls, 'assertWritableTicket' | 'reject401Fetcher' | 'ownsActionVisit' | 'reportAccountError'> &
-    Pick<TopicActionScope, 'actionTopic'>,
+    Pick<TopicActionScope, 'actionTopic'> &
+    Pick<TopicSiteRequests, 'linuxDoTransport'>,
   editor: Pick<Parameters<typeof linuxDoComposerServices>[0], 'getSignal' | 'loadPollCapabilities' | 'onError'>
 ) {
   const actionSource = actionTopic.source;
+  const privateMessage = !!(actionTopic.isPrivateMessage || actionTopic.privateMessageScope);
   const onLoadYaohuoEmoji = useCallback(
     (category: string, signal?: AbortSignal) => loadYaohuoEmoji(category, fetcher, signal),
     [fetcher]
@@ -76,11 +80,12 @@ export function useTopicEditorTools(
         ticket = owner;
         const assertOwner = () => assertWritableTicket(owner);
         assertOwner();
-        const transport = withDiagnosticFetcher(trace, reject401Fetcher);
+        const { fetcher, route } = linuxDoTransport(trace, privateMessage);
         const result = await request({
-          fetcher: write ? withRequestBeforeSend(transport, assertOwner) : withFetchGuard(transport, assertOwner),
+          fetcher: write ? withRequestBeforeSend(fetcher, assertOwner) : withFetchGuard(fetcher, assertOwner),
           userAgent: linuxDoUserAgent()
         });
+        if (!write) route?.assertCurrent();
         assertWritableTicket(owner, write);
         finishDiagnosticTrace(
           trace,
@@ -107,7 +112,8 @@ export function useTopicEditorTools(
     [
       actionSource,
       assertWritableTicket,
-      reject401Fetcher,
+      linuxDoTransport,
+      privateMessage,
       ownsActionVisit,
       ensureWritableSession,
       linuxDoUserAgent,

@@ -1,7 +1,6 @@
 import { categoryKey, topicKey } from './entityKeys';
 import type { Category, FeedResponse, FeedSourcePosition, Reply, Topic } from './models';
 import { shouldUpdateAccessRequirement } from './accessRequirements';
-import { sourceLabel } from './presentation';
 import { isTopicVisited, type TopicListItemStateIndex } from './topicListItemState';
 import { sortTopicsByTime } from './html';
 import { sha256Hex } from '@/domain/network/sha256';
@@ -74,100 +73,44 @@ export function createListOccurrenceCounter() {
   };
 }
 
-const forumTopicPath = /\/(?:topic|t)\//i;
+type CombineTopic = (current: Topic, incoming: Topic) => Topic;
 
-function duplicateExternalUrlKey(url: string) {
-  return forumTopicPath.test(url) ? '' : url.trim().toLowerCase();
+function mergeAccess(current: Topic, incoming: Topic) {
+  return shouldUpdateAccessRequirement(current.accessRequirement, incoming.accessRequirement)
+    ? { ...current, accessRequirement: incoming.accessRequirement }
+    : current;
 }
 
-// Use a fresh index for one projection. A null position marks a cross-site link
-// folded into another topic: later copies must not change that topic's access.
+// Every adapter supplies a site-owned permalink. Search can return several
+// distinct first-page hits for the same topic. Update only its first row.
 export class TopicMerge {
   readonly items: Topic[];
-  private readonly positions = new Map<Topic['source'], Map<string, number | null>>();
-  private links: string[] | Map<string, number>;
+  private readonly positions = new Map<string, number>();
 
   constructor(retained: readonly Topic[] = [], pages: readonly (readonly Topic[])[] = []) {
     this.items = [...retained];
-    this.links = retained.map((topic) => topic.url);
-    // Existing hits keep their positions, including multiple matches for a single topic.
     retained.forEach((topic, index) => {
-      const ids = this.idsFor(topic.source);
-      if (!ids.has(topic.id)) ids.set(topic.id, index);
+      const key = topicKey(topic);
+      if (!this.positions.has(key)) this.positions.set(key, index);
     });
-    for (const page of pages) this.extend(page);
+    for (const page of pages) this.append(page);
   }
 
-  // Defer URL normalization only while a synchronous projection contains one source.
-  private indexLinks() {
-    if (!Array.isArray(this.links)) return this.links;
-    const links = new Map<string, number>();
-    this.links.forEach((url, index) => {
-      const key = duplicateExternalUrlKey(url);
-      if (key) links.set(key, index);
-    });
-    this.links = links;
-    return links;
-  }
-
-  private idsFor(source: Topic['source']) {
-    let ids = this.positions.get(source);
-    if (!ids) {
-      ids = new Map();
-      this.positions.set(source, ids);
-    }
-    return ids;
-  }
-
-  append(page: readonly Topic[]) {
-    // Sources can change between calls. Compare new links against the original URL snapshots.
-    this.indexLinks();
-    this.extend(page);
-  }
-
-  private extend(page: readonly Topic[]) {
+  append(page: readonly Topic[], combine: CombineTopic = mergeAccess) {
     for (const topic of page) {
-      const ids = this.idsFor(topic.source);
-      const index = ids.get(topic.id);
-      if (index !== undefined) {
-        if (
-          index !== null &&
-          shouldUpdateAccessRequirement(this.items[index].accessRequirement, topic.accessRequirement)
-        ) {
-          this.items[index] = { ...this.items[index], accessRequirement: topic.accessRequirement };
-        }
-        continue;
+      const key = topicKey(topic);
+      const index = this.positions.get(key);
+      if (index !== undefined) this.items[index] = combine(this.items[index]!, topic);
+      else {
+        this.positions.set(key, this.items.length);
+        this.items.push(topic);
       }
-
-      if (this.positions.size === 1 && Array.isArray(this.links)) {
-        this.links.push(topic.url);
-      } else {
-        const links = this.indexLinks();
-        const url = duplicateExternalUrlKey(topic.url);
-        const linked = url ? links.get(url) : undefined;
-        if (linked !== undefined && this.items[linked].source !== topic.source) {
-          const existing = this.items[linked];
-          const labels = new Set(existing.duplicateSources).add(sourceLabel(topic.source));
-          this.items[linked] = { ...existing, duplicateSources: [...labels] };
-          ids.set(topic.id, null);
-          continue;
-        }
-        if (url) links.set(url, this.items.length);
-      }
-
-      ids.set(topic.id, this.items.length);
-      this.items.push(topic);
     }
   }
 
-  update(topic: Topic, combine: (current: Topic, incoming: Topic) => Topic) {
-    const index = this.positions.get(topic.source)?.get(topic.id);
-    if (index == null) return false;
-    const current = this.items[index];
-    const next = combine(current, topic);
-    if (current === next) return false;
-    this.items[index] = next;
-    return true;
+  update(topic: Topic, combine: CombineTopic) {
+    const index = this.positions.get(topicKey(topic));
+    if (index !== undefined) this.items[index] = combine(this.items[index]!, topic);
   }
 }
 
@@ -212,8 +155,10 @@ export function createUniquePageProjection<Item>(key: (item: Item) => number | s
   };
 }
 
-export function mergeTopics(current: readonly Topic[], incoming: readonly Topic[]) {
-  return new TopicMerge(current, [incoming]).items;
+export function mergeTopics(current: readonly Topic[], incoming: readonly Topic[], combine?: CombineTopic) {
+  const merged = new TopicMerge(current);
+  merged.append(incoming, combine);
+  return merged.items;
 }
 
 export function sortFeedTopicsByTime(items: Topic[]) {

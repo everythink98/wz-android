@@ -1043,11 +1043,8 @@ describe('background notification digest', () => {
 
     expect(commitsBeforeNativeAck).toBe(0);
     expect(record).toHaveBeenCalledTimes(1);
-    expect(record.mock.calls[0]?.[4]).toEqual({
-      expectedNewIds: ['new'],
-      previousIdentifier: undefined,
-      notificationIdentifier: 'wz-message-nodeseek-nodeseek%3A7-a'
-    });
+    expect(record.mock.calls[0]?.[2].newIds).toEqual(['new']);
+    expect(record.mock.calls[0]?.[4]).toBe('wz-message-nodeseek-nodeseek%3A7-a');
     expect(state.sources.nodeseek).toMatchObject({
       deliveredIds: ['new', 'old'],
       notificationIdentifier: 'wz-message-nodeseek-nodeseek%3A7-a'
@@ -1279,7 +1276,7 @@ describe('background notification digest', () => {
         record: async (...args) => {
           const recorded = await atomicRecord(...args);
           const delivery = args[4];
-          if (recorded.committed && delivery) commitOrder.push('store:' + delivery.notificationIdentifier);
+          if (recorded.committed && delivery) commitOrder.push('store:' + delivery);
           return recorded;
         },
         presentDigest,

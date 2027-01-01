@@ -5,7 +5,7 @@ import { useMappingHelper } from '@shopify/flash-list';
 import { CheckCircle, CheckSquare, Circle, Square } from 'lucide-react-native';
 import type { Source, TopicPoll } from '@/domain/forum/models';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
-import { pollParticipationLabel, pollTotalVotes } from '@/domain/forum/topicPollDisplay';
+import { pollSelectionBaseline, pollParticipationLabel, pollTotalVotes } from '@/domain/forum/topicPollDisplay';
 import { type ReaderTheme } from '@/ui/theme/tokens';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import type { TopicActionDecisionFor } from '../actions/topicActionDecision';
@@ -16,18 +16,6 @@ function topicPollKey(poll: TopicPoll, index: number) {
 
 export type TopicPollSelections = Record<string, { baseline: string; choices: string[] }>;
 export type TogglePollSelection = (key: string, poll: TopicPoll, optionId: string | null) => void;
-
-export function pollSelectionBaseline(poll: TopicPoll) {
-  return JSON.stringify([
-    poll.title,
-    poll.closed,
-    poll.voted,
-    poll.multiple,
-    poll.min,
-    poll.max,
-    poll.options.map((option) => [option.id, option.label, Boolean(option.selected)])
-  ]);
-}
 
 function selectedPollOptions(poll: TopicPoll, selection?: TopicPollSelections[string]) {
   if (selection && !poll.closed && !poll.voted && selection.baseline === pollSelectionBaseline(poll))

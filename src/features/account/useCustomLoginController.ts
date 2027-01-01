@@ -34,7 +34,6 @@ import {
 } from './customLoginScripts';
 import { hasLinuxDoInitializationCookies } from './linuxDoLoginInitialization';
 import type { CredentialSummaries } from '@/platform/storage/credentialVault';
-import { markAccountSessionHandoffPending } from '@/platform/storage/accountSessionStore';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import type { AuthSurfacePreparation } from '@/domain/session/authSurfacePreparation';
 
@@ -171,6 +170,7 @@ type UseCustomLoginControllerOptions = LoginCheckActions &
     nativeFillPendingSite: CredentialSite | null;
     onLinuxDoWebViewMountChange: (mounted: boolean) => void;
     prepareAuthSurfaceOpen: (surface: `${SessionSite}-login`) => void;
+    prepareAccountChoice: (site: SessionSite) => Promise<void>;
     readAccountSessionSnapshot: (site: SessionSite) => AccountSessionSnapshot;
     webViewBlockMessage: string;
   };
@@ -265,7 +265,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           if (!lifetime.aborted && login.current === preparing) commitState(step);
         };
         commitState(preparing);
-        void markAccountSessionHandoffPending(next.site, 'choice').then(
+        void optionsRef.current.prepareAccountChoice(next.site).then(
           () => resume(next),
           () => resume({ ...preparing, preparationError: '登录会话保存失败，请关闭后重试' })
         );
@@ -274,7 +274,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       commitState(next);
       return next;
     },
-    [commitState, login]
+    [commitState, login, optionsRef]
   );
 
   const reportLinuxDoUnmounted = useCallback(() => {

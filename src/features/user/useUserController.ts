@@ -77,6 +77,7 @@ function useActivity<T>(
     profile: UserDetails | undefined;
     plan: ForumReadPlan;
     current: () => boolean;
+    matchingProfile: () => UserDetails | undefined;
   },
   lane: UserActivityTab,
   read: (...args: Parameters<UserReadGateway['getUserTopics']>) => Promise<UserActivityPage<T>>,
@@ -84,15 +85,8 @@ function useActivity<T>(
 ) {
   const { profile, active, plan } = owner;
   const client = useQueryClient();
-  const queryKey = userQueryKeys.lane(owner.key, lane);
-  // A count refresh changes pagination, but only a change of owner retires the read.
-  const matchingProfile = () => {
-    if (!profile) return;
-    const latest = client.getQueryData<UserDetails>(owner.key);
-    if (latest?.id !== profile.id || (profile.linuxDoUserId != null && latest.linuxDoUserId !== profile.linuxDoUserId))
-      return;
-    return latest;
-  };
+  const queryKey = userQueryKeys.lane(owner.key, lane, profile?.linuxDoUserId);
+  const { matchingProfile } = owner;
   const currentProfile = () => (owner.current() ? matchingProfile() : undefined);
   const readPage = (user: UserDetails, cursor: Cursor, signal: AbortSignal) =>
     read({ source: plan.source, profile: user, cursor, signal }, { plan });
@@ -195,7 +189,15 @@ export function useUserController(options: Options) {
   const primary = resolving ? resolution : profile;
   const profileError = primary.error ? sourceErrorFromUnknown(source, primary.error) : null;
   const denied = blocked ?? yaohuoReadBlock(plan, profileError);
+  const uid = profile.data?.linuxDoUserId;
+  // Both lanes, their cursors and verification follow the published identity.
+  // Counts may change without retiring an outstanding read.
+  const matchingProfile = () => {
+    const latest = client.getQueryData<UserDetails>(key);
+    if (latest && latest.id === profile.data?.id && latest.linuxDoUserId === uid) return latest;
+  };
   const access = {
+    matchingProfile,
     key,
     active,
     profile: denied ? undefined : profile.data,
@@ -217,7 +219,7 @@ export function useUserController(options: Options) {
   const restricted = denied ?? yaohuoReadBlock(plan, topics.view.error, replies.view.error);
   const userError = restricted ?? profileError;
   // 首次访问允许两栏各自到达。手动刷新以完整快照为提交单位，失败只公布出错的部分。
-  const refreshKey = userQueryKeys.refresh(key, owner);
+  const refreshKey = userQueryKeys.refresh(key, owner, uid);
   const staging = {
     queryKey: refreshKey,
     queryFn: async ({ signal }: { signal: AbortSignal }): Promise<UserRefresh> => {
@@ -258,17 +260,20 @@ export function useUserController(options: Options) {
       }
       const entry = getQueryEntry<UserRefresh>(client, staging.queryKey);
       if (!entry || entry.state.fetchStatus !== 'idle') return 'stale';
-      await client.fetchQuery({ ...staging, staleTime: 0 });
+      const fresh = await client.fetchQuery({ ...staging, staleTime: 0 });
       if (!current() || getQueryEntry(client, staging.queryKey) !== entry) return 'stale';
       const revision = entry.state.dataUpdateCount;
-      await Promise.all(
-        [topics, replies].map(({ task }) => client.cancelQueries({ queryKey: task.queryKey, exact: true }))
-      );
+      const lanes = (['topics', 'replies'] as const).map((lane) => ({
+        lane,
+        queryKey: userQueryKeys.lane(key, lane, fresh.profile.linuxDoUserId)
+      }));
+      await Promise.all(lanes.map(({ queryKey }) => client.cancelQueries({ queryKey, exact: true })));
       // 已确认的删除会修正暂存页。等旧分页停止后再读取这次刷新仍有效的内容。
       const { data: next, dataUpdateCount, fetchStatus, status } = entry.state;
       if (
         !current() ||
         getQueryEntry(client, staging.queryKey) !== entry ||
+        !matchingProfile() ||
         dataUpdateCount !== revision ||
         fetchStatus !== 'idle' ||
         status !== 'success' ||
@@ -277,8 +282,8 @@ export function useUserController(options: Options) {
         return 'stale';
       notifyManager.batch(() => {
         client.setQueryData(key, next.profile);
-        client.setQueryData(topics.task.queryKey, { pages: [next.topics], pageParams: [null] });
-        client.setQueryData(replies.task.queryKey, { pages: [next.replies], pageParams: [null] });
+        for (const { lane, queryKey } of lanes)
+          client.setQueryData(queryKey, { pages: [next[lane]], pageParams: [null] });
       });
       return 'completed';
     } catch (error) {

@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import {
   chatDeliveryStateSchema,
   decideChatDelivery,
+  planChatDelivery,
   prepareChatDelivery,
   type ChatDeliveryState,
   type ChatHistoryMessage
@@ -171,16 +172,17 @@ it('isolates new targets between decisions and reuses pending targets for confir
     tails: new Map(),
     confirmations: new Map()
   });
-  const first = decideChatDelivery(previous, scan, new Set());
-  expect(first.rows.map(({ id }) => id)).toEqual(['chat-message:101']);
+  const first = planChatDelivery(previous, scan, new Set());
+  const decision = first.finish();
+  expect(decision.rows.map(({ id }) => id)).toEqual(['chat-message:101']);
   expect(first.toConfirm[0]).toBe(first.work[1]!.target);
-  const retry = decideChatDelivery({ ...previous, pending: first.work }, scan, new Set());
-  expect(retry.work).toEqual([]);
+  const retry = planChatDelivery({ ...previous, pending: first.work }, scan, new Set());
+  expect(retry.work).toEqual(first.work);
   expect(retry.toConfirm[0]).toBe(first.toConfirm[0]);
 
   first.work[0]!.target.messageId = 999;
   first.toConfirm[0]!.messageId = 998;
-  const repeated = decideChatDelivery(previous, scan, new Set());
-  expect(repeated.rows).toEqual(first.rows);
+  const repeated = planChatDelivery(previous, scan, new Set());
+  expect(repeated.finish().rows).toEqual(decision.rows);
   expect(repeated.toConfirm.map(({ messageId }) => messageId)).toEqual([102]);
 });

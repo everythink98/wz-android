@@ -1,5 +1,9 @@
 module.exports = {
   preset: 'jest-expo/android',
+  maxWorkers: '65%',
+  workerIdleMemoryLimit: '1GB',
+  randomize: true,
+  showSeed: true,
   resolver: require.resolve('react-native-reanimated/jest/resolver'),
   transformIgnorePatterns: require('jest-expo/jest-preset').transformIgnorePatterns.map((pattern) =>
     pattern.replace('/node_modules/(?!', '/node_modules/(?!@shopify/flash-list|entities|')

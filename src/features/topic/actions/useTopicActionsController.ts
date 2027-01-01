@@ -378,7 +378,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     }
   }, [decisionForRef]);
 
-  const { runLinuxDoRequest, runNodeSeekRequest, runYaohuoRequest, materializeNodeSeekPolls, linuxDoFetcher } =
+  const { runLinuxDoRequest, runNodeSeekRequest, runYaohuoRequest, materializeNodeSeekPolls, linuxDoTransport } =
     useTopicSiteRequests(
       { getNodeSeekUserAgent, getReadRouteSignal, linuxDoUserAgent, openLogin, notify },
       { assertWritableTicket, currentWritableTicket, reject401Fetcher, assertReplyNotEnded }
@@ -426,7 +426,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       isRouteFocused,
       ensureNodeImageApiKey,
       fetcher,
-      linuxDoFetcher,
+      linuxDoTransport,
       assertWritableTicket,
       runLinuxDoRequest
     },
@@ -470,7 +470,8 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       reject401Fetcher,
       ownsActionVisit,
       reportAccountError,
-      actionTopic
+      actionTopic,
+      linuxDoTransport
     },
     {
       getSignal: actionDialogSignal,
@@ -626,6 +627,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     actionVisit,
     ownsActionVisit,
     decisionFor,
+    linuxDoTransport,
     materializeNodeSeekPolls
   });
   const { votePoll, lockNodeSeekPoll } = useTopicPollActions({

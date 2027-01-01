@@ -140,6 +140,13 @@ describe('topic action controller helpers', () => {
     const otherPoll = { id: '3200', title: 'Other window', voted: true, options: [] };
     const [other] = update([{ ...reply, polls: [otherPoll] }]);
     expect(other.polls).toEqual(ids.includes('3200') ? [otherPoll] : []);
+    expect(other.preparedContent).toBe(updated.preparedContent);
+    const otherPlan = requirePreparedForumContent(other.preparedContent, other.contentHtml, {
+      polls: other.polls,
+      role: 'reply',
+      source: 'nodeseek'
+    });
+    expect(otherPlan.rows.filter((row) => row.type === 'poll').map((row) => row.poll)).toEqual(other.polls);
     const plan = requirePreparedForumContent(updated.preparedContent, updated.contentHtml, {
       polls: updated.polls,
       role: 'reply',
@@ -149,6 +156,26 @@ describe('topic action controller helpers', () => {
     expect(plan.rows.filter((row) => row.type === 'poll').map((row) => row.poll.id)).toEqual(ids);
     if (ids.length) {
       expect(plan.rows.map((row) => row.type)).toEqual(['richText', 'poll', 'richText']);
+    }
+  });
+
+  it('binds differently ordered polls to each edited reply without carrying votes across windows', () => {
+    const update = createEditedReplyUpdater(
+      { commentId: 9, contentMarkdown: 'nsapp://vote?id=11\n\nnsapp://vote?id=12' },
+      'nodeseek'
+    );
+    const reply = { commentId: 9, author: 'alice', createdAt: '', contentHtml: '' };
+    for (const order of [['11', '12'], ['12', '11'], ['12']]) {
+      const polls = order.map((id, i) => ({ id, voted: i === 1, options: [] }));
+      const [saved] = update([{ ...reply, polls }]);
+      const content = requirePreparedForumContent(saved.preparedContent, saved.contentHtml, {
+        source: 'nodeseek',
+        role: 'reply',
+        polls: saved.polls
+      });
+      expect(content.rows.filter((row) => row.type === 'poll').map((row) => row.poll)).toEqual(
+        [...polls].sort((a, b) => a.id.localeCompare(b.id))
+      );
     }
   });
 

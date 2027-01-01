@@ -18,16 +18,14 @@ import {
   normalizeNotificationState,
   notificationWorkerStore,
   recordBackgroundFailure,
-  type NotificationDeliveryCommit,
   readNotificationDeliveryScope,
-  recordNotificationDelivery,
   recordNotificationSnapshot,
   rememberChatDeliveryWork,
   resetNotificationSourceIdentity,
   setGlobalNotificationIntent,
   setSourceNotificationIntent
 } from './notificationStore';
-import { saveNotificationState } from '../../../tests/helpers/notificationState';
+import { saveNotificationState, recordScan, planScan } from '../../../tests/helpers/notificationState';
 import {
   prepareChatDelivery,
   type ChatDeliveryState,
@@ -47,9 +45,9 @@ it('isolates background status across disable, account replacement and stale com
   await setGlobalNotificationIntent(true);
   const first = await resetNotificationSourceIdentity(source, 'nodeseek:7');
   const scope = readNotificationDeliveryScope(first, source)!;
-  await recordNotificationDelivery(source, scope, [], { lastSuccessAt: firstScanAt, flow: 'background' });
+  await recordScan(source, scope, [], { lastSuccessAt: firstScanAt, flow: 'background' });
   await recordBackgroundFailure(source, scope, 'network');
-  await recordNotificationDelivery(source, scope, [], { lastSuccessAt: nextScanAt, flow: 'foreground' });
+  await recordScan(source, scope, [], { lastSuccessAt: nextScanAt, flow: 'foreground' });
   expect((await loadNotificationState()).sources.nodeseek.backgroundCheck).toMatchObject({
     outcome: 'network',
     lastSuccessAt: firstScanAt
@@ -60,19 +58,15 @@ it('isolates background status across disable, account replacement and stale com
   const enabled = await setSourceNotificationIntent(source, true);
   expect(enabled.sources.nodeseek.backgroundCheck).toBeUndefined();
   const current = readNotificationDeliveryScope(enabled, source)!;
-  await recordNotificationDelivery(source, current, [], { lastSuccessAt: nextScanAt, flow: 'background' });
+  await recordScan(source, current, [], { lastSuccessAt: nextScanAt, flow: 'background' });
   await resetNotificationSourceIdentity(source, 'nodeseek:8');
   await resetNotificationSourceIdentity(source, 'nodeseek:7');
   const stale = await recordBackgroundFailure(source, current, 'network');
   expect(stale.sources.nodeseek.backgroundCheck).toBeUndefined();
 });
 
-function commitNodeSeek(lastSuccessAt: string, scannedIds: string[], delivery: NotificationDeliveryCommit) {
-  return recordNotificationDelivery('nodeseek', legacyNodeSeekScope, scannedIds, { lastSuccessAt }, delivery);
-}
-
-function stagedDigest(previousIdentifier?: string) {
-  return { expectedNewIds: ['new'], previousIdentifier, notificationIdentifier: 'staged-id' };
+function commitNodeSeek(lastSuccessAt: string, scannedIds: string[], identifier: string) {
+  return recordScan('nodeseek', legacyNodeSeekScope, scannedIds, { lastSuccessAt }, identifier);
 }
 
 function storedNodeSeekDelivery(notificationIdentifier?: string) {
@@ -130,7 +124,7 @@ describe('chat delivery persistence', () => {
     { title: 'older timestamp with a higher ID', id: 91, order: [91], createdAtMs: time - 1000, outcome: 'absorb' }
   ])('uses scoped chronology with $title', ({ id, order, createdAtMs, outcome }) => {
     const chatId = 'chat-message:' + id;
-    const result = advanceNotificationDelivery({ ...baseline, chat: ready }, scope.identityKey, [], {
+    const result = planScan({ ...baseline, chat: ready }, scope.identityKey, [], {
       chat: {
         window: { kind: 'complete' },
         directory,
@@ -175,15 +169,15 @@ describe('chat delivery persistence', () => {
       confirmations
     });
 
-    expect(advanceNotificationDelivery(previous, scope.identityKey, [], { chat }).newIds).toEqual(['chat-message:92']);
+    expect(planScan(previous, scope.identityKey, [], { chat }).newIds).toEqual(['chat-message:92']);
     confirmations.set(91, { status: 'confirmed', order: [90, 91] });
-    expect(advanceNotificationDelivery(previous, scope.identityKey, [], { chat }).newIds).toEqual(['chat-message:92']);
+    expect(planScan(previous, scope.identityKey, [], { chat }).newIds).toEqual(['chat-message:92']);
     confirmations.set(91, { status: 'confirmed', createdAtMs: time, order: [90, 91] });
-    const confirmed = advanceNotificationDelivery(previous, scope.identityKey, [], { chat });
+    const confirmed = planScan(previous, scope.identityKey, [], { chat });
     // The currently observed channel precedes an older, absent thread.
     expect(confirmed.newIds).toEqual(['chat-message:92', 'chat-message:91']);
-    expect(advanceNotificationDelivery(confirmed.state, scope.identityKey, [], { chat }).newIds).toEqual([]);
-    const switched = advanceNotificationDelivery(previous, 'linuxdo:bob', ['bob-only'], { chat });
+    expect(planScan(confirmed.state, scope.identityKey, [], { chat }).newIds).toEqual([]);
+    const switched = planScan(previous, 'linuxdo:bob', ['bob-only'], { chat });
     expect(switched.newIds).toEqual([]);
     expect(switched.state.deliveredIds).toEqual(['bob-only', 'chat-message:92']);
     expect(switched.state.chat?.pending).toEqual([]);
@@ -227,7 +221,7 @@ describe('chat delivery persistence', () => {
     expect(raw).not.toMatch(/private body|secret/);
     const checkpoint = (await loadNotificationState()).sources[source];
     expect(checkpoint).toEqual({ ...baseline, chat: { ...ready, pending: [work] } });
-    const result = await recordNotificationDelivery(
+    const result = await recordScan(
       source,
       scope,
       ['new'],
@@ -245,7 +239,7 @@ describe('chat delivery persistence', () => {
           confirmations: new Map([[102, { status: 'skip' }]])
         }
       },
-      { expectedNewIds: ['new'], previousIdentifier: undefined, notificationIdentifier: 'staged' }
+      'staged'
     );
 
     expect(result).toMatchObject({ committed: true, newIds: ['new'] });
@@ -411,7 +405,7 @@ describe('notification delivery state', () => {
     await saveNotificationState(state);
     const writes = vi.mocked(AsyncStorage.setItem);
     writes.mockClear();
-    const repeat = (at: string) => recordNotificationDelivery('nodeseek', scope, ['a', 'b'], { lastSuccessAt: at });
+    const repeat = (at: string) => recordScan('nodeseek', scope, ['a', 'b'], { lastSuccessAt: at });
     const [delivery] = await Promise.all([
       repeat(lastSuccessAt),
       recordNotificationSnapshot('nodeseek', scope.identityKey, 2, lastSuccessAt)
@@ -422,7 +416,7 @@ describe('notification delivery state', () => {
     await Promise.all([repeat(later), repeat(later)]);
     expect((await loadNotificationState()).sources.nodeseek.lastSuccessAt).toBe(later);
     expect(writes).toHaveBeenCalledTimes(1);
-    await recordNotificationDelivery('nodeseek', scope, ['b', 'a'], { lastSuccessAt: later });
+    await recordScan('nodeseek', scope, ['b', 'a'], { lastSuccessAt: later });
     expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['b', 'a']);
     expect(writes).toHaveBeenCalledTimes(2);
     await recordNotificationSnapshot('nodeseek', scope.identityKey, 3, later);
@@ -610,7 +604,7 @@ describe('notification delivery state', () => {
       const state = storedNodeSeekDelivery('old-id');
       state.hasOptedIn = true;
       await saveNotificationState(state);
-      const delivered = await commitNodeSeek('2026-11-20T00:00:00Z', ['new'], stagedDigest('old-id'));
+      const delivered = await commitNodeSeek('2026-11-20T00:00:00Z', ['new'], 'staged-id');
       expect(delivered.committed).toBe(true);
       const setEnabled =
         scope === 'global'
@@ -637,29 +631,21 @@ describe('notification delivery state', () => {
     state.hasOptedIn = true;
     await saveNotificationState(state);
     const fields = { lastSuccessAt: '2026-11-20T00:00:00Z' };
-    const old = await recordNotificationDelivery('nodeseek', legacyNodeSeekScope, ['old-scan'], fields, {
-      expectedNewIds: ['old-scan'],
-      previousIdentifier: 'previous-id',
-      notificationIdentifier: 'same-slot'
-    });
+    const old = await recordScan('nodeseek', legacyNodeSeekScope, ['old-scan'], fields, 'same-slot');
     expect(old.committed).toBe(true);
     await setSourceNotificationIntent('nodeseek', false);
     const reenabled = await setSourceNotificationIntent('nodeseek', true);
     const currentScope = readNotificationDeliveryScope(reenabled, 'nodeseek')!;
-    expect(await recordNotificationDelivery('nodeseek', legacyNodeSeekScope, ['old-scan'], fields)).toMatchObject({
+    expect(await recordScan('nodeseek', legacyNodeSeekScope, ['old-scan'], fields)).toMatchObject({
       committed: false
     });
-    expect(await recordNotificationDelivery('nodeseek', currentScope, ['new-baseline'], fields)).toMatchObject({
+    expect(await recordScan('nodeseek', currentScope, ['new-baseline'], fields)).toMatchObject({
       committed: true,
       newIds: []
     });
-    expect(
-      await recordNotificationDelivery('nodeseek', legacyNodeSeekScope, ['old-scan'], fields, {
-        expectedNewIds: ['old-scan'],
-        previousIdentifier: 'same-slot',
-        notificationIdentifier: 'stale-id'
-      })
-    ).toMatchObject({ committed: false });
+    expect(await recordScan('nodeseek', legacyNodeSeekScope, ['old-scan'], fields, 'stale-id')).toMatchObject({
+      committed: false
+    });
     await old.rollback();
     expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
       baselineReady: true,
@@ -693,12 +679,12 @@ describe('notification delivery state', () => {
     state.sources.nodeseek.backgroundCheck = { at: firstScanAt, outcome: 'network' };
     await saveNotificationState(state);
 
-    const committed = await recordNotificationDelivery(
+    const committed = await recordScan(
       'nodeseek',
       legacyNodeSeekScope,
       ['new'],
       { lastSuccessAt: nextScanAt, flow: 'background' },
-      stagedDigest('old-id')
+      'staged-id'
     );
 
     expect(committed.committed).toBe(true);
@@ -717,36 +703,42 @@ describe('notification delivery state', () => {
   });
 
   it.each(['expected ids', 'previous identifier'] as const)(
-    'returns computed ids without compensation when the %s do not match',
+    'declines stale progress without compensation after a concurrent change to %s',
     async (mismatch) => {
       const state = storedNodeSeekDelivery('old-id');
       await saveNotificationState(state);
 
-      const declined = await commitNodeSeek(nextScanAt, ['new', 'old'], {
-        expectedNewIds: mismatch === 'expected ids' ? ['other'] : ['new'],
-        previousIdentifier: mismatch === 'previous identifier' ? 'other-id' : 'old-id',
-        notificationIdentifier: 'staged-id'
-      });
+      const plan = advanceNotificationDelivery(state.sources.nodeseek, legacyNodeSeekScope.identityKey, ['new', 'old']);
+      if (mismatch === 'expected ids') state.sources.nodeseek.deliveredIds = ['other', 'old'];
+      else state.sources.nodeseek.notificationIdentifier = 'other-id';
+      const changed = await saveNotificationState(state);
+      const declined = await notificationWorkerStore.record(
+        'nodeseek',
+        legacyNodeSeekScope,
+        plan,
+        { lastSuccessAt: nextScanAt },
+        'staged-id'
+      );
       const reads = vi.mocked(AsyncStorage.getItem).mock.calls.length;
       const writes = vi.mocked(AsyncStorage.setItem).mock.calls.length;
 
-      expect(declined.newIds).toEqual(['new']);
+      expect(declined.newIds).toEqual([]);
       expect(declined.committed).toBe(false);
-      expect(declined.state).toEqual(state);
+      expect(declined.state).toEqual(changed);
       expect(await declined.rollback()).toBe(declined.state);
       expect(AsyncStorage.getItem).toHaveBeenCalledTimes(reads);
       expect(AsyncStorage.setItem).toHaveBeenCalledTimes(writes);
-      expect(await loadNotificationState()).toEqual(state);
+      expect(await loadNotificationState()).toEqual(changed);
     }
   );
 
   it('keeps the latest delivery when a stale receipt outlives an A to B to A slot rotation', async () => {
     await saveNotificationState(storedNodeSeekDelivery());
-    const stage = (id: string, previousIdentifier: string | undefined, notificationIdentifier: string) =>
-      commitNodeSeek(nextScanAt, [id], { expectedNewIds: [id], previousIdentifier, notificationIdentifier });
-    const first = await stage('one', undefined, 'a');
-    const second = await stage('two', 'a', 'b');
-    const latest = await stage('three', 'b', 'a');
+    const stage = (id: string, notificationIdentifier: string) =>
+      commitNodeSeek(nextScanAt, [id], notificationIdentifier);
+    const first = await stage('one', 'a');
+    const second = await stage('two', 'b');
+    const latest = await stage('three', 'a');
     expect([first.committed, second.committed, latest.committed]).toEqual([true, true, true]);
     await first.rollback();
     expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
@@ -762,17 +754,17 @@ describe('notification delivery state', () => {
 
   it('keeps a rollback valid when another account on the same source commits', async () => {
     await saveNotificationState(storedNodeSeekDelivery());
-    const first = await commitNodeSeek(firstScanAt, ['new'], stagedDigest());
+    const first = await commitNodeSeek(firstScanAt, ['new'], 'staged-id');
 
     const other = storedNodeSeekDelivery();
     other.sources.nodeseek.identityKey = 'nodeseek:8';
     await saveNotificationState(other);
-    const second = await recordNotificationDelivery(
+    const second = await recordScan(
       'nodeseek',
       { identityKey: 'nodeseek:8', deliveryGeneration: 0 },
       ['new'],
       { lastSuccessAt: firstScanAt },
-      stagedDigest()
+      'staged-id'
     );
     expect([first.committed, second.committed]).toEqual([true, true]);
     await first.rollback();
@@ -788,7 +780,7 @@ describe('notification delivery state', () => {
     await saveNotificationState(state);
     const failure = new Error('storage unavailable');
     vi.mocked(AsyncStorage.setItem).mockRejectedValueOnce(failure);
-    const record = () => commitNodeSeek(firstScanAt, ['new'], stagedDigest());
+    const record = () => commitNodeSeek(firstScanAt, ['new'], 'staged-id');
 
     await expect(record()).rejects.toBe(failure);
     expect(await loadNotificationState()).toEqual(state);
@@ -802,7 +794,7 @@ describe('notification delivery state', () => {
     state.sources.nodeseek.deliveredIds = previousIds;
     await saveNotificationState(state);
 
-    const receipt = await commitNodeSeek(nextScanAt, ['new', ...previousIds], stagedDigest('old-id'));
+    const receipt = await commitNodeSeek(nextScanAt, ['new', ...previousIds], 'staged-id');
     expect(receipt.committed).toBe(true);
     expect(JSON.parse(storage.get(NOTIFICATION_STORAGE_KEY)!).sources.nodeseek.deliveredIds).toEqual([
       'new',

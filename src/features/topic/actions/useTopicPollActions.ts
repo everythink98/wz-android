@@ -1,3 +1,4 @@
+import { pollSelectionBaseline } from '@/domain/forum/topicPollDisplay';
 import { replyKey } from '@/domain/forum/feed';
 import type { TopicDetail, TopicPoll } from '@/domain/forum/models';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
@@ -54,11 +55,16 @@ function checkTarget(tools: Tools, ticket: WritableSessionTicket, attempt: Attem
   const view = currentViewRef.current;
   const window = queryClient.getQueryData<ReplyWindow>(repliesKey);
   const opening = queryClient.getQueryData<TopicDetail>(detailKey);
-  const locate = (polls?: TopicPoll[]) => polls?.find((p) => p.id === poll.id);
+  const discourse = actionTopic.source === 'linuxdo';
+  const locate = (polls?: TopicPoll[]) =>
+    polls?.find((p) => (discourse ? topicPollVoteActionKey(actionTopic, p) === attempt.key : p.id === poll.id));
+  const inReply = replyId || (discourse && !locate(view.topicDetail?.polls));
   const findReply = (items: typeof view.topicReplies) =>
-    locate(items.find((reply) => replyKey(reply) === replyId)?.polls);
-  const visible = replyId ? findReply(view.topicReplies) : locate(view.topicDetail?.polls);
-  const cached = replyId
+    locate(
+      items.find((reply) => (replyId ? replyKey(reply) === replyId : String(reply.commentId) === poll.postId))?.polls
+    );
+  const visible = inReply ? findReply(view.topicReplies) : locate(view.topicDetail?.polls);
+  const cached = inReply
     ? window
       ? findReply(mergedReplyPages(window))
       : visible
@@ -67,6 +73,7 @@ function checkTarget(tools: Tools, ticket: WritableSessionTicket, attempt: Attem
       : visible;
   function valid(current?: TopicPoll) {
     if (!current || current.closed || current.readonly) return false;
+    if (discourse) return !current.voted && pollSelectionBaseline(current) === pollSelectionBaseline(poll);
     return lock
       ? !!current.ownerId && current.ownerId === poll.ownerId && ticket.identityKey === 'nodeseek:' + current.ownerId
       : nodeSeekVoteMatches(poll, current, optionIds);
@@ -191,9 +198,7 @@ async function voteInPost(
         { type: 'vote', postId, pollName, pollId, optionIds },
         trace,
         ticket,
-        {
-          delivery
-        }
+        { delivery, beforeSend: () => checkTarget(tools, ticket, attempt) }
       );
       confirmedPoll = receipt.poll;
     }

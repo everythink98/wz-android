@@ -46,8 +46,7 @@ import {
   type recordNotificationDelivery,
   type NotificationDeliveryScope,
   type NotificationDeliveryScanFields,
-  type NotificationContentDisableGuard,
-  type NotificationDeliveryCommit
+  type NotificationContentDisableGuard
 } from './notificationStore';
 
 const nodeSeekFullCheckIntervalMs = 30 * 60_000;
@@ -319,7 +318,7 @@ async function collectChat<A extends NotificationWorkerAccess>(
   };
   if (!canObserveChat(previous.chat, window)) {
     partial('unconfirmed');
-    return { window, notifications, directory: undefined, channels, tails, confirmations, incomplete };
+    return { incomplete };
   }
   const directory =
     snapshot?.deliveryChatDirectory ??
@@ -373,7 +372,7 @@ async function collectChat<A extends NotificationWorkerAccess>(
   const decision = plan.finish();
   if (notifications.some((item) => item.chatNotification && !item.chatMessageId)) partial('invalid_response');
   else if (decision.overflow) partial('unconfirmed');
-  return { ...observed, incomplete, prepared: { progress, decision } };
+  return { incomplete, progress, decision };
 }
 
 type LedgerChange = { staged?: string; receipt?: { rollback(): Promise<unknown> } };
@@ -383,15 +382,14 @@ async function replaceDigest<A extends NotificationWorkerAccess>(
   { site, scope, trace, deadline, assertCurrent }: DeliveryRun<A>,
   rows: NotificationDeliveryRow[],
   fields: NotificationDeliveryScanFields,
-  previous: SourceState,
+  plan: ReturnType<typeof advanceNotificationDelivery>,
   validateCommit: () => Promise<unknown>
 ) {
   const { system, store } = deps;
-  const ids = rows.map((row) => row.id);
-  const { newIds, chatRows } = advanceNotificationDelivery(previous, scope.identityKey, ids, fields);
+  const { newIds, chatRows } = plan;
   const candidates = new Set(newIds);
   const digestRows = [...rows, ...chatRows].filter((row) => candidates.has(row.id));
-  const previousIdentifier = previous.notificationIdentifier;
+  const previousIdentifier = plan.state.notificationIdentifier;
   const change: LedgerChange = {};
   const stage = async <T>(
     phase: 'apply' | 'persist' | 'rollback',
@@ -408,23 +406,21 @@ async function replaceDigest<A extends NotificationWorkerAccess>(
     }
   };
   try {
-    let delivery: NotificationDeliveryCommit | undefined;
     if (digestRows.length) {
       const [, a, b] = notificationIdentifiersForIdentity(site, scope.identityKey);
       const next = (a === previousIdentifier ? b : a)!;
       change.staged = next;
       const digest = buildSourceNotificationDigest(site, digestRows);
       change.staged = await stage('apply', 'present', () => system.presentDigest(site, digest, next, assertCurrent));
-      delivery = { expectedNewIds: newIds, previousIdentifier, notificationIdentifier: change.staged };
     }
     await assertCurrent();
     const receipt = await stage('persist', 'persisted', () =>
-      store.record(site, scope, ids, fields, delivery, delivery ? undefined : validateCommit)
+      store.record(site, scope, plan, fields, change.staged, change.staged ? undefined : validateCommit)
     );
     if (!receipt.committed) throw new Retired();
     change.receipt = receipt;
     await assertCurrent();
-    if (delivery && previousIdentifier && previousIdentifier !== change.staged)
+    if (change.staged && previousIdentifier && previousIdentifier !== change.staged)
       await stage('apply', 'dismiss-previous', () => system.dismissDigest(previousIdentifier));
     return receipt.newIds.length;
   } catch (error) {
@@ -499,11 +495,18 @@ async function deliver<A extends NotificationWorkerAccess>(
     lastSuccessAt: new Date().toISOString(),
     flow: deps.flow ?? 'background',
     nodeSeekCountOnly: inbox.nodeSeekCountOnly,
-    chat
+    incomplete: chat?.incomplete
   };
   const current = await deadline.before(validate());
+  const plan = advanceNotificationDelivery(
+    current,
+    identityKey,
+    inbox.ordinary.map((row) => row.id),
+    chat?.decision
+  );
   if (!(await deadline.before(system.permissionGranted()))) throw new Retired();
-  return replaceDigest(deps, run, inbox.ordinary, fields, current, validate);
+  if (chat?.progress && chat.progress !== plan.progress) throw new Retired();
+  return replaceDigest(deps, run, inbox.ordinary, fields, plan, validate);
 }
 
 // A timed-out worker still owns its account until Android and storage settle.

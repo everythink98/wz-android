@@ -397,6 +397,54 @@ it.each([
   expect(read().readingEntry.location).toBeUndefined();
 });
 
+it.each([false, true])(
+  '[TOPIC-03] continues a pending public link ahead of resume when the same account is confirmed (placeholder=%s)',
+  async (placeholder) => {
+    const stream = replyStream(86);
+    const loading = Promise.withResolvers<void>();
+    let attempts = 0;
+    const { account } = await mount(
+      async (input) => {
+        const url = new URL(input);
+        if (url.pathname === '/t/42/posts.json') {
+          const posts = url.searchParams.getAll('post_ids[]').map(Number).map(replyPost);
+          return jsonTextResponse({ post_stream: { posts } });
+        }
+        const centered = url.pathname === '/t/42/40.json';
+        if (centered && ++attempts === 1) await loading.promise;
+        const posts = (centered ? stream.slice(30, 50) : stream.slice(0, 20)).map(replyPost);
+        return jsonTextResponse({
+          ...body,
+          archetype: 'regular',
+          last_read_post_number: 5,
+          posts_count: stream.length,
+          highest_post_number: stream.length,
+          post_stream: { stream, posts }
+        });
+      },
+      undefined,
+      async () => Response.json({ current_user: { id: 1, username: 'alice' } }),
+      { topic: placeholder ? { ...topic, isSummaryPlaceholder: true } : topic },
+      'restored'
+    );
+    await waitFor(() => expect(visibleReplyIds()?.[0]).toBe(101));
+    await act(() => {
+      mockTopicScreenProps!.html.htmlRenderersProps.a?.onPress?.(
+        { stopPropagation: jest.fn() } as never,
+        'https://linux.do/t/42/40',
+        {} as never,
+        {} as never
+      );
+    });
+    await waitFor(() => expect(attempts).toBe(1));
+    await confirmFixtureAccounts(account, 'linuxdo');
+    await act(() => loading.resolve());
+    await waitFor(() => expect(read().readingEntry.targetReplyKey).toBe('comment:139'));
+    await act(() => read().readingEntry.onViewportConfirmed());
+    expect(read().readingEntry.location).toBeUndefined();
+  }
+);
+
 it.each(['link', 'entry'] as const)(
   '[TOPIC-01, TOPIC-03] keeps a completed %s jump consumed when the account is confirmed',
   async (origin) => {

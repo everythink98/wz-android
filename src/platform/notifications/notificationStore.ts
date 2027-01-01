@@ -6,7 +6,6 @@ import {
   NOTIFICATION_RECEIPT_LIMIT as MAX_DELIVERED_IDS
 } from '@/domain/notifications/notificationQuality';
 import {
-  addChatWork,
   chatDeliveryStateSchema,
   decideChatDelivery,
   isChatReceipt,
@@ -311,22 +310,20 @@ export function clearNotificationSourceForContentDisable(
   });
 }
 
-// Only these validated, persisted fields affect the chat decision. A concurrent
-// unread-count update need not rebuild it, a changed baseline or receipt must.
-function chatProgress(source: NotificationSourceState) {
-  return JSON.stringify([
-    source.identityKey,
-    source.baselineReady,
-    source.chat,
-    source.deliveredIds.filter(isChatReceipt)
-  ]);
+function deliveryFields({ baselineReady, chat, nodeSeekDeliveryVersion, deliveredIds }: NotificationSourceState) {
+  return { baselineReady, chat, nodeSeekDeliveryVersion, deliveredIds };
+}
+
+// An unread-count change alone cannot retire the digest.
+function deliveryProgress(source: NotificationSourceState) {
+  return JSON.stringify([source.identityKey, source.notificationIdentifier, deliveryFields(source)]);
 }
 
 export function advanceNotificationDelivery(
   previous: NotificationSourceState | undefined,
   identityKey: string,
   scannedIds: string[],
-  { chat }: Pick<NotificationDeliveryScanFields, 'chat'> = {}
+  chatDelivery?: ReturnType<typeof decideChatDelivery>
 ) {
   const identityChanged = previous?.identityKey !== identityKey;
   // Older NodeSeek clients persisted timestamp fallbacks before recognizing the site's max_id.
@@ -347,12 +344,6 @@ export function advanceNotificationDelivery(
   }
   const existingChat = baselineReady ? previous?.chat : undefined;
   const linuxDo = identityKey.startsWith('linuxdo:');
-  const chatDelivery =
-    chat && linuxDo
-      ? chat.prepared && previous && !identityChanged && chat.prepared.progress === chatProgress(previous)
-        ? chat.prepared.decision
-        : decideChatDelivery(existingChat, chat, known)
-      : undefined;
   const delivered = new Set<string>();
   const newIds: string[] = [];
   for (const id of scannedIds) {
@@ -366,13 +357,12 @@ export function advanceNotificationDelivery(
     delivered.add(id);
   }
   if (chatDelivery) {
-    for (const row of chatDelivery.rows) {
-      newIds.push(row.id);
-      delivered.add(row.id);
-    }
+    for (const row of chatDelivery.rows) newIds.push(row.id);
     for (const id of chatDelivery.settled) delivered.add(id);
   }
   return {
+    progress: previous && deliveryProgress(previous),
+    empty: scannedIds.length === 0,
     newIds,
     chatRows: chatDelivery?.rows ?? [],
     state: {
@@ -386,18 +376,10 @@ export function advanceNotificationDelivery(
   };
 }
 
-export interface NotificationDeliveryCommit {
-  expectedNewIds: readonly string[];
-  previousIdentifier: string | undefined;
-  notificationIdentifier: string;
-}
-
 export interface NotificationDeliveryScanFields {
   lastSuccessAt: string;
   flow?: 'foreground' | 'background';
-  chat?: ChatDeliveryScan & {
-    prepared?: { progress: string; decision: ReturnType<typeof decideChatDelivery> };
-  };
+  incomplete?: boolean;
   nodeSeekCountOnly?: boolean;
 }
 
@@ -474,18 +456,6 @@ export function recordBackgroundFailure(
   });
 }
 
-function notificationDeliveryPlanMatches(
-  advanced: ReturnType<typeof advanceNotificationDelivery>,
-  plan?: Pick<NotificationDeliveryCommit, 'expectedNewIds' | 'previousIdentifier'>
-) {
-  if (!plan) return advanced.newIds.length === 0;
-  return (
-    advanced.state.notificationIdentifier === plan.previousIdentifier &&
-    advanced.newIds.length === plan.expectedNewIds.length &&
-    advanced.newIds.every((id, index) => id === plan.expectedNewIds[index])
-  );
-}
-
 // The validated identity includes the source. Android can reuse a slot after two commits.
 const currentDelivery = new Map<string, symbol>();
 
@@ -498,9 +468,9 @@ type DeliveryProgress = Pick<
 export function recordNotificationDelivery(
   source: NotificationSource,
   scope: NotificationDeliveryScope,
-  scannedIds: string[],
+  advanced: ReturnType<typeof advanceNotificationDelivery>,
   fields: NotificationDeliveryScanFields,
-  delivery?: NotificationDeliveryCommit,
+  identifier?: string,
   assertCurrent?: () => Promise<unknown>
 ) {
   let newIds: string[] = [];
@@ -509,33 +479,26 @@ export function recordNotificationDelivery(
     const sourceState = current.sources[source];
     if (!notificationDeliveryAllowed(current, source, scope)) return current;
     if (assertCurrent) await assertCurrent();
-    const advanced = advanceNotificationDelivery(sourceState, scope.identityKey, scannedIds, fields);
+    if (advanced.state.identityKey !== scope.identityKey || advanced.progress !== deliveryProgress(sourceState))
+      return current;
     newIds = advanced.newIds;
-    if (!notificationDeliveryPlanMatches(advanced, delivery)) return current;
-    const { baselineReady, chat, nodeSeekDeliveryVersion, nodeSeekEmptyAt, deliveredIds, backgroundCheck } =
-      sourceState;
+    if (newIds.length > 0 !== !!identifier) return current;
+    const { nodeSeekEmptyAt, backgroundCheck } = sourceState;
     const background = fields.flow === 'background';
-    previous = {
-      baselineReady,
-      chat,
-      nodeSeekDeliveryVersion,
-      nodeSeekEmptyAt,
-      deliveredIds,
-      ...(background ? { backgroundCheck } : {})
-    };
-    const next = advanced.state;
+    previous = { ...deliveryFields(sourceState), nodeSeekEmptyAt, ...(background ? { backgroundCheck } : {}) };
+    const next = { ...sourceState, ...deliveryFields(advanced.state) };
     next.lastSuccessAt = fields.lastSuccessAt;
     if (source === 'nodeseek' && !fields.nodeSeekCountOnly)
-      next.nodeSeekEmptyAt = scannedIds.length ? undefined : fields.lastSuccessAt;
+      next.nodeSeekEmptyAt = advanced.empty ? fields.lastSuccessAt : undefined;
     if (background) {
-      const outcome = fields.chat?.incomplete ? 'chat-incomplete' : 'success';
+      const outcome = fields.incomplete ? 'chat-incomplete' : 'success';
       next.backgroundCheck = backgroundResult(backgroundCheck, fields.lastSuccessAt, outcome);
     }
-    if (delivery) next.notificationIdentifier = delivery.notificationIdentifier;
+    if (identifier) next.notificationIdentifier = identifier;
     return replaceSourceState(current, source, next);
   });
   return operation.then((state) => {
-    const token = delivery ? Symbol() : undefined;
+    const token = identifier ? Symbol() : undefined;
     if (previous) {
       if (token) currentDelivery.set(scope.identityKey, token);
       else currentDelivery.delete(scope.identityKey);
@@ -545,21 +508,21 @@ export function recordNotificationDelivery(
       newIds,
       committed: previous !== undefined,
       rollback() {
-        if (!previous || !delivery) return Promise.resolve(state);
+        if (!previous || !identifier) return Promise.resolve(state);
         return updateNotificationState((current) => {
           const sourceState = current.sources[source];
           if (
             currentDelivery.get(scope.identityKey) !== token ||
             !notificationDeliveryAllowed(current, source, scope) ||
             !sourceState.baselineReady ||
-            sourceState.notificationIdentifier !== delivery.notificationIdentifier
+            sourceState.notificationIdentifier !== identifier
           ) {
             return current;
           }
           return replaceSourceState(current, source, {
             ...sourceState,
             ...previous,
-            notificationIdentifier: delivery.previousIdentifier
+            notificationIdentifier: advanced.state.notificationIdentifier
           });
         }).then((restored) => {
           if (
@@ -626,11 +589,12 @@ export async function rememberChatDeliveryWork(
     await assertCurrent();
     const known = new Set(source.baselineReady ? source.deliveredIds : undefined);
     plan = planChatDelivery(source.chat, observation, known);
-    if (!source.chat || !plan.work.length) return current;
-    const chat = addChatWork(source.chat, plan.work, known);
+    if (!source.chat || (!source.chat.pending.length && !plan.work.length)) return current;
+    const chat = { ...source.chat, pending: plan.work };
     return replaceSourceState(current, 'linuxdo', { ...source, chat });
   });
-  if (plan) return { ...plan, progress: chatProgress(staged.sources.linuxdo) };
+  if (plan)
+    return { toConfirm: plan.toConfirm, finish: plan.finish, progress: deliveryProgress(staged.sources.linuxdo) };
 }
 
 export const notificationWorkerStore = {

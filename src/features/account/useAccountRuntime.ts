@@ -881,6 +881,7 @@ export function useAccountRuntime({
     proxyEnabled,
     readAccountSessionSnapshot,
     readCurrentNetworkProxyStatus: readLiveNetworkProxyStatus,
+    prepareAccountChoice: status.prepareAccountChoice,
     reconcileAccountStatus: reconcileCustomLogin,
     webViewBlockMessage
   });

@@ -856,6 +856,87 @@ describe('feed initial content readiness', () => {
     expect(onAction).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    [403, true],
+    [403, false],
+    [503, true],
+    [503, false]
+  ] as const)('[FEED-04] preserves a partial refresh recovery for %s when moved=%s', async (status, scroll) => {
+    const enabledSources: Source[] = ['v2ex', 'linuxdo'];
+    const pending = Promise.withResolvers<void>();
+    let fail = false,
+      later = 0;
+    const fetcher = jest.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.hostname === 'www.v2ex.com')
+        return htmlResponse(
+          Array.from(
+            { length: 13 },
+            (_, k) =>
+              '<div class="cell item"><a class="topic-link" href="/t/' + (k + 470) + '#reply0">V主题' + k + '</a></div>'
+          ).join('')
+        );
+      if (fail) {
+        later++;
+        await pending.promise;
+        return status === 403
+          ? new Response('<title>Just a moment...</title>', { status: 403, headers: { 'Content-Type': 'text/html' } })
+          : new Response('unavailable', { status: 503 });
+      }
+      return jsonResponse({
+        topic_list: {
+          topics: url.searchParams.has('order')
+            ? Array.from({ length: 10 }, (_, k) => ({
+                id: k + 520,
+                title: 'L主题' + k,
+                created_at: '2026-10-22T00:00:00Z',
+                posts_count: 1
+              }))
+            : []
+        }
+      });
+    });
+    const requestReadVerification = jest.fn<RequestReadVerification>().mockResolvedValue(true);
+    const gateway = createTestFeedGateway(fetcher, { enabledSources });
+    const view = await renderControllerFeed({ enabledSources, gateway, requestReadVerification });
+    try {
+      await view.findByText('V主题0');
+      await view.findByText('L主题2');
+      await waitFor(() => expect(appQueryClient.isFetching()).toBe(0));
+      const list = () => view.getByLabelText('列表，支持下拉刷新');
+      const index = list().props.rows.findIndex((t: Topic) => t.source === 'linuxdo' && t.id === '522');
+      expect(index).toBeGreaterThan(0);
+      fail = true;
+      let refresh: Promise<void> | undefined;
+      await act(async () => {
+        refresh = list().props.refreshControl.props.onRefresh();
+      });
+      await waitFor(() => expect(later).toBeGreaterThan(0));
+      if (scroll) await fireEvent.scroll(list(), scrollEvent(32 + index * 100 + 15));
+      await act(async () => {
+        pending.resolve();
+        await refresh;
+      });
+      await waitFor(() => expect(appQueryClient.isFetching()).toBe(0));
+      expect(view.queryByText('V主题0')).toBeTruthy();
+      if (scroll) expect(view.queryByText('L主题2')).toBeTruthy();
+      const action = status === 403 ? '验证 linux.do' : '重试 linux.do';
+      await waitFor(() =>
+        expect(requestReadVerification.mock.calls.length || view.queryByRole('button', { name: action })).toBeTruthy()
+      );
+      fail = false;
+      if (!requestReadVerification.mock.calls.length) await fireEvent.press(view.getByRole('button', { name: action }));
+      expect(requestReadVerification).toHaveBeenCalledTimes(status === 403 ? 1 : 0);
+      if (status === 503) {
+        await waitFor(() => expect(view.queryByRole('button', { name: action })).toBeNull());
+        expect(view.getByText('L主题2')).toBeTruthy();
+      }
+    } finally {
+      pending.resolve();
+      await view.unmount();
+    }
+  });
+
   it('offers a retry for the failed source while keeping the successful aggregate posts visible', async () => {
     const enabledSources: Source[] = ['v2ex', 'linuxdo'];
     const available = { ...topic, source: 'v2ex' as const, id: '471', title: 'V2EX 仍可阅读' };

@@ -94,7 +94,7 @@ export function useTopicController(input: TopicAccess) {
     structuralSharing: false
   });
   const available = pages.data;
-  const previousOrder = available ? undefined : reads.previous();
+  const previousOrder = reads.previous();
   const fallback = useMemo(() => {
     if (available || !detail) return;
     // A reply-only refresh leaves the opening rows untouched. Switch order
@@ -105,7 +105,7 @@ export function useTopicController(input: TopicAccess) {
   const seedUpdatedAt = previousOrder?.data ? previousOrder.dataUpdatedAt : query.dataUpdatedAt;
   const readable = detail && !detail.accessRequirement && access.replies.state === 'ready';
   const visible = readable ? available : undefined;
-  const retained = readable && failures.refresh && source === 'linuxdo' ? previousOrder?.data : undefined;
+  const retained = readable && !available && failures.refresh && source === 'linuxdo' ? previousOrder?.data : undefined;
   const project = useMemo(createReplyPageProjection, []);
   const {
     items: topicReplies,
@@ -165,16 +165,34 @@ export function useTopicController(input: TopicAccess) {
     if (!focused || owner !== progress.owner) stopPages(progress);
     return () => stopPages(progress);
   }, [progress, owner, focused, stopPages]);
-  const pending = progress?.isCurrent() ? progress.read : undefined;
+  const pending = progress?.owner === owner && progress.isCurrent() ? progress.read : undefined;
+  const staleOrder =
+    !!previousOrder?.data && (previousOrder.dataUpdatedAt > pages.dataUpdatedAt || progress?.read.kind === 'created');
+  const needsStart =
+    !available ||
+    staleOrder ||
+    !!client.getQueryState(repliesKey)?.isInvalidated ||
+    (entry.ordinaryLinuxDoTopic && !!available.pages[0]?.previousPage);
+  const visibility = topicEntryVisibility(topic, detail).kind;
   const intent = useTopicLocationRequest({
-    input: { scope: visit.scope, entry: location && JSON.stringify([input.routeKey, key, location]) },
+    input: {
+      scope: visit.scope,
+      entry: location && JSON.stringify([input.routeKey, key, location]),
+      reader:
+        source === 'linuxdo' &&
+        input.linuxDoReader &&
+        (visibility === 'public' || (!detail && visibility === 'unresolved'))
+          ? JSON.stringify([input.routeKey, key, input.linuxDoReader])
+          : undefined,
+      confirmed: !!input.linuxDoIdentityKey
+    },
     session: topicSession,
     active: focused && appActive,
     focused,
     detail,
     replies: topicReplies,
     // A previous order can still display its centered window while we fetch the first page.
-    firstWindowReady: window.entrySettled && !!visible && !pending && !failures.refresh && !repairError,
+    firstWindowReady: !needsStart && !!visible && !pending && !failures.refresh && !repairError,
     ownsVisit: owns,
     choose: reading.choose,
     load: (target, recovery) => run({ kind: 'location', target, recovery })
@@ -297,7 +315,6 @@ export function useTopicController(input: TopicAccess) {
     try {
       if (moving) {
         if (!detail) return outcome;
-        window.setEntrySettled(true);
         if (fallback) publish.opening(fallback, seedUpdatedAt);
         let matched =
           !client.getQueryState(repliesKey)?.isInvalidated &&
@@ -322,10 +339,7 @@ export function useTopicController(input: TopicAccess) {
           matched = resolveReplyTarget(page.items, command.target, 'window');
           if (!matched) throw new Error('目标楼层未找到');
         }
-        if (!command.recovery.accepts(matched)) {
-          if (!available && !fallback) window.setEntrySettled(false);
-          return outcome;
-        }
+        if (!command.recovery.accepts(matched)) return outcome;
         if (page)
           publish.location(detail, page, entry.ordinaryLinuxDoTopic && !location && !!readGateway.reading.scope());
         return commit();
@@ -355,10 +369,6 @@ export function useTopicController(input: TopicAccess) {
         if (!whole && !edge) markQueryStale(client, repliesKey);
       } else if (yaohuoReadBlock(plan, info)?.loginRequired) {
         window.recordFailure('refresh', { error: info, retry: { kind: 'whole' } });
-      }
-      if (moving && !available) {
-        if (fallback) publish.opening(fallback, seedUpdatedAt);
-        else if (detail?.replyHasMore) window.setEntrySettled(false);
       }
       if (incoming && command.kind === 'created')
         markDiagnosticStage(incoming, 'apply', {
@@ -399,50 +409,24 @@ export function useTopicController(input: TopicAccess) {
     }
   }
 
-  // A route may stay focused while the cached window disappears. Restore only
-  // on that transition or re-entry, never on each failed attempt to load it.
-  const needsWindow = focused && !!detail && !available;
-  const restoreWindow = useLatestCallback(() => {
-    if (!window.entrySettled || client.getQueryData(repliesKey)) return;
-    window.setEntrySettled(false);
-    if (intent.target) intent.forgetWindow();
-  });
-  useEffect(() => {
-    if (needsWindow) restoreWindow();
-  }, [needsWindow, owner, restoreWindow]);
-  const enter =
-    focused &&
-    !!detail &&
-    !window.entrySettled &&
-    intent.entry.ready &&
-    !intent.target &&
-    !(progress?.owner === owner && progress.isCurrent());
+  // An entry can start from cache. An interrupted jump without any window
+  // still needs a first page, but an empty page or a failed read is definitive.
+  const admitted = !!readable && intent.entry.ready && (!intent.unresolved || !!detail.replyHasMore);
+  const missing = focused && !available && !pending && !failures.refresh;
   const enterWindow = useLatestCallback(() => {
-    if (!detail) return;
-    window.setEntrySettled(true);
-    const previous = client.getQueryState<ReplyWindow>(repliesKey);
-    const opposite = reads.previous();
-    const seed = previous?.data ?? fallback;
-    if (!previous?.data && seed) publish.opening(seed, seedUpdatedAt);
-    const staleOrder =
-      !!opposite?.data &&
-      !!previous?.data &&
-      (opposite.dataUpdatedAt > previous.dataUpdatedAt || progress?.read.kind === 'created');
-    if (
-      (!seed ||
-        previous?.isInvalidated ||
-        staleOrder ||
-        (entry.ordinaryLinuxDoTopic && !!previous?.data?.pages[0]?.previousPage)) &&
-      !detail.accessRequirement
-    ) {
-      void run({ kind: 'manual', silent: true });
-    } else if (seed?.pages.some((p) => needsPartialReplyRead(source, p))) {
-      void run({ kind: 'partial', silent: true });
+    if (!admitted || !focused || pending || failures.refresh) return;
+    if (intent.target) {
+      if (missing && !client.getQueryData(repliesKey)) intent.forgetWindow();
+      return;
     }
+    if (fallback) publish.opening(fallback, seedUpdatedAt);
+    if (needsStart && !fallback) void run({ kind: 'manual', silent: true });
+    else if ((available ?? fallback)?.pages.some((p) => needsPartialReplyRead(source, p)))
+      void run({ kind: 'partial', silent: true });
   });
   useEffect(() => {
-    if (enter) enterWindow();
-  }, [enter, owner, enterWindow]);
+    enterWindow();
+  }, [visit.scope, order, admitted, missing, enterWindow]);
   const unreadReplyCount =
     reading.baseline?.replyCount === undefined
       ? 0
@@ -463,8 +447,7 @@ export function useTopicController(input: TopicAccess) {
     requestLocation: intent.requestLocation,
     cancelReplyLocation: intent.cancel,
     readingEntry: intent.entry,
-    readingRuntime:
-      source === 'linuxdo' && topicEntryVisibility(topic, detail).kind === 'public' ? readGateway.reading : undefined,
+    readingRuntime: source === 'linuxdo' && visibility === 'public' ? readGateway.reading : undefined,
     async openTopic(target: Topic) {
       if (owns() && topicKey(target) !== key) input.onOpenTopic(target);
     },

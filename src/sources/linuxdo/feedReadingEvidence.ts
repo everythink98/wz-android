@@ -265,29 +265,7 @@ export function stripLinuxDoTopicReading(topic: Topic): Topic {
 }
 
 export function mergeTopicsWithLinuxDoMetadata(current: Topic[], incoming: Topic[]): Topic[] {
-  const merged = mergeTopics(current, incoming);
-  const byId = new Map<string, Topic>();
-  for (const page of [current, incoming]) {
-    for (const topic of page) {
-      if (topic.source !== 'linuxdo') continue;
-      const earlier = byId.get(topic.id);
-      byId.set(topic.id, earlier ? applyFeedTopicUpdate(earlier, topic) : topic);
-    }
-  }
-  if (!byId.size) return merged;
-  for (let index = 0; index < merged.length; index++) {
-    const topic = merged[index]!;
-    if (topic.source !== 'linuxdo') continue;
-    const resolved = byId.get(topic.id)!;
-    if (topic.duplicateSources?.length && !resolved.duplicateSources?.length) {
-      const withDuplicateSources: Topic = { ...resolved, duplicateSources: topic.duplicateSources };
-      setLinuxDoResponseReadingEvidence(withDuplicateSources, readingEvidenceForTopic(resolved));
-      merged[index] = withDuplicateSources;
-    } else {
-      merged[index] = resolved;
-    }
-  }
-  return merged;
+  return mergeTopics(current, incoming, applyFeedTopicUpdate);
 }
 
 export function isExplicitlyUnseenLinuxDoTopic(value: unknown, expectedScope?: string): boolean {

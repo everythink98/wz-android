@@ -63,7 +63,7 @@ export function useTopicReplyMedia(
     queryClient,
     ensureNodeImageApiKey,
     linuxDoUserAgent,
-    linuxDoFetcher,
+    linuxDoTransport,
     fetcher,
     reject401Fetcher,
     currentWritableTicket,
@@ -78,7 +78,7 @@ export function useTopicReplyMedia(
     ReplyEditingTools &
     Pick<TopicActionsRuntime, 'isRouteFocused' | 'ensureNodeImageApiKey' | 'fetcher'> &
     Pick<TopicWriteControls, 'assertWritableTicket'> &
-    Pick<TopicSiteRequests, 'runLinuxDoRequest' | 'linuxDoFetcher'>,
+    Pick<TopicSiteRequests, 'runLinuxDoRequest' | 'linuxDoTransport'>,
   actionBusy: boolean
 ) {
   const {
@@ -347,7 +347,7 @@ export function useTopicReplyMedia(
                       assertUploadOwner();
                       if (isDiscourseSource(actionTopic.source)) {
                         const privateMessage = privateReplyTarget(actionTopic, editTarget);
-                        const uploadFetcher = linuxDoFetcher(trace, privateMessage, signal);
+                        const { fetcher: uploadFetcher } = linuxDoTransport(trace, privateMessage, signal);
                         imageUrl = await uploadLinuxDoReplyImage(
                           file,
                           {
@@ -474,7 +474,7 @@ export function useTopicReplyMedia(
       reject401Fetcher,
       fetcher,
       linuxDoUserAgent,
-      linuxDoFetcher,
+      linuxDoTransport,
       currentWritableTicket,
       beginMedia,
       notify,

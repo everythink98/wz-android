@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { casePairs } from '../../../tests/helpers/casePairs';
+import { nodeSeekMarkdownToHtml } from '../../sources/nodeseek/markdown';
 import { TEST_THEME, stubEditorGeometry } from '../../../tests/helpers/editorRuntime';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import editorCss from './editorRuntime.less?inline';
@@ -4915,6 +4916,113 @@ describe('Composer editor runtime codec', () => {
     await command({ name: 'undo' });
     expect(doc.querySelector('a strong')?.textContent).toBe('hello');
     expect((await readDraft('undo-link')).markdown).toBe(markdown);
+  });
+
+  function readArticle(editor: Editor) {
+    return new DOMParser().parseFromString(nodeSeekMarkdownToHtml(editor.getMarkdown()), 'text/html');
+  }
+
+  it.each(['Q1. What?\nQ2. Why?', 'v2. New version', 'foo\n2. More', 'hello\nDr. Smith', '1. Q1. What?\n2. Q2. Why?'])(
+    '[WRITE-05] does not turn text into a new list in %s',
+    (source) => {
+      const editor = createMarkdownEditor(source);
+      for (const current of [editor, createMarkdownEditor(editor.getMarkdown())]) {
+        expect(current.view.dom.querySelectorAll('ol')).toHaveLength(source.startsWith('1.') ? 1 : 0);
+        expect(current.state.doc.textContent).toContain(source.startsWith('1.') ? 'Q1. What?' : source.split('\n')[0]);
+      }
+    }
+  );
+
+  it.each([
+    ['1. First\n  2. Second\n  3. Third', 3],
+    ['1.  foo\n   1. bar\n   2. baz\n2. last', 4]
+  ] as const)('[WRITE-05] keeps list markers before the parent content column as siblings in %s', (source, count) => {
+    const editor = createMarkdownEditor(source);
+    for (const current of [editor, createMarkdownEditor(editor.getMarkdown())]) {
+      expect(current.state.doc.child(0).childCount).toBe(count);
+      expect(readArticle(current).querySelectorAll('body > ol > li')).toHaveLength(count);
+    }
+  });
+
+  it('[WRITE-05] keeps numeric continuations in the same paragraph after reopening', () => {
+    const editor = createMarkdownEditor('1. Parent\n   2. numbered\n   3. third');
+    for (const current of [editor, createMarkdownEditor(editor.getMarkdown())]) {
+      expect(current.view.dom.querySelectorAll('li')).toHaveLength(1);
+      expect(current.state.doc.textContent).toContain('2. numbered');
+      expect(readArticle(current).querySelectorAll('li')).toHaveLength(1);
+    }
+  });
+
+  it('[WRITE-05] reopens nested double-letter lists without splitting ordinary abbreviations', () => {
+    const editor = createMarkdownEditor('1. Parent\n   Dr. Smith\n   AA. First\n   AB. Second\n2. Last');
+    for (const current of [editor, createMarkdownEditor(editor.getMarkdown())]) {
+      expect(current.view.dom.querySelectorAll('ol > li > ol > li')).toHaveLength(2);
+      expect(current.state.doc.child(0).child(0).firstChild?.textContent).toContain('Dr. Smith');
+    }
+  });
+
+  it.each([3, 4, 5, 6])('[WRITE-05] retains sibling list items indented %i spaces after reopening', (width) => {
+    const children = ['1. Red', '2. Green', '3. Blue'].map((item) => ' '.repeat(width) + item);
+    const editor = createMarkdownEditor(['1. Parent', ...children, '2. Next'].join('\n'));
+    for (const current of [editor, createMarkdownEditor(editor.getMarkdown())]) {
+      const list = current.state.doc.child(0);
+      expect(list.childCount).toBe(2);
+      const nested = list.child(0).child(1);
+      expect(readArticle(current).querySelectorAll('ol > li > ol > li')).toHaveLength(3);
+      expect(nested.content.content.map((item) => item.textContent)).toEqual(['Red', 'Green', 'Blue']);
+    }
+  });
+
+  it.each([
+    ['1. ```a``b``` end', 'code', 'a``b'],
+    ['1. first\n   [spoiler]secret[/spoiler]', '.private-spoiler', ''],
+    ['1. [spoiler]secret[/spoiler]', '.private-spoiler', '']
+  ])('[WRITE-05] preserves the first list block in %s', async (first, selector, literal) => {
+    const { host, readDraft } = await mountRuntime({ markdown: first + '\n2. next' });
+    const doc = editorDocument(host);
+    const saved = createMarkdownEditor((await readDraft('list')).markdown);
+    if (literal) {
+      const article = readArticle(saved);
+      expect(article.querySelectorAll('ol > li')).toHaveLength(2);
+      expect(article.querySelector('li code')?.textContent).toBe(literal);
+    }
+    for (const view of [doc, saved.view.dom]) {
+      expect(view.querySelectorAll('ol > li')).toHaveLength(2);
+      const block = view.querySelector('li ' + selector);
+      expect(block).not.toBeNull();
+      if (literal) {
+        expect(block?.textContent).toBe(literal);
+        expect(view.querySelector('li')?.firstElementChild?.textContent).toBe(literal + ' end');
+      } else expect(view.textContent).not.toContain('secret');
+    }
+  });
+
+  it('[WRITE-05] preserves separate code links and their titles on a round trip', () => {
+    const editor = createMarkdownEditor('[`A`](/a)[`B`](/b "two")[`C`](/b "three")');
+    const saved = createMarkdownEditor(editor.getMarkdown());
+    expect(saved.getJSON()).toEqual(editor.getJSON());
+    expect(saved.view.dom.querySelectorAll('a code')).toHaveLength(3);
+    expect(
+      Array.from(readArticle(saved).querySelectorAll('a'), (a) => [
+        a.textContent,
+        new URL(a.getAttribute('href')!, 'https://www.nodeseek.com').pathname
+      ])
+    ).toEqual([
+      ['A', '/a'],
+      ['B', '/b'],
+      ['C', '/b']
+    ]);
+  });
+
+  it('[WRITE-05] limits the link to its label when applying code across its boundary', async () => {
+    const { host, toolbarAction, readDraft } = await mountRuntime({ markdown: '[npm](/tool) --help' });
+    await act(async () => editorDocument(host).editor.commands.selectAll());
+    await toolbarAction('code');
+    const saved = createMarkdownEditor((await readDraft('mixed-link')).markdown);
+    expect(saved.view.dom.querySelector('a[href="/tool"] code')?.textContent).toBe('npm');
+    expect(saved.state.doc.textContent).toBe('npm --help');
+    expect(readArticle(saved).querySelector('a code')?.textContent).toBe('npm');
+    expect(saved.view.dom.querySelectorAll('code')).toHaveLength(2);
   });
 
   it('excludes rich-to-source synchronization from CodeMirror undo', async () => {

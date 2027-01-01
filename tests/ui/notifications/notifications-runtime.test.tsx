@@ -1,3 +1,4 @@
+import { recordScan } from '../../helpers/notificationState';
 import { unexpectedFetch } from '../../helpers/unexpectedFetch';
 import { testAccountNavigation } from '../account/testAccountNavigation';
 import { reportLinuxDoWebLogin } from '../reportLinuxDoWebLogin';
@@ -1754,7 +1755,7 @@ describe('notification runtime', () => {
           const scope = readNotificationDeliveryScope(switched, 'nodeseek')!;
           expect(
             (
-              await recordNotificationDelivery('nodeseek', scope, ['reply:new-account'], {
+              await recordScan('nodeseek', scope, ['reply:new-account'], {
                 lastSuccessAt: '2026-11-30'
               })
             ).committed
@@ -2625,15 +2626,15 @@ describe('notification runtime', () => {
       await act(async () => {
         await runtime.current.setSourceEnabled('nodeseek', true);
         const scope = readNotificationDeliveryScope(await loadNotificationState(), 'nodeseek')!;
-        await recordNotificationDelivery('nodeseek', scope, ['baseline'], {
+        await recordScan('nodeseek', scope, ['baseline'], {
           lastSuccessAt: '2026-11-20T00:00:00Z'
         });
-        const replacement = await recordNotificationDelivery(
+        const replacement = await recordScan(
           'nodeseek',
           scope,
           ['new'],
           { lastSuccessAt: '2026-11-20T00:01:00Z' },
-          { expectedNewIds: ['new'], previousIdentifier: 'old-android-id', notificationIdentifier: 'new-android-id' }
+          'new-android-id'
         );
         expect(replacement.committed).toBe(true);
         dismissal.resolve();
@@ -3258,7 +3259,7 @@ describe('notification runtime', () => {
       await settleStartedRuntimeTasks(false);
 
       const scope = readNotificationDeliveryScope(await loadNotificationState(), 'nodeseek')!;
-      const receipt = await recordNotificationDelivery('nodeseek', scope, ['reply:known'], {
+      const receipt = await recordScan('nodeseek', scope, ['reply:known'], {
         lastSuccessAt: '2026-11-20T00:00:00.000Z'
       });
       expect({

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, type RefObject } from 'react';
 import {
   accountAwaitingChoice,
+  mayRequireLoginChoice,
   reduceCustomLoginState,
   type CustomLoginState
 } from '@/domain/session/customLoginMachine';
@@ -13,6 +14,7 @@ import { subscribeBackground } from '@/ui/hooks/useScopedVisit';
 
 export type CustomLoginCheck = {
   isCurrent(): boolean;
+  choicePending: boolean;
   decideLogin(result: AccountReconcileResult): 'accept' | 'choose' | 'retry';
 };
 
@@ -54,6 +56,7 @@ async function verify(
   try {
     reconciled = await optionsRef.current.reconcileAccountStatus(site, {
       isCurrent,
+      choicePending: mayRequireLoginChoice(current),
       decideLogin(result) {
         decision = reduceCustomLoginState(current, verificationEvent(result));
         if (decision.phase === 'confirmed') return 'accept';

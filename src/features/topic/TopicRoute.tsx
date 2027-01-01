@@ -25,7 +25,7 @@ import { OriginalImageUpgradeBoundary } from '@/platform/media/originalImageLoad
 import { topicKey } from '@/domain/forum/entityKeys';
 import { topicSummary } from '@/domain/reader/readerData';
 import type { TopicLocationTarget, Topic, TopicDetail, UserReference } from '@/domain/forum/models';
-import { confirmedAccountIdentityKey } from '@/domain/session/siteSessionState';
+import { accountSessionIdentityKey, confirmedAccountIdentityKey } from '@/domain/session/siteSessionState';
 
 import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -191,6 +191,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     appActive: runtime.appActive,
     commitReaderData: runtime.reader.commit,
     linuxDoIdentityKey: confirmedAccountIdentityKey(linuxDoSession),
+    linuxDoReader: accountSessionIdentityKey(linuxDoSession),
     notify: runtime.notify,
     onRetryIdentityStatus: runtime.account.reconcileAccountStatus,
     onOpenTopic: openTopicRoute,

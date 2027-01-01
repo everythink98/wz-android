@@ -832,12 +832,30 @@ export function setGfmColumnAlignment(editor: TiptapEditor, alignment: 'left' | 
 
 // Tiptap's list tokenizers split the whole remaining draft before checking their first item.
 // Only reject impossible prefixes here. The original tokenizer owns list grammar and nesting.
-function listTokenizer(tokenizer: MarkdownTokenizer | undefined, prefix: RegExp): MarkdownTokenizer | undefined {
+function listTokenizer(
+  tokenizer: MarkdownTokenizer | undefined,
+  prefix: RegExp,
+  nestedStart?: ReturnType<typeof markdownBlockStart>
+): MarkdownTokenizer | undefined {
   if (!tokenizer) return undefined;
+  // A letter marker can interrupt a paragraph only within the same ordered item.
+  // The synchronous lexer recursively calls this tokenizer on the item's blocks.
+  let depth = 0;
   return {
     ...tokenizer,
+    start: nestedStart
+      ? function (this: ThisParameterType<ReturnType<typeof markdownBlockStart>>, source: string) {
+          return depth ? nestedStart.call(this, source) : -1;
+        }
+      : tokenizer.start,
     tokenize(source, tokens, lexer) {
-      if (prefix.test(source)) return tokenizer.tokenize(source, tokens, lexer);
+      if (!prefix.test(source)) return;
+      depth++;
+      try {
+        return tokenizer.tokenize(source, tokens, lexer);
+      } finally {
+        depth--;
+      }
     }
   };
 }
@@ -908,7 +926,12 @@ function prepareCodeSpans(node: JSONContent): JSONContent {
   if (!text || !node.marks?.some((mark) => mark.type === 'code')) return node;
 
   const encoded = markdownCodeSpan(text);
-  return encoded.length === text.length + 2 ? node : { ...node, text: encoded.slice(1, -1) };
+  // Adjacent spans may share delimiters only inside the same link.
+  const link = node.marks.find((mark) => mark.type === 'link');
+  const marks = link
+    ? node.marks.map((mark) => (mark.type === 'code' ? { ...mark, attrs: link.attrs } : mark))
+    : node.marks;
+  return { ...node, marks, text: encoded.slice(1, -1) };
 }
 
 const ComposerStarterKit = StarterKit.extend({
@@ -956,7 +979,11 @@ const ComposerStarterKit = StarterKit.extend({
       }
       return extension.name === 'orderedList'
         ? extension.extend({
-            markdownTokenizer: listTokenizer(extension.config.markdownTokenizer, /^\s*[a-zA-Z0-9]+[.)]\s/)
+            markdownTokenizer: listTokenizer(
+              extension.config.markdownTokenizer,
+              /^\s*[a-zA-Z0-9]+[.)]\s/,
+              markdownBlockStart(/\n {0,3}(?:[ivxlcdmIVXLCDM]+|[a-z]{1,2}|[A-Z]{1,2})[.)][ \t]/)
+            )
           })
         : extension;
     });

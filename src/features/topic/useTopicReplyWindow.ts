@@ -83,15 +83,6 @@ export function useTopicReplyWindow(
     if (!focused) void client.cancelQueries({ predicate: ownsQuery });
   }, [client, focused, ownsQuery]);
   useEffect(() => () => client.removeQueries({ predicate: ownsQuery }), [client, ownsQuery]);
-  const [entry, setEntry] = useState({ orderScope, settled: false });
-  if (entry.orderScope !== orderScope) setEntry({ orderScope, settled: false });
-  const setEntrySettled = useCallback(
-    (settled: boolean) =>
-      setEntry((current) =>
-        current.orderScope === orderScope && current.settled !== settled ? { orderScope, settled } : current
-      ),
-    [orderScope]
-  );
   const [failuresByKey, setFailures] = useState<Record<string, ReplyWindowFailures>>({});
   const recordFailure = useCallback(
     (slot: ReplyWindowErrorSlot, failure: ReplyFailure | null) => {
@@ -238,8 +229,6 @@ export function useTopicReplyWindow(
     reads,
     owner: active === local ? owner : undefined,
     publish,
-    entrySettled: entry.settled,
-    setEntrySettled,
     failures: failuresByKey[orderScope] || EMPTY_FAILURES,
     recordFailure
   };

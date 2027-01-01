@@ -838,6 +838,15 @@ export function isLoginEmail(value: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 }
 
+export function mayRequireLoginChoice(state: CustomLoginState) {
+  const receipt = state.phase === 'verifying' ? state.pendingReceipt : undefined;
+  const unidentified =
+    state.phase === 'clean_submit_stage2'
+      ? unidentifiedNodeSeekAccount(state.site, state.enteredAccount)
+      : receipt?.kind === 'credential-submit' && unidentifiedNodeSeekAccount(state.site, receipt.enteredAccount);
+  return unidentified || state.baseline.identityTrust === 'unknown' || !!state.lastObservedUserId;
+}
+
 // A crash between changing website credentials and saving the observed user must not
 // turn a possible account choice into an ordinary background identity check.
 export function prepareLoginChoice(
@@ -849,9 +858,7 @@ export function prepareLoginChoice(
   const website =
     next.phase === 'github_oauth' || (next.phase === 'site_login_webview' && current.phase !== 'clean_submit_stage2');
   if (!submission && !website && next.phase !== 'browser_otp_redeem') return;
-  const email = submission && unidentifiedNodeSeekAccount(next.site, next.enteredAccount);
-  if (email || next.baseline.identityTrust === 'unknown' || next.lastObservedUserId)
-    return { ...baseFields(next), phase: 'preparing' };
+  if (mayRequireLoginChoice(next)) return { ...baseFields(next), phase: 'preparing' };
 }
 
 export function accountAwaitingChoice(state: CustomLoginState) {

@@ -40,7 +40,7 @@
     "test": "vitest run --sequence.shuffle",
     "test:stress:offline": "node scripts/run-offline-stress.mjs",
     "pretest:ui": "npm run build:composer",
-    "test:ui": "jest --config jest.config.cjs --maxWorkers=65% --workerIdleMemoryLimit=1GB --randomize --showSeed",
+    "test:ui": "jest --config jest.config.cjs",
     "test:coverage": "node scripts/test-coverage.mjs",
     "test:offline-device": "node scripts/offline-device.mjs",
     "test:visual:device": "node scripts/run-visual-device.mjs",

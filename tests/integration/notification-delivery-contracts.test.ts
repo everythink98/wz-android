@@ -42,7 +42,7 @@ import {
   setGlobalNotificationIntent,
   setSourceNotificationIntent
 } from '@/platform/notifications/notificationStore';
-import { saveNotificationState } from '../helpers/notificationState';
+import { saveNotificationState, recordScan } from '../helpers/notificationState';
 import { notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { linuxDoNotificationAdapter } from '@/sources/linuxdo/notifications';
@@ -472,8 +472,11 @@ it.each([95, 90, 'missing'] as const)(
     expect(historyRead).toHaveBeenCalledTimes(readThrough === 90 ? 1 : 0);
     const saved = await readChatLedger();
     if (readThrough === 'missing') {
-      expect(saved.chat).toEqual(original.chat);
+      expect(saved.chat?.pending.map((row) => row.target)).toEqual(original.chat?.pending.map((row) => row.target));
       expect(saved.deliveredIds).toEqual(original.deliveredIds);
+      readThrough = 90;
+      expectDelivery(await runChatDelivery(fetcher), 1);
+      expectDelivery(await runChatDelivery(fetcher), 0);
     } else {
       expect(saved.chat?.pending).toEqual([]);
       expect(saved.deliveredIds).toContain('chat-message:95');
@@ -909,6 +912,69 @@ it('keeps the full chat window across a new reply and reordered channel response
   }
 });
 
+it.each([
+  { kind: 'notice', rounds: [60, 0, 31, 0] },
+  { kind: 'broadcast', rounds: [60, 60, 1, 0] },
+  ...[20, 21, 60].map((extra) => ({ kind: 'channels', extra, rounds: [60, 60, 60, extra, 0, 0] }))
+])('delivers each outstanding history ID once across rolling $kind windows ($rounds)', async (scenario) => {
+  await seedChatBaseline();
+  const { kind, rounds } = scenario;
+  const extra = 'extra' in scenario ? scenario.extra : 0;
+  const a = idsFrom(1, extra ? 90 : 61);
+  const b = extra ? idsFrom(101) : [];
+  const seen = new Set<string>();
+  const counts = [];
+  for (let step = 0; step < rounds.length; step++) {
+    const notice = step === 1 && kind === 'notice';
+    if (notice) native.present.mockRejectedValueOnce(new Error('native unavailable'));
+    if (step === (kind === 'notice' ? 2 : 1))
+      a.push(...idsFrom(extra ? 201 : 62, extra || (kind === 'notice' ? 30 : 60)));
+    const record = vi.fn(notificationWorkerStore.record);
+    const result = await runChatDelivery(
+      chatFetcher((url) => {
+        if (url.pathname === '/notifications')
+          return notice
+            ? forumNotifications({
+                id: 900,
+                notification_type: 29,
+                created_at: chatTime,
+                data: { chat_channel_id: 71, chat_message_id: 1 }
+              })
+            : forumNotifications();
+        if (url.pathname === '/chat/api/me/channels')
+          return chatDirectory(
+            [a, b].filter((ids) => ids.length).map((ids, i) => ({ id: 71 + i, head: ids.at(-1)!, unread: ids.length }))
+          );
+        if (url.pathname.includes('/threads/')) return threadPage([threadMessage(1)]);
+        const channel = Number(url.pathname.split('/')[4]);
+        const ids = channel === 71 ? a : b;
+        const cursor = targetMessageId(url);
+        const end = cursor ? ids.indexOf(Number(cursor)) : ids.length;
+        const start = Math.max(0, end - 30);
+        return chatPage(
+          ids
+            .slice(start, end)
+            .map((id) => (kind === 'broadcast' && id === 1 ? threadMessage(1) : chatMessage(id, channel))),
+          start > 0
+        );
+      }),
+      { store: { ...notificationWorkerStore, record } }
+    );
+    counts.push(result.delivered);
+    const state = await readChatLedger();
+    expect(state.deliveredIds.length).toBeLessThanOrEqual(200);
+    const ids = record.mock.calls[0]?.[2].newIds ?? [];
+    expect(ids).toHaveLength(result.delivered);
+    for (const id of ids) {
+      expect(seen.has(id)).toBe(false);
+      seen.add(id);
+    }
+  }
+  expect(counts).toEqual(rounds);
+  expect(seen).toEqual(new Set([...a, ...b].map((id) => 'chat-message:' + id)));
+  expect((await readChatLedger()).chat?.pending).toEqual([]);
+});
+
 function rollingChannel(channel: { head: number; readThrough: number; muted: boolean }) {
   return chatFetcher((url) => {
     const { head, readThrough } = channel;
@@ -962,7 +1028,7 @@ it('withdraws the staged digest if a concurrent poll settles its message as read
   await seedChatBaseline();
   const fetcher = rollingChannel({ head: 1, readThrough: 0, muted: false });
   native.present.mockImplementationOnce(async (identifier) => {
-    await notificationWorkerStore.record(chatSource, { identityKey: chatIdentity, deliveryGeneration: 0 }, [], {
+    await recordScan(chatSource, { identityKey: chatIdentity, deliveryGeneration: 0 }, [], {
       lastSuccessAt: chatTime,
       chat: {
         window: { kind: 'complete' },
@@ -1039,7 +1105,7 @@ it.each([59, 60, 200])(
   'delivers another channel once while %i chat messages remain unresolved (NOTIFY-03)',
   async (size) => {
     const ids = idsFrom(91, size);
-    const channel = observedChannel(90);
+    const channel = { ...observedChannel(90), anchor: { orderedIds: idsFrom(1) } };
     // Without overlap or a timestamp on the old anchor, these messages must wait.
     // The largest case represents older pending batches no longer in this scan.
     const archived = size === 200;
@@ -1070,6 +1136,8 @@ it.each([59, 60, 200])(
     for (let round = 0; round < 4; round++) expect((await runChatDelivery(fetcher)).failedSources).toBe(0);
     const ledger = await readChatLedger();
     expect(ledger.chat?.pending.map(({ target }) => target.messageId).sort((a, b) => a - b)).toEqual(ids);
+    // A missing timestamp must not copy the 90-id boundary into every pending item.
+    expect(JSON.stringify(ledger.chat).length).toBeLessThan(size * 200);
     expect(ledger.deliveredIds).toEqual(['chat-message:300']);
     expect(native.present).toHaveBeenCalledOnce();
   }
@@ -1295,7 +1363,7 @@ it.each(['HTTP Date', 'response body', 'invalid HTTP Date'])(
     poll = 2;
     const record = vi.fn(notificationWorkerStore.record);
     expectDelivery(await runChatDelivery(fetcher, { store: { ...notificationWorkerStore, record } }), 1);
-    expect(record.mock.calls[0]?.[4]?.expectedNewIds).toEqual(['chat-message:103']);
+    expect(record.mock.calls[0]?.[2].newIds).toEqual(['chat-message:103']);
     expect(confirmations).toEqual(['101', '103', '102']);
     expect(native.present).toHaveBeenCalledTimes(1);
     expect(await readChatLedger()).toMatchObject({
@@ -1736,7 +1804,6 @@ it.each(['fast channel scan', 'consecutive slow channel scans', 'foreground rows
       expect(commitAt).toHaveBeenLastCalledWith(started + (slow ? 11_500 : 0));
       if (slow) {
         expect(channelAborted).toHaveBeenLastCalledWith(started + 10_000);
-        expect(record.mock.calls[0]?.[3].chat?.channels.size).toBe(0);
       }
       expect((await readChatLedger()).chat?.channels).toEqual({ 71: boundary });
       expect((await readChatLedger()).deliveredIds).toContain(`chat-message:${id}`);
@@ -1881,7 +1948,6 @@ it.each(['chat times out', 'account switches', 'reserve already reached'] as con
     } else {
       expect(await round).toMatchObject({ status: 'success', delivered: 1 });
       expectCalledOnce({ present: native.present, record });
-      expect(record.mock.calls[0]?.[3].chat?.directory).toBeUndefined();
       const committed = (await loadNotificationState()).sources[source];
       expect(committed.chat).toBeUndefined();
       expect(committed.deliveredIds).toEqual(['1']);

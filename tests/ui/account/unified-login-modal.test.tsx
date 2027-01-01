@@ -2454,6 +2454,52 @@ describe('Account center logout', () => {
 });
 
 describe('Account switching and recovery', () => {
+  it.each(['nodeseek', 'yaohuo'] as const)(
+    'keeps %s pending when closed during the first account check',
+    async (site) => {
+      const first = Promise.withResolvers<Response>();
+      const fetcher = jest.fn<Fetcher>(async () => siteAccountResponse(site));
+      const ui = await renderUnifiedRuntime(site, fetcher);
+      const { view, runtime } = ui;
+      await openLoginMethod(ui, site);
+      fetcher.mockClear().mockReturnValueOnce(first.promise);
+      try {
+        await fireEvent.press(view.getByText('检测登录'));
+        await waitFor(() => expect(fetcher).toHaveBeenCalled());
+        await fireEvent.press(view.getByTestId('unified-login-close'));
+        await waitFor(() => expect(runtime().read.accountSessionViewModels[site].currentUser?.id).toBe('7'));
+        expect(canReadPrivate(runtime, site, site + ':7')).toBe(false);
+      } finally {
+        await act(async () => first.resolve(siteAccountResponse(site)));
+      }
+      await expect(runtime().write.ensureWritableSession(site)).rejects.toMatchObject({ reason: 'identity_pending' });
+      expect((await loadSnapshot(site))?.handoffPending).toBe('choice');
+    }
+  );
+
+  it('offers manual login for an idle Yaohuo account choice after close and restart', async () => {
+    const site = 'yaohuo';
+    const fetcher: Fetcher = async () => siteAccountResponse(site);
+    let ui = await renderUnifiedRuntime(site, fetcher);
+    await openLoginMethod(ui, site);
+    await fireEvent.press(ui.view.getByText('检测登录'));
+    await ui.view.findByText(/^确认使用 @/);
+    await fireEvent.press(ui.view.getByTestId('unified-login-close'));
+    const needsChoice = () =>
+      expect(ui.runtime().read.readGateway.getReadPlan(site, 'feed')).toMatchObject({
+        state: 'blocked',
+        reason: 'login-required'
+      });
+    await waitFor(needsChoice);
+    await ui.view.unmount();
+    appQueryClient.clear();
+    ui = await renderUnifiedRuntime(site, fetcher);
+    await waitFor(needsChoice);
+    await openLoginMethod(ui, site);
+    await fireEvent.press(ui.view.getByText('检测登录'));
+    await fireEvent.press(await ui.view.findByText(/^确认使用 @/));
+    await waitFor(() => expect(ui.runtime().read.readGateway.getReadPlan(site, 'feed').state).toBe('ready'));
+  });
   it.each([
     { site: 'nodeseek', action: 'confirm' },
     { site: 'nodeseek', action: 'navigate' },

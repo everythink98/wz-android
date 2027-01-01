@@ -75,7 +75,10 @@ export function useAccountSessionAccess({ scope, verificationAppActiveRef, nodeS
         return { ...now, identityBlock: 'identity-unavailable' };
       if (!scope.isSiteReady(site) || record.isVerifying || accountCheck(record).action === 'initial')
         return { ...now, identityBlock: 'identity-pending' };
-      if (!now.sessionTransitionPending && !now.authenticated && !record.lastError)
+      if (
+        record.handoffPending === 'choice' ||
+        (!now.sessionTransitionPending && !now.authenticated && !record.lastError)
+      )
         return { ...now, identityBlock: 'login-required' };
     }
     return allowsForegroundReadDuringHandoff(

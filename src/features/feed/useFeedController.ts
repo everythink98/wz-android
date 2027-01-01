@@ -162,7 +162,7 @@ class RejectedFeedPage extends Error {
   }
 }
 
-function validate(page: FeedResponse, source: FeedSource, next?: Position, firstRead?: FirstRead) {
+function validate(page: FeedResponse, allowPartial: boolean, next?: Position, firstRead?: FirstRead) {
   const failed = Object.keys(page.errors);
   if (sourceDiagnosticSummary(page)?.isParseEmpty) {
     if (failed.length) throw new RejectedFeedPage(page.errors, next, firstRead);
@@ -170,7 +170,7 @@ function validate(page: FeedResponse, source: FeedSource, next?: Position, first
   }
   if (!failed.length) return;
   const usable =
-    source === 'all' &&
+    allowPartial &&
     page.items.length &&
     (!next || failed.every((site) => site === 'linuxdo' && page.errors.linuxdo?.kind === 'verification-required'));
   if (!usable) throw new RejectedFeedPage(page.errors, next, firstRead);
@@ -399,7 +399,7 @@ export function useFeedController(options: FeedOptions) {
               )
           }
         );
-        validate(response, feedSource, next, firstRead);
+        validate(response, all, next, firstRead);
         if (!all && !signal.aborted && !acceptRefresh(response))
           await client.cancelQueries({ queryKey: key, exact: true });
         if (!signal.aborted) pageReads.finishPage();
@@ -495,8 +495,8 @@ export function useFeedController(options: FeedOptions) {
     if (!refresh.refreshing || options.isAtTop?.() !== false) return true;
     const anchor = !refresh.automatic && options.restoreAnchor && options.visibleAnchor?.(shownFeedItems);
     if (!anchor || !createFeedPageProjection()([page], feedSource).items.some((row) => topicKey(row) === anchor.key)) {
-      // A failed read still needs its retry or verification action.
-      validate(page, feedSource);
+      // A partial page can only count as success when we can actually publish it.
+      validate(page, false);
       return false;
     }
     refresh.preserve(anchor);
@@ -751,7 +751,10 @@ export function useFeedController(options: FeedOptions) {
     newTopics,
     readingFilter,
     refreshFeed: () => refreshFeed(),
-    retrySource: all && data && page === 1 && !failure ? (site: Source) => refreshFeed({ retry: site }) : undefined,
+    retrySource:
+      all && data && page === 1 && !failure?.next && (!failure || failedFeedSources.length < enabledSources.length)
+        ? (site: Source) => refreshFeed({ retry: site })
+        : undefined,
     setCategoryFilter: (value: string) => {
       if (target.isCurrent()) selection.selectCategory(value);
     },

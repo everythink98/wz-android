@@ -3014,6 +3014,33 @@ describe('reader data storage authority', () => {
     }
   );
 
+  it('[DATA-02, USER-02] retains newer UID removals when an alias is unfollowed after clock rollback', async () => {
+    const day = (n: number) => '2026-02-0' + n + 'T00:00:00Z';
+    const user = { ...testForumUser('linuxdo', 'oldname', 'oldname'), linuxDoUserId: 888 };
+    const follow = { type: 'follow', user, enabled: true } as const;
+    const a = await openLoadedStore();
+    await a.commitReaderCommand({ ...follow, at: day(5) });
+    const older = await a.exportReaderDataBackup();
+    await a.commitReaderCommand({ ...follow, at: day(6), enabled: false });
+    const deleted = await a.exportReaderDataBackup();
+    await withFreshLibrary(async () => {
+      const current = { ...testForumUser('linuxdo', 'alice', 'alice'), linuxDoUserId: 888 };
+      const b = await openLoadedStore();
+      await b.commitReaderCommand({ ...follow, user: testForumUser('linuxdo', 'alice', 'alice'), at: day(3) });
+      await b.importReaderDataBackup(deleted);
+      expect((await exportedData(b)).followedUsers['linuxdo:alice']).toBeDefined();
+      await b.commitReaderCommand({ ...follow, user: current, at: day(4), enabled: false });
+      expect((await exportedData(b)).followedUsers).toEqual({});
+      const restored = await openLoadedStore();
+      await restored.importReaderDataBackup(older);
+      const data = await exportedData(restored);
+      expect(data.followedUsers).toEqual({});
+      expect(data.deletedRecords.followedUsers['linuxdo-uid:888']).toBe(day(6));
+      await restored.commitReaderCommand({ ...follow, at: day(7) });
+      expect((await exportedData(await reopen())).followedUsers['linuxdo:888']?.followedAt).toBe(day(7));
+    });
+  });
+
   it('keeps a new follow when an old list still offers removal of the same account (LIBRARY-02)', async () => {
     const store = await openLoadedStore();
     const user = testForumUser('linuxdo', '88', 'alice');

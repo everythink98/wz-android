@@ -16,6 +16,7 @@ export interface TopicAccess {
   appActive: boolean;
   commitReaderData: (command: ReaderCommand) => void;
   linuxDoIdentityKey?: string;
+  linuxDoReader?: string;
   notify: (message: string) => void;
   onRetryIdentityStatus: (source: SessionSource) => Promise<unknown> | unknown;
   onOpenTopic: (topic: Topic) => void;

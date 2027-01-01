@@ -64,7 +64,7 @@ import { linuxDoEditedReplyFromAction } from '@/sources/replyContent';
 import { prepareReplyContent, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { type WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { readNodeSeekPollJournalEntry } from '@/platform/persistence/nodeSeekPollJournal';
-import { RequestTimeoutError } from '@/platform/network/request';
+import { prepareRequestToSend, RequestTimeoutError } from '@/platform/network/request';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
 import { expectNoCalls } from '../checks';
 
@@ -561,6 +561,64 @@ describe('topic reply changes', () => {
       expect(hook.result.current.topicSession.state.replyContent).toBe('private edit draft');
     }
   });
+
+  it.each(['stable', 'changed', 'reading body'])(
+    'keeps private editor requests on the original route (%s)',
+    async (change) => {
+      const reply = { ...editableReply, contentMarkdown: undefined };
+      const opening = detailFor('linuxdo', {
+        isPrivateMessage: true,
+        privateMessageScope: { identityKey: 'linuxdo:123', sessionEpoch: 0 },
+        replies: [reply]
+      });
+      let route = new AbortController();
+      const sent = jest.fn();
+      const fetcher = jest.fn<typeof fetch>(async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (change === 'changed') route.abort();
+        if (path === '/session/csrf') return Response.json({ csrf: 'fixture' });
+        if (path === '/posts/101.json') {
+          const response = Response.json({
+            id: reply.commentId,
+            topic_id: 42,
+            post_number: reply.floor,
+            can_edit: true,
+            raw: 'edit source'
+          });
+          if (change === 'reading body') {
+            const read = response.text.bind(response);
+            response.text = async () => {
+              const body = await read();
+              route.abort();
+              return body;
+            };
+          }
+          return response;
+        }
+        prepareRequestToSend(init);
+        sent(path);
+        return Response.json({});
+      });
+      const { hook } = await seedAndRender({
+        topicDetail: opening,
+        topicReplies: [reply],
+        fetcher,
+        getReadRouteSignal: async () => route.signal
+      });
+      await actAndWait(() => hook.result.current.actions.editReply(reply));
+      expect(fetchPathnames(fetcher)).toContain('/posts/101.json');
+      const content = hook.result.current.topicSession.state.replyContent;
+      route = new AbortController();
+      await actAndWait(() =>
+        hook.result.current.actions.linuxDoEditor.onUseLinuxDoTemplate('7').catch(() => undefined)
+      );
+      expect(fetchPathnames(fetcher)).toContain('/session/csrf');
+      expect({ sent: sent.mock.calls, content }).toEqual({
+        sent: change === 'changed' ? [] : [['/discourse_templates/7/use']],
+        content: change === 'stable' ? 'edit source' : ''
+      });
+    }
+  );
 
   it.each(['revoked permission', 'newer raw'] as const)(
     'blocks an upload for a lazily loaded edit when the picker outlives %s',

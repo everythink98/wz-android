@@ -21,8 +21,9 @@ export const userQueryKeys = {
     ['forum', plan.source, 'user', { ...readIdentity(plan), ...userProfileIdentity(plan.source, reference) }] as const,
   resolution: (plan: ForumReadPlan, username: string) =>
     ['forum', plan.source, 'user-resolution', { ...readIdentity(plan), username: username.trim() }] as const,
-  refresh: (key: QueryKey, owner: string) => [...key, 'refresh', { owner }] as const,
-  lane: (key: QueryKey, lane: UserActivityTab) => [...key, lane] as const
+  refresh: (key: QueryKey, owner: string, uid?: number | null) => [...key, 'refresh', { owner, uid }] as const,
+  lane: (key: QueryKey, lane: UserActivityTab, uid?: number | null) =>
+    uid == null ? ([...key, lane] as const) : ([...key, lane, uid] as const)
 };
 
 export function userProfileQuery(

@@ -233,10 +233,11 @@ export function useTopicSiteRequests(
     }
     return run;
   }, [assertReplyNotEnded, assertWritableTicket, reject401Fetcher]);
-  const linuxDoFetcher = useCallback(
-    (trace: DiagnosticTrace, privateMessage?: boolean, signal?: AbortSignal) => {
-      const fetcher = withDiagnosticFetcher(trace, reject401Fetcher);
-      return privateMessage ? captureReadRoute(getReadRouteSignal).messageFetcher(fetcher, signal) : fetcher;
+  const linuxDoTransport = useCallback(
+    (trace?: DiagnosticTrace, privateMessage?: boolean, signal?: AbortSignal) => {
+      const fetcher = trace ? withDiagnosticFetcher(trace, reject401Fetcher) : reject401Fetcher;
+      const route = privateMessage ? captureReadRoute(getReadRouteSignal) : undefined;
+      return { fetcher: route ? route.messageFetcher(fetcher, signal) : fetcher, route };
     },
     [getReadRouteSignal, reject401Fetcher]
   );
@@ -277,7 +278,7 @@ export function useTopicSiteRequests(
         };
         const expectPrivateMessage = privateReplyTarget(replyTopic, editedReply);
         // Uploads start with the rules read before the file is prepared.
-        const actionFetcher = uploadFetcher ?? linuxDoFetcher(trace, expectPrivateMessage, signal);
+        const actionFetcher = uploadFetcher ?? linuxDoTransport(trace, expectPrivateMessage, signal).fetcher;
         const read = withRequestBeforeSend(actionFetcher, assertBeforeSend);
         const write = writeFetcher(actionFetcher, assertBeforeSend, delivery ?? dispatchState);
         const transport = {
@@ -387,8 +388,8 @@ export function useTopicSiteRequests(
       }
     }
     return request;
-  }, [assertWritableTicket, currentWritableTicket, linuxDoFetcher, linuxDoUserAgent, notify, openLogin]);
-  return { runNodeSeekRequest, materializeNodeSeekPolls, runYaohuoRequest, runLinuxDoRequest, linuxDoFetcher };
+  }, [assertWritableTicket, currentWritableTicket, linuxDoTransport, linuxDoUserAgent, notify, openLogin]);
+  return { runNodeSeekRequest, materializeNodeSeekPolls, runYaohuoRequest, runLinuxDoRequest, linuxDoTransport };
 }
 
 export type TopicSiteRequests = ReturnType<typeof useTopicSiteRequests>;
