@@ -64,12 +64,7 @@ import type {
 import type { TopicSiteRequests, SiteActionRequests } from './useTopicSiteRequests';
 import { replyCursorFor } from './replyWriteRefresh';
 import type { ReplyRefreshTarget, ReplyWindow } from '../model/replyPagination';
-import {
-  commitReplyDeletion,
-  commitReplyEdit,
-  markReplyWindowsStale,
-  updateReplyWindows
-} from '../model/topicReplyViews';
+import { commitReplyDeletion, commitReplyEdit, markReplyWindowsStale } from '../model/topicReplyViews';
 import {
   canDeleteTopicReply,
   replyEditTargetIsCurrent,
@@ -482,8 +477,7 @@ export function useTopicReplyActions({
                     { commentId: edit.commentId, contentMarkdown: sentEditContent },
                     actionTopic.source
                   );
-                  updateReplyWindows(queryClient, keys, update);
-                  markReplyWindowsStale(queryClient, keys);
+                  markReplyWindowsStale(queryClient, keys, update);
                 }
                 await settleReply(ticket);
               },

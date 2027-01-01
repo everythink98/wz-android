@@ -6,7 +6,7 @@ import {
   readingResumeAnchor,
   selectDiscourseVisited
 } from './discourseReading';
-import { createTopicListItemStateIndex, getTopicListItemStateFromIndex } from './topicListItemState';
+import { getTopicListItemStateFromIndex } from './topicListItemState';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import type { Topic } from './models';
 
@@ -48,7 +48,7 @@ describe('Discourse reading facts', () => {
     );
     const reading = selectDiscourseVisited({ 1: entry });
     const reader = createEmptyReaderData();
-    const index = createTopicListItemStateIndex({ ...reader, history: {}, reading });
+    const index = { ...reader, history: {}, reading };
     const topic: Topic = { id: '1', source: 'linuxdo', title: 'old', author: '', createdAt: '', url: '' };
     expect(getTopicListItemStateFromIndex(index, topic)).toMatchObject({ read: true, hasNewReplies: true });
     expect(getTopicListItemStateFromIndex(index, { ...topic, source: 'nodeseek' }).read).toBe(false);

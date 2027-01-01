@@ -1133,9 +1133,7 @@ describe('topic query controller', () => {
         await waitForReplies(hook, [firstReply]);
         if (entry === 'previous-page') {
           await actAndWait(() =>
-            expect(
-              hook.result.current.controller.requestLocation({ kind: 'reply', target: { commentId: 135, floor: 35 } })
-            ).resolves.toBe('window-ready')
+            hook.result.current.controller.requestLocation({ kind: 'reply', target: { commentId: 135, floor: 35 } })
           );
           await waitForReplies(hook, [anchorReply]);
           await actAndWait(() =>
@@ -1156,7 +1154,7 @@ describe('topic query controller', () => {
                   : entry === 'previous-page'
                     ? controller.loadPreviousReplies()
                     : controller.requestLocation({ kind: 'reply', target: { floor: 25, commentId: 125 } });
-          await expect(outcome).resolves.toBe('verification-required');
+          await outcome;
         });
       }
       await waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
@@ -1220,9 +1218,7 @@ describe('topic query controller', () => {
     });
     await waitForReplies(hook, [firstReply]);
     await actAndWait(() =>
-      expect(
-        hook.result.current.controller.requestLocation({ kind: 'reply', target: { commentId: 125, floor: 25 } })
-      ).resolves.toBe('verification-required')
+      hook.result.current.controller.requestLocation({ kind: 'reply', target: { commentId: 125, floor: 25 } })
     );
     const [site, , ticket] = verify.mock.calls[0];
     expect(site).toBe('nodeseek');

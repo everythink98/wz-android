@@ -352,7 +352,7 @@ function TopicScenarioScreen({
       topicFavorite: favorite,
       loadMoreReplies: completePreviewRead,
       loadPreviousReplies: completePreviewRead,
-      requestLocation: async () => 'stale' as const,
+      requestLocation: () => undefined,
       retryReplies: completePreviewRead,
       toggleReplyQuote: completePreviewRead,
       toggleTopicBodyQuote: completePreviewRead,

@@ -19,6 +19,7 @@ import {
   type ReplyCursorPosition,
   type ReplyPageParam
 } from './model/replyPagination';
+import type { TopicReadRecovery } from './model/types';
 import type { useTopicReplyWindow, RefreshRequest } from './useTopicReplyWindow';
 import { readAfterReplyWrite, replyCursorFor, type ReplyWrite } from './actions/replyWriteRefresh';
 import {
@@ -42,7 +43,7 @@ import { filterTopicReplies } from './model/topicDerivedData';
 
 export type TopicReadRun = {
   isCurrent: () => boolean;
-  recovery?: { owns: () => boolean; signal?: AbortSignal };
+  recovery?: TopicReadRecovery;
   pending?: Set<QueryKey>;
 };
 

@@ -4,9 +4,9 @@ import { findReplyLocation } from '@/domain/forum/replyLocation';
 import type { Reply, ReplyBody, TopicDetail } from '@/domain/forum/models';
 import { getQueryEntry, markQueryStale, projectQueryData } from '@/platform/query/queryEntry';
 import { authenticatedReadAt, type ForumReadPlans } from '@/domain/forum/readPlan';
-import { forumQueryKeys, forumReplyWindowKeys } from '@/platform/query/serverState';
+import { forumQueryKeys, forumReplyWindowKeys, type ReplyWindowScope } from '@/platform/query/serverState';
 import {
-  mapReplyPages,
+  replyWindowProjection,
   removeReplyFromDetail,
   topicHasCompleteReplies,
   type ReplyDeletion,
@@ -15,11 +15,7 @@ import {
 } from './replyPagination';
 import type { ReplyEditTarget } from './types';
 
-type ReplyScope = {
-  detailKey: QueryKey;
-  repliesReadPlanScope: string;
-  quotedReplyKey?: QueryKey;
-};
+type ReplyScope = ReplyWindowScope & { quotedReplyKey?: QueryKey };
 export type ReplyViewKeys = ReplyScope & { repliesKey: QueryKey };
 
 export function replyQuoteKey(access: ForumReadPlans<'topic' | 'reply'>, topicId: string, floor?: number) {
@@ -31,31 +27,29 @@ type ReplyUpdate = (replies: Reply[]) => Reply[];
 type ReplyTotals = { totalCount?: number; replyWatermark?: number };
 
 // A write owns the access scope. Windows may mount or disappear while it is in flight.
-function windowKeys(client: QueryClient, scope: ReplyScope, includeStaged = false) {
-  return forumReplyWindowKeys(client, scope.detailKey, scope.repliesReadPlanScope, includeStaged);
-}
-
-export function markReplyWindowsStale(client: QueryClient, scope: ReplyScope) {
-  for (const key of windowKeys(client, scope)) markQueryStale(client, key);
-}
-
 export function updateReplyWindows(
   client: QueryClient,
   scope: ReplyScope,
   update: ReplyPageChange,
   confirmedTarget?: string
 ) {
-  for (const key of windowKeys(client, scope, Boolean(confirmedTarget))) {
-    projectQueryData<ReplyWindow>(
-      client,
-      key,
-      (data) => {
-        const pages = mapReplyPages(data.pages, update);
-        return pages === data.pages ? data : { ...data, pages };
-      },
-      confirmedTarget
-    );
-  }
+  const { windows, includingStaged } = forumReplyWindowKeys(client, scope);
+  const project = replyWindowProjection(update);
+  for (const key of confirmedTarget ? includingStaged : windows)
+    projectQueryData(client, key, project, confirmedTarget);
+  return windows;
+}
+
+export function markReplyWindowsStale(
+  client: QueryClient,
+  scope: ReplyScope,
+  update?: ReplyPageChange,
+  confirmedTarget?: string
+) {
+  const windows = update
+    ? updateReplyWindows(client, scope, update, confirmedTarget)
+    : forumReplyWindowKeys(client, scope).windows;
+  for (const key of windows) markQueryStale(client, key);
 }
 
 // One post can occur in the opening, an embedded seed and several live or staged windows.
@@ -83,6 +77,10 @@ export function updatePostViews(
   });
 }
 
+function validCount(value?: number) {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 export function commitReplySnapshot(
   client: QueryClient,
   detailKey: QueryKey,
@@ -95,14 +93,8 @@ export function commitReplySnapshot(
     detailKey,
     (detail) => {
       const replies = update ? update(detail.replies) : detail.replies;
-      const replyCount =
-        totalCount !== undefined && Number.isSafeInteger(totalCount) && totalCount >= 0
-          ? totalCount
-          : detail.replyCount;
-      const watermark =
-        replyWatermark !== undefined && Number.isSafeInteger(replyWatermark) && replyWatermark >= 0
-          ? replyWatermark
-          : detail.replyWatermark;
+      const replyCount = validCount(totalCount) ?? detail.replyCount;
+      const watermark = validCount(replyWatermark) ?? detail.replyWatermark;
       if (replies === detail.replies && replyCount === detail.replyCount && watermark === detail.replyWatermark)
         return detail;
       return { ...detail, replies, replyCount, replyWatermark: watermark };
@@ -120,8 +112,7 @@ export function commitReplyDeletion(client: QueryClient, scope: ReplyViewKeys, d
   // A reply read can publish a newer total while leaving the opening rows untouched.
   const pages = opening?.isInvalidated && !window?.isInvalidated ? window?.data?.pages : undefined;
   notifyManager.batch(() => {
-    updateReplyWindows(client, scope, deletion, identity);
-    markReplyWindowsStale(client, scope);
+    markReplyWindowsStale(client, scope, deletion, identity);
     if (scope.quotedReplyKey && target.kind === 'comment-id') {
       const quote = getQueryEntry<Reply>(client, scope.quotedReplyKey);
       if (quote && (!quote.state.data || quote.state.data.commentId === target.commentId)) quote.reset();
@@ -165,10 +156,19 @@ export function commitReplyEdit(
   };
   const fields = Object.keys(body) as (keyof BodyRevision)[];
   const identity = 'reply:' + commentId;
+  // A seed and its reversed window can reference the same row. Keep that
+  // sharing for this receipt, without merging rows with different permissions.
+  const revisions = new WeakMap<Reply, Reply>();
   const replace = (items: Reply[]) => {
     const target = findReplyLocation(items, { commentId });
-    if (!target || fields.every((field) => target[field] === body[field])) return items;
-    return items.map((item) => (item === target ? { ...item, ...body } : item));
+    if (!target) return items;
+    let next = revisions.get(target);
+    if (!next) {
+      if (fields.every((field) => target[field] === body[field])) return items;
+      next = { ...target, ...body };
+      revisions.set(target, next);
+    }
+    return items.map((item) => (item === target ? next : item));
   };
   notifyManager.batch(() => {
     updateReplyWindows(client, scope, replace, identity);

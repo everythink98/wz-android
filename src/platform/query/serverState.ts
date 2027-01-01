@@ -247,26 +247,24 @@ export function forumReplyWindowOwner(key: QueryKey): string | undefined {
   if (isRecord(options) && typeof options.windowOwner === 'string') return options.windowOwner;
 }
 
-export function forumReplyWindowKeys(
-  queryClient: QueryClient,
-  topicKey: QueryKey,
-  readPlanScope: string,
-  includeStaged = false
-): QueryKey[] {
+export type ReplyWindowScope = { detailKey: QueryKey; repliesReadPlanScope: string };
+
+// Select existing windows once, including requests which started before their
+// parent was published. Prefix matching alone could also select private topics.
+export function forumReplyWindowKeys(client: QueryClient, { detailKey, repliesReadPlanScope }: ReplyWindowScope) {
+  const prefix = [...detailKey, 'replies', { readPlanScope: repliesReadPlanScope }];
   const windows: QueryKey[] = [];
-  for (const order of ['oldest', 'newest'] as const) {
-    const shared = forumQueryKeys.replies(topicKey, order, readPlanScope);
-    windows.push(shared);
-    for (const { queryKey } of queryClient.getQueryCache().findAll({ queryKey: shared })) {
-      const kind = replyWindowKind(queryKey, shared.length);
-      if (!kind || (kind === 'staged' && !includeStaged)) continue;
-      const owner = forumReplyWindowOwner(queryKey);
-      if (owner === undefined && kind === 'window') continue;
-      const window = forumQueryKeys.replies(topicKey, order, readPlanScope, owner);
-      if (hashKey(queryKey.slice(0, shared.length)) === hashKey(window)) windows.push(queryKey);
-    }
+  const includingStaged: QueryKey[] = [];
+  for (const { queryKey: key } of client.getQueryCache().findAll({ queryKey: prefix })) {
+    const kind = replyWindowKind(key, prefix.length);
+    const view = key[prefix.length - 1];
+    if (!kind || !isRecord(view) || (view.order !== 'oldest' && view.order !== 'newest')) continue;
+    const expected = forumQueryKeys.replies(detailKey, view.order, repliesReadPlanScope, forumReplyWindowOwner(key));
+    if (hashKey(key.slice(0, prefix.length)) !== hashKey(expected)) continue;
+    includingStaged.push(key);
+    if (kind === 'window') windows.push(key);
   }
-  return windows;
+  return { windows, includingStaged };
 }
 
 export function createAppQueryClient() {

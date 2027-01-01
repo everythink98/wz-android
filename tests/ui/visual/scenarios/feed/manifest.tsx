@@ -3,7 +3,7 @@ import { useMemo } from 'react';
 import type { ReadingFilter } from '@/domain/forum/feed';
 import { defaultFeedFilters } from '@/domain/forum/feedOptions';
 import type { Category, FeedSource, Source, SourceFeedFilter, Topic } from '@/domain/forum/models';
-import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { topicKey } from '@/domain/forum/entityKeys';
 import { FeedScreen } from '@/features/feed/FeedScreen';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -60,14 +60,14 @@ function FeedScenario({ state }: { state: FeedScenarioState }) {
     state === 'reading-favorite'
       ? Object.fromEntries(items.map((item) => [topicKey(item), { topic: item, savedAt: '2026-07-14T00:00:00.000Z' }]))
       : {};
-  const topicStateIndex: TopicListItemStateIndex = {
+  const topicStateIndex = createTopicListItemStateStore({
     favorites: favoriteRecords,
     history:
       state === 'data' && items[0]
         ? { [topicKey(items[0])]: { topic: items[0], savedAt: '2026-07-14T00:00:00.000Z' } }
         : {},
-    listDensity: settings.listDensity
-  };
+    settings
+  });
   const feedFilter: SourceFeedFilter | undefined =
     state === 'new-topics' ? 'latest' : feedSource === 'linuxdo' ? 'hot' : undefined;
   const busy = state === 'loading';

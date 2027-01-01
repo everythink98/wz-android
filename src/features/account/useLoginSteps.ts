@@ -1,8 +1,7 @@
 import { useEffect, useLayoutEffect, type RefObject } from 'react';
 import {
-  accountAwaitingChoice,
-  mayRequireLoginChoice,
-  reduceCustomLoginState,
+  resolveLoginVerification,
+  type CustomLoginVerifyingState,
   type CustomLoginState
 } from '@/domain/session/customLoginMachine';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
@@ -12,15 +11,11 @@ import { errorMessage } from '@/platform/network/errors';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { subscribeBackground } from '@/ui/hooks/useScopedVisit';
 
-export type CustomLoginCheck = {
-  isCurrent(): boolean;
-  choicePending: boolean;
-  decideLogin(result: AccountReconcileResult): 'accept' | 'choose' | 'retry';
-};
+type LoginResult = AccountReconcileResult & { nextLogin?: CustomLoginState };
 
 export type LoginCheckActions = {
   onConfirmedReauthentication: (site: SessionSite) => void;
-  reconcileAccountStatus: (site: SessionSite, check: CustomLoginCheck) => Promise<AccountReconcileResult>;
+  reconcileCustomLogin: (attempt: CustomLoginVerifyingState, isCurrent: () => boolean) => Promise<LoginResult>;
   prepareLinuxDoCookieResponseBarrier: () => Promise<void>;
 };
 
@@ -34,49 +29,33 @@ type LoginSteps = {
   state: CustomLoginState | null;
   appActive: boolean;
   optionsRef: RefObject<LoginCheckActions>;
-  dispatch: (event: Parameters<typeof reduceCustomLoginState>[1]) => CustomLoginState | null;
   commitState: (next: CustomLoginState) => void;
   prepareBrowser: PrepareBrowserLogin;
   finishCheck: (next: CustomLoginState | null, sessionId: string) => void;
 };
 
 async function verify(
-  current: Extract<CustomLoginState, { phase: 'verifying' }>,
+  current: CustomLoginVerifyingState,
   isCurrent: () => boolean,
   optionsRef: LoginSteps['optionsRef'],
   commitState: LoginSteps['commitState'],
   finishCheck: LoginSteps['finishCheck']
 ) {
-  const { sessionId, attemptId, site } = current;
-
-  const verificationEvent = (reconciled: AccountReconcileResult) =>
-    ({ type: 'verify-resolved', sessionId, attemptId, reconciled }) as const;
-  let reconciled: AccountReconcileResult;
-  let decision: CustomLoginState | undefined;
+  const { sessionId, site } = current;
+  let reconciled: LoginResult;
   try {
-    reconciled = await optionsRef.current.reconcileAccountStatus(site, {
-      isCurrent,
-      choicePending: mayRequireLoginChoice(current),
-      decideLogin(result) {
-        decision = reduceCustomLoginState(current, verificationEvent(result));
-        if (decision.phase === 'confirmed') return 'accept';
-        return accountAwaitingChoice(decision) ? 'choose' : 'retry';
-      }
-    });
+    reconciled = await optionsRef.current.reconcileCustomLogin(current, isCurrent);
   } catch (error) {
     reconciled = { status: 'unknown', error: errorMessage(error), errorInfo: sourceErrorFromUnknown(site, error) };
   }
   if (!isCurrent()) return;
-  const event = verificationEvent(reconciled);
-  const next = decision && 'session' in reconciled ? decision : reduceCustomLoginState(current, event);
+  const next = reconciled.nextLogin ?? resolveLoginVerification(current, reconciled);
   if (site === 'linuxdo' && next.phase !== 'confirmed' && next.phase !== 'confirmation_pending') {
     try {
       await optionsRef.current.prepareLinuxDoCookieResponseBarrier();
     } catch {
       if (isCurrent())
-        commitState(
-          reduceCustomLoginState(current, { ...event, reopenError: '登录会话交接未完成，请重新检测或重新打开登录。' })
-        );
+        commitState(resolveLoginVerification(current, reconciled, '登录会话交接未完成，请重新检测或重新打开登录。'));
       return;
     }
   }
@@ -108,7 +87,6 @@ export function useLoginSteps({
   state,
   appActive,
   optionsRef,
-  dispatch,
   commitState,
   prepareBrowser,
   finishCheck
@@ -123,16 +101,12 @@ export function useLoginSteps({
       current.pendingReceipt.reason !== 'site-login-webview'
     )
       return;
-    const interrupt = () =>
-      dispatch({
-        type: 'verify-resolved',
-        sessionId: current.sessionId,
-        attemptId: current.attemptId,
-        reconciled: { status: 'stale' }
-      });
+    const interrupt = () => {
+      if (login.current === current) commitState(resolveLoginVerification(current, { status: 'stale' }));
+    };
     if (appActive) return subscribeBackground(interrupt);
     interrupt();
-  }, [appActive, verification, dispatch, login]);
+  }, [appActive, verification, commitState, login]);
 
   const step = state?.phase === 'browser_otp_prepare' ? state : verification;
   useEffect(() => {

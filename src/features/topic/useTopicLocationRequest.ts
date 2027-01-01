@@ -1,5 +1,4 @@
 import { createRef, useCallback, useEffect, useLayoutEffect, useState, useReducer } from 'react';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { findReadingResumeReply } from '@/domain/forum/discourseReading';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
 import { replyKey } from '@/domain/forum/feed';
@@ -13,10 +12,9 @@ import type {
   TopicDetail,
   TopicLocationTarget
 } from '@/domain/forum/models';
-import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
+import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 import type { RefreshAnchor } from './model/replyPagination';
-import { filterTopicReplies } from './model/topicDerivedData';
-import type { ReplyFilter } from './model/types';
+import type { ReplyFilter, TopicReadRecovery } from './model/types';
 
 export type EntryChoice =
   | { location?: TopicLocationTarget; waitFor?: 'window' | 'viewport' }
@@ -26,12 +24,7 @@ export type PositionCommand =
   | { kind: 'resume'; location: TopicLocationTarget; anchor: ReadingAnchor }
   | { kind: 'refresh'; location: TopicLocationTarget; anchor: RefreshAnchor }
   | { kind: 'order' };
-export type ReplyLocationRequestOutcome = 'window-ready' | Exclude<ReadResumeOutcome, 'completed'>;
-export type LocationRecovery = {
-  accepts: (reply: Reply) => boolean;
-  settle: (outcome: ReadResumeOutcome) => void;
-  defer: (present: () => void) => void;
-};
+export type WindowResult = ReadResumeOutcome | { present: () => void };
 type Options = {
   input: { scope: string; entry?: string; reader?: string; confirmed?: boolean };
   session: ReturnType<typeof useTopicReplyView>;
@@ -42,7 +35,7 @@ type Options = {
   replies: readonly Reply[];
   firstWindowReady: boolean;
   choose: () => EntryChoice | undefined;
-  load: (target: ReplyLocationTarget, recovery: LocationRecovery) => Promise<ReadResumeOutcome>;
+  load: (target: ReplyLocationTarget, recovery?: TopicReadRecovery) => Promise<WindowResult>;
 };
 
 // A cache miss cannot prove a resume floor disappeared. Only the requested
@@ -260,51 +253,30 @@ export function useTopicLocationRequest(options: Options) {
     if (current?.phase === 'positioning') owner.set(requeue(current));
   }, [owner]);
 
-  async function read(request: Position, target: ReplyLocationTarget): Promise<ReplyLocationRequestOutcome> {
-    const pending: Position = { ...request, phase: 'loading' };
-    owner.set(pending);
-    function settle(outcome: ReadResumeOutcome) {
-      const latest = owner.get();
-      if (!latest || latest.command !== pending.command || latest.phase === 'positioning') return;
-      switch (outcome) {
-        case 'completed':
-          owner.set({ ...pending, phase: 'positioning' });
-          break;
-        case 'verification-required':
-          owner.set({ ...latest, phase: 'verifying' });
-          break;
-        default:
-          owner.set(
-            latest.command?.kind === 'entry' || latest.command?.kind === 'resume'
-              ? { input, phase: 'unresolved' }
-              : finished(latest)
-          );
-      }
+  // Verification continues the original intent. Replacing a command, even by
+  // another jump to the same floor, retires the previous result immediately.
+  async function read(
+    request: Position,
+    target: ReplyLocationTarget,
+    recovery?: TopicReadRecovery
+  ): Promise<ReadResumeOutcome> {
+    const { command } = request;
+    if (!command) return 'stale';
+    const current: Position = { ...request, phase: 'loading' };
+    owner.set(current);
+    const result = await load(target, recovery);
+    if (owner.get() !== current) return 'stale';
+    if (typeof result === 'object') {
+      owner.set({ ...current, phase: 'verifying', present: result.present });
+      return 'verification-required';
     }
-    const result = await load(target, {
-      // Keep the user's projection on an implicit resume. Decide on the
-      // actual readable successor, before replacing the current window.
-      accepts: (reply) =>
-        request.command?.kind !== 'resume' ||
-        (!!detail &&
-          filterTopicReplies({
-            ...view.filters,
-            source: detail.source,
-            topicDetail: detail,
-            topicReplies: [reply]
-          }).length > 0),
-      settle,
-      defer(present) {
-        const current = owner.get();
-        if (current === pending || (current?.command === pending.command && current?.phase === 'verifying'))
-          owner.set({ ...pending, phase: 'verifying', present });
-      }
-    });
-    if (owner.get()?.command !== pending.command) return 'stale';
-    if (owner.get() === pending) settle(result);
-    return result === 'completed' ? 'window-ready' : result;
+    if (result === 'completed') owner.set({ ...current, phase: 'positioning' });
+    else if (result === 'verification-required') owner.set({ ...current, phase: 'verifying' });
+    else if (command.kind === 'entry' || command.kind === 'resume')
+      owner.set({ input: current.input, phase: 'unresolved' });
+    else owner.set(finished(current));
+    return result;
   }
-
   useLayoutEffect(() => {
     if (owner.get() !== saved) return;
     if (!focused && (phase === 'loading' || phase === 'verifying')) {
@@ -322,27 +294,25 @@ export function useTopicLocationRequest(options: Options) {
     present();
   }, [owner, command, present]);
 
-  async function jump(to: TopicLocationTarget, kind: 'manual' | 'receipt'): Promise<ReplyLocationRequestOutcome> {
-    if (!detail || !ownsVisit()) return 'stale';
+  async function jump(to: TopicLocationTarget, kind: 'manual' | 'receipt') {
+    if (!detail || !ownsVisit()) return;
     if (kind === 'manual') owner.interact();
     const location = resolveTopicLocation(detail, to)!;
     // A replacement jump must not uncover an unfinished reading entry.
     const next: Position = { input, phase: 'positioning', command: { kind, location }, waitFor: owner.get()?.waitFor };
     if (location.kind === 'reply') {
-      if (kind === 'manual') return read(next, location.target);
+      if (kind === 'manual') {
+        await read(next, location.target);
+        return;
+      }
       // Resolve against the window just published by the write, after React
       // has switched the reader to it. The old render can still show another page.
       next.phase = 'requested';
     }
     owner.set(next);
-    return 'window-ready';
   }
 
-  const manual = useCommittedRef(jump);
-  const requestLocation = useCallback(
-    (to: TopicLocationTarget) => (visit.isCurrent() ? manual.current(to, 'manual') : Promise.resolve('stale' as const)),
-    [visit, manual]
-  );
+  const requestLocation = useVisitCallback(visit, (to: TopicLocationTarget) => jump(to, 'manual'));
   // On re-entry the previous projection may still contain the right key at
   // the wrong index. Only a first mount can start directly before acceptance.
   const accepted = !saved || command === saved.command;
@@ -370,6 +340,11 @@ export function useTopicLocationRequest(options: Options) {
     target,
     unresolved: phase === 'unresolved',
     requestLocation,
+    async resume(target: ReplyLocationTarget, recovery: TopicReadRecovery): Promise<ReadResumeOutcome> {
+      const current = owner.get();
+      if (current?.phase !== 'verifying' || !recovery.owns()) return 'stale';
+      return read(current, target, recovery);
+    },
     locateCreatedReply: (target: ReplyLocationTarget) => void jump({ kind: 'reply', target }, 'receipt'),
     restoreRefreshPosition(anchor: RefreshAnchor) {
       const current = owner.get();

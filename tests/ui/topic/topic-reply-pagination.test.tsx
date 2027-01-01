@@ -217,11 +217,7 @@ describe('topic reply pagination', () => {
       const { before, replies, target, readGateway } = nodeSeekRefresh();
       const first = await renderTopicController({ routeKey: 'first', readGateway });
       await waitForReplies(first, before.replies);
-      await actAndWait(() =>
-        expect(first.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 36 } })).resolves.toBe(
-          'window-ready'
-        )
-      );
+      await actAndWait(() => first.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 36 } }));
       await waitForReplies(first, target.items);
       await actAndWait(() => first.result.current.controller.readingEntry.onViewportConfirmed());
       const current = first.result.current.controller;
@@ -1143,11 +1139,7 @@ describe('topic reply pagination', () => {
     await waitForReplies(hook, [opening]);
     await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
     await waitForReplies(hook, [tail]);
-    await actAndWait(() =>
-      expect(hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 35 } })).resolves.toBe(
-        'window-ready'
-      )
-    );
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 35 } }));
     await waitForReplies(hook, [target]);
 
     const { pending: loadMore } = await actStart(() => hook.result.current.controller.loadMoreReplies());

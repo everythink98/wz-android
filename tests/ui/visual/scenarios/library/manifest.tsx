@@ -2,7 +2,7 @@ import { topicKey } from '@/domain/forum/entityKeys';
 import type { LibraryTab } from '@/domain/forum/feed';
 import type { Category, Topic } from '@/domain/forum/models';
 import type { Source } from '@/domain/forum/sourceCatalog';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import type { FollowedUserRow, TopicRecord } from '@/domain/reader/readerData';
 import { LibraryScreen } from '@/features/library/LibraryScreen';
 import { allLibraryFilters, resolveLibraryFilters } from '@/features/library/model/libraryFilters';
@@ -89,7 +89,7 @@ function LibraryScenario({ empty, tab }: { empty: boolean; tab: LibraryTab }) {
   const sources = empty ? [] : ALL_VISUAL_SOURCES;
   const records = empty ? [] : createRecords();
   const membership = Object.fromEntries(records.map(({ topic }) => [topicKey(topic), true]));
-  const topicStateIndex = createTopicListItemStateIndex({ favorites: membership, history: membership, settings });
+  const topicStateIndex = createTopicListItemStateStore({ favorites: membership, history: membership, settings });
   return (
     <LibraryScreen
       active

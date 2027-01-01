@@ -11,32 +11,16 @@ export interface TopicListItemState {
   read: boolean;
   hasNewReplies?: boolean;
 }
-export interface TopicListItemStateIndex {
-  reading?: DiscourseVisitedState;
-  favorites: ReaderMembership['favorites'];
-  history: ReaderMembership['history'];
-  listDensity: ReaderSettings['listDensity'];
-}
-
-type TopicListItemStateData = Pick<ReaderMembership, 'favorites' | 'history'> & {
+export type TopicListItemStateIndex = Pick<ReaderMembership, 'favorites' | 'history'> & {
   reading?: DiscourseVisitedState;
   settings: Pick<ReaderSettings, 'listDensity'>;
 };
-
-export function createTopicListItemStateIndex(data: TopicListItemStateData): TopicListItemStateIndex {
-  return {
-    ...(data.reading ? { reading: data.reading } : {}),
-    favorites: data.favorites,
-    history: data.history,
-    listDensity: data.settings.listDensity
-  };
-}
 
 export function getTopicListItemStateFromIndex(index: TopicListItemStateIndex, topic: Topic): TopicListItemState {
   const key = topicKey(topic);
   return {
     favorite: Object.hasOwn(index.favorites, key),
-    listDensity: index.listDensity,
+    listDensity: index.settings.listDensity,
     read: isTopicVisited(index.history, topic, index.reading?.visited),
     ...(topic.source === 'linuxdo' && !topic.isPrivateMessage && index.reading?.hasNewReplies.has(topic.id)
       ? { hasNewReplies: true }
@@ -93,7 +77,7 @@ export function createTopicListItemStateStore(initial: TopicListItemStateIndex) 
       if (
         next.history === index.history &&
         next.favorites === index.favorites &&
-        next.listDensity === index.listDensity &&
+        next.settings.listDensity === index.settings.listDensity &&
         next.reading === index.reading
       )
         return;
@@ -103,15 +87,10 @@ export function createTopicListItemStateStore(initial: TopicListItemStateIndex) 
   };
 }
 
-export type TopicListItemStateSource =
-  | TopicListItemStateIndex
-  | Pick<ReturnType<typeof createTopicListItemStateStore>, 'select' | 'getSnapshot' | 'subscribe'>;
-
-export function selectTopicListItemState(source: TopicListItemStateSource, topic: Topic): TopicListItemSelection {
-  if ('select' in source) return source.select(topic);
-  const snapshot = getTopicListItemStateFromIndex(source, topic);
-  return { getSnapshot: () => snapshot, subscribe: () => () => undefined };
-}
+export type TopicListItemStateSource = Pick<
+  ReturnType<typeof createTopicListItemStateStore>,
+  'select' | 'getSnapshot' | 'subscribe'
+>;
 
 export function isTopicVisited(history: ReaderMembership['history'], topic: Topic, visited?: ReadonlySet<string>) {
   return (

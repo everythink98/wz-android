@@ -47,7 +47,7 @@ import {
   type SearchRouteRuntimeValue
 } from '@/features/search/SearchRouteRuntime';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { expectCalledOnce, expectNoCalls } from '../checks';
 import { testForumUser } from '../../helpers/topicFixtures';
 
@@ -360,7 +360,7 @@ describe('account status queries', () => {
       },
       catalogCategories: [],
       notify: () => undefined,
-      topicStateIndex: createTopicListItemStateIndex(readerData)
+      topicStateIndex: createTopicListItemStateStore(readerData)
     };
     const options: StatusControllerOptions = {
       ...settledSession,

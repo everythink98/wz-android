@@ -1,6 +1,6 @@
 import type { SourceErrorInfo, Topic, UserReference } from '@/domain/forum/models';
 import { userDisplay, type UserFixture as UserProfile } from '../../../user/userDisplay';
-import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { UserScreen } from '@/features/user/UserScreen';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { AppButton } from '@/ui/controls/ButtonControls';
@@ -102,11 +102,11 @@ function UserScenario({ state, source }: { state: UserScenarioState; source: Use
         ? { kind: 'ordinary', message: '暂时无法刷新，请稍后重试。', retryable: true }
         : null;
   const requestedUser: UserReference = state === 'loading' ? unresolvedUser : loadedProfile;
-  const topicStateIndex: TopicListItemStateIndex = {
+  const topicStateIndex = createTopicListItemStateStore({
     favorites: {},
     history: {},
-    listDensity: settings.listDensity
-  };
+    settings
+  });
   return (
     <View style={{ flex: 1 }}>
       <UserScreen

@@ -29,7 +29,7 @@ import {
   pushUserRoute
 } from '@/app/appNavigation';
 import type { FeedResponse, FeedSource, Topic, UserIdentity } from '@/domain/forum/models';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { FeedRoute, FeedRouteRuntimeProvider, type FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
@@ -217,7 +217,7 @@ const styles = createAppStyles(
   fontFamilyValue(readerData.settings.uiFontFamily),
   readerData.settings.uiFontScale ?? 1
 );
-const topicStateIndex = createTopicListItemStateIndex(readerData);
+const topicStateIndex = createTopicListItemStateStore(readerData);
 const readGateway = {
   getTopic: jest.fn<ReadGateway['getTopic']>(),
   ...inactiveNewTopics,

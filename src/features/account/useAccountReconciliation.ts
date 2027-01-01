@@ -23,7 +23,7 @@ import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { AccountSessionScope } from './useAccountSessionAccess';
 import type { useLinuxDoCookieBarrier } from './useLinuxDoCookieBarrier';
 import type { useAccountStatusController } from './useAccountStatusController';
-import type { CustomLoginCheck } from './useLoginSteps';
+import type { LoginCheckActions } from './useLoginSteps';
 import type { createLinuxDoCookieHandoff } from './linuxDoCookieHandoff';
 import type { useSessionController } from './useSessionController';
 
@@ -101,14 +101,13 @@ export function useAccountReconciliation({
   appActive: boolean;
   surfaces: AuthSurfaceSnapshot;
 }) {
-  const probeAccountStatus = useLatestCallback(status.probeAccountStatus);
-  const settleAccountSessionHandoff = status.settleAccountSessionHandoff;
+  const { probeAccountStatus, settleAccountSessionHandoff } = status;
   const runAccountReconciliation = useLatestCallback(
     async (
       source: SessionSite,
       probeOptions: ReconcileAccountStatusOptions,
       origin?: AuthReconciliationOrigin
-    ): Promise<AccountReconcileResult> => {
+    ): ReturnType<Status['probeAccountStatus']> => {
       // Reserve the handoff immediately but let a replacement document claim it in this turn.
       if (origin?.kind === 'closed') await Promise.resolve();
       if (!isSourceEnabled(source)) return { status: 'stale' };
@@ -222,7 +221,7 @@ export function useAccountReconciliation({
       } catch (error) {
         return isCancelledError(error) || !isCurrent() ? { status: 'stale' } : unknownReconcileResult(source, error);
       }
-      if (login && !result.loginAccepted) return result;
+      if (login && result.nextLogin?.phase !== 'confirmed') return result;
       const snapshot = readAccountSessionSnapshot(source);
       // Closing, refreshing or restoring the account cannot make a choice for the user.
       if (!login && snapshot.handoffPending === 'choice') {
@@ -412,14 +411,15 @@ export function useAccountReconciliation({
     canResumeInterrupted,
     accountSessionViewModels
   ]);
-  const reconcileCustomLogin = useCallback(
-    (site: SessionSite, check: CustomLoginCheck) =>
+  const reconcileCustomLogin = useCallback<LoginCheckActions['reconcileCustomLogin']>(
+    (attempt, isCurrent) =>
       reconcileAccountStatus(
-        site,
+        attempt.site,
         {
+          attempt,
+          isCurrent,
           publishAnonymous: false,
-          ...check,
-          yaohuoIdentityOnly: site === 'yaohuo',
+          yaohuoIdentityOnly: attempt.site === 'yaohuo',
           foreground: true
         },
         { kind: 'custom-login' }

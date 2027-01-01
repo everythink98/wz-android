@@ -260,7 +260,7 @@ type CustomLoginSessionInitState = CustomLoginBaseState & {
   challengeVisible?: boolean;
 } & ({ resumeOtp: true; attemptId: string } | ({ resumeOtp?: false } & LoginVerification));
 
-type CustomLoginVerifyingState = CustomLoginBaseState & LoginVerification & { phase: 'verifying' };
+export type CustomLoginVerifyingState = CustomLoginBaseState & LoginVerification & { phase: 'verifying' };
 
 type CustomLoginConfirmationPendingState = Omit<CustomLoginVerifyingState, 'phase'> & {
   phase: 'confirmation_pending';
@@ -367,8 +367,7 @@ type LoginAttemptEvent =
   | { type: 'site-login-webview-login-detected'; needsSessionInit: boolean }
   | { type: 'session-init-completed' | 'session-init-challenge' | 'session-init-challenge-cleared' }
   | { type: 'session-init-failed'; message: string }
-  | { type: 'retry-confirmation' | 'restart-login' }
-  | { type: 'verify-resolved'; reconciled: AccountReconcileResult; reopenError?: string };
+  | { type: 'retry-confirmation' | 'restart-login' };
 
 type CustomLoginEvent = { sessionId: string } & (
   LoginSessionEvent | ({ nextAttemptId: string } & LoginStartEvent) | ({ attemptId: string } & LoginAttemptEvent)
@@ -832,6 +831,86 @@ function toCustomForm(
     lastReceipt,
     lastOutcome
   };
+}
+
+// The account owner must know whether this identity still needs approval before publishing it.
+export function resolveLoginVerification(
+  state: CustomLoginVerifyingState,
+  reconciled: AccountReconcileResult,
+  reopenError?: string
+): CustomLoginState {
+  if (reopenError) {
+    return {
+      ...state,
+      phase: 'confirmation_pending',
+      retryPhase: 'verifying',
+      notice: { tone: 'warning', message: reopenError }
+    };
+  }
+  const outcome = evaluateLoginOutcome(state.baseline, state.pendingReceipt, reconciled, state);
+  if (outcome.confirmed) {
+    return {
+      ...baseFields(state),
+      phase: 'confirmed',
+      attemptId: null,
+      notice: null,
+      lastOutcome: outcome,
+      confirmedUser: outcome.actualUser,
+      outcome
+    };
+  }
+  const observed = outcome.actualUser ? { ...state, lastObservedUserId: outcome.actualUser.id } : state;
+  const notice = formatLoginOutcomeNotice(outcome);
+  if (outcome.kind === 'choose-current-account' || reconciled.status === 'unknown' || reconciled.status === 'stale') {
+    if (
+      !state.verificationChallengeHandled &&
+      reconciled.status === 'unknown' &&
+      reconciled.errorInfo?.kind === 'verification-required'
+    ) {
+      if (state.site !== 'linuxdo') {
+        // The identity read was challenged. Keep the original receipt for the next read.
+        return {
+          ...baseFields(state),
+          phase: 'access_challenge',
+          attemptId: state.attemptId,
+          continuation: {
+            kind: 'check',
+            pendingReceipt: state.pendingReceipt,
+            approvedUserId: state.approvedUserId,
+            returnOnUnconfirmed: state.returnOnUnconfirmed
+          },
+          notice
+        };
+      }
+      return {
+        ...state,
+        phase: 'session_init',
+        challengeVisible: true,
+        verificationChallengeHandled: true,
+        notice
+      };
+    }
+    return { ...observed, phase: 'confirmation_pending', retryPhase: 'verifying', notice, lastOutcome: outcome };
+  }
+  const needsYaohuoVerification =
+    state.site === 'yaohuo' &&
+    state.pendingReceipt.kind === 'uncertain' &&
+    state.pendingReceipt.reason === 'yaohuo-risk' &&
+    !outcome.actualUser;
+  // Keep the candidate on the native form once inspected, so it cannot outlive a WebView account change.
+  if (state.returnOnUnconfirmed.kind === 'email' && outcome.kind !== 'ambiguous-baseline-account') {
+    return toEmailForm(observed, { enteredAccount: state.returnOnUnconfirmed.enteredAccount, notice });
+  }
+  const confirmWithoutWebView = state.site === 'linuxdo' && outcome.kind === 'ambiguous-baseline-account';
+  if ((state.returnOnUnconfirmed.kind === 'site_login_webview' && !confirmWithoutWebView) || needsYaohuoVerification) {
+    return toSiteLoginWebView(observed, {
+      attemptId: state.attemptId,
+      alternate: state.returnOnUnconfirmed.kind === 'site_login_webview' && state.returnOnUnconfirmed.alternate,
+      notice,
+      lastOutcome: outcome
+    });
+  }
+  return toCustomForm(observed, { notice, lastOutcome: outcome, bumpInlineGeneration: true });
 }
 
 export function isLoginEmail(value: string) {
@@ -1523,87 +1602,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       return state;
     }
 
-    case 'verifying': {
-      if (event.type !== 'verify-resolved') return state;
-      if (event.reopenError) {
-        return {
-          ...state,
-          phase: 'confirmation_pending',
-          retryPhase: 'verifying',
-          notice: { tone: 'warning', message: event.reopenError }
-        };
-      }
-      const outcome = evaluateLoginOutcome(state.baseline, state.pendingReceipt, event.reconciled, state);
-      if (outcome.confirmed) {
-        return {
-          ...baseFields(state),
-          phase: 'confirmed',
-          attemptId: null,
-          notice: null,
-          lastOutcome: outcome,
-          confirmedUser: outcome.actualUser,
-          outcome
-        };
-      }
-      const observed = outcome.actualUser ? { ...state, lastObservedUserId: outcome.actualUser.id } : state;
-      const notice = formatLoginOutcomeNotice(outcome);
-      if (
-        outcome.kind === 'choose-current-account' ||
-        event.reconciled.status === 'unknown' ||
-        event.reconciled.status === 'stale'
-      ) {
-        if (
-          !state.verificationChallengeHandled &&
-          event.reconciled.status === 'unknown' &&
-          event.reconciled.errorInfo?.kind === 'verification-required'
-        ) {
-          if (state.site !== 'linuxdo') {
-            // The identity read was challenged. Keep the original receipt for the next read.
-            return {
-              ...baseFields(state),
-              phase: 'access_challenge',
-              attemptId: state.attemptId,
-              continuation: {
-                kind: 'check',
-                pendingReceipt: state.pendingReceipt,
-                approvedUserId: state.approvedUserId,
-                returnOnUnconfirmed: state.returnOnUnconfirmed
-              },
-              notice
-            };
-          }
-          return {
-            ...state,
-            phase: 'session_init',
-            challengeVisible: true,
-            verificationChallengeHandled: true,
-            notice
-          };
-        }
-        return { ...observed, phase: 'confirmation_pending', retryPhase: 'verifying', notice, lastOutcome: outcome };
-      }
-      const needsYaohuoVerification =
-        state.site === 'yaohuo' &&
-        state.pendingReceipt.kind === 'uncertain' &&
-        state.pendingReceipt.reason === 'yaohuo-risk' &&
-        !outcome.actualUser;
-      // Keep the candidate on the native form once inspected, so it cannot outlive a WebView account change.
-      if (state.returnOnUnconfirmed.kind === 'email' && outcome.kind !== 'ambiguous-baseline-account') {
-        return toEmailForm(observed, { enteredAccount: state.returnOnUnconfirmed.enteredAccount, notice });
-      }
-      const confirmWithoutWebView = state.site === 'linuxdo' && outcome.kind === 'ambiguous-baseline-account';
-      if (
-        (state.returnOnUnconfirmed.kind === 'site_login_webview' && !confirmWithoutWebView) ||
-        needsYaohuoVerification
-      ) {
-        return toSiteLoginWebView(observed, {
-          attemptId: state.attemptId,
-          alternate: state.returnOnUnconfirmed.kind === 'site_login_webview' && state.returnOnUnconfirmed.alternate,
-          notice,
-          lastOutcome: outcome
-        });
-      }
-      return toCustomForm(observed, { notice, lastOutcome: outcome, bumpInlineGeneration: true });
-    }
+    case 'verifying':
+      return state;
   }
 }

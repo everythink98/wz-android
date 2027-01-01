@@ -34,40 +34,58 @@ function confirm(client: ReturnType<typeof createAppQueryClient>, content = 'new
   expect(commitReplyEdit(client, scope, { submitted, reply }, () => true)).toBe(true);
 }
 
-it.each(
-  ['hit', 'miss'].flatMap((seed) =>
-    ['read first', 'receipt first'].flatMap((order) =>
-      ['target', 'other reply', 'other access'].map((relationship) => ({ seed, order, relationship }))
-    )
-  )
-)(
-  'publishes a quote with $seed, $order and $relationship (TOPIC-01, WRITE-02)',
-  async ({ seed, order, relationship }) => {
-    const client = createAppQueryClient();
-    const incoming = relationship === 'other reply' ? other : original;
-    const plan = relationship === 'other access' ? queryPlan('linuxdo', 'reply', 'public:omit', 4) : access.reply;
-    const key = forumQueryKeys.reply(plan, '42', incoming.floor);
-    if (seed === 'hit') client.setQueryData(key, incoming);
-    const result = Promise.withResolvers<Reply>();
-    const abort = vi.fn();
-    const read = vi.fn(({ signal }: { signal: AbortSignal }) => {
-      signal.addEventListener('abort', abort);
-      return result.promise;
-    });
-    const pending = client.fetchQuery({ queryKey: key, queryFn: read, staleTime: 0 });
-    if (order === 'receipt first') confirm(client);
-    result.resolve(incoming);
-    await pending;
-    if (order === 'read first') confirm(client);
+it.each([
+  { seed: 'hit', order: 'read first' },
+  { seed: 'hit', order: 'receipt first' },
+  { seed: 'miss', order: 'read first' },
+  { seed: 'miss', order: 'receipt first' }
+])('publishes a quote with $seed and $order (TOPIC-01, WRITE-02)', async ({ seed, order }) => {
+  const client = createAppQueryClient();
+  const key = scope.quotedReplyKey!;
+  if (seed === 'hit') client.setQueryData(key, original);
+  const result = Promise.withResolvers<Reply>();
+  const abort = vi.fn();
+  const read = vi.fn(({ signal }: { signal: AbortSignal }) => {
+    signal.addEventListener('abort', abort);
+    return result.promise;
+  });
+  const pending = client.fetchQuery({ queryKey: key, queryFn: read, staleTime: 0 });
+  if (order === 'receipt first') confirm(client);
+  result.resolve(original);
+  await pending;
+  if (order === 'read first') confirm(client);
 
-    expect(client.getQueryData(key)).toEqual(
-      relationship === 'target' ? { ...original, contentHtml: '<p>new</p>', contentMarkdown: 'new' } : incoming
-    );
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(abort).not.toHaveBeenCalled();
-    client.clear();
-  }
-);
+  expect(client.getQueryData(key)).toEqual({ ...original, contentHtml: '<p>new</p>', contentMarkdown: 'new' });
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(abort).not.toHaveBeenCalled();
+  client.clear();
+});
+
+const privateTopic = forumQueryKeys.topic(access.topic, '42', true);
+const rows = { pages: [{ items: [original] }] };
+it.each([
+  ['private topic', forumQueryKeys.replies(privateTopic, 'oldest', access.replies.cacheScope, 'private'), rows],
+  ['public window', forumQueryKeys.replies(detailKey, 'newest', 'public:omit'), rows],
+  ['public route', forumQueryKeys.replies(detailKey, 'oldest', 'public:omit', 'public-route'), rows],
+  [
+    'public quote',
+    forumQueryKeys.reply(queryPlan('linuxdo', 'reply', 'public:omit', 4), '42', original.floor),
+    original
+  ],
+  ['other floor', forumQueryKeys.reply(access.reply, '42', other.floor), other],
+  ['reused floor', scope.quotedReplyKey!, { ...other, floor: original.floor }]
+] as const)('isolates an edit from a %s, including a late read', async (_, queryKey, data) => {
+  const client = createAppQueryClient();
+  client.setQueryData(queryKey, data);
+  const gate = Promise.withResolvers<typeof data>();
+  const read = client.fetchQuery({ queryKey, queryFn: () => gate.promise, staleTime: 0 });
+  confirm(client);
+  expect(client.getQueryData(queryKey)).toEqual(data);
+  gate.resolve(data);
+  await read;
+  expect(client.getQueryData(queryKey)).toEqual(data);
+  client.clear();
+});
 
 it('clears missing poll data even when the edited text is unchanged', () => {
   const client = createAppQueryClient();

@@ -135,7 +135,7 @@ export function useTopicReplyWindow(
     return {
       invalidateOther,
       restricted(detail?: TopicDetail) {
-        restrictTopic(client, topic, readScope, detail);
+        restrictTopic(client, replyScope, detail);
         setFailures({});
       },
       // The stream can retain deleted IDs. Replace only the body in each

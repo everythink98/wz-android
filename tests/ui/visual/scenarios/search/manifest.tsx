@@ -4,7 +4,7 @@ import { View } from 'react-native';
 import type { Category, Source, Topic } from '@/domain/forum/models';
 import { sourceLabel } from '@/domain/forum/presentation';
 import { defaultSearchFilterForSource, type SearchFilterState } from '@/domain/forum/searchFilters';
-import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { SearchFilterSheet } from '@/features/search/SearchFilterSheet';
 import type { SearchGroup } from '@/features/search/listItems';
 import { SearchScreen } from '@/features/search/SearchScreen';
@@ -117,11 +117,11 @@ function SearchScenario({ state }: { state: SearchScenarioState }) {
   const searchSource = state === 'auth' ? 'yaohuo' : state === 'empty' || state === 'pagination-error' ? 'v2ex' : 'all';
   const searchGroups = groups(state);
   const expectedSearchSources = state === 'idle' ? sources : searchGroups.map((group) => group.source);
-  const topicStateIndex: TopicListItemStateIndex = {
+  const topicStateIndex = createTopicListItemStateStore({
     favorites: {},
     history: {},
-    listDensity: settings.listDensity
-  };
+    settings
+  });
   return (
     <SearchScreen
       busy={false}

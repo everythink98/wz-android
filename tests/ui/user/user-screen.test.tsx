@@ -6,7 +6,7 @@ import type { Topic, UserReference } from '@/domain/forum/models';
 import { userDisplay, type ActivityOverrides, type UserFixture as UserProfile } from './userDisplay';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { UserScreen } from '@/features/user/UserScreen';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { getV2exUserReplies } from '@/sources/v2ex/account';
 import { expectNoLabels, expectTexts } from '../checks';
 import { createTestTopic } from '../../helpers/topicFixtures';
@@ -36,7 +36,7 @@ jest.mock('@/ui/topic/TopicCard', () => {
 });
 
 const readerData = createEmptyReaderData();
-const topicStateIndex = createTopicListItemStateIndex(readerData);
+const topicStateIndex = createTopicListItemStateStore(readerData);
 const topic: Topic = createTestTopic('linuxdo', 'topic-1', {
   title: '用户主题',
   createdAt: '2026-07-14T00:00:00.000Z',

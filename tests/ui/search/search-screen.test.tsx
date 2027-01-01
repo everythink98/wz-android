@@ -29,7 +29,7 @@ import { DEFAULT_SEARCH_FILTERS, type SearchFilterState, type SourceSearchFilter
 import type { SearchGroup, SearchListItem } from '@/features/search/listItems';
 import { SearchScreen } from '@/features/search/SearchScreen';
 import { SearchFilterSheet, type SearchFilterPlacement } from '@/features/search/SearchFilterSheet';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import type { Category, FeedSource, SearchTopic, Source, Topic } from '@/domain/forum/models';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { QueryTestWrapper } from '../QueryTestWrapper';
@@ -179,7 +179,7 @@ jest.mock('@react-native-community/datetimepicker', () => {
 
 const readerData = createEmptyReaderData();
 const defaultSearchSources = projectContentSourcePreferences(readerData.settings.contentSources).enabledSources;
-const topicStateIndex = createTopicListItemStateIndex(readerData);
+const topicStateIndex = createTopicListItemStateStore(readerData);
 const categories: Category[] = [
   { source: 'linuxdo', id: '2', name: '技术', slug: 'tech', topicCount: 120 },
   {
@@ -237,7 +237,7 @@ function createSearchRouteRuntime({
     },
     catalogCategories: categories,
     notify: jest.fn(),
-    topicStateIndex: createTopicListItemStateIndex(createEmptyReaderData())
+    topicStateIndex: createTopicListItemStateStore(createEmptyReaderData())
   };
 }
 

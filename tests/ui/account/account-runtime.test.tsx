@@ -2514,14 +2514,19 @@ it('shares a restored account check with a write and only admits the matching ca
   expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(false);
   expect(fetcher).not.toHaveBeenCalled();
   const { pending } = await actStart(() =>
-    Promise.all([read.checkRestoredAccount('linuxdo'), runtime().write.ensureWritableSession('linuxdo')])
+    // Two visible consumers can request the same saved account before either one rerenders.
+    Promise.all([
+      read.checkRestoredAccount('linuxdo'),
+      runtime().write.ensureWritableSession('linuxdo'),
+      read.checkRestoredAccount('linuxdo')
+    ])
   );
   await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.isVerifying).toBe(true));
   expect(runtime().read.accountSessionViewModels.linuxdo.restoredAccountPending).toBeUndefined();
   expect(read.checkRestoredAccount('linuxdo')).toBeUndefined();
   await actResolveAndWait(
     gate,
-    () => expect(pending).resolves.toMatchObject([{ status: 'same' }, { identityKey: 'linuxdo:alice' }]),
+    () => expect(pending).resolves.toMatchObject([{ status: 'same' }, { identityKey: 'linuxdo:alice' }, undefined]),
     linuxDoCurrentUserResponse(7, 'alice')
   );
   expect(canReadNotifications(runtime(), 'linuxdo', 'alice')).toBe(true);

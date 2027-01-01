@@ -5,7 +5,7 @@ import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { createEditedReplyUpdater } from '@/sources/replyContent';
 import {
-  mapReplyPages,
+  replyWindowProjection,
   matchesReplyRefreshTarget,
   removeReplyFromPage,
   replyCursor,
@@ -104,13 +104,14 @@ export function planReplyWriteUpdate(
 
   function updateWindow(cached: ReplyWindow | undefined) {
     const window = replaceReplyPage(cached, position, refreshedPage, command.kind === 'deleted');
-    if (!edited || position.kind !== 'cursor' || !cached) return window;
-    const update = shouldApplyEditedReplyFallback(refreshedPage.items, edited, source)
-      ? createEditedReplyUpdater(edited, source)
-      : undefined;
-
-    if (update) window.pages = mapReplyPages(window.pages, update);
-    return window;
+    if (
+      !edited ||
+      position.kind !== 'cursor' ||
+      !cached ||
+      !shouldApplyEditedReplyFallback(refreshedPage.items, edited, source)
+    )
+      return window;
+    return replyWindowProjection(createEditedReplyUpdater(edited, source))(window);
   }
   if (edited && confirmedEdit)
     return {

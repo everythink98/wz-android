@@ -1,3 +1,4 @@
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { check } from '../proofCheck';
 import '@/platform/diagnostics/diagnosticBootstrap';
 import { registerRootComponent } from 'expo';
@@ -1463,7 +1464,7 @@ const proofStyle = {
   settings: resolveReaderStyleSettings(proofReader.settings),
   theme: createTheme(proofReader.settings)
 };
-const feedIndex = { favorites: {}, history: {}, listDensity: proofReader.settings.listDensity };
+const feedIndex = createTopicListItemStateStore({ favorites: {}, history: {}, settings: proofReader.settings });
 function FeedProbe({
   gateway,
   scrollRef,

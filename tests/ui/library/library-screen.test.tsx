@@ -8,7 +8,7 @@ import type { LibraryTab } from '@/domain/forum/feed';
 import { createEmptyReaderData, type FollowedUserRow, type TopicRecord } from '@/domain/reader/readerData';
 import { LibraryScreen } from '@/features/library/LibraryScreen';
 import { allLibraryFilters, resolveLibraryFilters } from '@/features/library/model/libraryFilters';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import type { Category, Topic } from '@/domain/forum/models';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
@@ -70,7 +70,7 @@ jest.mock('@/ui/topic/TopicCard', () => {
 });
 
 const readerData = createEmptyReaderData();
-const topicStateIndex = createTopicListItemStateIndex(readerData);
+const topicStateIndex = createTopicListItemStateStore(readerData);
 const categories: Category[] = [
   { source: 'v2ex', id: 'qna', name: '问与答' },
   { source: 'v2ex', id: 'jobs', name: '酷工作' },

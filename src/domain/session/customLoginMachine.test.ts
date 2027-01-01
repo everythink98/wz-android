@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import type { UserIdentity } from '@/domain/forum/models';
 import type { AccountReconcileResult } from './sessionContracts';
 import type { AccountSessionSnapshot } from './siteSessionState';
@@ -10,6 +10,7 @@ import {
   formatLoginOutcomeNotice,
   normalizeInitialAuthBaseline,
   reduceCustomLoginState,
+  resolveLoginVerification,
   type CustomLoginSite,
   type CustomLoginState,
   type InitialAuthBaseline
@@ -357,15 +358,10 @@ describe('customLoginMachine explicit transitions & guards', () => {
       attemptId: 'cold-att-1',
       reason: 'network-error'
     });
-    expect(coldState.phase).toBe('verifying');
+    assert(coldState.phase === 'verifying');
 
     const bob = makeUser('linuxdo', '2', 'bob');
-    coldState = reduceCustomLoginState(coldState, {
-      type: 'verify-resolved',
-      sessionId: 'cold-1',
-      attemptId: 'cold-att-1',
-      reconciled: makeLoggedInReconcile('linuxdo', bob, 'changed')
-    });
+    coldState = resolveLoginVerification(coldState, makeLoggedInReconcile('linuxdo', bob, 'changed'));
     expect(coldState.phase).toBe('custom_form');
     expect(coldState.lastOutcome?.kind).toBe('ambiguous-baseline-account');
     expect(coldState.notice?.message).toContain('@bob');
@@ -376,19 +372,13 @@ describe('customLoginMachine explicit transitions & guards', () => {
       sessionId: approval.sessionId,
       nextAttemptId: approval.attemptId
     });
-    expect(coldState.phase).toBe('verifying');
-    const verifyApprovedAccount = { type: 'verify-resolved' as const, ...approval };
+    assert(coldState.phase === 'verifying');
     const carol = makeUser('linuxdo', '3', 'carol');
-    expect(
-      reduceCustomLoginState(coldState, {
-        ...verifyApprovedAccount,
-        reconciled: makeLoggedInReconcile('linuxdo', carol)
-      })
-    ).toMatchObject({ phase: 'custom_form', lastOutcome: { kind: 'ambiguous-baseline-account', actualUser: carol } });
-    coldState = reduceCustomLoginState(coldState, {
-      ...verifyApprovedAccount,
-      reconciled: makeLoggedInReconcile('linuxdo', bob)
+    expect(resolveLoginVerification(coldState, makeLoggedInReconcile('linuxdo', carol))).toMatchObject({
+      phase: 'custom_form',
+      lastOutcome: { kind: 'ambiguous-baseline-account', actualUser: carol }
     });
+    coldState = resolveLoginVerification(coldState, makeLoggedInReconcile('linuxdo', bob));
     expect(coldState.phase).toBe('confirmed');
     if (coldState.phase === 'confirmed') expect(coldState.confirmedUser).toEqual(bob);
   });
@@ -454,11 +444,10 @@ describe('customLoginMachine explicit transitions & guards', () => {
       ...login,
       receipt: { kind: 'uncertain', site: 'nodeseek', reason: 'timeout' }
     });
-    expect(verifying.phase).toBe('verifying');
-    const retry = reduceCustomLoginState(verifying, {
-      type: 'verify-resolved',
-      ...login,
-      reconciled: { status: 'anonymous', session: testAccountSnapshot('nodeseek', 'none') }
+    assert(verifying.phase === 'verifying');
+    const retry = resolveLoginVerification(verifying, {
+      status: 'anonymous',
+      session: testAccountSnapshot('nodeseek', 'none')
     });
     expect(retry).toMatchObject({ phase: 'email_form', enteredAccount, inlineCaptcha: null });
     expect(retry.notice?.message).toBeTruthy();

@@ -26,7 +26,7 @@ import * as secureRandom from '@/platform/android/secureRandom';
 import { htmlResponse, jsonResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { setStartupTimingRecorder, type StartupPhase } from '@/platform/diagnostics/startupTiming';
-import { createTopicListItemStateIndex, createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { topicKey } from '@/domain/forum/entityKeys';
 import { defaultFeedFilters } from '@/domain/forum/feedOptions';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
@@ -202,7 +202,7 @@ jest.mock('@/ui/avatar/Avatar', () => require('../avatarSourceFixture'));
 
 const readerData = createEmptyReaderData();
 const defaultEnabledFeedSources = projectContentSourcePreferences(readerData.settings.contentSources).enabledSources;
-const topicStateIndex = createTopicListItemStateIndex(readerData);
+const topicStateIndex = createTopicListItemStateStore(readerData);
 const topic: Topic = createTestTopic('v2ex', '1', {
   title: 'topic',
   author: 'author',
@@ -1637,15 +1637,15 @@ describe('Feed loading', () => {
     const view = await render(
       renderFeed(false, [richTopic], {
         onOpenTopic,
-        topicStateIndex: {
+        topicStateIndex: createTopicListItemStateStore({
           favorites: {
             'linuxdo:rich-feed-topic': { topic: richTopic, savedAt: '2026-07-14T00:00:00.000Z' }
           },
           history: {
             'linuxdo:rich-feed-topic': { topic: richTopic, savedAt: '2026-07-14T00:00:00.000Z' }
           },
-          listDensity: 'loose'
-        }
+          settings: { listDensity: 'loose' }
+        })
       })
     );
     const activeScene = within(view.getByTestId('mock-feed-scene-all'));
@@ -1966,7 +1966,7 @@ describe('Feed loading', () => {
       .mockResolvedValue({ items: [createTestTopic('v2ex', '2', { title: '第二页' })], errors: {}, hasMore: false });
     const dispatch = jest.fn();
     const visited = { [topicKey(topic)]: true };
-    const index = createTopicListItemStateStore(topicStateIndex);
+    const index = createTopicListItemStateStore(readerData);
     const screen = (active: boolean) => (
       <QueryTestWrapper>
         <ControllerFeed
@@ -1990,7 +1990,7 @@ describe('Feed loading', () => {
       await fireEvent.press(view.getByText(topic.title));
       expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ payload: { name: 'Topic', params: { topic } } }));
       await view.rerender(screen(false));
-      await act(() => index.setIndex({ ...topicStateIndex, history: visited, favorites: visited }));
+      await act(() => index.setIndex({ ...readerData, history: visited, favorites: visited }));
       await view.rerender(screen(true));
       expect(view.queryByText(topic.title)).toBeNull();
       expect(view.getByText('当前筛选没有匹配主题')).toBeTruthy();
@@ -1999,9 +1999,9 @@ describe('Feed loading', () => {
         expect(view.getByText(topic.title)).toBeTruthy();
         expect(view.queryByText('加载第 2 页')).toBeNull();
       }
-      await act(() => index.setIndex({ ...topicStateIndex, history: visited }));
+      await act(() => index.setIndex({ ...readerData, history: visited }));
       expect(view.queryByText(topic.title)).toBeNull();
-      await act(() => index.setIndex({ ...topicStateIndex, history: visited, favorites: visited }));
+      await act(() => index.setIndex({ ...readerData, history: visited, favorites: visited }));
       expect(view.getByText(topic.title)).toBeTruthy();
       expect(getFeed).toHaveBeenCalledTimes(1);
       await fireEvent.press(view.getByTestId('feed-source-v2ex'));

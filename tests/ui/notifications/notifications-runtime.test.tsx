@@ -2699,7 +2699,7 @@ describe('notification runtime', () => {
       expect(started).not.toHaveBeenCalled();
       localReady = true;
       await runtime.rerender();
-      await runtime.rerender();
+      await runtime.update({ sessions: { ...sessions, nodeseek: { ...sessions.nodeseek, isVerifying: true } } });
       expect(started).toHaveBeenCalledTimes(1);
       expect(runtime.current.hasUnreadNotifications).toBe(false);
       expectNoCalls({ fetcher, backgroundWorker, recordSnapshot });

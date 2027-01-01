@@ -1,11 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { topicKey } from './entityKeys';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import {
-  createTopicListItemStateIndex,
-  createTopicListItemStateStore,
-  getTopicListItemStateFromIndex
-} from './topicListItemState';
+import { createTopicListItemStateStore, getTopicListItemStateFromIndex } from './topicListItemState';
 import type { Topic } from './models';
 
 const topic: Topic = {
@@ -24,7 +20,7 @@ const topic: Topic = {
 describe('Android topic list item state', () => {
   it('only notifies card selectors whose visible state changed', () => {
     const data = createEmptyReaderData();
-    const store = createTopicListItemStateStore(createTopicListItemStateIndex(data));
+    const store = createTopicListItemStateStore(data);
     const selected = store.select(topic);
     const other = store.select({ ...topic, id: '2' });
     const onSelected = vi.fn(selected.getSnapshot);
@@ -35,12 +31,10 @@ describe('Android topic list item state', () => {
     other.subscribe(onOther);
     const otherBefore = other.getSnapshot();
 
-    store.setIndex(
-      createTopicListItemStateIndex({
-        ...data,
-        history: { [topicKey(topic)]: { topic, savedAt: topic.createdAt, visitCount: 1 } }
-      })
-    );
+    store.setIndex({
+      ...data,
+      history: { [topicKey(topic)]: { topic, savedAt: topic.createdAt, visitCount: 1 } }
+    });
     expect(onSelected).toHaveBeenCalledTimes(1);
     expect(onSameSelection).toHaveBeenCalledTimes(1);
     expect(onSameSelection).toHaveReturnedWith(expect.objectContaining({ read: true }));
@@ -49,7 +43,7 @@ describe('Android topic list item state', () => {
     expect(other.getSnapshot()).toBe(otherBefore);
 
     unsubscribe();
-    store.setIndex(createTopicListItemStateIndex(data));
+    store.setIndex(data);
     expect(onSelected).toHaveBeenCalledTimes(1);
     expect(onSameSelection).toHaveBeenCalledTimes(2);
     expect(onSameSelection).toHaveLastReturnedWith(expect.objectContaining({ read: false }));
@@ -69,11 +63,11 @@ describe('Android topic list item state', () => {
         }
       });
 
-    const index = createTopicListItemStateIndex({
+    const index = {
       ...data,
       favorites: countOwnKeys(data.favorites),
       history: countOwnKeys(data.history)
-    });
+    };
 
     expect(getTopicListItemStateFromIndex(index, topic)).toMatchObject({ favorite: true, read: true });
     expect(ownKeysCalls).toBe(0);

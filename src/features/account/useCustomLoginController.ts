@@ -488,7 +488,6 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     state,
     appActive,
     optionsRef,
-    dispatch,
     commitState,
     prepareBrowser: browser.prepareBrowser,
     finishCheck: finishLoginCheck

@@ -22,6 +22,7 @@ import {
 import {
   authenticatedTopicViews,
   forumReplyWindowKeys,
+  type ReplyWindowScope,
   forumQueryKeys,
   forumQueryScopes,
   topicListFor
@@ -120,15 +121,15 @@ export function reconcileNodeSeekPoll(client: QueryClient, ticket: WriteOwner, p
 
 export function reconcilePostVote(
   client: QueryClient,
-  scope: { detailKey: QueryKey; repliesReadPlanScope: string; source: Source; actionKey: string },
+  scope: ReplyWindowScope & { source: Source; actionKey: string },
   patch: PostVote
 ) {
-  const { detailKey, repliesReadPlanScope, source, actionKey } = scope;
+  const { detailKey, source, actionKey } = scope;
   publishPoll(
     client,
     {
       details: [detailKey, forumQueryKeys.openingRefresh(detailKey)],
-      replies: forumReplyWindowKeys(client, detailKey, repliesReadPlanScope, true)
+      replies: forumReplyWindowKeys(client, scope).includingStaged
     },
     source,
     actionKey,
@@ -168,13 +169,14 @@ export function assertTopicContent(loaded: TopicDetail, refreshing: boolean) {
   }
 }
 
-export function restrictTopic(client: QueryClient, key: QueryKey, readScope: string, detail?: TopicDetail) {
+export function restrictTopic(client: QueryClient, scope: ReplyWindowScope, detail?: TopicDetail) {
+  const { detailKey: key } = scope;
   if (detail) {
     // An older opening fetch may outlive its navigation intent.
     void client.cancelQueries({ queryKey: key, exact: true });
     client.setQueryData(key, detail);
   }
-  for (const queryKey of forumReplyWindowKeys(client, key, readScope, true)) {
+  for (const queryKey of forumReplyWindowKeys(client, scope).includingStaged) {
     client.removeQueries({ queryKey, exact: true });
   }
 }
@@ -250,7 +252,7 @@ export async function refreshTopicOpening(
         if (fresh.id !== previous.id || fresh.source !== previous.source) throw new Error('主题与保存目标不匹配');
         assertTopicContent(fresh, true);
         if (fresh.accessRequirement) {
-          restrictTopic(client, key, key[3].readPlanScope, fresh);
+          restrictTopic(client, { detailKey: key, repliesReadPlanScope: key[3].readPlanScope }, fresh);
           return null;
         }
         const projected = projectReadResult(client, refresh, fresh);

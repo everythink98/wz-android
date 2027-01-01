@@ -19,11 +19,7 @@ import { waitForState, actStart, actResolveAndWait, actAndWait } from '../../hel
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useTopicController } from '@/features/topic/useTopicController';
-import {
-  useTopicLocationRequest,
-  useTopicReplyView,
-  type LocationRecovery
-} from '@/features/topic/useTopicLocationRequest';
+import { useTopicLocationRequest, useTopicReplyView } from '@/features/topic/useTopicLocationRequest';
 import { createEmptyReaderState, projectReaderCommand } from '@/domain/reader/readerRecordState';
 import { type ReadGateway } from '@/sources/readGateway';
 import { parseForumTopicLink } from '@/domain/forum/links';
@@ -53,26 +49,28 @@ function pendingVisit(
 describe('topic reading entry', () => {
   setupTopicReads();
 
-  it('keeps an unfocused location dormant and ignores the previous focus recovery for the same floor', async () => {
-    const attempts: LocationRecovery[] = [];
+  it('keeps an unfocused location dormant and ignores a late read of the same floor from the previous focus', async () => {
+    const attempts: PromiseWithResolvers<'completed'>[] = [];
     let focused = false;
-    const hook = await renderHook(() =>
-      useTopicLocationRequest({
+    const hook = await renderHook(() => {
+      const session = useTopicReplyView();
+      return useTopicLocationRequest({
         active: focused,
         focused,
-        session: useTopicReplyView(),
+        session,
         input: { scope: 'read' },
         ownsVisit: () => focused,
         detail: firstDetail,
         replies: firstDetail.replies,
         firstWindowReady: true,
         choose: () => ({ location: { kind: 'reply', target: { floor: 20 } }, waitFor: 'window' }),
-        async load(_, recovery) {
-          attempts.push(recovery);
-          return 'verification-required';
+        load() {
+          const attempt = Promise.withResolvers<'completed'>();
+          attempts.push(attempt);
+          return attempt.promise;
         }
-      })
-    );
+      });
+    });
     expect(attempts).toHaveLength(0);
     focused = true;
     await hook.rerender(undefined);
@@ -82,9 +80,9 @@ describe('topic reading entry', () => {
     focused = true;
     await hook.rerender(undefined);
     expect(attempts).toHaveLength(2);
-    await act(() => attempts[0].settle('completed'));
+    await act(async () => attempts[0].resolve('completed'));
     expect(hook.result.current.entry.canResolveTarget).toBe(false);
-    await act(() => attempts[1].settle('completed'));
+    await act(async () => attempts[1].resolve('completed'));
     expect(hook.result.current.entry.canResolveTarget).toBe(true);
     await act(() => hook.result.current.entry.onViewportConfirmed());
     expect(hook.result.current.target).toBeUndefined();
@@ -497,7 +495,6 @@ describe('topic reading entry', () => {
       const second = await actStart(jump);
       const outcomes = Promise.all([first.pending, second.pending]);
       await actResolveAndWait(page, () => outcomes, lastReplyPage([replyAt(58)], 3));
-      expect(await outcomes).toEqual(['stale', 'window-ready']);
       await waitForReplies(hook, [replyAt(58)]);
       expect(getReplies).toHaveBeenCalledTimes(1);
       expect(hook.result.current.controller.readingEntry.location).toMatchObject({ target: { floor: 58 } });
@@ -529,7 +526,7 @@ describe('topic reading entry', () => {
     expect(hook.result.current.controller.topicReplies).toEqual([]);
     await act(async () => {
       requests[1](page(195));
-      await expect(replacement.pending).resolves.toBe('window-ready');
+      await replacement.pending;
     });
     await waitForState(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(195));
     expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(true);
@@ -701,11 +698,7 @@ describe('topic reading entry', () => {
       const first = await renderTopicController({ topic, readGateway: gateway, isSoleTopicRoute: () => sole });
       await waitFor(() => expect(first.result.current.controller.topicReplies[0]?.floor).toBe(2));
       const key = forumQueryKeys.replies(first.result.current.controller.topicQueryKey, 'oldest', 'authenticated:0');
-      await actAndWait(() =>
-        expect(first.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 58 } })).resolves.toBe(
-          'window-ready'
-        )
-      );
+      await actAndWait(() => first.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 58 } }));
       await waitForState(() => expect(first.result.current.controller.topicReplies[0]?.floor).toBe(58));
       expect(getReplies.mock.calls.map(([request]) => request.position)).toEqual([
         { kind: 'target', target: { floor: 58 } }
@@ -718,10 +711,9 @@ describe('topic reading entry', () => {
       await act(async () => first.unmount());
       try {
         // The shared opening or resume page is the only window that survives this route.
-        expect(appQueryClient.getQueriesData({ queryKey: key })).toHaveLength(1);
-        expect(appQueryClient.getQueryData(key)).toMatchObject({
-          pages: [{ items: [{ floor: sole ? 58 : 2 }] }]
-        });
+        const retained = appQueryClient.getQueriesData({ queryKey: key });
+        expect(retained).toHaveLength(1);
+        expect(retained[0][1]).toMatchObject({ pages: [{ items: [{ floor: sole ? 58 : 2 }] }] });
         if (sole) {
           const second = await renderTopicController({ topic, readGateway: gateway, isSoleTopicRoute: () => true });
           try {

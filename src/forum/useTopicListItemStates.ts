@@ -15,7 +15,12 @@ export function useTopicListItemStates(
     [client, scope]
   );
   const [store] = useState(() =>
-    createTopicListItemStateStore({ favorites, history, listDensity, reading: observer.getCurrentResult().data })
+    createTopicListItemStateStore({
+      favorites,
+      history,
+      settings: { listDensity },
+      reading: observer.getCurrentResult().data
+    })
   );
   // A response publishes its reading facts before delivering the new page.
   // Do not wait for a parent render to pass those facts on to the list.
@@ -24,7 +29,7 @@ export function useTopicListItemStates(
     [observer, store]
   );
   useLayoutEffect(() => {
-    store.setIndex({ favorites, history, listDensity, reading: observer.getCurrentResult().data });
+    store.setIndex({ favorites, history, settings: { listDensity }, reading: observer.getCurrentResult().data });
   }, [favorites, history, listDensity, observer, store]);
   return store;
 }

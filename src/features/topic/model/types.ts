@@ -4,6 +4,8 @@ import type { WritableSessionTicket } from '@/domain/session/writableSessionGate
 
 import type { ReplyCommentIdRefreshTarget, ReplyCursorPosition, ReplyDeletion } from './replyPagination';
 
+export type TopicReadRecovery = { owns(): boolean; signal?: AbortSignal };
+
 export type ReplyFilter = 'all' | 'author' | 'images';
 
 export interface ReplyTarget {

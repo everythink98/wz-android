@@ -11,6 +11,13 @@ import {
   type ScopedSiteSessionEvent,
   type SiteSessionViewModels
 } from '@/domain/session/siteSessionState';
+import {
+  accountAwaitingChoice,
+  mayRequireLoginChoice,
+  resolveLoginVerification,
+  type CustomLoginState,
+  type CustomLoginVerifyingState
+} from '@/domain/session/customLoginMachine';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import {
   beginDiagnosticTrace,
@@ -40,7 +47,7 @@ import { retainForumWriteReceipts } from '@/forum/forumWrites';
 import { removeUnconfirmedForumSourceQueries, resetForumSourceQueries } from './sessionQueryOwnership';
 import { nodeSeekLoginCookies } from './accountSessionSnapshot';
 
-type Result = AccountReconcileResult & { persisted?: boolean; loginAccepted?: boolean };
+type Result = AccountReconcileResult & { persisted?: boolean; nextLogin?: CustomLoginState };
 type Activity = 'logout' | 'handoff' | 'restore-failed' | 'restore-retrying' | undefined;
 type Inputs = {
   appActive?: boolean;
@@ -70,8 +77,7 @@ type ProbeOptions = {
   surfaceGeneration?: number;
   parentTraceId?: string;
   beforeProbe?(): Promise<void>;
-  choicePending?: boolean;
-  decideLogin?(result: AccountReconcileResult): 'accept' | 'choose' | 'retry';
+  attempt?: CustomLoginVerifyingState;
   clearPendingLogout?(owns: () => boolean): Promise<boolean>;
   prepareReadRecheck?(): { ready: Promise<void>; release(): Promise<void> };
 };
@@ -109,6 +115,12 @@ type Startup = {
 
 const stale = { status: 'stale' } as const;
 
+function restoreAction(snapshot: Snapshot, online: boolean) {
+  if (snapshot.isVerifying) return;
+  const action = accountCheck(snapshot).action;
+  if (action !== 'initial' || online) return action;
+}
+
 function interruptedSession(snapshot: Snapshot) {
   return !!(snapshot.handoffPending || snapshot.logoutPending);
 }
@@ -118,7 +130,7 @@ function canJoin(source: Site, active: ProbeOptions, next: ProbeOptions) {
   return (
     (next.surfaceGeneration === undefined || active.surfaceGeneration === next.surfaceGeneration) &&
     active.signal === next.signal &&
-    active.decideLogin === next.decideLogin &&
+    active.attempt === next.attempt &&
     active.previousLinuxDoAccount === next.previousLinuxDoAccount &&
     !!active.beforeProbe === !!next.beforeProbe &&
     !!active.clearPendingLogout === !!next.clearPendingLogout &&
@@ -319,8 +331,10 @@ function createAccountOwner(client: QueryClient) {
       if (!anonymous && options.previousLinuxDoAccount && changedIdentity)
         throw new Error('原登录账号已变化，请重新登录');
       const status = anonymous ? 'anonymous' : changedIdentity ? 'changed' : 'same';
-      const decision = options.decideLogin?.({ status, session: account, partial: observed.failed });
-      if (decision === 'choose') account = { ...account, handoffPending: 'choice' };
+      const nextLogin =
+        options.attempt &&
+        resolveLoginVerification(options.attempt, { status, session: account, partial: observed.failed });
+      if (nextLogin && accountAwaitingChoice(nextLogin)) account = { ...account, handoffPending: 'choice' };
       // A late logout marker can still reach disk. Keep private access closed until the check replaces it.
       const save = (value: Snapshot) => saveAccountSessionSnapshot(value, { isCurrent: owns }).catch(() => false);
       const settlingLogout = previous.logoutPending && !anonymous;
@@ -338,7 +352,7 @@ function createAccountOwner(client: QueryClient) {
       markDiagnosticStage(trace, 'persist', { didPersist: persisted });
       return {
         status,
-        loginAccepted: decision === 'accept',
+        ...(nextLogin && { nextLogin }),
         session: committed,
         partial: observed.failed,
         persisted
@@ -351,11 +365,10 @@ function createAccountOwner(client: QueryClient) {
   function isProbeRunning(source: Site) {
     return site(source).work.phase === 'checking';
   }
-  function restoredAccountAction(source: Site, current = snapshot(source)) {
-    if (ready(source, current) && !isProbeRunning(source) && !inputs.isSessionTransitionPending(source)) {
-      const action = accountCheck(current).action;
-      if (action !== 'initial' || inputs.restoreNetwork !== null) return action;
-    }
+  function restoredAccountAction(source: Site) {
+    // Several visible consumers can ask before React commits the first check.
+    if (!ready(source) || isProbeRunning(source) || inputs.isSessionTransitionPending(source)) return;
+    return restoreAction(snapshot(source), inputs.restoreNetwork !== null);
   }
   function probeAccountStatus(source: Site, options: ProbeOptions = {}): Promise<Result> {
     const { work } = site(source);
@@ -454,7 +467,7 @@ function createAccountOwner(client: QueryClient) {
     // login check starts, closing the browser cannot settle it in its place.
     publish({
       ...snapshot(source),
-      ...(options.choicePending && { handoffPending: 'choice' as const }),
+      ...(options.attempt && mayRequireLoginChoice(options.attempt) && { handoffPending: 'choice' as const }),
       isVerifying: true,
       lastError: undefined
     });
@@ -754,7 +767,11 @@ function createAccountOwner(client: QueryClient) {
   };
 }
 
-function useSiteView(snapshot: Snapshot, activity: Activity, localReady: boolean, online: boolean) {
+function useSiteView(owner: ReturnType<typeof createAccountOwner>, options: Inputs, site: Site) {
+  const snapshot = owner.snapshot(site);
+  const activity = options.accountActivity(site);
+  const localReady = owner.canRestore(site, options);
+  const online = options.restoreNetwork !== null;
   return useMemo(() => {
     if (activity === 'restore-failed' || activity === 'restore-retrying')
       return createAccountSessionViewModel({
@@ -774,8 +791,7 @@ function useSiteView(snapshot: Snapshot, activity: Activity, localReady: boolean
         identityTrust: 'unknown' as const
       };
     if (!localReady && !snapshot.restoreFailed) view.localRestorePending = true;
-    if (online && localReady && !snapshot.isVerifying && accountCheck(snapshot).action === 'initial')
-      view.restoredAccountPending = true;
+    if (localReady && restoreAction(snapshot, online) === 'initial') view.restoredAccountPending = true;
     return view;
   }, [snapshot, activity, localReady, online]);
 }
@@ -789,25 +805,9 @@ export function useAccountStatusController(options: Inputs, owner: ReturnType<ty
   useLayoutEffect(() => owner.update(options));
   useLayoutEffect(() => owner.connect(), [owner]);
   useSyncExternalStore(owner.subscribe, owner.revision);
-  const online = options.restoreNetwork !== null;
-  const nodeseek = useSiteView(
-    owner.snapshot('nodeseek'),
-    options.accountActivity('nodeseek'),
-    owner.canRestore('nodeseek', options),
-    online
-  );
-  const linuxdo = useSiteView(
-    owner.snapshot('linuxdo'),
-    options.accountActivity('linuxdo'),
-    owner.canRestore('linuxdo', options),
-    online
-  );
-  const yaohuo = useSiteView(
-    owner.snapshot('yaohuo'),
-    options.accountActivity('yaohuo'),
-    owner.canRestore('yaohuo', options),
-    online
-  );
+  const nodeseek = useSiteView(owner, options, 'nodeseek');
+  const linuxdo = useSiteView(owner, options, 'linuxdo');
+  const yaohuo = useSiteView(owner, options, 'yaohuo');
   const accountSessionViewModels = useMemo<SiteSessionViewModels>(
     () => ({ linuxdo, nodeseek, yaohuo }),
     [linuxdo, nodeseek, yaohuo]

@@ -5,7 +5,7 @@ import type { Source } from '@/domain/forum/models';
 import type { RequestReadVerification } from '../../../src/forum/readRecovery';
 import type { UserRouteRuntimeValue } from '@/features/user/UserRouteRuntime';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { createUserActivityResponse } from '../../fixtures/userActivityEvidence';
 
 export type Handoff = 'settled' | 'open' | 'resuming';
@@ -55,7 +55,7 @@ export function userActivityFixture(
     },
     nodeSeekMessaging: { identityKey: 'nodeseek:123', available: true },
     notify,
-    topicStateIndex: createTopicListItemStateIndex(data),
+    topicStateIndex: createTopicListItemStateStore(data),
     reader: { data, dataRef: { current: data }, commit: jest.fn() }
   };
   return {

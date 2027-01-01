@@ -491,7 +491,6 @@ function createInbox(
 
   let committed: Input['persistedNotificationAccess'] | undefined;
   let lastIdentity: Pick<ReturnType<typeof projection>, 'identityKeys' | 'identitySignature'> | undefined;
-  const restoredChecks: BySource<number> = {};
   function update(next: Input) {
     const resumed = !input.appActive && next.appActive;
     const lostFocus = input.appActive && !next.appActive;
@@ -561,23 +560,9 @@ function createInbox(
         input.appActive &&
         input.sessionsReady &&
         input.visibleNotificationSources.includes(source)
-      ) {
-        if (restoredChecks[source] !== epoch) {
-          const check = input.checkRestoredAccount(source);
-          if (check) {
-            restoredChecks[source] = epoch;
-            void check.catch(failure);
-          }
-        }
-      } else delete restoredChecks[source];
-      if (
-        !input.sessionsReady ||
-        session.identityTrust === 'unknown' ||
-        session.restoreFailed ||
-        session.logoutPending ||
-        session.handoffPending
       )
-        continue;
+        void input.checkRestoredAccount(source)?.catch(failure);
+      if (!input.sessionsReady || session.identityTrust === 'unknown') continue;
       if (resumed && reconciling.get(source)?.phase === 'failed') reconciling.delete(source);
       void reconcile(source, scan.identityKeys[source], epoch);
     }

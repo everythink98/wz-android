@@ -566,11 +566,7 @@ describe('topic reply refresh', () => {
 
     await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
     await waitForFloors(hook, [20]);
-    await actAndWait(() =>
-      expect(hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 50 } })).resolves.toBe(
-        'window-ready'
-      )
-    );
+    await actAndWait(() => hook.result.current.controller.requestLocation({ kind: 'reply', target: { floor: 50 } }));
     await actAndWait(() => expect(hook.result.current.controller.refreshFromMenu('topic')).resolves.toBe('failed'));
     expect(notify.mock.calls).toEqual([['正文已刷新，评论未更新']]);
     expect(hook.result.current.controller.topicReplies.map(({ floor }) => floor)).toEqual([50]);

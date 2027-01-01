@@ -252,10 +252,6 @@ export function useFeedController(options: FeedOptions) {
     restoringSites: restoring,
     homeAdmission: waitingForRestore
   });
-  const checkRestored = useLatestCallback((site: SessionSource, action?: 'retry') => {
-    if (action) return account?.checkRestoredAccount(site, action);
-    return account?.checkRestoredAccount(site);
-  });
 
   const yaohuo = sites.find(({ source }) => source === 'yaohuo');
   const session = account?.sessions.yaohuo;
@@ -313,8 +309,8 @@ export function useFeedController(options: FeedOptions) {
   }, [client, access, enabled, key, refresh]);
 
   useEffect(() => {
-    for (const site of pendingSites) void checkRestored(site);
-  }, [pendingSites, checkRestored]);
+    for (const site of pendingSites) void current.current.account?.checkRestoredAccount(site);
+  }, [pendingSites, current]);
   const prepareRestored = useLatestCallback((site: SessionSource) => {
     const staged = readGateway.prepareRestoredFeed?.(site, pageReads, {
       source: feedSource,
@@ -462,7 +458,7 @@ export function useFeedController(options: FeedOptions) {
           onAction: () => {
             if (!access.isCurrent()) return;
             if (session?.restoreFailed && account?.retrySiteRestore) void account.retrySiteRestore('yaohuo');
-            else if (needsRetry) void checkRestored('yaohuo', 'retry');
+            else if (needsRetry) void current.current.account?.checkRestoredAccount('yaohuo', 'retry');
             else options.showYaohuoLogin();
           }
         }
@@ -486,10 +482,8 @@ export function useFeedController(options: FeedOptions) {
             });
   const filter = shouldUseReadingFilter(feedSource) ? readingFilter : 'all';
   const select = useMemo(() => filter !== 'all' && createFeedFilter(items, filter), [filter, items]);
-  const membership = () => ('getSnapshot' in topicStateIndex ? topicStateIndex.getSnapshot() : topicStateIndex);
-  const shownFeedItems = useSyncExternalStore(
-    select && 'subscribe' in topicStateIndex ? topicStateIndex.subscribe : noSubscription,
-    () => (select ? select(membership()) : items)
+  const shownFeedItems = useSyncExternalStore(select ? topicStateIndex.subscribe : noSubscription, () =>
+    select ? select(topicStateIndex.getSnapshot()) : items
   );
   const acceptRefresh = useLatestCallback((page: FeedResponse) => {
     if (!refresh.refreshing || options.isAtTop?.() !== false) return true;
@@ -656,7 +650,7 @@ export function useFeedController(options: FeedOptions) {
     verification.reset(feedScope, verify);
     try {
       if (origin === 'pull' && needsRetry && !checking) {
-        const check = checkRestored('yaohuo', 'retry');
+        const check = current.current.account?.checkRestoredAccount('yaohuo', 'retry');
         if (onlyRestricted) await check;
       }
       if (onlyRestricted) return;

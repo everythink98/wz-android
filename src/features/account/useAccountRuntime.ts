@@ -882,7 +882,7 @@ export function useAccountRuntime({
     readAccountSessionSnapshot,
     readCurrentNetworkProxyStatus: readLiveNetworkProxyStatus,
     prepareAccountChoice: status.prepareAccountChoice,
-    reconcileAccountStatus: reconcileCustomLogin,
+    reconcileCustomLogin,
     webViewBlockMessage
   });
   const { handleDiscourseAuthRedirect } = customLogin;

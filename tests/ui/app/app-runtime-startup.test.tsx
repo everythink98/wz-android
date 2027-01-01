@@ -32,7 +32,7 @@ import { View } from 'react-native';
 import { defaultScheduler, notifyManager } from '@tanstack/react-query';
 import type { Category, Topic } from '@/domain/forum/models';
 import type { DiscourseReadingState } from '@/domain/forum/discourseReading';
-import { createTopicListItemStateIndex, selectTopicListItemState } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { createDiscourseReadingRuntime } from '@/sources/discourseReadingRuntime';
 import { discourseReadingQueryKey } from '@/platform/query/discourseReading';
 import { emojiRequestKey } from '@/platform/query/emojiCatalog';
@@ -975,8 +975,8 @@ describe('app runtime startup', () => {
       expect(feedCommits).toHaveBeenCalled();
       expect(searchCommits).toHaveBeenCalled();
       const before = inputs();
-      const firstCard = selectTopicListItemState(before[0].topicStateIndex, topics[0]!);
-      const secondCard = selectTopicListItemState(before[0].topicStateIndex, topics[1]!);
+      const firstCard = before[0].topicStateIndex.select(topics[0]!);
+      const secondCard = before[0].topicStateIndex.select(topics[1]!);
       expect(firstCard.getSnapshot().read).toBe(true);
       expect(secondCard.getSnapshot().read).toBe(false);
       const commitsBefore = [feedCommits.mock.calls.length, searchCommits.mock.calls.length] as const;
@@ -1001,9 +1001,10 @@ describe('app runtime startup', () => {
         ...previous,
         '482294': { ...previous['482294'], visited: true, localVersion: 1 }
       }));
-      expect(
-        inputs().map((input) => selectTopicListItemState(input.topicStateIndex, topics[1]!).getSnapshot().read)
-      ).toEqual([true, true]);
+      expect(inputs().map((input) => input.topicStateIndex.select(topics[1]!).getSnapshot().read)).toEqual([
+        true,
+        true
+      ]);
       expect(feedCommits.mock.calls.length).toBeGreaterThan(commitsBefore[0]);
       expect(searchCommits.mock.calls.length).toBeGreaterThan(commitsBefore[1]);
       const commitsAfterVisit = [feedCommits.mock.calls.length, searchCommits.mock.calls.length] as const;
@@ -1011,9 +1012,10 @@ describe('app runtime startup', () => {
         ...previous,
         '482293': { ...previous['482293'], server: { ...previous['482293'].server, highestPostNumber: 502 } }
       }));
-      expect(
-        inputs().map((input) => selectTopicListItemState(input.topicStateIndex, topics[0]!).getSnapshot().hasNewReplies)
-      ).toEqual([true, true]);
+      expect(inputs().map((input) => input.topicStateIndex.select(topics[0]!).getSnapshot().hasNewReplies)).toEqual([
+        true,
+        true
+      ]);
       expect(feedCommits.mock.calls.length).toBeGreaterThan(commitsAfterVisit[0]);
       expect(searchCommits.mock.calls.length).toBeGreaterThan(commitsAfterVisit[1]);
       expect(within(view.getByTestId('background-feed')).getByText('有新回复')).toBeTruthy();
@@ -1028,7 +1030,7 @@ describe('app runtime startup', () => {
   });
 
   function renderFeedAtStartup() {
-    const empty = createTopicListItemStateIndex(createEmptyReaderState());
+    const empty = createTopicListItemStateStore(createEmptyReaderState());
     return renderHook(() => {
       const app = useAppRuntime();
       const feed = app.routes?.feedRouteRuntime;
@@ -1130,7 +1132,7 @@ describe('app runtime startup', () => {
         routes.libraryRouteRuntime,
         routes.userRouteRuntime
       ]) {
-        expect(selectTopicListItemState(page.topicStateIndex, topic).getSnapshot()).toMatchObject({ favorite, read });
+        expect(page.topicStateIndex.select(topic).getSnapshot()).toMatchObject({ favorite, read });
       }
     };
     expectCards(false, false);

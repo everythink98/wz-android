@@ -962,7 +962,9 @@ function TopicScreenHarness({
     replies: preparedTopicReplies,
     firstWindowReady: !windowState.repliesLoading && !windowState.repliesError,
     choose: () => ({ location: destination }),
-    load: async (target) => ((await onLocateReply(target)) === 'completed' ? 'completed' : 'failed')
+    async load(target) {
+      return (await onLocateReply(target)) === 'completed' ? 'completed' : 'failed';
+    }
   });
   const unexpectedRead = (): never => {
     throw new Error('Unexpected topic controller command');

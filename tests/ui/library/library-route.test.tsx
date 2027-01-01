@@ -17,7 +17,7 @@ import { createAppQueryClient, readerLibraryQueryKeys } from '@/platform/query/s
 import type { ReaderPage } from '@/platform/storage/readerDatabase';
 import { createEmptyReaderState } from '@/domain/reader/readerRecordState';
 import { MAX_HISTORY_RECORDS } from '@/domain/reader/readerData';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import type { LibraryTab } from '@/domain/forum/feed';
 import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
@@ -96,7 +96,7 @@ async function mount(
     readingGateway: { reading: inactiveReading(), getReadingBatch: async () => [] },
     enabledSources,
     notify: jest.fn(),
-    topicStateIndex: createTopicListItemStateIndex(data),
+    topicStateIndex: createTopicListItemStateStore(data),
     reader: { commit: jest.fn(), data, dataRef: { current: data }, loaded: true }
   };
   const route = (runtime: typeof value, includeDialog = false) => (

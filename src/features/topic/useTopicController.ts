@@ -5,7 +5,7 @@ import { samePageParam } from '@/platform/query/useFirstPageInfiniteQuery';
 import { topicKey } from '@/domain/forum/entityKeys';
 import { NodeSeekReplySearchIncomplete } from '@/domain/forum/replySearchContinuation';
 import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
-import type { ReplyRefreshCommand } from './model/types';
+import type { ReplyRefreshCommand, TopicReadRecovery } from './model/types';
 import {
   firstReplyData,
   mergedReplyPages,
@@ -18,9 +18,10 @@ import {
   type ReplyPage,
   type ReplyWindowEdge
 } from './model/replyPagination';
+import { filterTopicReplies } from './model/topicDerivedData';
 import { topicEntryVisibility } from './model/topicEntryVisit';
 import { useTopicReadingEntry } from './useTopicReadingEntry';
-import { useTopicLocationRequest, resolveReplyTarget, type LocationRecovery } from './useTopicLocationRequest';
+import { useTopicLocationRequest, resolveReplyTarget, type WindowResult } from './useTopicLocationRequest';
 import { useTopicReplyWindow, type ReplyFailure, type RefreshRequest } from './useTopicReplyWindow';
 import { useTopicExtras } from './useTopicExtras';
 import { useYaohuoOpeningPage } from './useYaohuoOpeningPage';
@@ -37,7 +38,7 @@ import { yaohuoReadBlock } from '@/ui/yaohuoReadAccess';
 import { useTopicQuotes } from './topicQuotes';
 import { floorMenu, pageReader, readMenuWindow } from './topicPages';
 
-type Move = { kind: 'location'; target: ReplyLocationTarget; recovery: LocationRecovery };
+type Move = { kind: 'location'; target: ReplyLocationTarget };
 type Read = RefreshRequest | Move | (Extract<ReplyFailure['retry'], { kind: 'edge' }> & { silent?: boolean });
 type Progress = TopicReadRun & { read: Read; owner: string };
 
@@ -195,7 +196,7 @@ export function useTopicController(input: TopicAccess) {
     firstWindowReady: !needsStart && !!visible && !pending && !failures.refresh && !repairError,
     ownsVisit: owns,
     choose: reading.choose,
-    load: (target, recovery) => run({ kind: 'location', target, recovery })
+    load: (target, recovery) => run({ kind: 'location', target }, recovery)
   });
 
   const cursors = { start: pageCursor('start', visible), end: pageCursor('end', visible) };
@@ -233,11 +234,13 @@ export function useTopicController(input: TopicAccess) {
       offerOpening();
   });
 
-  async function run(
-    command: Read,
-    resuming?: TopicReadRun['recovery'],
+  function run(command: Move, resuming?: TopicReadRecovery): Promise<WindowResult>;
+  function run(
+    command: Exclude<Read, Move>,
+    resuming?: TopicReadRecovery,
     incoming?: DiagnosticTrace
-  ): Promise<ReadResumeOutcome> {
+  ): Promise<ReadResumeOutcome>;
+  async function run(command: Read, resuming?: TopicReadRecovery, incoming?: DiagnosticTrace): Promise<WindowResult> {
     const whole = command.kind === 'whole';
     const edge = command.kind === 'edge';
     const moving = command.kind === 'location';
@@ -339,7 +342,17 @@ export function useTopicController(input: TopicAccess) {
           matched = resolveReplyTarget(page.items, command.target, 'window');
           if (!matched) throw new Error('目标楼层未找到');
         }
-        if (!command.recovery.accepts(matched)) return outcome;
+        // Validate the actual successor before replacing a filtered reading window.
+        if (
+          command.target.readingResume &&
+          !filterTopicReplies({
+            ...topicSession.state.filters,
+            source,
+            topicDetail: detail,
+            topicReplies: [matched]
+          }).length
+        )
+          return outcome;
         if (page)
           publish.location(detail, page, entry.ordinaryLinuxDoTopic && !location && !!readGateway.reading.scope());
         return commit();
@@ -390,16 +403,15 @@ export function useTopicController(input: TopicAccess) {
               },
               async resume(signal) {
                 if (!isCurrent()) return 'stale';
-                const status = await run(retry, { owns: isCurrent, signal });
-                if (moving && isCurrent()) command.recovery.settle(status);
-                return status;
+                const recovery = { owns: isCurrent, signal };
+                return retry.kind === 'location' ? intent.resume(retry.target, recovery) : run(retry, recovery);
               }
             },
             moving ? !!command.target.readingResume : command.silent
           );
         if (menu && whole && info.kind === 'ordinary' && !client.getQueryState(topicQueryKey)?.error)
           input.notify('正文已刷新，评论未更新');
-        else if (moving && outcome === 'verification-required') command.recovery.defer(show);
+        else if (moving && outcome === 'verification-required') return { present: show };
         else show();
       }
       return outcome;

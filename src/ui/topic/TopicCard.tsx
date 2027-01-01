@@ -19,7 +19,6 @@ import { TopicTitleEmoji } from './TopicTitleEmoji';
 import { sourceBadgeColorStyle, topicTagColorStyles, type ReaderTheme } from '@/ui/theme/tokens';
 import {
   sameTopicListItemState,
-  selectTopicListItemState,
   type TopicListItemState,
   type TopicListItemStateSource
 } from '@/domain/forum/topicListItemState';
@@ -394,7 +393,7 @@ export const TopicListCard = memo(function TopicListCard({
   topic,
   ...props
 }: Omit<TopicCardProps, 'readerState'> & { topicStateIndex: TopicListItemStateSource }) {
-  const selection = useMemo(() => selectTopicListItemState(topicStateIndex, topic), [topicStateIndex, topic]);
+  const selection = useMemo(() => topicStateIndex.select(topic), [topicStateIndex, topic]);
   const readerState = useSyncExternalStore(selection.subscribe, selection.getSnapshot, selection.getSnapshot);
   return <MemoizedTopicCard {...props} readerState={readerState} topic={topic} />;
 });

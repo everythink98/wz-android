@@ -5,7 +5,7 @@ import { act, fireEvent, render, within } from '../render';
 import { FeedScreen } from '@/features/feed/FeedScreen';
 import { transitionTargets } from '@/ui/navigation/transitionTargets';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
 import { defaultFeedFilters } from '@/domain/forum/feedOptions';
 import type { FeedSource, Source } from '@/domain/forum/models';
 
@@ -63,7 +63,7 @@ function FeedNavigationHarness({
       enabledFeedSources={sources}
       loadMoreFailureSignal={0}
       loadingMore={false}
-      topicStateIndex={createTopicListItemStateIndex(createEmptyReaderData())}
+      topicStateIndex={createTopicListItemStateStore(createEmptyReaderData())}
       readingFilter="all"
       refreshing={false}
       onCategoryChange={jest.fn()}

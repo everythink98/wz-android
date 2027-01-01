@@ -204,23 +204,10 @@ describe('topic reply changes', () => {
         topicReplies: [original],
         refreshTopicReplies
       });
-      const otherScope = forumQueryKeys.replies(detailKey, 'oldest', 'public:omit', 'public-route');
       const initial = appQueryClient.getQueryData(repliesKey);
-      appQueryClient.setQueryData(otherScope, initial);
-      const quote = {
-        source: 'linuxdo' as const,
-        topicId: topic.id,
-        postNumber: original.floor!
-      };
-      const quoteKey = forumQueryKeys.reply(queryPlan(quote.source, 'reply'), quote.topicId, quote.postNumber);
-      const publicQuoteKey = forumQueryKeys.reply(
-        queryPlan(quote.source, 'reply', 'public:omit'),
-        quote.topicId,
-        quote.postNumber
-      );
+      const quoteKey = forumQueryKeys.reply(queryPlan('linuxdo', 'reply'), topic.id, original.floor!);
       const quoteReadAt = 234_567;
       appQueryClient.setQueryData(quoteKey, { ...original, likeCount: 9 }, { updatedAt: quoteReadAt });
-      appQueryClient.setQueryData(publicQuoteKey, original);
       const snapshot = await editReplyDraft(hook, original, 'new edited reply');
       const { pending: sending } = await actStart(() =>
         hook.result.current.actions.submitReply(snapshot, acceptSubmission)
@@ -259,21 +246,18 @@ describe('topic reply changes', () => {
             contentMarkdown: 'new **edited** reply'
           }
         : original;
-      expect(appQueryClient.getQueryData(parent)).toMatchObject({ pages: [{ items: [expected] }] });
+      expect(cachedFirstReply(parent)).toMatchObject(expected);
       if (matchTopic) {
         expect(appQueryClient.getQueryState(parent)).toMatchObject({ dataUpdatedAt: readAt, isInvalidated: true });
         expect(cachedTopic(detailKey)).toMatchObject({ replies: [expected] });
       }
-      expect(appQueryClient.getQueryData(otherScope)).toEqual(initial);
       expect(appQueryClient.getQueryState(quoteKey)).toMatchObject({
         data: { ...expected, likeCount: 9 },
         dataUpdatedAt: quoteReadAt
       });
-      expect(appQueryClient.getQueryData(publicQuoteKey)).toEqual(original);
     }
   );
   it.each([
-    { before: null, after: null },
     { before: 2, after: 2 },
     { before: 2, after: 3 },
     { before: null, after: 2 },
@@ -302,15 +286,11 @@ describe('topic reply changes', () => {
       const { hook, detailKey, repliesKey } = await seedAndRender({ topicDetail: topic, topicReplies: [original] });
       const quote = forumQueryKeys.reply(queryPlan('linuxdo', 'reply'), topic.id, original.floor!);
       appQueryClient.setQueryData(quote, { ...original, likeCount: 9 });
-      const other = forumQueryKeys.replies(detailKey, 'newest', 'public:omit');
-      const previous = appQueryClient.getQueryData(repliesKey);
-      appQueryClient.setQueryData(other, previous);
       mockRunLinuxDoAction.mockResolvedValueOnce(receipt(after, 'edited reply text'));
 
       const snapshot = await editReplyDraft(hook, original, 'edited reply text');
       await submitReplyDraft(hook, snapshot);
       expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
-      expect(appQueryClient.getQueryData(other)).toBe(previous);
       const project = createReplyListProjector();
       const views = [
         cachedTopic(detailKey)!.replies[0],
