@@ -7,10 +7,10 @@
 | 需求变化 | 负责决定的入口 | 已删除的步骤和保留条件 |
 | --- | --- | --- |
 | 取消倒序跳楼 | [阅读页](../src/features/topic/useTopicController.ts) | 移除首读完成标记和失败、取消时分别补读的分支。当前排序已有空页也算完成。只在缺窗、无在途请求和无待处理错误时补读。定位模块只延续同一页面、同一公开帖、同一账号的未完成手动目标。 |
-| 调整历史提醒额度 | [聊天投递](../src/domain/notifications/chatDelivery.ts) | 频道来源与点击去向分别判断。精查前保存待核编号，已证明越过基线的项不再复制整段编号。优先保留当前窗口回执。展示与提交共用一次决定，存储仅核对代次、投递进度与原生回执，合入最新未读数。 |
+| 调整历史提醒额度 | [聊天投递](../src/domain/notifications/chatDelivery.ts) | 投递和去重按同一批候选的顺序结算。已提醒的候选保留原位，历史页中的已读记录不会挤掉当前未读回执。精查前保存待核编号，已证明越过基线的项不再复制整段编号。展示与提交共用一次决定，存储核对代次、投递进度与原生回执，合入最新未读数。 |
 | 增加登录方式或用户页入口 | [身份判断](../src/domain/session/customLoginMachine.ts)、[站点账号](../src/features/account/useAccountStatusController.ts)、[动态查询](../src/forum/userActivity.ts) | 表单不直接写交接存储。可能需要本人确认时，先存恢复依据，发起核对时限制访问。关闭不代选。用户名用于找资料，已核实的编号参与动态、翻页和恢复归属。 |
 | 增加列表合并规则 | [主题合并](../src/domain/forum/feed.ts) | 四站适配器提供本站主题链接。首页、搜索和用户动态按站点与主题号合并，首屏多命中及已有来源标签仍可显示。删去外链快照、第二个索引和 linux.do 阅读状态回贴。若引入以外链为主键的来源，须重新确定产品合并规则。 |
-| 调整编辑器标签或投票呈现 | [列表补丁](../patches/@tiptap+extension-list+3.31.0.patch)、[投票布局](../src/sources/nodeseek/topicParser.ts) | 删去列表内独立切段和嵌套重建，按内容列去缩进后交给同一块解析器。保留首段占位以符合编辑器节点约束。回复编辑在清洗后的树上提取投票，按序号布局，窗口各自绑定已投状态。升级依赖时用嵌套同级项、行内代码和剧透往返样本判断能否撤掉补丁。 |
+| 调整编辑器标签或投票呈现 | [列表读写](../src/ui/composer/markdownLists.ts)、[投票布局](../src/sources/nodeseek/topicParser.ts) | 有序列表按正文起始列去缩进，交给块解析器。两种列表共用列表项解析。写出时沿用[段落中断规则](../src/ui/composer/markdownBlockStart.ts)，为无法中断正文的子块保留空行，区分数字续行和独立子列表。回复编辑在清洗后的树上提取投票，按序号布局，窗口各自绑定已投状态。 |
 | 回拨时钟后取消关注 | [资料合并](../src/domain/reader/readerData.ts)、[本地写入](../src/platform/storage/readerDatabase.ts) | 本机取消和旧档合并沿用同一较晚删除时间判断。按原身份逐键比较，保留名称和编号的归属差异。 |
 
 ## 2027-01-01　定位、账号和依赖
@@ -34,7 +34,7 @@
 
 **依赖与构建**　[图标导入](../babel.config.js)按锁定的 lucide-react-native 1.39.0 解析原生入口的导出语法。映射为空时停止构建。升级时用[真实图标集合](../tests/tooling/startup-inline-requires.test.ts)复核 Metro 依赖及别名。若 Metro 能原生裁剪未使用图标，比较产物后撤掉定制转换。
 
-**补丁维护**　`dc507597` 时有 22 个包。按补丁自身的加减行计，三项改动合计从 3,653 行减至 1,928 行。全部补丁从 187 个文件、8,698 行变为 173 个文件、6,973 行。本轮列表补丁另加一个包、两个运行入口和 18 行加减。现为 23 个包、175 个文件、6,991 行。对照见下，其他包在[原有表格](#按阶段核对专项和补丁)逐项列出撤除条件。
+**补丁维护**　`dc507597` 时有 22 个包。按补丁自身的加减行计，三项改动合计从 3,653 行减至 1,928 行。列表读写改用 Tiptap 扩展接口，撤去 `@tiptap/extension-list` 的两个运行入口补丁。现有 22 个包，全部补丁从 187 个文件、8,698 行变为 173 个文件、6,973 行。对照见下，其他包在[原有表格](#按阶段核对专项和补丁)逐项列出撤除条件。
 
 - FlashList 2.3.3 只维护 `dist` 的可读 JS 和声明，Bottom Tabs 7.18.18 只维护 `lib/module`。重新安装后核对 19 个入口的合并模块图、类型检查、Jest 和原生链接。新旧涉及的 187 个路径与主工作区逐字节相同。修改滚动周期字段只改一份运行实现和对应类型，漏发 `newCycle` 可由[回调测试](../tests/ui/shared/flash-list-scroll-correction.test.tsx)检出。若包入口或工具链改变，先重查消费者。当前 TypeScript 无法稳定重建上游原始发布文件。
 - 单撤列表过期样本过滤，或模拟 RN 缺失校正代次，受控偏移均从 1,240 退至 1,200。前插、回收、可见性和行高各有独立失败反例。底栏六次切换在原包触发 24 次零时长动画，候选为 0。设备帧与手势仍需单独验证。
@@ -409,7 +409,7 @@
 | 4　站点解析 | — | `node-html-parser` | 以两种模块入口核对深层查询、清洗、动态增删节点和读取预算。 |
 | 5　列表定位 | — | `@shopify/flash-list` | 中段前插后追加，送达迟到回调并改变图片行高。核对锚点、偏移、翻页和回收。 |
 | 6　正文与媒体 | `forum-selection-proof`、`inline-layout-proof`、`image-runtime-proof`、`media-pressure-proof`、`topic-share-capture-proof` | `@mathjax/src`、`react-native-render-html`、`@react-native-community/slider`、`expo-image`、`expo-video`、`expo-sharing` | 依次核对公式缺省环境与字体、按需导入、拖动取消、图片重绑与账号隔离、全屏回拖与释放、分享中断时的单次回执。 |
-| 7　编辑与上传 | `composer-proof`、`upload-transport-proof` | `@tiptap/extension-list`、`expo-document-picker` | 升级后先撤列表补丁，用多位编号、不同缩进、嵌套列表和剧透核对多轮源码与富文本往返。[上游实现](https://github.com/ueberdosis/tiptap/blob/v3.31.0/packages/extension-list/src/ordered-list/utils.ts)按编号加一个空格推算正文列，按实际正文起点计算可避免重复缩进。首行围栏和内部带序号的代码交给已有块解析器，保留列表项首段。上传另测未知长度、超限或取消后再次选择。附件、字体及备份导入均要限量且清除本次临时文件。 |
+| 7　编辑与上传 | `composer-proof`、`upload-transport-proof` | `expo-document-picker` | 编辑器升级时，用多位编号、不同缩进、嵌套列表、行内代码和剧透核对多轮源码与富文本往返。上传另测未知长度、超限或取消后再次选择。附件、字体及备份导入均要限量且清除本次临时文件。 |
 | 10　旧资料迁移 | `reader-storage-proof` | `@react-native-async-storage/async-storage` | 用隔离库迁移含多字节字符的超大旧值，内容一致且不接触用户库。 |
 | 12　导航与界面 | — | `@react-navigation/bottom-tabs`、`react-native-screens`、`expo-blur`、`@react-native-masked-view/masked-view` | 反复切页、返回和中断转场，检查首帧、位置及模糊暂停。另验输入焦点、大字号和占位组件类型。 |
 | 13　网络与更新 | `certificate-trust-proof`、`webview-gateway-proof`、`diagnostics-proof`、`app-update-proof` | `expo-file-system` | 更新和图片保存分别核对范围错位、截断、任务取消和进度归属。保留 200、206、416 的不同处理。 |

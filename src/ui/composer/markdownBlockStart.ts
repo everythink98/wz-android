@@ -1,9 +1,14 @@
 import { parser as markdownParser } from '@lezer/markdown';
 import { maskMarkdownCode } from '@/domain/forum/markdownCode';
 
-// Bound start-hint scans to the current paragraph (blank line or block interrupt) and reuse per lexer.
-const PARAGRAPH_INTERRUPT =
-  /\n(?=[ \t]*(?:\n|$)| {0,3}(?:#{1,6}(?:[\t \n]|$)|>|`{3,}[^`\n]*\n|~{3,}[^\n]*\n|(?:[*+-]|1[.)])[\t ]))/g;
+// A block that cannot interrupt a paragraph needs a blank line when written after one.
+const blockInterrupt = / {0,3}(?:#{1,6}(?:[\t \n]|$)|>|`{3,}[^`\n]*\n|~{3,}[^\n]*\n|(?:[*+-]|1[.)])[\t ])/;
+const PARAGRAPH_INTERRUPT = new RegExp(String.raw`\n(?=[ \t]*(?:\n|$)|${blockInterrupt.source})`, 'g');
+const leadingBlock = new RegExp('^' + blockInterrupt.source);
+
+export function interruptsMarkdownParagraph(source: string) {
+  return leadingBlock.test(source);
+}
 
 type MarkedStartContext = { lexer?: { state?: { top?: boolean } } };
 type Paragraph = { source: string; paragraph: string; absent: Set<string> };

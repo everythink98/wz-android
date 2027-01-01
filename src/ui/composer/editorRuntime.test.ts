@@ -4944,14 +4944,42 @@ describe('Composer editor runtime codec', () => {
     }
   });
 
-  it('[WRITE-05] keeps numeric continuations in the same paragraph after reopening', () => {
-    const editor = createMarkdownEditor('1. Parent\n   2. numbered\n   3. third');
-    for (const current of [editor, createMarkdownEditor(editor.getMarkdown())]) {
-      expect(current.view.dom.querySelectorAll('li')).toHaveLength(1);
-      expect(current.state.doc.textContent).toContain('2. numbered');
-      expect(readArticle(current).querySelectorAll('li')).toHaveLength(1);
+  it.each([
+    { site: 'nodeseek', parent: '1.', start: 2, nested: false },
+    { site: 'nodeseek', parent: '1.', start: 2, nested: true },
+    { site: 'linuxdo', parent: '1.', start: 12, nested: true },
+    { site: 'nodeseek', parent: '-', start: 12, nested: true }
+  ] as const)(
+    '[WRITE-05] preserves numbered lines after a rich edit on $site ($parent, start $start, nested $nested)',
+    async ({ site, parent, start, nested }) => {
+      const indent = ' '.repeat(parent.length + 1);
+      const lines = [`${start}. **red**`, `${start + 1}. blue`].map((line) => indent + line);
+      const markdown = `intro\n\n${parent} Parent\n${nested ? '\n' : ''}${lines.join('\n')}`;
+      const options = { site, intentKind: 'edit-topic', documentEpoch: 7 } as const;
+      const { host, send, readDraft, replyFor } = await mountSource(markdown, options);
+      await send(modeMessage('rich'));
+      const { editor } = editorDocument(host);
+      const check = (root: ParentNode) => {
+        expect(root.querySelectorAll('li')).toHaveLength(nested ? 3 : 1);
+        if (!nested) return expect(root.querySelector('li')?.textContent).toContain('2. red');
+        const list = root.querySelector('li > ol')!;
+        expect(list.getAttribute('start')).toBe(String(start));
+        expect(list.querySelector('li strong')?.textContent).toBe('red');
+        expect(list.lastElementChild?.textContent).toBe('blue');
+      };
+      check(editor.view.dom);
+      await act(async () => editor.view.dispatch(editor.state.tr.insertText('updated ', 1)));
+      const draft = await readDraft('list');
+      expect(draft.markdown).toContain('updated intro');
+      await send(submissionMessage('submit'));
+      const submitted = replyFor('submit', 'SNAPSHOT').payload.snapshot;
+      expect(submitted.markdown).toBe(draft.markdown);
+      await send(initMessage({ ...options, markdown: draft.markdown }));
+      check(editor.view.dom);
+      if (site === 'nodeseek')
+        check(new DOMParser().parseFromString(nodeSeekMarkdownToHtml(submitted.markdown), 'text/html'));
     }
-  });
+  );
 
   it('[WRITE-05] reopens nested double-letter lists without splitting ordinary abbreviations', () => {
     const editor = createMarkdownEditor('1. Parent\n   Dr. Smith\n   AA. First\n   AB. Second\n2. Last');

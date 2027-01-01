@@ -218,17 +218,14 @@ export function prepareChatDelivery(observation: ChatDeliveryObservation) {
   const unmutedThreads = directory?.unreadThreads.filter((t) => !channelDirectory.get(t.channelId)?.muted) ?? [];
   const notices = new Map<number, Notice | null>();
   const unlocated: string[] = [];
-  const retained = new Set<string>();
-  const observedMessages = new Map<string, { channelId: string; message: ChatHistoryMessage }>();
+  const observedMessages = new Map<number, { channelId: string; message: ChatHistoryMessage }>();
   for (const { chatMessageId, chatChannelId, chatThreadId, chatTargetKind, unread, createdAt } of notifications) {
     const messageId = chatApiNumericId(chatMessageId);
     if (!messageId) continue;
     const channelId = chatApiId(chatChannelId);
     const threadId = chatApiId(chatThreadId);
-    const muted = channelId && channelDirectory.get(channelId)?.muted;
-    if (!muted) retained.add(receipt(messageId));
     if (!channelId || (chatTargetKind === 'thread' && !threadId && !unread)) {
-      if (!muted) unlocated.push(receipt(messageId));
+      if (!channelId || !channelDirectory.get(channelId)?.muted) unlocated.push(receipt(messageId));
       continue;
     }
     const target: ChatTarget = threadId
@@ -250,12 +247,10 @@ export function prepareChatDelivery(observation: ChatDeliveryObservation) {
   );
   for (const [channelId, history] of ordered) {
     for (const message of [...history.messages].reverse()) {
-      const token = receipt(message.id);
-      retained.add(token);
-      observedMessages.set(token, { channelId, message });
+      observedMessages.set(message.id, { channelId, message });
     }
   }
-  return { ...observation, channelDirectory, unmutedThreads, notices, unlocated, retained, observedMessages };
+  return { ...observation, channelDirectory, unmutedThreads, notices, unlocated, observedMessages };
 }
 
 function advanceBoundaries(
@@ -510,7 +505,10 @@ export function planChatDelivery(
 ) {
   const scan = 'observedMessages' in observation ? observation : prepareChatDelivery(observation);
   const state = advanceBoundaries(previous, scan);
-  const entries: { candidate: Evidence; next: ChatWork; outcome: Outcome; checkpoint: ChatWork }[] = [];
+  // 投递和去重共用候选顺序。已知消息占据原位，待核消息只在结算后写入回执。
+  const entries: (
+    { outcome: 'known'; id: string } | { candidate: Evidence; next: ChatWork; outcome: Outcome; checkpoint: ChatWork }
+  )[] = [];
   const work: ChatWork[] = [];
   const toConfirm: ChatThreadTarget[] = [];
   const candidates = collectCandidates(previous, scan);
@@ -525,7 +523,11 @@ export function planChatDelivery(
     if (visible) position++;
     const beyondWindow = !saved && position > NOTIFICATION_RECEIPT_LIMIT;
     if (beyondWindow && position - waiting > NOTIFICATION_RECEIPT_LIMIT) continue;
-    if (known.has(id) || !state) continue;
+    if (known.has(id)) {
+      entries.push({ outcome: 'known', id });
+      continue;
+    }
+    if (!state) continue;
     const rule = deliveryRule(candidate, previous, state);
     const next: ChatWork = { target, rule, ...(message || saved?.seenInChannel ? { seenInChannel: true } : {}) };
     if (!message && (candidate.notice?.unread === 'conflict' || saved?.unreadConflict)) next.unreadConflict = true;
@@ -549,12 +551,17 @@ export function planChatDelivery(
     if (previous && (outcome !== 'absorb' || saved)) work.push(checkpoint);
   }
   function finish() {
-    const settled = new Set<string>(!previous && state ? scan.unlocated : []);
+    const settled = new Set<string>();
     const pending: ChatWork[] = [];
     const rows: NotificationDeliveryRow[] = [];
     let overflow = position > NOTIFICATION_RECEIPT_LIMIT;
     let historyCount = 0;
-    for (const { candidate, next, outcome, checkpoint } of entries) {
+    for (const entry of entries) {
+      if (entry.outcome === 'known') {
+        settled.add(entry.id);
+        continue;
+      }
+      const { candidate, next, outcome, checkpoint } = entry;
       const { messageId } = next.target;
       const result =
         outcome === 'confirm' && scan.confirmations.has(messageId)
@@ -584,11 +591,8 @@ export function planChatDelivery(
           createdAt: deliveryTime(candidate, scan)
         });
     }
-    // Protect receipts still in either live window before admitting late deliveries.
-    const receipts = new Set<string>();
-    for (const id of scan.retained) if (known.has(id) || settled.has(id)) receipts.add(id);
-    for (const id of settled) receipts.add(id);
-    return { state: state && { ...state, pending }, settled: receipts, rows, overflow };
+    if (!previous && state) for (const id of scan.unlocated) settled.add(id);
+    return { state: state && { ...state, pending }, settled, rows, overflow };
   }
   return { work, toConfirm, finish };
 }

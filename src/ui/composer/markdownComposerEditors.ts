@@ -35,7 +35,7 @@ import {
 import { parseLinuxDoPoll } from '@/domain/forum/linuxDoPoll';
 import { selectedRect } from '@tiptap/pm/tables';
 import { StarterKit } from '@tiptap/starter-kit';
-import { TaskList, TaskItem } from '@tiptap/extension-list';
+import { TaskItem } from '@tiptap/extension-list';
 import { Table, renderTableToMarkdown, TableKit } from '@tiptap/extension-table';
 import { Plugin, TextSelection, PluginKey, Selection, NodeSelection } from '@tiptap/pm/state';
 import type { Slice } from '@tiptap/pm/model';
@@ -45,6 +45,7 @@ import { createParagraphNear } from '@tiptap/pm/commands';
 import { DecorationSet, Decoration } from '@tiptap/pm/view';
 import { createPendingNodeSeekPollNode } from './editorPendingPolls';
 import { markdownBlockStart, readBlockStart } from './markdownBlockStart';
+import { ComposerTaskList, orderedListTokenizer, parseOrderedList, renderListItem } from './markdownLists';
 import { type EditorRuntimeDocument, createEditorRuntimeDocument } from './editorRuntimeDocument';
 import { Paragraph } from '@tiptap/extension-paragraph';
 import { Link } from '@tiptap/extension-link';
@@ -830,36 +831,6 @@ export function setGfmColumnAlignment(editor: TiptapEditor, alignment: 'left' | 
     .run();
 }
 
-// Tiptap's list tokenizers split the whole remaining draft before checking their first item.
-// Only reject impossible prefixes here. The original tokenizer owns list grammar and nesting.
-function listTokenizer(
-  tokenizer: MarkdownTokenizer | undefined,
-  prefix: RegExp,
-  nestedStart?: ReturnType<typeof markdownBlockStart>
-): MarkdownTokenizer | undefined {
-  if (!tokenizer) return undefined;
-  // A letter marker can interrupt a paragraph only within the same ordered item.
-  // The synchronous lexer recursively calls this tokenizer on the item's blocks.
-  let depth = 0;
-  return {
-    ...tokenizer,
-    start: nestedStart
-      ? function (this: ThisParameterType<ReturnType<typeof markdownBlockStart>>, source: string) {
-          return depth ? nestedStart.call(this, source) : -1;
-        }
-      : tokenizer.start,
-    tokenize(source, tokens, lexer) {
-      if (!prefix.test(source)) return;
-      depth++;
-      try {
-        return tokenizer.tokenize(source, tokens, lexer);
-      } finally {
-        depth--;
-      }
-    }
-  };
-}
-
 // Tiptap 3.31 separates blocks with two newlines. A second consecutive empty
 // paragraph emits &nbsp;, so leave that and all formatted content to the original renderer.
 function plainParagraphText(blocks: JSONContent[]) {
@@ -977,21 +948,12 @@ const ComposerStarterKit = StarterKit.extend({
           }
         });
       }
-      return extension.name === 'orderedList'
-        ? extension.extend({
-            markdownTokenizer: listTokenizer(
-              extension.config.markdownTokenizer,
-              /^\s*[a-zA-Z0-9]+[.)]\s/,
-              markdownBlockStart(/\n {0,3}(?:[ivxlcdmIVXLCDM]+|[a-z]{1,2}|[A-Z]{1,2})[.)][ \t]/)
-            )
-          })
-        : extension;
+      if (extension.name === 'orderedList')
+        return extension.extend({ markdownTokenizer: orderedListTokenizer(), parseMarkdown: parseOrderedList });
+      if (extension.name === 'listItem') return extension.extend({ renderMarkdown: renderListItem });
+      return extension;
     });
   }
-});
-
-const ComposerTaskList = TaskList.extend({
-  markdownTokenizer: listTokenizer(TaskList.config.markdownTokenizer, /^\s*[-+*]\s+\[[ xX]\]\s/)
 });
 
 const gfmTableSeparatorLine = /^[ \t|:]*-[ \t|:-]*$/;

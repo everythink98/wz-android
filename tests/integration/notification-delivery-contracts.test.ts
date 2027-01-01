@@ -843,28 +843,39 @@ it('keeps chat receipts during an outage when ordinary unread rows fill the ledg
   expectDelivery(await runChatDelivery(fetcher), 0);
 });
 
-it('keeps the full chat window across a new reply and reordered channel responses (NOTIFY-03)', async () => {
-  await seedChatDelivery({ baselineReady: false });
-  const poll = (count: number, replyCount = 0, order = [1, 2, 3]) => {
+describe('chat receipt window (NOTIFY-03)', () => {
+  function poll(
+    count: number,
+    replyCount = 0,
+    { order = [], readThrough = [] }: { order?: number[]; readThrough?: number[] } = {}
+  ) {
     const replies = idsFrom(800, replyCount).map((id) => ({ id, notification_type: 2 }));
     const ids = idsFrom(1, count);
     const groups = [ids.slice(0, 65), ids.slice(65, 130), ids.slice(130)].map((group, index) =>
       group.map((id) => chatMessage(id, index + 1, new Date(Date.parse(chatTime) + id * 1000).toISOString()))
     );
     const gates = order.map(() => Promise.withResolvers<void>());
-    gates[0]!.resolve();
+    gates[0]?.resolve();
     return runChatDelivery(
       chatFetcher(async (url) => {
         if (url.pathname === '/notifications') return notificationsPage(url, replies);
         if (url.pathname === '/chat/api/me/channels')
           return chatDirectory(
-            groups.map((rows, index) => ({ id: index + 1, unread: rows.length, head: rows.at(-1)?.id ?? 1 }))
+            groups.map((rows, index) => {
+              const through = readThrough[index] ?? 0;
+              return {
+                id: index + 1,
+                unread: rows.filter((row) => row.id > through).length,
+                readThrough: through,
+                head: rows.at(-1)?.id ?? 1
+              };
+            })
           );
         const channel = Number(url.pathname.split('/')[4]);
         const rows = groups[channel - 1]!;
         const cursor = targetMessageId(url);
         // With all three channels full, the second request proves the worker has observed that channel.
-        if (count === 200) {
+        if (order.length) {
           const index = order.indexOf(channel);
           if (!cursor) await gates[index]!.promise;
           else gates[index + 1]?.resolve();
@@ -874,42 +885,55 @@ it('keeps the full chat window across a new reply and reordered channel response
         return chatPage(rows.slice(start, end), start > 0);
       })
     );
-  };
-  expectDelivery(await poll(0), 0);
-  for (const count of [60, 120, 180]) expectDelivery(await poll(count), 60);
-  expectDelivery(await poll(200), 20);
-  expect((await readChatLedger()).deliveredIds).toHaveLength(200);
-  expectDelivery(await poll(200, 1), 1);
-  for (const order of [
-    [1, 2, 3],
-    [3, 2, 1],
-    [1, 2, 3]
-  ])
-    expectDelivery(await poll(200, 1, order), 0);
-  for (const delivered of [60, 60, 60, 19, 0]) expectDelivery(await poll(200, 200), delivered);
-  // A previously delivered message outside the latest 60 becomes the last unread item.
-  expectDelivery(await poll(1, 200), 0);
-  expectDelivery(await poll(200, 200), 0);
-  expectDelivery(await poll(201, 200), 1);
-  expectDelivery(await poll(201, 200), 0);
-  const rotated = (await readChatLedger()).deliveredIds;
-  expect(rotated).toHaveLength(400);
-  expect(rotated).toEqual(expect.arrayContaining(['800', '999', 'chat-message:201']));
-
-  await seedChatDelivery({ baselineReady: false });
-  expectDelivery(await poll(200, 1), 0);
-  expectDelivery(await poll(200, 1, [3, 2, 1]), 0);
-
-  // A burst can span more than one history batch without exceeding the receipt window.
-  for (const count of [121, 200, 201]) {
-    await seedChatBaseline();
-    const rounds = [];
-    for (let round = 0; round < 6; round++) rounds.push((await poll(count)).delivered);
-    expect(rounds).toEqual(count === 121 ? [60, 60, 1, 0, 0, 0] : [60, 60, 60, 20, 0, 0]);
-    const ledger = await readChatLedger();
-    expect(ledger.deliveredIds).toHaveLength(Math.min(count, 200));
-    expect(ledger.backgroundCheck?.outcome).toBe(count > 200 ? 'chat-incomplete' : 'success');
   }
+
+  it('keeps the full chat window across a new reply and reordered channel responses', async () => {
+    await seedChatDelivery({ baselineReady: false });
+    expectDelivery(await poll(0), 0);
+    for (const count of [60, 120, 180]) expectDelivery(await poll(count), 60);
+    expectDelivery(await poll(200), 20);
+    expect((await readChatLedger()).deliveredIds).toHaveLength(200);
+    expectDelivery(await poll(200, 1), 1);
+    for (const order of [
+      [1, 2, 3],
+      [3, 2, 1],
+      [1, 2, 3]
+    ])
+      expectDelivery(await poll(200, 1, { order }), 0);
+    for (const delivered of [60, 60, 60, 19, 0]) expectDelivery(await poll(200, 200), delivered);
+    // A previously delivered message outside the latest 60 becomes the last unread item.
+    expectDelivery(await poll(1, 200), 0);
+    expectDelivery(await poll(200, 200), 0);
+    expectDelivery(await poll(201, 200), 1);
+    expectDelivery(await poll(201, 200), 0);
+    const rotated = (await readChatLedger()).deliveredIds;
+    expect(rotated).toHaveLength(400);
+    expect(rotated).toEqual(expect.arrayContaining(['800', '999', 'chat-message:201']));
+
+    await seedChatDelivery({ baselineReady: false });
+    expectDelivery(await poll(200, 1), 0);
+    expectDelivery(await poll(200, 1, { order: [3, 2, 1] }), 0);
+  });
+
+  it.each([
+    { count: 200, read: 0 },
+    { count: 201, read: 0 },
+    { count: 201, read: 1 }
+  ])(
+    'delivers each eligible message once across batches ($count in history, $read already read)',
+    async ({ count, read }) => {
+      // The second channel is scanned before the first. Its old receipts must not displace unread messages there.
+      const prior = idsFrom(66, read);
+      await seedChatDelivery({ chat: chatBaseline(), deliveredIds: prior.map((id) => 'chat-message:' + id) });
+      const readThrough = [0, prior.at(-1) ?? 0, 0];
+      for (const delivered of [60, 60, 60, 20, 0, 0]) expectDelivery(await poll(count, 0, { readThrough }), delivered);
+      expect(native.present).toHaveBeenCalledTimes(4);
+      const ledger = await readChatLedger();
+      expect(ledger.deliveredIds).toHaveLength(200);
+      if (read) expect(ledger.deliveredIds).toContain('chat-message:1');
+      expect(ledger.backgroundCheck?.outcome).toBe(count - read > 200 ? 'chat-incomplete' : 'success');
+    }
+  );
 });
 
 it.each([
